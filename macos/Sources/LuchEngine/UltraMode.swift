@@ -24,15 +24,29 @@ public enum UltraPriority: String, CaseIterable {
 public enum UltraMode {
     /// The mode to draw at: one of the TV's own (a mode it does not list would be scaled again), within what its
     /// decoder takes; `macPixelWidth` is this Mac's panel. Without a list, the TV's current mode.
-    public static func choose(_ priority: UltraPriority, caps: ReceiverCaps, macPixelWidth: Int) -> DisplayMode? {
-        let maxW = caps.video.values.map(\.maxWidth).max() ?? 0
-        let maxH = caps.video.values.map(\.maxHeight).max() ?? 0
+    /// A phone lists its modes upright (1344x2992) and says how it is turned only in `current`, where its own
+    /// screens may hold it upright too: every mode is taken on its side, and `portrait` (the receiver's picture
+    /// turned upright, as it last said) turns the one chosen.
+    public static func choose(_ priority: UltraPriority, caps: ReceiverCaps, macPixelWidth: Int,
+                              portrait: Bool = false) -> DisplayMode? {
+        pick(priority, caps: caps, macPixelWidth: macPixelWidth).map { m in
+            portrait ? DisplayMode(width: m.height, height: m.width, hz: m.hz) : m
+        }
+    }
+
+    private static func pick(_ priority: UltraPriority, caps: ReceiverCaps, macPixelWidth: Int) -> DisplayMode? {
+        let maxW = caps.video.values.map { max($0.maxWidth, $0.maxHeight) }.max() ?? 0
+        let maxH = caps.video.values.map { min($0.maxWidth, $0.maxHeight) }.max() ?? 0
         // The panel's modes and the one Android draws in now (a 4K projector often lists only 3840x2160 and draws its
-        // UI at 1920x1080, which it scales by exactly two).
-        var all = caps.displayModes
+        // UI at 1920x1080, which it scales by exactly two), each on its side.
+        var all: [DisplayMode] = []
+        var listed = caps.displayModes
         if caps.renderWidth > 0, caps.renderHeight > 0 {
-            let current = DisplayMode(width: caps.renderWidth, height: caps.renderHeight, hz: max(30, caps.refreshRate))
-            if !all.contains(current) { all.append(current) }
+            listed.append(DisplayMode(width: caps.renderWidth, height: caps.renderHeight, hz: max(30, caps.refreshRate)))
+        }
+        for m in listed {
+            let wide = DisplayMode(width: max(m.width, m.height), height: min(m.width, m.height), hz: m.hz)
+            if !all.contains(wide) { all.append(wide) }
         }
         let modes = all.filter { m in
             (maxW == 0 || m.width <= maxW) && (maxH == 0 || m.height <= maxH) && m.width >= 1280

@@ -12,6 +12,11 @@ final class VirtualScreenTests: XCTestCase {
         let hd = VirtualScreen.layout(width: 1920, height: 1080)
         XCTAssertFalse(hd.hiDPI)
         XCTAssertEqual(hd.pointsWide, 1920)
+        // A phone held upright: Retina-like by its long side, not drawn at one point per pixel.
+        let phone = VirtualScreen.layout(width: 1344, height: 2992)
+        XCTAssertTrue(phone.hiDPI)
+        XCTAssertEqual(phone.pointsWide, 672)
+        XCTAssertEqual(phone.pointsHigh, 1496)
     }
 
     func testATvKeepsItsSerial() {

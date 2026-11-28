@@ -13,10 +13,11 @@ public final class VirtualScreen {
     public let pixelHeight: Int
     private let display: CGVirtualDisplay
 
-    /// What a TV of `width` x `height` pixels gets: from 2560 px wide it is Retina-like (hiDPI), the desktop in
-    /// points at half the pixels, so a 4K TV reads like a 1080p screen and is twice as sharp.
+    /// What a TV of `width` x `height` pixels gets: from 2560 px on its long side it is Retina-like (hiDPI), the
+    /// desktop in points at half the pixels, so a 4K TV reads like a 1080p screen and is twice as sharp; a phone held
+    /// upright (1344x2992) too.
     public static func layout(width: Int, height: Int) -> (hiDPI: Bool, pointsWide: Int, pointsHigh: Int) {
-        let hi = width >= 2560
+        let hi = max(width, height) >= 2560
         return (hi, hi ? width / 2 : width, hi ? height / 2 : height)
     }
 
@@ -28,8 +29,8 @@ public final class VirtualScreen {
         d.queue = DispatchQueue(label: "luch.virtual-screen")
         d.maxPixelsWide = UInt32(width)
         d.maxPixelsHigh = UInt32(height)
-        // A 55-inch 16:9 panel: macOS takes its default scaling from the size.
-        d.sizeInMillimeters = CGSize(width: 1210, height: 680)
+        // A 55-inch 16:9 panel, on its side or upright as the picture is: macOS takes its default scaling from the size.
+        d.sizeInMillimeters = height > width ? CGSize(width: 680, height: 1210) : CGSize(width: 1210, height: 680)
         d.vendorID = 0x4C55 // "LU"
         d.productID = 1
         d.serialNum = serial

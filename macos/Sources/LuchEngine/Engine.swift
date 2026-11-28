@@ -257,6 +257,13 @@ public final class Engine {
     /// The TV's mode the ultra-low latency session draws at.
     public private(set) var ultraMode: DisplayMode?
     private var artLink: (path: String, link: String?)?
+    /// How the receiver last said its picture stands (a phone turned upright: true), and how the screen of its own
+    /// (ultra-low latency, extended) was made; under `turnLock`. A TV never says, and stays on its side.
+    private var upright = false
+    private var madeUpright = false
+    private var turnGeneration = 0
+    private let turnLock = NSLock()
+    private let turnQueue = DispatchQueue(label: "luch.turn")
 
     public init(options: MirrorOptions) {
         self.options = options
@@ -339,9 +346,13 @@ public final class Engine {
         var planned = options
         // A screen of the TV's own takes the TV's shape: nothing to crop or fit. A window is fitted into it.
         if planned.extend || planned.window != nil { planned.sizeMode = .client }
+        turnLock.lock()
+        let standing = upright
+        madeUpright = standing
+        turnLock.unlock()
         if let priority = options.ultra {
             let panel = CGDisplayCopyDisplayMode(CGMainDisplayID())?.pixelWidth ?? 1920
-            guard let m = UltraMode.choose(priority, caps: caps, macPixelWidth: panel) else {
+            guard let m = UltraMode.choose(priority, caps: caps, macPixelWidth: panel, portrait: standing) else {
                 throw EngineError.noVirtualScreen
             }
             ultraMode = m
@@ -352,7 +363,12 @@ public final class Engine {
             planned.sizeMode = .client
             log("ultra-low latency (\(priority.rawValue)): the desktop at the TV's \(m)")
         }
-        let plan = CodecPlanner.plan(caps: caps, receiverID: r.id, options: planned)
+        var plan = CodecPlanner.plan(caps: caps, receiverID: r.id, options: planned)
+        if options.extend, options.window == nil, standing, plan.width > plan.height {
+            // The planner takes the client's shape on its side; a phone held upright gets its screen upright.
+            (plan.width, plan.height) = (plan.height, plan.width)
+            plan.reason += ", upright"
+        }
         self.plan = plan
         deviceOnBattery = options.watchDevice && caps.onBattery
         log("plan: \(plan.codec.label) \(plan.width)x\(plan.height)@\(plan.fps) audio=\(plan.audio) — \(plan.reason)")
@@ -684,6 +700,8 @@ public final class Engine {
             if let charging = msg["charging"] as? NSNumber { deviceCharging = charging.boolValue }
             if let thermal = msg["thermal"] as? String { deviceThermal = thermal }
             if let headroom = (msg["thermal_headroom"] as? NSNumber)?.doubleValue { deviceHeadroom = headroom }
+        case "display":
+            turned(msg)
         case "media_key":
             // The TV's remote, for the player on this Mac (PROTOCOL.md 4d).
             MediaKeys.post(msg["key"] as? String ?? "")
@@ -694,6 +712,35 @@ public final class Engine {
             stop(reason: "receiver stopped")
         default:
             break
+        }
+    }
+
+    /// The receiver's picture turned with it (PROTOCOL.md 4a, `display`). A screen of its own (ultra-low latency,
+    /// extended) is made again the same way up, once the phone has stopped turning; the desktop as it is just fits.
+    private func turned(_ msg: [String: Any]) {
+        let size = (msg["current"] as? String)?.split(separator: "@").first?.split(separator: "x").compactMap { Int($0) } ?? []
+        guard size.count == 2, size[0] > 0, size[1] > 0 else { return }
+        let now = size[1] > size[0]
+        turnLock.lock()
+        upright = now
+        turnGeneration += 1
+        let generation = turnGeneration
+        let differs = now != madeUpright
+        turnLock.unlock()
+        log("<- display \(size[0])x\(size[1])\(differs && (options.extend || options.ultra != nil) ? ": the screen turns" : "")")
+        guard differs, options.extend || options.ultra != nil else { return }
+        turnQueue.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+            guard let self else { return }
+            self.turnLock.lock()
+            let still = generation == self.turnGeneration && self.upright != self.madeUpright
+            self.turnLock.unlock()
+            guard still else { return }
+            do {
+                try self.switchScreen(extend: self.options.extend, ultra: self.options.ultra,
+                                      window: self.options.window, displayID: self.options.displayID)
+            } catch {
+                log("turning the screen: \(error.localizedDescription)")
+            }
         }
     }
 

@@ -2224,7 +2224,7 @@ async fn run_channel(
                         let _ = events.send(v);
                     }
                     "ready" | "keyframe" | "stats" | "photo_ready" | "sleeping" | "app_opened" | "blank"
-                    | "input_request" | "logs" => {
+                    | "input_request" | "logs" | "display" => {
                         let _ = events.send(v);
                     }
                     "stop" => {
