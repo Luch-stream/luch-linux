@@ -2,7 +2,7 @@
 
 # Луч — передатчик для Linux
 
-[English version](README.md) · Приёмник: [luch-android](https://github.com/Toxblh/luch-android)
+[English version](README.md) · Приёмник: [luch-android](https://github.com/Toxblh/luch-android) · Отправитель для Windows: [luch-win](https://github.com/Luch-stream/luch-win)
 
 Луч транслирует рабочий стол Linux на Android TV или проектор с задержкой как у стриминга игр, а
 не как у обычной трансляции экрана. Это маленькая, встроенная в систему версия идеи
@@ -21,7 +21,6 @@ Sunshine/Moonlight: служба находит приёмники в локал
 |-------|------------|
 | `luchd` | Пользовательская служба. Находит приёмники (`_luch._tcp` через Avahi), объявляет этот компьютер (`_luchsrc._tcp`), держит каналы управления, захватывает и передаёт, отдаёт D-Bus API `dev.luch.Luch1`. |
 | `luch-kms` | Маленький помощник для режима с минимальной задержкой: читает буфер экрана прямо из KMS, переводит в NV12 шейдерами EGL, кодирует через VA-API. Единственная часть, которой нужно право (`CAP_SYS_ADMIN`). |
-| `luch-win` | Отправитель для Windows, ранний: Desktop Duplication, NV12 на D3D11, аппаратный кодер через Media Foundation. Общие части собираются и проверяются на Linux. См. [docs/windows.md](docs/windows.md). |
 | `luchctl` | Командная строка и интерактивный экран в терминале. |
 | `luch-latency` | Лаборатория задержки: тестовая картинка и анализ видео обоих экранов с телефона на 240 fps ([docs/latency-lab.md](docs/latency-lab.md)). |
 | `gnome-extension/` | Переключатель «Луч» в быстрых настройках GNOME Shell. |
