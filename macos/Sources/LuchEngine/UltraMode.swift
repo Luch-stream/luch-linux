@@ -22,6 +22,19 @@ public enum UltraPriority: String, CaseIterable {
 }
 
 public enum UltraMode {
+    /// The screen for a phone or tablet that says its density: a desktop in points the size of the phone's own dp
+    /// (1080x2404 at 2.4375: 986x443 points), drawn Retina-like at twice that in pixels and scaled up a little by
+    /// the phone; on its side unless `portrait`. Nil for a TV, or a receiver that does not say.
+    public static func handheld(caps: ReceiverCaps, portrait: Bool) -> DisplayMode? {
+        guard caps.deviceType == "phone" || caps.deviceType == "tablet", caps.density >= 1,
+              caps.renderWidth > 0, caps.renderHeight > 0 else { return nil }
+        func even(_ v: Double) -> Int { Int((v / caps.density).rounded()) * 2 }
+        let long = even(Double(max(caps.renderWidth, caps.renderHeight)))
+        let short = even(Double(min(caps.renderWidth, caps.renderHeight)))
+        let hz = max(60, caps.maxRefreshRate)
+        return portrait ? DisplayMode(width: short, height: long, hz: hz) : DisplayMode(width: long, height: short, hz: hz)
+    }
+
     /// The mode to draw at: one of the TV's own (a mode it does not list would be scaled again), within what its
     /// decoder takes; `macPixelWidth` is this Mac's panel. Without a list, the TV's current mode.
     /// A phone lists its modes upright (1344x2992) and says how it is turned only in `current`, where its own

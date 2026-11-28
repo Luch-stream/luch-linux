@@ -16,14 +16,15 @@ public final class VirtualScreen {
     /// What a TV of `width` x `height` pixels gets: from 2560 px on its long side it is Retina-like (hiDPI), the
     /// desktop in points at half the pixels, so a 4K TV reads like a 1080p screen and is twice as sharp; a phone held
     /// upright (1344x2992) too.
-    public static func layout(width: Int, height: Int) -> (hiDPI: Bool, pointsWide: Int, pointsHigh: Int) {
-        let hi = max(width, height) >= 2560
+    public static func layout(width: Int, height: Int, hiDPI: Bool? = nil) -> (hiDPI: Bool, pointsWide: Int, pointsHigh: Int) {
+        let hi = hiDPI ?? (max(width, height) >= 2560)
         return (hi, hi ? width / 2 : width, hi ? height / 2 : height)
     }
 
     /// `serial` keeps a TV the same screen to macOS from one session to the next, so it remembers where it was put.
-    public init?(name: String, width: Int, height: Int, fps: Int, serial: UInt32) {
-        let l = Self.layout(width: width, height: height)
+    /// `hiDPI` decides Retina-like where the size alone would not (a phone's desktop, made for its density).
+    public init?(name: String, width: Int, height: Int, fps: Int, serial: UInt32, hiDPI: Bool? = nil) {
+        let l = Self.layout(width: width, height: height, hiDPI: hiDPI)
         let d = CGVirtualDisplayDescriptor()
         d.name = name
         d.queue = DispatchQueue(label: "luch.virtual-screen")

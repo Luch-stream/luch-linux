@@ -60,6 +60,18 @@ final class UltraModeTests: XCTestCase {
                        "1344x2992@120")
     }
 
+    /// A phone that says its density gets a desktop the size of its own apps, Retina-like, whatever the priority.
+    func testAPhoneThatSaysItsDensityGetsADesktopAtItsOwnSize() {
+        let welcome: [String: Any] = ["t": "welcome", "hw": [
+            "display": ["modes": ["1344x2992@120"], "current": "1080x2404@120", "refresh": 120, "type": "phone",
+                        "density": 2.4375],
+            "video": ["video/hevc": ["max": "7680x7680"]]]]
+        let phone = ReceiverCaps(welcome: welcome)!
+        XCTAssertEqual(UltraMode.handheld(caps: phone, portrait: false)?.description, "1972x886@120")
+        XCTAssertEqual(UltraMode.handheld(caps: phone, portrait: true)?.description, "886x1972@120")
+        XCTAssertNil(UltraMode.handheld(caps: projector(), portrait: false), "a TV keeps its own modes")
+    }
+
     func testWithoutAListTheCurrentModeIsTaken() {
         let welcome: [String: Any] = ["t": "welcome", "hw": ["display": ["current": "1920x1080@60", "refresh": 60]]]
         let tv = ReceiverCaps(welcome: welcome)!

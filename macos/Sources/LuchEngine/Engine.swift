@@ -310,6 +310,12 @@ public final class Engine {
         options.ultra = ultra
         options.window = window
         options.displayID = displayID
+        // Stopped meanwhile (the menu, while a turned phone's screen was being made again): nothing more is made,
+        // and what was is taken down, this Mac's screen back to its own.
+        guard !stopping else { return }
+        defer {
+            if stopping { tearDownMedia() }
+        }
         try begin(ctl, caps: caps, receiver: r)
     }
 
@@ -350,7 +356,18 @@ public final class Engine {
         let standing = upright
         madeUpright = standing
         turnLock.unlock()
-        if let priority = options.ultra {
+        // A phone's or tablet's screen of its own is made for its density, whatever the priority: the panel's modes
+        // would give a desktop at a third of the size of the phone's own apps.
+        let handheld = options.extend || options.ultra != nil ? UltraMode.handheld(caps: caps, portrait: standing) : nil
+        if let m = handheld {
+            if options.ultra != nil { ultraMode = m }
+            planned.width = m.width
+            planned.height = m.height
+            planned.fps = m.hz
+            planned.explicitSize = true
+            planned.sizeMode = .client
+            log("a screen for \(caps.deviceType) at its density \(caps.density): \(m), \(m.width / 2)x\(m.height / 2) points")
+        } else if let priority = options.ultra {
             let panel = CGDisplayCopyDisplayMode(CGMainDisplayID())?.pixelWidth ?? 1920
             guard let m = UltraMode.choose(priority, caps: caps, macPixelWidth: panel, portrait: standing) else {
                 throw EngineError.noVirtualScreen
@@ -364,7 +381,7 @@ public final class Engine {
             log("ultra-low latency (\(priority.rawValue)): the desktop at the TV's \(m)")
         }
         var plan = CodecPlanner.plan(caps: caps, receiverID: r.id, options: planned)
-        if options.extend, options.window == nil, standing, plan.width > plan.height {
+        if handheld == nil, options.extend, options.window == nil, standing, plan.width > plan.height {
             // The planner takes the client's shape on its side; a phone held upright gets its screen upright.
             (plan.width, plan.height) = (plan.height, plan.width)
             plan.reason += ", upright"
@@ -377,7 +394,7 @@ public final class Engine {
             // (it keeps each TV's screen arrangement by its serial), and the main display would then be the TV's.
             let ownScreen = CGMainDisplayID()
             guard let v = VirtualScreen(name: caps.name, width: plan.width, height: plan.height, fps: plan.fps,
-                                        serial: VirtualScreen.serial(for: r.id)) else {
+                                        serial: VirtualScreen.serial(for: r.id), hiDPI: handheld != nil ? true : nil) else {
                 throw EngineError.noVirtualScreen
             }
             virtualScreen = v
@@ -389,6 +406,11 @@ public final class Engine {
                     throw EngineError.noVirtualScreen
                 }
                 displayMirror = m
+            }
+            if stopping {
+                displayMirror = nil
+                virtualScreen = nil
+                throw EngineError.noReady
             }
         }
 
@@ -729,12 +751,12 @@ public final class Engine {
         turnLock.unlock()
         log("<- display \(size[0])x\(size[1])\(differs && (options.extend || options.ultra != nil) ? ": the screen turns" : "")")
         guard differs, options.extend || options.ultra != nil else { return }
-        turnQueue.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+        turnQueue.asyncAfter(deadline: .now() + 1.0) { [weak self] in
             guard let self else { return }
             self.turnLock.lock()
             let still = generation == self.turnGeneration && self.upright != self.madeUpright
             self.turnLock.unlock()
-            guard still else { return }
+            guard still, self.running, !self.stopping else { return }
             do {
                 try self.switchScreen(extend: self.options.extend, ultra: self.options.ultra,
                                       window: self.options.window, displayID: self.options.displayID)

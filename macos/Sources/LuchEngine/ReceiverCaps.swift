@@ -32,6 +32,8 @@ public struct ReceiverCaps {
     public var deviceType: String
     public var renderWidth: Int
     public var renderHeight: Int
+    /// Pixels per Android dp at the render size (2.4375 on a Pixel at 1080x2404); 0 from an older receiver.
+    public var density: Double = 0
     public var refreshRate: Int
     /// Fastest rate the panel supports: the current one drops to 24 Hz or lower when the screen idles.
     public var maxRefreshRate: Int
@@ -69,6 +71,7 @@ public struct ReceiverCaps {
         renderWidth = Int(current.first ?? "") ?? 0
         renderHeight = Int(current.last?.split(separator: "@").first ?? "") ?? 0
         refreshRate = (display["refresh"] as? NSNumber)?.intValue ?? 0
+        density = (display["density"] as? NSNumber)?.doubleValue ?? 0
         var fastest = 0
         for entry in (display["modes"] as? [String] ?? []) {
             if let hz = entry.split(separator: "@").last.flatMap({ Int($0) }) { fastest = max(fastest, hz) }
