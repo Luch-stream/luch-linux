@@ -33,6 +33,9 @@ public final class Finder {
     private var nearby: [String: Heard] = [:]
     private var last = FindProgress()
     private var lastEnd: TimeInterval?
+    /// mDNS's receivers that did not answer the last check ("address:port"). A TV switched off says no goodbye, and
+    /// Bonjour keeps its record until it expires, over an hour for Android's: it is listed as on, with no Turn On.
+    private var silent: Set<String> = []
 
     /// The automatic ladder is climbed at most this often; mDNS keeps browsing anyway.
     static let autoEvery: TimeInterval = 30
@@ -51,7 +54,7 @@ public final class Finder {
 
     /// mDNS's receivers and the ones found other ways, nearest first where Bluetooth heard them.
     public func list() -> [Receiver] {
-        let fromMdns = mdns()
+        let fromMdns = liveMdns()
         lock.lock()
         let others = found.values.filter { r in !fromMdns.contains { $0.id == r.id } }
         let strength = rssi
@@ -64,7 +67,7 @@ public final class Finder {
 
     /// How each listed receiver was found, and its Bluetooth signal: {"<id>":{"via":["mdns","ble"],"rssi":-48}}.
     public func discovered() -> [String: [String: Any]] {
-        let fromMdns = Set(mdns().map(\.id))
+        let fromMdns = Set(liveMdns().map(\.id))
         lock.lock()
         defer { lock.unlock() }
         var out: [String: [String: Any]] = [:]
@@ -144,8 +147,54 @@ public final class Finder {
         }
     }
 
-    /// Receivers found other ways than mDNS go when they no longer answer (mDNS has its own removal).
+    /// mDNS's receivers but those that did not answer the last check, unless a session with one is open.
+    private func liveMdns() -> [Receiver] {
+        let all = mdns()
+        lock.lock()
+        let quiet = silent
+        lock.unlock()
+        return all.filter { !quiet.contains(Finder.key($0)) || isConnected($0.id) }
+    }
+
+    private static func key(_ r: Receiver) -> String { "\(r.address):\(r.port)" }
+
+    /// Asks each of mDNS's receivers with a connection to its port, all at once (a second at most), as `prune` does
+    /// the others; one that does not answer is left out of the list until it does again.
+    public func checkMdns(answers: (String, UInt16) -> Bool = answers) {
+        let listed = mdns().filter { !isConnected($0.id) }
+        var quiet = Set<String>()
+        let q = NSLock()
+        DispatchQueue.concurrentPerform(iterations: listed.count) { i in
+            if !answers(listed[i].address, listed[i].port) {
+                q.lock()
+                quiet.insert(Finder.key(listed[i]))
+                q.unlock()
+            }
+        }
+        lock.lock()
+        let changed = quiet != silent
+        silent = quiet
+        lock.unlock()
+        guard changed else { return }
+        let names = listed.filter { quiet.contains(Finder.key($0)) }.map(\.name)
+        log("find: not answering: " + (names.isEmpty ? "none" : names.joined(separator: ", ")))
+        onChange?()
+    }
+
+    /// `checkMdns` now and every `every` seconds, for the app's lifetime.
+    public func watchMdns(every: TimeInterval = 20) {
+        Thread.detachNewThread { [weak self] in
+            while true {
+                guard let me = self else { return }
+                me.checkMdns()
+                Thread.sleep(forTimeInterval: every)
+            }
+        }
+    }
+
+    /// Receivers found other ways than mDNS go when they no longer answer; mDNS's are checked too (`checkMdns`).
     private func prune() {
+        checkMdns()
         lock.lock()
         let quiet = found.values.filter { !isConnected($0.id) }
         lock.unlock()

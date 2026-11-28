@@ -118,6 +118,51 @@ struct State {
     lab: Option<latency::Lab>,
     /// id -> the id of the group it plays in (PROTOCOL.md 4k), for every member.
     groups: HashMap<String, String>,
+    /// mDNS's receivers that did not answer the last check (`check_mdns`). A TV switched off says no goodbye, and
+    /// Avahi keeps it until its record expires, over an hour for Android's: listed as on, it could not be turned on.
+    silent: std::collections::HashSet<String>,
+}
+
+/// Whether a found receiver is listed: not one of mDNS's that stopped answering, unless a channel to it is open.
+fn listed(s: &State, r: &Receiver) -> bool {
+    !s.silent.contains(&r.id) || s.conns.contains_key(&r.id)
+}
+
+/// Asks each receiver mDNS found, but those connected now, with a connection to its port, all at once (a second
+/// at most); those that do not answer are left out of the list until they do. True if that set changed.
+async fn check_mdns(st: &Shared) -> bool {
+    let asked: Vec<(String, String, String, u16)> = {
+        let s = st.lock().await;
+        s.found
+            .values()
+            .filter(|r| !r.service.is_empty() && !s.conns.contains_key(&r.id))
+            .map(|r| (r.id.clone(), r.name.clone(), r.address.clone(), r.port))
+            .collect()
+    };
+    let answered =
+        futures_util::future::join_all(asked.iter().map(|(_, _, a, p)| answers(a, *p))).await;
+    let quiet: Vec<(String, String)> = asked
+        .into_iter()
+        .zip(answered)
+        .filter(|(_, ok)| !ok)
+        .map(|((id, name, ..), _)| (id, name))
+        .collect();
+    let ids: std::collections::HashSet<String> = quiet.iter().map(|q| q.0.clone()).collect();
+    let mut s = st.lock().await;
+    if s.silent == ids {
+        return false;
+    }
+    let names: Vec<&str> = quiet.iter().map(|q| q.1.as_str()).collect();
+    eprintln!(
+        "[luchd] find: not answering: {}",
+        if names.is_empty() {
+            "none".into()
+        } else {
+            names.join(", ")
+        }
+    );
+    s.silent = ids;
+    true
 }
 
 async fn m_name(st: &Shared, id: &str) -> String {
@@ -253,6 +298,12 @@ impl Luch {
     /// Starts an immediate Avahi rescan, a search for other TVs and, at most every 30 s, the automatic ladder (a
     /// sweep of the LAN, then Bluetooth); results arrive via ReceiversChanged, what is tried via FindProgress.
     async fn refresh(&self, #[zbus(connection)] conn: &Connection) {
+        let (st, c) = (self.st.clone(), conn.clone());
+        tokio::spawn(async move {
+            if check_mdns(&st).await {
+                changed(&c).await;
+            }
+        });
         self.discovery.refresh();
         self.tvs.refresh.notify_one();
         let _ = self.finder.start(conn, "auto").await;
@@ -318,7 +369,9 @@ impl Luch {
         let st = self.st.lock().await;
         let all: serde_json::Map<String, Value> = st
             .found
-            .keys()
+            .values()
+            .filter(|r| listed(&st, r))
+            .map(|r| &r.id)
             .map(|id| {
                 let via: Vec<&str> = st
                     .via
@@ -1585,12 +1638,11 @@ impl Luch {
 impl Luch {
     /// Every TV with the ways to it, from the Luch receivers and the TVs found.
     async fn groups(&self) -> Vec<tv::Group> {
-        let luch: Vec<tv::Entry> = self
-            .st
-            .lock()
-            .await
+        let s = self.st.lock().await;
+        let luch: Vec<tv::Entry> = s
             .found
             .values()
+            .filter(|r| listed(&s, r))
             .map(|r| tv::Entry {
                 kind: tv::Kind::Luch,
                 id: r.id.clone(),
@@ -1601,6 +1653,7 @@ impl Luch {
                 port: r.port,
             })
             .collect();
+        drop(s);
         let others = self.tvs.devices();
         tv::group(luch.into_iter().chain(others.iter().map(tv::Entry::from)))
     }
@@ -3467,6 +3520,18 @@ async fn main() -> Result<(), Box<dyn Error>> {
             let _ = finder.start(&conn, "auto").await;
         });
     }
+    {
+        // A TV switched off stays in Avahi's cache for over an hour: checked, it leaves the list and shows as off.
+        let (st, conn) = (st.clone(), conn.clone());
+        tokio::spawn(async move {
+            loop {
+                if check_mdns(&st).await {
+                    changed(&conn).await;
+                }
+                tokio::time::sleep(Duration::from_secs(20)).await;
+            }
+        });
+    }
     let on_change = {
         let conn = conn.clone();
         move || {
@@ -3734,6 +3799,39 @@ mod tests {
             tls_port: addr.port(),
             service: String::new(),
         }
+    }
+
+    /// A TV switched off stays in Avahi's cache: the check leaves it out of the list, unless a channel to it is
+    /// open, and lists it again once it answers.
+    #[tokio::test]
+    async fn a_tv_switched_off_leaves_the_list_though_avahi_still_has_it() {
+        let on = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let off_addr = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap()
+        }; // closed again: nothing answers there
+        let st: Shared = Arc::default();
+        for (id, addr) in [("on", on.local_addr().unwrap()), ("off", off_addr)] {
+            let mut r = test_receiver(addr);
+            r.id = id.into();
+            r.service = id.into();
+            st.lock().await.found.insert(id.into(), r);
+        }
+        assert!(check_mdns(&st).await);
+        assert!(!check_mdns(&st).await, "nothing changed");
+        let s = st.lock().await;
+        let shown: Vec<&str> = s
+            .found
+            .values()
+            .filter(|r| listed(&s, r))
+            .map(|r| r.id.as_str())
+            .collect();
+        assert_eq!(shown, vec!["on"]);
+        drop(s);
+        // Back on, at the same address: listed at the next check.
+        let _back = tokio::net::TcpListener::bind(off_addr).await.unwrap();
+        assert!(check_mdns(&st).await);
+        assert!(st.lock().await.silent.is_empty());
     }
 
     /// The whole of it against a TV that asks for the code: luchd waits for the code (as Pair hands it over), both

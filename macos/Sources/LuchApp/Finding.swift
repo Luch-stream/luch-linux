@@ -31,6 +31,8 @@ final class Finding {
         // added by hand are listed.
         let noMdns = ProcessInfo.processInfo.environment["LUCH_NO_MDNS"] == "1" || Home.isolated
         finder = Finder(me: ProbeIdentity(id: me.id, name: me.name)) { noMdns ? [] : discovery.all() }
+        // A TV switched off stays in Bonjour's cache for over an hour: checked, it shows as off, with Turn On.
+        if !noMdns { finder.watchMdns() }
         direct = DirectUI(finder: finder, me: ProbeIdentity(id: me.id, name: me.name))
         // A QR code's or the TV's sound's token goes into the next hello to that receiver (PROTOCOL.md 1e).
         Connector.shared.takeToken = { [finder] id in finder.takeToken(for: id) }

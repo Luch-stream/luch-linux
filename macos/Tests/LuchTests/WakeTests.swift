@@ -89,6 +89,31 @@ final class KnownTests: XCTestCase {
         // Asleep with no way known yet: said plainly, nothing is sent.
         XCTAssertThrowsError(try finder.wake("nobody"))
     }
+
+    func testATvSwitchedOffLeavesTheListThoughBonjourStillHasIt() {
+        let f = FileManager.default.temporaryDirectory.appendingPathComponent("luch-known-off-\(getpid()).json")
+        defer { try? FileManager.default.removeItem(at: f) }
+        func tv(_ id: String, _ ip: String) -> Receiver {
+            Receiver(id: id, name: id, model: "", address: ip, interfaceName: "en0", interfaceIndex: 4, port: 47800,
+                     service: id)
+        }
+        let finder = Finder(me: ProbeIdentity(id: "s", name: "Test Mac"), known: KnownReceivers(file: f)) {
+            [tv("on", "192.168.1.5"), tv("off", "192.168.1.6")]
+        }
+        XCTAssertEqual(finder.list().map(\.id), ["on", "off"], "unchecked yet: as Bonjour says")
+        var on: Set<String> = ["192.168.1.5"]
+        finder.checkMdns { ip, _ in on.contains(ip) }
+        XCTAssertEqual(finder.list().map(\.id), ["on"])
+        XCTAssertEqual(Set(finder.discovered().keys), ["on"])
+        // A session still open keeps it listed, whatever the check said.
+        finder.isConnected = { $0 == "off" }
+        XCTAssertEqual(finder.list().map(\.id), ["on", "off"])
+        finder.isConnected = { _ in false }
+        // Back on: listed again at the next check.
+        on.insert("192.168.1.6")
+        finder.checkMdns { ip, _ in on.contains(ip) }
+        XCTAssertEqual(finder.list().map(\.id), ["on", "off"])
+    }
 }
 
 final class BluetoothTests: XCTestCase {
