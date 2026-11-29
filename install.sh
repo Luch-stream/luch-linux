@@ -24,6 +24,9 @@ sed -i "s|%h/.cargo/bin/luch-recv|$BIN/luch-recv|" "$HOME/.config/systemd/user/l
 systemctl --user daemon-reload
 if systemctl --user is-active --quiet luch-recv.service; then systemctl --user restart luch-recv.service; fi
 
+# The browser extension's way to luchd (luchd does it again on each start, for a browser installed later).
+"$BIN/luchctl" browser install >/dev/null || echo "luchctl browser install failed: the browser extension won't reach luchd"
+
 EXT="$HOME/.local/share/gnome-shell/extensions/luch@toxblh.github.io"
 if command -v gnome-shell >/dev/null 2>&1; then
     rm -rf "$EXT"

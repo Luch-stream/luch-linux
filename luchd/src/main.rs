@@ -3519,6 +3519,30 @@ async fn main() -> Result<(), Box<dyn Error>> {
     r
 }
 
+/// The browser extension's way to luchd, for every browser here, on each start: a browser installed after Luch, or
+/// an update that allows another copy of the extension (luchctl's native.rs CHROME_IDS), needs nothing done by hand.
+/// It is the luchctl next to luchd that the browsers start; without one there (a luchd run from elsewhere), none.
+fn register_browser_host() {
+    let Some(ctl) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("luchctl")))
+        .filter(|p| p.exists())
+    else {
+        return;
+    };
+    std::thread::spawn(move || {
+        let done = std::process::Command::new(&ctl)
+            .args(["browser", "install"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        if !matches!(done, Ok(s) if s.success()) {
+            eprintln!("[luchd] {} browser install failed", ctl.display());
+        }
+    });
+}
+
 async fn serve() -> Result<(), Box<dyn Error>> {
     gstreamer::init()?;
     mirror::restore_leftovers();
@@ -3528,6 +3552,7 @@ async fn serve() -> Result<(), Box<dyn Error>> {
     tokio::spawn(direct::go_back_after_restart());
     // Notification banners back on if a crash left them off (quiet.rs).
     quiet::with(|_| ());
+    register_browser_host();
     let id = sender_id()?;
     let host = short_host();
     let st = Shared::default();

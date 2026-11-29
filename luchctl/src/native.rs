@@ -241,13 +241,20 @@ pub fn manifest(path: &str, firefox: bool) -> Value {
     if firefox {
         m["allowed_extensions"] = json!(["luch@toxblh.github.io"]);
     } else {
-        m["allowed_origins"] = json!([format!("chrome-extension://{}/", CHROME_ID)]);
+        let origins: Vec<String> = CHROME_IDS
+            .iter()
+            .map(|id| format!("chrome-extension://{id}/"))
+            .collect();
+        m["allowed_origins"] = json!(origins);
     }
     m
 }
 
-/// The id Chromium gives the extension, fixed by the `key` in its manifest.json.
-pub const CHROME_ID: &str = "enoggfebgncdlpimolmheljkneecempd";
+/// The ids Chromium browsers give the extension: a copy loaded unpacked (the release's zip, the repository's folder)
+/// has the one the `key` in its manifest.json fixes; one from the Chrome Web Store has the store's. Each copy may
+/// talk to the host only when its id is here, and the same list is in luch-mac's NativeHost.swift and luch-win's
+/// browser.rs (browser-extension/store/README.md, "Extension ids").
+pub const CHROME_IDS: &[&str] = &["enoggfebgncdlpimolmheljkneecempd"];
 
 /// Where each browser looks for host manifests of the current user.
 pub fn manifest_dirs(home: &str) -> Vec<(String, bool)> {
@@ -414,10 +421,11 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        assert_eq!(
-            cr["allowed_origins"][0],
-            format!("chrome-extension://{CHROME_ID}/")
-        );
+        let origins: Vec<String> = CHROME_IDS
+            .iter()
+            .map(|id| format!("chrome-extension://{id}/"))
+            .collect();
+        assert_eq!(cr["allowed_origins"], json!(origins));
         let _ = std::fs::remove_dir_all(home);
     }
 }

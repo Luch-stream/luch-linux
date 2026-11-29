@@ -947,7 +947,7 @@ async fn run(args: &[String]) -> Result<(), String> {
                 println!("{f}");
             }
             println!(
-                "now add the Luch extension to the browser (browser-extension/ in this repository)"
+                "now add the Luch extension to the browser (browser-extension/README.md says where from)"
             );
         }
         ["latency", rest @ ..] => {

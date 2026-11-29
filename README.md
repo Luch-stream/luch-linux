@@ -210,7 +210,8 @@ terminal, luchctl asks which receiver, a pairing code and says what went wrong t
 *Show on TV* launcher asks for the files first.
 
 **From the browser.** The extension in [browser-extension/](browser-extension/README.md) puts a *To TV* button on
-every web video and the TV's controls over the page's player (`luchctl browser install` connects it to luchd).
+every web video and the TV's controls over the page's player. Each release has it as `luch-browser-extension-*`
+files; luchd connects it to itself when it starts (`luchctl browser install` by hand).
 
 **Sound on older receivers.** Android 5 and 6 cannot make the receiver's sound short: it trails the picture by
 its audio buffer (`luchctl info` says how much). `auto`, the default, then holds the picture back to match
