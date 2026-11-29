@@ -475,8 +475,68 @@
     return /\.(vtt|srt|ass|ssa)(\?|$)/i.test(pathOf(url)) || c.includes("text/vtt") || c.includes("subrip");
   }
 
+  // ---- the Luch app on this computer (the native host) ----
+
+  /** Where the Luch app comes from, by runtime.getPlatformInfo().os. */
+  const DOWNLOADS = {
+    win: "https://github.com/Luch-stream/luch-win/releases/latest",
+    mac: "https://github.com/Luch-stream/luch-mac/releases/latest",
+    linux: "https://github.com/Luch-stream/luch-linux#install",
+  };
+
+  /**
+   * What is wrong with the Luch app, from the browser's words when it cannot start the host or the host's own:
+   * "missing" (no host for this browser: the app is not installed, or was installed before this browser was),
+   * "old" (a host that does not allow this copy of the extension: an app older than the store's id), "stopped"
+   * (the host is there, the app is not running), or null for anything else.
+   */
+  function hostProblem(message) {
+    const m = String(message || "");
+    if (/forbidden|does not have permission|not allowed to use/i.test(m)) return "old";
+    if (/host not found|no such native application|is not installed/i.test(m)) return "missing";
+    if (/host has exited|not running|went away|failed to start/i.test(m)) return "stopped";
+    return null;
+  }
+
+  const HOST_TEXT = {
+    en: {
+      missing: ["Install the Luch app", "To show videos on a TV, this browser needs the free Luch app on this computer.",
+        "Already installed? Open Luch once, then restart the browser."],
+      old: ["Update the Luch app", "The Luch app on this computer is older than this extension.",
+        "Install the new one, open it once, then restart the browser."],
+      stopped: ["Open the Luch app", "Luch is installed, but it is not running.", "Open Luch, then press Try again."],
+      download: { win: "Download Luch for Windows", mac: "Download Luch for Mac", linux: "Get Luch for Linux" },
+      others: "Other systems:", retry: "Try again", toolbar: "the Luch button in the toolbar shows what to do",
+    },
+    ru: {
+      missing: ["Установите программу Luch", "Чтобы показывать видео на ТВ, браузеру нужна бесплатная программа Luch на этом компьютере.",
+        "Уже установлена? Откройте Luch один раз и перезапустите браузер."],
+      old: ["Обновите программу Luch", "Программа Luch на этом компьютере старее этого расширения.",
+        "Установите новую, откройте её один раз и перезапустите браузер."],
+      stopped: ["Откройте программу Luch", "Luch установлена, но не запущена.", "Откройте Luch и нажмите «Повторить»."],
+      download: { win: "Скачать Luch для Windows", mac: "Скачать Luch для Mac", linux: "Luch для Linux" },
+      others: "Другие системы:", retry: "Повторить", toolbar: "кнопка Luch на панели браузера подскажет, что делать",
+    },
+  };
+
+  /**
+   * The words for a hostProblem: {title, text, more, download: {os: label}, others, retry, line} (`line`: one
+   * sentence for a note over the page). Russian when `lang` is.
+   */
+  function hostText(problem, lang) {
+    const t = HOST_TEXT[/^ru/i.test(lang || "") ? "ru" : "en"];
+    const [title, text, more] = t[problem] || t.missing;
+    return { title, text, more, download: t.download, others: t.others, retry: t.retry, line: `${title}: ${t.toolbar}` };
+  }
+
+  /** The systems to offer the app for: this one first (when it is one of them), then the others. */
+  function downloadsFor(os) {
+    const all = Object.keys(DOWNLOADS);
+    return all.includes(os) ? [os].concat(all.filter((o) => o !== os)) : all;
+  }
+
   const api = { whyNoSource, noSourceText, playsDash, youtubeLink, isSegment, mediaElements, chooseVideo, qualityOf, variantLinks, sourcesOf, isSubtitle, kindOf, mimeOf, isPrivateHost, chooseVia, pickSource, castOptions, retryVia, refusal, clock,
-    positionNow, passedBack, toBase64, pump, CHUNK, WINDOW, MIME };
+    positionNow, passedBack, toBase64, pump, hostProblem, hostText, downloadsFor, CHUNK, WINDOW, MIME, DOWNLOADS };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.LuchCore = api;
 })(typeof self !== "undefined" ? self : this);

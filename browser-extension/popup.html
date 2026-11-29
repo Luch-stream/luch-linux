@@ -12,15 +12,22 @@
   button:disabled{opacity:.5;cursor:default}
   select{width:100%;margin-top:8px;background:#292a2f;color:#e3e2e8;border:1px solid #47484d;border-radius:8px;padding:5px}
   .err{color:#ffb4ab;margin-top:8px;white-space:pre-wrap}
+  .problem p{margin:0 0 8px}
+  .problem b{font-size:14px}
+  a{color:#ffba5f}
+  a.big{display:block;text-align:center;margin:10px 0;padding:9px;border-radius:10px;background:#ffba5f;color:#472a00;font-weight:600;text-decoration:none}
+  button.plain{background:#292a2f;color:#e3e2e8}
 </style>
 </head>
 <body>
   <h1>Luch</h1>
+  <div id="access" hidden></div>
   <div id="list"><small id="wait"></small></div>
   <button id="cast" disabled></button>
   <select id="relay"></select>
   <select id="site" hidden></select>
   <div class="err" id="err"></div>
+  <script src="core.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

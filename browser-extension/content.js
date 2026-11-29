@@ -175,7 +175,7 @@
 
   function chooseThen(v, list) {
     if (!list.length) return toast(RU ? "Не найдено ни одного приёмника Luch" : "No Luch receiver found");
-    menu.innerHTML = `<b>${T.choose}</b>`;
+    menu.replaceChildren(Object.assign(document.createElement("b"), { textContent: T.choose }));
     for (const r of list) {
       const b = document.createElement("button");
       b.textContent = r.name + (r.model ? ` · ${r.model}` : "");

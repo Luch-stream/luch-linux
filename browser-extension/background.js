@@ -85,10 +85,12 @@ function connect() {
   if (port) return port;
   port = B.runtime.connectNative(HOST);
   port.onMessage.addListener(onHostMessage);
-  port.onDisconnect.addListener(() => {
-    const why = (B.runtime.lastError && B.runtime.lastError.message) || "the Luch host went away";
+  port.onDisconnect.addListener((p) => {
+    // Chrome says why in runtime.lastError, Firefox in the port's own `error`.
+    const err = (p && p.error) || B.runtime.lastError;
+    const why = (err && err.message) || "the Luch host went away";
     port = null;
-    for (const [, w] of waiting) w.reject(new Error(hostHint(why)));
+    for (const [, w] of waiting) w.reject(hostHint(why));
     waiting.clear();
     // The host is gone with whatever it passed on: nothing to fetch for it any more.
     for (const [, f] of fetches) f.stop();
@@ -97,16 +99,17 @@ function connect() {
   return port;
 }
 
+/**
+ * The browser's words for a host it could not start, as one plain sentence for the page; `problem` on the error
+ * (LuchCore.hostProblem) lets the popup say more: what to install, with a link for this system.
+ */
 function hostHint(why) {
-  if (/not found|forbidden|specified native messaging host/i.test(why)) {
-    return "Luch is not set up for this browser: run `luchctl browser install` and restart the browser";
-  }
-  if (/host has exited/i.test(why)) {
-    // A Flatpak browser whose wrapper may not leave the sandbox, or luchd not running.
-    return "The Luch host stopped at once: is luchd running? A Flatpak browser also needs "
-      + "`flatpak override --user --talk-name=org.freedesktop.Flatpak <its id>` (see the extension's README)";
-  }
-  return why;
+  const problem = LuchCore.hostProblem(why);
+  if (!problem) return new Error(why);
+  const e = new Error(LuchCore.hostText(problem, navigator.language).line);
+  e.problem = problem;
+  e.why = why;
+  return e;
 }
 
 function ask(op, fields, ms = 15000) {
@@ -125,7 +128,7 @@ function ask(op, fields, ms = 15000) {
     } catch (e) {
       waiting.delete(id);
       clearTimeout(t);
-      reject(new Error(hostHint(String(e.message || e))));
+      reject(hostHint(String(e.message || e)));
     }
   });
 }
@@ -136,7 +139,8 @@ function onHostMessage(m) {
   const w = waiting.get(m.id);
   if (!w) return;
   waiting.delete(m.id);
-  if ("error" in m) w.reject(new Error(m.error));
+  // The Mac's host itself says "Luch.app is not running"; other errors (a receiver gone) are the host's to tell.
+  if ("error" in m) w.reject(/not running/i.test(m.error) ? hostHint(m.error) : new Error(m.error));
   else w.resolve(m.ok);
 }
 
@@ -446,7 +450,7 @@ B.runtime.onMessage.addListener((msg, sender, reply) => {
   };
   run().then(
     (v) => reply(Object.assign({ ok: true }, v)),
-    (e) => reply({ ok: false, error: String(e.message || e) })
+    (e) => reply({ ok: false, error: String(e.message || e), problem: e.problem || null, why: e.why || null })
   );
   return true; // answered later
 });

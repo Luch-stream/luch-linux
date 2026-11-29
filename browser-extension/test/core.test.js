@@ -201,3 +201,21 @@ test("subtitle files are told apart", () => {
   assert.ok(c.isSubtitle("https://x.example/s?id=1", "text/vtt; charset=utf-8"));
   assert.ok(!c.isSubtitle("https://x.example/a.mp4"));
 });
+
+test("the browser's words for a Luch app that is missing, too old or not running", () => {
+  // Chrome's and Firefox's own messages, and the Mac host's.
+  assert.equal(c.hostProblem("Specified native messaging host not found."), "missing");
+  assert.equal(c.hostProblem("No such native application dev.luch.host"), "missing");
+  assert.equal(c.hostProblem("Access to the specified native messaging host is forbidden."), "old");
+  assert.equal(c.hostProblem("Native host has exited."), "stopped");
+  assert.equal(c.hostProblem("Luch.app is not running"), "stopped");
+  assert.equal(c.hostProblem("bad_link"), null);
+  assert.equal(c.hostProblem("receiver not found"), null);
+  const ru = c.hostText("missing", "ru-RU");
+  assert.match(ru.title, /Установите/);
+  assert.match(c.hostText("old", "en-US").title, /Update/);
+  assert.match(c.hostText("stopped").line, /^Open the Luch app: /);
+  assert.deepEqual(c.downloadsFor("mac"), ["mac", "win", "linux"]);
+  assert.deepEqual(c.downloadsFor("cros"), ["win", "mac", "linux"]);
+  for (const os of c.downloadsFor("")) assert.match(c.DOWNLOADS[os], /^https:\/\/github\.com\/Luch-stream\//);
+});
