@@ -1256,7 +1256,9 @@ name = "luch-proto"
 version = "0.4.0"
 dependencies = [
  "ring",
+ "rustls",
  "serde_json",
+ "webpki-roots",
 ]
 
 [[package]]
