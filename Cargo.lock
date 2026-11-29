@@ -1236,7 +1236,7 @@ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
 name = "luch-kms"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "cc",
  "pkg-config",
@@ -1244,7 +1244,7 @@ dependencies = [
 
 [[package]]
 name = "luch-latency"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "qrcode",
  "rxing",
@@ -1253,7 +1253,7 @@ dependencies = [
 
 [[package]]
 name = "luch-proto"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "ring",
  "rustls",
@@ -1263,7 +1263,7 @@ dependencies = [
 
 [[package]]
 name = "luch-recv"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
@@ -1282,7 +1282,7 @@ dependencies = [
 
 [[package]]
 name = "luchctl"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
@@ -1295,7 +1295,7 @@ dependencies = [
 
 [[package]]
 name = "luchd"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "ashpd",
  "base64 0.22.1",
