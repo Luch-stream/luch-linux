@@ -9,66 +9,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// The DSN this build sends to; empty (the default) hides the button. A packager sets it with
-/// `LUCH_REPORT_DSN=... cargo build`; the same variable at run time overrides it.
-const DSN: &str = match option_env!("LUCH_REPORT_DSN") {
-    Some(d) => d,
-    None => "",
-};
 /// Each text in the event at most (its tail), and all of them: GlitchTip takes events up to 1 MB.
 const EACH: usize = 64 * 1024;
 const TOTAL: usize = 700 * 1024;
 const WAIT: Duration = Duration::from_secs(60);
 
-/// Where a DSN says events go.
-#[derive(Debug, PartialEq)]
-pub struct Dsn {
-    pub key: String,
-    /// `<scheme>://<host>/<path>/api/<project>/envelope/`.
-    pub url: String,
-}
-
-impl Dsn {
-    /// `https://<public_key>@<host>[:port][/path]/<project_id>`.
-    pub fn parse(dsn: &str) -> Result<Dsn, String> {
-        let bad = || format!("not a DSN: {dsn}");
-        let (scheme, rest) = dsn.trim().split_once("://").ok_or_else(bad)?;
-        if scheme != "https" && scheme != "http" {
-            return Err(bad());
-        }
-        let (key, rest) = rest.split_once('@').ok_or_else(bad)?;
-        // A secret after the key (key:secret) is the old form; the key alone authenticates.
-        let key = key.split(':').next().unwrap_or("");
-        let (host, path) = rest.split_once('/').ok_or_else(bad)?;
-        let path = path.trim_end_matches('/');
-        let (prefix, project) = match path.rsplit_once('/') {
-            Some((p, id)) => (format!("/{p}"), id),
-            None => (String::new(), path),
-        };
-        if key.is_empty()
-            || host.is_empty()
-            || project.is_empty()
-            || !project.bytes().all(|b| b.is_ascii_digit())
-        {
-            return Err(bad());
-        }
-        Ok(Dsn {
-            key: key.to_string(),
-            url: format!("{scheme}://{host}{prefix}/api/{project}/envelope/"),
-        })
-    }
-}
-
-/// The DSN to send to: `LUCH_REPORT_DSN` when set, else the build's; None when sending is off.
-pub fn dsn() -> Option<Dsn> {
-    let d = std::env::var("LUCH_REPORT_DSN").unwrap_or_else(|_| DSN.to_string());
-    if d.trim().is_empty() {
-        return None;
-    }
-    Dsn::parse(&d)
-        .map_err(|e| eprintln!("[luchd] report: {e}"))
-        .ok()
-}
+/// The DSN (`LUCH_REPORT_DSN`, built in or at run time; empty hides the button), the envelope and its dates are
+/// the automatic crash reports' (luch_proto::crash).
+pub use luch_proto::crash::{dsn, envelope, utc, Dsn};
 
 /// What a report made by this luchd holds for its event, all as redacted as the file.
 #[derive(Clone)]
@@ -103,42 +51,6 @@ fn made(path: &Path) -> Option<Made> {
 /// "LUCH-" and the event id's first 8 hex digits: what the person tells in a chat, and finds the event by.
 pub fn number(event_id: &str) -> String {
     format!("LUCH-{}", event_id[..8.min(event_id.len())].to_uppercase())
-}
-
-/// A Sentry envelope: the header line, then each item's header (with its payload's `length`) and payload.
-pub fn envelope(header: &Value, items: &[(Value, &[u8])]) -> Vec<u8> {
-    let mut out = header.to_string().into_bytes();
-    out.push(b'\n');
-    for (h, payload) in items {
-        let mut h = h.clone();
-        h["length"] = json!(payload.len());
-        out.extend(h.to_string().as_bytes());
-        out.push(b'\n');
-        out.extend(*payload);
-        out.push(b'\n');
-    }
-    out
-}
-
-/// `2026-01-02T03:04:05Z` for a unix time.
-pub fn utc(secs: u64) -> String {
-    let (days, s) = ((secs / 86400) as i64, secs % 86400);
-    // Days to a civil date (H. Hinnant's algorithm).
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
-    format!(
-        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
-        s / 3600,
-        s / 60 % 60,
-        s % 60
-    )
 }
 
 /// At most `max` bytes of `s`'s end, from a char boundary.
@@ -243,11 +155,7 @@ async fn post(http: &reqwest::Client, dsn: &Dsn, body: Vec<u8>) -> Result<(), St
         .post(&dsn.url)
         .header(
             "X-Sentry-Auth",
-            format!(
-                "Sentry sentry_version=7, sentry_key={}, sentry_client=luch/{}",
-                dsn.key,
-                env!("CARGO_PKG_VERSION")
-            ),
+            dsn.auth(concat!("luch/", env!("CARGO_PKG_VERSION"))),
         )
         .header("Content-Type", "application/x-sentry-envelope")
         .timeout(WAIT)
@@ -383,64 +291,6 @@ pub(crate) mod tests {
             out.push((h, payload));
         }
         (header, out)
-    }
-
-    #[test]
-    fn a_dsn_names_the_key_and_the_envelope_endpoint() {
-        assert_eq!(
-            Dsn::parse("https://0123abcd@reports.example.org/7").unwrap(),
-            Dsn {
-                key: "0123abcd".into(),
-                url: "https://reports.example.org/api/7/envelope/".into()
-            }
-        );
-        assert_eq!(
-            Dsn::parse("http://k:secret@127.0.0.1:8000/glitchtip/12/").unwrap(),
-            Dsn {
-                key: "k".into(),
-                url: "http://127.0.0.1:8000/glitchtip/api/12/envelope/".into()
-            }
-        );
-        for bad in [
-            "",
-            "reports.example.org/7",
-            "https://reports.example.org/7",
-            "https://k@reports.example.org",
-            "https://k@reports.example.org/seven",
-            "ftp://k@reports.example.org/7",
-        ] {
-            assert!(Dsn::parse(bad).is_err(), "{bad}");
-        }
-    }
-
-    /// The same bytes as the Mac's ReportSenderTests (the senders frame envelopes alike).
-    #[test]
-    fn an_envelope_frames_each_item_with_its_length() {
-        let header =
-            json!({"event_id": "0123456789abcdef0123456789abcdef", "sent_at": utc(1_767_323_045)});
-        let b = envelope(
-            &header,
-            &[
-                (json!({"type": "event"}), br#"{"a":1}"#),
-                (
-                    json!({"type": "attachment", "filename": "r.zip"}),
-                    b"PK\x03\x04\n\n",
-                ),
-            ],
-        );
-        assert_eq!(
-            b,
-            b"{\"event_id\":\"0123456789abcdef0123456789abcdef\",\"sent_at\":\"2026-01-02T03:04:05Z\"}\n\
-              {\"length\":7,\"type\":\"event\"}\n{\"a\":1}\n\
-              {\"filename\":\"r.zip\",\"length\":6,\"type\":\"attachment\"}\nPK\x03\x04\n\n\n"
-        );
-    }
-
-    #[test]
-    fn utc_dates() {
-        assert_eq!(utc(0), "1970-01-01T00:00:00Z");
-        assert_eq!(utc(951_868_799), "2000-02-29T23:59:59Z");
-        assert_eq!(utc(1_767_323_045), "2026-01-02T03:04:05Z");
     }
 
     #[test]

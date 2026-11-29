@@ -312,6 +312,10 @@ fn picture(
         }
         if let Some((e, from_sink)) = player.error() {
             eprintln!("[luch-recv] picture: {e}");
+            // A window closed by its person is no failure.
+            if !from_sink {
+                luch_proto::crash::error("picture", &e);
+            }
             end(
                 &out,
                 if from_sink {
@@ -381,6 +385,7 @@ fn sound(
             if let Some(p) = &player {
                 if let Some((e, _)) = p.error() {
                     eprintln!("[luch-recv] sound: {e}");
+                    luch_proto::crash::error("sound", &e);
                     if let Some(o) = out {
                         end(o, "decoder_failed", alive);
                     }

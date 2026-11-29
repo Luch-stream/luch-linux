@@ -1386,6 +1386,7 @@ fn wire(
                     let report = |e: String| {
                         if !warned.swap(true, Ordering::Relaxed) {
                             eprintln!("[luchd] video: {e}");
+                            luch_proto::crash::error("video", &e);
                         }
                     };
                     let frame = match dmabuf_of(&sample) {

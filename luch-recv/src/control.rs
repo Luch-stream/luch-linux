@@ -461,6 +461,8 @@ impl Conn {
             .filter(|n| !n.trim().is_empty())
             .map(|n| n.chars().take(64).collect())
             .unwrap_or_else(|| self.ip());
+        // Senders are named after people: kept out of crash reports.
+        luch_proto::crash::private(&self.name);
         eprintln!(
             "[luch-recv] hello from {} {} app={}{}",
             self.name,
@@ -790,6 +792,7 @@ impl Conn {
             }
             Err(e) => {
                 eprintln!("[luch-recv] {}: cannot start: {e}", self.name);
+                luch_proto::crash::error("session", &format!("cannot start: {e}"));
                 self.send(json!({"t": "error", "code": "start_failed", "detail": e}));
             }
         }

@@ -2460,6 +2460,10 @@ async fn start_mirror(
     }
     let (c, r, welcome) = {
         let s = st.lock().await;
+        // Receivers are named after rooms and people: none of these names goes into a crash report.
+        for f in s.found.values() {
+            luch_proto::crash::private(&f.name);
+        }
         (
             s.conns.get(id).cloned(),
             s.found.get(id).cloned(),
@@ -2619,7 +2623,10 @@ async fn start_mirror(
                     .await;
                 }
             }
-            Err(e) => eprintln!("[luchd] {name}: mirroring failed: {e}"),
+            Err(e) => {
+                eprintln!("[luchd] {name}: mirroring failed: {e}");
+                luch_proto::crash::error("session", &format!("mirroring failed: {e}"));
+            }
         }
         {
             let mut s = st.lock().await;
@@ -3458,6 +3465,16 @@ fn short_host() -> String {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
+    // A panic on any thread, and the failures below, reach the developers by themselves (luch_proto::crash).
+    luch_proto::crash::install("luchd", env!("CARGO_PKG_VERSION"));
+    let r = serve().await;
+    if let Err(e) = &r {
+        luch_proto::crash::error("startup", &e.to_string());
+    }
+    r
+}
+
+async fn serve() -> Result<(), Box<dyn Error>> {
     gstreamer::init()?;
     mirror::restore_leftovers();
     mirror::restore_audio();

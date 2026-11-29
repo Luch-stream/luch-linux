@@ -24,6 +24,8 @@ LUCH_RECV_VIDEO_SINK / LUCH_RECV_AUDIO_SINK replace autovideosink / autoaudiosin
 LUCH_RECV_DEBUG=1 prints every datagram.";
 
 fn main() {
+    // Crashes and failures reach the developers by themselves (luch_proto::crash; `luchctl reports auto off`).
+    luch_proto::crash::install("luch-recv", env!("CARGO_PKG_VERSION"));
     let args: Vec<String> = std::env::args().skip(1).collect();
     let dir = luch_recv::config_dir();
     match args.first().map(String::as_str) {
@@ -128,6 +130,8 @@ fn main() {
             Ok(r) => r.wait().await,
             Err(e) => {
                 eprintln!("[luch-recv] cannot listen: {e}");
+                luch_proto::crash::error("startup", &format!("cannot listen: {e}"));
+                luch_proto::crash::wait(std::time::Duration::from_secs(3));
                 std::process::exit(1)
             }
         }

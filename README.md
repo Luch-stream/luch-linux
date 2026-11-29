@@ -215,6 +215,12 @@ issue for the receiver's project. Nothing is sent anywhere unless you file it.
 tell in a chat. Only when you press it; the button is there only in a build given an address: `LUCH_REPORT_DSN=<DSN>`
 when building luchd, or in its environment (docs/dbus.md, `SendReport`).
 
+**Automatic crash reports.** In a build with that address, luchd, luchctl and luch-recv also send their crashes
+and the failures that end a session (the encoder did not start, a decoder failed) by themselves: what failed, where
+in the code, the program's version, the OS, its version and the CPU architecture. Never logs, files, user, computer
+or TV names, home directories or addresses, at most once an hour for the same failure and 30 a day.
+`luchctl reports auto off` turns it off ([docs/crash-reports.md](docs/crash-reports.md)).
+
 **Turning a receiver on.** luchd remembers every receiver it has connected to, so it can turn one on that is off
 (Quick Settings: **Turn on …**, or `luchctl wake`). Nothing goes through the internet; there are two ways, and luchd
 tries every one it knows for that receiver:

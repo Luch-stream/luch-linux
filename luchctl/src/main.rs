@@ -91,7 +91,7 @@ trait Luch1 {
 
 const USAGE: &str = "usage: luchctl [--pick] [list | refresh | find [auto|all|mdns,scan,ble,sound,qr,direct] | add <link|host[:port]> | connect [r] | disconnect [r] | mirror [r] [fast|monitor|window|virtual] | stop [r] | stats [r] | watch | id
                 | direct [r] | direct off
-                | info [r] | audio [r] auto|on|off|sync | reports | report <n> [open|dismiss]
+                | info [r] | audio [r] auto|on|off|sync | reports | report <n> [open|dismiss] | reports auto [on|off]
                 | report [--keep-names] [--send] [what happened]
                 | known | wake [r] | wake <r> learn | wake <r> mac|ble <value>|off | sleep [r]
                 | cast [r] <file|link>... [--title T] [--start m:ss] [--sub file] [--relay] [--paused]
@@ -128,6 +128,9 @@ const USAGE: &str = "usage: luchctl [--pick] [list | refresh | find [auto|all|md
        report: one file in Downloads with the logs of this computer and of the receivers in use, what they are and
        what happened, to hand over (a chat, an issue); addresses and names are replaced unless --keep-names;
        --send also sends it to the developers (no account; when this build has a report address) and says its number
+       reports auto: whether crashes and failures of luchd, luchctl and luch-recv go to the developers by themselves
+       (on by default in a build with a report address): what failed, where in the code, the OS and its version, no
+       logs, names or addresses
        web: the browsers allowed to watch this screen (luchd's web receiver), and the one waiting to be allowed
        latency: photon-to-photon latency with a phone filming both screens at 240 fps (docs/latency-lab.md)
        group: several receivers in step, the first one shows the picture; role video|audio|both (first: both, others:
@@ -1197,7 +1200,19 @@ async fn tui(p: &Luch1Proxy<'_>) -> zbus::Result<()> {
 
 #[tokio::main]
 async fn main() {
+    luch_proto::crash::install("luchctl", env!("CARGO_PKG_VERSION"));
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // The switch is a file every Luch program reads: no luchd needed.
+    if args.len() >= 2 && args[0] == "reports" && args[1] == "auto" {
+        match reports_auto(&args[2..]) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("luchctl: {e}");
+                std::process::exit(2);
+            }
+        }
+        return;
+    }
     // Started by a browser for the extension: Chromium passes the extension's origin, Firefox the manifest's path
     // and the extension's id.
     if args
@@ -1275,6 +1290,27 @@ async fn main() {
         }
         std::process::exit(1);
     }
+}
+
+/// `reports auto [on|off]`: turns automatic crash reports on or off, and says what they are now.
+fn reports_auto(rest: &[String]) -> Result<String, String> {
+    use luch_proto::crash;
+    match rest {
+        [] => {}
+        [w] if w == "on" || w == "off" => {
+            crash::set_enabled(w == "on").map_err(|e| e.to_string())?
+        }
+        _ => return Err("reports auto [on|off]".into()),
+    }
+    Ok(format!(
+        "automatic crash reports: {}{}",
+        if crash::enabled() { "on" } else { "off" },
+        if crash::available() {
+            ""
+        } else {
+            " (this build sends them nowhere: no LUCH_REPORT_DSN)"
+        }
+    ))
 }
 
 /// The receiver in luchd's "asks for pairing ... `luchctl pair <id>`" refusal.
