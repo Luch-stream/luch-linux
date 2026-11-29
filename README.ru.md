@@ -2,7 +2,7 @@
 
 # Луч — передатчик для Linux
 
-[English version](README.md) · Приёмник: [luch-android](https://github.com/Toxblh/luch-android) · Отправитель для Windows: [luch-win](https://github.com/Luch-stream/luch-win)
+[English version](README.md) · Приёмник: [luch-android](https://github.com/Toxblh/luch-android) · Отправитель для Windows: [luch-win](https://github.com/Luch-stream/luch-win) · macOS и iOS: [luch-mac](https://github.com/Luch-stream/luch-mac)
 
 Луч транслирует рабочий стол Linux на Android TV или проектор с задержкой как у стриминга игр, а
 не как у обычной трансляции экрана. Это маленькая, встроенная в систему версия идеи
@@ -25,7 +25,6 @@ Sunshine/Moonlight: служба находит приёмники в локал
 | `luch-latency` | Лаборатория задержки: тестовая картинка и анализ видео обоих экранов с телефона на 240 fps ([docs/latency-lab.md](docs/latency-lab.md)). |
 | `gnome-extension/` | Переключатель «Луч» в быстрых настройках GNOME Shell. |
 | `docs/dbus.ru.md` | Описание D-Bus API. |
-| `macos/` | Отправитель для macOS: захват ScreenCaptureKit, H.264 или HEVC через VideoToolbox с выбором по взвешенной оценке, системный звук Opus, размер под экран клиента, приложение в меню-баре и `luchctl`. См. [macos/README.md](macos/README.md). |
 
 ![luchctl: приёмники и задержка в реальном времени](docs/img/luchctl.png)
 

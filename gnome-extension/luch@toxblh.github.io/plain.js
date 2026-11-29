@@ -1,6 +1,6 @@
 // luchd's refusals in plain words: what happened and what to do now, in Russian or English. luchd answers in short
 // technical English ("receiver went away", "portal: ... Cancelled"), which says nothing to most people and nothing at
-// all in a Russian menu. The kinds are the same as the Mac app's (macos/Sources/LuchEngine/Plain.swift): both are
+// all in a Russian menu. The kinds are the same as the Mac app's (luch-mac's Sources/LuchEngine/Plain.swift): both are
 // tested against tests/problems.json.
 // SPDX-License-Identifier: GPL-3.0-or-later
 

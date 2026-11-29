@@ -2,7 +2,7 @@
 
 # Luch — Linux sender
 
-[Русская версия](README.ru.md) · Receiver: [luch-android](https://github.com/Toxblh/luch-android) · Windows sender: [luch-win](https://github.com/Luch-stream/luch-win)
+[Русская версия](README.ru.md) · Receiver: [luch-android](https://github.com/Toxblh/luch-android) · Windows sender: [luch-win](https://github.com/Luch-stream/luch-win) · macOS and iOS: [luch-mac](https://github.com/Luch-stream/luch-mac)
 
 Luch («ray» in Russian) mirrors a Linux desktop to an Android TV / projector with the latency of
 game streaming, not of screen casting. It is a small, system-integrated take on the
@@ -25,7 +25,6 @@ Measured on an Intel Arrow Lake laptop → XGIMI MoGo 4 Laser over Wi‑Fi, full
 | `luch-latency` | The latency lab: the test pattern, and the analyser of a phone's 240 fps video of both screens ([docs/latency-lab.md](docs/latency-lab.md)). |
 | `gnome-extension/` | GNOME Shell Quick Settings toggle «Luch». |
 | `docs/dbus.md` | D-Bus API reference. |
-| `macos/` | macOS sender: ScreenCaptureKit capture, VideoToolbox H.264 or HEVC chosen by a weighted grade, Opus system audio, a size that follows the client, a menu bar app and `luchctl`. See [macos/README.md](macos/README.md). |
 
 ![luchctl: receivers and live latency](docs/img/luchctl.png)
 
