@@ -96,7 +96,8 @@ async fn tv(answer: Option<Answer>) -> Tv {
             media: player::Config {
                 video_sink: "fakesink".into(),
                 audio_sink: "fakesink".into(),
-                window: Some((640, 360)),
+                // Smaller than the test picture: the window is scaled down to it.
+                window: Some((200, 100)),
                 audio_buffer_ms: 20,
             },
         },
