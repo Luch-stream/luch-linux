@@ -19,7 +19,8 @@ Requires: pipewire
 Luch mirrors a Linux screen to an Android TV or a projector with game-streaming
 latency. luchd is the user daemon (D-Bus dev.luch.Luch1), luchctl is the command
 line front-end, luch-kms captures the KMS scanout for the lowest-latency mode.
-luch-recv is a receiver: it shows the screen of another sender in a window.
+luch-recv is a receiver: it shows the screen of another sender in a window and
+plays its sound (the user service luch-recv.service, off until switched on).
 
 %prep
 %setup
@@ -36,6 +37,9 @@ install -Dm755 target/release/luch-kms %buildroot%_bindir/luch-kms
 install -Dm755 target/release/luch-recv %buildroot%_bindir/luch-recv
 mkdir -p %buildroot%_userunitdir
 sed 's|%%h/.cargo/bin/luchd|%_bindir/luchd|' contrib/luchd.service > %buildroot%_userunitdir/luchd.service
+%_userunitdir/luch-recv.service
+# Not in the preset: receiving is switched on by its person (GNOME's menu, luchctl receive on).
+sed 's|%%h/.cargo/bin/luch-recv|%_bindir/luch-recv|' contrib/luch-recv.service > %buildroot%_userunitdir/luch-recv.service
 install -Dm644 /dev/stdin %buildroot%_prefix/lib/systemd/user-preset/90-luch.preset <<< 'enable luchd.service'
 # "Show on TV" from the file managers (README.md, "From the file manager").
 install -Dm644 assets/luch.svg %buildroot%_iconsdir/hicolor/scalable/apps/luch.svg
@@ -56,6 +60,7 @@ setcap cap_sys_admin+ep %_bindir/luch-kms || :
 %_bindir/luch-kms
 %_bindir/luch-recv
 %_userunitdir/luchd.service
+%_userunitdir/luch-recv.service
 %_prefix/lib/systemd/user-preset/90-luch.preset
 %_iconsdir/hicolor/scalable/apps/luch.svg
 %_desktopdir/dev.luch.*.desktop
