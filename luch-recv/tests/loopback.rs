@@ -1,0 +1,640 @@
+//! The receiver against a sender made of the same parts luchd is made of (luch-proto's commitments, sealing and
+//! shards), over 127.0.0.1: pairing with the code shown, a paired sender let in at once, a sealed session whose
+//! picture and sound are decoded, sound only, and the plain port's Allow. GStreamer's fake sinks stand in for the
+//! window and the speakers. Tests that need an H.264 encoder and decoder say so and pass when there is none.
+
+use gstreamer as gst;
+use gstreamer::prelude::*;
+use gstreamer_app as gst_app;
+use luch_proto::{
+    crypt::{
+        self, commitment, fingerprint, hex, unhex, Fingerprint, Seal, NONCE, RECEIVER, SENDER, TAG,
+    },
+    wire::{self, F_CONFIG, F_IDR, KIND_AUDIO, KIND_VIDEO, SHARD},
+};
+use luch_recv::{
+    desktop::{Answer, Asked, Prompt},
+    player, Options, Running,
+};
+use serde_json::{json, Value};
+use std::{
+    net::{SocketAddr, UdpSocket},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
+    net::TcpStream,
+    sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender},
+    time::timeout,
+};
+use tokio_rustls::rustls::{
+    self,
+    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime},
+    DigitallySignedStruct, SignatureScheme,
+};
+
+// ---------- the person at the receiver ----------
+
+/// Shows codes to the test and answers questions as told.
+struct Person {
+    codes: UnboundedSender<String>,
+    answer: Mutex<Option<Answer>>,
+    told: Mutex<Vec<String>>,
+}
+
+impl Prompt for Person {
+    fn code(&self, _sender: &str, code: &str) -> Asked {
+        let _ = self.codes.send(code.to_string());
+        Asked::new(None).0
+    }
+    fn ask(&self, _sender: &str, _question: &str) -> Option<Asked> {
+        let a = (*self.answer.lock().unwrap())?;
+        let (asked, tx) = Asked::new(None);
+        let _ = tx.send(a);
+        Some(asked)
+    }
+    fn tell(&self, _key: &str, summary: &str, body: &str) {
+        self.told
+            .lock()
+            .unwrap()
+            .push(format!("{summary} | {body}"));
+    }
+}
+
+struct Tv {
+    running: Running,
+    person: Arc<Person>,
+    codes: UnboundedReceiver<String>,
+    dir: std::path::PathBuf,
+}
+
+impl Drop for Tv {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+async fn tv(answer: Option<Answer>) -> Tv {
+    let dir = std::env::temp_dir().join(format!("luch-recv-test-{}", uuid::Uuid::new_v4()));
+    let (tx, codes) = unbounded_channel();
+    let person = Arc::new(Person {
+        codes: tx,
+        answer: Mutex::new(answer),
+        told: Mutex::new(vec![]),
+    });
+    let running = luch_recv::start(
+        Options {
+            dir: dir.clone(),
+            name: "Living room TV".into(),
+            allow_plain: false,
+            announce: false,
+            listen: [127, 0, 0, 1].into(),
+            plain_port: 0,
+            tls_port: 0,
+            media: player::Config {
+                video_sink: "fakesink".into(),
+                audio_sink: "fakesink".into(),
+                window: Some((640, 360)),
+                audio_buffer_ms: 20,
+            },
+        },
+        person.clone(),
+    )
+    .await
+    .unwrap();
+    Tv {
+        running,
+        person,
+        codes,
+        dir,
+    }
+}
+
+// ---------- the sender ----------
+
+#[derive(Debug)]
+struct AnyTv(Mutex<Option<Fingerprint>>);
+
+fn algs() -> rustls::crypto::WebPkiSupportedAlgorithms {
+    rustls::crypto::ring::default_provider().signature_verification_algorithms
+}
+
+impl ServerCertVerifier for AnyTv {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        _: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        *self.0.lock().unwrap() = Some(fingerprint(end_entity));
+        Ok(ServerCertVerified::assertion())
+    }
+    fn verify_tls12_signature(
+        &self,
+        m: &[u8],
+        c: &CertificateDer<'_>,
+        d: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(m, c, d, &algs())
+    }
+    fn verify_tls13_signature(
+        &self,
+        m: &[u8],
+        c: &CertificateDer<'_>,
+        d: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(m, c, d, &algs())
+    }
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        algs().supported_schemes()
+    }
+}
+
+struct Laptop {
+    cert: CertificateDer<'static>,
+    key: Vec<u8>,
+    fp: Fingerprint,
+}
+
+impl Laptop {
+    fn new() -> Laptop {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(Vec::<String>::new())
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        Laptop {
+            fp: fingerprint(cert.der()),
+            cert: cert.der().clone(),
+            key: key.serialize_der(),
+        }
+    }
+}
+
+type Rd = BufReader<Box<dyn AsyncRead + Send + Unpin>>;
+type Wr = Box<dyn AsyncWrite + Send + Unpin>;
+
+struct Channel {
+    rd: Rd,
+    wr: Wr,
+    tv_fp: Option<Fingerprint>,
+}
+
+impl Channel {
+    async fn tls(port: u16, me: &Laptop) -> Channel {
+        let seen = Arc::new(AnyTv(Mutex::new(None)));
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(seen.clone())
+        .with_client_auth_cert(
+            vec![me.cert.clone()],
+            PrivateKeyDer::try_from(me.key.clone()).unwrap(),
+        )
+        .unwrap();
+        let s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+            .connect(
+                ServerName::IpAddress(std::net::Ipv4Addr::LOCALHOST.into()),
+                s,
+            )
+            .await
+            .unwrap();
+        let tv_fp = *seen.0.lock().unwrap();
+        let (r, w) = tokio::io::split(tls);
+        Channel {
+            rd: BufReader::new(Box::new(r)),
+            wr: Box::new(w),
+            tv_fp,
+        }
+    }
+
+    async fn plain(port: u16) -> Channel {
+        let s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let (r, w) = s.into_split();
+        Channel {
+            rd: BufReader::new(Box::new(r)),
+            wr: Box::new(w),
+            tv_fp: None,
+        }
+    }
+
+    async fn send(&mut self, v: Value) {
+        self.wr
+            .write_all(luch_proto::control::line(&v).as_bytes())
+            .await
+            .unwrap();
+        self.wr.flush().await.unwrap();
+    }
+
+    /// The next line; None when the receiver closed the connection.
+    async fn recv(&mut self) -> Option<Value> {
+        let mut l = String::new();
+        let n = timeout(Duration::from_secs(10), self.rd.read_line(&mut l))
+            .await
+            .expect("the receiver answers within 10 s")
+            .ok()?;
+        (n > 0).then(|| serde_json::from_str(&l).unwrap())
+    }
+
+    /// The next message of type `t`, skipping stats, pings and keyframe requests.
+    async fn until(&mut self, t: &str) -> Value {
+        loop {
+            let v = self
+                .recv()
+                .await
+                .unwrap_or_else(|| panic!("closed before {t}"));
+            if v["t"] == t {
+                return v;
+            }
+            assert!(
+                ["stats", "ping", "keyframe"].contains(&v["t"].as_str().unwrap_or("")),
+                "expected {t}, got {v}"
+            );
+        }
+    }
+
+    async fn hello(&mut self, v: u32, pair: bool) {
+        let mut h = json!({"t": "hello", "v": v, "id": "laptop-id", "name": "Linux Laptop", "app": "luchd/test",
+            "want": ["mirror"]});
+        if pair {
+            h["pair"] = json!(true);
+        }
+        self.send(h).await;
+    }
+
+    /// The sender's half of the code check, as luchd's pair::code_check does it.
+    async fn code_check(&mut self, code: &[u8], me: &Fingerprint) -> Result<(), String> {
+        let tv = self.tv_fp.unwrap();
+        for (round, &digit) in code.iter().enumerate() {
+            let nonce = crypt::random::<NONCE>().unwrap();
+            self.send(json!({"t": "pair_commit", "round": round,
+                "c": hex(&commitment(SENDER, round, digit, &nonce, me, &tv))}))
+                .await;
+            let theirs = self.recv().await.ok_or("closed")?;
+            if theirs["t"] != "pair_commit" {
+                return Err(theirs.to_string());
+            }
+            self.send(json!({"t": "pair_open", "round": round, "n": hex(&nonce)}))
+                .await;
+            let open = self.recv().await.ok_or("closed")?;
+            if open["t"] != "pair_open" {
+                return Err(open.to_string());
+            }
+            let n = unhex(open["n"].as_str().unwrap()).unwrap();
+            let c = unhex(theirs["c"].as_str().unwrap()).unwrap();
+            if commitment(RECEIVER, round, digit, &n, me, &tv)[..] != c[..] {
+                return Err("the receiver's opening is wrong".into());
+            }
+        }
+        let paired = self.recv().await.ok_or("closed")?;
+        if paired["t"] != "paired" {
+            return Err(paired.to_string());
+        }
+        Ok(())
+    }
+}
+
+/// Pairs `me` with the receiver: hello, the code the person reads off the screen, six rounds, the welcome.
+async fn pair(tv: &mut Tv, me: &Laptop) -> Channel {
+    let mut c = Channel::tls(tv.running.tls_port, me).await;
+    c.hello(1, true).await;
+    let step = c.recv().await.unwrap();
+    assert_eq!(step, json!({"t": "pair", "step": "code", "digits": 6}));
+    let code = timeout(Duration::from_secs(5), tv.codes.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(code.len(), 6);
+    c.code_check(code.as_bytes(), &me.fp).await.unwrap();
+    let w = c.recv().await.unwrap();
+    assert_eq!(w["t"], "welcome");
+    assert_eq!(w["v"], 1);
+    c
+}
+
+/// Frames as a sender sends them: sealed as a whole when there is a key, then cut into shards.
+struct Media {
+    sock: UdpSocket,
+    to: SocketAddr,
+    seal: Option<Seal>,
+    seq: u32,
+}
+
+impl Media {
+    fn new(ready: &Value, port_key: &str) -> Media {
+        use base64::Engine;
+        let seal = ready["key"].as_str().map(|k| {
+            let k = base64::engine::general_purpose::STANDARD.decode(k).unwrap();
+            Seal::new(&k).unwrap()
+        });
+        let port = ready[port_key].as_u64().unwrap() as u16;
+        Media {
+            sock: UdpSocket::bind("127.0.0.1:0").unwrap(),
+            to: SocketAddr::from(([127, 0, 0, 1], port)),
+            seal,
+            seq: 0,
+        }
+    }
+
+    fn send(&mut self, kind: u8, flags: u8, data: &[u8]) {
+        self.seq += 1;
+        let pts = self.seq.wrapping_mul(5000);
+        let body = match &self.seal {
+            Some(s) => {
+                let len = data.len() + TAG;
+                let h = wire::header(
+                    kind,
+                    flags,
+                    0,
+                    len.div_ceil(SHARD).max(1) as u16,
+                    self.seq,
+                    pts,
+                    len as u32,
+                    20,
+                );
+                s.seal(&h, data)
+            }
+            None => data.to_vec(),
+        };
+        for (h, chunk) in wire::shards(kind, flags, self.seq, pts, 20, &body) {
+            let mut p = h.to_vec();
+            p.extend_from_slice(chunk);
+            self.sock.send_to(&p, self.to).unwrap();
+        }
+    }
+}
+
+// ---------- test media ----------
+
+fn has(elements: &[&str]) -> bool {
+    gst::init().unwrap();
+    let missing: Vec<&&str> = elements
+        .iter()
+        .filter(|e| gst::ElementFactory::find(e).is_none())
+        .collect();
+    if !missing.is_empty() {
+        eprintln!("skipped: no {missing:?} here (gstreamer1.0-plugins-ugly, -bad, -libav)");
+    }
+    missing.is_empty()
+}
+
+/// Buffers of a GStreamer pipeline ending in `appsink name=out`, and whether each is a key frame.
+fn pull(desc: &str) -> Vec<(Vec<u8>, bool)> {
+    gst::init().unwrap();
+    let p = gst::parse::launch(desc)
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+    let sink = p
+        .by_name("out")
+        .unwrap()
+        .downcast::<gst_app::AppSink>()
+        .unwrap();
+    p.set_state(gst::State::Playing).unwrap();
+    let mut out = vec![];
+    while let Ok(s) = sink.pull_sample() {
+        let b = s.buffer().unwrap();
+        let key = !b.flags().contains(gst::BufferFlags::DELTA_UNIT);
+        out.push((b.map_readable().unwrap().to_vec(), key));
+    }
+    p.set_state(gst::State::Null).unwrap();
+    out
+}
+
+fn h264(frames: u32) -> Vec<(Vec<u8>, bool)> {
+    pull(&format!(
+        "videotestsrc num-buffers={frames} ! video/x-raw,width=320,height=240,framerate=30/1 ! \
+         x264enc tune=zerolatency speed-preset=ultrafast key-int-max=15 bframes=0 ! \
+         video/x-h264,stream-format=byte-stream,alignment=au,profile=baseline ! appsink name=out sync=false"
+    ))
+}
+
+/// Opus as luchd sends it: 5 ms packets of 48 kHz stereo.
+fn opus(packets: u32) -> Vec<(Vec<u8>, bool)> {
+    pull(&format!(
+        "audiotestsrc num-buffers={packets} samplesperbuffer=240 ! audio/x-raw,rate=48000,channels=2 ! \
+         opusenc audio-type=restricted-lowdelay frame-size=5 ! appsink name=out sync=false"
+    ))
+}
+
+/// Stats until one says `ok`, at most 10 s.
+async fn stats_until(c: &mut Channel, ok: impl Fn(&Value) -> bool) -> Value {
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let v = c.recv().await.expect("stats");
+            if v["t"] == "stats" && ok(&v) {
+                return v;
+            }
+        }
+    })
+    .await
+    .expect("stats that show it decoded")
+}
+
+// ---------- the tests ----------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sender_pairs_with_the_code_and_is_let_in_at_once_after() {
+    let mut tv = tv(None).await;
+    let me = Laptop::new();
+    drop(pair(&mut tv, &me).await);
+    assert!(tv
+        .person
+        .told
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|t| t.contains("Paired with Linux Laptop")));
+
+    let mut c = Channel::tls(tv.running.tls_port, &me).await;
+    c.hello(1, false).await;
+    let w = c.recv().await.unwrap();
+    assert_eq!(w["t"], "welcome", "paired: straight in, nothing asked");
+    assert_eq!(w["tls_port"], tv.running.tls_port);
+    assert!(
+        tv.codes.try_recv().is_err(),
+        "no code shown the second time"
+    );
+    let paired = std::fs::read_to_string(tv.dir.join("paired.json")).unwrap();
+    assert!(paired.contains(&hex(&me.fp)) && paired.contains("Linux Laptop"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wrong_code_is_refused_and_nothing_is_pinned() {
+    let mut tv = tv(None).await;
+    let me = Laptop::new();
+    let mut c = Channel::tls(tv.running.tls_port, &me).await;
+    c.hello(1, true).await;
+    assert_eq!(c.recv().await.unwrap()["step"], "code");
+    let code = tv.codes.recv().await.unwrap();
+    let wrong: String = code
+        .bytes()
+        .map(|b| (b'0' + (b - b'0' + 1) % 10) as char)
+        .collect();
+    let err = c.code_check(wrong.as_bytes(), &me.fp).await.unwrap_err();
+    let refused: Value = serde_json::from_str(&err).unwrap();
+    assert_eq!(refused["t"], "pair_refused");
+    assert_eq!(refused["reason"], "wrong_code");
+    assert!(c.recv().await.is_none(), "then the connection is closed");
+    let mut again = Channel::tls(tv.running.tls_port, &me).await;
+    again.hello(1, false).await;
+    assert_eq!(
+        again.recv().await.unwrap()["t"],
+        "pair",
+        "asked again: not paired"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paired_session_is_sealed_and_its_picture_and_sound_decoded() {
+    if !has(&["x264enc", "h264parse", "opusenc", "opusdec"])
+        || luch_recv::player::decoders().is_empty()
+    {
+        return;
+    }
+    let mut tv = tv(None).await;
+    let me = Laptop::new();
+    let mut c = pair(&mut tv, &me).await;
+    c.send(json!({"t": "start", "mode": "mirror",
+        "video": {"codec": "video/avc", "width": 320, "height": 240, "fps": 30},
+        "audio": {"codec": "audio/opus", "rate": 48000, "channels": 2, "frame_ms": 5, "sync": false}}))
+        .await;
+    let ready = c.until("ready").await;
+    assert_eq!(ready["crypt"], "aes-128-gcm");
+    let mut video = Media::new(&ready, "video_port");
+    let mut audio = Media::new(&ready, "audio_port");
+    let frames = h264(45);
+    let sound = opus(400);
+    assert!(frames[0].1, "the encoder starts with an IDR");
+    audio.send(KIND_AUDIO, F_CONFIG, &wire::opus_head());
+    // Forged frames first: one not sealed at all, one sealed with another key. Neither opens, both count as lost,
+    // and they break nothing.
+    let session_seal = video.seal.take();
+    video.send(
+        KIND_VIDEO,
+        F_IDR,
+        b"not sealed at all, only as long as a tag and some",
+    );
+    video.seal = Some(Seal::new(&[0u8; 16]).unwrap());
+    video.send(KIND_VIDEO, F_IDR, b"sealed with another key");
+    video.seal = session_seal;
+    let mut sound_iter = sound.iter();
+    for (f, key) in &frames {
+        video.send(KIND_VIDEO, if *key { F_IDR } else { 0 }, f);
+        for (p, _) in sound_iter.by_ref().take(7) {
+            audio.send(KIND_AUDIO, 0, p);
+        }
+        tokio::time::sleep(Duration::from_millis(33)).await;
+    }
+    let s = stats_until(&mut c, |s| {
+        s["audio_decoded"].as_u64() > Some(0) && s["shown_seq"].as_u64() > Some(10)
+    })
+    .await;
+    eprintln!("stats: {s}");
+    assert!(!s["decoder"].as_str().unwrap().is_empty(), "{s}");
+    assert_eq!(s["lost"], 2, "the forged frames count as lost: {s}");
+    assert!(s["fps"].as_u64() > Some(10), "{s}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sound_only_plays_and_now_playing_is_shown() {
+    if !has(&["opusenc", "opusdec"]) {
+        return;
+    }
+    let mut tv = tv(None).await;
+    let me = Laptop::new();
+    let mut c = pair(&mut tv, &me).await;
+    assert!(c.recv_welcome_modes_has_audio().await);
+    c.send(json!({"t": "start", "mode": "audio",
+        "audio": {"codec": "audio/opus", "rate": 48000, "channels": 2, "frame_ms": 5}}))
+        .await;
+    let ready = c.until("ready").await;
+    let mut audio = Media::new(&ready, "audio_port");
+    audio.send(KIND_AUDIO, F_CONFIG, &wire::opus_head());
+    c.send(json!({"t": "now_playing", "title": "Song", "artist": "Band", "app": "Spotify", "state": "playing"}))
+        .await;
+    for (p, _) in opus(400) {
+        audio.send(KIND_AUDIO, 0, &p);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let s = stats_until(&mut c, |s| s["audio_decoded"].as_u64() > Some(50)).await;
+    assert_eq!(s["lost"], 0, "{s}");
+    assert!(s["audio_latency_ms"].as_u64().unwrap() <= 40, "{s}");
+    assert!(tv
+        .person
+        .told
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|t| t == "Song | Band (Spotify)"));
+}
+
+impl Channel {
+    /// Asks again for the welcome (a probe on the same connection) and says whether sound only is offered.
+    async fn recv_welcome_modes_has_audio(&mut self) -> bool {
+        self.send(json!({"t": "hello", "v": 1, "id": "x", "name": "x", "probe": true}))
+            .await;
+        let w = self.until("welcome").await;
+        w["modes"].as_array().unwrap().iter().any(|m| m == "audio")
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plain_sender_waits_for_allow_and_its_media_is_not_sealed() {
+    if !has(&["opusdec"]) {
+        return;
+    }
+    let tv = tv(Some(Answer::Allow)).await;
+    let mut c = Channel::plain(tv.running.plain_port).await;
+    c.hello(0, false).await;
+    let w = c.recv().await.unwrap();
+    assert_eq!(
+        (w["t"].as_str(), w["v"].as_u64()),
+        (Some("welcome"), Some(0))
+    );
+    assert_eq!(w["tls_port"], tv.running.tls_port, "where the TLS port is");
+    // Allowed by the person (the test's answer comes at once): start goes through, without a key.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    c.send(json!({"t": "start", "mode": "audio", "audio": {"codec": "audio/opus", "rate": 48000, "channels": 2}}))
+        .await;
+    let ready = c.until("ready").await;
+    assert!(
+        ready.get("key").is_none() && ready.get("crypt").is_none(),
+        "{ready}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plain_sender_denied_or_with_nobody_to_ask_is_refused() {
+    for answer in [Some(Answer::Deny), None] {
+        let tv = tv(answer).await;
+        let mut c = Channel::plain(tv.running.plain_port).await;
+        c.hello(0, false).await;
+        assert_eq!(c.recv().await.unwrap()["t"], "welcome");
+        let no = c.recv().await.unwrap();
+        assert_eq!(no["code"], "not_allowed", "{answer:?}: {no}");
+        assert!(c.recv().await.is_none(), "{answer:?}: then closed");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_but_hello_and_pings_before_a_plain_sender_is_let_in() {
+    let tv = tv(None).await;
+    let mut c = Channel::plain(tv.running.plain_port).await;
+    c.send(json!({"t": "start", "mode": "audio"})).await;
+    let no = c.recv().await.unwrap();
+    assert_eq!(
+        (no["code"].as_str(), no["for"].as_str()),
+        (Some("not_allowed"), Some("start"))
+    );
+    c.send(json!({"t": "ping", "n": 7})).await;
+    assert_eq!(c.recv().await.unwrap(), json!({"t": "pong", "n": 7}));
+}

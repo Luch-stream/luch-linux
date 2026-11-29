@@ -1,0 +1,439 @@
+//! One session (PROTOCOL.md 4 and 4d): the UDP sockets the `ready` names, bound to the interface the sender's control
+//! connection came in on, the threads that read them, open sealed frames and feed the players, and the stats that
+//! go back once a second. Dropping it ends all of that.
+
+use crate::player::{self, Audio, Video};
+use luch_proto::{
+    crypt::Seal,
+    wire::{self, Header, F_CONFIG, KIND_AUDIO},
+};
+use serde_json::{json, Value};
+use socket2::{Domain, Socket, Type};
+use std::{
+    net::{IpAddr, SocketAddr, UdpSocket},
+    sync::{
+        atomic::{AtomicBool, AtomicU32, Ordering},
+        Arc,
+    },
+    thread::JoinHandle,
+    time::{Duration, Instant},
+};
+use tokio::sync::mpsc::UnboundedSender;
+
+/// Lines to the sender's control connection.
+pub type Out = UnboundedSender<String>;
+
+pub fn line(v: Value) -> String {
+    luch_proto::control::line(&v)
+}
+
+/// The video and sound ports a firewall can be told about: 47802 and 47803; any free port when those are taken.
+pub const VIDEO_PORT: u16 = 47802;
+pub const AUDIO_PORT: u16 = 47803;
+
+/// The interface that has `ip`, by name: what sockets for a peer reached through it are pinned to (section 2).
+pub fn ifname_of(ip: IpAddr) -> Option<String> {
+    let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: getifaddrs fills `list` with a linked list freed below; nothing outlives it.
+    unsafe {
+        if libc::getifaddrs(&mut list) != 0 {
+            return None;
+        }
+        let mut cur = list;
+        let mut found = None;
+        while !cur.is_null() {
+            let a = (*cur).ifa_addr;
+            if !a.is_null() && (*a).sa_family as i32 == libc::AF_INET {
+                let sin = &*(a as *const libc::sockaddr_in);
+                let addr = std::net::Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                if IpAddr::V4(addr) == ip {
+                    found = Some(
+                        std::ffi::CStr::from_ptr((*cur).ifa_name)
+                            .to_string_lossy()
+                            .into_owned(),
+                    );
+                    break;
+                }
+            }
+            cur = (*cur).ifa_next;
+        }
+        libc::freeifaddrs(list);
+        found
+    }
+}
+
+/// A UDP socket on `local` (the address the sender reached this computer at), pinned to its interface when the
+/// kernel lets an unprivileged process do that (Linux 5.7 and later): a VPN's routes never decide where it listens.
+fn udp(local: IpAddr, preferred: u16) -> std::io::Result<UdpSocket> {
+    let dev = ifname_of(local).filter(|n| n != "lo");
+    let bind = |port: u16| -> std::io::Result<Socket> {
+        let s = Socket::new(Domain::IPV4, Type::DGRAM, None)?;
+        let _ = s.set_recv_buffer_size(4 << 20);
+        if let Some(d) = &dev {
+            let _ = s.bind_device(Some(d.as_bytes()));
+        }
+        s.bind(&SocketAddr::new(local, port).into())?;
+        Ok(s)
+    };
+    let s = bind(preferred).or_else(|_| bind(0))?;
+    s.set_read_timeout(Some(Duration::from_millis(100)))?;
+    Ok(s.into())
+}
+
+/// What a session needs from its connection.
+pub struct Params {
+    pub out: Out,
+    pub sender: String,
+    /// Media is taken only from the control connection's address (section 4).
+    pub peer: IpAddr,
+    /// Where the sender reached this computer: the sockets listen there.
+    pub local: IpAddr,
+    /// The session's media key over TLS: every frame comes sealed.
+    pub key: Option<[u8; luch_proto::crypt::KEY]>,
+    pub media: player::Config,
+}
+
+pub struct Session {
+    stop: Arc<AtomicBool>,
+    /// Still running: false once the receiver ended it itself (its window closed).
+    alive: Arc<AtomicBool>,
+    threads: Vec<JoinHandle<()>>,
+    pub video_port: u16,
+    pub audio_port: u16,
+}
+
+impl Session {
+    pub fn alive(&self) -> bool {
+        self.alive.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        // Each thread notices within its 100 ms read timeout; waiting frees the ports for the next session.
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
+    }
+}
+
+/// What the sound thread tells the stats.
+#[derive(Default)]
+struct AudioStats {
+    latency_ms: AtomicU32,
+    lost: AtomicU32,
+    /// Packets decoded and handed to the audio device.
+    decoded: AtomicU32,
+}
+
+impl Session {
+    /// Starts what `start` asks for: mirroring (`video`, maybe `audio`) or sound only (`"mode":"audio"`).
+    pub fn start(msg: &Value, p: Params) -> Result<Session, String> {
+        let mode = msg["mode"].as_str().unwrap_or("mirror");
+        let audio_msg = msg["audio"].as_object();
+        if mode == "audio" && audio_msg.is_none() {
+            return Err("mode audio needs an audio block".into());
+        }
+        if mode != "mirror" && mode != "audio" {
+            return Err(format!("mode {mode} not supported"));
+        }
+        let video = if mode == "mirror" {
+            let codec = msg["video"]["codec"].as_str().unwrap_or("video/avc");
+            Some(Video::new(codec, &p.media)?)
+        } else {
+            None
+        };
+        let audio = match audio_msg {
+            Some(a) => {
+                let codec = a.get("codec").and_then(Value::as_str).unwrap_or("");
+                if codec != "audio/opus" {
+                    return Err(format!("no decoder for {codec}"));
+                }
+                let rate = a.get("rate").and_then(Value::as_u64).unwrap_or(48_000) as u32;
+                let ch = a.get("channels").and_then(Value::as_u64).unwrap_or(2) as u32;
+                Some(Audio::new(rate, ch.clamp(1, 2), &p.media)?)
+            }
+            None => None,
+        };
+        let vsock = udp(p.local, VIDEO_PORT).map_err(|e| e.to_string())?;
+        let asock = udp(p.local, AUDIO_PORT).map_err(|e| e.to_string())?;
+        let ports = (
+            vsock.local_addr().map_err(|e| e.to_string())?.port(),
+            asock.local_addr().map_err(|e| e.to_string())?.port(),
+        );
+        eprintln!(
+            "[luch-recv] {}: {mode}{}{}{} on {}:{}/{}",
+            p.sender,
+            match &video {
+                Some(_) => format!(
+                    " {} {}x{} at {} fps",
+                    msg["video"]["codec"].as_str().unwrap_or("video/avc"),
+                    msg["video"]["width"],
+                    msg["video"]["height"],
+                    msg["video"]["fps"]
+                ),
+                None => String::new(),
+            },
+            if audio.is_some() { ", Opus sound" } else { "" },
+            if p.key.is_some() { ", sealed" } else { "" },
+            p.local,
+            ports.0,
+            ports.1
+        );
+        let stop = Arc::new(AtomicBool::new(false));
+        let alive = Arc::new(AtomicBool::new(true));
+        let seal = |k: &Option<[u8; 16]>| k.as_ref().and_then(|k| Seal::new(k));
+        let astats = Arc::new(AudioStats::default());
+        let has_video = video.is_some();
+        let mut threads = Vec::new();
+        {
+            let (stop, alive, out, astats) =
+                (stop.clone(), alive.clone(), p.out.clone(), astats.clone());
+            let (peer, s) = (p.peer, seal(&p.key));
+            threads.push(
+                std::thread::Builder::new()
+                    .name("luch-recv-audio".into())
+                    .spawn(move || {
+                        sound(
+                            asock,
+                            audio,
+                            peer,
+                            s,
+                            &astats,
+                            if has_video { None } else { Some(&out) },
+                            &stop,
+                            &alive,
+                        )
+                    })
+                    .map_err(|e| e.to_string())?,
+            );
+        }
+        if let Some(v) = video {
+            let (stop, alive, out) = (stop.clone(), alive.clone(), p.out.clone());
+            let (peer, s) = (p.peer, seal(&p.key));
+            threads.push(
+                std::thread::Builder::new()
+                    .name("luch-recv-video".into())
+                    .spawn(move || picture(vsock, v, peer, s, out, &astats, &stop, &alive))
+                    .map_err(|e| e.to_string())?,
+            );
+        }
+        Ok(Session {
+            stop,
+            alive,
+            threads,
+            video_port: ports.0,
+            audio_port: ports.1,
+        })
+    }
+}
+
+/// The receiver ends the session itself: the sender is told why, and the threads stop.
+fn end(out: &Out, reason: &str, alive: &AtomicBool) {
+    if alive.swap(false, Ordering::Relaxed) {
+        eprintln!("[luch-recv] session ended here: {reason}");
+        let _ = out.send(line(
+            json!({"t": "stop", "by": "receiver", "reason": reason}),
+        ));
+    }
+}
+
+/// From the sender only: anything from another address is dropped unread.
+fn from_peer(from: &SocketAddr, peer: IpAddr) -> bool {
+    from.ip() == peer || (peer.is_loopback() && from.ip().is_loopback())
+}
+
+/// Stats once a second (PROTOCOL.md 4): what was decoded and shown, how long it took, what was lost.
+struct Tick {
+    at: Instant,
+    shown_before: u32,
+    latency_before: u64,
+    host_sum: u64,
+    frames: u32,
+}
+
+impl Tick {
+    fn new() -> Tick {
+        Tick {
+            at: Instant::now(),
+            shown_before: 0,
+            latency_before: 0,
+            host_sum: 0,
+            frames: 0,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn picture(
+    sock: UdpSocket,
+    player: Video,
+    peer: IpAddr,
+    seal: Option<Seal>,
+    out: Out,
+    astats: &AudioStats,
+    stop: &AtomicBool,
+    alive: &AtomicBool,
+) {
+    let debug = std::env::var_os("LUCH_RECV_DEBUG").is_some();
+    let mut asm = match seal {
+        Some(s) => wire::Assembler::sealed(Box::new(move |h: &Header, f: &mut Vec<u8>| {
+            s.open(&h.to_bytes(), f)
+        })),
+        None => wire::Assembler::new(),
+    };
+    let mut buf = vec![0u8; 2048];
+    let mut tick = Tick::new();
+    let mut shown_seq = 0u32;
+    while !stop.load(Ordering::Relaxed) && alive.load(Ordering::Relaxed) {
+        if let Ok((n, from)) = sock.recv_from(&mut buf) {
+            if !from_peer(&from, peer) {
+                continue;
+            }
+            if debug {
+                eprintln!("[luch-recv] video packet {n} bytes");
+            }
+            if let Some((h, data)) = Header::parse(&buf[..n]) {
+                let r = asm.push(&h, data);
+                if let Some(f) = r.frame {
+                    player.push(&f.data);
+                    tick.frames += 1;
+                    tick.host_sum += f.host as u64;
+                    shown_seq = f.seq;
+                }
+                if r.want_keyframe {
+                    let _ = out.send(line(json!({"t": "keyframe"})));
+                }
+            }
+        }
+        if asm.retry_keyframe(300) {
+            let _ = out.send(line(json!({"t": "keyframe"})));
+        }
+        if let Some((e, from_sink)) = player.error() {
+            eprintln!("[luch-recv] picture: {e}");
+            end(
+                &out,
+                if from_sink {
+                    "screen_closed"
+                } else {
+                    "decoder_failed"
+                },
+                alive,
+            );
+            break;
+        }
+        if tick.at.elapsed() >= Duration::from_secs(1) {
+            let shown = player.shown.frames.load(Ordering::Relaxed);
+            let lat = player.shown.latency_us.load(Ordering::Relaxed);
+            let n = shown.wrapping_sub(tick.shown_before);
+            let decode_ms = if n == 0 {
+                0.0
+            } else {
+                (lat - tick.latency_before) as f64 / n as f64 / 1000.0
+            };
+            let host_ms = if tick.frames == 0 {
+                0.0
+            } else {
+                tick.host_sum as f64 / tick.frames as f64 / 10.0
+            };
+            let secs = tick.at.elapsed().as_secs_f64();
+            let _ = out.send(line(json!({
+                "t": "stats", "decode_ms": round1(decode_ms), "host_ms": round1(host_ms),
+                "fps": (n as f64 / secs).round() as u32, "lost": asm.lost + astats.lost.load(Ordering::Relaxed),
+                "dropped": tick.frames.saturating_sub(n), "shown_seq": shown_seq,
+                "decoder": player.shown.decoder.lock().unwrap().clone(),
+                "audio_latency_ms": astats.latency_ms.load(Ordering::Relaxed), "video_hold_ms": 0,
+                "audio_decoded": astats.decoded.load(Ordering::Relaxed)
+            })));
+            tick = Tick {
+                shown_before: shown,
+                latency_before: lat,
+                ..Tick::new()
+            };
+        }
+    }
+}
+
+fn round1(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+
+/// The sound: one Opus packet a datagram, sealed as a frame of its own over TLS; the config packet carries OpusHead.
+/// Without a picture (sound only) it sends the stats itself. With no `audio` in `start` the port is only held open.
+#[allow(clippy::too_many_arguments)]
+fn sound(
+    sock: UdpSocket,
+    player: Option<Audio>,
+    peer: IpAddr,
+    seal: Option<Seal>,
+    stats: &AudioStats,
+    out: Option<&Out>,
+    stop: &AtomicBool,
+    alive: &AtomicBool,
+) {
+    let mut buf = vec![0u8; 2048];
+    let mut last: Option<u32> = None;
+    let mut tick = Instant::now();
+    let mut packets = 0u32;
+    while !stop.load(Ordering::Relaxed) && alive.load(Ordering::Relaxed) {
+        let Ok((n, from)) = sock.recv_from(&mut buf) else {
+            if let Some(p) = &player {
+                if let Some((e, _)) = p.error() {
+                    eprintln!("[luch-recv] sound: {e}");
+                    if let Some(o) = out {
+                        end(o, "decoder_failed", alive);
+                    }
+                    break;
+                }
+            }
+            continue;
+        };
+        let (Some(p), true) = (&player, from_peer(&from, peer)) else {
+            continue;
+        };
+        let Some((h, data)) = Header::parse(&buf[..n]) else {
+            continue;
+        };
+        if h.kind != KIND_AUDIO || h.data_shards != 1 {
+            continue;
+        }
+        let mut frame = data[..data.len().min(h.len as usize)].to_vec();
+        if let Some(s) = &seal {
+            if !s.open(&h.to_bytes(), &mut frame) {
+                stats.lost.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+        }
+        if h.flags & F_CONFIG != 0 {
+            p.config(&frame);
+            continue;
+        }
+        if let Some(l) = last {
+            let gap = h.seq.wrapping_sub(l);
+            if gap == 0 || gap > u32::MAX / 2 {
+                continue; // repeated or late
+            }
+            stats.lost.fetch_add(gap - 1, Ordering::Relaxed);
+        }
+        last = Some(h.seq);
+        p.push(&frame);
+        packets += 1;
+        // The sound trails the picture by the device's buffer and about one packet being decoded.
+        stats
+            .latency_ms
+            .store(p.buffer_ms.load(Ordering::Relaxed) + 5, Ordering::Relaxed);
+        stats
+            .decoded
+            .store(p.shown.frames.load(Ordering::Relaxed), Ordering::Relaxed);
+        if let (Some(o), true) = (out, tick.elapsed() >= Duration::from_secs(1)) {
+            let _ = o.send(line(json!({
+                "t": "stats", "decode_ms": 0.0, "host_ms": 0.0, "fps": 0, "lost": stats.lost.load(Ordering::Relaxed),
+                "dropped": 0, "shown_seq": 0, "decoder": "opusdec", "packets": packets,
+                "audio_decoded": p.shown.frames.load(Ordering::Relaxed),
+                "audio_latency_ms": stats.latency_ms.load(Ordering::Relaxed), "video_hold_ms": 0
+            })));
+            (tick, packets) = (Instant::now(), 0);
+        }
+    }
+}

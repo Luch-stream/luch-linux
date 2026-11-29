@@ -1,104 +1,135 @@
-//! luch-recv: a Luch receiver for Linux. It announces itself like a TV does, takes a sender's screen (a phone, another
-//! computer) and shows it in a window of its own; a compositor can float that window (app id `luch-recv`).
+//! luch-recv: a Luch receiver for Linux. It announces itself like a TV does, takes a sender's screen and sound (a
+//! phone, another computer) and shows it in a window of its own; a compositor can float that window (title
+//! `luch-recv`).
 
-mod control;
-mod player;
+use luch_recv::{desktop, gate, player, Options};
+use std::{net::Ipv4Addr, sync::Arc};
 
-use std::sync::Arc;
-use tokio::net::TcpListener;
-use zbus::{zvariant::OwnedObjectPath, Connection};
+const USAGE: &str = "\
+luch-recv: shows another device's screen and plays its sound here (a Luch receiver)
 
-const AVAHI: &str = "org.freedesktop.Avahi";
-const AVAHI_SERVER: &str = "org.freedesktop.Avahi.Server";
+usage: luch-recv [options]          run until stopped; senders list \"<host> · Luch\"
+       luch-recv paired             the senders paired with this computer
+       luch-recv forget NAME|--all  forget a paired sender (by name or id), or all of them
 
-fn identity() -> control::Identity {
-    let dir = std::env::var_os("XDG_CONFIG_HOME")
-        .map(std::path::PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")))
-        .map(|d| d.join("luch"));
-    let file = dir.as_ref().map(|d| d.join("receiver-id"));
-    let id = file
-        .as_ref()
-        .and_then(|f| std::fs::read_to_string(f).ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| {
-            let id = uuid::Uuid::new_v4().to_string();
-            if let (Some(d), Some(f)) = (&dir, &file) {
-                let _ = std::fs::create_dir_all(d);
-                let _ = std::fs::write(f, &id);
+options:
+  --allow            let senders without encryption (older ones, the plain port) in without asking
+  --name NAME        the name senders list (default: the host name)
+  --window WxH       the box the window opens within, at the stream's proportions (default 1280x800);
+                     `native` opens it at the stream's own size
+  --audio-buffer MS  the sound device's buffer (default 20)
+  --no-announce      do not announce on the network (senders must be given the address)
+
+LUCH_RECV_VIDEO_SINK / LUCH_RECV_AUDIO_SINK replace autovideosink / autoaudiosink (a GStreamer description).
+LUCH_RECV_DEBUG=1 prints every datagram.";
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let dir = luch_recv::config_dir();
+    match args.first().map(String::as_str) {
+        Some("-h" | "--help" | "help") => return println!("{USAGE}"),
+        Some("paired") => {
+            let g = gate::Gate::load(Some(dir.join("paired.json")));
+            let list = g.paired();
+            if list.is_empty() {
+                println!("no sender is paired with this computer");
             }
-            id
-        });
-    let name = std::fs::read_to_string("/proc/sys/kernel/hostname")
-        .map(|s| s.trim().to_string())
-        .unwrap_or_else(|_| "linux".into());
-    control::Identity { id, name }
-}
-
-async fn announce(
-    ident: &control::Identity,
-    port: u16,
-) -> zbus::Result<(Connection, OwnedObjectPath)> {
-    let sys = Connection::system().await?;
-    let group: OwnedObjectPath = sys
-        .call_method(Some(AVAHI), "/", Some(AVAHI_SERVER), "EntryGroupNew", &())
-        .await?
-        .body()
-        .deserialize()?;
-    let txt: Vec<Vec<u8>> = [
-        format!("v={}", luch_proto::VERSION),
-        format!("id={}", ident.id),
-        format!("name={}", ident.name),
-        "model=Linux".to_string(),
-        "dec=avc,hevc".to_string(),
-    ]
-    .into_iter()
-    .map(String::into_bytes)
-    .collect();
-    let eg = Some("org.freedesktop.Avahi.EntryGroup");
-    let args = (
-        -1i32,
-        0i32,
-        0u32,
-        format!("{} \u{b7} Luch", ident.name),
-        luch_proto::RECEIVER_TYPE,
-        "",
-        "",
-        port,
-        txt,
-    );
-    sys.call_method(Some(AVAHI), &group, eg, "AddService", &args)
-        .await?;
-    sys.call_method(Some(AVAHI), &group, eg, "Commit", &())
-        .await?;
-    Ok((sys, group))
-}
-
-#[tokio::main]
-async fn main() {
-    gstreamer::glib::set_prgname(Some("luch-recv"));
-    let ident = Arc::new(identity());
-    let listener = match TcpListener::bind(("0.0.0.0", luch_proto::CONTROL_PORT)).await {
-        Ok(l) => l,
-        Err(_) => TcpListener::bind(("0.0.0.0", 0))
-            .await
-            .expect("no free port"),
-    };
-    let port = listener
-        .local_addr()
-        .map(|a| a.port())
-        .unwrap_or(luch_proto::CONTROL_PORT);
-    eprintln!("[luch-recv] {} id={} on port {port}", ident.name, ident.id);
-    // Kept alive: the announcement goes away with the connection.
-    let _announced = match announce(&ident, port).await {
-        Ok(a) => Some(a),
-        Err(e) => {
-            eprintln!(
-                "[luch-recv] cannot announce on the network ({e}); senders must use the address"
-            );
-            None
+            for s in list {
+                println!(
+                    "{}  (id {}, fingerprint {}…)",
+                    s.name,
+                    s.id,
+                    &s.fp[..16.min(s.fp.len())]
+                );
+            }
+            return;
         }
+        Some("forget") => {
+            let who = match args.get(1).map(String::as_str) {
+                Some("--all") => None,
+                Some(w) => Some(w),
+                None => {
+                    eprintln!("forget whom? luch-recv forget NAME, or --all");
+                    std::process::exit(2);
+                }
+            };
+            let n = gate::Gate::load(Some(dir.join("paired.json"))).forget(who);
+            println!(
+                "forgot {n} sender{}; restart luch-recv if it runs",
+                if n == 1 { "" } else { "s" }
+            );
+            return;
+        }
+        _ => {}
+    }
+    let mut media = player::Config::default();
+    if let Ok(s) = std::env::var("LUCH_RECV_VIDEO_SINK") {
+        media.video_sink = s;
+    }
+    if let Ok(s) = std::env::var("LUCH_RECV_AUDIO_SINK") {
+        media.audio_sink = s;
+    }
+    let mut opts = Options {
+        dir,
+        name: luch_recv::host_name(),
+        allow_plain: false,
+        announce: true,
+        listen: Ipv4Addr::UNSPECIFIED,
+        plain_port: luch_proto::CONTROL_PORT,
+        tls_port: 47802,
+        media,
     };
-    control::serve(listener, ident).await;
+    let mut it = args.into_iter();
+    while let Some(a) = it.next() {
+        let mut value = |what: &str| {
+            it.next().unwrap_or_else(|| {
+                eprintln!("{a} needs {what}\n\n{USAGE}");
+                std::process::exit(2)
+            })
+        };
+        match a.as_str() {
+            "--allow" => opts.allow_plain = true,
+            "--no-announce" => opts.announce = false,
+            "--name" => opts.name = value("a name"),
+            "--window" => {
+                let v = value("WxH or native");
+                opts.media.window = if v == "native" {
+                    None
+                } else {
+                    match luch_proto::session::parse_size(&v) {
+                        Some(s) => Some(s),
+                        None => {
+                            eprintln!("--window: WxH (1280x800) or native, not {v}");
+                            std::process::exit(2)
+                        }
+                    }
+                }
+            }
+            "--audio-buffer" => {
+                opts.media.audio_buffer_ms = match value("milliseconds").parse::<u32>() {
+                    Ok(ms) if (5..=500).contains(&ms) => ms,
+                    _ => {
+                        eprintln!("--audio-buffer: 5 to 500 ms");
+                        std::process::exit(2)
+                    }
+                }
+            }
+            other => {
+                eprintln!("unknown option {other}\n\n{USAGE}");
+                std::process::exit(2)
+            }
+        }
+    }
+    gstreamer::glib::set_prgname(Some("luch-recv"));
+    let rt = tokio::runtime::Runtime::new().expect("a tokio runtime");
+    rt.block_on(async move {
+        let prompt: Arc<dyn desktop::Prompt> = Arc::new(desktop::Desktop::connect().await);
+        match luch_recv::start(opts, prompt).await {
+            Ok(r) => r.wait().await,
+            Err(e) => {
+                eprintln!("[luch-recv] cannot listen: {e}");
+                std::process::exit(1)
+            }
+        }
+    });
 }

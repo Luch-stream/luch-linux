@@ -1263,13 +1263,17 @@ dependencies = [
 name = "luch-recv"
 version = "0.4.0"
 dependencies = [
+ "base64 0.22.1",
+ "futures-util",
  "gstreamer",
  "gstreamer-app",
  "libc",
  "luch-proto",
+ "rcgen",
  "serde_json",
  "socket2",
  "tokio",
+ "tokio-rustls",
  "uuid",
  "zbus 5.19.0",
 ]

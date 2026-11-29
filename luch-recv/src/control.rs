@@ -1,35 +1,180 @@
-//! The control channel (PROTOCOL.md section 3) and the session it starts (section 4): hello and welcome, `start` answered
-//! with the UDP ports, then the video arrives, goes to the player, and the receiver asks for an IDR after a loss.
+//! The control channel (PROTOCOL.md 3 and 3a) on its two ports. TLS (v1): every sender shows a certificate; a paired
+//! one is let in at once, an unknown one pairs with the code shown on this computer. Plain (v0, older senders): the
+//! welcome at once, but nothing else until the person allows that connection here (or `--allow` lets every plain
+//! sender in). Then `start` runs one session at a time (`session.rs`).
 
-use crate::player::Player;
-use luch_proto::wire;
+use crate::{
+    desktop::{Answer, Prompt},
+    gate::{now_ms, Gate, Verdict},
+    player,
+    session::{self, line, Out, Session},
+    tls,
+};
+use luch_proto::crypt::{
+    self, commitment, hex, unhex, Fingerprint, DIGITS, NONCE, RECEIVER, SENDER,
+};
 use serde_json::{json, Value};
-use socket2::{Domain, Socket, Type};
 use std::{
-    net::UdpSocket,
+    io,
+    net::{IpAddr, SocketAddr},
     sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
+        atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering},
+        Arc, Mutex, Weak,
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
-    sync::mpsc::{unbounded_channel, UnboundedSender},
+    sync::{
+        mpsc::{unbounded_channel, UnboundedReceiver},
+        Notify,
+    },
+    time::timeout,
 };
 
-pub struct Identity {
+/// How long a question waits for its answer, and the person has to type the code on the sender.
+pub const ASK: Duration = Duration::from_secs(60);
+pub const CODE: Duration = Duration::from_secs(120);
+const IDLE: Duration = Duration::from_secs(30);
+const PING: Duration = Duration::from_secs(10);
+/// What anyone may send before being let in.
+const FREE: &[&str] = &["hello", "ping", "pong", "bye", "error"];
+
+/// The receiver as every connection sees it.
+pub struct Receiver {
     pub id: String,
     pub name: String,
+    pub tls: Option<tls::Identity>,
+    /// The TLS port, once listening (0: none, older senders only).
+    pub tls_port: AtomicU16,
+    pub gate: Mutex<Gate>,
+    pub prompt: Arc<dyn Prompt>,
+    /// Lets senders without encryption in without asking (`--allow`).
+    pub allow_plain: bool,
+    pub media: player::Config,
+    /// What the hardware can do, for the welcome (PROTOCOL.md 5).
+    pub caps: Value,
+    current: Mutex<Option<Current>>,
+    conns: AtomicU64,
 }
 
-pub async fn serve(listener: TcpListener, ident: Arc<Identity>) {
+/// The session on screen, and whose it is.
+struct Current {
+    conn: u64,
+    sender_id: String,
+    sender: String,
+    slot: Weak<Mutex<Option<Session>>>,
+    out: Out,
+}
+
+impl Receiver {
+    pub fn new(
+        id: String,
+        name: String,
+        tls: Option<tls::Identity>,
+        gate: Gate,
+        prompt: Arc<dyn Prompt>,
+        allow_plain: bool,
+        media: player::Config,
+    ) -> Receiver {
+        Receiver {
+            id,
+            name,
+            tls,
+            tls_port: AtomicU16::new(0),
+            gate: Mutex::new(gate),
+            prompt,
+            allow_plain,
+            caps: capabilities(),
+            media,
+            current: Mutex::new(None),
+            conns: AtomicU64::new(0),
+        }
+    }
+
+    fn welcome(&self, secure: bool) -> Value {
+        let mut w = json!({
+            "t": "welcome",
+            // v1 over TLS; an older sender on the plain port hears v0 and where the TLS port is.
+            "v": if secure { luch_proto::VERSION_TLS } else { luch_proto::VERSION },
+            "tls_port": self.tls_port.load(Ordering::Relaxed),
+            "id": self.id, "name": self.name, "model": "Linux",
+            "max": "3840x2160",
+        });
+        for k in ["decoders", "modes", "hw", "limits", "bench"] {
+            w[k] = self.caps[k].clone();
+        }
+        w
+    }
+
+    /// Whether a session runs now that is not this connection's.
+    fn busy_elsewhere(&self, conn: u64) -> Option<(String, String)> {
+        let cur = self.current.lock().unwrap();
+        let c = cur.as_ref()?;
+        let alive = c
+            .slot
+            .upgrade()
+            .is_some_and(|s| s.lock().unwrap().as_ref().is_some_and(Session::alive));
+        (alive && c.conn != conn).then(|| (c.sender_id.clone(), c.sender.clone()))
+    }
+
+    fn playing(&self) -> bool {
+        self.busy_elsewhere(u64::MAX).is_some()
+    }
+
+    /// Ends the session on another connection, which is told `replaced`.
+    fn replace_current(&self, conn: u64) {
+        let old = self.current.lock().unwrap().take();
+        if let Some(c) = old.filter(|c| c.conn != conn) {
+            if let Some(slot) = c.slot.upgrade() {
+                let s = slot.lock().unwrap().take();
+                drop(s);
+            }
+            let _ = c.out.send(line(
+                json!({"t": "stop", "by": "receiver", "reason": "replaced"}),
+            ));
+        }
+    }
+}
+
+/// The welcome's account of this computer: the codecs it decodes, what it does, and what works worse than on a TV.
+fn capabilities() -> Value {
+    let dec = player::decoders();
+    let mut video = serde_json::Map::new();
+    for (mime, name, hw) in &dec {
+        video.insert(
+            mime.to_string(),
+            json!({"decoder": name, "hardware": hw, "low_latency": true}),
+        );
+    }
+    let opus = player::plays_opus();
+    let mut modes = vec!["mirror"];
+    if opus {
+        modes.push("audio");
+    }
+    json!({
+        "decoders": dec.iter().map(|d| d.0).collect::<Vec<_>>(),
+        "modes": modes,
+        "hw": {"video": video, "audio": if opus { json!(["audio/opus"]) } else { json!([]) },
+               "display": {"type": "desktop"}},
+        "limits": {"audio_latency_ms": 25, "limits": []},
+        "bench": null,
+    })
+}
+
+pub async fn serve_plain(listener: TcpListener, rx: Arc<Receiver>) {
     loop {
         match listener.accept().await {
             Ok((sock, peer)) => {
-                eprintln!("[luch-recv] sender connected: {peer}");
-                tokio::spawn(handle(sock, ident.clone()));
+                let rx = rx.clone();
+                tokio::spawn(async move {
+                    let local = match prepare(&sock) {
+                        Ok(l) => l,
+                        Err(e) => return eprintln!("[luch-recv] {peer}: {e}"),
+                    };
+                    handle(sock, peer, local, None, rx).await;
+                });
             }
             Err(e) => {
                 eprintln!("[luch-recv] accept: {e}");
@@ -39,168 +184,680 @@ pub async fn serve(listener: TcpListener, ident: Arc<Identity>) {
     }
 }
 
-type Out = UnboundedSender<String>;
-
-fn line(v: Value) -> String {
-    format!("{v}\n")
+pub async fn serve_tls(listener: TcpListener, rx: Arc<Receiver>) {
+    let Some(acceptor) = rx.tls.as_ref().map(|t| t.acceptor.clone()) else {
+        return;
+    };
+    loop {
+        match listener.accept().await {
+            Ok((sock, peer)) => {
+                let (rx, acceptor) = (rx.clone(), acceptor.clone());
+                tokio::spawn(async move {
+                    let local = match prepare(&sock) {
+                        Ok(l) => l,
+                        Err(e) => return eprintln!("[luch-recv] {peer}: {e}"),
+                    };
+                    // A client that never finishes the handshake does not keep a task.
+                    let tls = match timeout(Duration::from_secs(5), acceptor.accept(sock)).await {
+                        Ok(Ok(t)) => t,
+                        Ok(Err(e)) => return eprintln!("[luch-recv] {peer}: TLS: {e}"),
+                        Err(_) => return eprintln!("[luch-recv] {peer}: TLS handshake timed out"),
+                    };
+                    match tls::peer_fp(&tls) {
+                        Ok(fp) => handle(tls, peer, local, Some(fp), rx).await,
+                        Err(e) => eprintln!("[luch-recv] {peer}: {e}"),
+                    }
+                });
+            }
+            Err(e) => {
+                eprintln!("[luch-recv] accept: {e}");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+    }
 }
 
-async fn handle(sock: TcpStream, ident: Arc<Identity>) {
-    let (r, mut w) = sock.into_split();
-    let mut lines = BufReader::new(r).lines();
-    let (tx, mut rx) = unbounded_channel::<String>();
-    let writer = tokio::spawn(async move {
-        while let Some(l) = rx.recv().await {
-            if w.write_all(l.as_bytes()).await.is_err() {
+/// The address the sender reached this computer at; the connection is pinned to its interface (section 2) so that
+/// a VPN's default route never carries the answers.
+fn prepare(sock: &TcpStream) -> io::Result<SocketAddr> {
+    sock.set_nodelay(true)?;
+    let local = sock.local_addr()?;
+    if let Some(dev) = session::ifname_of(local.ip()).filter(|n| n != "lo") {
+        let _ = socket2::SockRef::from(sock).bind_device(Some(dev.as_bytes()));
+    }
+    Ok(local)
+}
+
+/// Lines from the sender, read by a task of their own so that waiting for them can be given up at any point.
+type Lines = UnboundedReceiver<Result<Value, String>>;
+
+fn read_lines<R: AsyncRead + Unpin + Send + 'static>(r: R) -> Lines {
+    let (tx, rx) = unbounded_channel();
+    tokio::spawn(async move {
+        let mut rd = BufReader::new(r);
+        loop {
+            let mut buf = Vec::new();
+            match (&mut rd)
+                .take(luch_proto::MAX_LINE as u64 + 1)
+                .read_until(b'\n', &mut buf)
+                .await
+            {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            if buf.trim_ascii().is_empty() {
+                continue;
+            }
+            if !buf.ends_with(b"\n") && buf.len() > luch_proto::MAX_LINE {
+                let _ = tx.send(Err("line too long".into()));
+                break;
+            }
+            if !buf.ends_with(b"\n") {
+                buf.push(b'\n');
+            }
+            let v = luch_proto::control::parse_line(&buf).map_err(|e| e.to_string());
+            if tx.send(v).is_err() {
                 break;
             }
         }
     });
-    let mut sender = String::from("a sender");
-    let mut session: Option<Session> = None;
-    loop {
-        let l = match tokio::time::timeout(Duration::from_secs(30), lines.next_line()).await {
-            Ok(Ok(Some(l))) => l,
-            _ => break,
-        };
-        let Ok(v) = serde_json::from_str::<Value>(&l) else {
-            continue;
-        };
-        let t = v["t"].as_str().unwrap_or("");
-        match t {
-            "hello" => {
-                if let Some(n) = v["name"].as_str() {
-                    sender = n.to_string();
-                }
-                let _ = tx.send(line(json!({
-                    "t": "welcome", "v": luch_proto::VERSION, "id": ident.id, "name": ident.name, "model": "Linux",
-                    "decoders": ["video/avc", "video/hevc"], "max": "3840x2160", "modes": []
-                })));
-            }
-            "ping" => {
-                let _ = tx.send(line(json!({"t": "pong", "n": v["n"]})));
-            }
-            "start" => {
-                session = None;
-                match Session::start(&v, tx.clone(), &sender) {
-                    Ok((s, video, audio)) => {
-                        let _ = tx.send(line(
-                            json!({"t": "ready", "video_port": video, "audio_port": audio}),
-                        ));
-                        let _ = tx.send(line(json!({"t": "keyframe"})));
-                        session = Some(s);
-                    }
-                    Err(e) => {
-                        let _ = tx.send(line(
-                            json!({"t": "error", "code": "start_failed", "detail": e}),
-                        ));
-                    }
-                }
-            }
-            "stop" => session = None,
-            "bye" => break,
-            "pong" | "sender_stats" => {}
-            other => {
-                let _ = tx.send(line(json!({"t": "error", "code": "unknown", "for": other})));
+    rx
+}
+
+/// One connection, plain (`fp` None) or TLS with the sender's certificate.
+async fn handle<S>(
+    stream: S,
+    peer: SocketAddr,
+    local: SocketAddr,
+    fp: Option<Fingerprint>,
+    rx: Arc<Receiver>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let conn = rx.conns.fetch_add(1, Ordering::Relaxed);
+    let (r, mut w) = tokio::io::split(stream);
+    let mut lines = read_lines(r);
+    let (out, mut outq) = unbounded_channel::<String>();
+    let writer = tokio::spawn(async move {
+        while let Some(l) = outq.recv().await {
+            if w.write_all(l.as_bytes()).await.is_err() || w.flush().await.is_err() {
+                break;
             }
         }
-    }
-    drop(session);
-    writer.abort();
-    eprintln!("[luch-recv] {sender} disconnected");
-}
-
-/// One running session: the thread that reads the video socket and feeds the player. Dropping it stops them.
-struct Session {
-    stop: Arc<AtomicBool>,
-}
-
-impl Drop for Session {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-    }
-}
-
-/// The video and sound ports a firewall can be told about: 47802 and 47803; any free port when those are taken.
-pub const VIDEO_PORT: u16 = 47802;
-pub const AUDIO_PORT: u16 = 47803;
-
-fn udp(preferred: u16) -> std::io::Result<UdpSocket> {
-    let bind = |port: u16| -> std::io::Result<Socket> {
-        let s = Socket::new(Domain::IPV4, Type::DGRAM, None)?;
-        let _ = s.set_recv_buffer_size(4 << 20);
-        s.bind(&std::net::SocketAddr::from(([0, 0, 0, 0], port)).into())?;
-        Ok(s)
+        let _ = w.shutdown().await;
+    });
+    let mut c = Conn {
+        rx: rx.clone(),
+        conn,
+        peer,
+        local,
+        fp,
+        out: out.clone(),
+        id: None,
+        name: peer.ip().to_string(),
+        allowed: Arc::new(AtomicBool::new(false)),
+        close: Arc::new(Notify::new()),
+        session: Arc::new(Mutex::new(None)),
+        asking: None,
     };
-    let s = bind(preferred).or_else(|_| bind(0))?;
-    s.set_read_timeout(Some(Duration::from_millis(100)))?;
-    Ok(s.into())
+    c.serve(&mut lines).await;
+    if let Some(a) = c.asking.take() {
+        a.abort();
+    }
+    // Our session goes with the connection, and so does our claim on the screen.
+    let s = c.session.lock().unwrap().take();
+    drop(s);
+    {
+        let mut cur = rx.current.lock().unwrap();
+        if cur.as_ref().is_some_and(|x| x.conn == conn) {
+            *cur = None;
+        }
+    }
+    let name = c.name.clone();
+    drop(c);
+    drop(out);
+    // What is still queued (a refusal, a last stop) goes out before the connection closes.
+    let _ = timeout(Duration::from_secs(2), writer).await;
+    eprintln!("[luch-recv] {name} disconnected");
 }
 
-impl Session {
-    fn start(msg: &Value, out: Out, sender: &str) -> Result<(Session, u16, u16), String> {
-        let codec = msg["video"]["codec"]
-            .as_str()
-            .unwrap_or("video/avc")
-            .to_string();
-        let player = Player::new(&codec)?;
-        let video = udp(VIDEO_PORT).map_err(|e| e.to_string())?;
-        let audio = udp(AUDIO_PORT).map_err(|e| e.to_string())?; // the sound is not played yet; its port is only held open
-        let ports = (
-            video.local_addr().map_err(|e| e.to_string())?.port(),
-            audio.local_addr().map_err(|e| e.to_string())?.port(),
-        );
-        let stop = Arc::new(AtomicBool::new(false));
-        let flag = stop.clone();
-        eprintln!(
-            "[luch-recv] {sender}: {codec} {}x{} at {} fps",
-            msg["video"]["width"], msg["video"]["height"], msg["video"]["fps"]
-        );
-        std::thread::spawn(move || {
-            let _audio = audio;
-            receive(video, player, out, flag);
-        });
-        Ok((Session { stop }, ports.0, ports.1))
+struct Conn {
+    rx: Arc<Receiver>,
+    conn: u64,
+    peer: SocketAddr,
+    local: SocketAddr,
+    fp: Option<Fingerprint>,
+    out: Out,
+    id: Option<String>,
+    name: String,
+    /// Let in: paired (TLS), or allowed here (plain). Set by the question's task.
+    allowed: Arc<AtomicBool>,
+    /// Ends the connection from elsewhere (a Deny for a plain sender).
+    close: Arc<Notify>,
+    session: Arc<Mutex<Option<Session>>>,
+    /// The question about a plain sender, while it is up.
+    asking: Option<tokio::task::JoinHandle<()>>,
+}
+
+/// What a refused sender is told (section 3a), and how long it should wait.
+fn refusal(reason: &str, retry_ms: u64) -> Value {
+    let mut m = json!({"t": "pair_refused", "reason": reason});
+    if retry_ms > 0 {
+        m["retry_s"] = json!(retry_ms.div_ceil(1000));
+    }
+    m
+}
+
+/// Ends the question `check` allowed when it goes, however it goes.
+struct PromptEnd(Arc<Receiver>);
+
+impl Drop for PromptEnd {
+    fn drop(&mut self) {
+        self.0.gate.lock().unwrap().prompt_ended();
     }
 }
 
-fn receive(sock: UdpSocket, player: Player, out: Out, stop: Arc<AtomicBool>) {
-    let debug = std::env::var_os("LUCH_RECV_DEBUG").is_some();
-    let mut asm = wire::Assembler::new();
-    let mut buf = vec![0u8; 2048];
-    let (mut frames, mut host_sum, mut shown, mut tick) = (0u32, 0u64, 0u32, Instant::now());
-    while !stop.load(Ordering::Relaxed) {
-        if let Ok((n, _)) = sock.recv_from(&mut buf) {
-            if debug {
-                eprintln!("[luch-recv] packet {n} bytes");
-            }
-            if let Some((h, data)) = wire::Header::parse(&buf[..n]) {
-                let r = asm.push(&h, data);
-                if let Some(f) = r.frame {
-                    player.push(&f.data);
-                    frames += 1;
-                    host_sum += f.host as u64;
-                    shown = f.seq;
-                }
-                if r.want_keyframe {
-                    let _ = out.send(line(json!({"t": "keyframe"})));
-                }
-            }
+enum Next {
+    Line(Value),
+    /// A line that is not JSON, or too long.
+    Bad,
+    Gone,
+}
+
+impl Conn {
+    fn send(&self, v: Value) {
+        let _ = self.out.send(line(v));
+    }
+
+    fn ip(&self) -> String {
+        self.peer.ip().to_string()
+    }
+
+    /// The next line, answering pings on the way; Gone after 30 s of silence, or when the sender left.
+    async fn next(&self, lines: &mut Lines, wait: Duration) -> Next {
+        match timeout(wait, lines.recv()).await {
+            Ok(Some(Ok(v))) => Next::Line(v),
+            Ok(Some(Err(_))) => Next::Bad,
+            Ok(None) | Err(_) => Next::Gone,
         }
-        if asm.retry_keyframe(300) {
-            let _ = out.send(line(json!({"t": "keyframe"})));
-        }
-        if tick.elapsed() >= Duration::from_secs(1) {
-            let host_ms = if frames == 0 {
-                0.0
-            } else {
-                host_sum as f64 / frames as f64 / 10.0
+    }
+
+    async fn serve(&mut self, lines: &mut Lines) {
+        let mut pings = 0u64;
+        let mut quiet = Duration::ZERO;
+        loop {
+            let msg = tokio::select! {
+                m = timeout(PING, lines.recv()) => m,
+                _ = self.close.notified() => return,
             };
-            let _ = out.send(line(json!({
-                "t": "stats", "decode_ms": 0.0, "host_ms": host_ms, "fps": frames, "lost": asm.lost, "dropped": 0,
-                "shown_seq": shown, "decoder": "gstreamer"
-            })));
-            (frames, host_sum, tick) = (0, 0, Instant::now());
+            let v = match msg {
+                Err(_) => {
+                    quiet += PING;
+                    if quiet >= IDLE {
+                        return;
+                    }
+                    pings += 1;
+                    self.send(json!({"t": "ping", "n": pings}));
+                    continue;
+                }
+                Ok(None) => return,
+                Ok(Some(Err(e))) => {
+                    if e.contains("too long") {
+                        return;
+                    }
+                    self.send(json!({"t": "error", "code": "bad_json"}));
+                    continue;
+                }
+                Ok(Some(Ok(v))) => v,
+            };
+            quiet = Duration::ZERO;
+            let t = v["t"].as_str().unwrap_or("").to_string();
+            if !FREE.contains(&t.as_str()) && !self.allowed.load(Ordering::Relaxed) {
+                self.send(json!({"t": "error", "code": "not_allowed", "for": t,
+                    "detail": "allow it on this computer first"}));
+                continue;
+            }
+            match t.as_str() {
+                "hello" => {
+                    if !self.hello(&v, lines).await {
+                        return;
+                    }
+                }
+                "ping" => self.send(json!({"t": "pong", "n": v["n"]})),
+                "pong" | "error" => {}
+                "bye" => return,
+                "sender_stats" => {
+                    if std::env::var_os("LUCH_RECV_DEBUG").is_some() {
+                        eprintln!("[luch-recv] sender: {v}");
+                    }
+                }
+                "start" => self.start(&v).await,
+                "stop" => {
+                    let s = self.session.lock().unwrap().take();
+                    drop(s);
+                }
+                "now_playing" => self.now_playing(&v),
+                other => self.send(json!({"t": "error", "code": "unknown", "for": other})),
+            }
         }
+    }
+
+    /// The hello: a probe is answered and forgotten; otherwise the sender is let in, paired, or asked about. False:
+    /// refused, the connection closes.
+    async fn hello(&mut self, v: &Value, lines: &mut Lines) -> bool {
+        let secure = self.fp.is_some();
+        if v["probe"].as_bool() == Some(true) {
+            let mut w = self.rx.welcome(secure);
+            w["probe"] = json!(true);
+            self.send(w);
+            return true;
+        }
+        if self.id.is_some() {
+            return true; // one hello per connection
+        }
+        self.id = Some(v["id"].as_str().unwrap_or(&self.ip()).to_string());
+        self.name = v["name"]
+            .as_str()
+            .filter(|n| !n.trim().is_empty())
+            .map(|n| n.chars().take(64).collect())
+            .unwrap_or_else(|| self.ip());
+        eprintln!(
+            "[luch-recv] hello from {} {} app={}{}",
+            self.name,
+            self.peer.ip(),
+            v["app"].as_str().unwrap_or("?"),
+            if secure { " (TLS)" } else { " (plain)" }
+        );
+        if let Some(fp) = self.fp {
+            if !self.admit(fp, lines).await {
+                return false;
+            }
+            self.send(self.rx.welcome(true));
+            self.allowed.store(true, Ordering::Relaxed);
+            return true;
+        }
+        // An older sender: the welcome as before, then the person decides here.
+        self.send(self.rx.welcome(false));
+        self.ask_plain();
+        true
+    }
+
+    /// A sender without TLS cannot pair: each of its connections is allowed here, or by `--allow`.
+    fn ask_plain(&mut self) {
+        let (rx, ip, name) = (self.rx.clone(), self.ip(), self.name.clone());
+        if rx.allow_plain {
+            eprintln!("[luch-recv] {name} {ip} without encryption: let in (--allow)");
+            self.allowed.store(true, Ordering::Relaxed);
+            return;
+        }
+        let now = now_ms();
+        let verdict = rx.gate.lock().unwrap().check(None, &ip, now);
+        if verdict != Verdict::Prompt {
+            let wait = rx.gate.lock().unwrap().retry_ms(None, &ip, now);
+            eprintln!("[luch-recv] {name} {ip} without encryption, not asked: {verdict:?}");
+            self.send(json!({"t": "error", "code": "not_allowed", "detail": if verdict == Verdict::Banned {
+                format!("refused on this computer; try again in {} min", wait.div_ceil(60_000))
+            } else {
+                format!("this computer is asking about someone else; try again in {} s", wait.div_ceil(1000))
+            }}));
+            self.close.notify_one();
+            return;
+        }
+        let guard = PromptEnd(rx.clone());
+        let Some(mut asked) = rx.prompt.ask(&name, "wants to connect without encryption") else {
+            drop(guard);
+            eprintln!(
+                "[luch-recv] {name} {ip} connected without encryption and nobody is here to allow it: refused. \
+                 A sender that pairs (TLS) shows a code instead; luch-recv --allow lets senders without encryption in"
+            );
+            self.send(json!({"t": "error", "code": "not_allowed",
+                "detail": "nobody can allow it on this computer; pair over TLS instead"}));
+            self.close.notify_one();
+            return;
+        };
+        let (allowed, close, out) = (self.allowed.clone(), self.close.clone(), self.out.clone());
+        self.asking = Some(tokio::spawn(async move {
+            let _guard = guard;
+            let a = timeout(ASK, asked.answers.recv()).await;
+            drop(asked);
+            let why = match a {
+                Ok(Some(Answer::Allow)) => {
+                    eprintln!("[luch-recv] {name} {ip} without encryption: allowed here");
+                    allowed.store(true, Ordering::Relaxed);
+                    return;
+                }
+                Ok(Some(Answer::Deny)) => {
+                    rx.gate.lock().unwrap().strike(None, &ip, now_ms());
+                    "refused on this computer"
+                }
+                _ => "not allowed on this computer",
+            };
+            eprintln!("[luch-recv] {name} {ip} without encryption: {why}");
+            let _ = out.send(line(
+                json!({"t": "error", "code": "not_allowed", "detail": why}),
+            ));
+            close.notify_one();
+        }));
+    }
+
+    /// A TLS sender's way in: paired, or asked about here and paired with the code shown. False: refused (and told).
+    async fn admit(&mut self, fp: Fingerprint, lines: &mut Lines) -> bool {
+        let rx = self.rx.clone();
+        let (fph, ip, name) = (hex(&fp), self.ip(), self.name.clone());
+        let now = now_ms();
+        let verdict = rx.gate.lock().unwrap().check(Some(&fph), &ip, now);
+        match verdict {
+            Verdict::Paired => return true,
+            Verdict::Banned | Verdict::Busy => {
+                let wait = rx.gate.lock().unwrap().retry_ms(Some(&fph), &ip, now);
+                eprintln!("[luch-recv] pairing from {name} {ip} not asked: {verdict:?}");
+                let reason = if verdict == Verdict::Banned {
+                    "banned"
+                } else {
+                    "busy"
+                };
+                self.send(refusal(reason, wait));
+                return false;
+            }
+            Verdict::Prompt => {}
+        }
+        let _guard = PromptEnd(rx.clone());
+        let Some(code) = crypt::new_code() else {
+            self.send(refusal("busy", 0));
+            return false;
+        };
+        let code_str = String::from_utf8_lossy(&code).to_string();
+        // Something plays: a stranger cannot flash a code over it; Allow first, then the code.
+        if rx.playing() {
+            if let Some(mut asked) = rx.prompt.ask(&name, "wants to pair with this computer") {
+                self.send(json!({"t": "pair", "step": "allow"}));
+                let answer = tokio::select! {
+                    a = timeout(ASK, asked.answers.recv()) => a.ok().flatten(),
+                    _ = sender_left(lines) => return false,
+                };
+                match answer {
+                    Some(Answer::Allow) => {}
+                    Some(Answer::Deny) => {
+                        rx.gate.lock().unwrap().strike(Some(&fph), &ip, now_ms());
+                        self.send(refusal("denied", 0));
+                        return false;
+                    }
+                    Some(Answer::Dismissed) => {
+                        self.send(refusal("dismissed", 0));
+                        return false;
+                    }
+                    None => {
+                        self.send(refusal("timeout", 0));
+                        return false;
+                    }
+                }
+            }
+        }
+        let mut shown = rx.prompt.code(&name, &code_str);
+        self.send(json!({"t": "pair", "step": "code", "digits": DIGITS}));
+        let me = rx.tls.as_ref().map(|t| t.fp).unwrap_or_default();
+        let result = tokio::select! {
+            r = self.rounds(lines, &code, &fp, &me) => r,
+            a = shown.answers.recv() => match a {
+                Some(Answer::Deny) => {
+                    rx.gate.lock().unwrap().strike(Some(&fph), &ip, now_ms());
+                    self.send(refusal("denied", 0));
+                    return false;
+                }
+                _ => {
+                    self.send(refusal("dismissed", 0));
+                    return false;
+                }
+            },
+        };
+        drop(shown);
+        match result {
+            Ok(true) => {
+                let id = self.id.clone().unwrap_or_default();
+                rx.gate.lock().unwrap().pair(&fph, &id, &name, now_ms());
+                self.send(json!({"t": "paired"}));
+                rx.prompt.tell("paired", &format!("Paired with {name}"), "");
+                true
+            }
+            Ok(false) => {
+                let now = now_ms();
+                let mut g = rx.gate.lock().unwrap();
+                g.strike(Some(&fph), &ip, now);
+                // The question is over, so what the sender is told to wait is only a ban's.
+                g.prompt_ended();
+                let wait = g.retry_ms(Some(&fph), &ip, now);
+                drop(g);
+                eprintln!("[luch-recv] pairing with {name} {ip}: wrong code");
+                self.send(refusal("wrong_code", wait));
+                false
+            }
+            Err(Some(why)) => {
+                eprintln!("[luch-recv] pairing with {name} {ip}: {why}");
+                self.send(refusal("timeout", 0));
+                false
+            }
+            Err(None) => false,
+        }
+    }
+
+    /// The code check, one round per digit, the sender committing and opening first (section 3a). Ok(false): a wrong
+    /// code; Err(Some): too slow; Err(None): the sender left or broke the order.
+    async fn rounds(
+        &self,
+        lines: &mut Lines,
+        code: &[u8; DIGITS],
+        sender: &Fingerprint,
+        me: &Fingerprint,
+    ) -> Result<bool, Option<String>> {
+        for (round, &digit) in code.iter().enumerate() {
+            // The first commitment comes once the person has typed the code; the rest follow at once.
+            let wait = if round == 0 {
+                CODE
+            } else {
+                Duration::from_secs(5)
+            };
+            let c = self.expect(lines, "pair_commit", round, wait).await?;
+            let nonce = crypt::random::<NONCE>().ok_or(None)?;
+            let mine = commitment(RECEIVER, round, digit, &nonce, sender, me);
+            self.send(json!({"t": "pair_commit", "round": round, "c": hex(&mine)}));
+            let o = self
+                .expect(lines, "pair_open", round, Duration::from_secs(5))
+                .await?;
+            let (Some(theirs), Some(n)) = (
+                c["c"].as_str().and_then(unhex),
+                o["n"].as_str().and_then(unhex),
+            ) else {
+                return Ok(false);
+            };
+            if n.len() != NONCE
+                || commitment(SENDER, round, digit, &n, sender, me)[..] != theirs[..]
+            {
+                return Ok(false);
+            }
+            self.send(json!({"t": "pair_open", "round": round, "n": hex(&nonce)}));
+        }
+        Ok(true)
+    }
+
+    async fn expect(
+        &self,
+        lines: &mut Lines,
+        t: &str,
+        round: usize,
+        wait: Duration,
+    ) -> Result<Value, Option<String>> {
+        loop {
+            match self.next(lines, wait).await {
+                Next::Line(v) => match v["t"].as_str().unwrap_or("") {
+                    "ping" => self.send(json!({"t": "pong", "n": v["n"]})),
+                    "pong" => {}
+                    x if x == t && v["round"].as_u64() == Some(round as u64) => return Ok(v),
+                    "bye" => return Err(None),
+                    other => {
+                        eprintln!("[luch-recv] pairing: expected {t} {round}, got {other}");
+                        return Err(None);
+                    }
+                },
+                Next::Bad => return Err(None),
+                Next::Gone => {
+                    return Err(Some(if round == 0 && t == "pair_commit" {
+                        "nobody typed the code in time".into()
+                    } else {
+                        "the sender went quiet".into()
+                    }))
+                }
+            }
+        }
+    }
+
+    /// A mirroring or sound-only session from this connection (PROTOCOL.md 4, 4d).
+    async fn start(&mut self, v: &Value) {
+        let rx = self.rx.clone();
+        let my_id = self.id.clone().unwrap_or_default();
+        if let Some((other_id, other)) = rx.busy_elsewhere(self.conn) {
+            // The same computer wants something else shown: the old show ends. Another one asks first.
+            if other_id != my_id {
+                let allowed = match rx.prompt.ask(
+                    &self.name,
+                    &format!("wants to show its screen instead of {other}"),
+                ) {
+                    Some(mut asked) => matches!(
+                        timeout(ASK, asked.answers.recv()).await,
+                        Ok(Some(Answer::Allow))
+                    ),
+                    None => false,
+                };
+                if !allowed {
+                    self.send(json!({"t": "error", "code": "busy", "for": "start",
+                        "detail": format!("{other} is showing its screen here")}));
+                    return;
+                }
+            }
+            rx.replace_current(self.conn);
+        }
+        // Another quality, or the screen switched: this connection's own session makes way.
+        let old = self.session.lock().unwrap().take();
+        drop(old);
+        let key = if self.fp.is_some() {
+            match crypt::random::<{ crypt::KEY }>() {
+                Some(k) => Some(k),
+                None => {
+                    self.send(json!({"t": "error", "code": "start_failed", "detail": "no randomness for a key"}));
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let params = session::Params {
+            out: self.out.clone(),
+            sender: self.name.clone(),
+            peer: self.peer.ip(),
+            local: if self.local.ip().is_unspecified() {
+                IpAddr::from([0, 0, 0, 0])
+            } else {
+                self.local.ip()
+            },
+            key,
+            media: rx.media.clone(),
+        };
+        let msg = v.clone();
+        // GStreamer's pipelines start on a thread that may block for a moment.
+        let started = tokio::task::spawn_blocking(move || Session::start(&msg, params))
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+        match started {
+            Ok(s) => {
+                let mut ready =
+                    json!({"t": "ready", "video_port": s.video_port, "audio_port": s.audio_port});
+                if let Some(k) = key {
+                    use base64::Engine;
+                    ready["crypt"] = json!("aes-128-gcm");
+                    ready["key"] = json!(base64::engine::general_purpose::STANDARD.encode(k));
+                }
+                self.send(ready);
+                if v["mode"].as_str() != Some("audio") {
+                    self.send(json!({"t": "keyframe"}));
+                }
+                *self.session.lock().unwrap() = Some(s);
+                *rx.current.lock().unwrap() = Some(Current {
+                    conn: self.conn,
+                    sender_id: my_id,
+                    sender: self.name.clone(),
+                    slot: Arc::downgrade(&self.session),
+                    out: self.out.clone(),
+                });
+            }
+            Err(e) => {
+                eprintln!("[luch-recv] {}: cannot start: {e}", self.name);
+                self.send(json!({"t": "error", "code": "start_failed", "detail": e}));
+            }
+        }
+    }
+
+    /// What the sender's player plays (section 4d), from the sender of the running session only.
+    fn now_playing(&self, v: &Value) {
+        if !self
+            .session
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(Session::alive)
+        {
+            return;
+        }
+        let f = |k: &str| v[k].as_str().filter(|s| !s.trim().is_empty());
+        let Some(title) = f("title") else { return };
+        let mut body = [f("artist"), f("album")]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" \u{2014} ");
+        if let Some(app) = f("app") {
+            body = if body.is_empty() {
+                app.to_string()
+            } else {
+                format!("{body} ({app})")
+            };
+        }
+        let state = v["state"].as_str().unwrap_or("playing");
+        let summary = if state == "playing" {
+            title.to_string()
+        } else {
+            format!("{title} ({state})")
+        };
+        self.rx.prompt.tell("now_playing", &summary, &body);
+    }
+}
+
+/// Resolves when the sender gives up while a question is up: it left, said bye, or broke the line.
+async fn sender_left(lines: &mut Lines) {
+    loop {
+        match lines.recv().await {
+            Some(Ok(v)) if v["t"] != "bye" => continue,
+            _ => return,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refusals_carry_their_wait_in_whole_seconds() {
+        assert_eq!(
+            refusal("banned", 3_500_001),
+            json!({"t": "pair_refused", "reason": "banned", "retry_s": 3501})
+        );
+        assert_eq!(
+            refusal("denied", 0),
+            json!({"t": "pair_refused", "reason": "denied"})
+        );
+    }
+
+    #[test]
+    fn the_codes_shown_read_in_halves() {
+        assert_eq!(crate::desktop::spaced("042117"), "042 117");
     }
 }
