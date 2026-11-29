@@ -316,6 +316,9 @@ pub fn local_audio() -> bool {
 }
 
 pub fn set_local_audio(on: bool) {
+    if !on {
+        crate::in_step::silence_all();
+    }
     LOCAL_AUDIO.store(on, Ordering::Relaxed);
     if let Ok(d) = crate::config_dir() {
         let _ = std::fs::write(d.join("local-audio"), if on { "1" } else { "0" });
@@ -338,7 +341,9 @@ pub fn set_watch_device(on: bool) {
 }
 
 fn pactl(args: &[&str]) -> Option<String> {
+    // Its long listings are parsed: in English whatever the desktop's language.
     let o = std::process::Command::new("pactl")
+        .env("LC_ALL", "C")
         .args(args)
         .output()
         .ok()
@@ -355,17 +360,43 @@ fn sink_index(name: &str) -> Option<String> {
     })
 }
 
-/// Ids of the playback streams currently on sink `idx`.
+/// Ids of the playback streams currently on sink `idx`, but luchd's own (the branch that plays in step here: moved
+/// to the null sink, it would play every sound again, D later, over and over).
 fn inputs_on(idx: &str) -> Vec<String> {
-    pactl(&["list", "short", "sink-inputs"])
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|l| {
-            let mut c = l.split('\t');
-            let (id, sink) = (c.next()?, c.next()?);
-            (sink == idx).then(|| id.to_string())
-        })
-        .collect()
+    others_inputs_on(
+        &pactl(&["list", "sink-inputs"]).unwrap_or_default(),
+        idx,
+        std::process::id(),
+    )
+}
+
+/// From `pactl list sink-inputs`: the streams on sink `idx` of processes other than `pid`.
+fn others_inputs_on(list: &str, idx: &str, pid: u32) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur: Option<(String, bool, bool)> = None; // (id, on idx, ours)
+    let mut flush = |c: Option<(String, bool, bool)>| {
+        if let Some((id, on, ours)) = c {
+            if on && !ours {
+                out.push(id);
+            }
+        }
+    };
+    let ours = format!("application.process.id = \"{pid}\"");
+    for line in list.lines() {
+        let l = line.trim();
+        if let Some(id) = l.strip_prefix("Sink Input #") {
+            flush(cur.take());
+            cur = Some((id.trim().to_string(), false, false));
+        } else if let Some(c) = cur.as_mut() {
+            if l.strip_prefix("Sink: ").is_some_and(|s| s.trim() == idx) {
+                c.1 = true;
+            } else if l == ours {
+                c.2 = true;
+            }
+        }
+    }
+    flush(cur);
+    out
 }
 
 const CAST_SINK: &str = "luch_cast";
@@ -399,7 +430,9 @@ impl LocalMute {
             "load-module",
             "module-null-sink",
             &format!("sink_name={CAST_SINK}"),
-            "sink_properties=device.description=Luch",
+            // Its monitor before its volume (PipeWire takes it after by default): what is recorded for the receivers,
+            // and played here in step, is the sound at full level whatever the keys did to the null sink.
+            "sink_properties='device.description=Luch monitor.channel-volumes=false'",
         ])?;
         let mute = LocalMute {
             prev: prev.clone(),
@@ -429,36 +462,174 @@ impl Drop for LocalMute {
     }
 }
 
+impl LocalMute {
+    /// The person chose another output while this computer plays in step (the sound menu): that output is the one
+    /// played to from now on, and is put back at the end; the null sink is the default again and its streams on it.
+    fn follow_choice(&mut self) {
+        let Some(now) = pactl(&["get-default-sink"]) else {
+            return;
+        };
+        if now == CAST_SINK || now.is_empty() {
+            return;
+        }
+        let (Some(new), Some(_)) = (sink_index(&now), sink_index(CAST_SINK)) else {
+            return;
+        };
+        crate::in_step::silence_all();
+        eprintln!(
+            "[luchd] output {now} chosen: in step there, the sound still through {CAST_SINK}"
+        );
+        let moving = inputs_on(&new);
+        let _ = pactl(&["set-default-sink", CAST_SINK]);
+        for id in moving {
+            let _ = pactl(&["move-sink-input", &id, CAST_SINK]);
+        }
+        self.prev = now;
+        if let Ok(d) = crate::config_dir() {
+            let _ = std::fs::write(
+                d.join("restore-audio"),
+                format!("{} {}", self.prev, self.module),
+            );
+        }
+    }
+}
+
 static MUTE: std::sync::Mutex<Option<LocalMute>> = std::sync::Mutex::new(None);
 
-/// Make the sender's sound match the setting: silent while a session runs and LocalAudio is off.
+/// Whether a group plays with this computer in step now (a group session runs and the setting is on).
+fn in_step_wanted() -> bool {
+    IN_STEP_SESSIONS.load(Ordering::SeqCst) > 0 && crate::in_step::on()
+}
+
+/// Make the sender's sound match the setting: silent while a session runs and LocalAudio is off; through the null
+/// sink, played here by the group's own branch, while a group plays with this computer in step.
 /// Called when a session starts or ends and when the setting changes. One shared mute, so with
 /// several sessions at once the sender is silent as long as any of them runs.
 pub fn sync_mute(session_active: bool) {
     let mut m = MUTE.lock().unwrap();
-    if session_active && !local_audio() {
+    if session_active && (!local_audio() || in_step_wanted()) {
         if m.is_none() {
             *m = LocalMute::new();
         }
     } else {
+        // The branch must be quiet before its output is the one recorded again.
+        crate::in_step::silence_all();
         *m = None;
     }
 }
 
+/// The output this computer plays the group's sound to (the default before the session), while the session's sound
+/// goes through the null sink; else why not (`no_cast_sink`: no pactl, the null sink not made or not the default;
+/// `no_output`: the output is gone; `recording_elsewhere`: luchd records something else than the null sink). A
+/// choice of another output in the meantime is followed first.
+pub fn in_step_target() -> Result<String, &'static str> {
+    let mut m = MUTE.lock().unwrap();
+    let mute = m
+        .as_mut()
+        .filter(|_| in_step_wanted())
+        .ok_or("no_cast_sink")?;
+    mute.follow_choice();
+    if pactl(&["get-default-sink"]).as_deref() != Some(CAST_SINK) {
+        return Err("no_cast_sink");
+    }
+    if sink_index(&mute.prev).is_none() {
+        return Err("no_output");
+    }
+    if !recording_cast() {
+        return Err("recording_elsewhere");
+    }
+    Ok(mute.prev.clone())
+}
+
+/// Whether everything luchd records is the null sink's monitor: only then can the branch play here without being
+/// recorded again.
+fn recording_cast() -> bool {
+    let monitor = format!("{CAST_SINK}.monitor");
+    let Some(idx) = pactl(&["list", "short", "sources"]).and_then(|l| {
+        l.lines().find_map(|l| {
+            let mut c = l.split('\t');
+            let (idx, n) = (c.next()?, c.next()?);
+            (n == monitor).then(|| idx.to_string())
+        })
+    }) else {
+        return false;
+    };
+    let list = pactl(&["list", "source-outputs"]).unwrap_or_default();
+    let ours = list_sources_of(&list, std::process::id());
+    !ours.is_empty() && ours.iter().all(|s| *s == idx)
+}
+
+/// From `pactl list source-outputs`: the source of each recording stream of process `pid`.
+fn list_sources_of(list: &str, pid: u32) -> Vec<String> {
+    let ours = format!("application.process.id = \"{pid}\"");
+    let mut out = Vec::new();
+    let mut cur: Option<(Option<String>, bool)> = None;
+    let mut flush = |c: Option<(Option<String>, bool)>| {
+        if let Some((Some(src), true)) = c {
+            out.push(src);
+        }
+    };
+    for line in list.lines() {
+        let l = line.trim();
+        if l.starts_with("Source Output #") {
+            flush(cur.take());
+            cur = Some((None, false));
+        } else if let Some(c) = cur.as_mut() {
+            if let Some(src) = l.strip_prefix("Source: ") {
+                c.0 = Some(src.trim().to_string());
+            } else if l == ours {
+                c.1 = true;
+            }
+        }
+    }
+    flush(cur);
+    out
+}
+
+/// The default output changed (`pactl subscribe`): until the session's next tick follows it, the branch is quiet,
+/// since its output may be the one recorded now.
+pub fn output_changed() {
+    if MUTE.lock().unwrap().is_some()
+        && in_step_wanted()
+        && pactl(&["get-default-sink"]).is_some_and(|d| d != CAST_SINK)
+    {
+        crate::in_step::silence_all();
+    }
+}
+
+/// The output whose volume the keys move while a group plays here in step: the keys change the null sink (the
+/// default), and this computer's own output follows it (the receivers move by steps, volume.rs).
+pub fn in_step_volume_target() -> Option<String> {
+    let m = MUTE.lock().unwrap();
+    m.as_ref()
+        .filter(|_| in_step_wanted() && local_audio())
+        .map(|m| m.prev.clone())
+}
+
 /// Held by a running session.
 static MUTE_SESSIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-struct MuteSession;
+/// Of those, the group sessions (this computer plays in step with them).
+static IN_STEP_SESSIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+struct MuteSession {
+    group: bool,
+}
 
 impl MuteSession {
-    fn start() -> Self {
+    fn start(group: bool) -> Self {
         MUTE_SESSIONS.fetch_add(1, Ordering::SeqCst);
+        if group {
+            IN_STEP_SESSIONS.fetch_add(1, Ordering::SeqCst);
+        }
         sync_mute(true);
-        MuteSession
+        MuteSession { group }
     }
 }
 
 impl Drop for MuteSession {
     fn drop(&mut self) {
+        if self.group {
+            IN_STEP_SESSIONS.fetch_sub(1, Ordering::SeqCst);
+        }
         sync_mute(MUTE_SESSIONS.fetch_sub(1, Ordering::SeqCst) > 1);
     }
 }
@@ -1181,6 +1352,7 @@ fn pipeline(
     portal: Option<(Option<i32>, u32)>,
     size: Size,
     virtual_source: bool,
+    group: bool,
 ) -> Result<gst::Pipeline, String> {
     let keepalive = 2000 / FPS; // resend the last frame at fps/2 when the screen is static
 
@@ -1229,9 +1401,15 @@ fn pipeline(
            ! video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format={drm},width={width},height={height} \
            ! appsink name=v sync=false max-buffers=1 drop=true "
     )).unwrap_or_default();
+    // A group's sound is also played here, in step (in_step.rs): its branch comes off this tee while it plays.
+    let tee = if group {
+        format!("! tee name={} ", crate::in_step::TEE)
+    } else {
+        String::new()
+    };
     let desc = format!(
         "{video} pulsesrc device=@DEFAULT_MONITOR@ do-timestamp=true buffer-time=10000 latency-time={lat} \
-           ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 \
+           ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 {tee}\
            ! opusenc audio-type=restricted-lowdelay frame-size={AUDIO_FRAME_MS} bitrate={AUDIO_BPS} bitrate-type=cbr \
            ! appsink name=a sync=false",
         lat = AUDIO_FRAME_MS * 1000,
@@ -1894,9 +2072,9 @@ impl GroupState {
         std::mem::take(&mut self.pending)
     }
 
-    /// Once a second: D from what the members reported, into every packet from now on; the group's stats (the members
-    /// playing now).
-    fn tick(&mut self, video: &Tx, audio: &Tx) -> Value {
+    /// Once a second: D from what the members reported (and this computer, when it plays in step: `local_need`), into
+    /// every packet from now on; the group's stats (the members playing now).
+    fn tick(&mut self, video: &Tx, audio: &Tx, local_need: Option<f64>) -> Value {
         let live = |k: &usize| self.present[*k];
         let video_pts: Vec<f64> = (0..self.who.len())
             .filter(|k| live(k) && self.who[*k].video())
@@ -1905,6 +2083,7 @@ impl GroupState {
         let need: Vec<f64> = (0..self.who.len())
             .filter(|k| live(k) && (self.policy_needs_all() || self.who[*k].audio()))
             .filter_map(|k| self.reports[k].need_ms)
+            .chain(local_need)
             .collect();
         self.d = self
             .policy
@@ -1987,7 +2166,7 @@ pub async fn run(
     stats: Stats,
 ) -> Result<&'static str, String> {
     let _awake = ScreenAwake::start().await;
-    let _mute = MuteSession::start();
+    let _mute = MuteSession::start(t.group.is_some());
     let size = t.size;
     let virtual_source = t.source == SourceType::VIRTUAL && !t.niri_virtual;
     let virtual_setup = if virtual_source {
@@ -2172,6 +2351,7 @@ pub async fn run(
             .or(nv.as_ref().map(|n| (None, n.node))),
         size,
         virtual_source,
+        group.is_some(),
     )?;
     if group.is_some() {
         // The pts clock is the pipeline's running time, the clock every pts here is on.
@@ -2243,6 +2423,11 @@ pub async fn run(
     };
     drop(virtual_setup);
     eprintln!("[luchd] mirroring to {} ({})", t.name, t.address);
+    // This computer's part of a group: its sound played here as late as the receivers play it.
+    let mut local = gs.as_ref().map(|_| crate::in_step::Local::default());
+    if let Some(l) = local.as_mut() {
+        l.follow(&p);
+    }
 
     let mut bus = p.bus().unwrap().stream();
     let mut second = tokio::time::interval(Duration::from_secs(1));
@@ -2272,8 +2457,14 @@ pub async fn run(
                 let est = host_ms + rtt.as_f64().unwrap_or(0.0) / 2.0 + decode;
                 let mut all = json!({"sender": sender, "receiver": rx_stats, "est_ms": round1(est), "idr": idr.counters()});
                 if let Some(g) = gs.as_mut() {
-                    all["group"] = g.tick(&video, &audio);
+                    if let Some(l) = local.as_mut() {
+                        l.follow(&p);
+                    }
+                    all["group"] = g.tick(&video, &audio, local.as_ref().and_then(|l| l.need()));
                     all["group"]["sound_only"] = json!(t.audio_only);
+                    if let Some(l) = local.as_mut() {
+                        all["group"]["local"] = l.apply(g.d.1);
+                    }
                     for (k, offset) in g.offsets_to_send() {
                         let msg = Cmd::Send(json!({"t": "offset", "ms": offset}));
                         match g.cmd(k) {
@@ -2528,6 +2719,26 @@ pub async fn run(
 mod tests {
     use super::*;
     use luch_proto::wire::{F_PARITY, SHARD};
+
+    #[test]
+    fn luchds_own_stream_is_never_moved_to_the_null_sink() {
+        let list = "Sink Input #362\n\tSink: 64\n\tProperties:\n\t\tapplication.name = \"Cassette\"\n\
+                    \t\tapplication.process.id = \"2\"\n\
+                    Sink Input #370\n\tSink: 64\n\tProperties:\n\t\tapplication.name = \"Luch\"\n\
+                    \t\tapplication.process.id = \"4242\"\n\
+                    Sink Input #371\n\tSink: 61\n\tProperties:\n\t\tapplication.process.id = \"77\"\n";
+        assert_eq!(others_inputs_on(list, "64", 4242), ["362"]);
+        assert_eq!(others_inputs_on(list, "61", 4242), ["371"]);
+        assert_eq!(others_inputs_on(list, "64", 1), ["362", "370"]);
+    }
+
+    #[test]
+    fn what_luchd_records() {
+        let list = "Source Output #10\n\tSource: 90\n\tProperties:\n\t\tapplication.process.id = \"4242\"\n\
+                    Source Output #11\n\tSource: 56\n\tProperties:\n\t\tapplication.process.id = \"9\"\n";
+        assert_eq!(list_sources_of(list, 4242), ["90"]);
+        assert!(list_sources_of(list, 1).is_empty());
+    }
 
     #[test]
     fn frame_is_sharded_and_reassembles() {
@@ -2827,7 +3038,7 @@ mod tests {
             .unwrap();
         let (k, v) = events.recv().await.unwrap();
         g.report(k, &v);
-        let s = g.tick(&video, &audio);
+        let s = g.tick(&video, &audio, None);
         assert_eq!(s["d_audio_ms"], 240.0, "D rose once for all");
         let ids = |s: &Value| -> Vec<String> {
             s["members"]
@@ -2843,7 +3054,7 @@ mod tests {
         assert_eq!(g.leave(0, &video, &audio).as_deref(), Some("tv"));
         assert_eq!(g.leave(0, &video, &audio), None);
         assert!(g.cmd(0).is_none());
-        assert_eq!(ids(&g.tick(&video, &audio)), ["speaker", "den"]);
+        assert_eq!(ids(&g.tick(&video, &audio, None)), ["speaker", "den"]);
         assert_eq!(g.others().count(), 2);
         g.leave(1, &video, &audio);
         assert_eq!(g.playing(), 1);

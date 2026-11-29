@@ -8,6 +8,7 @@ mod discovery;
 mod display;
 mod enc;
 mod find;
+mod in_step;
 mod input;
 mod latency;
 mod limits;
@@ -805,6 +806,11 @@ impl Luch {
             )));
         }
         save_offset(&sync::offset_key(&id, &last_route(&id)), ms);
+        if id == in_step::LOCAL_ID {
+            // This computer, for the output it plays to now.
+            in_step::offset_changed();
+            return Ok(());
+        }
         if self.st.lock().await.mirrors.contains_key(&id) {
             self.send_to(&id, json!({"t": "offset", "ms": ms})).await?;
         }
@@ -1109,6 +1115,21 @@ impl Luch {
     #[zbus(property)]
     async fn set_local_audio(&self, on: bool) {
         mirror::set_local_audio(on);
+        let active = !self.st.lock().await.mirrors.is_empty();
+        mirror::sync_mute(active);
+    }
+
+    /// "This computer plays in step": while a group plays, this computer's own sound plays as late as the receivers
+    /// play it (its sound through luchd's null sink, played here with the group's delay). On by default; applies at
+    /// once to a playing group; saved across restarts. Its screen cannot wait: it is the source.
+    #[zbus(property)]
+    async fn local_in_step(&self) -> bool {
+        in_step::on()
+    }
+
+    #[zbus(property)]
+    async fn set_local_in_step(&self, on: bool) {
+        in_step::set(on);
         let active = !self.st.lock().await.mirrors.is_empty();
         mirror::sync_mute(active);
     }
@@ -3502,6 +3523,7 @@ async fn serve() -> Result<(), Box<dyn Error>> {
     gstreamer::init()?;
     mirror::restore_leftovers();
     mirror::restore_audio();
+    in_step::load();
     // Back to this computer's own Wi-Fi if luchd stopped while on a TV's network.
     tokio::spawn(direct::go_back_after_restart());
     // Notification banners back on if a crash left them off (quiet.rs).

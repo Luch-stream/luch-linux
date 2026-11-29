@@ -1306,6 +1306,7 @@ dependencies = [
  "gstreamer",
  "gstreamer-allocators",
  "gstreamer-app",
+ "gstreamer-base",
  "gstreamer-video",
  "libc",
  "luch-latency",

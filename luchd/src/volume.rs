@@ -1,7 +1,9 @@
 //! The TV's volume from this computer (PROTOCOL.md 4e). While a session sends this computer's sound and plays none
 //! of it here (LocalAudio off), the default output is luchd's null sink `luch_cast`: the volume keys then change that
-//! sink, and luchd moves the TV's volume a step up or down with them. PipeWire's null sink monitor is taken before its volume, so the sound
-//! itself is not turned down twice.
+//! sink, and luchd moves the TV's volume a step up or down with them. The null sink is made with its monitor taken
+//! before its volume (`monitor.channel-volumes=false`: PipeWire 1.6 takes it after by default), so the sound itself is
+//! not turned down twice. While a group plays here in step too (in_step.rs), the null sink is the default as well,
+//! and this computer's own output moves as the keys move the null sink.
 
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -40,6 +42,7 @@ pub fn parse_percent(out: &str) -> Option<u8> {
 
 fn pactl(args: &[&str]) -> Option<String> {
     let o = std::process::Command::new("pactl")
+        .env("LC_ALL", "C")
         .args(args)
         .output()
         .ok()?;
@@ -56,6 +59,26 @@ fn cast_sink_volume() -> Option<(u8, bool)> {
     let level = parse_percent(&pactl(&["get-sink-volume", SINK])?)?;
     let muted = pactl(&["get-sink-mute", SINK])?.contains("yes");
     Some((level, muted))
+}
+
+/// This computer's own output moved as the keys moved the null sink: by as much, never to its level (the null sink
+/// starts at 100 %, the speakers may be at 18 %).
+fn follow_here(sink: &str, before: (u8, bool), now: (u8, bool)) {
+    if let Some(step) = here_step(before, now) {
+        let _ = pactl(&["set-sink-volume", sink, &step]);
+    }
+    if now.1 != before.1 {
+        let _ = pactl(&["set-sink-mute", sink, if now.1 { "1" } else { "0" }]);
+    }
+}
+
+/// `pactl set-sink-volume`'s relative argument for a move of the keys, None when the level did not move.
+fn here_step(before: (u8, bool), now: (u8, bool)) -> Option<String> {
+    match now.0.cmp(&before.0) {
+        std::cmp::Ordering::Greater => Some(format!("+{}%", now.0 - before.0)),
+        std::cmp::Ordering::Less => Some(format!("-{}%", before.0 - now.0)),
+        std::cmp::Ordering::Equal => None,
+    }
 }
 
 /// What a change of the cast sink means for the TV: a step up or down, or mute on/off. Steps, not the level
@@ -88,6 +111,11 @@ pub async fn follow(mut tell: impl FnMut(Value) + Send) {
     let mut lines = BufReader::new(out).lines();
     let mut last: Option<(u8, bool)> = None;
     while let Ok(Some(line)) = lines.next_line().await {
+        if line.contains("'change' on server") {
+            // Another default output: a branch playing here in step is quiet until the session follows it.
+            let _ = tokio::task::spawn_blocking(crate::mirror::output_changed).await;
+            continue;
+        }
         if !line.contains("'change' on sink #") {
             continue;
         }
@@ -99,6 +127,10 @@ pub async fn follow(mut tell: impl FnMut(Value) + Send) {
             (Some(before), Some(now)) => {
                 if let Some(m) = change(before, now) {
                     tell(m);
+                    if let Some(own) = crate::mirror::in_step_volume_target() {
+                        // This computer plays in step: its own output moves as the keys moved the null sink.
+                        tokio::task::spawn_blocking(move || follow_here(&own, before, now));
+                    }
                 }
             }
             _ => {}
@@ -120,6 +152,13 @@ mod tests {
         assert_eq!(message("mute").unwrap()["muted"], true);
         assert!(message("140").is_err());
         assert!(message("loud").is_err());
+    }
+
+    #[test]
+    fn this_computer_moves_by_as_much_as_the_keys() {
+        assert_eq!(here_step((100, false), (95, false)).as_deref(), Some("-5%"));
+        assert_eq!(here_step((40, false), (45, false)).as_deref(), Some("+5%"));
+        assert_eq!(here_step((40, false), (40, true)), None);
     }
 
     #[test]
