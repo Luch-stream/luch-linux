@@ -19,6 +19,7 @@ import Reporter from './report.js';
 import {plainProblem} from './plain.js';
 import * as Group from './group.js';
 import {chooseGroup} from './groupDialog.js';
+import * as Receive from './receive.js';
 
 const IFACE = `<node>
   <interface name="dev.luch.Luch1">
@@ -99,6 +100,8 @@ const T = RU ? {
     quietHide: 'Скрыть',
     quietKeep: 'Оставить',
     watchDevice: 'Следить за нагревом и батареей ТВ',
+    receive: 'Принимать на этом компьютере',
+    receiveFailed: 'Приём на этом компьютере не переключился',
     failed: name => `${name}: не получилось`,
     allowOnTv: name => `${name}: нажмите на ТВ «Разрешить»`,
     codeTitle: name => `Код с экрана ${name}`,
@@ -177,6 +180,8 @@ const T = RU ? {
     quietHide: 'Hide them',
     quietKeep: 'Keep them',
     watchDevice: 'Watch the TV\u2019s heat and battery',
+    receive: 'Receive on this computer',
+    receiveFailed: 'Receiving on this computer did not switch',
     failed: name => `${name}: that did not work`,
     allowOnTv: name => `${name}: press Allow on the TV`,
     codeTitle: name => `The code on ${name}`,
@@ -451,6 +456,28 @@ function startService() {
     }
 }
 
+/** Runs `argv`; its output, or throws with its error output. */
+function run(argv) {
+    return new Promise((resolve, reject) => {
+        try {
+            const p = Gio.Subprocess.new(argv, Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE);
+            p.communicate_utf8_async(null, null, (proc, res) => {
+                try {
+                    const [, out, err] = proc.communicate_utf8_finish(res);
+                    if (proc.get_successful())
+                        resolve(out ?? '');
+                    else
+                        reject(new Error(err?.trim() || argv.join(' ')));
+                } catch (e) {
+                    reject(e);
+                }
+            });
+        } catch (e) {
+            reject(e);
+        }
+    });
+}
+
 /** A notification with buttons, for QuietAsk. */
 function askQuestion(title, body, actions) {
     const source = MessageTray.getSystemSource();
@@ -478,6 +505,7 @@ class LuchToggle extends QuickMenuToggle {
         this._directState = {step: 'idle'}; // where a direct connection stands (DirectChanged)
         this._group = null; // the group playing (Stats' group part), null when none
         this._delayItem = null; // its "how far behind" line, refreshed every second
+        this._receiving = null; // luch-recv's service: true on, false off, null not installed (no switch)
 
         this.menu.setHeader(ICON, T.title, T.header);
         this._section = new PopupMenu.PopupMenuSection();
@@ -587,7 +615,29 @@ class LuchToggle extends QuickMenuToggle {
         return this._rows.filter(r => r[7]);
     }
 
+    /** How luch-recv's service stands, asked each time the menu opens; the menu is drawn again when it changed. */
+    async _checkReceive() {
+        let now = null;
+        try {
+            now = Receive.receiveState(await run(Receive.stateArgv()));
+        } catch (e) {} // no systemd user instance: no switch
+        if (now !== this._receiving) {
+            this._receiving = now;
+            this._refresh();
+        }
+    }
+
+    async _setReceive(on) {
+        try {
+            await run(Receive.toggleArgv(on));
+        } catch (e) {
+            Main.notify(T.receiveFailed, reason(e));
+        }
+        this._checkReceive();
+    }
+
     _discover() {
+        this._checkReceive();
         if (this._proxy?.g_name_owner)
             this._proxy.RefreshAsync().catch(e => logError(e, 'Luch: refresh discovery'));
         this._refresh(); // Show the cache immediately; ReceiversChanged supplies new results.
@@ -746,9 +796,18 @@ class LuchToggle extends QuickMenuToggle {
         const mode = this._proxy?.Quiet;
         const watch = this._proxy?.WatchDevice; // null from a luchd without it
         const url = this._proxy?.WebUrl ?? '';
-        if (mode || typeof watch === 'boolean' || url) {
+        const receiving = this._receiving;
+        if (mode || typeof watch === 'boolean' || url || receiving !== null) {
             const more = new PopupMenu.PopupSubMenuMenuItem(T.more, true);
             more.icon.icon_name = 'view-more-symbolic';
+            // This computer as a receiver too (luch-recv): another device's screen and sound shown here.
+            if (receiving !== null) {
+                const item = new PopupMenu.PopupSwitchMenuItem(T.receive, receiving);
+                item.connect('toggled', (_item, on) => this._setReceive(on));
+                more.menu.addMenuItem(item);
+                if (mode || typeof watch === 'boolean' || url)
+                    more.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+            }
             // Do not disturb while presenting or mirroring: the three choices in sight, the one in use marked.
             if (mode) {
                 more.menu.addMenuItem(new PopupMenu.PopupMenuItem(T.quiet, {reactive: false}));

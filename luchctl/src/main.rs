@@ -7,6 +7,7 @@ use std::io::IsTerminal;
 mod choice;
 mod desktop;
 mod native;
+mod receive;
 mod report;
 
 #[zbus::proxy(
@@ -98,6 +99,7 @@ const USAGE: &str = "usage: luchctl [--pick] [list | refresh | find [auto|all|md
                 | volume [r] [0..100|+|-|mute|unmute] | page [r] next|prev|<n> | blank [r] on|off
                 | present [r] <file> | quiet [ask|on|off] | watch-device [on|off] | browser install
                 | pair [r] [code] | paired | forget <r> | web [allow|deny <code> | forget <n>]
+                | receive on|off|status
                 | latency [on|off] [r] | latency analyze <video> [--out prefix] [--fps n] [--readout-ms ms]
                 | group interactive|watch <r>[=role] <r>[=role]... [--source S] | group add <r>[=role]
                 | group remove <r> | offset <r> <ms>]
@@ -369,6 +371,12 @@ async fn discovered(p: &Luch1Proxy<'_>) -> serde_json::Value {
 }
 
 async fn run(args: &[String]) -> Result<(), String> {
+    // This computer as a receiver (luch-recv's user service): nothing of luchd's.
+    if let [what, w] = args {
+        if what == "receive" {
+            return receive::run(w);
+        }
+    }
     let conn = zbus::Connection::session()
         .await
         .map_err(|e| e.to_string())?;

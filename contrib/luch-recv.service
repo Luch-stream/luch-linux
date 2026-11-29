@@ -1,0 +1,13 @@
+[Unit]
+Description=Luch receiver (shows other devices' screens and plays their sound on this computer)
+Documentation=https://github.com/Toxblh/luch-linux
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=%h/.cargo/bin/luch-recv
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=graphical-session.target

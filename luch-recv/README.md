@@ -1,17 +1,58 @@
 # luch-recv
 
-A Luch receiver for Linux: it announces itself on the LAN like a TV does (`_luch._tcp`), takes a sender's screen (a phone
-with the Android sender, another computer running `luchd`) and shows it in a window of its own. The window title is
-`luch-recv`; a compositor can float it.
+A Luch receiver for Linux: it announces itself on the LAN like a TV does (`_luch._tcp`, with `tls=` for its TLS
+port), takes a sender's screen and sound (a phone with the Android sender, a Mac, another computer running `luchd`)
+and shows it in a window of its own. The window title is `luch-recv`; a compositor can float it.
 
-    luch-recv            # runs until stopped; senders list "<host> · Luch"
+    luch-recv                    # runs until stopped; senders list "<host> · Luch"
+    luch-recv paired             # the senders paired with this computer
+    luch-recv forget NAME|--all  # forget one (by name or id), or all
 
-What it does today: the control channel (hello/welcome, ping, start/ready, keyframe, stats, stop) and H.264 or HEVC video
-over UDP, reassembled as PROTOCOL.md section 4 says (a loss drops frames until the next IDR, which it asks for), decoded
-by GStreamer (hardware when the system has it) and shown with `autovideosink`.
+On GNOME: *Receive on this computer* in the Luch menu's *More*, or `luchctl receive on|off|status`. Both switch
+the user service `luch-recv.service` (contrib/, installed by `install.sh`, off until switched on).
 
-Not yet: sound (the audio port is opened and ignored), pairing, binding sockets to the interface the sender was found on
-(section 2), a window that follows the stream's proportions.
+## What it does
+
+- **Pairing (PROTOCOL.md 3a).** The TLS port (47802, any free one when taken) knows each sender by its
+  certificate. The first time, the code check: six digits printed to the log (`journalctl --user -u luch-recv`)
+  and shown as a desktop notification with Deny, typed on the sender, checked one round per digit. Then the
+  sender's fingerprint is pinned in `~/.config/luch-recv/paired.json` and it comes straight in. While a session
+  runs, a new sender is asked about with Allow first (nobody can flash a code over the picture). Three refusals
+  (Deny, a wrong code) within an hour ban that key and that address for an hour; one question at a time, at most
+  five in ten minutes, at most 20 pins. This computer's certificate is `receiver-cert.pem` there (the key readable
+  only by its owner).
+- **Older senders (the plain port, 47800)** get their welcome, then wait for Allow in a notification; Deny or no
+  answer in a minute closes the connection. With no desktop to ask (no notification server with buttons) they are
+  refused with a line in the log saying so. `--allow` lets them in without asking. Their media is not sealed.
+- **Sealed media (4).** Over TLS the `ready` carries a session key; every frame is opened (AES-128-GCM, the
+  header but the shard index authenticated) the moment its last shard is in. One that does not open counts as lost
+  and an IDR is asked for.
+- **Picture.** H.264 or HEVC, reassembled as section 4 says (a loss drops frames until the next IDR, which it asks
+  for), decoded by GStreamer (`decodebin`: hardware when the system has a decoder), shown with `autovideosink`.
+  The window opens at the stream's proportions within 1280x800 (`--window WxH`, or `native` for the stream's own
+  size) and keeps them when resized. Closing it ends the session (`screen_closed`).
+- **Sound (4, 4d).** Opus, 5 ms packets, the OpusHead config packet honoured, played as soon as decoded through a
+  20 ms device buffer (`--audio-buffer MS`) and a 4-packet queue that drops its oldest: about 25 ms behind the
+  picture, and a sender whose clock runs fast cannot pile it up. Sound only (`"mode":"audio"`) works too, with
+  `now_playing` shown as a notification. Media keys are not sent.
+- **Networks with a VPN (2).** Media sockets are bound to the address the sender connected to, and to its
+  interface (`SO_BINDTODEVICE`, Linux 5.7+); datagrams from any address but the sender's are dropped. The control
+  connection is pinned to that interface too.
+- **Stats** once a second: frames that reached the sink, the time from the push to the sink, the decoder GStreamer
+  chose, frames lost, the sound's latency.
+
+The welcome lists `decoders` from what GStreamer has (a parser and a decoder for each codec), `modes`
+(`mirror`, and `audio` when `opusdec` is there) and `hw` (the decoder per codec, hardware or not). There is no
+decoder benchmark yet (`bench` is null), so senders choose by their own rules.
+
+Not yet: photos, cast media, documents, input back to the sender, sync groups, holding the picture back for
+`"sync":true` sound, the latency lab, guest mode, Bluetooth discovery and the QR code.
+
+## Needs
+
+GStreamer 1.24 with `gst-plugins-base` (opus, app, videoconvertscale), `-good` (the sinks), `-bad` (h264parse,
+h265parse, the `va` decoders) and a decoder (`va`, or `gst-libav`). Avahi for the announcement; without it senders
+must be given the address (`luchctl add 192.168.1.2`).
 
 ## A floating window in niri
 
@@ -19,11 +60,14 @@ Not yet: sound (the audio port is opened and ignored), pairing, binding sockets 
 window-rule {
     match title="^luch-recv$"
     open-floating true
-    default-column-width { fixed 420; }
 }
 ```
 
 ## Trying it without a sender
 
-`LUCH_RECV_DEBUG=1 luch-recv` prints every datagram. A short script that plays the sender (hello, start, the video as
-24-byte-header datagrams) is enough to see the picture; the test stream is `ffmpeg -f lavfi -i testsrc ... -x264-params aud=1`.
+`LUCH_RECV_VIDEO_SINK=fakesink LUCH_RECV_AUDIO_SINK=fakesink luch-recv --no-announce` runs it with no window and no
+speakers; `LUCH_RECV_DEBUG=1` prints every datagram. The tests (`cargo test -p luch-recv`) play a sender over
+127.0.0.1 with luch-proto's own pairing and sealing code: pairing, a wrong code, a sealed session decoded with forged
+frames among it, sound only, and the plain port's Allow and Deny. luchd's own check against a real receiver runs
+against it too: start luch-recv, then `LUCH_TV=127.0.0.1:47802 LUCH_TV_CODE=<file with the code>
+cargo test -p luchd -- --ignored real_receiver`.

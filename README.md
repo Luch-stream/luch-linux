@@ -22,6 +22,7 @@ Measured on an Intel Arrow Lake laptop → XGIMI MoGo 4 Laser over Wi‑Fi, full
 | `luchd` | User daemon. Finds receivers (`_luch._tcp` via Avahi), announces this machine (`_luchsrc._tcp`), keeps control channels, captures and streams, serves the D-Bus API `dev.luch.Luch1`. |
 | `luch-kms` | Small helper for the lowest-latency mode: reads the scanout framebuffer straight from KMS, converts it to NV12 with EGL shaders, encodes with VA-API. The only part that needs a capability (`CAP_SYS_ADMIN`). |
 | `luchctl` | CLI and interactive terminal screen. |
+| `luch-recv` | The other way round: this computer as a receiver. Another sender's screen (a phone, a Mac, another `luchd`) in a window, with its sound; pairs with a code like a TV ([luch-recv/README.md](luch-recv/README.md)). |
 | `luch-latency` | The latency lab: the test pattern, and the analyser of a phone's 240 fps video of both screens ([docs/latency-lab.md](docs/latency-lab.md)). |
 | `gnome-extension/` | GNOME Shell Quick Settings toggle «Luch». |
 | `docs/dbus.md` | D-Bus API reference. |
@@ -101,7 +102,7 @@ git clone https://github.com/Toxblh/luch-linux && cd luch-linux
 ./install.sh
 ```
 
-`install.sh` builds and installs `luchd`, `luchctl` and `luch-kms` into `~/.cargo/bin`, grants
+`install.sh` builds and installs `luchd`, `luchctl`, `luch-kms` and `luch-recv` into `~/.cargo/bin`, grants
 `luch-kms` `CAP_SYS_ADMIN` (asks for sudo), installs and starts the `luchd` user service,
 installs the GNOME extension and puts *Show on TV* into the file managers (below). Log out and back in once so
 GNOME Shell loads the extension.
@@ -225,6 +226,12 @@ tries every one it knows for that receiver:
   remote near the computer. luchd then sends that signal itself (through BlueZ; the computer's Bluetooth must be
   on and in range), as the remote does it: a HID keyboard's advertisement for about 2 s. The values can also be set
   by hand: `luchctl wake <r> mac <address>`, `luchctl wake <r> ble <hex>`.
+
+**Receive on this computer.** This computer can be the receiver too: another computer's or a phone's screen in a
+window here, with its sound. Turn on *Receive on this computer* in the menu's *More* (or `luchctl receive on`):
+it starts `luch-recv` as the user service `luch-recv.service`, now and at every login, and senders list this
+computer as "<host> · Luch". The first time a sender connects, a notification shows the six-digit code to type on
+it. Details in [luch-recv/README.md](luch-recv/README.md).
 
 **Your own front-end:** everything is on the session bus, see [docs/dbus.md](docs/dbus.md) (also `Info`,
 `SetAudio`/`GetAudio`, `Reports`, `ReportUrl`, `DismissReport`, `Report`, `SendReport`, `Known`, `Wake`,

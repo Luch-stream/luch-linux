@@ -4,7 +4,7 @@
 set -eu
 cd "$(dirname "$0")"
 
-for crate in luchd luchctl luch-kms; do
+for crate in luchd luchctl luch-kms luch-recv; do
     cargo install --locked --path "$crate"
 done
 BIN="${CARGO_HOME:-$HOME/.cargo}/bin"
@@ -17,6 +17,12 @@ sed -i "s|%h/.cargo/bin/luchd|$BIN/luchd|" "$HOME/.config/systemd/user/luchd.ser
 systemctl --user daemon-reload
 systemctl --user enable luchd.service
 systemctl --user restart luchd.service
+# The receiver (this computer showing another device's screen) is off until switched on: "Receive on this computer"
+# in the GNOME menu, or `luchctl receive on`.
+install -Dm644 contrib/luch-recv.service "$HOME/.config/systemd/user/luch-recv.service"
+sed -i "s|%h/.cargo/bin/luch-recv|$BIN/luch-recv|" "$HOME/.config/systemd/user/luch-recv.service"
+systemctl --user daemon-reload
+if systemctl --user is-active --quiet luch-recv.service; then systemctl --user restart luch-recv.service; fi
 
 EXT="$HOME/.local/share/gnome-shell/extensions/luch@toxblh.github.io"
 if command -v gnome-shell >/dev/null 2>&1; then
