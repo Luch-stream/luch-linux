@@ -9,6 +9,25 @@ game streaming, not of screen casting. It is a small, system-integrated take on 
 Sunshine/Moonlight idea: a daemon that finds receivers on the LAN, exposes itself on D-Bus, and
 streams the screen and sound in a few milliseconds.
 
+## Install
+
+1. Open a terminal, paste this line and press Enter. It asks for your password once.
+
+   ```sh
+   curl -fsSL https://github.com/Luch-stream/luch-linux/releases/latest/download/install.sh | sh
+   ```
+
+2. Open **Luch** on the TV, then pick the TV in the menu in the top-right corner of the screen.
+
+   <img src="docs/img/menu.png" width="420" alt="The top-right menu: Luch, with Living room TV and Bedroom projector">
+
+The first time, log out and back in once: GNOME then shows Luch in that menu. On the TV, Luch comes from
+[luch-android](https://github.com/Toxblh/luch-android). When a new version is out, the menu says **Update to …**:
+one click, and it does not interrupt a show. KDE and other desktops: *Show on TV* in the file manager's menu, or
+`luchctl` in a terminal. Steam Deck: the same line in Desktop Mode (see [Steam Deck](#steam-deck)). The password is
+for what only the system can do: missing system packages, the fast mode's permission to read the screen, network
+discovery and the firewall; say no and Luch still installs, without the fast mode.
+
 Measured on an Intel Arrow Lake laptop → XGIMI MoGo 4 Laser over Wi‑Fi, full screen, `fast` mode:
 
 | capture + encode (sender) | network (one way) | decode (receiver) | **total, display excluded** |
@@ -103,14 +122,14 @@ sudo apt-get install libavcodec-devel libavutil-devel libva-devel libdrm-devel l
 Runtime plugins (names vary): `gst-plugins-bad` (va), `gst-plugin-pipewire`, `gst-plugins-good`
 (pulse), `gst-plugins-base` (opus).
 
-## Install
+## Build from source
 
 ```sh
-git clone https://github.com/Toxblh/luch-linux && cd luch-linux
+git clone https://github.com/Luch-stream/luch-linux && cd luch-linux
 ./install.sh
 ```
 
-`install.sh` builds and installs `luchd`, `luchctl`, `luch-kms` and `luch-recv` into `~/.cargo/bin`, grants
+In a checkout, `install.sh` builds and installs `luchd`, `luchctl`, `luch-kms` and `luch-recv` into `~/.cargo/bin`, grants
 `luch-kms` `CAP_SYS_ADMIN` (asks for sudo), installs and starts the `luchd` user service,
 installs the GNOME extension and puts *Show on TV* into the file managers (below). Log out and back in once so
 GNOME Shell loads the extension.
@@ -254,6 +273,28 @@ it. Details in [luch-recv/README.md](luch-recv/README.md).
 **Your own front-end:** everything is on the session bus, see [docs/dbus.md](docs/dbus.md) (also `Info`,
 `SetAudio`/`GetAudio`, `Reports`, `ReportUrl`, `DismissReport`, `Report`, `SendReport`, `Known`, `Wake`,
 `LearnWake`, `SetWake`).
+
+## Updates
+
+Once a day luchd asks GitHub which release is the latest; nothing about this computer goes with the question. When a
+new one is out, one notification says so, the menu shows **Update to …** and `luchctl` prints a line.
+
+<img src="docs/img/update.png" width="420" alt="The Luch menu with Update to 0.5.1">
+
+Luch installed with the one line updates itself: it downloads the release, checks its SHA-256, installs it into the
+same place and restarts once nothing is shown on a TV, so a show is never cut. If the update brought a new fast-mode
+helper, the menu asks for the password once more (`luchctl update now` does the same in a terminal). Luch from ALT's
+package updates with the system (on ALT Atomic, with the next image); a build from source with `git pull &&
+./install.sh`. *More → Look for updates* or `luchctl update off` turns the check off. To remove Luch:
+`sh ~/.local/share/luch/install.sh --uninstall` (your settings in `~/.config/luch` stay).
+
+## Steam Deck
+
+In Desktop Mode, open Konsole and run the line from **Install**. A Steam Deck's user has no password until one is set,
+and the fast mode needs it once: type `passwd` first. Luch goes into the home folder, so SteamOS updates leave it in
+place, and its service runs in Game Mode too. SteamOS has every library Luch needs except GStreamer's VA plugin, so the
+whole screen (`fast`) works and the single-window modes do not. Pick the TV with `luchctl` or *Show on TV* in Dolphin;
+a Game Mode panel (Decky) is being prepared on the `luch-decky` branch.
 
 ## Troubleshooting
 
