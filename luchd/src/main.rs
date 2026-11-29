@@ -2531,7 +2531,10 @@ async fn start_mirror(
     let (group, member_ids) = match group {
         Some(g) => {
             let ids = g.members.iter().map(|(i, _)| i.clone()).collect::<Vec<_>>();
-            (Some(build_group(st, id, &r.name, &welcome, g).await?), ids)
+            (
+                Some(build_group(st, id, &r.name, &welcome, g, audio_only).await?),
+                ids,
+            )
         }
         None => (None, Vec::new()),
     };
@@ -2671,16 +2674,17 @@ async fn start_mirror(
 }
 
 /// The members of a group, each connected, able to sync (its welcome says so) and not busy; with their saved
-/// corrections.
+/// corrections. In a group of sound only (`audio_only`) every one is a speaker, the first one too.
 async fn build_group(
     st: &Shared,
     id: &str,
     name: &str,
     welcome: &Value,
     g: GroupRequest,
+    audio_only: bool,
 ) -> fdo::Result<mirror::Group> {
     let role_ok = |r: &str| matches!(r, "video" | "audio" | "both");
-    if !role_ok(&g.role) || g.role == "audio" {
+    if !role_ok(&g.role) || (g.role == "audio" && !audio_only) {
         return Err(fdo::Error::InvalidArgs(
             "the first receiver shows the picture: role video or both".into(),
         ));
