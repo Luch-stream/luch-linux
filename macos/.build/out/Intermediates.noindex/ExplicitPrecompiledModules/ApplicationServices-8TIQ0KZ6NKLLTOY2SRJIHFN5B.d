@@ -1,0 +1,20 @@
+moduledependenciestarget: \
+  /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk/SDKSettings.json \
+  /Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/ExplicitPrecompiledModules/_DarwinFoundation1-DMS902DRI9KT450T5NDO5E8WD.pcm \
+  /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk/usr/include/DarwinFoundation1.modulemap \
+  /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/clang/21/include/module.modulemap \
+  /Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/ExplicitPrecompiledModules/CoreServices-4DZL7XEAB46O1CJXX0BY4Z18R.pcm \
+  /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk/usr/include/DarwinFoundation2.modulemap \
+  /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk/System/Library/Frameworks/CoreFoundation.framework/Modules/module.modulemap \
+  /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk/System/Library/Frameworks/CoreServices.framework/Modules/module.modulemap \
+  /Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/ExplicitPrecompiledModules/CoreText-CV9UN2FKJA2XOGUG80DF23XQV.pcm \
+  /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk/System/Library/Frameworks/CoreGraphics.framework/Modules/module.modulemap \
+  /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk/System/Library/Frameworks/CoreText.framework/Modules/module.modulemap \
+  /Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/ExplicitPrecompiledModules/ColorSync-66MB9WEJAH97C0UBZGMA5U17Z.pcm \
+  /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk/System/Library/Frameworks/ColorSync.framework/Modules/module.modulemap \
+  /Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/ExplicitPrecompiledModules/ImageIO-6B62KC7F820AZVPLHDULEDJOG.pcm \
+  /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk/System/Library/Frameworks/ImageIO.framework/Modules/module.modulemap \
+  /Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/ExplicitPrecompiledModules/Foundation-4EZ6G7IO5JEPETQ9W99S4U4KR.pcm \
+  /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk/System/Library/Frameworks/Foundation.framework/Modules/module.modulemap \
+  /Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/ExplicitPrecompiledModules/CUPS-I403M2ZOIC0S72F7ANA7SDWZ.pcm \
+  /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk/usr/include/cups.modulemap

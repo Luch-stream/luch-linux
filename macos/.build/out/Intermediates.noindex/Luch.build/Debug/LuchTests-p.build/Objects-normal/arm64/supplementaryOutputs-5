@@ -1,0 +1,30 @@
+{
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Tests/LuchTests/GroupChoiceTests.swift" : {
+    "const-values" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTests-p.build/Objects-normal/arm64/GroupChoiceTests.swiftconstvalues",
+    "dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTests-p.build/Objects-normal/arm64/GroupChoiceTests.d",
+    "diagnostics" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTests-p.build/Objects-normal/arm64/GroupChoiceTests.dia",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTests-p.build/Objects-normal/arm64/GroupChoiceTests.o",
+    "swift-dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTests-p.build/Objects-normal/arm64/GroupChoiceTests.swiftdeps"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Tests/LuchTests/GroupTests.swift" : {
+    "const-values" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTests-p.build/Objects-normal/arm64/GroupTests.swiftconstvalues",
+    "dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTests-p.build/Objects-normal/arm64/GroupTests.d",
+    "diagnostics" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTests-p.build/Objects-normal/arm64/GroupTests.dia",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTests-p.build/Objects-normal/arm64/GroupTests.o",
+    "swift-dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTests-p.build/Objects-normal/arm64/GroupTests.swiftdeps"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Tests/LuchTests/HomeTests.swift" : {
+    "const-values" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTests-p.build/Objects-normal/arm64/HomeTests.swiftconstvalues",
+    "dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTests-p.build/Objects-normal/arm64/HomeTests.d",
+    "diagnostics" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTests-p.build/Objects-normal/arm64/HomeTests.dia",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTests-p.build/Objects-normal/arm64/HomeTests.o",
+    "swift-dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTests-p.build/Objects-normal/arm64/HomeTests.swiftdeps"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Tests/LuchTests/InputTests.swift" : {
+    "const-values" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTests-p.build/Objects-normal/arm64/InputTests.swiftconstvalues",
+    "dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTests-p.build/Objects-normal/arm64/InputTests.d",
+    "diagnostics" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTests-p.build/Objects-normal/arm64/InputTests.dia",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTests-p.build/Objects-normal/arm64/InputTests.o",
+    "swift-dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTests-p.build/Objects-normal/arm64/InputTests.swiftdeps"
+  }
+}

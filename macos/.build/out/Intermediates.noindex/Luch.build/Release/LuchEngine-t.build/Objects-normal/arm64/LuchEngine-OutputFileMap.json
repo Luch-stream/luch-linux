@@ -1,0 +1,101 @@
+{
+  "" : {
+    "const-values" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchEngine-t.build/Objects-normal/arm64/LuchEngine-primary.swiftconstvalues",
+    "dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchEngine-t.build/Objects-normal/arm64/LuchEngine-primary.d",
+    "diagnostics" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchEngine-t.build/Objects-normal/arm64/LuchEngine-primary.dia",
+    "emit-module-dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchEngine-t.build/Objects-normal/arm64/LuchEngine-primary-emit-module.d",
+    "emit-module-diagnostics" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchEngine-t.build/Objects-normal/arm64/LuchEngine-primary-emit-module.dia",
+    "pch" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchEngine-t.build/Objects-normal/arm64/LuchEngine-primary-Bridging-header.pch",
+    "swift-dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchEngine-t.build/Objects-normal/arm64/LuchEngine-primary.swiftdeps"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchEngine/AcousticProbe.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/LuchEngine-t.build/Objects-normal/arm64/AcousticProbe.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchEngine-t.build/Objects-normal/arm64/AcousticProbe.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchEngine-t.build/Objects-normal/arm64/AcousticProbe.o"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchEngine/AudioMode.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/LuchEngine-t.build/Objects-normal/arm64/AudioMode.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchEngine-t.build/Objects-normal/arm64/AudioMode.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchEngine-t.build/Objects-normal/arm64/AudioMode.o"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchEngine/Calibration.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/LuchEngine-t.build/Objects-normal/arm64/Calibration.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchEngine-t.build/Objects-normal/arm64/Calibration.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchEngine-t.build/Objects-normal/arm64/Calibration.o"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchEngine/CodecPlanner.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/LuchEngine-t.build/Objects-normal/arm64/CodecPlanner.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchEngine-t.build/Objects-normal/arm64/CodecPlanner.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchEngine-t.build/Objects-normal/arm64/CodecPlanner.o"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchEngine/Engine.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/LuchEngine-t.build/Objects-normal/arm64/Engine.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchEngine-t.build/Objects-normal/arm64/Engine.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchEngine-t.build/Objects-normal/arm64/Engine.o"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchEngine/Group.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/LuchEngine-t.build/Objects-normal/arm64/Group.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchEngine-t.build/Objects-normal/arm64/Group.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchEngine-t.build/Objects-normal/arm64/Group.o"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchEngine/InputInject.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/LuchEngine-t.build/Objects-normal/arm64/InputInject.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchEngine-t.build/Objects-normal/arm64/InputInject.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchEngine-t.build/Objects-normal/arm64/InputInject.o"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchEngine/InputMap.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/LuchEngine-t.build/Objects-normal/arm64/InputMap.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchEngine-t.build/Objects-normal/arm64/InputMap.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchEngine-t.build/Objects-normal/arm64/InputMap.o"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchEngine/InputSession.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/LuchEngine-t.build/Objects-normal/arm64/InputSession.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchEngine-t.build/Objects-normal/arm64/InputSession.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchEngine-t.build/Objects-normal/arm64/InputSession.o"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchEngine/InputTracker.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/LuchEngine-t.build/Objects-normal/arm64/InputTracker.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchEngine-t.build/Objects-normal/arm64/InputTracker.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchEngine-t.build/Objects-normal/arm64/InputTracker.o"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchEngine/InputWire.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/LuchEngine-t.build/Objects-normal/arm64/InputWire.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchEngine-t.build/Objects-normal/arm64/InputWire.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchEngine-t.build/Objects-normal/arm64/InputWire.o"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchEngine/LatencyLab.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/LuchEngine-t.build/Objects-normal/arm64/LatencyLab.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchEngine-t.build/Objects-normal/arm64/LatencyLab.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchEngine-t.build/Objects-normal/arm64/LatencyLab.o"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchEngine/LatencyPage.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/LuchEngine-t.build/Objects-normal/arm64/LatencyPage.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchEngine-t.build/Objects-normal/arm64/LatencyPage.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchEngine-t.build/Objects-normal/arm64/LatencyPage.o"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchEngine/MediaKeys.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/LuchEngine-t.build/Objects-normal/arm64/MediaKeys.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchEngine-t.build/Objects-normal/arm64/MediaKeys.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchEngine-t.build/Objects-normal/arm64/MediaKeys.o"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchEngine/NowPlaying.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/LuchEngine-t.build/Objects-normal/arm64/NowPlaying.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchEngine-t.build/Objects-normal/arm64/NowPlaying.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchEngine-t.build/Objects-normal/arm64/NowPlaying.o"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchEngine/Plain.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/LuchEngine-t.build/Objects-normal/arm64/Plain.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchEngine-t.build/Objects-normal/arm64/Plain.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchEngine-t.build/Objects-normal/arm64/Plain.o"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchEngine/ReceiverCaps.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/LuchEngine-t.build/Objects-normal/arm64/ReceiverCaps.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchEngine-t.build/Objects-normal/arm64/ReceiverCaps.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchEngine-t.build/Objects-normal/arm64/ReceiverCaps.o"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchEngine/UltraMode.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/LuchEngine-t.build/Objects-normal/arm64/UltraMode.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchEngine-t.build/Objects-normal/arm64/UltraMode.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchEngine-t.build/Objects-normal/arm64/UltraMode.o"
+  }
+}

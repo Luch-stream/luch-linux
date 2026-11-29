@@ -1,0 +1,12 @@
+{
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchWeb/WebAuth.swift" : {
+    "abi-baseline-json" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchWeb-t.build/Objects-normal/arm64/LuchWeb.abi.json",
+    "const-values" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchWeb-t.build/Objects-normal/arm64/LuchWeb-primary.swiftconstvalues",
+    "dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchWeb-t.build/Objects-normal/arm64/LuchWeb-primary.d",
+    "diagnostics" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchWeb-t.build/Objects-normal/arm64/LuchWeb-primary.dia",
+    "objc-header" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchWeb-t.build/Objects-normal/arm64/LuchWeb-Swift.h",
+    "swiftdoc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchWeb-t.build/Objects-normal/arm64/LuchWeb.swiftdoc",
+    "swiftmodule" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchWeb-t.build/Objects-normal/arm64/LuchWeb.swiftmodule",
+    "swiftsourceinfo" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchWeb-t.build/Objects-normal/arm64/LuchWeb.swiftsourceinfo"
+  }
+}

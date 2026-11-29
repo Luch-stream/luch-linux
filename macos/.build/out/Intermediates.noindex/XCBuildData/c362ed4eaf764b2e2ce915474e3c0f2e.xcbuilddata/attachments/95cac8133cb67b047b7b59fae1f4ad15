@@ -1,0 +1,56 @@
+{
+  "" : {
+    "const-values" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/luchctl-p.build/Objects-normal/arm64/luchctl-primary.swiftconstvalues",
+    "dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/luchctl-p.build/Objects-normal/arm64/luchctl-primary.d",
+    "diagnostics" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/luchctl-p.build/Objects-normal/arm64/luchctl-primary.dia",
+    "emit-module-dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/luchctl-p.build/Objects-normal/arm64/luchctl-primary-emit-module.d",
+    "emit-module-diagnostics" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/luchctl-p.build/Objects-normal/arm64/luchctl-primary-emit-module.dia",
+    "pch" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/luchctl-p.build/Objects-normal/arm64/luchctl-primary-Bridging-header.pch",
+    "swift-dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/luchctl-p.build/Objects-normal/arm64/luchctl-primary.swiftdeps"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/luchctl/Calibrate.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/luchctl-p.build/Objects-normal/arm64/Calibrate.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/luchctl-p.build/Objects-normal/arm64/Calibrate.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/luchctl-p.build/Objects-normal/arm64/Calibrate.o"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/luchctl/Complete.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/luchctl-p.build/Objects-normal/arm64/Complete.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/luchctl-p.build/Objects-normal/arm64/Complete.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/luchctl-p.build/Objects-normal/arm64/Complete.o"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/luchctl/DirectCommands.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/luchctl-p.build/Objects-normal/arm64/DirectCommands.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/luchctl-p.build/Objects-normal/arm64/DirectCommands.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/luchctl-p.build/Objects-normal/arm64/DirectCommands.o"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/luchctl/FindCommands.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/luchctl-p.build/Objects-normal/arm64/FindCommands.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/luchctl-p.build/Objects-normal/arm64/FindCommands.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/luchctl-p.build/Objects-normal/arm64/FindCommands.o"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/luchctl/NativeHost.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/luchctl-p.build/Objects-normal/arm64/NativeHost.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/luchctl-p.build/Objects-normal/arm64/NativeHost.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/luchctl-p.build/Objects-normal/arm64/NativeHost.o"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/luchctl/Pairing.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/luchctl-p.build/Objects-normal/arm64/Pairing.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/luchctl-p.build/Objects-normal/arm64/Pairing.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/luchctl-p.build/Objects-normal/arm64/Pairing.o"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/luchctl/ReportCommand.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/luchctl-p.build/Objects-normal/arm64/ReportCommand.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/luchctl-p.build/Objects-normal/arm64/ReportCommand.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/luchctl-p.build/Objects-normal/arm64/ReportCommand.o"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/luchctl/Together.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/luchctl-p.build/Objects-normal/arm64/Together.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/luchctl-p.build/Objects-normal/arm64/Together.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/luchctl-p.build/Objects-normal/arm64/Together.o"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/luchctl/main.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/luchctl-p.build/Objects-normal/arm64/main.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/luchctl-p.build/Objects-normal/arm64/main.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/luchctl-p.build/Objects-normal/arm64/main.o"
+  }
+}

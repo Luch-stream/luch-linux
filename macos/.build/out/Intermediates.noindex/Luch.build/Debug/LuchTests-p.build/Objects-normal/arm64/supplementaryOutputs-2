@@ -1,0 +1,30 @@
+{
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Tests/LuchTests/CalibrationSim.swift" : {
+    "const-values" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTests-p.build/Objects-normal/arm64/CalibrationSim.swiftconstvalues",
+    "dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTests-p.build/Objects-normal/arm64/CalibrationSim.d",
+    "diagnostics" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTests-p.build/Objects-normal/arm64/CalibrationSim.dia",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTests-p.build/Objects-normal/arm64/CalibrationSim.o",
+    "swift-dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTests-p.build/Objects-normal/arm64/CalibrationSim.swiftdeps"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Tests/LuchTests/CalibrationTests.swift" : {
+    "const-values" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTests-p.build/Objects-normal/arm64/CalibrationTests.swiftconstvalues",
+    "dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTests-p.build/Objects-normal/arm64/CalibrationTests.d",
+    "diagnostics" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTests-p.build/Objects-normal/arm64/CalibrationTests.dia",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTests-p.build/Objects-normal/arm64/CalibrationTests.o",
+    "swift-dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTests-p.build/Objects-normal/arm64/CalibrationTests.swiftdeps"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Tests/LuchTests/CardModemTests.swift" : {
+    "const-values" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTests-p.build/Objects-normal/arm64/CardModemTests.swiftconstvalues",
+    "dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTests-p.build/Objects-normal/arm64/CardModemTests.d",
+    "diagnostics" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTests-p.build/Objects-normal/arm64/CardModemTests.dia",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTests-p.build/Objects-normal/arm64/CardModemTests.o",
+    "swift-dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTests-p.build/Objects-normal/arm64/CardModemTests.swiftdeps"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Tests/LuchTests/CastTests.swift" : {
+    "const-values" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTests-p.build/Objects-normal/arm64/CastTests.swiftconstvalues",
+    "dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTests-p.build/Objects-normal/arm64/CastTests.d",
+    "diagnostics" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTests-p.build/Objects-normal/arm64/CastTests.dia",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTests-p.build/Objects-normal/arm64/CastTests.o",
+    "swift-dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTests-p.build/Objects-normal/arm64/CastTests.swiftdeps"
+  }
+}

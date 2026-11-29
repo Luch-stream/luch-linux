@@ -1,0 +1,4 @@
+module CVirtualDisplay {
+umbrella header "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/CVirtualDisplay/include/CVirtualDisplay.h"
+export *
+}

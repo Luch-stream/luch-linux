@@ -1,0 +1,109 @@
+{
+  "" : {
+    "diagnostics" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/LuchTV-primary.dia",
+    "emit-module-dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/LuchTV-primary-emit-module.d",
+    "emit-module-diagnostics" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/LuchTV-primary-emit-module.dia",
+    "pch" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/LuchTV-primary-Bridging-header.pch",
+    "swift-dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/LuchTV-primary.swiftdeps"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchTV/CastBrowser.swift" : {
+    "const-values" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/CastBrowser.swiftconstvalues",
+    "dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/CastBrowser.d",
+    "diagnostics" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/CastBrowser.dia",
+    "index-unit-output-path" : "/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/CastBrowser.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/CastBrowser.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/CastBrowser.o",
+    "swift-dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/CastBrowser.swiftdeps",
+    "swiftmodule" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/CastBrowser~partial.swiftmodule"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchTV/CastV2.swift" : {
+    "const-values" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/CastV2.swiftconstvalues",
+    "dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/CastV2.d",
+    "diagnostics" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/CastV2.dia",
+    "index-unit-output-path" : "/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/CastV2.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/CastV2.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/CastV2.o",
+    "swift-dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/CastV2.swiftdeps",
+    "swiftmodule" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/CastV2~partial.swiftmodule"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchTV/DLNA.swift" : {
+    "const-values" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/DLNA.swiftconstvalues",
+    "dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/DLNA.d",
+    "diagnostics" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/DLNA.dia",
+    "index-unit-output-path" : "/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/DLNA.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/DLNA.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/DLNA.o",
+    "swift-dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/DLNA.swiftdeps",
+    "swiftmodule" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/DLNA~partial.swiftmodule"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchTV/HTTP.swift" : {
+    "const-values" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/HTTP.swiftconstvalues",
+    "dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/HTTP.d",
+    "diagnostics" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/HTTP.dia",
+    "index-unit-output-path" : "/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/HTTP.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/HTTP.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/HTTP.o",
+    "swift-dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/HTTP.swiftdeps",
+    "swiftmodule" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/HTTP~partial.swiftmodule"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchTV/SSDP.swift" : {
+    "const-values" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/SSDP.swiftconstvalues",
+    "dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/SSDP.d",
+    "diagnostics" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/SSDP.dia",
+    "index-unit-output-path" : "/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/SSDP.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/SSDP.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/SSDP.o",
+    "swift-dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/SSDP.swiftdeps",
+    "swiftmodule" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/SSDP~partial.swiftmodule"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchTV/SelfSigned.swift" : {
+    "const-values" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/SelfSigned.swiftconstvalues",
+    "dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/SelfSigned.d",
+    "diagnostics" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/SelfSigned.dia",
+    "index-unit-output-path" : "/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/SelfSigned.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/SelfSigned.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/SelfSigned.o",
+    "swift-dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/SelfSigned.swiftdeps",
+    "swiftmodule" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/SelfSigned~partial.swiftmodule"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchTV/Stream.swift" : {
+    "const-values" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/Stream.swiftconstvalues",
+    "dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/Stream.d",
+    "diagnostics" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/Stream.dia",
+    "index-unit-output-path" : "/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/Stream.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/Stream.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/Stream.o",
+    "swift-dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/Stream.swiftdeps",
+    "swiftmodule" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/Stream~partial.swiftmodule"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchTV/TV.swift" : {
+    "const-values" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/TV.swiftconstvalues",
+    "dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/TV.d",
+    "diagnostics" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/TV.dia",
+    "index-unit-output-path" : "/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/TV.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/TV.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/TV.o",
+    "swift-dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/TV.swiftdeps",
+    "swiftmodule" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/TV~partial.swiftmodule"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchTV/TVs.swift" : {
+    "const-values" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/TVs.swiftconstvalues",
+    "dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/TVs.d",
+    "diagnostics" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/TVs.dia",
+    "index-unit-output-path" : "/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/TVs.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/TVs.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/TVs.o",
+    "swift-dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/TVs.swiftdeps",
+    "swiftmodule" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/TVs~partial.swiftmodule"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchTV/XML.swift" : {
+    "const-values" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/XML.swiftconstvalues",
+    "dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/XML.d",
+    "diagnostics" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/XML.dia",
+    "index-unit-output-path" : "/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/XML.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/XML.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/XML.o",
+    "swift-dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/XML.swiftdeps",
+    "swiftmodule" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTV-t.build/Objects-normal/arm64/XML~partial.swiftmodule"
+  }
+}

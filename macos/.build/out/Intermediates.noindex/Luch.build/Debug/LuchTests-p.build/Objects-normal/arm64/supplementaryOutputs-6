@@ -1,0 +1,23 @@
+{
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Tests/LuchTests/LadderTests.swift" : {
+    "const-values" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTests-p.build/Objects-normal/arm64/LadderTests.swiftconstvalues",
+    "dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTests-p.build/Objects-normal/arm64/LadderTests.d",
+    "diagnostics" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTests-p.build/Objects-normal/arm64/LadderTests.dia",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTests-p.build/Objects-normal/arm64/LadderTests.o",
+    "swift-dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTests-p.build/Objects-normal/arm64/LadderTests.swiftdeps"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Tests/LuchTests/LatencyLabTests.swift" : {
+    "const-values" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTests-p.build/Objects-normal/arm64/LatencyLabTests.swiftconstvalues",
+    "dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTests-p.build/Objects-normal/arm64/LatencyLabTests.d",
+    "diagnostics" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTests-p.build/Objects-normal/arm64/LatencyLabTests.dia",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTests-p.build/Objects-normal/arm64/LatencyLabTests.o",
+    "swift-dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTests-p.build/Objects-normal/arm64/LatencyLabTests.swiftdeps"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Tests/LuchTests/LoopbackReceiver.swift" : {
+    "const-values" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTests-p.build/Objects-normal/arm64/LoopbackReceiver.swiftconstvalues",
+    "dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTests-p.build/Objects-normal/arm64/LoopbackReceiver.d",
+    "diagnostics" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTests-p.build/Objects-normal/arm64/LoopbackReceiver.dia",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTests-p.build/Objects-normal/arm64/LoopbackReceiver.o",
+    "swift-dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Debug/LuchTests-p.build/Objects-normal/arm64/LoopbackReceiver.swiftdeps"
+  }
+}

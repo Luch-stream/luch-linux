@@ -1,0 +1,12 @@
+{
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchCast/Cast.swift" : {
+    "abi-baseline-json" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchCast-t.build/Objects-normal/arm64/LuchCast.abi.json",
+    "const-values" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchCast-t.build/Objects-normal/arm64/LuchCast-primary.swiftconstvalues",
+    "dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchCast-t.build/Objects-normal/arm64/LuchCast-primary.d",
+    "diagnostics" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchCast-t.build/Objects-normal/arm64/LuchCast-primary.dia",
+    "objc-header" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchCast-t.build/Objects-normal/arm64/LuchCast-Swift.h",
+    "swiftdoc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchCast-t.build/Objects-normal/arm64/LuchCast.swiftdoc",
+    "swiftmodule" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchCast-t.build/Objects-normal/arm64/LuchCast.swiftmodule",
+    "swiftsourceinfo" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchCast-t.build/Objects-normal/arm64/LuchCast.swiftsourceinfo"
+  }
+}

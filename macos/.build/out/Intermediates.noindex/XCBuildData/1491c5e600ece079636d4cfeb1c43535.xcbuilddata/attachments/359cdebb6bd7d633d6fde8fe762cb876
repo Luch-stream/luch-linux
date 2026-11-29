@@ -1,0 +1,21 @@
+{
+  "" : {
+    "const-values" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/luch-p.build/Objects-normal/arm64/luch-primary.swiftconstvalues",
+    "dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/luch-p.build/Objects-normal/arm64/luch-primary.d",
+    "diagnostics" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/luch-p.build/Objects-normal/arm64/luch-primary.dia",
+    "emit-module-dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/luch-p.build/Objects-normal/arm64/luch-primary-emit-module.d",
+    "emit-module-diagnostics" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/luch-p.build/Objects-normal/arm64/luch-primary-emit-module.dia",
+    "pch" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/luch-p.build/Objects-normal/arm64/luch-primary-Bridging-header.pch",
+    "swift-dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/luch-p.build/Objects-normal/arm64/luch-primary.swiftdeps"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/luch/Pairing.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/luch-p.build/Objects-normal/arm64/Pairing.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/luch-p.build/Objects-normal/arm64/Pairing.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/luch-p.build/Objects-normal/arm64/Pairing.o"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/luch/main.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/luch-p.build/Objects-normal/arm64/main.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/luch-p.build/Objects-normal/arm64/main.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/luch-p.build/Objects-normal/arm64/main.o"
+  }
+}

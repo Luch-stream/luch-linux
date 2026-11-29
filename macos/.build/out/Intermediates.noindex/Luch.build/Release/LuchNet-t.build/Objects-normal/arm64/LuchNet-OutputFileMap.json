@@ -1,0 +1,81 @@
+{
+  "" : {
+    "const-values" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchNet-t.build/Objects-normal/arm64/LuchNet-primary.swiftconstvalues",
+    "dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchNet-t.build/Objects-normal/arm64/LuchNet-primary.d",
+    "diagnostics" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchNet-t.build/Objects-normal/arm64/LuchNet-primary.dia",
+    "emit-module-dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchNet-t.build/Objects-normal/arm64/LuchNet-primary-emit-module.d",
+    "emit-module-diagnostics" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchNet-t.build/Objects-normal/arm64/LuchNet-primary-emit-module.dia",
+    "pch" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchNet-t.build/Objects-normal/arm64/LuchNet-primary-Bridging-header.pch",
+    "swift-dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchNet-t.build/Objects-normal/arm64/LuchNet-primary.swiftdeps"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchNet/Clock.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/LuchNet-t.build/Objects-normal/arm64/Clock.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchNet-t.build/Objects-normal/arm64/Clock.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchNet-t.build/Objects-normal/arm64/Clock.o"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchNet/Connector+Direct.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/LuchNet-t.build/Objects-normal/arm64/Connector+Direct.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchNet-t.build/Objects-normal/arm64/Connector+Direct.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchNet-t.build/Objects-normal/arm64/Connector+Direct.o"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchNet/Connector.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/LuchNet-t.build/Objects-normal/arm64/Connector.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchNet-t.build/Objects-normal/arm64/Connector.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchNet-t.build/Objects-normal/arm64/Connector.o"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchNet/Control.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/LuchNet-t.build/Objects-normal/arm64/Control.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchNet-t.build/Objects-normal/arm64/Control.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchNet-t.build/Objects-normal/arm64/Control.o"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchNet/Discovery.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/LuchNet-t.build/Objects-normal/arm64/Discovery.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchNet-t.build/Objects-normal/arm64/Discovery.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchNet-t.build/Objects-normal/arm64/Discovery.o"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchNet/Interfaces.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/LuchNet-t.build/Objects-normal/arm64/Interfaces.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchNet-t.build/Objects-normal/arm64/Interfaces.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchNet-t.build/Objects-normal/arm64/Interfaces.o"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchNet/Pairing.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/LuchNet-t.build/Objects-normal/arm64/Pairing.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchNet-t.build/Objects-normal/arm64/Pairing.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchNet-t.build/Objects-normal/arm64/Pairing.o"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchNet/Probe.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/LuchNet-t.build/Objects-normal/arm64/Probe.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchNet-t.build/Objects-normal/arm64/Probe.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchNet-t.build/Objects-normal/arm64/Probe.o"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchNet/ReceiverLogs.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/LuchNet-t.build/Objects-normal/arm64/ReceiverLogs.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchNet-t.build/Objects-normal/arm64/ReceiverLogs.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchNet-t.build/Objects-normal/arm64/ReceiverLogs.o"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchNet/Reports.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/LuchNet-t.build/Objects-normal/arm64/Reports.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchNet-t.build/Objects-normal/arm64/Reports.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchNet-t.build/Objects-normal/arm64/Reports.o"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchNet/SenderCertificate.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/LuchNet-t.build/Objects-normal/arm64/SenderCertificate.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchNet-t.build/Objects-normal/arm64/SenderCertificate.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchNet-t.build/Objects-normal/arm64/SenderCertificate.o"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchNet/Sweep.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/LuchNet-t.build/Objects-normal/arm64/Sweep.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchNet-t.build/Objects-normal/arm64/Sweep.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchNet-t.build/Objects-normal/arm64/Sweep.o"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchNet/TLSLink.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/LuchNet-t.build/Objects-normal/arm64/TLSLink.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchNet-t.build/Objects-normal/arm64/TLSLink.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchNet-t.build/Objects-normal/arm64/TLSLink.o"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchNet/Transport.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/LuchNet-t.build/Objects-normal/arm64/Transport.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchNet-t.build/Objects-normal/arm64/Transport.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchNet-t.build/Objects-normal/arm64/Transport.o"
+  }
+}

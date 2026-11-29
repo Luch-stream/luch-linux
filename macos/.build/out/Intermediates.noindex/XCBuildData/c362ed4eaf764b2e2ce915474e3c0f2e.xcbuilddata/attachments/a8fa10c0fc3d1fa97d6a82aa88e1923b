@@ -1,0 +1,41 @@
+{
+  "" : {
+    "const-values" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchProto-t.build/Objects-normal/arm64/LuchProto-primary.swiftconstvalues",
+    "dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchProto-t.build/Objects-normal/arm64/LuchProto-primary.d",
+    "diagnostics" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchProto-t.build/Objects-normal/arm64/LuchProto-primary.dia",
+    "emit-module-dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchProto-t.build/Objects-normal/arm64/LuchProto-primary-emit-module.d",
+    "emit-module-diagnostics" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchProto-t.build/Objects-normal/arm64/LuchProto-primary-emit-module.dia",
+    "pch" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchProto-t.build/Objects-normal/arm64/LuchProto-primary-Bridging-header.pch",
+    "swift-dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchProto-t.build/Objects-normal/arm64/LuchProto-primary.swiftdeps"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchProto/Home.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/LuchProto-t.build/Objects-normal/arm64/Home.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchProto-t.build/Objects-normal/arm64/Home.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchProto-t.build/Objects-normal/arm64/Home.o"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchProto/LatencyPattern.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/LuchProto-t.build/Objects-normal/arm64/LatencyPattern.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchProto-t.build/Objects-normal/arm64/LatencyPattern.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchProto-t.build/Objects-normal/arm64/LatencyPattern.o"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchProto/Log.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/LuchProto-t.build/Objects-normal/arm64/Log.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchProto-t.build/Objects-normal/arm64/Log.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchProto-t.build/Objects-normal/arm64/Log.o"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchProto/MediaSeal.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/LuchProto-t.build/Objects-normal/arm64/MediaSeal.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchProto-t.build/Objects-normal/arm64/MediaSeal.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchProto-t.build/Objects-normal/arm64/MediaSeal.o"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchProto/Proto.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/LuchProto-t.build/Objects-normal/arm64/Proto.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchProto-t.build/Objects-normal/arm64/Proto.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchProto-t.build/Objects-normal/arm64/Proto.o"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchProto/Sync.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/LuchProto-t.build/Objects-normal/arm64/Sync.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchProto-t.build/Objects-normal/arm64/Sync.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchProto-t.build/Objects-normal/arm64/Sync.o"
+  }
+}

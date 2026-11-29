@@ -1,0 +1,12 @@
+{
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchNet/Clock.swift" : {
+    "abi-baseline-json" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchNet-t.build/Objects-normal/arm64/LuchNet.abi.json",
+    "const-values" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchNet-t.build/Objects-normal/arm64/LuchNet-primary.swiftconstvalues",
+    "dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchNet-t.build/Objects-normal/arm64/LuchNet-primary.d",
+    "diagnostics" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchNet-t.build/Objects-normal/arm64/LuchNet-primary.dia",
+    "objc-header" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchNet-t.build/Objects-normal/arm64/LuchNet-Swift.h",
+    "swiftdoc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchNet-t.build/Objects-normal/arm64/LuchNet.swiftdoc",
+    "swiftmodule" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchNet-t.build/Objects-normal/arm64/LuchNet.swiftmodule",
+    "swiftsourceinfo" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchNet-t.build/Objects-normal/arm64/LuchNet.swiftsourceinfo"
+  }
+}

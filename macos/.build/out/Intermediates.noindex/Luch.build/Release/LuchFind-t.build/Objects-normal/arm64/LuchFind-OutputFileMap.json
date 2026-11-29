@@ -1,0 +1,96 @@
+{
+  "" : {
+    "const-values" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchFind-t.build/Objects-normal/arm64/LuchFind-primary.swiftconstvalues",
+    "dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchFind-t.build/Objects-normal/arm64/LuchFind-primary.d",
+    "diagnostics" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchFind-t.build/Objects-normal/arm64/LuchFind-primary.dia",
+    "emit-module-dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchFind-t.build/Objects-normal/arm64/LuchFind-primary-emit-module.d",
+    "emit-module-diagnostics" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchFind-t.build/Objects-normal/arm64/LuchFind-primary-emit-module.dia",
+    "pch" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchFind-t.build/Objects-normal/arm64/LuchFind-primary-Bridging-header.pch",
+    "swift-dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchFind-t.build/Objects-normal/arm64/LuchFind-primary.swiftdeps"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchFind/AudioLatency.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/LuchFind-t.build/Objects-normal/arm64/AudioLatency.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchFind-t.build/Objects-normal/arm64/AudioLatency.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchFind-t.build/Objects-normal/arm64/AudioLatency.o"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchFind/Bluetooth.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/LuchFind-t.build/Objects-normal/arm64/Bluetooth.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchFind-t.build/Objects-normal/arm64/Bluetooth.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchFind-t.build/Objects-normal/arm64/Bluetooth.o"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchFind/Bridge.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/LuchFind-t.build/Objects-normal/arm64/Bridge.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchFind-t.build/Objects-normal/arm64/Bridge.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchFind-t.build/Objects-normal/arm64/Bridge.o"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchFind/Card.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/LuchFind-t.build/Objects-normal/arm64/Card.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchFind-t.build/Objects-normal/arm64/Card.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchFind-t.build/Objects-normal/arm64/Card.o"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchFind/Direct.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/LuchFind-t.build/Objects-normal/arm64/Direct.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchFind-t.build/Objects-normal/arm64/Direct.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchFind-t.build/Objects-normal/arm64/Direct.o"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchFind/DirectWire.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/LuchFind-t.build/Objects-normal/arm64/DirectWire.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchFind-t.build/Objects-normal/arm64/DirectWire.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchFind-t.build/Objects-normal/arm64/DirectWire.o"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchFind/Finder.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/LuchFind-t.build/Objects-normal/arm64/Finder.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchFind-t.build/Objects-normal/arm64/Finder.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchFind-t.build/Objects-normal/arm64/Finder.o"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchFind/Known.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/LuchFind-t.build/Objects-normal/arm64/Known.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchFind-t.build/Objects-normal/arm64/Known.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchFind-t.build/Objects-normal/arm64/Known.o"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchFind/L2CAP.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/LuchFind-t.build/Objects-normal/arm64/L2CAP.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchFind-t.build/Objects-normal/arm64/L2CAP.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchFind-t.build/Objects-normal/arm64/L2CAP.o"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchFind/Ladder.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/LuchFind-t.build/Objects-normal/arm64/Ladder.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchFind-t.build/Objects-normal/arm64/Ladder.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchFind-t.build/Objects-normal/arm64/Ladder.o"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchFind/Listen.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/LuchFind-t.build/Objects-normal/arm64/Listen.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchFind-t.build/Objects-normal/arm64/Listen.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchFind-t.build/Objects-normal/arm64/Listen.o"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchFind/Modem.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/LuchFind-t.build/Objects-normal/arm64/Modem.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchFind-t.build/Objects-normal/arm64/Modem.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchFind-t.build/Objects-normal/arm64/Modem.o"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchFind/QRCamera.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/LuchFind-t.build/Objects-normal/arm64/QRCamera.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchFind-t.build/Objects-normal/arm64/QRCamera.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchFind-t.build/Objects-normal/arm64/QRCamera.o"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchFind/Record.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/LuchFind-t.build/Objects-normal/arm64/Record.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchFind-t.build/Objects-normal/arm64/Record.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchFind-t.build/Objects-normal/arm64/Record.o"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchFind/ReedSolomon.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/LuchFind-t.build/Objects-normal/arm64/ReedSolomon.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchFind-t.build/Objects-normal/arm64/ReedSolomon.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchFind-t.build/Objects-normal/arm64/ReedSolomon.o"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchFind/WakeRelay.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/LuchFind-t.build/Objects-normal/arm64/WakeRelay.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchFind-t.build/Objects-normal/arm64/WakeRelay.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchFind-t.build/Objects-normal/arm64/WakeRelay.o"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchFind/WiFi.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/LuchFind-t.build/Objects-normal/arm64/WiFi.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchFind-t.build/Objects-normal/arm64/WiFi.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchFind-t.build/Objects-normal/arm64/WiFi.o"
+  }
+}

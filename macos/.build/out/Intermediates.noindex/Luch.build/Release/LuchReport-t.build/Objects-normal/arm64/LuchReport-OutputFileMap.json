@@ -1,0 +1,26 @@
+{
+  "" : {
+    "const-values" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchReport-t.build/Objects-normal/arm64/LuchReport-primary.swiftconstvalues",
+    "dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchReport-t.build/Objects-normal/arm64/LuchReport-primary.d",
+    "diagnostics" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchReport-t.build/Objects-normal/arm64/LuchReport-primary.dia",
+    "emit-module-dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchReport-t.build/Objects-normal/arm64/LuchReport-primary-emit-module.d",
+    "emit-module-diagnostics" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchReport-t.build/Objects-normal/arm64/LuchReport-primary-emit-module.dia",
+    "pch" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchReport-t.build/Objects-normal/arm64/LuchReport-primary-Bridging-header.pch",
+    "swift-dependencies" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchReport-t.build/Objects-normal/arm64/LuchReport-primary.swiftdeps"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchReport/ProblemReport.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/LuchReport-t.build/Objects-normal/arm64/ProblemReport.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchReport-t.build/Objects-normal/arm64/ProblemReport.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchReport-t.build/Objects-normal/arm64/ProblemReport.o"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchReport/Redactor.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/LuchReport-t.build/Objects-normal/arm64/Redactor.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchReport-t.build/Objects-normal/arm64/Redactor.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchReport-t.build/Objects-normal/arm64/Redactor.o"
+  },
+  "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchReport/ReportSender.swift" : {
+    "index-unit-output-path" : "/Luch.build/Release/LuchReport-t.build/Objects-normal/arm64/ReportSender.o",
+    "llvm-bc" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchReport-t.build/Objects-normal/arm64/ReportSender.bc",
+    "object" : "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/.build/out/Intermediates.noindex/Luch.build/Release/LuchReport-t.build/Objects-normal/arm64/ReportSender.o"
+  }
+}

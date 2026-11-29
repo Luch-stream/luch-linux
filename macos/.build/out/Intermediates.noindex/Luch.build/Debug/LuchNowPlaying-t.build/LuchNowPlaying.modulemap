@@ -1,0 +1,4 @@
+module LuchNowPlaying {
+umbrella "/Users/toxblh/git/xgimi-mogo4/luch-linux/macos/Sources/LuchNowPlaying/include"
+export *
+}
