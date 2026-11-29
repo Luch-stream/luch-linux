@@ -1,0 +1,32 @@
+{
+  "categories": {
+    "firefox": [
+      "photos-music-videos"
+    ]
+  },
+  "summary": {
+    "en-US": "Show a video from any web page on your TV with Luch: it plays there in full quality, run from the page or the TV's remote.",
+    "ru": "Видео с любой страницы — на ТВ с Luch: играет там в полном качестве, управление со страницы или с пульта ТВ."
+  },
+  "description": {
+    "en-US": "Watch the video from a web page on the big screen. Point at a video and press **To TV**: your TV plays it itself,\nin the best quality the site offers up to what the screen shows, while the page becomes its remote control.\n\n- **One button on every video.** A *To TV* button appears in the corner of each video on a page; the Luch button in\n  the toolbar sends the page's main video.\n- **The TV's controls on the page.** Play and pause, the position, speed, quality, sound track and subtitles, right\n  over the page's player. The site's own buttons keep working and drive the TV too, and so does the TV's remote: both\n  stay in step.\n- **Works with most players.** Plain video files (MP4, WebM), HLS and DASH streams, players inside frames and web\n  components, YouTube (opened in the TV's own YouTube app at the same moment).\n- **Sites behind a login or a VPN.** When the TV cannot reach a video by itself, the browser or this computer passes\n  it on, with your browser's VPN, proxy and login, and the site's cookies never leave this computer unless you mark a\n  TV as your own.\n- **Private.** No account, no ads, no analytics. Nothing goes to the developers; what the extension reads goes only to\n  the Luch app on this computer and to the TV you chose, on your own network.\n\n**What you need**: the free Luch app on this computer (Windows, Mac or Linux:\n<https://github.com/Luch-stream>) and a Luch receiver on the TV (Android TV and other Android devices; also other\ncomputers with Luch). The extension tells you what to install if something is missing.\n\nIt does not play videos protected by DRM (Netflix and the like).\n\nLuch is free and open source (GPL-3.0-or-later).",
+    "ru": "Смотрите видео со страницы на большом экране. Наведите на видео и нажмите **На ТВ**: телевизор сам играет его в\nлучшем качестве, какое отдаёт сайт и показывает экран, а страница становится пультом.\n\n- **Одна кнопка на каждом видео.** В углу каждого видео на странице появляется кнопка *На ТВ*; кнопка Luch на\n  панели браузера показывает главное видео страницы.\n- **Управление ТВ прямо на странице.** Пауза, перемотка, скорость, качество, звуковая дорожка и субтитры — поверх\n  плеера страницы. Свои кнопки сайта тоже работают и управляют ТВ, как и пульт ТВ: всё идёт в такт.\n- **Понимает большинство плееров.** Обычные файлы (MP4, WebM), потоки HLS и DASH, плееры во фреймах и\n  веб-компонентах, YouTube (открывается в приложении YouTube на ТВ с того же места).\n- **Сайты за входом или VPN.** Если ТВ сам до видео не достаёт, его передаёт браузер или этот компьютер — через ваш\n  VPN, прокси и вход в браузере, а cookies сайта не покидают компьютер, пока вы не отметите ТВ как свой.\n- **Приватно.** Ни учётной записи, ни рекламы, ни аналитики. Разработчикам ничего не уходит: прочитанное\n  расширением идёт только в программу Luch на этом компьютере и на выбранный ТВ в вашей сети.\n\n**Что нужно**: бесплатная программа Luch на этом компьютере (Windows, Mac или Linux:\n<https://github.com/Luch-stream>) и приёмник Luch на ТВ (Android TV и другие устройства на Android, а также другие\nкомпьютеры с Luch). Если чего-то не хватает, расширение само скажет, что установить.\n\nВидео с DRM (Netflix и подобные) не показывает.\n\nLuch бесплатен, код открыт (GPL-3.0-or-later)."
+  },
+  "homepage": {
+    "en-US": "https://github.com/Luch-stream/luch-linux/tree/main/browser-extension"
+  },
+  "version": {
+    "compatibility": [
+      "firefox"
+    ],
+    "custom_license": {
+      "name": {
+        "en-US": "GNU General Public License v3.0 or later"
+      },
+      "text": {
+        "en-US": "Luch is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version. It is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See https://www.gnu.org/licenses/gpl-3.0.html and the LICENSE file at https://github.com/Luch-stream/luch-linux."
+      }
+    },
+    "approval_notes": "The extension needs the Luch desktop app (open source: github.com/Luch-stream) as its native messaging host `dev.luch.host`; without it the popup says which app to install, with a link per operating system, which is the state a reviewer sees. Nothing is minified or generated: the package is the repository's browser-extension/ folder as it is (manifest.firefox.json as manifest.json), built by browser-extension/package.js. No remote code, no analytics. Data collection: browsingActivity and websiteContent are declared because a cast passes the page's address, the video's links and, for a site behind a login, its cookies to the Luch app on the same computer and to the user's own receiver on their LAN; nothing goes to the developers."
+  }
+}
