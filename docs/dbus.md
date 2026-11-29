@@ -195,8 +195,10 @@ up. `source` selects how the screen is captured:
 | `virtual` | screencast portal, virtual monitor | as `monitor` | extends the desktop with a new display. Under Niri with virtual outputs (`niri-virtual`): a headless output of exactly the stream size is created for the session and removed afterwards, recorded through Niri's ScreenCast without a picker |
 | `fast169` | as `fast` | as `fast` | Niri only: the monitor is switched to a 16:9 mode (the closest one at least as wide as the stream) for the session and restored afterwards, also after a `luchd` crash or restart; no letterbox, no scaling |
 
-The codec follows the receiver's decoder benchmark (`welcome.bench.prefer`): HEVC when it is
-faster there, otherwise H.264. Audio (Opus, 5 ms frames) is captured from the default output's
+The codec is the most compact one this GPU encodes on that path and the receiver decodes in hardware
+about as fast as the others by its own benchmark (`welcome.bench`): AV1, else HEVC, else H.264 (`fast`
+encodes all three, the portal modes AV1 and H.264). `SetCodec(s id, s codec)` (`auto`, `av1`, `hevc`,
+`avc`) forces one for a receiver when both ends can do it; `GetCodec(s id)` reads the choice. Audio (Opus, 5 ms frames) is captured from the default output's
 monitor in every mode.
 
 In `virtual` mode, the receiver’s display size is used for the virtual monitor, capture and
