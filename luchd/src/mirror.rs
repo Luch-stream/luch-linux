@@ -30,7 +30,7 @@ static VIRTUAL_SETUP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(())
 use luch_proto::control;
 pub use luch_proto::session::{kbps_for, session_size, AUDIO_BPS, AUDIO_FRAME_MS, FPS};
 use luch_proto::wire::{
-    self, header, opus_head, F_CONFIG, F_IDR, F_PARITY, HEADER, KIND_AUDIO, KIND_VIDEO, SHARD,
+    self, header, opus_head, F_CONFIG, F_IDR, HEADER, KIND_AUDIO, KIND_VIDEO, SHARD,
 };
 
 /// Latest numbers for one mirroring session, shared with D-Bus `Stats`.
@@ -655,43 +655,8 @@ pub enum Cmd {
     Send(Value),
 }
 
-/// The media of a paired session (PROTOCOL.md 4): AES-128-GCM over each whole frame, the key from `ready` over TLS.
-/// One seal per frame, not per datagram: tens of microseconds for a 1080p frame, and nothing waits on it.
-pub struct Seal(ring::aead::LessSafeKey);
-
-impl Seal {
-    pub fn new(key: &[u8]) -> Option<Self> {
-        ring::aead::UnboundKey::new(&ring::aead::AES_128_GCM, key)
-            .ok()
-            .map(|k| Seal(ring::aead::LessSafeKey::new(k)))
-    }
-
-    /// The frame as it goes on the wire, ciphertext and tag; `header` is the frame's header (any shard index), whose
-    /// fields but the index and the parity bit are authenticated, with `len` already counting the tag.
-    pub fn seal(&self, header: &[u8; HEADER], data: &[u8]) -> Vec<u8> {
-        let mut aad = *header;
-        aad[1] &= !F_PARITY;
-        aad[2] = 0;
-        aad[3] = 0;
-        // kind | 0 0 0 | seq | 0 0 0 0: never the same twice under one session's key.
-        let mut nonce = [0u8; 12];
-        nonce[0] = header[0];
-        nonce[4..8].copy_from_slice(&header[8..12]);
-        let mut buf = Vec::with_capacity(data.len() + TAG);
-        buf.extend_from_slice(data);
-        self.0
-            .seal_in_place_append_tag(
-                ring::aead::Nonce::assume_unique_for_key(nonce),
-                ring::aead::Aad::from(aad),
-                &mut buf,
-            )
-            .expect("a frame is far below GCM's limit");
-        buf
-    }
-}
-
-/// The GCM tag after each sealed frame.
-pub const TAG: usize = 16;
+/// The media of a paired session (PROTOCOL.md 4), sealed the way every implementation seals it.
+pub use luch_proto::crypt::{Seal, TAG};
 
 /// One receiver of a kind's stream: its socket, pinned to the LAN interface, and the playout delay D (0.1 ms) its
 /// packets carry. Sealed when that receiver gave a key (TLS): each receiver of a group has its own.
@@ -2532,7 +2497,7 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use luch_proto::wire::SHARD;
+    use luch_proto::wire::{F_PARITY, SHARD};
 
     #[test]
     fn frame_is_sharded_and_reassembles() {

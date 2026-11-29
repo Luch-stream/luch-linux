@@ -6,3 +6,8 @@ license = "GPL-3.0-or-later"
 
 [dependencies]
 serde_json = "1"
+# Pairing and sealed media (the `crypt` module): the crypto rustls already uses.
+ring = { version = "0.17", optional = true }
+
+[features]
+crypt = ["dep:ring"]

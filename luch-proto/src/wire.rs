@@ -25,11 +25,13 @@ pub struct Header {
     pub len: u32,
     /// Capture to send on the sender, in 0.1 ms.
     pub host: u16,
+    /// The playout delay D in 0.1 ms (PROTOCOL.md 4k); 0 = as soon as possible. Sealed frames authenticate it.
+    pub delay: u16,
 }
 
 impl Header {
-    /// Big-endian bytes; the playout delay D (bytes 22..24, PROTOCOL.md 4k) stays 0, "as soon as possible": a sender
-    /// playing to a group writes each receiver's own D over it.
+    /// Big-endian bytes. A sender's `header` leaves the playout delay D (bytes 22..24, PROTOCOL.md 4k) at 0, "as soon
+    /// as possible": one playing to a group writes each receiver's own D over it.
     pub fn to_bytes(&self) -> [u8; HEADER] {
         let mut h = [0u8; HEADER];
         h[0] = self.kind;
@@ -41,6 +43,7 @@ impl Header {
         h[12..16].copy_from_slice(&self.pts_us.to_be_bytes());
         h[16..20].copy_from_slice(&self.len.to_be_bytes());
         h[20..22].copy_from_slice(&self.host.to_be_bytes());
+        h[22..24].copy_from_slice(&self.delay.to_be_bytes());
         h
     }
 
@@ -61,6 +64,7 @@ impl Header {
             pts_us: u32at(12),
             len: u32at(16),
             host: u16at(20),
+            delay: u16at(22),
         };
         Some((h, &b[HEADER..]))
     }
@@ -88,6 +92,7 @@ pub fn header(
         pts_us,
         len,
         host,
+        delay: 0,
     }
     .to_bytes()
 }
@@ -151,10 +156,14 @@ struct Cur {
     got: usize,
 }
 
+/// Opens a sealed frame in place (PROTOCOL.md 4, sealed media), given its header; false when it does not.
+pub type Opener = Box<dyn FnMut(&Header, &mut Vec<u8>) -> bool + Send>;
+
 /// Frames from shards, the way the protocol's receiver rules say: a frame goes out the moment its last shard is in, a
 /// frame is lost when a packet of a later frame arrives, after a loss everything is dropped until an IDR.
 pub struct Assembler {
     cur: Option<Cur>,
+    open: Option<Opener>,
     last_done: Option<u32>,
     wait_idr: bool,
     asked: bool,
@@ -177,11 +186,21 @@ impl Assembler {
     pub fn new() -> Self {
         Assembler {
             cur: None,
+            open: None,
             last_done: None,
             wait_idr: true,
             asked: true,
             asked_at: Some(Instant::now()),
             lost: 0,
+        }
+    }
+
+    /// Frames of a sealed session: each is opened the moment its last shard is in, before anything in it counts; one
+    /// that does not open is a lost frame, and an IDR is asked for.
+    pub fn sealed(open: Opener) -> Self {
+        Assembler {
+            open: Some(open),
+            ..Self::new()
         }
     }
 
@@ -224,6 +243,18 @@ impl Assembler {
         self.last_done = Some(c.hdr.seq);
         let mut data: Vec<u8> = c.shards.into_iter().flatten().flatten().collect();
         data.truncate(c.hdr.len as usize);
+        if let Some(open) = self.open.as_mut() {
+            if !open(&c.hdr, &mut data) {
+                self.lost += 1;
+                self.wait_idr = true;
+                if !self.asked {
+                    self.asked = true;
+                    self.asked_at = Some(Instant::now());
+                    out.want_keyframe = true;
+                }
+                return out;
+            }
+        }
         let idr = c.hdr.flags & F_IDR != 0;
         if self.wait_idr && !idr {
             if !self.asked {
@@ -278,6 +309,7 @@ mod tests {
             pts_us: seq.wrapping_mul(1000),
             len,
             host: 0,
+            delay: 0,
         }
     }
 
@@ -304,6 +336,7 @@ mod tests {
             pts_us: 123_456,
             len: 13_000,
             host: 57,
+            delay: 1500,
         };
         let mut b = h.to_bytes().to_vec();
         b.extend_from_slice(&[7, 8]);
@@ -403,6 +436,7 @@ mod tests {
         b.extend_from_slice(&[7, 8, 9]);
         let (h, rest) = Header::parse(&b).unwrap();
         assert_eq!((h.kind, h.index, h.data_shards, h.len), (1, 0, 1, 3));
+        assert_eq!(h.delay, 1500);
         let mut a = Assembler::new();
         let f = a.push(&h, rest).frame.expect("the frame is shown at once");
         assert!(f.idr);

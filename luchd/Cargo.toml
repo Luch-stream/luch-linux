@@ -5,7 +5,7 @@ edition = "2021"
 license = "GPL-3.0-or-later"
 
 [dependencies]
-luch-proto.workspace = true
+luch-proto = { workspace = true, features = ["crypt"] }
 luch-latency = { path = "../luch-latency" }
 zbus.workspace = true
 tokio.workspace = true

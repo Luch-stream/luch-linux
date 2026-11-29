@@ -1,8 +1,11 @@
 //! The Luch protocol as every implementation shares it: constants, the control channel's lines and messages
-//! (`control`), the media datagram (`wire`) and the session numbers (`session`). No platform code: it builds for
-//! Linux, Windows and anything else Rust targets.
+//! (`control`), the media datagram (`wire`), the session numbers (`session`) and, with the `crypt` feature, pairing's
+//! commitments and sealed media (`crypt`). No platform code: it builds for Linux, Windows and anything else Rust
+//! targets.
 
 pub mod control;
+#[cfg(feature = "crypt")]
+pub mod crypt;
 pub mod session;
 pub mod wire;
 

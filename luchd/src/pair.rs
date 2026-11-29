@@ -10,7 +10,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use ring::{digest, rand::SecureRandom};
+use ring::rand::SecureRandom;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufRead, AsyncWrite};
 use tokio_rustls::rustls::{
@@ -21,33 +21,8 @@ use tokio_rustls::rustls::{
     DigitallySignedStruct, SignatureScheme,
 };
 
-pub const DIGITS: usize = 6;
-const NONCE: usize = 16;
-const LABEL: &[u8] = b"luch-pair-1";
-const SENDER: u8 = b'S';
-const RECEIVER: u8 = b'R';
-
-pub type Fingerprint = [u8; 32];
-
-pub fn fingerprint(der: &[u8]) -> Fingerprint {
-    let mut fp = [0u8; 32];
-    fp.copy_from_slice(digest::digest(&digest::SHA256, der).as_ref());
-    fp
-}
-
-pub fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
-
-fn unhex(s: &str) -> Option<Vec<u8>> {
-    if !s.len().is_multiple_of(2) || !s.is_ascii() {
-        return None;
-    }
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
-        .collect()
-}
+use luch_proto::crypt::{commitment, NONCE, RECEIVER, SENDER};
+pub use luch_proto::crypt::{fingerprint, hex, unhex, Fingerprint, DIGITS};
 
 // ---------- this sender's identity ----------
 
@@ -220,27 +195,6 @@ pub fn forget(dir: &Path, id: &str) -> io::Result<bool> {
 }
 
 // ---------- the code check ----------
-
-/// SHA-256 of "luch-pair-1" | role | round | digit (ASCII) | nonce (16) | sender fp (32) | receiver fp (32): the same
-/// bytes as the receiver's Pairing.hash.
-fn commitment(
-    role: u8,
-    round: usize,
-    digit: u8,
-    nonce: &[u8],
-    sender: &Fingerprint,
-    receiver: &Fingerprint,
-) -> [u8; 32] {
-    let mut d = digest::Context::new(&digest::SHA256);
-    d.update(LABEL);
-    d.update(&[role, round as u8, digit]);
-    d.update(nonce);
-    d.update(sender);
-    d.update(receiver);
-    let mut out = [0u8; 32];
-    out.copy_from_slice(d.finish().as_ref());
-    out
-}
 
 /// The code as typed: six digits; spaces and dashes are let through ("123 456").
 pub fn clean_code(typed: &str) -> Result<Vec<u8>, String> {
