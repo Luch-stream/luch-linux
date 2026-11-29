@@ -90,7 +90,7 @@ struct State {
     stats: HashMap<String, mirror::Stats>,               // id -> live mirroring stats
     last_stats: HashMap<String, Value>, // id -> the numbers its last session ended with, for Report
     welcomes: HashMap<String, Value>,   // id -> last welcome (hw passport, decoder bench)
-    codec: HashMap<String, String>, // id -> "auto" | "avc" | "hevc": a person's choice of the video codec
+    codec: HashMap<String, String>, // id -> "auto" | "avc" | "hevc" | "av1": a person's choice of the video codec
     audio: HashMap<String, String>, // id -> "auto" | "on" | "off" | "sync": a person's choice of the sound
     playing: HashMap<String, Value>, // id -> last media_state of what it plays for us (PROTOCOL.md 4b)
     volumes: HashMap<String, Value>, // id -> the receiver's last {"level","muted"} (PROTOCOL.md 4e)
@@ -841,12 +841,13 @@ impl Luch {
             .unwrap_or_else(|| "{}".into())
     }
 
-    /// The video codec for the next show to a receiver: "auto" (HEVC when the receiver decodes it about as fast as
-    /// H.264, else the receiver's own pick), "hevc" or "avc". Kept until luchd restarts; front-ends save the choice.
+    /// The video codec for the next show to a receiver: "auto" (AV1, else HEVC, else H.264: the most compact one
+    /// both ends do in hardware that the receiver decodes about as fast, luch_proto::session::pick_codec), "av1",
+    /// "hevc" or "avc" (used when both ends can, else auto). Saved per receiver.
     async fn set_codec(&self, id: String, codec: String) -> fdo::Result<()> {
-        if !["auto", "avc", "hevc"].contains(&codec.as_str()) {
+        if !["auto", "avc", "hevc", "av1"].contains(&codec.as_str()) {
             return Err(fdo::Error::InvalidArgs(format!(
-                "codec must be auto|avc|hevc, not {codec}"
+                "codec must be auto|avc|hevc|av1, not {codec}"
             )));
         }
         save_codec(&id, &codec);
@@ -2478,7 +2479,15 @@ async fn start_mirror(
         Some(c) => c,
         None => saved_codecs().get(id).cloned().unwrap_or_default(),
     };
-    let prefer = p::session::choose_codec(&welcome, &chosen).to_string();
+    // What this computer's GPU encodes on this path, found once (opening each encoder takes a moment).
+    let encoders = if audio_only {
+        Vec::new()
+    } else {
+        tokio::task::spawn_blocking(move || mirror::encoders(kms))
+            .await
+            .unwrap_or_default()
+    };
+    let codec = p::session::pick_codec(&welcome, &chosen, &encoders);
     let size = if requested != (0, 0) {
         display::Size {
             width: requested.0,
@@ -2526,10 +2535,19 @@ async fn start_mirror(
         }
         None => (None, Vec::new()),
     };
-    // A group's picture is one stream: H.264 when a member that shows it cannot decode HEVC.
-    let prefer = match &group {
-        Some(g) if g.members.iter().any(|m| m.who.video() && !m.can_hevc) => "video/avc".into(),
-        _ => prefer,
+    // A group's picture is one stream: in a codec every member that shows it decodes in hardware.
+    let codec = match &group {
+        Some(g) => {
+            let s = st.lock().await;
+            let shown: Vec<&Value> = g
+                .members
+                .iter()
+                .filter(|m| m.who.video())
+                .map(|m| s.welcomes.get(&m.who.id).unwrap_or(&Value::Null))
+                .collect();
+            p::session::group_codec(codec, &encoders, &shown)
+        }
+        None => codec,
     };
     let (left_tx, mut left_rx) = mpsc::unbounded_channel::<String>();
     let gid = group.as_ref().map(|g| g.id.clone());
@@ -2539,7 +2557,7 @@ async fn start_mirror(
         ifname: r.ifname.clone(),
         source,
         kms,
-        prefer,
+        codec,
         ws,
         size,
         niri_virtual,
@@ -2742,9 +2760,10 @@ fn group_member(s: &State, mid: &str, role: String) -> fdo::Result<mirror::Membe
         audio: limits::start_audio("on", w, mirror::AUDIO_FRAME_MS),
         cmd: c.cmd.clone(),
         events: c.events.subscribe(),
-        can_hevc: w["decoders"]
-            .as_array()
-            .is_some_and(|d| d.iter().any(|m| m == "video/hevc")),
+        shows: p::session::CODECS
+            .into_iter()
+            .filter(|c| p::session::shows(w, c))
+            .collect(),
     })
 }
 

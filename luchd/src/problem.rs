@@ -1014,7 +1014,16 @@ fn codec(devices: &[Device]) -> String {
                 .as_str()
                 .map(String::from)
         })
-        .map(|e| if e.contains("hevc") { "HEVC" } else { "H.264" }.to_string())
+        .map(|e| {
+            if e.contains("av1") {
+                "AV1"
+            } else if e.contains("hevc") {
+                "HEVC"
+            } else {
+                "H.264"
+            }
+            .to_string()
+        })
         .unwrap_or_default()
 }
 
