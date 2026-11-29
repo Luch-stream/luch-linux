@@ -1,4 +1,0 @@
-module LuchTV {
-header "LuchTV-Swift.h"
-export *
-}

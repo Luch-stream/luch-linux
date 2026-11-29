@@ -1,4 +1,0 @@
-module LuchReport {
-header "LuchReport-Swift.h"
-export *
-}

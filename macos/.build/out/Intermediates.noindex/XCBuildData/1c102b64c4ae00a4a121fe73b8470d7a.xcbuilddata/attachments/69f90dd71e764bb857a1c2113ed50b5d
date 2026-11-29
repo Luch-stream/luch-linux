@@ -1,4 +1,0 @@
-module LuchFind {
-header "LuchFind-Swift.h"
-export *
-}

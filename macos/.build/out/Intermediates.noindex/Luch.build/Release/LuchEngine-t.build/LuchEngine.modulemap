@@ -1,4 +1,0 @@
-module LuchEngine {
-header "LuchEngine-Swift.h"
-export *
-}

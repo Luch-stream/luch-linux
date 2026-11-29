@@ -1,4 +1,0 @@
-module LuchPresent {
-header "LuchPresent-Swift.h"
-export *
-}

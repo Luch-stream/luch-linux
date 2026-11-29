@@ -1,4 +1,0 @@
-module LuchWeb {
-header "LuchWeb-Swift.h"
-export *
-}

@@ -1,4 +1,0 @@
-module LuchLocal {
-header "LuchLocal-Swift.h"
-export *
-}
