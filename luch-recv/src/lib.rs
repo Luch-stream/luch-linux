@@ -72,7 +72,10 @@ const AVAHI_SERVER: &str = "org.freedesktop.Avahi.Server";
 pub fn txt(id: &str, name: &str, decoders: &[&str], tls_port: u16) -> Vec<String> {
     let dec: Vec<&str> = decoders
         .iter()
-        .map(|d| d.trim_start_matches("video/"))
+        .map(|d| match *d {
+            luch_proto::session::AV1 => "av1", // as Android says it
+            d => d.trim_start_matches("video/"),
+        })
         .collect();
     let mut t = vec![
         format!("v={}", luch_proto::VERSION),
@@ -186,14 +189,27 @@ pub async fn start(opts: Options, prompt: Arc<dyn desktop::Prompt>) -> std::io::
         .as_array()
         .map(|a| a.iter().filter_map(|d| d.as_str()).collect())
         .unwrap_or_default();
+    let hardware: Vec<String> = rx.caps["hw"]["video"]
+        .as_object()
+        .map(|v| {
+            v.iter()
+                .map(|(m, d)| format!("{m} by {}", d["decoder"].as_str().unwrap_or("?")))
+                .collect()
+        })
+        .unwrap_or_default();
     eprintln!(
-        "[luch-recv] {} id={} on port {plain_port}, TLS {tls_port}, decodes {}{}",
+        "[luch-recv] {} id={} on port {plain_port}, TLS {tls_port}, decodes {}{}{}",
         rx.name,
         rx.id,
         if decoders.is_empty() {
             "nothing (install the GStreamer plugins)".to_string()
         } else {
             decoders.join(", ")
+        },
+        if hardware.is_empty() {
+            ", none in hardware".to_string()
+        } else {
+            format!(" (in hardware: {})", hardware.join(", "))
         },
         if rx.caps["modes"]
             .as_array()
@@ -238,7 +254,12 @@ mod tests {
 
     #[test]
     fn the_txt_record_names_the_tls_port() {
-        let t = txt("abc", "Linux Laptop", &["video/avc", "video/hevc"], 47802);
+        let t = txt(
+            "abc",
+            "Linux Laptop",
+            &["video/avc", "video/hevc", "video/av01"],
+            47802,
+        );
         assert_eq!(
             t,
             vec![
@@ -246,7 +267,7 @@ mod tests {
                 "id=abc",
                 "name=Linux Laptop",
                 "model=Linux",
-                "dec=avc,hevc",
+                "dec=avc,hevc,av1",
                 "tls=47802"
             ]
         );
