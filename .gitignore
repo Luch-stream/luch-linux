@@ -3,3 +3,6 @@ target/
 /.cargo/
 /.gear/
 /luch.spec
+
+# Left over from the macOS sender that moved to luch-mac
+/macos/
