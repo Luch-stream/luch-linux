@@ -47,6 +47,7 @@ const WORDS = {
         addTo: 'Добавить к показу на нескольких ТВ',
         leave: 'Убрать из показа на нескольких ТВ',
         stopAll: 'Остановить показ на всех ТВ',
+        hereInStep: 'Этот компьютер играет в такт',
     },
     en: {
         entry: 'Show on several TVs…',
@@ -77,6 +78,7 @@ const WORDS = {
         addTo: 'Add to the show on several TVs',
         leave: 'Remove from the show on several TVs',
         stopAll: 'Stop mirroring on all TVs',
+        hereInStep: 'This computer plays in step',
     },
 };
 

@@ -71,6 +71,10 @@ trait Luch1 {
     fn watch_device(&self) -> zbus::Result<bool>;
     #[zbus(property)]
     fn set_watch_device(&self, on: bool) -> zbus::Result<()>;
+    #[zbus(property)]
+    fn local_in_step(&self) -> zbus::Result<bool>;
+    #[zbus(property)]
+    fn set_local_in_step(&self, on: bool) -> zbus::Result<()>;
     fn latency_lab(&self, id: &str, on: bool) -> zbus::Result<String>;
     fn mirror_group(
         &self,
@@ -103,7 +107,7 @@ const USAGE: &str = "usage: luchctl [--pick] [list | refresh | find [auto|all|md
                 | receive on|off|status
                 | latency [on|off] [r] | latency analyze <video> [--out prefix] [--fps n] [--readout-ms ms]
                 | group interactive|watch <r>[=role] <r>[=role]... [--source S] | group add <r>[=role]
-                | group remove <r> | offset <r> <ms>]
+                | group remove <r> | offset <r>|local <ms> | in-step [on|off]]
        r = receiver id or name, optional when there is only one; mirror defaults to fast; no arguments: interactive
        --pick: for a file manager's menu, with no terminal: the desktop's dialogs ask which receiver (and the files
        for a cast or present without any), take a pairing code and show what went wrong
@@ -138,7 +142,9 @@ const USAGE: &str = "usage: luchctl [--pick] [list | refresh | find [auto|all|md
        audio, a speaker); interactive keeps the picture as fast as alone, watch delays all alike (rooms, TV walls);
        group add: one more receiver into the group that plays (role: the picture and its sound, or a speaker when
        the group plays sound only); group remove: one out, the others play on, the last one out ends the group;
-       offset: a receiver's own correction in ms (positive = later), for its output route";
+       offset: a receiver's own correction in ms (positive = later), for its output route; `local`: this computer's
+       in-step: while a group plays, this computer's own sound plays as late as the receivers (on by default); its
+       screen cannot wait, it is the source";
 
 const LAB_STEPS: &str =
     "latency lab on: the page opens in the browser, the TV draws its own pattern in a corner.
@@ -507,9 +513,19 @@ async fn run(args: &[String]) -> Result<(), String> {
         }
         ["offset", key, ms] => {
             let ms: f64 = ms.parse().map_err(|_| format!("offset in ms, not {ms}"))?;
-            p.set_offset(&find_id(&p, Some(key)).await?, ms)
-                .await
-                .map_err(e)?
+            let id = if *key == "local" {
+                "local".to_string()
+            } else {
+                find_id(&p, Some(key)).await?
+            };
+            p.set_offset(&id, ms).await.map_err(e)?
+        }
+        ["in-step"] => {
+            let on = p.local_in_step().await.map_err(e)?;
+            println!("{}", if on { "on" } else { "off" })
+        }
+        ["in-step", w] if *w == "on" || *w == "off" => {
+            p.set_local_in_step(*w == "on").await.map_err(e)?
         }
         ["stats", key @ ..] if key.len() <= 1 => {
             let id = find_id(&p, key.first().copied()).await?;

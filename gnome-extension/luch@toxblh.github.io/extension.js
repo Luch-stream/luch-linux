@@ -51,6 +51,7 @@ const IFACE = `<node>
     <property name="WebUrl" type="s" access="read"/>
     <property name="Quiet" type="s" access="readwrite"/>
     <property name="WatchDevice" type="b" access="readwrite"/>
+    <property name="LocalInStep" type="b" access="readwrite"/>
     <signal name="ReceiversChanged"/>
     <signal name="FindProgress"><arg name="status" type="s"/></signal>
     <signal name="PairChanged"><arg name="id" type="s"/><arg name="state" type="s"/></signal>
@@ -878,6 +879,15 @@ class LuchToggle extends QuickMenuToggle {
         sub.icon.icon_name = 'media-playback-start-symbolic';
         this._delayItem = new PopupMenu.PopupMenuItem(Group.delayLine(group, G), {reactive: false});
         sub.menu.addMenuItem(this._delayItem);
+        // This computer's own sound as late as the TVs' (luchd's LocalInStep); null from a luchd without it.
+        const here = this._proxy?.LocalInStep;
+        if (typeof here === 'boolean') {
+            const item = new PopupMenu.PopupSwitchMenuItem(G.hereInStep, here);
+            item.connect('toggled', (_item, on) => {
+                this._proxy.LocalInStep = on;
+            });
+            sub.menu.addMenuItem(item);
+        }
         const names = new Map(this._rows.map(r => [r[0], r[1]]));
         for (const [id, label] of Group.removals(group, G))
             sub.menu.addAction(label, this._guarded(id, names.get(id) ?? id, () => this._proxy.RemoveFromGroupAsync(id)));
