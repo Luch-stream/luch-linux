@@ -2357,6 +2357,7 @@ async fn push_now_playing(st: &Shared, conn: &Connection, only: Option<&str>) {
                     Some(cast::Item::Relay {
                         url: a.clone(),
                         headers: vec![],
+                        through: None,
                     })
                 } else {
                     None

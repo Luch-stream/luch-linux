@@ -42,12 +42,16 @@ pub enum Item {
     Relay {
         url: String,
         headers: Vec<(String, String)>,
+        /// Fetched by the browser that cast it instead of luchd (the extension's `via: browser`): our request goes
+        /// to this gateway of luchctl's on the loopback, followed by the link percent-encoded (`Options::through`).
+        through: Option<String>,
     },
     /// A folder at the origin: our link's path after the token is fetched from under `base` (a DASH manifest's
     /// pieces, whose names the player makes from templates).
     RelayFolder {
         base: String,
         headers: Vec<(String, String)>,
+        through: Option<String>,
     },
 }
 
@@ -67,6 +71,8 @@ pub struct Server {
     shared: Arc<Mutex<HashMap<String, Entry>>>,
     port: u16,
     http: reqwest::Client,
+    /// For the browser's way: luchctl's gateway on the loopback, never through a proxy.
+    local: reqwest::Client,
 }
 
 impl Server {
@@ -86,10 +92,16 @@ impl Server {
             .connect_timeout(Duration::from_secs(10))
             .build()
             .map_err(io::Error::other)?;
+        let local = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(5))
+            .build()
+            .map_err(io::Error::other)?;
         let s = Server {
             shared: Arc::default(),
             port,
             http,
+            local,
         };
         let me = s.clone();
         tokio::spawn(async move {
@@ -247,16 +259,26 @@ impl Server {
                     true
                 }
                 Item::File(p) => send_file(&mut wr, p, &entry.mime, &req, &extra).await?,
-                Item::Relay { url, headers } => {
-                    self.relay(&mut wr, url, headers, &req, entry.client, local, &extra)
+                Item::Relay {
+                    url,
+                    headers,
+                    through,
+                } => {
+                    let way = Way { headers, through };
+                    self.relay(&mut wr, url, way, &req, entry.client, local, &extra)
                         .await?
                 }
-                Item::RelayFolder { base, headers } => {
+                Item::RelayFolder {
+                    base,
+                    headers,
+                    through,
+                } => {
                     // "/<token>/<path under the folder>?<query>"
                     let rest = req.path.trim_start_matches('/');
                     let rest = rest.split_once('/').map(|(_, r)| r).unwrap_or("");
                     let url = format!("{base}{rest}");
-                    self.relay(&mut wr, &url, headers, &req, entry.client, local, &extra)
+                    let way = Way { headers, through };
+                    self.relay(&mut wr, &url, way, &req, entry.client, local, &extra)
                         .await?
                 }
             };
@@ -272,13 +294,17 @@ impl Server {
         &self,
         wr: &mut tokio::net::tcp::OwnedWriteHalf,
         url: &str,
-        headers: &[(String, String)],
+        way: Way<'_>,
         req: &Request,
         client: IpAddr,
         local: IpAddr,
         extra: &[(String, String)],
     ) -> io::Result<bool> {
-        let mut up = self.http.get(url);
+        let Way { headers, through } = way;
+        let mut up = match through {
+            Some(t) => self.local.get(through_url(t, url)),
+            None => self.http.get(url),
+        };
         for (k, v) in headers {
             up = up.header(k.as_str(), v.as_str());
         }
@@ -294,7 +320,16 @@ impl Server {
             }
         };
         let status = res.status().as_u16();
-        let final_url = res.url().to_string();
+        // Through the browser, where the link ended up after its redirects comes as a header: our request went to
+        // luchctl's gateway, not there.
+        let final_url = match res
+            .headers()
+            .get("x-luch-url")
+            .and_then(|v| v.to_str().ok())
+        {
+            Some(u) if through.is_some() => u.to_string(),
+            _ => res.url().to_string(),
+        };
         let ctype = res
             .headers()
             .get("content-type")
@@ -313,6 +348,7 @@ impl Server {
                     Item::RelayFolder {
                         base: dir.to_string(),
                         headers: headers.to_vec(),
+                        through: through.clone(),
                     },
                     client,
                     "",
@@ -341,6 +377,7 @@ impl Server {
                     Item::Relay {
                         url: abs.to_string(),
                         headers: headers.to_vec(),
+                        through: through.clone(),
                     },
                     client,
                     "",
@@ -387,6 +424,17 @@ impl Server {
         }
         Ok(!chunked)
     }
+}
+
+/// How a relayed link is fetched: with the page's headers, by luchd or through the browser's gateway.
+struct Way<'a> {
+    headers: &'a [(String, String)],
+    through: &'a Option<String>,
+}
+
+/// The link the browser's way is asked for: `through` (ending in "/") and the link, percent-encoded whole.
+pub fn through_url(through: &str, url: &str) -> String {
+    format!("{through}{}", encode(url))
 }
 
 fn canonical(ip: IpAddr) -> IpAddr {
@@ -548,8 +596,11 @@ fn reason(code: u16) -> &'static str {
         206 => "Partial Content",
         403 => "Forbidden",
         404 => "Not Found",
+        410 => "Gone",
         416 => "Range Not Satisfiable",
+        500 => "Internal Server Error",
         502 => "Bad Gateway",
+        503 => "Service Unavailable",
         _ => "",
     }
 }
@@ -927,6 +978,9 @@ pub struct Options {
     pub sources: Vec<Value>,
     /// The way to the TV when it has several ("luch", "cast", "dlna"); luchd picks the best by itself otherwise.
     pub transport: Option<String>,
+    /// Relayed links fetched by the browser that cast them instead of luchd: the address of luchctl's gateway for
+    /// the extension's `via: browser`, on the loopback only.
+    pub through: Option<String>,
 }
 
 impl Options {
@@ -944,6 +998,7 @@ impl Options {
             mime: v["mime"].as_str().map(String::from),
             poster: v["poster"].as_str().map(String::from),
             transport: v["transport"].as_str().map(String::from),
+            through: v["through"].as_str().map(String::from),
             sources: v["sources"]
                 .as_array()
                 .map(|a| {
@@ -959,6 +1014,12 @@ impl Options {
         if let Some(via) = &o.via {
             if via != "direct" && via != "sender" {
                 return Err(format!("via must be direct or sender, not {via}"));
+            }
+        }
+        if let Some(t) = &o.through {
+            // Only luchctl's gateway on this computer: anything else would send luchd's fetches elsewhere.
+            if !t.starts_with("http://127.0.0.1:") || !t.ends_with('/') {
+                return Err("through must be a gateway on 127.0.0.1".into());
             }
         }
         for s in v["subs"].as_array().into_iter().flatten() {
@@ -1140,6 +1201,7 @@ pub fn build(
                     Item::Relay {
                         url: i.clone(),
                         headers: o.headers.clone(),
+                        through: o.through.clone(),
                     },
                     file_name(i),
                 )
@@ -1269,6 +1331,7 @@ fn share_one(
             Item::Relay {
                 url: s.to_string(),
                 headers: o.headers.clone(),
+                through: o.through.clone(),
             },
             client,
             mime,
@@ -1472,6 +1535,7 @@ mod tests {
             Item::Relay {
                 url: format!("http://{up}/v/index.m3u8"),
                 headers,
+                through: None,
             },
             me,
             "application/vnd.apple.mpegurl",
@@ -1503,6 +1567,7 @@ mod tests {
             Item::Relay {
                 url: format!("http://{up}/v/gz.m3u8"),
                 headers: vec![("Cookie".to_string(), "s=1".to_string())],
+                through: None,
             },
             me,
             "",
@@ -1519,6 +1584,7 @@ mod tests {
             Item::Relay {
                 url: format!("http://{up}/v/clip.mpd"),
                 headers: headers.clone(),
+                through: None,
             },
             me,
             "",
@@ -1550,12 +1616,149 @@ mod tests {
             Item::Relay {
                 url: format!("http://{up}/v/seg0.ts"),
                 headers: vec![],
+                through: None,
             },
             me,
             "",
         );
         let (code, _, _) = get(addr, &format!("/{bare}/seg0.ts"), None).await;
         assert_eq!(code, 403);
+    }
+
+    /// luchctl's gateway for the browser's way, faked: it answers each link (percent-encoded after "/S/") from a
+    /// table, says where the link ended up (`X-Luch-URL`), and keeps the links it was asked for.
+    async fn fake_gateway(asked: Arc<Mutex<Vec<String>>>) -> SocketAddr {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (s, _) = l.accept().await.unwrap();
+                let asked = asked.clone();
+                tokio::spawn(async move {
+                    let (rd, mut wr) = s.into_split();
+                    let mut rd = BufReader::new(rd);
+                    let mut first = String::new();
+                    rd.read_line(&mut first).await.unwrap();
+                    loop {
+                        let mut l = String::new();
+                        rd.read_line(&mut l).await.unwrap();
+                        if l.trim().is_empty() {
+                            break;
+                        }
+                    }
+                    let path = first.split_whitespace().nth(1).unwrap();
+                    let enc = path.strip_prefix("/S/").unwrap();
+                    let mut bytes = Vec::new();
+                    let b = enc.as_bytes();
+                    let mut i = 0;
+                    while i < b.len() {
+                        if b[i] == b'%' {
+                            bytes.push(u8::from_str_radix(&enc[i + 1..i + 3], 16).unwrap());
+                            i += 3;
+                        } else {
+                            bytes.push(b[i]);
+                            i += 1;
+                        }
+                    }
+                    let url = String::from_utf8(bytes).unwrap();
+                    asked.lock().unwrap().push(url.clone());
+                    // The master playlist was moved: the browser followed the redirect.
+                    let (code, last, body): (u16, &str, &str) = match url.as_str() {
+                        "https://office.test/v/master.m3u8" => (200, "https://office.test/moved/master.m3u8",
+                            "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nlow.m3u8?t=1\n"),
+                        "https://office.test/moved/low.m3u8?t=1" => (200, url.as_str(),
+                            "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"/keys/k.bin\"\n#EXTINF:4,\nseg0.ts\n#EXTINF:4,\nhttps://cdn.office.test/s/seg1.ts\n"),
+                        "https://cdn.example/gone.mp4" => (410, url.as_str(), "Gone"),
+                        _ => (200, url.as_str(), "piece"),
+                    };
+                    let ctype = if body.starts_with("#EXTM3U") {
+                        "application/vnd.apple.mpegurl"
+                    } else {
+                        "video/mp2t"
+                    };
+                    let head = format!("HTTP/1.1 {code} X\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nX-Luch-URL: {last}\r\nConnection: close\r\n\r\n", body.len());
+                    let _ = wr.write_all(head.as_bytes()).await;
+                    let _ = wr.write_all(body.as_bytes()).await;
+                });
+            }
+        });
+        addr
+    }
+
+    /// Through the browser (`through`): every link of a playlist, relative, root-relative or another host's, is ours
+    /// and asked of the gateway, resolved against where the browser says the playlist ended up; an origin's
+    /// refusal reaches the TV as it is.
+    #[tokio::test]
+    async fn relay_through_the_browser_asks_its_gateway_for_every_piece() {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let gw = fake_gateway(asked.clone()).await;
+        let (srv, addr) = server().await;
+        let me: IpAddr = "127.0.0.1".parse().unwrap();
+        let o = Options::parse(&format!(
+            r#"{{"via":"sender","through":"http://127.0.0.1:{}/S/","headers":{{"Referer":"https://office.test/watch"}}}}"#,
+            gw.port()
+        ))
+        .unwrap();
+        let msg = build(
+            &["https://office.test/v/master.m3u8".into()],
+            &o,
+            &srv,
+            me,
+            me,
+        )
+        .unwrap();
+        assert_eq!(msg["via"], "sender");
+        assert!(msg.get("headers").is_none(), "{msg}");
+        let ours = format!("http://127.0.0.1:{}/", addr.port());
+        let top = msg["src"][0]["url"].as_str().unwrap();
+        let (code, _, body) = get(addr, &top[ours.len() - 1..], None).await;
+        assert_eq!(code, 200);
+        let text = String::from_utf8(body).unwrap();
+        let variant = text.lines().find(|l| !l.starts_with('#')).unwrap();
+        let (_, _, body) = get(addr, &variant[ours.len() - 1..], None).await;
+        let list = String::from_utf8(body).unwrap();
+        let key = list
+            .split("URI=\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap();
+        let links: Vec<&str> = list.lines().filter(|l| !l.starts_with('#')).collect();
+        assert_eq!(links.len(), 2, "{list}");
+        for l in [key, links[0], links[1]] {
+            assert!(l.starts_with(&ours), "{list}");
+            let (code, _, body) = get(addr, &l[ours.len() - 1..], None).await;
+            assert_eq!((code, body), (200, b"piece".to_vec()));
+        }
+        assert_eq!(
+            *asked.lock().unwrap(),
+            [
+                "https://office.test/v/master.m3u8",
+                "https://office.test/moved/low.m3u8?t=1",
+                "https://office.test/keys/k.bin",
+                "https://office.test/moved/seg0.ts",
+                "https://cdn.office.test/s/seg1.ts",
+            ]
+        );
+        let gone = srv.share(
+            Item::Relay {
+                url: "https://cdn.example/gone.mp4".into(),
+                headers: vec![],
+                through: o.through.clone(),
+            },
+            me,
+            "",
+        );
+        assert_eq!(
+            get(addr, &format!("/{gone}/gone.mp4"), Some("bytes=0-"))
+                .await
+                .0,
+            410
+        );
+        // only luchctl's gateway on this computer
+        assert!(Options::parse(r#"{"through":"http://192.168.1.9:5000/S/"}"#).is_err());
+        assert!(Options::parse(r#"{"through":"http://127.0.0.1.example.com/S/"}"#).is_err());
     }
 
     /// The same manifests as the Mac's CastTests.testDashManifestsPointBackHere, so both senders agree.

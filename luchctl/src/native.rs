@@ -10,6 +10,10 @@
 //!      {"id":6,"op":"version"}                           → {"id":6,"ok":"0.4.0"}
 //! Out, unasked: {"event":"state","receiver":R,"state":{...}} for every MediaStateChanged.
 //! A failure answers {"id":n,"error":"<luchd's reason>"}.
+//!
+//! A cast `via: browser` goes to luchd as one relayed through this process's gateway (gateway.rs), whose fetches the
+//! extension makes: {"t":"fetch"}, "more" and "cancel" out, {"t":"head"}, "body", "end" and "fail" in
+//! (browser-extension/README.md, "The host's messages").
 
 use std::io::{self, Read, Write};
 use std::sync::{Arc, Mutex};
@@ -17,7 +21,11 @@ use std::sync::{Arc, Mutex};
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 
+use crate::gateway::Gateway;
 use crate::Luch1Proxy;
+
+/// The gateway for casts through the browser, started with the first of them.
+type Gateways = Arc<tokio::sync::Mutex<Option<Arc<Gateway>>>>;
 
 /// Browsers cap a message to the host at 4 GB and from it at 1 MB; ours are small.
 const MAX_IN: u32 = 1024 * 1024;
@@ -57,8 +65,14 @@ fn err_text(e: zbus::Error) -> String {
     }
 }
 
-/// One request to luchd; the answer's `ok` value or the reason it failed.
-pub async fn handle(p: &Luch1Proxy<'_>, req: &Value) -> Result<Value, String> {
+/// One request to luchd; the answer's `ok` value or the reason it failed. `gw` makes the gateway a cast through the
+/// browser needs.
+pub async fn handle(
+    p: &Luch1Proxy<'_>,
+    req: &Value,
+    gw: &Gateways,
+    out: &Out,
+) -> Result<Value, String> {
     let receiver = || {
         req["receiver"]
             .as_str()
@@ -102,8 +116,17 @@ pub async fn handle(p: &Luch1Proxy<'_>, req: &Value) -> Result<Value, String> {
             if items.is_empty() {
                 return Err("nothing to cast".into());
             }
-            let options = if req["options"].is_object() {
-                req["options"].to_string()
+            let mut options = req["options"].clone();
+            if options["via"] == "browser" {
+                // luchd relays it, asking the browser through us instead of the origin.
+                let g = gateway(gw, out)
+                    .await
+                    .map_err(|e| format!("cannot pass links on from the browser: {e}"))?;
+                options["via"] = json!("sender");
+                options["through"] = json!(g.prefix());
+            }
+            let options = if options.is_object() {
+                options.to_string()
             } else {
                 String::new()
             };
@@ -134,8 +157,25 @@ pub async fn handle(p: &Luch1Proxy<'_>, req: &Value) -> Result<Value, String> {
     }
 }
 
+type Out = Arc<Mutex<io::Stdout>>;
+
+async fn gateway(gw: &Gateways, out: &Out) -> io::Result<Arc<Gateway>> {
+    let mut g = gw.lock().await;
+    if let Some(g) = &*g {
+        return Ok(g.clone());
+    }
+    let out = out.clone();
+    let made = Gateway::start(move |m| {
+        let _ = write_frame(&mut *out.lock().unwrap(), &m);
+    })
+    .await?;
+    *g = Some(made.clone());
+    Ok(made)
+}
+
 pub async fn run(p: Luch1Proxy<'static>) -> Result<(), String> {
-    let out = Arc::new(Mutex::new(io::stdout()));
+    let out: Out = Arc::new(Mutex::new(io::stdout()));
+    let gw: Gateways = Arc::default();
     // Media state from luchd, passed on as it comes.
     {
         let out = out.clone();
@@ -164,18 +204,30 @@ pub async fn run(p: Luch1Proxy<'static>) -> Result<(), String> {
         }
     });
     while let Some(req) = rx.recv().await {
+        if req["t"].is_string() {
+            // The extension's answer to one of the gateway's fetches: in order, right here.
+            if let Some(g) = &*gw.lock().await {
+                g.take(&req);
+            }
+            continue;
+        }
         let p = p.clone();
         let out = out.clone();
+        let gw = gw.clone();
         tokio::spawn(async move {
             let id = req["id"].clone();
-            let msg = match handle(&p, &req).await {
+            let msg = match handle(&p, &req, &gw, &out).await {
                 Ok(v) => json!({"id": id, "ok": v}),
                 Err(e) => json!({"id": id, "error": e}),
             };
             let _ = write_frame(&mut *out.lock().unwrap(), &msg);
         });
     }
-    Ok(()) // stdin closed: the extension let go of us
+    // stdin closed: the extension let go of us. What the browser passed on stops, and the TV hears so from luchd.
+    if let Some(g) = &*gw.lock().await {
+        g.close();
+    }
+    Ok(())
 }
 
 /// The browsers' host manifest, for `luchctl native-host install`.

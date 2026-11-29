@@ -409,6 +409,13 @@ default; the computer may go to sleep meanwhile), with `headers` (only `Referer`
 bytes on unchanged, rewriting HLS playlists to point back at itself. That is for links only this computer can reach:
 a company VPN, a site that needs the browser's login, Wi-Fi Direct. Local files always go through luchd.
 
+`through` (with `"via":"sender"`) makes the relay fetch through the browser instead of with this computer's own
+network: it is the address of a gateway on `127.0.0.1` (and nothing else) that `luchctl` opens when the browser
+extension casts `via: browser`, and luchd asks it for `through` followed by the link, percent-encoded. The gateway
+answers with what the browser fetched (its proxy or VPN extension, its cookies) and says where the link ended up in
+`X-Luch-URL`; luchd rewrites playlists and manifests against that, and their pieces go through the gateway too
+(browser-extension/README.md, "The host's messages").
+
 Files are served on TCP port 47810 (any free port if it is taken), each under a random token and only to the receiver
 it was cast to; open that port in a firewall. Nothing is served once the cast ends. For TVs without Luch the server
 also answers DLNA's `getcontentFeatures.dlna.org` and `transferMode.dlna.org`, Samsung's `CaptionInfo.sec`, CORS for

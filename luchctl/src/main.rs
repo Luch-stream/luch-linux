@@ -6,6 +6,7 @@ use std::io::IsTerminal;
 
 mod choice;
 mod desktop;
+mod gateway;
 mod native;
 mod receive;
 mod report;
