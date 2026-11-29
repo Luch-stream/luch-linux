@@ -92,6 +92,14 @@ trait Luch1 {
     fn media_state_changed(&self, id: &str, state: &str) -> zbus::Result<()>;
     #[zbus(property)]
     fn sender_id(&self) -> zbus::Result<String>;
+    #[zbus(property)]
+    fn update(&self) -> zbus::Result<String>;
+    #[zbus(property)]
+    fn update_check(&self) -> zbus::Result<bool>;
+    #[zbus(property)]
+    fn set_update_check(&self, on: bool) -> zbus::Result<()>;
+    fn check_update(&self) -> zbus::Result<String>;
+    fn install_update(&self) -> zbus::Result<String>;
 }
 
 const USAGE: &str = "usage: luchctl [--pick] [list | refresh | find [auto|all|mdns,scan,ble,sound,qr,direct] | add <link|host[:port]> | connect [r] | disconnect [r] | mirror [r] [fast|monitor|window|virtual] | stop [r] | stats [r] | watch | id
@@ -104,7 +112,7 @@ const USAGE: &str = "usage: luchctl [--pick] [list | refresh | find [auto|all|md
                 | volume [r] [0..100|+|-|mute|unmute] | page [r] next|prev|<n> | blank [r] on|off
                 | present [r] <file> | quiet [ask|on|off] | watch-device [on|off] | browser install
                 | pair [r] [code] | paired | forget <r> | web [allow|deny <code> | forget <n>]
-                | receive on|off|status
+                | receive on|off|status | update [now|check|on|off]
                 | latency [on|off] [r] | latency analyze <video> [--out prefix] [--fps n] [--readout-ms ms]
                 | group interactive|watch <r>[=role] <r>[=role]... [--source S] | group add <r>[=role]
                 | group remove <r> | offset <r>|local <ms> | in-step [on|off]]
@@ -410,7 +418,30 @@ async fn run(args: &[String]) -> Result<(), String> {
         ["list"] => {
             p.refresh().await.map_err(e)?;
             print(&p.receivers().await.map_err(e)?, &discovered(&p).await);
+            if let Some(line) = update_line(&p).await {
+                println!("\n{line}");
+            }
         }
+        ["update"] => {
+            let v = update_state(&p.check_update().await.map_err(e)?);
+            println!("{}", update_text(&v));
+        }
+        ["update", "check"] => {
+            let v = update_state(&p.check_update().await.map_err(e)?);
+            println!("{}", update_text(&v));
+        }
+        ["update", w @ ("on" | "off")] => {
+            p.set_update_check(*w == "on").await.map_err(e)?;
+            println!(
+                "{}",
+                if *w == "on" {
+                    "luchd looks for a new version once a day"
+                } else {
+                    "luchd no longer looks for new versions (`luchctl update` still asks once)"
+                }
+            );
+        }
+        ["update", "now"] => update_now(&p).await?,
         ["find", mode @ ..] if mode.len() <= 1 => {
             let mode = mode.first().copied().unwrap_or("all");
             let mut progress = p.receive_find_progress().await.map_err(e)?;
@@ -977,6 +1008,121 @@ async fn run(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn update_state(json: &str) -> serde_json::Value {
+    serde_json::from_str(json).unwrap_or_default()
+}
+
+/// What `luchctl update` says: the versions, and what to do.
+fn update_text(v: &serde_json::Value) -> String {
+    let cur = v["current"].as_str().unwrap_or("?");
+    let latest = v["latest"].as_str().unwrap_or("");
+    let mut out = if v["available"].as_bool() == Some(true) {
+        let todo = if v["can_install"].as_bool() == Some(true) {
+            "install it: luchctl update now".to_string()
+        } else {
+            v["how"].as_str().unwrap_or("").to_string()
+        };
+        format!("Luch {latest} is out (this is {cur}): {todo}")
+    } else if latest.is_empty() {
+        format!("Luch {cur}")
+    } else {
+        format!("Luch {cur} is the latest")
+    };
+    if v["state"] == "failed" {
+        out += &format!(
+            "\nthe last attempt failed: {}",
+            v["error"].as_str().unwrap_or("")
+        );
+    }
+    if v["check"].as_bool() == Some(false) {
+        out += "\n(the daily check is off: luchctl update on)";
+    }
+    out
+}
+
+/// The line `luchctl` and `luchctl list` add when a newer version is out; None from an older luchd.
+async fn update_line(p: &Luch1Proxy<'_>) -> Option<String> {
+    let v = update_state(&p.update().await.ok()?);
+    (v["available"].as_bool() == Some(true)).then(|| {
+        let todo = if v["can_install"].as_bool() == Some(true) {
+            "luchctl update now".to_string()
+        } else {
+            "luchctl update".to_string()
+        };
+        format!(
+            "Luch {} is out (this is {}): {todo}",
+            v["latest"].as_str().unwrap_or("?"),
+            v["current"].as_str().unwrap_or("?")
+        )
+    })
+}
+
+/// Installs the latest release through luchd and follows it to the end.
+async fn update_now(p: &Luch1Proxy<'_>) -> Result<(), String> {
+    let e = |e: zbus::Error| e.to_string();
+    let v = update_state(&p.check_update().await.map_err(e)?);
+    if v["available"].as_bool() != Some(true) {
+        println!("{}", update_text(&v));
+        return Ok(());
+    }
+    if v["can_install"].as_bool() != Some(true) {
+        return Err(update_text(&v));
+    }
+    let mut changes = p.receive_update_changed().await;
+    p.install_update().await.map_err(e)?;
+    let mut said = String::new();
+    let mut setcap_done = false;
+    loop {
+        let v = update_state(&p.update().await.map_err(e)?);
+        let state = v["state"].as_str().unwrap_or("");
+        let line = match state {
+            "downloading" => format!(
+                "downloading Luch {}… {}%",
+                v["latest"].as_str().unwrap_or(""),
+                v["percent"]
+            ),
+            "installing" => "installing…".into(),
+            "waiting" => "installed; luchd restarts when nothing is shown on a TV".into(),
+            "restarting" => "restarting luchd".into(),
+            "failed" => {
+                return Err(format!(
+                    "update failed: {}",
+                    v["error"].as_str().unwrap_or("")
+                ))
+            }
+            _ => String::new(),
+        };
+        if !line.is_empty() && line != said {
+            println!("{line}");
+            said = line;
+        }
+        let setcap = v["setcap"].as_str().unwrap_or("");
+        if !setcap.is_empty() && !setcap_done {
+            setcap_done = true;
+            println!("the fast mode needs its permission again (sudo asks for your password)");
+            let ok = std::process::Command::new("sudo")
+                .args(["setcap", "cap_sys_admin+ep", setcap])
+                .status()
+                .is_ok_and(|s| s.success());
+            if !ok {
+                println!(
+                    "not given: the other modes work; later: sudo setcap cap_sys_admin+ep {setcap}"
+                );
+            }
+        }
+        if state == "restarting" {
+            println!("done");
+            return Ok(());
+        }
+        if tokio::time::timeout(std::time::Duration::from_secs(30), changes.next())
+            .await
+            .is_ok_and(|c| c.is_none())
+        {
+            return Err("luchd went away".into());
+        }
+    }
+}
+
 const MEDIA_WORDS: [&str; 12] = [
     "play", "pause", "toggle", "seek", "skip", "rate", "speed", "audio", "sub", "state", "watch",
     "off",
@@ -1160,7 +1306,7 @@ async fn tui(p: &Luch1Proxy<'_>) -> zbus::Result<()> {
     p.refresh().await?;
     let mut input = tokio::io::BufReader::new(tokio::io::stdin()).lines();
     let mut rows = p.receivers().await?;
-    let mut note = String::new();
+    let mut note = update_line(p).await.unwrap_or_default();
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
     loop {
         let mut stats = Vec::new();

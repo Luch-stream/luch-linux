@@ -572,6 +572,34 @@ start (`~/.config/luch/restore-banners`). Saved in `~/.config/luch/quiet`.
 (`"watch_device":true`, PROTOCOL.md in luch-android, section 5). Off, a hot receiver shows nothing; it reports its
 battery and heat in `Stats` either way. Applies from the next start. Saved in `~/.config/luch/watch-device`.
 
+### `Update` (`s`, read), `UpdateCheck` (`b`, read/write, default `true`), `CheckUpdate() → s`, `InstallUpdate() → s`
+
+Updates (`luchd/src/update.rs`). Once a day, and on `CheckUpdate`, luchd asks GitHub for the latest release
+(`GET https://api.github.com/repos/Luch-stream/luch-linux/releases/latest` with `User-Agent: luchd` and nothing else
+about this computer; `LUCH_UPDATE_URL` points it elsewhere). When it is newer, one notification says so (with an
+*Update* button where luchd can update itself). `UpdateCheck` off stops the daily check; saved in
+`~/.config/luch/update` with the last check and the version notified.
+
+`Update` (and the answer of both methods) is JSON, and changes are signalled as `PropertiesChanged`:
+
+| Field | Meaning |
+|-------|---------|
+| `current`, `latest` | this luchd's version, the latest release's (empty before the first check) |
+| `available` | the latest is newer |
+| `page` | the release's page |
+| `kind` | how this luchd was installed: `release` (install.sh from a release: luchd updates it), `package` (a distribution's package), `flatpak`, `source` |
+| `can_install` | `InstallUpdate` will do it (`release`, and the release has a tarball for this architecture) |
+| `how` | otherwise: what to do, one sentence in the desktop's language |
+| `check` | `UpdateCheck` |
+| `state` | `idle`, `checking`, `downloading` (with `percent`), `installing`, `waiting` (installed, luchd restarts when nothing is mirrored, cast or measured), `restarting`, `failed` (with `error`) |
+| `setcap` | the path of a `luch-kms` the update replaced: it needs `setcap cap_sys_admin+ep` again (the GNOME menu asks through polkit); empty when it has it |
+| `relogin` | the GNOME extension changed: GNOME Shell loads it at the next login |
+
+`InstallUpdate` returns at once: it downloads the release's `luch-linux-<tag>-<arch>.tar.gz` (HTTPS only), checks it
+against its `.sha256` (or GitHub's digest of it), unpacks it and runs its `install.sh --update` into the directory of
+the running luchd, which renames the new files into place. Then luchd waits until nothing is shown and restarts
+(`systemctl --user restart luchd`, or it executes the new luchd). For the other kinds it fails with `how`.
+
 ### `SenderId` (`s`, read)
 
 This machine's id (UUID kept in `~/.config/luch/id`). It is also announced as `_luchsrc._tcp`, so
@@ -642,3 +670,7 @@ proxy.connectSignal('ReceiversChanged', () => { /* refresh */ });
 | `LUCH_DRM_FORMAT` | the one NV12 DRM format the screen capture asks `vapostproc` for (e.g. `NV12:0x0100000000000009`); by default the NV12 modifiers `vapostproc` offers on this GPU, from its caps |
 | `LUCH_KMS_CARD`, `LUCH_KMS_RENDER` | DRM card and render node for `luch-kms` (default: the card with an active plane, and the render node of the same GPU) |
 | `LUCH_PROBE=1` | per-stage latency probes in the `luchd` log |
+| `~/.config/luch/update` | the update check: `check=on/off`, when it last ran, the latest version, the version notified |
+| `~/.local/share/luch/install` | left by `install.sh`: how Luch was installed (`kind=release` or `source`), where (`bin=`), which version |
+| `LUCH_UPDATE_URL` | where the update check asks (default GitHub's latest release); HTTP only to `127.0.0.1`/`localhost` (tests) |
+| `LUCH_UPDATE_CHECK=0` | no daily check, whatever `UpdateCheck` says |

@@ -1,0 +1,698 @@
+//! Updates (README.md, "Updates"). Once a day luchd asks GitHub which release is the latest: a plain GET with no
+//! cookie, token or id of this computer, only `User-Agent: luchd`, which GitHub requires. When a newer one is out,
+//! the GNOME menu offers it, one notification says so and `luchctl` prints a line.
+//!
+//! What updating does depends on how Luch was installed (`Kind`): a release installed by install.sh is updated here
+//! (the tarball is downloaded, its SHA-256 checked, its install.sh run in update mode, luchd restarted once nothing is
+//! shown); a system package or a Flatpak updates with the system, and a build from source with `git pull`. Off with
+//! `luchctl update off` (the switch is kept in ~/.config/luch/update). `LUCH_UPDATE_URL` points the check elsewhere
+//! (tests, a fake release).
+
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use serde_json::{json, Value};
+
+pub const LATEST: &str = "https://api.github.com/repos/Luch-stream/luch-linux/releases/latest";
+pub const EVERY: Duration = Duration::from_secs(24 * 3600);
+const SETTINGS: &str = "update";
+
+/// The running version.
+pub fn current() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+/// "v0.5.1" or "0.5.1" as numbers; None for anything else (a pre-release tag, a branch name).
+pub fn parse_version(s: &str) -> Option<Vec<u64>> {
+    let s = s.trim().trim_start_matches('v');
+    let v: Option<Vec<u64>> = s.split('.').map(|p| p.parse().ok()).collect();
+    v.filter(|v| !v.is_empty() && v.len() <= 4)
+}
+
+/// Whether `latest` is a newer version than `current`.
+pub fn newer(latest: &str, current: &str) -> bool {
+    match (parse_version(latest), parse_version(current)) {
+        (Some(mut a), Some(mut b)) => {
+            let n = a.len().max(b.len());
+            a.resize(n, 0);
+            b.resize(n, 0);
+            a > b
+        }
+        _ => false,
+    }
+}
+
+/// How the running luchd was installed, so what "Update" can do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// A release tarball's install.sh put it into `bin`: updated by luchd itself.
+    Release {
+        bin: PathBuf,
+    },
+    /// A distribution's package (ALT's rpm): the system's updater brings the new version.
+    Package {
+        atomic: bool,
+        alt: bool,
+    },
+    Flatpak,
+    /// Built by install.sh from a source checkout, or `cargo install`.
+    Source,
+}
+
+impl Kind {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Kind::Release { .. } => "release",
+            Kind::Package { .. } => "package",
+            Kind::Flatpak => "flatpak",
+            Kind::Source => "source",
+        }
+    }
+
+    /// What a person does to update, in one plain sentence; empty for a release, where the button does it.
+    pub fn how(&self, ru: bool) -> &'static str {
+        match (self, ru) {
+            (Kind::Release { .. }, _) => "",
+            (Kind::Package { atomic: true, .. }, false) => {
+                "Luch comes with the system: it is updated with the next system update."
+            }
+            (Kind::Package { atomic: true, .. }, true) => {
+                "Луч входит в систему: он обновится со следующим обновлением системы."
+            }
+            (Kind::Package { alt: true, .. }, false) => {
+                "Update it with the system: in Software (Updates), or in a terminal: sudo apt-get update && sudo apt-get dist-upgrade"
+            }
+            (Kind::Package { alt: true, .. }, true) => {
+                "Обновите его вместе с системой: в «Центре приложений» (Обновления) или в терминале: sudo apt-get update && sudo apt-get dist-upgrade"
+            }
+            (Kind::Package { .. }, false) => {
+                "Update it the way you update the system: the Software app or the package manager."
+            }
+            (Kind::Package { .. }, true) => {
+                "Обновите его так же, как систему: в «Центре приложений» или менеджером пакетов."
+            }
+            (Kind::Flatpak, false) => "Update it in Discover or Software, or in a terminal: flatpak update",
+            (Kind::Flatpak, true) => {
+                "Обновите его в Discover или «Центре приложений», или в терминале: flatpak update"
+            }
+            (Kind::Source, false) => "Built from source: in its folder run git pull && ./install.sh",
+            (Kind::Source, true) => {
+                "Собран из исходников: в его папке выполните git pull && ./install.sh"
+            }
+        }
+    }
+}
+
+/// The marker install.sh leaves for a release it installed: `kind=release`, `bin=<dir>`, `version=<x.y.z>`.
+pub fn marker() -> Option<PathBuf> {
+    let data = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".local/share")))?;
+    Some(data.join("luch/install"))
+}
+
+/// Finds out how `exe` was installed: `marker` is install.sh's file, `root` the filesystem root (tests use another).
+pub fn kind_of(exe: &Path, marker: Option<&str>, root: &Path) -> Kind {
+    if root.join(".flatpak-info").exists() || std::env::var_os("FLATPAK_ID").is_some() {
+        return Kind::Flatpak;
+    }
+    let field = |k: &str| {
+        marker?
+            .lines()
+            .find_map(|l| l.strip_prefix(k)?.strip_prefix('='))
+            .map(str::trim)
+    };
+    let dir = exe.parent().unwrap_or(Path::new("/"));
+    if field("kind") == Some("release") && field("bin").map(Path::new) == Some(dir) {
+        return Kind::Release {
+            bin: dir.to_path_buf(),
+        };
+    }
+    if exe.starts_with("/usr") || exe.starts_with("/app") {
+        let os = std::fs::read_to_string(root.join("etc/os-release")).unwrap_or_default();
+        // ALT, and systems built on it (ALT Atomic says ID=alt-atomic-…, ID_LIKE=altlinux).
+        let alt = os.lines().any(|l| {
+            let v = l.split_once('=').map(|(k, v)| (k, v.trim_matches('"')));
+            matches!(v, Some(("ID" | "ID_LIKE", v)) if v.split(' ').any(|w| w == "altlinux"))
+        });
+        let atomic =
+            root.join("run/ostree-booted").exists() || root.join("run/bootc-booted").exists();
+        return Kind::Package { atomic, alt };
+    }
+    Kind::Source
+}
+
+pub fn kind() -> Kind {
+    let exe = std::env::current_exe().unwrap_or_default();
+    let m = marker().and_then(|p| std::fs::read_to_string(p).ok());
+    kind_of(&exe, m.as_deref(), Path::new("/"))
+}
+
+/// Russian for a Russian desktop, English otherwise (as the GNOME extension).
+pub fn ru() -> bool {
+    ["LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE"]
+        .iter()
+        .filter_map(|k| std::env::var(k).ok())
+        .find(|v| !v.is_empty())
+        .is_some_and(|v| v.starts_with("ru"))
+}
+
+/// What the latest release offers for this computer.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Release {
+    pub version: String,
+    /// The release's page, for "what is new".
+    pub page: String,
+    /// The tarball for this architecture, and where its SHA-256 comes from.
+    pub tarball: Option<String>,
+    pub sha_url: Option<String>,
+    /// GitHub's own digest of the tarball ("sha256:…"), used when the release has no .sha256 file.
+    pub digest: Option<String>,
+}
+
+/// Reads GitHub's "latest release" answer. Only `luch-linux-<tag>-<arch>.tar.gz` (and `….sha256`) count.
+pub fn parse_release(v: &Value, arch: &str) -> Option<Release> {
+    let tag = v["tag_name"].as_str()?;
+    if v["draft"].as_bool() == Some(true) || v["prerelease"].as_bool() == Some(true) {
+        return None;
+    }
+    parse_version(tag)?;
+    let name = format!("luch-linux-{tag}-{arch}.tar.gz");
+    let assets = v["assets"].as_array().cloned().unwrap_or_default();
+    let find = |n: &str| assets.iter().find(|a| a["name"].as_str() == Some(n));
+    let tar = find(&name);
+    Some(Release {
+        version: tag.trim_start_matches('v').to_string(),
+        page: v["html_url"].as_str().unwrap_or_default().to_string(),
+        tarball: tar.and_then(|a| a["browser_download_url"].as_str().map(String::from)),
+        sha_url: find(&format!("{name}.sha256"))
+            .and_then(|a| a["browser_download_url"].as_str().map(String::from)),
+        digest: tar
+            .and_then(|a| a["digest"].as_str())
+            .and_then(|d| d.strip_prefix("sha256:"))
+            .map(str::to_lowercase),
+    })
+}
+
+/// Downloads go over HTTPS; plain HTTP only to this computer (the tests' fake release).
+pub fn allowed(url: &str) -> bool {
+    url.starts_with("https://")
+        || url.starts_with("http://127.0.0.1:")
+        || url.starts_with("http://localhost:")
+}
+
+pub fn url() -> String {
+    std::env::var("LUCH_UPDATE_URL")
+        .ok()
+        .filter(|u| !u.is_empty())
+        .unwrap_or_else(|| LATEST.into())
+}
+
+/// Asks for the latest release.
+pub async fn fetch(http: &reqwest::Client, url: &str) -> Result<Release, String> {
+    if !allowed(url) {
+        return Err(format!("not an https address: {url}"));
+    }
+    let r = http
+        .get(url)
+        .header("User-Agent", "luchd")
+        .header("Accept", "application/vnd.github+json")
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !r.status().is_success() {
+        return Err(format!("{url}: HTTP {}", r.status().as_u16()));
+    }
+    let body = r.bytes().await.map_err(|e| e.to_string())?;
+    let v: Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+    parse_release(&v, std::env::consts::ARCH).ok_or_else(|| "no release in the answer".into())
+}
+
+/// The first word of a `sha256sum` line, if it is a SHA-256.
+pub fn sha_of_line(text: &str) -> Option<String> {
+    let w = text.split_whitespace().next()?.to_lowercase();
+    (w.len() == 64 && w.bytes().all(|b| b.is_ascii_hexdigit())).then_some(w)
+}
+
+/// Downloads the tarball into `dir`, checking it against the release's SHA-256 on the way; returns its path.
+pub async fn download(
+    http: &reqwest::Client,
+    rel: &Release,
+    dir: &Path,
+    mut progress: impl FnMut(u64, u64),
+) -> Result<PathBuf, String> {
+    use futures_util::StreamExt;
+    let url = rel
+        .tarball
+        .as_deref()
+        .ok_or("this release has no file for this computer")?;
+    if !allowed(url) {
+        return Err(format!("not an https address: {url}"));
+    }
+    let want = match (&rel.sha_url, &rel.digest) {
+        (Some(s), _) if allowed(s) => {
+            let text = get(http, s)
+                .await?
+                .text()
+                .await
+                .map_err(|e| e.to_string())?;
+            sha_of_line(&text).ok_or("the release's checksum file is not a SHA-256")?
+        }
+        (_, Some(d)) => d.clone(),
+        _ => return Err("the release has no checksum: not installed".into()),
+    };
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let name = url.rsplit('/').next().unwrap_or("luch.tar.gz");
+    let path = dir.join(name);
+    let mut f = std::fs::File::create(&path).map_err(|e| e.to_string())?;
+    let r = get(http, url).await?;
+    let total = r.content_length().unwrap_or(0);
+    let mut sha = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut got = 0u64;
+    let mut body = r.bytes_stream();
+    while let Some(chunk) = body.next().await {
+        let chunk = chunk.map_err(|e| e.to_string())?;
+        sha.update(&chunk);
+        f.write_all(&chunk).map_err(|e| e.to_string())?;
+        got += chunk.len() as u64;
+        progress(got, total);
+    }
+    f.flush().map_err(|e| e.to_string())?;
+    let have = crate::pair::hex(sha.finish().as_ref());
+    if have != want {
+        let _ = std::fs::remove_file(&path);
+        return Err(format!(
+            "the download does not match its checksum (got {have}, want {want})"
+        ));
+    }
+    Ok(path)
+}
+
+async fn get(http: &reqwest::Client, url: &str) -> Result<reqwest::Response, String> {
+    let r = http
+        .get(url)
+        .header("User-Agent", "luchd")
+        .timeout(Duration::from_secs(600))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if r.status().is_success() {
+        Ok(r)
+    } else {
+        Err(format!("{url}: HTTP {}", r.status().as_u16()))
+    }
+}
+
+/// What install.sh said about it, in update mode.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Installed {
+    /// luch-kms changed and lost its capability: `setcap cap_sys_admin+ep <path>` needs a password.
+    pub setcap: Option<String>,
+    /// The GNOME extension changed: GNOME Shell loads it at the next login.
+    pub relogin: bool,
+}
+
+/// Unpacks the tarball next to it and runs its install.sh in update mode into `bin`.
+pub async fn install(tarball: &Path, bin: &Path) -> Result<Installed, String> {
+    let dir = tarball.with_extension("d");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let out = tokio::process::Command::new("tar")
+        .arg("-xzf")
+        .arg(tarball)
+        .arg("-C")
+        .arg(&dir)
+        .output()
+        .await
+        .map_err(|e| format!("tar: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "tar: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let script = std::fs::read_dir(&dir)
+        .map_err(|e| e.to_string())?
+        .filter_map(Result::ok)
+        .map(|e| e.path().join("install.sh"))
+        .find(|p| p.is_file())
+        .ok_or("the release has no install.sh")?;
+    let out = tokio::process::Command::new("sh")
+        .arg(&script)
+        .arg("--update")
+        .env("LUCH_BIN", bin)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await
+        .map_err(|e| format!("install.sh: {e}"))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    eprint!("{text}");
+    eprint!("{}", String::from_utf8_lossy(&out.stderr));
+    if !out.status.success() {
+        let last = String::from_utf8_lossy(&out.stderr)
+            .lines()
+            .last()
+            .unwrap_or("failed")
+            .to_string();
+        return Err(format!("install.sh: {last}"));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_file(tarball);
+    Ok(parse_installed(&text))
+}
+
+pub fn parse_installed(text: &str) -> Installed {
+    Installed {
+        setcap: text
+            .lines()
+            .find_map(|l| l.strip_prefix("LUCH_SETCAP="))
+            .map(|s| s.trim().to_string()),
+        relogin: text.lines().any(|l| l.trim() == "LUCH_RELOGIN=1"),
+    }
+}
+
+/// Whether `path` carries a file capability (what `setcap` sets; reinstalling the file drops it).
+pub fn has_cap(path: &str) -> bool {
+    let Ok(c) = std::ffi::CString::new(path) else {
+        return false;
+    };
+    let name = c"security.capability";
+    // SAFETY: both are NUL-terminated strings; a null buffer of size 0 only asks for the size.
+    unsafe { libc::getxattr(c.as_ptr(), name.as_ptr(), std::ptr::null_mut(), 0) > 0 }
+}
+
+/// Where downloads wait: ~/.cache/luch/update.
+pub fn cache_dir() -> PathBuf {
+    std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".cache")))
+        .unwrap_or_else(std::env::temp_dir)
+        .join("luch/update")
+}
+
+pub fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// The kept settings: `check` (on|off), `checked` (when, unix seconds), `latest`, `page`, `notified` (the version
+/// the notification was shown for), `updating` (the version an update installed, for the next start's notice).
+pub fn setting(key: &str) -> Option<String> {
+    crate::saved_choices(SETTINGS).remove(key)
+}
+
+pub fn set(key: &str, value: &str) {
+    crate::save_choice(SETTINGS, key, value)
+}
+
+/// Whether the daily check is on (it is unless switched off).
+pub fn check_on() -> bool {
+    std::env::var("LUCH_UPDATE_CHECK").map_or(true, |v| v != "0" && v != "off")
+        && setting("check").as_deref() != Some("off")
+}
+
+/// How long to wait before the next check, from the last one.
+pub fn next_in(checked: Option<u64>, now: u64) -> Duration {
+    match checked {
+        Some(t) if t <= now => EVERY.saturating_sub(Duration::from_secs(now - t)),
+        _ => Duration::ZERO,
+    }
+}
+
+/// The state the D-Bus property `Update` shows.
+#[derive(Clone, Debug, Default)]
+pub struct Status {
+    pub latest: Option<Release>,
+    /// "idle", "checking", "downloading", "installing", "waiting" (for the TV to stop), "restarting", "failed".
+    pub state: String,
+    pub error: String,
+    /// Downloaded percent while downloading.
+    pub percent: u8,
+    pub setcap: Option<String>,
+    pub relogin: bool,
+}
+
+impl Status {
+    pub fn json(&self, kind: &Kind, ru: bool) -> Value {
+        let latest = self.latest.as_ref();
+        let available = latest.is_some_and(|r| newer(&r.version, current()));
+        json!({
+            "current": current(),
+            "latest": latest.map(|r| r.version.as_str()).unwrap_or(""),
+            "available": available,
+            "page": latest.map(|r| r.page.as_str()).unwrap_or(""),
+            "kind": kind.name(),
+            "can_install": available && matches!(kind, Kind::Release { .. })
+                && latest.is_some_and(|r| r.tarball.is_some()),
+            "how": kind.how(ru),
+            "check": check_on(),
+            "state": if self.state.is_empty() { "idle" } else { self.state.as_str() },
+            "error": self.error,
+            "percent": self.percent,
+            "setcap": self.setcap.as_deref().unwrap_or(""),
+            "relogin": self.relogin,
+        })
+    }
+}
+
+/// The latest release remembered from the last check, so a restart without network still knows it.
+pub fn remembered() -> Option<Release> {
+    let version = setting("latest")?;
+    parse_version(&version)?;
+    Some(Release {
+        version,
+        page: setting("page").unwrap_or_default(),
+        ..Default::default()
+    })
+}
+
+/// The notification's words: (summary, body, button) for `version`.
+pub fn notice(version: &str, kind: &Kind, ru: bool) -> (String, String, Option<&'static str>) {
+    let summary = if ru {
+        format!("Вышел Луч {version}")
+    } else {
+        format!("Luch {version} is out")
+    };
+    match kind {
+        Kind::Release { .. } => (
+            summary,
+            if ru {
+                "Обновление займёт минуту; показ на ТВ оно не прервёт.".into()
+            } else {
+                "Updating takes a minute and does not interrupt a show on the TV.".into()
+            },
+            Some(if ru { "Обновить" } else { "Update" }),
+        ),
+        _ => (summary, kind.how(ru).into(), None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versions_compare_as_numbers() {
+        assert!(newer("v0.5.1", "0.5.0"));
+        assert!(newer("0.10.0", "0.9.9"));
+        assert!(newer("1.0", "0.99.99"));
+        assert!(!newer("v0.5.0", "0.5.0"));
+        assert!(!newer("0.5.0", "0.5.1"));
+        assert!(!newer("v0.6.0-rc1", "0.5.0"));
+        assert!(!newer("latest", "0.5.0"));
+        assert_eq!(parse_version("v0.5.0"), Some(vec![0, 5, 0]));
+    }
+
+    fn github(tag: &str) -> Value {
+        json!({
+            "tag_name": tag, "html_url": format!("https://github.com/Luch-stream/luch-linux/releases/tag/{tag}"),
+            "draft": false, "prerelease": false,
+            "assets": [
+                {"name": format!("luch-linux-{tag}-x86_64.tar.gz"),
+                 "browser_download_url": format!("https://github.com/d/{tag}/luch-linux-{tag}-x86_64.tar.gz"),
+                 "digest": "sha256:D5CBDC8F030FE86CA9E7EA881EA579BFB134B5514D901EBBF05F2AC84EF82534"},
+                {"name": format!("luch-linux-{tag}-x86_64.tar.gz.sha256"),
+                 "browser_download_url": format!("https://github.com/d/{tag}/luch-linux-{tag}-x86_64.tar.gz.sha256")},
+                {"name": "luch@toxblh.github.io.shell-extension.zip", "browser_download_url": "https://x/z.zip"}
+            ]
+        })
+    }
+
+    #[test]
+    fn the_release_gives_this_architectures_tarball_and_checksum() {
+        let r = parse_release(&github("v0.5.1"), "x86_64").unwrap();
+        assert_eq!(r.version, "0.5.1");
+        assert!(r.page.ends_with("/tag/v0.5.1"));
+        assert!(r
+            .tarball
+            .as_deref()
+            .unwrap()
+            .ends_with("luch-linux-v0.5.1-x86_64.tar.gz"));
+        assert!(r.sha_url.as_deref().unwrap().ends_with(".tar.gz.sha256"));
+        assert_eq!(
+            r.digest.as_deref(),
+            Some("d5cbdc8f030fe86ca9e7ea881ea579bfb134b5514d901ebbf05f2ac84ef82534")
+        );
+        // Another architecture: the version is known, there is nothing to install.
+        let a = parse_release(&github("v0.5.1"), "aarch64").unwrap();
+        assert_eq!((a.tarball, a.sha_url, a.digest), (None, None, None));
+        let mut pre = github("v0.6.0");
+        pre["prerelease"] = json!(true);
+        assert_eq!(parse_release(&pre, "x86_64"), None);
+        assert_eq!(
+            parse_release(&json!({"message": "rate limited"}), "x86_64"),
+            None
+        );
+    }
+
+    #[test]
+    fn only_https_or_this_computer() {
+        assert!(allowed("https://api.github.com/x"));
+        assert!(allowed("http://127.0.0.1:8080/x"));
+        assert!(!allowed("http://example.com/x"));
+        assert!(!allowed("file:///etc/passwd"));
+    }
+
+    #[test]
+    fn a_checksum_line_gives_its_hash() {
+        let h = "d5cbdc8f030fe86ca9e7ea881ea579bfb134b5514d901ebbf05f2ac84ef82534";
+        assert_eq!(
+            sha_of_line(&format!("{h}  luch.tar.gz\n")).as_deref(),
+            Some(h)
+        );
+        assert_eq!(sha_of_line("Not Found"), None);
+    }
+
+    #[test]
+    fn the_kind_follows_the_install() {
+        let root = std::env::temp_dir().join(format!("luch-kind-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("etc")).unwrap();
+        let exe = Path::new("/home/a/.local/bin/luchd");
+        let m = "kind=release\nbin=/home/a/.local/bin\nversion=0.5.0\n";
+        assert_eq!(
+            kind_of(exe, Some(m), &root),
+            Kind::Release {
+                bin: "/home/a/.local/bin".into()
+            }
+        );
+        // The marker is for another directory (an older install elsewhere): not this one's to update.
+        assert_eq!(
+            kind_of(Path::new("/home/a/.cargo/bin/luchd"), Some(m), &root),
+            Kind::Source
+        );
+        assert_eq!(kind_of(exe, None, &root), Kind::Source);
+        std::fs::write(
+            root.join("etc/os-release"),
+            "NAME=\"ALT Atomic\"\nID=\"alt-atomic-onyx-stable\"\nID_LIKE=\"altlinux\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            kind_of(Path::new("/usr/bin/luchd"), None, &root),
+            Kind::Package {
+                atomic: false,
+                alt: true
+            }
+        );
+        std::fs::create_dir_all(root.join("run")).unwrap();
+        std::fs::write(root.join("run/ostree-booted"), "").unwrap();
+        assert_eq!(
+            kind_of(Path::new("/usr/bin/luchd"), None, &root),
+            Kind::Package {
+                atomic: true,
+                alt: true
+            }
+        );
+        assert!(Kind::Package {
+            atomic: true,
+            alt: true
+        }
+        .how(false)
+        .contains("system update"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn install_sh_tells_what_is_left() {
+        let i =
+            parse_installed("installed\nLUCH_SETCAP=/home/a/.local/bin/luch-kms\nLUCH_RELOGIN=1\n");
+        assert_eq!(i.setcap.as_deref(), Some("/home/a/.local/bin/luch-kms"));
+        assert!(i.relogin);
+        assert_eq!(parse_installed("ok\n"), Installed::default());
+    }
+
+    #[test]
+    fn the_check_waits_a_day_from_the_last() {
+        assert_eq!(next_in(None, 1000), Duration::ZERO);
+        assert_eq!(
+            next_in(Some(1000), 1000 + 3600),
+            EVERY - Duration::from_secs(3600)
+        );
+        assert_eq!(next_in(Some(0), 2 * 24 * 3600), Duration::ZERO);
+        // A clock set back: check now rather than in years.
+        assert_eq!(next_in(Some(5000), 1000), Duration::ZERO);
+    }
+
+    /// The whole way against a fake release on this computer: the answer, the tarball and its checksum.
+    #[tokio::test]
+    async fn a_fake_release_is_found_downloaded_and_checked() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
+        let tar = b"not really a tarball".to_vec();
+        let sha = crate::pair::hex(ring::digest::digest(&ring::digest::SHA256, &tar).as_ref());
+        let latest = json!({"tag_name": "v9.0.0", "html_url": format!("{base}/page"), "assets": [
+            {"name": format!("luch-linux-v9.0.0-{}.tar.gz", std::env::consts::ARCH),
+             "browser_download_url": format!("{base}/t.tar.gz")},
+            {"name": format!("luch-linux-v9.0.0-{}.tar.gz.sha256", std::env::consts::ARCH),
+             "browser_download_url": format!("{base}/t.sha256")}]});
+        let bad = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let bad2 = bad.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = l.accept().await.unwrap();
+                let mut buf = vec![0; 4096];
+                let n = s.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                assert!(req.contains("User-Agent: luchd") || req.contains("user-agent: luchd"));
+                let path = req.split_whitespace().nth(1).unwrap_or("").to_string();
+                let body: Vec<u8> = match path.as_str() {
+                    "/latest" => latest.to_string().into_bytes(),
+                    "/t.tar.gz" if bad2.load(std::sync::atomic::Ordering::SeqCst) => {
+                        b"tampered".to_vec()
+                    }
+                    "/t.tar.gz" => tar.clone(),
+                    "/t.sha256" => format!("{sha}  t.tar.gz\n").into_bytes(),
+                    _ => Vec::new(),
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(head.as_bytes()).await;
+                let _ = s.write_all(&body).await;
+            }
+        });
+        let http = reqwest::Client::new();
+        let rel = fetch(&http, &format!("{base}/latest")).await.unwrap();
+        assert_eq!(rel.version, "9.0.0");
+        assert!(newer(&rel.version, current()));
+        let dir = std::env::temp_dir().join(format!("luch-dl-{}", uuid::Uuid::new_v4()));
+        let mut seen = 0;
+        let path = download(&http, &rel, &dir, |got, _| seen = got)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"not really a tarball");
+        assert_eq!(seen, 20);
+        bad.store(true, std::sync::atomic::Ordering::SeqCst);
+        let err = download(&http, &rel, &dir, |_, _| {}).await.unwrap_err();
+        assert!(err.contains("does not match"), "{err}");
+        assert!(!path.exists(), "a file that does not match is not kept");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

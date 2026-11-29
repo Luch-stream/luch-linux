@@ -23,6 +23,7 @@ mod report_send;
 mod reports;
 mod sync;
 mod tv;
+mod update;
 mod volume;
 mod wake;
 mod web_auth;
@@ -256,7 +257,11 @@ struct Luch {
     finder: find::Finder,
     tvs: Arc<tv::Tvs>,
     http: reqwest::Client,
+    /// The latest release and what an update is doing (update.rs).
+    upd: Updates,
 }
+
+type Updates = Arc<std::sync::Mutex<update::Status>>;
 
 #[interface(name = "dev.luch.Luch1")]
 impl Luch {
@@ -1146,6 +1151,42 @@ impl Luch {
         mirror::set_watch_device(on);
     }
 
+    /// The latest release and what updating does here (JSON, update.rs): `current`, `latest`, `available`, `page`,
+    /// `kind` (release | package | flatpak | source), `can_install`, `how` (what a person does when it cannot),
+    /// `check`, `state` (idle | checking | downloading | installing | waiting | restarting | failed), `error`,
+    /// `percent`, `setcap` (luch-kms needs `setcap cap_sys_admin+ep` with a password), `relogin`.
+    #[zbus(property)]
+    async fn update(&self) -> String {
+        update_json(&self.upd)
+    }
+
+    /// The daily check for a new release; on unless switched off. Saved across restarts.
+    #[zbus(property)]
+    async fn update_check(&self) -> bool {
+        update::check_on()
+    }
+
+    #[zbus(property)]
+    async fn set_update_check(&self, on: bool) {
+        update::set("check", if on { "on" } else { "off" });
+    }
+
+    /// Asks for the latest release now; returns `Update`.
+    async fn check_update(&self, #[zbus(connection)] conn: &Connection) -> fdo::Result<String> {
+        check_once(conn, &self.upd, false)
+            .await
+            .map_err(fdo::Error::Failed)?;
+        Ok(update_json(&self.upd))
+    }
+
+    /// Installs the latest release (installs by install.sh only, `can_install`); returns at once, `Update` follows
+    /// it. luchd restarts itself when it is done and nothing is shown. Refused, with what to do, for a package, a
+    /// Flatpak or a build from source.
+    async fn install_update(&self, #[zbus(connection)] conn: &Connection) -> fdo::Result<String> {
+        start_update(conn, &self.upd, &self.st, &self.tvs).map_err(fdo::Error::Failed)?;
+        Ok(update_json(&self.upd))
+    }
+
     #[zbus(property)]
     async fn sender_id(&self) -> String {
         self.sender_id.clone()
@@ -1744,6 +1785,331 @@ async fn changed(conn: &Connection) {
     if let Ok(e) = SignalEmitter::new(conn, p::DBUS_PATH) {
         let _ = Luch::receivers_changed(&e).await;
     }
+}
+
+// ---------- updates (update.rs) ----------
+
+fn update_json(upd: &Updates) -> String {
+    let mut s = upd.lock().unwrap();
+    // luch-kms waits for its capability after an update replaced it, also after the restart that finished it; given
+    // (from the menu, luchctl or by hand), it is no longer asked for.
+    let path = s
+        .setcap
+        .clone()
+        .or_else(|| update::setting("setcap"))
+        .filter(|p| !p.is_empty());
+    if let Some(p) = path {
+        if update::has_cap(&p) {
+            s.setcap = None;
+            update::set("setcap", "");
+        } else {
+            s.setcap = Some(p);
+        }
+    }
+    s.json(&update::kind(), update::ru()).to_string()
+}
+
+async fn update_changed(conn: &Connection) {
+    if let Ok(iface) = conn
+        .object_server()
+        .interface::<_, Luch>(p::DBUS_PATH)
+        .await
+    {
+        let _ = iface
+            .get()
+            .await
+            .update_changed(iface.signal_emitter())
+            .await;
+    }
+}
+
+fn set_update_state(upd: &Updates, state: &str) {
+    let mut s = upd.lock().unwrap();
+    s.state = state.into();
+    if state != "failed" {
+        s.error.clear();
+    }
+}
+
+/// Asks GitHub (or `LUCH_UPDATE_URL`) for the latest release once. `quiet`: a failure is only logged (the daily
+/// check without network), not shown.
+async fn check_once(conn: &Connection, upd: &Updates, quiet: bool) -> Result<(), String> {
+    let busy = |s: &str| matches!(s, "downloading" | "installing" | "waiting" | "restarting");
+    if busy(&upd.lock().unwrap().state) {
+        return Ok(());
+    }
+    set_update_state(upd, "checking");
+    update_changed(conn).await;
+    let r = update::fetch(&reqwest::Client::new(), &update::url()).await;
+    update::set("checked", &update::now().to_string());
+    let out = match r {
+        Ok(rel) => {
+            update::set("latest", &rel.version);
+            update::set("page", &rel.page);
+            let mut s = upd.lock().unwrap();
+            s.latest = Some(rel);
+            s.state = "idle".into();
+            s.error.clear();
+            Ok(())
+        }
+        Err(e) => {
+            eprintln!("[luchd] update check: {e}");
+            let mut s = upd.lock().unwrap();
+            s.state = if quiet { "idle" } else { "failed" }.into();
+            s.error = if quiet { String::new() } else { e.clone() };
+            Err(e)
+        }
+    };
+    update_changed(conn).await;
+    out
+}
+
+/// The daily check, and the one notification per new version. A start right after an update says it is done.
+async fn check_updates(conn: Connection, upd: Updates, st: Shared, tvs: Arc<tv::Tvs>) {
+    let ru = update::ru();
+    if let Some(v) = update::setting("updating").filter(|v| v == update::current()) {
+        update::set("updating", "");
+        let relogin = update::setting("relogin").as_deref() == Some("1");
+        update::set("relogin", "");
+        let body = match (relogin, ru) {
+            (true, false) => "The menu in the top bar updates at your next login.",
+            (true, true) => "Меню в верхней панели обновится при следующем входе в систему.",
+            (false, _) => "",
+        };
+        let title = if ru {
+            format!("Луч обновлён до {v}")
+        } else {
+            format!("Luch is updated to {v}")
+        };
+        let _ = notify_button(&conn, &title, body, None).await;
+    }
+    // Not at once: the login has more urgent things to do.
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    loop {
+        if !update::check_on() {
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+            continue;
+        }
+        let last = update::setting("checked").and_then(|t| t.parse().ok());
+        let wait = update::next_in(last, update::now());
+        if !wait.is_zero() {
+            // At most an hour at a time: a suspended laptop's clock jumps, and the switch may change.
+            tokio::time::sleep(wait.min(Duration::from_secs(3600))).await;
+            continue;
+        }
+        if check_once(&conn, &upd, true).await.is_ok() {
+            let latest = upd.lock().unwrap().latest.clone();
+            if let Some(rel) = latest.filter(|r| update::newer(&r.version, update::current())) {
+                if update::setting("notified").as_deref() != Some(rel.version.as_str()) {
+                    update::set("notified", &rel.version);
+                    let kind = update::kind();
+                    let (title, body, button) = update::notice(&rel.version, &kind, ru);
+                    let (conn, upd, st, tvs) = (conn.clone(), upd.clone(), st.clone(), tvs.clone());
+                    tokio::spawn(async move {
+                        if notify_button(&conn, &title, &body, button).await {
+                            if let Err(e) = start_update(&conn, &upd, &st, &tvs) {
+                                eprintln!("[luchd] update: {e}");
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// A notification with one button; true when it (or the notification) is clicked. Best effort.
+async fn notify_button(conn: &Connection, summary: &str, body: &str, button: Option<&str>) -> bool {
+    let Ok(proxy) = zbus::Proxy::new(
+        conn,
+        "org.freedesktop.Notifications",
+        "/org/freedesktop/Notifications",
+        "org.freedesktop.Notifications",
+    )
+    .await
+    else {
+        return false;
+    };
+    let mut clicks = match button {
+        Some(_) => proxy.receive_signal("ActionInvoked").await.ok(),
+        None => None,
+    };
+    let actions: Vec<&str> = match button {
+        Some(b) => vec!["default", b, "update", b],
+        None => vec![],
+    };
+    let hints: HashMap<&str, zbus::zvariant::Value> = HashMap::new();
+    let id: u32 = match proxy
+        .call(
+            "Notify",
+            &(
+                "Luch",
+                0u32,
+                "software-update-available",
+                summary,
+                body,
+                actions,
+                hints,
+                -1i32,
+            ),
+        )
+        .await
+    {
+        Ok(id) => id,
+        Err(e) => {
+            eprintln!("[luchd] notification: {e}");
+            return false;
+        }
+    };
+    let Some(clicks) = clicks.as_mut() else {
+        return false;
+    };
+    let wait = timeout(Duration::from_secs(24 * 3600), async {
+        while let Some(m) = clicks.next().await {
+            if let Ok((nid, _)) = m.body().deserialize::<(u32, String)>() {
+                if nid == id {
+                    return true;
+                }
+            }
+        }
+        false
+    });
+    wait.await.unwrap_or(false)
+}
+
+/// Starts installing the latest release (update.rs); Err says why not, or what to do instead.
+fn start_update(
+    conn: &Connection,
+    upd: &Updates,
+    st: &Shared,
+    tvs: &Arc<tv::Tvs>,
+) -> Result<(), String> {
+    let kind = update::kind();
+    let update::Kind::Release { bin } = kind else {
+        return Err(kind.how(update::ru()).into());
+    };
+    let rel = {
+        let mut s = upd.lock().unwrap();
+        if matches!(
+            s.state.as_str(),
+            "downloading" | "installing" | "waiting" | "restarting"
+        ) {
+            return Ok(());
+        }
+        let rel = s
+            .latest
+            .clone()
+            .filter(|r| update::newer(&r.version, update::current()))
+            .ok_or_else(|| format!("Luch {} is the latest", update::current()))?;
+        s.state = "downloading".into();
+        s.error.clear();
+        s.percent = 0;
+        rel
+    };
+    let (conn, upd, st, tvs) = (conn.clone(), upd.clone(), st.clone(), tvs.clone());
+    tokio::spawn(async move { run_update(conn, upd, st, tvs, bin, rel).await });
+    Ok(())
+}
+
+async fn run_update(
+    conn: Connection,
+    upd: Updates,
+    st: Shared,
+    tvs: Arc<tv::Tvs>,
+    bin: std::path::PathBuf,
+    mut rel: update::Release,
+) {
+    update_changed(&conn).await;
+    let http = reqwest::Client::new();
+    let done: Result<update::Installed, String> = async {
+        if rel.tarball.is_none() {
+            // Known from before a restart: the links come with a fresh answer.
+            rel = update::fetch(&http, &update::url()).await?;
+        }
+        let mut shown = 0u8;
+        let tar = update::download(&http, &rel, &update::cache_dir(), |got, total| {
+            let pc = (got * 100).checked_div(total).unwrap_or(0).min(100) as u8;
+            if pc >= shown.saturating_add(5) {
+                shown = pc;
+                upd.lock().unwrap().percent = pc;
+                let conn = conn.clone();
+                tokio::spawn(async move { update_changed(&conn).await });
+            }
+        })
+        .await?;
+        set_update_state(&upd, "installing");
+        update_changed(&conn).await;
+        update::install(&tar, &bin).await
+    }
+    .await;
+    let installed = match done {
+        Ok(i) => i,
+        Err(e) => {
+            eprintln!("[luchd] update to {}: {e}", rel.version);
+            {
+                let mut s = upd.lock().unwrap();
+                s.state = "failed".into();
+                s.error = e;
+            }
+            update_changed(&conn).await;
+            return;
+        }
+    };
+    eprintln!(
+        "[luchd] Luch {} installed into {}",
+        rel.version,
+        bin.display()
+    );
+    update::set("updating", &rel.version);
+    update::set("relogin", if installed.relogin { "1" } else { "" });
+    update::set("setcap", installed.setcap.as_deref().unwrap_or(""));
+    {
+        let mut s = upd.lock().unwrap();
+        s.setcap = installed.setcap;
+        s.relogin = installed.relogin;
+        s.state = "waiting".into();
+    }
+    update_changed(&conn).await;
+    // Never in the middle of a show: the new luchd takes over once nothing is mirrored, cast or measured.
+    while busy(&st, &tvs).await {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+    set_update_state(&upd, "restarting");
+    update_changed(&conn).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    restart(&bin);
+}
+
+/// Whether anything is shown for someone right now.
+async fn busy(st: &Shared, tvs: &tv::Tvs) -> bool {
+    {
+        let s = st.lock().await;
+        let plays = s.playing.values().any(|v| {
+            !matches!(
+                v["state"].as_str(),
+                Some("stopped" | "ended" | "error" | "idle")
+            )
+        });
+        if !s.mirrors.is_empty() || plays || s.lab.is_some() {
+            return true;
+        }
+    }
+    tvs.busy().await
+}
+
+/// The new luchd in place of this one: systemd restarts the unit, else this process becomes it.
+fn restart(bin: &std::path::Path) {
+    if std::env::var_os("INVOCATION_ID").is_some() {
+        let r = std::process::Command::new("systemctl")
+            .args(["--user", "restart", "--no-block", "luchd.service"])
+            .status();
+        if matches!(r, Ok(s) if s.success()) {
+            return;
+        }
+    }
+    use std::os::unix::process::CommandExt;
+    let e = std::process::Command::new(bin.join("luchd")).exec();
+    eprintln!("[luchd] restart: {e}");
 }
 
 // ---------- control channel ----------
@@ -3583,6 +3949,10 @@ async fn serve() -> Result<(), Box<dyn Error>> {
         discovery: discovery.clone(),
     });
     let tvs = tv::Tvs::new();
+    let upd: Updates = Arc::new(std::sync::Mutex::new(update::Status {
+        latest: update::remembered(),
+        ..Default::default()
+    }));
     let conn = zbus::connection::Builder::session()?
         .name(p::DBUS_NAME)?
         .serve_at(
@@ -3596,6 +3966,7 @@ async fn serve() -> Result<(), Box<dyn Error>> {
                 finder: finder.clone(),
                 tvs: tvs.clone(),
                 http: reqwest::Client::new(),
+                upd: upd.clone(),
             },
         )?
         .build()
@@ -3646,6 +4017,7 @@ async fn serve() -> Result<(), Box<dyn Error>> {
         p::RECEIVER_TYPE
     );
     tokio::spawn(follow_players(st.clone(), conn.clone()));
+    tokio::spawn(check_updates(conn.clone(), upd, st.clone(), tvs.clone()));
     {
         // The volume keys while a session sends this computer's sound: to the receivers in a session.
         let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
@@ -3852,6 +4224,28 @@ mod tests {
                 addr
             }
         }
+    }
+
+    /// An update installed while something is shown waits: luchd restarts only when nothing is mirrored or cast.
+    #[tokio::test]
+    async fn an_update_waits_while_anything_is_shown() {
+        let st = crate::Shared::default();
+        let tvs = crate::tv::Tvs::new();
+        assert!(!busy(&st, &tvs).await);
+        let (tx, _rx) = mpsc::channel(1);
+        st.lock().await.mirrors.insert("tv".into(), tx);
+        assert!(busy(&st, &tvs).await, "mirroring");
+        st.lock().await.mirrors.clear();
+        st.lock()
+            .await
+            .playing
+            .insert("tv".into(), json!({"state": "paused"}));
+        assert!(busy(&st, &tvs).await, "a paused cast still plays from here");
+        st.lock()
+            .await
+            .playing
+            .insert("tv".into(), json!({"state": "ended"}));
+        assert!(!busy(&st, &tvs).await);
     }
 
     fn temp_dir(what: &str) -> std::path::PathBuf {

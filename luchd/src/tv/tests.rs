@@ -497,6 +497,7 @@ async fn tvs_play_through_the_dbus_api() {
         finder,
         tvs: tvs.clone(),
         http,
+        upd: Default::default(),
     };
     let server = zbus::connection::Builder::session()
         .unwrap()

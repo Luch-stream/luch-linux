@@ -388,6 +388,24 @@ HTTPS работает локально, без домена и интернет
 openssl x509 -in "${XDG_CONFIG_HOME:-$HOME/.config}/luch/web-cert.pem" -noout -fingerprint -sha256
 ```
 
+### `Update` (`s`, чтение), `UpdateCheck` (`b`, чтение/запись, по умолчанию `true`), `CheckUpdate() → s`, `InstallUpdate() → s`
+
+Обновления (`luchd/src/update.rs`). Раз в день и по `CheckUpdate` luchd спрашивает у GitHub последний выпуск
+(`GET https://api.github.com/repos/Luch-stream/luch-linux/releases/latest` с `User-Agent: luchd`, больше ничего об
+этом компьютере; `LUCH_UPDATE_URL` — другой адрес). Если он новее, одно уведомление говорит об этом (с кнопкой
+«Обновить», где luchd обновляется сам). `UpdateCheck` выключает ежедневную проверку; хранится в `~/.config/luch/update`.
+
+`Update` — JSON (изменения приходят как `PropertiesChanged`): `current`, `latest`, `available`, `page`, `kind`
+(`release` — поставлен install.sh из выпуска, luchd обновляет сам; `package`, `flatpak`, `source`), `can_install`,
+`how` (что сделать, если не может сам), `check`, `state` (`idle`, `checking`, `downloading` с `percent`,
+`installing`, `waiting` — установлено, luchd перезапустится, когда ничего не показывается, `restarting`, `failed` с
+`error`), `setcap` (путь `luch-kms`, которому снова нужен `setcap cap_sys_admin+ep`; меню GNOME спросит пароль через
+polkit), `relogin` (расширение GNOME изменилось: подхватится при следующем входе).
+
+`InstallUpdate` возвращается сразу: скачивает `luch-linux-<tag>-<arch>.tar.gz` (только HTTPS), сверяет с его
+`.sha256` (или дайджестом GitHub), распаковывает и запускает его `install.sh --update` в папку работающего luchd.
+Потом ждёт, пока ничего не показывается, и перезапускается. Для остальных видов установки отвечает ошибкой с `how`.
+
 ## Примеры
 
 ```sh

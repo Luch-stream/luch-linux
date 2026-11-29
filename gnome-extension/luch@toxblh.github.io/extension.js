@@ -20,6 +20,7 @@ import {plainProblem} from './plain.js';
 import * as Group from './group.js';
 import {chooseGroup} from './groupDialog.js';
 import * as Receive from './receive.js';
+import * as Update from './update.js';
 
 const IFACE = `<node>
   <interface name="dev.luch.Luch1">
@@ -52,6 +53,10 @@ const IFACE = `<node>
     <property name="Quiet" type="s" access="readwrite"/>
     <property name="WatchDevice" type="b" access="readwrite"/>
     <property name="LocalInStep" type="b" access="readwrite"/>
+    <property name="Update" type="s" access="read"/>
+    <property name="UpdateCheck" type="b" access="readwrite"/>
+    <method name="CheckUpdate"><arg type="s" direction="out"/></method>
+    <method name="InstallUpdate"><arg type="s" direction="out"/></method>
     <signal name="ReceiversChanged"/>
     <signal name="FindProgress"><arg name="status" type="s"/></signal>
     <signal name="PairChanged"><arg name="id" type="s"/><arg name="state" type="s"/></signal>
@@ -66,6 +71,7 @@ let ICON = null; // Gio.Icon from the extension dir, set in enable()
 // ponytail: two-language table instead of gettext; switch to gettext when a third language arrives.
 const RU = GLib.get_language_names().some(l => l.startsWith('ru'));
 const G = Group.words(RU); // the words of showing on several TVs (group.js)
+const U = Update.words(RU); // the words of updating (update.js)
 const T = RU ? {
     title: 'Луч',
     header: 'Показ экрана на ТВ',
@@ -798,7 +804,8 @@ class LuchToggle extends QuickMenuToggle {
         const watch = this._proxy?.WatchDevice; // null from a luchd without it
         const url = this._proxy?.WebUrl ?? '';
         const receiving = this._receiving;
-        if (mode || typeof watch === 'boolean' || url || receiving !== null) {
+        const checkUpdates = this._proxy?.UpdateCheck; // null from a luchd without updates
+        if (mode || typeof watch === 'boolean' || url || receiving !== null || typeof checkUpdates === 'boolean') {
             const more = new PopupMenu.PopupSubMenuMenuItem(T.more, true);
             more.icon.icon_name = 'view-more-symbolic';
             // This computer as a receiver too (luch-recv): another device's screen and sound shown here.
@@ -806,7 +813,7 @@ class LuchToggle extends QuickMenuToggle {
                 const item = new PopupMenu.PopupSwitchMenuItem(T.receive, receiving);
                 item.connect('toggled', (_item, on) => this._setReceive(on));
                 more.menu.addMenuItem(item);
-                if (mode || typeof watch === 'boolean' || url)
+                if (mode || typeof watch === 'boolean' || url || typeof checkUpdates === 'boolean')
                     more.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
             }
             // Do not disturb while presenting or mirroring: the three choices in sight, the one in use marked.
@@ -829,9 +836,19 @@ class LuchToggle extends QuickMenuToggle {
                 });
                 more.menu.addMenuItem(item);
             }
+            // The daily look for a new version (luchd asks GitHub, nothing about this computer goes with it).
+            if (typeof checkUpdates === 'boolean') {
+                if (mode && typeof watch !== 'boolean') // next to the other switch, else after the choices
+                    more.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+                const item = new PopupMenu.PopupSwitchMenuItem(U.check, checkUpdates);
+                item.connect('toggled', (_item, on) => {
+                    this._proxy.UpdateCheck = on;
+                });
+                more.menu.addMenuItem(item);
+            }
             // Built-in web receiver: the URL for the TV; opening it on the PC is a quick test.
             if (url) {
-                if (mode || typeof watch === 'boolean')
+                if (mode || typeof watch === 'boolean' || typeof checkUpdates === 'boolean')
                     more.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
                 more.menu.addMenuItem(new PopupMenu.PopupMenuItem(T.web, {reactive: false}));
                 const item = new PopupMenu.PopupMenuItem(url, {reactive: false});
@@ -848,6 +865,8 @@ class LuchToggle extends QuickMenuToggle {
             this._section.addMenuItem(more);
         }
 
+        this._renderUpdate();
+
         // Everything a tester hands over, as one file; nothing is sent by itself.
         if (this._reporter) {
             const item = new PopupMenu.PopupImageMenuItem(this._reporting ? T.reporting : T.report,
@@ -863,6 +882,60 @@ class LuchToggle extends QuickMenuToggle {
         } else {
             this._stopStats();
             this.subtitle = note ?? (this._rows.length === 1 ? this._rows[0][1] : T.receivers(this._rows.length));
+        }
+    }
+
+    // A new version: "Update to 0.5.1" (luchd installs it and restarts once nothing is shown), or what to do for a
+    // system package; after an update that replaced luch-kms, the fast mode's permission asked for again.
+    _renderUpdate() {
+        const u = Update.parse(this._proxy?.Update);
+        const it = Update.item(u, U);
+        if (it) {
+            const item = new PopupMenu.PopupImageMenuItem(it.label, 'software-update-available-symbolic');
+            item.setSensitive(it.active);
+            item.connect('activate', () => this._update(u, it.action));
+            this._section.addMenuItem(item);
+        }
+        if (u?.setcap && u.setcap !== this._capGiven) {
+            // Right after an update started here the dialog comes by itself, once; else it waits for a tap.
+            if (this._updating) {
+                this._updating = false;
+                this._allowFast(u.setcap);
+            } else {
+                this._section.addAction(U.setcap, () => this._allowFast(u.setcap));
+            }
+        }
+    }
+
+    async _update(u, action) {
+        if (action === 'install') {
+            this._updating = true;
+            try {
+                await this._proxy.InstallUpdateAsync();
+            } catch (e) {
+                this._updating = false;
+                tell(U.failed, e);
+            }
+            return;
+        }
+        Main.notify(U.howTitle(u.latest), u.how ?? '');
+        const argv = Update.softwareArgv(u.kind);
+        if (argv && GLib.find_program_in_path(argv[0]))
+            run(argv).catch(e => logError(e, 'Luch: software'));
+    }
+
+    async _allowFast(path) {
+        const setcap = Update.SETCAP.find(p => GLib.file_test(p, GLib.FileTest.EXISTS));
+        if (!setcap) {
+            Main.notify(U.setcapFailed, '');
+            return;
+        }
+        try {
+            await run(Update.setcapArgv(setcap, path));
+            this._capGiven = path;
+            this._refresh();
+        } catch (e) {
+            Main.notify(U.setcapFailed, reason(e));
         }
     }
 

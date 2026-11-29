@@ -495,6 +495,11 @@ impl Tvs {
         }
     }
 
+    /// Whether anything still plays for us on a TV without Luch.
+    pub async fn busy(&self) -> bool {
+        self.sessions.lock().await.values().any(|s| !s.ended())
+    }
+
     /// The session playing for row `row`, if one still runs.
     pub async fn with<R>(&self, row: &str, f: impl FnOnce(&Session) -> R) -> Option<R> {
         let mut all = self.sessions.lock().await;

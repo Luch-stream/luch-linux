@@ -1,0 +1,64 @@
+// "Update to 0.5.1": the menu item follows luchd's Update property, and the extension asks luchd only what it has.
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import * as Update from '../luch@toxblh.github.io/update.js';
+
+const t = Update.words(false);
+const base = {current: '0.5.0', latest: '0.5.1', available: true, kind: 'release', can_install: true, state: 'idle',
+    how: '', setcap: '', check: true};
+
+test('a new release is offered, and the button does what this install allows', () => {
+    assert.deepEqual(Update.item(base, t), {label: 'Update to 0.5.1', active: true, action: 'install'});
+    const pkg = {...base, kind: 'package', can_install: false, how: 'Update it with the system'};
+    assert.deepEqual(Update.item(pkg, t), {label: 'Update to 0.5.1…', active: true, action: 'how'});
+    assert.equal(Update.item({...base, available: false}, t), null);
+    assert.equal(Update.item(null, t), null);
+});
+
+test('while it updates the item says how far, and cannot be pressed again', () => {
+    assert.deepEqual(Update.item({...base, state: 'downloading', percent: 40}, t),
+        {label: 'Downloading 0.5.1… 40%', active: false});
+    assert.equal(Update.item({...base, state: 'installing'}, t).active, false);
+    assert.match(Update.item({...base, state: 'waiting'}, t).label, /starts when the show ends/);
+    // Installed and restarting: the running luchd is still the old one, so "available" is still true.
+    assert.equal(Update.item({...base, state: 'restarting'}, t).label, 'Restarting Luch…');
+    assert.deepEqual(Update.item({...base, state: 'failed'}, t),
+        {label: 'Update to 0.5.1 failed: try again', active: true, action: 'install'});
+});
+
+test('the JSON from an older luchd, or none, shows nothing', () => {
+    assert.equal(Update.parse(''), null);
+    assert.equal(Update.parse(null), null);
+    assert.equal(Update.parse('not json'), null);
+    assert.equal(Update.parse('"a string"'), null);
+    assert.equal(Update.parse(JSON.stringify(base)).latest, '0.5.1');
+});
+
+test('both languages have every word', () => {
+    assert.deepEqual(Object.keys(Update.words(true)).sort(), Object.keys(t).sort());
+});
+
+test('the fast mode is allowed again through polkit, by the full path', () => {
+    assert.deepEqual(Update.setcapArgv('/usr/sbin/setcap', '/home/a/.local/bin/luch-kms'),
+        ['pkexec', '/usr/sbin/setcap', 'cap_sys_admin+ep', '/home/a/.local/bin/luch-kms']);
+    assert.ok(Update.SETCAP.every(p => p.startsWith('/')));
+    assert.equal(Update.softwareArgv('source'), null);
+    assert.deepEqual(Update.softwareArgv('package'), ['gnome-software', '--mode=updates']);
+});
+
+test('the property and the methods are the ones luchd serves', () => {
+    const ext = readFileSync(new URL('../luch@toxblh.github.io/extension.js', import.meta.url), 'utf8');
+    const luchd = readFileSync(new URL('../../luchd/src/main.rs', import.meta.url), 'utf8');
+    const rs = readFileSync(new URL('../../luchd/src/update.rs', import.meta.url), 'utf8');
+    assert.match(ext, /<property name="Update" type="s" access="read"\/>/);
+    assert.match(ext, /<property name="UpdateCheck" type="b" access="readwrite"\/>/);
+    assert.match(luchd, /async fn update\(&self\) -> String/);
+    assert.match(luchd, /async fn update_check\(&self\) -> bool/);
+    assert.match(luchd, /async fn set_update_check\(&self, on: bool\)/);
+    // Every field the menu reads is one update.rs writes.
+    for (const f of ['latest', 'available', 'can_install', 'state', 'percent', 'how', 'kind', 'setcap'])
+        assert.match(rs, new RegExp(`"${f}":`), f);
+    for (const s of ['downloading', 'installing', 'waiting', 'restarting', 'failed'])
+        assert.match(luchd + rs, new RegExp(`"${s}"`), s);
+});

@@ -1,0 +1,86 @@
+// "Update to 0.5.1": luchd's Update property (luchd/src/update.rs) as one menu item. luchd checks once a day and shows
+// the one notification itself; the menu offers the update until it is installed. Plain logic here, the D-Bus calls
+// and subprocesses in extension.js, so that node can test it.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+/** The words, in Russian or English. */
+export function words(ru) {
+    return ru ? {
+        update: v => `Обновить до ${v}`,
+        updateHow: v => `Обновить до ${v}…`,
+        downloading: (v, pc) => `Скачиваю ${v}… ${pc} %`,
+        installing: v => `Устанавливаю ${v}…`,
+        waiting: v => `${v} установлен: включится, когда показ закончится`,
+        restarting: 'Перезапускаю Луч…',
+        retry: v => `Не обновилось до ${v}: попробовать ещё раз`,
+        failed: 'Луч не обновился',
+        howTitle: v => `Как обновить Луч до ${v}`,
+        setcap: 'Разрешить быстрый режим снова (спросит пароль)',
+        setcapFailed: 'Быстрый режим не разрешён: остальные режимы работают',
+        check: 'Проверять обновления',
+    } : {
+        update: v => `Update to ${v}`,
+        updateHow: v => `Update to ${v}…`,
+        downloading: (v, pc) => `Downloading ${v}… ${pc}%`,
+        installing: v => `Installing ${v}…`,
+        waiting: v => `${v} is installed: it starts when the show ends`,
+        restarting: 'Restarting Luch…',
+        retry: v => `Update to ${v} failed: try again`,
+        failed: 'Luch was not updated',
+        howTitle: v => `How to update Luch to ${v}`,
+        setcap: 'Allow the fast mode again (asks for the password)',
+        setcapFailed: 'The fast mode is not allowed: the other modes work',
+        check: 'Look for updates',
+    };
+}
+
+/** The property's JSON; null from a luchd without it, or anything unreadable. */
+export function parse(json) {
+    if (!json)
+        return null;
+    try {
+        const u = JSON.parse(json);
+        return u && typeof u === 'object' ? u : null;
+    } catch (e) {
+        return null;
+    }
+}
+
+/**
+ * What the menu shows: {label, active, action} with action 'install' (luchd installs it), 'how' (tell what to do:
+ * a package, a Flatpak, a build from source) or none; null when there is nothing to show.
+ */
+export function item(u, t) {
+    if (!u)
+        return null;
+    const v = u.latest;
+    switch (u.state) {
+    case 'downloading':
+        return {label: t.downloading(v, u.percent ?? 0), active: false};
+    case 'installing':
+        return {label: t.installing(v), active: false};
+    case 'waiting':
+        return {label: t.waiting(v), active: false};
+    case 'restarting':
+        return {label: t.restarting, active: false};
+    }
+    if (!u.available)
+        return null;
+    const action = u.can_install ? 'install' : 'how';
+    if (u.state === 'failed' && u.can_install)
+        return {label: t.retry(v), active: true, action};
+    return {label: u.can_install ? t.update(v) : t.updateHow(v), active: true, action};
+}
+
+/** Where setcap is: pkexec wants the full path, and a desktop's PATH often lacks /usr/sbin. */
+export const SETCAP = ['/usr/sbin/setcap', '/sbin/setcap', '/usr/bin/setcap'];
+
+/** Gives luch-kms its capability back after an update replaced it, through polkit's password dialog. */
+export function setcapArgv(setcap, path) {
+    return ['pkexec', setcap, 'cap_sys_admin+ep', path];
+}
+
+/** The system's updater for "how": GNOME Software on its updates page, when it is there. */
+export function softwareArgv(kind) {
+    return kind === 'package' || kind === 'flatpak' ? ['gnome-software', '--mode=updates'] : null;
+}
