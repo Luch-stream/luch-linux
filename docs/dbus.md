@@ -228,14 +228,20 @@ twice the 1080p rate). The sizes a receiver can show are in `welcome.hw.display.
 ### `MirrorGroup(as ids, as roles, s source, s mode)`
 
 Mirrors to several receivers in step (PROTOCOL.md 4k): `ids[0]` shows the picture, every receiver presents what its
-role says (`video`, `audio` or `both`; the first one's is `video` or `both`). `mode` `interactive` keeps the picture
+role says (`video`, `audio` or `both`; the first one's is `video` or `both`, or `audio` with source `audio`). `mode` `interactive` keeps the picture
 as fast as alone and lets the sound wait for it (a TV and a speaker); `watch` gives every receiver the same playout
 delay, at least 150 ms (speakers in several rooms, a wall of TVs). Every receiver must be connected (it is connected
 when it is not) and announce `sync` in its welcome; a busy or older one is refused. `StopMirror` on any member ends the
 group; a member that leaves by itself (the first one too) is dropped and the others go on; the last one out ends it.
 The picture is H.264 when a member that shows it cannot decode HEVC. `Stats` of any member then has a `group` part:
 `id`, `mode`, `sound_only`, `d_video_ms`, `d_audio_ms` and the members playing now, each with `id`, `name`, `role`,
-`need_ms`, `video_pts_ms`, `route`, `offset_ms`.
+`need_ms`, `video_pts_ms`, `route`, `offset_ms`; and `local`, this computer (`LocalInStep`): `in_step` (the setting),
+`playing`, and while it plays `sink` (the output it plays to), `offset_ms`, `delay_ms` (D plus the offset: how late
+it plays), `latency_ms` (what the capture adds), `sink_latency_ms` (the output's own, as PulseAudio or PipeWire
+report it), `need_ms` (what D must at least be for it, counted with the receivers' up to 500 ms), `late` (its
+output needs more than the group waits), or `why` it does not:
+`off`, `local_audio_off`, `no_cast_sink` (no `pactl`, the null sink not made), `no_output`, `recording_elsewhere`
+(luchd records something else than the null sink at the moment), `no_sink` (no `pulsesink`).
 
 ### `AddToGroup(s member, s id, s role)`
 
@@ -256,7 +262,9 @@ the group. `InvalidArgs` when it is in none.
 
 A receiver's own correction in ms, positive = later, within ±1000 (the slider of a group, or a calibration's
 result). It is kept per receiver and output route (a TV with and without its soundbar are two entries), saved, and
-sent at once when the receiver is playing in a group. A route without a saved value starts from a preset: HDMI ARC
+sent at once when the receiver is playing in a group. `id` `local` is this computer playing in step
+(`LocalInStep`), kept per output (its PulseAudio sink name: the speakers and a headset are two entries) and applied
+within a second. A route without a saved value starts from a preset: HDMI ARC
 +40 ms, a Bluetooth speaker whose delay the platform does not report +150 ms.
 
 ### `Sources() → as`
@@ -527,6 +535,29 @@ sender's sound goes to a null sink (`luch_cast`), `luchd` records its monitor, t
 sender stays silent (no echo with the receiver, no Bluetooth delay or A2DP artefacts). The default sink and the
 streams that were on it are put back when the session ends, and after a crash on the next `luchd` start. It
 applies at once to a running session. Saved in `~/.config/luch/local-audio`. Needs `pactl`; without it nothing changes.
+In a group with `LocalInStep` on, the sound goes through `luch_cast` either way; `LocalAudio` then says whether this
+computer plays it too, in step.
+
+### `LocalInStep` (`b`, read/write, default `true`)
+
+"This computer plays in step": while a group plays (`MirrorGroup`), this computer's own sound is not played at once
+but as late as the receivers play it, so the room hears one sound and not an echo. For the session the default
+output is the null sink `luch_cast` (the streams on the old default move to it, as with `LocalAudio` off); `luchd`
+records its monitor for the receivers and plays the same capture to the old default output, on the pipeline's clock,
+at pts + D + this computer's offset: the very moment each receiver presents that sound. The output's own latency, as
+the sound server reports it to GStreamer's sink, is taken off; PipeWire's PulseAudio server reports none for a
+built-in (ALSA) output, so the last of its buffer, about one quantum, is not: on the test laptop (PipeWire 1.6.4,
+SOF speakers) the sound came 12–18 ms after the phone it played with, and `SetOffset("local", -15)` brought both
+within 3 ms at the microphone. When the output needs more than D gives, D rises for the whole group as for a receiver that needs more, up to 500 ms (an output that
+reports more plays late instead, `late` in `Stats`). The offset (`SetOffset` with
+`local`) is kept per output. Choosing another output in the sound menu meanwhile makes that one play in step (and it
+is the one put back); the volume keys move `luch_cast`, this computer's output follows them and the receivers step
+with them (as with `LocalAudio` off). The branch never plays while luchd might record its output (a moment after the
+default changes, or if anything luchd records is not `luch_cast`'s monitor). Everything is put back when the group
+ends, and after a crash on the next start, as for `LocalAudio`. Only the sound waits: the picture on this screen is
+the source and cannot. It applies at once to a playing group. Saved in `~/.config/luch/local-in-step`. Needs
+`pactl` and GStreamer's `pulsesink` (both there with PipeWire's PulseAudio server or PulseAudio itself); without
+them this computer plays at once as before and `Stats` says why.
 
 ### `Quiet` (`s`, read/write, default `ask`)
 
