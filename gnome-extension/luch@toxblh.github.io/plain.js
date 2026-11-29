@@ -18,7 +18,7 @@ const KINDS = [
     ['busy', / is busy\b/i],
     // A group: the receiver plays something of this computer's already, or cannot decode the group's picture.
     ['playingHere', / is playing already\b/i],
-    ['codec', /cannot decode HEVC/i],
+    ['codec', /cannot decode (HEVC|AV1)/i],
     ['already', /already (mirroring|connected)/i],
     ['update', /: update it\b|cannot \w+ yet: update/i],
     ['unreachable', /went away|did not answer| is not connected|channel closed|timed out|connection refused|no route to host|network is unreachable|host is down|connection reset|broken pipe/i],

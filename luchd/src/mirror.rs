@@ -63,8 +63,9 @@ pub struct Target {
     pub size: Size,
     /// Full screen straight from KMS scanout via the privileged luch-kms helper (lowest latency).
     pub kms: bool,
-    /// Receiver's preferred decoder from its welcome bench ("video/hevc" or "video/avc").
-    pub prefer: String,
+    /// The picture's codec (luch_proto::session::pick_codec): one this path encodes (`encoders`) and the receiver
+    /// decodes, "video/av01", "video/hevc" or "video/avc".
+    pub codec: &'static str,
     /// Web receiver: browsers take no UDP, media goes over its websocket instead.
     pub niri_virtual: bool,
     pub mirror169: bool,
@@ -113,8 +114,8 @@ pub struct Member {
     pub audio: Option<Value>,
     pub cmd: mpsc::Sender<Cmd>,
     pub events: broadcast::Receiver<Value>,
-    /// Its welcome lists an HEVC decoder.
-    pub can_hevc: bool,
+    /// The codecs it shows (luch_proto::session::shows): what a group's picture may be in while it is a member.
+    pub shows: Vec<&'static str>,
 }
 
 impl MemberId {
@@ -1356,6 +1357,7 @@ fn wire(
     audio: Arc<Tx>,
     idr: Arc<IdrGate>,
     size: Size,
+    codec: &'static str,
 ) -> Arc<AtomicBool> {
     let need_head = Arc::new(AtomicBool::new(true));
     let encoder: Arc<Mutex<Option<crate::enc::Encoder>>> = Arc::default();
@@ -1402,6 +1404,7 @@ fn wire(
                     if enc.is_none() {
                         match crate::enc::Encoder::open(
                             &render_node(),
+                            crate::enc::ffmpeg_name(codec),
                             size.width,
                             size.height,
                             FPS,
@@ -1546,13 +1549,35 @@ fn kms_exe() -> std::path::PathBuf {
         .unwrap_or_else(|| "luch-kms".into())
 }
 
-/// Lowest-latency video: luch-kms (KMS scanout -> EGL NV12 -> h264_vaapi) as a child, or through its
+/// The codecs a session's path encodes on this computer's GPU, the most compact first (PROTOCOL.md 5 MIME types).
+/// `fast` (luch-kms) encodes AV1, HEVC and H.264 on the GPU that shows the screen; the portal path AV1 and H.264 (its
+/// HEVC would need luch-kms' fix of radeonsi's PPS first).
+pub fn encoders(kms: bool) -> Vec<&'static str> {
+    use luch_proto::session::{AV1, AVC, HEVC};
+    if kms {
+        let node = crate::enc::display_render_node().unwrap_or_else(render_node);
+        crate::enc::encoders(&node, &[AV1, HEVC, AVC])
+    } else {
+        crate::enc::encoders(&render_node(), &[AV1, AVC])
+    }
+}
+
+/// luch-kms' name for a codec.
+fn kms_codec(mime: &str) -> &'static str {
+    match mime {
+        luch_proto::session::AV1 => "av1",
+        luch_proto::session::HEVC => "hevc",
+        _ => "h264",
+    }
+}
+
+/// Lowest-latency video: luch-kms (KMS scanout -> EGL NV12 -> VA-API encoder) as a child, or through its
 /// socket, forwarding its packets as they come. `k` on its input forces an IDR. `dead` hears why the helper's stream
 /// ended when it was not stopped by us.
 fn spawn_kms(
     video: Arc<Tx>,
     need_head: Arc<AtomicBool>,
-    hevc: bool,
+    codec: &'static str,
     size: Size,
     pipeline: gst::Pipeline,
     idr: Arc<IdrGate>,
@@ -1565,7 +1590,7 @@ fn spawn_kms(
         "--size {}x{} --fps {FPS} --kbps {kbps} --codec {}",
         size.width,
         size.height,
-        if hevc { "hevc" } else { "h264" }
+        kms_codec(codec)
     );
     type Io = (GrabberKind, Box<dyn Read + Send>, Box<dyn Write + Send>);
     let (kind, out, to): Io =
@@ -1910,8 +1935,8 @@ fn join_role(
     asked: &str,
     name: &str,
     sound_only: bool,
-    hevc: bool,
-    can_hevc: bool,
+    codec: &str,
+    shows: &[&str],
 ) -> Result<String, String> {
     let role = match asked {
         "" if sound_only => "audio",
@@ -1924,9 +1949,14 @@ fn join_role(
             "this group plays sound only: {name} can join it as a speaker (role audio)"
         ));
     }
-    if role != "audio" && hevc && !can_hevc {
+    if role != "audio" && !shows.contains(&codec) {
+        let codec = match codec {
+            luch_proto::session::AV1 => "AV1",
+            luch_proto::session::HEVC => "HEVC",
+            _ => "H.264",
+        };
         return Err(format!(
-            "{name} cannot decode HEVC, the picture of this group"
+            "{name} cannot decode {codec}, the picture of this group"
         ));
     }
     Ok(role.to_string())
@@ -1994,10 +2024,9 @@ pub async fn run(
         None
     };
 
-    // HEVC only on the KMS path (luch-kms); the portal path's encoder is H.264.
-    let hevc = t.kms && t.prefer == "video/hevc";
+    let codec = t.codec;
     let video = (!t.audio_only).then_some(control::Video {
-        codec: if hevc { "video/hevc" } else { "video/avc" },
+        codec,
         width: size.width,
         height: size.height,
         fps: FPS,
@@ -2155,13 +2184,13 @@ pub async fn run(
         video.start_timeline();
         audio.start_timeline();
     }
-    let need_head = wire(&p, video.clone(), audio.clone(), idr.clone(), size);
+    let need_head = wire(&p, video.clone(), audio.clone(), idr.clone(), size, codec);
     let (kms_dead, mut kms_died) = mpsc::unbounded_channel::<String>();
     let kms = if t.kms {
         Some(spawn_kms(
             video.clone(),
             need_head.clone(),
-            hevc,
+            codec,
             size,
             p.clone(),
             idr.clone(),
@@ -2231,7 +2260,7 @@ pub async fn run(
                 let mbps = (bytes - last_bytes) as f64 * 8.0 / 1e6;
                 (last_frames, last_bytes, last_lat) = (frames, bytes, lat);
                 let sender = json!({"t": "sender_stats", "rtt_ms": rtt, "host_ms": round1(host_ms),
-                                    "fps": df, "mbps": round1(mbps), "virtual_monitor": virtual_monitor, "encoder": if hevc { "hevc_vaapi" } else { "h264_vaapi" }, "res": format!("{}x{}", size.width, size.height)});
+                                    "fps": df, "mbps": round1(mbps), "virtual_monitor": virtual_monitor, "encoder": crate::enc::ffmpeg_name(codec), "res": format!("{}x{}", size.width, size.height)});
                 if primary_in {
                     let _ = cmd.send(Cmd::Send(sender.clone())).await;
                 }
@@ -2266,7 +2295,7 @@ pub async fn run(
                         let _ = reply.send(Err(format!("{} is in the group already", m.who.name)));
                         continue;
                     }
-                    match join_role(&m.who.role, &m.who.name, t.audio_only, hevc, m.can_hevc) {
+                    match join_role(&m.who.role, &m.who.name, t.audio_only, codec, &m.shows) {
                         Ok(role) => m.who.role = role,
                         Err(e) => {
                             let _ = reply.send(Err(e));
@@ -2721,19 +2750,24 @@ mod tests {
 
     #[test]
     fn the_role_of_a_receiver_joining_a_running_group() {
-        let role = |asked, sound_only, hevc, can_hevc| {
-            join_role(asked, "Den TV", sound_only, hevc, can_hevc)
+        use luch_proto::session::{AV1, AVC, HEVC};
+        let role = |asked, sound_only, codec, shows: &[&str]| {
+            join_role(asked, "Den TV", sound_only, codec, shows)
         };
-        assert_eq!(role("", false, false, false).unwrap(), "both");
-        assert_eq!(role("", true, false, false).unwrap(), "audio");
-        assert_eq!(role("video", false, true, true).unwrap(), "video");
+        assert_eq!(role("", false, AVC, &[AVC]).unwrap(), "both");
+        assert_eq!(role("", true, AVC, &[AVC]).unwrap(), "audio");
+        assert_eq!(role("video", false, HEVC, &[HEVC, AVC]).unwrap(), "video");
+        assert_eq!(role("", false, AV1, &[AV1, HEVC, AVC]).unwrap(), "both");
         // A speaker needs no decoder of the picture.
-        assert_eq!(role("audio", false, true, false).unwrap(), "audio");
-        assert!(role("both", true, false, false)
+        assert_eq!(role("audio", false, HEVC, &[AVC]).unwrap(), "audio");
+        assert!(role("both", true, AVC, &[AVC])
             .unwrap_err()
             .contains("speaker"));
-        assert!(role("", false, true, false).unwrap_err().contains("HEVC"));
-        assert!(role("loud", false, false, false).is_err());
+        assert!(role("", false, HEVC, &[AVC]).unwrap_err().contains("HEVC"));
+        assert!(role("", false, AV1, &[HEVC, AVC])
+            .unwrap_err()
+            .contains("cannot decode AV1"));
+        assert!(role("loud", false, AVC, &[AVC]).is_err());
     }
 
     fn member(id: &str, role: &str) -> (Member, mpsc::Receiver<Cmd>, broadcast::Sender<Value>) {
@@ -2751,7 +2785,7 @@ mod tests {
             audio: None,
             cmd,
             events: events.subscribe(),
-            can_hevc: false,
+            shows: vec![luch_proto::session::AVC],
         };
         (m, cmds, events)
     }
@@ -2902,7 +2936,14 @@ mod tests {
         let idr = Arc::new(IdrGate::new(IDR_COOLDOWN));
         let video = Arc::new(Tx::ws(KIND_VIDEO, tx.clone(), Some(idr.clone())));
         let audio = Arc::new(Tx::ws(KIND_AUDIO, tx, None));
-        let need_head = wire(&pipeline, video, audio, idr.clone(), Size::default());
+        let need_head = wire(
+            &pipeline,
+            video,
+            audio,
+            idr.clone(),
+            Size::default(),
+            luch_proto::session::AVC,
+        );
         pipeline.set_state(gst::State::Playing).unwrap();
         for _ in 0..2 {
             // The KMS forwarding thread sets this on every IDR.

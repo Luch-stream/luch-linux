@@ -104,6 +104,7 @@ pub fn sender_meta(stats: &Value, mode: &str, hz: Option<f64>, missed: Option<u6
     let num = |v: &Value| v.as_f64().map(|x| format!("{x:.1}")).unwrap_or_default();
     let codec = match s["encoder"].as_str() {
         Some(e) if e.starts_with("hevc") => "hevc",
+        Some(e) if e.starts_with("av1") => "av1",
         Some(e) if e.starts_with("h264") => "h264",
         _ => "",
     };

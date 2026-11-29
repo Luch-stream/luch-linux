@@ -3,8 +3,8 @@
 // Reads the scanout framebuffer straight from KMS the moment the compositor flips it (no compositor
 // copy, no PipeWire), imports it into EGL/GLES (Mesa understands every Intel modifier, including the
 // CCS-compressed ones the media engine can't read), scales + converts RGB->NV12 (BT.709, limited
-// range) with two shader passes straight into a VA-API surface, and encodes it with h264_vaapi
-// (async_depth=1, Sunshine/ALVR settings). Same design as Sunshine's kmsgrab + EGL path.
+// range) with two shader passes straight into a VA-API surface, and encodes it with h264_vaapi, hevc_vaapi or
+// av1_vaapi (async_depth=1, Sunshine/ALVR settings). Same design as Sunshine's kmsgrab + EGL path.
 //
 // Needs CAP_SYS_ADMIN for drmModeGetFB2 handles (as Sunshine's kmsgrab).
 // stdout: packets, each [u32 len BE][u8 flags: bit0 IDR][u64 capture_us BE (CLOCK_MONOTONIC)][len bytes]
@@ -382,7 +382,10 @@ int luch_kms_main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--size") && i + 1 < argc) sscanf(argv[++i], "%dx%d", &W, &H);
         else if (!strcmp(argv[i], "--kbps") && i + 1 < argc) KBPS = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--fps") && i + 1 < argc) FPS = atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--codec") && i + 1 < argc) { i++; codec_name = !strcmp(argv[i], "hevc") ? "hevc_vaapi" : "h264_vaapi"; }
+        else if (!strcmp(argv[i], "--codec") && i + 1 < argc) {
+            i++;
+            codec_name = !strcmp(argv[i], "hevc") ? "hevc_vaapi" : !strcmp(argv[i], "av1") ? "av1_vaapi" : "h264_vaapi";
+        }
     }
     prctl(PR_SET_PDEATHSIG, SIGTERM); // die with luchd
     const char *scale_env = getenv("LUCH_ASPECT");
@@ -442,7 +445,9 @@ int luch_kms_main(int argc, char **argv) {
     pf->format = AV_PIX_FMT_VAAPI; pf->sw_format = AV_PIX_FMT_NV12; pf->width = W; pf->height = H; pf->initial_pool_size = 6;
     ck(av_hwframe_ctx_init(pool), "surface pool");
     const AVCodec *codec = avcodec_find_encoder_by_name(codec_name);
-    if (!codec) DIE("%s not available", codec_name);
+    if (!codec) DIE("%s not available (FFmpeg too old or built without it)", codec_name);
+    // The same settings for all three. AV1: FFmpeg writes the sequence header into every key frame, and uses the
+    // low-power entrypoint where it is the only one (Intel's AV1 encoder).
     AVCodecContext *c = avcodec_alloc_context3(codec);
     c->width = W; c->height = H; c->time_base = (AVRational){1, 1000000}; c->framerate = (AVRational){FPS, 1};
     c->pix_fmt = AV_PIX_FMT_VAAPI; c->hw_frames_ctx = av_buffer_ref(pool);

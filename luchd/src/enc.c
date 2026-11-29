@@ -1,7 +1,11 @@
-// Low-latency H.264 encoder: DMA-BUF (NV12, any modifier) -> VA-API surface (zero copy) -> h264_vaapi.
+// Low-latency encoder: DMA-BUF (NV12, any modifier) -> VA-API surface (zero copy) -> h264_vaapi or av1_vaapi.
 // Settings follow Sunshine: async_depth=1, no B-frames, one reference, infinite GOP + IDR on demand,
-// VBR with a one-frame VBV. SPDX-License-Identifier: GPL-3.0-or-later
+// VBR with a one-frame VBV. AV1 gets the same; FFmpeg writes its sequence header into every key frame, and takes the
+// low-power entrypoint by itself where that is the only one (Intel). SPDX-License-Identifier: GPL-3.0-or-later
 #include <drm_fourcc.h>
+#include <fcntl.h>
+#include <xf86drm.h>
+#include <xf86drmMode.h>
 #include <libavcodec/avcodec.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/hwcontext_drm.h>
@@ -44,7 +48,7 @@ static int fail(char *err, size_t n, const char *what, int r) {
     return r;
 }
 
-LuchEnc *luch_enc_open(const char *render_node, int w, int h, int fps, int kbps, char *err, size_t errlen) {
+LuchEnc *luch_enc_open(const char *render_node, const char *codec_name, int w, int h, int fps, int kbps, char *err, size_t errlen) {
     LuchEnc *e = av_mallocz(sizeof *e);
     int r;
     if ((r = av_hwdevice_ctx_create(&e->drm_dev, AV_HWDEVICE_TYPE_DRM, render_node, NULL, 0)) < 0) { fail(err, errlen, "drm device", r); goto bad; }
@@ -60,8 +64,8 @@ LuchEnc *luch_enc_open(const char *render_node, int w, int h, int fps, int kbps,
     vf->format = AV_PIX_FMT_VAAPI; vf->sw_format = AV_PIX_FMT_NV12; vf->width = w; vf->height = h; vf->initial_pool_size = 0;
     if ((r = av_hwframe_ctx_init(e->va_frames)) < 0) { fail(err, errlen, "vaapi frames", r); goto bad; }
 
-    const AVCodec *codec = avcodec_find_encoder_by_name("h264_vaapi");
-    if (!codec) { snprintf(err, errlen, "h264_vaapi not available"); goto bad; }
+    const AVCodec *codec = avcodec_find_encoder_by_name(codec_name);
+    if (!codec) { snprintf(err, errlen, "%s not available (FFmpeg too old or built without it)", codec_name); goto bad; }
     AVCodecContext *c = e->c = avcodec_alloc_context3(codec);
     c->width = w; c->height = h;
     c->time_base = (AVRational){1, 1000000}; // pts in microseconds
@@ -85,12 +89,42 @@ LuchEnc *luch_enc_open(const char *render_node, int w, int h, int fps, int kbps,
     av_dict_set(&o, "sei", "0", 0);
     r = avcodec_open2(c, codec, &o);
     av_dict_free(&o);
-    if (r < 0) { fail(err, errlen, "open h264_vaapi", r); goto bad; }
+    if (r < 0) { char what[64]; snprintf(what, sizeof what, "open %s", codec_name); fail(err, errlen, what, r); goto bad; }
     e->pkt = av_packet_alloc();
     return e;
 bad:
     luch_enc_close(e);
     return NULL;
+}
+
+/// The render node of the GPU that shows the screen: the first /dev/dri/cardN with a plane on (or LUCH_KMS_CARD), as
+/// luch-kms picks it. Its encoders are the ones `fast` mode has. Returns 0 when no card shows anything.
+int luch_display_render(char *out, size_t n) {
+    const char *only = getenv("LUCH_KMS_CARD");
+    for (int i = 0; i < 8; i++) {
+        char path[32];
+        snprintf(path, sizeof path, "/dev/dri/card%d", i);
+        if (only && i) break;
+        int fd = open(only ? only : path, O_RDWR | O_CLOEXEC);
+        if (fd < 0) continue;
+        drmSetClientCap(fd, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1);
+        int on = 0;
+        drmModePlaneRes *pr = drmModeGetPlaneResources(fd);
+        for (uint32_t k = 0; pr && k < pr->count_planes && !on; k++) {
+            drmModePlane *p = drmModeGetPlane(fd, pr->planes[k]);
+            on = p && p->fb_id;
+            if (p) drmModeFreePlane(p);
+        }
+        if (pr) drmModeFreePlaneResources(pr);
+        drmDevicePtr dev = NULL;
+        int found = on && drmGetDevice2(fd, 0, &dev) == 0 && dev && (dev->available_nodes & (1 << DRM_NODE_RENDER)) &&
+                    dev->nodes[DRM_NODE_RENDER];
+        if (found) snprintf(out, n, "%s", dev->nodes[DRM_NODE_RENDER]);
+        if (dev) drmFreeDevice(&dev);
+        close(fd);
+        if (found) return 1;
+    }
+    return 0;
 }
 
 static void free_desc(void *opaque, uint8_t *data) { (void)opaque; av_free(data); }

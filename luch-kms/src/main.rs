@@ -2,7 +2,7 @@
 //!
 //! `luch-kms --serve SOCKET [--uid N]` runs it as a small root service instead (for a sandboxed luchd, e.g. in
 //! Flatpak, where file capabilities do not work): each connection to SOCKET sends one line of options
-//! (`--size WxH --fps N --kbps N --codec h264|hevc`), then gets the same stream and control a child would
+//! (`--size WxH --fps N --kbps N --codec h264|hevc|av1`), then gets the same stream and control a child would
 //! (packets out, `k` in, end of connection quits). The socket belongs to `--uid` and is mode 0600.
 use std::ffi::{c_char, c_int, CString};
 use std::io::Read;
@@ -26,7 +26,7 @@ fn options(line: &str) -> Option<Vec<String>> {
                 .split_once('x')
                 .is_some_and(|(w, h)| w.parse::<u32>().is_ok() && h.parse::<u32>().is_ok()),
             "--fps" | "--kbps" => v.parse::<u32>().is_ok(),
-            "--codec" => v == "h264" || v == "hevc",
+            "--codec" => ["h264", "hevc", "av1"].contains(&v),
             _ => false,
         };
         if !ok {
@@ -113,4 +113,23 @@ fn main() {
     let ptrs: Vec<*const c_char> = args.iter().map(|a| a.as_ptr()).collect();
     // SAFETY: argv-style array of valid C strings that outlives the call.
     std::process::exit(unsafe { luch_kms_main(ptrs.len() as c_int, ptrs.as_ptr()) });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::options;
+
+    #[test]
+    fn a_client_names_one_of_the_three_codecs() {
+        for codec in ["h264", "hevc", "av1"] {
+            let line = format!("--size 1920x1080 --fps 60 --kbps 20000 --codec {codec}");
+            assert_eq!(options(&line).unwrap().last().unwrap(), codec);
+        }
+        assert!(options("--codec vp9").is_none());
+        assert!(
+            options("--codec av1 --card /dev/dri/card0").is_none(),
+            "only the grabber's options"
+        );
+        assert!(options("--size big").is_none());
+    }
 }
