@@ -141,25 +141,20 @@ impl Receiver {
 /// The welcome's account of this computer: the codecs it decodes, what it does, and what works worse than on a TV.
 fn capabilities() -> Value {
     let dec = player::decoders();
-    let mut video = serde_json::Map::new();
-    for (mime, name, hw) in &dec {
-        video.insert(
-            mime.to_string(),
-            json!({"decoder": name, "hardware": hw, "low_latency": true}),
-        );
-    }
+    let (video, bench) = player::announce(&dec);
     let opus = player::plays_opus();
     let mut modes = vec!["mirror"];
     if opus {
         modes.push("audio");
     }
     json!({
-        "decoders": dec.iter().map(|d| d.0).collect::<Vec<_>>(),
+        // Every codec it decodes, on the processor too: a sender that has nothing better still gets a picture.
+        "decoders": dec.iter().map(|d| d.mime).collect::<Vec<_>>(),
         "modes": modes,
         "hw": {"video": video, "audio": if opus { json!(["audio/opus"]) } else { json!([]) },
                "display": {"type": "desktop"}},
         "limits": {"audio_latency_ms": 25, "limits": []},
-        "bench": null,
+        "bench": bench,
     })
 }
 

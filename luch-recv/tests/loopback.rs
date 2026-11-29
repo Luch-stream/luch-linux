@@ -418,6 +418,55 @@ fn h264(frames: u32) -> Vec<(Vec<u8>, bool)> {
     ))
 }
 
+/// AV1 as luchd sends it (av1_vaapi): one temporal unit a frame, OBUs with their sizes, a sequence header in every
+/// key frame and no temporal delimiter (FFmpeg writes none). None without an AV1 encoder here.
+fn av1(frames: u32) -> Option<Vec<(Vec<u8>, bool)>> {
+    let enc = if has(&["svtav1enc"]) {
+        "svtav1enc preset=12 intra-period-length=15"
+    } else if has(&["av1enc"]) {
+        "av1enc usage-profile=realtime cpu-used=10 lag-in-frames=0 keyframe-max-dist=15"
+    } else {
+        return None;
+    };
+    let tus = pull(&format!(
+        "videotestsrc num-buffers={frames} ! video/x-raw,width=320,height=240,framerate=30/1,format=I420 ! {enc} ! \
+         av1parse ! video/x-av1,stream-format=obu-stream,alignment=tu ! appsink name=out sync=false"
+    ));
+    Some(
+        tus.into_iter()
+            .map(|(tu, key)| (without_temporal_delimiters(&tu), key))
+            .collect(),
+    )
+}
+
+/// The OBUs of a temporal unit but its temporal delimiters (type 2).
+fn without_temporal_delimiters(tu: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < tu.len() {
+        let header = tu[i];
+        let ext = (header >> 2) & 1 == 1;
+        assert!((header >> 1) & 1 == 1, "OBUs carry their sizes");
+        let mut at = i + 1 + ext as usize;
+        let (mut size, mut shift) = (0usize, 0);
+        loop {
+            let b = tu[at];
+            at += 1;
+            size |= ((b & 0x7f) as usize) << shift;
+            shift += 7;
+            if b & 0x80 == 0 {
+                break;
+            }
+        }
+        let end = at + size;
+        if (header >> 3) & 0xf != 2 {
+            out.extend_from_slice(&tu[i..end]);
+        }
+        i = end;
+    }
+    out
+}
+
 /// Opus as luchd sends it: 5 ms packets of 48 kHz stereo.
 fn opus(packets: u32) -> Vec<(Vec<u8>, bool)> {
     pull(&format!(
@@ -543,6 +592,50 @@ async fn a_paired_session_is_sealed_and_its_picture_and_sound_decoded() {
     assert!(!s["decoder"].as_str().unwrap().is_empty(), "{s}");
     assert_eq!(s["lost"], 2, "the forged frames count as lost: {s}");
     assert!(s["fps"].as_u64() > Some(10), "{s}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_av1_picture_is_decoded_and_announced() {
+    let decoders = luch_recv::player::decoders();
+    let Some(dec) = decoders.iter().find(|d| d.mime == "video/av01") else {
+        return eprintln!("skipped: no AV1 decoder here (va, nvcodec, dav1d or aom)");
+    };
+    let Some(frames) = av1(45) else {
+        return;
+    };
+    let mut tv = tv(None).await;
+    let me = Laptop::new();
+    drop(pair(&mut tv, &me).await);
+    let mut c = Channel::tls(tv.running.tls_port, &me).await;
+    c.hello(1, false).await;
+    let w = c.recv().await.unwrap();
+    assert!(
+        w["decoders"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("video/av01")),
+        "{w}"
+    );
+    // In hw.video only when the GPU decodes it, as on Android.
+    assert_eq!(
+        w["hw"]["video"].get("video/av01").is_some(),
+        dec.hardware,
+        "{w}"
+    );
+    c.send(json!({"t": "start", "mode": "mirror",
+        "video": {"codec": "video/av01", "width": 320, "height": 240, "fps": 30}}))
+        .await;
+    let ready = c.until("ready").await;
+    let mut video = Media::new(&ready, "video_port");
+    assert!(frames[0].1, "the encoder starts with a key frame");
+    for (f, key) in &frames {
+        video.send(KIND_VIDEO, if *key { F_IDR } else { 0 }, f);
+        tokio::time::sleep(Duration::from_millis(33)).await;
+    }
+    let s = stats_until(&mut c, |s| s["shown_seq"].as_u64() > Some(10)).await;
+    eprintln!("stats: {s}");
+    assert_eq!(s["decoder"], dec.name.as_str(), "{s}");
+    assert_eq!(s["lost"], 0, "{s}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
