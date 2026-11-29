@@ -183,8 +183,22 @@ impl Worker {
             .interface("org.freedesktop.Avahi.ServiceBrowser")?
             .build();
         let mut signals = MessageStream::for_match_rule(rule, &sys, None).await?;
-        // Keep this browser alive: it is authoritative for ItemRemove throughout rescans.
-        let primary = browser(&sys).await?;
+        // Keep this browser alive: it is authoritative for ItemRemove throughout rescans. Without Avahi (not
+        // installed, or not started, as on Arch) luchd still runs: the other rungs find receivers, and the browser
+        // starts once Avahi is up.
+        let mut told = false;
+        let primary = loop {
+            match browser(&sys).await {
+                Ok(p) => break p,
+                Err(e) => {
+                    if !told {
+                        eprintln!("[luchd] no Avahi ({e}): receivers are found without mDNS until avahi-daemon runs");
+                        told = true;
+                    }
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                }
+            }
+        };
         let mut scan: Option<(OwnedObjectPath, Instant)> = None;
         let mut services = HashSet::new();
         let mut removed_during_scan = HashSet::new();
