@@ -1,0 +1,10 @@
+{
+  "appName": {
+    "message": "Luch — send videos to a TV",
+    "description": "The extension's name in the browser and the stores."
+  },
+  "appDesc": {
+    "message": "Show a video from any web page on your TV with Luch: it plays there in full quality, run from the page or the TV's remote.",
+    "description": "At most 132 characters (the Chrome Web Store's limit)."
+  }
+}

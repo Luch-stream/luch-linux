@@ -6,23 +6,33 @@ sound track and subtitles. The TV's remote works too, and both stay in step.
 
 ## Setup
 
-1. luchd from this repository is running (`luchctl list` shows the TV).
-2. `luchctl browser install` lets the browser reach luchd. It writes a native messaging host manifest for every
-   browser it finds, pointing at `luchctl`.
-3. Add the extension:
-   - **Firefox**: `browser-extension/make-firefox.sh` builds `dist/firefox` (Firefox needs its own manifest);
-     then `about:debugging` → *This Firefox* → *Load Temporary Add-on…* → `dist/firefox/manifest.json`.
-     Then in `about:addons` → Luch → *Permissions*, allow *Access your data for all websites*: Firefox asks for it
-     separately, and without it the extension cannot see a page's videos.
-   - **Chrome, Chromium, Brave, Edge**: `chrome://extensions` → *Developer mode* → *Load unpacked* →
-     `browser-extension/`. The `key` in the manifest keeps the extension's id
-     (`enoggfebgncdlpimolmheljkneecempd`), which the host manifest allows.
+1. Install the Luch app on this computer: [Windows](https://github.com/Luch-stream/luch-win/releases/latest),
+   [Mac](https://github.com/Luch-stream/luch-mac/releases/latest) or Linux (luchd from this repository,
+   `luchctl list` shows the TV). It lets the browsers reach it by itself each time it starts (`luchctl browser
+   install` on Linux and macOS, `luch-win browser install` on Windows, does the same by hand): a native messaging
+   host manifest for every browser it finds.
+2. Add the extension:
+   - From the stores, once it is there: the Chrome Web Store (Chrome, Edge, Brave, Opera, Vivaldi, Yandex) or
+     addons.mozilla.org (Firefox). `store/README.md` says how it gets there.
+   - **Chrome, Chromium, Brave, Edge** by hand: unzip a release's `luch-browser-extension-chrome-vX.zip` (or take
+     this folder), `chrome://extensions` → *Developer mode* → *Load unpacked* → that folder. The `key` in the
+     manifest keeps the extension's id (`enoggfebgncdlpimolmheljkneecempd`), which the host manifest allows.
+   - **Firefox** by hand: a release's signed `.xpi` opens in Firefox as it is. Unsigned (`make-firefox.sh` builds
+     `dist/firefox`, as Firefox needs its own manifest; a release's `-firefox-unsigned-` zip is the same), release
+     Firefox takes it only for the session: `about:debugging` → *This Firefox* → *Load Temporary Add-on…* →
+     `dist/firefox/manifest.json`.
    - **A browser installed as a Flatpak** (Chrome from Flathub, say): `luchctl browser install` puts a small script
      into its data that starts `luchctl` outside the sandbox with `flatpak-spawn --host`. That works only once the
      browser may do so, which you allow yourself:
      `flatpak override --user --talk-name=org.freedesktop.Flatpak com.google.Chrome`. This lets the browser run
      programs outside its sandbox in general, so decide whether you want it; Firefox from the system needs nothing.
      A Flatpak browser also sees only some folders: load the extension from a copy in *Downloads*.
+
+When the app is missing, too old for this copy of the extension or not running, the toolbar popup says so in plain
+words, with the download link for this system first. Without access to the sites (Firefox lets it be taken away),
+it offers a button to give it back.
+
+`node browser-extension/package.js [--tag vX.Y.Z]` builds the release's and stores' packages into `dist/`.
 
 ## Use
 

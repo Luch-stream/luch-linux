@@ -9,6 +9,7 @@ const path = require("node:path");
 const dir = path.join(__dirname, "..");
 const chrome = JSON.parse(fs.readFileSync(path.join(dir, "manifest.json"), "utf8"));
 const firefox = JSON.parse(fs.readFileSync(path.join(dir, "manifest.firefox.json"), "utf8"));
+const pkg = require("../package.js");
 
 test("Chrome: a service worker, no background scripts, the key that fixes its id", () => {
   assert.deepEqual(chrome.background, { service_worker: "background.js" });
@@ -22,11 +23,59 @@ test("Firefox: background scripts with core.js first, and the id the host manife
 });
 
 test("both ask for the same and ship the same scripts", () => {
+  assert.ok(!chrome.permissions.includes("activeTab"), "the host permissions already cover the open tab");
   assert.deepEqual(chrome.permissions, firefox.permissions);
   assert.deepEqual(chrome.host_permissions, firefox.host_permissions);
   assert.deepEqual(chrome.content_scripts, firefox.content_scripts);
   assert.equal(chrome.version, firefox.version);
-  for (const f of ["core.js", "background.js", "content.js", "popup.html", "popup.js", "icon-48.png", "icon-128.png"]) {
-    assert.ok(fs.existsSync(path.join(dir, f)), f);
+  for (const f of pkg.FILES) assert.ok(fs.existsSync(path.join(dir, f)), f);
+  // What the manifests and the popup load is all packed.
+  const used = [...chrome.content_scripts[0].js, ...firefox.background.scripts, chrome.background.service_worker,
+    chrome.action.default_popup, ...Object.values(chrome.icons), "popup.js"];
+  for (const f of used) assert.ok(pkg.FILES.includes(f), f);
+  for (const src of fs.readFileSync(path.join(dir, "popup.html"), "utf8").matchAll(/src="([^"]+)"/g)) {
+    assert.ok(pkg.FILES.includes(src[1]), src[1]);
   }
+  const sh = fs.readFileSync(path.join(dir, "make-firefox.sh"), "utf8");
+  for (const f of pkg.FILES) assert.ok(sh.includes(f), `make-firefox.sh copies ${f}`);
+});
+
+test("the stores' limits: name, description in every language, Firefox's data consent", () => {
+  for (const m of [chrome, firefox]) {
+    assert.equal(m.name, "__MSG_appName__");
+    assert.equal(m.description, "__MSG_appDesc__");
+    assert.equal(m.default_locale, "en");
+  }
+  for (const lang of fs.readdirSync(path.join(dir, "_locales"))) {
+    const msg = JSON.parse(fs.readFileSync(path.join(dir, "_locales", lang, "messages.json"), "utf8"));
+    assert.ok(msg.appName.message.length <= 45, `${lang} name`); // 75 in Chrome; short enough for a toolbar tip
+    assert.ok(msg.appDesc.message.length <= 132, `${lang} description: the Chrome Web Store takes 132`);
+  }
+  const gecko = firefox.browser_specific_settings.gecko;
+  assert.ok(parseFloat(gecko.strict_min_version) >= 140, "data_collection_permissions needs Firefox 140");
+  assert.deepEqual(gecko.data_collection_permissions.required, ["browsingActivity", "websiteContent"]);
+});
+
+test("ids: the key gives the unpacked id the hosts allow; the store's copy drops a key that is not its own", () => {
+  assert.equal(pkg.idFromKey(chrome.key), pkg.CHROME_UNPACKED);
+  assert.equal(pkg.storeManifest(chrome, "").key, undefined);
+  assert.equal(pkg.storeManifest(chrome, "a".repeat(32)).key, undefined);
+  assert.equal(pkg.storeManifest(chrome, pkg.CHROME_UNPACKED).key, chrome.key);
+  assert.equal(chrome.key.length > 300, true, "the manifest itself keeps it");
+});
+
+test("a release tag must match both manifests' version", () => {
+  assert.equal(pkg.versionProblem(chrome, firefox, `v${chrome.version}`), null);
+  assert.match(pkg.versionProblem(chrome, firefox, "v99.0.0"), /does not match/);
+  assert.match(pkg.versionProblem({ version: "1.0" }, { version: "1.1" }), /manifest.firefox.json 1.1/);
+  assert.match(pkg.versionProblem({ version: "1.0-rc1" }, { version: "1.0-rc1" }), /not a version Chrome takes/);
+  assert.ok(pkg.chromeVersion("0.5.0") && pkg.chromeVersion("1.2.3.4") && !pkg.chromeVersion("1.02") && !pkg.chromeVersion("70000"));
+});
+
+test("luchctl's host lets in the copy loaded unpacked", () => {
+  const native = fs.readFileSync(path.join(dir, "..", "luchctl", "src", "native.rs"), "utf8");
+  const ids = native.match(/CHROME_IDS: &\[&str\] = &\[([^\]]*)\]/);
+  assert.ok(ids, "CHROME_IDS in luchctl/src/native.rs");
+  assert.ok(ids[1].includes(`"${pkg.CHROME_UNPACKED}"`));
+  assert.match(native, new RegExp(`"${firefox.browser_specific_settings.gecko.id.replace(/\./g, "\\.")}"`));
 });

@@ -5,6 +5,7 @@ on:
     branches: [main]
     tags: ["v*"]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -41,9 +42,6 @@ jobs:
       - name: Test
         run: cargo test --release --locked
 
-      - name: Test the browser extension's logic
-        run: node --test browser-extension/test/*.test.js
-
       - name: Test the GNOME extension
         run: node --test gnome-extension/tests/*.mjs
 
@@ -75,3 +73,118 @@ jobs:
         run: |
           gh release create "$GITHUB_REF_NAME" --generate-notes 2>/dev/null || true
           gh release upload "$GITHUB_REF_NAME" "$PKG" "luch@toxblh.github.io.shell-extension.zip" --clobber
+
+  # The browser extension: its packages on every push, attached to a v* tag's release, and sent to the stores when
+  # the repository has their keys (browser-extension/store/README.md says which, and how to get them).
+  browser-extension:
+    runs-on: ubuntu-24.04
+    env:
+      HAS_AMO: ${{ secrets.AMO_JWT_ISSUER != '' && secrets.AMO_JWT_SECRET != '' }}
+      HAS_CWS: >-
+        ${{ secrets.CWS_CLIENT_ID != '' && secrets.CWS_CLIENT_SECRET != '' && secrets.CWS_REFRESH_TOKEN != ''
+        && secrets.CWS_EXTENSION_ID != '' && secrets.CWS_PUBLISHER_ID != '' }}
+      CWS_EXTENSION_ID: ${{ secrets.CWS_EXTENSION_ID }}
+      # listed: addons.mozilla.org's page, reviewed there, updates by itself; unlisted: signed at once, the .xpi
+      # attached here (a repository variable, Settings → Secrets and variables → Actions → Variables).
+      AMO_CHANNEL: ${{ vars.AMO_CHANNEL || 'listed' }}
+      TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Test the browser extension's logic
+        run: node --test browser-extension/test/*.test.js
+
+      - name: The hosts allow the store's copy
+        if: env.CWS_EXTENSION_ID != ''
+        run: |
+          # A store copy no Luch app lets in would only say "update Luch": every host must list its id first. Until
+          # luchctl does, nothing goes to the store (the release's files still do).
+          if ! grep -q "\"$CWS_EXTENSION_ID\"" luchctl/src/native.rs; then
+            echo "::error::luchctl/src/native.rs CHROME_IDS lacks the Chrome Web Store id: not uploading there"
+            echo "CWS_BLOCKED=1" >> "$GITHUB_ENV"
+          fi
+          for repo in luch-mac:Sources/luchctl/NativeHost.swift luch-win:src/browser.rs; do
+            url="https://raw.githubusercontent.com/Luch-stream/${repo%%:*}/HEAD/${repo#*:}"
+            curl -fsSL "$url" | grep -q "\"$CWS_EXTENSION_ID\"" ||
+              echo "::warning::${repo%%:*} does not allow the Chrome Web Store copy yet (${repo#*:})"
+          done
+
+      - name: Package
+        run: |
+          # With a tag: fails unless both manifests have its version.
+          node browser-extension/package.js --out dist ${TAG:+--tag "$TAG"} ${CWS_EXTENSION_ID:+--store-id "$CWS_EXTENSION_ID"}
+          npx --yes web-ext@10.8.0 lint --source-dir dist/firefox
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: luch-browser-extension
+          path: dist/*.zip
+
+      # A store that refuses (a version it already has, a review question) does not hold back the release's files.
+      - name: Sign for Firefox (addons.mozilla.org)
+        id: amo
+        if: env.TAG != '' && env.HAS_AMO == 'true'
+        continue-on-error: true
+        env:
+          WEB_EXT_API_KEY: ${{ secrets.AMO_JWT_ISSUER }}
+          WEB_EXT_API_SECRET: ${{ secrets.AMO_JWT_SECRET }}
+        run: |
+          # The first listed upload creates the add-on's page from store/amo-metadata.json; later ones add a version.
+          # Listed: no waiting for the review (it may take days), the store sends the signed copy to Firefox itself.
+          extra=""
+          [ "$AMO_CHANNEL" = listed ] && extra="--approval-timeout 0"
+          npx --yes web-ext@10.8.0 sign --source-dir dist/firefox --artifacts-dir dist/signed \
+            --channel "$AMO_CHANNEL" --amo-metadata browser-extension/store/amo-metadata.json $extra
+          for f in dist/signed/*.xpi; do
+            [ -e "$f" ] && mv "$f" "dist/luch-browser-extension-firefox-${TAG}.xpi"
+          done
+          ls dist
+
+      - name: Upload to the Chrome Web Store
+        if: env.TAG != '' && env.HAS_CWS == 'true' && env.CWS_BLOCKED != '1'
+        continue-on-error: true
+        env:
+          CLIENT_ID: ${{ secrets.CWS_CLIENT_ID }}
+          CLIENT_SECRET: ${{ secrets.CWS_CLIENT_SECRET }}
+          REFRESH_TOKEN: ${{ secrets.CWS_REFRESH_TOKEN }}
+          PUBLISHER_ID: ${{ secrets.CWS_PUBLISHER_ID }}
+          EXTENSION_ID: ${{ secrets.CWS_EXTENSION_ID }}
+          # off: only uploaded, published by hand in the dashboard (a repository variable).
+          CWS_PUBLISH: ${{ vars.CWS_PUBLISH || 'on' }}
+        run: |
+          zip=$(ls dist/luch-browser-extension-chrome-store-v*.zip)
+          if [ "$CWS_PUBLISH" = off ]; then
+            npx --yes chrome-webstore-upload-cli@4.0.2 upload --source "$zip"
+          else
+            # Upload and submit for review; the store publishes it once it passes.
+            npx --yes chrome-webstore-upload-cli@4.0.2 --source "$zip"
+          fi
+
+      - name: Release
+        if: env.TAG != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AMO_OUTCOME: ${{ steps.amo.outcome }}
+        run: |
+          gh release create "$TAG" --generate-notes 2>/dev/null || true
+          files="dist/luch-browser-extension-chrome-$TAG.zip dist/luch-browser-extension-chrome-store-$TAG.zip"
+          if [ -e "dist/luch-browser-extension-firefox-$TAG.xpi" ]; then
+            files="$files dist/luch-browser-extension-firefox-$TAG.xpi"
+            ff="**Firefox:** open \`luch-browser-extension-firefox-$TAG.xpi\` in Firefox and allow it (signed by Mozilla)."
+          else
+            mv "dist/luch-browser-extension-firefox-$TAG.zip" "dist/luch-browser-extension-firefox-unsigned-$TAG.zip"
+            files="$files dist/luch-browser-extension-firefox-unsigned-$TAG.zip"
+            ff="**Firefox:** \`luch-browser-extension-firefox-unsigned-$TAG.zip\` is not signed by Mozilla: release Firefox takes it only as a temporary add-on (\`about:debugging\` → *This Firefox* → *Load Temporary Add-on…*, gone after a restart)."
+            [ "$AMO_OUTCOME" = success ] && ff="$ff It is sent to addons.mozilla.org for review: once it passes, install it from there."
+          fi
+          # shellcheck disable=SC2086
+          gh release upload "$TAG" $files --clobber
+          note=$(printf '%s\n' "" "### Browser extension" "" \
+            "**Chrome, Edge, Brave, Yandex:** unzip \`luch-browser-extension-chrome-$TAG.zip\`, open \`chrome://extensions\`, turn on *Developer mode*, *Load unpacked* → the unzipped folder. (\`…-chrome-store-…\` is the copy for the Chrome Web Store.)" \
+            "" "$ff" "" "The extension needs the Luch app on this computer (Windows, Mac or Linux), which lets the browser reach it by itself.")
+          body=$(gh release view "$TAG" --json body -q .body)
+          case "$body" in *"### Browser extension"*) ;; *) gh release edit "$TAG" --notes "$body$note" ;; esac
