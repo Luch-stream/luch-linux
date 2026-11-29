@@ -1,0 +1,102 @@
+#!/bin/sh
+# The one-line install and the update, on a fresh distribution in a container (CI's "install" job, or by hand):
+#
+#     docker run --rm -v "$PWD/dist:/dist:ro" -v "$PWD/contrib/tests:/t:ro" fedora:43 sh /t/install-test.sh
+#
+# /dist holds a release as CI makes it: luch-linux-<tag>-x86_64.tar.gz, its .sha256 and install.sh. Run as root:
+# it adds a user with sudo, serves /dist as a release on 127.0.0.1, installs as that user through the one line
+# (curl | sh), checks every program finds its libraries and GStreamer plugins, starts luchd on a session bus, then
+# publishes the same release as a newer version and lets luchd update itself to it: download, SHA-256, install.sh
+# --update, restart. SPDX-License-Identifier: GPL-3.0-or-later
+set -eu
+DIST=${DIST:-/dist}
+U=grandma
+say() { printf '\n=== %s\n' "$*"; }
+
+say "tools for the test (not Luch's dependencies: install.sh brings those)"
+. /etc/os-release
+case $ID in
+    ubuntu | debian) apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq sudo curl python3 dbus binutils >/dev/null ;;
+    fedora) dnf install -y -q sudo curl python3 dbus-daemon binutils findutils util-linux shadow-utils >/dev/null ;;
+    arch)
+        grep -q '^DisableSandbox' /etc/pacman.conf || sed -i '/^\[options\]/a DisableSandbox' /etc/pacman.conf
+        pacman -Sy --noconfirm --needed sudo curl python dbus binutils >/dev/null ;;
+    altlinux) apt-get update -qq && apt-get install -y -qq sudo su glibc-utils curl python3 dbus binutils shadow-utils >/dev/null ;;
+    *) echo "unknown distribution $ID" >&2; exit 2 ;;
+esac
+id "$U" >/dev/null 2>&1 || useradd -m -s /bin/sh "$U"
+mkdir -p /etc/sudoers.d && echo "$U ALL=(ALL) NOPASSWD: ALL" >/etc/sudoers.d/luch-test && chmod 440 /etc/sudoers.d/luch-test
+# ALT keeps sudo for the wheel group only.
+if [ "$ID" = altlinux ]; then
+    groupadd -f wheel; usermod -aG wheel "$U"
+    control sudo public 2>/dev/null || :
+fi
+
+tar_=$(ls "$DIST"/luch-linux-*-x86_64.tar.gz | head -1)
+name=${tar_##*/}
+tag=${name#luch-linux-}; tag=${tag%-x86_64.tar.gz}
+WEB=/srv/luch
+mkdir -p "$WEB/$tag" && cp "$DIST/$name" "$DIST/$name.sha256" "$WEB/$tag/" && cp "$DIST/install.sh" "$WEB/"
+(cd "$WEB" && python3 -m http.server 8000 --bind 127.0.0.1 >/tmp/http.log 2>&1 &)
+sleep 1
+
+say "the one line, as $U ($ID)"
+su - "$U" -c "curl -fsSL http://127.0.0.1:8000/install.sh | LUCH_TAG=$tag LUCH_RELEASE=http://127.0.0.1:8000/$tag sh -s -- --yes" 2>&1 | tee /tmp/install.log
+H=$(getent passwd "$U" | cut -d: -f6)
+for b in luchd luchctl luch-kms luch-recv; do test -x "$H/.local/bin/$b" || { echo "missing $b"; exit 1; }; done
+if ldd "$H"/.local/bin/* | grep 'not found'; then echo "libraries missing"; exit 1; fi
+echo "every library found"
+miss=
+for p in libgstpipewire libgstpulseaudio libgstopus libgstaudioconvert libgstaudioresample libgstva libgstapp \
+    libgstcoreelements libgstvideoparsersbad libgstautodetect; do
+    find /usr/lib /usr/lib64 -name "$p.so" 2>/dev/null | grep -q . || miss="$miss $p"
+done
+[ -z "$miss" ] || { echo "GStreamer plugins missing:$miss"; exit 1; }
+echo "every GStreamer plugin found"
+test -f "$H/.config/systemd/user/luchd.service" && grep -q "ExecStart=$H/.local/bin/luchd" "$H/.config/systemd/user/luchd.service"
+grep -q '^kind=release' "$H/.local/share/luch/install"
+test -f "$H/.local/share/gnome-shell/extensions/luch@toxblh.github.io/extension.js" || echo "(no gnome-shell here: no extension, as expected)"
+
+say "luchd starts and answers on its session bus"
+mkdir -p /run/dbus
+dbus-daemon --system --fork 2>/dev/null || dbus-daemon --system --fork --nopidfile
+# The newer release: the same programs with a mark at the end of luchd, so that the update is seen to land.
+next=v99.0.0
+mkdir -p /tmp/next && tar -xzf "$DIST/$name" -C /tmp/next
+mv "/tmp/next/luch-linux-$tag-x86_64" "/tmp/next/luch-linux-$next-x86_64"
+printf 'LUCH-TEST-MARK' >>"/tmp/next/luch-linux-$next-x86_64/bin/luchd"
+echo 99.0.0 >"/tmp/next/luch-linux-$next-x86_64/VERSION"
+mkdir -p "$WEB/$next"
+(cd /tmp/next && tar czf "$WEB/$next/luch-linux-$next-x86_64.tar.gz" "luch-linux-$next-x86_64")
+(cd "$WEB/$next" && sha256sum "luch-linux-$next-x86_64.tar.gz" >"luch-linux-$next-x86_64.tar.gz.sha256")
+cat >"$WEB/latest.json" <<EOF
+{"tag_name": "$next", "html_url": "http://127.0.0.1:8000/$next", "draft": false, "prerelease": false, "assets": [
+ {"name": "luch-linux-$next-x86_64.tar.gz", "browser_download_url": "http://127.0.0.1:8000/$next/luch-linux-$next-x86_64.tar.gz"},
+ {"name": "luch-linux-$next-x86_64.tar.gz.sha256", "browser_download_url": "http://127.0.0.1:8000/$next/luch-linux-$next-x86_64.tar.gz.sha256"}]}
+EOF
+cat >/tmp/session.sh <<'EOF'
+set -u
+B=$HOME/.local/bin
+LUCH_UPDATE_URL=http://127.0.0.1:8000/latest.json "$B/luchd" >/tmp/luchd.log 2>&1 &
+for i in $(seq 1 30); do "$B/luchctl" update >/tmp/u.txt 2>&1 && break; sleep 1; done
+cat /tmp/u.txt
+grep -q "99.0.0 is out" /tmp/u.txt || { echo "no update seen"; cat /tmp/luchd.log; exit 1; }
+"$B/luchctl" list | tail -2
+echo "--- update now"
+timeout 120 "$B/luchctl" update now || { echo "update failed"; cat /tmp/luchd.log; exit 1; }
+for i in $(seq 1 30); do
+    [ "$(grep -c 'browsing _luch._tcp' /tmp/luchd.log)" -ge 2 ] && break; sleep 1
+done
+grep -c 'browsing _luch._tcp' /tmp/luchd.log
+tail -c 14 "$B/luchd"; echo
+grep -q '^version=99.0.0' "$HOME/.local/share/luch/install"
+"$B/luchctl" update
+grep -E 'update|installed|restart' /tmp/luchd.log
+EOF
+chmod 755 /tmp/session.sh
+su - "$U" -c "dbus-run-session -- sh /tmp/session.sh" 2>&1 | tee /tmp/session.log
+grep -q 'LUCH-TEST-MARK' /tmp/session.log || { echo "the update did not land"; exit 1; }
+say "uninstall"
+su - "$U" -c "sh .local/share/luch/install.sh --uninstall"
+test ! -e "$H/.local/bin/luchd"
+say "OK: $ID"

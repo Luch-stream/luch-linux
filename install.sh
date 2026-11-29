@@ -1,60 +1,519 @@
 #!/bin/sh
-# Builds and installs Luch for the current user: binaries, luch-kms capability, user service,
-# GNOME extension, "Show on TV" in the file managers. SPDX-License-Identifier: GPL-3.0-or-later
+# Luch for this user, in one line:
+#
+#     curl -fsSL https://github.com/Luch-stream/luch-linux/releases/latest/download/install.sh | sh
+#
+# That downloads the latest release, checks its SHA-256 and installs it. Run from an unpacked release (bin/ next to
+# this file) it installs those programs; run from a source checkout it builds them first with cargo.
+#
+# Everything goes into the home folder: the programs (~/.local/bin, or ~/.cargo/bin for a build), luchd's user
+# service, the GNOME extension, "Show on TV" in the file managers, the browser's connection to luchd. The password is
+# asked once, with one question, and only for what the system has to do: missing system packages, the fast mode's
+# permission to read the screen (setcap on luch-kms), network discovery (Avahi) and the firewall.
+#
+#   --yes        answer yes to that question (a script, a fresh machine)
+#   --no-sudo    never ask for the password: the fast mode then stays off, the rest works
+#   --update     what luchd runs to update itself: no question, no password, luchd restarts by itself
+#   --uninstall  take away what this script installed (the settings in ~/.config/luch stay)
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
 set -eu
-cd "$(dirname "$0")"
 
-for crate in luchd luchctl luch-kms luch-recv; do
-    cargo install --locked --path "$crate"
+REPO=${LUCH_REPO:-https://github.com/Luch-stream/luch-linux}
+UUID=luch@toxblh.github.io
+UPDATE=0 YES=0 NOSUDO=0 UNINSTALL=0
+for a in "$@"; do
+    case $a in
+        --update) UPDATE=1 NOSUDO=1 YES=1 ;;
+        --yes | -y) YES=1 ;;
+        --no-sudo) NOSUDO=1 ;;
+        --uninstall) UNINSTALL=1 ;;
+        -h | --help) sed -n '2,/^# SPDX/p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//'; exit 0 ;;
+        *) echo "install.sh: unknown option $a (see --help)" >&2; exit 2 ;;
+    esac
 done
-BIN="${CARGO_HOME:-$HOME/.cargo}/bin"
 
-echo "Granting CAP_SYS_ADMIN to $BIN/luch-kms (needed for the 'fast' KMS mode; sudo asks for a password)"
-sudo setcap cap_sys_admin+ep "$BIN/luch-kms" || echo "setcap failed: 'fast' mode won't work, portal modes will"
+case "${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}" in ru*) RU=1 ;; *) RU=0 ;; esac
+# t "English" "Русский": the line in the desktop's language.
+t() { if [ "$RU" = 1 ]; then printf '%s\n' "$2"; else printf '%s\n' "$1"; fi; }
+die() { printf '%s\n' "$*" >&2; exit 1; }
+have() { command -v "$1" >/dev/null 2>&1; }
 
-install -Dm644 contrib/luchd.service "$HOME/.config/systemd/user/luchd.service"
-sed -i "s|%h/.cargo/bin/luchd|$BIN/luchd|" "$HOME/.config/systemd/user/luchd.service"
-systemctl --user daemon-reload
-systemctl --user enable luchd.service
-systemctl --user restart luchd.service
-# The receiver (this computer showing another device's screen) is off until switched on: "Receive on this computer"
-# in the GNOME menu, or `luchctl receive on`.
-install -Dm644 contrib/luch-recv.service "$HOME/.config/systemd/user/luch-recv.service"
-sed -i "s|%h/.cargo/bin/luch-recv|$BIN/luch-recv|" "$HOME/.config/systemd/user/luch-recv.service"
-systemctl --user daemon-reload
-if systemctl --user is-active --quiet luch-recv.service; then systemctl --user restart luch-recv.service; fi
-
-# The browser extension's way to luchd (luchd does it again on each start, for a browser installed later).
-"$BIN/luchctl" browser install >/dev/null || echo "luchctl browser install failed: the browser extension won't reach luchd"
-
-EXT="$HOME/.local/share/gnome-shell/extensions/luch@toxblh.github.io"
-if command -v gnome-shell >/dev/null 2>&1; then
-    rm -rf "$EXT"
-    cp -r gnome-extension/luch@toxblh.github.io "$EXT"
-    gnome-extensions enable luch@toxblh.github.io 2>/dev/null ||
-        echo "Log out and back in, then: gnome-extensions enable luch@toxblh.github.io"
+if [ "$(id -u)" = 0 ] && [ -z "${LUCH_AS_ROOT:-}" ]; then
+    die "$(t "Run this as yourself, not as root: Luch is installed for your user (the password is asked when needed)." \
+        "Запустите это от своего пользователя, не от root: Луч ставится для вас (пароль спросят, когда он нужен).")"
 fi
 
-# "Show on TV" from the file managers: Open With in any of them, the menu of GNOME Files (with nautilus-python) and
-# of Dolphin. They run luchctl by its full path: a desktop session's PATH often lacks ~/.cargo/bin.
-FM=contrib/file-managers
-DATA="${XDG_DATA_HOME:-$HOME/.local/share}"
-put() { # file, where, mode
-    install -Dm"$3" "$1" "$2"
-    sed -i "s|^Exec=luchctl |Exec=$BIN/luchctl |" "$2"
+# ---------- where the programs come from ----------
+
+here=
+case $0 in */install.sh | install.sh) [ -f "$0" ] && here=$(cd "$(dirname "$0")" && pwd) ;; esac
+if [ -n "$here" ] && [ -x "$here/bin/luchd" ]; then
+    MODE=release SRC=$here
+elif [ -n "$here" ] && [ -f "$here/Cargo.toml" ] && [ -d "$here/luchd" ]; then
+    MODE=source SRC=$here
+else
+    MODE=fetch SRC=
+fi
+
+fetch() { # url file
+    if have curl; then
+        curl -fsSL --retry 3 -o "$2" "$1"
+    elif have wget; then
+        wget -q -O "$2" "$1"
+    else
+        die "$(t "Neither curl nor wget is installed." "Нет ни curl, ни wget.")"
+    fi
 }
-install -Dm644 assets/luch.svg "$DATA/icons/hicolor/scalable/apps/luch.svg"
-for f in "$FM"/applications/*.desktop; do put "$f" "$DATA/applications/${f##*/}" 644; done
-update-desktop-database "$DATA/applications" 2>/dev/null || :
-if command -v nautilus >/dev/null 2>&1; then
-    install -Dm644 "$FM/nautilus/luch.py" "$DATA/nautilus-python/extensions/luch.py"
-    echo "GNOME Files: 'Show on TV' in the menu once nautilus-python is installed and Files restarted (nautilus -q)"
+
+os_id() { (. /etc/os-release 2>/dev/null && echo "${ID:-}") || :; }
+
+if [ "$MODE" = fetch ] && [ "$UNINSTALL" = 0 ]; then
+    arch=$(uname -m)
+    [ "$arch" = x86_64 ] || die "$(t "There is no ready-made Luch for $arch yet. Build it: git clone $REPO && cd luch-linux && ./install.sh" \
+        "Готового Луча для $arch пока нет. Соберите его: git clone $REPO && cd luch-linux && ./install.sh")"
+    # The latest release's tag: the page it redirects to (no API, no rate limit), or LUCH_TAG.
+    tag=${LUCH_TAG:-}
+    if [ -z "$tag" ] && have curl; then
+        tag=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "$REPO/releases/latest" | sed -n 's|.*/releases/tag/||p')
+    fi
+    if [ -z "$tag" ]; then
+        api=$(printf '%s' "$REPO" | sed 's|https://github.com/|https://api.github.com/repos/|')/releases/latest
+        tmp=$(mktemp -d)
+        fetch "$api" "$tmp/latest.json" && tag=$(sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' "$tmp/latest.json" | head -1)
+    fi
+    [ -n "$tag" ] || die "$(t "Could not find the latest Luch release. Check the network and try again." \
+        "Не удалось найти последнюю версию Луча. Проверьте сеть и повторите.")"
+    name=luch-linux-$tag-$arch.tar.gz
+    base=${LUCH_RELEASE:-$REPO/releases/download/$tag}
+    tmp=${tmp:-$(mktemp -d)}
+    t "Downloading Luch ${tag#v}…" "Скачиваю Луч ${tag#v}…"
+    fetch "$base/$name" "$tmp/$name" && fetch "$base/$name.sha256" "$tmp/$name.sha256" ||
+        die "$(t "The download failed. Check the network and try again." "Не скачалось. Проверьте сеть и повторите.")"
+    (cd "$tmp" && sha256sum -c --status "$name.sha256") ||
+        die "$(t "The download is damaged (its SHA-256 does not match): nothing was installed. Try again." \
+            "Файл повреждён (SHA-256 не совпадает): ничего не установлено. Повторите.")"
+    tar -xzf "$tmp/$name" -C "$tmp"
+    LUCH_CLEAN=$tmp exec sh "$tmp/luch-linux-$tag-$arch/install.sh" "$@"
 fi
-if command -v dolphin >/dev/null 2>&1; then
-    # Plasma 6 reads kio/servicemenus (and wants them executable), Plasma 5 kservices5/ServiceMenus.
-    for dir in kio/servicemenus kservices5/ServiceMenus; do
-        for f in "$FM"/dolphin/*.desktop; do put "$f" "$DATA/$dir/${f##*/}" 755; done
+
+# ---------- this computer ----------
+
+DATA=${XDG_DATA_HOME:-$HOME/.local/share}
+CONF=${XDG_CONFIG_HOME:-$HOME/.config}
+UNITS=$CONF/systemd/user
+EXT=$DATA/gnome-shell/extensions/$UUID
+MARKER=$DATA/luch/install
+case $MODE in
+    source) BIN=${LUCH_BIN:-${CARGO_HOME:-$HOME/.cargo}/bin} ;;
+    *) BIN=${LUCH_BIN:-$HOME/.local/bin} ;;
+esac
+FM_FILES="applications/dev.luch.Show.desktop applications/dev.luch.Present.desktop
+nautilus-python/extensions/luch.py
+kio/servicemenus/luch-show.desktop kio/servicemenus/luch-present.desktop
+kservices5/ServiceMenus/luch-show.desktop kservices5/ServiceMenus/luch-present.desktop
+icons/hicolor/scalable/apps/luch.svg"
+user_systemd() { have systemctl && systemctl --user show-environment >/dev/null 2>&1; }
+
+if [ "$UNINSTALL" = 1 ]; then
+    # Where it went, as the install noted it.
+    b=$(sed -n 's/^bin=//p' "$MARKER" 2>/dev/null)
+    [ -n "$b" ] && [ -z "${LUCH_BIN:-}" ] && BIN=$b
+    if user_systemd; then
+        systemctl --user disable --now luchd.service luch-recv.service 2>/dev/null || :
+    fi
+    rm -f "$UNITS/luchd.service" "$UNITS/luch-recv.service"
+    user_systemd && systemctl --user daemon-reload || :
+    for b in luchd luchctl luch-kms luch-recv; do rm -f "$BIN/$b"; done
+    if have gnome-extensions; then gnome-extensions disable "$UUID" 2>/dev/null || :; fi
+    rm -rf "$EXT" "$DATA/luch"
+    for f in $FM_FILES; do rm -f "$DATA/$f"; done
+    for d in .config/google-chrome .config/chromium .config/BraveSoftware/Brave-Browser .config/microsoft-edge \
+        .config/yandex-browser; do rm -f "$HOME/$d/NativeMessagingHosts/dev.luch.luch.json"; done
+    rm -f "$HOME/.mozilla/native-messaging-hosts/dev.luch.luch.json"
+    [ -x /usr/local/libexec/luch/luch-kms ] &&
+        t "Left: /usr/local/libexec/luch (remove it with sudo rm -r /usr/local/libexec/luch)." \
+            "Осталось: /usr/local/libexec/luch (удалить: sudo rm -r /usr/local/libexec/luch)."
+    t "Luch is removed. Your settings stay in $CONF/luch." "Луч удалён. Настройки остались в $CONF/luch."
+    exit 0
+fi
+
+OS=$(os_id)
+if have dpkg-query && have apt-get; then FAMILY=debian
+elif have apt-get && have rpm; then FAMILY=alt
+elif have dnf; then FAMILY=fedora
+elif have pacman; then FAMILY=arch
+elif have zypper; then FAMILY=suse
+else FAMILY=other; fi
+# Systems whose packages come with the image: nothing is installed there, only told.
+FIXED=0
+if [ -e /run/ostree-booted ] || [ "$OS" = steamos ]; then FIXED=1; fi
+
+# The graphics card the screen is on: its VA-API driver encodes the picture.
+GPU=
+for v in /sys/class/drm/card[0-9]*/device/vendor; do
+    [ -r "$v" ] || continue
+    case $(cat "$v") in
+        0x8086) GPU=${GPU:-intel} ;;
+        0x1002) GPU=amd ;;
+        0x10de) GPU=${GPU:-nvidia} ;;
+    esac
+done
+
+# The system packages the release's programs need, by family (the build needs more: README.md).
+packages() {
+    case $FAMILY in
+        debian)
+            echo gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-pipewire \
+                gstreamer1.0-pulseaudio libva2 libva-drm2 libegl1 libgles2 avahi-daemon libcap2-bin
+            case $GPU in intel) echo intel-media-va-driver ;; amd) echo mesa-va-drivers ;; esac ;;
+        fedora)
+            echo gstreamer1-plugins-base gstreamer1-plugins-good gstreamer1-plugins-bad-free pipewire-gstreamer \
+                libva mesa-libEGL libglvnd-gles avahi libcap
+            case $GPU in intel) echo libva-intel-media-driver ;; amd) echo mesa-va-drivers ;; esac ;;
+        arch)
+            echo gst-plugins-base gst-plugins-good gst-plugins-bad-libs gst-plugin-va gst-plugin-pipewire libva \
+                libglvnd avahi libcap
+            case $GPU in intel) echo intel-media-driver ;; amd) echo mesa ;; esac ;;
+        alt)
+            echo gst-plugins-base1.0 gst-plugins-good1.0 gst-plugins-bad1.0 pipewire libva libEGL libGLES \
+                avahi-daemon libcap-utils
+            case $GPU in intel) echo libva-intel-media-driver ;; amd) echo mesa-dri-drivers ;; esac ;;
+    esac
+}
+installed() { # package
+    case $FAMILY in
+        debian) [ "$(dpkg-query -W -f='${db:Status-Status}' "$1" 2>/dev/null)" = installed ] ;;
+        fedora | alt | suse) rpm -q --quiet "$1" 2>/dev/null ;;
+        arch) pacman -Q "$1" >/dev/null 2>&1 ;;
+        *) true ;;
+    esac
+}
+install_packages() { # packages...: the package manager's output goes to a log, shown only when it fails
+    t "Installing system packages…" "Ставлю пакеты системы…"
+    log=${TMPDIR:-/tmp}/luch-packages.log
+    if ! install_packages_ "$@" >"$log" 2>&1; then
+        tail -n 15 "$log" >&2
+        return 1
+    fi
+}
+install_packages_() {
+    case $FAMILY in
+        debian) sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$@" ;;
+        fedora) sudo dnf install -y -q "$@" ;;
+        arch) sudo pacman -S --needed --noconfirm "$@" ;;
+        alt) sudo apt-get update -qq && sudo apt-get install -y -qq "$@" ;;
+    esac
+}
+
+MISSING=
+if [ "$MODE" = release ] && [ "$FIXED" = 0 ]; then
+    for p in $(packages); do installed "$p" || MISSING="$MISSING $p"; done
+    MISSING=${MISSING# }
+fi
+# The GStreamer plugins luchd and luch-recv load, by file: an image-based system (SteamOS, ALT Atomic, Silverblue)
+# cannot add packages, so it is told what does not work instead.
+gst_missing() {
+    for p in pipewire pulseaudio opus audioconvert audioresample va app coreelements videoparsersbad autodetect; do
+        found=
+        for d in /usr/lib/x86_64-linux-gnu/gstreamer-1.0 /usr/lib64/gstreamer-1.0 /usr/lib/gstreamer-1.0; do
+            [ -e "$d/libgst$p.so" ] && found=1 && break
+        done
+        [ -n "$found" ] || printf '%s ' "$p"
+    done
+}
+
+# The fast mode's helper needs a file capability, which a home mounted nosuid ignores: then it lives in /usr/local.
+KMS=$BIN/luch-kms
+if have findmnt && findmnt -no OPTIONS -T "$BIN" 2>/dev/null | grep -q nosuid; then
+    KMS=/usr/local/libexec/luch/luch-kms
+fi
+has_cap() { # file: whether it already has its capability
+    for g in getcap /usr/sbin/getcap /sbin/getcap; do
+        if have "$g" || [ -x "$g" ]; then "$g" "$1" 2>/dev/null | grep -q cap_sys_admin; return; fi
+    done
+    return 1
+}
+
+NEED_AVAHI=0
+case $(systemctl is-system-running 2>/dev/null || :) in
+    running | degraded | starting) systemctl is-active --quiet avahi-daemon 2>/dev/null || NEED_AVAHI=1 ;;
+esac
+# SteamOS ships Avahi with publishing off: receivers then do not list this computer as a sender.
+NEED_PUBLISH=0
+grep -qsE '^disable-(user-service-)?publishing=yes' /etc/avahi/avahi-daemon.conf && NEED_PUBLISH=1
+
+# The ports receivers come to: the web receiver (47801) and cast files (47810) for luchd, the control, TLS and
+# media ports (47800-47803) for luch-recv, mDNS (5353) for finding each other.
+FW=
+in_ranges() { # port proto "port[-port]/proto ..."
+    for r in $3; do
+        case $r in */"$2") ;; *) continue ;; esac
+        r=${r%/*}; lo=${r%-*}; hi=${r#*-}
+        [ "$1" -ge "$lo" ] && [ "$1" -le "$hi" ] && return 0
+    done
+    return 1
+}
+if have firewall-cmd && firewall-cmd --state >/dev/null 2>&1; then
+    zone=$(firewall-cmd --get-default-zone 2>/dev/null || echo public)
+    ports=$(firewall-cmd --zone="$zone" --list-ports 2>/dev/null || :)
+    services=$(firewall-cmd --zone="$zone" --list-services 2>/dev/null || :)
+    case " $services " in
+        *" luch "*) ;;
+        *) in_ranges 47801 tcp "$ports" && in_ranges 47810 tcp "$ports" || FW=firewalld ;;
+    esac
+    # mDNS answers come to 5353, below the high ports some zones open (SteamOS's public zone opens 1024-65535 only).
+    case " $services " in
+        *" mdns "*) ;;
+        *) in_ranges 5353 udp "$ports" || FW=firewalld ;;
+    esac
+elif [ -r /etc/ufw/ufw.conf ] && grep -q '^ENABLED=yes' /etc/ufw/ufw.conf && have systemctl &&
+    systemctl is-active --quiet ufw 2>/dev/null; then
+    [ -r "$CONF/luch/ufw-opened" ] || FW=ufw
+fi
+open_firewall() {
+    case $FW in
+        firewalld)
+            if ! sudo firewall-cmd --permanent --info-service=luch >/dev/null 2>&1; then
+                sudo firewall-cmd -q --permanent --new-service=luch
+                sudo firewall-cmd -q --permanent --service=luch --set-description="Luch: screen mirroring to a TV"
+                for p in 47800-47803/tcp 47810/tcp 47802-47803/udp; do
+                    sudo firewall-cmd -q --permanent --service=luch --add-port="$p"
+                done
+            fi
+            sudo firewall-cmd -q --permanent --zone="$zone" --add-service=luch
+            sudo firewall-cmd -q --permanent --zone="$zone" --add-service=mdns 2>/dev/null || :
+            sudo firewall-cmd -q --reload ;;
+        ufw)
+            for p in 47800:47803/tcp 47810/tcp 47802:47803/udp 5353/udp; do sudo ufw allow "$p" comment Luch >/dev/null; done
+            mkdir -p "$CONF/luch" && : >"$CONF/luch/ufw-opened" ;;
+    esac
+}
+
+# ---------- the one question ----------
+
+ask_tty() { # prompt: true for yes
+    [ "$YES" = 1 ] && return 0
+    { : </dev/tty; } 2>/dev/null || return 1
+    printf '%s ' "$1" >/dev/tty
+    read -r answer </dev/tty || return 1
+    case $answer in "" | [yYдД]*) return 0 ;; *) return 1 ;; esac
+}
+
+WANT_CAP=0
+if [ -f "$KMS" ] && has_cap "$KMS"; then :; else WANT_CAP=1; fi
+SUDO=0
+if [ "$UPDATE" = 0 ]; then
+    todo=
+    if [ -n "$MISSING" ]; then
+        todo="$todo
+  - $(t "install the system packages it needs: $MISSING" "поставить нужные пакеты системы: $MISSING")"
+    fi
+    if [ "$FIXED" = 1 ] && [ "$MODE" = release ]; then
+        gm=$(gst_missing)
+        case " $gm " in *" va "*)
+            t "This system has no GStreamer VA plugin (and cannot add one): \"Show one window\" and \"Second screen\" will not work; the full screen does." \
+                "В этой системе нет модуля VA для GStreamer (и его не добавить): «Показать одно окно» и «Как второй экран» работать не будут, весь экран — будет." ;;
+        esac
+        gm=$(for w in $gm; do [ "$w" = va ] || printf '%s ' "$w"; done)
+        [ -z "$gm" ] || t "Missing GStreamer plugins (the system's image would have to bring them): $gm" \
+            "Нет модулей GStreamer (их должен принести образ системы): $gm"
+    fi
+    [ "$WANT_CAP" = 1 ] && todo="$todo
+  - $(t "let its fastest mode read the screen (only the small luch-kms helper gets that permission)" \
+        "разрешить самому быстрому режиму читать экран (это право получит только маленький помощник luch-kms)")"
+    [ "$NEED_AVAHI" = 1 ] && todo="$todo
+  - $(t "turn on finding devices on the network (Avahi)" "включить поиск устройств в сети (Avahi)")"
+    [ "$NEED_PUBLISH" = 1 ] && todo="$todo
+  - $(t "let TVs see this computer on the network (Avahi publishing, off on SteamOS)" \
+        "дать телевизорам видеть этот компьютер в сети (публикация Avahi, на SteamOS выключена)")"
+    [ -n "$FW" ] && todo="$todo
+  - $(t "let the TV through the firewall ($FW)" "пропустить ТВ через файрвол ($FW)")"
+    if [ -n "$todo" ] && [ "$NOSUDO" = 0 ] && have sudo; then
+        printf '%s%s\n' "$(t "Luch needs your password once, to:" "Луч один раз спросит пароль, чтобы:")" "$todo"
+        if ask_tty "$(t "Go on? [Y/n]" "Продолжить? [Д/н]")"; then
+            SUDO=1
+            if ! sudo -n true 2>/dev/null && ! sudo -v; then
+                SUDO=0
+                # A Steam Deck's user has no password until one is set.
+                [ "$OS" = steamos ] && t "On a Steam Deck, set a password first: type passwd here, then run this line again." \
+                    "На Steam Deck сначала задайте пароль: наберите здесь passwd, потом запустите эту строку снова."
+            fi
+        fi
+        [ "$SUDO" = 1 ] || t "Fine: Luch is installed without these; run this again any time to add them." \
+            "Хорошо: Луч ставится без этого; запустите установку снова, когда захотите."
+    fi
+    if [ "$SUDO" = 1 ]; then
+        if [ -n "$MISSING" ] && [ "$FIXED" = 0 ]; then
+            # shellcheck disable=SC2086 # one word per package
+            install_packages $MISSING || t "Some packages did not install: $MISSING" "Не все пакеты поставились: $MISSING"
+        fi
+        if [ "$NEED_AVAHI" = 1 ]; then sudo systemctl enable --now avahi-daemon || :; fi
+        if [ "$NEED_PUBLISH" = 1 ]; then
+            sudo sed -i -E 's/^(disable-(user-service-)?publishing)=yes/\1=no/' /etc/avahi/avahi-daemon.conf &&
+                sudo systemctl try-restart avahi-daemon || :
+        fi
+        [ -n "$FW" ] && { open_firewall || t "The firewall was not changed." "Файрвол не изменён."; }
+    fi
+fi
+
+# ---------- the programs ----------
+
+if [ "$MODE" = source ]; then
+    have cargo || die "$(t "Building needs Rust (https://rustup.rs) and the libraries listed in README.md. Or use the one-line install, which builds nothing." \
+        "Для сборки нужен Rust (https://rustup.rs) и библиотеки из README.md. Или поставьте одной строкой: там ничего не собирается.")"
+    for crate in luchd luchctl luch-kms luch-recv; do
+        cargo install --locked --root "${BIN%/bin}" --path "$SRC/$crate"
     done
 fi
 
-echo "Done. Try: luchctl"
+# A new file next to the old one, then renamed over it: a running luchd keeps its own. 1 when it was the same.
+put() { # src dst mode
+    if [ -f "$2" ] && cmp -s "$1" "$2"; then return 1; fi
+    mkdir -p "$(dirname "$2")"
+    install -m"$3" "$1" "$2.new" && mv -f "$2.new" "$2"
+}
+KMS_CHANGED=0
+if [ "$MODE" = release ]; then
+    mkdir -p "$BIN"
+    for b in luchd luchctl luch-recv; do put "$SRC/bin/$b" "$BIN/$b" 755 || :; done
+    if [ "$KMS" = "$BIN/luch-kms" ]; then
+        put "$SRC/bin/luch-kms" "$KMS" 755 && KMS_CHANGED=1 || :
+    elif [ "$SUDO" = 1 ] || sudo -n true 2>/dev/null; then
+        if ! cmp -s "$SRC/bin/luch-kms" "$KMS"; then
+            sudo install -Dm755 "$SRC/bin/luch-kms" "$KMS" && KMS_CHANGED=1
+        fi
+    fi
+elif [ "$MODE" = source ] && [ "$KMS" != "$BIN/luch-kms" ] && [ "$SUDO" = 1 ]; then
+    sudo install -Dm755 "$BIN/luch-kms" "$KMS" && KMS_CHANGED=1
+fi
+[ "$MODE" = source ] && KMS_CHANGED=1 # cargo install always writes it anew
+# An update asks again only when it replaced the helper; an install whenever it has no capability yet.
+if [ "$KMS_CHANGED" = 1 ] || { [ "$UPDATE" = 0 ] && ! has_cap "$KMS"; }; then
+    if [ "$SUDO" = 1 ] && [ -f "$KMS" ] && sudo setcap cap_sys_admin+ep "$KMS"; then :
+    elif [ -f "$KMS" ] && sudo -n setcap cap_sys_admin+ep "$KMS" 2>/dev/null; then :
+    elif [ "$UPDATE" = 1 ]; then
+        echo "LUCH_SETCAP=$KMS" # luchd: the menu asks for the password (update.rs)
+    elif [ -f "$KMS" ]; then
+        t "The fast mode is off until: sudo setcap cap_sys_admin+ep $KMS (the other modes work)." \
+            "Быстрый режим выключен, пока не выполнить: sudo setcap cap_sys_admin+ep $KMS (остальные режимы работают)."
+    fi
+fi
+
+# ---------- the services ----------
+
+unit() { # name: contrib's unit with this install's paths
+    sed "s|%h/.cargo/bin/|$BIN/|" "$SRC/contrib/$1"
+    if [ "$1" = luchd.service ] && [ "$KMS" != "$BIN/luch-kms" ]; then
+        printf '\n[Service]\nEnvironment=LUCH_KMS=%s\n' "$KMS"
+    fi
+}
+mkdir -p "$UNITS"
+for u in luchd.service luch-recv.service; do
+    unit "$u" >"$UNITS/$u.new"
+    if cmp -s "$UNITS/$u.new" "$UNITS/$u"; then rm -f "$UNITS/$u.new"; else mv -f "$UNITS/$u.new" "$UNITS/$u"; fi
+done
+STARTED=0
+if user_systemd; then
+    systemctl --user daemon-reload
+    systemctl --user enable --quiet luchd.service
+    if [ "$UPDATE" = 0 ]; then
+        systemctl --user restart luchd.service && STARTED=1
+        # The receiver (this computer showing another device's screen) is off until switched on: "Receive on this
+        # computer" in the GNOME menu, or `luchctl receive on`.
+        if systemctl --user is-active --quiet luch-recv.service; then systemctl --user restart luch-recv.service; fi
+    fi
+fi
+
+# ---------- the desktop ----------
+
+# GNOME Shell's quick settings. It is loaded at login: a new extension shows after logging out and back in.
+RELOGIN=0
+ext_src=$SRC/gnome-extension/$UUID
+if [ -d "$ext_src" ] && { have gnome-shell || [ -d "$EXT" ]; }; then
+    if ! diff -rq "$ext_src" "$EXT" >/dev/null 2>&1; then
+        rm -rf "$EXT"
+        mkdir -p "$(dirname "$EXT")"
+        cp -r "$ext_src" "$EXT"
+        RELOGIN=1
+    fi
+    if [ "$UPDATE" = 0 ] && have gsettings; then
+        # On by itself at the next login, also where the shell does not know the extension yet (Wayland).
+        on=$(gsettings get org.gnome.shell enabled-extensions 2>/dev/null || echo "@as []")
+        case $on in
+            *"'$UUID'"*) ;;
+            "@as []" | "[]") gsettings set org.gnome.shell enabled-extensions "['$UUID']" 2>/dev/null || : ;;
+            *) gsettings set org.gnome.shell enabled-extensions "${on%]}, '$UUID']" 2>/dev/null || : ;;
+        esac
+        gnome-extensions enable "$UUID" 2>/dev/null || :
+    fi
+fi
+[ "$UPDATE" = 1 ] && [ "$RELOGIN" = 1 ] && echo "LUCH_RELOGIN=1"
+
+# "Show on TV" from the file managers: Open With in any of them, the menu of GNOME Files (with nautilus-python) and
+# of Dolphin. They run luchctl by its full path: a desktop session's PATH often lacks ~/.local/bin.
+FM=$SRC/contrib/file-managers
+desktop_file() { # file, where, mode
+    sed "s|^Exec=luchctl |Exec=$BIN/luchctl |" "$1" >"$2.new" && chmod "$3" "$2.new" && mv -f "$2.new" "$2"
+}
+mkdir -p "$DATA/icons/hicolor/scalable/apps" "$DATA/applications"
+[ -f "$SRC/assets/luch.svg" ] && install -m644 "$SRC/assets/luch.svg" "$DATA/icons/hicolor/scalable/apps/luch.svg"
+for f in "$FM"/applications/*.desktop; do desktop_file "$f" "$DATA/applications/${f##*/}" 644; done
+update-desktop-database "$DATA/applications" 2>/dev/null || :
+if have nautilus; then
+    install -Dm644 "$FM/nautilus/luch.py" "$DATA/nautilus-python/extensions/luch.py"
+fi
+if have dolphin; then
+    # Plasma 6 reads kio/servicemenus (and wants them executable), Plasma 5 kservices5/ServiceMenus.
+    for dir in kio/servicemenus kservices5/ServiceMenus; do
+        mkdir -p "$DATA/$dir"
+        for f in "$FM"/dolphin/*.desktop; do desktop_file "$f" "$DATA/$dir/${f##*/}" 755; done
+    done
+fi
+# The browser extension's way to luchd (browser-extension/README.md): a manifest per browser found.
+"$BIN/luchctl" browser install >/dev/null 2>&1 || :
+if [ -d "$SRC/browser-extension" ]; then
+    rm -rf "$DATA/luch/browser-extension"
+    mkdir -p "$DATA/luch" && cp -r "$SRC/browser-extension" "$DATA/luch/browser-extension"
+fi
+
+# How this install updates (luchd/src/update.rs): a release by itself, a build with git pull.
+mkdir -p "$DATA/luch"
+version=$(cat "$SRC/VERSION" 2>/dev/null || sed -n 's/^version = "\(.*\)"/\1/p' "$SRC/luchd/Cargo.toml" 2>/dev/null | head -1)
+case $MODE in release) kind=release ;; *) kind=source ;; esac
+printf 'kind=%s\nbin=%s\nversion=%s\nkms=%s\n' "$kind" "$BIN" "$version" "$KMS" >"$MARKER"
+# Kept for --uninstall: sh ~/.local/share/luch/install.sh --uninstall
+[ "$SRC/install.sh" = "$DATA/luch/install.sh" ] || install -m644 "$SRC/install.sh" "$DATA/luch/install.sh"
+
+[ -n "${LUCH_CLEAN:-}" ] && rm -rf "$LUCH_CLEAN"
+if [ "$UPDATE" = 1 ]; then
+    echo "Luch $version installed into $BIN"
+    exit 0
+fi
+
+# ---------- what next ----------
+
+echo
+t "Luch $version is installed." "Луч $version установлен."
+[ "$STARTED" = 1 ] || t "Its service did not start here: log out and back in, or run: $BIN/luchd" \
+    "Его служба здесь не запустилась: выйдите из сеанса и войдите снова, или запустите: $BIN/luchd"
+[ "$GPU" = nvidia ] && t "Note: NVIDIA graphics cannot send the picture yet (no VA-API encoder); casting files works." \
+    "Учтите: видеокарты NVIDIA пока не могут передавать картинку (нет кодировщика VA-API); показ файлов работает."
+[ "$FAMILY" = fedora ] && [ "$GPU" = amd ] &&
+    t "Fedora's AMD video driver has no H.264/HEVC encoder: for older Radeons install mesa-va-drivers-freeworld from RPM Fusion." \
+        "В драйвере AMD у Fedora нет кодировщика H.264/HEVC: для старых Radeon поставьте mesa-va-drivers-freeworld из RPM Fusion."
+step=1
+if [ "$RELOGIN" = 1 ]; then
+    t "  $step. Log out and back in once: Luch joins the menu in the top-right corner." \
+        "  $step. Выйдите из сеанса и войдите снова (один раз): Луч появится в меню в правом верхнем углу."
+    step=2
+fi
+if [ -d "$EXT" ]; then
+    t "  $step. Open Luch on the TV, then pick the TV in that menu (Luch)." \
+        "  $step. Откройте Луч на телевизоре и выберите его в этом меню (Луч)."
+else
+    t "  $step. Open Luch on the TV, then in a terminal: luchctl (or \"Show on TV\" in the file manager)." \
+        "  $step. Откройте Луч на телевизоре, затем в терминале: luchctl (или «Показать на ТВ» в файловом менеджере)."
+fi
+case ":$PATH:" in *":$BIN:"*) ;; *) t "  (luchctl is in $BIN, which is not in PATH yet: a new login adds it on most systems.)" \
+    "  (luchctl лежит в $BIN, его пока нет в PATH: на большинстве систем он появится после нового входа.)" ;; esac
