@@ -33,11 +33,16 @@ How the video gets to the TV:
 
 - **Direct.** The TV fetches the video itself, with the page's address as `Referer`. This needs nothing from this
   computer, which may even go to sleep.
-- **Through this computer** (*relay*). luchd fetches the video and passes it on, for links the TV cannot open by
-  itself: a company site behind a VPN, a local address, a login. This happens by itself for local addresses, and
-  again whenever a direct cast fails. The toolbar popup can force either way.
+- **Through the browser.** The browser fetches the video, the way it fetched the page, and the Luch app on this
+  computer passes the bytes on to the TV. Whatever lets the browser reach the site works for the TV too: a VPN or
+  proxy extension (a company's site reachable only through it), the site's login, the browser's certificates. This
+  happens by itself for local and company addresses, and again whenever a direct cast fails. The browser has to stay
+  open while the TV plays.
+- **Through this computer** (*relay*). The Luch app fetches the video with this computer's own network and passes it
+  on. That is for a computer that is on the VPN itself; it is also tried when the browser's way fails.
+- The toolbar popup can force one way for every site, and another for the site in the open tab.
 - **Cookies** (the site's login) never leave this computer, unless you mark a TV as your own in the popup: then they
-  go to that TV for direct fetching. Otherwise a link that needs a login is relayed, and the cookies stay here.
+  go to that TV for direct fetching. Through the browser they never even leave the browser.
 
 ## What works
 
@@ -53,10 +58,59 @@ How the video gets to the TV:
   (PeerTube) and with separate sound tracks. Relayed, a manifest's pieces come through this computer too.
 - Sites with DRM (Netflix and the like) cannot be cast this way.
 
+## The host's messages
+
+The extension talks to the Luch app on this computer through a native messaging host: `luchctl` on Linux
+(luchctl/src/native.rs, passing requests to luchd) and on macOS (luch-mac `NativeHost.swift`, passing them to
+Luch.app), `luch-win.exe` on Windows (`src/browser.rs`, the sender itself). All three speak the same messages, each a
+4-byte native-endian length and then JSON.
+
+Requests and their answers:
+
+| Extension → host | Host → extension |
+|---|---|
+| `{"id":1,"op":"receivers"}` | `{"id":1,"ok":[{"id","name","model","connected","media","media_types",…}]}` |
+| `{"id":2,"op":"cast","receiver":R,"items":[link],"options":{…}}` | `{"id":2,"ok":"media"}` |
+| `{"id":3,"op":"cmd","receiver":R,"cmd":{"do":"pause"}}` | `{"id":3,"ok":true}` |
+| `{"id":4,"op":"state","receiver":R}` | `{"id":4,"ok":{media_state, or {}}}` |
+| `{"id":5,"op":"stop","receiver":R}` | `{"id":5,"ok":true}` |
+| `{"id":6,"op":"version"}` | `{"id":6,"ok":"0.4.0"}` |
+
+A failure answers `{"id":n,"error":"<reason>"}`; `bad_link` in it means the TV refused the link at once (a host it
+cannot resolve), and the extension tries the next way. Unasked, the host sends `{"event":"state","receiver":R,
+"state":{…}}` as the TV's playback changes, and `{"state":"stopped"}` at the end. `options` are luchd's `Cast` options
+(docs/dbus.md) with `via`: `direct`, `sender` or `browser`.
+
+**Through the browser** (`via: browser`) the host shares a link with the TV as for a relayed one, but every request
+the TV makes for it, a playlist's pieces included, becomes a fetch the extension makes:
+
+1. host → extension `{"t":"fetch","id":F,"url":U,"method":"GET","range":"bytes=…","referer":P}`: `range` is the
+   TV's, when it asked for one; `referer` the page's.
+2. extension → host `{"t":"head","id":F,"status":206,"url":U2,"headers":{…}}`: the origin's status (an error too,
+   which the TV then gets: a 410 fails the TV's player instead of playing nothing), where the link ended up after
+   redirects, and its `content-type`, `content-length`, `content-range`, `accept-ranges`, `last-modified`, `etag`
+   (without the length when the browser unpacked a gzipped body).
+3. extension → host `{"t":"body","id":F,"data":"<base64>"}`, at most 256 KB of bytes each, as they come.
+4. extension → host `{"t":"end","id":F}`, or `{"t":"fail","id":F,"why":"…"}` when the fetch failed (before the head:
+   the TV gets 502; after it, a body cut short).
+
+Flow: the extension may send 8 MB of body ahead of the host; for every 4 MB the host has passed on to the TV it sends
+`{"t":"more","id":F}`, which lets the extension send 4 MB more. A slow or paused TV so holds the browser back instead
+of the whole film piling up in memory. When the TV lets go (a seek, a stop) the host sends `{"t":"cancel","id":F}` and
+the extension stops fetching. Host messages stay small (a browser takes at most 1 MB from a host at once).
+
+The open native port keeps Chrome's service worker (Manifest V3) alive while a cast plays, so the extension is there
+to fetch. When the port closes (the browser quits) the host fails what is waiting and stops serving: the TV gets an
+error, not a video that ends early. On macOS and Linux the host is a separate process from the app that serves the TV,
+so it opens a gateway on the loopback (`127.0.0.1`, a random port and a secret path) and gives it to the app as the
+cast's `through`; the app's relay asks the gateway instead of the origin and rewrites HLS playlists and DASH manifests
+as it does for any relayed link, so their pieces come through the browser too.
+
 ## Tests
 
 `node --test browser-extension/test/*.test.js` checks the decisions (`core.js`) and the two manifests;
 `test/sites.test.js` holds the player structures met on real sites (which frame loaded what, shadow roots, segment
 names), as small made-up fixtures.
 `browser-extension/test/host_e2e.py <receiver id>` runs the native host the way a browser does, against a running
-luchd and a real TV.
+luchd and a real TV. Each host tests its side of the browser's way with a fake extension (luchd's luchctl, the Mac's
+`BrowserWayTests`, luch-win's `browser.rs`).

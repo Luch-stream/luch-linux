@@ -9,7 +9,8 @@
     "webNavigation",
     "cookies",
     "storage",
-    "activeTab"
+    "activeTab",
+    "declarativeNetRequestWithHostAccess"
   ],
   "host_permissions": [
     "<all_urls>"

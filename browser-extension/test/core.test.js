@@ -26,12 +26,19 @@ test("hosts the TV cannot reach by itself", () => {
   }
 });
 
-test("relayed when private, direct otherwise, or as the person chose", () => {
-  assert.equal(c.chooseVia("https://video.corp/a.mp4"), "sender");
-  assert.equal(c.chooseVia("http://192.168.1.5:8080/a.mp4"), "sender");
+test("through the browser when private, direct otherwise, or as the person chose", () => {
+  assert.equal(c.chooseVia("https://video.corp/a.mp4"), "browser");
+  assert.equal(c.chooseVia("http://192.168.1.5:8080/a.mp4"), "browser");
   assert.equal(c.chooseVia("https://cdn.example/a.mp4"), "direct");
+  assert.equal(c.chooseVia("https://cdn.example/a.mp4", "auto"), "direct");
+  assert.equal(c.chooseVia("https://cdn.example/a.mp4", "browser"), "browser");
   assert.equal(c.chooseVia("https://cdn.example/a.mp4", "always"), "sender");
   assert.equal(c.chooseVia("http://nas.local/a.mp4", "never"), "direct");
+  // a choice for the site wins over the one for every site; "auto" or none leaves it to that
+  assert.equal(c.chooseVia("https://cdn.example/a.mp4", "never", "browser"), "browser");
+  assert.equal(c.chooseVia("https://cdn.example/a.mp4", "browser", "always"), "sender");
+  assert.equal(c.chooseVia("https://cdn.example/a.mp4", "always", "auto"), "sender");
+  assert.equal(c.chooseVia("https://cdn.example/a.mp4", "browser", undefined), "browser");
 });
 
 test("a video's own link wins over what the page fetched", () => {
@@ -67,11 +74,94 @@ test("cookies stay on this computer unless it relays or the TV is trusted", () =
   assert.equal(home.headers.Cookie, "session=s3cret");
 });
 
-test("a failed direct cast is retried through this computer, once", () => {
-  assert.equal(c.shouldRetryRelayed("direct", { state: "error" }), true);
-  assert.equal(c.shouldRetryRelayed("direct", { code: "bad_link" }), true);
-  assert.equal(c.shouldRetryRelayed("sender", { state: "error" }), false);
-  assert.equal(c.shouldRetryRelayed("direct", { state: "playing" }), false);
+test("a failed cast is retried through the browser, then this computer, each once", () => {
+  assert.equal(c.retryVia(["direct"], { state: "error" }), "browser");
+  assert.equal(c.retryVia(["direct"], { code: "bad_link" }), "browser");
+  assert.equal(c.retryVia(["direct", "browser"], { state: "error" }), "sender");
+  assert.equal(c.retryVia(["direct", "browser", "sender"], { state: "error" }), null);
+  // chosen to go through this computer, it still tries the browser when that fails
+  assert.equal(c.retryVia(["sender"], { state: "error" }), "browser");
+  assert.equal(c.retryVia(["browser"], { state: "error", detail: "HTTP 502" }), "sender");
+  assert.equal(c.retryVia(["direct"], { state: "playing" }), null);
+  assert.equal(c.retryVia(["direct"], null), null);
+});
+
+test("a link the receiver refuses at once (no such host) goes the next way too", () => {
+  assert.equal(c.retryVia(["direct"], c.refusal("bad_link: unknown host")), "browser");
+  assert.equal(c.retryVia(["direct"], c.refusal("busy")), null);
+  assert.equal(c.retryVia(["direct"], c.refusal("")), null);
+});
+
+test("through the browser the cookies stay in it, even for a trusted TV", () => {
+  const o = c.castOptions({ title: "Film", pageUrl: "https://intranet.corp/v/1", cookie: "s=1", via: "browser", trusted: true });
+  assert.equal(o.via, "browser");
+  assert.equal(o.headers.Cookie, undefined);
+  assert.equal(o.headers.Referer, "https://intranet.corp/v/1");
+});
+
+test("the answer's headers passed on, without a length the browser unpacked", () => {
+  const h = new Map(Object.entries({ "content-type": "video/mp4", "content-length": "1000", "content-range": "bytes 0-999/5000",
+    "accept-ranges": "bytes", "set-cookie": "s=1", "x-other": "y" }));
+  assert.deepEqual(c.passedBack(h), { "content-type": "video/mp4", "content-length": "1000",
+    "content-range": "bytes 0-999/5000", "accept-ranges": "bytes" });
+  const packed = new Map(Object.entries({ "content-type": "application/vnd.apple.mpegurl", "content-length": "80",
+    "content-encoding": "gzip" }));
+  assert.deepEqual(c.passedBack(packed), { "content-type": "application/vnd.apple.mpegurl" });
+  assert.equal(c.passedBack({ "content-length": "5", "content-encoding": "identity" })["content-length"], "5");
+});
+
+test("bytes as base64, as Buffer has them", () => {
+  const b = new Uint8Array(100000).map((_, i) => (i * 7) & 255);
+  assert.equal(c.toBase64(b), Buffer.from(b).toString("base64"));
+  assert.equal(c.toBase64(new Uint8Array(0)), "");
+});
+
+/** A stream's reader handing out `pieces` (sizes), each after `gap` ms. */
+function reader(pieces, gap = 0) {
+  let i = 0, n = 0;
+  return {
+    read: () => new Promise((res) => setTimeout(() => {
+      if (i >= pieces.length) return res({ done: true });
+      const v = new Uint8Array(pieces[i++]).map(() => n++ & 255);
+      res({ done: false, value: v });
+    }, gap)),
+  };
+}
+
+test("a body goes in pieces of 256 KB at most, all of it, in order", async () => {
+  const sent = [];
+  const credit = { left: Infinity, wait: async () => true };
+  const done = await c.pump(reader([100000, 300000, 50000, 1]), (b) => sent.push(b), credit);
+  assert.equal(done, true);
+  assert.ok(sent.every((b) => b.length <= c.CHUNK && b.length > 0));
+  const all = Buffer.concat(sent.map((b) => Buffer.from(b)));
+  assert.equal(all.length, 450001);
+  assert.ok(all.every((x, i) => x === (i & 255)));
+});
+
+test("a slow stream is passed on as it trickles, not held until 256 KB", async () => {
+  const sent = [];
+  const at = [];
+  const t0 = Date.now();
+  await c.pump(reader([1000, 1000, 1000], 150), (b) => (sent.push(b.length), at.push(Date.now() - t0)),
+    { left: Infinity, wait: async () => true }, 50);
+  assert.deepEqual(sent, [1000, 1000, 1000]);
+  assert.ok(at[0] < 300, `the first came at ${at[0]} ms`);
+});
+
+test("no more than the host's credit is sent until it gives more; stopped, it ends", async () => {
+  const sent = [];
+  let more = null;
+  const credit = { left: 300000, wait: () => new Promise((res) => (more = res)) };
+  const run = c.pump(reader(Array(10).fill(100000)), (b) => sent.push(b.length), credit);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(sent.reduce((a, b) => a + b, 0), 300000, "it waits at the credit");
+  credit.left += 400000;
+  more(true);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(sent.reduce((a, b) => a + b, 0), 700000);
+  more(false); // the host went, or cancelled
+  assert.equal(await run, false);
 });
 
 test("clock and position between reports", () => {

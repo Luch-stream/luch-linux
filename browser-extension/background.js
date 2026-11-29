@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The extension's middle: watches which media links each tab loads, talks to luchd through the native host
-// (`luchctl`, see luchctl/src/native.rs) and passes the TV's playback state to the tab that cast.
+// (`luchctl`, see luchctl/src/native.rs) and passes the TV's playback state to the tab that cast. For a cast "through
+// the browser" it also fetches what the TV asks for, for the host to pass on (README, "The host's messages").
 "use strict";
 if (typeof importScripts === "function" && typeof LuchCore === "undefined") importScripts("core.js");
 const B = typeof browser !== "undefined" ? browser : chrome;
@@ -89,6 +90,9 @@ function connect() {
     port = null;
     for (const [, w] of waiting) w.reject(new Error(hostHint(why)));
     waiting.clear();
+    // The host is gone with whatever it passed on: nothing to fetch for it any more.
+    for (const [, f] of fetches) f.stop();
+    fetches.clear();
   });
   return port;
 }
@@ -127,12 +131,105 @@ function ask(op, fields, ms = 15000) {
 }
 
 function onHostMessage(m) {
+  if (m.t) return onFetchMessage(m);
   if (m.event === "state") return onState(m.receiver, m.state);
   const w = waiting.get(m.id);
   if (!w) return;
   waiting.delete(m.id);
   if ("error" in m) w.reject(new Error(m.error));
   else w.resolve(m.ok);
+}
+
+// ---- fetching for the host (via "browser") ----------------------------------------------------------------
+//
+// The host asks {t:"fetch", id, url, range?, method, referer?} for each request of the TV's; this answers
+// {t:"head"}, {t:"body"}…, then {t:"end"} or {t:"fail"}, never more than the host's credit ahead of it ({t:"more"}),
+// and stops at {t:"cancel"}. An open native port keeps Chrome's service worker alive meanwhile.
+
+const fetches = new Map(); // the host's fetch id -> {stop(), more()}
+
+function onFetchMessage(m) {
+  if (m.t === "fetch") return void fetchForHost(m);
+  const f = fetches.get(m.id);
+  if (!f) return;
+  if (m.t === "more") f.more();
+  else if (m.t === "cancel") {
+    fetches.delete(m.id);
+    f.stop();
+  }
+}
+
+function toHost(msg) {
+  try {
+    if (port) port.postMessage(msg);
+  } catch (e) {
+    // the host has gone; its fetches stop with it
+  }
+}
+
+async function fetchForHost(m) {
+  const ctl = new AbortController();
+  let wake = null;
+  let stopped = false;
+  const credit = {
+    left: 2 * LuchCore.WINDOW,
+    wait: () => (stopped ? Promise.resolve(false) : new Promise((res) => (wake = res))),
+  };
+  const f = {
+    stop() {
+      stopped = true;
+      ctl.abort();
+      if (wake) wake(false);
+    },
+    more() {
+      credit.left += LuchCore.WINDOW;
+      if (wake) wake(true);
+      wake = null;
+    },
+  };
+  fetches.set(m.id, f);
+  const say = (msg) => !stopped && toHost(Object.assign({ id: m.id }, msg));
+  try {
+    if (!/^https?:/i.test(m.url || "")) throw new Error("not a link");
+    await useReferer(m.referer);
+    const headers = m.range ? { Range: m.range } : {};
+    const r = await fetch(m.url, { method: m.method === "HEAD" ? "HEAD" : "GET", headers, credentials: "include",
+      cache: "no-store", signal: ctl.signal });
+    say({ t: "head", status: r.status, url: r.url || m.url, headers: LuchCore.passedBack(r.headers) });
+    if (r.body && m.method !== "HEAD") {
+      const done = await LuchCore.pump(r.body.getReader(), (bytes) => say({ t: "body", data: LuchCore.toBase64(bytes) }), credit);
+      if (!done) return;
+    }
+    say({ t: "end" });
+  } catch (e) {
+    say({ t: "fail", why: String((e && e.message) || e) });
+  } finally {
+    if (fetches.get(m.id) === f) fetches.delete(m.id);
+  }
+}
+
+/**
+ * The page's address as the Referer of what the extension fetches for the host, which a site may check: fetch()
+ * cannot set it, a session rule can (Chrome 101+, Firefox 113+); without one the fetch goes with none.
+ */
+let referer = null;
+async function useReferer(url) {
+  const dnr = B.declarativeNetRequest;
+  if (!url || url === referer || !/^https?:/.test(url) || !dnr || !dnr.updateSessionRules) return;
+  try {
+    await dnr.updateSessionRules({
+      removeRuleIds: [1],
+      addRules: [{
+        id: 1,
+        priority: 1,
+        action: { type: "modifyHeaders", requestHeaders: [{ header: "Referer", operation: "set", value: url }] },
+        condition: { initiatorDomains: [B.runtime.id], resourceTypes: ["xmlhttprequest", "other"] },
+      }],
+    });
+    referer = url;
+  } catch (e) {
+    // an older browser: no Referer then
+  }
 }
 
 /** To the frame that cast (every frame would show the same note otherwise). */
@@ -145,14 +242,12 @@ async function onState(receiver, state) {
   const c = casts.get(receiver);
   if (!c) return;
   c.state = state;
-  if (LuchCore.shouldRetryRelayed(c.via, state) && !c.retried) {
-    // The TV could not fetch it (a VPN, a login): this computer passes it on instead, from the same moment.
-    c.retried = true;
-    c.via = "sender";
-    toTab(c.tabId, { luch: "note", text: "relay" }, c.frameId);
-    const options = LuchCore.castOptions(Object.assign({}, c.request, { via: "sender", cookie: await cookieFor(c.request.url) }));
+  const next = LuchCore.retryVia(c.tried, state);
+  if (next) {
+    // The TV could not fetch it (a VPN, a login): the browser passes it on instead, from the same moment, and if
+    // even that fails, this computer's own network.
     try {
-      await ask("cast", { receiver, items: [c.request.url], options });
+      await castVia(receiver, c, next);
     } catch (e) {
       toTab(c.tabId, { luch: "error", text: e.message }, c.frameId);
     }
@@ -160,6 +255,30 @@ async function onState(receiver, state) {
   }
   toTab(c.tabId, { luch: "state", receiver, state, at: Date.now() }, c.frameId);
   if (state.state === "stopped") casts.delete(receiver);
+}
+
+/**
+ * Casts `c.request` to `receiver` the way `via` says, and on along the ways LuchCore.retryVia gives while the receiver
+ * refuses the link at once (a host it cannot resolve: `bad_link`). The person hears of each other way taken.
+ */
+async function castVia(receiver, c, via) {
+  for (;;) {
+    if (via !== c.via) {
+      if (!c.tried.includes(via)) c.tried.push(via);
+      toTab(c.tabId, { luch: "note", text: via }, c.frameId);
+    }
+    c.via = via;
+    const cookie = via === "sender" || (c.request.trusted && via === "direct") ? await cookieFor(c.request.url) : "";
+    const options = LuchCore.castOptions(Object.assign({}, c.request, { via, cookie }));
+    if (c.sources.length > 1) options.sources = c.sources;
+    try {
+      return await ask("cast", { receiver, items: [c.request.url], options });
+    } catch (e) {
+      const next = LuchCore.retryVia(c.tried, LuchCore.refusal(e.message));
+      if (!next) throw e;
+      via = next;
+    }
+  }
 }
 
 async function cookieFor(url) {
@@ -203,19 +322,17 @@ async function castFromTab(tabId, frameId, frameUrl, req) {
     const why = LuchCore.whyNoSource(req.video, (seen.get(tabId) || []).length, pieces.get(tabId) || 0);
     throw new Error(LuchCore.noSourceText(why, req.page && req.page.lang));
   }
-  const { relay, trusted = [] } = await B.storage.local.get(["relay", "trusted"]);
-  const via = LuchCore.chooseVia(src.url, relay);
+  const { relay, relaySites = {}, trusted = [] } = await B.storage.local.get(["relay", "relaySites", "trusted"]);
+  const via = LuchCore.chooseVia(src.url, relay, relaySites[await siteOf(tabId, frameUrl)]);
   const trust = trusted.includes(receiver);
   // A page's player with one file per quality: its siblings go too, so the TV plays the best its screen shows.
   const sources = src.kind === "file" ? LuchCore.sourcesOf(src.url, src.mime, await probeVariants(src.url)) : [];
   const subs = [...new Set([...(req.page.subs || []), ...(subsSeen.get(tabId) || [])])];
-  const request = Object.assign({}, req.page, { url: src.url, mime: src.mime, via, trusted: trust, subs });
-  const cookie = via === "sender" || trust ? await cookieFor(src.url) : "";
-  const options = LuchCore.castOptions(Object.assign({}, request, { cookie }));
-  if (sources.length > 1) options.sources = sources;
-  casts.set(receiver, { tabId, frameId, frameUrl, via, request, sources, state: null, retried: false });
+  const request = Object.assign({}, req.page, { url: src.url, mime: src.mime, trusted: trust, subs });
+  const c = { tabId, frameId, frameUrl, via, request, sources, state: null, tried: [via] };
+  casts.set(receiver, c);
   try {
-    await ask("cast", { receiver, items: [src.url], options });
+    await castVia(receiver, c, via);
   } catch (e) {
     casts.delete(receiver);
     // An older Luch receiver plays HLS and files only; a DASH-only site (VK Video, ok.ru, Dzen) is said as such.
@@ -228,7 +345,20 @@ async function castFromTab(tabId, frameId, frameUrl, req) {
   }
   await B.storage.local.set({ receiver });
   const name = (list.find((r) => r.id === receiver) || {}).name || "TV";
-  return { receiver, name, via, kind: src.kind, url: src.url, qualities: sources.map((s) => ({ url: s.url, h: s.h })) };
+  return { receiver, name, via: c.via, kind: src.kind, url: src.url, qualities: sources.map((s) => ({ url: s.url, h: s.h })) };
+}
+
+/** The site a choice of the popup's is kept for: the tab's host (the top page's, for a player in an iframe). */
+async function siteOf(tabId, frameUrl) {
+  try {
+    return new URL((await B.tabs.get(tabId)).url || frameUrl).hostname;
+  } catch (e) {
+    try {
+      return new URL(frameUrl).hostname;
+    } catch (e2) {
+      return "";
+    }
+  }
 }
 
 /**

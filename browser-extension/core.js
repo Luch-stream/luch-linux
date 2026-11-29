@@ -80,13 +80,18 @@
   }
 
   /**
-   * "direct" when the TV can fetch the link itself, "sender" when this computer has to pass it on: a private
-   * host, or a person's choice ("always" / "never" relay).
+   * How a link gets to the TV: "direct" (the TV fetches it itself), "browser" (this browser fetches it and the host
+   * passes the bytes on, so the browser's proxy or VPN extension, its cookies and its certificates apply) or "sender"
+   * (the sender app fetches it with this computer's own network). A private host goes through the browser, which is
+   * what reached the page. `prefer` is the person's choice for every site ("auto", "browser", "always" for this
+   * computer, "never" for the TV itself), `site` theirs for this site, which wins.
    */
-  function chooseVia(mediaUrl, prefer) {
-    if (prefer === "always") return "sender";
-    if (prefer === "never") return "direct";
-    return isPrivateHost(hostOf(mediaUrl)) ? "sender" : "direct";
+  function chooseVia(mediaUrl, prefer, site) {
+    const p = site && site !== "auto" ? site : prefer;
+    if (p === "browser") return "browser";
+    if (p === "always") return "sender";
+    if (p === "never") return "direct";
+    return isPrivateHost(hostOf(mediaUrl)) ? "browser" : "direct";
   }
 
   /**
@@ -222,7 +227,7 @@
   /**
    * The Cast options for luchd (docs/dbus.md). The page's cookies (the site's login) go when this computer relays
    * the link, where they stay on it, or to a TV the person trusts with them (`trusted`: their own TV at home);
-   * never to any other TV.
+   * never to any other TV, and not at all when the browser fetches the link itself.
    */
   function castOptions(o) {
     const out = {
@@ -244,7 +249,8 @@
       }
     }
     if (o.userAgent) headers["User-Agent"] = o.userAgent;
-    if (o.cookie && (o.via === "sender" || o.trusted)) headers.Cookie = o.cookie;
+    // Through the browser the cookies are the browser's own, and never leave it.
+    if (o.cookie && (o.via === "sender" || (o.trusted && o.via === "direct"))) headers.Cookie = o.cookie;
     out.headers = headers;
     const subs = (o.subs || []).filter((s) => /^https?:/.test(s));
     if (subs.length) out.subs = subs;
@@ -288,10 +294,102 @@
     return Array.isArray(types) ? types.includes(MIME.dash) : null;
   }
 
-  /** After a direct cast: relay instead when the receiver could not fetch the link itself. */
-  function shouldRetryRelayed(via, state) {
-    if (via !== "direct" || !state) return false;
-    return state.state === "error" || state.code === "bad_link";
+  /**
+   * The way to try next after the receiver could not play a cast, or null: the browser first (it reached the page),
+   * then this computer's own network (the browser's way itself may fail: the browser closing, a fetch it refuses).
+   * Each way once; `tried` lists those already used, the first one included.
+   */
+  function retryVia(tried, state) {
+    if (!state || !(state.state === "error" || state.code === "bad_link")) return null;
+    return ["browser", "sender"].find((v) => !(tried || []).includes(v)) || null;
+  }
+
+  /** A cast the receiver refused at once, as a state for retryVia: its own check found no such host (`bad_link`). */
+  function refusal(message) {
+    return /bad_link/.test(message || "") ? { state: "error", code: "bad_link" } : null;
+  }
+
+  // ---- the browser's own fetch for the host (via "browser"), README "The host's messages" ----
+
+  /** Raw bytes in one `body` message: 256 KB, a third more as base64, well under what a host takes in one. */
+  const CHUNK = 256 * 1024;
+  /** Each `more` lets the extension send this much again; it starts with two of them. */
+  const WINDOW = 4 * 1024 * 1024;
+  const PASSED_BACK = ["content-type", "content-length", "content-range", "accept-ranges", "last-modified", "etag"];
+
+  /**
+   * The headers of a fetched answer the host passes on to the TV. The browser has unpacked a gzipped body by then, so
+   * the length it came with is not the one of what the host gets, and is left out.
+   */
+  function passedBack(headers) {
+    const out = {};
+    const get = (k) => (typeof headers.get === "function" ? headers.get(k) : headers[k]);
+    const packed = !/^(|identity)$/i.test((get("content-encoding") || "").trim());
+    for (const k of PASSED_BACK) {
+      const v = get(k);
+      if (v != null && !(packed && k === "content-length")) out[k] = String(v);
+    }
+    return out;
+  }
+
+  function toBase64(bytes) {
+    if (typeof bytes.toBase64 === "function") return bytes.toBase64();
+    let s = "";
+    for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    return btoa(s);
+  }
+
+  /**
+   * Passes a body on as it comes (`reader`: a ReadableStream's), in pieces of at most CHUNK bytes to `send`. What is
+   * read is sent once it fills a piece, or when the stream pauses for `idleMs` (a live stream's slow trickle), or at
+   * its end. It never sends more than `credit` allows: `credit.left` bytes, and `credit.wait()` until the host gives
+   * more (false: it went, stop). Resolves when the body has all been sent, or false when stopped.
+   */
+  async function pump(reader, send, credit, idleMs = 100) {
+    let held = [], size = 0;
+    const flush = async () => {
+      while (size > 0) {
+        while (credit.left <= 0) if (!(await credit.wait())) return false;
+        const n = Math.min(size, CHUNK, credit.left);
+        const out = new Uint8Array(n);
+        let at = 0;
+        while (at < n) {
+          const b = held[0];
+          const take = Math.min(b.length, n - at);
+          out.set(b.subarray(0, take), at);
+          at += take;
+          if (take === b.length) held.shift();
+          else held[0] = b.subarray(take);
+        }
+        size -= n;
+        credit.left -= n;
+        send(out);
+      }
+      return true;
+    };
+    let next = reader.read();
+    for (;;) {
+      let r = null;
+      if (size > 0) {
+        let timer;
+        const idle = new Promise((res) => (timer = setTimeout(() => res(null), idleMs)));
+        r = await Promise.race([next, idle]);
+        clearTimeout(timer);
+        if (r === null) {
+          if (!(await flush())) return false;
+          continue;
+        }
+      } else {
+        r = await next;
+      }
+      if (r.done) return flush();
+      next = reader.read();
+      if (r.value && r.value.length) {
+        held.push(r.value);
+        size += r.value.length;
+      }
+      if (size >= CHUNK && !(await flush())) return false;
+    }
   }
 
   function clock(s) {
@@ -377,8 +475,8 @@
     return /\.(vtt|srt|ass|ssa)(\?|$)/i.test(pathOf(url)) || c.includes("text/vtt") || c.includes("subrip");
   }
 
-  const api = { whyNoSource, noSourceText, playsDash, youtubeLink, isSegment, mediaElements, chooseVideo, qualityOf, variantLinks, sourcesOf, isSubtitle, kindOf, mimeOf, isPrivateHost, chooseVia, pickSource, castOptions, shouldRetryRelayed, clock,
-    positionNow, MIME };
+  const api = { whyNoSource, noSourceText, playsDash, youtubeLink, isSegment, mediaElements, chooseVideo, qualityOf, variantLinks, sourcesOf, isSubtitle, kindOf, mimeOf, isPrivateHost, chooseVia, pickSource, castOptions, retryVia, refusal, clock,
+    positionNow, passedBack, toBase64, pump, CHUNK, WINDOW, MIME };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.LuchCore = api;
 })(typeof self !== "undefined" ? self : this);

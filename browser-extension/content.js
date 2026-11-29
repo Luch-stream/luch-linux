@@ -7,11 +7,13 @@
   const RU = (navigator.language || "").toLowerCase().startsWith("ru");
   const T = RU
     ? { cast: "На ТВ", on: "Играет на", stop: "Остановить", speed: "Скорость", sound: "Звук", subs: "Субтитры",
-        off: "Выкл.", choose: "Куда показать?", relay: "ТВ не смог открыть ссылку сам — идёт через этот компьютер",
+        off: "Выкл.", choose: "Куда показать?", relay: "Не вышло и через браузер — идёт через сеть этого компьютера",
+        browser: "ТВ не смог открыть ссылку сам — идёт через браузер",
         loading: "Загрузка…", paused: "Пауза", ended: "Закончилось", quality: "Качество", best: "лучшее для ТВ",
         failed: "ТВ не смог это воспроизвести", app: "Открыто в приложении YouTube на" }
     : { cast: "To TV", on: "Playing on", stop: "Stop", speed: "Speed", sound: "Sound", subs: "Subtitles",
-        off: "Off", choose: "Show it where?", relay: "The TV could not open the link itself: it goes through this computer",
+        off: "Off", choose: "Show it where?", relay: "Not through the browser either: it goes through this computer's own network",
+        browser: "The TV could not open the link itself: it goes through the browser",
         loading: "Loading…", paused: "Paused", ended: "Ended", quality: "Quality", best: "best for the TV",
         failed: "The TV could not play it", app: "Opened in the YouTube app on" };
   const RATES = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
@@ -367,7 +369,7 @@
       cast.at = m.at || Date.now();
       draw();
     } else if (m.luch === "note") {
-      toast(T.relay);
+      toast(m.text === "browser" ? T.browser : T.relay);
     } else if (m.luch === "error") {
       toast(m.text);
     } else if (m.luch === "castBiggest") {
