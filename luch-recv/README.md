@@ -27,8 +27,10 @@ the user service `luch-recv.service` (contrib/, installed by `install.sh`, off u
 - **Sealed media (4).** Over TLS the `ready` carries a session key; every frame is opened (AES-128-GCM, the
   header but the shard index authenticated) the moment its last shard is in. One that does not open counts as lost
   and an IDR is asked for.
-- **Picture.** H.264 or HEVC, reassembled as section 4 says (a loss drops frames until the next IDR, which it asks
-  for), decoded by GStreamer (`decodebin`: hardware when the system has a decoder), shown with `autovideosink`.
+- **Picture.** H.264, HEVC or AV1 (`video/av01`), reassembled as section 4 says (a loss drops frames until the next
+  IDR, which it asks for), decoded by GStreamer with the decoder named for the codec: a hardware one (VA-API
+  `va*dec`, NVIDIA `nv*dec`, V4L2) whenever there is one, else the best software one (`dav1ddec`, `av1dec`,
+  `avdec_*`), shown with `autovideosink`.
   The window opens at the stream's proportions within 1280x800 (`--window WxH`, or `native` for the stream's own
   size) and keeps them when resized. Closing it ends the session (`screen_closed`).
 - **Sound (4, 4d).** Opus, 5 ms packets, the OpusHead config packet honoured, played as soon as decoded through a
@@ -41,9 +43,11 @@ the user service `luch-recv.service` (contrib/, installed by `install.sh`, off u
 - **Stats** once a second: frames that reached the sink, the time from the push to the sink, the decoder GStreamer
   chose, frames lost, the sound's latency.
 
-The welcome lists `decoders` from what GStreamer has (a parser and a decoder for each codec), `modes`
-(`mirror`, and `audio` when `opusdec` is there) and `hw` (the decoder per codec, hardware or not). There is no
-decoder benchmark yet (`bench` is null), so senders choose by their own rules.
+The welcome lists `decoders` from what GStreamer has (a parser and a decoder for each codec, software ones too),
+`modes` (`mirror`, and `audio` when `opusdec` is there) and in `hw.video` only the hardware decoders, as Android
+does: the element, `max` and `10bit` as its caps say. A sender then picks AV1 or HEVC by itself only where the GPU
+decodes it. There is no decoder benchmark: a desktop GPU decodes all three in a millisecond or two, so `bench` is just
+`{"prefer": ...}`, the best codec decoded in hardware (AV1, HEVC, then H.264).
 
 Not yet: photos, cast media, documents, input back to the sender, sync groups, holding the picture back for
 `"sync":true` sound, the latency lab, guest mode, Bluetooth discovery and the QR code.
@@ -51,7 +55,8 @@ Not yet: photos, cast media, documents, input back to the sender, sync groups, h
 ## Needs
 
 GStreamer 1.24 with `gst-plugins-base` (opus, app, videoconvertscale), `-good` (the sinks), `-bad` (h264parse,
-h265parse, the `va` decoders) and a decoder (`va`, or `gst-libav`). Avahi for the announcement; without it senders
+h265parse, av1parse, the `va` and `nvcodec` decoders) and a decoder (`va` or `nvcodec` with the GPU's driver, or
+`gst-libav` and `dav1d` on the processor). Avahi for the announcement; without it senders
 must be given the address (`luchctl add 192.168.1.2`).
 
 ## A floating window in niri

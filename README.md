@@ -33,10 +33,18 @@ Measured on an Intel Arrow Lake laptop → XGIMI MoGo 4 Laser over Wi‑Fi, full
 
 | Mode | How | Sender latency |
 |------|-----|----------------|
-| `fast` | whole primary monitor from KMS scanout, cursor composited, EGL → NV12 → VA-API (HEVC or H.264, as the receiver's decoder benchmark prefers) | ≈ 5–6 ms |
+| `fast` | whole primary monitor from KMS scanout, cursor composited, EGL → NV12 → VA-API (AV1, HEVC or H.264, see **Codecs**) | ≈ 5–6 ms |
 | `monitor` | screencast portal (PipeWire, DMA-BUF, zero copy) | ≈ 15–25 ms |
 | `window` | one window through the portal | as `monitor` |
 | `virtual` | extend the desktop: GNOME creates a monitor at the receiver’s display resolution, to the right | as `monitor` |
+
+**Codecs.** The picture goes as AV1 where both ends have it in hardware and the receiver decodes it about as fast as
+the others (its own benchmark: within 1 ms, no worse stutters), else HEVC, else H.264: AV1 carries the same picture in
+the least data. luchd finds what the GPU encodes by opening each encoder once: AV1 on Intel Arc and Core Ultra
+(Meteor Lake and later) with `iHD`, and on AMD RDNA 3 and later with `radeonsi`, through FFmpeg's `av1_vaapi`. `fast`
+encodes all three; the portal modes AV1 and H.264. Nothing extra to install: it is the same VA-API driver as for
+H.264. NVIDIA GPUs have no VA-API encoder, so luchd does not stream from them yet (NVENC is not wired in). In a group
+the picture takes the best codec every TV that shows it decodes well. `SetCodec` (D-Bus) forces one per receiver.
 
 Sound (Opus, 5 ms frames) is captured from the default output in every mode. Any browser with WebCodecs
 (including compatible TV browsers) is also a receiver: open the HTTPS `WebUrl` the daemon serves
@@ -55,10 +63,10 @@ gamepads, the stylus and desktops without that portal (niri, wlroots) use uinput
 ## How it works
 
 ```
-KMS scanout ─▶ luch-kms ─(EGL: scale + RGB→NV12 into a VA surface)─▶ hevc/h264_vaapi ─┐
-portal/PipeWire ─▶ vapostproc ─▶ DMA-BUF ─▶ h264_vaapi ───────────────────────────────┤
-PulseAudio/PipeWire monitor ─▶ Opus 5 ms ─────────────────────────────────────────────┤
-                                                                                     ▼
+KMS scanout ─▶ luch-kms ─(EGL: scale + RGB→NV12 into a VA surface)─▶ av1/hevc/h264_vaapi ─┐
+portal/PipeWire ─▶ vapostproc ─▶ DMA-BUF ─▶ av1/h264_vaapi ───────────────────────────────┤
+PulseAudio/PipeWire monitor ─▶ Opus 5 ms ─────────────────────────────────────────────────┤
+                                                                                         ▼
                           luchd: UDP shards (24-byte header), sent from the encoder thread
                           control: TCP JSON lines (hello/welcome, start/ready, keyframe, stats)
 ```
