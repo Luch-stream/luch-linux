@@ -1389,11 +1389,18 @@ fn pipeline(
 ) -> Result<gst::Pipeline, String> {
     let keepalive = 2000 / FPS; // resend the last frame at fps/2 when the screen is static
 
-    // Newer gst-plugins-bad dropped vapostproc's `scale-method`; only pass it where it exists.
-    let has_scale = gst::ElementFactory::make("vapostproc")
-        .build()
-        .is_ok_and(|e| e.find_property("scale-method").is_some());
-    let scale = if has_scale {
+    // Newer gst-plugins-bad dropped vapostproc's `scale-method`, older ones have no `add-borders`: only pass what exists.
+    let vapp = gst::ElementFactory::make("vapostproc").build().ok();
+    let has = |name: &str| {
+        vapp.as_ref()
+            .is_some_and(|e| e.find_property(name).is_some())
+    };
+    let borders = if has("add-borders") {
+        "add-borders=true"
+    } else {
+        ""
+    };
+    let scale = if has("scale-method") {
         format!(
             "scale-method={}",
             std::env::var("LUCH_SCALE").unwrap_or_else(|_| "fast".into())
@@ -1421,7 +1428,8 @@ fn pipeline(
             })
         });
     // Zero copy: compositor DMA-BUF -> GPU conversion -> DMA-BUF -> VA-API encoder; or the frames in memory, uploaded by
-    // vapostproc (see portal_in_memory).
+    // vapostproc (see portal_in_memory). A window or screen of another shape keeps it, with black bars (add-borders):
+    // the frame is the receiver's size, and a window was stretched to fill it.
     let (width, height) = (size.width, size.height);
     let capture_size = if virtual_source {
         format!(",width={width},height={height}")
@@ -1436,8 +1444,8 @@ fn pipeline(
     let video = portal.map(|(fd, node)| (fd.map(|f| format!("fd={f}")).unwrap_or_default(), node)).map(|(fd, node)| format!(
         "pipewiresrc {fd} path={node} do-timestamp=true always-copy=false keepalive-time={keepalive} \
            ! {capture_caps} ! queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream \
-           ! vapostproc {scale} \
-           ! video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format={drm},width={width},height={height} \
+           ! vapostproc {scale} {borders} \
+           ! video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format={drm},width={width},height={height},pixel-aspect-ratio=1/1 \
            ! appsink name=v sync=false max-buffers=1 drop=true "
     )).unwrap_or_default();
     // A group's sound is also played here, in step (in_step.rs): its branch comes off this tee while it plays.
