@@ -1333,6 +1333,19 @@ impl Capture {
     }
 }
 
+/// The portal session of a show, closed when the show ends early: an error after the portal was opened (the pipeline
+/// not linking, the receiver going away) used to leave it open, and the desktop kept a "screen is being shared" mark
+/// for every failed try. The normal end takes it out and closes it itself.
+struct ClosePortal(Option<Capture>);
+
+impl Drop for ClosePortal {
+    fn drop(&mut self) {
+        if let Some(c) = self.0.take() {
+            tokio::spawn(async move { c.close().await });
+        }
+    }
+}
+
 /// The screencast, inside a RemoteDesktop session when the receiver's input may be wanted. A desktop without
 /// that portal (niri, wlroots) or a person who refuses it gets the plain screencast: input then goes by uinput.
 async fn capture(source: SourceType, with_input: bool) -> Result<Capture, String> {
@@ -2174,18 +2187,24 @@ pub async fn run(
     } else {
         None
     };
+    // GNOME: Mutter's layout, to place the virtual monitor and put the others back afterwards. Without Mutter (KDE)
+    // the portal makes the virtual monitor and the compositor places it itself.
     let layout = if virtual_source {
-        Some(Layout::capture().await?)
+        match Layout::capture().await {
+            Ok(l) => Some(l),
+            Err(e) if e.contains("ServiceUnknown") => None,
+            Err(e) => return Err(e),
+        }
     } else {
         None
     };
     let wants_input = t.input.as_ref().is_some_and(|i| i.receiver_can) && t.ws.is_none();
-    let portal = if t.kms || t.niri_virtual || t.audio_only {
+    let mut portal = ClosePortal(if t.kms || t.niri_virtual || t.audio_only {
         None
     } else {
         let remote = wants_input && !matches!(crate::input::mode(), "off" | "uinput");
         Some(capture(t.source, remote).await?)
-    };
+    });
     let _mode = if t.kms && t.mirror169 {
         switch_to_16x9(size.width).await
     } else {
@@ -2308,7 +2327,7 @@ pub async fn run(
     let mut input = match (&t.input, input_sock) {
         (Some(_), Some(sock)) if wants_input && crate::input::mode() != "off" => {
             use crate::input::{inject::Injector, map::Geometry};
-            let remote = portal.as_ref().and_then(Capture::remote);
+            let remote = portal.0.as_ref().and_then(Capture::remote);
             let geo = match (&remote, &nv) {
                 (Some(r), _) => {
                     Geometry::from_stream(r.position, r.size, (size.width, size.height), None)
@@ -2343,6 +2362,7 @@ pub async fn run(
 
     let p = pipeline(
         portal
+            .0
             .as_ref()
             .map(|c| {
                 let (fd, node) = c.pipewire();
@@ -2412,7 +2432,7 @@ pub async fn run(
             Err(e) => {
                 let _ = p.set_state(gst::State::Null);
                 let _ = cmd.send(Cmd::Send(json!({"t": "stop"}))).await;
-                if let Some(c) = &portal {
+                if let Some(c) = portal.0.take() {
                     c.close().await;
                 }
                 return Err(e);
@@ -2702,7 +2722,7 @@ pub async fn run(
         let _ = n.session.call::<_, _, ()>("Stop", &()).await;
     }
     drop(input);
-    if let Some(c) = portal {
+    if let Some(c) = portal.0.take() {
         c.close().await;
     }
     // Removing the virtual monitor must not disturb the physical ones: restore the layout that

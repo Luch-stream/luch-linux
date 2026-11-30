@@ -179,11 +179,14 @@ static GLuint shader(GLenum type, const char *src) {
 }
 
 static GLuint program(const char *frag) {
+    // rot: how the picture lies in the scanout buffer (see upright_turns); uv is turned so the output stands upright.
+    // In both the buffer and the output, y = 0 is the first row (the top of the picture).
     static const char *vs =
         "#version 300 es\n"
-        "out vec2 uv;\n"
+        "uniform int rot; out vec2 uv;\n"
         "void main() { vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));\n"
-        "  uv = p; gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0); }\n";
+        "  uv = rot == 1 ? vec2(p.y, 1.0 - p.x) : rot == 2 ? vec2(1.0 - p.x, 1.0 - p.y) : rot == 3 ? vec2(1.0 - p.y, p.x) : p;\n"
+        "  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0); }\n";
     GLuint p = glCreateProgram();
     glAttachShader(p, shader(GL_VERTEX_SHADER, vs));
     glAttachShader(p, shader(GL_FRAGMENT_SHADER, frag));
@@ -350,6 +353,40 @@ static Cursor read_cursor(int fd, const PlaneProps *pp) {
     return c;
 }
 
+/// How the picture lies in the plane's buffer: 0 upright, 1 on its side with its right edge up, 2 upside down, 3 with its
+/// left edge up. A panel mounted sideways (the Steam Deck's: "panel orientation" Right Side Up) is driven in its own
+/// portrait mode; a compositor that turns the desktop itself (KWin) hands the plane a buffer with the picture on its side.
+/// One that lets the plane turn the buffer (rotation other than rotate-0) gives an upright picture. LUCH_KMS_ROTATE overrides.
+static int upright_turns(int fd, uint32_t plane) {
+    const char *env = getenv("LUCH_KMS_ROTATE");
+    if (env) return atoi(env) & 3;
+    if (prop_by_name(fd, plane, "rotation", NULL) & ~1ull) return 0; // the plane turns it: bit 0 is rotate-0
+    drmModePlane *pl = drmModeGetPlane(fd, plane);
+    uint32_t crtc = pl ? pl->crtc_id : 0;
+    drmModeFreePlane(pl);
+    drmModeRes *res = drmModeGetResources(fd);
+    int turns = 0;
+    for (int i = 0; res && crtc && i < res->count_connectors; i++) {
+        drmModeObjectProperties *pr = drmModeObjectGetProperties(fd, res->connectors[i], DRM_MODE_OBJECT_CONNECTOR);
+        uint64_t on = 0; const char *orient = NULL; drmModePropertyRes *orient_prop = NULL; uint64_t orient_val = 0;
+        for (uint32_t j = 0; pr && j < pr->count_props; j++) {
+            drmModePropertyRes *r = drmModeGetProperty(fd, pr->props[j]);
+            if (r && !strcmp(r->name, "CRTC_ID")) on = pr->prop_values[j];
+            if (r && !strcmp(r->name, "panel orientation")) { orient_prop = r; orient_val = pr->prop_values[j]; continue; }
+            drmModeFreeProperty(r);
+        }
+        for (int k = 0; orient_prop && k < orient_prop->count_enums; k++)
+            if (orient_prop->enums[k].value == orient_val) orient = orient_prop->enums[k].name;
+        // Checked on a Steam Deck (Right Side Up) under KWin: its buffer holds the desktop with the left edge up.
+        if (on == crtc && orient)
+            turns = !strcmp(orient, "Right Side Up") ? 3 : !strcmp(orient, "Upside Down") ? 2 : !strcmp(orient, "Left Side Up") ? 1 : 0;
+        drmModeFreeProperty(orient_prop);
+        drmModeFreeObjectProperties(pr);
+    }
+    drmModeFreeResources(res);
+    return turns;
+}
+
 /// The biggest active plane without an alpha channel (gamescope keeps the game there and draws the Steam overlay on a bigger
 /// ARGB plane: taking that one shows a black picture); the biggest of any kind if every plane has alpha.
 static uint32_t find_plane(int fd) {
@@ -427,6 +464,8 @@ int luch_kms_main(int argc, char **argv) {
     uint32_t cursor_plane = find_cursor(card, plane, &cpp);
     if (!cursor_plane) fprintf(stderr, "luch-kms: no cursor plane; the cursor will be missing unless the compositor draws it\n");
 
+    int turns = upright_turns(card, plane);
+
     EGLDisplay egl = egl_init(render);
     GLuint prog_y = program(FRAG_Y), prog_uv = program(FRAG_UV);
     GLuint progs[2] = { prog_y, prog_uv };
@@ -434,6 +473,7 @@ int luch_kms_main(int argc, char **argv) {
         glUseProgram(progs[i]);
         glUniform1i(glGetUniformLocation(progs[i], "src"), 0);
         glUniform1i(glGetUniformLocation(progs[i], "cur"), 1);
+        glUniform1i(glGetUniformLocation(progs[i], "rot"), turns);
     }
 
     // Encoder and its NV12 surface pool (the GL passes render straight into these surfaces).
@@ -461,8 +501,8 @@ int luch_kms_main(int argc, char **argv) {
     av_dict_set(&o, "idr_interval", "2147483647", 0); av_dict_set(&o, "sei", "0", 0);
     ck(avcodec_open2(c, codec, &o), codec_name);
     av_dict_free(&o);
-    fprintf(stderr, "luch-kms: plane %u -> %dx%d %s %d kbps, scale %s (EGL convert, VA encode)\n", plane, W, H, codec_name, KBPS,
-            scale_mode == SCALE_FILL ? "fill" : scale_mode == SCALE_STRETCH ? "stretch" : "fit");
+    fprintf(stderr, "luch-kms: plane %u -> %dx%d %s %d kbps, scale %s, turned %d deg (EGL convert, VA encode)\n", plane, W, H,
+            codec_name, KBPS, scale_mode == SCALE_FILL ? "fill" : scale_mode == SCALE_STRETCH ? "stretch" : "fit", turns * 90);
 
     AVPacket *pkt = av_packet_alloc();
     uint32_t last_fb = 0;
@@ -513,13 +553,14 @@ int luch_kms_main(int argc, char **argv) {
         }
         // Scale the source into the encoded frame. LUCH_ASPECT: "fit" (default) keeps the aspect ratio and adds black bars
         // (a 21:9 screen on a 16:9 receiver); "fill" keeps it and crops the overflow; "stretch" fills the frame, distorted.
-        // Even offsets and sizes keep the chroma plane aligned.
-        float fit = scale_mode == SCALE_FILL ? fmaxf((float)W / sw, (float)H / sh) : fminf((float)W / sw, (float)H / sh);
-        int dw = scale_mode == SCALE_STRETCH ? W : (int)(sw * fit + 0.5f) & ~1;
-        int dh = scale_mode == SCALE_STRETCH ? H : (int)(sh * fit + 0.5f) & ~1;
+        // Even offsets and sizes keep the chroma plane aligned. A picture on its side is as wide as the buffer is tall.
+        int pw = turns & 1 ? sh : sw, ph = turns & 1 ? sw : sh;
+        float fit = scale_mode == SCALE_FILL ? fmaxf((float)W / pw, (float)H / ph) : fminf((float)W / pw, (float)H / ph);
+        int dw = scale_mode == SCALE_STRETCH ? W : (int)(pw * fit + 0.5f) & ~1;
+        int dh = scale_mode == SCALE_STRETCH ? H : (int)(ph * fit + 0.5f) & ~1;
         if (scale_mode == SCALE_FIT) { if (dw > W) dw = W; if (dh > H) dh = H; }
         int ox = ((W - dw) / 2) & ~1, oy = ((H - dh) / 2) & ~1;
-        double ratio = fmax((double)sw / dw, (double)sh / dh);
+        double ratio = fmax((double)pw / dw, (double)ph / dh);
         int taps = ratio <= 1.2 ? 1 : ratio <= 2.4 ? 2 : 3;
         for (int i = 0; i < 2; i++) { glUseProgram(progs[i]); glUniform1i(glGetUniformLocation(progs[i], "taps"), taps); }
         int geo[4] = { ox, oy, dw, dh };
