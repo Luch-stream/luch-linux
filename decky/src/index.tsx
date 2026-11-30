@@ -13,7 +13,7 @@ import {
   showModal,
   staticClasses,
 } from "@decky/ui";
-import { callable, definePlugin } from "@decky/api";
+import { callable, definePlugin, toaster } from "@decky/api";
 import { useEffect, useState } from "react";
 
 // The Luch mark as an outline, the same as the one in the Plasma panel widget (luch-outline.svg), in the colour of the text.
@@ -97,7 +97,7 @@ function PairModal({ r, closeModal, done }: { r: Receiver; closeModal?: () => vo
     setBusy(false);
     if (res?.error) {
       setCode("");
-      setErr(res.pair ? t("pairWrong") : t("pairFailed"));
+      setErr(res.pair ? t("pairWrong") : res.error === "call" ? t("pairFailed") : res.error!);
       return;
     }
     closeModal?.();
@@ -139,6 +139,7 @@ function Content() {
   const begin = async (r: Receiver) => {
     const res = await start(r.id, r.source, r.size);
     if (res?.pair) showModal(<PairModal r={r} done={refresh} />);
+    else if (res?.error) toaster.toast({ title: r.name, body: res.error });
     refresh();
   };
   useEffect(() => {

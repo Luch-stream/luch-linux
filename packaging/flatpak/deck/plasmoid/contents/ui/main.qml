@@ -72,12 +72,18 @@ PlasmoidItem {
             if (what !== "stop" && out.indexOf("asks for pairing") >= 0) {
                 const r = receivers.find(x => x.id === id)
                 pairing = { id: id, what: what, name: r ? r.name : id, err: pairing ? pairing.err : "" }
+            } else if (code !== 0) {
+                // Why it did not start, in luchd's words (the TV ignores this Deck after wrong codes, it went away...).
+                notice = out.trim().split("\n").pop().replace(/^luchctl: /, "")
+                noticeTimer.restart()
             }
             refresh()
         })
     }
     // Pairing asked by a receiver: {id, what, name, err}. A wrong code ends that pairing; showing again brings a new code.
     property var pairing: null
+    property string notice: ""
+    Timer { id: noticeTimer; interval: 15000; onTriggered: root.notice = "" }
     property bool pairBusy: false
     function pair(code) {
         const p = pairing
@@ -130,10 +136,13 @@ PlasmoidItem {
                     spacing: 0
                     Kirigami.Heading { level: 3; text: root.tr("Luch", "Луч"); Layout.fillWidth: true }
                     PC3.Label {
-                        text: root.mirroringNow.length > 0 ? root.tr("Showing on ", "Идёт показ: ") + root.mirroringNow[0].name
-                                                            : root.tr("Where to show the screen", "Куда показывать экран")
-                        opacity: 0.7
+                        text: root.notice !== "" ? root.notice
+                            : root.mirroringNow.length > 0 ? root.tr("Showing on ", "Идёт показ: ") + root.mirroringNow[0].name
+                                                           : root.tr("Where to show the screen", "Куда показывать экран")
+                        color: root.notice !== "" ? Kirigami.Theme.negativeTextColor : Kirigami.Theme.textColor
+                        opacity: root.notice !== "" ? 1 : 0.7
                         Layout.fillWidth: true
+                        wrapMode: root.notice !== "" ? Text.Wrap : Text.NoWrap
                         elide: Text.ElideRight
                     }
                 }

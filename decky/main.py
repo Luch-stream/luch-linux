@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import pwd
+import re
 import shutil
 import ssl
 import subprocess
@@ -351,6 +352,20 @@ def _call(method, signature="", *values, timeout=20):
                    *([signature, *map(str, values)] if signature else []), timeout=timeout + 5)
 
 
+def _gdbus(method, *values, timeout=20):
+    """A call whose refusal must reach the person in words: busctl prints only the error's name ("Access denied"),
+    gdbus its message, where luchd says why (the TV asks for pairing, or ignores this Deck after wrong codes)."""
+    args = [json.dumps(v) if isinstance(v, str) else str(v) for v in values]
+    cmd = ["runuser", "-u", USER, "--", "env", f"XDG_RUNTIME_DIR={RUNTIME}",
+           f"DBUS_SESSION_BUS_ADDRESS=unix:path={RUNTIME}/bus", "gdbus", "call", "--session", "--timeout", str(timeout),
+           "--dest", BUS, "--object-path", PATH, "--method", f"{IFACE}.{method}", *args]
+    out = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 5, env=_sys_env())
+    if out.returncode != 0:
+        msg = re.sub(r"^(Error: )?GDBus\.Error:[\w.]+: ", "", out.stderr.strip())
+        raise RuntimeError(msg or "gdbus failed")
+    return out.stdout
+
+
 def _codec(rid, choice):
     """The codec luchd remembers for a receiver; this plugin's own copy when luchd cannot say."""
     try:
@@ -440,12 +455,13 @@ class Plugin:
         except RuntimeError:
             pass
         try:
-            _call("MirrorSized", "ssuu", rid, source, w, h)
+            await asyncio.to_thread(_gdbus, "MirrorSized", rid, source, int(w), int(h))
         except RuntimeError as e:
             if "asks for pairing" in str(e):
                 return {"pair": True}
             if "MirrorSized" not in str(e) and "UnknownMethod" not in str(e):
-                raise
+                decky.logger.info(f"start: {e}")
+                return {"error": str(e)}
             _call("Mirror", "ss", rid, source)  # an older luchd without MirrorSized: 1920x1080
         return {}
 
@@ -453,18 +469,13 @@ class Plugin:
         """The code the receiver shows; then the show starts. {"error": ...} in words when it did not take."""
         code = "".join(ch for ch in code if ch.isdigit())
         try:
-            await asyncio.to_thread(_call, "Pair", "ss", rid, code, timeout=60)
+            await asyncio.to_thread(_gdbus, "Pair", rid, code, timeout=60)
         except RuntimeError as e:
-            # A wrong code ends that pairing: connecting again puts a new code on the TV.
+            # A wrong code ends that pairing: connecting again puts a new code on the TV (or says why it does not).
             decky.logger.info(f"pair: {e}")
-            try:
-                return {"error": str(e), **await self.start(rid, source, size)}
-            except RuntimeError:
-                return {"error": str(e)}
-        try:
-            return await self.start(rid, source, size)
-        except RuntimeError as e:
-            return {"error": str(e)}
+            again = await self.start(rid, source, size)
+            return {"error": again.get("error", str(e)), "pair": again.get("pair", False)}
+        return await self.start(rid, source, size)
 
     async def stop(self, rid: str):
         _call("StopMirror", "s", rid)

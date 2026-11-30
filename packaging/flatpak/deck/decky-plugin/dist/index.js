@@ -16,6 +16,7 @@ if (api._version != API_VERSION) {
     console.warn(`[@decky/api] Requested API version ${API_VERSION} but the running loader only supports version ${api._version}. Some features may not work.`);
 }
 const callable = api.callable;
+const toaster = api.toaster;
 const definePlugin = (fn) => {
     return (...args) => {
         return fn(...args);
@@ -359,7 +360,7 @@ function PairModal({ r, closeModal, done }) {
         setBusy(false);
         if (res?.error) {
             setCode("");
-            setErr(res.pair ? t("pairWrong") : t("pairFailed"));
+            setErr(res.pair ? t("pairWrong") : res.error === "call" ? t("pairFailed") : res.error);
             return;
         }
         closeModal?.();
@@ -395,6 +396,8 @@ function Content() {
         const res = await start(r.id, r.source, r.size);
         if (res?.pair)
             DFL.showModal(window.SP_REACT.createElement(PairModal, { r: r, done: refresh }));
+        else if (res?.error)
+            toaster.toast({ title: r.name, body: res.error });
         refresh();
     };
     SP_REACT.useEffect(() => {
