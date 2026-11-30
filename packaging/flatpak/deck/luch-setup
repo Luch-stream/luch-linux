@@ -146,8 +146,11 @@ UNIT
         chmod +x \"\$D/Luch.desktop\"
         # The Luch widget for the system tray (Plasma): the package, then the tray settings (shown always; the entry
         # Plasma makes by itself for the background daemon is hidden, the widget replaces it). Plasma restarts only when the tray changed.
+        # A link to the installed Flatpak's copy (its 'current' deployment), not a copy: a Flatpak update brings the new
+        # widget along at the next login.
         W=\$HOME/.local/share/plasma/plasmoids/toxblh.luch.panel
-        rm -rf \$W; mkdir -p \$W; cp -a '$LOC/files/share/luch/plasmoid/.' \$W/
+        mkdir -p \"\$(dirname \$W)\"; rm -rf \$W
+        ln -s \"\$HOME/.local/share/flatpak/app/toxblh.luch.Luch/current/active/files/share/luch/plasmoid\" \$W
         changed=\$(qdbus6 org.kde.plasmashell /PlasmaShell org.kde.PlasmaShell.evaluateScript 'var c=\"no\"; for (var p of panels()) for (var w of p.widgets()) if (w.type==\"org.kde.plasma.systemtray\") { w.currentConfigGroup=[\"General\"]; [[\"extraItems\",\"toxblh.luch.panel\"],[\"shownItems\",\"toxblh.luch.panel\"],[\"hiddenItems\",\"toxblh.luch.Luch\"],[\"hiddenItems\",\"toxblh.luch.Luch.desktop\"]].forEach(function(kv){ var v=w.readConfig(kv[0]).toString(); var a=v==\"\"?[]:v.split(\",\"); if (a.indexOf(kv[1])<0) { a.push(kv[1]); w.writeConfig(kv[0], a.join(\",\")); c=\"yes\" } }); w.reloadConfig() } print(c)' 2>/dev/null) || true
         [ \"\$changed\" = yes ] && systemctl --user restart plasma-plasmashell.service || true
     "
