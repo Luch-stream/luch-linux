@@ -36,6 +36,13 @@ const en = {
     stopAndStart: "Stop it and start",
     both: "Show to both",
     cancel: "Cancel",
+    pairTitle: "Pair with %s",
+    pairText: "The first time, the TV shows a six-digit code. Type it here; later shows need nothing.",
+    pairCode: "Code on the TV",
+    pairBtn: "Pair",
+    pairing: "Pairing…",
+    pairWrong: "The code did not fit. The TV shows a new one: type that.",
+    pairFailed: "Could not pair. Check that the TV still shows the code, then start the show again.",
     mode: "Mode",
     size: "Size",
     codec: "Video codec",
@@ -78,6 +85,13 @@ const ru = {
     stopAndStart: "Остановить и начать",
     both: "Показывать на оба",
     cancel: "Отмена",
+    pairTitle: "Сопряжение с %s",
+    pairText: "В первый раз телевизор показывает шестизначный код. Введите его здесь, дальше ничего не понадобится.",
+    pairCode: "Код на экране ТВ",
+    pairBtn: "Подключить",
+    pairing: "Подключаем…",
+    pairWrong: "Код не подошёл. На ТВ теперь новый — введите его.",
+    pairFailed: "Не удалось подключить. Проверьте, что код ещё на экране ТВ, и запустите показ снова.",
     mode: "Режим",
     size: "Размер",
     codec: "Видеокодек",
@@ -120,6 +134,13 @@ const it = {
     stopAndStart: "Ferma e avvia",
     both: "Trasmetti su entrambi",
     cancel: "Annulla",
+    pairTitle: "Associa con %s",
+    pairText: "La prima volta la TV mostra un codice di sei cifre. Inseriscilo qui; poi non servirà più.",
+    pairCode: "Codice sulla TV",
+    pairBtn: "Associa",
+    pairing: "Associazione…",
+    pairWrong: "Il codice non era giusto. La TV ne mostra uno nuovo: inserisci quello.",
+    pairFailed: "Associazione non riuscita. Controlla che la TV mostri ancora il codice e riavvia la trasmissione.",
     mode: "Modalità",
     size: "Dimensione",
     codec: "Codec video",
@@ -305,6 +326,7 @@ const LuchIcon = () => (window.SP_REACT.createElement("svg", { width: "1em", hei
 const state = callable("state");
 const choose = callable("choose");
 const start = callable("start");
+const pair = callable("pair");
 const stop = callable("stop");
 const chooseCodec = callable("choose_codec");
 const setLocalAudio = callable("set_local_audio");
@@ -317,6 +339,41 @@ const Gap = ({ children, below = 10, size, dim }) => (window.SP_REACT.createElem
     window.SP_REACT.createElement("div", { style: { paddingBottom: below, fontSize: size, opacity: dim ? 0.7 : 1 } }, children)));
 // 1920x1080 -> 1080p
 const short = (size) => (/^\d+x(\d+)$/.exec(size) ? `${/^\d+x(\d+)$/.exec(size)[1]}p` : size);
+// The first show to a receiver: it shows a six-digit code, typed here (Steam's keyboard comes up in the field). Then both
+// know each other and later shows need nothing.
+function PairModal({ r, closeModal, done }) {
+    const [code, setCode] = SP_REACT.useState("");
+    const [err, setErr] = SP_REACT.useState("");
+    const [busy, setBusy] = SP_REACT.useState(false);
+    const digits = code.replace(/\D/g, "");
+    const submit = async () => {
+        setBusy(true);
+        setErr("");
+        let res;
+        try {
+            res = await pair(r.id, digits, r.source, r.size);
+        }
+        catch {
+            res = { error: "call" };
+        }
+        setBusy(false);
+        if (res?.error) {
+            setCode("");
+            setErr(res.pair ? t("pairWrong") : t("pairFailed"));
+            return;
+        }
+        closeModal?.();
+        done();
+    };
+    return (window.SP_REACT.createElement(DFL.ModalRoot, { closeModal: closeModal, onCancel: closeModal },
+        window.SP_REACT.createElement("div", { style: { fontWeight: 600, fontSize: 18, marginBottom: 8 } }, t("pairTitle").replace("%s", r.name)),
+        window.SP_REACT.createElement("div", { style: { marginBottom: 14, opacity: 0.8 } }, t("pairText")),
+        window.SP_REACT.createElement(DFL.TextField, { label: t("pairCode"), value: code, mustBeNumeric: true, onChange: (e) => setCode(e.target.value) }),
+        err && window.SP_REACT.createElement("div", { style: { color: "#ff9a7a", marginTop: 10 } }, err),
+        window.SP_REACT.createElement(DFL.Focusable, { style: { display: "flex", gap: 8, marginTop: 16 }, "flow-children": "horizontal" },
+            window.SP_REACT.createElement(DFL.DialogButton, { disabled: busy || digits.length !== 6, onClick: submit }, busy ? t("pairing") : t("pairBtn")),
+            window.SP_REACT.createElement(DFL.DialogButton, { onClick: closeModal }, t("cancel")))));
+}
 function Content() {
     const [s, setS] = SP_REACT.useState({ up: false, receivers: [] });
     // luchd takes a few seconds after a start or an install: a loading bar first, the hint only when it does not come up
@@ -332,6 +389,13 @@ function Content() {
         catch {
             setS({ up: false, receivers: [] });
         }
+    };
+    // A show, or the pairing a receiver asks for before its first one.
+    const begin = async (r) => {
+        const res = await start(r.id, r.source, r.size);
+        if (res?.pair)
+            DFL.showModal(window.SP_REACT.createElement(PairModal, { r: r, done: refresh }));
+        refresh();
     };
     SP_REACT.useEffect(() => {
         refresh();
@@ -379,19 +443,14 @@ function Content() {
                                 // Another show is running: ask what to do with it first.
                                 const others = s.receivers.filter((x) => x.mirroring && x.id !== r.id);
                                 if (others.length === 0) {
-                                    await start(r.id, r.source, r.size);
-                                    refresh();
+                                    await begin(r);
                                     return;
                                 }
                                 DFL.showModal(window.SP_REACT.createElement(DFL.ConfirmModal, { strTitle: t("busyTitle"), strDescription: t("busyText").replace("%s", others.map((x) => x.name).join(", ")), strOKButtonText: t("stopAndStart"), strMiddleButtonText: t("both"), strCancelButtonText: t("cancel"), onOK: async () => {
                                         for (const o of others)
                                             await stop(o.id);
-                                        await start(r.id, r.source, r.size);
-                                        refresh();
-                                    }, onMiddleButton: async () => {
-                                        await start(r.id, r.source, r.size);
-                                        refresh();
-                                    } }));
+                                        await begin(r);
+                                    }, onMiddleButton: () => begin(r) }));
                             } },
                             window.SP_REACT.createElement("div", { style: { fontWeight: 600 } },
                                 r.mirroring ? "■ " : "▶ ",

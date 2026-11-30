@@ -67,7 +67,29 @@ PlasmoidItem {
         act(p.id, p.what)
     }
     function act(id, what) {
-        exec.run(ctl + (what === "stop" ? "stop " : "mirror ") + id + (what === "stop" ? "" : " " + what), () => refresh())
+        exec.run(ctl + (what === "stop" ? "stop " : "mirror ") + id + (what === "stop" ? "" : " " + what), (code, out) => {
+            // The first show to a receiver: it shows a six-digit code, typed into the question below.
+            if (what !== "stop" && out.indexOf("asks for pairing") >= 0) {
+                const r = receivers.find(x => x.id === id)
+                pairing = { id: id, what: what, name: r ? r.name : id, err: pairing ? pairing.err : "" }
+            }
+            refresh()
+        })
+    }
+    // Pairing asked by a receiver: {id, what, name, err}. A wrong code ends that pairing; showing again brings a new code.
+    property var pairing: null
+    property bool pairBusy: false
+    function pair(code) {
+        const p = pairing
+        const digits = code.replace(/[^0-9]/g, "")
+        pairBusy = true
+        exec.run(ctl + "pair " + p.id + " " + digits, (rc, out) => {
+            pairBusy = false
+            if (rc === 0) { pairing = null; act(p.id, p.what); return }
+            pairing = { id: p.id, what: p.what, name: p.name,
+                        err: tr("The code did not fit. The TV shows a new one: type that.", "Код не подошёл. На ТВ теперь новый — введите его.") }
+            act(p.id, p.what)
+        })
     }
 
     Timer { interval: 4000; repeat: true; running: root.expanded; triggeredOnStart: true; onTriggered: root.refresh() }
@@ -138,6 +160,58 @@ PlasmoidItem {
                 PC3.Button { Layout.fillWidth: true; highlighted: true; text: root.tr("Stop it and start", "Остановить и начать"); icon.name: "media-playback-stop"; onClicked: root.confirmPending(true) }
                 PC3.Button { Layout.fillWidth: true; text: root.tr("Show to both", "Показывать на оба"); onClicked: root.confirmPending(false) }
                 PC3.Button { Layout.fillWidth: true; flat: true; text: root.tr("Cancel", "Отмена"); onClicked: root.pending = null }
+            }
+        }
+
+        Rectangle {   // the question: the receiver shows a pairing code
+            anchors.fill: parent
+            visible: root.pairing !== null
+            color: Qt.alpha(Kirigami.Theme.backgroundColor, 0.96)
+            z: 11
+            MouseArea { anchors.fill: parent }
+            ColumnLayout {
+                anchors.centerIn: parent
+                width: parent.width - Kirigami.Units.gridUnit * 3
+                spacing: Kirigami.Units.largeSpacing
+                Kirigami.Icon { source: "dialog-password"; Layout.alignment: Qt.AlignHCenter; implicitWidth: Kirigami.Units.iconSizes.huge; implicitHeight: implicitWidth }
+                Kirigami.Heading {
+                    level: 3; Layout.fillWidth: true; horizontalAlignment: Text.AlignHCenter; wrapMode: Text.Wrap
+                    text: root.pairing ? root.tr("Pair with ", "Сопряжение с ") + root.pairing.name : ""
+                }
+                PC3.Label {
+                    Layout.fillWidth: true; horizontalAlignment: Text.AlignHCenter; wrapMode: Text.Wrap
+                    text: root.tr("The first time, the TV shows a six-digit code. Type it here; later shows need nothing.",
+                                  "В первый раз телевизор показывает шестизначный код. Введите его здесь, дальше ничего не понадобится.")
+                }
+                PC3.TextField {
+                    id: codeField
+                    Layout.alignment: Qt.AlignHCenter
+                    implicitWidth: Kirigami.Units.gridUnit * 8
+                    horizontalAlignment: TextInput.AlignHCenter
+                    font.pointSize: Kirigami.Theme.defaultFont.pointSize * 1.6
+                    placeholderText: "000 000"
+                    inputMethodHints: Qt.ImhDigitsOnly
+                    validator: RegularExpressionValidator { regularExpression: /[0-9 ]{0,7}/ }
+                    onVisibleChanged: if (visible) { text = ""; forceActiveFocus() }
+                    onAccepted: if (text.replace(/[^0-9]/g, "").length === 6) root.pair(text)
+                    Connections {   // a wrong code: the field empties for the new one
+                        target: root
+                        function onPairingChanged() { if (root.pairing && root.pairing.err !== "") codeField.text = "" }
+                    }
+                }
+                PC3.Label {
+                    visible: root.pairing !== null && root.pairing.err !== ""
+                    Layout.fillWidth: true; horizontalAlignment: Text.AlignHCenter; wrapMode: Text.Wrap
+                    color: Kirigami.Theme.negativeTextColor
+                    text: root.pairing ? root.pairing.err : ""
+                }
+                PC3.Button {
+                    Layout.fillWidth: true; highlighted: true; icon.name: "network-connect"
+                    enabled: !root.pairBusy && codeField.text.replace(/[^0-9]/g, "").length === 6
+                    text: root.pairBusy ? root.tr("Pairing…", "Подключаем…") : root.tr("Pair", "Подключить")
+                    onClicked: root.pair(codeField.text)
+                }
+                PC3.Button { Layout.fillWidth: true; flat: true; text: root.tr("Cancel", "Отмена"); onClicked: root.pairing = null }
             }
         }
 

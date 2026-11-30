@@ -44,14 +44,32 @@ if [ "$need" = 1 ] && [ -f "$BACKUP/main.py" ] && [ -d "$HB/plugins" ]; then
     systemctl restart plugin_loader
 fi
 
-# 2b. The fast-mode helper in the plugin must be the one that ships with the installed Flatpak (an update brings fixes to it).
+# 2b. The plugin and its fast-mode helper must be the ones that ship with the installed Flatpak: luch-setup copies them
+#     at install only, and a Flatpak update brings a new panel and fixes to the helper. Not while a show runs (the
+#     restart of Decky Loader would end it): the next run does it.
+showing() {
+    local uid; uid=$(id -u "$LUCH_USER")
+    runuser -u "$LUCH_USER" -- env XDG_RUNTIME_DIR=/run/user/$uid DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus \
+        busctl --user --json=short call dev.luch.Luch1 /dev/luch/Luch1 dev.luch.Luch1 Receivers 2>/dev/null |
+        python3 -c 'import json, sys; sys.exit(0 if any(r[7] for r in json.load(sys.stdin)["data"][0]) else 1)' 2>/dev/null
+}
 LOC=$(runuser -u "$LUCH_USER" -- flatpak info --show-location toxblh.luch.Luch 2>/dev/null || true)
-if [ -n "$LOC" ] && [ -f "$LOC/files/share/luch/helper/luch-kms" ] && [ -d "$PLUG/helper" ] &&
-   ! cmp -s "$LOC/files/share/luch/helper/luch-kms" "$PLUG/helper/luch-kms"; then
-    say "the helper in the plugin is older than the one in the Flatpak, updating it"
+NEW=$LOC/files/share/luch
+stale=
+if [ -n "$LOC" ] && [ -f "$NEW/helper/luch-kms" ] && [ -d "$PLUG/helper" ]; then
+    cmp -s "$NEW/helper/luch-kms" "$PLUG/helper/luch-kms" || stale="the helper"
+    for f in main.py dist/index.js plugin.json; do
+        [ -f "$NEW/decky-plugin/$f" ] && ! cmp -s "$NEW/decky-plugin/$f" "$PLUG/$f" && stale="${stale:+$stale and }the plugin" && break
+    done
+fi
+if [ -n "$stale" ] && showing; then
+    say "$stale in Decky differ from the Flatpak; a show is running, updating at the next check"
+elif [ -n "$stale" ]; then
+    say "$stale in Decky differ from the Flatpak, updating"
     systemctl stop plugin_loader; pkill -x luch-kms || true; sleep 1
-    cp -a "$LOC/files/share/luch/helper/." "$PLUG/helper/" && chmod 755 "$PLUG/helper/luch-kms"
-    [ -d "$BACKUP/helper" ] && cp -a "$LOC/files/share/luch/helper/." "$BACKUP/helper/"
+    [ -d "$NEW/decky-plugin" ] && cp -a "$NEW/decky-plugin/." "$PLUG/"
+    cp -a "$NEW/helper/." "$PLUG/helper/" && chmod 755 "$PLUG/helper/luch-kms"
+    rm -rf "$BACKUP"; cp -a "$PLUG" "$BACKUP"
     systemctl start plugin_loader
 fi
 
@@ -78,4 +96,11 @@ if ! loader_ok; then
                 say "Decky Loader is still not answering"
         fi
     fi
+fi
+
+# 4. This script follows the Flatpak too (luch-setup installed it once): the new one runs from the next check.
+if [ -n "$LOC" ] && [ -f "$NEW/deckyheal/luch-deckyheal.sh" ] && ! cmp -s "$NEW/deckyheal/luch-deckyheal.sh" "$0"; then
+    say "a newer self-heal script came with the Flatpak, taking it"
+    install -m755 "$NEW/deckyheal/luch-deckyheal.sh" /var/lib/luch/luch-deckyheal.sh
+    install -m755 "$NEW/deckyheal/luch-decky-install.sh" /var/lib/luch/luch-decky-install.sh
 fi

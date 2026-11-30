@@ -4,9 +4,11 @@ import {
   DialogButton,
   DropdownItem,
   Focusable,
+  ModalRoot,
   PanelSection,
   PanelSectionRow,
   ProgressBar,
+  TextField,
   ToggleField,
   showModal,
   staticClasses,
@@ -51,7 +53,9 @@ type State = {
 
 const state = callable<[], State>("state");
 const choose = callable<[string, string, string], void>("choose");
-const start = callable<[string, string, string], void>("start");
+type Started = { pair?: boolean; error?: string };
+const start = callable<[string, string, string], Started>("start");
+const pair = callable<[string, string, string, string], Started>("pair");
 const stop = callable<[string], void>("stop");
 const chooseCodec = callable<[string, string], void>("choose_codec");
 const setLocalAudio = callable<[boolean], void>("set_local_audio");
@@ -74,6 +78,47 @@ const Gap = ({ children, below = 10, size, dim }: { children: any; below?: numbe
 // 1920x1080 -> 1080p
 const short = (size: string) => (/^\d+x(\d+)$/.exec(size) ? `${/^\d+x(\d+)$/.exec(size)![1]}p` : size);
 
+// The first show to a receiver: it shows a six-digit code, typed here (Steam's keyboard comes up in the field). Then both
+// know each other and later shows need nothing.
+function PairModal({ r, closeModal, done }: { r: Receiver; closeModal?: () => void; done: () => void }) {
+  const [code, setCode] = useState("");
+  const [err, setErr] = useState("");
+  const [busy, setBusy] = useState(false);
+  const digits = code.replace(/\D/g, "");
+  const submit = async () => {
+    setBusy(true);
+    setErr("");
+    let res: Started;
+    try {
+      res = await pair(r.id, digits, r.source, r.size);
+    } catch {
+      res = { error: "call" };
+    }
+    setBusy(false);
+    if (res?.error) {
+      setCode("");
+      setErr(res.pair ? t("pairWrong") : t("pairFailed"));
+      return;
+    }
+    closeModal?.();
+    done();
+  };
+  return (
+    <ModalRoot closeModal={closeModal} onCancel={closeModal}>
+      <div style={{ fontWeight: 600, fontSize: 18, marginBottom: 8 }}>{t("pairTitle").replace("%s", r.name)}</div>
+      <div style={{ marginBottom: 14, opacity: 0.8 }}>{t("pairText")}</div>
+      <TextField label={t("pairCode")} value={code} mustBeNumeric onChange={(e) => setCode(e.target.value)} />
+      {err && <div style={{ color: "#ff9a7a", marginTop: 10 }}>{err}</div>}
+      <Focusable style={{ display: "flex", gap: 8, marginTop: 16 }} flow-children="horizontal">
+        <DialogButton disabled={busy || digits.length !== 6} onClick={submit}>
+          {busy ? t("pairing") : t("pairBtn")}
+        </DialogButton>
+        <DialogButton onClick={closeModal}>{t("cancel")}</DialogButton>
+      </Focusable>
+    </ModalRoot>
+  );
+}
+
 function Content() {
   const [s, setS] = useState<State>({ up: false, receivers: [] });
   // luchd takes a few seconds after a start or an install: a loading bar first, the hint only when it does not come up
@@ -89,6 +134,12 @@ function Content() {
     } catch {
       setS({ up: false, receivers: [] });
     }
+  };
+  // A show, or the pairing a receiver asks for before its first one.
+  const begin = async (r: Receiver) => {
+    const res = await start(r.id, r.source, r.size);
+    if (res?.pair) showModal(<PairModal r={r} done={refresh} />);
+    refresh();
   };
   useEffect(() => {
     refresh();
@@ -167,8 +218,7 @@ function Content() {
                     // Another show is running: ask what to do with it first.
                     const others = s.receivers.filter((x) => x.mirroring && x.id !== r.id);
                     if (others.length === 0) {
-                      await start(r.id, r.source, r.size);
-                      refresh();
+                      await begin(r);
                       return;
                     }
                     showModal(
@@ -180,13 +230,9 @@ function Content() {
                         strCancelButtonText={t("cancel")}
                         onOK={async () => {
                           for (const o of others) await stop(o.id);
-                          await start(r.id, r.source, r.size);
-                          refresh();
+                          await begin(r);
                         }}
-                        onMiddleButton={async () => {
-                          await start(r.id, r.source, r.size);
-                          refresh();
-                        }}
+                        onMiddleButton={() => begin(r)}
                       />,
                     );
                   }}

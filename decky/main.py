@@ -346,8 +346,9 @@ def _busctl(*args, timeout=20):
     return json.loads(out.stdout) if out.stdout.strip() else {}
 
 
-def _call(method, signature="", *values):
-    return _busctl("call", BUS, PATH, IFACE, method, *([signature, *map(str, values)] if signature else []))
+def _call(method, signature="", *values, timeout=20):
+    return _busctl(f"--timeout={timeout}", "call", BUS, PATH, IFACE, method,
+                   *([signature, *map(str, values)] if signature else []), timeout=timeout + 5)
 
 
 def _codec(rid, choice):
@@ -430,6 +431,8 @@ class Plugin:
             pass
 
     async def start(self, rid: str, source: str, size: str):
+        """Starts a show. {"pair": True} when the receiver asks for pairing first: it shows a code, the panel asks for
+        it and hands it to pair(), which then starts the show."""
         w, h = size.split("x")
         await self.choose(rid, source, size)
         try:  # the saved choice of the video codec (an older luchd has no SetCodec: it picks by itself)
@@ -438,8 +441,30 @@ class Plugin:
             pass
         try:
             _call("MirrorSized", "ssuu", rid, source, w, h)
-        except RuntimeError:  # an older luchd without MirrorSized: 1920x1080
-            _call("Mirror", "ss", rid, source)
+        except RuntimeError as e:
+            if "asks for pairing" in str(e):
+                return {"pair": True}
+            if "MirrorSized" not in str(e) and "UnknownMethod" not in str(e):
+                raise
+            _call("Mirror", "ss", rid, source)  # an older luchd without MirrorSized: 1920x1080
+        return {}
+
+    async def pair(self, rid: str, code: str, source: str, size: str):
+        """The code the receiver shows; then the show starts. {"error": ...} in words when it did not take."""
+        code = "".join(ch for ch in code if ch.isdigit())
+        try:
+            await asyncio.to_thread(_call, "Pair", "ss", rid, code, timeout=60)
+        except RuntimeError as e:
+            # A wrong code ends that pairing: connecting again puts a new code on the TV.
+            decky.logger.info(f"pair: {e}")
+            try:
+                return {"error": str(e), **await self.start(rid, source, size)}
+            except RuntimeError:
+                return {"error": str(e)}
+        try:
+            return await self.start(rid, source, size)
+        except RuntimeError as e:
+            return {"error": str(e)}
 
     async def stop(self, rid: str):
         _call("StopMirror", "s", rid)
