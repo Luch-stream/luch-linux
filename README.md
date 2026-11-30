@@ -24,7 +24,7 @@ streams the screen and sound in a few milliseconds.
 The first time, log out and back in once: GNOME then shows Luch in that menu. On the TV, Luch comes from
 [luch-android](https://github.com/Toxblh/luch-android). When a new version is out, the menu says **Update to …**:
 one click, and it does not interrupt a show. KDE and other desktops: *Show on TV* in the file manager's menu, or
-`luchctl` in a terminal. Steam Deck: the same line in Desktop Mode (see [Steam Deck](#steam-deck)). The password is
+`luchctl` in a terminal. Steam Deck: the **Install Luch** shortcut from the site, with a panel for Game Mode (see [Steam Deck](#steam-deck)). The password is
 for what only the system can do: missing system packages, the fast mode's permission to read the screen, network
 discovery and the firewall; say no and Luch still installs, without the fast mode.
 
@@ -290,11 +290,17 @@ package updates with the system (on ALT Atomic, with the next image); a build fr
 
 ## Steam Deck
 
-In Desktop Mode, open Konsole and run the line from **Install**. A Steam Deck's user has no password until one is set,
-and the fast mode needs it once: type `passwd` first. Luch goes into the home folder, so SteamOS updates leave it in
-place, and its service runs in Game Mode too. SteamOS has every library Luch needs except GStreamer's VA plugin, so the
-whole screen (`fast`) works and the single-window modes do not. Pick the TV with `luchctl` or *Show on TV* in Dolphin;
-a Game Mode panel (Decky) is being prepared on the `luch-decky` branch.
+A Steam Deck's user has no password until one is set, and the setup needs it once: in Desktop Mode, type `passwd` in
+Konsole first. Then download **Install Luch** from the site (a shortcut) and open it. It installs the Luch Flatpak and,
+after the password, the Decky Loader plugin (and Decky Loader itself when there is none), a Luch widget in the system
+tray, and a timer that puts the plugin back when a SteamOS update took it away. Show the screen from Game Mode (`···` →
+Decky → Luch) or from the widget in Desktop Mode; the first show to a TV pairs (the TV shows a code, typed in the panel).
+A Flatpak update brings the new panel and fast-mode helper along by itself. What goes where: `luch-setup --list`, and
+[packaging/flatpak](packaging/flatpak/README.md).
+
+The line from **Install** works on a Deck too: Luch then goes into the home folder, without the Game Mode panel; pick
+the TV with `luchctl` or *Show on TV* in Dolphin. SteamOS has every library it needs except GStreamer's VA plugin, so
+there the whole screen (`fast`) works and the single-window modes do not.
 
 ## Troubleshooting
 

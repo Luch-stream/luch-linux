@@ -14,6 +14,11 @@ kd() { command -v kdialog >/dev/null && kdialog --title "$(t Luch Луч)" "$@";
 die() { kd --error "$1" || echo "$1" >&2; exit 1; }
 
 command -v flatpak >/dev/null || die "$(t 'Flatpak is not installed on this system.' 'В системе нет Flatpak.')"
+# A Steam Deck's user has no password until one is set, and the setup asks for it once (Decky's folder belongs to root).
+if [ "$(passwd -S "$(id -un)" 2>/dev/null | cut -d' ' -f2)" = NP ]; then
+    die "$(t 'Set a password for this user first: open Konsole, type passwd, choose a password, then open this shortcut again.' \
+             'Сначала задайте пароль пользователя: откройте Konsole, наберите passwd, придумайте пароль и откройте этот ярлык снова.')"
+fi
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 
 # Run again from the shortcut when Luch is already there: ask whether to reinstall it (the latest version is downloaded) or remove it.

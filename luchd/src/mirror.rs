@@ -1400,7 +1400,8 @@ fn pipeline(
                 offered
             })
         });
-    // Zero copy: compositor DMA-BUF -> GPU conversion -> DMA-BUF -> VA-API encoder.
+    // Zero copy: compositor DMA-BUF -> GPU conversion -> DMA-BUF -> VA-API encoder. When the compositor's DMA-BUF does
+    // not negotiate with vapostproc (KWin on a Steam Deck: "unhandled format"), its frames in memory, uploaded by vapostproc.
     let (width, height) = (size.width, size.height);
     let capture_size = if virtual_source {
         format!(",width={width},height={height}")
@@ -1409,7 +1410,7 @@ fn pipeline(
     };
     let video = portal.map(|(fd, node)| (fd.map(|f| format!("fd={f}")).unwrap_or_default(), node)).map(|(fd, node)| format!(
         "pipewiresrc {fd} path={node} do-timestamp=true always-copy=false keepalive-time={keepalive} \
-           ! video/x-raw(memory:DMABuf){capture_size} ! queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream \
+           ! video/x-raw(memory:DMABuf){capture_size};video/x-raw{capture_size} ! queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream \
            ! vapostproc {scale} \
            ! video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format={drm},width={width},height={height} \
            ! appsink name=v sync=false max-buffers=1 drop=true "

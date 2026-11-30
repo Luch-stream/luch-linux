@@ -399,7 +399,10 @@ class Plugin:
         try:
             sources = _call("Sources")["data"][0]
         except Exception:
-            sources = ["fast", "monitor"]
+            sources = ["fast"]
+        # This panel lives in Game Mode, where gamescope draws the screen and there is no screen-sharing portal: only
+        # the fast modes (the plane the Deck shows) work there. The portal ones are for Desktop Mode (the tray widget).
+        sources = [v for v in sources if v.startswith("fast")] or ["fast"]
         try:
             local_audio = _busctl("get-property", BUS, PATH, IFACE, "LocalAudio")["data"]
         except Exception:
@@ -410,7 +413,7 @@ class Plugin:
             receivers.append({
                 "id": rid, "name": name, "model": model, "address": addr,
                 "connected": connected, "mirroring": mirroring,
-                "source": choice.get("source", sources[0] if sources else "fast"),
+                "source": choice["source"] if choice.get("source") in sources else sources[0],
                 "size": choice.get("size", "1920x1080"),
                 "codec": _codec(rid, choice),
             })
