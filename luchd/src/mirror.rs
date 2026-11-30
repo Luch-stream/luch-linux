@@ -1349,7 +1349,9 @@ impl Drop for ClosePortal {
 /// The screencast, inside a RemoteDesktop session when the receiver's input may be wanted. A desktop without
 /// that portal (niri, wlroots) or a person who refuses it gets the plain screencast: input then goes by uinput.
 async fn capture(source: SourceType, with_input: bool) -> Result<Capture, String> {
-    if with_input {
+    // KDE's RemoteDesktop session shares whole screens only: asked for a window it hands a screen, which is refused,
+    // and the plain screencast then asked the person a second time. A single window goes there without the input.
+    if with_input && !(source == SourceType::WINDOW && on_kde()) {
         let dir = crate::config_dir().map_err(|e| e.to_string())?;
         match crate::input::portal::open(source, &dir).await {
             Ok((r, fd)) => return Ok(Capture::Remote(Arc::new(r), fd)),
@@ -1358,6 +1360,24 @@ async fn capture(source: SourceType, with_input: bool) -> Result<Capture, String
     }
     let (sc, session, fd, node) = portal(source).await?;
     Ok(Capture::Cast(sc, session, fd, node))
+}
+
+/// Whether the session is Plasma's (XDG_CURRENT_DESKTOP carries it, inside a Flatpak too).
+fn on_kde() -> bool {
+    std::env::var("XDG_CURRENT_DESKTOP")
+        .is_ok_and(|d| d.split(':').any(|x| x.eq_ignore_ascii_case("KDE")))
+}
+
+/// Whether the portal's frames come in memory rather than as DMA-BUFs. In a Flatpak on Plasma they do: the host's
+/// PipeWire (1.6 on SteamOS) and the runtime's pipewiresrc (1.4) agree on no DMA-BUF modifier, KWin picks one the
+/// pipeline did not offer and the stream stops with "unhandled format". Memory costs a copy, the fast mode none.
+/// LUCH_PORTAL_MEMORY=1 or 0 decides it by hand.
+fn portal_in_memory() -> bool {
+    match std::env::var("LUCH_PORTAL_MEMORY").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => std::path::Path::new("/.flatpak-info").exists() && on_kde(),
+    }
 }
 
 /// Video from the portal (`Some((fd, node))`) plus audio, or audio only when luch-kms does video.
@@ -1400,17 +1420,22 @@ fn pipeline(
                 offered
             })
         });
-    // Zero copy: compositor DMA-BUF -> GPU conversion -> DMA-BUF -> VA-API encoder. When the compositor's DMA-BUF does
-    // not negotiate with vapostproc (KWin on a Steam Deck: "unhandled format"), its frames in memory, uploaded by vapostproc.
+    // Zero copy: compositor DMA-BUF -> GPU conversion -> DMA-BUF -> VA-API encoder; or the frames in memory, uploaded by
+    // vapostproc (see portal_in_memory).
     let (width, height) = (size.width, size.height);
     let capture_size = if virtual_source {
         format!(",width={width},height={height}")
     } else {
         String::new()
     };
+    let capture_caps = if portal_in_memory() {
+        format!("video/x-raw{capture_size}")
+    } else {
+        format!("video/x-raw(memory:DMABuf){capture_size}")
+    };
     let video = portal.map(|(fd, node)| (fd.map(|f| format!("fd={f}")).unwrap_or_default(), node)).map(|(fd, node)| format!(
         "pipewiresrc {fd} path={node} do-timestamp=true always-copy=false keepalive-time={keepalive} \
-           ! video/x-raw(memory:DMABuf){capture_size};video/x-raw{capture_size} ! queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream \
+           ! {capture_caps} ! queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream \
            ! vapostproc {scale} \
            ! video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format={drm},width={width},height={height} \
            ! appsink name=v sync=false max-buffers=1 drop=true "
