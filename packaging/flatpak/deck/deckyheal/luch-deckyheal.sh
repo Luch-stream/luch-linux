@@ -73,6 +73,17 @@ elif [ -n "$stale" ]; then
     systemctl start plugin_loader
 fi
 
+# 2d. luchd runs the Flatpak it started from until it restarts: after an update, restart it (not during a show).
+uid=$(id -u "$LUCH_USER")
+as_user() { runuser -u "$LUCH_USER" -- env XDG_RUNTIME_DIR=/run/user/$uid DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus "$@"; }
+installed=$(as_user flatpak info -c toxblh.luch.Luch 2>/dev/null || true)
+running=$(as_user flatpak ps --columns=child-pid,commit 2>/dev/null | while read -r pid commit; do
+    tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q -- '-- luchd' && echo "$commit"; done | head -n1)
+if [ -n "$installed" ] && [ -n "$running" ] && [ "${installed#"$running"}" = "$installed" ]; then
+    if showing; then say "luchd runs an older Flatpak; a show is running, restarting it at the next check"
+    else say "luchd runs an older Flatpak, restarting it"; as_user systemctl --user restart luchd-flatpak.service || true; fi
+fi
+
 # 2c. SteamOS ships Avahi with publishing off, so luchd cannot announce this Deck as a sender; switch it on again after an update.
 if grep -qsE '^disable-(user-service-)?publishing=yes' /etc/avahi/avahi-daemon.conf; then
     say "Avahi publishing was switched off, turning it on so that receivers see this Deck"

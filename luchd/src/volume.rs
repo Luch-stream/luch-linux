@@ -97,12 +97,20 @@ pub fn change(before: (u8, bool), now: (u8, bool)) -> Option<Value> {
 /// Calls `tell` with a `volume` message whenever the cast sink's volume moves (the keys while a session sends the
 /// sound). Runs as long as `pactl subscribe` does.
 pub async fn follow(mut tell: impl FnMut(Value) + Send) {
-    let Ok(mut child) = tokio::process::Command::new("pactl")
-        .arg("subscribe")
+    let mut cmd = tokio::process::Command::new("pactl");
+    cmd.arg("subscribe")
         .stdout(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-    else {
+        .kill_on_drop(true);
+    // kill_on_drop needs luchd to end in order; a luchd that is killed (a service stop) left `pactl subscribe` behind,
+    // and in a Flatpak that kept the old sandbox alive, one more at every restart. The kernel ends it with luchd.
+    // SAFETY: prctl is async-signal-safe and touches only the child between fork and exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+            Ok(())
+        });
+    }
+    let Ok(mut child) = cmd.spawn() else {
         return;
     };
     let Some(out) = child.stdout.take() else {
