@@ -67,7 +67,24 @@ PlasmoidItem {
         act(p.id, p.what)
     }
     function act(id, what) {
+        // Another mode on a receiver that is showing already (a window, then the whole screen or a second one): luchd
+        // shows one thing per receiver, so the running show stops first.
+        if (what !== "stop" && receivers.some(r => r.id === id && r.mirroring)) {
+            exec.run(ctl + "stop " + id, () => start(id, what))
+            return
+        }
+        start(id, what)
+    }
+    // A stop takes a moment to end the show: a start right after it is refused ("already mirroring") and tried again.
+    Timer { id: retry; interval: 700; property var job: null; onTriggered: if (job) job() }
+    function start(id, what, tries) {
+        tries = tries || 0
         exec.run(ctl + (what === "stop" ? "stop " : "mirror ") + id + (what === "stop" ? "" : " " + what), (code, out) => {
+            if (what !== "stop" && out.indexOf("already mirroring") >= 0 && tries < 6) {
+                retry.job = () => start(id, what, tries + 1)
+                retry.restart()
+                return
+            }
             // The first show to a receiver: it shows a six-digit code, typed into the question below.
             if (what !== "stop" && out.indexOf("asks for pairing") >= 0) {
                 const r = receivers.find(x => x.id === id)

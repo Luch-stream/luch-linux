@@ -1,12 +1,12 @@
 #!/bin/bash
 # Luch for the Steam Deck, step one: download the Luch Flatpak and start its installer (luch-setup).
-# This is what the "Install Luch" shortcut from the site runs. Sources are tried in turn: ALS first, GitHub if ALS
-# does not answer (LUCH_SOURCES="github als" turns that round).
+# This is what the "Install Luch" shortcut from the site runs. Sources are tried in turn: GitHub first, ALS if GitHub
+# does not answer (LUCH_SOURCES="als github" turns that round).
 set -u
 APP=toxblh.luch.Luch
-SOURCES=${LUCH_SOURCES:-"als github"}
-URL_als=https://altlinux.space/plafonlinux/luch-linux/releases/download/deck-latest
-URL_github=https://github.com/plafonlinux/luch-linux/releases/download/deck-latest
+SOURCES=${LUCH_SOURCES:-"github als"}
+URL_als=https://altlinux.space/Luch/luch-linux/releases/download/deck-latest
+URL_github=https://github.com/Luch-stream/luch-linux/releases/download/deck-latest
 
 case "${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}" in ru*) RU=1 ;; *) RU=0 ;; esac
 t() { if [ "$RU" = 1 ]; then echo "$2"; else echo "$1"; fi; }
@@ -43,7 +43,7 @@ for src in $SOURCES; do
         (cd "$tmp" && sha256sum -c --status luch.flatpak.sha256); then got=$src; break; fi
     echo "luch-install: $src did not give a good file, trying the next source" >&2
 done
-[ -n "$got" ] || { close; die "$(t 'Could not download the installer (tried ALS and GitHub). Check the network and try again.' 'Не удалось скачать установщик (пробовали ALS и GitHub). Проверьте сеть и повторите.')"; }
+[ -n "$got" ] || { close; die "$(t 'Could not download the installer (tried GitHub and ALS). Check the network and try again.' 'Не удалось скачать установщик (пробовали GitHub и ALS). Проверьте сеть и повторите.')"; }
 
 flatpak install --user --noninteractive -y --reinstall "$tmp/luch.flatpak" >"$tmp/flatpak.log" 2>&1 ||
     { close; die "$(t 'The Flatpak did not install:' 'Flatpak не установился:')"$'\n'"$(tail -n 5 "$tmp/flatpak.log")"; }

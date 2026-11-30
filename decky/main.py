@@ -38,11 +38,11 @@ _helper = None
 _dimmer_task = None
 
 # Luch itself (luchd, luch-kms) is a Flatpak. A plugin from the Decky store brings only this panel, so the panel can fetch
-# and set up the rest itself, from the same release the installer on the Luch site uses (ALS first, GitHub after it).
+# and set up the rest itself, from the same release the installer on the Luch site uses (GitHub first, ALS after it).
 APP_ID = "toxblh.luch.Luch"
 RELEASES = [
-    "https://altlinux.space/plafonlinux/luch-linux/releases/download/deck-latest",
-    "https://github.com/plafonlinux/luch-linux/releases/download/deck-latest",
+    "https://github.com/Luch-stream/luch-linux/releases/download/deck-latest",
+    "https://altlinux.space/Luch/luch-linux/releases/download/deck-latest",
 ]
 HOME = pwd.getpwnam(USER).pw_dir
 UNIT_FILE = os.path.join(HOME, ".config/systemd/user/luchd-flatpak.service")
