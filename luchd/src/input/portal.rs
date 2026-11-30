@@ -36,9 +36,16 @@ fn token_name(source: SourceType) -> &'static str {
 pub async fn open(source: SourceType, dir: &std::path::Path) -> Result<(Remote, OwnedFd), String> {
     let e = |e: ashpd::Error| format!("remote desktop portal: {e}");
     let token_path = dir.join(token_name(source));
+    // A window is picked each time, as in mirror::portal: no choice is restored or kept for it.
+    let pick_each_time = source == SourceType::WINDOW;
     let token = std::fs::read_to_string(&token_path)
         .ok()
-        .filter(|t| !t.trim().is_empty());
+        .filter(|t| !t.trim().is_empty() && !pick_each_time);
+    let persist = if pick_each_time {
+        PersistMode::DoNot
+    } else {
+        PersistMode::ExplicitlyRevoked
+    };
     let rd = RemoteDesktop::new().await.map_err(e)?;
     let sc = Screencast::new().await.map_err(e)?;
     let offered = rd
@@ -55,7 +62,7 @@ pub async fn open(source: SourceType, dir: &std::path::Path) -> Result<(Remote, 
                     offered
                         & (DeviceType::KEYBOARD | DeviceType::POINTER | DeviceType::TOUCHSCREEN),
                 )
-                .set_persist_mode(PersistMode::ExplicitlyRevoked)
+                .set_persist_mode(persist)
                 .set_restore_token(restore),
         )
         .await

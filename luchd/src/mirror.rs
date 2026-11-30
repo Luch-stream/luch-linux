@@ -1250,6 +1250,9 @@ async fn portal(
     let token_path = crate::config_dir()
         .map(|d| d.join(token_name))
         .map_err(|e| e.to_string())?;
+    // A window is picked each time (the person shows one window, then another): no choice is restored or kept.
+    // A screen or a virtual one is kept until revoked: it is the same one show after show.
+    let pick_each_time = source == SourceType::WINDOW;
     let token = std::fs::read_to_string(&token_path)
         .ok()
         .or_else(|| {
@@ -1257,7 +1260,12 @@ async fn portal(
                 .parent()
                 .and_then(|d| std::fs::read_to_string(d.join("restore-token")).ok())
         })
-        .filter(|t| !t.trim().is_empty());
+        .filter(|t| !t.trim().is_empty() && !pick_each_time);
+    let persist = if pick_each_time {
+        PersistMode::DoNot
+    } else {
+        PersistMode::ExplicitlyRevoked
+    };
     let sc = Screencast::new().await.map_err(e)?;
     // Old installations shared one token across source types. If it restores another type,
     // close it and ask for the requested source instead of streaming the wrong desktop.
@@ -1267,7 +1275,7 @@ async fn portal(
             .set_cursor_mode(CursorMode::EMBEDDED)
             .set_sources(source)
             .set_multiple(false)
-            .set_persist_mode(PersistMode::ExplicitlyRevoked)
+            .set_persist_mode(persist)
             .set_restore_token(restore);
         sc.select_sources(&session, opts).await.map_err(e)?;
         let streams = sc
