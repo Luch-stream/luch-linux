@@ -1437,7 +1437,9 @@ fn pipeline(
             "videoscale"
         };
         (
-            format!("video/x-raw{capture_size}"),
+            // KWin leaves the pixel aspect ratio open (1/2147483647 once fixated): the bars cannot be worked out
+            // from that. Screen pixels are square.
+            format!("video/x-raw,pixel-aspect-ratio=1/1{capture_size}"),
             format!("! {scaler} add-borders=true ! video/x-raw,width={width},height={height},pixel-aspect-ratio=1/1 "),
         )
     } else {
