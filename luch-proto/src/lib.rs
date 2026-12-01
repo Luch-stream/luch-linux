@@ -10,6 +10,8 @@ pub mod crash;
 #[cfg(feature = "crypt")]
 pub mod crypt;
 pub mod h264;
+#[cfg(feature = "crypt")]
+pub mod input;
 pub mod session;
 pub mod wire;
 

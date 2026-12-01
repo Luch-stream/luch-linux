@@ -34,6 +34,8 @@ use state::Tracker;
 /// One session's input: the receiving thread, the injecting task and whether the person allowed it.
 pub struct Input {
     pub token: u64,
+    /// The grant asks for sealed input (version 1): the receiver can seal it and the session has a media key.
+    sealed: bool,
     granted: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     accept: Vec<&'static str>,
@@ -60,11 +62,15 @@ impl Input {
     /// `clock`: in a group, the pts clock once it runs; the clock requests that come on this socket (a receiver
     /// without sound sends them on its video flow, PROTOCOL.md 4k) are answered here, as this is the socket's only
     /// reader.
+    /// `seal`: the session's media key, when the receiver seals input (`input_sealed` in its welcome): the grant then
+    /// asks for version 1 and only sealed datagrams that open are taken.
     pub fn start(
         video: &UdpSocket,
         injector: Injector,
         clock: Arc<std::sync::OnceLock<crate::sync::Now>>,
+        seal: Option<luch_proto::crypt::Seal>,
     ) -> std::io::Result<Self> {
+        let sealed = seal.is_some();
         let sock = video.try_clone()?;
         // A timeout, not O_NONBLOCK: that flag would be shared with the encoder thread's sending socket.
         sock.set_read_timeout(Some(Duration::from_millis(100)))?;
@@ -94,9 +100,13 @@ impl Input {
                                     continue;
                                 }
                             }
-                            match wire::parse(pkt) {
+                            match wire::parse(pkt, seal.as_ref()) {
+                                // Sealed input was granted: one in the clear is not taken (no downgrade).
+                                Ok((_, false)) if seal.is_some() => {
+                                    eprintln!("[luchd] input: dropped a datagram in the clear")
+                                }
                                 // A full queue means the injector is behind: the newer state will follow.
-                                Ok(p) => {
+                                Ok((p, _)) => {
                                     let _ = tx.try_send(p);
                                 }
                                 Err(e) => eprintln!("[luchd] input: dropped a datagram ({e})"),
@@ -119,6 +129,7 @@ impl Input {
         tokio::spawn(run(rx, Tracker::new(token), injector, granted.clone()));
         Ok(Input {
             token,
+            sealed,
             granted,
             stop,
             accept,
@@ -170,8 +181,12 @@ impl Input {
         if a == Answer::No || !self.can_inject() {
             return json!({"t": "input", "grant": "no"});
         }
-        json!({"t": "input", "grant": a.grant(), "token": format!("{:016x}", self.token),
-               "accept": self.accept, "area": [self.area.0, self.area.1]})
+        let mut m = json!({"t": "input", "grant": a.grant(), "token": format!("{:016x}", self.token),
+                           "accept": self.accept, "area": [self.area.0, self.area.1]});
+        if self.sealed {
+            m["sealed"] = json!(true);
+        }
+        m
     }
 }
 
@@ -221,6 +236,8 @@ pub struct Config {
     pub receiver_can: bool,
     /// The person said "always" for this receiver before.
     pub always: bool,
+    /// The receiver seals input (`input_sealed` in its welcome, PROTOCOL.md 4i).
+    pub receiver_seals: bool,
 }
 
 /// Where input may come from at all: `LUCH_INPUT=off` turns it off, `uinput` skips the portal.

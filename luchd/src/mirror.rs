@@ -2791,10 +2791,18 @@ pub async fn run(
                 (None, None) => Geometry::alone(size.width as f64, size.height as f64),
             };
             let uinput = crate::input::mode() != "portal" && crate::input::uinput::allowed();
+            // Sealed input when the receiver can seal it and the session's media is sealed (PROTOCOL.md 4i).
+            let seal = t
+                .input
+                .as_ref()
+                .filter(|cfg| cfg.receiver_seals)
+                .and_then(|_| media_key(&ready).ok().flatten())
+                .and_then(|k| Seal::new(&k));
             match crate::input::Input::start(
                 sock,
                 Injector::new(remote, uinput, geo),
                 clock.clone(),
+                seal,
             ) {
                 Ok(i) => Some(i),
                 Err(e) => {

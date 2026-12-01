@@ -142,6 +142,41 @@ impl Seal {
     }
 }
 
+/// Bytes of an input datagram's header (PROTOCOL.md 4i), the AAD of a sealed one.
+pub const INPUT_HEADER: usize = 20;
+
+/// 0x83 | 0 0 0 | input sequence | 0 0 0 0: receiver to sender, input; never a media nonce (those start 1..3).
+fn input_nonce(header: &[u8; INPUT_HEADER]) -> aead::Nonce {
+    let mut n = [0u8; 12];
+    n[0] = 0x83;
+    n[4..8].copy_from_slice(&header[4..8]);
+    aead::Nonce::assume_unique_for_key(n)
+}
+
+impl Seal {
+    /// Input version 1 (PROTOCOL.md 4i): the records sealed under the session's media key, with the header (version
+    /// byte 1) as AAD; ciphertext then tag.
+    pub fn seal_input(&self, header: &[u8; INPUT_HEADER], records: &[u8]) -> Vec<u8> {
+        let mut buf = records.to_vec();
+        self.0
+            .seal_in_place_append_tag(input_nonce(header), aead::Aad::from(*header), &mut buf)
+            .expect("a datagram is far below GCM's limit");
+        buf
+    }
+
+    /// The records of a version-1 input datagram; None when it does not authenticate.
+    pub fn open_input(&self, header: &[u8; INPUT_HEADER], sealed: &[u8]) -> Option<Vec<u8>> {
+        let mut buf = sealed.to_vec();
+        let n = self
+            .0
+            .open_in_place(input_nonce(header), aead::Aad::from(*header), &mut buf)
+            .ok()?
+            .len();
+        buf.truncate(n);
+        Some(buf)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

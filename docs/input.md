@@ -57,8 +57,15 @@ says how `luchd` does it and why.
 - **The person decides.** The first use asks with a notification: "May Living room TV control this computer?"
   (allow once / always / don't allow; no answer in 60 s is a no). "Always" is kept in `~/.config/luch/input` per
   receiver id and can be taken back (`SetInputChoice(id, "ask")`). Nothing is injected before a grant. Each
-  datagram carries a random per-session token. It stops blind injection on the LAN, but it travels in the clear
-  like the whole control channel.
+  datagram carries a random per-session token. It stops blind injection on the LAN. With sealed media and a
+  receiver that lists `input_sealed`, the grant asks for sealed input (`"sealed":true`, PROTOCOL.md 4i): the records
+  come sealed under the session's media key and luchd drops any datagram in the clear or that does not open, so
+  keys typed on the receiver never cross the LAN readable. An older receiver sends in the clear as before.
+- **The pen** is a screen tablet (`INPUT_PROP_DIRECT`) through uinput: pressure over the whole 16-bit range, tilt
+  on `ABS_TILT_X/Y` in hundredths of a degree with the resolution in units per radian (libinput then reports
+  degrees), the barrel's turn on `ABS_Z` as a Wacom Art Pen's (libinput adds 90° to it, taken off here), the
+  hover height on `ABS_DISTANCE`, the two barrel buttons, and the eraser as `BTN_TOOL_RUBBER`. The touch record
+  carries position, pressure and hover; the pen record (type 5) the rest.
 - **The watchdog**: no datagram for 500 ms while anything is held lets everything go.
 
 ## Where a point lands

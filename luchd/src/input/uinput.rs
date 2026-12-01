@@ -32,6 +32,9 @@ pub const ABS_RZ: u16 = 5;
 pub const ABS_HAT0X: u16 = 0x10;
 pub const ABS_HAT0Y: u16 = 0x11;
 pub const ABS_PRESSURE: u16 = 0x18;
+pub const ABS_DISTANCE: u16 = 0x19;
+pub const ABS_TILT_X: u16 = 0x1a;
+pub const ABS_TILT_Y: u16 = 0x1b;
 pub const ABS_MT_SLOT: u16 = 0x2f;
 pub const ABS_MT_POSITION_X: u16 = 0x35;
 pub const ABS_MT_POSITION_Y: u16 = 0x36;
@@ -41,11 +44,20 @@ pub const BTN_TOOL_PEN: u16 = 0x140;
 pub const BTN_TOOL_RUBBER: u16 = 0x141;
 pub const BTN_TOUCH: u16 = 0x14a;
 pub const BTN_STYLUS: u16 = 0x14b;
+pub const BTN_STYLUS2: u16 = 0x14c;
 const INPUT_PROP_DIRECT: u16 = 1;
 
 /// Absolute axes of the pen and the touch screen span 0..=ABS_MAX over the whole desktop.
 pub const ABS_MAX: i32 = 32767;
-const PRESSURE_MAX: i32 = 4095;
+/// The record's whole 16-bit pressure, not a Wacom's 4095 steps.
+const PRESSURE_MAX: i32 = 65535;
+/// Tilt in hundredths of a degree, as the record has it; the resolution in units per radian (as libinput reads it,
+/// with a range around 0) makes libinput report degrees.
+const TILT_MAX: i32 = 9000;
+const TILT_RES: i32 = 5730; // 100 * 180 / pi
+/// The barrel's turn on ABS_Z, as a Wacom Art Pen's: libinput reports it as rotation, 90 degrees on from the axis.
+const ROTATION_MAX: i32 = 35999;
+const DISTANCE_MAX: i32 = 65535;
 pub const SLOTS: i32 = 16;
 
 /// The Xbox 360 pad's buttons in xpad's codes, in the SDL order of the gamepad record: games and Steam know
@@ -132,20 +144,37 @@ pub fn touchscreen() -> Spec {
 }
 
 /// A screen tablet; libinput wants a resolution on its axes.
+/// A screen tablet (INPUT_PROP_DIRECT) over the shown area: libinput makes it a tablet tool with pressure, tilt,
+/// rotation and hover distance, which GNOME and KDE map onto the screen and drawing programs read.
 pub fn pen() -> Spec {
     Spec {
         name: "Luch stylus",
         vendor: 0x1d6b,
         product: 0x4c03,
-        keys: vec![BTN_TOOL_PEN, BTN_TOOL_RUBBER, BTN_TOUCH, BTN_STYLUS],
+        keys: vec![
+            BTN_TOOL_PEN,
+            BTN_TOOL_RUBBER,
+            BTN_TOUCH,
+            BTN_STYLUS,
+            BTN_STYLUS2,
+        ],
         rels: vec![],
         abs: vec![
             abs(ABS_X, 0, ABS_MAX, 100),
             abs(ABS_Y, 0, ABS_MAX, 100),
             abs(ABS_PRESSURE, 0, PRESSURE_MAX, 0),
+            abs(ABS_TILT_X, -TILT_MAX, TILT_MAX, TILT_RES),
+            abs(ABS_TILT_Y, -TILT_MAX, TILT_MAX, TILT_RES),
+            abs(ABS_Z, 0, ROTATION_MAX, 0),
+            abs(ABS_DISTANCE, 0, DISTANCE_MAX, 0),
         ],
         direct: true,
     }
+}
+
+/// ABS_Z for a barrel turn of `deg`: libinput adds 90 degrees to an Art Pen's ABS_Z, so it is taken off here.
+fn rotation_value(deg: f64) -> i32 {
+    ((deg - 90.0).rem_euclid(360.0) * 100.0).round() as i32 % (ROTATION_MAX + 1)
 }
 
 pub fn gamepad() -> Spec {
@@ -225,6 +254,24 @@ pub fn pen_events(old: Option<&Pen>, new: Option<(&Pen, (f64, f64))>) -> Vec<Ev>
                 ),
                 (EV_KEY, BTN_TOUCH, p.touching as i32),
                 (EV_KEY, BTN_STYLUS, p.button as i32),
+                (EV_KEY, BTN_STYLUS2, p.button2 as i32),
+            ]);
+            // What the receiver does not know stays as the device was: upright, unturned, at no height.
+            let (tx, ty) = p.tilt.unwrap_or((0.0, 0.0));
+            v.extend([
+                (EV_ABS, ABS_TILT_X, (tx * 100.0).round() as i32),
+                (EV_ABS, ABS_TILT_Y, (ty * 100.0).round() as i32),
+                (EV_ABS, ABS_Z, rotation_value(p.rotation.unwrap_or(0.0))),
+                (
+                    EV_ABS,
+                    ABS_DISTANCE,
+                    if p.touching {
+                        0
+                    } else {
+                        (p.distance.unwrap_or(0.0).clamp(0.0, 1.0) * DISTANCE_MAX as f64).round()
+                            as i32
+                    },
+                ),
             ]);
         }
         (None, None) => {}
@@ -457,14 +504,7 @@ mod tests {
 
     #[test]
     fn pen_comes_presses_switches_to_eraser_and_leaves() {
-        let pen = Pen {
-            x: 0.0,
-            y: 0.0,
-            pressure: 0.0,
-            touching: false,
-            eraser: false,
-            button: false,
-        };
+        let pen = Pen::default();
         let ev = pen_events(None, Some((&pen, (0.5, 1.0))));
         assert_eq!(ev[0], (EV_KEY, BTN_TOOL_PEN, 1));
         assert!(ev.contains(&(EV_ABS, ABS_X, 16384)) && ev.contains(&(EV_ABS, ABS_Y, ABS_MAX)));
@@ -479,7 +519,10 @@ mod tests {
             !ev.iter().any(|e| e.1 == BTN_TOOL_PEN),
             "the tool is already in"
         );
-        assert!(ev.contains(&(EV_ABS, ABS_PRESSURE, 2048)) && ev.contains(&(EV_KEY, BTN_TOUCH, 1)));
+        assert!(
+            ev.contains(&(EV_ABS, ABS_PRESSURE, 32768)) && ev.contains(&(EV_KEY, BTN_TOUCH, 1)),
+            "the whole 16-bit range: {ev:?}"
+        );
         let eraser = Pen {
             eraser: true,
             ..down
@@ -498,6 +541,40 @@ mod tests {
             pen_events(Some(&pen), None),
             vec![(EV_KEY, BTN_TOOL_PEN, 0)]
         );
+    }
+
+    #[test]
+    fn a_pen_tilts_turns_and_hovers_as_libinput_reads_it() {
+        let p = Pen {
+            pressure: 1.0,
+            touching: true,
+            tilt: Some((30.0, -10.0)),
+            rotation: Some(90.0),
+            button2: true,
+            ..Pen::default()
+        };
+        let ev = pen_events(None, Some((&p, (0.0, 0.0))));
+        for e in [
+            (EV_ABS, ABS_PRESSURE, 65535),
+            (EV_ABS, ABS_TILT_X, 3000),
+            (EV_ABS, ABS_TILT_Y, -1000),
+            (EV_ABS, ABS_Z, 0), // libinput: 0 + 90 degrees
+            (EV_ABS, ABS_DISTANCE, 0),
+            (EV_KEY, BTN_STYLUS2, 1),
+        ] {
+            assert!(ev.contains(&e), "{e:?} in {ev:?}");
+        }
+        assert_eq!(rotation_value(0.0), 27000);
+        assert_eq!(rotation_value(359.99), 26999);
+        let hover = Pen {
+            distance: Some(0.5),
+            ..Pen::default()
+        };
+        let ev = pen_events(None, Some((&hover, (0.0, 0.0))));
+        assert!(ev.contains(&(EV_ABS, ABS_DISTANCE, 32768)), "{ev:?}");
+        // libinput: degrees = value / resolution (units per radian) * 180 / pi.
+        let deg = 9000.0 / TILT_RES as f64 * 180.0 / std::f64::consts::PI;
+        assert!((deg - 90.0).abs() < 0.01, "{deg}");
     }
 
     #[test]

@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
-use super::wire::{self, Contact, Packet, Pad, Record, Tool};
+use super::wire::{self, Contact, Packet, Pad, PenInfo, Record, Tool};
 
 /// No datagram for this long while something is held: everything is let go (PROTOCOL.md 4i).
 pub const WATCHDOG: Duration = Duration::from_millis(500);
@@ -15,7 +15,7 @@ pub const BTN_LEFT: u16 = 0x110;
 /// Pointer buttons in the order of the record's bits.
 const BUTTONS: [u16; 5] = [BTN_LEFT, 0x111, 0x112, 0x116, 0x115]; // left, right, middle, back (side), forward (extra)
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Pen {
     pub x: f64,
     pub y: f64,
@@ -24,6 +24,14 @@ pub struct Pen {
     pub touching: bool,
     pub eraser: bool,
     pub button: bool,
+    /// The pen record's details (PROTOCOL.md 4i, type 5), None where the receiver does not know them.
+    /// Tilt towards +x / +y, degrees -90..90.
+    pub tilt: Option<(f64, f64)>,
+    /// The barrel's turn, degrees 0..360.
+    pub rotation: Option<f64>,
+    /// Height above the screen, 0 touching .. 1 at the edge of detection.
+    pub distance: Option<f64>,
+    pub button2: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -122,12 +130,23 @@ impl Tracker {
         self.last_seq = Some(p.seq);
         self.last_rx = Some(now);
         let mut out = vec![];
+        // A pen record adds to the touch record's stylus, wherever it is in the datagram.
+        let pens: Vec<PenInfo> = p
+            .records
+            .iter()
+            .filter_map(|r| match r {
+                Record::Pen(ps) => Some(ps.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
         for r in &p.records {
             match r {
-                Record::Touch(cs) => self.touch(cs, &mut out),
+                Record::Touch(cs) => self.touch_with(cs, &pens, &mut out),
                 Record::Pointer(ptr) => self.pointer(ptr, &mut out),
                 Record::Keys(k) => self.keys(k, &mut out),
                 Record::Gamepad(g) => self.pad(g, &mut out),
+                Record::Pen(_) => {}
             }
         }
         out
@@ -160,6 +179,10 @@ impl Tracker {
     }
 
     fn touch(&mut self, cs: &[Contact], out: &mut Vec<Event>) {
+        self.touch_with(cs, &[], out)
+    }
+
+    fn touch_with(&mut self, cs: &[Contact], pens: &[PenInfo], out: &mut Vec<Event>) {
         let now: BTreeMap<u8, (u16, u16)> = cs
             .iter()
             .filter(|c| c.tool == Tool::Finger)
@@ -179,20 +202,35 @@ impl Tracker {
             }
         }
         self.fingers = now;
-        // One stylus at a time: the first one listed.
-        let pen = cs.iter().find(|c| c.tool != Tool::Finger).map(|c| Pen {
-            x: norm(c.x),
-            y: norm(c.y),
-            pressure: if c.hover {
-                0.0
-            } else if c.pressure == 0 {
-                0.5
-            } else {
-                norm(c.pressure)
-            },
-            touching: !c.hover,
-            eraser: c.tool == Tool::Eraser,
-            button: c.button,
+        // One stylus at a time: the first one listed, with what its pen record adds.
+        let pen = cs.iter().find(|c| c.tool != Tool::Finger).map(|c| {
+            let info = pens.iter().find(|p| p.id == c.id);
+            let buttons = info.and_then(|i| i.buttons);
+            Pen {
+                x: norm(c.x),
+                y: norm(c.y),
+                pressure: if c.hover {
+                    0.0
+                } else if c.pressure == 0 {
+                    0.5
+                } else {
+                    norm(c.pressure)
+                },
+                touching: !c.hover,
+                eraser: c.tool == Tool::Eraser,
+                button: c.button || buttons.is_some_and(|b| b & 1 != 0),
+                tilt: info.and_then(|i| i.tilt).map(|(x, y)| {
+                    (
+                        x.clamp(-9000, 9000) as f64 / 100.0,
+                        y.clamp(-9000, 9000) as f64 / 100.0,
+                    )
+                }),
+                rotation: info
+                    .and_then(|i| i.rotation)
+                    .map(|r| (r % 36000) as f64 / 100.0),
+                distance: info.and_then(|i| i.distance).map(norm),
+                button2: buttons.is_some_and(|b| b & 2 != 0),
+            }
         });
         match (self.pen, pen) {
             (Some(_), None) => out.push(Event::PenOut),
@@ -455,6 +493,63 @@ mod tests {
     }
 
     #[test]
+    fn a_pen_record_adds_tilt_turn_height_and_buttons_to_its_stylus() {
+        let mut t = Tracker::new(TOKEN);
+        let stylus = Contact {
+            id: 4,
+            tool: Tool::Stylus,
+            button: false,
+            hover: true,
+            x: 0,
+            y: 0,
+            pressure: 0,
+        };
+        let info = PenInfo {
+            id: 4,
+            tilt: Some((3000, -9999)),
+            rotation: Some(36001),
+            distance: Some(65535),
+            buttons: Some(0b11),
+        };
+        // The pen record may come first: it is matched by the contact's id.
+        let ev = t.apply(
+            &pkt(
+                1,
+                vec![Record::Pen(vec![info]), Record::Touch(vec![stylus])],
+            ),
+            Instant::now(),
+        );
+        let [Event::Pen(p)] = ev[..] else {
+            panic!("{ev:?}")
+        };
+        assert_eq!(p.tilt, Some((30.0, -90.0)), "clamped to -90..90");
+        assert_eq!(p.rotation, Some(0.01));
+        assert_eq!(p.distance, Some(1.0));
+        assert!(p.button && p.button2);
+        // Another contact's record adds nothing.
+        let mut t = Tracker::new(TOKEN);
+        let other = PenInfo { id: 9, ..info };
+        let ev = t.apply(
+            &pkt(
+                1,
+                vec![Record::Touch(vec![stylus]), Record::Pen(vec![other])],
+            ),
+            Instant::now(),
+        );
+        assert!(
+            matches!(
+                ev[..],
+                [Event::Pen(Pen {
+                    tilt: None,
+                    button2: false,
+                    ..
+                })]
+            ),
+            "{ev:?}"
+        );
+    }
+
+    #[test]
     fn stylus_pressure_hover_and_leaving() {
         let mut t = Tracker::new(TOKEN);
         let now = Instant::now();
@@ -476,7 +571,8 @@ mod tests {
                 pressure: 0.0,
                 touching: false,
                 eraser: false,
-                button: true
+                button: true,
+                ..Default::default()
             })]
         );
         assert!(!t.busy(), "hovering holds nothing");

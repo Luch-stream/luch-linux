@@ -2966,6 +2966,7 @@ async fn start_mirror(
         input: (input::mode() != "off").then(|| input::Config {
             dbus: conn.clone(),
             receiver_can: welcome["input"].as_array().is_some_and(|a| !a.is_empty()),
+            receiver_seals: welcome["input_sealed"] == true,
             always: input::ask::remembered(
                 saved_choices(input::ask::CHOICES_FILE)
                     .get(id)

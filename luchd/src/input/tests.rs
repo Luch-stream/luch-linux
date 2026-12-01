@@ -104,6 +104,7 @@ async fn portal_session_permission_and_injection() {
         &video,
         Injector::new(Some(remote.clone()), false, geo),
         Default::default(),
+        None,
     )
     .unwrap();
     let grant = input.message(Answer::Once);
@@ -120,12 +121,15 @@ async fn portal_session_permission_and_injection() {
     );
 
     let send = |seq: u32, token: u64, records: Vec<Record>| {
-        rx.send(&encode(&Packet {
-            seq,
-            time_us: 0,
-            token,
-            records,
-        }))
+        rx.send(&encode(
+            &Packet {
+                seq,
+                time_us: 0,
+                token,
+                records,
+            },
+            None,
+        ))
         .unwrap();
     };
 
@@ -234,26 +238,47 @@ async fn portal_session_permission_and_injection() {
     let mut pointer_only = pointer_only;
     pointer_only.devices = DeviceType::POINTER;
     let (video, rx) = flow();
+    // With sealed media and a receiver that seals input: the grant asks for version 1, and the clear is not taken.
+    let key = [9u8; 16];
     let input = Input::start(
         &video,
         Injector::new(Some(Arc::new(pointer_only)), false, geo),
         Default::default(),
+        luch_proto::crypt::Seal::new(&key),
     )
     .unwrap();
-    assert_eq!(
-        input.message(Answer::Always)["accept"],
-        serde_json::json!(["touch", "pointer"])
-    );
+    let grant = input.message(Answer::Always);
+    assert_eq!(grant["accept"], serde_json::json!(["touch", "pointer"]));
+    assert_eq!(grant["sealed"], true);
     input.grant(true);
     let mark = len(&log);
+    let seal = luch_proto::crypt::Seal::new(&key).unwrap();
+    let packet = |seq: u32, records: Vec<Record>| Packet {
+        seq,
+        time_us: 0,
+        token: input.token,
+        records,
+    };
+    rx.send(&encode(
+        &packet(1, vec![Record::Touch(vec![finger(5, 0, 0)])]),
+        None,
+    ))
+    .unwrap();
+    let forged = luch_proto::crypt::Seal::new(&[1u8; 16]).unwrap();
+    rx.send(&encode(
+        &packet(1, vec![Record::Touch(vec![finger(5, 0, 0)])]),
+        Some(&forged),
+    ))
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        len(&log),
+        mark,
+        "in the clear, or under another key: nothing"
+    );
     let send = |seq: u32, records: Vec<Record>| {
-        rx.send(&encode(&Packet {
-            seq,
-            time_us: 0,
-            token: input.token,
-            records,
-        }))
-        .unwrap()
+        rx.send(&encode(&packet(seq, records), Some(&seal)))
+            .unwrap()
     };
     send(
         1,
@@ -298,7 +323,13 @@ async fn the_permission_steps() {
     let geo = Geometry::alone(1920.0, 1080.0);
     let (video, _rx) = flow();
     // uinput stands in for "something can be injected" without a portal.
-    let mut i = Input::start(&video, Injector::new(None, true, geo), Default::default()).unwrap();
+    let mut i = Input::start(
+        &video,
+        Injector::new(None, true, geo),
+        Default::default(),
+        None,
+    )
+    .unwrap();
     assert_eq!(i.remembered(false), None);
     assert_eq!(i.request(), Step::Ask);
     assert_eq!(i.request(), Step::Wait, "one question at a time");
@@ -315,7 +346,13 @@ async fn the_permission_steps() {
         "asked again in the session: the same answer"
     );
 
-    let mut i = Input::start(&video, Injector::new(None, true, geo), Default::default()).unwrap();
+    let mut i = Input::start(
+        &video,
+        Injector::new(None, true, geo),
+        Default::default(),
+        None,
+    )
+    .unwrap();
     assert_eq!(i.request(), Step::Ask);
     assert_eq!(
         i.answer(Answer::No),
@@ -329,12 +366,24 @@ async fn the_permission_steps() {
     );
 
     // "Always" before: granted at the start, no question.
-    let mut i = Input::start(&video, Injector::new(None, true, geo), Default::default()).unwrap();
+    let mut i = Input::start(
+        &video,
+        Injector::new(None, true, geo),
+        Default::default(),
+        None,
+    )
+    .unwrap();
     assert_eq!(i.remembered(true).unwrap()["grant"], "always");
     assert!(matches!(i.request(), Step::Reply(m) if m["grant"] == "always"));
 
     // Nothing to inject with: no, without asking, even after an "always".
-    let mut i = Input::start(&video, Injector::new(None, false, geo), Default::default()).unwrap();
+    let mut i = Input::start(
+        &video,
+        Injector::new(None, false, geo),
+        Default::default(),
+        None,
+    )
+    .unwrap();
     assert_eq!(i.remembered(true), None);
     assert_eq!(
         i.request(),
@@ -350,7 +399,7 @@ async fn clock_requests_on_the_input_socket_are_answered() {
     let (video, rx) = flow();
     rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
     let clock: Arc<std::sync::OnceLock<crate::sync::Now>> = Arc::default();
-    let _i = Input::start(&video, Injector::new(None, false, geo), clock.clone()).unwrap();
+    let _i = Input::start(&video, Injector::new(None, false, geo), clock.clone(), None).unwrap();
     let _ = clock.set(Arc::new(|| Some(1_000_000)));
     let mut req = vec![0u8; 32];
     req[0] = crate::sync::KIND_CLOCK;
