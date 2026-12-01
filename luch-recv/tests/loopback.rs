@@ -517,6 +517,27 @@ async fn a_sender_pairs_with_the_code_and_is_let_in_at_once_after() {
     assert!(paired.contains(&hex(&me.fp)) && paired.contains("Linux Laptop"));
 }
 
+/// A sender that lost its pin says so (`"pair": true`): it pairs again with a new code, though it is known here, and
+/// its pairing is replaced, not added to.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_known_sender_that_asks_to_pair_pairs_again() {
+    let mut tv = tv(None).await;
+    let me = Laptop::new();
+    drop(pair(&mut tv, &me).await);
+    // The second time the code is shown again (pair waits for it), though the sender is paired.
+    drop(pair(&mut tv, &me).await);
+    assert_eq!(tv.codes.try_recv().ok(), None, "one code each time");
+    let paired = std::fs::read_to_string(tv.dir.join("paired.json")).unwrap();
+    assert_eq!(paired.matches(&hex(&me.fp)).count(), 1, "{paired}");
+    let mut c = Channel::tls(tv.running.tls_port, &me).await;
+    c.hello(1, false).await;
+    assert_eq!(
+        c.recv().await.unwrap()["t"],
+        "welcome",
+        "and in at once after"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_wrong_code_is_refused_and_nothing_is_pinned() {
     let mut tv = tv(None).await;

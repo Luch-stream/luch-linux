@@ -132,6 +132,16 @@ impl Gate {
             let _ = self.save();
             return Verdict::Paired;
         }
+        self.ask(fp, address, now)
+    }
+
+    /// A sender that asks to pair (`"pair": true` in its hello: it lost its pin for this receiver) is asked about
+    /// even when paired, under the same limits as a new one; its pairing stays until a new one replaces it.
+    pub fn check_pairing(&mut self, fp: &str, address: &str, now: u64) -> Verdict {
+        self.ask(Some(fp), address, now)
+    }
+
+    fn ask(&mut self, fp: Option<&str>, address: &str, now: u64) -> Verdict {
         if self.ban_left(fp, address, now) > 0 {
             return Verdict::Banned;
         }
@@ -256,6 +266,28 @@ mod tests {
     use super::*;
 
     const IP: &str = "192.168.1.2";
+
+    #[test]
+    fn a_paired_sender_that_asks_to_pair_is_asked_again_within_the_limits() {
+        let mut g = Gate::load(None);
+        g.pair("aa", "laptop", "Linux Laptop", 0);
+        assert_eq!(g.check_pairing("aa", IP, 1), Verdict::Prompt);
+        assert_eq!(
+            g.check_pairing("aa", IP, 2),
+            Verdict::Busy,
+            "one question at a time"
+        );
+        g.prompt_ended();
+        assert_eq!(
+            g.check(Some("aa"), IP, 3),
+            Verdict::Paired,
+            "still paired meanwhile"
+        );
+        for t in 4..4 + STRIKES as u64 {
+            g.strike(Some("aa"), IP, t);
+        }
+        assert_eq!(g.check_pairing("aa", IP, 10), Verdict::Banned);
+    }
 
     #[test]
     fn a_paired_sender_is_in_and_an_unknown_one_is_asked_one_at_a_time() {

@@ -466,7 +466,8 @@ impl Conn {
             if secure { " (TLS)" } else { " (plain)" }
         );
         if let Some(fp) = self.fp {
-            if !self.admit(fp, lines).await {
+            let pair = v["pair"].as_bool() == Some(true);
+            if !self.admit(fp, pair, lines).await {
                 return false;
             }
             self.send(self.rx.welcome(true));
@@ -538,11 +539,17 @@ impl Conn {
     }
 
     /// A TLS sender's way in: paired, or asked about here and paired with the code shown. False: refused (and told).
-    async fn admit(&mut self, fp: Fingerprint, lines: &mut Lines) -> bool {
+    /// `pair`: the sender asked to pair (it has no pin for this receiver), so it pairs again even if known here: a
+    /// welcome alone would be refused by it, and it could not get in until it was forgotten here.
+    async fn admit(&mut self, fp: Fingerprint, pair: bool, lines: &mut Lines) -> bool {
         let rx = self.rx.clone();
         let (fph, ip, name) = (hex(&fp), self.ip(), self.name.clone());
         let now = now_ms();
-        let verdict = rx.gate.lock().unwrap().check(Some(&fph), &ip, now);
+        let verdict = if pair {
+            rx.gate.lock().unwrap().check_pairing(&fph, &ip, now)
+        } else {
+            rx.gate.lock().unwrap().check(Some(&fph), &ip, now)
+        };
         match verdict {
             Verdict::Paired => return true,
             Verdict::Banned | Verdict::Busy => {
