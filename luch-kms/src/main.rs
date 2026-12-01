@@ -94,20 +94,78 @@ fn serve(path: &str, uid: Option<u32>) -> std::io::Result<()> {
     Ok(())
 }
 
+const USAGE: &str = "\
+luch-kms: the screen straight from KMS, encoded on the GPU, for luchd (it starts it; nothing to run by hand)
+
+usage: luch-kms [--size WxH] [--fps N] [--kbps N] [--codec h264|hevc|av1] [--bench]
+                                    packets on stdout, `k` on stdin for a key frame, EOF quits;
+                                    --bench: no packets, timing on stderr
+       luch-kms --serve SOCKET [--uid N]
+                                    the same for a sandboxed luchd, one client a connection (as root)
+       luch-kms --version | --help";
+
+/// What luch-kms' command line asks for.
+#[derive(Debug, PartialEq)]
+enum Run {
+    /// The grabber, with its options as given.
+    Grab,
+    Serve(String, Option<u32>),
+    Print(String),
+    Wrong(String),
+}
+
+fn command(args: &[String]) -> Run {
+    match args {
+        [a] if a == "--version" || a == "-V" => {
+            return Run::Print(format!("luch-kms {}", env!("CARGO_PKG_VERSION")))
+        }
+        [a] if a == "--help" || a == "-h" => return Run::Print(USAGE.into()),
+        _ => {}
+    }
+    if args.first().is_some_and(|a| a == "--serve") {
+        return match args {
+            [_, path] if !path.starts_with('-') => Run::Serve(path.clone(), None),
+            [_, path, uid, n] if !path.starts_with('-') && uid == "--uid" => match n.parse() {
+                Ok(n) => Run::Serve(path.clone(), Some(n)),
+                Err(_) => Run::Wrong(format!("--uid takes a number, not {n}\n\n{USAGE}")),
+            },
+            _ => Run::Wrong(USAGE.into()),
+        };
+    }
+    // The grabber's options, checked as a client's are; --bench anywhere among them.
+    let line: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .filter(|a| *a != "--bench")
+        .collect();
+    match options(&line.join(" ")) {
+        Some(_)
+            if line
+                .iter()
+                .all(|a| !a.is_empty() && !a.contains(char::is_whitespace)) =>
+        {
+            Run::Grab
+        }
+        _ => Run::Wrong(format!("luch-kms takes no {}\n\n{USAGE}", args.join(" "))),
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if let Some(i) = args.iter().position(|a| a == "--serve") {
-        let path = args.get(i + 1).cloned().unwrap_or_default();
-        let uid = args
-            .iter()
-            .position(|a| a == "--uid")
-            .and_then(|j| args.get(j + 1))
-            .and_then(|v| v.parse().ok());
-        if path.is_empty() || serve(&path, uid).is_err() {
-            eprintln!("luch-kms: cannot serve {path}");
-            std::process::exit(1);
+    match command(&args[1..]) {
+        Run::Grab => {}
+        Run::Serve(path, uid) => {
+            if serve(&path, uid).is_err() {
+                eprintln!("luch-kms: cannot serve {path}");
+                std::process::exit(1);
+            }
+            return;
         }
-        return;
+        Run::Print(s) => return println!("{s}"),
+        Run::Wrong(s) => {
+            eprintln!("{s}");
+            std::process::exit(2);
+        }
     }
     let args: Vec<CString> = args.into_iter().map(|a| CString::new(a).unwrap()).collect();
     let ptrs: Vec<*const c_char> = args.iter().map(|a| a.as_ptr()).collect();
@@ -117,7 +175,54 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::options;
+    use super::{command, options, Run, USAGE};
+
+    fn run(a: &[&str]) -> Run {
+        command(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn only_the_grabbers_own_options_start_it() {
+        assert_eq!(run(&[]), Run::Grab);
+        assert_eq!(
+            run(&[
+                "--size",
+                "1920x1080",
+                "--fps",
+                "60",
+                "--kbps",
+                "20000",
+                "--codec",
+                "av1"
+            ]),
+            Run::Grab
+        );
+        assert_eq!(run(&["--bench", "--size", "1280x720"]), Run::Grab);
+        assert_eq!(
+            run(&["--version"]),
+            Run::Print(format!("luch-kms {}", env!("CARGO_PKG_VERSION")))
+        );
+        assert_eq!(run(&["-h"]), Run::Print(USAGE.into()));
+        assert_eq!(
+            run(&["--serve", "/run/luch/kms"]),
+            Run::Serve("/run/luch/kms".into(), None)
+        );
+        assert_eq!(
+            run(&["--serve", "/run/luch/kms", "--uid", "1000"]),
+            Run::Serve("/run/luch/kms".into(), Some(1000))
+        );
+        for wrong in [
+            &["--verbose"][..],
+            &["--size"],
+            &["--codec", "vp9"],
+            &["--size", "1920x1080", "--version"],
+            &["--serve"],
+            &["--serve", "/run/luch/kms", "--uid", "me"],
+            &["--size", "1920x1080 --fps"],
+        ] {
+            assert!(matches!(run(wrong), Run::Wrong(_)), "{wrong:?}");
+        }
+    }
 
     #[test]
     fn a_client_names_one_of_the_three_codecs() {
