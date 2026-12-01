@@ -51,8 +51,10 @@ pub fn fit(w: u32, h: u32, max: (u32, u32)) -> (u32, u32) {
 #[derive(Default)]
 pub struct Shown {
     pub frames: AtomicU32,
-    /// Push to the sink, summed over `frames`, in µs.
+    /// Push to the sink, summed over `timed`, in µs.
     pub latency_us: AtomicU64,
+    /// The frames that reached the sink with their timestamp: those `latency_us` knows about.
+    pub timed: AtomicU32,
     pub decoder: Mutex<String>,
 }
 
@@ -87,10 +89,9 @@ fn count_at_sink(pipeline: &gst::Pipeline, shown: &Arc<Shown>) {
         if let (Some(buf), Some(pipeline)) = (info.buffer(), p.upgrade()) {
             s.frames.fetch_add(1, Ordering::Relaxed);
             if let (Some(pts), Some(now)) = (buf.pts(), pipeline.current_running_time()) {
-                if now > pts {
-                    s.latency_us
-                        .fetch_add((now - pts).useconds(), Ordering::Relaxed);
-                }
+                s.latency_us
+                    .fetch_add(now.saturating_sub(pts).useconds(), Ordering::Relaxed);
+                s.timed.fetch_add(1, Ordering::Relaxed);
             }
         }
         gst::PadProbeReturn::Ok
@@ -115,9 +116,7 @@ pub struct Video {
     pipeline: gst::Pipeline,
     src: gst_app::AppSrc,
     pub shown: Arc<Shown>,
-    /// H.264: each SPS is told the stream has no reordering (luch_proto::h264), or GStreamer's hardware decoders
-    /// keep a picture back.
-    avc: bool,
+    codec: &'static str,
 }
 
 impl Video {
@@ -196,22 +195,38 @@ impl Video {
             pipeline,
             src,
             shown,
-            avc: codec == AVC,
+            codec: CODECS.iter().find(|c| c.0 == codec).map_or("", |c| c.0),
         })
     }
 
     pub fn push(&self, au: &[u8]) {
-        let au = self
-            .avc
-            .then(|| luch_proto::h264::low_delay_access_unit(au))
-            .flatten()
-            .unwrap_or_else(|| au.to_vec());
+        let au = match self.codec {
+            // Each SPS told the stream has no reordering (luch_proto::h264): else GStreamer's hardware decoders keep
+            // a picture back.
+            AVC => luch_proto::h264::low_delay_access_unit(au).unwrap_or_else(|| au.to_vec()),
+            AV1 => with_temporal_delimiter(au),
+            _ => au.to_vec(),
+        };
         let _ = self.src.push_buffer(gst::Buffer::from_slice(au));
     }
 
     pub fn error(&self) -> Option<(String, bool)> {
         bus_error(&self.pipeline)
     }
+}
+
+/// An AV1 temporal unit opened by a temporal delimiter, as a sender may leave it out (PROTOCOL.md 5): without one,
+/// GStreamer's AV1 decoders on the GPU (vaav1dec) put out every picture but the first without a timestamp, and the
+/// stats could not tell how long a picture took.
+fn with_temporal_delimiter(tu: &[u8]) -> Vec<u8> {
+    const TD: [u8; 2] = [0x12, 0x00]; // OBU type 2, with its size field, of size 0
+    if tu.first().is_some_and(|h| (h >> 3) & 0xf == 2) {
+        return tu.to_vec();
+    }
+    let mut out = Vec::with_capacity(tu.len() + TD.len());
+    out.extend_from_slice(&TD);
+    out.extend_from_slice(tu);
+    out
 }
 
 /// Width and height of raw video caps, the pixel aspect ratio applied (a sender's non-square pixels shown square).
@@ -512,6 +527,17 @@ mod tests {
         let plain = gst::Caps::from_str("video/x-h265, profile=(string)main").unwrap();
         assert_eq!(max_size(&plain, &media), None);
         assert!(!ten_bit(&plain.to_string()));
+    }
+
+    #[test]
+    fn an_av1_temporal_unit_is_opened_by_one_delimiter() {
+        let frame = [0x32, 0x02, 0xaa, 0xbb]; // a frame OBU
+        assert_eq!(
+            with_temporal_delimiter(&frame),
+            [0x12, 0x00, 0x32, 0x02, 0xaa, 0xbb]
+        );
+        let opened = with_temporal_delimiter(&frame);
+        assert_eq!(with_temporal_delimiter(&opened), opened, "not twice");
     }
 
     #[test]

@@ -660,6 +660,8 @@ async fn an_av1_picture_is_decoded_and_announced() {
     eprintln!("stats: {s}");
     assert_eq!(s["decoder"], dec.name.as_str(), "{s}");
     assert_eq!(s["lost"], 0, "{s}");
+    // The pictures keep their timestamps through the decoder: how long each took is known.
+    assert!(s["decode_ms"].as_f64().unwrap() > 0.0, "{s}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -248,6 +248,7 @@ fn from_peer(from: &SocketAddr, peer: IpAddr) -> bool {
 struct Tick {
     at: Instant,
     shown_before: u32,
+    timed_before: u32,
     latency_before: u64,
     host_sum: u64,
     frames: u32,
@@ -258,6 +259,7 @@ impl Tick {
         Tick {
             at: Instant::now(),
             shown_before: 0,
+            timed_before: 0,
             latency_before: 0,
             host_sum: 0,
             frames: 0,
@@ -331,10 +333,11 @@ fn picture(
             let shown = player.shown.frames.load(Ordering::Relaxed);
             let lat = player.shown.latency_us.load(Ordering::Relaxed);
             let n = shown.wrapping_sub(tick.shown_before);
-            let decode_ms = if n == 0 {
-                0.0
-            } else {
-                (lat - tick.latency_before) as f64 / n as f64 / 1000.0
+            // Averaged over the frames that kept their timestamp: one without tells nothing of how long it took.
+            let timed = player.shown.timed.load(Ordering::Relaxed);
+            let decode_ms = match timed.wrapping_sub(tick.timed_before) {
+                0 => 0.0,
+                t => (lat - tick.latency_before) as f64 / t as f64 / 1000.0,
             };
             let host_ms = if tick.frames == 0 {
                 0.0
@@ -352,6 +355,7 @@ fn picture(
             })));
             tick = Tick {
                 shown_before: shown,
+                timed_before: timed,
                 latency_before: lat,
                 ..Tick::new()
             };
