@@ -129,8 +129,12 @@ impl Video {
             AV1 => "video/x-av1,stream-format=obu-stream,alignment=tu".to_string(),
             _ => format!("{caps},stream-format=byte-stream,alignment=au"),
         };
+        // The box's size is a frame in memory from the start: videoscale only passes a GPU decoder's frames
+        // (VAMemory, D3D, CUDA) through and cannot scale them, so with the filter open at first a VA-API decoder
+        // would settle on its own memory, and every frame after the size is set would fail to negotiate: nothing
+        // shown, and no error either.
         let fit_to = if cfg.window.is_some() {
-            "videoscale name=scale add-borders=false ! capsfilter name=fit ! "
+            "videoscale name=scale add-borders=false ! capsfilter name=fit caps=video/x-raw ! "
         } else {
             ""
         };
