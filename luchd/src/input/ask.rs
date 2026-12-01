@@ -205,14 +205,15 @@ mod tests {
         ) -> zbus::Result<()>;
     }
 
-    async fn serve() -> (Connection, Seen, Arc<Mutex<Option<&'static str>>>) {
+    /// `None` when a real notification server already owns the name, as on a desktop's own session bus.
+    async fn serve() -> Option<(Connection, Seen, Arc<Mutex<Option<&'static str>>>)> {
         let (seen, click) = (Seen::default(), Arc::new(Mutex::new(None)));
         let fake = FakeNotifications {
             click: click.clone(),
             seen: seen.clone(),
             next: Default::default(),
         };
-        let conn = zbus::connection::Builder::session()
+        let conn = match zbus::connection::Builder::session()
             .unwrap()
             .name("org.freedesktop.Notifications")
             .unwrap()
@@ -220,18 +221,26 @@ mod tests {
             .unwrap()
             .build()
             .await
-            .unwrap();
-        (conn, seen, click)
+        {
+            Ok(conn) => conn,
+            Err(zbus::Error::NameTaken) => return None,
+            Err(e) => panic!("the fake notification server did not start: {e}"),
+        };
+        Some((conn, seen, click))
     }
 
-    /// Runs on the private session bus of `dbus-run-session` (see the README's test command).
+    /// Runs on the private session bus of `dbus-run-session -- cargo test`. Skipped where a notification server
+    /// already owns the name, as on a desktop's own session bus.
     #[tokio::test]
     async fn the_person_is_asked_and_the_button_decides() {
         if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() {
             eprintln!("no session bus: skipped");
             return;
         }
-        let (_server, seen, click) = serve().await;
+        let Some((_server, seen, click)) = serve().await else {
+            eprintln!("a notification server is already running: skipped, use dbus-run-session");
+            return;
+        };
         *click.lock().unwrap() = Some("always");
         let me = Connection::session().await.unwrap();
         let a = ask(
