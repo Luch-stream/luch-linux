@@ -41,6 +41,8 @@ bluer = { version = "0.17", default-features = false, features = ["l2cap"] }
 serde = "1"
 
 [dev-dependencies]
+# A real receiver for the pairing tests, end to end.
+luch-recv = { path = "../luch-recv" }
 # Pictures of QR codes for the tests of the reader.
 qrcode = { version = "0.14", default-features = false }
 # A paused clock for the tests of the discovery ladder.

@@ -1311,6 +1311,7 @@ dependencies = [
  "libc",
  "luch-latency",
  "luch-proto",
+ "luch-recv",
  "pkg-config",
  "qrcode",
  "quick-xml",

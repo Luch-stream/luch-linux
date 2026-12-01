@@ -4802,6 +4802,81 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// luch-recv's person: shows codes to the test.
+    struct CodeOnScreen(tokio::sync::mpsc::UnboundedSender<String>);
+
+    impl luch_recv::desktop::Prompt for CodeOnScreen {
+        fn code(&self, _sender: &str, code: &str) -> luch_recv::desktop::Asked {
+            let _ = self.0.send(code.to_string());
+            luch_recv::desktop::Asked::new(None).0
+        }
+        fn ask(&self, _sender: &str, _question: &str) -> Option<luch_recv::desktop::Asked> {
+            None
+        }
+        fn tell(&self, _key: &str, _summary: &str, _body: &str) {}
+    }
+
+    /// End to end against luch-recv: paired once, this computer loses its pin (a new config, `luchctl forget`) and
+    /// connects again. Without a pin it asks to pair; the receiver, which still knows it, pairs it again with a new
+    /// code instead of a welcome this computer would refuse, and keeps one pairing for it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sender_that_lost_its_pin_pairs_again_with_a_receiver_that_knows_it() {
+        let recv_dir = temp_dir("recv");
+        let (tx, mut codes) = tokio::sync::mpsc::unbounded_channel();
+        let tv = luch_recv::start(
+            luch_recv::Options {
+                dir: recv_dir.clone(),
+                name: "Living room TV".into(),
+                allow_plain: false,
+                announce: false,
+                listen: [127, 0, 0, 1].into(),
+                plain_port: 0,
+                tls_port: 0,
+                media: luch_recv::player::Config {
+                    video_sink: "fakesink".into(),
+                    audio_sink: "fakesink".into(),
+                    window: None,
+                    audio_buffer_ms: 20,
+                },
+            },
+            Arc::new(CodeOnScreen(tx)),
+        )
+        .await
+        .unwrap();
+        let addr: SocketAddr = ([127, 0, 0, 1], tv.tls_port).into();
+        let dir = temp_dir("lost-pin");
+        let me = pair::Identity::load(&dir).unwrap();
+        async fn pair_once(
+            addr: SocketAddr,
+            me: &pair::Identity,
+            codes: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
+        ) -> pair::Fingerprint {
+            let mut o = dial(addr, me, None).await.unwrap();
+            assert_eq!(o.first["t"], "pair", "{}", o.first);
+            let code = timeout(Duration::from_secs(5), codes.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let theirs = o.receiver_fp.unwrap();
+            pair::code_check(&mut o.rd, &mut o.wr, code.as_bytes(), &me.fp, &theirs)
+                .await
+                .unwrap();
+            assert_eq!(read_msg(&mut o.rd).await.unwrap().unwrap()["t"], "welcome");
+            theirs
+        }
+        let theirs = pair_once(addr, &me, &mut codes).await;
+        // The pin is gone here; the receiver still has this computer.
+        let theirs_again = pair_once(addr, &me, &mut codes).await;
+        assert_eq!(theirs, theirs_again);
+        let o = dial(addr, &me, Some(theirs)).await.unwrap();
+        assert_eq!(o.first["t"], "welcome", "pinned again: straight in");
+        let paired = std::fs::read_to_string(recv_dir.join("paired.json")).unwrap();
+        assert_eq!(paired.matches(&pair::hex(&me.fp)).count(), 1, "{paired}");
+        drop((o, tv));
+        let _ = std::fs::remove_dir_all(recv_dir);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// Against a real receiver (the Android app on an emulator): `LUCH_TV=host:port` of its TLS port, and the code
     /// it shows written to the file `LUCH_TV_CODE` by whoever reads the screen. Pairs, connects again with the pin,
     /// and starts a sealed session. Run by hand: `cargo test -p luchd -- --ignored real_receiver`.
