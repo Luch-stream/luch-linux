@@ -1600,7 +1600,7 @@ fn missing_words(m: Missing, f: Family, vendor: Option<u16>, fast: bool) -> Stri
             ),
         ),
         Missing::VaDriver => match vendor {
-            Some(0x10de) => "this GPU (NVIDIA) has no VA-API video processing and encoding, which showing the                              screen needs: an Intel or AMD GPU does"
+            Some(0x10de) => "this GPU (NVIDIA) has no VA-API video processing and encoding, which showing the screen needs: an Intel or AMD GPU does"
                 .into(),
             Some(0x1002) => {
                 let driver = pkg(
@@ -1622,7 +1622,7 @@ fn missing_words(m: Missing, f: Family, vendor: Option<u16>, fast: bool) -> Stri
                 );
                 format!("no VA-API driver for this GPU (Intel) answers: install {driver}, then show again")
             }
-            _ => "no VA-API driver answers for this computer's GPU: install its VA-API driver (`vainfo` tells                   whether one works), then show again"
+            _ => "no VA-API driver answers for this computer's GPU: install its VA-API driver (`vainfo` tells whether one works), then show again"
                 .into(),
         },
     }
