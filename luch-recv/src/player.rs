@@ -213,6 +213,32 @@ impl Video {
     pub fn error(&self) -> Option<(String, bool)> {
         bus_error(&self.pipeline)
     }
+
+    /// What the window sees (keys, mouse, touch), as fractions of the picture: navigation events going up from
+    /// the sink, read where they reach the decoder, which has the picture's own size.
+    pub fn navigation(&self, tx: std::sync::mpsc::Sender<crate::input::Nav>) {
+        let Some(pad) = self
+            .pipeline
+            .by_name("dec")
+            .and_then(|d| d.static_pad("src"))
+        else {
+            return;
+        };
+        pad.add_probe(gst::PadProbeType::EVENT_UPSTREAM, move |pad, info| {
+            if let Some(e) = info.event() {
+                if e.type_() == gst::EventType::Navigation {
+                    let size = pad
+                        .current_caps()
+                        .and_then(|c| gst_video_size(&c).ok())
+                        .unwrap_or((0, 0));
+                    if let Some(n) = crate::input::nav(e, size) {
+                        let _ = tx.send(n);
+                    }
+                }
+            }
+            gst::PadProbeReturn::Ok
+        });
+    }
 }
 
 /// An AV1 temporal unit opened by a temporal delimiter, as a sender may leave it out (PROTOCOL.md 5): without one,
@@ -475,6 +501,7 @@ pub fn plays_opus() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gstreamer_video as gst_video;
 
     #[test]
     fn the_window_keeps_the_streams_proportions_within_its_box() {
@@ -527,6 +554,64 @@ mod tests {
         let plain = gst::Caps::from_str("video/x-h265, profile=(string)main").unwrap();
         assert_eq!(max_size(&plain, &media), None);
         assert!(!ten_bit(&plain.to_string()));
+    }
+
+    /// A click on the scaled-down picture reaches the input as a fraction of the stream's own picture: videoscale
+    /// takes its scaling out on the way up. Needs x264enc and an H.264 decoder; skipped without them.
+    #[test]
+    fn the_window_says_where_on_the_picture_it_was_clicked() {
+        init().unwrap();
+        if gst::ElementFactory::find("x264enc").is_none() || best_decoder("video/x-h264").is_none()
+        {
+            return eprintln!("no x264enc or H.264 decoder: skipped");
+        }
+        let cfg = Config {
+            video_sink: "fakesink".into(),
+            audio_sink: "fakesink".into(),
+            window: Some((200, 100)),
+            audio_buffer_ms: 20,
+        };
+        let v = Video::new(AVC, &cfg).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        v.navigation(tx);
+        let enc = gst::parse::launch(
+            "videotestsrc num-buffers=10 ! video/x-raw,width=320,height=240,framerate=30/1 ! \
+             x264enc tune=zerolatency speed-preset=ultrafast ! \
+             video/x-h264,stream-format=byte-stream,alignment=au,profile=baseline ! appsink name=out sync=false",
+        )
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        let out = enc
+            .by_name("out")
+            .unwrap()
+            .downcast::<gst_app::AppSink>()
+            .unwrap();
+        enc.set_state(gst::State::Playing).unwrap();
+        while let Ok(sample) = out.pull_sample() {
+            v.push(&sample.buffer().unwrap().map_readable().unwrap());
+        }
+        enc.set_state(gst::State::Null).unwrap();
+        let shown = std::time::Instant::now();
+        while v.shown.frames.load(Ordering::Relaxed) == 0 && shown.elapsed().as_secs() < 5 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // The sink's picture is 132x100 (320x240 within 200x100): its middle is the stream's middle.
+        let sink = v.pipeline.by_name("sink").unwrap();
+        sink.send_event(gst_video::NavigationEvent::new_mouse_move(66.0, 50.0).build());
+        sink.send_event(gst_video::NavigationEvent::new_mouse_button_press(1, 132.0, 0.0).build());
+        let got: Vec<_> = rx.try_iter().collect();
+        assert_eq!(
+            got,
+            [
+                crate::input::Nav::Move(0.5, 0.5),
+                crate::input::Nav::Button {
+                    bit: 0,
+                    down: true,
+                    at: (1.0, 0.0)
+                }
+            ]
+        );
     }
 
     #[test]

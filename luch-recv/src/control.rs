@@ -105,6 +105,12 @@ impl Receiver {
         for k in ["decoders", "modes", "hw", "limits", "bench"] {
             w[k] = self.caps[k].clone();
         }
+        // The picture's window drives the sender when its person allows it (PROTOCOL.md 4i); sealed over TLS.
+        w["input"] = json!(crate::input::CAPTURES);
+        w["touch_points"] = json!(crate::input::TOUCH_POINTS);
+        if secure {
+            w["input_sealed"] = json!(true);
+        }
         w
     }
 
@@ -293,6 +299,7 @@ async fn handle<S>(
         allowed: Arc::new(AtomicBool::new(false)),
         close: Arc::new(Notify::new()),
         session: Arc::new(Mutex::new(None)),
+        wants_input: false,
         asking: None,
     };
     c.serve(&mut lines).await;
@@ -330,6 +337,8 @@ struct Conn {
     /// Ends the connection from elsewhere (a Deny for a plain sender).
     close: Arc<Notify>,
     session: Arc<Mutex<Option<Session>>>,
+    /// The sender's hello wants "input": the window may ask to control it.
+    wants_input: bool,
     /// The question about a plain sender, while it is up.
     asking: Option<tokio::task::JoinHandle<()>>,
 }
@@ -432,6 +441,11 @@ impl Conn {
                     drop(s);
                 }
                 "now_playing" => self.now_playing(&v),
+                "input" => {
+                    if let Some(s) = self.session.lock().unwrap().as_ref() {
+                        s.input(&v);
+                    }
+                }
                 other => self.send(json!({"t": "error", "code": "unknown", "for": other})),
             }
         }
@@ -451,6 +465,9 @@ impl Conn {
             return true; // one hello per connection
         }
         self.id = Some(v["id"].as_str().unwrap_or(&self.ip()).to_string());
+        self.wants_input = v["want"]
+            .as_array()
+            .is_some_and(|w| w.iter().any(|x| x == "input"));
         self.name = v["name"]
             .as_str()
             .filter(|n| !n.trim().is_empty())
@@ -764,6 +781,8 @@ impl Conn {
             },
             key,
             media: rx.media.clone(),
+            wants_input: self.wants_input,
+            prompt: rx.prompt.clone(),
         };
         let msg = v.clone();
         // GStreamer's pipelines start on a thread that may block for a moment.

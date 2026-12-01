@@ -1269,6 +1269,7 @@ dependencies = [
  "futures-util",
  "gstreamer",
  "gstreamer-app",
+ "gstreamer-video",
  "libc",
  "luch-proto",
  "rcgen",

@@ -21,6 +21,9 @@ options:
   --audio-buffer MS  the sound device's buffer (default 20)
   --no-announce      do not announce on the network (senders must be given the address)
 
+In the window, the keyboard, mouse and touch screen control the shown computer once its person allows it
+(asked there on first use); Ctrl+Alt+Esc lets go, and takes control back.
+
 LUCH_RECV_VIDEO_SINK / LUCH_RECV_AUDIO_SINK replace autovideosink / autoaudiosink (a GStreamer description).
 LUCH_RECV_DEBUG=1 prints every datagram.";
 

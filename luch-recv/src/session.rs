@@ -2,6 +2,7 @@
 //! connection came in on, the threads that read them, open sealed frames and feed the players, and the stats that
 //! go back once a second. Dropping it ends all of that.
 
+use crate::input;
 use crate::player::{self, Audio, Video};
 use luch_proto::{
     crypt::Seal,
@@ -91,6 +92,9 @@ pub struct Params {
     /// The session's media key over TLS: every frame comes sealed.
     pub key: Option<[u8; luch_proto::crypt::KEY]>,
     pub media: player::Config,
+    /// The sender said "input" in its hello's `want`: the window's keys, mouse and touch may ask to control it.
+    pub wants_input: bool,
+    pub prompt: std::sync::Arc<dyn crate::desktop::Prompt>,
 }
 
 pub struct Session {
@@ -100,11 +104,21 @@ pub struct Session {
     threads: Vec<JoinHandle<()>>,
     pub video_port: u16,
     pub audio_port: u16,
+    /// The window's input, when there is a picture.
+    input: Option<Arc<input::Shared>>,
+    key: Option<[u8; luch_proto::crypt::KEY]>,
 }
 
 impl Session {
     pub fn alive(&self) -> bool {
         self.alive.load(Ordering::Relaxed)
+    }
+
+    /// The sender's `input` message: its grant, a no, or control taken back.
+    pub fn input(&self, v: &Value) {
+        if let Some(i) = &self.input {
+            i.answer(v, self.key.as_ref().map(|k| &k[..]));
+        }
     }
 }
 
@@ -209,15 +223,34 @@ impl Session {
                     .map_err(|e| e.to_string())?,
             );
         }
+        let mut shared_input = None;
         if let Some(v) = video {
+            // The window's keys, mouse and touch go back on the video socket, to where the video comes from.
+            let shared = Arc::new(input::Shared::default());
+            let (tx, navs) = std::sync::mpsc::channel();
+            v.navigation(tx);
+            let isock = vsock.try_clone().map_err(|e| e.to_string())?;
+            {
+                let (stop, out, shared) = (stop.clone(), p.out.clone(), shared.clone());
+                let (wanted, sender, prompt) = (p.wants_input, p.sender.clone(), p.prompt.clone());
+                threads.push(
+                    std::thread::Builder::new()
+                        .name("luch-recv-input".into())
+                        .spawn(move || {
+                            input::run(navs, shared, isock, out, wanted, sender, prompt, &stop)
+                        })
+                        .map_err(|e| e.to_string())?,
+                );
+            }
             let (stop, alive, out) = (stop.clone(), alive.clone(), p.out.clone());
-            let (peer, s) = (p.peer, seal(&p.key));
+            let (peer, s, from) = (p.peer, seal(&p.key), shared.clone());
             threads.push(
                 std::thread::Builder::new()
                     .name("luch-recv-video".into())
-                    .spawn(move || picture(vsock, v, peer, s, out, &astats, &stop, &alive))
+                    .spawn(move || picture(vsock, v, peer, s, out, &astats, &from, &stop, &alive))
                     .map_err(|e| e.to_string())?,
             );
+            shared_input = Some(shared);
         }
         Ok(Session {
             stop,
@@ -225,6 +258,8 @@ impl Session {
             threads,
             video_port: ports.0,
             audio_port: ports.1,
+            input: shared_input,
+            key: p.key,
         })
     }
 }
@@ -275,6 +310,7 @@ fn picture(
     seal: Option<Seal>,
     out: Out,
     astats: &AudioStats,
+    input: &input::Shared,
     stop: &AtomicBool,
     alive: &AtomicBool,
 ) {
@@ -293,6 +329,7 @@ fn picture(
             if !from_peer(&from, peer) {
                 continue;
             }
+            input.video_from(from);
             if debug {
                 eprintln!("[luch-recv] video packet {n} bytes");
             }

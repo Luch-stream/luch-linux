@@ -4,6 +4,7 @@
 pub mod control;
 pub mod desktop;
 pub mod gate;
+pub mod input;
 pub mod player;
 pub mod session;
 pub mod tls;
