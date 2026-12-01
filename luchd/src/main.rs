@@ -3044,7 +3044,10 @@ async fn start_mirror(
             }
             Err(e) => {
                 eprintln!("[luchd] {name}: mirroring failed: {e}");
-                luch_proto::crash::error("session", &format!("mirroring failed: {e}"));
+                // A cancelled dialog or a receiver that ended it is told to clients, but is nobody's failure.
+                if !mirror::expected_end(&e) {
+                    luch_proto::crash::error("session", &format!("mirroring failed: {e}"));
+                }
                 failure = Some(e.to_string());
             }
         }

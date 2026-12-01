@@ -5,7 +5,7 @@ use std::os::fd::OwnedFd;
 
 use ashpd::desktop::{
     remote_desktop::{DeviceType, RemoteDesktop, SelectDevicesOptions},
-    screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType},
+    screencast::{Screencast, SelectSourcesOptions, SourceType},
     PersistMode, Session,
 };
 
@@ -34,7 +34,7 @@ fn token_name(source: SourceType) -> &'static str {
 /// Opens the combined session and the PipeWire remote of its stream. Its own restore token: a screencast
 /// token does not restore a RemoteDesktop session.
 pub async fn open(source: SourceType, dir: &std::path::Path) -> Result<(Remote, OwnedFd), String> {
-    let e = |e: ashpd::Error| format!("remote desktop portal: {e}");
+    let e = |e: ashpd::Error| crate::mirror::portal_error("remote desktop portal", e);
     let token_path = dir.join(token_name(source));
     // A window is picked each time, as in mirror::portal: no choice is restored or kept for it.
     let pick_each_time = source == SourceType::WINDOW;
@@ -48,6 +48,7 @@ pub async fn open(source: SourceType, dir: &std::path::Path) -> Result<(Remote, 
     };
     let rd = RemoteDesktop::new().await.map_err(e)?;
     let sc = Screencast::new().await.map_err(e)?;
+    let cursor = crate::mirror::cursor_mode(&sc).await;
     let offered = rd
         .available_device_types()
         .await
@@ -55,22 +56,34 @@ pub async fn open(source: SourceType, dir: &std::path::Path) -> Result<(Remote, 
     // A token of another source type restores that one: then ask again, as mirror::portal does.
     for restore in [token.as_deref().map(str::trim), None] {
         let session = rd.create_session(Default::default()).await.map_err(e)?;
-        rd.select_devices(
-            &session,
-            SelectDevicesOptions::default()
-                .set_devices(
-                    offered
-                        & (DeviceType::KEYBOARD | DeviceType::POINTER | DeviceType::TOUCHSCREEN),
-                )
-                .set_persist_mode(persist)
-                .set_restore_token(restore),
-        )
-        .await
-        .map_err(e)?;
+        let selected = rd
+            .select_devices(
+                &session,
+                SelectDevicesOptions::default()
+                    .set_devices(
+                        offered
+                            & (DeviceType::KEYBOARD
+                                | DeviceType::POINTER
+                                | DeviceType::TOUCHSCREEN),
+                    )
+                    .set_persist_mode(persist)
+                    .set_restore_token(restore),
+            )
+            .await;
+        match selected {
+            Ok(_) => {}
+            Err(err) if restore.is_some() && crate::mirror::refused_restore_token(&err) => {
+                eprintln!("[luchd] remote desktop portal: {err}; asking again");
+                let _ = std::fs::remove_file(&token_path);
+                let _ = session.close().await;
+                continue;
+            }
+            Err(err) => return Err(e(err)),
+        }
         sc.select_sources(
             &session,
             SelectSourcesOptions::default()
-                .set_cursor_mode(CursorMode::EMBEDDED)
+                .set_cursor_mode(cursor)
                 .set_sources(source)
                 .set_multiple(false),
         )

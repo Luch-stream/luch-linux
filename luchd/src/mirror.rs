@@ -128,6 +128,56 @@ impl MemberId {
     }
 }
 
+/// The person cancelled the portal's dialog: the show did not start, and nothing failed.
+pub const PORTAL_CANCELLED: &str = "no screen was chosen (the dialog was cancelled)";
+const RECEIVER_ENDED: &str = "the receiver ended it: ";
+
+/// A show that ended or did not start for a reason that is nobody's failure: the person cancelled the screen
+/// choice, closed the receiver's window, or another device took the receiver. Clients hear it (MirrorFailed); it
+/// is never sent as a crash report.
+pub fn expected_end(e: &str) -> bool {
+    e == PORTAL_CANCELLED || e.starts_with(RECEIVER_ENDED)
+}
+
+/// A receiver's `stop` that is an ordinary end, in words; None for any other.
+fn receiver_stop(v: &Value) -> Option<String> {
+    let why = match v["reason"].as_str()? {
+        "back" => "Back was pressed on it",
+        "screen_closed" => "it left the picture (Home, another app, or its window closed)",
+        "replaced" => "another device took its place",
+        _ => return None,
+    };
+    Some(format!("{RECEIVER_ENDED}{why}"))
+}
+
+/// A portal call's failure in words, or PORTAL_CANCELLED when the person closed its dialog.
+pub(crate) fn portal_error(what: &str, e: ashpd::Error) -> String {
+    match e {
+        ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled) => PORTAL_CANCELLED.into(),
+        e => format!("{what}: {e}"),
+    }
+}
+
+/// The portal refused a kept restore token (from an older portal, or written by another one): it is forgotten and
+/// the person asked again.
+pub(crate) fn refused_restore_token(e: &ashpd::Error) -> bool {
+    matches!(e, ashpd::Error::Portal(ashpd::PortalError::InvalidArgument(m)) if m.contains("estore token"))
+}
+
+/// The cursor drawn into the picture where the portal can, else what it offers: a portal without the embedded
+/// cursor (wlroots' before 0.8, some X11 setups) refuses a request for it outright ("Unavailable cursor mode 2").
+/// None when it does not say: the request then names no mode.
+pub(crate) async fn cursor_mode(sc: &Screencast) -> Option<CursorMode> {
+    let offered = sc.available_cursor_modes().await.ok()?;
+    [
+        CursorMode::EMBEDDED,
+        CursorMode::METADATA,
+        CursorMode::HIDDEN,
+    ]
+    .into_iter()
+    .find(|m| offered.contains(*m))
+}
+
 /// Waits for a receiver's `ready` (or its refusal) after a start.
 async fn await_ready(events: &mut broadcast::Receiver<Value>) -> Result<Value, String> {
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -135,7 +185,7 @@ async fn await_ready(events: &mut broadcast::Receiver<Value>) -> Result<Value, S
             match events.recv().await {
                 Ok(v) if v["t"] == "ready" => return Ok(v),
                 Ok(v) if v["t"] == "error" || v["t"] == "stop" => {
-                    return Err(format!("receiver: {v}"))
+                    return Err(receiver_stop(&v).unwrap_or_else(|| format!("receiver: {v}")))
                 }
                 Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
                 Err(_) => return Err("control channel closed".to_string()),
@@ -1239,7 +1289,7 @@ async fn portal(
     ),
     String,
 > {
-    let e = |e: ashpd::Error| format!("portal: {e}");
+    let e = |e: ashpd::Error| portal_error("portal", e);
     let token_name = if source == SourceType::VIRTUAL {
         "restore-token-virtual"
     } else if source == SourceType::WINDOW {
@@ -1267,17 +1317,27 @@ async fn portal(
         PersistMode::ExplicitlyRevoked
     };
     let sc = Screencast::new().await.map_err(e)?;
+    let cursor = cursor_mode(&sc).await;
     // Old installations shared one token across source types. If it restores another type,
     // close it and ask for the requested source instead of streaming the wrong desktop.
     for restore in [token.as_deref().map(str::trim), None] {
         let session = sc.create_session(Default::default()).await.map_err(e)?;
         let opts = SelectSourcesOptions::default()
-            .set_cursor_mode(CursorMode::EMBEDDED)
+            .set_cursor_mode(cursor)
             .set_sources(source)
             .set_multiple(false)
             .set_persist_mode(persist)
             .set_restore_token(restore);
-        sc.select_sources(&session, opts).await.map_err(e)?;
+        match sc.select_sources(&session, opts).await {
+            Ok(_) => {}
+            Err(err) if restore.is_some() && refused_restore_token(&err) => {
+                eprintln!("[luchd] portal: {err}; asking again");
+                let _ = std::fs::remove_file(&token_path);
+                let _ = session.close().await;
+                continue;
+            }
+            Err(err) => return Err(e(err)),
+        }
         let streams = sc
             .start(&session, None, StartCastOptions::default())
             .await
@@ -1388,12 +1448,182 @@ fn portal_in_memory() -> bool {
     }
 }
 
+/// A distribution's family, for the names of its packages (install.sh's families).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Family {
+    Debian,
+    Fedora,
+    Arch,
+    Alt,
+    Suse,
+    Other,
+}
+
+fn family() -> Family {
+    let text = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
+    let field = |k: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(&format!("{k}=")))
+            .unwrap_or("")
+            .trim_matches('"')
+            .to_string()
+    };
+    let ids = format!("{} {}", field("ID"), field("ID_LIKE"));
+    let has = |w: &str| ids.split_whitespace().any(|i| i == w);
+    if has("altlinux") {
+        Family::Alt
+    } else if has("fedora") || has("rhel") {
+        Family::Fedora
+    } else if has("arch") {
+        Family::Arch
+    } else if has("debian") || has("ubuntu") {
+        Family::Debian
+    } else if has("suse") || has("opensuse") {
+        Family::Suse
+    } else {
+        Family::Other
+    }
+}
+
+/// The GPU's vendor (PCI id) behind the render node the encoder uses.
+fn gpu_vendor() -> Option<u16> {
+    let node = render_node();
+    let name = std::path::Path::new(&node)
+        .file_name()?
+        .to_str()?
+        .to_string();
+    let v = std::fs::read_to_string(format!("/sys/class/drm/{name}/device/vendor")).ok()?;
+    u16::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()
+}
+
+/// What a GStreamer element the capture needs is missing for, in words that say what to install.
+#[derive(Debug, PartialEq)]
+enum Missing {
+    /// An element whose plugin is not installed.
+    Plugin(&'static str),
+    /// The VA-API plugin is there, but finds no video processing on this GPU: no VA-API driver for it.
+    VaDriver,
+}
+
+fn missing_words(m: Missing, f: Family, vendor: Option<u16>, fast: bool) -> String {
+    let pkg = |debian: &str, fedora: &str, arch: &str, alt: &str, suse: &str| match f {
+        Family::Debian => debian.to_string(),
+        Family::Fedora => fedora.to_string(),
+        Family::Arch => arch.to_string(),
+        Family::Alt => alt.to_string(),
+        Family::Suse => suse.to_string(),
+        Family::Other => format!("{debian} (its name on Debian)"),
+    };
+    let plugin = |what: &str, p: String| {
+        let or_fast = if fast {
+            "; or show in the fast mode, which does not need it"
+        } else {
+            ""
+        };
+        format!("GStreamer's {what} is not installed: install {p}, then show again{or_fast}")
+    };
+    match m {
+        Missing::Plugin("vapostproc") => plugin(
+            "VA-API plugin (vapostproc)",
+            pkg(
+                "gstreamer1.0-plugins-bad",
+                "gstreamer1-plugins-bad-free",
+                "gst-plugin-va",
+                "gst-plugins-bad1.0",
+                "gstreamer-plugins-bad",
+            ),
+        ),
+        Missing::Plugin("pipewiresrc") => plugin(
+            "PipeWire plugin",
+            pkg(
+                "gstreamer1.0-pipewire",
+                "pipewire-gstreamer",
+                "gst-plugin-pipewire",
+                "pipewire",
+                "gstreamer-plugin-pipewire",
+            ),
+        ),
+        Missing::Plugin("pulsesrc") => plugin(
+            "PulseAudio plugin (this computer's sound)",
+            pkg(
+                "gstreamer1.0-pulseaudio",
+                "gstreamer1-plugins-good",
+                "gst-plugins-good",
+                "gst-plugins-good1.0",
+                "gstreamer-plugins-good",
+            ),
+        ),
+        Missing::Plugin(e) => plugin(
+            &format!("{e} element"),
+            pkg(
+                "gstreamer1.0-plugins-base",
+                "gstreamer1-plugins-base",
+                "gst-plugins-base",
+                "gst-plugins-base1.0",
+                "gstreamer-plugins-base",
+            ),
+        ),
+        Missing::VaDriver => match vendor {
+            Some(0x10de) => "this GPU (NVIDIA) has no VA-API video processing and encoding, which showing the                              screen needs: an Intel or AMD GPU does"
+                .into(),
+            Some(0x1002) => {
+                let driver = pkg(
+                    "mesa-va-drivers",
+                    "mesa-va-drivers-freeworld (RPM Fusion: Fedora's own mesa-va-drivers cannot encode H.264)",
+                    "libva-mesa-driver",
+                    "mesa-dri-drivers",
+                    "Mesa-dri",
+                );
+                format!("no VA-API driver for this GPU (AMD) answers: install {driver}, then show again")
+            }
+            Some(0x8086) => {
+                let driver = pkg(
+                    "intel-media-va-driver",
+                    "libva-intel-media-driver",
+                    "intel-media-driver",
+                    "libva-intel-media-driver",
+                    "intel-media-driver",
+                );
+                format!("no VA-API driver for this GPU (Intel) answers: install {driver}, then show again")
+            }
+            _ => "no VA-API driver answers for this computer's GPU: install its VA-API driver (`vainfo` tells                   whether one works), then show again"
+                .into(),
+        },
+    }
+}
+
+/// What the capture lacks on this computer, in words, before the person is asked to pick a screen: None when every
+/// element is there. `video`: the portal's (or niri's) picture goes through vapostproc; else only the sound.
+pub fn capture_missing(video: bool) -> Option<String> {
+    let have = |e: &str| gst::ElementFactory::find(e).is_some();
+    let needed: &[&'static str] = if video {
+        &[
+            "pipewiresrc",
+            "vapostproc",
+            "pulsesrc",
+            "opusenc",
+            "appsink",
+        ]
+    } else {
+        &["pulsesrc", "opusenc", "appsink"]
+    };
+    let m = needed.iter().find(|e| !have(e))?;
+    let m = if *m == "vapostproc" && gst::Registry::get().find_plugin("va").is_some() {
+        Missing::VaDriver
+    } else {
+        Missing::Plugin(m)
+    };
+    let fast = available_sources().contains(&"fast");
+    Some(missing_words(m, family(), gpu_vendor(), fast))
+}
+
 /// Video from the portal (`Some((fd, node))`) plus audio, or audio only when luch-kms does video.
 fn pipeline(
     portal: Option<(Option<i32>, u32)>,
     size: Size,
     virtual_source: bool,
     group: bool,
+    in_memory: bool,
 ) -> Result<gst::Pipeline, String> {
     let keepalive = 2000 / FPS; // resend the last frame at fps/2 when the screen is static
 
@@ -1414,14 +1644,7 @@ fn pipeline(
     let drm = std::env::var("LUCH_DRM_FORMAT")
         .map(|d| format!("\"{d}\""))
         .unwrap_or_else(|_| {
-            let offered = gst::ElementFactory::find("vapostproc")
-                .and_then(|f| {
-                    f.static_pad_templates()
-                        .into_iter()
-                        .find(|t| t.name_template() == "src")
-                })
-                .map(|t| nv12_drm_formats(&t.caps()))
-                .unwrap_or_default();
+            let offered = vapostproc_nv12_formats();
             drm_caps_list(if offered.is_empty() {
                 FALLBACK_DRM_FORMATS.iter().map(|s| s.to_string()).collect()
             } else {
@@ -1438,7 +1661,7 @@ fn pipeline(
     } else {
         String::new()
     };
-    let (capture_caps, fit) = if portal_in_memory() {
+    let (capture_caps, fit) = if in_memory {
         let scaler = if gst::ElementFactory::find("videoconvertscale").is_some() {
             "videoconvertscale n-threads=4"
         } else {
@@ -1516,6 +1739,133 @@ fn nv12_drm_formats(caps: &gst::Caps) -> Vec<String> {
         }
     }
     v
+}
+
+/// The NV12 drm-formats vapostproc puts out on this GPU, as its driver says once opened: the registry's template can
+/// be from another driver or GPU than the one here now, and a modifier from it that the driver cannot produce fails
+/// the link ("could not link vapostproc1 to v", LUCH-16). The template when the element does not open.
+fn vapostproc_nv12_formats() -> Vec<String> {
+    let template = || {
+        gst::ElementFactory::find("vapostproc")
+            .and_then(|f| {
+                f.static_pad_templates()
+                    .into_iter()
+                    .find(|t| t.name_template() == "src")
+            })
+            .map(|t| nv12_drm_formats(&t.caps()))
+            .unwrap_or_default()
+    };
+    let Ok(e) = gst::ElementFactory::make("vapostproc").build() else {
+        return template();
+    };
+    let opened = e.set_state(gst::State::Ready).is_ok();
+    let live = e
+        .static_pad("src")
+        .filter(|_| opened)
+        .map(|p| nv12_drm_formats(&p.query_caps(None)))
+        .unwrap_or_default();
+    let _ = e.set_state(gst::State::Null);
+    if live.is_empty() {
+        template()
+    } else {
+        live
+    }
+}
+
+/// Whether a capture that failed may work with the portal's frames in memory: the compositor's DMA-BUF and
+/// pipewiresrc agreed on no format ("unhandled format": a modifier one side does not know, LUCH-15), or caps did
+/// not negotiate. Not a missing element or a stream that went away.
+fn memory_may_help(e: &str) -> bool {
+    [
+        "unhandled format",
+        "not-negotiated",
+        "not negotiated",
+        "could not link",
+    ]
+    .iter()
+    .any(|k| e.contains(k))
+}
+
+/// Builds the capture, `prepare`s it and plays it until its first picture: zero copy first (unless
+/// `portal_in_memory`), then, when the DMA-BUF path cannot agree on a format, with the frames in memory. A pipeline
+/// without the portal's video (the fast mode's sound) is only played.
+fn play_capture<R>(
+    portal: Option<(Option<i32>, u32)>,
+    size: Size,
+    virtual_source: bool,
+    group: bool,
+    prepare: impl Fn(&gst::Pipeline) -> R,
+) -> Result<(gst::Pipeline, R), String> {
+    let first = portal_in_memory();
+    let ways: &[bool] = match (portal.is_some(), first) {
+        (true, false) => &[false, true],
+        _ => &[first],
+    };
+    let mut last = String::new();
+    for &in_memory in ways {
+        let tried = pipeline(portal, size, virtual_source, group, in_memory).and_then(|p| {
+            // Its sinks connected before it plays: nothing queues up ahead of the receivers.
+            let r = prepare(&p);
+            first_picture(&p, portal.is_some()).map(|_| (p, r))
+        });
+        match tried {
+            Ok(p) => {
+                if in_memory && !first {
+                    eprintln!("[luchd] capture: the DMA-BUF path failed ({last}); the frames come in memory");
+                }
+                return Ok(p);
+            }
+            Err(e) if memory_may_help(&e) => last = e,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last)
+}
+
+/// Plays `p` and, with video, waits up to 3 s for its first picture or its first error. Nothing in 3 s is no error:
+/// a compositor may send nothing until the screen changes.
+fn first_picture(p: &gst::Pipeline, video: bool) -> Result<(), String> {
+    let error = |m: &gst::Message| match m.view() {
+        gst::MessageView::Error(err) => {
+            Some(format!("pipeline: {} ({:?})", err.error(), err.debug()))
+        }
+        _ => None,
+    };
+    let seen = Arc::new(AtomicBool::new(false));
+    if video {
+        if let Some(pad) = p.by_name("v").and_then(|v| v.static_pad("sink")) {
+            let seen = seen.clone();
+            pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                seen.store(true, Ordering::Relaxed);
+                gst::PadProbeReturn::Remove
+            });
+        }
+    }
+    let bus = p.bus().ok_or("pipeline: no bus")?;
+    if let Err(e) = p.set_state(gst::State::Playing) {
+        let detail = bus
+            .timed_pop_filtered(
+                gst::ClockTime::from_mseconds(500),
+                &[gst::MessageType::Error],
+            )
+            .and_then(|m| error(&m));
+        let _ = p.set_state(gst::State::Null);
+        return Err(detail.unwrap_or_else(|| format!("pipeline: {e}")));
+    }
+    if !video {
+        return Ok(());
+    }
+    let until = std::time::Instant::now() + Duration::from_secs(3);
+    while !seen.load(Ordering::Relaxed) && std::time::Instant::now() < until {
+        if let Some(m) = bus.timed_pop_filtered(
+            gst::ClockTime::from_mseconds(50),
+            &[gst::MessageType::Error],
+        ) {
+            let _ = p.set_state(gst::State::Null);
+            return Err(error(&m).unwrap_or_else(|| "pipeline: error".into()));
+        }
+    }
+    Ok(())
 }
 
 /// `{"A","B"}`: a caps list of drm-formats for the pipeline's description.
@@ -2247,6 +2597,10 @@ pub async fn run(
     } else {
         None
     };
+    // Before the person is asked to pick a screen: what this computer lacks for the capture, and what to install.
+    if let Some(m) = capture_missing(!t.kms && !t.audio_only) {
+        return Err(m);
+    }
     let wants_input = t.input.as_ref().is_some_and(|i| i.receiver_can) && t.ws.is_none();
     let mut portal = ClosePortal(if t.kms || t.niri_virtual || t.audio_only {
         None
@@ -2409,19 +2763,36 @@ pub async fn run(
         }
     }
 
-    let p = pipeline(
-        portal
-            .0
-            .as_ref()
-            .map(|c| {
-                let (fd, node) = c.pipewire();
-                (Some(fd), node)
+    let source = portal
+        .0
+        .as_ref()
+        .map(|c| {
+            let (fd, node) = c.pipewire();
+            (Some(fd), node)
+        })
+        .or(nv.as_ref().map(|n| (None, n.node)));
+    let grouped = group.is_some();
+    let started = {
+        let (video, audio, idr) = (video.clone(), audio.clone(), idr.clone());
+        tokio::task::spawn_blocking(move || {
+            play_capture(source, size, virtual_source, grouped, |p| {
+                if std::env::var_os("LUCH_PROBE").is_some() {
+                    probe_stages(p);
+                }
+                wire(p, video.clone(), audio.clone(), idr.clone(), size, codec)
             })
-            .or(nv.as_ref().map(|n| (None, n.node))),
-        size,
-        virtual_source,
-        group.is_some(),
-    )?;
+        })
+        .await
+        .map_err(|e| format!("pipeline: {e}"))
+        .and_then(|r| r)
+    };
+    let (p, need_head) = match started {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = cmd.send(Cmd::Send(json!({"t": "stop"}))).await;
+            return Err(e);
+        }
+    };
     if group.is_some() {
         // The pts clock is the pipeline's running time, the clock every pts here is on.
         let pc = p.clone();
@@ -2433,7 +2804,6 @@ pub async fn run(
         video.start_timeline();
         audio.start_timeline();
     }
-    let need_head = wire(&p, video.clone(), audio.clone(), idr.clone(), size, codec);
     let (kms_dead, mut kms_died) = mpsc::unbounded_channel::<String>();
     let kms = if t.kms {
         Some(spawn_kms(
@@ -2456,25 +2826,6 @@ pub async fn run(
     let video_block = start["video"].clone();
     // The target is in the session until it leaves a group that plays on without it.
     let mut primary_in = true;
-    if std::env::var_os("LUCH_PROBE").is_some() {
-        probe_stages(&p);
-    }
-    if let Err(e) = p.set_state(gst::State::Playing) {
-        let detail = p.bus().and_then(|b| {
-            b.timed_pop_filtered(
-                gst::ClockTime::from_mseconds(500),
-                &[gst::MessageType::Error],
-            )
-        });
-        let _ = p.set_state(gst::State::Null);
-        let _ = cmd.send(Cmd::Send(json!({"t": "stop"}))).await;
-        return Err(match detail.as_ref().map(|m| m.view()) {
-            Some(gst::MessageView::Error(err)) => {
-                format!("pipeline: {} ({:?})", err.error(), err.debug())
-            }
-            _ => format!("pipeline: {e}"),
-        });
-    }
     let virtual_monitor = if let Some(layout) = &layout {
         match layout.place_new_right(size).await {
             Ok(connector) => Some(connector),
@@ -2788,6 +3139,87 @@ pub async fn run(
 mod tests {
     use super::*;
     use luch_proto::wire::{F_PARITY, SHARD};
+
+    #[test]
+    fn vapostproc_says_which_nv12_dma_bufs_it_puts_out() {
+        gst::init().unwrap();
+        if gst::ElementFactory::find("vapostproc").is_none() {
+            return eprintln!("no vapostproc here: skipped");
+        }
+        let f = vapostproc_nv12_formats();
+        eprintln!("vapostproc NV12 out: {f:?}");
+        assert!(
+            !f.is_empty() && f.iter().all(|x| x.starts_with("NV12:")),
+            "{f:?}"
+        );
+    }
+
+    #[test]
+    fn only_a_format_that_did_not_agree_is_tried_in_memory() {
+        assert!(memory_may_help(
+            "pipeline: stream error: unhandled format (Some(\"../src/gst/gstpipewiresrc.c(748)\"))"
+        ));
+        assert!(memory_may_help(
+            "pipeline: could not link vapostproc1 to v, vapostproc1 can't handle caps"
+        ));
+        assert!(!memory_may_help("pipeline: stream error: target not found"));
+        assert!(!memory_may_help("pipeline: no element \"vapostproc\""));
+    }
+
+    #[test]
+    fn a_missing_element_is_told_with_the_package_to_install() {
+        let fedora_intel = missing_words(Missing::VaDriver, Family::Fedora, Some(0x8086), true);
+        assert!(
+            fedora_intel.contains("libva-intel-media-driver"),
+            "{fedora_intel}"
+        );
+        let amd = missing_words(Missing::VaDriver, Family::Fedora, Some(0x1002), false);
+        assert!(amd.contains("mesa-va-drivers-freeworld"), "{amd}");
+        assert!(
+            missing_words(Missing::VaDriver, Family::Arch, Some(0x10de), false).contains("NVIDIA")
+        );
+        let plugin = missing_words(Missing::Plugin("vapostproc"), Family::Arch, None, true);
+        assert!(
+            plugin.contains("gst-plugin-va") && plugin.contains("fast mode"),
+            "{plugin}"
+        );
+        let alt = missing_words(Missing::Plugin("pipewiresrc"), Family::Alt, None, false);
+        assert!(
+            alt.contains("install pipewire") && !alt.contains("fast"),
+            "{alt}"
+        );
+        let other = missing_words(Missing::Plugin("pulsesrc"), Family::Other, None, false);
+        assert!(
+            other.contains("gstreamer1.0-pulseaudio (its name on Debian)"),
+            "{other}"
+        );
+    }
+
+    #[test]
+    fn a_cancelled_dialog_or_a_receiver_that_ended_it_is_no_failure() {
+        let cancelled = portal_error(
+            "portal",
+            ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled),
+        );
+        assert!(expected_end(&cancelled));
+        for reason in ["screen_closed", "replaced", "back"] {
+            let v = json!({"t": "stop", "by": "receiver", "reason": reason});
+            assert!(expected_end(&receiver_stop(&v).unwrap()), "{reason}");
+        }
+        let not_shown = json!({"t": "stop", "by": "receiver", "reason": "screen_not_shown"});
+        assert_eq!(receiver_stop(&not_shown), None);
+        let failed = portal_error(
+            "portal",
+            ashpd::Error::Portal(ashpd::PortalError::InvalidArgument(
+                "Restore token is not valid".into(),
+            )),
+        );
+        assert!(!expected_end(&failed));
+        assert!(!expected_end("pipeline: no element \"vapostproc\""));
+        assert!(refused_restore_token(&ashpd::Error::Portal(
+            ashpd::PortalError::InvalidArgument("Restore token is not valid".into())
+        )));
+    }
 
     #[test]
     fn luchds_own_stream_is_never_moved_to_the_null_sink() {
