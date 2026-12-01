@@ -438,7 +438,7 @@ impl LocalMute {
             prev: prev.clone(),
             module: module.clone(),
         };
-        if let Some(d) = crate::config_dir().ok() {
+        if let Ok(d) = crate::config_dir() {
             let _ = std::fs::write(d.join("restore-audio"), format!("{prev} {module}"));
         }
         let (Some(old), Some(_)) = (sink_index(&prev), sink_index(CAST_SINK)) else {

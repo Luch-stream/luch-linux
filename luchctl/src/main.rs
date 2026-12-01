@@ -304,8 +304,11 @@ fn need_one(
     })
 }
 
+/// A group's receiver as named on the command line, with its role if one was given.
+type Member<'a> = (&'a str, Option<&'a str>);
+
 /// `group`'s receivers (`name` or `name=role`) and its `--source` (default fast).
-fn group_args<'a>(args: &[&'a str]) -> Result<(Vec<(&'a str, Option<&'a str>)>, &'a str), String> {
+fn group_args<'a>(args: &[&'a str]) -> Result<(Vec<Member<'a>>, &'a str), String> {
     let (mut members, mut source) = (Vec::new(), "fast");
     let mut it = args.iter();
     while let Some(a) = it.next() {

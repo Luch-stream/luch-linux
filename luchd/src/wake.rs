@@ -566,7 +566,7 @@ mod tests {
             "192.168.1.20",
             None,
         );
-        assert_eq!(hint(&all[id]).is_some(), true);
+        assert!(hint(&all[id]).is_some());
         assert!(methods(&all[id]).is_empty());
         assert!(set_in(&mut all, id, "ble", "zz").is_err());
         assert!(set_in(&mut all, id, "ble", "e71").is_err(), "odd hex");

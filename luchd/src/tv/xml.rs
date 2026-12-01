@@ -29,7 +29,8 @@ pub fn text(xml: &str, name: &str) -> Option<String> {
     all(xml, name).first().map(|s| unescape(s.trim()))
 }
 
-/// The value of attribute `attr` on the first `<name ...>` tag.
+/// The value of attribute `attr` on the first `<name ...>` tag. Only the fake renderer of the tests reads one.
+#[cfg(test)]
 pub fn attr(xml: &str, name: &str, attr: &str) -> Option<String> {
     let (end, _, _) = find_open(xml, name, 0)?;
     let tag = &xml[..end];

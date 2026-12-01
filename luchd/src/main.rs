@@ -641,8 +641,8 @@ impl Luch {
         if (width, height) != (0, 0)
             && (!(320..=7680).contains(&width)
                 || !(240..=4320).contains(&height)
-                || width % 2 != 0
-                || height % 2 != 0)
+                || !width.is_multiple_of(2)
+                || !height.is_multiple_of(2))
         {
             return Err(fdo::Error::InvalidArgs(format!(
                 "bad size {width}x{height}"
@@ -3764,6 +3764,22 @@ async fn publish(sys: &Connection, id: &str, host: &str) -> zbus::Result<OwnedOb
     Ok(group)
 }
 
+/// Avahi's ResolveService reply: interface, protocol, name, type, domain, host, address protocol, address, port,
+/// TXT records, flags.
+type Resolved = (
+    i32,
+    i32,
+    String,
+    String,
+    String,
+    String,
+    i32,
+    String,
+    u16,
+    Vec<Vec<u8>>,
+    u32,
+);
+
 async fn resolve(
     sys: &Connection,
     iface: i32,
@@ -3782,19 +3798,8 @@ async fn resolve(
             &args,
         )
         .await?;
-    let (ifindex, _, service, _, _, _host, _, address, port, txt, _): (
-        i32,
-        i32,
-        String,
-        String,
-        String,
-        String,
-        i32,
-        String,
-        u16,
-        Vec<Vec<u8>>,
-        u32,
-    ) = reply.body().deserialize()?;
+    let (ifindex, _, service, _, _, _host, _, address, port, txt, _): Resolved =
+        reply.body().deserialize()?;
     let t = txt_map(&txt);
     if t.get("v").is_some_and(|v| v != "0") {
         return Ok(None);

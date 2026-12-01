@@ -131,17 +131,14 @@ pub async fn follow(mut tell: impl FnMut(Value) + Send) {
             .await
             .ok()
             .flatten();
-        match (last, now) {
-            (Some(before), Some(now)) => {
-                if let Some(m) = change(before, now) {
-                    tell(m);
-                    if let Some(own) = crate::mirror::in_step_volume_target() {
-                        // This computer plays in step: its own output moves as the keys moved the null sink.
-                        tokio::task::spawn_blocking(move || follow_here(&own, before, now));
-                    }
+        if let (Some(before), Some(now)) = (last, now) {
+            if let Some(m) = change(before, now) {
+                tell(m);
+                if let Some(own) = crate::mirror::in_step_volume_target() {
+                    // This computer plays in step: its own output moves as the keys moved the null sink.
+                    tokio::task::spawn_blocking(move || follow_here(&own, before, now));
                 }
             }
-            _ => {}
         }
         last = now;
     }
