@@ -56,7 +56,10 @@ async fn portal_session_permission_and_injection() {
         eprintln!("no session bus: skipped");
         return;
     }
-    let (_portal, log) = fake_portal::serve(7).await;
+    let Some((_portal, log)) = fake_portal::serve(7).await else {
+        eprintln!("a real portal owns the name (a desktop's session bus): skipped");
+        return;
+    };
     let dir = std::env::temp_dir().join(format!("luch-input-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
 

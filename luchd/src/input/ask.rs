@@ -217,6 +217,9 @@ mod tests {
             .unwrap()
             .name("org.freedesktop.Notifications")
             .unwrap()
+            // Never the desktop's own server's place, even one that allows it (zbus asks for it by default).
+            .allow_name_replacements(false)
+            .replace_existing_names(false)
             .serve_at("/org/freedesktop/Notifications", fake)
             .unwrap()
             .build()

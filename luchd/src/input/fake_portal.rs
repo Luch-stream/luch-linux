@@ -320,8 +320,9 @@ impl FakeSession {
 }
 
 /// Starts the fake on the session bus with the portal's well-known name. `devices` is what it grants (1 keyboard,
-/// 2 pointer, 4 touch screen).
-pub async fn serve(devices: u32) -> (Connection, Log) {
+/// 2 pointer, 4 touch screen). None when a real portal already owns the name, as on a desktop's own session bus:
+/// it is never taken from it.
+pub async fn serve(devices: u32) -> Option<(Connection, Log)> {
     let log: Log = Arc::default();
     let shared = Shared {
         log: log.clone(),
@@ -339,9 +340,16 @@ pub async fn serve(devices: u32) -> (Connection, Log) {
         .unwrap()
         .name("org.freedesktop.portal.Desktop")
         .unwrap()
+        // zbus would by default take the name from a portal that allows it: the desktop's own, mid-session.
+        .allow_name_replacements(false)
+        .replace_existing_names(false)
         .build()
-        .await
-        .unwrap();
+        .await;
+    let conn = match conn {
+        Ok(conn) => conn,
+        Err(zbus::Error::NameTaken) => return None,
+        Err(e) => panic!("the fake portal did not start: {e}"),
+    };
     *shared.conn.lock().unwrap() = Some(conn.clone());
-    (conn, log)
+    Some((conn, log))
 }
