@@ -3896,13 +3896,66 @@ fn short_host() -> String {
         .to_string()
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn Error>> {
+const USAGE: &str = "\
+luchd: shows this computer's screen and plays its sound on Luch receivers and other TVs
+
+usage: luchd              run the daemon (the luchd user service does; luchctl and the GNOME extension drive it)
+       luchd --version    the version
+       luchd --help       this";
+
+/// What luchd's command line asks for.
+#[derive(Debug, PartialEq)]
+enum Run {
+    Serve,
+    /// Printed, and nothing else done.
+    Print(String),
+    /// A mistake: printed to stderr, and luchd exits with 2.
+    Wrong(String),
+}
+
+fn command(args: &[String]) -> Run {
+    match args {
+        [] => Run::Serve,
+        [a] if a == "--version" || a == "-V" => {
+            Run::Print(format!("luchd {}", env!("CARGO_PKG_VERSION")))
+        }
+        [a] if a == "--help" || a == "-h" || a == "help" => Run::Print(USAGE.into()),
+        [a, ..] => Run::Wrong(format!("luchd takes no {a}\n\n{USAGE}")),
+    }
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    // The command line first: `luchd --version` next to a running luchd must not touch the session it serves.
+    match command(&std::env::args().skip(1).collect::<Vec<_>>()) {
+        Run::Serve => {}
+        Run::Print(s) => {
+            println!("{s}");
+            return Ok(());
+        }
+        Run::Wrong(s) => {
+            eprintln!("{s}");
+            std::process::exit(2);
+        }
+    }
     // A panic on any thread, and the failures below, reach the developers by themselves (luch_proto::crash).
     luch_proto::crash::install("luchd", env!("CARGO_PKG_VERSION"));
-    let r = serve().await;
-    if let Err(e) = &r {
-        luch_proto::crash::error("startup", &e.to_string());
+    let r = tokio::runtime::Runtime::new()?.block_on(serve());
+    match &r {
+        Err(e)
+            if matches!(
+                e.downcast_ref::<zbus::Error>(),
+                Some(zbus::Error::NameTaken)
+            ) =>
+        {
+            // Nothing to report: another luchd serves this session, and it was left alone.
+            eprintln!(
+                "[luchd] already running in this session ({} is taken)",
+                p::DBUS_NAME
+            );
+            std::process::exit(1);
+        }
+        Err(e) => luch_proto::crash::error("startup", &e.to_string()),
+        Ok(()) => {}
     }
     r
 }
@@ -3933,26 +3986,9 @@ fn register_browser_host() {
 
 async fn serve() -> Result<(), Box<dyn Error>> {
     gstreamer::init()?;
-    mirror::restore_leftovers();
-    mirror::restore_audio();
-    in_step::load();
-    // Back to this computer's own Wi-Fi if luchd stopped while on a TV's network.
-    tokio::spawn(direct::go_back_after_restart());
-    // Notification banners back on if a crash left them off (quiet.rs).
-    quiet::with(|_| ());
-    register_browser_host();
     let id = sender_id()?;
     let host = short_host();
     let st = Shared::default();
-    let sys = Connection::system().await?;
-    // ponytail: name collisions on the LAN are not handled (EntryGroup Collision state).
-    let _group = match publish(&sys, &id, &host).await {
-        Ok(g) => Some(g),
-        Err(e) => {
-            eprintln!("[luchd] cannot publish {}: {e}", p::SENDER_TYPE);
-            None
-        }
-    };
     let ident = match config_dir()
         .map_err(Box::<dyn Error>::from)
         .and_then(|d| pair::Identity::load(&d))
@@ -3975,8 +4011,12 @@ async fn serve() -> Result<(), Box<dyn Error>> {
         latest: update::remembered(),
         ..Default::default()
     }));
+    // The name is never handed over (zbus would by default, both ways): a second luchd, even a `luchd --version`
+    // of an older build, would take it from the running one, and systemd stops a Type=dbus service that loses it.
     let conn = zbus::connection::Builder::session()?
         .name(p::DBUS_NAME)?
+        .allow_name_replacements(false)
+        .replace_existing_names(false)
         .serve_at(
             p::DBUS_PATH,
             Luch {
@@ -3993,6 +4033,29 @@ async fn serve() -> Result<(), Box<dyn Error>> {
         )?
         .build()
         .await?;
+    // What a luchd before this one left behind is undone only once the name is ours: a second luchd (started by
+    // hand next to the service) stops at the name above, and must not take the running one's virtual screen, null
+    // sink, Wi-Fi or quiet banners away. Calls that came in meanwhile wait for this on the state's lock.
+    {
+        let _calls_wait = st.lock().await;
+        mirror::restore_leftovers();
+        mirror::restore_audio();
+        in_step::load();
+        // Notification banners back on if a crash left them off (quiet.rs).
+        quiet::with(|_| ());
+    }
+    // Back to this computer's own Wi-Fi if luchd stopped while on a TV's network.
+    tokio::spawn(direct::go_back_after_restart());
+    register_browser_host();
+    let sys = Connection::system().await?;
+    // ponytail: name collisions on the LAN are not handled (EntryGroup Collision state).
+    let _group = match publish(&sys, &id, &host).await {
+        Ok(g) => Some(g),
+        Err(e) => {
+            eprintln!("[luchd] cannot publish {}: {e}", p::SENDER_TYPE);
+            None
+        }
+    };
     {
         // The first climb right away: a network without mDNS shows its receivers without anyone asking.
         let conn = conn.clone();
@@ -4074,6 +4137,21 @@ mod tests {
 
     /// Tests that point XDG_CONFIG_HOME somewhere of their own hold this: the variable is one for the process.
     pub(crate) static CONFIG_HOME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn only_no_arguments_start_the_daemon() {
+        let run = |a: &[&str]| command(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(run(&[]), Run::Serve);
+        let version = Run::Print(format!("luchd {}", env!("CARGO_PKG_VERSION")));
+        assert_eq!(run(&["--version"]), version);
+        assert_eq!(run(&["-V"]), version);
+        for help in ["--help", "-h", "help"] {
+            assert_eq!(run(&[help]), Run::Print(USAGE.into()));
+        }
+        for wrong in [&["--verbose"][..], &["--version", "x"], &["serve"]] {
+            assert!(matches!(run(wrong), Run::Wrong(_)), "{wrong:?}");
+        }
+    }
 
     /// A show that fails after `Mirror` has returned is announced with its reason. Needs a session bus (the signal
     /// goes over it); skipped without one.
