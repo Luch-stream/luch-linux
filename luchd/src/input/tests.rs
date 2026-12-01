@@ -56,7 +56,7 @@ async fn portal_session_permission_and_injection() {
         eprintln!("no session bus: skipped");
         return;
     }
-    let Some((_portal, log)) = fake_portal::serve(7).await else {
+    let Some((portal, log)) = fake_portal::serve(7).await else {
         eprintln!("a real portal owns the name (a desktop's session bus): skipped");
         return;
     };
@@ -276,6 +276,20 @@ async fn portal_session_permission_and_injection() {
     remote.session.close().await.unwrap();
     assert!(log.lock().unwrap().iter().any(|c| c == "Session.Close"));
     let _ = std::fs::remove_dir_all(dir);
+
+    // Gone with its connection: the name is not held for the rest of the tests by a fake nobody answers in.
+    drop((remote, portal));
+    let bus = zbus::fdo::DBusProxy::new(&zbus::Connection::session().await.unwrap())
+        .await
+        .unwrap();
+    let name = zbus::names::BusName::try_from("org.freedesktop.portal.Desktop").unwrap();
+    let released = tokio::time::timeout(Duration::from_secs(5), async {
+        while bus.name_has_owner(name.clone()).await.unwrap() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(released.is_ok(), "the fake portal still owns its name");
 }
 
 #[tokio::test]

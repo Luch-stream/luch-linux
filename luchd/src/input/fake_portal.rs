@@ -20,7 +20,6 @@ pub const NODE: u32 = 42;
 #[derive(Clone)]
 struct Shared {
     log: Log,
-    conn: Arc<Mutex<Option<Connection>>>,
     devices: u32,
 }
 
@@ -32,12 +31,13 @@ impl Shared {
     /// Answers a request the way the portal does: a Response signal on the request's own path.
     fn respond(
         &self,
+        conn: &Connection,
         hdr: &Header<'_>,
         options: &HashMap<String, OwnedValue>,
         results: HashMap<String, OwnedValue>,
     ) {
         let path = request_path(hdr, options);
-        let conn = self.conn.lock().unwrap().clone().unwrap();
+        let conn = conn.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(10)).await;
             let _ = conn
@@ -100,6 +100,7 @@ impl FakeRemote {
         &self,
         options: HashMap<String, OwnedValue>,
         #[zbus(header)] hdr: Header<'_>,
+        #[zbus(connection)] conn: &Connection,
         #[zbus(object_server)] server: &zbus::ObjectServer,
     ) -> zbus::zvariant::OwnedObjectPath {
         let session = session_path(&hdr, &options);
@@ -110,7 +111,7 @@ impl FakeRemote {
         self.0.note("CreateSession".into());
         let mut r = HashMap::new();
         r.insert("session_handle".to_string(), ov(session.as_str()));
-        self.0.respond(&hdr, &options, r);
+        self.0.respond(conn, &hdr, &options, r);
         request_path(&hdr, &options)
     }
 
@@ -119,6 +120,7 @@ impl FakeRemote {
         _session: ObjectPath<'_>,
         options: HashMap<String, OwnedValue>,
         #[zbus(header)] hdr: Header<'_>,
+        #[zbus(connection)] conn: &Connection,
     ) -> zbus::zvariant::OwnedObjectPath {
         let types = options
             .get("types")
@@ -132,7 +134,7 @@ impl FakeRemote {
         self.0.note(format!(
             "SelectDevices types={types} persist={persist} restore={restore:?}"
         ));
-        self.0.respond(&hdr, &options, HashMap::new());
+        self.0.respond(conn, &hdr, &options, HashMap::new());
         request_path(&hdr, &options)
     }
 
@@ -142,6 +144,7 @@ impl FakeRemote {
         _parent: String,
         options: HashMap<String, OwnedValue>,
         #[zbus(header)] hdr: Header<'_>,
+        #[zbus(connection)] conn: &Connection,
     ) -> zbus::zvariant::OwnedObjectPath {
         self.0.note("Start".into());
         let mut props: HashMap<String, Value> = HashMap::new();
@@ -153,7 +156,7 @@ impl FakeRemote {
         r.insert("devices".to_string(), ov(self.0.devices));
         r.insert("streams".to_string(), ov(Value::from(streams)));
         r.insert("restore_token".to_string(), ov("token-from-the-fake"));
-        self.0.respond(&hdr, &options, r);
+        self.0.respond(conn, &hdr, &options, r);
         request_path(&hdr, &options)
     }
 
@@ -289,13 +292,14 @@ impl FakeCast {
         _session: ObjectPath<'_>,
         options: HashMap<String, OwnedValue>,
         #[zbus(header)] hdr: Header<'_>,
+        #[zbus(connection)] conn: &Connection,
     ) -> zbus::zvariant::OwnedObjectPath {
         let types = options
             .get("types")
             .and_then(|v| u32::try_from(v).ok())
             .unwrap_or(0);
         self.0.note(format!("SelectSources types={types}"));
-        self.0.respond(&hdr, &options, HashMap::new());
+        self.0.respond(conn, &hdr, &options, HashMap::new());
         request_path(&hdr, &options)
     }
 
@@ -326,7 +330,6 @@ pub async fn serve(devices: u32) -> Option<(Connection, Log)> {
     let log: Log = Arc::default();
     let shared = Shared {
         log: log.clone(),
-        conn: Arc::default(),
         devices,
     };
     let conn = zbus::connection::Builder::session()
@@ -350,6 +353,5 @@ pub async fn serve(devices: u32) -> Option<(Connection, Log)> {
         Err(zbus::Error::NameTaken) => return None,
         Err(e) => panic!("the fake portal did not start: {e}"),
     };
-    *shared.conn.lock().unwrap() = Some(conn.clone());
     Some((conn, log))
 }
