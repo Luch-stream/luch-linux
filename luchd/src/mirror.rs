@@ -181,6 +181,38 @@ pub(crate) async fn cursor_mode(sc: &Screencast) -> Option<CursorMode> {
     .find(|m| offered.contains(*m))
 }
 
+/// Whether this desktop's portal can capture `source` at all: a virtual screen is GNOME's and KDE's, not wlroots'
+/// or Hyprland's (LUCH-14 asked for one on such a desktop). Said in words before the person sees any dialog.
+pub(crate) async fn offers(sc: &Screencast, source: SourceType) -> Result<(), String> {
+    let Ok(offered) = sc.available_source_types().await else {
+        return Ok(());
+    };
+    if offered.contains(source) {
+        return Ok(());
+    }
+    let what = if source == SourceType::VIRTUAL {
+        "a second (virtual) screen"
+    } else if source == SourceType::WINDOW {
+        "one window"
+    } else {
+        "the whole screen"
+    };
+    let mut can = Vec::new();
+    if offered.contains(SourceType::MONITOR) {
+        can.push("the whole screen");
+    }
+    if offered.contains(SourceType::WINDOW) {
+        can.push("one window");
+    }
+    if offered.contains(SourceType::VIRTUAL) {
+        can.push("a second screen");
+    }
+    Err(format!(
+        "this desktop's screen sharing (its xdg-desktop-portal) cannot show {what}; it can show: {}",
+        if can.is_empty() { "nothing".to_string() } else { can.join(", ") }
+    ))
+}
+
 /// Waits for a receiver's `ready` (or its refusal) after a start.
 async fn await_ready(events: &mut broadcast::Receiver<Value>) -> Result<Value, String> {
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -1320,6 +1352,7 @@ async fn portal(
         PersistMode::ExplicitlyRevoked
     };
     let sc = Screencast::new().await.map_err(e)?;
+    offers(&sc, source).await?;
     let cursor = cursor_mode(&sc).await;
     // Old installations shared one token across source types. If it restores another type,
     // close it and ask for the requested source instead of streaming the wrong desktop.
@@ -1825,13 +1858,21 @@ fn play_capture<R>(
     Err(last)
 }
 
+/// A capture pipeline's error in words: pipewiresrc's "target not found" is the portal's stream gone (LUCH-19).
+fn pipeline_error(err: &gst::message::Error) -> String {
+    if err.error().to_string().contains("target not found") {
+        "the shared screen went away (sharing stopped from the desktop, or the screen was unplugged): show again"
+            .into()
+    } else {
+        format!("pipeline: {} ({:?})", err.error(), err.debug())
+    }
+}
+
 /// Plays `p` and, with video, waits up to 3 s for its first picture or its first error. Nothing in 3 s is no error:
 /// a compositor may send nothing until the screen changes.
 fn first_picture(p: &gst::Pipeline, video: bool) -> Result<(), String> {
     let error = |m: &gst::Message| match m.view() {
-        gst::MessageView::Error(err) => {
-            Some(format!("pipeline: {} ({:?})", err.error(), err.debug()))
-        }
+        gst::MessageView::Error(err) => Some(pipeline_error(err)),
         _ => None,
     };
     let seen = Arc::new(AtomicBool::new(false));
@@ -3112,7 +3153,7 @@ pub async fn run(
                     if primary_in {
                         let _ = cmd.send(Cmd::Send(json!({"t": "stop"}))).await;
                     }
-                    break Err(format!("pipeline: {} ({:?})", err.error(), err.debug()));
+                    break Err(pipeline_error(err));
                 }
                 Some(gst::MessageView::Eos(_)) | None => break Ok("capture ended"),
                 _ => {}

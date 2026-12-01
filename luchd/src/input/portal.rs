@@ -48,6 +48,7 @@ pub async fn open(source: SourceType, dir: &std::path::Path) -> Result<(Remote, 
     };
     let rd = RemoteDesktop::new().await.map_err(e)?;
     let sc = Screencast::new().await.map_err(e)?;
+    crate::mirror::offers(&sc, source).await?;
     let cursor = crate::mirror::cursor_mode(&sc).await;
     let offered = rd
         .available_device_types()
