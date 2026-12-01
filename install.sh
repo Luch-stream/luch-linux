@@ -499,6 +499,11 @@ t "Luch $version is installed." "Луч $version установлен."
     "Его служба здесь не запустилась: выйдите из сеанса и войдите снова, или запустите: $BIN/luchd"
 [ "$GPU" = nvidia ] && t "Note: NVIDIA graphics cannot send the picture yet (no VA-API encoder); casting files works." \
     "Учтите: видеокарты NVIDIA пока не могут передавать картинку (нет кодировщика VA-API); показ файлов работает."
+# The VA plugin registers vapostproc only when a VA-API driver for the GPU answers: the packages alone do not show it.
+if [ "$GPU" != nvidia ] && have gst-inspect-1.0 && ! gst-inspect-1.0 vapostproc >/dev/null 2>&1; then
+    t "GStreamer finds no VA-API video processing (vapostproc): showing the screen will not work until the GPU's VA-API driver works (vainfo tells). The packages for it: $(packages | tr ' ' '\n' | grep -E 'plugins-bad|plugin-va|^libva|va-driver|media-driver|mesa' | tr '\n' ' ')" \
+        "GStreamer не находит обработку видео VA-API (vapostproc): показ экрана не заработает, пока не заработает драйвер VA-API видеокарты (покажет vainfo). Пакеты для этого: $(packages | tr ' ' '\n' | grep -E 'plugins-bad|plugin-va|^libva|va-driver|media-driver|mesa' | tr '\n' ' ')"
+fi
 [ "$FAMILY" = fedora ] && [ "$GPU" = amd ] &&
     t "Fedora's AMD video driver has no H.264/HEVC encoder: for older Radeons install mesa-va-drivers-freeworld from RPM Fusion." \
         "В драйвере AMD у Fedora нет кодировщика H.264/HEVC: для старых Radeon поставьте mesa-va-drivers-freeworld из RPM Fusion."
