@@ -1,13 +1,15 @@
 //! The Luch protocol as every implementation shares it: constants, the control channel's lines and messages
-//! (`control`), the media datagram (`wire`), the session numbers (`session`) and, with the `crypt` feature, pairing's
-//! commitments and sealed media (`crypt`), and with the `crash` feature the automatic crash reports every program
-//! sends (`crash`). No platform code: it builds for Linux, Windows and anything else Rust targets.
+//! (`control`), the media datagram (`wire`), the session numbers (`session`), H.264 parameter sets that a decoder
+//! shows at once (`h264`) and, with the `crypt` feature, pairing's commitments and sealed media (`crypt`), and with
+//! the `crash` feature the automatic crash reports every program sends (`crash`). No platform code: it builds for
+//! Linux, Windows and anything else Rust targets.
 
 pub mod control;
 #[cfg(feature = "crash")]
 pub mod crash;
 #[cfg(feature = "crypt")]
 pub mod crypt;
+pub mod h264;
 pub mod session;
 pub mod wire;
 
