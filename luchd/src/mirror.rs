@@ -133,11 +133,14 @@ pub const PORTAL_CANCELLED: &str = "no screen was chosen (the dialog was cancell
 const RECEIVER_ENDED: &str = "the receiver ended it: ";
 
 /// A show that ended or did not start for a reason that is nobody's failure: the person cancelled the screen
-/// choice, closed the receiver's window, or another device took the receiver. Clients hear it (MirrorFailed); it
+/// choice, closed the receiver's window, another device took the receiver, or the screen is off (the fast mode). Clients hear it (MirrorFailed); it
 /// is never sent as a crash report.
 pub fn expected_end(e: &str) -> bool {
-    e == PORTAL_CANCELLED || e.starts_with(RECEIVER_ENDED)
+    e == PORTAL_CANCELLED || e.starts_with(RECEIVER_ENDED) || e.contains(SCREEN_OFF)
 }
+
+/// luch-kms' words when no display shows a picture (kms.c): the screen is off, nothing failed.
+const SCREEN_OFF: &str = "the screen is off or asleep";
 
 /// A receiver's `stop` that is an ordinary end, in words; None for any other.
 fn receiver_stop(v: &Value) -> Option<String> {
@@ -2230,16 +2233,21 @@ impl Grabber {
             let mut hdr = [0u8; 13];
             let mut buf = Vec::new();
             let mut base: Option<u64> = None;
+            let stopped = |e: std::io::Error| format!("luch-kms stopped sending ({e})");
             let why = loop {
                 if let Err(e) = out.read_exact(&mut hdr) {
-                    break e;
+                    break stopped(e);
                 }
                 let len = u32::from_be_bytes(hdr[0..4].try_into().unwrap()) as usize;
                 let idr = hdr[4] & 1 != 0;
                 let cap = u64::from_be_bytes(hdr[5..13].try_into().unwrap());
                 buf.resize(len, 0);
                 if let Err(e) = out.read_exact(&mut buf) {
-                    break e;
+                    break stopped(e);
+                }
+                // Not a picture: why it stops, its last words (flags bit1).
+                if hdr[4] & 2 != 0 {
+                    break format!("luch-kms: {}", String::from_utf8_lossy(&buf));
                 }
                 let now = mono_us();
                 // The pts are the pipeline's running time, as the sound's are (and the clock a group's receivers
@@ -2263,7 +2271,7 @@ impl Grabber {
                 k.kick(); // a request the cooldown held back
             };
             if !ours.load(Ordering::SeqCst) {
-                let _ = dead.send(format!("luch-kms stopped sending ({why})"));
+                let _ = dead.send(why);
             }
         });
         Grabber {
@@ -3859,6 +3867,24 @@ mod tests {
         drop(helper);
         let why = died.blocking_recv().unwrap();
         assert!(why.starts_with("luch-kms stopped sending"), "{why}");
+        g.stop();
+
+        // The helper says why it stops: that is what the session hears, and a screen that is off is no failure.
+        let (g, mut helper, mut died) = start(&video);
+        rx.recv(&mut buf).unwrap();
+        let text = b"the screen is off or asleep: no display shows a picture now";
+        let mut last = (text.len() as u32).to_be_bytes().to_vec();
+        last.push(2);
+        last.extend([0u8; 8]);
+        last.extend(text);
+        helper.write_all(&last).unwrap();
+        drop(helper);
+        let why = died.blocking_recv().unwrap();
+        assert_eq!(
+            why,
+            "luch-kms: the screen is off or asleep: no display shows a picture now"
+        );
+        assert!(expected_end(&why));
         g.stop();
     }
 }

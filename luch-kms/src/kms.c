@@ -8,6 +8,7 @@
 //
 // Needs CAP_SYS_ADMIN for drmModeGetFB2 handles (as Sunshine's kmsgrab).
 // stdout: packets, each [u32 len BE][u8 flags: bit0 IDR][u64 capture_us BE (CLOCK_MONOTONIC)][len bytes]
+//         flags bit1: not a picture but why luch-kms stops (UTF-8 text), the last packet before it exits.
 // stdin:  'k' = force IDR, EOF = quit.   --bench: no output, timing on stderr.
 // The hardware cursor plane is read alongside and blended in the shader (as Sunshine does).
 // SPDX-License-Identifier: GPL-3.0-or-later
@@ -28,6 +29,7 @@
 #include <signal.h>
 #include <stdint.h>
 #include <math.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -39,7 +41,20 @@
 #include <xf86drmMode.h>
 
 static int64_t mono_us(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000LL + t.tv_nsec / 1000; }
-#define DIE(...) do { fprintf(stderr, "luch-kms: " __VA_ARGS__); fputc('\n', stderr); exit(1); } while (0)
+/// Says why luch-kms stops, on stderr and to luchd (a packet with flags bit1, as the stream's last), and exits.
+static void die_with(const char *fmt, ...) __attribute__((noreturn, format(printf, 1, 2)));
+static void die_with(const char *fmt, ...) {
+    char why[512];
+    va_list ap; va_start(ap, fmt); vsnprintf(why, sizeof why, fmt, ap); va_end(ap);
+    fprintf(stderr, "luch-kms: %s\n", why);
+    uint32_t len = strlen(why); uint8_t h[13] = {0};
+    for (int i = 0; i < 4; i++) h[i] = len >> (24 - 8 * i);
+    h[4] = 2;
+    if (fwrite(h, 1, sizeof h, stdout) == sizeof h) fwrite(why, 1, len, stdout);
+    fflush(stdout);
+    exit(1);
+}
+#define DIE(...) die_with(__VA_ARGS__)
 static void ck(int r, const char *what) { if (r < 0) { char s[128]; av_strerror(r, s, sizeof s); DIE("%s: %s", what, s); } }
 
 
@@ -441,7 +456,26 @@ int luch_kms_main(int argc, char **argv) {
         drmModePlaneRes *pr = drmModeGetPlaneResources(card);
         if (pr) { drmModeFreePlaneResources(pr); plane = find_plane(card); }
     }
-    if (!plane) DIE("no active display plane on any /dev/dri/card* (luch-kms needs CAP_SYS_ADMIN)");
+    // No plane shows a framebuffer: every display is off (asleep, or the lid closed). luchd knows these words.
+    if (!plane) DIE("the screen is off or asleep: no display shows a picture now");
+    // Without CAP_SYS_ADMIN the kernel gives the framebuffer's size but no handle to its buffer: nothing to read.
+    {
+        drmModePlane *pl = drmModeGetPlane(card, plane);
+        drmModeFB2 *fb = pl ? drmModeGetFB2(card, pl->fb_id) : NULL;
+        int readable = fb && fb->handles[0];
+        if (fb) {
+            for (int i = 0; i < 4; i++) if (fb->handles[i] && (i == 0 || fb->handles[i] != fb->handles[0])) {
+                struct drm_gem_close gc = { .handle = fb->handles[i] }; drmIoctl(card, DRM_IOCTL_GEM_CLOSE, &gc);
+            }
+            drmModeFreeFB2(fb);
+        }
+        if (pl) drmModeFreePlane(pl);
+        if (!readable) {
+            char self[256] = "luch-kms"; ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
+            if (n > 0) self[n] = 0;
+            DIE("cannot read the screen without CAP_SYS_ADMIN: sudo setcap cap_sys_admin+ep %s", self);
+        }
+    }
 
     // Encode on the GPU that owns the KMS card unless the user overrides it. This also selects the
     // matching EGL device below, so the scanout DMA-BUFs can be imported into its context.
