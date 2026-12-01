@@ -89,6 +89,8 @@ trait Luch1 {
     #[zbus(signal)]
     fn receivers_changed(&self) -> zbus::Result<()>;
     #[zbus(signal)]
+    fn mirror_failed(&self, id: &str, reason: &str) -> zbus::Result<()>;
+    #[zbus(signal)]
     fn media_state_changed(&self, id: &str, state: &str) -> zbus::Result<()>;
     #[zbus(property)]
     fn sender_id(&self) -> zbus::Result<String>;
@@ -307,6 +309,60 @@ fn need_one(
 /// A group's receiver as named on the command line, with its role if one was given.
 type Member<'a> = (&'a str, Option<&'a str>);
 
+/// Starts a show and waits for its first picture (the sender's stats count frames) or its failure: Mirror returns
+/// once the show is started, and the portal's dialog, the capture or luch-kms can still fail it a moment later
+/// (MirrorFailed). That failure, in luchd's words, is luchctl's error and exit status. Two minutes without a
+/// picture (a dialog left open) are told, not failed.
+async fn show(
+    p: &Luch1Proxy<'_>,
+    id: &str,
+    source: &str,
+    e: impl Fn(zbus::Error) -> String,
+) -> Result<(), String> {
+    let mut failed = p.receive_mirror_failed().await.map_err(&e)?;
+    p.mirror(id, source).await.map_err(&e)?;
+    let until = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+    loop {
+        tokio::select! {
+            Some(signal) = failed.next() => {
+                let Ok(a) = signal.args() else { continue };
+                if a.id() == &id {
+                    return Err(format!("the show did not start: {}", a.reason()));
+                }
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {
+                let stats: serde_json::Value =
+                    serde_json::from_str(&p.stats(id).await.unwrap_or_default()).unwrap_or_default();
+                if stats["sender"]["fps"].as_u64().unwrap_or(0) > 0 {
+                    return Ok(());
+                }
+                let rows = p.receivers().await.map_err(&e)?;
+                if !rows.iter().any(|r| r.0 == id && r.7) {
+                    // luchd lets go of the show, then says why: the reason may be a moment behind.
+                    let late = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                        while let Some(signal) = failed.next().await {
+                            if let Ok(a) = signal.args() {
+                                if a.id() == &id {
+                                    return Some(a.reason().to_string());
+                                }
+                            }
+                        }
+                        None
+                    });
+                    return Err(match late.await.ok().flatten() {
+                        Some(why) => format!("the show did not start: {why}"),
+                        None => "the show ended before its first picture (see `luchctl stats`)".into(),
+                    });
+                }
+                if tokio::time::Instant::now() > until {
+                    eprintln!("luchctl: no picture yet after two minutes (a dialog may be waiting): the show goes on");
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
 /// `group`'s receivers (`name` or `name=role`) and its `--source` (default fast).
 fn group_args<'a>(args: &[&'a str]) -> Result<(Vec<Member<'a>>, &'a str), String> {
     let (mut members, mut source) = (Vec::new(), "fast");
@@ -505,22 +561,13 @@ async fn run(args: &[String]) -> Result<(), String> {
             .disconnect(&find_id(&p, key.first().copied()).await?)
             .await
             .map_err(e)?,
-        ["mirror"] => p
-            .mirror(&find_id(&p, None).await?, "fast")
-            .await
-            .map_err(e)?,
+        ["mirror"] => show(&p, &find_id(&p, None).await?, "fast", &e).await?,
         // `mirror fast` with a single receiver: a known source word that isn't a receiver name.
         ["mirror", one] if SOURCES.contains(one) && find_id(&p, Some(one)).await.is_err() => {
-            p.mirror(&find_id(&p, None).await?, one).await.map_err(e)?
+            show(&p, &find_id(&p, None).await?, one, &e).await?
         }
-        ["mirror", key] => p
-            .mirror(&find_id(&p, Some(key)).await?, "fast")
-            .await
-            .map_err(e)?,
-        ["mirror", key, source] => p
-            .mirror(&find_id(&p, Some(key)).await?, source)
-            .await
-            .map_err(e)?,
+        ["mirror", key] => show(&p, &find_id(&p, Some(key)).await?, "fast", &e).await?,
+        ["mirror", key, source] => show(&p, &find_id(&p, Some(key)).await?, source, &e).await?,
         ["group", "add", r] => {
             let (key, role) = member_arg(r)?;
             let id = find_id(&p, Some(key)).await?;
@@ -1645,6 +1692,105 @@ fn direct_line(s: &serde_json::Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A luchd whose shows fail after Mirror has returned (`fail`), or show a picture.
+    struct FakeLuchd {
+        fail: bool,
+        showing: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[zbus::interface(name = "dev.luch.Luch1")]
+    impl FakeLuchd {
+        async fn mirror(
+            &self,
+            id: String,
+            _source: String,
+            #[zbus(signal_emitter)] e: zbus::object_server::SignalEmitter<'_>,
+        ) {
+            self.showing
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            if self.fail {
+                let (e, showing) = (e.to_owned(), self.showing.clone());
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    showing.store(false, std::sync::atomic::Ordering::SeqCst);
+                    let _ =
+                        Self::mirror_failed(&e, &id, "luch-kms: the screen is off or asleep").await;
+                });
+            }
+        }
+
+        async fn stats(&self, _id: String) -> String {
+            if self.showing.load(std::sync::atomic::Ordering::SeqCst) && !self.fail {
+                r#"{"sender":{"fps":30}}"#.into()
+            } else {
+                "{}".into()
+            }
+        }
+
+        async fn receivers(&self) -> Vec<ReceiverRow> {
+            let on = self.showing.load(std::sync::atomic::Ordering::SeqCst);
+            vec![(
+                "tv".into(),
+                "TV".into(),
+                String::new(),
+                String::new(),
+                String::new(),
+                0,
+                true,
+                on,
+            )]
+        }
+
+        #[zbus(signal)]
+        async fn mirror_failed(
+            e: &zbus::object_server::SignalEmitter<'_>,
+            id: &str,
+            reason: &str,
+        ) -> zbus::Result<()>;
+    }
+
+    /// `luchctl mirror` fails, with luchd's reason, when the show fails after Mirror returned; and succeeds once
+    /// the picture flows. Needs a private session bus (dbus-run-session): it takes luchd's name, never from a real one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mirror_waits_for_the_picture_or_the_failure() {
+        for fail in [true, false] {
+            let fake = FakeLuchd {
+                fail,
+                showing: Default::default(),
+            };
+            let server = zbus::connection::Builder::session()
+                .and_then(|b| b.name("dev.luch.Luch1"))
+                .map(|b| {
+                    b.allow_name_replacements(false)
+                        .replace_existing_names(false)
+                })
+                .and_then(|b| b.serve_at("/dev/luch/Luch1", fake));
+            let _server = match server {
+                Ok(b) => match b.build().await {
+                    Ok(c) => c,
+                    Err(e) => return eprintln!("luchd's name is not free here ({e}): skipped"),
+                },
+                Err(e) => return eprintln!("no session bus ({e}): skipped"),
+            };
+            let conn = zbus::Connection::session().await.unwrap();
+            let p = Luch1Proxy::new(&conn).await.unwrap();
+            let r = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                show(&p, "tv", "fast", |e: zbus::Error| e.to_string()),
+            )
+            .await
+            .unwrap();
+            if fail {
+                assert_eq!(
+                    r,
+                    Err("the show did not start: luch-kms: the screen is off or asleep".into())
+                );
+            } else {
+                assert_eq!(r, Ok(()));
+            }
+        }
+    }
 
     #[test]
     fn a_refusal_that_asks_for_pairing_names_the_receiver() {
