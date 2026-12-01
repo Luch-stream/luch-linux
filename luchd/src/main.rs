@@ -1682,6 +1682,9 @@ impl Luch {
     /// Pairing with a receiver moved on (JSON as in Pairing): "allow", "code", "paired" or "failed".
     #[zbus(signal)]
     async fn pair_changed(e: &SignalEmitter<'_>, id: &str, state: &str) -> zbus::Result<()>;
+    /// A show ended on an error after `Mirror` had returned; `reason` is what luchd writes to its log.
+    #[zbus(signal)]
+    async fn mirror_failed(e: &SignalEmitter<'_>, id: &str, reason: &str) -> zbus::Result<()>;
     /// What the discovery ladder is trying (JSON, as FindStatus).
     #[zbus(signal)]
     async fn find_progress(e: &SignalEmitter<'_>, status: &str) -> zbus::Result<()>;
@@ -2388,6 +2391,12 @@ async fn pair_changed(conn: &Connection, id: &str, state: &Value) {
     }
 }
 
+async fn mirror_failed(conn: &Connection, id: &str, reason: &str) {
+    if let Ok(e) = SignalEmitter::new(conn, p::DBUS_PATH) {
+        let _ = Luch::mirror_failed(&e, id, reason).await;
+    }
+}
+
 /// A receiver asking for pairing: waits for its allow (when it asks that first) and for the code typed here (Pair),
 /// runs the code check, pins its certificate and goes on as a connected receiver. Gives up after two minutes.
 #[allow(clippy::too_many_arguments)]
@@ -3019,6 +3028,7 @@ async fn start_mirror(
             true => None,
         };
         let res = mirror::run(target, cmd, events_rx, stop_rx, stats.clone()).await;
+        let mut failure: Option<String> = None;
         match res {
             Ok(why) => {
                 eprintln!("[luchd] {name}: mirroring ended ({why})");
@@ -3035,9 +3045,10 @@ async fn start_mirror(
             Err(e) => {
                 eprintln!("[luchd] {name}: mirroring failed: {e}");
                 luch_proto::crash::error("session", &format!("mirroring failed: {e}"));
+                failure = Some(e.to_string());
             }
         }
-        {
+        let members = {
             let mut s = st.lock().await;
             let last = stats.lock().unwrap().clone();
             s.last_stats.insert(id.clone(), last);
@@ -3048,14 +3059,20 @@ async fn start_mirror(
                 .filter(|(_, c)| c.same_channel(&stop_tx))
                 .map(|(m, _)| m.clone())
                 .collect();
-            for m in ours {
-                s.mirrors.remove(&m);
-                s.stats.remove(&m);
-                s.sources.remove(&m);
-                s.groups.remove(&m);
+            for m in &ours {
+                s.mirrors.remove(m);
+                s.stats.remove(m);
+                s.sources.remove(m);
+                s.groups.remove(m);
+            }
+            ours
+        };
+        changed(&conn).await;
+        if let Some(reason) = failure {
+            for m in &members {
+                mirror_failed(&conn, m, &reason).await;
             }
         }
-        changed(&conn).await;
     });
     Ok(())
 }
@@ -4052,6 +4069,36 @@ mod tests {
 
     /// Tests that point XDG_CONFIG_HOME somewhere of their own hold this: the variable is one for the process.
     pub(crate) static CONFIG_HOME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// A show that fails after `Mirror` has returned is announced with its reason. Needs a session bus (the signal
+    /// goes over it); skipped without one.
+    #[tokio::test]
+    async fn a_failed_show_is_announced_with_its_reason() {
+        use futures_util::StreamExt;
+        let (Ok(sender), Ok(listener)) = (Connection::session().await, Connection::session().await)
+        else {
+            eprintln!("no session bus: skipped");
+            return;
+        };
+        let rule = zbus::MatchRule::builder()
+            .msg_type(zbus::message::Type::Signal)
+            .interface("dev.luch.Luch1")
+            .unwrap()
+            .member("MirrorFailed")
+            .unwrap()
+            .build();
+        let mut signals = zbus::MessageStream::for_match_rule(rule, &listener, Some(8))
+            .await
+            .unwrap();
+        mirror_failed(&sender, "tv", "portal: refused").await;
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(5), signals.next())
+            .await
+            .expect("no MirrorFailed within 5 s")
+            .unwrap()
+            .unwrap();
+        let (id, reason): (String, String) = msg.body().deserialize().unwrap();
+        assert_eq!((id.as_str(), reason.as_str()), ("tv", "portal: refused"));
+    }
 
     /// A receiver that has reports gets them taken over the control channel: answered with `reports_taken`, kept on
     /// disk. Needs a session bus (the channel signals changes on it); skipped without one.
