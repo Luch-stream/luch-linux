@@ -1440,6 +1440,26 @@ impl Capture {
 /// The portal session of a show, closed when the show ends early: an error after the portal was opened (the pipeline
 /// not linking, the receiver going away) used to leave it open, and the desktop kept a "screen is being shared" mark
 /// for every failed try. The normal end takes it out and closes it itself.
+/// The RemoteDesktop session the fast mode opens for input alone, and the PipeWire remote of its stream (kept
+/// open, not read: the picture is luch-kms').
+type InputPortal = (Arc<crate::input::portal::Remote>, OwnedFd);
+
+/// The person allowed control in the fast mode: the RemoteDesktop session for it, the same monitor as the screen
+/// (asked once: its restore token is kept). Without it the answer is a no.
+async fn with_input_portal(a: crate::input::Answer) -> (crate::input::Answer, Option<InputPortal>) {
+    let dir = match crate::config_dir() {
+        Ok(d) => d,
+        Err(_) => return (crate::input::Answer::No, None),
+    };
+    match crate::input::portal::open(SourceType::MONITOR, &dir).await {
+        Ok((r, fd)) => (a, Some((Arc::new(r), fd))),
+        Err(e) => {
+            eprintln!("[luchd] input: no RemoteDesktop session for the fast mode: {e}");
+            (crate::input::Answer::No, None)
+        }
+    }
+}
+
 struct ClosePortal(Option<Capture>);
 
 impl Drop for ClosePortal {
@@ -2798,12 +2818,20 @@ pub async fn run(
                 .filter(|cfg| cfg.receiver_seals)
                 .and_then(|_| media_key(&ready).ok().flatten())
                 .and_then(|k| Seal::new(&k));
+            let on_demand =
+                remote.is_none() && !uinput && t.kms && crate::input::mode() != "uinput";
             match crate::input::Input::start(
                 sock,
                 Injector::new(remote, uinput, geo),
                 clock.clone(),
                 seal,
             ) {
+                // The fast mode takes its picture without the portal, and without a writable /dev/uinput nothing
+                // injects: a RemoteDesktop session is opened for the input alone once the person allows it.
+                Ok(mut i) if on_demand => {
+                    i.portal_on_demand();
+                    Some(i)
+                }
                 Ok(i) => Some(i),
                 Err(e) => {
                     eprintln!("[luchd] input: {e}");
@@ -2813,9 +2841,18 @@ pub async fn run(
         }
         _ => None,
     };
-    let (answer_tx, mut answers) = mpsc::channel::<crate::input::Answer>(1);
+    let (answer_tx, mut answers) = mpsc::channel::<(crate::input::Answer, Option<InputPortal>)>(1);
+    // The fast mode's RemoteDesktop session for input, once opened; closed with the session.
+    let mut input_portal: Option<InputPortal> = None;
     if let (Some(i), Some(cfg)) = (input.as_mut(), &t.input) {
-        if let Some(grant) = i.remembered(cfg.always) {
+        if cfg.always && i.needs_portal() {
+            let tx = answer_tx.clone();
+            tokio::spawn(async move {
+                let _ = tx
+                    .send(with_input_portal(crate::input::Answer::Always).await)
+                    .await;
+            });
+        } else if let Some(grant) = i.remembered(cfg.always) {
             let _ = cmd.send(Cmd::Send(grant)).await;
         }
     }
@@ -3058,8 +3095,18 @@ pub async fn run(
                     }
                 }
             }
-            Some(a) = answers.recv(), if primary_in => {
+            Some((a, opened)) = answers.recv(), if primary_in => {
                 if let Some(i) = input.as_mut() {
+                    if let Some(p) = opened {
+                        let geo = crate::input::map::Geometry::from_stream(
+                            p.0.position,
+                            p.0.size,
+                            (size.width, size.height),
+                            None,
+                        );
+                        i.attach(p.0.clone(), geo);
+                        input_portal = Some(p);
+                    }
                     let _ = cmd.send(Cmd::Send(i.answer(a))).await;
                 }
                 if a == crate::input::Answer::Always {
@@ -3089,9 +3136,15 @@ pub async fn run(
                             let (dbus, name, tx) = (cfg.dbus.clone(), t.name.clone(), answer_tx.clone());
                             let devices: Vec<String> = v["devices"].as_array().into_iter().flatten()
                                 .filter_map(|d| d.as_str().map(String::from)).collect();
+                            let portal = input.as_ref().is_some_and(|i| i.needs_portal());
                             tokio::spawn(async move {
                                 let a = crate::input::ask::ask(&dbus, &name, &devices, crate::input::ask::TIMEOUT).await;
-                                let _ = tx.send(a).await;
+                                let answer = if portal && a != crate::input::Answer::No {
+                                    with_input_portal(a).await
+                                } else {
+                                    (a, None)
+                                };
+                                let _ = tx.send(answer).await;
                             });
                         }
                         (Some(_), _) => {}
@@ -3181,6 +3234,9 @@ pub async fn run(
     drop(input);
     if let Some(c) = portal.0.take() {
         c.close().await;
+    }
+    if let Some((r, _fd)) = input_portal.take() {
+        let _ = r.session.close().await;
     }
     // Removing the virtual monitor must not disturb the physical ones: restore the layout that
     // was active before extend, once Mutter has dropped the virtual connector.

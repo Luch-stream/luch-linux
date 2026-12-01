@@ -234,6 +234,44 @@ async fn portal_session_permission_and_injection() {
     assert_eq!(len(&log), mark);
     drop(input);
 
+    // The fast mode: the session's Input starts with nothing to inject; the RemoteDesktop session opened once the
+    // person allowed it is attached, and what comes after goes there.
+    let (video2, rx2) = flow();
+    let mut fast = Input::start(
+        &video2,
+        Injector::new(None, false, geo),
+        Default::default(),
+        None,
+    )
+    .unwrap();
+    fast.portal_on_demand();
+    assert_eq!(fast.request(), super::Step::Ask);
+    fast.attach(remote.clone(), geo);
+    let grant = fast.answer(Answer::Once);
+    assert_eq!(grant["grant"], "once");
+    assert_eq!(
+        grant["accept"],
+        serde_json::json!(["touch", "pointer", "keyboard"])
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mark = len(&log);
+    rx2.send(&encode(
+        &Packet {
+            seq: 1,
+            time_us: 0,
+            token: fast.token,
+            records: vec![Record::Touch(vec![finger(0, 65535, 0)])],
+        },
+        None,
+    ))
+    .unwrap();
+    assert_eq!(
+        calls_after(&log, mark, 1).await,
+        ["TouchDown stream=42 slot=0 1920 0"]
+    );
+    drop(fast);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
     // A desktop that gives the pointer but no touch screen: the first finger is the pointer.
     let mut pointer_only = pointer_only;
     pointer_only.devices = DeviceType::POINTER;
@@ -322,6 +360,34 @@ async fn the_permission_steps() {
     use super::Step;
     let geo = Geometry::alone(1920.0, 1080.0);
     let (video, _rx) = flow();
+    // The fast mode without uinput: nothing injects, but a RemoteDesktop session may be opened once allowed. The
+    // question is asked; a yes without the session (refused in its dialog) is a no.
+    let mut i = Input::start(
+        &video,
+        Injector::new(None, false, geo),
+        Default::default(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        i.request(),
+        Step::Reply(serde_json::json!({"t": "input", "grant": "no"}))
+    );
+    let mut i = Input::start(
+        &video,
+        Injector::new(None, false, geo),
+        Default::default(),
+        None,
+    )
+    .unwrap();
+    i.portal_on_demand();
+    assert!(i.needs_portal());
+    assert_eq!(i.request(), Step::Ask);
+    assert_eq!(
+        i.answer(Answer::Once),
+        serde_json::json!({"t": "input", "grant": "no"})
+    );
+
     // uinput stands in for "something can be injected" without a portal.
     let mut i = Input::start(
         &video,

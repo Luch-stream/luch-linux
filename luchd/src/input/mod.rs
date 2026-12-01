@@ -40,6 +40,9 @@ pub struct Input {
     stop: Arc<AtomicBool>,
     accept: Vec<&'static str>,
     area: (u32, u32),
+    /// Nothing can be injected yet, but a RemoteDesktop session can be opened when the person allows control.
+    portal_on_demand: bool,
+    attach: mpsc::UnboundedSender<(Arc<portal::Remote>, map::Geometry)>,
     /// The person's answer in this session, once given.
     answered: Option<Answer>,
     asking: bool,
@@ -81,6 +84,7 @@ impl Input {
         );
         let (accept, area) = (injector.accepts(), injector.geometry().area_size());
         let (tx, rx) = mpsc::channel::<wire::Packet>(64);
+        let (attach, attached) = mpsc::unbounded_channel();
         let st = stop.clone();
         std::thread::Builder::new()
             .name("luch-input".into())
@@ -126,7 +130,13 @@ impl Input {
                     }
                 }
             })?;
-        tokio::spawn(run(rx, Tracker::new(token), injector, granted.clone()));
+        tokio::spawn(run(
+            rx,
+            attached,
+            Tracker::new(token),
+            injector,
+            granted.clone(),
+        ));
         Ok(Input {
             token,
             sealed,
@@ -134,13 +144,33 @@ impl Input {
             stop,
             accept,
             area,
+            portal_on_demand: false,
+            attach,
             answered: None,
             asking: false,
         })
     }
 
     pub fn can_inject(&self) -> bool {
-        !self.accept.is_empty()
+        !self.accept.is_empty() || self.portal_on_demand
+    }
+
+    /// Nothing injects yet, but a RemoteDesktop session may be opened once the person allows control.
+    pub fn portal_on_demand(&mut self) {
+        self.portal_on_demand = self.accept.is_empty();
+    }
+
+    /// Whether the person's yes must first open the RemoteDesktop session (`attach`).
+    pub fn needs_portal(&self) -> bool {
+        self.portal_on_demand && self.accept.is_empty()
+    }
+
+    /// The RemoteDesktop session opened for this session's input: what it injects goes there from now on, and the
+    /// grant names what it can do.
+    pub fn attach(&mut self, remote: Arc<portal::Remote>, geo: map::Geometry) {
+        let probe = Injector::new(Some(remote.clone()), false, geo);
+        (self.accept, self.area) = (probe.accepts(), probe.geometry().area_size());
+        let _ = self.attach.send((remote, geo));
     }
 
     pub fn grant(&self, on: bool) {
@@ -171,14 +201,20 @@ impl Input {
     /// The person answered: the gate opens (or stays shut) and this goes to the receiver.
     pub fn answer(&mut self, a: Answer) -> Value {
         self.asking = false;
+        // A yes with nothing to inject (the RemoteDesktop session was refused) is a no.
+        let a = if self.accept.is_empty() {
+            Answer::No
+        } else {
+            a
+        };
         self.answered = Some(a);
-        self.grant(a != Answer::No && self.can_inject());
+        self.grant(a != Answer::No);
         self.message(a)
     }
 
     /// The `input` control message for an answer.
     pub fn message(&self, a: Answer) -> Value {
-        if a == Answer::No || !self.can_inject() {
+        if a == Answer::No || self.accept.is_empty() {
             return json!({"t": "input", "grant": "no"});
         }
         let mut m = json!({"t": "input", "grant": a.grant(), "token": format!("{:016x}", self.token),
@@ -199,6 +235,7 @@ impl Drop for Input {
 
 async fn run(
     mut rx: mpsc::Receiver<wire::Packet>,
+    mut attached: mpsc::UnboundedReceiver<(Arc<portal::Remote>, map::Geometry)>,
     mut tracker: Tracker,
     mut inj: Injector,
     granted: Arc<AtomicBool>,
@@ -206,6 +243,10 @@ async fn run(
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     loop {
         let events = tokio::select! {
+            Some((remote, geo)) = attached.recv() => {
+                inj.attach(remote, geo);
+                vec![]
+            }
             p = rx.recv() => match p {
                 Some(p) if granted.load(Ordering::Relaxed) => tracker.apply(&p, Instant::now()),
                 Some(_) => vec![],

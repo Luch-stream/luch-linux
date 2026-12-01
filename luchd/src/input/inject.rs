@@ -78,6 +78,13 @@ impl Injector {
         &self.geo
     }
 
+    /// The RemoteDesktop session opened once the person allowed control (the fast mode, which needs no portal
+    /// for its picture): its devices from now on, and where its stream lies.
+    pub fn attach(&mut self, portal: Arc<Remote>, geo: Geometry) {
+        self.portal = Some(portal);
+        self.geo = geo;
+    }
+
     fn device(slot: &mut Option<Device>, spec: fn() -> uinput::Spec) -> Option<&Device> {
         if slot.is_none() {
             match Device::create(&spec()) {
