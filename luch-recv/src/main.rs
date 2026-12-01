@@ -11,6 +11,7 @@ luch-recv: shows another device's screen and plays its sound here (a Luch receiv
 usage: luch-recv [options]          run until stopped; senders list \"<host> · Luch\"
        luch-recv paired             the senders paired with this computer
        luch-recv forget NAME|--all  forget a paired sender (by name or id), or all of them
+       luch-recv --version          the version
 
 options:
   --allow            let senders without encryption (older ones, the plain port) in without asking
@@ -30,6 +31,7 @@ fn main() {
     let dir = luch_recv::config_dir();
     match args.first().map(String::as_str) {
         Some("-h" | "--help" | "help") => return println!("{USAGE}"),
+        Some("-V" | "--version") => return println!("luch-recv {}", env!("CARGO_PKG_VERSION")),
         Some("paired") => {
             let g = gate::Gate::load(Some(dir.join("paired.json")));
             let list = g.paired();

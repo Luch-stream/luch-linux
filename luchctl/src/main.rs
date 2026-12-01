@@ -1366,8 +1366,14 @@ async fn tui(p: &Luch1Proxy<'_>) -> zbus::Result<()> {
 
 #[tokio::main]
 async fn main() {
-    luch_proto::crash::install("luchctl", env!("CARGO_PKG_VERSION"));
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Answered here: no luchd, no session bus needed.
+    match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["--version" | "-V"] => return println!("luchctl {}", env!("CARGO_PKG_VERSION")),
+        ["--help" | "-h" | "help"] => return println!("{USAGE}"),
+        _ => {}
+    }
+    luch_proto::crash::install("luchctl", env!("CARGO_PKG_VERSION"));
     // The switch is a file every Luch program reads: no luchd needed.
     if args.len() >= 2 && args[0] == "reports" && args[1] == "auto" {
         match reports_auto(&args[2..]) {
