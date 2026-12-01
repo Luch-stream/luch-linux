@@ -180,6 +180,9 @@ impl Limits {
 /// Asks this computer's person with a notification (Allow / Deny buttons) and returns their answer; None when it
 /// was closed or nobody answered within ASK. `extra` is answered too: luchctl and other front-ends answer through
 /// luchd's ApproveWeb, which sends there.
+///
+/// `extra` is heard from the start: the notification server may be slow to show the question, or never answer
+/// (zbus waits for a reply without end), and the answer from luchctl must not wait for it. ASK bounds it all.
 pub async fn ask(
     conn: &Connection,
     name: &str,
@@ -187,56 +190,14 @@ pub async fn ask(
     code: &str,
     extra: tokio::sync::oneshot::Receiver<bool>,
 ) -> Option<bool> {
-    use futures_util::StreamExt;
-    let proxy = zbus::Proxy::new(
-        conn,
-        "org.freedesktop.Notifications",
-        "/org/freedesktop/Notifications",
-        "org.freedesktop.Notifications",
-    )
-    .await
-    .ok();
-    let mut clicks = match &proxy {
-        Some(p) => p.receive_signal("ActionInvoked").await.ok(),
-        None => None,
-    };
-    let mut hints: HashMap<&str, zvariant::Value> = HashMap::new();
-    hints.insert("urgency", zvariant::Value::U8(2)); // stays until answered
-    let body = format!(
-        "A browser at {address} ({name}) wants to show this screen. Allow it only if it shows the code {code}."
-    );
-    let id: Option<u32> = match &proxy {
-        Some(p) => p
-            .call(
-                "Notify",
-                &(
-                    "Luch",
-                    0u32,
-                    "video-display",
-                    format!("Let a browser watch this screen? Code {code}"),
-                    body,
-                    vec!["allow", "Allow", "deny", "Deny"],
-                    hints,
-                    0i32,
-                ),
-            )
-            .await
-            .map_err(|e| eprintln!("[luchd] web receiver question: {e}"))
-            .ok(),
-        None => None,
-    };
+    // The notification shown, to be closed once answered either way.
+    let shown = std::sync::Mutex::new(None::<(zbus::Proxy<'static>, u32)>);
     let from_notification = async {
-        let (Some(id), Some(clicks)) = (id, clicks.as_mut()) else {
-            return std::future::pending().await;
-        };
-        while let Some(m) = clicks.next().await {
-            if let Ok((nid, action)) = m.body().deserialize::<(u32, String)>() {
-                if nid == id {
-                    return action == "allow";
-                }
-            }
+        match notify_and_wait(conn, name, address, code, &shown).await {
+            Some(a) => a,
+            // No notification server, or it failed: the answer can only come through `extra`.
+            None => std::future::pending().await,
         }
-        std::future::pending().await
     };
     let answer = tokio::time::timeout(ASK, async {
         tokio::select! {
@@ -247,15 +208,130 @@ pub async fn ask(
     .await
     .ok()
     .flatten();
-    if let (Some(p), Some(id)) = (&proxy, id) {
-        let _ = p.call::<_, _, ()>("CloseNotification", &(id,)).await;
+    let shown = shown.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some((p, id)) = shown {
+        let close = (id,);
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            p.call::<_, _, ()>("CloseNotification", &close),
+        )
+        .await;
     }
     answer
+}
+
+/// Shows the question as a notification and waits for one of its buttons: true for Allow. None when there is no
+/// notification server or it refused.
+async fn notify_and_wait(
+    conn: &Connection,
+    name: &str,
+    address: &str,
+    code: &str,
+    shown: &std::sync::Mutex<Option<(zbus::Proxy<'static>, u32)>>,
+) -> Option<bool> {
+    use futures_util::StreamExt;
+    let proxy = zbus::Proxy::new(
+        conn,
+        "org.freedesktop.Notifications",
+        "/org/freedesktop/Notifications",
+        "org.freedesktop.Notifications",
+    )
+    .await
+    .ok()?;
+    let mut clicks = proxy.receive_signal("ActionInvoked").await.ok()?;
+    let mut hints: HashMap<&str, zvariant::Value> = HashMap::new();
+    hints.insert("urgency", zvariant::Value::U8(2)); // stays until answered
+    let body = format!(
+        "A browser at {address} ({name}) wants to show this screen. Allow it only if it shows the code {code}."
+    );
+    let id: u32 = proxy
+        .call(
+            "Notify",
+            &(
+                "Luch",
+                0u32,
+                "video-display",
+                format!("Let a browser watch this screen? Code {code}"),
+                body,
+                vec!["allow", "Allow", "deny", "Deny"],
+                hints,
+                0i32,
+            ),
+        )
+        .await
+        .map_err(|e| eprintln!("[luchd] web receiver question: {e}"))
+        .ok()?;
+    *shown.lock().unwrap_or_else(|e| e.into_inner()) = Some((proxy, id));
+    while let Some(m) = clicks.next().await {
+        if let Ok((nid, action)) = m.body().deserialize::<(u32, String)>() {
+            if nid == id {
+                return Some(action == "allow");
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A notification server that takes the question and never answers it.
+    struct Stuck;
+
+    #[zbus::interface(name = "org.freedesktop.Notifications")]
+    impl Stuck {
+        #[allow(clippy::too_many_arguments)]
+        async fn notify(
+            &self,
+            _app: String,
+            _replaces: u32,
+            _icon: String,
+            _summary: String,
+            _body: String,
+            _actions: Vec<String>,
+            _hints: HashMap<String, zvariant::OwnedValue>,
+            _timeout: i32,
+        ) -> u32 {
+            std::future::pending().await
+        }
+    }
+
+    /// The answer through luchd (luchctl, the GNOME extension) is taken at once, even while the notification
+    /// server has not answered. Runs on the private bus of `dbus-run-session -- cargo test`; skipped where a real
+    /// server owns the name, as on a desktop's own session bus.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_answer_through_luchd_does_not_wait_for_the_notification_server() {
+        let Ok(conn) = Connection::session().await else {
+            return eprintln!("no session bus: skipped");
+        };
+        let server = zbus::connection::Builder::session()
+            .unwrap()
+            .name("org.freedesktop.Notifications")
+            .unwrap()
+            .allow_name_replacements(false)
+            .replace_existing_names(false)
+            .serve_at("/org/freedesktop/Notifications", Stuck)
+            .unwrap()
+            .build()
+            .await;
+        let _server = match server {
+            Ok(s) => s,
+            Err(zbus::Error::NameTaken) => {
+                return eprintln!("a notification server owns the name: skipped")
+            }
+            Err(e) => panic!("the stuck notification server did not start: {e}"),
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tx.send(true).unwrap();
+        let answer = tokio::time::timeout(
+            Duration::from_secs(5),
+            ask(&conn, "Chrome/120", "192.168.1.30", "1234", rx),
+        )
+        .await
+        .expect("the answer waited for the notification server");
+        assert_eq!(answer, Some(true));
+    }
 
     fn dir() -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!("luch-web-{}", uuid::Uuid::new_v4()));
