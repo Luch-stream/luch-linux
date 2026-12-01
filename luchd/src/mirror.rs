@@ -1344,6 +1344,7 @@ async fn portal(
         ashpd::desktop::Session<Screencast>,
         OwnedFd,
         u32,
+        Option<(i32, i32)>,
     ),
     String,
 > {
@@ -1421,12 +1422,12 @@ async fn portal(
         if let Some(t) = streams.restore_token() {
             let _ = std::fs::write(&token_path, t);
         }
-        let node = stream.pipe_wire_node_id();
+        let (node, size) = (stream.pipe_wire_node_id(), stream.size());
         let fd = sc
             .open_pipe_wire_remote(&session, Default::default())
             .await
             .map_err(e)?;
-        return Ok((sc, session, fd, node));
+        return Ok((sc, session, fd, node, size));
     }
     Err("portal returned a different source type".into())
 }
@@ -1440,6 +1441,7 @@ enum Capture {
         ashpd::desktop::Session<Screencast>,
         OwnedFd,
         u32,
+        Option<(i32, i32)>,
     ),
     Remote(Arc<crate::input::portal::Remote>, OwnedFd),
 }
@@ -1447,8 +1449,16 @@ enum Capture {
 impl Capture {
     fn pipewire(&self) -> (i32, u32) {
         match self {
-            Capture::Cast(_, _, fd, node) => (fd.as_raw_fd(), *node),
+            Capture::Cast(_, _, fd, node, _) => (fd.as_raw_fd(), *node),
             Capture::Remote(r, fd) => (fd.as_raw_fd(), r.node),
+        }
+    }
+
+    /// The size of what the portal shares (logical pixels), when it says.
+    fn stream_size(&self) -> Option<(i32, i32)> {
+        match self {
+            Capture::Cast(.., size) => *size,
+            Capture::Remote(r, _) => r.size,
         }
     }
 
@@ -1461,7 +1471,7 @@ impl Capture {
 
     async fn close(&self) {
         let _ = match self {
-            Capture::Cast(_, session, _, _) => session.close().await,
+            Capture::Cast(_, session, ..) => session.close().await,
             Capture::Remote(r, _) => r.session.close().await,
         };
     }
@@ -1519,8 +1529,8 @@ async fn capture(
             Err(e) => eprintln!("[luchd] {e}; screencast only"),
         }
     }
-    let (sc, session, fd, node) = portal(source, cancel).await?;
-    Ok(Capture::Cast(sc, session, fd, node))
+    let (sc, session, fd, node, size) = portal(source, cancel).await?;
+    Ok(Capture::Cast(sc, session, fd, node, size))
 }
 
 /// Whether the session is Plasma's (XDG_CURRENT_DESKTOP carries it, inside a Flatpak too).
@@ -2739,6 +2749,13 @@ pub async fn run(
             Err(e) => return Err(e),
         }
     });
+    // The picture keeps the shared screen's or window's shape: a 16:10 laptop screen goes as 1728x1080 into a 1920x1080
+    // box, and the receiver puts the bars around it, instead of the screen being squeezed into 16:9. A virtual monitor
+    // is made at the receiver's size already.
+    let size = match portal.0.as_ref().and_then(Capture::stream_size) {
+        Some(shared) if !virtual_source => fit_shape(size, shared),
+        _ => size,
+    };
     let _mode = if t.kms && t.mirror169 {
         switch_to_16x9(size.width).await
     } else {
@@ -3329,6 +3346,25 @@ pub async fn run(
     why
 }
 
+/// The biggest size inside `the_box` with the shape of `shared` (even sides, as the encoders want), or the box itself
+/// when the shapes already agree within 1%.
+fn fit_shape(the_box: Size, shared: (i32, i32)) -> Size {
+    let (w, h) = (shared.0 as f64, shared.1 as f64);
+    if w <= 0.0 || h <= 0.0 {
+        return the_box;
+    }
+    let (bw, bh) = (the_box.width as f64, the_box.height as f64);
+    if ((w / h) / (bw / bh) - 1.0).abs() < 0.01 {
+        return the_box;
+    }
+    let even = |v: f64| ((v / 2.0).round() as u32 * 2).max(2);
+    if w / h > bw / bh {
+        Size { width: the_box.width, height: even(bw * h / w) }
+    } else {
+        Size { width: even(bh * w / h), height: the_box.height }
+    }
+}
+
 /// Whether a pipeline error is the capture failing to agree on a format it changed to mid-stream, which starting the
 /// pipeline again (same portal stream) gets past.
 fn format_lost(err: &gst::message::Error) -> bool {
@@ -3361,6 +3397,19 @@ impl Restarts {
 mod tests {
     use super::*;
     use luch_proto::wire::{F_PARITY, SHARD};
+
+    #[test]
+    fn the_picture_keeps_the_shape_of_what_is_shared() {
+        let b = Size { width: 1920, height: 1080 };
+        // a 16:10 laptop screen into a 16:9 box: bars at the sides
+        assert_eq!(fit_shape(b, (1920, 1200)), Size { width: 1728, height: 1080 });
+        // a wide window: bars above and below
+        assert_eq!(fit_shape(b, (2000, 800)), Size { width: 1920, height: 768 });
+        // the same shape (a 4K 16:9 screen) keeps the box
+        assert_eq!(fit_shape(b, (3840, 2160)), b);
+        // nonsense from the portal changes nothing
+        assert_eq!(fit_shape(b, (0, 0)), b);
+    }
 
     #[test]
     fn a_capture_is_started_again_a_few_times_then_the_error_ends_the_show() {
