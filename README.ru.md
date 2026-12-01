@@ -94,7 +94,8 @@ scanout KMS ─▶ luch-kms ─(EGL: масштаб + RGB→NV12 прямо в V
 ## Требования
 
 - Linux с аппаратным кодировщиком VA-API (проверено на Intel iHD; AMD radeonsi должен работать) и Mesa EGL.
-- GNOME на Wayland для режимов через портал; `fast` работает с любым композитором, который выводит изображение через KMS.
+- GNOME или KDE Plasma на Wayland для режимов через портал (Plasma проверена на рабочем столе Steam Deck); `fast` работает
+  с любым композитором, который выводит изображение через KMS.
 - `avahi-daemon`, PipeWire (с сервером Pulse), GStreamer ≥ 1.24 с плагинами `va`, `pipewire`,
   `pulse` и `opus`, библиотеки FFmpeg ≥ 6.1.
 - Rust ≥ 1.80 для сборки.

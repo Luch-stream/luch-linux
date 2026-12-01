@@ -3006,6 +3006,7 @@ pub async fn run(
     }
 
     let mut bus = p.bus().unwrap().stream();
+    let mut restarts = Restarts::default();
     let mut second = tokio::time::interval(Duration::from_secs(1));
     let (mut rtt, mut rx_stats) = (Value::Null, Value::Null);
     let (mut last_frames, mut last_bytes, mut last_lat) = (0u64, 0u64, 0u64);
@@ -3272,6 +3273,24 @@ pub async fn run(
                 break Err(why);
             }
             msg = bus.next() => match msg.as_ref().map(|m| m.view()) {
+                Some(gst::MessageView::Error(err))
+                    if !t.kms && gs.is_none() && format_lost(&err) && restarts.allow(std::time::Instant::now()) =>
+                {
+                    // The portal's stream changed its format (a window resized, an on-screen keyboard came up) and
+                    // pipewiresrc did not agree on the new one: the same stream, started again, negotiates afresh.
+                    // A group is left to end: its timeline is the pipeline's running time, which starts over here.
+                    eprintln!("[luchd] {}: capture lost its format ({}), starting it again", t.name, err.error());
+                    let _ = p.set_state(gst::State::Null);
+                    match p.set_state(gst::State::Playing) {
+                        Ok(_) => idr.request(),
+                        Err(e) => {
+                            if primary_in {
+                                let _ = cmd.send(Cmd::Send(json!({"t": "stop"}))).await;
+                            }
+                            break Err(format!("pipeline: {} ({:?}); restart: {e}", err.error(), err.debug()));
+                        }
+                    }
+                }
                 Some(gst::MessageView::Error(err)) => {
                     if primary_in {
                         let _ = cmd.send(Cmd::Send(json!({"t": "stop"}))).await;
@@ -3310,10 +3329,67 @@ pub async fn run(
     why
 }
 
+/// Whether a pipeline error is the capture failing to agree on a format it changed to mid-stream, which starting the
+/// pipeline again (same portal stream) gets past.
+fn format_lost(err: &gst::message::Error) -> bool {
+    let text = format!("{} {:?}", err.error(), err.debug()).to_ascii_lowercase();
+    err.error().matches(gst::StreamError::Format)
+        || text.contains("not-negotiated")
+        || text.contains("negotiation failed")
+}
+
+/// Restarts of the capture within a session: a few in a row, then the error ends the show (a stream that keeps
+/// failing is not a format change).
+#[derive(Default)]
+struct Restarts(Vec<std::time::Instant>);
+
+impl Restarts {
+    const MAX: usize = 3;
+    const WINDOW: Duration = Duration::from_secs(30);
+
+    fn allow(&mut self, now: std::time::Instant) -> bool {
+        self.0.retain(|t| now.duration_since(*t) < Self::WINDOW);
+        if self.0.len() >= Self::MAX {
+            return false;
+        }
+        self.0.push(now);
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use luch_proto::wire::{F_PARITY, SHARD};
+
+    #[test]
+    fn a_capture_is_started_again_a_few_times_then_the_error_ends_the_show() {
+        let mut r = Restarts::default();
+        let t0 = std::time::Instant::now();
+        assert!(r.allow(t0));
+        assert!(r.allow(t0 + Duration::from_secs(1)));
+        assert!(r.allow(t0 + Duration::from_secs(2)));
+        assert!(!r.allow(t0 + Duration::from_secs(3)));
+        assert!(r.allow(t0 + Duration::from_secs(31)));
+    }
+
+    #[test]
+    fn a_format_the_capture_could_not_agree_on_is_told_from_other_errors() {
+        gst::init().unwrap();
+        let src = gst::ElementFactory::make("fakesrc").build().unwrap();
+        let msg = |e: gst::glib::Error, debug: &str| {
+            gst::message::Error::builder_from_error(e).src(&src).debug(debug).build()
+        };
+        let neg = msg(gst::glib::Error::new(gst::StreamError::Failed, "Internal data stream error."),
+                      "streaming stopped, reason not-negotiated (-4)");
+        let fmt = msg(gst::glib::Error::new(gst::StreamError::Format, "no format"), "");
+        let pw = msg(gst::glib::Error::new(gst::ResourceError::Failed, "stream error: Format negotiation failed"), "");
+        let gone = msg(gst::glib::Error::new(gst::ResourceError::Failed, "stream error: no more input formats"), "");
+        for (m, want) in [(neg, true), (fmt, true), (pw, true), (gone, false)] {
+            let gst::MessageView::Error(e) = m.view() else { unreachable!() };
+            assert_eq!(format_lost(&e), want, "{:?}", e.error());
+        }
+    }
 
     #[test]
     fn vapostproc_says_which_nv12_dma_bufs_it_puts_out() {

@@ -98,7 +98,8 @@ interface, so a full-tunnel VPN never carries the stream.
 ## Requirements
 
 - Linux with a VA-API encoder (Intel iHD tested; AMD radeonsi should work) and Mesa EGL.
-- GNOME on Wayland for the portal modes; `fast` works under any compositor that scans out through KMS.
+- GNOME or KDE Plasma on Wayland for the portal modes (Plasma: tested on the Steam Deck's desktop); `fast` works under
+  any compositor that scans out through KMS.
 - `avahi-daemon`, PipeWire (with the Pulse server), GStreamer ≥ 1.24 with the `va`, `pipewire`,
   `pulse` and `opus` plugins, FFmpeg ≥ 6.1 libraries.
 - Rust ≥ 1.80 to build.
