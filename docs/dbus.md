@@ -212,7 +212,8 @@ cursor repaints in Mutter, while keeping capture and encoding on the GPU. The st
 identify this connector as `sender.virtual_monitor` (null for other capture modes).
 GNOME 50 still labels portal-created monitors `MetaVendor`: its API has no display-name setter.
 
-Errors: `InvalidArgs` for a bad `source` or unknown id, `Failed` if already mirroring.
+Errors: `InvalidArgs` for a bad `source` or unknown id, `Failed` if already mirroring. A failure after the call has
+returned comes as `MirrorFailed`.
 
 While a session runs, `luchd` holds `org.freedesktop.ScreenSaver.Inhibit` (KDE, GNOME and Steam answer it), so the
 screen does not go to sleep under the stream: a sleeping screen has nothing to capture. Nothing happens where nothing
@@ -520,6 +521,13 @@ back to), `back` (with `note`) or `failed` (with `reason`). The GNOME menu follo
 
 A presentation or a mirroring session began, `Quiet` is `ask` and nobody has answered yet: ask the person (the GNOME
 extension does, once a login) and call `AnswerQuiet`.
+
+### `MirrorFailed(s id, s reason)`
+
+A show ended on an error after `Mirror` had returned, for example the portal refusing the capture or the pipeline not
+linking. `reason` is what luchd writes to its log, in English, fit to show as details. One signal for each receiver
+that was in the show, after `ReceiversChanged` has reported it gone. It is not sent when a person or the receiver ended
+the show, and it does not replace the error of a call such as `Mirror`.
 
 ### `ReceiversChanged()`
 
