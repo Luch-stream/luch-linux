@@ -311,8 +311,8 @@ type Member<'a> = (&'a str, Option<&'a str>);
 
 /// Starts a show and waits for its first picture (the sender's stats count frames) or its failure: Mirror returns
 /// once the show is started, and the portal's dialog, the capture or luch-kms can still fail it a moment later
-/// (MirrorFailed). That failure, in luchd's words, is luchctl's error and exit status. Two minutes without a
-/// picture (a dialog left open) are told, not failed.
+/// (MirrorFailed). That failure, in luchd's words, is luchctl's error and exit status. While no picture has come,
+/// it says that the screen-sharing dialog may be waiting for an answer on this computer.
 async fn show(
     p: &Luch1Proxy<'_>,
     id: &str,
@@ -321,7 +321,8 @@ async fn show(
 ) -> Result<(), String> {
     let mut failed = p.receive_mirror_failed().await.map_err(&e)?;
     p.mirror(id, source).await.map_err(&e)?;
-    let until = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+    let started = tokio::time::Instant::now();
+    let mut said = false;
     loop {
         tokio::select! {
             Some(signal) = failed.next() => {
@@ -354,9 +355,12 @@ async fn show(
                         None => "the show ended before its first picture (see `luchctl stats`)".into(),
                     });
                 }
-                if tokio::time::Instant::now() > until {
-                    eprintln!("luchctl: no picture yet after two minutes (a dialog may be waiting): the show goes on");
-                    return Ok(());
+                if !said && started.elapsed() > std::time::Duration::from_millis(1500) {
+                    said = true;
+                    eprintln!(
+                        "luchctl: waiting for the picture: answer the screen-sharing dialog on this computer, if \
+                         one is open (Ctrl+C leaves the show running)"
+                    );
                 }
             }
         }
