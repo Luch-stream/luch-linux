@@ -17,6 +17,9 @@ pub type Log = Arc<Mutex<Vec<String>>>;
 
 pub const NODE: u32 = 42;
 
+/// While set, Start never answers: a dialog nobody answers (a locked screen).
+pub static STALL_START: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 #[derive(Clone)]
 struct Shared {
     log: Log,
@@ -147,6 +150,9 @@ impl FakeRemote {
         #[zbus(connection)] conn: &Connection,
     ) -> zbus::zvariant::OwnedObjectPath {
         self.0.note("Start".into());
+        if STALL_START.load(std::sync::atomic::Ordering::SeqCst) {
+            return request_path(&hdr, &options);
+        }
         let mut props: HashMap<String, Value> = HashMap::new();
         props.insert("position".into(), Value::from((1920i32, 0i32)));
         props.insert("size".into(), Value::from((1920i32, 1080i32)));

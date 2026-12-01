@@ -355,7 +355,10 @@ async fn show(
                         None => "the show ended before its first picture (see `luchctl stats`)".into(),
                     });
                 }
-                if !said && started.elapsed() > std::time::Duration::from_millis(1500) {
+                if !said
+                    && (stats["state"] == "asking"
+                        || started.elapsed() > std::time::Duration::from_millis(1500))
+                {
                     said = true;
                     eprintln!(
                         "luchctl: waiting for the picture: answer the screen-sharing dialog on this computer, if \
@@ -1311,6 +1314,12 @@ fn state_line(json: &str) -> String {
 fn stats_line(json: &str) -> String {
     let v: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
     let (s, r) = (&v["sender"], &v["receiver"]);
+    if v["state"] == "asking" {
+        return format!(
+            "asking: waiting for {}",
+            v["waiting_for"].as_str().unwrap_or("an answer")
+        );
+    }
     if s.is_null() {
         return "(not mirroring)".into();
     }

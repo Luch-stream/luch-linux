@@ -64,7 +64,9 @@ async fn portal_session_permission_and_injection() {
     std::fs::create_dir_all(&dir).unwrap();
 
     // One RemoteDesktop session that carries the screencast: devices, sources, start, the PipeWire remote.
-    let (remote, _fd) = portal::open(SourceType::MONITOR, &dir).await.unwrap();
+    let (remote, _fd) = portal::open(SourceType::MONITOR, &dir, &tokio::sync::Notify::new())
+        .await
+        .unwrap();
     assert_eq!(
         log.lock().unwrap().clone(),
         [
@@ -91,7 +93,9 @@ async fn portal_session_permission_and_injection() {
 
     // The next session restores with the token: no dialog.
     let mark = len(&log);
-    let (pointer_only, _fd2) = portal::open(SourceType::MONITOR, &dir).await.unwrap();
+    let (pointer_only, _fd2) = portal::open(SourceType::MONITOR, &dir, &tokio::sync::Notify::new())
+        .await
+        .unwrap();
     assert_eq!(
         log.lock().unwrap()[mark + 1],
         "SelectDevices types=7 persist=2 restore=Some(\"token-from-the-fake\")"
@@ -339,6 +343,33 @@ async fn portal_session_permission_and_injection() {
     remote.session.close().await.unwrap();
     assert!(log.lock().unwrap().iter().any(|c| c == "Session.Close"));
     let _ = std::fs::remove_dir_all(dir);
+
+    // A dialog nobody answers (a locked screen): a Stop takes it away (the session is closed) and ends the wait.
+    fake_portal::STALL_START.store(true, std::sync::atomic::Ordering::SeqCst);
+    let cancel = Arc::new(tokio::sync::Notify::new());
+    let mark = len(&log);
+    let stall_dir = std::env::temp_dir().join(format!("luch-input-stall-{}", std::process::id()));
+    std::fs::create_dir_all(&stall_dir).unwrap();
+    let waiting = {
+        let (dir, cancel) = (stall_dir.clone(), cancel.clone());
+        tokio::spawn(async move { portal::open(SourceType::MONITOR, &dir, &cancel).await })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!waiting.is_finished(), "still waiting for the person");
+    cancel.notify_one();
+    let r = tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .expect("the stop ends the wait")
+        .unwrap();
+    assert_eq!(r.err().as_deref(), Some(crate::mirror::PORTAL_STOPPED));
+    let calls = calls_after(&log, mark, 5).await;
+    assert!(
+        calls.iter().any(|c| c == "Start")
+            && calls.last().map(String::as_str) == Some("Session.Close"),
+        "{calls:?}"
+    );
+    fake_portal::STALL_START.store(false, std::sync::atomic::Ordering::SeqCst);
+    let _ = std::fs::remove_dir_all(stall_dir);
 
     // Gone with its connection: the name is not held for the rest of the tests by a fake nobody answers in.
     drop((remote, portal));

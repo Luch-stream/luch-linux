@@ -33,7 +33,12 @@ fn token_name(source: SourceType) -> &'static str {
 
 /// Opens the combined session and the PipeWire remote of its stream. Its own restore token: a screencast
 /// token does not restore a RemoteDesktop session.
-pub async fn open(source: SourceType, dir: &std::path::Path) -> Result<(Remote, OwnedFd), String> {
+/// `cancel`: the show was stopped while the dialog was up (mirror::dialog).
+pub async fn open(
+    source: SourceType,
+    dir: &std::path::Path,
+    cancel: &tokio::sync::Notify,
+) -> Result<(Remote, OwnedFd), String> {
     let e = |e: ashpd::Error| crate::mirror::portal_error("remote desktop portal", e);
     let token_path = dir.join(token_name(source));
     // A window is picked each time, as in mirror::portal: no choice is restored or kept for it.
@@ -90,12 +95,19 @@ pub async fn open(source: SourceType, dir: &std::path::Path) -> Result<(Remote, 
         )
         .await
         .map_err(e)?;
-        let started = rd
-            .start(&session, None, Default::default())
-            .await
-            .map_err(e)?
-            .response()
-            .map_err(e)?;
+        let started = match crate::mirror::dialog(
+            rd.start(&session, None, Default::default()),
+            cancel,
+            crate::mirror::PORTAL_WAIT,
+        )
+        .await
+        {
+            Ok(r) => r.map_err(e)?.response().map_err(e)?,
+            Err(why) => {
+                let _ = session.close().await;
+                return Err(why.into());
+            }
+        };
         let Some(stream) = started.streams().first() else {
             let _ = session.close().await;
             return Err("remote desktop portal: no stream selected".into());

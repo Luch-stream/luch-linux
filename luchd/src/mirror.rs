@@ -130,13 +130,35 @@ impl MemberId {
 
 /// The person cancelled the portal's dialog: the show did not start, and nothing failed.
 pub const PORTAL_CANCELLED: &str = "no screen was chosen (the dialog was cancelled)";
+/// The show was stopped while the portal's dialog waited for an answer.
+pub const PORTAL_STOPPED: &str = "stopped while the screen-sharing dialog was open";
+/// Nobody answered the portal's dialog in `PORTAL_WAIT`.
+pub const PORTAL_UNANSWERED: &str =
+    "nobody answered the screen-sharing dialog in 2 minutes (is this computer's screen locked?)";
+/// How long a portal's dialog may wait for its answer.
+pub const PORTAL_WAIT: Duration = Duration::from_secs(120);
+
+/// A portal call that shows a dialog (Start), until the person answers it, the show is stopped (`cancel`), or
+/// `wait` passes: the caller then closes the session, which takes the dialog away, and the show's slot is free.
+pub(crate) async fn dialog<T>(
+    answer: impl std::future::Future<Output = ashpd::Result<T>>,
+    cancel: &tokio::sync::Notify,
+    wait: Duration,
+) -> Result<ashpd::Result<T>, &'static str> {
+    tokio::select! {
+        r = tokio::time::timeout(wait, answer) => r.map_err(|_| PORTAL_UNANSWERED),
+        _ = cancel.notified() => Err(PORTAL_STOPPED),
+    }
+}
 const RECEIVER_ENDED: &str = "the receiver ended it: ";
 
 /// A show that ended or did not start for a reason that is nobody's failure: the person cancelled the screen
 /// choice, closed the receiver's window, another device took the receiver, or the screen is off (the fast mode). Clients hear it (MirrorFailed); it
 /// is never sent as a crash report.
 pub fn expected_end(e: &str) -> bool {
-    e == PORTAL_CANCELLED || e.starts_with(RECEIVER_ENDED) || e.contains(SCREEN_OFF)
+    [PORTAL_CANCELLED, PORTAL_STOPPED, PORTAL_UNANSWERED].contains(&e)
+        || e.starts_with(RECEIVER_ENDED)
+        || e.contains(SCREEN_OFF)
 }
 
 /// luch-kms' words when no display shows a picture (kms.c): the screen is off, nothing failed.
@@ -1315,6 +1337,7 @@ pub(crate) fn media_key(ready: &Value) -> Result<Option<Vec<u8>>, String> {
 
 async fn portal(
     source: SourceType,
+    cancel: &tokio::sync::Notify,
 ) -> Result<
     (
         Screencast,
@@ -1374,12 +1397,19 @@ async fn portal(
             }
             Err(err) => return Err(e(err)),
         }
-        let streams = sc
-            .start(&session, None, StartCastOptions::default())
-            .await
-            .map_err(e)?
-            .response()
-            .map_err(e)?;
+        let streams = match dialog(
+            sc.start(&session, None, StartCastOptions::default()),
+            cancel,
+            PORTAL_WAIT,
+        )
+        .await
+        {
+            Ok(r) => r.map_err(e)?.response().map_err(e)?,
+            Err(why) => {
+                let _ = session.close().await;
+                return Err(why.into());
+            }
+        };
         let stream = streams
             .streams()
             .first()
@@ -1451,7 +1481,8 @@ async fn with_input_portal(a: crate::input::Answer) -> (crate::input::Answer, Op
         Ok(d) => d,
         Err(_) => return (crate::input::Answer::No, None),
     };
-    match crate::input::portal::open(SourceType::MONITOR, &dir).await {
+    let never = tokio::sync::Notify::new();
+    match crate::input::portal::open(SourceType::MONITOR, &dir, &never).await {
         Ok((r, fd)) => (a, Some((Arc::new(r), fd))),
         Err(e) => {
             eprintln!("[luchd] input: no RemoteDesktop session for the fast mode: {e}");
@@ -1472,17 +1503,23 @@ impl Drop for ClosePortal {
 
 /// The screencast, inside a RemoteDesktop session when the receiver's input may be wanted. A desktop without
 /// that portal (niri, wlroots) or a person who refuses it gets the plain screencast: input then goes by uinput.
-async fn capture(source: SourceType, with_input: bool) -> Result<Capture, String> {
+async fn capture(
+    source: SourceType,
+    with_input: bool,
+    cancel: &tokio::sync::Notify,
+) -> Result<Capture, String> {
     // KDE's RemoteDesktop session shares whole screens only: asked for a window it hands a screen, which is refused,
     // and the plain screencast then asked the person a second time. A single window goes there without the input.
     if with_input && !(source == SourceType::WINDOW && on_kde()) {
         let dir = crate::config_dir().map_err(|e| e.to_string())?;
-        match crate::input::portal::open(source, &dir).await {
+        match crate::input::portal::open(source, &dir, cancel).await {
             Ok((r, fd)) => return Ok(Capture::Remote(Arc::new(r), fd)),
+            // Stopped, or nobody there: no second dialog.
+            Err(e) if expected_end(&e) => return Err(e),
             Err(e) => eprintln!("[luchd] {e}; screencast only"),
         }
     }
-    let (sc, session, fd, node) = portal(source).await?;
+    let (sc, session, fd, node) = portal(source, cancel).await?;
     Ok(Capture::Cast(sc, session, fd, node))
 }
 
@@ -2675,7 +2712,32 @@ pub async fn run(
         None
     } else {
         let remote = wants_input && !matches!(crate::input::mode(), "off" | "uinput");
-        Some(capture(t.source, remote).await?)
+        // Asking: the dialog is up. A Stop meanwhile takes it away and frees the slot; nobody answering ends it too.
+        *stats.lock().unwrap() =
+            json!({"state": "asking", "waiting_for": "the screen-sharing dialog on this computer"});
+        let cancel = tokio::sync::Notify::new();
+        let asked = capture(t.source, remote, &cancel);
+        tokio::pin!(asked);
+        let captured = loop {
+            tokio::select! {
+                c = &mut asked => break c,
+                c = ctl.recv() => match c {
+                    Some(Ctl::Stop) | None => cancel.notify_one(),
+                    Some(Ctl::Join(_, tx)) => {
+                        let _ = tx.send(Err("the show has not started yet".into()));
+                    }
+                    Some(Ctl::Leave(_, tx)) => {
+                        let _ = tx.send(Err("the show has not started yet".into()));
+                    }
+                },
+            }
+        };
+        *stats.lock().unwrap() = json!({});
+        match captured {
+            Ok(c) => Some(c),
+            Err(e) if e == PORTAL_STOPPED => return Ok("stopped before the screen was chosen"),
+            Err(e) => return Err(e),
+        }
     });
     let _mode = if t.kms && t.mirror169 {
         switch_to_16x9(size.width).await
@@ -3306,6 +3368,28 @@ mod tests {
             other.contains("gstreamer1.0-pulseaudio (its name on Debian)"),
             "{other}"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dialog_nobody_answers_ends_with_words() {
+        let never = tokio::sync::Notify::new();
+        let r = dialog(
+            std::future::pending::<ashpd::Result<()>>(),
+            &never,
+            PORTAL_WAIT,
+        )
+        .await;
+        assert_eq!(r.err(), Some(PORTAL_UNANSWERED));
+        assert!(expected_end(PORTAL_UNANSWERED) && expected_end(PORTAL_STOPPED));
+        let stop = tokio::sync::Notify::new();
+        stop.notify_one(); // a Stop that came before the wait is not lost
+        let r = dialog(
+            std::future::pending::<ashpd::Result<()>>(),
+            &stop,
+            PORTAL_WAIT,
+        )
+        .await;
+        assert_eq!(r.err(), Some(PORTAL_STOPPED));
     }
 
     #[test]
