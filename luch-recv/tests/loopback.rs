@@ -613,6 +613,9 @@ async fn a_paired_session_is_sealed_and_its_picture_and_sound_decoded() {
     assert!(!s["decoder"].as_str().unwrap().is_empty(), "{s}");
     assert_eq!(s["lost"], 2, "the forged frames count as lost: {s}");
     assert!(s["fps"].as_u64() > Some(10), "{s}");
+    // Each picture shown as soon as it is decoded: a decoder that kept one back (GStreamer's hardware H.264
+    // decoders before 1.30, without luch_proto::h264) would be a frame, 33 ms, late.
+    assert!(s["decode_ms"].as_f64().unwrap() < 20.0, "{s}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

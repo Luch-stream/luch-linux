@@ -115,6 +115,9 @@ pub struct Video {
     pipeline: gst::Pipeline,
     src: gst_app::AppSrc,
     pub shown: Arc<Shown>,
+    /// H.264: each SPS is told the stream has no reordering (luch_proto::h264), or GStreamer's hardware decoders
+    /// keep a picture back.
+    avc: bool,
 }
 
 impl Video {
@@ -193,11 +196,17 @@ impl Video {
             pipeline,
             src,
             shown,
+            avc: codec == AVC,
         })
     }
 
     pub fn push(&self, au: &[u8]) {
-        let _ = self.src.push_buffer(gst::Buffer::from_slice(au.to_vec()));
+        let au = self
+            .avc
+            .then(|| luch_proto::h264::low_delay_access_unit(au))
+            .flatten()
+            .unwrap_or_else(|| au.to_vec());
+        let _ = self.src.push_buffer(gst::Buffer::from_slice(au));
     }
 
     pub fn error(&self) -> Option<(String, bool)> {
