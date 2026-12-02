@@ -897,11 +897,16 @@ class LuchToggle extends QuickMenuToggle {
             this._section.addMenuItem(item);
         }
         if (u?.setcap && u.setcap !== this._capGiven) {
-            // Right after an update started here the dialog comes by itself, once; else it waits for a tap.
+            // Right after an update started here the dialog comes by itself, once; after one luchd made by itself
+            // (nothing shown), a notification says so once with the button; the menu keeps the entry either way.
             if (this._updating) {
                 this._updating = false;
                 this._allowFast(u.setcap);
             } else {
+                if (this._capAsked !== u.setcap) {
+                    this._capAsked = u.setcap;
+                    askQuestion(U.setcapTitle, U.setcapBody, [[U.setcapAllow, () => this._allowFast(u.setcap)]]);
+                }
                 this._section.addAction(U.setcap, () => this._allowFast(u.setcap));
             }
         }

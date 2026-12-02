@@ -2856,6 +2856,12 @@ async fn start_mirror(
     if st.lock().await.mirrors.contains_key(id) {
         return Err(fdo::Error::Failed(format!("already mirroring to {id}")));
     }
+    // The fast mode without its permission would only fail a moment later, in luch-kms' words.
+    if kms {
+        if let Some(why) = mirror::kms_permission_missing() {
+            return Err(fdo::Error::AccessDenied(why));
+        }
+    }
     let (c, r, welcome) = {
         let s = st.lock().await;
         // Receivers are named after rooms and people: none of these names goes into a crash report.

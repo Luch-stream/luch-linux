@@ -16,6 +16,9 @@ export function words(ru) {
         failed: 'Луч не обновился',
         howTitle: v => `Как обновить Луч до ${v}`,
         setcap: 'Разрешить быстрый режим снова (спросит пароль)',
+        setcapTitle: 'Луч обновился: быстрому режиму снова нужен пароль',
+        setcapBody: 'Обновление заменило помощника быстрого режима, и его право читать экран нужно дать снова. Остальные режимы работают.',
+        setcapAllow: 'Разрешить',
         setcapFailed: 'Быстрый режим не разрешён: остальные режимы работают',
         check: 'Проверять обновления',
     } : {
@@ -29,6 +32,9 @@ export function words(ru) {
         failed: 'Luch was not updated',
         howTitle: v => `How to update Luch to ${v}`,
         setcap: 'Allow the fast mode again (asks for the password)',
+        setcapTitle: 'Luch was updated: the fast mode needs your password again',
+        setcapBody: 'The update replaced the fast mode\'s helper, and its permission to read the screen must be given again. The other modes work.',
+        setcapAllow: 'Allow',
         setcapFailed: 'The fast mode is not allowed: the other modes work',
         check: 'Look for updates',
     };

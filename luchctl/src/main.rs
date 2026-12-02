@@ -1720,6 +1720,8 @@ mod tests {
     struct FakeLuchd {
         fail: bool,
         showing: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        /// The sources Mirror was asked for.
+        asked: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     }
 
     #[zbus::interface(name = "dev.luch.Luch1")]
@@ -1727,9 +1729,10 @@ mod tests {
         async fn mirror(
             &self,
             id: String,
-            _source: String,
+            source: String,
             #[zbus(signal_emitter)] e: zbus::object_server::SignalEmitter<'_>,
         ) {
+            self.asked.lock().unwrap().push(source);
             self.showing
                 .store(true, std::sync::atomic::Ordering::SeqCst);
             if self.fail {
@@ -1778,9 +1781,11 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn mirror_waits_for_the_picture_or_the_failure() {
         for fail in [true, false] {
+            let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let fake = FakeLuchd {
                 fail,
                 showing: Default::default(),
+                asked: asked.clone(),
             };
             let server = zbus::connection::Builder::session()
                 .and_then(|b| b.name("dev.luch.Luch1"))
@@ -1811,6 +1816,21 @@ mod tests {
                 );
             } else {
                 assert_eq!(r, Ok(()));
+                // The source word goes to luchd as it was typed: `mirror tv virtual` is never the fast mode.
+                for (args, want) in [
+                    (&["mirror", "tv", "virtual"][..], "virtual"),
+                    (&["mirror", "tv", "window"], "window"),
+                    (&["mirror", "virtual"], "virtual"),
+                    (&["mirror", "tv"], "fast"),
+                ] {
+                    asked.lock().unwrap().clear();
+                    let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+                    tokio::time::timeout(std::time::Duration::from_secs(10), run(&args))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(asked.lock().unwrap().as_slice(), [want], "{args:?}");
+                }
             }
         }
     }

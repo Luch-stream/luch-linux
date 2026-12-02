@@ -2324,6 +2324,29 @@ impl Grabber {
 
 /// The helper: `LUCH_KMS` (one installed outside a nosuid /home, where file capabilities do not work), else the one
 /// next to luchd, else the PATH's.
+/// Why the fast mode cannot start, before it is tried: luch-kms lost its capability (an update replaced the file,
+/// and setcap needs a password). None when it has it, or runs elsewhere (a `luch-kms --serve`), or is not a file here.
+pub fn kms_permission_missing() -> Option<String> {
+    kms_permission_missing_for(&kms_exe(), kms_socket().is_some())
+}
+
+fn kms_permission_missing_for(exe: &std::path::Path, served: bool) -> Option<String> {
+    if served {
+        return None;
+    }
+    let path = exe
+        .to_str()
+        .filter(|_| exe.is_absolute() && exe.is_file())?;
+    if crate::update::has_cap(path) {
+        return None;
+    }
+    Some(format!(
+        "the fast mode needs its permission again (luch-kms was replaced, by an update or a new install): \
+         \"Allow the fast mode again\" in the Luch menu asks for your password, or run: \
+         sudo setcap cap_sys_admin+ep {path}. The other modes work meanwhile"
+    ))
+}
+
 fn kms_exe() -> std::path::PathBuf {
     std::env::var_os("LUCH_KMS")
         .map(std::path::PathBuf::from)
@@ -3138,7 +3161,20 @@ pub async fn run(
         None
     };
     drop(virtual_setup);
-    eprintln!("[luchd] mirroring to {} ({})", t.name, t.address);
+    eprintln!(
+        "[luchd] mirroring to {} ({}): {}",
+        t.name,
+        t.address,
+        if t.audio_only {
+            "sound only".to_string()
+        } else if t.kms {
+            "fast (luch-kms)".to_string()
+        } else if t.niri_virtual {
+            "virtual (niri)".to_string()
+        } else {
+            format!("portal {:?}", t.source)
+        }
+    );
     // This computer's part of a group: its sound played here as late as the receivers play it.
     let mut local = gs.as_ref().map(|_| crate::in_step::Local::default());
     if let Some(l) = local.as_mut() {
@@ -3697,6 +3733,29 @@ mod tests {
         )
         .await;
         assert_eq!(r.err(), Some(PORTAL_STOPPED));
+    }
+
+    #[test]
+    fn a_luch_kms_without_its_permission_is_said_before_the_show() {
+        let f = std::env::temp_dir().join(format!("luch-kms-nocap-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&f, b"#!/bin/sh\n").unwrap();
+        let why = kms_permission_missing_for(&f, false).unwrap();
+        assert!(why.contains("Allow the fast mode again"), "{why}");
+        assert!(
+            why.contains(&format!("setcap cap_sys_admin+ep {}", f.display())),
+            "{why}"
+        );
+        assert_eq!(
+            kms_permission_missing_for(&f, true),
+            None,
+            "a luch-kms --serve has its own"
+        );
+        assert_eq!(
+            kms_permission_missing_for(std::path::Path::new("luch-kms"), false),
+            None,
+            "not a file here"
+        );
+        let _ = std::fs::remove_file(f);
     }
 
     #[test]
