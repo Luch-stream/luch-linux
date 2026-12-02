@@ -39,7 +39,10 @@ impl Draw<'_> {
                 });
                 self.stop_file(ui, r, "cancel");
             }
-            Casting::Media(playback) => self.player(ui, r, playback),
+            Casting::Media(playback) => {
+                self.player(ui, r, playback);
+                self.volume(ui, r);
+            }
             Casting::Photo => {
                 ui.label(self.texts.t("photo-on"));
                 self.stop_file(ui, r, "stop");
@@ -142,6 +145,50 @@ impl Draw<'_> {
                     self.out.extend(self.model.seek(&r.id, at));
                 }
             });
+        });
+    }
+
+    /// Mute and the level, once the receiver has said it, where it can set it.
+    pub(super) fn volume(&mut self, ui: &mut Ui, r: &Receiver) {
+        let Some(volume) = self.model.volumes.get(&r.id).copied() else {
+            return;
+        };
+        if !r.able("volume") {
+            return;
+        }
+        ui.horizontal(|ui| {
+            let (glyph, name) = if volume.muted {
+                (icon::MUTED, self.texts.t("unmute"))
+            } else {
+                (icon::SPEAKER, self.texts.t("mute"))
+            };
+            let b = widgets::icon_button(ui, glyph, &name);
+            if widgets::named(b, &name, &r.name).clicked() {
+                self.out.extend(self.model.mute(&r.id, !volume.muted));
+            }
+            let dragged = self.view.volume.as_ref().filter(|(id, _)| *id == r.id);
+            let mut level = dragged.map_or(volume.level, |(_, level)| *level);
+            let said = format!("{}: {}", self.texts.t("volume"), r.name);
+            ui.spacing_mut().slider_width = (ui.available_width() - 48.0).max(40.0);
+            ui.visuals_mut().selection.bg_fill = self.p.accent;
+            let slider = ui.add(
+                egui::Slider::new(&mut level, 0..=100)
+                    .show_value(false)
+                    .trailing_fill(true)
+                    .handle_shape(egui::style::HandleShape::Circle),
+            );
+            slider.widget_info(|| WidgetInfo::labeled(Role::Slider, true, &said));
+            ui.label(
+                RichText::new(format!("{level}%"))
+                    .small()
+                    .color(self.p.muted),
+            );
+            if slider.dragged() {
+                self.view.volume = Some((r.id.clone(), level));
+            } else if slider.drag_stopped() || slider.changed() {
+                self.view.volume = None;
+                self.out.extend(self.model.set_volume(&r.id, level));
+            }
         });
     }
 }

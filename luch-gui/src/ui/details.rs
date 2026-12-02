@@ -22,6 +22,7 @@ impl Draw<'_> {
         self.sound(ui, r, &settings);
         self.codec(ui, r, &settings);
         self.size(ui, r, &settings);
+        self.volume(ui, r);
         if self.model.show(&r.id).is_some() {
             let note = RichText::new(self.texts.t("next-show")).small();
             ui.label(note.color(self.p.muted));

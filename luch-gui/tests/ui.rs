@@ -7,7 +7,7 @@ use eframe::egui::{accesskit::Role, Ui};
 use egui_kittest::{kittest::Queryable, Harness};
 use luch_gui::{
     i18n::{Texts, LANGUAGES},
-    media::Playback,
+    media::{Playback, Volume},
     messages::{Command, Event, ReceiverSettings, Request, SenderSettings},
     model::Model,
     pairing::Step,
@@ -133,15 +133,18 @@ fn other_ways_open_under_the_arrow_with_the_receivers_settings() {
     let mut h = window(m, "en");
     assert!(h.query_by_label("One Window: Living room").is_none());
     press(&mut h, "Other ways and settings: Living room");
-    assert_eq!(h.state().sent, [Command::Load("a".into())]);
+    assert_eq!(
+        h.state().sent,
+        [Command::Load("a".into()), Command::LoadVolume("a".into())]
+    );
     press(&mut h, "Off");
     assert_eq!(
-        h.state().sent[1..],
+        h.state().sent[2..],
         [Command::SetAudio("a".into(), "off".into())]
     );
     press(&mut h, "One Window: Living room");
     assert_eq!(
-        h.state().sent[2..],
+        h.state().sent[3..],
         [Command::Mirror(request("a", "window"))]
     );
 }
@@ -337,7 +340,7 @@ fn another_way_is_in_reach_after_a_failure() {
     press(&mut h, "Other ways and settings: Living room");
     press(&mut h, "Pick a Screen: Living room");
     assert_eq!(
-        h.state().sent[1..],
+        h.state().sent[2..],
         [Command::Mirror(request("a", "monitor"))]
     );
 }
@@ -381,4 +384,24 @@ fn a_tv_without_luch_takes_files_only() {
     press(&mut h, "Show a File…: Chromecast");
     let title = "What to show on Chromecast".to_string();
     assert_eq!(h.state().sent, [Command::PickFiles("cast:1".into(), title)]);
+}
+
+#[test]
+fn the_volume_of_a_playing_film() {
+    let mut m = model();
+    let t = Instant::now();
+    let film = r#"{"state":"playing","pos":5,"dur":60}"#;
+    m.apply(Event::Media("a".into(), Playback::parse(film)), t);
+    let volume = Volume {
+        level: 40,
+        muted: false,
+    };
+    m.apply(Event::Volume("a".into(), Some(volume)), t);
+    let mut h = window(m, "en");
+    h.get_by_label("40%");
+    press(&mut h, "Mute: Living room");
+    assert_eq!(
+        h.state().sent,
+        [Command::SetVolume("a".into(), "mute".into())]
+    );
 }

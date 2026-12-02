@@ -81,6 +81,9 @@ pause = Pause
 replay = Play Again
 back-10 = Back 10 Seconds
 forward-10 = Forward 10 Seconds
+volume = Volume
+mute = Mute
+unmute = Unmute
 position = Position
 
 ## Pairing

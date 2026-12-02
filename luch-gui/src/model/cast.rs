@@ -89,10 +89,14 @@ impl Model {
     }
 
     /// `MediaStateChanged`: also for what was sent from elsewhere (`luchctl cast`, a file manager).
-    pub(super) fn media(&mut self, id: &str, playback: Option<Playback>) {
+    pub(super) fn media(&mut self, id: &str, playback: Option<Playback>) -> Vec<Command> {
         match playback {
             Some(playback) => {
-                self.casts.insert(id.into(), Casting::Media(playback));
+                let before = self.casts.insert(id.into(), Casting::Media(playback));
+                // The player shows the volume: read it once, as it starts.
+                if !matches!(before, Some(Casting::Media(_))) {
+                    return vec![Command::LoadVolume(id.into())];
+                }
             }
             None => {
                 if matches!(self.casts.get(id), Some(Casting::Media(_))) {
@@ -100,6 +104,7 @@ impl Model {
                 }
             }
         }
+        Vec::new()
     }
 
     /// Ends what was sent, or gives up sending.

@@ -81,6 +81,9 @@ pause = Пауза
 replay = Сначала
 back-10 = Назад на 10 секунд
 forward-10 = Вперёд на 10 секунд
+volume = Громкость
+mute = Выключить звук
+unmute = Включить звук
 position = Позиция
 
 ## Pairing

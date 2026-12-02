@@ -57,7 +57,7 @@ impl Model {
             Event::Paired(id, answer) => return self.code_answered(&id, answer),
             Event::Connected(id, answer) => return self.connect_answered(&id, answer),
             Event::Cast(id, answer) => return self.cast_answered(&id, answer),
-            Event::Media(id, playback) => self.media(&id, playback),
+            Event::Media(id, playback) => return self.media(&id, playback),
             Event::Volume(id, volume) => match volume {
                 Some(volume) => {
                     self.volumes.insert(id, volume);

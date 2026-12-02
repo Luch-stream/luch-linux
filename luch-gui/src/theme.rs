@@ -33,6 +33,8 @@ pub mod icon {
     pub const FAST_FORWARD: &str = "\u{E6A6}";
     pub const REPLAY: &str = "\u{E038}";
     pub const FOLDER_OPEN: &str = "\u{E256}";
+    pub const SPEAKER: &str = "\u{E44A}";
+    pub const MUTED: &str = "\u{E45C}";
 }
 
 /// The semibold family of the system's font.
