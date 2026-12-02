@@ -40,6 +40,9 @@ sed 's|%%h/.cargo/bin/luchd|%_bindir/luchd|' contrib/luchd.service > %buildroot%
 # Not in the preset: receiving is switched on by its person (GNOME's menu, luchctl receive on).
 sed 's|%%h/.cargo/bin/luch-recv|%_bindir/luch-recv|' contrib/luch-recv.service > %buildroot%_userunitdir/luch-recv.service
 install -Dm644 /dev/stdin %buildroot%_prefix/lib/systemd/user-preset/90-luch.preset <<< 'enable luchd.service'
+# A receiver's pen and gamepads: /dev/uinput for the person at the seat, its module loaded at boot.
+install -Dm644 contrib/udev/60-luch-uinput.rules %buildroot%_prefix/lib/udev/rules.d/60-luch-uinput.rules
+install -Dm644 contrib/udev/luch-uinput.conf %buildroot%_prefix/lib/modules-load.d/luch-uinput.conf
 # "Show on TV" from the file managers (README.md, "From the file manager").
 install -Dm644 assets/luch.svg %buildroot%_iconsdir/hicolor/scalable/apps/luch.svg
 install -Dm644 contrib/file-managers/applications/dev.luch.Show.desktop %buildroot%_desktopdir/dev.luch.Show.desktop
@@ -51,6 +54,10 @@ install -Dm755 contrib/file-managers/dolphin/luch-present.desktop %buildroot%_da
 %post
 # luch-kms reads the scanout framebuffer of other clients, which only a privileged process may do.
 setcap cap_sys_admin+ep %_bindir/luch-kms || :
+# The pen and gamepad rule, now rather than at the next boot.
+modprobe uinput 2>/dev/null || :
+udevadm control --reload 2>/dev/null || :
+udevadm trigger --name-match=uinput 2>/dev/null || :
 
 %files
 %doc README.md
@@ -61,6 +68,8 @@ setcap cap_sys_admin+ep %_bindir/luch-kms || :
 %_userunitdir/luchd.service
 %_userunitdir/luch-recv.service
 %_prefix/lib/systemd/user-preset/90-luch.preset
+%_prefix/lib/udev/rules.d/60-luch-uinput.rules
+%_prefix/lib/modules-load.d/luch-uinput.conf
 %_iconsdir/hicolor/scalable/apps/luch.svg
 %_desktopdir/dev.luch.*.desktop
 %_datadir/nautilus-python/extensions/luch.py
