@@ -4,3 +4,4 @@ pub mod pairing;
 pub mod receivers;
 pub mod sizes;
 pub mod stats;
+pub mod update;
