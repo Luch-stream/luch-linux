@@ -5,7 +5,7 @@ use eframe::egui::{
 };
 
 use super::{widgets, Draw};
-use crate::{pairing::Step, theme::bold};
+use crate::{messages::Request, pairing::Step, theme::bold};
 
 impl Draw<'_> {
     pub(super) fn dialogs(&mut self, ctx: &Context) {
@@ -13,6 +13,48 @@ impl Draw<'_> {
             self.pairing(ctx);
         } else {
             self.view.code.clear();
+        }
+        if let Some(request) = self.view.second.clone() {
+            self.second(ctx, request);
+        }
+    }
+
+    /// Another show is running: switch to the new one, or show on both (luchd can do either).
+    fn second(&mut self, ctx: &Context, request: Request) {
+        let mut done = false;
+        let closed = self.dialog(ctx, |d, ui| {
+            let others: Vec<(String, String)> = d
+                .model
+                .busy_besides(&request.id)
+                .iter()
+                .map(|r| (r.id.clone(), r.name.clone()))
+                .collect();
+            let names: Vec<&str> = others.iter().map(|(_, name)| name.as_str()).collect();
+            ui.label(
+                RichText::new(d.texts.t("second-title"))
+                    .family(bold())
+                    .size(17.0),
+            );
+            let (other, name) = (names.join(", "), d.name_of(&request.id));
+            ui.label(
+                d.texts
+                    .tf("second-text", &[("other", &other), ("name", &name)]),
+            );
+            let switch = widgets::primary(ui, &d.p, &d.texts.t("second-switch")).clicked();
+            let both = widgets::wide(ui, &d.texts.t("second-both")).clicked();
+            if switch {
+                for (id, _) in &others {
+                    d.out.extend(d.model.stop(id));
+                }
+            }
+            if switch || both {
+                d.out.extend(d.model.start(request.clone()));
+                done = true;
+            }
+            done |= widgets::wide(ui, &d.texts.t("cancel")).clicked();
+        });
+        if done || closed {
+            self.view.second = None;
         }
     }
 

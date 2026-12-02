@@ -13,7 +13,7 @@ use eframe::egui::{self, Frame, Margin, TextureHandle, Ui};
 
 use crate::{
     i18n::Texts,
-    messages::Command,
+    messages::{Command, Request},
     model::Model,
     theme::{icon, Palette},
 };
@@ -25,6 +25,8 @@ pub struct View {
     pub open: BTreeSet<String>,
     /// The digits typed into the pairing dialog.
     pub code: String,
+    /// A show asked for while another is running, waiting for the person to say what to do.
+    pub second: Option<Request>,
 }
 
 /// One frame's drawing.

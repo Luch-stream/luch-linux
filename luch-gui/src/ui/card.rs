@@ -137,7 +137,11 @@ impl Draw<'_> {
 
     fn start(&mut self, r: &Receiver, source: &str) {
         let request = self.model.request(&r.id, source);
-        self.out.extend(self.model.start(request));
+        if self.model.busy_besides(&r.id).is_empty() {
+            self.out.extend(self.model.start(request));
+        } else {
+            self.view.second = Some(request);
+        }
     }
 
     /// The sources besides the main one.
