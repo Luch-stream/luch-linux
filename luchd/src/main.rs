@@ -2948,6 +2948,40 @@ async fn start_mirror(
         }
         None => codec,
     };
+    // The sound is one stream too: in a format every receiver with sound plays (PCM for the iOS app, which has no
+    // Opus). One that plays none of it goes without sound, and says so here.
+    let mut group = group;
+    let target_plays = limits::plays(&welcome);
+    let primary_sound = group.as_ref().is_none_or(|g| g.primary.audio()) && audio.is_some();
+    let sound = {
+        let mut lists: Vec<&[&'static str]> = Vec::new();
+        if primary_sound {
+            lists.push(&target_plays);
+        }
+        for m in group.iter().flat_map(|g| &g.members) {
+            if m.who.audio() && m.audio.is_some() {
+                lists.push(&m.plays);
+            }
+        }
+        limits::agree(&lists).unwrap_or(limits::OPUS)
+    };
+    let audio = match limits::in_codec(audio.clone(), sound, &target_plays) {
+        None if primary_sound => {
+            eprintln!("[luchd] {}: plays no {sound}: no sound for it", r.name);
+            None
+        }
+        a => a.or(audio),
+    };
+    for m in group.iter_mut().flat_map(|g| &mut g.members) {
+        let before = m.audio.is_some();
+        m.audio = limits::in_codec(m.audio.take(), sound, &m.plays);
+        if before && m.audio.is_none() && m.who.audio() {
+            eprintln!(
+                "[luchd] {}: plays no {sound}: no sound for it in the group",
+                m.who.name
+            );
+        }
+    }
     let (left_tx, mut left_rx) = mpsc::unbounded_channel::<String>();
     let gid = group.as_ref().map(|g| g.id.clone());
     let target = mirror::Target {
@@ -2962,6 +2996,7 @@ async fn start_mirror(
         niri_virtual,
         mirror169,
         audio,
+        sound,
         audio_only,
         input: (input::mode() != "off").then(|| input::Config {
             dbus: conn.clone(),
@@ -3170,6 +3205,7 @@ fn group_member(s: &State, mid: &str, role: String) -> fdo::Result<mirror::Membe
             .map_err(|_| fdo::Error::Failed(format!("not IPv4: {}", r.address)))?,
         ifname: r.ifname.clone(),
         audio: limits::start_audio("on", w, mirror::AUDIO_FRAME_MS),
+        plays: limits::plays(w),
         cmd: c.cmd.clone(),
         events: c.events.subscribe(),
         shows: p::session::CODECS
