@@ -22,6 +22,7 @@ mod quiet;
 mod report_send;
 mod reports;
 mod sync;
+mod tray;
 mod tv;
 mod update;
 mod volume;
@@ -1791,6 +1792,7 @@ impl Luch {
 }
 
 async fn changed(conn: &Connection) {
+    tray::changed();
     if let Ok(e) = SignalEmitter::new(conn, p::DBUS_PATH) {
         let _ = Luch::receivers_changed(&e).await;
     }
@@ -2095,6 +2097,86 @@ fn plays(state: &Value) -> bool {
         state["state"].as_str(),
         Some("stopped" | "ended" | "error" | "idle")
     )
+}
+
+/// What is shown for someone right now, for the tray icon: the screens first, a group as one, then the files.
+async fn shown(st: Shared, tvs: Arc<tv::Tvs>) -> Vec<tray::Show> {
+    let show = |id: &str, name: String, screen| tray::Show {
+        id: id.to_string(),
+        name,
+        screen,
+    };
+    let casting = tvs.playing().await;
+    let s = st.lock().await;
+    let name = |id: &str| match s.found.get(id) {
+        Some(r) => r.name.clone(),
+        None => tvs.device(id).map_or_else(|| id.to_string(), |d| d.name),
+    };
+    let by_name = |ids: &mut Vec<&String>| {
+        ids.sort_by_key(|id| (name(id), id.to_string()));
+        ids.dedup();
+    };
+    let mut out: Vec<tray::Show> = Vec::new();
+    let mut screens: Vec<&String> = s.mirrors.keys().collect();
+    by_name(&mut screens);
+    let mut groups: HashMap<&str, usize> = HashMap::new();
+    for id in screens {
+        let group = s.groups.get(id).map(String::as_str);
+        match group.and_then(|g| groups.get(g)) {
+            Some(&at) => {
+                out[at].name = format!("{}, {}", out[at].name, name(id));
+            }
+            None => {
+                if let Some(g) = group {
+                    groups.insert(g, out.len());
+                }
+                out.push(show(id, name(id), true));
+            }
+        }
+    }
+    let mut files: Vec<&String> = s
+        .playing
+        .iter()
+        .filter(|(_, state)| plays(state))
+        .map(|(id, _)| id)
+        .chain(&s.stills)
+        .chain(&casting)
+        .filter(|id| !s.mirrors.contains_key(*id))
+        .collect();
+    by_name(&mut files);
+    out.extend(files.into_iter().map(|id| show(id, name(id), false)));
+    out
+}
+
+/// The tray icon, and what its menu asks for, done by the same methods D-Bus callers use.
+fn start_tray(conn: &Connection, st: Shared, tvs: Arc<tv::Tvs>) {
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+    if !tray::wanted(&desktop, std::path::Path::new("/.flatpak-info").exists()) {
+        return;
+    }
+    let (stop, mut stops) = mpsc::unbounded_channel::<tray::Show>();
+    let what = move || shown(st.clone(), tvs.clone());
+    tokio::spawn(tray::run(what, stop, update::locale()));
+    let conn = conn.clone();
+    tokio::spawn(async move {
+        while let Some(show) = stops.recv().await {
+            let Ok(luch) = conn
+                .object_server()
+                .interface::<_, Luch>(p::DBUS_PATH)
+                .await
+            else {
+                continue;
+            };
+            let luch = luch.get().await;
+            let done = match show.screen {
+                true => luch.stop_mirror(show.id).await,
+                false => luch.stop_cast(show.id, &conn).await,
+            };
+            if let Err(e) = done {
+                eprintln!("[luchd] stop from the tray: {e}");
+            }
+        }
+    });
 }
 
 /// Whether anything is shown for someone right now.
@@ -2840,6 +2922,7 @@ async fn follow_players(st: Shared, conn: Connection) {
 }
 
 async fn media_changed(conn: &Connection, id: &str, state: &Value) {
+    tray::changed();
     if let Ok(e) = SignalEmitter::new(conn, p::DBUS_PATH) {
         let _ = Luch::media_state_changed(&e, id, &state.to_string()).await;
     }
@@ -4136,6 +4219,7 @@ async fn serve() -> Result<(), Box<dyn Error>> {
         p::RECEIVER_TYPE
     );
     tokio::spawn(follow_players(st.clone(), conn.clone()));
+    start_tray(&conn, st.clone(), tvs.clone());
     tokio::spawn(check_updates(conn.clone(), upd, st.clone(), tvs.clone()));
     {
         // The volume keys while a session sends this computer's sound: to the receivers in a session.
@@ -4410,6 +4494,41 @@ mod tests {
             .playing
             .insert("tv".into(), json!({"state": "ended"}));
         assert!(!busy(&st, &tvs).await);
+    }
+
+    /// The tray names each show once: a group as one, a receiver that mirrors not again for what it holds.
+    #[tokio::test]
+    async fn the_tray_lists_screens_then_files_and_a_group_once() {
+        let st = crate::Shared::default();
+        let tvs = crate::tv::Tvs::new();
+        let (tx, _rx) = mpsc::channel(1);
+        {
+            let mut s = st.lock().await;
+            for id in ["hall", "bedroom", "desk"] {
+                s.mirrors.insert(id.into(), tx.clone());
+            }
+            s.groups.insert("hall".into(), "g".into());
+            s.groups.insert("bedroom".into(), "g".into());
+            s.stills.insert("hall".into());
+            s.stills.insert("kitchen".into());
+            s.playing.insert("attic".into(), json!({"state": "paused"}));
+            s.playing.insert("cellar".into(), json!({"state": "ended"}));
+        }
+        let list: Vec<(String, String, bool)> = shown(st, tvs)
+            .await
+            .into_iter()
+            .map(|s| (s.id, s.name, s.screen))
+            .collect();
+        let want = [
+            ("bedroom", "bedroom, hall", true),
+            ("desk", "desk", true),
+            ("attic", "attic", false),
+            ("kitchen", "kitchen", false),
+        ];
+        assert_eq!(
+            list,
+            want.map(|(i, n, s)| (i.to_string(), n.to_string(), s))
+        );
     }
 
     fn temp_dir(what: &str) -> std::path::PathBuf {

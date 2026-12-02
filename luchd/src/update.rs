@@ -151,13 +151,18 @@ pub fn kind() -> Kind {
     kind_of(&exe, m.as_deref(), Path::new("/"))
 }
 
-/// Russian for a Russian desktop, English otherwise (as the GNOME extension).
-pub fn ru() -> bool {
+/// The desktop's language, as the environment names it ("uk_UA.UTF-8"); empty without one.
+pub fn locale() -> String {
     ["LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE"]
         .iter()
         .filter_map(|k| std::env::var(k).ok())
         .find(|v| !v.is_empty())
-        .is_some_and(|v| v.starts_with("ru"))
+        .unwrap_or_default()
+}
+
+/// Russian for a Russian desktop, English otherwise (as the GNOME extension).
+pub fn ru() -> bool {
+    locale().starts_with("ru")
 }
 
 /// What the latest release offers for this computer.
