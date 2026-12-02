@@ -3291,7 +3291,7 @@ pub async fn run(
             }
             msg = bus.next() => match msg.as_ref().map(|m| m.view()) {
                 Some(gst::MessageView::Error(err))
-                    if !t.kms && gs.is_none() && format_lost(&err) && restarts.allow(std::time::Instant::now()) =>
+                    if !t.kms && gs.is_none() && format_lost(err) && restarts.allow(std::time::Instant::now()) =>
                 {
                     // The portal's stream changed its format (a window resized, an on-screen keyboard came up) and
                     // pipewiresrc did not agree on the new one: the same stream, started again, negotiates afresh.
@@ -3359,9 +3359,15 @@ fn fit_shape(the_box: Size, shared: (i32, i32)) -> Size {
     }
     let even = |v: f64| ((v / 2.0).round() as u32 * 2).max(2);
     if w / h > bw / bh {
-        Size { width: the_box.width, height: even(bw * h / w) }
+        Size {
+            width: the_box.width,
+            height: even(bw * h / w),
+        }
     } else {
-        Size { width: even(bh * w / h), height: the_box.height }
+        Size {
+            width: even(bh * w / h),
+            height: the_box.height,
+        }
     }
 }
 
@@ -3400,11 +3406,26 @@ mod tests {
 
     #[test]
     fn the_picture_keeps_the_shape_of_what_is_shared() {
-        let b = Size { width: 1920, height: 1080 };
+        let b = Size {
+            width: 1920,
+            height: 1080,
+        };
         // a 16:10 laptop screen into a 16:9 box: bars at the sides
-        assert_eq!(fit_shape(b, (1920, 1200)), Size { width: 1728, height: 1080 });
+        assert_eq!(
+            fit_shape(b, (1920, 1200)),
+            Size {
+                width: 1728,
+                height: 1080
+            }
+        );
         // a wide window: bars above and below
-        assert_eq!(fit_shape(b, (2000, 800)), Size { width: 1920, height: 768 });
+        assert_eq!(
+            fit_shape(b, (2000, 800)),
+            Size {
+                width: 1920,
+                height: 768
+            }
+        );
         // the same shape (a 4K 16:9 screen) keeps the box
         assert_eq!(fit_shape(b, (3840, 2160)), b);
         // nonsense from the portal changes nothing
@@ -3427,16 +3448,38 @@ mod tests {
         gst::init().unwrap();
         let src = gst::ElementFactory::make("fakesrc").build().unwrap();
         let msg = |e: gst::glib::Error, debug: &str| {
-            gst::message::Error::builder_from_error(e).src(&src).debug(debug).build()
+            gst::message::Error::builder_from_error(e)
+                .src(&src)
+                .debug(debug)
+                .build()
         };
-        let neg = msg(gst::glib::Error::new(gst::StreamError::Failed, "Internal data stream error."),
-                      "streaming stopped, reason not-negotiated (-4)");
-        let fmt = msg(gst::glib::Error::new(gst::StreamError::Format, "no format"), "");
-        let pw = msg(gst::glib::Error::new(gst::ResourceError::Failed, "stream error: Format negotiation failed"), "");
-        let gone = msg(gst::glib::Error::new(gst::ResourceError::Failed, "stream error: no more input formats"), "");
+        let neg = msg(
+            gst::glib::Error::new(gst::StreamError::Failed, "Internal data stream error."),
+            "streaming stopped, reason not-negotiated (-4)",
+        );
+        let fmt = msg(
+            gst::glib::Error::new(gst::StreamError::Format, "no format"),
+            "",
+        );
+        let pw = msg(
+            gst::glib::Error::new(
+                gst::ResourceError::Failed,
+                "stream error: Format negotiation failed",
+            ),
+            "",
+        );
+        let gone = msg(
+            gst::glib::Error::new(
+                gst::ResourceError::Failed,
+                "stream error: no more input formats",
+            ),
+            "",
+        );
         for (m, want) in [(neg, true), (fmt, true), (pw, true), (gone, false)] {
-            let gst::MessageView::Error(e) = m.view() else { unreachable!() };
-            assert_eq!(format_lost(&e), want, "{:?}", e.error());
+            let gst::MessageView::Error(e) = m.view() else {
+                unreachable!()
+            };
+            assert_eq!(format_lost(e), want, "{:?}", e.error());
         }
     }
 
