@@ -108,12 +108,17 @@ impl Draw<'_> {
             self.view.settings = false;
         }
         if self.nothing_to_list(ui) {
+            // Nobody listed, but a TV that is off can still be turned on.
+            if self.model.service == Some(true) {
+                self.off(ui);
+            }
             return;
         }
         self.fast_mode_off(ui);
         for receiver in self.model.receivers.clone() {
             self.receiver(ui, &receiver);
         }
+        self.off(ui);
     }
 
     /// An update replaced the fast mode's helper, which lost its right with it.

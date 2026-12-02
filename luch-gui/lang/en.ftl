@@ -109,6 +109,11 @@ forget = Forget Pairing…
 forget-title = Forget { $name }?
 forget-text = The next time, it will show a code again.
 forget-yes = Forget
+off-heading = Turned off
+turn-on = Turn On
+waking = Turning on…
+learn = Learn the Remote
+learning = Press the power key on the TV's remote.
 
 ## Pairing
 

@@ -7,7 +7,7 @@ use eframe::egui::{accesskit::Role, Ui};
 use egui_kittest::{kittest::Queryable, Harness};
 use luch_gui::{
     i18n::{Texts, LANGUAGES},
-    known::Info,
+    known::{Info, Known},
     media::{Playback, Volume},
     messages::{Command, Event, Pick, ReceiverSettings, Request, SenderSettings},
     model::Model,
@@ -520,4 +520,20 @@ fn a_tv_is_turned_off_and_forgotten_after_asking() {
             Command::LoadInfo("a".into())
         ]
     );
+}
+
+#[test]
+fn a_tv_that_is_off_is_turned_on_from_below_the_list() {
+    let mut m = model();
+    let off = Known {
+        id: "c".into(),
+        name: "Kitchen".into(),
+        wake: vec!["wol".into()],
+        ..Known::default()
+    };
+    m.apply(Event::Known(vec![off]), Instant::now());
+    let mut h = window(m, "en");
+    press(&mut h, "Turn On: Kitchen");
+    h.get_by_label("Turning on…");
+    assert_eq!(h.state().sent, [Command::Wake("c".into())]);
 }

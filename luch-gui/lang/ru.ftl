@@ -109,6 +109,11 @@ forget = Забыть сопряжение…
 forget-title = Забыть «{ $name }»?
 forget-text = В следующий раз он снова покажет код.
 forget-yes = Забыть
+off-heading = Выключенные
+turn-on = Включить
+waking = Включаю…
+learn = Запомнить пульт
+learning = Нажмите кнопку питания на пульте ТВ.
 
 ## Pairing
 
