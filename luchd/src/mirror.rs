@@ -94,6 +94,8 @@ pub struct Group {
     /// The target's own part: its id (for its correction), role and correction.
     pub primary: MemberId,
     pub members: Vec<Member>,
+    /// AirPlay devices playing the sound with it, their sessions open (airplay/group.rs).
+    pub speakers: Vec<crate::airplay::group::Speaker>,
 }
 
 /// Who a member is and what it presents.
@@ -2540,6 +2542,14 @@ impl GroupState {
         k
     }
 
+    /// An AirPlay device (airplay/group.rs): no control channel, no stats of its own to report; it needs D to be
+    /// `NEED_MS` at least, from the start.
+    fn add_speaker(&mut self, who: MemberId) -> usize {
+        let k = self.push(who, None);
+        self.reports[k].need_ms = Some(crate::airplay::group::NEED_MS);
+        k
+    }
+
     /// The number of the member playing with this receiver id.
     fn find(&self, id: &str) -> Option<usize> {
         (0..self.who.len()).find(|k| self.present[*k] && self.who[*k].id == id)
@@ -2635,6 +2645,23 @@ impl GroupState {
     }
 }
 
+/// Once a second: the group's D (`GroupState::tick`), and what each AirPlay member plays at from it (D plus its
+/// offset); the group's stats with each AirPlay member's own numbers.
+fn tick_group(
+    g: &mut GroupState,
+    speakers: &crate::airplay::group::Speakers,
+    video: &Tx,
+    audio: &Tx,
+    local_need: Option<f64>,
+) -> Value {
+    let mut s = g.tick(video, audio, local_need);
+    for k in speakers.members() {
+        speakers.set_delay(k, g.d.1, g.offsets[k].0);
+    }
+    speakers.decorate(&mut s);
+    s
+}
+
 /// The role a receiver joining a running group plays: the one asked for, or by default a speaker in a group of sound
 /// only and the picture with its sound otherwise. Refused when the group cannot give it that (no picture to show, or
 /// a codec it cannot decode).
@@ -2676,6 +2703,13 @@ pub enum Ctl {
     Join(Member, tokio::sync::oneshot::Sender<Result<(), String>>),
     /// A member (by receiver id) leaves; answered with whether it was the last, which ends the group.
     Leave(String, tokio::sync::oneshot::Sender<Result<bool, String>>),
+    /// An AirPlay device joins the group as a speaker, its session open; answered once it is in, or with why not.
+    JoinAirPlay(
+        crate::airplay::group::Speaker,
+        tokio::sync::oneshot::Sender<Result<(), String>>,
+    ),
+    /// A member's correction (ms, `SetOffset`): kept in the group's stats and applied at once.
+    Offset(String, f64),
 }
 
 /// A receiver that answered its start: it is given its sockets in the session's loop.
@@ -2739,6 +2773,10 @@ pub async fn run(
                     Some(Ctl::Leave(_, tx)) => {
                         let _ = tx.send(Err("the show has not started yet".into()));
                     }
+                    Some(Ctl::JoinAirPlay(_, tx)) => {
+                        let _ = tx.send(Err("the show has not started yet".into()));
+                    }
+                    Some(Ctl::Offset(..)) => {}
                 },
             }
         };
@@ -2781,6 +2819,10 @@ pub async fn run(
         fps: FPS,
     });
     let mut group = t.group;
+    let first_speakers = group
+        .as_mut()
+        .map(|g| std::mem::take(&mut g.speakers))
+        .unwrap_or_default();
     // In a group the target sends its sound only when its role has sound (PROTOCOL.md 4k).
     let primary_audio = group.as_ref().is_none_or(|g| g.primary.audio());
     let mut start = control::start(video.as_ref(), t.audio.as_ref().filter(|_| primary_audio));
@@ -2994,6 +3036,19 @@ pub async fn run(
     // A group's members: their events in one stream, tagged with the member's number (1..; 0 is the target).
     let (member_tx, mut member_rx) = mpsc::channel::<(usize, Value)>(64);
     let mut gs = group.map(|g| GroupState::new(g, member_tx));
+    // Its AirPlay members: their sound off the tee, at the group's moments (airplay/group.rs).
+    let mut speakers = crate::airplay::group::Speakers::default();
+    if let Some(g) = gs.as_mut() {
+        for sp in first_speakers {
+            let (name, k) = (sp.who.name.clone(), g.add_speaker(sp.who.clone()));
+            if let Err(e) = speakers.add(&p, k, sp, g.events.clone()) {
+                eprintln!("[luchd] {name}: cannot play in the group: {e}");
+                if let Some(id) = g.leave(k, &video, &audio) {
+                    let _ = t.left.send(id);
+                }
+            }
+        }
+    }
     // Receivers joining the running group, once they answered their start.
     let (joined_tx, mut joined) = mpsc::channel::<Joined>(4);
     let video_block = start["video"].clone();
@@ -3054,7 +3109,7 @@ pub async fn run(
                     if let Some(l) = local.as_mut() {
                         l.follow(&p);
                     }
-                    all["group"] = g.tick(&video, &audio, local.as_ref().and_then(|l| l.need()));
+                    all["group"] = tick_group(g, &speakers, &video, &audio, local.as_ref().and_then(|l| l.need()));
                     all["group"]["sound_only"] = json!(t.audio_only);
                     if let Some(l) = local.as_mut() {
                         all["group"]["local"] = l.apply(g.d.1);
@@ -3109,6 +3164,10 @@ pub async fn run(
                     };
                     let stop = Cmd::Send(json!({"t": "stop"}));
                     let _ = match g.cmd(k) {
+                        _ if speakers.has(k) => {
+                            speakers.remove(k);
+                            Ok(())
+                        }
                         Some(c) => c.send(stop).await,
                         None => cmd.send(stop).await,
                     };
@@ -3124,6 +3183,43 @@ pub async fn run(
                     let _ = reply.send(Ok(last));
                     if last {
                         break Ok("the last receiver left the group");
+                    }
+                }
+                Some(Ctl::JoinAirPlay(sp, reply)) => {
+                    let Some(g) = gs.as_mut() else {
+                        let _ = reply.send(Err("not playing in a group".into()));
+                        continue;
+                    };
+                    if g.find(&sp.who.id).is_some() {
+                        let _ = reply.send(Err(format!("{} is in the group already", sp.who.name)));
+                        continue;
+                    }
+                    // It plays from the next second's D on, which its own need is part of already.
+                    let (name, k) = (sp.who.name.clone(), g.add_speaker(sp.who.clone()));
+                    match speakers.add(&p, k, sp, g.events.clone()) {
+                        Ok(()) => {
+                            eprintln!("[luchd] {name} joined the group (AirPlay, audio)");
+                            let _ = reply.send(Ok(()));
+                        }
+                        Err(e) => {
+                            g.leave(k, &video, &audio);
+                            let _ = reply.send(Err(format!("{name}: {e}")));
+                        }
+                    }
+                }
+                Some(Ctl::Offset(id, ms)) => {
+                    let Some(g) = gs.as_mut() else { continue };
+                    let Some(k) = g.find(&id) else { continue };
+                    g.offsets[k].0 = ms;
+                    if speakers.has(k) {
+                        speakers.set_delay(k, g.d.1, ms);
+                    } else {
+                        let msg = Cmd::Send(json!({"t": "offset", "ms": ms}));
+                        match g.cmd(k) {
+                            Some(c) => { let _ = c.send(msg).await; }
+                            None if k == 0 && primary_in => { let _ = cmd.send(msg).await; }
+                            None => {}
+                        }
                     }
                 }
                 Some(Ctl::Stop) | None => {
@@ -3272,6 +3368,7 @@ pub async fn run(
                 }
                 Some("stop") | Some("_closed") => {
                     // A member left by itself: the others go on without it; the last one out ends the group.
+                    speakers.remove(k);
                     let Some(g) = gs.as_mut() else { continue };
                     if let Some(id) = g.leave(k, &video, &audio) {
                         eprintln!("[luchd] group member {id} left: {v}");
@@ -3322,6 +3419,7 @@ pub async fn run(
     for c in gs.iter().flat_map(|g| g.others()) {
         let _ = c.send(Cmd::Send(json!({"t": "stop"}))).await;
     }
+    speakers.stop_all().await;
     let _ = p.set_state(gst::State::Null);
     if let Some(k) = kms {
         k.stop();
@@ -3886,6 +3984,7 @@ mod tests {
                 floor_ms: 150.0,
                 primary,
                 members: vec![spk],
+                speakers: vec![],
             },
             tx,
         );
@@ -3931,6 +4030,304 @@ mod tests {
         g.leave(3, &video, &audio);
         g.leave(2, &video, &audio);
         assert_eq!(g.playing(), 0, "the last one out: the group ends");
+    }
+
+    /// The sound of a group as a Luch receiver gets it (pts and D in each frame's header) and as an AirPlay device
+    /// does (the RTP frames, and the syncs naming each one's NTP time): for every 10 ms step of a test signal, the
+    /// receiver's moment (pts + D on the pipeline's clock) and the device's (from its sync, on the clock it follows).
+    struct Heard {
+        /// Per step k: the receiver's frame's pts (µs) and D (0.1 ms).
+        luch: Arc<Mutex<std::collections::BTreeMap<u32, (u32, u16)>>>,
+    }
+
+    /// The fractional RTP frame (from the first) of each rising step to `10 k` in big-endian stereo PCM: where it
+    /// crosses the middle between `10 (k - 1)` and `10 k`.
+    fn steps(pcm: &[u8]) -> Vec<(u32, f64)> {
+        let v: Vec<f64> = pcm
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|f| i16::from_be_bytes([f[0], f[1]]) as f64)
+            .collect();
+        let mut out = Vec::new();
+        for i in 1..v.len() {
+            let (a, b) = (v[i - 1], v[i]);
+            let k = ((b + 5.0) / 10.0).floor();
+            let c = 10.0 * k - 5.0;
+            if k >= 1.0 && a < c && b >= c {
+                out.push((k as u32, (i - 1) as f64 + (c - a) / (b - a)));
+            }
+        }
+        out
+    }
+
+    /// An AirPlay member of a group against the fake device, a Luch receiver against a socket, the sound from a test
+    /// pipeline with the group's tee: the device plays every frame when the receiver presents it, within 1 ms, as D
+    /// rises when it joins, as D rises again for a receiver that needs more, and with its own offset; it leaves and
+    /// the receiver plays on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_airplay_speaker_plays_each_frame_when_the_receivers_present_it() {
+        use crate::airplay::{
+            fake::{self, Fake},
+            group::{Speaker, Speakers},
+            session::{Auth, Options, Proto, Session, Target},
+        };
+        gst::init().unwrap();
+        let p = gst::parse::launch(&format!(
+            "appsrc name=src is-live=true format=time \
+               caps=audio/x-raw,format=S16LE,rate=48000,channels=2,layout=interleaved \
+             ! tee name={} ! queue ! appsink name=a sync=false",
+            crate::in_step::TEE
+        ))
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        let (rx, d) = pair();
+        let video = Arc::new(Tx::udp(KIND_VIDEO, vec![]));
+        let audio = Arc::new(Tx::udp(KIND_AUDIO, vec![d.of_member("tv")]));
+        wire(
+            &p,
+            video.clone(),
+            audio.clone(),
+            Arc::new(IdrGate::new(IDR_COOLDOWN)),
+            Size::default(),
+            luch_proto::session::AVC,
+        );
+        p.set_state(gst::State::Playing).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        // The receiver: each step's frame, its pts and D.
+        let heard = Heard {
+            luch: Arc::default(),
+        };
+        let (luch, stop2) = (heard.luch.clone(), stop.clone());
+        rx.set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let collector = std::thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            let mut frames = 0u32;
+            while !stop2.load(Ordering::Relaxed) {
+                let Ok(n) = rx.recv(&mut buf) else { continue };
+                if n < HEADER + 2 || buf[1] & F_CONFIG != 0 || buf[2..4] != [0, 0] {
+                    continue;
+                }
+                frames += 1;
+                let pts = u32::from_be_bytes(buf[12..16].try_into().unwrap());
+                let d = u16::from_be_bytes([buf[22], buf[23]]);
+                let k = i16::from_le_bytes([buf[HEADER], buf[HEADER + 1]]) as u32 / 10;
+                luch.lock().unwrap().insert(k, (pts, d));
+            }
+            frames
+        });
+        // The capture: 10 ms buffers, step k at the value 10 k, timestamped as a live source does, in real time.
+        let src = p
+            .by_name("src")
+            .unwrap()
+            .downcast::<gst_app::AppSrc>()
+            .unwrap();
+        let (pc, stop3) = (p.clone(), stop.clone());
+        let pusher = std::thread::spawn(move || {
+            let rt0 = pc.current_running_time().unwrap();
+            let mut k = 0u64;
+            while !stop3.load(Ordering::Relaxed) && k < 3000 {
+                let v = (k * 10) as i16;
+                let mut b = Vec::with_capacity(1920);
+                for _ in 0..960 {
+                    b.extend_from_slice(&v.to_le_bytes());
+                }
+                let mut buf = gst::Buffer::from_mut_slice(b);
+                {
+                    let bm = buf.get_mut().unwrap();
+                    bm.set_pts(rt0 + gst::ClockTime::from_mseconds(10 * k));
+                    bm.set_duration(gst::ClockTime::from_mseconds(10));
+                }
+                if src.push_buffer(buf).is_err() {
+                    break;
+                }
+                k += 1;
+                let due = rt0 + gst::ClockTime::from_mseconds(10 * k);
+                let now = pc.current_running_time().unwrap();
+                if due > now {
+                    std::thread::sleep(Duration::from_nanos((due - now).nseconds()));
+                }
+            }
+        });
+        // Our clock against the pipeline's: the moment of a running time.
+        use std::time::Instant;
+        let (i0, r0) = (Instant::now(), p.current_running_time().unwrap());
+        let rt_us = |i: Instant| -> f64 {
+            let us = r0.useconds() as f64;
+            if i >= i0 {
+                us + i.duration_since(i0).as_secs_f64() * 1e6
+            } else {
+                us - i0.duration_since(i).as_secs_f64() * 1e6
+            }
+        };
+
+        let (member_tx, _member_rx) = mpsc::channel(8);
+        let mut g = GroupState::new(
+            Group {
+                id: "g".into(),
+                timeline: 1,
+                mode: crate::sync::Mode::Watching,
+                tolerance_ms: 20.0,
+                floor_ms: 150.0,
+                primary: MemberId {
+                    id: "tv".into(),
+                    name: "TV".into(),
+                    role: "audio".into(),
+                    offset_ms: 0.0,
+                },
+                members: vec![],
+                speakers: vec![],
+            },
+            member_tx,
+        );
+        let mut speakers = Speakers::default();
+        let s = tick_group(&mut g, &speakers, &video, &audio, None);
+        assert_eq!(s["d_audio_ms"], 150.0);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        // The AirPlay device joins: D rises to what it needs, for everyone, before it gets its first sound.
+        let f = Fake::start(fake::Config {
+            lose: None,
+            ..Default::default()
+        })
+        .await;
+        let target = Target {
+            name: "Fake speaker".into(),
+            addr: f.addr,
+            ifname: None,
+            proto: Proto::AirPlay2,
+            flags: 0,
+            password: false,
+            auth_setup: false,
+            our_id: "02:00:00:00:00:01".into(),
+            our_name: "Luch test".into(),
+        };
+        let session = Session::start(&target, &Auth::None, &Options::default())
+            .await
+            .ok()
+            .unwrap();
+        let who = MemberId {
+            id: "airplay:0011223344aa".into(),
+            name: "Fake speaker".into(),
+            role: "audio".into(),
+            offset_ms: 0.0,
+        };
+        let k = g.add_speaker(who.clone());
+        speakers
+            .add(&p, k, Speaker::start(who, session), g.events.clone())
+            .unwrap();
+        let s = tick_group(&mut g, &speakers, &video, &audio, None);
+        assert_eq!(s["d_audio_ms"], 310.0, "300 ms for the device, 10 above");
+        let ticks = |n: u32| async move {
+            for _ in 0..n {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        };
+        ticks(5).await;
+        let s = tick_group(&mut g, &speakers, &video, &audio, None);
+        let m = &s["members"][1];
+        assert_eq!(
+            (
+                m["id"].as_str(),
+                m["role"].as_str(),
+                m["need_ms"].as_f64(),
+                m["offset_ms"].as_f64()
+            ),
+            (
+                Some("airplay:0011223344aa"),
+                Some("audio"),
+                Some(300.0),
+                Some(0.0)
+            )
+        );
+        assert_eq!(m["airplay"]["delay_ms"], 310, "{s}");
+        assert_eq!(m["airplay"]["timed"], "pts");
+
+        // A receiver needs more: D rises for all; the device follows with a FLUSH.
+        g.report(0, &json!({"t": "stats", "need_ms": 400.0}));
+        let s = tick_group(&mut g, &speakers, &video, &audio, None);
+        assert_eq!(s["d_audio_ms"], 410.0);
+        ticks(5).await;
+        // Its own offset: later by 25 ms than the group.
+        g.offsets[k].0 = 25.0;
+        tick_group(&mut g, &speakers, &video, &audio, None);
+        ticks(5).await;
+
+        // It leaves: its session ends, the receiver plays on.
+        let before = heard.luch.lock().unwrap().len();
+        speakers.remove(k);
+        g.leave(k, &video, &audio);
+        ticks(2).await;
+        stop.store(true, Ordering::Relaxed);
+        pusher.join().unwrap();
+        collector.join().unwrap();
+        p.set_state(gst::State::Null).unwrap();
+        assert!(
+            heard.luch.lock().unwrap().len() > before + 20,
+            "the receiver played on"
+        );
+
+        let l = f.log.lock().unwrap();
+        assert!(l.teardown, "the device was let go");
+        assert_eq!(l.bad_packets, 0);
+        assert_eq!(l.marked.len(), 3, "the start and two jumps");
+        assert_eq!(l.flushes.len(), 2, "{:?}", l.flushes);
+        let flush_rtp: Vec<u32> = l.marked[1..].iter().map(|s| l.audio[s].0).collect();
+        let (rtp_first, pcm) = l.pcm();
+        let syncs: Vec<(u32, u64)> = l
+            .syncs
+            .iter()
+            .map(|s| {
+                (
+                    u32::from_be_bytes(s[4..8].try_into().unwrap()).wrapping_sub(rtp_first),
+                    u64::from_be_bytes(s[8..16].try_into().unwrap()),
+                )
+            })
+            .collect();
+        let luch = heard.luch.lock().unwrap();
+        let near_a_jump = |n: f64| {
+            flush_rtp
+                .iter()
+                .any(|r| (n - r.wrapping_sub(rtp_first) as f64).abs() < 0.08 * 44100.0)
+        };
+        let (mut checked, mut by_d) = (0, std::collections::BTreeMap::<(u16, i32), u32>::new());
+        for (step, n) in steps(&pcm) {
+            let Some(&(pts, d)) = luch.get(&step) else {
+                continue;
+            };
+            // Away from the moments D changed: the two branches take a new D a frame or two apart.
+            let same_d = [step.saturating_sub(5), step + 5]
+                .iter()
+                .all(|s| luch.get(s).is_none_or(|x| x.1 == d));
+            // Not the first 10 ms either: the resampler's start is no step of the signal.
+            if !same_d || near_a_jump(n) || n < 441.0 {
+                continue;
+            }
+            let offset_ms = if n >= flush_rtp[1].wrapping_sub(rtp_first) as f64 {
+                25
+            } else {
+                0
+            };
+            // The device's moment: the last sync at or before this frame, at the nominal rate from there.
+            let Some(&(sr, ntp)) = syncs.iter().rev().find(|(r, _)| (*r as f64) <= n) else {
+                continue;
+            };
+            let at = l.instant_of(ntp) + Duration::from_secs_f64((n - sr as f64) / 44100.0);
+            let want_us = pts as f64 + d as f64 * 100.0 + offset_ms as f64 * 1000.0;
+            let off_ms = (rt_us(at) - want_us) / 1000.0;
+            assert!(
+                off_ms.abs() < 1.0,
+                "step {step} (D {d}, offset {offset_ms}): the device plays it {off_ms:.3} ms off"
+            );
+            checked += 1;
+            *by_d.entry((d, offset_ms)).or_default() += 1;
+        }
+        assert!(checked >= 150, "only {checked} steps checked: {by_d:?}");
+        for want in [(3100, 0), (4100, 0), (4100, 25)] {
+            assert!(by_d.get(&want).is_some_and(|n| *n >= 30), "{by_d:?}");
+        }
     }
 
     #[test]

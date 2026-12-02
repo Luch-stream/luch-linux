@@ -7,6 +7,7 @@
 //! else AirPlay 1 (RAOP). No video: mirroring needs Apple's FairPlay, which is not ours.
 
 pub mod capture;
+pub mod group;
 mod hap;
 mod md5;
 mod plist;
@@ -17,7 +18,7 @@ mod srp;
 mod tlv;
 
 #[cfg(test)]
-mod fake;
+pub(crate) mod fake;
 #[cfg(test)]
 mod tests;
 

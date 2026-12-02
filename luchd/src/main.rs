@@ -192,6 +192,7 @@ async fn forget_member(st: &Shared, id: &str, session: &mpsc::Sender<mirror::Ctl
         s.groups.remove(id);
         s.stats.remove(id);
         s.sources.remove(id);
+        s.airplay.remove(id);
     }
 }
 
@@ -718,21 +719,43 @@ impl Luch {
                 "two or more receivers, one role each".into(),
             ));
         }
-        for id in &ids {
+        // AirPlay devices are speakers of it; the first Luch receiver leads (it shows the picture).
+        let (mut luch, mut air) = (Vec::new(), Vec::new());
+        for (id, role) in ids.into_iter().zip(roles) {
+            match self.group_airplay(&id).await {
+                Some(d) if air.iter().any(|a: &tv::Device| a.id == d.id) => {
+                    return Err(fdo::Error::InvalidArgs(format!("{} twice", d.name)));
+                }
+                Some(d) => {
+                    airplay_role(&d.name, &role)?;
+                    air.push(d);
+                }
+                None => luch.push((id, role)),
+            }
+        }
+        if luch.is_empty() {
+            return Err(fdo::Error::NotSupported(
+                "a group needs a Luch receiver; AirPlay devices play in it as speakers".into(),
+            ));
+        }
+        for (id, _) in &luch {
             if !self.st.lock().await.conns.contains_key(id) {
                 self.connect(id.clone(), conn).await?;
             }
         }
+        let mut speakers = Vec::new();
+        for d in &air {
+            // A session that does not open (pairing asked, refused) ends the others it opened: they are dropped.
+            speakers.push(airplay_speaker(&self.st, conn, d, &self.sender_id, &self.host).await?);
+        }
+        let (first, role) = luch.remove(0);
         let group = GroupRequest {
-            role: roles[0].clone(),
-            members: ids[1..]
-                .iter()
-                .cloned()
-                .zip(roles[1..].iter().cloned())
-                .collect(),
+            role,
+            members: luch,
             mode,
+            speakers,
         };
-        start_mirror(&self.st, conn, &ids[0], &source, (0, 0), Some(group)).await
+        start_mirror(&self.st, conn, &first, &source, (0, 0), Some(group)).await
     }
 
     /// Puts a receiver into a running group (PROTOCOL.md 4k): `member` names the group by any receiver in it. The
@@ -750,6 +773,9 @@ impl Luch {
             return Err(fdo::Error::InvalidArgs(format!(
                 "role video|audio|both, not {role}"
             )));
+        }
+        if let Some(d) = self.group_airplay(&id).await {
+            return self.add_airplay(member, d, role, conn).await;
         }
         let ctl = {
             let s = self.st.lock().await;
@@ -860,7 +886,19 @@ impl Luch {
             in_step::offset_changed();
             return Ok(());
         }
-        if self.st.lock().await.mirrors.contains_key(&id) {
+        // In a group: the group applies it (an AirPlay device's delay, a receiver's offset message) and shows it.
+        let group = {
+            let s = self.st.lock().await;
+            s.groups
+                .contains_key(&id)
+                .then(|| s.mirrors.get(&id).cloned())
+                .flatten()
+        };
+        if let Some(ctl) = group {
+            let _ = ctl.send(mirror::Ctl::Offset(id, ms)).await;
+        } else if self.st.lock().await.conns.contains_key(&id)
+            && self.st.lock().await.mirrors.contains_key(&id)
+        {
             self.send_to(&id, json!({"t": "offset", "ms": ms})).await?;
         }
         Ok(())
@@ -1762,6 +1800,76 @@ impl Luch {
 }
 
 impl Luch {
+    /// The AirPlay device a group's member `id` names: an `airplay:` id, or a row that is no Luch receiver and has
+    /// an AirPlay way.
+    async fn group_airplay(&self, id: &str) -> Option<tv::Device> {
+        if id.starts_with("airplay:") {
+            return self.tvs.device(id).filter(|d| d.kind == tv::Kind::AirPlay);
+        }
+        self.airplay_way(id).await
+    }
+
+    /// `AddToGroup` of an AirPlay device: a speaker of the group `member` plays in, from the group's next D on.
+    async fn add_airplay(
+        &self,
+        member: String,
+        d: tv::Device,
+        role: String,
+        conn: &Connection,
+    ) -> fdo::Result<()> {
+        if !role.is_empty() {
+            airplay_role(&d.name, &role)?;
+        }
+        let id = d.id.clone();
+        let ctl = {
+            let s = self.st.lock().await;
+            if !s.groups.contains_key(&member) {
+                return Err(fdo::Error::InvalidArgs(format!(
+                    "{member} is not playing in a group"
+                )));
+            }
+            s.mirrors[&member].clone()
+        };
+        let sp = airplay_speaker(&self.st, conn, &d, &self.sender_id, &self.host).await?;
+        let asks = sp.asks.clone();
+        {
+            let mut s = self.st.lock().await;
+            // Busy from now on: a second join of it, or a show of its own, is refused meanwhile.
+            if s.mirrors.contains_key(&id) {
+                return Err(fdo::Error::Failed(format!(
+                    "{} is playing already: stop it first",
+                    d.name
+                )));
+            }
+            s.mirrors.insert(id.clone(), ctl.clone());
+        }
+        let (tx, rx) = oneshot::channel();
+        let failed = match ctl.send(mirror::Ctl::JoinAirPlay(sp, tx)).await {
+            Err(_) => Some("the group ended".to_string()),
+            Ok(()) => match timeout(Duration::from_secs(10), rx).await {
+                Ok(Ok(Ok(()))) => None,
+                Ok(Ok(Err(e))) => Some(e),
+                Ok(Err(_)) => Some("the group ended".to_string()),
+                Err(_) => Some(format!("{} did not answer", d.name)),
+            },
+        };
+        let mut s = self.st.lock().await;
+        if let Some(e) = failed {
+            s.mirrors.remove(&id);
+            return Err(fdo::Error::Failed(e));
+        }
+        let gid = s.groups[&member].clone();
+        s.groups.insert(id.clone(), gid);
+        if let Some(stats) = s.stats.get(&member).cloned() {
+            s.stats.insert(id.clone(), stats);
+        }
+        s.sources.insert(id.clone(), "audio".into());
+        s.airplay.insert(id, asks);
+        drop(s);
+        changed(conn).await;
+        Ok(())
+    }
+
     /// The AirPlay device of row `id`, when that row is no Luch receiver and has an AirPlay way.
     async fn airplay_way(&self, id: &str) -> Option<tv::Device> {
         let groups = self.groups().await;
@@ -2897,6 +3005,8 @@ struct GroupRequest {
     role: String,
     members: Vec<(String, String)>,
     mode: sync::Mode,
+    /// AirPlay devices as speakers, their sessions open.
+    speakers: Vec<airplay::group::Speaker>,
 }
 
 async fn start_mirror(
@@ -2997,7 +3107,12 @@ async fn start_mirror(
         .map_err(|_| fdo::Error::Failed(format!("not IPv4: {}", r.address)))?;
     let (group, member_ids) = match group {
         Some(g) => {
-            let ids = g.members.iter().map(|(i, _)| i.clone()).collect::<Vec<_>>();
+            let ids = g
+                .members
+                .iter()
+                .map(|(i, _)| i.clone())
+                .chain(g.speakers.iter().map(|s| s.who.id.clone()))
+                .collect::<Vec<_>>();
             (
                 Some(build_group(st, id, &r.name, &welcome, g, audio_only).await?),
                 ids,
@@ -3005,6 +3120,12 @@ async fn start_mirror(
         }
         None => (None, Vec::new()),
     };
+    // Its AirPlay speakers take SetVolume like a device playing by itself.
+    let air: Vec<(String, AirAsks)> = group
+        .iter()
+        .flat_map(|g| g.speakers.iter())
+        .map(|s| (s.who.id.clone(), s.asks.clone()))
+        .collect();
     // A group's picture is one stream: in a codec every member that shows it decodes in hardware.
     let codec = match &group {
         Some(g) => {
@@ -3061,6 +3182,10 @@ async fn start_mirror(
             if let Some(gid) = &gid {
                 s.groups.insert(m.to_string(), gid.clone());
             }
+        }
+        for (m, asks) in air {
+            s.sources.insert(m.clone(), "audio".into());
+            s.airplay.insert(m, asks);
         }
         if s.lab.as_ref().is_some_and(|l| l.id == id) {
             let _ = c
@@ -3139,6 +3264,7 @@ async fn start_mirror(
                 s.stats.remove(m);
                 s.sources.remove(m);
                 s.groups.remove(m);
+                s.airplay.remove(m);
             }
             ours
         };
@@ -3153,6 +3279,20 @@ async fn start_mirror(
 }
 
 // ---------- AirPlay (airplay/) ----------
+
+/// An AirPlay device in a group plays the sound: role `audio` (`both` is taken as that), never the picture.
+fn airplay_role(name: &str, role: &str) -> fdo::Result<()> {
+    match role {
+        "audio" | "both" => Ok(()),
+        _ => Err(fdo::Error::NotSupported(format!(
+            "{name} is an AirPlay device: it plays the sound of a group (role audio), not its picture"
+        ))),
+    }
+}
+
+/// An AirPlay device playing by itself is no group: one starts with `MirrorGroup`, with a Luch receiver in it.
+const ALONE: &str = "this AirPlay device plays by itself, not in a group: start a group with a Luch receiver and it \
+                     (`luchctl group watch <receiver> <device>=audio --source audio`)";
 
 /// How long after it is heard here an AirPlay device plays each sound frame (`LUCH_AIRPLAY_DELAY_MS`, else 500 ms:
 /// AirPlay asks for 250 ms at least, and Wi-Fi may hold a packet back).
@@ -3208,16 +3348,17 @@ async fn airplay_refusal(
     }
 }
 
-/// `Mirror(id, "audio")` to an AirPlay device: this computer's sound plays there until `StopMirror`, the device
-/// ends it or goes away. Registered as a show (`Receivers`, `Stats`, `StopMirror`), its volume through `SetVolume`.
-async fn start_airplay(
+/// Opens an AirPlay session to `d` (pairing as kept, or as it asks: a code or a password is told as pairing), its
+/// sound played `o.delay` after it is heard here until it is given a group's.
+async fn open_airplay(
     st: &Shared,
     conn: &Connection,
-    d: tv::Device,
+    d: &tv::Device,
     sender_id: &str,
     host: &str,
-) -> fdo::Result<()> {
-    use airplay::session::{Auth, Fail, Options, Session};
+    o: &airplay::session::Options,
+) -> fdo::Result<airplay::session::Session> {
+    use airplay::session::{Auth, Fail, Session};
     let id = d.id.clone();
     let tv::Control::AirPlay(info) = &d.control else {
         return Err(fdo::Error::Failed(format!(
@@ -3225,24 +3366,20 @@ async fn start_airplay(
             d.name
         )));
     };
-    if st.lock().await.mirrors.contains_key(&id) {
-        return Err(fdo::Error::Failed(format!("already playing to {}", d.name)));
-    }
-    let target = airplay::target(&d, info, sender_id, host).ok_or_else(|| {
+    let target = airplay::target(d, info, sender_id, host).ok_or_else(|| {
         fdo::Error::NotSupported(format!(
             "{} takes only FairPlay-encrypted sound, which is Apple's: it cannot play from here",
             d.name
         ))
     })?;
     let dir = config_dir().map_err(|e| fdo::Error::Failed(e.to_string()))?;
-    let o = Options {
-        delay: airplay_delay(),
-        volume: None,
-    };
     let mut auth = airplay::auth(&dir, &id);
-    let session = loop {
-        match Session::start(&target, &auth, &o).await {
-            Ok(s) => break s,
+    loop {
+        match Session::start(&target, &auth, o).await {
+            Ok(s) => {
+                st.lock().await.pairing.remove(&id);
+                return Ok(s);
+            }
             // It was reset or forgot us: the kept pairing goes, and it is asked as a stranger once more.
             Err(Fail::Unpaired(why)) if matches!(auth, Auth::Paired(_)) => {
                 eprintln!(
@@ -3257,7 +3394,62 @@ async fn start_airplay(
                 return Err(airplay_refusal(st, conn, &id, &d.name, e).await);
             }
         }
+    }
+}
+
+/// An AirPlay device as a speaker of a group (airplay/group.rs): its session open, with its saved correction.
+async fn airplay_speaker(
+    st: &Shared,
+    conn: &Connection,
+    d: &tv::Device,
+    sender_id: &str,
+    host: &str,
+) -> fdo::Result<airplay::group::Speaker> {
+    if st.lock().await.mirrors.contains_key(&d.id) {
+        return Err(fdo::Error::Failed(format!(
+            "{} is playing already: stop it first",
+            d.name
+        )));
+    }
+    let o = airplay::session::Options {
+        delay: Duration::from_millis(airplay::group::NEED_MS as u64),
+        volume: None,
     };
+    let session = open_airplay(st, conn, d, sender_id, host, &o).await?;
+    eprintln!(
+        "[luchd] {}: AirPlay sound for a group ({}, {})",
+        d.name,
+        session.proto.as_str(),
+        session.how
+    );
+    let who = mirror::MemberId {
+        id: d.id.clone(),
+        name: d.name.clone(),
+        role: "audio".into(),
+        offset_ms: offset(&d.id),
+    };
+    Ok(airplay::group::Speaker::start(who, session))
+}
+
+/// `Mirror(id, "audio")` to an AirPlay device: this computer's sound plays there until `StopMirror`, the device
+/// ends it or goes away. Registered as a show (`Receivers`, `Stats`, `StopMirror`), its volume through `SetVolume`.
+async fn start_airplay(
+    st: &Shared,
+    conn: &Connection,
+    d: tv::Device,
+    sender_id: &str,
+    host: &str,
+) -> fdo::Result<()> {
+    use airplay::session::Options;
+    let id = d.id.clone();
+    if st.lock().await.mirrors.contains_key(&id) {
+        return Err(fdo::Error::Failed(format!("already playing to {}", d.name)));
+    }
+    let o = Options {
+        delay: airplay_delay(),
+        volume: None,
+    };
+    let session = open_airplay(st, conn, &d, sender_id, host, &o).await?;
     let (capture, pcm) = tokio::task::spawn_blocking(airplay::capture::start)
         .await
         .map_err(|e| fdo::Error::Failed(e.to_string()))?
@@ -3271,7 +3463,6 @@ async fn start_airplay(
         s.stats.insert(id.clone(), stats.clone());
         s.sources.insert(id.clone(), "audio".into());
         s.airplay.insert(id.clone(), asks.clone());
-        s.pairing.remove(&id);
     }
     eprintln!(
         "[luchd] {}: AirPlay sound ({}, {}, {} ms late)",
@@ -3290,15 +3481,15 @@ async fn start_airplay(
                     let _ = asks.send((airplay::session::Ask::Stop, tx)).await;
                 }
                 mirror::Ctl::Join(_, r) => {
-                    let _ = r.send(Err(
-                        "an AirPlay device plays alone, not in a group yet".into()
-                    ));
+                    let _ = r.send(Err(ALONE.into()));
+                }
+                mirror::Ctl::JoinAirPlay(_, r) => {
+                    let _ = r.send(Err(ALONE.into()));
                 }
                 mirror::Ctl::Leave(_, r) => {
-                    let _ = r.send(Err(
-                        "an AirPlay device plays alone, not in a group yet".into()
-                    ));
+                    let _ = r.send(Err(ALONE.into()));
                 }
+                mirror::Ctl::Offset(..) => {}
             }
         }
     });
@@ -3434,6 +3625,7 @@ async fn build_group(
             offset_ms: offset(id),
         },
         members,
+        speakers: g.speakers,
     })
 }
 
