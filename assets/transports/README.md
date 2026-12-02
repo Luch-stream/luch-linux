@@ -67,8 +67,8 @@ what the app talks to.
 |---|---|---|
 | GNOME extension | `gnome-extension/luch@toxblh.github.io/icons/` | `symbolic/`; the words in `ways.js` (a test keeps them equal to `ways.json`) |
 | luchctl | `luchctl/src/ways.rs` | the words, `include_str!` of `ways.json` |
-| Mac, iOS (luch-mac) | `Sources/LuchUI/Resources/Ways/`, `ways.json` | template PNGs, the same `ways.json` |
-| Windows (luch-win) | `assets/ways/` | coloured PNGs, the same `ways.json` |
+| Mac, iOS (luch-mac) | `Sources/LuchWays/WaysData.swift` | `Tools/gen-ways.py` writes `ways.json` and the symbolic paths into Swift; drawn as template images (no resource bundle) |
+| Windows (luch-win) | `assets/ways/`, `src/ways.rs` | coloured PNGs, the same `ways.json` (`include_str!`) |
 | Android (luch-android) | `res/drawable/ic_way_*.xml`, `ic_badge_*.xml`, `res/values*/ways.xml` | VectorDrawables, the words as string resources |
 
 After a change here: run `build.py`, then copy to each app (each repository's README of its copy says the paths) and
