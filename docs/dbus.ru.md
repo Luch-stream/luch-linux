@@ -36,6 +36,23 @@ DLNA. `Devices` говорит вид и все способы; опция `tran
 приходит как `media_state` в `MediaState`/`MediaStateChanged`, как у приёмника Луча; по DLNA его спрашивают раз в
 секунду. Громкость — `SetVolume`, пока он играет для нас.
 
+### Устройства AirPlay
+
+Колонки и телевизоры AirPlay, Apple TV, HomePod и Mac с включённым «Приёмником AirPlay» (mDNS `_airplay._tcp` и
+`_raop._tcp` через Avahi, id `airplay:<id устройства>`, вид `airplay`, после DLNA) принимают звук этого компьютера:
+`Mirror(id, "audio")` играет его там, как показ только звука на приёмник Луча, до `StopMirror`; в `Receivers` оно
+числится показывающим, `Stats` даёт его числа, `SetVolume` (и клавиши громкости) — его громкость. Больше ничего:
+другие источники — `NotSupported` (экрану нужен FairPlay, он только у Apple), как и `Connect` и `Cast`. Телевизор с
+DLNA или Cast и AirPlay — одна строка, названная лучшим способом; `Mirror(id, "audio")` на ней идёт через AirPlay.
+AirPlay 2, где устройство спаривается по-HomeKit, иначе AirPlay 1 (RAOP): [airplay.md](airplay.md).
+
+Устройство, которое просит код (Apple TV показывает 4 цифры) или свой пароль, отвечает на `Mirror` ошибкой
+`AccessDenied` («... asks for pairing: type the code it shows (`luchctl pair <id>`)», «... asks for its AirPlay
+password: ...») и сигналом `PairChanged` (`step` `code` или `password`); `Pair(id, code)` с кодом или паролем
+спаривает, пара хранится в `~/.config/luch/airplay.json`, и следующему `Mirror` ничего не нужно. Устройство, которое
+не пускает этот компьютер (Mac, у которого «Разрешить AirPlay для» — «Текущий пользователь»), объясняется с
+настройкой, которую нужно поменять; занятое — `Failed`.
+
 ## Методы
 
 ### `Receivers() → a(sssssqbb)`
@@ -56,8 +73,9 @@ DLNA. `Devices` говорит вид и все способы; опция `tran
 ### `Devices() → s`
 
 Все строки `Receivers` в JSON и как до них дотянуться: `id`, `name`, `model`, `address`, `kind` (`luch`, `cast`,
-`dlna`: используемый способ), `can` (что он умеет: `mirror`, `media`, `photo`, `doc`, `apps`, `volume`, `subs`,
-`rate`), `control_ms` (примерно сколько команда идёт до экрана) и `transports` (все способы к этому телевизору,
+`dlna`, `airplay`: используемый способ), `can` (что он умеет: `mirror`, `media`, `photo`, `doc`, `apps`, `volume`,
+`subs`, `rate` и `audio`: звук этого компьютера через AirPlay, в том числе на строке, которую называет другой способ),
+`control_ms` (примерно сколько команда идёт до экрана) и `transports` (все способы к этому телевизору,
 лучший первым, как `{"kind","id"}`).
 
 ### `Refresh()`

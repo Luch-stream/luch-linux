@@ -53,6 +53,25 @@ show documents or open its YouTube app from here (`Mirror` and `Connect` fail wi
 as `media_state` in `MediaState`/`MediaStateChanged` like a Luch receiver's, polled once a second over DLNA. Its
 volume can be set with `SetVolume` while it plays for us.
 
+### AirPlay devices
+
+AirPlay speakers, TVs, Apple TVs, HomePods and Macs with "AirPlay Receiver" on (mDNS `_airplay._tcp` and
+`_raop._tcp` through Avahi, ids `airplay:<device id>`, kind `airplay`, after DLNA) take this computer's sound:
+`Mirror(id, "audio")` plays it there, as the audio-only show to a Luch receiver, until `StopMirror`; it shows as
+mirroring in `Receivers`, `Stats` has its numbers, `SetVolume` (and the volume keys) its volume. Nothing else: other
+sources fail with `NotSupported` (the screen needs Apple's FairPlay), so do `Connect` and `Cast`. A TV that speaks
+DLNA or Cast and AirPlay is one row named by the better way; `Mirror(id, "audio")` on it goes over AirPlay.
+AirPlay 2 where the device pairs the HomeKit way, else AirPlay 1 (RAOP): [airplay.md](airplay.md).
+
+A device that asks for a code (an Apple TV shows 4 digits) or its password answers `Mirror` with `AccessDenied`
+("... asks for pairing: type the code it shows (`luchctl pair <id>`)", "... asks for its AirPlay password: ...") and
+`PairChanged` (`step` `code` or `password`); `Pair(id, code)` with the code or the password pairs, the pairing is kept
+in `~/.config/luch/airplay.json`, and the next `Mirror` needs nothing. A device that refuses this computer (a Mac whose
+"Allow AirPlay for" is "Current User") is told with the setting to change; a busy one with `Failed`.
+Its `Stats`: `sender` (`fps`: packets a second, `mbps`) and `airplay`: `proto` (`airplay2` or `raop`), `pairing`
+(`transient`, `paired`, `raop`), `delay_ms` (how long after it is heard here each sound plays), `margin_ms` (how early
+the newest packet went out), `packets`, `resent`, `timing_asks` (the device's clock requests) and `volume`.
+
 ## Methods
 
 ### `Receivers() → a(sssssqbb)`
@@ -73,8 +92,9 @@ Returns every known receiver as a tuple:
 ### `Devices() → s`
 
 Every row of `Receivers` as JSON, with how luchd reaches it: `id`, `name`, `model`, `address`, `kind` (`luch`,
-`cast`, `dlna`: the way used), `can` (what that way does: `mirror`, `media`, `photo`, `doc`, `apps`, `volume`, `subs`,
-`rate`), `control_ms` (about how long a command takes to show on the TV) and `transports` (every way to this TV, best
+`cast`, `dlna`, `airplay`: the way used), `can` (what that way does: `mirror`, `media`, `photo`, `doc`, `apps`,
+`volume`, `subs`, `rate`, and `audio`: this computer's sound over AirPlay, also on a row whose other way names it),
+`control_ms` (about how long a command takes to show on the TV) and `transports` (every way to this TV, best
 first, as `{"kind","id"}`).
 
 ```json

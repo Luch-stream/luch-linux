@@ -49,7 +49,8 @@ a TV and a speaker group: two rows). The best way names the row and is used:
 2. **Google Cast**: state pushed to us at once, subtitles, speed; a slower start.
 3. **DLNA**: on almost every TV, but state polled once a second, one speed, subtitles only on some TVs.
 
-AirPlay (media) would come between Cast and DLNA, Roku after DLNA; neither is built yet. `Devices` gives each row's
+AirPlay takes this computer's sound (built: [airplay.md](airplay.md)) and comes after DLNA; AirPlay media (a link
+the TV fetches) would come between Cast and DLNA, Roku after DLNA; neither is built yet. `Devices` gives each row's
 kind, what it can do and `control_ms`; `Cast` takes `"transport":"luch"|"cast"|"dlna"` to choose another way by
 hand (not shown in the front-ends on purpose).
 
@@ -68,7 +69,9 @@ live MPEG-TS is a last resort with seconds of delay.
 - `cast::Server`, which every TV fetches from, now also answers `getcontentFeatures.dlna.org` and
   `transferMode.dlna.org`, adds Samsung's `CaptionInfo.sec`, sends CORS to a page that asks and answers its `OPTIONS`
   preflight, and serves SubRip as WebVTT to a Chromecast.
-- Not yet: AirPlay, Roku, YouTube through DIAL, DLNA's `GetProtocolInfo` check before casting, GENA events, pinning a
+- AirPlay audio: `_airplay._tcp` and `_raop._tcp`, this computer's sound with `Mirror(id, "audio")`
+  ([airplay.md](airplay.md)).
+- Not yet: AirPlay media, Roku, YouTube through DIAL, DLNA's `GetProtocolInfo` check before casting, GENA events, pinning a
   Chromecast's certificate.
 
 ## Tested without hardware
