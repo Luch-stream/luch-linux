@@ -717,12 +717,12 @@ pub fn in_step_volume_target() -> Option<String> {
 static MUTE_SESSIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// Of those, the group sessions (this computer plays in step with them).
 static IN_STEP_SESSIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-struct MuteSession {
+pub(crate) struct MuteSession {
     group: bool,
 }
 
 impl MuteSession {
-    fn start(group: bool) -> Self {
+    pub(crate) fn start(group: bool) -> Self {
         MUTE_SESSIONS.fetch_add(1, Ordering::SeqCst);
         if group {
             IN_STEP_SESSIONS.fetch_add(1, Ordering::SeqCst);

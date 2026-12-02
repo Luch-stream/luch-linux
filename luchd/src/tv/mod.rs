@@ -5,6 +5,9 @@
 //!
 //! When one TV speaks several of these, the best is used (`Kind` is ordered by rank); a caller may name another
 //! with the `transport` option.
+//!
+//! AirPlay devices (airplay/) are in the list too, found over `_airplay._tcp` and `_raop._tcp`: they take this
+//! computer's sound (`Mirror(id, "audio")`), nothing else yet, so they come last.
 
 pub mod castv2;
 pub mod dlna;
@@ -31,12 +34,13 @@ use tokio::sync::{mpsc, oneshot, watch, Notify};
 
 /// How luchd talks to a TV, best first: Luch (its own receiver: mirroring, the lowest latency, everything), then
 /// Google Cast (state pushed to us, subtitles, speed, about 2 s to start), then DLNA (state polled once a second,
-/// subtitles only on some TVs, one speed).
+/// subtitles only on some TVs, one speed), then AirPlay (this computer's sound only).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Kind {
     Luch,
     Cast,
     Dlna,
+    AirPlay,
 }
 
 impl Kind {
@@ -45,11 +49,12 @@ impl Kind {
             Kind::Luch => "luch",
             Kind::Cast => "cast",
             Kind::Dlna => "dlna",
+            Kind::AirPlay => "airplay",
         }
     }
 
     pub fn parse(s: &str) -> Option<Kind> {
-        [Kind::Luch, Kind::Cast, Kind::Dlna]
+        [Kind::Luch, Kind::Cast, Kind::Dlna, Kind::AirPlay]
             .into_iter()
             .find(|k| k.as_str() == s)
     }
@@ -62,6 +67,7 @@ impl Kind {
             ],
             Kind::Cast => &["media", "photo", "volume", "subs", "rate"],
             Kind::Dlna => &["media", "photo", "volume", "subs"],
+            Kind::AirPlay => &["audio", "volume"],
         }
     }
 
@@ -72,6 +78,8 @@ impl Kind {
             Kind::Luch => 30,
             Kind::Cast => 150,
             Kind::Dlna => 600,
+            // A volume step: one RTSP request on the open session.
+            Kind::AirPlay => 100,
         }
     }
 }
@@ -79,7 +87,7 @@ impl Kind {
 /// A TV found on the network that is not (only) a Luch receiver.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Device {
-    /// "dlna:<UDN>" or "cast:<id>": stable across restarts, never a Luch UUID.
+    /// "dlna:<UDN>", "cast:<id>" or "airplay:<device id>": stable across restarts, never a Luch UUID.
     pub id: String,
     pub kind: Kind,
     pub name: String,
@@ -98,6 +106,8 @@ pub enum Control {
         rendering: Option<(String, String)>,
     },
     Cast,
+    /// Its announcements, merged: `_airplay._tcp` and `_raop._tcp` come apart.
+    AirPlay(crate::airplay::Info),
 }
 
 // ---------- one list ----------
@@ -163,16 +173,21 @@ pub fn pick<'a>(groups: &'a [Group], id: &str, forced: Option<Kind>) -> Option<&
     }
 }
 
-/// A row of `Devices`: what a front-end needs to show the TV and offer what it can do.
+/// A row of `Devices`: what a front-end needs to show the TV and offer what it can do: what its best way can, and
+/// "audio" when another way (AirPlay) takes this computer's sound.
 pub fn describe(g: &Group) -> Value {
     let best = &g.ways[0];
+    let mut can: Vec<&str> = best.kind.can().to_vec();
+    if !can.contains(&"audio") && g.ways.iter().any(|w| w.kind.can().contains(&"audio")) {
+        can.push("audio");
+    }
     json!({
         "id": best.id,
         "name": best.name,
         "model": best.model,
         "address": best.address,
         "kind": best.kind.as_str(),
-        "can": best.kind.can(),
+        "can": can,
         "control_ms": best.kind.control_ms(),
         "transports": g.ways.iter().map(|w| json!({"kind": w.kind.as_str(), "id": w.id})).collect::<Vec<_>>(),
     })
@@ -185,7 +200,7 @@ pub fn capabilities(d: &Device) -> Value {
         .can()
         .iter()
         .copied()
-        .filter(|c| ["media", "photo"].contains(c))
+        .filter(|c| ["media", "photo", "audio"].contains(c))
         .collect();
     json!({"kind": d.kind.as_str(), "modes": modes, "name": d.name, "model": d.model})
 }
@@ -419,6 +434,10 @@ pub async fn play(
     match &d.control {
         Control::Dlna { .. } => dlna::play(d, m, http).await,
         Control::Cast => castv2::play(d, m).await,
+        Control::AirPlay(_) => Err(format!(
+            "{} is an AirPlay device: it takes this computer's sound (`luchctl mirror {} audio`), not files yet",
+            d.name, d.id
+        )),
     }
 }
 
@@ -445,9 +464,28 @@ impl Tvs {
         Arc::new(Tvs::default())
     }
 
-    /// Notes a device; true when it is new or changed.
-    pub fn saw(&self, d: Device) -> bool {
+    /// Notes a device; true when it is new or changed. An AirPlay device's announcements add up.
+    pub fn saw(&self, mut d: Device) -> bool {
         let mut all = self.devices.lock().unwrap();
+        let mut merged = None;
+        if let Control::AirPlay(new) = &d.control {
+            if let Some((
+                Device {
+                    control: Control::AirPlay(had),
+                    ..
+                },
+                _,
+            )) = all.get(&d.id)
+            {
+                let mut info = had.clone();
+                info.merge(new);
+                merged = Some(info);
+            }
+        }
+        if let Some(info) = merged {
+            d.port = info.way().map_or(d.port, |(_, p, _)| p);
+            d.control = Control::AirPlay(info);
+        }
         let new = all.get(&d.id).is_none_or(|(old, _)| old != &d);
         if new {
             eprintln!(
@@ -464,6 +502,27 @@ impl Tvs {
 
     pub fn remove(&self, id: &str) -> bool {
         self.devices.lock().unwrap().remove(id).is_some()
+    }
+
+    /// One of an AirPlay device's announcements went away (`raop`: `_raop._tcp`, else `_airplay._tcp`); the device
+    /// goes with the last one. True when the list changed.
+    pub fn remove_airplay(&self, id: &str, raop: bool) -> bool {
+        let mut all = self.devices.lock().unwrap();
+        let Some((d, _)) = all.get_mut(id) else {
+            return false;
+        };
+        if let Control::AirPlay(info) = &mut d.control {
+            if raop {
+                info.raop = None;
+            } else {
+                info.ap2 = None;
+            }
+            if info.ap2.is_some() || info.raop.is_some() {
+                return false;
+            }
+        }
+        all.remove(id);
+        true
     }
 
     /// Forgets devices of `kind` not seen for a while; true when any went.

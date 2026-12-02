@@ -1313,6 +1313,7 @@ dependencies = [
  "luch-latency",
  "luch-proto",
  "luch-recv",
+ "num-bigint",
  "pkg-config",
  "qrcode",
  "quick-xml",
