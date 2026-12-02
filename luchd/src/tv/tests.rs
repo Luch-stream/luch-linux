@@ -459,9 +459,419 @@ async fn next_signal(s: &mut zbus::MessageStream, want: &'static str) -> Value {
     .unwrap_or_else(|_| panic!("no {want} signal"))
 }
 
+// ---------- mirroring to a Chromecast (Cast Streaming) ----------
+
+mod cast_mirroring {
+    use std::{sync::Arc, time::Instant};
+
+    use luch_proto::session::{AV1, AVC, HEVC};
+    use tokio::sync::broadcast;
+
+    use super::*;
+    use crate::{
+        mirror::Cmd,
+        tv::cast_stream::{self, Want, AUDIO_APP, MIRRORING_APP},
+        tv::fake_cast::{Got, Mirrored},
+    };
+
+    fn want(codecs: Vec<&'static str>, audio: bool) -> Want {
+        Want {
+            codecs,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            kbps: 20_000,
+            audio,
+            delay_ms: 100,
+        }
+    }
+
+    /// A frame's bytes: its number over and over, so a frame put together wrong or decrypted with the wrong id shows.
+    fn frame(n: u64, len: usize) -> Vec<u8> {
+        (0..len).map(|i| (n as usize * 7 + i % 251) as u8).collect()
+    }
+
+    async fn event(rx: &mut broadcast::Receiver<Value>, want: impl Fn(&Value) -> bool) -> Value {
+        timeout(Duration::from_secs(10), async {
+            loop {
+                match rx.recv().await {
+                    Ok(v) if want(&v) => return v,
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(e) => panic!("the session ended: {e}"),
+                }
+            }
+        })
+        .await
+        .expect("no such event in time")
+    }
+
+    /// Waits until the receiver has `n` frames of `ssrc`; returns them.
+    async fn frames(m: &Arc<std::sync::Mutex<Mirrored>>, video: bool, n: usize) -> Vec<Got> {
+        for _ in 0..500 {
+            let got = {
+                let m = m.lock().unwrap();
+                m.of(if video { m.video } else { m.audio })
+            };
+            if got.len() >= n {
+                return got;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("{n} frames never came: {:?}", m.lock().unwrap().lose);
+    }
+
+    /// Sends video frames `range` (frame `key` an IDR, 6000 bytes; the others 3000) as a capture at 60 fps would:
+    /// 16.7 ms apart, in pts and in time, with three 5 ms frames of sound between two pictures when `sound`.
+    fn send_video(media: &cast_stream::Media, range: std::ops::Range<u64>, key: u64, sound: bool) {
+        let v = media.video.clone().unwrap();
+        for i in range {
+            let len = if i == key { 6000 } else { 3000 };
+            v.send_frame(
+                &frame(i, len),
+                i == key,
+                1_000_000 + i * 16_667,
+                Instant::now(),
+            );
+            for j in (3 * i..3 * i + 3).filter(|_| sound) {
+                let a = media.audio.as_ref().unwrap();
+                a.send_frame(
+                    &frame(100 + j, 160),
+                    false,
+                    1_000_000 + j * 5_000,
+                    Instant::now(),
+                );
+            }
+            std::thread::sleep(Duration::from_micros(16_667));
+        }
+    }
+
+    /// The whole session as a Chromecast sees it: the mirroring app launched as Chrome launches it, every codec we
+    /// encode offered and the one it takes used, its limits kept, the frames decrypted and whole, in order, with
+    /// their references and timestamps, Sender Reports answered (a round trip), and the app closed at the end.
+    #[tokio::test]
+    async fn a_chromecast_mirrors_in_the_codec_it_takes() {
+        let fake = FakeCast::start(600.0).await;
+        fake.tv.lock().unwrap().constraints = json!({"video": {
+            "maxBitRate": 8_000_000, "maxDimensions": {"width": 1280, "height": 720}}});
+        let d = cast_txt(fake.port);
+        let mut s = cast_stream::start(&d, want(vec![AVC, HEVC, AV1], true))
+            .await
+            .unwrap();
+        assert_eq!(s.codec, Some(AVC));
+        assert_eq!((s.width, s.height, s.kbps), (1280, 720, 8000));
+        {
+            let t = fake.tv.lock().unwrap();
+            assert_eq!(t.app_id, MIRRORING_APP);
+            assert_eq!(t.launched["supportedAppTypes"], json!(["WEB"]));
+            let offered: Vec<&str> = t.offer["offer"]["supportedStreams"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| s["codecName"].as_str().unwrap())
+                .collect();
+            assert_eq!(offered, ["h264", "hevc", "av1", "opus"]);
+            assert_eq!(t.offer["offer"]["supportedStreams"][0]["targetDelay"], 100);
+        }
+        // The control channel as mirror::run drives it.
+        s.cmd
+            .send(Cmd::Send(
+                json!({"t": "start", "mode": "mirror", "audio": {"codec": "audio/opus"}}),
+            ))
+            .await
+            .unwrap();
+        event(&mut s.events, |v| v["t"] == "ready").await;
+        let m = fake.mirrored().unwrap();
+        let media = s.media.clone();
+        tokio::task::spawn_blocking(move || send_video(&media, 0..30, 0, true))
+            .await
+            .unwrap();
+        let video = frames(&m, true, 30).await;
+        let ids: Vec<i64> = video.iter().map(|f| f.id).collect();
+        assert_eq!(ids, (0..30).collect::<Vec<_>>());
+        for (i, f) in video.iter().enumerate() {
+            assert_eq!(f.key, i == 0, "frame {i}");
+            assert_eq!(f.referenced, if i == 0 { 0 } else { i as u8 - 1 });
+            assert_eq!(
+                f.data,
+                frame(i as u64, if i == 0 { 6000 } else { 3000 }),
+                "frame {i}"
+            );
+            if i > 0 {
+                // 16.667 ms on the 90 kHz clock.
+                assert_eq!(
+                    f.rtp_timestamp.wrapping_sub(video[i - 1].rtp_timestamp),
+                    1500
+                );
+            }
+        }
+        let sound = frames(&m, false, 90).await;
+        assert!(
+            sound.iter().all(|f| f.key),
+            "every sound frame stands alone"
+        );
+        assert_eq!(sound[89].data, frame(189, 160));
+        assert_eq!(
+            sound[1].rtp_timestamp.wrapping_sub(sound[0].rtp_timestamp),
+            240
+        );
+        {
+            let m = m.lock().unwrap();
+            assert!(
+                m.reports.iter().any(|(ssrc, _)| *ssrc == m.video),
+                "Sender Reports"
+            );
+        }
+        let stats = event(&mut s.events, |v| {
+            v["t"] == "stats" && v["video"]["frames"] == 30
+        })
+        .await;
+        assert_eq!(stats["way"], "cast-stream");
+        assert_eq!(stats["delay_ms"], 100);
+        assert_eq!(stats["receiver_delay_ms"], 100);
+        assert!(
+            stats["rtt_ms"].as_f64().is_some(),
+            "a round trip from the reports: {stats}"
+        );
+        assert_eq!(stats["video"]["in_flight"], 0, "everything ACKed: {stats}");
+        assert_eq!(stats["retransmits"], 0);
+
+        s.cmd.send(Cmd::Send(json!({"t": "stop"}))).await.unwrap();
+        for _ in 0..100 {
+            if fake.tv.lock().unwrap().app.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let t = fake.tv.lock().unwrap();
+        assert!(
+            t.app.is_none() && t.log.iter().any(|l| l == "receiver STOP"),
+            "{:?}",
+            t.log
+        );
+    }
+
+    /// Packets the TV lost come again when it NACKs them, a frame lost whole too, and the newest frame lost whole
+    /// (the TV cannot know of it) comes again by itself, as a kickstart.
+    #[tokio::test]
+    async fn lost_packets_come_again() {
+        let fake = FakeCast::start(600.0).await;
+        let s = cast_stream::start(&cast_txt(fake.port), want(vec![AVC], false))
+            .await
+            .unwrap();
+        let m = fake.mirrored().unwrap();
+        // Frame 0 (6000 bytes) is 5 packets, the others 3.
+        let lose = vec![
+            (0, 1),
+            (0, 4),
+            (2, 0),
+            (4, 0),
+            (4, 1),
+            (4, 2),
+            (9, 0),
+            (9, 1),
+            (9, 2),
+        ];
+        m.lock().unwrap().lose = lose.clone();
+        let media = s.media.clone();
+        tokio::task::spawn_blocking(move || send_video(&media, 0..10, 0, false))
+            .await
+            .unwrap();
+        let video = frames(&m, true, 10).await;
+        let mut ids: Vec<i64> = video.iter().map(|f| f.id).collect();
+        ids.sort();
+        assert_eq!(ids, (0..10).collect::<Vec<_>>());
+        for f in &video {
+            assert_eq!(
+                f.data,
+                frame(f.id as u64, if f.id == 0 { 6000 } else { 3000 }),
+                "frame {}",
+                f.id
+            );
+        }
+        let mut again = m.lock().unwrap().came_again.clone();
+        again.sort();
+        again.dedup();
+        assert_eq!(again, lose);
+        let st = s.media.video.as_ref().unwrap().stats();
+        assert!(st["retransmits"].as_u64().unwrap() >= 6, "{st}");
+        assert!(st["kickstarts"].as_u64().unwrap() >= 1, "{st}");
+    }
+
+    /// A PLI asks the encoder for a key frame; a new playout delay goes with the next frame, and the TV's feedback
+    /// says it plays at it.
+    #[tokio::test]
+    async fn a_lost_picture_asks_for_a_key_frame_and_the_delay_changes_live() {
+        let fake = FakeCast::start(600.0).await;
+        let mut s = cast_stream::start(&cast_txt(fake.port), want(vec![AVC], false))
+            .await
+            .unwrap();
+        let m = fake.mirrored().unwrap();
+        let v = s.media.video.clone().unwrap();
+        tokio::task::spawn_blocking(move || {
+            for i in 0..3u64 {
+                v.send_frame(&frame(i, 3000), i == 0, i * 16_667, Instant::now());
+            }
+        })
+        .await
+        .unwrap();
+        frames(&m, true, 3).await;
+        m.lock().unwrap().picture_lost = true;
+        event(&mut s.events, |v| v["t"] == "keyframe").await;
+        s.media.set_delay(60);
+        let v = s.media.video.clone().unwrap();
+        tokio::task::spawn_blocking(move || {
+            v.send_frame(&frame(3, 3000), true, 3 * 16_667, Instant::now());
+            v.send_frame(&frame(4, 3000), false, 4 * 16_667, Instant::now());
+        })
+        .await
+        .unwrap();
+        let got = frames(&m, true, 5).await;
+        assert_eq!(got[3].new_delay_ms, 60);
+        assert_eq!(got[4].new_delay_ms, 0, "said once");
+        let stats = event(&mut s.events, |v| {
+            v["t"] == "stats" && v["receiver_delay_ms"] == 60
+        })
+        .await;
+        assert_eq!(stats["delay_ms"], 60);
+    }
+
+    /// With nothing heard back, frames pile up in flight until the playout delay could not be kept: then they are
+    /// dropped and a key frame is asked for, deltas wait for it, and the frame ids the TV sees have no gap.
+    #[tokio::test]
+    async fn too_much_in_flight_waits_for_a_key_frame() {
+        let fake = FakeCast::start(600.0).await;
+        let mut s = cast_stream::start(&cast_txt(fake.port), want(vec![AVC], false))
+            .await
+            .unwrap();
+        let m = fake.mirrored().unwrap();
+        m.lock().unwrap().mute = true;
+        let v = s.media.video.clone().unwrap();
+        let v2 = v.clone();
+        tokio::task::spawn_blocking(move || {
+            for i in 0..20u64 {
+                v2.send_frame(&frame(i, 3000), i == 0, i * 16_667, Instant::now());
+            }
+        })
+        .await
+        .unwrap();
+        event(&mut s.events, |v| v["t"] == "keyframe").await;
+        assert!(
+            v.stats()["dropped"].as_u64().unwrap() >= 10,
+            "{}",
+            v.stats()
+        );
+        m.lock().unwrap().mute = false;
+        // The TV's feedback frees the window; the key frame the encoder makes is the next frame id.
+        frames(&m, true, 5).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::task::spawn_blocking(move || {
+            v.send_frame(&frame(20, 3000), false, 20 * 16_667, Instant::now());
+            v.send_frame(&frame(21, 6000), true, 21 * 16_667, Instant::now());
+            v.send_frame(&frame(22, 3000), false, 22 * 16_667, Instant::now());
+        })
+        .await
+        .unwrap();
+        let got = frames(&m, true, 7).await;
+        let ids: Vec<i64> = got.iter().map(|f| f.id).collect();
+        assert_eq!(ids, (0..7).collect::<Vec<_>>());
+        assert!(
+            got[5].key && got[5].data == frame(21, 6000),
+            "{:?}",
+            got[5].key
+        );
+        assert_eq!(got[6].data, frame(22, 3000));
+    }
+
+    /// A TV that takes no Opus mirrors without sound: the start's sound is refused as a Luch receiver refuses it.
+    #[tokio::test]
+    async fn a_tv_without_opus_mirrors_silent() {
+        let fake = FakeCast::start(600.0).await;
+        fake.tv.lock().unwrap().takes = vec!["h264"];
+        let mut s = cast_stream::start(&cast_txt(fake.port), want(vec![AVC], true))
+            .await
+            .unwrap();
+        assert!(s.media.audio.is_none());
+        s.cmd
+            .send(Cmd::Send(
+                json!({"t": "start", "audio": {"codec": "audio/opus"}}),
+            ))
+            .await
+            .unwrap();
+        let e = event(&mut s.events, |v| v["t"] == "error").await;
+        assert_eq!(
+            (e["code"].as_str(), e["detail"].as_str()),
+            (Some("codec"), Some("audio/opus"))
+        );
+        s.cmd.send(Cmd::Send(json!({"t": "start"}))).await.unwrap();
+        event(&mut s.events, |v| v["t"] == "ready").await;
+    }
+
+    /// Sound only launches the audio mirroring app and offers Opus alone; a TV that takes nothing offered says no,
+    /// and its app is closed again.
+    #[tokio::test]
+    async fn sound_only_and_a_refusal() {
+        let fake = FakeCast::start(600.0).await;
+        let s = cast_stream::start(&cast_txt(fake.port), want(vec![], true))
+            .await
+            .unwrap();
+        assert_eq!(s.codec, None);
+        assert!(s.media.video.is_none() && s.media.audio.is_some());
+        {
+            let t = fake.tv.lock().unwrap();
+            assert_eq!(t.app_id, AUDIO_APP);
+            assert_eq!(
+                t.offer["offer"]["supportedStreams"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+        drop(s);
+        fake.tv.lock().unwrap().takes = vec!["vp8"];
+        let e = cast_stream::start(&cast_txt(fake.port), want(vec![AVC], true))
+            .await
+            .err()
+            .unwrap();
+        assert!(e.contains("no supported streams"), "{e}");
+        assert!(fake.tv.lock().unwrap().app.is_none(), "closed again");
+    }
+
+    /// The TV's volume goes through the session; the mirroring app closed on the TV (or taken by another phone)
+    /// stops the mirror and ends the session.
+    #[tokio::test]
+    async fn volume_and_the_end_on_the_tv() {
+        let fake = FakeCast::start(600.0).await;
+        let mut s = cast_stream::start(&cast_txt(fake.port), want(vec![AVC], false))
+            .await
+            .unwrap();
+        let v = s
+            .session
+            .ask(Ask::Volume(json!({"t": "volume", "level": 40})))
+            .await
+            .unwrap();
+        assert_eq!(v["level"], 40);
+        assert!(s
+            .session
+            .ask(Ask::Cmd(json!({"do": "pause"})))
+            .await
+            .is_err());
+        fake.take_over();
+        let stop = event(&mut s.events, |v| v["t"] == "stop").await;
+        assert_eq!(stop["reason"], "screen_closed");
+        for _ in 0..100 {
+            if s.session.ended() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the session did not end");
+    }
+}
+
 /// The whole way a front-end goes: both fakes at one address are one row with two transports; Cast plays on the
 /// best (Cast), the hidden choice on the other (DLNA); MediaState, MediaCmd, SetVolume and StopCast work on both,
-/// MediaStateChanged tells, and Mirror says why not.
+/// MediaStateChanged tells; the row offers mirroring, and the playout delay can be set.
 #[tokio::test]
 async fn tvs_play_through_the_dbus_api() {
     use zbus::Connection;

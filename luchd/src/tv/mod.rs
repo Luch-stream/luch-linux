@@ -6,6 +6,7 @@
 //! When one TV speaks several of these, the best is used (`Kind` is ordered by rank); a caller may name another
 //! with the `transport` option.
 
+pub mod cast_stream;
 pub mod castv2;
 pub mod dlna;
 pub mod mdns;
