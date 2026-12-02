@@ -309,3 +309,19 @@ fn after_an_update_the_fast_mode_is_asked_for_and_not_used() {
     press(&mut h, "Allow (asks for the password)");
     assert_eq!(h.state().sent[1..], [Command::AllowFastMode(kms.into())]);
 }
+
+#[test]
+fn another_way_is_in_reach_after_a_failure() {
+    let mut m = model();
+    m.apply(
+        Event::MirrorFailed("a".into(), "luch-kms: permission denied".into()),
+        Instant::now(),
+    );
+    let mut h = window(m, "en");
+    press(&mut h, "Other ways and settings: Living room");
+    press(&mut h, "Pick a Screen: Living room");
+    assert_eq!(
+        h.state().sent[1..],
+        [Command::Mirror(request("a", "monitor"))]
+    );
+}

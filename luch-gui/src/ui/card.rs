@@ -34,7 +34,15 @@ impl Draw<'_> {
                 }
                 None if open => self.other_ways(ui, r),
                 None => {}
-                Some(show) => self.state(ui, r, show),
+                Some(show) => {
+                    // What failed one way may work another.
+                    let others =
+                        matches!(show, Show::Failed(_)) && (open || !self.view.prefs.compact);
+                    self.state(ui, r, show);
+                    if others {
+                        self.other_ways(ui, r);
+                    }
+                }
             }
             if open {
                 self.details(ui, r);
