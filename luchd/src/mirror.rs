@@ -3015,7 +3015,20 @@ pub async fn run(
         None
     };
     drop(virtual_setup);
-    eprintln!("[luchd] mirroring to {} ({})", t.name, t.address);
+    eprintln!(
+        "[luchd] mirroring to {} ({}): {}",
+        t.name,
+        t.address,
+        if t.audio_only {
+            "sound only".to_string()
+        } else if t.kms {
+            "fast (luch-kms)".to_string()
+        } else if t.niri_virtual {
+            "virtual (niri)".to_string()
+        } else {
+            format!("portal {:?}", t.source)
+        }
+    );
     // This computer's part of a group: its sound played here as late as the receivers play it.
     let mut local = gs.as_ref().map(|_| crate::in_step::Local::default());
     if let Some(l) = local.as_mut() {
