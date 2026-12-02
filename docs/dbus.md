@@ -47,9 +47,13 @@ Chromecasts and Google TVs (mDNS `_googlecast._tcp` through Avahi, ids `cast:<id
 M-SEARCH for `MediaRenderer:1` at start, every minute and on `Refresh`, ids `dlna:<UDN>`). A TV is one row whatever
 it speaks: the ways that share an address are put together, and the best one names the row and is used, Luch first,
 then Cast, then DLNA. `Devices` tells the kind and every way; the `transport` option of `Cast` picks another one.
+Miracast sinks on the network (MS-MICE, mDNS `_display._tcp`, ids `miracast:<container_id>`) are rows too; they
+only mirror ([miracast.md](miracast.md)).
 
-Such a TV plays media and photos (the first picture), with subtitles where it reads them; it cannot mirror the screen,
-show documents or open its YouTube app from here (`Mirror` and `Connect` fail with `NotSupported`). Its state comes
+Such a TV plays media and photos (the first picture), with subtitles where it reads them; it cannot show documents
+or open its YouTube app from here (`Connect` fails with `NotSupported`). `Mirror` goes over the TV's best way that
+mirrors (`mirror` in `Devices`: Miracast for now; the `audio` source is not offered there); without one it fails
+with `NotSupported`. Its state comes
 as `media_state` in `MediaState`/`MediaStateChanged` like a Luch receiver's, polled once a second over DLNA. Its
 volume can be set with `SetVolume` while it plays for us.
 
@@ -73,13 +77,14 @@ Returns every known receiver as a tuple:
 ### `Devices() → s`
 
 Every row of `Receivers` as JSON, with how luchd reaches it: `id`, `name`, `model`, `address`, `kind` (`luch`,
-`cast`, `dlna`: the way used), `can` (what that way does: `mirror`, `media`, `photo`, `doc`, `apps`, `volume`, `subs`,
-`rate`), `control_ms` (about how long a command takes to show on the TV) and `transports` (every way to this TV, best
-first, as `{"kind","id"}`).
+`cast`, `dlna`, `miracast`: the way used), `can` (what that way does: `mirror`, `media`, `photo`, `doc`, `apps`,
+`volume`, `subs`, `rate`), `control_ms` (about how long a command takes to show on the TV), `mirror` (the kind of the
+way `Mirror` uses, or `null` when the TV cannot mirror; it may differ from `kind`) and `transports` (every way to
+this TV, best first, as `{"kind","id"}`).
 
 ```json
 [{"id": "cast:1c4f…", "name": "Living room TV", "model": "Chromecast", "address": "192.168.1.41", "kind": "cast",
-  "can": ["media", "photo", "volume", "subs", "rate"], "control_ms": 150,
+  "can": ["media", "photo", "volume", "subs", "rate"], "control_ms": 150, "mirror": null,
   "transports": [{"kind": "cast", "id": "cast:1c4f…"}, {"kind": "dlna", "id": "dlna:5f1c…"}]}]
 ```
 
@@ -304,6 +309,10 @@ Live numbers as JSON, refreshed every second while mirroring, `{}` otherwise:
   kept and served at its end.
 
 The same sender numbers are sent to the receiver (`sender_stats`) for its on-screen overlay.
+
+Mirroring to a Miracast sink, `receiver` holds the session instead: `way` (`miracast`), `sink`, `agent`, `mode`,
+`codec`, `sound`, `latency_mode`, `idr_requests`, `mbps`, `quirks`, `hdcp_offered`, `uibc_offered` and the stream's
+counters ([miracast.md](miracast.md#stats)).
 
 ### `Info(s id) → s`
 

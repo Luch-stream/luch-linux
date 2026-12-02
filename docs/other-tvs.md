@@ -53,8 +53,18 @@ AirPlay (media) would come between Cast and DLNA, Roku after DLNA; neither is bu
 kind, what it can do and `control_ms`; `Cast` takes `"transport":"luch"|"cast"|"dlna"` to choose another way by
 hand (not shown in the front-ends on purpose).
 
-For mirroring the order is Luch, then Cast Streaming, then Miracast; AirPlay mirroring is out (FairPlay) and DLNA's
-live MPEG-TS is a last resort with seconds of delay.
+Mirroring has its own order, kept in one place (`tv::RANKING`) and given by `Devices` as `mirror`:
+
+| Way | Mirroring | Why there |
+|---|---|---|
+| 1. Luch | yes | 15-40 ms, everything else too |
+| 2. Cast Streaming | planned | ~150-300 ms, on every Chromecast and Google TV |
+| 3. Miracast | built (MS-MICE; Wi-Fi Direct in another branch) | ~100-250 ms, but few sinks are on the LAN, and Wi-Fi Direct takes the radio |
+| 4. DLNA | not used | a live MPEG-TS "video" plays seconds late |
+| AirPlay | out | FairPlay |
+
+So a TV with both Cast and Miracast is a `cast` row that mirrors over Miracast until Cast Streaming is built.
+Media keeps its order (Luch, Cast, DLNA); a Miracast sink plays no media.
 
 ## What is built
 
@@ -105,18 +115,16 @@ The way Chrome mirrors a tab: an offer/answer over CASTV2, then RTP over UDP, en
 4. Feed it from luchd's existing capture and VA-API H.264 encoder (no B-frames, short GOP, `targetDelay` 100 ms).
 5. On a real Chromecast: the latency lab's flashing box, glass to glass. Expect 150-250 ms; Luch is 30-60 ms.
 
-## Plan: Miracast
+## Miracast
+
+Built over MS-MICE: [miracast.md](miracast.md) has how it works, the sink quirks, the tests and what is left.
+Still planned:
 
 1. **Over Wi-Fi Direct**: NetworkManager's `WifiP2P` device (`StartFind`, peers with WFD IEs, our WFD IEs through
    `wifi-p2p.wfd-ies`), connect: the TV usually becomes group owner and hands us an address. Test: two
-   `mac80211_hwsim` radios in a Linux VM (Docker Desktop's kernel has no hwsim), wpa_supplicant on both.
-2. **RTSP** as the WFD source on TCP 7236: M1-M4 (OPTIONS, GET_PARAMETER of `wfd_video_formats`,
-   `wfd_audio_codecs`, `wfd_client_rtp_ports`, SET_PARAMETER of our choice), M5 trigger, M6 SETUP, M7 PLAY, M16
-   keep-alive. Test: a fake sink speaking the same, as for DLNA.
-3. **Stream**: capture -> VA-API H.264 (CBP/CHP, level 4.1) -> `mpegtsmux` -> `rtpmp2tpay` -> UDP to the sink's
-   RTP port; LPCM or AAC sound. gnome-network-displays does exactly this with GStreamer and is the reference.
-4. **MS-MICE** (same RTSP over the normal network): mDNS `_display._tcp`, the MICE "source ready" on TCP 7250.
-5. Risks: drivers that cannot keep the hotel Wi-Fi and a P2P group at once (the laptop goes offline for the
+   `mac80211_hwsim` radios in a Linux VM (Docker Desktop's kernel has no hwsim), wpa_supplicant on both. Once the
+   group is up it is a `tv::wfd::Reach`, and the RTSP session and stream are the ones MICE uses.
+2. Risks: drivers that cannot keep the hotel Wi-Fi and a P2P group at once (the laptop goes offline for the
    session), TVs that insist on HDCP, the TV's prompt each time. Expect 100-250 ms.
 
 ## Real-device test plan
