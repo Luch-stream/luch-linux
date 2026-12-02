@@ -211,11 +211,19 @@ static GLuint program(const char *frag) {
     return p;
 }
 
-// BT.709 limited range. The scanout texture is sampled as external (any modifier/format).
+// BT.709 limited range. The scanout textures are sampled as external (any modifier/format).
+// Layers are blended bottom up over black, premultiplied as KMS blends planes by default; dst is a layer's rectangle on
+// the picture, area its part of the buffer, both in 0..1.
+#define MAX_LAYERS 4
 #define FRAG_HEAD "#version 300 es\n#extension GL_OES_EGL_image_external_essl3 : require\nprecision highp float;\n" \
-                  "uniform samplerExternalOES src; uniform samplerExternalOES cur; uniform vec4 crect; uniform bool has_cur; uniform int taps;\n" \
+                  "uniform samplerExternalOES l0, l1, l2, l3; uniform vec4 dst[4], area[4]; uniform int layers;\n" \
+                  "uniform samplerExternalOES cur; uniform vec4 crect; uniform bool has_cur; uniform int taps;\n" \
                   "in vec2 uv; out vec4 o;\n" \
-                  "vec3 px_at(vec2 p) { vec3 c = texture(src, p).rgb;\n" \
+                  "vec3 over(vec3 c, samplerExternalOES t, int i, vec2 p) { if (i >= layers) return c;\n" \
+                  "  vec2 q = (p - dst[i].xy) / dst[i].zw;\n" \
+                  "  if (any(lessThan(q, vec2(0.0))) || any(greaterThan(q, vec2(1.0)))) return c;\n" \
+                  "  vec4 k = texture(t, area[i].xy + q * area[i].zw); return k.rgb + c * (1.0 - k.a); }\n" \
+                  "vec3 px_at(vec2 p) { vec3 c = over(over(over(over(vec3(0.0), l0, 0, p), l1, 1, p), l2, 2, p), l3, 3, p);\n" \
                   "  if (has_cur) { vec2 q = (p - crect.xy) / crect.zw;\n" \
                   "    if (all(greaterThanEqual(q, vec2(0.0))) && all(lessThan(q, vec2(1.0)))) {\n" \
                   "      vec4 k = texture(cur, q); c = k.rgb + c * (1.0 - k.a); } }\n" \
@@ -244,9 +252,9 @@ static Target targets[16]; static int n_targets;
 
 /// Imported scanout buffer, keyed by KMS framebuffer id (the compositor cycles a few of them).
 typedef struct { uint32_t fb_id; ino_t ino; GLuint tex; EGLImage img; int fd; int w, h; } Source;
-/// Separate caches: a new cursor buffer must never evict the primary buffer being sampled.
+/// Separate caches: a new buffer of one layer or of the cursor must never evict another one being sampled.
 typedef struct { Source s[8]; int next; } Cache;
-static Cache primary_cache, cursor_cache;
+static Cache layer_cache[MAX_LAYERS], cursor_cache;
 
 static Target *target_for(EGLDisplay d, AVFrame *f, int W, int H) {
     VASurfaceID id = (VASurfaceID)(uintptr_t)f->data[3];
@@ -505,8 +513,11 @@ int luch_kms_main(int argc, char **argv) {
     GLuint progs[2] = { prog_y, prog_uv };
     for (int i = 0; i < 2; i++) {
         glUseProgram(progs[i]);
-        glUniform1i(glGetUniformLocation(progs[i], "src"), 0);
-        glUniform1i(glGetUniformLocation(progs[i], "cur"), 1);
+        glUniform1i(glGetUniformLocation(progs[i], "l0"), 0);
+        glUniform1i(glGetUniformLocation(progs[i], "l1"), 1);
+        glUniform1i(glGetUniformLocation(progs[i], "l2"), 2);
+        glUniform1i(glGetUniformLocation(progs[i], "l3"), 3);
+        glUniform1i(glGetUniformLocation(progs[i], "cur"), MAX_LAYERS);
         glUniform1i(glGetUniformLocation(progs[i], "rot"), turns);
     }
 
@@ -566,7 +577,7 @@ int luch_kms_main(int argc, char **argv) {
         if (!fb_id || (fb_id == last_fb && !cur_moved && t0 - last_out < keepalive_us && !force_idr)) continue;
         last_fb = fb_id; last_cur = cur;
         int sw = 0, sh = 0;
-        Source *s = source_for(&primary_cache, egl, card, fb_id, &sw, &sh);
+        Source *s = source_for(&layer_cache[0], egl, card, fb_id, &sw, &sh);
         if (!s) continue;
         int cw = 0, ch = 0;
         Source *cs = cur.fb ? source_for(&cursor_cache, egl, card, cur.fb, &cw, &ch) : NULL;
@@ -577,11 +588,15 @@ int luch_kms_main(int argc, char **argv) {
         int64_t t1 = mono_us();
 
         glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_EXTERNAL_OES, s->tex);
-        if (cs) { glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_EXTERNAL_OES, cs->tex); }
+        if (cs) { glActiveTexture(GL_TEXTURE0 + MAX_LAYERS); glBindTexture(GL_TEXTURE_EXTERNAL_OES, cs->tex); }
+        const float whole[4] = {0.0f, 0.0f, 1.0f, 1.0f};
         // Cursor rectangle in source UV space; CRTC_W/H is the plane size (the cursor buffer is cropped to it).
         float rect[4] = { (float)cur.x / sw, (float)cur.y / sh, (float)(cur.w ? cur.w : cw) / sw, (float)(cur.h ? cur.h : ch) / sh };
         for (int i = 0; i < 2; i++) {
             glUseProgram(progs[i]);
+            glUniform1i(glGetUniformLocation(progs[i], "layers"), 1);
+            glUniform4fv(glGetUniformLocation(progs[i], "dst[0]"), 1, whole);
+            glUniform4fv(glGetUniformLocation(progs[i], "area[0]"), 1, whole);
             glUniform1i(glGetUniformLocation(progs[i], "has_cur"), cs != NULL);
             glUniform4fv(glGetUniformLocation(progs[i], "crect"), 1, rect);
         }
