@@ -63,8 +63,41 @@ pub fn describe(welcome: &Value) -> Vec<String> {
         .collect()
 }
 
-/// The `audio` part of `start` for a mode, or None to send the picture only.
-/// "auto": `sync` where the sound cannot be made short (`audio_lag`), else plain sound.
+/// The sound formats luchd sends: Opus, or raw 16-bit PCM for a receiver without an Opus decoder (the iOS app).
+pub const OPUS: &str = "audio/opus";
+pub const PCM: &str = "audio/pcm";
+
+/// The sound formats a receiver plays, best first, of those luchd sends: its welcome's `hw.audio` (PROTOCOL.md 5).
+/// A receiver older than that list plays Opus, as every receiver then did.
+pub fn plays(welcome: &Value) -> Vec<&'static str> {
+    match welcome["hw"]["audio"].as_array() {
+        Some(list) => list
+            .iter()
+            .filter_map(|c| match c.as_str()? {
+                OPUS => Some(OPUS),
+                PCM => Some(PCM),
+                _ => None,
+            })
+            .collect(),
+        None => vec![OPUS],
+    }
+}
+
+/// The one format a session's sound goes in, for receivers that play `lists` (the first one's order decides): the
+/// first that every one of them plays, else the first one's best (the others then go without sound). None when
+/// nobody plays anything luchd sends.
+pub fn agree(lists: &[&[&'static str]]) -> Option<&'static str> {
+    let first = lists.first()?;
+    first
+        .iter()
+        .find(|c| lists.iter().all(|l| l.contains(c)))
+        .or(first.first())
+        .copied()
+}
+
+/// The `audio` part of `start` for a mode, in the receiver's best sound format, or None to send the picture only
+/// (sound off, or a receiver that plays no format luchd sends). "auto": `sync` where the sound cannot be made short
+/// (`audio_lag`), else plain sound.
 pub fn start_audio(mode: &str, welcome: &Value, frame_ms: u32) -> Option<Value> {
     let sync = match mode {
         "off" => return None,
@@ -72,10 +105,21 @@ pub fn start_audio(mode: &str, welcome: &Value, frame_ms: u32) -> Option<Value> 
         "on" => false,
         _ => has(welcome, "audio_lag"),
     };
-    let mut a = json!({"codec": "audio/opus", "rate": 48000, "channels": 2, "frame_ms": frame_ms});
+    let codec = *plays(welcome).first()?;
+    let mut a = json!({"codec": codec, "rate": 48000, "channels": 2, "frame_ms": frame_ms});
     if sync {
         a["sync"] = json!(true);
     }
+    Some(a)
+}
+
+/// `block` (an `audio` of `start`) in `codec`, for a receiver that plays `plays`; None when it does not play it.
+pub fn in_codec(block: Option<Value>, codec: &str, plays: &[&'static str]) -> Option<Value> {
+    let mut a = block?;
+    if !plays.contains(&codec) {
+        return None;
+    }
+    a["codec"] = json!(codec);
     Some(a)
 }
 
@@ -112,6 +156,37 @@ mod tests {
             .unwrap()
             .get("sync")
             .is_none());
+    }
+
+    #[test]
+    fn the_sound_goes_in_a_format_the_receiver_plays() {
+        let ios = json!({"hw": {"audio": ["audio/pcm"]}});
+        let both = json!({"hw": {"audio": ["audio/pcm", "audio/opus"]}});
+        let recv = json!({"hw": {"audio": ["audio/opus"]}});
+        assert_eq!(plays(&ios), [PCM]);
+        assert_eq!(
+            plays(&json!({"hw": {}})),
+            [OPUS],
+            "older than the list: Opus"
+        );
+        assert_eq!(
+            plays(&json!({"hw": {"audio": ["audio/aac"]}})),
+            Vec::<&str>::new()
+        );
+        assert_eq!(start_audio("on", &ios, 5).unwrap()["codec"], PCM);
+        assert_eq!(start_audio("on", &recv, 5).unwrap()["codec"], OPUS);
+        assert!(start_audio("on", &json!({"hw": {"audio": ["audio/aac"]}}), 5).is_none());
+        // A group: a format every member plays, in the first one's order; else the first one's best.
+        assert_eq!(agree(&[&plays(&both), &plays(&recv)]), Some(OPUS));
+        assert_eq!(agree(&[&plays(&both), &plays(&ios)]), Some(PCM));
+        assert_eq!(agree(&[&plays(&recv), &plays(&ios)]), Some(OPUS));
+        assert_eq!(agree(&[]), None);
+        let a = start_audio("on", &both, 5);
+        assert_eq!(
+            in_codec(a.clone(), OPUS, &plays(&both)).unwrap()["codec"],
+            OPUS
+        );
+        assert_eq!(in_codec(a, OPUS, &plays(&ios)), None);
     }
 
     #[test]

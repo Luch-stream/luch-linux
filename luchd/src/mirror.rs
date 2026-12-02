@@ -72,6 +72,8 @@ pub struct Target {
     pub ws: Option<WebMedia>,
     /// The `audio` part of `start` (limits::start_audio), or None for the picture only.
     pub audio: Option<Value>,
+    /// The format the session's sound is captured in (limits::agree): Opus, or raw PCM (limits::PCM).
+    pub sound: &'static str,
     /// Sound only, like a speaker (PROTOCOL.md 4d): no capture of the screen, no video stream.
     pub audio_only: bool,
     /// The receiver's input may drive this computer once the person allows it (PROTOCOL.md 4i).
@@ -112,6 +114,8 @@ pub struct Member {
     pub address: Ipv4Addr,
     pub ifname: String,
     pub audio: Option<Value>,
+    /// The sound formats it plays (limits::plays): it gets sound only in the session's own.
+    pub plays: Vec<&'static str>,
     pub cmd: mpsc::Sender<Cmd>,
     pub events: broadcast::Receiver<Value>,
     /// The codecs it shows (luch_proto::session::shows): what a group's picture may be in while it is a member.
@@ -235,12 +239,47 @@ pub(crate) async fn offers(sc: &Screencast, source: SourceType) -> Result<(), St
     ))
 }
 
+/// The start of a refusal of the sound's format: the show then goes on without sound (`start_without_sound`).
+const SOUND_REFUSED: &str = "the receiver does not play the sound format ";
+
+/// `{"t":"error","code":"codec","detail":"audio/…","for":"start"}`: the receiver refuses the sound, not the show.
+fn sound_refused(v: &Value) -> bool {
+    v["t"] == "error"
+        && v["code"] == "codec"
+        && v["detail"]
+            .as_str()
+            .is_some_and(|d| d.starts_with("audio/"))
+}
+
+/// A start whose sound the receiver refused, sent again without it: the picture goes on, silent, said in the log.
+/// The receiver's `ready`; None when there was no sound to drop (the refusal stands).
+async fn start_without_sound(
+    name: &str,
+    why: &str,
+    start: &mut Value,
+    cmd: &mpsc::Sender<Cmd>,
+    events: &mut broadcast::Receiver<Value>,
+) -> Option<Result<Value, String>> {
+    start.as_object_mut()?.remove("audio")?;
+    eprintln!("[luchd] {name}: {why}: showing without sound");
+    if cmd.send(Cmd::Send(start.clone())).await.is_err() {
+        return Some(Err("control channel closed".into()));
+    }
+    Some(await_ready(events).await)
+}
+
 /// Waits for a receiver's `ready` (or its refusal) after a start.
 async fn await_ready(events: &mut broadcast::Receiver<Value>) -> Result<Value, String> {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             match events.recv().await {
                 Ok(v) if v["t"] == "ready" => return Ok(v),
+                Ok(v) if sound_refused(&v) => {
+                    return Err(format!(
+                        "{SOUND_REFUSED}{}",
+                        v["detail"].as_str().unwrap_or("?")
+                    ))
+                }
                 Ok(v) if v["t"] == "error" || v["t"] == "stop" => {
                     return Err(receiver_stop(&v).unwrap_or_else(|| format!("receiver: {v}")))
                 }
@@ -1697,19 +1736,17 @@ fn missing_words(m: Missing, f: Family, vendor: Option<u16>, fast: bool) -> Stri
 
 /// What the capture lacks on this computer, in words, before the person is asked to pick a screen: None when every
 /// element is there. `video`: the portal's (or niri's) picture goes through vapostproc; else only the sound.
-pub fn capture_missing(video: bool) -> Option<String> {
+/// `opus`: the sound is encoded (not raw PCM).
+pub fn capture_missing(video: bool, opus: bool) -> Option<String> {
     let have = |e: &str| gst::ElementFactory::find(e).is_some();
-    let needed: &[&'static str] = if video {
-        &[
-            "pipewiresrc",
-            "vapostproc",
-            "pulsesrc",
-            "opusenc",
-            "appsink",
-        ]
+    let mut needed: Vec<&'static str> = if video {
+        vec!["pipewiresrc", "vapostproc", "pulsesrc", "appsink"]
     } else {
-        &["pulsesrc", "opusenc", "appsink"]
+        vec!["pulsesrc", "appsink"]
     };
+    if opus {
+        needed.push("opusenc");
+    }
     let m = needed.iter().find(|e| !have(e))?;
     let m = if *m == "vapostproc" && gst::Registry::get().find_plugin("va").is_some() {
         Missing::VaDriver
@@ -1721,12 +1758,14 @@ pub fn capture_missing(video: bool) -> Option<String> {
 }
 
 /// Video from the portal (`Some((fd, node))`) plus audio, or audio only when luch-kms does video.
+/// `pcm`: the sound goes as raw 16-bit PCM (limits::PCM, a receiver without Opus), else as Opus.
 fn pipeline(
     portal: Option<(Option<i32>, u32)>,
     size: Size,
     virtual_source: bool,
     group: bool,
     in_memory: bool,
+    pcm: bool,
 ) -> Result<gst::Pipeline, String> {
     let keepalive = 2000 / FPS; // resend the last frame at fps/2 when the screen is static
 
@@ -1795,11 +1834,20 @@ fn pipeline(
     } else {
         String::new()
     };
+    // PCM: little-endian 16-bit, interleaved, cut into 5 ms frames by `wire` (PROTOCOL.md 4, the iOS app's format).
+    let encode = if pcm {
+        "! audioconvert ! audio/x-raw,format=S16LE,layout=interleaved,rate=48000,channels=2"
+            .to_string()
+    } else {
+        format!(
+            "! opusenc audio-type=restricted-lowdelay frame-size={AUDIO_FRAME_MS} bitrate={AUDIO_BPS} \
+             bitrate-type=cbr"
+        )
+    };
     let desc = format!(
         "{video} pulsesrc device=@DEFAULT_MONITOR@ do-timestamp=true buffer-time=10000 latency-time={lat} \
            ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 {tee}\
-           ! opusenc audio-type=restricted-lowdelay frame-size={AUDIO_FRAME_MS} bitrate={AUDIO_BPS} bitrate-type=cbr \
-           ! appsink name=a sync=false",
+           {encode} ! appsink name=a sync=false",
         lat = AUDIO_FRAME_MS * 1000,
     );
     gst::parse::launch(&desc)
@@ -1897,6 +1945,7 @@ fn play_capture<R>(
     size: Size,
     virtual_source: bool,
     group: bool,
+    pcm: bool,
     prepare: impl Fn(&gst::Pipeline) -> R,
 ) -> Result<(gst::Pipeline, R), String> {
     let first = portal_in_memory();
@@ -1906,7 +1955,7 @@ fn play_capture<R>(
     };
     let mut last = String::new();
     for &in_memory in ways {
-        let tried = pipeline(portal, size, virtual_source, group, in_memory).and_then(|p| {
+        let tried = pipeline(portal, size, virtual_source, group, in_memory, pcm).and_then(|p| {
             // Its sinks connected before it plays: nothing queues up ahead of the receivers.
             let r = prepare(&p);
             first_picture(&p, portal.is_some()).map(|_| (p, r))
@@ -2059,6 +2108,7 @@ fn wire(
     idr: Arc<IdrGate>,
     size: Size,
     codec: &'static str,
+    pcm: bool,
 ) -> Arc<AtomicBool> {
     let need_head = Arc::new(AtomicBool::new(true));
     let encoder: Arc<Mutex<Option<crate::enc::Encoder>>> = Arc::default();
@@ -2152,6 +2202,7 @@ fn wire(
                 .build(),
         );
     }
+    let frames = Mutex::new(PcmFrames::default());
     asink.set_callbacks(
         gst_app::AppSinkCallbacks::builder()
             .new_sample(move |s| {
@@ -2159,6 +2210,13 @@ fn wire(
                 let buf = sample.buffer().ok_or(gst::FlowError::Error)?;
                 let map = buf.map_readable().map_err(|_| gst::FlowError::Error)?;
                 let (pts, lat) = timing(s, buf.pts());
+                if pcm {
+                    // Raw PCM: no head, frames of 5 ms, one a datagram.
+                    for (frame, at) in frames.lock().unwrap().push(&map, pts) {
+                        audio.send_frame(&frame, 0, at, lat);
+                    }
+                    return Ok(gst::FlowSuccess::Ok);
+                }
                 if nh_audio.swap(false, Ordering::Relaxed) {
                     audio.send_frame(&opus_head(), F_CONFIG, pts, 0);
                 }
@@ -2168,6 +2226,34 @@ fn wire(
             .build(),
     );
     need_head
+}
+
+/// Raw PCM (48 kHz, stereo, 16-bit little-endian) cut into frames of `AUDIO_FRAME_MS`, one a datagram, as a PCM
+/// receiver reads it: whatever lengths the capture hands out, each frame is whole, with the pts of its first sample.
+#[derive(Default)]
+struct PcmFrames {
+    rest: Vec<u8>,
+    /// The pts (µs) of `rest`'s first byte.
+    rest_pts: u64,
+}
+
+impl PcmFrames {
+    const BYTES_PER_US: f64 = 48_000.0 * 4.0 / 1_000_000.0;
+    const FRAME: usize = (48 * 4) * AUDIO_FRAME_MS as usize; // 960 bytes at 5 ms
+
+    fn push(&mut self, data: &[u8], pts: u64) -> Vec<(Vec<u8>, u64)> {
+        if self.rest.is_empty() {
+            self.rest_pts = pts;
+        }
+        self.rest.extend_from_slice(data);
+        let mut out = Vec::new();
+        while self.rest.len() >= Self::FRAME {
+            let frame: Vec<u8> = self.rest.drain(..Self::FRAME).collect();
+            out.push((frame, self.rest_pts));
+            self.rest_pts += (Self::FRAME as f64 / Self::BYTES_PER_US).round() as u64;
+        }
+        out
+    }
 }
 
 /// Where a privileged `luch-kms --serve` listens, when there is one (env `LUCH_KMS_SOCKET`, else
@@ -2714,7 +2800,8 @@ pub async fn run(
         None
     };
     // Before the person is asked to pick a screen: what this computer lacks for the capture, and what to install.
-    if let Some(m) = capture_missing(!t.kms && !t.audio_only) {
+    let pcm = t.sound == crate::limits::PCM;
+    if let Some(m) = capture_missing(!t.kms && !t.audio_only, !pcm) {
         return Err(m);
     }
     let wants_input = t.input.as_ref().is_some_and(|i| i.receiver_can) && t.ws.is_none();
@@ -2798,7 +2885,17 @@ pub async fn run(
     cmd.send(Cmd::Send(start.clone()))
         .await
         .map_err(|_| "control channel closed")?;
-    let ready = await_ready(&mut events).await?;
+    let ready = match await_ready(&mut events).await {
+        Err(e) if e.starts_with(SOUND_REFUSED) => {
+            match start_without_sound(&t.name, &e, &mut start, &cmd, &mut events).await {
+                Some(r) => r?,
+                None => return Err(e),
+            }
+        }
+        r => r?,
+    };
+    // The receiver's sound: only when its start has it (sound off, or refused, sends it none).
+    let target_sound = start.get("audio").is_some();
     // Web receivers take media over their websocket; everything else gets UDP sockets.
     let idr = Arc::new(IdrGate::new(IDR_COOLDOWN));
     let (video, audio) = if let Some(ws) = t.ws.clone() {
@@ -2822,7 +2919,7 @@ pub async fn run(
                 t.id.clone(),
             ));
         }
-        if primary.as_ref().is_none_or(|p| p.audio()) {
+        if primary.as_ref().is_none_or(|p| p.audio()) && target_sound {
             ato.push((
                 t.ifname.clone(),
                 SocketAddrV4::new(t.address, ap),
@@ -2835,14 +2932,24 @@ pub async fn run(
             let gid = g.id.clone();
             let info = (gid.as_str(), g.timeline, g.mode, g.tolerance_ms);
             for m in g.members.iter_mut() {
-                let st = member_start(&video_block, &m.audio, info, &m.who);
+                let mut st = member_start(&video_block, &m.audio, info, &m.who);
                 m.cmd
-                    .send(Cmd::Send(st))
+                    .send(Cmd::Send(st.clone()))
                     .await
                     .map_err(|_| format!("{}: control channel closed", m.who.name))?;
-                let r = await_ready(&mut m.events)
-                    .await
-                    .map_err(|e| format!("{}: {e}", m.who.name))?;
+                let r = match await_ready(&mut m.events).await {
+                    Err(e) if e.starts_with(SOUND_REFUSED) => {
+                        m.audio = None;
+                        match start_without_sound(&m.who.name, &e, &mut st, &m.cmd, &mut m.events)
+                            .await
+                        {
+                            Some(r) => r,
+                            None => Err(e),
+                        }
+                    }
+                    r => r,
+                }
+                .map_err(|e| format!("{}: {e}", m.who.name))?;
                 let key = media_key(&r).map_err(|e| format!("{}: {e}", m.who.name))?;
                 if let (true, Some(vp)) = (m.who.video(), port_of(&r, "video_port")) {
                     vto.push((
@@ -2852,7 +2959,9 @@ pub async fn run(
                         m.who.id.clone(),
                     ));
                 }
-                if let (true, Some(ap)) = (m.who.audio(), port_of(&r, "audio_port")) {
+                if let (true, true, Some(ap)) =
+                    (m.who.audio(), m.audio.is_some(), port_of(&r, "audio_port"))
+                {
                     ato.push((
                         m.ifname.clone(),
                         SocketAddrV4::new(m.address, ap),
@@ -2954,11 +3063,19 @@ pub async fn run(
     let started = {
         let (video, audio, idr) = (video.clone(), audio.clone(), idr.clone());
         tokio::task::spawn_blocking(move || {
-            play_capture(source, size, virtual_source, grouped, |p| {
+            play_capture(source, size, virtual_source, grouped, pcm, |p| {
                 if std::env::var_os("LUCH_PROBE").is_some() {
                     probe_stages(p);
                 }
-                wire(p, video.clone(), audio.clone(), idr.clone(), size, codec)
+                wire(
+                    p,
+                    video.clone(),
+                    audio.clone(),
+                    idr.clone(),
+                    size,
+                    codec,
+                    pcm,
+                )
             })
         })
         .await
@@ -3093,12 +3210,24 @@ pub async fn run(
                             continue;
                         }
                     }
+                    // Sound in the session's format, or none for a member that does not play it.
+                    m.audio = crate::limits::in_codec(m.audio.take(), t.sound, &m.plays);
                     // Its start, with the group's timeline; the session plays on while it answers.
                     let start = member_start(&video_block, &m.audio, g.info(), &m.who);
                     let tx = joined_tx.clone();
                     tokio::spawn(async move {
-                        let r = match m.cmd.send(Cmd::Send(start)).await {
-                            Ok(()) => await_ready(&mut m.events).await,
+                        let mut start = start;
+                        let r = match m.cmd.send(Cmd::Send(start.clone())).await {
+                            Ok(()) => match await_ready(&mut m.events).await {
+                                Err(e) if e.starts_with(SOUND_REFUSED) => {
+                                    m.audio = None;
+                                    let (name, cmd) = (m.who.name.clone(), m.cmd.clone());
+                                    start_without_sound(&name, &e, &mut start, &cmd, &mut m.events)
+                                        .await
+                                        .unwrap_or(Err(e))
+                                }
+                                r => r,
+                            },
                             Err(_) => Err("control channel closed".into()),
                         };
                         let _ = tx.send((m, r, reply)).await;
@@ -3150,7 +3279,7 @@ pub async fn run(
                         let d = Dest::open(&m.ifname, SocketAddrV4::new(m.address, vp), 40, seal()?).map_err(io)?;
                         new.push(video.join(d.of_member(&m.who.id)));
                     }
-                    if let (true, Some(ap)) = (m.who.audio(), port_of(&r, "audio_port")) {
+                    if let (true, true, Some(ap)) = (m.who.audio(), m.audio.is_some(), port_of(&r, "audio_port")) {
                         let d = Dest::open(&m.ifname, SocketAddrV4::new(m.address, ap), 48, seal()?).map_err(io)?;
                         new.push(audio.join(d.of_member(&m.who.id)));
                     }
@@ -3870,6 +3999,7 @@ mod tests {
             address: Ipv4Addr::LOCALHOST,
             ifname: String::new(),
             audio: None,
+            plays: vec![crate::limits::OPUS],
             cmd,
             events: events.subscribe(),
             shows: vec![luch_proto::session::AVC],
@@ -4006,6 +4136,70 @@ mod tests {
         assert!(s.get("watch_device").is_none(), "off by default");
     }
 
+    #[test]
+    fn pcm_goes_in_whole_5_ms_frames_with_their_own_pts() {
+        let mut f = PcmFrames::default();
+        // 7 ms in, 960 bytes a frame: one frame now, its pts the buffer's.
+        let out = f.push(&vec![1u8; 1344], 1_000);
+        assert_eq!(out.len(), 1);
+        assert_eq!((out[0].0.len(), out[0].1), (960, 1_000));
+        // 4 ms more: the 2 ms left over and 3 of these make the next frame, 5 ms after the first.
+        let out = f.push(&vec![2u8; 768], 8_000);
+        assert_eq!(out.len(), 1);
+        assert_eq!((out[0].0.len(), out[0].1), (960, 6_000));
+        assert_eq!(&out[0].0[..384], &[1u8; 384][..]);
+        assert_eq!(&out[0].0[384..], &[2u8; 576][..]);
+    }
+
+    /// A receiver without Opus that still gets an Opus start (an older sender's choice, or a welcome that did not
+    /// say): it refuses the sound with `codec`, and the show goes on without sound instead of failing.
+    #[tokio::test]
+    async fn a_refused_sound_format_leaves_the_picture_without_sound() {
+        let (cmd, mut sent) = mpsc::channel(4);
+        let (events_tx, mut events) = broadcast::channel(8);
+        let mut start = control::start(
+            Some(&control::Video {
+                codec: luch_proto::session::AVC,
+                width: 1920,
+                height: 1080,
+                fps: 60,
+            }),
+            Some(&json!({"codec": "audio/opus", "rate": 48000, "channels": 2, "frame_ms": 5})),
+        );
+        events_tx
+            .send(json!({"t": "error", "code": "codec", "detail": "audio/opus", "for": "start"}))
+            .unwrap();
+        let why = await_ready(&mut events).await.unwrap_err();
+        assert!(why.starts_with(SOUND_REFUSED), "{why}");
+        let receiver = tokio::spawn(async move {
+            let Some(Cmd::Send(again)) = sent.recv().await else {
+                panic!("no second start")
+            };
+            assert!(again.get("audio").is_none(), "{again}");
+            assert_eq!(again["video"]["codec"], "video/avc");
+            events_tx
+                .send(json!({"t": "ready", "video_port": 1, "audio_port": 2}))
+                .unwrap();
+        });
+        let ready = start_without_sound("iPad", &why, &mut start, &cmd, &mut events)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ready["t"], "ready");
+        assert!(start.get("audio").is_none());
+        receiver.await.unwrap();
+        // A refusal with no sound to drop stands.
+        assert!(
+            start_without_sound("iPad", &why, &mut start, &cmd, &mut events)
+                .await
+                .is_none()
+        );
+        // Not a sound refusal: a video codec it does not decode.
+        assert!(!sound_refused(
+            &json!({"t": "error", "code": "codec", "detail": "video/hevc"})
+        ));
+    }
+
     #[tokio::test]
     async fn kms_idr_resends_opus_head_without_requesting_video_idr() {
         gst::init().unwrap();
@@ -4030,6 +4224,7 @@ mod tests {
             idr.clone(),
             Size::default(),
             luch_proto::session::AVC,
+            false,
         );
         pipeline.set_state(gst::State::Playing).unwrap();
         for _ in 0..2 {
