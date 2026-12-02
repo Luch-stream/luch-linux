@@ -337,13 +337,12 @@ static uint64_t prop_by_name(int fd, uint32_t obj, const char *name, uint32_t *p
     return v;
 }
 
-/// The cursor plane that can sit on the primary plane's CRTC (0 if none).
-static uint32_t find_cursor(int fd, uint32_t primary, PlaneProps *pp) {
-    drmModePlane *pl = drmModeGetPlane(fd, primary);
+/// The cursor plane that can sit on `crtc` (0 if none).
+static uint32_t find_cursor(int fd, uint32_t crtc, PlaneProps *pp) {
     drmModeRes *res = drmModeGetResources(fd);
     int idx = -1;
-    for (int i = 0; res && i < res->count_crtcs; i++) if (res->crtcs[i] == pl->crtc_id) idx = i;
-    drmModeFreeResources(res); drmModeFreePlane(pl);
+    for (int i = 0; res && i < res->count_crtcs; i++) if (res->crtcs[i] == crtc) idx = i;
+    drmModeFreeResources(res);
     drmModePlaneRes *pr = drmModeGetPlaneResources(fd);
     uint32_t found = 0;
     for (uint32_t i = 0; pr && i < pr->count_planes && !found; i++) {
@@ -460,13 +459,10 @@ static Cursor read_cursor(int fd, const PlaneProps *pp) {
 /// left edge up. A panel mounted sideways (the Steam Deck's: "panel orientation" Right Side Up) is driven in its own
 /// portrait mode; a compositor that turns the desktop itself (KWin) hands the plane a buffer with the picture on its side.
 /// One that lets the plane turn the buffer (rotation other than rotate-0) gives an upright picture. LUCH_KMS_ROTATE overrides.
-static int upright_turns(int fd, uint32_t plane) {
+static int upright_turns(int fd, uint32_t plane, uint32_t crtc) {
     const char *env = getenv("LUCH_KMS_ROTATE");
     if (env) return atoi(env) & 3;
     if (prop_by_name(fd, plane, "rotation", NULL) & ~1ull) return 0; // the plane turns it: bit 0 is rotate-0
-    drmModePlane *pl = drmModeGetPlane(fd, plane);
-    uint32_t crtc = pl ? pl->crtc_id : 0;
-    drmModeFreePlane(pl);
     drmModeRes *res = drmModeGetResources(fd);
     int turns = 0;
     for (int i = 0; res && crtc && i < res->count_connectors; i++) {
@@ -491,8 +487,9 @@ static int upright_turns(int fd, uint32_t plane) {
 }
 
 /// The biggest active plane without an alpha channel (gamescope keeps the game there and draws the Steam overlay on a bigger
-/// ARGB plane: taking that one shows a black picture); the biggest of any kind if every plane has alpha.
-static uint32_t find_plane(int fd) {
+/// ARGB plane: taking that one shows a black picture); the biggest of any kind if every plane has alpha. `crtc`: where
+/// it shows, told at once: a compositor may take the plane away again a moment later.
+static uint32_t find_plane(int fd, uint32_t *crtc) {
     drmModePlaneRes *pr = drmModeGetPlaneResources(fd);
     if (!pr) DIE("no plane resources");
     uint32_t best = 0; uint64_t area = 0;
@@ -501,7 +498,7 @@ static uint32_t find_plane(int fd) {
         if (p && p->fb_id) {
             drmModeFB2 *fb = drmModeGetFB2(fd, p->fb_id);
             uint64_t score = fb ? (uint64_t)fb->width * fb->height + ((fb->pixel_format & 0xff) == 'A' ? 0 : 1ull << 40) : 0;
-            if (fb && score > area) { area = score; best = p->plane_id; }
+            if (fb && score > area) { area = score; best = p->plane_id; *crtc = p->crtc_id; }
             if (fb) drmModeFreeFB2(fb);
         }
         if (p) drmModeFreePlane(p);
@@ -532,7 +529,7 @@ int luch_kms_main(int argc, char **argv) {
     int scale_mode = !scale_env ? SCALE_FIT : !strcmp(scale_env, "fill") ? SCALE_FILL : !strcmp(scale_env, "stretch") ? SCALE_STRETCH : SCALE_FIT;
 
     // The card driving a display: LUCH_KMS_CARD, or the first /dev/dri/cardN with an active plane.
-    int card = -1; uint32_t plane = 0; char probe[32];
+    int card = -1; uint32_t plane = 0, crtc = 0; char probe[32];
     for (int n = 0; n < 8 && !plane; n++) {
         if (card_path && n) break;
         snprintf(probe, sizeof probe, "/dev/dri/card%d", n);
@@ -542,7 +539,7 @@ int luch_kms_main(int argc, char **argv) {
         drmSetClientCap(card, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1);
         drmSetClientCap(card, DRM_CLIENT_CAP_ATOMIC, 1);
         drmModePlaneRes *pr = drmModeGetPlaneResources(card);
-        if (pr) { drmModeFreePlaneResources(pr); plane = find_plane(card); }
+        if (pr) { drmModeFreePlaneResources(pr); plane = find_plane(card, &crtc); }
     }
     // No plane shows a framebuffer: every display is off (asleep, or the lid closed). luchd knows these words.
     if (!plane) DIE("the screen is off or asleep: no display shows a picture now");
@@ -583,10 +580,10 @@ int luch_kms_main(int argc, char **argv) {
     fprintf(stderr, "luch-kms: render node %s\n", render);
 
     PlaneProps cpp = {0};
-    uint32_t cursor_plane = find_cursor(card, plane, &cpp);
+    uint32_t cursor_plane = find_cursor(card, crtc, &cpp);
     if (!cursor_plane) fprintf(stderr, "luch-kms: no cursor plane; the cursor will be missing unless the compositor draws it\n");
 
-    int turns = upright_turns(card, plane);
+    int turns = upright_turns(card, plane, crtc);
 
     EGLDisplay egl = egl_init(render);
     GLuint prog_y = program(FRAG_Y), prog_uv = program(FRAG_UV);
@@ -632,8 +629,6 @@ int luch_kms_main(int argc, char **argv) {
             codec_name, KBPS, scale_mode == SCALE_FILL ? "fill" : scale_mode == SCALE_STRETCH ? "stretch" : "fit", turns * 90);
 
     // The screen: the CRTC of the plane found above, and every plane that can show on it.
-    uint32_t crtc = 0;
-    { drmModePlane *p = drmModeGetPlane(card, plane); crtc = p ? p->crtc_id : 0; drmModeFreePlane(p); }
     Plane planes[MAX_PLANES];
     int rotated = 0, n_planes = screen_planes(card, crtc, planes, &rotated);
     int screen_w = 0, screen_h = 0;
