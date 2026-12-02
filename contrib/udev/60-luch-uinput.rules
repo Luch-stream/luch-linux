@@ -1,0 +1,2 @@
+# Luch: the pen and gamepads of a receiver (luchd uinput devices) for the person at the seat.
+KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"
