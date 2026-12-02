@@ -218,8 +218,8 @@ Errors: `InvalidArgs` for a bad `source` or unknown id, `Failed` if already mirr
 returned comes as `MirrorFailed`.
 
 On a TV with Google Cast (a `cast:` id) the same sources mirror through Cast Streaming, with no app on the TV: the
-TV's mirroring receiver is launched, and takes one of the codecs this computer encodes (H.264 first) and Opus sound
-if it can. The picture is fitted to what the TV asks for, at most its `maxBitRate`. The TV plays every frame a set
+TV's mirroring receiver is launched, and takes one of the codecs this computer encodes (H.264 first) and Opus sound,
+or AAC when it takes no Opus. Its sockets are bound to the interface the TV was found on, in its address's family. The picture is fitted to what the TV asks for, at most its `maxBitRate`. The TV plays every frame a set
 playout delay after capture: 100 ms unless `LUCH_CAST_DELAY_MS` or `SetPlayoutDelay` says otherwise. Stop,
 `SetVolume`, another phone casting, and the app closed on the TV work as for a Luch receiver. `Failed` when the TV
 takes none of the codecs offered.

@@ -97,7 +97,7 @@ TV or Android TV with Cast built in, no app on the TV. It is the way Chrome mirr
 
 1. LAUNCH the mirroring receiver `0F5096E8` with `"supportedAppTypes":["WEB"]` (sound only: `85CDB22F`), connect
    to its transport, and OFFER on `urn:x-cast:com.google.cast.webrtc` every stream we could send: each video codec
-   this machine encodes (H.264 first, then HEVC, AV1), and Opus. Each has its own SSRC, AES key and IV mask,
+   this machine encodes (H.264 first, then HEVC, AV1), Opus, then AAC. Each has its own SSRC, AES key and IV mask,
    `targetDelay`, and the `adaptive_playout_delay` extension. The ANSWER says the UDP port, which streams it took
    and its limits: the picture is fitted to `maxDimensions`, the bitrate capped at `maxBitRate`, the delay at
    `maxDelay`.
@@ -112,9 +112,18 @@ TV or Android TV with Cast built in, no app on the TV. It is the way Chrome mirr
    packet is sent again when nothing comes back (a kickstart).
 4. The frames come from the same capture and encoders as a Luch receiver's (`fast`, `monitor`, `window`,
    `virtual`), with each frame's capture time as its reference: the TV plays it `targetDelay` after capture.
-5. Sound: Opus in 5 ms frames if the TV takes Opus. A TV that takes no Opus mirrors silently (luchd logs it). AAC is
-   not offered.
-6. Stop, takeover (another phone casts, the app is closed on the TV), volume and `Stats` work as for a Luch
+5. Sound: Opus in 5 ms frames if the TV takes Opus. A TV without it gets AAC-LC, 48 kHz stereo at 128 kbit/s, each
+   frame with an ADTS header (raw AAC crashed real receivers, castctl found): the capture hands over PCM, and
+   FFmpeg's own `aac` encoder in luchd's static FFmpeg (`--enable-encoder=aac`, in CI, the Flatpak and the release
+   build) makes frames of 1024 samples. They cost latency Opus does not: 21.3 ms a frame and one frame of
+   lookahead, so a frame is ready about 43 ms after its first sample; below a playout delay of about 50 ms its sound
+   may come too late to play. A luchd whose FFmpeg has no AAC encoder offers Opus alone, and a TV that takes neither
+   mirrors silently (luchd logs it).
+6. Every socket to the TV, the CASTV2 connection and the media's UDP, is bound to the interface the TV was found on
+   (the one whose network holds its address for a TV found over SSDP), as luchd's sockets to receivers are: a
+   full-tunnel VPN does not carry it. A TV at an IPv6 address is reached over IPv6; mDNS lists them at IPv4, which
+   stays the usual way.
+7. Stop, takeover (another phone casts, the app is closed on the TV), volume and `Stats` work as for a Luch
    receiver. `Stats` says `"way":"cast-stream"` with `delay_ms`, the TV's `receiver_delay_ms`, `rtt_ms`,
    `ack_lag_ms` (capture to ACK), `retransmits`, `dropped`, and per stream `video`/`audio`.
 
@@ -138,7 +147,8 @@ rules, and the test vectors; castctl (MIT, Peter Rekdal Khan-Sunde): the launch 
 Tested without hardware (`tv/tests.rs`, `cast_mirroring`): the fake Cast receiver launches the mirroring app,
 answers the OFFER (the codecs it is told to take, its limits), receives on loopback UDP, decrypts and reassembles
 every frame and checks ids, references, key flags, timestamps and the delay extension, answers Sender Reports,
-ACKs, NACKs lost packets and sends PLIs. The packet, RTCP and AES-CTR code is checked against Open Screen's test
+ACKs, NACKs lost packets and sends PLIs; a TV that takes AAC alone gets whole ADTS frames 1024 samples apart; the
+sockets are bound to loopback's interface; and a TV at `::1` mirrors over IPv6. The packet, RTCP and AES-CTR code is checked against Open Screen's test
 bytes and NIST SP 800-38A F.5.1.
 
 ## Plan: Miracast

@@ -32,7 +32,7 @@ Google TV (mDNS `_googlecast._tcp` через Avahi, id `cast:<id>`) и ренд
 DLNA. `Devices` говорит вид и все способы; опция `transport` у `Cast` выбирает другой.
 
 Такой телевизор играет медиа и фото (первую картинку), с субтитрами, где он их понимает. Телевизор с Google Cast ещё и
-повторяет экран (`Mirror`, Cast Streaming: [other-tvs.md](other-tvs.md)), DLNA — нет. Показывать документы и
+повторяет экран (`Mirror`, Cast Streaming: [other-tvs.md](other-tvs.md); звук Opus, а без него AAC), DLNA — нет. Показывать документы и
 открывать свой YouTube отсюда не может ни один, `Connect` — ошибка `NotSupported` (`Mirror` и `Cast` доходят до него
 без подключения). Его состояние
 приходит как `media_state` в `MediaState`/`MediaStateChanged`, как у приёмника Луча; по DLNA его спрашивают раз в
