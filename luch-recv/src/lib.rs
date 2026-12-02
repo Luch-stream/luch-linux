@@ -198,8 +198,14 @@ pub async fn start(opts: Options, prompt: Arc<dyn desktop::Prompt>) -> std::io::
                 .collect()
         })
         .unwrap_or_default();
+    let sound: Vec<&str> = rx.caps["hw"]["audio"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| c.as_str())
+        .collect();
     eprintln!(
-        "[luch-recv] {} id={} on port {plain_port}, TLS {tls_port}, decodes {}{}{}",
+        "[luch-recv] {} id={} on port {plain_port}, TLS {tls_port}, decodes {}{}, sound {}",
         rx.name,
         rx.id,
         if decoders.is_empty() {
@@ -212,14 +218,7 @@ pub async fn start(opts: Options, prompt: Arc<dyn desktop::Prompt>) -> std::io::
         } else {
             format!(" (in hardware: {})", hardware.join(", "))
         },
-        if rx.caps["modes"]
-            .as_array()
-            .is_some_and(|m| m.iter().any(|x| x == "audio"))
-        {
-            ", plays Opus"
-        } else {
-            ", no Opus decoder: no sound"
-        }
+        sound.join(", ")
     );
     let announced = if opts.announce {
         match announce(

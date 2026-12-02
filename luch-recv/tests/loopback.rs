@@ -77,6 +77,11 @@ impl Drop for Tv {
 }
 
 async fn tv(answer: Option<Answer>) -> Tv {
+    tv_with(answer, false).await
+}
+
+/// `prefer_pcm`: the receiver run with `--prefer-pcm`.
+async fn tv_with(answer: Option<Answer>, prefer_pcm: bool) -> Tv {
     let dir = std::env::temp_dir().join(format!("luch-recv-test-{}", uuid::Uuid::new_v4()));
     let (tx, codes) = unbounded_channel();
     let person = Arc::new(Person {
@@ -99,6 +104,7 @@ async fn tv(answer: Option<Answer>) -> Tv {
                 // Smaller than the test picture: the window is scaled down to it.
                 window: Some((200, 100)),
                 audio_buffer_ms: 20,
+                prefer_pcm,
             },
         },
         person.clone(),
@@ -343,6 +349,11 @@ impl Media {
             seal,
             seq: 0,
         }
+    }
+
+    /// A frame that never goes out: the receiver sees a hole in the sequence.
+    fn skip(&mut self) {
+        self.seq += 1;
     }
 
     fn send(&mut self, kind: u8, flags: u8, data: &[u8]) {
@@ -695,6 +706,57 @@ async fn sound_only_plays_and_now_playing_is_shown() {
         .unwrap()
         .iter()
         .any(|t| t == "Song | Band (Spotify)"));
+}
+
+/// Raw PCM sound only: listed after Opus (first with --prefer-pcm), played without a decoder or OpusHead, and the
+/// frames that never came counted as lost (the player fades over them: player.rs's own test).
+#[tokio::test(flavor = "multi_thread")]
+async fn raw_pcm_sound_plays_and_is_listed() {
+    for prefer in [false, true] {
+        let mut tv = tv_with(None, prefer).await;
+        let me = Laptop::new();
+        let mut c = pair(&mut tv, &me).await;
+        c.send(json!({"t": "hello", "v": 1, "id": "x", "name": "x", "probe": true}))
+            .await;
+        let w = c.until("welcome").await;
+        let sound: Vec<&str> = w["hw"]["audio"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c.as_str())
+            .collect();
+        let want: &[&str] = match (has(&["opusdec"]), prefer) {
+            (false, _) => &["audio/pcm"],
+            (true, false) => &["audio/opus", "audio/pcm"],
+            (true, true) => &["audio/pcm", "audio/opus"],
+        };
+        assert_eq!(sound, want, "{w}");
+        assert!(w["modes"].as_array().unwrap().iter().any(|m| m == "audio"));
+        if prefer {
+            continue;
+        }
+        c.send(json!({"t": "start", "mode": "audio",
+            "audio": {"codec": "audio/pcm", "rate": 48000, "channels": 2, "frame_ms": 5}}))
+            .await;
+        let ready = c.until("ready").await;
+        let mut audio = Media::new(&ready, "audio_port");
+        for n in 0..400u32 {
+            let frame: Vec<u8> = (0..960u32).map(|i| ((i + n) % 251) as u8).collect();
+            if n % 100 == 50 {
+                audio.skip(); // never sent: lost
+                continue;
+            }
+            audio.send(KIND_AUDIO, 0, &frame);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let s = stats_until(&mut c, |s| {
+            s["audio_decoded"].as_u64() > Some(50) && s["lost"].as_u64() >= Some(3)
+        })
+        .await;
+        assert_eq!(s["decoder"], "pcm", "{s}");
+        assert!(s["lost"].as_u64() <= Some(4), "{s}");
+        assert!(s["audio_latency_ms"].as_u64().unwrap() <= 40, "{s}");
+    }
 }
 
 impl Channel {

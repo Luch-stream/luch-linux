@@ -161,12 +161,12 @@ impl Session {
         let audio = match audio_msg {
             Some(a) => {
                 let codec = a.get("codec").and_then(Value::as_str).unwrap_or("");
-                if codec != "audio/opus" {
+                if codec != player::OPUS && codec != player::PCM {
                     return Err(format!("no decoder for {codec}"));
                 }
                 let rate = a.get("rate").and_then(Value::as_u64).unwrap_or(48_000) as u32;
                 let ch = a.get("channels").and_then(Value::as_u64).unwrap_or(2) as u32;
-                Some(Audio::new(rate, ch.clamp(1, 2), &p.media)?)
+                Some(Audio::new(codec, rate, ch.clamp(1, 2), &p.media)?)
             }
             None => None,
         };
@@ -189,7 +189,11 @@ impl Session {
                 ),
                 None => String::new(),
             },
-            if audio.is_some() { ", Opus sound" } else { "" },
+            match (&audio, msg["audio"]["codec"].as_str()) {
+                (Some(_), Some(player::PCM)) => ", PCM sound",
+                (Some(_), _) => ", Opus sound",
+                _ => "",
+            },
             if p.key.is_some() { ", sealed" } else { "" },
             p.local,
             ports.0,
@@ -404,7 +408,8 @@ fn round1(v: f64) -> f64 {
     (v * 10.0).round() / 10.0
 }
 
-/// The sound: one Opus packet a datagram, sealed as a frame of its own over TLS; the config packet carries OpusHead.
+/// The sound: one Opus packet or PCM frame a datagram, sealed as a frame of its own over TLS; Opus's config packet
+/// carries OpusHead.
 /// Without a picture (sound only) it sends the stats itself. With no `audio` in `start` the port is only held open.
 #[allow(clippy::too_many_arguments)]
 fn sound(
@@ -455,15 +460,17 @@ fn sound(
             p.config(&frame);
             continue;
         }
+        let mut lost = 0;
         if let Some(l) = last {
             let gap = h.seq.wrapping_sub(l);
             if gap == 0 || gap > u32::MAX / 2 {
                 continue; // repeated or late
             }
-            stats.lost.fetch_add(gap - 1, Ordering::Relaxed);
+            lost = gap - 1;
+            stats.lost.fetch_add(lost, Ordering::Relaxed);
         }
         last = Some(h.seq);
-        p.push(&frame);
+        p.push(&frame, lost);
         packets += 1;
         // The sound trails the picture by the device's buffer and about one packet being decoded.
         stats
@@ -475,7 +482,7 @@ fn sound(
         if let (Some(o), true) = (out, tick.elapsed() >= Duration::from_secs(1)) {
             let _ = o.send(line(json!({
                 "t": "stats", "decode_ms": 0.0, "host_ms": 0.0, "fps": 0, "lost": stats.lost.load(Ordering::Relaxed),
-                "dropped": 0, "shown_seq": 0, "decoder": "opusdec", "packets": packets,
+                "dropped": 0, "shown_seq": 0, "decoder": p.shown.decoder.lock().unwrap().clone(), "packets": packets,
                 "audio_decoded": p.shown.frames.load(Ordering::Relaxed),
                 "audio_latency_ms": stats.latency_ms.load(Ordering::Relaxed), "video_hold_ms": 0
             })));

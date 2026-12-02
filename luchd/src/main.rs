@@ -4892,6 +4892,7 @@ mod tests {
                     audio_sink: "fakesink".into(),
                     window: None,
                     audio_buffer_ms: 20,
+                    prefer_pcm: false,
                 },
             },
             Arc::new(CodeOnScreen(tx)),

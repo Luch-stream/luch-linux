@@ -1,6 +1,6 @@
 //! The picture and the sound: each frame goes into GStreamer as it arrives, nothing waits for a clock. The picture
 //! is decoded (in hardware when the system has a decoder for it) and shown in a window of the stream's proportions;
-//! the sound is Opus, decoded and played through a short audio buffer.
+//! the sound is Opus or raw PCM, decoded (Opus) and played through a short audio buffer.
 
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -24,6 +24,8 @@ pub struct Config {
     pub window: Option<(u32, u32)>,
     /// The audio device's buffer, in ms: what the sound trails the picture by, at most.
     pub audio_buffer_ms: u32,
+    /// Raw PCM before Opus in the welcome's `hw.audio`: a sender on auto then sends PCM (no codec, more bits).
+    pub prefer_pcm: bool,
 }
 
 impl Default for Config {
@@ -33,6 +35,7 @@ impl Default for Config {
             audio_sink: "autoaudiosink".into(),
             window: Some((1280, 800)),
             audio_buffer_ms: 20,
+            prefer_pcm: false,
         }
     }
 }
@@ -273,11 +276,17 @@ impl Drop for Video {
     }
 }
 
-/// Opus as it comes: one packet per datagram, 5 ms each, decoded and played as soon as it is in.
+/// The sound formats (PROTOCOL.md 4): Opus, or raw 16-bit little-endian PCM, interleaved, in frames of 5 ms.
+pub const OPUS: &str = "audio/opus";
+pub const PCM: &str = "audio/pcm";
+
+/// The sound as it comes: one packet per datagram, 5 ms each, decoded (Opus) and played as soon as it is in.
 pub struct Audio {
     pipeline: gst::Pipeline,
     src: gst_app::AppSrc,
     format: Mutex<(u32, u32)>,
+    /// Raw PCM: its frames, mended where one is missing. None for Opus.
+    pcm: Option<Mutex<PcmMend>>,
     pub shown: Arc<Shown>,
     /// The audio device's buffer as the sink took it, in ms (0 until known).
     pub buffer_ms: Arc<AtomicU32>,
@@ -286,6 +295,15 @@ pub struct Audio {
 fn opus_caps(rate: u32, channels: u32) -> gst::Caps {
     gst::Caps::builder("audio/x-opus")
         .field("channel-mapping-family", 0i32)
+        .field("rate", rate as i32)
+        .field("channels", channels as i32)
+        .build()
+}
+
+fn pcm_caps(rate: u32, channels: u32) -> gst::Caps {
+    gst::Caps::builder("audio/x-raw")
+        .field("format", "S16LE")
+        .field("layout", "interleaved")
         .field("rate", rate as i32)
         .field("channels", channels as i32)
         .build()
@@ -302,16 +320,23 @@ pub fn opus_head(b: &[u8]) -> Option<(u32, u32)> {
 }
 
 impl Audio {
-    pub fn new(rate: u32, channels: u32, cfg: &Config) -> Result<Audio, String> {
+    /// `codec`: OPUS or PCM (the session refuses any other before this).
+    pub fn new(codec: &str, rate: u32, channels: u32, cfg: &Config) -> Result<Audio, String> {
         init()?;
+        let pcm = codec == PCM;
         // A short queue that drops its oldest packets: a sender whose clock runs a little fast cannot pile up sound.
         let desc = format!(
             "appsrc name=src is-live=true format=time do-timestamp=true block=false max-bytes=0 max-buffers=4 \
-             leaky-type=downstream ! opusdec ! audioconvert ! audioresample ! {} name=sink sync=false",
+             leaky-type=downstream ! {}audioconvert ! audioresample ! {} name=sink sync=false",
+            if pcm { "" } else { "opusdec ! " },
             cfg.audio_sink
         );
         let (pipeline, src) = launch(&desc)?;
-        src.set_caps(Some(&opus_caps(rate, channels)));
+        src.set_caps(Some(&if pcm {
+            pcm_caps(rate, channels)
+        } else {
+            opus_caps(rate, channels)
+        }));
         let buffer_ms = Arc::new(AtomicU32::new(0));
         let want_us = cfg.audio_buffer_ms as i64 * 1000;
         let set = {
@@ -320,7 +345,7 @@ impl Audio {
                 if el.find_property("buffer-time").is_some()
                     && el.find_property("latency-time").is_some()
                 {
-                    // The device's ring buffer: about 20 ms, written 5 ms (one Opus frame) at a time.
+                    // The device's ring buffer: about 20 ms, written 5 ms (one frame) at a time.
                     el.set_property("buffer-time", want_us);
                     el.set_property("latency-time", (want_us / 4).max(5000));
                     b.store((want_us / 1000) as u32, Ordering::Relaxed);
@@ -334,7 +359,7 @@ impl Audio {
             }
         }
         let shown = Arc::new(Shown::default());
-        *shown.decoder.lock().unwrap() = "opusdec".into();
+        *shown.decoder.lock().unwrap() = if pcm { "pcm" } else { "opusdec" }.into();
         count_at_sink(&pipeline, &shown);
         pipeline
             .set_state(gst::State::Playing)
@@ -343,13 +368,18 @@ impl Audio {
             pipeline,
             src,
             format: Mutex::new((rate, channels)),
+            pcm: pcm.then(|| Mutex::new(PcmMend::new(channels as usize))),
             shown,
             buffer_ms,
         })
     }
 
-    /// The codec-config packet: a sender's own rate and channels, when they differ from what `start` said.
+    /// The codec-config packet: a sender's own rate and channels, when they differ from what `start` said. PCM has
+    /// none.
     pub fn config(&self, head: &[u8]) {
+        if self.pcm.is_some() {
+            return;
+        }
         if let Some(f) = opus_head(head) {
             let mut cur = self.format.lock().unwrap();
             if *cur != f {
@@ -359,14 +389,81 @@ impl Audio {
         }
     }
 
-    pub fn push(&self, packet: &[u8]) {
-        let _ = self
-            .src
-            .push_buffer(gst::Buffer::from_slice(packet.to_vec()));
+    /// A packet, after `lost` that never came.
+    pub fn push(&self, packet: &[u8], lost: u32) {
+        let Some(mend) = &self.pcm else {
+            return self.push_buffer(packet.to_vec());
+        };
+        for frame in mend.lock().unwrap().take(packet, lost) {
+            self.push_buffer(frame);
+        }
+    }
+
+    fn push_buffer(&self, data: Vec<u8>) {
+        let _ = self.src.push_buffer(gst::Buffer::from_mut_slice(data));
     }
 
     pub fn error(&self) -> Option<(String, bool)> {
         bus_error(&self.pipeline)
+    }
+}
+
+/// Raw PCM frames mended where some are missing: a hole would jump from the sound to silence and back, two clicks.
+/// So the frame before it plays once more backwards (it goes on from its own last sample) fading out, and the next
+/// one fades in; the first frame fades in too. The rest of a longer hole is left out: the sound catches up.
+pub struct PcmMend {
+    channels: usize,
+    /// The last frame in, as samples.
+    last: Option<Vec<i16>>,
+}
+
+impl PcmMend {
+    /// The fade in after a hole, in samples a channel: 2.5 ms at 48 kHz.
+    const FADE_IN: usize = 120;
+
+    pub fn new(channels: usize) -> PcmMend {
+        PcmMend {
+            channels: channels.max(1),
+            last: None,
+        }
+    }
+
+    /// What to play for `frame` (S16LE, interleaved), coming after `lost` frames that never came: one frame, or the
+    /// fade out of the one before and then this one.
+    pub fn take(&mut self, frame: &[u8], lost: u32) -> Vec<Vec<u8>> {
+        let ch = self.channels;
+        let mut now: Vec<i16> = frame
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| i16::from_le_bytes(*b))
+            .collect();
+        let mut out = Vec::with_capacity(2);
+        let hole = lost > 0 || self.last.is_none();
+        if let (true, Some(last)) = (lost > 0, &self.last) {
+            let n = last.len() / ch;
+            let mut tail = Vec::with_capacity(last.len());
+            for i in 0..n {
+                let g = 0.5 + 0.5 * (std::f64::consts::PI * i as f64 / n as f64).cos();
+                let at = (n - 1 - i) * ch;
+                tail.extend(last[at..at + ch].iter().map(|&x| (x as f64 * g) as i16));
+            }
+            out.push(tail);
+        }
+        if hole {
+            let n = (now.len() / ch).min(Self::FADE_IN);
+            for i in 0..n {
+                let g = 0.5 - 0.5 * (std::f64::consts::PI * i as f64 / n as f64).cos();
+                for x in &mut now[i * ch..(i + 1) * ch] {
+                    *x = (*x as f64 * g) as i16;
+                }
+            }
+        }
+        self.last = Some(now.clone());
+        out.push(now);
+        out.into_iter()
+            .map(|f| f.iter().flat_map(|x| x.to_le_bytes()).collect())
+            .collect()
     }
 }
 
@@ -498,6 +595,16 @@ pub fn plays_opus() -> bool {
     init().is_ok() && gst::ElementFactory::find("opusdec").is_some()
 }
 
+/// The welcome's `hw.audio`: the sound formats played here, best first. PCM needs no decoder, so it is always there;
+/// Opus first (a fraction of the bits) unless PCM is preferred.
+pub fn sound_formats(opus: bool, prefer_pcm: bool) -> Vec<&'static str> {
+    match (opus, prefer_pcm) {
+        (false, _) => vec![PCM],
+        (true, false) => vec![OPUS, PCM],
+        (true, true) => vec![PCM, OPUS],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -570,6 +677,7 @@ mod tests {
             audio_sink: "fakesink".into(),
             window: Some((200, 100)),
             audio_buffer_ms: 20,
+            prefer_pcm: false,
         };
         let v = Video::new(AVC, &cfg).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -623,6 +731,83 @@ mod tests {
         );
         let opened = with_temporal_delimiter(&frame);
         assert_eq!(with_temporal_delimiter(&opened), opened, "not twice");
+    }
+
+    #[test]
+    fn pcm_is_listed_after_opus_unless_preferred() {
+        assert_eq!(sound_formats(true, false), [OPUS, PCM]);
+        assert_eq!(sound_formats(true, true), [PCM, OPUS]);
+        assert_eq!(
+            sound_formats(false, false),
+            [PCM],
+            "without opusdec: PCM still plays"
+        );
+    }
+
+    /// One 5 ms stereo frame of a 750 Hz tone, from sample `from`.
+    fn tone(from: usize) -> Vec<u8> {
+        (from..from + 240)
+            .flat_map(|i| {
+                let x = ((i as f64 * 2.0 * std::f64::consts::PI * 750.0 / 48_000.0).sin()
+                    * 20_000.0) as i16;
+                [x, x]
+            })
+            .flat_map(|x| x.to_le_bytes())
+            .collect()
+    }
+
+    fn samples(frames: &[Vec<u8>]) -> Vec<i16> {
+        frames
+            .concat()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| i16::from_le_bytes(*b))
+            .collect()
+    }
+
+    /// The biggest step from one sample of a channel to the next: a click is a step much bigger than the tone's own.
+    fn biggest_step(s: &[i16]) -> i32 {
+        s.as_chunks::<2>()
+            .0
+            .windows(2)
+            .map(|w| (w[1][0] as i32 - w[0][0] as i32).abs())
+            .max()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_missing_pcm_frame_fades_out_and_in_instead_of_clicking() {
+        let tone_step = biggest_step(&samples(&[tone(0), tone(240)]));
+        let mut m = PcmMend::new(2);
+        let first = m.take(&tone(0), 0);
+        assert_eq!(first.len(), 1);
+        assert_eq!(samples(&first)[0], 0, "the first frame fades in");
+        let on = m.take(&tone(240), 0);
+        assert_eq!(on, [tone(240)], "frames in a row go as they came");
+        // Frame 2 never came: frame 1 again, backwards and fading out, then frame 3 fading in.
+        let mended = m.take(&tone(720), 1);
+        assert_eq!(mended.len(), 2);
+        assert_eq!(mended[0].len(), 960, "the fade out is one frame long");
+        let all = samples(&[on[0].clone(), mended[0].clone(), mended[1].clone()]);
+        assert!(
+            biggest_step(&all) <= tone_step + tone_step / 4,
+            "no click: {} against the tone's {tone_step}",
+            biggest_step(&all)
+        );
+        let s = samples(&mended);
+        assert!(
+            s[478].abs() < 100 && s[480] == 0,
+            "silent where the two meet"
+        );
+        assert_eq!(
+            &mended[1][480..],
+            &tone(720)[480..],
+            "past the fade, the frame itself"
+        );
+        // Without the mending the hole is a jump of the tone's whole height.
+        let raw = samples(&[tone(240), tone(720)]);
+        assert!(biggest_step(&raw) > 2 * tone_step);
     }
 
     #[test]
