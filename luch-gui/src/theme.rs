@@ -37,6 +37,7 @@ pub mod icon {
     pub const MUTED: &str = "\u{E45C}";
     pub const PRESENTATION: &str = "\u{E654}";
     pub const FORWARD: &str = "\u{E06C}";
+    pub const LINK: &str = "\u{E2E2}";
 }
 
 /// The semibold family of the system's font.

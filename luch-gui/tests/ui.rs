@@ -429,3 +429,24 @@ fn a_presentation_turns_pages() {
         ]
     );
 }
+
+#[test]
+fn a_link_is_sent_once_it_looks_like_one() {
+    let mut h = window(model(), "en");
+    press(&mut h, "Other ways and settings: Living room");
+    press(&mut h, "Show a Link…: Living room");
+    h.get_by_role(Role::TextInput).focus();
+    h.run_steps(2);
+    h.get_by_role(Role::TextInput)
+        .type_text("https://example.org/a.mp4");
+    h.run_steps(3);
+    press(&mut h, "Show");
+    let sent = &h.state().sent;
+    assert_eq!(
+        sent.last(),
+        Some(&Command::Cast(
+            "a".into(),
+            vec!["https://example.org/a.mp4".into()]
+        ))
+    );
+}

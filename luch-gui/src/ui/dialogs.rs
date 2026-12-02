@@ -17,6 +17,9 @@ impl Draw<'_> {
         if let Some(request) = self.view.second.clone() {
             self.second(ctx, request);
         }
+        if let Some((id, _)) = self.view.link.clone() {
+            self.link(ctx, &id);
+        }
     }
 
     /// Another show is running: switch to the new one, or show on both (luchd can do either).
@@ -55,6 +58,46 @@ impl Draw<'_> {
         });
         if done || closed {
             self.view.second = None;
+        }
+    }
+
+    /// A web address the receiver opens by itself: a video, a sound or a picture.
+    fn link(&mut self, ctx: &Context, id: &str) {
+        let mut done = false;
+        let closed = self.dialog(ctx, |d, ui| {
+            let title = ui
+                .label(
+                    RichText::new(d.texts.t("link-title"))
+                        .family(bold())
+                        .size(17.0),
+                )
+                .id;
+            ui.label(d.texts.tf("link-text", &[("name", &d.name_of(id))]));
+            let Some((_, link)) = &mut d.view.link else {
+                return;
+            };
+            let field = ui
+                .add(
+                    egui::TextEdit::singleline(link)
+                        .hint_text("https://")
+                        .desired_width(f32::INFINITY),
+                )
+                .labelled_by(title);
+            let address = link.trim().to_string();
+            let ready = address.starts_with("http://") || address.starts_with("https://");
+            let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let text = d.texts.t("show");
+            let clicked = ui
+                .add_enabled_ui(ready, |ui| widgets::primary(ui, &d.p, &text).clicked())
+                .inner;
+            if ready && (clicked || enter) {
+                d.out.extend(d.model.cast(id, vec![address]));
+                done = true;
+            }
+            done |= widgets::wide(ui, &d.texts.t("cancel")).clicked();
+        });
+        if done || closed {
+            self.view.link = None;
         }
     }
 

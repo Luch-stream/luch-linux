@@ -33,6 +33,8 @@ pub struct View {
     pub code: String,
     /// The receiver whose position slider is held, and where.
     pub seek: Option<(String, f64)>,
+    /// The receiver a link is being typed for, and the link.
+    pub link: Option<(String, String)>,
     /// The same for the volume slider.
     pub volume: Option<(String, u8)>,
     /// A show asked for while another is running, waiting for the person to say what to do.

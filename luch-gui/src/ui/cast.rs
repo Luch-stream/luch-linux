@@ -29,6 +29,11 @@ impl Draw<'_> {
         if widgets::named(widgets::wide(ui, &text), &said, &r.name).clicked() {
             self.pick_files(r, Pick::Files);
         }
+        let said = self.texts.t("show-link");
+        let text = format!("{}  {said}", icon::LINK);
+        if widgets::named(widgets::wide(ui, &text), &said, &r.name).clicked() {
+            self.view.link = Some((r.id.clone(), String::new()));
+        }
         if r.able("doc") {
             let said = self.texts.t("present-file");
             let text = format!("{}  {said}", icon::PRESENTATION);
