@@ -3644,8 +3644,13 @@ async fn run_web<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     let (events, _) = broadcast::channel(16);
     let (media_tx, mut video_rx, mut audio_rx) = mirror::WebMedia::new();
     // Browsers: H.264 everywhere (WebCodecs HEVC support is not universal).
-    let welcome = json!({"t": "welcome", "v": p::VERSION, "id": sender_id, "name": host, "app": p::APP,
+    let mut welcome = json!({"t": "welcome", "v": p::VERSION, "id": sender_id, "name": host, "app": p::APP,
                          "bench": {"prefer": "video/avc"}, "hw": {"display": hello["display"]}});
+    // The sound formats the page plays (Opus by WebCodecs, PCM by an AudioWorklet), best first; a page without the
+    // list plays Opus.
+    if let Some(a) = hello["audio"].as_array() {
+        welcome["hw"]["audio"] = json!(a);
+    }
     {
         let mut s = st.lock().await;
         s.found.insert(

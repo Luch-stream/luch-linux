@@ -1,7 +1,7 @@
 <!doctype html>
 <!-- Luch web receiver: one self-contained page. Served by luchd on WEB_PORT; on start it opens a
      websocket to the same origin, answers the usual receiver handshake and decodes the stream
-     with WebCodecs (H.264 annexb -> canvas, Opus -> AudioContext). -->
+     with WebCodecs (H.264 annexb -> canvas, Opus -> AudioContext); raw PCM sound plays through an AudioWorklet. -->
 <html lang="ru">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -31,12 +31,17 @@ const T = RU ? {go:'Смотреть', hint:'Нажмите, чтобы прин
                 confirm:'Allow it on the computer if it shows the same code', denied:'Not allowed'};
 const $ = id => document.getElementById(id);
 // Luch datagram header, 24 bytes big-endian: kind, flags, idx, shards, parity, seq, pts_us, len, host_lat.
-const head = b => ({kind: b[0], flags: b[1], pts: (b[12]<<24|b[13]<<16|b[14]<<8|b[15])>>>0, len: b[16]<<24|b[17]<<16|b[18]<<8|b[19]});
+const head = b => ({kind: b[0], flags: b[1], seq: (b[8]<<24|b[9]<<16|b[10]<<8|b[11])>>>0,
+                    pts: (b[12]<<24|b[13]<<16|b[14]<<8|b[15])>>>0, len: b[16]<<24|b[17]<<16|b[18]<<8|b[19]});
 let ws, vdec, adec, actx, at = 0, wrap = 0, lastPts = -1, stopping = false, stat = null, lastKf = 0;
+// The sound formats this browser plays, best first (the welcome's hw.audio): Opus by WebCodecs, raw PCM by an
+// AudioWorklet. The computer picks one; `sound` is the session's.
+const soundFormats = () => [window.AudioDecoder && 'audio/opus', window.AudioWorkletNode && 'audio/pcm'].filter(Boolean);
+let sound = 'audio/opus';
 
 $('go').textContent = T.go;
 $('hint').textContent = T.hint;
-if (!window.isSecureContext || !window.VideoDecoder || !window.AudioDecoder) {
+if (!window.isSecureContext || !window.VideoDecoder) {
   $('go').style.display = 'none';
   $('hint').textContent = window.isSecureContext ? T.noweb : T.insecure;
 }
@@ -108,7 +113,8 @@ function start() {
   setStreaming(false);
   msg(T.wait, '', false);
   document.documentElement.requestFullscreen?.().catch(() => {});
-  actx = actx || new AudioContext(); actx.resume();
+  // At the stream's own rate: PCM goes to the device without resampling here (the browser does it if it must).
+  actx = actx || new AudioContext({sampleRate: 48000}); actx.resume();
   const wsScheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
   ws = new WebSocket(`${wsScheme}//${location.host}/ws${location.search}`);
   ws.binaryType = 'arraybuffer';
@@ -119,19 +125,22 @@ function start() {
 
 function reset() {
   dropDecoder(); adec = null; sps = null; wrap = 0; lastPts = -1; stat = null; lastKf = 0; needKey = false;
+  pcmSeq = -1; pcmMend = {last: null};
   at = actx ? actx.currentTime : 0;
   $('msg').style.display = 'none';
   // The daemon waits 5 s for this; without it the socket closes -> "connection lost".
   const ua = /\b(Chrome|Firefox|Safari)\/[\d.]+/.exec(navigator.userAgent);
   send({t: 'hello', v: 0, name: 'Web', model: ua ? ua[0] : navigator.userAgent.slice(0, 30),
         display: {width: Math.round(screen.width * devicePixelRatio), height: Math.round(screen.height * devicePixelRatio)},
-        mode: new URLSearchParams(location.search).get('mode') || 'fast'});
+        mode: new URLSearchParams(location.search).get('mode') || 'fast', audio: soundFormats()});
 }
 
 function ctrl(m) {
   switch (m.t) {
     case 'start':
       setStreaming(true);
+      sound = m.audio?.codec || 'audio/opus';
+      if (sound === 'audio/pcm') pcmStart().catch(e => console.error('Luch: no PCM player', e));
       send({t: 'ready', video_port: 0, audio_port: 0});
       lastKf = Date.now();
       send({t: 'keyframe'});                      // begin with a clean IDR
@@ -216,8 +225,9 @@ function draw(f) {
   f.close();
 }
 
-// ---- audio: Opus, first frame is the RFC 7845 OpusHead ----
+// ---- audio: Opus, first frame is the RFC 7845 OpusHead; or raw PCM ----
 function audio(h, d, ts) {
+  if (sound === 'audio/pcm') return pcm(h, d);
   if (h.flags & 2) {
     if (!adec || adec.state !== 'configured') {
       adec = new AudioDecoder({output: play, error: e => { console.error(e); adec = null; }});
@@ -242,6 +252,88 @@ function play(ad) {
   if (at < actx.currentTime) at = actx.currentTime + 0.02;  // dropped behind: skip instead of drift
   else if (at > actx.currentTime + 0.25) at = actx.currentTime + 0.02; // a burst ran ahead: start again, no build-up
   src.start(at); at += buf.duration;
+}
+
+// ---- audio/pcm: 16-bit little-endian stereo, 48 kHz, 5 ms (960 bytes) a frame, no codec ----
+// The worklet plays the frames as they come, from a short queue: it starts once 15 ms are in, drops the oldest past
+// 80 ms (a burst after a stall), and running dry it glides from its last sample to silence over about a millisecond
+// and fades back in over 2.5 ms: a late frame is a soft dip, not a click.
+const PCM_WORKLET = `
+class LuchPcm extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.q = []; this.pos = 0; this.queued = 0; this.playing = false; this.gain = 0; this.l = 0; this.r = 0;
+    this.port.onmessage = e => {
+      this.q.push(e.data); this.queued += e.data.length / 2;
+      while (this.queued > sampleRate * 0.08) {
+        const old = this.q.shift(); this.queued -= old.length / 2 - this.pos; this.pos = 0;
+      }
+    };
+  }
+  process(inputs, outputs) {
+    const out = outputs[0], l = out[0], r = out[1] || out[0];
+    if (!this.playing && this.queued >= sampleRate * 0.015) this.playing = true;
+    for (let i = 0; i < l.length; i++) {
+      if (this.playing && this.q.length) {
+        const f = this.q[0];
+        this.gain = Math.min(1, this.gain + 1 / 120);
+        this.l = f[this.pos * 2] * this.gain; this.r = f[this.pos * 2 + 1] * this.gain;
+        if (++this.pos * 2 >= f.length) { this.q.shift(); this.pos = 0; }
+        this.queued--;
+      } else {
+        this.playing = false; this.gain = 0;
+        this.l *= 0.93; this.r *= 0.93;
+      }
+      l[i] = this.l; r[i] = this.r;
+    }
+    return true;
+  }
+}
+registerProcessor('luch-pcm', LuchPcm);
+`;
+let pcmNode = null, pcmLoading = null, pcmSeq = -1, pcmMend = {last: null};
+function pcmStart() {
+  pcmLoading = pcmLoading || actx.audioWorklet.addModule(
+    URL.createObjectURL(new Blob([PCM_WORKLET], {type: 'text/javascript'}))).then(() => {
+    pcmNode = new AudioWorkletNode(actx, 'luch-pcm', {outputChannelCount: [2]});
+    pcmNode.connect(actx.destination);
+  });
+  return pcmLoading;
+}
+// A frame as float samples for the worklet, mended after `lost` frames that never came: the one before plays once more
+// backwards, fading out (backwards it goes on from its own last sample), and this one fades in over 2.5 ms. The same
+// as luch-recv's PcmMend.
+function pcmFrames(mend, bytes, lost) {
+  const n = bytes.length >> 1, s = new Float32Array(n);
+  const v = new DataView(bytes.buffer, bytes.byteOffset, n * 2);
+  for (let i = 0; i < n; i++) s[i] = v.getInt16(i * 2, true) / 32768;
+  const out = [], frames = n >> 1;
+  if (lost > 0 && mend.last) {
+    const last = mend.last, k = last.length >> 1, tail = new Float32Array(last.length);
+    for (let i = 0; i < k; i++) {
+      const g = 0.5 + 0.5 * Math.cos(Math.PI * i / k), at = (k - 1 - i) * 2;
+      tail[i * 2] = last[at] * g; tail[i * 2 + 1] = last[at + 1] * g;
+    }
+    out.push(tail);
+  }
+  if (lost > 0 || !mend.last) {
+    const k = Math.min(frames, 120);
+    for (let i = 0; i < k; i++) {
+      const g = 0.5 - 0.5 * Math.cos(Math.PI * i / k);
+      s[i * 2] *= g; s[i * 2 + 1] *= g;
+    }
+  }
+  mend.last = s;
+  out.push(s);
+  return out;
+}
+function pcm(h, d) {
+  if (!pcmNode) return;                           // the worklet is still loading
+  const ahead = pcmSeq < 0 ? 1 : (h.seq - pcmSeq) >>> 0;
+  if (ahead === 0 || ahead > 0x7fffffff) return;  // repeated or late
+  pcmSeq = h.seq;
+  // Copied, not transferred: the mending keeps the last frame.
+  for (const f of pcmFrames(pcmMend, d, ahead - 1)) pcmNode.port.postMessage(f);
 }
 
 setInterval(() => {                                // tiny latency overlay, sender-side numbers
