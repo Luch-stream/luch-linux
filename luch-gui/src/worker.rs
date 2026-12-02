@@ -93,6 +93,15 @@ impl Worker {
     }
 }
 
+/// luchd's proxy without a cache of its properties: a cache filled while luchd was away would keep its failure, and
+/// one filled before a restart would show the old version after an update.
+pub async fn proxy(conn: &Connection) -> zbus::Result<LuchProxy<'static>> {
+    LuchProxy::builder(conn)
+        .cache_properties(zbus::proxy::CacheProperties::No)
+        .build()
+        .await
+}
+
 /// Serves the window over a bus connection, following luchd as it comes and goes.
 pub async fn session(
     conn: Connection,
@@ -113,7 +122,7 @@ pub async fn session(
     tokio::spawn(crate::portal::follow(conn.clone(), move |dark| {
         theme.send(Event::DarkDesktop(dark));
     }));
-    serve(LuchProxy::new(&conn).await?, commands, presence, events).await
+    serve(proxy(&conn).await?, commands, presence, events).await
 }
 
 /// luchd's own words where it gives them.
@@ -136,7 +145,14 @@ pub async fn serve(
     let mut changed = luchd.receive_receivers_changed().await?;
     let mut failed = luchd.receive_mirror_failed().await?;
     let mut pairing = luchd.receive_pair_changed().await?;
-    let mut update = luchd.receive_update_changed().await;
+    // Also changes made elsewhere, with `luchctl` or the GNOME menu.
+    let mut properties = zbus::fdo::PropertiesProxy::builder(luchd.inner().connection())
+        .destination(luchd.inner().destination().to_owned())?
+        .path(luchd.inner().path().to_owned())?
+        .build()
+        .await?
+        .receive_properties_changed()
+        .await?;
     let mut presence = std::pin::pin!(presence);
     let mut watched = Vec::new();
     let mut tick = tokio::time::interval(POLL);
@@ -178,10 +194,8 @@ pub async fn serve(
                     polling = Some(tokio::spawn(poll(luchd.clone(), watched.clone(), events.clone())));
                 }
             }
-            Some(change) = update.next() => {
-                if let Ok(json) = change.get().await {
-                    events.send(Event::Update(Update::parse(&json)));
-                }
+            Some(_) = properties.next() => {
+                tokio::spawn(settings(luchd.clone(), events.clone()));
             }
         }
     }
@@ -196,6 +210,11 @@ async fn load(luchd: LuchProxy<'static>, events: Events) {
         Err(e) => events.send(Event::Error(words(e))),
     }
     list(luchd.clone(), events.clone()).await;
+    settings(luchd, events).await;
+}
+
+/// This computer's settings and what is known about releases.
+async fn settings(luchd: LuchProxy<'static>, events: Events) {
     sender(&luchd, &events).await;
     // An older luchd has no `Update`: the window then says nothing about versions.
     if let Ok(json) = luchd.update().await {

@@ -8,11 +8,10 @@ use std::{
 };
 
 use luch_gui::{
-    bus::LuchProxy,
     messages::{Command, Event, SenderSettings},
     model::{Model, Show},
     receivers::Row,
-    worker::{serve, session, Events},
+    worker::{proxy, serve, session, Events},
 };
 use zbus::{fdo, object_server::SignalEmitter, Connection};
 
@@ -24,6 +23,9 @@ struct State {
     calls: Vec<String>,
     mirroring: bool,
     stats: String,
+    watch_device: bool,
+    /// What the fake says its version is.
+    version: &'static str,
     /// The code the receiver shows; `None` once paired (or never asked to be).
     code: Option<&'static str>,
 }
@@ -146,7 +148,7 @@ impl FakeLuchd {
 
     #[zbus(property)]
     fn watch_device(&self) -> bool {
-        false
+        self.0.lock().unwrap().watch_device
     }
 
     #[zbus(property)]
@@ -156,7 +158,8 @@ impl FakeLuchd {
 
     #[zbus(property)]
     fn update(&self) -> String {
-        r#"{"current":"0.5.2"}"#.into()
+        let version = self.0.lock().unwrap().version;
+        format!(r#"{{"current":"{version}"}}"#)
     }
 
     fn check_update(&self) -> String {
@@ -183,6 +186,7 @@ struct Rig {
 impl Rig {
     async fn new() -> Rig {
         let fake = Shared::default();
+        fake.lock().unwrap().version = "0.5.2";
         let (a, b) = tokio::net::UnixStream::pair().unwrap();
         let server = zbus::connection::Builder::unix_stream(a)
             .server(zbus::Guid::generate())
@@ -193,7 +197,7 @@ impl Rig {
             .build();
         let client = zbus::connection::Builder::unix_stream(b).p2p().build();
         let (server, client) = tokio::try_join!(server, client).unwrap();
-        let luchd = LuchProxy::new(&client).await.unwrap();
+        let luchd = proxy(&client).await.unwrap();
         let (commands, command_rx) = tokio::sync::mpsc::unbounded_channel();
         let (to, events) = mpsc::channel();
         let presence = futures_util::stream::iter([true]);
@@ -486,12 +490,19 @@ async fn follows_luchd_coming_and_going() {
     rig.until("no service", |m, _| m.service == Some(false))
         .await;
 
-    // Twice: signals of a restarted luchd must be heard too.
-    for round in ["first", "restarted"] {
-        rig.fake.lock().unwrap().mirroring = false;
+    // Twice: signals of a restarted luchd must be heard too, and its settings and version read anew (an update
+    // restarts it).
+    for (round, version, watch) in [("first", "0.5.2", false), ("restarted", "0.5.3", true)] {
+        {
+            let mut fake = rig.fake.lock().unwrap();
+            (fake.mirroring, fake.version, fake.watch_device) = (false, version, watch);
+        }
         rig.server = Some(bus.luchd(rig.fake.clone()).await);
         rig.until(round, |m, _| {
-            m.service == Some(true) && m.receivers.len() == 1
+            m.service == Some(true)
+                && m.receivers.len() == 1
+                && m.sender.is_some_and(|s| s.watch_device == watch)
+                && m.update.current == version
         })
         .await;
         rig.fake.lock().unwrap().mirroring = true;
@@ -504,4 +515,22 @@ async fn follows_luchd_coming_and_going() {
         })
         .await;
     }
+}
+
+#[tokio::test]
+async fn follows_a_setting_changed_elsewhere() {
+    let mut rig = Rig::new().await;
+    rig.until("the first load", |m, _| m.sender.is_some()).await;
+    rig.fake.lock().unwrap().watch_device = true;
+    let server = rig.server.as_ref().unwrap().object_server();
+    let luchd = server.interface::<_, FakeLuchd>(PATH).await.unwrap();
+    let fake = luchd.get().await;
+    fake.watch_device_changed(luchd.signal_emitter())
+        .await
+        .unwrap();
+    drop(fake);
+    rig.until("the change", |m, _| {
+        m.sender.is_some_and(|s| s.watch_device)
+    })
+    .await;
 }
