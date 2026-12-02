@@ -2449,6 +2449,7 @@ name = "luch-gui"
 version = "0.5.2"
 dependencies = [
  "eframe",
+ "serde_json",
  "winit",
 ]
 
