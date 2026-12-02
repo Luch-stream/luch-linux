@@ -28,6 +28,106 @@ impl Size {
     }
 }
 
+/// The size a show of a screen of `source` pixels goes at to a receiver whose screen is `screen` (native_size): the
+/// largest of the source's own shape inside the receiver's screen, never more pixels than the source has (a bigger
+/// picture would only be scaled up here and down there), even for 4:2:0. No source known (a window, no Mutter): the
+/// receiver's screen as it is.
+pub fn show_size(source: Option<Size>, screen: Size) -> Size {
+    let Some(src) = source.filter(|s| s.width > 0 && s.height > 0) else {
+        return screen;
+    };
+    let scale = (screen.width as f64 / src.width as f64)
+        .min(screen.height as f64 / src.height as f64)
+        .min(1.0);
+    let even = |v: f64| ((v.round() as u32) & !1).max(16);
+    Size {
+        width: even(src.width as f64 * scale),
+        height: even(src.height as f64 * scale),
+    }
+}
+
+/// The receiver's screen, capped by what its decoder takes for `codec` (hw.video[codec].max), as a show's box.
+pub fn receiver_box(welcome: &Value, codec: &str) -> Option<Size> {
+    let screen = native_size(welcome)?;
+    let max = welcome["hw"]["video"][codec]["max"]
+        .as_str()
+        .and_then(|m| m.split_once('x'))
+        .and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?)));
+    Some(match max {
+        // A decoder's max is for its own orientation: either way round.
+        Some((w, h)) => {
+            let (lo, hi) = (w.min(h), w.max(h));
+            let cap = if screen.width >= screen.height {
+                Size {
+                    width: hi,
+                    height: lo,
+                }
+            } else {
+                Size {
+                    width: lo,
+                    height: hi,
+                }
+            };
+            show_size(Some(screen), cap)
+        }
+        None => screen,
+    })
+}
+
+/// The biggest monitor (what luch-kms takes: the largest plane): its pixels, where it lies in GNOME's layout, and the
+/// layout's bounding box, logical pixels. None without Mutter.
+pub async fn biggest_monitor() -> Option<(Size, crate::input::map::Rect, crate::input::map::Rect)> {
+    use crate::input::map::Rect;
+    let conn = Connection::session().await.ok()?;
+    let state = state(&conn).await.ok()?;
+    let logical_mode = number(&state.3, "layout-mode").unwrap_or(1) == 1;
+    let mut layout: Option<Rect> = None;
+    let mut best: Option<(Size, Rect)> = None;
+    for l in &state.2 {
+        let Some(monitor) = l.5.first().and_then(|s| state.1.iter().find(|m| &m.0 == s)) else {
+            continue;
+        };
+        let Some(mode) = current(monitor) else {
+            continue;
+        };
+        // Turned a quarter (transform 1, 3, 5, 7): the picture is as high as the mode is wide.
+        let (pw, ph) = if l.3 % 2 == 1 {
+            (mode.2, mode.1)
+        } else {
+            (mode.1, mode.2)
+        };
+        let div = if logical_mode { l.2 } else { 1.0 };
+        let r = Rect {
+            x: l.0 as f64,
+            y: l.1 as f64,
+            w: pw as f64 / div,
+            h: ph as f64 / div,
+        };
+        layout = Some(match layout {
+            None => r,
+            Some(b) => {
+                let (x0, y0) = (b.x.min(r.x), b.y.min(r.y));
+                let (x1, y1) = ((b.x + b.w).max(r.x + r.w), (b.y + b.h).max(r.y + r.h));
+                Rect {
+                    x: x0,
+                    y: y0,
+                    w: x1 - x0,
+                    h: y1 - y0,
+                }
+            }
+        });
+        let px = Size {
+            width: pw.max(0) as u32,
+            height: ph.max(0) as u32,
+        };
+        if best.is_none_or(|(b, _)| px.width * px.height > b.width * b.height) {
+            best = Some((px, r));
+        }
+    }
+    let (px, area) = best?;
+    Some((px, area, layout?))
+}
+
 /// Use display capabilities, never the decoder's unrelated maximum coded frame size.
 /// Browsers send physical screen dimensions; older Android receivers advertise physical modes.
 pub fn native_size(welcome: &Value) -> Option<Size> {
@@ -495,6 +595,51 @@ mod tests {
             width,
         }
     }
+    #[test]
+    fn a_show_takes_the_screens_shape_inside_the_receivers_and_never_more_pixels() {
+        let ipad = Size {
+            width: 2388,
+            height: 1668,
+        };
+        let laptop = Size {
+            width: 1920,
+            height: 1200,
+        };
+        assert_eq!(show_size(Some(laptop), ipad), laptop, "no scaling up");
+        let tv = Size {
+            width: 1920,
+            height: 1080,
+        };
+        assert_eq!(
+            show_size(Some(laptop), tv),
+            Size {
+                width: 1728,
+                height: 1080
+            }
+        );
+        let uhd = Size {
+            width: 3840,
+            height: 2160,
+        };
+        assert_eq!(show_size(Some(uhd), tv), tv);
+        assert_eq!(
+            show_size(None, ipad),
+            ipad,
+            "a window: the receiver's screen"
+        );
+        let w = serde_json::json!({"hw": {"display": {"current": "2388x1668@120"},
+            "video": {"video/avc": {"max": "4096x2304"}, "video/hevc": {"max": "1920x1080"}}}});
+        assert_eq!(receiver_box(&w, "video/avc"), Some(ipad));
+        assert_eq!(
+            receiver_box(&w, "video/hevc"),
+            Some(Size {
+                width: 1546,
+                height: 1080
+            })
+        );
+        assert_eq!(receiver_box(&w, "video/av01"), Some(ipad), "no max given");
+    }
+
     #[test]
     fn places_virtual_right_of_scaled_rotated_displays_without_changing_them() {
         let mut main = monitor("main", 2560, 1440);

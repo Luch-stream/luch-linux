@@ -2887,6 +2887,12 @@ pub async fn run(
                     .await
                     .and_then(|v| crate::input::map::niri_geometry(&v, &n._output.0))
                     .unwrap_or_else(|| Geometry::alone(size.width as f64, size.height as f64)),
+                // The fast mode: luch-kms takes the biggest monitor and fits it in the picture at its own shape.
+                (None, None) if t.kms => match crate::display::biggest_monitor().await {
+                    Some((px, area, layout)) => Geometry::of_monitor(area, layout)
+                        .fitted((size.width, size.height), (px.width, px.height)),
+                    None => Geometry::alone(size.width as f64, size.height as f64),
+                },
                 (None, None) => Geometry::alone(size.width as f64, size.height as f64),
             };
             let uinput = crate::input::mode() != "portal" && crate::input::uinput::allowed();
@@ -3178,12 +3184,16 @@ pub async fn run(
             Some((a, opened)) = answers.recv(), if primary_in => {
                 if let Some(i) = input.as_mut() {
                     if let Some(p) = opened {
-                        let geo = crate::input::map::Geometry::from_stream(
+                        let mut geo = crate::input::map::Geometry::from_stream(
                             p.0.position,
                             p.0.size,
                             (size.width, size.height),
                             None,
                         );
+                        // luch-kms fits the screen into the picture at its shape: its bars are no part of it.
+                        if let Some((w, h)) = p.0.size.filter(|s| s.0 > 0 && s.1 > 0) {
+                            geo = geo.fitted((size.width, size.height), (w as u32, h as u32));
+                        }
                         i.attach(p.0.clone(), geo);
                         input_portal = Some(p);
                     }
