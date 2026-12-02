@@ -21,6 +21,8 @@ mod problem;
 mod quiet;
 mod report_send;
 mod reports;
+#[cfg(test)]
+mod sound_path;
 mod sync;
 mod tv;
 mod update;
@@ -3069,6 +3071,7 @@ async fn start_mirror(
         id: id.to_string(),
         group,
         left: left_tx,
+        tone: mirror::Tone::from_env(),
     };
     let (stop_tx, stop_rx) = mpsc::channel(4);
     let stats = mirror::Stats::default();
@@ -5016,6 +5019,7 @@ mod tests {
                     window: None,
                     audio_buffer_ms: 20,
                     prefer_pcm: false,
+                    tap: None,
                 },
             },
             Arc::new(CodeOnScreen(tx)),

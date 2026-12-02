@@ -86,6 +86,52 @@ pub struct Target {
     pub group: Option<Group>,
     /// Hears the id of each member that leaves the group (removed, or by itself) while the others play on.
     pub left: mpsc::UnboundedSender<String>,
+    /// A test tone instead of this computer's sound (Tone::from_env).
+    pub tone: Option<Tone>,
+}
+
+/// A steady sine sent instead of the computer's sound, to measure the sound path (docs/audio.md):
+/// `LUCH_TEST_TONE=997` (Hz), and `LUCH_TEST_DRIFT_PPM=200` for a sender whose sound clock runs that much fast
+/// (48009.6 samples a second at 200), as a sound card's crystal may.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Tone {
+    pub freq: f64,
+    pub drift_ppm: f64,
+}
+
+impl Tone {
+    pub fn from_env() -> Option<Tone> {
+        let num = |k: &str| {
+            std::env::var(k)
+                .ok()
+                .and_then(|v| v.trim().parse::<f64>().ok())
+        };
+        let freq = num("LUCH_TEST_TONE").filter(|f| *f > 0.0 && *f < 24_000.0)?;
+        Some(Tone {
+            freq,
+            drift_ppm: num("LUCH_TEST_DRIFT_PPM").unwrap_or(0.0),
+        })
+    }
+
+    /// The source in a pipeline description: half of full scale, in 5 ms buffers.
+    fn source(&self) -> String {
+        format!(
+            "audiotestsrc is-live=true wave=sine freq={} volume=0.5 samplesperbuffer=240 \
+             ! audio/x-raw,format=S16LE,rate=48000,channels=2",
+            self.freq
+        )
+    }
+
+    /// The tone's pipeline clock: the system clock, `drift_ppm` fast. The live tone is made by it, and the pts are on
+    /// it, as on a computer whose crystal is off; the receiver plays by its own.
+    fn clock(&self) -> gst::Clock {
+        let c = gst::glib::Object::new::<gst::SystemClock>();
+        let now = c.internal_time();
+        let denom = 10_000_000u64;
+        let num = (denom as f64 * (1.0 + self.drift_ppm / 1e6)).round() as u64;
+        c.set_calibration(now, now, num, denom);
+        c.upcast()
+    }
 }
 
 /// A group session (PROTOCOL.md 4k): this target and its other members present every frame at pts + D.
@@ -1739,12 +1785,14 @@ fn missing_words(m: Missing, f: Family, vendor: Option<u16>, fast: bool) -> Stri
 /// What the capture lacks on this computer, in words, before the person is asked to pick a screen: None when every
 /// element is there. `video`: the portal's (or niri's) picture goes through vapostproc; else only the sound.
 /// `opus`: the sound is encoded (not raw PCM).
-pub fn capture_missing(video: bool, opus: bool) -> Option<String> {
+/// `tone`: a test tone instead of the computer's sound.
+pub fn capture_missing(video: bool, opus: bool, tone: bool) -> Option<String> {
     let have = |e: &str| gst::ElementFactory::find(e).is_some();
+    let sound = if tone { "audiotestsrc" } else { "pulsesrc" };
     let mut needed: Vec<&'static str> = if video {
-        vec!["pipewiresrc", "vapostproc", "pulsesrc", "appsink"]
+        vec!["pipewiresrc", "vapostproc", sound, "appsink"]
     } else {
-        vec!["pulsesrc", "appsink"]
+        vec![sound, "appsink"]
     };
     if opus {
         needed.push("opusenc");
@@ -1768,6 +1816,7 @@ fn pipeline(
     group: bool,
     in_memory: bool,
     pcm: bool,
+    tone: Option<Tone>,
 ) -> Result<gst::Pipeline, String> {
     let keepalive = 2000 / FPS; // resend the last frame at fps/2 when the screen is static
 
@@ -1846,16 +1895,25 @@ fn pipeline(
              bitrate-type=cbr"
         )
     };
+    let capture = match tone {
+        Some(t) => t.source(),
+        None => format!(
+            "pulsesrc device=@DEFAULT_MONITOR@ do-timestamp=true buffer-time=10000 latency-time={lat}",
+            lat = AUDIO_FRAME_MS * 1000
+        ),
+    };
     let desc = format!(
-        "{video} pulsesrc device=@DEFAULT_MONITOR@ do-timestamp=true buffer-time=10000 latency-time={lat} \
-           ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 {tee}\
-           {encode} ! appsink name=a sync=false",
-        lat = AUDIO_FRAME_MS * 1000,
+        "{video} {capture} ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 {tee}\
+           {encode} ! appsink name=a sync=false"
     );
-    gst::parse::launch(&desc)
+    let p = gst::parse::launch(&desc)
         .map_err(|e| format!("pipeline: {e}"))?
         .downcast::<gst::Pipeline>()
-        .map_err(|_| "pipeline: not a pipeline".to_string())
+        .map_err(|_| "pipeline: not a pipeline".to_string())?;
+    if let Some(t) = tone.filter(|t| t.drift_ppm != 0.0) {
+        p.use_clock(Some(&t.clock()));
+    }
+    Ok(p)
 }
 
 /// The NV12 modifiers tried when vapostproc's caps list none: Intel Y-tiled, AMD DCC, AMD 64KB tiled, linear.
@@ -1948,6 +2006,7 @@ fn play_capture<R>(
     virtual_source: bool,
     group: bool,
     pcm: bool,
+    tone: Option<Tone>,
     prepare: impl Fn(&gst::Pipeline) -> R,
 ) -> Result<(gst::Pipeline, R), String> {
     let first = portal_in_memory();
@@ -1957,11 +2016,12 @@ fn play_capture<R>(
     };
     let mut last = String::new();
     for &in_memory in ways {
-        let tried = pipeline(portal, size, virtual_source, group, in_memory, pcm).and_then(|p| {
-            // Its sinks connected before it plays: nothing queues up ahead of the receivers.
-            let r = prepare(&p);
-            first_picture(&p, portal.is_some()).map(|_| (p, r))
-        });
+        let tried =
+            pipeline(portal, size, virtual_source, group, in_memory, pcm, tone).and_then(|p| {
+                // Its sinks connected before it plays: nothing queues up ahead of the receivers.
+                let r = prepare(&p);
+                first_picture(&p, portal.is_some()).map(|_| (p, r))
+            });
         match tried {
             Ok(p) => {
                 if in_memory && !first {
@@ -2826,7 +2886,7 @@ pub async fn run(
     };
     // Before the person is asked to pick a screen: what this computer lacks for the capture, and what to install.
     let pcm = t.sound == crate::limits::PCM;
-    if let Some(m) = capture_missing(!t.kms && !t.audio_only, !pcm) {
+    if let Some(m) = capture_missing(!t.kms && !t.audio_only, !pcm, t.tone.is_some()) {
         return Err(m);
     }
     let wants_input = t.input.as_ref().is_some_and(|i| i.receiver_can) && t.ws.is_none();
@@ -3085,10 +3145,11 @@ pub async fn run(
         })
         .or(nv.as_ref().map(|n| (None, n.node)));
     let grouped = group.is_some();
+    let tone = t.tone;
     let started = {
         let (video, audio, idr) = (video.clone(), audio.clone(), idr.clone());
         tokio::task::spawn_blocking(move || {
-            play_capture(source, size, virtual_source, grouped, pcm, |p| {
+            play_capture(source, size, virtual_source, grouped, pcm, tone, |p| {
                 if std::env::var_os("LUCH_PROBE").is_some() {
                     probe_stages(p);
                 }
