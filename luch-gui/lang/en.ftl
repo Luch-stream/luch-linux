@@ -115,6 +115,22 @@ waking = Turning on…
 learn = Learn the Remote
 learning = Press the power key on the TV's remote.
 
+## Finding
+
+not-listed = TV not listed?
+search-harder = Search Harder
+add-address = Add by Address…
+add-title = Add a Receiver
+add-text = Its address, or the link in its QR code. Open Luch on it first.
+add = Add
+add-failed = Could not add it: { $reason }
+rung-mdns = The network
+rung-scan = Every address of the network
+rung-sound = The TV's sound (microphone)
+rung-qr = The QR code (camera)
+rung-direct = Direct connection
+search-sound-hint = On the TV, choose "Say the address by sound".
+
 ## Pairing
 
 pair-title = Code on the screen

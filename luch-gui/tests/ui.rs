@@ -537,3 +537,24 @@ fn a_tv_that_is_off_is_turned_on_from_below_the_list() {
     h.get_by_label("Turning on…");
     assert_eq!(h.state().sent, [Command::Wake("c".into())]);
 }
+
+#[test]
+fn a_tv_not_listed_is_searched_for_or_added() {
+    let mut h = window(model(), "en");
+    press(&mut h, "TV not listed?");
+    press(&mut h, "Search Harder");
+    press(&mut h, "Add by Address…");
+    h.get_by_role(Role::TextInput).focus();
+    h.run_steps(2);
+    h.get_by_role(Role::TextInput).type_text("192.0.2.5");
+    h.run_steps(3);
+    press(&mut h, "Add");
+    assert_eq!(
+        h.state().sent,
+        [Command::Find, Command::AddReceiver("192.0.2.5".into())]
+    );
+    let failed = Event::Added(Err("no answer".into()));
+    h.state_mut().model.apply(failed, Instant::now());
+    h.run_steps(3);
+    h.get_by_label("Could not add it: no answer");
+}

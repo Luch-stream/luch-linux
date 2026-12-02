@@ -40,6 +40,9 @@ pub mod icon {
     pub const LINK: &str = "\u{E2E2}";
     pub const POWER: &str = "\u{E3DA}";
     pub const TRASH: &str = "\u{E4A6}";
+    pub const PLUS: &str = "\u{E3D4}";
+    pub const CHECK: &str = "\u{E182}";
+    pub const WAITING: &str = "\u{E602}";
 }
 
 /// The semibold family of the system's font.

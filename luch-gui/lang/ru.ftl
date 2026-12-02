@@ -115,6 +115,22 @@ waking = Включаю…
 learn = Запомнить пульт
 learning = Нажмите кнопку питания на пульте ТВ.
 
+## Finding
+
+not-listed = Не видно телевизора?
+search-harder = Искать настойчивее
+add-address = Добавить по адресу…
+add-title = Добавить приёмник
+add-text = Его адрес или ссылка из QR-кода. Сначала откройте на нём Луч.
+add = Добавить
+add-failed = Не получилось добавить: { $reason }
+rung-mdns = Сеть
+rung-scan = Все адреса сети
+rung-sound = Звук ТВ (микрофон)
+rung-qr = QR-код (камера)
+rung-direct = Прямое подключение
+search-sound-hint = На ТВ выберите «Сказать адрес звуком».
+
 ## Pairing
 
 pair-title = Код с экрана

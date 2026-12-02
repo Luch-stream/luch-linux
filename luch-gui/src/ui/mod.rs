@@ -7,6 +7,7 @@ mod dialogs;
 mod empty;
 mod header;
 mod manage;
+mod search;
 mod settings;
 pub mod widgets;
 
@@ -36,6 +37,11 @@ pub struct View {
     pub seek: Option<(String, f64)>,
     /// The receiver a link is being typed for, and the link.
     pub link: Option<(String, String)>,
+    /// "TV not listed?" is open.
+    pub find_open: bool,
+    /// The address being typed to add a receiver, and whether it was sent.
+    pub add: Option<String>,
+    pub add_sent: bool,
     /// The receiver the person is asked about forgetting.
     pub forget: Option<String>,
     /// Files dropped on the window while it is not clear which receiver they are for.
@@ -94,6 +100,7 @@ pub fn draw(
     });
     d.drops(ui.ctx());
     d.dialogs(ui.ctx());
+    d.add_dialog(ui.ctx());
     d.out
 }
 
@@ -110,6 +117,7 @@ impl Draw<'_> {
         if self.nothing_to_list(ui) {
             // Nobody listed, but a TV that is off can still be turned on.
             if self.model.service == Some(true) {
+                self.find_ways(ui);
                 self.off(ui);
             }
             return;
@@ -119,6 +127,13 @@ impl Draw<'_> {
             self.receiver(ui, &receiver);
         }
         self.off(ui);
+        let more = self.texts.t("not-listed");
+        if ui.selectable_label(self.view.find_open, more).clicked() {
+            self.view.find_open = !self.view.find_open;
+        }
+        if self.view.find_open {
+            self.find_ways(ui);
+        }
     }
 
     /// An update replaced the fast mode's helper, which lost its right with it.
