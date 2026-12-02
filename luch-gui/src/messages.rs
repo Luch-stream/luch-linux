@@ -68,6 +68,7 @@ pub enum Event {
     Mirrored(String, Result<(), String>),
     Stats(String, Stats),
     MirrorFailed(String, String),
+    StopFailed(String, String),
     PairingChanged(String, Step),
     /// `Pair` has answered.
     Paired(String, Result<(), String>),

@@ -24,6 +24,8 @@ struct State {
     mirroring: bool,
     stats: String,
     watch_device: bool,
+    /// Holds `Mirror` back, as connecting does, until notified.
+    connecting: Option<Arc<tokio::sync::Notify>>,
     /// What the fake says its version is.
     version: &'static str,
     /// The code the receiver shows; `None` once paired (or never asked to be).
@@ -44,7 +46,11 @@ fn asks_for_pairing(id: &str) -> fdo::Error {
 impl FakeLuchd {
     fn refresh(&self) {}
 
-    fn mirror(&self, id: &str, source: &str) -> fdo::Result<()> {
+    async fn mirror(&self, id: &str, source: &str) -> fdo::Result<()> {
+        let connecting = self.0.lock().unwrap().connecting.clone();
+        if let Some(connecting) = connecting {
+            connecting.notified().await;
+        }
         let mut state = self.0.lock().unwrap();
         state.calls.push(format!("Mirror {id} {source}"));
         if state.code.is_some() {
@@ -54,8 +60,14 @@ impl FakeLuchd {
         Ok(())
     }
 
-    fn mirror_sized(&self, id: &str, source: &str, width: u32, height: u32) -> fdo::Result<()> {
-        self.mirror(id, source)?;
+    async fn mirror_sized(
+        &self,
+        id: &str,
+        source: &str,
+        width: u32,
+        height: u32,
+    ) -> fdo::Result<()> {
+        self.mirror(id, source).await?;
         let mut state = self.0.lock().unwrap();
         state.calls.push(format!("sized {width}x{height}"));
         Ok(())
@@ -88,10 +100,15 @@ impl FakeLuchd {
         Ok("{}".into())
     }
 
-    fn stop_mirror(&self, id: &str) {
+    fn stop_mirror(&self, id: &str) -> fdo::Result<()> {
         let mut state = self.0.lock().unwrap();
         state.calls.push(format!("StopMirror {id}"));
+        if !state.mirroring {
+            // As luchd says it, before a show is registered or after it is gone.
+            return Err(fdo::Error::InvalidArgs(format!("not mirroring: {id}")));
+        }
         state.mirroring = false;
+        Ok(())
     }
 
     fn get_audio(&self, _id: &str) -> String {
@@ -533,4 +550,29 @@ async fn follows_a_setting_changed_elsewhere() {
         m.sender.is_some_and(|s| s.watch_device)
     })
     .await;
+}
+
+#[tokio::test]
+async fn a_show_cancelled_while_connecting_does_not_run() {
+    let mut rig = Rig::new().await;
+    let connecting = Arc::new(tokio::sync::Notify::new());
+    rig.fake.lock().unwrap().connecting = Some(connecting.clone());
+    rig.until("the list", |m, _| m.receivers.len() == 1).await;
+
+    let request = rig.model.request("tv", "fast");
+    let commands = rig.model.start(request);
+    rig.send(commands);
+    let commands = rig.model.stop("tv");
+    rig.send(commands);
+    rig.until("the refused stop", |_, fake| {
+        fake.lock().unwrap().calls == ["StopMirror tv"]
+    })
+    .await;
+    connecting.notify_one();
+    rig.until("stopped once started", |m, fake| {
+        let fake = fake.lock().unwrap();
+        m.show("tv").is_none() && !fake.mirroring && fake.calls.len() == 3
+    })
+    .await;
+    assert_eq!(rig.model.error, None);
 }

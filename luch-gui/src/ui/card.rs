@@ -262,7 +262,7 @@ impl Draw<'_> {
                 self.numbers(ui, &stats);
                 stop = Some(format!("{}  {}", icon::STOP, self.texts.t("stop")));
             }
-            Show::Stopping => {
+            Show::Stopping { .. } => {
                 ui.vertical_centered(|ui| ui.spinner());
             }
             Show::Failed(reason) => self.failure(ui, r, &reason),

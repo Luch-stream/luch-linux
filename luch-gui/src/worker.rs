@@ -295,8 +295,11 @@ async fn run(luchd: LuchProxy<'static>, command: Command, events: Events) {
             events.send(Event::Mirrored(id.into(), answer.map_err(words)));
         }
         Command::Stop(id) => {
-            if let Err(e) = luchd.stop_mirror(&id).await {
-                events.send(Event::Error(words(e)));
+            match luchd.stop_mirror(&id).await.map_err(words) {
+                // Not started yet or already over: nothing to tell. The model stops a show that starts later.
+                Err(why) if why.starts_with("not mirroring") => {}
+                Err(why) => events.send(Event::StopFailed(id, why)),
+                Ok(()) => {}
             }
             list(luchd, events).await;
         }

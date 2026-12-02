@@ -49,7 +49,7 @@ impl Model {
             Event::Mirrored(id, answer) => {
                 let asks = matches!(&answer, Err(why) if self.asks_for_pairing(&id, why));
                 if !asks {
-                    self.mirrored(&id, answer, now);
+                    return self.mirrored(&id, answer, now);
                 }
             }
             Event::Stats(id, stats) => self.stats(&id, stats, now),
@@ -64,6 +64,7 @@ impl Model {
             Event::DarkDesktop(dark) => self.dark_desktop = Some(dark),
             Event::Receivers(receivers) => self.listed(receivers, now),
             Event::MirrorFailed(id, reason) => self.failed(&id, reason),
+            Event::StopFailed(id, why) => self.stop_failed(&id, why),
         }
         Vec::new()
     }

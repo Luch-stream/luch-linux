@@ -26,8 +26,11 @@ pub enum Show {
     Showing(Stats),
     /// Gone from luchd before its first picture; the reason may still be on its way.
     Ending(Instant),
-    /// The person asked to stop; luchd has not let go yet.
-    Stopping,
+    /// The person asked to stop; luchd has not let go yet. `pending`: `Mirror` has not answered, and luchd may not
+    /// even know of the show it will start.
+    Stopping {
+        pending: bool,
+    },
     /// With the reason in luchd's words, empty when it gave none.
     Failed(String),
 }
@@ -55,7 +58,11 @@ impl Model {
 
     /// Stop a show, or give up one that is starting.
     pub fn stop(&mut self, id: &str) -> Vec<Command> {
-        self.shows.insert(id.into(), Show::Stopping);
+        let pending = matches!(
+            self.shows.get(id),
+            Some(Show::Starting { since: None } | Show::Stopping { pending: true })
+        );
+        self.shows.insert(id.into(), Show::Stopping { pending });
         vec![Command::Stop(id.into())]
     }
 
@@ -72,7 +79,7 @@ impl Model {
             .filter(|r| {
                 !matches!(
                     self.shows.get(&r.id),
-                    None | Some(Show::Failed(_) | Show::Stopping)
+                    None | Some(Show::Failed(_) | Show::Stopping { .. })
                 )
             })
             .collect()
@@ -83,7 +90,14 @@ impl Model {
         let mut ids: Vec<String> = self
             .shows
             .iter()
-            .filter(|(_, show)| !matches!(show, Show::Failed(_) | Show::Starting { since: None }))
+            .filter(|(_, show)| {
+                !matches!(
+                    show,
+                    Show::Failed(_)
+                        | Show::Starting { since: None }
+                        | Show::Stopping { pending: true }
+                )
+            })
             .map(|(id, _)| id.clone())
             .collect();
         ids.sort();
@@ -116,7 +130,7 @@ impl Model {
                 Some(show @ Show::Ending(_)) if r.mirroring => {
                     *show = Show::Starting { since: Some(now) }
                 }
-                Some(Show::Showing(_) | Show::Stopping) if !r.mirroring => {
+                Some(Show::Showing(_) | Show::Stopping { pending: false }) if !r.mirroring => {
                     self.shows.remove(&r.id);
                 }
                 _ => {}
@@ -124,8 +138,10 @@ impl Model {
         }
         // A receiver that left takes its show with it; what it failed with stays until read.
         self.shows.retain(|id, show| {
-            matches!(show, Show::Failed(_) | Show::Starting { since: None })
-                || receivers.iter().any(|r| &r.id == id)
+            matches!(
+                show,
+                Show::Failed(_) | Show::Starting { since: None } | Show::Stopping { pending: true }
+            ) || receivers.iter().any(|r| &r.id == id)
         });
         self.receivers = receivers;
     }
@@ -144,15 +160,37 @@ impl Model {
         }
     }
 
-    pub(super) fn mirrored(&mut self, id: &str, answer: Result<(), String>, now: Instant) {
-        // An answer for a show the person has meanwhile cancelled changes nothing.
-        let Some(show @ Show::Starting { .. }) = self.shows.get_mut(id) else {
-            return;
-        };
-        *show = match answer {
-            Ok(()) => Show::Starting { since: Some(now) },
-            Err(why) => Show::Failed(why),
-        };
+    pub(super) fn mirrored(
+        &mut self,
+        id: &str,
+        answer: Result<(), String>,
+        now: Instant,
+    ) -> Vec<Command> {
+        match self.shows.get_mut(id) {
+            Some(show @ Show::Starting { .. }) => {
+                *show = match answer {
+                    Ok(()) => Show::Starting { since: Some(now) },
+                    Err(why) => Show::Failed(why),
+                }
+            }
+            // Given up while luchd was still connecting, when there was nothing to stop yet.
+            Some(show @ Show::Stopping { pending: true }) => {
+                if answer.is_ok() {
+                    *show = Show::Stopping { pending: false };
+                    return vec![Command::Stop(id.into())];
+                }
+                self.shows.remove(id);
+            }
+            // An answer for a show the window has meanwhile let go of changes nothing.
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    /// `StopMirror` refused for another reason than there being nothing to stop: luchd's list says what runs.
+    pub(super) fn stop_failed(&mut self, id: &str, why: String) {
+        self.shows.remove(id);
+        self.error = Some(why);
     }
 
     pub(super) fn stats(&mut self, id: &str, stats: Stats, now: Instant) {
@@ -300,9 +338,8 @@ mod tests {
         let t = Instant::now();
         let mut m = starting(t);
         assert_eq!(m.stop("tv"), [Command::Stop("tv".into())]);
-        m.mirrored("tv", Err("stopped".into()), t);
         m.listed(tv(true), t);
-        assert_eq!(m.show("tv"), Some(&Show::Stopping));
+        assert_eq!(m.show("tv"), Some(&Show::Stopping { pending: false }));
         m.listed(tv(false), t);
         assert_eq!(m.show("tv"), None);
     }
@@ -317,6 +354,25 @@ mod tests {
         m.stop("tv");
         m.listed(tv(false), t);
         assert_eq!(m.watch_changed(), Some(Command::Watch(Vec::new())));
+    }
+
+    #[test]
+    fn a_show_given_up_while_connecting_is_stopped_once_it_starts() {
+        let (mut m, t) = (Model::default(), Instant::now());
+        m.listed(tv(false), t);
+        m.start(request());
+        m.stop("tv");
+        m.listed(tv(false), t);
+        assert_eq!(m.show("tv"), Some(&Show::Stopping { pending: true }));
+        assert_eq!(m.mirrored("tv", Ok(()), t), [Command::Stop("tv".into())]);
+        m.listed(tv(false), t);
+        assert_eq!(m.show("tv"), None);
+
+        // And when it fails instead, there is nothing left to say.
+        m.start(request());
+        m.stop("tv");
+        assert_eq!(m.mirrored("tv", Err("no".into()), t), []);
+        assert_eq!(m.show("tv"), None);
     }
 
     #[test]
