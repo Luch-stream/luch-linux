@@ -167,7 +167,7 @@ only receiver; the arrow opens the list with all modes. While mirroring, the tog
 estimated latency, and the list starts with **Stop mirroring to …**; do not disturb and the web receiver's address
 are under **More**. A refusal is told in plain words with what to do (`plain.js`). **Show on several TVs…**
 (with two receivers or more) offers *This screen on all TVs*, *Music in every room* and *Screen here, sound there*
-with every TV ticked; while it plays, its item lists the TVs with **Remove …**, says how far behind the screen they
+with every TV ticked, AirPlay speakers too (they play the sound, in step, with a Luch receiver leading); while it plays, its item lists the TVs with **Remove …**, says how far behind the screen they
 are, and has **Add …** for the others (`luchctl group add|remove` too). **This computer plays in step** (on by
 default, `luchctl in-step on|off`) plays this computer's own sound as late as the TVs play it, instead of ahead of
 them; only the sound can wait, the picture on this screen is the source (docs/dbus.md, `LocalInStep`). On the TV,

@@ -136,8 +136,8 @@ answers on UDP 319 and 320, ports only root (or `CAP_NET_BIND_SERVICE`) may open
 
 `luchd/src/airplay/`: `plist.rs` (binary property lists), `tlv.rs`, `srp.rs`, `hap.rs` (pairings and the sealed
 channel), `md5.rs` (the digest), `rtsp.rs`, `rtp.rs` (packets, the clock, when each frame was heard), `session.rs`
-(the session, both protocols), `capture.rs` (GStreamer), `mod.rs` (announcements, what is kept), `fake.rs` (a fake
-receiver) and `tests.rs`.
+(the session, both protocols), `capture.rs` (GStreamer), `group.rs` (a speaker of an in-step group), `mod.rs`
+(announcements, what is kept), `fake.rs` (a fake receiver) and `tests.rs`.
 
 - Vectors: RFC 5054's SRP values (k, x, A, B, u, the premaster secret), RFC 8439's ChaCha20-Poly1305, HKDF-SHA512
   and a digest worked out with Python's hmac/hashlib, RFC 1321's MD5 suite, a property list Python's plistlib
@@ -148,31 +148,54 @@ receiver) and `tests.rs`.
   sends an event and checks its answer, and speaks RAOP with a digest password. `tests.rs` plays a -30 dBFS tone
   through it and compares what came out sample for sample.
 
-## In-step groups: what AirPlay needs to join one
+## In-step groups
 
 A group (PROTOCOL.md 4k, `mirror.rs` `Group`, `in_step.rs`) plays each sound frame at `pts + D` on the pipeline's
-clock (the system's monotonic clock, as `Instant`), every member at the same moment, D rising when a member needs
-more. An AirPlay device plays each frame at the NTP time the sync packets name, on our clock: it can be told the
-same moment. What is missing:
+clock, every member at the same moment, D rising when a member needs more. An AirPlay device plays each frame at the
+NTP time the sync packets name, on our clock (`rtp::Clock`, the monotonic one): it is told the same moment.
+`airplay/group.rs` does it:
 
-1. In `mirror::run`, for a group with AirPlay members: a second branch off the sound tee (`at`) before `opusenc`:
-   `audioresample ! S16BE,44100,2 ! appsink`, each buffer's time from its pts (base time plus pts, on the monotonic
-   clock) rather than from when it arrived; `session::Chunk::at` is that time, and `Options::delay` is D plus the
-   member's offset (`SetOffset`, per device and route, as for a receiver).
-2. The AirPlay member's `need_ms`: its `latencyMin` (250 ms) and a Wi-Fi margin, about 300 ms, so a group with one
-   rises to that (`sync::Policy` already raises D for a member that needs more, up to 500 ms); the `watch` mode's
-   150 ms floor then becomes about 300 ms.
-3. A change of D mid-way: the session takes the new delay and sends a sync at once (an anchor jump: the device
-   skips or pads; a `FLUSH` with `RTP-Info` first makes it clean).
-4. `MirrorGroup`, `AddToGroup`, `RemoveFromGroup` take `airplay:` ids as speakers (role `audio`); `Stats`' `group`
-   part lists them with `need_ms` and `offset_ms`.
-5. Measuring: the latency lab's flashing box with sound, the phone's microphone next to the AirPlay speaker and a
-   Luch receiver; expect the AirPlay device within a few ms once its offset is set, as `LocalInStep` was.
+- **The sound**: a branch off the group's tee (`at`, before `opusenc`), `queue ! audioconvert ! audioresample !
+  S16BE,44100,2 ! appsink`, added when the first AirPlay member comes. Each buffer's pts becomes a moment on the
+  monotonic clock from the pipeline's running time read at the same instant (`group::instant_of`): the pipeline's
+  clock is not the monotonic one (pulsesrc gives its own), so it is not base time plus pts. Every AirPlay member
+  gets each chunk with that moment (`Chunk::at`) and its delay (`Chunk::delay`): D plus its offset (`SetOffset`;
+  an AirPlay device has no output route to report, so one entry, route `unknown`). The session times its frames from
+  the newest such moment (`Heard::exact`), not from arrivals.
+- **Its need**: `NEED_MS`, 300 ms (`latencyMin` 250 ms and a margin), given to the group's policy like a receiver's
+  `need_ms` from the moment it is added: a `watch` group with one plays at 310 ms instead of 150. In `interactive` the
+  picture waits for it beyond the tolerance, as for any slow speaker. (The policy has no ceiling of its own: the 500
+  ms one is for this computer's own output, `in_step::MAX_NEED_MS`.)
+- **A change of D or of its offset**: the delay comes with the chunks, so it changes at a known frame. Once packets
+  went, the session sends `FLUSH` with `RTP-Info: seq=<next>;rtptime=<next>` (the device drops what it holds), a
+  marked sync naming the next frame at once, and the next packet marked. A device joining waits for the group's next
+  D before it gets anything, and that D counts its need already: no jump at its start.
+- **D-Bus**: `MirrorGroup` takes `airplay:` ids (role `audio`, `both` taken as that; the first Luch receiver leads; a
+  group of AirPlay devices only is refused), `AddToGroup` and `RemoveFromGroup` too; `SetOffset` of any group member
+  goes through the group (`Ctl::Offset`); `Stats`' `group` part lists AirPlay members with `need_ms`, `offset_ms`
+  and their session's `airplay` numbers. `StopMirror` on one ends the whole group, as for any member.
+- **Tests**: `tests.rs` checks that every sync names its frame's moment plus the delay within 1 ms across a FLUSH;
+  `mirror.rs` plays a test signal through a group's tee to a socket standing for a Luch receiver and to the fake
+  device, and finds each 10 ms step at the same moment on both (pts + D from the receiver's packets; the sync's NTP
+  time, the fake's clock exchange and the pipeline's running time for the device) within 1 ms, as D rises when it
+  joins, as D rises again for a receiver's need, with an offset of its own, and the receiver plays on after the
+  device leaves.
+
+What is left:
+
+- **Measuring** on real devices: the latency lab's flashing box with sound, the phone's microphone next to the
+  AirPlay speaker and a Luch receiver; expect the AirPlay device within a few ms once its offset is set, as
+  `LocalInStep` was. Its own output latency (an AirPlay 2 device compensates its own; an AirPlay 1 one may not), the
+  Opus encoder's look-ahead on the receivers' side (2.5 ms in `restricted-lowdelay`) and what a real device does with
+  a `FLUSH` mid-stream are what the tests cannot show.
+- A group of AirPlay devices only (no Luch receiver to lead it): `mirror::run` is built around a receiver.
 
 ## Real-device test
 
 `luchctl list` shows AirPlay devices as `airplay`; `luchctl mirror <r> audio` plays; `luchctl volume <r> 20`,
 `luchctl stats <r>` (`airplay`: way, pairing, delay, margin, packets, resent, the device's timing requests),
-`luchctl stop <r>`. On a Mac, watch its side with
+`luchctl stop <r>`. In a group: `luchctl group watch <receiver> <device>=audio --source audio`, `luchctl group add
+<device>`, `luchctl offset <device> <ms>`, `luchctl stats <receiver>` (the group's `members`, the device's `airplay`
+with `delay_ms`, `margin_ms`, `flushes`), `luchctl group remove <device>`. On a Mac, watch its side with
 `log show --last 2m --predicate 'process == "AirPlayXPCHelper" OR process CONTAINS "AirPlay"'` and the
 `com.apple.airplay` lines of ControlCenter (`log show --last 2m --predicate 'process == "ControlCenter"'`).

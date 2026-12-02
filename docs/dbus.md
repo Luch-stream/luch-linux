@@ -72,6 +72,13 @@ Its `Stats`: `sender` (`fps`: packets a second, `mbps`) and `airplay`: `proto` (
 (`transient`, `paired`, `raop`), `delay_ms` (how long after it is heard here each sound plays), `margin_ms` (how early
 the newest packet went out), `packets`, `resent`, `timing_asks` (the device's clock requests) and `volume`.
 
+In a group (`MirrorGroup`, `AddToGroup`, `RemoveFromGroup`) an AirPlay device is a speaker, role `audio` (`both` is
+taken as that, `video` is refused), with a Luch receiver leading: it plays each sound frame when the receivers present
+it, at the group's D plus its own `SetOffset`. It needs D to be 300 ms at least (`need_ms`), so a group with one
+plays that late (in `interactive` the picture then waits for it beyond the tolerance, as for any slow speaker). Its
+entry in the group's `members` has `airplay` too: the numbers above, `delay_ms` being D plus its offset, `timed`
+`pts` and `flushes` (the clean jumps a change of D or of its offset made). `SetVolume` works on it as alone.
+
 ## Methods
 
 ### `Receivers() → a(sssssqbb)`
@@ -249,14 +256,15 @@ twice the 1080p rate). The sizes a receiver can show are in `welcome.hw.display.
 ### `MirrorGroup(as ids, as roles, s source, s mode)`
 
 Mirrors to several receivers in step (PROTOCOL.md 4k): `ids[0]` shows the picture, every receiver presents what its
-role says (`video`, `audio` or `both`; the first one's is `video` or `both`, or `audio` with source `audio`). `mode` `interactive` keeps the picture
+role says (AirPlay devices among `ids` are speakers, `audio`, and the first Luch receiver is `ids[0]`'s place; a group
+of AirPlay devices only is refused) (`video`, `audio` or `both`; the first one's is `video` or `both`, or `audio` with source `audio`). `mode` `interactive` keeps the picture
 as fast as alone and lets the sound wait for it (a TV and a speaker); `watch` gives every receiver the same playout
 delay, at least 150 ms (speakers in several rooms, a wall of TVs). Every receiver must be connected (it is connected
 when it is not) and announce `sync` in its welcome; a busy or older one is refused. `StopMirror` on any member ends the
 group; a member that leaves by itself (the first one too) is dropped and the others go on; the last one out ends it.
 The picture is H.264 when a member that shows it cannot decode HEVC. `Stats` of any member then has a `group` part:
 `id`, `mode`, `sound_only`, `d_video_ms`, `d_audio_ms` and the members playing now, each with `id`, `name`, `role`,
-`need_ms`, `video_pts_ms`, `route`, `offset_ms`; and `local`, this computer (`LocalInStep`): `in_step` (the setting),
+`need_ms`, `video_pts_ms`, `route`, `offset_ms` (an AirPlay device: `need_ms` 300, and `airplay`); and `local`, this computer (`LocalInStep`): `in_step` (the setting),
 `playing`, and while it plays `sink` (the output it plays to), `offset_ms`, `delay_ms` (D plus the offset: how late
 it plays), `latency_ms` (what the capture adds), `sink_latency_ms` (the output's own, as PulseAudio or PipeWire
 report it), `need_ms` (what D must at least be for it, counted with the receivers' up to 500 ms), `late` (its
@@ -272,18 +280,21 @@ Puts receiver `id` into the running group that `member` (any receiver in it) pla
 any other request) and its sound at the next OpusHead: never a P-frame of a picture it did not have. When it needs a
 larger D, D rises once for everyone at the same frame. `role` is `video`, `audio` or `both`; `""` is `both`, or
 `audio` in a group of sound only (where a picture role is refused). A group playing HEVC refuses a receiver without an
-HEVC decoder for a picture role. Answered once it plays, or with why not (10 s at most).
+HEVC decoder for a picture role. Answered once it plays, or with why not (10 s at most). An AirPlay device joins as a
+speaker (`""` or `audio`): its session opens first (pairing as for `Mirror`), and it plays from the group's next D on,
+which its need is part of already.
 
 ### `RemoveFromGroup(s id)`
 
-Takes receiver `id` out of the group it plays in: it gets `stop`, the others play on untouched; the last one out ends
-the group. `InvalidArgs` when it is in none.
+Takes receiver `id` out of the group it plays in: it gets `stop` (an AirPlay device: `TEARDOWN`), the others play on
+untouched; the last one out ends the group. `InvalidArgs` when it is in none.
 
 ### `SetOffset(s id, d ms)`
 
 A receiver's own correction in ms, positive = later, within ±1000 (the slider of a group, or a calibration's
 result). It is kept per receiver and output route (a TV with and without its soundbar are two entries), saved, and
-sent at once when the receiver is playing in a group. `id` `local` is this computer playing in step
+applied at once when the receiver is playing in a group (the group's `Stats` show it). An AirPlay device's is one entry
+(its route is `unknown`): it plays at D plus it, from a clean jump (`FLUSH`). `id` `local` is this computer playing in step
 (`LocalInStep`), kept per output (its PulseAudio sink name: the speakers and a headset are two entries) and applied
 within a second. A route without a saved value starts from a preset: HDMI ARC
 +40 ms, a Bluetooth speaker whose delay the platform does not report +150 ms.
