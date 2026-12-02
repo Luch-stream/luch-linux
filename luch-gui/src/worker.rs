@@ -10,9 +10,10 @@ use tokio::{sync::mpsc::UnboundedReceiver, task::JoinHandle};
 
 use crate::{
     bus::LuchProxy,
-    messages::{Command, Event, SenderSettings},
+    messages::{Command, Event, ReceiverSettings, SenderSettings},
     pairing::Step,
     receivers::Receiver,
+    sizes,
     stats::Stats,
     update::Update,
 };
@@ -146,6 +147,29 @@ async fn sender(luchd: &LuchProxy<'static>, events: &Events) {
     }
 }
 
+/// A receiver's sound and codec, and the sizes worth offering it.
+async fn receiver(luchd: &LuchProxy<'static>, id: String, events: &Events) {
+    let settings = async {
+        Ok::<_, zbus::Error>(ReceiverSettings {
+            audio: luchd.get_audio(&id).await?,
+            codec: luchd.get_codec(&id).await?,
+            sizes: sizes::offered(&luchd.capabilities(&id).await?),
+        })
+    };
+    match settings.await {
+        Ok(settings) => events.send(Event::Receiver(id, settings)),
+        Err(e) => events.send(Event::Error(words(e))),
+    }
+}
+
+/// After writing one of luchd's settings: a refusal is told, and the window shows what luchd has.
+async fn written(luchd: &LuchProxy<'static>, done: zbus::Result<()>, events: &Events) {
+    if let Err(e) = done {
+        events.send(Event::Error(words(e)));
+        sender(luchd, events).await;
+    }
+}
+
 async fn poll(luchd: LuchProxy<'static>, watched: Vec<String>, events: Events) {
     for id in watched {
         if let Ok(json) = luchd.stats(&id).await {
@@ -189,6 +213,31 @@ async fn run(luchd: LuchProxy<'static>, command: Command, events: Events) {
         // Fails when there is nothing to drop any more, which is as good.
         Command::Disconnect(id) => {
             let _ = luchd.disconnect(&id).await;
+        }
+        Command::Load(id) => receiver(&luchd, id, &events).await,
+        Command::SetAudio(id, mode) => {
+            if let Err(e) = luchd.set_audio(&id, &mode).await {
+                events.send(Event::Error(words(e)));
+                receiver(&luchd, id, &events).await;
+            }
+        }
+        Command::SetCodec(id, codec) => {
+            if let Err(e) = luchd.set_codec(&id, &codec).await {
+                events.send(Event::Error(words(e)));
+                receiver(&luchd, id, &events).await;
+            }
+        }
+        Command::SetLocalAudio(on) => {
+            let done = luchd.set_local_audio(on).await;
+            written(&luchd, done, &events).await;
+        }
+        Command::SetWatchDevice(on) => {
+            let done = luchd.set_watch_device(on).await;
+            written(&luchd, done, &events).await;
+        }
+        Command::SetUpdateCheck(on) => {
+            let done = luchd.set_update_check(on).await;
+            written(&luchd, done, &events).await;
         }
         _ => {}
     }

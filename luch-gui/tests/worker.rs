@@ -90,6 +90,30 @@ impl FakeLuchd {
         state.mirroring = false;
     }
 
+    fn get_audio(&self, _id: &str) -> String {
+        "auto".into()
+    }
+
+    fn get_codec(&self, _id: &str) -> String {
+        "hevc".into()
+    }
+
+    fn capabilities(&self, _id: &str) -> String {
+        r#"{"hw":{"display":{"modes":["1920x1080@60"]}}}"#.into()
+    }
+
+    fn set_audio(&self, id: &str, mode: &str) {
+        self.0
+            .lock()
+            .unwrap()
+            .calls
+            .push(format!("SetAudio {id} {mode}"));
+    }
+
+    fn set_codec(&self, id: &str, codec: &str) -> fdo::Result<()> {
+        Err(fdo::Error::InvalidArgs(format!("no {codec} for {id}")))
+    }
+
     fn stats(&self, _id: &str) -> String {
         self.0.lock().unwrap().stats.clone()
     }
@@ -322,4 +346,32 @@ async fn pairs_before_the_first_show() {
             "Mirror tv monitor"
         ]
     );
+}
+
+#[tokio::test]
+async fn reads_and_writes_a_receivers_settings() {
+    let mut rig = Rig::new().await;
+    rig.until("the list", |m, _| m.receivers.len() == 1).await;
+    rig.send(vec![Command::Load("tv".into())]);
+    rig.until("the receiver's settings", |m, _| {
+        m.receiver_settings.get("tv").is_some_and(|s| {
+            s.audio == "auto" && s.codec == "hevc" && s.sizes == [(1280, 720), (1920, 1080)]
+        })
+    })
+    .await;
+
+    let commands = rig.model.set_audio("tv", "off");
+    rig.send(commands);
+    rig.until("the write", |_, fake| {
+        fake.lock().unwrap().calls == ["SetAudio tv off"]
+    })
+    .await;
+
+    // A refused write is told, and the window goes back to what luchd has.
+    let commands = rig.model.set_codec("tv", "av1");
+    rig.send(commands);
+    rig.until("the refusal", |m, _| {
+        m.error.as_deref() == Some("no av1 for tv") && m.receiver_settings["tv"].codec == "hevc"
+    })
+    .await;
 }
