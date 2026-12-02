@@ -31,12 +31,13 @@ use tokio::sync::{mpsc, oneshot, watch, Notify};
 
 /// How luchd talks to a TV, best first: Luch (its own receiver: mirroring, the lowest latency, everything), then
 /// Google Cast (state pushed to us, subtitles, speed, about 2 s to start), then DLNA (state polled once a second,
-/// subtitles only on some TVs, one speed).
+/// subtitles only on some TVs, one speed), then Miracast (found over Wi-Fi Direct, p2p/: mirroring only).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Kind {
     Luch,
     Cast,
     Dlna,
+    Miracast,
 }
 
 impl Kind {
@@ -45,11 +46,12 @@ impl Kind {
             Kind::Luch => "luch",
             Kind::Cast => "cast",
             Kind::Dlna => "dlna",
+            Kind::Miracast => "miracast",
         }
     }
 
     pub fn parse(s: &str) -> Option<Kind> {
-        [Kind::Luch, Kind::Cast, Kind::Dlna]
+        [Kind::Luch, Kind::Cast, Kind::Dlna, Kind::Miracast]
             .into_iter()
             .find(|k| k.as_str() == s)
     }
@@ -62,6 +64,7 @@ impl Kind {
             ],
             Kind::Cast => &["media", "photo", "volume", "subs", "rate"],
             Kind::Dlna => &["media", "photo", "volume", "subs"],
+            Kind::Miracast => &["mirror"],
         }
     }
 
@@ -72,6 +75,8 @@ impl Kind {
             Kind::Luch => 30,
             Kind::Cast => 150,
             Kind::Dlna => 600,
+            // No commands: what a press on the screen takes to show, mirrored (docs/other-tvs.md).
+            Kind::Miracast => 200,
         }
     }
 }

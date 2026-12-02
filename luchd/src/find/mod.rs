@@ -4,7 +4,8 @@
 //! 2. after a few seconds with nothing: Bluetooth LE, the receivers' cards over the air (ble.rs);
 //! 3. only when the person asked for it (`Find("all")`), as it needs them and opens the microphone and the camera:
 //!    the TV saying its card by sound (modem.rs) and its QR code held up to the camera (qr.rs); and which TVs nearby
-//!    offer a direct connection over their own Wi-Fi network (direct/mod.rs), never made without the person.
+//!    offer a direct connection over their own Wi-Fi network (direct/mod.rs), never made without the person; and
+//!    Miracast TVs over Wi-Fi Direct (p2p/), as a search takes the radio off its channel for a moment.
 //!
 //! Every receiver found any way is checked with the real hello before it is listed, and joins the same list
 //! (Receivers, ReceiversChanged). `FindProgress` says what is being tried.
@@ -43,16 +44,18 @@ pub enum Rung {
     Sound,
     Qr,
     Direct,
+    Miracast,
 }
 
 impl Rung {
-    pub const ALL: [Rung; 6] = [
+    pub const ALL: [Rung; 7] = [
         Rung::Mdns,
         Rung::Scan,
         Rung::Ble,
         Rung::Sound,
         Rung::Qr,
         Rung::Direct,
+        Rung::Miracast,
     ];
 
     pub fn name(self) -> &'static str {
@@ -63,6 +66,7 @@ impl Rung {
             Rung::Sound => "sound",
             Rung::Qr => "qr",
             Rung::Direct => "direct",
+            Rung::Miracast => "miracast",
         }
     }
 
@@ -82,6 +86,9 @@ impl Rung {
             Rung::Qr => "looking through the camera: hold it up to the QR code on the TV",
             Rung::Direct => {
                 "asking the TVs nearby over Bluetooth whether they connect directly (Wi-Fi Direct)"
+            }
+            Rung::Miracast => {
+                "looking for Miracast TVs over Wi-Fi Direct (screen mirroring must be open on the TV)"
             }
         }
     }
@@ -121,7 +128,7 @@ impl Ladder {
             patience: BLE_LISTEN,
         };
         let person = Tier {
-            rungs: vec![Rung::Sound, Rung::Qr, Rung::Direct],
+            rungs: vec![Rung::Sound, Rung::Qr, Rung::Direct, Rung::Miracast],
             patience: PERSON_LISTEN,
         };
         let tiers = match mode {
@@ -131,7 +138,7 @@ impl Ladder {
                 let rungs: Option<Vec<Rung>> =
                     list.split(',').map(|r| Rung::parse(r.trim())).collect();
                 let rungs = rungs.ok_or_else(|| {
-                    format!("unknown way to look: {list} (auto, all, or some of mdns,scan,ble,sound,qr,direct)")
+                    format!("unknown way to look: {list} (auto, all, or some of mdns,scan,ble,sound,qr,direct,miracast)")
                 })?;
                 vec![Tier {
                     rungs,
@@ -590,6 +597,11 @@ async fn run_rung(rung: Rung, ctx: Ctx, conn: Connection) -> Result<String, Stri
             }
             Ok(crate::direct::say_offers(&offers))
         }
+        Rung::Miracast => {
+            let said = crate::p2p::discover(BLE_LISTEN).await;
+            crate::changed(&conn).await;
+            said
+        }
     }
 }
 
@@ -645,13 +657,14 @@ pub(crate) mod tests {
         assert_eq!(l.due(s(2), false, 0), vec![Rung::Ble]);
         assert_eq!(
             l.due(Duration::from_millis(2100), false, 0),
-            vec![Rung::Sound, Rung::Qr, Rung::Direct]
+            vec![Rung::Sound, Rung::Qr, Rung::Direct, Rung::Miracast]
         );
-        // Never in the automatic climb: a direct connection takes the computer off its network.
+        // Never in the automatic climb: a direct connection takes the computer off its network, a Wi-Fi Direct
+        // search off its channel.
         assert!(!Ladder::new("auto")
             .unwrap()
             .rungs()
-            .any(|r| r == Rung::Direct));
+            .any(|r| r == Rung::Direct || r == Rung::Miracast));
 
         assert_eq!(
             Ladder::new("qr, ble").unwrap().due(s(0), false, 0),
@@ -747,7 +760,7 @@ pub(crate) mod tests {
             Box::pin(async move {
                 match r {
                     Rung::Ble => Err("Bluetooth is off".into()),
-                    Rung::Sound | Rung::Qr | Rung::Direct => {
+                    Rung::Sound | Rung::Qr | Rung::Direct | Rung::Miracast => {
                         tokio::time::sleep(Duration::from_secs(30)).await;
                         Ok("heard nothing".into())
                     }
