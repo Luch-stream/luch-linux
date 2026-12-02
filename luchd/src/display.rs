@@ -657,6 +657,7 @@ mod tests {
             })
         );
         assert_eq!(receiver_box(&w, "video/av01"), Some(ipad), "no max given");
+    }
 
     #[test]
     fn a_tablets_virtual_monitor_is_drawn_at_its_density() {
