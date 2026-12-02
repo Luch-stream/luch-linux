@@ -1,0 +1,57 @@
+//! The part of luchd's D-Bus API (docs/dbus.md) the window uses.
+
+use crate::receivers::Row;
+
+/// The well-known name luchd owns on the session bus.
+pub const NAME: &str = "dev.luch.Luch1";
+
+#[zbus::proxy(
+    interface = "dev.luch.Luch1",
+    default_service = "dev.luch.Luch1",
+    default_path = "/dev/luch/Luch1",
+    gen_blocking = false
+)]
+pub trait Luch {
+    fn receivers(&self) -> zbus::Result<Vec<Row>>;
+    fn refresh(&self) -> zbus::Result<()>;
+    fn sources(&self) -> zbus::Result<Vec<String>>;
+
+    fn connect(&self, id: &str) -> zbus::Result<String>;
+    fn disconnect(&self, id: &str) -> zbus::Result<()>;
+    fn pair(&self, id: &str, code: &str) -> zbus::Result<String>;
+
+    fn mirror(&self, id: &str, source: &str) -> zbus::Result<()>;
+    fn mirror_sized(&self, id: &str, source: &str, width: u32, height: u32) -> zbus::Result<()>;
+    fn stop_mirror(&self, id: &str) -> zbus::Result<()>;
+    fn stats(&self, id: &str) -> zbus::Result<String>;
+    fn capabilities(&self, id: &str) -> zbus::Result<String>;
+
+    fn get_audio(&self, id: &str) -> zbus::Result<String>;
+    fn set_audio(&self, id: &str, mode: &str) -> zbus::Result<()>;
+    fn get_codec(&self, id: &str) -> zbus::Result<String>;
+    fn set_codec(&self, id: &str, codec: &str) -> zbus::Result<()>;
+
+    #[zbus(property)]
+    fn local_audio(&self) -> zbus::Result<bool>;
+    #[zbus(property)]
+    fn set_local_audio(&self, on: bool) -> zbus::Result<()>;
+    #[zbus(property)]
+    fn watch_device(&self) -> zbus::Result<bool>;
+    #[zbus(property)]
+    fn set_watch_device(&self, on: bool) -> zbus::Result<()>;
+    #[zbus(property)]
+    fn update_check(&self) -> zbus::Result<bool>;
+    #[zbus(property)]
+    fn set_update_check(&self, on: bool) -> zbus::Result<()>;
+    #[zbus(property)]
+    fn update(&self) -> zbus::Result<String>;
+    fn check_update(&self) -> zbus::Result<String>;
+    fn install_update(&self) -> zbus::Result<String>;
+
+    #[zbus(signal)]
+    fn receivers_changed(&self) -> zbus::Result<()>;
+    #[zbus(signal)]
+    fn mirror_failed(&self, id: &str, reason: &str) -> zbus::Result<()>;
+    #[zbus(signal)]
+    fn pair_changed(&self, id: &str, state: &str) -> zbus::Result<()>;
+}

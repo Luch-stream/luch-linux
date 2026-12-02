@@ -23,3 +23,4 @@ eframe = { version = "0.38", default-features = false, features = [
 # on GNOME under Wayland.
 winit = "0.30"
 serde_json = "1"
+zbus.workspace = true

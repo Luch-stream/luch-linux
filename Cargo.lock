@@ -2451,6 +2451,7 @@ dependencies = [
  "eframe",
  "serde_json",
  "winit",
+ "zbus 5.19.0",
 ]
 
 [[package]]
