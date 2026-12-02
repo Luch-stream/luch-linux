@@ -1,8 +1,11 @@
 //! The pieces the pages are made of.
 
-use eframe::egui::{Button, Color32, CornerRadius, Frame, Margin, Response, RichText, Stroke, Ui};
+use eframe::egui::{
+    vec2, Button, Color32, CornerRadius, Frame, Margin, Response, RichText, Role, Stroke, Ui,
+    WidgetInfo,
+};
 
-use crate::theme::{bold, icon, Palette};
+use crate::theme::{bold, Palette};
 
 pub fn card(ui: &mut Ui, p: &Palette, highlight: bool, add: impl FnOnce(&mut Ui)) {
     let line = if highlight { p.accent } else { p.border };
@@ -42,8 +45,19 @@ pub fn wide(ui: &mut Ui, text: &str) -> Response {
     ui.add_sized([ui.available_width(), 36.0], Button::new(text))
 }
 
-/// A message with a warning sign on a tinted ground, `text` below the title.
-pub fn note(ui: &mut Ui, back: Color32, fore: Color32, title: &str, text: Option<&str>) {
+/// An icon-only button; `name` is its tooltip and what a screen reader says.
+pub fn icon_button(ui: &mut Ui, glyph: &str, name: &str) -> Response {
+    let r = ui.add(
+        Button::new(RichText::new(glyph).size(18.0))
+            .fill(Color32::TRANSPARENT)
+            .min_size(vec2(34.0, 34.0)),
+    );
+    r.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
+    r.on_hover_text(name)
+}
+
+/// A message on a tinted ground: an icon, a title and lines below it.
+pub fn note(ui: &mut Ui, back: Color32, fore: Color32, glyph: &str, title: &str, lines: &[String]) {
     Frame::new()
         .fill(back)
         .corner_radius(CornerRadius::same(8))
@@ -51,12 +65,12 @@ pub fn note(ui: &mut Ui, back: Color32, fore: Color32, title: &str, text: Option
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_top(|ui| {
-                ui.label(RichText::new(icon::WARNING).size(20.0).color(fore));
+                ui.label(RichText::new(glyph).size(20.0).color(fore));
                 ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.spacing_mut().item_spacing.y = 4.0;
                     ui.label(RichText::new(title).family(bold()).color(fore));
-                    if let Some(text) = text {
-                        ui.label(text);
+                    for line in lines {
+                        ui.label(line);
                     }
                 });
             });

@@ -1,16 +1,32 @@
 //! Draws the model. Everything the person does goes into the model, whose commands are returned for the worker.
 
+mod card;
 mod empty;
 mod header;
 pub mod widgets;
 
+use std::collections::BTreeSet;
+
 use eframe::egui::{self, Frame, Margin, TextureHandle, Ui};
 
-use crate::{i18n::Texts, messages::Command, model::Model, theme::Palette};
+use crate::{
+    i18n::Texts,
+    messages::Command,
+    model::Model,
+    theme::{icon, Palette},
+};
+
+/// What only the window knows.
+#[derive(Default)]
+pub struct View {
+    /// The receivers whose cards are open.
+    pub open: BTreeSet<String>,
+}
 
 /// One frame's drawing.
 struct Draw<'a> {
     model: &'a mut Model,
+    view: &'a mut View,
     texts: &'a Texts,
     p: Palette,
     out: Vec<Command>,
@@ -22,6 +38,7 @@ const COLUMN: f32 = 520.0;
 pub fn draw(
     ui: &mut Ui,
     model: &mut Model,
+    view: &mut View,
     texts: &Texts,
     logo: Option<&TextureHandle>,
 ) -> Vec<Command> {
@@ -29,6 +46,7 @@ pub fn draw(
     let frame = Frame::new().fill(p.bg).inner_margin(Margin::same(16));
     let mut d = Draw {
         model,
+        view,
         texts,
         p,
         out: Vec::new(),
@@ -60,10 +78,8 @@ impl Draw<'_> {
         if self.nothing_to_list(ui) {
             return;
         }
-        for receiver in &self.model.receivers {
-            widgets::card(ui, &self.p, false, |ui| {
-                ui.label(&receiver.name);
-            });
+        for receiver in self.model.receivers.clone() {
+            self.receiver(ui, &receiver);
         }
     }
 
@@ -72,7 +88,14 @@ impl Draw<'_> {
         let Some(why) = self.model.error.clone() else {
             return;
         };
-        widgets::note(ui, self.p.danger_wash, self.p.danger, &why, None);
+        widgets::note(
+            ui,
+            self.p.danger_wash,
+            self.p.danger,
+            icon::WARNING,
+            &why,
+            &[],
+        );
         if widgets::wide(ui, &self.texts.t("dismiss")).clicked() {
             self.model.error = None;
         }

@@ -38,6 +38,7 @@ const fn rgb(v: u32) -> Color32 {
     Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
 }
 
+#[derive(Clone, Copy)]
 pub struct Palette {
     pub bg: Color32,
     pub card: Color32,

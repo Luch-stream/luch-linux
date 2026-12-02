@@ -4,10 +4,17 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
-use crate::{i18n::Texts, model::Model, theme, ui, worker::Worker};
+use crate::{
+    i18n::Texts,
+    model::Model,
+    theme,
+    ui::{self, View},
+    worker::Worker,
+};
 
 pub struct App {
     model: Model,
+    view: View,
     texts: Texts,
     worker: Worker,
     logo: egui::TextureHandle,
@@ -19,6 +26,7 @@ impl App {
         let ctx = cc.egui_ctx.clone();
         App {
             model: Model::default(),
+            view: View::default(),
             texts: Texts::system(),
             worker: Worker::start(move || ctx.request_repaint()),
             logo: theme::logo(&cc.egui_ctx),
@@ -43,7 +51,13 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
-        let commands = ui::draw(ui, &mut self.model, &self.texts, Some(&self.logo));
+        let commands = ui::draw(
+            ui,
+            &mut self.model,
+            &mut self.view,
+            &self.texts,
+            Some(&self.logo),
+        );
         self.worker.send(commands);
         self.worker.send(self.model.watch_changed());
     }
