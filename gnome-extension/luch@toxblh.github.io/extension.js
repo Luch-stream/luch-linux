@@ -411,9 +411,15 @@ function showFile(path) {
         });
 }
 
-/** A TV without the Luch app (luchd's "cast:" and "dlna:" ids): it plays files, it cannot mirror or sleep. */
+/** A TV without the Luch app (luchd's "cast:", "dlna:" and "airplay:" ids): it plays files or sound, it cannot
+ * mirror or sleep. */
 function isTv(id) {
-    return /^(cast|dlna):/.test(id);
+    return /^(cast|dlna|airplay):/.test(id);
+}
+
+/** An AirPlay speaker, TV or Mac: it takes this computer's sound, nothing else. */
+function isAirPlay(id) {
+    return /^airplay:/.test(id);
 }
 
 /** Files picked in a dialog (zenity, or kdialog), or [] when cancelled or there is no dialog to show. */
@@ -753,12 +759,18 @@ class LuchToggle extends QuickMenuToggle {
                 add(T.stop, () => this._proxy.StopMirrorAsync(id));
             } else if (group && Group.candidates([[id]]).length > 0) {
                 add(G.addTo, () => this._proxy.AddToGroupAsync(group.members[0].id, id, ''));
+            } else if (isAirPlay(id)) {
+                add(T.audio, () => this._mirror(id, 'audio'));
             } else if (!isTv(id)) {
                 add(T.fast, () => this._mirror(id, 'fast'));
                 add(T.monitor, () => this._mirror(id, 'monitor'));
                 add(T.window, () => this._mirror(id, 'window'));
                 add(T.extend, () => this._mirror(id, 'virtual'));
                 add(T.audio, () => this._mirror(id, 'audio'));
+            }
+            if (isAirPlay(id)) {
+                this._section.addMenuItem(sub);
+                continue;
             }
             add(T.sendFile, async () => {
                 const files = await chooseFiles(T.chooseFiles);

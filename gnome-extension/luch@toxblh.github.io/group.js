@@ -90,7 +90,7 @@ export const GROUP_WORDS = WORDS;
 
 /** Receivers that can play in a group: Luch receivers (not TVs without Luch, not a browser), as [id, name]. */
 export function candidates(rows) {
-    return rows.filter(r => !/^(cast|dlna|web)[:-]/.test(r[0])).map(r => [r[0], r[1]]);
+    return rows.filter(r => !/^(cast|dlna|airplay|web)[:-]/.test(r[0])).map(r => [r[0], r[1]]);
 }
 
 /**

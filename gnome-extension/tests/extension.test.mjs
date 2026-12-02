@@ -52,6 +52,14 @@ test('TVs without Luch are told by their id', () => {
     assert.ok(isTv('cast:1c4f3a2b9d8e7f60a1b2c3d4e5f60718'));
     assert.ok(isTv('dlna:5f1c2e3d-0000-1000-8000-0123456789ab'));
     assert.ok(!isTv('3f0c2a8e-9d1b-4c7e-8a55-0b6f2d9e1c47'));
+    assert.ok(isTv('airplay:a28cc9004060'));
+    const isAirPlay = new Function('id', ext.match(/function isAirPlay\(id\) \{([\s\S]*?)\n\}/)[1]);
+    assert.ok(isAirPlay('airplay:a28cc9004060'));
+    assert.ok(!isAirPlay('cast:1c4f3a2b9d8e7f60a1b2c3d4e5f60718'));
+    // An AirPlay row offers its sound only: no file, presentation, sleep or disconnect.
+    const row = ext.slice(ext.indexOf('} else if (isAirPlay(id)) {'), ext.indexOf('add(T.sendFile'));
+    assert.match(row, /add\(T\.audio, \(\) => this\._mirror\(id, 'audio'\)\)/);
+    assert.match(row, /if \(isAirPlay\(id\)\) \{\s*this\._section\.addMenuItem\(sub\);\s*continue;/);
 });
 
 test('the menu follows a direct connection, and only while it is under way', () => {
