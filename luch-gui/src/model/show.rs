@@ -9,7 +9,7 @@ use crate::{
     stats::Stats,
 };
 
-/// Without a picture for this long, the screen-sharing dialog of this computer is probably what everyone waits for.
+/// Without a picture for this long, a portal mode is probably waiting for this computer's screen-sharing dialog.
 const DIALOG_AFTER: Duration = Duration::from_millis(1500);
 /// luchd lets go of a show that failed first and says why a moment later.
 const REASON_WITHIN: Duration = Duration::from_secs(1);
@@ -204,6 +204,11 @@ impl Model {
     }
 
     pub(super) fn stats(&mut self, id: &str, stats: Stats, now: Instant) {
+        // Only these ask on this computer; `fast` reads the screen by itself.
+        let portal = self
+            .requests
+            .get(id)
+            .is_some_and(|r| ["monitor", "window", "virtual"].contains(&r.source.as_str()));
         let Some(show) = self.shows.get_mut(id) else {
             return;
         };
@@ -214,7 +219,7 @@ impl Model {
                 *show = Show::Showing(stats)
             }
             Show::Starting { since: Some(since) }
-                if stats.asking || now.duration_since(*since) > DIALOG_AFTER =>
+                if stats.asking || (portal && now.duration_since(*since) > DIALOG_AFTER) =>
             {
                 *show = Show::Waiting
             }
@@ -265,8 +270,21 @@ mod tests {
     }
 
     #[test]
+    fn a_long_wait_in_the_fast_mode_is_still_starting() {
+        let (mut m, t) = (Model::default(), Instant::now());
+        m.start(request());
+        m.mirrored("tv", Ok(()), t);
+        m.stats("tv", Stats::default(), later(t, 9000));
+        assert_eq!(m.show("tv"), Some(&Show::Starting { since: Some(t) }));
+    }
+
+    #[test]
     fn a_long_wait_or_asking_means_the_dialog() {
         let (mut m, t) = (Model::default(), Instant::now());
+        let request = || Request {
+            source: "monitor".into(),
+            ..request()
+        };
         m.start(request());
         m.mirrored("tv", Ok(()), t);
         m.stats("tv", Stats::default(), later(t, 1600));
