@@ -8,10 +8,45 @@ import * as G from '../luch@toxblh.github.io/group.js';
 const en = G.words(false), ru = G.words(true);
 const tvs = [['a1', 'Living room'], ['b2', 'Kitchen'], ['c3', 'Bedroom']];
 
-test('only receivers with Luch can play together', () => {
+test('receivers with Luch and AirPlay devices can play together, other TVs not', () => {
     const rows = [['a1', 'Living room'], ['cast:1c4f', 'Chromecast'], ['dlna:5f1c', 'Old TV'],
-        ['web-3f0c', 'Web'], ['b2', 'Kitchen']];
-    assert.deepEqual(G.candidates(rows), [['a1', 'Living room'], ['b2', 'Kitchen']]);
+        ['web-3f0c', 'Web'], ['b2', 'Kitchen'], ['airplay:a28cc9004060', 'HomePod']];
+    assert.deepEqual(G.candidates(rows), [['a1', 'Living room'], ['b2', 'Kitchen'],
+        ['airplay:a28cc9004060', 'HomePod']]);
+    // AirPlay devices alone cannot start one: a TV with Luch leads.
+    assert.ok(G.startable([['a1', 'Living room'], ['airplay:a28cc9004060', 'HomePod']]));
+    assert.ok(!G.startable([['airplay:a28cc9004060', 'HomePod'], ['airplay:0011223344aa', 'Kitchen speaker']]));
+    assert.ok(!G.startable([['a1', 'Living room']]));
+});
+
+const withAirPlay = [['airplay:a28cc9004060', 'HomePod'], ...tvs];
+
+test('an AirPlay device is a speaker in every choice, and a TV with Luch leads', () => {
+    const c = new G.Choice(withAirPlay, en);
+    assert.deepEqual(c.result(), {ids: ['a1', 'airplay:a28cc9004060', 'b2', 'c3'],
+        roles: ['both', 'audio', 'both', 'both'], source: 'fast', mode: 'watch'});
+    c.setPreset('music');
+    assert.deepEqual(c.result().roles, ['audio', 'audio', 'audio', 'audio']);
+    c.setPreset('split');
+    // It cannot take the picture.
+    assert.deepEqual(c.view().rows.map(r => r.picture), [false, true, false, false]);
+    c.setPicture('airplay:a28cc9004060');
+    assert.deepEqual(c.result(), {ids: ['a1', 'airplay:a28cc9004060', 'b2', 'c3'],
+        roles: ['video', 'audio', 'audio', 'audio'], source: 'fast', mode: 'interactive'});
+    // Only AirPlay devices ticked: no TV to lead them.
+    const two = new G.Choice([...withAirPlay, ['airplay:0011223344aa', 'Kitchen speaker']], en);
+    for (const id of ['a1', 'b2', 'c3'])
+        two.tick(id, false);
+    assert.equal(two.view().error, en.tickLuch);
+    assert.equal(two.result(), null);
+});
+
+test('an AirPlay device can be added to a playing group, and removed as its sound', () => {
+    const g = {...group, members: [...group.members,
+        {id: 'airplay:a28cc9004060', name: 'HomePod', role: 'audio', present: true, need_ms: 300, offset_ms: 0}]};
+    assert.deepEqual(G.addable([...withAirPlay, ['airplay:0011223344aa', 'Kitchen speaker']], group),
+        [['airplay:a28cc9004060', 'HomePod'], ['c3', 'Bedroom'], ['airplay:0011223344aa', 'Kitchen speaker']]);
+    assert.deepEqual(G.removals(g, en).at(-1), ['airplay:a28cc9004060', 'Remove HomePod (sound)']);
 });
 
 test('every TV is ticked to begin with, and this screen goes to all of them, in step', () => {

@@ -956,7 +956,7 @@ class LuchToggle extends QuickMenuToggle {
     _renderGroup(group) {
         if (!group) {
             const can = Group.candidates(this._rows);
-            if (can.length >= 2)
+            if (Group.startable(can))
                 this._section.addAction(G.entry, () => this._startGroup(can));
             return;
         }
