@@ -3,7 +3,7 @@
 use eframe::egui::{RichText, Ui};
 
 use super::{widgets, Draw};
-use crate::{messages::ReceiverSettings, receivers::Receiver};
+use crate::{messages::ReceiverSettings, receivers::Receiver, theme::icon};
 
 impl Draw<'_> {
     pub(super) fn details(&mut self, ui: &mut Ui, r: &Receiver) {
@@ -20,14 +20,34 @@ impl Draw<'_> {
             return;
         };
         self.sound(ui, r, &settings);
-        self.codec(ui, r, &settings);
-        self.size(ui, r, &settings);
         self.volume(ui, r);
-        self.tv(ui, r);
+        // What is seldom needed waits one step further.
+        if self.more_settings(ui, r) {
+            self.codec(ui, r, &settings);
+            self.size(ui, r, &settings);
+            self.tv(ui, r);
+        }
         if self.model.show(&r.id).is_some() {
             let note = RichText::new(self.texts.t("next-show")).small();
             ui.label(note.color(self.p.muted));
         }
+    }
+
+    /// "More Settings", open or not.
+    fn more_settings(&mut self, ui: &mut Ui, r: &Receiver) -> bool {
+        let mut open = self.view.more.contains(&r.id);
+        let said = self.texts.t("more-settings");
+        let caret = if open { icon::LESS } else { icon::MORE };
+        let text = format!("{said}  {caret}");
+        if widgets::named(widgets::wide(ui, &text), &said, &r.name).clicked() {
+            open = !open;
+            if open {
+                self.view.more.insert(r.id.clone());
+            } else {
+                self.view.more.remove(&r.id);
+            }
+        }
+        open
     }
 
     fn sound(&mut self, ui: &mut Ui, r: &Receiver, settings: &ReceiverSettings) {

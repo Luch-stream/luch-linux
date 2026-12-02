@@ -26,6 +26,7 @@ source-audio = Только звук
 source-fast169 = В формате 16:9
 more = Другие способы и настройки
 less = Свернуть
+more-settings = Дополнительно
 sound-and-picture = Звук и картинка
 
 ## A show

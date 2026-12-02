@@ -34,6 +34,8 @@ pub struct View {
     pub settings: bool,
     /// The receivers whose cards are open.
     pub open: BTreeSet<String>,
+    /// The open cards that show their seldom needed settings too.
+    pub more: BTreeSet<String>,
     /// The digits typed into the pairing dialog.
     pub code: String,
     /// The receiver whose position slider is held, and where.

@@ -290,6 +290,7 @@ fn every_state_draws_in_every_language() {
             state(&mut m, t);
             let mut h = window(m, language);
             h.state_mut().view.open.insert("a".into());
+            h.state_mut().view.more.insert("a".into());
             h.run_steps(3);
             h.state_mut().view.settings = true;
             h.run_steps(3);
@@ -512,6 +513,8 @@ fn a_tv_is_turned_off_and_forgotten_after_asking() {
     h.set_size(eframe::egui::vec2(460.0, 1600.0));
     h.state_mut().view.open.insert("a".into());
     h.run_steps(3);
+    assert!(h.query_by_label("Turn Off the TV: Living room").is_none());
+    press(&mut h, "More Settings: Living room");
     press(&mut h, "Always allow");
     press(&mut h, "Turn Off the TV: Living room");
     press(&mut h, "Forget Pairing…: Living room");

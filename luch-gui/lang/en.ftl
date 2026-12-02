@@ -26,6 +26,7 @@ source-audio = Sound Only
 source-fast169 = In 16:9
 more = Other ways and settings
 less = Fold
+more-settings = More Settings
 sound-and-picture = Sound and picture
 
 ## A show
