@@ -109,6 +109,10 @@ pub async fn session(
         futures_util::stream::iter([now]).chain(changes.filter_map(|change| async move {
             change.args().ok().map(|a| a.new_owner().is_some())
         }));
+    let theme = events.clone();
+    tokio::spawn(crate::portal::follow(conn.clone(), move |dark| {
+        theme.send(Event::DarkDesktop(dark));
+    }));
     serve(LuchProxy::new(&conn).await?, commands, presence, events).await
 }
 

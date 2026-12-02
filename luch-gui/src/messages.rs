@@ -76,4 +76,6 @@ pub enum Event {
     Update(Update),
     /// A call failed that no state of its own shows.
     Error(String),
+    /// Whether the desktop is dark.
+    DarkDesktop(bool),
 }

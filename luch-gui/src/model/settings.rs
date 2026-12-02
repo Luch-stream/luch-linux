@@ -9,6 +9,7 @@ impl Model {
         if !up {
             *self = Model {
                 sizes: std::mem::take(&mut self.sizes),
+                dark_desktop: self.dark_desktop,
                 ..Model::default()
             };
         }
@@ -126,9 +127,11 @@ mod tests {
         m.apply(Event::Service(true), t);
         m.apply(Event::Sources(vec!["fast".into()]), t);
         m.set_size("tv", Some((1280, 720)));
+        m.apply(Event::DarkDesktop(false), t);
         m.apply(Event::Service(false), t);
         assert_eq!(m.service, Some(false));
         assert!(m.sources.is_empty());
         assert_eq!(m.size("tv"), Some((1280, 720)));
+        assert_eq!(m.dark_desktop, Some(false));
     }
 }

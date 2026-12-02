@@ -395,16 +395,31 @@ async fn asks_for_a_new_release() {
     .await;
 }
 
+/// No service directories: asking for the portal must not start the desktop's real one.
+const BUS_CONFIG: &str = r#"<busconfig>
+  <type>session</type>
+  <listen>unix:tmpdir=/tmp</listen>
+  <policy context="default">
+    <allow send_destination="*" eavesdrop="true"/>
+    <allow eavesdrop="true"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>"#;
+
 /// A bus of the test's own, so the desktop's luchd is never in it.
 struct Bus {
     daemon: Child,
+    config: std::path::PathBuf,
     address: String,
 }
 
 impl Bus {
     fn start() -> Option<Bus> {
+        let config = std::env::temp_dir().join(format!("luch-gui-bus-{}.conf", std::process::id()));
+        std::fs::write(&config, BUS_CONFIG).ok()?;
         let mut daemon = std::process::Command::new("dbus-daemon")
-            .args(["--session", "--nofork", "--print-address=1"])
+            .arg(format!("--config-file={}", config.display()))
+            .args(["--nofork", "--print-address=1"])
             .stdout(Stdio::piped())
             .spawn()
             .ok()?;
@@ -414,6 +429,7 @@ impl Bus {
             .ok()?;
         Some(Bus {
             daemon,
+            config,
             address: address.trim().into(),
         })
     }
@@ -435,6 +451,7 @@ impl Drop for Bus {
     fn drop(&mut self) {
         let _ = self.daemon.kill();
         let _ = self.daemon.wait();
+        let _ = std::fs::remove_file(&self.config);
     }
 }
 

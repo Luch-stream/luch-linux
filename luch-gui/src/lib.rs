@@ -6,6 +6,7 @@ pub mod i18n;
 pub mod messages;
 pub mod model;
 pub mod pairing;
+pub mod portal;
 pub mod prefs;
 pub mod receivers;
 pub mod sizes;

@@ -26,6 +26,8 @@ pub struct Model {
     pub update: Update,
     /// The last call that failed outside a show.
     pub error: Option<String>,
+    /// What the desktop asks for; `None` without a settings portal.
+    pub dark_desktop: Option<bool>,
     sizes: HashMap<String, (u32, u32)>,
     /// As luchd last listed them.
     pub receivers: Vec<Receiver>,
@@ -59,6 +61,7 @@ impl Model {
             Event::Sender(settings) => self.sender = Some(settings),
             Event::Update(update) => self.update = update,
             Event::Error(why) => self.error = Some(why),
+            Event::DarkDesktop(dark) => self.dark_desktop = Some(dark),
             Event::Receivers(receivers) => self.listed(receivers, now),
             Event::MirrorFailed(id, reason) => self.failed(&id, reason),
         }

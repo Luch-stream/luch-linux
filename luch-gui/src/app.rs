@@ -67,9 +67,15 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
-        ui.ctx().set_theme(match self.view.prefs.look {
-            Look::Light => egui::Theme::Light,
-            Look::Dark | Look::System => egui::Theme::Dark,
+        // Without a portal to ask, dark.
+        let dark = match self.view.prefs.look {
+            Look::System => self.model.dark_desktop.unwrap_or(true),
+            look => look == Look::Dark,
+        };
+        ui.ctx().set_theme(if dark {
+            egui::Theme::Dark
+        } else {
+            egui::Theme::Light
         });
         let commands = ui::draw(
             ui,
