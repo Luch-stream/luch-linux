@@ -68,7 +68,11 @@ impl Model {
                 self.error = Some(why);
             }
             Event::DarkDesktop(dark) => self.dark_desktop = Some(dark),
-            Event::Receivers(receivers) => self.listed(receivers, now),
+            // A list read just before luchd went away can arrive after.
+            Event::Receivers(receivers) if self.service != Some(false) => {
+                self.listed(receivers, now)
+            }
+            Event::Receivers(_) => {}
             Event::MirrorFailed(id, reason) => self.failed(&id, reason),
             Event::StopFailed(id, why) => self.stop_failed(&id, why),
         }

@@ -128,6 +128,18 @@ mod tests {
     }
 
     #[test]
+    fn a_list_that_comes_after_the_service_left_is_dropped() {
+        let (mut m, t) = (Model::default(), Instant::now());
+        m.apply(Event::Service(false), t);
+        let tv = crate::receivers::Receiver {
+            id: "tv".into(),
+            ..Default::default()
+        };
+        m.apply(Event::Receivers(vec![tv]), t);
+        assert!(m.receivers.is_empty());
+    }
+
+    #[test]
     fn without_the_service_nothing_holds_but_the_choices_of_the_window() {
         let (mut m, t) = (Model::default(), Instant::now());
         m.apply(Event::Service(true), t);
