@@ -56,8 +56,8 @@ pub enum Command {
     AllowFastMode(String),
     /// Whose `Stats` to read over and over.
     Watch(Vec<String>),
-    /// Ask which files to send to this receiver, in the desktop's dialog.
-    PickFiles(String),
+    /// Ask which files to send to this receiver, in the desktop's dialog with this title.
+    PickFiles(String, String),
     /// Send files or links to a receiver.
     Cast(String, Vec<String>),
     StopCast(String),

@@ -9,7 +9,7 @@ use std::{
 
 use luch_gui::{
     messages::{Command, Event, SenderSettings},
-    model::{Model, Show},
+    model::{Casting, Model, Show},
     receivers::Row,
     worker::{proxy, serve, session, Events},
 };
@@ -178,6 +178,49 @@ impl FakeLuchd {
     fn check_update(&self) -> String {
         r#"{"current":"0.5.2","latest":"0.5.3","available":true,"can_install":true}"#.into()
     }
+
+    async fn cast(
+        &self,
+        id: &str,
+        items: Vec<String>,
+        _options: &str,
+        #[zbus(signal_emitter)] e: SignalEmitter<'_>,
+    ) -> String {
+        self.0
+            .lock()
+            .unwrap()
+            .calls
+            .push(format!("Cast {id} {}", items.join(" ")));
+        let e = e.to_owned();
+        let id = id.to_string();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let state = r#"{"state":"playing","pos":0,"dur":60}"#;
+            let _ = FakeLuchd::media_state_changed(&e, &id, state).await;
+        });
+        "media".into()
+    }
+
+    fn media_cmd(&self, id: &str, cmd: &str) {
+        self.0
+            .lock()
+            .unwrap()
+            .calls
+            .push(format!("MediaCmd {id} {cmd}"));
+    }
+
+    fn media_state(&self, _id: &str) -> String {
+        "{}".into()
+    }
+
+    async fn stop_cast(&self, id: &str, #[zbus(signal_emitter)] e: SignalEmitter<'_>) {
+        self.0.lock().unwrap().calls.push(format!("StopCast {id}"));
+        let state = r#"{"state":"stopped","reason":"sender"}"#;
+        let _ = FakeLuchd::media_state_changed(&e, id, state).await;
+    }
+
+    #[zbus(signal)]
+    async fn media_state_changed(e: &SignalEmitter<'_>, id: &str, state: &str) -> zbus::Result<()>;
 
     #[zbus(signal)]
     async fn receivers_changed(e: &SignalEmitter<'_>) -> zbus::Result<()>;
@@ -649,4 +692,35 @@ async fn picks_files_through_the_portal() {
         .expect("the portal's answer is heard")
         .unwrap();
     assert_eq!(picked, ["/home/a/a film.mkv", "/home/a/subs.srt"]);
+}
+
+#[tokio::test]
+async fn sends_a_film_and_steers_it() {
+    let mut rig = Rig::new().await;
+    rig.until("the list", |m, _| m.receivers.len() == 1).await;
+    let commands = rig.model.cast("tv", vec!["/home/a/film.mkv".into()]);
+    rig.send(commands);
+    rig.until(
+        "it plays",
+        |m, _| matches!(m.casting("tv"), Some(Casting::Media(p)) if p.duration == Some(60.0)),
+    )
+    .await;
+    let commands = rig.model.skip("tv", 10);
+    rig.send(commands);
+    rig.until("the skip", |_, fake| fake.lock().unwrap().calls.len() == 2)
+        .await;
+    let commands = rig.model.stop_cast("tv");
+    rig.send(commands);
+    rig.until("the end", |m, fake| {
+        m.casting("tv").is_none() && fake.lock().unwrap().calls.len() == 3
+    })
+    .await;
+    assert_eq!(
+        rig.fake.lock().unwrap().calls,
+        [
+            "Cast tv /home/a/film.mkv",
+            r#"MediaCmd tv {"do":"skip","by":10}"#,
+            "StopCast tv"
+        ]
+    );
 }

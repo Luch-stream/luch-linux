@@ -17,6 +17,8 @@ use zbus::Connection;
 
 use crate::{
     bus::{LuchProxy, NAME},
+    chooser,
+    media::Playback,
     messages::{Command, Event, ReceiverSettings, SenderSettings},
     pairing::Step,
     receivers::{self, Receiver},
@@ -145,6 +147,7 @@ pub async fn serve(
     let mut changed = luchd.receive_receivers_changed().await?;
     let mut failed = luchd.receive_mirror_failed().await?;
     let mut pairing = luchd.receive_pair_changed().await?;
+    let mut media = luchd.receive_media_state_changed().await?;
     // Also changes made elsewhere, with `luchctl` or the GNOME menu.
     let mut properties = zbus::fdo::PropertiesProxy::builder(luchd.inner().connection())
         .destination(luchd.inner().destination().to_owned())?
@@ -180,6 +183,12 @@ pub async fn serve(
             Some(signal) = failed.next() => {
                 if let Ok(a) = signal.args() {
                     events.send(Event::MirrorFailed(a.id().to_string(), a.reason().to_string()));
+                }
+            }
+            Some(signal) = media.next() => {
+                if let Ok(a) = signal.args() {
+                    let playback = Playback::parse(a.state());
+                    events.send(Event::Media(a.id().to_string(), playback));
                 }
             }
             Some(signal) = pairing.next() => {
@@ -358,11 +367,32 @@ async fn run(luchd: LuchProxy<'static>, command: Command, events: Events) {
         }
         // The loop keeps it.
         Command::Watch(_) => {}
-        Command::PickFiles(_)
-        | Command::Cast(..)
-        | Command::StopCast(_)
-        | Command::MediaCommand(..)
-        | Command::LoadMedia(_) => {}
+        Command::PickFiles(id, title) => {
+            let conn = luchd.inner().connection();
+            match chooser::pick(conn, &title, true, None).await {
+                Ok(files) => events.send(Event::Picked(id, files)),
+                Err(e) => events.send(Event::Error(words(e))),
+            }
+        }
+        Command::Cast(id, files) => {
+            let answer = luchd.cast(&id, &files, "").await.map_err(words);
+            events.send(Event::Cast(id, answer));
+        }
+        Command::StopCast(id) => told_if_refused(luchd.stop_cast(&id).await, &events),
+        Command::MediaCommand(id, command) => {
+            told_if_refused(luchd.media_cmd(&id, &command).await, &events)
+        }
+        Command::LoadMedia(id) => {
+            if let Ok(json) = luchd.media_state(&id).await {
+                events.send(Event::Media(id, Playback::parse(&json)));
+            }
+        }
+    }
+}
+
+fn told_if_refused(done: zbus::Result<()>, events: &Events) {
+    if let Err(e) = done {
+        events.send(Event::Error(words(e)));
     }
 }
 

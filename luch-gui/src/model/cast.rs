@@ -26,9 +26,9 @@ impl Model {
         self.casts.get(id)
     }
 
-    /// The person wants to send files: ask which.
-    pub fn pick_files(&self, id: &str) -> Vec<Command> {
-        vec![Command::PickFiles(id.into())]
+    /// The person wants to send files: ask which, in a dialog with this title.
+    pub fn pick_files(&self, id: &str, title: &str) -> Vec<Command> {
+        vec![Command::PickFiles(id.into(), title.into())]
     }
 
     pub fn cast(&mut self, id: &str, files: Vec<String>) -> Vec<Command> {
@@ -52,10 +52,11 @@ impl Model {
             return Vec::new();
         };
         match answer.as_deref() {
+            // What it does from now on comes as `MediaStateChanged`.
             Ok("media") => {
                 let loading = Casting::Media(Playback::default());
                 self.casts.insert(id.into(), loading);
-                vec![Command::LoadMedia(id.into())]
+                Vec::new()
             }
             Ok("photo") => {
                 self.casts.insert(id.into(), Casting::Photo);
@@ -171,8 +172,7 @@ mod tests {
     #[test]
     fn a_film_is_followed_until_it_stops() {
         let mut m = sent();
-        let load = m.cast_answered("tv", Ok("media".into()));
-        assert_eq!(load, [Command::LoadMedia("tv".into())]);
+        m.cast_answered("tv", Ok("media".into()));
         m.media("tv", Some(playing(3.0)));
         assert_eq!(m.casting("tv"), Some(&Casting::Media(playing(3.0))));
         m.media("tv", None);

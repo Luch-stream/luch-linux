@@ -48,6 +48,13 @@ pub trait Luch {
     fn check_update(&self) -> zbus::Result<String>;
     fn install_update(&self) -> zbus::Result<String>;
 
+    fn cast(&self, id: &str, items: &[String], options: &str) -> zbus::Result<String>;
+    fn stop_cast(&self, id: &str) -> zbus::Result<()>;
+    fn media_cmd(&self, id: &str, cmd: &str) -> zbus::Result<()>;
+    fn media_state(&self, id: &str) -> zbus::Result<String>;
+
+    #[zbus(signal)]
+    fn media_state_changed(&self, id: &str, state: &str) -> zbus::Result<()>;
     #[zbus(signal)]
     fn receivers_changed(&self) -> zbus::Result<()>;
     #[zbus(signal)]
