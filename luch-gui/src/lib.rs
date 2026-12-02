@@ -1,5 +1,6 @@
 //! Luch's window as a library, so its parts can be tested without opening one.
 
+pub mod app;
 pub mod bus;
 pub mod i18n;
 pub mod messages;
@@ -9,5 +10,6 @@ pub mod receivers;
 pub mod sizes;
 pub mod stats;
 pub mod theme;
+pub mod ui;
 pub mod update;
 pub mod worker;
