@@ -70,6 +70,10 @@ pub struct Target {
     pub niri_virtual: bool,
     pub mirror169: bool,
     pub ws: Option<WebMedia>,
+    /// A TV with Google Cast: media goes into its Cast Streaming session instead (tv/cast_stream).
+    pub cast: Option<crate::tv::cast_stream::Media>,
+    /// The most bitrate the receiver takes (kbit/s), 0 for no limit: the picture gets `kbps_for` its size, or this.
+    pub kbps: u32,
     /// The `audio` part of `start` (limits::start_audio), or None for the picture only.
     pub audio: Option<Value>,
     /// The format the session's sound is captured in (limits::agree): Opus, or raw PCM (limits::PCM).
@@ -1123,6 +1127,8 @@ enum Out {
     /// Whole frame per message (websocket framing is reliable and ordered); on a full queue the frame is dropped — the
     /// browser lags, the stream must not — and a picture's asks for an IDR (none for the sound's: it needs none).
     Ws(mpsc::Sender<Vec<u8>>, Option<Arc<IdrGate>>),
+    /// A Cast Streaming stream: it numbers, encrypts, packetizes and resends frames itself (None: the TV took none).
+    Cast(Option<Arc<crate::tv::cast_stream::Stream>>),
 }
 
 /// Shards per burst before a short pause, so a big IDR doesn't overflow the Wi-Fi queue.
@@ -1156,6 +1162,10 @@ impl Tx {
         Self::with(kind, Out::Ws(tx, idr))
     }
 
+    fn cast(kind: u8, stream: Option<Arc<crate::tv::cast_stream::Stream>>) -> Self {
+        Self::with(kind, Out::Cast(stream))
+    }
+
     fn with(kind: u8, out: Out) -> Self {
         Tx {
             out,
@@ -1178,7 +1188,7 @@ impl Tx {
     fn dests(&self) -> Vec<Arc<Dest>> {
         match &self.out {
             Out::Udp(d) => d.read().unwrap().clone(),
-            Out::Ws(..) => Vec::new(),
+            Out::Ws(..) | Out::Cast(_) => Vec::new(),
         }
     }
 
@@ -1329,6 +1339,19 @@ impl Tx {
                     idr.request();
                 }
             }
+            // Cast receivers set up Opus from the OFFER: the OpusHead is not for them. The frame plays at its capture
+            // time (now less the host latency) plus the playout delay.
+            Out::Cast(Some(s)) if flags & F_CONFIG == 0 => {
+                let host = Duration::from_micros(host_lat as u64 * 100);
+                let now = std::time::Instant::now();
+                s.send_frame(
+                    data,
+                    flags & F_IDR != 0,
+                    pts_us,
+                    now.checked_sub(host).unwrap_or(now),
+                );
+            }
+            Out::Cast(_) => {}
         }
     }
 }
@@ -2103,12 +2126,14 @@ fn render_node() -> String {
 /// Hooks the appsinks to the senders; returns the "resend OpusHead" flag (set on every video IDR).
 /// `idr` takes every keyframe request of the session; the encoder asks it once per frame.
 /// Without a "v" sink only audio is wired.
+#[allow(clippy::too_many_arguments)]
 fn wire(
     p: &gst::Pipeline,
     video: Arc<Tx>,
     audio: Arc<Tx>,
     idr: Arc<IdrGate>,
     size: Size,
+    kbps: u32,
     codec: &'static str,
     pcm: bool,
 ) -> Arc<AtomicBool> {
@@ -2161,7 +2186,7 @@ fn wire(
                             size.width,
                             size.height,
                             FPS,
-                            kbps_for(size.width, size.height),
+                            kbps,
                         ) {
                             Ok(e) => *enc = Some(e),
                             Err(e) => {
@@ -2386,18 +2411,19 @@ fn kms_codec(mime: &str) -> &'static str {
 /// Lowest-latency video: luch-kms (KMS scanout -> EGL NV12 -> VA-API encoder) as a child, or through its
 /// socket, forwarding its packets as they come. `k` on its input forces an IDR. `dead` hears why the helper's stream
 /// ended when it was not stopped by us.
+#[allow(clippy::too_many_arguments)]
 fn spawn_kms(
     video: Arc<Tx>,
     need_head: Arc<AtomicBool>,
     codec: &'static str,
     size: Size,
+    kbps: u32,
     pipeline: gst::Pipeline,
     idr: Arc<IdrGate>,
     dead: mpsc::UnboundedSender<String>,
 ) -> Result<Grabber, String> {
     use std::io::{Read, Write};
     use std::process::{Command, Stdio};
-    let kbps = kbps_for(size.width, size.height);
     let opts = format!(
         "--size {}x{} --fps {FPS} --kbps {kbps} --codec {}",
         size.width,
@@ -2886,6 +2912,10 @@ pub async fn run(
     };
 
     let codec = t.codec;
+    let kbps = match kbps_for(size.width, size.height) {
+        k if t.kbps > 0 => k.min(t.kbps),
+        k => k,
+    };
     let video = (!t.audio_only).then_some(control::Video {
         codec,
         width: size.width,
@@ -2927,6 +2957,11 @@ pub async fn run(
         (
             Arc::new(Tx::ws(KIND_VIDEO, ws.video, Some(idr.clone()))),
             Arc::new(Tx::ws(KIND_AUDIO, ws.audio, None)),
+        )
+    } else if let Some(c) = t.cast.clone() {
+        (
+            Arc::new(Tx::cast(KIND_VIDEO, c.video)),
+            Arc::new(Tx::cast(KIND_AUDIO, c.audio.filter(|_| target_sound))),
         )
     } else {
         let (vp, ap) = control::ready_ports(&ready).ok_or(format!("bad ready: {ready}"))?;
@@ -3098,6 +3133,7 @@ pub async fn run(
                     audio.clone(),
                     idr.clone(),
                     size,
+                    kbps,
                     codec,
                     pcm,
                 )
@@ -3132,6 +3168,7 @@ pub async fn run(
             need_head.clone(),
             codec,
             size,
+            kbps,
             p.clone(),
             idr.clone(),
             kms_dead,
@@ -4284,6 +4321,7 @@ mod tests {
             audio,
             idr.clone(),
             Size::default(),
+            kbps_for(1920, 1080),
             luch_proto::session::AVC,
             false,
         );

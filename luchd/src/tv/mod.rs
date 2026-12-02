@@ -1,5 +1,6 @@
 //! TVs without the Luch app (docs/other-tvs.md): DLNA/UPnP renderers and Chromecasts play what `Cast` is given,
-//! fetching it over HTTP from `cast::Server` like a Luch receiver does. They are found next to the Luch receivers
+//! fetching it over HTTP from `cast::Server` like a Luch receiver does; a Chromecast also mirrors the screen
+//! (cast_stream/: Cast Streaming). They are found next to the Luch receivers
 //! (SSDP, mDNS `_googlecast._tcp`), shown in the same list, one row per TV, and driven through the same D-Bus calls:
 //! `Cast`, `MediaCmd`, `MediaState`, `StopCast`, `SetVolume`. What they report is told as Luch's `media_state`.
 //!
@@ -31,7 +32,8 @@ use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot, watch, Notify};
 
 /// How luchd talks to a TV, best first: Luch (its own receiver: mirroring, the lowest latency, everything), then
-/// Google Cast (state pushed to us, subtitles, speed, about 2 s to start), then DLNA (state polled once a second,
+/// Google Cast (mirroring through Cast Streaming at 100 ms of playout delay or so, state pushed to us, subtitles,
+/// speed, about 2 s to start), then DLNA (state polled once a second,
 /// subtitles only on some TVs, one speed).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Kind {
@@ -61,7 +63,7 @@ impl Kind {
             Kind::Luch => &[
                 "mirror", "media", "photo", "doc", "apps", "volume", "subs", "rate",
             ],
-            Kind::Cast => &["media", "photo", "volume", "subs", "rate"],
+            Kind::Cast => &["mirror", "media", "photo", "volume", "subs", "rate"],
             Kind::Dlna => &["media", "photo", "volume", "subs"],
         }
     }
@@ -179,15 +181,19 @@ pub fn describe(g: &Group) -> Value {
     })
 }
 
-/// What `Capabilities` says of a TV that has no Luch welcome: its kind and modes, as a welcome would.
+/// What `Capabilities` says of a TV that has no Luch welcome: its kind and modes, as a welcome would ("mirror"
+/// and "audio", sound only, where it mirrors).
 pub fn capabilities(d: &Device) -> Value {
-    let modes: Vec<&str> = d
+    let mut modes: Vec<&str> = d
         .kind
         .can()
         .iter()
         .copied()
-        .filter(|c| ["media", "photo"].contains(c))
+        .filter(|c| ["mirror", "media", "photo"].contains(c))
         .collect();
+    if modes.contains(&"mirror") {
+        modes.push("audio");
+    }
     json!({"kind": d.kind.as_str(), "modes": modes, "name": d.name, "model": d.model})
 }
 

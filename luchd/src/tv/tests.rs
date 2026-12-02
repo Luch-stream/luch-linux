@@ -990,10 +990,24 @@ async fn tvs_play_through_the_dbus_api() {
         .deserialize()
         .unwrap();
     assert_eq!(serde_json::from_str::<Value>(&vol).unwrap()["level"], 40);
-    let mirror = call!("Mirror", &(id.as_str(), "monitor"))
+    // It mirrors without a Luch app (the session itself is tested above: a real capture is not for a test).
+    assert!(caps.contains("\"mirror\""), "{caps}");
+    let connect = call!("Connect", &(id.as_str())).unwrap_err().to_string();
+    assert!(connect.contains("Mirror and Cast reach it"), "{connect}");
+    let bad = call!("Mirror", &(id.as_str(), "nonsense"))
         .unwrap_err()
         .to_string();
-    assert!(mirror.contains("no Luch app"), "{mirror}");
+    assert!(bad.contains("source must be"), "{bad}");
+    call!("SetPlayoutDelay", &("", 60u32)).unwrap();
+    let not = call!("SetPlayoutDelay", &(id.as_str(), 60u32))
+        .unwrap_err()
+        .to_string();
+    assert!(not.contains("is not mirroring through Cast"), "{not}");
+    let range = call!("SetPlayoutDelay", &("", 0u32))
+        .unwrap_err()
+        .to_string();
+    assert!(range.contains("1..5000"), "{range}");
+    call!("SetPlayoutDelay", &("", 100u32)).unwrap();
     call!("StopCast", &(id.as_str())).unwrap();
     assert_eq!(
         next_signal(&mut signals, "stopped").await["reason"],
