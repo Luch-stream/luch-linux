@@ -128,7 +128,6 @@ impl Draw<'_> {
         let field = ui
             .add(
                 egui::TextEdit::singleline(&mut self.view.code)
-                    .char_limit(6)
                     .hint_text(hint)
                     .font(FontId::new(28.0, bold()))
                     .align(Align2::CENTER_CENTER)
@@ -136,7 +135,9 @@ impl Draw<'_> {
                     .desired_width(f32::INFINITY),
             )
             .labelled_by(title);
+        // The digits of what was typed or pasted ("123 456"), six of them at most.
         self.view.code.retain(|c| c.is_ascii_digit());
+        self.view.code.truncate(6);
         let ready = self.view.code.len() == 6 && !checking;
         let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         let text = if checking {
