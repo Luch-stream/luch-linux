@@ -358,6 +358,11 @@ async fn run(luchd: LuchProxy<'static>, command: Command, events: Events) {
         }
         // The loop keeps it.
         Command::Watch(_) => {}
+        Command::PickFiles(_)
+        | Command::Cast(..)
+        | Command::StopCast(_)
+        | Command::MediaCommand(..)
+        | Command::LoadMedia(_) => {}
     }
 }
 

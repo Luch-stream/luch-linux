@@ -1,0 +1,249 @@
+//! Files on a receiver (`Cast`): the receiver plays them itself, so this computer only sends them and steers.
+
+use super::{After, Model};
+use crate::{
+    media::{Playback, State},
+    messages::Command,
+    pairing::refusal,
+};
+
+/// What a receiver has from this computer. No entry: nothing.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Casting {
+    /// With the files, to send them again after pairing.
+    Sending(Vec<String>),
+    /// Video or sound.
+    Media(Playback),
+    /// A photo or a document. luchd does not say when these end, so they stay until stopped here.
+    Photo,
+    Document,
+    /// With luchd's words.
+    Failed(String),
+}
+
+impl Model {
+    pub fn casting(&self, id: &str) -> Option<&Casting> {
+        self.casts.get(id)
+    }
+
+    /// The person wants to send files: ask which.
+    pub fn pick_files(&self, id: &str) -> Vec<Command> {
+        vec![Command::PickFiles(id.into())]
+    }
+
+    pub fn cast(&mut self, id: &str, files: Vec<String>) -> Vec<Command> {
+        // None chosen: the dialog was closed.
+        if files.is_empty() {
+            return Vec::new();
+        }
+        self.casts
+            .insert(id.into(), Casting::Sending(files.clone()));
+        vec![Command::Cast(id.into(), files)]
+    }
+
+    /// `Cast` answered with what the receiver does with it.
+    pub(super) fn cast_answered(
+        &mut self,
+        id: &str,
+        answer: Result<String, String>,
+    ) -> Vec<Command> {
+        // Stopped meanwhile.
+        let Some(Casting::Sending(files)) = self.casts.get(id) else {
+            return Vec::new();
+        };
+        match answer.as_deref() {
+            Ok("media") => {
+                let loading = Casting::Media(Playback::default());
+                self.casts.insert(id.into(), loading);
+                vec![Command::LoadMedia(id.into())]
+            }
+            Ok("photo") => {
+                self.casts.insert(id.into(), Casting::Photo);
+                Vec::new()
+            }
+            Ok("doc") => {
+                self.casts.insert(id.into(), Casting::Document);
+                Vec::new()
+            }
+            // An app on the TV (a YouTube link): nothing to steer from here.
+            Ok(_) => {
+                self.casts.remove(id);
+                Vec::new()
+            }
+            Err(why) => {
+                match refusal(why) {
+                    Some((pair, step)) => {
+                        let files = files.clone();
+                        self.casts.remove(id);
+                        self.ask_pairing(pair, step, After::Cast(id.into(), files));
+                    }
+                    None => {
+                        let why = why.into();
+                        self.casts.insert(id.into(), Casting::Failed(why));
+                    }
+                }
+                Vec::new()
+            }
+        }
+    }
+
+    /// `MediaStateChanged`: also for what was sent from elsewhere (`luchctl cast`, a file manager).
+    pub(super) fn media(&mut self, id: &str, playback: Option<Playback>) {
+        match playback {
+            Some(playback) => {
+                self.casts.insert(id.into(), Casting::Media(playback));
+            }
+            None => {
+                if matches!(self.casts.get(id), Some(Casting::Media(_))) {
+                    self.casts.remove(id);
+                }
+            }
+        }
+    }
+
+    /// Ends what was sent, or gives up sending.
+    pub fn stop_cast(&mut self, id: &str) -> Vec<Command> {
+        self.casts.remove(id);
+        vec![Command::StopCast(id.into())]
+    }
+
+    /// Put away the message about a file that failed.
+    pub fn dismiss_cast(&mut self, id: &str) {
+        self.casts.remove(id);
+    }
+
+    /// Play or pause; at the end, start over.
+    pub fn play_pause(&mut self, id: &str) -> Vec<Command> {
+        let command = match self.casts.get(id) {
+            Some(Casting::Media(p)) if p.state == State::Ended => r#"{"do":"seek","pos":0}"#,
+            _ => r#"{"do":"toggle"}"#,
+        };
+        vec![Command::MediaCommand(id.into(), command.into())]
+    }
+
+    pub fn seek(&mut self, id: &str, position: f64) -> Vec<Command> {
+        // Shown at once; the receiver's next state confirms it.
+        if let Some(Casting::Media(p)) = self.casts.get_mut(id) {
+            p.position = position;
+        }
+        let command = format!(r#"{{"do":"seek","pos":{}}}"#, position.round() as u64);
+        vec![Command::MediaCommand(id.into(), command)]
+    }
+
+    pub fn skip(&self, id: &str, seconds: i32) -> Vec<Command> {
+        let command = format!(r#"{{"do":"skip","by":{seconds}}}"#);
+        vec![Command::MediaCommand(id.into(), command)]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::*;
+    use crate::{messages::Event, pairing::Step};
+
+    fn files() -> Vec<String> {
+        vec!["/home/a/film.mkv".into()]
+    }
+
+    fn playing(position: f64) -> Playback {
+        Playback {
+            state: State::Playing,
+            position,
+            duration: Some(100.0),
+        }
+    }
+
+    fn sent() -> Model {
+        let mut m = Model::default();
+        assert_eq!(m.cast("tv", files()), [Command::Cast("tv".into(), files())]);
+        m
+    }
+
+    #[test]
+    fn a_closed_file_dialog_sends_nothing() {
+        let mut m = Model::default();
+        assert!(m.cast("tv", Vec::new()).is_empty());
+        assert_eq!(m.casting("tv"), None);
+    }
+
+    #[test]
+    fn a_film_is_followed_until_it_stops() {
+        let mut m = sent();
+        let load = m.cast_answered("tv", Ok("media".into()));
+        assert_eq!(load, [Command::LoadMedia("tv".into())]);
+        m.media("tv", Some(playing(3.0)));
+        assert_eq!(m.casting("tv"), Some(&Casting::Media(playing(3.0))));
+        m.media("tv", None);
+        assert_eq!(m.casting("tv"), None);
+    }
+
+    #[test]
+    fn photos_stay_until_stopped_here() {
+        let mut m = sent();
+        m.cast_answered("tv", Ok("photo".into()));
+        m.media("tv", None);
+        assert_eq!(m.casting("tv"), Some(&Casting::Photo));
+        assert_eq!(m.stop_cast("tv"), [Command::StopCast("tv".into())]);
+        assert_eq!(m.casting("tv"), None);
+    }
+
+    #[test]
+    fn a_refusal_is_kept_and_an_answer_after_stop_ignored() {
+        let mut m = sent();
+        m.cast_answered("tv", Err("media_failed".into()));
+        assert_eq!(
+            m.casting("tv"),
+            Some(&Casting::Failed("media_failed".into()))
+        );
+
+        let mut m = sent();
+        m.stop_cast("tv");
+        assert!(m.cast_answered("tv", Ok("media".into())).is_empty());
+        assert_eq!(m.casting("tv"), None);
+    }
+
+    #[test]
+    fn pairing_first_and_then_the_files() {
+        let mut m = sent();
+        let refused = "TV asks for pairing: enter the code it shows (`luchctl pair tv`)";
+        m.apply(
+            Event::Cast("tv".into(), Err(refused.into())),
+            Instant::now(),
+        );
+        assert_eq!(m.casting("tv"), None);
+        assert_eq!(m.pairing.as_ref().unwrap().step, Step::Code);
+        assert_eq!(
+            m.apply(Event::Paired("tv".into(), Ok(())), Instant::now()),
+            [Command::Cast("tv".into(), files())]
+        );
+    }
+
+    #[test]
+    fn a_film_that_ended_plays_again_from_the_start() {
+        let mut m = sent();
+        m.media("tv", Some(playing(100.0)));
+        assert_eq!(
+            m.play_pause("tv"),
+            [Command::MediaCommand(
+                "tv".into(),
+                r#"{"do":"toggle"}"#.into()
+            )]
+        );
+        m.media(
+            "tv",
+            Some(Playback {
+                state: State::Ended,
+                ..playing(100.0)
+            }),
+        );
+        assert_eq!(
+            m.play_pause("tv"),
+            [Command::MediaCommand(
+                "tv".into(),
+                r#"{"do":"seek","pos":0}"#.into()
+            )]
+        );
+    }
+}

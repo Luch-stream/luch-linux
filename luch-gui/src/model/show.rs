@@ -120,7 +120,15 @@ impl Model {
     }
 
     /// luchd's list is the truth about what is being shown, whoever started it.
-    pub(super) fn listed(&mut self, receivers: Vec<Receiver>, now: Instant) {
+    pub(super) fn listed(&mut self, receivers: Vec<Receiver>, now: Instant) -> Vec<Command> {
+        // What a receiver already plays is asked once, when it first appears.
+        let new: Vec<Command> = receivers
+            .iter()
+            .filter(|r| r.able("media") && self.receivers.iter().all(|old| old.id != r.id))
+            .map(|r| Command::LoadMedia(r.id.clone()))
+            .collect();
+        self.casts
+            .retain(|id, _| receivers.iter().any(|r| &r.id == id));
         for r in &receivers {
             match self.shows.get_mut(&r.id) {
                 // Started somewhere else: `luchctl`, the GNOME menu, this window before a restart.
@@ -161,6 +169,7 @@ impl Model {
             ) || receivers.iter().any(|r| &r.id == id)
         });
         self.receivers = receivers;
+        new
     }
 
     /// `MirrorFailed`: why a show ended after `Mirror`, errors and ordinary ends alike.

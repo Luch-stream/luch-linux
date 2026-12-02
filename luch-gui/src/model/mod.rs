@@ -1,6 +1,7 @@
 //! Everything the window knows, changed only by what the person does and by what luchd says. Plain data and plain
 //! functions: no D-Bus and no drawing, so all of it is tested directly.
 
+mod cast;
 mod pairing;
 mod settings;
 mod show;
@@ -12,6 +13,7 @@ use crate::{
     receivers::Receiver,
     update::Update,
 };
+pub use cast::Casting;
 pub use pairing::{After, Pairing};
 pub use show::Show;
 
@@ -36,6 +38,7 @@ pub struct Model {
     /// The code luchd waits for, if any.
     pub pairing: Option<Pairing>,
     shows: HashMap<String, Show>,
+    casts: HashMap<String, Casting>,
     /// When each failed show failed.
     failed_at: HashMap<String, Instant>,
     /// What the worker was last told to watch.
@@ -51,6 +54,9 @@ impl Model {
             Event::PairingChanged(id, step) => return self.pairing_changed(&id, step),
             Event::Paired(id, answer) => return self.code_answered(&id, answer),
             Event::Connected(id, answer) => return self.connect_answered(&id, answer),
+            Event::Cast(id, answer) => return self.cast_answered(&id, answer),
+            Event::Media(id, playback) => self.media(&id, playback),
+            Event::Picked(id, files) => return self.cast(&id, files),
             Event::Mirrored(id, answer) => {
                 let asks = matches!(&answer, Err(why) if self.asks_for_pairing(&id, why));
                 if !asks {
@@ -72,7 +78,7 @@ impl Model {
             Event::DarkDesktop(dark) => self.dark_desktop = Some(dark),
             // A list read just before luchd went away can arrive after.
             Event::Receivers(receivers) if self.service != Some(false) => {
-                self.listed(receivers, now)
+                return self.listed(receivers, now)
             }
             Event::Receivers(_) => {}
             Event::MirrorFailed(id, reason) => self.failed(&id, reason, now),

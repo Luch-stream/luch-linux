@@ -11,6 +11,7 @@ use crate::{
 #[derive(Clone, Debug, PartialEq)]
 pub enum After {
     Mirror(Request),
+    Cast(String, Vec<String>),
 }
 
 impl After {
@@ -18,6 +19,7 @@ impl After {
     pub fn receiver(&self) -> &str {
         match self {
             After::Mirror(request) => &request.id,
+            After::Cast(id, _) => id,
         }
     }
 }
@@ -148,6 +150,7 @@ impl Model {
         match self.pairing.take() {
             Some(pairing) => match pairing.then {
                 After::Mirror(request) => self.start(request),
+                After::Cast(id, files) => self.cast(&id, files),
             },
             None => Vec::new(),
         }

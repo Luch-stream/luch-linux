@@ -1,7 +1,7 @@
 //! What the window and the thread that talks to luchd say to each other. The window never waits for D-Bus: it sends
 //! commands and gets events.
 
-use crate::{pairing::Step, receivers::Receiver, stats::Stats, update::Update};
+use crate::{media::Playback, pairing::Step, receivers::Receiver, stats::Stats, update::Update};
 
 /// One show as the person asked for it.
 #[derive(Clone, Debug, PartialEq)]
@@ -56,6 +56,15 @@ pub enum Command {
     AllowFastMode(String),
     /// Whose `Stats` to read over and over.
     Watch(Vec<String>),
+    /// Ask which files to send to this receiver, in the desktop's dialog.
+    PickFiles(String),
+    /// Send files or links to a receiver.
+    Cast(String, Vec<String>),
+    StopCast(String),
+    /// A `media_cmd` without `t`, as `MediaCmd` takes it.
+    MediaCommand(String, String),
+    /// What a receiver plays now.
+    LoadMedia(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -81,4 +90,10 @@ pub enum Event {
     Error(String),
     /// Whether the desktop is dark.
     DarkDesktop(bool),
+    /// The files chosen in the dialog; none when it was closed.
+    Picked(String, Vec<String>),
+    /// `Cast` has answered with what the receiver does: `media`, `photo`, `doc` or `app`.
+    Cast(String, Result<String, String>),
+    /// What a receiver plays, `None` when nothing.
+    Media(String, Option<Playback>),
 }
