@@ -214,18 +214,22 @@ static GLuint program(const char *frag) {
 }
 
 // BT.709 limited range. The scanout textures are sampled as external (any modifier/format).
-// Layers are blended bottom up over black, premultiplied as KMS blends planes by default; dst is a layer's rectangle on
-// the picture, area its part of the buffer, both in 0..1.
+// Layers are blended bottom up over black, as KMS blends planes; dst is a layer's rectangle on the picture, area its
+// part of the buffer, both in 0..1; how.x is the plane's own alpha, how.y its pixel blend mode (0 premultiplied,
+// 1 coverage, 2 none).
 #define MAX_LAYERS 6 // Intel's displays have up to five planes besides the cursor
 #define MAX_PLANES 16 // that can show on one screen
 #define FRAG_HEAD "#version 300 es\n#extension GL_OES_EGL_image_external_essl3 : require\nprecision highp float;\n" \
                   "uniform samplerExternalOES l0, l1, l2, l3, l4, l5; uniform vec4 dst[6], area[6]; uniform int layers;\n" \
+                  "uniform vec2 how[6];\n" \
                   "uniform samplerExternalOES cur; uniform vec4 crect; uniform bool has_cur; uniform int taps;\n" \
                   "in vec2 uv; out vec4 o;\n" \
                   "vec3 over(vec3 c, samplerExternalOES t, int i, vec2 p) { if (i >= layers) return c;\n" \
                   "  vec2 q = (p - dst[i].xy) / dst[i].zw;\n" \
                   "  if (any(lessThan(q, vec2(0.0))) || any(greaterThan(q, vec2(1.0)))) return c;\n" \
-                  "  vec4 k = texture(t, area[i].xy + q * area[i].zw); return k.rgb + c * (1.0 - k.a); }\n" \
+                  "  vec4 k = texture(t, area[i].xy + q * area[i].zw);\n" \
+                  "  if (how[i].y > 1.5) k.a = 1.0; else if (how[i].y > 0.5) k.rgb *= k.a;\n" \
+                  "  k *= how[i].x; return k.rgb + c * (1.0 - k.a); }\n" \
                   "vec3 px_at(vec2 p) { vec3 c = over(over(over(vec3(0.0), l0, 0, p), l1, 1, p), l2, 2, p);\n" \
                   "  c = over(over(over(c, l3, 3, p), l4, 4, p), l5, 5, p);\n" \
                   "  if (has_cur) { vec2 q = (p - crect.xy) / crect.zw;\n" \
@@ -364,9 +368,23 @@ static uint32_t find_cursor(int fd, uint32_t crtc, PlaneProps *pp) {
 }
 
 /// A plane that may show part of the screen, with the ids of the properties read for every frame.
-typedef struct { uint32_t id, fb, crtc, x, y, w, h, sx, sy, sw, sh, zpos; uint64_t z; } Plane; // z: zpos if it has none
+// z: stands in for zpos on a plane without it; none, coverage: those values of "pixel blend mode".
+typedef struct { uint32_t id, fb, crtc, x, y, w, h, sx, sy, sw, sh, zpos, alpha, blend; uint64_t z, none, coverage; } Plane;
 /// What a plane shows now: its buffer, its rectangle on the screen in pixels and the part of the buffer in 16.16 fixed.
-typedef struct { uint32_t fb; int plane; int64_t x, y, w, h; uint64_t sx, sy, sw, sh; } Layer; // plane: index in the list
+typedef struct { uint32_t fb; int plane; int64_t x, y, w, h; uint64_t sx, sy, sw, sh; uint32_t alpha, mode; } Layer; // plane: index in the list
+
+/// The ids of a plane's "alpha" and "pixel blend mode" (0 without them) and the values the modes are told by.
+static void blend_props(int fd, Plane *q) {
+    prop_by_name(fd, q->id, "alpha", &q->alpha);
+    prop_by_name(fd, q->id, "pixel blend mode", &q->blend);
+    q->none = q->coverage = UINT64_MAX;
+    drmModePropertyRes *r = q->blend ? drmModeGetProperty(fd, q->blend) : NULL;
+    for (int i = 0; r && i < r->count_enums; i++) {
+        if (!strcmp(r->enums[i].name, "None")) q->none = r->enums[i].value;
+        if (!strcmp(r->enums[i].name, "Coverage")) q->coverage = r->enums[i].value;
+    }
+    drmModeFreeProperty(r);
+}
 
 /// The planes other than the cursor that can show on `crtc`, bottom first. `rotated`: one of those showing there is
 /// turned or mirrored by the display itself.
@@ -389,6 +407,7 @@ static int screen_planes(int fd, uint32_t crtc, Plane *out, int *rotated) {
             prop_by_name(fd, q.id, "SRC_W", &q.sw); prop_by_name(fd, q.id, "SRC_H", &q.sh);
             q.z = prop_by_name(fd, q.id, "zpos", &q.zpos);
             if (!q.zpos) q.z = type == DRM_PLANE_TYPE_PRIMARY ? 0 : 1;
+            blend_props(fd, &q);
             // bit 0 of "rotation" is rotate-0.
             if (p->crtc_id == crtc && (prop_by_name(fd, q.id, "rotation", NULL) & ~1ull)) *rotated = 1;
             int at = n++;
@@ -421,6 +440,7 @@ static int read_layers(int fd, uint32_t crtc, const Plane *planes, int n, const 
         drmModeObjectProperties *pr = drmModeObjectGetProperties(fd, q->id, DRM_MODE_OBJECT_PLANE);
         Layer l; memset(&l, 0, sizeof l);
         l.plane = i;
+        l.alpha = 0xffff; // opaque, premultiplied: a plane without these properties
         uint32_t on = 0;
         uint64_t lz = q->z;
         for (uint32_t j = 0; pr && j < pr->count_props; j++) {
@@ -428,6 +448,8 @@ static int read_layers(int fd, uint32_t crtc, const Plane *planes, int n, const 
             if (id == q->fb) l.fb = (uint32_t)v;
             else if (id == q->crtc) on = (uint32_t)v;
             else if (id == q->zpos) lz = v;
+            else if (id == q->alpha) l.alpha = (uint32_t)v;
+            else if (id == q->blend) l.mode = v == q->coverage ? 1 : v == q->none ? 2 : 0;
             else if (id == q->x) l.x = (int64_t)v; // CRTC_X/Y are signed
             else if (id == q->y) l.y = (int64_t)v;
             else if (id == q->w) l.w = (int64_t)v;
@@ -703,23 +725,26 @@ int luch_kms_main(int argc, char **argv) {
         // The picture is the screen; with one plane, its buffer.
         int sw = screen_w, sh = screen_h, shown = 0;
         Source *sources[MAX_LAYERS];
-        float dst[4 * MAX_LAYERS], area[4 * MAX_LAYERS];
+        float dst[4 * MAX_LAYERS], area[4 * MAX_LAYERS], how[2 * MAX_LAYERS];
         for (int i = 0; i < count; i++) {
             int w = 0, h = 0;
             Source *s = source_for(&plane_cache[layers[i].plane], egl, card, layers[i].fb, &w, &h);
             if (!s) continue;
             const Layer *l = &layers[i];
             float where[4] = {0.0f, 0.0f, 1.0f, 1.0f}, part[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+            float opacity = 1.0f, mode = 0.0f;
             if (compose) {
                 where[0] = (float)l->x / sw; where[1] = (float)l->y / sh;
                 where[2] = (float)l->w / sw; where[3] = (float)l->h / sh;
                 part[0] = l->sx / 65536.0f / w; part[1] = l->sy / 65536.0f / h;
                 part[2] = l->sw / 65536.0f / w; part[3] = l->sh / 65536.0f / h;
+                opacity = l->alpha / 65535.0f; mode = l->mode;
             } else {
                 sw = w; sh = h;
             }
             memcpy(&dst[4 * shown], where, sizeof where);
             memcpy(&area[4 * shown], part, sizeof part);
+            how[2 * shown] = opacity; how[2 * shown + 1] = mode;
             sources[shown++] = s;
         }
         if (!shown) continue;
@@ -746,6 +771,7 @@ int luch_kms_main(int argc, char **argv) {
             glUniform1i(glGetUniformLocation(progs[i], "layers"), shown);
             glUniform4fv(glGetUniformLocation(progs[i], "dst[0]"), shown, dst);
             glUniform4fv(glGetUniformLocation(progs[i], "area[0]"), shown, area);
+            glUniform2fv(glGetUniformLocation(progs[i], "how[0]"), shown, how);
             glUniform1i(glGetUniformLocation(progs[i], "has_cur"), cs != NULL);
             glUniform4fv(glGetUniformLocation(progs[i], "crect"), 1, rect);
         }
