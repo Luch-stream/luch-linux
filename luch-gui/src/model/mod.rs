@@ -2,19 +2,31 @@
 //! functions: no D-Bus and no drawing, so all of it is tested directly.
 
 mod pairing;
+mod settings;
 mod show;
 
 use std::{collections::HashMap, time::Instant};
 
 use crate::{
-    messages::{Command, Event, Request},
+    messages::{Command, Event, ReceiverSettings, Request, SenderSettings},
     receivers::Receiver,
+    update::Update,
 };
 pub use pairing::Pairing;
 pub use show::Show;
 
 #[derive(Default)]
 pub struct Model {
+    /// Whether luchd runs; `None` until the worker knows.
+    pub service: Option<bool>,
+    /// `Sources()`: what can be shown from this computer.
+    pub sources: Vec<String>,
+    pub receiver_settings: HashMap<String, ReceiverSettings>,
+    pub sender: Option<SenderSettings>,
+    pub update: Update,
+    /// The last call that failed outside a show.
+    pub error: Option<String>,
+    sizes: HashMap<String, (u32, u32)>,
     /// As luchd last listed them.
     pub receivers: Vec<Receiver>,
     /// The code luchd waits for, if any.
@@ -37,9 +49,16 @@ impl Model {
                 }
             }
             Event::Stats(id, stats) => self.stats(&id, stats, now),
+            Event::Service(up) => self.service_changed(up),
+            Event::Sources(sources) => self.sources = sources,
+            Event::Receiver(id, settings) => {
+                self.receiver_settings.insert(id, settings);
+            }
+            Event::Sender(settings) => self.sender = Some(settings),
+            Event::Update(update) => self.update = update,
+            Event::Error(why) => self.error = Some(why),
             Event::Receivers(receivers) => self.listed(receivers, now),
             Event::MirrorFailed(id, reason) => self.failed(&id, reason),
-            _ => {}
         }
         Vec::new()
     }
