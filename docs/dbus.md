@@ -75,12 +75,14 @@ Returns every known receiver as a tuple:
 Every row of `Receivers` as JSON, with how luchd reaches it: `id`, `name`, `model`, `address`, `kind` (`luch`,
 `cast`, `dlna`: the way used), `can` (what that way does: `mirror`, `media`, `photo`, `doc`, `apps`, `volume`, `subs`,
 `rate`), `control_ms` (about how long a command takes to show on the TV) and `transports` (every way to this TV, best
-first, as `{"kind","id"}`).
+first, as `{"kind","id","can","control_ms"}`: what each would do when picked by hand). The apps show each way with
+its icon and a line from `assets/transports/` (`ways.json`).
 
 ```json
 [{"id": "cast:1c4f…", "name": "Living room TV", "model": "Chromecast", "address": "192.168.1.41", "kind": "cast",
   "can": ["media", "photo", "volume", "subs", "rate"], "control_ms": 150,
-  "transports": [{"kind": "cast", "id": "cast:1c4f…"}, {"kind": "dlna", "id": "dlna:5f1c…"}]}]
+  "transports": [{"kind": "cast", "id": "cast:1c4f…", "can": ["media", "photo", "volume", "subs", "rate"], "control_ms": 150},
+                 {"kind": "dlna", "id": "dlna:5f1c…", "can": ["media", "photo", "volume", "subs"], "control_ms": 600}]}]
 ```
 
 ### `Refresh()`

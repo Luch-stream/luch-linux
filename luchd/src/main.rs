@@ -296,7 +296,7 @@ impl Luch {
     /// Every TV as JSON, one per row of `Receivers`: `id`, `name`, `model`, `address`, `kind` ("luch", "cast",
     /// "dlna": the way luchd uses), `can` (what that way does: "mirror", "media", "photo", "doc", "apps",
     /// "volume", "subs", "rate"), `control_ms` (about how long a command takes to show) and `transports`, every
-    /// way to that TV, best first, as {kind, id}.
+    /// way to that TV, best first, as {kind, id, can, control_ms}.
     async fn devices(&self) -> String {
         Value::Array(self.groups().await.iter().map(tv::describe).collect()).to_string()
     }

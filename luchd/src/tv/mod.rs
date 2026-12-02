@@ -174,8 +174,14 @@ pub fn describe(g: &Group) -> Value {
         "kind": best.kind.as_str(),
         "can": best.kind.can(),
         "control_ms": best.kind.control_ms(),
-        "transports": g.ways.iter().map(|w| json!({"kind": w.kind.as_str(), "id": w.id})).collect::<Vec<_>>(),
+        "transports": g.ways.iter().map(way).collect::<Vec<_>>(),
     })
+}
+
+/// One way to a TV as `Devices` lists it: enough for a front-end to show it and say what it would do when picked
+/// by hand ("Other ways…").
+fn way(w: &Entry) -> Value {
+    json!({"kind": w.kind.as_str(), "id": w.id, "can": w.kind.can(), "control_ms": w.kind.control_ms()})
 }
 
 /// What `Capabilities` says of a TV that has no Luch welcome: its kind and modes, as a welcome would.

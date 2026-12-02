@@ -51,7 +51,8 @@ a TV and a speaker group: two rows). The best way names the row and is used:
 
 AirPlay (media) would come between Cast and DLNA, Roku after DLNA; neither is built yet. `Devices` gives each row's
 kind, what it can do and `control_ms`; `Cast` takes `"transport":"luch"|"cast"|"dlna"` to choose another way by
-hand (not shown in the front-ends on purpose).
+hand: the apps show it under "Other ways…", each way with its icon and one line on what it is
+(`assets/transports/`).
 
 For mirroring the order is Luch, then Cast Streaming, then Miracast; AirPlay mirroring is out (FairPlay) and DLNA's
 live MPEG-TS is a last resort with seconds of delay.
