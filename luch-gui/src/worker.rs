@@ -18,6 +18,7 @@ use zbus::Connection;
 use crate::{
     bus::{LuchProxy, NAME},
     chooser,
+    direct::{Offers, Status},
     known::{Info, Known},
     media::{Playback, Volume},
     messages::{Command, Event, Pick, ReceiverSettings, SenderSettings},
@@ -151,6 +152,7 @@ pub async fn serve(
     let mut pairing = luchd.receive_pair_changed().await?;
     let mut media = luchd.receive_media_state_changed().await?;
     let mut search = luchd.receive_find_progress().await?;
+    let mut direct = luchd.receive_direct_changed().await?;
     // Also changes made elsewhere, with `luchctl` or the GNOME menu.
     let mut properties = zbus::fdo::PropertiesProxy::builder(luchd.inner().connection())
         .destination(luchd.inner().destination().to_owned())?
@@ -188,6 +190,11 @@ pub async fn serve(
             Some(signal) = failed.next() => {
                 if let Ok(a) = signal.args() {
                     events.send(Event::MirrorFailed(a.id().to_string(), a.reason().to_string()));
+                }
+            }
+            Some(signal) = direct.next() => {
+                if let Ok(a) = signal.args() {
+                    events.send(Event::Direct(Status::parse(a.status())));
                 }
             }
             Some(signal) = search.next() => {
@@ -230,6 +237,10 @@ async fn load(luchd: LuchProxy<'static>, events: Events) {
     }
     list(luchd.clone(), events.clone()).await;
     known(&luchd, &events).await;
+    // A direct connection may be under way from before the window opened.
+    if let Ok(json) = luchd.direct_status().await {
+        events.send(Event::Direct(Status::parse(&json)));
+    }
     settings(luchd, events).await;
 }
 
@@ -385,6 +396,12 @@ async fn run(luchd: LuchProxy<'static>, command: Command, events: Events) {
         }
         // The loop keeps it.
         Command::Watch(_) => {}
+        Command::LoadDirect => match luchd.direct_offers().await {
+            Ok(json) => events.send(Event::DirectOffers(Offers::parse(&json))),
+            Err(e) => events.send(Event::Error(words(e))),
+        },
+        Command::Direct(key) => told_if_refused(luchd.direct(&key).await.map(drop), &events),
+        Command::DirectOff => told_if_refused(luchd.direct_off().await.map(drop), &events),
         // "all": also the TV's sound and QR code, which need the person, who has just asked.
         Command::Find => told_if_refused(luchd.find("all").await, &events),
         Command::AddReceiver(link) => {

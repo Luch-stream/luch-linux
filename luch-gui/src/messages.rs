@@ -2,6 +2,7 @@
 //! commands and gets events.
 
 use crate::{
+    direct::{Offers, Status},
     known::{Info, Known},
     media::{Playback, Volume},
     pairing::Step,
@@ -87,6 +88,11 @@ pub enum Command {
     MediaCommand(String, String),
     /// What a receiver plays now.
     LoadMedia(String),
+    /// Who offers a direct connection.
+    LoadDirect,
+    /// Connect over this TV's own network.
+    Direct(String),
+    DirectOff,
     /// Search for receivers every way there is.
     Find,
     /// List a receiver from its address or QR link.
@@ -141,6 +147,9 @@ pub enum Event {
     Cast(String, Result<String, String>),
     /// What a receiver plays, `None` when nothing.
     Media(String, Option<Playback>),
+    DirectOffers(Offers),
+    /// `None`: nothing direct under way.
+    Direct(Option<Status>),
     Search(Search),
     /// `AddReceiver` has answered with the receiver's id.
     Added(Result<String, String>),

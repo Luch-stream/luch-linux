@@ -13,6 +13,7 @@ use std::{
 };
 
 use crate::{
+    direct::{Offers, Status},
     known::{Info, Known},
     media::Volume,
     messages::{Command, Event, Pick, ReceiverSettings, Request, SenderSettings},
@@ -47,6 +48,8 @@ pub struct Model {
     shows: HashMap<String, Show>,
     casts: HashMap<String, Casting>,
     pub volumes: HashMap<String, Volume>,
+    pub direct: Option<Status>,
+    pub direct_offers: Option<Offers>,
     /// The last search the person asked for.
     pub search: Option<Search>,
     /// `AddReceiver` is under way; its failure, in luchd's words.
@@ -76,6 +79,8 @@ impl Model {
             Event::Connected(id, answer) => return self.connect_answered(&id, answer),
             Event::Cast(id, answer) => return self.cast_answered(&id, answer),
             Event::Presented(id, answer) => return self.presented(&id, answer),
+            Event::DirectOffers(offers) => self.direct_offers = Some(offers),
+            Event::Direct(status) => self.direct_changed(status),
             Event::Search(search) => self.search = Some(search),
             Event::Added(answer) => {
                 self.adding = answer.err().map(Err);

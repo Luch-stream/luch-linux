@@ -1,7 +1,8 @@
 //! Looking after the TVs: turning them off and on, forgetting a pairing, whether one may control this computer.
 
-use super::Model;
+use super::{After, Model};
 use crate::{
+    direct::{Status, Step},
     known::{Info, Known},
     messages::Command,
     search::Search,
@@ -15,6 +16,25 @@ impl Model {
             .filter(|k| !k.online && (!k.wake.is_empty() || k.hint.is_some()))
             .filter(|k| self.receivers.iter().all(|r| r.id != k.id))
             .collect()
+    }
+
+    pub fn load_direct(&mut self) -> Vec<Command> {
+        self.direct_offers = None;
+        vec![Command::LoadDirect]
+    }
+
+    pub fn connect_direct(&mut self, key: &str) -> Vec<Command> {
+        vec![Command::Direct(key.into())]
+    }
+
+    pub(super) fn direct_changed(&mut self, status: Option<Status>) {
+        // The TV wants a code: the same question as before a first show, with nothing to do after it.
+        if let Some(s) = status.as_ref().filter(|s| s.step == Step::Pairing) {
+            if self.pairing.is_none() {
+                self.ask_pairing(s.key.clone(), crate::pairing::Step::Code, After::Nothing);
+            }
+        }
+        self.direct = status;
     }
 
     pub fn find(&mut self) -> Vec<Command> {
@@ -113,6 +133,18 @@ mod tests {
         m.apply(Event::Receivers(vec![listed]), t);
         let off: Vec<&str> = m.off().iter().map(|k| k.id.as_str()).collect();
         assert_eq!(off, ["off"]);
+    }
+
+    #[test]
+    fn a_direct_connection_that_wants_a_code_asks_for_it() {
+        let (mut m, t) = (Model::default(), Instant::now());
+        let status = Status::parse(r#"{"step":"pairing","name":"TV","key":"0b6f1c2a"}"#);
+        m.apply(Event::Direct(status), t);
+        assert_eq!(m.pairing.as_ref().map(|p| p.id.as_str()), Some("0b6f1c2a"));
+        assert!(m
+            .apply(Event::Paired("0b6f1c2a".into(), Ok(())), t)
+            .is_empty());
+        assert_eq!(m.pairing, None);
     }
 
     #[test]

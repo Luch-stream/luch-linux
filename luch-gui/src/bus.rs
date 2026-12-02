@@ -57,6 +57,10 @@ pub trait Luch {
     fn known(&self) -> zbus::Result<String>;
     fn find(&self, mode: &str) -> zbus::Result<()>;
     fn find_status(&self) -> zbus::Result<String>;
+    fn direct_offers(&self) -> zbus::Result<String>;
+    fn direct_status(&self) -> zbus::Result<String>;
+    fn direct(&self, key: &str) -> zbus::Result<String>;
+    fn direct_off(&self) -> zbus::Result<String>;
     fn add_receiver(&self, link: &str) -> zbus::Result<String>;
     fn info(&self, id: &str) -> zbus::Result<String>;
     fn input_choice(&self, id: &str) -> zbus::Result<String>;
@@ -72,6 +76,8 @@ pub trait Luch {
     fn media_state_changed(&self, id: &str, state: &str) -> zbus::Result<()>;
     #[zbus(signal)]
     fn find_progress(&self, status: &str) -> zbus::Result<()>;
+    #[zbus(signal)]
+    fn direct_changed(&self, status: &str) -> zbus::Result<()>;
     #[zbus(signal)]
     fn receivers_changed(&self) -> zbus::Result<()>;
     #[zbus(signal)]

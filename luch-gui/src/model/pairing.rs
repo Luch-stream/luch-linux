@@ -12,6 +12,8 @@ use crate::{
 pub enum After {
     Mirror(Request),
     Cast(String, Vec<String>),
+    /// A direct connection, which luchd carries on by itself.
+    Nothing,
 }
 
 impl After {
@@ -20,6 +22,7 @@ impl After {
         match self {
             After::Mirror(request) => &request.id,
             After::Cast(id, _) => id,
+            After::Nothing => "",
         }
     }
 }
@@ -151,6 +154,7 @@ impl Model {
             Some(pairing) => match pairing.then {
                 After::Mirror(request) => self.start(request),
                 After::Cast(id, files) => self.cast(&id, files),
+                After::Nothing => Vec::new(),
             },
             None => Vec::new(),
         }
