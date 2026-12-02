@@ -7,7 +7,7 @@
 //! The TV's certificate is not checked against Google's device CA: that needs the `deviceauth` challenge, which only
 //! matters against a fake Chromecast on one's own network, and the TV fetches only links made for it anyway.
 
-use std::{collections::HashMap, io, net::IpAddr, sync::Arc, time::Duration};
+use std::{collections::HashMap, io, sync::Arc, time::Duration};
 
 use serde_json::{json, Value};
 use tokio::{
@@ -269,7 +269,9 @@ impl ServerCertVerifier for AnyCertificate {
 
 type Tls = TlsStream<TcpStream>;
 
-async fn connect_tls(address: IpAddr, port: u16) -> io::Result<Tls> {
+/// TLS to a Cast device from the interface it is on (`super::ifname_of`), in its address's family.
+pub(super) async fn connect_tls(d: &Device) -> io::Result<Tls> {
+    let (address, port) = (d.address, d.port);
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
@@ -277,7 +279,15 @@ async fn connect_tls(address: IpAddr, port: u16) -> io::Result<Tls> {
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(AnyCertificate(provider)))
         .with_no_client_auth();
-    let tcp = timeout(Duration::from_secs(5), TcpStream::connect((address, port)))
+    let sock = if address.is_ipv4() {
+        tokio::net::TcpSocket::new_v4()?
+    } else {
+        tokio::net::TcpSocket::new_v6()?
+    };
+    if let Some(i) = super::ifname_of(d) {
+        sock.bind_device(Some(i.as_bytes()))?;
+    }
+    let tcp = timeout(Duration::from_secs(5), sock.connect((address, port).into()))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "no answer on the Cast port"))??;
     tcp.set_nodelay(true)?;
@@ -297,8 +307,8 @@ pub(super) struct Channel {
 }
 
 impl Channel {
-    async fn open(address: IpAddr, port: u16) -> io::Result<Channel> {
-        let tls = connect_tls(address, port).await?;
+    async fn open(d: &Device) -> io::Result<Channel> {
+        let tls = connect_tls(d).await?;
         let (mut rd, wr) = tokio::io::split(tls);
         let (tx, inbox) = mpsc::channel(32);
         tokio::spawn(async move {
@@ -465,7 +475,7 @@ pub(super) struct Launched {
 
 /// Opens a channel to `d`, launches app `app` (`launch` is the rest of the LAUNCH request) and connects to it.
 pub(super) async fn launch(d: &Device, app: &str, launch: Value) -> Result<Launched, String> {
-    let mut ch = Channel::open(d.address, d.port)
+    let mut ch = Channel::open(d)
         .await
         .map_err(|e| format!("{} ({}:{}): {e}", d.name, d.address, d.port))?;
     let io = |e: io::Error| e.to_string();

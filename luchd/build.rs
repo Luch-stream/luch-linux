@@ -10,10 +10,14 @@ fn main() {
             cc.include(p);
         }
     }
-    cc.file("src/enc.c").flag("-O2").compile("luchenc");
+    cc.file("src/enc.c")
+        .file("src/aac.c")
+        .flag("-O2")
+        .compile("luchenc");
     // Native dependencies must follow the archive that references them for --as-needed.
     for lib in libs {
         pkg_config::probe_library(lib).unwrap_or_else(|e| panic!("{lib}: {e}"));
     }
     println!("cargo:rerun-if-changed=src/enc.c");
+    println!("cargo:rerun-if-changed=src/aac.c");
 }

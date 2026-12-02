@@ -56,6 +56,7 @@ pub fn codec_name(mime: &str) -> Option<&'static str> {
         luch_proto::session::AV1 => "av1",
         "video/vp9" => "vp9",
         "audio/opus" => "opus",
+        super::aac::MIME => "aac",
         _ => return None,
     })
 }
@@ -87,7 +88,11 @@ pub fn offer(seq: u64, streams: &[Stream], picture: &Picture, delay_ms: u16) -> 
                 v["resolutions"] = json!([{"width": picture.width, "height": picture.height}]);
             } else {
                 v["type"] = json!("audio_source");
-                v["bitRate"] = json!(luch_proto::session::AUDIO_BPS);
+                v["bitRate"] = json!(if s.mime == super::aac::MIME {
+                    super::aac::BPS
+                } else {
+                    luch_proto::session::AUDIO_BPS
+                });
                 v["sampleRate"] = json!(AUDIO_CLOCK);
                 v["channels"] = json!(2);
             }

@@ -49,6 +49,9 @@ pub struct Tv {
     /// The last OFFER, and what came of it.
     pub offer: Value,
     pub mirror: Option<Arc<Mutex<Mirrored>>>,
+    /// The address it listens on (its UDP too); where each sender connected from.
+    pub at: Option<std::net::IpAddr>,
+    pub peers: Vec<std::net::SocketAddr>,
     pub volume: f64,
     pub muted: bool,
     pub media_session: u64,
@@ -125,6 +128,11 @@ pub struct FakeCast {
 impl FakeCast {
     /// Starts one on loopback; a video it is given lasts `dur` seconds.
     pub async fn start(dur: f64) -> FakeCast {
+        Self::start_on(std::net::Ipv4Addr::LOCALHOST.into(), dur).await
+    }
+
+    /// Starts one listening on `at` (`::1` for IPv6).
+    pub async fn start_on(at: std::net::IpAddr, dur: f64) -> FakeCast {
         let key = rcgen::KeyPair::generate().unwrap();
         let cert = rcgen::CertificateParams::new(vec!["Chromecast".into()])
             .unwrap()
@@ -142,11 +150,12 @@ impl FakeCast {
         )
         .unwrap();
         let acceptor = TlsAcceptor::from(Arc::new(config));
-        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let l = TcpListener::bind((at, 0)).await.unwrap();
         let port = l.local_addr().unwrap().port();
         let tv = Arc::new(Mutex::new(Tv {
             volume: 0.3,
             takes: vec!["h264", "opus"],
+            at: Some(at),
             rate: 1.0,
             dur,
             state: "IDLE",
@@ -155,7 +164,8 @@ impl FakeCast {
         let t = tv.clone();
         tokio::spawn(async move {
             loop {
-                let (s, _) = l.accept().await.unwrap();
+                let (s, peer) = l.accept().await.unwrap();
+                t.lock().unwrap().peers.push(peer);
                 let (acceptor, t) = (acceptor.clone(), t.clone());
                 tokio::spawn(async move {
                     if let Ok(tls) = acceptor.accept(s).await {
@@ -483,6 +493,8 @@ pub struct Got {
 /// What the mirroring receiver saw, and the test's hands on it.
 #[derive(Debug, Default)]
 pub struct Mirrored {
+    /// Where the sender's packets came from.
+    pub from: Option<std::net::SocketAddr>,
     /// The SSRCs of the picture and the sound it took (0: none).
     pub video: u32,
     pub audio: u32,
@@ -563,7 +575,7 @@ fn answer_offer(v: &Value, t: &mut Tv) -> Value {
         return json!({"type": "ANSWER", "seqNum": seq, "result": "error",
                       "error": {"code": 2, "description": "no supported streams"}});
     }
-    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let sock = UdpSocket::bind((t.at.unwrap(), 0)).unwrap();
     let port = sock.local_addr().unwrap().port();
     let taken: Vec<Taken> = chosen
         .iter()
@@ -613,6 +625,7 @@ fn receive(sock: UdpSocket, mut streams: Vec<Taken>, m: Arc<Mutex<Mirrored>>) {
         let mut changed = false;
         if let Ok((n, from)) = sock.recv_from(&mut buf) {
             let _ = sock.connect(from);
+            m.lock().unwrap().from = Some(from);
             let b = &buf[..n];
             if let Some((ssrc, ntp, ts)) = rtcp::parse_sender_report(b) {
                 m.lock().unwrap().reports.push((ssrc, ts));

@@ -161,6 +161,7 @@ pub fn device(location: &str, desc: &str) -> Option<Device> {
         model,
         address,
         port,
+        ifname: String::new(),
         control: Control::Dlna {
             av_transport,
             av_type,

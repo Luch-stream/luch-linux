@@ -470,7 +470,7 @@ mod cast_mirroring {
     use super::*;
     use crate::{
         mirror::Cmd,
-        tv::cast_stream::{self, Want, AUDIO_APP, MIRRORING_APP},
+        tv::cast_stream::{self, aac, Want, AUDIO_APP, MIRRORING_APP},
         tv::fake_cast::{Got, Mirrored},
     };
 
@@ -569,7 +569,11 @@ mod cast_mirroring {
                 .iter()
                 .map(|s| s["codecName"].as_str().unwrap())
                 .collect();
-            assert_eq!(offered, ["h264", "hevc", "av1", "opus"]);
+            assert_eq!(
+                offered,
+                ["h264", "hevc", "av1", "opus", "aac"],
+                "Opus before AAC"
+            );
             assert_eq!(t.offer["offer"]["supportedStreams"][0]["targetDelay"], 100);
         }
         // The control channel as mirror::run drives it.
@@ -597,11 +601,9 @@ mod cast_mirroring {
                 "frame {i}"
             );
             if i > 0 {
-                // 16.667 ms on the 90 kHz clock.
-                assert_eq!(
-                    f.rtp_timestamp.wrapping_sub(video[i - 1].rtp_timestamp),
-                    1500
-                );
+                // 16.667 ms on the 90 kHz clock (the pts are whole µs: a tick either way).
+                let d = f.rtp_timestamp.wrapping_sub(video[i - 1].rtp_timestamp);
+                assert!((1499..=1501).contains(&d), "{d}");
             }
         }
         let sound = frames(&m, false, 90).await;
@@ -782,7 +784,8 @@ mod cast_mirroring {
         assert_eq!(got[6].data, frame(22, 3000));
     }
 
-    /// A TV that takes no Opus mirrors without sound: the start's sound is refused as a Luch receiver refuses it.
+    /// A TV that takes no sound offered mirrors without it: the start's sound is refused as a Luch receiver refuses
+    /// it.
     #[tokio::test]
     async fn a_tv_without_opus_mirrors_silent() {
         let fake = FakeCast::start(600.0).await;
@@ -806,6 +809,133 @@ mod cast_mirroring {
         event(&mut s.events, |v| v["t"] == "ready").await;
     }
 
+    /// A TV that takes AAC and no Opus gets AAC-LC: the capture's 5 ms PCM frames come out as ADTS frames of 1024
+    /// samples, each whole, decrypted, 1024 apart on the 48 kHz clock; and the start's sound is taken.
+    #[tokio::test]
+    async fn a_tv_without_opus_gets_aac() {
+        let fake = FakeCast::start(600.0).await;
+        fake.tv.lock().unwrap().takes = vec!["h264", "aac"];
+        let mut s = cast_stream::start(&cast_txt(fake.port), want(vec![AVC], true))
+            .await
+            .unwrap();
+        assert_eq!(s.media.sound, Some(aac::MIME));
+        {
+            let t = fake.tv.lock().unwrap();
+            let aac = &t.offer["offer"]["supportedStreams"][2];
+            assert_eq!(
+                (aac["codecName"].as_str(), aac["rtpPayloadType"].as_u64()),
+                (Some("aac"), Some(127))
+            );
+            assert_eq!(
+                (aac["sampleRate"].as_u64(), aac["channels"].as_u64()),
+                (Some(48_000), Some(2))
+            );
+        }
+        s.cmd
+            .send(Cmd::Send(
+                json!({"t": "start", "audio": {"codec": "audio/pcm"}}),
+            ))
+            .await
+            .unwrap();
+        event(&mut s.events, |v| v["t"] == "ready").await;
+        let a = s.media.audio.clone().unwrap();
+        tokio::task::spawn_blocking(move || {
+            for i in 0..200u64 {
+                let pcm: Vec<u8> = (0..240u64)
+                    .flat_map(|n| {
+                        let x =
+                            ((i * 240 + n) as f64 * 440.0 * std::f64::consts::TAU / 48_000.0).sin();
+                        let v = ((x * 8000.0) as i16).to_le_bytes();
+                        [v, v].concat()
+                    })
+                    .collect();
+                a.send_frame(&pcm, false, 1_000_000 + i * 5000, Instant::now());
+            }
+        })
+        .await
+        .unwrap();
+        let m = fake.mirrored().unwrap();
+        let got = frames(&m, false, 44).await;
+        for f in &got {
+            assert!(f.key);
+            assert_eq!(&f.data[..2], &[0xff, 0xf1], "ADTS, MPEG-4, no CRC");
+            assert_eq!(f.data[2], 0x4c, "AAC-LC, 48 kHz, stereo");
+            let len = ((f.data[3] as usize & 3) << 11)
+                | (f.data[4] as usize) << 3
+                | (f.data[5] as usize >> 5);
+            assert_eq!(len, f.data.len(), "frame {}", f.id);
+        }
+        for w in got.windows(2) {
+            assert_eq!(w[1].rtp_timestamp.wrapping_sub(w[0].rtp_timestamp), 1024);
+        }
+    }
+
+    /// Every socket to the TV leaves from the interface it is on, as every other luchd socket does (a full-tunnel
+    /// VPN must not carry it): the CASTV2 connection and the media's UDP, here loopback's.
+    #[tokio::test]
+    async fn the_sockets_are_bound_to_the_tvs_interface() {
+        assert_eq!(crate::tv::iface_for(LOOPBACK).as_deref(), Some("lo"));
+        assert_eq!(
+            crate::tv::iface_for("192.0.2.1".parse().unwrap()),
+            None,
+            "TEST-NET is on no interface"
+        );
+        let fake = FakeCast::start(600.0).await;
+        let d = cast_txt(fake.port);
+        assert_eq!(crate::tv::ifname_of(&d).as_deref(), Some("lo"));
+        let named = Device {
+            ifname: "lo".into(),
+            ..d.clone()
+        };
+        assert_eq!(
+            crate::tv::ifname_of(&named).as_deref(),
+            Some("lo"),
+            "where it was found"
+        );
+
+        let tls = crate::tv::castv2::connect_tls(&d).await.unwrap();
+        let tcp = socket2::SockRef::from(tls.get_ref().0);
+        assert_eq!(tcp.device().unwrap().as_deref(), Some(&b"lo"[..]));
+
+        let s = cast_stream::start(&d, want(vec![AVC], true)).await.unwrap();
+        let v = s.media.video.clone().unwrap();
+        let udp = socket2::SockRef::from(v.socket());
+        assert_eq!(udp.device().unwrap().as_deref(), Some(&b"lo"[..]));
+        assert_eq!(v.socket().local_addr().unwrap().ip(), LOOPBACK);
+        let media = s.media.clone();
+        tokio::task::spawn_blocking(move || send_video(&media, 0..3, 0, false))
+            .await
+            .unwrap();
+        let m = fake.mirrored().unwrap();
+        frames(&m, true, 3).await;
+        assert_eq!(m.lock().unwrap().from.unwrap().ip(), LOOPBACK);
+    }
+
+    /// A TV found at an IPv6 address mirrors over IPv6: the connection, the offer and the media in its family.
+    #[tokio::test]
+    async fn a_tv_at_an_ipv6_address_mirrors() {
+        let six: IpAddr = std::net::Ipv6Addr::LOCALHOST.into();
+        let fake = FakeCast::start_on(six, 600.0).await;
+        let txt = crate::txt_map(&[
+            b"id=6f".to_vec(),
+            b"fn=Living room TV".to_vec(),
+            b"ca=4101".to_vec(),
+        ]);
+        let d = mdns::device("::1", fake.port, &txt).unwrap();
+        let s = cast_stream::start(&d, want(vec![AVC], true)).await.unwrap();
+        assert_eq!(fake.tv.lock().unwrap().peers[0].ip(), six);
+        let v = s.media.video.clone().unwrap();
+        assert_eq!(v.socket().local_addr().unwrap().ip(), six);
+        let media = s.media.clone();
+        tokio::task::spawn_blocking(move || send_video(&media, 0..5, 0, false))
+            .await
+            .unwrap();
+        let m = fake.mirrored().unwrap();
+        let got = frames(&m, true, 5).await;
+        assert_eq!(got[4].data, frame(4, 3000));
+        assert_eq!(m.lock().unwrap().from.unwrap().ip(), six);
+    }
+
     /// Sound only launches the audio mirroring app and offers Opus alone; a TV that takes nothing offered says no,
     /// and its app is closed again.
     #[tokio::test]
@@ -819,13 +949,13 @@ mod cast_mirroring {
         {
             let t = fake.tv.lock().unwrap();
             assert_eq!(t.app_id, AUDIO_APP);
-            assert_eq!(
-                t.offer["offer"]["supportedStreams"]
-                    .as_array()
-                    .unwrap()
-                    .len(),
-                1
-            );
+            let offered: Vec<&str> = t.offer["offer"]["supportedStreams"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| s["codecName"].as_str().unwrap())
+                .collect();
+            assert_eq!(offered, ["opus", "aac"], "the sound alone");
         }
         drop(s);
         fake.tv.lock().unwrap().takes = vec!["vp8"];

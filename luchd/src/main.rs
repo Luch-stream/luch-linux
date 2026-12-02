@@ -3216,9 +3216,6 @@ async fn start_cast_mirror(
             return Err(fdo::Error::AccessDenied(why));
         }
     }
-    let std::net::IpAddr::V4(address) = d.address else {
-        return Err(fdo::Error::NotSupported(format!("{}: IPv4 only", d.name)));
-    };
     luch_proto::crash::private(&d.name);
     // H.264 first, which every Cast receiver decodes; then whatever else this GPU encodes, for the TV to choose.
     let codecs = if audio_only {
@@ -3253,7 +3250,7 @@ async fn start_cast_mirror(
         };
         display::show_size(shown, display::Size { width, height })
     };
-    // Sound only always carries sound, whatever the person chose for mirroring; a Cast receiver plays Opus.
+    // Sound only always carries sound, whatever the person chose for mirroring; a Cast receiver plays Opus or AAC.
     let chosen_audio = if audio_only {
         "on".to_string()
     } else {
@@ -3279,8 +3276,12 @@ async fn start_cast_mirror(
     let (left, _) = mpsc::unbounded_channel();
     let target = mirror::Target {
         name: d.name.clone(),
-        address,
-        ifname: String::new(),
+        // The media goes through `cast`'s own socket (bound to the TV's interface, in its family): not used.
+        address: match d.address {
+            std::net::IpAddr::V4(a) => a,
+            std::net::IpAddr::V6(_) => std::net::Ipv4Addr::UNSPECIFIED,
+        },
+        ifname: tv::ifname_of(&d).unwrap_or_default(),
         source,
         size: display::Size {
             width: started.width,
@@ -3294,7 +3295,12 @@ async fn start_cast_mirror(
         cast: Some(started.media.clone()),
         kbps: started.kbps,
         audio: audio.filter(|_| started.media.audio.is_some()),
-        sound: limits::OPUS,
+        // AAC is encoded on the way out (cast_stream::aac): the capture hands over PCM.
+        sound: if started.media.sound == Some(tv::cast_stream::aac::MIME) {
+            limits::PCM
+        } else {
+            limits::OPUS
+        },
         audio_only,
         virtual_scale: 1.0,
         input: None,

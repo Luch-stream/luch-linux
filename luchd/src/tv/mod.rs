@@ -89,7 +89,75 @@ pub struct Device {
     pub model: String,
     pub address: IpAddr,
     pub port: u16,
+    /// The interface it was found on; empty when that is not known (`ifname_of` works it out).
+    pub ifname: String,
     pub control: Control,
+}
+
+/// The interface a TV is reached through: where it was found, else the one whose network holds its address. Every
+/// socket to it is bound there, as luchd's sockets to receivers are: under a full-tunnel VPN the default route
+/// would carry it into the tunnel. None when no interface holds the address (it then goes by the routes).
+pub fn ifname_of(d: &Device) -> Option<String> {
+    Some(d.ifname.clone())
+        .filter(|i| !i.is_empty())
+        .or_else(|| iface_for(d.address))
+}
+
+/// The interface whose own network holds `addr` (IPv4 or IPv6); never a tunnel.
+pub fn iface_for(addr: IpAddr) -> Option<String> {
+    let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: getifaddrs fills `list`, freed below; each entry's addresses are read by their family.
+    if unsafe { libc::getifaddrs(&mut list) } != 0 {
+        return None;
+    }
+    let mut found = None;
+    let mut at = list;
+    while !at.is_null() && found.is_none() {
+        let i = unsafe { &*at };
+        at = i.ifa_next;
+        let (Some(a), Some(m)) = (unsafe { sockaddr_ip(i.ifa_addr) }, unsafe {
+            sockaddr_ip(i.ifa_netmask)
+        }) else {
+            continue;
+        };
+        let same = match (addr, a, m) {
+            (IpAddr::V4(x), IpAddr::V4(a), IpAddr::V4(m)) => {
+                u32::from(x) & u32::from(m) == u32::from(a) & u32::from(m)
+            }
+            (IpAddr::V6(x), IpAddr::V6(a), IpAddr::V6(m)) => {
+                u128::from(x) & u128::from(m) == u128::from(a) & u128::from(m)
+            }
+            _ => false,
+        };
+        if same {
+            let name = unsafe { std::ffi::CStr::from_ptr(i.ifa_name) }
+                .to_string_lossy()
+                .into_owned();
+            if !crate::is_tunnel(&name) {
+                found = Some(name);
+            }
+        }
+    }
+    unsafe { libc::freeifaddrs(list) };
+    found
+}
+
+/// SAFETY: `sa` is null or a sockaddr of its own `sa_family`'s size.
+unsafe fn sockaddr_ip(sa: *const libc::sockaddr) -> Option<IpAddr> {
+    if sa.is_null() {
+        return None;
+    }
+    match (*sa).sa_family as i32 {
+        libc::AF_INET => {
+            let v = &*(sa as *const libc::sockaddr_in);
+            Some(IpAddr::from(u32::from_be(v.sin_addr.s_addr).to_be_bytes()))
+        }
+        libc::AF_INET6 => {
+            let v = &*(sa as *const libc::sockaddr_in6);
+            Some(IpAddr::from(v.sin6_addr.s6_addr))
+        }
+        _ => None,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

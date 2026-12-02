@@ -120,6 +120,8 @@ pub struct Stream {
     st: Mutex<State>,
     /// Asks the encoder for a key frame.
     keyframe: Box<dyn Fn() + Send + Sync>,
+    /// For an AAC stream: the encoder the capture's PCM goes through first.
+    aac: Option<Mutex<super::aac::Encoder>>,
 }
 
 /// What a step decided to put on the wire (sent once the lock is let go).
@@ -164,11 +166,39 @@ impl Stream {
             sock,
             st: Mutex::new(st),
             keyframe,
+            aac: None,
         }
     }
 
+    /// A stream of AAC, encoded here from the PCM `send_frame` is given.
+    pub fn with_aac(self, e: super::aac::Encoder) -> Self {
+        Stream {
+            aac: Some(Mutex::new(e)),
+            ..self
+        }
+    }
+
+    /// The UDP socket the stream goes out of (shared by the session's streams).
+    #[cfg(test)]
+    pub fn socket(&self) -> &UdpSocket {
+        &self.sock
+    }
+
     /// Sends one encoded frame captured at `captured` with pts `pts_us`; `key` for an IDR (sound frames always are).
+    /// An AAC stream takes PCM instead (48 kHz stereo, 16-bit), and sends the frames it makes of it.
     pub fn send_frame(&self, data: &[u8], key: bool, pts_us: u64, captured: Instant) {
+        if let Some(e) = &self.aac {
+            let frames = e.lock().unwrap().push(data, pts_us, captured);
+            for (f, pts, at) in frames {
+                let out = self
+                    .st
+                    .lock()
+                    .unwrap()
+                    .enqueue(&self.cfg, &f, true, pts, at);
+                self.put(out);
+            }
+            return;
+        }
         let out = self.st.lock().unwrap().enqueue(
             &self.cfg,
             data,
@@ -242,7 +272,8 @@ impl State {
         }
         let (t0, p0) = *self.origin.get_or_insert((captured, pts_us));
         let at = t0 + Duration::from_micros(pts_us.saturating_sub(p0));
-        let ticks = (pts_us as u128 * cfg.clock as u128 / 1_000_000) as u32;
+        // Rounded: a sound frame's pts in whole µs still lands on its exact sample.
+        let ticks = ((pts_us as u128 * cfg.clock as u128 + 500_000) / 1_000_000) as u32;
         let mut rtp_ts = self.rtp_base.wrapping_add(ticks);
         if let Some((last, _)) = self.last_rtp {
             if (rtp_ts.wrapping_sub(last) as i32) <= 0 {

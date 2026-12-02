@@ -8,10 +8,13 @@
 //! tells `stop` when the TV closes the app. The media leaves through `Media`, which `mirror.rs` gets in place of UDP
 //! sockets. To `Tvs` it is a session like a cast video's, so `SetVolume`, `StopCast` and a newer cast reach it.
 //!
+//! The sound is Opus when the TV takes it, else AAC-LC with ADTS headers (aac.rs), encoded here from PCM.
+//!
 //! References: Open Screen's `cast/streaming` (Chromium, BSD-3-Clause) for the wire formats and the sender's rules,
 //! and castctl (MIT, Peter Rekdal Khan-Sunde) for what real Google TV and Sony receivers took: payload types 96/127,
 //! `supportedAppTypes` in the LAUNCH, "Playing" within about a second.
 
+pub mod aac;
 pub mod crypto;
 pub mod offer;
 pub mod rtcp;
@@ -84,6 +87,8 @@ pub struct Want {
 pub struct Media {
     pub video: Option<Arc<Stream>>,
     pub audio: Option<Arc<Stream>>,
+    /// The sound's codec: "audio/opus" (it takes Opus frames) or "audio/aac" (it takes PCM and encodes it).
+    pub sound: Option<&'static str>,
 }
 
 impl Media {
@@ -224,7 +229,9 @@ async fn negotiate(
         .iter()
         .copied()
         .filter(|m| offer::codec_name(m).is_some())
+        // Opus first; AAC for a TV without it, when this luchd's FFmpeg has the encoder.
         .chain(want.audio.then_some(OPUS))
+        .chain((want.audio && aac::available()).then_some(aac::MIME))
     {
         streams.push(offer::Stream {
             index: streams.len() as u32,
@@ -260,13 +267,12 @@ async fn negotiate(
     })
     .await
     .map_err(|_| "the TV did not answer the stream offer".to_string())??;
+    // Of what it took, ours in the order offered: the best first.
     let taken = |video: bool| {
-        answer.taken.iter().find_map(|(i, _)| {
-            streams
-                .iter()
-                .find(|s| s.index == *i && s.video() == video)
-                .cloned()
-        })
+        streams
+            .iter()
+            .find(|s| s.video() == video && answer.taken.iter().any(|(i, _)| *i == s.index))
+            .cloned()
     };
     let (video, audio) = (taken(true), taken(false));
     if !sound_only(want) && video.is_none() {
@@ -276,7 +282,7 @@ async fn negotiate(
         ));
     }
     if sound_only(want) && audio.is_none() {
-        return Err("the TV did not take the sound (Opus)".into());
+        return Err("the TV did not take the sound (Opus or AAC)".into());
     }
     let size = fit(want.width, want.height, answer.max_size);
     let kbps = answer
@@ -287,20 +293,7 @@ async fn negotiate(
         .max_delay_ms
         .map_or(want.delay_ms, |m| want.delay_ms.min(m));
 
-    let any = if d.address.is_ipv4() {
-        "0.0.0.0:0"
-    } else {
-        "[::]:0"
-    };
-    let sock = UdpSocket::bind(any).map_err(io)?;
-    sock.connect((d.address, answer.udp_port)).map_err(io)?;
-    {
-        // CS5, Wi-Fi's video queue, as the Luch streams are marked; and room for a burst of a key frame.
-        let s = socket2::SockRef::from(&sock);
-        let _ = s.set_tos_v4(40 << 2);
-        let _ = s.set_send_buffer_size(1 << 20);
-    }
-    let sock = Arc::new(sock);
+    let sock = Arc::new(udp_to(d, answer.udp_port).map_err(io)?);
     let (events, _) = broadcast::channel(64);
     let open = |s: offer::Stream| -> Result<Arc<Stream>, String> {
         // Weak: the channel must close with the session (the bridge), not live on in the streams.
@@ -325,9 +318,21 @@ async fn negotiate(
         )))
     };
     let codec = video.as_ref().map(|s| s.mime);
+    let sound = audio.as_ref().map(|s| s.mime);
+    let audio = match audio.map(open).transpose()? {
+        Some(a) if sound == Some(aac::MIME) => match aac::Encoder::new() {
+            Ok(e) => Some(Arc::new(Arc::into_inner(a).unwrap().with_aac(e))),
+            Err(e) => {
+                eprintln!("[luchd] {}: no sound: {e}", d.name);
+                None
+            }
+        },
+        a => a,
+    };
     let media = Media {
         video: video.map(open).transpose()?,
-        audio: audio.map(open).transpose()?,
+        sound: sound.filter(|_| audio.is_some()),
+        audio,
     };
     sender::spawn_reader(sock, media.all().map(Arc::downgrade).collect());
     eprintln!(
@@ -338,13 +343,32 @@ async fn negotiate(
         size.0,
         size.1,
         kbps,
-        if media.audio.is_some() {
-            ", Opus"
-        } else {
-            ", no sound"
+        match media.sound {
+            Some(aac::MIME) => ", AAC",
+            Some(_) => ", Opus",
+            None => ", no sound",
         },
     );
     Ok((media, (codec, size, kbps), events))
+}
+
+/// A UDP socket to the TV's `port`, bound to the interface the TV is on (`super::ifname_of`) in its address's
+/// family, marked CS5 (Wi-Fi's video queue, as the Luch streams are), with room for a key frame's burst.
+fn udp_to(d: &Device, port: u16) -> std::io::Result<UdpSocket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let to = std::net::SocketAddr::new(d.address, port);
+    let s = Socket::new(Domain::for_address(to), Type::DGRAM, Some(Protocol::UDP))?;
+    if let Some(i) = super::ifname_of(d) {
+        s.bind_device(Some(i.as_bytes()))?;
+    }
+    if d.address.is_ipv4() {
+        let _ = s.set_tos_v4(40 << 2);
+    } else {
+        let _ = s.set_tclass_v6(40 << 2);
+    }
+    let _ = s.set_send_buffer_size(1 << 20);
+    s.connect(&to.into())?;
+    Ok(s.into())
 }
 
 fn sound_only(want: &Want) -> bool {
