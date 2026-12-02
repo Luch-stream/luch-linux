@@ -5,11 +5,14 @@ use std::time::{Duration, Instant};
 use super::Model;
 use crate::{
     messages::{Command, Request},
+    receivers::Receiver,
     stats::Stats,
 };
 
 /// Without a picture for this long, the screen-sharing dialog of this computer is probably what everyone waits for.
 const DIALOG_AFTER: Duration = Duration::from_millis(1500);
+/// luchd lets go of a show that failed first and says why a moment later.
+const REASON_WITHIN: Duration = Duration::from_secs(1);
 
 /// What a show is doing. No entry means nothing is shown there.
 #[derive(Clone, Debug, PartialEq)]
@@ -21,6 +24,10 @@ pub enum Show {
     /// Waiting for the screen-sharing dialog.
     Waiting,
     Showing(Stats),
+    /// Gone from luchd before its first picture; the reason may still be on its way.
+    Ending(Instant),
+    /// The person asked to stop; luchd has not let go yet.
+    Stopping,
     /// With the reason in luchd's words, empty when it gave none.
     Failed(String),
 }
@@ -46,6 +53,88 @@ impl Model {
         }
     }
 
+    /// Stop a show, or give up one that is starting.
+    pub fn stop(&mut self, id: &str) -> Vec<Command> {
+        self.shows.insert(id.into(), Show::Stopping);
+        vec![Command::Stop(id.into())]
+    }
+
+    /// Put away the message about a show that failed.
+    pub fn dismiss(&mut self, id: &str) {
+        self.shows.remove(id);
+    }
+
+    /// The other receivers a show runs on or is starting on.
+    pub fn busy_besides(&self, id: &str) -> Vec<&Receiver> {
+        self.receivers
+            .iter()
+            .filter(|r| r.id != id)
+            .filter(|r| {
+                !matches!(
+                    self.shows.get(&r.id),
+                    None | Some(Show::Failed(_) | Show::Stopping)
+                )
+            })
+            .collect()
+    }
+
+    /// The receivers whose `Stats` and listing are worth reading over and over.
+    pub fn watched(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .shows
+            .iter()
+            .filter(|(_, show)| !matches!(show, Show::Failed(_) | Show::Starting { since: None }))
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    /// luchd's list is the truth about what is being shown, whoever started it.
+    pub(super) fn listed(&mut self, receivers: Vec<Receiver>, now: Instant) {
+        for r in &receivers {
+            match self.shows.get_mut(&r.id) {
+                // Started somewhere else: `luchctl`, the GNOME menu, this window before a restart.
+                None | Some(Show::Failed(_)) if r.mirroring => {
+                    self.shows
+                        .insert(r.id.clone(), Show::Showing(Stats::default()));
+                }
+                Some(show @ (Show::Starting { since: Some(_) } | Show::Waiting))
+                    if !r.mirroring =>
+                {
+                    *show = Show::Ending(now)
+                }
+                Some(show @ Show::Ending(_)) if r.mirroring => {
+                    *show = Show::Starting { since: Some(now) }
+                }
+                Some(Show::Showing(_) | Show::Stopping) if !r.mirroring => {
+                    self.shows.remove(&r.id);
+                }
+                _ => {}
+            }
+        }
+        // A receiver that left takes its show with it; what it failed with stays until read.
+        self.shows.retain(|id, show| {
+            matches!(show, Show::Failed(_) | Show::Starting { since: None })
+                || receivers.iter().any(|r| &r.id == id)
+        });
+        self.receivers = receivers;
+    }
+
+    /// `MirrorFailed`: not sent when a person or the receiver ends a show, so it always is an error to tell.
+    pub(super) fn failed(&mut self, id: &str, reason: String) {
+        self.shows.insert(id.into(), Show::Failed(reason));
+    }
+
+    /// Lets time pass: a show that ended without saying why failed anyway.
+    pub fn tick(&mut self, now: Instant) {
+        for show in self.shows.values_mut() {
+            if matches!(show, Show::Ending(since) if now.duration_since(*since) > REASON_WITHIN) {
+                *show = Show::Failed(String::new());
+            }
+        }
+    }
+
     pub(super) fn mirrored(&mut self, id: &str, answer: Result<(), String>, now: Instant) {
         // An answer for a show the person has meanwhile cancelled changes nothing.
         let Some(show @ Show::Starting { .. }) = self.shows.get_mut(id) else {
@@ -62,7 +151,9 @@ impl Model {
             return;
         };
         match show {
-            Show::Starting { since: Some(_) } | Show::Waiting if stats.fps > 0 => {
+            Show::Starting { since: Some(_) } | Show::Waiting | Show::Ending(_)
+                if stats.fps > 0 =>
+            {
                 *show = Show::Showing(stats)
             }
             Show::Starting { since: Some(since) }
@@ -134,6 +225,85 @@ mod tests {
         };
         m.stats("tv", asking, later(t, 10));
         assert_eq!(m.show("tv"), Some(&Show::Waiting));
+    }
+
+    fn tv(mirroring: bool) -> Vec<Receiver> {
+        vec![Receiver {
+            id: "tv".into(),
+            name: "TV".into(),
+            model: String::new(),
+            mirroring,
+        }]
+    }
+
+    fn starting(t: Instant) -> Model {
+        let mut m = Model::default();
+        m.listed(tv(false), t);
+        m.start(request());
+        m.mirrored("tv", Ok(()), t);
+        m
+    }
+
+    #[test]
+    fn gone_before_the_picture_waits_for_the_reason() {
+        let t = Instant::now();
+        let mut m = starting(t);
+        m.listed(tv(false), later(t, 100));
+        assert_eq!(m.show("tv"), Some(&Show::Ending(later(t, 100))));
+        m.tick(later(t, 900));
+        assert!(matches!(m.show("tv"), Some(Show::Ending(_))));
+        m.failed("tv", "portal: cancelled".into());
+        assert_eq!(
+            m.show("tv"),
+            Some(&Show::Failed("portal: cancelled".into()))
+        );
+
+        let mut m = starting(t);
+        m.listed(tv(false), t);
+        m.tick(later(t, 1100));
+        assert_eq!(m.show("tv"), Some(&Show::Failed(String::new())));
+    }
+
+    #[test]
+    fn an_old_list_does_not_end_a_show() {
+        let t = Instant::now();
+        let mut m = starting(t);
+        m.listed(tv(false), t);
+        m.listed(tv(true), later(t, 250));
+        m.stats("tv", picture(), later(t, 500));
+        assert!(matches!(m.show("tv"), Some(Show::Showing(_))));
+    }
+
+    #[test]
+    fn a_show_started_elsewhere_is_seen_and_its_end_too() {
+        let (mut m, t) = (Model::default(), Instant::now());
+        m.listed(tv(true), t);
+        assert_eq!(m.show("tv"), Some(&Show::Showing(Stats::default())));
+        assert_eq!(m.watched(), ["tv"]);
+        m.listed(tv(false), t);
+        assert_eq!(m.show("tv"), None, "ended on the TV: nothing to report");
+        m.failed("tv", "receiver went away".into());
+        assert!(matches!(m.show("tv"), Some(Show::Failed(_))));
+    }
+
+    #[test]
+    fn stop_holds_until_luchd_lets_go() {
+        let t = Instant::now();
+        let mut m = starting(t);
+        assert_eq!(m.stop("tv"), [Command::Stop("tv".into())]);
+        m.mirrored("tv", Err("stopped".into()), t);
+        m.listed(tv(true), t);
+        assert_eq!(m.show("tv"), Some(&Show::Stopping));
+        m.listed(tv(false), t);
+        assert_eq!(m.show("tv"), None);
+    }
+
+    #[test]
+    fn a_receiver_that_left_takes_its_show_along() {
+        let (mut m, t) = (Model::default(), Instant::now());
+        m.listed(tv(true), t);
+        m.listed(Vec::new(), t);
+        assert_eq!(m.show("tv"), None);
     }
 
     #[test]
