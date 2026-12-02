@@ -1,15 +1,22 @@
 //! Talks to luchd on its own thread: takes commands, reports events, so the window never waits for D-Bus.
 
 use std::{
-    sync::{mpsc::Sender, Arc},
+    sync::{
+        mpsc::{self, Sender},
+        Arc,
+    },
     time::Duration,
 };
 
 use futures_util::{Stream, StreamExt};
-use tokio::{sync::mpsc::UnboundedReceiver, task::JoinHandle};
+use tokio::{
+    sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender},
+    task::JoinHandle,
+};
+use zbus::Connection;
 
 use crate::{
-    bus::LuchProxy,
+    bus::{LuchProxy, NAME},
     messages::{Command, Event, ReceiverSettings, SenderSettings},
     pairing::Step,
     receivers::Receiver,
@@ -35,6 +42,74 @@ impl Events {
             (self.wake)();
         }
     }
+}
+
+/// The window's end of the worker.
+pub struct Worker {
+    commands: UnboundedSender<Command>,
+    events: mpsc::Receiver<Event>,
+}
+
+impl Worker {
+    /// Starts the thread on the session bus. `wake` runs after each event.
+    pub fn start(wake: impl Fn() + Send + Sync + 'static) -> Worker {
+        let (commands, command_rx) = unbounded_channel();
+        let (to, events) = mpsc::channel();
+        let sink = Events {
+            to,
+            wake: Arc::new(wake),
+        };
+        std::thread::spawn(move || {
+            let done = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())
+                .and_then(|runtime| {
+                    runtime
+                        .block_on(async {
+                            session(Connection::session().await?, command_rx, sink.clone()).await
+                        })
+                        .map_err(words)
+                });
+            // Only without a session bus: there is no luchd to reach then.
+            if let Err(why) = done {
+                sink.send(Event::Service(false));
+                sink.send(Event::Error(why));
+            }
+        });
+        Worker { commands, events }
+    }
+
+    pub fn send(&self, commands: impl IntoIterator<Item = Command>) {
+        for command in commands {
+            // The thread is only gone after the error it has already reported.
+            let _ = self.commands.send(command);
+        }
+    }
+
+    /// What has happened since the last call, without waiting.
+    pub fn events(&self) -> impl Iterator<Item = Event> + '_ {
+        self.events.try_iter()
+    }
+}
+
+/// Serves the window over a bus connection, following luchd as it comes and goes.
+pub async fn session(
+    conn: Connection,
+    commands: UnboundedReceiver<Command>,
+    events: Events,
+) -> zbus::Result<()> {
+    let bus = zbus::fdo::DBusProxy::new(&conn).await?;
+    // Listen before asking, so a luchd that starts in between is not missed.
+    let changes = bus
+        .receive_name_owner_changed_with_args(&[(0, NAME)])
+        .await?;
+    let now = bus.name_has_owner(NAME.try_into()?).await?;
+    let presence =
+        futures_util::stream::iter([now]).chain(changes.filter_map(|change| async move {
+            change.args().ok().map(|a| a.new_owner().is_some())
+        }));
+    serve(LuchProxy::new(&conn).await?, commands, presence, events).await
 }
 
 /// luchd's own words where it gives them.

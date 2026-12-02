@@ -1,6 +1,8 @@
 //! The worker against a fake luchd on a peer-to-peer connection.
 
 use std::{
+    io::{BufRead, BufReader},
+    process::{Child, Stdio},
     sync::{mpsc, Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -10,7 +12,7 @@ use luch_gui::{
     messages::{Command, Event, SenderSettings},
     model::{Model, Show},
     receivers::Row,
-    worker::{serve, Events},
+    worker::{serve, session, Events},
 };
 use zbus::{fdo, object_server::SignalEmitter, Connection};
 
@@ -171,7 +173,8 @@ impl FakeLuchd {
 /// A worker connected to a fake luchd, and the model its events go into.
 struct Rig {
     fake: Shared,
-    server: Connection,
+    /// The fake luchd's end.
+    server: Option<Connection>,
     commands: tokio::sync::mpsc::UnboundedSender<Command>,
     events: mpsc::Receiver<Event>,
     model: Model,
@@ -205,7 +208,7 @@ impl Rig {
         ));
         Rig {
             fake,
-            server,
+            server: Some(server),
             commands,
             events,
             model: Model::default(),
@@ -235,7 +238,7 @@ impl Rig {
     }
 
     fn emitter(&self) -> SignalEmitter<'_> {
-        SignalEmitter::new(&self.server, PATH).unwrap()
+        SignalEmitter::new(self.server.as_ref().unwrap(), PATH).unwrap()
     }
 }
 
@@ -390,4 +393,98 @@ async fn asks_for_a_new_release() {
         m.update.available && m.update.latest == "0.5.3"
     })
     .await;
+}
+
+/// A bus of the test's own, so the desktop's luchd is never in it.
+struct Bus {
+    daemon: Child,
+    address: String,
+}
+
+impl Bus {
+    fn start() -> Option<Bus> {
+        let mut daemon = std::process::Command::new("dbus-daemon")
+            .args(["--session", "--nofork", "--print-address=1"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .ok()?;
+        let mut address = String::new();
+        BufReader::new(daemon.stdout.take()?)
+            .read_line(&mut address)
+            .ok()?;
+        Some(Bus {
+            daemon,
+            address: address.trim().into(),
+        })
+    }
+
+    async fn luchd(&self, fake: Shared) -> Connection {
+        zbus::connection::Builder::address(self.address.as_str())
+            .unwrap()
+            .name("dev.luch.Luch1")
+            .unwrap()
+            .serve_at(PATH, FakeLuchd(fake))
+            .unwrap()
+            .build()
+            .await
+            .unwrap()
+    }
+}
+
+impl Drop for Bus {
+    fn drop(&mut self) {
+        let _ = self.daemon.kill();
+        let _ = self.daemon.wait();
+    }
+}
+
+#[tokio::test]
+async fn follows_luchd_coming_and_going() {
+    let Some(bus) = Bus::start() else {
+        eprintln!("no dbus-daemon: skipped");
+        return;
+    };
+    let window = zbus::connection::Builder::address(bus.address.as_str())
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    let (commands, command_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (to, events) = mpsc::channel();
+    tokio::spawn(session(
+        window,
+        command_rx,
+        Events {
+            to,
+            wake: Arc::new(|| {}),
+        },
+    ));
+    let mut rig = Rig {
+        fake: Shared::default(),
+        server: None,
+        commands,
+        events,
+        model: Model::default(),
+    };
+    rig.until("no service", |m, _| m.service == Some(false))
+        .await;
+
+    // Twice: signals of a restarted luchd must be heard too.
+    for round in ["first", "restarted"] {
+        rig.fake.lock().unwrap().mirroring = false;
+        rig.server = Some(bus.luchd(rig.fake.clone()).await);
+        rig.until(round, |m, _| {
+            m.service == Some(true) && m.receivers.len() == 1
+        })
+        .await;
+        rig.fake.lock().unwrap().mirroring = true;
+        FakeLuchd::receivers_changed(&rig.emitter()).await.unwrap();
+        rig.until(round, |m, _| matches!(m.show("tv"), Some(Show::Showing(_))))
+            .await;
+        rig.server.take().unwrap().close().await.unwrap();
+        rig.until("gone", |m, _| {
+            m.service == Some(false) && m.receivers.is_empty()
+        })
+        .await;
+    }
 }
