@@ -165,19 +165,26 @@ packages() {
     case $FAMILY in
         debian)
             echo gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-pipewire \
-                gstreamer1.0-pulseaudio libva2 libva-drm2 libegl1 libgles2 avahi-daemon libcap2-bin
+                gstreamer1.0-pulseaudio libva2 libva-drm2 libegl1 libgles2 avahi-daemon libcap2-bin libgl1 \
+                libwayland-client0 libwayland-cursor0 libwayland-egl1 libxkbcommon0 libxkbcommon-x11-0 libx11-6 \
+                libx11-xcb1 libxcursor1 libxi6 libxrandr2 fontconfig
             case $GPU in intel) echo intel-media-va-driver ;; amd) echo mesa-va-drivers ;; esac ;;
         fedora)
             echo gstreamer1-plugins-base gstreamer1-plugins-good gstreamer1-plugins-bad-free pipewire-gstreamer \
-                libva mesa-libEGL libglvnd-gles avahi libcap
+                libva mesa-libEGL libglvnd-gles avahi libcap libglvnd-glx \
+                libwayland-client libwayland-cursor libwayland-egl libxkbcommon libxkbcommon-x11 libX11 libX11-xcb \
+                libXcursor libXi libXrandr fontconfig
             case $GPU in intel) echo libva-intel-media-driver ;; amd) echo mesa-va-drivers ;; esac ;;
         arch)
             echo gst-plugins-base gst-plugins-good gst-plugins-bad-libs gst-plugin-va gst-plugin-pipewire libva \
-                libglvnd avahi libcap
+                libglvnd avahi libcap wayland libxkbcommon libxkbcommon-x11 \
+                libx11 libxcursor libxi libxrandr fontconfig
             case $GPU in intel) echo intel-media-driver ;; amd) echo mesa ;; esac ;;
         alt)
             echo gst-plugins-base1.0 gst-plugins-good1.0 gst-plugins-bad1.0 pipewire libva libEGL libGLES \
-                avahi-daemon libcap-utils
+                avahi-daemon libcap-utils libGL libwayland-client \
+                libwayland-cursor libwayland-egl libxkbcommon libxkbcommon-x11 libX11 libXcursor libXi libXrandr \
+                fontconfig
             case $GPU in intel) echo libva-intel-media-driver ;; amd) echo mesa-dri-drivers ;; esac ;;
     esac
 }
