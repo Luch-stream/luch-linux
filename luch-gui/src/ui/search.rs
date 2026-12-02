@@ -71,7 +71,8 @@ impl Draw<'_> {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 1.0;
                 ui.label(name);
-                if !rung.note.is_empty() {
+                // luchd's notes are technical: only why a way did not work is worth showing.
+                if rung.state == RungState::Failed && !rung.note.is_empty() {
                     ui.label(RichText::new(&rung.note).small().color(self.p.muted));
                 }
                 // The TV says its address only when asked on it.
