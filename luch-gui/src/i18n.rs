@@ -30,14 +30,33 @@ fn bundle(code: &str) -> FluentBundle<FluentResource> {
     bundle
 }
 
-/// The language of messages from the environment, as `LC_ALL`, `LC_MESSAGES` and `LANG` give it.
+/// The code of a bundled language, if `code` is one.
+pub fn bundled(code: &str) -> Option<&'static str> {
+    LANGUAGES.iter().map(|(c, _)| *c).find(|c| *c == code)
+}
+
+/// The language of messages from the environment, as gettext picks it: the first language of `LANGUAGE`'s list that
+/// the window has, else the locale of `LC_ALL`, `LC_MESSAGES` or `LANG`. The C locale ignores `LANGUAGE`.
 pub fn language(var: impl Fn(&str) -> Option<String>) -> String {
-    ["LC_ALL", "LC_MESSAGES", "LANG"]
+    let code = |locale: &str| {
+        let name = locale.split(['_', '.', '@']).next().unwrap_or_default();
+        name.to_lowercase()
+    };
+    let locale = ["LC_ALL", "LC_MESSAGES", "LANG"]
         .into_iter()
-        .filter_map(var)
+        .filter_map(&var)
         .find(|v| !v.is_empty())
-        .and_then(|v| v.split(['_', '.', '@']).next().map(str::to_lowercase))
-        .unwrap_or_else(|| "en".into())
+        .map(|v| code(&v));
+    let Some(locale) = locale else {
+        return "en".into();
+    };
+    if locale != "c" && locale != "posix" {
+        let list = var("LANGUAGE").unwrap_or_default();
+        if let Some(first) = list.split(':').find_map(|l| bundled(&code(l))) {
+            return first.into();
+        }
+    }
+    locale
 }
 
 impl Texts {
@@ -177,6 +196,10 @@ mod tests {
         );
         assert_eq!(of(&[("LC_ALL", "C"), ("LANG", "uk_UA")]), "c");
         assert_eq!(of(&[]), "en");
+        assert_eq!(of(&[("LANG", "en_US"), ("LANGUAGE", "uk:en")]), "uk");
+        assert_eq!(of(&[("LANG", "uk_UA"), ("LANGUAGE", "de:ru_RU")]), "ru");
+        assert_eq!(of(&[("LANG", "uk_UA"), ("LANGUAGE", "de")]), "uk");
+        assert_eq!(of(&[("LANG", "C"), ("LANGUAGE", "uk")]), "c");
     }
 
     #[test]
