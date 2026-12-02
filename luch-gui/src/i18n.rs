@@ -168,11 +168,9 @@ mod tests {
     }
 
     #[test]
-    fn the_code_names_only_texts_that_exist() {
-        let english = messages(LANGUAGES[0].1);
-        for id in ids_in_code() {
-            assert!(english.contains_key(&id), "no text {id:?} in en.ftl");
-        }
+    fn the_code_and_english_name_the_same_texts() {
+        let english: BTreeSet<String> = messages(LANGUAGES[0].1).into_keys().collect();
+        assert_eq!(ids_in_code(), english);
     }
 
     /// The ids given to `t("…")` and `tf("…")` anywhere in src/.
