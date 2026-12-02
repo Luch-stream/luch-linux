@@ -1,0 +1,24 @@
+[package]
+name = "luch-gui"
+version = "0.5.2"
+edition = "2021"
+license = "GPL-3.0-or-later"
+# What eframe 0.38 asks for.
+rust-version = "1.95"
+
+[dependencies]
+# glow (OpenGL) instead of the default wgpu: the same window, a binary about 5 MB smaller.
+eframe = { version = "0.38", default-features = false, features = [
+    "accesskit",
+    "clipboard",
+    "default_fonts",
+    "glow",
+    "links",
+    "system_fonts",
+    "wayland",
+    "web_screen_reader",
+    "x11",
+] }
+# For winit's default features, which eframe's own defaults would switch on: without them a window has no title bar
+# on GNOME under Wayland.
+winit = "0.30"
