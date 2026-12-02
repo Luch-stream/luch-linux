@@ -89,6 +89,9 @@ pub enum Command {
     MediaCommand(String, String),
     /// What a receiver plays now.
     LoadMedia(String),
+    /// This computer as a receiver: luch-recv's user service.
+    LoadReceiving,
+    SetReceiving(bool),
     LoadWeb,
     ApproveBrowser(String, bool),
     ForgetBrowser(String),
@@ -151,6 +154,8 @@ pub enum Event {
     Cast(String, Result<String, String>),
     /// What a receiver plays, `None` when nothing.
     Media(String, Option<Playback>),
+    /// Whether this computer receives; `None` where luch-recv is not installed.
+    Receiving(Option<bool>),
     /// The web receiver's address (`None` without a network) and its browsers.
     Web(Option<String>, Vec<Browser>),
     DirectOffers(Offers),

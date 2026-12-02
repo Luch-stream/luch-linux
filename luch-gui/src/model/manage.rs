@@ -18,6 +18,11 @@ impl Model {
             .collect()
     }
 
+    pub fn set_receiving(&mut self, on: bool) -> Vec<Command> {
+        self.receiving = Some(on);
+        vec![Command::SetReceiving(on)]
+    }
+
     /// Gone from the list at once; luchd's list says the rest.
     pub fn answer_browser(&mut self, id: &str, allow: bool) -> Vec<Command> {
         self.browsers.retain(|b| b.id != id);

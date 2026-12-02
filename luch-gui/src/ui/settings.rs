@@ -15,6 +15,7 @@ impl Draw<'_> {
     pub(super) fn settings(&mut self, ui: &mut Ui) {
         self.looks(ui);
         self.sender(ui);
+        self.receive_here(ui);
         self.web_settings(ui);
         self.version(ui);
     }
@@ -87,6 +88,26 @@ impl Draw<'_> {
         let label = RichText::new(self.texts.t("language")).family(bold());
         if widgets::combo(ui, "language", label, &names, &mut chosen) {
             self.view.prefs.language = chosen.checked_sub(1).map(|i| languages[i].0);
+        }
+    }
+
+    /// The other way round: other devices show on this computer.
+    fn receive_here(&mut self, ui: &mut Ui) {
+        let Some(old) = self.model.receiving else {
+            return;
+        };
+        let mut on = old;
+        widgets::card(ui, &self.p, false, |ui| {
+            widgets::switch(
+                ui,
+                &self.p,
+                &self.texts.t("receive-here"),
+                &self.texts.t("receive-here-hint"),
+                &mut on,
+            );
+        });
+        if on != old {
+            self.out.extend(self.model.set_receiving(on));
         }
     }
 

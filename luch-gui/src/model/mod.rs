@@ -49,6 +49,7 @@ pub struct Model {
     shows: HashMap<String, Show>,
     casts: HashMap<String, Casting>,
     pub volumes: HashMap<String, Volume>,
+    pub receiving: Option<bool>,
     pub web_url: Option<String>,
     pub browsers: Vec<Browser>,
     pub direct: Option<Status>,
@@ -82,6 +83,7 @@ impl Model {
             Event::Connected(id, answer) => return self.connect_answered(&id, answer),
             Event::Cast(id, answer) => return self.cast_answered(&id, answer),
             Event::Presented(id, answer) => return self.presented(&id, answer),
+            Event::Receiving(on) => self.receiving = on,
             Event::Web(url, browsers) => {
                 (self.web_url, self.browsers) = (url, browsers);
             }

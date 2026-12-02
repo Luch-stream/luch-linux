@@ -37,6 +37,7 @@ impl Draw<'_> {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if widgets::icon_button(ui, icon::GEAR, &self.texts.t("settings")).clicked() {
                         self.view.settings = true;
+                        self.out.push(crate::messages::Command::LoadReceiving);
                     }
                 });
             }

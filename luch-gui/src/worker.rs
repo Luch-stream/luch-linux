@@ -251,6 +251,47 @@ async fn load(luchd: LuchProxy<'static>, events: Events) {
     settings(luchd, events).await;
 }
 
+/// This computer as a receiver, as `luchctl receive` and the GNOME menu switch it: luch-recv's user service.
+const RECEIVER: &str = "luch-recv.service";
+
+fn systemctl(args: &[&str]) -> Result<String, String> {
+    let out = std::process::Command::new("systemctl")
+        .arg("--user")
+        .args(args)
+        .output()
+        .map_err(|e| format!("systemctl: {e}"))?;
+    if out.status.success() {
+        return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+    }
+    Err(String::from_utf8_lossy(&out.stderr).trim().into())
+}
+
+/// `None` where the unit is not installed.
+fn receiving() -> Option<bool> {
+    let show = systemctl(&["show", "-p", "LoadState", "-p", "ActiveState", RECEIVER]).ok()?;
+    receiver_state(&show)
+}
+
+/// What `systemctl show` says.
+fn receiver_state(show: &str) -> Option<bool> {
+    let get = |key: &str| {
+        show.lines()
+            .find_map(|l| l.strip_prefix(key)?.strip_prefix('='))
+    };
+    if get("LoadState")? == "not-found" {
+        return None;
+    }
+    Some(matches!(
+        get("ActiveState")?,
+        "active" | "activating" | "reloading"
+    ))
+}
+
+fn set_receiving(on: bool) -> Result<(), String> {
+    let verb = if on { "enable" } else { "disable" };
+    systemctl(&[verb, "--now", RECEIVER]).map(drop)
+}
+
 /// The web receiver's address and browsers. An older luchd has neither.
 async fn web(luchd: &LuchProxy<'static>, events: &Events) {
     if let (Ok(url), Ok(clients)) = (luchd.web_url().await, luchd.web_clients().await) {
@@ -411,6 +452,22 @@ async fn run(luchd: LuchProxy<'static>, command: Command, events: Events) {
         }
         // The loop keeps it.
         Command::Watch(_) => {}
+        Command::LoadReceiving => {
+            if let Ok(on) = tokio::task::spawn_blocking(receiving).await {
+                events.send(Event::Receiving(on));
+            }
+        }
+        Command::SetReceiving(on) => {
+            let done = tokio::task::spawn_blocking(move || set_receiving(on)).await;
+            match done {
+                Ok(Err(why)) => events.send(Event::Error(why)),
+                Err(e) => events.send(Event::Error(e.to_string())),
+                Ok(Ok(())) => {}
+            }
+            if let Ok(on) = tokio::task::spawn_blocking(receiving).await {
+                events.send(Event::Receiving(on));
+            }
+        }
         Command::LoadWeb => web(&luchd, &events).await,
         Command::ApproveBrowser(id, allow) => {
             told_if_refused(luchd.approve_web(&id, allow).await, &events)
@@ -558,5 +615,26 @@ fn start_service(events: &Events) {
             String::from_utf8_lossy(&out.stderr).trim().into(),
         )),
         Err(e) => events.send(Event::Error(format!("systemctl: {e}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_receivers_service_state() {
+        assert_eq!(
+            receiver_state("LoadState=loaded\nActiveState=active\n"),
+            Some(true)
+        );
+        assert_eq!(
+            receiver_state("LoadState=loaded\nActiveState=inactive\n"),
+            Some(false)
+        );
+        assert_eq!(
+            receiver_state("LoadState=not-found\nActiveState=inactive\n"),
+            None
+        );
     }
 }

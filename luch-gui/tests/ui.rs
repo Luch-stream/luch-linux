@@ -211,6 +211,8 @@ fn the_code_goes_to_luchd() {
 fn settings_change_the_window_and_luchd() {
     let mut h = window(model(), "en");
     press(&mut h, "Settings");
+    assert_eq!(h.state().sent, [Command::LoadReceiving]);
+    h.state_mut().sent.clear();
     press(&mut h, "Light");
     assert_eq!(h.state().view.prefs.look, Look::Light);
     press(&mut h, "Detailed");
@@ -608,5 +610,20 @@ fn a_browser_is_let_in_after_its_code() {
     assert_eq!(
         h.state().sent,
         [Command::ApproveBrowser("r1".into(), true), Command::LoadWeb]
+    );
+}
+
+#[test]
+fn receiving_on_this_computer_is_switched() {
+    let mut m = model();
+    m.apply(Event::Receiving(Some(false)), Instant::now());
+    let mut h = window(m, "en");
+    press(&mut h, "Settings");
+    h.get_by_role_and_label(Role::CheckBox, "Receive on this computer")
+        .click();
+    h.run_steps(3);
+    assert_eq!(
+        h.state().sent,
+        [Command::LoadReceiving, Command::SetReceiving(true)]
     );
 }
