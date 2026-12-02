@@ -10,7 +10,9 @@
 // stdout: packets, each [u32 len BE][u8 flags: bit0 IDR][u64 capture_us BE (CLOCK_MONOTONIC)][len bytes]
 //         flags bit1: not a picture but why luch-kms stops (UTF-8 text), the last packet before it exits.
 // stdin:  'k' = force IDR, EOF = quit.   --bench: no output, timing on stderr.
-// The hardware cursor plane is read alongside and blended in the shader (as Sunshine does).
+// Every plane of the screen is read and blended in the shader bottom up, as the display does: a compositor may put a
+// window on a plane of its own (KWin 6.8 does), and one plane alone then shows what is behind it. The hardware cursor
+// plane is blended over them all (as Sunshine does).
 // SPDX-License-Identifier: GPL-3.0-or-later
 #define EGL_EGLEXT_PROTOTYPES
 #define GL_GLEXT_PROTOTYPES
@@ -214,16 +216,17 @@ static GLuint program(const char *frag) {
 // BT.709 limited range. The scanout textures are sampled as external (any modifier/format).
 // Layers are blended bottom up over black, premultiplied as KMS blends planes by default; dst is a layer's rectangle on
 // the picture, area its part of the buffer, both in 0..1.
-#define MAX_LAYERS 4
+#define MAX_LAYERS 6 // Intel's displays have up to five planes besides the cursor
 #define FRAG_HEAD "#version 300 es\n#extension GL_OES_EGL_image_external_essl3 : require\nprecision highp float;\n" \
-                  "uniform samplerExternalOES l0, l1, l2, l3; uniform vec4 dst[4], area[4]; uniform int layers;\n" \
+                  "uniform samplerExternalOES l0, l1, l2, l3, l4, l5; uniform vec4 dst[6], area[6]; uniform int layers;\n" \
                   "uniform samplerExternalOES cur; uniform vec4 crect; uniform bool has_cur; uniform int taps;\n" \
                   "in vec2 uv; out vec4 o;\n" \
                   "vec3 over(vec3 c, samplerExternalOES t, int i, vec2 p) { if (i >= layers) return c;\n" \
                   "  vec2 q = (p - dst[i].xy) / dst[i].zw;\n" \
                   "  if (any(lessThan(q, vec2(0.0))) || any(greaterThan(q, vec2(1.0)))) return c;\n" \
                   "  vec4 k = texture(t, area[i].xy + q * area[i].zw); return k.rgb + c * (1.0 - k.a); }\n" \
-                  "vec3 px_at(vec2 p) { vec3 c = over(over(over(over(vec3(0.0), l0, 0, p), l1, 1, p), l2, 2, p), l3, 3, p);\n" \
+                  "vec3 px_at(vec2 p) { vec3 c = over(over(over(vec3(0.0), l0, 0, p), l1, 1, p), l2, 2, p);\n" \
+                  "  c = over(over(over(c, l3, 3, p), l4, 4, p), l5, 5, p);\n" \
                   "  if (has_cur) { vec2 q = (p - crect.xy) / crect.zw;\n" \
                   "    if (all(greaterThanEqual(q, vec2(0.0))) && all(lessThan(q, vec2(1.0)))) {\n" \
                   "      vec4 k = texture(cur, q); c = k.rgb + c * (1.0 - k.a); } }\n" \
@@ -357,6 +360,83 @@ static uint32_t find_cursor(int fd, uint32_t primary, PlaneProps *pp) {
         prop_by_name(fd, found, "CRTC_H", &pp->h);
     }
     return found;
+}
+
+/// A plane that may show part of the screen, with the ids of the properties read for every frame.
+typedef struct { uint32_t id, fb, crtc, x, y, w, h, sx, sy, sw, sh; uint64_t z; } Plane;
+/// What a plane shows now: its buffer, its rectangle on the screen in pixels and the part of the buffer in 16.16 fixed.
+typedef struct { uint32_t fb; int64_t x, y, w, h; uint64_t sx, sy, sw, sh; } Layer;
+#define MAX_PLANES 16
+
+/// The planes other than the cursor that can show on `crtc`, bottom first. `rotated`: one of those showing there is
+/// turned or mirrored by the display itself.
+static int screen_planes(int fd, uint32_t crtc, Plane *out, int *rotated) {
+    drmModeRes *res = drmModeGetResources(fd);
+    int idx = -1;
+    for (int i = 0; res && i < res->count_crtcs; i++) if (res->crtcs[i] == crtc) idx = i;
+    drmModeFreeResources(res);
+    drmModePlaneRes *pr = drmModeGetPlaneResources(fd);
+    int n = 0;
+    for (uint32_t i = 0; pr && idx >= 0 && i < pr->count_planes && n < MAX_PLANES; i++) {
+        drmModePlane *p = drmModeGetPlane(fd, pr->planes[i]);
+        uint64_t type = p ? prop_by_name(fd, p->plane_id, "type", NULL) : DRM_PLANE_TYPE_CURSOR;
+        if (p && (p->possible_crtcs & (1u << idx)) && type != DRM_PLANE_TYPE_CURSOR) {
+            Plane q = {.id = p->plane_id};
+            uint32_t zpos = 0;
+            prop_by_name(fd, q.id, "FB_ID", &q.fb); prop_by_name(fd, q.id, "CRTC_ID", &q.crtc);
+            prop_by_name(fd, q.id, "CRTC_X", &q.x); prop_by_name(fd, q.id, "CRTC_Y", &q.y);
+            prop_by_name(fd, q.id, "CRTC_W", &q.w); prop_by_name(fd, q.id, "CRTC_H", &q.h);
+            prop_by_name(fd, q.id, "SRC_X", &q.sx); prop_by_name(fd, q.id, "SRC_Y", &q.sy);
+            prop_by_name(fd, q.id, "SRC_W", &q.sw); prop_by_name(fd, q.id, "SRC_H", &q.sh);
+            q.z = prop_by_name(fd, q.id, "zpos", &zpos);
+            if (!zpos) q.z = type == DRM_PLANE_TYPE_PRIMARY ? 0 : 1;
+            // bit 0 of "rotation" is rotate-0.
+            if (p->crtc_id == crtc && (prop_by_name(fd, q.id, "rotation", NULL) & ~1ull)) *rotated = 1;
+            int at = n++;
+            while (at > 0 && out[at - 1].z > q.z) { out[at] = out[at - 1]; at--; }
+            out[at] = q;
+        }
+        drmModeFreePlane(p);
+    }
+    drmModeFreePlaneResources(pr);
+    return n;
+}
+
+/// Which buffer each plane shows on `crtc` (0: none). Cheap enough to ask every tick: one ioctl a plane under that
+/// plane's lock, where reading properties takes the modeset locks the compositor needs too.
+static void plane_buffers(int fd, uint32_t crtc, const Plane *planes, int n, uint32_t *fbs) {
+    for (int i = 0; i < n; i++) {
+        struct drm_mode_get_plane p = {.plane_id = planes[i].id};
+        fbs[i] = !drmIoctl(fd, DRM_IOCTL_MODE_GETPLANE, &p) && p.crtc_id == crtc ? p.fb_id : 0;
+    }
+}
+
+/// Where the planes showing a buffer put it, bottom first; at most MAX_LAYERS.
+static int read_layers(int fd, uint32_t crtc, const Plane *planes, int n, const uint32_t *fbs, Layer *out) {
+    int count = 0;
+    for (int i = 0; i < n && count < MAX_LAYERS; i++) {
+        const Plane *q = &planes[i];
+        if (!fbs[i]) continue;
+        drmModeObjectProperties *pr = drmModeObjectGetProperties(fd, q->id, DRM_MODE_OBJECT_PLANE);
+        Layer l; memset(&l, 0, sizeof l);
+        uint32_t on = 0;
+        for (uint32_t j = 0; pr && j < pr->count_props; j++) {
+            uint32_t id = pr->props[j]; uint64_t v = pr->prop_values[j];
+            if (id == q->fb) l.fb = (uint32_t)v;
+            else if (id == q->crtc) on = (uint32_t)v;
+            else if (id == q->x) l.x = (int64_t)v; // CRTC_X/Y are signed
+            else if (id == q->y) l.y = (int64_t)v;
+            else if (id == q->w) l.w = (int64_t)v;
+            else if (id == q->h) l.h = (int64_t)v;
+            else if (id == q->sx) l.sx = v;
+            else if (id == q->sy) l.sy = v;
+            else if (id == q->sw) l.sw = v;
+            else if (id == q->sh) l.sh = v;
+        }
+        drmModeFreeObjectProperties(pr);
+        if (l.fb && on == crtc && l.w > 0 && l.h > 0) out[count++] = l;
+    }
+    return count;
 }
 
 /// Current cursor state: fb (0 = hidden) and its rectangle on the CRTC in pixels.
@@ -517,6 +597,8 @@ int luch_kms_main(int argc, char **argv) {
         glUniform1i(glGetUniformLocation(progs[i], "l1"), 1);
         glUniform1i(glGetUniformLocation(progs[i], "l2"), 2);
         glUniform1i(glGetUniformLocation(progs[i], "l3"), 3);
+        glUniform1i(glGetUniformLocation(progs[i], "l4"), 4);
+        glUniform1i(glGetUniformLocation(progs[i], "l5"), 5);
         glUniform1i(glGetUniformLocation(progs[i], "cur"), MAX_LAYERS);
         glUniform1i(glGetUniformLocation(progs[i], "rot"), turns);
     }
@@ -549,8 +631,25 @@ int luch_kms_main(int argc, char **argv) {
     fprintf(stderr, "luch-kms: plane %u -> %dx%d %s %d kbps, scale %s, turned %d deg (EGL convert, VA encode)\n", plane, W, H,
             codec_name, KBPS, scale_mode == SCALE_FILL ? "fill" : scale_mode == SCALE_STRETCH ? "stretch" : "fit", turns * 90);
 
+    // The screen: the CRTC of the plane found above, and every plane that can show on it.
+    uint32_t crtc = 0;
+    { drmModePlane *p = drmModeGetPlane(card, plane); crtc = p ? p->crtc_id : 0; drmModeFreePlane(p); }
+    Plane planes[MAX_PLANES];
+    int rotated = 0, n_planes = screen_planes(card, crtc, planes, &rotated);
+    int screen_w = 0, screen_h = 0;
+    { drmModeCrtc *m = drmModeGetCrtc(card, crtc);
+      if (m && m->mode_valid) { screen_w = m->mode.hdisplay; screen_h = m->mode.vdisplay; }
+      drmModeFreeCrtc(m); }
+    // A display that turns a plane itself (a Steam Deck's) would need the same turning here for each plane: there, the
+    // one plane as before.
+    int compose = !rotated && n_planes > 0 && screen_w > 0;
+
     AVPacket *pkt = av_packet_alloc();
-    uint32_t last_fb = 0;
+    Layer layers[MAX_LAYERS], last_layers[MAX_LAYERS];
+    memset(layers, 0, sizeof layers); memset(last_layers, 0, sizeof last_layers);
+    uint32_t fbs[MAX_PLANES] = {0}, read_fbs[MAX_PLANES] = {0};
+    int count = 0, last_count = -1;
+    int64_t read_at = 0;
     Cursor last_cur = {0};
     int force_idr = 0, frames = 0;
     double s_grab = 0, s_conv = 0, s_enc = 0;
@@ -567,18 +666,53 @@ int luch_kms_main(int argc, char **argv) {
             if (memchr(cmd, 'k', n)) force_idr = 1;
         }
         int64_t t0 = mono_us();
-        drmModePlane *p = drmModeGetPlane(card, plane);
-        if (!p) continue;
-        uint32_t fb_id = p->fb_id;
-        drmModeFreePlane(p);
-        // A moving hardware cursor doesn't flip the primary plane, so it counts as a change too.
+        if (compose) {
+            plane_buffers(card, crtc, planes, n_planes, fbs);
+            // A window moved on its plane may keep its buffer: read the rectangles now and then too.
+            if (memcmp(fbs, read_fbs, sizeof fbs) != 0 || t0 - read_at >= 8000) {
+                memset(layers, 0, sizeof layers);
+                count = read_layers(card, crtc, planes, n_planes, fbs, layers);
+                memcpy(read_fbs, fbs, sizeof fbs); read_at = t0;
+            }
+        } else {
+            drmModePlane *p = drmModeGetPlane(card, plane);
+            memset(layers, 0, sizeof layers);
+            count = p && p->fb_id ? 1 : 0;
+            if (count) layers[0].fb = p->fb_id;
+            drmModeFreePlane(p);
+        }
+        // A moving hardware cursor flips no plane, so it counts as a change too.
         Cursor cur = cursor_plane ? read_cursor(card, &cpp) : (Cursor){0};
-        int cur_moved = memcmp(&cur, &last_cur, sizeof cur) != 0;
-        if (!fb_id || (fb_id == last_fb && !cur_moved && t0 - last_out < keepalive_us && !force_idr)) continue;
-        last_fb = fb_id; last_cur = cur;
-        int sw = 0, sh = 0;
-        Source *s = source_for(&layer_cache[0], egl, card, fb_id, &sw, &sh);
-        if (!s) continue;
+        int changed = memcmp(&cur, &last_cur, sizeof cur) != 0 || memcmp(layers, last_layers, sizeof layers) != 0;
+        if (!count || (!changed && t0 - last_out < keepalive_us && !force_idr)) continue;
+        memcpy(last_layers, layers, sizeof layers); last_cur = cur;
+        // The picture is the screen; with one plane, its buffer.
+        int sw = screen_w, sh = screen_h, shown = 0;
+        Source *sources[MAX_LAYERS];
+        float dst[4 * MAX_LAYERS], area[4 * MAX_LAYERS];
+        for (int i = 0; i < count; i++) {
+            int w = 0, h = 0;
+            Source *s = source_for(&layer_cache[i], egl, card, layers[i].fb, &w, &h);
+            if (!s) continue;
+            const Layer *l = &layers[i];
+            float where[4] = {0.0f, 0.0f, 1.0f, 1.0f}, part[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+            if (compose) {
+                where[0] = (float)l->x / sw; where[1] = (float)l->y / sh;
+                where[2] = (float)l->w / sw; where[3] = (float)l->h / sh;
+                part[0] = l->sx / 65536.0f / w; part[1] = l->sy / 65536.0f / h;
+                part[2] = l->sw / 65536.0f / w; part[3] = l->sh / 65536.0f / h;
+            } else {
+                sw = w; sh = h;
+            }
+            memcpy(&dst[4 * shown], where, sizeof where);
+            memcpy(&area[4 * shown], part, sizeof part);
+            sources[shown++] = s;
+        }
+        if (!shown) continue;
+        if (shown != last_count) {
+            fprintf(stderr, "luch-kms: %d plane(s) on the screen\n", shown);
+            last_count = shown;
+        }
         int cw = 0, ch = 0;
         Source *cs = cur.fb ? source_for(&cursor_cache, egl, card, cur.fb, &cw, &ch) : NULL;
 
@@ -587,16 +721,17 @@ int luch_kms_main(int argc, char **argv) {
         Target *t = target_for(egl, f, W, H);
         int64_t t1 = mono_us();
 
-        glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_EXTERNAL_OES, s->tex);
+        for (int i = 0; i < shown; i++) {
+            glActiveTexture(GL_TEXTURE0 + i); glBindTexture(GL_TEXTURE_EXTERNAL_OES, sources[i]->tex);
+        }
         if (cs) { glActiveTexture(GL_TEXTURE0 + MAX_LAYERS); glBindTexture(GL_TEXTURE_EXTERNAL_OES, cs->tex); }
-        const float whole[4] = {0.0f, 0.0f, 1.0f, 1.0f};
-        // Cursor rectangle in source UV space; CRTC_W/H is the plane size (the cursor buffer is cropped to it).
+        // Cursor rectangle on the picture, in 0..1; CRTC_W/H is the plane size (the cursor buffer is cropped to it).
         float rect[4] = { (float)cur.x / sw, (float)cur.y / sh, (float)(cur.w ? cur.w : cw) / sw, (float)(cur.h ? cur.h : ch) / sh };
         for (int i = 0; i < 2; i++) {
             glUseProgram(progs[i]);
-            glUniform1i(glGetUniformLocation(progs[i], "layers"), 1);
-            glUniform4fv(glGetUniformLocation(progs[i], "dst[0]"), 1, whole);
-            glUniform4fv(glGetUniformLocation(progs[i], "area[0]"), 1, whole);
+            glUniform1i(glGetUniformLocation(progs[i], "layers"), shown);
+            glUniform4fv(glGetUniformLocation(progs[i], "dst[0]"), shown, dst);
+            glUniform4fv(glGetUniformLocation(progs[i], "area[0]"), shown, area);
             glUniform1i(glGetUniformLocation(progs[i], "has_cur"), cs != NULL);
             glUniform4fv(glGetUniformLocation(progs[i], "crect"), 1, rect);
         }
