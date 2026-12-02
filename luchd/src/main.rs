@@ -2083,17 +2083,19 @@ async fn run_update(
     restart(&bin);
 }
 
+/// Whether a cast in this `media_state` still goes on: a paused one does, a finished one does not.
+fn plays(state: &Value) -> bool {
+    !matches!(
+        state["state"].as_str(),
+        Some("stopped" | "ended" | "error" | "idle")
+    )
+}
+
 /// Whether anything is shown for someone right now.
 async fn busy(st: &Shared, tvs: &tv::Tvs) -> bool {
     {
         let s = st.lock().await;
-        let plays = s.playing.values().any(|v| {
-            !matches!(
-                v["state"].as_str(),
-                Some("stopped" | "ended" | "error" | "idle")
-            )
-        });
-        if !s.mirrors.is_empty() || plays || s.lab.is_some() {
+        if !s.mirrors.is_empty() || s.playing.values().any(plays) || s.lab.is_some() {
             return true;
         }
     }
