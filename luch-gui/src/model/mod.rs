@@ -36,6 +36,8 @@ pub struct Model {
     /// The code luchd waits for, if any.
     pub pairing: Option<Pairing>,
     shows: HashMap<String, Show>,
+    /// When each failed show failed.
+    failed_at: HashMap<String, Instant>,
     /// What the worker was last told to watch.
     watching: Vec<String>,
     /// The last show asked for on each receiver, to try it again.
@@ -73,7 +75,7 @@ impl Model {
                 self.listed(receivers, now)
             }
             Event::Receivers(_) => {}
-            Event::MirrorFailed(id, reason) => self.failed(&id, reason),
+            Event::MirrorFailed(id, reason) => self.failed(&id, reason, now),
             Event::StopFailed(id, why) => self.stop_failed(&id, why),
         }
         Vec::new()

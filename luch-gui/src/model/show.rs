@@ -124,7 +124,18 @@ impl Model {
         for r in &receivers {
             match self.shows.get_mut(&r.id) {
                 // Started somewhere else: `luchctl`, the GNOME menu, this window before a restart.
-                None | Some(Show::Failed(_)) if r.mirroring => {
+                None if r.mirroring => {
+                    self.shows
+                        .insert(r.id.clone(), Show::Showing(Stats::default()));
+                }
+                // A list read before the show failed can still arrive after it.
+                Some(Show::Failed(_))
+                    if r.mirroring
+                        && self
+                            .failed_at
+                            .get(&r.id)
+                            .is_none_or(|at| now.duration_since(*at) > REASON_WITHIN) =>
+                {
                     self.shows
                         .insert(r.id.clone(), Show::Showing(Stats::default()));
                 }
@@ -153,18 +164,20 @@ impl Model {
     }
 
     /// `MirrorFailed`: why a show ended after `Mirror`, errors and ordinary ends alike.
-    pub(super) fn failed(&mut self, id: &str, reason: String) {
+    pub(super) fn failed(&mut self, id: &str, reason: String, now: Instant) {
         if GIVEN_UP.contains(&reason.as_str()) {
             self.shows.remove(id);
         } else {
+            self.failed_at.insert(id.into(), now);
             self.shows.insert(id.into(), Show::Failed(reason));
         }
     }
 
     /// Lets time pass: a show that ended without saying why failed anyway.
     pub fn tick(&mut self, now: Instant) {
-        for show in self.shows.values_mut() {
+        for (id, show) in &mut self.shows {
             if matches!(show, Show::Ending(since) if now.duration_since(*since) > REASON_WITHIN) {
+                self.failed_at.insert(id.clone(), now);
                 *show = Show::Failed(String::new());
             }
         }
@@ -327,7 +340,7 @@ mod tests {
         assert_eq!(m.show("tv"), Some(&Show::Ending(later(t, 100))));
         m.tick(later(t, 900));
         assert!(matches!(m.show("tv"), Some(Show::Ending(_))));
-        m.failed("tv", "portal: cancelled".into());
+        m.failed("tv", "portal: cancelled".into(), later(t, 950));
         assert_eq!(
             m.show("tv"),
             Some(&Show::Failed("portal: cancelled".into()))
@@ -357,7 +370,7 @@ mod tests {
         assert_eq!(m.watched(), ["tv"]);
         m.listed(tv(false), t);
         assert_eq!(m.show("tv"), None, "ended on the TV: nothing to report");
-        m.failed("tv", "receiver went away".into());
+        m.failed("tv", "receiver went away".into(), t);
         assert!(matches!(m.show("tv"), Some(Show::Failed(_))));
     }
 
@@ -408,9 +421,21 @@ mod tests {
         let t = Instant::now();
         for reason in GIVEN_UP {
             let mut m = starting(t);
-            m.failed("tv", reason.into());
+            m.failed("tv", reason.into(), t);
             assert_eq!(m.show("tv"), None);
         }
+    }
+
+    #[test]
+    fn an_old_list_does_not_undo_a_failure() {
+        let t = Instant::now();
+        let mut m = starting(t);
+        m.failed("tv", "pipeline".into(), t);
+        m.listed(tv(true), later(t, 100));
+        assert!(matches!(m.show("tv"), Some(Show::Failed(_))));
+        // Mirroring again much later was started elsewhere.
+        m.listed(tv(true), later(t, 5000));
+        assert!(matches!(m.show("tv"), Some(Show::Showing(_))));
     }
 
     #[test]

@@ -290,6 +290,9 @@ async fn follows_the_signals() {
     })
     .await;
 
+    // As luchd does it: the receiver leaves the shows, the list says so, then why.
+    rig.fake.lock().unwrap().mirroring = false;
+    FakeLuchd::receivers_changed(&rig.emitter()).await.unwrap();
     FakeLuchd::mirror_failed(&rig.emitter(), "tv", "receiver went away")
         .await
         .unwrap();
