@@ -307,13 +307,10 @@ async fn run(luchd: LuchProxy<'static>, command: Command, events: Events) {
             let answer = luchd.pair(&id, &code).await;
             events.send(Event::Paired(id, answer.map(drop).map_err(words)));
         }
-        // Refused with "asks for pairing" while the receiver shows its new code: that is the point.
+        // Refused with "asks for pairing" while the receiver shows its new code, which the model expects.
         Command::Connect(id) => {
-            let _ = luchd.connect(&id).await;
-        }
-        // Fails when there is nothing to drop any more, which is as good.
-        Command::Disconnect(id) => {
-            let _ = luchd.disconnect(&id).await;
+            let answer = luchd.connect(&id).await.map(drop).map_err(words);
+            events.send(Event::Connected(id, answer));
         }
         Command::Load(id) => receiver(&luchd, id, &events).await,
         Command::SetAudio(id, mode) => {

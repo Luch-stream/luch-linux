@@ -82,14 +82,6 @@ impl FakeLuchd {
         }
     }
 
-    fn disconnect(&self, id: &str) {
-        self.0
-            .lock()
-            .unwrap()
-            .calls
-            .push(format!("Disconnect {id}"));
-    }
-
     fn pair(&self, id: &str, code: &str) -> fdo::Result<String> {
         let mut state = self.0.lock().unwrap();
         state.calls.push(format!("Pair {id} {code}"));

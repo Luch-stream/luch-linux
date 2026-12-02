@@ -97,15 +97,23 @@ impl Draw<'_> {
                         .size(17.0),
                 )
                 .id;
-            if pairing.step == Step::Allow {
+            if pairing.failed {
+                ui.label(d.texts.tf("pair-failed", &name));
+                d.reason(ui, pairing.error.as_deref());
+                if widgets::primary(ui, &d.p, &d.texts.t("retry")).clicked() {
+                    d.out.extend(d.model.pair_again());
+                }
+            } else if pairing.step == Step::Allow {
                 ui.label(d.texts.tf("pair-allow", &name));
+                ui.vertical_centered(|ui| ui.spinner());
+            } else if pairing.step == Step::Idle {
+                ui.label(d.texts.t("connecting"));
                 ui.vertical_centered(|ui| ui.spinner());
             } else {
                 match &pairing.error {
                     Some(why) => {
                         ui.label(RichText::new(d.texts.tf("pair-wrong", &name)).color(d.p.danger));
-                        let why = d.texts.tf("failed-details", &[("reason", why)]);
-                        ui.label(RichText::new(why).small().color(d.p.muted));
+                        d.reason(ui, Some(why));
                     }
                     None => {
                         ui.label(d.texts.tf("pair-text", &name));
@@ -114,11 +122,19 @@ impl Draw<'_> {
                 d.code(ui, title, pairing.checking);
             }
             if widgets::wide(ui, &d.texts.t("cancel")).clicked() {
-                d.out.extend(d.model.cancel_pairing());
+                d.model.cancel_pairing();
             }
         });
         if closed {
-            self.out.extend(self.model.cancel_pairing());
+            self.model.cancel_pairing();
+        }
+    }
+
+    /// luchd's own words, small, for whoever wants them.
+    fn reason(&self, ui: &mut Ui, why: Option<&str>) {
+        if let Some(why) = why {
+            let why = self.texts.tf("failed-details", &[("reason", why)]);
+            ui.label(RichText::new(why).small().color(self.p.muted));
         }
     }
 

@@ -17,7 +17,6 @@ pub trait Luch {
     fn sources(&self) -> zbus::Result<Vec<String>>;
 
     fn connect(&self, id: &str) -> zbus::Result<String>;
-    fn disconnect(&self, id: &str) -> zbus::Result<()>;
     fn pair(&self, id: &str, code: &str) -> zbus::Result<String>;
 
     fn mirror(&self, id: &str, source: &str) -> zbus::Result<()>;

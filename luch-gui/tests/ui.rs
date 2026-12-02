@@ -9,6 +9,7 @@ use luch_gui::{
     i18n::{Texts, LANGUAGES},
     messages::{Command, Event, ReceiverSettings, Request, SenderSettings},
     model::Model,
+    pairing::Step,
     prefs::Look,
     receivers::Receiver,
     stats::Stats,
@@ -278,4 +279,23 @@ fn the_language_is_chosen_in_settings() {
     h.run_steps(3);
     press(&mut h, "Українська");
     assert_eq!(h.state().view.prefs.language, Some("uk"));
+}
+
+#[test]
+fn a_failed_pairing_says_why_and_offers_another_try() {
+    let mut m = model();
+    m.start(request("a", "fast"));
+    let refused =
+        "TV asks for pairing: allow it on the TV, then enter the code it shows (`luchctl pair a`)";
+    let t = Instant::now();
+    m.apply(Event::Mirrored("a".into(), Err(refused.into())), t);
+    m.apply(
+        Event::PairingChanged("a".into(), Step::Failed("the TV refused".into())),
+        t,
+    );
+    let mut h = window(m, "en");
+    h.get_by_label("Could not connect to Living room.");
+    h.get_by_label("Details: the TV refused");
+    press(&mut h, "Try Again");
+    assert_eq!(h.state().sent, [Command::Connect("a".into())]);
 }

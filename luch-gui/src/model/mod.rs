@@ -46,6 +46,7 @@ impl Model {
         match event {
             Event::PairingChanged(id, step) => return self.pairing_changed(&id, step),
             Event::Paired(id, answer) => return self.code_answered(&id, answer),
+            Event::Connected(id, answer) => return self.connect_answered(&id, answer),
             Event::Mirrored(id, answer) => {
                 let asks = matches!(&answer, Err(why) if self.asks_for_pairing(&id, why));
                 if !asks {

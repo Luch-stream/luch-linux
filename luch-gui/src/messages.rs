@@ -42,8 +42,6 @@ pub enum Command {
     },
     /// Makes a receiver that is not paired show a code again.
     Connect(String),
-    /// Drops a pairing the person gave up on.
-    Disconnect(String),
     /// A receiver's own settings.
     Load(String),
     SetAudio(String, String),
@@ -72,6 +70,8 @@ pub enum Event {
     PairingChanged(String, Step),
     /// `Pair` has answered.
     Paired(String, Result<(), String>),
+    /// `Connect` has answered.
+    Connected(String, Result<(), String>),
     Receiver(String, ReceiverSettings),
     Sender(SenderSettings),
     Update(Update),

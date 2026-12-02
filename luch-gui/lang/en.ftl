@@ -69,6 +69,7 @@ pair-title = Code on the screen
 pair-allow = On { $name }, allow this computer to connect.
 pair-text = { $name } shows six digits. This is needed only the first time.
 pair-wrong = That did not work. { $name } shows a new code.
+pair-failed = Could not connect to { $name }.
 code = Code
 connect = Connect
 connecting = Connecting…
