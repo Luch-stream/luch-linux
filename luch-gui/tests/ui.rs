@@ -108,11 +108,10 @@ fn picture(m: &mut Model, id: &str) {
 #[test]
 fn show_and_cancel() {
     let mut h = window(model(), "en");
-    h.query_all_by_label("Show").next().unwrap().click();
-    h.run_steps(3);
+    press(&mut h, "Show: Living room");
     assert_eq!(h.state().sent, [Command::Mirror(request("a", "fast"))]);
     h.get_by_label("Starting…");
-    press(&mut h, "Cancel");
+    press(&mut h, "Cancel: Living room");
     assert_eq!(h.state().sent[1..], [Command::Stop("a".into())]);
 }
 
@@ -131,19 +130,15 @@ fn other_ways_open_under_the_arrow_with_the_receivers_settings() {
         Instant::now(),
     );
     let mut h = window(m, "en");
-    assert!(h.query_by_label("One Window").is_none());
-    h.query_all_by_label("Other ways and settings")
-        .next()
-        .unwrap()
-        .click();
-    h.run_steps(3);
+    assert!(h.query_by_label("One Window: Living room").is_none());
+    press(&mut h, "Other ways and settings: Living room");
     assert_eq!(h.state().sent, [Command::Load("a".into())]);
     press(&mut h, "Off");
     assert_eq!(
         h.state().sent[1..],
         [Command::SetAudio("a".into(), "off".into())]
     );
-    press(&mut h, "One Window");
+    press(&mut h, "One Window: Living room");
     assert_eq!(
         h.state().sent[2..],
         [Command::Mirror(request("a", "window"))]
@@ -166,7 +161,7 @@ fn a_second_show_asks_first() {
         let mut m = model();
         picture(&mut m, "a");
         let mut h = window(m, "en");
-        press(&mut h, "Show");
+        press(&mut h, "Show: Bedroom");
         h.get_by_label("A show is already running");
         assert!(h.state().sent.is_empty(), "nothing before the answer");
         press(&mut h, answer);
@@ -217,7 +212,8 @@ fn settings_change_the_window_and_luchd() {
     assert_eq!(h.state().sent[1..], [Command::CheckUpdate]);
     press(&mut h, "Back");
     // Detailed cards have every way in view.
-    assert_eq!(h.query_all_by_label("One Window").count(), 2);
+    h.get_by_label("One Window: Living room");
+    h.get_by_label("One Window: Bedroom");
 }
 
 #[test]
@@ -308,8 +304,7 @@ fn after_an_update_the_fast_mode_is_asked_for_and_not_used() {
     let update = Update::parse(&format!(r#"{{"current":"0.5.2","setcap":"{kms}"}}"#));
     m.apply(Event::Update(update), Instant::now());
     let mut h = window(m, "en");
-    h.query_all_by_label("Show").next().unwrap().click();
-    h.run_steps(3);
+    press(&mut h, "Show: Living room");
     assert_eq!(h.state().sent, [Command::Mirror(request("a", "monitor"))]);
     press(&mut h, "Allow (asks for the password)");
     assert_eq!(h.state().sent[1..], [Command::AllowFastMode(kms.into())]);

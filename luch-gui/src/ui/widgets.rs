@@ -174,3 +174,10 @@ pub fn switch(ui: &mut Ui, p: &Palette, title: &str, hint: &str, on: &mut bool) 
         });
     });
 }
+
+/// A card's button says which receiver it acts on to a screen reader: "Show: Living room TV".
+pub fn named(r: Response, action: &str, receiver: &str) -> Response {
+    let name = format!("{action}: {receiver}");
+    r.widget_info(|| WidgetInfo::labeled(Role::Button, true, &name));
+    r
+}

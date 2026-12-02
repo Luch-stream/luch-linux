@@ -122,7 +122,7 @@ impl Draw<'_> {
             (true, false) => (icon::MORE, self.texts.t("more")),
             (true, true) => (icon::LESS, self.texts.t("less")),
         };
-        if widgets::icon_button(ui, glyph, &name).clicked() {
+        if widgets::named(widgets::icon_button(ui, glyph, &name), &name, &r.name).clicked() {
             if open {
                 self.view.open.remove(&r.id);
             } else {
@@ -138,8 +138,9 @@ impl Draw<'_> {
             return;
         };
         let text = self.texts.t("show");
+        let said = text.clone();
         ui.allocate_ui(vec2(104.0, 40.0), |ui| {
-            if widgets::primary(ui, &self.p, &text).clicked() {
+            if widgets::named(widgets::primary(ui, &self.p, &text), &said, &r.name).clicked() {
                 self.start(r, &source);
             }
         });
@@ -150,8 +151,9 @@ impl Draw<'_> {
         let Some(source) = self.main_source() else {
             return;
         };
-        let text = format!("{}  {}", icon::SCREENCAST, self.texts.t("show-screen"));
-        if widgets::primary(ui, &self.p, &text).clicked() {
+        let said = self.texts.t("show-screen");
+        let text = format!("{}  {said}", icon::SCREENCAST);
+        if widgets::named(widgets::primary(ui, &self.p, &text), &said, &r.name).clicked() {
             self.start(r, &source);
         }
     }
@@ -188,7 +190,7 @@ impl Draw<'_> {
         }
         ui.columns(others.len(), |columns| {
             for (ui, (source, glyph, text)) in columns.iter_mut().zip(&others) {
-                if self.tile(ui, glyph, text).clicked() {
+                if widgets::named(self.tile(ui, glyph, text), text, &r.name).clicked() {
                     self.start(r, source);
                 }
             }
@@ -241,6 +243,7 @@ impl Draw<'_> {
     }
 
     fn state(&mut self, ui: &mut Ui, r: &Receiver, show: Show) {
+        // The button under the state: what it shows and what a screen reader says.
         let mut stop = None;
         match show {
             Show::Starting { .. } | Show::Ending(_) => {
@@ -248,7 +251,8 @@ impl Draw<'_> {
                     ui.add(egui::Spinner::new().color(self.p.accent_text));
                     ui.label(self.texts.t("starting"));
                 });
-                stop = Some(self.texts.t("cancel"));
+                let cancel = self.texts.t("cancel");
+                stop = Some((cancel.clone(), cancel));
             }
             Show::Waiting => {
                 widgets::note(
@@ -259,19 +263,24 @@ impl Draw<'_> {
                     &self.texts.t("waiting-title"),
                     &[RichText::new(self.texts.t("waiting-text"))],
                 );
-                stop = Some(self.texts.t("cancel"));
+                let cancel = self.texts.t("cancel");
+                stop = Some((cancel.clone(), cancel));
             }
             Show::Showing(stats) => {
                 self.numbers(ui, &stats);
-                stop = Some(format!("{}  {}", icon::STOP, self.texts.t("stop")));
+                let said = self.texts.t("stop");
+                stop = Some((format!("{}  {said}", icon::STOP), said));
             }
             Show::Stopping { .. } => {
-                ui.vertical_centered(|ui| ui.spinner());
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new().color(self.p.accent_text));
+                    ui.label(self.texts.t("stopping"));
+                });
             }
             Show::Failed(reason) => self.failure(ui, r, &reason),
         }
-        if let Some(text) = stop {
-            if widgets::wide(ui, &text).clicked() {
+        if let Some((text, said)) = stop {
+            if widgets::named(widgets::wide(ui, &text), &said, &r.name).clicked() {
                 self.out.extend(self.model.stop(&r.id));
             }
         }
@@ -326,10 +335,12 @@ impl Draw<'_> {
             (self.p.danger_wash, self.p.danger, icon::WARNING)
         };
         widgets::note(ui, back, fore, glyph, &title, &[line]);
-        if widgets::primary(ui, &self.p, &self.texts.t("retry")).clicked() {
+        let retry = self.texts.t("retry");
+        if widgets::named(widgets::primary(ui, &self.p, &retry), &retry, &r.name).clicked() {
             self.out.extend(self.model.retry(&r.id));
         }
-        if widgets::wide(ui, &self.texts.t("close")).clicked() {
+        let close = self.texts.t("close");
+        if widgets::named(widgets::wide(ui, &close), &close, &r.name).clicked() {
             self.model.dismiss(&r.id);
         }
     }

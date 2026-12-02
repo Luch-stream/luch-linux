@@ -9,7 +9,14 @@ impl Draw<'_> {
     pub(super) fn details(&mut self, ui: &mut Ui, r: &Receiver) {
         ui.separator();
         let Some(settings) = self.model.receiver_settings.get(&r.id).cloned() else {
-            ui.vertical_centered(|ui| ui.spinner());
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    RichText::new(self.texts.t("reading"))
+                        .small()
+                        .color(self.p.muted),
+                );
+                ui.spinner();
+            });
             return;
         };
         self.sound(ui, r, &settings);
