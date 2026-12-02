@@ -13,7 +13,10 @@
 //! public key and the "no encryption" flag; a password as an HTTP digest.
 //!
 //! Each sound frame is played at the moment it was heard here plus `delay`: the syncs tell the device which RTP time
-//! plays at which moment of our clock, and the device keeps its clock to ours with timing requests.
+//! plays at which moment of our clock, and the device keeps its clock to ours with timing requests. In an in-step
+//! group (PROTOCOL.md 4k, `group.rs`) each chunk says the moment of its pts on our clock and the delay (the group's D
+//! plus the device's offset): a change of it is a `FLUSH` with `RTP-Info` and a marked sync at once, so the device
+//! drops what it holds and starts clean at the new time.
 
 use std::{
     collections::VecDeque,
@@ -300,6 +303,9 @@ pub type Asks = mpsc::Receiver<(Ask, oneshot::Sender<Result<Value, String>>)>;
 pub struct Chunk {
     pub pcm: Vec<u8>,
     pub at: Instant,
+    /// In a group: `at` is the moment of the chunk's pts on our clock (exact, not an arrival), and its first frame
+    /// plays this long after it (the group's D plus the device's offset). A change is a clean jump (`FLUSH`).
+    pub delay: Option<Duration>,
 }
 
 pub struct Session {
@@ -703,8 +709,16 @@ impl Session {
         let why = loop {
             tokio::select! {
                 c = pcm.recv() => match c {
-                    Some(c) => media.take(c, &self),
-                    None => break "the sound capture ended".to_string(),
+                    Some(c) => {
+                        if let Some(d) = c.delay.filter(|d| *d != self.delay) {
+                            self.retime(d, &mut media).await;
+                        }
+                        media.take(c, &self)
+                    }
+                    None => {
+                        self.teardown().await;
+                        break "the sound capture ended".to_string();
+                    }
                 },
                 r = self.timing.recv_from(&mut tbuf) => if let Ok((n, from)) = r {
                     let got = self.clock.now();
@@ -767,6 +781,34 @@ impl Session {
         };
         *stats.lock().unwrap() = media.stats(&self);
         why
+    }
+
+    /// A new delay (a group's D or the device's offset changed): from the next packet on. Once packets went, a `FLUSH`
+    /// naming the next one (`RTP-Info`, as OwnTone's `airplay.c` and pyatv flush) makes the device drop what it holds
+    /// rather than play it over the new time, and a marked sync tells it the new time at once.
+    async fn retime(&mut self, d: Duration, media: &mut Media) {
+        let was = self.delay;
+        self.delay = d;
+        if media.packets == 0 {
+            return;
+        }
+        let seq = self.seq0.wrapping_add(media.packets as u16);
+        let rtptime = media.rtp_of(self, media.sent_frames);
+        let h = self.with_session(vec![("RTP-Info", format!("seq={seq};rtptime={rtptime}"))]);
+        match self.rtsp.request("FLUSH", None, &h, None, &[]).await {
+            Ok(r) if r.code() == 200 => {}
+            Ok(r) => eprintln!("[luchd] {}: FLUSH answered {}", self.name, r.code()),
+            Err(e) => eprintln!("[luchd] {}: FLUSH: {e}", self.name),
+        }
+        eprintln!(
+            "[luchd] {}: AirPlay delay {} -> {} ms",
+            self.name,
+            was.as_millis(),
+            d.as_millis()
+        );
+        media.flushes += 1;
+        media.mark = true;
+        media.send_sync(self, true);
     }
 
     async fn teardown(&mut self) {
@@ -853,6 +895,9 @@ struct Media {
     heard: rtp::Heard,
     backlog: VecDeque<(u16, Vec<u8>)>,
     synced: bool,
+    /// The next packet starts a stream (the first, or the first after a `FLUSH`): the RTP marker.
+    mark: bool,
+    flushes: u64,
     packets: u64,
     resent: u64,
     timing_asks: u64,
@@ -872,6 +917,8 @@ impl Media {
             heard: rtp::Heard::default(),
             backlog: VecDeque::new(),
             synced: false,
+            mark: true,
+            flushes: 0,
             packets: 0,
             resent: 0,
             timing_asks: 0,
@@ -885,6 +932,9 @@ impl Media {
     }
 
     fn take(&mut self, c: Chunk, s: &Session) {
+        if c.delay.is_some() {
+            self.heard.exact = true;
+        }
         self.heard.arrived(self.captured, c.at);
         self.captured += (c.pcm.len() / rtp::FRAME_BYTES) as u64;
         self.pending.extend_from_slice(&c.pcm);
@@ -895,7 +945,7 @@ impl Media {
             }
             let seq = s.seq0.wrapping_add(self.packets as u16);
             let h = rtp::header(
-                self.packets == 0,
+                std::mem::take(&mut self.mark),
                 seq,
                 self.rtp_of(s, self.sent_frames),
                 s.ssrc,
@@ -962,6 +1012,8 @@ impl Media {
                 "proto": s.proto.as_str(),
                 "pairing": s.how,
                 "delay_ms": s.delay.as_millis() as u64,
+                "timed": if self.heard.exact { "pts" } else { "arrival" },
+                "flushes": self.flushes,
                 "margin_ms": (self.late_ms * 10.0).round() / 10.0,
                 "packets": self.packets,
                 "resent": self.resent,

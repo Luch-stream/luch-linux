@@ -63,6 +63,7 @@ impl Playing {
                 .send(Chunk {
                     pcm: c.to_vec(),
                     at: Instant::now(),
+                    delay: None,
                 })
                 .await
                 .unwrap();
@@ -92,15 +93,7 @@ async fn until(f: &Fake, what: &str, ok: impl Fn(&fake::Log) -> bool) {
 
 /// The PCM of the packets the fake opened, in order from the first.
 fn heard(f: &Fake) -> Vec<u8> {
-    let l = f.log.lock().unwrap();
-    let first = *l.audio.keys().next().unwrap();
-    let mut out = Vec::new();
-    let mut seq = first;
-    while let Some((_, p)) = l.audio.get(&seq) {
-        out.extend_from_slice(p);
-        seq = seq.wrapping_add(1);
-    }
-    out
+    f.log.lock().unwrap().pcm().1
 }
 
 fn must_fail(r: Result<Session, Fail>) -> Fail {
@@ -153,7 +146,7 @@ async fn an_airplay_2_speaker_plays_the_tone_after_a_transient_pairing() {
     // The first sync names the first frame sent and comes marked; the frame it names plays `delay` after it was heard.
     let s0 = l.syncs[0];
     assert_eq!(s0[0], 0x90);
-    let first_rtp = l.audio.values().next().unwrap().0;
+    let first_rtp = l.pcm().0;
     assert_eq!(u32::from_be_bytes(s0[4..8].try_into().unwrap()), first_rtp);
     assert_eq!(
         u32::from_be_bytes(s0[16..20].try_into().unwrap()).wrapping_sub(first_rtp),
@@ -319,4 +312,85 @@ async fn an_airplay_1_speaker_with_a_password_plays_plain_pcm() {
     assert_eq!(l.resent.len(), 1);
     // RAOP's sync is read with the receiver's 11025 extra frames (flags 7): its time is 250 ms before the play time.
     assert_eq!(l.syncs[0][2..4], [0, 7]);
+}
+
+/// Milliseconds from `a` to `b`, either way.
+fn ms(a: Instant, b: Instant) -> f64 {
+    if b >= a {
+        b.duration_since(a).as_secs_f64() * 1000.0
+    } else {
+        -(a.duration_since(b).as_secs_f64() * 1000.0)
+    }
+}
+
+/// In a group each chunk says the moment of its first frame and the delay: every sync names, for its frame, that
+/// moment plus the delay (as the fake hears our clock); a new delay is a FLUSH naming the next packet, then a marked
+/// sync and a marked packet from there, at the new time.
+#[tokio::test]
+async fn in_a_group_each_frame_plays_at_its_moment_and_a_new_delay_is_a_clean_jump() {
+    let f = Fake::start(fake::Config {
+        lose: None,
+        ..Default::default()
+    })
+    .await;
+    let s = Session::start(
+        &target(f.addr, Proto::AirPlay2),
+        &Auth::None,
+        &Options::default(),
+    )
+    .await
+    .ok()
+    .unwrap();
+    let p = play(s);
+    let t0 = Instant::now();
+    let delay = |n: usize| Duration::from_millis(if n < 22050 { 300 } else { 450 });
+    for (i, c) in tone(44100).chunks(441 * 4).enumerate() {
+        let n = i * 441;
+        p.pcm
+            .send(Chunk {
+                pcm: c.to_vec(),
+                at: t0 + Duration::from_secs_f64(n as f64 / 44100.0),
+                delay: Some(delay(n)),
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    until(&f, "125 packets, a flush and the clock", |l| {
+        l.audio.len() >= 125 && l.flushes.len() == 1 && l.timing_answered >= 3
+    })
+    .await;
+    let st = p.stats.clone();
+    p.ask(Ask::Stop).await.unwrap();
+    let l = f.log.lock().unwrap();
+    assert_eq!(l.bad_packets, 0);
+    let (rtp_first, _) = l.pcm();
+    // The packet after the flush is marked, and the flush names it.
+    assert_eq!(l.marked.len(), 2, "{:?}", l.marked);
+    let after = l.marked[1];
+    let flush_rtp = l.audio[&after].0;
+    assert_eq!(l.flushes[0], format!("seq={after};rtptime={flush_rtp}"));
+    // 62 packets went at 300 ms; the frames not yet sent take the new delay.
+    assert_eq!(flush_rtp.wrapping_sub(rtp_first), 62 * 352);
+    assert!(
+        l.syncs
+            .iter()
+            .any(|s| s[0] == 0x90 && u32::from_be_bytes(s[4..8].try_into().unwrap()) == flush_rtp),
+        "a marked sync at the jump"
+    );
+    assert!(l.syncs.len() >= 2);
+    for s in &l.syncs {
+        let frame =
+            u32::from_be_bytes(s[4..8].try_into().unwrap()).wrapping_sub(rtp_first) as usize;
+        let d = if frame >= 62 * 352 { 450 } else { 300 };
+        let want = t0 + Duration::from_secs_f64(frame as f64 / 44100.0) + Duration::from_millis(d);
+        let got = l.instant_of(u64::from_be_bytes(s[8..16].try_into().unwrap()));
+        let off = ms(want, got);
+        assert!(off.abs() < 1.0, "frame {frame}: {off:.3} ms off");
+    }
+    drop(l);
+    let st = st.lock().unwrap().clone();
+    assert_eq!(st["airplay"]["timed"], "pts");
+    assert_eq!(st["airplay"]["flushes"], 1);
+    assert_eq!(st["airplay"]["delay_ms"], 450);
 }

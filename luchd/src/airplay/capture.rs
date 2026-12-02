@@ -93,7 +93,14 @@ pub fn start() -> Result<(Capture, mpsc::Receiver<Chunk>), String> {
                 let at = Instant::now()
                     .checked_sub(Duration::from_secs_f64(frames as f64 / 44100.0))
                     .unwrap_or_else(Instant::now);
-                if tx.blocking_send(Chunk { pcm, at }).is_err() {
+                if tx
+                    .blocking_send(Chunk {
+                        pcm,
+                        at,
+                        delay: None,
+                    })
+                    .is_err()
+                {
                     break;
                 }
             }

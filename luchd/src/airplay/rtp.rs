@@ -159,6 +159,9 @@ pub fn resent(original: &[u8]) -> Vec<u8> {
 pub struct Heard {
     window: std::collections::VecDeque<(Instant, f64)>,
     keep: Duration,
+    /// The times given are exact (a group's pts on our clock), not arrivals: the newest is the one to follow, and a
+    /// jump in them (a gap in the capture) is followed at once.
+    pub exact: bool,
 }
 
 impl Default for Heard {
@@ -166,6 +169,7 @@ impl Default for Heard {
         Heard {
             window: std::collections::VecDeque::new(),
             keep: Duration::from_secs(3),
+            exact: false,
         }
     }
 }
@@ -174,6 +178,9 @@ impl Heard {
     /// A chunk whose first frame is frame `n` of the stream arrived at `at`.
     pub fn arrived(&mut self, n: u64, at: Instant) {
         let start = n as f64 / RATE as f64;
+        if self.exact {
+            self.window.clear();
+        }
         self.window.push_back((at, start));
         while self
             .window

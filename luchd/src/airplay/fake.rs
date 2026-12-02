@@ -9,7 +9,7 @@ use std::{
     collections::BTreeMap,
     net::SocketAddr,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use tokio::{
@@ -71,7 +71,14 @@ pub struct Log {
     pub audio: BTreeMap<u16, (u32, Vec<u8>)>,
     pub first_marker: Option<bool>,
     pub syncs: Vec<[u8; 20]>,
+    /// `FLUSH`es, by their `RTP-Info`.
+    pub flushes: Vec<String>,
+    /// Packets with the RTP marker (the first of a stream, the first after a `FLUSH`), by sequence number.
+    pub marked: Vec<u16>,
     pub timing_answered: u32,
+    /// Each clock exchange: when the request went and the answer came (our clock), and the sender's NTP times in it
+    /// (received, sent).
+    pub clock: Vec<(Instant, Instant, u64, u64)>,
     pub resent: Vec<u16>,
     pub volumes: Vec<String>,
     pub event_answered: bool,
@@ -358,6 +365,11 @@ impl Conn {
                     .push(String::from_utf8_lossy(&m.body).trim().to_string());
                 ok(Vec::new())
             }
+            ("FLUSH", _) => {
+                let info = m.header("RTP-Info").unwrap_or("").to_string();
+                self.log.lock().unwrap().flushes.push(info);
+                ok(Vec::new())
+            }
             ("POST", "/feedback") | ("TEARDOWN", _) => ok(Vec::new()),
             ("POST", "/auth-setup") => ok(vec![0; 32]),
             _ => (404, Vec::new(), Vec::new(), None),
@@ -461,25 +473,69 @@ impl Conn {
         let to = SocketAddr::new(peer.ip(), their_timing);
         tokio::spawn(async move {
             // Ask the sender's clock a few times, as a device does to follow it.
-            for i in 0..3u16 {
+            for i in 0..10u16 {
                 let mut req = [0u8; 32];
                 req[0] = 0x80;
                 req[1] = 0xd2;
                 req[2..4].copy_from_slice(&(i + 7).to_be_bytes());
                 req[24..32].copy_from_slice(&[i as u8; 8]);
+                let sent = Instant::now();
                 let _ = timing.send_to(&req, to).await;
                 let mut buf = [0u8; 64];
                 if let Ok(Ok((n, _))) =
                     tokio::time::timeout(Duration::from_secs(2), timing.recv_from(&mut buf)).await
                 {
+                    let back = Instant::now();
                     if n == 32 && buf[1] == 0xd3 && buf[8..16] == [i as u8; 8] {
-                        log.lock().unwrap().timing_answered += 1;
+                        let mut l = log.lock().unwrap();
+                        l.timing_answered += 1;
+                        let at = |o: usize| u64::from_be_bytes(buf[o..o + 8].try_into().unwrap());
+                        l.clock.push((sent, back, at(16), at(24)));
                     }
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         });
         ports
+    }
+}
+
+impl Log {
+    /// The moment of the sender's NTP time `ntp` on our clock, from the clock exchange with the shortest round trip
+    /// (its middle is when the sender read its clock): what a device does to follow the sender.
+    pub fn instant_of(&self, ntp: u64) -> Instant {
+        let (sent, back, t2, t3) = *self
+            .clock
+            .iter()
+            .min_by_key(|(s, b, ..)| b.duration_since(*s))
+            .expect("no clock exchange");
+        let mid = sent + back.duration_since(sent) / 2;
+        let their_mid = (t2 as i128 + t3 as i128) / 2;
+        let secs = (ntp as i128 - their_mid) as f64 / (1u64 << 32) as f64;
+        if secs >= 0.0 {
+            mid + Duration::from_secs_f64(secs)
+        } else {
+            mid - Duration::from_secs_f64(-secs)
+        }
+    }
+
+    /// The PCM of the packets opened, in order from the first (the one with no packet before it: the sequence
+    /// numbers start anywhere and may wrap), and the RTP time of the first.
+    pub fn pcm(&self) -> (u32, Vec<u8>) {
+        let Some((&first, (rtp, _))) = self
+            .audio
+            .iter()
+            .find(|(s, _)| !self.audio.contains_key(&s.wrapping_sub(1)))
+        else {
+            return (0, Vec::new());
+        };
+        let mut out = Vec::new();
+        let mut seq = first;
+        while let Some((_, p)) = self.audio.get(&seq) {
+            out.extend_from_slice(p);
+            seq = seq.wrapping_add(1);
+        }
+        (*rtp, out)
     }
 }
 
@@ -493,6 +549,9 @@ fn take_audio(log: &Mutex<Log>, p: &[u8], key: Option<&[u8; 32]>) {
     let mut l = log.lock().unwrap();
     if l.first_marker.is_none() {
         l.first_marker = Some(p[1] == 0xe0);
+    }
+    if p[1] == 0xe0 {
+        l.marked.push(seq);
     }
     match pcm {
         Ok(pcm) => {
