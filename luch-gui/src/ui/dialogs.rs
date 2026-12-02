@@ -88,7 +88,7 @@ impl Draw<'_> {
             let Some(pairing) = d.model.pairing.clone() else {
                 return;
             };
-            let name = d.name_of(&pairing.then.id);
+            let name = d.name_of(pairing.then.receiver());
             let name = [("name", name.as_str())];
             let title = ui
                 .label(

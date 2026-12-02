@@ -12,7 +12,7 @@ use crate::{
     receivers::Receiver,
     update::Update,
 };
-pub use pairing::Pairing;
+pub use pairing::{After, Pairing};
 pub use show::Show;
 
 #[derive(Default)]

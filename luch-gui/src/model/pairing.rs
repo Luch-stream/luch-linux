@@ -7,6 +7,21 @@ use crate::{
     pairing::{refusal, Step},
 };
 
+/// What the person asked for before the receiver asked to be paired.
+#[derive(Clone, Debug, PartialEq)]
+pub enum After {
+    Mirror(Request),
+}
+
+impl After {
+    /// The receiver's row it was asked for.
+    pub fn receiver(&self) -> &str {
+        match self {
+            After::Mirror(request) => &request.id,
+        }
+    }
+}
+
 /// A pairing the window asks the person about.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Pairing {
@@ -19,8 +34,8 @@ pub struct Pairing {
     pub checking: bool,
     /// The pairing is over without success (`error` says why): only trying again makes a new code.
     pub failed: bool,
-    /// The show that waits for it.
-    pub then: Request,
+    /// What waits for it.
+    pub then: After,
 }
 
 impl Model {
@@ -29,11 +44,16 @@ impl Model {
         if !matches!(self.shows.get(show), Some(Show::Starting { .. })) {
             return false;
         }
-        let (Some((id, step)), Some(then)) = (refusal(why), self.requests.get(show).cloned())
+        let (Some((id, step)), Some(request)) = (refusal(why), self.requests.get(show).cloned())
         else {
             return false;
         };
         self.shows.remove(show);
+        self.ask_pairing(id, step, After::Mirror(request));
+        true
+    }
+
+    pub(super) fn ask_pairing(&mut self, id: String, step: Step, then: After) {
         self.pairing = Some(Pairing {
             id,
             step,
@@ -42,7 +62,6 @@ impl Model {
             failed: false,
             then,
         });
-        true
     }
 
     /// The person typed the code.
@@ -127,7 +146,9 @@ impl Model {
 
     fn paired_now(&mut self) -> Vec<Command> {
         match self.pairing.take() {
-            Some(pairing) => self.start(pairing.then),
+            Some(pairing) => match pairing.then {
+                After::Mirror(request) => self.start(request),
+            },
             None => Vec::new(),
         }
     }
