@@ -427,13 +427,15 @@ enum { SCALE_FIT, SCALE_FILL, SCALE_STRETCH };
 int luch_kms_main(int argc, char **argv) {
     const char *card_path = getenv("LUCH_KMS_CARD");
     const char *render_env = getenv("LUCH_KMS_RENDER");
-    int W = 1920, H = 1080, FPS = 60, KBPS = 20000, bench = 0;
-    const char *codec_name = "h264_vaapi";
+    int W = 1920, H = 1080, FPS = 60, KBPS = 20000, bench = 0, keepalive_ms = 0;
+    const char *codec_name = "h264_vaapi", *profile = NULL;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--bench")) bench = 1;
         else if (!strcmp(argv[i], "--size") && i + 1 < argc) sscanf(argv[++i], "%dx%d", &W, &H);
         else if (!strcmp(argv[i], "--kbps") && i + 1 < argc) KBPS = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--fps") && i + 1 < argc) FPS = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--keepalive-ms") && i + 1 < argc) keepalive_ms = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--profile") && i + 1 < argc) profile = argv[++i];
         else if (!strcmp(argv[i], "--codec") && i + 1 < argc) {
             i++;
             codec_name = !strcmp(argv[i], "hevc") ? "hevc_vaapi" : !strcmp(argv[i], "av1") ? "av1_vaapi" : "h264_vaapi";
@@ -533,6 +535,7 @@ int luch_kms_main(int argc, char **argv) {
     AVDictionary *o = NULL;
     av_dict_set(&o, "async_depth", "1", 0); av_dict_set(&o, "rc_mode", "VBR", 0);
     av_dict_set(&o, "idr_interval", "2147483647", 0); av_dict_set(&o, "sei", "0", 0);
+    if (profile) av_dict_set(&o, "profile", profile, 0); // the profile a Miracast sink was promised
     ck(avcodec_open2(c, codec, &o), codec_name);
     av_dict_free(&o);
     fprintf(stderr, "luch-kms: plane %u -> %dx%d %s %d kbps, scale %s, turned %d deg (EGL convert, VA encode)\n", plane, W, H,
@@ -544,7 +547,8 @@ int luch_kms_main(int argc, char **argv) {
     int force_idr = 0, frames = 0;
     double s_grab = 0, s_conv = 0, s_enc = 0;
     int64_t last_out = 0, stat_t = mono_us();
-    const int64_t keepalive_us = 2000000 / FPS; // resend at fps/2 while the screen is static
+    // The last frame again while the screen is still: at fps/2, or as asked (a Miracast sink wants every frame).
+    const int64_t keepalive_us = keepalive_ms > 0 ? keepalive_ms * 1000LL : 2000000 / FPS;
 
     for (;;) {
         // Control: 'k' = IDR, EOF = quit. The 1 ms poll is also the flip-detection tick.
