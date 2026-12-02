@@ -97,6 +97,8 @@ struct State {
     playing: HashMap<String, Value>, // id -> last media_state of what it plays for us (PROTOCOL.md 4b)
     volumes: HashMap<String, Value>, // id -> the receiver's last {"level","muted"} (PROTOCOL.md 4e)
     docs: HashMap<String, (u64, u64)>, // id -> (page, pages) of the document it shows for us (4g)
+    /// Receivers holding a photo or a document of ours: they send no `media_state` for those.
+    stills: std::collections::HashSet<String>,
     /// Receivers we stopped: a report still on its way is no longer news, until the next media_ready.
     stopped: std::collections::HashSet<String>,
     /// Receivers asking for pairing: where the code typed here goes, and the state for Pairing (JSON).
@@ -735,6 +737,7 @@ impl Luch {
                     m.who.name
                 )));
             }
+            s.stills.remove(&id);
             s.mirrors.insert(id.clone(), ctl.clone());
             let (tx, rx) = tokio::sync::oneshot::channel();
             let _ = ctl.try_send(mirror::Ctl::Join(m, tx));
@@ -1369,11 +1372,14 @@ impl Luch {
         }
         self.send_to(&id, json!({"t": "stop"})).await?;
         // The receiver does not answer a sender's stop: the end is told here.
-        let was = {
+        let (was, was_still) = {
             let mut s = self.st.lock().await;
             s.stopped.insert(id.clone());
-            s.playing.remove(&id).is_some()
+            (s.playing.remove(&id).is_some(), s.stills.remove(&id))
         };
+        if was_still {
+            changed(conn).await;
+        }
         if was {
             media_changed(
                 conn,
@@ -2606,10 +2612,18 @@ async fn run_channel(
                         let _ = events.send(v);
                     }
                     "media_ready" => {
-                        st.lock().await.stopped.remove(&id);
+                        {
+                            let mut s = st.lock().await;
+                            s.stopped.remove(&id);
+                            s.stills.remove(&id); // the media takes its place
+                        }
                         let _ = events.send(v);
                     }
                     "doc_ready" | "doc_page" => {
+                        if v["t"] == "doc_ready" {
+                            st.lock().await.stills.insert(id.clone());
+                            changed(&conn).await;
+                        }
                         {
                             let mut s = st.lock().await;
                             let d = s.docs.entry(id.clone()).or_insert((0, 0));
@@ -2622,13 +2636,24 @@ async fn run_channel(
                         }
                         let _ = events.send(v);
                     }
-                    "ready" | "keyframe" | "stats" | "photo_ready" | "sleeping" | "app_opened" | "blank"
+                    "ready" | "keyframe" | "stats" | "sleeping" | "app_opened" | "blank"
                     | "input_request" | "logs" | "display" => {
+                        let _ = events.send(v);
+                    }
+                    "photo_ready" => {
+                        st.lock().await.stills.insert(id.clone());
+                        changed(&conn).await;
                         let _ = events.send(v);
                     }
                     "stop" => {
                         // What it played for us is over: its files are no longer served.
-                        let was_playing = st.lock().await.playing.remove(&id).is_some();
+                        let (was_playing, was_still) = {
+                            let mut s = st.lock().await;
+                            (s.playing.remove(&id).is_some(), s.stills.remove(&id))
+                        };
+                        if was_still {
+                            changed(&conn).await;
+                        }
                         if was_playing {
                             media_changed(&conn, &id, &json!({"t": "media_state", "state": "stopped",
                                                                "reason": v["reason"]})).await;
@@ -2693,6 +2718,7 @@ async fn run_channel(
         let mut s = st.lock().await;
         s.conns.remove(&id);
         s.playing.remove(&id);
+        s.stills.remove(&id);
         s.secure.remove(&id);
     }
     changed(&conn).await;
@@ -2986,6 +3012,7 @@ async fn start_mirror(
         let mut s = st.lock().await;
         // Every member of a group is busy with it, with the group's numbers: StopMirror on any of them ends the group.
         for m in member_ids.iter().map(String::as_str).chain([id]) {
+            s.stills.remove(m); // the picture takes its place
             s.mirrors.insert(m.to_string(), stop_tx.clone());
             s.stats.insert(m.to_string(), stats.clone());
             s.sources.insert(m.to_string(), source_name.to_string());
