@@ -364,7 +364,7 @@ static uint32_t find_cursor(int fd, uint32_t crtc, PlaneProps *pp) {
 }
 
 /// A plane that may show part of the screen, with the ids of the properties read for every frame.
-typedef struct { uint32_t id, fb, crtc, x, y, w, h, sx, sy, sw, sh; uint64_t z; } Plane;
+typedef struct { uint32_t id, fb, crtc, x, y, w, h, sx, sy, sw, sh, zpos; uint64_t z; } Plane; // z: zpos if it has none
 /// What a plane shows now: its buffer, its rectangle on the screen in pixels and the part of the buffer in 16.16 fixed.
 typedef struct { uint32_t fb; int plane; int64_t x, y, w, h; uint64_t sx, sy, sw, sh; } Layer; // plane: index in the list
 
@@ -382,14 +382,13 @@ static int screen_planes(int fd, uint32_t crtc, Plane *out, int *rotated) {
         uint64_t type = p ? prop_by_name(fd, p->plane_id, "type", NULL) : DRM_PLANE_TYPE_CURSOR;
         if (p && (p->possible_crtcs & (1u << idx)) && type != DRM_PLANE_TYPE_CURSOR) {
             Plane q = {.id = p->plane_id};
-            uint32_t zpos = 0;
             prop_by_name(fd, q.id, "FB_ID", &q.fb); prop_by_name(fd, q.id, "CRTC_ID", &q.crtc);
             prop_by_name(fd, q.id, "CRTC_X", &q.x); prop_by_name(fd, q.id, "CRTC_Y", &q.y);
             prop_by_name(fd, q.id, "CRTC_W", &q.w); prop_by_name(fd, q.id, "CRTC_H", &q.h);
             prop_by_name(fd, q.id, "SRC_X", &q.sx); prop_by_name(fd, q.id, "SRC_Y", &q.sy);
             prop_by_name(fd, q.id, "SRC_W", &q.sw); prop_by_name(fd, q.id, "SRC_H", &q.sh);
-            q.z = prop_by_name(fd, q.id, "zpos", &zpos);
-            if (!zpos) q.z = type == DRM_PLANE_TYPE_PRIMARY ? 0 : 1;
+            q.z = prop_by_name(fd, q.id, "zpos", &q.zpos);
+            if (!q.zpos) q.z = type == DRM_PLANE_TYPE_PRIMARY ? 0 : 1;
             // bit 0 of "rotation" is rotate-0.
             if (p->crtc_id == crtc && (prop_by_name(fd, q.id, "rotation", NULL) & ~1ull)) *rotated = 1;
             int at = n++;
@@ -413,18 +412,22 @@ static void plane_buffers(int fd, uint32_t crtc, const Plane *planes, int n, uin
 
 /// Where the planes showing a buffer put it, bottom first; at most MAX_LAYERS.
 static int read_layers(int fd, uint32_t crtc, const Plane *planes, int n, const uint32_t *fbs, Layer *out) {
+    Layer all[MAX_PLANES];
+    uint64_t z[MAX_PLANES]; uint32_t ids[MAX_PLANES];
     int count = 0;
-    for (int i = 0; i < n && count < MAX_LAYERS; i++) {
+    for (int i = 0; i < n; i++) {
         const Plane *q = &planes[i];
         if (!fbs[i]) continue;
         drmModeObjectProperties *pr = drmModeObjectGetProperties(fd, q->id, DRM_MODE_OBJECT_PLANE);
         Layer l; memset(&l, 0, sizeof l);
         l.plane = i;
         uint32_t on = 0;
+        uint64_t lz = q->z;
         for (uint32_t j = 0; pr && j < pr->count_props; j++) {
             uint32_t id = pr->props[j]; uint64_t v = pr->prop_values[j];
             if (id == q->fb) l.fb = (uint32_t)v;
             else if (id == q->crtc) on = (uint32_t)v;
+            else if (id == q->zpos) lz = v;
             else if (id == q->x) l.x = (int64_t)v; // CRTC_X/Y are signed
             else if (id == q->y) l.y = (int64_t)v;
             else if (id == q->w) l.w = (int64_t)v;
@@ -435,8 +438,16 @@ static int read_layers(int fd, uint32_t crtc, const Plane *planes, int n, const 
             else if (id == q->sh) l.sh = v;
         }
         drmModeFreeObjectProperties(pr);
-        if (l.fb && on == crtc && l.w > 0 && l.h > 0) out[count++] = l;
+        if (!l.fb || on != crtc || l.w <= 0 || l.h <= 0) continue;
+        // Bottom first; equal zpos by plane id, as the kernel orders them.
+        int at = count++;
+        while (at > 0 && (z[at - 1] > lz || (z[at - 1] == lz && ids[at - 1] > q->id))) {
+            all[at] = all[at - 1]; z[at] = z[at - 1]; ids[at] = ids[at - 1]; at--;
+        }
+        all[at] = l; z[at] = lz; ids[at] = q->id;
     }
+    if (count > MAX_LAYERS) count = MAX_LAYERS;
+    memcpy(out, all, count * sizeof *out);
     return count;
 }
 
