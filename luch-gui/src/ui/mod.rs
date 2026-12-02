@@ -5,6 +5,7 @@ mod details;
 mod dialogs;
 mod empty;
 mod header;
+mod settings;
 pub mod widgets;
 
 use std::collections::BTreeSet;
@@ -21,6 +22,8 @@ use crate::{
 /// What only the window knows.
 #[derive(Default)]
 pub struct View {
+    /// The settings page is open.
+    pub settings: bool,
     /// The receivers whose cards are open.
     pub open: BTreeSet<String>,
     /// The digits typed into the pairing dialog.
@@ -82,6 +85,13 @@ pub fn draw(
 impl Draw<'_> {
     fn page(&mut self, ui: &mut Ui) {
         self.error(ui);
+        if self.view.settings {
+            // Without luchd there is nothing to set.
+            if self.model.service == Some(true) {
+                return self.settings(ui);
+            }
+            self.view.settings = false;
+        }
         if self.nothing_to_list(ui) {
             return;
         }

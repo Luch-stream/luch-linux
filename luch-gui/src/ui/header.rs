@@ -1,14 +1,28 @@
 //! The icon, the name and what is going on.
 
-use eframe::egui::{self, vec2, RichText, TextureHandle, Ui};
+use eframe::egui::{self, vec2, Align, Layout, RichText, TextureHandle, Ui};
 
-use super::Draw;
-use crate::{model::Show, theme::bold};
+use super::{widgets, Draw};
+use crate::{
+    model::Show,
+    theme::{bold, icon},
+};
 
 impl Draw<'_> {
     pub(super) fn header(&mut self, ui: &mut Ui, logo: Option<&TextureHandle>) {
         ui.horizontal(|ui| {
             ui.set_height(40.0);
+            if self.view.settings {
+                if widgets::icon_button(ui, icon::BACK, &self.texts.t("back")).clicked() {
+                    self.view.settings = false;
+                }
+                ui.label(
+                    RichText::new(self.texts.t("settings"))
+                        .family(bold())
+                        .size(18.0),
+                );
+                return;
+            }
             if let Some(logo) = logo {
                 ui.add(egui::Image::new((logo.id(), vec2(36.0, 36.0))));
             }
@@ -19,6 +33,13 @@ impl Draw<'_> {
                 let line = RichText::new(self.status()).small().color(self.p.muted);
                 ui.add(egui::Label::new(line).truncate());
             });
+            if self.model.service == Some(true) {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if widgets::icon_button(ui, icon::GEAR, &self.texts.t("settings")).clicked() {
+                        self.view.settings = true;
+                    }
+                });
+            }
         });
     }
 

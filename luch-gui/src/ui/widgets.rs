@@ -2,7 +2,7 @@
 
 use eframe::egui::{
     self, vec2, Align, Button, Color32, CornerRadius, Frame, Layout, Margin, Response, RichText,
-    Role, Stroke, Ui, WidgetInfo,
+    Role, Sense, Stroke, StrokeKind, Ui, WidgetInfo,
 };
 
 use crate::theme::{bold, Palette};
@@ -133,4 +133,37 @@ pub fn combo(
         });
     });
     *chosen != before
+}
+
+/// A named setting with a line about it and a switch on the right.
+pub fn switch(ui: &mut Ui, p: &Palette, title: &str, hint: &str, on: &mut bool) {
+    ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
+        let (rect, r) = ui.allocate_exact_size(vec2(40.0, 22.0), Sense::click());
+        if r.clicked() {
+            *on = !*on;
+        }
+        let state = *on;
+        r.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, state, title));
+        let t = ui.ctx().animate_bool(r.id, state);
+        let back = if state { p.accent } else { p.control_hover };
+        ui.painter().rect_filled(rect, CornerRadius::same(11), back);
+        if r.has_focus() {
+            ui.painter().rect_stroke(
+                rect.expand(2.0),
+                CornerRadius::same(13),
+                Stroke::new(2.0, p.accent_text),
+                StrokeKind::Outside,
+            );
+        }
+        let x = egui::lerp((rect.left() + 11.0)..=(rect.right() - 11.0), t);
+        let knob = if state { p.on_accent } else { p.muted };
+        ui.painter()
+            .circle_filled(egui::pos2(x, rect.center().y), 8.0, knob);
+        ui.add_space(12.0);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.label(title);
+            ui.label(RichText::new(hint).small().color(p.muted));
+        });
+    });
 }
