@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use eframe::egui::{
-    self, vec2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Stroke,
-    TextStyle, Theme,
+    self, epaint::text::FontTweak, vec2, Color32, CornerRadius, FontData, FontDefinitions,
+    FontFamily, FontId, Stroke, TextStyle, Theme,
 };
 
 /// Code points of the Phosphor font (assets/Phosphor.ttf, MIT: assets/LICENSE-phosphor).
@@ -155,6 +155,15 @@ fn style(theme: Theme) -> egui::Style {
     s
 }
 
+/// A font read for the text. Letters go on whole pixels: placed between them, as egui does on its own, their stems
+/// spread over two and the text looks soft on a screen at 100%.
+fn text_font(bytes: Vec<u8>) -> Arc<FontData> {
+    Arc::new(FontData::from_owned(bytes).tweak(FontTweak {
+        subpixel_binning: Some(false),
+        ..FontTweak::default()
+    }))
+}
+
 /// The file of the system's sans font, as fontconfig picks it; without fontconfig egui's built-in one stays.
 fn system_font(pattern: &str) -> Option<Vec<u8>> {
     let out = std::process::Command::new("fc-match")
@@ -178,14 +187,12 @@ fn fonts() -> FontDefinitions {
     let mut strong = regular.clone();
     // `lang=uk` asks for Cyrillic with all of Ukrainian's letters.
     if let Some(bytes) = system_font("sans-serif:lang=uk") {
-        f.font_data
-            .insert("ui".into(), Arc::new(FontData::from_owned(bytes)));
+        f.font_data.insert("ui".into(), text_font(bytes));
         regular.insert(0, "ui".into());
         strong.insert(0, "ui".into());
     }
     if let Some(bytes) = system_font("sans-serif:semibold:lang=uk") {
-        f.font_data
-            .insert("ui-bold".into(), Arc::new(FontData::from_owned(bytes)));
+        f.font_data.insert("ui-bold".into(), text_font(bytes));
         strong.insert(0, "ui-bold".into());
     }
     f.families.insert(FontFamily::Proportional, regular);
