@@ -1,17 +1,24 @@
 //! Talks to luchd on its own thread: takes commands, reports events, so the window never waits for D-Bus.
 
-use std::sync::{mpsc::Sender, Arc};
+use std::{
+    sync::{mpsc::Sender, Arc},
+    time::Duration,
+};
 
 use futures_util::{Stream, StreamExt};
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::{sync::mpsc::UnboundedReceiver, task::JoinHandle};
 
 use crate::{
     bus::LuchProxy,
     messages::{Command, Event, SenderSettings},
     pairing::Step,
     receivers::Receiver,
+    stats::Stats,
     update::Update,
 };
+
+/// How often a starting or running show is read, as `luchctl mirror` does.
+const POLL: Duration = Duration::from_millis(250);
 
 /// Where events go; `wake` asks the window to draw again.
 #[derive(Clone)]
@@ -51,16 +58,24 @@ pub async fn serve(
     let mut pairing = luchd.receive_pair_changed().await?;
     let mut update = luchd.receive_update_changed().await;
     let mut presence = std::pin::pin!(presence);
+    let mut watched = Vec::new();
+    let mut tick = tokio::time::interval(POLL);
+    let mut polling: Option<JoinHandle<()>> = None;
     loop {
         tokio::select! {
             command = commands.recv() => match command {
-                Some(command) => run(&luchd, command, &events),
+                Some(Command::Watch(ids)) => watched = ids,
+                Some(command) => {
+                    tokio::spawn(run(luchd.clone(), command, events.clone()));
+                }
                 None => return Ok(()),
             },
             Some(up) = presence.next() => {
                 events.send(Event::Service(up));
                 if up {
                     tokio::spawn(load(luchd.clone(), events.clone()));
+                } else {
+                    watched.clear();
                 }
             }
             Some(_) = changed.next() => {
@@ -74,6 +89,13 @@ pub async fn serve(
             Some(signal) = pairing.next() => {
                 if let Ok(a) = signal.args() {
                     events.send(Event::PairingChanged(a.id().to_string(), Step::parse(a.state())));
+                }
+            }
+            _ = tick.tick(), if !watched.is_empty() => {
+                // One round at a time: a slow luchd must not pile them up. Checked here and not in the branch's
+                // condition, which is only looked at again when another branch fires.
+                if polling.as_ref().is_none_or(JoinHandle::is_finished) {
+                    polling = Some(tokio::spawn(poll(luchd.clone(), watched.clone(), events.clone())));
                 }
             }
             Some(change) = update.next() => {
@@ -124,5 +146,38 @@ async fn sender(luchd: &LuchProxy<'static>, events: &Events) {
     }
 }
 
-/// Each command runs on its own: `Mirror` can take long, and Stop must not wait for it.
-fn run(_luchd: &LuchProxy<'static>, _command: Command, _events: &Events) {}
+async fn poll(luchd: LuchProxy<'static>, watched: Vec<String>, events: Events) {
+    for id in watched {
+        if let Ok(json) = luchd.stats(&id).await {
+            events.send(Event::Stats(id, Stats::parse(&json)));
+        }
+    }
+    // The signals say when the list changes; reading it here too is what `luchctl` does. A luchd that just went
+    // away is `presence`'s news, not an error.
+    if let Ok(rows) = luchd.receivers().await {
+        events.send(Event::Receivers(
+            rows.into_iter().map(Receiver::from).collect(),
+        ));
+    }
+}
+
+/// Each command runs on its own task: `Mirror` can take long, and Stop must not wait for it.
+async fn run(luchd: LuchProxy<'static>, command: Command, events: Events) {
+    match command {
+        Command::Mirror(request) => {
+            let (id, source) = (request.id.as_str(), request.source.as_str());
+            let answer = match request.size {
+                Some((width, height)) => luchd.mirror_sized(id, source, width, height).await,
+                None => luchd.mirror(id, source).await,
+            };
+            events.send(Event::Mirrored(id.into(), answer.map_err(words)));
+        }
+        Command::Stop(id) => {
+            if let Err(e) = luchd.stop_mirror(&id).await {
+                events.send(Event::Error(words(e)));
+            }
+            list(luchd, events).await;
+        }
+        _ => {}
+    }
+}

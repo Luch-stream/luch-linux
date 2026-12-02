@@ -19,7 +19,9 @@ const PATH: &str = "/dev/luch/Luch1";
 /// What the fake has been asked and what it answers, shared with the test.
 #[derive(Default)]
 struct State {
+    calls: Vec<String>,
     mirroring: bool,
+    stats: String,
 }
 
 type Shared = Arc<Mutex<State>>;
@@ -29,6 +31,28 @@ struct FakeLuchd(Shared);
 #[zbus::interface(name = "dev.luch.Luch1")]
 impl FakeLuchd {
     fn refresh(&self) {}
+
+    fn mirror(&self, id: &str, source: &str) {
+        let mut state = self.0.lock().unwrap();
+        state.calls.push(format!("Mirror {id} {source}"));
+        state.mirroring = true;
+    }
+
+    fn mirror_sized(&self, id: &str, source: &str, width: u32, height: u32) {
+        self.mirror(id, source);
+        let mut state = self.0.lock().unwrap();
+        state.calls.push(format!("sized {width}x{height}"));
+    }
+
+    fn stop_mirror(&self, id: &str) {
+        let mut state = self.0.lock().unwrap();
+        state.calls.push(format!("StopMirror {id}"));
+        state.mirroring = false;
+    }
+
+    fn stats(&self, _id: &str) -> String {
+        self.0.lock().unwrap().stats.clone()
+    }
 
     fn sources(&self) -> Vec<String> {
         vec!["fast".into(), "monitor".into()]
@@ -136,6 +160,8 @@ impl Rig {
                 self.send(commands);
             }
             self.model.tick(Instant::now());
+            let watch = self.model.watch_changed();
+            self.send(watch.into_iter().collect());
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
@@ -182,4 +208,34 @@ async fn follows_the_signals() {
         m.show("tv") == Some(&Show::Failed("receiver went away".into()))
     })
     .await;
+}
+
+#[tokio::test]
+async fn shows_until_stopped() {
+    let mut rig = Rig::new().await;
+    rig.until("the list", |m, _| m.receivers.len() == 1).await;
+
+    rig.model.set_size("tv", Some((1280, 720)));
+    let request = rig.model.request("tv", "fast");
+    let commands = rig.model.start(request);
+    rig.send(commands);
+    rig.until("waiting for the first picture", |m, fake| {
+        fake.lock().unwrap().mirroring
+            && matches!(m.show("tv"), Some(Show::Starting { since: Some(_) }))
+    })
+    .await;
+    rig.fake.lock().unwrap().stats = r#"{"sender":{"fps":60}}"#.into();
+    rig.until(
+        "the picture, read by polling",
+        |m, _| matches!(m.show("tv"), Some(Show::Showing(s)) if s.fps == 60),
+    )
+    .await;
+
+    let commands = rig.model.stop("tv");
+    rig.send(commands);
+    rig.until("the end", |m, _| m.show("tv").is_none()).await;
+    assert_eq!(
+        rig.fake.lock().unwrap().calls,
+        ["Mirror tv fast", "sized 1280x720", "StopMirror tv"]
+    );
 }

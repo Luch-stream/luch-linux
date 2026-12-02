@@ -90,6 +90,15 @@ impl Model {
         ids
     }
 
+    /// A new `Watch` for the worker, when what is worth watching has changed.
+    pub fn watch_changed(&mut self) -> Option<Command> {
+        let watched = self.watched();
+        (watched != self.watching).then(|| {
+            self.watching.clone_from(&watched);
+            Command::Watch(watched)
+        })
+    }
+
     /// luchd's list is the truth about what is being shown, whoever started it.
     pub(super) fn listed(&mut self, receivers: Vec<Receiver>, now: Instant) {
         for r in &receivers {
@@ -296,6 +305,18 @@ mod tests {
         assert_eq!(m.show("tv"), Some(&Show::Stopping));
         m.listed(tv(false), t);
         assert_eq!(m.show("tv"), None);
+    }
+
+    #[test]
+    fn the_worker_is_told_what_to_watch_once() {
+        let t = Instant::now();
+        let mut m = starting(t);
+        assert_eq!(m.watch_changed(), Some(Command::Watch(vec!["tv".into()])));
+        assert_eq!(m.watch_changed(), None);
+        m.listed(tv(true), t);
+        m.stop("tv");
+        m.listed(tv(false), t);
+        assert_eq!(m.watch_changed(), Some(Command::Watch(Vec::new())));
     }
 
     #[test]

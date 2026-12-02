@@ -32,6 +32,8 @@ pub struct Model {
     /// The code luchd waits for, if any.
     pub pairing: Option<Pairing>,
     shows: HashMap<String, Show>,
+    /// What the worker was last told to watch.
+    watching: Vec<String>,
     /// The last show asked for on each receiver, to try it again.
     requests: HashMap<String, Request>,
 }
