@@ -3,13 +3,16 @@
 //! (SSDP, mDNS `_googlecast._tcp`), shown in the same list, one row per TV, and driven through the same D-Bus calls:
 //! `Cast`, `MediaCmd`, `MediaState`, `StopCast`, `SetVolume`. What they report is told as Luch's `media_state`.
 //!
-//! When one TV speaks several of these, the best is used (`Kind` is ordered by rank); a caller may name another
+//! Miracast sinks (MS-MICE, `_display._tcp`) are rows too, for mirroring only (wfd/).
+//!
+//! When one TV speaks several of these, the best for what is asked is used (`RANKING`); a caller may name another
 //! with the `transport` option.
 
 pub mod castv2;
 pub mod dlna;
 pub mod mdns;
 pub mod ssdp;
+pub mod wfd;
 mod xml;
 
 #[cfg(test)]
@@ -29,27 +32,41 @@ use std::{
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot, watch, Notify};
 
-/// How luchd talks to a TV, best first: Luch (its own receiver: mirroring, the lowest latency, everything), then
-/// Google Cast (state pushed to us, subtitles, speed, about 2 s to start), then DLNA (state polled once a second,
-/// subtitles only on some TVs, one speed).
+/// How luchd talks to a TV, in the order that names a row: Luch (its own receiver: mirroring, the lowest latency,
+/// everything), then Google Cast (state pushed to us, subtitles, speed, about 2 s to start), then DLNA (state polled
+/// once a second, subtitles only on some TVs, one speed), then Miracast (mirroring only: a TV that also plays files
+/// keeps its row's name, and `Devices` says which way its mirroring takes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Kind {
     Luch,
     Cast,
     Dlna,
+    Miracast,
 }
+
+/// The ways to use for each thing asked, best first; the one place this order lives in code (docs/other-tvs.md, "The
+/// ranking luchd uses", says why). A way is only taken when its kind `can` it: Cast is where Cast Streaming will
+/// mirror, AirPlay will slot in after Miracast for mirroring and after Cast for media.
+pub const RANKING: &[(&str, &[Kind])] = &[
+    (
+        "mirror",
+        &[Kind::Luch, Kind::Cast, Kind::Miracast, Kind::Dlna],
+    ),
+    ("media", &[Kind::Luch, Kind::Cast, Kind::Dlna]),
+];
 
 impl Kind {
     pub fn as_str(self) -> &'static str {
         match self {
             Kind::Luch => "luch",
             Kind::Cast => "cast",
+            Kind::Miracast => "miracast",
             Kind::Dlna => "dlna",
         }
     }
 
     pub fn parse(s: &str) -> Option<Kind> {
-        [Kind::Luch, Kind::Cast, Kind::Dlna]
+        [Kind::Luch, Kind::Cast, Kind::Dlna, Kind::Miracast]
             .into_iter()
             .find(|k| k.as_str() == s)
     }
@@ -61,6 +78,7 @@ impl Kind {
                 "mirror", "media", "photo", "doc", "apps", "volume", "subs", "rate",
             ],
             Kind::Cast => &["media", "photo", "volume", "subs", "rate"],
+            Kind::Miracast => &["mirror"],
             Kind::Dlna => &["media", "photo", "volume", "subs"],
         }
     }
@@ -71,6 +89,8 @@ impl Kind {
         match self {
             Kind::Luch => 30,
             Kind::Cast => 150,
+            // A frame shows after about this long on a TV in its low latency mode (sway-miracast's camera tests).
+            Kind::Miracast => 100,
             Kind::Dlna => 600,
         }
     }
@@ -79,7 +99,7 @@ impl Kind {
 /// A TV found on the network that is not (only) a Luch receiver.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Device {
-    /// "dlna:<UDN>" or "cast:<id>": stable across restarts, never a Luch UUID.
+    /// "dlna:<UDN>", "cast:<id>" or "miracast:<container id>": stable across restarts, never a Luch UUID.
     pub id: String,
     pub kind: Kind,
     pub name: String,
@@ -98,6 +118,8 @@ pub enum Control {
         rendering: Option<(String, String)>,
     },
     Cast,
+    /// MS-MICE: told on TCP 7250 to connect to our RTSP port.
+    Mice,
 }
 
 // ---------- one list ----------
@@ -153,14 +175,31 @@ pub fn group(entries: impl IntoIterator<Item = Entry>) -> Vec<Group> {
     groups
 }
 
-/// The way to use for a row id: the best, or the one of kind `forced`. None when the id names no row, or the TV
-/// has no such way.
-pub fn pick<'a>(groups: &'a [Group], id: &str, forced: Option<Kind>) -> Option<&'a Entry> {
+/// The way to use for a row id: the best that does `need` ("media", "mirror"; `RANKING`), or the one of kind
+/// `forced`. None when the id names no row, or the TV has no such way.
+pub fn pick<'a>(
+    groups: &'a [Group],
+    id: &str,
+    forced: Option<Kind>,
+    need: &str,
+) -> Option<&'a Entry> {
     let g = groups.iter().find(|g| g.ways.iter().any(|w| w.id == id))?;
     match forced {
         Some(k) => g.ways.iter().find(|w| w.kind == k),
-        None => g.ways.first(),
+        None => best_for(g, need),
     }
+}
+
+/// The TV's best way that does `need`, by `RANKING`.
+pub fn best_for<'a>(g: &'a Group, need: &str) -> Option<&'a Entry> {
+    let order = RANKING
+        .iter()
+        .find(|(n, _)| *n == need)
+        .map_or(&[][..], |(_, o)| *o);
+    order
+        .iter()
+        .filter(|k| k.can().contains(&need))
+        .find_map(|k| g.ways.iter().find(|w| w.kind == *k))
 }
 
 /// A row of `Devices`: what a front-end needs to show the TV and offer what it can do.
@@ -173,6 +212,8 @@ pub fn describe(g: &Group) -> Value {
         "address": best.address,
         "kind": best.kind.as_str(),
         "can": best.kind.can(),
+        // The way mirroring takes here, when it is another than the row's own (a DLNA TV that is a Miracast sink too).
+        "mirror": best_for(g, "mirror").map(|w| w.kind.as_str()),
         "control_ms": best.kind.control_ms(),
         "transports": g.ways.iter().map(|w| json!({"kind": w.kind.as_str(), "id": w.id})).collect::<Vec<_>>(),
     })
@@ -419,6 +460,9 @@ pub async fn play(
     match &d.control {
         Control::Dlna { .. } => dlna::play(d, m, http).await,
         Control::Cast => castv2::play(d, m).await,
+        Control::Mice => {
+            Err("a Miracast sink shows only a mirrored screen: Mirror it instead".into())
+        }
     }
 }
 

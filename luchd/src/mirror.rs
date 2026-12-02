@@ -54,6 +54,45 @@ impl WebMedia {
     }
 }
 
+/// A stream that is not Luch's own, such as a Miracast sink's MPEG-TS (tv/wfd): it gets every frame straight from the
+/// encoder and the capture, on their threads, as a Luch receiver's sockets do.
+pub trait MediaSink: Send + Sync {
+    /// One encoded picture; `idr` when it is a keyframe with its parameter sets. `pts_us` is the capture time.
+    fn video(&self, data: &[u8], idr: bool, pts_us: u64);
+    /// A frame of sound in the session's format (PCM for a sink).
+    fn audio(&self, data: &[u8], pts_us: u64);
+}
+
+/// A sink's part of a session: where the frames go and how they must be made.
+#[derive(Clone)]
+pub struct Sink {
+    pub media: Arc<dyn MediaSink>,
+    /// The H.264 profile the sink was promised, by FFmpeg's name ("constrained_baseline", "high"); None for the
+    /// encoder's own.
+    pub profile: Option<&'static str>,
+}
+
+/// How a session's pictures are made: by both of its captures, the portal's encoder and luch-kms.
+#[derive(Clone, Copy)]
+struct Picture {
+    codec: &'static str,
+    size: Size,
+    /// The H.264 profile, by FFmpeg's name; None for the encoder's own.
+    profile: Option<&'static str>,
+    /// A frame every 1/FPS s even on a still screen (a sink), not every 2/FPS s.
+    steady: bool,
+}
+
+/// How often a picture goes out on a still screen (ms): at half the rate for a Luch receiver; at the full rate for a
+/// sink, which buffers a number of frames rather than a time, so fewer frames would mean more delay.
+fn keepalive_ms(steady: bool) -> u32 {
+    if steady {
+        1000 / FPS
+    } else {
+        2000 / FPS
+    }
+}
+
 /// Where and what to mirror.
 pub struct Target {
     pub name: String,
@@ -70,6 +109,8 @@ pub struct Target {
     pub niri_virtual: bool,
     pub mirror169: bool,
     pub ws: Option<WebMedia>,
+    /// A sink that takes the media itself (a Miracast sink): no Luch streams, no sockets of ours.
+    pub sink: Option<Sink>,
     /// The `audio` part of `start` (limits::start_audio), or None for the picture only.
     pub audio: Option<Value>,
     /// The format the session's sound is captured in (limits::agree): Opus, or raw PCM (limits::PCM).
@@ -1123,6 +1164,8 @@ enum Out {
     /// Whole frame per message (websocket framing is reliable and ordered); on a full queue the frame is dropped — the
     /// browser lags, the stream must not — and a picture's asks for an IDR (none for the sound's: it needs none).
     Ws(mpsc::Sender<Vec<u8>>, Option<Arc<IdrGate>>),
+    /// A sink that muxes the frames itself.
+    Sink(Arc<dyn MediaSink>),
 }
 
 /// Shards per burst before a short pause, so a big IDR doesn't overflow the Wi-Fi queue.
@@ -1178,7 +1221,7 @@ impl Tx {
     fn dests(&self) -> Vec<Arc<Dest>> {
         match &self.out {
             Out::Udp(d) => d.read().unwrap().clone(),
-            Out::Ws(..) => Vec::new(),
+            Out::Ws(..) | Out::Sink(_) => Vec::new(),
         }
     }
 
@@ -1310,6 +1353,10 @@ impl Tx {
                     }
                 }
             }
+            Out::Sink(sink) if self.kind == KIND_VIDEO => {
+                sink.video(data, flags & F_IDR != 0, pts_us)
+            }
+            Out::Sink(sink) => sink.audio(data, pts_us),
             Out::Ws(tx, idr) => {
                 let mut msg = Vec::with_capacity(HEADER + data.len());
                 msg.extend_from_slice(&header(
@@ -1768,8 +1815,9 @@ fn pipeline(
     group: bool,
     in_memory: bool,
     pcm: bool,
+    steady: bool,
 ) -> Result<gst::Pipeline, String> {
-    let keepalive = 2000 / FPS; // resend the last frame at fps/2 when the screen is static
+    let keepalive = keepalive_ms(steady); // the last frame again while the screen is still
 
     // Newer gst-plugins-bad dropped vapostproc's `scale-method`; only pass it where it exists.
     let has_scale = gst::ElementFactory::make("vapostproc")
@@ -1948,6 +1996,7 @@ fn play_capture<R>(
     virtual_source: bool,
     group: bool,
     pcm: bool,
+    steady: bool,
     prepare: impl Fn(&gst::Pipeline) -> R,
 ) -> Result<(gst::Pipeline, R), String> {
     let first = portal_in_memory();
@@ -1957,11 +2006,12 @@ fn play_capture<R>(
     };
     let mut last = String::new();
     for &in_memory in ways {
-        let tried = pipeline(portal, size, virtual_source, group, in_memory, pcm).and_then(|p| {
-            // Its sinks connected before it plays: nothing queues up ahead of the receivers.
-            let r = prepare(&p);
-            first_picture(&p, portal.is_some()).map(|_| (p, r))
-        });
+        let tried =
+            pipeline(portal, size, virtual_source, group, in_memory, pcm, steady).and_then(|p| {
+                // Its sinks connected before it plays: nothing queues up ahead of the receivers.
+                let r = prepare(&p);
+                first_picture(&p, portal.is_some()).map(|_| (p, r))
+            });
         match tried {
             Ok(p) => {
                 if in_memory && !first {
@@ -2108,10 +2158,10 @@ fn wire(
     video: Arc<Tx>,
     audio: Arc<Tx>,
     idr: Arc<IdrGate>,
-    size: Size,
-    codec: &'static str,
+    pic: Picture,
     pcm: bool,
 ) -> Arc<AtomicBool> {
+    let (size, codec) = (pic.size, pic.codec);
     let need_head = Arc::new(AtomicBool::new(true));
     let encoder: Arc<Mutex<Option<crate::enc::Encoder>>> = Arc::default();
     let warned = AtomicBool::new(false);
@@ -2162,6 +2212,7 @@ fn wire(
                             size.height,
                             FPS,
                             kbps_for(size.width, size.height),
+                            pic.profile,
                         ) {
                             Ok(e) => *enc = Some(e),
                             Err(e) => {
@@ -2389,21 +2440,27 @@ fn kms_codec(mime: &str) -> &'static str {
 fn spawn_kms(
     video: Arc<Tx>,
     need_head: Arc<AtomicBool>,
-    codec: &'static str,
-    size: Size,
+    pic: Picture,
     pipeline: gst::Pipeline,
     idr: Arc<IdrGate>,
     dead: mpsc::UnboundedSender<String>,
 ) -> Result<Grabber, String> {
     use std::io::{Read, Write};
     use std::process::{Command, Stdio};
+    let size = pic.size;
     let kbps = kbps_for(size.width, size.height);
-    let opts = format!(
+    let mut opts = format!(
         "--size {}x{} --fps {FPS} --kbps {kbps} --codec {}",
         size.width,
         size.height,
-        kms_codec(codec)
+        kms_codec(pic.codec)
     );
+    if let Some(p) = pic.profile {
+        opts += &format!(" --profile {p}");
+    }
+    if pic.steady {
+        opts += &format!(" --keepalive-ms {}", keepalive_ms(true));
+    }
     type Io = (GrabberKind, Box<dyn Read + Send>, Box<dyn Write + Send>);
     let (kind, out, to): Io =
         match kms_socket().and_then(|p| std::os::unix::net::UnixStream::connect(p).ok()) {
@@ -2864,8 +2921,9 @@ pub async fn run(
     // The picture keeps the shared screen's or window's shape: a 16:10 laptop screen goes as 1728x1080 into a 1920x1080
     // box, and the receiver puts the bars around it, instead of the screen being squeezed into 16:9. A virtual monitor
     // is made at the receiver's size already.
+    // A sink was promised its mode's size exactly: the capture fits the screen into it with bars instead.
     let size = match portal.0.as_ref().and_then(Capture::stream_size) {
-        Some(shared) if !virtual_source => fit_shape(size, shared),
+        Some(shared) if !virtual_source && t.sink.is_none() => fit_shape(size, shared),
         _ => size,
     };
     let _mode = if t.kms && t.mirror169 {
@@ -2927,6 +2985,11 @@ pub async fn run(
         (
             Arc::new(Tx::ws(KIND_VIDEO, ws.video, Some(idr.clone()))),
             Arc::new(Tx::ws(KIND_AUDIO, ws.audio, None)),
+        )
+    } else if let Some(sink) = &t.sink {
+        (
+            Arc::new(Tx::with(KIND_VIDEO, Out::Sink(sink.media.clone()))),
+            Arc::new(Tx::with(KIND_AUDIO, Out::Sink(sink.media.clone()))),
         )
     } else {
         let (vp, ap) = control::ready_ports(&ready).ok_or(format!("bad ready: {ready}"))?;
@@ -3085,23 +3148,29 @@ pub async fn run(
         })
         .or(nv.as_ref().map(|n| (None, n.node)));
     let grouped = group.is_some();
+    let pic = Picture {
+        codec,
+        size,
+        profile: t.sink.as_ref().and_then(|s| s.profile),
+        steady: t.sink.is_some(),
+    };
     let started = {
         let (video, audio, idr) = (video.clone(), audio.clone(), idr.clone());
         tokio::task::spawn_blocking(move || {
-            play_capture(source, size, virtual_source, grouped, pcm, |p| {
-                if std::env::var_os("LUCH_PROBE").is_some() {
-                    probe_stages(p);
-                }
-                wire(
-                    p,
-                    video.clone(),
-                    audio.clone(),
-                    idr.clone(),
-                    size,
-                    codec,
-                    pcm,
-                )
-            })
+            play_capture(
+                source,
+                size,
+                virtual_source,
+                grouped,
+                pcm,
+                pic.steady,
+                |p| {
+                    if std::env::var_os("LUCH_PROBE").is_some() {
+                        probe_stages(p);
+                    }
+                    wire(p, video.clone(), audio.clone(), idr.clone(), pic, pcm)
+                },
+            )
         })
         .await
         .map_err(|e| format!("pipeline: {e}"))
@@ -3130,8 +3199,7 @@ pub async fn run(
         Some(spawn_kms(
             video.clone(),
             need_head.clone(),
-            codec,
-            size,
+            pic,
             p.clone(),
             idr.clone(),
             kms_dead,
@@ -4283,8 +4351,12 @@ mod tests {
             video,
             audio,
             idr.clone(),
-            Size::default(),
-            luch_proto::session::AVC,
+            Picture {
+                codec: luch_proto::session::AVC,
+                size: Size::default(),
+                profile: None,
+                steady: false,
+            },
             false,
         );
         pipeline.set_state(gst::State::Playing).unwrap();

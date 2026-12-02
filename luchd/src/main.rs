@@ -648,6 +648,27 @@ impl Luch {
                 "bad size {width}x{height}"
             )));
         }
+        // A TV without Luch mirrors its own way (Miracast), when it has one.
+        let groups = self.groups().await;
+        if let Some(g) = groups.iter().find(|g| g.ways.iter().any(|w| w.id == id)) {
+            match tv::best_for(g, "mirror") {
+                Some(w) if w.kind == tv::Kind::Miracast => {
+                    let d = self
+                        .tvs
+                        .device(&w.id)
+                        .ok_or_else(|| fdo::Error::Failed("the TV went away".into()))?;
+                    let row = g.ways[0].id.clone();
+                    return start_miracast(&self.st, conn, &row, d, &source, &self.host).await;
+                }
+                None => {
+                    return Err(fdo::Error::NotSupported(format!(
+                        "{} cannot show this screen: it has neither Luch nor Miracast",
+                        g.ways[0].name
+                    )))
+                }
+                Some(_) => {}
+            }
+        }
         if !self.st.lock().await.conns.contains_key(&id) {
             self.connect(id.clone(), conn).await?;
         }
@@ -1222,7 +1243,7 @@ impl Luch {
             })?),
         };
         let groups = self.groups().await;
-        let way = tv::pick(&groups, &id, forced).cloned();
+        let way = tv::pick(&groups, &id, forced, "media").cloned();
         if forced.is_some() && way.is_none() {
             return Err(fdo::Error::InvalidArgs(format!(
                 "{id} cannot be reached that way: see Devices for its transports"
@@ -1748,7 +1769,7 @@ impl Luch {
         match d.kind {
             tv::Kind::Dlna => tv::dlna::prepare(srv, &m),
             tv::Kind::Cast => tv::castv2::prepare(srv, &mut m),
-            tv::Kind::Luch => {}
+            tv::Kind::Luch | tv::Kind::Miracast => {}
         }
         let (session, mut states) = tv::play(&d, m, &self.http)
             .await
@@ -3005,6 +3026,7 @@ async fn start_mirror(
         kms,
         codec,
         ws,
+        sink: None,
         size,
         niri_virtual,
         mirror169,
@@ -3124,6 +3146,144 @@ async fn start_mirror(
         if let Some(reason) = failure {
             for m in &members {
                 mirror_failed(&conn, m, &reason).await;
+            }
+        }
+    });
+    Ok(())
+}
+
+/// Mirrors to a Miracast sink (tv/wfd): the sink is invited and the stream agreed on before this returns (the TV may
+/// ask the person to allow it first), then the session runs as one to a Luch receiver does, its media muxed for the
+/// sink. `row` is the TV's row id: what StopMirror and Stats name it by.
+async fn start_miracast(
+    st: &Shared,
+    conn: &Connection,
+    row: &str,
+    d: tv::Device,
+    source: &str,
+    host: &str,
+) -> fdo::Result<()> {
+    let kms = source == "fast" || source == "fast169";
+    let kind = match source {
+        "" | "monitor" | "fast" | "fast169" => ashpd::desktop::screencast::SourceType::MONITOR,
+        "window" => ashpd::desktop::screencast::SourceType::WINDOW,
+        "virtual" => ashpd::desktop::screencast::SourceType::VIRTUAL,
+        s => {
+            return Err(fdo::Error::InvalidArgs(format!(
+                "a Miracast sink shows a screen or a window (fast|monitor|window|virtual), not {s}"
+            )))
+        }
+    };
+    if st.lock().await.mirrors.contains_key(row) {
+        return Err(fdo::Error::Failed(format!("already mirroring to {row}")));
+    }
+    if kms {
+        if let Some(why) = mirror::kms_permission_missing() {
+            return Err(fdo::Error::AccessDenied(why));
+        }
+    }
+    luch_proto::crash::private(&d.name);
+    let encoders = tokio::task::spawn_blocking(move || mirror::encoders(kms))
+        .await
+        .unwrap_or_default();
+    let codecs: Vec<tv::wfd::proto::Codec> = encoders
+        .iter()
+        .filter_map(|c| match *c {
+            p::session::AVC => Some(tv::wfd::proto::Codec::H264),
+            p::session::HEVC => Some(tv::wfd::proto::Codec::H265),
+            _ => None,
+        })
+        .collect();
+    if codecs.is_empty() {
+        return Err(fdo::Error::NotSupported(
+            "this computer's GPU encodes no H.264, which every Miracast sink needs".into(),
+        ));
+    }
+    // Full HD; 4K only with H.265, which only R2 sinks take.
+    let max = if codecs.contains(&tv::wfd::proto::Codec::H265) {
+        (3840, 2160)
+    } else {
+        (1920, 1080)
+    };
+    let ours = tv::wfd::proto::Ours {
+        codecs,
+        max,
+        fps: mirror::FPS,
+        baseline_only: false,
+    };
+    let reach = tv::wfd::mice::Mice::new(std::net::SocketAddr::new(d.address, d.port), host)
+        .map_err(|e| fdo::Error::Failed(format!("{}: {e}", d.name)))?;
+    let opened = tv::wfd::open(Box::new(reach), &ours, &d.name)
+        .await
+        .map_err(fdo::Error::Failed)?;
+    let mode = opened.neg.video.mode;
+    let audio = opened.neg.audio.then(|| {
+        json!({"codec": limits::PCM, "rate": 48000, "channels": 2, "frame_ms": mirror::AUDIO_FRAME_MS})
+    });
+    let address = match d.address {
+        std::net::IpAddr::V4(a) => a,
+        std::net::IpAddr::V6(_) => std::net::Ipv4Addr::UNSPECIFIED,
+    };
+    let (left_tx, _) = mpsc::unbounded_channel::<String>();
+    let target = mirror::Target {
+        name: d.name.clone(),
+        address,
+        ifname: String::new(),
+        source: kind,
+        size: display::Size {
+            width: mode.width,
+            height: mode.height,
+        },
+        kms,
+        codec: opened.codec(),
+        niri_virtual: source == "virtual" && mirror::niri_virtual_available(),
+        mirror169: source == "fast169",
+        ws: None,
+        sink: Some(opened.sink()),
+        audio,
+        sound: limits::PCM,
+        audio_only: false,
+        virtual_scale: 1.0,
+        input: None,
+        id: row.to_string(),
+        group: None,
+        left: left_tx,
+    };
+    // The session's control channel is the RTSP session: `start` is answered with `ready`, the sink's keyframe
+    // requests and its end come back as a receiver's would.
+    let (cmd_tx, cmd_rx) = mpsc::channel(16);
+    let (ev_tx, events_rx) = broadcast::channel(64);
+    tokio::spawn(tv::wfd::serve(opened, cmd_rx, ev_tx));
+    let (stop_tx, stop_rx) = mpsc::channel(4);
+    let stats = mirror::Stats::default();
+    {
+        let mut s = st.lock().await;
+        s.mirrors.insert(row.to_string(), stop_tx.clone());
+        s.stats.insert(row.to_string(), stats.clone());
+        s.sources.insert(row.to_string(), source.to_string());
+    }
+    changed(conn).await;
+    let (st, conn, row, name) = (st.clone(), conn.clone(), row.to_string(), d.name.clone());
+    tokio::spawn(async move {
+        let _quiet = quiet_session(&conn).await;
+        let res = mirror::run(target, cmd_tx, events_rx, stop_rx, stats.clone()).await;
+        {
+            let mut s = st.lock().await;
+            s.last_stats
+                .insert(row.clone(), stats.lock().unwrap().clone());
+            s.mirrors.remove(&row);
+            s.stats.remove(&row);
+            s.sources.remove(&row);
+        }
+        changed(&conn).await;
+        match res {
+            Ok(why) => eprintln!("[luchd] {name}: mirroring ended ({why})"),
+            Err(e) => {
+                eprintln!("[luchd] {name}: mirroring failed: {e}");
+                if !mirror::expected_end(&e) {
+                    luch_proto::crash::error("session", &format!("miracast failed: {e}"));
+                }
+                mirror_failed(&conn, &row, &e).await;
             }
         }
     });
@@ -4143,11 +4303,14 @@ async fn serve() -> Result<(), Box<dyn Error>> {
         tv::ssdp::Target::default(),
         on_change.clone(),
     ));
-    {
-        let (sys, tvs) = (sys.clone(), tvs.clone());
+    for (ty, make) in [
+        (tv::mdns::CAST_TYPE, tv::mdns::cast as tv::mdns::Make),
+        (tv::wfd::mice::SERVICE, tv::wfd::mice::device),
+    ] {
+        let (sys, tvs, on_change) = (sys.clone(), tvs.clone(), on_change.clone());
         tokio::spawn(async move {
-            if let Err(e) = tv::mdns::browse(sys, tvs, on_change).await {
-                eprintln!("[luchd] cannot browse {}: {e}", tv::mdns::CAST_TYPE);
+            if let Err(e) = tv::mdns::browse(sys, tvs, ty, make, on_change).await {
+                eprintln!("[luchd] cannot browse {ty}: {e}");
             }
         });
     }

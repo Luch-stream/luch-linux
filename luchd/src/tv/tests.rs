@@ -87,18 +87,22 @@ fn one_row_per_tv_with_the_best_way_first() {
     let tv = groups.iter().find(|g| g.ways[0].id == "luch-a").unwrap();
     let kinds: Vec<Kind> = tv.ways.iter().map(|w| w.kind).collect();
     assert_eq!(kinds, [Kind::Luch, Kind::Cast, Kind::Dlna]);
-    assert_eq!(pick(&groups, "luch-a", None).unwrap().id, "luch-a");
+    assert_eq!(pick(&groups, "luch-a", None, "media").unwrap().id, "luch-a");
     // The hidden choice: any id of the TV, any of its ways.
     assert_eq!(
-        pick(&groups, "dlna:a", Some(Kind::Cast)).unwrap().id,
+        pick(&groups, "dlna:a", Some(Kind::Cast), "media")
+            .unwrap()
+            .id,
         "cast:a"
     );
     assert_eq!(
-        pick(&groups, "luch-a", Some(Kind::Dlna)).unwrap().id,
+        pick(&groups, "luch-a", Some(Kind::Dlna), "media")
+            .unwrap()
+            .id,
         "dlna:a"
     );
-    assert!(pick(&groups, "dlna:b", Some(Kind::Luch)).is_none());
-    assert!(pick(&groups, "nobody", None).is_none());
+    assert!(pick(&groups, "dlna:b", Some(Kind::Luch), "media").is_none());
+    assert!(pick(&groups, "nobody", None, "media").is_none());
     let d = describe(tv);
     assert_eq!(d["kind"], "luch");
     assert_eq!(d["transports"].as_array().unwrap().len(), 3);
@@ -106,6 +110,51 @@ fn one_row_per_tv_with_the_best_way_first() {
     let lone = describe(groups.iter().find(|g| g.ways[0].id == "dlna:b").unwrap());
     assert_eq!(lone["kind"], "dlna");
     assert!(!lone["can"].as_array().unwrap().contains(&json!("mirror")));
+    assert_eq!(lone["mirror"], Value::Null);
+}
+
+#[test]
+fn mirroring_and_media_each_take_their_best_way() {
+    let groups = group([
+        entry(Kind::Dlna, "dlna:a", "192.168.1.40"),
+        entry(Kind::Miracast, "miracast:a", "192.168.1.40"),
+        entry(Kind::Miracast, "miracast:pc", "192.168.1.42"),
+    ]);
+    assert_eq!(groups.len(), 2, "{groups:?}");
+    // The TV keeps its DLNA row: files go there, the screen goes over Miracast.
+    assert_eq!(pick(&groups, "dlna:a", None, "media").unwrap().id, "dlna:a");
+    assert_eq!(
+        pick(&groups, "dlna:a", None, "mirror").unwrap().id,
+        "miracast:a"
+    );
+    let tv = describe(groups.iter().find(|g| g.ways[0].id == "dlna:a").unwrap());
+    assert_eq!(
+        (tv["kind"].as_str(), tv["mirror"].as_str()),
+        (Some("dlna"), Some("miracast"))
+    );
+    // A computer that is only a Miracast sink: a row that mirrors and plays nothing.
+    assert_eq!(
+        pick(&groups, "miracast:pc", None, "mirror").unwrap().id,
+        "miracast:pc"
+    );
+    assert!(pick(&groups, "miracast:pc", None, "media").is_none());
+    // With Luch on the same TV, Luch mirrors.
+    let both = group([
+        entry(Kind::Miracast, "miracast:b", "192.168.1.43"),
+        entry(Kind::Luch, "luch-b", "192.168.1.43"),
+    ]);
+    assert_eq!(
+        pick(&both, "miracast:b", None, "mirror").unwrap().id,
+        "luch-b"
+    );
+    // Every kind that mirrors is in the mirroring ranking, Luch first.
+    let mirror = RANKING.iter().find(|(n, _)| *n == "mirror").unwrap().1;
+    assert_eq!(mirror[0], Kind::Luch);
+    for k in [Kind::Luch, Kind::Cast, Kind::Dlna, Kind::Miracast] {
+        if k.can().contains(&"mirror") {
+            assert!(mirror.contains(&k), "{k:?}");
+        }
+    }
 }
 
 #[tokio::test]

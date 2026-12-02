@@ -1,6 +1,7 @@
 //! Chromecasts and Google TVs announce `_googlecast._tcp` over mDNS; Avahi browses and resolves them for us, as it
 //! does the Luch receivers. The TXT record names the device: `id` (stable), `fn` (its name), `md` (its model) and
-//! `ca`, a bit set of what it can do (1: video out).
+//! `ca`, a bit set of what it can do (1: video out). Miracast sinks on the LAN (MS-MICE) announce `_display._tcp`
+//! and are browsed the same way (wfd/mice.rs makes their rows).
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -40,22 +41,28 @@ pub fn device(address: &str, port: u16, txt: &HashMap<String, String>) -> Option
     })
 }
 
+/// A device from a resolved service: its instance name, address, port and TXT.
+pub type Make = fn(&str, &str, u16, &HashMap<String, String>) -> Option<Device>;
+
+/// A Chromecast as `browse` makes it.
+pub fn cast(
+    _name: &str,
+    address: &str,
+    port: u16,
+    txt: &HashMap<String, String>,
+) -> Option<Device> {
+    device(address, port, txt)
+}
+
 async fn resolve(
     sys: &Connection,
-    iface: i32,
-    proto: i32,
+    (iface, proto): (i32, i32),
     name: &str,
+    ty: &str,
     domain: &str,
+    make: Make,
 ) -> zbus::Result<Option<Device>> {
-    let args = (
-        iface,
-        proto,
-        name,
-        CAST_TYPE,
-        domain,
-        AVAHI_PROTO_INET,
-        0u32,
-    );
+    let args = (iface, proto, name, ty, domain, AVAHI_PROTO_INET, 0u32);
     let reply = sys
         .call_method(
             Some(AVAHI),
@@ -79,13 +86,16 @@ async fn resolve(
         Vec<Vec<u8>>,
         u32,
     ) = reply.body().deserialize()?;
-    Ok(device(&address, port, &crate::txt_map(&txt)))
+    Ok(make(name, &address, port, &crate::txt_map(&txt)))
 }
 
-/// Follows `_googlecast._tcp` on the LAN for as long as Avahi runs; `on_change` after every change to the list.
+/// Follows a service type (`CAST_TYPE`, `wfd::mice::SERVICE`) on the LAN for as long as Avahi runs, each found
+/// service made a device by `make`; `on_change` after every change to the list.
 pub async fn browse(
     sys: Connection,
     tvs: Arc<Tvs>,
+    ty: &'static str,
+    make: Make,
     on_change: impl Fn() + Send + Sync,
 ) -> zbus::Result<()> {
     let rule = MatchRule::builder()
@@ -100,7 +110,7 @@ pub async fn browse(
             "/",
             Some(AVAHI_SERVER),
             "ServiceBrowserNew",
-            &(AVAHI_IF_UNSPEC, AVAHI_PROTO_INET, CAST_TYPE, "", 0u32),
+            &(AVAHI_IF_UNSPEC, AVAHI_PROTO_INET, ty, "", 0u32),
         )
         .await?
         .body()
@@ -138,7 +148,7 @@ pub async fn browse(
         }
         match tokio::time::timeout(
             crate::HANDSHAKE_TIMEOUT,
-            resolve(&sys, iface, proto, &name, &domain),
+            resolve(&sys, (iface, proto), &name, ty, &domain, make),
         )
         .await
         {
