@@ -33,10 +33,26 @@ The front-ends map that to a way here:
 - any other kind is the way of that name; an unknown kind is shown with no icon, by its name.
 
 Badges of a row come from what its way can: `fast` when the way's screen shows within 50 ms (`screen_ms`: Luch),
-`mirror` with
-`mirror`, `media` with `media` or `photo`, `audio` when sound is all it takes, `speaker` when the row says
+`mirror` with `mirror`, `media` with `media` or `photo`, `audio` when sound is all it takes, `speaker` when the row says
 `"screen": false`. A way whose `can` lacks `mirror` but has a `line_no_mirror` shows that line instead (Cast before
 Cast Streaming, AirPlay with sound only).
+
+### Devices with no screen (HomePod, AirPlay speakers)
+
+luchd's `Devices` row may carry `"screen": false`; without it, a row has a screen. Every app reads it the same way
+(GNOME `ways.js` `badgesOf`, luchctl `ways.rs` `badges`, Mac `LuchWays`, Windows `src/ways.rs`, Android `Ways.java`):
+`false` adds the `speaker` badge at the end, and nothing else changes. Nothing sends it yet. The AirPlay work (branch
+`airplay-video`) should, for a device that has no screen (a HomePod, an AirPlay speaker or receiver: an AirPlay
+`features` without video, or `model` `AudioAccessory*`/`AirPort*`), send on that row:
+
+- `"screen": false`;
+- in each of its `transports`, a `can` without `mirror`, `media` and `photo` (e.g. `["audio", "volume"]`). The
+  badges come from `can`, not from `screen`: a row with `"screen": false` and a `can` with `mirror` would show
+  `mirror`, `media` and `speaker` together.
+
+Such a row then shows `audio` and `speaker` (`fast` never: AirPlay's `screen_ms` is above 50), and the way's
+`line_no_mirror` ("Apple TV, HomePod, ...: this computer's sound") in place of its line. An Apple TV, which has a
+screen, sends no `screen` and keeps AirPlay's `can` as luchd gives it.
 
 ## Where the pictures come from, and the brands
 
