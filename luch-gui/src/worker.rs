@@ -239,6 +239,32 @@ async fn run(luchd: LuchProxy<'static>, command: Command, events: Events) {
             let done = luchd.set_update_check(on).await;
             written(&luchd, done, &events).await;
         }
-        _ => {}
+        Command::CheckUpdate => told(luchd.check_update().await, &events),
+        Command::InstallUpdate => told(luchd.install_update().await, &events),
+        Command::StartService => start_service(&events),
+        // The loop keeps it.
+        Command::Watch(_) => {}
+    }
+}
+
+/// The answer of an update method is the new `Update`.
+fn told(answer: zbus::Result<String>, events: &Events) {
+    match answer {
+        Ok(json) => events.send(Event::Update(Update::parse(&json))),
+        Err(e) => events.send(Event::Error(words(e))),
+    }
+}
+
+/// luchd is a user service (contrib/luchd.service). Its coming up is `presence`'s news.
+fn start_service(events: &Events) {
+    let started = std::process::Command::new("systemctl")
+        .args(["--user", "start", "luchd"])
+        .output();
+    match started {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => events.send(Event::Error(
+            String::from_utf8_lossy(&out.stderr).trim().into(),
+        )),
+        Err(e) => events.send(Event::Error(format!("systemctl: {e}"))),
     }
 }

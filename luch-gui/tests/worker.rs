@@ -157,6 +157,10 @@ impl FakeLuchd {
         r#"{"current":"0.5.2"}"#.into()
     }
 
+    fn check_update(&self) -> String {
+        r#"{"current":"0.5.2","latest":"0.5.3","available":true,"can_install":true}"#.into()
+    }
+
     #[zbus(signal)]
     async fn receivers_changed(e: &SignalEmitter<'_>) -> zbus::Result<()>;
 
@@ -372,6 +376,18 @@ async fn reads_and_writes_a_receivers_settings() {
     rig.send(commands);
     rig.until("the refusal", |m, _| {
         m.error.as_deref() == Some("no av1 for tv") && m.receiver_settings["tv"].codec == "hevc"
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn asks_for_a_new_release() {
+    let mut rig = Rig::new().await;
+    rig.until("the first load", |m, _| m.update.current == "0.5.2")
+        .await;
+    rig.send(vec![Command::CheckUpdate]);
+    rig.until("the news", |m, _| {
+        m.update.available && m.update.latest == "0.5.3"
     })
     .await;
 }
