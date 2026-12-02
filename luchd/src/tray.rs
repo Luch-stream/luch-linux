@@ -176,6 +176,14 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        collections::HashMap,
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+
+    use zbus::zvariant::{OwnedValue, Structure, Value};
+
     use super::*;
 
     fn show(id: &str, name: &str) -> Show {
@@ -257,6 +265,104 @@ mod tests {
         let (tray, _stops) = tray("en", vec![show("a", "my_tv")]);
         assert_eq!(lines(&tray)[0], "[Showing on my__tv]");
         assert_eq!(ksni::Tray::tool_tip(&tray).description, "Showing on my_tv");
+    }
+
+    /// A tray that only notes who registers with it.
+    struct Watcher(mpsc::UnboundedSender<String>);
+
+    #[zbus::interface(name = "org.kde.StatusNotifierWatcher")]
+    impl Watcher {
+        async fn register_status_notifier_item(&self, service: String) {
+            let _ = self.0.send(service);
+        }
+        #[zbus(property)]
+        async fn is_status_notifier_host_registered(&self) -> bool {
+            true
+        }
+        #[zbus(property)]
+        async fn protocol_version(&self) -> i32 {
+            0
+        }
+    }
+
+    async fn soon<T>(what: &str, f: impl Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(5), f)
+            .await
+            .unwrap_or_else(|_| panic!("no {what}"))
+    }
+
+    /// The icon as a panel meets it: it registers when something is shown, its menu stops the show, and it leaves.
+    /// Runs on the private bus of `dbus-run-session -- cargo test`; skipped where a real tray owns the name.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tray_gets_the_icon_while_something_is_shown() {
+        let (registered, mut items) = mpsc::unbounded_channel();
+        let Ok(builder) = zbus::connection::Builder::session() else {
+            return eprintln!("no session bus: skipped");
+        };
+        let panel = builder
+            .name("org.kde.StatusNotifierWatcher")
+            .unwrap()
+            .allow_name_replacements(false)
+            .replace_existing_names(false)
+            .serve_at("/StatusNotifierWatcher", Watcher(registered))
+            .unwrap()
+            .build()
+            .await;
+        let panel = match panel {
+            Ok(c) => c,
+            Err(zbus::Error::NameTaken) => return eprintln!("a tray owns the name: skipped"),
+            Err(e) => return eprintln!("no session bus ({e}): skipped"),
+        };
+
+        let shows = Arc::new(Mutex::new(vec![show("a", "TV")]));
+        let (stop, mut stops) = mpsc::unbounded_channel();
+        let read = shows.clone();
+        let icon = tokio::spawn(run(
+            move || std::future::ready(read.lock().unwrap().clone()),
+            stop,
+            "en".into(),
+        ));
+        changed();
+        let item = soon("registration", items.recv()).await.unwrap();
+
+        let menu = zbus::Proxy::new(&panel, item.as_str(), "/MenuBar", "com.canonical.dbusmenu")
+            .await
+            .unwrap();
+        let reply = soon(
+            "menu",
+            menu.call_method("GetLayout", &(0i32, -1i32, Vec::<&str>::new())),
+        )
+        .await
+        .unwrap();
+        type Node = (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>);
+        let (_, (_, _, children)): (u32, Node) = reply.body().deserialize().unwrap();
+        let stop_item = children
+            .into_iter()
+            .filter_map(|child| Structure::try_from(child).ok())
+            .filter_map(|child| <(i32, HashMap<String, Value>, Vec<Value>)>::try_from(child).ok())
+            .find(|(_, props, _)| {
+                props
+                    .get("label")
+                    .is_some_and(|l| *l == Value::from("Stop showing"))
+            })
+            .expect("a Stop item")
+            .0;
+        menu.call_method("Event", &(stop_item, "clicked", Value::from(0i32), 0u32))
+            .await
+            .unwrap();
+        assert_eq!(soon("stop", stops.recv()).await, Some(show("a", "TV")));
+
+        shows.lock().unwrap().clear();
+        changed();
+        let bus = zbus::fdo::DBusProxy::new(&panel).await.unwrap();
+        let name = zbus::names::BusName::try_from(item.as_str()).unwrap();
+        soon("goodbye", async {
+            while bus.name_has_owner(name.clone()).await.unwrap() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        icon.abort();
     }
 
     #[test]
