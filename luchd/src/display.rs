@@ -130,6 +130,18 @@ pub async fn biggest_monitor() -> Option<(Size, crate::input::map::Rect, crate::
 
 /// Use display capabilities, never the decoder's unrelated maximum coded frame size.
 /// Browsers send physical screen dimensions; older Android receivers advertise physical modes.
+/// The scale a virtual monitor for this receiver gets: a tablet or phone draws at its own density (pixels per point:
+/// 2 on an iPad, 2.4375 on many phones), so the extended desktop is the size of its own apps; GNOME's scales are whole
+/// numbers without its experimental fractional scaling, so the nearest one, 1 to 3. A TV stays at 1.
+pub fn virtual_scale(welcome: &Value) -> f64 {
+    let display = &welcome["hw"]["display"];
+    let handheld = matches!(display["type"].as_str(), Some("tablet" | "phone"));
+    match display["density"].as_f64() {
+        Some(d) if handheld && d.is_finite() => d.round().clamp(1.0, 3.0),
+        _ => 1.0,
+    }
+}
+
 pub fn native_size(welcome: &Value) -> Option<Size> {
     let display = &welcome["hw"]["display"];
     // Android reports the size that already includes the current rotation; physical modes do not.
@@ -252,7 +264,8 @@ impl Layout {
             before_layout,
         })
     }
-    pub async fn place_new_right(&self, size: Size) -> Result<String, String> {
+    /// `scale`: what the virtual monitor should be drawn at (virtual_scale), when its mode takes it.
+    pub async fn place_new_right(&self, size: Size, scale: f64) -> Result<String, String> {
         let mut last_error = "virtual monitor did not appear".to_string();
         // PipeWire creates/resizes the monitor asynchronously. A changed layout serial also
         // needs a fresh snapshot; never reapply an old configuration after another change.
@@ -273,7 +286,7 @@ impl Layout {
                     let connector = monitor.0 .0.clone();
                     let keep =
                         with_newcomers(&state, &self.before_layout, &self.before, &connector);
-                    match place_right(&state, &connector, &keep) {
+                    match place_right(&state, &connector, &keep, scale) {
                         Ok(None) => return Ok(connector), // GNOME already placed it on the right.
                         Ok(Some(logical)) => {
                             let props = apply_props(&state)?;
@@ -447,6 +460,7 @@ fn place_right(
     state: &State,
     connector: &str,
     before: &[LogicalSnapshot],
+    scale: f64,
 ) -> Result<Option<Vec<Applied>>, String> {
     let target = state
         .2
@@ -468,6 +482,8 @@ fn place_right(
     };
     let mut applied = applied_from_snapshots(state, before)?;
     let mut monitors = Vec::new();
+    // The scale asked for when its mode lists it (Mutter refuses another), else the one it has.
+    let mut drawn_at = state.2[target].2;
     for spec in &state.2[target].5 {
         let monitor = state
             .1
@@ -475,9 +491,12 @@ fn place_right(
             .find(|m| &m.0 == spec)
             .ok_or("missing monitor")?;
         let mode = current(monitor).ok_or("missing active monitor mode")?;
+        if mode.5.iter().any(|s| (s - scale).abs() < 1e-6) {
+            drawn_at = scale;
+        }
         monitors.push((spec.0.clone(), mode.0.clone(), monitor_props(monitor)?));
     }
-    applied.push((x, y, state.2[target].2, state.2[target].3, false, monitors));
+    applied.push((x, y, drawn_at, state.2[target].3, false, monitors));
 
     // Nothing to change: the virtual monitor is already on the right, the physical ones are in place
     // and no extra monitor was switched on.
@@ -638,6 +657,51 @@ mod tests {
             })
         );
         assert_eq!(receiver_box(&w, "video/av01"), Some(ipad), "no max given");
+
+    #[test]
+    fn a_tablets_virtual_monitor_is_drawn_at_its_density() {
+        let ipad = serde_json::json!({"hw": {"display": {"type": "tablet", "density": 2.0, "current": "2388x1668@120"}}});
+        let phone = serde_json::json!({"hw": {"display": {"type": "phone", "density": 2.4375}}});
+        let tv = serde_json::json!({"hw": {"display": {"type": "tv", "density": 2.0}}});
+        assert_eq!(virtual_scale(&ipad), 2.0);
+        assert_eq!(virtual_scale(&phone), 2.0);
+        assert_eq!(virtual_scale(&tv), 1.0, "a TV stays at 1");
+        assert_eq!(virtual_scale(&serde_json::json!({})), 1.0);
+        assert_eq!(
+            virtual_scale(
+                &serde_json::json!({"hw": {"display": {"type": "tablet", "density": 9.0}}})
+            ),
+            3.0
+        );
+
+        // The iPad's 2388x1668 monitor, right of a 1920x1080 laptop: at scale 2 when its mode lists it.
+        let laptop = monitor("laptop", 1920, 1080);
+        let mut virtual_monitor = monitor("virtual", 2388, 1668);
+        virtual_monitor.1[0].5 = vec![1.0, 2.0];
+        let logical = vec![
+            (0, 0, 1.0, 0, true, vec![laptop.0.clone()], Props::new()),
+            (
+                0,
+                1080,
+                1.0,
+                0,
+                false,
+                vec![virtual_monitor.0.clone()],
+                Props::new(),
+            ),
+        ];
+        let before = vec![snap("laptop", 0, 0, 1.0, 0, true, 1920)];
+        let mut state = (1, vec![laptop, virtual_monitor], logical, Props::new());
+        let applied = place_right(&state, "virtual", &before, 2.0)
+            .unwrap()
+            .unwrap();
+        assert_eq!((applied[1].0, applied[1].1, applied[1].2), (1920, 0, 2.0));
+        // A mode that does not list it keeps the scale it has.
+        state.1[1].1[0].5 = vec![1.0];
+        let applied = place_right(&state, "virtual", &before, 2.0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(applied[1].2, 1.0);
     }
 
     #[test]
@@ -678,7 +742,9 @@ mod tests {
             logical,
             Props::new(),
         );
-        let applied = place_right(&state, "virtual", &before).unwrap().unwrap();
+        let applied = place_right(&state, "virtual", &before, 1.0)
+            .unwrap()
+            .unwrap();
         assert_eq!((applied[2].0, applied[2].1), (2768, 100));
         assert_eq!(
             (
@@ -703,7 +769,9 @@ mod tests {
             logical.3 = a.3;
             logical.4 = a.4;
         }
-        assert!(place_right(&state, "virtual", &before).unwrap().is_none());
+        assert!(place_right(&state, "virtual", &before, 1.0)
+            .unwrap()
+            .is_none());
     }
     #[test]
     fn physical_layout_uses_pixel_width_without_dividing_by_scale() {
@@ -717,7 +785,9 @@ mod tests {
         props.insert("layout-mode".into(), 2u32.into());
         let state = (1, vec![main, target], logical, props);
         let before = vec![snap("main", 0, 0, 2.0, 0, true, 3840)];
-        let applied = place_right(&state, "virtual", &before).unwrap().unwrap();
+        let applied = place_right(&state, "virtual", &before, 1.0)
+            .unwrap()
+            .unwrap();
         assert_eq!((applied[1].0, applied[1].1), (3840, 0));
     }
     #[test]
@@ -740,7 +810,9 @@ mod tests {
         ];
         let state = (1, vec![main, off, virtual_monitor], logical, Props::new());
         let before = vec![snap("main", 0, 0, 1.0, 0, true, 2560)];
-        let applied = place_right(&state, "virtual", &before).unwrap().unwrap();
+        let applied = place_right(&state, "virtual", &before, 1.0)
+            .unwrap()
+            .unwrap();
         // The monitor that was off is left out and the virtual one goes right of the active display.
         assert_eq!(applied.len(), 2);
         assert_eq!((applied[1].0, applied[1].1), (2560, 0));
@@ -771,7 +843,9 @@ mod tests {
             snap("left", 0, 0, 1.0, 0, false, 2560),
             snap("right", 2560, 0, 1.0, 0, true, 3440),
         ];
-        let applied = place_right(&state, "virtual", &before).unwrap().unwrap();
+        let applied = place_right(&state, "virtual", &before, 1.0)
+            .unwrap()
+            .unwrap();
         assert_eq!((applied[0].5[0].0.as_str(), applied[0].0), ("left", 0));
         assert_eq!((applied[1].5[0].0.as_str(), applied[1].0), ("right", 2560));
         assert!(applied[1].4); // the primary flag stays on the right display
@@ -808,7 +882,9 @@ mod tests {
         // Before extend the display ran at 144 Hz; Mutter then fell back to the 60 Hz mode.
         let mut before = snap("main", 0, 0, 1.0, 0, true, 2560);
         before.modes = vec![("main".into(), "2560x1440@144".into())];
-        let applied = place_right(&state, "virtual", &[before]).unwrap().unwrap();
+        let applied = place_right(&state, "virtual", &[before], 1.0)
+            .unwrap()
+            .unwrap();
         assert_eq!(applied[0].5[0].1, "2560x1440@144");
     }
     #[test]
@@ -862,7 +938,7 @@ mod tests {
         let state = (1, vec![main, other, ours], logical, Props::new());
         let before = vec![snap("main", 0, 0, 1.0, 0, true, 2560)];
         let keep = with_newcomers(&state, &before, &known(&["main"]), "Meta-2");
-        let applied = place_right(&state, "Meta-2", &keep).unwrap().unwrap();
+        let applied = place_right(&state, "Meta-2", &keep, 1.0).unwrap().unwrap();
         let at = |name: &str| {
             applied
                 .iter()

@@ -3011,6 +3011,7 @@ async fn start_mirror(
         audio,
         sound,
         audio_only,
+        virtual_scale: display::virtual_scale(&welcome),
         input: (input::mode() != "off").then(|| input::Config {
             dbus: conn.clone(),
             receiver_can: welcome["input"].as_array().is_some_and(|a| !a.is_empty()),

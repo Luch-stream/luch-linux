@@ -76,6 +76,8 @@ pub struct Target {
     pub sound: &'static str,
     /// Sound only, like a speaker (PROTOCOL.md 4d): no capture of the screen, no video stream.
     pub audio_only: bool,
+    /// The scale of a virtual monitor (display::virtual_scale): 2 for an iPad, so its desktop is at Retina size.
+    pub virtual_scale: f64,
     /// The receiver's input may drive this computer once the person allows it (PROTOCOL.md 4i).
     pub input: Option<crate::input::Config>,
     /// The receiver's id: what an "always" is remembered by.
@@ -3146,7 +3148,7 @@ pub async fn run(
     // The target is in the session until it leaves a group that plays on without it.
     let mut primary_in = true;
     let virtual_monitor = if let Some(layout) = &layout {
-        match layout.place_new_right(size).await {
+        match layout.place_new_right(size, t.virtual_scale).await {
             Ok(connector) => Some(connector),
             Err(e) => {
                 let _ = p.set_state(gst::State::Null);
