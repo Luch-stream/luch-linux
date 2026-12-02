@@ -18,6 +18,7 @@ use zbus::Connection;
 use crate::{
     bus::{LuchProxy, NAME},
     chooser,
+    known::{Info, Known},
     media::{Playback, Volume},
     messages::{Command, Event, Pick, ReceiverSettings, SenderSettings},
     pairing::Step,
@@ -179,6 +180,8 @@ pub async fn serve(
             }
             Some(_) = changed.next() => {
                 tokio::spawn(list(luchd.clone(), events.clone()));
+                let (luchd, events) = (luchd.clone(), events.clone());
+                tokio::spawn(async move { known(&luchd, &events).await });
             }
             Some(signal) = failed.next() => {
                 if let Ok(a) = signal.args() {
@@ -219,7 +222,15 @@ async fn load(luchd: LuchProxy<'static>, events: Events) {
         Err(e) => events.send(Event::Error(words(e))),
     }
     list(luchd.clone(), events.clone()).await;
+    known(&luchd, &events).await;
     settings(luchd, events).await;
+}
+
+/// The known receivers, which include those that are off. An older luchd has no `Known`.
+async fn known(luchd: &LuchProxy<'static>, events: &Events) {
+    if let Ok(json) = luchd.known().await {
+        events.send(Event::Known(Known::parse(&json)));
+    }
 }
 
 /// This computer's settings and what is known about releases.
@@ -367,13 +378,29 @@ async fn run(luchd: LuchProxy<'static>, command: Command, events: Events) {
         }
         // The loop keeps it.
         Command::Watch(_) => {}
-        Command::LoadKnown
-        | Command::LoadInfo(_)
-        | Command::SetInputChoice(..)
-        | Command::Sleep(_)
-        | Command::Wake(_)
-        | Command::LearnWake(_)
-        | Command::Forget(_) => {}
+        Command::LoadKnown => known(&luchd, &events).await,
+        Command::LoadInfo(id) => {
+            let info = luchd.info(&id).await;
+            let input = luchd.input_choice(&id).await;
+            // An older luchd has neither: the card then shows nothing of them.
+            if let (Ok(info), Ok(input)) = (info, input) {
+                events.send(Event::Info(id, Info::parse(&info), input));
+            }
+        }
+        Command::SetInputChoice(id, choice) => {
+            told_if_refused(luchd.set_input_choice(&id, &choice).await, &events)
+        }
+        Command::Sleep(id) => told_if_refused(luchd.sleep(&id).await, &events),
+        Command::Wake(id) => {
+            let answer = luchd.wake(&id).await.map(drop).map_err(words);
+            events.send(Event::Woke(id, answer));
+        }
+        Command::LearnWake(id) => {
+            // Long enough to walk to the TV and press the remote's power key.
+            let answer = luchd.learn_wake(&id, 30).await.map(drop).map_err(words);
+            events.send(Event::Learnt(id, answer));
+        }
+        Command::Forget(id) => told_if_refused(luchd.forget(&id).await, &events),
         Command::PickFiles(id, what, title) => {
             let conn = luchd.inner().connection();
             let (many, filter) = match what {

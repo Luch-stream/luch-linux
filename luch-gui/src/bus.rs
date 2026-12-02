@@ -54,6 +54,14 @@ pub trait Luch {
     fn doc_page(&self, id: &str, what: &str) -> zbus::Result<String>;
     fn media_cmd(&self, id: &str, cmd: &str) -> zbus::Result<()>;
     fn media_state(&self, id: &str) -> zbus::Result<String>;
+    fn known(&self) -> zbus::Result<String>;
+    fn info(&self, id: &str) -> zbus::Result<String>;
+    fn input_choice(&self, id: &str) -> zbus::Result<String>;
+    fn set_input_choice(&self, id: &str, choice: &str) -> zbus::Result<()>;
+    fn sleep(&self, id: &str) -> zbus::Result<()>;
+    fn wake(&self, id: &str) -> zbus::Result<String>;
+    fn learn_wake(&self, id: &str, seconds: u32) -> zbus::Result<String>;
+    fn forget(&self, id: &str) -> zbus::Result<()>;
     fn get_volume(&self, id: &str) -> zbus::Result<String>;
     fn set_volume(&self, id: &str, what: &str) -> zbus::Result<String>;
 

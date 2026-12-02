@@ -213,6 +213,39 @@ impl FakeLuchd {
         "{}".into()
     }
 
+    fn known(&self) -> String {
+        r#"[{"id":"bedroom","name":"Bedroom","online":false,"wake":["wol"]}]"#.into()
+    }
+
+    fn info(&self, _id: &str) -> String {
+        r#"{"paired":true,"android":"Android 12","limits":[]}"#.into()
+    }
+
+    fn input_choice(&self, _id: &str) -> String {
+        "ask".into()
+    }
+
+    fn set_input_choice(&self, id: &str, choice: &str) {
+        self.0
+            .lock()
+            .unwrap()
+            .calls
+            .push(format!("SetInputChoice {id} {choice}"));
+    }
+
+    fn sleep(&self, id: &str) {
+        self.0.lock().unwrap().calls.push(format!("Sleep {id}"));
+    }
+
+    fn wake(&self, id: &str) -> String {
+        self.0.lock().unwrap().calls.push(format!("Wake {id}"));
+        "wol".into()
+    }
+
+    fn forget(&self, id: &str) {
+        self.0.lock().unwrap().calls.push(format!("Forget {id}"));
+    }
+
     fn get_volume(&self, _id: &str) -> String {
         r#"{"level":30,"muted":false}"#.into()
     }
@@ -753,4 +786,38 @@ async fn reads_and_sets_the_volume() {
         fake.lock().unwrap().calls == ["SetVolume tv 55"] && m.volumes["tv"].level == 55
     })
     .await;
+}
+
+#[tokio::test]
+async fn looks_after_a_tv() {
+    let mut rig = Rig::new().await;
+    rig.until("the known", |m, _| m.off().len() == 1).await;
+    rig.send(vec![Command::LoadInfo("tv".into())]);
+    rig.until("what is known of it", |m, _| {
+        m.infos
+            .get("tv")
+            .is_some_and(|i| i.paired && i.android == "Android 12")
+    })
+    .await;
+    let commands = rig.model.wake("bedroom");
+    rig.send(commands);
+    let commands = rig.model.sleep("tv");
+    rig.send(commands);
+    let commands = rig.model.set_input_choice("tv", "always");
+    rig.send(commands);
+    let commands = rig.model.forget("tv");
+    rig.send(commands);
+    rig.until("all done", |_, fake| fake.lock().unwrap().calls.len() == 4)
+        .await;
+    let mut calls = rig.fake.lock().unwrap().calls.clone();
+    calls.sort();
+    assert_eq!(
+        calls,
+        [
+            "Forget tv",
+            "SetInputChoice tv always",
+            "Sleep tv",
+            "Wake bedroom"
+        ]
+    );
 }
