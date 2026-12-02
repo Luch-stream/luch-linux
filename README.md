@@ -181,6 +181,7 @@ luchctl refresh                           # rescan now; updates arrive asynchron
 luchctl find                              # mDNS gets nowhere: every LAN address, Bluetooth, the TV's sound, its QR code
 luchctl add 192.168.1.20                  # a receiver by its address or QR link
 luchctl direct "Living room TV"           # no common network: join the TV's own Wi-Fi (asked on the TV), back after
+luchctl wifi-direct                       # can this computer reach Miracast TVs over Wi-Fi Direct, and if not, why
 luchctl mirror                            # fast mode; the receiver name is optional when there is only one
 luchctl mirror "XGIMI MoGo 4 Laser" window # or monitor | window | virtual
 luchctl stats                             # live latency, fps, bitrate
@@ -312,6 +313,9 @@ there the whole screen (`fast`) works and the single-window modes do not.
   apart altogether: then `luchctl direct` (or "Connect directly" in the menu) asks the TV over Bluetooth for its own
   Wi-Fi Direct network and joins it while showing; the laptop leaves its Wi-Fi meanwhile (Ethernet stays) and comes
   back when the session ends or on `luchctl direct off`. It needs NetworkManager and a receiver that offers it.
+- Miracast TVs are not found (`luchctl find miracast`): `luchctl wifi-direct` says what is missing in plain words
+  (a driver without Wi-Fi Direct, iwd, wpa_supplicant's D-Bus policy, a firewall); the checklist is in
+  [docs/wifi-direct.md](docs/wifi-direct.md).
 - `fast` fails with «needs CAP_SYS_ADMIN»: run the `setcap` line again (reinstalling drops it).
 - Logs: `journalctl --user -u luchd -f`. `LUCH_PROBE=1` in the service environment prints
   per-stage latency.

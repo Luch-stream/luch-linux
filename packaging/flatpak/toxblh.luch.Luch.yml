@@ -29,6 +29,8 @@ finish-args:
   - --allow=bluetooth
   - --system-talk-name=org.bluez
   - --system-talk-name=org.freedesktop.NetworkManager
+  # Miracast TVs over Wi-Fi Direct (docs/wifi-direct.md): wpa_supplicant's policy still decides whether it answers.
+  - --system-talk-name=fi.w1.wpa_supplicant1
   - --filesystem=xdg-config/luch:create
   # A privileged luch-kms --serve (fast mode) listens here.
   - --filesystem=xdg-run/luch:create

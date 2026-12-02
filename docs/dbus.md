@@ -73,7 +73,7 @@ Returns every known receiver as a tuple:
 ### `Devices() → s`
 
 Every row of `Receivers` as JSON, with how luchd reaches it: `id`, `name`, `model`, `address`, `kind` (`luch`,
-`cast`, `dlna`: the way used), `can` (what that way does: `mirror`, `media`, `photo`, `doc`, `apps`, `volume`, `subs`,
+`cast`, `dlna`, `miracast`: the way used; a TV heard only over Wi-Fi Direct has the address `p2p:<its address>`), `can` (what that way does: `mirror`, `media`, `photo`, `doc`, `apps`, `volume`, `subs`,
 `rate`), `control_ms` (about how long a command takes to show on the TV) and `transports` (every way to this TV, best
 first, as `{"kind","id"}`).
 
@@ -97,7 +97,8 @@ once every 30 s; luchd climbs it once by itself a second after it starts.
 Climbs the discovery ladder; returns at once, progress comes as `FindProgress`. `mode`: `auto` (mDNS and the
 sweep of the LAN, then Bluetooth), `all` (then also sound and the camera, which need the person: the TV says its
 address when asked, the code is held up to the camera; and which TVs nearby offer a direct connection), or a
-comma-separated list of `mdns`, `scan`, `ble`, `sound`, `qr`, `direct` to try at once. A climb already running is left to finish. Invalid modes fail with `InvalidArgs`.
+comma-separated list of `mdns`, `scan`, `ble`, `sound`, `qr`, `direct`, `miracast` (Miracast TVs over Wi-Fi Direct,
+also part of `all`: the search takes the radio off its channel for a moment) to try at once. A climb already running is left to finish. Invalid modes fail with `InvalidArgs`.
 `luchctl find [mode]` (default `all`) prints what it tries.
 
 ### `FindStatus() → s`
@@ -118,6 +119,18 @@ for first (12 s). Returns at once with `{"leaves": "<the Wi-Fi network this comp
 come as `DirectChanged`. A TV not paired yet asks for pairing: `PairChanged` and `Pair` then use `key`'s 8 hex
 digits as the id. Fails at once without NetworkManager or Wi-Fi, while another one is under way, or while on a TV's
 network already. `luchctl direct [r]`.
+
+### `WifiDirect() → s`
+
+Wi-Fi Direct on this computer, for Miracast TVs ([wifi-direct.md](wifi-direct.md)), as JSON:
+`{"caps": {"find", "connect", "concurrency", "reasons", "hints"}, "up", "sinks"}`. `find` and `connect` name what
+does it (`"wpa_supplicant"`, `"wpa_supplicant+NetworkManager"`, `"NetworkManager"`) or are `null`; `reasons` say
+in words why not (no P2P in the driver, iwd, wpa_supplicant built without it, the Flatpak sandbox, no
+NetworkManager); `concurrency` is whether the Wi-Fi keeps its network while a group is up (`any-channel`,
+`same-channel`, `never`, `unknown`); `hints` what would make it better (wpa_supplicant's D-Bus policy, a firewall).
+`up` is the interface of a group up now; `sinks` the TVs heard lately with what their WFD IE says (`role`,
+`available`, `rtsp_port`, `max_mbps`, `hdcp`, `uibc`, `owner`: keeps its own group). Those TVs are also rows of
+`Devices` with kind `miracast`, beside the same TV's LAN row when it can be told. `luchctl wifi-direct`.
 
 ### `DirectOff() → s`
 
