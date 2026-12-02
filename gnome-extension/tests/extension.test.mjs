@@ -54,6 +54,16 @@ test('TVs without Luch are told by their id', () => {
     assert.ok(!isTv('3f0c2a8e-9d1b-4c7e-8a55-0b6f2d9e1c47'));
 });
 
+test('a TV with Cast offers mirroring, a DLNA one does not', () => {
+    const canMirror = new Function('id', ext.match(/function canMirror\(id\) \{([\s\S]*?)\n\}/)[1]);
+    assert.ok(canMirror('cast:1c4f3a2b9d8e7f60a1b2c3d4e5f60718'));
+    assert.ok(canMirror('3f0c2a8e-9d1b-4c7e-8a55-0b6f2d9e1c47'));
+    assert.ok(!canMirror('dlna:5f1c2e3d-0000-1000-8000-0123456789ab'));
+    assert.match(ext, /else if \(canMirror\(id\)\) \{\n\s+add\(T\.fast/);
+    const tvs = readFileSync(new URL('../../luchd/src/tv/mod.rs', import.meta.url), 'utf8');
+    assert.match(tvs, /Kind::Cast => &\[\s*"mirror"/);
+});
+
 test('the menu follows a direct connection, and only while it is under way', () => {
     const directLine = new Function('json', 't', ext.match(/function directLine\(json, t\) \{([\s\S]*?)\n\}/)[1]);
     const t = {directSteps: {asking: 'allow the connection on the TV'},
