@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod bus;
+pub mod chooser;
 pub mod i18n;
 pub mod messages;
 pub mod model;

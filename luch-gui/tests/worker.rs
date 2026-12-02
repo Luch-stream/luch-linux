@@ -576,3 +576,77 @@ async fn a_show_cancelled_while_connecting_does_not_run() {
     .await;
     assert_eq!(rig.model.error, None);
 }
+
+/// The portal's file chooser: answers every request with two files.
+struct FakeChooser;
+
+#[zbus::interface(name = "org.freedesktop.portal.FileChooser")]
+impl FakeChooser {
+    async fn open_file(
+        &self,
+        _parent_window: String,
+        _title: String,
+        options: std::collections::HashMap<String, zbus::zvariant::OwnedValue>,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &Connection,
+    ) -> zbus::zvariant::OwnedObjectPath {
+        let token: String = options["handle_token"]
+            .try_clone()
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let sender = header
+            .sender()
+            .unwrap()
+            .trim_start_matches(':')
+            .replace('.', "_");
+        let path = format!("/org/freedesktop/portal/desktop/request/{sender}/{token}");
+        let (conn, at) = (conn.clone(), path.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let uris = zbus::zvariant::Value::from(vec![
+                "file:///home/a/a%20film.mkv".to_string(),
+                "file:///home/a/subs.srt".to_string(),
+            ]);
+            let results = std::collections::HashMap::from([("uris", uris)]);
+            conn.emit_signal(
+                None::<()>,
+                at,
+                "org.freedesktop.portal.Request",
+                "Response",
+                &(0u32, results),
+            )
+            .await
+            .unwrap();
+        });
+        zbus::zvariant::ObjectPath::try_from(path).unwrap().into()
+    }
+}
+
+#[tokio::test]
+async fn picks_files_through_the_portal() {
+    let Some(bus) = Bus::start() else {
+        eprintln!("no dbus-daemon: skipped");
+        return;
+    };
+    let _portal = zbus::connection::Builder::address(bus.address.as_str())
+        .unwrap()
+        .name("org.freedesktop.portal.Desktop")
+        .unwrap()
+        .serve_at("/org/freedesktop/portal/desktop", FakeChooser)
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    let window = zbus::connection::Builder::address(bus.address.as_str())
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    let picked = luch_gui::chooser::pick(&window, "Pick", true, None);
+    let picked = tokio::time::timeout(Duration::from_secs(5), picked)
+        .await
+        .expect("the portal's answer is heard")
+        .unwrap();
+    assert_eq!(picked, ["/home/a/a film.mkv", "/home/a/subs.srt"]);
+}
