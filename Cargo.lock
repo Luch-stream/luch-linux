@@ -2449,7 +2449,9 @@ name = "luch-gui"
 version = "0.5.2"
 dependencies = [
  "eframe",
+ "futures-util",
  "serde_json",
+ "tokio",
  "winit",
  "zbus 5.19.0",
 ]

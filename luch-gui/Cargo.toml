@@ -24,3 +24,9 @@ eframe = { version = "0.38", default-features = false, features = [
 winit = "0.30"
 serde_json = "1"
 zbus.workspace = true
+tokio.workspace = true
+futures-util = "0.3"
+
+[dev-dependencies]
+# A peer-to-peer connection to a fake luchd: no bus, so a running luchd is never touched.
+zbus = { workspace = true, features = ["p2p"] }
