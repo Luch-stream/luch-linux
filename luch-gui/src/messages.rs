@@ -1,7 +1,13 @@
 //! What the window and the thread that talks to luchd say to each other. The window never waits for D-Bus: it sends
 //! commands and gets events.
 
-use crate::{media::Playback, pairing::Step, receivers::Receiver, stats::Stats, update::Update};
+use crate::{
+    media::{Playback, Volume},
+    pairing::Step,
+    receivers::Receiver,
+    stats::Stats,
+    update::Update,
+};
 
 /// One show as the person asked for it.
 #[derive(Clone, Debug, PartialEq)]
@@ -65,6 +71,10 @@ pub enum Command {
     MediaCommand(String, String),
     /// What a receiver plays now.
     LoadMedia(String),
+    /// Read a receiver's volume.
+    LoadVolume(String),
+    /// A word of `SetVolume`: "0".."100", "mute", "unmute".
+    SetVolume(String, String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -96,4 +106,6 @@ pub enum Event {
     Cast(String, Result<String, String>),
     /// What a receiver plays, `None` when nothing.
     Media(String, Option<Playback>),
+    /// A receiver's volume, `None` while it has not said.
+    Volume(String, Option<Volume>),
 }

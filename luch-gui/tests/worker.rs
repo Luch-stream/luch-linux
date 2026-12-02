@@ -213,6 +213,19 @@ impl FakeLuchd {
         "{}".into()
     }
 
+    fn get_volume(&self, _id: &str) -> String {
+        r#"{"level":30,"muted":false}"#.into()
+    }
+
+    fn set_volume(&self, id: &str, what: &str) -> String {
+        self.0
+            .lock()
+            .unwrap()
+            .calls
+            .push(format!("SetVolume {id} {what}"));
+        format!(r#"{{"level":{what},"muted":false}}"#)
+    }
+
     async fn stop_cast(&self, id: &str, #[zbus(signal_emitter)] e: SignalEmitter<'_>) {
         self.0.lock().unwrap().calls.push(format!("StopCast {id}"));
         let state = r#"{"state":"stopped","reason":"sender"}"#;
@@ -723,4 +736,21 @@ async fn sends_a_film_and_steers_it() {
             "StopCast tv"
         ]
     );
+}
+
+#[tokio::test]
+async fn reads_and_sets_the_volume() {
+    let mut rig = Rig::new().await;
+    rig.until("the list", |m, _| m.receivers.len() == 1).await;
+    rig.send(vec![Command::LoadVolume("tv".into())]);
+    rig.until("the volume", |m, _| {
+        m.volumes.get("tv").is_some_and(|v| v.level == 30)
+    })
+    .await;
+    let commands = rig.model.set_volume("tv", 55);
+    rig.send(commands);
+    rig.until("the write", |m, fake| {
+        fake.lock().unwrap().calls == ["SetVolume tv 55"] && m.volumes["tv"].level == 55
+    })
+    .await;
 }

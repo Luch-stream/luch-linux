@@ -52,6 +52,8 @@ pub trait Luch {
     fn stop_cast(&self, id: &str) -> zbus::Result<()>;
     fn media_cmd(&self, id: &str, cmd: &str) -> zbus::Result<()>;
     fn media_state(&self, id: &str) -> zbus::Result<String>;
+    fn get_volume(&self, id: &str) -> zbus::Result<String>;
+    fn set_volume(&self, id: &str, what: &str) -> zbus::Result<String>;
 
     #[zbus(signal)]
     fn media_state_changed(&self, id: &str, state: &str) -> zbus::Result<()>;

@@ -131,6 +131,22 @@ impl Model {
         vec![Command::MediaCommand(id.into(), command)]
     }
 
+    /// Shown at once; the receiver's answer confirms it.
+    pub fn set_volume(&mut self, id: &str, level: u8) -> Vec<Command> {
+        if let Some(v) = self.volumes.get_mut(id) {
+            (v.level, v.muted) = (level, false);
+        }
+        vec![Command::SetVolume(id.into(), level.to_string())]
+    }
+
+    pub fn mute(&mut self, id: &str, muted: bool) -> Vec<Command> {
+        if let Some(v) = self.volumes.get_mut(id) {
+            v.muted = muted;
+        }
+        let word = if muted { "mute" } else { "unmute" };
+        vec![Command::SetVolume(id.into(), word.into())]
+    }
+
     pub fn skip(&self, id: &str, seconds: i32) -> Vec<Command> {
         let command = format!(r#"{{"do":"skip","by":{seconds}}}"#);
         vec![Command::MediaCommand(id.into(), command)]
@@ -142,7 +158,7 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
-    use crate::{messages::Event, pairing::Step};
+    use crate::{media::Volume, messages::Event, pairing::Step};
 
     fn files() -> Vec<String> {
         vec!["/home/a/film.mkv".into()]
@@ -217,6 +233,31 @@ mod tests {
         assert_eq!(
             m.apply(Event::Paired("tv".into(), Ok(())), Instant::now()),
             [Command::Cast("tv".into(), files())]
+        );
+    }
+
+    #[test]
+    fn the_volume_shows_at_once() {
+        let mut m = sent();
+        let volume = Volume {
+            level: 20,
+            muted: true,
+        };
+        m.apply(Event::Volume("tv".into(), Some(volume)), Instant::now());
+        assert_eq!(
+            m.set_volume("tv", 60),
+            [Command::SetVolume("tv".into(), "60".into())]
+        );
+        assert_eq!(
+            m.volumes["tv"],
+            Volume {
+                level: 60,
+                muted: false
+            }
+        );
+        assert_eq!(
+            m.mute("tv", true),
+            [Command::SetVolume("tv".into(), "mute".into())]
         );
     }
 

@@ -18,7 +18,7 @@ use zbus::Connection;
 use crate::{
     bus::{LuchProxy, NAME},
     chooser,
-    media::Playback,
+    media::{Playback, Volume},
     messages::{Command, Event, ReceiverSettings, SenderSettings},
     pairing::Step,
     receivers::{self, Receiver},
@@ -382,6 +382,15 @@ async fn run(luchd: LuchProxy<'static>, command: Command, events: Events) {
         Command::MediaCommand(id, command) => {
             told_if_refused(luchd.media_cmd(&id, &command).await, &events)
         }
+        Command::LoadVolume(id) => {
+            if let Ok(json) = luchd.get_volume(&id).await {
+                events.send(Event::Volume(id, Volume::parse(&json)));
+            }
+        }
+        Command::SetVolume(id, what) => match luchd.set_volume(&id, &what).await {
+            Ok(json) => events.send(Event::Volume(id, Volume::parse(&json))),
+            Err(e) => events.send(Event::Error(words(e))),
+        },
         Command::LoadMedia(id) => {
             if let Ok(json) = luchd.media_state(&id).await {
                 events.send(Event::Media(id, Playback::parse(&json)));

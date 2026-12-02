@@ -9,6 +9,7 @@ mod show;
 use std::{collections::HashMap, time::Instant};
 
 use crate::{
+    media::Volume,
     messages::{Command, Event, ReceiverSettings, Request, SenderSettings},
     receivers::Receiver,
     update::Update,
@@ -39,6 +40,7 @@ pub struct Model {
     pub pairing: Option<Pairing>,
     shows: HashMap<String, Show>,
     casts: HashMap<String, Casting>,
+    pub volumes: HashMap<String, Volume>,
     /// When each failed show failed.
     failed_at: HashMap<String, Instant>,
     /// What the worker was last told to watch.
@@ -56,6 +58,14 @@ impl Model {
             Event::Connected(id, answer) => return self.connect_answered(&id, answer),
             Event::Cast(id, answer) => return self.cast_answered(&id, answer),
             Event::Media(id, playback) => self.media(&id, playback),
+            Event::Volume(id, volume) => match volume {
+                Some(volume) => {
+                    self.volumes.insert(id, volume);
+                }
+                None => {
+                    self.volumes.remove(&id);
+                }
+            },
             Event::Picked(id, files) => return self.cast(&id, files),
             Event::Mirrored(id, answer) => {
                 let asks = matches!(&answer, Err(why) if self.asks_for_pairing(&id, why));

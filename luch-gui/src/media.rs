@@ -39,6 +39,25 @@ impl Playback {
     }
 }
 
+/// A receiver's volume, from `GetVolume` and `SetVolume`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Volume {
+    /// 0 to 100.
+    pub level: u8,
+    pub muted: bool,
+}
+
+impl Volume {
+    /// `None` while the receiver has not said (`{}`).
+    pub fn parse(json: &str) -> Option<Volume> {
+        let v: serde_json::Value = serde_json::from_str(json).ok()?;
+        Some(Volume {
+            level: v["level"].as_f64()?.round().clamp(0.0, 100.0) as u8,
+            muted: v["muted"] == true,
+        })
+    }
+}
+
 /// `1:05` or `1:02:03`, as players write a time.
 pub fn clock(seconds: f64) -> String {
     let s = seconds.max(0.0) as u64;
@@ -80,6 +99,19 @@ mod tests {
             Playback::parse(r#"{"state":"stopped","reason":"back"}"#),
             None
         );
+    }
+
+    #[test]
+    fn a_volume_when_the_receiver_has_said() {
+        let v = Volume::parse(r#"{"level":40,"muted":false}"#);
+        assert_eq!(
+            v,
+            Some(Volume {
+                level: 40,
+                muted: false
+            })
+        );
+        assert_eq!(Volume::parse("{}"), None);
     }
 
     #[test]
