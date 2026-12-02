@@ -1,0 +1,116 @@
+# The window's texts in English. Every other language has the same ids; what one lacks is shown in English.
+language-name = English
+
+## Header
+
+app-subtitle = Show your screen on a TV
+header-showing = Showing on { $name }
+header-showing-many = Showing on several receivers
+header-no-service = The service is not running
+settings = Settings
+back = Back
+dismiss = Dismiss
+
+## A receiver
+
+projector = Projector
+tv = TV
+no-mirror = No Luch on this TV, so it cannot show the screen
+showing = Showing now
+show-screen = Show Screen
+show = Show
+source-monitor = Pick a Screen
+source-window = One Window
+source-virtual = Second Screen
+source-fast169 = In 16:9
+more = Other ways and settings
+less = Fold
+sound-and-picture = Sound and picture
+
+## A show
+
+starting = Starting…
+cancel = Cancel
+waiting-title = Waiting for your answer
+waiting-text = A screen-sharing window is open on this computer. Pick what to show there.
+stat-fps = frames/s
+stat-delay = delay
+stat-picture = picture
+milliseconds = ≈{ $ms } ms
+stop = Stop Showing
+failed-title = Showing stopped
+failed-text = Check that the receiver is on and on the same network.
+failed-details = Details: { $reason }
+retry = Try Again
+close = Close
+
+## A receiver's settings
+
+sound = Sound
+sound-auto = Auto
+sound-on = No delay
+sound-sync = In sync
+sound-off = Off
+sound-auto-hint = On an old TV where sound lags, the picture waits a little for it.
+sound-on-hint = Picture and sound go at once. On old TVs the sound may lag.
+sound-sync-hint = The picture always waits for the sound: exact, with more delay.
+sound-off-hint = Picture only, with the lowest delay.
+codec = Video codec
+codec-auto = Auto
+size = Picture size
+size-default = Default
+next-show = Changes here apply from the next show.
+
+## Pairing
+
+pair-title = Code on the screen
+pair-allow = On { $name }, allow this computer to connect.
+pair-text = { $name } shows six digits. This is needed only the first time.
+pair-wrong = That did not work. { $name } shows a new code.
+code = Code
+connect = Connect
+connecting = Connecting…
+
+## A second show
+
+second-title = A show is already running
+second-text = The screen is shown on { $other }. Switch to { $name }, or show on both?
+second-switch = Switch
+second-both = Show on Both
+
+## Nothing to list
+
+searching-title = Looking for receivers…
+searching-text = Open Luch on the TV: it will appear here.
+service-title = The Luch service is not running
+service-text = Without it no receivers can be seen.
+service-start = Start the Service
+
+## Settings
+
+theme = Theme
+theme-system = Follow the system
+theme-light = Light
+theme-dark = Dark
+cards = Receivers
+cards-compact = Compact
+cards-full = Detailed
+cards-compact-hint = One line per receiver, the rest under the arrow.
+cards-full-hint = Every way to show is always in view.
+local-audio = Sound on this computer too
+local-audio-hint = While showing, sound plays here and on the receiver.
+watch-device = Watch the TV's heat and battery
+watch-device-hint = The receiver shows a badge when it heats up. From the next show.
+update-check = Check for updates
+update-check-hint = Tell about new releases of Luch.
+version = Version { $version }
+update-latest = This is the latest version.
+update-available = Version { $version } is available.
+update-check-now = Check
+update-install = Update
+update-checking = Checking…
+update-downloading = Downloading… { $percent }%
+update-installing = Installing…
+update-waiting = Installed. It takes over once nothing is shown.
+update-restarting = Restarting…
+update-failed = The update did not work: { $reason }

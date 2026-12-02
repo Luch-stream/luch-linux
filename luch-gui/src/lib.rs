@@ -1,6 +1,7 @@
 //! Luch's window as a library, so its parts can be tested without opening one.
 
 pub mod bus;
+pub mod i18n;
 pub mod messages;
 pub mod model;
 pub mod pairing;
