@@ -1,7 +1,9 @@
-//! What the window keeps of its own, in `~/.config/luch/gui` beside luchd's files: the theme and the shape of the
-//! cards. Everything else is luchd's.
+//! What the window keeps of its own, in `~/.config/luch/gui` beside luchd's files: the theme, the shape of the
+//! cards and the language. Everything else is luchd's.
 
 use std::path::{Path, PathBuf};
+
+use crate::i18n;
 
 /// The theme the person chose.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -18,6 +20,8 @@ pub struct Prefs {
     pub look: Look,
     /// One line per receiver; else every way to show always in view.
     pub compact: bool,
+    /// A code of a bundled language; `None` follows the system.
+    pub language: Option<&'static str>,
 }
 
 impl Default for Prefs {
@@ -25,6 +29,7 @@ impl Default for Prefs {
         Prefs {
             look: Look::System,
             compact: true,
+            language: None,
         }
     }
 }
@@ -46,6 +51,7 @@ impl Prefs {
                 Some(("theme", "light")) => prefs.look = Look::Light,
                 Some(("theme", "dark")) => prefs.look = Look::Dark,
                 Some(("cards", "full")) => prefs.compact = false,
+                Some(("language", code)) => prefs.language = i18n::bundled(code),
                 _ => {}
             }
         }
@@ -59,7 +65,11 @@ impl Prefs {
             Look::Dark => "dark",
         };
         let cards = if self.compact { "compact" } else { "full" };
-        format!("theme={theme}\ncards={cards}\n")
+        let language = self
+            .language
+            .map(|code| format!("language={code}\n"))
+            .unwrap_or_default();
+        format!("theme={theme}\ncards={cards}\n{language}")
     }
 
     pub fn load(path: &Path) -> Prefs {
@@ -81,11 +91,16 @@ mod tests {
     #[test]
     fn what_is_written_is_read_back() {
         for look in [Look::System, Look::Light, Look::Dark] {
-            for compact in [true, false] {
-                let prefs = Prefs { look, compact };
+            for (compact, language) in [(true, None), (false, Some("uk"))] {
+                let prefs = Prefs {
+                    look,
+                    compact,
+                    language,
+                };
                 assert_eq!(Prefs::parse(&prefs.format()), prefs);
             }
         }
+        assert_eq!(Prefs::parse("language=tlh\n").language, None);
         assert_eq!(Prefs::parse("theme=neon\nsomething"), Prefs::default());
     }
 
@@ -110,6 +125,7 @@ mod tests {
         let dark = Prefs {
             look: Look::Dark,
             compact: false,
+            language: Some("ru"),
         };
         dark.save(&file).unwrap();
         assert_eq!(Prefs::load(&file), dark);
