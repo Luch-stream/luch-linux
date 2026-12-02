@@ -108,7 +108,7 @@ case $MODE in
     source) BIN=${LUCH_BIN:-${CARGO_HOME:-$HOME/.cargo}/bin} ;;
     *) BIN=${LUCH_BIN:-$HOME/.local/bin} ;;
 esac
-FM_FILES="applications/dev.luch.Show.desktop applications/dev.luch.Present.desktop
+FM_FILES="applications/dev.luch.Luch.desktop applications/dev.luch.Show.desktop applications/dev.luch.Present.desktop
 nautilus-python/extensions/luch.py
 kio/servicemenus/luch-show.desktop kio/servicemenus/luch-present.desktop
 kservices5/ServiceMenus/luch-show.desktop kservices5/ServiceMenus/luch-present.desktop
@@ -124,7 +124,7 @@ if [ "$UNINSTALL" = 1 ]; then
     fi
     rm -f "$UNITS/luchd.service" "$UNITS/luch-recv.service"
     user_systemd && systemctl --user daemon-reload || :
-    for b in luchd luchctl luch-kms luch-recv; do rm -f "$BIN/$b"; done
+    for b in luchd luchctl luch-kms luch-recv luch-gui; do rm -f "$BIN/$b"; done
     if have gnome-extensions; then gnome-extensions disable "$UUID" 2>/dev/null || :; fi
     rm -rf "$EXT" "$DATA/luch"
     for f in $FM_FILES; do rm -f "$DATA/$f"; done
@@ -362,7 +362,7 @@ fi
 if [ "$MODE" = source ]; then
     have cargo || die "$(t "Building needs Rust (https://rustup.rs) and the libraries listed in README.md. Or use the one-line install, which builds nothing." \
         "Для сборки нужен Rust (https://rustup.rs) и библиотеки из README.md. Или поставьте одной строкой: там ничего не собирается.")"
-    for crate in luchd luchctl luch-kms luch-recv; do
+    for crate in luchd luchctl luch-kms luch-recv luch-gui; do
         cargo install --locked --root "${BIN%/bin}" --path "$SRC/$crate"
     done
 fi
@@ -376,7 +376,7 @@ put() { # src dst mode
 KMS_CHANGED=0
 if [ "$MODE" = release ]; then
     mkdir -p "$BIN"
-    for b in luchd luchctl luch-recv; do put "$SRC/bin/$b" "$BIN/$b" 755 || :; done
+    for b in luchd luchctl luch-recv luch-gui; do put "$SRC/bin/$b" "$BIN/$b" 755 || :; done
     if [ "$KMS" = "$BIN/luch-kms" ]; then
         put "$SRC/bin/luch-kms" "$KMS" 755 && KMS_CHANGED=1 || :
     elif [ "$SUDO" = 1 ] || sudo -n true 2>/dev/null; then
@@ -454,11 +454,14 @@ fi
 # of Dolphin. They run luchctl by its full path: a desktop session's PATH often lacks ~/.local/bin.
 FM=$SRC/contrib/file-managers
 desktop_file() { # file, where, mode
-    sed "s|^Exec=luchctl |Exec=$BIN/luchctl |" "$1" >"$2.new" && chmod "$3" "$2.new" && mv -f "$2.new" "$2"
+    sed "s|^Exec=luchctl |Exec=$BIN/luchctl |; s|^Exec=luch-gui$|Exec=$BIN/luch-gui|" "$1" >"$2.new" &&
+        chmod "$3" "$2.new" && mv -f "$2.new" "$2"
 }
 mkdir -p "$DATA/icons/hicolor/scalable/apps" "$DATA/applications"
 [ -f "$SRC/assets/luch.svg" ] && install -m644 "$SRC/assets/luch.svg" "$DATA/icons/hicolor/scalable/apps/luch.svg"
 for f in "$FM"/applications/*.desktop; do desktop_file "$f" "$DATA/applications/${f##*/}" 644; done
+# The window, in the applications menu.
+desktop_file "$SRC/contrib/dev.luch.Luch.desktop" "$DATA/applications/dev.luch.Luch.desktop" 644
 update-desktop-database "$DATA/applications" 2>/dev/null || :
 if have nautilus; then
     install -Dm644 "$FM/nautilus/luch.py" "$DATA/nautilus-python/extensions/luch.py"
@@ -517,8 +520,8 @@ if [ -d "$EXT" ]; then
     t "  $step. Open Luch on the TV, then pick the TV in that menu (Luch)." \
         "  $step. Откройте Луч на телевизоре и выберите его в этом меню (Луч)."
 else
-    t "  $step. Open Luch on the TV, then in a terminal: luchctl (or \"Show on TV\" in the file manager)." \
-        "  $step. Откройте Луч на телевизоре, затем в терминале: luchctl (или «Показать на ТВ» в файловом менеджере)."
+    t "  $step. Open Luch on the TV, then Luch in the applications menu of this computer." \
+        "  $step. Откройте Луч на телевизоре, затем Luch в меню приложений этого компьютера."
 fi
 case ":$PATH:" in *":$BIN:"*) ;; *) t "  (luchctl is in $BIN, which is not in PATH yet: a new login adds it on most systems.)" \
     "  (luchctl лежит в $BIN, его пока нет в PATH: на большинстве систем он появится после нового входа.)" ;; esac
