@@ -165,23 +165,21 @@ impl Draw<'_> {
     /// The sources besides the main one.
     fn other_ways(&mut self, ui: &mut Ui, r: &Receiver) {
         let main = self.main_source();
-        let others: Vec<(String, &str, String)> = self
-            .model
-            .sources
-            .iter()
-            .filter(|s| Some(*s) != main.as_ref())
-            .filter_map(|s| {
-                let (glyph, text) = match s.as_str() {
-                    "monitor" => (icon::MONITOR, self.texts.t("source-monitor")),
-                    "window" => (icon::WINDOW, self.texts.t("source-window")),
-                    "virtual" => (icon::SECOND_SCREEN, self.texts.t("source-virtual")),
-                    "fast169" => (icon::SCREENCAST, self.texts.t("source-fast169")),
-                    // A source this window does not know yet.
-                    _ => return None,
-                };
-                Some((s.clone(), glyph, text))
-            })
-            .collect();
+        // In the window's order, not that of Sources(), and only those this computer offers.
+        let others: Vec<(&str, &str, String)> = [
+            ("monitor", icon::MONITOR, self.texts.t("source-monitor")),
+            ("window", icon::WINDOW, self.texts.t("source-window")),
+            (
+                "virtual",
+                icon::SECOND_SCREEN,
+                self.texts.t("source-virtual"),
+            ),
+            ("fast169", icon::SCREENCAST, self.texts.t("source-fast169")),
+        ]
+        .into_iter()
+        .filter(|(source, ..)| main.as_deref() != Some(source))
+        .filter(|(source, ..)| self.model.sources.iter().any(|s| s == source))
+        .collect();
         if others.is_empty() {
             return;
         }
