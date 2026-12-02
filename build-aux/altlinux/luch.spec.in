@@ -37,7 +37,6 @@ install -Dm755 target/release/luch-kms %buildroot%_bindir/luch-kms
 install -Dm755 target/release/luch-recv %buildroot%_bindir/luch-recv
 mkdir -p %buildroot%_userunitdir
 sed 's|%%h/.cargo/bin/luchd|%_bindir/luchd|' contrib/luchd.service > %buildroot%_userunitdir/luchd.service
-%_userunitdir/luch-recv.service
 # Not in the preset: receiving is switched on by its person (GNOME's menu, luchctl receive on).
 sed 's|%%h/.cargo/bin/luch-recv|%_bindir/luch-recv|' contrib/luch-recv.service > %buildroot%_userunitdir/luch-recv.service
 install -Dm644 /dev/stdin %buildroot%_prefix/lib/systemd/user-preset/90-luch.preset <<< 'enable luchd.service'
