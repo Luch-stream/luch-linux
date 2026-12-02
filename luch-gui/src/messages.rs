@@ -1,0 +1,79 @@
+//! What the window and the thread that talks to luchd say to each other. The window never waits for D-Bus: it sends
+//! commands and gets events.
+
+use crate::{pairing::Step, receivers::Receiver, stats::Stats, update::Update};
+
+/// One show as the person asked for it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Request {
+    pub id: String,
+    /// A word of `Sources()`.
+    pub source: String,
+    /// `None` leaves the size to luchd.
+    pub size: Option<(u32, u32)>,
+}
+
+/// What luchd remembers for one receiver, and the sizes worth offering it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReceiverSettings {
+    /// `auto`, `on`, `off` or `sync`.
+    pub audio: String,
+    /// `auto`, `avc`, `hevc` or `av1`.
+    pub codec: String,
+    pub sizes: Vec<(u32, u32)>,
+}
+
+/// The settings of this computer that luchd keeps.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SenderSettings {
+    pub local_audio: bool,
+    pub watch_device: bool,
+    pub update_check: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Command {
+    Mirror(Request),
+    Stop(String),
+    /// The code the receiver shows.
+    Pair {
+        id: String,
+        code: String,
+    },
+    /// Makes a receiver that is not paired show a code again.
+    Connect(String),
+    /// Drops a pairing the person gave up on.
+    Disconnect(String),
+    /// A receiver's own settings.
+    Load(String),
+    SetAudio(String, String),
+    SetCodec(String, String),
+    SetLocalAudio(bool),
+    SetWatchDevice(bool),
+    SetUpdateCheck(bool),
+    CheckUpdate,
+    InstallUpdate,
+    StartService,
+    /// Whose `Stats` to read over and over.
+    Watch(Vec<String>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    /// Whether luchd is on the bus.
+    Service(bool),
+    Sources(Vec<String>),
+    Receivers(Vec<Receiver>),
+    /// `Mirror` has answered.
+    Mirrored(String, Result<(), String>),
+    Stats(String, Stats),
+    MirrorFailed(String, String),
+    PairingChanged(String, Step),
+    /// `Pair` has answered.
+    Paired(String, Result<(), String>),
+    Receiver(String, ReceiverSettings),
+    Sender(SenderSettings),
+    Update(Update),
+    /// A call failed that no state of its own shows.
+    Error(String),
+}
