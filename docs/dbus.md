@@ -310,7 +310,8 @@ The same sender numbers are sent to the receiver (`sender_stats`) for its on-scr
 What a person should know about a receiver, as JSON: `paired` (its certificate is pinned), `encrypted` (the
 channel open now is TLS), `android` (e.g. `Android 5.1`; empty until it has been
 connected once), `limits` (what works worse on its Android, in plain words), `audio_latency_ms` (how far its sound
-trails the picture) and `audio` (the sound mode in use). From the receiver's `welcome` (`sdk`, `limits`).
+trails the picture), `audio` (the sound mode in use), `audio_format` (the sound format chosen for it,
+`SetAudioFormat`) and `plays` (the sound formats it plays that luchd sends, best first). From the receiver's `welcome` (`sdk`, `limits`).
 
 ### `SetAudio(s id, s mode)` / `GetAudio(s id) → s`
 
@@ -322,6 +323,23 @@ The sound for the next show to a receiver, remembered in `~/.config/luch/audio`:
 | `on` | played as it arrives, `audio_latency_ms` after the picture |
 | `off` | not sent: the picture only, the lowest latency |
 | `sync` | the receiver holds each picture back by its audio delay, so both come out together |
+
+### `SetAudioFormat(s id, s format)` / `GetAudioFormat(s id) → s`, property `DefaultAudioFormat` (s, read-write)
+
+The format the sound goes in (PROTOCOL.md 4), remembered in `~/.config/luch/audio-format`. `DefaultAudioFormat` is
+the one for every receiver; `SetAudioFormat` gives one receiver its own, and `default` takes it back to the one for
+all (`GetAudioFormat` says `default` for a receiver without its own).
+
+| `format` | Sound |
+|----------|-------|
+| `auto` (default) | the receiver's own order: the first of its welcome's `hw.audio` that luchd sends (Opus on Android and luch-recv, PCM on the iOS app) |
+| `opus` | Opus, 5 ms packets at 128 kbit/s: small, the network barely notices it |
+| `pcm` | raw 16-bit PCM, 48 kHz stereo, 5 ms frames (960 bytes): no encoder or decoder in the way, about 1.5 Mbit/s |
+
+A format the receiver does not play falls back to the best one it does, said in the log. A group's sound is one
+stream: the format of the receiver that leads (the first one with sound), when every member with sound plays it, else
+the next it has that they all play. The web receiver lists what the browser plays (Opus by WebCodecs, PCM by an
+AudioWorklet); its id is new each visit, so only `DefaultAudioFormat` reaches it.
 
 ### `SetInputChoice(s id, s choice)` / `InputChoice(s id) → s`
 

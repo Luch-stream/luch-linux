@@ -893,6 +893,47 @@ impl Luch {
         audio_choice(&self.st, &id).await
     }
 
+    /// The sound's format for the next show to a receiver: "auto" (the receiver's own order), "opus", "pcm", or
+    /// "default" (what DefaultAudioFormat says). A format the receiver does not play falls back to what it plays.
+    /// Saved across restarts.
+    async fn set_audio_format(&self, id: String, format: String) -> fdo::Result<()> {
+        if format != "default" && !limits::AUDIO_FORMATS.contains(&format.as_str()) {
+            return Err(fdo::Error::InvalidArgs(format!(
+                "sound format must be auto|opus|pcm|default, not {format}"
+            )));
+        }
+        if id.is_empty() || id == DEFAULT_FORMAT {
+            return Err(fdo::Error::InvalidArgs(
+                "a receiver's id; DefaultAudioFormat is the one for all".into(),
+            ));
+        }
+        save_format(&id, &format)
+    }
+
+    /// A receiver's own sound format choice ("default" when it has none).
+    async fn get_audio_format(&self, id: String) -> String {
+        saved_choices(FORMATS)
+            .remove(&id)
+            .unwrap_or_else(|| "default".into())
+    }
+
+    /// The sound's format for receivers without a choice of their own: "auto" (each receiver's own order, the
+    /// default), "opus" or "pcm". Saved across restarts.
+    #[zbus(property)]
+    async fn default_audio_format(&self) -> String {
+        format_choice("")
+    }
+
+    #[zbus(property)]
+    async fn set_default_audio_format(&self, format: String) -> fdo::Result<()> {
+        if !limits::AUDIO_FORMATS.contains(&format.as_str()) {
+            return Err(fdo::Error::InvalidArgs(format!(
+                "sound format must be auto|opus|pcm, not {format}"
+            )));
+        }
+        save_format(DEFAULT_FORMAT, &format)
+    }
+
     /// What a person should know about a receiver, as JSON: `paired` (its certificate is pinned), `encrypted` (the
     /// channel now is TLS), `android` ("Android 5.1", empty until connected once),
     /// `limits` (what works worse there, in plain words), `audio_latency_ms`, `audio` (the sound mode in use).
@@ -917,6 +958,8 @@ impl Luch {
             "limits": limits::describe(&welcome),
             "audio_latency_ms": limits::audio_latency_ms(&welcome),
             "audio": audio_choice(&self.st, &id).await,
+            "audio_format": format_choice(&id),
+            "plays": limits::plays(&welcome),
         })
         .to_string()
     }
@@ -2964,7 +3007,7 @@ async fn start_mirror(
     // The sound is one stream too: in a format every receiver with sound plays (PCM for the iOS app, which has no
     // Opus). One that plays none of it goes without sound, and says so here.
     let mut group = group;
-    let target_plays = limits::plays(&welcome);
+    let target_plays = sound_formats(&r.name, id, &welcome);
     let primary_sound = group.as_ref().is_none_or(|g| g.primary.audio()) && audio.is_some();
     let sound = {
         let mut lists: Vec<&[&'static str]> = Vec::new();
@@ -3219,7 +3262,7 @@ fn group_member(s: &State, mid: &str, role: String) -> fdo::Result<mirror::Membe
             .map_err(|_| fdo::Error::Failed(format!("not IPv4: {}", r.address)))?,
         ifname: r.ifname.clone(),
         audio: limits::start_audio("on", w, mirror::AUDIO_FRAME_MS),
-        plays: limits::plays(w),
+        plays: sound_formats(&r.name, mid, w),
         cmd: c.cmd.clone(),
         events: c.events.subscribe(),
         shows: p::session::CODECS
@@ -3227,6 +3270,18 @@ fn group_member(s: &State, mid: &str, role: String) -> fdo::Result<mirror::Membe
             .filter(|c| p::session::shows(w, c))
             .collect(),
     })
+}
+
+/// The sound formats a receiver plays, the one its person chose first; a choice it cannot play is said in the log.
+fn sound_formats(name: &str, id: &str, welcome: &Value) -> Vec<&'static str> {
+    let (plays, choice) = (limits::plays(welcome), format_choice(id));
+    if let Some(f) = limits::unplayed(&plays, &choice) {
+        eprintln!(
+            "[luchd] {name}: {f} chosen, but it plays only [{}]: its best of those instead",
+            plays.join(", ")
+        );
+    }
+    limits::prefer(plays, &choice)
 }
 
 /// A receiver's correction for one output route (sync::offset_key), saved across restarts.
@@ -3917,6 +3972,33 @@ fn save_choice(file: &str, id: &str, value: &str) {
     }
 }
 
+/// The sound format choices (limits::AUDIO_FORMATS), per receiver id, and under `DEFAULT_FORMAT` the one for all.
+const FORMATS: &str = "audio-format";
+const DEFAULT_FORMAT: &str = "*";
+
+fn save_format(id: &str, format: &str) -> fdo::Result<()> {
+    let mut all = saved_choices(FORMATS);
+    if format == "default" {
+        all.remove(id);
+    } else {
+        all.insert(id.to_string(), format.to_string());
+    }
+    let text: String = all.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
+    config_dir()
+        .and_then(|d| std::fs::write(d.join(FORMATS), text))
+        .map_err(|e| fdo::Error::Failed(format!("cannot save the sound format: {e}")))
+}
+
+/// The sound format for a receiver: its own choice, else the one for all, else "auto". `""`: the one for all.
+fn format_choice(id: &str) -> String {
+    let mut all = saved_choices(FORMATS);
+    all.remove(id)
+        .filter(|f| limits::AUDIO_FORMATS.contains(&f.as_str()))
+        .or_else(|| all.remove(DEFAULT_FORMAT))
+        .filter(|f| limits::AUDIO_FORMATS.contains(&f.as_str()))
+        .unwrap_or_else(|| "auto".into())
+}
+
 /// The sound mode for a receiver: set in this run, else saved, else "auto".
 async fn audio_choice(st: &Shared, id: &str) -> String {
     match st.lock().await.audio.get(id).cloned() {
@@ -4431,6 +4513,42 @@ mod tests {
             .playing
             .insert("tv".into(), json!({"state": "ended"}));
         assert!(!busy(&st, &tvs).await);
+    }
+
+    /// The sound format: a receiver's own choice, else the one for all, else auto; `default` takes a receiver's own
+    /// back; and what a show sends follows it where the receiver plays it.
+    #[test]
+    fn the_sound_format_is_remembered_for_all_and_for_one() {
+        let _env = CONFIG_HOME.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("XDG_CONFIG_HOME", temp_dir("format"));
+        let both = json!({"hw": {"audio": ["audio/opus", "audio/pcm"]}});
+        assert_eq!(format_choice("tv"), "auto");
+        assert_eq!(
+            sound_formats("TV", "tv", &both),
+            [limits::OPUS, limits::PCM]
+        );
+        save_format(DEFAULT_FORMAT, "pcm").unwrap();
+        assert_eq!(
+            (format_choice("tv"), format_choice("")),
+            ("pcm".into(), "pcm".into())
+        );
+        assert_eq!(
+            sound_formats("TV", "tv", &both),
+            [limits::PCM, limits::OPUS]
+        );
+        save_format("tv", "opus").unwrap();
+        assert_eq!(
+            (format_choice("tv"), format_choice("speaker")),
+            ("opus".into(), "pcm".into())
+        );
+        save_format("tv", "default").unwrap();
+        assert_eq!(format_choice("tv"), "pcm");
+        // An older receiver plays Opus only, whatever is chosen.
+        assert_eq!(
+            sound_formats("TV", "tv", &json!({"hw": {}})),
+            [limits::OPUS]
+        );
+        std::env::remove_var("XDG_CONFIG_HOME");
     }
 
     fn temp_dir(what: &str) -> std::path::PathBuf {
