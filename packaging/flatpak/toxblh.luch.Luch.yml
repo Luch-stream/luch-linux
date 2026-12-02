@@ -9,7 +9,12 @@ command: luchd
 finish-args:
   - --share=network
   - --socket=pulseaudio
-  - --device=dri
+  # All devices, not only dri: the receiver's pen and gamepads go through /dev/uinput (Game Mode has no RemoteDesktop
+  # portal for anything else), and no narrower permission reaches it: --device=input binds /dev/input only (Flatpak
+  # 1.15.6+; 1.14 lacks it), never /dev/uinput. The Deck gives its user rw on /dev/uinput through an ACL; elsewhere the
+  # node stays root's and luchd does without it. It widens little: --talk-name=org.freedesktop.Flatpak below already
+  # lets luch-setup run commands on the host.
+  - --device=all
   # Receivers are found through the system Avahi daemon.
   - --system-talk-name=org.freedesktop.Avahi
   # The screen-sharing portal (modes monitor, window, virtual).
