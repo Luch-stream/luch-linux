@@ -3,7 +3,7 @@
 use super::{After, Model};
 use crate::{
     media::{Playback, State},
-    messages::Command,
+    messages::{Command, Pick},
     pairing::refusal,
 };
 
@@ -16,7 +16,11 @@ pub enum Casting {
     Media(Playback),
     /// A photo or a document. luchd does not say when these end, so they stay until stopped here.
     Photo,
-    Document,
+    /// With "page/pages" once turned, and the presenter view's address if presenting.
+    Document {
+        page: Option<String>,
+        presenter: Option<String>,
+    },
     /// With luchd's words.
     Failed(String),
 }
@@ -27,8 +31,8 @@ impl Model {
     }
 
     /// The person wants to send files: ask which, in a dialog with this title.
-    pub fn pick_files(&self, id: &str, title: &str) -> Vec<Command> {
-        vec![Command::PickFiles(id.into(), title.into())]
+    pub fn pick_files(&self, id: &str, what: Pick, title: &str) -> Vec<Command> {
+        vec![Command::PickFiles(id.into(), what, title.into())]
     }
 
     pub fn cast(&mut self, id: &str, files: Vec<String>) -> Vec<Command> {
@@ -63,7 +67,11 @@ impl Model {
                 Vec::new()
             }
             Ok("doc") => {
-                self.casts.insert(id.into(), Casting::Document);
+                let document = Casting::Document {
+                    page: None,
+                    presenter: None,
+                };
+                self.casts.insert(id.into(), document);
                 Vec::new()
             }
             // An app on the TV (a YouTube link): nothing to steer from here.
@@ -105,6 +113,44 @@ impl Model {
             }
         }
         Vec::new()
+    }
+
+    /// A presentation: luchd shows the slides and serves the presenter view, which opens in the browser.
+    pub fn present(&mut self, id: &str, file: String) -> Vec<Command> {
+        self.casts
+            .insert(id.into(), Casting::Sending(vec![file.clone()]));
+        vec![Command::Present(id.into(), file)]
+    }
+
+    pub(super) fn presented(&mut self, id: &str, answer: Result<String, String>) -> Vec<Command> {
+        if !matches!(self.casts.get(id), Some(Casting::Sending(_))) {
+            return Vec::new();
+        }
+        match answer {
+            Ok(presenter) => {
+                let document = Casting::Document {
+                    page: None,
+                    presenter: Some(presenter.clone()),
+                };
+                self.casts.insert(id.into(), document);
+                vec![Command::Open(presenter)]
+            }
+            Err(why) => {
+                self.casts.insert(id.into(), Casting::Failed(why));
+                Vec::new()
+            }
+        }
+    }
+
+    pub fn turn(&self, id: &str, forward: bool) -> Vec<Command> {
+        let to = if forward { "next" } else { "prev" };
+        vec![Command::DocPage(id.into(), to.into())]
+    }
+
+    pub(super) fn turned(&mut self, id: &str, now_at: String) {
+        if let Some(Casting::Document { page, .. }) = self.casts.get_mut(id) {
+            *page = Some(now_at);
+        }
     }
 
     /// Ends what was sent, or gives up sending.
@@ -238,6 +284,36 @@ mod tests {
         assert_eq!(
             m.apply(Event::Paired("tv".into(), Ok(())), Instant::now()),
             [Command::Cast("tv".into(), files())]
+        );
+    }
+
+    #[test]
+    fn a_presentation_opens_its_view_and_turns_pages() {
+        let mut m = Model::default();
+        let file = "/home/a/talk.odp".to_string();
+        assert_eq!(
+            m.present("tv", file.clone()),
+            [Command::Present("tv".into(), file)]
+        );
+        let view = "http://127.0.0.1:1234/t/";
+        assert_eq!(
+            m.apply(
+                Event::Presented("tv".into(), Ok(view.into())),
+                Instant::now()
+            ),
+            [Command::Open(view.into())]
+        );
+        assert_eq!(
+            m.turn("tv", true),
+            [Command::DocPage("tv".into(), "next".into())]
+        );
+        m.apply(Event::Page("tv".into(), "2/9".into()), Instant::now());
+        assert_eq!(
+            m.casting("tv"),
+            Some(&Casting::Document {
+                page: Some("2/9".into()),
+                presenter: Some(view.into())
+            })
         );
     }
 

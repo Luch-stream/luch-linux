@@ -50,6 +50,8 @@ pub trait Luch {
 
     fn cast(&self, id: &str, items: &[String], options: &str) -> zbus::Result<String>;
     fn stop_cast(&self, id: &str) -> zbus::Result<()>;
+    fn present(&self, id: &str, file: &str) -> zbus::Result<String>;
+    fn doc_page(&self, id: &str, what: &str) -> zbus::Result<String>;
     fn media_cmd(&self, id: &str, cmd: &str) -> zbus::Result<()>;
     fn media_state(&self, id: &str) -> zbus::Result<String>;
     fn get_volume(&self, id: &str) -> zbus::Result<String>;

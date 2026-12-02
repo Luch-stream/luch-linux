@@ -19,7 +19,7 @@ use crate::{
     bus::{LuchProxy, NAME},
     chooser,
     media::{Playback, Volume},
-    messages::{Command, Event, ReceiverSettings, SenderSettings},
+    messages::{Command, Event, Pick, ReceiverSettings, SenderSettings},
     pairing::Step,
     receivers::{self, Receiver},
     sizes,
@@ -367,13 +367,37 @@ async fn run(luchd: LuchProxy<'static>, command: Command, events: Events) {
         }
         // The loop keeps it.
         Command::Watch(_) => {}
-        Command::PickFiles(id, title) => {
+        Command::PickFiles(id, what, title) => {
             let conn = luchd.inner().connection();
-            match chooser::pick(conn, &title, true, None).await {
-                Ok(files) => events.send(Event::Picked(id, files)),
+            let (many, filter) = match what {
+                Pick::Files => (true, None),
+                Pick::Presentation => (
+                    false,
+                    Some(chooser::Filter {
+                        name: "PDF, ODP, PPTX".into(),
+                        mime: &[
+                            "application/pdf",
+                            "application/vnd.oasis.opendocument.presentation",
+                            "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                            "application/vnd.ms-powerpoint",
+                        ],
+                    }),
+                ),
+            };
+            match chooser::pick(conn, &title, many, filter).await {
+                Ok(files) => events.send(Event::Picked(id, what, files)),
                 Err(e) => events.send(Event::Error(words(e))),
             }
         }
+        Command::Present(id, file) => {
+            let answer = luchd.present(&id, &file).await.map_err(words);
+            events.send(Event::Presented(id, answer));
+        }
+        Command::DocPage(id, to) => match luchd.doc_page(&id, &to).await {
+            Ok(page) => events.send(Event::Page(id, page)),
+            Err(e) => events.send(Event::Error(words(e))),
+        },
+        Command::Open(address) => open(&address, &events),
         Command::Cast(id, files) => {
             let answer = luchd.cast(&id, &files, "").await.map_err(words);
             events.send(Event::Cast(id, answer));
@@ -396,6 +420,13 @@ async fn run(luchd: LuchProxy<'static>, command: Command, events: Events) {
                 events.send(Event::Media(id, Playback::parse(&json)));
             }
         }
+    }
+}
+
+/// The desktop's browser, through xdg-open.
+fn open(address: &str, events: &Events) {
+    if let Err(e) = std::process::Command::new("xdg-open").arg(address).spawn() {
+        events.send(Event::Error(format!("xdg-open: {e}")));
     }
 }
 

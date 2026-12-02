@@ -8,7 +8,7 @@ use egui_kittest::{kittest::Queryable, Harness};
 use luch_gui::{
     i18n::{Texts, LANGUAGES},
     media::{Playback, Volume},
-    messages::{Command, Event, ReceiverSettings, Request, SenderSettings},
+    messages::{Command, Event, Pick, ReceiverSettings, Request, SenderSettings},
     model::Model,
     pairing::Step,
     prefs::Look,
@@ -383,7 +383,10 @@ fn a_tv_without_luch_takes_files_only() {
     assert!(h.query_by_label("Show: Chromecast").is_none());
     press(&mut h, "Show a File…: Chromecast");
     let title = "What to show on Chromecast".to_string();
-    assert_eq!(h.state().sent, [Command::PickFiles("cast:1".into(), title)]);
+    assert_eq!(
+        h.state().sent,
+        [Command::PickFiles("cast:1".into(), Pick::Files, title)]
+    );
 }
 
 #[test]
@@ -403,5 +406,26 @@ fn the_volume_of_a_playing_film() {
     assert_eq!(
         h.state().sent,
         [Command::SetVolume("a".into(), "mute".into())]
+    );
+}
+
+#[test]
+fn a_presentation_turns_pages() {
+    let mut m = model();
+    let t = Instant::now();
+    m.present("a", "/home/a/talk.odp".into());
+    let view = "http://127.0.0.1:1234/t/";
+    m.apply(Event::Presented("a".into(), Ok(view.into())), t);
+    m.apply(Event::Page("a".into(), "2/9".into()), t);
+    let mut h = window(m, "en");
+    h.get_by_label("Page 2 of 9");
+    press(&mut h, "Next: Living room");
+    press(&mut h, "Open the Presenter View: Living room");
+    assert_eq!(
+        h.state().sent,
+        [
+            Command::DocPage("a".into(), "next".into()),
+            Command::Open(view.into())
+        ]
     );
 }

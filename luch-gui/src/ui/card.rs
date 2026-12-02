@@ -7,7 +7,7 @@ use eframe::egui::{
 
 use super::{cast::takes_files, widgets, Draw};
 use crate::{
-    messages::Command,
+    messages::{Command, Pick},
     model::{Casting, Show},
     receivers::Receiver,
     stats::Stats,
@@ -25,7 +25,7 @@ impl Draw<'_> {
         let live = matches!(show, Some(Show::Showing(_)))
             || matches!(
                 casting,
-                Some(Casting::Media(_) | Casting::Photo | Casting::Document)
+                Some(Casting::Media(_) | Casting::Photo | Casting::Document { .. })
             );
         let p = self.p;
         widgets::card(ui, &p, live, |ui| {
@@ -185,7 +185,7 @@ impl Draw<'_> {
         let said = self.texts.t("show-file");
         ui.allocate_ui(vec2(104.0, 40.0), |ui| {
             if widgets::named(widgets::primary(ui, &self.p, &text), &said, &r.name).clicked() {
-                self.pick_files(r);
+                self.pick_files(r, Pick::Files);
             }
         });
     }

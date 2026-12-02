@@ -5,6 +5,7 @@ use eframe::egui::{self, Align, Layout, RichText, Role, Ui, WidgetInfo};
 use super::{widgets, Draw};
 use crate::{
     media::{clock, Playback, State},
+    messages::{Command, Pick},
     model::Casting,
     receivers::Receiver,
     theme::icon,
@@ -17,16 +18,23 @@ pub(super) fn takes_files(r: &Receiver) -> bool {
 
 impl Draw<'_> {
     /// Asks which files, in the desktop's dialog.
-    pub(super) fn pick_files(&mut self, r: &Receiver) {
+    pub(super) fn pick_files(&mut self, r: &Receiver, what: Pick) {
         let title = self.texts.tf("file-title", &[("name", &r.name)]);
-        self.out.extend(self.model.pick_files(&r.id, &title));
+        self.out.extend(self.model.pick_files(&r.id, what, &title));
     }
 
     pub(super) fn file_button(&mut self, ui: &mut Ui, r: &Receiver) {
         let said = self.texts.t("show-file");
         let text = format!("{}  {said}", icon::FOLDER_OPEN);
         if widgets::named(widgets::wide(ui, &text), &said, &r.name).clicked() {
-            self.pick_files(r);
+            self.pick_files(r, Pick::Files);
+        }
+        if r.able("doc") {
+            let said = self.texts.t("present-file");
+            let text = format!("{}  {said}", icon::PRESENTATION);
+            if widgets::named(widgets::wide(ui, &text), &said, &r.name).clicked() {
+                self.pick_files(r, Pick::Presentation);
+            }
         }
     }
 
@@ -47,8 +55,8 @@ impl Draw<'_> {
                 ui.label(self.texts.t("photo-on"));
                 self.stop_file(ui, r, "stop");
             }
-            Casting::Document => {
-                ui.label(self.texts.t("document-on"));
+            Casting::Document { page, presenter } => {
+                self.document(ui, r, page, presenter);
                 self.stop_file(ui, r, "stop");
             }
             Casting::Failed(why) => {
@@ -65,6 +73,41 @@ impl Draw<'_> {
                 if widgets::named(widgets::wide(ui, &close), &close, &r.name).clicked() {
                     self.model.dismiss_cast(&r.id);
                 }
+            }
+        }
+    }
+
+    /// Page turning, and the presenter view again when presenting.
+    fn document(
+        &mut self,
+        ui: &mut Ui,
+        r: &Receiver,
+        page: Option<String>,
+        presenter: Option<String>,
+    ) {
+        match page.as_deref().and_then(|p| p.split_once('/')) {
+            Some((page, pages)) => ui.label(
+                self.texts
+                    .tf("page-of", &[("page", page), ("pages", pages)]),
+            ),
+            None => ui.label(self.texts.t("document-on")),
+        };
+        ui.columns(2, |columns| {
+            let turns = [
+                (icon::BACK, self.texts.t("page-back"), false),
+                (icon::FORWARD, self.texts.t("page-next"), true),
+            ];
+            for (ui, (glyph, name, forward)) in columns.iter_mut().zip(turns) {
+                let text = format!("{glyph}  {name}");
+                if widgets::named(widgets::wide(ui, &text), &name, &r.name).clicked() {
+                    self.out.extend(self.model.turn(&r.id, forward));
+                }
+            }
+        });
+        if let Some(address) = presenter {
+            let said = self.texts.t("presenter-view");
+            if widgets::named(widgets::wide(ui, &said), &said, &r.name).clicked() {
+                self.out.push(Command::Open(address));
             }
         }
     }

@@ -10,7 +10,7 @@ use std::{collections::HashMap, time::Instant};
 
 use crate::{
     media::Volume,
-    messages::{Command, Event, ReceiverSettings, Request, SenderSettings},
+    messages::{Command, Event, Pick, ReceiverSettings, Request, SenderSettings},
     receivers::Receiver,
     update::Update,
 };
@@ -57,6 +57,8 @@ impl Model {
             Event::Paired(id, answer) => return self.code_answered(&id, answer),
             Event::Connected(id, answer) => return self.connect_answered(&id, answer),
             Event::Cast(id, answer) => return self.cast_answered(&id, answer),
+            Event::Presented(id, answer) => return self.presented(&id, answer),
+            Event::Page(id, page) => self.turned(&id, page),
             Event::Media(id, playback) => return self.media(&id, playback),
             Event::Volume(id, volume) => match volume {
                 Some(volume) => {
@@ -66,7 +68,14 @@ impl Model {
                     self.volumes.remove(&id);
                 }
             },
-            Event::Picked(id, files) => return self.cast(&id, files),
+            Event::Picked(id, Pick::Files, files) => return self.cast(&id, files),
+            Event::Picked(id, Pick::Presentation, files) => {
+                return files
+                    .into_iter()
+                    .next()
+                    .map(|file| self.present(&id, file))
+                    .unwrap_or_default()
+            }
             Event::Mirrored(id, answer) => {
                 let asks = matches!(&answer, Err(why) if self.asks_for_pairing(&id, why));
                 if !asks {

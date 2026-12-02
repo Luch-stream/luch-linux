@@ -19,6 +19,15 @@ pub struct Request {
     pub size: Option<(u32, u32)>,
 }
 
+/// What the file dialog is for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Pick {
+    /// Files to send.
+    Files,
+    /// A PDF or a presentation to present.
+    Presentation,
+}
+
 /// What luchd remembers for one receiver, and the sizes worth offering it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReceiverSettings {
@@ -63,7 +72,12 @@ pub enum Command {
     /// Whose `Stats` to read over and over.
     Watch(Vec<String>),
     /// Ask which files to send to this receiver, in the desktop's dialog with this title.
-    PickFiles(String, String),
+    PickFiles(String, Pick, String),
+    Present(String, String),
+    /// "next" or "prev" page of the document on a receiver.
+    DocPage(String, String),
+    /// Open an address in the browser.
+    Open(String),
     /// Send files or links to a receiver.
     Cast(String, Vec<String>),
     StopCast(String),
@@ -101,7 +115,11 @@ pub enum Event {
     /// Whether the desktop is dark.
     DarkDesktop(bool),
     /// The files chosen in the dialog; none when it was closed.
-    Picked(String, Vec<String>),
+    Picked(String, Pick, Vec<String>),
+    /// `Present` has answered with the presenter view's address.
+    Presented(String, Result<String, String>),
+    /// `DocPage` has answered with "page/pages".
+    Page(String, String),
     /// `Cast` has answered with what the receiver does: `media`, `photo`, `doc` or `app`.
     Cast(String, Result<String, String>),
     /// What a receiver plays, `None` when nothing.
