@@ -1,0 +1,116 @@
+# Тексты окна по-русски, словами из словаря docs/ux-review.md.
+language-name = Русский
+
+## Header
+
+app-subtitle = Показ экрана на ТВ
+header-showing = Идёт показ: { $name }
+header-showing-many = Показ на нескольких приёмниках
+header-no-service = Служба не запущена
+settings = Настройки
+back = Назад
+dismiss = Закрыть
+
+## A receiver
+
+projector = Проектор
+tv = Телевизор
+no-mirror = На этом ТВ нет Луча, поэтому экран показать нельзя
+showing = Идёт показ
+show-screen = Показать экран
+show = Показать
+source-monitor = Выбрать экран
+source-window = Одно окно
+source-virtual = Как второй экран
+source-fast169 = В формате 16:9
+more = Другие способы и настройки
+less = Свернуть
+sound-and-picture = Звук и картинка
+
+## A show
+
+starting = Запускаю показ…
+cancel = Отмена
+waiting-title = Жду вашего разрешения
+waiting-text = На этом компьютере открылось окно общего доступа к экрану. Выберите в нём, что показать.
+stat-fps = кадров/с
+stat-delay = задержка
+stat-picture = картинка
+milliseconds = ≈{ $ms } мс
+stop = Остановить показ
+failed-title = Показ остановился
+failed-text = Проверьте, что приёмник включён и в той же сети.
+failed-details = Подробности: { $reason }
+retry = Попробовать ещё раз
+close = Закрыть
+
+## A receiver's settings
+
+sound = Звук
+sound-auto = Авто
+sound-on = Без задержки
+sound-sync = Синхронно
+sound-off = Выключен
+sound-auto-hint = Если на старом ТВ звук отстаёт, картинка немного подождёт его.
+sound-on-hint = Картинка и звук идут сразу. На старых ТВ звук может отставать.
+sound-sync-hint = Картинка всегда ждёт звук: точное совпадение, но задержка больше.
+sound-off-hint = Только картинка, без звука. Задержка наименьшая.
+codec = Видеокодек
+codec-auto = Авто
+size = Размер картинки
+size-default = Обычный
+next-show = Изменения здесь действуют со следующего показа.
+
+## Pairing
+
+pair-title = Код с экрана
+pair-allow = На «{ $name }» разрешите подключение этого компьютера.
+pair-text = На «{ $name }» появились шесть цифр. Это нужно только в первый раз.
+pair-wrong = Не получилось. На «{ $name }» появится новый код.
+code = Код
+connect = Подключить
+connecting = Подключаю…
+
+## A second show
+
+second-title = Показ уже идёт
+second-text = Сейчас показ идёт на «{ $other }». Переключить на «{ $name }» или показывать на оба?
+second-switch = Переключить
+second-both = Показывать на оба
+
+## Nothing to list
+
+searching-title = Ищу приёмники…
+searching-text = Откройте Луч на телевизоре: он появится здесь.
+service-title = Служба Луча не запущена
+service-text = Без неё приёмников не видно.
+service-start = Запустить службу Луча
+
+## Settings
+
+theme = Тема
+theme-system = Как в системе
+theme-light = Светлая
+theme-dark = Тёмная
+cards = Приёмники
+cards-compact = Компактно
+cards-full = Подробно
+cards-compact-hint = Одна строка на приёмник, остальное под стрелкой.
+cards-full-hint = Все способы показа всегда на виду.
+local-audio = Звук и на этом компьютере
+local-audio-hint = Во время показа звук играет здесь и на приёмнике.
+watch-device = Следить за нагревом и батареей ТВ
+watch-device-hint = Приёмник покажет значок, когда греется. Со следующего показа.
+update-check = Проверять обновления
+update-check-hint = Сообщать о новой версии Луча.
+version = Версия { $version }
+update-latest = Это последняя версия.
+update-available = Доступна версия { $version }.
+update-check-now = Проверить
+update-install = Обновить
+update-checking = Проверяю…
+update-downloading = Скачиваю… { $percent }%
+update-installing = Устанавливаю…
+update-waiting = Установлено. Заработает, когда ничего не будет показываться.
+update-restarting = Перезапускаю…
+update-failed = Обновить не получилось: { $reason }
