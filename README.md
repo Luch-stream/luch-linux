@@ -23,8 +23,9 @@ streams the screen and sound in a few milliseconds.
 
 The first time, log out and back in once: GNOME then shows Luch in that menu. On the TV, Luch comes from
 [luch-android](https://github.com/Toxblh/luch-android). When a new version is out, the menu says **Update to …**:
-one click, and it does not interrupt a show. KDE and other desktops: *Show on TV* in the file manager's menu, or
-`luchctl` in a terminal. Steam Deck: the **Install Luch** shortcut from the site, with a panel for Game Mode (see [Steam Deck](#steam-deck)). The password is
+one click, and it does not interrupt a show. KDE and other desktops: **Luch** in the applications menu opens a window
+with the receivers, showing the screen and the settings (English, Ukrainian, Russian); *Show on TV* in the file
+manager's menu and `luchctl` in a terminal work too. Steam Deck: the **Install Luch** shortcut from the site, with a panel for Game Mode (see [Steam Deck](#steam-deck)). The password is
 for what only the system can do: missing system packages, the fast mode's permission to read the screen, network
 discovery and the firewall; say no and Luch still installs, without the fast mode.
 
@@ -41,6 +42,7 @@ Measured on an Intel Arrow Lake laptop → XGIMI MoGo 4 Laser over Wi‑Fi, full
 | `luchd` | User daemon. Finds receivers (`_luch._tcp` via Avahi), announces this machine (`_luchsrc._tcp`), keeps control channels, captures and streams, serves the D-Bus API `dev.luch.Luch1`. |
 | `luch-kms` | Small helper for the lowest-latency mode: reads the scanout framebuffer straight from KMS, converts it to NV12 with EGL shaders, encodes with VA-API. The only part that needs a capability (`CAP_SYS_ADMIN`). |
 | `luchctl` | CLI and interactive terminal screen. |
+| `luch-gui` | A window for any desktop: the receivers, showing the screen, the settings. A front-end of the D-Bus API. |
 | `luch-recv` | The other way round: this computer as a receiver. Another sender's screen (a phone, a Mac, another `luchd`) in a window, with its sound; pairs with a code like a TV ([luch-recv/README.md](luch-recv/README.md)). |
 | `luch-latency` | The latency lab: the test pattern, and the analyser of a phone's 240 fps video of both screens ([docs/latency-lab.md](docs/latency-lab.md)). |
 | `gnome-extension/` | GNOME Shell Quick Settings toggle «Luch». |
@@ -130,9 +132,10 @@ git clone https://github.com/Luch-stream/luch-linux && cd luch-linux
 ./install.sh
 ```
 
-In a checkout, `install.sh` builds and installs `luchd`, `luchctl`, `luch-kms` and `luch-recv` into `~/.cargo/bin`, grants
+In a checkout, `install.sh` builds and installs `luchd`, `luchctl`, `luch-kms`, `luch-recv` and `luch-gui` into `~/.cargo/bin`, grants
 `luch-kms` `CAP_SYS_ADMIN` (asks for sudo), installs and starts the `luchd` user service,
-installs the GNOME extension and puts *Show on TV* into the file managers (below). Log out and back in once so
+installs the GNOME extension, adds the window to the applications menu and puts *Show on TV* into the file
+managers (below). Log out and back in once so
 GNOME Shell loads the extension.
 
 Manual steps, if you prefer:
