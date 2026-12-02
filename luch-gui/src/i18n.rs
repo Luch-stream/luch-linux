@@ -1,6 +1,8 @@
 //! The window's texts, in Fluent files under lang/. Only the window is translated: luchd's own words (the reason a
 //! show failed) stay as luchd says them.
 
+use std::sync::LazyLock;
+
 use fluent_bundle::{FluentArgs, FluentBundle, FluentResource};
 use unic_langid::LanguageIdentifier;
 
@@ -28,6 +30,17 @@ fn bundle(code: &str) -> FluentBundle<FluentResource> {
     bundle.set_use_isolating(false);
     bundle.add_resource(resource).expect("no id twice");
     bundle
+}
+
+/// Each bundled language's code and its own name, as its file gives it.
+pub fn names() -> &'static [(&'static str, String)] {
+    static NAMES: LazyLock<Vec<(&str, String)>> = LazyLock::new(|| {
+        LANGUAGES
+            .iter()
+            .map(|(code, _)| (*code, Texts::new(code).t("language-name")))
+            .collect()
+    });
+    &NAMES
 }
 
 /// The code of a bundled language, if `code` is one.
@@ -66,6 +79,11 @@ impl Texts {
             chosen: bundle(code),
             english: bundle("en"),
         }
+    }
+
+    /// The language chosen in the window, else the system's.
+    pub fn chosen(choice: Option<&str>) -> Texts {
+        choice.map_or_else(Texts::system, Texts::new)
     }
 
     pub fn system() -> Texts {

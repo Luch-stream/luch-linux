@@ -4,6 +4,7 @@ use eframe::egui::{vec2, Align, Button, Layout, RichText, Role, Stroke, Ui, Widg
 
 use super::{widgets, Draw};
 use crate::{
+    i18n,
     messages::{Command, SenderSettings},
     prefs::Look,
     theme::{bold, icon},
@@ -22,6 +23,8 @@ impl Draw<'_> {
         let p = self.p;
         widgets::card(ui, &p, false, |ui| {
             self.theme(ui);
+            ui.separator();
+            self.language(ui);
             ui.separator();
             ui.label(RichText::new(self.texts.t("cards")).family(bold()));
             let names = [self.texts.t("cards-compact"), self.texts.t("cards-full")];
@@ -68,6 +71,22 @@ impl Draw<'_> {
                 }
             });
         });
+    }
+
+    /// Every language under its own name, so it can be found from any other.
+    fn language(&mut self, ui: &mut Ui) {
+        let languages = i18n::names();
+        let mut names = vec![self.texts.t("language-system")];
+        names.extend(languages.iter().map(|(_, name)| name.clone()));
+        let current = self.view.prefs.language;
+        let mut chosen = languages
+            .iter()
+            .position(|(code, _)| Some(*code) == current)
+            .map_or(0, |i| i + 1);
+        let label = RichText::new(self.texts.t("language")).family(bold());
+        if widgets::combo(ui, "language", label, &names, &mut chosen) {
+            self.view.prefs.language = chosen.checked_sub(1).map(|i| languages[i].0);
+        }
     }
 
     fn sender(&mut self, ui: &mut Ui) {

@@ -269,3 +269,13 @@ fn every_state_draws_in_every_language() {
         }
     }
 }
+
+#[test]
+fn the_language_is_chosen_in_settings() {
+    let mut h = window(model(), "en");
+    press(&mut h, "Settings");
+    h.get_by_role(Role::ComboBox).click();
+    h.run_steps(3);
+    press(&mut h, "Українська");
+    assert_eq!(h.state().view.prefs.language, Some("uk"));
+}

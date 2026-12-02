@@ -43,7 +43,7 @@ impl App {
                 prefs: saved,
                 ..View::default()
             },
-            texts: Texts::system(),
+            texts: Texts::chosen(saved.language),
             worker: Worker::start(move || ctx.request_repaint()),
             logo: theme::logo(&cc.egui_ctx),
         }
@@ -95,6 +95,9 @@ impl App {
     fn keep_prefs(&mut self) {
         if self.view.prefs == self.saved {
             return;
+        }
+        if self.view.prefs.language != self.saved.language {
+            self.texts = Texts::chosen(self.view.prefs.language);
         }
         self.saved = self.view.prefs;
         if let Some(file) = &self.prefs_file {
