@@ -12,7 +12,7 @@ use luch_gui::{
     receivers::Row,
     worker::{serve, Events},
 };
-use zbus::{object_server::SignalEmitter, Connection};
+use zbus::{fdo, object_server::SignalEmitter, Connection};
 
 const PATH: &str = "/dev/luch/Luch1";
 
@@ -22,26 +22,66 @@ struct State {
     calls: Vec<String>,
     mirroring: bool,
     stats: String,
+    /// The code the receiver shows; `None` once paired (or never asked to be).
+    code: Option<&'static str>,
 }
 
 type Shared = Arc<Mutex<State>>;
 
 struct FakeLuchd(Shared);
 
+fn asks_for_pairing(id: &str) -> fdo::Error {
+    fdo::Error::AccessDenied(format!(
+        "TV asks for pairing: enter the code it shows (`luchctl pair {id}`)"
+    ))
+}
+
 #[zbus::interface(name = "dev.luch.Luch1")]
 impl FakeLuchd {
     fn refresh(&self) {}
 
-    fn mirror(&self, id: &str, source: &str) {
+    fn mirror(&self, id: &str, source: &str) -> fdo::Result<()> {
         let mut state = self.0.lock().unwrap();
         state.calls.push(format!("Mirror {id} {source}"));
+        if state.code.is_some() {
+            return Err(asks_for_pairing(id));
+        }
         state.mirroring = true;
+        Ok(())
     }
 
-    fn mirror_sized(&self, id: &str, source: &str, width: u32, height: u32) {
-        self.mirror(id, source);
+    fn mirror_sized(&self, id: &str, source: &str, width: u32, height: u32) -> fdo::Result<()> {
+        self.mirror(id, source)?;
         let mut state = self.0.lock().unwrap();
         state.calls.push(format!("sized {width}x{height}"));
+        Ok(())
+    }
+
+    fn connect(&self, id: &str) -> fdo::Result<String> {
+        let mut state = self.0.lock().unwrap();
+        state.calls.push(format!("Connect {id}"));
+        match state.code {
+            Some(_) => Err(asks_for_pairing(id)),
+            None => Ok("{}".into()),
+        }
+    }
+
+    fn disconnect(&self, id: &str) {
+        self.0
+            .lock()
+            .unwrap()
+            .calls
+            .push(format!("Disconnect {id}"));
+    }
+
+    fn pair(&self, id: &str, code: &str) -> fdo::Result<String> {
+        let mut state = self.0.lock().unwrap();
+        state.calls.push(format!("Pair {id} {code}"));
+        if state.code != Some(code) {
+            return Err(fdo::Error::Failed("wrong code".into()));
+        }
+        state.code = None;
+        Ok("{}".into())
     }
 
     fn stop_mirror(&self, id: &str) {
@@ -237,5 +277,49 @@ async fn shows_until_stopped() {
     assert_eq!(
         rig.fake.lock().unwrap().calls,
         ["Mirror tv fast", "sized 1280x720", "StopMirror tv"]
+    );
+}
+
+#[tokio::test]
+async fn pairs_before_the_first_show() {
+    let mut rig = Rig::new().await;
+    rig.fake.lock().unwrap().code = Some("123456");
+    rig.until("the list", |m, _| m.receivers.len() == 1).await;
+
+    let request = rig.model.request("tv", "monitor");
+    let commands = rig.model.start(request);
+    rig.send(commands);
+    rig.until("the question for the code", |m, _| m.pairing.is_some())
+        .await;
+
+    let commands = rig.model.send_code("000000");
+    rig.send(commands);
+    rig.until("the wrong code, and a new one asked for", |m, fake| {
+        m.pairing
+            .as_ref()
+            .is_some_and(|p| p.error.as_deref() == Some("wrong code"))
+            && fake
+                .lock()
+                .unwrap()
+                .calls
+                .contains(&"Connect tv".to_string())
+    })
+    .await;
+
+    let commands = rig.model.send_code("123456");
+    rig.send(commands);
+    rig.until("the show asked for", |m, fake| {
+        m.pairing.is_none() && fake.lock().unwrap().mirroring
+    })
+    .await;
+    assert_eq!(
+        rig.fake.lock().unwrap().calls,
+        [
+            "Mirror tv monitor",
+            "Pair tv 000000",
+            "Connect tv",
+            "Pair tv 123456",
+            "Mirror tv monitor"
+        ]
     );
 }

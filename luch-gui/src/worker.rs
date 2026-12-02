@@ -178,6 +178,18 @@ async fn run(luchd: LuchProxy<'static>, command: Command, events: Events) {
             }
             list(luchd, events).await;
         }
+        Command::Pair { id, code } => {
+            let answer = luchd.pair(&id, &code).await;
+            events.send(Event::Paired(id, answer.map(drop).map_err(words)));
+        }
+        // Refused with "asks for pairing" while the receiver shows its new code: that is the point.
+        Command::Connect(id) => {
+            let _ = luchd.connect(&id).await;
+        }
+        // Fails when there is nothing to drop any more, which is as good.
+        Command::Disconnect(id) => {
+            let _ = luchd.disconnect(&id).await;
+        }
         _ => {}
     }
 }
