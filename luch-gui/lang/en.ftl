@@ -88,6 +88,8 @@ searching-text = Open Luch on the TV: it will appear here.
 service-title = The Luch service is not running
 service-text = Without it no receivers can be seen.
 service-start = Start the Service
+fast-off = After the update the fast mode is off until allowed again.
+fast-allow = Allow (asks for the password)
 
 ## Settings
 

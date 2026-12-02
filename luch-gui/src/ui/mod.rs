@@ -97,8 +97,27 @@ impl Draw<'_> {
         if self.nothing_to_list(ui) {
             return;
         }
+        self.fast_mode_off(ui);
         for receiver in self.model.receivers.clone() {
             self.receiver(ui, &receiver);
+        }
+    }
+
+    /// An update replaced the fast mode's helper, which lost its right with it.
+    fn fast_mode_off(&mut self, ui: &mut Ui) {
+        let Some(kms) = self.model.update.setcap.clone() else {
+            return;
+        };
+        widgets::note(
+            ui,
+            self.p.accent_wash,
+            self.p.accent_text,
+            icon::WARNING,
+            &self.texts.t("fast-off"),
+            &[],
+        );
+        if widgets::wide(ui, &self.texts.t("fast-allow")).clicked() {
+            self.out.push(Command::AllowFastMode(kms));
         }
     }
 

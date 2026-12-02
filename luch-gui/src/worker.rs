@@ -340,6 +340,13 @@ async fn run(luchd: LuchProxy<'static>, command: Command, events: Events) {
         Command::CheckUpdate => told(luchd.check_update().await, &events),
         Command::InstallUpdate => told(luchd.install_update().await, &events),
         Command::StartService => start_service(&events),
+        Command::AllowFastMode(path) => {
+            match tokio::task::spawn_blocking(move || allow_fast_mode(&path)).await {
+                Ok(Ok(())) => settings(luchd, events).await,
+                Ok(Err(why)) => events.send(Event::Error(why)),
+                Err(e) => events.send(Event::Error(e.to_string())),
+            }
+        }
         // The loop keeps it.
         Command::Watch(_) => {}
     }
@@ -351,6 +358,22 @@ fn told(answer: zbus::Result<String>, events: &Events) {
         Ok(json) => events.send(Event::Update(Update::parse(&json))),
         Err(e) => events.send(Event::Error(words(e))),
     }
+}
+
+/// `pkexec` wants the full path of `setcap`, which a desktop's PATH often lacks (as the GNOME menu does it).
+fn allow_fast_mode(kms: &str) -> Result<(), String> {
+    let setcap = ["/usr/sbin/setcap", "/sbin/setcap", "/usr/bin/setcap"]
+        .into_iter()
+        .find(|path| std::path::Path::new(path).exists())
+        .ok_or("setcap is not installed")?;
+    let done = std::process::Command::new("pkexec")
+        .args([setcap, "cap_sys_admin+ep", kms])
+        .output()
+        .map_err(|e| format!("pkexec: {e}"))?;
+    if done.status.success() {
+        return Ok(());
+    }
+    Err(String::from_utf8_lossy(&done.stderr).trim().into())
 }
 
 /// luchd is a user service (contrib/luchd.service). Its coming up is `presence`'s news.

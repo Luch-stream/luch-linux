@@ -299,3 +299,17 @@ fn a_failed_pairing_says_why_and_offers_another_try() {
     press(&mut h, "Try Again");
     assert_eq!(h.state().sent, [Command::Connect("a".into())]);
 }
+
+#[test]
+fn after_an_update_the_fast_mode_is_asked_for_and_not_used() {
+    let mut m = model();
+    let kms = "/home/a/.local/bin/luch-kms";
+    let update = Update::parse(&format!(r#"{{"current":"0.5.2","setcap":"{kms}"}}"#));
+    m.apply(Event::Update(update), Instant::now());
+    let mut h = window(m, "en");
+    h.query_all_by_label("Show").next().unwrap().click();
+    h.run_steps(3);
+    assert_eq!(h.state().sent, [Command::Mirror(request("a", "monitor"))]);
+    press(&mut h, "Allow (asks for the password)");
+    assert_eq!(h.state().sent[1..], [Command::AllowFastMode(kms.into())]);
+}

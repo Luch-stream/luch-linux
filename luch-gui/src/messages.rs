@@ -52,6 +52,8 @@ pub enum Command {
     CheckUpdate,
     InstallUpdate,
     StartService,
+    /// Gives the `luch-kms` at this path its right again, through polkit's password dialog.
+    AllowFastMode(String),
     /// Whose `Stats` to read over and over.
     Watch(Vec<String>),
 }

@@ -9,6 +9,8 @@ pub struct Update {
     pub can_install: bool,
     pub how: String,
     pub state: State,
+    /// The path of a `luch-kms` an update replaced: the fast mode needs `setcap` on it again.
+    pub setcap: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -44,6 +46,7 @@ impl Update {
             can_install: v["can_install"] == true,
             how: text("how"),
             state,
+            setcap: Some(text("setcap")).filter(|path| !path.is_empty()),
         }
     }
 }
@@ -60,6 +63,13 @@ mod tests {
         assert_eq!((u.current.as_str(), u.latest.as_str()), ("0.5.1", "0.5.2"));
         assert!(u.available && u.can_install);
         assert_eq!(u.state, State::Downloading(40));
+    }
+
+    #[test]
+    fn a_replaced_helper_waits_for_its_right() {
+        let u = Update::parse(r#"{"setcap":"/home/a/.local/bin/luch-kms"}"#);
+        assert_eq!(u.setcap.as_deref(), Some("/home/a/.local/bin/luch-kms"));
+        assert_eq!(Update::parse(r#"{"setcap":""}"#).setcap, None);
     }
 
     #[test]

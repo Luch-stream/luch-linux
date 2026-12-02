@@ -42,10 +42,13 @@ impl Draw<'_> {
         });
     }
 
-    /// The source the main button shows: the quickest this computer has.
+    /// The source the main button shows: the quickest this computer has that works now.
     fn main_source(&self) -> Option<String> {
+        // Without its right the fast mode's helper cannot read the screen.
+        let fast = self.model.update.setcap.is_none();
         ["fast", "monitor"]
             .into_iter()
+            .filter(|s| fast || *s != "fast")
             .find(|s| self.model.sources.iter().any(|have| have == s))
             .map(String::from)
             .or_else(|| self.model.sources.first().cloned())
