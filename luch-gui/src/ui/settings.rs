@@ -18,6 +18,7 @@ impl Draw<'_> {
         self.receive_here(ui);
         self.web_settings(ui);
         self.version(ui);
+        self.report_card(ui);
     }
 
     /// The window's own choices.

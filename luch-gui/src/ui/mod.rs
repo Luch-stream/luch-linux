@@ -8,6 +8,7 @@ mod direct;
 mod empty;
 mod header;
 mod manage;
+mod report;
 mod search;
 mod settings;
 mod web;
@@ -39,6 +40,8 @@ pub struct View {
     pub seek: Option<(String, f64)>,
     /// The receiver a link is being typed for, and the link.
     pub link: Option<(String, String)>,
+    /// What happened, while the report dialog is open.
+    pub report: Option<String>,
     pub direct_open: bool,
     /// "TV not listed?" is open.
     pub find_open: bool,
@@ -105,6 +108,7 @@ pub fn draw(
     d.dialogs(ui.ctx());
     d.add_dialog(ui.ctx());
     d.direct_dialog(ui.ctx());
+    d.report_dialog(ui.ctx());
     d.browser_asks(ui.ctx());
     d.out
 }

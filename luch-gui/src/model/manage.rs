@@ -5,6 +5,7 @@ use crate::{
     direct::{Status, Step},
     known::{Info, Known},
     messages::Command,
+    report::{Report, Written},
     search::Search,
 };
 
@@ -16,6 +17,27 @@ impl Model {
             .filter(|k| !k.online && (!k.wake.is_empty() || k.hint.is_some()))
             .filter(|k| self.receivers.iter().all(|r| r.id != k.id))
             .collect()
+    }
+
+    pub fn write_report(&mut self, what: &str) -> Vec<Command> {
+        self.report = Some(Report::Writing);
+        vec![Command::Report(what.into())]
+    }
+
+    pub fn send_report(&mut self) -> Vec<Command> {
+        let Some(Report::Written(written)) = self.report.clone() else {
+            return Vec::new();
+        };
+        let path = written.path.clone();
+        self.report = Some(Report::Sending(written));
+        vec![Command::SendReport(path)]
+    }
+
+    pub(super) fn reported(&mut self, answer: Result<Written, String>) {
+        self.report = Some(match answer {
+            Ok(written) => Report::Written(written),
+            Err(why) => Report::Failed(why),
+        });
     }
 
     pub fn set_receiving(&mut self, on: bool) -> Vec<Command> {

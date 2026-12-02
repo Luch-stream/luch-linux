@@ -70,6 +70,8 @@ pub trait Luch {
         address: &str,
         code: &str,
     ) -> zbus::Result<()>;
+    fn report(&self, text: &str, keep_names: bool) -> zbus::Result<String>;
+    fn send_report(&self, path: &str) -> zbus::Result<String>;
     fn direct_offers(&self) -> zbus::Result<String>;
     fn direct_status(&self) -> zbus::Result<String>;
     fn direct(&self, key: &str) -> zbus::Result<String>;

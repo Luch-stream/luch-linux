@@ -159,6 +159,20 @@ web-same-code = Allow it only if its page shows the same code.
 allow = Allow
 deny = Don't Allow
 
+## Reporting
+
+report = Report a Problem…
+report-title = Report a Problem
+report-text = What happened? Names and addresses are replaced in the file.
+report-write = Make the File
+report-writing = Collecting what is needed…
+report-written = The file is in { $path }. Nothing was sent.
+report-folder = Open the Folder
+report-send-hint = Only if you press it: the developers get the file.
+report-send = Send to the Developers
+report-sending = Sending…
+report-sent = Sent. Its number is { $number }.
+
 ## Pairing
 
 pair-title = Code on the screen

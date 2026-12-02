@@ -24,6 +24,7 @@ use crate::{
     messages::{Command, Event, Pick, ReceiverSettings, SenderSettings},
     pairing::Step,
     receivers::{self, Receiver},
+    report::{self, Written},
     search::Search,
     sizes,
     stats::Stats,
@@ -452,6 +453,17 @@ async fn run(luchd: LuchProxy<'static>, command: Command, events: Events) {
         }
         // The loop keeps it.
         Command::Watch(_) => {}
+        // Names and addresses are replaced in it, as by default in the GNOME menu and `luchctl report`.
+        Command::Report(what) => {
+            let answer = luchd.report(&what, false).await;
+            let answer = answer.map(|json| Written::parse(&json)).map_err(words);
+            events.send(Event::Reported(answer));
+        }
+        Command::SendReport(path) => {
+            let answer = luchd.send_report(&path).await;
+            let answer = answer.map(|json| report::number(&json)).map_err(words);
+            events.send(Event::ReportSent(answer));
+        }
         Command::LoadReceiving => {
             if let Ok(on) = tokio::task::spawn_blocking(receiving).await {
                 events.send(Event::Receiving(on));

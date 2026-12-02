@@ -159,6 +159,20 @@ web-same-code = Разрешайте, только если на его стра
 allow = Разрешить
 deny = Не разрешать
 
+## Reporting
+
+report = Сообщить о проблеме…
+report-title = Сообщить о проблеме
+report-text = Что случилось? Названия и адреса в файле заменяются.
+report-write = Создать файл
+report-writing = Собираю нужное…
+report-written = Файл лежит в { $path }. Ничего не отправлено.
+report-folder = Открыть папку
+report-send-hint = Только если нажмёте: разработчики получат файл.
+report-send = Отправить разработчикам
+report-sending = Отправляю…
+report-sent = Отправлено. Номер отчёта: { $number }.
+
 ## Pairing
 
 pair-title = Код с экрана

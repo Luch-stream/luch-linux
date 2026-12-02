@@ -7,6 +7,7 @@ use crate::{
     media::{Playback, Volume},
     pairing::Step,
     receivers::Receiver,
+    report::Written,
     search::Search,
     stats::Stats,
     update::Update,
@@ -89,6 +90,10 @@ pub enum Command {
     MediaCommand(String, String),
     /// What a receiver plays now.
     LoadMedia(String),
+    /// Write a report file saying what happened.
+    Report(String),
+    /// Send the report at this path to the developers.
+    SendReport(String),
     /// This computer as a receiver: luch-recv's user service.
     LoadReceiving,
     SetReceiving(bool),
@@ -154,6 +159,9 @@ pub enum Event {
     Cast(String, Result<String, String>),
     /// What a receiver plays, `None` when nothing.
     Media(String, Option<Playback>),
+    Reported(Result<Written, String>),
+    /// With the report's number.
+    ReportSent(Result<String, String>),
     /// Whether this computer receives; `None` where luch-recv is not installed.
     Receiving(Option<bool>),
     /// The web receiver's address (`None` without a network) and its browsers.

@@ -18,6 +18,7 @@ use crate::{
     media::Volume,
     messages::{Command, Event, Pick, ReceiverSettings, Request, SenderSettings},
     receivers::Receiver,
+    report::Report,
     search::Search,
     update::Update,
     web::Browser,
@@ -49,6 +50,7 @@ pub struct Model {
     shows: HashMap<String, Show>,
     casts: HashMap<String, Casting>,
     pub volumes: HashMap<String, Volume>,
+    pub report: Option<Report>,
     pub receiving: Option<bool>,
     pub web_url: Option<String>,
     pub browsers: Vec<Browser>,
@@ -83,6 +85,13 @@ impl Model {
             Event::Connected(id, answer) => return self.connect_answered(&id, answer),
             Event::Cast(id, answer) => return self.cast_answered(&id, answer),
             Event::Presented(id, answer) => return self.presented(&id, answer),
+            Event::Reported(answer) => self.reported(answer),
+            Event::ReportSent(answer) => {
+                self.report = Some(match answer {
+                    Ok(number) => Report::Sent(number),
+                    Err(why) => Report::Failed(why),
+                });
+            }
             Event::Receiving(on) => self.receiving = on,
             Event::Web(url, browsers) => {
                 (self.web_url, self.browsers) = (url, browsers);

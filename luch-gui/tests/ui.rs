@@ -15,6 +15,7 @@ use luch_gui::{
     pairing::Step,
     prefs::Look,
     receivers::Receiver,
+    report::Written,
     stats::Stats,
     theme,
     ui::{draw, View},
@@ -625,5 +626,30 @@ fn receiving_on_this_computer_is_switched() {
     assert_eq!(
         h.state().sent,
         [Command::LoadReceiving, Command::SetReceiving(true)]
+    );
+}
+
+#[test]
+fn a_report_is_written_and_sent_only_when_asked() {
+    let mut h = window(model(), "en");
+    press(&mut h, "Settings");
+    h.set_size(eframe::egui::vec2(460.0, 1400.0));
+    h.run_steps(2);
+    press(&mut h, "Report a Problem…");
+    press(&mut h, "Make the File");
+    let written = Written {
+        path: "/home/a/Downloads/r.zip".into(),
+        can_send: true,
+    };
+    let t = Instant::now();
+    h.state_mut().model.apply(Event::Reported(Ok(written)), t);
+    h.run_steps(3);
+    press(&mut h, "Send to the Developers");
+    assert_eq!(
+        h.state().sent[1..],
+        [
+            Command::Report(String::new()),
+            Command::SendReport("/home/a/Downloads/r.zip".into())
+        ]
     );
 }
