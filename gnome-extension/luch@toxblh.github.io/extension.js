@@ -51,6 +51,7 @@ const IFACE = `<node>
     <method name="RemoveFromGroup"><arg name="id" type="s" direction="in"/></method>
     <property name="WebUrl" type="s" access="read"/>
     <property name="Quiet" type="s" access="readwrite"/>
+    <property name="DefaultAudioFormat" type="s" access="readwrite"/>
     <property name="WatchDevice" type="b" access="readwrite"/>
     <property name="LocalInStep" type="b" access="readwrite"/>
     <property name="Update" type="s" access="read"/>
@@ -102,6 +103,8 @@ const T = RU ? {
     choosePresentation: 'Презентация для показа (PDF, ODP, PPTX)',
     quiet: 'Не беспокоить при показе:',
     quietModes: {ask: 'Спросить при первом показе', on: 'Всегда', off: 'Никогда'},
+    soundFormat: 'Формат звука:',
+    soundFormats: {auto: 'Авто (как просит приёмник)', opus: 'Opus (сжатый)', pcm: 'PCM (без сжатия)'},
     quietTitle: 'Скрыть уведомления на время показа?',
     quietBody: 'Их увидят все, кто смотрит на экран. Ответ запомнится до выхода из сеанса.',
     quietHide: 'Скрыть',
@@ -182,6 +185,8 @@ const T = RU ? {
     choosePresentation: 'A presentation to show (PDF, ODP, PPTX)',
     quiet: 'Do not disturb while presenting:',
     quietModes: {ask: 'Ask the first time', on: 'Always', off: 'Never'},
+    soundFormat: 'Sound format:',
+    soundFormats: {auto: 'Auto (as the receiver asks)', opus: 'Opus (compressed)', pcm: 'PCM (uncompressed)'},
     quietTitle: 'Hide notifications while presenting?',
     quietBody: 'Everyone looking at the screen would see them. The answer holds until you log out.',
     quietHide: 'Hide them',
@@ -801,11 +806,13 @@ class LuchToggle extends QuickMenuToggle {
 
         // The settings and the rarely used, out of the way: do not disturb, watching the TV, the web receiver's address.
         const mode = this._proxy?.Quiet;
+        const format = this._proxy?.DefaultAudioFormat; // null from a luchd without it
         const watch = this._proxy?.WatchDevice; // null from a luchd without it
         const url = this._proxy?.WebUrl ?? '';
         const receiving = this._receiving;
         const checkUpdates = this._proxy?.UpdateCheck; // null from a luchd without updates
-        if (mode || typeof watch === 'boolean' || url || receiving !== null || typeof checkUpdates === 'boolean') {
+        if (mode || format || typeof watch === 'boolean' || url || receiving !== null ||
+            typeof checkUpdates === 'boolean') {
             const more = new PopupMenu.PopupSubMenuMenuItem(T.more, true);
             more.icon.icon_name = 'view-more-symbolic';
             // This computer as a receiver too (luch-recv): another device's screen and sound shown here.
@@ -813,7 +820,7 @@ class LuchToggle extends QuickMenuToggle {
                 const item = new PopupMenu.PopupSwitchMenuItem(T.receive, receiving);
                 item.connect('toggled', (_item, on) => this._setReceive(on));
                 more.menu.addMenuItem(item);
-                if (mode || typeof watch === 'boolean' || url || typeof checkUpdates === 'boolean')
+                if (mode || format || typeof watch === 'boolean' || url || typeof checkUpdates === 'boolean')
                     more.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
             }
             // Do not disturb while presenting or mirroring: the three choices in sight, the one in use marked.
@@ -826,9 +833,22 @@ class LuchToggle extends QuickMenuToggle {
                     item.setOrnament(each === mode ? PopupMenu.Ornament.DOT : PopupMenu.Ornament.NONE);
                 }
             }
+            // The sound as Opus or raw PCM for every receiver (`luchctl audio format <f> <r>` for one); from the next
+            // show on. Auto: each receiver's own order.
+            if (format) {
+                if (mode)
+                    more.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+                more.menu.addMenuItem(new PopupMenu.PopupMenuItem(T.soundFormat, {reactive: false}));
+                for (const each of ['auto', 'opus', 'pcm']) {
+                    const item = more.menu.addAction(T.soundFormats[each], () => {
+                        this._proxy.DefaultAudioFormat = each;
+                    });
+                    item.setOrnament(each === format ? PopupMenu.Ornament.DOT : PopupMenu.Ornament.NONE);
+                }
+            }
             // Off by default: a hot TV then shows no badge over the picture (PROTOCOL.md 5); from the next start on.
             if (typeof watch === 'boolean') {
-                if (mode)
+                if (mode || format)
                     more.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
                 const item = new PopupMenu.PopupSwitchMenuItem(T.watchDevice, watch);
                 item.connect('toggled', (_item, on) => {
@@ -838,7 +858,7 @@ class LuchToggle extends QuickMenuToggle {
             }
             // The daily look for a new version (luchd asks GitHub, nothing about this computer goes with it).
             if (typeof checkUpdates === 'boolean') {
-                if (mode && typeof watch !== 'boolean') // next to the other switch, else after the choices
+                if ((mode || format) && typeof watch !== 'boolean') // next to the other switch, else after the choices
                     more.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
                 const item = new PopupMenu.PopupSwitchMenuItem(U.check, checkUpdates);
                 item.connect('toggled', (_item, on) => {
@@ -848,7 +868,7 @@ class LuchToggle extends QuickMenuToggle {
             }
             // Built-in web receiver: the URL for the TV; opening it on the PC is a quick test.
             if (url) {
-                if (mode || typeof watch === 'boolean' || typeof checkUpdates === 'boolean')
+                if (mode || format || typeof watch === 'boolean' || typeof checkUpdates === 'boolean')
                     more.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
                 more.menu.addMenuItem(new PopupMenu.PopupMenuItem(T.web, {reactive: false}));
                 const item = new PopupMenu.PopupMenuItem(url, {reactive: false});

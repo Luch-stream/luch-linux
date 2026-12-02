@@ -163,8 +163,8 @@ pairs again; a receiver with another certificate under a paired TV's id is refus
 
 **GNOME:** Quick Settings → **Luch**. A tap mirrors the whole screen in `fast` mode to the last or
 only receiver; the arrow opens the list with all modes. While mirroring, the toggle shows the
-estimated latency, and the list starts with **Stop mirroring to …**; do not disturb and the web receiver's address
-are under **More**. A refusal is told in plain words with what to do (`plain.js`). **Show on several TVs…**
+estimated latency, and the list starts with **Stop mirroring to …**; do not disturb, the sound format (Auto, Opus or
+raw PCM) and the web receiver's address are under **More**. A refusal is told in plain words with what to do (`plain.js`). **Show on several TVs…**
 (with two receivers or more) offers *This screen on all TVs*, *Music in every room* and *Screen here, sound there*
 with every TV ticked; while it plays, its item lists the TVs with **Remove …**, says how far behind the screen they
 are, and has **Add …** for the others (`luchctl group add|remove` too). **This computer plays in step** (on by
@@ -187,6 +187,7 @@ luchctl stats                             # live latency, fps, bitrate
 luchctl stop
 luchctl info                              # the receiver's Android and what works worse on it
 luchctl audio sync                        # sound: auto | on | off | sync (per receiver, remembered)
+luchctl audio format pcm                  # the sound as raw PCM (or opus | auto); `audio format pcm <r>`: one receiver
 luchctl pair                              # type the code the TV shows; luchctl paired, luchctl forget <tv>
 luchctl web                               # browsers allowed to watch through the web receiver
 luchctl reports                           # crash and error reports the receivers handed over
