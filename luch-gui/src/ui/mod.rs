@@ -4,6 +4,7 @@ mod card;
 mod cast;
 mod details;
 mod dialogs;
+mod direct;
 mod empty;
 mod header;
 mod manage;
@@ -37,6 +38,7 @@ pub struct View {
     pub seek: Option<(String, f64)>,
     /// The receiver a link is being typed for, and the link.
     pub link: Option<(String, String)>,
+    pub direct_open: bool,
     /// "TV not listed?" is open.
     pub find_open: bool,
     /// The address being typed to add a receiver, and whether it was sent.
@@ -101,12 +103,14 @@ pub fn draw(
     d.drops(ui.ctx());
     d.dialogs(ui.ctx());
     d.add_dialog(ui.ctx());
+    d.direct_dialog(ui.ctx());
     d.out
 }
 
 impl Draw<'_> {
     fn page(&mut self, ui: &mut Ui) {
         self.error(ui);
+        self.direct_status(ui);
         if self.view.settings {
             // Without luchd there is nothing to set.
             if self.model.service == Some(true) {

@@ -6,6 +6,7 @@ use std::time::Instant;
 use eframe::egui::{accesskit::Role, Ui};
 use egui_kittest::{kittest::Queryable, Harness};
 use luch_gui::{
+    direct::{Offers, Status},
     i18n::{Texts, LANGUAGES},
     known::{Info, Known},
     media::{Playback, Volume},
@@ -557,4 +558,34 @@ fn a_tv_not_listed_is_searched_for_or_added() {
     h.state_mut().model.apply(failed, Instant::now());
     h.run_steps(3);
     h.get_by_label("Could not add it: no answer");
+}
+
+#[test]
+fn a_direct_connection_says_what_it_leaves_and_can_be_left() {
+    let mut h = window(model(), "en");
+    press(&mut h, "TV not listed?");
+    h.set_size(eframe::egui::vec2(460.0, 1400.0));
+    h.run_steps(2);
+    press(&mut h, "Connect Directly (Wi-Fi Direct)…");
+    let offers = Offers {
+        tvs: vec![("0b6f1c2a".into(), "Projector".into())],
+        leaves: Some("Home".into()),
+    };
+    let t = Instant::now();
+    h.state_mut().model.apply(Event::DirectOffers(offers), t);
+    h.run_steps(3);
+    h.get_by_label("This computer leaves \"Home\" while it is on the TV's network.");
+    press(&mut h, "Projector");
+    let on = Status::parse(r#"{"step":"on","name":"Projector","ssid":"DIRECT-ab"}"#);
+    h.state_mut().model.apply(Event::Direct(on), t);
+    h.run_steps(3);
+    press(&mut h, "Leave the TV's Network");
+    assert_eq!(
+        h.state().sent,
+        [
+            Command::LoadDirect,
+            Command::Direct("0b6f1c2a".into()),
+            Command::DirectOff
+        ]
+    );
 }

@@ -131,6 +131,21 @@ rung-qr = The QR code (camera)
 rung-direct = Direct connection
 search-sound-hint = On the TV, choose "Say the address by sound".
 
+## Direct
+
+direct-button = Connect Directly (Wi-Fi Direct)…
+direct-title = Direct Connection
+direct-text = For when no network joins this computer and the TV: the TV makes its own Wi-Fi network.
+direct-leaves = This computer leaves "{ $network }" while it is on the TV's network.
+direct-none = No TV nearby offers it. Open Luch on the TV, with Bluetooth on.
+direct-looking = Listening over Bluetooth…
+direct-opening = Talking to the TV over Bluetooth…
+direct-asking = Allow the connection on the TV.
+direct-joining = Joining the TV's network…
+direct-on = On the TV's network "{ $network }".
+direct-failed = The direct connection failed: { $reason }
+direct-off = Leave the TV's Network
+
 ## Pairing
 
 pair-title = Code on the screen

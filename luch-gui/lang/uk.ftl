@@ -131,6 +131,21 @@ rung-qr = QR-код (камера)
 rung-direct = Пряме підключення
 search-sound-hint = На телевізорі виберіть «Сказати адресу звуком».
 
+## Direct
+
+direct-button = Пряме підключення (Wi-Fi Direct)…
+direct-title = Пряме підключення
+direct-text = Коли спільної мережі між комп’ютером і телевізором нема: телевізор створює власну Wi-Fi мережу.
+direct-leaves = Поки комп’ютер у мережі телевізора, він вийде з «{ $network }».
+direct-none = Поруч нема телевізора, який це вміє. Відкрийте Luch на телевізорі з увімкненим Bluetooth.
+direct-looking = Слухаю по Bluetooth…
+direct-opening = Домовляюся з телевізором по Bluetooth…
+direct-asking = Дозвольте підключення на телевізорі.
+direct-joining = Заходжу в мережу телевізора…
+direct-on = У мережі телевізора «{ $network }».
+direct-failed = Пряме підключення не вдалося: { $reason }
+direct-off = Вийти з мережі телевізора
+
 ## Pairing
 
 pair-title = Код з екрана

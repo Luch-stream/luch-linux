@@ -31,6 +31,10 @@ impl Draw<'_> {
         if clicked {
             self.out.extend(self.model.find());
         }
+        if widgets::wide(ui, &self.texts.t("direct-button")).clicked() {
+            self.view.direct_open = true;
+            self.out.extend(self.model.load_direct());
+        }
         let said = self.texts.t("add-address");
         let text = format!("{}  {said}", icon::PLUS);
         if widgets::words(widgets::wide(ui, &text), &said).clicked() {

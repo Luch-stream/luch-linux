@@ -185,7 +185,11 @@ impl Draw<'_> {
             let Some(pairing) = d.model.pairing.clone() else {
                 return;
             };
-            let name = d.name_of(pairing.then.receiver());
+            // A direct connection's code comes from a TV not listed yet.
+            let name = match &d.model.direct {
+                Some(direct) if pairing.then.receiver().is_empty() => direct.name.clone(),
+                _ => d.name_of(pairing.then.receiver()),
+            };
             let name = [("name", name.as_str())];
             let title = ui
                 .label(

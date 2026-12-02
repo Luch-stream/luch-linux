@@ -131,6 +131,21 @@ rung-qr = QR-код (камера)
 rung-direct = Прямое подключение
 search-sound-hint = На ТВ выберите «Сказать адрес звуком».
 
+## Direct
+
+direct-button = Прямое подключение (Wi-Fi Direct)…
+direct-title = Прямое подключение
+direct-text = Когда общей сети между компьютером и ТВ нет: ТВ создаёт свою сеть Wi-Fi.
+direct-leaves = Пока компьютер в сети ТВ, он выйдет из «{ $network }».
+direct-none = Рядом нет ТВ, который это умеет. Откройте Луч на ТВ с включённым Bluetooth.
+direct-looking = Слушаю по Bluetooth…
+direct-opening = Договариваюсь с ТВ по Bluetooth…
+direct-asking = Разрешите подключение на ТВ.
+direct-joining = Захожу в сеть ТВ…
+direct-on = В сети ТВ «{ $network }».
+direct-failed = Прямое подключение не получилось: { $reason }
+direct-off = Выйти из сети ТВ
+
 ## Pairing
 
 pair-title = Код с экрана
