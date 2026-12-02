@@ -57,7 +57,14 @@ pub fn icon_button(ui: &mut Ui, glyph: &str, name: &str) -> Response {
 }
 
 /// A message on a tinted ground: an icon, a title and lines below it.
-pub fn note(ui: &mut Ui, back: Color32, fore: Color32, glyph: &str, title: &str, lines: &[String]) {
+pub fn note(
+    ui: &mut Ui,
+    back: Color32,
+    fore: Color32,
+    glyph: &str,
+    title: &str,
+    lines: &[RichText],
+) {
     Frame::new()
         .fill(back)
         .corner_radius(CornerRadius::same(8))
@@ -70,7 +77,7 @@ pub fn note(ui: &mut Ui, back: Color32, fore: Color32, glyph: &str, title: &str,
                     ui.spacing_mut().item_spacing.y = 4.0;
                     ui.label(RichText::new(title).family(bold()).color(fore));
                     for line in lines {
-                        ui.label(line);
+                        ui.label(line.clone());
                     }
                 });
             });

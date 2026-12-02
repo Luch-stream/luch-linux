@@ -254,7 +254,7 @@ impl Draw<'_> {
                     self.p.accent_text,
                     icon::MONITOR,
                     &self.texts.t("waiting-title"),
-                    &[self.texts.t("waiting-text")],
+                    &[RichText::new(self.texts.t("waiting-text"))],
                 );
                 stop = Some(self.texts.t("cancel"));
             }
@@ -302,9 +302,10 @@ impl Draw<'_> {
 
     /// What failed, what to check, and luchd's own words for whoever wants them.
     fn failure(&mut self, ui: &mut Ui, r: &Receiver, reason: &str) {
-        let mut lines = vec![self.texts.t("failed-text")];
+        let mut lines = vec![RichText::new(self.texts.t("failed-text"))];
         if !reason.is_empty() {
-            lines.push(self.texts.tf("failed-details", &[("reason", reason)]));
+            let details = self.texts.tf("failed-details", &[("reason", reason)]);
+            lines.push(RichText::new(details).small().color(self.p.muted));
         }
         widgets::note(
             ui,
