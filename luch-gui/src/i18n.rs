@@ -5,7 +5,10 @@ use fluent_bundle::{FluentArgs, FluentBundle, FluentResource};
 use unic_langid::LanguageIdentifier;
 
 /// The languages bundled in: code and file. English is complete and fills the gaps of the others.
-pub const LANGUAGES: &[(&str, &str)] = &[("en", include_str!("../lang/en.ftl"))];
+pub const LANGUAGES: &[(&str, &str)] = &[
+    ("en", include_str!("../lang/en.ftl")),
+    ("uk", include_str!("../lang/uk.ftl")),
+];
 
 pub struct Texts {
     chosen: FluentBundle<FluentResource>,

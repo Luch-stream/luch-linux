@@ -1,0 +1,116 @@
+# Тексти вікна українською.
+language-name = Українська
+
+## Header
+
+app-subtitle = Показ екрана на телевізорі
+header-showing = Показ на: { $name }
+header-showing-many = Показ на кількох приймачах
+header-no-service = Служба не запущена
+settings = Налаштування
+back = Назад
+dismiss = Закрити
+
+## A receiver
+
+projector = Проєктор
+tv = Телевізор
+no-mirror = На цьому телевізорі немає Luch, тож екран показати не можна
+showing = Іде показ
+show-screen = Показати екран
+show = Показати
+source-monitor = Вибрати екран
+source-window = Одне вікно
+source-virtual = Другий екран
+source-fast169 = У форматі 16:9
+more = Інші способи й налаштування
+less = Згорнути
+sound-and-picture = Звук і картинка
+
+## A show
+
+starting = Запускаю показ…
+cancel = Скасувати
+waiting-title = Чекаю на ваш дозвіл
+waiting-text = На цьому комп’ютері відкрилося вікно спільного доступу. Виберіть у ньому, що показати.
+stat-fps = кадрів/с
+stat-delay = затримка
+stat-picture = картинка
+milliseconds = ≈{ $ms } мс
+stop = Зупинити показ
+failed-title = Показ зупинився
+failed-text = Перевірте, що приймач увімкнений і в тій самій мережі.
+failed-details = Подробиці: { $reason }
+retry = Спробувати ще раз
+close = Закрити
+
+## A receiver's settings
+
+sound = Звук
+sound-auto = Авто
+sound-on = Без затримки
+sound-sync = Синхронно
+sound-off = Вимкнено
+sound-auto-hint = Якщо на старому телевізорі звук відстає, картинка трохи зачекає на нього.
+sound-on-hint = Картинка й звук ідуть одразу. На старих телевізорах звук може відставати.
+sound-sync-hint = Картинка завжди чекає на звук. Збігаються точно, але затримка більша.
+sound-off-hint = Тільки картинка, без звуку. Затримка найменша.
+codec = Кодек відео
+codec-auto = Авто
+size = Розмір картинки
+size-default = Стандартний
+next-show = Зміни тут діють з наступного показу.
+
+## Pairing
+
+pair-title = Код з екрана
+pair-allow = На приймачі «{ $name }» дозвольте підключення цього комп’ютера.
+pair-text = На приймачі «{ $name }» з’явилося шість цифр. Це потрібно лише першого разу.
+pair-wrong = Не вийшло. На приймачі «{ $name }» з’явиться новий код.
+code = Код
+connect = Підключити
+connecting = Підключаю…
+
+## A second show
+
+second-title = Показ уже йде
+second-text = Зараз показ іде на приймачі «{ $other }». Перемкнути на «{ $name }» чи показувати на обох?
+second-switch = Перемкнути
+second-both = Показувати на обох
+
+## Nothing to list
+
+searching-title = Шукаю приймачі…
+searching-text = Відкрийте Luch на телевізорі: він з’явиться тут.
+service-title = Служба Luch не запущена
+service-text = Без неї приймачів не видно.
+service-start = Запустити службу
+
+## Settings
+
+theme = Тема
+theme-system = Як у системі
+theme-light = Світла
+theme-dark = Темна
+cards = Приймачі
+cards-compact = Компактно
+cards-full = Докладно
+cards-compact-hint = Один рядок на приймач, решта під стрілкою.
+cards-full-hint = Усі способи показу завжди на виду.
+local-audio = Звук і на цьому комп’ютері
+local-audio-hint = Під час показу звук грає тут і на приймачі.
+watch-device = Стежити за нагрівом і батареєю
+watch-device-hint = Приймач покаже значок, коли нагрівається. Діє з наступного показу.
+update-check = Перевіряти оновлення
+update-check-hint = Повідомляти про нову версію Luch.
+version = Версія { $version }
+update-latest = Це найновіша версія.
+update-available = Доступна версія { $version }.
+update-check-now = Перевірити
+update-install = Оновити
+update-checking = Перевіряю…
+update-downloading = Завантажую… { $percent }%
+update-installing = Встановлюю…
+update-waiting = Встановлено. Запрацює, коли нічого не показуватиметься.
+update-restarting = Перезапускаю…
+update-failed = Оновити не вдалося: { $reason }
