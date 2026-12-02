@@ -438,6 +438,13 @@ static int read_layers(int fd, uint32_t crtc, const Plane *planes, int n, const 
     return count;
 }
 
+/// The size of the picture `crtc` drives now; left as it was while the display is off.
+static void read_mode(int fd, uint32_t crtc, int *w, int *h) {
+    drmModeCrtc *m = drmModeGetCrtc(fd, crtc);
+    if (m && m->mode_valid) { *w = m->mode.hdisplay; *h = m->mode.vdisplay; }
+    drmModeFreeCrtc(m);
+}
+
 /// Current cursor state: fb (0 = hidden) and its rectangle on the CRTC in pixels.
 typedef struct { uint32_t fb; int64_t x, y, w, h; } Cursor;
 static Cursor read_cursor(int fd, const PlaneProps *pp) {
@@ -632,9 +639,7 @@ int luch_kms_main(int argc, char **argv) {
     Plane planes[MAX_PLANES];
     int rotated = 0, n_planes = screen_planes(card, crtc, planes, &rotated);
     int screen_w = 0, screen_h = 0;
-    { drmModeCrtc *m = drmModeGetCrtc(card, crtc);
-      if (m && m->mode_valid) { screen_w = m->mode.hdisplay; screen_h = m->mode.vdisplay; }
-      drmModeFreeCrtc(m); }
+    read_mode(card, crtc, &screen_w, &screen_h);
     // A display that turns a plane itself (a Steam Deck's) would need the same turning here for each plane: there, the
     // one plane as before.
     int compose = !rotated && n_planes > 0 && screen_w > 0;
@@ -665,6 +670,7 @@ int luch_kms_main(int argc, char **argv) {
             plane_buffers(card, crtc, planes, n_planes, fbs);
             // A window moved on its plane may keep its buffer: read the rectangles now and then too.
             if (memcmp(fbs, read_fbs, sizeof fbs) != 0 || t0 - read_at >= 8000) {
+                read_mode(card, crtc, &screen_w, &screen_h); // the resolution may change during a show
                 memset(layers, 0, sizeof layers);
                 count = read_layers(card, crtc, planes, n_planes, fbs, layers);
                 memcpy(read_fbs, fbs, sizeof fbs); read_at = t0;
