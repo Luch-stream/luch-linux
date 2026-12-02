@@ -1,0 +1,113 @@
+//! The questions the window asks on top of the list.
+
+use eframe::egui::{
+    self, Align2, Context, CornerRadius, FontId, Frame, Margin, RichText, Stroke, Ui,
+};
+
+use super::{widgets, Draw};
+use crate::{pairing::Step, theme::bold};
+
+impl Draw<'_> {
+    pub(super) fn dialogs(&mut self, ctx: &Context) {
+        if self.model.pairing.is_some() {
+            self.pairing(ctx);
+        } else {
+            self.view.code.clear();
+        }
+    }
+
+    /// A box over the dimmed window. True when the person closed it with Esc or a click outside.
+    pub(super) fn dialog(&mut self, ctx: &Context, add: impl FnOnce(&mut Self, &mut Ui)) -> bool {
+        let frame = Frame::new()
+            .fill(self.p.card)
+            .stroke(Stroke::new(1.0, self.p.border))
+            .corner_radius(CornerRadius::same(14))
+            .inner_margin(Margin::same(20));
+        egui::Modal::new(egui::Id::unique("dialog"))
+            .frame(frame)
+            .show(ctx, |ui| {
+                ui.set_width(300.0);
+                ui.spacing_mut().item_spacing.y = 10.0;
+                add(self, ui);
+            })
+            .should_close()
+    }
+
+    pub(super) fn name_of(&self, id: &str) -> String {
+        self.model
+            .receivers
+            .iter()
+            .find(|r| r.id == id)
+            .map_or_else(|| id.into(), |r| r.name.clone())
+    }
+
+    fn pairing(&mut self, ctx: &Context) {
+        let closed = self.dialog(ctx, |d, ui| {
+            let Some(pairing) = d.model.pairing.clone() else {
+                return;
+            };
+            let name = d.name_of(&pairing.then.id);
+            let name = [("name", name.as_str())];
+            let title = ui
+                .label(
+                    RichText::new(d.texts.t("pair-title"))
+                        .family(bold())
+                        .size(17.0),
+                )
+                .id;
+            if pairing.step == Step::Allow {
+                ui.label(d.texts.tf("pair-allow", &name));
+                ui.vertical_centered(|ui| ui.spinner());
+            } else {
+                match &pairing.error {
+                    Some(why) => {
+                        ui.label(RichText::new(d.texts.tf("pair-wrong", &name)).color(d.p.danger));
+                        let why = d.texts.tf("failed-details", &[("reason", why)]);
+                        ui.label(RichText::new(why).small().color(d.p.muted));
+                    }
+                    None => {
+                        ui.label(d.texts.tf("pair-text", &name));
+                    }
+                }
+                d.code(ui, title, pairing.checking);
+            }
+            if widgets::wide(ui, &d.texts.t("cancel")).clicked() {
+                d.out.extend(d.model.cancel_pairing());
+            }
+        });
+        if closed {
+            self.out.extend(self.model.cancel_pairing());
+        }
+    }
+
+    /// The field for the six digits and the button that sends them.
+    fn code(&mut self, ui: &mut Ui, title: egui::Id, checking: bool) {
+        let hint = self.texts.t("code");
+        let field = ui
+            .add(
+                egui::TextEdit::singleline(&mut self.view.code)
+                    .char_limit(6)
+                    .hint_text(hint)
+                    .font(FontId::new(28.0, bold()))
+                    .align(Align2::CENTER_CENTER)
+                    .margin(Margin::symmetric(8, 10))
+                    .desired_width(f32::INFINITY),
+            )
+            .labelled_by(title);
+        self.view.code.retain(|c| c.is_ascii_digit());
+        let ready = self.view.code.len() == 6 && !checking;
+        let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let text = if checking {
+            self.texts.t("connecting")
+        } else {
+            self.texts.t("connect")
+        };
+        let clicked = ui
+            .add_enabled_ui(ready, |ui| widgets::primary(ui, &self.p, &text).clicked())
+            .inner;
+        if ready && (clicked || enter) {
+            self.out.extend(self.model.send_code(&self.view.code));
+            self.view.code.clear();
+        }
+    }
+}

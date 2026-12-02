@@ -2,6 +2,7 @@
 
 mod card;
 mod details;
+mod dialogs;
 mod empty;
 mod header;
 pub mod widgets;
@@ -22,6 +23,8 @@ use crate::{
 pub struct View {
     /// The receivers whose cards are open.
     pub open: BTreeSet<String>,
+    /// The digits typed into the pairing dialog.
+    pub code: String,
 }
 
 /// One frame's drawing.
@@ -70,6 +73,7 @@ pub fn draw(
             });
         });
     });
+    d.dialogs(ui.ctx());
     d.out
 }
 
