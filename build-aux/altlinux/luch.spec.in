@@ -35,6 +35,7 @@ install -Dm755 target/release/luchd %buildroot%_bindir/luchd
 install -Dm755 target/release/luchctl %buildroot%_bindir/luchctl
 install -Dm755 target/release/luch-kms %buildroot%_bindir/luch-kms
 install -Dm755 target/release/luch-recv %buildroot%_bindir/luch-recv
+install -Dm755 target/release/luch-gui %buildroot%_bindir/luch-gui
 mkdir -p %buildroot%_userunitdir
 sed 's|%%h/.cargo/bin/luchd|%_bindir/luchd|' contrib/luchd.service > %buildroot%_userunitdir/luchd.service
 # Not in the preset: receiving is switched on by its person (GNOME's menu, luchctl receive on).
@@ -42,6 +43,7 @@ sed 's|%%h/.cargo/bin/luch-recv|%_bindir/luch-recv|' contrib/luch-recv.service >
 install -Dm644 /dev/stdin %buildroot%_prefix/lib/systemd/user-preset/90-luch.preset <<< 'enable luchd.service'
 # "Show on TV" from the file managers (README.md, "From the file manager").
 install -Dm644 assets/luch.svg %buildroot%_iconsdir/hicolor/scalable/apps/luch.svg
+install -Dm644 contrib/dev.luch.Luch.desktop %buildroot%_desktopdir/dev.luch.Luch.desktop
 install -Dm644 contrib/file-managers/applications/dev.luch.Show.desktop %buildroot%_desktopdir/dev.luch.Show.desktop
 install -Dm644 contrib/file-managers/applications/dev.luch.Present.desktop %buildroot%_desktopdir/dev.luch.Present.desktop
 install -Dm644 contrib/file-managers/nautilus/luch.py %buildroot%_datadir/nautilus-python/extensions/luch.py
@@ -58,6 +60,7 @@ setcap cap_sys_admin+ep %_bindir/luch-kms || :
 %_bindir/luchctl
 %_bindir/luch-kms
 %_bindir/luch-recv
+%_bindir/luch-gui
 %_userunitdir/luchd.service
 %_userunitdir/luch-recv.service
 %_prefix/lib/systemd/user-preset/90-luch.preset
