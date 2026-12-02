@@ -403,6 +403,9 @@ pub fn seed_public(seed: &[u8; 32]) -> [u8; 32] {
 pub mod device {
     use super::*;
 
+    /// A controller that paired: its id and its long-term public key.
+    pub type Controller = (Vec<u8>, [u8; 32]);
+
     /// What a device answers to pair-setup: with `code` (3939 for transient) and its own identity.
     pub struct SetupServer {
         pub code: Vec<u8>,
@@ -426,7 +429,7 @@ pub mod device {
         }
 
         /// One message in, the answer out; a paired controller (id, key) after M5.
-        pub fn step(&mut self, body: &[u8]) -> (Vec<u8>, Option<(Vec<u8>, [u8; 32])>) {
+        pub fn step(&mut self, body: &[u8]) -> (Vec<u8>, Option<Controller>) {
             let items = tlv::read(body).unwrap();
             let g = srp::group_3072();
             match tlv::get(&items, STATE) {

@@ -64,7 +64,7 @@ impl Clock {
 }
 
 fn ntp_of(secs: u64, nanos: u32) -> u64 {
-    secs << 32 | ((nanos as u64) << 32) / 1_000_000_000
+    (secs << 32) | (((nanos as u64) << 32) / 1_000_000_000)
 }
 
 fn dur_ntp(d: Duration) -> u64 {
