@@ -30,6 +30,8 @@ fluent-bundle = "0.16"
 unic-langid = "0.9"
 
 [dev-dependencies]
+# Drives the window without showing it or needing a GPU.
+egui_kittest = "0.38"
 fluent-syntax = "0.12"
 # A peer-to-peer connection to a fake luchd: no bus, so a running luchd is never touched.
 zbus = { workspace = true, features = ["p2p"] }

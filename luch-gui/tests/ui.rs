@@ -1,0 +1,271 @@
+//! The window driven through its accessibility tree, as a screen reader sees it: no window opens, no GPU is needed.
+//! egui_kittest also fails any control that has no accessible name.
+
+use std::time::Instant;
+
+use eframe::egui::{accesskit::Role, Ui};
+use egui_kittest::{kittest::Queryable, Harness};
+use luch_gui::{
+    i18n::{Texts, LANGUAGES},
+    messages::{Command, Event, ReceiverSettings, Request, SenderSettings},
+    model::Model,
+    prefs::Look,
+    receivers::Receiver,
+    stats::Stats,
+    theme,
+    ui::{draw, View},
+    update::Update,
+};
+
+struct Rig {
+    model: Model,
+    view: View,
+    texts: Texts,
+    sent: Vec<Command>,
+    ready: bool,
+}
+
+fn receiver(id: &str, name: &str) -> Receiver {
+    Receiver {
+        id: id.into(),
+        name: name.into(),
+        model: "Android TV".into(),
+        mirroring: false,
+    }
+}
+
+/// A model with luchd up and two receivers.
+fn model() -> Model {
+    let mut m = Model::default();
+    let t = Instant::now();
+    for event in [
+        Event::Service(true),
+        Event::Sources(
+            ["fast", "virtual", "monitor", "window"]
+                .map(String::from)
+                .into(),
+        ),
+        Event::Receivers(vec![receiver("a", "Living room"), receiver("b", "Bedroom")]),
+        Event::Sender(SenderSettings {
+            local_audio: true,
+            watch_device: false,
+            update_check: true,
+        }),
+        Event::Update(Update::parse(r#"{"current":"0.5.2","latest":"0.5.2"}"#)),
+    ] {
+        m.apply(event, t);
+    }
+    m
+}
+
+fn draw_rig(ui: &mut Ui, rig: &mut Rig) {
+    if !rig.ready {
+        // The fonts take effect from the next frame.
+        theme::install(ui.ctx());
+        rig.ready = true;
+        return;
+    }
+    let sent = draw(ui, &mut rig.model, &mut rig.view, &rig.texts, None);
+    rig.sent.extend(sent);
+}
+
+fn window(model: Model, language: &str) -> Harness<'static, Rig> {
+    let rig = Rig {
+        model,
+        view: View::default(),
+        texts: Texts::new(language),
+        sent: Vec::new(),
+        ready: false,
+    };
+    let mut harness = Harness::builder()
+        .with_size([460.0, 720.0])
+        .build_ui_state(draw_rig, rig);
+    harness.run_steps(3);
+    harness
+}
+
+fn press(h: &mut Harness<'static, Rig>, label: &str) {
+    h.get_by_label(label).click();
+    h.run_steps(3);
+}
+
+fn request(id: &str, source: &str) -> Request {
+    Request {
+        id: id.into(),
+        source: source.into(),
+        size: None,
+    }
+}
+
+fn picture(m: &mut Model, id: &str) {
+    let (t, stats) = (Instant::now(), Stats::parse(r#"{"sender":{"fps":60}}"#));
+    m.start(request(id, "fast"));
+    m.apply(Event::Mirrored(id.into(), Ok(())), t);
+    m.apply(Event::Stats(id.into(), stats), t);
+}
+
+#[test]
+fn show_and_cancel() {
+    let mut h = window(model(), "en");
+    h.query_all_by_label("Show").next().unwrap().click();
+    h.run_steps(3);
+    assert_eq!(h.state().sent, [Command::Mirror(request("a", "fast"))]);
+    h.get_by_label("Starting…");
+    press(&mut h, "Cancel");
+    assert_eq!(h.state().sent[1..], [Command::Stop("a".into())]);
+}
+
+#[test]
+fn other_ways_open_under_the_arrow_with_the_receivers_settings() {
+    let mut m = model();
+    m.apply(
+        Event::Receiver(
+            "a".into(),
+            ReceiverSettings {
+                audio: "auto".into(),
+                codec: "auto".into(),
+                sizes: vec![(1280, 720)],
+            },
+        ),
+        Instant::now(),
+    );
+    let mut h = window(m, "en");
+    assert!(h.query_by_label("One Window").is_none());
+    h.query_all_by_label("Other ways and settings")
+        .next()
+        .unwrap()
+        .click();
+    h.run_steps(3);
+    assert_eq!(h.state().sent, [Command::Load("a".into())]);
+    press(&mut h, "Off");
+    assert_eq!(
+        h.state().sent[1..],
+        [Command::SetAudio("a".into(), "off".into())]
+    );
+    press(&mut h, "One Window");
+    assert_eq!(
+        h.state().sent[2..],
+        [Command::Mirror(request("a", "window"))]
+    );
+}
+
+#[test]
+fn a_second_show_asks_first() {
+    for (answer, expected) in [
+        (
+            "Switch",
+            vec![
+                Command::Stop("a".into()),
+                Command::Mirror(request("b", "fast")),
+            ],
+        ),
+        ("Show on Both", vec![Command::Mirror(request("b", "fast"))]),
+        ("Cancel", Vec::new()),
+    ] {
+        let mut m = model();
+        picture(&mut m, "a");
+        let mut h = window(m, "en");
+        press(&mut h, "Show");
+        h.get_by_label("A show is already running");
+        assert!(h.state().sent.is_empty(), "nothing before the answer");
+        press(&mut h, answer);
+        assert_eq!(h.state().sent, expected, "{answer}");
+        assert!(h.query_by_label("A show is already running").is_none());
+    }
+}
+
+#[test]
+fn the_code_goes_to_luchd() {
+    let mut m = model();
+    m.start(request("a", "fast"));
+    let refused = "TV asks for pairing: enter the code it shows (`luchctl pair a`)";
+    m.apply(
+        Event::Mirrored("a".into(), Err(refused.into())),
+        Instant::now(),
+    );
+    let mut h = window(m, "en");
+    let field = h.get_by_role(Role::TextInput);
+    field.focus();
+    h.run_steps(2);
+    // As pasted from a message: only the digits count.
+    h.get_by_role(Role::TextInput).type_text("123 456");
+    h.run_steps(3);
+    press(&mut h, "Connect");
+    assert_eq!(
+        h.state().sent,
+        [Command::Pair {
+            id: "a".into(),
+            code: "123456".into()
+        }]
+    );
+}
+
+#[test]
+fn settings_change_the_window_and_luchd() {
+    let mut h = window(model(), "en");
+    press(&mut h, "Settings");
+    press(&mut h, "Light");
+    assert_eq!(h.state().view.prefs.look, Look::Light);
+    press(&mut h, "Detailed");
+    assert!(!h.state().view.prefs.compact);
+    h.get_by_role_and_label(Role::CheckBox, "Sound on this computer too")
+        .click();
+    h.run_steps(3);
+    assert_eq!(h.state().sent, [Command::SetLocalAudio(false)]);
+    press(&mut h, "Check");
+    assert_eq!(h.state().sent[1..], [Command::CheckUpdate]);
+    press(&mut h, "Back");
+    // Detailed cards have every way in view.
+    assert_eq!(h.query_all_by_label("One Window").count(), 2);
+}
+
+#[test]
+fn without_the_service_it_can_be_started() {
+    let mut m = model();
+    m.apply(Event::Service(false), Instant::now());
+    let mut h = window(m, "en");
+    press(&mut h, "Start the Service");
+    assert_eq!(h.state().sent, [Command::StartService]);
+}
+
+/// Every state in every language draws, with a name on every control.
+#[test]
+fn every_state_draws_in_every_language() {
+    let t = Instant::now();
+    let states: [fn(&mut Model, Instant); 6] = [
+        |_, _| {},
+        |m, t| {
+            m.start(request("a", "monitor"));
+            m.apply(Event::Mirrored("a".into(), Ok(())), t);
+            m.apply(
+                Event::Stats("a".into(), Stats::parse(r#"{"state":"asking"}"#)),
+                t,
+            );
+        },
+        |m, _| picture(m, "a"),
+        |m, t| {
+            m.apply(
+                Event::MirrorFailed("a".into(), "receiver went away".into()),
+                t,
+            );
+            m.apply(Event::Error("no reply".into()), t);
+        },
+        |m, t| {
+            m.apply(Event::Receivers(vec![receiver("cast:1", "Chromecast")]), t);
+        },
+        |m, t| {
+            m.apply(Event::Receivers(Vec::new()), t);
+        },
+    ];
+    for (language, _) in LANGUAGES {
+        for state in states {
+            let mut m = model();
+            state(&mut m, t);
+            let mut h = window(m, language);
+            h.state_mut().view.open.insert("a".into());
+            h.run_steps(3);
+            h.state_mut().view.settings = true;
+            h.run_steps(3);
+        }
+    }
+}
