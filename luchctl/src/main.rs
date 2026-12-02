@@ -164,6 +164,7 @@ const USAGE: &str = "usage: luchctl [--pick] [list | refresh | find [auto|all|md
        audio, a speaker); interactive keeps the picture as fast as alone, watch delays all alike (rooms, TV walls);
        group add: one more receiver into the group that plays (role: the picture and its sound, or a speaker when
        the group plays sound only); group remove: one out, the others play on, the last one out ends the group;
+       an AirPlay device plays in a group as a speaker (role audio), the first Luch receiver leading it;
        offset: a receiver's own correction in ms (positive = later), for its output route; `local`: this computer's
        in-step: while a group plays, this computer's own sound plays as late as the receivers (on by default); its
        screen cannot wait, it is the source";
