@@ -31,6 +31,7 @@ In the window, the keyboard, mouse and touch screen control the shown computer o
 (asked there on first use); Ctrl+Alt+Esc lets go, and takes control back.
 
 LUCH_RECV_VIDEO_SINK / LUCH_RECV_AUDIO_SINK replace autovideosink / autoaudiosink (a GStreamer description).
+LUCH_RECV_AUDIO_TAP=FILE.wav writes the sound played to a WAV file (docs/audio.md).
 LUCH_RECV_DEBUG=1 prints every datagram.";
 
 fn main() {
@@ -82,6 +83,7 @@ fn main() {
     if let Ok(s) = std::env::var("LUCH_RECV_AUDIO_SINK") {
         media.audio_sink = s;
     }
+    media.tap = std::env::var_os("LUCH_RECV_AUDIO_TAP").map(Into::into);
     let mut opts = Options {
         dir,
         name: luch_recv::host_name(),

@@ -26,6 +26,8 @@ pub struct Config {
     pub audio_buffer_ms: u32,
     /// Raw PCM before Opus in the welcome's `hw.audio`: a sender on auto then sends PCM (no codec, more bits).
     pub prefer_pcm: bool,
+    /// Writes the sound played to this WAV file (dac.rs): what the speakers got, to be checked for crackle.
+    pub tap: Option<std::path::PathBuf>,
 }
 
 impl Default for Config {
@@ -36,6 +38,7 @@ impl Default for Config {
             window: Some((1280, 800)),
             audio_buffer_ms: 20,
             prefer_pcm: false,
+            tap: None,
         }
     }
 }
@@ -290,6 +293,8 @@ pub struct Audio {
     pub shown: Arc<Shown>,
     /// The audio device's buffer as the sink took it, in ms (0 until known).
     pub buffer_ms: Arc<AtomicU32>,
+    /// What is played written to a file (`Config::tap`).
+    pub tap: Option<crate::dac::Tap>,
 }
 
 fn opus_caps(rate: u32, channels: u32) -> gst::Caps {
@@ -361,6 +366,10 @@ impl Audio {
         let shown = Arc::new(Shown::default());
         *shown.decoder.lock().unwrap() = if pcm { "pcm" } else { "opusdec" }.into();
         count_at_sink(&pipeline, &shown);
+        let tap = match &cfg.tap {
+            Some(path) => Some(crate::dac::tap(&pipeline, path)?),
+            None => None,
+        };
         pipeline
             .set_state(gst::State::Playing)
             .map_err(|e| format!("cannot play sound: {e}"))?;
@@ -371,6 +380,7 @@ impl Audio {
             pcm: pcm.then(|| Mutex::new(PcmMend::new(channels as usize))),
             shown,
             buffer_ms,
+            tap,
         })
     }
 
@@ -678,6 +688,7 @@ mod tests {
             window: Some((200, 100)),
             audio_buffer_ms: 20,
             prefer_pcm: false,
+            tap: None,
         };
         let v = Video::new(AVC, &cfg).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();

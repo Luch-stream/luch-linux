@@ -2,6 +2,7 @@
 //! phone, another computer) and shows it in a window of its own; a compositor can float that window.
 
 pub mod control;
+pub mod dac;
 pub mod desktop;
 pub mod gate;
 pub mod input;

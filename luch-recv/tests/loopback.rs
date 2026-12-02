@@ -105,6 +105,7 @@ async fn tv_with(answer: Option<Answer>, prefer_pcm: bool) -> Tv {
                 window: Some((200, 100)),
                 audio_buffer_ms: 20,
                 prefer_pcm,
+                tap: None,
             },
         },
         person.clone(),
