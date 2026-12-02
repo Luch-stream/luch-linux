@@ -17,6 +17,7 @@ use crate::{
     media::Volume,
     messages::{Command, Event, Pick, ReceiverSettings, Request, SenderSettings},
     receivers::Receiver,
+    search::Search,
     update::Update,
 };
 pub use cast::Casting;
@@ -46,6 +47,10 @@ pub struct Model {
     shows: HashMap<String, Show>,
     casts: HashMap<String, Casting>,
     pub volumes: HashMap<String, Volume>,
+    /// The last search the person asked for.
+    pub search: Option<Search>,
+    /// `AddReceiver` is under way; its failure, in luchd's words.
+    pub adding: Option<Result<(), String>>,
     pub known: Vec<Known>,
     pub infos: HashMap<String, Info>,
     /// "ask" or "always": whether a receiver may control this computer.
@@ -71,6 +76,10 @@ impl Model {
             Event::Connected(id, answer) => return self.connect_answered(&id, answer),
             Event::Cast(id, answer) => return self.cast_answered(&id, answer),
             Event::Presented(id, answer) => return self.presented(&id, answer),
+            Event::Search(search) => self.search = Some(search),
+            Event::Added(answer) => {
+                self.adding = answer.err().map(Err);
+            }
             Event::Known(known) => self.known = known,
             Event::Info(id, info, input) => self.info_read(id, info, input),
             Event::Woke(id, answer) => self.woke(&id, answer),

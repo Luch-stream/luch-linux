@@ -23,6 +23,7 @@ use crate::{
     messages::{Command, Event, Pick, ReceiverSettings, SenderSettings},
     pairing::Step,
     receivers::{self, Receiver},
+    search::Search,
     sizes,
     stats::Stats,
     update::Update,
@@ -149,6 +150,7 @@ pub async fn serve(
     let mut failed = luchd.receive_mirror_failed().await?;
     let mut pairing = luchd.receive_pair_changed().await?;
     let mut media = luchd.receive_media_state_changed().await?;
+    let mut search = luchd.receive_find_progress().await?;
     // Also changes made elsewhere, with `luchctl` or the GNOME menu.
     let mut properties = zbus::fdo::PropertiesProxy::builder(luchd.inner().connection())
         .destination(luchd.inner().destination().to_owned())?
@@ -186,6 +188,11 @@ pub async fn serve(
             Some(signal) = failed.next() => {
                 if let Ok(a) = signal.args() {
                     events.send(Event::MirrorFailed(a.id().to_string(), a.reason().to_string()));
+                }
+            }
+            Some(signal) = search.next() => {
+                if let Ok(a) = signal.args() {
+                    events.send(Event::Search(Search::parse(a.status())));
                 }
             }
             Some(signal) = media.next() => {
@@ -378,6 +385,12 @@ async fn run(luchd: LuchProxy<'static>, command: Command, events: Events) {
         }
         // The loop keeps it.
         Command::Watch(_) => {}
+        // "all": also the TV's sound and QR code, which need the person, who has just asked.
+        Command::Find => told_if_refused(luchd.find("all").await, &events),
+        Command::AddReceiver(link) => {
+            let answer = luchd.add_receiver(&link).await.map_err(words);
+            events.send(Event::Added(answer));
+        }
         Command::LoadKnown => known(&luchd, &events).await,
         Command::LoadInfo(id) => {
             let info = luchd.info(&id).await;

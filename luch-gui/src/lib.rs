@@ -12,6 +12,7 @@ pub mod pairing;
 pub mod portal;
 pub mod prefs;
 pub mod receivers;
+pub mod search;
 pub mod sizes;
 pub mod stats;
 pub mod theme;

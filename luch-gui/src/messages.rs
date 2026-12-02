@@ -6,6 +6,7 @@ use crate::{
     media::{Playback, Volume},
     pairing::Step,
     receivers::Receiver,
+    search::Search,
     stats::Stats,
     update::Update,
 };
@@ -86,6 +87,10 @@ pub enum Command {
     MediaCommand(String, String),
     /// What a receiver plays now.
     LoadMedia(String),
+    /// Search for receivers every way there is.
+    Find,
+    /// List a receiver from its address or QR link.
+    AddReceiver(String),
     LoadKnown,
     /// A receiver's `Info` and whether it may control this computer.
     LoadInfo(String),
@@ -136,6 +141,9 @@ pub enum Event {
     Cast(String, Result<String, String>),
     /// What a receiver plays, `None` when nothing.
     Media(String, Option<Playback>),
+    Search(Search),
+    /// `AddReceiver` has answered with the receiver's id.
+    Added(Result<String, String>),
     Known(Vec<Known>),
     Info(String, Info, String),
     /// `Wake` has answered.

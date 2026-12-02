@@ -213,6 +213,20 @@ impl FakeLuchd {
         "{}".into()
     }
 
+    async fn find(&self, mode: &str, #[zbus(signal_emitter)] e: SignalEmitter<'_>) {
+        self.0.lock().unwrap().calls.push(format!("Find {mode}"));
+        let status =
+            r#"{"running":false,"rungs":[{"rung":"mdns","state":"done","note":"1 found"}]}"#;
+        let _ = FakeLuchd::find_progress(&e, status).await;
+    }
+
+    fn add_receiver(&self, link: &str) -> fdo::Result<String> {
+        Err(fdo::Error::Failed(format!("{link} does not answer")))
+    }
+
+    #[zbus(signal)]
+    async fn find_progress(e: &SignalEmitter<'_>, status: &str) -> zbus::Result<()>;
+
     fn known(&self) -> String {
         r#"[{"id":"bedroom","name":"Bedroom","online":false,"wake":["wol"]}]"#.into()
     }
@@ -820,4 +834,24 @@ async fn looks_after_a_tv() {
             "Wake bedroom"
         ]
     );
+}
+
+#[tokio::test]
+async fn searches_and_adds_by_address() {
+    let mut rig = Rig::new().await;
+    rig.until("the list", |m, _| m.receivers.len() == 1).await;
+    let commands = rig.model.find();
+    rig.send(commands);
+    rig.until("the search's end", |m, _| {
+        m.search
+            .as_ref()
+            .is_some_and(|s| !s.running && s.rungs.len() == 1)
+    })
+    .await;
+    let commands = rig.model.add_receiver("192.0.2.5");
+    rig.send(commands);
+    rig.until("the refusal", |m, _| {
+        m.adding == Some(Err("192.0.2.5 does not answer".into()))
+    })
+    .await;
 }

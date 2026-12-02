@@ -4,6 +4,7 @@ use super::Model;
 use crate::{
     known::{Info, Known},
     messages::Command,
+    search::Search,
 };
 
 impl Model {
@@ -14,6 +15,19 @@ impl Model {
             .filter(|k| !k.online && (!k.wake.is_empty() || k.hint.is_some()))
             .filter(|k| self.receivers.iter().all(|r| r.id != k.id))
             .collect()
+    }
+
+    pub fn find(&mut self) -> Vec<Command> {
+        self.search = Some(Search {
+            running: true,
+            rungs: Vec::new(),
+        });
+        vec![Command::Find]
+    }
+
+    pub fn add_receiver(&mut self, address: &str) -> Vec<Command> {
+        self.adding = Some(Ok(()));
+        vec![Command::AddReceiver(address.into())]
     }
 
     pub fn sleep(&self, id: &str) -> Vec<Command> {
@@ -99,6 +113,17 @@ mod tests {
         m.apply(Event::Receivers(vec![listed]), t);
         let off: Vec<&str> = m.off().iter().map(|k| k.id.as_str()).collect();
         assert_eq!(off, ["off"]);
+    }
+
+    #[test]
+    fn adding_keeps_only_a_failure() {
+        let (mut m, t) = (Model::default(), Instant::now());
+        m.add_receiver("192.0.2.5");
+        m.apply(Event::Added(Ok("tv".into())), t);
+        assert_eq!(m.adding, None);
+        m.add_receiver("192.0.2.6");
+        m.apply(Event::Added(Err("no answer".into())), t);
+        assert_eq!(m.adding, Some(Err("no answer".into())));
     }
 
     #[test]
