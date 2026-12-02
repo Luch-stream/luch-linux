@@ -1143,11 +1143,7 @@ async fn update_now(p: &Luch1Proxy<'_>) -> Result<(), String> {
         let v = update_state(&p.update().await.map_err(e)?);
         let state = v["state"].as_str().unwrap_or("");
         let line = match state {
-            "downloading" => format!(
-                "downloading Luch {}… {}%",
-                v["latest"].as_str().unwrap_or(""),
-                v["percent"]
-            ),
+            "downloading" => format!("downloading Luch {}…", v["latest"].as_str().unwrap_or("")),
             "installing" => "installing…".into(),
             "waiting" => "installed; luchd restarts when nothing is shown on a TV".into(),
             "restarting" => "restarting luchd".into(),
