@@ -51,7 +51,19 @@ test('TVs without Luch are told by their id', () => {
     const isTv = new Function('id', ext.match(/function isTv\(id\) \{([\s\S]*?)\n\}/)[1]);
     assert.ok(isTv('cast:1c4f3a2b9d8e7f60a1b2c3d4e5f60718'));
     assert.ok(isTv('dlna:5f1c2e3d-0000-1000-8000-0123456789ab'));
+    assert.ok(isTv('miracast:5f1c2e3d-0000-1000-8000-0123456789ab'));
     assert.ok(!isTv('3f0c2a8e-9d1b-4c7e-8a55-0b6f2d9e1c47'));
+});
+
+test('a Miracast sink is offered mirroring and nothing it cannot do', () => {
+    const fns = ['isTv', 'isMiracast', 'mirrors'].map(n => ext.match(new RegExp(`function ${n}\\(id\\) \\{[\\s\\S]*?\\n\\}`))[0]);
+    const mirrors = new Function('id', `${fns.join('\n')}\nreturn mirrors(id);`);
+    assert.ok(mirrors('miracast:5f1c2e3d-0000-1000-8000-0123456789ab'));
+    assert.ok(mirrors('3f0c2a8e-9d1b-4c7e-8a55-0b6f2d9e1c47'));
+    assert.ok(!mirrors('dlna:5f1c2e3d-0000-1000-8000-0123456789ab'));
+    // No file sending and no sound-only mode to a sink that plays neither.
+    assert.match(ext, /if \(!isMiracast\(id\)\)\n\s*add\(T\.audio/);
+    assert.match(ext, /if \(!isMiracast\(id\)\) \{\n\s*add\(T\.sendFile/);
 });
 
 test('the menu follows a direct connection, and only while it is under way', () => {

@@ -182,6 +182,7 @@ pub fn kind_of(id: &str) -> &'static str {
     match id.split_once(':').map(|(k, _)| k) {
         Some("cast") => "cast",
         Some("dlna") => "dlna",
+        Some("miracast") => "miracast",
         _ => "luch",
     }
 }
@@ -1938,6 +1939,7 @@ mod tests {
     fn the_kind_comes_from_the_id() {
         assert_eq!(kind_of("cast:1c4f3a2b9d8e7f60a1b2c3d4e5f60718"), "cast");
         assert_eq!(kind_of("dlna:5f1c2e3d-0000-1000-8000-0123456789ab"), "dlna");
+        assert_eq!(kind_of("miracast:5f1c2e3d-0000-1000-8000-0123456789ab"), "miracast");
         assert_eq!(kind_of("3f0c2a8e-9d1b-4c7e-8a55-0b6f2d9e1c47"), "luch");
     }
 

@@ -411,9 +411,19 @@ function showFile(path) {
         });
 }
 
-/** A TV without the Luch app (luchd's "cast:" and "dlna:" ids): it plays files, it cannot mirror or sleep. */
+/** A TV without the Luch app (luchd's "cast:", "dlna:" and "miracast:" ids): it cannot sleep or show a presentation. */
 function isTv(id) {
-    return /^(cast|dlna):/.test(id);
+    return /^(cast|dlna|miracast):/.test(id);
+}
+
+/** A Miracast sink: it mirrors the screen and nothing else (no files, no sound alone). */
+function isMiracast(id) {
+    return /^miracast:/.test(id);
+}
+
+/** What one tap or the mirror actions can go to: a Luch receiver or a Miracast sink. */
+function mirrors(id) {
+    return !isTv(id) || isMiracast(id);
 }
 
 /** Files picked in a dialog (zenity, or kdialog), or [] when cancelled or there is no dialog to show. */
@@ -753,18 +763,21 @@ class LuchToggle extends QuickMenuToggle {
                 add(T.stop, () => this._proxy.StopMirrorAsync(id));
             } else if (group && Group.candidates([[id]]).length > 0) {
                 add(G.addTo, () => this._proxy.AddToGroupAsync(group.members[0].id, id, ''));
-            } else if (!isTv(id)) {
+            } else if (mirrors(id)) {
                 add(T.fast, () => this._mirror(id, 'fast'));
                 add(T.monitor, () => this._mirror(id, 'monitor'));
                 add(T.window, () => this._mirror(id, 'window'));
                 add(T.extend, () => this._mirror(id, 'virtual'));
-                add(T.audio, () => this._mirror(id, 'audio'));
+                if (!isMiracast(id))
+                    add(T.audio, () => this._mirror(id, 'audio'));
             }
-            add(T.sendFile, async () => {
-                const files = await chooseFiles(T.chooseFiles);
-                if (files.length > 0)
-                    await this._proxy.CastAsync(id, files, '');
-            });
+            if (!isMiracast(id)) {
+                add(T.sendFile, async () => {
+                    const files = await chooseFiles(T.chooseFiles);
+                    if (files.length > 0)
+                        await this._proxy.CastAsync(id, files, '');
+                });
+            }
             // A presentation needs the receiver's document view, which TVs without Luch do not have.
             if (!isTv(id)) {
                 add(T.present, async () => {
@@ -1035,7 +1048,7 @@ class LuchToggle extends QuickMenuToggle {
             return;
         }
         // One tap = the lowest-latency mode to the last (or only/first) receiver.
-        const target = this._rows.find(r => r[0] === this._lastId) ?? this._rows.find(r => !isTv(r[0]));
+        const target = this._rows.find(r => r[0] === this._lastId) ?? this._rows.find(r => mirrors(r[0]));
         if (target)
             this._guarded(target[0], target[1], () => this._mirror(target[0], 'fast'))();
         else
