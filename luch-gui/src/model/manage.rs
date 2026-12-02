@@ -1,0 +1,121 @@
+//! Looking after the TVs: turning them off and on, forgetting a pairing, whether one may control this computer.
+
+use super::Model;
+use crate::{
+    known::{Info, Known},
+    messages::Command,
+};
+
+impl Model {
+    /// Known receivers that are off, which can be woken or could be after a step.
+    pub fn off(&self) -> Vec<&Known> {
+        self.known
+            .iter()
+            .filter(|k| !k.online && (!k.wake.is_empty() || k.hint.is_some()))
+            .filter(|k| self.receivers.iter().all(|r| r.id != k.id))
+            .collect()
+    }
+
+    pub fn sleep(&self, id: &str) -> Vec<Command> {
+        vec![Command::Sleep(id.into())]
+    }
+
+    pub fn wake(&mut self, id: &str) -> Vec<Command> {
+        self.waking.insert(id.into());
+        vec![Command::Wake(id.into())]
+    }
+
+    /// Listens for the remote's power key, while the TV is off.
+    pub fn learn_wake(&mut self, id: &str) -> Vec<Command> {
+        self.learning.insert(id.into());
+        vec![Command::LearnWake(id.into())]
+    }
+
+    pub fn forget(&mut self, id: &str) -> Vec<Command> {
+        self.infos.remove(id);
+        vec![Command::Forget(id.into()), Command::LoadInfo(id.into())]
+    }
+
+    pub fn set_input_choice(&mut self, id: &str, choice: &str) -> Vec<Command> {
+        self.input_choices.insert(id.into(), choice.into());
+        vec![Command::SetInputChoice(id.into(), choice.into())]
+    }
+
+    pub(super) fn info_read(&mut self, id: String, info: Info, input_choice: String) {
+        self.input_choices.insert(id.clone(), input_choice);
+        self.infos.insert(id, info);
+    }
+
+    /// `Wake` answered: on failure it stops waiting at once; else until the receiver appears.
+    pub(super) fn woke(&mut self, id: &str, answer: Result<(), String>) {
+        if let Err(why) = answer {
+            self.waking.remove(id);
+            self.error = Some(why);
+        }
+    }
+
+    pub(super) fn learnt(&mut self, id: &str, answer: Result<(), String>) -> Vec<Command> {
+        self.learning.remove(id);
+        match answer {
+            Ok(()) => vec![Command::LoadKnown],
+            Err(why) => {
+                self.error = Some(why);
+                Vec::new()
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::*;
+    use crate::{messages::Event, receivers::Receiver};
+
+    fn known(id: &str, online: bool, wake: &[&str]) -> Known {
+        Known {
+            id: id.into(),
+            online,
+            wake: wake.iter().map(|w| w.to_string()).collect(),
+            ..Known::default()
+        }
+    }
+
+    #[test]
+    fn only_those_off_and_not_listed_are_offered_to_wake() {
+        let (mut m, t) = (Model::default(), Instant::now());
+        let list = vec![
+            known("off", false, &["wol"]),
+            known("on", true, &["wol"]),
+            known("listed", false, &["wol"]),
+            known("cannot", false, &[]),
+        ];
+        m.apply(Event::Known(list), t);
+        let listed = Receiver {
+            id: "listed".into(),
+            ..Receiver::default()
+        };
+        m.apply(Event::Receivers(vec![listed]), t);
+        let off: Vec<&str> = m.off().iter().map(|k| k.id.as_str()).collect();
+        assert_eq!(off, ["off"]);
+    }
+
+    #[test]
+    fn waking_waits_until_it_appears_or_fails() {
+        let (mut m, t) = (Model::default(), Instant::now());
+        assert_eq!(m.wake("tv"), [Command::Wake("tv".into())]);
+        m.apply(Event::Woke("tv".into(), Ok(())), t);
+        assert!(m.waking.contains("tv"));
+        let tv = Receiver {
+            id: "tv".into(),
+            ..Receiver::default()
+        };
+        m.apply(Event::Receivers(vec![tv]), t);
+        assert!(!m.waking.contains("tv"));
+        m.wake("tv");
+        m.apply(Event::Woke("tv".into(), Err("no way".into())), t);
+        assert!(m.waking.is_empty());
+        assert_eq!(m.error.as_deref(), Some("no way"));
+    }
+}

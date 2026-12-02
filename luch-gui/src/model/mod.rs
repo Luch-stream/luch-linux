@@ -2,13 +2,18 @@
 //! functions: no D-Bus and no drawing, so all of it is tested directly.
 
 mod cast;
+mod manage;
 mod pairing;
 mod settings;
 mod show;
 
-use std::{collections::HashMap, time::Instant};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Instant,
+};
 
 use crate::{
+    known::{Info, Known},
     media::Volume,
     messages::{Command, Event, Pick, ReceiverSettings, Request, SenderSettings},
     receivers::Receiver,
@@ -41,6 +46,14 @@ pub struct Model {
     shows: HashMap<String, Show>,
     casts: HashMap<String, Casting>,
     pub volumes: HashMap<String, Volume>,
+    pub known: Vec<Known>,
+    pub infos: HashMap<String, Info>,
+    /// "ask" or "always": whether a receiver may control this computer.
+    pub input_choices: HashMap<String, String>,
+    /// Receivers a wake was sent to, and not yet listed.
+    pub waking: HashSet<String>,
+    /// Receivers whose remote is being listened for.
+    pub learning: HashSet<String>,
     /// When each failed show failed.
     failed_at: HashMap<String, Instant>,
     /// What the worker was last told to watch.
@@ -58,6 +71,10 @@ impl Model {
             Event::Connected(id, answer) => return self.connect_answered(&id, answer),
             Event::Cast(id, answer) => return self.cast_answered(&id, answer),
             Event::Presented(id, answer) => return self.presented(&id, answer),
+            Event::Known(known) => self.known = known,
+            Event::Info(id, info, input) => self.info_read(id, info, input),
+            Event::Woke(id, answer) => self.woke(&id, answer),
+            Event::Learnt(id, answer) => return self.learnt(&id, answer),
             Event::Page(id, page) => self.turned(&id, page),
             Event::Media(id, playback) => return self.media(&id, playback),
             Event::Volume(id, volume) => match volume {

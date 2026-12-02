@@ -367,6 +367,13 @@ async fn run(luchd: LuchProxy<'static>, command: Command, events: Events) {
         }
         // The loop keeps it.
         Command::Watch(_) => {}
+        Command::LoadKnown
+        | Command::LoadInfo(_)
+        | Command::SetInputChoice(..)
+        | Command::Sleep(_)
+        | Command::Wake(_)
+        | Command::LearnWake(_)
+        | Command::Forget(_) => {}
         Command::PickFiles(id, what, title) => {
             let conn = luchd.inner().connection();
             let (many, filter) = match what {

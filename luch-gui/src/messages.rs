@@ -2,6 +2,7 @@
 //! commands and gets events.
 
 use crate::{
+    known::{Info, Known},
     media::{Playback, Volume},
     pairing::Step,
     receivers::Receiver,
@@ -85,6 +86,17 @@ pub enum Command {
     MediaCommand(String, String),
     /// What a receiver plays now.
     LoadMedia(String),
+    LoadKnown,
+    /// A receiver's `Info` and whether it may control this computer.
+    LoadInfo(String),
+    SetInputChoice(String, String),
+    /// Turn a TV off.
+    Sleep(String),
+    Wake(String),
+    /// Listen for the remote's power key, for waking it later.
+    LearnWake(String),
+    /// Forget the pairing.
+    Forget(String),
     /// Read a receiver's volume.
     LoadVolume(String),
     /// A word of `SetVolume`: "0".."100", "mute", "unmute".
@@ -124,6 +136,12 @@ pub enum Event {
     Cast(String, Result<String, String>),
     /// What a receiver plays, `None` when nothing.
     Media(String, Option<Playback>),
+    Known(Vec<Known>),
+    Info(String, Info, String),
+    /// `Wake` has answered.
+    Woke(String, Result<(), String>),
+    /// `LearnWake` has answered.
+    Learnt(String, Result<(), String>),
     /// A receiver's volume, `None` while it has not said.
     Volume(String, Option<Volume>),
 }

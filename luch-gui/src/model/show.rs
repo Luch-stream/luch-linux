@@ -129,6 +129,8 @@ impl Model {
             .collect();
         self.casts
             .retain(|id, _| receivers.iter().any(|r| &r.id == id));
+        self.waking
+            .retain(|id| receivers.iter().all(|r| &r.id != id));
         for r in &receivers {
             match self.shows.get_mut(&r.id) {
                 // Started somewhere else: `luchctl`, the GNOME menu, this window before a restart.
