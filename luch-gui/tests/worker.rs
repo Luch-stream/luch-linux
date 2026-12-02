@@ -46,6 +46,10 @@ fn asks_for_pairing(id: &str) -> fdo::Error {
 impl FakeLuchd {
     fn refresh(&self) {}
 
+    fn devices(&self) -> String {
+        r#"[{"id":"tv","can":["mirror","media","photo","doc","volume"]}]"#.into()
+    }
+
     async fn mirror(&self, id: &str, source: &str) -> fdo::Result<()> {
         let connecting = self.0.lock().unwrap().connecting.clone();
         if let Some(connecting) = connecting {
@@ -262,6 +266,7 @@ async fn learns_everything_when_luchd_appears() {
         m.service == Some(true)
             && m.sources == ["fast", "monitor"]
             && m.receivers.len() == 1
+            && m.receivers[0].able("doc")
             && m.sender
                 == Some(SenderSettings {
                     local_audio: true,

@@ -306,8 +306,8 @@ mod tests {
         vec![Receiver {
             id: "tv".into(),
             name: "TV".into(),
-            model: String::new(),
             mirroring,
+            ..Receiver::default()
         }]
     }
 

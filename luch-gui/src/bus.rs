@@ -13,6 +13,7 @@ pub const NAME: &str = "dev.luch.Luch1";
 )]
 pub trait Luch {
     fn receivers(&self) -> zbus::Result<Vec<Row>>;
+    fn devices(&self) -> zbus::Result<String>;
     fn refresh(&self) -> zbus::Result<()>;
     fn sources(&self) -> zbus::Result<Vec<String>>;
 

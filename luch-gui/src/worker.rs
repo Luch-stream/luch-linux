@@ -19,7 +19,7 @@ use crate::{
     bus::{LuchProxy, NAME},
     messages::{Command, Event, ReceiverSettings, SenderSettings},
     pairing::Step,
-    receivers::Receiver,
+    receivers::{self, Receiver},
     sizes,
     stats::Stats,
     update::Update,
@@ -223,12 +223,20 @@ async fn settings(luchd: LuchProxy<'static>, events: Events) {
 }
 
 async fn list(luchd: LuchProxy<'static>, events: Events) {
-    match luchd.receivers().await {
-        Ok(rows) => events.send(Event::Receivers(
-            rows.into_iter().map(Receiver::from).collect(),
-        )),
+    match read_list(&luchd).await {
+        Ok(receivers) => events.send(Event::Receivers(receivers)),
         Err(e) => events.send(Event::Error(words(e))),
     }
+}
+
+async fn read_list(luchd: &LuchProxy<'static>) -> zbus::Result<Vec<Receiver>> {
+    let rows = luchd.receivers().await?;
+    // A luchd without `Devices` lists Luch receivers only.
+    let devices = luchd.devices().await.unwrap_or_default();
+    Ok(receivers::with_devices(
+        rows.into_iter().map(Receiver::from).collect(),
+        &devices,
+    ))
 }
 
 async fn sender(luchd: &LuchProxy<'static>, events: &Events) {
@@ -276,10 +284,8 @@ async fn poll(luchd: LuchProxy<'static>, watched: Vec<String>, events: Events) {
     }
     // The signals say when the list changes; reading it here too is what `luchctl` does. A luchd that just went
     // away is `presence`'s news, not an error.
-    if let Ok(rows) = luchd.receivers().await {
-        events.send(Event::Receivers(
-            rows.into_iter().map(Receiver::from).collect(),
-        ));
+    if let Ok(receivers) = read_list(&luchd).await {
+        events.send(Event::Receivers(receivers));
     }
 }
 

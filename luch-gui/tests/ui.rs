@@ -31,7 +31,7 @@ fn receiver(id: &str, name: &str) -> Receiver {
         id: id.into(),
         name: name.into(),
         model: "Android TV".into(),
-        mirroring: false,
+        ..Receiver::default()
     }
 }
 
