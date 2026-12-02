@@ -1,0 +1,74 @@
+# Transport icons and words
+
+How Luch reaches a TV ("the way"), drawn and named the same in every app: the GNOME extension and `luchctl` here,
+the Mac and iOS apps (luch-mac), the Windows tray (luch-win) and the Android phone sender (luch-android). A person
+picking a TV sees the way that will be used and what it can do, and in "Other ways…" every way to that TV with one
+line on what it is and why to choose it.
+
+![All icons](sheet.png)
+
+## What is here
+
+| Path | What |
+|---|---|
+| `src/*.svg` | the drawings, 16×16, with strokes: edit these |
+| `ways.json` | the words, English and Russian: each way's name, one line on what and why, the screen's delay, what it can do; the badges; why something is greyed out |
+| `build.py` | makes everything below from `src/` and `ways.json` (needs `pip install picosvg` and `rsvg-convert`) |
+| `symbolic/*-symbolic.svg` | fills only, `#222`: GNOME recolours them; macOS template images come from these |
+| `color/*.svg` | the same in each way's colour |
+| `android/ic_*.xml` | VectorDrawables, white, tinted by `textColorSecondary` |
+| `png/*-{16,20,24,32,48}.png`, `png/*-template-{16,32}.png` | coloured PNGs (Windows menu), black ones for macOS templates |
+| `sheet.png` | all of them at 16 px and large, ink, colour and on dark |
+
+Ways, best first (`docs/other-tvs.md`): `luch`, `cast`, `miracast`, `mice`, `airplay`, `browser`, `dlna`. Badges:
+`fast` (low delay), `mirror` (shows the screen), `media` (plays videos), `audio` (sound only), `speaker` (no screen).
+
+## Which way a row is
+
+luchd's `Devices` gives each row's `kind` and every way as `transports`, each with its own `can` and `control_ms`.
+The front-ends map that to a way here:
+
+- an id starting `web-` is a browser showing Luch's web receiver: `browser`;
+- kind `miracast` with `"via":"mice"` or an id starting `mice:` is Miracast over the network: `mice`;
+- any other kind is the way of that name; an unknown kind is shown with no icon, by its name.
+
+Badges of a row come from what its way can: `fast` when a command shows within 50 ms (Luch), `mirror` with
+`mirror`, `media` with `media` or `photo`, `audio` when sound is all it takes, `speaker` when the row says
+`"screen": false`. A way whose `can` lacks `mirror` but has a `line_no_mirror` shows that line instead (Cast before
+Cast Streaming, AirPlay with sound only).
+
+## Where the pictures come from, and the brands
+
+Every drawing here is new, made for Luch, and licensed like the rest of Luch: **GPL-3.0-or-later**. No logo, glyph
+or file of another company is copied. The protocol's name is written next to its icon, which is the plain naming of
+what the app talks to.
+
+- **Luch**: our own `luch-symbolic.svg`.
+- **Google Cast**: Google asks apps that use its Cast SDK to show the Cast button, and ships that icon with the SDK.
+  Luch does not use the SDK (luchd speaks CASTV2 itself), and "Google Cast" and "Chromecast" are Google's marks for
+  certified products. So the icon is our own drawing of the common convention (a screen with waves from its lower-left
+  corner, as people know it from casting), in our colours, never Google's four, and the name only says which
+  protocol it is.
+- **AirPlay**: Apple's AirPlay glyph (a screen over a triangle, and the audio one, rings over a triangle) is for
+  products under Apple's licence ("Works with Apple AirPlay"); the SF Symbols `airplayvideo`/`airplayaudio` may be
+  used only to refer to Apple's AirPlay, in apps on Apple's platforms. Luch is cross-platform and not licensed, so it
+  draws a neutral sign (rings rising from a point over a base, no screen, no triangle) on every platform, the Mac and
+  iPhone included, and writes "AirPlay" beside it.
+- **Miracast**: a Wi-Fi Alliance mark with a certification logo; not used. Ours is a screen with Wi-Fi in it.
+- **Miracast over the network** (Microsoft's MS-MICE): no logo exists; a screen with a small network in it.
+- **DLNA**: the DLNA logo is a certification mark; not used. Ours is a screen with a play mark, hung on a network.
+- **TV browser**: a screen with a globe.
+- Badges: generic signs (a flash, two windows, a play mark, a note, a speaker), drawn here.
+
+## The copies
+
+| App | Where | How |
+|---|---|---|
+| GNOME extension | `gnome-extension/luch@toxblh.github.io/icons/` | `symbolic/`; the words in `ways.js` (a test keeps them equal to `ways.json`) |
+| luchctl | `luchctl/src/ways.rs` | the words, `include_str!` of `ways.json` |
+| Mac, iOS (luch-mac) | `Sources/LuchUI/Resources/Ways/`, `ways.json` | template PNGs, the same `ways.json` |
+| Windows (luch-win) | `assets/ways/` | coloured PNGs, the same `ways.json` |
+| Android (luch-android) | `res/drawable/ic_way_*.xml`, `ic_badge_*.xml`, `res/values*/ways.xml` | VectorDrawables, the words as string resources |
+
+After a change here: run `build.py`, then copy to each app (each repository's README of its copy says the paths) and
+run its tests, which compare the copy with the words here.
