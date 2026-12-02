@@ -8,15 +8,12 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Luch")
-            .with_app_id("luch-gui")
+            // Matches contrib/dev.luch.Luch.desktop, so the desktop shows the window with its icon.
+            .with_app_id("dev.luch.Luch")
             .with_icon(theme::icon_data())
             .with_inner_size([460.0, 720.0])
             .with_min_inner_size([380.0, 480.0]),
         ..Default::default()
     };
-    eframe::run_native(
-        "luch-gui",
-        options,
-        Box::new(|cc| Ok(Box::new(App::new(cc)))),
-    )
+    eframe::run_native("Luch", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
 }
