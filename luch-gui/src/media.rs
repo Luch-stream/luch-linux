@@ -1,0 +1,90 @@
+//! What a receiver plays for us, from `MediaState` and `MediaStateChanged` (`media_state`, PROTOCOL.md 4b).
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum State {
+    #[default]
+    Loading,
+    Playing,
+    Paused,
+    Ended,
+    Error,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Playback {
+    pub state: State,
+    /// Seconds.
+    pub position: f64,
+    /// `None` for a live stream, or while not known.
+    pub duration: Option<f64>,
+}
+
+impl Playback {
+    /// `None` when nothing plays: `{}`, or the `stopped` that ends it.
+    pub fn parse(json: &str) -> Option<Playback> {
+        let v: serde_json::Value = serde_json::from_str(json).ok()?;
+        let state = match v["state"].as_str()? {
+            "loading" => State::Loading,
+            "playing" => State::Playing,
+            "paused" => State::Paused,
+            "ended" => State::Ended,
+            "error" => State::Error,
+            _ => return None,
+        };
+        Some(Playback {
+            state,
+            position: v["pos"].as_f64().unwrap_or(0.0).max(0.0),
+            duration: v["dur"].as_f64().filter(|d| *d > 0.0),
+        })
+    }
+}
+
+/// `1:05` or `1:02:03`, as players write a time.
+pub fn clock(seconds: f64) -> String {
+    let s = seconds.max(0.0) as u64;
+    let (h, m, s) = (s / 3600, s / 60 % 60, s % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_film_playing() {
+        let p = Playback::parse(r#"{"t":"media_state","state":"playing","pos":65.4,"dur":5400}"#);
+        assert_eq!(
+            p,
+            Some(Playback {
+                state: State::Playing,
+                position: 65.4,
+                duration: Some(5400.0)
+            })
+        );
+    }
+
+    #[test]
+    fn a_live_stream_has_no_length() {
+        let p = Playback::parse(r#"{"state":"paused","pos":1,"dur":null}"#).unwrap();
+        assert_eq!((p.state, p.duration), (State::Paused, None));
+    }
+
+    #[test]
+    fn nothing_or_stopped() {
+        assert_eq!(Playback::parse("{}"), None);
+        assert_eq!(
+            Playback::parse(r#"{"state":"stopped","reason":"back"}"#),
+            None
+        );
+    }
+
+    #[test]
+    fn times_as_players_write_them() {
+        assert_eq!(clock(65.4), "1:05");
+        assert_eq!(clock(3723.0), "1:02:03");
+    }
+}

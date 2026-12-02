@@ -4,6 +4,7 @@ pub mod app;
 pub mod bus;
 pub mod chooser;
 pub mod i18n;
+pub mod media;
 pub mod messages;
 pub mod model;
 pub mod pairing;
