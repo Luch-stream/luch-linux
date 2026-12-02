@@ -5,6 +5,11 @@
 use luch_recv::{desktop, gate, player, Options};
 use std::{net::Ipv4Addr, sync::Arc};
 
+// println! that ends quietly on a closed stdout (`luch-recv paired | head -1`).
+macro_rules! println {
+    ($($t:tt)*) => { luch_proto::out(format_args!("{}\n", format_args!($($t)*))) };
+}
+
 const USAGE: &str = "\
 luch-recv: shows another device's screen and plays its sound here (a Luch receiver)
 

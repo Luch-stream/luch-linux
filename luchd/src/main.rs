@@ -3933,7 +3933,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     match command(&std::env::args().skip(1).collect::<Vec<_>>()) {
         Run::Serve => {}
         Run::Print(s) => {
-            println!("{s}");
+            // Quietly when stdout is closed (`luchd --help | head -1`).
+            luch_proto::out(format_args!("{s}\n"));
             return Ok(());
         }
         Run::Wrong(s) => {

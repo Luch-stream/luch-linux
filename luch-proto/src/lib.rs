@@ -28,5 +28,17 @@ pub const APP: &str = concat!("luchd/", env!("CARGO_PKG_VERSION"));
 pub const DBUS_NAME: &str = "dev.luch.Luch1";
 pub const DBUS_PATH: &str = "/dev/luch/Luch1";
 
+/// Writes to stdout as `print!` does, but a closed stdout (`luchctl stats | head -1`) ends the program quietly, with
+/// status 0, where `print!` would panic. The command-line programs' own `print!`/`println!` come here.
+pub fn out(args: std::fmt::Arguments) {
+    use std::io::Write;
+    if let Err(e) = std::io::stdout().lock().write_fmt(args) {
+        if e.kind() == std::io::ErrorKind::BrokenPipe {
+            std::process::exit(0);
+        }
+        panic!("failed printing to stdout: {e}");
+    }
+}
+
 /// D-Bus row: id, name, model, address, ifname, port, connected, mirroring.
 pub type ReceiverRow = (String, String, String, String, String, u16, bool, bool);

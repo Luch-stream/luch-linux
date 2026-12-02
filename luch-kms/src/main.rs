@@ -161,7 +161,12 @@ fn main() {
             }
             return;
         }
-        Run::Print(s) => return println!("{s}"),
+        Run::Print(s) => {
+            // Quietly when stdout is closed (`luch-kms --help | head -1`): no panic.
+            use std::io::Write;
+            let _ = writeln!(std::io::stdout(), "{s}");
+            return;
+        }
         Run::Wrong(s) => {
             eprintln!("{s}");
             std::process::exit(2);

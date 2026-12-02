@@ -4,6 +4,16 @@ use futures_util::StreamExt;
 use luch_proto::ReceiverRow;
 use std::io::IsTerminal;
 
+// print!/println! that end luchctl quietly on a closed stdout (`luchctl stats | head -1`): before the `mod` lines,
+// so every module has them.
+macro_rules! print {
+    ($($t:tt)*) => { luch_proto::out(format_args!($($t)*)) };
+}
+macro_rules! println {
+    () => { luch_proto::out(format_args!("\n")) };
+    ($($t:tt)*) => { luch_proto::out(format_args!("{}\n", format_args!($($t)*))) };
+}
+
 mod choice;
 mod desktop;
 mod gateway;
