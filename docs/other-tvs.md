@@ -2,7 +2,7 @@
 
 A hotel TV, a friend's Chromecast, a TV whose shop has no Luch: "cast this video" and, later, "show this screen"
 should work there too. This page compares the ways such TVs can be reached, says which luchd uses and in what
-order, what is built, how it is tested without hardware, and the plan for mirroring.
+order, what is built (mirroring to Cast included), how it is tested without hardware, and the plan for Miracast.
 
 ## The ways, side by side
 
@@ -11,7 +11,7 @@ order, what is built, how it is tested without hardware, and the plan for mirror
 | Found by | mDNS `_luch._tcp` | mDNS `_googlecast._tcp` | mDNS `_airplay._tcp`, `_raop._tcp` | SSDP `MediaRenderer:1` | Wi-Fi Direct (P2P IE with WFD); MS-MICE: mDNS `_display._tcp` | SSDP `roku:ecp`, DIAL `urn:dial-multiscreen-org:service:dial:1` |
 | Who has it | TVs with the app | Chromecast, Google TV, Android TV, some Sony/Philips/TCL/Vizio | Apple TV; Samsung, LG, Sony, Vizio, Roku TVs since ~2019 | nearly every smart TV since ~2012, Kodi, VLC (as renderer), gmrender | most Android, Samsung, LG TVs and sticks; Windows | Roku players and TVs; DIAL: many TVs (YouTube, Netflix) |
 | Media (the TV fetches a link) | yes | yes (MP4, WebM, HLS, DASH) | yes (HLS, MP4) | yes, formats per TV, strict MIME | no | Play on Roku (MP4, HLS) |
-| Mirroring | yes, 15-40 ms est. | Cast Streaming, ~150-300 ms | yes, FairPlay-encrypted | no (a live MPEG-TS "video": 2-5 s) | yes, ~100-250 ms | Roku's mirroring is Miracast |
+| Mirroring | yes, 15-40 ms est. | Cast Streaming (built), ~130-250 ms at a 100 ms delay | yes, FairPlay-encrypted | no (a live MPEG-TS "video": 2-5 s) | yes, ~100-250 ms | Roku's mirroring is Miracast |
 | State | pushed | pushed (MEDIA_STATUS) | pushed (/playback-info polled by most) | polled (GENA events exist, often buggy) | none | polled (`/query/media-player`) |
 | Volume | yes | yes | yes | yes (RenderingControl) | the TV's own | key presses |
 | Subtitles | SRT, VTT, ASS | WebVTT, TTML (CORS needed) | in the HLS only | vendor extensions: Samsung `CaptionInfo.sec`, `res text/srt`, `pv:subtitleFileUri`; many TVs ignore all | burned in | no |
@@ -89,21 +89,57 @@ live MPEG-TS is a last resort with seconds of delay.
 - There is no open Cast receiver to run (the Default Media Receiver is Google's page on Google's runtime), so Cast
   is checked against the fake and the protobuf against bytes worked out by hand from `cast_channel.proto`.
 
-## Plan: Cast mirroring (Cast Streaming)
+## Cast mirroring (Cast Streaming)
 
-The way Chrome mirrors a tab: an offer/answer over CASTV2, then RTP over UDP, encrypted. Reference: Open Screen's
-`cast/streaming` (Chromium, BSD), the spec in `cast/streaming/README` there.
+Built: `Mirror` on a Cast row (and `luchctl mirror <tv>`, the GNOME menu) shows this screen on a Chromecast, Google
+TV or Android TV with Cast built in, no app on the TV. It is the way Chrome mirrors a tab, in
+`luchd/src/tv/cast_stream/`:
 
-1. Launch the mirroring receiver (app `0F5096E8`), connect to its transport, send an `OFFER` on
-   `urn:x-cast:com.google.cast.webrtc`: streams (H.264 or VP8 video at 90 kHz, Opus audio at 48 kHz), each with
-   `ssrc`, `aesKey`, `aesIvMask`, `maxBitRate`, resolutions, `targetDelay`; read the `ANSWER` (UDP port, chosen
-   streams). Test: the fake Cast receiver answers an OFFER.
-2. Packetize encoded frames the Cast way (RTP header plus Cast's frame id, packet id and reference frame), encrypt
-   each frame with AES-128-CTR (IV from the mask and the frame id). Test: the fake decrypts and reassembles.
-3. RTCP: sender reports; the receiver's Cast feedback (ACKs, NACKs: resend), PLI: a keyframe. Test: loss injected
-   on loopback.
-4. Feed it from luchd's existing capture and VA-API H.264 encoder (no B-frames, short GOP, `targetDelay` 100 ms).
-5. On a real Chromecast: the latency lab's flashing box, glass to glass. Expect 150-250 ms; Luch is 30-60 ms.
+1. LAUNCH the mirroring receiver `0F5096E8` with `"supportedAppTypes":["WEB"]` (sound only: `85CDB22F`), connect
+   to its transport, and OFFER on `urn:x-cast:com.google.cast.webrtc` every stream we could send: each video codec
+   this machine encodes (H.264 first, then HEVC, AV1), and Opus. Each has its own SSRC, AES key and IV mask,
+   `targetDelay`, and the `adaptive_playout_delay` extension. The ANSWER says the UDP port, which streams it took
+   and its limits: the picture is fitted to `maxDimensions`, the bitrate capped at `maxBitRate`, the delay at
+   `maxDelay`.
+2. Each encoded frame is encrypted (AES-128-CTR, the counter from the mask with the frame id at bytes 8..12, the
+   block cipher libavutil's), cut into packets of at most 1472 bytes with the RTP header (payload type 96 video, 127
+   sound, as Chrome sends them) and Cast's header (frame id, packet id, last packet id, referenced frame).
+3. RTCP: a Sender Report every 500 ms; the receiver's report gives the round trip. Its Cast feedback ACKs frames
+   (and the newer ones in its `CST2` bit vector) and NACKs packets or whole frames: they are sent again from the
+   frames in flight, unless sent within the last round trip. A PLI asks the encoder for a key frame. As in Open
+   Screen's sender: at most 120 frames unacknowledged, and video no more than `clamp(2 * rtt, 82 ms, 2/3 * delay)`
+   in flight; past that a frame is dropped, a key frame is asked for and deltas wait for it. The newest frame's last
+   packet is sent again when nothing comes back (a kickstart).
+4. The frames come from the same capture and encoders as a Luch receiver's (`fast`, `monitor`, `window`,
+   `virtual`), with each frame's capture time as its reference: the TV plays it `targetDelay` after capture.
+5. Sound: Opus in 5 ms frames if the TV takes Opus. A TV that takes no Opus mirrors silently (luchd logs it). AAC is
+   not offered.
+6. Stop, takeover (another phone casts, the app is closed on the TV), volume and `Stats` work as for a Luch
+   receiver. `Stats` says `"way":"cast-stream"` with `delay_ms`, the TV's `receiver_delay_ms`, `rtt_ms`,
+   `ack_lag_ms` (capture to ACK), `retransmits`, `dropped`, and per stream `video`/`audio`.
+
+The ranking for mirroring stays Luch, then Cast Streaming, then Miracast: a TV with both shows as its Luch row.
+
+**The delay.** `targetDelay` is how long after capture the TV plays a frame: the latency, more or less, plus the
+TV's display. Chrome uses 400 ms; luchd starts at 100 ms (castctl, MIT, saw "playing" at 100 ms on Chromecasts).
+To try lower:
+
+- `LUCH_CAST_DELAY_MS=60` in luchd's environment: the delay of every Cast mirroring started (1..5000).
+- `luchctl delay <tv> 60` (D-Bus `SetPlayoutDelay(id, ms)`): the running session's, from its next frame, through
+  the adaptive-latency extension; and the next sessions' too. `luchctl delay default 60` sets only the next ones.
+
+Expect 130-250 ms glass to glass at 100 ms (the delay, the TV's decoder and display); 30-60 ms on a TV that keeps
+up. A Chromecast may clamp or ignore a delay below what it can keep: `receiver_delay_ms` in `luchctl stats` is
+what its feedback says it plays at. Luch is 30-60 ms at all times.
+
+References: Open Screen's `cast/streaming` (Chromium, BSD-3-Clause): the packet and RTCP layouts, the sender's
+rules, and the test vectors; castctl (MIT, Peter Rekdal Khan-Sunde): the launch and the 100 ms delay that works.
+
+Tested without hardware (`tv/tests.rs`, `cast_mirroring`): the fake Cast receiver launches the mirroring app,
+answers the OFFER (the codecs it is told to take, its limits), receives on loopback UDP, decrypts and reassembles
+every frame and checks ids, references, key flags, timestamps and the delay extension, answers Sender Reports,
+ACKs, NACKs lost packets and sends PLIs. The packet, RTCP and AES-CTR code is checked against Open Screen's test
+bytes and NIST SP 800-38A F.5.1.
 
 ## Plan: Miracast
 
@@ -139,3 +175,8 @@ gmediarender on another Linux machine. Laptop and TVs on one network, TCP 47810 
    Chromecast from a phone (`stopped` `replaced`), `StopCast` (the Chromecast back to its ambient screen).
 6. Leave a Cast session paused for 10 minutes: it must stay (heartbeat).
 7. Note every prompt the TV shows and which setting it needed.
+8. Mirroring: `luchctl mirror <chromecast> fast`: the picture within 2 s; `luchctl stats`: `cast-stream`, the
+   codec it took (luchd's log), `delay 100 ms (TV 100 ms)`, rtt, `dropped 0`. Then `luchctl latency on`, film the
+   laptop and the TV together at 240 fps, `luchctl latency analyze <video>`; again after `luchctl delay <tv> 60`
+   and `30`. Note where `TV ... ms` stops following, and where `dropped`/`resent` grow or the picture stutters.
+   Stop from a phone's Cast, and with `luchctl stop`: the TV back to its ambient screen.

@@ -48,8 +48,10 @@ M-SEARCH for `MediaRenderer:1` at start, every minute and on `Refresh`, ids `dln
 it speaks: the ways that share an address are put together, and the best one names the row and is used, Luch first,
 then Cast, then DLNA. `Devices` tells the kind and every way; the `transport` option of `Cast` picks another one.
 
-Such a TV plays media and photos (the first picture), with subtitles where it reads them; it cannot mirror the screen,
-show documents or open its YouTube app from here (`Mirror` and `Connect` fail with `NotSupported`). Its state comes
+Such a TV plays media and photos (the first picture), with subtitles where it reads them. A TV with Google Cast also
+mirrors the screen (`Mirror`, Cast Streaming: [other-tvs.md](other-tvs.md)); a DLNA one cannot. Neither shows
+documents or opens its YouTube app from here, and `Connect` fails with `NotSupported` (`Mirror` and `Cast` reach it
+without connecting). Its state comes
 as `media_state` in `MediaState`/`MediaStateChanged` like a Luch receiver's, polled once a second over DLNA. Its
 volume can be set with `SetVolume` while it plays for us.
 
@@ -215,6 +217,13 @@ GNOME 50 still labels portal-created monitors `MetaVendor`: its API has no displ
 Errors: `InvalidArgs` for a bad `source` or unknown id, `Failed` if already mirroring. A failure after the call has
 returned comes as `MirrorFailed`.
 
+On a TV with Google Cast (a `cast:` id) the same sources mirror through Cast Streaming, with no app on the TV: the
+TV's mirroring receiver is launched, and takes one of the codecs this computer encodes (H.264 first) and Opus sound
+if it can. The picture is fitted to what the TV asks for, at most its `maxBitRate`. The TV plays every frame a set
+playout delay after capture: 100 ms unless `LUCH_CAST_DELAY_MS` or `SetPlayoutDelay` says otherwise. Stop,
+`SetVolume`, another phone casting, and the app closed on the TV work as for a Luch receiver. `Failed` when the TV
+takes none of the codecs offered.
+
 While a session runs, `luchd` holds `org.freedesktop.ScreenSaver.Inhibit` (KDE, GNOME and Steam answer it), so the
 screen does not go to sleep under the stream: a sleeping screen has nothing to capture. Nothing happens where nothing
 answers that interface.
@@ -299,6 +308,12 @@ Live numbers as JSON, refreshed every second while mirroring, `{}` otherwise:
 - `host_ms` — capture → encoded packet on the sender (scanout flip time in `fast` mode).
 - `decode_ms` — the receiver's decoder time, as it reports it.
 - `est_ms` — `host_ms + rtt_ms / 2 + decode_ms`; the display's own latency is not included.
+- On a TV mirrored through Cast Streaming, `receiver` is the sender's view of it instead:
+  `{"way": "cast-stream", "delay_ms", "receiver_delay_ms", "rtt_ms", "ack_lag_ms", "retransmits", "dropped",
+  "video": {...}, "audio": {...}}`. `delay_ms` is the playout delay asked for, `receiver_delay_ms` the one the TV's
+  feedback says it plays at, `ack_lag_ms` capture to the TV's ACK, `retransmits` packets sent again on its NACKs,
+  `dropped` frames not sent because too many were unacknowledged (a key frame follows). Per stream: `frames`,
+  `in_flight`, `kickstarts`, `plis`.
 - `idr` — keyframe requests: `asked`, `merged` (into one already pending: a group's members that lost the same
   frame) and `sent` (IDRs forced). At most one IDR per 500 ms for the whole session; a request within that wait is
   kept and served at its end.
@@ -329,6 +344,14 @@ Whether a receiver's touch screen, keyboard, mouse and gamepads may control this
 (PROTOCOL.md 4i, [input.md](input.md)): `ask` (default: a notification asks at its first use in a session, with
 allow once / always / don't allow) or `always` (what "Always allow" saves). Kept in `~/.config/luch/input`;
 `ask` takes an `always` back from the next session.
+### `SetPlayoutDelay(s id, u ms)`
+
+The playout delay for mirroring through Cast Streaming, 1 to 5000 ms: how long after capture a TV with Cast shows a
+frame. With an `id` mirroring through Cast it changes that session from its next frame (the TV is told in the frame
+itself), and the next sessions too; with `""` only the next sessions. Not kept across restarts of luchd
+(`LUCH_CAST_DELAY_MS` is). A TV may keep a longer delay than asked: `Stats` says what it plays at. Errors:
+`InvalidArgs` out of range, or for an id not mirroring through Cast.
+
 ### `LatencyLab(s id, b on) → s`
 
 The latency lab ([latency-lab.md](latency-lab.md)). `on`: serves a page on `127.0.0.1` (a free port) and returns its
