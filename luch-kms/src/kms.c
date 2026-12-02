@@ -217,6 +217,7 @@ static GLuint program(const char *frag) {
 // Layers are blended bottom up over black, premultiplied as KMS blends planes by default; dst is a layer's rectangle on
 // the picture, area its part of the buffer, both in 0..1.
 #define MAX_LAYERS 6 // Intel's displays have up to five planes besides the cursor
+#define MAX_PLANES 16 // that can show on one screen
 #define FRAG_HEAD "#version 300 es\n#extension GL_OES_EGL_image_external_essl3 : require\nprecision highp float;\n" \
                   "uniform samplerExternalOES l0, l1, l2, l3, l4, l5; uniform vec4 dst[6], area[6]; uniform int layers;\n" \
                   "uniform samplerExternalOES cur; uniform vec4 crect; uniform bool has_cur; uniform int taps;\n" \
@@ -255,9 +256,10 @@ static Target targets[16]; static int n_targets;
 
 /// Imported scanout buffer, keyed by KMS framebuffer id (the compositor cycles a few of them).
 typedef struct { uint32_t fb_id; ino_t ino; GLuint tex; EGLImage img; int fd; int w, h; } Source;
-/// Separate caches: a new buffer of one layer or of the cursor must never evict another one being sampled.
+/// Separate caches, one a plane: a new buffer of a plane or of the cursor must never evict another one being sampled,
+/// and a plane's buffers stay imported when the planes under it come and go.
 typedef struct { Source s[8]; int next; } Cache;
-static Cache layer_cache[MAX_LAYERS], cursor_cache;
+static Cache plane_cache[MAX_PLANES], cursor_cache;
 
 static Target *target_for(EGLDisplay d, AVFrame *f, int W, int H) {
     VASurfaceID id = (VASurfaceID)(uintptr_t)f->data[3];
@@ -364,8 +366,7 @@ static uint32_t find_cursor(int fd, uint32_t crtc, PlaneProps *pp) {
 /// A plane that may show part of the screen, with the ids of the properties read for every frame.
 typedef struct { uint32_t id, fb, crtc, x, y, w, h, sx, sy, sw, sh; uint64_t z; } Plane;
 /// What a plane shows now: its buffer, its rectangle on the screen in pixels and the part of the buffer in 16.16 fixed.
-typedef struct { uint32_t fb; int64_t x, y, w, h; uint64_t sx, sy, sw, sh; } Layer;
-#define MAX_PLANES 16
+typedef struct { uint32_t fb; int plane; int64_t x, y, w, h; uint64_t sx, sy, sw, sh; } Layer; // plane: index in the list
 
 /// The planes other than the cursor that can show on `crtc`, bottom first. `rotated`: one of those showing there is
 /// turned or mirrored by the display itself.
@@ -418,6 +419,7 @@ static int read_layers(int fd, uint32_t crtc, const Plane *planes, int n, const 
         if (!fbs[i]) continue;
         drmModeObjectProperties *pr = drmModeObjectGetProperties(fd, q->id, DRM_MODE_OBJECT_PLANE);
         Layer l; memset(&l, 0, sizeof l);
+        l.plane = i;
         uint32_t on = 0;
         for (uint32_t j = 0; pr && j < pr->count_props; j++) {
             uint32_t id = pr->props[j]; uint64_t v = pr->prop_values[j];
@@ -693,7 +695,7 @@ int luch_kms_main(int argc, char **argv) {
         float dst[4 * MAX_LAYERS], area[4 * MAX_LAYERS];
         for (int i = 0; i < count; i++) {
             int w = 0, h = 0;
-            Source *s = source_for(&layer_cache[i], egl, card, layers[i].fb, &w, &h);
+            Source *s = source_for(&plane_cache[layers[i].plane], egl, card, layers[i].fb, &w, &h);
             if (!s) continue;
             const Layer *l = &layers[i];
             float where[4] = {0.0f, 0.0f, 1.0f, 1.0f}, part[4] = {0.0f, 0.0f, 1.0f, 1.0f};
