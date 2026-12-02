@@ -204,7 +204,12 @@ fn frame_at(x: &[f32], t0: isize, band: f32, h: &[f32]) -> Option<Vec<u8>> {
         offset += d;
         tones.push(tone);
     }
-    let bytes: Vec<u8> = tones.chunks_exact(2).map(|p| p[0] << 4 | p[1]).collect();
+    let bytes: Vec<u8> = tones
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|p| p[0] << 4 | p[1])
+        .collect();
     for len in 0..=MAX_PAYLOAD {
         let n = len + 1 + PARITY;
         if n > bytes.len() {
@@ -269,8 +274,10 @@ pub async fn listen(src: &str, secs: u64) -> Result<Vec<Vec<u8>>, String> {
             let Some(b) = sample.buffer() else { continue };
             let Ok(map) = b.map_readable() else { continue };
             buf.extend(
-                map.chunks_exact(4)
-                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])),
+                map.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| f32::from_le_bytes(*c)),
             );
             since_decode += map.len() / 4;
             if since_decode >= RATE as usize / 2 {
@@ -467,8 +474,10 @@ mod tests {
         while let Some(s) = sink.try_pull_sample(gstreamer::ClockTime::from_seconds(5)) {
             let map = s.buffer().unwrap().map_readable().unwrap();
             out.extend(
-                map.chunks_exact(4)
-                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])),
+                map.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| f32::from_le_bytes(*c)),
             );
         }
         pipeline.set_state(gstreamer::State::Null).unwrap();
