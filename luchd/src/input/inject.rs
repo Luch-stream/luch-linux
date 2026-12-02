@@ -384,8 +384,9 @@ impl Injector {
 
     async fn pen(&mut self, p: Option<Pen>) -> ashpd::Result<()> {
         if self.uinput {
-            let ev = pen_step(&mut self.last_pen, p, &self.geo);
-            Self::emit(&mut self.pen, uinput::pen, &ev);
+            for frame in pen_step(&mut self.last_pen, p, &self.geo) {
+                Self::emit(&mut self.pen, uinput::pen, &frame);
+            }
             return Ok(());
         }
         // No pen device: touching is a touch, hovering moves the pointer.
@@ -408,8 +409,9 @@ impl Injector {
     }
 }
 
-/// The uinput pen's events for the stylus now (`p`, None: gone), after `last`: what one Event::Pen or PenOut writes.
-pub fn pen_step(last: &mut Option<Pen>, p: Option<Pen>, geo: &Geometry) -> Vec<Ev> {
+/// The uinput pen's reports for the stylus now (`p`, None: gone), after `last`: what one Event::Pen or PenOut writes,
+/// each report ended by its own SYN.
+pub fn pen_step(last: &mut Option<Pen>, p: Option<Pen>, geo: &Geometry) -> Vec<Vec<Ev>> {
     let at = p.map(|p| geo.layout_fraction(p.x, p.y));
     let ev = uinput::pen_events(last.as_ref(), p.as_ref().zip(at));
     *last = p;

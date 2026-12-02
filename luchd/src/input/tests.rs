@@ -584,10 +584,11 @@ fn an_ipad_pencil_comes_draws_lifts_and_leaves() {
     let mut tracker = Tracker::new(TOKEN);
     let mut last = None;
     let start = Instant::now();
+    // Every report the device gets, in order (each ends with its own SYN).
     let mut device = |events: Vec<Event>| -> Vec<Vec<(u16, u16, i32)>> {
         events
             .into_iter()
-            .map(|e| match e {
+            .flat_map(|e| match e {
                 Event::Pen(p) => pen_step(&mut last, Some(p), &geo),
                 Event::PenOut => pen_step(&mut last, None, &geo),
                 other => panic!("only the pen: {other:?}"),
@@ -665,12 +666,16 @@ fn an_ipad_pencil_comes_draws_lifts_and_leaves() {
     ));
     assert!(device(tracker.watchdog(start + WATCHDOG / 2)).is_empty());
     let f = device(tracker.watchdog(start + WATCHDOG * 2));
+    // Lifted, then gone: two reports, as a real tablet sends them.
     assert_eq!(
         f,
-        [vec![
-            (EV_KEY, BTN_TOUCH, 0),
-            (EV_ABS, ABS_PRESSURE, 0),
-            (EV_KEY, BTN_TOOL_PEN, 0)
-        ]]
+        [
+            vec![
+                (EV_KEY, BTN_TOUCH, 0),
+                (EV_ABS, ABS_PRESSURE, 0),
+                (EV_ABS, ABS_DISTANCE, 1)
+            ],
+            vec![(EV_KEY, BTN_TOOL_PEN, 0)]
+        ]
     );
 }
