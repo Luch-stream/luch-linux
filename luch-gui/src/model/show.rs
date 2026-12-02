@@ -225,7 +225,14 @@ impl Model {
         self.error = Some(why);
     }
 
+    /// Sound only, the receiver as a speaker (asked for from this window).
+    pub fn sound_only(&self, id: &str) -> bool {
+        self.requests.get(id).is_some_and(|r| r.source == "audio")
+    }
+
     pub(super) fn stats(&mut self, id: &str, stats: Stats, now: Instant) {
+        // Without a picture there are never frames to wait for.
+        let on = stats.fps > 0 || (stats.running && self.sound_only(id));
         // Only these ask on this computer; `fast` reads the screen by itself.
         let portal = self
             .requests
@@ -235,9 +242,7 @@ impl Model {
             return;
         };
         match show {
-            Show::Starting { since: Some(_) } | Show::Waiting | Show::Ending(_)
-                if stats.fps > 0 =>
-            {
+            Show::Starting { since: Some(_) } | Show::Waiting | Show::Ending(_) if on => {
                 *show = Show::Showing(stats)
             }
             Show::Starting { since: Some(since) }
@@ -245,7 +250,7 @@ impl Model {
             {
                 *show = Show::Waiting
             }
-            Show::Showing(last) if stats.fps > 0 => *last = stats,
+            Show::Showing(last) if on => *last = stats,
             _ => {}
         }
     }
@@ -289,6 +294,22 @@ mod tests {
         assert_eq!(m.show("tv"), Some(&Show::Starting { since: Some(t) }));
         m.stats("tv", picture(), later(t, 400));
         assert_eq!(m.show("tv"), Some(&Show::Showing(picture())));
+    }
+
+    #[test]
+    fn sound_only_runs_without_a_single_frame() {
+        let (mut m, t) = (Model::default(), Instant::now());
+        m.start(Request {
+            source: "audio".into(),
+            ..request()
+        });
+        m.mirrored("tv", Ok(()), t);
+        let running = Stats {
+            running: true,
+            ..Stats::default()
+        };
+        m.stats("tv", running.clone(), later(t, 100));
+        assert_eq!(m.show("tv"), Some(&Show::Showing(running)));
     }
 
     #[test]

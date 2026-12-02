@@ -237,21 +237,27 @@ impl Draw<'_> {
                 self.texts.t("source-virtual"),
             ),
             ("fast169", icon::SCREENCAST, self.texts.t("source-fast169")),
+            // Not in Sources(): any computer can send its sound alone, to a Luch receiver that plays it.
+            ("audio", icon::SPEAKER, self.texts.t("source-audio")),
         ]
         .into_iter()
         .filter(|(source, ..)| main.as_deref() != Some(source))
-        .filter(|(source, ..)| self.model.sources.iter().any(|s| s == source))
+        .filter(|(source, ..)| *source == "audio" || self.model.sources.iter().any(|s| s == source))
         .collect();
         if others.is_empty() {
             return;
         }
-        ui.columns(others.len(), |columns| {
-            for (ui, (source, glyph, text)) in columns.iter_mut().zip(&others) {
-                if widgets::named(self.tile(ui, glyph, text), text, &r.name).clicked() {
-                    self.start(r, source);
+        // Three to a row; four as two and two.
+        let per_row = if others.len() == 4 { 2 } else { 3 };
+        for row in others.chunks(per_row) {
+            ui.columns(row.len(), |columns| {
+                for (ui, (source, glyph, text)) in columns.iter_mut().zip(row) {
+                    if widgets::named(self.tile(ui, glyph, text), text, &r.name).clicked() {
+                        self.start(r, source);
+                    }
                 }
-            }
-        });
+            });
+        }
     }
 
     /// A quiet button with the icon above its label.
@@ -324,7 +330,11 @@ impl Draw<'_> {
                 stop = Some((cancel.clone(), cancel));
             }
             Show::Showing(stats) => {
-                self.numbers(ui, &stats);
+                if self.model.sound_only(&r.id) {
+                    ui.label(self.texts.t("sound-playing"));
+                } else {
+                    self.numbers(ui, &stats);
+                }
                 let said = self.texts.t("stop");
                 stop = Some((format!("{}  {said}", icon::STOP), said));
             }

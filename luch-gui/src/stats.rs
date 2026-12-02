@@ -10,6 +10,8 @@ pub struct Stats {
     pub res: Option<String>,
     /// The screen-sharing dialog of this computer waits for an answer.
     pub asking: bool,
+    /// luchd has numbers of this computer's side, which it has from the moment a show runs.
+    pub running: bool,
 }
 
 impl Stats {
@@ -22,6 +24,7 @@ impl Stats {
             latency_ms: number(&v["est_ms"]),
             res: v["sender"]["res"].as_str().map(String::from),
             asking: v["state"] == "asking",
+            running: v["sender"].is_object(),
         }
     }
 }
@@ -41,7 +44,8 @@ mod tests {
                 fps: 45,
                 latency_ms: Some(14),
                 res: Some("1920x1080".into()),
-                asking: false
+                asking: false,
+                running: true
             }
         );
     }
