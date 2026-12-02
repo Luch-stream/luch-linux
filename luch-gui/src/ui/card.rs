@@ -300,21 +300,29 @@ impl Draw<'_> {
         });
     }
 
-    /// What failed, what to check, and luchd's own words for whoever wants them.
+    /// Why a show ended: ends that are nobody's failure are told calmly; a failure without a reason says what to
+    /// check. luchd's own words go below for whoever wants them.
     fn failure(&mut self, ui: &mut Ui, r: &Receiver, reason: &str) {
-        let mut lines = vec![RichText::new(self.texts.t("failed-text"))];
-        if !reason.is_empty() {
+        // luchd's words (mirror.rs).
+        let (title, calm) = if reason.starts_with("the receiver ended it: ") {
+            (self.texts.t("ended-title"), true)
+        } else if reason.contains("the screen is off or asleep") {
+            (self.texts.t("screen-off"), true)
+        } else {
+            (self.texts.t("failed-title"), false)
+        };
+        let line = if reason.is_empty() {
+            RichText::new(self.texts.t("failed-text"))
+        } else {
             let details = self.texts.tf("failed-details", &[("reason", reason)]);
-            lines.push(RichText::new(details).small().color(self.p.muted));
-        }
-        widgets::note(
-            ui,
-            self.p.danger_wash,
-            self.p.danger,
-            icon::WARNING,
-            &self.texts.t("failed-title"),
-            &lines,
-        );
+            RichText::new(details).small().color(self.p.muted)
+        };
+        let (back, fore, glyph) = if calm {
+            (self.p.accent_wash, self.p.accent_text, icon::TV)
+        } else {
+            (self.p.danger_wash, self.p.danger, icon::WARNING)
+        };
+        widgets::note(ui, back, fore, glyph, &title, &[line]);
         if widgets::primary(ui, &self.p, &self.texts.t("retry")).clicked() {
             self.out.extend(self.model.retry(&r.id));
         }

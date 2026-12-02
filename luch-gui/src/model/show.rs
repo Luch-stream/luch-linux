@@ -14,6 +14,12 @@ const DIALOG_AFTER: Duration = Duration::from_millis(1500);
 /// luchd lets go of a show that failed first and says why a moment later.
 const REASON_WITHIN: Duration = Duration::from_secs(1);
 
+/// luchd's words (mirror.rs) for a screen choice the person gave up: nothing to tell about.
+const GIVEN_UP: [&str; 2] = [
+    "no screen was chosen (the dialog was cancelled)",
+    "stopped while the screen-sharing dialog was open",
+];
+
 /// What a show is doing. No entry means nothing is shown there.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Show {
@@ -146,9 +152,13 @@ impl Model {
         self.receivers = receivers;
     }
 
-    /// `MirrorFailed`: not sent when a person or the receiver ends a show, so it always is an error to tell.
+    /// `MirrorFailed`: why a show ended after `Mirror`, errors and ordinary ends alike.
     pub(super) fn failed(&mut self, id: &str, reason: String) {
-        self.shows.insert(id.into(), Show::Failed(reason));
+        if GIVEN_UP.contains(&reason.as_str()) {
+            self.shows.remove(id);
+        } else {
+            self.shows.insert(id.into(), Show::Failed(reason));
+        }
     }
 
     /// Lets time pass: a show that ended without saying why failed anyway.
@@ -373,6 +383,16 @@ mod tests {
         m.stop("tv");
         assert_eq!(m.mirrored("tv", Err("no".into()), t), []);
         assert_eq!(m.show("tv"), None);
+    }
+
+    #[test]
+    fn giving_up_the_screen_choice_is_not_a_failure() {
+        let t = Instant::now();
+        for reason in GIVEN_UP {
+            let mut m = starting(t);
+            m.failed("tv", reason.into());
+            assert_eq!(m.show("tv"), None);
+        }
     }
 
     #[test]
