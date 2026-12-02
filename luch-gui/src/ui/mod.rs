@@ -16,12 +16,14 @@ use crate::{
     i18n::Texts,
     messages::{Command, Request},
     model::Model,
+    prefs::Prefs,
     theme::{icon, Palette},
 };
 
 /// What only the window knows.
 #[derive(Default)]
 pub struct View {
+    pub prefs: Prefs,
     /// The settings page is open.
     pub settings: bool,
     /// The receivers whose cards are open.

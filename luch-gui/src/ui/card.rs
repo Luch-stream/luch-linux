@@ -27,6 +27,11 @@ impl Draw<'_> {
             self.top_line(ui, r, show.as_ref());
             let open = r.can_mirror() && self.view.open.contains(&r.id);
             match show {
+                None if !r.can_mirror() => {}
+                None if !self.view.prefs.compact => {
+                    self.main_way(ui, r);
+                    self.other_ways(ui, r);
+                }
                 None if open => self.other_ways(ui, r),
                 None => {}
                 Some(show) => self.state(ui, r, show),
@@ -48,7 +53,8 @@ impl Draw<'_> {
 
     fn top_line(&mut self, ui: &mut Ui, r: &Receiver, show: Option<&Show>) {
         let live = matches!(show, Some(Show::Showing(_)));
-        let ready = show.is_none() && r.can_mirror();
+        // Compact: the main button sits in the top line, the rest opens under the arrow.
+        let ready = self.view.prefs.compact && show.is_none() && r.can_mirror();
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::hover());
             let (back, fore) = if live {
@@ -107,10 +113,11 @@ impl Draw<'_> {
     /// Opens the card for the other ways to show and the receiver's settings.
     fn arrow(&mut self, ui: &mut Ui, r: &Receiver) {
         let open = self.view.open.contains(&r.id);
-        let (glyph, name) = if open {
-            (icon::LESS, self.texts.t("less"))
-        } else {
-            (icon::MORE, self.texts.t("more"))
+        let (glyph, name) = match (self.view.prefs.compact, open) {
+            // The full card has every way in view already: only the settings open.
+            (false, _) => (icon::SLIDERS, self.texts.t("sound-and-picture")),
+            (true, false) => (icon::MORE, self.texts.t("more")),
+            (true, true) => (icon::LESS, self.texts.t("less")),
         };
         if widgets::icon_button(ui, glyph, &name).clicked() {
             if open {
@@ -133,6 +140,17 @@ impl Draw<'_> {
                 self.start(r, &source);
             }
         });
+    }
+
+    /// The full card's main button, across its width.
+    fn main_way(&mut self, ui: &mut Ui, r: &Receiver) {
+        let Some(source) = self.main_source() else {
+            return;
+        };
+        let text = format!("{}  {}", icon::SCREENCAST, self.texts.t("show-screen"));
+        if widgets::primary(ui, &self.p, &text).clicked() {
+            self.start(r, &source);
+        }
     }
 
     fn start(&mut self, r: &Receiver, source: &str) {

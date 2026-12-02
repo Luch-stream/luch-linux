@@ -1,18 +1,73 @@
 //! The settings page: what luchd keeps for this computer, and its version.
 
-use eframe::egui::{Align, Layout, RichText, Ui};
+use eframe::egui::{vec2, Align, Button, Layout, RichText, Role, Stroke, Ui, WidgetInfo};
 
 use super::{widgets, Draw};
 use crate::{
     messages::{Command, SenderSettings},
-    theme::bold,
+    prefs::Look,
+    theme::{bold, icon},
     update::State,
 };
 
 impl Draw<'_> {
     pub(super) fn settings(&mut self, ui: &mut Ui) {
+        self.looks(ui);
         self.sender(ui);
         self.version(ui);
+    }
+
+    /// The window's own choices.
+    fn looks(&mut self, ui: &mut Ui) {
+        let p = self.p;
+        widgets::card(ui, &p, false, |ui| {
+            self.theme(ui);
+            ui.separator();
+            ui.label(RichText::new(self.texts.t("cards")).family(bold()));
+            let names = [self.texts.t("cards-compact"), self.texts.t("cards-full")];
+            let mut chosen = usize::from(!self.view.prefs.compact);
+            widgets::segmented(ui, &self.p, &[&names[0], &names[1]], &mut chosen);
+            self.view.prefs.compact = chosen == 0;
+            let hint = if self.view.prefs.compact {
+                self.texts.t("cards-compact-hint")
+            } else {
+                self.texts.t("cards-full-hint")
+            };
+            ui.label(RichText::new(hint).small().color(self.p.muted));
+        });
+    }
+
+    /// The theme as three icons; their names are in the tooltips and for screen readers.
+    fn theme(&mut self, ui: &mut Ui) {
+        let p = self.p;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(self.texts.t("theme")).family(bold()));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                // Laid out from the right, so listed backwards.
+                for (look, glyph, name) in [
+                    (Look::Dark, icon::MOON, self.texts.t("theme-dark")),
+                    (Look::Light, icon::SUN, self.texts.t("theme-light")),
+                    (Look::System, icon::DESKTOP, self.texts.t("theme-system")),
+                ] {
+                    let on = self.view.prefs.look == look;
+                    let mut text = RichText::new(glyph).size(18.0);
+                    if on {
+                        text = text.color(p.accent_text);
+                    }
+                    let mut button = Button::new(text).min_size(vec2(44.0, 34.0));
+                    if on {
+                        button = button
+                            .fill(p.accent_wash)
+                            .stroke(Stroke::new(1.0, p.accent));
+                    }
+                    let r = ui.add(button);
+                    r.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, on, &name));
+                    if r.on_hover_text(&name).clicked() {
+                        self.view.prefs.look = look;
+                    }
+                }
+            });
+        });
     }
 
     fn sender(&mut self, ui: &mut Ui) {
