@@ -65,6 +65,24 @@ size = Розмір картинки
 size-default = Стандартний
 next-show = Зміни тут діють з наступного показу.
 
+## Files
+
+show-file = Показати файл…
+file = Файл
+file-title = Що показати на «{ $name }»
+casting = Показує файл
+sending = Надсилаю…
+cast-failed = Не вдалося показати файл
+photo-on = Фото на екрані. Гортати можна пультом.
+document-on = Документ на екрані.
+media-failed = Приймач не зміг це відтворити.
+play = Відтворити
+pause = Пауза
+replay = Спочатку
+back-10 = Назад на 10 секунд
+forward-10 = Вперед на 10 секунд
+position = Позиція
+
 ## Pairing
 
 pair-title = Код з екрана

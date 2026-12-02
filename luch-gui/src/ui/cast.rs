@@ -1,0 +1,147 @@
+//! A file on a receiver: the receiver plays it, the window steers it.
+
+use eframe::egui::{self, Align, Layout, RichText, Role, Ui, WidgetInfo};
+
+use super::{widgets, Draw};
+use crate::{
+    media::{clock, Playback, State},
+    model::Casting,
+    receivers::Receiver,
+    theme::icon,
+};
+
+/// Whether this receiver takes files at all.
+pub(super) fn takes_files(r: &Receiver) -> bool {
+    r.able("media") || r.able("photo") || r.able("doc")
+}
+
+impl Draw<'_> {
+    /// Asks which files, in the desktop's dialog.
+    pub(super) fn pick_files(&mut self, r: &Receiver) {
+        let title = self.texts.tf("file-title", &[("name", &r.name)]);
+        self.out.extend(self.model.pick_files(&r.id, &title));
+    }
+
+    pub(super) fn file_button(&mut self, ui: &mut Ui, r: &Receiver) {
+        let said = self.texts.t("show-file");
+        let text = format!("{}  {said}", icon::FOLDER_OPEN);
+        if widgets::named(widgets::wide(ui, &text), &said, &r.name).clicked() {
+            self.pick_files(r);
+        }
+    }
+
+    pub(super) fn casting(&mut self, ui: &mut Ui, r: &Receiver, casting: Casting) {
+        match casting {
+            Casting::Sending(_) => {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new().color(self.p.accent_text));
+                    ui.label(self.texts.t("sending"));
+                });
+                self.stop_file(ui, r, "cancel");
+            }
+            Casting::Media(playback) => self.player(ui, r, playback),
+            Casting::Photo => {
+                ui.label(self.texts.t("photo-on"));
+                self.stop_file(ui, r, "stop");
+            }
+            Casting::Document => {
+                ui.label(self.texts.t("document-on"));
+                self.stop_file(ui, r, "stop");
+            }
+            Casting::Failed(why) => {
+                let details = self.texts.tf("failed-details", &[("reason", &why)]);
+                widgets::note(
+                    ui,
+                    self.p.danger_wash,
+                    self.p.danger,
+                    icon::WARNING,
+                    &self.texts.t("cast-failed"),
+                    &[RichText::new(details).small().color(self.p.muted)],
+                );
+                let close = self.texts.t("close");
+                if widgets::named(widgets::wide(ui, &close), &close, &r.name).clicked() {
+                    self.model.dismiss_cast(&r.id);
+                }
+            }
+        }
+    }
+
+    fn stop_file(&mut self, ui: &mut Ui, r: &Receiver, what: &str) {
+        let said = match what {
+            "cancel" => self.texts.t("cancel"),
+            _ => self.texts.t("stop"),
+        };
+        if widgets::named(widgets::wide(ui, &said), &said, &r.name).clicked() {
+            self.out.extend(self.model.stop_cast(&r.id));
+        }
+    }
+
+    /// Back, play or pause, forward and stop, with where it is.
+    fn player(&mut self, ui: &mut Ui, r: &Receiver, playback: Playback) {
+        if playback.state == State::Error {
+            ui.label(RichText::new(self.texts.t("media-failed")).color(self.p.danger));
+            return self.stop_file(ui, r, "stop");
+        }
+        if let Some(duration) = playback.duration {
+            self.position(ui, r, playback.position, duration);
+        }
+        let (middle, middle_name) = match playback.state {
+            State::Playing | State::Loading => (icon::PAUSE, self.texts.t("pause")),
+            State::Ended => (icon::REPLAY, self.texts.t("replay")),
+            _ => (icon::PLAY, self.texts.t("play")),
+        };
+        let buttons = [
+            (icon::REWIND, self.texts.t("back-10")),
+            (middle, middle_name),
+            (icon::FAST_FORWARD, self.texts.t("forward-10")),
+            (icon::STOP, self.texts.t("stop")),
+        ];
+        let mut pressed = None;
+        ui.columns(buttons.len(), |columns| {
+            for (i, (ui, (glyph, name))) in columns.iter_mut().zip(&buttons).enumerate() {
+                ui.vertical_centered(|ui| {
+                    let b = widgets::icon_button(ui, glyph, name);
+                    if widgets::named(b, name, &r.name).clicked() {
+                        pressed = Some(i);
+                    }
+                });
+            }
+        });
+        let commands = match pressed {
+            Some(0) => self.model.skip(&r.id, -10),
+            Some(1) => self.model.play_pause(&r.id),
+            Some(2) => self.model.skip(&r.id, 10),
+            Some(_) => self.model.stop_cast(&r.id),
+            None => return,
+        };
+        self.out.extend(commands);
+    }
+
+    /// The slider and the times. While dragged it follows the hand, not the receiver; let go, it seeks.
+    fn position(&mut self, ui: &mut Ui, r: &Receiver, position: f64, duration: f64) {
+        let dragged = self.view.seek.as_ref().filter(|(id, _)| *id == r.id);
+        let mut at = dragged.map_or(position, |(_, at)| *at);
+        let name = format!("{}: {}", self.texts.t("position"), r.name);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(clock(at)).small().color(self.p.muted));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(RichText::new(clock(duration)).small().color(self.p.muted));
+                ui.spacing_mut().slider_width = ui.available_width();
+                ui.visuals_mut().selection.bg_fill = self.p.accent;
+                let slider = ui.add(
+                    egui::Slider::new(&mut at, 0.0..=duration)
+                        .show_value(false)
+                        .trailing_fill(true)
+                        .handle_shape(egui::style::HandleShape::Circle),
+                );
+                slider.widget_info(|| WidgetInfo::labeled(Role::Slider, true, &name));
+                if slider.dragged() {
+                    self.view.seek = Some((r.id.clone(), at));
+                } else if slider.drag_stopped() || slider.changed() {
+                    self.view.seek = None;
+                    self.out.extend(self.model.seek(&r.id, at));
+                }
+            });
+        });
+    }
+}

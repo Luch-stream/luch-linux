@@ -7,6 +7,7 @@ use eframe::egui::{accesskit::Role, Ui};
 use egui_kittest::{kittest::Queryable, Harness};
 use luch_gui::{
     i18n::{Texts, LANGUAGES},
+    media::Playback,
     messages::{Command, Event, ReceiverSettings, Request, SenderSettings},
     model::Model,
     pairing::Step,
@@ -230,7 +231,7 @@ fn without_the_service_it_can_be_started() {
 #[test]
 fn every_state_draws_in_every_language() {
     let t = Instant::now();
-    let states: [fn(&mut Model, Instant); 6] = [
+    let states: [fn(&mut Model, Instant); 10] = [
         |_, _| {},
         |m, t| {
             m.start(request("a", "monitor"));
@@ -253,6 +254,21 @@ fn every_state_draws_in_every_language() {
         },
         |m, t| {
             m.apply(Event::Receivers(Vec::new()), t);
+        },
+        |m, _| {
+            m.cast("a", vec!["/tmp/a.mkv".into()]);
+        },
+        |m, t| {
+            let film = r#"{"state":"playing","pos":5,"dur":60}"#;
+            m.apply(Event::Media("a".into(), Playback::parse(film)), t);
+        },
+        |m, t| {
+            m.cast("a", vec!["/tmp/a.jpg".into()]);
+            m.apply(Event::Cast("a".into(), Ok("photo".into())), t);
+        },
+        |m, t| {
+            m.cast("a", vec!["/tmp/a.mkv".into()]);
+            m.apply(Event::Cast("a".into(), Err("media_failed".into())), t);
         },
     ];
     for (language, _) in LANGUAGES {
@@ -324,4 +340,45 @@ fn another_way_is_in_reach_after_a_failure() {
         h.state().sent[1..],
         [Command::Mirror(request("a", "monitor"))]
     );
+}
+
+#[test]
+fn a_film_is_steered_from_its_card() {
+    let mut m = model();
+    let film = r#"{"state":"playing","pos":5,"dur":60}"#;
+    m.apply(
+        Event::Media("a".into(), Playback::parse(film)),
+        Instant::now(),
+    );
+    let mut h = window(m, "en");
+    h.get_by_label("0:05");
+    press(&mut h, "Pause: Living room");
+    press(&mut h, "Forward 10 Seconds: Living room");
+    press(&mut h, "Stop Showing: Living room");
+    let command = |c: &str| Command::MediaCommand("a".into(), c.into());
+    assert_eq!(
+        h.state().sent,
+        [
+            command(r#"{"do":"toggle"}"#),
+            command(r#"{"do":"skip","by":10}"#),
+            Command::StopCast("a".into())
+        ]
+    );
+}
+
+#[test]
+fn a_tv_without_luch_takes_files_only() {
+    let mut m = model();
+    let tv = Receiver {
+        id: "cast:1".into(),
+        name: "Chromecast".into(),
+        can: vec!["media".into(), "photo".into()],
+        ..Receiver::default()
+    };
+    m.apply(Event::Receivers(vec![tv]), Instant::now());
+    let mut h = window(m, "en");
+    assert!(h.query_by_label("Show: Chromecast").is_none());
+    press(&mut h, "Show a File…: Chromecast");
+    let title = "What to show on Chromecast".to_string();
+    assert_eq!(h.state().sent, [Command::PickFiles("cast:1".into(), title)]);
 }

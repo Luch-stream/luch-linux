@@ -1,6 +1,7 @@
 //! Draws the model. Everything the person does goes into the model, whose commands are returned for the worker.
 
 mod card;
+mod cast;
 mod details;
 mod dialogs;
 mod empty;
@@ -30,6 +31,8 @@ pub struct View {
     pub open: BTreeSet<String>,
     /// The digits typed into the pairing dialog.
     pub code: String,
+    /// The receiver whose position slider is held, and where.
+    pub seek: Option<(String, f64)>,
     /// A show asked for while another is running, waiting for the person to say what to do.
     pub second: Option<Request>,
 }

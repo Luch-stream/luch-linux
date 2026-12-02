@@ -65,6 +65,24 @@ size = Picture size
 size-default = Default
 next-show = Changes here apply from the next show.
 
+## Files
+
+show-file = Show a File…
+file = File
+file-title = What to show on { $name }
+casting = Showing a file
+sending = Sending…
+cast-failed = Could not show the file
+photo-on = A photo is on the screen. The TV's remote goes through them.
+document-on = A document is on the screen.
+media-failed = The receiver could not play it.
+play = Play
+pause = Pause
+replay = Play Again
+back-10 = Back 10 Seconds
+forward-10 = Forward 10 Seconds
+position = Position
+
 ## Pairing
 
 pair-title = Code on the screen

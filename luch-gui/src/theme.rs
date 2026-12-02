@@ -27,6 +27,12 @@ pub mod icon {
     pub const SUN: &str = "\u{E472}";
     pub const MOON: &str = "\u{E330}";
     pub const DESKTOP: &str = "\u{E560}";
+    pub const PLAY: &str = "\u{E3D0}";
+    pub const PAUSE: &str = "\u{E39E}";
+    pub const REWIND: &str = "\u{E6A8}";
+    pub const FAST_FORWARD: &str = "\u{E6A6}";
+    pub const REPLAY: &str = "\u{E038}";
+    pub const FOLDER_OPEN: &str = "\u{E256}";
 }
 
 /// The semibold family of the system's font.

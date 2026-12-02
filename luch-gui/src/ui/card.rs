@@ -5,10 +5,10 @@ use eframe::egui::{
     Stroke, StrokeKind, Ui, WidgetInfo,
 };
 
-use super::{widgets, Draw};
+use super::{cast::takes_files, widgets, Draw};
 use crate::{
     messages::Command,
-    model::Show,
+    model::{Casting, Show},
     receivers::Receiver,
     stats::Stats,
     theme::{bold, icon},
@@ -21,28 +21,20 @@ const BUTTONS: f32 = 156.0;
 impl Draw<'_> {
     pub(super) fn receiver(&mut self, ui: &mut Ui, r: &Receiver) {
         let show = self.model.show(&r.id).cloned();
-        let live = matches!(show, Some(Show::Showing(_)));
+        let casting = self.model.casting(&r.id).cloned();
+        let live = matches!(show, Some(Show::Showing(_)))
+            || matches!(
+                casting,
+                Some(Casting::Media(_) | Casting::Photo | Casting::Document)
+            );
         let p = self.p;
         widgets::card(ui, &p, live, |ui| {
-            self.top_line(ui, r, show.as_ref());
+            self.top_line(ui, r, show.as_ref(), casting.is_some(), live);
             let open = r.can_mirror() && self.view.open.contains(&r.id);
-            match show {
-                None if !r.can_mirror() => {}
-                None if !self.view.prefs.compact => {
-                    self.main_way(ui, r);
-                    self.other_ways(ui, r);
-                }
-                None if open => self.other_ways(ui, r),
-                None => {}
-                Some(show) => {
-                    // What failed one way may work another.
-                    let others =
-                        matches!(show, Show::Failed(_)) && (open || !self.view.prefs.compact);
-                    self.state(ui, r, show);
-                    if others {
-                        self.other_ways(ui, r);
-                    }
-                }
+            if let Some(casting) = casting {
+                self.casting(ui, r, casting);
+            } else {
+                self.ways(ui, r, show, open);
             }
             if open {
                 self.details(ui, r);
@@ -62,10 +54,52 @@ impl Draw<'_> {
             .or_else(|| self.model.sources.first().cloned())
     }
 
-    fn top_line(&mut self, ui: &mut Ui, r: &Receiver, show: Option<&Show>) {
-        let live = matches!(show, Some(Show::Showing(_)));
+    /// The ways to show something, or what a show is doing.
+    fn ways(&mut self, ui: &mut Ui, r: &Receiver, show: Option<Show>, open: bool) {
+        let always = !self.view.prefs.compact;
+        match show {
+            None if r.can_mirror() => {
+                if always {
+                    self.main_way(ui, r);
+                }
+                if always || open {
+                    self.other_ways(ui, r);
+                    if takes_files(r) {
+                        self.file_button(ui, r);
+                    }
+                }
+            }
+            // A TV without Luch: files only.
+            None if always && takes_files(r) => self.file_button(ui, r),
+            None => {}
+            Some(show) => {
+                // What failed one way may work another.
+                let others = matches!(show, Show::Failed(_)) && (open || always);
+                self.state(ui, r, show);
+                if others {
+                    self.other_ways(ui, r);
+                }
+            }
+        }
+    }
+
+    fn top_line(
+        &mut self,
+        ui: &mut Ui,
+        r: &Receiver,
+        show: Option<&Show>,
+        casting: bool,
+        live: bool,
+    ) {
         // Compact: the main button sits in the top line, the rest opens under the arrow.
-        let ready = self.view.prefs.compact && show.is_none() && r.can_mirror();
+        let idle = show.is_none() && !casting;
+        let ready = self.view.prefs.compact && idle && (r.can_mirror() || takes_files(r));
+        let buttons_width = match (r.can_mirror(), ready) {
+            (false, false) => 0.0,
+            (true, false) => ARROW,
+            (false, true) => BUTTONS - ARROW,
+            (true, true) => BUTTONS,
+        };
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::hover());
             let (back, fore) = if live {
@@ -88,18 +122,15 @@ impl Draw<'_> {
             );
             ui.add_space(4.0);
             ui.vertical(|ui| {
-                let buttons = match (r.can_mirror(), ready) {
-                    (false, _) => 0.0,
-                    (true, false) => ARROW,
-                    (true, true) => BUTTONS,
-                };
-                ui.set_max_width((ui.available_width() - buttons).max(0.0));
+                ui.set_max_width((ui.available_width() - buttons_width).max(0.0));
                 ui.spacing_mut().item_spacing.y = 1.0;
                 let name = RichText::new(&r.name).family(bold()).size(15.0);
                 ui.add(egui::Label::new(name).truncate());
-                let (line, color) = if live {
+                let (line, color) = if casting && live {
+                    (self.texts.t("casting"), self.p.accent_text)
+                } else if live {
                     (self.texts.t("showing"), self.p.accent_text)
-                } else if !r.can_mirror() {
+                } else if !r.can_mirror() && !takes_files(r) {
                     (self.texts.t("no-mirror"), self.p.muted)
                 } else if !r.model.is_empty() {
                     (r.model.clone(), self.p.muted)
@@ -110,11 +141,15 @@ impl Draw<'_> {
                 };
                 ui.label(RichText::new(line).small().color(color));
             });
-            if r.can_mirror() {
+            if r.can_mirror() || ready {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    self.arrow(ui, r);
-                    if ready {
+                    if r.can_mirror() {
+                        self.arrow(ui, r);
+                    }
+                    if ready && r.can_mirror() {
                         self.show_button(ui, r);
+                    } else if ready {
+                        self.short_file_button(ui, r);
                     }
                 });
             }
@@ -139,6 +174,17 @@ impl Draw<'_> {
                 self.out.push(Command::Load(r.id.clone()));
             }
         }
+    }
+
+    /// In the top line of a TV that only takes files.
+    fn short_file_button(&mut self, ui: &mut Ui, r: &Receiver) {
+        let text = self.texts.t("file");
+        let said = self.texts.t("show-file");
+        ui.allocate_ui(vec2(104.0, 40.0), |ui| {
+            if widgets::named(widgets::primary(ui, &self.p, &text), &said, &r.name).clicked() {
+                self.pick_files(r);
+            }
+        });
     }
 
     fn show_button(&mut self, ui: &mut Ui, r: &Receiver) {
