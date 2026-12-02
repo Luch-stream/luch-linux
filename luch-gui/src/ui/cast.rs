@@ -23,6 +23,35 @@ impl Draw<'_> {
         self.out.extend(self.model.pick_files(&r.id, what, &title));
     }
 
+    /// Files dropped on the window go to the only receiver that takes them; with more, ask which. Only where the
+    /// window library hands them over (not on Wayland).
+    pub(super) fn drops(&mut self, ctx: &egui::Context) {
+        let files: Vec<String> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path().to_str().map(String::from))
+                .collect()
+        });
+        if files.is_empty() {
+            return;
+        }
+        let takers: Vec<&Receiver> = self
+            .model
+            .receivers
+            .iter()
+            .filter(|r| takes_files(r))
+            .collect();
+        match takers[..] {
+            [] => {}
+            [only] => {
+                let id = only.id.clone();
+                self.out.extend(self.model.cast(&id, files));
+            }
+            _ => self.view.dropped = Some(files),
+        }
+    }
+
     pub(super) fn file_button(&mut self, ui: &mut Ui, r: &Receiver) {
         let said = self.texts.t("show-file");
         let text = format!("{}  {said}", icon::FOLDER_OPEN);

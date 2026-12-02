@@ -35,6 +35,8 @@ pub struct View {
     pub seek: Option<(String, f64)>,
     /// The receiver a link is being typed for, and the link.
     pub link: Option<(String, String)>,
+    /// Files dropped on the window while it is not clear which receiver they are for.
+    pub dropped: Option<Vec<String>>,
     /// The same for the volume slider.
     pub volume: Option<(String, u8)>,
     /// A show asked for while another is running, waiting for the person to say what to do.
@@ -87,6 +89,7 @@ pub fn draw(
             });
         });
     });
+    d.drops(ui.ctx());
     d.dialogs(ui.ctx());
     d.out
 }

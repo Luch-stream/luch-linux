@@ -83,6 +83,7 @@ presenter-view = Open the Presenter View
 show-link = Show a Link…
 link-title = Show a Link
 link-text = { $name } opens it by itself: a video, music or a picture.
+drop-title = Where to show the files?
 photo-on = A photo is on the screen. The TV's remote goes through them.
 document-on = A document is on the screen.
 media-failed = The receiver could not play it.

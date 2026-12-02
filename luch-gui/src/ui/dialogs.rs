@@ -4,7 +4,7 @@ use eframe::egui::{
     self, Align2, Context, CornerRadius, FontId, Frame, Margin, RichText, Stroke, Ui,
 };
 
-use super::{widgets, Draw};
+use super::{cast::takes_files, widgets, Draw};
 use crate::{messages::Request, pairing::Step, theme::bold};
 
 impl Draw<'_> {
@@ -19,6 +19,9 @@ impl Draw<'_> {
         }
         if let Some((id, _)) = self.view.link.clone() {
             self.link(ctx, &id);
+        }
+        if let Some(files) = self.view.dropped.clone() {
+            self.where_to(ctx, files);
         }
     }
 
@@ -58,6 +61,35 @@ impl Draw<'_> {
         });
         if done || closed {
             self.view.second = None;
+        }
+    }
+
+    /// Which receiver the dropped files are for.
+    fn where_to(&mut self, ctx: &Context, files: Vec<String>) {
+        let mut done = false;
+        let closed = self.dialog(ctx, |d, ui| {
+            ui.label(
+                RichText::new(d.texts.t("drop-title"))
+                    .family(bold())
+                    .size(17.0),
+            );
+            let takers: Vec<(String, String)> = d
+                .model
+                .receivers
+                .iter()
+                .filter(|r| takes_files(r))
+                .map(|r| (r.id.clone(), r.name.clone()))
+                .collect();
+            for (id, name) in takers {
+                if widgets::wide(ui, &name).clicked() {
+                    d.out.extend(d.model.cast(&id, files.clone()));
+                    done = true;
+                }
+            }
+            done |= widgets::wide(ui, &d.texts.t("cancel")).clicked();
+        });
+        if done || closed {
+            self.view.dropped = None;
         }
     }
 

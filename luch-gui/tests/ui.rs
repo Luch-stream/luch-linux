@@ -450,3 +450,30 @@ fn a_link_is_sent_once_it_looks_like_one() {
         ))
     );
 }
+
+#[derive(Debug)]
+struct Dropped(std::path::PathBuf);
+
+impl eframe::egui::DroppedFile for Dropped {
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        Ok(Vec::new())
+    }
+}
+
+#[test]
+fn dropped_files_ask_which_receiver_then_go_there() {
+    let mut h = window(model(), "en");
+    let file = std::sync::Arc::new(Dropped("/home/a/photo.jpg".into()));
+    h.input_mut().dropped_files.push(file);
+    h.run_steps(3);
+    h.get_by_label("Where to show the files?");
+    h.get_by_role_and_label(Role::Button, "Bedroom").click();
+    h.run_steps(3);
+    assert_eq!(
+        h.state().sent,
+        [Command::Cast("b".into(), vec!["/home/a/photo.jpg".into()])]
+    );
+}
