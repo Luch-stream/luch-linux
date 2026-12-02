@@ -32,7 +32,8 @@ The front-ends map that to a way here:
 - kind `miracast` with `"via":"mice"` or an id starting `mice:` is Miracast over the network: `mice`;
 - any other kind is the way of that name; an unknown kind is shown with no icon, by its name.
 
-Badges of a row come from what its way can: `fast` when a command shows within 50 ms (Luch), `mirror` with
+Badges of a row come from what its way can: `fast` when the way's screen shows within 50 ms (`screen_ms`: Luch),
+`mirror` with
 `mirror`, `media` with `media` or `photo`, `audio` when sound is all it takes, `speaker` when the row says
 `"screen": false`. A way whose `can` lacks `mirror` but has a `line_no_mirror` shows that line instead (Cast before
 Cast Streaming, AirPlay with sound only).
