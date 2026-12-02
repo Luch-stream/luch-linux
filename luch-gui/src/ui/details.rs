@@ -71,7 +71,7 @@ impl Draw<'_> {
             .position(|c| *c == settings.codec)
             .unwrap_or(0);
         let label = self.texts.t("codec");
-        if widgets::combo(ui, (&r.id, "codec"), &label, &names, &mut chosen) {
+        if widgets::combo(ui, (&r.id, "codec"), label, &names, &mut chosen) {
             self.out.extend(self.model.set_codec(&r.id, codecs[chosen]));
         }
     }
@@ -86,7 +86,7 @@ impl Draw<'_> {
             .position(|s| Some(*s) == current)
             .map_or(0, |i| i + 1);
         let label = self.texts.t("size");
-        if widgets::combo(ui, (&r.id, "size"), &label, &names, &mut chosen) {
+        if widgets::combo(ui, (&r.id, "size"), label, &names, &mut chosen) {
             let size = chosen.checked_sub(1).map(|i| settings.sizes[i]);
             self.model.set_size(&r.id, size);
         }

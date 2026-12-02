@@ -119,7 +119,7 @@ pub fn segmented(ui: &mut Ui, p: &Palette, names: &[&str], chosen: &mut usize) -
 pub fn combo(
     ui: &mut Ui,
     id: impl std::hash::Hash + std::fmt::Debug,
-    label: &str,
+    label: impl Into<egui::WidgetText>,
     names: &[String],
     chosen: &mut usize,
 ) -> bool {
