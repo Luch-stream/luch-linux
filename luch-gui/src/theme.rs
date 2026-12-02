@@ -38,6 +38,8 @@ pub mod icon {
     pub const PRESENTATION: &str = "\u{E654}";
     pub const FORWARD: &str = "\u{E06C}";
     pub const LINK: &str = "\u{E2E2}";
+    pub const POWER: &str = "\u{E3DA}";
+    pub const TRASH: &str = "\u{E4A6}";
 }
 
 /// The semibold family of the system's font.

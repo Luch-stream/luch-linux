@@ -97,6 +97,19 @@ mute = Вимкнути звук
 unmute = Увімкнути звук
 position = Позиція
 
+## The TV itself
+
+tv-section = Телевізор
+input-choice = Керування з телевізора
+input-ask = Питати
+input-always = Дозволено завжди
+input-hint = Дотики, клавіатура чи миша телевізора можуть керувати цим комп’ютером.
+turn-off = Вимкнути телевізор
+forget = Забути спарювання…
+forget-title = Забути «{ $name }»?
+forget-text = Наступного разу він знову покаже код.
+forget-yes = Забути
+
 ## Pairing
 
 pair-title = Код з екрана

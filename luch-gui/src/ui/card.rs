@@ -172,6 +172,7 @@ impl Draw<'_> {
                 self.view.open.insert(r.id.clone());
                 // Read again each time: the sizes are known only after a first connection.
                 self.out.push(Command::Load(r.id.clone()));
+                self.out.push(Command::LoadInfo(r.id.clone()));
                 if r.able("volume") {
                     self.out.push(Command::LoadVolume(r.id.clone()));
                 }

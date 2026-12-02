@@ -6,6 +6,7 @@ mod details;
 mod dialogs;
 mod empty;
 mod header;
+mod manage;
 mod settings;
 pub mod widgets;
 
@@ -35,6 +36,8 @@ pub struct View {
     pub seek: Option<(String, f64)>,
     /// The receiver a link is being typed for, and the link.
     pub link: Option<(String, String)>,
+    /// The receiver the person is asked about forgetting.
+    pub forget: Option<String>,
     /// Files dropped on the window while it is not clear which receiver they are for.
     pub dropped: Option<Vec<String>>,
     /// The same for the volume slider.

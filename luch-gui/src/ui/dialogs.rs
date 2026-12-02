@@ -20,6 +20,9 @@ impl Draw<'_> {
         if let Some((id, _)) = self.view.link.clone() {
             self.link(ctx, &id);
         }
+        if let Some(id) = self.view.forget.clone() {
+            self.forget(ctx, &id);
+        }
         if let Some(files) = self.view.dropped.clone() {
             self.where_to(ctx, files);
         }
@@ -61,6 +64,25 @@ impl Draw<'_> {
         });
         if done || closed {
             self.view.second = None;
+        }
+    }
+
+    /// Forgetting is only undone by typing a code again, so it is asked first.
+    fn forget(&mut self, ctx: &Context, id: &str) {
+        let mut done = false;
+        let closed = self.dialog(ctx, |d, ui| {
+            let name = d.name_of(id);
+            let title = d.texts.tf("forget-title", &[("name", &name)]);
+            ui.label(RichText::new(title).family(bold()).size(17.0));
+            ui.label(d.texts.t("forget-text"));
+            if widgets::primary(ui, &d.p, &d.texts.t("forget-yes")).clicked() {
+                d.out.extend(d.model.forget(id));
+                done = true;
+            }
+            done |= widgets::wide(ui, &d.texts.t("cancel")).clicked();
+        });
+        if done || closed {
+            self.view.forget = None;
         }
     }
 

@@ -7,6 +7,7 @@ use eframe::egui::{accesskit::Role, Ui};
 use egui_kittest::{kittest::Queryable, Harness};
 use luch_gui::{
     i18n::{Texts, LANGUAGES},
+    known::Info,
     media::{Playback, Volume},
     messages::{Command, Event, Pick, ReceiverSettings, Request, SenderSettings},
     model::Model,
@@ -135,16 +136,20 @@ fn other_ways_open_under_the_arrow_with_the_receivers_settings() {
     press(&mut h, "Other ways and settings: Living room");
     assert_eq!(
         h.state().sent,
-        [Command::Load("a".into()), Command::LoadVolume("a".into())]
+        [
+            Command::Load("a".into()),
+            Command::LoadInfo("a".into()),
+            Command::LoadVolume("a".into())
+        ]
     );
     press(&mut h, "Off");
     assert_eq!(
-        h.state().sent[2..],
+        h.state().sent[3..],
         [Command::SetAudio("a".into(), "off".into())]
     );
     press(&mut h, "One Window: Living room");
     assert_eq!(
-        h.state().sent[3..],
+        h.state().sent[4..],
         [Command::Mirror(request("a", "window"))]
     );
 }
@@ -340,7 +345,7 @@ fn another_way_is_in_reach_after_a_failure() {
     press(&mut h, "Other ways and settings: Living room");
     press(&mut h, "Pick a Screen: Living room");
     assert_eq!(
-        h.state().sent[2..],
+        h.state().sent[3..],
         [Command::Mirror(request("a", "monitor"))]
     );
 }
@@ -475,5 +480,44 @@ fn dropped_files_ask_which_receiver_then_go_there() {
     assert_eq!(
         h.state().sent,
         [Command::Cast("b".into(), vec!["/home/a/photo.jpg".into()])]
+    );
+}
+
+#[test]
+fn a_tv_is_turned_off_and_forgotten_after_asking() {
+    let mut m = model();
+    let info = Info {
+        paired: true,
+        ..Info::default()
+    };
+    m.apply(Event::Info("a".into(), info, "ask".into()), Instant::now());
+    m.apply(
+        Event::Receiver(
+            "a".into(),
+            ReceiverSettings {
+                audio: "auto".into(),
+                codec: "auto".into(),
+                sizes: Vec::new(),
+            },
+        ),
+        Instant::now(),
+    );
+    let mut h = window(m, "en");
+    // Tall enough for the whole card: what is scrolled out of view cannot be clicked.
+    h.set_size(eframe::egui::vec2(460.0, 1600.0));
+    h.state_mut().view.open.insert("a".into());
+    h.run_steps(3);
+    press(&mut h, "Always allow");
+    press(&mut h, "Turn Off the TV: Living room");
+    press(&mut h, "Forget Pairing…: Living room");
+    press(&mut h, "Forget");
+    assert_eq!(
+        h.state().sent,
+        [
+            Command::SetInputChoice("a".into(), "always".into()),
+            Command::Sleep("a".into()),
+            Command::Forget("a".into()),
+            Command::LoadInfo("a".into())
+        ]
     );
 }

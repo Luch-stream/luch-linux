@@ -97,6 +97,19 @@ mute = Mute
 unmute = Unmute
 position = Position
 
+## The TV itself
+
+tv-section = The TV
+input-choice = Control from the TV
+input-ask = Ask
+input-always = Always allow
+input-hint = A touch screen, keyboard or mouse of the TV can drive this computer.
+turn-off = Turn Off the TV
+forget = Forget Pairing…
+forget-title = Forget { $name }?
+forget-text = The next time, it will show a code again.
+forget-yes = Forget
+
 ## Pairing
 
 pair-title = Code on the screen
