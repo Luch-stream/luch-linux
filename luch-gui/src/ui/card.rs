@@ -7,13 +7,15 @@ use eframe::egui::{
 
 use super::{widgets, Draw};
 use crate::{
+    messages::Command,
     model::Show,
     receivers::Receiver,
     stats::Stats,
     theme::{bold, icon},
 };
 
-/// What the button in the card's top line takes: with the arrow beside it.
+/// What the arrow at the end of a card's top line takes, alone and with the button before it.
+const ARROW: f32 = 44.0;
 const BUTTONS: f32 = 156.0;
 
 impl Draw<'_> {
@@ -23,9 +25,14 @@ impl Draw<'_> {
         let p = self.p;
         widgets::card(ui, &p, live, |ui| {
             self.top_line(ui, r, show.as_ref());
+            let open = r.can_mirror() && self.view.open.contains(&r.id);
             match show {
-                None => self.other_ways(ui, r),
+                None if open => self.other_ways(ui, r),
+                None => {}
                 Some(show) => self.state(ui, r, show),
+            }
+            if open {
+                self.details(ui, r);
             }
         });
     }
@@ -64,7 +71,11 @@ impl Draw<'_> {
             );
             ui.add_space(4.0);
             ui.vertical(|ui| {
-                let buttons = if ready { BUTTONS } else { 0.0 };
+                let buttons = match (r.can_mirror(), ready) {
+                    (false, _) => 0.0,
+                    (true, false) => ARROW,
+                    (true, true) => BUTTONS,
+                };
                 ui.set_max_width((ui.available_width() - buttons).max(0.0));
                 ui.spacing_mut().item_spacing.y = 1.0;
                 let name = RichText::new(&r.name).family(bold()).size(15.0);
@@ -82,15 +93,19 @@ impl Draw<'_> {
                 };
                 ui.label(RichText::new(line).small().color(color));
             });
-            if ready {
+            if r.can_mirror() {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    self.show_and_arrow(ui, r);
+                    self.arrow(ui, r);
+                    if ready {
+                        self.show_button(ui, r);
+                    }
                 });
             }
         });
     }
 
-    fn show_and_arrow(&mut self, ui: &mut Ui, r: &Receiver) {
+    /// Opens the card for the other ways to show and the receiver's settings.
+    fn arrow(&mut self, ui: &mut Ui, r: &Receiver) {
         let open = self.view.open.contains(&r.id);
         let (glyph, name) = if open {
             (icon::LESS, self.texts.t("less"))
@@ -102,8 +117,13 @@ impl Draw<'_> {
                 self.view.open.remove(&r.id);
             } else {
                 self.view.open.insert(r.id.clone());
+                // Read again each time: the sizes are known only after a first connection.
+                self.out.push(Command::Load(r.id.clone()));
             }
         }
+    }
+
+    fn show_button(&mut self, ui: &mut Ui, r: &Receiver) {
         let Some(source) = self.main_source() else {
             return;
         };
@@ -120,11 +140,8 @@ impl Draw<'_> {
         self.out.extend(self.model.start(request));
     }
 
-    /// The sources besides the main one, shown when the card is open.
+    /// The sources besides the main one.
     fn other_ways(&mut self, ui: &mut Ui, r: &Receiver) {
-        if !r.can_mirror() || !self.view.open.contains(&r.id) {
-            return;
-        }
         let main = self.main_source();
         let others: Vec<(String, &str, String)> = self
             .model

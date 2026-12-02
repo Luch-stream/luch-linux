@@ -1,8 +1,8 @@
 //! The pieces the pages are made of.
 
 use eframe::egui::{
-    vec2, Button, Color32, CornerRadius, Frame, Margin, Response, RichText, Role, Stroke, Ui,
-    WidgetInfo,
+    self, vec2, Align, Button, Color32, CornerRadius, Frame, Layout, Margin, Response, RichText,
+    Role, Stroke, Ui, WidgetInfo,
 };
 
 use crate::theme::{bold, Palette};
@@ -75,4 +75,62 @@ pub fn note(ui: &mut Ui, back: Color32, fore: Color32, glyph: &str, title: &str,
                 });
             });
         });
+}
+
+/// One of a few words, all in view. Four do not fit side by side, least of all translated: two to a row. True when
+/// the choice changed.
+pub fn segmented(ui: &mut Ui, p: &Palette, names: &[&str], chosen: &mut usize) -> bool {
+    let before = *chosen;
+    let per_row = if names.len() > 3 { 2 } else { names.len() };
+    for (row, chunk) in names.chunks(per_row).enumerate() {
+        ui.columns(per_row, |columns| {
+            for (j, (ui, name)) in columns.iter_mut().zip(chunk).enumerate() {
+                let i = row * per_row + j;
+                let on = *chosen == i;
+                let mut text = RichText::new(*name).size(12.5);
+                if on {
+                    text = text.color(p.accent_text);
+                }
+                let mut button = Button::new(text);
+                if on {
+                    button = button
+                        .fill(p.accent_wash)
+                        .stroke(Stroke::new(1.0, p.accent));
+                }
+                let r = ui.add_sized([ui.available_width(), 32.0], button);
+                r.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, on, *name));
+                if r.clicked() {
+                    *chosen = i;
+                }
+            }
+        });
+    }
+    *chosen != before
+}
+
+/// A label with a list to pick from on its right. True when the choice changed.
+pub fn combo(
+    ui: &mut Ui,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    label: &str,
+    names: &[String],
+    chosen: &mut usize,
+) -> bool {
+    let before = *chosen;
+    ui.horizontal(|ui| {
+        let title = ui.label(label).id;
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            egui::ComboBox::from_id_salt(id)
+                .width(150.0)
+                .selected_text(&names[*chosen])
+                .show_ui(ui, |ui| {
+                    for (i, name) in names.iter().enumerate() {
+                        ui.selectable_value(chosen, i, name);
+                    }
+                })
+                .response
+                .labelled_by(title);
+        });
+    });
+    *chosen != before
 }

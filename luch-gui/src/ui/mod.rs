@@ -1,6 +1,7 @@
 //! Draws the model. Everything the person does goes into the model, whose commands are returned for the worker.
 
 mod card;
+mod details;
 mod empty;
 mod header;
 pub mod widgets;
