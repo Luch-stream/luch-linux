@@ -3,10 +3,7 @@
 use eframe::egui::{RichText, Ui};
 
 use super::{widgets, Draw};
-use crate::{
-    messages::Command,
-    theme::{bold, icon},
-};
+use crate::theme::{bold, icon};
 
 impl Draw<'_> {
     /// Draws why there is nothing; false when there are receivers to list.
@@ -23,8 +20,13 @@ impl Draw<'_> {
                 self.explain(ui, icon::PLUGS, "service");
                 ui.vertical_centered(|ui| {
                     ui.set_max_width(240.0);
-                    if widgets::primary(ui, &self.p, &self.texts.t("service-start")).clicked() {
-                        self.out.push(Command::StartService);
+                    if self.model.starting_service {
+                        ui.label(self.texts.t("service-starting"));
+                        ui.spinner();
+                    } else if widgets::primary(ui, &self.p, &self.texts.t("service-start"))
+                        .clicked()
+                    {
+                        self.out.extend(self.model.start_service());
                     }
                 });
             }

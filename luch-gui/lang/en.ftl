@@ -90,6 +90,7 @@ service-text = Without it no receivers can be seen.
 service-start = Start the Service
 fast-off = After the update the fast mode is off until allowed again.
 fast-allow = Allow (asks for the password)
+service-starting = Starting the service…
 
 ## Settings
 

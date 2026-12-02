@@ -19,6 +19,8 @@ pub use show::Show;
 pub struct Model {
     /// Whether luchd runs; `None` until the worker knows.
     pub service: Option<bool>,
+    /// The person asked to start it, and neither it nor an error has come yet.
+    pub starting_service: bool,
     /// `Sources()`: what can be shown from this computer.
     pub sources: Vec<String>,
     pub receiver_settings: HashMap<String, ReceiverSettings>,
@@ -61,7 +63,10 @@ impl Model {
             }
             Event::Sender(settings) => self.sender = Some(settings),
             Event::Update(update) => self.update = update,
-            Event::Error(why) => self.error = Some(why),
+            Event::Error(why) => {
+                self.starting_service = false;
+                self.error = Some(why);
+            }
             Event::DarkDesktop(dark) => self.dark_desktop = Some(dark),
             Event::Receivers(receivers) => self.listed(receivers, now),
             Event::MirrorFailed(id, reason) => self.failed(&id, reason),

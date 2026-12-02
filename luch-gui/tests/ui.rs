@@ -227,6 +227,7 @@ fn without_the_service_it_can_be_started() {
     let mut h = window(m, "en");
     press(&mut h, "Start the Service");
     assert_eq!(h.state().sent, [Command::StartService]);
+    h.get_by_label("Starting the service…");
 }
 
 /// Every state in every language draws, with a name on every control.

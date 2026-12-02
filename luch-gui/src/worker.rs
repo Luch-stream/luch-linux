@@ -339,7 +339,10 @@ async fn run(luchd: LuchProxy<'static>, command: Command, events: Events) {
         }
         Command::CheckUpdate => told(luchd.check_update().await, &events),
         Command::InstallUpdate => told(luchd.install_update().await, &events),
-        Command::StartService => start_service(&events),
+        // `systemctl` waits until luchd is up, which must not hold up the signals.
+        Command::StartService => {
+            let _ = tokio::task::spawn_blocking(move || start_service(&events)).await;
+        }
         Command::AllowFastMode(path) => {
             match tokio::task::spawn_blocking(move || allow_fast_mode(&path)).await {
                 Ok(Ok(())) => settings(luchd, events).await,

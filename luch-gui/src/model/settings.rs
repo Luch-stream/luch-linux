@@ -14,6 +14,12 @@ impl Model {
             };
         }
         self.service = Some(up);
+        self.starting_service &= !up;
+    }
+
+    pub fn start_service(&mut self) -> Vec<Command> {
+        self.starting_service = true;
+        vec![Command::StartService]
     }
 
     /// A show of `source` on this receiver, with the size chosen for it.
