@@ -19,4 +19,5 @@ pub mod stats;
 pub mod theme;
 pub mod ui;
 pub mod update;
+pub mod web;
 pub mod worker;

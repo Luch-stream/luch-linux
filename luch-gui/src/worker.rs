@@ -28,6 +28,7 @@ use crate::{
     sizes,
     stats::Stats,
     update::Update,
+    web,
 };
 
 /// How often a starting or running show is read, as `luchctl mirror` does.
@@ -153,6 +154,7 @@ pub async fn serve(
     let mut media = luchd.receive_media_state_changed().await?;
     let mut search = luchd.receive_find_progress().await?;
     let mut direct = luchd.receive_direct_changed().await?;
+    let mut browsers = luchd.receive_web_approval().await?;
     // Also changes made elsewhere, with `luchctl` or the GNOME menu.
     let mut properties = zbus::fdo::PropertiesProxy::builder(luchd.inner().connection())
         .destination(luchd.inner().destination().to_owned())?
@@ -191,6 +193,10 @@ pub async fn serve(
                 if let Ok(a) = signal.args() {
                     events.send(Event::MirrorFailed(a.id().to_string(), a.reason().to_string()));
                 }
+            }
+            Some(_) = browsers.next() => {
+                let (luchd, events) = (luchd.clone(), events.clone());
+                tokio::spawn(async move { web(&luchd, &events).await });
             }
             Some(signal) = direct.next() => {
                 if let Ok(a) = signal.args() {
@@ -237,11 +243,20 @@ async fn load(luchd: LuchProxy<'static>, events: Events) {
     }
     list(luchd.clone(), events.clone()).await;
     known(&luchd, &events).await;
+    web(&luchd, &events).await;
     // A direct connection may be under way from before the window opened.
     if let Ok(json) = luchd.direct_status().await {
         events.send(Event::Direct(Status::parse(&json)));
     }
     settings(luchd, events).await;
+}
+
+/// The web receiver's address and browsers. An older luchd has neither.
+async fn web(luchd: &LuchProxy<'static>, events: &Events) {
+    if let (Ok(url), Ok(clients)) = (luchd.web_url().await, luchd.web_clients().await) {
+        let url = Some(url).filter(|u| !u.is_empty());
+        events.send(Event::Web(url, web::parse(&clients)));
+    }
 }
 
 /// The known receivers, which include those that are off. An older luchd has no `Known`.
@@ -396,6 +411,14 @@ async fn run(luchd: LuchProxy<'static>, command: Command, events: Events) {
         }
         // The loop keeps it.
         Command::Watch(_) => {}
+        Command::LoadWeb => web(&luchd, &events).await,
+        Command::ApproveBrowser(id, allow) => {
+            told_if_refused(luchd.approve_web(&id, allow).await, &events)
+        }
+        Command::ForgetBrowser(id) => {
+            told_if_refused(luchd.forget_web(&id).await, &events);
+            web(&luchd, &events).await;
+        }
         Command::LoadDirect => match luchd.direct_offers().await {
             Ok(json) => events.send(Event::DirectOffers(Offers::parse(&json))),
             Err(e) => events.send(Event::Error(words(e))),

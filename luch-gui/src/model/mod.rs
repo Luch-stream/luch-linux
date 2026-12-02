@@ -20,6 +20,7 @@ use crate::{
     receivers::Receiver,
     search::Search,
     update::Update,
+    web::Browser,
 };
 pub use cast::Casting;
 pub use pairing::{After, Pairing};
@@ -48,6 +49,8 @@ pub struct Model {
     shows: HashMap<String, Show>,
     casts: HashMap<String, Casting>,
     pub volumes: HashMap<String, Volume>,
+    pub web_url: Option<String>,
+    pub browsers: Vec<Browser>,
     pub direct: Option<Status>,
     pub direct_offers: Option<Offers>,
     /// The last search the person asked for.
@@ -79,6 +82,9 @@ impl Model {
             Event::Connected(id, answer) => return self.connect_answered(&id, answer),
             Event::Cast(id, answer) => return self.cast_answered(&id, answer),
             Event::Presented(id, answer) => return self.presented(&id, answer),
+            Event::Web(url, browsers) => {
+                (self.web_url, self.browsers) = (url, browsers);
+            }
             Event::DirectOffers(offers) => self.direct_offers = Some(offers),
             Event::Direct(status) => self.direct_changed(status),
             Event::Search(search) => self.search = Some(search),

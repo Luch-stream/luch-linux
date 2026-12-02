@@ -18,6 +18,12 @@ impl Model {
             .collect()
     }
 
+    /// Gone from the list at once; luchd's list says the rest.
+    pub fn answer_browser(&mut self, id: &str, allow: bool) -> Vec<Command> {
+        self.browsers.retain(|b| b.id != id);
+        vec![Command::ApproveBrowser(id.into(), allow), Command::LoadWeb]
+    }
+
     pub fn load_direct(&mut self) -> Vec<Command> {
         self.direct_offers = None;
         vec![Command::LoadDirect]

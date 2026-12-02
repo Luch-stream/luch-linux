@@ -15,6 +15,7 @@ impl Draw<'_> {
     pub(super) fn settings(&mut self, ui: &mut Ui) {
         self.looks(ui);
         self.sender(ui);
+        self.web_settings(ui);
         self.version(ui);
     }
 

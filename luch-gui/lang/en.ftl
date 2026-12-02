@@ -146,6 +146,19 @@ direct-on = On the TV's network "{ $network }".
 direct-failed = The direct connection failed: { $reason }
 direct-off = Leave the TV's Network
 
+## The web receiver
+
+web = Web receiver
+web-hint = A TV or computer with a browser can watch too: open this address on it.
+copy = Copy
+open-here = Open Here
+web-forget = Forget
+web-ask = A browser wants to watch
+web-who = { $name } ({ $address }) wants to watch this screen.
+web-same-code = Allow it only if its page shows the same code.
+allow = Allow
+deny = Don't Allow
+
 ## Pairing
 
 pair-title = Code on the screen

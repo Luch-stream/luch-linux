@@ -10,6 +10,7 @@ mod header;
 mod manage;
 mod search;
 mod settings;
+mod web;
 pub mod widgets;
 
 use std::collections::BTreeSet;
@@ -104,6 +105,7 @@ pub fn draw(
     d.dialogs(ui.ctx());
     d.add_dialog(ui.ctx());
     d.direct_dialog(ui.ctx());
+    d.browser_asks(ui.ctx());
     d.out
 }
 

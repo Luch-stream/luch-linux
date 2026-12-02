@@ -10,6 +10,7 @@ use crate::{
     search::Search,
     stats::Stats,
     update::Update,
+    web::Browser,
 };
 
 /// One show as the person asked for it.
@@ -88,6 +89,9 @@ pub enum Command {
     MediaCommand(String, String),
     /// What a receiver plays now.
     LoadMedia(String),
+    LoadWeb,
+    ApproveBrowser(String, bool),
+    ForgetBrowser(String),
     /// Who offers a direct connection.
     LoadDirect,
     /// Connect over this TV's own network.
@@ -147,6 +151,8 @@ pub enum Event {
     Cast(String, Result<String, String>),
     /// What a receiver plays, `None` when nothing.
     Media(String, Option<Playback>),
+    /// The web receiver's address (`None` without a network) and its browsers.
+    Web(Option<String>, Vec<Browser>),
     DirectOffers(Offers),
     /// `None`: nothing direct under way.
     Direct(Option<Status>),

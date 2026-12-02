@@ -19,6 +19,7 @@ use luch_gui::{
     theme,
     ui::{draw, View},
     update::Update,
+    web::Browser,
 };
 
 struct Rig {
@@ -587,5 +588,25 @@ fn a_direct_connection_says_what_it_leaves_and_can_be_left() {
             Command::Direct("0b6f1c2a".into()),
             Command::DirectOff
         ]
+    );
+}
+
+#[test]
+fn a_browser_is_let_in_after_its_code() {
+    let mut m = model();
+    let waiting = Browser {
+        id: "r1".into(),
+        name: "TV browser".into(),
+        address: "192.0.2.9".into(),
+        code: Some("4821".into()),
+    };
+    let url = Some("https://192.0.2.1:47801/".to_string());
+    m.apply(Event::Web(url, vec![waiting]), Instant::now());
+    let mut h = window(m, "en");
+    h.get_by_label("4821");
+    press(&mut h, "Allow");
+    assert_eq!(
+        h.state().sent,
+        [Command::ApproveBrowser("r1".into(), true), Command::LoadWeb]
     );
 }

@@ -57,6 +57,19 @@ pub trait Luch {
     fn known(&self) -> zbus::Result<String>;
     fn find(&self, mode: &str) -> zbus::Result<()>;
     fn find_status(&self) -> zbus::Result<String>;
+    #[zbus(property)]
+    fn web_url(&self) -> zbus::Result<String>;
+    fn web_clients(&self) -> zbus::Result<String>;
+    fn approve_web(&self, request: &str, allow: bool) -> zbus::Result<()>;
+    fn forget_web(&self, id: &str) -> zbus::Result<()>;
+    #[zbus(signal)]
+    fn web_approval(
+        &self,
+        request: &str,
+        name: &str,
+        address: &str,
+        code: &str,
+    ) -> zbus::Result<()>;
     fn direct_offers(&self) -> zbus::Result<String>;
     fn direct_status(&self) -> zbus::Result<String>;
     fn direct(&self, key: &str) -> zbus::Result<String>;
