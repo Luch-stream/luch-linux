@@ -70,6 +70,10 @@ pub trait Luch {
         address: &str,
         code: &str,
     ) -> zbus::Result<()>;
+    #[zbus(property)]
+    fn quiet(&self) -> zbus::Result<String>;
+    #[zbus(property)]
+    fn set_quiet(&self, mode: &str) -> zbus::Result<()>;
     fn report(&self, text: &str, keep_names: bool) -> zbus::Result<String>;
     fn send_report(&self, path: &str) -> zbus::Result<String>;
     fn direct_offers(&self) -> zbus::Result<String>;

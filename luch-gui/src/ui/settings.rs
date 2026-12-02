@@ -15,6 +15,7 @@ impl Draw<'_> {
     pub(super) fn settings(&mut self, ui: &mut Ui) {
         self.looks(ui);
         self.sender(ui);
+        self.quiet(ui);
         self.receive_here(ui);
         self.web_settings(ui);
         self.version(ui);
@@ -90,6 +91,27 @@ impl Draw<'_> {
         if widgets::combo(ui, "language", label, &names, &mut chosen) {
             self.view.prefs.language = chosen.checked_sub(1).map(|i| languages[i].0);
         }
+    }
+
+    /// Do not disturb while showing; GNOME's setting, so only there.
+    fn quiet(&mut self, ui: &mut Ui) {
+        let Some(mode) = self.model.quiet.clone() else {
+            return;
+        };
+        let p = self.p;
+        widgets::card(ui, &p, false, |ui| {
+            ui.label(RichText::new(self.texts.t("quiet")).family(bold()));
+            let modes = ["ask", "on", "off"];
+            let names = [
+                self.texts.t("quiet-ask"),
+                self.texts.t("quiet-hide"),
+                self.texts.t("quiet-keep"),
+            ];
+            let mut chosen = modes.iter().position(|m| *m == mode).unwrap_or(0);
+            if widgets::segmented(ui, &p, &[&names[0], &names[1], &names[2]], &mut chosen) {
+                self.out.extend(self.model.set_quiet(modes[chosen]));
+            }
+        });
     }
 
     /// The other way round: other devices show on this computer.

@@ -252,6 +252,11 @@ async fn load(luchd: LuchProxy<'static>, events: Events) {
     settings(luchd, events).await;
 }
 
+/// Whether the desktop is GNOME or built on it (`XDG_CURRENT_DESKTOP` is a colon-separated list).
+fn gnome(desktop: Option<&str>) -> bool {
+    desktop.is_some_and(|d| d.split(':').any(|name| name.eq_ignore_ascii_case("gnome")))
+}
+
 /// This computer as a receiver, as `luchctl receive` and the GNOME menu switch it: luch-recv's user service.
 const RECEIVER: &str = "luch-recv.service";
 
@@ -311,6 +316,12 @@ async fn known(luchd: &LuchProxy<'static>, events: &Events) {
 /// This computer's settings and what is known about releases.
 async fn settings(luchd: LuchProxy<'static>, events: Events) {
     sender(&luchd, &events).await;
+    // luchd turns off banners through GNOME's setting, so elsewhere `Quiet` changes nothing.
+    if gnome(std::env::var("XDG_CURRENT_DESKTOP").ok().as_deref()) {
+        if let Ok(quiet) = luchd.quiet().await {
+            events.send(Event::Quiet(quiet));
+        }
+    }
     // An older luchd has no `Update`: the window then says nothing about versions.
     if let Ok(json) = luchd.update().await {
         events.send(Event::Update(Update::parse(&json)));
@@ -453,6 +464,10 @@ async fn run(luchd: LuchProxy<'static>, command: Command, events: Events) {
         }
         // The loop keeps it.
         Command::Watch(_) => {}
+        Command::SetQuiet(mode) => {
+            let done = luchd.set_quiet(&mode).await;
+            written(&luchd, done, &events).await;
+        }
         // Names and addresses are replaced in it, as by default in the GNOME menu and `luchctl report`.
         Command::Report(what) => {
             let answer = luchd.report(&what, false).await;
@@ -633,6 +648,12 @@ fn start_service(events: &Events) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gnome_by_the_desktops_names() {
+        assert!(gnome(Some("ubuntu:GNOME")));
+        assert!(!gnome(Some("KDE")) && !gnome(None));
+    }
 
     #[test]
     fn the_receivers_service_state() {

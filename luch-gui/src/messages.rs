@@ -90,6 +90,8 @@ pub enum Command {
     MediaCommand(String, String),
     /// What a receiver plays now.
     LoadMedia(String),
+    /// "ask", "on" or "off": hide notification banners while showing (GNOME only).
+    SetQuiet(String),
     /// Write a report file saying what happened.
     Report(String),
     /// Send the report at this path to the developers.
@@ -159,6 +161,8 @@ pub enum Event {
     Cast(String, Result<String, String>),
     /// What a receiver plays, `None` when nothing.
     Media(String, Option<Playback>),
+    /// The `Quiet` setting, only where it works.
+    Quiet(String),
     Reported(Result<Written, String>),
     /// With the report's number.
     ReportSent(Result<String, String>),

@@ -19,6 +19,11 @@ impl Model {
             .collect()
     }
 
+    pub fn set_quiet(&mut self, mode: &str) -> Vec<Command> {
+        self.quiet = Some(mode.into());
+        vec![Command::SetQuiet(mode.into())]
+    }
+
     pub fn write_report(&mut self, what: &str) -> Vec<Command> {
         self.report = Some(Report::Writing);
         vec![Command::Report(what.into())]
