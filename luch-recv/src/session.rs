@@ -10,7 +10,7 @@ use luch_proto::{
     wire::{self, Header, F_CONFIG, HEADER, KIND_AUDIO},
 };
 use serde_json::{json, Value};
-use socket2::{Domain, Socket, Type};
+use socket2::{Domain, SockRef, Socket, Type};
 use std::{
     net::{IpAddr, SocketAddr, UdpSocket},
     sync::{
@@ -62,6 +62,17 @@ pub fn ifname_of(ip: IpAddr) -> Option<String> {
         libc::freeifaddrs(list);
         found
     }
+}
+
+/// DSCP EF (46) in the TOS byte: what the receiver sends back (input) goes in Wi-Fi's voice queue.
+pub const INPUT_TOS: u32 = 46 << 2;
+
+/// The video socket. The window's input goes back on it, marked EF for Wi-Fi's voice queue as the Mac and Android
+/// receivers send it; the mark is a wish, the session goes on without it.
+fn video_udp(local: IpAddr) -> std::io::Result<UdpSocket> {
+    let s = udp(local, VIDEO_PORT)?;
+    let _ = SockRef::from(&s).set_tos_v4(INPUT_TOS);
+    Ok(s)
 }
 
 /// A UDP socket on `local` (the address the sender reached this computer at), pinned to its interface when the
@@ -186,7 +197,7 @@ impl Session {
             }
             None => None,
         };
-        let vsock = udp(p.local, VIDEO_PORT).map_err(|e| e.to_string())?;
+        let vsock = video_udp(p.local).map_err(|e| e.to_string())?;
         let asock = udp(p.local, AUDIO_PORT).map_err(|e| e.to_string())?;
         let ports = (
             vsock.local_addr().map_err(|e| e.to_string())?.port(),
@@ -534,5 +545,17 @@ fn sound(
         }
         packets += 1;
         stats.lost.store(lost + seal_failed, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod net_tests {
+    use super::*;
+
+    /// The video socket the input goes back on carries EF.
+    #[test]
+    fn input_goes_back_marked_ef() {
+        let s = video_udp(IpAddr::from([127, 0, 0, 1])).unwrap();
+        assert_eq!(SockRef::from(&s).tos_v4().unwrap(), 0xB8);
     }
 }
