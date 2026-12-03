@@ -1,0 +1,5 @@
+# Starts Luch's window when it is asked for over D-Bus (the tray icon). install.sh puts the full path in Exec.
+# SPDX-License-Identifier: GPL-3.0-or-later
+[D-BUS Service]
+Name=dev.luch.Luch
+Exec=luch-gui

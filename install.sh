@@ -109,6 +109,7 @@ case $MODE in
     *) BIN=${LUCH_BIN:-$HOME/.local/bin} ;;
 esac
 FM_FILES="applications/dev.luch.Luch.desktop applications/dev.luch.Show.desktop applications/dev.luch.Present.desktop
+dbus-1/services/dev.luch.Luch.service
 nautilus-python/extensions/luch.py
 kio/servicemenus/luch-show.desktop kio/servicemenus/luch-present.desktop
 kservices5/ServiceMenus/luch-show.desktop kservices5/ServiceMenus/luch-present.desktop
@@ -469,6 +470,10 @@ mkdir -p "$DATA/icons/hicolor/scalable/apps" "$DATA/applications"
 for f in "$FM"/applications/*.desktop; do desktop_file "$f" "$DATA/applications/${f##*/}" 644; done
 # The window, in the applications menu.
 desktop_file "$SRC/contrib/dev.luch.Luch.desktop" "$DATA/applications/dev.luch.Luch.desktop" 644
+# And started from the tray icon, over D-Bus; the bus learns of it without a new login.
+mkdir -p "$DATA/dbus-1/services"
+desktop_file "$SRC/contrib/dev.luch.Luch.service" "$DATA/dbus-1/services/dev.luch.Luch.service" 644
+busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ReloadConfig >/dev/null 2>&1 || :
 update-desktop-database "$DATA/applications" 2>/dev/null || :
 if have nautilus; then
     install -Dm644 "$FM/nautilus/luch.py" "$DATA/nautilus-python/extensions/luch.py"

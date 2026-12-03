@@ -11,6 +11,7 @@ use luch_gui::{
     messages::{Command, Event, SenderSettings},
     model::{Casting, Model, Show},
     receivers::Row,
+    single::{self, Claim},
     worker::{proxy, serve, session, Events},
 };
 use zbus::{fdo, object_server::SignalEmitter, Connection};
@@ -854,4 +855,23 @@ async fn searches_and_adds_by_address() {
         m.adding == Some(Err("192.0.2.5 does not answer".into()))
     })
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_window_hands_over_to_the_first() {
+    let Some(bus) = Bus::start() else {
+        eprintln!("no dbus-daemon: skipped");
+        return;
+    };
+    let claim = |token: Option<&str>| {
+        let (address, token) = (bus.address.clone(), token.map(String::from));
+        tokio::task::spawn_blocking(move || single::claim(Some(address), token))
+    };
+    let Claim::Ours(first) = claim(None).await.unwrap() else {
+        panic!("the first window takes the name");
+    };
+    assert!(matches!(claim(Some("t1")).await.unwrap(), Claim::Theirs));
+    assert!(matches!(claim(None).await.unwrap(), Claim::Theirs));
+    let asked: Vec<_> = first.pending().collect();
+    assert_eq!(asked, [Some("t1".to_string()), None]);
 }

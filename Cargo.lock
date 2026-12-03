@@ -2530,9 +2530,13 @@ dependencies = [
  "fluent-bundle",
  "fluent-syntax",
  "futures-util",
+ "raw-window-handle",
  "serde_json",
  "tokio",
  "unic-langid",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
  "winit",
  "zbus 5.19.0",
 ]

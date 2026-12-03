@@ -60,6 +60,7 @@ for lib in libwayland-client.so.0 libxkbcommon.so.0 libxkbcommon-x11.so.0 libEGL
 done
 echo "every library of the window found"
 grep -qx "Exec=$H/.local/bin/luch-gui" "$H/.local/share/applications/dev.luch.Luch.desktop"
+grep -qx "Exec=$H/.local/bin/luch-gui" "$H/.local/share/dbus-1/services/dev.luch.Luch.service"
 test -f "$H/.config/systemd/user/luchd.service" && grep -q "ExecStart=$H/.local/bin/luchd" "$H/.config/systemd/user/luchd.service"
 grep -q '^kind=release' "$H/.local/share/luch/install"
 test -f "$H/.local/share/gnome-shell/extensions/luch@toxblh.github.io/extension.js" || echo "(no gnome-shell here: no extension, as expected)"

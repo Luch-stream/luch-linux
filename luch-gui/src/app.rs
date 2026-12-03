@@ -11,6 +11,8 @@ use crate::{
     i18n::Texts,
     model::Model,
     prefs::{self, Look, Prefs},
+    raise,
+    single::Activations,
     theme,
     ui::{self, View},
     worker::Worker,
@@ -25,11 +27,16 @@ pub struct App {
     texts: Texts,
     worker: Worker,
     logo: egui::TextureHandle,
+    /// Asks for this window from outside: the tray icon, a second start.
+    activations: Option<Activations>,
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext) -> App {
+    pub fn new(cc: &eframe::CreationContext, activations: Option<Activations>) -> App {
         theme::install(&cc.egui_ctx);
+        if let Some(activations) = &activations {
+            activations.wake(cc.egui_ctx.clone());
+        }
         let ctx = cc.egui_ctx.clone();
         let prefs_file = prefs::path(|name| std::env::var_os(name));
         let saved = prefs_file
@@ -46,12 +53,14 @@ impl App {
             texts: Texts::chosen(saved.language),
             worker: Worker::start(move || ctx.request_repaint()),
             logo: theme::logo(&cc.egui_ctx),
+            activations,
         }
     }
 }
 
 impl eframe::App for App {
-    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.come_forward(ctx, frame);
         let now = Instant::now();
         let events: Vec<_> = self.worker.events().collect();
         for event in events {
@@ -91,6 +100,22 @@ impl eframe::App for App {
 }
 
 impl App {
+    /// Shows the window again when it is asked for.
+    fn come_forward(&self, ctx: &egui::Context, frame: &eframe::Frame) {
+        let Some(activations) = &self.activations else {
+            return;
+        };
+        for token in activations.pending() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            // Without a token the compositor would not move it: ask to be noticed instead.
+            if !token.is_some_and(|token| raise::raise(frame, &token)) {
+                let notice = egui::UserAttentionType::Informational;
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(notice));
+            }
+        }
+    }
+
     /// Writes a changed choice at once; a write that fails is told and not tried again.
     fn keep_prefs(&mut self) {
         if self.view.prefs == self.saved {
