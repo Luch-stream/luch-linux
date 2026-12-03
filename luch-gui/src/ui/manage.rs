@@ -92,7 +92,9 @@ impl Draw<'_> {
             }
             return;
         }
-        if let Some(hint) = &tv.hint {
+        // luchd's hint is a command to type; this says the same for the button below.
+        if tv.hint.is_some() {
+            let hint = self.texts.t("learn-hint");
             ui.label(RichText::new(hint).small().color(self.p.muted));
             let said = self.texts.t("learn");
             if widgets::named(widgets::wide(ui, &said), &said, &tv.name).clicked() {

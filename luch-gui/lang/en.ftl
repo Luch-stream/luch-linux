@@ -115,6 +115,7 @@ off-heading = Turned off
 turn-on = Turn On
 waking = Turning on…
 learn = Learn the Remote
+learn-hint = This TV leaves the network in standby. To turn it on from here: turn it off, press “Learn the Remote”, then the power button on its remote.
 learning = Press the power key on the TV's remote.
 
 ## Finding
