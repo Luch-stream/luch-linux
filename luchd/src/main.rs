@@ -884,16 +884,7 @@ impl Luch {
             )));
         }
         save_choice("audio", &id, &mode);
-        let mut s = self.st.lock().await;
-        // A running session takes "off" and back at once; "sync" is set up by the receiver at the next start. Sound
-        // only always carries sound.
-        let sound_only = s.sources.get(&id).is_some_and(|source| source == "audio");
-        if mode != "sync" && !sound_only {
-            if let Some(session) = s.mirrors.get(&id) {
-                let _ = session.try_send(mirror::Ctl::Mute(mode == "off"));
-            }
-        }
-        s.audio.insert(id, mode);
+        self.st.lock().await.audio.insert(id, mode);
         Ok(())
     }
 
@@ -1431,15 +1422,6 @@ impl Luch {
         .await
         .map_err(|_| fdo::Error::Failed("the receiver did not answer".into()))?;
         r.map_err(fdo::Error::Failed)
-    }
-
-    /// Silences the sound of what is mirrored to a receiver, or lets it be heard again, at once: the stream goes on
-    /// and the receiver's own volume is left alone. Lasts as long as the session.
-    async fn mute_show(&self, id: String, muted: bool) -> fdo::Result<()> {
-        let tx = self.st.lock().await.mirrors.get(&id).cloned();
-        let tx = tx.ok_or_else(|| fdo::Error::InvalidArgs(format!("not mirroring: {id}")))?;
-        let _ = tx.send(mirror::Ctl::Mute(muted)).await;
-        Ok(())
     }
 
     /// Sets the receiver's volume (connecting first if needed): "0".."100", "+", "-", "mute", "unmute". Returns its
@@ -2928,11 +2910,7 @@ async fn start_mirror(
     } else {
         audio_choice(st, id).await
     };
-    // "off" starts silent rather than without sound, so that it can be switched on during the show. A group's members
-    // are set up by their roles.
-    let muted = chosen_audio == "off" && group.is_none();
-    let offered = if muted { "on" } else { &chosen_audio };
-    let audio = limits::start_audio(offered, &welcome, mirror::AUDIO_FRAME_MS);
+    let audio = limits::start_audio(&chosen_audio, &welcome, mirror::AUDIO_FRAME_MS);
     if audio_only
         && !welcome["modes"]
             .as_array()
@@ -2984,7 +2962,6 @@ async fn start_mirror(
         niri_virtual,
         mirror169,
         audio,
-        muted,
         audio_only,
         input: (input::mode() != "off").then(|| input::Config {
             dbus: conn.clone(),
