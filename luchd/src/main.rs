@@ -3288,7 +3288,7 @@ async fn start_cast_mirror(
         e
     };
     if !audio_only && codecs.is_empty() {
-        if let Some(m) = mirror::capture_missing(!kms, true) {
+        if let Some(m) = mirror::capture_missing(!kms, true, mirror::Tone::from_env().is_some()) {
             return Err(fdo::Error::Failed(m));
         }
         return Err(fdo::Error::Failed(
@@ -3361,12 +3361,15 @@ async fn start_cast_mirror(
         } else {
             limits::OPUS
         },
+        // Cast Streaming carries its own retransmissions: no copies of earlier frames in a packet.
+        red: false,
         audio_only,
         virtual_scale: 1.0,
         input: None,
         id: row.to_string(),
         group: None,
         left,
+        tone: mirror::Tone::from_env(),
     };
     let (stop_tx, stop_rx) = mpsc::channel(4);
     let stats = mirror::Stats::default();

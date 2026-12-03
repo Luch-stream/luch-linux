@@ -109,7 +109,8 @@ fn one_row_per_tv_with_the_best_way_first() {
     assert_eq!(cast["id"], "cast:a");
     assert_eq!(cast["control_ms"], 150);
     assert!(cast["can"].as_array().unwrap().contains(&json!("rate")));
-    assert!(!cast["can"].as_array().unwrap().contains(&json!("mirror")));
+    // Cast Streaming shows the screen too, so "Other ways…" offers mirroring over Cast.
+    assert!(cast["can"].as_array().unwrap().contains(&json!("mirror")));
     assert_eq!(d["transports"][0]["control_ms"], 30);
     let lone = describe(groups.iter().find(|g| g.ways[0].id == "dlna:b").unwrap());
     assert_eq!(lone["kind"], "dlna");

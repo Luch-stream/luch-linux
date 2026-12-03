@@ -268,6 +268,8 @@ pub async fn run(codec: &'static str, secs: u64, drift_ppm: f64, way: Way) -> Ru
         niri_virtual: false,
         mirror169: false,
         ws: None,
+        cast: None,
+        kbps: 0,
         audio: Some(json!({"codec": codec, "rate": 48000, "channels": 2, "frame_ms": 5})),
         sound: codec,
         red: crate::limits::agree_red(codec, &[crate::limits::reads_red(&o.first)]),
