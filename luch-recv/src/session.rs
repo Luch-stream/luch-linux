@@ -137,8 +137,20 @@ impl Drop for Session {
 struct AudioStats {
     latency_ms: AtomicU32,
     lost: AtomicU32,
-    /// Packets decoded and handed to the audio device.
+    /// Frames handed to the audio device.
     decoded: AtomicU32,
+    /// The playout's numbers (`audio` in the stats), refreshed each second.
+    detail: std::sync::Mutex<Value>,
+}
+
+/// The stats' `audio`: the playout's counts since the start and its latency over the last 2 s (docs/audio.md).
+fn audio_detail(s: &crate::playout::Stats) -> Value {
+    json!({
+        "underruns": s.underruns, "overflow_dropped": s.overflow_dropped, "plc": s.plc, "stretched": s.stretched, "late": s.late,
+        "dropped": s.dropped, "repeated": s.repeated, "resyncs": s.resyncs,
+        "target_ms": round1(s.target_ms), "jitter_ms": round1(s.jitter_ms),
+        "audio_ms_p50": round1(s.audio_ms_at(0.5)), "audio_ms_p99": round1(s.audio_ms_at(0.99)),
+    })
 }
 
 impl Session {
@@ -392,7 +404,8 @@ fn picture(
                 "dropped": tick.frames.saturating_sub(n), "shown_seq": shown_seq,
                 "decoder": player.shown.decoder.lock().unwrap().clone(),
                 "audio_latency_ms": astats.latency_ms.load(Ordering::Relaxed), "video_hold_ms": 0,
-                "audio_decoded": astats.decoded.load(Ordering::Relaxed)
+                "audio_decoded": astats.decoded.load(Ordering::Relaxed),
+                "audio": astats.detail.lock().unwrap().clone()
             })));
             tick = Tick {
                 shown_before: shown,
@@ -423,10 +436,33 @@ fn sound(
     alive: &AtomicBool,
 ) {
     let mut buf = vec![0u8; 2048];
-    let mut last: Option<u32> = None;
+    let (mut seal_failed, mut got, mut span) = (0u32, 0u32, None::<(u32, u32)>);
     let mut tick = Instant::now();
     let mut packets = 0u32;
     while !stop.load(Ordering::Relaxed) && alive.load(Ordering::Relaxed) {
+        // Each second, packets or not (the counts go on while the network is silent).
+        if let (true, Some(p)) = (tick.elapsed() >= Duration::from_secs(1), &player) {
+            let a = p.stats();
+            // The sound trails its arrival by this much: the jitter buffer, and the device's buffer after it.
+            stats
+                .latency_ms
+                .store(a.audio_ms_at(0.5).round() as u32, Ordering::Relaxed);
+            stats
+                .decoded
+                .store(p.shown.frames.load(Ordering::Relaxed), Ordering::Relaxed);
+            *stats.detail.lock().unwrap() = audio_detail(&a);
+            if let Some(o) = out {
+                let _ = o.send(line(json!({
+                    "t": "stats", "decode_ms": 0.0, "host_ms": 0.0, "fps": 0,
+                    "lost": stats.lost.load(Ordering::Relaxed), "dropped": 0, "shown_seq": 0,
+                    "decoder": p.shown.decoder.lock().unwrap().clone(), "packets": packets,
+                    "audio_decoded": p.shown.frames.load(Ordering::Relaxed),
+                    "audio_latency_ms": stats.latency_ms.load(Ordering::Relaxed), "video_hold_ms": 0,
+                    "audio": stats.detail.lock().unwrap().clone()
+                })));
+            }
+            (tick, packets) = (Instant::now(), 0);
+        }
         let Ok((n, from)) = sock.recv_from(&mut buf) else {
             if let Some(p) = &player {
                 if let Some((e, _)) = p.error() {
@@ -452,7 +488,7 @@ fn sound(
         let mut frame = data[..data.len().min(h.len as usize)].to_vec();
         if let Some(s) = &seal {
             if !s.open(&h.to_bytes(), &mut frame) {
-                stats.lost.fetch_add(1, Ordering::Relaxed);
+                seal_failed += 1;
                 continue;
             }
         }
@@ -460,33 +496,16 @@ fn sound(
             p.config(&frame);
             continue;
         }
-        let mut lost = 0;
-        if let Some(l) = last {
-            let gap = h.seq.wrapping_sub(l);
-            if gap == 0 || gap > u32::MAX / 2 {
-                continue; // repeated or late
-            }
-            lost = gap - 1;
-            stats.lost.fetch_add(lost, Ordering::Relaxed);
+        // Frames the network lost: those of the sequence so far that never came (late ones came). Order and
+        // lateness are the playout's, which conceals what is missing when it is due.
+        let (first, top) = span.get_or_insert((h.seq, h.seq));
+        if h.seq.wrapping_sub(*top) < u32::MAX / 2 {
+            *top = h.seq;
         }
-        last = Some(h.seq);
-        p.push(&frame, lost);
+        got += 1;
+        let lost = (top.wrapping_sub(*first) + 1).saturating_sub(got);
+        p.push(h.seq, h.pts_us, &frame);
         packets += 1;
-        // The sound trails the picture by the device's buffer and about one packet being decoded.
-        stats
-            .latency_ms
-            .store(p.buffer_ms.load(Ordering::Relaxed) + 5, Ordering::Relaxed);
-        stats
-            .decoded
-            .store(p.shown.frames.load(Ordering::Relaxed), Ordering::Relaxed);
-        if let (Some(o), true) = (out, tick.elapsed() >= Duration::from_secs(1)) {
-            let _ = o.send(line(json!({
-                "t": "stats", "decode_ms": 0.0, "host_ms": 0.0, "fps": 0, "lost": stats.lost.load(Ordering::Relaxed),
-                "dropped": 0, "shown_seq": 0, "decoder": p.shown.decoder.lock().unwrap().clone(), "packets": packets,
-                "audio_decoded": p.shown.frames.load(Ordering::Relaxed),
-                "audio_latency_ms": stats.latency_ms.load(Ordering::Relaxed), "video_hold_ms": 0
-            })));
-            (tick, packets) = (Instant::now(), 0);
-        }
+        stats.lost.store(lost + seal_failed, Ordering::Relaxed);
     }
 }

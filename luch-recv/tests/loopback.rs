@@ -693,9 +693,11 @@ async fn sound_only_plays_and_now_playing_is_shown() {
     audio.send(KIND_AUDIO, F_CONFIG, &wire::opus_head());
     c.send(json!({"t": "now_playing", "title": "Song", "artist": "Band", "app": "Spotify", "state": "playing"}))
         .await;
+    // In real time, as a sender sends: the playout follows the sender's clock.
+    let mut every = tokio::time::interval(Duration::from_millis(5));
     for (p, _) in opus(400) {
+        every.tick().await;
         audio.send(KIND_AUDIO, 0, &p);
-        tokio::time::sleep(Duration::from_millis(5)).await;
     }
     let s = stats_until(&mut c, |s| s["audio_decoded"].as_u64() > Some(50)).await;
     assert_eq!(s["lost"], 0, "{s}");
@@ -710,7 +712,7 @@ async fn sound_only_plays_and_now_playing_is_shown() {
 }
 
 /// Raw PCM sound only: listed after Opus (first with --prefer-pcm), played without a decoder or OpusHead, and the
-/// frames that never came counted as lost (the player fades over them: player.rs's own test).
+/// frames that never came counted as lost (the playout conceals them: playout.rs's own tests).
 #[tokio::test(flavor = "multi_thread")]
 async fn raw_pcm_sound_plays_and_is_listed() {
     for prefer in [false, true] {
@@ -726,7 +728,7 @@ async fn raw_pcm_sound_plays_and_is_listed() {
             .iter()
             .filter_map(|c| c.as_str())
             .collect();
-        let want: &[&str] = match (has(&["opusdec"]), prefer) {
+        let want: &[&str] = match (player::plays_opus(), prefer) {
             (false, _) => &["audio/pcm"],
             (true, false) => &["audio/opus", "audio/pcm"],
             (true, true) => &["audio/pcm", "audio/opus"],
@@ -741,14 +743,15 @@ async fn raw_pcm_sound_plays_and_is_listed() {
             .await;
         let ready = c.until("ready").await;
         let mut audio = Media::new(&ready, "audio_port");
+        let mut every = tokio::time::interval(Duration::from_millis(5));
         for n in 0..400u32 {
+            every.tick().await;
             let frame: Vec<u8> = (0..960u32).map(|i| ((i + n) % 251) as u8).collect();
             if n % 100 == 50 {
                 audio.skip(); // never sent: lost
                 continue;
             }
             audio.send(KIND_AUDIO, 0, &frame);
-            tokio::time::sleep(Duration::from_millis(5)).await;
         }
         let s = stats_until(&mut c, |s| {
             s["audio_decoded"].as_u64() > Some(50) && s["lost"].as_u64() >= Some(3)
