@@ -13,6 +13,9 @@
 #
 #   --yes        answer yes to that question (a script, a fresh machine)
 #   --no-sudo    never ask for the password: the fast mode then stays off, the rest works
+#
+# The password goes to sudo, or to run0 (systemd 256 and later, through polkit) where there is no sudo.
+# LUCH_SUDO=run0 or LUCH_SUDO=sudo picks one by hand.
 #   --update     what luchd runs to update itself: no question, no password, luchd restarts by itself
 #   --uninstall  take away what this script installed (the settings in ~/.config/luch stay)
 #
@@ -38,6 +41,40 @@ case "${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}" in ru*) RU=1 ;; *) RU=0 ;; esac
 t() { if [ "$RU" = 1 ]; then printf '%s\n' "$2"; else printf '%s\n' "$1"; fi; }
 die() { printf '%s\n' "$*" >&2; exit 1; }
 have() { command -v "$1" >/dev/null 2>&1; }
+
+# The way to root: sudo, else run0. run0 takes no VAR=value before the command (root env VAR=value cmd does) and runs
+# the command as a new service: its input is the terminal, so a script read from a pipe (curl | sh) is not eaten and
+# polkit asks for the password there. Nothing is piped into it: files go through a temporary copy.
+ROOT=${LUCH_SUDO:-}
+if [ -z "$ROOT" ]; then
+    if have sudo; then ROOT=sudo; elif have run0; then ROOT=run0; fi
+fi
+have_root() { [ -n "$ROOT" ] && have "$ROOT"; }
+root() {
+    if [ "$ROOT" = run0 ] && { : </dev/tty; } 2>/dev/null; then
+        run0 "$@" </dev/tty
+    else
+        "$ROOT" "$@"
+    fi
+}
+# Without asking: only when the password was given a moment ago, or is not needed.
+root_quiet() {
+    case $ROOT in
+        run0) run0 --no-ask-password "$@" </dev/null ;;
+        "") return 1 ;;
+        *) "$ROOT" -n "$@" ;;
+    esac
+}
+# Asks for the password now: sudo keeps it a while, polkit (run0) as long as its rule says.
+root_ask() {
+    root_quiet true 2>/dev/null && return 0
+    case $ROOT in
+        sudo) sudo -v ;;
+        *) root true ;;
+    esac
+}
+# The command shown to a person who runs a step by hand.
+ROOT_SHOWN=${ROOT:-sudo}
 
 if [ "$(id -u)" = 0 ] && [ -z "${LUCH_AS_ROOT:-}" ]; then
     die "$(t "Run this as yourself, not as root: Luch is installed for your user (the password is asked when needed)." \
@@ -135,12 +172,12 @@ if [ "$UNINSTALL" = 1 ]; then
         .config/yandex-browser; do rm -f "$HOME/$d/NativeMessagingHosts/dev.luch.luch.json"; done
     rm -f "$HOME/.mozilla/native-messaging-hosts/dev.luch.luch.json"
     # The pen and gamepad rule, if this script wrote it (the password is asked for it).
-    if [ -f "$UINPUT_RULE" ] && grep -qs Luch "$UINPUT_RULE" && have sudo; then
-        sudo rm -f "$UINPUT_RULE" "$UINPUT_LOAD" && { sudo udevadm control --reload 2>/dev/null || :; }
+    if [ -f "$UINPUT_RULE" ] && grep -qs Luch "$UINPUT_RULE" && have_root; then
+        root rm -f "$UINPUT_RULE" "$UINPUT_LOAD" && { root udevadm control --reload 2>/dev/null || :; }
     fi
     [ -x /usr/local/libexec/luch/luch-kms ] &&
-        t "Left: /usr/local/libexec/luch (remove it with sudo rm -r /usr/local/libexec/luch)." \
-            "Осталось: /usr/local/libexec/luch (удалить: sudo rm -r /usr/local/libexec/luch)."
+        t "Left: /usr/local/libexec/luch (remove it with $ROOT_SHOWN rm -r /usr/local/libexec/luch)." \
+            "Осталось: /usr/local/libexec/luch (удалить: $ROOT_SHOWN rm -r /usr/local/libexec/luch)."
     t "Luch is removed. Your settings stay in $CONF/luch." "Луч удалён. Настройки остались в $CONF/luch."
     exit 0
 fi
@@ -206,10 +243,10 @@ install_packages() { # packages...: the package manager's output goes to a log, 
 }
 install_packages_() {
     case $FAMILY in
-        debian) sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$@" ;;
-        fedora) sudo dnf install -y -q "$@" ;;
-        arch) sudo pacman -S --needed --noconfirm "$@" ;;
-        alt) sudo apt-get update -qq && sudo apt-get install -y -qq "$@" ;;
+        debian) root apt-get update -qq && root env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$@" ;;
+        fedora) root dnf install -y -q "$@" ;;
+        arch) root pacman -S --needed --noconfirm "$@" ;;
+        alt) root apt-get update -qq && root apt-get install -y -qq "$@" ;;
     esac
 }
 
@@ -248,15 +285,20 @@ has_cap() { # file: whether it already has its capability
 NEED_UINPUT=0
 [ -w /dev/uinput ] || [ -f "$UINPUT_RULE" ] || NEED_UINPUT=1
 uinput_rule() {
-    sudo mkdir -p "${UINPUT_RULE%/*}" "${UINPUT_LOAD%/*}" || return 1
+    tmp=$(mktemp -d) || return 1
     printf '%s\n' '# Luch: the pen and gamepads of a receiver (luchd uinput devices) for the person at the seat.' \
-        'KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"' |
-        sudo tee "$UINPUT_RULE" >/dev/null &&
-        echo uinput | sudo tee "$UINPUT_LOAD" >/dev/null || return 1
-    sudo modprobe uinput 2>/dev/null || :
+        'KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"' >"$tmp/rule"
+    echo uinput >"$tmp/load"
+    chmod 755 "$tmp" && chmod 644 "$tmp/rule" "$tmp/load"
+    if ! root install -Dm644 "$tmp/rule" "$UINPUT_RULE" || ! root install -Dm644 "$tmp/load" "$UINPUT_LOAD"; then
+        rm -rf "$tmp"
+        return 1
+    fi
+    rm -rf "$tmp"
+    root modprobe uinput 2>/dev/null || :
     if have udevadm; then
-        sudo udevadm control --reload 2>/dev/null || :
-        sudo udevadm trigger --name-match=uinput 2>/dev/null || :
+        root udevadm control --reload 2>/dev/null || :
+        root udevadm trigger --name-match=uinput 2>/dev/null || :
     fi
 }
 
@@ -299,18 +341,18 @@ fi
 open_firewall() {
     case $FW in
         firewalld)
-            if ! sudo firewall-cmd --permanent --info-service=luch >/dev/null 2>&1; then
-                sudo firewall-cmd -q --permanent --new-service=luch
-                sudo firewall-cmd -q --permanent --service=luch --set-description="Luch: screen mirroring to a TV"
+            if ! root firewall-cmd --permanent --info-service=luch >/dev/null 2>&1; then
+                root firewall-cmd -q --permanent --new-service=luch
+                root firewall-cmd -q --permanent --service=luch --set-description="Luch: screen mirroring to a TV"
                 for p in 47800-47803/tcp 47810/tcp 47802-47803/udp; do
-                    sudo firewall-cmd -q --permanent --service=luch --add-port="$p"
+                    root firewall-cmd -q --permanent --service=luch --add-port="$p"
                 done
             fi
-            sudo firewall-cmd -q --permanent --zone="$zone" --add-service=luch
-            sudo firewall-cmd -q --permanent --zone="$zone" --add-service=mdns 2>/dev/null || :
-            sudo firewall-cmd -q --reload ;;
+            root firewall-cmd -q --permanent --zone="$zone" --add-service=luch
+            root firewall-cmd -q --permanent --zone="$zone" --add-service=mdns 2>/dev/null || :
+            root firewall-cmd -q --reload ;;
         ufw)
-            for p in 47800:47803/tcp 47810/tcp 47802:47803/udp 5353/udp; do sudo ufw allow "$p" comment Luch >/dev/null; done
+            for p in 47800:47803/tcp 47810/tcp 47802:47803/udp 5353/udp; do root ufw allow "$p" comment Luch >/dev/null; done
             mkdir -p "$CONF/luch" && : >"$CONF/luch/ufw-opened" ;;
     esac
 }
@@ -357,11 +399,11 @@ if [ "$UPDATE" = 0 ]; then
         "дать телевизорам видеть этот компьютер в сети (публикация Avahi, на SteamOS выключена)")"
     [ -n "$FW" ] && todo="$todo
   - $(t "let the TV through the firewall ($FW)" "пропустить ТВ через файрвол ($FW)")"
-    if [ -n "$todo" ] && [ "$NOSUDO" = 0 ] && have sudo; then
+    if [ -n "$todo" ] && [ "$NOSUDO" = 0 ] && have_root; then
         printf '%s%s\n' "$(t "Luch needs your password once, to:" "Луч один раз спросит пароль, чтобы:")" "$todo"
         if ask_tty "$(t "Go on? [Y/n]" "Продолжить? [Д/н]")"; then
             SUDO=1
-            if ! sudo -n true 2>/dev/null && ! sudo -v; then
+            if ! root_ask; then
                 SUDO=0
                 # A Steam Deck's user has no password until one is set.
                 [ "$OS" = steamos ] && t "On a Steam Deck, set a password first: type passwd here, then run this line again." \
@@ -380,10 +422,10 @@ if [ "$UPDATE" = 0 ]; then
             uinput_rule || t "The pen and gamepad rule was not written: a pen stays a mouse." \
                 "Правило для пера и геймпадов не записано: перо остаётся мышью."
         fi
-        if [ "$NEED_AVAHI" = 1 ]; then sudo systemctl enable --now avahi-daemon || :; fi
+        if [ "$NEED_AVAHI" = 1 ]; then root systemctl enable --now avahi-daemon || :; fi
         if [ "$NEED_PUBLISH" = 1 ]; then
-            sudo sed -i -E 's/^(disable-(user-service-)?publishing)=yes/\1=no/' /etc/avahi/avahi-daemon.conf &&
-                sudo systemctl try-restart avahi-daemon || :
+            root sed -i -E 's/^(disable-(user-service-)?publishing)=yes/\1=no/' /etc/avahi/avahi-daemon.conf &&
+                root systemctl try-restart avahi-daemon || :
         fi
         [ -n "$FW" ] && { open_firewall || t "The firewall was not changed." "Файрвол не изменён."; }
     fi
@@ -411,24 +453,24 @@ if [ "$MODE" = release ]; then
     for b in luchd luchctl luch-recv; do put "$SRC/bin/$b" "$BIN/$b" 755 || :; done
     if [ "$KMS" = "$BIN/luch-kms" ]; then
         put "$SRC/bin/luch-kms" "$KMS" 755 && KMS_CHANGED=1 || :
-    elif [ "$SUDO" = 1 ] || sudo -n true 2>/dev/null; then
+    elif [ "$SUDO" = 1 ] || root_quiet true 2>/dev/null; then
         if ! cmp -s "$SRC/bin/luch-kms" "$KMS"; then
-            sudo install -Dm755 "$SRC/bin/luch-kms" "$KMS" && KMS_CHANGED=1
+            root install -Dm755 "$SRC/bin/luch-kms" "$KMS" && KMS_CHANGED=1
         fi
     fi
 elif [ "$MODE" = source ] && [ "$KMS" != "$BIN/luch-kms" ] && [ "$SUDO" = 1 ]; then
-    sudo install -Dm755 "$BIN/luch-kms" "$KMS" && KMS_CHANGED=1
+    root install -Dm755 "$BIN/luch-kms" "$KMS" && KMS_CHANGED=1
 fi
 [ "$MODE" = source ] && KMS_CHANGED=1 # cargo install always writes it anew
 # An update asks again only when it replaced the helper; an install whenever it has no capability yet.
 if [ "$KMS_CHANGED" = 1 ] || { [ "$UPDATE" = 0 ] && ! has_cap "$KMS"; }; then
-    if [ "$SUDO" = 1 ] && [ -f "$KMS" ] && sudo setcap cap_sys_admin+ep "$KMS"; then :
-    elif [ -f "$KMS" ] && sudo -n setcap cap_sys_admin+ep "$KMS" 2>/dev/null; then :
+    if [ "$SUDO" = 1 ] && [ -f "$KMS" ] && root setcap cap_sys_admin+ep "$KMS"; then :
+    elif [ -f "$KMS" ] && root_quiet setcap cap_sys_admin+ep "$KMS" 2>/dev/null; then :
     elif [ "$UPDATE" = 1 ]; then
         echo "LUCH_SETCAP=$KMS" # luchd: the menu asks for the password (update.rs)
     elif [ -f "$KMS" ]; then
-        t "The fast mode is off until: sudo setcap cap_sys_admin+ep $KMS (the other modes work)." \
-            "Быстрый режим выключен, пока не выполнить: sudo setcap cap_sys_admin+ep $KMS (остальные режимы работают)."
+        t "The fast mode is off until: $ROOT_SHOWN setcap cap_sys_admin+ep $KMS (the other modes work)." \
+            "Быстрый режим выключен, пока не выполнить: $ROOT_SHOWN setcap cap_sys_admin+ep $KMS (остальные режимы работают)."
     fi
 fi
 
