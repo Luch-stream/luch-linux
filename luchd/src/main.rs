@@ -7236,6 +7236,7 @@ mod tests {
                     audio_sink: "fakesink".into(),
                     window: None,
                     audio_buffer_ms: 20,
+                    audio_wait_ms: 30,
                     prefer_pcm: false,
                     tap: None,
                 },

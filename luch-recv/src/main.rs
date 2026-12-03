@@ -24,6 +24,8 @@ options:
   --window WxH       the box the window opens within, at the stream's proportions (default 1280x800);
                      `native` opens it at the stream's own size
   --audio-buffer MS  the sound device's buffer (default 20)
+  --audio-wait MS    the most the sound waits for a slow network (default 30; more rides out longer Wi-Fi stalls
+                     whole, at that much more delay)
   --prefer-pcm       ask senders for raw PCM sound rather than Opus (no codec in the way, about 1.5 Mbit/s)
   --no-announce      do not announce on the network (senders must be given the address)
 
@@ -118,6 +120,15 @@ fn main() {
                             eprintln!("--window: WxH (1280x800) or native, not {v}");
                             std::process::exit(2)
                         }
+                    }
+                }
+            }
+            "--audio-wait" => {
+                opts.media.audio_wait_ms = match value("milliseconds").parse::<u32>() {
+                    Ok(ms) if ms <= 1000 => ms,
+                    _ => {
+                        eprintln!("--audio-wait: 0 to 1000 ms");
+                        std::process::exit(2)
                     }
                 }
             }

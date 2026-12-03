@@ -25,6 +25,9 @@ pub struct Config {
     pub window: Option<(u32, u32)>,
     /// The audio device's buffer, in ms: what the sound trails the picture by, at most.
     pub audio_buffer_ms: u32,
+    /// The most the sound waits for a slow network, in ms (playout.rs): stalls longer than that are concealed and
+    /// caught up rather than waited out.
+    pub audio_wait_ms: u32,
     /// Raw PCM before Opus in the welcome's `hw.audio`: a sender on auto then sends PCM (no codec, more bits).
     pub prefer_pcm: bool,
     /// Writes the sound played to this WAV file (dac.rs): what the speakers got, to be checked for crackle.
@@ -38,6 +41,7 @@ impl Default for Config {
             audio_sink: "autoaudiosink".into(),
             window: Some((1280, 800)),
             audio_buffer_ms: 20,
+            audio_wait_ms: 30,
             prefer_pcm: false,
             tap: None,
         }
@@ -383,7 +387,11 @@ impl Audio {
         pipeline
             .set_state(gst::State::Playing)
             .map_err(|e| format!("cannot play sound: {e}"))?;
-        let playout = Arc::new(Mutex::new(Playout::new(ch, dec).with_frame_ms(frame_ms)));
+        let playout = Arc::new(Mutex::new(
+            Playout::new(ch, dec)
+                .with_frame_ms(frame_ms)
+                .with_max_wait(cfg.audio_wait_ms as f64),
+        ));
         let clock = std::time::Instant::now();
         let stop = Arc::new(AtomicBool::new(false));
         let out = {
@@ -666,6 +674,7 @@ mod tests {
             audio_sink: "fakesink".into(),
             window: Some((200, 100)),
             audio_buffer_ms: 20,
+            audio_wait_ms: 30,
             prefer_pcm: false,
             tap: None,
         };

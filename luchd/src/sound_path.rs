@@ -193,6 +193,7 @@ pub async fn run(codec: &'static str, secs: u64, drift_ppm: f64, way: Way) -> Ru
                     .into(),
                 window: None,
                 audio_buffer_ms: 20,
+                audio_wait_ms: 30,
                 prefer_pcm: codec == crate::limits::PCM,
                 tap: Some(wav.clone()),
             },

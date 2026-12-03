@@ -158,7 +158,7 @@ struct AudioStats {
 /// The stats' `audio`: the playout's counts since the start and its latency over the last 2 s (docs/audio.md).
 fn audio_detail(s: &crate::playout::Stats) -> Value {
     json!({
-        "underruns": s.underruns, "overflow_dropped": s.overflow_dropped, "plc": s.plc, "stretched": s.stretched, "late": s.late,
+        "underruns": s.underruns, "overflow_dropped": s.overflow_dropped, "accelerated": s.accelerated, "plc": s.plc, "stretched": s.stretched, "late": s.late,
         "repaired": s.repaired,
         "dropped": s.dropped, "repeated": s.repeated, "resyncs": s.resyncs,
         "target_ms": round1(s.target_ms), "jitter_ms": round1(s.jitter_ms),

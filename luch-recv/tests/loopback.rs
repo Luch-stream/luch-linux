@@ -117,6 +117,7 @@ async fn tv_full(answer: Option<Answer>, prefer_pcm: bool, card: bool) -> Tv {
                 // Smaller than the test picture: the window is scaled down to it.
                 window: Some((200, 100)),
                 audio_buffer_ms: 20,
+                audio_wait_ms: 30,
                 prefer_pcm,
                 tap: card.then(|| dir.join("played.wav")),
             },
