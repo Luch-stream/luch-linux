@@ -1565,9 +1565,9 @@ fn pairing_id(msg: &str) -> Option<&str> {
     Some(&rest[..rest.find('`')?])
 }
 
-/// Whether a word is a pairing code (six digits) rather than a receiver's name.
+/// Whether a word is a pairing code (six digits, or a Miracast sink's eight-digit PIN) rather than a receiver's name.
 fn pair_code(w: &str) -> bool {
-    w.len() == 6 && w.bytes().all(|b| b.is_ascii_digit())
+    (w.len() == 6 || w.len() == 8) && w.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Pairs with a receiver: connects (the TV shows a code, maybe after its person allows it), asks for the code
@@ -1843,6 +1843,7 @@ mod tests {
         assert_eq!(pairing_id(msg), Some("0b6f-tv"));
         assert_eq!(pairing_id("Living room TV refused the connection"), None);
         assert!(pair_code("123456") && !pair_code("Living") && !pair_code("12345"));
+        assert!(pair_code("12345678"), "a Miracast sink's PIN");
     }
 
     #[test]
@@ -1939,7 +1940,10 @@ mod tests {
     fn the_kind_comes_from_the_id() {
         assert_eq!(kind_of("cast:1c4f3a2b9d8e7f60a1b2c3d4e5f60718"), "cast");
         assert_eq!(kind_of("dlna:5f1c2e3d-0000-1000-8000-0123456789ab"), "dlna");
-        assert_eq!(kind_of("miracast:5f1c2e3d-0000-1000-8000-0123456789ab"), "miracast");
+        assert_eq!(
+            kind_of("miracast:5f1c2e3d-0000-1000-8000-0123456789ab"),
+            "miracast"
+        );
         assert_eq!(kind_of("3f0c2a8e-9d1b-4c7e-8a55-0b6f2d9e1c47"), "luch");
     }
 

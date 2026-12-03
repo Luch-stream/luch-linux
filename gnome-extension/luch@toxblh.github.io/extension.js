@@ -277,13 +277,18 @@ function asksForPairing(text) {
     return /asks for pairing/.test(text);
 }
 
+// Whose code it is: the id in the refusal's `luchctl pair <id>` (a Miracast sink's own id under a TV's row).
+function pairingId(text) {
+    return /`luchctl pair ([^`]+)`/.exec(text)?.[1] ?? null;
+}
+
 // The code from the TV, typed in a small dialog; null when cancelled.
-function askCode(name) {
+function askCode(name, digits = 6) {
     const dialog = new ModalDialog.ModalDialog({destroyOnClose: true});
     const box = new St.BoxLayout({vertical: true, style: 'spacing: 12px; min-width: 320px;'});
     box.add_child(new St.Label({text: T.codeTitle(name), style: 'font-weight: bold; font-size: 1.2em;'}));
     box.add_child(new St.Label({text: T.codeHint}));
-    const entry = new St.Entry({can_focus: true, hint_text: '123 456', style: 'font-size: 1.6em;'});
+    const entry = new St.Entry({can_focus: true, hint_text: digits === 8 ? '1234 5678' : '123 456', style: 'font-size: 1.6em;'});
     box.add_child(entry);
     dialog.contentLayout.add_child(box);
     return new Promise(resolve => {
@@ -577,7 +582,7 @@ class LuchToggle extends QuickMenuToggle {
         if (state.step === 'allow') {
             Main.notify(T.allowOnTv(name), '');
         } else if (state.step === 'code') {
-            const code = await askCode(name);
+            const code = await askCode(name, state.digits);
             if (code === null)
                 return;
             this._typing.add(id);
@@ -1032,7 +1037,7 @@ class LuchToggle extends QuickMenuToggle {
     _guarded(id, name, fn) {
         return () => fn().catch(e => {
             if (asksForPairing(reason(e))) {
-                this._afterPairing.set(id, fn);
+                this._afterPairing.set(pairingId(reason(e)) ?? id, fn);
                 return;
             }
             logError(e, 'Luch');

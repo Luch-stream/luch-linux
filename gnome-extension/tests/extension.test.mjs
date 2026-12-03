@@ -55,6 +55,15 @@ test('TVs without Luch are told by their id', () => {
     assert.ok(!isTv('3f0c2a8e-9d1b-4c7e-8a55-0b6f2d9e1c47'));
 });
 
+test('a PIN asked for by a Miracast sink goes to its own id, and its dialog hints 8 digits', () => {
+    const pairingId = new Function('text', ext.match(/function pairingId\(text\) \{([\s\S]*?)\n\}/)[1]);
+    assert.equal(pairingId('Living room TV asks for pairing: enter the code it shows (`luchctl pair miracast:5f1c`)'),
+        'miracast:5f1c');
+    assert.equal(pairingId('no such thing'), null);
+    assert.match(ext, /askCode\(name, state\.digits\)/);
+    assert.match(ext, /digits === 8 \? '1234 5678'/);
+});
+
 test('a Miracast sink is offered mirroring and nothing it cannot do', () => {
     const fns = ['isTv', 'isMiracast', 'mirrors'].map(n => ext.match(new RegExp(`function ${n}\\(id\\) \\{[\\s\\S]*?\\n\\}`))[0]);
     const mirrors = new Function('id', `${fns.join('\n')}\nreturn mirrors(id);`);
