@@ -351,9 +351,10 @@ impl Playout {
         if self.fifo.len() < (FRAME + 2) * self.ch {
             // Ran dry: what is left, faded out, then silence.
             (self.slide, self.frac) = (0, 0.0);
-            let n = self.fifo.len() / self.ch;
+            // (Up to a frame of it: a sample or two more, kept for the interpolation, go.)
+            let n = (self.fifo.len() / self.ch).min(FRAME);
             out.fill(0);
-            for (i, s) in self.fifo.drain(..).enumerate() {
+            for (i, s) in self.fifo.drain(..).take(n * self.ch).enumerate() {
                 let g = 1.0 - (i / self.ch) as f64 / n.max(1) as f64;
                 out[i] = (s as f64 * g) as i16;
             }
@@ -860,6 +861,20 @@ mod tests {
         }
         // 2.9 s later: down by 0.1 % of it at most, though the jitter is gone.
         assert!(p.stats.target_ms >= high - 3.0, "{:?}", p.stats);
+    }
+
+    /// Running dry with a sample more than a frame left (kept for the interpolation): one frame out, no more.
+    #[test]
+    fn running_dry_with_a_frame_and_a_sample_left() {
+        let mut p = Playout::new(2, Box::new(Pcm));
+        p.next = Some(5);
+        p.concealed = STARVE;
+        p.fifo.extend(std::iter::repeat_n(1000i16, (FRAME + 1) * 2));
+        let mut out = vec![0i16; FRAME * 2];
+        p.pull(&mut out, 0, 0);
+        assert_eq!(out[0], 1000);
+        assert!(p.fifo.is_empty());
+        assert_eq!(p.stats.underruns, 1);
     }
 
     #[test]

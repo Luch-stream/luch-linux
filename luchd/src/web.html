@@ -281,8 +281,8 @@ class Playout {
     if (this.next === null && !this.start(now)) { out.fill(0); return; }
     while (this.fifo.length < (FRAME + 3) * CH && this.next !== null) this.feed(now);
     if (this.fifo.length < (FRAME + 2) * CH) {
-      const n = this.fifo.length / CH; out.fill(0); this.slide = 0; this.frac = 0;
-      for (let i = 0; i < this.fifo.length; i++) out[i] = this.fifo[i] * (1 - Math.floor(i / CH) / Math.max(n, 1));
+      const n = Math.min(this.fifo.length / CH, FRAME); out.fill(0); this.slide = 0; this.frac = 0;
+      for (let i = 0; i < n * CH; i++) out[i] = this.fifo[i] * (1 - Math.floor(i / CH) / Math.max(n, 1));
       this.fifo = [];
       return;
     }
