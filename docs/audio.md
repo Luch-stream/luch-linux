@@ -28,9 +28,19 @@ crackle. The wire format is PROTOCOL.md section 4 (Opus or raw PCM, 5 ms a packe
 - **OpusHead pre-skip** is 120 samples, the lookahead of the `restricted-lowdelay` encoder luchd runs. It was 312,
   the lookahead of the voip and audio modes, so a decoder that honoured it cut 4 ms and set its timing that far off. A
   test checks it against opusenc's own header.
-- **In-step playback here** (`in_step.rs`) plays a branch of the same capture with `pulsesink sync=true` on the
-  pipeline clock. It takes the timestamps above unchanged. Its drift against the output card is left to the sink's
-  default slaving, unchanged by this work.
+- **In-step playback here** (`in_step.rs`) plays a branch of the same capture on this computer's output, each sample
+  heard at its pts + D + offset.
+  - A sink slaved to the pipeline's clock by GStreamer jumps when the drift between the clocks adds up (40 ms by
+    default: a click every few minutes at 200 ppm).
+  - So the branch ends in an appsink, and the output plays in its own pipeline, by its card's clock.
+  - Between the two, `Follow` keeps every sample on time by the same rule as the receivers' playout: a PI regulator,
+    and single samples dropped or repeated, each spread over 20 ms. A new D or offset is a faded jump.
+  - When a sample is heard is read off both clocks at once: its time on the output's pipeline plus that pipeline's
+    latency.
+  - A test plays a tone for a simulated 30 minutes with the card 200 ppm off either way. It finds no discontinuity,
+    no jump, about 17 300 samples taken up one at a time, and every sample within a millisecond of when it is due.
+  - The group's stats give the local part a `follow` block: `error_ms`, `dropped`, `repeated`, `resyncs`,
+    `underruns`.
 
 ## Playing (luch-recv, web receiver)
 
@@ -48,11 +58,13 @@ AudioWorklet). It is the same as the Android receiver's group playout (`AudioPla
 - **Regulator.** Before each packet is decoded, its own wait is compared with the target.
   - A PI controller (KP 0.1/s, KI 0.005/s², dead zone 200 µs) turns the error into a rate of single samples to drop or
     repeat, at most 0.1 %.
-  - Each drop or repeat is spread over a whole 5 ms frame by Catmull-Rom interpolation, so even a pure tone keeps its
-    phase smooth. A sample cut at once would be a 0.13 rad jump.
+  - Each drop or repeat is spread over 20 ms by Catmull-Rom interpolation (the fifo read a quarter sample a frame
+    faster or slower), so a pure tone's phase moves 0.007 rad a ms. A sample cut at once would be a 0.13 rad jump.
   - Beyond 20 ms of error, the playout jumps instead, with 3 ms fades: a skip or a moment of silence.
 - **Concealment.** A packet not there in time is concealed from the sound before it.
-  - The concealment repeats the stretch 10 to 15 ms back that best matches the last 5 ms.
+  - The concealment repeats the stretch 10 to 15 ms back that best matches the last 5 ms (its latest samples weighted
+    most), the lag taken to a fraction of a sample: a whole number of samples misses a tone's period by up to half a
+    sample, a 0.065 rad step at the splice.
   - It plays at full level for 20 ms, then fades out by 60 ms, as G.711 Appendix I does.
   - The concealment's continuation is faded into the next real frame over that frame's second half. An Opus decoder
     that missed a packet blends the old sound into its first 2.5 ms.
@@ -109,23 +121,32 @@ A test tone, a recording of exactly what the speakers would play, and a detector
   - It fits a sine to every 1 ms and, after a second of settling, flags three kinds of discontinuity: a jump of its
     phase beyond the trend by more than 0.05 rad, a dip of its level by more than 1 dB, or a residual above -30 dB.
   - It also gives THD+N.
-  - An interpolated drop of one sample moves the phase 0.026 rad per block, and a single sample cut moves it 0.13 rad.
+  - A regulated drop of one sample moves the phase 0.007 rad per block, and a single sample cut moves it 0.13 rad.
     So the detector sees a cut sample and passes a regulated one.
 - **The network** is a UDP shim in the test that does what `netem` would:
   - 1 % loss, 2 % reordering;
   - 5 ms of delay with 10 ms of Pareto jitter (α 3), seeded.
-- **The runs** (`luchd/src/sound_path.rs`) send luchd's tone to a real luch-recv, which plays it on the model card:
-  - a good network and one clock: 8 s;
-  - Opus through the bad network, the sender 200 ppm fast;
-  - PCM through the bad network, the sender 200 ppm slow.
+- **The runs** (`luchd/src/sound_path.rs`) go one of two ways.
+  - **Live**, a good network and one clock, 8 s. luchd's tone goes through the shim to a real luch-recv, which plays
+    it on the model card by the wall clock. The whole chain runs: session, player, sink.
+    - A test machine too busy to keep time spoils such a take without any fault of the sound path. The card counts
+      its late wakes.
+    - So crackle is judged only when the card kept time (no late wake, no underrun). Otherwise only the tone's
+      presence and level are checked.
+  - **Recorded**: Opus with the sender 200 ppm fast, and PCM 200 ppm slow, 60 s each (`LUCH_SOUND_TEST_SECS`).
+    - luchd's packets are recorded as it sent them: its encoder, packets and timestamps.
+    - They are then played on a simulated clock: the sender's clock drifting, the same seeded network, luch-recv's
+      playout, and a card taking 5 ms every 5 ms.
+    - The take is the same every run, whatever else the machine does, and these runs assert 0 discontinuities.
+      Under a load of twice as many busy loops as CPUs, the live runs used to crackle.
+    - `LUCH_SOUND_TEST_KEEP=dir` keeps the packets and the played WAV there, and the next run replays the packets
+      kept (`LUCH_SOUND_TRACE=1` prints what the playout did, frame by frame).
 
-  The two bad-network runs take 60 s each (`LUCH_SOUND_TEST_SECS`), and they run in CI with `cargo test`. Ten
-  minutes of each is an ignored test. Every run asserts 0 discontinuities. The runs go one at a time, and the
-  recording ends at the stop.
+  They run in CI with `cargo test`. Ten minutes of each is an ignored test.
 
 ```sh
-cargo test -p luchd sound_path -- --nocapture                    # the three runs, 60 s each
-LUCH_SOUND_TEST_KEEP=/tmp cargo test -p luchd sound_path -- --nocapture   # keep the WAVs
+cargo test -p luchd sound_path -- --nocapture                    # the three runs
+LUCH_SOUND_TEST_KEEP=/tmp cargo test -p luchd sound_path -- --nocapture   # keep the packets and WAVs
 cargo test -p luchd sound_path -- --ignored --nocapture          # 10 minutes each
 node --test luchd/tests/web-audio.test.mjs                       # the web playout, the same tone through a network
 ```
@@ -157,4 +178,5 @@ The 95th percentile leaves about 3 % of packets late, and those are concealed. A
   second either way.
 - Device buffers: the 20 ms `--audio-buffer` of luch-recv's sink, and the web page's `outputLatency`.
 - Real Wi-Fi, and Bluetooth sinks.
-- In-step playback's drift against the local card over a long session.
+- In-step playback on a real output: the time a sample is heard comes from the output pipeline's clock and latency,
+  which a real sound server reports; the offset (`SetOffset`) may need setting again after this change.
