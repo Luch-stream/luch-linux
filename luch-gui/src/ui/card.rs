@@ -330,6 +330,11 @@ impl Draw<'_> {
                 let cancel = self.texts.t("cancel");
                 stop = Some((cancel.clone(), cancel));
             }
+            Show::Showing(stats) if stats.group.is_some() => {
+                self.in_group(ui, r, stats.muted);
+                let said = self.texts.t("group-stop");
+                stop = Some((format!("{}  {said}", icon::STOP), said));
+            }
             Show::Showing(stats) => {
                 if self.model.sound_only(&r.id) {
                     ui.label(self.texts.t("sound-playing"));
@@ -352,6 +357,37 @@ impl Draw<'_> {
             if widgets::named(widgets::wide(ui, &text), &said, &r.name).clicked() {
                 self.out.extend(self.model.stop(&r.id));
             }
+        }
+    }
+
+    /// A member of a group: who it plays with, the way to the group, and the group's one sound.
+    fn in_group(&mut self, ui: &mut Ui, r: &Receiver, muted: bool) {
+        let others: Vec<String> = self
+            .model
+            .group_of(&r.id)
+            .into_iter()
+            .flat_map(|g| &g.members)
+            .filter(|m| m.id != r.id)
+            .map(|m| m.name.clone())
+            .collect();
+        if !others.is_empty() {
+            let names = others.join(", ");
+            ui.label(self.texts.tf("group-with", &[("names", &names)]));
+        }
+        let said = self.texts.t("group-manage");
+        let text = format!("{}  {said}", icon::BROADCAST);
+        if widgets::named(widgets::wide(ui, &text), &said, &r.name).clicked() {
+            self.open_group();
+        }
+        // One stream: its sound is silenced on every receiver of the group.
+        let (glyph, said) = if muted {
+            (icon::MUTED, self.texts.t("group-unmute"))
+        } else {
+            (icon::SPEAKER, self.texts.t("group-mute"))
+        };
+        let text = format!("{glyph}  {said}");
+        if widgets::named(widgets::wide(ui, &text), &said, &r.name).clicked() {
+            self.out.extend(self.model.hush(&r.id, !muted));
         }
     }
 
