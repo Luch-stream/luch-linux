@@ -104,7 +104,7 @@ interface, so a full-tunnel VPN never carries the stream.
   any compositor that scans out through KMS.
 - `avahi-daemon`, PipeWire (with the Pulse server), GStreamer ≥ 1.24 with the `va`, `pipewire`,
   `pulse` and `opus` plugins, FFmpeg ≥ 6.1 libraries.
-- Rust ≥ 1.80 to build.
+- Rust ≥ 1.96 to build.
 
 Build dependencies:
 
@@ -238,7 +238,7 @@ files; luchd connects it to itself when it starts (`luchctl browser install` by 
 
 **Sound on older receivers.** Android 5 and 6 cannot make the receiver's sound short: it trails the picture by
 its audio buffer (`luchctl info` says how much). `auto`, the default, then holds the picture back to match
-(`sync`); `on` keeps the picture fastest and lets the sound lag; `off` sends the picture only. On Android 7 and
+(`sync`); `on` keeps the picture fastest and lets the sound lag; `off` sends silence, so the sound can be switched on during the show. On Android 7 and
 later `auto` plays the sound as it comes, about 20 ms behind.
 
 **Crash reports.** A receiver keeps short reports of its crashes and errors (no logs, addresses or names) and hands
