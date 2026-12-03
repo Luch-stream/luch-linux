@@ -1507,4 +1507,45 @@ mod replay {
         }
         assert!(p.stats.target_ms < 10.0, "{:?}", p.stats);
     }
+
+    /// The packets of the first 100 ms read at once (they queued in the socket while the sound was set up), then a
+    /// steady stream. Each packet of the heap is measured against the floor as it comes, which the heap itself lowers
+    /// (each is less late than the one before), so it neither lifts the target nor fills the buffer for a hard skip
+    /// later; the start drops what waited too long. Within 5 s the wait is the steady stream's. (This held before
+    /// the arrivals were grouped too.)
+    #[test]
+    fn a_heap_of_packets_at_the_start_leaves_no_lasting_delay() {
+        let mut rng = Rng(9);
+        let a: Vec<(i64, u32)> = (0..6_000u32)
+            .map(|s| match s {
+                0..20 => (100_000 + 30 * s as i64, s),
+                _ => (
+                    (s as f64 * 5_000.0 + 300.0 + 1_000.0 * rng.next()) as i64,
+                    s,
+                ),
+            })
+            .collect();
+        let early = replay(
+            &a[..1_000],
+            false,
+            Card {
+                phase_us: 0,
+                period: 1,
+            },
+        )
+        .1;
+        let (x, s) = replay(
+            &a,
+            false,
+            Card {
+                phase_us: 0,
+                period: 1,
+            },
+        );
+        let name = format!("{early:?} {s:?}");
+        assert_eq!((s.plc, s.underruns, s.resyncs), (0, 0, 0), "{name}");
+        assert!(early.target_ms < 10.0 && s.target_ms < 9.0, "{name}");
+        assert!(s.audio_ms_at(0.99) < 9.0, "{name}");
+        assert_eq!(clicks(&x), 0, "{name}");
+    }
 }

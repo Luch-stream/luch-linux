@@ -85,6 +85,11 @@ AudioWorklet). It is the same as the Android receiver's group playout (`AudioPla
     5 ms past the quantile: a stall or a long tail is concealment's, not a delay kept for a minute.
   - The target grows at once and shrinks by at most 0.1 % of the time passed. Before the sound starts it is just
     what the moment wants: a one-off then (the card's buffer filled at once) leaves nothing behind.
+  - A heap of packets at the start (those that queued in the socket while the sound was set up, read at once) lifts
+    nothing: each is less late than the one before, so each lowers the floor it is measured against, and the start
+    drops what waited beyond the target. A test reads the first 100 ms at once: no skip, and the steady wait within
+    5 s. luch-recv sets the sound up before it opens the socket, and reads it on its own thread (at the default
+    priority), apart from the thread that feeds the card.
   - The sound starts after 300 ms of watching, exactly at the target: the first packet's excess is trimmed from its
     start, which fades in. Until it starts, the target is a tenth of the quantile longer. The quantile of those few
     dozen arrivals is often lower than the next seconds', and the regulator follows a growing target at 1 ms a
