@@ -120,7 +120,7 @@ const USAGE: &str = "usage: luchctl [--pick] [list | refresh | find [auto|all|md
                 | report [--keep-names] [--send] [what happened]
                 | known | wake [r] | wake <r> learn | wake <r> mac|ble <value>|off | sleep [r]
                 | cast [r] <file|link>... [--title T] [--start m:ss] [--sub file] [--relay] [--paused]
-                | media [r] [play|pause|toggle|seek m:ss|skip s|rate x|audio id|sub id|sub off|watch]
+                | media [r] [play|pause|toggle|seek m:ss|skip s|rate x|audio id|sub id|sub off|next|prev|photo n|watch]
                 | volume [r] [0..100|+|-|mute|unmute] | page [r] next|prev|<n> | blank [r] on|off
                 | present [r] <file> | quiet [ask|on|off] | watch-device [on|off] | browser install
                 | pair [r] [code] | paired | forget <r> | web [allow|deny <code> | forget <n>]
@@ -1198,9 +1198,9 @@ async fn update_now(p: &Luch1Proxy<'_>) -> Result<(), String> {
     }
 }
 
-const MEDIA_WORDS: [&str; 12] = [
+const MEDIA_WORDS: [&str; 15] = [
     "play", "pause", "toggle", "seek", "skip", "rate", "speed", "audio", "sub", "state", "watch",
-    "off",
+    "off", "next", "prev", "photo",
 ];
 
 fn looks_like_item(s: &str) -> bool {
@@ -1265,7 +1265,10 @@ fn media_command(words: &[&str]) -> Result<serde_json::Value, String> {
             .map_err(|_| "not a number".to_string())
     };
     Ok(match words {
-        [w @ ("play" | "pause" | "toggle" | "state")] => json!({"do": w}),
+        [w @ ("play" | "pause" | "toggle" | "state" | "next" | "prev")] => json!({"do": w}),
+        ["photo", n] => {
+            json!({"do": "photo_index", "index": n.parse::<u64>().map_err(|_| "not a photo number")?})
+        }
         ["seek", t] => json!({"do": "seek", "pos": parse_time(t)?}),
         ["skip", rest @ ..] => json!({"do": "skip", "by": num(rest.first())?}),
         ["rate" | "speed", rest @ ..] => json!({"do": "rate", "rate": num(rest.first())?}),
@@ -1965,6 +1968,11 @@ mod tests {
             media_command(&["sub", "off"]).unwrap()["id"],
             serde_json::Value::Null
         );
+        assert_eq!(
+            media_command(&["photo", "2"]).unwrap(),
+            serde_json::json!({"do": "photo_index", "index": 2})
+        );
+        assert_eq!(media_command(&["next"]).unwrap()["do"], "next");
         assert!(media_command(&["fly"]).is_err());
     }
 
