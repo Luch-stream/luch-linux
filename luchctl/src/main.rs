@@ -20,6 +20,7 @@ mod gateway;
 mod native;
 mod receive;
 mod report;
+mod ways;
 
 #[zbus::proxy(
     interface = "dev.luch.Luch1",
@@ -28,6 +29,7 @@ mod report;
 )]
 trait Luch1 {
     fn receivers(&self) -> zbus::Result<Vec<ReceiverRow>>;
+    fn devices(&self) -> zbus::Result<String>;
     fn refresh(&self) -> zbus::Result<()>;
     fn connect(&self, id: &str) -> zbus::Result<String>;
     fn disconnect(&self, id: &str) -> zbus::Result<()>;
@@ -125,7 +127,8 @@ const USAGE: &str = "usage: luchctl [--pick] [list | refresh | find [auto|all|md
                 | info [r] | audio [r] auto|on|off|sync | audio format [auto|opus|pcm [r]|default <r>] | reports | report <n> [open|dismiss] | reports auto [on|off]
                 | report [--keep-names] [--send] [what happened]
                 | known | wake [r] | wake <r> learn | wake <r> mac|ble <value>|off | sleep [r]
-                | cast [r] <file|link>... [--title T] [--start m:ss] [--sub file] [--relay] [--paused]
+                | cast [r] <file|link>... [--title T] [--start m:ss] [--sub file] [--relay] [--paused] [--way kind]
+                | ways [r]
                 | media [r] [play|pause|toggle|seek m:ss|skip s|rate x|audio id|sub id|sub off|watch]
                 | volume [r] [0..100|+|-|mute|unmute] | page [r] next|prev|<n> | blank [r] on|off
                 | present [r] <file> | quiet [ask|on|off] | watch-device [on|off] | browser install
@@ -146,6 +149,8 @@ const USAGE: &str = "usage: luchctl [--pick] [list | refresh | find [auto|all|md
        `wake <r> learn` picks up while you press the remote's power key with the receiver off)
        cast: photos, or a video or sound the receiver plays itself in its own quality; a link is fetched by the
        receiver, or with --relay through this computer (a VPN, a login); media: control it, no word: its state
+       ways: how luchd reaches a TV (Luch, Google Cast, DLNA...), what each way is and why to pick it; list shows them
+       in WAY, the one in use first, and what it can in CAN; cast --way picks another one than luchd would
        mirror audio: this computer's sound only, the TV as a speaker showing what plays (its remote's keys control
        the player here); cast also takes PDF, office files, text and code (others through LibreOffice)
        present: shows a PDF or a presentation on the receiver and opens the presenter view here (current and
@@ -213,16 +218,17 @@ fn found_by(discovered: &serde_json::Value, id: &str) -> String {
     }
 }
 
-fn print(rows: &[ReceiverRow], discovered: &serde_json::Value) {
+fn print(rows: &[ReceiverRow], discovered: &serde_json::Value, devices: &serde_json::Value) {
     if rows.is_empty() {
         println!("(no receivers: `luchctl find` tries harder)");
         return;
     }
     println!(
-        "{:<38} {:<20} {:<16} {:<21} {:<10} {:<5} {:<16} STATE",
-        "ID", "NAME", "MODEL", "ADDRESS", "IFACE", "KIND", "FOUND BY"
+        "{:<38} {:<20} {:<16} {:<21} {:<10} {:<14} {:<18} {:<16} STATE",
+        "ID", "NAME", "MODEL", "ADDRESS", "IFACE", "WAY", "CAN", "FOUND BY"
     );
     for (id, name, model, addr, ifname, port, connected, mirroring) in rows {
+        let (way, can) = ways::columns(id, ways::device(devices, id));
         let state = if *mirroring {
             "mirroring"
         } else if *connected {
@@ -231,9 +237,8 @@ fn print(rows: &[ReceiverRow], discovered: &serde_json::Value) {
             "-"
         };
         println!(
-            "{id:<38} {name:<20} {model:<16} {:<21} {ifname:<10} {:<5} {:<16} {state}",
+            "{id:<38} {name:<20} {model:<16} {:<21} {ifname:<10} {way:<14} {can:<18} {:<16} {state}",
             format!("{addr}:{port}"),
-            kind_of(id),
             found_by(discovered, id)
         );
     }
@@ -464,6 +469,15 @@ async fn find_id(p: &Luch1Proxy<'_>, key: Option<&str>) -> Result<String, String
     }
 }
 
+/// How luchd reaches each TV (Devices); null from a luchd older than TVs without Luch: then the ids tell.
+async fn devices(p: &Luch1Proxy<'_>) -> serde_json::Value {
+    p.devices()
+        .await
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
 /// How luchd found each receiver; empty from a luchd older than the discovery ladder.
 async fn discovered(p: &Luch1Proxy<'_>) -> serde_json::Value {
     p.discovered()
@@ -502,7 +516,11 @@ async fn run(args: &[String]) -> Result<(), String> {
     {
         ["list"] => {
             p.refresh().await.map_err(e)?;
-            print(&p.receivers().await.map_err(e)?, &discovered(&p).await);
+            print(
+                &p.receivers().await.map_err(e)?,
+                &discovered(&p).await,
+                &devices(&p).await,
+            );
             if let Some(line) = update_line(&p).await {
                 println!("\n{line}");
             }
@@ -563,7 +581,11 @@ async fn run(args: &[String]) -> Result<(), String> {
                     break;
                 }
             }
-            print(&p.receivers().await.map_err(e)?, &discovered(&p).await);
+            print(
+                &p.receivers().await.map_err(e)?,
+                &discovered(&p).await,
+                &devices(&p).await,
+            );
         }
         ["direct", "off"] => println!("{}", p.direct_off().await.map_err(e)?),
         ["direct", key @ ..] if key.len() <= 1 => {
@@ -732,6 +754,18 @@ async fn run(args: &[String]) -> Result<(), String> {
             p.sleep(&find_id(&p, key.first().copied()).await?)
                 .await
                 .map_err(e)?;
+        }
+        ["ways", key @ ..] if key.len() <= 1 => {
+            let id = find_id(&p, key.first().copied()).await?;
+            let rows = p.receivers().await.map_err(e)?;
+            let name = rows
+                .iter()
+                .find(|r| r.0 == id)
+                .map_or(id.as_str(), |r| r.1.as_str());
+            print!(
+                "{}",
+                ways::explain(&id, ways::device(&devices(&p).await, &id), name)
+            );
         }
         ["cast", rest @ ..] if !rest.is_empty() => {
             let (key, rest) = match rest {
@@ -1072,10 +1106,18 @@ async fn run(args: &[String]) -> Result<(), String> {
         ["watch"] => {
             let mut changes = p.receive_receivers_changed().await.map_err(e)?;
             p.refresh().await.map_err(e)?;
-            print(&p.receivers().await.map_err(e)?, &discovered(&p).await);
+            print(
+                &p.receivers().await.map_err(e)?,
+                &discovered(&p).await,
+                &devices(&p).await,
+            );
             while changes.next().await.is_some() {
                 println!("--- changed");
-                print(&p.receivers().await.map_err(e)?, &discovered(&p).await);
+                print(
+                    &p.receivers().await.map_err(e)?,
+                    &discovered(&p).await,
+                    &devices(&p).await,
+                );
             }
         }
         ["browser", "install"] => {
@@ -1257,6 +1299,7 @@ fn cast_args(args: &[&str]) -> Result<(Vec<String>, serde_json::Value), String> 
             "--sub" => subs.push(absolute(value()?)),
             "--relay" => o["via"] = "sender".into(),
             "--paused" => o["paused"] = true.into(),
+            "--way" => o["transport"] = value()?.into(),
             a if a.starts_with("--") => return Err(format!("unknown option {a}")),
             a => items.push(absolute(a)),
         }
@@ -2083,6 +2126,9 @@ mod tests {
         assert_eq!(o["title"], "A");
         assert!(cast_args(&["--paused"]).is_err());
         assert!(cast_args(&["a.mp4", "--title"]).is_err());
+        // Another way than luchd's own pick: the TV's DLNA instead of its Google Cast.
+        let (_, o) = cast_args(&["https://x.example/a.mp4", "--way", "dlna"]).unwrap();
+        assert_eq!(o["transport"], "dlna");
     }
 
     #[test]

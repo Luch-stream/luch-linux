@@ -1,0 +1,333 @@
+//! The ways luchd reaches a TV, in words (assets/transports/ways.json, shared with every app): the WAY and CAN
+//! columns of `list`, and `ways`, which says what each way to a TV is and why one would pick it.
+
+use serde_json::Value;
+use std::sync::LazyLock;
+
+static WAYS: LazyLock<Value> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("../../assets/transports/ways.json")).expect("ways.json")
+});
+
+/// A way whose screen shows within this many ms is "fast": fit for games and a pen.
+const FAST_MS: u64 = 50;
+
+/// The way a transport is, from luchd's kind and id: a browser running the web receiver has a "web-" id, Miracast
+/// over the network says so in `via` or its id. None for a kind these words do not know yet.
+pub fn way_of(kind: &str, id: &str, via: &str) -> Option<String> {
+    if id.starts_with("web-") {
+        return Some("browser".into());
+    }
+    if kind == "miracast" && (via == "mice" || id.starts_with("mice:")) {
+        return Some("mice".into());
+    }
+    let known = |k: &str| WAYS["ways"].get(k).is_some();
+    if known(kind) {
+        return Some(kind.into());
+    }
+    match id.split_once(':') {
+        Some((prefix, _)) if kind.is_empty() && known(prefix) => Some(prefix.into()),
+        None if kind.is_empty() => Some("luch".into()),
+        _ => None,
+    }
+}
+
+fn strings(v: &Value) -> Vec<String> {
+    v.as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// What a transport can: what luchd says, else what its way can in general.
+fn can_of(t: &Value, way: Option<&str>) -> Vec<String> {
+    if t["can"].is_array() {
+        return strings(&t["can"]);
+    }
+    way.map(|w| strings(&WAYS["ways"][w]["can"]))
+        .unwrap_or_default()
+}
+
+/// The badges of a way, in a fixed order: fast, mirror, media, audio (sound only), speaker (no screen).
+pub fn badges(way: Option<&str>, can: &[String], screen: bool) -> Vec<&'static str> {
+    let has = |c: &str| can.iter().any(|x| x == c);
+    let mut out = Vec::new();
+    let slowest = way.and_then(|w| WAYS["ways"][w]["screen_ms"][1].as_u64());
+    if slowest.is_some_and(|ms| ms <= FAST_MS) {
+        out.push("fast");
+    }
+    if has("mirror") {
+        out.push("mirror");
+    }
+    if has("media") || has("photo") {
+        out.push("media");
+    }
+    if has("audio") && !has("mirror") && !has("media") {
+        out.push("audio");
+    }
+    if !screen {
+        out.push("speaker");
+    }
+    out
+}
+
+/// One way to a TV, as `ways` shows it.
+#[derive(Debug, PartialEq)]
+pub struct Way {
+    pub way: Option<String>,
+    pub kind: String,
+    pub id: String,
+    pub can: Vec<String>,
+    pub badges: Vec<&'static str>,
+}
+
+impl Way {
+    pub fn tag(&self) -> &str {
+        self.way.as_deref().unwrap_or(&self.kind)
+    }
+
+    pub fn name(&self) -> String {
+        self.way
+            .as_deref()
+            .and_then(|w| WAYS["ways"][w]["name"]["en"].as_str())
+            .unwrap_or(&self.kind)
+            .to_string()
+    }
+
+    /// What it is and why one would pick it; the line without the screen when this way cannot show it here.
+    pub fn line(&self) -> String {
+        let Some(w) = self.way.as_deref() else {
+            return String::new();
+        };
+        let entry = &WAYS["ways"][w];
+        let no_mirror =
+            !self.can.iter().any(|c| c == "mirror") && entry["line_no_mirror"].is_object();
+        entry[if no_mirror { "line_no_mirror" } else { "line" }]["en"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    /// What this way cannot do that a person may look for, each with why.
+    pub fn missing(&self) -> Vec<String> {
+        let Some(_) = self.way else {
+            return Vec::new();
+        };
+        let has = |c: &str| self.can.iter().any(|x| x == c);
+        let mut out = Vec::new();
+        if !has("mirror") {
+            out.push(greyed("mirror", &self.name()));
+        }
+        if !has("media") && !has("photo") {
+            out.push(greyed("media", &self.name()));
+        }
+        out
+    }
+}
+
+fn greyed(what: &str, way: &str) -> String {
+    WAYS["greyed"][what]["en"]
+        .as_str()
+        .unwrap_or_default()
+        .replace("{way}", way)
+}
+
+/// Every way to a row's TV, the one luchd uses first. `device` is the row from Devices, or null (an older luchd):
+/// then the id tells.
+pub fn of(id: &str, device: &Value) -> Vec<Way> {
+    let screen = device["screen"].as_bool().unwrap_or(true);
+    let transports = match device["transports"].as_array() {
+        Some(t) if !t.is_empty() => t.clone(),
+        _ => vec![serde_json::json!({
+            "kind": device["kind"].as_str().unwrap_or(""),
+            "id": device["id"].as_str().unwrap_or(id),
+            "can": device["can"],
+        })],
+    };
+    transports
+        .iter()
+        .map(|t| {
+            let kind = t["kind"].as_str().unwrap_or("").to_string();
+            let tid = t["id"].as_str().unwrap_or(id).to_string();
+            let way = way_of(&kind, &tid, t["via"].as_str().unwrap_or(""));
+            let can = can_of(t, way.as_deref());
+            Way {
+                badges: badges(way.as_deref(), &can, screen),
+                kind: if kind.is_empty() {
+                    way.clone().unwrap_or_default()
+                } else {
+                    kind
+                },
+                way,
+                id: tid,
+                can,
+            }
+        })
+        .collect()
+}
+
+/// The row from Devices with this id, or null.
+pub fn device<'a>(devices: &'a Value, id: &str) -> &'a Value {
+    devices
+        .as_array()
+        .and_then(|a| a.iter().find(|d| d["id"] == id))
+        .unwrap_or(&Value::Null)
+}
+
+/// `list`'s WAY column: every way, the one in use first ("cast/dlna"); and CAN: its badges ("media").
+pub fn columns(id: &str, device: &Value) -> (String, String) {
+    let ways = of(id, device);
+    let tags: Vec<&str> = ways.iter().map(Way::tag).collect();
+    let can = ways.first().map(|w| w.badges.join(",")).unwrap_or_default();
+    (
+        tags.join("/"),
+        if can.is_empty() { "-".into() } else { can },
+    )
+}
+
+/// `ways`: each way to the TV on a line, the automatic one marked, then what the way in use cannot do.
+pub fn explain(id: &str, device: &Value, name: &str) -> String {
+    let ways = of(id, device);
+    let mut out = format!("{name}: how luchd reaches it (`cast --way <kind>` picks another one)\n");
+    for (i, w) in ways.iter().enumerate() {
+        let auto = if i == 0 { " (automatic)" } else { "" };
+        let badges = if w.badges.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", w.badges.join(","))
+        };
+        out += &format!(
+            "{} {:<9} {}{auto}{badges}\n    {}\n",
+            if i == 0 { "*" } else { " " },
+            w.kind,
+            w.name(),
+            w.line()
+        );
+    }
+    if let Some(first) = ways.first() {
+        for m in first.missing() {
+            out += &format!("  - {m}\n");
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn cast_and_dlna() -> Value {
+        json!({"id": "cast:1c4f", "name": "Living room TV", "kind": "cast", "can": ["media", "photo", "rate"],
+            "transports": [
+                {"kind": "cast", "id": "cast:1c4f", "can": ["media", "photo", "volume", "subs", "rate"], "control_ms": 150},
+                {"kind": "dlna", "id": "dlna:5f1c", "can": ["media", "photo", "volume", "subs"], "control_ms": 600}]})
+    }
+
+    #[test]
+    fn every_way_has_its_words_and_every_luchd_kind_a_way() {
+        for (way, w) in WAYS["ways"].as_object().unwrap() {
+            for lang in ["en", "ru"] {
+                assert!(
+                    w["name"][lang].is_string() && w["line"][lang].is_string(),
+                    "{way} {lang}"
+                );
+            }
+        }
+        let tv = include_str!("../../luchd/src/tv/mod.rs");
+        let kinds: Vec<&str> = tv
+            .lines()
+            .filter_map(|l| {
+                l.trim()
+                    .strip_prefix("Kind::")?
+                    .split_once(" => \"")?
+                    .1
+                    .strip_suffix("\",")
+            })
+            .collect();
+        assert!(
+            kinds.contains(&"luch") && kinds.contains(&"dlna"),
+            "{kinds:?}"
+        );
+        for k in kinds {
+            assert_eq!(way_of(k, "", "").as_deref(), Some(k));
+        }
+    }
+
+    #[test]
+    fn the_way_comes_from_the_kind_then_the_id() {
+        assert_eq!(way_of("luch", "web-7d0b", "").as_deref(), Some("browser"));
+        assert_eq!(way_of("miracast", "mice:pc", "").as_deref(), Some("mice"));
+        assert_eq!(
+            way_of("miracast", "miracast:pc", "mice").as_deref(),
+            Some("mice")
+        );
+        assert_eq!(
+            way_of("miracast", "miracast:pc", "").as_deref(),
+            Some("miracast")
+        );
+        assert_eq!(way_of("", "dlna:5f1c", "").as_deref(), Some("dlna"));
+        assert_eq!(way_of("", "3f0c2a8e-9d1b", "").as_deref(), Some("luch"));
+        assert_eq!(way_of("roku", "roku:1", ""), None);
+    }
+
+    #[test]
+    fn badges_say_what_the_way_can_and_only_luch_is_fast() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            badges(Some("luch"), &s(&["mirror", "media", "audio"]), true),
+            ["fast", "mirror", "media"]
+        );
+        assert_eq!(
+            badges(Some("browser"), &s(&["mirror", "media"]), true),
+            ["mirror", "media"]
+        );
+        assert_eq!(
+            badges(Some("cast"), &s(&["media", "rate"]), true),
+            ["media"]
+        );
+        assert_eq!(
+            badges(Some("airplay"), &s(&["audio", "volume"]), false),
+            ["audio", "speaker"]
+        );
+    }
+
+    #[test]
+    fn list_shows_every_way_and_what_the_one_in_use_can() {
+        assert_eq!(
+            columns("cast:1c4f", &cast_and_dlna()),
+            ("cast/dlna".into(), "media".into())
+        );
+        // An older luchd without Devices: the id tells.
+        assert_eq!(
+            columns("3f0c2a8e", &Value::Null),
+            ("luch".into(), "fast,mirror,media".into())
+        );
+        assert_eq!(columns("web-7d0b", &Value::Null).0, "browser");
+        let devices = json!([cast_and_dlna()]);
+        assert_eq!(device(&devices, "cast:1c4f")["name"], "Living room TV");
+        assert!(device(&devices, "dlna:5f1c").is_null());
+    }
+
+    #[test]
+    fn ways_explains_each_way_and_what_is_missing() {
+        let text = explain("cast:1c4f", &cast_and_dlna(), "Living room TV");
+        assert_eq!(
+            text,
+            "Living room TV: how luchd reaches it (`cast --way <kind>` picks another one)\n\
+             * cast      Google Cast (automatic) [media]\n    \
+             Chromecast, Google TV: videos and photos in full quality, ~2 s to start\n\
+             \x20 dlna      DLNA [media]\n    \
+             Almost any smart TV: videos and photos only; the screen comes seconds late\n\
+             \x20 - Google Cast cannot show this screen\n"
+        );
+        let luch = explain("3f0c2a8e", &Value::Null, "Living room TV");
+        assert!(
+            luch.contains("* luch      Luch (automatic) [fast,mirror,media]"),
+            "{luch}"
+        );
+        assert!(!luch.contains("  - "), "{luch}");
+    }
+}

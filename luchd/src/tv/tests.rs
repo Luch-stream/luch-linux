@@ -103,6 +103,14 @@ fn one_row_per_tv_with_the_best_way_first() {
     assert_eq!(d["kind"], "luch");
     assert_eq!(d["transports"].as_array().unwrap().len(), 3);
     assert!(d["can"].as_array().unwrap().contains(&json!("mirror")));
+    // Each way says what it would do, for "Other ways…" in the front-ends.
+    let cast = &d["transports"][1];
+    assert_eq!(cast["kind"], "cast");
+    assert_eq!(cast["id"], "cast:a");
+    assert_eq!(cast["control_ms"], 150);
+    assert!(cast["can"].as_array().unwrap().contains(&json!("rate")));
+    assert!(!cast["can"].as_array().unwrap().contains(&json!("mirror")));
+    assert_eq!(d["transports"][0]["control_ms"], 30);
     let lone = describe(groups.iter().find(|g| g.ways[0].id == "dlna:b").unwrap());
     assert_eq!(lone["kind"], "dlna");
     assert!(!lone["can"].as_array().unwrap().contains(&json!("mirror")));

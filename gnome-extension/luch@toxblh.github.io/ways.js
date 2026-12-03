@@ -1,0 +1,387 @@
+// The ways luchd reaches a TV, shown as an icon and one line each (assets/transports/ in this repository).
+// No Shell imports: the tests load it in node. The words are a copy of assets/transports/ways.json, which a test
+// keeps equal.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+/** The words of ways.json, as is. */
+export const WAYS = {
+    "ways": {
+        "luch": {
+            "name": {
+                "en": "Luch",
+                "ru": "Луч"
+            },
+            "line": {
+                "en": "Luch on the TV: the lowest delay (~20–40 ms), everything works",
+                "ru": "Луч на ТВ: самая малая задержка (~20–40 мс), работает всё"
+            },
+            "screen_ms": [
+                20,
+                40
+            ],
+            "can": [
+                "mirror",
+                "media",
+                "photo",
+                "doc",
+                "apps",
+                "volume",
+                "subs",
+                "rate",
+                "audio"
+            ],
+            "color": "#E8772E"
+        },
+        "cast": {
+            "name": {
+                "en": "Google Cast",
+                "ru": "Google Cast"
+            },
+            "line": {
+                "en": "Chromecast, Google TV: screen ~150 ms, videos in full quality",
+                "ru": "Chromecast, Google TV: экран ~150 мс, видео в полном качестве"
+            },
+            "line_no_mirror": {
+                "en": "Chromecast, Google TV: videos and photos in full quality, ~2 s to start",
+                "ru": "Chromecast, Google TV: видео и фото в полном качестве, старт ~2 с"
+            },
+            "screen_ms": [
+                150,
+                250
+            ],
+            "can": [
+                "media",
+                "photo",
+                "volume",
+                "subs",
+                "rate"
+            ],
+            "color": "#2F6FDB"
+        },
+        "miracast": {
+            "name": {
+                "en": "Miracast",
+                "ru": "Miracast"
+            },
+            "line": {
+                "en": "Most Samsung, LG, Sony TVs: screen ~100–250 ms, no app needed; Wi-Fi pauses while it shows",
+                "ru": "Большинство ТВ Samsung, LG, Sony: экран ~100–250 мс без приложения; Wi-Fi на время показа занят"
+            },
+            "screen_ms": [
+                100,
+                250
+            ],
+            "can": [
+                "mirror"
+            ],
+            "color": "#1F9468"
+        },
+        "mice": {
+            "name": {
+                "en": "Miracast over the network",
+                "ru": "Miracast по сети"
+            },
+            "line": {
+                "en": "Windows PCs, Surface Hub, Microsoft adapters: screen ~100–250 ms, Wi-Fi stays connected",
+                "ru": "Компьютеры с Windows, Surface Hub, адаптеры Microsoft: экран ~100–250 мс, Wi-Fi не прерывается"
+            },
+            "screen_ms": [
+                100,
+                250
+            ],
+            "can": [
+                "mirror"
+            ],
+            "color": "#178A94"
+        },
+        "airplay": {
+            "name": {
+                "en": "AirPlay",
+                "ru": "AirPlay"
+            },
+            "line": {
+                "en": "Apple TV, many Samsung/LG/Roku TVs: screen ~250 ms, videos",
+                "ru": "Apple TV, многие ТВ Samsung/LG/Roku: экран ~250 мс, видео"
+            },
+            "line_no_mirror": {
+                "en": "Apple TV, HomePod, many Samsung/LG/Roku TVs: this computer's sound",
+                "ru": "Apple TV, HomePod, многие ТВ Samsung/LG/Roku: звук этого компьютера"
+            },
+            "screen_ms": [
+                250,
+                300
+            ],
+            "can": [
+                "audio",
+                "volume"
+            ],
+            "color": "#5E6472"
+        },
+        "browser": {
+            "name": {
+                "en": "TV browser",
+                "ru": "Браузер ТВ"
+            },
+            "line": {
+                "en": "The TV's own browser opens Luch's page: screen ~150–400 ms, nothing to install",
+                "ru": "Браузер самого ТВ открывает страницу Луча: экран ~150–400 мс, ничего не ставить"
+            },
+            "screen_ms": [
+                150,
+                400
+            ],
+            "can": [
+                "mirror",
+                "media",
+                "photo",
+                "audio"
+            ],
+            "color": "#7A55CF"
+        },
+        "dlna": {
+            "name": {
+                "en": "DLNA",
+                "ru": "DLNA"
+            },
+            "line": {
+                "en": "Almost any smart TV: videos and photos only; the screen comes seconds late",
+                "ru": "Почти любой умный ТВ: только видео и фото; экран — с опозданием в секунды"
+            },
+            "screen_ms": [
+                1000,
+                4000
+            ],
+            "can": [
+                "media",
+                "photo",
+                "volume",
+                "subs"
+            ],
+            "color": "#A0662B"
+        }
+    },
+    "badges": {
+        "fast": {
+            "name": {
+                "en": "Low delay",
+                "ru": "Малая задержка"
+            },
+            "hint": {
+                "en": "Fit for games, a mouse and a pen",
+                "ru": "Годится для игр, мыши и пера"
+            },
+            "color": "#E0A100"
+        },
+        "mirror": {
+            "name": {
+                "en": "Shows the screen",
+                "ru": "Показ экрана"
+            },
+            "hint": {
+                "en": "This computer's screen or a window on the TV",
+                "ru": "Экран или окно этого компьютера на ТВ"
+            },
+            "color": "#3A7BD5"
+        },
+        "media": {
+            "name": {
+                "en": "Plays videos",
+                "ru": "Видео и фото"
+            },
+            "hint": {
+                "en": "The TV plays a file or a link itself, in full quality",
+                "ru": "ТВ сам играет файл или ссылку в полном качестве"
+            },
+            "color": "#2E9E5B"
+        },
+        "audio": {
+            "name": {
+                "en": "Sound only",
+                "ru": "Только звук"
+            },
+            "hint": {
+                "en": "This computer's sound, the TV as a speaker",
+                "ru": "Звук этого компьютера, ТВ как колонка"
+            },
+            "color": "#B1457E"
+        },
+        "speaker": {
+            "name": {
+                "en": "Speaker",
+                "ru": "Колонка"
+            },
+            "hint": {
+                "en": "No screen: sound only",
+                "ru": "Без экрана: только звук"
+            },
+            "color": "#8A5AB5"
+        }
+    },
+    "words": {
+        "auto": {
+            "en": "automatic",
+            "ru": "автоматически"
+        },
+        "auto_hint": {
+            "en": "Luch picks the best way by itself",
+            "ru": "Луч сам выбирает лучший способ"
+        },
+        "other_ways": {
+            "en": "Other ways…",
+            "ru": "Другие способы…"
+        },
+        "ways": {
+            "en": "How to reach it",
+            "ru": "Как подключаться"
+        },
+        "via": {
+            "en": "via {way}",
+            "ru": "через {way}"
+        }
+    },
+    "greyed": {
+        "mirror": {
+            "en": "{way} cannot show this screen",
+            "ru": "Через {way} экран не показать"
+        },
+        "media": {
+            "en": "{way} plays no files",
+            "ru": "Через {way} файлы не играют"
+        },
+        "doc": {
+            "en": "Documents and presentations need Luch on the TV",
+            "ru": "Документам и презентациям нужен Луч на ТВ"
+        },
+        "apps": {
+            "en": "The TV's apps need Luch on the TV",
+            "ru": "Приложениям ТВ нужен Луч на ТВ"
+        },
+        "audio": {
+            "en": "{way} takes no sound alone",
+            "ru": "Через {way} отдельно звук не передать"
+        },
+        "sleep": {
+            "en": "Only Luch can turn the TV off",
+            "ru": "Выключить ТВ может только Луч"
+        },
+        "rate": {
+            "en": "{way} plays at one speed",
+            "ru": "Через {way} скорость не меняется"
+        }
+    }
+}
+;
+
+/** Ways from best to worst: the order of ways.json, as luchd ranks them. */
+export const ORDER = Object.keys(WAYS.ways);
+
+/** A way whose screen shows within this many milliseconds earns the "fast" badge: fit for games and a pen. */
+const FAST_MS = 50;
+
+/**
+ * The way a row or a transport is, from luchd's kind and id: a browser running the web receiver has a "web-" id,
+ * Miracast over the network says so in `via` or its id. Null for a kind this extension does not know yet.
+ */
+export function wayOf(kind, id = '', via = '') {
+    if (id.startsWith('web-'))
+        return 'browser';
+    if (kind === 'miracast' && (via === 'mice' || id.startsWith('mice:')))
+        return 'mice';
+    if (kind in WAYS.ways)
+        return kind;
+    const prefix = id.split(':', 1)[0];
+    return id.includes(':') && prefix in WAYS.ways ? prefix : (kind ? null : 'luch');
+}
+
+/** What a transport can: what luchd says, else what its way can in general. */
+function canOf(t, way) {
+    return Array.isArray(t.can) ? t.can : WAYS.ways[way]?.can ?? [];
+}
+
+/** The badges of a way, in a fixed order: low delay, the screen, videos, sound only, a speaker. */
+export function badgesOf(way, can, screen = true) {
+    const out = [];
+    if ((WAYS.ways[way]?.screen_ms?.[1] ?? Infinity) <= FAST_MS)
+        out.push('fast');
+    if (can.includes('mirror'))
+        out.push('mirror');
+    if (can.includes('media') || can.includes('photo'))
+        out.push('media');
+    if (can.includes('audio') && !can.includes('mirror') && !can.includes('media'))
+        out.push('audio');
+    if (screen === false)
+        out.push('speaker');
+    return out;
+}
+
+/** The words in one language: a way's name and line, a badge's name, the rest, with {way} filled in. */
+export function words(ru) {
+    const lang = ru ? 'ru' : 'en';
+    const pick = entry => entry?.[lang] ?? entry?.en ?? '';
+    const name = way => pick(WAYS.ways[way]?.name) || way;
+    return {
+        name,
+        line: (way, can) => {
+            const w = WAYS.ways[way];
+            if (!w)
+                return '';
+            return pick(!can.includes('mirror') && w.line_no_mirror ? w.line_no_mirror : w.line);
+        },
+        badge: b => pick(WAYS.badges[b]?.name),
+        badgeHint: b => pick(WAYS.badges[b]?.hint),
+        greyed: (what, way) => pick(WAYS.greyed[what]).replace('{way}', name(way)),
+        auto: pick(WAYS.words.auto),
+        autoHint: pick(WAYS.words.auto_hint),
+        otherWays: pick(WAYS.words.other_ways),
+        ways: pick(WAYS.words.ways),
+        via: way => pick(WAYS.words.via).replace('{way}', name(way)),
+    };
+}
+
+/** The icon's file name (in icons/) of a way or a badge. */
+export function iconName(what, isBadge = false) {
+    return `${isBadge ? 'badge' : 'way'}-${what}-symbolic.svg`;
+}
+
+/**
+ * What the menu shows of a row: the way that will be used and its badges, and every way to that TV with its line,
+ * the automatic one (luchd's first) and the one in use (`forced`, a kind picked by hand, or the automatic) marked.
+ * `device` is the row as luchd's Devices gives it; a luchd without Devices gives nothing, then the id tells.
+ */
+export function rowView(id, device, forced, ru) {
+    const w = words(ru);
+    const d = device ?? {id, kind: id.includes(':') ? id.split(':', 1)[0] : 'luch'};
+    const transports = Array.isArray(d.transports) && d.transports.length > 0
+        ? d.transports : [{kind: d.kind, id: d.id ?? id, can: d.can, control_ms: d.control_ms}];
+    const ways = transports.map((t, i) => {
+        const way = wayOf(t.kind, t.id ?? '', t.via ?? '');
+        const can = canOf(t, way);
+        return {
+            way, kind: t.kind, id: t.id ?? id, auto: i === 0, can,
+            name: way ? w.name(way) : t.kind, line: way ? w.line(way, can) : '',
+            badges: badgesOf(way, can, d.screen),
+        };
+    });
+    const chosen = ways.find(x => x.kind === forced) ?? ways[0];
+    for (const x of ways)
+        x.chosen = x === chosen;
+    return {way: chosen.way, kind: chosen.kind, id: chosen.id, can: chosen.can, badges: chosen.badges,
+        forced: !chosen.auto, name: chosen.name, line: chosen.line, ways};
+}
+
+/** What the way in use cannot do that a person may look for, each with why: the screen, then files. */
+export function missing(view, w) {
+    if (!view.way)
+        return [];
+    const out = [];
+    if (!view.can.includes('mirror'))
+        out.push(w.greyed('mirror', view.way));
+    if (!view.can.includes('media') && !view.can.includes('photo'))
+        out.push(w.greyed('media', view.way));
+    return out;
+}
+
+/** The options of a Cast to a row: the way picked by hand, if any. */
+export function castOptions(view) {
+    return view.forced ? JSON.stringify({transport: view.kind}) : '';
+}

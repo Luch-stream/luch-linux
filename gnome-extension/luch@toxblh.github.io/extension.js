@@ -21,11 +21,14 @@ import * as Group from './group.js';
 import {chooseGroup} from './groupDialog.js';
 import * as Receive from './receive.js';
 import * as Update from './update.js';
+import * as Ways from './ways.js';
+import * as WaysMenu from './waysMenu.js';
 
 const IFACE = `<node>
   <interface name="dev.luch.Luch1">
     <method name="Receivers"><arg type="a(sssssqbb)" direction="out"/></method>
     <method name="Refresh"/>
+    <method name="Devices"><arg type="s" direction="out"/></method>
     <method name="Mirror"><arg name="id" type="s" direction="in"/><arg name="source" type="s" direction="in"/></method>
     <method name="StopMirror"><arg name="id" type="s" direction="in"/></method>
     <method name="Disconnect"><arg name="id" type="s" direction="in"/></method>
@@ -73,6 +76,7 @@ let ICON = null; // Gio.Icon from the extension dir, set in enable()
 const RU = GLib.get_language_names().some(l => l.startsWith('ru'));
 const G = Group.words(RU); // the words of showing on several TVs (group.js)
 const U = Update.words(RU); // the words of updating (update.js)
+const W = Ways.words(RU); // the words of the ways to a TV (ways.js)
 const T = RU ? {
     title: 'Луч',
     header: 'Показ экрана на ТВ',
@@ -518,6 +522,8 @@ class LuchToggle extends QuickMenuToggle {
         this._group = null; // the group playing (Stats' group part), null when none
         this._delayItem = null; // its "how far behind" line, refreshed every second
         this._receiving = null; // luch-recv's service: true on, false off, null not installed (no switch)
+        this._devices = new Map(); // id -> the row as Devices tells it: how luchd reaches that TV
+        this._forced = new Map(); // id -> the kind of way picked by hand for that TV ("Other ways…")
 
         this.menu.setHeader(ICON, T.title, T.header);
         this._section = new PopupMenu.PopupMenuSection();
@@ -667,6 +673,12 @@ class LuchToggle extends QuickMenuToggle {
             this._rows = [];
         }
         try {
+            const [json] = await this._proxy.DevicesAsync();
+            this._devices = new Map(JSON.parse(json).map(d => [d.id, d]));
+        } catch (e) {
+            this._devices = new Map(); // an older luchd: the ids tell the way
+        }
+        try {
             const [json] = await this._proxy.DirectOffersAsync();
             this._direct = JSON.parse(json);
         } catch (e) {
@@ -746,11 +758,15 @@ class LuchToggle extends QuickMenuToggle {
         }
         for (const [id, name, model, , , , connected, isMirroring] of this._rows) {
             const sub = new PopupMenu.PopupSubMenuMenuItem(name, true);
+            // The way it is reached on the row, what it can do beside its name, every way at the end of its menu.
+            const view = this._view(id);
             if (isMirroring)
                 sub.icon.icon_name = 'media-playback-start-symbolic';
             else
-                sub.icon.gicon = ICON;
+                sub.icon.gicon = WaysMenu.icon(view.way) ?? ICON;
             sub.label.text = [name, model, isMirroring ? T.mirroringNow : ''].filter(Boolean).join(' · ');
+            WaysMenu.addBadges(sub, view);
+            const ways = () => WaysMenu.addWays(sub.menu, view, W, kind => this._pickWay(id, kind));
             const add = (label, fn) => sub.menu.addAction(label, this._guarded(id, name, fn));
             if (isMirroring && inGroup(id)) {
                 add(G.leave, () => this._proxy.RemoveFromGroupAsync(id));
@@ -768,7 +784,7 @@ class LuchToggle extends QuickMenuToggle {
             add(T.sendFile, async () => {
                 const files = await chooseFiles(T.chooseFiles);
                 if (files.length > 0)
-                    await this._proxy.CastAsync(id, files, '');
+                    await this._proxy.CastAsync(id, files, Ways.castOptions(view));
             });
             // A presentation needs the receiver's document view, which TVs without Luch do not have.
             if (!isTv(id)) {
@@ -783,12 +799,14 @@ class LuchToggle extends QuickMenuToggle {
             if (connected)
                 add(T.stopCast, () => this._proxy.StopCastAsync(id));
             if (isTv(id)) {
+                ways();
                 this._section.addMenuItem(sub);
                 continue;
             }
             add(T.turnOff, () => this._proxy.SleepAsync(id));
             if (connected)
                 add(T.disconnect, () => this._proxy.DisconnectAsync(id));
+            ways();
             this._section.addMenuItem(sub);
         }
 
@@ -1028,7 +1046,21 @@ class LuchToggle extends QuickMenuToggle {
 
     _mirror(id, source) {
         this._lastId = id;
-        return this._proxy.MirrorAsync(id, source);
+        return this._proxy.MirrorAsync(this._view(id).id, source);
+    }
+
+    /** How a row's TV is reached: the way luchd picks, or the one picked by hand. */
+    _view(id) {
+        return Ways.rowView(id, this._devices.get(id), this._forced.get(id), RU);
+    }
+
+    /** A way picked by hand for a TV (null: let luchd pick again), kept for this session while that way is there. */
+    _pickWay(id, kind) {
+        if (kind)
+            this._forced.set(id, kind);
+        else
+            this._forced.delete(id);
+        this._render(null);
     }
 
     /**
@@ -1139,6 +1171,7 @@ class LuchIndicator extends SystemIndicator {
 export default class LuchExtension extends Extension {
     enable() {
         ICON = Gio.icon_new_for_string(`${this.path}/luch-symbolic.svg`);
+        WaysMenu.init(this.path);
         this._indicator = new LuchIndicator();
         Main.panel.statusArea.quickSettings.addExternalIndicator(this._indicator);
         this._cursor = new VirtualCursor();
@@ -1150,5 +1183,6 @@ export default class LuchExtension extends Extension {
         this._indicator?.destroy();
         this._indicator = null;
         ICON = null;
+        WaysMenu.init(null);
     }
 }
