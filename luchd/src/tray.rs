@@ -1,6 +1,6 @@
 //! The tray icon (StatusNotifierItem): there while something is shown for someone, whoever started it, with a way to
-//! stop it. Nothing of luchd's state is kept here: [`run`] asks what is shown whenever [`changed`] says something may
-//! have changed, and hands back the shows the person wants stopped.
+//! stop it and, where Luch's window is installed, to open it. Nothing of luchd's state is kept here: [`run`] asks what is
+//! shown whenever [`changed`] says something may have changed, and hands back what the person asked for.
 
 use std::future::Future;
 
@@ -15,6 +15,14 @@ pub struct Show {
     pub name: String,
     /// This computer's screen or sound (`StopMirror`), else a file the receiver holds (`StopCast`).
     pub screen: bool,
+}
+
+/// What the person asked the icon for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Asked {
+    Stop(Show),
+    /// Open Luch's window; with the tray's token for it to come to the front, where the tray gave one.
+    Open(Option<String>),
 }
 
 static CHANGED: Notify = Notify::const_new();
@@ -36,6 +44,7 @@ struct Words {
     stop: &'static str,
     stop_on: &'static str,
     stop_all: &'static str,
+    open: &'static str,
 }
 
 fn words(locale: &str) -> Words {
@@ -45,6 +54,7 @@ fn words(locale: &str) -> Words {
             stop: "Зупинити показ",
             stop_on: "Зупинити показ на {}",
             stop_all: "Зупинити все",
+            open: "Відкрити Luch",
         }
     } else if locale.starts_with("ru") {
         Words {
@@ -52,6 +62,7 @@ fn words(locale: &str) -> Words {
             stop: "Остановить показ",
             stop_on: "Остановить показ на {}",
             stop_all: "Остановить всё",
+            open: "Открыть Luch",
         }
     } else {
         Words {
@@ -59,6 +70,7 @@ fn words(locale: &str) -> Words {
             stop: "Stop showing",
             stop_on: "Stop showing on {}",
             stop_all: "Stop all",
+            open: "Open Luch",
         }
     }
 }
@@ -66,7 +78,9 @@ fn words(locale: &str) -> Words {
 struct Tray {
     shows: Vec<Show>,
     words: Words,
-    stop: mpsc::UnboundedSender<Show>,
+    /// Whether there is a window to open.
+    window: bool,
+    asked: mpsc::UnboundedSender<Asked>,
 }
 
 impl Tray {
@@ -83,41 +97,23 @@ impl Tray {
             activate: Box::new(move |tray: &mut Tray| {
                 for show in &shows {
                     // The receiving end lives as long as luchd.
-                    let _ = tray.stop.send(show.clone());
+                    let _ = tray.asked.send(Asked::Stop(show.clone()));
                 }
             }),
             ..Default::default()
         }
         .into()
     }
-}
 
-impl ksni::Tray for Tray {
-    // There is no window to open: a click shows the menu.
-    const MENU_ON_ACTIVATE: bool = true;
-
-    fn id(&self) -> String {
-        "luch".into()
-    }
-
-    fn title(&self) -> String {
-        "Luch".into()
-    }
-
-    // The app's icon, as install.sh and the packages install it.
-    fn icon_name(&self) -> String {
-        "luch".into()
-    }
-
-    fn tool_tip(&self) -> ToolTip {
-        ToolTip {
-            title: "Luch".into(),
-            description: self.headline(),
-            ..Default::default()
+    fn open(&self) {
+        if self.window {
+            let token = ksni::current_xdg_activation_token();
+            let _ = self.asked.send(Asked::Open(token));
         }
     }
 
-    fn menu(&self) -> Vec<MenuItem<Self>> {
+    /// The items for what is shown: one show named with its Stop, or a Stop each and one for all.
+    fn show_items(&self) -> Vec<MenuItem<Self>> {
         if let [only] = self.shows.as_slice() {
             let headline = StandardItem {
                 label: self.headline().replace('_', "__"),
@@ -143,12 +139,60 @@ impl ksni::Tray for Tray {
     }
 }
 
+impl ksni::Tray for Tray {
+    /// A click on the icon opens the window, as other icons do; the menu is on the other button.
+    fn activate(&mut self, _x: i32, _y: i32) {
+        self.open();
+    }
+
+    fn id(&self) -> String {
+        "luch".into()
+    }
+
+    fn title(&self) -> String {
+        "Luch".into()
+    }
+
+    // The app's icon, as install.sh and the packages install it.
+    fn icon_name(&self) -> String {
+        "luch".into()
+    }
+
+    fn tool_tip(&self) -> ToolTip {
+        ToolTip {
+            title: "Luch".into(),
+            description: self.headline(),
+            ..Default::default()
+        }
+    }
+
+    fn menu(&self) -> Vec<MenuItem<Self>> {
+        let mut items = self.show_items();
+        if self.window {
+            items.push(MenuItem::Separator);
+            let open = StandardItem {
+                label: self.words.open.into(),
+                activate: Box::new(|tray: &mut Tray| tray.open()),
+                ..Default::default()
+            };
+            items.push(open.into());
+        }
+        items
+    }
+}
+
 /// Keeps the icon for as long as luchd runs. Without a tray (none at all, or a panel that starts after luchd) nothing
 /// happens until one appears.
-pub async fn run<F, Fut>(shown: F, stop: mpsc::UnboundedSender<Show>, locale: String)
-where
+pub async fn run<F, Fut, W, WFut>(
+    shown: F,
+    window: W,
+    asked: mpsc::UnboundedSender<Asked>,
+    locale: String,
+) where
     F: Fn() -> Fut,
     Fut: Future<Output = Vec<Show>>,
+    W: Fn() -> WFut,
+    WFut: Future<Output = bool>,
 {
     let mut icon: Option<ksni::Handle<Tray>> = None;
     loop {
@@ -159,12 +203,16 @@ where
                 handle.shutdown().await;
             }
         } else if let Some(handle) = icon.as_ref().filter(|h| !h.is_closed()) {
-            handle.update(|tray| tray.shows = shows).await;
+            let window = window().await;
+            handle
+                .update(|tray| (tray.shows, tray.window) = (shows, window))
+                .await;
         } else {
             let tray = Tray {
                 shows,
                 words: words(&locale),
-                stop: stop.clone(),
+                window: window().await,
+                asked: asked.clone(),
             };
             match tray.assume_sni_available(true).spawn().await {
                 Ok(handle) => icon = Some(handle),
@@ -194,14 +242,15 @@ mod tests {
         }
     }
 
-    fn tray(locale: &str, shows: Vec<Show>) -> (Tray, mpsc::UnboundedReceiver<Show>) {
-        let (stop, stops) = mpsc::unbounded_channel();
+    fn tray(locale: &str, shows: Vec<Show>) -> (Tray, mpsc::UnboundedReceiver<Asked>) {
+        let (asked, asks) = mpsc::unbounded_channel();
         let tray = Tray {
             shows,
             words: words(locale),
-            stop,
+            window: false,
+            asked,
         };
-        (tray, stops)
+        (tray, asks)
     }
 
     /// The menu as text: a disabled line in brackets, a separator as "-".
@@ -235,7 +284,7 @@ mod tests {
             let (mut tray, mut stops) = tray(locale, vec![show("a", "TV")]);
             assert_eq!(lines(&tray), [headline, stop], "{locale}");
             click(&mut tray, 1);
-            assert_eq!(stops.try_recv(), Ok(show("a", "TV")));
+            assert_eq!(stops.try_recv(), Ok(Asked::Stop(show("a", "TV"))));
         }
     }
 
@@ -253,11 +302,28 @@ mod tests {
             ]
         );
         click(&mut tray, 1);
-        assert_eq!(stops.try_recv(), Ok(b.clone()));
+        assert_eq!(stops.try_recv(), Ok(Asked::Stop(b.clone())));
         assert!(stops.try_recv().is_err());
         click(&mut tray, 3);
-        assert_eq!(stops.try_recv(), Ok(a));
-        assert_eq!(stops.try_recv(), Ok(b));
+        assert_eq!(stops.try_recv(), Ok(Asked::Stop(a)));
+        assert_eq!(stops.try_recv(), Ok(Asked::Stop(b)));
+    }
+
+    #[test]
+    fn an_installed_window_opens_by_a_click_and_from_the_menu() {
+        let (mut tray, mut asks) = tray("uk", vec![show("a", "TV")]);
+        ksni::Tray::activate(&mut tray, 0, 0);
+        assert!(asks.try_recv().is_err(), "no window: nothing to open");
+
+        tray.window = true;
+        assert_eq!(
+            lines(&tray),
+            ["[Показ на TV]", "Зупинити показ", "-", "Відкрити Luch"]
+        );
+        ksni::Tray::activate(&mut tray, 0, 0);
+        click(&mut tray, 3);
+        assert_eq!(asks.try_recv(), Ok(Asked::Open(None)));
+        assert_eq!(asks.try_recv(), Ok(Asked::Open(None)));
     }
 
     #[test]
@@ -319,6 +385,7 @@ mod tests {
         let read = shows.clone();
         let icon = tokio::spawn(run(
             move || std::future::ready(read.lock().unwrap().clone()),
+            || std::future::ready(false),
             stop,
             "en".into(),
         ));
@@ -350,7 +417,8 @@ mod tests {
         menu.call_method("Event", &(stop_item, "clicked", Value::from(0i32), 0u32))
             .await
             .unwrap();
-        assert_eq!(soon("stop", stops.recv()).await, Some(show("a", "TV")));
+        let asked = soon("stop", stops.recv()).await;
+        assert_eq!(asked, Some(Asked::Stop(show("a", "TV"))));
 
         shows.lock().unwrap().clear();
         changed();

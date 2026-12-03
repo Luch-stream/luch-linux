@@ -2148,18 +2148,64 @@ async fn shown(st: Shared, tvs: Arc<tv::Tvs>) -> Vec<tray::Show> {
     out
 }
 
-/// The tray icon, and what its menu asks for, done by the same methods D-Bus callers use.
+/// The D-Bus name of Luch's window, the id of its desktop file.
+const WINDOW: &str = "dev.luch.Luch";
+
+/// Whether the window is there to be opened: running, or startable by D-Bus.
+async fn window_installed(conn: Connection) -> bool {
+    let Ok(bus) = zbus::fdo::DBusProxy::new(&conn).await else {
+        return false;
+    };
+    let running = bus.list_names().await.unwrap_or_default();
+    let startable = bus.list_activatable_names().await.unwrap_or_default();
+    running
+        .iter()
+        .chain(&startable)
+        .any(|n| n.as_str() == WINDOW)
+}
+
+/// Opens the window, or brings the running one forward (`org.freedesktop.Application`; the bus starts it if need be).
+async fn open_window(conn: Connection, token: Option<String>) {
+    let mut data: HashMap<&str, zbus::zvariant::Value> = HashMap::new();
+    if let Some(token) = token {
+        data.insert("activation-token", token.into());
+    }
+    let done = conn
+        .call_method(
+            Some(WINDOW),
+            "/dev/luch/Luch",
+            Some("org.freedesktop.Application"),
+            "Activate",
+            &(data,),
+        )
+        .await;
+    if let Err(e) = done {
+        eprintln!("[luchd] cannot open the window: {e}");
+    }
+}
+
+/// The tray icon, and what it asks for: stops are done by the same methods D-Bus callers use.
 fn start_tray(conn: &Connection, st: Shared, tvs: Arc<tv::Tvs>) {
     let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
     if !tray::wanted(&desktop, std::path::Path::new("/.flatpak-info").exists()) {
         return;
     }
-    let (stop, mut stops) = mpsc::unbounded_channel::<tray::Show>();
+    let (asked, mut asks) = mpsc::unbounded_channel::<tray::Asked>();
     let what = move || shown(st.clone(), tvs.clone());
-    tokio::spawn(tray::run(what, stop, update::locale()));
+    let bus = conn.clone();
+    let window = move || window_installed(bus.clone());
+    tokio::spawn(tray::run(what, window, asked, update::locale()));
     let conn = conn.clone();
     tokio::spawn(async move {
-        while let Some(show) = stops.recv().await {
+        while let Some(ask) = asks.recv().await {
+            let show = match ask {
+                tray::Asked::Stop(show) => show,
+                tray::Asked::Open(token) => {
+                    // Starting the window takes a moment: not in the way of a Stop.
+                    tokio::spawn(open_window(conn.clone(), token));
+                    continue;
+                }
+            };
             let Ok(luch) = conn
                 .object_server()
                 .interface::<_, Luch>(p::DBUS_PATH)
