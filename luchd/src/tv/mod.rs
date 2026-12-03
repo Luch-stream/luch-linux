@@ -378,7 +378,12 @@ pub fn describe(g: &Group) -> Value {
 /// One way to a TV as `Devices` lists it: enough for a front-end to show it and say what it would do when picked
 /// by hand ("Other ways…").
 fn way(w: &Entry) -> Value {
-    json!({"kind": w.kind.as_str(), "id": w.id, "can": w.can, "control_ms": w.kind.control_ms()})
+    let mut v = json!({"kind": w.kind.as_str(), "id": w.id, "can": w.can, "control_ms": w.kind.control_ms()});
+    // Miracast over the LAN (MS-MICE) is a way of its own to the front-ends: the Wi-Fi stays connected.
+    if w.kind == Kind::Miracast && !w.over_p2p() {
+        v["via"] = json!("mice");
+    }
+    v
 }
 
 /// What `Capabilities` says of a TV that has no Luch welcome: its kind and modes, as a welcome would ("mirror"

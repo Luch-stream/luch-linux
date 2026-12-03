@@ -264,6 +264,9 @@ mod tests {
             "miracast:02:00:00:00:00:81"
         );
         assert_eq!(tv::describe(g)["transports"][1]["kind"], "miracast");
+        // The front-ends tell the two apart: MS-MICE keeps the Wi-Fi, Wi-Fi Direct takes it.
+        assert_eq!(tv::describe(g)["transports"][0]["via"], "mice");
+        assert!(tv::describe(g)["transports"][1].get("via").is_none());
         // Heard only over Wi-Fi Direct: its row mirrors that way.
         let alone = tv::group(place(&sinks, &[], ""));
         assert_eq!(

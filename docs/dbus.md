@@ -133,7 +133,8 @@ Every row of `Receivers` as JSON, with how luchd reaches it: `id`, `name`, `mode
 and `audio`: this computer's sound over AirPlay, also on a row whose other way names it; `mirror` likewise when
 another way shows the screen), `control_ms` (about how long a command takes to show on the TV), `mirror` (the kind of
 the way `Mirror` uses, or `null` when the TV cannot mirror; it may differ from `kind`), `transports` (every way to
-this TV, best first, as `{"kind","id","can","control_ms"}`: what each would do when picked by hand), and
+this TV, best first, as `{"kind","id","can","control_ms"}`: what each would do when picked by hand; Miracast over
+the network adds `"via": "mice"`), and
 `"screen": false` on a device without a screen (a HomePod, an AirPort, an AirPlay speaker: its `can` has no
 `mirror`, `media` or `photo`; TVs have no `screen` field). `Mirror` with a way's own id from `transports` uses that
 way when it mirrors (a Cast or Luch TV that is a Miracast sink too). The apps show each way with its icon and a line

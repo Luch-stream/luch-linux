@@ -177,7 +177,7 @@ fn mirroring_and_media_each_take_their_best_way() {
     );
     assert_eq!(
         row["transports"][1],
-        serde_json::json!({"kind": "miracast", "id": "miracast:c", "can": ["mirror"], "control_ms": 100})
+        serde_json::json!({"kind": "miracast", "id": "miracast:c", "can": ["mirror"], "control_ms": 100, "via": "mice"})
     );
     assert_eq!(row["transports"][0]["can"][0], "mirror");
     assert_eq!(mirror_way(&cast[0], "cast:c", "mirror").unwrap().id, "cast:c");
