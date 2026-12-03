@@ -91,7 +91,8 @@ AudioWorklet). It is the same as the Android receiver's group playout (`AudioPla
   - The web receiver decodes Opus in sequence: after a gap, the packets wait for the missing one's copy while one can
     still come (4 packets with 5 ms frames), and only in a stream that carries copies.
   - When nothing at all is there and the sound plays sooner than the target, the packet is waited for instead: the
-    wait grows by a frame (`stretched`).
+    wait grows by one whole lag of the concealment, 10 to 15 ms (`stretched`). A 5 ms frame put in would step a tone's
+    phase (997 Hz: 4.99 periods), a whole lag does not.
   - Only 40 ms of nothing fades the sound out (an underrun).
 - **Opus** is decoded by libopus itself, opened at run time (`luch-recv/src/opus.rs`). Nothing more to install: it is
   the library GStreamer's Opus plugin uses.
@@ -117,7 +118,7 @@ counts run from the session's start; the latency covers the last 2 s.
 | `underruns` | times the sound ran dry and faded out |
 | `overflow_dropped` | packets thrown away for being too far ahead: the start's trim, a burst after a stall, a skip |
 | `plc` | frames concealed |
-| `stretched` | of those, the ones the playout waited through (the wait grew a frame) |
+| `stretched` | of those, the ones the playout waited through (the wait grew a whole lag) |
 | `late` | packets that came after their slot |
 | `repaired` | frames played from a copy in a later packet (the Android receiver's name) |
 | `dropped`, `repeated` | single samples the regulator took out or put in |

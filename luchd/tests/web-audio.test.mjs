@@ -183,7 +183,8 @@ function rng(seed) {
 }
 
 // The sender's 997 Hz tone through a network (loss, jitter, reorder) with its clock `ppm` off, played for `secs`.
-function play(secs, {ppm = 0, loss = 0, jitterMs = 0, seed = 7, red = false} = {}) {
+// `pairs`: frames sent two at a time every 10 ms, as a sound card hands them out.
+function play(secs, {ppm = 0, loss = 0, jitterMs = 0, seed = 7, red = false, pairs = false} = {}) {
   const {p, context} = playout();
   const rand = rng(seed), out = [], pending = [];
   const post = data => p.port.onmessage({data});
@@ -194,7 +195,8 @@ function play(secs, {ppm = 0, loss = 0, jitterMs = 0, seed = 7, red = false} = {
     while (nextSend <= now) {
       if (rand() >= loss) {
         const u = rand(), pareto = (Math.pow(1 - u, -1 / 3) - 1.5) / 0.866;  // α 3, mean 0, sd 1
-        pending.push({at: nextSend + Math.max(0, 5000 + pareto * jitterMs * 1000), seq, pcm: tone(seq * 240)});
+        const held = pairs && seq % 2 === 0 ? sendEvery : 0;  // the first of a pair waits for the second
+        pending.push({at: nextSend + held + Math.max(0, 5000 + pareto * jitterMs * 1000), seq, pcm: tone(seq * 240)});
       }
       seq++; nextSend += sendEvery;
     }
@@ -244,8 +246,9 @@ function crackles(x) {
   const med = [...steps].sort((a, b) => a - b)[steps.length >> 1];
   const amp = [...fits.map(f => f.amp)].sort((a, b) => a - b)[fits.length >> 1];
   steps.forEach((d, i) => { if (Math.abs(wrap(d - med)) > 0.05) events.push(`phase ${d.toFixed(3)} at ${i} ms`); });
+  const worstPhase = Math.max(0, ...steps.map(d => Math.abs(wrap(d - med))));
   fits.forEach((f, i) => { if (20 * Math.log10(f.amp / amp) < -1) events.push(`dip at ${i} ms`); });
-  return {events, blocks: fits.length};
+  return {events, blocks: fits.length, worstPhase};
 }
 
 test('a steady network: the tone untouched, at a short wait', () => {
@@ -298,3 +301,18 @@ test('the detector itself finds a single sample missing, and 2 dB less for 5 ms'
   const dip = x.map((v, i) => i >= 100000 && i < 100240 ? v * 0.79 : v);
   assert.ok(crackles(dip).events.some(e => e.startsWith('dip')), 'a dip');
 });
+
+// Heavy loss, with and without jitter, frames sent in pairs: a lost frame with nothing after it here yet (the second
+// of a pair) is a loss, not a wait. Never an underrun, never a step in phase: the time made up while the target grows
+// is whole lags of the sound, not 5 ms frames. A dip is the fade of a concealment past 20 ms, five frames in a row.
+for (const loss of [0.05, 0.1]) for (const jitterMs of [0, 10]) for (const red of [false, true]) {
+  test(`${loss * 100} % lost, 5±${jitterMs} ms, copies ${red}: no stall, no step in phase`, () => {
+    const {out, stats} = play(60, {ppm: 200, loss, jitterMs, red, pairs: true});
+    const c = crackles(out);
+    const name = `${JSON.stringify(stats)} worst ${c.worstPhase.toFixed(3)} rad, ${c.events.slice(0, 5)}`;
+    assert.equal(stats.underruns, 0, name);
+    assert.equal(stats.resyncs, 0, name);
+    assert.deepEqual(c.events.filter(e => !e.startsWith('dip')), [], name);
+    assert.ok(c.worstPhase < 0.02, name);
+  });
+}

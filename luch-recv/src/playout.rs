@@ -459,6 +459,7 @@ impl Playout {
             self.queue.pop_first();
         }
         let mut frame = std::mem::take(&mut self.frame);
+        frame.resize(FRAME * self.ch, 0);
         let mut hold = false;
         if let Some(p) = self.queue.remove(&seq) {
             // When its first sample will be heard: after the sound already waiting.
@@ -480,7 +481,7 @@ impl Playout {
                 Act::Play => {}
             }
             if !self.dec.decode(Some(&p.data), &mut frame) {
-                self.conceal(&mut frame);
+                self.conceal(&mut frame, None);
             }
             if p.copy {
                 self.stats.repaired += 1;
@@ -501,14 +502,14 @@ impl Playout {
         } else {
             self.stats.plc += 1;
             self.concealed += 1;
-            if !self.dec.decode(None, &mut frame) {
-                self.conceal(&mut frame);
-            }
             // The sound plays too soon for the target (which has just grown) and nothing at all is here: the packet is
-            // late, not lost. The concealment is played in its place and the packet after it, the sound a frame later:
-            // the quick way to the target, where the regulator would take seconds. Otherwise it is skipped.
-            if self.queue.is_empty() && self.error < -(FRAME_US as f64) / 2.0 {
-                self.error += FRAME_US as f64;
+            // late, not lost. A stretch of concealment is played before it, the sound that much later: the quick way
+            // to the target, where the regulator would take seconds. Otherwise it is skipped.
+            let short = self.queue.is_empty() && self.error < -(FRAME_US as f64) / 2.0;
+            self.dec.decode(None, &mut frame);
+            let n = self.conceal(&mut frame, short.then_some(-self.error));
+            if n != FRAME {
+                self.error += n as f64 * 1e6 / RATE as f64;
                 self.stats.stretched += 1;
                 hold = true;
             }
@@ -596,15 +597,17 @@ impl Playout {
 
     /// A frame for a packet that never came, from the sound before it: the stretch one lag back, the lag whose past
     /// best matches the last 5 ms, fading out after 20 ms in a row. Its continuation is kept to fade into
-    /// the next real frame.
-    fn conceal(&mut self, frame: &mut [i16]) {
+    /// the next real frame. `short`: the sound is that many µs early; if a whole lag is no more than twice that, the
+    /// stretch is a whole lag (a whole number of the sound's periods) in place of a frame, and its length in samples
+    /// is returned. A frame put in alone (5 ms: 4.99 periods of 997 Hz) leaves the sound after it out of phase.
+    fn conceal(&mut self, frame: &mut Vec<i16>, short: Option<f64>) -> usize {
         let ch = self.ch;
         let h: Vec<i16> = self.hist.iter().copied().collect();
         let len = h.len() / ch;
         frame.fill(0);
         self.tail.clear();
         if len < MAX_LAG + MATCH {
-            return;
+            return FRAME;
         }
         let mono = |i: usize| {
             h[i * ch..(i + 1) * ch]
@@ -647,6 +650,10 @@ impl Playout {
             0.0
         };
         let lag = (MIN_LAG + k) as f64 + frac;
+        let n = match short {
+            Some(us) if lag.round() * 1e6 / RATE as f64 <= 2.0 * us => lag.round() as usize,
+            _ => FRAME,
+        };
         // Gains at the frame's start and end: whole for 20 ms, then down to silence by 60 ms (as G.711's Appendix I
         // concealment: a few pitch periods repeated are not heard as such, a long buzz is).
         let gain = |k: u32| (1.0 - k.saturating_sub(4) as f64 / 8.0).max(0.0);
@@ -654,7 +661,7 @@ impl Playout {
         // The history and its continuation as one signal, each new sample the one `lag` before it (Catmull-Rom
         // between the samples around that point).
         let mut sig: Vec<f64> = h.iter().map(|&v| v as f64).collect();
-        for i in 0..2 * FRAME {
+        for i in 0..n + FRAME {
             let x = (len + i) as f64 - lag;
             let j = x.floor() as usize;
             let t = x - j as f64;
@@ -674,16 +681,18 @@ impl Playout {
             .iter()
             .map(|v| v.round().clamp(i16::MIN as f64, i16::MAX as f64) as i16)
             .collect();
-        for i in 0..FRAME {
-            let g = g0 + (g1 - g0) * i as f64 / FRAME as f64;
+        frame.resize(n * ch, 0);
+        for i in 0..n {
+            let g = g0 + (g1 - g0) * i as f64 / n as f64;
             for c in 0..ch {
                 frame[i * ch + c] = (ext[i * ch + c] as f64 * g) as i16;
             }
         }
-        self.tail = ext[FRAME * ch..]
+        self.tail = ext[n * ch..]
             .iter()
             .map(|&v| (v as f64 * g1) as i16)
             .collect();
+        n
     }
 
     /// One frame out of the fifo: the samples as they are, or, while a dropped or repeated sample is spread over
@@ -796,7 +805,19 @@ mod tests {
         jitter_us: f64,
         /// Each packet also carries copies of frames n−2 and n−4, as luchd sends them.
         red: bool,
+        /// netem's `delay 5ms 10ms distribution pareto` (clipped at 45 ms) on top of 2 ms, in place of `jitter_us`.
+        pareto: bool,
+        /// Frames sent two at a time every 10 ms, as a sound card hands them out, in place of one every 5 ms.
+        pairs: bool,
     }
+
+    const STEADY: Net = Net {
+        loss: 0.0,
+        jitter_us: 0.0,
+        red: false,
+        pareto: false,
+        pairs: false,
+    };
 
     /// `secs` of the tone through `net`, the sender `ppm` fast, played by a card on this receiver's clock; the
     /// left channel of what it played, and the stats.
@@ -821,8 +842,20 @@ mod tests {
                 all.push((pts, data.clone()));
                 if rng.next() >= net.loss {
                     let j = rng.next();
-                    let delay = 1_000.0 + net.jitter_us * j * j * j * 4.0;
-                    flight.push(((sent + delay) as i64, seq, pts, data));
+                    let delay = if net.pareto {
+                        let x = 1.0 / (1.0 - j).powf(1.0 / 3.0);
+                        2_000.0
+                            + (5_000.0 + 10_000.0 * (x - 1.5) / 0.75f64.sqrt()).clamp(0.0, 45_000.0)
+                    } else {
+                        1_000.0 + net.jitter_us * j * j * j * 4.0
+                    };
+                    // The first of a pair waits for the second.
+                    let held = if net.pairs && seq % 2 == 0 {
+                        period
+                    } else {
+                        0.0
+                    };
+                    flight.push(((sent + held + delay) as i64, seq, pts, data));
                 }
                 seq += 1;
                 sent += period;
@@ -857,6 +890,7 @@ mod tests {
                 loss: 0.0,
                 jitter_us: 0.0,
                 red: false,
+                ..STEADY
             },
         );
         let r = analyse(&x);
@@ -877,6 +911,7 @@ mod tests {
                     loss: 0.0,
                     jitter_us: 2_000.0,
                     red: false,
+                    ..STEADY
                 },
             );
             let r = analyse(&x);
@@ -902,6 +937,7 @@ mod tests {
                 loss: 0.01,
                 jitter_us: 3_000.0,
                 red: false,
+                ..STEADY
             },
         );
         let r = analyse(&x);
@@ -917,6 +953,7 @@ mod tests {
             loss: 0.02,
             jitter_us: 2_000.0,
             red,
+            ..STEADY
         };
         let (_, without) = simulate(30.0, 100.0, net(false));
         let (x, s) = simulate(30.0, 100.0, net(true));
@@ -931,6 +968,39 @@ mod tests {
         assert!(s.repaired > 100, "{s:?}");
         assert!(s.plc * 10 < without.plc, "{s:?} {without:?}");
         assert!(s.target_ms > without.target_ms + 9.0, "{s:?} {without:?}");
+    }
+
+    /// Heavy loss, with and without jitter, frames sent in pairs: a lost frame with nothing after it here yet (the
+    /// second of a pair) is a loss, not a wait. Never an underrun, never a step in phase: the time made up while the
+    /// target grows is whole lags of the sound (a 5 ms frame put in stepped it by 0.037 rad here). A dip is the
+    /// fade of a concealment past 20 ms, five frames gone in a row.
+    #[test]
+    fn heavy_loss_never_stalls_or_clicks() {
+        for loss in [0.05, 0.1] {
+            for pareto in [false, true] {
+                for red in [false, true] {
+                    let net = Net {
+                        loss,
+                        red,
+                        pareto,
+                        pairs: true,
+                        ..STEADY
+                    };
+                    let (x, s) = simulate(60.0, 200.0, net);
+                    let r = analyse(&x);
+                    let name = format!("loss {loss} jitter {pareto} copies {red}");
+                    eprintln!("{name}: {} {s:?}", r.summary());
+                    assert_eq!((s.underruns, s.resyncs), (0, 0), "{name}: {s:?}");
+                    let clicks = r
+                        .events
+                        .iter()
+                        .filter(|e| !matches!(e.kind, luch_latency::tone::Kind::Dip))
+                        .count();
+                    assert_eq!(clicks, 0, "{name}: {} {s:?}", r.summary());
+                    assert!(r.worst_phase_rad < 0.02, "{name}: {} {s:?}", r.summary());
+                }
+            }
+        }
     }
 
     #[test]
