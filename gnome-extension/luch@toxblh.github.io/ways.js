@@ -106,8 +106,8 @@ export const WAYS = {
                 "ru": "Apple TV, многие ТВ Samsung/LG/Roku: экран ~250 мс, видео"
             },
             "line_no_mirror": {
-                "en": "Apple TV, HomePod, many Samsung/LG/Roku TVs: this computer's sound",
-                "ru": "Apple TV, HomePod, многие ТВ Samsung/LG/Roku: звук этого компьютера"
+                "en": "HomePod, AirPlay speakers: this computer's sound",
+                "ru": "HomePod, колонки AirPlay: звук этого компьютера"
             },
             "screen_ms": [
                 250,
