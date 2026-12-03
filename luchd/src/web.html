@@ -242,7 +242,7 @@ const PLAYOUT = `
 const FRAME = 240, FRAME_US = 5000, CH = 2, KP = 0.1, KI = 0.005, MAX_RATE = 0.001, DEAD_US = 200, HARD_US = 20000,
   FADE = 144, WINDOW_US = 2e6, TOGETHER_US = 500, QUANTILE = 0.95, MARGIN_US = 2000, FLOOR_RISE = 0.0005, SETTLE_US = 3e5, START = 0.1, STARVE = 8 * FRAME,
   HISTORY = 4 * FRAME, MIN_LAG = 2 * FRAME, MAX_LAG = 3 * FRAME, MATCH = FRAME, SLIDE = 4, RED_WAIT_FOR_US = 30e6,
-  HOLD_US = 60e6, HOLD_FALL = 0.001, HOLD_MAX_US = 5000;
+  HOLD_US = 60e6, HOLD_MAX_US = 5000, STALL_MAX_US = 250000;
 // Packets of any length (start.audio.frame_ms, 2.5 to 60 ms; a Mac sends 20): each played whole at its own length,
 // the card still fed 5 ms at a time. nominal: the length of a packet that never came, until one has (frames).
 class Playout {
@@ -252,7 +252,8 @@ class Playout {
     this.target = 0; this.targetAt = null; this.integral = 0; this.error = 0; this.rate = 0; this.acc = 0;
     this.slide = 0; this.dir = 0; this.frac = 0;
     this.lastCtl = null; this.fifo = []; this.prev = [0, 0]; this.hist = []; this.concealed = 0; this.tail = [];
-    this.fadeIn = false; this.trim = 0; this.redWait = 0; this.lastGap = null; this.fed = null; this.seen = 0; this.held = 0; this.heldAt = 0;
+    this.fadeIn = false; this.trim = 0; this.redWait = 0; this.lastGap = null; this.fed = null; this.seen = 0; this.holds = [];
+    this.arrival = null;
     this.stats = {underruns: 0, overflow_dropped: 0, plc: 0, stretched: 0, late: 0, repaired: 0, dropped: 0,
                   repeated: 0, resyncs: 0, target_ms: 0, jitter_ms: 0, audio_ms: []};
   }
@@ -268,7 +269,13 @@ class Playout {
     this.seen = l === null ? 1 : s > l ? (s - l < 32 ? this.seen << (s - l) : 0) | 1 : l - s < 32 ? this.seen | 1 << (l - s) : this.seen;
     this.lastSeq = l === null ? s : Math.max(l, s);
     const late = this.next !== null && s < this.next;
-    this.measure(pts, now, late);
+    // The packets that came at once: when, how many, the sound they brought (µs), how long nothing came before them
+    // and how much of that the arrival before brought sound for.
+    const len = pcm.length / CH * 1e6 / 48000, a = this.arrival;
+    this.arrival = a && Math.abs(now - a.at) < TOGETHER_US
+      ? {...a, at: now, packets: a.packets + 1, sound: a.sound + len}
+      : {at: now, packets: 1, sound: len, quiet: a ? now - a.at : 0, covered: a ? a.sound : 0};
+    this.measure(pts, now, late, len);
     if (late) { this.stats.late++; return; }
     this.queue.set(s, {pts, arrival: now, pcm, copy: false});   // over its copy, if that came first
   }
@@ -287,10 +294,10 @@ class Playout {
     while (this.queue.size > 400) { this.queue.delete(this.first()); this.stats.overflow_dropped++; }
   }
   first() { let m = Infinity; for (const k of this.queue.keys()) if (k < m) m = k; return m; }
-  measure(pts, now, late) {
+  measure(pts, now, late, len) {
     const lag = now - pts;
     let floor = this.floor ? Math.min(this.floor[0] + FLOOR_RISE * (now - this.floor[1]), lag) : lag;
-    if (this.floor && Math.abs(lag - floor) > 1e6) { this.floor = [lag, now]; this.jitter = []; this.held = 0; return; }
+    if (this.floor && Math.abs(lag - floor) > 1e6) { this.floor = [lag, now]; this.jitter = []; this.holds = []; return; }
     this.floor = [floor, now];
     // Packets that come at once (frames sent together, a burst, all those the audio thread got between two render
     // quanta) are one arrival, as late as its first: counted one by one, those right behind it would push it out of the
@@ -301,10 +308,20 @@ class Playout {
     while (now - this.jitter[0][0] > WINDOW_US) this.jitter.shift();
     const j = this.jitter.map(x => x[1]).sort((a, b) => a - b);
     const q = j[Math.round((j.length - 1) * QUANTILE)];
-    // A packet that came after its turn: its lateness is held for a minute (then falls 1 ms a second), so that one
-    // that recurs is not concealed every time; only up to 5 ms past the quantile, a long tail is concealment's.
-    let held = this.held - HOLD_FALL * Math.max(0, now - this.heldAt - HOLD_US);
-    if (late) { held = Math.max(held, Math.min(lag - floor, q + HOLD_MAX_US)); this.held = held; this.heldAt = now; }
+    // A packet that came after its turn: its lateness is held for a minute (then the target falls 1 ms a second), so
+    // that one that recurs is not concealed every time; only up to 5 ms past the quantile, a long tail is
+    // concealment's.
+    if (late) this.hold(now, Math.min(lag - floor, q + HOLD_MAX_US));
+    // A stall (a Wi-Fi link that stops sending, then sends all it kept at once): several packets together after
+    // nothing came for longer than the sound the last arrival brought, a late packet's hold and a packet (a shorter
+    // one cannot be told from a packet late on its own). The sound ran dry, and those of the burst are not late; but
+    // a stall comes again, as long or less, so its length is held too (up to STALL_MAX_US) and the next ones are
+    // played through: no more than the quiet, nor than the burst's lateness and a packet.
+    const a = this.arrival;
+    if (a && a.packets > 1 && a.quiet - a.covered > q + HOLD_MAX_US + len)
+      this.hold(now, Math.min(this.jitter[this.jitter.length - 1][1] + len, a.quiet, STALL_MAX_US));
+    while (this.holds.length && now - this.holds[0][0] > HOLD_US) this.holds.shift();
+    const held = this.holds.length ? this.holds[0][1] : 0;
     // While losses come (a copy that came before its frame, in the last 30 s), a lost frame's nearest copy is waited
     // for too.
     const red = this.lastGap !== null && now - this.lastGap < RED_WAIT_FOR_US ? this.redWait : 0;
@@ -316,6 +333,12 @@ class Playout {
     // Until the sound plays there is nothing to keep steady: the target is what this moment wants.
     this.target = this.next === null ? want : Math.max(want, shrunk); this.targetAt = now;
     this.stats.target_ms = this.target / 1000; this.stats.jitter_ms = q / 1000;
+  }
+  // Holds us of lateness from now on for HOLD_US: each later hold less than the one before (one no more than a
+  // later one's is of no more use), the most at the front.
+  hold(now, us) {
+    while (this.holds.length && this.holds[this.holds.length - 1][1] <= us) this.holds.pop();
+    this.holds.push([now, us]);
   }
   waited(pts, now) { return now - pts - (this.floor ? this.floor[0] + FLOOR_RISE * (now - this.floor[1]) : 0); }
   // The next 5 ms (FRAME stereo frames) into out, at now (µs).

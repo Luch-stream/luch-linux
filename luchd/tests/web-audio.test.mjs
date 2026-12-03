@@ -185,11 +185,14 @@ function rng(seed) {
 // The sender's 997 Hz tone through a network (loss, jitter, reorder) with its clock `ppm` off, played for `secs`.
 // `pairs`: frames sent two at a time every 10 ms, as a sound card hands them out. `lateMs`: the sender's timer, each
 // send up to that late (uniformly, never before the one before it), `per` frames a send, `netMs` on the way. `ms`:
-// the frames' length (start.audio.frame_ms), with the copies a sender puts in for it.
+// the frames' length (start.audio.frame_ms), with the copies a sender puts in for it. `stalls`: a list of
+// [from, to] µs in which nothing gets through, what was held back coming at the end in a burst, 50 µs apart.
+// `watch(now, playout)` is called after each block.
 function play(secs, {ppm = 0, loss = 0, jitterMs = 0, seed = 7, red = false, pairs = false, lateMs = 0, per = 1,
-                     netMs = 5, ms = 5} = {}) {
+                     netMs = 5, ms = 5, stalls = [], watch = () => {}} = {}) {
   const {p, context} = playout();
   const rand = rng(seed), out = [], pending = [];
+  let burst = 0;
   const post = data => p.port.onmessage({data});
   if (ms !== 5) post({frameMs: ms});
   const frames = ms * 48, us = ms * 1000, backs = ms <= 5 ? [2, 4] : ms <= 10 ? [1, 2] : [1];
@@ -203,7 +206,12 @@ function play(secs, {ppm = 0, loss = 0, jitterMs = 0, seed = 7, red = false, pai
         if (rand() >= loss) {
           const u = rand(), pareto = (Math.pow(1 - u, -1 / 3) - 1.5) / 0.866;  // α 3, mean 0, sd 1
           const held = pairs && seq % 2 === 0 ? sendEvery : 0;  // the first of a pair waits for the second
-          const at = sentAt + held + k * 30 + Math.max(0, netMs * 1000 + pareto * jitterMs * 1000);
+          let at = sentAt + held + k * 30 + Math.max(0, netMs * 1000 + pareto * jitterMs * 1000);
+          const stall = stalls.find(([from, to]) => at > from && sentAt < to);
+          if (stall) {
+            if (at < stall[1]) burst++;
+            at = Math.max(at, stall[1] + netMs * 1000 + 50 * burst);
+          } else burst = 0;
           pending.push({at, seq, pcm: tone(seq * frames, frames)});
         }
         seq++;
@@ -225,6 +233,7 @@ function play(secs, {ppm = 0, loss = 0, jitterMs = 0, seed = 7, red = false, pai
     const l = new Float32Array(128), r = new Float32Array(128);
     p.process([], [[l, r]]);
     out.push(...l);
+    watch(now, p.playout);
   }
   return {out, stats: p.playout.report()};
 }
@@ -256,7 +265,7 @@ function crackles(x) {
   const med = [...steps].sort((a, b) => a - b)[steps.length >> 1];
   const amp = [...fits.map(f => f.amp)].sort((a, b) => a - b)[fits.length >> 1];
   steps.forEach((d, i) => { if (Math.abs(wrap(d - med)) > 0.05) events.push(`phase ${d.toFixed(3)} at ${i} ms`); });
-  const worstPhase = Math.max(0, ...steps.map(d => Math.abs(wrap(d - med))));
+  const worstPhase = steps.reduce((w, d) => Math.max(w, Math.abs(wrap(d - med))), 0);
   fits.forEach((f, i) => { if (20 * Math.log10(f.amp / amp) < -1) events.push(`dip at ${i} ms`); });
   return {events, blocks: fits.length, worstPhase};
 }
@@ -359,6 +368,44 @@ test('a late packet that recurs is held: concealed only until the regulator has 
   assert.ok(all.plc <= 8 && all.plc === early.plc, `${JSON.stringify(early)} ${JSON.stringify(all)}`);
   assert.ok(all.target_ms < 16, JSON.stringify(all));   // the quantile, 5 ms held at most, a frame and 2 ms
 });
+
+// Stalls of 80 to 250 ms every 5 to 20 s until `secs`, seeded, as [from, to] µs: Wi-Fi as a Mac's was on real runs.
+function stallsOf(secs, seed) {
+  const rand = rng(seed), v = [];
+  for (let t = 5e6 + 15e6 * rand(); t < secs * 1e6; t += 5e6 + 15e6 * rand()) v.push([t, t + 80e3 + 170e3 * rand()]);
+  return v;
+}
+
+// The first stall runs the sound dry; its length is then held as a late packet's lateness is, so the stalls after it
+// that are no longer play through: no underrun, no click. The wait covers the longest stall of the last minute and
+// little more, and falls a minute after it. Before, every stall ran it dry and it started again at a few ms.
+for (const [ms, red] of [[5, false], [5, true], [10, false], [20, false]]) {
+  test(`${ms} ms packets${red ? ' with copies' : ''} through Wi-Fi that stalls: dry once, then played through`, () => {
+    const st = stallsOf(90, 23), SECS = 240, len = s => s[1] - s[0];
+    // Only a stall longer than any in the minute before may run the sound dry, or click.
+    const record = i => st.slice(0, i).every(p => st[i][1] - p[1] > 60e6 || len(p) < len(st[i]));
+    const inRecord = t => st.some((s, i) => record(i) && t > s[0] && t < s[1] + 300e3);
+    const last = st[st.length - 1];
+    const held = st.filter(s => last[1] - s[1] < 60e6).reduce((a, b) => len(b) > len(a) ? b : a);
+    const marks = [last[1] + 1e6, held[1] + 59e6, (SECS - 0.01) * 1e6], at = [0, 0, 0], dry = [];
+    let runs = 0;
+    const {out, stats} = play(SECS, {ms, red, netMs: 4, jitterMs: 0.25, ppm: 50, stalls: st, watch: (now, p) => {
+      if (p.stats.underruns > runs) { runs = p.stats.underruns; dry.push(now); }
+      marks.forEach((m, k) => { if (Math.abs(now - m) < 1400) at[k] = p.target / 1000; });
+    }});
+    const c = crackles(out);
+    // The detector's blocks are 1 ms from a second after the sound began.
+    const first = out.findIndex(v => Math.abs(v) > 0.05) / 48;
+    const strayClicks = c.events.filter(e => !inRecord((first + 1000 + +e.split(' at ')[1].split(' ')[0]) * 1000));
+    const name = `${JSON.stringify(stats)} target ${at.map(t => t.toFixed(1))} dry at ${dry} stray ${strayClicks}`;
+    assert.deepEqual(dry.filter(t => !inRecord(t)), [], name);
+    assert.ok(stats.underruns <= st.filter((s, i) => record(i)).length, name);
+    assert.deepEqual(strayClicks, [], name);
+    assert.ok(at[0] * 1000 > len(held) && at[0] * 1000 < len(held) + ms * 1000 + 15000 + (red ? 20000 : 0), name);
+    assert.ok(at[1] * 1000 > len(held), name);
+    assert.ok(at[2] < at[1] - 50, name);
+  });
+}
 
 test('a new stream (reset) starts the playout over', () => {
   const {p} = playout();
