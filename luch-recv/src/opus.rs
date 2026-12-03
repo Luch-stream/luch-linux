@@ -43,6 +43,26 @@ fn lib() -> Option<&'static Lib> {
     .as_ref()
 }
 
+/// The samples a channel at 48 kHz in an Opus packet, from its TOC byte and frame count (RFC 6716 3.1), without
+/// decoding it: 2.5 to 120 ms. None for a packet that does not say.
+pub fn packet_samples(p: &[u8]) -> Option<usize> {
+    let toc = *p.first()?;
+    let config = toc >> 3;
+    // Per frame, in 48 kHz samples: SILK 10/20/40/60 ms, hybrid 10/20 ms, CELT 2.5/5/10/20 ms.
+    let per = match config {
+        0..=11 => [480, 960, 1920, 2880][config as usize % 4],
+        12..=15 => [480, 960][config as usize % 2],
+        _ => [120, 240, 480, 960][config as usize % 4],
+    };
+    let frames = match toc & 3 {
+        0 => 1,
+        1 | 2 => 2,
+        _ => (*p.get(1)? & 0x3f) as usize,
+    };
+    let n = per * frames;
+    (frames > 0 && n <= 5_760).then_some(n)
+}
+
 /// Whether Opus can be decoded here.
 pub fn available() -> bool {
     lib().is_some()
@@ -69,6 +89,10 @@ impl Decoder {
         Ok(Decoder { lib, st, channels })
     }
 
+    pub fn channels(&self) -> usize {
+        self.channels
+    }
+
     /// Decodes `packet` into `out` (interleaved, its length a whole number of frames), or with None conceals a packet
     /// that never came, as long as `out`. Returns the frames written.
     pub fn decode(&mut self, packet: Option<&[u8]>, out: &mut [i16]) -> Result<usize, String> {
@@ -91,5 +115,88 @@ impl Drop for Decoder {
     fn drop(&mut self) {
         // SAFETY: made by opus_decoder_create, destroyed once.
         unsafe { (self.lib.destroy)(self.st) }
+    }
+}
+
+/// An encoder, as Luch's senders set it up (CELT only, the lowest delay): for the tests, the sender's side of a
+/// stream of any frame length.
+#[cfg(test)]
+pub struct Encoder {
+    st: *mut c_void,
+    encode: unsafe extern "C" fn(*mut c_void, *const i16, c_int, *mut c_uchar, i32) -> i32,
+    destroy: Destroy,
+    channels: usize,
+}
+
+#[cfg(test)]
+impl Encoder {
+    pub fn new(rate: u32, channels: usize) -> Result<Encoder, String> {
+        type Create = unsafe extern "C" fn(i32, c_int, c_int, *mut c_int) -> *mut c_void;
+        lib().ok_or("no libopus")?;
+        // SAFETY: as in `lib`: libopus's documented C signatures, the handle never closed.
+        unsafe {
+            let h = libc::dlopen(c"libopus.so.0".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+            let sym = |n: &std::ffi::CStr| {
+                let p = libc::dlsym(h, n.as_ptr());
+                (!p.is_null()).then_some(p).ok_or("no opus encoder")
+            };
+            let create: Create = std::mem::transmute(sym(c"opus_encoder_create")?);
+            type Encode =
+                unsafe extern "C" fn(*mut c_void, *const i16, c_int, *mut c_uchar, i32) -> i32;
+            let encode = std::mem::transmute::<*mut c_void, Encode>(sym(c"opus_encode")?);
+            let destroy: Destroy = std::mem::transmute(sym(c"opus_encoder_destroy")?);
+            let mut err: c_int = 0;
+            // OPUS_APPLICATION_RESTRICTED_LOWDELAY.
+            let st = create(rate as i32, channels as c_int, 2051, &mut err);
+            if st.is_null() || err != 0 {
+                return Err(format!("opus_encoder_create: {err}"));
+            }
+            Ok(Encoder {
+                st,
+                encode,
+                destroy,
+                channels,
+            })
+        }
+    }
+
+    /// One packet of all of `pcm` (interleaved; 2.5 to 60 ms of it).
+    pub fn encode(&mut self, pcm: &[i16]) -> Vec<u8> {
+        let mut out = vec![0u8; 4_000];
+        let frames = (pcm.len() / self.channels) as c_int;
+        // SAFETY: `pcm` holds `frames` frames; `out` is as long as said.
+        let n = unsafe { (self.encode)(self.st, pcm.as_ptr(), frames, out.as_mut_ptr(), 4_000) };
+        assert!(n > 0, "opus_encode: {n}");
+        out.truncate(n as usize);
+        out
+    }
+}
+
+#[cfg(test)]
+impl Drop for Encoder {
+    fn drop(&mut self) {
+        // SAFETY: made by opus_encoder_create, destroyed once.
+        unsafe { (self.destroy)(self.st) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each frame length a sender may use, read back from the packet itself.
+    #[test]
+    fn a_packet_says_how_long_it_is() {
+        let Ok(mut enc) = Encoder::new(48_000, 2) else {
+            eprintln!("no libopus here");
+            return;
+        };
+        for n in [120, 240, 480, 960, 1_920, 2_880] {
+            let p = enc.encode(&vec![0i16; n * 2]);
+            assert_eq!(packet_samples(&p), Some(n), "{n}");
+        }
+        assert_eq!(packet_samples(&[]), None);
+        // Code 3 with no frames.
+        assert_eq!(packet_samples(&[0xfb, 0x00]), None);
     }
 }
