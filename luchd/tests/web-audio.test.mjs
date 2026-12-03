@@ -184,13 +184,16 @@ function rng(seed) {
 
 // The sender's 997 Hz tone through a network (loss, jitter, reorder) with its clock `ppm` off, played for `secs`.
 // `pairs`: frames sent two at a time every 10 ms, as a sound card hands them out. `lateMs`: the sender's timer, each
-// send up to that late (uniformly, never before the one before it), `per` frames a send, `netMs` on the way.
+// send up to that late (uniformly, never before the one before it), `per` frames a send, `netMs` on the way. `ms`:
+// the frames' length (start.audio.frame_ms), with the copies a sender puts in for it.
 function play(secs, {ppm = 0, loss = 0, jitterMs = 0, seed = 7, red = false, pairs = false, lateMs = 0, per = 1,
-                     netMs = 5} = {}) {
+                     netMs = 5, ms = 5} = {}) {
   const {p, context} = playout();
   const rand = rng(seed), out = [], pending = [];
   const post = data => p.port.onmessage({data});
-  const sendEvery = 5000 * (1 - ppm * 1e-6);    // the sender's 5 ms, by our clock
+  if (ms !== 5) post({frameMs: ms});
+  const frames = ms * 48, us = ms * 1000, backs = ms <= 5 ? [2, 4] : ms <= 10 ? [1, 2] : [1];
+  const sendEvery = us * (1 - ppm * 1e-6);      // the sender's frame, by our clock
   let nextSend = 0, seq = 0, sentAt = 0;
   for (let n = 0; n * 128 < secs * 48000; n++) {
     const now = n * 128 / 48000 * 1e6;
@@ -201,7 +204,7 @@ function play(secs, {ppm = 0, loss = 0, jitterMs = 0, seed = 7, red = false, pai
           const u = rand(), pareto = (Math.pow(1 - u, -1 / 3) - 1.5) / 0.866;  // α 3, mean 0, sd 1
           const held = pairs && seq % 2 === 0 ? sendEvery : 0;  // the first of a pair waits for the second
           const at = sentAt + held + k * 30 + Math.max(0, netMs * 1000 + pareto * jitterMs * 1000);
-          pending.push({at, seq, pcm: tone(seq * 240)});
+          pending.push({at, seq, pcm: tone(seq * frames, frames)});
         }
         seq++;
       }
@@ -211,11 +214,11 @@ function play(secs, {ppm = 0, loss = 0, jitterMs = 0, seed = 7, red = false, pai
     while (pending.length && pending[0].at <= now) {
       const d = pending.shift();
       context.currentTime = now / 1e6;
-      post({seq: d.seq, pts: d.seq * 5000, pcm: d.pcm});
-      // Its copies of frames n−2 and n−4, as luchd sends them.
-      for (const back of red ? [2, 4] : []) {
+      post({seq: d.seq, pts: d.seq * us, pcm: d.pcm});
+      // Its copies (of frames n−2 and n−4 with 5 ms frames), as luchd sends them.
+      for (const back of red ? backs : []) {
         const s = d.seq - back;
-        if (s >= 0) post({seq: s, pts: s * 5000, pcm: tone(s * 240), back: back * 5000});
+        if (s >= 0) post({seq: s, pts: s * us, pcm: tone(s * frames, frames), back: back * us});
       }
     }
     context.currentTime = now / 1e6; context.currentFrame = n * 128;
@@ -226,9 +229,9 @@ function play(secs, {ppm = 0, loss = 0, jitterMs = 0, seed = 7, red = false, pai
   return {out, stats: p.playout.report()};
 }
 
-function tone(from) {
-  const f = new Float32Array(480);
-  for (let i = 0; i < 240; i++) f[i * 2] = f[i * 2 + 1] = Math.sin((from + i) * 2 * Math.PI * 997 / 48000) * 0.5;
+function tone(from, n = 240) {
+  const f = new Float32Array(n * 2);
+  for (let i = 0; i < n; i++) f[i * 2] = f[i * 2 + 1] = Math.sin((from + i) * 2 * Math.PI * 997 / 48000) * 0.5;
   return f;
 }
 
@@ -387,5 +390,67 @@ for (const loss of [0.05, 0.1]) for (const jitterMs of [0, 10]) for (const red o
     assert.equal(stats.resyncs, 0, name);
     assert.deepEqual(c.events.filter(e => !e.startsWith('dip')), [], name);
     assert.ok(c.worstPhase < 0.02, name);
+  });
+}
+
+// ---- packets longer than 5 ms (a Mac sends 20 ms Opus) ----
+
+test('a 20 ms Opus packet goes to the playout whole, not its first 5 ms; PCM of any length too', async () => {
+  const r = receiver();
+  const decoders = [];
+  r.context.window.AudioDecoder = r.context.AudioDecoder = class {
+    constructor(o) { this.o = o; this.state = 'unconfigured'; decoders.push(this); }
+    configure(c) { this.c = c; this.state = 'configured'; }
+    decode(chunk) { this.chunk = chunk; }
+  };
+  r.run('reset()');
+  r.run(`ctrl({t: 'start', audio: {codec: 'audio/opus', frame_ms: 20}})`);
+  await r.run('playerLoading');
+  await new Promise(done => setTimeout(done, 0));
+  assert.deepEqual(r.posted.map(m => m.frameMs), [20], 'the playout is told the frames\' length');
+  const head = new Uint8Array(24 + 19);
+  head[0] = 2; head[1] = 2; head[19] = 19;
+  r.run('media')(head);
+  const pkt = new Uint8Array(24 + 10);
+  pkt[0] = 2; pkt[11] = 9; pkt[15] = 0x10; pkt[19] = 10;
+  r.run('media')(pkt);
+  decoders[0].o.output({numberOfFrames: 960, numberOfChannels: 2, timestamp: decoders[0].chunk.timestamp,
+    close() {}, copyTo: (dst, {planeIndex}) => dst.fill(planeIndex ? -0.25 : 0.5)});
+  const m = r.posted.at(-1);
+  assert.equal(m.pcm.length, 1920);
+  assert.deepEqual([m.pcm[1918], m.pcm[1919]], [0.5, -0.25]);
+  assert.equal(r.run('pcmOf')(new Uint8Array(1920)).length, 960, '10 ms of PCM');
+});
+
+for (const ms of [10, 20, 40]) {
+  test(`${ms} ms packets on a little jitter, the clock 100 ppm off: the tone untouched, no longer a wait`, () => {
+    const {out, stats} = play(10, {ms, ppm: 100, jitterMs: 1}), five = play(10, {ppm: 100, jitterMs: 1}).stats;
+    const c = crackles(out), name = `${JSON.stringify(stats)} ${JSON.stringify(five)} ${c.events.slice(0, 5)}`;
+    assert.deepEqual(c.events, [], name);
+    assert.equal(stats.underruns + stats.resyncs, 0, name);
+    // The audio thread sees arrivals a block (2.7 ms) at a time: now and then one is a little late at the start.
+    assert.ok(stats.plc <= 3, name);
+    // The wait of 5 ms packets on the same network: never a packet's length more.
+    assert.ok(stats.target_ms < five.target_ms + 3, name);
+  });
+
+  test(`${ms} ms packets on a bad network (1 % lost, 5 ms of jitter): never dry, no step in phase`, () => {
+    const {out, stats} = play(30, {ms, ppm: 200, loss: 0.01, jitterMs: 5});
+    const c = crackles(out), name = `${JSON.stringify(stats)} worst ${c.worstPhase.toFixed(3)} ${c.events.slice(0, 5)}`;
+    assert.equal(stats.underruns + stats.resyncs, 0, name);
+    assert.ok(stats.plc > 0, name);
+    // A dip is a concealment past 20 ms (one lost 40 ms packet, two 20 ms ones in a row) fading.
+    assert.deepEqual(c.events.filter(e => !e.startsWith('dip')), [], name);
+  });
+
+  test(`${ms} ms packets, 2 % lost, with copies: played from the copies, no crackle`, () => {
+    const plain = play(30, {ms, loss: 0.02, jitterMs: 2});
+    const {out, stats} = play(30, {ms, loss: 0.02, jitterMs: 2, red: true});
+    const c = crackles(out), name = `${JSON.stringify(stats)} ${JSON.stringify(plain.stats)} ${c.events.slice(0, 5)}`;
+    // The first loss comes before the wait covers its copy: concealed, and 40 ms of it fade past 20 ms (a dip).
+    assert.deepEqual(c.events.filter(e => ms < 40 || !e.startsWith('dip')), [], name);
+    assert.ok(stats.repaired > 30000 / ms * 0.01, name);
+    assert.ok(stats.plc * 5 < plain.stats.plc, name);
+    assert.equal(stats.underruns + stats.resyncs, 0, name);
   });
 }
