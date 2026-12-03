@@ -6,7 +6,9 @@ pub mod dac;
 pub mod desktop;
 pub mod gate;
 pub mod input;
+pub mod opus;
 pub mod player;
+pub mod playout;
 pub mod session;
 pub mod tls;
 
