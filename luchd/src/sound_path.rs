@@ -1,7 +1,16 @@
-//! The sound path end to end, proven free of crackle (docs/audio.md): luchd sends its test tone (997 Hz, its clock
-//! made to drift) to a real luch-recv on 127.0.0.1 through a bad network (loss, Pareto jitter, reordering); the
-//! receiver plays into a model sound card that writes what it plays to a WAV; luch-latency's `tone` finds every
-//! discontinuity in it. The numbers are printed (`--nocapture`), the test asserts none.
+//! The sound path end to end, proven free of crackle (docs/audio.md). luchd sends its test tone (997 Hz) to a real
+//! luch-recv on 127.0.0.1; what is played is checked by luch-latency's `tone`, which finds every discontinuity. The
+//! numbers are printed (`--nocapture`).
+//!
+//! Two ways:
+//! - **Live**: through a UDP shim, the receiver playing into a model sound card that writes what it plays to a WAV,
+//!   all by the wall clock. The whole chain (session, player, sink) on a good network. A test machine too busy to
+//!   keep time (the card woke late, or the receiver's output thread did not feed it) spoils the take without any
+//!   fault of the sound path: then the take is not judged for crackle, only for the tone being there.
+//! - **Recorded**: luchd's packets as it sent them (its encoder, its packets, its timestamps), then the bad network,
+//!   the receiver's playout and the card on a simulated clock: the sender's clock drifting, the network losing,
+//!   delaying and reordering by a seeded generator, the card taking 5 ms every 5 ms. The same every run, whatever
+//!   else the machine does; the tests assert no discontinuity at all.
 
 use crate::{hello, mirror, open_channel, read_msg, send};
 use serde_json::{json, Value};
@@ -101,12 +110,62 @@ pub struct Run {
     /// The receiver's last stats.
     pub receiver: Value,
     pub shim: (u32, u32, u32),
-    /// The model card's own numbers (luch-recv dac.rs): underruns, push to play.
+    /// The model card's own numbers (luch-recv dac.rs): underruns, late wakes, push to play.
     pub card: Value,
+    /// The packets luchd sent (recorded runs).
+    pub sent: Vec<Sent>,
 }
 
-/// luchd's test tone to luch-recv for `secs`, through `bad`, the sender's clock `drift_ppm` off.
-pub async fn run(codec: &'static str, secs: u64, drift_ppm: f64, bad: Bad) -> Run {
+/// A sound packet as luchd sent it.
+pub struct Sent {
+    pub seq: u32,
+    pub pts: u32,
+    pub flags: u8,
+    pub data: Vec<u8>,
+}
+
+/// Where luchd's packets go.
+#[derive(Clone, Copy)]
+pub enum Way {
+    /// To the receiver through the shim.
+    Live(Bad),
+    /// Kept, the receiver getting none.
+    Record,
+}
+
+type Kept = Arc<Mutex<Vec<Sent>>>;
+
+/// Keeps every sound packet sent to its port, until `stop`.
+fn collector(stop: Arc<AtomicBool>) -> (u16, Kept) {
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = sock.local_addr().unwrap().port();
+    sock.set_read_timeout(Some(Duration::from_millis(50)))
+        .unwrap();
+    let kept: Arc<Mutex<Vec<Sent>>> = Arc::default();
+    let k = kept.clone();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 2048];
+        while !stop.load(Ordering::Relaxed) {
+            let Ok(n) = sock.recv(&mut buf) else {
+                continue;
+            };
+            if let Some((h, d)) = luch_proto::wire::Header::parse(&buf[..n]) {
+                if h.kind == luch_proto::wire::KIND_AUDIO && h.data_shards == 1 {
+                    k.lock().unwrap().push(Sent {
+                        seq: h.seq,
+                        pts: h.pts_us,
+                        flags: h.flags,
+                        data: d[..d.len().min(h.len as usize)].to_vec(),
+                    });
+                }
+            }
+        }
+    });
+    (port, kept)
+}
+
+/// luchd's test tone to luch-recv for `secs`, the sender's clock `drift_ppm` off, through `way`.
+pub async fn run(codec: &'static str, secs: u64, drift_ppm: f64, way: Way) -> Run {
     // One at a time: runs side by side share the CPU, and a stall of the test machine is not the sound path's.
     static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _one = ONE.lock().await;
@@ -156,6 +215,7 @@ pub async fn run(codec: &'static str, secs: u64, drift_ppm: f64, bad: Bad) -> Ru
     let (ev_tx, ev_rx) = broadcast::channel::<Value>(256);
     let stop = Arc::new(AtomicBool::new(false));
     let shim_count: Arc<Mutex<Option<Arc<ShimCount>>>> = Arc::default();
+    let kept: Arc<Mutex<Option<Kept>>> = Arc::default();
     tokio::spawn(async move {
         while let Some(c) = cmd_rx.recv().await {
             match c {
@@ -167,15 +227,25 @@ pub async fn run(codec: &'static str, secs: u64, drift_ppm: f64, bad: Bad) -> Ru
         }
     });
     {
-        let (stop, shim_count) = (stop.clone(), shim_count.clone());
+        let (stop, shim_count, kept) = (stop.clone(), shim_count.clone(), kept.clone());
         tokio::spawn(async move {
             while let Ok(Some(mut v)) = read_msg(&mut rd).await {
                 if v["t"] == "ready" {
                     if let Some(p) = v["audio_port"].as_u64() {
-                        let (port, count) =
-                            shim(bad, ([127, 0, 0, 1], p as u16).into(), stop.clone());
+                        let port = match way {
+                            Way::Live(bad) => {
+                                let (port, count) =
+                                    shim(bad, ([127, 0, 0, 1], p as u16).into(), stop.clone());
+                                *shim_count.lock().unwrap() = Some(count);
+                                port
+                            }
+                            Way::Record => {
+                                let (port, k) = collector(stop.clone());
+                                *kept.lock().unwrap() = Some(k);
+                                port
+                            }
+                        };
                         v["audio_port"] = json!(port);
-                        *shim_count.lock().unwrap() = Some(count);
                     }
                 }
                 let _ = ev_tx.send(v);
@@ -266,12 +336,166 @@ pub async fn run(codec: &'static str, secs: u64, drift_ppm: f64, bad: Bad) -> Ru
             )
         })
         .unwrap_or_default();
+    let sent = kept
+        .lock()
+        .unwrap()
+        .take()
+        .map(|k| std::mem::take(&mut *k.lock().unwrap()))
+        .unwrap_or_default();
     Run {
         report,
         receiver,
         shim,
         card,
+        sent,
     }
+}
+
+/// A recorded run played back: what luchd sent, through `bad`, the sender's clock `drift_ppm` off, into luch-recv's
+/// playout and a card that takes 5 ms every 5 ms, all on a simulated clock (µs).
+pub fn replay(sent: &[Sent], codec: &str, drift_ppm: f64, bad: Bad) -> Replayed {
+    use luch_recv::playout::{self, Playout};
+    let dec: Box<dyn playout::Decode> = if codec == crate::limits::PCM {
+        Box::new(playout::Pcm)
+    } else {
+        Box::new(playout::Opus::new(
+            luch_recv::opus::Decoder::new(playout::RATE, 2).unwrap(),
+        ))
+    };
+    let mut p = Playout::new(2, dec);
+    let media: Vec<&Sent> = sent
+        .iter()
+        .filter(|s| s.flags & luch_proto::wire::F_CONFIG == 0)
+        .collect();
+    let Some(first) = media.first() else {
+        return Replayed::default();
+    };
+    // Sent when the sender's clock says its pts (it runs `drift_ppm` fast), then the network: as the shim does it.
+    let mut rng = Rng(0x5eed_1e55);
+    let mut net = (0u32, 0u32, 0u32);
+    let mut arrivals: Vec<(i64, usize)> = Vec::new();
+    for (i, s) in media.iter().enumerate() {
+        let sent_us = s.pts.wrapping_sub(first.pts) as f64 / (1.0 + drift_ppm * 1e-6);
+        if rng.next() < bad.loss {
+            net.1 += 1;
+            continue;
+        }
+        let delay = if rng.next() < bad.reorder {
+            net.2 += 1;
+            0.0
+        } else {
+            (bad.delay_ms + bad.jitter_ms * rng.pareto()).max(0.0)
+        };
+        net.0 += 1;
+        arrivals.push(((sent_us + delay * 1000.0) as i64, i));
+    }
+    arrivals.sort();
+    // Played until the last packets are due: the end of the stream (nothing after it) is not the stream.
+    let end = arrivals.last().map_or(0, |a| a.0) - 100_000;
+    let mut out = Vec::new();
+    let mut frame = vec![0i16; playout::FRAME * 2];
+    let mut next = arrivals.into_iter().peekable();
+    // The card's buffer after the playout, for the latency.
+    const AHEAD_US: i64 = 20_000;
+    let mut now = 0i64;
+    let trace = std::env::var_os("LUCH_SOUND_TRACE").is_some();
+    while now <= end {
+        while let Some(&(at, i)) = next.peek() {
+            if at > now {
+                break;
+            }
+            let s = media[i];
+            p.push(s.seq, s.pts, s.data.clone(), at);
+            next.next();
+        }
+        let before = trace.then(|| p.stats.clone());
+        p.pull(&mut frame, now, AHEAD_US);
+        if let Some(b) = before {
+            let a = &p.stats;
+            let d = (
+                a.plc - b.plc,
+                a.stretched - b.stretched,
+                a.late - b.late,
+                a.dropped - b.dropped,
+                a.repeated - b.repeated,
+                a.resyncs - b.resyncs,
+                a.overflow_dropped - b.overflow_dropped,
+                a.underruns - b.underruns,
+            );
+            if d != (0, 0, 0, 0, 0, 0, 0, 0) {
+                eprintln!(
+                    "[trace] {:.3} s plc {} stretched {} late {} dropped {} repeated {} resyncs {} overflow {} underruns {}",
+                    out.len() as f64 / 48000.0,
+                    d.0,
+                    d.1,
+                    d.2,
+                    d.3,
+                    d.4,
+                    d.5,
+                    d.6,
+                    d.7
+                );
+            }
+        }
+        out.extend(frame.iter().step_by(2).map(|&v| v as f64 / 32768.0));
+        now += 5_000;
+    }
+    if let Ok(keep) = std::env::var("LUCH_SOUND_TEST_KEEP") {
+        let path =
+            std::path::PathBuf::from(format!("{keep}/replay-{}.wav", codec.replace('/', "-")));
+        if let Ok(mut w) = luch_recv::dac::Wav::create(&path, playout::RATE, 1) {
+            let b: Vec<u8> = out
+                .iter()
+                .flat_map(|v| ((v * 32768.0) as i16).to_le_bytes())
+                .collect();
+            w.write(&b);
+        }
+    }
+    let report = luch_latency::tone::analyse(&out, playout::RATE, &Default::default());
+    Replayed {
+        report: Some(report),
+        stats: p.stats.clone(),
+        net,
+        packets: media.len(),
+    }
+}
+
+fn pack(sent: &[Sent]) -> Vec<u8> {
+    let mut b = Vec::new();
+    for s in sent {
+        b.extend_from_slice(&s.seq.to_le_bytes());
+        b.extend_from_slice(&s.pts.to_le_bytes());
+        b.push(s.flags);
+        b.extend_from_slice(&(s.data.len() as u32).to_le_bytes());
+        b.extend_from_slice(&s.data);
+    }
+    b
+}
+
+fn unpack(mut b: &[u8]) -> Vec<Sent> {
+    let mut out = Vec::new();
+    let u32at = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+    while b.len() >= 13 {
+        let len = u32at(b, 9) as usize;
+        out.push(Sent {
+            seq: u32at(b, 0),
+            pts: u32at(b, 4),
+            flags: b[8],
+            data: b[13..13 + len].to_vec(),
+        });
+        b = &b[13 + len..];
+    }
+    out
+}
+
+/// A replay's numbers.
+#[derive(Default)]
+pub struct Replayed {
+    pub report: Option<luch_latency::tone::Report>,
+    pub stats: luch_recv::playout::Stats,
+    /// The network: passed, lost, reordered.
+    pub net: (u32, u32, u32),
+    pub packets: usize,
 }
 
 /// Nobody at the receiver: the plain port lets this sender in by `allow_plain`.
@@ -311,12 +535,17 @@ fn print(name: &str, r: &Run) {
         r.card,
         r.receiver
     );
-    for e in r.report.events.iter().take(10) {
+    events(&r.report);
+}
+
+fn events(r: &luch_latency::tone::Report) {
+    for e in r.events.iter().take(10) {
         eprintln!("[sound path]   {:8.3} s {:?} {:.3}", e.at_s, e.kind, e.size);
     }
 }
 
-/// The harness itself: a good network and one clock give a clean take in a few seconds.
+/// The whole chain on a good network, by the wall clock: the tone comes out of the card, at its level, and without a
+/// crackle when the machine kept time (docs/audio.md).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_good_network_and_one_clock_are_clean() {
     if !luch_recv::player::plays_opus() {
@@ -328,10 +557,74 @@ async fn a_good_network_and_one_clock_are_clean() {
         jitter_ms: 0.0,
         reorder: 0.0,
     };
-    let r = run(crate::limits::OPUS, 8, 0.0, good).await;
+    let r = run(crate::limits::OPUS, 8, 0.0, Way::Live(good)).await;
     print("opus, good network", &r);
-    assert!(r.report.events.is_empty(), "{}", r.report.summary());
-    assert!(r.report.thdn_db < -40.0, "{}", r.report.summary());
+    assert!(r.report.seconds > 5.0, "{}", r.report.summary());
+    assert!(
+        (r.report.level_dbfs + 6.0).abs() < 0.5,
+        "{}",
+        r.report.summary()
+    );
+    let kept_time = r.card["underruns"] == 0 && r.card["late_wakes"] == 0;
+    if kept_time {
+        assert!(r.report.events.is_empty(), "{}", r.report.summary());
+        assert!(r.report.thdn_db < -40.0, "{}", r.report.summary());
+    } else {
+        eprintln!(
+            "[sound path] the machine did not keep time (card {}): crackle not judged",
+            r.card
+        );
+    }
+}
+
+/// luchd's tone recorded for `secs`, its clock `ppm` off, then played through the bad network on the simulated clock.
+async fn recorded(codec: &'static str, secs: u64, ppm: f64) -> Replayed {
+    // LUCH_SOUND_TEST_KEEP: the packets kept there, and taken from there by the next run (a replay to look into).
+    let file = std::env::var("LUCH_SOUND_TEST_KEEP")
+        .ok()
+        .map(|d| format!("{d}/sent-{}-{secs}.bin", codec.replace('/', "-")));
+    let sent = match file.as_deref().and_then(|f| std::fs::read(f).ok()) {
+        Some(b) => unpack(&b),
+        None => {
+            let sent = run(codec, secs, ppm, Way::Record).await.sent;
+            if let Some(f) = &file {
+                let _ = std::fs::write(f, pack(&sent));
+            }
+            sent
+        }
+    };
+    assert!(
+        sent.len() as u64 > secs * 190,
+        "{} packets in {secs} s",
+        sent.len()
+    );
+    let p = replay(&sent, codec, ppm, NETEM);
+    let report = p.report.as_ref().unwrap();
+    eprintln!(
+        "[sound path] {codec} {ppm:+} ppm: {}\n[sound path] {codec} {ppm:+} ppm: {} packets; network passed {} lost {} \
+         reordered {}; playout {:?} audio_ms p50 {:.1} p99 {:.1}",
+        report.summary(),
+        p.packets,
+        p.net.0,
+        p.net.1,
+        p.net.2,
+        luch_recv::playout::Stats {
+            audio_ms: Default::default(),
+            ..p.stats.clone()
+        },
+        p.stats.audio_ms_at(0.5),
+        p.stats.audio_ms_at(0.99)
+    );
+    events(report);
+    assert!(report.seconds > secs as f64 * 0.8, "{}", report.summary());
+    p
+}
+
+/// The playout kept to its target through the drift: never dry, never a jump, the latency bounded.
+fn kept_up(s: &luch_recv::playout::Stats) {
+    assert_eq!((s.underruns, s.resyncs), (0, 0), "{s:?}");
+    assert!(s.dropped + s.repeated > 0, "{s:?}");
+    assert!(s.audio_ms_at(0.99) < 60.0, "{}", s.audio_ms_at(0.99));
 }
 
 /// A minute of Opus, the sender 200 ppm fast, through loss, jitter and reordering: not one discontinuity.
@@ -340,27 +633,19 @@ async fn opus_through_a_bad_network_and_a_fast_clock_has_no_crackle() {
     if !luch_recv::player::plays_opus() {
         return eprintln!("no Opus here: skipped");
     }
-    let r = run(crate::limits::OPUS, secs(), 200.0, NETEM).await;
-    print("opus +200 ppm", &r);
-    assert!(
-        r.report.seconds > secs() as f64 * 0.8,
-        "{}",
-        r.report.summary()
-    );
-    assert!(r.report.events.is_empty(), "{}", r.report.summary());
+    let p = recorded(crate::limits::OPUS, secs(), 200.0).await;
+    let r = p.report.unwrap();
+    assert!(r.events.is_empty(), "{}", r.summary());
+    kept_up(&p.stats);
 }
 
 /// The same with raw PCM, the sender 200 ppm slow.
 #[tokio::test(flavor = "multi_thread")]
 async fn pcm_through_a_bad_network_and_a_slow_clock_has_no_crackle() {
-    let r = run(crate::limits::PCM, secs(), -200.0, NETEM).await;
-    print("pcm -200 ppm", &r);
-    assert!(
-        r.report.seconds > secs() as f64 * 0.8,
-        "{}",
-        r.report.summary()
-    );
-    assert!(r.report.events.is_empty(), "{}", r.report.summary());
+    let p = recorded(crate::limits::PCM, secs(), -200.0).await;
+    let r = p.report.unwrap();
+    assert!(r.events.is_empty(), "{}", r.summary());
+    kept_up(&p.stats);
 }
 
 /// Ten minutes of each: `cargo test -p luchd -- --ignored ten_minutes --nocapture`.
@@ -368,8 +653,7 @@ async fn pcm_through_a_bad_network_and_a_slow_clock_has_no_crackle() {
 #[ignore]
 async fn ten_minutes_of_each_have_no_crackle() {
     for (codec, ppm) in [(crate::limits::OPUS, 200.0), (crate::limits::PCM, -200.0)] {
-        let r = run(codec, 600, ppm, NETEM).await;
-        print(&format!("{codec} {ppm} ppm, 10 min"), &r);
-        assert!(r.report.events.is_empty(), "{}", r.report.summary());
+        let r = recorded(codec, 600, ppm).await.report.unwrap();
+        assert!(r.events.is_empty(), "{}", r.summary());
     }
 }

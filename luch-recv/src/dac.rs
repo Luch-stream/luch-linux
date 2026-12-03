@@ -72,6 +72,8 @@ pub struct Played {
     /// 5 ms periods it played, and those it found (partly) empty.
     pub periods: AtomicU32,
     pub underruns: AtomicU32,
+    /// Periods it took more than a period late: the machine did not let it keep time (a busy test machine).
+    pub late_wakes: AtomicU32,
     /// Each period's first sample: how long from its push into the pipeline (its buffer's timestamp, the running time
     /// it was pushed at) to being played, in ms.
     pub latency_ms: Mutex<Vec<f32>>,
@@ -88,9 +90,11 @@ impl Played {
                 .unwrap_or(0.0)
         };
         format!(
-            "{{\"periods\":{},\"underruns\":{},\"push_to_play_ms_p50\":{:.1},\"push_to_play_ms_p99\":{:.1}}}",
+            "{{\"periods\":{},\"underruns\":{},\"late_wakes\":{},\"push_to_play_ms_p50\":{:.1},\
+             \"push_to_play_ms_p99\":{:.1}}}",
             self.periods.load(Ordering::Relaxed),
             self.underruns.load(Ordering::Relaxed),
+            self.late_wakes.load(Ordering::Relaxed),
             q(0.5),
             q(0.99)
         )
@@ -218,8 +222,12 @@ fn model_card(card: gst_app::AppSink, mut wav: Wav, stop: &AtomicBool, played: &
         played.periods.fetch_add(1, Ordering::Relaxed);
         n += 1;
         let next = start + Duration::from_micros(5_000 * n as u64);
-        if let Some(wait) = next.checked_duration_since(Instant::now()) {
-            std::thread::sleep(wait);
+        match next.checked_duration_since(Instant::now()) {
+            Some(wait) => std::thread::sleep(wait),
+            None if Instant::now() - next > Duration::from_millis(5) => {
+                played.late_wakes.fetch_add(1, Ordering::Relaxed);
+            }
+            None => {}
         }
     }
 }
