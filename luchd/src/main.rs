@@ -2216,7 +2216,7 @@ fn start_tray(conn: &Connection, st: Shared, tvs: Arc<tv::Tvs>) {
     let what = move || shown(st.clone(), tvs.clone());
     let bus = conn.clone();
     let window = move || window_installed(bus.clone());
-    tokio::spawn(tray::run(what, window, asked, update::locale()));
+    tokio::spawn(tray::run(what, window, asked, update::message_locale()));
     let conn = conn.clone();
     tokio::spawn(async move {
         while let Some(ask) = asks.recv().await {
