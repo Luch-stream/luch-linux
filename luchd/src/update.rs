@@ -151,13 +151,35 @@ pub fn kind() -> Kind {
     kind_of(&exe, m.as_deref(), Path::new("/"))
 }
 
-/// Russian for a Russian desktop, English otherwise (as the GNOME extension).
-pub fn ru() -> bool {
+/// The desktop's language, as the environment names it ("uk_UA.UTF-8"); empty without one.
+pub fn locale() -> String {
     ["LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE"]
         .iter()
         .filter_map(|k| std::env::var(k).ok())
         .find(|v| !v.is_empty())
-        .is_some_and(|v| v.starts_with("ru"))
+        .unwrap_or_default()
+}
+
+/// The language of messages as gettext picks it: LANGUAGE (the desktop's choice of language, which may differ from
+/// its formats) unless the locale is plain C, else the locale.
+pub fn message_locale() -> String {
+    message_locale_from(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
+}
+
+fn message_locale_from(var: impl Fn(&str) -> Option<String>) -> String {
+    let locale = ["LC_ALL", "LC_MESSAGES", "LANG"]
+        .iter()
+        .find_map(|k| var(k))
+        .unwrap_or_default();
+    match var("LANGUAGE") {
+        Some(language) if locale != "C" && locale != "POSIX" => language,
+        _ => locale,
+    }
+}
+
+/// Russian for a Russian desktop, English otherwise (as the GNOME extension).
+pub fn ru() -> bool {
+    locale().starts_with("ru")
 }
 
 /// What the latest release offers for this computer.
@@ -694,5 +716,23 @@ mod tests {
         assert!(err.contains("does not match"), "{err}");
         assert!(!path.exists(), "a file that does not match is not kept");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn messages_follow_the_chosen_language_not_the_formats() {
+        let from = |vars: &[(&str, &str)]| {
+            message_locale_from(|k| {
+                vars.iter()
+                    .find(|(name, _)| *name == k)
+                    .map(|(_, v)| v.to_string())
+            })
+        };
+        assert_eq!(
+            from(&[("LANG", "en_US.UTF-8"), ("LANGUAGE", "uk:en")]),
+            "uk:en"
+        );
+        assert_eq!(from(&[("LANG", "uk_UA.UTF-8")]), "uk_UA.UTF-8");
+        assert_eq!(from(&[("LC_ALL", "C"), ("LANGUAGE", "uk")]), "C");
+        assert_eq!(from(&[]), "");
     }
 }

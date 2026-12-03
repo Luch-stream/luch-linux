@@ -1,0 +1,461 @@
+//! The tray icon (StatusNotifierItem): there while something is shown for someone, whoever started it, with a way to
+//! stop it and, where Luch's window is installed, to open it. Nothing of luchd's state is kept here: [`run`] asks what is
+//! shown whenever [`changed`] says something may have changed, and hands back what the person asked for.
+
+use std::future::Future;
+
+use ksni::{menu::StandardItem, MenuItem, ToolTip, TrayMethods};
+use tokio::sync::{mpsc, Notify};
+
+/// One show: a receiver, or the receivers of a group.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Show {
+    /// Whom to stop; any member stands for a group.
+    pub id: String,
+    pub name: String,
+    /// This computer's screen or sound (`StopMirror`), else a file the receiver holds (`StopCast`).
+    pub screen: bool,
+}
+
+/// What the person asked the icon for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Asked {
+    Stop(Show),
+    /// Open Luch's window; with the tray's token for it to come to the front, where the tray gave one.
+    Open(Option<String>),
+}
+
+static CHANGED: Notify = Notify::const_new();
+
+/// What is shown may have changed.
+pub fn changed() {
+    CHANGED.notify_one();
+}
+
+/// Whether an icon belongs here. GNOME has no tray of its own and Luch's menu in its top bar; a Flatpak may not own
+/// the item's bus name, and comes with a widget of its own.
+pub fn wanted(desktop: &str, flatpak: bool) -> bool {
+    let named: Vec<String> = desktop.split(':').map(str::to_ascii_lowercase).collect();
+    // Budgie and GNOME Flashback call themselves GNOME too, but have a tray and no GNOME Shell.
+    let shell = named.iter().any(|d| d == "gnome")
+        && !named
+            .iter()
+            .any(|d| d == "budgie" || d.starts_with("gnome-flashback"));
+    !flatpak && !shell
+}
+
+/// The menu's words, in the desktop's language.
+struct Words {
+    showing_on: &'static str,
+    stop: &'static str,
+    stop_on: &'static str,
+    stop_all: &'static str,
+    open: &'static str,
+}
+
+fn words(locale: &str) -> Words {
+    if locale.starts_with("uk") {
+        Words {
+            showing_on: "Показ на {}",
+            stop: "Зупинити показ",
+            stop_on: "Зупинити показ на {}",
+            stop_all: "Зупинити все",
+            open: "Відкрити Luch",
+        }
+    } else if locale.starts_with("ru") {
+        Words {
+            showing_on: "Идёт показ на {}",
+            stop: "Остановить показ",
+            stop_on: "Остановить показ на {}",
+            stop_all: "Остановить всё",
+            open: "Открыть Luch",
+        }
+    } else {
+        Words {
+            showing_on: "Showing on {}",
+            stop: "Stop showing",
+            stop_on: "Stop showing on {}",
+            stop_all: "Stop all",
+            open: "Open Luch",
+        }
+    }
+}
+
+struct Tray {
+    shows: Vec<Show>,
+    words: Words,
+    /// Whether there is a window to open.
+    window: bool,
+    asked: mpsc::UnboundedSender<Asked>,
+}
+
+impl Tray {
+    fn headline(&self) -> String {
+        let names: Vec<&str> = self.shows.iter().map(|s| s.name.as_str()).collect();
+        self.words.showing_on.replace("{}", &names.join(", "))
+    }
+
+    /// A menu item that stops `shows`.
+    fn stops(label: String, shows: Vec<Show>) -> MenuItem<Tray> {
+        StandardItem {
+            // In a menu label a single underscore marks the next letter as the access key and is not shown.
+            label: label.replace('_', "__"),
+            activate: Box::new(move |tray: &mut Tray| {
+                for show in &shows {
+                    // The receiving end lives as long as luchd.
+                    let _ = tray.asked.send(Asked::Stop(show.clone()));
+                }
+            }),
+            ..Default::default()
+        }
+        .into()
+    }
+
+    fn open(&self) {
+        if self.window {
+            let token = ksni::current_xdg_activation_token();
+            let _ = self.asked.send(Asked::Open(token));
+        }
+    }
+
+    /// The items for what is shown: one show named with its Stop, or a Stop each and one for all.
+    fn show_items(&self) -> Vec<MenuItem<Self>> {
+        if let [only] = self.shows.as_slice() {
+            let headline = StandardItem {
+                label: self.headline().replace('_', "__"),
+                enabled: false,
+                ..Default::default()
+            };
+            return vec![
+                headline.into(),
+                Tray::stops(self.words.stop.into(), vec![only.clone()]),
+            ];
+        }
+        let mut items: Vec<MenuItem<Self>> = self
+            .shows
+            .iter()
+            .map(|s| {
+                let label = self.words.stop_on.replace("{}", &s.name);
+                Tray::stops(label, vec![s.clone()])
+            })
+            .collect();
+        items.push(MenuItem::Separator);
+        items.push(Tray::stops(self.words.stop_all.into(), self.shows.clone()));
+        items
+    }
+}
+
+impl ksni::Tray for Tray {
+    /// A click on the icon opens the window, as other icons do; the menu is on the other button.
+    fn activate(&mut self, _x: i32, _y: i32) {
+        self.open();
+    }
+
+    fn id(&self) -> String {
+        "luch".into()
+    }
+
+    fn title(&self) -> String {
+        "Luch".into()
+    }
+
+    // The app's icon, as install.sh and the packages install it.
+    fn icon_name(&self) -> String {
+        "luch".into()
+    }
+
+    fn tool_tip(&self) -> ToolTip {
+        ToolTip {
+            title: "Luch".into(),
+            // The description may hold markup, and receivers name themselves.
+            description: self
+                .headline()
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;"),
+            ..Default::default()
+        }
+    }
+
+    fn menu(&self) -> Vec<MenuItem<Self>> {
+        let mut items = self.show_items();
+        if self.window {
+            items.push(MenuItem::Separator);
+            let open = StandardItem {
+                label: self.words.open.into(),
+                activate: Box::new(|tray: &mut Tray| tray.open()),
+                ..Default::default()
+            };
+            items.push(open.into());
+        }
+        items
+    }
+}
+
+/// Keeps the icon for as long as luchd runs. Without a tray (none at all, or a panel that starts after luchd) nothing
+/// happens until one appears.
+pub async fn run<F, Fut, W, WFut>(
+    shown: F,
+    window: W,
+    asked: mpsc::UnboundedSender<Asked>,
+    locale: String,
+) where
+    F: Fn() -> Fut,
+    Fut: Future<Output = Vec<Show>>,
+    W: Fn() -> WFut,
+    WFut: Future<Output = bool>,
+{
+    let mut icon: Option<ksni::Handle<Tray>> = None;
+    loop {
+        CHANGED.notified().await;
+        let shows = shown().await;
+        if shows.is_empty() {
+            if let Some(handle) = icon.take() {
+                handle.shutdown().await;
+            }
+        } else if let Some(handle) = icon.as_ref().filter(|h| !h.is_closed()) {
+            handle.update(|tray| tray.shows = shows).await;
+        } else {
+            let tray = Tray {
+                shows,
+                words: words(&locale),
+                window: window().await,
+                asked: asked.clone(),
+            };
+            match tray.assume_sni_available(true).spawn().await {
+                Ok(handle) => icon = Some(handle),
+                Err(e) => eprintln!("[luchd] no tray icon: {e}"),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::HashMap,
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+
+    use zbus::zvariant::{OwnedValue, Structure, Value};
+
+    use super::*;
+
+    fn show(id: &str, name: &str) -> Show {
+        Show {
+            id: id.into(),
+            name: name.into(),
+            screen: true,
+        }
+    }
+
+    fn tray(locale: &str, shows: Vec<Show>) -> (Tray, mpsc::UnboundedReceiver<Asked>) {
+        let (asked, asks) = mpsc::unbounded_channel();
+        let tray = Tray {
+            shows,
+            words: words(locale),
+            window: false,
+            asked,
+        };
+        (tray, asks)
+    }
+
+    fn tray_with(name: &str) -> (Tray, mpsc::UnboundedReceiver<Asked>) {
+        tray("en", vec![show("a", name)])
+    }
+
+    /// The menu as text: a disabled line in brackets, a separator as "-".
+    fn lines(tray: &Tray) -> Vec<String> {
+        ksni::Tray::menu(tray)
+            .into_iter()
+            .map(|item| match item {
+                MenuItem::Standard(i) if !i.enabled => format!("[{}]", i.label),
+                MenuItem::Standard(i) => i.label,
+                MenuItem::Separator => "-".into(),
+                _ => "?".into(),
+            })
+            .collect()
+    }
+
+    fn click(tray: &mut Tray, line: usize) {
+        match ksni::Tray::menu(tray).swap_remove(line) {
+            MenuItem::Standard(item) => (item.activate)(tray),
+            _ => panic!("nothing to click in line {line}"),
+        }
+    }
+
+    #[test]
+    fn one_show_is_named_and_stopped_in_the_desktops_language() {
+        for (locale, headline, stop) in [
+            ("en_GB.UTF-8", "[Showing on TV]", "Stop showing"),
+            ("uk_UA.UTF-8", "[Показ на TV]", "Зупинити показ"),
+            ("ru_RU.UTF-8", "[Идёт показ на TV]", "Остановить показ"),
+            ("", "[Showing on TV]", "Stop showing"),
+        ] {
+            let (mut tray, mut stops) = tray(locale, vec![show("a", "TV")]);
+            assert_eq!(lines(&tray), [headline, stop], "{locale}");
+            click(&mut tray, 1);
+            assert_eq!(stops.try_recv(), Ok(Asked::Stop(show("a", "TV"))));
+        }
+    }
+
+    #[test]
+    fn several_shows_stop_one_by_one_or_all_at_once() {
+        let (a, b) = (show("a", "Hall"), show("b", "Bedroom"));
+        let (mut tray, mut stops) = tray("en", vec![a.clone(), b.clone()]);
+        assert_eq!(
+            lines(&tray),
+            [
+                "Stop showing on Hall",
+                "Stop showing on Bedroom",
+                "-",
+                "Stop all"
+            ]
+        );
+        click(&mut tray, 1);
+        assert_eq!(stops.try_recv(), Ok(Asked::Stop(b.clone())));
+        assert!(stops.try_recv().is_err());
+        click(&mut tray, 3);
+        assert_eq!(stops.try_recv(), Ok(Asked::Stop(a)));
+        assert_eq!(stops.try_recv(), Ok(Asked::Stop(b)));
+    }
+
+    #[test]
+    fn an_installed_window_opens_by_a_click_and_from_the_menu() {
+        let (mut tray, mut asks) = tray("uk", vec![show("a", "TV")]);
+        ksni::Tray::activate(&mut tray, 0, 0);
+        assert!(asks.try_recv().is_err(), "no window: nothing to open");
+
+        tray.window = true;
+        assert_eq!(
+            lines(&tray),
+            ["[Показ на TV]", "Зупинити показ", "-", "Відкрити Luch"]
+        );
+        ksni::Tray::activate(&mut tray, 0, 0);
+        click(&mut tray, 3);
+        assert_eq!(asks.try_recv(), Ok(Asked::Open(None)));
+        assert_eq!(asks.try_recv(), Ok(Asked::Open(None)));
+    }
+
+    #[test]
+    fn an_underscore_in_a_name_is_not_taken_for_an_access_key() {
+        let (tray, _stops) = tray("en", vec![show("a", "my_tv")]);
+        assert_eq!(lines(&tray)[0], "[Showing on my__tv]");
+        assert_eq!(ksni::Tray::tool_tip(&tray).description, "Showing on my_tv");
+        let (tray, _asked) = tray_with("<b>&</b>");
+        let told = ksni::Tray::tool_tip(&tray).description;
+        assert_eq!(told, "Showing on &lt;b&gt;&amp;&lt;/b&gt;");
+    }
+
+    /// A tray that only notes who registers with it.
+    struct Watcher(mpsc::UnboundedSender<String>);
+
+    #[zbus::interface(name = "org.kde.StatusNotifierWatcher")]
+    impl Watcher {
+        async fn register_status_notifier_item(&self, service: String) {
+            let _ = self.0.send(service);
+        }
+        #[zbus(property)]
+        async fn is_status_notifier_host_registered(&self) -> bool {
+            true
+        }
+        #[zbus(property)]
+        async fn protocol_version(&self) -> i32 {
+            0
+        }
+    }
+
+    async fn soon<T>(what: &str, f: impl Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(5), f)
+            .await
+            .unwrap_or_else(|_| panic!("no {what}"))
+    }
+
+    /// The icon as a panel meets it: it registers when something is shown, its menu stops the show, and it leaves.
+    /// Runs on the private bus of `dbus-run-session -- cargo test`; skipped where a real tray owns the name.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tray_gets_the_icon_while_something_is_shown() {
+        let (registered, mut items) = mpsc::unbounded_channel();
+        let Ok(builder) = zbus::connection::Builder::session() else {
+            return eprintln!("no session bus: skipped");
+        };
+        let panel = builder
+            .name("org.kde.StatusNotifierWatcher")
+            .unwrap()
+            .allow_name_replacements(false)
+            .replace_existing_names(false)
+            .serve_at("/StatusNotifierWatcher", Watcher(registered))
+            .unwrap()
+            .build()
+            .await;
+        let panel = match panel {
+            Ok(c) => c,
+            Err(zbus::Error::NameTaken) => return eprintln!("a tray owns the name: skipped"),
+            Err(e) => return eprintln!("no session bus ({e}): skipped"),
+        };
+
+        let shows = Arc::new(Mutex::new(vec![show("a", "TV")]));
+        let (stop, mut stops) = mpsc::unbounded_channel();
+        let read = shows.clone();
+        let icon = tokio::spawn(run(
+            move || std::future::ready(read.lock().unwrap().clone()),
+            || std::future::ready(false),
+            stop,
+            "en".into(),
+        ));
+        changed();
+        let item = soon("registration", items.recv()).await.unwrap();
+
+        let menu = zbus::Proxy::new(&panel, item.as_str(), "/MenuBar", "com.canonical.dbusmenu")
+            .await
+            .unwrap();
+        let reply = soon(
+            "menu",
+            menu.call_method("GetLayout", &(0i32, -1i32, Vec::<&str>::new())),
+        )
+        .await
+        .unwrap();
+        type Node = (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>);
+        let (_, (_, _, children)): (u32, Node) = reply.body().deserialize().unwrap();
+        let stop_item = children
+            .into_iter()
+            .filter_map(|child| Structure::try_from(child).ok())
+            .filter_map(|child| <(i32, HashMap<String, Value>, Vec<Value>)>::try_from(child).ok())
+            .find(|(_, props, _)| {
+                props
+                    .get("label")
+                    .is_some_and(|l| *l == Value::from("Stop showing"))
+            })
+            .expect("a Stop item")
+            .0;
+        menu.call_method("Event", &(stop_item, "clicked", Value::from(0i32), 0u32))
+            .await
+            .unwrap();
+        let asked = soon("stop", stops.recv()).await;
+        assert_eq!(asked, Some(Asked::Stop(show("a", "TV"))));
+
+        shows.lock().unwrap().clear();
+        changed();
+        let bus = zbus::fdo::DBusProxy::new(&panel).await.unwrap();
+        let name = zbus::names::BusName::try_from(item.as_str()).unwrap();
+        soon("goodbye", async {
+            while bus.name_has_owner(name.clone()).await.unwrap() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        icon.abort();
+    }
+
+    #[test]
+    fn gnome_and_flatpak_go_without() {
+        assert!(wanted("KDE", false));
+        assert!(wanted("", false));
+        assert!(wanted("Budgie:GNOME", false));
+        assert!(wanted("GNOME-Flashback:GNOME", false));
+        assert!(!wanted("GNOME", false));
+        assert!(!wanted("ubuntu:GNOME", false));
+        assert!(!wanted("KDE", true));
+    }
+}

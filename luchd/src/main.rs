@@ -22,6 +22,7 @@ mod quiet;
 mod report_send;
 mod reports;
 mod sync;
+mod tray;
 mod tv;
 mod update;
 mod volume;
@@ -97,6 +98,8 @@ struct State {
     playing: HashMap<String, Value>, // id -> last media_state of what it plays for us (PROTOCOL.md 4b)
     volumes: HashMap<String, Value>, // id -> the receiver's last {"level","muted"} (PROTOCOL.md 4e)
     docs: HashMap<String, (u64, u64)>, // id -> (page, pages) of the document it shows for us (4g)
+    /// Receivers holding a photo or a document of ours: they send no `media_state` for those.
+    stills: std::collections::HashSet<String>,
     /// Receivers we stopped: a report still on its way is no longer news, until the next media_ready.
     stopped: std::collections::HashSet<String>,
     /// Receivers asking for pairing: where the code typed here goes, and the state for Pairing (JSON).
@@ -735,6 +738,7 @@ impl Luch {
                     m.who.name
                 )));
             }
+            s.stills.remove(&id);
             s.mirrors.insert(id.clone(), ctl.clone());
             let (tx, rx) = tokio::sync::oneshot::channel();
             let _ = ctl.try_send(mirror::Ctl::Join(m, tx));
@@ -749,6 +753,7 @@ impl Luch {
             };
             if let Some(e) = failed {
                 self.st.lock().await.mirrors.remove(&id);
+                changed(conn).await;
                 return Err(fdo::Error::Failed(e));
             }
             (stats, source)
@@ -1369,11 +1374,14 @@ impl Luch {
         }
         self.send_to(&id, json!({"t": "stop"})).await?;
         // The receiver does not answer a sender's stop: the end is told here.
-        let was = {
+        let (was, was_still) = {
             let mut s = self.st.lock().await;
             s.stopped.insert(id.clone());
-            s.playing.remove(&id).is_some()
+            (s.playing.remove(&id).is_some(), s.stills.remove(&id))
         };
+        if was_still {
+            tray::changed();
+        }
         if was {
             media_changed(
                 conn,
@@ -1785,6 +1793,7 @@ impl Luch {
 }
 
 async fn changed(conn: &Connection) {
+    tray::changed();
     if let Ok(e) = SignalEmitter::new(conn, p::DBUS_PATH) {
         let _ = Luch::receivers_changed(&e).await;
     }
@@ -2083,17 +2092,157 @@ async fn run_update(
     restart(&bin);
 }
 
+/// Whether a cast in this `media_state` still goes on: a paused one does, a finished one does not.
+fn plays(state: &Value) -> bool {
+    !matches!(
+        state["state"].as_str(),
+        Some("stopped" | "ended" | "error" | "idle")
+    )
+}
+
+/// What is shown for someone right now, for the tray icon: the screens first, a group as one, then the files.
+async fn shown(st: Shared, tvs: Arc<tv::Tvs>) -> Vec<tray::Show> {
+    let show = |id: &str, name: String, screen| tray::Show {
+        id: id.to_string(),
+        name,
+        screen,
+    };
+    let casting = tvs.playing().await;
+    let s = st.lock().await;
+    let name = |id: &str| match s.found.get(id) {
+        Some(r) => r.name.clone(),
+        None => tvs.device(id).map_or_else(|| id.to_string(), |d| d.name),
+    };
+    let by_name = |ids: &mut Vec<&String>| {
+        ids.sort_by_key(|id| (name(id), id.to_string()));
+        ids.dedup();
+    };
+    let mut out: Vec<tray::Show> = Vec::new();
+    let mut screens: Vec<&String> = s.mirrors.keys().collect();
+    by_name(&mut screens);
+    // One entry a session: a group's members share its stop channel, also one still joining.
+    let mut sessions: Vec<(&mpsc::Sender<mirror::Ctl>, usize)> = Vec::new();
+    for id in screens {
+        let session = &s.mirrors[id];
+        match sessions
+            .iter()
+            .find(|(other, _)| other.same_channel(session))
+        {
+            Some(&(_, at)) => {
+                out[at].name = format!("{}, {}", out[at].name, name(id));
+            }
+            None => {
+                sessions.push((session, out.len()));
+                out.push(show(id, name(id), true));
+            }
+        }
+    }
+    let mut files: Vec<&String> = s
+        .playing
+        .iter()
+        .filter(|(_, state)| plays(state))
+        .map(|(id, _)| id)
+        .chain(&s.stills)
+        .chain(&casting)
+        .filter(|id| !s.mirrors.contains_key(*id))
+        .collect();
+    by_name(&mut files);
+    out.extend(files.into_iter().map(|id| show(id, name(id), false)));
+    out
+}
+
+/// The D-Bus name of Luch's window, the id of its desktop file.
+const WINDOW: &str = "dev.luch.Luch";
+
+/// Whether the window is there to be opened: running, or startable by D-Bus.
+async fn window_installed(conn: Connection) -> bool {
+    let Ok(bus) = zbus::fdo::DBusProxy::new(&conn).await else {
+        return false;
+    };
+    let running = bus.list_names().await.unwrap_or_default();
+    let startable = bus.list_activatable_names().await.unwrap_or_default();
+    running
+        .iter()
+        .chain(&startable)
+        .any(|n| n.as_str() == WINDOW)
+}
+
+/// Opens the window, or brings the running one forward (`org.freedesktop.Application`; the bus starts it if need be).
+async fn open_window(conn: Connection, token: Option<String>) {
+    let mut data: HashMap<&str, zbus::zvariant::Value> = HashMap::new();
+    if let Some(token) = token {
+        data.insert("activation-token", token.into());
+    }
+    let done = conn
+        .call_method(
+            Some(WINDOW),
+            "/dev/luch/Luch",
+            Some("org.freedesktop.Application"),
+            "Activate",
+            &(data,),
+        )
+        .await;
+    if let Err(e) = done {
+        eprintln!("[luchd] cannot open the window: {e}");
+    }
+}
+
+/// A stop asked from the tray, done by the same methods D-Bus callers use.
+async fn stop_show(conn: Connection, show: tray::Show) {
+    let Ok(luch) = conn
+        .object_server()
+        .interface::<_, Luch>(p::DBUS_PATH)
+        .await
+    else {
+        return;
+    };
+    let luch = luch.get().await;
+    let done = match show.screen {
+        true => luch.stop_mirror(show.id).await,
+        false => luch.stop_cast(show.id, &conn).await,
+    };
+    if let Err(e) = done {
+        eprintln!("[luchd] stop from the tray: {e}");
+    }
+}
+
+/// The tray icon and what it asks for.
+fn start_tray(conn: &Connection, st: Shared, tvs: Arc<tv::Tvs>) {
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+    if !tray::wanted(&desktop, std::path::Path::new("/.flatpak-info").exists()) {
+        return;
+    }
+    let (asked, mut asks) = mpsc::unbounded_channel::<tray::Asked>();
+    let what = move || shown(st.clone(), tvs.clone());
+    let bus = conn.clone();
+    let window = move || window_installed(bus.clone());
+    tokio::spawn(tray::run(what, window, asked, update::message_locale()));
+    let conn = conn.clone();
+    tokio::spawn(async move {
+        while let Some(ask) = asks.recv().await {
+            let show = match ask {
+                tray::Asked::Stop(show) => show,
+                tray::Asked::Open(token) => {
+                    // Starting the window takes a moment: not in the way of a Stop.
+                    tokio::spawn(open_window(conn.clone(), token));
+                    continue;
+                }
+            };
+            // Each on its own: a TV that does not answer must not hold up "Stop all".
+            tokio::spawn(stop_show(conn.clone(), show));
+        }
+    });
+}
+
 /// Whether anything is shown for someone right now.
 async fn busy(st: &Shared, tvs: &tv::Tvs) -> bool {
     {
         let s = st.lock().await;
-        let plays = s.playing.values().any(|v| {
-            !matches!(
-                v["state"].as_str(),
-                Some("stopped" | "ended" | "error" | "idle")
-            )
-        });
-        if !s.mirrors.is_empty() || plays || s.lab.is_some() {
+        if !s.mirrors.is_empty()
+            || s.playing.values().any(plays)
+            || !s.stills.is_empty()
+            || s.lab.is_some()
+        {
             return true;
         }
     }
@@ -2604,10 +2753,18 @@ async fn run_channel(
                         let _ = events.send(v);
                     }
                     "media_ready" => {
-                        st.lock().await.stopped.remove(&id);
+                        {
+                            let mut s = st.lock().await;
+                            s.stopped.remove(&id);
+                            s.stills.remove(&id); // the media takes its place
+                        }
                         let _ = events.send(v);
                     }
                     "doc_ready" | "doc_page" => {
+                        if v["t"] == "doc_ready" {
+                            st.lock().await.stills.insert(id.clone());
+                            tray::changed();
+                        }
                         {
                             let mut s = st.lock().await;
                             let d = s.docs.entry(id.clone()).or_insert((0, 0));
@@ -2620,13 +2777,24 @@ async fn run_channel(
                         }
                         let _ = events.send(v);
                     }
-                    "ready" | "keyframe" | "stats" | "photo_ready" | "sleeping" | "app_opened" | "blank"
+                    "ready" | "keyframe" | "stats" | "sleeping" | "app_opened" | "blank"
                     | "input_request" | "logs" | "display" => {
+                        let _ = events.send(v);
+                    }
+                    "photo_ready" => {
+                        st.lock().await.stills.insert(id.clone());
+                        tray::changed();
                         let _ = events.send(v);
                     }
                     "stop" => {
                         // What it played for us is over: its files are no longer served.
-                        let was_playing = st.lock().await.playing.remove(&id).is_some();
+                        let (was_playing, was_still) = {
+                            let mut s = st.lock().await;
+                            (s.playing.remove(&id).is_some(), s.stills.remove(&id))
+                        };
+                        if was_still {
+                            tray::changed();
+                        }
                         if was_playing {
                             media_changed(&conn, &id, &json!({"t": "media_state", "state": "stopped",
                                                                "reason": v["reason"]})).await;
@@ -2691,6 +2859,7 @@ async fn run_channel(
         let mut s = st.lock().await;
         s.conns.remove(&id);
         s.playing.remove(&id);
+        s.stills.remove(&id);
         s.secure.remove(&id);
     }
     changed(&conn).await;
@@ -2812,6 +2981,7 @@ async fn follow_players(st: Shared, conn: Connection) {
 }
 
 async fn media_changed(conn: &Connection, id: &str, state: &Value) {
+    tray::changed();
     if let Ok(e) = SignalEmitter::new(conn, p::DBUS_PATH) {
         let _ = Luch::media_state_changed(&e, id, &state.to_string()).await;
     }
@@ -2984,6 +3154,7 @@ async fn start_mirror(
         let mut s = st.lock().await;
         // Every member of a group is busy with it, with the group's numbers: StopMirror on any of them ends the group.
         for m in member_ids.iter().map(String::as_str).chain([id]) {
+            s.stills.remove(m); // the picture takes its place
             s.mirrors.insert(m.to_string(), stop_tx.clone());
             s.stats.insert(m.to_string(), stats.clone());
             s.sources.insert(m.to_string(), source_name.to_string());
@@ -4107,6 +4278,7 @@ async fn serve() -> Result<(), Box<dyn Error>> {
         p::RECEIVER_TYPE
     );
     tokio::spawn(follow_players(st.clone(), conn.clone()));
+    start_tray(&conn, st.clone(), tvs.clone());
     tokio::spawn(check_updates(conn.clone(), upd, st.clone(), tvs.clone()));
     {
         // The volume keys while a session sends this computer's sound: to the receivers in a session.
@@ -4381,6 +4553,43 @@ mod tests {
             .playing
             .insert("tv".into(), json!({"state": "ended"}));
         assert!(!busy(&st, &tvs).await);
+        st.lock().await.stills.insert("tv".into());
+        assert!(busy(&st, &tvs).await, "a photo or document is still up");
+    }
+
+    /// The tray names each show once: a group as one, a receiver that mirrors not again for what it holds.
+    #[tokio::test]
+    async fn the_tray_lists_screens_then_files_and_a_group_once() {
+        let st = crate::Shared::default();
+        let tvs = crate::tv::Tvs::new();
+        let (tx, _rx) = mpsc::channel(1);
+        {
+            let mut s = st.lock().await;
+            // hall and bedroom play in one session, desk in its own.
+            for id in ["hall", "bedroom"] {
+                s.mirrors.insert(id.into(), tx.clone());
+            }
+            s.mirrors.insert("desk".into(), mpsc::channel(1).0);
+            s.stills.insert("hall".into());
+            s.stills.insert("kitchen".into());
+            s.playing.insert("attic".into(), json!({"state": "paused"}));
+            s.playing.insert("cellar".into(), json!({"state": "ended"}));
+        }
+        let list: Vec<(String, String, bool)> = shown(st, tvs)
+            .await
+            .into_iter()
+            .map(|s| (s.id, s.name, s.screen))
+            .collect();
+        let want = [
+            ("bedroom", "bedroom, hall", true),
+            ("desk", "desk", true),
+            ("attic", "attic", false),
+            ("kitchen", "kitchen", false),
+        ];
+        assert_eq!(
+            list,
+            want.map(|(i, n, s)| (i.to_string(), n.to_string(), s))
+        );
     }
 
     fn temp_dir(what: &str) -> std::path::PathBuf {

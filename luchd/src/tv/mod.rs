@@ -500,6 +500,15 @@ impl Tvs {
         self.sessions.lock().await.values().any(|s| !s.ended())
     }
 
+    /// The rows something plays for right now.
+    pub async fn playing(&self) -> Vec<String> {
+        let all = self.sessions.lock().await;
+        all.iter()
+            .filter(|(_, s)| !s.ended() && crate::plays(&s.state()))
+            .map(|(row, _)| row.clone())
+            .collect()
+    }
+
     /// The session playing for row `row`, if one still runs.
     pub async fn with<R>(&self, row: &str, f: impl FnOnce(&Session) -> R) -> Option<R> {
         let mut all = self.sessions.lock().await;
