@@ -20,7 +20,7 @@ use crate::mirror::{Cmd, MediaSink};
 // ---------- real sinks' M3 answers ----------
 
 /// A Samsung HG50BU800 (Tizen 6.5), as sway-miracast's sink profile records it (sinks/samsung-tizen65-hg50bu800.md).
-const SAMSUNG: &[(&str, &str)] = &[
+pub(crate) const SAMSUNG: &[(&str, &str)] = &[
     (
         "wfd_video_formats",
         "40 00 01 10 000001e3 0f3fffff 00000fff 00 0000 00c8 01 none none",
@@ -37,11 +37,11 @@ const SAMSUNG: &[(&str, &str)] = &[
     ("wfd2_audio_codecs", "none"),
     ("microsoft_latency_management_capability", "supported"),
 ];
-const SAMSUNG_AGENT: &str = "SVDTZ6_5/SEC-UIBC3";
+pub(crate) const SAMSUNG_AGENT: &str = "SVDTZ6_5/SEC-UIBC3";
 
 /// An LG OLED55C21LA (C2), from fluxcast's tests: its R1 formats have no 1080p60, its R2 ones do. (Its sound list was
 /// not recorded: LPCM, which every sink must take.)
-const LG_C2: &[(&str, &str)] = &[
+pub(crate) const LG_C2: &[(&str, &str)] = &[
     (
         "wfd_video_formats",
         "40 00 01 10 000194FF 155575DF 00000555 00 0000 0000 1F none none",
@@ -57,7 +57,7 @@ const LG_C2: &[(&str, &str)] = &[
 ];
 
 /// A Roku TV, from rokast's tests: CBP and CHP in one tuple, against the spec's one bit.
-const ROKU: &[(&str, &str)] = &[
+pub(crate) const ROKU: &[(&str, &str)] = &[
     (
         "wfd_video_formats",
         "00 00 03 10 0001ffff 1fffffff 00000fff 00 0000 0000 11 none none",
@@ -84,7 +84,7 @@ fn params(caps: &[(&str, &str)]) -> Params {
     )
 }
 
-fn h264_only() -> Ours {
+pub(crate) fn h264_only() -> Ours {
     Ours {
         codecs: vec![Codec::H264],
         max: (1920, 1080),
@@ -273,7 +273,7 @@ fn the_specs_example_and_odd_answers_parse() {
 // ---------- the transport stream ----------
 
 /// A made-up H.264 access unit: SPS, PPS and an IDR slice, or a P slice; `n` bytes of slice data without start codes.
-fn au(idr: bool, n: usize) -> Vec<u8> {
+pub(crate) fn au(idr: bool, n: usize) -> Vec<u8> {
     let mut b = Vec::new();
     if idr {
         b.extend_from_slice(&[0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x2a, 0x95, 0xa8]);
@@ -507,7 +507,7 @@ fn knobs() -> Knobs {
 
 /// Plays `secs` of a session into `s`: 60 pictures a second (the first an IDR) and PCM in 5 ms frames, as the
 /// capture hands them out, with the capture's clock starting at `t0_us`.
-fn play(s: &Sender, secs: f64, t0_us: u64) {
+pub(crate) fn play(s: &Sender, secs: f64, t0_us: u64) {
     let start = Instant::now();
     let (mut frame, mut pcm_at) = (0u64, 0u64);
     let five_ms = vec![0x34u8; 48 * 5 * 4];
@@ -612,7 +612,7 @@ fn a_capture_started_again_does_not_start_the_stream_over() {
 
 // ---------- whole sessions with the fake sink ----------
 
-fn profile(agent: &'static str, caps: &[(&'static str, &'static str)]) -> Profile {
+pub(crate) fn profile(agent: &'static str, caps: &[(&'static str, &'static str)]) -> Profile {
     Profile {
         agent,
         caps: caps.to_vec(),
@@ -645,7 +645,10 @@ async fn opened(sink: &mut FakeSink, name: &str) -> super::Opened {
 }
 
 /// The session's events until one that `want` takes.
-async fn event(rx: &mut broadcast::Receiver<Value>, want: impl Fn(&Value) -> bool) -> Value {
+pub(crate) async fn event(
+    rx: &mut broadcast::Receiver<Value>,
+    want: impl Fn(&Value) -> bool,
+) -> Value {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let v = rx.recv().await.expect("the session's events ended");

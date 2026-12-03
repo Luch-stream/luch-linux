@@ -504,7 +504,7 @@ impl super::Reach for Mice {
             loop {
                 match link.recv().await {
                     Ok(Some(m)) if m.command == STOP_PROJECTION => {
-                        return "the sink stopped the projection".to_string()
+                        return super::SINK_STOPPED.to_string()
                     }
                     Ok(Some(_)) => {}
                     Ok(None) | Err(_) => return std::future::pending().await,

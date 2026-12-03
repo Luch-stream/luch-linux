@@ -1,20 +1,20 @@
-//! A Miracast sink for the tests, as strict as the TVs: an MS-MICE listener that waits for SOURCE_READY, the RTSP
-//! client side of M1-M16 that refuses what a real sink refuses (a request out of order, a missing header, an M4
+//! A Miracast sink for the tests, as strict as the TVs: an MS-MICE listener that waits for SOURCE_READY (or, over
+//! Wi-Fi Direct, nothing: it connects once its group is up), the RTSP client side of M1-M16 that refuses what a real sink refuses (a request out of order, a missing header, an M4
 //! that is not one of the modes it offered), and an RTP receiver whose transport stream is taken apart and checked
 //! (`Ts`): PIDs, PSI version and CRC, continuity counters, PCR and PAT/PMT spacing, one PES per access unit, LPCM
 //! framing.
 
 use std::{
     collections::HashMap,
-    net::{SocketAddr, UdpSocket},
+    net::{IpAddr, SocketAddr, UdpSocket},
     sync::{Arc, Mutex},
     time::Duration,
 };
 
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
-    sync::mpsc,
+    net::{TcpListener, TcpSocket, TcpStream},
+    sync::{mpsc, oneshot},
 };
 
 use super::dtls;
@@ -75,7 +75,7 @@ pub enum Do {
 }
 
 pub struct FakeSink {
-    /// The MICE port, for the source to send SOURCE_READY to.
+    /// The MICE port, for the source to send SOURCE_READY to (port 0 over Wi-Fi Direct).
     pub mice: SocketAddr,
     /// The RTP port it gives in M3.
     pub rtp: UdpSocket,
@@ -126,6 +126,29 @@ impl FakeSink {
         }
     }
 
+    /// A sink over Wi-Fi Direct, at `at` (its address in the group): no MICE. Once `source` gives the source's RTSP
+    /// address (the group up, the port read from the source's WFD IE) it connects from `at`, again while refused, as
+    /// a TV does.
+    pub async fn direct(p: Profile, at: IpAddr, source: oneshot::Receiver<SocketAddr>) -> FakeSink {
+        let rtp = UdpSocket::bind((at, 0)).unwrap();
+        rtp.set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let rtp_port = rtp.local_addr().unwrap().port();
+        let (seen_tx, seen) = mpsc::unbounded_channel();
+        let (todo, todo_rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let Ok(to) = source.await else { return };
+            let s = connect_from(at, to).await;
+            rtsp(p, s, rtp_port, seen_tx, todo_rx, None).await
+        });
+        FakeSink {
+            mice: SocketAddr::new(at, 0),
+            rtp,
+            seen,
+            todo,
+        }
+    }
+
     /// The next thing seen, within 10 s.
     pub async fn next(&mut self) -> Seen {
         tokio::time::timeout(Duration::from_secs(10), self.seen.recv())
@@ -150,7 +173,7 @@ async fn run(
     mice_l: TcpListener,
     rtp_port: u16,
     seen: mpsc::UnboundedSender<Seen>,
-    mut todo: mpsc::UnboundedReceiver<Do>,
+    todo: mpsc::UnboundedReceiver<Do>,
 ) {
     // MS-MICE: SOURCE_READY on the 7250 connection names our RTSP port; a sink set to ask for a PIN wants the
     // secure way first and closes a plain SOURCE_READY's connection.
@@ -269,7 +292,32 @@ async fn run(
         });
     }
 
-    let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    rtsp(p, s, rtp_port, seen, todo, Some(mice_out)).await
+}
+
+/// A TV's connection to the source's RTSP port from its own address, tried again while nothing listens yet.
+async fn connect_from(at: IpAddr, to: SocketAddr) -> TcpStream {
+    for _ in 0..100 {
+        let sock = TcpSocket::new_v4().unwrap();
+        sock.bind(SocketAddr::new(at, 0)).unwrap();
+        if let Ok(s) = sock.connect(to).await {
+            return s;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("nothing listened on {to}");
+}
+
+/// The RTSP client side, from M1 to the end; `mice_out` is the 7250 connection when there is one.
+async fn rtsp(
+    p: Profile,
+    mut s: TcpStream,
+    rtp_port: u16,
+    seen: mpsc::UnboundedSender<Seen>,
+    mut todo: mpsc::UnboundedReceiver<Do>,
+    mice_out: Option<mpsc::UnboundedSender<mice::Msg>>,
+) {
     let mut d = proto::Decoder::default();
     let mut cseq = 0u32;
     let caps: HashMap<&str, &str> = p.caps.iter().copied().collect();
@@ -461,7 +509,8 @@ async fn run(
                         .header("CSeq", cseq.to_string()).header("Session", session.clone())).await;
                 }
                 Some(Do::StopProjection) => {
-                    let _ = mice_out.send(mice::stop_projection("Living room TV", [1; 16]));
+                    let m = mice_out.as_ref().expect("STOP_PROJECTION goes over MICE");
+                    let _ = m.send(mice::stop_projection("Living room TV", [1; 16]));
                 }
                 Some(Do::Pause) => {
                     cseq += 1;

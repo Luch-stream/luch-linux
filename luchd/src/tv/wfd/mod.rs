@@ -4,7 +4,7 @@
 //! beyond the spec (`quirks`).
 //!
 //! How the sink is reached is a `Reach`: over the normal network with MS-MICE (`mice`), or over a Wi-Fi Direct group
-//! (built elsewhere, see `Reach`). Either way the sink ends up connecting to our RTSP port, and the rest is the same.
+//! (p2p/session.rs). Either way the sink ends up connecting to our RTSP port, and the rest is the same.
 
 pub mod dtls;
 pub mod mice;
@@ -40,10 +40,22 @@ pub const RTSP_PORT: u16 = 7236;
 /// How long a sink has to connect to our RTSP port once invited (MS-MICE's session establishment timer).
 pub const CONNECT_WAIT: Duration = Duration::from_secs(30);
 
+/// Why a session ended, when it ended as people end it: from here (StopMirror), or from the TV.
+pub const STOPPED: &str = "stopped";
+pub const SINK_ENDED: &str = "the sink ended the session";
+pub const SINK_STOPPED: &str = "the sink stopped the projection";
+
+/// Whether `serve`'s answer is an ordinary end; any other (the link lost, the RTSP connection broken) is a failure
+/// the person is told of.
+pub fn ordinary_end(why: &str) -> bool {
+    [STOPPED, SINK_ENDED, SINK_STOPPED].contains(&why)
+}
+
 /// A sink that can be brought to connect to our RTSP port: what a Wi-Fi Direct group (once it is up) or an MS-MICE
-/// sink on the LAN offers the session. The P2P layer implements it for a formed group: `sink` is the peer's address
-/// in the group, `local` ours on the group's interface, `invite` has nothing left to do (the sink connects to 7236,
-/// as our WFD IE said), `gone` resolves when the group is removed, and `end` removes it.
+/// sink on the LAN offers the session. For a formed group (p2p/session.rs): `sink` is the peer's address in the
+/// group, `local` ours on the group's interface, `listener` our 7236 there, bound as soon as the group was up,
+/// `invite` has nothing left to do (the sink connects to 7236, as our WFD IE said), `gone` resolves when the group is
+/// removed, and `end` removes it.
 pub trait Reach: Send {
     /// The sink's address: RTSP is accepted from it alone, and RTP goes there.
     fn sink(&self) -> IpAddr;
@@ -52,6 +64,11 @@ pub trait Reach: Send {
     /// The port the sink connects to: 7236 over Wi-Fi Direct; 0 (any, said to the sink) for MS-MICE.
     fn rtsp_port(&self) -> u16 {
         RTSP_PORT
+    }
+    /// The RTSP listener, when it is bound already (a sink that connects by itself may do so before `open` runs);
+    /// None: `open` binds `local()` and `rtsp_port()`.
+    fn listener(&mut self) -> Option<TcpListener> {
+        None
     }
     /// Tells the sink to connect to `rtsp` (MS-MICE's SOURCE_READY); returns once it was told.
     fn invite(&mut self, rtsp: SocketAddr) -> BoxFuture<'_, Result<(), String>>;
@@ -74,6 +91,9 @@ impl Reach for Box<dyn Reach> {
     }
     fn rtsp_port(&self) -> u16 {
         (**self).rtsp_port()
+    }
+    fn listener(&mut self) -> Option<TcpListener> {
+        (**self).listener()
     }
     fn invite(&mut self, rtsp: SocketAddr) -> BoxFuture<'_, Result<(), String>> {
         (**self).invite(rtsp)
@@ -128,16 +148,41 @@ impl Opened {
     }
 }
 
-/// Invites the sink, takes its RTSP connection, and agrees on the stream up to PLAY.
+/// Invites the sink, takes its RTSP connection, and agrees on the stream up to PLAY. However it fails, the link is
+/// ended (`Reach::end`): no group or projection is left behind.
 pub async fn open(
     mut reach: Box<dyn Reach>,
     ours: &proto::Ours,
     name: &str,
 ) -> Result<Opened, String> {
+    match agree(&mut reach, ours, name).await {
+        Ok((conn, neg, sender)) => Ok(Opened {
+            conn,
+            neg,
+            reach,
+            sender,
+            name: name.to_string(),
+            keepalive: rtsp::KEEPALIVE,
+        }),
+        Err(e) => {
+            reach.end().await;
+            Err(e)
+        }
+    }
+}
+
+async fn agree(
+    reach: &mut Box<dyn Reach>,
+    ours: &proto::Ours,
+    name: &str,
+) -> Result<(rtsp::Conn, rtsp::Negotiated, Arc<send::Sender>), String> {
     let local = reach.local();
-    let listener = TcpListener::bind((local, reach.rtsp_port()))
-        .await
-        .map_err(|e| format!("RTSP port {}: {e}", reach.rtsp_port()))?;
+    let listener = match reach.listener() {
+        Some(l) => l,
+        None => TcpListener::bind((local, reach.rtsp_port()))
+            .await
+            .map_err(|e| format!("RTSP port {}: {e}", reach.rtsp_port()))?,
+    };
     let at = listener.local_addr().map_err(|e| e.to_string())?;
     reach.invite(at).await?;
     let until = Instant::now() + CONNECT_WAIT;
@@ -145,17 +190,13 @@ pub async fn open(
         let left = until.saturating_duration_since(Instant::now());
         let accepted = tokio::select! {
             a = tokio::time::timeout(left, listener.accept()) => a,
-            why = reach.refused() => {
-                reach.end().await;
-                return Err(format!("{name} {why}"));
-            }
+            why = reach.refused() => return Err(format!("{name} {why}")),
         };
         match accepted {
             Err(_) => {
-                reach.end().await;
                 return Err(format!(
                     "{name} did not connect (allowed on the TV? the TV asks once for a new source)"
-                ));
+                ))
             }
             Ok(Err(e)) => return Err(format!("RTSP accept: {e}")),
             Ok(Ok((s, from))) if from.ip() == reach.sink() => break s,
@@ -167,23 +208,11 @@ pub async fn open(
     let rtp_sock = send::Sender::socket(local).map_err(|e| format!("RTP socket: {e}"))?;
     let mut conn = rtsp::Conn::new(stream).map_err(|e| e.to_string())?;
     conn.server_port = rtp_sock.local_addr().map_err(|e| e.to_string())?.port();
-    let mut neg = match rtsp::negotiate(&mut conn, ours, name, local).await {
-        Ok(n) => n,
-        Err(e) => {
-            reach.end().await;
-            return Err(e);
-        }
-    };
-    let setup = async {
-        if let Some(port) = conn.await_setup().await? {
-            neg.rtp.set_port(port);
-        }
-        conn.await_play().await
-    };
-    if let Err(e) = setup.await {
-        reach.end().await;
-        return Err(e);
+    let mut neg = rtsp::negotiate(&mut conn, ours, name, local).await?;
+    if let Some(port) = conn.await_setup().await? {
+        neg.rtp.set_port(port);
     }
+    conn.await_play().await?;
     let knobs = send::Knobs {
         video: ts::VideoInfo {
             codec: neg.video.codec,
@@ -208,14 +237,7 @@ pub async fn open(
     );
     // The sink's whole M3 answer: what a new golden test or quirk is made from.
     eprintln!("[luchd] miracast {name}: M3 {:?}", neg.caps.0);
-    Ok(Opened {
-        conn,
-        neg,
-        reach,
-        sender,
-        name: name.to_string(),
-        keepalive: rtsp::KEEPALIVE,
-    })
+    Ok((conn, neg, sender))
 }
 
 /// How the session asks the sink for lower latency, for the stats.
@@ -261,7 +283,7 @@ pub async fn serve(
                             idr_requests += 1;
                             let _ = events.send(json!({"t": "keyframe"}));
                         }
-                        rtsp::Heard::Teardown => ended = Some("the sink ended the session".to_string()),
+                        rtsp::Heard::Teardown => ended = Some(SINK_ENDED.to_string()),
                         rtsp::Heard::Set(p) => {
                             eprintln!("[luchd] miracast {}: the sink set {:?}", o.name, p.0);
                             // A Samsung in Multi View shows us in a corner until asked for the whole screen.
@@ -318,9 +340,9 @@ pub async fn serve(
                 Some(Cmd::Send(v)) if v["t"] == "start" => {
                     let _ = events.send(json!({"t": "ready"}));
                 }
-                Some(Cmd::Send(v)) if v["t"] == "stop" => { by_sink = false; break "stopped".to_string() }
+                Some(Cmd::Send(v)) if v["t"] == "stop" => { by_sink = false; break STOPPED.to_string() }
                 Some(Cmd::Send(_)) => {}
-                Some(Cmd::Bye) | None => { by_sink = false; break "stopped".to_string() }
+                Some(Cmd::Bye) | None => { by_sink = false; break STOPPED.to_string() }
             },
             why = o.reach.gone() => break why,
             _ = second.tick() => {
