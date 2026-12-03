@@ -10,8 +10,8 @@ use luch_gui::{
     i18n::{Texts, LANGUAGES},
     known::{Info, Known},
     media::{Playback, Volume},
-    messages::{Command, Event, Pick, ReceiverSettings, Request, SenderSettings},
-    model::Model,
+    messages::{Command, Event, GroupRequest, Pick, ReceiverSettings, Request, SenderSettings},
+    model::{GroupError, Model},
     pairing::Step,
     prefs::Look,
     receivers::Receiver,
@@ -672,4 +672,240 @@ fn a_report_is_written_and_sent_only_when_asked() {
             Command::SendReport("/home/a/Downloads/r.zip".into())
         ]
     );
+}
+
+/// `a` (Living room) and `b` (Bedroom) playing as a group, as luchd lists them and tells their numbers.
+fn group(m: &mut Model) {
+    let t = Instant::now();
+    let mirroring = |id, name| Receiver {
+        mirroring: true,
+        ..receiver(id, name)
+    };
+    m.apply(
+        Event::Receivers(vec![
+            mirroring("a", "Living room"),
+            mirroring("b", "Bedroom"),
+        ]),
+        t,
+    );
+    let stats = Stats::parse(
+        r#"{"sender":{"fps":60},"group":{"id":"g","mode":"watch","d_video_ms":150,"d_audio_ms":150,
+            "members":[{"id":"a","name":"Living room","role":"both","offset_ms":0},
+                       {"id":"b","name":"Bedroom","role":"audio","offset_ms":40}],
+            "local":{"in_step":true,"playing":true,"offset_ms":-15,"late":true}}}"#,
+    );
+    for id in ["a", "b"] {
+        m.apply(Event::Stats(id.into(), stats.clone()), t);
+    }
+}
+
+#[test]
+fn several_receivers_are_picked_and_shown_together() {
+    let mut h = window(model(), "en");
+    press(&mut h, "Show on Several…");
+    assert_eq!(
+        h.state().sent,
+        [Command::Load("a".into()), Command::Load("b".into())]
+    );
+    h.get_by_label("Pick at least two receivers.");
+    for name in ["Living room", "Bedroom"] {
+        h.get_by_role_and_label(Role::CheckBox, name).click();
+        h.run_steps(3);
+    }
+    // The second card's roles; the picture goes first whatever the order of the list.
+    h.get_all_by_label("Sound").nth(1).unwrap().click();
+    h.run_steps(3);
+    h.get_all_by_label("Picture").next().unwrap().click();
+    h.run_steps(3);
+    press(&mut h, "All in step");
+    h.get_by_label("The same small delay everywhere. For several rooms.");
+    press(&mut h, "Show on Selected (2)");
+    assert_eq!(
+        h.state().sent[2..],
+        [Command::MirrorGroup(GroupRequest {
+            ids: vec!["a".into(), "b".into()],
+            roles: vec!["video".into(), "audio".into()],
+            source: "fast".into(),
+            mode: "watch".into(),
+        })]
+    );
+    h.get_by_label("Starting…");
+    press(&mut h, "Cancel");
+    assert_eq!(h.state().sent[3..], [Command::Stop("a".into())]);
+}
+
+#[test]
+fn this_computer_plays_in_step_when_its_sound_is_on() {
+    let mut h = window(model(), "en");
+    press(&mut h, "Show on Several…");
+    h.get_by_role_and_label(Role::CheckBox, "Sound from this computer too, in step")
+        .click();
+    h.run_steps(3);
+    assert_eq!(h.state().sent[2..], [Command::SetLocalInStep(false)]);
+
+    let mut m = model();
+    m.apply(
+        Event::Sender(SenderSettings {
+            local_audio: false,
+            local_in_step: Some(true),
+            watch_device: false,
+            update_check: true,
+        }),
+        Instant::now(),
+    );
+    let mut h = window(m, "en");
+    press(&mut h, "Show on Several…");
+    h.get_by_label("Sound on this computer is off in Settings.");
+}
+
+#[test]
+fn a_receiver_that_cannot_play_in_step_is_not_offered() {
+    let mut m = model();
+    m.apply(
+        Event::Receiver(
+            "b".into(),
+            ReceiverSettings {
+                audio: "auto".into(),
+                codec: "auto".into(),
+                sizes: Vec::new(),
+                in_step: Some(false),
+            },
+        ),
+        Instant::now(),
+    );
+    let mut h = window(m, "en");
+    press(&mut h, "Show on Several…");
+    h.get_by_label("Needs a newer Luch to play together with others");
+    h.get_by_role_and_label(Role::CheckBox, "Bedroom").click();
+    h.run_steps(3);
+    assert!(h.state().view.choice.roles.is_empty());
+}
+
+#[test]
+fn a_members_card_speaks_for_the_whole_group() {
+    let mut m = model();
+    group(&mut m);
+    let mut h = window(m, "en");
+    h.get_by_label("Together with Bedroom");
+    press(&mut h, "Mute on All: Bedroom");
+    assert!(h.query_by_label("Mute: Bedroom").is_none());
+    press(&mut h, "Stop on All: Living room");
+    assert_eq!(
+        h.state().sent,
+        [
+            Command::MuteShow("b".into(), true),
+            Command::Stop("a".into())
+        ]
+    );
+    assert_eq!(h.get_all_by_label("Stopping…").count(), 2, "both cards");
+}
+
+#[test]
+fn a_running_group_is_changed_from_its_page() {
+    let mut m = model();
+    group(&mut m);
+    let t = Instant::now();
+    let mut receivers = m.receivers.clone();
+    receivers.push(receiver("c", "Kitchen"));
+    m.apply(Event::Receivers(receivers), t);
+    let mut h = window(m, "en");
+    press(&mut h, "Manage the Show: Living room");
+    h.get_by_label("Delay for all ≈150 ms");
+    h.get_by_label("+40 ms");
+    h.get_by_label("This computer");
+    h.get_by_label("This computer's sound output is slow, so its sound comes a little late.");
+    h.get_by_label("Sound correction: This computer");
+    press(&mut h, "Add a Receiver");
+    h.get_all_by_label("Sound").last().unwrap().click();
+    h.run_steps(3);
+    press(&mut h, "Add a Receiver: Kitchen");
+    h.get_by_label("Adding Kitchen…");
+    press(&mut h, "Remove: Bedroom");
+    assert!(h.query_by_label("Remove: Bedroom").is_none());
+    press(&mut h, "Stop Showing");
+    let sent = h.state().sent.clone();
+    assert_eq!(
+        sent[sent.len() - 3..],
+        [
+            Command::AddToGroup {
+                member: "a".into(),
+                id: "c".into(),
+                role: "audio".into()
+            },
+            Command::RemoveFromGroup("b".into()),
+            Command::Stop("a".into())
+        ]
+    );
+}
+
+#[test]
+fn a_refusal_and_a_member_that_left_are_told_in_words() {
+    let mut m = model();
+    m.group_error = Some(GroupError::Start(
+        "Bedroom cannot play in step yet: update it".into(),
+    ));
+    let mut h = window(m, "en");
+    press(&mut h, "Show on Several…");
+    h.get_by_label("Bedroom cannot play together with others yet. Update Luch on it.");
+    press(
+        &mut h,
+        "Close: Bedroom cannot play together with others yet. Update Luch on it.",
+    );
+    assert_eq!(h.state().model.group_error, None);
+
+    let mut m = model();
+    group(&mut m);
+    let t = Instant::now();
+    let mut receivers = m.receivers.clone();
+    receivers[1].mirroring = false;
+    m.apply(Event::Receivers(receivers), t);
+    let mut h = window(m, "en");
+    press(&mut h, "Show on Several…");
+    h.get_by_label("No longer in the show: Bedroom");
+    h.get_by_label("The other receivers go on.");
+}
+
+/// The group's page in each of its states, in every language.
+#[test]
+fn every_group_state_draws_in_every_language() {
+    let t = Instant::now();
+    let states: [fn(&mut Model, Instant); 5] = [
+        |_, _| {},
+        |m, _| {
+            m.start_group(GroupRequest {
+                ids: vec!["a".into(), "b".into()],
+                roles: vec!["both".into(), "both".into()],
+                source: "monitor".into(),
+                mode: "interactive".into(),
+            });
+        },
+        |m, _| group(m),
+        |m, _| {
+            group(m);
+            m.add_to_group("a", "c", "both");
+            m.group_error = Some(GroupError::Add("c did not answer".into()));
+        },
+        |m, t| {
+            m.apply(Event::Error("no reply".into()), t);
+            m.group_error = Some(GroupError::Start(
+                "Bedroom is playing already: stop it first".into(),
+            ));
+        },
+    ];
+    for (language, _) in LANGUAGES {
+        for state in states {
+            let mut m = model();
+            state(&mut m, t);
+            let mut h = window(m, language);
+            h.state_mut().view.group = true;
+            h.state_mut()
+                .view
+                .choice
+                .roles
+                .insert("a".into(), Default::default());
+            h.run_steps(3);
+            h.state_mut().view.group = false;
+            h.run_steps(3);
+        }
+    }
 }
