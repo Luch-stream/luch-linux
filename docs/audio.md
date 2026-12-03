@@ -25,6 +25,18 @@ crackle. The wire format is PROTOCOL.md section 4 (Opus or raw PCM, 5 ms a packe
 - **An even stream.** While the capture hands out nothing for 20 ms (PipeWire stopped the stream: a suspend, a switch
   of sinks, a stall), luchd sends silence in its place: a frame every 5 ms, its pts on from the last one's. For Opus
   this is a packet of silence from the same encoder settings. The receiver keeps its timing instead of running dry.
+- **Copies of earlier frames** (PROTOCOL.md 4, audio; `luch_proto::red`, the same bytes as luch-android's
+  `AudioRed`). To a receiver whose welcome has `hw.audio_red`, every Opus packet also carries frames n−2 and n−4 as
+  they went out: their header and their sealed payload, after a count, flags bit5 set. A frame lost on the way is
+  played from the next packet that carries it, 10 ms later (20 ms if that one is lost too).
+  - In a group, only when every receiver of the sound reads them, as the format is one all play (`limits::agree_red`).
+    A receiver that joins later gets copies if the group has them and it reads them.
+  - Each receiver has its own ring of what was sent to it, sealed with its key and carrying its D.
+  - Raw PCM gets none: a 960-byte frame leaves no room for a copy in a 1400-byte datagram.
+  - The web receiver over its websocket gets them too: a frame dropped from a full queue is played from its copy.
+- **The OpusHead's sequence number** is from the top half (bit 31 set, counting up), as PROTOCOL.md says. It used to
+  take a frame's number, so every OpusHead (each video IDR, each member joining) left a gap that the receivers
+  concealed as a lost frame.
 - **OpusHead pre-skip** is 120 samples, the lookahead of the `restricted-lowdelay` encoder luchd runs. It was 312,
   the lookahead of the voip and audio modes, so a decoder that honoured it cut 4 ms and set its timing that far off. A
   test checks it against opusenc's own header.
@@ -69,6 +81,15 @@ AudioWorklet). It is the same as the Android receiver's group playout (`AudioPla
   - The concealment's continuation is faded into the next real frame over that frame's second half. An Opus decoder
     that missed a packet blends the old sound into its first 2.5 ms.
   - A packet that comes after its slot is dropped (`late`).
+- **Copies.** A frame that has not come is played from its copy in a later packet (`repaired`), if the copy is there
+  by its time.
+  - A copy is not measured as jitter: it was meant to come late.
+  - While losses come (a gap in the sequence in the last 30 s), the target also covers the wait for the nearest copy:
+    10 ms with 5 ms frames. Without losses it costs nothing.
+  - The primary frame, if it comes after its copy, takes the copy's place. A copy of a frame already played or
+    concealed is ignored, also while the sound is stopped after an underrun.
+  - The web receiver decodes Opus in sequence: after a gap, the packets wait for the missing one's copy while one can
+    still come (4 packets with 5 ms frames), and only in a stream that carries copies.
   - When nothing at all is there and the sound plays sooner than the target, the packet is waited for instead: the
     wait grows by a frame (`stretched`).
   - Only 40 ms of nothing fades the sound out (an underrun).
@@ -98,6 +119,7 @@ counts run from the session's start; the latency covers the last 2 s.
 | `plc` | frames concealed |
 | `stretched` | of those, the ones the playout waited through (the wait grew a frame) |
 | `late` | packets that came after their slot |
+| `repaired` | frames played from a copy in a later packet (the Android receiver's name) |
 | `dropped`, `repeated` | single samples the regulator took out or put in |
 | `resyncs` | jumps beyond 20 ms, and new streams |
 | `target_ms`, `jitter_ms` | the jitter buffer's target, and the jitter's 95th percentile |
@@ -139,6 +161,9 @@ A test tone, a recording of exactly what the speakers would play, and a detector
       playout, and a card taking 5 ms every 5 ms.
     - The take is the same every run, whatever else the machine does, and these runs assert 0 discontinuities.
       Under a load of twice as many busy loops as CPUs, the live runs used to crackle.
+    - The Opus packets carry copies (luch-recv lists `hw.audio_red`). They are played twice: with the copies read
+      and left unread, the same losses both times. The copies' take must have no discontinuity, and most lost frames
+      must be played from copies.
     - `LUCH_SOUND_TEST_KEEP=dir` keeps the packets and the played WAV there, and the next run replays the packets
       kept (`LUCH_SOUND_TRACE=1` prints what the playout did, frame by frame).
 

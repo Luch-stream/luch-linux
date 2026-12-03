@@ -124,6 +124,18 @@ pub fn agree(lists: &[&[&'static str]]) -> Option<&'static str> {
         .copied()
 }
 
+/// Whether a receiver reads redundant copies of sound frames in its packets: `hw.audio_red` in its welcome
+/// (PROTOCOL.md 4, audio).
+pub fn reads_red(welcome: &Value) -> bool {
+    welcome["hw"]["audio_red"].as_bool() == Some(true)
+}
+
+/// Whether the session's sound carries copies of earlier frames: Opus to receivers that all read them, as the format
+/// is one all play (`agree`). Raw PCM never does: a 960-byte frame leaves no room for a copy in the datagram.
+pub fn agree_red(sound: &str, reads: &[bool]) -> bool {
+    sound == OPUS && !reads.is_empty() && reads.iter().all(|&r| r)
+}
+
 /// The `audio` part of `start` for a mode, in the receiver's best sound format, or None to send the picture only
 /// (sound off, or a receiver that plays no format luchd sends). "auto": `sync` where the sound cannot be made short
 /// (`audio_lag`), else plain sound.
@@ -210,6 +222,15 @@ mod tests {
         assert_eq!(agree(&[&plays(&both), &plays(&ios)]), Some(PCM));
         assert_eq!(agree(&[&plays(&recv), &plays(&ios)]), Some(OPUS));
         assert_eq!(agree(&[]), None);
+        let red = json!({"hw": {"audio": ["audio/opus"], "audio_red": true}});
+        assert!(reads_red(&red) && !reads_red(&recv) && !reads_red(&json!({})));
+        assert!(agree_red(OPUS, &[true, true]));
+        assert!(
+            !agree_red(OPUS, &[true, false]),
+            "a group agrees, as on the format"
+        );
+        assert!(!agree_red(PCM, &[true]), "no copy fits beside a PCM frame");
+        assert!(!agree_red(OPUS, &[]));
         let a = start_audio("on", &both, 5);
         assert_eq!(
             in_codec(a.clone(), OPUS, &plays(&both)).unwrap()["codec"],

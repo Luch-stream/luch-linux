@@ -28,6 +28,7 @@ use crate::display::{Layout, Size};
 
 static VIRTUAL_SETUP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 use luch_proto::control;
+use luch_proto::red;
 pub use luch_proto::session::{kbps_for, session_size, AUDIO_BPS, AUDIO_FRAME_MS, FPS};
 use luch_proto::wire::{
     self, header, opus_head, F_CONFIG, F_IDR, HEADER, KIND_AUDIO, KIND_VIDEO, SHARD,
@@ -74,6 +75,9 @@ pub struct Target {
     pub audio: Option<Value>,
     /// The format the session's sound is captured in (limits::agree): Opus, or raw PCM (limits::PCM).
     pub sound: &'static str,
+    /// Each sound packet carries copies of earlier frames (limits::agree_red, PROTOCOL.md 4): to every receiver of the
+    /// sound at the start, and to one that joins later if it reads them.
+    pub red: bool,
     /// Sound only, like a speaker (PROTOCOL.md 4d): no capture of the screen, no video stream.
     pub audio_only: bool,
     /// The scale of a virtual monitor (display::virtual_scale): 2 for an iPad, so its desktop is at Retina size.
@@ -164,6 +168,8 @@ pub struct Member {
     pub audio: Option<Value>,
     /// The sound formats it plays (limits::plays): it gets sound only in the session's own.
     pub plays: Vec<&'static str>,
+    /// It reads redundant copies of sound frames (limits::reads_red).
+    pub red: bool,
     pub cmd: mpsc::Sender<Cmd>,
     pub events: broadcast::Receiver<Value>,
     /// The codecs it shows (luch_proto::session::shows): what a group's picture may be in while it is a member.
@@ -1041,6 +1047,16 @@ pub struct Dest {
     /// It joined a stream already running: it gets nothing before the frame it can start from (a picture's IDR, the
     /// sound's OpusHead), so that it never decodes a P-frame of a picture it never had.
     waiting: AtomicBool,
+    /// Its sound packets carry copies of the frames sent to it before (PROTOCOL.md 4, audio).
+    red: Copies,
+}
+
+/// The sound frames sent to one receiver lately, as they went (sealed for it, with its D), to copy into its next
+/// packets; None for a receiver that does not read copies.
+type Copies = Option<Mutex<red::Sent>>;
+
+fn copies(on: bool) -> Copies {
+    on.then(|| Mutex::new(red::Sent::new(AUDIO_FRAME_MS)))
 }
 
 impl Dest {
@@ -1069,7 +1085,14 @@ impl Dest {
             seal: None,
             member: String::new(),
             waiting: AtomicBool::new(false),
+            red: None,
         }
+    }
+
+    /// Its sound packets carry copies of earlier frames when `on`.
+    fn with_red(mut self, on: bool) -> Self {
+        self.red = copies(on);
+        self
     }
 
     fn of_member(mut self, id: &str) -> Self {
@@ -1160,6 +1183,12 @@ struct Tx {
     out: Out,
     kind: u8,
     seq: AtomicU32,
+    /// The OpusHead's own numbers (PROTOCOL.md 4, audio): from the top half, so the frames' run on without a gap.
+    config_seq: AtomicU32,
+    /// Nothing sent yet: the first packet says a group's timeline starts anew.
+    first: AtomicBool,
+    /// The web receiver's copies of earlier sound frames (a receiver over UDP has its own, in its Dest).
+    red: Copies,
     warned: AtomicBool,
     bytes: AtomicU64,
     lat_sum: AtomicU64, // host latency, 0.1 ms units, summed over frames
@@ -1184,12 +1213,13 @@ const BURST_GAP: Duration = Duration::from_micros(250);
 impl Tx {
     /// The same stream to several receivers (a group), each on its own socket.
     /// `to`: each receiver's interface, address, media key (from its `ready`, over TLS only) and id.
-    fn open_many(kind: u8, to: &[MediaTo], dscp: u32) -> std::io::Result<Self> {
+    /// `red`: their sound packets carry copies of earlier frames.
+    fn open_many(kind: u8, to: &[MediaTo], dscp: u32, red: bool) -> std::io::Result<Self> {
         let dests = to
             .iter()
             .map(|(ifname, addr, key, id)| {
                 Dest::open(ifname, *addr, dscp, key.as_deref().and_then(Seal::new))
-                    .map(|d| d.of_member(id))
+                    .map(|d| d.of_member(id).with_red(red))
             })
             .collect::<std::io::Result<Vec<_>>>()?;
         Ok(Self::udp(kind, dests))
@@ -1213,12 +1243,21 @@ impl Tx {
             out,
             kind,
             seq: AtomicU32::new(0),
+            config_seq: AtomicU32::new(0),
+            first: AtomicBool::new(true),
+            red: None,
             warned: AtomicBool::new(false),
             bytes: AtomicU64::new(0),
             lat_sum: AtomicU64::new(0),
             timeline: AtomicBool::new(false),
             delay: AtomicU16::new(0),
         }
+    }
+
+    /// The web receiver's sound packets carry copies of earlier frames when `on`.
+    fn with_red(mut self, on: bool) -> Self {
+        self.red = copies(on);
+        self
     }
 
     /// This stream plays to a group: its first frame says its pts start anew.
@@ -1279,16 +1318,32 @@ impl Tx {
 
     // ponytail: one send() per shard; sendmmsg/UDP_SEGMENT if the syscall count ever shows up in profiles.
     fn send_frame(&self, data: &[u8], flags: u8, pts_us: u64, host_lat: u16) {
-        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
-        // In a group, the first frame of a pipeline marks its pts as starting anew (PROTOCOL.md 4k).
-        let flags = if seq == 0 && self.timeline.load(Ordering::Relaxed) {
+        // An OpusHead takes a number from the top half (PROTOCOL.md 4, audio), a nonce of its own when sealed: the
+        // frames' numbers run on without a gap, which a receiver would stand in for as a lost frame.
+        let config = self.kind == KIND_AUDIO && flags & F_CONFIG != 0;
+        let seq = if config {
+            0x8000_0000 | self.config_seq.fetch_add(1, Ordering::Relaxed)
+        } else {
+            self.seq.fetch_add(1, Ordering::Relaxed)
+        };
+        let first = self.first.swap(false, Ordering::Relaxed);
+        // In a group, the first packet of a pipeline marks its pts as starting anew (PROTOCOL.md 4k).
+        let flags = if first && self.timeline.load(Ordering::Relaxed) {
             flags | crate::sync::F_TIMELINE
         } else {
             flags
         };
+        // Copies of earlier frames ride on every sound frame (not on an OpusHead) to a receiver that reads them.
+        let with_copies = |r: &Copies| {
+            if self.kind == KIND_AUDIO && !config && r.is_some() {
+                flags | red::FLAG
+            } else {
+                flags
+            }
+        };
         self.bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
         self.lat_sum.fetch_add(host_lat as u64, Ordering::Relaxed);
-        if seq == 0 {
+        if first {
             eprintln!(
                 "[luchd] first {} frame: {} bytes",
                 if self.kind == KIND_VIDEO {
@@ -1304,12 +1359,13 @@ impl Tx {
                 let dests = self.dests();
                 // Each receiver's frame: sealed with its own key over the header it will carry, its own delay D
                 // included (PROTOCOL.md 4, 4k), so the receiver authenticates exactly what it gets: D is read once.
-                type Body<'a> = (&'a Dest, [u8; 2], std::borrow::Cow<'a, [u8]>);
+                type Body<'a> = (&'a Dest, [u8; 2], u8, std::borrow::Cow<'a, [u8]>);
                 let frames: Vec<Body> = dests
                     .iter()
                     .filter(|d| d.takes(self.kind, flags))
                     .map(|d| {
                         let delay = d.delay.load(Ordering::Relaxed).to_be_bytes();
+                        let flags = with_copies(&d.red);
                         let body = match &d.seal {
                             Some(seal) => {
                                 let len = data.len() + TAG;
@@ -1328,13 +1384,13 @@ impl Tx {
                             }
                             None => std::borrow::Cow::Borrowed(data),
                         };
-                        (&**d, delay, body)
+                        (&**d, delay, flags, body)
                     })
                     .collect();
                 let parts: Vec<(&Dest, [u8; 2], Vec<_>)> = frames
                     .iter()
-                    .map(|(d, delay, body)| {
-                        let p = wire::shards(self.kind, flags, seq, pts_us as u32, host_lat, body);
+                    .map(|(d, delay, flags, body)| {
+                        let p = wire::shards(self.kind, *flags, seq, pts_us as u32, host_lat, body);
                         (*d, *delay, p.collect())
                     })
                     .collect();
@@ -1353,6 +1409,10 @@ impl Tx {
                         pkt.extend_from_slice(h);
                         pkt[22..24].copy_from_slice(delay);
                         pkt.extend_from_slice(chunk);
+                        // A sound frame is one datagram: the earlier ones follow it, and it is kept for the next.
+                        if let (Some(r), true) = (&d.red, pkt[1] & red::FLAG != 0 && p.len() == 1) {
+                            r.lock().unwrap().append(&mut pkt, seq);
+                        }
                         // A lost datagram is recovered by the receiver's keyframe request; just report the first failure.
                         if let Err(e) = d.sock.send(&pkt) {
                             if !self.warned.swap(true, Ordering::Relaxed) {
@@ -1363,7 +1423,8 @@ impl Tx {
                 }
             }
             Out::Ws(tx, idr) => {
-                let mut msg = Vec::with_capacity(HEADER + data.len());
+                let flags = with_copies(&self.red);
+                let mut msg = Vec::with_capacity(red::MAX_DATAGRAM);
                 msg.extend_from_slice(&header(
                     self.kind,
                     flags,
@@ -1375,6 +1436,9 @@ impl Tx {
                     host_lat,
                 ));
                 msg.extend_from_slice(data);
+                if let (Some(r), true) = (&self.red, flags & red::FLAG != 0) {
+                    r.lock().unwrap().append(&mut msg, seq);
+                }
                 if let (Err(TrySendError::Full(_) | TrySendError::Closed(_)), Some(idr)) =
                     (tx.try_send(msg), idr)
                 {
@@ -3117,7 +3181,7 @@ pub async fn run(
     let (video, audio) = if let Some(ws) = t.ws.clone() {
         (
             Arc::new(Tx::ws(KIND_VIDEO, ws.video, Some(idr.clone()))),
-            Arc::new(Tx::ws(KIND_AUDIO, ws.audio, None)),
+            Arc::new(Tx::ws(KIND_AUDIO, ws.audio, None).with_red(t.red)),
         )
     } else {
         let (vp, ap) = control::ready_ports(&ready).ok_or(format!("bad ready: {ready}"))?;
@@ -3188,8 +3252,8 @@ pub async fn run(
             }
         }
         (
-            Arc::new(Tx::open_many(KIND_VIDEO, &vto, 40).map_err(io)?),
-            Arc::new(Tx::open_many(KIND_AUDIO, &ato, 48).map_err(io)?),
+            Arc::new(Tx::open_many(KIND_VIDEO, &vto, 40, false).map_err(io)?),
+            Arc::new(Tx::open_many(KIND_AUDIO, &ato, 48, t.red).map_err(io)?),
         )
     };
 
@@ -3511,7 +3575,7 @@ pub async fn run(
                     }
                     if let (true, true, Some(ap)) = (m.who.audio(), m.audio.is_some(), port_of(&r, "audio_port")) {
                         let d = Dest::open(&m.ifname, SocketAddrV4::new(m.address, ap), 48, seal()?).map_err(io)?;
-                        new.push(audio.join(d.of_member(&m.who.id)));
+                        new.push(audio.join(d.of_member(&m.who.id).with_red(t.red && m.red)));
                     }
                     Ok(new)
                 });
@@ -4116,6 +4180,67 @@ mod tests {
         }
     }
 
+    /// Sound to a group where one member reads copies (PROTOCOL.md 4, audio): its packets carry frames n−2 and n−4 as
+    /// they went to it (header and sealed payload), each opening under its own header; the other's are the frame
+    /// alone. An OpusHead carries none and takes its number from the top half: the frames' numbers have no gap.
+    #[test]
+    fn sound_carries_copies_to_a_receiver_that_reads_them() {
+        let key = [9u8; 16];
+        let (rx_a, mut da) = pair();
+        let (rx_b, db) = pair();
+        da.seal = Seal::new(&key);
+        let tx = Tx::udp(KIND_AUDIO, vec![da.with_red(true), db]);
+        tx.send_frame(&opus_head(), F_CONFIG, 0, 0);
+        for i in 0..5u8 {
+            tx.send_frame(&[i; 100], 0, i as u64 * 5000, 0);
+        }
+        let recv = |rx: &UdpSocket| {
+            let mut buf = [0u8; 2000];
+            let n = rx.recv(&mut buf).unwrap();
+            buf[..n].to_vec()
+        };
+        let seal = Seal::new(&key).unwrap();
+        let open = |h: &wire::Header, body: &[u8]| {
+            let mut f = body.to_vec();
+            assert!(
+                seal.open(&h.to_bytes(), &mut f),
+                "opens under its own header"
+            );
+            f
+        };
+        for rx in [&rx_a, &rx_b] {
+            let (h, _) = wire::Header::parse(&recv(rx))
+                .map(|(h, d)| (h, d.len()))
+                .unwrap();
+            assert_eq!((h.seq, h.flags), (0x8000_0000, F_CONFIG));
+        }
+        let a: Vec<Vec<u8>> = (0..5).map(|_| recv(&rx_a)).collect();
+        let (h, rest) = wire::Header::parse(&a[4]).unwrap();
+        assert_eq!((h.seq, h.flags), (4, red::FLAG));
+        assert_eq!(open(&h, &rest[..h.len as usize]), [4; 100]);
+        let copies: Vec<_> = red::copies(&a[4], HEADER + h.len as usize).collect();
+        assert_eq!(
+            copies.iter().map(|(c, _)| c.seq).collect::<Vec<_>>(),
+            [2, 0]
+        );
+        for (c, body) in copies {
+            assert_eq!(
+                &a[c.seq as usize][..HEADER + body.len()],
+                &[&c.to_bytes()[..], body].concat()
+            );
+            assert_eq!(open(&c, body), [c.seq as u8; 100]);
+        }
+        for i in 0..5u8 {
+            let b = recv(&rx_b);
+            assert_eq!(
+                (b[1], b.len()),
+                (0, HEADER + 100),
+                "no copies for one that does not read them"
+            );
+            assert_eq!((b[11], &b[HEADER..]), (i, &[i; 100][..]));
+        }
+    }
+
     fn pair() -> (UdpSocket, Dest) {
         let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
         rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
@@ -4213,7 +4338,8 @@ mod tests {
         audio.send_frame(b"o", 0, 2, 0);
         audio.send_frame(&opus_head(), F_CONFIG, 3, 0);
         audio.send_frame(b"o", 0, 3, 0);
-        assert_eq!(got(&b), [(3, F_CONFIG, 0), (4, 0, 0)]);
+        // The OpusHeads number from the top half; the frames' numbers run on without them.
+        assert_eq!(got(&b), [(0x8000_0001, F_CONFIG, 0), (2, 0, 0)]);
         assert_eq!(got(&a).len(), 5);
     }
 
@@ -4253,6 +4379,7 @@ mod tests {
             ifname: String::new(),
             audio: None,
             plays: vec![crate::limits::OPUS],
+            red: false,
             cmd,
             events: events.subscribe(),
             shows: vec![luch_proto::session::AVC],

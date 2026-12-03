@@ -3040,6 +3040,19 @@ async fn start_mirror(
             );
         }
     }
+    // Copies of earlier frames in each sound packet, when everyone who hears it reads them: one stream for all.
+    let red = {
+        let mut reads = Vec::new();
+        if primary_sound && audio.is_some() {
+            reads.push(limits::reads_red(&welcome));
+        }
+        for m in group.iter().flat_map(|g| &g.members) {
+            if m.who.audio() && m.audio.is_some() {
+                reads.push(m.red);
+            }
+        }
+        limits::agree_red(sound, &reads)
+    };
     let (left_tx, mut left_rx) = mpsc::unbounded_channel::<String>();
     let gid = group.as_ref().map(|g| g.id.clone());
     let target = mirror::Target {
@@ -3055,6 +3068,7 @@ async fn start_mirror(
         mirror169,
         audio,
         sound,
+        red,
         audio_only,
         virtual_scale: display::virtual_scale(&welcome),
         input: (input::mode() != "off").then(|| input::Config {
@@ -3266,6 +3280,7 @@ fn group_member(s: &State, mid: &str, role: String) -> fdo::Result<mirror::Membe
         ifname: r.ifname.clone(),
         audio: limits::start_audio("on", w, mirror::AUDIO_FRAME_MS),
         plays: sound_formats(&r.name, mid, w),
+        red: limits::reads_red(w),
         cmd: c.cmd.clone(),
         events: c.events.subscribe(),
         shows: p::session::CODECS
@@ -3653,6 +3668,10 @@ async fn run_web<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     // list plays Opus.
     if let Some(a) = hello["audio"].as_array() {
         welcome["hw"]["audio"] = json!(a);
+    }
+    // A page that reads copies of earlier sound frames says so: a frame dropped for a full queue is played from them.
+    if hello["audio_red"] == true {
+        welcome["hw"]["audio_red"] = json!(true);
     }
     {
         let mut s = st.lock().await;

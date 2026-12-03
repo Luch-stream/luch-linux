@@ -52,8 +52,69 @@ test('the hello lists the sound formats this browser plays, Opus first, none wit
                               [{opus: false}, ['audio/pcm']]]) {
     const r = receiver(opts);
     r.run('reset()');
-    assert.deepEqual([...r.sent.find(m => m.t === 'hello').audio], want, JSON.stringify(opts));
+    const hello = r.sent.find(m => m.t === 'hello');
+    assert.deepEqual([...hello.audio], want, JSON.stringify(opts));
+    assert.equal(hello.audio_red, want.length > 0, 'copies are read wherever sound is played');
   }
+});
+
+// A sound packet as luchd sends it with copies (flags bit5, PROTOCOL.md 4): header, payload, a count, then each copy.
+function withCopies(seq, payload, earlier = []) {
+  const one = (s, flags, d) => {
+    const b = new Uint8Array(24 + d.length), v = new DataView(b.buffer);
+    b[0] = 2; b[1] = flags;
+    v.setUint32(8, s); v.setUint32(12, s * 5000); v.setUint32(16, d.length);
+    b.set(d, 24);
+    return b;
+  };
+  const parts = [one(seq, 0x20, payload), Uint8Array.of(earlier.length), ...earlier.map(([s, d]) => one(s, 0x20, d))];
+  const b = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  parts.reduce((at, p) => (b.set(p, at), at + p.length), 0);
+  return b;
+}
+
+test('PCM copies go to the playout as copies, with how far behind their packet they came', async () => {
+  const r = receiver();
+  r.run('reset()');
+  r.run(`ctrl({t: 'start', audio: {codec: 'audio/pcm', rate: 48000, channels: 2, frame_ms: 5}})`);
+  await r.run('playerLoading');
+  const frame = n => new Uint8Array(960).fill(n);
+  r.run('media')(withCopies(12, frame(1), [[10, frame(2)], [8, frame(3)]]));
+  assert.deepEqual(r.posted.map(m => [m.seq, m.pts, m.back]), [[12, 60000, undefined], [10, 50000, 10000],
+                                                              [8, 40000, 20000]]);
+  assert.ok(Math.abs(r.posted[1].pcm[0] - 0x0202 / 32768) < 1e-9, 'the copy\'s own samples');
+});
+
+test('Opus is decoded in sequence: after a gap the packets wait for the copy, and only in a stream with copies', async () => {
+  const r = receiver();
+  const decoded = [];
+  r.context.window.AudioDecoder = r.context.AudioDecoder = class {
+    constructor(o) { this.state = 'unconfigured'; }
+    configure() { this.state = 'configured'; }
+    decode(chunk) { decoded.push([chunk.timestamp / 5000, chunk.data[0]]); }
+  };
+  r.run('reset()');
+  r.run(`ctrl({t: 'start', audio: {codec: 'audio/opus', frame_ms: 5}})`);
+  await r.run('playerLoading');
+  const head = new Uint8Array(24 + 19);
+  head[0] = 2; head[1] = 2; head[19] = 19;
+  r.run('media')(head);
+  const op = n => Uint8Array.of(n, n, n);
+  r.run('media')(withCopies(10, op(10)));
+  // 11 lost; 12 waits for it, and 13 brings its copy.
+  r.run('media')(withCopies(12, op(12), [[10, op(10)]]));
+  assert.deepEqual(decoded, [[10, 10]]);
+  r.run('media')(withCopies(13, op(13), [[11, op(11)]]));
+  assert.deepEqual(decoded, [[10, 10], [11, 11], [12, 12], [13, 13]]);
+  // 14 and its copies lost: given up on when 18 is in (its copy would have been in 16 or 18).
+  for (const n of [15, 16, 17]) r.run('media')(withCopies(n, op(n)));
+  assert.equal(decoded.length, 4);
+  r.run('media')(withCopies(18, op(18)));
+  assert.deepEqual(decoded.slice(4).map(d => d[0]), [15, 16, 17, 18]);
+  // A stream without copies is decoded as it comes.
+  const plain = (n) => { const b = withCopies(n, op(n)).slice(0, 27); b[1] = 0; return b; };
+  r.run('media')(plain(20));
+  assert.deepEqual(decoded.at(-1), [20, 20]);
 });
 
 test('PCM goes to the playout as floats with its sequence and pts, once the worklet is there', async () => {
@@ -122,9 +183,10 @@ function rng(seed) {
 }
 
 // The sender's 997 Hz tone through a network (loss, jitter, reorder) with its clock `ppm` off, played for `secs`.
-function play(secs, {ppm = 0, loss = 0, jitterMs = 0, seed = 7} = {}) {
+function play(secs, {ppm = 0, loss = 0, jitterMs = 0, seed = 7, red = false} = {}) {
   const {p, context} = playout();
   const rand = rng(seed), out = [], pending = [];
+  const post = data => p.port.onmessage({data});
   const sendEvery = 5000 * (1 - ppm * 1e-6);    // the sender's 5 ms, by our clock
   let nextSend = 0, seq = 0;
   for (let n = 0; n * 128 < secs * 48000; n++) {
@@ -140,7 +202,12 @@ function play(secs, {ppm = 0, loss = 0, jitterMs = 0, seed = 7} = {}) {
     while (pending.length && pending[0].at <= now) {
       const d = pending.shift();
       context.currentTime = now / 1e6;
-      p.port.onmessage({data: {seq: d.seq, pts: d.seq * 5000, pcm: d.pcm}});
+      post({seq: d.seq, pts: d.seq * 5000, pcm: d.pcm});
+      // Its copies of frames n−2 and n−4, as luchd sends them.
+      for (const back of red ? [2, 4] : []) {
+        const s = d.seq - back;
+        if (s >= 0) post({seq: s, pts: s * 5000, pcm: tone(s * 240), back: back * 5000});
+      }
     }
     context.currentTime = now / 1e6; context.currentFrame = n * 128;
     const l = new Float32Array(128), r = new Float32Array(128);
@@ -202,6 +269,17 @@ for (const ppm of [200, -200]) {
     assert.ok(stats.audio_ms_p99 < 40, JSON.stringify(stats));
   });
 }
+
+test('with copies, a lost frame is played from its copy: no crackle, and almost nothing concealed', () => {
+  const plain = play(30, {loss: 0.02, jitterMs: 2});
+  const {out, stats} = play(30, {loss: 0.02, jitterMs: 2, red: true});
+  assert.deepEqual(crackles(out).events, [], JSON.stringify(stats));
+  assert.equal(plain.stats.repaired, 0);
+  // About 120 of 6000 lost: nearly all repaired; concealed (lost or late) twenty times less.
+  assert.ok(stats.repaired > 100, JSON.stringify(stats));
+  assert.ok(stats.plc * 20 < plain.stats.plc, `${JSON.stringify(stats)} ${JSON.stringify(plain.stats)}`);
+  assert.ok(stats.target_ms > plain.stats.target_ms + 9, 'the wait covers the nearest copy while losses come');
+});
 
 test('a new stream (reset) starts the playout over', () => {
   const {p} = playout();

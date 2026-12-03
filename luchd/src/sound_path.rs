@@ -122,6 +122,8 @@ pub struct Sent {
     pub pts: u32,
     pub flags: u8,
     pub data: Vec<u8>,
+    /// What follows the frame: copies of earlier ones (PROTOCOL.md 4, audio), or nothing.
+    pub copies: Vec<u8>,
 }
 
 /// Where luchd's packets go.
@@ -151,11 +153,13 @@ fn collector(stop: Arc<AtomicBool>) -> (u16, Kept) {
             };
             if let Some((h, d)) = luch_proto::wire::Header::parse(&buf[..n]) {
                 if h.kind == luch_proto::wire::KIND_AUDIO && h.data_shards == 1 {
+                    let len = d.len().min(h.len as usize);
                     k.lock().unwrap().push(Sent {
                         seq: h.seq,
                         pts: h.pts_us,
                         flags: h.flags,
-                        data: d[..d.len().min(h.len as usize)].to_vec(),
+                        data: d[..len].to_vec(),
+                        copies: d[len..].to_vec(),
                     });
                 }
             }
@@ -266,6 +270,7 @@ pub async fn run(codec: &'static str, secs: u64, drift_ppm: f64, way: Way) -> Ru
         ws: None,
         audio: Some(json!({"codec": codec, "rate": 48000, "channels": 2, "frame_ms": 5})),
         sound: codec,
+        red: crate::limits::agree_red(codec, &[crate::limits::reads_red(&o.first)]),
         audio_only: true,
         virtual_scale: 1.0,
         input: None,
@@ -352,8 +357,9 @@ pub async fn run(codec: &'static str, secs: u64, drift_ppm: f64, way: Way) -> Ru
 }
 
 /// A recorded run played back: what luchd sent, through `bad`, the sender's clock `drift_ppm` off, into luch-recv's
-/// playout and a card that takes 5 ms every 5 ms, all on a simulated clock (µs).
-pub fn replay(sent: &[Sent], codec: &str, drift_ppm: f64, bad: Bad) -> Replayed {
+/// playout and a card that takes 5 ms every 5 ms, all on a simulated clock (µs). `red`: the copies of earlier frames
+/// in each packet are read, as luch-recv's session reads them; else they are left unread, as an older receiver would.
+pub fn replay(sent: &[Sent], codec: &str, drift_ppm: f64, bad: Bad, red: bool) -> Replayed {
     use luch_recv::playout::{self, Playout};
     let dec: Box<dyn playout::Decode> = if codec == crate::limits::PCM {
         Box::new(playout::Pcm)
@@ -406,6 +412,13 @@ pub fn replay(sent: &[Sent], codec: &str, drift_ppm: f64, bad: Bad) -> Replayed 
             }
             let s = media[i];
             p.push(s.seq, s.pts, s.data.clone(), at);
+            if red && s.flags & luch_proto::red::FLAG != 0 {
+                let datagram = [&s.data[..], &s.copies[..]].concat();
+                for (c, body) in luch_proto::red::copies(&datagram, s.data.len()) {
+                    let back = s.pts.wrapping_sub(c.pts_us) as i32 as i64;
+                    p.push_copy(c.seq, c.pts_us, body.to_vec(), back, at);
+                }
+            }
             next.next();
         }
         let before = trace.then(|| p.stats.clone());
@@ -413,7 +426,7 @@ pub fn replay(sent: &[Sent], codec: &str, drift_ppm: f64, bad: Bad) -> Replayed 
         if let Some(b) = before {
             let a = &p.stats;
             let d = (
-                a.plc - b.plc,
+                a.plc - b.plc + a.repaired - b.repaired,
                 a.stretched - b.stretched,
                 a.late - b.late,
                 a.dropped - b.dropped,
@@ -424,7 +437,7 @@ pub fn replay(sent: &[Sent], codec: &str, drift_ppm: f64, bad: Bad) -> Replayed 
             );
             if d != (0, 0, 0, 0, 0, 0, 0, 0) {
                 eprintln!(
-                    "[trace] {:.3} s plc {} stretched {} late {} dropped {} repeated {} resyncs {} overflow {} underruns {}",
+                    "[trace] {:.3} s plc+repaired {} stretched {} late {} dropped {} repeated {} resyncs {} overflow {} underruns {}",
                     out.len() as f64 / 48000.0,
                     d.0,
                     d.1,
@@ -441,8 +454,11 @@ pub fn replay(sent: &[Sent], codec: &str, drift_ppm: f64, bad: Bad) -> Replayed 
         now += 5_000;
     }
     if let Ok(keep) = std::env::var("LUCH_SOUND_TEST_KEEP") {
-        let path =
-            std::path::PathBuf::from(format!("{keep}/replay-{}.wav", codec.replace('/', "-")));
+        let path = std::path::PathBuf::from(format!(
+            "{keep}/replay-{}{}.wav",
+            codec.replace('/', "-"),
+            if red { "-copies" } else { "" }
+        ));
         if let Ok(mut w) = luch_recv::dac::Wav::create(&path, playout::RATE, 1) {
             let b: Vec<u8> = out
                 .iter()
@@ -468,6 +484,8 @@ fn pack(sent: &[Sent]) -> Vec<u8> {
         b.push(s.flags);
         b.extend_from_slice(&(s.data.len() as u32).to_le_bytes());
         b.extend_from_slice(&s.data);
+        b.extend_from_slice(&(s.copies.len() as u32).to_le_bytes());
+        b.extend_from_slice(&s.copies);
     }
     b
 }
@@ -475,15 +493,17 @@ fn pack(sent: &[Sent]) -> Vec<u8> {
 fn unpack(mut b: &[u8]) -> Vec<Sent> {
     let mut out = Vec::new();
     let u32at = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
-    while b.len() >= 13 {
+    while b.len() >= 17 {
         let len = u32at(b, 9) as usize;
+        let more = u32at(b, 13 + len) as usize;
         out.push(Sent {
             seq: u32at(b, 0),
             pts: u32at(b, 4),
             flags: b[8],
             data: b[13..13 + len].to_vec(),
+            copies: b[17 + len..17 + len + more].to_vec(),
         });
-        b = &b[13 + len..];
+        b = &b[17 + len + more..];
     }
     out
 }
@@ -577,8 +597,8 @@ async fn a_good_network_and_one_clock_are_clean() {
     }
 }
 
-/// luchd's tone recorded for `secs`, its clock `ppm` off, then played through the bad network on the simulated clock.
-async fn recorded(codec: &'static str, secs: u64, ppm: f64) -> Replayed {
+/// luchd's tone recorded for `secs`, its clock `ppm` off: the packets as it sent them.
+async fn recorded(codec: &'static str, secs: u64, ppm: f64) -> Vec<Sent> {
     // LUCH_SOUND_TEST_KEEP: the packets kept there, and taken from there by the next run (a replay to look into).
     let file = std::env::var("LUCH_SOUND_TEST_KEEP")
         .ok()
@@ -598,11 +618,20 @@ async fn recorded(codec: &'static str, secs: u64, ppm: f64) -> Replayed {
         "{} packets in {secs} s",
         sent.len()
     );
-    let p = replay(&sent, codec, ppm, NETEM);
+    sent
+}
+
+/// The packets played through the bad network on the simulated clock, the copies in them read or not.
+fn replayed(sent: &[Sent], codec: &str, secs: u64, ppm: f64, red: bool) -> Replayed {
+    let p = replay(sent, codec, ppm, NETEM, red);
     let report = p.report.as_ref().unwrap();
+    let how = format!(
+        "{codec} {ppm:+} ppm{}",
+        if red { ", copies read" } else { "" }
+    );
     eprintln!(
-        "[sound path] {codec} {ppm:+} ppm: {}\n[sound path] {codec} {ppm:+} ppm: {} packets; network passed {} lost {} \
-         reordered {}; playout {:?} audio_ms p50 {:.1} p99 {:.1}",
+        "[sound path] {how}: {}\n[sound path] {how}: {} packets; network passed {} lost {} reordered {}; playout {:?} \
+         audio_ms p50 {:.1} p99 {:.1}",
         report.summary(),
         p.packets,
         p.net.0,
@@ -620,6 +649,45 @@ async fn recorded(codec: &'static str, secs: u64, ppm: f64) -> Replayed {
     p
 }
 
+/// Opus's packets played without and with their copies: the numbers side by side, and the copies' take checked.
+fn with_and_without_copies(sent: &[Sent], secs: u64, ppm: f64) -> Replayed {
+    let codec = crate::limits::OPUS;
+    assert!(
+        sent.iter()
+            .filter(|s| s.flags & luch_proto::wire::F_CONFIG == 0)
+            .all(|s| s.flags & luch_proto::red::FLAG != 0),
+        "luch-recv lists hw.audio_red: every frame carries copies"
+    );
+    let without = replayed(sent, codec, secs, ppm, false);
+    let with = replayed(sent, codec, secs, ppm, true);
+    let per_min = |p: &Replayed| {
+        let r = p.report.as_ref().unwrap();
+        r.events.len() as f64 * 60.0 / r.seconds
+    };
+    eprintln!(
+        "[sound path] copies: clicks {} -> {} ({:.2} -> {:.2} a minute), concealed {} -> {}, repaired {}, \
+         target {:.1} -> {:.1} ms, audio_ms p99 {:.1} -> {:.1}",
+        without.report.as_ref().unwrap().events.len(),
+        with.report.as_ref().unwrap().events.len(),
+        per_min(&without),
+        per_min(&with),
+        without.stats.plc,
+        with.stats.plc,
+        with.stats.repaired,
+        without.stats.target_ms,
+        with.stats.target_ms,
+        without.stats.audio_ms_at(0.99),
+        with.stats.audio_ms_at(0.99)
+    );
+    assert!(
+        with.stats.repaired * 10 > with.net.1 * 8,
+        "most lost frames are played from copies: {:?}",
+        with.stats
+    );
+    assert!(with.stats.plc < without.stats.plc, "{:?}", with.stats);
+    with
+}
+
 /// The playout kept to its target through the drift: never dry, never a jump, the latency bounded.
 fn kept_up(s: &luch_recv::playout::Stats) {
     assert_eq!((s.underruns, s.resyncs), (0, 0), "{s:?}");
@@ -633,7 +701,8 @@ async fn opus_through_a_bad_network_and_a_fast_clock_has_no_crackle() {
     if !luch_recv::player::plays_opus() {
         return eprintln!("no Opus here: skipped");
     }
-    let p = recorded(crate::limits::OPUS, secs(), 200.0).await;
+    let sent = recorded(crate::limits::OPUS, secs(), 200.0).await;
+    let p = with_and_without_copies(&sent, secs(), 200.0);
     let r = p.report.unwrap();
     assert!(r.events.is_empty(), "{}", r.summary());
     kept_up(&p.stats);
@@ -642,7 +711,12 @@ async fn opus_through_a_bad_network_and_a_fast_clock_has_no_crackle() {
 /// The same with raw PCM, the sender 200 ppm slow.
 #[tokio::test(flavor = "multi_thread")]
 async fn pcm_through_a_bad_network_and_a_slow_clock_has_no_crackle() {
-    let p = recorded(crate::limits::PCM, secs(), -200.0).await;
+    let sent = recorded(crate::limits::PCM, secs(), -200.0).await;
+    assert!(
+        sent.iter().all(|s| s.copies.is_empty()),
+        "no copy fits beside a PCM frame: none are sent"
+    );
+    let p = replayed(&sent, crate::limits::PCM, secs(), -200.0, false);
     let r = p.report.unwrap();
     assert!(r.events.is_empty(), "{}", r.summary());
     kept_up(&p.stats);
@@ -652,8 +726,12 @@ async fn pcm_through_a_bad_network_and_a_slow_clock_has_no_crackle() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
 async fn ten_minutes_of_each_have_no_crackle() {
-    for (codec, ppm) in [(crate::limits::OPUS, 200.0), (crate::limits::PCM, -200.0)] {
-        let r = recorded(codec, 600, ppm).await.report.unwrap();
-        assert!(r.events.is_empty(), "{}", r.summary());
-    }
+    let opus = recorded(crate::limits::OPUS, 600, 200.0).await;
+    let r = with_and_without_copies(&opus, 600, 200.0).report.unwrap();
+    assert!(r.events.is_empty(), "{}", r.summary());
+    let pcm = recorded(crate::limits::PCM, 600, -200.0).await;
+    let r = replayed(&pcm, crate::limits::PCM, 600, -200.0, false)
+        .report
+        .unwrap();
+    assert!(r.events.is_empty(), "{}", r.summary());
 }
