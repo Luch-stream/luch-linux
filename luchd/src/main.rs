@@ -2112,7 +2112,7 @@ impl Luch {
                 address: r.address.clone(),
                 ifname: r.ifname.clone(),
                 port: r.port,
-                can: tv::Kind::Luch.can().to_vec(),
+                can: tv::luch_can(&r.id),
                 screen: true,
             })
             .collect();

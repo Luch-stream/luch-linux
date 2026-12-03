@@ -1541,3 +1541,57 @@ fn airplay_rows_rank_between_cast_and_dlna_and_speakers_have_no_screen() {
     );
     assert!(row.get("screen").is_none());
 }
+
+/// assets/transports/ways.json is what every app shows of a way when luchd says nothing (an older luchd, the Mac,
+/// Windows and Android copies): each way's `can` there is what luchd sends for a row of that way.
+#[test]
+fn the_shared_words_can_what_luchd_says() {
+    let ways: Value =
+        serde_json::from_str(include_str!("../../../assets/transports/ways.json")).unwrap();
+    let shared = |way: &str| -> std::collections::BTreeSet<String> {
+        ways["ways"][way]["can"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{way} has no can"))
+            .iter()
+            .map(|c| c.as_str().unwrap().to_string())
+            .collect()
+    };
+    let ours = |can: &[&str]| -> std::collections::BTreeSet<String> {
+        can.iter().map(|c| c.to_string()).collect()
+    };
+    // Each kind luchd has is a way of the same name; Miracast over the network ("via": "mice") is one more.
+    for k in [
+        Kind::Luch,
+        Kind::Cast,
+        Kind::AirPlay,
+        Kind::Dlna,
+        Kind::Miracast,
+    ] {
+        assert_eq!(shared(k.as_str()), ours(k.can()), "{k:?}");
+    }
+    assert_eq!(shared("mice"), ours(Kind::Miracast.can()));
+    // A browser running the web receiver is a Luch row with its own can.
+    assert_eq!(shared("browser"), ours(&luch_can("web-0b6f")));
+    assert_eq!(shared("luch"), ours(&luch_can("3f0c2a8e-9d1b-4c7e")));
+    // And the rows luchd sends say the same: one of each, as Devices gives them.
+    let rows = group([
+        entry(Kind::Cast, "cast:a", "192.168.1.70"),
+        entry(Kind::AirPlay, "airplay:b", "192.168.1.71"),
+        entry(Kind::Dlna, "dlna:c", "192.168.1.72"),
+        entry(Kind::Miracast, "miracast:d", "192.168.1.73"),
+    ]);
+    for g in &rows {
+        let t = &describe(g)["transports"][0];
+        let way = match (t["kind"].as_str().unwrap(), t["via"].as_str()) {
+            ("miracast", Some("mice")) => "mice",
+            (k, _) => k,
+        };
+        let sent: std::collections::BTreeSet<String> = t["can"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c.as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(shared(way), sent, "{way}");
+    }
+}

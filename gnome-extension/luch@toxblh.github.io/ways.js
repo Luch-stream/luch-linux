@@ -50,11 +50,13 @@ export const WAYS = {
                 250
             ],
             "can": [
+                "mirror",
                 "media",
                 "photo",
                 "volume",
                 "subs",
-                "rate"
+                "rate",
+                "audio"
             ],
             "color": "#2F6FDB"
         },
@@ -112,8 +114,12 @@ export const WAYS = {
                 300
             ],
             "can": [
+                "mirror",
+                "media",
+                "photo",
                 "audio",
-                "volume"
+                "volume",
+                "rate"
             ],
             "color": "#5E6472"
         },
@@ -132,8 +138,6 @@ export const WAYS = {
             ],
             "can": [
                 "mirror",
-                "media",
-                "photo",
                 "audio"
             ],
             "color": "#7A55CF"

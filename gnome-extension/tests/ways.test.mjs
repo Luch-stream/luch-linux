@@ -67,7 +67,8 @@ test('the way is told by the kind, the id where the kind says too little', () =>
 
 test('badges say what the way can, and only Luch is fast', () => {
     assert.deepEqual(Ways.badgesOf('luch', shared.ways.luch.can), ['fast', 'mirror', 'media']);
-    assert.deepEqual(Ways.badgesOf('browser', shared.ways.browser.can), ['mirror', 'media']);
+    // luchd's web receiver shows the screen and plays its sound, no files.
+    assert.deepEqual(Ways.badgesOf('browser', shared.ways.browser.can), ['mirror']);
     assert.deepEqual(Ways.badgesOf('cast', ['media', 'photo', 'rate']), ['media']);
     assert.deepEqual(Ways.badgesOf('cast', ['mirror', 'media']), ['mirror', 'media']);
     assert.deepEqual(Ways.badgesOf('miracast', ['mirror']), ['mirror']);

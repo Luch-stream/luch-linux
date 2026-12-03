@@ -103,9 +103,11 @@ impl Kind {
     pub fn can(self) -> &'static [&'static str] {
         match self {
             Kind::Luch => &[
-                "mirror", "media", "photo", "doc", "apps", "volume", "subs", "rate",
+                "mirror", "media", "photo", "doc", "apps", "volume", "subs", "rate", "audio",
             ],
-            Kind::Cast => &["mirror", "media", "photo", "volume", "subs", "rate"],
+            Kind::Cast => &[
+                "mirror", "media", "photo", "volume", "subs", "rate", "audio",
+            ],
             Kind::Miracast => &["mirror"],
             Kind::Dlna => &["media", "photo", "volume", "subs"],
             Kind::AirPlay => &["mirror", "media", "photo", "audio", "volume", "rate"],
@@ -124,6 +126,16 @@ impl Kind {
             // A volume step: one RTSP request on the open session.
             Kind::AirPlay => 100,
         }
+    }
+}
+
+/// What a Luch row can: a receiver's everything, or, for a browser showing luchd's web receiver (a "web-" id), the
+/// screen and its sound only (web.html plays no files).
+pub fn luch_can(id: &str) -> Vec<&'static str> {
+    if id.starts_with("web-") {
+        vec!["mirror", "audio"]
+    } else {
+        Kind::Luch.can().to_vec()
     }
 }
 
