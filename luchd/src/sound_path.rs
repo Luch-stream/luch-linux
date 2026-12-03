@@ -107,6 +107,9 @@ pub struct Run {
 
 /// luchd's test tone to luch-recv for `secs`, through `bad`, the sender's clock `drift_ppm` off.
 pub async fn run(codec: &'static str, secs: u64, drift_ppm: f64, bad: Bad) -> Run {
+    // One at a time: runs side by side share the CPU, and a stall of the test machine is not the sound path's.
+    static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _one = ONE.lock().await;
     let dir = std::env::temp_dir().join(format!("luch-sound-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let wav = dir.join("played.wav");
@@ -221,6 +224,9 @@ pub async fn run(codec: &'static str, secs: u64, drift_ppm: f64, bad: Bad) -> Ru
             receiver = r;
         }
     }
+    // What the card played until the stop is the run; the stop itself (the sender gone, the playout fading out over
+    // what it still holds) is not. The file is behind the card by its write buffer at most, so this is all before it.
+    let played = std::fs::metadata(&wav).map_or(0, |m| m.len().saturating_sub(44)) as usize / 4;
     let _ = ctl_tx.send(mirror::Ctl::Stop).await;
     let ended = tokio::time::timeout(Duration::from_secs(10), session).await;
     assert!(ended.is_ok(), "the session did not stop");
@@ -234,7 +240,8 @@ pub async fn run(codec: &'static str, secs: u64, drift_ppm: f64, bad: Bad) -> Ru
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
     drop(tv);
-    let (x, rate) = luch_latency::tone::read_wav(&bytes).unwrap();
+    let (mut x, rate) = luch_latency::tone::read_wav(&bytes).unwrap();
+    x.truncate(played);
     let report = luch_latency::tone::analyse(&x, rate, &Default::default());
     let card = std::fs::read_to_string(wav.with_extension("json"))
         .ok()
