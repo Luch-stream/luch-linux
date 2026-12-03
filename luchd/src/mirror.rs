@@ -624,9 +624,15 @@ impl LocalMute {
             "load-module",
             "module-null-sink",
             &format!("sink_name={CAST_SINK}"),
+            // The stream's own format: nothing resampled or converted before it is recorded.
+            "rate=48000",
+            "channels=2",
+            "format=s16le",
             // Its monitor before its volume (PipeWire takes it after by default): what is recorded for the receivers,
             // and played here in step, is the sound at full level whatever the keys did to the null sink.
-            "sink_properties='device.description=Luch monitor.channel-volumes=false'",
+            // Never suspended while idle: the monitor keeps time (silence) and the first sound is not cut.
+            "sink_properties='device.description=Luch monitor.channel-volumes=false node.pause-on-idle=false \
+             session.suspend-timeout-seconds=0'",
         ])?;
         let mute = LocalMute {
             prev: prev.clone(),
@@ -1782,6 +1788,34 @@ fn missing_words(m: Missing, f: Family, vendor: Option<u16>, fast: bool) -> Stri
     }
 }
 
+/// How the computer's sound is recorded: the monitor of the default sink (the `luch_cast` null sink while a session
+/// runs), timestamped by the capture's own clock as it hands the samples out, never by when they reach the pipeline
+/// (do-timestamp would put the scheduling jitter of every buffer into the stream; docs/audio.md).
+///
+/// `pulsesrc` with 40 ms of buffer in 5 ms periods: one late wake of luchd loses nothing.
+///
+/// `LUCH_AUDIO_CAPTURE=pipewire`: `pipewiresrc` straight on the sink instead (`stream.capture.sink`; `media.type`, or
+/// the session manager looks for a video node of that name and finds none), its quantum 256 samples (5.3 ms) and at
+/// least 4 of them buffered. Not the default until it has been checked on real computers (docs/audio.md): in a
+/// container it recorded, but not every time.
+pub fn sound_capture() -> String {
+    let pipewire = std::env::var("LUCH_AUDIO_CAPTURE").as_deref() == Ok("pipewire")
+        && gst::ElementFactory::find("pipewiresrc").is_some();
+    let sink = pactl(&["get-default-sink"]).filter(|s| !s.is_empty() && !s.contains(' '));
+    match (pipewire, sink) {
+        (true, Some(sink)) => format!(
+            "pipewiresrc target-object={sink} min-buffers=4 do-timestamp=false \
+             stream-properties=\"props,media.type=Audio,media.category=Capture,stream.capture.sink=true,\
+             node.latency=256/48000,node.name=luchd-capture\" \
+             ! audio/x-raw,rate=48000,channels=2"
+        ),
+        _ => format!(
+            "pulsesrc device=@DEFAULT_MONITOR@ buffer-time=40000 latency-time={lat}",
+            lat = AUDIO_FRAME_MS * 1000
+        ),
+    }
+}
+
 /// What the capture lacks on this computer, in words, before the person is asked to pick a screen: None when every
 /// element is there. `video`: the portal's (or niri's) picture goes through vapostproc; else only the sound.
 /// `opus`: the sound is encoded (not raw PCM).
@@ -1897,10 +1931,7 @@ fn pipeline(
     };
     let capture = match tone {
         Some(t) => t.source(),
-        None => format!(
-            "pulsesrc device=@DEFAULT_MONITOR@ do-timestamp=true buffer-time=10000 latency-time={lat}",
-            lat = AUDIO_FRAME_MS * 1000
-        ),
+        None => sound_capture(),
     };
     let desc = format!(
         "{video} {capture} ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 {tee}\
@@ -2265,6 +2296,8 @@ fn wire(
         );
     }
     let frames = Mutex::new(PcmFrames::default());
+    let last: Arc<Mutex<Option<(std::time::Instant, u64)>>> = Arc::default();
+    keep_even(asink.downgrade(), audio.clone(), last.clone(), pcm);
     asink.set_callbacks(
         gst_app::AppSinkCallbacks::builder()
             .new_sample(move |s| {
@@ -2274,20 +2307,109 @@ fn wire(
                 let (pts, lat) = timing(s, buf.pts());
                 if pcm {
                     // Raw PCM: no head, frames of 5 ms, one a datagram.
+                    let mut last = last.lock().unwrap();
                     for (frame, at) in frames.lock().unwrap().push(&map, pts) {
                         audio.send_frame(&frame, 0, at, lat);
+                        *last = Some((std::time::Instant::now(), at));
                     }
                     return Ok(gst::FlowSuccess::Ok);
                 }
                 if nh_audio.swap(false, Ordering::Relaxed) {
                     audio.send_frame(&opus_head(), F_CONFIG, pts, 0);
                 }
+                let mut last = last.lock().unwrap();
                 audio.send_frame(&map, 0, pts, lat);
+                *last = Some((std::time::Instant::now(), pts));
                 Ok(gst::FlowSuccess::Ok)
             })
             .build(),
     );
     need_head
+}
+
+/// While the capture hands out nothing (PipeWire stopped the stream: a suspend, a switch of sinks, a stall), silence
+/// in its place: a frame every 5 ms, its pts on from the last one's, so the receiver's playout keeps its timing
+/// instead of running dry, and has no gap to conceal. It starts after 20 ms without sound and stops when the capture
+/// goes on (or the pipeline is gone).
+fn keep_even(
+    sink: gst::glib::WeakRef<gst_app::AppSink>,
+    audio: Arc<Tx>,
+    last: Arc<Mutex<Option<(std::time::Instant, u64)>>>,
+    pcm: bool,
+) {
+    let spawned = std::thread::Builder::new()
+        .name("luchd-silence".into())
+        .spawn(move || {
+            let frame = std::time::Duration::from_millis(AUDIO_FRAME_MS as u64);
+            let mut silence: Option<Vec<u8>> = None;
+            let mut filling = false;
+            loop {
+                std::thread::sleep(frame);
+                match sink.upgrade() {
+                    None => break,
+                    Some(s) if s.current_state() == gst::State::Null => {
+                        if last.lock().unwrap().is_some() {
+                            break;
+                        }
+                        continue;
+                    }
+                    Some(_) => {}
+                }
+                let mut l = last.lock().unwrap();
+                let Some((at, pts)) = *l else { continue };
+                let behind = (at.elapsed().as_micros() / frame.as_micros()) as u32;
+                if behind < 4 {
+                    filling = false;
+                    continue;
+                }
+                let silence = silence.get_or_insert_with(|| {
+                    if pcm {
+                        vec![0u8; PcmFrames::FRAME]
+                    } else {
+                        opus_silence()
+                    }
+                });
+                if silence.is_empty() {
+                    continue;
+                }
+                if !filling {
+                    eprintln!("[luchd] the sound capture stopped: silence in its place");
+                    filling = true;
+                }
+                // Each frame due since the last one: at once the first time, then one a turn.
+                let pts = pts + behind as u64 * AUDIO_FRAME_MS as u64 * 1000;
+                audio.send_frame(silence, 0, pts, 0);
+                *l = Some((at + frame * behind, pts));
+            }
+        });
+    if let Err(e) = spawned {
+        eprintln!("[luchd] silence keeper: {e}");
+    }
+}
+
+/// One 5 ms Opus packet of silence, encoded as the stream is (empty if it cannot be made).
+fn opus_silence() -> Vec<u8> {
+    let make = || -> Option<Vec<u8>> {
+        let p = gst::parse::launch(&format!(
+            "audiotestsrc wave=silence num-buffers=20 samplesperbuffer=240 \
+             ! audio/x-raw,format=S16LE,rate=48000,channels=2 \
+             ! opusenc audio-type=restricted-lowdelay frame-size={AUDIO_FRAME_MS} bitrate={AUDIO_BPS} \
+               bitrate-type=cbr ! appsink name=out sync=false"
+        ))
+        .ok()?
+        .downcast::<gst::Pipeline>()
+        .ok()?;
+        let out = p.by_name("out")?.downcast::<gst_app::AppSink>().ok()?;
+        p.set_state(gst::State::Playing).ok()?;
+        let mut packets = Vec::new();
+        while let Some(s) = out.try_pull_sample(gst::ClockTime::from_seconds(2)) {
+            packets.push(s.buffer()?.map_readable().ok()?.to_vec());
+        }
+        let _ = p.set_state(gst::State::Null);
+        // One from the middle: the encoder settled on silence.
+        packets.get(packets.len() / 2).cloned()
+    };
+    make().unwrap_or_default()
 }
 
 /// Raw PCM (48 kHz, stereo, 16-bit little-endian) cut into frames of `AUDIO_FRAME_MS`, one a datagram, as a PCM
@@ -2297,16 +2419,24 @@ struct PcmFrames {
     rest: Vec<u8>,
     /// The pts (µs) of `rest`'s first byte.
     rest_pts: u64,
+    started: bool,
 }
 
 impl PcmFrames {
     const BYTES_PER_US: f64 = 48_000.0 * 4.0 / 1_000_000.0;
     const FRAME: usize = (48 * 4) * AUDIO_FRAME_MS as usize; // 960 bytes at 5 ms
 
+    /// A buffer whose pts is off from where the last one ended by more than this (µs) follows a gap of the capture
+    /// (or a jump of its clock): the frames start over at its pts, and the part frame before it is dropped.
+    const GAP_US: u64 = 2_000;
+
     fn push(&mut self, data: &[u8], pts: u64) -> Vec<(Vec<u8>, u64)> {
-        if self.rest.is_empty() {
+        let expected = self.rest_pts + (self.rest.len() as f64 / Self::BYTES_PER_US).round() as u64;
+        if self.rest.is_empty() || (self.started && pts.abs_diff(expected) > Self::GAP_US) {
+            self.rest.clear();
             self.rest_pts = pts;
         }
+        self.started = true;
         self.rest.extend_from_slice(data);
         let mut out = Vec::new();
         while self.rest.len() >= Self::FRAME {
@@ -4271,6 +4401,54 @@ mod tests {
         assert_eq!((out[0].0.len(), out[0].1), (960, 6_000));
         assert_eq!(&out[0].0[..384], &[1u8; 384][..]);
         assert_eq!(&out[0].0[384..], &[2u8; 576][..]);
+    }
+
+    /// The OpusHead sent is the one opusenc makes for the stream luchd encodes: its pre-skip is the encoder's.
+    #[test]
+    fn the_opus_head_has_the_encoders_pre_skip() {
+        gst::init().unwrap();
+        if gst::ElementFactory::find("opusenc").is_none() {
+            return;
+        }
+        let p = gst::parse::launch(&format!(
+            "audiotestsrc num-buffers=4 samplesperbuffer=240 ! audio/x-raw,rate=48000,channels=2 \
+             ! opusenc audio-type=restricted-lowdelay frame-size={AUDIO_FRAME_MS} bitrate={AUDIO_BPS} \
+               bitrate-type=cbr ! appsink name=out sync=false"
+        ))
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        let out = p
+            .by_name("out")
+            .unwrap()
+            .downcast::<gst_app::AppSink>()
+            .unwrap();
+        p.set_state(gst::State::Playing).unwrap();
+        let sample = out.pull_sample().unwrap();
+        let _ = p.set_state(gst::State::Null);
+        let caps = sample.caps().unwrap().structure(0).unwrap().to_owned();
+        let headers = caps.get::<gst::ArrayRef>("streamheader").unwrap();
+        let head = headers.as_slice()[0].get::<gst::Buffer>().unwrap();
+        let head = head.map_readable().unwrap();
+        assert_eq!(&head[..8], b"OpusHead");
+        assert_eq!(head[10..12], opus_head()[10..12], "pre-skip");
+    }
+
+    /// After a gap of the capture the frames start over at the new buffer's pts: the sound after it is not stamped
+    /// as if it had followed on (which would play it early, and the receiver's clock would chase the error).
+    #[test]
+    fn pcm_frames_start_over_after_a_capture_gap() {
+        let mut f = PcmFrames::default();
+        assert_eq!(f.push(&vec![1u8; 1344], 1_000)[0].1, 1_000);
+        // 2 ms left over; the next buffer comes 30 ms late.
+        let out = f.push(&vec![2u8; 1344], 38_000);
+        assert_eq!(out.len(), 1);
+        assert_eq!((out[0].0.len(), out[0].1), (960, 38_000));
+        assert!(out[0].0.iter().all(|&b| b == 2));
+        // A jitter of under a millisecond is not a gap: the 2 ms left over go on.
+        let out = f.push(&vec![3u8; 960], 45_900);
+        assert_eq!(out[0].1, 43_000);
+        assert_eq!(&out[0].0[..384], &[2u8; 384][..]);
     }
 
     /// A receiver without Opus that still gets an Opus start (an older sender's choice, or a welcome that did not
