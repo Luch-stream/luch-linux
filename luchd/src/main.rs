@@ -3366,7 +3366,7 @@ async fn start_miracast_p2p(
     let sys = Connection::system()
         .await
         .map_err(|e| fdo::Error::Failed(format!("no system bus: {e}")))?;
-    let p2p = std::sync::Arc::new(
+    let radio = std::sync::Arc::new(
         p2p::P2p::open(&sys, &p2p::Names::default())
             .await
             .map_err(|c| fdo::Error::NotSupported(c.why_not()))?,
@@ -3412,9 +3412,9 @@ async fn start_miracast_p2p(
     );
     tokio::spawn(async move {
         let opening = async {
-            let sink = p2p::session::sink_for(&p2p, &id, &say).await?;
+            let sink = p2p::session::sink_for(&radio, &id, &say).await?;
             luch_proto::crash::private(&sink.name);
-            p2p::session::open(p2p.clone(), &sink, &want, &ours, &say)
+            p2p::session::open(radio.clone(), &sink, &want, &ours, &say)
                 .await
                 .map(|o| (o, sink))
         };
@@ -3439,7 +3439,7 @@ async fn start_miracast_p2p(
                 // Given up halfway (StopMirror): NetworkManager may hold a connection of ours. (Every other failure
                 // took its group back already; and a group another session holds is never touched.)
                 if e == tv::wfd::STOPPED && p2p::session::held().is_none() {
-                    for g in p2p.cleanup(false).await {
+                    for g in radio.cleanup(false).await {
                         eprintln!("[luchd] p2p: ended {g}");
                     }
                 }
