@@ -465,6 +465,13 @@ impl Luch {
                     d.name
                 )));
             }
+            // Over Wi-Fi Direct there is nothing to hold before the show: Mirror makes the group and the session.
+            if let Some(s) = p2p::sightings::by_id(&id) {
+                return Err(fdo::Error::NotSupported(format!(
+                    "{} is reached over Wi-Fi Direct when it is mirrored to: Mirror it",
+                    s.name
+                )));
+            }
             if !st.found.contains_key(&id) && self.tvs.device(&id).is_none() {
                 return Err(fdo::Error::InvalidArgs(format!("unknown receiver: {id}")));
             }
