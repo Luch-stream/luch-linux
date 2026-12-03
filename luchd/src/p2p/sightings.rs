@@ -1,7 +1,8 @@
-//! Miracast sinks heard lately, as rows of the device list (`Devices`, kind "miracast"). A TV that is also on the
-//! LAN (found by mDNS, SSDP, Cast, MS-MICE) is one row, not two: its Wi-Fi Direct row takes the LAN row's address
-//! when it can be told to be the same TV. By the address its WFD IE gives (subelement 8), by its MAC (a Wi-Fi Direct
-//! device address is mostly the Wi-Fi MAC with the "locally administered" bit set), or by an exact, unique name.
+//! Miracast sinks heard lately, as rows of the device list (`Devices`, kind "miracast", id `miracast:<its Wi-Fi
+//! Direct address>`). A TV that is also on the LAN (found by mDNS, SSDP, Cast, MS-MICE) is one row, not two: its
+//! Wi-Fi Direct way takes the LAN row's address when it can be told to be the same TV. By the address its WFD IE
+//! gives (subelement 8), by its MAC (a Wi-Fi Direct device address is mostly the Wi-Fi MAC with the "locally
+//! administered" bit set), or by an exact, unique name.
 
 use std::{
     collections::HashMap,
@@ -40,8 +41,20 @@ pub fn fresh() -> Vec<Sink> {
 
 /// The sink a row id names.
 pub fn by_id(id: &str) -> Option<Sink> {
-    let addr = id.strip_prefix("miracast:")?;
+    let addr = p2p_mac(id)?;
     fresh().into_iter().find(|s| s.addr == addr)
+}
+
+/// The Wi-Fi Direct address in a Miracast way's id over Wi-Fi Direct; None for any other id (an MS-MICE sink's
+/// names its container id, a GUID).
+pub fn p2p_mac(id: &str) -> Option<&str> {
+    let mac = id.strip_prefix("miracast:")?;
+    let parts: Vec<&str> = mac.split(':').collect();
+    (parts.len() == 6
+        && parts
+            .iter()
+            .all(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_hexdigit())))
+    .then_some(mac)
 }
 
 /// The rows of the sinks heard lately, placed next to the LAN's (`lan`), reading the neighbour table.
@@ -65,10 +78,10 @@ fn same_device(p2p: &str, lan: &str) -> bool {
     }
 }
 
-/// Each sink as a row: at the address of the LAN row that is the same TV, else at "p2p:<its address>" (a row of
-/// its own).
+/// Each sink as a row: at the address of the LAN row that is the same TV (an MS-MICE sink's too), else at
+/// "p2p:<its address>" (a row of its own).
 pub fn place(sinks: &[Sink], lan: &[Entry], arp: &str) -> Vec<Entry> {
-    let lan: Vec<&Entry> = lan.iter().filter(|e| e.kind != Kind::Miracast).collect();
+    let lan: Vec<&Entry> = lan.iter().collect();
     let macs: Vec<(String, String)> = super::arp(arp)
         .into_iter()
         .map(|(ip, mac, _)| (ip.to_string(), mac))
@@ -208,6 +221,49 @@ mod tests {
             .unwrap();
         assert_eq!(tv::describe(alone)["kind"], "miracast");
         assert_eq!(tv::describe(alone)["can"], serde_json::json!(["mirror"]));
+    }
+
+    /// A TV that is an MS-MICE sink on the LAN and is heard over Wi-Fi Direct too: one row, two Miracast ways, and
+    /// mirroring takes MICE (no radio change) unless the Wi-Fi Direct way is named.
+    #[test]
+    fn a_mice_sink_heard_over_wifi_direct_too_is_one_row_that_prefers_mice() {
+        let mice = lan(
+            Kind::Miracast,
+            "miracast:5f1c2e3d-0000-1000-8000-0123456789ab",
+            "Office TV",
+            "192.168.1.60",
+        );
+        let sinks = [sink("02:00:00:00:00:81", "Office TV", &SINK_IE)];
+        let p2p = place(&sinks, std::slice::from_ref(&mice), "");
+        assert_eq!(p2p[0].address, "192.168.1.60");
+        assert!(p2p[0].over_p2p() && !mice.over_p2p());
+        let groups = tv::group(p2p.iter().cloned().chain([mice.clone()]));
+        assert_eq!(groups.len(), 1);
+        let g = &groups[0];
+        assert_eq!(
+            g.ways.iter().map(|w| w.id.as_str()).collect::<Vec<_>>(),
+            vec![mice.id.as_str(), "miracast:02:00:00:00:00:81"]
+        );
+        assert_eq!(tv::mirror_way(g, &mice.id).unwrap().id, mice.id);
+        assert_eq!(
+            tv::mirror_way(g, "miracast:02:00:00:00:00:81").unwrap().id,
+            "miracast:02:00:00:00:00:81"
+        );
+        assert_eq!(tv::describe(g)["transports"][1]["kind"], "miracast");
+        // Heard only over Wi-Fi Direct: its row mirrors that way.
+        let alone = tv::group(place(&sinks, &[], ""));
+        assert_eq!(
+            tv::mirror_way(&alone[0], "miracast:02:00:00:00:00:81")
+                .unwrap()
+                .address,
+            "p2p:02:00:00:00:00:81"
+        );
+        assert_eq!(
+            p2p_mac("miracast:02:00:00:00:00:81"),
+            Some("02:00:00:00:00:81")
+        );
+        assert_eq!(p2p_mac(&mice.id), None);
+        assert_eq!(p2p_mac("cast:02:00:00:00:00:81"), None);
     }
 
     #[test]

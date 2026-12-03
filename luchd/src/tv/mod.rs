@@ -151,6 +151,13 @@ impl From<&Device> for Entry {
     }
 }
 
+impl Entry {
+    /// A Miracast way over Wi-Fi Direct (p2p/), as against MS-MICE on the LAN: two ways of one kind.
+    pub fn over_p2p(&self) -> bool {
+        self.kind == Kind::Miracast && crate::p2p::sightings::p2p_mac(&self.id).is_some()
+    }
+}
+
 /// A TV with every way to reach it, best first; `ways[0]` names the row.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Group {
@@ -158,15 +165,17 @@ pub struct Group {
 }
 
 /// Puts the ways that lead to one TV together: the same address, each kind once (two Chromecasts at one address are
-/// a TV and a speaker group, two rows). Groups come in a stable order, by name.
+/// a TV and a speaker group, two rows). Miracast counts twice: MS-MICE, then Wi-Fi Direct, which takes the radio
+/// off its network and so comes second. Groups come in a stable order, by name.
 pub fn group(entries: impl IntoIterator<Item = Entry>) -> Vec<Group> {
     let mut all: Vec<Entry> = entries.into_iter().collect();
-    all.sort_by(|a, b| (a.kind, &a.id).cmp(&(b.kind, &b.id)));
+    let way = |e: &Entry| (e.kind, e.over_p2p());
+    all.sort_by(|a, b| (way(a), &a.id).cmp(&(way(b), &b.id)));
     let mut groups: Vec<Group> = Vec::new();
     for e in all {
         match groups
             .iter_mut()
-            .find(|g| g.ways[0].address == e.address && g.ways.iter().all(|w| w.kind != e.kind))
+            .find(|g| g.ways[0].address == e.address && g.ways.iter().all(|w| way(w) != way(&e)))
         {
             Some(g) => g.ways.push(e),
             None => groups.push(Group { ways: vec![e] }),
