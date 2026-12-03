@@ -632,7 +632,8 @@ impl Playout {
                 Act::Skip(k, n) => {
                     self.fade_tail();
                     self.fade_in = true;
-                    self.trim = n;
+                    // From this packet's start, after what the start already leaves out of it; or the next's.
+                    self.trim = if k > 0 { n } else { self.trim + n };
                     if k > 0 {
                         self.stats.overflow_dropped += k as u32;
                         self.next = Some(seq + k);
