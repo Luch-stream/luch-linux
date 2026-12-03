@@ -226,6 +226,10 @@ With copies of earlier frames (Opus, the same recorded packets and losses, read 
 | 10 min: discontinuities, concealed, repaired | 4 (0.4 a minute), 5105, 0 | 0, 20, 3305 |
 | Target, arrival to the card p99 (10 min) | 26.2 ms, 45.7 ms | 33.7 ms, 53.2 ms |
 
+Since late packets are held (above), this network's Pareto tail keeps the target near the top of its quantile plus
+5 ms: over 60 s, concealed 307 (was about 430) without copies and none with them, at a target of 37.5 and 45 ms
+(was 27 and 34.6), arrival to the card p99 58 and 66 ms.
+
 Concealed counts frames lost and frames later than the target; repaired ones are both kinds, played from a copy.
 
 The model card's own ring (4 buffers) adds 35 ms after the sink, in both columns; a real device adds its buffer

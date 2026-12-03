@@ -691,11 +691,13 @@ fn with_and_without_copies(sent: &[Sent], secs: u64, ppm: f64) -> Replayed {
     with
 }
 
-/// The playout kept to its target through the drift: never dry, never a jump, the latency bounded.
+/// The playout kept to its target through the drift: never dry, never a jump, the latency bounded. The bound is the
+/// Pareto tail's: a packet that came after its turn is held for a minute, up to 5 ms past the quantile of its moment,
+/// which here lies up to 25 ms (p99 66 ms with copies, 58 without; 56 and 49 before the hold).
 fn kept_up(s: &luch_recv::playout::Stats) {
     assert_eq!((s.underruns, s.resyncs), (0, 0), "{s:?}");
     assert!(s.dropped + s.repeated > 0, "{s:?}");
-    assert!(s.audio_ms_at(0.99) < 60.0, "{}", s.audio_ms_at(0.99));
+    assert!(s.audio_ms_at(0.99) < 72.0, "{}", s.audio_ms_at(0.99));
 }
 
 /// A minute of Opus, the sender 200 ppm fast, through loss, jitter and reordering: not one discontinuity.
