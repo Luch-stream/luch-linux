@@ -13,9 +13,11 @@
 //!   Each one is spread over a whole 5 ms frame by interpolation, so even a pure tone keeps its phase smooth; the
 //!   frames in between are the sender's samples untouched. Beyond 20 ms of error (a jump of the network, a new
 //!   stream) it is put right at once with 3 ms fades: a skip or a moment of silence.
-//! - **A packet not there in time** (lost, or later than the target allows) is concealed: by the codec itself for
-//!   Opus, else by repeating the last pitch period. A late one that comes after is dropped. Only when nothing at all
-//!   has come for 40 ms does the sound fade out (an underrun), to start again at the target once packets come back.
+//! - **A packet not there in time** (lost, or later than the target allows) is concealed from the sound before it
+//!   (a stretch of 10 to 15 ms back that matches the last 5 ms, at full level for 20 ms, then fading out by 60 ms),
+//!   and the concealment fades into the next real frame. A late one that comes after is dropped; but when nothing at
+//!   all is there and the sound plays sooner than the target, it is awaited (the wait grows by a frame). Only when
+//!   nothing has come for 40 ms does the sound fade out (an underrun), to start again at the target.
 //!
 //! Pure code on 16-bit interleaved PCM at 48 kHz, its clock passed in: the tests run it against simulated networks.
 
