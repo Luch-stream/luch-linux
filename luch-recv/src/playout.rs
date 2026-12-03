@@ -10,8 +10,8 @@
 //!   time passed.
 //! - **Keeping to it.** Before each packet is decoded its own wait (now − pts − floor) is compared with the target.
 //!   A PI controller turns the error into a rate of single samples to drop or repeat, at most 0.1 % (inaudible).
-//!   Each one is spread over a whole 5 ms frame by interpolation, so even a pure tone keeps its phase smooth; the
-//!   frames in between are the sender's samples untouched. Beyond 20 ms of error (a jump of the network, a new
+//!   Each one is spread over 20 ms by interpolation (the fifo read a quarter sample a frame faster or slower), so even
+//!   a pure tone keeps its phase smooth; the frames in between are the sender's samples untouched. Beyond 20 ms of error (a jump of the network, a new
 //!   stream) it is put right at once with 3 ms fades: a skip or a moment of silence.
 //! - **A packet not there in time** (lost, or later than the target allows) is concealed from the sound before it
 //!   (a stretch of 10 to 15 ms back that matches the last 5 ms, at full level for 20 ms, then fading out by 60 ms),
@@ -54,6 +54,8 @@ const STARVE: u32 = 8;
 const HISTORY: usize = 4 * FRAME;
 const MIN_LAG: usize = 2 * FRAME;
 const MAX_LAG: usize = 3 * FRAME;
+/// A dropped or repeated sample is spread over this many frames (20 ms): the phase of a tone moves 0.007 rad a ms.
+const SLIDE: u32 = 4;
 /// The stretch matched: the last 5 ms.
 const MATCH: usize = FRAME;
 
@@ -192,6 +194,11 @@ pub struct Playout {
     error: f64,
     rate: f64,
     acc: f64,
+    /// A dropped (dir 1) or repeated (-1) sample being spread: frames of it left, and the fifo's read position
+    /// between samples meanwhile.
+    slide: u32,
+    dir: f64,
+    frac: f64,
     last_ctl: Option<i64>,
     /// Decoded sound waiting to be played, interleaved; `prev` is the frame played just before its first.
     fifo: VecDeque<i16>,
@@ -225,6 +232,9 @@ impl Playout {
             error: 0.0,
             rate: 0.0,
             acc: 0.0,
+            slide: 0,
+            dir: 0.0,
+            frac: 0.0,
             last_ctl: None,
             fifo: VecDeque::new(),
             prev: vec![0; channels.max(1)],
@@ -338,8 +348,9 @@ impl Playout {
         while self.fifo.len() < (FRAME + 3) * self.ch && self.next.is_some() {
             self.feed(now, ahead_us);
         }
-        if self.fifo.len() < FRAME * self.ch {
+        if self.fifo.len() < (FRAME + 2) * self.ch {
             // Ran dry: what is left, faded out, then silence.
+            (self.slide, self.frac) = (0, 0.0);
             let n = self.fifo.len() / self.ch;
             out.fill(0);
             for (i, s) in self.fifo.drain(..).enumerate() {
@@ -539,35 +550,68 @@ impl Playout {
                 .map(|&s| s as f64)
                 .sum::<f64>()
         };
-        let w = MATCH;
-        let (mut best, mut lag) = (f64::MIN, MIN_LAG);
-        for l in MIN_LAG..=MAX_LAG.min(len - w) {
+        let score = |l: usize| {
             let (mut xy, mut yy) = (0.0, 0.0);
-            for i in len - w..len {
+            for i in len - MATCH..len {
+                // The latest samples count most: the continuation starts from them.
+                let w = ((i + MATCH + 1 - len) as f64 / MATCH as f64).powi(2);
                 let y = mono(i - l);
-                xy += mono(i) * y;
-                yy += y * y;
+                xy += w * mono(i) * y;
+                yy += w * y * y;
             }
-            let score = if yy > 0.0 { xy / yy.sqrt() } else { 0.0 };
-            if score > best {
-                (best, lag) = (score, l);
+            if yy > 0.0 {
+                xy / yy.sqrt()
+            } else {
+                0.0
             }
-        }
+        };
+        let last = MAX_LAG.min(len - MATCH);
+        let scores: Vec<f64> = (MIN_LAG..=last).map(score).collect();
+        let k = (0..scores.len())
+            .max_by(|&a, &b| scores[a].total_cmp(&scores[b]))
+            .unwrap_or(0);
+        // The lag to a fraction of a sample, from the peak's neighbours: a whole number of samples is a whole number
+        // of periods of hardly any note (997 Hz is 48.14 samples), and the half sample it misses by is a step of up to
+        // 0.065 rad in a tone at the splice.
+        let frac = if k > 0 && k + 1 < scores.len() {
+            let (a, b, c) = (scores[k - 1], scores[k], scores[k + 1]);
+            let d = a - 2.0 * b + c;
+            if d < 0.0 {
+                (0.5 * (a - c) / d).clamp(-0.5, 0.5)
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        let lag = (MIN_LAG + k) as f64 + frac;
         // Gains at the frame's start and end: whole for 20 ms, then down to silence by 60 ms (as G.711's Appendix I
         // concealment: a few pitch periods repeated are not heard as such, a long buzz is).
         let gain = |k: u32| (1.0 - k.saturating_sub(4) as f64 / 8.0).max(0.0);
         let (g0, g1) = (gain(self.concealed.saturating_sub(1)), gain(self.concealed));
-        let mut ext: Vec<i16> = Vec::with_capacity(2 * FRAME * ch);
+        // The history and its continuation as one signal, each new sample the one `lag` before it (Catmull-Rom
+        // between the samples around that point).
+        let mut sig: Vec<f64> = h.iter().map(|&v| v as f64).collect();
         for i in 0..2 * FRAME {
+            let x = (len + i) as f64 - lag;
+            let j = x.floor() as usize;
+            let t = x - j as f64;
             for c in 0..ch {
-                let v = if i < lag {
-                    h[(len - lag + i) * ch + c]
-                } else {
-                    ext[(i - lag) * ch + c]
-                };
-                ext.push(v);
+                let at = |n: usize| sig[n.min(len + i - 1) * ch + c];
+                let (p0, p1, p2, p3) = (at(j - 1), at(j), at(j + 1), at(j + 2));
+                let v = p1
+                    + 0.5
+                        * t
+                        * (p2 - p0
+                            + t * (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3
+                                + t * (3.0 * (p1 - p2) + p3 - p0)));
+                sig.push(v);
             }
         }
+        let ext: Vec<i16> = sig[len * ch..]
+            .iter()
+            .map(|v| v.round().clamp(i16::MIN as f64, i16::MAX as f64) as i16)
+            .collect();
         for i in 0..FRAME {
             let g = g0 + (g1 - g0) * i as f64 / FRAME as f64;
             for c in 0..ch {
@@ -580,28 +624,36 @@ impl Playout {
             .collect();
     }
 
-    /// One frame out of the fifo: the samples as they are, or with one dropped or repeated, spread over the frame.
+    /// One frame out of the fifo: the samples as they are, or, while a dropped or repeated sample is spread over
+    /// SLIDE frames, read at FRAME ± 1/SLIDE samples a frame.
     fn render(&mut self, out: &mut [i16]) {
         let ch = self.ch;
         self.acc += self.rate * FRAME as f64;
-        let step: i64 = if self.acc >= 1.0 && self.fifo.len() >= (FRAME + 3) * ch {
-            self.acc -= 1.0;
-            self.stats.dropped += 1;
-            1
-        } else if self.acc <= -1.0 {
-            self.acc += 1.0;
-            self.stats.repeated += 1;
-            -1
+        if self.slide == 0 {
+            if self.acc >= 1.0 {
+                self.acc -= 1.0;
+                self.stats.dropped += 1;
+                (self.slide, self.dir) = (SLIDE, 1.0);
+            } else if self.acc <= -1.0 {
+                self.acc += 1.0;
+                self.stats.repeated += 1;
+                (self.slide, self.dir) = (SLIDE, -1.0);
+            }
+        }
+        let d = if self.slide > 0 {
+            self.slide -= 1;
+            self.dir / SLIDE as f64
         } else {
-            0
+            0.0
         };
-        let used = (FRAME as i64 + step) as usize;
-        if step == 0 {
+        let used = if self.frac == 0.0 && d == 0.0 {
             for (o, s) in out.iter_mut().zip(self.fifo.iter()) {
                 *o = *s;
             }
+            FRAME
         } else {
-            // Catmull-Rom between the samples around each position: k · (FRAME ± 1) / FRAME.
+            // Catmull-Rom between the samples around each position: frac + k · (FRAME + d) / FRAME.
+            let span = FRAME as f64 + d;
             let at = |i: i64, c: usize| -> f64 {
                 if i < 0 {
                     self.prev[c] as f64
@@ -610,7 +662,7 @@ impl Playout {
                 }
             };
             for k in 0..FRAME {
-                let x = k as f64 * used as f64 / FRAME as f64;
+                let x = self.frac + k as f64 * span / FRAME as f64;
                 let i = x.floor() as i64;
                 let t = x - i as f64;
                 for c in 0..ch {
@@ -624,7 +676,17 @@ impl Playout {
                     out[k * ch + c] = v.round().clamp(i16::MIN as f64, i16::MAX as f64) as i16;
                 }
             }
-        }
+            let end = self.frac + span;
+            // Back on whole samples at the end of a slide (to the float's error).
+            let end = if (end - end.round()).abs() < 1e-6 {
+                end.round()
+            } else {
+                end
+            };
+            let used = end.floor();
+            self.frac = end - used;
+            used as usize
+        };
         for c in 0..ch {
             self.prev[c] = self.fifo[(used - 1) * ch + c];
         }
