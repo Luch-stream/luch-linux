@@ -25,7 +25,7 @@ fn options(line: &str) -> Option<Vec<String>> {
             "--size" => v
                 .split_once('x')
                 .is_some_and(|(w, h)| w.parse::<u32>().is_ok() && h.parse::<u32>().is_ok()),
-            "--fps" | "--kbps" | "--keepalive-ms" => v.parse::<u32>().is_ok(),
+            "--fps" | "--kbps" | "--keepalive-ms" | "--max-fps" => v.parse::<u32>().is_ok(),
             "--codec" => ["h264", "hevc", "av1"].contains(&v),
             "--profile" => ["constrained_baseline", "main", "high"].contains(&v),
             _ => false,
@@ -99,7 +99,7 @@ const USAGE: &str = "\
 luch-kms: the screen straight from KMS, encoded on the GPU, for luchd (it starts it; nothing to run by hand)
 
 usage: luch-kms [--size WxH] [--fps N] [--kbps N] [--codec h264|hevc|av1] [--profile NAME]
-                [--keepalive-ms N] [--bench]
+                [--keepalive-ms N] [--max-fps N] [--bench]
                                     packets on stdout, `k` on stdin for a key frame, EOF quits;
                                     --bench: no packets, timing on stderr
        luch-kms --serve SOCKET [--uid N]
@@ -239,7 +239,11 @@ mod tests {
         }
         assert!(options("--codec vp9").is_none());
         // A Miracast sink's session: a promised profile, and a frame every 16 ms on a still screen.
-        assert!(options("--codec h264 --profile constrained_baseline --keepalive-ms 16").is_some());
+        assert!(options(
+            "--codec h264 --profile constrained_baseline --keepalive-ms 16 --max-fps 60"
+        )
+        .is_some());
+        assert!(options("--max-fps fast").is_none());
         assert!(options("--profile main10").is_none());
         assert!(options("--keepalive-ms soon").is_none());
         assert!(

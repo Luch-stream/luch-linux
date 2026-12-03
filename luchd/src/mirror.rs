@@ -93,6 +93,39 @@ fn keepalive_ms(steady: bool) -> u32 {
     }
 }
 
+/// Keeps a capture to `fps` pictures a second on a faster screen (120, 144 Hz): a sink was promised its mode's rate
+/// and buffers frames, so more of them is only more delay. A picture is let through when it is at most a quarter
+/// frame early for its slot; the slots do not pile up after a pause. Frames are dropped before they are encoded, so
+/// no reference is lost.
+pub struct Pacer {
+    frame_us: u64,
+    due_us: Option<u64>,
+}
+
+impl Pacer {
+    pub fn new(fps: u32) -> Pacer {
+        Pacer {
+            frame_us: 1_000_000 / fps.max(1) as u64,
+            due_us: None,
+        }
+    }
+
+    /// Whether the picture captured at `now_us` goes out; a forced keyframe always does.
+    pub fn take(&mut self, now_us: u64, force: bool) -> bool {
+        let due = self.due_us.unwrap_or(now_us);
+        if !force && now_us + self.frame_us / 4 < due {
+            return false;
+        }
+        let next = due + self.frame_us;
+        self.due_us = Some(if next > now_us {
+            next
+        } else {
+            now_us + self.frame_us
+        });
+        true
+    }
+}
+
 /// Where and what to mirror.
 pub struct Target {
     pub name: String,
@@ -1134,6 +1167,11 @@ impl IdrGate {
         true
     }
 
+    /// Whether a keyframe is asked for and not yet made.
+    pub fn pending(&self) -> bool {
+        self.want.load(Ordering::Relaxed)
+    }
+
     /// For the stats: requests, those merged into another, IDRs forced.
     fn counters(&self) -> Value {
         json!({"asked": self.asked.load(Ordering::Relaxed), "merged": self.merged.load(Ordering::Relaxed),
@@ -2166,6 +2204,9 @@ fn wire(
     let encoder: Arc<Mutex<Option<crate::enc::Encoder>>> = Arc::default();
     let warned = AtomicBool::new(false);
     let dbg = Mutex::new((0f64, 0f64, 0u32));
+    // A sink's pictures at its mode's rate whatever the screen's (the portal may hand out 144 a second).
+    let pacer = pic.steady.then(|| Mutex::new(Pacer::new(FPS)));
+    let t0 = std::time::Instant::now();
     let asink = p
         .by_name("a")
         .unwrap()
@@ -2202,6 +2243,12 @@ fn wire(
                         }
                     };
                     let pts_rt = sample.buffer().and_then(|b| b.pts());
+                    if let Some(pacer) = &pacer {
+                        let now = t0.elapsed().as_micros() as u64;
+                        if !pacer.lock().unwrap().take(now, idr.pending()) {
+                            return Ok(gst::FlowSuccess::Ok);
+                        }
+                    }
                     let at_sink = timing(s, pts_rt).1;
                     let mut enc = encoder.lock().unwrap();
                     if enc.is_none() {
@@ -2459,7 +2506,7 @@ fn spawn_kms(
         opts += &format!(" --profile {p}");
     }
     if pic.steady {
-        opts += &format!(" --keepalive-ms {}", keepalive_ms(true));
+        opts += &format!(" --keepalive-ms {} --max-fps {FPS}", keepalive_ms(true));
     }
     type Io = (GrabberKind, Box<dyn Read + Send>, Box<dyn Write + Send>);
     let (kind, out, to): Io =
@@ -3646,6 +3693,39 @@ impl Restarts {
 
 #[cfg(test)]
 mod tests {
+    use super::Pacer;
+
+    /// Pictures let through in one second of a screen at `hz` (each flip a new picture), and the longest gap.
+    fn paced(hz: u64, fps: u32) -> (usize, u64) {
+        let mut p = Pacer::new(fps);
+        let mut out = Vec::new();
+        for i in 0..hz {
+            let t = i * 1_000_000 / hz;
+            if p.take(t, false) {
+                out.push(t);
+            }
+        }
+        let gap = out.windows(2).map(|w| w[1] - w[0]).max().unwrap_or(0);
+        (out.len(), gap)
+    }
+
+    #[test]
+    fn a_fast_screen_is_paced_to_the_sinks_rate() {
+        // 60 Hz: every picture. 120 Hz: every other. 144 Hz: 60 or so, two or three flips apart.
+        assert_eq!(paced(60, 60).0, 60);
+        assert_eq!(paced(120, 60).0, 60);
+        let (n, gap) = paced(144, 60);
+        assert!((58..=62).contains(&n), "{n} pictures at 144 Hz");
+        assert!(gap <= 3 * 1_000_000 / 144 + 1, "a gap of {gap} us");
+        let (n, _) = paced(240, 60);
+        assert!((59..=61).contains(&n), "{n} pictures at 240 Hz");
+        // A screen slower than the rate is not held back, and a keyframe is never held.
+        assert_eq!(paced(30, 60).0, 30);
+        let mut p = Pacer::new(60);
+        assert!(p.take(0, false));
+        assert!(!p.take(1000, false));
+        assert!(p.take(2000, true));
+    }
     use super::*;
     use luch_proto::wire::{F_PARITY, SHARD};
 

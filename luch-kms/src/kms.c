@@ -427,7 +427,7 @@ enum { SCALE_FIT, SCALE_FILL, SCALE_STRETCH };
 int luch_kms_main(int argc, char **argv) {
     const char *card_path = getenv("LUCH_KMS_CARD");
     const char *render_env = getenv("LUCH_KMS_RENDER");
-    int W = 1920, H = 1080, FPS = 60, KBPS = 20000, bench = 0, keepalive_ms = 0;
+    int W = 1920, H = 1080, FPS = 60, KBPS = 20000, bench = 0, keepalive_ms = 0, max_fps = 0;
     const char *codec_name = "h264_vaapi", *profile = NULL;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--bench")) bench = 1;
@@ -435,6 +435,7 @@ int luch_kms_main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--kbps") && i + 1 < argc) KBPS = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--fps") && i + 1 < argc) FPS = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--keepalive-ms") && i + 1 < argc) keepalive_ms = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--max-fps") && i + 1 < argc) max_fps = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--profile") && i + 1 < argc) profile = argv[++i];
         else if (!strcmp(argv[i], "--codec") && i + 1 < argc) {
             i++;
@@ -549,6 +550,10 @@ int luch_kms_main(int argc, char **argv) {
     int64_t last_out = 0, stat_t = mono_us();
     // The last frame again while the screen is still: at fps/2, or as asked (a Miracast sink wants every frame).
     const int64_t keepalive_us = keepalive_ms > 0 ? keepalive_ms * 1000LL : 2000000 / FPS;
+    // At most max_fps pictures a second on a faster screen (a sink buffers frames, so more is only delay): a flip
+    // a quarter frame early for its slot still goes; later slots do not pile up (as luchd's Pacer).
+    const int64_t slot_us = max_fps > 0 ? 1000000 / max_fps : 0;
+    int64_t due_us = 0;
 
     for (;;) {
         // Control: 'k' = IDR, EOF = quit. The 1 ms poll is also the flip-detection tick.
@@ -568,6 +573,11 @@ int luch_kms_main(int argc, char **argv) {
         Cursor cur = cursor_plane ? read_cursor(card, &cpp) : (Cursor){0};
         int cur_moved = memcmp(&cur, &last_cur, sizeof cur) != 0;
         if (!fb_id || (fb_id == last_fb && !cur_moved && t0 - last_out < keepalive_us && !force_idr)) continue;
+        if (slot_us && !force_idr && due_us && t0 + slot_us / 4 < due_us) continue;
+        if (slot_us) {
+            int64_t next = (due_us ? due_us : t0) + slot_us;
+            due_us = next > t0 ? next : t0 + slot_us;
+        }
         last_fb = fb_id; last_cur = cur;
         int sw = 0, sh = 0;
         Source *s = source_for(&primary_cache, egl, card, fb_id, &sw, &sh);
