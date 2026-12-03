@@ -183,22 +183,29 @@ function rng(seed) {
 }
 
 // The sender's 997 Hz tone through a network (loss, jitter, reorder) with its clock `ppm` off, played for `secs`.
-// `pairs`: frames sent two at a time every 10 ms, as a sound card hands them out.
-function play(secs, {ppm = 0, loss = 0, jitterMs = 0, seed = 7, red = false, pairs = false} = {}) {
+// `pairs`: frames sent two at a time every 10 ms, as a sound card hands them out. `lateMs`: the sender's timer, each
+// send up to that late (uniformly, never before the one before it), `per` frames a send, `netMs` on the way.
+function play(secs, {ppm = 0, loss = 0, jitterMs = 0, seed = 7, red = false, pairs = false, lateMs = 0, per = 1,
+                     netMs = 5} = {}) {
   const {p, context} = playout();
   const rand = rng(seed), out = [], pending = [];
   const post = data => p.port.onmessage({data});
   const sendEvery = 5000 * (1 - ppm * 1e-6);    // the sender's 5 ms, by our clock
-  let nextSend = 0, seq = 0;
+  let nextSend = 0, seq = 0, sentAt = 0;
   for (let n = 0; n * 128 < secs * 48000; n++) {
     const now = n * 128 / 48000 * 1e6;
     while (nextSend <= now) {
-      if (rand() >= loss) {
-        const u = rand(), pareto = (Math.pow(1 - u, -1 / 3) - 1.5) / 0.866;  // α 3, mean 0, sd 1
-        const held = pairs && seq % 2 === 0 ? sendEvery : 0;  // the first of a pair waits for the second
-        pending.push({at: nextSend + held + Math.max(0, 5000 + pareto * jitterMs * 1000), seq, pcm: tone(seq * 240)});
+      sentAt = lateMs ? Math.max(sentAt, nextSend + rand() * lateMs * 1000) : nextSend;
+      for (let k = 0; k < per; k++) {
+        if (rand() >= loss) {
+          const u = rand(), pareto = (Math.pow(1 - u, -1 / 3) - 1.5) / 0.866;  // α 3, mean 0, sd 1
+          const held = pairs && seq % 2 === 0 ? sendEvery : 0;  // the first of a pair waits for the second
+          const at = sentAt + held + k * 30 + Math.max(0, netMs * 1000 + pareto * jitterMs * 1000);
+          pending.push({at, seq, pcm: tone(seq * 240)});
+        }
+        seq++;
       }
-      seq++; nextSend += sendEvery;
+      nextSend += sendEvery * per;
     }
     pending.sort((a, b) => a.at - b.at);
     while (pending.length && pending[0].at <= now) {
@@ -282,6 +289,17 @@ test('with copies, a lost frame is played from its copy: no crackle, and almost 
   assert.ok(stats.repaired > 100, JSON.stringify(stats));
   assert.ok(stats.plc * 20 < plain.stats.plc, `${JSON.stringify(stats)} ${JSON.stringify(plain.stats)}`);
   assert.ok(stats.target_ms > plain.stats.target_ms + 9, 'the wait covers the nearest copy while losses come');
+});
+
+test('copies on a network that loses nothing change nothing: the same sound, the same stats', () => {
+  for (const seed of [3, 7, 11]) {
+    // The sender's timer late by up to 9 ms, a little jitter on the way, nothing lost.
+    const net = {lateMs: 9, netMs: 0.3, jitterMs: 0.2, seed};
+    const plain = play(20, net), red = play(20, {...net, red: true});
+    assert.equal(JSON.stringify(red.stats), JSON.stringify(plain.stats), `seed ${seed}`);
+    assert.equal(red.stats.repaired, 0);
+    assert.ok(red.out.every((v, i) => v === plain.out[i]), `seed ${seed}: the same sound`);
+  }
 });
 
 test('a new stream (reset) starts the playout over', () => {

@@ -246,7 +246,7 @@ class Playout {
     this.target = 0; this.targetAt = null; this.integral = 0; this.error = 0; this.rate = 0; this.acc = 0;
     this.slide = 0; this.dir = 0; this.frac = 0;
     this.lastCtl = null; this.fifo = []; this.prev = [0, 0]; this.hist = []; this.concealed = 0; this.tail = [];
-    this.fadeIn = false; this.trim = 0; this.redWait = 0; this.lastGap = null; this.fed = null;
+    this.fadeIn = false; this.trim = 0; this.redWait = 0; this.lastGap = null; this.fed = null; this.seen = 0;
     this.stats = {underruns: 0, overflow_dropped: 0, plc: 0, stretched: 0, late: 0, repaired: 0, dropped: 0,
                   repeated: 0, resyncs: 0, target_ms: 0, jitter_ms: 0, audio_ms: []};
   }
@@ -257,8 +257,10 @@ class Playout {
       const stats = this.stats; Object.assign(this, new Playout()); this.stats = stats; stats.resyncs++;
       return this.push(seq, pts, pcm, now);
     }
-    if (this.lastSeq !== null && s > this.lastSeq + 1) this.lastGap = now;
-    this.lastSeq = this.lastSeq === null ? s : Math.max(this.lastSeq, s);
+    // seen: the frames that came in their own packets, bit k for lastSeq − k.
+    const l = this.lastSeq;
+    this.seen = l === null ? 1 : s > l ? (s - l < 32 ? this.seen << (s - l) : 0) | 1 : l - s < 32 ? this.seen | 1 << (l - s) : this.seen;
+    this.lastSeq = l === null ? s : Math.max(l, s);
     this.measure(pts, now);
     if (this.next !== null && s < this.next) { this.stats.late++; return; }
     this.queue.set(s, {pts, arrival: now, pcm, copy: false});   // over its copy, if that came first
@@ -269,6 +271,9 @@ class Playout {
     if (this.lastSeq === null) return;
     this.redWait = this.redWait ? Math.min(this.redWait, back) : back;
     const s = this.lastSeq + ((seq - this.lastSeq) | 0);
+    // The copy came before its frame: that one was lost (or comes later than its copy), and copies are worth waiting
+    // for. A gap in the sequence alone is not a loss: packets reordered on the way fill it.
+    if (s <= this.lastSeq && this.lastSeq - s < 32 && !(this.seen & 1 << (this.lastSeq - s))) this.lastGap = now;
     if (Math.abs(s - this.lastSeq) > 2000 || (this.next !== null && s < this.next) || this.queue.has(s)
         || (this.fed !== null && s <= this.fed)) return;   // played or concealed already, also while stopped
     this.queue.set(s, {pts, arrival: now, pcm, copy: true});
@@ -284,7 +289,8 @@ class Playout {
     while (now - this.jitter[0][0] > WINDOW_US) this.jitter.shift();
     const j = this.jitter.map(x => x[1]).sort((a, b) => a - b);
     const q = j[Math.round((j.length - 1) * QUANTILE)];
-    // While losses come (a gap in the last 30 s), a lost frame's nearest copy is waited for too.
+    // While losses come (a copy that came before its frame, in the last 30 s), a lost frame's nearest copy is waited
+    // for too.
     const red = this.lastGap !== null && now - this.lastGap < RED_WAIT_FOR_US ? this.redWait : 0;
     const want = q + FRAME_US + MARGIN_US + red;
     const shrunk = this.targetAt === null ? 0 : this.target - MAX_RATE * Math.max(0, now - this.targetAt);
@@ -308,7 +314,7 @@ class Playout {
     if (!this.jitter.length || now - this.jitter[0][0] < SETTLE_US) return false;
     while (this.queue.size) {
       const s = this.first(), p = this.queue.get(s), e = this.waited(p.pts, now) - this.target;
-      if (e >= FRAME_US) { this.queue.delete(s); this.stats.overflow_dropped++; continue; }
+      if (e >= FRAME_US) { this.queue.delete(s); this.stats.overflow_dropped++; this.fed = s; continue; }
       if (e < 0) return false;
       this.next = s; this.fadeIn = true; this.trim = Math.min(Math.floor(e * 48000 / 1e6), FRAME - 1);
       this.integral = 0; this.rate = 0; this.lastCtl = null; this.concealed = 0; this.tail = [];

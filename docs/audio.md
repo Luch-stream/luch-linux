@@ -84,8 +84,9 @@ AudioWorklet). It is the same as the Android receiver's group playout (`AudioPla
 - **Copies.** A frame that has not come is played from its copy in a later packet (`repaired`), if the copy is there
   by its time.
   - A copy is not measured as jitter: it was meant to come late.
-  - While losses come (a gap in the sequence in the last 30 s), the target also covers the wait for the nearest copy:
-    10 ms with 5 ms frames. Without losses it costs nothing.
+  - While losses come (in the last 30 s a copy came before its frame), the target also covers the wait for the
+    nearest copy: 10 ms with 5 ms frames. Without losses it costs nothing. A gap in the sequence used to count, so on
+    a lossless network a single reordering raised the target by 10 ms for 30 s, only in a stream with copies.
   - The primary frame, if it comes after its copy, takes the copy's place. A copy of a frame already played or
     concealed is ignored, also while the sound is stopped after an underrun.
   - The web receiver decodes Opus in sequence: after a gap, the packets wait for the missing one's copy while one can
