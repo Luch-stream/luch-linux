@@ -336,6 +336,7 @@ impl Draw<'_> {
                 } else {
                     self.numbers(ui, &stats);
                 }
+                self.hush_button(ui, r, stats.muted);
                 let said = self.texts.t("stop");
                 stop = Some((format!("{}  {said}", icon::STOP), said));
             }
@@ -351,6 +352,19 @@ impl Draw<'_> {
             if widgets::named(widgets::wide(ui, &text), &said, &r.name).clicked() {
                 self.out.extend(self.model.stop(&r.id));
             }
+        }
+    }
+
+    /// The show's sound off and back on, at once.
+    fn hush_button(&mut self, ui: &mut Ui, r: &Receiver, muted: bool) {
+        let (glyph, said) = if muted {
+            (icon::MUTED, self.texts.t("unmute"))
+        } else {
+            (icon::SPEAKER, self.texts.t("mute"))
+        };
+        let text = format!("{glyph}  {said}");
+        if widgets::named(widgets::wide(ui, &text), &said, &r.name).clicked() {
+            self.out.extend(self.model.hush(&r.id, !muted));
         }
     }
 

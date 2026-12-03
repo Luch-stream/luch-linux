@@ -85,6 +85,11 @@ impl Draw<'_> {
         }
         let hint = RichText::new(&modes[chosen].2).small();
         ui.label(hint.color(self.p.muted));
+        // The other choices reach a running show at once; this one is the receiver's own setting.
+        if modes[chosen].0 == "sync" && self.model.show(&r.id).is_some() {
+            let when = RichText::new(self.texts.t("sound-next")).small();
+            ui.label(when.color(self.p.muted));
+        }
     }
 
     fn codec(&mut self, ui: &mut Ui, r: &Receiver, settings: &ReceiverSettings) {

@@ -28,6 +28,7 @@ pub trait Luch {
 
     fn get_audio(&self, id: &str) -> zbus::Result<String>;
     fn set_audio(&self, id: &str, mode: &str) -> zbus::Result<()>;
+    fn mute_show(&self, id: &str, muted: bool) -> zbus::Result<()>;
     fn get_codec(&self, id: &str) -> zbus::Result<String>;
     fn set_codec(&self, id: &str, codec: &str) -> zbus::Result<()>;
 

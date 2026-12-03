@@ -121,6 +121,20 @@ fn show_and_cancel() {
 }
 
 #[test]
+fn the_sound_of_a_show_is_switched_from_its_card() {
+    let mut m = model();
+    picture(&mut m, "a");
+    let mut h = window(m, "en");
+    press(&mut h, "Mute: Living room");
+    press(&mut h, "Unmute: Living room");
+    h.get_by_label("Mute: Living room");
+    assert_eq!(
+        h.state().sent,
+        [true, false].map(|muted| Command::MuteShow("a".into(), muted))
+    );
+}
+
+#[test]
 fn other_ways_open_under_the_arrow_with_the_receivers_settings() {
     let mut m = model();
     m.apply(

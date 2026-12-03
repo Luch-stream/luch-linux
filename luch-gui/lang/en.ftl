@@ -62,6 +62,7 @@ sound-auto-hint = On an old TV where sound lags, the picture waits a little for 
 sound-on-hint = Picture and sound go at once. On old TVs the sound may lag.
 sound-sync-hint = The picture always waits for the sound: exact, with more delay.
 sound-off-hint = Picture only, with the lowest delay.
+sound-next = Takes effect with the next show.
 codec = Video codec
 codec-auto = Auto
 size = Picture size

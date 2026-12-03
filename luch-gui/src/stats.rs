@@ -12,6 +12,8 @@ pub struct Stats {
     pub asking: bool,
     /// luchd has numbers of this computer's side, which it has from the moment a show runs.
     pub running: bool,
+    /// The sound is sent as silence.
+    pub muted: bool,
 }
 
 impl Stats {
@@ -25,6 +27,7 @@ impl Stats {
             res: v["sender"]["res"].as_str().map(String::from),
             asking: v["state"] == "asking",
             running: v["sender"].is_object(),
+            muted: v["muted"].as_bool().unwrap_or(false),
         }
     }
 }
@@ -45,9 +48,11 @@ mod tests {
                 latency_ms: Some(14),
                 res: Some("1920x1080".into()),
                 asking: false,
-                running: true
+                running: true,
+                muted: false
             }
         );
+        assert!(Stats::parse(r#"{"muted": true}"#).muted);
     }
 
     #[test]
