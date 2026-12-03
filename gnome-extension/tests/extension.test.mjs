@@ -75,6 +75,17 @@ test('a Miracast sink is offered mirroring and nothing it cannot do', () => {
     assert.match(ext, /if \(!isMiracast\(id\)\) \{\n\s*add\(T\.sendFile/);
 });
 
+test('a show over Wi-Fi Direct says each step in its row, and the Allow on the TV is told', () => {
+    const progressLine = new Function('json', 't', ext.match(/function progressLine\(json, t\) \{([\s\S]*?)\n\}/)[1]);
+    const t = {mirrorSteps: {asking: 'Asking the TV\u2026', allow: 'Waiting for Allow on the TV'}};
+    assert.equal(progressLine('{"step":"allow","say":"Waiting for Allow on the TV"}', t), 'Waiting for Allow on the TV');
+    assert.equal(progressLine('{"step":"on"}', t), null);
+    assert.equal(progressLine('not json', t), null);
+    assert.match(ext, /<signal name="MirrorProgress"><arg name="id" type="s"\/><arg name="state" type="s"\/><\/signal>/);
+    assert.match(ext, /if \(s\.step === 'allow'\)\n\s*Main\.notify\(T\.allowOnTv\(name\), ''\);/);
+    assert.match(ext, /miracast: 'Miracast TVs over Wi-Fi Direct'/);
+});
+
 test('the menu follows a direct connection, and only while it is under way', () => {
     const directLine = new Function('json', 't', ext.match(/function directLine\(json, t\) \{([\s\S]*?)\n\}/)[1]);
     const t = {directSteps: {asking: 'allow the connection on the TV'},

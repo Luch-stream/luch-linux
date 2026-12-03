@@ -61,6 +61,7 @@ const IFACE = `<node>
     <signal name="FindProgress"><arg name="status" type="s"/></signal>
     <signal name="PairChanged"><arg name="id" type="s"/><arg name="state" type="s"/></signal>
     <signal name="DirectChanged"><arg name="status" type="s"/></signal>
+    <signal name="MirrorProgress"><arg name="id" type="s"/><arg name="state" type="s"/></signal>
     <signal name="QuietAsk"/>
   </interface>
 </node>`;
@@ -119,7 +120,7 @@ const T = RU ? {
     findHarder: 'Искать настойчивее (Bluetooth, звук, QR-код)',
     rungs: {mdns: 'сеть (mDNS)', scan: 'все адреса сети', ble: 'Bluetooth',
         sound: 'звук ТВ через микрофон — на ТВ выберите «Сказать адрес звуком»', qr: 'QR-код ТВ через камеру',
-        direct: 'ТВ, к которым можно подключиться напрямую'},
+        direct: 'ТВ, к которым можно подключиться напрямую', miracast: 'Miracast-ТВ по Wi-Fi Direct'},
     trying: what => `Ищу: ${what}…`,
     direct: 'Подключиться напрямую (Wi-Fi Direct)…',
     directTo: name => `Подключиться к ${name} напрямую (Wi-Fi Direct)…`,
@@ -134,6 +135,8 @@ const T = RU ? {
         pairing: 'сопряжение', asking: 'разрешите подключение на ТВ', joining: 'подключаюсь к сети ТВ',
         connecting: 'подключаюсь к ТВ'},
     directing: (name, step) => `Напрямую${name ? ` к ${name}` : ''}: ${step}…`,
+    mirrorSteps: {looking: 'Ищу ТВ…', asking: 'Спрашиваю ТВ…', allow: 'Ждём «Разрешить» на ТВ',
+        connecting: 'Подключаюсь…'},
     report: 'Сообщить о проблеме…',
     reporting: 'Собираю отчёт…',
     reportWhat: 'Что случилось?',
@@ -199,7 +202,8 @@ const T = RU ? {
     findHarder: 'Search harder (Bluetooth, sound, QR code)',
     rungs: {mdns: 'the network (mDNS)', scan: 'every address of the network', ble: 'Bluetooth',
         sound: 'the TV\u2019s sound through the microphone: on the TV, choose \u201cSay the address by sound\u201d',
-        qr: 'the TV\u2019s QR code through the camera', direct: 'TVs that connect directly'},
+        qr: 'the TV\u2019s QR code through the camera', direct: 'TVs that connect directly',
+        miracast: 'Miracast TVs over Wi-Fi Direct'},
     trying: what => `Looking: ${what}…`,
     direct: 'Connect directly (Wi-Fi Direct)…',
     directTo: name => `Connect directly to ${name} (Wi-Fi Direct)…`,
@@ -214,6 +218,8 @@ const T = RU ? {
         pairing: 'pairing', asking: 'allow the connection on the TV', joining: 'joining the TV\u2019s network',
         connecting: 'connecting to the TV'},
     directing: (name, step) => `Directly${name ? ` to ${name}` : ''}: ${step}…`,
+    mirrorSteps: {looking: 'Looking for the TV\u2026', asking: 'Asking the TV\u2026', allow: 'Waiting for Allow on the TV',
+        connecting: 'Connecting\u2026'},
     report: 'Report a problem…',
     reporting: 'Collecting the report…',
     reportWhat: 'What happened?',
@@ -263,6 +269,17 @@ function directLine(json, t) {
     }
     const step = t.directSteps[s?.step];
     return step ? t.directing(s.name ?? '', step) : null;
+}
+
+/** Where a show over Wi-Fi Direct stands (MirrorProgress JSON), in words; null once it shows or failed. */
+function progressLine(json, t) {
+    let s;
+    try {
+        s = JSON.parse(json);
+    } catch (e) {
+        return null;
+    }
+    return t.mirrorSteps[s?.step] ?? null;
 }
 
 /** A refusal in plain words with what to do (plain.js); nothing when the person cancelled it themselves. */
@@ -525,6 +542,7 @@ class LuchToggle extends QuickMenuToggle {
         this._finding = null; // what the discovery ladder is trying, from FindProgress
         this._direct = {offers: [], leaves: null}; // TVs that offer a direct connection (DirectOffers)
         this._directState = {step: 'idle'}; // where a direct connection stands (DirectChanged)
+        this._progress = new Map(); // id -> where a show over Wi-Fi Direct stands (MirrorProgress JSON)
         this._group = null; // the group playing (Stats' group part), null when none
         this._delayItem = null; // its "how far behind" line, refreshed every second
         this._receiving = null; // luch-recv's service: true on, false off, null not installed (no switch)
@@ -551,6 +569,7 @@ class LuchToggle extends QuickMenuToggle {
                 this._render(null);
             });
             this._directId = proxy.connectSignal('DirectChanged', (_p, _sender, [status]) => this._onDirect(status));
+            this._progressId = proxy.connectSignal('MirrorProgress', (_p, _s, [id, state]) => this._onProgress(id, state));
             proxy.DirectStatusAsync().then(([status]) => {
                 this._directState = JSON.parse(status);
             }).catch(() => {}); // an older luchd
@@ -615,6 +634,21 @@ class LuchToggle extends QuickMenuToggle {
             tell(T.failed(name), s.reason ?? '');
         else if (s.step === 'back')
             Main.notify(T.title, s.note ?? '');
+        this._render(null);
+    }
+
+    // A show over Wi-Fi Direct on its way: its row says the step; the TV's "Allow?" and a failure are told.
+    _onProgress(id, json) {
+        const s = JSON.parse(json);
+        const name = this._rows.find(r => r[0] === id)?.[1] ?? T.title;
+        if (progressLine(json, T))
+            this._progress.set(id, json);
+        else
+            this._progress.delete(id);
+        if (s.step === 'allow')
+            Main.notify(T.allowOnTv(name), '');
+        else if (s.step === 'failed')
+            tell(T.failed(name), s.reason ?? '');
         this._render(null);
     }
 
@@ -760,7 +794,8 @@ class LuchToggle extends QuickMenuToggle {
                 sub.icon.icon_name = 'media-playback-start-symbolic';
             else
                 sub.icon.gicon = ICON;
-            sub.label.text = [name, model, isMirroring ? T.mirroringNow : ''].filter(Boolean).join(' · ');
+            const step = isMirroring && this._progress.has(id) ? progressLine(this._progress.get(id), T) : null;
+            sub.label.text = [name, model, isMirroring ? step ?? T.mirroringNow : ''].filter(Boolean).join(' · ');
             const add = (label, fn) => sub.menu.addAction(label, this._guarded(id, name, fn));
             if (isMirroring && inGroup(id)) {
                 add(G.leave, () => this._proxy.RemoveFromGroupAsync(id));
@@ -1105,6 +1140,8 @@ class LuchToggle extends QuickMenuToggle {
             this._proxy.disconnectSignal(this._findId);
         if (this._directId)
             this._proxy.disconnectSignal(this._directId);
+        if (this._progressId)
+            this._proxy.disconnectSignal(this._progressId);
         if (this._quietId)
             this._proxy.disconnectSignal(this._quietId);
         if (this._propId)

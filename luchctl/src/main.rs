@@ -337,6 +337,8 @@ async fn show(
     p.mirror(id, source).await.map_err(&e)?;
     let started = tokio::time::Instant::now();
     let mut said = false;
+    // A Miracast TV over Wi-Fi Direct: the group comes first, its steps said as they come.
+    let mut step = String::new();
     loop {
         tokio::select! {
             Some(signal) = failed.next() => {
@@ -369,6 +371,13 @@ async fn show(
                         None => "the show ended before its first picture (see `luchctl stats`)".into(),
                     });
                 }
+                if let Some(now) = connecting(&stats) {
+                    if now != step {
+                        eprintln!("luchctl: {now}");
+                        step = now.to_string();
+                    }
+                    continue;
+                }
                 if !said
                     && (stats["state"] == "asking"
                         || started.elapsed() > std::time::Duration::from_millis(1500))
@@ -382,6 +391,13 @@ async fn show(
             }
         }
     }
+}
+
+/// While a show over Wi-Fi Direct makes its group (Stats: {"state": "connecting", "say": ...}): the step in words.
+fn connecting(stats: &serde_json::Value) -> Option<&str> {
+    (stats["state"] == "connecting")
+        .then(|| stats["say"].as_str())
+        .flatten()
 }
 
 /// `group`'s receivers (`name` or `name=role`) and its `--source` (default fast).
@@ -1920,6 +1936,16 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_show_over_wifi_direct_says_its_steps() {
+        use serde_json::json;
+        let allow = json!({"state": "connecting", "way": "wifi-direct", "step": "allow",
+                           "say": "Waiting for Allow on the TV"});
+        assert_eq!(connecting(&allow), Some("Waiting for Allow on the TV"));
+        assert_eq!(connecting(&json!({"state": "asking"})), None);
+        assert_eq!(connecting(&json!({"sender": {"fps": 60}})), None);
     }
 
     #[test]
