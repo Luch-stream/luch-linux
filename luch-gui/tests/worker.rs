@@ -8,8 +8,8 @@ use std::{
 };
 
 use luch_gui::{
-    messages::{Command, Event, SenderSettings},
-    model::{Casting, Model, Show},
+    messages::{Command, Event, GroupRequest, SenderSettings},
+    model::{Casting, GroupError, Model, Show},
     receivers::Row,
     single::{self, Claim},
     worker::{proxy, serve, session, Events},
@@ -31,6 +31,9 @@ struct State {
     version: &'static str,
     /// The code the receiver shows; `None` once paired (or never asked to be).
     code: Option<&'static str>,
+    /// A second receiver is listed, for groups.
+    den: bool,
+    local_in_step: bool,
 }
 
 type Shared = Arc<Mutex<State>>;
@@ -78,6 +81,59 @@ impl FakeLuchd {
         Ok(())
     }
 
+    fn mirror_group(
+        &self,
+        ids: Vec<String>,
+        roles: Vec<String>,
+        source: &str,
+        mode: &str,
+    ) -> fdo::Result<()> {
+        let mut state = self.0.lock().unwrap();
+        state.calls.push(format!(
+            "MirrorGroup {} {} {source} {mode}",
+            ids.join(","),
+            roles.join(",")
+        ));
+        state.mirroring = true;
+        // As luchd numbers a group: every member's Stats has the same `group` part.
+        state.stats = r#"{"sender":{"fps":60},"group":{"id":"g","mode":"watch","d_video_ms":150,
+            "d_audio_ms":150,"members":[{"id":"tv","name":"Living room TV","role":"both","offset_ms":0},
+            {"id":"den","name":"Den","role":"audio","offset_ms":0}]}}"#
+            .into();
+        Ok(())
+    }
+
+    fn add_to_group(&self, member: &str, id: &str, role: &str) -> fdo::Result<()> {
+        let mut state = self.0.lock().unwrap();
+        state.calls.push(format!("AddToGroup {member} {id} {role}"));
+        Err(fdo::Error::NotSupported(format!(
+            "{id} cannot play in step yet: update it"
+        )))
+    }
+
+    fn remove_from_group(&self, id: &str) -> fdo::Result<()> {
+        let mut state = self.0.lock().unwrap();
+        state.calls.push(format!("RemoveFromGroup {id}"));
+        Ok(())
+    }
+
+    fn set_offset(&self, id: &str, ms: f64) {
+        let mut state = self.0.lock().unwrap();
+        state.calls.push(format!("SetOffset {id} {ms}"));
+    }
+
+    #[zbus(property)]
+    fn local_in_step(&self) -> bool {
+        self.0.lock().unwrap().local_in_step
+    }
+
+    #[zbus(property)]
+    fn set_local_in_step(&mut self, on: bool) {
+        let mut state = self.0.lock().unwrap();
+        state.local_in_step = on;
+        state.calls.push(format!("LocalInStep {on}"));
+    }
+
     fn connect(&self, id: &str) -> fdo::Result<String> {
         let mut state = self.0.lock().unwrap();
         state.calls.push(format!("Connect {id}"));
@@ -117,7 +173,7 @@ impl FakeLuchd {
     }
 
     fn capabilities(&self, _id: &str) -> String {
-        r#"{"hw":{"display":{"modes":["1920x1080@60"]}}}"#.into()
+        r#"{"hw":{"display":{"modes":["1920x1080@60"]}},"sync":{"v":1,"clock":true}}"#.into()
     }
 
     fn set_audio(&self, id: &str, mode: &str) {
@@ -141,18 +197,26 @@ impl FakeLuchd {
     }
 
     fn receivers(&self) -> Vec<Row> {
-        let mirroring = self.0.lock().unwrap().mirroring;
-        let none = String::new();
-        vec![(
-            "tv".into(),
-            "Living room TV".into(),
-            "Android TV".into(),
-            none.clone(),
-            none,
-            0,
-            false,
-            mirroring,
-        )]
+        let state = self.0.lock().unwrap();
+        let row = |id: &str, name: &str| {
+            let none = String::new();
+            let model = "Android TV".to_string();
+            (
+                id.into(),
+                name.into(),
+                model,
+                none.clone(),
+                none,
+                0,
+                false,
+                state.mirroring,
+            )
+        };
+        let mut rows = vec![row("tv", "Living room TV")];
+        if state.den {
+            rows.push(row("den", "Den"));
+        }
+        rows
     }
 
     #[zbus(property)]
@@ -303,7 +367,10 @@ struct Rig {
 impl Rig {
     async fn new() -> Rig {
         let fake = Shared::default();
-        fake.lock().unwrap().version = "0.5.2";
+        {
+            let mut state = fake.lock().unwrap();
+            (state.version, state.local_in_step) = ("0.5.2", true);
+        }
         let (a, b) = tokio::net::UnixStream::pair().unwrap();
         let server = zbus::connection::Builder::unix_stream(a)
             .server(zbus::Guid::generate())
@@ -374,7 +441,7 @@ async fn learns_everything_when_luchd_appears() {
             && m.sender
                 == Some(SenderSettings {
                     local_audio: true,
-                    local_in_step: None,
+                    local_in_step: Some(true),
                     watch_device: false,
                     update_check: true,
                 })
@@ -488,7 +555,10 @@ async fn reads_and_writes_a_receivers_settings() {
     rig.send(vec![Command::Load("tv".into())]);
     rig.until("the receiver's settings", |m, _| {
         m.receiver_settings.get("tv").is_some_and(|s| {
-            s.audio == "auto" && s.codec == "hevc" && s.sizes == [(1280, 720), (1920, 1080)]
+            s.audio == "auto"
+                && s.codec == "hevc"
+                && s.sizes == [(1280, 720), (1920, 1080)]
+                && s.in_step == Some(true)
         })
     })
     .await;
@@ -875,4 +945,66 @@ async fn a_second_window_hands_over_to_the_first() {
     assert!(matches!(claim(None).await.unwrap(), Claim::Theirs));
     let asked: Vec<_> = first.pending().collect();
     assert_eq!(asked, [Some("t1".to_string()), None]);
+}
+
+#[tokio::test]
+async fn plays_a_group_and_changes_it() {
+    let mut rig = Rig::new().await;
+    rig.fake.lock().unwrap().den = true;
+    FakeLuchd::receivers_changed(&rig.emitter()).await.unwrap();
+    rig.until("both listed", |m, _| m.receivers.len() == 2)
+        .await;
+
+    let commands = rig.model.start_group(GroupRequest {
+        ids: vec!["tv".into(), "den".into()],
+        roles: vec!["both".into(), "audio".into()],
+        source: "fast".into(),
+        mode: "watch".into(),
+    });
+    rig.send(commands);
+    rig.until("playing as a group, read from both", |m, _| {
+        m.groups().len() == 1 && m.group_of("tv").is_some() && m.group_of("den").is_some()
+    })
+    .await;
+
+    let commands = rig.model.add_to_group("tv", "attic", "both");
+    rig.send(commands);
+    rig.until("the refusal", |m, _| {
+        matches!(&m.group_error, Some(GroupError::Add(why)) if why.contains("cannot play in step"))
+    })
+    .await;
+    let commands = rig.model.set_offset("den", 40);
+    rig.send(commands);
+    let mut apart = rig.model.sender.unwrap();
+    apart.local_in_step = Some(false);
+    let commands = rig.model.set_sender(apart);
+    rig.send(commands);
+    let commands = rig.model.remove_from_group("den");
+    rig.send(commands);
+    rig.until("the changes", |_, fake| {
+        fake.lock().unwrap().calls.len() == 5
+    })
+    .await;
+
+    let commands = rig.model.stop("den");
+    rig.send(commands);
+    rig.until("the end of all of it", |m, _| {
+        m.show("tv").is_none() && m.show("den").is_none()
+    })
+    .await;
+    let calls = rig.fake.lock().unwrap().calls.clone();
+    assert_eq!(calls[0], "MirrorGroup tv,den both,audio fast watch");
+    let mut middle = calls[1..5].to_vec();
+    middle.sort();
+    assert_eq!(
+        middle,
+        [
+            "AddToGroup tv attic both",
+            "LocalInStep false",
+            "RemoveFromGroup den",
+            "SetOffset den 40"
+        ]
+    );
+    assert_eq!(calls[5..], ["StopMirror den"]);
+    assert!(!rig.fake.lock().unwrap().local_in_step);
 }
