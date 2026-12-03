@@ -14,7 +14,11 @@ mod latency;
 mod limits;
 mod mirror;
 mod mpris;
+// Its connections are for the Miracast session (RTSP on top of the group), which comes separately; until then only
+// the search, the status and the checks for a direct connection are used.
 mod notes;
+#[allow(dead_code)]
+mod p2p;
 mod pair;
 mod present;
 mod problem;
@@ -299,7 +303,7 @@ impl Luch {
     }
 
     /// Every TV as JSON, one per row of `Receivers`: `id`, `name`, `model`, `address`, `kind` ("luch", "cast",
-    /// "dlna": the way luchd uses), `can` (what that way does: "mirror", "media", "photo", "doc", "apps",
+    /// "dlna", "miracast": the way luchd uses; a Miracast TV heard only over Wi-Fi Direct has "p2p:<its address>"), `can` (what that way does: "mirror", "media", "photo", "doc", "apps",
     /// "volume", "subs", "rate"), `control_ms` (about how long a command takes to show) and `transports`, every
     /// way to that TV, best first, as {kind, id}.
     async fn devices(&self) -> String {
@@ -373,6 +377,13 @@ impl Luch {
     /// computer would leave: {"offers":[{"key","name","rssi"}],"leaves":"<name>"|null}.
     async fn direct_offers(&self) -> String {
         direct::offered().await.to_string()
+    }
+
+    /// Wi-Fi Direct on this computer, for Miracast TVs (docs/wifi-direct.md): {"caps": {"find", "connect" (what does
+    /// it, or null), "concurrency" (whether the Wi-Fi keeps its network meanwhile), "reasons" (why it cannot, in
+    /// words), "hints"}, "up": the group's interface or null, "sinks": the TVs heard lately with their WFD IE}.
+    async fn wifi_direct(&self) -> String {
+        p2p::status().await.to_string()
     }
 
     /// How each listed receiver was found, and its Bluetooth signal: {"<id>":{"via":["mdns","ble"],"rssi":-48}}.
@@ -1278,6 +1289,12 @@ impl Luch {
         }
         // Several things for one TV: the row's id stays the handle, whichever way it plays.
         let id = match way {
+            Some(w) if w.kind == tv::Kind::Miracast => {
+                return Err(fdo::Error::NotSupported(format!(
+                    "{} is found only over Wi-Fi Direct (Miracast): it takes mirroring, not media",
+                    w.name
+                )));
+            }
             Some(w) if w.kind != tv::Kind::Luch => {
                 let d = self
                     .tvs
@@ -1769,7 +1786,13 @@ impl Luch {
             .collect();
         drop(s);
         let others = self.tvs.devices();
-        tv::group(luch.into_iter().chain(others.iter().map(tv::Entry::from)))
+        let lan: Vec<tv::Entry> = luch
+            .into_iter()
+            .chain(others.iter().map(tv::Entry::from))
+            .collect();
+        // Miracast TVs heard over Wi-Fi Direct: beside the same TV's LAN row when it can be told (p2p/sightings.rs).
+        let p2p = p2p::sightings::entries(&lan);
+        tv::group(lan.into_iter().chain(p2p))
     }
 
     /// `Cast` to a TV without Luch: the same message a Luch receiver would get, played through the TV's own way.
@@ -4401,8 +4424,10 @@ async fn serve() -> Result<(), Box<dyn Error>> {
         // Notification banners back on if a crash left them off (quiet.rs).
         quiet::with(|_| ());
     }
-    // Back to this computer's own Wi-Fi if luchd stopped while on a TV's network.
+    // Back to this computer's own Wi-Fi if luchd stopped while on a TV's network, and no Wi-Fi Direct group of ours
+    // left from before.
     tokio::spawn(direct::go_back_after_restart());
+    tokio::spawn(p2p::cleanup_after_restart());
     register_browser_host();
     let sys = Connection::system().await?;
     // ponytail: name collisions on the LAN are not handled (EntryGroup Collision state).

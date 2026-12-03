@@ -67,6 +67,7 @@ trait Luch1 {
     fn add_receiver(&self, link: &str) -> zbus::Result<String>;
     fn direct(&self, key: &str) -> zbus::Result<String>;
     fn direct_off(&self) -> zbus::Result<String>;
+    fn wifi_direct(&self) -> zbus::Result<String>;
     #[zbus(signal)]
     fn direct_changed(&self, status: &str) -> zbus::Result<()>;
     #[zbus(signal)]
@@ -114,7 +115,7 @@ trait Luch1 {
     fn install_update(&self) -> zbus::Result<String>;
 }
 
-const USAGE: &str = "usage: luchctl [--pick] [list | refresh | find [auto|all|mdns,scan,ble,sound,qr,direct] | add <link|host[:port]> | connect [r] | disconnect [r] | mirror [r] [fast|monitor|window|virtual] | stop [r] | stats [r] | watch | id
+const USAGE: &str = "usage: luchctl [--pick] [list | refresh | find [auto|all|mdns,scan,ble,sound,qr,direct,miracast] | add <link|host[:port]> | connect [r] | disconnect [r] | mirror [r] [fast|monitor|window|virtual] | stop [r] | stats [r] | watch | id
                 | direct [r] | direct off
                 | info [r] | audio [r] auto|on|off|sync | reports | report <n> [open|dismiss] | reports auto [on|off]
                 | report [--keep-names] [--send] [what happened]
@@ -124,7 +125,7 @@ const USAGE: &str = "usage: luchctl [--pick] [list | refresh | find [auto|all|md
                 | volume [r] [0..100|+|-|mute|unmute] | page [r] next|prev|<n> | blank [r] on|off
                 | present [r] <file> | quiet [ask|on|off] | watch-device [on|off] | browser install
                 | pair [r] [code] | paired | forget <r> | web [allow|deny <code> | forget <n>]
-                | receive on|off|status | update [now|check|on|off]
+                | receive on|off|status | update [now|check|on|off] | wifi-direct
                 | latency [on|off] [r] | latency analyze <video> [--out prefix] [--fps n] [--readout-ms ms]
                 | group interactive|watch <r>[=role] <r>[=role]... [--source S] | group add <r>[=role]
                 | group remove <r> | offset <r>|local <ms> | in-step [on|off]]
@@ -133,6 +134,8 @@ const USAGE: &str = "usage: luchctl [--pick] [list | refresh | find [auto|all|md
        for a cast or present without any), take a pairing code and show what went wrong
        find: when the list stays empty (hotel Wi-Fi, a VPN): every address of the LAN, Bluetooth, then the TV's sound
        through the microphone and its QR code through the camera; add: a receiver by its QR link or address
+       wifi-direct: whether this computer can reach Miracast TVs over Wi-Fi Direct, why not, and those heard lately
+       (`find miracast` looks for them)
        direct: when no network joins this computer and the TV (guest Wi-Fi, no common LAN): asked over Bluetooth, the
        TV makes its own Wi-Fi network; this computer leaves its Wi-Fi for it while showing and comes back when the
        session ends or on `direct off`; r here is the TV's name or the start of its id, as `find direct` says it
@@ -558,6 +561,12 @@ async fn run(args: &[String]) -> Result<(), String> {
             print(&p.receivers().await.map_err(e)?, &discovered(&p).await);
         }
         ["direct", "off"] => println!("{}", p.direct_off().await.map_err(e)?),
+        ["wifi-direct"] => {
+            let v = serde_json::from_str(&p.wifi_direct().await.map_err(e)?).unwrap_or_default();
+            for line in wifi_direct_lines(&v) {
+                println!("{line}");
+            }
+        }
         ["direct", key @ ..] if key.len() <= 1 => {
             direct_with(&p, key.first().copied().unwrap_or("")).await?
         }
@@ -1688,6 +1697,55 @@ async fn direct_with(p: &Luch1Proxy<'_>, key: &str) -> Result<(), String> {
 }
 
 /// A step of a direct connection (DirectChanged) in words; None for a failure, which is the command's error.
+/// `WifiDirect` in lines: what does it or why nothing can, whether the Wi-Fi keeps its network, the hints, and the TVs
+/// heard lately.
+fn wifi_direct_lines(v: &serde_json::Value) -> Vec<String> {
+    let c = &v["caps"];
+    let s = |x: &serde_json::Value| x.as_str().unwrap_or_default().to_string();
+    let mut out = vec![match (c["find"].as_str(), c["connect"].as_str()) {
+        (Some(f), Some(k)) => format!("Wi-Fi Direct: searches through {f}, connects through {k}"),
+        (Some(f), None) => format!("Wi-Fi Direct: searches through {f}, cannot connect"),
+        _ => "Wi-Fi Direct: not available".into(),
+    }];
+    let each = |k: &str| c[k].as_array().cloned().unwrap_or_default();
+    out.extend(each("reasons").iter().map(|r| format!("  why: {}", s(r))));
+    if let Some(k) = c["concurrency"].as_str() {
+        out.push(format!(
+            "  keeps its Wi-Fi network meanwhile: {}",
+            match k {
+                "any-channel" => "yes",
+                "same-channel" => "only with the group on its channel",
+                "never" => "no",
+                _ => "unknown",
+            }
+        ));
+    }
+    out.extend(each("hints").iter().map(|h| format!("  hint: {}", s(h))));
+    if let Some(i) = v["up"].as_str() {
+        out.push(format!("  a group is up on {i}"));
+    }
+    for t in v["sinks"].as_array().into_iter().flatten() {
+        out.push(format!(
+            "  {} ({}): {}, {}, RTSP {}{}",
+            s(&t["name"]),
+            s(&t["addr"]),
+            s(&t["role"]),
+            if t["available"] == true {
+                "available"
+            } else {
+                "busy or asking"
+            },
+            t["rtsp_port"],
+            if t["owner"] == true {
+                ", keeps its own group"
+            } else {
+                ""
+            }
+        ));
+    }
+    out
+}
+
 fn direct_line(s: &serde_json::Value) -> Option<String> {
     let name = s["name"].as_str().unwrap_or("the TV");
     let ssid = s["ssid"].as_str().unwrap_or("");
@@ -1715,6 +1773,34 @@ fn direct_line(s: &serde_json::Value) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn wifi_direct_is_said_in_lines() {
+        use super::wifi_direct_lines;
+        use serde_json::json;
+        let v = json!({"caps": {"find": "NetworkManager", "connect": "NetworkManager", "concurrency": "same-channel",
+                                "reasons": [], "hints": ["wpa_supplicant answers only root here"]},
+                       "up": null,
+                       "sinks": [{"name": "Living room TV", "addr": "02:00:00:00:00:11", "role": "sink",
+                                  "available": false, "rtsp_port": 7236, "owner": true}]});
+        assert_eq!(
+            wifi_direct_lines(&v),
+            vec![
+                "Wi-Fi Direct: searches through NetworkManager, connects through NetworkManager",
+                "  keeps its Wi-Fi network meanwhile: only with the group on its channel",
+                "  hint: wpa_supplicant answers only root here",
+                "  Living room TV (02:00:00:00:00:11): sink, busy or asking, RTSP 7236, keeps its own group",
+            ]
+        );
+        let no = json!({"caps": {"find": null, "connect": null, "reasons": ["this computer's Wi-Fi (rtw88) cannot do Wi-Fi Direct"], "hints": []}, "sinks": []});
+        assert_eq!(
+            wifi_direct_lines(&no),
+            vec![
+                "Wi-Fi Direct: not available",
+                "  why: this computer's Wi-Fi (rtw88) cannot do Wi-Fi Direct"
+            ]
+        );
+    }
+
     use super::*;
 
     /// A luchd whose shows fail after Mirror has returned (`fail`), or show a picture.

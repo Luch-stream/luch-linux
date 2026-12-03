@@ -1,0 +1,894 @@
+//! wpa_supplicant and NetworkManager, faked on a private bus, sharing one radio with scripted TVs around it.
+//!
+//! What they copy from the real ones, because luchd depends on it: wpa_supplicant's objects, properties and signals
+//! (Find, Peers with their `IEs`, Connect with `join` and `go_intent`, Cancel, GroupStarted with the P2P IP
+//! allocation, GONegotiationFailure with its status); NetworkManager's WifiP2P device, its own Connect with intent 7
+//! and never a join, its 45 s limit (shortened here), its adoption of a group that starts while it activates, DHCP
+//! as a client, the shared method on 10.42.0.1 as the owner, Reapply, and its WFD IEs kept from the first sighting.
+//!
+//! The TVs: one that negotiates (a Samsung: intent 7, DHCP on its side), one that keeps its own group and only takes
+//! a join (a Roku), one that answers "not now" while it asks its person, one that says no.
+
+use std::{
+    collections::HashMap,
+    net::Ipv4Addr,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use zbus::{
+    fdo,
+    zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value},
+    Connection,
+};
+
+/// How a scripted TV behaves.
+#[derive(Clone, Debug)]
+pub enum Tv {
+    /// GO negotiation with this intent; the higher one owns the group (a tie: the TV).
+    Negotiates(u8),
+    /// Runs its own group; ignores GO negotiation, takes a join, hands out addresses in the handshake.
+    OwnGroup,
+    /// "Not now" (status 1) while its person decides for this long, then negotiates with this intent.
+    AsksFirst(Duration, u8),
+    /// Says no (status 11).
+    Refuses,
+}
+
+#[derive(Clone, Debug)]
+pub struct Peer {
+    pub addr: [u8; 6],
+    pub name: String,
+    pub ies: Vec<u8>,
+    /// What NetworkManager shows: what it heard first.
+    pub nm_ies: Vec<u8>,
+    pub tv: Tv,
+}
+
+impl Peer {
+    pub fn new(addr: [u8; 6], name: &str, ies: &[u8], tv: Tv) -> Peer {
+        Peer {
+            addr,
+            name: name.into(),
+            ies: ies.to_vec(),
+            nm_ies: ies.to_vec(),
+            tv,
+        }
+    }
+    fn hex(&self) -> String {
+        self.addr.iter().map(|b| format!("{b:02x}")).collect()
+    }
+    fn mac(&self) -> String {
+        self.addr
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<Vec<_>>()
+            .join(":")
+    }
+}
+
+#[derive(Default)]
+pub struct St {
+    pub peers: Vec<Peer>,
+    /// Everything asked of either service, in order.
+    pub calls: Vec<String>,
+    pub wfd_ies: Vec<u8>,
+    pub config: HashMap<String, String>,
+    pub wpas_denied: bool,
+    /// A group interface nobody owns (a crashed tool's).
+    pub leftover: Option<String>,
+    /// Active NetworkManager connections from before: (id, type).
+    pub old: Vec<(String, String)>,
+    /// Each GO negotiation request supersedes the last.
+    generation: u64,
+    /// Prompts a TV showed, by its name; one stays on screen however often it is asked meanwhile.
+    pub prompts: HashMap<String, u32>,
+    /// While a TV asks: when its person answers.
+    asking: Option<std::time::Instant>,
+    /// NetworkManager's activation: its state (1 activating, 2 activated, 4 gone), the device's and the reason.
+    pub active: Option<u32>,
+    pub dev_state: u32,
+    pub dev_reason: u32,
+    pub iface: String,
+    pub ip4: Option<(Ipv4Addr, u8)>,
+    pub dhcp: Option<HashMap<String, String>>,
+    pub nm_gives_up: Duration,
+}
+
+pub struct World {
+    pub st: Mutex<St>,
+    wpas: Mutex<Option<Connection>>,
+}
+
+pub const DEV: &str = "/fi/w1/wpa_supplicant1/Interfaces/1";
+const GROUP_IFACE: &str = "/fi/w1/wpa_supplicant1/Interfaces/9";
+const GROUP_OBJ: &str = "/fi/w1/wpa_supplicant1/Interfaces/9/Groups/1";
+const LEFTOVER: &str = "/fi/w1/wpa_supplicant1/Interfaces/5";
+const NM_DEV: &str = "/org/freedesktop/NetworkManager/Devices/2";
+pub const NM_ACTIVE: &str = "/org/freedesktop/NetworkManager/ActiveConnection/7";
+const IP4: &str = "/org/freedesktop/NetworkManager/IP4Config/5";
+const DHCP4: &str = "/org/freedesktop/NetworkManager/DHCP4Config/5";
+
+fn path(p: &str) -> OwnedObjectPath {
+    OwnedObjectPath::try_from(p).unwrap()
+}
+
+fn ov(v: Value) -> OwnedValue {
+    OwnedValue::try_from(v).unwrap()
+}
+
+fn arg(m: &HashMap<String, OwnedValue>, k: &str) -> String {
+    match m.get(k).map(|v| &**v) {
+        Some(Value::Bool(b)) => b.to_string(),
+        Some(Value::I32(n)) => n.to_string(),
+        Some(Value::U32(n)) => n.to_string(),
+        Some(Value::Str(s)) => s.to_string(),
+        Some(Value::ObjectPath(p)) => p.to_string(),
+        Some(_) => "?".into(),
+        None => "-".into(),
+    }
+}
+
+impl World {
+    pub fn new(peers: Vec<Peer>) -> Arc<World> {
+        Arc::new(World {
+            st: Mutex::new(St {
+                peers,
+                dev_state: 30,
+                nm_gives_up: Duration::from_secs(45),
+                ..Default::default()
+            }),
+            wpas: Mutex::new(None),
+        })
+    }
+
+    pub fn with<R>(&self, f: impl FnOnce(&mut St) -> R) -> R {
+        f(&mut self.st.lock().unwrap())
+    }
+
+    pub fn calls(&self) -> Vec<String> {
+        self.with(|s| s.calls.clone())
+    }
+
+    fn note(&self, c: String) {
+        self.with(|s| s.calls.push(c));
+    }
+
+    fn peer(&self, key: &str) -> Option<Peer> {
+        self.with(|s| {
+            s.peers
+                .iter()
+                .find(|p| p.mac() == key || key.ends_with(&p.hex()))
+                .cloned()
+        })
+    }
+
+    /// Serves the fake wpa_supplicant under `name`.
+    pub async fn serve_wpas(self: &Arc<Self>, name: &str) -> Connection {
+        let mut b = zbus::connection::Builder::session()
+            .unwrap()
+            .name(name.to_string())
+            .unwrap()
+            .serve_at("/fi/w1/wpa_supplicant1", WRoot(self.clone()))
+            .unwrap()
+            .serve_at(DEV, WIface("p2p-dev-wlan0".into()))
+            .unwrap()
+            .serve_at(DEV, WP2p(self.clone(), None))
+            .unwrap();
+        for (i, p) in self.with(|s| s.peers.clone()).into_iter().enumerate() {
+            b = b
+                .serve_at(format!("{DEV}/Peers/{}", p.hex()), WPeer(self.clone(), i))
+                .unwrap();
+        }
+        if let Some(l) = self.with(|s| s.leftover.clone()) {
+            b = b
+                .serve_at(LEFTOVER, WIface(l.clone()))
+                .unwrap()
+                .serve_at(LEFTOVER, WP2p(self.clone(), Some(l)))
+                .unwrap();
+        }
+        let c = b.build().await.unwrap();
+        *self.wpas.lock().unwrap() = Some(c.clone());
+        c
+    }
+
+    /// Serves the fake NetworkManager under `name`.
+    pub async fn serve_nm(self: &Arc<Self>, name: &str) -> Connection {
+        let mut b = zbus::connection::Builder::session()
+            .unwrap()
+            .name(name.to_string())
+            .unwrap()
+            .serve_at("/org/freedesktop/NetworkManager", NRoot(self.clone()))
+            .unwrap()
+            .serve_at(
+                "/org/freedesktop/NetworkManager/Devices/1",
+                NDev(self.clone(), false),
+            )
+            .unwrap()
+            .serve_at(NM_DEV, NDev(self.clone(), true))
+            .unwrap()
+            .serve_at(NM_DEV, NP2p(self.clone()))
+            .unwrap()
+            .serve_at(NM_ACTIVE, NActive(self.clone(), None))
+            .unwrap()
+            .serve_at(IP4, NIp4(self.clone()))
+            .unwrap()
+            .serve_at(DHCP4, NDhcp4(self.clone()))
+            .unwrap();
+        for (i, p) in self.with(|s| s.peers.clone()).into_iter().enumerate() {
+            b = b
+                .serve_at(
+                    format!("/org/freedesktop/NetworkManager/WifiP2PPeer/{i}"),
+                    NPeer(self.clone(), p),
+                )
+                .unwrap();
+        }
+        for (i, old) in self.with(|s| s.old.clone()).into_iter().enumerate() {
+            b = b
+                .serve_at(
+                    format!(
+                        "/org/freedesktop/NetworkManager/ActiveConnection/{}",
+                        100 + i
+                    ),
+                    NActive(self.clone(), Some(old)),
+                )
+                .unwrap();
+        }
+        b.build().await.unwrap()
+    }
+
+    async fn signal(&self, member: &str, body: HashMap<&str, Value<'_>>) {
+        let c = self.wpas.lock().unwrap().clone();
+        if let Some(c) = c {
+            c.emit_signal(
+                None::<zbus::names::BusName>,
+                DEV,
+                "fi.w1.wpa_supplicant1.Interface.P2PDevice",
+                member,
+                &(body,),
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    /// A GO negotiation request or a join, by "nm" (NetworkManager's own) or "us".
+    fn connect(self: &Arc<Self>, by: &str, peer: Peer, join: bool, intent: u8, freq: Option<u16>) {
+        let g = self.with(|s| {
+            s.generation += 1;
+            s.calls.push(format!(
+                "connect by {by} to {} join={join} intent={intent}",
+                peer.name
+            ));
+            s.generation
+        });
+        let w = self.clone();
+        tokio::spawn(async move {
+            let current = |w: &World| w.with(|s| s.generation == g);
+            match (&peer.tv, join) {
+                (Tv::OwnGroup, true) => {
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    if current(&w) {
+                        w.start(
+                            false,
+                            Some(Ipv4Addr::new(192, 168, 49, 10)),
+                            "DIRECT-roku-Living",
+                            2437,
+                        )
+                        .await;
+                    }
+                }
+                // A group owner does not negotiate: the request goes unanswered.
+                (Tv::OwnGroup, false) => {}
+                (Tv::Negotiates(t), false) => {
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    if current(&w) {
+                        w.start(
+                            intent > *t,
+                            None,
+                            "DIRECT-SZ-Samsung",
+                            freq.filter(|_| intent > *t).unwrap_or(2437),
+                        )
+                        .await;
+                    }
+                }
+                (Tv::AsksFirst(after, t), false) => {
+                    let answered = w.with(|s| {
+                        if s.asking.is_none() {
+                            *s.prompts.entry(peer.name.clone()).or_default() += 1;
+                            s.asking = Some(std::time::Instant::now() + *after);
+                        }
+                        s.asking.unwrap()
+                    });
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    w.signal(
+                        "GONegotiationFailure",
+                        HashMap::from([("status", Value::from(1i32))]),
+                    )
+                    .await;
+                    tokio::time::sleep_until(tokio::time::Instant::from_std(answered)).await;
+                    // Allowed: the TV negotiates again itself, with the request still standing.
+                    if current(&w) {
+                        w.start(
+                            intent > *t,
+                            None,
+                            "DIRECT-ab-TV",
+                            freq.filter(|_| intent > *t).unwrap_or(2437),
+                        )
+                        .await;
+                    }
+                }
+                (Tv::Refuses, false) => {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    w.signal(
+                        "GONegotiationFailure",
+                        HashMap::from([("status", Value::from(11i32))]),
+                    )
+                    .await;
+                }
+                (_, true) => {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    w.signal(
+                        "GONegotiationFailure",
+                        HashMap::from([("status", Value::from(8i32))]),
+                    )
+                    .await;
+                }
+            }
+        });
+    }
+
+    /// The group is up: wpa_supplicant says so, and NetworkManager, activating, takes it and its addresses.
+    async fn start(&self, owner: bool, eapol: Option<Ipv4Addr>, ssid: &str, freq: u16) {
+        let c = self.wpas.lock().unwrap().clone();
+        if let Some(c) = &c {
+            let o = c.object_server();
+            o.at(GROUP_IFACE, WIface("p2p-wlan0-0".into()))
+                .await
+                .unwrap();
+            o.at(GROUP_OBJ, WGroup(ssid.as_bytes().to_vec(), freq))
+                .await
+                .unwrap();
+            let mut d: HashMap<&str, Value> = HashMap::from([
+                (
+                    "interface_object",
+                    Value::from(ObjectPath::try_from(GROUP_IFACE).unwrap()),
+                ),
+                (
+                    "group_object",
+                    Value::from(ObjectPath::try_from(GROUP_OBJ).unwrap()),
+                ),
+                ("role", Value::from(if owner { "GO" } else { "client" })),
+            ]);
+            if let Some(ip) = eapol {
+                d.insert("IpAddr", Value::from(ip.octets().to_vec()));
+                d.insert("IpAddrMask", Value::from(vec![255u8, 255, 255, 0]));
+                d.insert("IpAddrGo", Value::from(vec![192u8, 168, 49, 1]));
+            }
+            self.signal("GroupStarted", d).await;
+        }
+        self.note(format!(
+            "group up, {}",
+            if owner { "we own it" } else { "the TV owns it" }
+        ));
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        self.with(|s| {
+            if s.active != Some(1) {
+                return;
+            }
+            s.iface = "p2p-wlan0-0".into();
+            (s.ip4, s.dhcp) = match (owner, eapol) {
+                (true, _) => (Some((Ipv4Addr::new(10, 42, 0, 1), 24)), None),
+                (false, Some(ip)) => (Some((ip, 24)), None),
+                (false, None) => (
+                    Some((Ipv4Addr::new(192, 168, 49, 23), 24)),
+                    Some(HashMap::from([(
+                        "dhcp_server_identifier".into(),
+                        "192.168.49.1".into(),
+                    )])),
+                ),
+            };
+            s.active = Some(2);
+            s.dev_state = 100;
+        });
+    }
+}
+
+// ---------- wpa_supplicant ----------
+
+struct WRoot(Arc<World>);
+
+#[zbus::interface(name = "fi.w1.wpa_supplicant1")]
+impl WRoot {
+    #[zbus(property, name = "Capabilities")]
+    fn capabilities(&self) -> fdo::Result<Vec<String>> {
+        if self.0.with(|s| s.wpas_denied) {
+            return Err(fdo::Error::AccessDenied("Rejected send message".into()));
+        }
+        Ok(vec!["ap".into(), "p2p".into(), "pmf".into()])
+    }
+    #[zbus(property, name = "Interfaces")]
+    fn interfaces(&self) -> fdo::Result<Vec<OwnedObjectPath>> {
+        let (denied, leftover, up) = self
+            .0
+            .with(|s| (s.wpas_denied, s.leftover.is_some(), s.active == Some(2)));
+        if denied {
+            return Err(fdo::Error::AccessDenied("Rejected send message".into()));
+        }
+        let mut v = vec![path(DEV)];
+        if leftover {
+            v.push(path(LEFTOVER));
+        }
+        if up {
+            v.push(path(GROUP_IFACE));
+        }
+        Ok(v)
+    }
+    #[zbus(property, name = "WFDIEs")]
+    fn wfd_ies(&self) -> Vec<u8> {
+        self.0.with(|s| s.wfd_ies.clone())
+    }
+    #[zbus(property, name = "WFDIEs")]
+    fn set_wfd_ies(&mut self, v: Vec<u8>) {
+        self.0.with(|s| {
+            s.calls.push(format!(
+                "wfd-ies {}",
+                v.iter().map(|b| format!("{b:02x}")).collect::<String>()
+            ));
+            s.wfd_ies = v;
+        });
+    }
+}
+
+struct WIface(String);
+
+#[zbus::interface(name = "fi.w1.wpa_supplicant1.Interface")]
+impl WIface {
+    #[zbus(property, name = "Ifname")]
+    fn ifname(&self) -> String {
+        self.0.clone()
+    }
+}
+
+/// The P2P device, or (with a name) a group interface, which only takes Disconnect.
+struct WP2p(Arc<World>, Option<String>);
+
+#[zbus::interface(name = "fi.w1.wpa_supplicant1.Interface.P2PDevice")]
+impl WP2p {
+    #[zbus(name = "Find")]
+    fn find(&self, args: HashMap<String, OwnedValue>) {
+        self.0.note(format!("find {}s", arg(&args, "Timeout")));
+    }
+    #[zbus(name = "StopFind")]
+    fn stop_find(&self) {}
+    #[zbus(name = "Connect")]
+    fn connect(&self, args: HashMap<String, OwnedValue>) -> fdo::Result<String> {
+        let target = arg(&args, "peer");
+        let peer = self
+            .0
+            .peer(&target)
+            .ok_or_else(|| fdo::Error::InvalidArgs("no such peer".into()))?;
+        self.0
+            .note(format!("wpas connect freq={}", arg(&args, "frequency")));
+        let intent = arg(&args, "go_intent").parse().unwrap_or(7);
+        self.0.connect(
+            "us",
+            peer,
+            arg(&args, "join") == "true",
+            intent,
+            arg(&args, "frequency").parse().ok(),
+        );
+        Ok(String::new())
+    }
+    #[zbus(name = "Cancel")]
+    fn cancel(&self) {
+        self.0.with(|s| {
+            s.generation += 1;
+            s.calls.push("cancel".into());
+        });
+    }
+    #[zbus(name = "Disconnect")]
+    fn disconnect(&self) {
+        let name = self.1.clone().unwrap_or_default();
+        self.0.with(|s| {
+            s.calls.push(format!("disconnect {name}"));
+            if s.leftover.as_deref() == Some(name.as_str()) {
+                s.leftover = None;
+            }
+        });
+    }
+    #[zbus(property, name = "Peers")]
+    fn peers(&self) -> Vec<OwnedObjectPath> {
+        self.0.with(|s| {
+            s.peers
+                .iter()
+                .map(|p| path(&format!("{DEV}/Peers/{}", p.hex())))
+                .collect()
+        })
+    }
+    #[zbus(property, name = "P2PDeviceConfig")]
+    fn config(&self) -> HashMap<String, OwnedValue> {
+        HashMap::new()
+    }
+    #[zbus(property, name = "P2PDeviceConfig")]
+    fn set_config(&mut self, v: HashMap<String, OwnedValue>) {
+        let mut keys: Vec<String> = v.keys().map(|k| format!("{k}={}", arg(&v, k))).collect();
+        keys.sort();
+        self.0.with(|s| {
+            s.calls.push(format!("config {}", keys.join(" ")));
+            for k in v.keys() {
+                s.config.insert(k.clone(), arg(&v, k));
+            }
+        });
+    }
+}
+
+struct WPeer(Arc<World>, usize);
+
+impl WPeer {
+    fn p(&self) -> Peer {
+        self.0.with(|s| s.peers[self.1].clone())
+    }
+}
+
+#[zbus::interface(name = "fi.w1.wpa_supplicant1.Peer")]
+impl WPeer {
+    #[zbus(property, name = "DeviceName")]
+    fn device_name(&self) -> String {
+        self.p().name
+    }
+    #[zbus(property, name = "Manufacturer")]
+    fn manufacturer(&self) -> String {
+        "Acme".into()
+    }
+    #[zbus(property, name = "ModelName")]
+    fn model_name(&self) -> String {
+        "TV".into()
+    }
+    #[zbus(property, name = "DeviceAddress")]
+    fn device_address(&self) -> Vec<u8> {
+        self.p().addr.to_vec()
+    }
+    #[zbus(property, name = "IEs")]
+    fn ies(&self) -> Vec<u8> {
+        self.p().ies
+    }
+    #[zbus(property, name = "groupcapability")]
+    fn group_capability(&self) -> u8 {
+        matches!(self.p().tv, Tv::OwnGroup) as u8
+    }
+    #[zbus(property, name = "level")]
+    fn level(&self) -> i32 {
+        -55
+    }
+}
+
+struct WGroup(Vec<u8>, u16);
+
+#[zbus::interface(name = "fi.w1.wpa_supplicant1.Group")]
+impl WGroup {
+    #[zbus(property, name = "SSID")]
+    fn ssid(&self) -> Vec<u8> {
+        self.0.clone()
+    }
+    #[zbus(property, name = "Frequency")]
+    fn frequency(&self) -> u16 {
+        self.1
+    }
+}
+
+// ---------- NetworkManager ----------
+
+struct NRoot(Arc<World>);
+
+#[zbus::interface(name = "org.freedesktop.NetworkManager")]
+impl NRoot {
+    #[zbus(name = "GetDevices")]
+    fn get_devices(&self) -> Vec<OwnedObjectPath> {
+        vec![
+            path("/org/freedesktop/NetworkManager/Devices/1"),
+            path(NM_DEV),
+        ]
+    }
+
+    #[zbus(name = "AddAndActivateConnection2")]
+    fn add_and_activate_connection2(
+        &self,
+        settings: HashMap<String, HashMap<String, OwnedValue>>,
+        _device: OwnedObjectPath,
+        _specific: OwnedObjectPath,
+        opts: HashMap<String, OwnedValue>,
+    ) -> (
+        OwnedObjectPath,
+        OwnedObjectPath,
+        HashMap<String, OwnedValue>,
+    ) {
+        let p2p = &settings["wifi-p2p"];
+        let peer = arg(p2p, "peer");
+        let ies: String = match p2p.get("wfd-ies").map(|v| &**v) {
+            Some(Value::Array(a)) => a
+                .iter()
+                .map(|b| {
+                    if let Value::U8(b) = b {
+                        format!("{b:02x}")
+                    } else {
+                        String::new()
+                    }
+                })
+                .collect(),
+            _ => String::new(),
+        };
+        let gives_up = self.0.with(|s| {
+            s.calls.push(format!(
+                "nm activate {} peer={peer} wfd-ies={ies} {} {} ipv4={}",
+                arg(&settings["connection"], "id"),
+                arg(&opts, "persist"),
+                arg(&opts, "bind-activation"),
+                arg(&settings["ipv4"], "method")
+            ));
+            s.active = Some(1);
+            s.dev_state = 40;
+            s.nm_gives_up
+        });
+        let w = self.0.clone();
+        tokio::spawn(async move {
+            // Its own search for the peer, then its request: intent 7, never a join.
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            match w.peer(&peer) {
+                Some(p) => {
+                    w.with(|s| s.dev_state = 50);
+                    w.connect("nm", p, false, 7, None);
+                }
+                None => {
+                    w.with(|s| (s.active, s.dev_state, s.dev_reason) = (Some(4), 120, 67));
+                    return;
+                }
+            }
+            tokio::time::sleep(gives_up).await;
+            w.with(|s| {
+                if s.active == Some(1) {
+                    (s.active, s.dev_state, s.dev_reason) = (Some(4), 120, 11);
+                    s.generation += 1;
+                }
+            });
+        });
+        (
+            path("/org/freedesktop/NetworkManager/Settings/7"),
+            path(NM_ACTIVE),
+            HashMap::new(),
+        )
+    }
+
+    #[zbus(name = "DeactivateConnection")]
+    fn deactivate_connection(&self, active: OwnedObjectPath) {
+        self.0.with(|s| {
+            s.calls.push(format!("nm deactivate {}", active.as_str()));
+            if active.as_str() == NM_ACTIVE {
+                (s.active, s.dev_state, s.ip4, s.dhcp) = (Some(4), 30, None, None);
+                s.iface.clear();
+                s.generation += 1;
+            } else {
+                let n: usize = active.as_str().rsplit('/').next().unwrap().parse().unwrap();
+                s.old[n - 100].1 = "gone".into();
+            }
+        });
+    }
+
+    #[zbus(property, name = "ActiveConnections")]
+    fn active_connections(&self) -> Vec<OwnedObjectPath> {
+        self.0.with(|s| {
+            let mut v: Vec<OwnedObjectPath> = s
+                .old
+                .iter()
+                .enumerate()
+                .filter(|(_, o)| o.1 != "gone")
+                .map(|(i, _)| {
+                    path(&format!(
+                        "/org/freedesktop/NetworkManager/ActiveConnection/{}",
+                        100 + i
+                    ))
+                })
+                .collect();
+            if matches!(s.active, Some(1) | Some(2)) {
+                v.push(path(NM_ACTIVE));
+            }
+            v
+        })
+    }
+}
+
+struct NDev(Arc<World>, bool);
+
+#[zbus::interface(name = "org.freedesktop.NetworkManager.Device")]
+impl NDev {
+    #[zbus(property, name = "DeviceType")]
+    fn device_type(&self) -> u32 {
+        if self.1 {
+            30
+        } else {
+            2
+        }
+    }
+    #[zbus(property, name = "Interface")]
+    fn interface(&self) -> String {
+        if self.1 {
+            "p2p-dev-wlan0".into()
+        } else {
+            "wlan0".into()
+        }
+    }
+    #[zbus(property, name = "Driver")]
+    fn driver(&self) -> String {
+        "iwlwifi".into()
+    }
+    #[zbus(property, name = "State")]
+    fn state(&self) -> u32 {
+        if self.1 {
+            self.0.with(|s| s.dev_state)
+        } else {
+            100
+        }
+    }
+    #[zbus(property, name = "StateReason")]
+    fn state_reason(&self) -> (u32, u32) {
+        self.0.with(|s| (s.dev_state, s.dev_reason))
+    }
+    #[zbus(property, name = "IpInterface")]
+    fn ip_interface(&self) -> String {
+        self.0.with(|s| s.iface.clone())
+    }
+    #[zbus(property, name = "Ip4Config")]
+    fn ip4_config(&self) -> OwnedObjectPath {
+        path(if self.0.with(|s| s.ip4.is_some()) {
+            IP4
+        } else {
+            "/"
+        })
+    }
+    #[zbus(property, name = "Dhcp4Config")]
+    fn dhcp4_config(&self) -> OwnedObjectPath {
+        path(if self.0.with(|s| s.dhcp.is_some()) {
+            DHCP4
+        } else {
+            "/"
+        })
+    }
+    #[zbus(name = "Reapply")]
+    fn reapply(
+        &self,
+        settings: HashMap<String, HashMap<String, OwnedValue>>,
+        _version: u64,
+        _flags: u32,
+    ) {
+        let ipv4 = &settings["ipv4"];
+        let addr = match ipv4.get("address-data").map(|v| &**v) {
+            Some(Value::Array(a)) => a
+                .iter()
+                .find_map(|d| {
+                    crate::p2p::bus::dict(d)
+                        .get("address")
+                        .and_then(|v| crate::p2p::bus::string(v))
+                })
+                .unwrap_or_default(),
+            _ => String::new(),
+        };
+        self.0.with(|s| {
+            s.calls
+                .push(format!("nm reapply ipv4={} {addr}", arg(ipv4, "method")));
+            s.ip4 = addr.parse().ok().map(|a| (a, 24));
+        });
+    }
+}
+
+struct NP2p(Arc<World>);
+
+#[zbus::interface(name = "org.freedesktop.NetworkManager.Device.WifiP2P")]
+impl NP2p {
+    #[zbus(name = "StartFind")]
+    fn start_find(&self, opts: HashMap<String, OwnedValue>) {
+        self.0.note(format!("nm find {}s", arg(&opts, "timeout")));
+    }
+    #[zbus(name = "StopFind")]
+    fn stop_find(&self) {}
+    #[zbus(property, name = "Peers")]
+    fn peers(&self) -> Vec<OwnedObjectPath> {
+        let n = self.0.with(|s| s.peers.len());
+        (0..n)
+            .map(|i| path(&format!("/org/freedesktop/NetworkManager/WifiP2PPeer/{i}")))
+            .collect()
+    }
+}
+
+struct NPeer(Arc<World>, Peer);
+
+#[zbus::interface(name = "org.freedesktop.NetworkManager.WifiP2PPeer")]
+impl NPeer {
+    #[zbus(property, name = "Name")]
+    fn name(&self) -> String {
+        self.1.name.clone()
+    }
+    #[zbus(property, name = "Manufacturer")]
+    fn manufacturer(&self) -> String {
+        "Acme".into()
+    }
+    #[zbus(property, name = "Model")]
+    fn model(&self) -> String {
+        "TV".into()
+    }
+    #[zbus(property, name = "HwAddress")]
+    fn hw_address(&self) -> String {
+        self.1.mac().to_uppercase()
+    }
+    #[zbus(property, name = "WfdIEs")]
+    fn wfd_ies(&self) -> Vec<u8> {
+        self.1.nm_ies.clone()
+    }
+    #[zbus(property, name = "Strength")]
+    fn strength(&self) -> u8 {
+        let _ = &self.0;
+        90
+    }
+}
+
+struct NActive(Arc<World>, Option<(String, String)>);
+
+#[zbus::interface(name = "org.freedesktop.NetworkManager.Connection.Active")]
+impl NActive {
+    #[zbus(property, name = "State")]
+    fn state(&self) -> fdo::Result<u32> {
+        match &self.1 {
+            Some(_) => Ok(2),
+            None => self
+                .0
+                .with(|s| s.active)
+                .ok_or_else(|| fdo::Error::UnknownObject("gone".into())),
+        }
+    }
+    #[zbus(property, name = "Id")]
+    fn id(&self) -> String {
+        self.1
+            .as_ref()
+            .map(|o| o.0.clone())
+            .unwrap_or_else(|| "Luch Miracast: TV".into())
+    }
+    #[zbus(property, name = "Type")]
+    fn kind(&self) -> String {
+        self.1
+            .as_ref()
+            .map(|o| o.1.clone())
+            .unwrap_or_else(|| "wifi-p2p".into())
+    }
+}
+
+struct NIp4(Arc<World>);
+
+#[zbus::interface(name = "org.freedesktop.NetworkManager.IP4Config")]
+impl NIp4 {
+    #[zbus(property, name = "AddressData")]
+    fn address_data(&self) -> Vec<HashMap<String, OwnedValue>> {
+        self.0
+            .with(|s| s.ip4)
+            .map(|(a, p)| {
+                vec![HashMap::from([
+                    ("address".to_string(), ov(Value::from(a.to_string()))),
+                    ("prefix".to_string(), ov(Value::from(p as u32))),
+                ])]
+            })
+            .unwrap_or_default()
+    }
+}
+
+struct NDhcp4(Arc<World>);
+
+#[zbus::interface(name = "org.freedesktop.NetworkManager.DHCP4Config")]
+impl NDhcp4 {
+    #[zbus(property, name = "Options")]
+    fn options(&self) -> HashMap<String, OwnedValue> {
+        self.0
+            .with(|s| s.dhcp.clone())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(k, v)| (k, ov(Value::from(v))))
+            .collect()
+    }
+}

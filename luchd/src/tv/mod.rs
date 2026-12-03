@@ -34,8 +34,9 @@ use tokio::sync::{mpsc, oneshot, watch, Notify};
 
 /// How luchd talks to a TV, in the order that names a row: Luch (its own receiver: mirroring, the lowest latency,
 /// everything), then Google Cast (state pushed to us, subtitles, speed, about 2 s to start), then DLNA (state polled
-/// once a second, subtitles only on some TVs, one speed), then Miracast (mirroring only: a TV that also plays files
-/// keeps its row's name, and `Devices` says which way its mirroring takes).
+/// once a second, subtitles only on some TVs, one speed), then Miracast (mirroring only, over MS-MICE on the LAN or
+/// over Wi-Fi Direct, p2p/: a TV that also plays files keeps its row's name, and `Devices` says which way its
+/// mirroring takes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Kind {
     Luch,
