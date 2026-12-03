@@ -238,7 +238,7 @@ function draw(f) {
 // pts and nothing else; the arrival is the audio clock's when the worklet gets them.
 const PLAYOUT = `
 const FRAME = 240, FRAME_US = 5000, CH = 2, KP = 0.1, KI = 0.005, MAX_RATE = 0.001, DEAD_US = 200, HARD_US = 20000,
-  FADE = 144, WINDOW_US = 2e6, TOGETHER_US = 500, QUANTILE = 0.95, MARGIN_US = 1000, FLOOR_RISE = 0.0005, SETTLE_US = 3e5, STARVE = 8,
+  FADE = 144, WINDOW_US = 2e6, TOGETHER_US = 500, QUANTILE = 0.95, MARGIN_US = 2000, FLOOR_RISE = 0.0005, SETTLE_US = 3e5, START = 0.1, STARVE = 8,
   HISTORY = 4 * FRAME, MIN_LAG = 2 * FRAME, MAX_LAG = 3 * FRAME, MATCH = FRAME, SLIDE = 4, RED_WAIT_FOR_US = 30e6;
 class Playout {
   constructor() {
@@ -298,7 +298,9 @@ class Playout {
     // for too.
     const red = this.lastGap !== null && now - this.lastGap < RED_WAIT_FOR_US ? this.redWait : 0;
     // The worklet pulls each frame at its own time on the audio clock, 5 ms apart: the card's cycle is one frame here.
-    const want = q + FRAME_US + MARGIN_US + red;
+    // The start waits a tenth of the quantile more: the quantile of its few dozen arrivals is often lower than the
+    // next seconds', and the regulator follows a growing target at 1 ms a second.
+    const want = q + FRAME_US + MARGIN_US + red + (this.next === null ? START * q : 0);
     const shrunk = this.targetAt === null ? 0 : this.target - MAX_RATE * Math.max(0, now - this.targetAt);
     this.target = Math.max(want, shrunk); this.targetAt = now;
     this.stats.target_ms = this.target / 1000; this.stats.jitter_ms = q / 1000;

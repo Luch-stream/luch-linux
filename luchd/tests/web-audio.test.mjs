@@ -321,6 +321,18 @@ test('frames that come together are one arrival for the quantile, as late as the
   assert.ok(Math.abs(all - ends) < 0.01 && all > 22.4, `${all} ${ends}`);
 });
 
+test('PCM sent four frames at once, each send up to 9 ms late: nothing late, nothing concealed', () => {
+  for (const seed of [3, 5, 7, 11, 13]) {
+    const {out, stats} = play(30, {per: 4, lateMs: 9, netMs: 0.3, seed});
+    const name = `seed ${seed}: ${JSON.stringify(stats)}`;
+    assert.equal(stats.plc, 0, name);
+    assert.equal(stats.late, 0, name);
+    assert.equal(stats.underruns + stats.resyncs, 0, name);
+    assert.deepEqual(crackles(out).events, [], name);
+    assert.ok(stats.audio_ms_p99 < 33, name);
+  }
+});
+
 test('a new stream (reset) starts the playout over', () => {
   const {p} = playout();
   p.port.onmessage({data: {seq: 5, pts: 1, pcm: tone(0)}});

@@ -67,7 +67,10 @@ AudioWorklet). It is the same as the Android receiver's group playout (`AudioPla
     capture's 20 ms buffers) makes the first of each four 15 ms later than the last. Counted one by one, the firsts
     were a quarter of the packets, and the 95th percentile covered only their 80th: PCM was concealed about once a
     second on the worse phases of the card.
-  - The target is the 95th percentile of the jitter over the last 2 s, plus the card's cycle and a margin of 1 ms.
+  - The target is the 95th percentile of the jitter over the last 2 s, plus the card's cycle and a margin of 2 ms.
+    A packet is needed when the frame before it is pulled: on a card's worse phase, a frame and 3 samples before it
+    is heard. The regulator holds the wait to ±0.2 ms. So of the margin, about 1.7 ms are left for a packet later
+    than the quantile; with 1 ms, a few tenths were, and PCM sent four frames at a time was concealed now and then.
   - The card's cycle is the most frames pulled at once (within 1.25 ms) over the last 2 s: one with a card that takes
     5 ms at a time, two or four with one that takes 10 or 20 ms. Those are all pulled at the first, the last of them
     a cycle before it is heard. The target used to cover one frame: with 5 ms frames each up to 9 ms late, a 10 ms
@@ -75,7 +78,9 @@ AudioWorklet). It is the same as the Android receiver's group playout (`AudioPla
     after those pulled before it in the cycle.
   - The target grows at once and shrinks by at most 0.1 % of the time passed.
   - The sound starts after 300 ms of watching, exactly at the target: the first packet's excess is trimmed from its
-    start, which fades in.
+    start, which fades in. Until it starts, the target is a tenth of the quantile longer. The quantile of those few
+    dozen arrivals is often lower than the next seconds', and the regulator follows a growing target at 1 ms a
+    second; the target sheds the extra at that pace. On a steady network it is nothing.
 - **Regulator.** Before each packet is decoded, its own wait is compared with the target.
   - A PI controller (KP 0.1/s, KI 0.005/s², dead zone 200 µs) turns the error into a rate of single samples to drop or
     repeat, at most 0.1 %.

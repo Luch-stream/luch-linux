@@ -7,7 +7,7 @@
 //!   measured against the floor, the lag of the fastest packets (it follows them down at once and rises slowly, so it
 //!   tracks the drift between the clocks). Packets that come at once are one arrival, as late as the first of them.
 //!   The target is the 95th percentile of that jitter over the last 2 s, plus the card's cycle (the frames it takes
-//!   at once: 5 ms or more) and a millisecond: it grows at once and shrinks by at most 0.1 % of the time passed.
+//!   at once: 5 ms or more) and 2 ms: it grows at once and shrinks by at most 0.1 % of the time passed.
 //! - **Keeping to it.** Before each packet is decoded its own wait (now − pts − floor) is compared with the target.
 //!   A PI controller turns the error into a rate of single samples to drop or repeat, at most 0.1 % (inaudible).
 //!   Each one is spread over 20 ms by interpolation (the fifo read a quarter sample a frame faster or slower), so even
@@ -47,11 +47,16 @@ const WINDOW_US: i64 = 2_000_000;
 /// Packets that come closer together than this (µs) came at once: one arrival for the quantile.
 const TOGETHER_US: i64 = 500;
 const QUANTILE: f64 = 0.95;
-const MARGIN_US: f64 = 1_000.0;
+/// Past the quantile and the card's cycle. A packet is needed when the frame before it is pulled, up to a frame and
+/// 3 samples before it is heard (on a card's worse phase), and the regulator holds the wait to ±0.2 ms: of these
+/// 2 ms, about 1.7 are left for a packet later than the quantile. With 1 ms, a few tenths were.
+const MARGIN_US: f64 = 2_000.0;
 /// How fast the floor may rise, in µs a µs: faster than any clock drift (500 ppm), slow beside the jitter.
 const FLOOR_RISE: f64 = 0.0005;
 /// How long the jitter is watched before the sound starts (µs).
 const SETTLE_US: i64 = 300_000;
+/// What the start waits beyond the target, a share of the quantile: shed over the next seconds.
+const START: f64 = 0.1;
 /// Concealed frames in a row, with nothing waiting, before the sound fades out: 40 ms.
 const STARVE: u32 = 8;
 /// The concealment's search: the last 20 ms kept; lags of 10 to 15 ms, so that the frame and the 5 ms after it are
@@ -404,7 +409,11 @@ impl Playout {
         // is waited for too.
         let losing = self.last_gap.is_some_and(|g| now - g < RED_WAIT_FOR_US);
         let red = if losing { self.red_wait } else { 0.0 };
-        let want = q + (self.cycle.0 * FRAME_US as u32) as f64 + MARGIN_US + red;
+        // Before the sound starts, the quantile is of a few dozen arrivals, and the seconds after often lie higher:
+        // the regulator follows a growing target at 1 ms a second. So the start waits a tenth of the quantile more, which
+        // the target then sheds as fast as the regulator follows (nothing on a steady network).
+        let starting = if self.next.is_none() { START * q } else { 0.0 };
+        let want = q + (self.cycle.0 * FRAME_US as u32) as f64 + MARGIN_US + red + starting;
         let shrunk = match self.target_at {
             Some(at) => self.target - MAX_RATE * (now - at).max(0) as f64,
             None => 0.0,
@@ -944,7 +953,7 @@ mod tests {
         assert!(r.thdn_db < -80.0, "the samples untouched: {}", r.summary());
         assert_eq!((s.plc, s.underruns, s.resyncs), (0, 0, 0), "{s:?}");
         assert!(s.dropped + s.repeated <= 2, "{s:?}");
-        assert!(s.target_ms < 7.0, "{s:?}");
+        assert!(s.target_ms < 8.0, "{s:?}");
     }
 
     #[test]
@@ -1062,7 +1071,7 @@ mod tests {
                 (i * 5_000) as i64 + 1_000 + late,
             );
         }
-        assert!((p.stats.target_ms - 6.0).abs() < 0.5, "{:?}", p.stats);
+        assert!((p.stats.target_ms - 7.0).abs() < 0.5, "{:?}", p.stats);
         // Thirty packets 30 ms late in a row: above the 95th percentile of the 2 s.
         for i in 400..430u32 {
             p.push(i, i * 5_000, tone.packet(), (i * 5_000) as i64 + 31_000);
@@ -1311,6 +1320,39 @@ mod replay {
                 let name = format!("{} ms, phase {phase_us}: {s:?}", period * 5);
                 assert_eq!((s.plc, s.underruns, s.resyncs), (0, 0, 0), "{name}");
                 assert!(s.target_ms < 9.0 + 5.0 * period as f64 + 1.5, "{name}");
+                if k == 0 {
+                    assert_eq!(clicks(&x), 0, "{name}");
+                }
+            }
+        }
+    }
+
+    /// PCM sent as a capture cuts it: four 5 ms frames at once every 20 ms, each send up to 9 ms late, 0.3 ms on the
+    /// way, on a 5 ms card at ten phases. Nothing late, nothing concealed, no click, and the wait no longer than the
+    /// four frames' 15 ms, the timer's 9 ms and the target's 5 + 2 ms. On seed 11 the worse phases concealed 41 to
+    /// 78 frames in 30 s with the quantile over packets, 10 to 30 over arrivals, 4 with a 2 ms margin, and none with
+    /// the start's extra wait.
+    #[test]
+    fn pcm_sent_four_frames_at_once_is_never_concealed() {
+        for seed in [11, 12, 13] {
+            let a = sends(30.0, 4, 9_000.0, 300.0, 0.0, seed);
+            for k in 0..10 {
+                let phase_us = k * 500;
+                let (x, s) = replay(
+                    &a,
+                    false,
+                    Card {
+                        phase_us,
+                        period: 1,
+                    },
+                );
+                let name = format!("seed {seed} phase {phase_us}: {s:?}");
+                assert_eq!(
+                    (s.plc, s.late, s.underruns, s.resyncs),
+                    (0, 0, 0, 0),
+                    "{name}"
+                );
+                assert!(s.audio_ms_at(0.99) < 31.0, "{name}");
                 if k == 0 {
                     assert_eq!(clicks(&x), 0, "{name}");
                 }
