@@ -24,7 +24,7 @@ streams the screen and sound in a few milliseconds.
 The first time, log out and back in once: GNOME then shows Luch in that menu. On the TV, Luch comes from
 [luch-android](https://github.com/Toxblh/luch-android). When a new version is out, the menu says **Update to …**:
 one click, and it does not interrupt a show. KDE and other desktops: *Show on TV* in the file manager's menu, or
-`luchctl` in a terminal. Steam Deck: the **Install Luch** shortcut from the site, with a panel for Game Mode (see [Steam Deck](#steam-deck)). The password is
+`luchctl` in a terminal; outside GNOME an icon in the system tray, there while something is shown, stops it. Steam Deck: the **Install Luch** shortcut from the site, with a panel for Game Mode (see [Steam Deck](#steam-deck)). The password is
 for what only the system can do: missing system packages, the fast mode's permission to read the screen, network
 discovery and the firewall; say no and Luch still installs, without the fast mode.
 
