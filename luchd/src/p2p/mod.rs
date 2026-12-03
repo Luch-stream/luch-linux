@@ -15,12 +15,15 @@ pub mod bus;
 pub mod channel;
 pub mod nm;
 pub mod probe;
+pub mod session;
 pub mod sightings;
 pub mod wfd;
 pub mod wpas;
 
 #[cfg(test)]
 pub(crate) mod fake;
+#[cfg(test)]
+mod session_tests;
 #[cfg(test)]
 mod tests;
 
@@ -149,8 +152,8 @@ impl Link {
     }
 }
 
-/// Where the services are. The real ones on the system bus; tests name fakes on a private bus, and give the radio
-/// instead of running `iw`.
+/// Where the services are. The real ones on the system bus; tests name fakes on a private bus, give the radio
+/// instead of running `iw`, and put the group on a loopback subnet of their own.
 #[derive(Clone, Debug)]
 pub struct Names {
     pub nm: String,
@@ -159,6 +162,8 @@ pub struct Names {
     /// The Wi-Fi network's frequency (MHz), when connected.
     pub sta: Option<u32>,
     pub arp: PathBuf,
+    /// Our address when we own the group (`nm::OWNER_ADDRESS`); the group's subnet is its /24.
+    pub owner: Ipv4Addr,
 }
 
 impl Default for Names {
@@ -169,6 +174,7 @@ impl Default for Names {
             phy: None,
             sta: None,
             arp: "/proc/net/arp".into(),
+            owner: nm::OWNER_ADDRESS,
         }
     }
 }
@@ -215,6 +221,7 @@ pub struct P2p {
     phy: Option<Phy>,
     sta: Option<u32>,
     arp: PathBuf,
+    owner: Ipv4Addr,
 }
 
 impl P2p {
@@ -261,6 +268,7 @@ impl P2p {
             phy: facts.phy,
             sta: facts.sta,
             arp: names.arp.clone(),
+            owner: names.owner,
         })
     }
 
@@ -333,8 +341,8 @@ impl P2p {
                     eprintln!("[luchd] p2p: channel and intent not set: {e}");
                 }
                 eprintln!(
-                    "[luchd] p2p: {} (intent {}, {})",
-                    sink.name, plan.intent, plan.channel.why
+                    "[luchd] p2p: {} through {} (intent {}, {})",
+                    sink.name, w.ifname, plan.intent, plan.channel.why
                 );
                 // Heard again: wpa_supplicant knows it, and what it says now.
                 sink = w
@@ -472,10 +480,11 @@ impl P2p {
             } else {
                 Role::Owner
             });
-        let mut moved = role == Role::Client || a.ours.is_some_and(|(ip, _)| on_49(ip));
+        let mut moved =
+            role == Role::Client || a.ours.is_some_and(|(ip, _)| self.on_owner_subnet(ip));
         if !moved {
             if let Err(e) = nm
-                .reapply_owner(&format!("{LABEL}{tv}"), &sink.addr, ies)
+                .reapply_owner(&format!("{LABEL}{tv}"), &sink.addr, ies, self.owner)
                 .await
             {
                 eprintln!("[luchd] p2p: our address stays where NetworkManager put it: {e}");
@@ -484,7 +493,7 @@ impl P2p {
         }
         let by = Instant::now() + ADDRESS_WITHIN;
         let (ours, prefix) = loop {
-            if let Some((ip, p)) = a.ours.filter(|(ip, _)| moved || on_49(*ip)) {
+            if let Some((ip, p)) = a.ours.filter(|(ip, _)| moved || self.on_owner_subnet(*ip)) {
                 break (ip, p);
             }
             if Instant::now() >= by {
@@ -579,6 +588,10 @@ impl P2p {
                 gone.push(a);
             }
         }
+        // None of our groups is up after this (a connection given up halfway leaves its mark otherwise).
+        if !gone.is_empty() {
+            *UP.lock().unwrap() = None;
+        }
         if let (true, Some(w)) = (others, &self.wpas) {
             // A group NetworkManager knows belongs to someone; one it does not, to no one.
             if n.ours("").await.is_empty() {
@@ -597,8 +610,11 @@ impl P2p {
 /// What we say we take, in Mbps (advice to the TV only).
 const MAX_MBPS: u16 = 200;
 
-fn on_49(ip: Ipv4Addr) -> bool {
-    ip.octets()[..3] == nm::OWNER_ADDRESS.octets()[..3]
+impl P2p {
+    /// Whether `ip` is on the subnet every Miracast device expects (192.168.49.0/24).
+    fn on_owner_subnet(&self, ip: Ipv4Addr) -> bool {
+        ip.octets()[..3] == self.owner.octets()[..3]
+    }
 }
 
 /// The first complete neighbour on `iface` in /proc/net/arp.
@@ -701,5 +717,6 @@ pub async fn check_direct(freq: u32) -> Result<(), String> {
     } else {
         None
     };
-    before_direct(freq, phy.as_ref(), busy().as_deref())
+    // A Miracast session over Wi-Fi Direct holds the radio from its first step, before its group is up.
+    before_direct(freq, phy.as_ref(), busy().or_else(session::held).as_deref())
 }

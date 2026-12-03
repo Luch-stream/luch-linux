@@ -7,7 +7,11 @@
 //! as a client, the shared method on 10.42.0.1 as the owner, Reapply, and its WFD IEs kept from the first sighting.
 //!
 //! The TVs: one that negotiates (a Samsung: intent 7, DHCP on its side), one that keeps its own group and only takes
-//! a join (a Roku), one that answers "not now" while it asks its person, one that says no.
+//! a join (a Roku), one that answers "not now" while it asks its person, one that says no. A TV may also leave a
+//! group that is up (`lose_group`).
+//!
+//! The group's subnet is 192.168.49.0/24 as on real devices; a test that runs a Miracast session over it moves it to
+//! a loopback subnet (`subnet`), where both ends can really be bound.
 
 use std::{
     collections::HashMap,
@@ -93,6 +97,20 @@ pub struct St {
     pub ip4: Option<(Ipv4Addr, u8)>,
     pub dhcp: Option<HashMap<String, String>>,
     pub nm_gives_up: Duration,
+    /// The first three bytes of the group's addresses.
+    pub subnet: [u8; 3],
+    /// Our WFD IE in NetworkManager's connection, as the TV hears it.
+    pub nm_wfd_ies: Vec<u8>,
+    /// Whether we own the group that is up.
+    pub owner: Option<bool>,
+}
+
+impl St {
+    /// The address `last` on the group's subnet.
+    pub fn at(&self, last: u8) -> Ipv4Addr {
+        let [a, b, c] = self.subnet;
+        Ipv4Addr::new(a, b, c, last)
+    }
 }
 
 pub struct World {
@@ -136,6 +154,7 @@ impl World {
                 peers,
                 dev_state: 30,
                 nm_gives_up: Duration::from_secs(45),
+                subnet: [192, 168, 49],
                 ..Default::default()
             }),
             wpas: Mutex::new(None),
@@ -269,13 +288,8 @@ impl World {
                 (Tv::OwnGroup, true) => {
                     tokio::time::sleep(Duration::from_millis(80)).await;
                     if current(&w) {
-                        w.start(
-                            false,
-                            Some(Ipv4Addr::new(192, 168, 49, 10)),
-                            "DIRECT-roku-Living",
-                            2437,
-                        )
-                        .await;
+                        let ours = w.with(|s| s.at(10));
+                        w.start(false, Some(ours), "DIRECT-roku-Living", 2437).await;
                     }
                 }
                 // A group owner does not negotiate: the request goes unanswered.
@@ -363,7 +377,10 @@ impl World {
             if let Some(ip) = eapol {
                 d.insert("IpAddr", Value::from(ip.octets().to_vec()));
                 d.insert("IpAddrMask", Value::from(vec![255u8, 255, 255, 0]));
-                d.insert("IpAddrGo", Value::from(vec![192u8, 168, 49, 1]));
+                d.insert(
+                    "IpAddrGo",
+                    Value::from(self.with(|s| s.at(1)).octets().to_vec()),
+                );
             }
             self.signal("GroupStarted", d).await;
         }
@@ -381,15 +398,26 @@ impl World {
                 (true, _) => (Some((Ipv4Addr::new(10, 42, 0, 1), 24)), None),
                 (false, Some(ip)) => (Some((ip, 24)), None),
                 (false, None) => (
-                    Some((Ipv4Addr::new(192, 168, 49, 23), 24)),
+                    Some((s.at(23), 24)),
                     Some(HashMap::from([(
                         "dhcp_server_identifier".into(),
-                        "192.168.49.1".into(),
+                        s.at(1).to_string(),
                     )])),
                 ),
             };
+            s.owner = Some(owner);
             s.active = Some(2);
             s.dev_state = 100;
+        });
+    }
+
+    /// The TV leaves the group that is up (switched off, out of reach): NetworkManager's activation is gone.
+    pub fn lose_group(&self) {
+        self.with(|s| {
+            s.calls.push("the TV left the group".into());
+            (s.active, s.dev_state, s.dev_reason) = (Some(4), 30, 36);
+            (s.ip4, s.dhcp, s.owner) = (None, None, None);
+            s.iface.clear();
         });
     }
 }
@@ -605,20 +633,19 @@ impl NRoot {
     ) {
         let p2p = &settings["wifi-p2p"];
         let peer = arg(p2p, "peer");
-        let ies: String = match p2p.get("wfd-ies").map(|v| &**v) {
+        let ours: Vec<u8> = match p2p.get("wfd-ies").map(|v| &**v) {
             Some(Value::Array(a)) => a
                 .iter()
-                .map(|b| {
-                    if let Value::U8(b) = b {
-                        format!("{b:02x}")
-                    } else {
-                        String::new()
-                    }
+                .filter_map(|b| match b {
+                    Value::U8(b) => Some(*b),
+                    _ => None,
                 })
                 .collect(),
-            _ => String::new(),
+            _ => Vec::new(),
         };
+        let ies: String = ours.iter().map(|b| format!("{b:02x}")).collect();
         let gives_up = self.0.with(|s| {
+            s.nm_wfd_ies = ours;
             s.calls.push(format!(
                 "nm activate {} peer={peer} wfd-ies={ies} {} {} ipv4={}",
                 arg(&settings["connection"], "id"),
@@ -664,7 +691,7 @@ impl NRoot {
         self.0.with(|s| {
             s.calls.push(format!("nm deactivate {}", active.as_str()));
             if active.as_str() == NM_ACTIVE {
-                (s.active, s.dev_state, s.ip4, s.dhcp) = (Some(4), 30, None, None);
+                (s.active, s.dev_state, s.ip4, s.dhcp, s.owner) = (Some(4), 30, None, None, None);
                 s.iface.clear();
                 s.generation += 1;
             } else {

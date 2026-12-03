@@ -33,7 +33,6 @@ pub const INTENT: u8 = 7;
 /// Device states: "config" is where it asks wpa_supplicant to connect; "activated" when the group has addresses.
 pub const DEVICE_CONFIG: u32 = 50;
 pub const ACTIVATED: u32 = 2;
-pub const DEACTIVATED: u32 = 4;
 
 /// The address a group owner takes: every Miracast device lives on 192.168.49.0/24 (Android's Wi-Fi Direct does),
 /// and some TVs take part in RTSP on any other subnet and then never play.
@@ -104,20 +103,24 @@ pub struct NmP2p {
 }
 
 /// The connection we ask for: the TV by its Wi-Fi Direct address, our WFD IE, IPv4 "auto" (a DHCP client, or the
-/// shared method when we end up the group owner), never the default route.
+/// shared method when we end up the group owner), never the default route. `owner`: as the group owner, at this
+/// address (OWNER_ADDRESS).
 pub fn settings<'a>(
     label: &str,
     peer: &str,
     ies: &[u8],
-    owner: bool,
+    owner: Option<Ipv4Addr>,
 ) -> HashMap<&'static str, HashMap<&'static str, Value<'a>>> {
     let mut ipv4: HashMap<&str, Value> = HashMap::from([
-        ("method", Value::from(if owner { "shared" } else { "auto" })),
+        (
+            "method",
+            Value::from(if owner.is_some() { "shared" } else { "auto" }),
+        ),
         ("never-default", Value::from(true)),
     ]);
-    if owner {
+    if let Some(at) = owner {
         let a: HashMap<&str, Value> = HashMap::from([
-            ("address", Value::from(OWNER_ADDRESS.to_string())),
+            ("address", Value::from(at.to_string())),
             ("prefix", Value::from(24u32)),
         ]);
         ipv4.insert("address-data", Value::from(vec![a]));
@@ -227,7 +230,7 @@ impl NmP2p {
                 NAME,
                 "AddAndActivateConnection2",
                 &(
-                    settings(label, peer, ies, false),
+                    settings(label, peer, ies, None),
                     dev,
                     ObjectPath::from_static_str_unchecked("/"),
                     opts,
@@ -314,14 +317,20 @@ impl NmP2p {
         Addressing { iface, ours, dhcp }
     }
 
-    /// As the group owner: our address on 192.168.49.0/24 (see OWNER_ADDRESS), changed in place.
-    pub async fn reapply_owner(&self, label: &str, peer: &str, ies: &[u8]) -> Result<(), String> {
+    /// As the group owner: our address `at` (OWNER_ADDRESS, on 192.168.49.0/24), changed in place.
+    pub async fn reapply_owner(
+        &self,
+        label: &str,
+        peer: &str,
+        ies: &[u8],
+        at: Ipv4Addr,
+    ) -> Result<(), String> {
         self.bus
             .call(
                 &self.dev,
                 DEVICE,
                 "Reapply",
-                &(settings(label, peer, ies, true), 0u64, 0u32),
+                &(settings(label, peer, ies, Some(at)), 0u64, 0u32),
             )
             .await
             .map(|_| ())
