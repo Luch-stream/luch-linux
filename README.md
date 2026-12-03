@@ -72,7 +72,9 @@ can be installed. Certificate trust support depends on the TV browser. Videos, s
 the receiver plays them itself in their own quality, like Chromecast (see **Use**). TVs without the Luch app (a hotel
 TV) are in the same list and play cast media too: Chromecasts and Google TVs over Google Cast, other smart TVs over
 DLNA; luchd picks the best way by itself (`docs/other-tvs.md`). AirPlay speakers, TVs, Apple TVs and Macs are listed too
-and play this computer's sound (`luchctl mirror <r> audio`, `docs/airplay.md`). Planned: presentation mode with a presenter view.
+and play this computer's sound (`luchctl mirror <r> audio`), alone or several in step; an Apple TV or an AirPlay 2 TV
+(LG, Samsung, Sony, Vizio) also shows this screen (`luchctl mirror <r>`) and plays cast videos and links; devices that
+mirror only with Apple's FairPlay are told so (`docs/airplay.md`). Planned: presentation mode with a presenter view.
 
 **Control from the receiver.** A tablet or phone running the receiver can drive this desktop: real multitouch
 where you see it, or a touchpad mode. A stylus works with pressure where uinput is allowed. A keyboard, mouse or
@@ -167,7 +169,8 @@ only receiver; the arrow opens the list with all modes. While mirroring, the tog
 estimated latency, and the list starts with **Stop mirroring to …**; do not disturb and the web receiver's address
 are under **More**. A refusal is told in plain words with what to do (`plain.js`). **Show on several TVs…**
 (with two receivers or more) offers *This screen on all TVs*, *Music in every room* and *Screen here, sound there*
-with every TV ticked, AirPlay speakers too (they play the sound, in step, with a Luch receiver leading); while it plays, its item lists the TVs with **Remove …**, says how far behind the screen they
+with every TV ticked, AirPlay speakers too (they play the sound, in step, with a Luch receiver leading, or by
+themselves with this computer as "Music in every room"); while it plays, its item lists the TVs with **Remove …**, says how far behind the screen they
 are, and has **Add …** for the others (`luchctl group add|remove` too). **This computer plays in step** (on by
 default, `luchctl in-step on|off`) plays this computer's own sound as late as the TVs play it, instead of ahead of
 them; only the sound can wait, the picture on this screen is the source (docs/dbus.md, `LocalInStep`). On the TV,

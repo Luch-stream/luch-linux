@@ -1,12 +1,18 @@
-# AirPlay: this computer's sound to an AirPlay device
+# AirPlay: this computer's screen, sound and files on an AirPlay device
 
 An AirPlay 2 speaker or TV, an Apple TV, a HomePod, a Mac with "AirPlay Receiver" on, an old AirPort Express: luchd
-lists them with the other TVs (`kind` `airplay`) and plays this computer's sound there with the same audio-only
-show a Luch receiver gets: `Mirror(id, "audio")`, `luchctl mirror <r> audio`, "Sound only" in the GNOME menu.
-No picture: mirroring the screen and video need Apple's FairPlay, which is Apple's alone (other-tvs.md).
+lists them with the other TVs (`kind` `airplay`) and
 
-This page says how AirPlay audio works as the open implementations do it, what luchd implements and why, and what
-is left.
+- shows this screen with its sound on an Apple TV or an AirPlay 2 TV (`Mirror(id, "fast"|"monitor"|"window"|...)`,
+  `luchctl mirror <r>`, the GNOME menu): [The screen](#the-screen);
+- plays a video, a song or a link there, the TV fetching it itself (`Cast`, `luchctl cast <r> film.mp4`):
+  [Videos and photos by link](#videos-and-photos-by-link);
+- plays this computer's sound on any of them, alone or several in step, with or without a Luch receiver
+  (`Mirror(id, "audio")`, `MirrorGroup`): the rest of this page.
+
+What needs Apple's FairPlay, and so is not done: [FairPlay](#fairplay-what-is-not-done-and-why).
+
+This page says how AirPlay works as the open implementations do it, what luchd implements and why, and what is left.
 
 ## The references
 
@@ -26,9 +32,21 @@ is left.
 - RFC 5054 (SRP, its 3072-bit group and test vectors), RFC 8439 (ChaCha20-Poly1305), RFC 1321 (MD5), RFC 2617
   (digest).
 
-No code was copied from them. luchd's Rust follows the protocol as these describe and do it; two constants come
-from them: the fixed Curve25519 key of AirPort's `auth-setup` (OwnTone `raop.c`, also in pyatv `rtsp.py`) and the
-RFC 5054 group.
+- **tvpipe** (Apache-2.0), `docs/airplay-mirroring.md`: a clean-room specification of AirPlay screen mirroring by its
+  HomeKit pairing, from captures of macOS and iOS and checks against an Apple TV 4K (tvOS 26), LG and Samsung TVs;
+  and its test vectors (`crates/tvpipe/tests/vectors/airplay-mirror/`: the picture's key, the 128-byte headers, an
+  avcC record, sealed frames and sound packets, the NTP sync, a resend answer, a verbatim ALAC frame).
+- **pyatv** (MIT), pull requests #2846 and #2941: the play queue (`insertPlayQueueItem` on a remote-control stream,
+  type 130) as macOS sends it, and #2948 (`unhandledURL`); `protocols/airplay/player.py` for AirPlay 1's `/play`.
+- **dart_cast** (MIT), its AirPlay notes and `airplay` controller: the same play queue as a second, independent
+  reading (the seek followed by `setRate`, the `/play` fallback).
+- **doubletake** (LGPL-2.1): read for orientation only, nothing taken from it.
+
+No code was copied from pyatv, OwnTone, shairport-sync, dart_cast or doubletake. luchd's Rust follows the protocol as
+these describe and do it; two constants come from them: the fixed Curve25519 key of AirPort's `auth-setup` (OwnTone
+`raop.c`, also in pyatv `rtsp.py`) and the RFC 5054 group. From tvpipe (Apache-2.0, which allows it with this
+notice) luchd takes its spec's field layouts, key labels and latency figures, and its test vectors as they are
+(`screen.rs` `vectors`, `alac_verbatim.hex`).
 
 ## Finding them
 
@@ -171,7 +189,7 @@ NTP time the sync packets name, on our clock (`rtp::Clock`, the monotonic one): 
   marked sync naming the next frame at once, and the next packet marked. A device joining waits for the group's next
   D before it gets anything, and that D counts its need already: no jump at its start.
 - **D-Bus**: `MirrorGroup` takes `airplay:` ids (role `audio`, `both` taken as that; the first Luch receiver leads; a
-  group of AirPlay devices only is refused), `AddToGroup` and `RemoveFromGroup` too; `SetOffset` of any group member
+  AirPlay devices alone make a group of sound, this computer leading it), `AddToGroup` and `RemoveFromGroup` too; `SetOffset` of any group member
   goes through the group (`Ctl::Offset`); `Stats`' `group` part lists AirPlay members with `need_ms`, `offset_ms`
   and their session's `airplay` numbers. `StopMirror` on one ends the whole group, as for any member.
 - **Tests**: `tests.rs` checks that every sync names its frame's moment plus the delay within 1 ms across a FLUSH;
@@ -188,7 +206,102 @@ What is left:
   `LocalInStep` was. Its own output latency (an AirPlay 2 device compensates its own; an AirPlay 1 one may not), the
   Opus encoder's look-ahead on the receivers' side (2.5 ms in `restricted-lowdelay`) and what a real device does with
   a `FLUSH` mid-stream are what the tests cannot show.
-- A group of AirPlay devices only (no Luch receiver to lead it): `mirror::run` is built around a receiver.
+- A group of AirPlay devices only is built: this computer leads it (main.rs `start_airplay_group`), a stand-in for
+  the receiver that `mirror::run` is built around answers its `start` and lets its media go, and the devices play
+  the group's sound at its moments as beside a Luch receiver; with `LocalInStep` on this computer plays it in step
+  too. The group ends with its last device. `MirrorGroup` takes it with source `audio` (a picture needs a Luch
+  receiver).
+
+## The screen
+
+Screen mirroring as tvpipe's spec describes it for devices that pair the HomeKit way (`airplay/screen.rs`):
+
+1. **The link** of any AirPlay 2 session (`session.rs` `link`): `GET /info`, a kept pairing or a transient one (a
+   code or a password as for the sound), the RTSP connection sealed.
+2. **The session**, control first: `SETUP` with `isScreenMirroringSession`, `timingProtocol` NTP and our timing port,
+   `sessionUUID`, `deviceID`/`macAddress` (this computer's MAC-like id), `sourceVersion` 980.71.1; the events
+   connection (`Events-Salt` keys, the device's `forceKeyFrame` arrives there); `GET /info` again for the screen
+   (`displays`); `RECORD` (or after the streams when it answers 455). A device that refuses this order (400, 405, 406,
+   415, 455, 501) gets the session's keys with the sound's `SETUP`.
+3. **The sound's `SETUP`** (type 96, `usingScreen`): verbatim ALAC (`ct` 2, `audioFormat` 0x40000; 16-bit PCM, `ct` 1,
+   for a device without ALAC; one that takes AAC only shows the picture without sound), 352 frames, our ChaCha20 key
+   in `shk`, `latencyMax` the lead in samples (`latencyMin` the same for LG, else 0), the `streamConnections` layout
+   with feature 59, `controlPort` without; the other layout once when refused.
+4. **The picture's `SETUP`** (type 110, `latencyMs`, `timestampInfo`, `shk`/`shiv` the first 16 bytes of the control
+   keys as placeholders): a TCP port, connected with `TCP_NODELAY` and a small send buffer.
+5. **The picture**: each access unit behind a 128-byte header (its length, `0x10` for an IDR, its time in 32.32 NTP
+   seconds less the 1900 era); a codec packet (an `avcC` record and Apple's 4-byte trailer, the size as floats) before
+   the first frame and whenever the SPS/PPS change; frames in AVCC form without SPS/PPS/AUD, sealed with
+   ChaCha20-Poly1305 under HKDF-SHA512(pairing secret, `DataStream-Salt<id>`, `DataStream-Output-Encryption-Key`), the
+   nonce a frame counter, the header as AAD. A heartbeat each second after the first frame, `POST /feedback` every
+   2 s. A frame the network cannot take yet is dropped and a keyframe asked for.
+6. **The sound**: this computer's output (as for "sound only"), from the first picture on, as RTP (PT 0x60, SSRC 0)
+   sealed with our key and a packet counter as nonce; an NTP sync each second (flags 4, the lead in its RTP times);
+   the last 512 packets kept for resend requests.
+7. **Timing** is NTP: the device asks our clock; each picture is stamped with the moment it was captured (the encoder
+   says how long it took, the `host` field of luchd's media header) plus the profile's lead.
+8. **The end**: `TEARDOWN` with an empty dictionary (an LG restarts its AirPlay service on one without a body); an
+   Apple TV that closes the connection instead has ended it too.
+
+**Latency profiles** (`LUCH_AIRPLAY_LATENCY`: `low`, `normal`, `wireless` or a number of ms; else automatic): the
+leads Apple's senders use, picture/sound: `low` 40/50 ms, `normal` 75/85 ms (a wired link), `wireless` 100/170 ms
+(the interface is Wi-Fi; "normal" sound glitched once a second over Wi-Fi in tvpipe's measurements), an LG TV with
+sound 300/300 ms. `Stats` says which (`receiver.latency`, `video_lead_ms`, `audio_lead_ms`).
+
+**The picture's size** is the device's screen (`widthPixels`×`heightPixels` of `/info` `displays`; the larger of it
+and the decoder's maximum when that is no more than 1080p; 1920×1080 or 1280×720 by feature 28 without `displays`),
+or the size asked (`MirrorSized`) scaled into it. HEVC (feature 42) only with `LUCH_AIRPLAY_HEVC=1`: its codec packet
+(an `hvc1` sample entry with `hvcC`, ISO/IEC 14496-15) is built by the standard and tested here but not yet checked
+on a TV.
+
+**The volume** at the start follows the reference sender's policy (tvpipe §8.9): an Apple TV keeps its own unless it
+says nothing (-20 dB) or is at the bottom (-27 dB); a TV of another maker that says its volume keeps it.
+
+**In luchd** (`main.rs` `start_airplay_screen`): the same capture and VA-API encoder as for a Luch receiver
+(`fast`, `monitor`, `window`, `virtual`), H.264, `mirror::run` with its media handed over as to a web receiver; a
+stand-in receiver answers `start`, gives each encoded frame to `Screen::run`, and turns the device's keyframe
+requests, its numbers and its end into a receiver's `keyframe`, `stats` and `stop`. `Stats`: `receiver.way`
+`airplay-mirror`, `pairing`, `codec`, `res`, `canvas`, `latency`, `fps`, `mbps`, `frames`, `idrs`, `dropped`,
+`keyframes_asked`, `feedback`, `timing_asks`, `sound`, `sound_packets`, `resent`, `volume`. `SetVolume` and
+`StopMirror` as for any show. A second sender taking the device over ends ours (its connection closes).
+
+## Videos and photos by link
+
+`Cast` to an AirPlay row (`airplay/play.rs`) gives the TV a link to `cast::Server`, which it fetches itself, as a
+Chromecast or a DLNA TV does:
+
+- **The play queue** (feature 49: Apple TVs on tvOS 26 and later, LG, Samsung and other TVs with Apple's receiver
+  SDK): the link and a session `SETUP` (NTP, events, `RECORD`, `/feedback`), a remote-control stream (`SETUP` type
+  130, `controlType` 1, channel `<device id>-RCS-2`), then `POST /command` with `X-Apple-StreamID`, each command a
+  property list in `params.data`: `insertPlayQueueItem` (`mediaType` `file`, or `streaming` for HLS, `Start-Position`
+  as a CMTime), `setProperty actionAtItemEnd` 1, `setRate`, `seek` (then `setRate` again, or the TV stays loading),
+  `stop`, `playbackInfo`. The TV's `playbackState`, `itemPlayedToEnd` and its answers to `playbackInfo` come on the
+  events connection and become `media_state` (`MediaStateChanged`): `loading`, `playing`, `paused`, `ended`,
+  `stopped` (`sender`, `receiver`). A TV that asks us to fetch a link for it (`unhandledURL`) gets its bytes.
+- **`/play`** (feature 0 without 49, older Apple TVs, and the fallback where the queue is refused): `POST /play`,
+  `/rate`, `/scrub`, `/stop` and `GET /playback-info` once a second, on the same connection as HTTP/1.1.
+- `media_cmd`: `play`, `pause`, `toggle`, `seek`, `skip`, `rate`, `state`; subtitles and sound tracks are chosen with
+  the TV's remote (the queue's `selectedMediaArray` is not sent yet).
+- **Photos**: `PUT /photo` with the JPEG where the device has feature 1 and takes it. Otherwise `Cast` answers
+  `NotSupported` ("it shows no photos by link: show it on this screen and mirror"). Mirroring a still picture by
+  itself is not built: a photo goes to such a device by opening it here and mirroring.
+
+## FairPlay: what is not done, and why
+
+FairPlay is Apple's DRM. Its key exchange (`/fp-setup`) runs Apple's obfuscated code and tables; the open
+implementations carry those tables copied from Apple's binaries. Luch does not, for the licence and the law, and does
+not need them where the HomeKit pairing is there: the picture's key then comes from the pairing.
+
+- **Mirror without FairPlay**: Apple TVs on tvOS 26 (feature 14 set, yet they mirror with no `/fp-setup` after a
+  HomeKit pairing), LG, Samsung, Sony, Vizio TVs with Apple's receiver SDK (feature 14 clear, `/fp-setup` answers
+  404), a Mac with "AirPlay Receiver" set to "Everyone on the same network".
+- **Need FairPlay** (luchd says so in words: "it mirrors only with Apple's FairPlay encryption ..., which is Apple's
+  own and which Luch does not do: its sound can still play here"): devices that pair only the old way, without the
+  HomeKit bits 38/43/46/48: an Apple TV 3, UxPlay, AirServer and similar receiver apps, and likely Roku. Their sound
+  still plays where AirPlay 1's plain sound is open.
+- **Who may play**: a device whose "Allow access" is "Only people sharing this home" (`acl` 1) answers 403; luchd
+  says to set it to "Everyone" or "Anyone on the same network" (Home app on iPhone: Home Settings, Speakers & TV;
+  on the TV: its AirPlay settings).
 
 ## Real-device test
 
@@ -199,3 +312,21 @@ What is left:
 with `delay_ms`, `margin_ms`, `flushes`), `luchctl group remove <device>`. On a Mac, watch its side with
 `log show --last 2m --predicate 'process == "AirPlayXPCHelper" OR process CONTAINS "AirPlay"'` and the
 `com.apple.airplay` lines of ControlCenter (`log show --last 2m --predicate 'process == "ControlCenter"'`).
+
+Screen and links (nothing of this is checked on a device yet), the TV's volume at 5% or less:
+
+1. **A Mac as the receiver** (System Settings, General, AirDrop & Handoff, "AirPlay Receiver" on, "Allow AirPlay
+   for": "Anyone on the Same Network"): `luchctl list` shows it as `airplay` with `mirror`; `luchctl mirror <mac>`
+   shows this screen there; `luchctl stats <mac>`: `airplay-mirror`, `normal` on a wire, `wireless` on Wi-Fi, the fps
+   and Mbit/s, `feedback` rising, `dropped` 0. Move a window: smooth; play a video: sound in step. `luchctl stop`.
+   Then "Current User": the refusal in words; "Require password": `luchctl pair <mac> <password>`.
+2. **An Apple TV** (tvOS 26): the code on the TV the first time (`luchctl pair`), then mirroring as above;
+   `LUCH_AIRPLAY_LATENCY=low` and `wireless` against `normal`; `luchctl cast <atv> film.mp4`: playing within 2 s,
+   `media pause`, `seek 1:30`, `rate 1.5`, the TV's remote pausing (`by` `receiver`), played to the end; a photo.
+3. **An LG and a Samsung TV**: the same; on LG the profile is `lg` (300 ms) with sound; `luchctl stop` must not
+   restart the TV's AirPlay service.
+4. **Latency lab** (docs/latency-lab.md, a phone at 240 fps): the flashing box here and on the TV, for `normal`,
+   `low` and `wireless`; expect the lead plus about one frame of capture and encode (75-100 ms on a wire).
+5. **A group of AirPlay speakers only**: `luchctl group watch <speaker1>=audio <speaker2>=audio --source audio`,
+   with `luchctl in-step on`: this computer and both speakers in step (the microphone of the latency lab).
+6. Note every prompt, every refusal and its words, and the Mac's log for each.

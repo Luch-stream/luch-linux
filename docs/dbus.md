@@ -56,12 +56,23 @@ volume can be set with `SetVolume` while it plays for us.
 ### AirPlay devices
 
 AirPlay speakers, TVs, Apple TVs, HomePods and Macs with "AirPlay Receiver" on (mDNS `_airplay._tcp` and
-`_raop._tcp` through Avahi, ids `airplay:<device id>`, kind `airplay`, after DLNA) take this computer's sound:
-`Mirror(id, "audio")` plays it there, as the audio-only show to a Luch receiver, until `StopMirror`; it shows as
-mirroring in `Receivers`, `Stats` has its numbers, `SetVolume` (and the volume keys) its volume. Nothing else: other
-sources fail with `NotSupported` (the screen needs Apple's FairPlay), so do `Connect` and `Cast`. A TV that speaks
-DLNA or Cast and AirPlay is one row named by the better way; `Mirror(id, "audio")` on it goes over AirPlay.
-AirPlay 2 where the device pairs the HomeKit way, else AirPlay 1 (RAOP): [airplay.md](airplay.md).
+`_raop._tcp` through Avahi, ids `airplay:<device id>`, kind `airplay`, between Cast and DLNA; after DLNA when it
+plays no links) take this computer's sound: `Mirror(id, "audio")` plays it there, as the audio-only show to a Luch
+receiver, until `StopMirror`; it shows as mirroring in `Receivers`, `Stats` has its numbers, `SetVolume` (and the
+volume keys) its volume. AirPlay 2 where the device pairs the HomeKit way, else AirPlay 1 (RAOP):
+[airplay.md](airplay.md).
+
+An Apple TV or an AirPlay 2 TV (LG, Samsung, Sony, Vizio, a Mac) also shows this screen: `Mirror(id, "fast" |
+"monitor" | "window" | "virtual")` (and `MirrorSized`) mirrors it there with its sound, H.264 at the device's screen
+size, until `StopMirror`; `Stats`' `receiver` part then has `way` `airplay-mirror`, `latency` (`low`, `normal`,
+`wireless`, `lg`, `fixed`: `LUCH_AIRPLAY_LATENCY`), `video_lead_ms`, `audio_lead_ms`, `fps`, `mbps`, `frames`,
+`dropped`, `keyframes_asked`, `feedback`. A device that mirrors only with FairPlay (an Apple TV 3, a Roku, a receiver
+app) answers `NotSupported` in words, as does a speaker. `Cast` plays a video, a song or a link there (the play
+queue, or `/play` on older Apple TVs; a photo with `/photo` where it takes it, else `NotSupported`), its state as
+`MediaStateChanged` and `MediaCommand` as for a Chromecast (no subtitle or track choice). `Connect` is refused: there
+is nothing to connect to first. A TV that speaks DLNA or Cast and AirPlay is one row named by the better way; `Mirror`
+on it goes over AirPlay. A device of its Home's people only (`acl` 1) answers `AccessDenied` saying to allow everyone
+on the same network.
 
 A device that asks for a code (an Apple TV shows 4 digits) or its password answers `Mirror` with `AccessDenied`
 ("... asks for pairing: type the code it shows (`luchctl pair <id>`)", "... asks for its AirPlay password: ...") and
@@ -73,7 +84,8 @@ Its `Stats`: `sender` (`fps`: packets a second, `mbps`) and `airplay`: `proto` (
 the newest packet went out), `packets`, `resent`, `timing_asks` (the device's clock requests) and `volume`.
 
 In a group (`MirrorGroup`, `AddToGroup`, `RemoveFromGroup`) an AirPlay device is a speaker, role `audio` (`both` is
-taken as that, `video` is refused), with a Luch receiver leading: it plays each sound frame when the receivers present
+taken as that, `video` is refused), with a Luch receiver leading, or AirPlay devices alone with source `audio` (this
+computer leads them and plays in step with them when `LocalInStep` is on; the group ends with its last device): it plays each sound frame when the receivers present
 it, at the group's D plus its own `SetOffset`. It needs D to be 300 ms at least (`need_ms`), so a group with one
 plays that late (in `interactive` the picture then waits for it beyond the tolerance, as for any slow speaker). Its
 entry in the group's `members` has `airplay` too: the numbers above, `delay_ms` being D plus its offset, `timed`
@@ -100,9 +112,11 @@ Returns every known receiver as a tuple:
 
 Every row of `Receivers` as JSON, with how luchd reaches it: `id`, `name`, `model`, `address`, `kind` (`luch`,
 `cast`, `dlna`, `airplay`: the way used), `can` (what that way does: `mirror`, `media`, `photo`, `doc`, `apps`,
-`volume`, `subs`, `rate`, and `audio`: this computer's sound over AirPlay, also on a row whose other way names it),
-`control_ms` (about how long a command takes to show on the TV) and `transports` (every way to this TV, best
-first, as `{"kind","id"}`).
+`volume`, `subs`, `rate`, and `audio`: this computer's sound over AirPlay, also on a row whose other way names it;
+`mirror` likewise when another way, AirPlay, shows the screen), `control_ms` (about how long a command takes to show
+on the TV), `transports` (every way to this TV, best first, as `{"kind","id"}`), and `"screen": false` on a device
+without a screen (a HomePod, an AirPort, an AirPlay speaker: its `can` has no `mirror`, `media` or `photo`; TVs have
+no `screen` field).
 
 ```json
 [{"id": "cast:1c4f…", "name": "Living room TV", "model": "Chromecast", "address": "192.168.1.41", "kind": "cast",
@@ -257,7 +271,7 @@ twice the 1080p rate). The sizes a receiver can show are in `welcome.hw.display.
 
 Mirrors to several receivers in step (PROTOCOL.md 4k): `ids[0]` shows the picture, every receiver presents what its
 role says (AirPlay devices among `ids` are speakers, `audio`, and the first Luch receiver is `ids[0]`'s place; a group
-of AirPlay devices only is refused) (`video`, `audio` or `both`; the first one's is `video` or `both`, or `audio` with source `audio`). `mode` `interactive` keeps the picture
+of AirPlay devices only plays sound, source `audio`) (`video`, `audio` or `both`; the first one's is `video` or `both`, or `audio` with source `audio`). `mode` `interactive` keeps the picture
 as fast as alone and lets the sound wait for it (a TV and a speaker); `watch` gives every receiver the same playout
 delay, at least 150 ms (speakers in several rooms, a wall of TVs). Every receiver must be connected (it is connected
 when it is not) and announce `sync` in its welcome; a busy or older one is refused. `StopMirror` on any member ends the
