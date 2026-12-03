@@ -1380,7 +1380,7 @@ impl Luch {
             (s.playing.remove(&id).is_some(), s.stills.remove(&id))
         };
         if was_still {
-            changed(conn).await;
+            tray::changed();
         }
         if was {
             media_changed(
@@ -2763,7 +2763,7 @@ async fn run_channel(
                     "doc_ready" | "doc_page" => {
                         if v["t"] == "doc_ready" {
                             st.lock().await.stills.insert(id.clone());
-                            changed(&conn).await;
+                            tray::changed();
                         }
                         {
                             let mut s = st.lock().await;
@@ -2783,7 +2783,7 @@ async fn run_channel(
                     }
                     "photo_ready" => {
                         st.lock().await.stills.insert(id.clone());
-                        changed(&conn).await;
+                        tray::changed();
                         let _ = events.send(v);
                     }
                     "stop" => {
@@ -2793,7 +2793,7 @@ async fn run_channel(
                             (s.playing.remove(&id).is_some(), s.stills.remove(&id))
                         };
                         if was_still {
-                            changed(&conn).await;
+                            tray::changed();
                         }
                         if was_playing {
                             media_changed(&conn, &id, &json!({"t": "media_state", "state": "stopped",

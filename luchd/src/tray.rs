@@ -209,10 +209,7 @@ pub async fn run<F, Fut, W, WFut>(
                 handle.shutdown().await;
             }
         } else if let Some(handle) = icon.as_ref().filter(|h| !h.is_closed()) {
-            let window = window().await;
-            handle
-                .update(|tray| (tray.shows, tray.window) = (shows, window))
-                .await;
+            handle.update(|tray| tray.shows = shows).await;
         } else {
             let tray = Tray {
                 shows,
