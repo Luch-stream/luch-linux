@@ -12,6 +12,17 @@ impl Draw<'_> {
     pub(super) fn header(&mut self, ui: &mut Ui, logo: Option<&TextureHandle>) {
         ui.horizontal(|ui| {
             ui.set_height(40.0);
+            if self.view.group {
+                if widgets::icon_button(ui, icon::BACK, &self.texts.t("back")).clicked() {
+                    self.view.group = false;
+                }
+                ui.label(
+                    RichText::new(self.texts.t("group-title"))
+                        .family(bold())
+                        .size(18.0),
+                );
+                return;
+            }
             if self.view.settings {
                 if widgets::icon_button(ui, icon::BACK, &self.texts.t("back")).clicked() {
                     self.view.settings = false;

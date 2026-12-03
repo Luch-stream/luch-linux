@@ -43,7 +43,7 @@ impl Draw<'_> {
     }
 
     /// The source the main button shows: the quickest this computer has that works now.
-    fn main_source(&self) -> Option<String> {
+    pub(super) fn main_source(&self) -> Option<String> {
         // Without its right the fast mode's helper cannot read the screen.
         let fast = self.model.update.setcap.is_none();
         ["fast", "monitor"]

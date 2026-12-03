@@ -6,6 +6,7 @@ mod details;
 mod dialogs;
 mod direct;
 mod empty;
+mod group;
 mod header;
 mod manage;
 mod report;
@@ -21,7 +22,7 @@ use eframe::egui::{self, Frame, Margin, TextureHandle, Ui};
 use crate::{
     i18n::Texts,
     messages::{Command, Request},
-    model::Model,
+    model::{Choice, Model, Role},
     prefs::Prefs,
     theme::{icon, Palette},
 };
@@ -58,6 +59,14 @@ pub struct View {
     pub volume: Option<(String, u8)>,
     /// A show asked for while another is running, waiting for the person to say what to do.
     pub second: Option<Request>,
+    /// The page of several receivers at once is open.
+    pub group: bool,
+    /// What is picked there before a group starts.
+    pub choice: Choice,
+    /// The member whose correction slider is held, and where.
+    pub offset: Option<(String, i32)>,
+    /// A receiver is being picked to join the group of this member, to play this role.
+    pub add_to: Option<(String, Role)>,
 }
 
 /// One frame's drawing.
@@ -109,6 +118,7 @@ pub fn draw(
     d.drops(ui.ctx());
     d.dialogs(ui.ctx());
     d.add_dialog(ui.ctx());
+    d.join_dialog(ui.ctx());
     d.direct_dialog(ui.ctx());
     d.report_dialog(ui.ctx());
     d.browser_asks(ui.ctx());
@@ -126,6 +136,12 @@ impl Draw<'_> {
             }
             self.view.settings = false;
         }
+        if self.view.group {
+            if self.model.service == Some(true) {
+                return self.group_page(ui);
+            }
+            self.view.group = false;
+        }
         if self.nothing_to_list(ui) {
             // Nobody listed, but a TV that is off can still be turned on.
             if self.model.service == Some(true) {
@@ -138,6 +154,7 @@ impl Draw<'_> {
         for receiver in self.model.receivers.clone() {
             self.receiver(ui, &receiver);
         }
+        self.group_entry(ui);
         self.off(ui);
         let more = self.texts.t("not-listed");
         if ui.selectable_label(self.view.find_open, more).clicked() {

@@ -43,6 +43,7 @@ pub mod icon {
     pub const PLUS: &str = "\u{E3D4}";
     pub const CHECK: &str = "\u{E182}";
     pub const WAITING: &str = "\u{E602}";
+    pub const BROADCAST: &str = "\u{E0F2}";
 }
 
 /// The semibold family of the system's font.
