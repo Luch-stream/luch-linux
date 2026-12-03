@@ -6,6 +6,7 @@
 //! How the sink is reached is a `Reach`: over the normal network with MS-MICE (`mice`), or over a Wi-Fi Direct group
 //! (built elsewhere, see `Reach`). Either way the sink ends up connecting to our RTSP port, and the rest is the same.
 
+pub mod dtls;
 pub mod mice;
 pub mod proto;
 pub mod quirks;
@@ -16,7 +17,7 @@ pub mod ts;
 #[cfg(test)]
 pub(crate) mod fake_sink;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::{
     net::{IpAddr, SocketAddr},
@@ -54,6 +55,10 @@ pub trait Reach: Send {
     }
     /// Tells the sink to connect to `rtsp` (MS-MICE's SOURCE_READY); returns once it was told.
     fn invite(&mut self, rtsp: SocketAddr) -> BoxFuture<'_, Result<(), String>>;
+    /// Resolves, with why, when the sink turned the invitation down before connecting; never otherwise.
+    fn refused(&mut self) -> BoxFuture<'_, String> {
+        Box::pin(std::future::pending())
+    }
     /// Resolves, with why, when the link ends or the sink ends the projection outside RTSP; never otherwise.
     fn gone(&mut self) -> BoxFuture<'_, String>;
     /// Ends the projection on the link (MS-MICE's STOP_PROJECTION, the P2P group's removal).
@@ -72,6 +77,9 @@ impl Reach for Box<dyn Reach> {
     }
     fn invite(&mut self, rtsp: SocketAddr) -> BoxFuture<'_, Result<(), String>> {
         (**self).invite(rtsp)
+    }
+    fn refused(&mut self) -> BoxFuture<'_, String> {
+        (**self).refused()
     }
     fn gone(&mut self) -> BoxFuture<'_, String> {
         (**self).gone()
@@ -135,7 +143,14 @@ pub async fn open(
     let until = Instant::now() + CONNECT_WAIT;
     let stream = loop {
         let left = until.saturating_duration_since(Instant::now());
-        match tokio::time::timeout(left, listener.accept()).await {
+        let accepted = tokio::select! {
+            a = tokio::time::timeout(left, listener.accept()) => a,
+            why = reach.refused() => {
+                reach.end().await;
+                return Err(format!("{name} {why}"));
+            }
+        };
+        match accepted {
             Err(_) => {
                 reach.end().await;
                 return Err(format!(
@@ -176,6 +191,7 @@ pub async fn open(
             level: neg.video.level,
         },
         audio: neg.audio,
+        aac: false,
         lead_us: neg.quirks.lead_ms as u64 * 1000,
         floor_kbps: neg.quirks.floor_kbps,
     };
@@ -257,7 +273,16 @@ pub async fn serve(
                                 }
                             }
                         }
-                        rtsp::Heard::Pause => eprintln!("[luchd] miracast {}: paused by the sink", o.name),
+                        rtsp::Heard::Pause => {
+                            eprintln!("[luchd] miracast {}: paused by the sink", o.name);
+                            o.sender.pause();
+                        }
+                        // PLAY after a PAUSE: on again, from a keyframe with its SPS/PPS.
+                        rtsp::Heard::Play if o.sender.paused() => {
+                            eprintln!("[luchd] miracast {}: playing again", o.name);
+                            o.sender.resume();
+                            let _ = events.send(json!({"t": "keyframe"}));
+                        }
                         rtsp::Heard::Play | rtsp::Heard::Setup { .. } => {}
                     }
                 }
@@ -311,6 +336,7 @@ pub async fn serve(
                                      v.level / 10, v.level % 10),
                     "sound": if o.neg.audio { "lpcm" } else { "none" },
                     "latency_mode": latency_mode(&o, sec_on), "idr_requests": idr_requests,
+                    "paused": o.sender.paused(),
                     "mbps": (mbps * 10.0).round() / 10.0, "quirks": o.neg.rules, "stream": stream,
                     // What the sink offers that we do not do yet (docs/miracast.md): shown so a missing remote or
                     // a refused stream can be told apart.

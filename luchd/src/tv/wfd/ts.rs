@@ -23,6 +23,8 @@ pub const PSI_VERSION: u8 = 1;
 pub const ST_H264: u8 = 0x1b;
 pub const ST_H265: u8 = 0x24;
 pub const ST_LPCM: u8 = 0x83;
+/// AAC in ADTS frames (ISO/IEC 13818-7), for a sink without LPCM.
+pub const ST_AAC_ADTS: u8 = 0x0f;
 
 /// 10 ms of LPCM, the unit of one audio PES: 480 stereo frames of 16 bits.
 pub const LPCM_SAMPLES: usize = 480;
@@ -46,6 +48,8 @@ pub struct VideoInfo {
 pub struct Mux {
     video: VideoInfo,
     audio: bool,
+    /// Sound as AAC (ADTS) instead of LPCM: `aac` carries it.
+    aac: bool,
     cc_pat: u8,
     cc_pmt: u8,
     cc_video: u8,
@@ -126,11 +130,19 @@ impl Mux {
         Mux {
             video,
             audio,
+            aac: false,
             cc_pat: 0,
             cc_pmt: 0,
             cc_video: 0,
             cc_audio: 0,
         }
+    }
+
+    /// The sound as AAC-LC in ADTS frames rather than LPCM, on the same PID.
+    pub fn with_aac(mut self) -> Mux {
+        self.audio = false;
+        self.aac = true;
+        self
     }
 
     /// One PSI section in its own packet.
@@ -219,6 +231,9 @@ impl Mux {
                 &[0x83, 2, (2 << 5) | (3 << 1), (1 << 5) | 0x0f],
             );
         }
+        if self.aac {
+            es(ST_AAC_ADTS, AUDIO_PID, &[]);
+        }
         let pmt = Self::psi(0x02, 1, &body); // program_number 1
         Self::section(&mut self.cc_pmt, PMT_PID, &pmt, out);
     }
@@ -258,6 +273,18 @@ impl Mux {
         pes.extend_from_slice(&[0xff, 0xff]); // stuffing, as AOSP sends it
         pes.extend_from_slice(&[0xa0, 0x06, 0x00, (2 << 3) | 1]);
         pes.extend_from_slice(pcm_be);
+        Self::packetize(&mut self.cc_audio, AUDIO_PID, &pes, out);
+    }
+
+    /// One ADTS frame (its 7-byte header and one AAC-LC frame) as one PES on audio stream 0xC0, aligned so a sink
+    /// finds the ADTS sync word at the start.
+    #[allow(dead_code)] // fed by Sender::aac, the AAC encoder's hook
+    pub fn aac(&mut self, adts: &[u8], pts90: u64, out: &mut Vec<u8>) {
+        let len = 3 + 5 + adts.len();
+        let mut pes = Vec::with_capacity(6 + len);
+        pes.extend_from_slice(&[0, 0, 1, 0xc0, (len >> 8) as u8, len as u8, 0x84, 0x80, 5]);
+        pes.extend_from_slice(&pts_bytes(pts90));
+        pes.extend_from_slice(adts);
         Self::packetize(&mut self.cc_audio, AUDIO_PID, &pes, out);
     }
 

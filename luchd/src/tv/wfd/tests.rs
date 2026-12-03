@@ -364,6 +364,107 @@ fn the_stream_is_laid_out_as_aosp_and_annex_d_say() {
     }
 }
 
+/// An ADTS frame of AAC-LC, 48 kHz stereo (the 7-byte header, no CRC), around `payload`.
+fn adts(payload: &[u8]) -> Vec<u8> {
+    let len = 7 + payload.len();
+    let mut b = vec![
+        0xff,
+        0xf1,                         // sync, MPEG-4, no CRC
+        (1 << 6) | (3 << 2),          // AAC LC, 48 kHz
+        (2 << 6) | (len >> 11) as u8, // stereo
+        (len >> 3) as u8,
+        ((len & 7) << 5) as u8 | 0x1f, // buffer fullness 0x7ff: VBR
+        0xfc,
+    ];
+    b.extend_from_slice(payload);
+    b
+}
+
+#[test]
+fn aac_frames_go_as_adts_on_the_audio_pid() {
+    let mut mux = Mux::new(video_info(), false).with_aac();
+    let mut out = Vec::new();
+    mux.tables(&mut out);
+    mux.pcr(27_000_000, &mut out);
+    mux.video(&au(true, 100), 90_000, &mut out);
+    // A silent stereo frame, then one that spans packets.
+    let silent = adts(&[0x21, 0x10, 0x04, 0x60, 0x8c, 0x1c]);
+    let big = adts(&vec![0x55; 400]);
+    mux.aac(&silent, 90_000, &mut out);
+    mux.aac(&big, 91_920, &mut out); // 1024 samples later
+    mux.video(&au(false, 10), 91_500, &mut out);
+    mux.aac(&silent, 93_840, &mut out); // closes the last one for the analyser
+    let t = analyse(&out);
+    assert!(t.errors.is_empty(), "{:?}", t.errors);
+    let pmt = t.pmt.as_ref().unwrap();
+    assert_eq!((pmt[1].0, pmt[1].1), (ts::ST_AAC_ADTS, ts::AUDIO_PID));
+    assert_eq!(pmt.len(), 2, "AAC instead of LPCM, not besides");
+    assert_eq!(t.audio.len(), 3);
+    for (a, frame) in t.audio.iter().zip([&silent, &big]) {
+        assert_eq!(a.stream_id, 0xc0);
+        assert_eq!(a.declared_len, 8 + frame.len());
+        assert_eq!(
+            &a.payload, frame,
+            "one ADTS frame per PES, its sync word first"
+        );
+    }
+    assert_eq!(t.audio[1].pts - t.audio[0].pts, 1920);
+}
+
+#[test]
+fn the_aac_hook_sends_frames_only_when_the_session_chose_aac() {
+    let (s, rx) = sender(Knobs {
+        audio: false,
+        aac: true,
+        ..knobs()
+    });
+    s.video(&au(true, 100), true, 1_000_000);
+    for i in 0..5u64 {
+        s.aac(
+            &adts(&[0x21, 0x10, 0x04, 0x60, 0x8c, 0x1c]),
+            1_000_000 + i * 21_333,
+        );
+    }
+    s.video(&au(false, 10), false, 1_016_667);
+    let t = fake_sink::capture(&rx, |_| false);
+    assert!(t.errors.is_empty(), "{:?}", t.errors);
+    assert_eq!(t.audio.len(), 5);
+    assert!(t.audio.iter().all(|a| a.payload[..2] == [0xff, 0xf1]));
+    // A session that chose LPCM takes no AAC.
+    let (lpcm_only, rx2) = sender(knobs());
+    lpcm_only.aac(&adts(&[0]), 1_000_000);
+    assert_eq!(
+        lpcm_only
+            .counters
+            .audio_pes
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+    drop(rx2);
+}
+
+#[test]
+fn a_paused_stream_sends_nothing_and_comes_back_from_a_keyframe() {
+    let (s, rx) = sender(knobs());
+    s.video(&au(true, 100), true, 1_000_000);
+    s.pause();
+    for i in 1..10u64 {
+        s.video(&au(false, 100), false, 1_000_000 + i * 16_667);
+        s.audio(&[0u8; 960], 1_000_000 + i * 16_667);
+    }
+    s.resume();
+    // Pictures before the keyframe asked for are held back: the sink has nothing to predict them from.
+    s.video(&au(false, 100), false, 1_200_000);
+    s.video(&au(true, 100), true, 1_216_667);
+    s.video(&au(false, 100), false, 1_233_333);
+    s.video(&au(false, 10), false, 1_250_000);
+    let t = fake_sink::capture(&rx, |_| false);
+    assert!(t.errors.is_empty(), "{:?}", t.errors);
+    let nals: Vec<Vec<u8>> = t.video.iter().map(|v| v.nals()).collect();
+    assert_eq!(nals[..3], [vec![9, 7, 8, 5], vec![9, 7, 8, 5], vec![9, 1]]);
+    assert!(t.audio.is_empty());
+}
+
 #[test]
 fn an_h265_stream_has_its_stream_type_and_delimiter() {
     let mut mux = Mux::new(
@@ -398,6 +499,7 @@ fn knobs() -> Knobs {
     Knobs {
         video: video_info(),
         audio: true,
+        aac: false,
         lead_us: 100_000,
         floor_kbps: 4_000,
     }
@@ -517,6 +619,8 @@ fn profile(agent: &'static str, caps: &[(&'static str, &'static str)]) -> Profil
         refuses_unknown: false,
         samsung: false,
         refuses_keepalive: false,
+        pin: None,
+        ask_cert: false,
     }
 }
 
@@ -754,4 +858,87 @@ async fn a_sink_that_never_connects_is_told_in_words() {
     tokio::time::advance(super::CONNECT_WAIT + Duration::from_secs(1)).await;
     let e = r.await.unwrap().err().unwrap();
     assert!(e.contains("did not connect"), "{e}");
+}
+
+#[tokio::test]
+async fn the_sink_pauses_and_plays_again_from_a_keyframe() {
+    let mut sink = FakeSink::start(profile("", MICROSOFT)).await;
+    let o = opened(&mut sink, "Office PC").await;
+    sink.until(|s| *s == Seen::Playing).await;
+    let media = o.sender.clone();
+    let (_cmd_tx, cmd_rx) = mpsc::channel(8);
+    let (ev_tx, mut ev) = broadcast::channel(64);
+    let _session = tokio::spawn(serve(o, cmd_rx, ev_tx));
+    sink.todo.send(Do::Pause).unwrap();
+    let paused = event(&mut ev, |v| v["t"] == "stats" && v["paused"] == true).await;
+    assert_eq!(paused["paused"], true);
+    sink.todo.send(Do::Play).unwrap();
+    // PLAY asks the encoder for a keyframe, as M13 would.
+    event(&mut ev, |v| v["t"] == "keyframe").await;
+    assert!(!media.paused());
+}
+
+// ---------- MS-MICE's secure way: DTLS and the PIN ----------
+
+pub(crate) fn with_pin(ask_cert: bool) -> Profile {
+    let mut p = profile("", MICROSOFT);
+    p.pin = Some("12345678");
+    p.ask_cert = ask_cert;
+    p
+}
+
+#[tokio::test]
+async fn a_sink_that_asks_for_a_pin_refuses_the_plain_way() {
+    let mut sink = FakeSink::start(with_pin(false)).await;
+    let reach = Mice::new(sink.mice, "Linux Laptop").unwrap();
+    let e = tokio::time::timeout(
+        Duration::from_secs(10),
+        open(Box::new(reach), &h264_only(), "Office PC"),
+    )
+    .await
+    .expect("open did not end")
+    .err()
+    .unwrap();
+    assert!(e.contains(super::mice::REFUSED), "{e}");
+    assert_eq!(sink.next().await, Seen::RefusedPlain);
+}
+
+#[tokio::test]
+async fn the_pin_opens_a_sealed_session() {
+    for ask_cert in [false, true] {
+        let mut sink = FakeSink::start(with_pin(ask_cert)).await;
+        let mut m = Mice::new(sink.mice, "Linux Laptop").unwrap();
+        m.secure().await.unwrap();
+        assert!(m.secured());
+        assert_eq!(sink.next().await, Seen::SecureHandshake);
+        m.pin("12345678").await.unwrap();
+        assert_eq!(sink.next().await, Seen::PinChecked { ok: true });
+        // SOURCE_READY and the rest sealed (the fake opens them with its own DTLS keys), then RTSP as ever.
+        let o = tokio::time::timeout(
+            Duration::from_secs(15),
+            open(Box::new(m), &h264_only(), "Office PC"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(matches!(sink.next().await, Seen::SourceReady { .. }));
+        sink.until(|s| *s == Seen::Playing).await;
+        let (cmd_tx, cmd_rx) = mpsc::channel(8);
+        let (ev_tx, _ev) = broadcast::channel(64);
+        let session = tokio::spawn(serve(o, cmd_rx, ev_tx));
+        cmd_tx.send(Cmd::Bye).await.unwrap();
+        sink.until(|s| *s == Seen::StopProjection).await;
+        assert_eq!(session.await.unwrap(), "stopped");
+    }
+}
+
+#[tokio::test]
+async fn a_wrong_pin_is_refused_and_says_so() {
+    let mut sink = FakeSink::start(with_pin(false)).await;
+    let mut m = Mice::new(sink.mice, "Linux Laptop").unwrap();
+    m.secure().await.unwrap();
+    let e = m.pin("87654321").await.unwrap_err();
+    assert!(e.contains("wrong PIN"), "{e}");
+    assert!(!m.secured(), "the connection is given up");
+    sink.until(|s| *s == Seen::PinChecked { ok: false }).await;
 }

@@ -17,7 +17,8 @@ use tokio::{
     sync::mpsc,
 };
 
-use super::mice::{self, Msg};
+use super::dtls;
+use super::mice;
 use super::proto::{self, Message, Params};
 use super::ts;
 
@@ -33,16 +34,31 @@ pub struct Profile {
     pub samsung: bool,
     /// Refuses our M16 keep-alive (an LG does).
     pub refuses_keepalive: bool,
+    /// Set to ask for a PIN: this one is "on its screen" (MS-MICE's secure way).
+    pub pin: Option<&'static str>,
+    /// Its DTLS asks for our certificate too.
+    pub ask_cert: bool,
 }
 
 /// What the sink saw, in order, for the test to look at.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Seen {
-    SourceReady { name: String, port: u16 },
+    /// A plain SOURCE_READY to a sink that asks for a PIN: its connection closed.
+    RefusedPlain,
+    SecureHandshake,
+    PinChecked {
+        ok: bool,
+    },
+    SourceReady {
+        name: String,
+        port: u16,
+    },
     M3Asked(Vec<String>),
     M4(Params),
     Playing,
-    KeepAlive { session: String },
+    KeepAlive {
+        session: String,
+    },
     Set(Params),
     TeardownTrigger,
     StopProjection,
@@ -54,6 +70,8 @@ pub enum Do {
     IdrRequest,
     Teardown,
     StopProjection,
+    Pause,
+    Play,
 }
 
 pub struct FakeSink {
@@ -134,17 +152,84 @@ async fn run(
     seen: mpsc::UnboundedSender<Seen>,
     mut todo: mpsc::UnboundedReceiver<Do>,
 ) {
-    // MS-MICE: SOURCE_READY on the 7250 connection names our RTSP port.
-    let (mut mc, _) = mice_l.accept().await.unwrap();
-    let mut buf = Vec::new();
-    let ready = loop {
-        let mut b = [0u8; 1024];
-        let n = mc.read(&mut b).await.unwrap();
-        assert!(n > 0, "the 7250 connection closed before SOURCE_READY");
-        buf.extend_from_slice(&b[..n]);
-        if let Some((m, used)) = Msg::parse(&buf).expect("a MICE message") {
-            buf.drain(..used);
-            break m;
+    // MS-MICE: SOURCE_READY on the 7250 connection names our RTSP port; a sink set to ask for a PIN wants the
+    // secure way first and closes a plain SOURCE_READY's connection.
+    let (link, ready) = loop {
+        let (mc, peer) = mice_l.accept().await.unwrap();
+        let local = mc.local_addr().unwrap().ip();
+        let mut link = mice::Link::new(mc);
+        let first = link
+            .recv()
+            .await
+            .expect("a MICE message")
+            .expect("a first MICE message");
+        match (first.command, p.pin) {
+            (mice::SOURCE_READY, None) => break (link, first),
+            (mice::SOURCE_READY, Some(_)) => {
+                let _ = seen.send(Seen::RefusedPlain);
+                link.close().await;
+            }
+            (mice::SESSION_REQUEST, Some(pin)) => {
+                assert_eq!(
+                    first.tlv(mice::TLV_SECURITY_OPTIONS),
+                    Some(&[mice::OPT_DTLS | mice::OPT_PIN][..])
+                );
+                assert_eq!(first.tlv(mice::TLV_SOURCE_ID).map(<[u8]>::len), Some(16));
+                let mut server = dtls::Server::new(p.ask_cert);
+                loop {
+                    let m = link.recv().await.unwrap().expect("a DTLS flight");
+                    assert_eq!(m.command, mice::SECURITY_HANDSHAKE);
+                    let token = m.tlv(mice::TLV_SECURITY_TOKEN).expect("a security token");
+                    let (out, done) = server.handle(token).expect("a good DTLS flight");
+                    for d in out {
+                        link.send(&mice::security_handshake(&d, [1; 16]))
+                            .await
+                            .unwrap();
+                    }
+                    if let Some(session) = done {
+                        link.dtls = Some(session);
+                        break;
+                    }
+                }
+                let _ = seen.send(Seen::SecureHandshake);
+                // Sealed from here on: a plain message would not open.
+                let ch = link
+                    .recv()
+                    .await
+                    .expect("a sealed PIN_CHALLENGE")
+                    .expect("a PIN_CHALLENGE");
+                assert_eq!(ch.command, mice::PIN_CHALLENGE);
+                let ok =
+                    ch.tlv(mice::TLV_PIN_CHALLENGE) == Some(&mice::pin_hash(pin, peer.ip())[..]);
+                let _ = seen.send(Seen::PinChecked { ok });
+                let mut r = mice::Msg {
+                    command: mice::PIN_RESPONSE,
+                    tlvs: vec![(mice::TLV_SOURCE_ID, vec![1; 16])],
+                };
+                if ok {
+                    r.tlvs
+                        .push((mice::TLV_PIN_CHALLENGE, mice::pin_hash(pin, local).to_vec()));
+                    r.tlvs
+                        .push((mice::TLV_PIN_RESPONSE_REASON, vec![mice::PIN_ACCEPTED]));
+                } else {
+                    r.tlvs
+                        .push((mice::TLV_PIN_RESPONSE_REASON, vec![mice::PIN_WRONG]));
+                }
+                link.send(&r).await.unwrap();
+                if !ok {
+                    continue;
+                }
+                let ready = link
+                    .recv()
+                    .await
+                    .expect("a sealed SOURCE_READY")
+                    .expect("SOURCE_READY");
+                break (link, ready);
+            }
+            (c, pin) => panic!(
+                "MICE {c} first, the sink asking for a PIN: {}",
+                pin.is_some()
+            ),
         }
     };
     assert_eq!(ready.command, mice::SOURCE_READY);
@@ -158,22 +243,27 @@ async fn run(
     );
     assert_eq!(ready.tlv(mice::TLV_SOURCE_ID).map(<[u8]>::len), Some(16));
     let _ = seen.send(Seen::SourceReady { name, port });
-    let (mut mr, mut mw) = mc.into_split();
+    // The 7250 connection on its own task: what comes in is reported, what the test sends goes out.
+    let (mice_out, mut mice_rx) = mpsc::unbounded_channel::<mice::Msg>();
     {
         let seen = seen.clone();
+        let mut link = link;
         tokio::spawn(async move {
-            let mut buf = Vec::new();
-            let mut b = [0u8; 1024];
-            while let Ok(n) = mr.read(&mut b).await {
-                if n == 0 {
-                    break;
-                }
-                buf.extend_from_slice(&b[..n]);
-                while let Ok(Some((m, used))) = Msg::parse(&buf) {
-                    buf.drain(..used);
-                    if m.command == mice::STOP_PROJECTION {
-                        let _ = seen.send(Seen::StopProjection);
-                    }
+            // It outlives the RTSP side: the source's STOP_PROJECTION comes after its TEARDOWN.
+            let mut sending = true;
+            loop {
+                tokio::select! {
+                    m = link.recv() => match m {
+                        Ok(Some(m)) if m.command == mice::STOP_PROJECTION => {
+                            let _ = seen.send(Seen::StopProjection);
+                        }
+                        Ok(Some(_)) => {}
+                        _ => break,
+                    },
+                    o = mice_rx.recv(), if sending => match o {
+                        Some(m) => link.send(&m).await.unwrap(),
+                        None => sending = false,
+                    },
                 }
             }
         });
@@ -371,7 +461,17 @@ async fn run(
                         .header("CSeq", cseq.to_string()).header("Session", session.clone())).await;
                 }
                 Some(Do::StopProjection) => {
-                    mw.write_all(&mice::stop_projection("Living room TV", [1; 16]).to_bytes()).await.unwrap();
+                    let _ = mice_out.send(mice::stop_projection("Living room TV", [1; 16]));
+                }
+                Some(Do::Pause) => {
+                    cseq += 1;
+                    write(&mut s, Message::request("PAUSE", "rtsp://127.0.0.1/wfd1.0/streamid=0")
+                        .header("CSeq", cseq.to_string()).header("Session", session.clone())).await;
+                }
+                Some(Do::Play) => {
+                    cseq += 1;
+                    write(&mut s, Message::request("PLAY", "rtsp://127.0.0.1/wfd1.0/streamid=0")
+                        .header("CSeq", cseq.to_string()).header("Session", session.clone())).await;
                 }
                 None => return,
             }

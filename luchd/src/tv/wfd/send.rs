@@ -13,7 +13,7 @@ use std::{
     io,
     net::{SocketAddr, UdpSocket},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Mutex,
     },
     time::{Duration, Instant},
@@ -52,6 +52,8 @@ pub struct Counters {
 pub struct Knobs {
     pub video: VideoInfo,
     pub audio: bool,
+    /// The sound goes as AAC through `aac` (a sink without LPCM), not as LPCM through `audio`.
+    pub aac: bool,
     /// How far each PTS is ahead of the PCR (µs): the sink's buffer, for a sink that honours PTS.
     pub lead_us: u64,
     /// The least rate of the transport stream (kbit/s): a still screen is padded with null packets up to it.
@@ -80,6 +82,10 @@ pub struct Sender {
     epoch: Instant,
     st: Mutex<State>,
     pub counters: Counters,
+    /// The sink's PAUSE: nothing goes out until its PLAY.
+    paused: AtomicBool,
+    /// After a PLAY: pictures wait for the keyframe asked for, as the sink has nothing to predict them from.
+    need_idr: AtomicBool,
 }
 
 impl Sender {
@@ -104,7 +110,11 @@ impl Sender {
             knobs,
             epoch: Instant::now(),
             st: Mutex::new(State {
-                mux: Mux::new(knobs.video, knobs.audio),
+                mux: if knobs.aac {
+                    Mux::new(knobs.video, false).with_aac()
+                } else {
+                    Mux::new(knobs.video, knobs.audio)
+                },
                 rtp: Rtp {
                     ssrc: uuid::Uuid::new_v4().as_u128() as u32,
                     seq: uuid::Uuid::new_v4().as_u128() as u16,
@@ -118,7 +128,42 @@ impl Sender {
                 out: Vec::with_capacity(256 * 1024),
             }),
             counters: Counters::default(),
+            paused: AtomicBool::new(false),
+            need_idr: AtomicBool::new(false),
         })
+    }
+
+    /// The sink paused the stream (RTSP PAUSE): the session stays, the media stops.
+    pub fn pause(&self) {
+        self.paused.store(true, Ordering::Relaxed);
+    }
+
+    /// The sink's PLAY after a PAUSE: the stream goes on from the next keyframe (the caller asks for one).
+    pub fn resume(&self) {
+        self.need_idr.store(true, Ordering::Relaxed);
+        self.paused.store(false, Ordering::Relaxed);
+    }
+
+    /// Where AAC-LC frames go, ADTS header included, stamped with their capture time: the hook for an AAC
+    /// encoder (none is built here yet; M4 then names AAC and the sink gets the picture only).
+    #[allow(dead_code)]
+    pub fn aac(&self, adts: &[u8], pts_us: u64) {
+        if !self.knobs.aac || self.paused() {
+            return;
+        }
+        let now = self.now();
+        let mut st = self.st.lock().unwrap();
+        let st = &mut *st;
+        let t = self.on_clock(st, pts_us, now);
+        self.timing(st, now, false);
+        st.mux
+            .aac(adts, (t + self.knobs.lead_us) * 9 / 100, &mut st.out);
+        self.counters.audio_pes.fetch_add(1, Ordering::Relaxed);
+        self.flush(st, now);
+    }
+
+    pub fn paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
     }
 
     fn now(&self) -> u64 {
@@ -186,6 +231,10 @@ impl Sender {
 
 impl crate::mirror::MediaSink for Sender {
     fn video(&self, au: &[u8], idr: bool, pts_us: u64) {
+        if self.paused() || (!idr && self.need_idr.load(Ordering::Relaxed)) {
+            return;
+        }
+        self.need_idr.store(false, Ordering::Relaxed);
         let now = self.now();
         let mut st = self.st.lock().unwrap();
         let st = &mut *st;
@@ -216,7 +265,7 @@ impl crate::mirror::MediaSink for Sender {
     /// PCM as the capture gives it (48 kHz, stereo, 16-bit little-endian, any length): cut into 10 ms PES, each
     /// stamped from the samples sent so far, so the sound's PTS step exactly 900 ticks.
     fn audio(&self, pcm_le: &[u8], pts_us: u64) {
-        if !self.knobs.audio {
+        if !self.knobs.audio || self.paused() {
             return;
         }
         let now = self.now();
