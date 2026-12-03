@@ -320,8 +320,15 @@ pub fn opus_head(b: &[u8]) -> Option<(u32, u32)> {
 }
 
 impl Audio {
-    /// `codec`: OPUS or PCM (the session refuses any other before this), at 48 kHz.
-    pub fn new(codec: &str, rate: u32, channels: u32, cfg: &Config) -> Result<Audio, String> {
+    /// `codec`: OPUS or PCM (the session refuses any other before this), at 48 kHz, in frames of `frame_ms`
+    /// (`start.audio.frame_ms`: 2.5 to 60; packets of another length are played at their own).
+    pub fn new(
+        codec: &str,
+        rate: u32,
+        channels: u32,
+        frame_ms: f64,
+        cfg: &Config,
+    ) -> Result<Audio, String> {
         init()?;
         let ch = channels.clamp(1, 2) as usize;
         let dec: Box<dyn crate::playout::Decode> = if codec == PCM {
@@ -376,7 +383,7 @@ impl Audio {
         pipeline
             .set_state(gst::State::Playing)
             .map_err(|e| format!("cannot play sound: {e}"))?;
-        let playout = Arc::new(Mutex::new(Playout::new(ch, dec)));
+        let playout = Arc::new(Mutex::new(Playout::new(ch, dec).with_frame_ms(frame_ms)));
         let clock = std::time::Instant::now();
         let stop = Arc::new(AtomicBool::new(false));
         let out = {

@@ -23,14 +23,20 @@
 //!   in the last 30 s), the target also covers the wait for the nearest copy (10 ms for 5 ms frames, which come again
 //!   two packets later).
 //!
+//! - **Packets of any length.** A sender's frames may be 2.5 to 60 ms long (`start.audio.frame_ms`; Opus also says it
+//!   in each packet). Each is decoded whole, its own length; skips, concealment and the stats count in that length,
+//!   while the card is still fed 5 ms at a time. A 20 ms packet decoded into 5 ms never fit: each was concealed.
+//!
 //! Pure code on 16-bit interleaved PCM at 48 kHz, its clock passed in: the tests run it against simulated networks.
 
 use std::collections::{BTreeMap, VecDeque};
 
 pub const RATE: u32 = 48_000;
-/// Samples a channel in one 5 ms packet.
+/// Samples a channel in one 5 ms frame for the card (and in a 5 ms packet).
 pub const FRAME: usize = 240;
 const FRAME_US: i64 = 5_000;
+/// The longest packet: Opus's 120 ms.
+pub const MAX_PACKET: usize = 5_760;
 
 const KP: f64 = 0.1; // s⁻¹
 const KI: f64 = 0.005; // s⁻²
@@ -57,8 +63,8 @@ const FLOOR_RISE: f64 = 0.0005;
 const SETTLE_US: i64 = 300_000;
 /// What the start waits beyond the target, a share of the quantile: shed over the next seconds.
 const START: f64 = 0.1;
-/// Concealed frames in a row, with nothing waiting, before the sound fades out: 40 ms.
-const STARVE: u32 = 8;
+/// Samples a channel concealed in a row, with nothing waiting, before the sound fades out: 40 ms.
+const STARVE: usize = 8 * FRAME;
 /// The concealment's search: the last 20 ms kept; lags of 10 to 15 ms, so that the frame and the 5 ms after it are
 /// one stretch of the past, not a short period repeated (whose error would add up); some whole number of pitch
 /// periods of any voice or note falls there.
@@ -82,24 +88,32 @@ const RED_WAIT_FOR_US: i64 = 30_000_000;
 
 /// Turns a packet into PCM.
 pub trait Decode: Send {
-    /// Decodes `packet` into `out` (FRAME frames, interleaved), or with None conceals a packet that never came. False
-    /// when it cannot: the playout conceals it itself.
-    fn decode(&mut self, packet: Option<&[u8]>, out: &mut [i16]) -> bool;
+    /// Decodes `packet` into the start of `out` (interleaved, room for MAX_PACKET frames), or with None conceals a
+    /// packet that never came. The samples written (all channels): the packet's own length; 0 when it cannot: the
+    /// playout conceals it itself.
+    fn decode(&mut self, packet: Option<&[u8]>, out: &mut [i16]) -> usize;
+    /// The frames `packet` holds, `ch` channels, without decoding it.
+    fn frames(&self, packet: &[u8], ch: usize) -> Option<usize>;
 }
 
-/// Raw PCM, S16LE: nothing to decode, concealed by the playout.
+/// Raw PCM, S16LE: nothing to decode, concealed by the playout. Any whole number of samples is a frame of that
+/// length (senders send 5 ms).
 pub struct Pcm;
 
 impl Decode for Pcm {
-    fn decode(&mut self, packet: Option<&[u8]>, out: &mut [i16]) -> bool {
+    fn decode(&mut self, packet: Option<&[u8]>, out: &mut [i16]) -> usize {
         let Some(p) = packet else {
-            return false;
+            return 0;
         };
-        out.fill(0);
-        for (o, b) in out.iter_mut().zip(p.as_chunks::<2>().0) {
+        let n = (p.len() / 2).min(out.len());
+        for (o, b) in out[..n].iter_mut().zip(p.as_chunks::<2>().0) {
             *o = i16::from_le_bytes(*b);
         }
-        true
+        n
+    }
+
+    fn frames(&self, packet: &[u8], ch: usize) -> Option<usize> {
+        Some((packet.len() / 2 / ch).min(MAX_PACKET)).filter(|&n| n > 0)
     }
 }
 
@@ -126,23 +140,29 @@ impl Opus {
 }
 
 impl Decode for Opus {
-    fn decode(&mut self, packet: Option<&[u8]>, out: &mut [i16]) -> bool {
+    fn decode(&mut self, packet: Option<&[u8]>, out: &mut [i16]) -> usize {
         let Some(p) = packet else {
             if !self.last.is_empty() {
                 self.spare.resize(out.len(), 0);
                 let _ = self.dec.decode(Some(&self.last), &mut self.spare);
             }
-            return false;
+            return 0;
         };
-        out.fill(0);
         self.last.clear();
         self.last.extend_from_slice(p);
-        // A shorter packet (2.5 ms) leaves the rest silent; senders send 5 ms ones.
-        self.dec.decode(Some(p), out).is_ok_and(|n| n > 0)
+        // The whole packet, however long (2.5 to 120 ms): libopus decodes it all into a buffer that has room.
+        self.dec
+            .decode(Some(p), out)
+            .map_or(0, |n| n * self.dec.channels())
+    }
+
+    fn frames(&self, packet: &[u8], _ch: usize) -> Option<usize> {
+        crate::opus::packet_samples(packet)
     }
 }
 
-/// What the playout counted (all since the start, but `audio_ms`: the last 2 s).
+/// What the playout counted (all since the start, but `audio_ms`: the last 2 s). Packets are counted as they come,
+/// whatever their length.
 #[derive(Debug, Default, Clone)]
 pub struct Stats {
     /// Times the sound ran dry and faded out.
@@ -193,8 +213,9 @@ struct Packet {
 /// What the regulator makes of a packet about to be played.
 enum Act {
     Play,
-    /// Too far behind: this packet and those after it, so many in all, are skipped.
-    Skip(i64),
+    /// Too far behind: this packet and those after it, so many in all, are skipped, and so many samples of the
+    /// first one played after them (the rest of the error, less than a packet) are left out.
+    Skip(i64, usize),
     /// Too far ahead: this many samples of silence before it.
     Silence(usize),
 }
@@ -235,8 +256,8 @@ pub struct Playout {
     prev: Vec<i16>,
     /// The decoded stream's last HISTORY frames, for the concealment.
     hist: VecDeque<i16>,
-    /// Concealed frames in a row, and the concealment's continuation, faded into the next real frame.
-    concealed: u32,
+    /// Samples a channel concealed in a row, and the concealment's continuation, faded into the next real frame.
+    concealed: usize,
     tail: Vec<i16>,
     /// The next frame into the fifo fades in (a start, a jump), its first `trim` frames left out.
     fade_in: bool,
@@ -253,6 +274,10 @@ pub struct Playout {
     held_at: i64,
     pub stats: Stats,
     frame: Vec<i16>,
+    /// The sender's frame length (`start.audio.frame_ms`), and the last packet's, in samples a channel: how long a
+    /// packet that never came is.
+    nominal: usize,
+    packet: usize,
 }
 
 impl Playout {
@@ -293,8 +318,25 @@ impl Playout {
             held: 0.0,
             held_at: 0,
             stats: Stats::default(),
-            frame: vec![0; FRAME * channels.max(1)],
+            frame: vec![0; MAX_PACKET * channels.max(1)],
+            nominal: FRAME,
+            packet: FRAME,
         }
+    }
+
+    /// The sender's frame length, from `start.audio.frame_ms` (2.5 to 60 ms; 5 when not said). Packets that say
+    /// otherwise are played at their own length.
+    pub fn with_frame_ms(mut self, ms: f64) -> Playout {
+        let n = (ms * RATE as f64 / 1000.0).round() as usize;
+        self.nominal = n.clamp(FRAME / 2, MAX_PACKET);
+        self.packet = self.nominal;
+        self
+    }
+
+    /// The length of the packet of `data` (µs), or the last one's.
+    fn length_us(&self, data: &[u8]) -> f64 {
+        let n = self.dec.frames(data, self.ch).unwrap_or(self.packet);
+        n as f64 * 1e6 / RATE as f64
     }
 
     /// A u32 from the wire as the i64 nearest the last one.
@@ -385,7 +427,9 @@ impl Playout {
     fn restart(&mut self) {
         let stats = std::mem::take(&mut self.stats);
         let fresh = Playout::new(self.ch, std::mem::replace(&mut self.dec, Box::new(Pcm)));
+        let nominal = self.nominal;
         *self = fresh;
+        (self.nominal, self.packet) = (nominal, nominal);
         self.stats = stats;
         self.stats.resyncs += 1;
     }
@@ -537,7 +581,8 @@ impl Playout {
         }
         while let Some((&s, p)) = self.queue.first_key_value() {
             let e = self.waited(p.pts, now + self.ahead_in_cycle()) - self.target;
-            if e >= FRAME_US as f64 {
+            let len = self.length_us(&p.data);
+            if e >= len {
                 // Gone, and a copy of it coming later is of no use either.
                 self.queue.remove(&s);
                 self.stats.overflow_dropped += 1;
@@ -549,7 +594,7 @@ impl Playout {
             }
             self.next = Some(s);
             self.fade_in = true;
-            self.trim = ((e * RATE as f64 / 1e6) as usize).min(FRAME - 1);
+            self.trim = (e * RATE as f64 / 1e6) as usize;
             self.integral = 0.0;
             self.rate = 0.0;
             self.last_ctl = None;
@@ -569,20 +614,31 @@ impl Playout {
             self.queue.pop_first();
         }
         let mut frame = std::mem::take(&mut self.frame);
-        frame.resize(FRAME * self.ch, 0);
+        frame.resize(MAX_PACKET * self.ch, 0);
         let mut hold = false;
         if let Some(p) = self.queue.remove(&seq) {
             // When its first sample will be heard: after the sound already waiting, and the frames pulled before it in
             // this cycle of the card.
             let waiting_us = (self.fifo.len() / self.ch) as f64 * 1e6 / RATE as f64;
-            match self.regulate(p.pts, now + waiting_us as i64 + self.ahead_in_cycle()) {
-                Act::Skip(k) => {
+            // The start may leave out the first samples (as many as the packet waited too long): the first heard is
+            // that much later in the packet. (Under 5 ms with 5 ms packets; up to most of a longer one.)
+            let len = self.length_us(&p.data);
+            let trimmed = (self.trim as f64 * 1e6 / RATE as f64) as i64;
+            match self.regulate(
+                p.pts + trimmed,
+                now + waiting_us as i64 + self.ahead_in_cycle(),
+                len,
+            ) {
+                Act::Skip(k, n) => {
                     self.fade_tail();
                     self.fade_in = true;
-                    self.stats.overflow_dropped += k as u32;
-                    self.next = Some(seq + k);
-                    self.frame = frame;
-                    return;
+                    self.trim = n;
+                    if k > 0 {
+                        self.stats.overflow_dropped += k as u32;
+                        self.next = Some(seq + k);
+                        self.frame = frame;
+                        return;
+                    }
                 }
                 Act::Silence(n) => {
                     self.fade_tail();
@@ -591,8 +647,13 @@ impl Playout {
                 }
                 Act::Play => {}
             }
-            if !self.dec.decode(Some(&p.data), &mut frame) {
+            // Whole frames of all channels.
+            let n = self.dec.decode(Some(&p.data), &mut frame) / self.ch;
+            if n == 0 {
                 self.conceal(&mut frame, None);
+            } else {
+                frame.truncate(n * self.ch);
+                self.packet = n;
             }
             if p.copy {
                 self.stats.repaired += 1;
@@ -601,25 +662,31 @@ impl Playout {
             self.concealed = 0;
             let ms = ((now - p.arrival) as f64 + waiting_us + ahead_us as f64) / 1000.0;
             self.stats.audio_ms.push_back(ms as f32);
-            while self.stats.audio_ms.len() > 400 {
+            // The last 2 s of packets.
+            let keep = (2.0 * RATE as f64 / self.packet as f64).round().max(1.0) as usize;
+            while self.stats.audio_ms.len() > keep {
                 self.stats.audio_ms.pop_front();
             }
-        } else if self.queue.is_empty() && self.concealed >= STARVE {
-            // Nothing for 40 ms: the sound has faded out; start again at the target when packets come.
+        } else if self.queue.is_empty() && self.concealed >= STARVE.max(2 * self.packet) {
+            // Nothing for 40 ms (two packets, if longer): the sound has faded out; start again at the target when
+            // packets come. One long packet lost is no underrun: the next is due as the concealment ends.
             self.stats.underruns += 1;
             self.next = None;
             self.frame = frame;
             return;
         } else {
             self.stats.plc += 1;
-            self.concealed += 1;
             // The sound plays too soon for the target (which has just grown) and nothing at all is here: the packet is
             // late, not lost. A stretch of concealment is played before it, the sound that much later: the quick way
             // to the target, where the regulator would take seconds. Otherwise it is skipped.
+            // (Whatever the packets' length: a stretch is a lag of 10 to 15 ms, and 60 ms packets waited 11 ms short
+            // for seconds behind a target that grew at the start, a packet in three concealed.)
             let short = self.queue.is_empty() && self.error < -(FRAME_US as f64) / 2.0;
-            self.dec.decode(None, &mut frame);
-            let n = self.conceal(&mut frame, short.then_some(-self.error));
-            if n != FRAME {
+            let packet = self.packet * self.ch;
+            self.dec.decode(None, &mut frame[..packet]);
+            let (n, stretch) = self.conceal(&mut frame, short.then_some(-self.error));
+            self.concealed += n;
+            if stretch {
                 self.error += n as f64 * 1e6 / RATE as f64;
                 self.stats.stretched += 1;
                 hold = true;
@@ -633,9 +700,11 @@ impl Playout {
         while self.hist.len() > HISTORY * self.ch {
             self.hist.pop_front();
         }
-        let from = std::mem::take(&mut self.trim) * self.ch;
+        // Never the whole packet.
+        let len = frame.len() / self.ch;
+        let from = std::mem::take(&mut self.trim).min(len.saturating_sub(1)) * self.ch;
         if std::mem::take(&mut self.fade_in) {
-            for i in 0..FADE.min(FRAME - from / self.ch) {
+            for i in 0..FADE.min(len - from / self.ch) {
                 let g = (i + 1) as f64 / (FADE + 1) as f64;
                 for c in 0..self.ch {
                     let at = from + i * self.ch + c;
@@ -661,8 +730,9 @@ impl Playout {
         self.tail.clear();
     }
 
-    /// The error of the packet of `pts`, first heard `at`: the rate of drops or repeats from it, or a jump.
-    fn regulate(&mut self, pts: i64, at: i64) -> Act {
+    /// The error of the packet of `pts`, `len_us` long, first heard `at`: the rate of drops or repeats from it, or a
+    /// jump: whole packets skipped, or the part of one that is too much.
+    fn regulate(&mut self, pts: i64, at: i64, len_us: f64) -> Act {
         let e = self.waited(pts, at) - self.target;
         self.error = e;
         if e.abs() > HARD_US {
@@ -671,7 +741,9 @@ impl Playout {
             self.rate = 0.0;
             self.last_ctl = None;
             return if e > 0.0 {
-                Act::Skip((e / FRAME_US as f64).round() as i64)
+                // Whole packets, and the rest from the start of the next: to the sample, whatever their length.
+                let k = (e / len_us).floor();
+                Act::Skip(k as i64, ((e - k * len_us) * RATE as f64 / 1e6) as usize)
             } else {
                 Act::Silence((-e * RATE as f64 / 1e6) as usize)
             };
@@ -694,7 +766,7 @@ impl Playout {
         if self.tail.is_empty() {
             return;
         }
-        let n = (self.tail.len() / self.ch).min(FRAME);
+        let n = (self.tail.len() / self.ch).min(frame.len() / self.ch);
         let hold = n / 2;
         for i in 0..n {
             let g = (i + 1).saturating_sub(hold) as f64 / (n - hold + 1) as f64;
@@ -706,19 +778,22 @@ impl Playout {
         self.tail.clear();
     }
 
-    /// A frame for a packet that never came, from the sound before it: the stretch one lag back, the lag whose past
-    /// best matches the last 5 ms, fading out after 20 ms in a row. Its continuation is kept to fade into
+    /// A frame for a packet that never came (as long as the last packet), from the sound before it: the stretch one lag
+    /// back, the lag whose past best matches the last 5 ms, fading out after 20 ms in a row. Its continuation is kept to fade into
     /// the next real frame. `short`: the sound is that many µs early; if a whole lag is no more than twice that, the
     /// stretch is a whole lag (a whole number of the sound's periods) in place of a frame, and its length in samples
-    /// is returned. A frame put in alone (5 ms: 4.99 periods of 997 Hz) leaves the sound after it out of phase.
-    fn conceal(&mut self, frame: &mut Vec<i16>, short: Option<f64>) -> usize {
+    /// is returned, with true. A frame put in alone (5 ms: 4.99 periods of 997 Hz) leaves the sound after it out of
+    /// phase.
+    fn conceal(&mut self, frame: &mut Vec<i16>, short: Option<f64>) -> (usize, bool) {
         let ch = self.ch;
         let h: Vec<i16> = self.hist.iter().copied().collect();
         let len = h.len() / ch;
-        frame.fill(0);
+        let packet = self.packet;
+        frame.clear();
+        frame.resize(packet * ch, 0);
         self.tail.clear();
         if len < MAX_LAG + MATCH {
-            return FRAME;
+            return (packet, false);
         }
         let mono = |i: usize| {
             h[i * ch..(i + 1) * ch]
@@ -761,18 +836,23 @@ impl Playout {
             0.0
         };
         let lag = (MIN_LAG + k) as f64 + frac;
-        let n = match short {
-            Some(us) if lag.round() * 1e6 / RATE as f64 <= 2.0 * us => lag.round() as usize,
-            _ => FRAME,
+        let (n, stretch) = match short {
+            Some(us) if lag.round() * 1e6 / RATE as f64 <= 2.0 * us => (lag.round() as usize, true),
+            _ => (packet, false),
         };
         // Gains at the frame's start and end: whole for 20 ms, then down to silence by 60 ms (as G.711's Appendix I
         // concealment: a few pitch periods repeated are not heard as such, a long buzz is).
-        let gain = |k: u32| (1.0 - k.saturating_sub(4) as f64 / 8.0).max(0.0);
-        let (g0, g1) = (gain(self.concealed.saturating_sub(1)), gain(self.concealed));
+        let gain =
+            |k: usize| (1.0 - k.saturating_sub(4 * FRAME) as f64 / (8 * FRAME) as f64).max(0.0);
+        let (g0, g1) = (gain(self.concealed), gain(self.concealed + n));
         // The history and its continuation as one signal, each new sample the one `lag` before it (Catmull-Rom
         // between the samples around that point).
         let mut sig: Vec<f64> = h.iter().map(|&v| v as f64).collect();
-        for i in 0..n + FRAME {
+        // The continuation the next real frame fades in from: 5 ms, 10 ms after packets of 20 ms or more, whose decoder
+        // takes longer to come back after a gap (libopus: -10 dB off in its first ms, -25 dB by its 5th, against -32
+        // dB in the first ms with 5 ms packets): the phase step at the splice went from 0.19 to 0.08 rad.
+        let tail = (packet / 2).clamp(FRAME, 2 * FRAME);
+        for i in 0..n + tail {
             let x = (len + i) as f64 - lag;
             let j = x.floor() as usize;
             let t = x - j as f64;
@@ -803,7 +883,7 @@ impl Playout {
             .iter()
             .map(|&v| (v as f64 * g1) as i16)
             .collect();
-        n
+        (n, stretch)
     }
 
     /// One frame out of the fifo: the samples as they are, or, while a dropped or repeated sample is spread over
@@ -888,16 +968,30 @@ mod tests {
 
     impl Tone {
         fn packet(&mut self) -> Vec<u8> {
-            let mut b = Vec::with_capacity(FRAME * 4);
-            for _ in 0..FRAME {
+            self.samples(FRAME)
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect()
+        }
+
+        /// The next `n` frames, stereo, interleaved.
+        fn samples(&mut self, n: usize) -> Vec<i16> {
+            let mut b = Vec::with_capacity(n * 2);
+            for _ in 0..n {
                 let v =
                     (0.5 * 32767.0 * (2.0 * PI * 997.0 * self.n as f64 / RATE as f64).sin()) as i16;
-                b.extend_from_slice(&v.to_le_bytes());
-                b.extend_from_slice(&v.to_le_bytes());
+                b.extend_from_slice(&[v, v]);
                 self.n += 1;
             }
             b
         }
+    }
+
+    /// What the sender sends: PCM, or Opus as Luch's senders encode it.
+    #[derive(Clone, Copy, Debug)]
+    enum Codec {
+        Pcm,
+        Opus,
     }
 
     /// A small seeded generator.
@@ -920,6 +1014,8 @@ mod tests {
         pareto: bool,
         /// Frames sent two at a time every 10 ms, as a sound card hands them out, in place of one every 5 ms.
         pairs: bool,
+        /// Until this many seconds in, every packet this many µs longer on the way.
+        step: (f64, f64),
     }
 
     const STEADY: Net = Net {
@@ -928,19 +1024,36 @@ mod tests {
         red: false,
         pareto: false,
         pairs: false,
+        step: (0.0, 0.0),
     };
 
     /// `secs` of the tone through `net`, the sender `ppm` fast, played by a card on this receiver's clock; the
     /// left channel of what it played, and the stats.
     fn simulate(secs: f64, ppm: f64, net: Net) -> (Vec<f64>, Stats) {
-        let mut p = Playout::new(2, Box::new(Pcm));
+        simulate_as(secs, ppm, net, Codec::Pcm, 5.0)
+    }
+
+    /// The same in `ms` packets of `codec`, with the copies a sender puts in for that length; None without libopus.
+    fn simulate_as(secs: f64, ppm: f64, net: Net, codec: Codec, ms: f64) -> (Vec<f64>, Stats) {
+        let mut enc = match codec {
+            Codec::Opus => Some(crate::opus::Encoder::new(RATE, 2).expect("libopus")),
+            Codec::Pcm => None,
+        };
+        let dec: Box<dyn Decode> = match codec {
+            Codec::Opus => Box::new(Opus::new(crate::opus::Decoder::new(RATE, 2).unwrap())),
+            Codec::Pcm => Box::new(Pcm),
+        };
+        let mut p = Playout::new(2, dec).with_frame_ms(ms);
+        let frames = (ms * RATE as f64 / 1000.0) as usize;
+        let len_us = ms * 1000.0;
+        let back = luch_proto::red::distances(ms as u32);
         let mut tone = Tone { n: 0 };
         let mut rng = Rng(7);
         // Packets in flight: (arrival µs, seq, pts).
         let mut flight: Vec<(i64, u32, u32, Vec<u8>)> = Vec::new();
         // Every packet sent, for the copies.
         let mut all: Vec<(u32, Vec<u8>)> = Vec::new();
-        let period = FRAME_US as f64 / (1.0 + ppm / 1e6); // the sender's 5 ms on the receiver's clock
+        let period = len_us / (1.0 + ppm / 1e6); // the sender's frame on the receiver's clock
         let (mut sent, mut seq) = (0.0f64, 0u32);
         let mut out = vec![0i16; FRAME * 2];
         let mut played = Vec::new();
@@ -948,8 +1061,12 @@ mod tests {
         let end = (secs * 1e6) as i64;
         while now < end {
             while sent <= now as f64 {
-                let pts = (seq as f64 * FRAME_US as f64) as u32 + 12_345;
-                let data = tone.packet();
+                let pts = (seq as f64 * len_us) as u32 + 12_345;
+                let pcm = tone.samples(frames);
+                let data = match enc.as_mut() {
+                    Some(e) => e.encode(&pcm),
+                    None => pcm.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                };
                 all.push((pts, data.clone()));
                 if rng.next() >= net.loss {
                     let j = rng.next();
@@ -966,7 +1083,12 @@ mod tests {
                     } else {
                         0.0
                     };
-                    flight.push(((sent + held + delay) as i64, seq, pts, data));
+                    let step = if sent < net.step.0 * 1e6 {
+                        net.step.1
+                    } else {
+                        0.0
+                    };
+                    flight.push(((sent + held + delay + step) as i64, seq, pts, data));
                 }
                 seq += 1;
                 sent += period;
@@ -975,9 +1097,15 @@ mod tests {
             while flight.first().is_some_and(|f| f.0 <= now) {
                 let (at, s, pts, d) = flight.remove(0);
                 p.push(s, pts, d, at);
-                for back in [2, 4].into_iter().filter(|&b| net.red && s >= b) {
+                for &back in back.iter().filter(|&&b| net.red && s >= b) {
                     let (cpts, c) = &all[(s - back) as usize];
-                    p.push_copy(s - back, *cpts, c.clone(), back as i64 * FRAME_US, at);
+                    p.push_copy(
+                        s - back,
+                        *cpts,
+                        c.clone(),
+                        (back as f64 * len_us) as i64,
+                        at,
+                    );
                 }
             }
             p.pull(&mut out, now, 0);
@@ -1216,6 +1344,244 @@ mod tests {
         p.push(90_000, 7, tone.packet(), 50_000);
         assert_eq!(p.queue.len(), 1);
         assert_eq!(p.stats.resyncs, 1);
+    }
+
+    /// Every Opus frame length the protocol allows. A Mac sender sends 20 ms: decoded into 5 ms, each packet failed
+    /// and was concealed (305 concealed, 614 resyncs in 30 s on a real link with 3 ms of jitter).
+    const OPUS_MS: [f64; 6] = [2.5, 5.0, 10.0, 20.0, 40.0, 60.0];
+
+    /// The tone's discontinuities that are the playout's. CELT in 2.5 ms frames is itself rough on a pure tone (THD+N
+    /// -38 dB and a step of phase every few dozen ms, decoded straight from the encoder): there only the counts
+    /// say whether the playout kept every packet.
+    fn heard(ms: f64, r: &luch_latency::tone::Report) -> usize {
+        if ms < 5.0 {
+            0
+        } else {
+            r.events.len()
+        }
+    }
+
+    fn have_opus() -> bool {
+        let ok = crate::opus::Encoder::new(RATE, 2).is_ok();
+        if !ok {
+            eprintln!("no libopus here: the Opus tests are skipped");
+        }
+        ok
+    }
+
+    /// Runs `check` for each length, every result printed, and fails with all that failed.
+    fn each(lengths: &[f64], check: impl Fn(f64) -> Result<String, String>) {
+        let mut bad = Vec::new();
+        for &ms in lengths {
+            match check(ms) {
+                Ok(line) => eprintln!("{line}"),
+                Err(line) => {
+                    eprintln!("FAILED {line}");
+                    bad.push(line);
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    fn short(s: &Stats) -> String {
+        format!(
+            "plc {} late {} repaired {} underruns {} resyncs {} skipped {} dropped {} repeated {} target {:.1} ms \
+             jitter {:.1} ms",
+            s.plc,
+            s.late,
+            s.repaired,
+            s.underruns,
+            s.resyncs,
+            s.overflow_dropped,
+            s.dropped,
+            s.repeated,
+            s.target_ms,
+            s.jitter_ms
+        )
+    }
+
+    /// A little jitter and a clock 100 ppm off: each length plays the tone untouched, every packet in its turn, at
+    /// the same wait (the jitter, the card's 5 ms and the margin: never a packet's length more).
+    #[test]
+    fn opus_of_any_frame_length_plays_a_clean_tone() {
+        if !have_opus() {
+            return;
+        }
+        each(&OPUS_MS, |ms| {
+            let net = Net {
+                jitter_us: 2_000.0,
+                ..STEADY
+            };
+            let (x, s) = simulate_as(20.0, 100.0, net, Codec::Opus, ms);
+            let r = analyse(&x);
+            let line = format!("{ms} ms: {} | {}", r.summary(), short(&s));
+            // At the start, the packets that waited too long go (300 ms of them): after that, every one in its turn.
+            let ok = heard(ms, &r) == 0
+                && (s.plc, s.late, s.underruns, s.resyncs) == (0, 0, 0, 0)
+                && (s.overflow_dropped as f64) * ms <= 300.0
+                // 100 ppm: about 96 samples dropped in 20 s. With 60 ms packets the 2 s of jitter are 33 arrivals,
+                // whose 95th percentile is nearly their latest: the target rises by a few ms, taken up by repeats.
+                && s.dropped < 150
+                && s.repeated < if ms < 60.0 { 10 } else { 200 }
+                && s.target_ms < s.jitter_ms + 7.5;
+            if ok {
+                Ok(line)
+            } else {
+                Err(line)
+            }
+        });
+    }
+
+    /// PCM in other lengths than the senders' 5 ms (2.5 and 10 ms) plays as cleanly.
+    #[test]
+    fn pcm_of_other_lengths_plays_a_clean_tone() {
+        each(&[2.5, 10.0], |ms| {
+            let net = Net {
+                jitter_us: 2_000.0,
+                ..STEADY
+            };
+            let (x, s) = simulate_as(10.0, -100.0, net, Codec::Pcm, ms);
+            let r = analyse(&x);
+            let line = format!("{ms} ms: {} | {}", r.summary(), short(&s));
+            let ok = r.events.is_empty() && (s.plc, s.underruns, s.resyncs) == (0, 0, 0);
+            if ok {
+                Ok(line)
+            } else {
+                Err(line)
+            }
+        });
+    }
+
+    /// Jitter of up to 20 ms (most packets within a few ms, as on a quiet Wi-Fi) and a clock 200 ppm off: every
+    /// packet in its turn, no click. Then netem's pareto jitter (5 ms ± 10 ms, up to 45, each packet on its own, so
+    /// reordered too): 1 to 2.5 % of the packets later than the target allowed (as with 5 ms ones), never dry, never
+    /// a jump, no noise.
+    /// A late 5 ms packet's concealment is not heard; a longer one's may be (a step of phase, a dip past 20 ms).
+    #[test]
+    fn opus_of_any_frame_length_rides_out_jitter() {
+        if !have_opus() {
+            return;
+        }
+        each(&OPUS_MS, |ms| {
+            let net = Net {
+                jitter_us: 5_000.0,
+                ..STEADY
+            };
+            let (x, s) = simulate_as(30.0, 200.0, net, Codec::Opus, ms);
+            let r = analyse(&x);
+            let line = format!("{ms} ms: {} | {}", r.summary(), short(&s));
+            // A few concealed at the start at most, while the target grows past the first arrivals' jitter (with long
+            // packets, stretches of a lag or two that bring the sound to it).
+            let ok = heard(ms, &r) == 0 && s.plc <= 3 && (s.underruns, s.resyncs) == (0, 0);
+            if ok {
+                Ok(line)
+            } else {
+                Err(line)
+            }
+        });
+        each(&OPUS_MS, |ms| {
+            let net = Net {
+                pareto: true,
+                ..STEADY
+            };
+            let (x, s) = simulate_as(30.0, 200.0, net, Codec::Opus, ms);
+            let r = analyse(&x);
+            let line = format!("pareto {ms} ms: {} | {}", r.summary(), short(&s));
+            let sent = 30_000.0 / ms;
+            let noise = r
+                .events
+                .iter()
+                .filter(|e| matches!(e.kind, luch_latency::tone::Kind::Noise))
+                .count();
+            let ok = (ms < 5.0 || noise == 0 && (ms > 5.0 || r.events.is_empty()))
+                && (s.underruns, s.resyncs) == (0, 0)
+                && (s.plc as f64) < sent * 0.03;
+            if ok {
+                Ok(line)
+            } else {
+                Err(line)
+            }
+        });
+    }
+
+    /// 2 % lost with 2 ms of jitter, with copies and without. Without, each loss is concealed for the packet's own
+    /// length, never noise or a stall: with 5 ms packets unheard, with 10 ms a step of phase under 0.1 rad now and
+    /// then; with 20 ms and more, steps up to 0.1 to 0.3 rad and dips, as libopus itself takes 10 to 40 ms to come
+    /// back after a gap in long frames. With copies (n−2 and n−4, n−1 and n−2, n−1, as senders put them in),
+    /// all but a few are played from their copies, and the tone is clean at every length.
+    #[test]
+    fn opus_of_any_frame_length_conceals_or_repairs_losses() {
+        if !have_opus() {
+            return;
+        }
+        each(&OPUS_MS, |ms| {
+            let net = |red| Net {
+                loss: 0.02,
+                jitter_us: 2_000.0,
+                red,
+                ..STEADY
+            };
+            let (x, without) = simulate_as(60.0, 100.0, net(false), Codec::Opus, ms);
+            let (y, with) = simulate_as(60.0, 100.0, net(true), Codec::Opus, ms);
+            let (r, q) = (analyse(&x), analyse(&y));
+            let line = format!(
+                "{ms} ms:\n  without {} | {}\n  with {} | {}",
+                r.summary(),
+                short(&without),
+                q.summary(),
+                short(&with)
+            );
+            let noise = |r: &luch_latency::tone::Report| {
+                r.events
+                    .iter()
+                    .filter(|e| matches!(e.kind, luch_latency::tone::Kind::Noise))
+                    .count()
+            };
+            let sent = 60_000.0 / ms;
+            let clean = ms < 5.0
+                || (noise(&r), noise(&q)) == (0, 0)
+                    && (ms > 10.0 || r.worst_phase_rad < 0.1)
+                    && heard(ms, &q) == 0;
+            let ok = clean
+                && [&without, &with]
+                    .iter()
+                    .all(|s| (s.underruns, s.resyncs) == (0, 0))
+                // About 2 % of the packets lost, each concealed once.
+                && (without.plc as f64) > sent * 0.01
+                && (without.plc as f64) < sent * 0.04
+                && with.repaired as f64 > sent * 0.01
+                && with.plc * 5 < without.plc;
+            if ok {
+                Ok(line)
+            } else {
+                Err(line)
+            }
+        });
+    }
+
+    /// The network 30 ms quicker all at once, with packets longer than that: the playout is too late by less than a
+    /// packet, so that much of the next one is left out (behind a fade), where a skip of whole packets would leave
+    /// out none or 40 ms. Never a stall.
+    #[test]
+    fn a_jump_shorter_than_a_packet_leaves_out_part_of_one() {
+        if !have_opus() {
+            return;
+        }
+        for ms in [40.0, 60.0] {
+            let net = Net {
+                jitter_us: 1_000.0,
+                step: (5.0, 30_000.0),
+                ..STEADY
+            };
+            let (x, s) = simulate_as(15.0, 0.0, net, Codec::Opus, ms);
+            let r = analyse(&x);
+            let name = format!("{ms} ms: {} {s:?}", r.summary());
+            eprintln!("{name}");
+            assert_eq!((s.underruns, s.plc), (0, 0), "{name}");
+            assert!(s.resyncs <= 1, "{name}");
+            assert!(r.events.len() <= 3, "{name}");
+        }
     }
 }
 

@@ -180,7 +180,9 @@ impl Session {
                 }
                 let rate = a.get("rate").and_then(Value::as_u64).unwrap_or(48_000) as u32;
                 let ch = a.get("channels").and_then(Value::as_u64).unwrap_or(2) as u32;
-                Some(Audio::new(codec, rate, ch.clamp(1, 2), &p.media)?)
+                // The sender's frame length (PROTOCOL.md 4, audio): Mac senders send 20 ms, luchd 5 ms.
+                let frame_ms = a.get("frame_ms").and_then(Value::as_f64).unwrap_or(5.0);
+                Some(Audio::new(codec, rate, ch.clamp(1, 2), frame_ms, &p.media)?)
             }
             None => None,
         };
