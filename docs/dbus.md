@@ -68,8 +68,12 @@ size, until `StopMirror`; `Stats`' `receiver` part then has `way` `airplay-mirro
 `wireless`, `lg`, `fixed`: `LUCH_AIRPLAY_LATENCY`), `video_lead_ms`, `audio_lead_ms`, `fps`, `mbps`, `frames`,
 `dropped`, `keyframes_asked`, `feedback`. A device that mirrors only with FairPlay (an Apple TV 3, a Roku, a receiver
 app) answers `NotSupported` in words, as does a speaker. `Cast` plays a video, a song or a link there (the play
-queue, or `/play` on older Apple TVs; a photo with `/photo` where it takes it, else `NotSupported`), its state as
-`MediaStateChanged` and `MediaCommand` as for a Chromecast (no subtitle or track choice). `Connect` is refused: there
+queue, or `/play` on older Apple TVs; a photo with `/photo` where it takes it, else mirrored as a still picture that
+`photo_index`/`next`/`prev` turn), its state as `MediaStateChanged` and `MediaCommand` as for a Chromecast (subtitle
+and sound track choice only for HLS streams, whose renditions it reads: a file has no `tracks`). Its `stopped`
+carries the TV's `reason` and a `detail` in words; a mirroring the device ended says its reason in the same way
+(`MirrorFailed` when it went away or failed). For `monitor`/`window`/`virtual` the mirroring session starts at the
+first picture, however long the screen-sharing dialog takes. `Connect` is refused: there
 is nothing to connect to first. A TV that speaks DLNA or Cast and AirPlay is one row named by the better way; `Mirror`
 on it goes over AirPlay. A device of its Home's people only (`acl` 1) answers `AccessDenied` saying to allow everyone
 on the same network.

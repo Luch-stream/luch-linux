@@ -241,7 +241,11 @@ Screen mirroring as tvpipe's spec describes it for devices that pair the HomeKit
 7. **Timing** is NTP: the device asks our clock; each picture is stamped with the moment it was captured (the encoder
    says how long it took, the `host` field of luchd's media header) plus the profile's lead.
 8. **The end**: `TEARDOWN` with an empty dictionary (an LG restarts its AirPlay service on one without a body); an
-   Apple TV that closes the connection instead has ended it too.
+   Apple TV that closes the connection instead has ended it too. Why it ended (`screen.rs` `End`) is said as a
+   receiver's `stop` says it: `reason` `sender` (we stopped it), `receiver` (the events connection closed: the TV's
+   remote, or another sender took it over; `detail` names the device's last event when it sent one), `gone` (the
+   connection failed) or `error` (the device stopped taking the picture, or refused the session); `gone` and `error`
+   are told as `MirrorFailed`, and `Report`'s last numbers carry `ended` `{reason, detail}`.
 
 **Latency profiles** (`LUCH_AIRPLAY_LATENCY`: `low`, `normal`, `wireless` or a number of ms; else automatic): the
 leads Apple's senders use, picture/sound: `low` 40/50 ms, `normal` 75/85 ms (a wired link), `wireless` 100/170 ms
@@ -256,6 +260,13 @@ on a TV.
 
 **The volume** at the start follows the reference sender's policy (tvpipe §8.9): an Apple TV keeps its own unless it
 says nothing (-20 dB) or is at the bottom (-27 dB); a TV of another maker that says its volume keeps it.
+
+**Starting at the first picture**: for `monitor`, `window` and `virtual` the person may spend a while in the
+screen-sharing dialog, and a device given a session and no picture gives up. So luchd pairs when asked (a code or a
+password to type is said at once) but sets the session up only when the first picture exists (`screen::serve`): the
+link made then is used while it is under 15 s old, else a new one is made; a stop before any picture ends it with
+nothing sent. The size told is the one the device's announced `/info` gives, which the encoder is set up for.
+`fast` has its picture at once and starts the session at once.
 
 **In luchd** (`main.rs` `start_airplay_screen`): the same capture and VA-API encoder as for a Luch receiver
 (`fast`, `monitor`, `window`, `virtual`), H.264, `mirror::run` with its media handed over as to a web receiver; a
@@ -280,11 +291,28 @@ Chromecast or a DLNA TV does:
   `stopped` (`sender`, `receiver`). A TV that asks us to fetch a link for it (`unhandledURL`) gets its bytes.
 - **`/play`** (feature 0 without 49, older Apple TVs, and the fallback where the queue is refused): `POST /play`,
   `/rate`, `/scrub`, `/stop` and `GET /playback-info` once a second, on the same connection as HTTP/1.1.
-- `media_cmd`: `play`, `pause`, `toggle`, `seek`, `skip`, `rate`, `state`; subtitles and sound tracks are chosen with
-  the TV's remote (the queue's `selectedMediaArray` is not sent yet).
-- **Photos**: `PUT /photo` with the JPEG where the device has feature 1 and takes it. Otherwise `Cast` answers
-  `NotSupported` ("it shows no photos by link: show it on this screen and mirror"). Mirroring a still picture by
-  itself is not built: a photo goes to such a device by opening it here and mirroring.
+- `media_cmd`: `play`, `pause`, `toggle`, `seek`, `skip`, `rate`, `state`, and `sub`/`audio` for an HLS stream.
+- **Subtitles and sound tracks**: AirPlay tells a sender no tracks (`playbackInfo` has none), and the play queue
+  picks one only by naming a rendition of an HLS master playlist (`setProperty selectedMediaArray` on the item, each
+  entry `MediaSelectionOptionsMediaType` `sbtl` or `soun`, its name, language and place among its kind; as
+  dart_cast does). So for an HLS link luchd reads the master playlist itself and tells its `#EXT-X-MEDIA`
+  renditions as `media_state` `tracks` (`audio`/`sub`, ids `a0`, `s1`, ... in the playlist's order, `label` its
+  `NAME`, `lang` its `LANGUAGE`); `{"do":"sub","id":"s0"}` (or `null`: off) and `{"do":"audio","id":"a1"}` send the
+  array with both choices, `sel` says them. A file (MP4, MKV) has no `tracks` at all, and `sub`/`audio` answer that
+  this TV lets a sender choose them only in an HLS stream: its own player's menu (the remote) chooses there.
+  Subtitles chosen this way were seen working on TVs by dart_cast's authors; the sound's `soun` is the same form and
+  not yet seen on a device.
+- **Why it stopped**: `stopped`'s `reason` is `receiver` with a `detail` in words when the TV stopped it (its
+  `playbackState` `stopped` with the reason it gives, `itemFailedToPlayToEnd` with its error's words, the events
+  connection closing), `gone` when the TV went away, `ended`, `sender` or `replaced` as for any TV.
+- **Photos**: `PUT /photo` with the JPEG where the device has feature 1 and takes it. Any other photo (a device
+  without `/photo`, or a PNG, HEIC, WebP) is **mirrored as a still** (`airplay/still.rs`): the original is read by
+  luchd, turned upright by its EXIF orientation (`videoflip`), fitted into the device's screen with bars
+  (`videoscale add-borders`, at most 1920×1080), and sent as one H.264 IDR picture made here of `I_PCM` macroblocks
+  (the samples as they are: no encoder needed, exact, every decoder takes it; ffmpeg decodes it to the same bytes),
+  again when the device asks for a keyframe and every 10 s, heartbeats between. `media_state` carries `photos` and
+  `photo_index`; `media_cmd` `{"do":"photo_index","index":n}`, `next` and `prev` turn to another photo of the
+  `Cast`. Needs GStreamer's base and good plugins (`decodebin`, `videoflip`, `videoscale`).
 
 ## FairPlay: what is not done, and why
 
@@ -329,4 +357,12 @@ Screen and links (nothing of this is checked on a device yet), the TV's volume a
    `low` and `wireless`; expect the lead plus about one frame of capture and encode (75-100 ms on a wire).
 5. **A group of AirPlay speakers only**: `luchctl group watch <speaker1>=audio <speaker2>=audio --source audio`,
    with `luchctl in-step on`: this computer and both speakers in step (the microphone of the latency lab).
-6. Note every prompt, every refusal and its words, and the Mac's log for each.
+6. **A photo as a still** on a TV without `/photo` (an LG or Samsung): `luchctl cast <tv> a.jpg b.png c.jpg` (one
+   taken upright on a phone held sideways): upright, fitted with bars; `luchctl media <tv> next`, `prev`; it stays
+   for a minute (keyframes every 10 s); `luchctl stop`.
+7. **Tracks**: an HLS link with several sound and subtitle renditions on the Apple TV: `luchctl media <atv> state`
+   lists them; `sub s0`, `sub off`, `audio a1` change what plays (the sound's `soun` is unverified until here).
+8. **The end's reason**: mirroring, then another phone takes the TV over, then the TV's remote ends it, then the TV
+   is unplugged: `luchctl stats <tv>` after each shows `ended` (`receiver`, `receiver`, `gone`) and the words.
+   `luchctl mirror <tv> window` and wait 30 s in the dialog before choosing: the picture still starts.
+9. Note every prompt, every refusal and its words, and the Mac's log for each.
