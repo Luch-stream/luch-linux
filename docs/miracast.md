@@ -18,7 +18,8 @@ The sink is reached in one of two ways:
    then Miracast, then DLNA (`tv::RANKING`, [other-tvs.md](other-tvs.md)).
 2. **Invited** (MICE, `mice.rs`). We listen on a free TCP port on the address that reaches the sink. We connect to
    the sink's 7250 and send SOURCE_READY: our name (UTF-16LE), that RTSP port, and a random 16-byte source id. RTSP
-   is taken only from the sink's address, within 30 s.
+   is taken only from the sink's address, within 30 s. A sink that closes the 7250 connection instead wants a PIN:
+   see below; luchd remembers that (until it restarts) and goes the secure way at once next time.
 3. **RTSP** (`rtsp.rs`). The source speaks first.
    - M1 OPTIONS with `Require: org.wfa.wfd1.0`; the sink's M2 is answered.
    - M3 GET_PARAMETER asks for the R1 names plus `wfd2_video_formats`, `wfd2_audio_codecs` and
@@ -41,11 +42,37 @@ The sink is reached in one of two ways:
      sends an IDR with its SPS/PPS at once.
    - M16 keep-alive every 20 s, with `Session: <id>;timeout=30`.
    - Once a second a `stats` event (shown under `receiver` in `Stats`).
+   - The sink's PAUSE stops the media (the session stays, `paused` in Stats); its PLAY starts it again from a
+     keyframe asked for at once, pictures before it held back.
 6. **End.**
    - From us (`StopMirror`): SET_PARAMETER `wfd_trigger_method: TEARDOWN`, the sink's TEARDOWN (up to 2 s), then
      STOP_PROJECTION on 7250.
    - From the sink: its TEARDOWN, a closed RTSP connection, or STOP_PROJECTION. The show ends the way a Luch
      receiver's `stop` does.
+
+## A sink that asks for a PIN
+
+MS-MICE's secure way (`mice.rs`, `dtls.rs`), for Windows' "Wireless Display" with "require PIN" on and sinks like it:
+
+1. SESSION_REQUEST with both security options (stream encryption, the sink shows a PIN). The sink shows an
+   8-digit PIN now.
+2. A DTLS 1.2 handshake, each datagram in a SECURITY_HANDSHAKE's token on the 7250 connection. luchd is the client;
+   it offers ECDHE with ECDSA or RSA and AES-128-GCM, answers a cookie and a certificate request, and checks the
+   sink's key exchange signature. Certificates are self-signed on both sides: the PIN is what proves the sink.
+3. Meanwhile the PIN is asked for as a Luch receiver's pairing code is: `Mirror` (or `Connect`, or `luchctl pair
+   <id>`) fails with "... asks for pairing ...", `Pairing(id)` says `{"step":"code","digits":8}`, `PairChanged`
+   tells the front-ends, and `Pair(id, "1234 5678")` hands it over. The GNOME dialog and `luchctl` do this
+   already and run the Mirror again once it is accepted.
+4. PIN_CHALLENGE: SHA-256 of the PIN and our address on that connection (MS-MICE 3.1.5.6.1). The sink's
+   PIN_RESPONSE must carry the same hash made with its own address, or it is not trusted. A wrong PIN ends that
+   connection; the next try shows a new PIN.
+5. SOURCE_READY, STOP_PROJECTION and everything after the handshake have their TLVs sealed as DTLS application data
+   records. Then RTSP as always. The proved connection waits up to 100 s for its Mirror (the sink allows 2 min).
+
+What the spec leaves open, and what we chose (to be checked on a real sink): no cipher suite is named; "the TLVArray
+is encrypted with the DTLS key" is read as DTLS application data in place of the TLVs; and how the key protects RTP
+and UIBC is not defined at all, so the stream itself still goes unencrypted. `dtls::Session::export` gives keying
+material for that once it is known.
 
 ## The stream
 
@@ -59,7 +86,8 @@ anything else.
 | Video | PID 0x1011, stream type 0x1B (H.264) or 0x24 (H.265). AVC video descriptor (profile, level) and the AVC timing and HRD descriptor (0x2A) that Annex D requires. One PES per access unit, an access unit delimiter first, PTS only |
 | LPCM | PID 0x1100, stream type 0x83, PES `private_stream_1` (0xBD) with 2 stuffing bytes, then WFD's 4-byte header `A0 06 00 11` and 10 ms of S16 big-endian stereo at 48 kHz (1920 bytes). PTS 900 apart, counted from the samples. PMT descriptor 0x83 |
 | RTP | payload type 33, 7 TS packets per datagram, one SSRC, sequence without gaps |
-| Rate | a constant 60 pictures a second (the capture repeats the last frame on a still screen), padded with null packets up to 4 Mb/s |
+| Rate | a constant 60 pictures a second: the capture repeats the last frame on a still screen, and a faster screen (120, 144 Hz) is paced down to 60 before encoding (`mirror::Pacer`, luch-kms `--max-fps`). Padded with null packets up to 4 Mb/s |
+| AAC (hook) | for a sink without LPCM: stream type 0x0F on PID 0x1100, one ADTS frame per PES on stream 0xC0. `send::Sender::aac` takes the frames; no AAC encoder is wired in yet |
 
 Clock: the PCR is the computer's monotonic clock. A picture's PTS is its capture time on that clock plus a lead of
 100 ms. A capture that restarts (its running time back at zero) or jumps by more than 2 s is re-anchored, not passed
@@ -102,7 +130,7 @@ Built into the session, for every sink:
 ```json
 {"way": "miracast", "sink": "Living room TV", "agent": "SVDTZ6_5/SEC-UIBC3", "mode": "1920x1080p60",
  "codec": "H264 CBP level 4.2", "sound": "lpcm", "latency_mode": "wfd_sec_low_latency_mode on",
- "idr_requests": 1, "mbps": 6.4, "quirks": ["samsung-sec", "samsung-cbp"], "hdcp_offered": true,
+ "idr_requests": 1, "paused": false, "mbps": 6.4, "quirks": ["samsung-sec", "samsung-cbp"], "hdcp_offered": true,
  "uibc_offered": ["GENERIC", "HIDC"], "stream": {"frames": 3600, "idr": 2, "bytes": 48000000, "nulls": 21000, "audio_pes": 6000, "resyncs": 0}}
 ```
 
@@ -114,6 +142,7 @@ pub trait Reach: Send {
     fn local(&self) -> IpAddr;             // ours on the group's interface
     fn rtsp_port(&self) -> u16 { 7236 }    // what our WFD IE says
     fn invite(&mut self, rtsp: SocketAddr) -> BoxFuture<'_, Result<(), String>>; // nothing to do over P2P
+    fn refused(&mut self) -> BoxFuture<'_, String> { pending }  // the sink said no before connecting
     fn gone(&mut self) -> BoxFuture<'_, String>;  // resolves when the group goes away
     fn end(&mut self) -> BoxFuture<'_, ()>;       // removes the group
 }
@@ -134,7 +163,9 @@ for MICE.
   - an R2 sink with H.265 at 4K60;
   - the WFD spec's example, and broken answers.
 - `fake_sink.rs` is a sink as strict as a TV:
-  - MICE: it checks SOURCE_READY's TLVs.
+  - MICE: it checks SOURCE_READY's TLVs. Set to ask for a PIN, it closes a plain SOURCE_READY, wants
+    SESSION_REQUEST with both options, runs the DTLS server side (a cookie round, a certificate request split into
+    two fragments), checks our PIN hash, proves its own, and opens SOURCE_READY and STOP_PROJECTION sealed.
   - RTSP client: CSeq, Require and Public in M1/M2, Content-Type, and that M4 names one mode, profile and level it
     offered, our port back, `content_protection none`. It checks the Session in M6/M7 and answers 454 to an M16
     without the timeout. Optionally it refuses R2 names or M16, or acts as a Samsung.
@@ -146,23 +177,27 @@ for MICE.
   - the sink's TEARDOWN and its STOP_PROJECTION;
   - the R1 retry;
   - M16 with the session and its timeout, and stopped when refused;
-  - a sink that never connects.
+  - a sink that never connects;
+  - a PIN sink: the plain way refused, the PIN (with and without a client certificate) opening a sealed session to
+    the end, a wrong PIN refused with words, and Pair's code reaching the sink (`main.rs` test);
+  - the sink's PAUSE and PLAY: stats say paused, PLAY asks for a keyframe.
+- `dtls.rs`: the PRF against its test vector, handshakes both ways agreeing on keys, a broken record or signature
+  refused. `mice.rs`: the PIN hashes and PIN_CHALLENGE of MS-MICE 3.1.5.6.1 and 4.6 byte for byte.
+- The sender: a paused stream sends nothing and resumes at a keyframe; AAC frames laid out as ADTS PES with a
+  canned frame; a 144 Hz screen paced to 60 (`mirror::tests`).
 - The sender over loopback: a second of 60 fps and sound keeps every timing rule; a restarted capture does not send
   the stream back in time.
 
 ## Not done
 
-- **MICE security**: the DTLS handshake and PIN (SECURITY_HANDSHAKE, SESSION_REQUEST, PIN_CHALLENGE). A sink set
-  to require a PIN or encryption refuses us. Windows' "Wireless Display" asks for a PIN only when set to.
+- **Stream encryption** after a PIN: MS-MICE does not say how the DTLS key protects RTP or UIBC, so the stream
+  goes in the clear. A sink that insists may show nothing; the first real PIN sink will tell.
 - **HDCP**: never; a sink that insists shows nothing. `hdcp_offered` says when a sink offers it.
 - **UIBC** (the TV's remote or touch back to the computer): not offered; `uibc_offered` shows what the sink has.
-- **AAC**: there is no AAC encoder here, so a sink without LPCM gets the picture only.
-- **Above 60 Hz**: on a 120/144 Hz screen the capture may hand out more than 60 pictures a second; they go out as
-  they come (the PTS stay right, the rate does not).
-- **PAUSE** from the sink is answered but ignored; the TV's own mode changes (`microsoft_format_change_capability`)
-  are not used.
-- **Mixed rows in GNOME**: the menu offers mirroring to `miracast:` rows. A row named by DLNA whose address also has
-  MICE mirrors over Miracast through `Mirror`, but the menu only offers it once `Devices`' `mirror` is read there.
+- **AAC**: no encoder here (another branch brings AAC-LC); until then a sink without LPCM gets the picture only.
+- The TV's own mode changes (`microsoft_format_change_capability`) are not used.
+- **Mixed rows in GNOME**: `Devices` lists every way with what it does, and `Mirror(<miracast id>)` mirrors over
+  Miracast even on a Cast or Luch row; the menu offering that per way comes with the transport menu.
 - **Wi-Fi Direct**: another branch, through `Reach`.
 
 ## Real-device test plan
@@ -171,9 +206,12 @@ None of this has met real hardware yet. Mirror with `luchctl mirror <id> fast`, 
 `journalctl --user -u luchd`.
 
 1. **Windows 11 as a MICE sink**. Install the optional feature "Wireless Display" and open the "Connect" app;
-   leave "require PIN" off. `luchctl list` shows it as `miracast`. Mirror. Expect a picture within 3 s, sound, and
+   first with "require PIN" off. `luchctl list` shows it as `miracast`. Mirror. Expect a picture within 3 s, sound, and
    `microsoft-latency` with `latency_mode` `microsoft low`. Then end the session from the Connect app
    (STOP_PROJECTION or TEARDOWN): luchd must stop cleanly. Leave it running for 5 minutes (M16 accepted).
+   Then turn "require PIN" on: the first Mirror must close (logged "refused the invitation"), the PIN dialog
+   opens, the PIN on the PC's screen is accepted, and the picture comes. Note whether it shows a picture at all
+   with the stream unencrypted, and whatever Windows logs; try a wrong PIN once.
 2. **Samsung TV** (Tizen; MICE where the model has it, or Wi-Fi Direct once built): `samsung-sec`, CBP,
    `wfd_sec_low_latency_mode on`, the full screen when Multi View is on. Hold a still screen for 60 s: no teardown.
    Then 5 minutes: no 454.
@@ -203,3 +241,6 @@ Nothing was copied; the code is written from the specs and the facts below.
 - gnome-network-displays (GPL-3.0): reference behaviour only; no code.
 - sway-miracast (MPL-2.0): the Samsung HG50BU800's M3 answer and Samsung's quirks. Facts only; no files.
 - rokast (MIT): a Roku's M3 answer.
+- miracast-mice (Apache-2.0): the shape of a DTLS 1.2 client and server for MICE's security tokens (one suite,
+  self-signed P-256 certificates, a sans-I/O handshake). Rewritten in Rust; RFC 5246, 5288, 5289 and 6347 for the
+  details. Its reading of "sealed TLVs" as DTLS application data is the one taken here too.

@@ -53,7 +53,9 @@ only mirror ([miracast.md](miracast.md)).
 Such a TV plays media and photos (the first picture), with subtitles where it reads them; it cannot show documents
 or open its YouTube app from here (`Connect` fails with `NotSupported`). `Mirror` goes over the TV's best way that
 mirrors (`mirror` in `Devices`: Miracast for now; the `audio` source is not offered there); without one it fails
-with `NotSupported`. Its state comes
+with `NotSupported`. A Miracast sink set to ask for a PIN is paired like a Luch receiver: `Mirror` (or `Connect`)
+fails with "... asks for pairing ...", `Pairing` says `"digits": 8`, `Pair(id, pin)` with the 8 digits it shows,
+then `Mirror` again ([miracast.md](miracast.md#a-sink-that-asks-for-a-pin)). Its state comes
 as `media_state` in `MediaState`/`MediaStateChanged` like a Luch receiver's, polled once a second over DLNA. Its
 volume can be set with `SetVolume` while it plays for us.
 
@@ -80,7 +82,8 @@ Every row of `Receivers` as JSON, with how luchd reaches it: `id`, `name`, `mode
 `cast`, `dlna`, `miracast`: the way used), `can` (what that way does: `mirror`, `media`, `photo`, `doc`, `apps`,
 `volume`, `subs`, `rate`), `control_ms` (about how long a command takes to show on the TV), `mirror` (the kind of the
 way `Mirror` uses, or `null` when the TV cannot mirror; it may differ from `kind`) and `transports` (every way to
-this TV, best first, as `{"kind","id"}`).
+this TV, best first, as `{"kind","id","can","control_ms"}`). `Mirror` with a way's own id from `transports` uses
+that way when it mirrors (a Cast or Luch TV that is a Miracast sink too).
 
 ```json
 [{"id": "cast:1c4f…", "name": "Living room TV", "model": "Chromecast", "address": "192.168.1.41", "kind": "cast",
@@ -172,6 +175,9 @@ The code shown on a receiver that asked for pairing, as typed (six digits, space
 check it digit by digit and pin each other's certificate; returns the `welcome`, and the receiver is connected. A
 wrong code ends this pairing (the TV shows a new code on the next `Connect`). Errors read as they are meant to be
 shown: "wrong code …", "Living room TV refused the connection", "… ignores this computer for 59 min".
+
+For a Miracast sink (`Pairing` says `"digits": 8`) it is the PIN on the sink's screen; it returns
+`{"t":"pin","accepted":true}`, and the next `Mirror` uses the proved connection. A wrong PIN fails with "wrong PIN …".
 
 ### `Pairing(s id) → s`
 
