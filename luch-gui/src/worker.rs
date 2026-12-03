@@ -359,13 +359,15 @@ async fn sender(luchd: &LuchProxy<'static>, events: &Events) {
     }
 }
 
-/// A receiver's sound and codec, and the sizes worth offering it.
+/// A receiver's sound and codec, the sizes worth offering it and whether it plays in step.
 async fn receiver(luchd: &LuchProxy<'static>, id: String, events: &Events) {
     let settings = async {
+        let capabilities = luchd.capabilities(&id).await?;
         Ok::<_, zbus::Error>(ReceiverSettings {
             audio: luchd.get_audio(&id).await?,
             codec: luchd.get_codec(&id).await?,
-            sizes: sizes::offered(&luchd.capabilities(&id).await?),
+            sizes: sizes::offered(&capabilities),
+            in_step: receivers::plays_in_step(&capabilities),
         })
     };
     match settings.await {

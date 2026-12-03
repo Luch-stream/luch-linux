@@ -60,6 +60,17 @@ impl From<Row> for Receiver {
     }
 }
 
+/// Whether a receiver can play in step with others (`MirrorGroup`), from its `Capabilities`, as luchd decides it:
+/// `None` while it has never been connected and its welcome is not known.
+pub fn plays_in_step(capabilities: &str) -> Option<bool> {
+    let welcome: serde_json::Value = serde_json::from_str(capabilities).unwrap_or_default();
+    if welcome.as_object().is_none_or(|w| w.is_empty()) {
+        return None;
+    }
+    let sync = &welcome["sync"];
+    Some(sync["v"].as_u64().is_some_and(|v| v >= 1) && sync["clock"] == true)
+}
+
 /// Puts what `Devices` (a JSON array) says each receiver can do into the rows.
 pub fn with_devices(mut receivers: Vec<Receiver>, devices: &str) -> Vec<Receiver> {
     let devices: serde_json::Value = serde_json::from_str(devices).unwrap_or_default();
@@ -133,6 +144,21 @@ mod tests {
     fn without_devices_a_luch_receiver_can_everything() {
         let r = with_devices(vec![Receiver::from(row("tv", "TV", "", false))], "[]");
         assert!(r[0].can_mirror() && r[0].able("doc"));
+    }
+
+    #[test]
+    fn playing_in_step_is_in_the_welcome() {
+        assert_eq!(plays_in_step("{}"), None);
+        assert_eq!(plays_in_step(""), None);
+        assert_eq!(
+            plays_in_step(r#"{"sync":{"v":1,"clock":true}}"#),
+            Some(true)
+        );
+        assert_eq!(
+            plays_in_step(r#"{"sync":{"v":1,"clock":false}}"#),
+            Some(false)
+        );
+        assert_eq!(plays_in_step(r#"{"hw":{}}"#), Some(false));
     }
 
     #[test]

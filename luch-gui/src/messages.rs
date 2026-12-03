@@ -41,6 +41,8 @@ pub struct ReceiverSettings {
     /// `auto`, `avc`, `hevc` or `av1`.
     pub codec: String,
     pub sizes: Vec<(u32, u32)>,
+    /// Whether it can play in step with others; `None` until it has been connected once.
+    pub in_step: Option<bool>,
 }
 
 /// The settings of this computer that luchd keeps.

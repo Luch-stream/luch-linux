@@ -125,6 +125,7 @@ mod tests {
             audio: "auto".into(),
             codec: "auto".into(),
             sizes: Vec::new(),
+            in_step: None,
         };
         m.apply(Event::Receiver("tv".into(), settings), t);
         assert_eq!(
