@@ -27,7 +27,7 @@ use std::{
 
 use serde_json::{json, Value};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::AsyncReadExt,
     net::{TcpStream, UdpSocket},
     sync::{mpsc, oneshot},
 };
@@ -68,6 +68,10 @@ pub struct Target {
     pub ifname: Option<String>,
     pub proto: Proto,
     pub flags: u64,
+    /// Its feature bits as announced (mod.rs `F_*`): what it plays, and how it pairs.
+    pub features: u64,
+    /// TXT `acl` 1: the Home app lets only the people of its home use it ("Allow Speaker & TV Access").
+    pub home_only: bool,
     /// RAOP: `pw=true`.
     pub password: bool,
     /// RAOP: an AirPort that wants `auth-setup` before `ANNOUNCE`.
@@ -142,6 +146,12 @@ impl From<String> for Fail {
 pub const REFUSED_WORDS: &str = "on a Mac, set System Settings > General > AirDrop & Handoff > AirPlay Receiver > \
 \"Allow AirPlay for\" to \"Anyone on the Same Network\" or \"Everyone\"; on a TV or speaker, allow AirPlay from \
 everyone in its AirPlay settings (or in the Home app)";
+
+/// A device whose Home allows only the people of the home (TXT `acl` 1): it answers 403 to everything else.
+pub const HOME_ONLY_WORDS: &str =
+    "it lets only the people of its Apple Home use it: allow everyone on the same network (in the Home app, its \
+\"Allow Speaker & TV Access\" set to \"Everyone\" or \"Anyone on the Same Network\"; on a TV, its AirPlay \
+settings)";
 
 fn code_fail(code: u16, what: &str) -> Fail {
     match code {
@@ -259,13 +269,19 @@ pub async fn pair_with_password(t: &Target, password: &str) -> Result<hap::Pairi
     finish_setup(&mut c, &m2, password.as_bytes()).await
 }
 
-/// Transient pair-setup: the session's secret.
-async fn transient(c: &mut rtsp::Client) -> Result<Vec<u8>, Fail> {
-    let m2 = post_tlv(c, "/pair-setup", &hap::setup_m1(true), "4")
+/// Transient pair-setup: the session's secret. `X-Apple-HKP` 4 as Apple's senders use with Apple devices; a TV of
+/// another maker (feature 26 or 51) takes only 3 (tvpipe's spec, appendix A).
+async fn transient(c: &mut rtsp::Client, t: &Target) -> Result<Vec<u8>, Fail> {
+    let hkp = if super::third_party(t.features) {
+        "3"
+    } else {
+        "4"
+    };
+    let m2 = post_tlv(c, "/pair-setup", &hap::setup_m1(true), hkp)
         .await?
         .body;
     let (setup, m3) = hap::Setup::m3(&m2, hap::TRANSIENT_CODE).map_err(classify)?;
-    let m4 = post_tlv(c, "/pair-setup", &m3, "4").await?.body;
+    let m4 = post_tlv(c, "/pair-setup", &m3, hkp).await?.body;
     setup.m4(&m4).map_err(classify)
 }
 
@@ -317,7 +333,7 @@ pub struct Session {
     control: UdpSocket,
     timing: UdpSocket,
     their_control: SocketAddr,
-    events: Option<(TcpStream, hap::Channel)>,
+    events: Option<Events>,
     clock: rtp::Clock,
     ssrc: u32,
     seq0: u16,
@@ -368,9 +384,79 @@ fn answer_plist(r: &rtsp::Message, what: &str) -> Result<Plist, Fail> {
     plist::decode(&r.body).map_err(|e| Fail::Other(format!("{what}: {e}")))
 }
 
+/// An AirPlay 2 connection ready for a session: paired (or verified), sealed from now on, with what the device said
+/// of itself in `GET /info` before.
+pub struct Link {
+    pub rtsp: rtsp::Client,
+    /// The shared secret of the pairing: the keys of everything after it come from it.
+    pub secret: Vec<u8>,
+    /// The device's `/info`, asked before pairing (an empty dictionary when it had none).
+    pub info: Plist,
+    /// "paired" or "transient".
+    pub how: &'static str,
+}
+
+impl Link {
+    /// The device's feature bits: its `/info`, else what it announced.
+    pub fn features(&self, t: &Target) -> u64 {
+        self.info
+            .get("features")
+            .and_then(Plist::as_bits)
+            .unwrap_or(t.features)
+    }
+}
+
+/// Connects to an AirPlay 2 device and pairs as it asks: a kept pairing (pair-verify), else transient pairing, else
+/// it asks for its code or its password (`Fail::Code`, `Fail::Password`).
+pub async fn link(t: &Target, auth: &Auth) -> Result<Link, Fail> {
+    let mut c = connect(t).await?;
+    let r = c.request("GET", Some("/info"), &[], None, &[]).await?;
+    let info = plist::decode(&r.body).unwrap_or(Plist::Dict(Vec::new()));
+    let flags = info
+        .get("statusFlags")
+        .and_then(Plist::as_u64)
+        .unwrap_or(t.flags);
+    if flags & SF_BUSY != 0 {
+        return Err(Fail::Busy);
+    }
+    let (secret, how) = match auth {
+        Auth::Paired(p) => (verify(&mut c, p).await?, "paired"),
+        _ if t.home_only => return Err(Fail::Refused(HOME_ONLY_WORDS.into())),
+        _ if flags & SF_PASSWORD != 0 => return Err(Fail::Password),
+        _ if flags & SF_PIN != 0 => return Err(Fail::Code(Box::new(PendingCode::start(t).await?))),
+        _ => match transient(&mut c, t).await {
+            Ok(s) => (s, "transient"),
+            // A device that wants to be paired once (an Apple TV, a Mac for its own user) may show a code.
+            Err(Fail::Refused(_)) if flags & SF_ONE_TIME_PAIRING != 0 => {
+                return Err(match PendingCode::start(t).await {
+                    Ok(p) => Fail::Code(Box::new(p)),
+                    Err(Fail::Refused(_)) | Err(Fail::Other(_)) => {
+                        Fail::Refused(REFUSED_WORDS.into())
+                    }
+                    Err(e) => e,
+                });
+            }
+            Err(e) => return Err(e),
+        },
+    };
+    c.seal(&secret);
+    Ok(Link {
+        rtsp: c,
+        secret,
+        info,
+        how,
+    })
+}
+
 impl Session {
     pub async fn start(t: &Target, auth: &Auth, o: &Options) -> Result<Session, Fail> {
-        let c = connect(t).await?;
+        let (c, secret) = match t.proto {
+            Proto::AirPlay2 => {
+                let l = link(t, auth).await?;
+                (l.rtsp, Some((l.secret, l.how)))
+            }
+            Proto::Raop => (connect(t).await?, None),
+        };
         let local = c.local.ip();
         let udp = || udp_near(local, t.ifname.as_deref()).map_err(|e| Fail::Other(e.to_string()));
         let (control, timing, data) = (udp()?, udp()?, udp()?);
@@ -398,9 +484,12 @@ impl Session {
             how: "",
             rtsp: c,
         };
-        match t.proto {
-            Proto::AirPlay2 => s.start_ap2(t, auth, control_port, timing_port).await?,
-            Proto::Raop => s.start_raop(t, auth, control_port, timing_port).await?,
+        match secret {
+            Some((secret, how)) => {
+                s.how = how;
+                s.start_ap2(t, &secret, control_port, timing_port).await?
+            }
+            None => s.start_raop(t, auth, control_port, timing_port).await?,
         }
         if let Some(v) = o.volume {
             s.level = v.clamp(0.0, 100.0);
@@ -412,49 +501,10 @@ impl Session {
     async fn start_ap2(
         &mut self,
         t: &Target,
-        auth: &Auth,
+        secret: &[u8],
         control_port: u16,
         timing_port: u16,
     ) -> Result<(), Fail> {
-        let info = self
-            .rtsp
-            .request("GET", Some("/info"), &[], None, &[])
-            .await?;
-        let flags = plist::decode(&info.body)
-            .ok()
-            .and_then(|p| p.get("statusFlags").and_then(Plist::as_u64))
-            .unwrap_or(t.flags);
-        if flags & SF_BUSY != 0 {
-            return Err(Fail::Busy);
-        }
-        let secret = match auth {
-            Auth::Paired(p) => {
-                self.how = "paired";
-                verify(&mut self.rtsp, p).await?
-            }
-            _ if flags & SF_PASSWORD != 0 => return Err(Fail::Password),
-            _ if flags & SF_PIN != 0 => {
-                return Err(Fail::Code(Box::new(PendingCode::start(t).await?)))
-            }
-            _ => match transient(&mut self.rtsp).await {
-                Ok(s) => {
-                    self.how = "transient";
-                    s
-                }
-                // A device that wants to be paired once (an Apple TV, a Mac for its own user) may show a code.
-                Err(Fail::Refused(_)) if flags & SF_ONE_TIME_PAIRING != 0 => {
-                    return Err(match PendingCode::start(t).await {
-                        Ok(p) => Fail::Code(Box::new(p)),
-                        Err(Fail::Refused(_)) | Err(Fail::Other(_)) => {
-                            Fail::Refused(REFUSED_WORDS.into())
-                        }
-                        Err(e) => e,
-                    });
-                }
-                Err(e) => return Err(e),
-            },
-        };
-        self.rtsp.seal(&secret);
         // The audio's key: our own, for this session (the device learns it inside the sealed SETUP).
         let shk = hap::random::<32>();
         self.key = Some(shk);
@@ -490,7 +540,7 @@ impl Session {
             .and_then(Plist::as_u64)
             .filter(|p| *p > 0)
         {
-            self.events = events(&self.rtsp, port as u16, &secret, t).await;
+            self.events = Events::connect(&self.rtsp, port as u16, secret, t).await;
         }
         let r = self.rtsp.request("RECORD", None, &[], None, &[]).await?;
         if r.code() != 200 {
@@ -705,7 +755,6 @@ impl Session {
         let mut tbuf = [0u8; 128];
         let mut cbuf = [0u8; 128];
         let mut events = self.events.take();
-        let mut ebuf = vec![0u8; 4096];
         let why = loop {
             tokio::select! {
                 c = pcm.recv() => match c {
@@ -745,8 +794,8 @@ impl Session {
                         Err(e) => break format!("the device went away: {e}"),
                     }
                 },
-                n = read_events(&mut events, &mut ebuf, &self.name) => {
-                    if !n { events = None; }
+                Some(m) = next_event(&mut events) => {
+                    eprintln!("[luchd] {}: AirPlay event {}", self.name, m.start);
                 },
                 a = asks.recv() => match a {
                     Some((Ask::Stop, reply)) => {
@@ -821,59 +870,102 @@ impl Session {
     }
 }
 
-/// Reads what the device says on the events connection and answers each request with 200; false once it closed.
-async fn read_events(
-    e: &mut Option<(TcpStream, hap::Channel)>,
-    buf: &mut [u8],
-    name: &str,
-) -> bool {
-    let Some((s, ch)) = e.as_mut() else {
-        return std::future::pending().await;
-    };
-    let n = match s.read(buf).await {
-        Ok(0) | Err(_) => return false,
-        Ok(n) => n,
-    };
-    let Ok(plain) = ch.open(&buf[..n]) else {
-        return false;
-    };
-    let mut rest = plain.as_slice();
-    while let Ok(Some((m, used))) = rtsp::parse(rest) {
-        let cseq = m.header("CSeq").unwrap_or("0").to_string();
-        eprintln!("[luchd] {name}: AirPlay event {}", m.start);
-        let ok = rtsp::write("RTSP/1.0 200 OK", &[("CSeq".into(), cseq)], &[]);
-        let sealed = ch.seal(&ok);
-        let _ = s.write_all(&sealed).await;
-        rest = &rest[used..];
-    }
-    true
+/// The events connection: the device's own requests to us (`POST /command` with a property list), sealed with the
+/// "Events" keys. Every request is answered 200 at once, as Apple's senders do; what it said is the caller's.
+pub struct Events {
+    s: TcpStream,
+    ch: hap::Channel,
+    plain: Vec<u8>,
+    buf: Vec<u8>,
 }
 
-async fn events(
-    c: &rtsp::Client,
-    port: u16,
-    secret: &[u8],
-    t: &Target,
-) -> Option<(TcpStream, hap::Channel)> {
-    let addr = SocketAddr::new(c.peer.ip(), port);
-    for _ in 0..3 {
-        let sock = match addr {
-            SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4(),
-            SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6(),
+impl Events {
+    /// Connects to the device's `eventPort` (a few tries: it may open it a moment after answering).
+    pub async fn connect(c: &rtsp::Client, port: u16, secret: &[u8], t: &Target) -> Option<Events> {
+        let addr = SocketAddr::new(c.peer.ip(), port);
+        for _ in 0..3 {
+            let sock = match addr {
+                SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4(),
+                SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6(),
+            }
+            .ok()?;
+            #[cfg(target_os = "linux")]
+            if let Some(i) = &t.ifname {
+                sock.bind_device(Some(i.as_bytes())).ok()?;
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = t;
+            if let Ok(Ok(s)) =
+                tokio::time::timeout(Duration::from_secs(2), sock.connect(addr)).await
+            {
+                return Some(Events {
+                    s,
+                    ch: hap::Channel::events(secret, false),
+                    plain: Vec::new(),
+                    buf: vec![0u8; 16 * 1024],
+                });
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
         }
-        .ok()?;
-        #[cfg(target_os = "linux")]
-        if let Some(i) = &t.ifname {
-            sock.bind_device(Some(i.as_bytes())).ok()?;
-        }
-        #[cfg(not(target_os = "linux"))]
-        let _ = t;
-        if let Ok(Ok(s)) = tokio::time::timeout(Duration::from_secs(2), sock.connect(addr)).await {
-            return Some((s, hap::Channel::events(secret, false)));
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        None
     }
-    None
+
+    /// The device's next request, answered; None once it closed the connection or sent what does not open. Safe to
+    /// drop while waiting (in a `select!`): what was read stays for the next call.
+    pub async fn next(&mut self) -> Option<rtsp::Message> {
+        loop {
+            match rtsp::parse(&self.plain) {
+                Ok(Some((m, used))) => {
+                    self.plain.drain(..used);
+                    let cseq = m.header("CSeq").unwrap_or("0").to_string();
+                    let ok = self.ch.seal(&rtsp::write(
+                        "RTSP/1.0 200 OK",
+                        &[("CSeq".into(), cseq)],
+                        &[],
+                    ));
+                    // A few dozen bytes on an idle socket: written whole without waiting (nothing to cancel halfway).
+                    if self.s.try_write(&ok).ok() != Some(ok.len()) {
+                        return None;
+                    }
+                    return Some(m);
+                }
+                Ok(None) => {}
+                Err(_) => return None,
+            }
+            let n = match self.s.read(&mut self.buf).await {
+                Ok(0) | Err(_) => return None,
+                Ok(n) => n,
+            };
+            let opened = self.ch.open(&self.buf[..n]).ok()?;
+            self.plain.extend_from_slice(&opened);
+        }
+    }
+}
+
+/// The next request on `e` (pending forever without one); None once it closed, and `e` is then dropped.
+pub async fn next_event(e: &mut Option<Events>) -> Option<rtsp::Message> {
+    let Some(ev) = e.as_mut() else {
+        return std::future::pending().await;
+    };
+    let m = ev.next().await;
+    if m.is_none() {
+        *e = None;
+    }
+    m
+}
+
+/// What a `POST /command` on the events connection says: its property list, and inside `params.data` the command of
+/// a media stream (pyatv `decode_video_command`), else the list itself (`{type, value}` of a mirroring session).
+pub fn event_body(m: &rtsp::Message) -> Option<Plist> {
+    let outer = plist::decode(&m.body).ok()?;
+    match outer
+        .get("params")
+        .and_then(|p| p.get("data"))
+        .and_then(Plist::as_data)
+    {
+        Some(inner) => plist::decode(inner).ok(),
+        None => Some(outer),
+    }
 }
 
 fn uuid_like() -> String {

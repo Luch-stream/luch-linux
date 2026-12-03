@@ -39,7 +39,37 @@ impl Plist {
         }
     }
 
-    #[cfg(test)]
+    /// An unsigned 64-bit quantity (a bit set, a clock id) that may come as a negative integer: its bits as they are.
+    pub fn as_bits(&self) -> Option<u64> {
+        match self {
+            Plist::Int(i) => Some(*i as u64),
+            _ => None,
+        }
+    }
+
+    /// A number, integer or real.
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Plist::Int(i) => Some(*i as f64),
+            Plist::Real(r) => Some(*r),
+            _ => None,
+        }
+    }
+
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Plist::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    pub fn as_data(&self) -> Option<&[u8]> {
+        match self {
+            Plist::Data(d) => Some(d),
+            _ => None,
+        }
+    }
+
     pub fn as_str(&self) -> Option<&str> {
         match self {
             Plist::Str(s) => Some(s),
@@ -64,6 +94,12 @@ impl From<&str> for Plist {
 impl From<u64> for Plist {
     fn from(i: u64) -> Plist {
         Plist::Int(i as i128)
+    }
+}
+
+impl From<f64> for Plist {
+    fn from(r: f64) -> Plist {
+        Plist::Real(r)
     }
 }
 

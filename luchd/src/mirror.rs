@@ -4201,6 +4201,8 @@ mod tests {
             flags: 0,
             password: false,
             auth_setup: false,
+            features: 0,
+            home_only: false,
             our_id: "02:00:00:00:00:01".into(),
             our_name: "Luch test".into(),
         };

@@ -182,7 +182,7 @@ impl Client {
     ) -> Result<Message, String> {
         self.cseq += 1;
         let target = uri.unwrap_or(&self.uri).to_string();
-        let proto = if method == "POST" && target == "/auth-setup" {
+        let proto = if http_path(&target) {
             "HTTP/1.1"
         } else {
             "RTSP/1.0"
@@ -237,6 +237,16 @@ impl Client {
             }
         }
     }
+}
+
+/// AirPlay 1's HTTP endpoints, asked as HTTP/1.1 on the same connection: an AirPort's `auth-setup` and the video ones
+/// (`/play`, `/rate`, `/scrub`, `/stop`, `/playback-info`, `/photo`).
+fn http_path(target: &str) -> bool {
+    let path = target.split('?').next().unwrap_or(target);
+    matches!(
+        path,
+        "/auth-setup" | "/play" | "/rate" | "/scrub" | "/stop" | "/playback-info" | "/photo"
+    )
 }
 
 /// realm and nonce of `Digest realm="raop", nonce="..."`.

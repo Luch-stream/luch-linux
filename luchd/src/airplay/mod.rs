@@ -1,18 +1,21 @@
-//! AirPlay audio (docs/airplay.md): this computer's sound to an AirPlay speaker, TV, Apple TV or Mac. Found over mDNS
-//! (`_airplay._tcp`, `_raop._tcp`) into the same list as the other TVs (tv/), played with `Mirror(id, "audio")` like
-//! the audio-only show to a Luch receiver, from the same capture (the default output's monitor, through the null sink
-//! `luch_cast` when this computer is silent meanwhile).
+//! AirPlay (docs/airplay.md): this computer's sound to an AirPlay speaker, TV, Apple TV or Mac, its screen to an Apple
+//! TV or an AirPlay 2 TV, and videos and photos by link. Found over mDNS (`_airplay._tcp`, `_raop._tcp`) into the same
+//! list as the other TVs (tv/), and driven by the same calls: `Mirror(id, "audio")` like the audio-only show to a Luch
+//! receiver, `Mirror(id, <source>)` for the screen (screen.rs), `Cast` for a link (play.rs).
 //!
 //! AirPlay 2 where the device pairs the HomeKit way (transient pairing, or a kept pairing after a code or a password),
-//! else AirPlay 1 (RAOP). No video: mirroring needs Apple's FairPlay, which is not ours.
+//! else AirPlay 1 (RAOP, sound only). Devices that mirror only with Apple's FairPlay (an Apple TV 3, Roku, AirServer)
+//! are told so in words: FairPlay is Apple's, and not ours to imitate.
 
 pub mod capture;
 pub mod group;
 mod hap;
 mod md5;
+pub mod play;
 mod plist;
 mod rtp;
 mod rtsp;
+pub mod screen;
 pub mod session;
 mod srp;
 mod tlv;
@@ -32,12 +35,36 @@ use session::Proto;
 pub const AIRPLAY_TYPE: &str = "_airplay._tcp";
 pub const RAOP_TYPE: &str = "_raop._tcp";
 
-/// Feature bits (TXT `features`/`ft`, two 32-bit words), as OwnTone's `features_map` and pyatv's `AirPlayFlags`
-/// name them.
-const F_AUDIO: u32 = 9;
-const F_COREUTILS_PAIRING: u32 = 38;
-const F_SYSTEM_PAIRING: u32 = 43;
-const F_TRANSIENT_PAIRING: u32 = 48;
+/// Feature bits (TXT `features`/`ft`, two 32-bit words), as OwnTone's `features_map`, pyatv's `AirPlayFlags` and
+/// tvpipe's mirroring spec (§2.3) name them.
+pub(crate) const F_VIDEO_V1: u32 = 0;
+pub(crate) const F_PHOTO: u32 = 1;
+pub(crate) const F_SCREEN: u32 = 7;
+pub(crate) const F_AUDIO: u32 = 9;
+pub(crate) const F_THIRD_PARTY: u32 = 26;
+pub(crate) const F_COREUTILS_PAIRING: u32 = 38;
+pub(crate) const F_SYSTEM_PAIRING: u32 = 43;
+pub(crate) const F_HK_PAIRING: u32 = 46;
+pub(crate) const F_TRANSIENT_PAIRING: u32 = 48;
+pub(crate) const F_VIDEO_V2: u32 = 49;
+pub(crate) const F_THIRD_PARTY_TV: u32 = 51;
+
+/// It pairs the HomeKit way (TLV8, a sealed RTSP connection), the only way luchd pairs.
+fn homekit(f: u64) -> bool {
+    [
+        F_COREUTILS_PAIRING,
+        F_SYSTEM_PAIRING,
+        F_HK_PAIRING,
+        F_TRANSIENT_PAIRING,
+    ]
+    .iter()
+    .any(|b| bit(f, *b))
+}
+
+/// A device of another maker than Apple (a TV's AirPlay SDK): it pairs with `X-Apple-HKP: 3` only.
+pub fn third_party(f: u64) -> bool {
+    bit(f, F_THIRD_PARTY) || bit(f, F_THIRD_PARTY_TV)
+}
 
 /// "0x4A7FCFD5,0x38174FDE": the low word, then the high one.
 pub fn features(s: &str) -> u64 {
@@ -71,6 +98,8 @@ pub struct Announce {
     pub password: bool,
     /// RAOP: the encryption types it takes (`et`: 0 none, 1 RSA, 3 FairPlay, 4 MFi-SAP, 5 FairPlay SAPv2.5).
     pub et: Vec<u8>,
+    /// `acl` 1: "Allow Speaker & TV Access" is "Only People Sharing This Home" (pyatv, tvpipe §2.1).
+    pub home_only: bool,
 }
 
 /// What luchd knows of an AirPlay device: its two announcements, where it was found.
@@ -101,6 +130,57 @@ impl Info {
         plain.then_some((Proto::Raop, r.port, r))
     }
 
+    /// What it takes, as `Devices` lists it: the screen and links where it has them by the HomeKit way, sound where
+    /// it plays any we can send.
+    pub fn can(&self) -> Vec<&'static str> {
+        let mut can = Vec::new();
+        let f = self.ap2.as_ref().map_or(0, |a| a.features);
+        let ap2 = self.ap2.is_some() && homekit(f);
+        if ap2 && bit(f, F_SCREEN) {
+            can.push("mirror");
+        }
+        if ap2 && (bit(f, F_VIDEO_V2) || bit(f, F_VIDEO_V1)) {
+            can.extend(["media", "photo"]);
+        }
+        if self.way().is_some() {
+            can.extend(["audio", "volume"]);
+        }
+        can
+    }
+
+    /// Why its screen cannot be shown from here, in words; None when it can.
+    pub fn no_screen(&self) -> Option<String> {
+        let Some(a) = self.ap2.as_ref() else {
+            return Some("it is an AirPlay 1 speaker: it plays sound only".into());
+        };
+        let f = a.features;
+        if !bit(f, F_SCREEN) {
+            return Some("it takes no screen mirroring, only sound".into());
+        }
+        if !homekit(f) {
+            return Some(FAIRPLAY_WORDS.into());
+        }
+        None
+    }
+
+    /// A device without a screen (a HomePod, an AirPort, an AirPlay speaker): its model says so, or it announces
+    /// neither video (bits 0, 49), photos (1) nor screen mirroring (7). It plays sound only.
+    pub fn speaker(&self, model: &str) -> bool {
+        if model.starts_with("AudioAccessory") || model.starts_with("AirPort") {
+            return true;
+        }
+        let f = self.features();
+        self.ap2.is_none()
+            || ![F_VIDEO_V1, F_PHOTO, F_SCREEN, F_VIDEO_V2]
+                .iter()
+                .any(|b| bit(f, *b))
+    }
+
+    /// The feature bits of its AirPlay 2 announcement.
+    pub fn features(&self) -> u64 {
+        self.ap2.as_ref().map_or(0, |a| a.features)
+    }
+
     pub fn merge(&mut self, other: &Info) {
         if other.ap2.is_some() {
             self.ap2 = other.ap2.clone();
@@ -112,6 +192,16 @@ impl Info {
             self.ifname = other.ifname.clone();
         }
     }
+}
+
+/// What a device that mirrors only the old way is told: its pairing is the raw one, its picture and sound keyed by
+/// FairPlay.
+pub const FAIRPLAY_WORDS: &str = "it mirrors only with Apple's FairPlay encryption (an Apple TV 3, a Roku, an \
+AirPlay receiver app), which is Apple's own and which Luch does not do: its sound can still play here";
+
+/// Whether it has feature `b`.
+pub fn has(f: u64, b: u32) -> bool {
+    bit(f, b)
 }
 
 /// "airplay:<its MAC-like id, lowercase, no colons>".
@@ -139,6 +229,7 @@ pub fn from_airplay(
         flags: hex_u64(txt.get("flags").map(String::as_str).unwrap_or("0")),
         password: txt.get("pw").is_some_and(|p| p == "true" || p == "1"),
         et: Vec::new(),
+        home_only: txt.get("acl").is_some_and(|a| a.trim() == "1"),
     };
     let info = Info {
         ap2: Some(a),
@@ -173,6 +264,7 @@ pub fn from_raop(
             .get("et")
             .map(|e| e.split(',').filter_map(|x| x.trim().parse().ok()).collect())
             .unwrap_or_default(),
+        home_only: false,
     };
     let info = Info {
         ap2: None,
@@ -222,6 +314,8 @@ pub fn target(
         ifname: (!info.ifname.is_empty()).then(|| info.ifname.clone()),
         proto,
         flags: a.flags,
+        features: info.features(),
+        home_only: info.ap2.as_ref().is_some_and(|a| a.home_only),
         password: a.password,
         auth_setup: proto == Proto::Raop && a.et.contains(&4) && d.model.starts_with("AirPort"),
         our_id: mac_like(sender_id),
