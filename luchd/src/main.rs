@@ -753,6 +753,7 @@ impl Luch {
             };
             if let Some(e) = failed {
                 self.st.lock().await.mirrors.remove(&id);
+                changed(conn).await;
                 return Err(fdo::Error::Failed(e));
             }
             (stats, source)
@@ -2119,17 +2120,19 @@ async fn shown(st: Shared, tvs: Arc<tv::Tvs>) -> Vec<tray::Show> {
     let mut out: Vec<tray::Show> = Vec::new();
     let mut screens: Vec<&String> = s.mirrors.keys().collect();
     by_name(&mut screens);
-    let mut groups: HashMap<&str, usize> = HashMap::new();
+    // One entry a session: a group's members share its stop channel, also one still joining.
+    let mut sessions: Vec<(&mpsc::Sender<mirror::Ctl>, usize)> = Vec::new();
     for id in screens {
-        let group = s.groups.get(id).map(String::as_str);
-        match group.and_then(|g| groups.get(g)) {
-            Some(&at) => {
+        let session = &s.mirrors[id];
+        match sessions
+            .iter()
+            .find(|(other, _)| other.same_channel(session))
+        {
+            Some(&(_, at)) => {
                 out[at].name = format!("{}, {}", out[at].name, name(id));
             }
             None => {
-                if let Some(g) = group {
-                    groups.insert(g, out.len());
-                }
+                sessions.push((session, out.len()));
                 out.push(show(id, name(id), true));
             }
         }
@@ -4556,11 +4559,11 @@ mod tests {
         let (tx, _rx) = mpsc::channel(1);
         {
             let mut s = st.lock().await;
-            for id in ["hall", "bedroom", "desk"] {
+            // hall and bedroom play in one session, desk in its own.
+            for id in ["hall", "bedroom"] {
                 s.mirrors.insert(id.into(), tx.clone());
             }
-            s.groups.insert("hall".into(), "g".into());
-            s.groups.insert("bedroom".into(), "g".into());
+            s.mirrors.insert("desk".into(), mpsc::channel(1).0);
             s.stills.insert("hall".into());
             s.stills.insert("kitchen".into());
             s.playing.insert("attic".into(), json!({"state": "paused"}));
