@@ -4,7 +4,7 @@
 //! Flatpak, where file capabilities do not work): each connection to SOCKET sends one line of options
 //! (`--size WxH --fps N --kbps N --codec h264|hevc|av1`), then gets the same stream and control a child would
 //! (packets out, `k` in, end of connection quits). The socket belongs to `--uid` and is mode 0600.
-use std::ffi::{c_char, c_int, CString};
+use std::ffi::{c_char, c_int, c_ulong, CString, OsStr, OsString};
 use std::io::Read;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixListener;
@@ -13,6 +13,33 @@ use std::process::{Command, Stdio};
 extern "C" {
     fn luch_kms_main(argc: c_int, argv: *const *const c_char) -> c_int;
     fn chown(path: *const c_char, uid: u32, gid: u32) -> c_int;
+    fn getauxval(kind: c_ulong) -> c_ulong;
+    fn clearenv() -> c_int;
+}
+
+/// The kernel's mark on a program that runs with more rights than whoever started it: file capabilities, set-uid.
+const AT_SECURE: c_ulong = 23;
+
+/// Whether a variable is one of luch-kms's own settings.
+fn own(name: &OsStr) -> bool {
+    name.as_encoded_bytes().starts_with(b"LUCH_")
+}
+
+/// With privileges (`setcap`), nothing of the caller's environment stays but luch-kms's own settings: the graphics
+/// libraries it loads take paths of code from there, and not all of them hold back in such a process.
+fn drop_foreign_environment() {
+    // SAFETY: reads a value the kernel gave this process.
+    if unsafe { getauxval(AT_SECURE) } == 0 {
+        return;
+    }
+    let kept: Vec<(OsString, OsString)> = std::env::vars_os().filter(|(n, _)| own(n)).collect();
+    // SAFETY: first thing in main, so nothing else is reading the environment.
+    unsafe { clearenv() };
+    for (name, value) in kept {
+        std::env::set_var(name, value);
+    }
+    // Without HOME in the environment Mesa still finds the caller's, and would load shaders cached there.
+    std::env::set_var("MESA_SHADER_CACHE_DISABLE", "true");
 }
 
 /// One option line from a client: only the options the grabber takes, with plain values.
@@ -151,6 +178,7 @@ fn command(args: &[String]) -> Run {
 }
 
 fn main() {
+    drop_foreign_environment(); // before any library gets to read it
     let args: Vec<String> = std::env::args().collect();
     match command(&args[1..]) {
         Run::Grab => {}
@@ -180,7 +208,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{command, options, Run, USAGE};
+    use super::{command, options, own, Run, USAGE};
 
     fn run(a: &[&str]) -> Run {
         command(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>())
@@ -226,6 +254,22 @@ mod tests {
             &["--size", "1920x1080 --fps"],
         ] {
             assert!(matches!(run(wrong), Run::Wrong(_)), "{wrong:?}");
+        }
+    }
+
+    #[test]
+    fn with_privileges_only_its_own_variables_are_kept() {
+        for name in ["LUCH_KMS_CARD", "LUCH_ASPECT"] {
+            assert!(own(name.as_ref()), "{name}");
+        }
+        for name in [
+            "PATH",
+            "__EGL_VENDOR_LIBRARY_DIRS",
+            "LIBGL_DRIVERS_PATH",
+            "MY_LUCH_",
+            "luch_x",
+        ] {
+            assert!(!own(name.as_ref()), "{name}");
         }
     }
 
