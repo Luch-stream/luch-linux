@@ -102,6 +102,11 @@ struct State {
     /// Receivers asking for pairing: where the code typed here goes, and the state for Pairing (JSON).
     codes: HashMap<String, mpsc::Sender<CodeTyped>>,
     pairing: HashMap<String, Value>,
+    /// Miracast sinks that turned down a plain invitation: they ask for a PIN each time (MS-MICE's secure way).
+    mice_pin: std::collections::HashSet<String>,
+    /// A sink's 7250 connection with its PIN proved, waiting for the Mirror it was asked for (MS-MICE gives it two
+    /// minutes from the connection).
+    mice_ready: HashMap<String, (Instant, tv::wfd::mice::Mice)>,
     /// Receivers connected over TLS (pinned), for Info.
     secure: std::collections::HashSet<String>,
     /// Browsers waiting for this computer's confirmation (web receiver): request id -> what it is (for WebClients)
@@ -442,15 +447,23 @@ impl Luch {
             if st.codes.contains_key(&id) {
                 return Err(pairing_needed(&id, "the receiver", &st.pairing[&id]));
             }
-            if let Some(d) = self.tvs.device(&id) {
+            if let Some(d) = self
+                .tvs
+                .device(&id)
+                .filter(|d| d.kind != tv::Kind::Miracast)
+            {
                 return Err(fdo::Error::NotSupported(format!(
                     "{} has no Luch app: it plays what is cast to it, but cannot show this screen",
                     d.name
                 )));
             }
-            if !st.found.contains_key(&id) {
+            if !st.found.contains_key(&id) && self.tvs.device(&id).is_none() {
                 return Err(fdo::Error::InvalidArgs(format!("unknown receiver: {id}")));
             }
+        }
+        // A Miracast sink has no channel to keep: connecting to it is proving the PIN it shows (`luchctl pair`).
+        if let Some(d) = self.tvs.device(&id) {
+            return Err(ask_pin(&self.st, conn, d, &self.host).await);
         }
         let r = self
             .discovery
@@ -542,7 +555,21 @@ impl Luch {
     /// Both sides then pin each other's certificate; returns the welcome. A wrong code ends this pairing: connect
     /// again for a new code.
     async fn pair(&self, id: String, code: String) -> fdo::Result<String> {
-        let code = pair::clean_code(&code).map_err(fdo::Error::InvalidArgs)?;
+        // A Miracast sink's PIN is 8 digits; a Luch receiver's code 6.
+        let pin = self
+            .st
+            .lock()
+            .await
+            .pairing
+            .get(&id)
+            .and_then(|v| v["digits"].as_u64())
+            == Some(tv::wfd::mice::PIN_DIGITS as u64);
+        let code = if pin {
+            tv::wfd::mice::clean_pin(&code).map(String::into_bytes)
+        } else {
+            pair::clean_code(&code)
+        }
+        .map_err(fdo::Error::InvalidArgs)?;
         let (tx, step) = {
             let st = self.st.lock().await;
             (
@@ -651,7 +678,7 @@ impl Luch {
         // A TV without Luch mirrors its own way (Miracast), when it has one.
         let groups = self.groups().await;
         if let Some(g) = groups.iter().find(|g| g.ways.iter().any(|w| w.id == id)) {
-            match tv::best_for(g, "mirror") {
+            match tv::mirror_way(g, &id) {
                 Some(w) if w.kind == tv::Kind::Miracast => {
                     let d = self
                         .tvs
@@ -3211,11 +3238,32 @@ async fn start_miracast(
         fps: mirror::FPS,
         baseline_only: false,
     };
-    let reach = tv::wfd::mice::Mice::new(std::net::SocketAddr::new(d.address, d.port), host)
-        .map_err(|e| fdo::Error::Failed(format!("{}: {e}", d.name)))?;
-    let opened = tv::wfd::open(Box::new(reach), &ours, &d.name)
-        .await
-        .map_err(fdo::Error::Failed)?;
+    // A PIN proved a moment ago (Pair) is used once, while the sink still waits for it.
+    let ready = {
+        let mut s = st.lock().await;
+        s.mice_ready
+            .remove(&d.id)
+            .filter(|(at, _)| at.elapsed() < MICE_READY_FOR)
+            .map(|(_, m)| m)
+    };
+    let reach = match ready {
+        Some(m) => m,
+        None if st.lock().await.mice_pin.contains(&d.id) => {
+            return Err(ask_pin(st, conn, d, host).await)
+        }
+        None => tv::wfd::mice::Mice::new(std::net::SocketAddr::new(d.address, d.port), host)
+            .map_err(|e| fdo::Error::Failed(format!("{}: {e}", d.name)))?,
+    };
+    let opened = match tv::wfd::open(Box::new(reach), &ours, &d.name).await {
+        Ok(o) => o,
+        // A sink set to ask for a PIN closes a plain invitation: the secure way, with the PIN it shows now.
+        Err(e) if e.contains(tv::wfd::mice::REFUSED) => {
+            eprintln!("[luchd] {e}: asking for its PIN");
+            st.lock().await.mice_pin.insert(d.id.clone());
+            return Err(ask_pin(st, conn, d, host).await);
+        }
+        Err(e) => return Err(fdo::Error::Failed(e)),
+    };
     let mode = opened.neg.video.mode;
     let audio = opened.neg.audio.then(|| {
         json!({"codec": limits::PCM, "rate": 48000, "channels": 2, "frame_ms": mirror::AUDIO_FRAME_MS})
@@ -3288,6 +3336,100 @@ async fn start_miracast(
         }
     });
     Ok(())
+}
+
+/// The secure connection, then the PIN typed here (within `wait`) proved to the sink and the sink's proof checked.
+/// Pair's caller, to answer, either way it ends.
+async fn prove_pin(
+    m: &mut tv::wfd::mice::Mice,
+    codes: &mut mpsc::Receiver<CodeTyped>,
+    wait: Duration,
+    name: &str,
+) -> Result<PairReply, (String, Option<PairReply>)> {
+    m.secure()
+        .await
+        .map_err(|e| (format!("{name}: no secure connection ({e})"), None))?;
+    let (code, reply) = tokio::select! {
+        c = codes.recv() => c.ok_or(("luchd is stopping".to_string(), None))?,
+        _ = tokio::time::sleep(wait) => {
+            return Err((format!("no PIN was entered for {name} in time"), None));
+        }
+    };
+    let pin = String::from_utf8(code).unwrap_or_default();
+    match m.pin(&pin).await {
+        Ok(()) => Ok(reply),
+        Err(e) => Err((format!("{name}: {e}"), Some(reply))),
+    }
+}
+
+/// How long a sink's proved PIN waits for its Mirror: within MS-MICE's two minutes from the connection.
+const MICE_READY_FOR: Duration = Duration::from_secs(100);
+
+/// A Miracast sink that asks for a PIN: the secure connection starts (the sink shows its PIN), the PIN is asked for
+/// as a Luch receiver's code is (Pairing, PairChanged, Pair), and the error that says so is returned for Mirror or
+/// Connect to give. Once the PIN is proved, the next Mirror uses that connection.
+async fn ask_pin(st: &Shared, conn: &Connection, d: tv::Device, host: &str) -> fdo::Error {
+    let state = json!({"step": "code", "digits": tv::wfd::mice::PIN_DIGITS, "name": d.name});
+    let (tx, rx) = mpsc::channel(1);
+    {
+        let mut s = st.lock().await;
+        if s.codes.contains_key(&d.id) {
+            return pairing_needed(&d.id, &d.name, &s.pairing[&d.id]);
+        }
+        s.codes.insert(d.id.clone(), tx);
+        s.pairing.insert(d.id.clone(), state.clone());
+    }
+    let m = match tv::wfd::mice::Mice::new(std::net::SocketAddr::new(d.address, d.port), host) {
+        Ok(m) => m,
+        Err(e) => {
+            st.lock().await.codes.remove(&d.id);
+            return fdo::Error::Failed(format!("{}: {e}", d.name));
+        }
+    };
+    pair_changed(conn, &d.id, &state).await;
+    let err = pairing_needed(&d.id, &d.name, &state);
+    tokio::spawn(mice_pin(st.clone(), conn.clone(), d.id, d.name, m, rx));
+    err
+}
+
+/// The secure way to a Miracast sink: DTLS, then the PIN typed here (Pair) proved both ways. The connection waits
+/// in `mice_ready` for the Mirror that follows.
+async fn mice_pin(
+    st: Shared,
+    conn: Connection,
+    id: String,
+    name: String,
+    mut m: tv::wfd::mice::Mice,
+    mut codes: mpsc::Receiver<CodeTyped>,
+) {
+    // MS-MICE gives the person two minutes from the connection to type the PIN.
+    let result = prove_pin(&mut m, &mut codes, Duration::from_secs(115), &name).await;
+    let state = {
+        let mut s = st.lock().await;
+        s.codes.remove(&id);
+        let state = match &result {
+            Ok(_) => {
+                s.mice_ready.insert(id.clone(), (Instant::now(), m));
+                json!({"step": "paired", "name": name})
+            }
+            Err((why, _)) => json!({"step": "failed", "name": name, "reason": why}),
+        };
+        s.pairing.insert(id.clone(), state.clone());
+        state
+    };
+    pair_changed(&conn, &id, &state).await;
+    match result {
+        Ok(reply) => {
+            eprintln!("[luchd] {name}: PIN accepted");
+            let _ = reply.send(Ok(json!({"t": "pin", "accepted": true}).to_string()));
+        }
+        Err((why, reply)) => {
+            eprintln!("[luchd] {why}");
+            if let Some(r) = reply {
+                let _ = r.send(Err(why));
+            }
+        }
+    }
 }
 
 /// The members of a group, each connected, able to sync (its welcome says so) and not busy; with their saved
@@ -4351,6 +4493,36 @@ async fn serve() -> Result<(), Box<dyn Error>> {
 
 #[cfg(test)]
 mod tests {
+    /// A Miracast sink's PIN goes the way a Luch code goes: typed (Pair) into the channel, proved over the sealed
+    /// connection, and Pair answered; a wrong one answered with why.
+    #[tokio::test]
+    async fn a_miracast_pin_typed_here_is_proved_to_the_sink() {
+        use crate::tv::wfd::{fake_sink::FakeSink, mice::Mice};
+        for (typed, good) in [("12345678", true), ("11112222", false)] {
+            let mut sink = FakeSink::start(crate::tv::wfd::tests::with_pin(false)).await;
+            let mut m = Mice::new(sink.mice, "Linux Laptop").unwrap();
+            let (tx, mut rx) = mpsc::channel(1);
+            let (rtx, rrx) = oneshot::channel();
+            tx.send((typed.as_bytes().to_vec(), rtx)).await.unwrap();
+            let r = super::prove_pin(&mut m, &mut rx, Duration::from_secs(5), "Office PC").await;
+            match r {
+                Ok(reply) => {
+                    assert!(good);
+                    assert!(m.secured());
+                    let _ = reply.send(Ok(String::new()));
+                }
+                Err((why, reply)) => {
+                    assert!(!good);
+                    assert!(why.contains("wrong PIN"), "{why}");
+                    assert!(reply.is_some(), "Pair is answered");
+                }
+            }
+            drop(rrx);
+            sink.until(|s| *s == crate::tv::wfd::fake_sink::Seen::PinChecked { ok: good })
+                .await;
+        }
+    }
+
     use super::*;
 
     /// Tests that point XDG_CONFIG_HOME somewhere of their own hold this: the variable is one for the process.

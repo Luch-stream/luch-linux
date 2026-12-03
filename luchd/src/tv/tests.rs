@@ -147,6 +147,27 @@ fn mirroring_and_media_each_take_their_best_way() {
         pick(&both, "miracast:b", None, "mirror").unwrap().id,
         "luch-b"
     );
+    // Mirror by a way's own id takes that way (the per-way menu); by the row's id, the best one.
+    assert_eq!(mirror_way(&both[0], "miracast:b").unwrap().id, "miracast:b");
+    assert_eq!(mirror_way(&both[0], "luch-b").unwrap().id, "luch-b");
+    // A Cast TV that is a MICE sink too: its transports say so, with what each way does.
+    let cast = group([
+        entry(Kind::Cast, "cast:c", "192.168.1.44"),
+        entry(Kind::Miracast, "miracast:c", "192.168.1.44"),
+    ]);
+    let row = describe(&cast[0]);
+    assert_eq!(
+        (row["kind"].as_str(), row["mirror"].as_str()),
+        (Some("cast"), Some("miracast"))
+    );
+    assert_eq!(
+        row["transports"][1],
+        serde_json::json!({"kind": "miracast", "id": "miracast:c", "can": ["mirror"], "control_ms": 100})
+    );
+    assert_eq!(row["transports"][0]["can"][0], "media");
+    assert_eq!(mirror_way(&cast[0], "cast:c").unwrap().id, "miracast:c");
+    // A way that does not mirror, named by hand, falls back to the best one that does.
+    assert_eq!(mirror_way(&groups[0], "dlna:a").unwrap().id, "miracast:a");
     // Every kind that mirrors is in the mirroring ranking, Luch first.
     let mirror = RANKING.iter().find(|(n, _)| *n == "mirror").unwrap().1;
     assert_eq!(mirror[0], Kind::Luch);

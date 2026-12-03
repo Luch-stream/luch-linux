@@ -202,6 +202,16 @@ pub fn best_for<'a>(g: &'a Group, need: &str) -> Option<&'a Entry> {
         .find_map(|k| g.ways.iter().find(|w| w.kind == *k))
 }
 
+/// The way `Mirror(id)` takes: a way named by its own id (one of `transports`, chosen by hand) when it mirrors,
+/// otherwise the TV's best way that mirrors.
+pub fn mirror_way<'a>(g: &'a Group, id: &str) -> Option<&'a Entry> {
+    g.ways
+        .iter()
+        .skip(1)
+        .find(|w| w.id == id && w.kind.can().contains(&"mirror"))
+        .or_else(|| best_for(g, "mirror"))
+}
+
 /// A row of `Devices`: what a front-end needs to show the TV and offer what it can do.
 pub fn describe(g: &Group) -> Value {
     let best = &g.ways[0];
@@ -215,7 +225,9 @@ pub fn describe(g: &Group) -> Value {
         // The way mirroring takes here, when it is another than the row's own (a DLNA TV that is a Miracast sink too).
         "mirror": best_for(g, "mirror").map(|w| w.kind.as_str()),
         "control_ms": best.kind.control_ms(),
-        "transports": g.ways.iter().map(|w| json!({"kind": w.kind.as_str(), "id": w.id})).collect::<Vec<_>>(),
+        // Every way to the TV, with what each does: a front-end offers one by hand (Mirror or Cast with its id).
+        "transports": g.ways.iter().map(|w| json!({"kind": w.kind.as_str(), "id": w.id, "can": w.kind.can(),
+                                                   "control_ms": w.kind.control_ms()})).collect::<Vec<_>>(),
     })
 }
 
