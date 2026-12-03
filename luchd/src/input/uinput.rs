@@ -58,6 +58,8 @@ const TILT_RES: i32 = 5730; // 100 * 180 / pi
 /// The barrel's turn on ABS_Z, as a Wacom Art Pen's: libinput reports it as rotation, 90 degrees on from the axis.
 const ROTATION_MAX: i32 = 35999;
 const DISTANCE_MAX: i32 = 65535;
+/// The height of a hovering pen whose receiver does not say: above the screen, not on it.
+const HOVER_DISTANCE: i32 = 1;
 pub const SLOTS: i32 = 16;
 
 /// The Xbox 360 pad's buttons in xpad's codes, in the SDL order of the gamepad record: games and Steam know
@@ -221,7 +223,7 @@ pub fn pad_events(p: &Pad) -> Vec<Ev> {
 }
 
 /// A pen coming, moving, pressing or leaving; `at` is its point as a fraction of the desktop.
-pub fn pen_events(old: Option<&Pen>, new: Option<(&Pen, (f64, f64))>) -> Vec<Ev> {
+pub fn pen_events(old: Option<&Pen>, new: Option<(&Pen, (f64, f64))>) -> Vec<Vec<Ev>> {
     let tool = |p: &Pen| {
         if p.eraser {
             BTN_TOOL_RUBBER
@@ -229,18 +231,25 @@ pub fn pen_events(old: Option<&Pen>, new: Option<(&Pen, (f64, f64))>) -> Vec<Ev>
             BTN_TOOL_PEN
         }
     };
-    let mut v = vec![];
+    let mut frames = vec![];
     match (old, new) {
+        // As a real tablet does: the tip lifts (no pressure, a height above the screen) in one report, the pen
+        // leaves in the next. GNOME Shell 50 crashed on all of it in one.
         (Some(o), None) => {
             if o.touching {
-                v.extend([(EV_KEY, BTN_TOUCH, 0), (EV_ABS, ABS_PRESSURE, 0)]);
+                frames.push(vec![
+                    (EV_KEY, BTN_TOUCH, 0),
+                    (EV_ABS, ABS_PRESSURE, 0),
+                    (EV_ABS, ABS_DISTANCE, HOVER_DISTANCE),
+                ]);
             }
-            v.push((EV_KEY, tool(o), 0));
+            frames.push(vec![(EV_KEY, tool(o), 0)]);
         }
         (old, Some((p, (fx, fy)))) => {
             if let Some(o) = old.filter(|o| tool(o) != tool(p)) {
-                v.extend(pen_events(Some(o), None));
+                frames.extend(pen_events(Some(o), None));
             }
+            let mut v = vec![];
             if old.is_none_or(|o| tool(o) != tool(p)) {
                 v.push((EV_KEY, tool(p), 1));
             }
@@ -256,8 +265,10 @@ pub fn pen_events(old: Option<&Pen>, new: Option<(&Pen, (f64, f64))>) -> Vec<Ev>
                 (EV_KEY, BTN_STYLUS, p.button as i32),
                 (EV_KEY, BTN_STYLUS2, p.button2 as i32),
             ]);
-            // What the receiver does not know stays as the device was: upright, unturned, at no height.
+            // What the receiver does not know stays as the device was: upright, unturned; hovering, a little above.
             let (tx, ty) = p.tilt.unwrap_or((0.0, 0.0));
+            let distance =
+                (p.distance.unwrap_or(0.0).clamp(0.0, 1.0) * DISTANCE_MAX as f64).round() as i32;
             v.extend([
                 (EV_ABS, ABS_TILT_X, (tx * 100.0).round() as i32),
                 (EV_ABS, ABS_TILT_Y, (ty * 100.0).round() as i32),
@@ -268,15 +279,15 @@ pub fn pen_events(old: Option<&Pen>, new: Option<(&Pen, (f64, f64))>) -> Vec<Ev>
                     if p.touching {
                         0
                     } else {
-                        (p.distance.unwrap_or(0.0).clamp(0.0, 1.0) * DISTANCE_MAX as f64).round()
-                            as i32
+                        distance.max(HOVER_DISTANCE)
                     },
                 ),
             ]);
+            frames.push(v);
         }
         (None, None) => {}
     }
-    v
+    frames
 }
 
 /// One contact of the touch screen. `at` None lifts it; `first`/`last` say it is the only one, for BTN_TOUCH.
@@ -505,8 +516,16 @@ mod tests {
     #[test]
     fn pen_comes_presses_switches_to_eraser_and_leaves() {
         let pen = Pen::default();
-        let ev = pen_events(None, Some((&pen, (0.5, 1.0))));
+        let one = |f: Vec<Vec<Ev>>| {
+            assert_eq!(f.len(), 1, "one report: {f:?}");
+            f.into_iter().next().unwrap()
+        };
+        let ev = one(pen_events(None, Some((&pen, (0.5, 1.0)))));
         assert_eq!(ev[0], (EV_KEY, BTN_TOOL_PEN, 1));
+        assert!(
+            ev.contains(&(EV_ABS, ABS_DISTANCE, HOVER_DISTANCE)),
+            "hovering is above: {ev:?}"
+        );
         assert!(ev.contains(&(EV_ABS, ABS_X, 16384)) && ev.contains(&(EV_ABS, ABS_Y, ABS_MAX)));
         assert!(ev.contains(&(EV_KEY, BTN_TOUCH, 0)));
         let down = Pen {
@@ -514,7 +533,7 @@ mod tests {
             touching: true,
             ..pen
         };
-        let ev = pen_events(Some(&pen), Some((&down, (0.5, 1.0))));
+        let ev = one(pen_events(Some(&pen), Some((&down, (0.5, 1.0)))));
         assert!(
             !ev.iter().any(|e| e.1 == BTN_TOOL_PEN),
             "the tool is already in"
@@ -527,19 +546,22 @@ mod tests {
             eraser: true,
             ..down
         };
-        let ev = pen_events(Some(&down), Some((&eraser, (0.0, 0.0))));
+        // Pen to eraser: the tip lifts, the pen leaves, the eraser comes, each its own report.
+        let f = pen_events(Some(&down), Some((&eraser, (0.0, 0.0))));
+        assert_eq!(f.len(), 3, "{f:?}");
         assert_eq!(
-            &ev[..4],
-            &[
+            f[0],
+            [
                 (EV_KEY, BTN_TOUCH, 0),
                 (EV_ABS, ABS_PRESSURE, 0),
-                (EV_KEY, BTN_TOOL_PEN, 0),
-                (EV_KEY, BTN_TOOL_RUBBER, 1)
+                (EV_ABS, ABS_DISTANCE, HOVER_DISTANCE)
             ]
         );
+        assert_eq!(f[1], [(EV_KEY, BTN_TOOL_PEN, 0)]);
+        assert_eq!(f[2][0], (EV_KEY, BTN_TOOL_RUBBER, 1));
         assert_eq!(
             pen_events(Some(&pen), None),
-            vec![(EV_KEY, BTN_TOOL_PEN, 0)]
+            vec![vec![(EV_KEY, BTN_TOOL_PEN, 0)]]
         );
     }
 
@@ -553,7 +575,7 @@ mod tests {
             button2: true,
             ..Pen::default()
         };
-        let ev = pen_events(None, Some((&p, (0.0, 0.0))));
+        let ev = pen_events(None, Some((&p, (0.0, 0.0)))).concat();
         for e in [
             (EV_ABS, ABS_PRESSURE, 65535),
             (EV_ABS, ABS_TILT_X, 3000),
@@ -570,11 +592,61 @@ mod tests {
             distance: Some(0.5),
             ..Pen::default()
         };
-        let ev = pen_events(None, Some((&hover, (0.0, 0.0))));
+        let ev = pen_events(None, Some((&hover, (0.0, 0.0)))).concat();
         assert!(ev.contains(&(EV_ABS, ABS_DISTANCE, 32768)), "{ev:?}");
         // libinput: degrees = value / resolution (units per radian) * 180 / pi.
         let deg = 9000.0 / TILT_RES as f64 * 180.0 / std::f64::consts::PI;
         assert!((deg - 90.0).abs() < 0.01, "{deg}");
+    }
+
+    /// Replays an iPad Pencil to a real uinput tablet, report by report as luchd writes them: hover in, down, fifty
+    /// strokes, up, out. For checking a desktop with it (GNOME Shell 50 crashed on the old reports); it changes the
+    /// running session, so it runs only when asked: `LUCH_PEN_REPLAY=1 cargo test -p luchd -- --ignored pen_replay`.
+    #[test]
+    #[ignore]
+    fn pen_replay_to_a_real_tablet() {
+        if std::env::var_os("LUCH_PEN_REPLAY").is_none() {
+            return eprintln!("LUCH_PEN_REPLAY=1 to run it");
+        }
+        let dev = Device::create(&pen()).expect("/dev/uinput writable");
+        std::thread::sleep(std::time::Duration::from_secs(1)); // the desktop picks the device up
+        let at = |i: f64| (0.3 + i * 0.004, 0.3 + i * 0.002);
+        let base = Pen {
+            x: 0.3,
+            y: 0.3,
+            tilt: Some((15.0, 33.0)),
+            ..Pen::default()
+        };
+        let mut steps = vec![Some(Pen {
+            distance: Some(0.3),
+            ..base
+        })];
+        for i in 0..50 {
+            let (x, y) = at(i as f64);
+            steps.push(Some(Pen {
+                x,
+                y,
+                pressure: 0.08 + i as f64 * 0.01,
+                touching: true,
+                ..base
+            }));
+        }
+        steps.push(Some(Pen {
+            distance: Some(0.3),
+            ..base
+        }));
+        steps.push(None);
+        let mut last: Option<Pen> = None;
+        for p in steps {
+            let xy = p.map(|p| (p.x, p.y));
+            for frame in pen_events(last.as_ref(), p.as_ref().zip(xy)) {
+                eprintln!("{frame:?}");
+                dev.emit(&frame).unwrap();
+            }
+            last = p;
+            std::thread::sleep(std::time::Duration::from_millis(8));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
     }
 
     #[test]

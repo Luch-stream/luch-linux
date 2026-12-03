@@ -10,6 +10,7 @@ pub mod geom;
 pub mod pattern;
 pub mod report;
 pub mod synth;
+pub mod tone;
 pub mod video;
 
 pub use analyze::{analyze, Analysis, Options};

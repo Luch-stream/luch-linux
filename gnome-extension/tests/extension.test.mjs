@@ -84,3 +84,12 @@ test('watching the TV has words in both languages', () => {
     assert.ok(words.some(w => w.startsWith('Watch the TV')));
     assert.ok(words.some(w => w.startsWith('Следить')));
 });
+
+test('the sound format has its three choices in both languages, and luchd takes each', () => {
+    for (const lang of [...ext.matchAll(/soundFormats: \{auto: '([^']+)', opus: '([^']+)', pcm: '([^']+)'\}/g)])
+        assert.ok(lang[2].startsWith('Opus') && lang[3].startsWith('PCM'), lang[0]);
+    assert.equal([...ext.matchAll(/soundFormats: \{/g)].length, 2);
+    assert.match(ext, /for \(const each of \['auto', 'opus', 'pcm'\]\)/);
+    const limits = readFileSync(new URL('../../luchd/src/limits.rs', import.meta.url), 'utf8');
+    assert.match(limits, /AUDIO_FORMATS: \[&str; 3\] = \["auto", "opus", "pcm"\]/);
+});

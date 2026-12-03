@@ -37,6 +37,12 @@ trait Luch1 {
     fn capabilities(&self, id: &str) -> zbus::Result<String>;
     fn info(&self, id: &str) -> zbus::Result<String>;
     fn set_audio(&self, id: &str, mode: &str) -> zbus::Result<()>;
+    fn set_audio_format(&self, id: &str, format: &str) -> zbus::Result<()>;
+    fn get_audio_format(&self, id: &str) -> zbus::Result<String>;
+    #[zbus(property)]
+    fn default_audio_format(&self) -> zbus::Result<String>;
+    #[zbus(property)]
+    fn set_default_audio_format(&self, format: &str) -> zbus::Result<()>;
     fn reports(&self) -> zbus::Result<String>;
     fn report_url(&self, id: &str) -> zbus::Result<String>;
     fn dismiss_report(&self, id: &str) -> zbus::Result<()>;
@@ -116,7 +122,7 @@ trait Luch1 {
 
 const USAGE: &str = "usage: luchctl [--pick] [list | refresh | find [auto|all|mdns,scan,ble,sound,qr,direct] | add <link|host[:port]> | connect [r] | disconnect [r] | mirror [r] [fast|monitor|window|virtual] | stop [r] | stats [r] | watch | id
                 | direct [r] | direct off
-                | info [r] | audio [r] auto|on|off|sync | reports | report <n> [open|dismiss] | reports auto [on|off]
+                | info [r] | audio [r] auto|on|off|sync | audio format [auto|opus|pcm [r]|default <r>] | reports | report <n> [open|dismiss] | reports auto [on|off]
                 | report [--keep-names] [--send] [what happened]
                 | known | wake [r] | wake <r> learn | wake <r> mac|ble <value>|off | sleep [r]
                 | cast [r] <file|link>... [--title T] [--start m:ss] [--sub file] [--relay] [--paused]
@@ -144,6 +150,8 @@ const USAGE: &str = "usage: luchctl [--pick] [list | refresh | find [auto|all|md
        the player here); cast also takes PDF, office files, text and code (others through LibreOffice)
        present: shows a PDF or a presentation on the receiver and opens the presenter view here (current and
        next slide, notes, timer; the mouse is a laser pointer, dragging draws, a clicker turns the slides)
+       audio format: the sound as Opus (small) or raw PCM (no codec, about 1.5 Mbit/s); auto: the receiver's own
+       order. Alone it is the one for every receiver; with a receiver, that one's own (default: back to the one for all)
        quiet: hide notification banners while presenting or mirroring (ask: the GNOME extension asks once)
        watch-device: watch the TV's heat and battery (off by default): on, a hot TV shows a badge over the picture
        from the next mirroring on
@@ -174,6 +182,7 @@ const LAB_STEPS: &str =
   luchctl latency off   when done";
 
 const AUDIO: [&str; 4] = ["auto", "on", "off", "sync"];
+const FORMATS: [&str; 3] = ["auto", "opus", "pcm"];
 
 const SOURCES: [&str; 5] = ["fast", "monitor", "window", "virtual", "audio"];
 
@@ -780,6 +789,19 @@ async fn run(args: &[String]) -> Result<(), String> {
                 }
             );
             println!(
+                "sound format: {}, plays {}",
+                v["audio_format"].as_str().unwrap_or("auto"),
+                v["plays"]
+                    .as_array()
+                    .map(|l| l
+                        .iter()
+                        .filter_map(|c| c.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", "))
+                    .filter(|l| !l.is_empty())
+                    .unwrap_or_else(|| "none of luchd's".into())
+            );
+            println!(
                 "sound: {}{}",
                 v["audio"].as_str().unwrap_or("auto"),
                 v["audio_latency_ms"]
@@ -790,6 +812,28 @@ async fn run(args: &[String]) -> Result<(), String> {
             for l in v["limits"].as_array().into_iter().flatten() {
                 println!("  - {}", l.as_str().unwrap_or(""));
             }
+        }
+        ["audio", "format"] => {
+            let all = p.default_audio_format().await.map_err(e)?;
+            println!("sound format for every receiver: {all}");
+            for (id, name, ..) in p.receivers().await.map_err(e)? {
+                let own = p.get_audio_format(&id).await.map_err(e)?;
+                if own != "default" {
+                    println!("  {name}: {own}");
+                }
+            }
+        }
+        ["audio", "format", f] if FORMATS.contains(f) => {
+            p.set_default_audio_format(f).await.map_err(e)?
+        }
+        ["audio", "format", f, key] if FORMATS.contains(f) || *f == "default" => p
+            .set_audio_format(&find_id(&p, Some(key)).await?, f)
+            .await
+            .map_err(e)?,
+        ["audio", "format", ..] => {
+            return Err(
+                "audio format auto|opus|pcm [receiver], or audio format default <receiver>".into(),
+            )
         }
         ["audio", mode] if AUDIO.contains(mode) => p
             .set_audio(&find_id(&p, None).await?, mode)
@@ -1720,6 +1764,48 @@ mod tests {
     struct FakeLuchd {
         fail: bool,
         showing: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        /// The sources Mirror was asked for.
+        asked: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        /// The sound formats set: (id, format), "" for the one for all.
+        formats: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    }
+
+    impl FakeLuchd {
+        fn new(fail: bool) -> FakeLuchd {
+            FakeLuchd {
+                fail,
+                showing: Default::default(),
+                asked: Default::default(),
+                formats: Default::default(),
+            }
+        }
+    }
+
+    /// The tests that take luchd's name on the private bus, one at a time.
+    static BUS_NAME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// Serves `fake` as luchd on the session bus; None (the test skipped) without one or with the name taken.
+    async fn serve(fake: FakeLuchd) -> Option<zbus::Connection> {
+        let server = zbus::connection::Builder::session()
+            .and_then(|b| b.name("dev.luch.Luch1"))
+            .map(|b| {
+                b.allow_name_replacements(false)
+                    .replace_existing_names(false)
+            })
+            .and_then(|b| b.serve_at("/dev/luch/Luch1", fake));
+        match server {
+            Ok(b) => match b.build().await {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    eprintln!("luchd's name is not free here ({e}): skipped");
+                    None
+                }
+            },
+            Err(e) => {
+                eprintln!("no session bus ({e}): skipped");
+                None
+            }
+        }
     }
 
     #[zbus::interface(name = "dev.luch.Luch1")]
@@ -1727,9 +1813,10 @@ mod tests {
         async fn mirror(
             &self,
             id: String,
-            _source: String,
+            source: String,
             #[zbus(signal_emitter)] e: zbus::object_server::SignalEmitter<'_>,
         ) {
+            self.asked.lock().unwrap().push(source);
             self.showing
                 .store(true, std::sync::atomic::Ordering::SeqCst);
             if self.fail {
@@ -1741,6 +1828,28 @@ mod tests {
                         Self::mirror_failed(&e, &id, "luch-kms: the screen is off or asleep").await;
                 });
             }
+        }
+
+        async fn set_audio_format(&self, id: String, format: String) {
+            self.formats.lock().unwrap().push((id, format));
+        }
+
+        async fn get_audio_format(&self, id: String) -> String {
+            let f = self.formats.lock().unwrap();
+            f.iter()
+                .rev()
+                .find(|(i, _)| *i == id)
+                .map_or("default".into(), |(_, f)| f.clone())
+        }
+
+        #[zbus(property)]
+        async fn default_audio_format(&self) -> String {
+            self.get_audio_format(String::new()).await
+        }
+
+        #[zbus(property)]
+        async fn set_default_audio_format(&self, format: String) {
+            self.formats.lock().unwrap().push((String::new(), format));
         }
 
         async fn stats(&self, _id: String) -> String {
@@ -1777,24 +1886,12 @@ mod tests {
     /// the picture flows. Needs a private session bus (dbus-run-session): it takes luchd's name, never from a real one.
     #[tokio::test(flavor = "multi_thread")]
     async fn mirror_waits_for_the_picture_or_the_failure() {
+        let _bus = BUS_NAME.lock().await;
         for fail in [true, false] {
-            let fake = FakeLuchd {
-                fail,
-                showing: Default::default(),
-            };
-            let server = zbus::connection::Builder::session()
-                .and_then(|b| b.name("dev.luch.Luch1"))
-                .map(|b| {
-                    b.allow_name_replacements(false)
-                        .replace_existing_names(false)
-                })
-                .and_then(|b| b.serve_at("/dev/luch/Luch1", fake));
-            let _server = match server {
-                Ok(b) => match b.build().await {
-                    Ok(c) => c,
-                    Err(e) => return eprintln!("luchd's name is not free here ({e}): skipped"),
-                },
-                Err(e) => return eprintln!("no session bus ({e}): skipped"),
+            let fake = FakeLuchd::new(fail);
+            let asked = fake.asked.clone();
+            let Some(_server) = serve(fake).await else {
+                return;
             };
             let conn = zbus::Connection::session().await.unwrap();
             let p = Luch1Proxy::new(&conn).await.unwrap();
@@ -1811,8 +1908,56 @@ mod tests {
                 );
             } else {
                 assert_eq!(r, Ok(()));
+                // The source word goes to luchd as it was typed: `mirror tv virtual` is never the fast mode.
+                for (args, want) in [
+                    (&["mirror", "tv", "virtual"][..], "virtual"),
+                    (&["mirror", "tv", "window"], "window"),
+                    (&["mirror", "virtual"], "virtual"),
+                    (&["mirror", "tv"], "fast"),
+                ] {
+                    asked.lock().unwrap().clear();
+                    let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+                    tokio::time::timeout(std::time::Duration::from_secs(10), run(&args))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(asked.lock().unwrap().as_slice(), [want], "{args:?}");
+                }
             }
         }
+    }
+
+    /// `luchctl audio format`: alone the one for every receiver, with a receiver its own, `default` back to the one
+    /// for all; a word it does not know is refused before luchd is asked.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_sound_format_is_set_for_all_or_for_one() {
+        let _bus = BUS_NAME.lock().await;
+        let fake = FakeLuchd::new(false);
+        let formats = fake.formats.clone();
+        let Some(_server) = serve(fake).await else {
+            return;
+        };
+        let luchctl = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            async move {
+                tokio::time::timeout(std::time::Duration::from_secs(10), run(&args))
+                    .await
+                    .unwrap()
+            }
+        };
+        luchctl(&["audio", "format", "pcm"]).await.unwrap();
+        luchctl(&["audio", "format", "opus", "TV"]).await.unwrap();
+        luchctl(&["audio", "format", "default", "tv"])
+            .await
+            .unwrap();
+        luchctl(&["audio", "format"]).await.unwrap();
+        assert!(luchctl(&["audio", "format", "aac"]).await.is_err());
+        assert!(luchctl(&["audio", "format", "default"]).await.is_err());
+        let set = |i: &str, f: &str| (i.to_string(), f.to_string());
+        assert_eq!(
+            formats.lock().unwrap().as_slice(),
+            [set("", "pcm"), set("tv", "opus"), set("tv", "default")]
+        );
     }
 
     #[test]

@@ -55,6 +55,9 @@ done
 echo "every GStreamer plugin found"
 test -f "$H/.config/systemd/user/luchd.service" && grep -q "ExecStart=$H/.local/bin/luchd" "$H/.config/systemd/user/luchd.service"
 grep -q '^kind=release' "$H/.local/share/luch/install"
+# The password was given (sudo without one here): the pen and gamepad rule is written.
+grep -q 'TAG+="uaccess"' /etc/udev/rules.d/60-luch-uinput.rules && grep -qx uinput /etc/modules-load.d/luch-uinput.conf
+echo "the uinput rule is there"
 test -f "$H/.local/share/gnome-shell/extensions/luch@toxblh.github.io/extension.js" || echo "(no gnome-shell here: no extension, as expected)"
 
 say "luchd starts and answers on its session bus"

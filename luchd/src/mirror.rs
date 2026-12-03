@@ -28,6 +28,7 @@ use crate::display::{Layout, Size};
 
 static VIRTUAL_SETUP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 use luch_proto::control;
+use luch_proto::red;
 pub use luch_proto::session::{kbps_for, session_size, AUDIO_BPS, AUDIO_FRAME_MS, FPS};
 use luch_proto::wire::{
     self, header, opus_head, F_CONFIG, F_IDR, HEADER, KIND_AUDIO, KIND_VIDEO, SHARD,
@@ -72,8 +73,15 @@ pub struct Target {
     pub ws: Option<WebMedia>,
     /// The `audio` part of `start` (limits::start_audio), or None for the picture only.
     pub audio: Option<Value>,
+    /// The format the session's sound is captured in (limits::agree): Opus, or raw PCM (limits::PCM).
+    pub sound: &'static str,
+    /// Each sound packet carries copies of earlier frames (limits::agree_red, PROTOCOL.md 4): to every receiver of the
+    /// sound at the start, and to one that joins later if it reads them.
+    pub red: bool,
     /// Sound only, like a speaker (PROTOCOL.md 4d): no capture of the screen, no video stream.
     pub audio_only: bool,
+    /// The scale of a virtual monitor (display::virtual_scale): 2 for an iPad, so its desktop is at Retina size.
+    pub virtual_scale: f64,
     /// The receiver's input may drive this computer once the person allows it (PROTOCOL.md 4i).
     pub input: Option<crate::input::Config>,
     /// The receiver's id: what an "always" is remembered by.
@@ -82,6 +90,52 @@ pub struct Target {
     pub group: Option<Group>,
     /// Hears the id of each member that leaves the group (removed, or by itself) while the others play on.
     pub left: mpsc::UnboundedSender<String>,
+    /// A test tone instead of this computer's sound (Tone::from_env).
+    pub tone: Option<Tone>,
+}
+
+/// A steady sine sent instead of the computer's sound, to measure the sound path (docs/audio.md):
+/// `LUCH_TEST_TONE=997` (Hz), and `LUCH_TEST_DRIFT_PPM=200` for a sender whose sound clock runs that much fast
+/// (48009.6 samples a second at 200), as a sound card's crystal may.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Tone {
+    pub freq: f64,
+    pub drift_ppm: f64,
+}
+
+impl Tone {
+    pub fn from_env() -> Option<Tone> {
+        let num = |k: &str| {
+            std::env::var(k)
+                .ok()
+                .and_then(|v| v.trim().parse::<f64>().ok())
+        };
+        let freq = num("LUCH_TEST_TONE").filter(|f| *f > 0.0 && *f < 24_000.0)?;
+        Some(Tone {
+            freq,
+            drift_ppm: num("LUCH_TEST_DRIFT_PPM").unwrap_or(0.0),
+        })
+    }
+
+    /// The source in a pipeline description: half of full scale, in 5 ms buffers.
+    fn source(&self) -> String {
+        format!(
+            "audiotestsrc is-live=true wave=sine freq={} volume=0.5 samplesperbuffer=240 \
+             ! audio/x-raw,format=S16LE,rate=48000,channels=2",
+            self.freq
+        )
+    }
+
+    /// The tone's pipeline clock: the system clock, `drift_ppm` fast. The live tone is made by it, and the pts are on
+    /// it, as on a computer whose crystal is off; the receiver plays by its own.
+    fn clock(&self) -> gst::Clock {
+        let c = gst::glib::Object::new::<gst::SystemClock>();
+        let now = c.internal_time();
+        let denom = 10_000_000u64;
+        let num = (denom as f64 * (1.0 + self.drift_ppm / 1e6)).round() as u64;
+        c.set_calibration(now, now, num, denom);
+        c.upcast()
+    }
 }
 
 /// A group session (PROTOCOL.md 4k): this target and its other members present every frame at pts + D.
@@ -112,6 +166,10 @@ pub struct Member {
     pub address: Ipv4Addr,
     pub ifname: String,
     pub audio: Option<Value>,
+    /// The sound formats it plays (limits::plays): it gets sound only in the session's own.
+    pub plays: Vec<&'static str>,
+    /// It reads redundant copies of sound frames (limits::reads_red).
+    pub red: bool,
     pub cmd: mpsc::Sender<Cmd>,
     pub events: broadcast::Receiver<Value>,
     /// The codecs it shows (luch_proto::session::shows): what a group's picture may be in while it is a member.
@@ -235,12 +293,47 @@ pub(crate) async fn offers(sc: &Screencast, source: SourceType) -> Result<(), St
     ))
 }
 
+/// The start of a refusal of the sound's format: the show then goes on without sound (`start_without_sound`).
+const SOUND_REFUSED: &str = "the receiver does not play the sound format ";
+
+/// `{"t":"error","code":"codec","detail":"audio/…","for":"start"}`: the receiver refuses the sound, not the show.
+fn sound_refused(v: &Value) -> bool {
+    v["t"] == "error"
+        && v["code"] == "codec"
+        && v["detail"]
+            .as_str()
+            .is_some_and(|d| d.starts_with("audio/"))
+}
+
+/// A start whose sound the receiver refused, sent again without it: the picture goes on, silent, said in the log.
+/// The receiver's `ready`; None when there was no sound to drop (the refusal stands).
+async fn start_without_sound(
+    name: &str,
+    why: &str,
+    start: &mut Value,
+    cmd: &mpsc::Sender<Cmd>,
+    events: &mut broadcast::Receiver<Value>,
+) -> Option<Result<Value, String>> {
+    start.as_object_mut()?.remove("audio")?;
+    eprintln!("[luchd] {name}: {why}: showing without sound");
+    if cmd.send(Cmd::Send(start.clone())).await.is_err() {
+        return Some(Err("control channel closed".into()));
+    }
+    Some(await_ready(events).await)
+}
+
 /// Waits for a receiver's `ready` (or its refusal) after a start.
 async fn await_ready(events: &mut broadcast::Receiver<Value>) -> Result<Value, String> {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             match events.recv().await {
                 Ok(v) if v["t"] == "ready" => return Ok(v),
+                Ok(v) if sound_refused(&v) => {
+                    return Err(format!(
+                        "{SOUND_REFUSED}{}",
+                        v["detail"].as_str().unwrap_or("?")
+                    ))
+                }
                 Ok(v) if v["t"] == "error" || v["t"] == "stop" => {
                     return Err(receiver_stop(&v).unwrap_or_else(|| format!("receiver: {v}")))
                 }
@@ -537,9 +630,15 @@ impl LocalMute {
             "load-module",
             "module-null-sink",
             &format!("sink_name={CAST_SINK}"),
+            // The stream's own format: nothing resampled or converted before it is recorded.
+            "rate=48000",
+            "channels=2",
+            "format=s16le",
             // Its monitor before its volume (PipeWire takes it after by default): what is recorded for the receivers,
             // and played here in step, is the sound at full level whatever the keys did to the null sink.
-            "sink_properties='device.description=Luch monitor.channel-volumes=false'",
+            // Never suspended while idle: the monitor keeps time (silence) and the first sound is not cut.
+            "sink_properties='device.description=Luch monitor.channel-volumes=false node.pause-on-idle=false \
+             session.suspend-timeout-seconds=0'",
         ])?;
         let mute = LocalMute {
             prev: prev.clone(),
@@ -948,6 +1047,16 @@ pub struct Dest {
     /// It joined a stream already running: it gets nothing before the frame it can start from (a picture's IDR, the
     /// sound's OpusHead), so that it never decodes a P-frame of a picture it never had.
     waiting: AtomicBool,
+    /// Its sound packets carry copies of the frames sent to it before (PROTOCOL.md 4, audio).
+    red: Copies,
+}
+
+/// The sound frames sent to one receiver lately, as they went (sealed for it, with its D), to copy into its next
+/// packets; None for a receiver that does not read copies.
+type Copies = Option<Mutex<red::Sent>>;
+
+fn copies(on: bool) -> Copies {
+    on.then(|| Mutex::new(red::Sent::new(AUDIO_FRAME_MS)))
 }
 
 impl Dest {
@@ -976,7 +1085,14 @@ impl Dest {
             seal: None,
             member: String::new(),
             waiting: AtomicBool::new(false),
+            red: None,
         }
+    }
+
+    /// Its sound packets carry copies of earlier frames when `on`.
+    fn with_red(mut self, on: bool) -> Self {
+        self.red = copies(on);
+        self
     }
 
     fn of_member(mut self, id: &str) -> Self {
@@ -1067,6 +1183,12 @@ struct Tx {
     out: Out,
     kind: u8,
     seq: AtomicU32,
+    /// The OpusHead's own numbers (PROTOCOL.md 4, audio): from the top half, so the frames' run on without a gap.
+    config_seq: AtomicU32,
+    /// Nothing sent yet: the first packet says a group's timeline starts anew.
+    first: AtomicBool,
+    /// The web receiver's copies of earlier sound frames (a receiver over UDP has its own, in its Dest).
+    red: Copies,
     warned: AtomicBool,
     bytes: AtomicU64,
     lat_sum: AtomicU64, // host latency, 0.1 ms units, summed over frames
@@ -1091,12 +1213,13 @@ const BURST_GAP: Duration = Duration::from_micros(250);
 impl Tx {
     /// The same stream to several receivers (a group), each on its own socket.
     /// `to`: each receiver's interface, address, media key (from its `ready`, over TLS only) and id.
-    fn open_many(kind: u8, to: &[MediaTo], dscp: u32) -> std::io::Result<Self> {
+    /// `red`: their sound packets carry copies of earlier frames.
+    fn open_many(kind: u8, to: &[MediaTo], dscp: u32, red: bool) -> std::io::Result<Self> {
         let dests = to
             .iter()
             .map(|(ifname, addr, key, id)| {
                 Dest::open(ifname, *addr, dscp, key.as_deref().and_then(Seal::new))
-                    .map(|d| d.of_member(id))
+                    .map(|d| d.of_member(id).with_red(red))
             })
             .collect::<std::io::Result<Vec<_>>>()?;
         Ok(Self::udp(kind, dests))
@@ -1120,12 +1243,21 @@ impl Tx {
             out,
             kind,
             seq: AtomicU32::new(0),
+            config_seq: AtomicU32::new(0),
+            first: AtomicBool::new(true),
+            red: None,
             warned: AtomicBool::new(false),
             bytes: AtomicU64::new(0),
             lat_sum: AtomicU64::new(0),
             timeline: AtomicBool::new(false),
             delay: AtomicU16::new(0),
         }
+    }
+
+    /// The web receiver's sound packets carry copies of earlier frames when `on`.
+    fn with_red(mut self, on: bool) -> Self {
+        self.red = copies(on);
+        self
     }
 
     /// This stream plays to a group: its first frame says its pts start anew.
@@ -1186,16 +1318,32 @@ impl Tx {
 
     // ponytail: one send() per shard; sendmmsg/UDP_SEGMENT if the syscall count ever shows up in profiles.
     fn send_frame(&self, data: &[u8], flags: u8, pts_us: u64, host_lat: u16) {
-        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
-        // In a group, the first frame of a pipeline marks its pts as starting anew (PROTOCOL.md 4k).
-        let flags = if seq == 0 && self.timeline.load(Ordering::Relaxed) {
+        // An OpusHead takes a number from the top half (PROTOCOL.md 4, audio), a nonce of its own when sealed: the
+        // frames' numbers run on without a gap, which a receiver would stand in for as a lost frame.
+        let config = self.kind == KIND_AUDIO && flags & F_CONFIG != 0;
+        let seq = if config {
+            0x8000_0000 | self.config_seq.fetch_add(1, Ordering::Relaxed)
+        } else {
+            self.seq.fetch_add(1, Ordering::Relaxed)
+        };
+        let first = self.first.swap(false, Ordering::Relaxed);
+        // In a group, the first packet of a pipeline marks its pts as starting anew (PROTOCOL.md 4k).
+        let flags = if first && self.timeline.load(Ordering::Relaxed) {
             flags | crate::sync::F_TIMELINE
         } else {
             flags
         };
+        // Copies of earlier frames ride on every sound frame (not on an OpusHead) to a receiver that reads them.
+        let with_copies = |r: &Copies| {
+            if self.kind == KIND_AUDIO && !config && r.is_some() {
+                flags | red::FLAG
+            } else {
+                flags
+            }
+        };
         self.bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
         self.lat_sum.fetch_add(host_lat as u64, Ordering::Relaxed);
-        if seq == 0 {
+        if first {
             eprintln!(
                 "[luchd] first {} frame: {} bytes",
                 if self.kind == KIND_VIDEO {
@@ -1211,12 +1359,13 @@ impl Tx {
                 let dests = self.dests();
                 // Each receiver's frame: sealed with its own key over the header it will carry, its own delay D
                 // included (PROTOCOL.md 4, 4k), so the receiver authenticates exactly what it gets: D is read once.
-                type Body<'a> = (&'a Dest, [u8; 2], std::borrow::Cow<'a, [u8]>);
+                type Body<'a> = (&'a Dest, [u8; 2], u8, std::borrow::Cow<'a, [u8]>);
                 let frames: Vec<Body> = dests
                     .iter()
                     .filter(|d| d.takes(self.kind, flags))
                     .map(|d| {
                         let delay = d.delay.load(Ordering::Relaxed).to_be_bytes();
+                        let flags = with_copies(&d.red);
                         let body = match &d.seal {
                             Some(seal) => {
                                 let len = data.len() + TAG;
@@ -1235,13 +1384,13 @@ impl Tx {
                             }
                             None => std::borrow::Cow::Borrowed(data),
                         };
-                        (&**d, delay, body)
+                        (&**d, delay, flags, body)
                     })
                     .collect();
                 let parts: Vec<(&Dest, [u8; 2], Vec<_>)> = frames
                     .iter()
-                    .map(|(d, delay, body)| {
-                        let p = wire::shards(self.kind, flags, seq, pts_us as u32, host_lat, body);
+                    .map(|(d, delay, flags, body)| {
+                        let p = wire::shards(self.kind, *flags, seq, pts_us as u32, host_lat, body);
                         (*d, *delay, p.collect())
                     })
                     .collect();
@@ -1260,6 +1409,10 @@ impl Tx {
                         pkt.extend_from_slice(h);
                         pkt[22..24].copy_from_slice(delay);
                         pkt.extend_from_slice(chunk);
+                        // A sound frame is one datagram: the earlier ones follow it, and it is kept for the next.
+                        if let (Some(r), true) = (&d.red, pkt[1] & red::FLAG != 0 && p.len() == 1) {
+                            r.lock().unwrap().append(&mut pkt, seq);
+                        }
                         // A lost datagram is recovered by the receiver's keyframe request; just report the first failure.
                         if let Err(e) = d.sock.send(&pkt) {
                             if !self.warned.swap(true, Ordering::Relaxed) {
@@ -1270,7 +1423,8 @@ impl Tx {
                 }
             }
             Out::Ws(tx, idr) => {
-                let mut msg = Vec::with_capacity(HEADER + data.len());
+                let flags = with_copies(&self.red);
+                let mut msg = Vec::with_capacity(red::MAX_DATAGRAM);
                 msg.extend_from_slice(&header(
                     self.kind,
                     flags,
@@ -1282,6 +1436,9 @@ impl Tx {
                     host_lat,
                 ));
                 msg.extend_from_slice(data);
+                if let (Some(r), true) = (&self.red, flags & red::FLAG != 0) {
+                    r.lock().unwrap().append(&mut msg, seq);
+                }
                 if let (Err(TrySendError::Full(_) | TrySendError::Closed(_)), Some(idr)) =
                     (tx.try_send(msg), idr)
                 {
@@ -1695,21 +1852,49 @@ fn missing_words(m: Missing, f: Family, vendor: Option<u16>, fast: bool) -> Stri
     }
 }
 
+/// How the computer's sound is recorded: the monitor of the default sink (the `luch_cast` null sink while a session
+/// runs), timestamped by the capture's own clock as it hands the samples out, never by when they reach the pipeline
+/// (do-timestamp would put the scheduling jitter of every buffer into the stream; docs/audio.md).
+///
+/// `pulsesrc` with 40 ms of buffer in 5 ms periods: one late wake of luchd loses nothing.
+///
+/// `LUCH_AUDIO_CAPTURE=pipewire`: `pipewiresrc` straight on the sink instead (`stream.capture.sink`; `media.type`, or
+/// the session manager looks for a video node of that name and finds none), its quantum 256 samples (5.3 ms) and at
+/// least 4 of them buffered. Not the default until it has been checked on real computers (docs/audio.md): in a
+/// container it recorded, but not every time.
+pub fn sound_capture() -> String {
+    let pipewire = std::env::var("LUCH_AUDIO_CAPTURE").as_deref() == Ok("pipewire")
+        && gst::ElementFactory::find("pipewiresrc").is_some();
+    let sink = pactl(&["get-default-sink"]).filter(|s| !s.is_empty() && !s.contains(' '));
+    match (pipewire, sink) {
+        (true, Some(sink)) => format!(
+            "pipewiresrc target-object={sink} min-buffers=4 do-timestamp=false \
+             stream-properties=\"props,media.type=Audio,media.category=Capture,stream.capture.sink=true,\
+             node.latency=256/48000,node.name=luchd-capture\" \
+             ! audio/x-raw,rate=48000,channels=2"
+        ),
+        _ => format!(
+            "pulsesrc device=@DEFAULT_MONITOR@ buffer-time=40000 latency-time={lat}",
+            lat = AUDIO_FRAME_MS * 1000
+        ),
+    }
+}
+
 /// What the capture lacks on this computer, in words, before the person is asked to pick a screen: None when every
 /// element is there. `video`: the portal's (or niri's) picture goes through vapostproc; else only the sound.
-pub fn capture_missing(video: bool) -> Option<String> {
+/// `opus`: the sound is encoded (not raw PCM).
+/// `tone`: a test tone instead of the computer's sound.
+pub fn capture_missing(video: bool, opus: bool, tone: bool) -> Option<String> {
     let have = |e: &str| gst::ElementFactory::find(e).is_some();
-    let needed: &[&'static str] = if video {
-        &[
-            "pipewiresrc",
-            "vapostproc",
-            "pulsesrc",
-            "opusenc",
-            "appsink",
-        ]
+    let sound = if tone { "audiotestsrc" } else { "pulsesrc" };
+    let mut needed: Vec<&'static str> = if video {
+        vec!["pipewiresrc", "vapostproc", sound, "appsink"]
     } else {
-        &["pulsesrc", "opusenc", "appsink"]
+        vec![sound, "appsink"]
     };
+    if opus {
+        needed.push("opusenc");
+    }
     let m = needed.iter().find(|e| !have(e))?;
     let m = if *m == "vapostproc" && gst::Registry::get().find_plugin("va").is_some() {
         Missing::VaDriver
@@ -1721,12 +1906,15 @@ pub fn capture_missing(video: bool) -> Option<String> {
 }
 
 /// Video from the portal (`Some((fd, node))`) plus audio, or audio only when luch-kms does video.
+/// `pcm`: the sound goes as raw 16-bit PCM (limits::PCM, a receiver without Opus), else as Opus.
 fn pipeline(
     portal: Option<(Option<i32>, u32)>,
     size: Size,
     virtual_source: bool,
     group: bool,
     in_memory: bool,
+    pcm: bool,
+    tone: Option<Tone>,
 ) -> Result<gst::Pipeline, String> {
     let keepalive = 2000 / FPS; // resend the last frame at fps/2 when the screen is static
 
@@ -1795,17 +1983,32 @@ fn pipeline(
     } else {
         String::new()
     };
+    // PCM: little-endian 16-bit, interleaved, cut into 5 ms frames by `wire` (PROTOCOL.md 4, the iOS app's format).
+    let encode = if pcm {
+        "! audioconvert ! audio/x-raw,format=S16LE,layout=interleaved,rate=48000,channels=2"
+            .to_string()
+    } else {
+        format!(
+            "! opusenc audio-type=restricted-lowdelay frame-size={AUDIO_FRAME_MS} bitrate={AUDIO_BPS} \
+             bitrate-type=cbr"
+        )
+    };
+    let capture = match tone {
+        Some(t) => t.source(),
+        None => sound_capture(),
+    };
     let desc = format!(
-        "{video} pulsesrc device=@DEFAULT_MONITOR@ do-timestamp=true buffer-time=10000 latency-time={lat} \
-           ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 {tee}\
-           ! opusenc audio-type=restricted-lowdelay frame-size={AUDIO_FRAME_MS} bitrate={AUDIO_BPS} bitrate-type=cbr \
-           ! appsink name=a sync=false",
-        lat = AUDIO_FRAME_MS * 1000,
+        "{video} {capture} ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 {tee}\
+           {encode} ! appsink name=a sync=false"
     );
-    gst::parse::launch(&desc)
+    let p = gst::parse::launch(&desc)
         .map_err(|e| format!("pipeline: {e}"))?
         .downcast::<gst::Pipeline>()
-        .map_err(|_| "pipeline: not a pipeline".to_string())
+        .map_err(|_| "pipeline: not a pipeline".to_string())?;
+    if let Some(t) = tone.filter(|t| t.drift_ppm != 0.0) {
+        p.use_clock(Some(&t.clock()));
+    }
+    Ok(p)
 }
 
 /// The NV12 modifiers tried when vapostproc's caps list none: Intel Y-tiled, AMD DCC, AMD 64KB tiled, linear.
@@ -1897,6 +2100,8 @@ fn play_capture<R>(
     size: Size,
     virtual_source: bool,
     group: bool,
+    pcm: bool,
+    tone: Option<Tone>,
     prepare: impl Fn(&gst::Pipeline) -> R,
 ) -> Result<(gst::Pipeline, R), String> {
     let first = portal_in_memory();
@@ -1906,11 +2111,12 @@ fn play_capture<R>(
     };
     let mut last = String::new();
     for &in_memory in ways {
-        let tried = pipeline(portal, size, virtual_source, group, in_memory).and_then(|p| {
-            // Its sinks connected before it plays: nothing queues up ahead of the receivers.
-            let r = prepare(&p);
-            first_picture(&p, portal.is_some()).map(|_| (p, r))
-        });
+        let tried =
+            pipeline(portal, size, virtual_source, group, in_memory, pcm, tone).and_then(|p| {
+                // Its sinks connected before it plays: nothing queues up ahead of the receivers.
+                let r = prepare(&p);
+                first_picture(&p, portal.is_some()).map(|_| (p, r))
+            });
         match tried {
             Ok(p) => {
                 if in_memory && !first {
@@ -2059,6 +2265,7 @@ fn wire(
     idr: Arc<IdrGate>,
     size: Size,
     codec: &'static str,
+    pcm: bool,
 ) -> Arc<AtomicBool> {
     let need_head = Arc::new(AtomicBool::new(true));
     let encoder: Arc<Mutex<Option<crate::enc::Encoder>>> = Arc::default();
@@ -2152,6 +2359,9 @@ fn wire(
                 .build(),
         );
     }
+    let frames = Mutex::new(PcmFrames::default());
+    let last: Arc<Mutex<Option<(std::time::Instant, u64)>>> = Arc::default();
+    keep_even(asink.downgrade(), audio.clone(), last.clone(), pcm);
     asink.set_callbacks(
         gst_app::AppSinkCallbacks::builder()
             .new_sample(move |s| {
@@ -2159,15 +2369,148 @@ fn wire(
                 let buf = sample.buffer().ok_or(gst::FlowError::Error)?;
                 let map = buf.map_readable().map_err(|_| gst::FlowError::Error)?;
                 let (pts, lat) = timing(s, buf.pts());
+                if pcm {
+                    // Raw PCM: no head, frames of 5 ms, one a datagram.
+                    let mut last = last.lock().unwrap();
+                    for (frame, at) in frames.lock().unwrap().push(&map, pts) {
+                        audio.send_frame(&frame, 0, at, lat);
+                        *last = Some((std::time::Instant::now(), at));
+                    }
+                    return Ok(gst::FlowSuccess::Ok);
+                }
                 if nh_audio.swap(false, Ordering::Relaxed) {
                     audio.send_frame(&opus_head(), F_CONFIG, pts, 0);
                 }
+                let mut last = last.lock().unwrap();
                 audio.send_frame(&map, 0, pts, lat);
+                *last = Some((std::time::Instant::now(), pts));
                 Ok(gst::FlowSuccess::Ok)
             })
             .build(),
     );
     need_head
+}
+
+/// While the capture hands out nothing (PipeWire stopped the stream: a suspend, a switch of sinks, a stall), silence
+/// in its place: a frame every 5 ms, its pts on from the last one's, so the receiver's playout keeps its timing
+/// instead of running dry, and has no gap to conceal. It starts after 100 ms without sound (a luchd that is merely
+/// slow sends its own sound late, and silence on top of it would be a gap) and stops when the capture goes on (or the
+/// pipeline is gone).
+fn keep_even(
+    sink: gst::glib::WeakRef<gst_app::AppSink>,
+    audio: Arc<Tx>,
+    last: Arc<Mutex<Option<(std::time::Instant, u64)>>>,
+    pcm: bool,
+) {
+    let spawned = std::thread::Builder::new()
+        .name("luchd-silence".into())
+        .spawn(move || {
+            let frame = std::time::Duration::from_millis(AUDIO_FRAME_MS as u64);
+            let mut silence: Option<Vec<u8>> = None;
+            let mut filling = false;
+            loop {
+                std::thread::sleep(frame);
+                match sink.upgrade() {
+                    None => break,
+                    Some(s) if s.current_state() == gst::State::Null => {
+                        if last.lock().unwrap().is_some() {
+                            break;
+                        }
+                        continue;
+                    }
+                    Some(_) => {}
+                }
+                let mut l = last.lock().unwrap();
+                let Some((at, pts)) = *l else { continue };
+                let behind = (at.elapsed().as_micros() / frame.as_micros()) as u32;
+                if behind < 20 {
+                    filling = false;
+                    continue;
+                }
+                let silence = silence.get_or_insert_with(|| {
+                    if pcm {
+                        vec![0u8; PcmFrames::FRAME]
+                    } else {
+                        opus_silence()
+                    }
+                });
+                if silence.is_empty() {
+                    continue;
+                }
+                if !filling {
+                    eprintln!("[luchd] the sound capture stopped: silence in its place");
+                    filling = true;
+                }
+                // Each frame due since the last one: at once the first time, then one a turn.
+                let pts = pts + behind as u64 * AUDIO_FRAME_MS as u64 * 1000;
+                audio.send_frame(silence, 0, pts, 0);
+                *l = Some((at + frame * behind, pts));
+            }
+        });
+    if let Err(e) = spawned {
+        eprintln!("[luchd] silence keeper: {e}");
+    }
+}
+
+/// One 5 ms Opus packet of silence, encoded as the stream is (empty if it cannot be made).
+fn opus_silence() -> Vec<u8> {
+    let make = || -> Option<Vec<u8>> {
+        let p = gst::parse::launch(&format!(
+            "audiotestsrc wave=silence num-buffers=20 samplesperbuffer=240 \
+             ! audio/x-raw,format=S16LE,rate=48000,channels=2 \
+             ! opusenc audio-type=restricted-lowdelay frame-size={AUDIO_FRAME_MS} bitrate={AUDIO_BPS} \
+               bitrate-type=cbr ! appsink name=out sync=false"
+        ))
+        .ok()?
+        .downcast::<gst::Pipeline>()
+        .ok()?;
+        let out = p.by_name("out")?.downcast::<gst_app::AppSink>().ok()?;
+        p.set_state(gst::State::Playing).ok()?;
+        let mut packets = Vec::new();
+        while let Some(s) = out.try_pull_sample(gst::ClockTime::from_seconds(2)) {
+            packets.push(s.buffer()?.map_readable().ok()?.to_vec());
+        }
+        let _ = p.set_state(gst::State::Null);
+        // One from the middle: the encoder settled on silence.
+        packets.get(packets.len() / 2).cloned()
+    };
+    make().unwrap_or_default()
+}
+
+/// Raw PCM (48 kHz, stereo, 16-bit little-endian) cut into frames of `AUDIO_FRAME_MS`, one a datagram, as a PCM
+/// receiver reads it: whatever lengths the capture hands out, each frame is whole, with the pts of its first sample.
+#[derive(Default)]
+struct PcmFrames {
+    rest: Vec<u8>,
+    /// The pts (µs) of `rest`'s first byte.
+    rest_pts: u64,
+    started: bool,
+}
+
+impl PcmFrames {
+    const BYTES_PER_US: f64 = 48_000.0 * 4.0 / 1_000_000.0;
+    const FRAME: usize = (48 * 4) * AUDIO_FRAME_MS as usize; // 960 bytes at 5 ms
+
+    /// A buffer whose pts is off from where the last one ended by more than this (µs) follows a gap of the capture
+    /// (or a jump of its clock): the frames start over at its pts, and the part frame before it is dropped.
+    const GAP_US: u64 = 2_000;
+
+    fn push(&mut self, data: &[u8], pts: u64) -> Vec<(Vec<u8>, u64)> {
+        let expected = self.rest_pts + (self.rest.len() as f64 / Self::BYTES_PER_US).round() as u64;
+        if self.rest.is_empty() || (self.started && pts.abs_diff(expected) > Self::GAP_US) {
+            self.rest.clear();
+            self.rest_pts = pts;
+        }
+        self.started = true;
+        self.rest.extend_from_slice(data);
+        let mut out = Vec::new();
+        while self.rest.len() >= Self::FRAME {
+            let frame: Vec<u8> = self.rest.drain(..Self::FRAME).collect();
+            out.push((frame, self.rest_pts));
+            self.rest_pts += (Self::FRAME as f64 / Self::BYTES_PER_US).round() as u64;
+        }
+        out
+    }
 }
 
 /// Where a privileged `luch-kms --serve` listens, when there is one (env `LUCH_KMS_SOCKET`, else
@@ -2238,6 +2581,29 @@ impl Grabber {
 
 /// The helper: `LUCH_KMS` (one installed outside a nosuid /home, where file capabilities do not work), else the one
 /// next to luchd, else the PATH's.
+/// Why the fast mode cannot start, before it is tried: luch-kms lost its capability (an update replaced the file,
+/// and setcap needs a password). None when it has it, or runs elsewhere (a `luch-kms --serve`), or is not a file here.
+pub fn kms_permission_missing() -> Option<String> {
+    kms_permission_missing_for(&kms_exe(), kms_socket().is_some())
+}
+
+fn kms_permission_missing_for(exe: &std::path::Path, served: bool) -> Option<String> {
+    if served {
+        return None;
+    }
+    let path = exe
+        .to_str()
+        .filter(|_| exe.is_absolute() && exe.is_file())?;
+    if crate::update::has_cap(path) {
+        return None;
+    }
+    Some(format!(
+        "the fast mode needs its permission again (luch-kms was replaced, by an update or a new install): \
+         \"Allow the fast mode again\" in the Luch menu asks for your password, or run: \
+         sudo setcap cap_sys_admin+ep {path}. The other modes work meanwhile"
+    ))
+}
+
 fn kms_exe() -> std::path::PathBuf {
     std::env::var_os("LUCH_KMS")
         .map(std::path::PathBuf::from)
@@ -2714,7 +3080,8 @@ pub async fn run(
         None
     };
     // Before the person is asked to pick a screen: what this computer lacks for the capture, and what to install.
-    if let Some(m) = capture_missing(!t.kms && !t.audio_only) {
+    let pcm = t.sound == crate::limits::PCM;
+    if let Some(m) = capture_missing(!t.kms && !t.audio_only, !pcm, t.tone.is_some()) {
         return Err(m);
     }
     let wants_input = t.input.as_ref().is_some_and(|i| i.receiver_can) && t.ws.is_none();
@@ -2798,13 +3165,23 @@ pub async fn run(
     cmd.send(Cmd::Send(start.clone()))
         .await
         .map_err(|_| "control channel closed")?;
-    let ready = await_ready(&mut events).await?;
+    let ready = match await_ready(&mut events).await {
+        Err(e) if e.starts_with(SOUND_REFUSED) => {
+            match start_without_sound(&t.name, &e, &mut start, &cmd, &mut events).await {
+                Some(r) => r?,
+                None => return Err(e),
+            }
+        }
+        r => r?,
+    };
+    // The receiver's sound: only when its start has it (sound off, or refused, sends it none).
+    let target_sound = start.get("audio").is_some();
     // Web receivers take media over their websocket; everything else gets UDP sockets.
     let idr = Arc::new(IdrGate::new(IDR_COOLDOWN));
     let (video, audio) = if let Some(ws) = t.ws.clone() {
         (
             Arc::new(Tx::ws(KIND_VIDEO, ws.video, Some(idr.clone()))),
-            Arc::new(Tx::ws(KIND_AUDIO, ws.audio, None)),
+            Arc::new(Tx::ws(KIND_AUDIO, ws.audio, None).with_red(t.red)),
         )
     } else {
         let (vp, ap) = control::ready_ports(&ready).ok_or(format!("bad ready: {ready}"))?;
@@ -2822,7 +3199,7 @@ pub async fn run(
                 t.id.clone(),
             ));
         }
-        if primary.as_ref().is_none_or(|p| p.audio()) {
+        if primary.as_ref().is_none_or(|p| p.audio()) && target_sound {
             ato.push((
                 t.ifname.clone(),
                 SocketAddrV4::new(t.address, ap),
@@ -2835,14 +3212,24 @@ pub async fn run(
             let gid = g.id.clone();
             let info = (gid.as_str(), g.timeline, g.mode, g.tolerance_ms);
             for m in g.members.iter_mut() {
-                let st = member_start(&video_block, &m.audio, info, &m.who);
+                let mut st = member_start(&video_block, &m.audio, info, &m.who);
                 m.cmd
-                    .send(Cmd::Send(st))
+                    .send(Cmd::Send(st.clone()))
                     .await
                     .map_err(|_| format!("{}: control channel closed", m.who.name))?;
-                let r = await_ready(&mut m.events)
-                    .await
-                    .map_err(|e| format!("{}: {e}", m.who.name))?;
+                let r = match await_ready(&mut m.events).await {
+                    Err(e) if e.starts_with(SOUND_REFUSED) => {
+                        m.audio = None;
+                        match start_without_sound(&m.who.name, &e, &mut st, &m.cmd, &mut m.events)
+                            .await
+                        {
+                            Some(r) => r,
+                            None => Err(e),
+                        }
+                    }
+                    r => r,
+                }
+                .map_err(|e| format!("{}: {e}", m.who.name))?;
                 let key = media_key(&r).map_err(|e| format!("{}: {e}", m.who.name))?;
                 if let (true, Some(vp)) = (m.who.video(), port_of(&r, "video_port")) {
                     vto.push((
@@ -2852,7 +3239,9 @@ pub async fn run(
                         m.who.id.clone(),
                     ));
                 }
-                if let (true, Some(ap)) = (m.who.audio(), port_of(&r, "audio_port")) {
+                if let (true, true, Some(ap)) =
+                    (m.who.audio(), m.audio.is_some(), port_of(&r, "audio_port"))
+                {
                     ato.push((
                         m.ifname.clone(),
                         SocketAddrV4::new(m.address, ap),
@@ -2863,8 +3252,8 @@ pub async fn run(
             }
         }
         (
-            Arc::new(Tx::open_many(KIND_VIDEO, &vto, 40).map_err(io)?),
-            Arc::new(Tx::open_many(KIND_AUDIO, &ato, 48).map_err(io)?),
+            Arc::new(Tx::open_many(KIND_VIDEO, &vto, 40, false).map_err(io)?),
+            Arc::new(Tx::open_many(KIND_AUDIO, &ato, 48, t.red).map_err(io)?),
         )
     };
 
@@ -2887,6 +3276,12 @@ pub async fn run(
                     .await
                     .and_then(|v| crate::input::map::niri_geometry(&v, &n._output.0))
                     .unwrap_or_else(|| Geometry::alone(size.width as f64, size.height as f64)),
+                // The fast mode: luch-kms takes the biggest monitor and fits it in the picture at its own shape.
+                (None, None) if t.kms => match crate::display::biggest_monitor().await {
+                    Some((px, area, layout)) => Geometry::of_monitor(area, layout)
+                        .fitted((size.width, size.height), (px.width, px.height)),
+                    None => Geometry::alone(size.width as f64, size.height as f64),
+                },
                 (None, None) => Geometry::alone(size.width as f64, size.height as f64),
             };
             let uinput = crate::input::mode() != "portal" && crate::input::uinput::allowed();
@@ -2945,14 +3340,23 @@ pub async fn run(
         })
         .or(nv.as_ref().map(|n| (None, n.node)));
     let grouped = group.is_some();
+    let tone = t.tone;
     let started = {
         let (video, audio, idr) = (video.clone(), audio.clone(), idr.clone());
         tokio::task::spawn_blocking(move || {
-            play_capture(source, size, virtual_source, grouped, |p| {
+            play_capture(source, size, virtual_source, grouped, pcm, tone, |p| {
                 if std::env::var_os("LUCH_PROBE").is_some() {
                     probe_stages(p);
                 }
-                wire(p, video.clone(), audio.clone(), idr.clone(), size, codec)
+                wire(
+                    p,
+                    video.clone(),
+                    audio.clone(),
+                    idr.clone(),
+                    size,
+                    codec,
+                    pcm,
+                )
             })
         })
         .await
@@ -3000,7 +3404,7 @@ pub async fn run(
     // The target is in the session until it leaves a group that plays on without it.
     let mut primary_in = true;
     let virtual_monitor = if let Some(layout) = &layout {
-        match layout.place_new_right(size).await {
+        match layout.place_new_right(size, t.virtual_scale).await {
             Ok(connector) => Some(connector),
             Err(e) => {
                 let _ = p.set_state(gst::State::Null);
@@ -3015,7 +3419,20 @@ pub async fn run(
         None
     };
     drop(virtual_setup);
-    eprintln!("[luchd] mirroring to {} ({})", t.name, t.address);
+    eprintln!(
+        "[luchd] mirroring to {} ({}): {}",
+        t.name,
+        t.address,
+        if t.audio_only {
+            "sound only".to_string()
+        } else if t.kms {
+            "fast (luch-kms)".to_string()
+        } else if t.niri_virtual {
+            "virtual (niri)".to_string()
+        } else {
+            format!("portal {:?}", t.source)
+        }
+    );
     // This computer's part of a group: its sound played here as late as the receivers play it.
     let mut local = gs.as_ref().map(|_| crate::in_step::Local::default());
     if let Some(l) = local.as_mut() {
@@ -3087,12 +3504,24 @@ pub async fn run(
                             continue;
                         }
                     }
+                    // Sound in the session's format, or none for a member that does not play it.
+                    m.audio = crate::limits::in_codec(m.audio.take(), t.sound, &m.plays);
                     // Its start, with the group's timeline; the session plays on while it answers.
                     let start = member_start(&video_block, &m.audio, g.info(), &m.who);
                     let tx = joined_tx.clone();
                     tokio::spawn(async move {
-                        let r = match m.cmd.send(Cmd::Send(start)).await {
-                            Ok(()) => await_ready(&mut m.events).await,
+                        let mut start = start;
+                        let r = match m.cmd.send(Cmd::Send(start.clone())).await {
+                            Ok(()) => match await_ready(&mut m.events).await {
+                                Err(e) if e.starts_with(SOUND_REFUSED) => {
+                                    m.audio = None;
+                                    let (name, cmd) = (m.who.name.clone(), m.cmd.clone());
+                                    start_without_sound(&name, &e, &mut start, &cmd, &mut m.events)
+                                        .await
+                                        .unwrap_or(Err(e))
+                                }
+                                r => r,
+                            },
                             Err(_) => Err("control channel closed".into()),
                         };
                         let _ = tx.send((m, r, reply)).await;
@@ -3144,9 +3573,9 @@ pub async fn run(
                         let d = Dest::open(&m.ifname, SocketAddrV4::new(m.address, vp), 40, seal()?).map_err(io)?;
                         new.push(video.join(d.of_member(&m.who.id)));
                     }
-                    if let (true, Some(ap)) = (m.who.audio(), port_of(&r, "audio_port")) {
+                    if let (true, true, Some(ap)) = (m.who.audio(), m.audio.is_some(), port_of(&r, "audio_port")) {
                         let d = Dest::open(&m.ifname, SocketAddrV4::new(m.address, ap), 48, seal()?).map_err(io)?;
-                        new.push(audio.join(d.of_member(&m.who.id)));
+                        new.push(audio.join(d.of_member(&m.who.id).with_red(t.red && m.red)));
                     }
                     Ok(new)
                 });
@@ -3178,12 +3607,16 @@ pub async fn run(
             Some((a, opened)) = answers.recv(), if primary_in => {
                 if let Some(i) = input.as_mut() {
                     if let Some(p) = opened {
-                        let geo = crate::input::map::Geometry::from_stream(
+                        let mut geo = crate::input::map::Geometry::from_stream(
                             p.0.position,
                             p.0.size,
                             (size.width, size.height),
                             None,
                         );
+                        // luch-kms fits the screen into the picture at its shape: its bars are no part of it.
+                        if let Some((w, h)) = p.0.size.filter(|s| s.0 > 0 && s.1 > 0) {
+                            geo = geo.fitted((size.width, size.height), (w as u32, h as u32));
+                        }
                         i.attach(p.0.clone(), geo);
                         input_portal = Some(p);
                     }
@@ -3561,6 +3994,29 @@ mod tests {
     }
 
     #[test]
+    fn a_luch_kms_without_its_permission_is_said_before_the_show() {
+        let f = std::env::temp_dir().join(format!("luch-kms-nocap-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&f, b"#!/bin/sh\n").unwrap();
+        let why = kms_permission_missing_for(&f, false).unwrap();
+        assert!(why.contains("Allow the fast mode again"), "{why}");
+        assert!(
+            why.contains(&format!("setcap cap_sys_admin+ep {}", f.display())),
+            "{why}"
+        );
+        assert_eq!(
+            kms_permission_missing_for(&f, true),
+            None,
+            "a luch-kms --serve has its own"
+        );
+        assert_eq!(
+            kms_permission_missing_for(std::path::Path::new("luch-kms"), false),
+            None,
+            "not a file here"
+        );
+        let _ = std::fs::remove_file(f);
+    }
+
+    #[test]
     fn a_cancelled_dialog_or_a_receiver_that_ended_it_is_no_failure() {
         let cancelled = portal_error(
             "portal",
@@ -3724,6 +4180,67 @@ mod tests {
         }
     }
 
+    /// Sound to a group where one member reads copies (PROTOCOL.md 4, audio): its packets carry frames n−2 and n−4 as
+    /// they went to it (header and sealed payload), each opening under its own header; the other's are the frame
+    /// alone. An OpusHead carries none and takes its number from the top half: the frames' numbers have no gap.
+    #[test]
+    fn sound_carries_copies_to_a_receiver_that_reads_them() {
+        let key = [9u8; 16];
+        let (rx_a, mut da) = pair();
+        let (rx_b, db) = pair();
+        da.seal = Seal::new(&key);
+        let tx = Tx::udp(KIND_AUDIO, vec![da.with_red(true), db]);
+        tx.send_frame(&opus_head(), F_CONFIG, 0, 0);
+        for i in 0..5u8 {
+            tx.send_frame(&[i; 100], 0, i as u64 * 5000, 0);
+        }
+        let recv = |rx: &UdpSocket| {
+            let mut buf = [0u8; 2000];
+            let n = rx.recv(&mut buf).unwrap();
+            buf[..n].to_vec()
+        };
+        let seal = Seal::new(&key).unwrap();
+        let open = |h: &wire::Header, body: &[u8]| {
+            let mut f = body.to_vec();
+            assert!(
+                seal.open(&h.to_bytes(), &mut f),
+                "opens under its own header"
+            );
+            f
+        };
+        for rx in [&rx_a, &rx_b] {
+            let (h, _) = wire::Header::parse(&recv(rx))
+                .map(|(h, d)| (h, d.len()))
+                .unwrap();
+            assert_eq!((h.seq, h.flags), (0x8000_0000, F_CONFIG));
+        }
+        let a: Vec<Vec<u8>> = (0..5).map(|_| recv(&rx_a)).collect();
+        let (h, rest) = wire::Header::parse(&a[4]).unwrap();
+        assert_eq!((h.seq, h.flags), (4, red::FLAG));
+        assert_eq!(open(&h, &rest[..h.len as usize]), [4; 100]);
+        let copies: Vec<_> = red::copies(&a[4], HEADER + h.len as usize).collect();
+        assert_eq!(
+            copies.iter().map(|(c, _)| c.seq).collect::<Vec<_>>(),
+            [2, 0]
+        );
+        for (c, body) in copies {
+            assert_eq!(
+                &a[c.seq as usize][..HEADER + body.len()],
+                &[&c.to_bytes()[..], body].concat()
+            );
+            assert_eq!(open(&c, body), [c.seq as u8; 100]);
+        }
+        for i in 0..5u8 {
+            let b = recv(&rx_b);
+            assert_eq!(
+                (b[1], b.len()),
+                (0, HEADER + 100),
+                "no copies for one that does not read them"
+            );
+            assert_eq!((b[11], &b[HEADER..]), (i, &[i; 100][..]));
+        }
+    }
+
     fn pair() -> (UdpSocket, Dest) {
         let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
         rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
@@ -3821,7 +4338,8 @@ mod tests {
         audio.send_frame(b"o", 0, 2, 0);
         audio.send_frame(&opus_head(), F_CONFIG, 3, 0);
         audio.send_frame(b"o", 0, 3, 0);
-        assert_eq!(got(&b), [(3, F_CONFIG, 0), (4, 0, 0)]);
+        // The OpusHeads number from the top half; the frames' numbers run on without them.
+        assert_eq!(got(&b), [(0x8000_0001, F_CONFIG, 0), (2, 0, 0)]);
         assert_eq!(got(&a).len(), 5);
     }
 
@@ -3860,6 +4378,8 @@ mod tests {
             address: Ipv4Addr::LOCALHOST,
             ifname: String::new(),
             audio: None,
+            plays: vec![crate::limits::OPUS],
+            red: false,
             cmd,
             events: events.subscribe(),
             shows: vec![luch_proto::session::AVC],
@@ -3996,6 +4516,118 @@ mod tests {
         assert!(s.get("watch_device").is_none(), "off by default");
     }
 
+    #[test]
+    fn pcm_goes_in_whole_5_ms_frames_with_their_own_pts() {
+        let mut f = PcmFrames::default();
+        // 7 ms in, 960 bytes a frame: one frame now, its pts the buffer's.
+        let out = f.push(&vec![1u8; 1344], 1_000);
+        assert_eq!(out.len(), 1);
+        assert_eq!((out[0].0.len(), out[0].1), (960, 1_000));
+        // 4 ms more: the 2 ms left over and 3 of these make the next frame, 5 ms after the first.
+        let out = f.push(&vec![2u8; 768], 8_000);
+        assert_eq!(out.len(), 1);
+        assert_eq!((out[0].0.len(), out[0].1), (960, 6_000));
+        assert_eq!(&out[0].0[..384], &[1u8; 384][..]);
+        assert_eq!(&out[0].0[384..], &[2u8; 576][..]);
+    }
+
+    /// The OpusHead sent is the one opusenc makes for the stream luchd encodes: its pre-skip is the encoder's.
+    #[test]
+    fn the_opus_head_has_the_encoders_pre_skip() {
+        gst::init().unwrap();
+        if gst::ElementFactory::find("opusenc").is_none() {
+            return;
+        }
+        let p = gst::parse::launch(&format!(
+            "audiotestsrc num-buffers=4 samplesperbuffer=240 ! audio/x-raw,rate=48000,channels=2 \
+             ! opusenc audio-type=restricted-lowdelay frame-size={AUDIO_FRAME_MS} bitrate={AUDIO_BPS} \
+               bitrate-type=cbr ! appsink name=out sync=false"
+        ))
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        let out = p
+            .by_name("out")
+            .unwrap()
+            .downcast::<gst_app::AppSink>()
+            .unwrap();
+        p.set_state(gst::State::Playing).unwrap();
+        let sample = out.pull_sample().unwrap();
+        let _ = p.set_state(gst::State::Null);
+        let caps = sample.caps().unwrap().structure(0).unwrap().to_owned();
+        let headers = caps.get::<gst::ArrayRef>("streamheader").unwrap();
+        let head = headers.as_slice()[0].get::<gst::Buffer>().unwrap();
+        let head = head.map_readable().unwrap();
+        assert_eq!(&head[..8], b"OpusHead");
+        assert_eq!(head[10..12], opus_head()[10..12], "pre-skip");
+    }
+
+    /// After a gap of the capture the frames start over at the new buffer's pts: the sound after it is not stamped
+    /// as if it had followed on (which would play it early, and the receiver's clock would chase the error).
+    #[test]
+    fn pcm_frames_start_over_after_a_capture_gap() {
+        let mut f = PcmFrames::default();
+        assert_eq!(f.push(&vec![1u8; 1344], 1_000)[0].1, 1_000);
+        // 2 ms left over; the next buffer comes 30 ms late.
+        let out = f.push(&vec![2u8; 1344], 38_000);
+        assert_eq!(out.len(), 1);
+        assert_eq!((out[0].0.len(), out[0].1), (960, 38_000));
+        assert!(out[0].0.iter().all(|&b| b == 2));
+        // A jitter of under a millisecond is not a gap: the 2 ms left over go on.
+        let out = f.push(&vec![3u8; 960], 45_900);
+        assert_eq!(out[0].1, 43_000);
+        assert_eq!(&out[0].0[..384], &[2u8; 384][..]);
+    }
+
+    /// A receiver without Opus that still gets an Opus start (an older sender's choice, or a welcome that did not
+    /// say): it refuses the sound with `codec`, and the show goes on without sound instead of failing.
+    #[tokio::test]
+    async fn a_refused_sound_format_leaves_the_picture_without_sound() {
+        let (cmd, mut sent) = mpsc::channel(4);
+        let (events_tx, mut events) = broadcast::channel(8);
+        let mut start = control::start(
+            Some(&control::Video {
+                codec: luch_proto::session::AVC,
+                width: 1920,
+                height: 1080,
+                fps: 60,
+            }),
+            Some(&json!({"codec": "audio/opus", "rate": 48000, "channels": 2, "frame_ms": 5})),
+        );
+        events_tx
+            .send(json!({"t": "error", "code": "codec", "detail": "audio/opus", "for": "start"}))
+            .unwrap();
+        let why = await_ready(&mut events).await.unwrap_err();
+        assert!(why.starts_with(SOUND_REFUSED), "{why}");
+        let receiver = tokio::spawn(async move {
+            let Some(Cmd::Send(again)) = sent.recv().await else {
+                panic!("no second start")
+            };
+            assert!(again.get("audio").is_none(), "{again}");
+            assert_eq!(again["video"]["codec"], "video/avc");
+            events_tx
+                .send(json!({"t": "ready", "video_port": 1, "audio_port": 2}))
+                .unwrap();
+        });
+        let ready = start_without_sound("iPad", &why, &mut start, &cmd, &mut events)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ready["t"], "ready");
+        assert!(start.get("audio").is_none());
+        receiver.await.unwrap();
+        // A refusal with no sound to drop stands.
+        assert!(
+            start_without_sound("iPad", &why, &mut start, &cmd, &mut events)
+                .await
+                .is_none()
+        );
+        // Not a sound refusal: a video codec it does not decode.
+        assert!(!sound_refused(
+            &json!({"t": "error", "code": "codec", "detail": "video/hevc"})
+        ));
+    }
+
     #[tokio::test]
     async fn kms_idr_resends_opus_head_without_requesting_video_idr() {
         gst::init().unwrap();
@@ -4020,6 +4652,7 @@ mod tests {
             idr.clone(),
             Size::default(),
             luch_proto::session::AVC,
+            false,
         );
         pipeline.set_state(gst::State::Playing).unwrap();
         for _ in 0..2 {

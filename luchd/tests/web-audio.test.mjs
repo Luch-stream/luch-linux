@@ -1,0 +1,318 @@
+// The web receiver's sound: the page lists what it plays, hands Opus (decoded) and raw PCM to one AudioWorklet
+// playout, and that playout plays a tone through a bad network and a drifting clock without a single crackle.
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import vm from 'node:vm';
+
+const script = readFileSync(new URL('../src/web.html', import.meta.url), 'utf8').split('<script>')[1].split('</script>')[0];
+
+function receiver({worklet = true, opus = true} = {}) {
+  const sent = [], posted = [];
+  const node = {style: {}, textContent: '', offsetParent: null, querySelector() {return this;}, focus() {}};
+  class AudioWorkletNode {
+    constructor(ctx, name, opts) { this.name = name; this.opts = opts; this.port = {postMessage: m => posted.push(m)}; }
+    connect() {}
+  }
+  const window = {isSecureContext: true, VideoDecoder: class {}};
+  if (opus) window.AudioDecoder = class {};
+  if (worklet) window.AudioWorkletNode = AudioWorkletNode;
+  const context = vm.createContext({
+    navigator: {language: 'en', userAgent: 'Test/1'}, screen: {width: 1920, height: 1080}, devicePixelRatio: 1,
+    location: {search: ''}, URLSearchParams, window, AudioWorkletNode, Blob: class {}, URL: {createObjectURL: () => 'blob:'},
+    document: {visibilityState: 'visible', body: {}, getElementById: () => node, addEventListener() {}},
+    addEventListener() {}, setInterval() {}, console: {warn() {}, error() {}}, Date, Float32Array, DataView,
+    EncodedAudioChunk: class { constructor(o) { Object.assign(this, o); } },
+  });
+  vm.runInContext(script, context);
+  Object.assign(context, {sent});
+  vm.runInContext(`ws = {readyState: 1, send: s => sent.push(JSON.parse(s))};
+    actx = {currentTime: 0, destination: {}, audioWorklet: {addModule: async () => {}}}`, context);
+  const run = s => vm.runInContext(s, context);
+  return {run, sent, posted, context};
+}
+
+// One 5 ms stereo PCM frame of a 997 Hz tone from sample `from`, as the wire carries it: header (kind 2) + S16LE.
+function packet(seq, pts, from) {
+  const b = new Uint8Array(24 + 960), v = new DataView(b.buffer);
+  b[0] = 2;
+  v.setUint32(8, seq);
+  v.setUint32(12, pts);
+  v.setUint32(16, 960);
+  for (let i = 0; i < 240; i++) {
+    const x = Math.round(Math.sin((from + i) * 2 * Math.PI * 997 / 48000) * 16000);
+    v.setInt16(24 + i * 4, x, true);
+    v.setInt16(26 + i * 4, x, true);
+  }
+  return b;
+}
+
+test('the hello lists the sound formats this browser plays, Opus first, none without a worklet', () => {
+  for (const [opts, want] of [[{}, ['audio/opus', 'audio/pcm']], [{worklet: false}, []],
+                              [{opus: false}, ['audio/pcm']]]) {
+    const r = receiver(opts);
+    r.run('reset()');
+    const hello = r.sent.find(m => m.t === 'hello');
+    assert.deepEqual([...hello.audio], want, JSON.stringify(opts));
+    assert.equal(hello.audio_red, want.length > 0, 'copies are read wherever sound is played');
+  }
+});
+
+// A sound packet as luchd sends it with copies (flags bit5, PROTOCOL.md 4): header, payload, a count, then each copy.
+function withCopies(seq, payload, earlier = []) {
+  const one = (s, flags, d) => {
+    const b = new Uint8Array(24 + d.length), v = new DataView(b.buffer);
+    b[0] = 2; b[1] = flags;
+    v.setUint32(8, s); v.setUint32(12, s * 5000); v.setUint32(16, d.length);
+    b.set(d, 24);
+    return b;
+  };
+  const parts = [one(seq, 0x20, payload), Uint8Array.of(earlier.length), ...earlier.map(([s, d]) => one(s, 0x20, d))];
+  const b = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  parts.reduce((at, p) => (b.set(p, at), at + p.length), 0);
+  return b;
+}
+
+test('PCM copies go to the playout as copies, with how far behind their packet they came', async () => {
+  const r = receiver();
+  r.run('reset()');
+  r.run(`ctrl({t: 'start', audio: {codec: 'audio/pcm', rate: 48000, channels: 2, frame_ms: 5}})`);
+  await r.run('playerLoading');
+  const frame = n => new Uint8Array(960).fill(n);
+  r.run('media')(withCopies(12, frame(1), [[10, frame(2)], [8, frame(3)]]));
+  assert.deepEqual(r.posted.map(m => [m.seq, m.pts, m.back]), [[12, 60000, undefined], [10, 50000, 10000],
+                                                              [8, 40000, 20000]]);
+  assert.ok(Math.abs(r.posted[1].pcm[0] - 0x0202 / 32768) < 1e-9, 'the copy\'s own samples');
+});
+
+test('Opus is decoded in sequence: after a gap the packets wait for the copy, and only in a stream with copies', async () => {
+  const r = receiver();
+  const decoded = [];
+  r.context.window.AudioDecoder = r.context.AudioDecoder = class {
+    constructor(o) { this.state = 'unconfigured'; }
+    configure() { this.state = 'configured'; }
+    decode(chunk) { decoded.push([chunk.timestamp / 5000, chunk.data[0]]); }
+  };
+  r.run('reset()');
+  r.run(`ctrl({t: 'start', audio: {codec: 'audio/opus', frame_ms: 5}})`);
+  await r.run('playerLoading');
+  const head = new Uint8Array(24 + 19);
+  head[0] = 2; head[1] = 2; head[19] = 19;
+  r.run('media')(head);
+  const op = n => Uint8Array.of(n, n, n);
+  r.run('media')(withCopies(10, op(10)));
+  // 11 lost; 12 waits for it, and 13 brings its copy.
+  r.run('media')(withCopies(12, op(12), [[10, op(10)]]));
+  assert.deepEqual(decoded, [[10, 10]]);
+  r.run('media')(withCopies(13, op(13), [[11, op(11)]]));
+  assert.deepEqual(decoded, [[10, 10], [11, 11], [12, 12], [13, 13]]);
+  // 14 and its copies lost: given up on when 18 is in (its copy would have been in 16 or 18).
+  for (const n of [15, 16, 17]) r.run('media')(withCopies(n, op(n)));
+  assert.equal(decoded.length, 4);
+  r.run('media')(withCopies(18, op(18)));
+  assert.deepEqual(decoded.slice(4).map(d => d[0]), [15, 16, 17, 18]);
+  // A stream without copies is decoded as it comes.
+  const plain = (n) => { const b = withCopies(n, op(n)).slice(0, 27); b[1] = 0; return b; };
+  r.run('media')(plain(20));
+  assert.deepEqual(decoded.at(-1), [20, 20]);
+});
+
+test('PCM goes to the playout as floats with its sequence and pts, once the worklet is there', async () => {
+  const r = receiver();
+  r.run('reset()');
+  r.run(`ctrl({t: 'start', audio: {codec: 'audio/pcm', rate: 48000, channels: 2, frame_ms: 5}})`);
+  r.context.p = packet;
+  await r.run('playerLoading');
+  assert.equal(r.run('player.name'), 'luch-play');
+  assert.equal(r.run('player.opts.outputChannelCount[0]'), 2);
+  r.run('media(p(7, 35000, 0))');
+  const m = r.posted.at(-1);
+  assert.equal(m.seq, 7);
+  assert.equal(m.pts, 35000);
+  assert.equal(m.pcm.length, 480);
+  assert.ok(Math.abs(m.pcm[2] - Math.sin(2 * Math.PI * 997 / 48000) * 16000 / 32768) < 1e-4, 'the second sample, left');
+});
+
+test('Opus is decoded by WebCodecs and its PCM goes to the same playout, with the packet\'s sequence', async () => {
+  const r = receiver();
+  const decoders = [];
+  r.context.window.AudioDecoder = r.context.AudioDecoder = class {
+    constructor(o) { this.o = o; this.state = 'unconfigured'; decoders.push(this); }
+    configure(c) { this.c = c; this.state = 'configured'; }
+    decode(chunk) { this.chunk = chunk; }
+  };
+  r.run('reset()');
+  r.run(`ctrl({t: 'start', audio: {codec: 'audio/opus'}})`);
+  await r.run('playerLoading');
+  const head = new Uint8Array(24 + 19);
+  head[0] = 2; head[1] = 2; head[19] = 19;
+  r.run('media')(head);
+  assert.equal(decoders[0].c.codec, 'opus');
+  const pkt = new Uint8Array(24 + 10);
+  pkt[0] = 2; pkt[11] = 9; pkt[15] = 0x10; pkt[19] = 10;
+  r.run('media')(pkt);
+  const ts = decoders[0].chunk.timestamp;
+  let closed = false;
+  decoders[0].o.output({numberOfFrames: 240, numberOfChannels: 2, timestamp: ts, close: () => { closed = true; },
+    copyTo: (dst, {planeIndex}) => dst.fill(planeIndex ? -0.25 : 0.5)});
+  const m = r.posted.at(-1);
+  assert.equal(m.seq, 9);
+  assert.equal(m.pts, ts);
+  assert.deepEqual([m.pcm[0], m.pcm[1], m.pcm[478], m.pcm[479]], [0.5, -0.25, 0.5, -0.25]);
+  assert.ok(closed, 'the AudioData is closed');
+});
+
+// ---- the playout itself, on a fake audio thread ----
+
+function playout() {
+  let Processor;
+  const context = vm.createContext({
+    sampleRate: 48000, currentTime: 0, currentFrame: 0, Float32Array, Math, Map, Infinity, Array, Object,
+    AudioWorkletProcessor: class { constructor() { this.port = {postMessage() {}}; } },
+    registerProcessor: (name, cls) => { Processor = cls; },
+  });
+  const src = vm.runInNewContext(script.split('const PLAYOUT = ')[1].split(';\nlet player')[0]);
+  vm.runInContext(src, context);
+  return {p: new Processor(), context};
+}
+
+// A seeded xorshift, and a Pareto-tailed delay like the Rust tests' netem shim.
+function rng(seed) {
+  let s = seed >>> 0 || 1;
+  return () => { s ^= s << 13; s >>>= 0; s ^= s >>> 17; s ^= s << 5; s >>>= 0; return s / 4294967296; };
+}
+
+// The sender's 997 Hz tone through a network (loss, jitter, reorder) with its clock `ppm` off, played for `secs`.
+// `pairs`: frames sent two at a time every 10 ms, as a sound card hands them out.
+function play(secs, {ppm = 0, loss = 0, jitterMs = 0, seed = 7, red = false, pairs = false} = {}) {
+  const {p, context} = playout();
+  const rand = rng(seed), out = [], pending = [];
+  const post = data => p.port.onmessage({data});
+  const sendEvery = 5000 * (1 - ppm * 1e-6);    // the sender's 5 ms, by our clock
+  let nextSend = 0, seq = 0;
+  for (let n = 0; n * 128 < secs * 48000; n++) {
+    const now = n * 128 / 48000 * 1e6;
+    while (nextSend <= now) {
+      if (rand() >= loss) {
+        const u = rand(), pareto = (Math.pow(1 - u, -1 / 3) - 1.5) / 0.866;  // α 3, mean 0, sd 1
+        const held = pairs && seq % 2 === 0 ? sendEvery : 0;  // the first of a pair waits for the second
+        pending.push({at: nextSend + held + Math.max(0, 5000 + pareto * jitterMs * 1000), seq, pcm: tone(seq * 240)});
+      }
+      seq++; nextSend += sendEvery;
+    }
+    pending.sort((a, b) => a.at - b.at);
+    while (pending.length && pending[0].at <= now) {
+      const d = pending.shift();
+      context.currentTime = now / 1e6;
+      post({seq: d.seq, pts: d.seq * 5000, pcm: d.pcm});
+      // Its copies of frames n−2 and n−4, as luchd sends them.
+      for (const back of red ? [2, 4] : []) {
+        const s = d.seq - back;
+        if (s >= 0) post({seq: s, pts: s * 5000, pcm: tone(s * 240), back: back * 5000});
+      }
+    }
+    context.currentTime = now / 1e6; context.currentFrame = n * 128;
+    const l = new Float32Array(128), r = new Float32Array(128);
+    p.process([], [[l, r]]);
+    out.push(...l);
+  }
+  return {out, stats: p.playout.report()};
+}
+
+function tone(from) {
+  const f = new Float32Array(480);
+  for (let i = 0; i < 240; i++) f[i * 2] = f[i * 2 + 1] = Math.sin((from + i) * 2 * Math.PI * 997 / 48000) * 0.5;
+  return f;
+}
+
+// luch-latency's tone detector in short: a sine fitted to every 1 ms; after a second of settling, a jump of its phase
+// beyond the trend by 0.05 rad, or a dip of its level by 1 dB, is a discontinuity.
+function crackles(x) {
+  const w = 2 * Math.PI * 997 / 48000, B = 48;
+  const first = x.findIndex(v => Math.abs(v) > 0.05);
+  if (first < 0) return {events: ['no sound'], blocks: 0};
+  const fits = [];
+  for (let b = first + 48000; b + B <= x.length - 960; b += B) {
+    let cc = 0, ss = 0, cs = 0, xc = 0, xs = 0;
+    for (let i = b; i < b + B; i++) {
+      const c = Math.cos(w * i), s = Math.sin(w * i);
+      cc += c * c; ss += s * s; cs += c * s; xc += x[i] * c; xs += x[i] * s;
+    }
+    const det = cc * ss - cs * cs, a = (xc * ss - xs * cs) / det, bb = (xs * cc - xc * cs) / det;
+    fits.push({amp: Math.hypot(a, bb), ph: Math.atan2(-bb, a)});
+  }
+  const events = [], wrap = d => d - 2 * Math.PI * Math.round(d / (2 * Math.PI));
+  const steps = fits.slice(1).map((f, i) => wrap(f.ph - fits[i].ph));
+  const med = [...steps].sort((a, b) => a - b)[steps.length >> 1];
+  const amp = [...fits.map(f => f.amp)].sort((a, b) => a - b)[fits.length >> 1];
+  steps.forEach((d, i) => { if (Math.abs(wrap(d - med)) > 0.05) events.push(`phase ${d.toFixed(3)} at ${i} ms`); });
+  const worstPhase = Math.max(0, ...steps.map(d => Math.abs(wrap(d - med))));
+  fits.forEach((f, i) => { if (20 * Math.log10(f.amp / amp) < -1) events.push(`dip at ${i} ms`); });
+  return {events, blocks: fits.length, worstPhase};
+}
+
+test('a steady network: the tone untouched, at a short wait', () => {
+  const {out, stats} = play(5, {jitterMs: 0.5});
+  const c = crackles(out);
+  assert.deepEqual(c.events, [], JSON.stringify(stats));
+  assert.ok(c.blocks > 3500);
+  assert.ok(stats.audio_ms_p50 < 12, JSON.stringify(stats));
+  // The audio thread sees arrivals a block (2.7 ms) at a time: now and then one is a little late at the start.
+  assert.ok(stats.plc <= 3, JSON.stringify(stats));
+});
+
+for (const ppm of [200, -200]) {
+  test(`a bad network (1 % lost, 5 ms of jitter) and a clock ${ppm} ppm off: no crackle`, () => {
+    const {out, stats} = play(30, {ppm, loss: 0.01, jitterMs: 5});
+    const c = crackles(out);
+    assert.deepEqual(c.events, [], JSON.stringify(stats));
+    assert.ok(stats.plc > 20, JSON.stringify(stats));
+    assert.ok(stats.dropped + stats.repeated > 20, `the drift was taken up: ${JSON.stringify(stats)}`);
+    assert.equal(stats.resyncs, 0);
+    assert.ok(stats.audio_ms_p99 < 40, JSON.stringify(stats));
+  });
+}
+
+test('with copies, a lost frame is played from its copy: no crackle, and almost nothing concealed', () => {
+  const plain = play(30, {loss: 0.02, jitterMs: 2});
+  const {out, stats} = play(30, {loss: 0.02, jitterMs: 2, red: true});
+  assert.deepEqual(crackles(out).events, [], JSON.stringify(stats));
+  assert.equal(plain.stats.repaired, 0);
+  // About 120 of 6000 lost: nearly all repaired; concealed (lost or late) twenty times less.
+  assert.ok(stats.repaired > 100, JSON.stringify(stats));
+  assert.ok(stats.plc * 20 < plain.stats.plc, `${JSON.stringify(stats)} ${JSON.stringify(plain.stats)}`);
+  assert.ok(stats.target_ms > plain.stats.target_ms + 9, 'the wait covers the nearest copy while losses come');
+});
+
+test('a new stream (reset) starts the playout over', () => {
+  const {p} = playout();
+  p.port.onmessage({data: {seq: 5, pts: 1, pcm: tone(0)}});
+  assert.equal(p.playout.queue.size, 1);
+  p.port.onmessage({data: {reset: true}});
+  assert.equal(p.playout.queue.size, 0);
+});
+
+test('the detector itself finds a single sample missing, and 2 dB less for 5 ms', () => {
+  const x = [];
+  for (let i = 0; i < 48000 * 3; i++) x.push(Math.sin(i * 2 * Math.PI * 997 / 48000) * 0.5);
+  assert.deepEqual(crackles(x).events, []);
+  const cut = [...x.slice(0, 96000), ...x.slice(96001)];
+  assert.ok(crackles(cut).events.length >= 1, 'one sample gone');
+  const dip = x.map((v, i) => i >= 100000 && i < 100240 ? v * 0.79 : v);
+  assert.ok(crackles(dip).events.some(e => e.startsWith('dip')), 'a dip');
+});
+
+// Heavy loss, with and without jitter, frames sent in pairs: a lost frame with nothing after it here yet (the second
+// of a pair) is a loss, not a wait. Never an underrun, never a step in phase: the time made up while the target grows
+// is whole lags of the sound, not 5 ms frames. A dip is the fade of a concealment past 20 ms, five frames in a row.
+for (const loss of [0.05, 0.1]) for (const jitterMs of [0, 10]) for (const red of [false, true]) {
+  test(`${loss * 100} % lost, 5±${jitterMs} ms, copies ${red}: no stall, no step in phase`, () => {
+    const {out, stats} = play(60, {ppm: 200, loss, jitterMs, red, pairs: true});
+    const c = crackles(out);
+    const name = `${JSON.stringify(stats)} worst ${c.worstPhase.toFixed(3)} rad, ${c.events.slice(0, 5)}`;
+    assert.equal(stats.underruns, 0, name);
+    assert.equal(stats.resyncs, 0, name);
+    assert.deepEqual(c.events.filter(e => !e.startsWith('dip')), [], name);
+    assert.ok(c.worstPhase < 0.02, name);
+  });
+}

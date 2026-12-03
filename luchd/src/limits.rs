@@ -5,6 +5,11 @@ use serde_json::{json, Value};
 
 pub const AUDIO_MODES: [&str; 4] = ["auto", "on", "off", "sync"];
 
+/// A person's choice of the sound's format: "auto" (the receiver's own order, best first), "opus" (small, the network
+/// barely notices it) or "pcm" (raw, no encoder or decoder in the way, about 1.5 Mbit/s). Per receiver also
+/// "default": what is chosen for every receiver.
+pub const AUDIO_FORMATS: [&str; 3] = ["auto", "opus", "pcm"];
+
 fn has(welcome: &Value, limit: &str) -> bool {
     welcome["limits"]["limits"]
         .as_array()
@@ -63,8 +68,77 @@ pub fn describe(welcome: &Value) -> Vec<String> {
         .collect()
 }
 
-/// The `audio` part of `start` for a mode, or None to send the picture only.
-/// "auto": `sync` where the sound cannot be made short (`audio_lag`), else plain sound.
+/// The sound formats luchd sends: Opus, or raw 16-bit PCM for a receiver without an Opus decoder (the iOS app).
+pub const OPUS: &str = "audio/opus";
+pub const PCM: &str = "audio/pcm";
+
+/// The sound formats a receiver plays, best first, of those luchd sends: its welcome's `hw.audio` (PROTOCOL.md 5).
+/// A receiver older than that list plays Opus, as every receiver then did.
+pub fn plays(welcome: &Value) -> Vec<&'static str> {
+    match welcome["hw"]["audio"].as_array() {
+        Some(list) => list
+            .iter()
+            .filter_map(|c| match c.as_str()? {
+                OPUS => Some(OPUS),
+                PCM => Some(PCM),
+                _ => None,
+            })
+            .collect(),
+        None => vec![OPUS],
+    }
+}
+
+/// `plays` with the format a person chose (AUDIO_FORMATS) first, when the receiver plays it; else as the receiver
+/// orders it (a choice it cannot play falls back to its best, see `unplayed`).
+pub fn prefer(mut plays: Vec<&'static str>, choice: &str) -> Vec<&'static str> {
+    if let Some(i) = plays.iter().position(|c| Some(*c) == format_of(choice)) {
+        let c = plays.remove(i);
+        plays.insert(0, c);
+    }
+    plays
+}
+
+/// The MIME type of a choice: "opus" and "pcm"; None for "auto" and anything else.
+pub fn format_of(choice: &str) -> Option<&'static str> {
+    match choice {
+        "opus" => Some(OPUS),
+        "pcm" => Some(PCM),
+        _ => None,
+    }
+}
+
+/// The chosen format when the receiver does not play it (said in the log), None when it does or nothing was chosen.
+pub fn unplayed(plays: &[&'static str], choice: &str) -> Option<&'static str> {
+    format_of(choice).filter(|f| !plays.contains(f))
+}
+
+/// The one format a session's sound goes in, for receivers that play `lists` (the first one's order decides): the
+/// first that every one of them plays, else the first one's best (the others then go without sound). None when
+/// nobody plays anything luchd sends.
+pub fn agree(lists: &[&[&'static str]]) -> Option<&'static str> {
+    let first = lists.first()?;
+    first
+        .iter()
+        .find(|c| lists.iter().all(|l| l.contains(c)))
+        .or(first.first())
+        .copied()
+}
+
+/// Whether a receiver reads redundant copies of sound frames in its packets: `hw.audio_red` in its welcome
+/// (PROTOCOL.md 4, audio).
+pub fn reads_red(welcome: &Value) -> bool {
+    welcome["hw"]["audio_red"].as_bool() == Some(true)
+}
+
+/// Whether the session's sound carries copies of earlier frames: Opus to receivers that all read them, as the format
+/// is one all play (`agree`). Raw PCM never does: a 960-byte frame leaves no room for a copy in the datagram.
+pub fn agree_red(sound: &str, reads: &[bool]) -> bool {
+    sound == OPUS && !reads.is_empty() && reads.iter().all(|&r| r)
+}
+
+/// The `audio` part of `start` for a mode, in the receiver's best sound format, or None to send the picture only
+/// (sound off, or a receiver that plays no format luchd sends). "auto": `sync` where the sound cannot be made short
+/// (`audio_lag`), else plain sound.
 pub fn start_audio(mode: &str, welcome: &Value, frame_ms: u32) -> Option<Value> {
     let sync = match mode {
         "off" => return None,
@@ -72,10 +146,21 @@ pub fn start_audio(mode: &str, welcome: &Value, frame_ms: u32) -> Option<Value> 
         "on" => false,
         _ => has(welcome, "audio_lag"),
     };
-    let mut a = json!({"codec": "audio/opus", "rate": 48000, "channels": 2, "frame_ms": frame_ms});
+    let codec = *plays(welcome).first()?;
+    let mut a = json!({"codec": codec, "rate": 48000, "channels": 2, "frame_ms": frame_ms});
     if sync {
         a["sync"] = json!(true);
     }
+    Some(a)
+}
+
+/// `block` (an `audio` of `start`) in `codec`, for a receiver that plays `plays`; None when it does not play it.
+pub fn in_codec(block: Option<Value>, codec: &str, plays: &[&'static str]) -> Option<Value> {
+    let mut a = block?;
+    if !plays.contains(&codec) {
+        return None;
+    }
+    a["codec"] = json!(codec);
     Some(a)
 }
 
@@ -112,6 +197,79 @@ mod tests {
             .unwrap()
             .get("sync")
             .is_none());
+    }
+
+    #[test]
+    fn the_sound_goes_in_a_format_the_receiver_plays() {
+        let ios = json!({"hw": {"audio": ["audio/pcm"]}});
+        let both = json!({"hw": {"audio": ["audio/pcm", "audio/opus"]}});
+        let recv = json!({"hw": {"audio": ["audio/opus"]}});
+        assert_eq!(plays(&ios), [PCM]);
+        assert_eq!(
+            plays(&json!({"hw": {}})),
+            [OPUS],
+            "older than the list: Opus"
+        );
+        assert_eq!(
+            plays(&json!({"hw": {"audio": ["audio/aac"]}})),
+            Vec::<&str>::new()
+        );
+        assert_eq!(start_audio("on", &ios, 5).unwrap()["codec"], PCM);
+        assert_eq!(start_audio("on", &recv, 5).unwrap()["codec"], OPUS);
+        assert!(start_audio("on", &json!({"hw": {"audio": ["audio/aac"]}}), 5).is_none());
+        // A group: a format every member plays, in the first one's order; else the first one's best.
+        assert_eq!(agree(&[&plays(&both), &plays(&recv)]), Some(OPUS));
+        assert_eq!(agree(&[&plays(&both), &plays(&ios)]), Some(PCM));
+        assert_eq!(agree(&[&plays(&recv), &plays(&ios)]), Some(OPUS));
+        assert_eq!(agree(&[]), None);
+        let red = json!({"hw": {"audio": ["audio/opus"], "audio_red": true}});
+        assert!(reads_red(&red) && !reads_red(&recv) && !reads_red(&json!({})));
+        assert!(agree_red(OPUS, &[true, true]));
+        assert!(
+            !agree_red(OPUS, &[true, false]),
+            "a group agrees, as on the format"
+        );
+        assert!(!agree_red(PCM, &[true]), "no copy fits beside a PCM frame");
+        assert!(!agree_red(OPUS, &[]));
+        let a = start_audio("on", &both, 5);
+        assert_eq!(
+            in_codec(a.clone(), OPUS, &plays(&both)).unwrap()["codec"],
+            OPUS
+        );
+        assert_eq!(in_codec(a, OPUS, &plays(&ios)), None);
+    }
+
+    #[test]
+    fn a_chosen_format_goes_first_when_the_receiver_plays_it() {
+        let both = plays(&json!({"hw": {"audio": ["audio/opus", "audio/pcm"]}}));
+        let ios = plays(&json!({"hw": {"audio": ["audio/pcm"]}}));
+        let old = plays(&json!({"hw": {}}));
+        assert_eq!(
+            prefer(both.clone(), "auto"),
+            [OPUS, PCM],
+            "auto: the receiver's order"
+        );
+        assert_eq!(prefer(both.clone(), "pcm"), [PCM, OPUS]);
+        assert_eq!(prefer(both.clone(), "opus"), [OPUS, PCM]);
+        assert_eq!(
+            prefer(ios.clone(), "opus"),
+            [PCM],
+            "Opus it cannot play: PCM"
+        );
+        assert_eq!(unplayed(&ios, "opus"), Some(OPUS));
+        assert_eq!(
+            prefer(old.clone(), "pcm"),
+            [OPUS],
+            "older than the list: Opus only"
+        );
+        assert_eq!(unplayed(&old, "pcm"), Some(PCM));
+        assert_eq!(unplayed(&both, "pcm"), None);
+        assert_eq!(unplayed(&both, "auto"), None);
+        // A group follows the first one's choice when every member plays it, else its next best they all play.
+        let opus_tv = plays(&json!({"hw": {"audio": ["audio/opus"]}}));
+        assert_eq!(agree(&[&prefer(both.clone(), "pcm"), &both]), Some(PCM));
+        assert_eq!(agree(&[&prefer(both.clone(), "pcm"), &opus_tv]), Some(OPUS));
+        assert_eq!(agree(&[&prefer(both, "pcm"), &ios]), Some(PCM));
     }
 
     #[test]

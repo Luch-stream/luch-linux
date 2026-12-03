@@ -30,7 +30,13 @@ pub struct Injector {
     pointer_finger: Option<u32>,
     /// Whether the stylus is down as a touch (no pen device).
     pen_as_touch: bool,
+    /// The portal stopped answering (a call took over `PORTAL_CALL`): uinput only from then on, so that one stuck
+    /// call never holds every later event (and the watchdog) back.
+    portal_stuck: bool,
 }
+
+/// How long one RemoteDesktop portal call may take before the portal counts as stuck.
+const PORTAL_CALL: std::time::Duration = std::time::Duration::from_millis(500);
 
 impl Injector {
     pub fn new(portal: Option<Arc<Remote>>, uinput: bool, geo: Geometry) -> Self {
@@ -47,11 +53,12 @@ impl Injector {
             last_pen: None,
             pointer_finger: None,
             pen_as_touch: false,
+            portal_stuck: false,
         }
     }
 
     fn has(&self, d: DeviceType) -> bool {
-        self.portal.as_ref().is_some_and(|p| p.devices.contains(d))
+        !self.portal_stuck && self.portal.as_ref().is_some_and(|p| p.devices.contains(d))
     }
 
     /// What the grant's `accept` lists (PROTOCOL.md 4i).
@@ -106,9 +113,32 @@ impl Injector {
         }
     }
 
+    /// Puts one event on this computer, within `PORTAL_CALL`: a portal that does not answer is left for uinput.
+    /// LUCH_INPUT_DEBUG=1 logs each event with how it went and how long it took.
     pub async fn inject(&mut self, ev: Event) {
-        if let Err(e) = self.route(ev).await {
-            eprintln!("[luchd] input: {e}");
+        let (t0, what) = (
+            std::time::Instant::now(),
+            debug().then(|| format!("{ev:?}")),
+        );
+        let r = tokio::time::timeout(PORTAL_CALL, self.route(ev)).await;
+        let took = t0.elapsed().as_secs_f64() * 1000.0;
+        let result = match r {
+            Ok(Ok(())) => "ok".to_string(),
+            Ok(Err(e)) => {
+                eprintln!("[luchd] input: {e}");
+                format!("error: {e}")
+            }
+            Err(_) => {
+                eprintln!(
+                    "[luchd] input: the RemoteDesktop portal did not answer in {} ms: uinput only from now on",
+                    PORTAL_CALL.as_millis()
+                );
+                self.portal_stuck = true;
+                "portal stuck".to_string()
+            }
+        };
+        if let Some(what) = what {
+            eprintln!("[luchd] input: injected {what}: {result} in {took:.1} ms");
         }
     }
 
@@ -354,10 +384,9 @@ impl Injector {
 
     async fn pen(&mut self, p: Option<Pen>) -> ashpd::Result<()> {
         if self.uinput {
-            let at = p.map(|p| self.geo.layout_fraction(p.x, p.y));
-            let ev = uinput::pen_events(self.last_pen.as_ref(), p.as_ref().zip(at));
-            self.last_pen = p;
-            Self::emit(&mut self.pen, uinput::pen, &ev);
+            for frame in pen_step(&mut self.last_pen, p, &self.geo) {
+                Self::emit(&mut self.pen, uinput::pen, &frame);
+            }
             return Ok(());
         }
         // No pen device: touching is a touch, hovering moves the pointer.
@@ -378,6 +407,21 @@ impl Injector {
         }
         Ok(())
     }
+}
+
+/// The uinput pen's reports for the stylus now (`p`, None: gone), after `last`: what one Event::Pen or PenOut writes,
+/// each report ended by its own SYN.
+pub fn pen_step(last: &mut Option<Pen>, p: Option<Pen>, geo: &Geometry) -> Vec<Vec<Ev>> {
+    let at = p.map(|p| geo.layout_fraction(p.x, p.y));
+    let ev = uinput::pen_events(last.as_ref(), p.as_ref().zip(at));
+    *last = p;
+    ev
+}
+
+/// LUCH_INPUT_DEBUG=1: every datagram and every injected event in the log.
+pub fn debug() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LUCH_INPUT_DEBUG").is_some_and(|v| v != "0"))
 }
 
 fn state(down: bool) -> KeyState {

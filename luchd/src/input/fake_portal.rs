@@ -17,6 +17,12 @@ pub type Log = Arc<Mutex<Vec<String>>>;
 
 pub const NODE: u32 = 42;
 
+/// While set, NotifyPointerMotionAbsolute never answers: a portal stuck mid-session.
+pub static STALL_POINTER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Ends the stalled calls of STALL_POINTER.
+pub static UNSTALL: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
 /// While set, Start never answers: a dialog nobody answers (a locked screen).
 pub static STALL_START: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -176,7 +182,7 @@ impl FakeRemote {
         self.0.note(format!("PointerMotion {dx} {dy}"));
     }
 
-    fn notify_pointer_motion_absolute(
+    async fn notify_pointer_motion_absolute(
         &self,
         _s: ObjectPath<'_>,
         _o: HashMap<String, OwnedValue>,
@@ -184,6 +190,11 @@ impl FakeRemote {
         x: f64,
         y: f64,
     ) {
+        if STALL_POINTER.load(std::sync::atomic::Ordering::SeqCst) {
+            self.0.note("PointerMotionAbsolute stalled".into());
+            // Until the test lets go: a call left pending would keep this fake's connection, and its name, alive.
+            return UNSTALL.notified().await;
+        }
         self.0
             .note(format!("PointerMotionAbsolute stream={stream} {x} {y}"));
     }

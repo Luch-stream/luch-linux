@@ -24,12 +24,14 @@ options:
   --window WxH       the box the window opens within, at the stream's proportions (default 1280x800);
                      `native` opens it at the stream's own size
   --audio-buffer MS  the sound device's buffer (default 20)
+  --prefer-pcm       ask senders for raw PCM sound rather than Opus (no codec in the way, about 1.5 Mbit/s)
   --no-announce      do not announce on the network (senders must be given the address)
 
 In the window, the keyboard, mouse and touch screen control the shown computer once its person allows it
 (asked there on first use); Ctrl+Alt+Esc lets go, and takes control back.
 
 LUCH_RECV_VIDEO_SINK / LUCH_RECV_AUDIO_SINK replace autovideosink / autoaudiosink (a GStreamer description).
+LUCH_RECV_AUDIO_TAP=FILE.wav writes the sound played to a WAV file (docs/audio.md).
 LUCH_RECV_DEBUG=1 prints every datagram.";
 
 fn main() {
@@ -81,6 +83,7 @@ fn main() {
     if let Ok(s) = std::env::var("LUCH_RECV_AUDIO_SINK") {
         media.audio_sink = s;
     }
+    media.tap = std::env::var_os("LUCH_RECV_AUDIO_TAP").map(Into::into);
     let mut opts = Options {
         dir,
         name: luch_recv::host_name(),
@@ -102,6 +105,7 @@ fn main() {
         match a.as_str() {
             "--allow" => opts.allow_plain = true,
             "--no-announce" => opts.announce = false,
+            "--prefer-pcm" => opts.media.prefer_pcm = true,
             "--name" => opts.name = value("a name"),
             "--window" => {
                 let v = value("WxH or native");

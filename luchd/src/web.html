@@ -1,7 +1,8 @@
 <!doctype html>
 <!-- Luch web receiver: one self-contained page. Served by luchd on WEB_PORT; on start it opens a
      websocket to the same origin, answers the usual receiver handshake and decodes the stream
-     with WebCodecs (H.264 annexb -> canvas, Opus -> AudioContext). -->
+     with WebCodecs (H.264 annexb -> canvas, Opus -> PCM); the sound, Opus or raw PCM, plays through an AudioWorklet
+     playout (docs/audio.md). -->
 <html lang="ru">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -31,12 +32,18 @@ const T = RU ? {go:'Смотреть', hint:'Нажмите, чтобы прин
                 confirm:'Allow it on the computer if it shows the same code', denied:'Not allowed'};
 const $ = id => document.getElementById(id);
 // Luch datagram header, 24 bytes big-endian: kind, flags, idx, shards, parity, seq, pts_us, len, host_lat.
-const head = b => ({kind: b[0], flags: b[1], pts: (b[12]<<24|b[13]<<16|b[14]<<8|b[15])>>>0, len: b[16]<<24|b[17]<<16|b[18]<<8|b[19]});
-let ws, vdec, adec, actx, at = 0, wrap = 0, lastPts = -1, stopping = false, stat = null, lastKf = 0;
+const head = b => ({kind: b[0], flags: b[1], seq: (b[8]<<24|b[9]<<16|b[10]<<8|b[11])>>>0,
+                    pts: (b[12]<<24|b[13]<<16|b[14]<<8|b[15])>>>0, len: b[16]<<24|b[17]<<16|b[18]<<8|b[19]});
+let ws, vdec, adec, actx, wrap = 0, lastPts = -1, stopping = false, stat = null, lastKf = 0;
+// The sound formats this browser plays, best first (the welcome's hw.audio): Opus by WebCodecs, raw PCM by an
+// AudioWorklet (both play through one). The computer picks one; `sound` is the session's.
+const soundFormats = () => window.AudioWorkletNode
+  ? [window.AudioDecoder && 'audio/opus', 'audio/pcm'].filter(Boolean) : [];
+let sound = 'audio/opus';
 
 $('go').textContent = T.go;
 $('hint').textContent = T.hint;
-if (!window.isSecureContext || !window.VideoDecoder || !window.AudioDecoder) {
+if (!window.isSecureContext || !window.VideoDecoder) {
   $('go').style.display = 'none';
   $('hint').textContent = window.isSecureContext ? T.noweb : T.insecure;
 }
@@ -108,7 +115,8 @@ function start() {
   setStreaming(false);
   msg(T.wait, '', false);
   document.documentElement.requestFullscreen?.().catch(() => {});
-  actx = actx || new AudioContext(); actx.resume();
+  // At the stream's own rate (the browser resamples for the device if it must), and the device's shortest buffer.
+  actx = actx || new AudioContext({sampleRate: 48000, latencyHint: 'interactive'}); actx.resume();
   const wsScheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
   ws = new WebSocket(`${wsScheme}//${location.host}/ws${location.search}`);
   ws.binaryType = 'arraybuffer';
@@ -119,19 +127,25 @@ function start() {
 
 function reset() {
   dropDecoder(); adec = null; sps = null; wrap = 0; lastPts = -1; stat = null; lastKf = 0; needKey = false;
-  at = actx ? actx.currentTime : 0;
+  opusSeq.clear(); lastSeq = -1; order.next = -1; order.pending.clear();
+  player?.port.postMessage({reset: true});
   $('msg').style.display = 'none';
   // The daemon waits 5 s for this; without it the socket closes -> "connection lost".
   const ua = /\b(Chrome|Firefox|Safari)\/[\d.]+/.exec(navigator.userAgent);
   send({t: 'hello', v: 0, name: 'Web', model: ua ? ua[0] : navigator.userAgent.slice(0, 30),
         display: {width: Math.round(screen.width * devicePixelRatio), height: Math.round(screen.height * devicePixelRatio)},
-        mode: new URLSearchParams(location.search).get('mode') || 'fast'});
+        mode: new URLSearchParams(location.search).get('mode') || 'fast', audio: soundFormats(),
+        audio_red: soundFormats().length > 0});
 }
 
 function ctrl(m) {
   switch (m.t) {
     case 'start':
       setStreaming(true);
+      sound = m.audio?.codec || 'audio/opus';
+      // How far back the last copy of a frame comes (PROTOCOL.md 4): n−4 with 5 ms frames, n−2 with 10, else n−1.
+      order.reach = (m.audio?.frame_ms || 5) <= 5 ? 4 : (m.audio?.frame_ms || 5) <= 10 ? 2 : 1;
+      playerStart().catch(e => console.error('Luch: no sound player', e));
       send({t: 'ready', video_port: 0, audio_port: 0});
       lastKf = Date.now();
       send({t: 'keyframe'});                      // begin with a clean IDR
@@ -156,7 +170,7 @@ function media(b) {
   if (h.pts < lastPts - 2147483648) wrap += 4294967296;  // u32 wrap at ~71 min
   lastPts = h.pts;
   const ts = wrap + h.pts;
-  if (h.kind === 1) video(h, d, ts); else if (h.kind === 2) audio(h, d, ts);
+  if (h.kind === 1) video(h, d, ts); else if (h.kind === 2) audio(h, d, ts, b);
 }
 
 // ---- video: H.264 Annex B as the wire carries it, SPS/PPS in-band in every IDR ----
@@ -216,38 +230,370 @@ function draw(f) {
   f.close();
 }
 
-// ---- audio: Opus, first frame is the RFC 7845 OpusHead ----
-function audio(h, d, ts) {
+// ---- audio: one playout for Opus and PCM, on the audio thread ----
+// The same algorithm as luch-recv's (playout.rs, docs/audio.md): a jitter buffer whose target is the 95th percentile
+// of the packets' lateness over 2 s, a PI regulator that keeps the wait on it by dropping or repeating one sample now
+// and then (at most 0.1 %, spread over 20 ms), a faded jump beyond 20 ms, and a packet not there in
+// time concealed from the sound before it. Packets come in decoded (Float32, stereo interleaved) with their sequence,
+// pts and nothing else; the arrival is the audio clock's when the worklet gets them.
+const PLAYOUT = `
+const FRAME = 240, FRAME_US = 5000, CH = 2, KP = 0.1, KI = 0.005, MAX_RATE = 0.001, DEAD_US = 200, HARD_US = 20000,
+  FADE = 144, WINDOW_US = 2e6, QUANTILE = 0.95, MARGIN_US = 1000, FLOOR_RISE = 0.0005, SETTLE_US = 3e5, STARVE = 8,
+  HISTORY = 4 * FRAME, MIN_LAG = 2 * FRAME, MAX_LAG = 3 * FRAME, MATCH = FRAME, SLIDE = 4, RED_WAIT_FOR_US = 30e6;
+class Playout {
+  constructor() {
+    this.queue = new Map(); this.next = null; this.lastSeq = null; this.floor = null; this.jitter = [];
+    this.target = 0; this.targetAt = null; this.integral = 0; this.error = 0; this.rate = 0; this.acc = 0;
+    this.slide = 0; this.dir = 0; this.frac = 0;
+    this.lastCtl = null; this.fifo = []; this.prev = [0, 0]; this.hist = []; this.concealed = 0; this.tail = [];
+    this.fadeIn = false; this.trim = 0; this.redWait = 0; this.lastGap = null; this.fed = null;
+    this.stats = {underruns: 0, overflow_dropped: 0, plc: 0, stretched: 0, late: 0, repaired: 0, dropped: 0,
+                  repeated: 0, resyncs: 0, target_ms: 0, jitter_ms: 0, audio_ms: []};
+  }
+  // seq: u32 from the wire; pts: µs, unwrapped; pcm: FRAME stereo frames; now: µs on the audio clock.
+  push(seq, pts, pcm, now) {
+    const s = this.lastSeq === null ? seq : this.lastSeq + ((seq - this.lastSeq) | 0);
+    if (this.lastSeq !== null && Math.abs(s - this.lastSeq) > 2000) {
+      const stats = this.stats; Object.assign(this, new Playout()); this.stats = stats; stats.resyncs++;
+      return this.push(seq, pts, pcm, now);
+    }
+    if (this.lastSeq !== null && s > this.lastSeq + 1) this.lastGap = now;
+    this.lastSeq = this.lastSeq === null ? s : Math.max(this.lastSeq, s);
+    this.measure(pts, now);
+    if (this.next !== null && s < this.next) { this.stats.late++; return; }
+    this.queue.set(s, {pts, arrival: now, pcm, copy: false});   // over its copy, if that came first
+  }
+  // A copy of an earlier frame from a later packet (PROTOCOL.md 4), back µs behind it: in the frame's place unless
+  // that is here or its time has gone. Not measured as jitter: it was meant to come late.
+  pushCopy(seq, pts, pcm, back, now) {
+    if (this.lastSeq === null) return;
+    this.redWait = this.redWait ? Math.min(this.redWait, back) : back;
+    const s = this.lastSeq + ((seq - this.lastSeq) | 0);
+    if (Math.abs(s - this.lastSeq) > 2000 || (this.next !== null && s < this.next) || this.queue.has(s)
+        || (this.fed !== null && s <= this.fed)) return;   // played or concealed already, also while stopped
+    this.queue.set(s, {pts, arrival: now, pcm, copy: true});
+    while (this.queue.size > 400) { this.queue.delete(this.first()); this.stats.overflow_dropped++; }
+  }
+  first() { let m = Infinity; for (const k of this.queue.keys()) if (k < m) m = k; return m; }
+  measure(pts, now) {
+    const lag = now - pts;
+    let floor = this.floor ? Math.min(this.floor[0] + FLOOR_RISE * (now - this.floor[1]), lag) : lag;
+    if (this.floor && Math.abs(lag - floor) > 1e6) { this.floor = [lag, now]; this.jitter = []; return; }
+    this.floor = [floor, now];
+    this.jitter.push([now, lag - floor]);
+    while (now - this.jitter[0][0] > WINDOW_US) this.jitter.shift();
+    const j = this.jitter.map(x => x[1]).sort((a, b) => a - b);
+    const q = j[Math.round((j.length - 1) * QUANTILE)];
+    // While losses come (a gap in the last 30 s), a lost frame's nearest copy is waited for too.
+    const red = this.lastGap !== null && now - this.lastGap < RED_WAIT_FOR_US ? this.redWait : 0;
+    const want = q + FRAME_US + MARGIN_US + red;
+    const shrunk = this.targetAt === null ? 0 : this.target - MAX_RATE * Math.max(0, now - this.targetAt);
+    this.target = Math.max(want, shrunk); this.targetAt = now;
+    this.stats.target_ms = this.target / 1000; this.stats.jitter_ms = q / 1000;
+  }
+  waited(pts, now) { return now - pts - (this.floor ? this.floor[0] + FLOOR_RISE * (now - this.floor[1]) : 0); }
+  // The next 5 ms (FRAME stereo frames) into out, at now (µs).
+  pull(out, now) {
+    if (this.next === null && !this.start(now)) { out.fill(0); return; }
+    while (this.fifo.length < (FRAME + 3) * CH && this.next !== null) this.feed(now);
+    if (this.fifo.length < (FRAME + 2) * CH) {
+      const n = Math.min(this.fifo.length / CH, FRAME); out.fill(0); this.slide = 0; this.frac = 0;
+      for (let i = 0; i < n * CH; i++) out[i] = this.fifo[i] * (1 - Math.floor(i / CH) / Math.max(n, 1));
+      this.fifo = [];
+      return;
+    }
+    this.render(out);
+  }
+  start(now) {
+    if (!this.jitter.length || now - this.jitter[0][0] < SETTLE_US) return false;
+    while (this.queue.size) {
+      const s = this.first(), p = this.queue.get(s), e = this.waited(p.pts, now) - this.target;
+      if (e >= FRAME_US) { this.queue.delete(s); this.stats.overflow_dropped++; continue; }
+      if (e < 0) return false;
+      this.next = s; this.fadeIn = true; this.trim = Math.min(Math.floor(e * 48000 / 1e6), FRAME - 1);
+      this.integral = 0; this.rate = 0; this.lastCtl = null; this.concealed = 0; this.tail = [];
+      return true;
+    }
+    return false;
+  }
+  feed(now) {
+    const seq = this.next;
+    for (const k of [...this.queue.keys()]) if (k < seq) this.queue.delete(k);
+    let frame, hold = false;
+    const p = this.queue.get(seq);
+    if (p) {
+      this.queue.delete(seq);
+      const waiting = this.fifo.length / CH * 1e6 / 48000;
+      const act = this.regulate(p.pts, now + waiting);
+      if (act.skip) {
+        this.fadeTail(); this.fadeIn = true; this.stats.overflow_dropped += act.skip; this.next = seq + act.skip;
+        return;
+      }
+      if (act.silence) { this.fadeTail(); for (let i = 0; i < act.silence * CH; i++) this.fifo.push(0); this.fadeIn = true; }
+      frame = Array.from(p.pcm);
+      if (p.copy) this.stats.repaired++;
+      this.mend(frame);
+      this.concealed = 0;
+      this.stats.audio_ms.push((now - p.arrival + waiting) / 1000);
+      if (this.stats.audio_ms.length > 400) this.stats.audio_ms.shift();
+    } else if (!this.queue.size && this.concealed >= STARVE) {
+      this.stats.underruns++; this.next = null;
+      return;
+    } else {
+      this.stats.plc++; this.concealed++;
+      // Nothing here and the sound too soon for the target: the packet is late; a stretch of concealment, whole lags
+      // of the sound (a 5 ms frame steps a tone's phase), is played before it.
+      const short = !this.queue.size && this.error < -FRAME_US / 2;
+      frame = this.conceal(short ? -this.error : 0);
+      if (frame.length !== FRAME * CH) {
+        this.error += frame.length / CH * 1e6 / 48000; this.stats.stretched++; hold = true;
+      }
+    }
+    if (!hold) { this.next = seq + 1; this.fed = seq; }
+    for (const v of frame) this.hist.push(v);
+    if (this.hist.length > HISTORY * CH) this.hist.splice(0, this.hist.length - HISTORY * CH);
+    const from = this.trim * CH; this.trim = 0;
+    if (this.fadeIn) {
+      this.fadeIn = false;
+      for (let i = 0; i < Math.min(FADE, FRAME - from / CH); i++)
+        for (let c = 0; c < CH; c++) frame[from + i * CH + c] *= (i + 1) / (FADE + 1);
+    }
+    for (let i = from; i < frame.length; i++) this.fifo.push(frame[i]);
+  }
+  fadeTail() {
+    const waiting = this.fifo.length / CH, k = Math.min(waiting, FADE);
+    for (let i = 0; i < k; i++)
+      for (let c = 0; c < CH; c++) this.fifo[(waiting - k + i) * CH + c] *= 1 - (i + 1) / k;
+    this.tail = [];
+  }
+  regulate(pts, at) {
+    const e = this.waited(pts, at) - this.target;
+    this.error = e;
+    if (Math.abs(e) > HARD_US) {
+      this.stats.resyncs++; this.integral = 0; this.rate = 0; this.lastCtl = null;
+      return e > 0 ? {skip: Math.round(e / FRAME_US)} : {silence: Math.floor(-e * 48000 / 1e6)};
+    }
+    const dt = this.lastCtl === null ? 0 : Math.min(Math.max((at - this.lastCtl) / 1e6, 0), 1);
+    this.lastCtl = at;
+    const es = e / 1e6, lim = MAX_RATE / KI;
+    this.integral = Math.min(Math.max(this.integral + es * dt, -lim), lim);
+    const prop = Math.abs(e) < DEAD_US ? 0 : KP * es;
+    this.rate = Math.min(Math.max(prop + KI * this.integral, -MAX_RATE), MAX_RATE);
+    return {};
+  }
+  mend(frame) {
+    if (!this.tail.length) return;
+    const n = Math.min(this.tail.length / CH, FRAME), hold = n >> 1;
+    for (let i = 0; i < n; i++) {
+      const g = Math.max(i + 1 - hold, 0) / (n - hold + 1);
+      for (let c = 0; c < CH; c++) frame[i * CH + c] = this.tail[i * CH + c] * (1 - g) + frame[i * CH + c] * g;
+    }
+    this.tail = [];
+  }
+  // short: µs the sound is early; if a whole lag is no more than twice that, the stretch is a whole lag long.
+  conceal(short = 0) {
+    const h = this.hist, len = h.length / CH;
+    this.tail = [];
+    if (len < MAX_LAG + MATCH) return new Array(FRAME * CH).fill(0);
+    const mono = i => h[i * CH] + h[i * CH + 1];
+    // The latest samples count most; the lag to a fraction of a sample from the peak's neighbours.
+    const scores = [];
+    for (let l = MIN_LAG; l <= Math.min(MAX_LAG, len - MATCH); l++) {
+      let xy = 0, yy = 0;
+      for (let i = len - MATCH; i < len; i++) {
+        const w = ((i + MATCH + 1 - len) / MATCH) ** 2, y = mono(i - l);
+        xy += w * mono(i) * y; yy += w * y * y;
+      }
+      scores.push(yy > 0 ? xy / Math.sqrt(yy) : 0);
+    }
+    let k = 0;
+    for (let i = 1; i < scores.length; i++) if (scores[i] > scores[k]) k = i;
+    let frac = 0;
+    if (k > 0 && k + 1 < scores.length) {
+      const a = scores[k - 1], b = scores[k], c = scores[k + 1], d = a - 2 * b + c;
+      if (d < 0) frac = Math.min(Math.max(0.5 * (a - c) / d, -0.5), 0.5);
+    }
+    const lag = MIN_LAG + k + frac;
+    const n = short && Math.round(lag) * 1e6 / 48000 <= 2 * short ? Math.round(lag) : FRAME;
+    const frame = new Array(n * CH).fill(0);
+    const gain = k => Math.max(1 - Math.max(k - 4, 0) / 8, 0);
+    const g0 = gain(Math.max(this.concealed - 1, 0)), g1 = gain(this.concealed);
+    const sig = h.slice();
+    for (let i = 0; i < n + FRAME; i++) {
+      const x = len + i - lag, j = Math.floor(x), t = x - j;
+      for (let c = 0; c < CH; c++) {
+        const at = n => sig[Math.min(n, len + i - 1) * CH + c];
+        const p0 = at(j - 1), p1 = at(j), p2 = at(j + 1), p3 = at(j + 2);
+        sig.push(p1 + 0.5 * t * (p2 - p0 + t * (2 * p0 - 5 * p1 + 4 * p2 - p3 + t * (3 * (p1 - p2) + p3 - p0))));
+      }
+    }
+    const ext = sig.slice(len * CH);
+    for (let i = 0; i < n; i++) {
+      const g = g0 + (g1 - g0) * i / n;
+      for (let c = 0; c < CH; c++) frame[i * CH + c] = ext[i * CH + c] * g;
+    }
+    this.tail = ext.slice(n * CH).map(v => v * g1);
+    return frame;
+  }
+  // A dropped or repeated sample is spread over SLIDE frames (20 ms): the fifo read FRAME ± 1/SLIDE a frame.
+  render(out) {
+    this.acc += this.rate * FRAME;
+    if (!this.slide) {
+      if (this.acc >= 1) { this.acc -= 1; this.stats.dropped++; this.slide = SLIDE; this.dir = 1; }
+      else if (this.acc <= -1) { this.acc += 1; this.stats.repeated++; this.slide = SLIDE; this.dir = -1; }
+    }
+    const d = this.slide ? (this.slide--, this.dir / SLIDE) : 0, f = this.fifo, last = f.length / CH - 1;
+    let used = FRAME;
+    if (!this.frac && !d) for (let i = 0; i < FRAME * CH; i++) out[i] = f[i];
+    else {
+      // Catmull-Rom between the samples around each position frac + k · (FRAME + d) / FRAME.
+      const span = FRAME + d, at = (i, c) => i < 0 ? this.prev[c] : f[Math.min(i, last) * CH + c];
+      for (let k = 0; k < FRAME; k++) {
+        const x = this.frac + k * span / FRAME, i = Math.floor(x), t = x - i;
+        for (let c = 0; c < CH; c++) {
+          const p0 = at(i - 1, c), p1 = at(i, c), p2 = at(i + 1, c), p3 = at(i + 2, c);
+          out[k * CH + c] = p1 + 0.5 * t * (p2 - p0 + t * (2 * p0 - 5 * p1 + 4 * p2 - p3 + t * (3 * (p1 - p2) + p3 - p0)));
+        }
+      }
+      let end = this.frac + span;
+      if (Math.abs(end - Math.round(end)) < 1e-6) end = Math.round(end);
+      used = Math.floor(end); this.frac = end - used;
+    }
+    for (let c = 0; c < CH; c++) this.prev[c] = f[(used - 1) * CH + c];
+    this.fifo = f.slice(used * CH);
+  }
+  report() {
+    const a = [...this.stats.audio_ms].sort((x, y) => x - y), q = p => a.length ? a[Math.round((a.length - 1) * p)] : 0;
+    const {audio_ms, ...counts} = this.stats;
+    return {...counts, audio_ms_p50: q(0.5), audio_ms_p99: q(0.99)};
+  }
+}
+if (typeof AudioWorkletProcessor !== 'undefined') {
+  class LuchPlay extends AudioWorkletProcessor {
+    constructor() {
+      super();
+      this.playout = new Playout(); this.buf = new Float32Array(FRAME * CH); this.pos = FRAME; this.told = 0;
+      this.port.onmessage = e => e.data.reset ? (this.playout = new Playout())
+        : e.data.back ? this.playout.pushCopy(e.data.seq, e.data.pts, e.data.pcm, e.data.back, currentTime * 1e6)
+        : this.playout.push(e.data.seq, e.data.pts, e.data.pcm, currentTime * 1e6);
+    }
+    process(inputs, outputs) {
+      const l = outputs[0][0], r = outputs[0][1] || l;
+      for (let i = 0; i < l.length; i++) {
+        if (this.pos >= FRAME) { this.playout.pull(this.buf, (currentFrame + i) / sampleRate * 1e6); this.pos = 0; }
+        l[i] = this.buf[this.pos * CH]; r[i] = this.buf[this.pos * CH + 1]; this.pos++;
+      }
+      if (currentTime - this.told >= 1) { this.told = currentTime; this.port.postMessage(this.playout.report()); }
+      return true;
+    }
+  }
+  registerProcessor('luch-play', LuchPlay);
+}
+`;
+let player = null, playerLoading = null, audioStats = null, lastSeq = -1;
+const opusSeq = new Map();                        // a chunk's timestamp -> its sequence (and back), until decoded
+// Opus in sequence: its decoder carries state from packet to packet. After a gap the packets wait for the missing one's
+// copy while one can still come (reach packets on), and only in a stream that carries copies.
+const order = {next: -1, pending: new Map(), reach: 4};
+function playerStart() {
+  playerLoading = playerLoading || actx.audioWorklet.addModule(
+    URL.createObjectURL(new Blob([PLAYOUT], {type: 'text/javascript'}))).then(() => {
+    player = new AudioWorkletNode(actx, 'luch-play', {outputChannelCount: [2]});
+    player.port.onmessage = e => { audioStats = e.data; };
+    player.connect(actx.destination);
+  });
+  return playerLoading;
+}
+// To the playout: 5 ms of stereo (FRAME frames), its sequence and pts, and for a copy how far behind its packet it
+// came. Transferred, not copied.
+function toPlayer(seq, pts, pcm, back) {
+  if (!back) lastSeq = seq;
+  player.port.postMessage({seq, pts, pcm, back}, [pcm.buffer]);
+}
+// The copies of earlier frames after the frame (flags bit5, PROTOCOL.md 4): a u8 count, then each its 24-byte header
+// and its payload. Read up to where the trailer stops making sense.
+function copies(b, h) {
+  const out = [];
+  let at = 24 + h.len;
+  if (!(h.flags & 0x20) || at >= b.length) return out;
+  for (let i = 0, count = b[at++]; i < count && at + 24 <= b.length; i++) {
+    const c = head(b.subarray(at));
+    if (c.kind !== 2 || c.len <= 0 || c.len > b.length - at - 24) break;
+    out.push({h: c, d: b.subarray(at + 24, at + 24 + c.len)});
+    at += 24 + c.len;
+  }
+  return out;
+}
+const pcmOf = d => {
+  const n = Math.min(d.length >> 1, 480), pcm = new Float32Array(480);
+  const v = new DataView(d.buffer, d.byteOffset, n * 2);
+  for (let i = 0; i < n; i++) pcm[i] = v.getInt16(i * 2, true) / 32768;
+  return pcm;
+};
+// ---- audio: Opus, first frame is the RFC 7845 OpusHead; or raw PCM (S16LE stereo, 960 bytes a frame) ----
+function audio(h, d, ts, b) {
+  if (!player) return;                            // the worklet is still loading
+  const red = copies(b, h).map(c => ({...c, back: (h.pts - c.h.pts) >>> 0}))
+    .filter(c => c.back > 0 && c.back < 1e5 && ((h.seq - c.h.seq) >>> 0) <= 8);
+  if (sound === 'audio/pcm') {
+    toPlayer(h.seq, ts, pcmOf(d));
+    for (const c of red) toPlayer(c.h.seq, ts - c.back, pcmOf(c.d), c.back);
+    return;
+  }
   if (h.flags & 2) {
     if (!adec || adec.state !== 'configured') {
-      adec = new AudioDecoder({output: play, error: e => { console.error(e); adec = null; }});
+      adec = new AudioDecoder({output: decoded, error: e => { console.error(e); adec = null; }});
       adec.configure({codec: 'opus', sampleRate: 48000, numberOfChannels: 2, description: d});
     }
     return;
   }
-  if (adec && adec.state === 'configured')
-    adec.decode(new EncodedAudioChunk({type: 'key', timestamp: ts, data: d}));
+  if (!adec || adec.state !== 'configured') return;
+  for (const c of red) opusIn(c.h.seq, ts - c.back, c.d, c.back);
+  opusIn(h.seq, ts, d, 0, red.length > 0 || !!(h.flags & 0x20));
 }
-function play(ad) {
-  let buf;
+// A packet (or a copy, back > 0) into the decoder in sequence; waits: the stream carries copies.
+function opusIn(seq, ts, d, back, waits) {
+  if (order.next >= 0 && ((seq - order.next) | 0) < 0 || order.pending.has(seq)) return;   // had, or given up on
+  if (order.next < 0) order.next = seq;
+  order.pending.set(seq, {ts, d: d.slice(), back});
+  if (back) return;                                // the packet it came in follows
+  for (;;) {
+    const p = order.pending.get(order.next);
+    if (!p) {
+      // Missing: given up on once its last copy could have come, or at once in a stream without copies.
+      if (((seq - order.next) | 0) < (waits ? order.reach : 1)) break;
+      order.next = (order.next + 1) >>> 0;
+      continue;
+    }
+    order.pending.delete(order.next);
+    if (opusSeq.size > 200) opusSeq.clear();
+    opusSeq.set(p.ts, {seq: order.next, back: p.back});
+    adec.decode(new EncodedAudioChunk({type: 'key', timestamp: p.ts, data: p.d}));
+    order.next = (order.next + 1) >>> 0;
+    if (!order.pending.size) break;
+  }
+}
+function decoded(ad) {
   try {
-    buf = actx.createBuffer(ad.numberOfChannels, ad.numberOfFrames, ad.sampleRate);
-    for (let ch = 0; ch < ad.numberOfChannels; ch++)
-      ad.copyTo(buf.getChannelData(ch), {planeIndex: ch, format: 'f32-planar'});
+    const n = Math.min(ad.numberOfFrames, 240), ch = ad.numberOfChannels, pcm = new Float32Array(480);
+    const plane = new Float32Array(ad.numberOfFrames);
+    for (let c = 0; c < 2; c++) {
+      ad.copyTo(plane, {planeIndex: Math.min(c, ch - 1), format: 'f32-planar'});
+      for (let i = 0; i < n; i++) pcm[i * 2 + c] = plane[i];
+    }
+    const m = opusSeq.get(ad.timestamp) ?? {seq: lastSeq + 1};
+    opusSeq.delete(ad.timestamp);
+    toPlayer(m.seq, ad.timestamp, pcm, m.back);
   } finally {
     ad.close();
   }
-  const src = actx.createBufferSource();
-  src.buffer = buf; src.connect(actx.destination);
-  if (at < actx.currentTime) at = actx.currentTime + 0.02;  // dropped behind: skip instead of drift
-  else if (at > actx.currentTime + 0.25) at = actx.currentTime + 0.02; // a burst ran ahead: start again, no build-up
-  src.start(at); at += buf.duration;
 }
 
 setInterval(() => {                                // tiny latency overlay, sender-side numbers
   if (!stat || $('msg').style.display !== 'none') return;
   $('stats').style.display = '';
-  $('stats').textContent = `${stat.fps} fps · ${stat.mbps} Mbit/s · ≈${Math.round((stat.host_ms || 0) + (stat.rtt_ms || 0) / 2)} ms`;
+  const heard = audioStats ? ` · sound ${Math.round(audioStats.audio_ms_p50)} ms` : '';
+  $('stats').textContent = `${stat.fps} fps · ${stat.mbps} Mbit/s · ≈${Math.round((stat.host_ms || 0) + (stat.rtt_ms || 0) / 2)} ms${heard}`;
 }, 1000);
 
 $('go').onclick = () => { stopping = false; start(); };

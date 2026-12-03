@@ -1271,6 +1271,7 @@ dependencies = [
  "gstreamer-app",
  "gstreamer-video",
  "libc",
+ "luch-latency",
  "luch-proto",
  "rcgen",
  "serde_json",

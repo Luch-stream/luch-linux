@@ -344,6 +344,32 @@ async fn portal_session_permission_and_injection() {
     assert!(log.lock().unwrap().iter().any(|c| c == "Session.Close"));
     let _ = std::fs::remove_dir_all(dir);
 
+    // A portal that stops answering mid-session: the call is given up after the injector's limit, and the next events
+    // do not wait for it (here: nothing else can take the pointer, so they are dropped at once).
+    fake_portal::STALL_POINTER.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut stuck = Injector::new(Some(remote.clone()), false, geo);
+    let t0 = std::time::Instant::now();
+    stuck
+        .inject(super::state::Event::PointerAbs { x: 0.5, y: 0.5 })
+        .await;
+    let first = t0.elapsed();
+    assert!(
+        first < Duration::from_secs(2),
+        "the stuck call is given up: {first:?}"
+    );
+    let t1 = std::time::Instant::now();
+    stuck
+        .inject(super::state::Event::PointerAbs { x: 0.1, y: 0.1 })
+        .await;
+    assert!(
+        t1.elapsed() < Duration::from_millis(100),
+        "the next event does not wait for the stuck portal: {:?}",
+        t1.elapsed()
+    );
+    fake_portal::STALL_POINTER.store(false, std::sync::atomic::Ordering::SeqCst);
+    fake_portal::UNSTALL.notify_waiters();
+    drop(stuck);
+
     // A dialog nobody answers (a locked screen): a Stop takes it away (the session is closed) and ends the wait.
     fake_portal::STALL_START.store(true, std::sync::atomic::Ordering::SeqCst);
     let cancel = Arc::new(tokio::sync::Notify::new());
@@ -511,5 +537,145 @@ async fn clock_requests_on_the_input_socket_are_answered() {
     assert_eq!(
         u64::from_be_bytes(buf[32..40].try_into().unwrap()),
         1_000_000
+    );
+}
+
+/// An iPad's Pencil as the iOS receiver sends it: hovering in, down, fifty strokes with pressure and tilt, up,
+/// hovering out, nothing. Through the tracker and the uinput pen, the device sees the pen come, touch, move every
+/// time, lift and leave; and a Pencil that falls silent while down is let go by the watchdog.
+#[test]
+fn an_ipad_pencil_comes_draws_lifts_and_leaves() {
+    use super::inject::pen_step;
+    use super::state::{Event, Tracker, WATCHDOG};
+    use super::uinput::{
+        ABS_DISTANCE, ABS_PRESSURE, ABS_TILT_X, ABS_X, ABS_Y, BTN_TOOL_PEN, BTN_TOUCH, EV_ABS,
+        EV_KEY,
+    };
+    use super::wire::PenInfo;
+    use std::time::Instant;
+    const TOKEN: u64 = 0x1234;
+    let geo = Geometry::alone(1920.0, 1080.0);
+    let stylus = |x: u16, y: u16, pressure: u16, hover: bool| Contact {
+        id: 0,
+        tool: Tool::Stylus,
+        button: false,
+        hover,
+        x,
+        y,
+        pressure,
+    };
+    let pen = |tilt: (i16, i16), distance: u16| PenInfo {
+        id: 0,
+        tilt: Some(tilt),
+        rotation: None,
+        distance: Some(distance),
+        buttons: Some(0),
+    };
+    let mut seq = 0;
+    let mut packet = |records: Vec<Record>| {
+        seq += 1;
+        Packet {
+            seq,
+            time_us: seq * 8000,
+            token: TOKEN,
+            records,
+        }
+    };
+    let mut tracker = Tracker::new(TOKEN);
+    let mut last = None;
+    let start = Instant::now();
+    // Every report the device gets, in order (each ends with its own SYN).
+    let mut device = |events: Vec<Event>| -> Vec<Vec<(u16, u16, i32)>> {
+        events
+            .into_iter()
+            .flat_map(|e| match e {
+                Event::Pen(p) => pen_step(&mut last, Some(p), &geo),
+                Event::PenOut => pen_step(&mut last, None, &geo),
+                other => panic!("only the pen: {other:?}"),
+            })
+            .collect()
+    };
+    let has =
+        |frames: &[Vec<(u16, u16, i32)>], e: (u16, u16, i32)| frames.iter().any(|f| f.contains(&e));
+
+    // Hovering in: the pen is near, not touching.
+    let f = device(tracker.apply(
+        &packet(vec![
+            Record::Touch(vec![stylus(30000, 20000, 0, true)]),
+            Record::Pen(vec![pen((1500, 3300), 20000)]),
+        ]),
+        start,
+    ));
+    assert_eq!(f.len(), 1);
+    assert_eq!(f[0][0], (EV_KEY, BTN_TOOL_PEN, 1));
+    assert!(has(&f, (EV_KEY, BTN_TOUCH, 0)) && has(&f, (EV_ABS, ABS_TILT_X, 1500)));
+    assert!(f[0].iter().any(|e| e.1 == ABS_DISTANCE && e.2 > 0), "{f:?}");
+    // Down.
+    let f = device(tracker.apply(
+        &packet(vec![
+            Record::Touch(vec![stylus(30000, 20000, 5243, false)]),
+            Record::Pen(vec![pen((1526, 3377), 0)]),
+        ]),
+        start,
+    ));
+    assert!(
+        has(&f, (EV_KEY, BTN_TOUCH, 1)) && has(&f, (EV_ABS, ABS_PRESSURE, 5243)),
+        "{f:?}"
+    );
+    assert!(has(&f, (EV_ABS, ABS_DISTANCE, 0)));
+    // Fifty strokes: every one moves the pen, with its pressure and tilt.
+    for i in 0..50u16 {
+        let (x, y) = (30000 + i * 200, 20000 + i * 100);
+        let f = device(tracker.apply(
+            &packet(vec![
+                Record::Touch(vec![stylus(x, y, 5000 + i * 100, false)]),
+                Record::Pen(vec![pen((1500 + i as i16, 3300), 0)]),
+            ]),
+            start,
+        ));
+        assert_eq!(f.len(), 1, "stroke {i}");
+        let ax = (geo.layout_fraction(x as f64 / 65535.0, 0.0).0 * 32767.0).round() as i32;
+        assert!(has(&f, (EV_ABS, ABS_X, ax)), "stroke {i}: {f:?}");
+        assert!(f[0].iter().any(|e| e.1 == ABS_Y));
+        assert!(has(&f, (EV_ABS, ABS_PRESSURE, (5000 + i * 100) as i32)));
+        assert!(!has(&f, (EV_KEY, BTN_TOOL_PEN, 0)), "it stays in");
+    }
+    // Up, hovering: no touch, no pressure, still in.
+    let f = device(tracker.apply(
+        &packet(vec![
+            Record::Touch(vec![stylus(40000, 25000, 0, true)]),
+            Record::Pen(vec![pen((1500, 3300), 9000)]),
+        ]),
+        start,
+    ));
+    assert!(
+        has(&f, (EV_KEY, BTN_TOUCH, 0)) && has(&f, (EV_ABS, ABS_PRESSURE, 0)),
+        "{f:?}"
+    );
+    assert!(!has(&f, (EV_KEY, BTN_TOOL_PEN, 0)));
+    // Gone: the contact list is empty.
+    let f = device(tracker.apply(&packet(vec![Record::Touch(vec![])]), start));
+    assert_eq!(f, [vec![(EV_KEY, BTN_TOOL_PEN, 0)]]);
+    // And nothing more while nothing changes.
+    assert!(device(tracker.apply(&packet(vec![Record::Touch(vec![])]), start)).is_empty());
+
+    // Down again, then silence: the watchdog lifts it and takes it out.
+    device(tracker.apply(
+        &packet(vec![Record::Touch(vec![stylus(1000, 1000, 30000, false)])]),
+        start,
+    ));
+    assert!(device(tracker.watchdog(start + WATCHDOG / 2)).is_empty());
+    let f = device(tracker.watchdog(start + WATCHDOG * 2));
+    // Lifted, then gone: two reports, as a real tablet sends them.
+    assert_eq!(
+        f,
+        [
+            vec![
+                (EV_KEY, BTN_TOUCH, 0),
+                (EV_ABS, ABS_PRESSURE, 0),
+                (EV_ABS, ABS_DISTANCE, 1)
+            ],
+            vec![(EV_KEY, BTN_TOOL_PEN, 0)]
+        ]
     );
 }
