@@ -11,14 +11,14 @@ order, what is built (mirroring to Cast included), how it is tested without hard
 | Found by | mDNS `_luch._tcp` | mDNS `_googlecast._tcp` | mDNS `_airplay._tcp`, `_raop._tcp` | SSDP `MediaRenderer:1` | Wi-Fi Direct (P2P IE with WFD); MS-MICE: mDNS `_display._tcp` | SSDP `roku:ecp`, DIAL `urn:dial-multiscreen-org:service:dial:1` |
 | Who has it | TVs with the app | Chromecast, Google TV, Android TV, some Sony/Philips/TCL/Vizio | Apple TV; Samsung, LG, Sony, Vizio, Roku TVs since ~2019 | nearly every smart TV since ~2012, Kodi, VLC (as renderer), gmrender | most Android, Samsung, LG TVs and sticks; Windows | Roku players and TVs; DIAL: many TVs (YouTube, Netflix) |
 | Media (the TV fetches a link) | yes | yes (MP4, WebM, HLS, DASH) | yes (HLS, MP4) | yes, formats per TV, strict MIME | no | Play on Roku (MP4, HLS) |
-| Mirroring | yes, 15-40 ms est. | Cast Streaming (built), ~130-250 ms at a 100 ms delay | yes, FairPlay-encrypted | no (a live MPEG-TS "video": 2-5 s) | yes, ~100-250 ms | Roku's mirroring is Miracast |
+| Mirroring | yes, 15-40 ms est. | Cast Streaming (built), ~130-250 ms at a 100 ms delay | yes: keyed by the HomeKit pairing on Apple TVs (tvOS 26) and AirPlay 2 TVs, FairPlay on older ones; 75-170 ms lead | no (a live MPEG-TS "video": 2-5 s) | yes, ~100-250 ms | Roku's mirroring is Miracast |
 | State | pushed | pushed (MEDIA_STATUS) | pushed (/playback-info polled by most) | polled (GENA events exist, often buggy) | none | polled (`/query/media-player`) |
 | Volume | yes | yes | yes | yes (RenderingControl) | the TV's own | key presses |
 | Subtitles | SRT, VTT, ASS | WebVTT, TTML (CORS needed) | in the HLS only | vendor extensions: Samsung `CaptionInfo.sec`, `res text/srt`, `pv:subtitleFileUri`; many TVs ignore all | burned in | no |
 | Start of a video | ~1 s | 2-4 s (launching the receiver app) | 1-2 s | 1-4 s | 2-6 s (P2P group, RTSP) | 2-4 s |
 | A command shows after | ~30 ms | ~150 ms | ~150 ms | 0.2-1 s, state up to a poll later | - | ~0.5 s |
 | Prompts on the TV | none after pairing | none on a Chromecast; Google TV may need "let others control cast media" | PIN on first pairing (or "allow" on Samsung/LG) | Samsung/LG/Sony ask "allow this device" once; Sony needs "renderer access" on | "allow connection from ..." every time or once (PIN/push button) | "Control by mobile apps" must allow network access (Roku OS 10+) |
-| Open to implement | ours | yes: CASTV2 is TLS + protobuf + JSON, documented by many open clients; device auth optional for senders | media: pair-setup/pair-verify (SRP, Ed25519, ChaCha20) is reverse-engineered (pyatv); mirroring needs FairPlay, which is Apple's: no clean way | yes, open standards (UPnP Forum, DLNA guidelines are paid but widely known) | yes: Wi-Fi Display spec (Wi-Fi Alliance), RTSP + MPEG-TS; gnome-network-displays is the Linux reference; MS-MICE is published by Microsoft | ECP is documented by Roku; DIAL by Netflix/YouTube |
+| Open to implement | ours | yes: CASTV2 is TLS + protobuf + JSON, documented by many open clients; device auth optional for senders | pair-setup/pair-verify (SRP, Ed25519, ChaCha20) is reverse-engineered (pyatv); mirroring by that pairing has a clean-room spec (tvpipe, Apache-2.0); FairPlay-only devices: no clean way | yes, open standards (UPnP Forum, DLNA guidelines are paid but widely known) | yes: Wi-Fi Display spec (Wi-Fi Alliance), RTSP + MPEG-TS; gnome-network-displays is the Linux reference; MS-MICE is published by Microsoft | ECP is documented by Roku; DIAL by Netflix/YouTube |
 
 Notes:
 
@@ -30,8 +30,9 @@ Notes:
   `Origin`, so HLS/DASH and text tracks need CORS, and it reads WebVTT only. The TV's TLS certificate is self-signed;
   senders that care check it through the `deviceauth` namespace against Google's device CA.
 - **AirPlay.** AirPlay 1's `POST /play` with a link still works on older Apple TVs; AirPlay 2 receivers want
-  HomeKit-style pairing first, with a PIN shown on the TV. That is doable (pyatv does it). Mirroring, and some
-  receivers' streams, need FairPlay, which is not ours to reimplement: no mirroring over AirPlay.
+  HomeKit-style pairing first, with a PIN shown on the TV (pyatv does it), then take links through the play queue.
+  Mirroring after that pairing is keyed by the pairing itself on current Apple TVs and AirPlay 2 TVs; devices that
+  pair only the old way need FairPlay, which is not ours to reimplement ([airplay.md](airplay.md)).
 - **DLNA.** The TV fetches the link itself and is picky: it asks `getcontentFeatures.dlna.org: 1` and wants
   `contentFeatures.dlna.org` back (DLNA.ORG_OP for seeking, DLNA.ORG_FLAGS), checks the MIME type against the
   DIDL-Lite `protocolInfo`, seeks with `Range`. `ConnectionManager.GetProtocolInfo` lists what it plays.
@@ -45,17 +46,29 @@ Notes:
 A TV is one row whatever it speaks: everything at one address is put together (two Chromecasts at one address are
 a TV and a speaker group: two rows). The best way names the row and is used:
 
+| | Media (a link the TV plays) | Mirroring (this screen) | This computer's sound |
+|---|---|---|---|
+| 1 | **Luch** | **Luch** (15-40 ms) | **Luch** |
+| 2 | **Google Cast** | **Cast Streaming** (~130-250 ms at a 100 ms delay) | Google Cast (Cast Streaming, sound only) |
+| 3 | **AirPlay** (play queue, `/play`) | Miracast (planned, ~100-250 ms) | AirPlay |
+| 4 | **DLNA** | **AirPlay** (75-170 ms lead) | |
+| 5 | Roku (planned) | the TV's browser (the web receiver, ~150-400 ms) | |
+| 6 | | DLNA's live MPEG-TS (a last resort, seconds) | |
+
 1. **Luch**: everything (mirroring, media, photos, documents, the TV's apps), the lowest latency.
 2. **Google Cast**: state pushed to us at once, subtitles, speed; a slower start.
-3. **DLNA**: on almost every TV, but state polled once a second, one speed, subtitles only on some TVs.
+3. **AirPlay**: state pushed on the events connection, speed, the TV's own player; subtitles only inside an HLS
+   stream; a pairing code the first time on an Apple TV. A device whose AirPlay plays no links (a speaker, a TV that
+   only mirrors) goes after DLNA, and one without a screen is marked `"screen": false` in `Devices` (sound only).
+4. **DLNA**: on almost every TV, but state polled once a second, one speed, subtitles only on some TVs.
 
-AirPlay (media) would come between Cast and DLNA, Roku after DLNA; neither is built yet. `Devices` gives each row's
-kind, what it can do and `control_ms`; `Cast` takes `"transport":"luch"|"cast"|"dlna"` to choose another way by
-hand: the apps show it under "Other ways…", each way with its icon and one line on what it is
-(`assets/transports/`).
+`Devices` gives each row's kind, what it can do and `control_ms`; `Cast` takes
+`"transport":"luch"|"cast"|"airplay"|"dlna"` to choose another way by hand: the apps show it under "Other ways…",
+each way with its icon and one line on what it is (`assets/transports/`).
 
-For mirroring the order is Luch, then Cast Streaming, then Miracast; AirPlay mirroring is out (FairPlay) and DLNA's
-live MPEG-TS is a last resort with seconds of delay.
+For mirroring the order is Luch, then Cast Streaming, then Miracast, then AirPlay (its lead is longer), then the TV's
+own browser running the web receiver; DLNA's live MPEG-TS is a last resort with seconds of delay. `Mirror` to a row
+without Luch takes the first of these the TV has.
 
 ## What is built
 
@@ -69,7 +82,10 @@ live MPEG-TS is a last resort with seconds of delay.
 - `cast::Server`, which every TV fetches from, now also answers `getcontentFeatures.dlna.org` and
   `transferMode.dlna.org`, adds Samsung's `CaptionInfo.sec`, sends CORS to a page that asks and answers its `OPTIONS`
   preflight, and serves SubRip as WebVTT to a Chromecast.
-- Not yet: AirPlay, Roku, YouTube through DIAL, DLNA's `GetProtocolInfo` check before casting, GENA events, pinning a
+- AirPlay: `_airplay._tcp` and `_raop._tcp`; this computer's sound with `Mirror(id, "audio")`, alone or in groups
+  (of AirPlay devices only too); its screen with `Mirror(id, <source>)` on Apple TVs and AirPlay 2 TVs; links with
+  `Cast` (the play queue, `/play`, `/photo`) ([airplay.md](airplay.md)).
+- Not yet: Roku, YouTube through DIAL, DLNA's `GetProtocolInfo` check before casting, GENA events, pinning a
   Chromecast's certificate.
 
 ## Tested without hardware

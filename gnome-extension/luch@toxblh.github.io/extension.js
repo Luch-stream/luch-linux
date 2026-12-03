@@ -420,12 +420,20 @@ function showFile(path) {
         });
 }
 
-/** A TV without the Luch app (luchd's "cast:" and "dlna:" ids): it plays files, it cannot sleep or show documents. */
+/** A TV without the Luch app (luchd's "cast:", "dlna:" and "airplay:" ids): it plays files or sound, it cannot sleep
+ * or show documents. */
 function isTv(id) {
-    return /^(cast|dlna):/.test(id);
+    return /^(cast|dlna|airplay):/.test(id);
 }
 
-/** Whether a row can show this screen: a Luch receiver, or a TV with Google Cast (Cast Streaming); DLNA cannot. */
+/** An AirPlay speaker, TV or Mac: it takes this computer's sound; an Apple TV or an AirPlay 2 TV also this screen
+ * and files (luchd says in words when one cannot). */
+function isAirPlay(id) {
+    return /^airplay:/.test(id);
+}
+
+/** Whether a row can show this screen: a Luch receiver, a TV with Google Cast (Cast Streaming) or AirPlay; DLNA
+ * cannot. */
 function canMirror(id) {
     return !/^dlna:/.test(id);
 }
@@ -779,6 +787,14 @@ class LuchToggle extends QuickMenuToggle {
                 add(T.stop, () => this._proxy.StopMirrorAsync(id));
             } else if (group && Group.candidates([[id]]).length > 0) {
                 add(G.addTo, () => this._proxy.AddToGroupAsync(group.members[0].id, id, ''));
+            } else if (isAirPlay(id)) {
+                // An Apple TV or an AirPlay 2 TV shows the screen too; a speaker (no screen in Devices) only plays.
+                if (this._devices.get(id)?.screen !== false) {
+                    add(T.fast, () => this._mirror(id, 'fast'));
+                    add(T.monitor, () => this._mirror(id, 'monitor'));
+                    add(T.window, () => this._mirror(id, 'window'));
+                }
+                add(T.audio, () => this._mirror(id, 'audio'));
             } else if (canMirror(id)) {
                 add(T.fast, () => this._mirror(id, 'fast'));
                 add(T.monitor, () => this._mirror(id, 'monitor'));
@@ -992,7 +1008,7 @@ class LuchToggle extends QuickMenuToggle {
     _renderGroup(group) {
         if (!group) {
             const can = Group.candidates(this._rows);
-            if (can.length >= 2)
+            if (Group.startable(can))
                 this._section.addAction(G.entry, () => this._startGroup(can));
             return;
         }
@@ -1091,9 +1107,10 @@ class LuchToggle extends QuickMenuToggle {
                 this._proxy.StopMirrorAsync(id).catch(e => tell(T.failed(name), e));
             return;
         }
-        // One tap = the lowest-latency mode to the last (or only/first) receiver; a TV with Cast when there is no other.
+        // One tap = the lowest-latency mode to the last (or only/first) receiver; a TV with Cast or AirPlay when there
+        // is no other (never a speaker: it has no screen).
         const target = this._rows.find(r => r[0] === this._lastId) ?? this._rows.find(r => !isTv(r[0])) ??
-            this._rows.find(r => canMirror(r[0]));
+            this._rows.find(r => canMirror(r[0]) && this._devices.get(r[0])?.screen !== false);
         if (target)
             this._guarded(target[0], target[1], () => this._mirror(target[0], 'fast'))();
         else

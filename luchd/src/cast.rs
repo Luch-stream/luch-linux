@@ -162,6 +162,37 @@ impl Server {
         url.split("://").nth(1)?.split('/').nth(1)
     }
 
+    /// What one of our links serves: for luchd to read it itself (a photo shown over AirPlay mirroring).
+    pub fn item_of(&self, url: &str) -> Option<Item> {
+        let t = Self::token_of(url)?;
+        self.shared.lock().unwrap().get(t).map(|e| e.item.clone())
+    }
+
+    /// The bytes of what one of our links serves: a file read here, a relayed link fetched with its headers.
+    pub async fn read(&self, url: &str, http: &reqwest::Client) -> Result<Vec<u8>, String> {
+        match self.item_of(url).ok_or("not one of our links")? {
+            Item::File(p) => tokio::fs::read(&p)
+                .await
+                .map_err(|e| format!("{}: {e}", p.display())),
+            Item::Relay { url, headers, .. } => {
+                let mut g = http.get(&url).timeout(std::time::Duration::from_secs(20));
+                for (k, v) in &headers {
+                    g = g.header(k.as_str(), v.as_str());
+                }
+                let r = g
+                    .send()
+                    .await
+                    .and_then(|r| r.error_for_status())
+                    .map_err(|e| e.to_string())?;
+                r.bytes()
+                    .await
+                    .map(|b| b.to_vec())
+                    .map_err(|e| e.to_string())
+            }
+            Item::RelayFolder { .. } => Err("a folder is no picture".into()),
+        }
+    }
+
     /// Adds a header to every answer for the shared link `url` (one of ours).
     pub fn add_header(&self, url: &str, name: &str, value: &str) {
         let Some(t) = Self::token_of(url) else { return };

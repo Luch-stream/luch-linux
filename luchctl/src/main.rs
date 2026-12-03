@@ -130,7 +130,7 @@ const USAGE: &str = "usage: luchctl [--pick] [list | refresh | find [auto|all|md
                 | known | wake [r] | wake <r> learn | wake <r> mac|ble <value>|off | sleep [r]
                 | cast [r] <file|link>... [--title T] [--start m:ss] [--sub file] [--relay] [--paused] [--way kind]
                 | ways [r]
-                | media [r] [play|pause|toggle|seek m:ss|skip s|rate x|audio id|sub id|sub off|watch]
+                | media [r] [play|pause|toggle|seek m:ss|skip s|rate x|audio id|sub id|sub off|next|prev|photo n|watch]
                 | volume [r] [0..100|+|-|mute|unmute] | page [r] next|prev|<n> | blank [r] on|off
                 | present [r] <file> | quiet [ask|on|off] | watch-device [on|off] | browser install
                 | pair [r] [code] | paired | forget <r> | web [allow|deny <code> | forget <n>]
@@ -154,7 +154,10 @@ const USAGE: &str = "usage: luchctl [--pick] [list | refresh | find [auto|all|md
        ways: how luchd reaches a TV (Luch, Google Cast, DLNA...), what each way is and why to pick it; list shows them
        in WAY, the one in use first, and what it can in CAN; cast --way picks another one than luchd would
        mirror audio: this computer's sound only, the TV as a speaker showing what plays (its remote's keys control
-       the player here); cast also takes PDF, office files, text and code (others through LibreOffice)
+       the player here); also to an AirPlay speaker, TV, Apple TV or Mac (kind airplay; `volume` and `stop` too);
+       mirror to an Apple TV or an AirPlay 2 TV (LG, Samsung, Sony, Vizio, a Mac) shows the screen there with its
+       sound (LUCH_AIRPLAY_LATENCY=low|normal|wireless|ms); cast plays a file or link on it (the TV fetches it)
+       cast also takes PDF, office files, text and code (others through LibreOffice)
        present: shows a PDF or a presentation on the receiver and opens the presenter view here (current and
        next slide, notes, timer; the mouse is a laser pointer, dragging draws, a clicker turns the slides)
        audio format: the sound as Opus (small) or raw PCM (no codec, about 1.5 Mbit/s); auto: the receiver's own
@@ -164,7 +167,8 @@ const USAGE: &str = "usage: luchctl [--pick] [list | refresh | find [auto|all|md
        from the next mirroring on
        browser install: lets the Luch browser extension reach luchd (Chrome, Chromium, Brave, Edge, Yandex, Firefox)
        pair: the first connection to a receiver shows a code on the TV, typed here (any command that connects asks
-       for it too); both then know each other and later connections need nothing. forget: pair again next time
+       for it too); both then know each other and later connections need nothing. forget: pair again next time.
+       An AirPlay device that asks for its password: `pair <r> <password>`, once
        report: one file in Downloads with the logs of this computer and of the receivers in use, what they are and
        what happened, to hand over (a chat, an issue); addresses and names are replaced unless --keep-names;
        --send also sends it to the developers (no account; when this build has a report address) and says its number
@@ -177,6 +181,8 @@ const USAGE: &str = "usage: luchctl [--pick] [list | refresh | find [auto|all|md
        audio, a speaker); interactive keeps the picture as fast as alone, watch delays all alike (rooms, TV walls);
        group add: one more receiver into the group that plays (role: the picture and its sound, or a speaker when
        the group plays sound only); group remove: one out, the others play on, the last one out ends the group;
+       an AirPlay device plays in a group as a speaker (role audio), the first Luch receiver leading it; a group of
+       AirPlay devices only plays this computer's sound (--source audio), in step with it here;
        offset: a receiver's own correction in ms (positive = later), for its output route; `local`: this computer's
        in-step: while a group plays, this computer's own sound plays as late as the receivers (on by default); its
        screen cannot wait, it is the source";
@@ -193,11 +199,13 @@ const FORMATS: [&str; 3] = ["auto", "opus", "pcm"];
 
 const SOURCES: [&str; 5] = ["fast", "monitor", "window", "virtual", "audio"];
 
-/// How luchd reaches a receiver, from its id: TVs without Luch have "cast:" or "dlna:" ids (docs/dbus.md, Devices).
+/// How luchd reaches a receiver, from its id: TVs without Luch have "cast:", "dlna:" or "airplay:" ids
+/// (docs/dbus.md, Devices).
 pub fn kind_of(id: &str) -> &'static str {
     match id.split_once(':').map(|(k, _)| k) {
         Some("cast") => "cast",
         Some("dlna") => "dlna",
+        Some("airplay") => "airplay",
         _ => "luch",
     }
 }
@@ -1295,9 +1303,9 @@ async fn update_now(p: &Luch1Proxy<'_>) -> Result<(), String> {
     }
 }
 
-const MEDIA_WORDS: [&str; 12] = [
+const MEDIA_WORDS: [&str; 15] = [
     "play", "pause", "toggle", "seek", "skip", "rate", "speed", "audio", "sub", "state", "watch",
-    "off",
+    "off", "next", "prev", "photo",
 ];
 
 fn looks_like_item(s: &str) -> bool {
@@ -1363,7 +1371,10 @@ fn media_command(words: &[&str]) -> Result<serde_json::Value, String> {
             .map_err(|_| "not a number".to_string())
     };
     Ok(match words {
-        [w @ ("play" | "pause" | "toggle" | "state")] => json!({"do": w}),
+        [w @ ("play" | "pause" | "toggle" | "state" | "next" | "prev")] => json!({"do": w}),
+        ["photo", n] => {
+            json!({"do": "photo_index", "index": n.parse::<u64>().map_err(|_| "not a photo number")?})
+        }
         ["seek", t] => json!({"do": "seek", "pos": parse_time(t)?}),
         ["skip", rest @ ..] => json!({"do": "skip", "by": num(rest.first())?}),
         ["rate" | "speed", rest @ ..] => json!({"do": "rate", "rate": num(rest.first())?}),
@@ -1690,6 +1701,15 @@ async fn pair_with(p: &Luch1Proxy<'_>, id: &str, code: Option<&str>) -> Result<(
         zbus::Error::MethodError(_, Some(d), _) => d,
         e => e.to_string(),
     };
+    // An AirPlay device has nothing to connect to: its code (or password) goes straight to luchd.
+    if kind_of(id) == "airplay" {
+        if let Some(c) = code {
+            p.pair(id, c).await.map_err(reason)?;
+            println!("paired: from now on it lets this computer in");
+            return Ok(());
+        }
+        return type_code(p, id, None).await;
+    }
     match p.connect(id).await {
         Ok(_) => {
             println!("already paired: the receiver lets this computer in");
@@ -2145,6 +2165,7 @@ mod tests {
     fn the_kind_comes_from_the_id() {
         assert_eq!(kind_of("cast:1c4f3a2b9d8e7f60a1b2c3d4e5f60718"), "cast");
         assert_eq!(kind_of("dlna:5f1c2e3d-0000-1000-8000-0123456789ab"), "dlna");
+        assert_eq!(kind_of("airplay:a28cc9004060"), "airplay");
         assert_eq!(kind_of("3f0c2a8e-9d1b-4c7e-8a55-0b6f2d9e1c47"), "luch");
     }
 
@@ -2177,6 +2198,11 @@ mod tests {
             media_command(&["sub", "off"]).unwrap()["id"],
             serde_json::Value::Null
         );
+        assert_eq!(
+            media_command(&["photo", "2"]).unwrap(),
+            serde_json::json!({"do": "photo_index", "index": 2})
+        );
+        assert_eq!(media_command(&["next"]).unwrap()["do"], "next");
         assert!(media_command(&["fly"]).is_err());
     }
 

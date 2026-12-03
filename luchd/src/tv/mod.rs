@@ -6,6 +6,9 @@
 //!
 //! When one TV speaks several of these, the best is used (`Kind` is ordered by rank); a caller may name another
 //! with the `transport` option.
+//!
+//! AirPlay devices (airplay/) are in the list too, found over `_airplay._tcp` and `_raop._tcp`: they take this
+//! computer's sound (`Mirror(id, "audio")`), and an Apple TV or an AirPlay 2 TV also the screen and links.
 
 pub mod cast_stream;
 pub mod castv2;
@@ -33,12 +36,14 @@ use tokio::sync::{mpsc, oneshot, watch, Notify};
 
 /// How luchd talks to a TV, best first: Luch (its own receiver: mirroring, the lowest latency, everything), then
 /// Google Cast (mirroring through Cast Streaming at 100 ms of playout delay or so, state pushed to us, subtitles,
-/// speed, about 2 s to start), then DLNA (state polled once a second,
-/// subtitles only on some TVs, one speed).
+/// speed, about 2 s to start), then AirPlay (the screen of an Apple TV or an AirPlay 2 TV, links played by the TV with
+/// their state told back, this computer's sound), then DLNA (state polled once a second, subtitles only on some TVs,
+/// one speed). An AirPlay device that takes no links (a speaker, a TV that mirrors only) goes after DLNA: `rank`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Kind {
     Luch,
     Cast,
+    AirPlay,
     Dlna,
 }
 
@@ -48,16 +53,17 @@ impl Kind {
             Kind::Luch => "luch",
             Kind::Cast => "cast",
             Kind::Dlna => "dlna",
+            Kind::AirPlay => "airplay",
         }
     }
 
     pub fn parse(s: &str) -> Option<Kind> {
-        [Kind::Luch, Kind::Cast, Kind::Dlna]
+        [Kind::Luch, Kind::Cast, Kind::AirPlay, Kind::Dlna]
             .into_iter()
             .find(|k| k.as_str() == s)
     }
 
-    /// What can be done over it, as `Devices` lists it.
+    /// What can be done over it, as `Devices` lists it; an AirPlay device says it itself (`Entry::can`).
     pub fn can(self) -> &'static [&'static str] {
         match self {
             Kind::Luch => &[
@@ -65,6 +71,7 @@ impl Kind {
             ],
             Kind::Cast => &["mirror", "media", "photo", "volume", "subs", "rate"],
             Kind::Dlna => &["media", "photo", "volume", "subs"],
+            Kind::AirPlay => &["mirror", "media", "photo", "audio", "volume", "rate"],
         }
     }
 
@@ -75,6 +82,8 @@ impl Kind {
             Kind::Luch => 30,
             Kind::Cast => 150,
             Kind::Dlna => 600,
+            // A volume step: one RTSP request on the open session.
+            Kind::AirPlay => 100,
         }
     }
 }
@@ -82,7 +91,7 @@ impl Kind {
 /// A TV found on the network that is not (only) a Luch receiver.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Device {
-    /// "dlna:<UDN>" or "cast:<id>": stable across restarts, never a Luch UUID.
+    /// "dlna:<UDN>", "cast:<id>" or "airplay:<device id>": stable across restarts, never a Luch UUID.
     pub id: String,
     pub kind: Kind,
     pub name: String,
@@ -169,6 +178,8 @@ pub enum Control {
         rendering: Option<(String, String)>,
     },
     Cast,
+    /// Its announcements, merged: `_airplay._tcp` and `_raop._tcp` come apart.
+    AirPlay(crate::airplay::Info),
 }
 
 // ---------- one list ----------
@@ -183,6 +194,10 @@ pub struct Entry {
     pub address: String,
     pub ifname: String,
     pub port: u16,
+    /// What can be done over this way: the kind's, or what the AirPlay device announces.
+    pub can: Vec<&'static str>,
+    /// False for a device without a screen (an AirPlay speaker, a HomePod, an AirPort): sound only.
+    pub screen: bool,
 }
 
 impl From<&Device> for Entry {
@@ -195,7 +210,26 @@ impl From<&Device> for Entry {
             address: d.address.to_string(),
             ifname: String::new(),
             port: d.port,
+            can: match &d.control {
+                Control::AirPlay(info) if info.speaker(&d.model) => info
+                    .can()
+                    .into_iter()
+                    .filter(|c| !["mirror", "media", "photo"].contains(c))
+                    .collect(),
+                Control::AirPlay(info) => info.can(),
+                _ => d.kind.can().to_vec(),
+            },
+            screen: !matches!(&d.control, Control::AirPlay(info) if info.speaker(&d.model)),
         }
+    }
+}
+
+/// Where a way stands among a TV's ways: the kind's order, an AirPlay device that plays no links after DLNA (a TV
+/// whose AirPlay only mirrors plays links best over DLNA still).
+fn rank(e: &Entry) -> u8 {
+    match e.kind {
+        Kind::AirPlay if !e.can.contains(&"media") => 4,
+        k => k as u8,
     }
 }
 
@@ -209,7 +243,7 @@ pub struct Group {
 /// a TV and a speaker group, two rows). Groups come in a stable order, by name.
 pub fn group(entries: impl IntoIterator<Item = Entry>) -> Vec<Group> {
     let mut all: Vec<Entry> = entries.into_iter().collect();
-    all.sort_by(|a, b| (a.kind, &a.id).cmp(&(b.kind, &b.id)));
+    all.sort_by(|a, b| (rank(a), &a.id).cmp(&(rank(b), &b.id)));
     let mut groups: Vec<Group> = Vec::new();
     for e in all {
         match groups
@@ -234,38 +268,49 @@ pub fn pick<'a>(groups: &'a [Group], id: &str, forced: Option<Kind>) -> Option<&
     }
 }
 
-/// A row of `Devices`: what a front-end needs to show the TV and offer what it can do.
+/// A row of `Devices`: what a front-end needs to show the TV and offer what it can do: what its best way can, and
+/// "audio" when another way (AirPlay) takes this computer's sound.
 pub fn describe(g: &Group) -> Value {
     let best = &g.ways[0];
-    json!({
+    let mut can: Vec<&str> = best.can.clone();
+    // Another way's sound, and its screen when the best way shows none (a DLNA or Cast TV that mirrors over AirPlay).
+    for extra in ["mirror", "audio"] {
+        if !can.contains(&extra) && g.ways.iter().any(|w| w.can.contains(&extra)) {
+            can.push(extra);
+        }
+    }
+    let mut row = json!({
         "id": best.id,
         "name": best.name,
         "model": best.model,
         "address": best.address,
         "kind": best.kind.as_str(),
-        "can": best.kind.can(),
+        "can": can,
         "control_ms": best.kind.control_ms(),
         "transports": g.ways.iter().map(way).collect::<Vec<_>>(),
-    })
+    });
+    // A speaker's row says it has no screen (pickers show it as one); a TV's says nothing.
+    if g.ways.iter().all(|w| !w.screen) {
+        row["screen"] = json!(false);
+    }
+    row
 }
 
 /// One way to a TV as `Devices` lists it: enough for a front-end to show it and say what it would do when picked
 /// by hand ("Other ways…").
 fn way(w: &Entry) -> Value {
-    json!({"kind": w.kind.as_str(), "id": w.id, "can": w.kind.can(), "control_ms": w.kind.control_ms()})
+    json!({"kind": w.kind.as_str(), "id": w.id, "can": w.can, "control_ms": w.kind.control_ms()})
 }
 
 /// What `Capabilities` says of a TV that has no Luch welcome: its kind and modes, as a welcome would ("mirror"
 /// and "audio", sound only, where it mirrors).
 pub fn capabilities(d: &Device) -> Value {
-    let mut modes: Vec<&str> = d
-        .kind
-        .can()
-        .iter()
-        .copied()
-        .filter(|c| ["mirror", "media", "photo"].contains(c))
+    let mut modes: Vec<&str> = Entry::from(d)
+        .can
+        .into_iter()
+        .filter(|c| ["mirror", "media", "photo", "audio"].contains(c))
         .collect();
-    if modes.contains(&"mirror") {
+    if modes.contains(&"mirror") && !modes.contains(&"audio") {
         modes.push("audio");
     }
     json!({"kind": d.kind.as_str(), "modes": modes, "name": d.name, "model": d.model})
@@ -414,6 +459,7 @@ pub fn session() -> (Session, Ends, mpsc::UnboundedReceiver<Value>) {
                 last_sent: None,
                 asked: None,
                 force: false,
+                extra: serde_json::Map::new(),
             },
         },
         srx,
@@ -429,9 +475,38 @@ pub struct Teller {
     last_sent: Option<Instant>,
     asked: Option<Instant>,
     force: bool,
+    /// Told with every state from now on: `tracks` and `sel`, a photo's `photo_index` and `photos`.
+    extra: serde_json::Map<String, Value>,
 }
 
 impl Teller {
+    /// Adds `k` to every state told from now on (Null removes it); the next state is told even if the same.
+    pub fn with(&mut self, k: &str, v: Value) {
+        if v.is_null() {
+            self.extra.remove(k);
+        } else {
+            self.extra.insert(k.to_string(), v);
+        }
+        self.force = true;
+    }
+
+    /// Tells the last state again now, with what `with` added since (a choice made that the TV does not echo).
+    pub fn again(&mut self) {
+        let Some(state) = self.last["state"].as_str().map(String::from) else {
+            return;
+        };
+        if state == "stopped" {
+            return;
+        }
+        self.force = true;
+        let (pos, dur, rate) = (
+            self.last["pos"].as_f64().unwrap_or(0.0),
+            self.last["dur"].as_f64(),
+            self.last["rate"].as_f64().unwrap_or(0.0),
+        );
+        self.tell(&state, pos, dur, rate);
+    }
+
     /// We just asked the TV something: the next state is told even if it looks the same (a short seek, "do":
     /// "state"), and what follows is "by" the sender.
     pub fn asked(&mut self) {
@@ -467,8 +542,11 @@ impl Teller {
         } else {
             "receiver"
         };
-        let v = json!({"t": "media_state", "state": state, "pos": pos, "dur": dur, "rate": rate,
+        let mut v = json!({"t": "media_state", "state": state, "pos": pos, "dur": dur, "rate": rate,
                        "live": dur.is_none() && !matches!(state, "loading" | "error"), "by": by});
+        for (k, x) in &self.extra {
+            v[k] = x.clone();
+        }
         self.send(v);
     }
 
@@ -476,6 +554,16 @@ impl Teller {
     /// "replaced" (something else plays there now) or "gone" (the TV went away).
     pub fn stopped(&mut self, reason: &str) {
         self.send(json!({"t": "media_state", "state": "stopped", "reason": reason}));
+    }
+
+    /// The end, with what the TV said of it in words (`detail`), when it said anything.
+    pub fn stopped_because(&mut self, reason: &str, detail: &str) {
+        if detail.is_empty() {
+            return self.stopped(reason);
+        }
+        self.send(
+            json!({"t": "media_state", "state": "stopped", "reason": reason, "detail": detail}),
+        );
     }
 
     pub fn error(&mut self, detail: &str) {
@@ -500,6 +588,11 @@ pub async fn play(
     match &d.control {
         Control::Dlna { .. } => dlna::play(d, m, http).await,
         Control::Cast => castv2::play(d, m).await,
+        // Its pairing is luchd's (main.rs `cast_to_tv`): it never comes here.
+        Control::AirPlay(_) => Err(format!(
+            "{}: an AirPlay device plays links through its pairing",
+            d.name
+        )),
     }
 }
 
@@ -526,9 +619,28 @@ impl Tvs {
         Arc::new(Tvs::default())
     }
 
-    /// Notes a device; true when it is new or changed.
-    pub fn saw(&self, d: Device) -> bool {
+    /// Notes a device; true when it is new or changed. An AirPlay device's announcements add up.
+    pub fn saw(&self, mut d: Device) -> bool {
         let mut all = self.devices.lock().unwrap();
+        let mut merged = None;
+        if let Control::AirPlay(new) = &d.control {
+            if let Some((
+                Device {
+                    control: Control::AirPlay(had),
+                    ..
+                },
+                _,
+            )) = all.get(&d.id)
+            {
+                let mut info = had.clone();
+                info.merge(new);
+                merged = Some(info);
+            }
+        }
+        if let Some(info) = merged {
+            d.port = info.way().map_or(d.port, |(_, p, _)| p);
+            d.control = Control::AirPlay(info);
+        }
         let new = all.get(&d.id).is_none_or(|(old, _)| old != &d);
         if new {
             eprintln!(
@@ -545,6 +657,27 @@ impl Tvs {
 
     pub fn remove(&self, id: &str) -> bool {
         self.devices.lock().unwrap().remove(id).is_some()
+    }
+
+    /// One of an AirPlay device's announcements went away (`raop`: `_raop._tcp`, else `_airplay._tcp`); the device
+    /// goes with the last one. True when the list changed.
+    pub fn remove_airplay(&self, id: &str, raop: bool) -> bool {
+        let mut all = self.devices.lock().unwrap();
+        let Some((d, _)) = all.get_mut(id) else {
+            return false;
+        };
+        if let Control::AirPlay(info) = &mut d.control {
+            if raop {
+                info.raop = None;
+            } else {
+                info.ap2 = None;
+            }
+            if info.ap2.is_some() || info.raop.is_some() {
+                return false;
+            }
+        }
+        all.remove(id);
+        true
     }
 
     /// Forgets devices of `kind` not seen for a while; true when any went.

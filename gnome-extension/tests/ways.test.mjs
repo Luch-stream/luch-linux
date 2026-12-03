@@ -119,7 +119,8 @@ test('without Devices (an older luchd) the id tells the way', () => {
 
 test('the menu asks luchd for Devices, mirrors and casts over the way in use', () => {
     assert.match(ext, /<method name="Devices"><arg type="s" direction="out"\/><\/method>/);
-    assert.match(tv, /"can": w\.kind\.can\(\), "control_ms": w\.kind\.control_ms\(\)/);
+    // Each way's own can: what an AirPlay device announces, else its kind's.
+    assert.match(tv, /"can": w\.can, "control_ms": w\.kind\.control_ms\(\)/);
     assert.match(ext, /return this\._proxy\.MirrorAsync\(this\._view\(id\)\.id, source\);/);
     assert.match(ext, /CastAsync\(id, files, Ways\.castOptions\(view\)\)/);
     // Every row ends with its ways, Luch receivers and TVs without Luch alike.

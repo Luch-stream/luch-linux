@@ -55,6 +55,48 @@ without connecting). Its state comes
 as `media_state` in `MediaState`/`MediaStateChanged` like a Luch receiver's, polled once a second over DLNA. Its
 volume can be set with `SetVolume` while it plays for us.
 
+### AirPlay devices
+
+AirPlay speakers, TVs, Apple TVs, HomePods and Macs with "AirPlay Receiver" on (mDNS `_airplay._tcp` and
+`_raop._tcp` through Avahi, ids `airplay:<device id>`, kind `airplay`, between Cast and DLNA; after DLNA when it
+plays no links) take this computer's sound: `Mirror(id, "audio")` plays it there, as the audio-only show to a Luch
+receiver, until `StopMirror`; it shows as mirroring in `Receivers`, `Stats` has its numbers, `SetVolume` (and the
+volume keys) its volume. AirPlay 2 where the device pairs the HomeKit way, else AirPlay 1 (RAOP):
+[airplay.md](airplay.md).
+
+An Apple TV or an AirPlay 2 TV (LG, Samsung, Sony, Vizio, a Mac) also shows this screen: `Mirror(id, "fast" |
+"monitor" | "window" | "virtual")` (and `MirrorSized`) mirrors it there with its sound, H.264 at the device's screen
+size, until `StopMirror`; `Stats`' `receiver` part then has `way` `airplay-mirror`, `latency` (`low`, `normal`,
+`wireless`, `lg`, `fixed`: `LUCH_AIRPLAY_LATENCY`), `video_lead_ms`, `audio_lead_ms`, `fps`, `mbps`, `frames`,
+`dropped`, `keyframes_asked`, `feedback`. A device that mirrors only with FairPlay (an Apple TV 3, a Roku, a receiver
+app) answers `NotSupported` in words, as does a speaker. `Cast` plays a video, a song or a link there (the play
+queue, or `/play` on older Apple TVs; a photo with `/photo` where it takes it, else mirrored as a still picture that
+`photo_index`/`next`/`prev` turn), its state as `MediaStateChanged` and `MediaCommand` as for a Chromecast (subtitle
+and sound track choice only for HLS streams, whose renditions it reads: a file has no `tracks`). Its `stopped`
+carries the TV's `reason` and a `detail` in words; a mirroring the device ended says its reason in the same way
+(`MirrorFailed` when it went away or failed). For `monitor`/`window`/`virtual` the mirroring session starts at the
+first picture, however long the screen-sharing dialog takes. `Connect` is refused: there
+is nothing to connect to first. A TV that speaks DLNA or Cast and AirPlay is one row named by the better way; `Mirror`
+on it goes over AirPlay. A device of its Home's people only (`acl` 1) answers `AccessDenied` saying to allow everyone
+on the same network.
+
+A device that asks for a code (an Apple TV shows 4 digits) or its password answers `Mirror` with `AccessDenied`
+("... asks for pairing: type the code it shows (`luchctl pair <id>`)", "... asks for its AirPlay password: ...") and
+`PairChanged` (`step` `code` or `password`); `Pair(id, code)` with the code or the password pairs, the pairing is kept
+in `~/.config/luch/airplay.json`, and the next `Mirror` needs nothing. A device that refuses this computer (a Mac whose
+"Allow AirPlay for" is "Current User") is told with the setting to change; a busy one with `Failed`.
+Its `Stats`: `sender` (`fps`: packets a second, `mbps`) and `airplay`: `proto` (`airplay2` or `raop`), `pairing`
+(`transient`, `paired`, `raop`), `delay_ms` (how long after it is heard here each sound plays), `margin_ms` (how early
+the newest packet went out), `packets`, `resent`, `timing_asks` (the device's clock requests) and `volume`.
+
+In a group (`MirrorGroup`, `AddToGroup`, `RemoveFromGroup`) an AirPlay device is a speaker, role `audio` (`both` is
+taken as that, `video` is refused), with a Luch receiver leading, or AirPlay devices alone with source `audio` (this
+computer leads them and plays in step with them when `LocalInStep` is on; the group ends with its last device): it plays each sound frame when the receivers present
+it, at the group's D plus its own `SetOffset`. It needs D to be 300 ms at least (`need_ms`), so a group with one
+plays that late (in `interactive` the picture then waits for it beyond the tolerance, as for any slow speaker). Its
+entry in the group's `members` has `airplay` too: the numbers above, `delay_ms` being D plus its offset, `timed`
+`pts` and `flushes` (the clean jumps a change of D or of its offset made). `SetVolume` works on it as alone.
+
 ## Methods
 
 ### `Receivers() → a(sssssqbb)`
@@ -75,15 +117,18 @@ Returns every known receiver as a tuple:
 ### `Devices() → s`
 
 Every row of `Receivers` as JSON, with how luchd reaches it: `id`, `name`, `model`, `address`, `kind` (`luch`,
-`cast`, `dlna`: the way used), `can` (what that way does: `mirror`, `media`, `photo`, `doc`, `apps`, `volume`, `subs`,
-`rate`), `control_ms` (about how long a command takes to show on the TV) and `transports` (every way to this TV, best
-first, as `{"kind","id","can","control_ms"}`: what each would do when picked by hand). The apps show each way with
-its icon and a line from `assets/transports/` (`ways.json`).
+`cast`, `dlna`, `airplay`: the way used), `can` (what that way does: `mirror`, `media`, `photo`, `doc`, `apps`,
+`volume`, `subs`, `rate`, and `audio`: this computer's sound over AirPlay, also on a row whose other way names it;
+`mirror` likewise when another way, AirPlay, shows the screen), `control_ms` (about how long a command takes to show
+on the TV), `transports` (every way to this TV, best first, as `{"kind","id","can","control_ms"}`: what each would do
+when picked by hand), and `"screen": false` on a device without a screen (a HomePod, an AirPort, an AirPlay speaker:
+its `can` has no `mirror`, `media` or `photo`; TVs have no `screen` field). The apps show each way with its icon and
+a line from `assets/transports/` (`ways.json`), and a row without a screen as a speaker.
 
 ```json
 [{"id": "cast:1c4f…", "name": "Living room TV", "model": "Chromecast", "address": "192.168.1.41", "kind": "cast",
-  "can": ["media", "photo", "volume", "subs", "rate"], "control_ms": 150,
-  "transports": [{"kind": "cast", "id": "cast:1c4f…", "can": ["media", "photo", "volume", "subs", "rate"], "control_ms": 150},
+  "can": ["mirror", "media", "photo", "volume", "subs", "rate"], "control_ms": 150,
+  "transports": [{"kind": "cast", "id": "cast:1c4f…", "can": ["mirror", "media", "photo", "volume", "subs", "rate"], "control_ms": 150},
                  {"kind": "dlna", "id": "dlna:5f1c…", "can": ["media", "photo", "volume", "subs"], "control_ms": 600}]}]
 ```
 
@@ -240,14 +285,15 @@ twice the 1080p rate). The sizes a receiver can show are in `welcome.hw.display.
 ### `MirrorGroup(as ids, as roles, s source, s mode)`
 
 Mirrors to several receivers in step (PROTOCOL.md 4k): `ids[0]` shows the picture, every receiver presents what its
-role says (`video`, `audio` or `both`; the first one's is `video` or `both`, or `audio` with source `audio`). `mode` `interactive` keeps the picture
+role says (AirPlay devices among `ids` are speakers, `audio`, and the first Luch receiver is `ids[0]`'s place; a group
+of AirPlay devices only plays sound, source `audio`) (`video`, `audio` or `both`; the first one's is `video` or `both`, or `audio` with source `audio`). `mode` `interactive` keeps the picture
 as fast as alone and lets the sound wait for it (a TV and a speaker); `watch` gives every receiver the same playout
 delay, at least 150 ms (speakers in several rooms, a wall of TVs). Every receiver must be connected (it is connected
 when it is not) and announce `sync` in its welcome; a busy or older one is refused. `StopMirror` on any member ends the
 group; a member that leaves by itself (the first one too) is dropped and the others go on; the last one out ends it.
 The picture is H.264 when a member that shows it cannot decode HEVC. `Stats` of any member then has a `group` part:
 `id`, `mode`, `sound_only`, `d_video_ms`, `d_audio_ms` and the members playing now, each with `id`, `name`, `role`,
-`need_ms`, `video_pts_ms`, `route`, `offset_ms`; and `local`, this computer (`LocalInStep`): `in_step` (the setting),
+`need_ms`, `video_pts_ms`, `route`, `offset_ms` (an AirPlay device: `need_ms` 300, and `airplay`); and `local`, this computer (`LocalInStep`): `in_step` (the setting),
 `playing`, and while it plays `sink` (the output it plays to), `offset_ms`, `delay_ms` (D plus the offset: how late
 it plays), `latency_ms` (what the capture adds), `sink_latency_ms` (the output's own, as PulseAudio or PipeWire
 report it), `need_ms` (what D must at least be for it, counted with the receivers' up to 500 ms), `late` (its
@@ -263,18 +309,21 @@ Puts receiver `id` into the running group that `member` (any receiver in it) pla
 any other request) and its sound at the next OpusHead: never a P-frame of a picture it did not have. When it needs a
 larger D, D rises once for everyone at the same frame. `role` is `video`, `audio` or `both`; `""` is `both`, or
 `audio` in a group of sound only (where a picture role is refused). A group playing HEVC refuses a receiver without an
-HEVC decoder for a picture role. Answered once it plays, or with why not (10 s at most).
+HEVC decoder for a picture role. Answered once it plays, or with why not (10 s at most). An AirPlay device joins as a
+speaker (`""` or `audio`): its session opens first (pairing as for `Mirror`), and it plays from the group's next D on,
+which its need is part of already.
 
 ### `RemoveFromGroup(s id)`
 
-Takes receiver `id` out of the group it plays in: it gets `stop`, the others play on untouched; the last one out ends
-the group. `InvalidArgs` when it is in none.
+Takes receiver `id` out of the group it plays in: it gets `stop` (an AirPlay device: `TEARDOWN`), the others play on
+untouched; the last one out ends the group. `InvalidArgs` when it is in none.
 
 ### `SetOffset(s id, d ms)`
 
 A receiver's own correction in ms, positive = later, within ±1000 (the slider of a group, or a calibration's
 result). It is kept per receiver and output route (a TV with and without its soundbar are two entries), saved, and
-sent at once when the receiver is playing in a group. `id` `local` is this computer playing in step
+applied at once when the receiver is playing in a group (the group's `Stats` show it). An AirPlay device's is one entry
+(its route is `unknown`): it plays at D plus it, from a clean jump (`FLUSH`). `id` `local` is this computer playing in step
 (`LocalInStep`), kept per output (its PulseAudio sink name: the speakers and a headset are two entries) and applied
 within a second. A route without a saved value starts from a preset: HDMI ARC
 +40 ms, a Bluetooth speaker whose delay the platform does not report +150 ms.

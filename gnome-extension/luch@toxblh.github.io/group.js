@@ -36,6 +36,7 @@ const WORDS = {
         start: 'Показать',
         cancel: 'Отмена',
         tickTwo: 'Отметьте два ТВ или больше',
+        tickLuch: 'Картинку показывает ТВ с Лучом: отметьте и его, или выберите «Музыка во всех комнатах»',
         together: names => `Вместе: ${names.join(', ')}`,
         starting: 'Подстраиваю ТВ друг под друга…',
         inStep: s => `Все в такт, отстают от экрана на ${s} с`,
@@ -67,6 +68,7 @@ const WORDS = {
         start: 'Show',
         cancel: 'Cancel',
         tickTwo: 'Tick two TVs or more',
+        tickLuch: 'A TV with Luch shows the picture: tick one too, or choose Music in every room',
         together: names => `Together: ${names.join(', ')}`,
         starting: 'Matching the TVs to each other…',
         inStep: s => `All in step, ${s} s behind this screen`,
@@ -88,9 +90,23 @@ export function words(ru) {
 
 export const GROUP_WORDS = WORDS;
 
-/** Receivers that can play in a group: Luch receivers (not TVs without Luch, not a browser), as [id, name]. */
+/** An AirPlay speaker, TV or Mac (luchd's "airplay:" ids): in a group it plays the sound, never the picture. */
+export function isAirPlay(id) {
+    return /^airplay:/.test(id);
+}
+
+/**
+ * Receivers that can play in a group: Luch receivers and AirPlay devices (as speakers; not other TVs without Luch,
+ * not a browser), as [id, name].
+ */
 export function candidates(rows) {
     return rows.filter(r => !/^(cast|dlna|web)[:-]/.test(r[0])).map(r => [r[0], r[1]]);
+}
+
+/** Whether a group can start from these: two of them or more (AirPlay devices alone play its sound, this computer
+ * leading them). */
+export function startable(receivers) {
+    return receivers.length >= 2;
 }
 
 /**
@@ -104,15 +120,22 @@ export function plan(preset, ticked, picture, timing, t) {
         throw new Error(`no preset ${preset}`);
     if (ticked.length < 2)
         return {error: t.tickTwo};
-    let ids = [...ticked];
-    let roles;
+    const luch = ticked.filter(id => !isAirPlay(id));
+    // AirPlay devices only: they play this computer's sound in step with it, nothing shows the picture.
+    if (luch.length === 0 && preset === 'music')
+        return {ids: ticked, roles: ticked.map(() => 'audio'), source: 'audio', mode: 'watch'};
+    if (luch.length === 0)
+        return {error: t.tickLuch};
+    let ids, roles;
     if (preset === 'split') {
         // The picture's TV leads (luchd: the first one shows it); it plays no sound, the others are its speakers.
-        const lead = ticked.includes(picture) ? picture : ticked[0];
+        const lead = luch.includes(picture) ? picture : luch[0];
         ids = [lead, ...ticked.filter(id => id !== lead)];
         roles = ids.map((_, i) => i === 0 ? 'video' : 'audio');
     } else {
-        roles = ids.map(() => preset === 'music' ? 'audio' : 'both');
+        // A TV with Luch leads; an AirPlay device plays the sound only.
+        ids = [luch[0], ...ticked.filter(id => id !== luch[0])];
+        roles = ids.map(id => preset === 'music' || isAirPlay(id) ? 'audio' : 'both');
     }
     return {ids, roles, source: p.source, mode: preset === 'music' ? 'watch' : timing ?? p.mode};
 }
@@ -154,7 +177,7 @@ export function removals(g, t) {
     return g.members.map(m => [m.id, t.remove(m.name, t.role[m.role] ?? m.role)]);
 }
 
-/** The receivers that could join: Luch receivers on the list and not in it already, as [id, name]. */
+/** The receivers that could join: Luch receivers and AirPlay devices on the list and not in it already, as [id, name]. */
 export function addable(rows, g) {
     const inside = new Set(g.members.map(m => m.id));
     return candidates(rows).filter(([id]) => !inside.has(id));
@@ -177,7 +200,7 @@ export class Choice {
         this.receivers = receivers;
         this.preset = 'screen';
         this.ticked = new Set(receivers.map(r => r[0]));
-        this.picture = receivers[0]?.[0] ?? null;
+        this.picture = receivers.find(r => !isAirPlay(r[0]))?.[0] ?? null;
         this.timing = null;
     }
 
@@ -192,10 +215,13 @@ export class Choice {
             this.ticked.delete(id);
         // The picture's TV unticked: the first one still ticked takes it.
         if (!this.ticked.has(this.picture))
-            this.picture = this._order().find(x => this.ticked.has(x)) ?? this.picture;
+            this.picture = this._order().find(x => this.ticked.has(x) && !isAirPlay(x)) ?? this.picture;
     }
 
+    /** The TV that shows the picture in `split`: not an AirPlay device, which plays sound only. */
     setPicture(id) {
+        if (isAirPlay(id))
+            return;
         this.picture = id;
         this.ticked.add(id);
     }

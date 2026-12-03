@@ -70,6 +70,8 @@ fn entry(kind: Kind, id: &str, address: &str) -> Entry {
         address: address.into(),
         ifname: String::new(),
         port: 1,
+        can: kind.can().to_vec(),
+        screen: true,
     }
 }
 
@@ -1276,4 +1278,75 @@ async fn a_real_renderer_plays_what_luchd_casts() {
     let end = until(&mut rx, is("stopped")).await;
     eprintln!("ended: {end}");
     assert_eq!(end["reason"], "ended");
+}
+
+#[test]
+fn airplay_rows_rank_between_cast_and_dlna_and_speakers_have_no_screen() {
+    let txt = |model: &str, features: &str| {
+        crate::txt_map(&[
+            b"deviceid=A2:8C:C9:00:40:60".to_vec(),
+            format!("model={model}").into_bytes(),
+            format!("features={features}").into_bytes(),
+        ])
+    };
+    let air = |name: &str, address: &str, model: &str, features: &str| {
+        crate::airplay::from_airplay(name, address, 7000, &txt(model, features), "eth0").unwrap()
+    };
+    // An Apple TV: screen mirroring (7), the play queue (49), photos (1), transient pairing (48), sound (9).
+    let tv_bits = format!(
+        "{:#x},{:#x}",
+        1u32 << 0 | 1 << 1 | 1 << 7 | 1 << 9,
+        1u32 << (48 - 32) | 1 << (49 - 32)
+    );
+    let apple_tv = air("Living room TV", "192.168.1.50", "AppleTV14,1", &tv_bits);
+    let row = describe(&group([Entry::from(&apple_tv)])[0]);
+    assert!(row.get("screen").is_none(), "{row}");
+    for c in ["mirror", "media", "photo", "audio"] {
+        assert!(
+            row["can"].as_array().unwrap().contains(&json!(c)),
+            "{c}: {row}"
+        );
+    }
+    // A HomePod says it has video bits like any Apple device, but its model is a speaker's.
+    let homepod = air("Kitchen", "192.168.1.51", "AudioAccessory5,1", &tv_bits);
+    // A speaker of another maker: sound only by its features.
+    let speaker_bits = format!("{:#x},{:#x}", 1u32 << 9, 1u32 << (48 - 32));
+    let speaker = air("Bedroom speaker", "192.168.1.52", "Speaker1", &speaker_bits);
+    for d in [&homepod, &speaker] {
+        let row = describe(&group([Entry::from(d)])[0]);
+        assert_eq!(row["screen"], json!(false), "{row}");
+        let can = row["can"].as_array().unwrap();
+        assert!(can.contains(&json!("audio")), "{row}");
+        for c in ["mirror", "media", "photo"] {
+            assert!(!can.contains(&json!(c)), "{c}: {row}");
+        }
+    }
+    // A TV with Cast, AirPlay and DLNA: Cast leads, AirPlay before DLNA.
+    let mut tv = apple_tv.clone();
+    tv.address = "192.168.1.40".parse().unwrap();
+    let groups = group([
+        entry(Kind::Dlna, "dlna:a", "192.168.1.40"),
+        Entry::from(&tv),
+        entry(Kind::Cast, "cast:a", "192.168.1.40"),
+    ]);
+    let kinds: Vec<Kind> = groups[0].ways.iter().map(|w| w.kind).collect();
+    assert_eq!(kinds, [Kind::Cast, Kind::AirPlay, Kind::Dlna]);
+    // Without Cast, AirPlay plays links before DLNA; an AirPlay that only mirrors comes after DLNA, which still
+    // shows its screen in the row.
+    let groups = group([
+        entry(Kind::Dlna, "dlna:a", "192.168.1.40"),
+        Entry::from(&tv),
+    ]);
+    assert_eq!(groups[0].ways[0].kind, Kind::AirPlay);
+    let mirror_only = format!("{:#x},{:#x}", 1u32 << 7 | 1 << 9, 1u32 << (48 - 32));
+    let mut m = air("Living room TV", "192.168.1.40", "OLED65C5", &mirror_only);
+    m.address = "192.168.1.40".parse().unwrap();
+    let groups = group([Entry::from(&m), entry(Kind::Dlna, "dlna:a", "192.168.1.40")]);
+    assert_eq!(groups[0].ways[0].kind, Kind::Dlna);
+    let row = describe(&groups[0]);
+    assert!(
+        row["can"].as_array().unwrap().contains(&json!("mirror")),
+        "{row}"
+    );
+    assert!(row.get("screen").is_none());
 }
