@@ -28,6 +28,9 @@ tokio.workspace = true
 futures-util = "0.3"
 fluent-bundle = "0.16"
 unic-langid = "0.9"
+# The parsers egui reads fonts with, to leave out a system font they refuse (theme.rs).
+harfrust = "0.15"
+skrifa = "0.49"
 # Raising the open window (raise.rs): libwayland as winit already loads it, and its handles.
 raw-window-handle = "0.6"
 wayland-backend = { version = "0.3", features = ["client_system", "dlopen"] }

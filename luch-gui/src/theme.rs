@@ -158,20 +158,35 @@ fn style(theme: Theme) -> egui::Style {
 
 /// A font read for the text. Letters go on whole pixels: placed between them, as egui does on its own, their stems
 /// spread over two and the text looks soft on a screen at 100%.
-fn text_font(bytes: Vec<u8>) -> Arc<FontData> {
-    Arc::new(FontData::from_owned(bytes).tweak(FontTweak {
+fn text_font((bytes, index): (Vec<u8>, u32)) -> Arc<FontData> {
+    let mut font = FontData::from_owned(bytes).tweak(FontTweak {
         subpixel_binning: Some(false),
         ..FontTweak::default()
-    }))
+    });
+    font.index = index;
+    Arc::new(font)
 }
 
-/// The file of the system's sans font, as fontconfig picks it; without fontconfig egui's built-in one stays.
-fn system_font(pattern: &str) -> Option<Vec<u8>> {
+/// The system's sans font and the face in its file, as fontconfig picks them. `None` without fontconfig, and for a pick
+/// egui cannot read (a bitmap or Type 1 font): egui does not pass over such a font, it panics.
+fn system_font(pattern: &str) -> Option<(Vec<u8>, u32)> {
     let out = std::process::Command::new("fc-match")
-        .args(["-f", "%{file}", pattern])
+        .args(["-f", "%{index}\n%{file}", pattern])
         .output()
         .ok()?;
-    std::fs::read(String::from_utf8(out.stdout).ok()?).ok()
+    let out = String::from_utf8(out.stdout).ok()?;
+    let (index, file) = out.split_once('\n')?;
+    // The upper half names an instance of a variable font, the lower one the face.
+    let index = index.parse::<u32>().ok()? & 0xFFFF;
+    let bytes = std::fs::read(file).ok()?;
+    readable(&bytes, index).then_some((bytes, index))
+}
+
+/// Whether egui can read this face: both parsers it uses take it.
+fn readable(bytes: &[u8], index: u32) -> bool {
+    let data: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(bytes.to_vec());
+    let blob = harfrust::font::Blob::from(data);
+    harfrust::Font::new(blob, index).is_some() && skrifa::FontRef::from_index(bytes, index).is_ok()
 }
 
 fn fonts() -> FontDefinitions {
@@ -187,13 +202,13 @@ fn fonts() -> FontDefinitions {
     regular.insert(0, "phosphor".into());
     let mut strong = regular.clone();
     // `lang=uk` asks for Cyrillic with all of Ukrainian's letters.
-    if let Some(bytes) = system_font("sans-serif:lang=uk") {
-        f.font_data.insert("ui".into(), text_font(bytes));
+    if let Some(font) = system_font("sans-serif:lang=uk") {
+        f.font_data.insert("ui".into(), text_font(font));
         regular.insert(0, "ui".into());
         strong.insert(0, "ui".into());
     }
-    if let Some(bytes) = system_font("sans-serif:semibold:lang=uk") {
-        f.font_data.insert("ui-bold".into(), text_font(bytes));
+    if let Some(font) = system_font("sans-serif:semibold:lang=uk") {
+        f.font_data.insert("ui-bold".into(), text_font(font));
         strong.insert(0, "ui-bold".into());
     }
     f.families.insert(FontFamily::Proportional, regular);
@@ -230,6 +245,15 @@ pub fn logo(ctx: &egui::Context) -> egui::TextureHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_font_egui_would_panic_on_is_left_out() {
+        let icons = include_bytes!("../assets/Phosphor.ttf");
+        assert!(readable(icons, 0));
+        assert!(!readable(icons, 7), "no such face");
+        assert!(!readable(b"%!PS-AdobeFont-1.0: NimbusSans-Bold", 0));
+        assert!(!readable(b"", 0));
+    }
 
     /// WCAG's contrast ratio of two opaque colors.
     fn contrast(a: Color32, b: Color32) -> f32 {
