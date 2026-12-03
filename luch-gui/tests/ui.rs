@@ -122,16 +122,24 @@ fn show_and_cancel() {
 }
 
 #[test]
-fn the_sound_of_a_show_is_switched_from_its_card() {
+fn a_change_of_sound_during_a_show_waits_for_the_next_one() {
     let mut m = model();
+    let settings = ReceiverSettings {
+        audio: "auto".into(),
+        codec: "auto".into(),
+        sizes: Vec::new(),
+        in_step: None,
+    };
+    m.apply(Event::Receiver("a".into(), settings), Instant::now());
     picture(&mut m, "a");
     let mut h = window(m, "en");
-    press(&mut h, "Mute: Living room");
-    press(&mut h, "Unmute: Living room");
-    h.get_by_label("Mute: Living room");
+    press(&mut h, "Other ways and settings: Living room");
+    let asked = h.state().sent.len();
+    press(&mut h, "Off");
+    h.get_by_label("Takes effect with the next show.");
     assert_eq!(
-        h.state().sent,
-        [true, false].map(|muted| Command::MuteShow("a".into(), muted))
+        h.state().sent[asked..],
+        [Command::SetAudio("a".into(), "off".into())]
     );
 }
 
@@ -810,16 +818,8 @@ fn a_members_card_speaks_for_the_whole_group() {
     group(&mut m);
     let mut h = window(m, "en");
     h.get_by_label("Together with Bedroom");
-    press(&mut h, "Mute on All: Bedroom");
-    assert!(h.query_by_label("Mute: Bedroom").is_none());
     press(&mut h, "Stop on All: Living room");
-    assert_eq!(
-        h.state().sent,
-        [
-            Command::MuteShow("b".into(), true),
-            Command::Stop("a".into())
-        ]
-    );
+    assert_eq!(h.state().sent, [Command::Stop("a".into())]);
     assert_eq!(h.get_all_by_label("Stopping…").count(), 2, "both cards");
 }
 

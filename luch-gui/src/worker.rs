@@ -607,7 +607,6 @@ async fn run(luchd: LuchProxy<'static>, command: Command, events: Events) {
                 events.send(Event::Volume(id, Volume::parse(&json)));
             }
         }
-        Command::MuteShow(id, muted) => told_if_refused(luchd.mute_show(&id, muted).await, &events),
         Command::SetVolume(id, what) => match luchd.set_volume(&id, &what).await {
             Ok(json) => events.send(Event::Volume(id, Volume::parse(&json))),
             Err(e) => events.send(Event::Error(words(e))),

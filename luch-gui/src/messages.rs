@@ -152,8 +152,6 @@ pub enum Command {
     Forget(String),
     /// Read a receiver's volume.
     LoadVolume(String),
-    /// Silence the sound of what is shown on the receiver, or let it be heard again.
-    MuteShow(String, bool),
     /// A word of `SetVolume`: "0".."100", "mute", "unmute".
     SetVolume(String, String),
 }

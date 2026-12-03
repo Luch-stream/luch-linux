@@ -331,7 +331,7 @@ impl Draw<'_> {
                 stop = Some((cancel.clone(), cancel));
             }
             Show::Showing(stats) if stats.group.is_some() => {
-                self.in_group(ui, r, stats.muted);
+                self.in_group(ui, r);
                 let said = self.texts.t("group-stop");
                 stop = Some((format!("{}  {said}", icon::STOP), said));
             }
@@ -341,7 +341,6 @@ impl Draw<'_> {
                 } else {
                     self.numbers(ui, &stats);
                 }
-                self.hush_button(ui, r, stats.muted);
                 let said = self.texts.t("stop");
                 stop = Some((format!("{}  {said}", icon::STOP), said));
             }
@@ -360,8 +359,8 @@ impl Draw<'_> {
         }
     }
 
-    /// A member of a group: who it plays with, the way to the group, and the group's one sound.
-    fn in_group(&mut self, ui: &mut Ui, r: &Receiver, muted: bool) {
+    /// A member of a group: who it plays with, and the way to the group.
+    fn in_group(&mut self, ui: &mut Ui, r: &Receiver) {
         let others: Vec<String> = self
             .model
             .group_of(&r.id)
@@ -378,29 +377,6 @@ impl Draw<'_> {
         let text = format!("{}  {said}", icon::BROADCAST);
         if widgets::named(widgets::wide(ui, &text), &said, &r.name).clicked() {
             self.open_group();
-        }
-        // One stream: its sound is silenced on every receiver of the group.
-        let (glyph, said) = if muted {
-            (icon::MUTED, self.texts.t("group-unmute"))
-        } else {
-            (icon::SPEAKER, self.texts.t("group-mute"))
-        };
-        let text = format!("{glyph}  {said}");
-        if widgets::named(widgets::wide(ui, &text), &said, &r.name).clicked() {
-            self.out.extend(self.model.hush(&r.id, !muted));
-        }
-    }
-
-    /// The show's sound off and back on, at once.
-    fn hush_button(&mut self, ui: &mut Ui, r: &Receiver, muted: bool) {
-        let (glyph, said) = if muted {
-            (icon::MUTED, self.texts.t("unmute"))
-        } else {
-            (icon::SPEAKER, self.texts.t("mute"))
-        };
-        let text = format!("{glyph}  {said}");
-        if widgets::named(widgets::wide(ui, &text), &said, &r.name).clicked() {
-            self.out.extend(self.model.hush(&r.id, !muted));
         }
     }
 

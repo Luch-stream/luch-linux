@@ -55,18 +55,6 @@ impl Model {
         vec![Command::Mirror(request)]
     }
 
-    /// Silences the sound of what is shown on the receiver, or lets it be heard again: at once, the show goes on.
-    /// A group has one sound for all: it is silenced everywhere.
-    pub fn hush(&mut self, id: &str, muted: bool) -> Vec<Command> {
-        // Shown at once; the next numbers confirm it.
-        for member in self.together_with(id) {
-            if let Some(Show::Showing(stats)) = self.shows.get_mut(&member) {
-                stats.muted = muted;
-            }
-        }
-        vec![Command::MuteShow(id.into(), muted)]
-    }
-
     /// The same show as the last one asked for on this receiver.
     pub fn retry(&mut self, id: &str) -> Vec<Command> {
         if let Some(group) = self.group_requests.get(id).cloned() {
@@ -431,30 +419,11 @@ mod tests {
     }
 
     #[test]
-    fn the_sound_of_a_running_show_is_switched_without_stopping_it() {
-        let t = Instant::now();
-        let mut m = starting(t);
-        m.stats("tv", picture(), t);
-        let muted = |m: &Model| matches!(m.show("tv"), Some(Show::Showing(s)) if s.muted);
-        assert_eq!(m.hush("tv", true), [Command::MuteShow("tv".into(), true)]);
-        assert!(muted(&m));
-        // The choice of sound does the same; luchd switches the running show itself.
-        let set = |mode: &str| Command::SetAudio("tv".into(), mode.into());
-        assert_eq!(m.set_audio("tv", "on"), [set("on")]);
-        assert!(!muted(&m));
-        assert_eq!(m.set_audio("tv", "off"), [set("off")]);
-        assert!(muted(&m));
-        assert_eq!(m.set_audio("tv", "sync"), [set("sync")]);
-        assert!(muted(&m), "sync waits for the next show");
-    }
-
-    #[test]
     fn a_sound_only_show_started_elsewhere_still_takes_its_numbers() {
         let (mut m, t) = (Model::default(), Instant::now());
         m.listed(tv(true), t);
         let numbers = Stats {
             running: true,
-            muted: true,
             ..Stats::default()
         };
         m.stats("tv", numbers.clone(), t);

@@ -476,15 +476,11 @@ mod tests {
     }
 
     #[test]
-    fn one_stop_ends_the_group_and_one_mute_silences_it() {
+    fn one_stop_ends_the_group() {
         let mut m = playing();
         assert_eq!(m.stop("den"), [Command::Stop("den".into())]);
         assert_eq!(m.show("tv"), Some(&Show::Stopping { pending: false }));
         assert_eq!(m.show("den"), Some(&Show::Stopping { pending: false }));
-
-        let mut m = playing();
-        assert_eq!(m.hush("tv", true), [Command::MuteShow("tv".into(), true)]);
-        assert!(matches!(m.show("den"), Some(Show::Showing(s)) if s.muted));
     }
 
     #[test]

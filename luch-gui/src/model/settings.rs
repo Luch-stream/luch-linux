@@ -1,6 +1,5 @@
 //! The service itself, the settings luchd keeps and the one choice it does not (the size of a show).
 
-use super::show::Show;
 use super::Model;
 use crate::messages::{Command, Request, SenderSettings};
 
@@ -44,18 +43,9 @@ impl Model {
         };
     }
 
-    /// A running show takes "off" and back at once, "sync" with the next one: luchd sees to it.
     pub fn set_audio(&mut self, id: &str, mode: &str) -> Vec<Command> {
         if let Some(settings) = self.receiver_settings.get_mut(id) {
             settings.audio = mode.into();
-        }
-        // A group has one sound: luchd switches it for all.
-        if mode != "sync" && !self.sound_only(id) {
-            for member in self.together_with(id) {
-                if let Some(Show::Showing(stats)) = self.shows.get_mut(&member) {
-                    stats.muted = mode == "off";
-                }
-            }
         }
         vec![Command::SetAudio(id.into(), mode.into())]
     }
