@@ -275,7 +275,8 @@ impl Model {
             {
                 *show = Show::Waiting
             }
-            Show::Showing(last) if on => *last = stats,
+            // Also one learnt from luchd's list, whose numbers have no frames when it is sound only.
+            Show::Showing(last) if on || stats.running || stats.group.is_some() => *last = stats,
             _ => {}
         }
     }
@@ -445,6 +446,19 @@ mod tests {
         assert!(muted(&m));
         assert_eq!(m.set_audio("tv", "sync"), [set("sync")]);
         assert!(muted(&m), "sync waits for the next show");
+    }
+
+    #[test]
+    fn a_sound_only_show_started_elsewhere_still_takes_its_numbers() {
+        let (mut m, t) = (Model::default(), Instant::now());
+        m.listed(tv(true), t);
+        let numbers = Stats {
+            running: true,
+            muted: true,
+            ..Stats::default()
+        };
+        m.stats("tv", numbers.clone(), t);
+        assert_eq!(m.show("tv"), Some(&Show::Showing(numbers)));
     }
 
     #[test]
