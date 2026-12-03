@@ -29,6 +29,8 @@ const WATCH: Duration = Duration::from_millis(500);
 /// What a Mirror over Wi-Fi Direct is doing, in the person's words.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Say {
+    /// The same TV over MS-MICE could not be reached: Wi-Fi Direct instead.
+    Switching,
     /// The TV was not heard lately: a search.
     Looking,
     /// GO negotiation, or joining the TV's group.
@@ -51,6 +53,7 @@ impl Say {
     /// The step's name for front-ends (MirrorProgress).
     pub fn step(self) -> &'static str {
         match self {
+            Say::Switching => "switching",
             Say::Looking => "looking",
             Say::Asking => "asking",
             Say::Allow => "allow",
@@ -60,6 +63,7 @@ impl Say {
 
     pub fn words(self) -> &'static str {
         match self {
+            Say::Switching => "MICE didn't answer, trying Wi-Fi Direct…",
             Say::Looking => "Looking for the TV…",
             Say::Asking => "Asking the TV…",
             Say::Allow => "Waiting for Allow on the TV",
@@ -99,6 +103,11 @@ impl Drop for Claim {
             *h = None;
         }
     }
+}
+
+/// Why a TV could not be shown on either way, each way's reason in words.
+pub fn both_failed(mice: &str, p2p: &str) -> String {
+    format!("over MS-MICE: {mice}; over Wi-Fi Direct: {p2p}")
 }
 
 /// The sink a row id names: heard lately, else searched for now.

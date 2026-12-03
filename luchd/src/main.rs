@@ -698,14 +698,32 @@ impl Luch {
                 Some(w) if w.kind == tv::Kind::Miracast => {
                     let row = g.ways[0].id.clone();
                     if w.over_p2p() {
-                        return start_miracast_p2p(&self.st, conn, &row, &w.id, &source, &self.host)
-                            .await;
+                        return start_miracast_p2p(
+                            &self.st, conn, &row, &w.id, &source, &self.host, None,
+                        )
+                        .await;
                     }
                     let d = self
                         .tvs
                         .device(&w.id)
                         .ok_or_else(|| fdo::Error::Failed("the TV went away".into()))?;
-                    return start_miracast(&self.st, conn, &row, d, &source, &self.host).await;
+                    // The same TV over Wi-Fi Direct, unless MICE was named by hand: taken when MICE cannot reach
+                    // the sink, never after a PIN asked for or a refusal (the TV answered).
+                    let named = w.id == id && g.ways[0].id != id;
+                    let other = g.ways.iter().find(|o| o.over_p2p()).filter(|_| !named);
+                    return match start_miracast(&self.st, conn, &row, d, &source, &self.host).await {
+                        Err(fdo::Error::Failed(why))
+                            if other.is_some() && tv::wfd::mice::worth_another_way(&why) =>
+                        {
+                            eprintln!("[luchd] {why}: trying Wi-Fi Direct");
+                            let other = other.unwrap();
+                            start_miracast_p2p(
+                                &self.st, conn, &row, &other.id, &source, &self.host, Some(why),
+                            )
+                            .await
+                        }
+                        r => r,
+                    };
                 }
                 None => {
                     return Err(fdo::Error::NotSupported(format!(
@@ -3345,7 +3363,8 @@ async fn start_miracast(
 /// Mirrors to a Miracast sink over Wi-Fi Direct (p2p/session.rs). This returns at once: making the group may take a
 /// minute while the TV asks its person, and its steps are told meanwhile (MirrorProgress, `Stats`' `say`). The row
 /// counts as mirroring from now on, so StopMirror ends the attempt too, and leaves no group behind. A failure comes
-/// as MirrorFailed.
+/// as MirrorFailed. `after_mice`: why the same TV's MS-MICE way failed just before (said as the first step, and
+/// named in a failure beside Wi-Fi Direct's own reason).
 async fn start_miracast_p2p(
     st: &Shared,
     conn: &Connection,
@@ -3353,6 +3372,7 @@ async fn start_miracast_p2p(
     id: &str,
     source: &str,
     host: &str,
+    after_mice: Option<String>,
 ) -> fdo::Result<()> {
     let (kind, kms, ours) = miracast_offer(source).await?;
     if st.lock().await.mirrors.contains_key(row) {
@@ -3398,6 +3418,9 @@ async fn start_miracast_p2p(
     let say = move |s: p2p::session::Say| {
         let _ = say_tx.send(json!({"step": s.step(), "say": s.words()}));
     };
+    if after_mice.is_some() {
+        say(p2p::session::Say::Switching);
+    }
     let want = p2p::Want {
         name: host.to_string(),
         rtsp_port: tv::wfd::RTSP_PORT,
@@ -3436,6 +3459,10 @@ async fn start_miracast_p2p(
                 show.run(st, conn, o, stop_rx, stats).await;
             }
             Err(e) => {
+                let e = match &after_mice {
+                    Some(m) if e != tv::wfd::STOPPED => p2p::session::both_failed(m, &e),
+                    _ => e,
+                };
                 // Given up halfway (StopMirror): NetworkManager may hold a connection of ours. (Every other failure
                 // took its group back already; and a group another session holds is never touched.)
                 if e == tv::wfd::STOPPED && p2p::session::held().is_none() {

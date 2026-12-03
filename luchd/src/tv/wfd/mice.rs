@@ -59,6 +59,16 @@ const HANDSHAKE_STEP: Duration = Duration::from_secs(3);
 /// What `refused` says: the sink closed the 7250 connection instead of connecting to our RTSP port.
 pub const REFUSED: &str = "refused the invitation";
 
+/// What a sink that cannot be reached on its 7250 port is said to be: nobody refused anything, the way is closed.
+pub const UNREACHABLE: &str = "cannot be reached over MS-MICE";
+
+/// Whether a MICE session that failed before any picture leaves room for another way to the same TV (Wi-Fi Direct):
+/// only when the sink could not be reached. A PIN asked for, or the sink saying no (both close the connection:
+/// `REFUSED`), is the TV's answer, and stands.
+pub fn worth_another_way(e: &str) -> bool {
+    e.contains(UNREACHABLE)
+}
+
 /// A friendly name is at most this many UTF-16 units (520 bytes).
 const NAME_UNITS: usize = 260;
 
@@ -360,10 +370,11 @@ pub struct Mice {
 }
 
 impl Mice {
-    pub fn new(sink: SocketAddr, name: &str) -> std::io::Result<Mice> {
+    pub fn new(sink: SocketAddr, name: &str) -> Result<Mice, String> {
         Ok(Mice {
             sink,
-            local: super::super::local_for(sink.ip())?,
+            local: super::super::local_for(sink.ip())
+                .map_err(|e| format!("{sink} {UNREACHABLE} (no route: {e})"))?,
             name: name.to_string(),
             id: *uuid::Uuid::new_v4().as_bytes(),
             link: None,
@@ -374,8 +385,8 @@ impl Mice {
         if self.link.is_none() {
             let s = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(self.sink))
                 .await
-                .map_err(|_| format!("{}: no answer on the Miracast port", self.sink))?
-                .map_err(|e| format!("{}: {e}", self.sink))?;
+                .map_err(|_| format!("{} {UNREACHABLE} (no answer in 5 s)", self.sink))?
+                .map_err(|e| format!("{} {UNREACHABLE} ({e})", self.sink))?;
             // The PIN is proved with the address this connection really comes from.
             if let Ok(a) = s.local_addr() {
                 self.local = a.ip();

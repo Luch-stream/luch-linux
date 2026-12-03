@@ -30,6 +30,11 @@ use crate::tv::wfd::{
     },
     Opened, SINK_ENDED, STOPPED,
 };
+use crate::tv::wfd::{
+    mice::{self, Mice},
+    open as open_mice,
+    tests::with_pin,
+};
 
 /// A rig whose group lives on 127.0.`n`.0/24: our address there when we own it is .1.
 async fn rig_on(n: u8) -> Option<(Rig, Arc<P2p>)> {
@@ -283,13 +288,20 @@ async fn one_tv_at_a_time_and_no_direct_connection_meanwhile() {
 
 #[test]
 fn each_step_has_words_for_the_person() {
-    let words: Vec<(&str, &str)> = [Say::Looking, Say::Asking, Say::Allow, Say::Connecting]
-        .iter()
-        .map(|s| (s.step(), s.words()))
-        .collect();
+    let words: Vec<(&str, &str)> = [
+        Say::Switching,
+        Say::Looking,
+        Say::Asking,
+        Say::Allow,
+        Say::Connecting,
+    ]
+    .iter()
+    .map(|s| (s.step(), s.words()))
+    .collect();
     assert_eq!(
         words,
         [
+            ("switching", "MICE didn't answer, trying Wi-Fi Direct…"),
             ("looking", "Looking for the TV…"),
             ("asking", "Asking the TV…"),
             ("allow", "Waiting for Allow on the TV"),
@@ -298,4 +310,94 @@ fn each_step_has_words_for_the_person() {
     );
     assert_eq!(Say::of(Step::Joining), Say::Asking);
     assert_eq!(Say::of(Step::Waiting), Say::of(Step::Asking));
+}
+
+// ---------- a TV both ways: MS-MICE first, Wi-Fi Direct when MICE cannot reach it ----------
+
+/// MICE to `sink` (its 7250 port) up to PLAY, or why not.
+async fn over_mice(sink: SocketAddr) -> Result<Opened, String> {
+    let reach = Mice::new(sink, "Linux Laptop")?;
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        open_mice(Box::new(reach), &h264_only(), "Living room TV"),
+    )
+    .await
+    .expect("MICE neither opened nor failed")
+}
+
+/// A 7250 port nobody listens on any more: the connection is refused.
+fn closed_port() -> SocketAddr {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    l.local_addr().unwrap()
+}
+
+#[tokio::test]
+async fn mice_that_cannot_reach_the_tv_gives_way_to_wifi_direct_which_plays() {
+    let _radio = RADIO.lock().await;
+    let Some((r, p)) = rig_on(75).await else {
+        return;
+    };
+    let why = over_mice(closed_port()).await.err().unwrap();
+    assert!(mice::worth_another_way(&why), "{why}");
+    // As Mirror does then: the switch said first, then the Wi-Fi Direct way to the same TV.
+    let samsung = sink(&p, SAMSUNG).await;
+    let mut fake = tv(
+        &r,
+        Ipv4Addr::new(127, 0, 75, 23),
+        profile(SAMSUNG_AGENT, SAMSUNG_M3),
+    )
+    .await;
+    let (says, say) = said();
+    say(Say::Switching);
+    let o = open(&p, &samsung, &say).await.unwrap();
+    assert_eq!(
+        *says.lock().unwrap(),
+        vec![Say::Switching, Say::Asking, Say::Connecting]
+    );
+    fake.until(|s| *s == Seen::Playing).await;
+    let (cmd_tx, cmd_rx) = mpsc::channel(8);
+    let (ev_tx, mut ev) = broadcast::channel(64);
+    let rtp = fake.rtp.try_clone().unwrap();
+    let media = o.sender.clone();
+    let session = tokio::spawn(serve(o, cmd_rx, ev_tx));
+    cmd_tx.send(Cmd::Send(json!({"t": "start"}))).await.unwrap();
+    event(&mut ev, |v| v["t"] == "ready").await;
+    stream_is_good(media, rtp).await;
+    cmd_tx.send(Cmd::Send(json!({"t": "stop"}))).await.unwrap();
+    assert_eq!(session.await.unwrap(), STOPPED);
+
+    // Both ways failing: each one's reason.
+    let neighbour = sink(&p, NO).await;
+    let e = open(&p, &neighbour, &say).await.err().unwrap();
+    let both = session::both_failed(&why, &e);
+    assert!(both.starts_with("over MS-MICE: 127.0.0.1:"), "{both}");
+    assert!(both.contains("cannot be reached over MS-MICE"), "{both}");
+    assert!(
+        both.ends_with("; over Wi-Fi Direct: Neighbour TV refused this computer (Deny on the TV)"),
+        "{both}"
+    );
+    assert_eq!((busy(), held()), (None, None));
+}
+
+#[tokio::test]
+async fn a_pin_asked_for_over_mice_is_no_reason_to_try_wifi_direct() {
+    let mut fake = FakeSink::start(with_pin(false)).await;
+    let why = over_mice(fake.mice).await.err().unwrap();
+    assert!(why.contains(mice::REFUSED), "{why}");
+    assert!(
+        !mice::worth_another_way(&why),
+        "the TV answered: it wants its PIN"
+    );
+    fake.until(|s| *s == Seen::RefusedPlain).await;
+}
+
+#[tokio::test]
+async fn a_deny_over_mice_is_no_reason_to_try_wifi_direct() {
+    let mut p = profile(SAMSUNG_AGENT, SAMSUNG_M3);
+    p.denies = true;
+    let mut fake = FakeSink::start(p).await;
+    let why = over_mice(fake.mice).await.err().unwrap();
+    assert!(why.contains(mice::REFUSED), "{why}");
+    assert!(!mice::worth_another_way(&why), "the TV's person said no");
+    fake.until(|s| *s == Seen::Closed).await;
 }

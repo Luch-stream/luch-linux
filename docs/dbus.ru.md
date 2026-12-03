@@ -341,8 +341,9 @@ DLNA. `Devices` говорит вид и все способы; опция `tran
 ### `MirrorProgress(s id, s state)`
 
 Показ на ТВ с Miracast по Wi-Fi Direct в пути, между `Mirror` (он возвращается сразу) и первой картинкой
-([miracast.md](miracast.md#over-wi-fi-direct)). `state` — JSON: `{"step": "looking" | "asking" | "allow" |
-"connecting", "say": шаг словами}` (по-английски: «Looking for the TV…», «Asking the TV…», «Waiting for Allow on the
+([miracast.md](miracast.md#over-wi-fi-direct)). `state` — JSON: `{"step": "switching" | "looking" | "asking" |
+"allow" | "connecting", "say": шаг словами}` (по-английски: «MICE didn't answer, trying Wi-Fi Direct…» — когда тот же
+ТВ не ответил по MS-MICE, «Looking for the TV…», «Asking the TV…», «Waiting for Allow on the
 TV», «Connecting…»), потом `{"step": "on", "say"}` или `{"step": "failed", "reason"}`. Тот же шаг пока есть и в
 `Stats`. luchctl печатает слова, меню GNOME показывает шаг в строке ТВ и напоминает нажать «Разрешить» на ТВ.
 

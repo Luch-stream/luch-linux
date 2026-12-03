@@ -621,6 +621,7 @@ pub(crate) fn profile(agent: &'static str, caps: &[(&'static str, &'static str)]
         refuses_keepalive: false,
         pin: None,
         ask_cert: false,
+        denies: false,
     }
 }
 

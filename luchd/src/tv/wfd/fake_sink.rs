@@ -38,6 +38,8 @@ pub struct Profile {
     pub pin: Option<&'static str>,
     /// Its DTLS asks for our certificate too.
     pub ask_cert: bool,
+    /// Its person presses Deny: STOP_PROJECTION right after SOURCE_READY, and the connection closed.
+    pub denies: bool,
 }
 
 /// What the sink saw, in order, for the test to look at.
@@ -266,6 +268,15 @@ async fn run(
     );
     assert_eq!(ready.tlv(mice::TLV_SOURCE_ID).map(<[u8]>::len), Some(16));
     let _ = seen.send(Seen::SourceReady { name, port });
+    if p.denies {
+        let mut link = link;
+        let _ = link
+            .send(&mice::stop_projection("Living room TV", [1; 16]))
+            .await;
+        link.close().await;
+        let _ = seen.send(Seen::Closed);
+        return;
+    }
     // The 7250 connection on its own task: what comes in is reported, what the test sends goes out.
     let (mice_out, mut mice_rx) = mpsc::unbounded_channel::<mice::Msg>();
     {

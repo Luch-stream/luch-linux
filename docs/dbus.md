@@ -49,8 +49,9 @@ it speaks: the ways that share an address are put together, and the best one nam
 then Cast, then DLNA. `Devices` tells the kind and every way; the `transport` option of `Cast` picks another one.
 Miracast sinks are rows too, and only mirror ([miracast.md](miracast.md)): on the network (MS-MICE, mDNS
 `_display._tcp`, ids `miracast:<container_id>`) and over Wi-Fi Direct (heard by `Find("miracast")`, ids
-`miracast:<its P2P address>`, [wifi-direct.md](wifi-direct.md)). A TV both ways is one row; `Mirror` takes MS-MICE
-then (no radio change), Wi-Fi Direct only when the LAN does not reach it or that way's id is named.
+`miracast:<its P2P address>`, [wifi-direct.md](wifi-direct.md)). A TV both ways is one row; `Mirror` tries MS-MICE
+(no radio change) and goes on to Wi-Fi Direct by itself when MICE cannot reach the sink (not after a PIN asked for or
+a Deny); `MirrorFailed` then names both ways' reasons. A way named by its own id is used alone.
 
 Such a TV plays media and photos (the first picture), with subtitles where it reads them; it cannot show documents
 or open its YouTube app from here (`Connect` fails with `NotSupported`). `Mirror` goes over the TV's best way that
@@ -568,8 +569,8 @@ the show, and it does not replace the error of a call such as `Mirror`.
 ### `MirrorProgress(s id, s state)`
 
 A show to a Miracast TV over Wi-Fi Direct on its way, between `Mirror` and its picture ([miracast.md](miracast.md#over-wi-fi-direct)).
-`state` is JSON: `{"step": "looking" | "asking" | "allow" | "connecting", "say": the step in words}` ("Looking for the
-TV…", "Asking the TV…", "Waiting for Allow on the TV", "Connecting…"), then `{"step": "on", "say"}` or `{"step":
+`state` is JSON: `{"step": "switching" | "looking" | "asking" | "allow" | "connecting", "say": the step in words}`
+("MICE didn't answer, trying Wi-Fi Direct…", "Looking for the TV…", "Asking the TV…", "Waiting for Allow on the TV", "Connecting…"), then `{"step": "on", "say"}` or `{"step":
 "failed", "reason"}`. The same step is in `Stats` meanwhile. luchctl prints the words; the GNOME menu shows them in the
 row and tells the TV's Allow.
 

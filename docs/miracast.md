@@ -11,8 +11,12 @@ The sink is reached in one of two ways, both built:
 - **Wi-Fi Direct**: a P2P group with the sink, the way most TVs do Miracast. The group is made by `luchd/src/p2p/`
   ([wifi-direct.md](wifi-direct.md)); `p2p/session.rs` hands it to the session as a `Reach` (below).
 
-A TV reached both ways is one row with two Miracast ways, MS-MICE first: it needs no radio change. `Mirror` takes
-MICE then, and Wi-Fi Direct only for a TV the LAN does not reach (or when the Wi-Fi Direct way's own id is named).
+A TV reached both ways is one row with two Miracast ways, MS-MICE first: it needs no radio change. `Mirror(<row>)`
+tries MICE, and goes on to Wi-Fi Direct by itself when MICE cannot reach the sink before any picture (the 7250
+connection refused, no answer within 5 s, no route): the step "MICE didn't answer, trying Wi-Fi Direct…" is said,
+and a failure there names both ways' reasons ("over MS-MICE: ...; over Wi-Fi Direct: ..."). A PIN asked for, or the
+TV's Deny (both close the 7250 connection), is the TV's answer: no other way is tried. Naming one way by its own id
+takes that way alone.
 
 ## How a session goes
 
@@ -154,6 +158,7 @@ each step goes out as `MirrorProgress` and in `Stats` (`{"state": "connecting", 
 
 | Step | Words | What happens |
 |---|---|---|
+| `switching` | MICE didn't answer, trying Wi-Fi Direct… | only after the same TV's MS-MICE way could not be reached |
 | `looking` | Looking for the TV… | only when the TV was not heard in the last 5 minutes: a 10 s search |
 | `asking` | Asking the TV… | GO negotiation (intent 14 on our network's channel when the radio allows it), or joining the group a TV keeps (Roku) |
 | `allow` | Waiting for Allow on the TV | the TV said "not now", or nothing for 3 s: its "Allow?" is on screen; it has 60 s |
@@ -231,6 +236,9 @@ for both ways.
   - a TV that asks "Allow?" (one prompt, the step said once), then loses the group mid-stream: the session ends with
     why, and its RTSP connection is closed;
   - a TV that refuses on its screen: the reason in words, nothing left behind;
+  - MICE refused (nothing on 7250): worth another way, then Wi-Fi Direct plays, the switch said first; both ways
+    failing gives both reasons; a PIN asked for, or a Deny (STOP_PROJECTION and the connection closed) over MICE: no
+    other way;
   - one TV at a time, and `luchctl direct` refused while a session is only connecting.
 - One row for a MICE sink heard over Wi-Fi Direct too, MICE first (`p2p/sightings.rs`).
 
@@ -244,8 +252,8 @@ for both ways.
 - The TV's own mode changes (`microsoft_format_change_capability`) are not used.
 - **Mixed rows in GNOME**: `Devices` lists every way with what it does, and `Mirror(<miracast id>)` mirrors over
   Miracast even on a Cast or Luch row; the menu offering that per way comes with the transport menu.
-- **Over Wi-Fi Direct**: no fallback from a failing MICE way to the same TV's Wi-Fi Direct way (name it by its id);
-  the WFD IE's "session available" bit is shown, not used; Roku-like TVs may want a patched wpa_supplicant
+- **Over Wi-Fi Direct**: a MICE session that is reached but then never gets the TV's RTSP connection (30 s) is not
+  retried over Wi-Fi Direct (the TV may be asking its person); the WFD IE's "session available" bit is shown, not used; Roku-like TVs may want a patched wpa_supplicant
   ([wifi-direct.md](wifi-direct.md#tvs-that-keep-their-own-group-roku)).
 
 ## Real-device test plan
