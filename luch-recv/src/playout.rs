@@ -18,6 +18,9 @@
 //!   and the concealment fades into the next real frame. A late one that comes after is dropped; but when nothing at
 //!   all is there and the sound plays sooner than the target, it is awaited (the wait grows by a frame). Only when
 //!   nothing has come for 40 ms does the sound fade out (an underrun), to start again at the target.
+//! - **Late packets and stalls are held.** A packet that came after its turn raises the target to its lateness (up
+//!   to 5 ms past the quantile), and a stall of the network (nothing for a while, then a burst) to its length (up to
+//!   250 ms), for a minute: the next ones like it are played through, not concealed or run dry for again.
 //! - **Copies.** A sender may put copies of earlier frames into each packet (PROTOCOL.md 4, audio): one that has not
 //!   come is played from its copy instead of being concealed. While losses come (a copy that came before its frame,
 //!   in the last 30 s), the target also covers the wait for the nearest copy (10 ms for 5 ms frames, which come again
@@ -78,11 +81,14 @@ const MATCH: usize = FRAME;
 /// The most frames a card takes in one cycle (40 ms). More pulled at once are a sink that does not keep time yet
 /// (while it starts, frames go in as fast as they are made), not a card's cycle.
 const MAX_CYCLE: u32 = 8;
-/// The lateness of a packet that came after its turn is covered this long (µs), then less by HOLD_FALL a µs, and
-/// never more than HOLD_MAX_US past the quantile.
+/// The lateness of a packet that came after its turn is covered this long (µs), never more than HOLD_MAX_US past the
+/// quantile; then the target falls as it does, by 1 ms a second.
 const HOLD_US: i64 = 60_000_000;
-const HOLD_FALL: f64 = 0.001;
 const HOLD_MAX_US: f64 = 5_000.0;
+/// A stall of the network is covered as long, up to this (µs). Over 15 minutes of a Mac's Wi-Fi, stalls were 40 to
+/// 80 ms most of the time, one in ten 150 ms or more, one in a hundred 250 ms or more (up to 420): those are rare
+/// enough to run dry for, rather than to wait that long for a minute.
+const STALL_MAX_US: f64 = 250_000.0;
 /// After a frame was lost, the target covers the wait for a copy this long (µs).
 const RED_WAIT_FOR_US: i64 = 30_000_000;
 
@@ -210,6 +216,18 @@ struct Packet {
     copy: bool,
 }
 
+/// Packets that came at once.
+#[derive(Clone, Copy)]
+struct Arrival {
+    /// When the last of them came, how many, and how much sound they brought (µs).
+    at: i64,
+    packets: u32,
+    sound: f64,
+    /// How long nothing came before them, and how much of that the arrival before brought sound for (µs).
+    quiet: f64,
+    covered: f64,
+}
+
 /// What the regulator makes of a packet about to be played.
 enum Act {
     Play,
@@ -269,9 +287,11 @@ pub struct Playout {
     last_gap: Option<i64>,
     /// The frames that came in their own packets, bit k for `last_seq` − k.
     seen: u64,
-    /// The lateness held from a packet that came after its turn (µs), and when it came.
-    held: f64,
-    held_at: i64,
+    /// The packets that came last, at once (copies aside).
+    arrival: Option<Arrival>,
+    /// The lateness held, of packets that came after their turn and of stalls, over the last HOLD_US: (when, µs),
+    /// each later one less than the one before (one that is no more than a later one's is of no more use).
+    holds: VecDeque<(i64, f64)>,
     pub stats: Stats,
     frame: Vec<i16>,
     /// The sender's frame length (`start.audio.frame_ms`), and the last packet's, in samples a channel: how long a
@@ -315,8 +335,8 @@ impl Playout {
             fed: None,
             last_gap: None,
             seen: 0,
-            held: 0.0,
-            held_at: 0,
+            arrival: None,
+            holds: VecDeque::new(),
             stats: Stats::default(),
             frame: vec![0; MAX_PACKET * channels.max(1)],
             nominal: FRAME,
@@ -366,7 +386,23 @@ impl Playout {
         self.last_pts = Some(self.last_pts.map_or(p, |l| l.max(p)));
         // Late ones count most: they are the jitter the target has to cover.
         let late = self.next.is_some_and(|n| s < n);
-        self.measure(p, now, late);
+        let len = self.length_us(&data);
+        self.arrival = Some(match self.arrival {
+            Some(a) if (now - a.at).abs() < TOGETHER_US => Arrival {
+                at: now,
+                packets: a.packets + 1,
+                sound: a.sound + len,
+                ..a
+            },
+            a => Arrival {
+                at: now,
+                packets: 1,
+                sound: len,
+                quiet: a.map_or(0.0, |a| (now - a.at) as f64),
+                covered: a.map_or(0.0, |a| a.sound),
+            },
+        });
+        self.measure(p, now, late, len);
         if late {
             self.stats.late += 1;
             return;
@@ -434,8 +470,8 @@ impl Playout {
         self.stats.resyncs += 1;
     }
 
-    /// The jitter of a packet arriving now, and the target from it.
-    fn measure(&mut self, pts: i64, now: i64, late: bool) {
+    /// The jitter of a packet `len` µs long arriving now, and the target from it.
+    fn measure(&mut self, pts: i64, now: i64, late: bool, len: f64) {
         let lag = (now - pts) as f64;
         let floor = match self.floor {
             Some((f, at)) => (f + FLOOR_RISE * (now - at) as f64).min(lag),
@@ -445,7 +481,7 @@ impl Playout {
             // A second off the floor: the sender's clock was set anew, not a network. Measured from here.
             self.floor = Some((lag, now));
             self.jitter.clear();
-            self.held = 0.0;
+            self.holds.clear();
             return;
         }
         self.floor = Some((floor, now));
@@ -466,11 +502,28 @@ impl Playout {
         // A packet that came after its turn (it was concealed): its lateness is held, so that a late one that recurs
         // (a sender's timer, a card's period) is not concealed every time. Only up to HOLD_MAX_US past the
         // quantile: a long tail is concealment's, not a delay kept for a minute.
-        let mut held = self.held - HOLD_FALL * (now - self.held_at - HOLD_US).max(0) as f64;
         if late {
-            held = held.max((lag - floor).min(q + HOLD_MAX_US));
-            (self.held, self.held_at) = (held, now);
+            self.hold(now, (lag - floor).min(q + HOLD_MAX_US));
         }
+        // A stall: a Wi-Fi link that stops sending for a while, then sends all it kept at once. Most of the time the
+        // sound has run dry and starts again, and those of the burst are not late (nothing was waiting for them);
+        // but a stall comes again, as long or less. So its length is held as a late packet's lateness is, and the
+        // stalls after it are played through. It lasted no longer than the quiet before the burst, nor than the
+        // burst's lateness and a packet (the first one held up may have been sent up to a packet after it began),
+        // and the next as long may begin just as one is sent: that much is held. It is a stall when several packets
+        // come together after nothing came for longer than the sound the last arrival brought, a late packet's hold
+        // and a packet: a shorter one cannot be told from a packet late on its own, which the next follows closely.
+        if let Some(a) = self
+            .arrival
+            .filter(|a| a.packets > 1 && a.quiet - a.covered > q + HOLD_MAX_US + len)
+        {
+            let burst = self.jitter.back().map_or(0.0, |j| j.1);
+            self.hold(now, (burst + len).min(a.quiet).min(STALL_MAX_US));
+        }
+        while self.holds.front().is_some_and(|h| now - h.0 > HOLD_US) {
+            self.holds.pop_front();
+        }
+        let held = self.holds.front().map_or(0.0, |h| h.1);
         // A packet is decoded when the frame its first sample falls in is taken: up to a frame before it is heard, and
         // a card that takes several frames a cycle takes them all at the first. While losses come, a lost frame's copy
         // is waited for too.
@@ -496,6 +549,14 @@ impl Playout {
         self.target_at = Some(now);
         self.stats.target_ms = self.target / 1000.0;
         self.stats.jitter_ms = q / 1000.0;
+    }
+
+    /// Holds `us` of lateness from `now` on, for HOLD_US.
+    fn hold(&mut self, now: i64, us: f64) {
+        while self.holds.back().is_some_and(|h| h.1 <= us) {
+            self.holds.pop_back();
+        }
+        self.holds.push_back((now, us));
     }
 
     /// The frames the card takes a cycle: the 90th percentile of the last WINDOW_US, so that a one-off is left out.
@@ -1008,6 +1069,8 @@ mod tests {
 
     struct Net {
         loss: f64,
+        /// On the way: `base_us`, and up to 4 × `jitter_us` more (most packets much less).
+        base_us: f64,
         jitter_us: f64,
         /// Each packet also carries copies of frames n−2 and n−4, as luchd sends them.
         red: bool,
@@ -1017,15 +1080,20 @@ mod tests {
         pairs: bool,
         /// Until this many seconds in, every packet this many µs longer on the way.
         step: (f64, f64),
+        /// Stalls of a Wi-Fi link, as a Mac's showed them: until this many seconds in, every 5 to 20 s nothing gets
+        /// through for 80 to 250 ms (seeded), and what was held back comes at its end in a burst, 50 µs apart.
+        stalls: (f64, u64),
     }
 
     const STEADY: Net = Net {
         loss: 0.0,
+        base_us: 1_000.0,
         jitter_us: 0.0,
         red: false,
         pareto: false,
         pairs: false,
         step: (0.0, 0.0),
+        stalls: (0.0, 0),
     };
 
     /// `secs` of the tone through `net`, the sender `ppm` fast, played by a card on this receiver's clock; the
@@ -1036,6 +1104,18 @@ mod tests {
 
     /// The same in `ms` packets of `codec`, with the copies a sender puts in for that length; None without libopus.
     fn simulate_as(secs: f64, ppm: f64, net: Net, codec: Codec, ms: f64) -> (Vec<f64>, Stats) {
+        simulate_with(secs, ppm, net, codec, ms, |_, _| {})
+    }
+
+    /// The same, `watch` shown the playout after each frame played (at µs).
+    fn simulate_with(
+        secs: f64,
+        ppm: f64,
+        net: Net,
+        codec: Codec,
+        ms: f64,
+        mut watch: impl FnMut(i64, &Playout),
+    ) -> (Vec<f64>, Stats) {
         let mut enc = match codec {
             Codec::Opus => Some(crate::opus::Encoder::new(RATE, 2).expect("libopus")),
             Codec::Pcm => None,
@@ -1060,6 +1140,8 @@ mod tests {
         let mut played = Vec::new();
         let mut now = 0i64;
         let end = (secs * 1e6) as i64;
+        let stalls = stalls(net.stalls);
+        let mut burst = 0i64;
         while now < end {
             while sent <= now as f64 {
                 let pts = (seq as f64 * len_us) as u32 + 12_345;
@@ -1076,7 +1158,7 @@ mod tests {
                         2_000.0
                             + (5_000.0 + 10_000.0 * (x - 1.5) / 0.75f64.sqrt()).clamp(0.0, 45_000.0)
                     } else {
-                        1_000.0 + net.jitter_us * j * j * j * 4.0
+                        net.base_us + net.jitter_us * j * j * j * 4.0
                     };
                     // The first of a pair waits for the second.
                     let held = if net.pairs && seq % 2 == 0 {
@@ -1089,7 +1171,17 @@ mod tests {
                     } else {
                         0.0
                     };
-                    flight.push(((sent + held + delay + step) as i64, seq, pts, data));
+                    let mut at = sent + held + delay + step;
+                    // Held back by a stall that the packet's way crosses: out at its end, behind those before it.
+                    if let Some(&(_, to)) =
+                        stalls.iter().find(|&&(from, to)| at > from && sent < to)
+                    {
+                        burst = if at < to { burst + 1 } else { burst };
+                        at = at.max(to + net.base_us + 50.0 * burst as f64);
+                    } else {
+                        burst = 0;
+                    }
+                    flight.push((at as i64, seq, pts, data));
                 }
                 seq += 1;
                 sent += period;
@@ -1111,9 +1203,24 @@ mod tests {
             }
             p.pull(&mut out, now, 0);
             played.extend(out.iter().step_by(2).map(|&v| v as f64 / 32768.0));
+            watch(now, &p);
             now += FRAME_US;
         }
         (played, p.stats.clone())
+    }
+
+    /// `Net::stalls`' stalls: (from, to) in µs.
+    fn stalls((secs, seed): (f64, u64)) -> Vec<(f64, f64)> {
+        let mut v = Vec::new();
+        let mut rng = Rng(seed | 1);
+        let mut t = 0.0;
+        loop {
+            t += 5e6 + 15e6 * rng.next();
+            if t >= secs * 1e6 {
+                return v;
+            }
+            v.push((t, t + 80e3 + 170e3 * rng.next()));
+        }
     }
 
     /// The discontinuities of a take (luch-latency's tone detector), its first second left out.
@@ -1583,6 +1690,111 @@ mod tests {
             assert!(s.resyncs <= 1, "{name}");
             assert!(r.events.len() <= 3, "{name}");
         }
+    }
+
+    /// Wi-Fi that stalls, as a Mac's did on real runs (nothing through for 70 to 420 ms every few seconds to minutes,
+    /// then all of it at once; 4 ms on the way otherwise): here 80 to 250 ms every 5 to 20 s for 90 s, then 150 s
+    /// without one. Opus of 5, 10 and 20 ms with copies and without, and PCM.
+    ///
+    /// The first stall runs the sound dry: nothing was there to play. Its length is then held as a late packet's
+    /// lateness is, so the stalls after it that are no longer are played through: no underrun, no click, nothing
+    /// skipped. The wait is no more than the longest stall of the last minute needs; a minute after the last one it
+    /// starts to fall, at 1 ms a second.
+    ///
+    /// Before, every stall ran it dry and it started again at the target of the last 2 s (a few ms): 4 to 7 underruns
+    /// and a dozen clicks or more in each take.
+    #[test]
+    fn a_stall_is_played_through_once_its_length_is_held() {
+        if !have_opus() {
+            return;
+        }
+        const STALLS: (f64, u64) = (90.0, 23);
+        const SECS: f64 = 240.0;
+        let st = stalls(STALLS);
+        // The stalls longer than any in the minute before: only these may run the sound dry.
+        let longest = |i: usize| {
+            st[..i]
+                .iter()
+                .filter(|p| st[i].1 - p.1 < HOLD_US as f64)
+                .map(|p| p.1 - p.0)
+                .fold(0.0, f64::max)
+        };
+        let records: Vec<usize> = (0..st.len())
+            .filter(|&i| st[i].1 - st[i].0 > longest(i))
+            .collect();
+        // The longest of the last minute's stalls, held after the last.
+        let last = st.last().unwrap();
+        let held = st
+            .iter()
+            .filter(|p| last.1 - p.1 < HOLD_US as f64)
+            .max_by(|a, b| (a.1 - a.0).total_cmp(&(b.1 - b.0)))
+            .unwrap();
+        let held_us = held.1 - held.0;
+        let mut cases = vec![(Codec::Pcm, 5.0, false)];
+        for ms in [5.0, 10.0, 20.0] {
+            cases.extend([(Codec::Opus, ms, false), (Codec::Opus, ms, true)]);
+        }
+        let mut bad = Vec::new();
+        for (codec, ms, red) in cases {
+            let net = Net {
+                base_us: 4_000.0,
+                jitter_us: 250.0,
+                red,
+                stalls: STALLS,
+                ..STEADY
+            };
+            // When each underrun came, and the target after the last stall, before the hold of the longest one ends,
+            // and at the end.
+            let (mut dry, mut runs) = (Vec::new(), 0);
+            let mut at = [0.0; 3];
+            let marks = [last.1 + 1e6, held.1 + 59e6, SECS * 1e6 - FRAME_US as f64];
+            let (x, s) = simulate_with(SECS, 50.0, net, codec, ms, |now, p| {
+                if p.stats.underruns > runs {
+                    runs = p.stats.underruns;
+                    dry.push(now as f64);
+                }
+                for (m, a) in marks.iter().zip(at.iter_mut()) {
+                    if (now as f64 - m).abs() < FRAME_US as f64 / 2.0 {
+                        *a = p.target / 1000.0;
+                    }
+                }
+            });
+            let r = analyse(&x);
+            // Within a stall that was the longest of its minute, or just after it.
+            let in_record = |t: f64| records.iter().any(|&i| t > st[i].0 && t < st[i].1 + 300e3);
+            let stray_dry = dry.iter().filter(|&&t| !in_record(t)).count();
+            let stray_clicks = r.events.iter().filter(|e| !in_record(e.at_s * 1e6)).count();
+            let line = format!(
+                "{codec:?} {ms} ms{}: {} stalls, {} longest of their minute | {} | {} | target {:.1} ms after the \
+                 last stall, {:.1} as the hold ends, {:.1} at the end",
+                if red { " with copies" } else { "" },
+                st.len(),
+                records.len(),
+                r.summary(),
+                short(&s),
+                at[0],
+                at[1],
+                at[2]
+            );
+            let ok = stray_dry == 0
+                && s.underruns as usize <= records.len()
+                && stray_clicks == 0
+                // It covers the longest stall, and not much more: up to a packet (the stall may have begun as one
+                // was sent), the jitter's few ms, the card and the margin; with copies, the wait for one (packets
+                // sent after the stall may come before the last of the burst, a copy before its frame). Held for a
+                // minute, then falling.
+                && at[0] * 1000.0 > held_us
+                && at[0] * 1000.0 < held_us + ms * 1000.0 + 15_000.0 + if red { 20_000.0 } else { 0.0 }
+                && at[1] * 1000.0 > held_us
+                && at[2] < at[1] - 50.0;
+            if ok {
+                eprintln!("{line}");
+            } else {
+                eprintln!("FAILED {line} (underruns at {dry:?})");
+                bad.push(line);
+            }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 }
 
