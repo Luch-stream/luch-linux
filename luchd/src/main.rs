@@ -16,6 +16,7 @@ mod limits;
 mod mirror;
 mod mpris;
 mod notes;
+mod p2p;
 mod pair;
 mod present;
 mod problem;
@@ -105,6 +106,11 @@ struct State {
     /// Receivers asking for pairing: where the code typed here goes, and the state for Pairing (JSON).
     codes: HashMap<String, mpsc::Sender<CodeTyped>>,
     pairing: HashMap<String, Value>,
+    /// Miracast sinks that turned down a plain invitation: they ask for a PIN each time (MS-MICE's secure way).
+    mice_pin: std::collections::HashSet<String>,
+    /// A sink's 7250 connection with its PIN proved, waiting for the Mirror it was asked for (MS-MICE gives it two
+    /// minutes from the connection).
+    mice_ready: HashMap<String, (Instant, tv::wfd::mice::Mice)>,
     /// Receivers connected over TLS (pinned), for Info.
     secure: std::collections::HashSet<String>,
     /// Browsers waiting for this computer's confirmation (web receiver): request id -> what it is (for WebClients)
@@ -309,7 +315,7 @@ impl Luch {
     }
 
     /// Every TV as JSON, one per row of `Receivers`: `id`, `name`, `model`, `address`, `kind` ("luch", "cast",
-    /// "dlna": the way luchd uses), `can` (what that way does: "mirror", "media", "photo", "doc", "apps",
+    /// "dlna", "miracast": the way luchd uses; a Miracast TV heard only over Wi-Fi Direct has "p2p:<its address>"), `can` (what that way does: "mirror", "media", "photo", "doc", "apps",
     /// "volume", "subs", "rate"), `control_ms` (about how long a command takes to show) and `transports`, every
     /// way to that TV, best first, as {kind, id, can, control_ms}.
     async fn devices(&self) -> String {
@@ -385,6 +391,13 @@ impl Luch {
         direct::offered().await.to_string()
     }
 
+    /// Wi-Fi Direct on this computer, for Miracast TVs (docs/wifi-direct.md): {"caps": {"find", "connect" (what does
+    /// it, or null), "concurrency" (whether the Wi-Fi keeps its network meanwhile), "reasons" (why it cannot, in
+    /// words), "hints"}, "up": the group's interface or null, "sinks": the TVs heard lately with their WFD IE}.
+    async fn wifi_direct(&self) -> String {
+        p2p::status().await.to_string()
+    }
+
     /// How each listed receiver was found, and its Bluetooth signal: {"<id>":{"via":["mdns","ble"],"rssi":-48}}.
     async fn discovered(&self) -> String {
         let st = self.st.lock().await;
@@ -457,7 +470,12 @@ impl Luch {
             if st.codes.contains_key(&id) {
                 return Err(pairing_needed(&id, "the receiver", &st.pairing[&id]));
             }
-            if let Some(d) = self.tvs.device(&id) {
+            // A Miracast sink's PIN is asked for through Connect too (ask_pin), so it goes on below.
+            if let Some(d) = self
+                .tvs
+                .device(&id)
+                .filter(|d| d.kind != tv::Kind::Miracast)
+            {
                 return Err(fdo::Error::NotSupported(match d.kind {
                     tv::Kind::Cast => format!(
                         "{} has no Luch app: Mirror and Cast reach it without connecting",
@@ -474,9 +492,20 @@ impl Luch {
                     ),
                 }));
             }
-            if !st.found.contains_key(&id) {
+            // Over Wi-Fi Direct there is nothing to hold before the show: Mirror makes the group and the session.
+            if let Some(s) = p2p::sightings::by_id(&id) {
+                return Err(fdo::Error::NotSupported(format!(
+                    "{} is reached over Wi-Fi Direct when it is mirrored to: Mirror it",
+                    s.name
+                )));
+            }
+            if !st.found.contains_key(&id) && self.tvs.device(&id).is_none() {
                 return Err(fdo::Error::InvalidArgs(format!("unknown receiver: {id}")));
             }
+        }
+        // A Miracast sink has no channel to keep: connecting to it is proving the PIN it shows (`luchctl pair`).
+        if let Some(d) = self.tvs.device(&id) {
+            return Err(ask_pin(&self.st, conn, d, &self.host).await);
         }
         let r = self
             .discovery
@@ -576,7 +605,21 @@ impl Luch {
         if let Some(d) = self.tvs.device(&id).filter(|d| d.kind == tv::Kind::AirPlay) {
             return airplay_pair(&self.st, conn, &d, &code, &self.sender_id, &self.host).await;
         }
-        let code = pair::clean_code(&code).map_err(fdo::Error::InvalidArgs)?;
+        // A Miracast sink's PIN is 8 digits; a Luch receiver's code 6.
+        let pin = self
+            .st
+            .lock()
+            .await
+            .pairing
+            .get(&id)
+            .and_then(|v| v["digits"].as_u64())
+            == Some(tv::wfd::mice::PIN_DIGITS as u64);
+        let code = if pin {
+            tv::wfd::mice::clean_pin(&code).map(String::into_bytes)
+        } else {
+            pair::clean_code(&code)
+        }
+        .map_err(fdo::Error::InvalidArgs)?;
         let (tx, step) = {
             let st = self.st.lock().await;
             (
@@ -691,32 +734,90 @@ impl Luch {
                 "bad size {width}x{height}"
             )));
         }
-        // A TV without Luch mirrors the best way it has (docs/other-tvs.md): Cast Streaming when its best way is
-        // Google Cast, else AirPlay; a Luch receiver at the same address wins over both.
+        // A TV without Luch mirrors the best way it has (tv::RANKING): Cast Streaming, then Miracast (MS-MICE on the
+        // LAN, else Wi-Fi Direct), then AirPlay; a way picked by hand (named by its own id) goes first. A Luch
+        // receiver at the same address wins over all of them.
         let groups = self.groups().await;
-        if let Some(w) = tv::pick(&groups, &id, None).filter(|w| w.kind == tv::Kind::Cast) {
-            let d = self
-                .tvs
-                .device(&w.id)
-                .ok_or_else(|| fdo::Error::Failed("the TV went away".into()))?;
-            return start_cast_mirror(&self.st, conn, &self.tvs, &id, d, &source, (width, height))
-                .await;
-        }
-        if let Some(d) = self.airplay_way(&id).await {
-            if source == "audio" {
-                return start_airplay(&self.st, conn, d, &self.sender_id, &self.host).await;
+        let mut id = id;
+        if let Some(g) = groups.iter().find(|g| g.ways.iter().any(|w| w.id == id)) {
+            let need = if source == "audio" { "audio" } else { "mirror" };
+            let row = g.ways[0].id.clone();
+            match tv::mirror_way(g, &id, need) {
+                Some(w) if w.kind == tv::Kind::Luch => id = w.id.clone(),
+                Some(w) if w.kind == tv::Kind::Cast => {
+                    let d = self
+                        .tvs
+                        .device(&w.id)
+                        .ok_or_else(|| fdo::Error::Failed("the TV went away".into()))?;
+                    return start_cast_mirror(
+                        &self.st,
+                        conn,
+                        &self.tvs,
+                        &row,
+                        d,
+                        &source,
+                        (width, height),
+                    )
+                    .await;
+                }
+                // MS-MICE when the TV is on the LAN (no radio change), else Wi-Fi Direct (`tv::group` orders them).
+                Some(w) if w.kind == tv::Kind::Miracast => {
+                    if w.over_p2p() {
+                        return start_miracast_p2p(
+                            &self.st, conn, &row, &w.id, &source, &self.host, None,
+                        )
+                        .await;
+                    }
+                    let d = self
+                        .tvs
+                        .device(&w.id)
+                        .ok_or_else(|| fdo::Error::Failed("the TV went away".into()))?;
+                    // The same TV over Wi-Fi Direct, unless MICE was named by hand: taken when MICE cannot reach
+                    // the sink, never after a PIN asked for or a refusal (the TV answered).
+                    let named = w.id == id && g.ways[0].id != id;
+                    let other = g.ways.iter().find(|o| o.over_p2p()).filter(|_| !named);
+                    return match start_miracast(&self.st, conn, &row, d, &source, &self.host).await {
+                        Err(fdo::Error::Failed(why))
+                            if other.is_some() && tv::wfd::mice::worth_another_way(&why) =>
+                        {
+                            eprintln!("[luchd] {why}: trying Wi-Fi Direct");
+                            let other = other.unwrap();
+                            start_miracast_p2p(
+                                &self.st, conn, &row, &other.id, &source, &self.host, Some(why),
+                            )
+                            .await
+                        }
+                        r => r,
+                    };
+                }
+                Some(w) if w.kind == tv::Kind::AirPlay => {
+                    let d = self
+                        .tvs
+                        .device(&w.id)
+                        .ok_or_else(|| fdo::Error::Failed("the TV went away".into()))?;
+                    if source == "audio" {
+                        return start_airplay(&self.st, conn, d, &self.sender_id, &self.host).await;
+                    }
+                    return start_airplay_screen(
+                        &self.st,
+                        conn,
+                        d,
+                        &self.sender_id,
+                        &self.host,
+                        &source,
+                        (width, height),
+                        true,
+                    )
+                    .await;
+                }
+                _ => {
+                    return Err(fdo::Error::NotSupported(format!(
+                        "{} has no Luch app, Google Cast, Miracast or AirPlay to show this screen with: it plays \
+                         what is cast to it",
+                        g.ways[0].name
+                    )))
+                }
             }
-            return start_airplay_screen(
-                &self.st,
-                conn,
-                d,
-                &self.sender_id,
-                &self.host,
-                &source,
-                (width, height),
-                true,
-            )
-            .await;
         }
         if !self.st.lock().await.conns.contains_key(&id) {
             self.connect(id.clone(), conn).await?;
@@ -1401,7 +1502,14 @@ impl Luch {
             })?),
         };
         let groups = self.groups().await;
-        let way = tv::pick(&groups, &id, forced).cloned();
+        // A TV reached only by Miracast (on the LAN or over Wi-Fi Direct) has no way that plays media.
+        let mirror_only = groups
+            .iter()
+            .find(|g| g.ways.iter().any(|w| w.id == id))
+            .filter(|g| g.ways.iter().all(|w| w.kind == tv::Kind::Miracast));
+        let way = tv::pick(&groups, &id, forced, "media")
+            .or(mirror_only.map(|g| &g.ways[0]))
+            .cloned();
         if forced.is_some() && way.is_none() {
             return Err(fdo::Error::InvalidArgs(format!(
                 "{id} cannot be reached that way: see Devices for its transports"
@@ -1409,6 +1517,12 @@ impl Luch {
         }
         // Several things for one TV: the row's id stays the handle, whichever way it plays.
         let id = match way {
+            Some(w) if w.kind == tv::Kind::Miracast => {
+                return Err(fdo::Error::NotSupported(format!(
+                    "{} is a Miracast sink: it shows a mirrored screen (Mirror), not media",
+                    w.name
+                )));
+            }
             Some(w) if w.kind != tv::Kind::Luch => {
                 let d = self
                     .tvs
@@ -1880,6 +1994,11 @@ impl Luch {
     /// A show ended on an error after `Mirror` had returned; `reason` is what luchd writes to its log.
     #[zbus(signal)]
     async fn mirror_failed(e: &SignalEmitter<'_>, id: &str, reason: &str) -> zbus::Result<()>;
+    /// A step of a Miracast session over Wi-Fi Direct, between `Mirror` and its picture (JSON): {"step": "looking" |
+    /// "asking" | "allow" | "connecting", "say": the step in words}, then {"step": "on", "say"} or {"step": "failed",
+    /// "reason"}.
+    #[zbus(signal)]
+    async fn mirror_progress(e: &SignalEmitter<'_>, id: &str, state: &str) -> zbus::Result<()>;
     /// What the discovery ladder is trying (JSON, as FindStatus).
     #[zbus(signal)]
     async fn find_progress(e: &SignalEmitter<'_>, status: &str) -> zbus::Result<()>;
@@ -1999,7 +2118,13 @@ impl Luch {
             .collect();
         drop(s);
         let others = self.tvs.devices();
-        tv::group(luch.into_iter().chain(others.iter().map(tv::Entry::from)))
+        let lan: Vec<tv::Entry> = luch
+            .into_iter()
+            .chain(others.iter().map(tv::Entry::from))
+            .collect();
+        // Miracast TVs heard over Wi-Fi Direct: beside the same TV's LAN row when it can be told (p2p/sightings.rs).
+        let p2p = p2p::sightings::entries(&lan);
+        tv::group(lan.into_iter().chain(p2p))
     }
 
     /// `Cast` to a TV without Luch: the same message a Luch receiver would get, played through the TV's own way.
@@ -2026,7 +2151,7 @@ impl Luch {
         match d.kind {
             tv::Kind::Dlna => tv::dlna::prepare(srv, &m),
             tv::Kind::Cast => tv::castv2::prepare(srv, &mut m),
-            tv::Kind::Luch | tv::Kind::AirPlay => {}
+            tv::Kind::Luch | tv::Kind::AirPlay | tv::Kind::Miracast => {}
         }
         let (session, mut states) = if d.kind == tv::Kind::AirPlay {
             // Its pairing is ours: a code or a password it asks for is told as for its sound.
@@ -3341,6 +3466,7 @@ async fn start_mirror(
         codec,
         ws,
         cast: None,
+        sink: None,
         kbps: 0,
         size,
         niri_virtual,
@@ -3606,6 +3732,7 @@ async fn start_cast_mirror(
         mirror169,
         ws: None,
         cast: Some(started.media.clone()),
+        sink: None,
         kbps: started.kbps,
         audio: audio.filter(|_| started.media.audio.is_some()),
         // AAC is encoded on the way out (cast_stream::aac): the capture hands over PCM.
@@ -4214,6 +4341,7 @@ async fn start_airplay_screen(
         niri_virtual,
         mirror169,
         cast: None,
+        sink: None,
         // The device's own feedback paces the picture: no cap but the size's.
         kbps: 0,
         audio: None,
@@ -4356,6 +4484,7 @@ async fn start_airplay_group(
         niri_virtual: false,
         mirror169: false,
         cast: None,
+        sink: None,
         kbps: 0,
         audio: limits::start_audio("on", &Value::Null, mirror::AUDIO_FRAME_MS),
         // The devices take the sound off the group's tee before it is encoded; this computer's own copy is Opus.
@@ -4498,6 +4627,471 @@ async fn airplay_pair(
     pair_changed(conn, &d.id, &state).await;
     done.map(|_| json!({"paired": true}).to_string())
         .map_err(|e| fdo::Error::AccessDenied(format!("{}: {e}", d.name)))
+}
+
+/// What a Miracast session captures and offers the sink, from `Mirror`'s source: (the capture, whether it is
+/// luch-kms, our codecs and sizes).
+async fn miracast_offer(
+    source: &str,
+) -> fdo::Result<(
+    ashpd::desktop::screencast::SourceType,
+    bool,
+    tv::wfd::proto::Ours,
+)> {
+    let kms = source == "fast" || source == "fast169";
+    let kind = match source {
+        "" | "monitor" | "fast" | "fast169" => ashpd::desktop::screencast::SourceType::MONITOR,
+        "window" => ashpd::desktop::screencast::SourceType::WINDOW,
+        "virtual" => ashpd::desktop::screencast::SourceType::VIRTUAL,
+        s => {
+            return Err(fdo::Error::InvalidArgs(format!(
+                "a Miracast sink shows a screen or a window (fast|monitor|window|virtual), not {s}"
+            )))
+        }
+    };
+    if kms {
+        if let Some(why) = mirror::kms_permission_missing() {
+            return Err(fdo::Error::AccessDenied(why));
+        }
+    }
+    // The tests have no GPU: their capture (tests::fake_capture) makes H.264.
+    #[cfg(test)]
+    let encoders = [p::session::AVC];
+    #[cfg(not(test))]
+    let encoders = tokio::task::spawn_blocking(move || mirror::encoders(kms))
+        .await
+        .unwrap_or_default();
+    let codecs: Vec<tv::wfd::proto::Codec> = encoders
+        .iter()
+        .filter_map(|c| match *c {
+            p::session::AVC => Some(tv::wfd::proto::Codec::H264),
+            p::session::HEVC => Some(tv::wfd::proto::Codec::H265),
+            _ => None,
+        })
+        .collect();
+    if codecs.is_empty() {
+        return Err(fdo::Error::NotSupported(
+            "this computer's GPU encodes no H.264, which every Miracast sink needs".into(),
+        ));
+    }
+    // Full HD; 4K only with H.265, which only R2 sinks take.
+    let max = if codecs.contains(&tv::wfd::proto::Codec::H265) {
+        (3840, 2160)
+    } else {
+        (1920, 1080)
+    };
+    let ours = tv::wfd::proto::Ours {
+        codecs,
+        max,
+        fps: mirror::FPS,
+        baseline_only: false,
+    };
+    Ok((kind, kms, ours))
+}
+
+/// Mirrors to a Miracast sink on the LAN (MS-MICE, tv/wfd/mice.rs): the sink is invited and the stream agreed on
+/// before this returns (the TV may ask the person to allow it first, or for a PIN), then the session runs. `row` is
+/// the TV's row id: what StopMirror and Stats name it by.
+async fn start_miracast(
+    st: &Shared,
+    conn: &Connection,
+    row: &str,
+    d: tv::Device,
+    source: &str,
+    host: &str,
+) -> fdo::Result<()> {
+    let (kind, kms, ours) = miracast_offer(source).await?;
+    if st.lock().await.mirrors.contains_key(row) {
+        return Err(fdo::Error::Failed(format!("already mirroring to {row}")));
+    }
+    luch_proto::crash::private(&d.name);
+    // A PIN proved a moment ago (Pair) is used once, while the sink still waits for it.
+    let ready = {
+        let mut s = st.lock().await;
+        s.mice_ready
+            .remove(&d.id)
+            .filter(|(at, _)| at.elapsed() < MICE_READY_FOR)
+            .map(|(_, m)| m)
+    };
+    let reach = match ready {
+        Some(m) => m,
+        None if st.lock().await.mice_pin.contains(&d.id) => {
+            return Err(ask_pin(st, conn, d, host).await)
+        }
+        None => tv::wfd::mice::Mice::new(std::net::SocketAddr::new(d.address, d.port), host)
+            .map_err(|e| fdo::Error::Failed(format!("{}: {e}", d.name)))?,
+    };
+    let opened = match tv::wfd::open(Box::new(reach), &ours, &d.name).await {
+        Ok(o) => o,
+        // A sink set to ask for a PIN closes a plain invitation: the secure way, with the PIN it shows now.
+        Err(e) if e.contains(tv::wfd::mice::REFUSED) => {
+            eprintln!("[luchd] {e}: asking for its PIN");
+            st.lock().await.mice_pin.insert(d.id.clone());
+            return Err(ask_pin(st, conn, d, host).await);
+        }
+        Err(e) => return Err(fdo::Error::Failed(e)),
+    };
+    let (stop_tx, stop_rx) = mpsc::channel(4);
+    let stats = mirror::Stats::default();
+    {
+        let mut s = st.lock().await;
+        s.mirrors.insert(row.to_string(), stop_tx);
+        s.stats.insert(row.to_string(), stats.clone());
+        s.sources.insert(row.to_string(), source.to_string());
+    }
+    changed(conn).await;
+    let show = MiracastShow {
+        row: row.to_string(),
+        address: v4(d.address),
+        source: source.to_string(),
+        kind,
+        kms,
+    };
+    tokio::spawn(show.run(st.clone(), conn.clone(), opened, stop_rx, stats));
+    Ok(())
+}
+
+/// Mirrors to a Miracast sink over Wi-Fi Direct (p2p/session.rs). This returns at once: making the group may take a
+/// minute while the TV asks its person, and its steps are told meanwhile (MirrorProgress, `Stats`' `say`). The row
+/// counts as mirroring from now on, so StopMirror ends the attempt too, and leaves no group behind. A failure comes
+/// as MirrorFailed. `after_mice`: why the same TV's MS-MICE way failed just before (said as the first step, and
+/// named in a failure beside Wi-Fi Direct's own reason).
+async fn start_miracast_p2p(
+    st: &Shared,
+    conn: &Connection,
+    row: &str,
+    id: &str,
+    source: &str,
+    host: &str,
+    after_mice: Option<String>,
+) -> fdo::Result<()> {
+    let (kind, kms, ours) = miracast_offer(source).await?;
+    if st.lock().await.mirrors.contains_key(row) {
+        return Err(fdo::Error::Failed(format!("already mirroring to {row}")));
+    }
+    if let Some(tv) = p2p::session::held() {
+        return Err(fdo::Error::Failed(format!(
+            "this computer is showing over Wi-Fi Direct to {tv} already: its Wi-Fi has room for one TV that way"
+        )));
+    }
+    let (sys, names) = p2p::services().await.map_err(fdo::Error::Failed)?;
+    let radio = std::sync::Arc::new(
+        p2p::P2p::open(&sys, &names)
+            .await
+            .map_err(|c| fdo::Error::NotSupported(c.why_not()))?,
+    );
+    let (stop_tx, mut stop_rx) = mpsc::channel(4);
+    let stats = mirror::Stats::default();
+    {
+        let mut s = st.lock().await;
+        s.mirrors.insert(row.to_string(), stop_tx);
+        s.stats.insert(row.to_string(), stats.clone());
+        s.sources.insert(row.to_string(), source.to_string());
+    }
+    changed(conn).await;
+    // The steps go out in order, through one task.
+    let (say_tx, mut say_rx) = mpsc::unbounded_channel::<Value>();
+    {
+        let (conn, row, stats) = (conn.clone(), row.to_string(), stats.clone());
+        tokio::spawn(async move {
+            while let Some(v) = say_rx.recv().await {
+                if v["step"] != "on" && v["step"] != "failed" {
+                    *stats.lock().unwrap() = json!({"state": "connecting", "way": "wifi-direct",
+                                                    "step": v["step"], "say": v["say"]});
+                }
+                mirror_progress(&conn, &row, &v).await;
+            }
+        });
+    }
+    let done = say_tx.clone();
+    let say = move |s: p2p::session::Say| {
+        let _ = say_tx.send(json!({"step": s.step(), "say": s.words()}));
+    };
+    if after_mice.is_some() {
+        say(p2p::session::Say::Switching);
+    }
+    let want = p2p::Want {
+        name: host.to_string(),
+        rtsp_port: tv::wfd::RTSP_PORT,
+        within: p2p::session::ALLOW_WITHIN,
+    };
+    let (st, conn, row, id, source) = (
+        st.clone(),
+        conn.clone(),
+        row.to_string(),
+        id.to_string(),
+        source.to_string(),
+    );
+    tokio::spawn(async move {
+        let opening = async {
+            let sink = p2p::session::sink_for(&radio, &id, &say).await?;
+            luch_proto::crash::private(&sink.name);
+            p2p::session::open(radio.clone(), &sink, &want, &ours, &say)
+                .await
+                .map(|o| (o, sink))
+        };
+        let opened = tokio::select! {
+            o = opening => o,
+            _ = stop_rx.recv() => Err(tv::wfd::STOPPED.to_string()),
+        };
+        match opened {
+            Ok((o, sink)) => {
+                let _ =
+                    done.send(json!({"step": "on", "say": format!("Showing on {}", sink.name)}));
+                let show = MiracastShow {
+                    row,
+                    address: v4(o.reach.sink()),
+                    source,
+                    kind,
+                    kms,
+                };
+                show.run(st, conn, o, stop_rx, stats).await;
+            }
+            Err(e) => {
+                let e = match &after_mice {
+                    Some(m) if e != tv::wfd::STOPPED => p2p::session::both_failed(m, &e),
+                    _ => e,
+                };
+                // Given up halfway (StopMirror): NetworkManager may hold a connection of ours. (Every other failure
+                // took its group back already; and a group another session holds is never touched.)
+                if e == tv::wfd::STOPPED && p2p::session::held().is_none() {
+                    for g in radio.cleanup(false).await {
+                        eprintln!("[luchd] p2p: ended {g}");
+                    }
+                }
+                {
+                    let mut s = st.lock().await;
+                    s.mirrors.remove(&row);
+                    s.stats.remove(&row);
+                    s.sources.remove(&row);
+                }
+                changed(&conn).await;
+                if e != tv::wfd::STOPPED {
+                    eprintln!("[luchd] miracast over Wi-Fi Direct: {e}");
+                    let _ = done.send(json!({"step": "failed", "reason": e}));
+                    mirror_failed(&conn, &row, &e).await;
+                }
+            }
+        }
+    });
+    Ok(())
+}
+
+/// An IPv4 address for mirror.rs' target (unspecified for IPv6, which no Miracast sink uses).
+fn v4(a: std::net::IpAddr) -> std::net::Ipv4Addr {
+    match a {
+        std::net::IpAddr::V4(a) => a,
+        std::net::IpAddr::V6(_) => std::net::Ipv4Addr::UNSPECIFIED,
+    }
+}
+
+/// A step of a Miracast session over Wi-Fi Direct, to the front-ends.
+async fn mirror_progress(conn: &Connection, id: &str, v: &Value) {
+    if let Ok(e) = SignalEmitter::new(conn, p::DBUS_PATH) {
+        let _ = Luch::mirror_progress(&e, id, &v.to_string()).await;
+    }
+}
+
+/// A Miracast session agreed on up to PLAY, run as a mirroring session.
+struct MiracastShow {
+    /// The TV's row id.
+    row: String,
+    address: std::net::Ipv4Addr,
+    source: String,
+    kind: ashpd::desktop::screencast::SourceType,
+    kms: bool,
+}
+
+impl MiracastShow {
+    /// The capture and encoder of a session to a Luch receiver, its media muxed for the sink; until either end stops
+    /// it. A session that ended for another reason than a person's (the group lost, the connection broken) is told
+    /// as MirrorFailed.
+    async fn run(
+        self,
+        st: Shared,
+        conn: Connection,
+        opened: tv::wfd::Opened,
+        stop_rx: mpsc::Receiver<mirror::Ctl>,
+        stats: mirror::Stats,
+    ) {
+        let MiracastShow {
+            row,
+            address,
+            source,
+            kind,
+            kms,
+        } = self;
+        let name = opened.name.clone();
+        let mode = opened.neg.video.mode;
+        let audio = opened.neg.audio.then(|| {
+            json!({"codec": limits::PCM, "rate": 48000, "channels": 2, "frame_ms": mirror::AUDIO_FRAME_MS})
+        });
+        let (left_tx, _) = mpsc::unbounded_channel::<String>();
+        let target = mirror::Target {
+            name: name.clone(),
+            address,
+            ifname: String::new(),
+            source: kind,
+            size: display::Size {
+                width: mode.width,
+                height: mode.height,
+            },
+            kms,
+            codec: opened.codec(),
+            niri_virtual: source == "virtual" && mirror::niri_virtual_available(),
+            mirror169: source == "fast169",
+            ws: None,
+            cast: None,
+            sink: Some(opened.sink()),
+            // The sink's mode sets the picture's bitrate (kbps_for its size).
+            kbps: 0,
+            audio,
+            sound: limits::PCM,
+            // The sink takes MPEG-TS over RTP: no copies of earlier frames.
+            red: false,
+            audio_only: false,
+            virtual_scale: 1.0,
+            input: None,
+            id: row.clone(),
+            group: None,
+            left: left_tx,
+            tone: mirror::Tone::from_env(),
+        };
+        // The session's control channel is the RTSP session: `start` is answered with `ready`, the sink's keyframe
+        // requests and its end come back as a receiver's would.
+        let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (ev_tx, events_rx) = broadcast::channel(64);
+        let session = tokio::spawn(tv::wfd::serve(opened, cmd_rx, ev_tx));
+        #[cfg(not(test))]
+        let res = {
+            let _quiet = quiet_session(&conn).await;
+            mirror::run(target, cmd_tx, events_rx, stop_rx, stats.clone()).await
+        };
+        // No screen to capture in the tests: pictures made up, driven the way mirror.rs drives a session.
+        #[cfg(test)]
+        let res = tests::fake_capture(target, cmd_tx, events_rx, stop_rx).await;
+        // The capture is over; the RTSP session ends with it (TEARDOWN, then the link), and says why it ended.
+        let why = session.await.unwrap_or_default();
+        {
+            let mut s = st.lock().await;
+            s.last_stats
+                .insert(row.clone(), stats.lock().unwrap().clone());
+            s.mirrors.remove(&row);
+            s.stats.remove(&row);
+            s.sources.remove(&row);
+        }
+        changed(&conn).await;
+        match res {
+            Ok(_) if tv::wfd::ordinary_end(&why) => {
+                eprintln!("[luchd] {name}: mirroring ended ({why})")
+            }
+            Ok(_) => {
+                eprintln!("[luchd] {name}: mirroring ended: {why}");
+                mirror_failed(&conn, &row, &why).await;
+            }
+            Err(e) => {
+                eprintln!("[luchd] {name}: mirroring failed: {e}");
+                if !mirror::expected_end(&e) {
+                    luch_proto::crash::error("session", &format!("miracast failed: {e}"));
+                }
+                mirror_failed(&conn, &row, &e).await;
+            }
+        }
+    }
+}
+
+/// The secure connection, then the PIN typed here (within `wait`) proved to the sink and the sink's proof checked.
+/// Pair's caller, to answer, either way it ends.
+async fn prove_pin(
+    m: &mut tv::wfd::mice::Mice,
+    codes: &mut mpsc::Receiver<CodeTyped>,
+    wait: Duration,
+    name: &str,
+) -> Result<PairReply, (String, Option<PairReply>)> {
+    m.secure()
+        .await
+        .map_err(|e| (format!("{name}: no secure connection ({e})"), None))?;
+    let (code, reply) = tokio::select! {
+        c = codes.recv() => c.ok_or(("luchd is stopping".to_string(), None))?,
+        _ = tokio::time::sleep(wait) => {
+            return Err((format!("no PIN was entered for {name} in time"), None));
+        }
+    };
+    let pin = String::from_utf8(code).unwrap_or_default();
+    match m.pin(&pin).await {
+        Ok(()) => Ok(reply),
+        Err(e) => Err((format!("{name}: {e}"), Some(reply))),
+    }
+}
+
+/// How long a sink's proved PIN waits for its Mirror: within MS-MICE's two minutes from the connection.
+const MICE_READY_FOR: Duration = Duration::from_secs(100);
+
+/// A Miracast sink that asks for a PIN: the secure connection starts (the sink shows its PIN), the PIN is asked for
+/// as a Luch receiver's code is (Pairing, PairChanged, Pair), and the error that says so is returned for Mirror or
+/// Connect to give. Once the PIN is proved, the next Mirror uses that connection.
+async fn ask_pin(st: &Shared, conn: &Connection, d: tv::Device, host: &str) -> fdo::Error {
+    let state = json!({"step": "code", "digits": tv::wfd::mice::PIN_DIGITS, "name": d.name});
+    let (tx, rx) = mpsc::channel(1);
+    {
+        let mut s = st.lock().await;
+        if s.codes.contains_key(&d.id) {
+            return pairing_needed(&d.id, &d.name, &s.pairing[&d.id]);
+        }
+        s.codes.insert(d.id.clone(), tx);
+        s.pairing.insert(d.id.clone(), state.clone());
+    }
+    let m = match tv::wfd::mice::Mice::new(std::net::SocketAddr::new(d.address, d.port), host) {
+        Ok(m) => m,
+        Err(e) => {
+            st.lock().await.codes.remove(&d.id);
+            return fdo::Error::Failed(format!("{}: {e}", d.name));
+        }
+    };
+    pair_changed(conn, &d.id, &state).await;
+    let err = pairing_needed(&d.id, &d.name, &state);
+    tokio::spawn(mice_pin(st.clone(), conn.clone(), d.id, d.name, m, rx));
+    err
+}
+
+/// The secure way to a Miracast sink: DTLS, then the PIN typed here (Pair) proved both ways. The connection waits
+/// in `mice_ready` for the Mirror that follows.
+async fn mice_pin(
+    st: Shared,
+    conn: Connection,
+    id: String,
+    name: String,
+    mut m: tv::wfd::mice::Mice,
+    mut codes: mpsc::Receiver<CodeTyped>,
+) {
+    // MS-MICE gives the person two minutes from the connection to type the PIN.
+    let result = prove_pin(&mut m, &mut codes, Duration::from_secs(115), &name).await;
+    let state = {
+        let mut s = st.lock().await;
+        s.codes.remove(&id);
+        let state = match &result {
+            Ok(_) => {
+                s.mice_ready.insert(id.clone(), (Instant::now(), m));
+                json!({"step": "paired", "name": name})
+            }
+            Err((why, _)) => json!({"step": "failed", "name": name, "reason": why}),
+        };
+        s.pairing.insert(id.clone(), state.clone());
+        state
+    };
+    pair_changed(&conn, &id, &state).await;
+    match result {
+        Ok(reply) => {
+            eprintln!("[luchd] {name}: PIN accepted");
+            let _ = reply.send(Ok(json!({"t": "pin", "accepted": true}).to_string()));
+        }
+        Err((why, reply)) => {
+            eprintln!("[luchd] {why}");
+            if let Some(r) = reply {
+                let _ = r.send(Err(why));
+            }
+        }
+    }
 }
 
 /// The members of a group, each connected, able to sync (its welcome says so) and not busy; with their saved
@@ -5519,8 +6113,10 @@ async fn serve() -> Result<(), Box<dyn Error>> {
         // Notification banners back on if a crash left them off (quiet.rs).
         quiet::with(|_| ());
     }
-    // Back to this computer's own Wi-Fi if luchd stopped while on a TV's network.
+    // Back to this computer's own Wi-Fi if luchd stopped while on a TV's network, and no Wi-Fi Direct group of ours
+    // left from before.
     tokio::spawn(direct::go_back_after_restart());
+    tokio::spawn(p2p::cleanup_after_restart());
     register_browser_host();
     let sys = Connection::system().await?;
     // ponytail: name collisions on the LAN are not handled (EntryGroup Collision state).
@@ -5563,25 +6159,16 @@ async fn serve() -> Result<(), Box<dyn Error>> {
         tv::ssdp::Target::default(),
         on_change.clone(),
     ));
-    {
-        let (sys, tvs) = (sys.clone(), tvs.clone());
-        let on_change2 = on_change.clone();
-        tokio::spawn(async move {
-            if let Err(e) = tv::mdns::browse(sys, tvs, on_change2).await {
-                eprintln!("[luchd] cannot browse {}: {e}", tv::mdns::CAST_TYPE);
-            }
-        });
-    }
+    // Chromecasts, Miracast sinks on the LAN (MS-MICE) and AirPlay devices, each service type followed by itself.
     for (service, make) in [
-        (
-            airplay::AIRPLAY_TYPE,
-            airplay::from_airplay as tv::mdns::Make,
-        ),
+        (tv::mdns::CAST_TYPE, tv::mdns::cast as tv::mdns::Make),
+        (tv::wfd::mice::SERVICE, |n, a, p, t, _| tv::wfd::mice::device(n, a, p, t)),
+        (airplay::AIRPLAY_TYPE, airplay::from_airplay),
         (airplay::RAOP_TYPE, airplay::from_raop),
     ] {
         let (sys, tvs, on_change) = (sys.clone(), tvs.clone(), on_change.clone());
         tokio::spawn(async move {
-            if let Err(e) = tv::mdns::browse_type(sys, tvs, service, make, on_change).await {
+            if let Err(e) = tv::mdns::browse(sys, tvs, service, make, on_change).await {
                 eprintln!("[luchd] cannot browse {service}: {e}");
             }
         });
@@ -5628,6 +6215,280 @@ async fn serve() -> Result<(), Box<dyn Error>> {
 
 #[cfg(test)]
 mod tests {
+    /// A Miracast session's capture in the tests, which have no screen: `start` answered, then a picture every
+    /// 1/60 s into the sink's media until StopMirror (passed on as `stop`) or the sink's end.
+    pub(crate) async fn fake_capture(
+        t: crate::mirror::Target,
+        cmd: tokio::sync::mpsc::Sender<crate::mirror::Cmd>,
+        mut events: tokio::sync::broadcast::Receiver<serde_json::Value>,
+        mut ctl: tokio::sync::mpsc::Receiver<crate::mirror::Ctl>,
+    ) -> Result<&'static str, String> {
+        use crate::mirror::{Cmd, Ctl};
+        use serde_json::json;
+        let media = t.sink.expect("a Miracast sink's media").media;
+        cmd.send(Cmd::Send(json!({"t": "start"})))
+            .await
+            .map_err(|e| e.to_string())?;
+        while events.recv().await.map_err(|e| e.to_string())?["t"] != "ready" {}
+        let mut tick = tokio::time::interval(std::time::Duration::from_micros(16_667));
+        let mut frame = 0u64;
+        loop {
+            tokio::select! {
+                c = ctl.recv() => if matches!(c, Some(Ctl::Stop) | None) {
+                    let _ = cmd.send(Cmd::Send(json!({"t": "stop"}))).await;
+                    return Ok("stopped");
+                },
+                v = events.recv() => match v {
+                    Ok(v) if v["t"] == "stop" => return Ok("stopped by receiver"),
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ok("control channel closed"),
+                    _ => {}
+                },
+                _ = tick.tick() => {
+                    let idr = frame.is_multiple_of(60);
+                    media.video(&crate::tv::wfd::tests::au(idr, 400), idr, 1_000_000 + frame * 16_667);
+                    frame += 1;
+                }
+            }
+        }
+    }
+
+    /// The whole chain over D-Bus for a TV that is an MS-MICE sink nobody can reach and a Wi-Fi Direct TV: Mirror
+    /// on its row says the switch, the group is made, the fake TV gets the stream, StopMirror removes the group. Then
+    /// a TV that fails both ways: MirrorFailed names both reasons.
+    #[tokio::test]
+    async fn mirror_goes_on_to_wifi_direct_when_mice_cannot_reach_the_tv() {
+        use crate::p2p::{self, session_tests as st, tests as pt};
+        use crate::tv::wfd::{fake_sink, tests::profile, tests::SAMSUNG as SAMSUNG_M3};
+        use serde_json::Value;
+        let _radio = pt::RADIO.lock().await;
+        let _seen = p2p::sightings::TEST_LOCK.lock().await;
+        let Some((r, radio)) = st::rig_on(76).await else {
+            return;
+        };
+        *p2p::TEST_SERVICES.lock().unwrap() = Some((r.client.clone(), r.names.clone()));
+        // Two TVs, each an MS-MICE sink on a port nothing listens on, and heard over Wi-Fi Direct.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let tvs = crate::tv::Tvs::new();
+        let mut rows = Vec::new();
+        for (mac, n) in [(pt::SAMSUNG, 1), (pt::NO, 2)] {
+            let s = pt::sink(&radio, mac).await;
+            p2p::sightings::note(std::slice::from_ref(&s));
+            let txt = HashMap::from([(
+                "container_id".to_string(),
+                format!("5f1c2e3d-0000-1000-8000-00000000aa0{n}"),
+            )]);
+            let d = crate::tv::wfd::mice::device(&s.name, &format!("127.0.0.{n}"), closed, &txt)
+                .unwrap();
+            rows.push(d.id.clone());
+            tvs.saw(d);
+        }
+        let (discovery, _worker) = crate::discovery::Discovery::new();
+        let shared = crate::Shared::default();
+        let finder = crate::find::Finder::new(crate::find::Ctx {
+            st: shared.clone(),
+            sender_id: "test".into(),
+            host: "Linux Laptop".into(),
+            discovery: discovery.clone(),
+        });
+        let luch = crate::Luch {
+            st: shared,
+            sender_id: "test".into(),
+            host: "Linux Laptop".into(),
+            discovery,
+            ident: None,
+            finder,
+            tvs,
+            http: reqwest::Client::new(),
+            upd: Default::default(),
+        };
+        let server = zbus::connection::Builder::session()
+            .unwrap()
+            .serve_at(p::DBUS_PATH, luch)
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let dest = server.unique_name().unwrap().to_owned();
+        let signals = |member: &'static str| {
+            let client = r.client.clone();
+            async move {
+                let rule = zbus::MatchRule::builder()
+                    .msg_type(zbus::message::Type::Signal)
+                    .member(member)
+                    .unwrap()
+                    .build();
+                zbus::MessageStream::for_match_rule(rule, &client, None)
+                    .await
+                    .unwrap()
+            }
+        };
+        let mut progress = signals("MirrorProgress").await;
+        let mut failed = signals("MirrorFailed").await;
+        let call = |m: &'static str, id: String, source: Option<&'static str>| {
+            let (client, dest) = (r.client.clone(), dest.clone());
+            async move {
+                match source {
+                    Some(s) => {
+                        client
+                            .call_method(
+                                Some(dest.as_str()),
+                                p::DBUS_PATH,
+                                Some(p::DBUS_NAME),
+                                m,
+                                &(id, s),
+                            )
+                            .await
+                    }
+                    None => {
+                        client
+                            .call_method(
+                                Some(dest.as_str()),
+                                p::DBUS_PATH,
+                                Some(p::DBUS_NAME),
+                                m,
+                                &(id,),
+                            )
+                            .await
+                    }
+                }
+            }
+        };
+        async fn next(s: &mut zbus::MessageStream) -> (String, String) {
+            let m = tokio::time::timeout(Duration::from_secs(20), s.next())
+                .await
+                .expect("no signal")
+                .unwrap()
+                .unwrap();
+            m.body().deserialize().unwrap()
+        }
+        // One row per TV, named by its MICE way, with Wi-Fi Direct as its second way.
+        let devices: String = r
+            .client
+            .call_method(
+                Some(dest.as_str()),
+                p::DBUS_PATH,
+                Some(p::DBUS_NAME),
+                "Devices",
+                &(),
+            )
+            .await
+            .unwrap()
+            .body()
+            .deserialize()
+            .unwrap();
+        let devices: Value = serde_json::from_str(&devices).unwrap();
+        let row = devices
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["id"] == rows[0])
+            .unwrap_or_else(|| panic!("{devices}"));
+        assert_eq!(
+            row["transports"][1]["id"], "miracast:02:00:00:00:00:11",
+            "{row}"
+        );
+
+        let samsung = rows[0].clone();
+        let mut fake = st::tv(
+            &r,
+            std::net::Ipv4Addr::new(127, 0, 76, 23),
+            profile("SVDTZ6_5/SEC-UIBC3", SAMSUNG_M3),
+        )
+        .await;
+        call("Mirror", samsung.clone(), Some("monitor"))
+            .await
+            .unwrap();
+        let mut steps = Vec::new();
+        while steps.last().map(String::as_str) != Some("on") {
+            let (id, v) = next(&mut progress).await;
+            assert_eq!(id, samsung);
+            let v: Value = serde_json::from_str(&v).unwrap();
+            steps.push(v["step"].as_str().unwrap().to_string());
+            if steps.len() == 1 {
+                assert_eq!(v["say"], "MICE didn't answer, trying Wi-Fi Direct…");
+            }
+        }
+        assert_eq!(steps, ["switching", "asking", "connecting", "on"]);
+        fake.until(|s| *s == fake_sink::Seen::Playing).await;
+        let ts = fake_sink::capture_in_background(fake.rtp.try_clone().unwrap());
+        let until = Instant::now() + Duration::from_secs(5);
+        while ts.lock().unwrap().video.len() < 10 {
+            assert!(Instant::now() < until, "the TV got no stream");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            ts.lock().unwrap().errors.is_empty(),
+            "{:?}",
+            ts.lock().unwrap().errors
+        );
+        assert_eq!(p2p::busy().as_deref(), Some("p2p-wlan0-0"));
+
+        // StopMirror: the TEARDOWN, then the group removed.
+        call("StopMirror", samsung.clone(), None).await.unwrap();
+        fake.until(|s| *s == fake_sink::Seen::TeardownTrigger).await;
+        let until = Instant::now() + Duration::from_secs(5);
+        while p2p::busy().is_some() || p2p::session::held().is_some() {
+            assert!(Instant::now() < until, "the group outlived the show");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(r
+            .world
+            .calls()
+            .contains(&format!("nm deactivate {}", p2p::fake::NM_ACTIVE)));
+
+        // A TV that fails both ways.
+        let neighbour = rows[1].clone();
+        call("Mirror", neighbour.clone(), Some("monitor"))
+            .await
+            .unwrap();
+        let (id, why) = next(&mut failed).await;
+        assert_eq!(id, neighbour);
+        assert!(why.starts_with("over MS-MICE: 127.0.0.2:"), "{why}");
+        assert!(why.contains("cannot be reached over MS-MICE"), "{why}");
+        assert!(
+            why.ends_with(
+                "; over Wi-Fi Direct: Neighbour TV refused this computer (Deny on the TV)"
+            ),
+            "{why}"
+        );
+        *p2p::TEST_SERVICES.lock().unwrap() = None;
+        p2p::sightings::forget();
+    }
+
+    /// A Miracast sink's PIN goes the way a Luch code goes: typed (Pair) into the channel, proved over the sealed
+    /// connection, and Pair answered; a wrong one answered with why.
+    #[tokio::test]
+    async fn a_miracast_pin_typed_here_is_proved_to_the_sink() {
+        use crate::tv::wfd::{fake_sink::FakeSink, mice::Mice};
+        for (typed, good) in [("12345678", true), ("11112222", false)] {
+            let mut sink = FakeSink::start(crate::tv::wfd::tests::with_pin(false)).await;
+            let mut m = Mice::new(sink.mice, "Linux Laptop").unwrap();
+            let (tx, mut rx) = mpsc::channel(1);
+            let (rtx, rrx) = oneshot::channel();
+            tx.send((typed.as_bytes().to_vec(), rtx)).await.unwrap();
+            let r = super::prove_pin(&mut m, &mut rx, Duration::from_secs(5), "Office PC").await;
+            match r {
+                Ok(reply) => {
+                    assert!(good);
+                    assert!(m.secured());
+                    let _ = reply.send(Ok(String::new()));
+                }
+                Err((why, reply)) => {
+                    assert!(!good);
+                    assert!(why.contains("wrong PIN"), "{why}");
+                    assert!(reply.is_some(), "Pair is answered");
+                }
+            }
+            drop(rrx);
+            sink.until(|s| *s == crate::tv::wfd::fake_sink::Seen::PinChecked { ok: good })
+                .await;
+        }
+    }
+
     use super::*;
 
     /// Tests that point XDG_CONFIG_HOME somewhere of their own hold this: the variable is one for the process.

@@ -50,7 +50,7 @@ a TV and a speaker group: two rows). The best way names the row and is used:
 |---|---|---|---|
 | 1 | **Luch** | **Luch** (15-40 ms) | **Luch** |
 | 2 | **Google Cast** | **Cast Streaming** (~130-250 ms at a 100 ms delay) | Google Cast (Cast Streaming, sound only) |
-| 3 | **AirPlay** (play queue, `/play`) | Miracast (planned, ~100-250 ms) | AirPlay |
+| 3 | **AirPlay** (play queue, `/play`) | **Miracast** (MS-MICE, then Wi-Fi Direct; ~100-250 ms) | AirPlay |
 | 4 | **DLNA** | **AirPlay** (75-170 ms lead) | |
 | 5 | Roku (planned) | the TV's browser (the web receiver, ~150-400 ms) | |
 | 6 | | DLNA's live MPEG-TS (a last resort, seconds) | |
@@ -66,9 +66,20 @@ a TV and a speaker group: two rows). The best way names the row and is used:
 `"transport":"luch"|"cast"|"airplay"|"dlna"` to choose another way by hand: the apps show it under "Other ways…",
 each way with its icon and one line on what it is (`assets/transports/`).
 
-For mirroring the order is Luch, then Cast Streaming, then Miracast, then AirPlay (its lead is longer), then the TV's
-own browser running the web receiver; DLNA's live MPEG-TS is a last resort with seconds of delay. `Mirror` to a row
-without Luch takes the first of these the TV has.
+Mirroring has its own order, kept in one place (`tv::RANKING`) and given by `Devices` as `mirror`:
+
+| Way | Mirroring | Why there |
+|---|---|---|
+| 1. Luch | yes | 15-40 ms, everything else too |
+| 2. Cast Streaming | built | ~130-250 ms at a 100 ms delay, on every Chromecast and Google TV |
+| 3. Miracast | built (MS-MICE first, then Wi-Fi Direct) | ~100-250 ms, but few sinks are on the LAN, and Wi-Fi Direct takes the radio |
+| 4. AirPlay | built (Apple TVs, AirPlay 2 TVs) | 75-170 ms lead, longer than the ways above; FairPlay-only devices are out |
+| 5. The TV's browser | the web receiver, a row of its own | ~150-400 ms, nothing to install |
+| 6. DLNA | not used | a live MPEG-TS "video" plays seconds late |
+
+`Mirror` to a row without Luch takes the first of these the TV has; a way named by hand (its own id) goes first. This
+computer's sound alone goes Luch, Cast Streaming, then AirPlay (Miracast sends no sound alone). Media keeps its order
+(Luch, Cast, AirPlay, DLNA); a Miracast sink plays no media.
 
 ## What is built
 
@@ -168,19 +179,13 @@ ACKs, NACKs lost packets and sends PLIs; a TV that takes AAC alone gets whole AD
 sockets are bound to loopback's interface; and a TV at `::1` mirrors over IPv6. The packet, RTCP and AES-CTR code is checked against Open Screen's test
 bytes and NIST SP 800-38A F.5.1.
 
-## Plan: Miracast
+## Miracast
 
-1. **Over Wi-Fi Direct**: NetworkManager's `WifiP2P` device (`StartFind`, peers with WFD IEs, our WFD IEs through
-   `wifi-p2p.wfd-ies`), connect: the TV usually becomes group owner and hands us an address. Test: two
-   `mac80211_hwsim` radios in a Linux VM (Docker Desktop's kernel has no hwsim), wpa_supplicant on both.
-2. **RTSP** as the WFD source on TCP 7236: M1-M4 (OPTIONS, GET_PARAMETER of `wfd_video_formats`,
-   `wfd_audio_codecs`, `wfd_client_rtp_ports`, SET_PARAMETER of our choice), M5 trigger, M6 SETUP, M7 PLAY, M16
-   keep-alive. Test: a fake sink speaking the same, as for DLNA.
-3. **Stream**: capture -> VA-API H.264 (CBP/CHP, level 4.1) -> `mpegtsmux` -> `rtpmp2tpay` -> UDP to the sink's
-   RTP port; LPCM or AAC sound. gnome-network-displays does exactly this with GStreamer and is the reference.
-4. **MS-MICE** (same RTSP over the normal network): mDNS `_display._tcp`, the MICE "source ready" on TCP 7250.
-5. Risks: drivers that cannot keep the hotel Wi-Fi and a P2P group at once (the laptop goes offline for the
-   session), TVs that insist on HDCP, the TV's prompt each time. Expect 100-250 ms.
+Built over MS-MICE and over Wi-Fi Direct: [miracast.md](miracast.md) has how it works, the sink quirks, the tests and
+what is left; [wifi-direct.md](wifi-direct.md) the group (wpa_supplicant and NetworkManager, the channel, the TVs that
+ask or keep their own group). A TV both ways is one row and mirrors over MS-MICE, which needs no radio change.
+Risks left for real devices: drivers that cannot keep the Wi-Fi network and a group at once (the laptop goes offline
+for the session), TVs that insist on HDCP, the TV's prompt each time. Expect 100-250 ms.
 
 ## Real-device test plan
 

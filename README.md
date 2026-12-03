@@ -73,11 +73,13 @@ can be installed. Certificate trust support depends on the TV browser. Videos, s
 the receiver plays them itself in their own quality, like Chromecast (see **Use**). TVs without the Luch app (a hotel
 TV) are in the same list and play cast media too: Chromecasts and Google TVs over Google Cast, other smart TVs over
 DLNA; luchd picks the best way by itself (`docs/other-tvs.md`). A TV with Google Cast also mirrors the screen, as
-Chrome's tab casting does (Cast Streaming, about 100 ms plus the TV's own delay; `luchctl delay` tries less). AirPlay
-speakers, TVs, Apple TVs and Macs are listed too and play this computer's sound (`luchctl mirror <r> audio`), alone or
-several in step; an Apple TV or an AirPlay 2 TV (LG, Samsung, Sony, Vizio) also shows this screen
-(`luchctl mirror <r>`) and plays cast videos and links; devices that mirror only with Apple's FairPlay are told so
-(`docs/airplay.md`). Planned: presentation mode with a presenter view.
+Chrome's tab casting does (Cast Streaming, about 100 ms plus the TV's own delay; `luchctl delay` tries less). Miracast
+TVs and adapters mirror the screen too (`docs/miracast.md`): over Wi-Fi Direct, as most TVs do it (Samsung, LG; found
+with `luchctl find miracast`, the TV asks "Allow?" the first time), or over the network (MS-MICE: Windows' Wireless
+Display, some TVs and adapters). AirPlay speakers, TVs, Apple TVs and Macs are listed too and play this computer's
+sound (`luchctl mirror <r> audio`), alone or several in step; an Apple TV or an AirPlay 2 TV (LG, Samsung, Sony,
+Vizio) also shows this screen (`luchctl mirror <r>`) and plays cast videos and links; devices that mirror only with
+Apple's FairPlay are told so (`docs/airplay.md`). Planned: presentation mode with a presenter view.
 
 **Control from the receiver.** A tablet or phone running the receiver can drive this desktop: real multitouch
 where you see it, or a touchpad mode. A stylus works with pressure where uinput is allowed. A keyboard, mouse or
@@ -188,6 +190,8 @@ luchctl refresh                           # rescan now; updates arrive asynchron
 luchctl find                              # mDNS gets nowhere: every LAN address, Bluetooth, the TV's sound, its QR code
 luchctl add 192.168.1.20                  # a receiver by its address or QR link
 luchctl direct "Living room TV"           # no common network: join the TV's own Wi-Fi (asked on the TV), back after
+luchctl wifi-direct                       # can this computer reach Miracast TVs over Wi-Fi Direct, and if not, why
+luchctl find miracast                     # Miracast TVs over Wi-Fi Direct (screen mirroring open on the TV)
 luchctl mirror                            # fast mode; the receiver name is optional when there is only one
 luchctl mirror "XGIMI MoGo 4 Laser" window # or monitor | window | virtual
 luchctl stats                             # live latency, fps, bitrate
@@ -321,6 +325,11 @@ there the whole screen (`fast`) works and the single-window modes do not.
   apart altogether: then `luchctl direct` (or "Connect directly" in the menu) asks the TV over Bluetooth for its own
   Wi-Fi Direct network and joins it while showing; the laptop leaves its Wi-Fi meanwhile (Ethernet stays) and comes
   back when the session ends or on `luchctl direct off`. It needs NetworkManager and a receiver that offers it.
+- Miracast TVs are not found (`luchctl find miracast`): `luchctl wifi-direct` says what is missing in plain words
+  (a driver without Wi-Fi Direct, iwd, wpa_supplicant's D-Bus policy, a firewall); the checklist is in
+  [docs/wifi-direct.md](docs/wifi-direct.md). Mirroring to one: `luchctl mirror <TV>` says each step (Asking the TV…,
+  Waiting for Allow on the TV, Connecting…); one TV at a time that way, and the laptop's Wi-Fi keeps its network
+  where the card allows it.
 - `fast` fails with «needs CAP_SYS_ADMIN»: run the `setcap` line again (reinstalling drops it).
 - Logs: `journalctl --user -u luchd -f`. `LUCH_PROBE=1` in the service environment prints
   per-stage latency.

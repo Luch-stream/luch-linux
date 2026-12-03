@@ -4,7 +4,9 @@
 //! (SSDP, mDNS `_googlecast._tcp`), shown in the same list, one row per TV, and driven through the same D-Bus calls:
 //! `Cast`, `MediaCmd`, `MediaState`, `StopCast`, `SetVolume`. What they report is told as Luch's `media_state`.
 //!
-//! When one TV speaks several of these, the best is used (`Kind` is ordered by rank); a caller may name another
+//! Miracast sinks (MS-MICE, `_display._tcp`) are rows too, for mirroring only (wfd/).
+//!
+//! When one TV speaks several of these, the best for what is asked is used (`RANKING`); a caller may name another
 //! with the `transport` option.
 //!
 //! AirPlay devices (airplay/) are in the list too, found over `_airplay._tcp` and `_raop._tcp`: they take this
@@ -15,6 +17,7 @@ pub mod castv2;
 pub mod dlna;
 pub mod mdns;
 pub mod ssdp;
+pub mod wfd;
 mod xml;
 
 #[cfg(test)]
@@ -34,31 +37,52 @@ use std::{
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot, watch, Notify};
 
-/// How luchd talks to a TV, best first: Luch (its own receiver: mirroring, the lowest latency, everything), then
-/// Google Cast (mirroring through Cast Streaming at 100 ms of playout delay or so, state pushed to us, subtitles,
-/// speed, about 2 s to start), then AirPlay (the screen of an Apple TV or an AirPlay 2 TV, links played by the TV with
-/// their state told back, this computer's sound), then DLNA (state polled once a second, subtitles only on some TVs,
-/// one speed). An AirPlay device that takes no links (a speaker, a TV that mirrors only) goes after DLNA: `rank`.
+/// How luchd talks to a TV, in the order that names a row: Luch (its own receiver: mirroring, the lowest latency,
+/// everything), then Google Cast (mirroring through Cast Streaming at 100 ms of playout delay or so, state pushed to
+/// us, subtitles, speed, about 2 s to start), then AirPlay (the screen of an Apple TV or an AirPlay 2 TV, links played
+/// by the TV with their state told back, this computer's sound), then DLNA (state polled once a second, subtitles only
+/// on some TVs, one speed), then Miracast (mirroring only, over MS-MICE on the LAN or over Wi-Fi Direct, p2p/: a TV
+/// that also plays files keeps its row's name, and `Devices` says which way its mirroring takes). An AirPlay device
+/// that takes no links (a speaker, a TV that mirrors only) goes after DLNA: `rank`. What is used for each thing asked
+/// is `RANKING`'s.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Kind {
     Luch,
     Cast,
     AirPlay,
     Dlna,
+    Miracast,
 }
+
+/// The ways to use for each thing asked, best first; the one place this order lives in code (docs/other-tvs.md, "The
+/// ranking luchd uses", says why). A way is only taken when it does it (`best_for`): mirroring goes Luch, Cast
+/// Streaming, Miracast, then AirPlay (its lead is longer); DLNA mirrors nothing yet. A TV's own browser running the
+/// web receiver is a Luch row of its own (a "web-" id), so it never competes here.
+pub const RANKING: &[(&str, &[Kind])] = &[
+    (
+        "mirror",
+        &[Kind::Luch, Kind::Cast, Kind::Miracast, Kind::AirPlay, Kind::Dlna],
+    ),
+    (
+        "audio",
+        &[Kind::Luch, Kind::Cast, Kind::AirPlay],
+    ),
+    ("media", &[Kind::Luch, Kind::Cast, Kind::AirPlay, Kind::Dlna]),
+];
 
 impl Kind {
     pub fn as_str(self) -> &'static str {
         match self {
             Kind::Luch => "luch",
             Kind::Cast => "cast",
+            Kind::Miracast => "miracast",
             Kind::Dlna => "dlna",
             Kind::AirPlay => "airplay",
         }
     }
 
     pub fn parse(s: &str) -> Option<Kind> {
-        [Kind::Luch, Kind::Cast, Kind::AirPlay, Kind::Dlna]
+        [Kind::Luch, Kind::Cast, Kind::AirPlay, Kind::Dlna, Kind::Miracast]
             .into_iter()
             .find(|k| k.as_str() == s)
     }
@@ -70,6 +94,7 @@ impl Kind {
                 "mirror", "media", "photo", "doc", "apps", "volume", "subs", "rate",
             ],
             Kind::Cast => &["mirror", "media", "photo", "volume", "subs", "rate"],
+            Kind::Miracast => &["mirror"],
             Kind::Dlna => &["media", "photo", "volume", "subs"],
             Kind::AirPlay => &["mirror", "media", "photo", "audio", "volume", "rate"],
         }
@@ -81,6 +106,8 @@ impl Kind {
         match self {
             Kind::Luch => 30,
             Kind::Cast => 150,
+            // A frame shows after about this long on a TV in its low latency mode (sway-miracast's camera tests).
+            Kind::Miracast => 100,
             Kind::Dlna => 600,
             // A volume step: one RTSP request on the open session.
             Kind::AirPlay => 100,
@@ -91,7 +118,8 @@ impl Kind {
 /// A TV found on the network that is not (only) a Luch receiver.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Device {
-    /// "dlna:<UDN>", "cast:<id>" or "airplay:<device id>": stable across restarts, never a Luch UUID.
+    /// "dlna:<UDN>", "cast:<id>", "airplay:<device id>" or "miracast:<container id>": stable across restarts, never
+    /// a Luch UUID.
     pub id: String,
     pub kind: Kind,
     pub name: String,
@@ -180,6 +208,8 @@ pub enum Control {
     Cast,
     /// Its announcements, merged: `_airplay._tcp` and `_raop._tcp` come apart.
     AirPlay(crate::airplay::Info),
+    /// MS-MICE: told on TCP 7250 to connect to our RTSP port.
+    Mice,
 }
 
 // ---------- one list ----------
@@ -224,12 +254,20 @@ impl From<&Device> for Entry {
     }
 }
 
-/// Where a way stands among a TV's ways: the kind's order, an AirPlay device that plays no links after DLNA (a TV
-/// whose AirPlay only mirrors plays links best over DLNA still).
+/// Where a way stands among a TV's ways, for naming its row: the kind's order, an AirPlay device that plays no links
+/// after DLNA (a TV whose AirPlay only mirrors plays links best over DLNA still), Miracast last.
 fn rank(e: &Entry) -> u8 {
     match e.kind {
-        Kind::AirPlay if !e.can.contains(&"media") => 4,
+        Kind::AirPlay if !e.can.contains(&"media") => Kind::Dlna as u8 + 1,
+        Kind::Miracast => Kind::Miracast as u8 + 1,
         k => k as u8,
+    }
+}
+
+impl Entry {
+    /// A Miracast way over Wi-Fi Direct (p2p/), as against MS-MICE on the LAN: two ways of one kind.
+    pub fn over_p2p(&self) -> bool {
+        self.kind == Kind::Miracast && crate::p2p::sightings::p2p_mac(&self.id).is_some()
     }
 }
 
@@ -240,15 +278,18 @@ pub struct Group {
 }
 
 /// Puts the ways that lead to one TV together: the same address, each kind once (two Chromecasts at one address are
-/// a TV and a speaker group, two rows). Groups come in a stable order, by name.
+/// a TV and a speaker group, two rows). Miracast counts twice: MS-MICE, then Wi-Fi Direct, which takes the radio
+/// off its network and so comes second. Groups come in a stable order, by name.
 pub fn group(entries: impl IntoIterator<Item = Entry>) -> Vec<Group> {
     let mut all: Vec<Entry> = entries.into_iter().collect();
-    all.sort_by(|a, b| (rank(a), &a.id).cmp(&(rank(b), &b.id)));
+    // Each kind once, Miracast over Wi-Fi Direct apart from MS-MICE.
+    let kind = |e: &Entry| (e.kind, e.over_p2p());
+    all.sort_by(|a, b| (rank(a), kind(a), &a.id).cmp(&(rank(b), kind(b), &b.id)));
     let mut groups: Vec<Group> = Vec::new();
     for e in all {
         match groups
             .iter_mut()
-            .find(|g| g.ways[0].address == e.address && g.ways.iter().all(|w| w.kind != e.kind))
+            .find(|g| g.ways[0].address == e.address && g.ways.iter().all(|w| kind(w) != kind(&e)))
         {
             Some(g) => g.ways.push(e),
             None => groups.push(Group { ways: vec![e] }),
@@ -258,14 +299,50 @@ pub fn group(entries: impl IntoIterator<Item = Entry>) -> Vec<Group> {
     groups
 }
 
-/// The way to use for a row id: the best, or the one of kind `forced`. None when the id names no row, or the TV
-/// has no such way.
-pub fn pick<'a>(groups: &'a [Group], id: &str, forced: Option<Kind>) -> Option<&'a Entry> {
+/// The way to use for a row id: the best that does `need` ("media", "mirror"; `RANKING`), or the one of kind
+/// `forced`. None when the id names no row, or the TV has no such way.
+pub fn pick<'a>(
+    groups: &'a [Group],
+    id: &str,
+    forced: Option<Kind>,
+    need: &str,
+) -> Option<&'a Entry> {
     let g = groups.iter().find(|g| g.ways.iter().any(|w| w.id == id))?;
     match forced {
         Some(k) => g.ways.iter().find(|w| w.kind == k),
-        None => g.ways.first(),
+        None => best_for(g, need),
     }
+}
+
+/// The TV's best way that does `need`, by `RANKING`: one whose own `can` has it (an AirPlay speaker shows no screen);
+/// "audio" is done by every way that mirrors, and by AirPlay's sound.
+pub fn best_for<'a>(g: &'a Group, need: &str) -> Option<&'a Entry> {
+    let order = RANKING
+        .iter()
+        .find(|(n, _)| *n == need)
+        .map_or(&[][..], |(_, o)| *o);
+    order
+        .iter()
+        .find_map(|k| g.ways.iter().find(|w| w.kind == *k && does(w, need)))
+}
+
+/// Whether a way does `need`: its kind is ranked for it and its `can` says so; for this computer's sound alone a way
+/// that mirrors does it too (Luch and Cast Streaming send the sound without the picture; Miracast does not).
+fn does(w: &Entry, need: &str) -> bool {
+    let ranked = RANKING
+        .iter()
+        .any(|(n, kinds)| *n == need && kinds.contains(&w.kind));
+    ranked && (w.can.contains(&need) || (need == "audio" && w.can.contains(&"mirror")))
+}
+
+/// The way `Mirror(id)` takes for `need` ("mirror", or "audio" for this computer's sound alone): a way named by its
+/// own id (one of `transports`, chosen by hand) when it does that, otherwise the TV's best way that does.
+pub fn mirror_way<'a>(g: &'a Group, id: &str, need: &str) -> Option<&'a Entry> {
+    g.ways
+        .iter()
+        .skip(1)
+        .find(|w| w.id == id && does(w, need))
+        .or_else(|| best_for(g, need))
 }
 
 /// A row of `Devices`: what a front-end needs to show the TV and offer what it can do: what its best way can, and
@@ -286,6 +363,8 @@ pub fn describe(g: &Group) -> Value {
         "address": best.address,
         "kind": best.kind.as_str(),
         "can": can,
+        // The way mirroring takes here, when it is another than the row's own (a DLNA TV that is a Miracast sink too).
+        "mirror": best_for(g, "mirror").map(|w| w.kind.as_str()),
         "control_ms": best.kind.control_ms(),
         "transports": g.ways.iter().map(way).collect::<Vec<_>>(),
     });
@@ -593,6 +672,9 @@ pub async fn play(
             "{}: an AirPlay device plays links through its pairing",
             d.name
         )),
+        Control::Mice => {
+            Err("a Miracast sink shows only a mirrored screen: Mirror it instead".into())
+        }
     }
 }
 

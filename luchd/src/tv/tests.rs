@@ -89,18 +89,22 @@ fn one_row_per_tv_with_the_best_way_first() {
     let tv = groups.iter().find(|g| g.ways[0].id == "luch-a").unwrap();
     let kinds: Vec<Kind> = tv.ways.iter().map(|w| w.kind).collect();
     assert_eq!(kinds, [Kind::Luch, Kind::Cast, Kind::Dlna]);
-    assert_eq!(pick(&groups, "luch-a", None).unwrap().id, "luch-a");
+    assert_eq!(pick(&groups, "luch-a", None, "media").unwrap().id, "luch-a");
     // The hidden choice: any id of the TV, any of its ways.
     assert_eq!(
-        pick(&groups, "dlna:a", Some(Kind::Cast)).unwrap().id,
+        pick(&groups, "dlna:a", Some(Kind::Cast), "media")
+            .unwrap()
+            .id,
         "cast:a"
     );
     assert_eq!(
-        pick(&groups, "luch-a", Some(Kind::Dlna)).unwrap().id,
+        pick(&groups, "luch-a", Some(Kind::Dlna), "media")
+            .unwrap()
+            .id,
         "dlna:a"
     );
-    assert!(pick(&groups, "dlna:b", Some(Kind::Luch)).is_none());
-    assert!(pick(&groups, "nobody", None).is_none());
+    assert!(pick(&groups, "dlna:b", Some(Kind::Luch), "media").is_none());
+    assert!(pick(&groups, "nobody", None, "media").is_none());
     let d = describe(tv);
     assert_eq!(d["kind"], "luch");
     assert_eq!(d["transports"].as_array().unwrap().len(), 3);
@@ -117,6 +121,146 @@ fn one_row_per_tv_with_the_best_way_first() {
     let lone = describe(groups.iter().find(|g| g.ways[0].id == "dlna:b").unwrap());
     assert_eq!(lone["kind"], "dlna");
     assert!(!lone["can"].as_array().unwrap().contains(&json!("mirror")));
+    assert_eq!(lone["mirror"], Value::Null);
+}
+
+#[test]
+fn mirroring_and_media_each_take_their_best_way() {
+    let groups = group([
+        entry(Kind::Dlna, "dlna:a", "192.168.1.40"),
+        entry(Kind::Miracast, "miracast:a", "192.168.1.40"),
+        entry(Kind::Miracast, "miracast:pc", "192.168.1.42"),
+    ]);
+    assert_eq!(groups.len(), 2, "{groups:?}");
+    // The TV keeps its DLNA row: files go there, the screen goes over Miracast.
+    assert_eq!(pick(&groups, "dlna:a", None, "media").unwrap().id, "dlna:a");
+    assert_eq!(
+        pick(&groups, "dlna:a", None, "mirror").unwrap().id,
+        "miracast:a"
+    );
+    let tv = describe(groups.iter().find(|g| g.ways[0].id == "dlna:a").unwrap());
+    assert_eq!(
+        (tv["kind"].as_str(), tv["mirror"].as_str()),
+        (Some("dlna"), Some("miracast"))
+    );
+    // A computer that is only a Miracast sink: a row that mirrors and plays nothing.
+    assert_eq!(
+        pick(&groups, "miracast:pc", None, "mirror").unwrap().id,
+        "miracast:pc"
+    );
+    assert!(pick(&groups, "miracast:pc", None, "media").is_none());
+    // With Luch on the same TV, Luch mirrors.
+    let both = group([
+        entry(Kind::Miracast, "miracast:b", "192.168.1.43"),
+        entry(Kind::Luch, "luch-b", "192.168.1.43"),
+    ]);
+    assert_eq!(
+        pick(&both, "miracast:b", None, "mirror").unwrap().id,
+        "luch-b"
+    );
+    // Mirror by a way's own id takes that way (the per-way menu); by the row's id, the best one.
+    assert_eq!(
+        mirror_way(&both[0], "miracast:b", "mirror").unwrap().id,
+        "miracast:b"
+    );
+    assert_eq!(mirror_way(&both[0], "luch-b", "mirror").unwrap().id, "luch-b");
+    // A Cast TV that is a MICE sink too: its transports say so, with what each way does.
+    let cast = group([
+        entry(Kind::Cast, "cast:c", "192.168.1.44"),
+        entry(Kind::Miracast, "miracast:c", "192.168.1.44"),
+    ]);
+    let row = describe(&cast[0]);
+    // Cast Streaming mirrors before Miracast; the MICE way stays there to pick by hand.
+    assert_eq!(
+        (row["kind"].as_str(), row["mirror"].as_str()),
+        (Some("cast"), Some("cast"))
+    );
+    assert_eq!(
+        row["transports"][1],
+        serde_json::json!({"kind": "miracast", "id": "miracast:c", "can": ["mirror"], "control_ms": 100})
+    );
+    assert_eq!(row["transports"][0]["can"][0], "mirror");
+    assert_eq!(mirror_way(&cast[0], "cast:c", "mirror").unwrap().id, "cast:c");
+    assert_eq!(
+        mirror_way(&cast[0], "miracast:c", "mirror").unwrap().id,
+        "miracast:c"
+    );
+    // A way that does not mirror, named by hand, falls back to the best one that does.
+    assert_eq!(
+        mirror_way(&groups[0], "dlna:a", "mirror").unwrap().id,
+        "miracast:a"
+    );
+    // The mirroring ranking: Luch, Cast Streaming, Miracast, then AirPlay; DLNA mirrors nothing yet. Every kind that
+    // mirrors is in it.
+    let mirror = RANKING.iter().find(|(n, _)| *n == "mirror").unwrap().1;
+    assert_eq!(
+        mirror,
+        [Kind::Luch, Kind::Cast, Kind::Miracast, Kind::AirPlay, Kind::Dlna]
+    );
+    for k in [Kind::Luch, Kind::Cast, Kind::AirPlay, Kind::Dlna, Kind::Miracast] {
+        if k.can().contains(&"mirror") {
+            assert!(mirror.contains(&k), "{k:?}");
+        }
+    }
+}
+
+#[test]
+fn mirroring_and_sound_take_each_tvs_best_way_in_the_ranking() {
+    let airplay = |id: &str, address: &str| entry(Kind::AirPlay, id, address);
+    let speaker = |id: &str, address: &str| Entry {
+        can: vec!["audio", "volume"],
+        screen: false,
+        ..entry(Kind::AirPlay, id, address)
+    };
+    // An AirPlay 2 TV that is a Miracast sink too: Miracast shows the screen (AirPlay's lead is longer), AirPlay
+    // takes the sound alone, and either can be named by hand.
+    let tv = group([
+        airplay("airplay:a", "192.168.1.50"),
+        entry(Kind::Miracast, "miracast:a", "192.168.1.50"),
+    ]);
+    assert_eq!(tv.len(), 1);
+    assert_eq!(tv[0].ways[0].id, "airplay:a", "AirPlay names the row: it plays links");
+    assert_eq!(mirror_way(&tv[0], "airplay:a", "mirror").unwrap().id, "miracast:a");
+    assert_eq!(mirror_way(&tv[0], "airplay:a", "audio").unwrap().id, "airplay:a");
+    // Miracast sends no sound alone: named by hand for it, the best way that does takes it.
+    assert_eq!(mirror_way(&tv[0], "miracast:a", "audio").unwrap().id, "airplay:a");
+    assert_eq!(
+        describe(&tv[0])["mirror"],
+        "miracast",
+        "Devices says which way mirroring takes"
+    );
+    // With Google Cast as well, Cast Streaming takes both; a Luch receiver at the address takes everything.
+    let cast = group([
+        airplay("airplay:b", "192.168.1.51"),
+        entry(Kind::Miracast, "miracast:b", "192.168.1.51"),
+        entry(Kind::Cast, "cast:b", "192.168.1.51"),
+    ]);
+    assert_eq!(cast[0].ways[0].id, "cast:b");
+    assert_eq!(mirror_way(&cast[0], "cast:b", "mirror").unwrap().id, "cast:b");
+    assert_eq!(mirror_way(&cast[0], "cast:b", "audio").unwrap().id, "cast:b");
+    // AirPlay named by hand ("Other ways…") is taken for both.
+    assert_eq!(mirror_way(&cast[0], "airplay:b", "mirror").unwrap().id, "airplay:b");
+    assert_eq!(mirror_way(&cast[0], "airplay:b", "audio").unwrap().id, "airplay:b");
+    let luch = group([
+        airplay("airplay:c", "192.168.1.52"),
+        entry(Kind::Cast, "cast:c", "192.168.1.52"),
+        entry(Kind::Luch, "luch-c", "192.168.1.52"),
+    ]);
+    for need in ["mirror", "audio"] {
+        assert_eq!(mirror_way(&luch[0], "luch-c", need).unwrap().id, "luch-c");
+    }
+    // A speaker shows no screen: sound only, and the row says so.
+    let alone = group([speaker("airplay:d", "192.168.1.53")]);
+    assert!(mirror_way(&alone[0], "airplay:d", "mirror").is_none());
+    assert_eq!(mirror_way(&alone[0], "airplay:d", "audio").unwrap().id, "airplay:d");
+    assert_eq!(describe(&alone[0])["screen"], false);
+    // A DLNA TV shows nothing and plays no sound alone.
+    let dlna = group([entry(Kind::Dlna, "dlna:e", "192.168.1.54")]);
+    assert!(mirror_way(&dlna[0], "dlna:e", "mirror").is_none());
+    assert!(mirror_way(&dlna[0], "dlna:e", "audio").is_none());
+    // Links: Luch, Cast, AirPlay, then DLNA.
+    let media = RANKING.iter().find(|(n, _)| *n == "media").unwrap().1;
+    assert_eq!(media, [Kind::Luch, Kind::Cast, Kind::AirPlay, Kind::Dlna]);
 }
 
 #[tokio::test]
@@ -1016,6 +1160,8 @@ mod cast_mirroring {
 #[tokio::test]
 async fn tvs_play_through_the_dbus_api() {
     use zbus::Connection;
+    // No Wi-Fi Direct sightings from another test in this list.
+    let _seen = crate::p2p::sightings::TEST_LOCK.lock().await;
     let Ok(client) = Connection::session().await else {
         eprintln!("no session bus: skipped");
         return;

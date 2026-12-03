@@ -47,11 +47,22 @@ Chromecasts and Google TVs (mDNS `_googlecast._tcp` through Avahi, ids `cast:<id
 M-SEARCH for `MediaRenderer:1` at start, every minute and on `Refresh`, ids `dlna:<UDN>`). A TV is one row whatever
 it speaks: the ways that share an address are put together, and the best one names the row and is used, Luch first,
 then Cast, then DLNA. `Devices` tells the kind and every way; the `transport` option of `Cast` picks another one.
+Miracast sinks are rows too, and only mirror ([miracast.md](miracast.md)): on the network (MS-MICE, mDNS
+`_display._tcp`, ids `miracast:<container_id>`) and over Wi-Fi Direct (heard by `Find("miracast")`, ids
+`miracast:<its P2P address>`, [wifi-direct.md](wifi-direct.md)). A TV both ways is one row; `Mirror` tries MS-MICE
+(no radio change) and goes on to Wi-Fi Direct by itself when MICE cannot reach the sink (not after a PIN asked for or
+a Deny); `MirrorFailed` then names both ways' reasons. A way named by its own id is used alone.
 
-Such a TV plays media and photos (the first picture), with subtitles where it reads them. A TV with Google Cast also
-mirrors the screen (`Mirror`, Cast Streaming: [other-tvs.md](other-tvs.md)); a DLNA one cannot. Neither shows
-documents or opens its YouTube app from here, and `Connect` fails with `NotSupported` (`Mirror` and `Cast` reach it
-without connecting). Its state comes
+Such a TV plays media and photos (the first picture), with subtitles where it reads them; it cannot show documents
+or open its YouTube app from here, and `Connect` fails with `NotSupported` (`Mirror` and `Cast` reach it without
+connecting). `Mirror` goes over the TV's best way that mirrors (`mirror` in `Devices`: Cast Streaming, then
+Miracast, then AirPlay, [other-tvs.md](other-tvs.md); the `audio` source goes over Cast or AirPlay, not Miracast);
+without one it fails with `NotSupported`. A Miracast sink set to ask for a PIN is paired like a Luch receiver:
+`Mirror` (or `Connect`) fails with "... asks for pairing ...", `Pairing` says `"digits": 8`, `Pair(id, pin)` with the
+8 digits it shows, then `Mirror` again ([miracast.md](miracast.md#a-sink-that-asks-for-a-pin)). Over Wi-Fi Direct
+`Mirror` returns at once and the group is made meanwhile (up to a minute while the TV asks "Allow?"): its steps come
+as `MirrorProgress`, a failure as `MirrorFailed`, and the row counts as mirroring (`StopMirror` ends the attempt). One
+TV at a time that way. A cast TV's state comes
 as `media_state` in `MediaState`/`MediaStateChanged` like a Luch receiver's, polled once a second over DLNA. Its
 volume can be set with `SetVolume` while it plays for us.
 
@@ -117,17 +128,20 @@ Returns every known receiver as a tuple:
 ### `Devices() → s`
 
 Every row of `Receivers` as JSON, with how luchd reaches it: `id`, `name`, `model`, `address`, `kind` (`luch`,
-`cast`, `dlna`, `airplay`: the way used), `can` (what that way does: `mirror`, `media`, `photo`, `doc`, `apps`,
-`volume`, `subs`, `rate`, and `audio`: this computer's sound over AirPlay, also on a row whose other way names it;
-`mirror` likewise when another way, AirPlay, shows the screen), `control_ms` (about how long a command takes to show
-on the TV), `transports` (every way to this TV, best first, as `{"kind","id","can","control_ms"}`: what each would do
-when picked by hand), and `"screen": false` on a device without a screen (a HomePod, an AirPort, an AirPlay speaker:
-its `can` has no `mirror`, `media` or `photo`; TVs have no `screen` field). The apps show each way with its icon and
-a line from `assets/transports/` (`ways.json`), and a row without a screen as a speaker.
+`cast`, `dlna`, `airplay`, `miracast`: the way used; a TV heard only over Wi-Fi Direct has the address
+`p2p:<its address>`), `can` (what that way does: `mirror`, `media`, `photo`, `doc`, `apps`, `volume`, `subs`, `rate`,
+and `audio`: this computer's sound over AirPlay, also on a row whose other way names it; `mirror` likewise when
+another way shows the screen), `control_ms` (about how long a command takes to show on the TV), `mirror` (the kind of
+the way `Mirror` uses, or `null` when the TV cannot mirror; it may differ from `kind`), `transports` (every way to
+this TV, best first, as `{"kind","id","can","control_ms"}`: what each would do when picked by hand), and
+`"screen": false` on a device without a screen (a HomePod, an AirPort, an AirPlay speaker: its `can` has no
+`mirror`, `media` or `photo`; TVs have no `screen` field). `Mirror` with a way's own id from `transports` uses that
+way when it mirrors (a Cast or Luch TV that is a Miracast sink too). The apps show each way with its icon and a line
+from `assets/transports/` (`ways.json`), and a row without a screen as a speaker.
 
 ```json
 [{"id": "cast:1c4f…", "name": "Living room TV", "model": "Chromecast", "address": "192.168.1.41", "kind": "cast",
-  "can": ["mirror", "media", "photo", "volume", "subs", "rate"], "control_ms": 150,
+  "can": ["mirror", "media", "photo", "volume", "subs", "rate"], "control_ms": 150, "mirror": "cast",
   "transports": [{"kind": "cast", "id": "cast:1c4f…", "can": ["mirror", "media", "photo", "volume", "subs", "rate"], "control_ms": 150},
                  {"kind": "dlna", "id": "dlna:5f1c…", "can": ["media", "photo", "volume", "subs"], "control_ms": 600}]}]
 ```
@@ -146,7 +160,8 @@ once every 30 s; luchd climbs it once by itself a second after it starts.
 Climbs the discovery ladder; returns at once, progress comes as `FindProgress`. `mode`: `auto` (mDNS and the
 sweep of the LAN, then Bluetooth), `all` (then also sound and the camera, which need the person: the TV says its
 address when asked, the code is held up to the camera; and which TVs nearby offer a direct connection), or a
-comma-separated list of `mdns`, `scan`, `ble`, `sound`, `qr`, `direct` to try at once. A climb already running is left to finish. Invalid modes fail with `InvalidArgs`.
+comma-separated list of `mdns`, `scan`, `ble`, `sound`, `qr`, `direct`, `miracast` (Miracast TVs over Wi-Fi Direct,
+also part of `all`: the search takes the radio off its channel for a moment) to try at once. A climb already running is left to finish. Invalid modes fail with `InvalidArgs`.
 `luchctl find [mode]` (default `all`) prints what it tries.
 
 ### `FindStatus() → s`
@@ -167,6 +182,18 @@ for first (12 s). Returns at once with `{"leaves": "<the Wi-Fi network this comp
 come as `DirectChanged`. A TV not paired yet asks for pairing: `PairChanged` and `Pair` then use `key`'s 8 hex
 digits as the id. Fails at once without NetworkManager or Wi-Fi, while another one is under way, or while on a TV's
 network already. `luchctl direct [r]`.
+
+### `WifiDirect() → s`
+
+Wi-Fi Direct on this computer, for Miracast TVs ([wifi-direct.md](wifi-direct.md)), as JSON:
+`{"caps": {"find", "connect", "concurrency", "reasons", "hints"}, "up", "sinks"}`. `find` and `connect` name what
+does it (`"wpa_supplicant"`, `"wpa_supplicant+NetworkManager"`, `"NetworkManager"`) or are `null`; `reasons` say
+in words why not (no P2P in the driver, iwd, wpa_supplicant built without it, the Flatpak sandbox, no
+NetworkManager); `concurrency` is whether the Wi-Fi keeps its network while a group is up (`any-channel`,
+`same-channel`, `never`, `unknown`); `hints` what would make it better (wpa_supplicant's D-Bus policy, a firewall).
+`up` is the interface of a group up now; `sinks` the TVs heard lately with what their WFD IE says (`role`,
+`available`, `rtsp_port`, `max_mbps`, `hdcp`, `uibc`, `owner`: keeps its own group). Those TVs are also rows of
+`Devices` with kind `miracast`, beside the same TV's LAN row when it can be told. `luchctl wifi-direct`.
 
 ### `DirectOff() → s`
 
@@ -216,6 +243,9 @@ The code shown on a receiver that asked for pairing, as typed (six digits, space
 check it digit by digit and pin each other's certificate; returns the `welcome`, and the receiver is connected. A
 wrong code ends this pairing (the TV shows a new code on the next `Connect`). Errors read as they are meant to be
 shown: "wrong code …", "Living room TV refused the connection", "… ignores this computer for 59 min".
+
+For a Miracast sink (`Pairing` says `"digits": 8`) it is the PIN on the sink's screen; it returns
+`{"t":"pin","accepted":true}`, and the next `Mirror` uses the proved connection. A wrong PIN fails with "wrong PIN …".
 
 ### `Pairing(s id) → s`
 
@@ -345,7 +375,8 @@ Stops mirroring and tells the receiver (`stop`). The control channel stays open.
 
 ### `Stats(s id) → s`
 
-Live numbers as JSON, refreshed every second while mirroring, `{}` otherwise:
+Live numbers as JSON, refreshed every second while mirroring, `{}` otherwise. While a show over Wi-Fi Direct makes its
+group: `{"state": "connecting", "way": "wifi-direct", "step", "say"}` (as `MirrorProgress`).
 
 ```json
 {
@@ -375,6 +406,10 @@ Live numbers as JSON, refreshed every second while mirroring, `{}` otherwise:
   kept and served at its end.
 
 The same sender numbers are sent to the receiver (`sender_stats`) for its on-screen overlay.
+
+Mirroring to a Miracast sink, `receiver` holds the session instead: `way` (`miracast`), `sink`, `agent`, `mode`,
+`codec`, `sound`, `latency_mode`, `idr_requests`, `mbps`, `quirks`, `hdcp_offered`, `uibc_offered` and the stream's
+counters ([miracast.md](miracast.md#stats)).
 
 ### `Info(s id) → s`
 
@@ -622,9 +657,18 @@ extension does, once a login) and call `AnswerQuiet`.
 ### `MirrorFailed(s id, s reason)`
 
 A show ended on an error after `Mirror` had returned, for example the portal refusing the capture or the pipeline not
-linking. `reason` is what luchd writes to its log, in English, fit to show as details. One signal for each receiver
+linking, a Miracast TV over Wi-Fi Direct refusing or not answering, or its group lost mid-show. `reason` is what luchd
+writes to its log, in English, fit to show as details. One signal for each receiver
 that was in the show, after `ReceiversChanged` has reported it gone. It is not sent when a person or the receiver ended
 the show, and it does not replace the error of a call such as `Mirror`.
+
+### `MirrorProgress(s id, s state)`
+
+A show to a Miracast TV over Wi-Fi Direct on its way, between `Mirror` and its picture ([miracast.md](miracast.md#over-wi-fi-direct)).
+`state` is JSON: `{"step": "switching" | "looking" | "asking" | "allow" | "connecting", "say": the step in words}`
+("MICE didn't answer, trying Wi-Fi Direct…", "Looking for the TV…", "Asking the TV…", "Waiting for Allow on the TV", "Connecting…"), then `{"step": "on", "say"}` or `{"step":
+"failed", "reason"}`. The same step is in `Stats` meanwhile. luchctl prints the words; the GNOME menu shows them in the
+row and tells the TV's Allow.
 
 ### `ReceiversChanged()`
 

@@ -65,6 +65,7 @@ const IFACE = `<node>
     <signal name="FindProgress"><arg name="status" type="s"/></signal>
     <signal name="PairChanged"><arg name="id" type="s"/><arg name="state" type="s"/></signal>
     <signal name="DirectChanged"><arg name="status" type="s"/></signal>
+    <signal name="MirrorProgress"><arg name="id" type="s"/><arg name="state" type="s"/></signal>
     <signal name="QuietAsk"/>
   </interface>
 </node>`;
@@ -126,7 +127,7 @@ const T = RU ? {
     findHarder: 'Искать настойчивее (Bluetooth, звук, QR-код)',
     rungs: {mdns: 'сеть (mDNS)', scan: 'все адреса сети', ble: 'Bluetooth',
         sound: 'звук ТВ через микрофон — на ТВ выберите «Сказать адрес звуком»', qr: 'QR-код ТВ через камеру',
-        direct: 'ТВ, к которым можно подключиться напрямую'},
+        direct: 'ТВ, к которым можно подключиться напрямую', miracast: 'Miracast-ТВ по Wi-Fi Direct'},
     trying: what => `Ищу: ${what}…`,
     direct: 'Подключиться напрямую (Wi-Fi Direct)…',
     directTo: name => `Подключиться к ${name} напрямую (Wi-Fi Direct)…`,
@@ -141,6 +142,8 @@ const T = RU ? {
         pairing: 'сопряжение', asking: 'разрешите подключение на ТВ', joining: 'подключаюсь к сети ТВ',
         connecting: 'подключаюсь к ТВ'},
     directing: (name, step) => `Напрямую${name ? ` к ${name}` : ''}: ${step}…`,
+    mirrorSteps: {switching: 'MICE не ответил, пробую Wi-Fi Direct…', looking: 'Ищу ТВ…', asking: 'Спрашиваю ТВ…', allow: 'Ждём «Разрешить» на ТВ',
+        connecting: 'Подключаюсь…'},
     report: 'Сообщить о проблеме…',
     reporting: 'Собираю отчёт…',
     reportWhat: 'Что случилось?',
@@ -208,7 +211,8 @@ const T = RU ? {
     findHarder: 'Search harder (Bluetooth, sound, QR code)',
     rungs: {mdns: 'the network (mDNS)', scan: 'every address of the network', ble: 'Bluetooth',
         sound: 'the TV\u2019s sound through the microphone: on the TV, choose \u201cSay the address by sound\u201d',
-        qr: 'the TV\u2019s QR code through the camera', direct: 'TVs that connect directly'},
+        qr: 'the TV\u2019s QR code through the camera', direct: 'TVs that connect directly',
+        miracast: 'Miracast TVs over Wi-Fi Direct'},
     trying: what => `Looking: ${what}…`,
     direct: 'Connect directly (Wi-Fi Direct)…',
     directTo: name => `Connect directly to ${name} (Wi-Fi Direct)…`,
@@ -223,6 +227,8 @@ const T = RU ? {
         pairing: 'pairing', asking: 'allow the connection on the TV', joining: 'joining the TV\u2019s network',
         connecting: 'connecting to the TV'},
     directing: (name, step) => `Directly${name ? ` to ${name}` : ''}: ${step}…`,
+    mirrorSteps: {switching: 'MICE didn\u2019t answer, trying Wi-Fi Direct\u2026', looking: 'Looking for the TV\u2026', asking: 'Asking the TV\u2026', allow: 'Waiting for Allow on the TV',
+        connecting: 'Connecting\u2026'},
     report: 'Report a problem…',
     reporting: 'Collecting the report…',
     reportWhat: 'What happened?',
@@ -274,6 +280,17 @@ function directLine(json, t) {
     return step ? t.directing(s.name ?? '', step) : null;
 }
 
+/** Where a show over Wi-Fi Direct stands (MirrorProgress JSON), in words; null once it shows or failed. */
+function progressLine(json, t) {
+    let s;
+    try {
+        s = JSON.parse(json);
+    } catch (e) {
+        return null;
+    }
+    return t.mirrorSteps[s?.step] ?? null;
+}
+
 /** A refusal in plain words with what to do (plain.js); nothing when the person cancelled it themselves. */
 function tell(title, e) {
     const text = plainProblem(reason(e), RU);
@@ -286,13 +303,18 @@ function asksForPairing(text) {
     return /asks for pairing/.test(text);
 }
 
+// Whose code it is: the id in the refusal's `luchctl pair <id>` (a Miracast sink's own id under a TV's row).
+function pairingId(text) {
+    return /`luchctl pair ([^`]+)`/.exec(text)?.[1] ?? null;
+}
+
 // The code from the TV, typed in a small dialog; null when cancelled.
-function askCode(name) {
+function askCode(name, digits = 6) {
     const dialog = new ModalDialog.ModalDialog({destroyOnClose: true});
     const box = new St.BoxLayout({vertical: true, style: 'spacing: 12px; min-width: 320px;'});
     box.add_child(new St.Label({text: T.codeTitle(name), style: 'font-weight: bold; font-size: 1.2em;'}));
     box.add_child(new St.Label({text: T.codeHint}));
-    const entry = new St.Entry({can_focus: true, hint_text: '123 456', style: 'font-size: 1.6em;'});
+    const entry = new St.Entry({can_focus: true, hint_text: digits === 8 ? '1234 5678' : '123 456', style: 'font-size: 1.6em;'});
     box.add_child(entry);
     dialog.contentLayout.add_child(box);
     return new Promise(resolve => {
@@ -420,10 +442,10 @@ function showFile(path) {
         });
 }
 
-/** A TV without the Luch app (luchd's "cast:", "dlna:" and "airplay:" ids): it plays files or sound, it cannot sleep
- * or show documents. */
+/** A TV without the Luch app (luchd's "cast:", "dlna:", "airplay:" and "miracast:" ids): it cannot sleep or show a
+ * presentation. */
 function isTv(id) {
-    return /^(cast|dlna|airplay):/.test(id);
+    return /^(cast|dlna|airplay|miracast):/.test(id);
 }
 
 /** An AirPlay speaker, TV or Mac: it takes this computer's sound; an Apple TV or an AirPlay 2 TV also this screen
@@ -432,8 +454,13 @@ function isAirPlay(id) {
     return /^airplay:/.test(id);
 }
 
-/** Whether a row can show this screen: a Luch receiver, a TV with Google Cast (Cast Streaming) or AirPlay; DLNA
- * cannot. */
+/** A Miracast sink: it mirrors the screen and nothing else (no files, no sound alone). */
+function isMiracast(id) {
+    return /^miracast:/.test(id);
+}
+
+/** Whether a row can show this screen: a Luch receiver, a TV with Google Cast (Cast Streaming), a Miracast sink or
+ * an AirPlay TV; DLNA cannot. */
 function canMirror(id) {
     return !/^dlna:/.test(id);
 }
@@ -532,6 +559,7 @@ class LuchToggle extends QuickMenuToggle {
         this._finding = null; // what the discovery ladder is trying, from FindProgress
         this._direct = {offers: [], leaves: null}; // TVs that offer a direct connection (DirectOffers)
         this._directState = {step: 'idle'}; // where a direct connection stands (DirectChanged)
+        this._progress = new Map(); // id -> where a show over Wi-Fi Direct stands (MirrorProgress JSON)
         this._group = null; // the group playing (Stats' group part), null when none
         this._delayItem = null; // its "how far behind" line, refreshed every second
         this._receiving = null; // luch-recv's service: true on, false off, null not installed (no switch)
@@ -560,6 +588,7 @@ class LuchToggle extends QuickMenuToggle {
                 this._render(null);
             });
             this._directId = proxy.connectSignal('DirectChanged', (_p, _sender, [status]) => this._onDirect(status));
+            this._progressId = proxy.connectSignal('MirrorProgress', (_p, _s, [id, state]) => this._onProgress(id, state));
             proxy.DirectStatusAsync().then(([status]) => {
                 this._directState = JSON.parse(status);
             }).catch(() => {}); // an older luchd
@@ -591,7 +620,7 @@ class LuchToggle extends QuickMenuToggle {
         if (state.step === 'allow') {
             Main.notify(T.allowOnTv(name), '');
         } else if (state.step === 'code') {
-            const code = await askCode(name);
+            const code = await askCode(name, state.digits);
             if (code === null)
                 return;
             this._typing.add(id);
@@ -624,6 +653,21 @@ class LuchToggle extends QuickMenuToggle {
             tell(T.failed(name), s.reason ?? '');
         else if (s.step === 'back')
             Main.notify(T.title, s.note ?? '');
+        this._render(null);
+    }
+
+    // A show over Wi-Fi Direct on its way: its row says the step; the TV's "Allow?" and a failure are told.
+    _onProgress(id, json) {
+        const s = JSON.parse(json);
+        const name = this._rows.find(r => r[0] === id)?.[1] ?? T.title;
+        if (progressLine(json, T))
+            this._progress.set(id, json);
+        else
+            this._progress.delete(id);
+        if (s.step === 'allow')
+            Main.notify(T.allowOnTv(name), '');
+        else if (s.step === 'failed')
+            tell(T.failed(name), s.reason ?? '');
         this._render(null);
     }
 
@@ -777,7 +821,8 @@ class LuchToggle extends QuickMenuToggle {
                 sub.icon.icon_name = 'media-playback-start-symbolic';
             else
                 sub.icon.gicon = WaysMenu.icon(view.way) ?? ICON;
-            sub.label.text = [name, model, isMirroring ? T.mirroringNow : ''].filter(Boolean).join(' · ');
+            const step = isMirroring && this._progress.has(id) ? progressLine(this._progress.get(id), T) : null;
+            sub.label.text = [name, model, isMirroring ? step ?? T.mirroringNow : ''].filter(Boolean).join(' · ');
             WaysMenu.addBadges(sub, view);
             const ways = () => WaysMenu.addWays(sub.menu, view, W, kind => this._pickWay(id, kind));
             const add = (label, fn) => sub.menu.addAction(label, this._guarded(id, name, fn));
@@ -800,13 +845,16 @@ class LuchToggle extends QuickMenuToggle {
                 add(T.monitor, () => this._mirror(id, 'monitor'));
                 add(T.window, () => this._mirror(id, 'window'));
                 add(T.extend, () => this._mirror(id, 'virtual'));
-                add(T.audio, () => this._mirror(id, 'audio'));
+                if (!isMiracast(id))
+                    add(T.audio, () => this._mirror(id, 'audio'));
             }
-            add(T.sendFile, async () => {
-                const files = await chooseFiles(T.chooseFiles);
-                if (files.length > 0)
-                    await this._proxy.CastAsync(id, files, Ways.castOptions(view));
-            });
+            if (!isMiracast(id)) {
+                add(T.sendFile, async () => {
+                    const files = await chooseFiles(T.chooseFiles);
+                    if (files.length > 0)
+                        await this._proxy.CastAsync(id, files, Ways.castOptions(view));
+                });
+            }
             // A presentation needs the receiver's document view, which TVs without Luch do not have.
             if (!isTv(id)) {
                 add(T.present, async () => {
@@ -1092,7 +1140,7 @@ class LuchToggle extends QuickMenuToggle {
     _guarded(id, name, fn) {
         return () => fn().catch(e => {
             if (asksForPairing(reason(e))) {
-                this._afterPairing.set(id, fn);
+                this._afterPairing.set(pairingId(reason(e)) ?? id, fn);
                 return;
             }
             logError(e, 'Luch');
@@ -1162,6 +1210,8 @@ class LuchToggle extends QuickMenuToggle {
             this._proxy.disconnectSignal(this._findId);
         if (this._directId)
             this._proxy.disconnectSignal(this._directId);
+        if (this._progressId)
+            this._proxy.disconnectSignal(this._progressId);
         if (this._quietId)
             this._proxy.disconnectSignal(this._quietId);
         if (this._propId)

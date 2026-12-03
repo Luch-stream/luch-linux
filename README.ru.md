@@ -75,6 +75,9 @@ luchd по HTTPS (см. `docs/dbus.ru.md`), примите локальный с
 и *отправить* (cast): приёмник играет их сам, в их собственном качестве, как Chromecast (см. **Использование**).
 Телевизор с Google Cast без приложения Луча тоже повторяет экран, как вкладка Chrome (Cast Streaming, около 100 мс
 плюс задержка самого ТВ; `luchctl delay` пробует меньше).
+ТВ и адаптеры с Miracast тоже показывают экран (`docs/miracast.md`): по Wi-Fi Direct, как это делает большинство ТВ
+(Samsung, LG; находятся через `luchctl find miracast`, в первый раз ТВ спросит «Разрешить?»), или по сети (MS-MICE:
+«Беспроводной дисплей» Windows, некоторые ТВ и адаптеры).
 Колонки и телевизоры AirPlay, Apple TV и Mac тоже в списке и играют звук этого компьютера
 (`luchctl mirror <r> audio`), по одной или несколько в такт; Apple TV и телевизоры с AirPlay 2 (LG, Samsung, Sony,
 Vizio) ещё и показывают этот экран (`luchctl mirror <r>`) и играют отправленные видео и ссылки; про устройства, которым
@@ -184,6 +187,8 @@ luchctl refresh                           # немедленная сверка;
 luchctl find                              # mDNS не доходит: все адреса сети, Bluetooth, звук ТВ, его QR-код
 luchctl add 192.168.1.20                  # приёмник по адресу или QR-ссылке
 luchctl direct "Living room TV"           # общей сети нет: войти в Wi-Fi самого ТВ (с разрешения на ТВ), потом назад
+luchctl wifi-direct                       # может ли этот компьютер достать ТВ с Miracast по Wi-Fi Direct, и если нет, почему
+luchctl find miracast                     # ТВ с Miracast по Wi-Fi Direct (на ТВ должен быть открыт «Screen Mirroring»)
 luchctl mirror                            # режим fast; имя приёмника можно не указывать, если он один
 luchctl mirror "XGIMI MoGo 4 Laser" window # или monitor | window | virtual
 luchctl stats                             # задержка, fps, битрейт в реальном времени
@@ -311,6 +316,11 @@ Flatpak Луча, а после пароля — плагин для Decky Loade
   (гостиницы, гостевой Wi-Fi), `luchctl direct` (или «Подключиться напрямую» в меню) просит ТВ по Bluetooth создать
   свою сеть Wi-Fi Direct и подключается к ней на время показа; ноутбук на это время уходит из своей сети Wi-Fi
   (Ethernet остаётся) и возвращается, когда сеанс закончится, или по `luchctl direct off`. Нужен NetworkManager.
+- ТВ с Miracast не находятся (`luchctl find miracast`): `luchctl wifi-direct` простыми словами скажет, чего не хватает
+  (драйвер без Wi-Fi Direct, iwd, D-Bus-политика wpa_supplicant, файрвол); список проверок в
+  [docs/wifi-direct.md](docs/wifi-direct.md). Показ на такой ТВ: `luchctl mirror <ТВ>` говорит каждый шаг (Asking the
+  TV…, Waiting for Allow on the TV, Connecting…); так — один ТВ за раз, а Wi-Fi ноутбука остаётся в своей сети, где
+  карта это умеет.
 - `fast` падает с «needs CAP_SYS_ADMIN»: повторите `setcap` (переустановка его сбрасывает).
 - Логи: `journalctl --user -u luchd -f`. `LUCH_PROBE=1` в окружении службы выводит задержку по этапам.
 

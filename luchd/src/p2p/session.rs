@@ -1,0 +1,263 @@
+//! Miracast over Wi-Fi Direct: a group with the TV (mod.rs) as the way to a sink for the WFD session (tv/wfd). Once
+//! the group is up the TV is the one that connects: to the RTSP port our WFD IE named, on our address in the group.
+//! From there the session is the one MS-MICE gets.
+//!
+//! One such session at a time, from the first step to the group's end: the radio has room for one group, and a
+//! direct connection to a Luch receiver (direct/) waits until it is over.
+
+use std::{
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use futures_util::future::BoxFuture;
+use tokio::{net::TcpListener, time::Interval};
+
+use super::{nm, sightings, Link, P2p, Role, Sink, Step, Want};
+use crate::tv::wfd::{self, proto::Ours, Opened, Reach};
+
+/// How long the TV, and its person answering "Allow?", may take to let us in.
+pub const ALLOW_WITHIN: Duration = Duration::from_secs(60);
+/// The search for a TV not heard lately.
+const LOOK_FOR: Duration = Duration::from_secs(10);
+/// As the group owner: the TV's DHCP lease from us.
+const LEASE_WITHIN: Duration = Duration::from_secs(20);
+/// How often the group is looked at during the session.
+const WATCH: Duration = Duration::from_millis(500);
+
+/// What a Mirror over Wi-Fi Direct is doing, in the person's words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Say {
+    /// The same TV over MS-MICE could not be reached: Wi-Fi Direct instead.
+    Switching,
+    /// The TV was not heard lately: a search.
+    Looking,
+    /// GO negotiation, or joining the TV's group.
+    Asking,
+    /// The TV is quiet or said "not now": it shows "Allow?" to its person.
+    Allow,
+    /// The group is up: addresses, then the TV's RTSP connection and the session.
+    Connecting,
+}
+
+impl Say {
+    pub fn of(s: Step) -> Say {
+        match s {
+            Step::Negotiating | Step::Joining => Say::Asking,
+            Step::Waiting | Step::Asking => Say::Allow,
+            Step::Addressing => Say::Connecting,
+        }
+    }
+
+    /// The step's name for front-ends (MirrorProgress).
+    pub fn step(self) -> &'static str {
+        match self {
+            Say::Switching => "switching",
+            Say::Looking => "looking",
+            Say::Asking => "asking",
+            Say::Allow => "allow",
+            Say::Connecting => "connecting",
+        }
+    }
+
+    pub fn words(self) -> &'static str {
+        match self {
+            Say::Switching => "MICE didn't answer, trying Wi-Fi Direct…",
+            Say::Looking => "Looking for the TV…",
+            Say::Asking => "Asking the TV…",
+            Say::Allow => "Waiting for Allow on the TV",
+            Say::Connecting => "Connecting…",
+        }
+    }
+}
+
+/// The TV a session over Wi-Fi Direct is with, while there is one.
+static HELD: Mutex<Option<String>> = Mutex::new(None);
+
+/// The TV of the session over Wi-Fi Direct under way, from its first step to its group's end.
+pub fn held() -> Option<String> {
+    HELD.lock().unwrap().clone()
+}
+
+/// The radio, held for one session; let go when dropped.
+pub struct Claim(String);
+
+impl Claim {
+    pub fn take(tv: &str) -> Result<Claim, String> {
+        let mut h = HELD.lock().unwrap();
+        if let Some(other) = h.as_deref() {
+            return Err(format!(
+                "this computer is showing over Wi-Fi Direct to {other} already: its Wi-Fi has room for one TV that way"
+            ));
+        }
+        *h = Some(tv.to_string());
+        Ok(Claim(tv.to_string()))
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        let mut h = HELD.lock().unwrap();
+        if h.as_deref() == Some(self.0.as_str()) {
+            *h = None;
+        }
+    }
+}
+
+/// Why a TV could not be shown on either way, each way's reason in words.
+pub fn both_failed(mice: &str, p2p: &str) -> String {
+    format!("over MS-MICE: {mice}; over Wi-Fi Direct: {p2p}")
+}
+
+/// The sink a row id names: heard lately, else searched for now.
+pub async fn sink_for(
+    p2p: &P2p,
+    id: &str,
+    say: &(dyn Fn(Say) + Send + Sync),
+) -> Result<Sink, String> {
+    if let Some(s) = sightings::by_id(id) {
+        return Ok(s);
+    }
+    say(Say::Looking);
+    let sinks = p2p.find(LOOK_FOR).await?;
+    sightings::note(&sinks);
+    sightings::by_id(id).ok_or_else(|| {
+        format!(
+            "{id} is not heard over Wi-Fi Direct now: open screen mirroring on the TV, then try again"
+        )
+    })
+}
+
+/// A Miracast session over Wi-Fi Direct up to PLAY: the radio claimed, the group with `sink` made (its steps to
+/// `say`), our RTSP port open on it, the TV's connection taken and the stream agreed. Nothing is left behind when it
+/// fails: the group is removed and the radio let go.
+pub async fn open(
+    p2p: Arc<P2p>,
+    sink: &Sink,
+    want: &Want,
+    ours: &Ours,
+    say: &(dyn Fn(Say) + Send + Sync),
+) -> Result<Opened, String> {
+    let claim = Claim::take(&sink.name)?;
+    // Each step said once: "waiting" and "asking" are one thing for the person.
+    let last = Mutex::new(None);
+    let step = |s: Step| {
+        eprintln!("[luchd] p2p: {}: {}", sink.name, s.as_str());
+        let s = Say::of(s);
+        if last.lock().unwrap().replace(s) != Some(s) {
+            say(s);
+        }
+    };
+    let link = p2p.connect(sink, want, &step).await?;
+    let group = match Group::new(p2p.clone(), link.clone(), want.rtsp_port, claim).await {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("[luchd] p2p: {}", p2p.close(&link).await);
+            return Err(e);
+        }
+    };
+    wfd::open(Box::new(group), ours, &sink.name).await
+}
+
+/// A group with a TV, as the way to it for the WFD session.
+pub struct Group {
+    p2p: Arc<P2p>,
+    link: Link,
+    /// The TV's address in the group.
+    sink: Ipv4Addr,
+    listener: Option<TcpListener>,
+    port: u16,
+    watch: Interval,
+    up: bool,
+    _claim: Claim,
+}
+
+impl Group {
+    /// Our RTSP port opened on the group at once (the TV connects as soon as it has an address; until we accept, its
+    /// connection waits in the listener's queue), then the TV's address: as a client the owner's, as the owner the
+    /// one it took from our DHCP.
+    async fn new(p2p: Arc<P2p>, link: Link, port: u16, claim: Claim) -> Result<Group, String> {
+        let listener = TcpListener::bind((link.ours, port))
+            .await
+            .map_err(|e| format!("RTSP port {port} on {} ({}): {e}", link.iface, link.ours))?;
+        let sink = match link.role {
+            Role::Client => link.peer,
+            Role::Owner => p2p.peer(&link, LEASE_WITHIN).await,
+        }
+        .ok_or_else(|| {
+            format!(
+                "{} joined the group but took no address from this computer within {} s: a firewall may block \
+                 DHCP on {} (docs/wifi-direct.md)",
+                link.sink.name,
+                LEASE_WITHIN.as_secs(),
+                link.iface
+            )
+        })?;
+        eprintln!(
+            "[luchd] p2p: waiting for {} at {sink} on {}:{port}",
+            link.sink.name, link.ours
+        );
+        let mut watch = tokio::time::interval(WATCH);
+        watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        Ok(Group {
+            p2p,
+            link,
+            sink,
+            listener: Some(listener),
+            port,
+            watch,
+            up: true,
+            _claim: claim,
+        })
+    }
+}
+
+impl Reach for Group {
+    fn sink(&self) -> IpAddr {
+        IpAddr::V4(self.sink)
+    }
+
+    fn local(&self) -> IpAddr {
+        IpAddr::V4(self.link.ours)
+    }
+
+    fn rtsp_port(&self) -> u16 {
+        self.port
+    }
+
+    fn listener(&mut self) -> Option<TcpListener> {
+        self.listener.take()
+    }
+
+    /// Nothing to do: our WFD IE told the TV the port, and it connects once it has an address.
+    fn invite(&mut self, _rtsp: SocketAddr) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// The group ended under the session: NetworkManager's connection for it is no longer up.
+    fn gone(&mut self) -> BoxFuture<'_, String> {
+        Box::pin(async move {
+            let Some(nm) = self.p2p.nm.as_ref() else {
+                return std::future::pending().await;
+            };
+            loop {
+                self.watch.tick().await;
+                if nm.active_state(&self.link.active).await != Some(nm::ACTIVATED) {
+                    return format!(
+                        "the Wi-Fi Direct group with {} ended (the TV was switched off, left it, or is out of reach)",
+                        self.link.sink.name
+                    );
+                }
+            }
+        })
+    }
+
+    fn end(&mut self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            if std::mem::take(&mut self.up) {
+                eprintln!("[luchd] p2p: {}", self.p2p.close(&self.link).await);
+            }
+        })
+    }
+}

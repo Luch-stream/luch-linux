@@ -1,7 +1,8 @@
 //! Chromecasts and Google TVs announce `_googlecast._tcp` over mDNS; Avahi browses and resolves them for us, as it
 //! does the Luch receivers. The TXT record names the device: `id` (stable), `fn` (its name), `md` (its model) and
 //! `ca`, a bit set of what it can do (1: video out). AirPlay devices (`_airplay._tcp`, `_raop._tcp`) are followed the
-//! same way (airplay/mod.rs reads their TXT).
+//! same way (airplay/mod.rs reads their TXT), and so are Miracast sinks on the LAN (MS-MICE), which announce
+//! `_display._tcp` (wfd/mice.rs makes their rows).
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -45,10 +46,20 @@ pub fn device(address: &str, port: u16, txt: &HashMap<String, String>) -> Option
 /// Makes a device from an announcement: instance name, address, port, TXT and the interface it came on.
 pub type Make = fn(&str, &str, u16, &HashMap<String, String>, &str) -> Option<Device>;
 
+/// A Chromecast as `browse` makes it.
+pub fn cast(
+    _name: &str,
+    address: &str,
+    port: u16,
+    txt: &HashMap<String, String>,
+    _ifname: &str,
+) -> Option<Device> {
+    device(address, port, txt)
+}
+
 async fn resolve(
     sys: &Connection,
-    iface: i32,
-    proto: i32,
+    (iface, proto): (i32, i32),
     name: &str,
     service: &str,
     domain: &str,
@@ -88,24 +99,9 @@ async fn resolve(
     )
 }
 
-/// Follows `_googlecast._tcp` on the LAN for as long as Avahi runs; `on_change` after every change to the list.
+/// Follows a service type (`CAST_TYPE`, `wfd::mice::SERVICE`, AirPlay's two) on the LAN for as long as Avahi runs,
+/// each found service made a device by `make`; `on_change` after every change to the list.
 pub async fn browse(
-    sys: Connection,
-    tvs: Arc<Tvs>,
-    on_change: impl Fn() + Send + Sync,
-) -> zbus::Result<()> {
-    browse_type(
-        sys,
-        tvs,
-        CAST_TYPE,
-        |_, a, p, t, _| device(a, p, t),
-        on_change,
-    )
-    .await
-}
-
-/// Follows one service type; `make` turns each announcement into a device.
-pub async fn browse_type(
     sys: Connection,
     tvs: Arc<Tvs>,
     service: &'static str,
@@ -167,7 +163,7 @@ pub async fn browse_type(
         }
         match tokio::time::timeout(
             crate::HANDSHAKE_TIMEOUT,
-            resolve(&sys, iface, proto, &name, service, &domain, make),
+            resolve(&sys, (iface, proto), &name, service, &domain, make),
         )
         .await
         {

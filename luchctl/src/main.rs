@@ -75,6 +75,7 @@ trait Luch1 {
     fn add_receiver(&self, link: &str) -> zbus::Result<String>;
     fn direct(&self, key: &str) -> zbus::Result<String>;
     fn direct_off(&self) -> zbus::Result<String>;
+    fn wifi_direct(&self) -> zbus::Result<String>;
     #[zbus(signal)]
     fn direct_changed(&self, status: &str) -> zbus::Result<()>;
     #[zbus(signal)]
@@ -123,7 +124,7 @@ trait Luch1 {
     fn install_update(&self) -> zbus::Result<String>;
 }
 
-const USAGE: &str = "usage: luchctl [--pick] [list | refresh | find [auto|all|mdns,scan,ble,sound,qr,direct] | add <link|host[:port]> | connect [r] | disconnect [r] | mirror [r] [fast|monitor|window|virtual] | stop [r] | stats [r] | watch | id
+const USAGE: &str = "usage: luchctl [--pick] [list | refresh | find [auto|all|mdns,scan,ble,sound,qr,direct,miracast] | add <link|host[:port]> | connect [r] | disconnect [r] | mirror [r] [fast|monitor|window|virtual] | stop [r] | stats [r] | watch | id
                 | direct [r] | direct off
                 | info [r] | audio [r] auto|on|off|sync | audio format [auto|opus|pcm [r]|default <r>] | reports | report <n> [open|dismiss] | reports auto [on|off]
                 | report [--keep-names] [--send] [what happened]
@@ -134,7 +135,7 @@ const USAGE: &str = "usage: luchctl [--pick] [list | refresh | find [auto|all|md
                 | volume [r] [0..100|+|-|mute|unmute] | page [r] next|prev|<n> | blank [r] on|off
                 | present [r] <file> | quiet [ask|on|off] | watch-device [on|off] | browser install
                 | pair [r] [code] | paired | forget <r> | web [allow|deny <code> | forget <n>]
-                | receive on|off|status | update [now|check|on|off]
+                | receive on|off|status | update [now|check|on|off] | wifi-direct
                 | latency [on|off] [r] | latency analyze <video> [--out prefix] [--fps n] [--readout-ms ms]
                 | delay [r] <ms> | delay default <ms>
                 | group interactive|watch <r>[=role] <r>[=role]... [--source S] | group add <r>[=role]
@@ -144,6 +145,8 @@ const USAGE: &str = "usage: luchctl [--pick] [list | refresh | find [auto|all|md
        for a cast or present without any), take a pairing code and show what went wrong
        find: when the list stays empty (hotel Wi-Fi, a VPN): every address of the LAN, Bluetooth, then the TV's sound
        through the microphone and its QR code through the camera; add: a receiver by its QR link or address
+       wifi-direct: whether this computer can reach Miracast TVs over Wi-Fi Direct, why not, and those heard lately
+       (`find miracast` looks for them)
        direct: when no network joins this computer and the TV (guest Wi-Fi, no common LAN): asked over Bluetooth, the
        TV makes its own Wi-Fi network; this computer leaves its Wi-Fi for it while showing and comes back when the
        session ends or on `direct off`; r here is the TV's name or the start of its id, as `find direct` says it
@@ -199,13 +202,14 @@ const FORMATS: [&str; 3] = ["auto", "opus", "pcm"];
 
 const SOURCES: [&str; 5] = ["fast", "monitor", "window", "virtual", "audio"];
 
-/// How luchd reaches a receiver, from its id: TVs without Luch have "cast:", "dlna:" or "airplay:" ids
+/// How luchd reaches a receiver, from its id: TVs without Luch have "cast:", "dlna:", "airplay:" or "miracast:" ids
 /// (docs/dbus.md, Devices).
 pub fn kind_of(id: &str) -> &'static str {
     match id.split_once(':').map(|(k, _)| k) {
         Some("cast") => "cast",
         Some("dlna") => "dlna",
         Some("airplay") => "airplay",
+        Some("miracast") => "miracast",
         _ => "luch",
     }
 }
@@ -357,6 +361,8 @@ async fn show(
     p.mirror(id, source).await.map_err(&e)?;
     let started = tokio::time::Instant::now();
     let mut said = false;
+    // A Miracast TV over Wi-Fi Direct: the group comes first, its steps said as they come.
+    let mut step = String::new();
     loop {
         tokio::select! {
             Some(signal) = failed.next() => {
@@ -389,6 +395,13 @@ async fn show(
                         None => "the show ended before its first picture (see `luchctl stats`)".into(),
                     });
                 }
+                if let Some(now) = connecting(&stats) {
+                    if now != step {
+                        eprintln!("luchctl: {now}");
+                        step = now.to_string();
+                    }
+                    continue;
+                }
                 if !said
                     && (stats["state"] == "asking"
                         || started.elapsed() > std::time::Duration::from_millis(1500))
@@ -402,6 +415,13 @@ async fn show(
             }
         }
     }
+}
+
+/// While a show over Wi-Fi Direct makes its group (Stats: {"state": "connecting", "say": ...}): the step in words.
+fn connecting(stats: &serde_json::Value) -> Option<&str> {
+    (stats["state"] == "connecting")
+        .then(|| stats["say"].as_str())
+        .flatten()
 }
 
 /// `group`'s receivers (`name` or `name=role`) and its `--source` (default fast).
@@ -598,6 +618,12 @@ async fn run(args: &[String]) -> Result<(), String> {
             );
         }
         ["direct", "off"] => println!("{}", p.direct_off().await.map_err(e)?),
+        ["wifi-direct"] => {
+            let v = serde_json::from_str(&p.wifi_direct().await.map_err(e)?).unwrap_or_default();
+            for line in wifi_direct_lines(&v) {
+                println!("{line}");
+            }
+        }
         ["direct", key @ ..] if key.len() <= 1 => {
             direct_with(&p, key.first().copied().unwrap_or("")).await?
         }
@@ -1742,9 +1768,9 @@ fn pairing_id(msg: &str) -> Option<&str> {
     Some(&rest[..rest.find('`')?])
 }
 
-/// Whether a word is a pairing code (six digits) rather than a receiver's name.
+/// Whether a word is a pairing code (six digits, or a Miracast sink's eight-digit PIN) rather than a receiver's name.
 fn pair_code(w: &str) -> bool {
-    w.len() == 6 && w.bytes().all(|b| b.is_ascii_digit())
+    (w.len() == 6 || w.len() == 8) && w.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Pairs with a receiver: connects (the TV shows a code, maybe after its person allows it), asks for the code
@@ -1874,6 +1900,55 @@ async fn direct_with(p: &Luch1Proxy<'_>, key: &str) -> Result<(), String> {
 }
 
 /// A step of a direct connection (DirectChanged) in words; None for a failure, which is the command's error.
+/// `WifiDirect` in lines: what does it or why nothing can, whether the Wi-Fi keeps its network, the hints, and the TVs
+/// heard lately.
+fn wifi_direct_lines(v: &serde_json::Value) -> Vec<String> {
+    let c = &v["caps"];
+    let s = |x: &serde_json::Value| x.as_str().unwrap_or_default().to_string();
+    let mut out = vec![match (c["find"].as_str(), c["connect"].as_str()) {
+        (Some(f), Some(k)) => format!("Wi-Fi Direct: searches through {f}, connects through {k}"),
+        (Some(f), None) => format!("Wi-Fi Direct: searches through {f}, cannot connect"),
+        _ => "Wi-Fi Direct: not available".into(),
+    }];
+    let each = |k: &str| c[k].as_array().cloned().unwrap_or_default();
+    out.extend(each("reasons").iter().map(|r| format!("  why: {}", s(r))));
+    if let Some(k) = c["concurrency"].as_str() {
+        out.push(format!(
+            "  keeps its Wi-Fi network meanwhile: {}",
+            match k {
+                "any-channel" => "yes",
+                "same-channel" => "only with the group on its channel",
+                "never" => "no",
+                _ => "unknown",
+            }
+        ));
+    }
+    out.extend(each("hints").iter().map(|h| format!("  hint: {}", s(h))));
+    if let Some(i) = v["up"].as_str() {
+        out.push(format!("  a group is up on {i}"));
+    }
+    for t in v["sinks"].as_array().into_iter().flatten() {
+        out.push(format!(
+            "  {} ({}): {}, {}, RTSP {}{}",
+            s(&t["name"]),
+            s(&t["addr"]),
+            s(&t["role"]),
+            if t["available"] == true {
+                "available"
+            } else {
+                "busy or asking"
+            },
+            t["rtsp_port"],
+            if t["owner"] == true {
+                ", keeps its own group"
+            } else {
+                ""
+            }
+        ));
+    }
+    out
+}
+
 fn direct_line(s: &serde_json::Value) -> Option<String> {
     let name = s["name"].as_str().unwrap_or("the TV");
     let ssid = s["ssid"].as_str().unwrap_or("");
@@ -1901,6 +1976,34 @@ fn direct_line(s: &serde_json::Value) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn wifi_direct_is_said_in_lines() {
+        use super::wifi_direct_lines;
+        use serde_json::json;
+        let v = json!({"caps": {"find": "NetworkManager", "connect": "NetworkManager", "concurrency": "same-channel",
+                                "reasons": [], "hints": ["wpa_supplicant answers only root here"]},
+                       "up": null,
+                       "sinks": [{"name": "Living room TV", "addr": "02:00:00:00:00:11", "role": "sink",
+                                  "available": false, "rtsp_port": 7236, "owner": true}]});
+        assert_eq!(
+            wifi_direct_lines(&v),
+            vec![
+                "Wi-Fi Direct: searches through NetworkManager, connects through NetworkManager",
+                "  keeps its Wi-Fi network meanwhile: only with the group on its channel",
+                "  hint: wpa_supplicant answers only root here",
+                "  Living room TV (02:00:00:00:00:11): sink, busy or asking, RTSP 7236, keeps its own group",
+            ]
+        );
+        let no = json!({"caps": {"find": null, "connect": null, "reasons": ["this computer's Wi-Fi (rtw88) cannot do Wi-Fi Direct"], "hints": []}, "sinks": []});
+        assert_eq!(
+            wifi_direct_lines(&no),
+            vec![
+                "Wi-Fi Direct: not available",
+                "  why: this computer's Wi-Fi (rtw88) cannot do Wi-Fi Direct"
+            ]
+        );
+    }
+
     use super::*;
 
     /// A luchd whose shows fail after Mirror has returned (`fail`), or show a picture.
@@ -2104,12 +2207,23 @@ mod tests {
     }
 
     #[test]
+    fn a_show_over_wifi_direct_says_its_steps() {
+        use serde_json::json;
+        let allow = json!({"state": "connecting", "way": "wifi-direct", "step": "allow",
+                           "say": "Waiting for Allow on the TV"});
+        assert_eq!(connecting(&allow), Some("Waiting for Allow on the TV"));
+        assert_eq!(connecting(&json!({"state": "asking"})), None);
+        assert_eq!(connecting(&json!({"sender": {"fps": 60}})), None);
+    }
+
+    #[test]
     fn a_refusal_that_asks_for_pairing_names_the_receiver() {
         let msg =
             "Living room TV asks for pairing: enter the code it shows (`luchctl pair 0b6f-tv`)";
         assert_eq!(pairing_id(msg), Some("0b6f-tv"));
         assert_eq!(pairing_id("Living room TV refused the connection"), None);
         assert!(pair_code("123456") && !pair_code("Living") && !pair_code("12345"));
+        assert!(pair_code("12345678"), "a Miracast sink's PIN");
     }
 
     #[test]
@@ -2247,6 +2361,10 @@ mod tests {
         assert_eq!(kind_of("cast:1c4f3a2b9d8e7f60a1b2c3d4e5f60718"), "cast");
         assert_eq!(kind_of("dlna:5f1c2e3d-0000-1000-8000-0123456789ab"), "dlna");
         assert_eq!(kind_of("airplay:a28cc9004060"), "airplay");
+        assert_eq!(
+            kind_of("miracast:5f1c2e3d-0000-1000-8000-0123456789ab"),
+            "miracast"
+        );
         assert_eq!(kind_of("3f0c2a8e-9d1b-4c7e-8a55-0b6f2d9e1c47"), "luch");
     }
 

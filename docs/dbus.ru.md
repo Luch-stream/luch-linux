@@ -390,7 +390,17 @@ Cast показывает кадр (по умолчанию 100, или `LUCH_CA
 Трансляция закончилась ошибкой уже после того, как `Mirror` вернул управление: например, портал отказал в захвате
 или не собрался конвейер. В `reason` то, что luchd пишет в журнал, по-английски; годится как подробности. Один сигнал
 на каждый приёмник из этой трансляции, после `ReceiversChanged`. Не посылается, если трансляцию остановил человек или
-приёмник, и не заменяет ошибку самого вызова, например `Mirror`.
+приёмник, и не заменяет ошибку самого вызова, например `Mirror`. Для ТВ с Miracast по Wi-Fi Direct — ещё отказ ТВ,
+его молчание или потеря группы посреди показа.
+
+### `MirrorProgress(s id, s state)`
+
+Показ на ТВ с Miracast по Wi-Fi Direct в пути, между `Mirror` (он возвращается сразу) и первой картинкой
+([miracast.md](miracast.md#over-wi-fi-direct)). `state` — JSON: `{"step": "switching" | "looking" | "asking" |
+"allow" | "connecting", "say": шаг словами}` (по-английски: «MICE didn't answer, trying Wi-Fi Direct…» — когда тот же
+ТВ не ответил по MS-MICE, «Looking for the TV…», «Asking the TV…», «Waiting for Allow on the
+TV», «Connecting…»), потом `{"step": "on", "say"}` или `{"step": "failed", "reason"}`. Тот же шаг пока есть и в
+`Stats`. luchctl печатает слова, меню GNOME показывает шаг в строке ТВ и напоминает нажать «Разрешить» на ТВ.
 
 ### `ReceiversChanged()`
 

@@ -55,6 +55,80 @@ impl WebMedia {
     }
 }
 
+/// A stream that is not Luch's own, such as a Miracast sink's MPEG-TS (tv/wfd): it gets every frame straight from the
+/// encoder and the capture, on their threads, as a Luch receiver's sockets do.
+pub trait MediaSink: Send + Sync {
+    /// One encoded picture; `idr` when it is a keyframe with its parameter sets. `pts_us` is the capture time.
+    fn video(&self, data: &[u8], idr: bool, pts_us: u64);
+    /// A frame of sound in the session's format (PCM for a sink).
+    fn audio(&self, data: &[u8], pts_us: u64);
+}
+
+/// A sink's part of a session: where the frames go and how they must be made.
+#[derive(Clone)]
+pub struct Sink {
+    pub media: Arc<dyn MediaSink>,
+    /// The H.264 profile the sink was promised, by FFmpeg's name ("constrained_baseline", "high"); None for the
+    /// encoder's own.
+    pub profile: Option<&'static str>,
+}
+
+/// How a session's pictures are made: by both of its captures, the portal's encoder and luch-kms.
+#[derive(Clone, Copy)]
+struct Picture {
+    codec: &'static str,
+    size: Size,
+    /// The bitrate (kbit/s): `kbps_for` the size, capped by what the receiver takes (`Target::kbps`).
+    kbps: u32,
+    /// The H.264 profile, by FFmpeg's name; None for the encoder's own.
+    profile: Option<&'static str>,
+    /// A frame every 1/FPS s even on a still screen (a sink), not every 2/FPS s.
+    steady: bool,
+}
+
+/// How often a picture goes out on a still screen (ms): at half the rate for a Luch receiver; at the full rate for a
+/// sink, which buffers a number of frames rather than a time, so fewer frames would mean more delay.
+fn keepalive_ms(steady: bool) -> u32 {
+    if steady {
+        1000 / FPS
+    } else {
+        2000 / FPS
+    }
+}
+
+/// Keeps a capture to `fps` pictures a second on a faster screen (120, 144 Hz): a sink was promised its mode's rate
+/// and buffers frames, so more of them is only more delay. A picture is let through when it is at most a quarter
+/// frame early for its slot; the slots do not pile up after a pause. Frames are dropped before they are encoded, so
+/// no reference is lost.
+pub struct Pacer {
+    frame_us: u64,
+    due_us: Option<u64>,
+}
+
+impl Pacer {
+    pub fn new(fps: u32) -> Pacer {
+        Pacer {
+            frame_us: 1_000_000 / fps.max(1) as u64,
+            due_us: None,
+        }
+    }
+
+    /// Whether the picture captured at `now_us` goes out; a forced keyframe always does.
+    pub fn take(&mut self, now_us: u64, force: bool) -> bool {
+        let due = self.due_us.unwrap_or(now_us);
+        if !force && now_us + self.frame_us / 4 < due {
+            return false;
+        }
+        let next = due + self.frame_us;
+        self.due_us = Some(if next > now_us {
+            next
+        } else {
+            now_us + self.frame_us
+        });
+        true
+    }
+}
+
 /// Where and what to mirror.
 pub struct Target {
     pub name: String,
@@ -75,6 +149,8 @@ pub struct Target {
     pub cast: Option<crate::tv::cast_stream::Media>,
     /// The most bitrate the receiver takes (kbit/s), 0 for no limit: the picture gets `kbps_for` its size, or this.
     pub kbps: u32,
+    /// A sink that takes the media itself (a Miracast sink): no Luch streams, no sockets of ours.
+    pub sink: Option<Sink>,
     /// The `audio` part of `start` (limits::start_audio), or None for the picture only.
     pub audio: Option<Value>,
     /// The format the session's sound is captured in (limits::agree): Opus, or raw PCM (limits::PCM).
@@ -1174,6 +1250,11 @@ impl IdrGate {
         true
     }
 
+    /// Whether a keyframe is asked for and not yet made.
+    pub fn pending(&self) -> bool {
+        self.want.load(Ordering::Relaxed)
+    }
+
     /// For the stats: requests, those merged into another, IDRs forced.
     fn counters(&self) -> Value {
         json!({"asked": self.asked.load(Ordering::Relaxed), "merged": self.merged.load(Ordering::Relaxed),
@@ -1212,6 +1293,8 @@ enum Out {
     Ws(mpsc::Sender<Vec<u8>>, Option<Arc<IdrGate>>),
     /// A Cast Streaming stream: it numbers, encrypts, packetizes and resends frames itself (None: the TV took none).
     Cast(Option<Arc<crate::tv::cast_stream::Stream>>),
+    /// A sink that muxes the frames itself.
+    Sink(Arc<dyn MediaSink>),
 }
 
 /// Shards per burst before a short pause, so a big IDR doesn't overflow the Wi-Fi queue.
@@ -1281,7 +1364,7 @@ impl Tx {
     fn dests(&self) -> Vec<Arc<Dest>> {
         match &self.out {
             Out::Udp(d) => d.read().unwrap().clone(),
-            Out::Ws(..) | Out::Cast(_) => Vec::new(),
+            Out::Ws(..) | Out::Cast(_) | Out::Sink(_) => Vec::new(),
         }
     }
 
@@ -1434,6 +1517,10 @@ impl Tx {
                     }
                 }
             }
+            Out::Sink(sink) if self.kind == KIND_VIDEO => {
+                sink.video(data, flags & F_IDR != 0, pts_us)
+            }
+            Out::Sink(sink) => sink.audio(data, pts_us),
             Out::Ws(tx, idr) => {
                 let flags = with_copies(&self.red);
                 let mut msg = Vec::with_capacity(red::MAX_DATAGRAM);
@@ -1940,8 +2027,9 @@ fn pipeline(
     in_memory: bool,
     pcm: bool,
     tone: Option<Tone>,
+    steady: bool,
 ) -> Result<gst::Pipeline, String> {
-    let keepalive = 2000 / FPS; // resend the last frame at fps/2 when the screen is static
+    let keepalive = keepalive_ms(steady); // the last frame again while the screen is still
 
     // Newer gst-plugins-bad dropped vapostproc's `scale-method`; only pass it where it exists.
     let has_scale = gst::ElementFactory::make("vapostproc")
@@ -2127,6 +2215,7 @@ fn play_capture<R>(
     group: bool,
     pcm: bool,
     tone: Option<Tone>,
+    steady: bool,
     prepare: impl Fn(&gst::Pipeline) -> R,
 ) -> Result<(gst::Pipeline, R), String> {
     let first = portal_in_memory();
@@ -2136,8 +2225,8 @@ fn play_capture<R>(
     };
     let mut last = String::new();
     for &in_memory in ways {
-        let tried =
-            pipeline(portal, size, virtual_source, group, in_memory, pcm, tone).and_then(|p| {
+        let tried = pipeline(portal, size, virtual_source, group, in_memory, pcm, tone, steady)
+            .and_then(|p| {
                 // Its sinks connected before it plays: nothing queues up ahead of the receivers.
                 let r = prepare(&p);
                 first_picture(&p, portal.is_some()).map(|_| (p, r))
@@ -2289,15 +2378,17 @@ fn wire(
     video: Arc<Tx>,
     audio: Arc<Tx>,
     idr: Arc<IdrGate>,
-    size: Size,
-    kbps: u32,
-    codec: &'static str,
+    pic: Picture,
     pcm: bool,
 ) -> Arc<AtomicBool> {
+    let (size, codec) = (pic.size, pic.codec);
     let need_head = Arc::new(AtomicBool::new(true));
     let encoder: Arc<Mutex<Option<crate::enc::Encoder>>> = Arc::default();
     let warned = AtomicBool::new(false);
     let dbg = Mutex::new((0f64, 0f64, 0u32));
+    // A sink's pictures at its mode's rate whatever the screen's (the portal may hand out 144 a second).
+    let pacer = pic.steady.then(|| Mutex::new(Pacer::new(FPS)));
+    let t0 = std::time::Instant::now();
     let asink = p
         .by_name("a")
         .unwrap()
@@ -2334,6 +2425,12 @@ fn wire(
                         }
                     };
                     let pts_rt = sample.buffer().and_then(|b| b.pts());
+                    if let Some(pacer) = &pacer {
+                        let now = t0.elapsed().as_micros() as u64;
+                        if !pacer.lock().unwrap().take(now, idr.pending()) {
+                            return Ok(gst::FlowSuccess::Ok);
+                        }
+                    }
                     let at_sink = timing(s, pts_rt).1;
                     let mut enc = encoder.lock().unwrap();
                     if enc.is_none() {
@@ -2343,7 +2440,8 @@ fn wire(
                             size.width,
                             size.height,
                             FPS,
-                            kbps,
+                            pic.kbps,
+                            pic.profile,
                         ) {
                             Ok(e) => *enc = Some(e),
                             Err(e) => {
@@ -2672,21 +2770,26 @@ fn kms_codec(mime: &str) -> &'static str {
 fn spawn_kms(
     video: Arc<Tx>,
     need_head: Arc<AtomicBool>,
-    codec: &'static str,
-    size: Size,
-    kbps: u32,
+    pic: Picture,
     pipeline: gst::Pipeline,
     idr: Arc<IdrGate>,
     dead: mpsc::UnboundedSender<String>,
 ) -> Result<Grabber, String> {
     use std::io::{Read, Write};
     use std::process::{Command, Stdio};
-    let opts = format!(
+    let (size, kbps) = (pic.size, pic.kbps);
+    let mut opts = format!(
         "--size {}x{} --fps {FPS} --kbps {kbps} --codec {}",
         size.width,
         size.height,
-        kms_codec(codec)
+        kms_codec(pic.codec)
     );
+    if let Some(p) = pic.profile {
+        opts += &format!(" --profile {p}");
+    }
+    if pic.steady {
+        opts += &format!(" --keepalive-ms {} --max-fps {FPS}", keepalive_ms(true));
+    }
     type Io = (GrabberKind, Box<dyn Read + Send>, Box<dyn Write + Send>);
     let (kind, out, to): Io =
         match kms_socket().and_then(|p| std::os::unix::net::UnixStream::connect(p).ok()) {
@@ -3183,8 +3286,9 @@ pub async fn run(
     // The picture keeps the shared screen's or window's shape: a 16:10 laptop screen goes as 1728x1080 into a 1920x1080
     // box, and the receiver puts the bars around it, instead of the screen being squeezed into 16:9. A virtual monitor
     // is made at the receiver's size already.
+    // A sink was promised its mode's size exactly: the capture fits the screen into it with bars instead.
     let size = match portal.0.as_ref().and_then(Capture::stream_size) {
-        Some(shared) if !virtual_source => fit_shape(size, shared),
+        Some(shared) if !virtual_source && t.sink.is_none() => fit_shape(size, shared),
         _ => size,
     };
     let _mode = if t.kms && t.mirror169 {
@@ -3259,6 +3363,11 @@ pub async fn run(
         (
             Arc::new(Tx::cast(KIND_VIDEO, c.video)),
             Arc::new(Tx::cast(KIND_AUDIO, c.audio.filter(|_| target_sound))),
+        )
+    } else if let Some(sink) = &t.sink {
+        (
+            Arc::new(Tx::with(KIND_VIDEO, Out::Sink(sink.media.clone()))),
+            Arc::new(Tx::with(KIND_AUDIO, Out::Sink(sink.media.clone()))),
         )
     } else {
         let (vp, ap) = control::ready_ports(&ready).ok_or(format!("bad ready: {ready}"))?;
@@ -3418,24 +3527,31 @@ pub async fn run(
         .or(nv.as_ref().map(|n| (None, n.node)));
     let grouped = group.is_some();
     let tone = t.tone;
+    let pic = Picture {
+        codec,
+        size,
+        kbps,
+        profile: t.sink.as_ref().and_then(|s| s.profile),
+        steady: t.sink.is_some(),
+    };
     let started = {
         let (video, audio, idr) = (video.clone(), audio.clone(), idr.clone());
         tokio::task::spawn_blocking(move || {
-            play_capture(source, size, virtual_source, grouped, pcm, tone, |p| {
-                if std::env::var_os("LUCH_PROBE").is_some() {
-                    probe_stages(p);
-                }
-                wire(
-                    p,
-                    video.clone(),
-                    audio.clone(),
-                    idr.clone(),
-                    size,
-                    kbps,
-                    codec,
-                    pcm,
-                )
-            })
+            play_capture(
+                source,
+                size,
+                virtual_source,
+                grouped,
+                pcm,
+                tone,
+                pic.steady,
+                |p| {
+                    if std::env::var_os("LUCH_PROBE").is_some() {
+                        probe_stages(p);
+                    }
+                    wire(p, video.clone(), audio.clone(), idr.clone(), pic, pcm)
+                },
+            )
         })
         .await
         .map_err(|e| format!("pipeline: {e}"))
@@ -3464,9 +3580,7 @@ pub async fn run(
         Some(spawn_kms(
             video.clone(),
             need_head.clone(),
-            codec,
-            size,
-            kbps,
+            pic,
             p.clone(),
             idr.clone(),
             kms_dead,
@@ -3969,6 +4083,39 @@ impl Restarts {
 
 #[cfg(test)]
 mod tests {
+    use super::Pacer;
+
+    /// Pictures let through in one second of a screen at `hz` (each flip a new picture), and the longest gap.
+    fn paced(hz: u64, fps: u32) -> (usize, u64) {
+        let mut p = Pacer::new(fps);
+        let mut out = Vec::new();
+        for i in 0..hz {
+            let t = i * 1_000_000 / hz;
+            if p.take(t, false) {
+                out.push(t);
+            }
+        }
+        let gap = out.windows(2).map(|w| w[1] - w[0]).max().unwrap_or(0);
+        (out.len(), gap)
+    }
+
+    #[test]
+    fn a_fast_screen_is_paced_to_the_sinks_rate() {
+        // 60 Hz: every picture. 120 Hz: every other. 144 Hz: 60 or so, two or three flips apart.
+        assert_eq!(paced(60, 60).0, 60);
+        assert_eq!(paced(120, 60).0, 60);
+        let (n, gap) = paced(144, 60);
+        assert!((58..=62).contains(&n), "{n} pictures at 144 Hz");
+        assert!(gap <= 3 * 1_000_000 / 144 + 1, "a gap of {gap} us");
+        let (n, _) = paced(240, 60);
+        assert!((59..=61).contains(&n), "{n} pictures at 240 Hz");
+        // A screen slower than the rate is not held back, and a keyframe is never held.
+        assert_eq!(paced(30, 60).0, 30);
+        let mut p = Pacer::new(60);
+        assert!(p.take(0, false));
+        assert!(!p.take(1000, false));
+        assert!(p.take(2000, true));
+    }
     use super::*;
     use luch_proto::wire::{F_PARITY, SHARD};
 
@@ -4647,9 +4794,13 @@ mod tests {
             video.clone(),
             audio.clone(),
             Arc::new(IdrGate::new(IDR_COOLDOWN)),
-            Size::default(),
-            kbps_for(1920, 1080),
-            luch_proto::session::AVC,
+            Picture {
+                codec: luch_proto::session::AVC,
+                size: Size::default(),
+                kbps: kbps_for(1920, 1080),
+                profile: None,
+                steady: false,
+            },
             false,
         );
         p.set_state(gst::State::Playing).unwrap();
@@ -5088,9 +5239,13 @@ mod tests {
             video,
             audio,
             idr.clone(),
-            Size::default(),
-            kbps_for(1920, 1080),
-            luch_proto::session::AVC,
+            Picture {
+                codec: luch_proto::session::AVC,
+                size: Size::default(),
+                kbps: kbps_for(1920, 1080),
+                profile: None,
+                steady: false,
+            },
             false,
         );
         pipeline.set_state(gst::State::Playing).unwrap();

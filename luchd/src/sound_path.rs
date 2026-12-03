@@ -269,6 +269,7 @@ pub async fn run(codec: &'static str, secs: u64, drift_ppm: f64, way: Way) -> Ru
         mirror169: false,
         ws: None,
         cast: None,
+        sink: None,
         kbps: 0,
         audio: Some(json!({"codec": codec, "rate": 48000, "channels": 2, "frame_ms": 5})),
         sound: codec,
