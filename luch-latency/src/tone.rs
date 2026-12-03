@@ -5,7 +5,14 @@
 //! click, an underrun or a hard skip moves them at once. A discontinuity is a block whose phase jumps more than
 //! 0.05 rad from the trend, whose level dips more than 1 dB under the recent level, or whose leftover (anything not
 //! the tone) rises above -30 dB of it. THD+N is the leftover after a notch at the tone, over the whole take.
-//! See docs/audio.md.
+//!
+//! What is heard as a click is a step: a sample that the tone's own course does not lead to. Each sample is checked
+//! against the two before it (a sine of the tone's frequency, whatever its level or phase, has x[n+1] = 2 cos ω x[n] −
+//! x[n−1]); what is left is the step. A fade of 5 ms leaves −59 dB of the tone, one of 1 ms −45 dB, a phase jumping
+//! 0.05 rad at once up to −26 dB, a sample cut at once −18 dB. A step above −30 dB of the tone is a click (`hard`). A
+//! gap is the tone falling 20 dB or more for a while (an underrun's fade, its silence and the fade back); it is soft
+//! when no click is at either edge. A discontinuity is hard when a click is in it, soft otherwise (a fade, a phase
+//! moved over a cross-fade). See docs/audio.md.
 
 use std::f64::consts::PI;
 
@@ -23,6 +30,23 @@ pub struct Event {
     pub at_s: f64,
     pub kind: Kind,
     pub size: f64,
+    /// A click is in it: a step, not a fade.
+    pub hard: bool,
+}
+
+/// A click: where, and how big a step (dB of the tone).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Click {
+    pub at_s: f64,
+    pub db: f64,
+}
+
+/// A gap: the tone 20 dB or more down, from `at_s` for `ms`; soft when no click is at its edges.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Gap {
+    pub at_s: f64,
+    pub ms: f64,
+    pub soft: bool,
 }
 
 /// The thresholds and what to read.
@@ -35,6 +59,8 @@ pub struct Options {
     pub dip_db: f64,
     /// Skipped after the tone first sounds: the receiver's start (its fade in, its buffer settling).
     pub settle_s: f64,
+    /// A step from the tone's course above this share of its level is a click: 0.03, −30 dB.
+    pub step: f64,
 }
 
 impl Default for Options {
@@ -45,6 +71,7 @@ impl Default for Options {
             phase_rad: 0.05,
             dip_db: 1.0,
             settle_s: 1.0,
+            step: 0.03,
         }
     }
 }
@@ -61,6 +88,11 @@ pub struct Report {
     /// The worst phase step from the trend and the deepest dip seen, events or not.
     pub worst_phase_rad: f64,
     pub worst_dip_db: f64,
+    /// Steps from the tone's course above `Options::step` (those within 10 ms of each other one click), and the gaps.
+    pub clicks: Vec<Click>,
+    pub gaps: Vec<Gap>,
+    /// The biggest step seen, dB of the tone.
+    pub worst_step_db: f64,
 }
 
 impl Report {
@@ -68,15 +100,32 @@ impl Report {
         self.events.iter().filter(|e| e.kind == k).count()
     }
 
+    /// Discontinuities with a click in them.
+    pub fn hard(&self) -> usize {
+        self.events.iter().filter(|e| e.hard).count()
+    }
+
+    pub fn soft_gaps(&self) -> usize {
+        self.gaps.iter().filter(|g| g.soft).count()
+    }
+
     pub fn summary(&self) -> String {
         format!(
-            "{:.1} s: {} discontinuities ({} phase, {} dip, {} noise), worst phase step {:.3} rad, worst dip {:.2} dB, \
-             THD+N {:.1} dB, level {:.1} dBFS",
+            "{:.1} s: {} discontinuities ({} phase, {} dip, {} noise; {} hard, {} soft), {} clicks, {} gaps ({} soft, \
+             {:.0} ms), worst step {:.1} dB, worst phase step {:.3} rad, worst dip {:.2} dB, THD+N {:.1} dB, level \
+             {:.1} dBFS",
             self.seconds,
             self.events.len(),
             self.count(Kind::Phase),
             self.count(Kind::Dip),
             self.count(Kind::Noise),
+            self.hard(),
+            self.events.len() - self.hard(),
+            self.clicks.len(),
+            self.gaps.len(),
+            self.soft_gaps(),
+            self.gaps.iter().map(|g| g.ms).sum::<f64>(),
+            self.worst_step_db,
             self.worst_phase_rad,
             self.worst_dip_db,
             self.thdn_db,
@@ -187,6 +236,7 @@ pub fn analyse(x: &[f64], rate: u32, o: &Options) -> Report {
                         at_s: (start + k * block) as f64 / rate as f64,
                         kind,
                         size,
+                        hard: false,
                     });
                 }
                 last_event = Some(k);
@@ -205,7 +255,78 @@ pub fn analyse(x: &[f64], rate: u32, o: &Options) -> Report {
     }
     r.worst_dip_db = -r.worst_dip_db;
     r.thdn_db = thd_n(&x[start..end], rate, o.freq);
+    clicks_and_gaps(x, start, end, rate, w, level, o, &mut r);
     r
+}
+
+/// The clicks and gaps between `start` and `end`, and which discontinuities have a click in them.
+#[allow(clippy::too_many_arguments)]
+fn clicks_and_gaps(
+    x: &[f64],
+    start: usize,
+    end: usize,
+    rate: u32,
+    w: f64,
+    level: f64,
+    o: &Options,
+    r: &mut Report,
+) {
+    let s = |n: usize| n as f64 / rate as f64;
+    let c = 2.0 * w.cos();
+    let mut worst = 0f64;
+    let mut last: Option<usize> = None;
+    let near = rate as usize / 100; // 10 ms
+    for n in start.max(1)..end - 1 {
+        let e = (x[n + 1] - c * x[n] + x[n - 1]).abs() / level;
+        worst = worst.max(e);
+        if e > o.step {
+            match r.clicks.last_mut() {
+                Some(k) if last.is_some_and(|l| n - l < near) => k.db = k.db.max(20.0 * e.log10()),
+                _ => r.clicks.push(Click {
+                    at_s: s(n),
+                    db: 20.0 * e.log10(),
+                }),
+            }
+            last = Some(n);
+        }
+    }
+    r.worst_step_db = 20.0 * worst.max(1e-9).log10();
+    // Gaps: 1 ms blocks whose RMS is 20 dB or more under the tone's.
+    let block = (rate / 1000) as usize;
+    let quiet = level / 2f64.sqrt() * 0.1;
+    let mut from: Option<usize> = None;
+    let mut b = start;
+    while b + block <= end {
+        let rms = (x[b..b + block].iter().map(|v| v * v).sum::<f64>() / block as f64).sqrt();
+        match (rms < quiet, from) {
+            (true, None) => from = Some(b),
+            (false, Some(f)) => {
+                r.gaps.push(Gap {
+                    at_s: s(f),
+                    ms: (b - f) as f64 * 1000.0 / rate as f64,
+                    soft: true,
+                });
+                from = None;
+            }
+            _ => {}
+        }
+        b += block;
+    }
+    let edge = 0.005;
+    for g in &mut r.gaps {
+        let end_s = g.at_s + g.ms / 1000.0;
+        g.soft = !r
+            .clicks
+            .iter()
+            .any(|k| (k.at_s - g.at_s).abs() < edge || (k.at_s - end_s).abs() < edge);
+    }
+    // An event spans its block and the three after it (those are folded into it).
+    for e in &mut r.events {
+        e.hard = r
+            .clicks
+            .iter()
+            .any(|k| k.at_s > e.at_s - 0.003 && k.at_s < e.at_s + 0.005);
+    }
 }
 
 /// THD+N: the RMS of what a notch at `freq` (and a 20 Hz high-pass) leaves, against the RMS of the whole, in dB.
@@ -375,6 +496,68 @@ mod tests {
         assert_eq!(r.events.len(), 3, "{:?}", r.events);
         assert_eq!(r.count(Kind::Dip), 2, "{:?}", r.events);
         assert_eq!(r.count(Kind::Noise), 1, "{:?}", r.events);
+    }
+
+    /// Silence cut in at once is a gap with clicks at its edges; the same faded out and in over 5 ms is a soft gap
+    /// with none, and a fade of 1 ms none either. A phase jump of 0.3 rad at once is a click, the same jump over a
+    /// cross-fade of 5 ms is not.
+    #[test]
+    fn a_cut_is_a_click_and_a_fade_is_a_soft_gap() {
+        let mut x = sine(RATE as usize * 4);
+        for v in &mut x[96_010..96_970] {
+            *v = 0.0;
+        }
+        let r = run(&x);
+        assert_eq!(
+            (r.clicks.len(), r.gaps.len(), r.soft_gaps()),
+            (2, 1, 0),
+            "{}",
+            r.summary()
+        );
+        assert!(r.hard() >= 1, "{}", r.summary());
+
+        for fade in [240usize, 48] {
+            let mut x = sine(RATE as usize * 4);
+            let (a, b) = (96_010, 96_010 + 2 * fade + 480);
+            for (i, v) in x[a..b].iter_mut().enumerate() {
+                let g = if i < fade {
+                    1.0 - i as f64 / fade as f64
+                } else if i >= b - a - fade {
+                    (i - (b - a - fade)) as f64 / fade as f64
+                } else {
+                    0.0
+                };
+                *v *= g;
+            }
+            let r = run(&x);
+            assert_eq!(
+                (r.clicks.len(), r.gaps.len(), r.soft_gaps()),
+                (0, 1, 1),
+                "{fade}: {}",
+                r.summary()
+            );
+            assert!(
+                !r.events.is_empty() && r.hard() == 0,
+                "{fade}: {}",
+                r.summary()
+            );
+        }
+
+        let w = 2.0 * PI * 997.0 / RATE as f64;
+        let shifted = |i: usize, d: f64| 0.5 * (w * i as f64 + d).sin();
+        let jump: Vec<f64> = (0..RATE as usize * 3)
+            .map(|i| shifted(i, if i < 96_013 { 0.0 } else { 0.3 }))
+            .collect();
+        let r = run(&jump);
+        assert_eq!((r.clicks.len(), r.hard()), (1, 1), "{}", r.summary());
+        let blend: Vec<f64> = (0..RATE as usize * 3)
+            .map(|i| {
+                let g = ((i as f64 - 96_013.0) / 240.0).clamp(0.0, 1.0);
+                (1.0 - g) * shifted(i, 0.0) + g * shifted(i, 0.3)
+            })
+            .collect();
+        let r = run(&blend);
+        assert!(r.clicks.is_empty() && r.gaps.is_empty(), "{}", r.summary());
     }
 
     #[test]

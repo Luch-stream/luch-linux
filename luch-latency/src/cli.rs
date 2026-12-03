@@ -168,7 +168,15 @@ pub fn tone(args: &[String]) -> Result<(), String> {
     let (x, rate) = crate::tone::read_wav(&bytes)?;
     let r = crate::tone::analyse(&x, rate, &o);
     for e in r.events.iter().take(20) {
-        println!("{:9.3} s  {:?} {:.3}", e.at_s, e.kind, e.size);
+        let hard = if e.hard { " hard" } else { "" };
+        println!("{:9.3} s  {:?} {:.3}{hard}", e.at_s, e.kind, e.size);
+    }
+    for k in r.clicks.iter().take(20) {
+        println!("{:9.3} s  click {:.1} dB", k.at_s, k.db);
+    }
+    for g in r.gaps.iter().take(20) {
+        let soft = if g.soft { "soft" } else { "hard" };
+        println!("{:9.3} s  gap {:.0} ms, {soft}", g.at_s, g.ms);
     }
     println!("{}", r.summary());
     r.events
