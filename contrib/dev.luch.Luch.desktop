@@ -1,0 +1,18 @@
+# Luch's window. install.sh puts the full path of luch-gui in Exec. SPDX-License-Identifier: GPL-3.0-or-later
+[Desktop Entry]
+Type=Application
+Name=Luch
+GenericName=Show the screen on a TV
+GenericName[ru]=Показ экрана на ТВ
+GenericName[uk]=Показ екрана на телевізорі
+Comment=Show this computer's screen on a TV, projector or phone
+Comment[ru]=Экран этого компьютера на ТВ, проекторе или телефоне
+Comment[uk]=Екран цього комп’ютера на телевізорі, проєкторі чи телефоні
+Icon=luch
+Exec=luch-gui
+Terminal=false
+Categories=AudioVideo;Video;
+Keywords=TV;screen;mirror;projector;
+Keywords[ru]=Луч;ТВ;экран;трансляция;проектор;
+Keywords[uk]=телевізор;екран;показ;проєктор;
+StartupWMClass=dev.luch.Luch

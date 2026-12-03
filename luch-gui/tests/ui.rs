@@ -1,0 +1,934 @@
+//! The window driven through its accessibility tree, as a screen reader sees it: no window opens, no GPU is needed.
+//! egui_kittest also fails any control that has no accessible name.
+
+use std::time::Instant;
+
+use eframe::egui::{accesskit::Role, Ui};
+use egui_kittest::{kittest::Queryable, Harness};
+use luch_gui::{
+    direct::{Offers, Status},
+    i18n::{Texts, LANGUAGES},
+    known::{Info, Known},
+    media::{Playback, Volume},
+    messages::{Command, Event, GroupRequest, Pick, ReceiverSettings, Request, SenderSettings},
+    model::{GroupError, Model},
+    pairing::Step,
+    prefs::Look,
+    receivers::Receiver,
+    report::Written,
+    stats::Stats,
+    theme,
+    ui::{draw, View},
+    update::Update,
+    web::Browser,
+};
+
+struct Rig {
+    model: Model,
+    view: View,
+    texts: Texts,
+    sent: Vec<Command>,
+    ready: bool,
+}
+
+fn receiver(id: &str, name: &str) -> Receiver {
+    Receiver {
+        id: id.into(),
+        name: name.into(),
+        model: "Android TV".into(),
+        ..Receiver::default()
+    }
+}
+
+/// A model with luchd up and two receivers.
+fn model() -> Model {
+    let mut m = Model::default();
+    let t = Instant::now();
+    for event in [
+        Event::Service(true),
+        Event::Sources(
+            ["fast", "virtual", "monitor", "window"]
+                .map(String::from)
+                .into(),
+        ),
+        Event::Receivers(vec![receiver("a", "Living room"), receiver("b", "Bedroom")]),
+        Event::Sender(SenderSettings {
+            local_audio: true,
+            local_in_step: Some(true),
+            watch_device: false,
+            update_check: true,
+        }),
+        Event::Update(Update::parse(r#"{"current":"0.5.2","latest":"0.5.2"}"#)),
+    ] {
+        m.apply(event, t);
+    }
+    m
+}
+
+fn draw_rig(ui: &mut Ui, rig: &mut Rig) {
+    if !rig.ready {
+        // The fonts take effect from the next frame.
+        theme::install(ui.ctx());
+        rig.ready = true;
+        return;
+    }
+    let sent = draw(ui, &mut rig.model, &mut rig.view, &rig.texts, None);
+    rig.sent.extend(sent);
+}
+
+fn window(model: Model, language: &str) -> Harness<'static, Rig> {
+    let rig = Rig {
+        model,
+        view: View::default(),
+        texts: Texts::new(language),
+        sent: Vec::new(),
+        ready: false,
+    };
+    let mut harness = Harness::builder()
+        .with_size([460.0, 720.0])
+        .build_ui_state(draw_rig, rig);
+    harness.run_steps(3);
+    harness
+}
+
+fn press(h: &mut Harness<'static, Rig>, label: &str) {
+    h.get_by_label(label).click();
+    h.run_steps(3);
+}
+
+fn request(id: &str, source: &str) -> Request {
+    Request {
+        id: id.into(),
+        source: source.into(),
+        size: None,
+    }
+}
+
+fn picture(m: &mut Model, id: &str) {
+    let (t, stats) = (Instant::now(), Stats::parse(r#"{"sender":{"fps":60}}"#));
+    m.start(request(id, "fast"));
+    m.apply(Event::Mirrored(id.into(), Ok(())), t);
+    m.apply(Event::Stats(id.into(), stats), t);
+}
+
+#[test]
+fn show_and_cancel() {
+    let mut h = window(model(), "en");
+    press(&mut h, "Show: Living room");
+    assert_eq!(h.state().sent, [Command::Mirror(request("a", "fast"))]);
+    h.get_by_label("Starting…");
+    press(&mut h, "Cancel: Living room");
+    assert_eq!(h.state().sent[1..], [Command::Stop("a".into())]);
+}
+
+#[test]
+fn a_change_of_sound_during_a_show_waits_for_the_next_one() {
+    let mut m = model();
+    let settings = ReceiverSettings {
+        audio: "auto".into(),
+        codec: "auto".into(),
+        sizes: Vec::new(),
+        in_step: None,
+    };
+    m.apply(Event::Receiver("a".into(), settings), Instant::now());
+    picture(&mut m, "a");
+    let mut h = window(m, "en");
+    press(&mut h, "Other ways and settings: Living room");
+    let asked = h.state().sent.len();
+    press(&mut h, "Off");
+    h.get_by_label("Takes effect with the next show.");
+    assert_eq!(
+        h.state().sent[asked..],
+        [Command::SetAudio("a".into(), "off".into())]
+    );
+}
+
+#[test]
+fn other_ways_open_under_the_arrow_with_the_receivers_settings() {
+    let mut m = model();
+    m.apply(
+        Event::Receiver(
+            "a".into(),
+            ReceiverSettings {
+                audio: "auto".into(),
+                codec: "auto".into(),
+                sizes: vec![(1280, 720)],
+                in_step: None,
+            },
+        ),
+        Instant::now(),
+    );
+    let mut h = window(m, "en");
+    assert!(h.query_by_label("One Window: Living room").is_none());
+    press(&mut h, "Other ways and settings: Living room");
+    assert_eq!(
+        h.state().sent,
+        [
+            Command::Load("a".into()),
+            Command::LoadInfo("a".into()),
+            Command::LoadVolume("a".into())
+        ]
+    );
+    press(&mut h, "Off");
+    assert_eq!(
+        h.state().sent[3..],
+        [Command::SetAudio("a".into(), "off".into())]
+    );
+    press(&mut h, "One Window: Living room");
+    assert_eq!(
+        h.state().sent[4..],
+        [Command::Mirror(request("a", "window"))]
+    );
+}
+
+#[test]
+fn a_second_show_asks_first() {
+    for (answer, expected) in [
+        (
+            "Switch",
+            vec![
+                Command::Stop("a".into()),
+                Command::Mirror(request("b", "fast")),
+            ],
+        ),
+        ("Show on Both", vec![Command::Mirror(request("b", "fast"))]),
+        ("Cancel", Vec::new()),
+    ] {
+        let mut m = model();
+        picture(&mut m, "a");
+        let mut h = window(m, "en");
+        press(&mut h, "Show: Bedroom");
+        h.get_by_label("A show is already running");
+        assert!(h.state().sent.is_empty(), "nothing before the answer");
+        press(&mut h, answer);
+        assert_eq!(h.state().sent, expected, "{answer}");
+        assert!(h.query_by_label("A show is already running").is_none());
+    }
+}
+
+#[test]
+fn the_code_goes_to_luchd() {
+    let mut m = model();
+    m.start(request("a", "fast"));
+    let refused = "TV asks for pairing: enter the code it shows (`luchctl pair a`)";
+    m.apply(
+        Event::Mirrored("a".into(), Err(refused.into())),
+        Instant::now(),
+    );
+    let mut h = window(m, "en");
+    let field = h.get_by_role(Role::TextInput);
+    field.focus();
+    h.run_steps(2);
+    // As pasted from a message: only the digits count.
+    h.get_by_role(Role::TextInput).type_text("123 456");
+    h.run_steps(3);
+    press(&mut h, "Connect");
+    assert_eq!(
+        h.state().sent,
+        [Command::Pair {
+            id: "a".into(),
+            code: "123456".into()
+        }]
+    );
+}
+
+#[test]
+fn settings_change_the_window_and_luchd() {
+    let mut h = window(model(), "en");
+    press(&mut h, "Settings");
+    assert_eq!(h.state().sent, [Command::LoadReceiving]);
+    h.state_mut().sent.clear();
+    press(&mut h, "Light");
+    assert_eq!(h.state().view.prefs.look, Look::Light);
+    press(&mut h, "Detailed");
+    assert!(!h.state().view.prefs.compact);
+    h.get_by_role_and_label(Role::CheckBox, "Sound on this computer too")
+        .click();
+    h.run_steps(3);
+    assert_eq!(h.state().sent, [Command::SetLocalAudio(false)]);
+    press(&mut h, "Check");
+    assert_eq!(h.state().sent[1..], [Command::CheckUpdate]);
+    press(&mut h, "Back");
+    // Detailed cards have every way in view.
+    h.get_by_label("One Window: Living room");
+    h.get_by_label("One Window: Bedroom");
+}
+
+#[test]
+fn without_the_service_it_can_be_started() {
+    let mut m = model();
+    m.apply(Event::Service(false), Instant::now());
+    let mut h = window(m, "en");
+    press(&mut h, "Start the Service");
+    assert_eq!(h.state().sent, [Command::StartService]);
+    h.get_by_label("Starting the service…");
+}
+
+/// Every state in every language draws, with a name on every control.
+#[test]
+fn every_state_draws_in_every_language() {
+    let t = Instant::now();
+    let states: [fn(&mut Model, Instant); 10] = [
+        |_, _| {},
+        |m, t| {
+            m.start(request("a", "monitor"));
+            m.apply(Event::Mirrored("a".into(), Ok(())), t);
+            m.apply(
+                Event::Stats("a".into(), Stats::parse(r#"{"state":"asking"}"#)),
+                t,
+            );
+        },
+        |m, _| picture(m, "a"),
+        |m, t| {
+            m.apply(
+                Event::MirrorFailed("a".into(), "receiver went away".into()),
+                t,
+            );
+            m.apply(Event::Error("no reply".into()), t);
+        },
+        |m, t| {
+            m.apply(Event::Receivers(vec![receiver("cast:1", "Chromecast")]), t);
+        },
+        |m, t| {
+            m.apply(Event::Receivers(Vec::new()), t);
+        },
+        |m, _| {
+            m.cast("a", vec!["/tmp/a.mkv".into()]);
+        },
+        |m, t| {
+            let film = r#"{"state":"playing","pos":5,"dur":60}"#;
+            m.apply(Event::Media("a".into(), Playback::parse(film)), t);
+        },
+        |m, t| {
+            m.cast("a", vec!["/tmp/a.jpg".into()]);
+            m.apply(Event::Cast("a".into(), Ok("photo".into())), t);
+        },
+        |m, t| {
+            m.cast("a", vec!["/tmp/a.mkv".into()]);
+            m.apply(Event::Cast("a".into(), Err("media_failed".into())), t);
+        },
+    ];
+    for (language, _) in LANGUAGES {
+        for state in states {
+            let mut m = model();
+            state(&mut m, t);
+            let mut h = window(m, language);
+            h.state_mut().view.open.insert("a".into());
+            h.state_mut().view.more.insert("a".into());
+            h.run_steps(3);
+            h.state_mut().view.settings = true;
+            h.run_steps(3);
+        }
+    }
+}
+
+#[test]
+fn the_language_is_chosen_in_settings() {
+    let mut h = window(model(), "en");
+    press(&mut h, "Settings");
+    h.get_by_role(Role::ComboBox).click();
+    h.run_steps(3);
+    press(&mut h, "Українська");
+    assert_eq!(h.state().view.prefs.language, Some("uk"));
+}
+
+#[test]
+fn a_browser_asking_waits_until_the_open_question_is_answered() {
+    let mut m = model();
+    let t = Instant::now();
+    m.start(request("a", "fast"));
+    let refused = "TV asks for pairing: enter the code it shows (`luchctl pair a`)";
+    m.apply(Event::Mirrored("a".into(), Err(refused.into())), t);
+    m.apply(Event::PairingChanged("a".into(), Step::Code), t);
+    let waiting = Browser {
+        id: "r1".into(),
+        name: "TV browser".into(),
+        address: "192.0.2.9".into(),
+        code: Some("4821".into()),
+    };
+    m.apply(Event::Web(None, vec![waiting]), t);
+    let h = window(m, "en");
+    h.get_by_label("Code on the screen");
+    assert!(
+        h.query_by_label("Allow").is_none(),
+        "one question at a time"
+    );
+}
+
+#[test]
+fn a_failed_pairing_says_why_and_offers_another_try() {
+    let mut m = model();
+    m.start(request("a", "fast"));
+    let refused =
+        "TV asks for pairing: allow it on the TV, then enter the code it shows (`luchctl pair a`)";
+    let t = Instant::now();
+    m.apply(Event::Mirrored("a".into(), Err(refused.into())), t);
+    m.apply(
+        Event::PairingChanged("a".into(), Step::Failed("the TV refused".into())),
+        t,
+    );
+    let mut h = window(m, "en");
+    h.get_by_label("Could not connect to Living room.");
+    h.get_by_label("Details: the TV refused");
+    press(&mut h, "Try Again");
+    assert_eq!(h.state().sent, [Command::Connect("a".into())]);
+}
+
+#[test]
+fn after_an_update_the_fast_mode_is_asked_for_and_not_used() {
+    let mut m = model();
+    let kms = "/home/a/.local/bin/luch-kms";
+    let update = Update::parse(&format!(r#"{{"current":"0.5.2","setcap":"{kms}"}}"#));
+    m.apply(Event::Update(update), Instant::now());
+    let mut h = window(m, "en");
+    press(&mut h, "Show: Living room");
+    assert_eq!(h.state().sent, [Command::Mirror(request("a", "monitor"))]);
+    press(&mut h, "Allow (asks for the password)");
+    assert_eq!(h.state().sent[1..], [Command::AllowFastMode(kms.into())]);
+}
+
+#[test]
+fn another_way_is_in_reach_after_a_failure() {
+    let mut m = model();
+    m.apply(
+        Event::MirrorFailed("a".into(), "luch-kms: permission denied".into()),
+        Instant::now(),
+    );
+    let mut h = window(m, "en");
+    press(&mut h, "Other ways and settings: Living room");
+    press(&mut h, "Pick a Screen: Living room");
+    assert_eq!(
+        h.state().sent[3..],
+        [Command::Mirror(request("a", "monitor"))]
+    );
+}
+
+#[test]
+fn a_film_is_steered_from_its_card() {
+    let mut m = model();
+    let film = r#"{"state":"playing","pos":5,"dur":60}"#;
+    m.apply(
+        Event::Media("a".into(), Playback::parse(film)),
+        Instant::now(),
+    );
+    let mut h = window(m, "en");
+    h.get_by_label("0:05");
+    press(&mut h, "Pause: Living room");
+    press(&mut h, "Forward 10 Seconds: Living room");
+    press(&mut h, "Stop Showing: Living room");
+    let command = |c: &str| Command::MediaCommand("a".into(), c.into());
+    assert_eq!(
+        h.state().sent,
+        [
+            command(r#"{"do":"toggle"}"#),
+            command(r#"{"do":"skip","by":10}"#),
+            Command::StopCast("a".into())
+        ]
+    );
+}
+
+#[test]
+fn a_tv_without_luch_takes_files_only() {
+    let mut m = model();
+    let tv = Receiver {
+        id: "cast:1".into(),
+        name: "Chromecast".into(),
+        can: vec!["media".into(), "photo".into()],
+        ..Receiver::default()
+    };
+    m.apply(Event::Receivers(vec![tv]), Instant::now());
+    let mut h = window(m, "en");
+    assert!(h.query_by_label("Show: Chromecast").is_none());
+    press(&mut h, "Show a File…: Chromecast");
+    let title = "What to show on Chromecast".to_string();
+    assert_eq!(
+        h.state().sent,
+        [Command::PickFiles("cast:1".into(), Pick::Files, title)]
+    );
+}
+
+#[test]
+fn the_volume_of_a_playing_film() {
+    let mut m = model();
+    let t = Instant::now();
+    let film = r#"{"state":"playing","pos":5,"dur":60}"#;
+    m.apply(Event::Media("a".into(), Playback::parse(film)), t);
+    let volume = Volume {
+        level: 40,
+        muted: false,
+    };
+    m.apply(Event::Volume("a".into(), Some(volume)), t);
+    let mut h = window(m, "en");
+    h.get_by_label("40%");
+    press(&mut h, "Mute: Living room");
+    assert_eq!(
+        h.state().sent,
+        [Command::SetVolume("a".into(), "mute".into())]
+    );
+}
+
+#[test]
+fn a_presentation_turns_pages() {
+    let mut m = model();
+    let t = Instant::now();
+    m.present("a", "/home/a/talk.odp".into());
+    let view = "http://127.0.0.1:1234/t/";
+    m.apply(Event::Presented("a".into(), Ok(view.into())), t);
+    m.apply(Event::Page("a".into(), "2/9".into()), t);
+    let mut h = window(m, "en");
+    h.get_by_label("Page 2 of 9");
+    press(&mut h, "Next: Living room");
+    press(&mut h, "Open the Presenter View: Living room");
+    assert_eq!(
+        h.state().sent,
+        [
+            Command::DocPage("a".into(), "next".into()),
+            Command::Open(view.into())
+        ]
+    );
+}
+
+#[test]
+fn a_link_is_sent_once_it_looks_like_one() {
+    let mut h = window(model(), "en");
+    press(&mut h, "Other ways and settings: Living room");
+    press(&mut h, "Show a Link…: Living room");
+    h.get_by_role(Role::TextInput).focus();
+    h.run_steps(2);
+    h.get_by_role(Role::TextInput)
+        .type_text("https://example.org/a.mp4");
+    h.run_steps(3);
+    press(&mut h, "Show");
+    let sent = &h.state().sent;
+    assert_eq!(
+        sent.last(),
+        Some(&Command::Cast(
+            "a".into(),
+            vec!["https://example.org/a.mp4".into()]
+        ))
+    );
+}
+
+#[derive(Debug)]
+struct Dropped(std::path::PathBuf);
+
+impl eframe::egui::DroppedFile for Dropped {
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        Ok(Vec::new())
+    }
+}
+
+#[test]
+fn dropped_files_ask_which_receiver_then_go_there() {
+    let mut h = window(model(), "en");
+    let file = std::sync::Arc::new(Dropped("/home/a/photo.jpg".into()));
+    h.input_mut().dropped_files.push(file);
+    h.run_steps(3);
+    h.get_by_label("Where to show the files?");
+    h.get_by_role_and_label(Role::Button, "Bedroom").click();
+    h.run_steps(3);
+    assert_eq!(
+        h.state().sent,
+        [Command::Cast("b".into(), vec!["/home/a/photo.jpg".into()])]
+    );
+}
+
+#[test]
+fn a_tv_is_turned_off_and_forgotten_after_asking() {
+    let mut m = model();
+    let info = Info {
+        paired: true,
+        ..Info::default()
+    };
+    m.apply(Event::Info("a".into(), info, "ask".into()), Instant::now());
+    m.apply(
+        Event::Receiver(
+            "a".into(),
+            ReceiverSettings {
+                audio: "auto".into(),
+                codec: "auto".into(),
+                sizes: Vec::new(),
+                in_step: None,
+            },
+        ),
+        Instant::now(),
+    );
+    let mut h = window(m, "en");
+    // Tall enough for the whole card: what is scrolled out of view cannot be clicked.
+    h.set_size(eframe::egui::vec2(460.0, 1600.0));
+    h.state_mut().view.open.insert("a".into());
+    h.run_steps(3);
+    assert!(h.query_by_label("Turn Off the TV: Living room").is_none());
+    press(&mut h, "More Settings: Living room");
+    press(&mut h, "Always allow");
+    press(&mut h, "Turn Off the TV: Living room");
+    press(&mut h, "Forget Pairing…: Living room");
+    press(&mut h, "Forget");
+    assert_eq!(
+        h.state().sent,
+        [
+            Command::SetInputChoice("a".into(), "always".into()),
+            Command::Sleep("a".into()),
+            Command::Forget("a".into()),
+            Command::LoadInfo("a".into())
+        ]
+    );
+}
+
+#[test]
+fn a_tv_that_is_off_is_turned_on_from_below_the_list() {
+    let mut m = model();
+    let off = Known {
+        id: "c".into(),
+        name: "Kitchen".into(),
+        wake: vec!["wol".into()],
+        ..Known::default()
+    };
+    m.apply(Event::Known(vec![off]), Instant::now());
+    let mut h = window(m, "en");
+    press(&mut h, "Turn On: Kitchen");
+    h.get_by_label("Turning on…");
+    assert_eq!(h.state().sent, [Command::Wake("c".into())]);
+}
+
+#[test]
+fn a_tv_not_listed_is_searched_for_or_added() {
+    let mut h = window(model(), "en");
+    press(&mut h, "TV not listed?");
+    press(&mut h, "Search Harder");
+    press(&mut h, "Add by Address…");
+    h.get_by_role(Role::TextInput).focus();
+    h.run_steps(2);
+    h.get_by_role(Role::TextInput).type_text("192.0.2.5");
+    h.run_steps(3);
+    press(&mut h, "Add");
+    assert_eq!(
+        h.state().sent,
+        [Command::Find, Command::AddReceiver("192.0.2.5".into())]
+    );
+    let failed = Event::Added(Err("no answer".into()));
+    h.state_mut().model.apply(failed, Instant::now());
+    h.run_steps(3);
+    h.get_by_label("Could not add it: no answer");
+}
+
+#[test]
+fn a_direct_connection_says_what_it_leaves_and_can_be_left() {
+    let mut h = window(model(), "en");
+    press(&mut h, "TV not listed?");
+    h.set_size(eframe::egui::vec2(460.0, 1400.0));
+    h.run_steps(2);
+    press(&mut h, "Connect Directly (Wi-Fi Direct)…");
+    let offers = Offers {
+        tvs: vec![("0b6f1c2a".into(), "Projector".into())],
+        leaves: Some("Home".into()),
+    };
+    let t = Instant::now();
+    h.state_mut().model.apply(Event::DirectOffers(offers), t);
+    h.run_steps(3);
+    h.get_by_label("This computer leaves \"Home\" while it is on the TV's network.");
+    press(&mut h, "Projector");
+    let on = Status::parse(r#"{"step":"on","name":"Projector","ssid":"DIRECT-ab"}"#);
+    h.state_mut().model.apply(Event::Direct(on), t);
+    h.run_steps(3);
+    press(&mut h, "Leave the TV's Network");
+    assert_eq!(
+        h.state().sent,
+        [
+            Command::LoadDirect,
+            Command::Direct("0b6f1c2a".into()),
+            Command::DirectOff
+        ]
+    );
+}
+
+#[test]
+fn a_browser_is_let_in_after_its_code() {
+    let mut m = model();
+    let waiting = Browser {
+        id: "r1".into(),
+        name: "TV browser".into(),
+        address: "192.0.2.9".into(),
+        code: Some("4821".into()),
+    };
+    let url = Some("https://192.0.2.1:47801/".to_string());
+    m.apply(Event::Web(url, vec![waiting]), Instant::now());
+    let mut h = window(m, "en");
+    h.get_by_label("4821");
+    press(&mut h, "Allow");
+    assert_eq!(
+        h.state().sent,
+        [Command::ApproveBrowser("r1".into(), true), Command::LoadWeb]
+    );
+}
+
+#[test]
+fn receiving_on_this_computer_is_switched() {
+    let mut m = model();
+    m.apply(Event::Receiving(Some(false)), Instant::now());
+    let mut h = window(m, "en");
+    press(&mut h, "Settings");
+    h.get_by_role_and_label(Role::CheckBox, "Receive on this computer")
+        .click();
+    h.run_steps(3);
+    assert_eq!(
+        h.state().sent,
+        [Command::LoadReceiving, Command::SetReceiving(true)]
+    );
+}
+
+#[test]
+fn a_report_is_written_and_sent_only_when_asked() {
+    let mut h = window(model(), "en");
+    press(&mut h, "Settings");
+    h.set_size(eframe::egui::vec2(460.0, 1400.0));
+    h.run_steps(2);
+    press(&mut h, "Report a Problem…");
+    press(&mut h, "Make the File");
+    let written = Written {
+        path: "/home/a/Downloads/r.zip".into(),
+        can_send: true,
+    };
+    let t = Instant::now();
+    h.state_mut().model.apply(Event::Reported(Ok(written)), t);
+    h.run_steps(3);
+    press(&mut h, "Send to the Developers");
+    assert_eq!(
+        h.state().sent[1..],
+        [
+            Command::Report(String::new()),
+            Command::SendReport("/home/a/Downloads/r.zip".into())
+        ]
+    );
+}
+
+/// `a` (Living room) and `b` (Bedroom) playing as a group, as luchd lists them and tells their numbers.
+fn group(m: &mut Model) {
+    let t = Instant::now();
+    let mirroring = |id, name| Receiver {
+        mirroring: true,
+        ..receiver(id, name)
+    };
+    m.apply(
+        Event::Receivers(vec![
+            mirroring("a", "Living room"),
+            mirroring("b", "Bedroom"),
+        ]),
+        t,
+    );
+    let stats = Stats::parse(
+        r#"{"sender":{"fps":60},"group":{"id":"g","mode":"watch","d_video_ms":150,"d_audio_ms":150,
+            "members":[{"id":"a","name":"Living room","role":"both","offset_ms":0},
+                       {"id":"b","name":"Bedroom","role":"audio","offset_ms":40}],
+            "local":{"in_step":true,"playing":true,"offset_ms":-15,"late":true}}}"#,
+    );
+    for id in ["a", "b"] {
+        m.apply(Event::Stats(id.into(), stats.clone()), t);
+    }
+}
+
+#[test]
+fn several_receivers_are_picked_and_shown_together() {
+    let mut h = window(model(), "en");
+    press(&mut h, "Show on Several…");
+    assert_eq!(
+        h.state().sent,
+        [Command::Load("a".into()), Command::Load("b".into())]
+    );
+    h.get_by_label("Pick at least two receivers.");
+    for name in ["Living room", "Bedroom"] {
+        h.get_by_role_and_label(Role::CheckBox, name).click();
+        h.run_steps(3);
+    }
+    // The second card's roles; the picture goes first whatever the order of the list.
+    h.get_all_by_label("Sound").nth(1).unwrap().click();
+    h.run_steps(3);
+    h.get_all_by_label("Picture").next().unwrap().click();
+    h.run_steps(3);
+    press(&mut h, "All in step");
+    h.get_by_label("The same small delay everywhere. For several rooms.");
+    press(&mut h, "Show on Selected (2)");
+    assert_eq!(
+        h.state().sent[2..],
+        [Command::MirrorGroup(GroupRequest {
+            ids: vec!["a".into(), "b".into()],
+            roles: vec!["video".into(), "audio".into()],
+            source: "fast".into(),
+            mode: "watch".into(),
+        })]
+    );
+    h.get_by_label("Starting…");
+    press(&mut h, "Cancel");
+    assert_eq!(h.state().sent[3..], [Command::Stop("a".into())]);
+}
+
+#[test]
+fn this_computer_plays_in_step_when_its_sound_is_on() {
+    let mut h = window(model(), "en");
+    press(&mut h, "Show on Several…");
+    h.get_by_role_and_label(Role::CheckBox, "Sound from this computer too, in step")
+        .click();
+    h.run_steps(3);
+    assert_eq!(h.state().sent[2..], [Command::SetLocalInStep(false)]);
+
+    let mut m = model();
+    m.apply(
+        Event::Sender(SenderSettings {
+            local_audio: false,
+            local_in_step: Some(true),
+            watch_device: false,
+            update_check: true,
+        }),
+        Instant::now(),
+    );
+    let mut h = window(m, "en");
+    press(&mut h, "Show on Several…");
+    h.get_by_label("Sound on this computer is off in Settings.");
+}
+
+#[test]
+fn a_receiver_that_cannot_play_in_step_is_not_offered() {
+    let mut m = model();
+    m.apply(
+        Event::Receiver(
+            "b".into(),
+            ReceiverSettings {
+                audio: "auto".into(),
+                codec: "auto".into(),
+                sizes: Vec::new(),
+                in_step: Some(false),
+            },
+        ),
+        Instant::now(),
+    );
+    let mut h = window(m, "en");
+    press(&mut h, "Show on Several…");
+    h.get_by_label("Needs a newer Luch to play together with others");
+    h.get_by_role_and_label(Role::CheckBox, "Bedroom").click();
+    h.run_steps(3);
+    assert!(h.state().view.choice.roles.is_empty());
+}
+
+#[test]
+fn a_members_card_speaks_for_the_whole_group() {
+    let mut m = model();
+    group(&mut m);
+    let mut h = window(m, "en");
+    h.get_by_label("Together with Bedroom");
+    press(&mut h, "Stop on All: Living room");
+    assert_eq!(h.state().sent, [Command::Stop("a".into())]);
+    assert_eq!(h.get_all_by_label("Stopping…").count(), 2, "both cards");
+}
+
+#[test]
+fn a_running_group_is_changed_from_its_page() {
+    let mut m = model();
+    group(&mut m);
+    let t = Instant::now();
+    let mut receivers = m.receivers.clone();
+    receivers.push(receiver("c", "Kitchen"));
+    m.apply(Event::Receivers(receivers), t);
+    let mut h = window(m, "en");
+    press(&mut h, "Manage the Show: Living room");
+    h.get_by_label("Delay for all ≈150 ms");
+    h.get_by_label("+40 ms");
+    h.get_by_label("This computer");
+    h.get_by_label("This computer's sound output is slow, so its sound comes a little late.");
+    h.get_by_label("Sound correction: This computer");
+    press(&mut h, "Add a Receiver");
+    h.get_all_by_label("Sound").last().unwrap().click();
+    h.run_steps(3);
+    press(&mut h, "Add a Receiver: Kitchen");
+    h.get_by_label("Adding Kitchen…");
+    press(&mut h, "Remove: Bedroom");
+    assert!(h.query_by_label("Remove: Bedroom").is_none());
+    press(&mut h, "Stop Showing");
+    let sent = h.state().sent.clone();
+    assert_eq!(
+        sent[sent.len() - 3..],
+        [
+            Command::AddToGroup {
+                member: "a".into(),
+                id: "c".into(),
+                role: "audio".into()
+            },
+            Command::RemoveFromGroup("b".into()),
+            Command::Stop("a".into())
+        ]
+    );
+}
+
+#[test]
+fn a_refusal_and_a_member_that_left_are_told_in_words() {
+    let mut m = model();
+    m.group_error = Some(GroupError::Start(
+        "Bedroom cannot play in step yet: update it".into(),
+    ));
+    let mut h = window(m, "en");
+    press(&mut h, "Show on Several…");
+    h.get_by_label("Bedroom cannot play together with others yet. Update Luch on it.");
+    press(
+        &mut h,
+        "Close: Bedroom cannot play together with others yet. Update Luch on it.",
+    );
+    assert_eq!(h.state().model.group_error, None);
+
+    let mut m = model();
+    group(&mut m);
+    let t = Instant::now();
+    let mut receivers = m.receivers.clone();
+    receivers[1].mirroring = false;
+    m.apply(Event::Receivers(receivers), t);
+    let mut h = window(m, "en");
+    press(&mut h, "Show on Several…");
+    h.get_by_label("No longer in the show: Bedroom");
+    h.get_by_label("The other receivers go on.");
+}
+
+/// The group's page in each of its states, in every language.
+#[test]
+fn every_group_state_draws_in_every_language() {
+    let t = Instant::now();
+    let states: [fn(&mut Model, Instant); 5] = [
+        |_, _| {},
+        |m, _| {
+            m.start_group(GroupRequest {
+                ids: vec!["a".into(), "b".into()],
+                roles: vec!["both".into(), "both".into()],
+                source: "monitor".into(),
+                mode: "interactive".into(),
+            });
+        },
+        |m, _| group(m),
+        |m, _| {
+            group(m);
+            m.add_to_group("a", "c", "both");
+            m.group_error = Some(GroupError::Add("c did not answer".into()));
+        },
+        |m, t| {
+            m.apply(Event::Error("no reply".into()), t);
+            m.group_error = Some(GroupError::Start(
+                "Bedroom is playing already: stop it first".into(),
+            ));
+        },
+    ];
+    for (language, _) in LANGUAGES {
+        for state in states {
+            let mut m = model();
+            state(&mut m, t);
+            let mut h = window(m, language);
+            h.state_mut().view.group = true;
+            h.state_mut()
+                .view
+                .choice
+                .roles
+                .insert("a".into(), Default::default());
+            h.run_steps(3);
+            h.state_mut().view.group = false;
+            h.run_steps(3);
+        }
+    }
+}

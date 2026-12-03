@@ -81,7 +81,7 @@ jobs:
         run: |
           name=luch-linux-${GITHUB_REF_NAME//\//-}-x86_64
           mkdir -p "$name/bin" "$name/gnome-extension" "$name/assets"
-          cp target/release/{luchd,luchctl,luch-kms,luch-recv} "$name/bin/"
+          cp target/release/{luchd,luchctl,luch-kms,luch-recv,luch-gui} "$name/bin/"
           strip "$name"/bin/*
           cp -r contrib docs install.sh README.md README.ru.md LICENSE "$name/"
           cp -r browser-extension "$name/"

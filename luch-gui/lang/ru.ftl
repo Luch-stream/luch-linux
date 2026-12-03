@@ -1,0 +1,290 @@
+# Тексты окна по-русски, словами из словаря docs/ux-review.md.
+language-name = Русский
+
+## Header
+
+app-subtitle = Показ экрана на ТВ
+header-showing = Идёт показ: { $name }
+header-showing-many = Показ на нескольких приёмниках
+header-no-service = Служба не запущена
+settings = Настройки
+back = Назад
+dismiss = Закрыть
+
+## A receiver
+
+projector = Проектор
+tv = Телевизор
+no-mirror = На этом ТВ нет Луча, поэтому экран показать нельзя
+showing = Идёт показ
+show-screen = Показать экран
+show = Показать
+source-monitor = Выбрать экран
+source-window = Одно окно
+source-virtual = Как второй экран
+source-audio = Только звук
+source-fast169 = В формате 16:9
+more = Другие способы и настройки
+less = Свернуть
+more-settings = Дополнительно
+sound-and-picture = Звук и картинка
+
+## A show
+
+starting = Запускаю показ…
+cancel = Отмена
+stopping = Останавливаю…
+reading = Читаю настройки приёмника…
+waiting-title = Жду вашего разрешения
+waiting-text = На этом компьютере открылось окно общего доступа к экрану. Выберите в нём, что показать.
+sound-playing = Звук этого компьютера играет на приёмнике.
+stat-fps = кадров/с
+stat-delay = задержка
+stat-picture = картинка
+milliseconds = ≈{ $ms } мс
+stop = Остановить показ
+ended-title = Показ остановлен на приёмнике
+screen-off = Экран этого компьютера выключен
+failed-title = Показ остановился
+failed-text = Проверьте, что приёмник включён и в той же сети.
+failed-details = Подробности: { $reason }
+retry = Попробовать ещё раз
+close = Закрыть
+
+## A receiver's settings
+
+sound = Звук
+sound-auto = Авто
+sound-on = Без задержки
+sound-sync = Синхронно
+sound-off = Выключен
+sound-auto-hint = Если на старом ТВ звук отстаёт, картинка немного подождёт его.
+sound-on-hint = Картинка и звук идут сразу. На старых ТВ звук может отставать.
+sound-sync-hint = Картинка всегда ждёт звук: точное совпадение, но задержка больше.
+sound-off-hint = Только картинка, без звука. Задержка наименьшая.
+sound-next = Подействует со следующего показа.
+codec = Видеокодек
+codec-auto = Авто
+size = Размер картинки
+size-default = Обычный
+next-show = Изменения здесь действуют со следующего показа.
+
+## Files
+
+show-file = Показать файл…
+file = Файл
+file-title = Что показать на «{ $name }»
+casting = Показывает файл
+sending = Отправляю…
+cast-failed = Не получилось показать файл
+present-file = Показать презентацию…
+page-of = Страница { $page } из { $pages }
+page-back = Назад
+page-next = Дальше
+presenter-view = Открыть вид докладчика
+show-link = Показать ссылку…
+link-title = Показать ссылку
+link-text = «{ $name }» откроет её сам: видео, музыку или картинку.
+drop-title = Где показать файлы?
+photo-on = Фото на экране. Листать можно пультом.
+document-on = Документ на экране.
+media-failed = Приёмник не смог это воспроизвести.
+play = Играть
+pause = Пауза
+replay = Сначала
+back-10 = Назад на 10 секунд
+forward-10 = Вперёд на 10 секунд
+volume = Громкость
+mute = Выключить звук
+unmute = Включить звук
+position = Позиция
+
+## The TV itself
+
+tv-section = Телевизор
+input-choice = Управление с телевизора
+input-ask = Спрашивать
+input-always = Всегда разрешено
+input-hint = Касания, клавиатура или мышь ТВ могут управлять этим компьютером.
+turn-off = Выключить ТВ
+forget = Забыть сопряжение…
+forget-title = Забыть «{ $name }»?
+forget-text = В следующий раз он снова покажет код.
+forget-yes = Забыть
+off-heading = Выключенные
+turn-on = Включить
+waking = Включаю…
+learn = Запомнить пульт
+learn-hint = В режиме сна этот телевизор пропадает из сети. Чтобы включать его отсюда: выключите его, нажмите «Запомнить пульт», а затем кнопку питания на пульте.
+learning = Нажмите кнопку питания на пульте ТВ.
+
+## Finding
+
+not-listed = Не видно телевизора?
+search-harder = Искать настойчивее
+add-address = Добавить по адресу…
+add-title = Добавить приёмник
+add-text = Его адрес или ссылка из QR-кода. Сначала откройте на нём Луч.
+add = Добавить
+add-failed = Не получилось добавить: { $reason }
+rung-mdns = Сеть
+rung-scan = Все адреса сети
+rung-sound = Звук ТВ (микрофон)
+rung-qr = QR-код (камера)
+rung-direct = Прямое подключение
+search-sound-hint = На ТВ выберите «Сказать адрес звуком».
+
+## Direct
+
+direct-button = Прямое подключение (Wi-Fi Direct)…
+direct-title = Прямое подключение
+direct-text = Когда общей сети между компьютером и ТВ нет: ТВ создаёт свою сеть Wi-Fi.
+direct-leaves = Пока компьютер в сети ТВ, он выйдет из «{ $network }».
+direct-none = Рядом нет ТВ, который это умеет. Откройте Луч на ТВ с включённым Bluetooth.
+direct-looking = Слушаю по Bluetooth…
+direct-opening = Договариваюсь с ТВ по Bluetooth…
+direct-asking = Разрешите подключение на ТВ.
+direct-joining = Захожу в сеть ТВ…
+direct-on = В сети ТВ «{ $network }».
+direct-failed = Прямое подключение не получилось: { $reason }
+direct-off = Выйти из сети ТВ
+
+## The web receiver
+
+web = Приёмник в браузере
+web-hint = ТВ или компьютер с браузером тоже может показывать: откройте на нём этот адрес.
+copy = Скопировать
+open-here = Открыть здесь
+web-forget = Забыть
+web-ask = Браузер хочет смотреть
+web-who = «{ $name }» ({ $address }) хочет видеть этот экран.
+web-same-code = Разрешайте, только если на его странице тот же код.
+allow = Разрешить
+deny = Не разрешать
+
+## Reporting
+
+report = Сообщить о проблеме…
+report-title = Сообщить о проблеме
+report-text = Что случилось? Названия и адреса в файле заменяются.
+report-write = Создать файл
+report-writing = Собираю нужное…
+report-written = Файл лежит в { $path }. Ничего не отправлено.
+report-folder = Открыть папку
+report-send-hint = Только если нажмёте: разработчики получат файл.
+report-send = Отправить разработчикам
+report-sending = Отправляю…
+report-sent = Отправлено. Номер отчёта: { $number }.
+
+## Pairing
+
+pair-title = Код с экрана
+pair-allow = На «{ $name }» разрешите подключение этого компьютера.
+pair-text = На «{ $name }» появились шесть цифр. Это нужно только в первый раз.
+pair-wrong = Не получилось. На «{ $name }» появится новый код.
+pair-failed = Не удалось подключиться к «{ $name }».
+code = Код
+connect = Подключить
+connecting = Подключаю…
+
+## A second show
+
+second-title = Показ уже идёт
+second-text = Сейчас показ идёт на «{ $other }». Переключить на «{ $name }» или показывать на оба?
+second-switch = Переключить
+second-both = Показывать на оба
+
+## Nothing to list
+
+searching-title = Ищу приёмники…
+searching-text = Откройте Луч на телевизоре: он появится здесь.
+service-title = Служба Луча не запущена
+service-text = Без неё приёмников не видно.
+service-start = Запустить службу Луча
+fast-off = После обновления быстрый режим выключен, пока не разрешить его снова.
+fast-allow = Разрешить (спросит пароль)
+service-starting = Запускаю службу…
+
+## Settings
+
+theme = Тема
+theme-system = Как в системе
+theme-light = Светлая
+theme-dark = Тёмная
+language = Язык
+language-system = Как в системе
+cards = Приёмники
+cards-compact = Компактно
+cards-full = Подробно
+cards-compact-hint = Одна строка на приёмник, остальное под стрелкой.
+cards-full-hint = Все способы показа всегда на виду.
+local-audio = Звук и на этом компьютере
+local-audio-hint = Во время показа звук играет здесь и на приёмнике.
+watch-device = Следить за нагревом и батареей ТВ
+watch-device-hint = Приёмник покажет значок, когда греется. Со следующего показа.
+update-check = Проверять обновления
+update-check-hint = Сообщать о новой версии Луча.
+quiet = Уведомления во время показа
+quiet-ask = Спрашивать
+quiet-hide = Скрывать
+quiet-keep = Оставлять
+receive-here = Принимать на этом компьютере
+receive-here-hint = Телефоны, Mac и другие компьютеры смогут показывать свой экран здесь, в окне.
+version = Версия { $version }
+update-latest = Это последняя версия.
+update-available = Доступна версия { $version }.
+update-check-now = Проверить
+update-install = Обновить
+update-checking = Проверяю…
+update-downloading = Скачиваю… { $percent }%
+update-installing = Устанавливаю…
+update-waiting = Установлено. Заработает, когда ничего не будет показываться.
+update-restarting = Перезапускаю…
+update-failed = Обновить не получилось: { $reason }
+
+## Several receivers
+
+group-entry = Показать на нескольких…
+group-title = Несколько приёмников
+role-both = Картинка и звук
+role-picture = Картинка
+role-sound = Звук
+group-busy = Сейчас что-то показывает
+group-old = Нужна новая версия Луча, чтобы играть вместе с другими
+group-how = Как показывать
+group-fast = Быстро
+group-together = Все в такт
+group-fast-hint = Картинка без задержки, звук на других приёмниках подстраивается под неё.
+group-together-hint = Одинаковая небольшая задержка везде. Для нескольких комнат.
+group-here-in-step = Звук и с этого компьютера, в такт
+group-here-on-hint = Компьютер играет звук вместе с приёмниками, без эха.
+group-here-at-once-hint = Компьютер играет звук сразу, раньше приёмников.
+group-here-off = Звук на этом компьютере выключен в настройках.
+group-start = Показать на выбранных ({ $count })
+group-pick-two = Выберите хотя бы два приёмника.
+group-matching = Подстраиваю приёмники друг под друга…
+group-delay = Задержка для всех ≈{ $ms } мс
+group-sound-waits = Картинка без задержки, звук ждёт её ≈{ $ms } мс
+group-at-once = Картинка и звук без задержки
+group-remove = Убрать
+group-offset-sound = Поправка звука
+group-offset-picture = Поправка картинки
+group-ms = { $ms } мс
+group-offset-hint = Двигайте поправку, если звук на приёмнике опережает другие или отстаёт от них.
+group-here = Этот компьютер
+group-here-late = Выход звука этого компьютера медленный, поэтому звук здесь немного опаздывает.
+group-here-no-output = Нет выхода звука
+group-here-cannot = Сейчас не может играть в такт
+group-adding = Добавляю «{ $name }»…
+group-add = Добавить приёмник
+group-stop = Остановить на всех
+group-with = Вместе с: { $names }
+group-manage = Управлять показом
+group-left = Больше не в показе: { $names }
+group-left-text = Остальные приёмники показывают дальше.
+group-refused-old = «{ $name }» пока не умеет играть вместе с другими. Обновите на нём Луч.
+group-refused-busy = «{ $name }» уже что-то показывает. Сначала остановите это.
+group-refused-picture = «{ $name }» не может показать картинку этого показа. Добавьте его только для звука.
+group-start-failed = Не удалось начать показ
+group-add-failed = Не удалось добавить приёмник
+group-remove-failed = Не удалось убрать приёмник

@@ -1,0 +1,206 @@
+//! Draws the model. Everything the person does goes into the model, whose commands are returned for the worker.
+
+mod card;
+mod cast;
+mod details;
+mod dialogs;
+mod direct;
+mod empty;
+mod group;
+mod header;
+mod manage;
+mod report;
+mod search;
+mod settings;
+mod web;
+pub mod widgets;
+
+use std::collections::BTreeSet;
+
+use eframe::egui::{self, Frame, Margin, TextureHandle, Ui};
+
+use crate::{
+    i18n::Texts,
+    messages::{Command, Request},
+    model::{Choice, Model, Role},
+    prefs::Prefs,
+    theme::{icon, Palette},
+};
+
+/// What only the window knows.
+#[derive(Default)]
+pub struct View {
+    pub prefs: Prefs,
+    /// The settings page is open.
+    pub settings: bool,
+    /// The receivers whose cards are open.
+    pub open: BTreeSet<String>,
+    /// The open cards that show their seldom needed settings too.
+    pub more: BTreeSet<String>,
+    /// The digits typed into the pairing dialog.
+    pub code: String,
+    /// The receiver whose position slider is held, and where.
+    pub seek: Option<(String, f64)>,
+    /// The receiver a link is being typed for, and the link.
+    pub link: Option<(String, String)>,
+    /// What happened, while the report dialog is open.
+    pub report: Option<String>,
+    pub direct_open: bool,
+    /// "TV not listed?" is open.
+    pub find_open: bool,
+    /// The address being typed to add a receiver, and whether it was sent.
+    pub add: Option<String>,
+    pub add_sent: bool,
+    /// The receiver the person is asked about forgetting.
+    pub forget: Option<String>,
+    /// Files dropped on the window while it is not clear which receiver they are for.
+    pub dropped: Option<Vec<String>>,
+    /// The same for the volume slider.
+    pub volume: Option<(String, u8)>,
+    /// A show asked for while another is running, waiting for the person to say what to do.
+    pub second: Option<Request>,
+    /// The page of several receivers at once is open.
+    pub group: bool,
+    /// What is picked there before a group starts.
+    pub choice: Choice,
+    /// The member whose correction slider is held, and where.
+    pub offset: Option<(String, i32)>,
+    /// A receiver is being picked to join the group of this member, to play this role.
+    pub add_to: Option<(String, Role)>,
+}
+
+/// One frame's drawing.
+struct Draw<'a> {
+    model: &'a mut Model,
+    view: &'a mut View,
+    texts: &'a Texts,
+    p: Palette,
+    out: Vec<Command>,
+    /// A question is already on screen in this frame: any other waits for it to be answered.
+    asking: bool,
+}
+
+/// The widest the content grows; a wider window centers it.
+const COLUMN: f32 = 520.0;
+
+pub fn draw(
+    ui: &mut Ui,
+    model: &mut Model,
+    view: &mut View,
+    texts: &Texts,
+    logo: Option<&TextureHandle>,
+) -> Vec<Command> {
+    let p = Palette::of(ui.ctx().theme());
+    let frame = Frame::new().fill(p.bg).inner_margin(Margin::same(16));
+    let mut d = Draw {
+        model,
+        view,
+        texts,
+        p,
+        out: Vec::new(),
+        asking: false,
+    };
+    egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+        let width = ui.available_width().min(COLUMN);
+        let side = (ui.available_width() - width) / 2.0;
+        ui.horizontal_top(|ui| {
+            ui.add_space(side);
+            ui.vertical(|ui| {
+                ui.set_width(width);
+                d.header(ui, logo);
+                ui.add_space(8.0);
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 10.0;
+                        d.page(ui);
+                    });
+            });
+        });
+    });
+    d.drops(ui.ctx());
+    d.dialogs(ui.ctx());
+    d.add_dialog(ui.ctx());
+    d.join_dialog(ui.ctx());
+    d.direct_dialog(ui.ctx());
+    d.report_dialog(ui.ctx());
+    d.browser_asks(ui.ctx());
+    d.out
+}
+
+impl Draw<'_> {
+    fn page(&mut self, ui: &mut Ui) {
+        self.error(ui);
+        self.direct_status(ui);
+        if self.view.settings {
+            // Without luchd there is nothing to set.
+            if self.model.service == Some(true) {
+                return self.settings(ui);
+            }
+            self.view.settings = false;
+        }
+        if self.view.group {
+            if self.model.service == Some(true) {
+                return self.group_page(ui);
+            }
+            self.view.group = false;
+        }
+        if self.nothing_to_list(ui) {
+            // Nobody listed, but a TV that is off can still be turned on.
+            if self.model.service == Some(true) {
+                self.find_ways(ui);
+                self.off(ui);
+            }
+            return;
+        }
+        self.fast_mode_off(ui);
+        for receiver in self.model.receivers.clone() {
+            self.receiver(ui, &receiver);
+        }
+        self.group_entry(ui);
+        self.off(ui);
+        let more = self.texts.t("not-listed");
+        if ui.selectable_label(self.view.find_open, more).clicked() {
+            self.view.find_open = !self.view.find_open;
+        }
+        if self.view.find_open {
+            self.find_ways(ui);
+        }
+    }
+
+    /// An update replaced the fast mode's helper, which lost its right with it.
+    fn fast_mode_off(&mut self, ui: &mut Ui) {
+        let Some(kms) = self.model.update.setcap.clone() else {
+            return;
+        };
+        widgets::note(
+            ui,
+            self.p.accent_wash,
+            self.p.accent_text,
+            icon::WARNING,
+            &self.texts.t("fast-off"),
+            &[],
+        );
+        if widgets::wide(ui, &self.texts.t("fast-allow")).clicked() {
+            self.out.push(Command::AllowFastMode(kms));
+        }
+    }
+
+    /// The last call that failed, until put away.
+    fn error(&mut self, ui: &mut Ui) {
+        let Some(why) = self.model.error.clone() else {
+            return;
+        };
+        widgets::note(
+            ui,
+            self.p.danger_wash,
+            self.p.danger,
+            icon::WARNING,
+            &why,
+            &[],
+        );
+        if widgets::wide(ui, &self.texts.t("dismiss")).clicked() {
+            self.model.error = None;
+        }
+    }
+}

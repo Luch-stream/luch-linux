@@ -1,0 +1,171 @@
+//! The receivers luchd knows, from `Receivers()` and `Devices()` (docs/dbus.md).
+
+/// A row of `Receivers()`, the tuple `a(sssssqbb)`: id, name, model, address, interface, control port, whether a
+/// control channel is open, whether it is being mirrored to.
+pub type Row = (String, String, String, String, String, u16, bool, bool);
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Receiver {
+    pub id: String,
+    pub name: String,
+    pub model: String,
+    pub mirroring: bool,
+    /// What `Devices` says can be done with it: `mirror`, `media`, `photo`, `doc`, `apps`, `volume`, `subs`, `rate`.
+    /// Empty when luchd is older than `Devices`.
+    pub can: Vec<String>,
+}
+
+impl Receiver {
+    /// Whether this can be done with it. Without `Devices` a Luch receiver can do everything.
+    pub fn able(&self, what: &str) -> bool {
+        if self.can.is_empty() {
+            return self.has_luch();
+        }
+        self.can.iter().any(|c| c == what)
+    }
+
+    /// A TV that runs no Luch is listed too (to play files). A TV that speaks several ways is one row named by its
+    /// best one, so these prefixes mean there is no Luch on it.
+    fn has_luch(&self) -> bool {
+        !(self.id.starts_with("cast:") || self.id.starts_with("dlna:"))
+    }
+
+    pub fn can_mirror(&self) -> bool {
+        if self.can.is_empty() {
+            return self.has_luch();
+        }
+        self.able("mirror")
+    }
+
+    /// luchd does not say what kind of device this is; a projector usually says so in its name or model.
+    pub fn is_projector(&self) -> bool {
+        [&self.name, &self.model].iter().any(|text| {
+            let text = text.to_lowercase();
+            ["projector", "проектор", "проєктор"]
+                .iter()
+                .any(|word| text.contains(word))
+        })
+    }
+}
+
+impl From<Row> for Receiver {
+    fn from((id, name, model, _, _, _, _, mirroring): Row) -> Self {
+        Receiver {
+            id,
+            name,
+            model,
+            mirroring,
+            can: Vec::new(),
+        }
+    }
+}
+
+/// Whether a receiver can play in step with others (`MirrorGroup`), from its `Capabilities`, as luchd decides it:
+/// `None` while it has never been connected and its welcome is not known.
+pub fn plays_in_step(capabilities: &str) -> Option<bool> {
+    let welcome: serde_json::Value = serde_json::from_str(capabilities).unwrap_or_default();
+    if welcome.as_object().is_none_or(|w| w.is_empty()) {
+        return None;
+    }
+    let sync = &welcome["sync"];
+    Some(sync["v"].as_u64().is_some_and(|v| v >= 1) && sync["clock"] == true)
+}
+
+/// Puts what `Devices` (a JSON array) says each receiver can do into the rows.
+pub fn with_devices(mut receivers: Vec<Receiver>, devices: &str) -> Vec<Receiver> {
+    let devices: serde_json::Value = serde_json::from_str(devices).unwrap_or_default();
+    for r in &mut receivers {
+        let device = devices
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|d| d["id"] == r.id.as_str());
+        r.can = device
+            .and_then(|d| d["can"].as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c.as_str().map(String::from))
+            .collect();
+    }
+    receivers
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(id: &str, name: &str, model: &str, mirroring: bool) -> Row {
+        let empty = String::new();
+        (
+            id.into(),
+            name.into(),
+            model.into(),
+            empty.clone(),
+            empty,
+            0,
+            false,
+            mirroring,
+        )
+    }
+
+    #[test]
+    fn a_row_keeps_what_the_window_shows() {
+        let r = Receiver::from(row("0b6f", "Living room TV", "Android TV", true));
+        assert_eq!(
+            (
+                r.id.as_str(),
+                r.name.as_str(),
+                r.model.as_str(),
+                r.mirroring
+            ),
+            ("0b6f", "Living room TV", "Android TV", true)
+        );
+    }
+
+    #[test]
+    fn only_a_tv_with_luch_can_show_the_screen() {
+        let can = |id| Receiver::from(row(id, "TV", "", false)).can_mirror();
+        assert!(can("0b6f1c2a-4a0e-4c1b-9d3a-2f6f0c9b8e11"));
+        assert!(!can("cast:1c4f"));
+        assert!(!can("dlna:5f1c"));
+    }
+
+    #[test]
+    fn devices_say_what_each_can_do() {
+        let rows = ["tv", "dlna:5f1c"].map(|id| Receiver::from(row(id, "TV", "", false)));
+        let devices =
+            r#"[{"id":"tv","can":["mirror","media","volume"]},{"id":"dlna:5f1c","can":["media"]}]"#;
+        let r = with_devices(rows.into(), devices);
+        assert!(r[0].can_mirror() && r[0].able("volume") && !r[0].able("doc"));
+        assert!(!r[1].can_mirror() && r[1].able("media") && !r[1].able("volume"));
+    }
+
+    #[test]
+    fn without_devices_a_luch_receiver_can_everything() {
+        let r = with_devices(vec![Receiver::from(row("tv", "TV", "", false))], "[]");
+        assert!(r[0].can_mirror() && r[0].able("doc"));
+    }
+
+    #[test]
+    fn playing_in_step_is_in_the_welcome() {
+        assert_eq!(plays_in_step("{}"), None);
+        assert_eq!(plays_in_step(""), None);
+        assert_eq!(
+            plays_in_step(r#"{"sync":{"v":1,"clock":true}}"#),
+            Some(true)
+        );
+        assert_eq!(
+            plays_in_step(r#"{"sync":{"v":1,"clock":false}}"#),
+            Some(false)
+        );
+        assert_eq!(plays_in_step(r#"{"hw":{}}"#), Some(false));
+    }
+
+    #[test]
+    fn a_projector_is_known_by_its_name_or_model() {
+        let is = |name, model| Receiver::from(row("a", name, model, false)).is_projector();
+        assert!(is("Bedroom", "Smart Projector"));
+        assert!(is("Проєктор у спальні", ""));
+        assert!(!is("Living room TV", "Chromecast"));
+    }
+}

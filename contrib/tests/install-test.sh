@@ -5,7 +5,8 @@
 #
 # /dist holds a release as CI makes it: luch-linux-<tag>-x86_64.tar.gz, its .sha256 and install.sh. Run as root:
 # it adds a user with sudo, serves /dist as a release on 127.0.0.1, installs as that user through the one line
-# (curl | sh), checks every program finds its libraries and GStreamer plugins, starts luchd on a session bus, then
+# (curl | sh), checks every program finds its libraries and GStreamer plugins, opens the window under Xvfb, starts
+# luchd on a session bus, then
 # publishes the same release as a newer version and lets luchd update itself to it: download, SHA-256, install.sh
 # --update, restart. SPDX-License-Identifier: GPL-3.0-or-later
 set -eu
@@ -43,7 +44,7 @@ sleep 1
 say "the one line, as $U ($ID)"
 su - "$U" -c "curl -fsSL http://127.0.0.1:8000/install.sh | LUCH_TAG=$tag LUCH_RELEASE=http://127.0.0.1:8000/$tag sh -s -- --yes" 2>&1 | tee /tmp/install.log
 H=$(getent passwd "$U" | cut -d: -f6)
-for b in luchd luchctl luch-kms luch-recv; do test -x "$H/.local/bin/$b" || { echo "missing $b"; exit 1; }; done
+for b in luchd luchctl luch-kms luch-recv luch-gui; do test -x "$H/.local/bin/$b" || { echo "missing $b"; exit 1; }; done
 if ldd "$H"/.local/bin/* | grep 'not found'; then echo "libraries missing"; exit 1; fi
 echo "every library found"
 miss=
@@ -53,9 +54,34 @@ for p in libgstpipewire libgstpulseaudio libgstopus libgstaudioconvert libgstaud
 done
 [ -z "$miss" ] || { echo "GStreamer plugins missing:$miss"; exit 1; }
 echo "every GStreamer plugin found"
+# The window loads these while it runs, which ldd does not show.
+for lib in libwayland-client.so.0 libxkbcommon.so.0 libxkbcommon-x11.so.0 libEGL.so.1 libX11.so.6; do
+    find /usr/lib /usr/lib64 -name "$lib*" 2>/dev/null | grep -q . || { echo "missing $lib"; exit 1; }
+done
+echo "every library of the window found"
+grep -qx "Exec=$H/.local/bin/luch-gui" "$H/.local/share/applications/dev.luch.Luch.desktop"
+grep -qx "Exec=$H/.local/bin/luch-gui" "$H/.local/share/dbus-1/services/dev.luch.Luch.service"
 test -f "$H/.config/systemd/user/luchd.service" && grep -q "ExecStart=$H/.local/bin/luchd" "$H/.config/systemd/user/luchd.service"
 grep -q '^kind=release' "$H/.local/share/luch/install"
 test -f "$H/.local/share/gnome-shell/extensions/luch@toxblh.github.io/extension.js" || echo "(no gnome-shell here: no extension, as expected)"
+
+say "the window opens"
+# A virtual screen with software GL, only for the test.
+case $ID in
+    ubuntu | debian) DEBIAN_FRONTEND=noninteractive apt-get install -y -qq xvfb libgl1-mesa-dri >/dev/null ;;
+    fedora) dnf install -y -q xorg-x11-server-Xvfb mesa-dri-drivers >/dev/null ;;
+    arch) pacman -S --noconfirm --needed xorg-server-xvfb mesa >/dev/null ;;
+    altlinux) apt-get install -y -qq xorg-xvfb xorg-dri-swrast >/dev/null ;;
+esac
+Xvfb :99 -ac -screen 0 1024x768x24 >/tmp/xvfb.log 2>&1 &
+xvfb=$!
+sleep 2
+# Without luchd it shows how to start it; still running after ten seconds, it opened.
+code=0
+su - "$U" -c "DISPLAY=:99 timeout 10 dbus-run-session -- .local/bin/luch-gui" >/tmp/gui.log 2>&1 || code=$?
+kill $xvfb
+[ "$code" = 124 ] || { echo "the window ended by itself ($code)"; cat /tmp/gui.log /tmp/xvfb.log; exit 1; }
+echo "the window stayed open"
 
 say "luchd starts and answers on its session bus"
 mkdir -p /run/dbus

@@ -1,0 +1,216 @@
+//! Looking after the TVs: turning them off and on, forgetting a pairing, whether one may control this computer.
+
+use super::{After, Model};
+use crate::{
+    direct::{Status, Step},
+    known::{Info, Known},
+    messages::Command,
+    report::{Report, Written},
+    search::Search,
+};
+
+impl Model {
+    /// Known receivers that are off, which can be woken or could be after a step.
+    pub fn off(&self) -> Vec<&Known> {
+        self.known
+            .iter()
+            .filter(|k| !k.online && (!k.wake.is_empty() || k.hint.is_some()))
+            .filter(|k| self.receivers.iter().all(|r| r.id != k.id))
+            .collect()
+    }
+
+    pub fn set_quiet(&mut self, mode: &str) -> Vec<Command> {
+        self.quiet = Some(mode.into());
+        vec![Command::SetQuiet(mode.into())]
+    }
+
+    pub fn write_report(&mut self, what: &str) -> Vec<Command> {
+        self.report = Some(Report::Writing);
+        vec![Command::Report(what.into())]
+    }
+
+    pub fn send_report(&mut self) -> Vec<Command> {
+        let Some(Report::Written(written)) = self.report.clone() else {
+            return Vec::new();
+        };
+        let path = written.path.clone();
+        self.report = Some(Report::Sending(written));
+        vec![Command::SendReport(path)]
+    }
+
+    pub(super) fn reported(&mut self, answer: Result<Written, String>) {
+        self.report = Some(match answer {
+            Ok(written) => Report::Written(written),
+            Err(why) => Report::Failed(why),
+        });
+    }
+
+    pub fn set_receiving(&mut self, on: bool) -> Vec<Command> {
+        self.receiving = Some(on);
+        vec![Command::SetReceiving(on)]
+    }
+
+    /// Gone from the list at once; luchd's list says the rest.
+    pub fn answer_browser(&mut self, id: &str, allow: bool) -> Vec<Command> {
+        self.browsers.retain(|b| b.id != id);
+        vec![Command::ApproveBrowser(id.into(), allow), Command::LoadWeb]
+    }
+
+    pub fn load_direct(&mut self) -> Vec<Command> {
+        self.direct_offers = None;
+        vec![Command::LoadDirect]
+    }
+
+    pub fn connect_direct(&mut self, key: &str) -> Vec<Command> {
+        vec![Command::Direct(key.into())]
+    }
+
+    pub(super) fn direct_changed(&mut self, status: Option<Status>) {
+        // The TV wants a code: the same question as before a first show, with nothing to do after it.
+        if let Some(s) = status.as_ref().filter(|s| s.step == Step::Pairing) {
+            if self.pairing.is_none() {
+                self.ask_pairing(s.key.clone(), crate::pairing::Step::Code, After::Nothing);
+            }
+        }
+        self.direct = status;
+    }
+
+    pub fn find(&mut self) -> Vec<Command> {
+        self.search = Some(Search {
+            running: true,
+            rungs: Vec::new(),
+        });
+        vec![Command::Find]
+    }
+
+    pub fn add_receiver(&mut self, address: &str) -> Vec<Command> {
+        self.adding = Some(Ok(()));
+        vec![Command::AddReceiver(address.into())]
+    }
+
+    pub fn sleep(&self, id: &str) -> Vec<Command> {
+        vec![Command::Sleep(id.into())]
+    }
+
+    pub fn wake(&mut self, id: &str) -> Vec<Command> {
+        self.waking.insert(id.into());
+        vec![Command::Wake(id.into())]
+    }
+
+    /// Listens for the remote's power key, while the TV is off.
+    pub fn learn_wake(&mut self, id: &str) -> Vec<Command> {
+        self.learning.insert(id.into());
+        vec![Command::LearnWake(id.into())]
+    }
+
+    pub fn forget(&mut self, id: &str) -> Vec<Command> {
+        self.infos.remove(id);
+        vec![Command::Forget(id.into()), Command::LoadInfo(id.into())]
+    }
+
+    pub fn set_input_choice(&mut self, id: &str, choice: &str) -> Vec<Command> {
+        self.input_choices.insert(id.into(), choice.into());
+        vec![Command::SetInputChoice(id.into(), choice.into())]
+    }
+
+    pub(super) fn info_read(&mut self, id: String, info: Info, input_choice: String) {
+        self.input_choices.insert(id.clone(), input_choice);
+        self.infos.insert(id, info);
+    }
+
+    /// `Wake` answered: on failure it stops waiting at once; else until the receiver appears.
+    pub(super) fn woke(&mut self, id: &str, answer: Result<(), String>) {
+        if let Err(why) = answer {
+            self.waking.remove(id);
+            self.error = Some(why);
+        }
+    }
+
+    pub(super) fn learnt(&mut self, id: &str, answer: Result<(), String>) -> Vec<Command> {
+        self.learning.remove(id);
+        match answer {
+            Ok(()) => vec![Command::LoadKnown],
+            Err(why) => {
+                self.error = Some(why);
+                Vec::new()
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::*;
+    use crate::{messages::Event, receivers::Receiver};
+
+    fn known(id: &str, online: bool, wake: &[&str]) -> Known {
+        Known {
+            id: id.into(),
+            online,
+            wake: wake.iter().map(|w| w.to_string()).collect(),
+            ..Known::default()
+        }
+    }
+
+    #[test]
+    fn only_those_off_and_not_listed_are_offered_to_wake() {
+        let (mut m, t) = (Model::default(), Instant::now());
+        let list = vec![
+            known("off", false, &["wol"]),
+            known("on", true, &["wol"]),
+            known("listed", false, &["wol"]),
+            known("cannot", false, &[]),
+        ];
+        m.apply(Event::Known(list), t);
+        let listed = Receiver {
+            id: "listed".into(),
+            ..Receiver::default()
+        };
+        m.apply(Event::Receivers(vec![listed]), t);
+        let off: Vec<&str> = m.off().iter().map(|k| k.id.as_str()).collect();
+        assert_eq!(off, ["off"]);
+    }
+
+    #[test]
+    fn a_direct_connection_that_wants_a_code_asks_for_it() {
+        let (mut m, t) = (Model::default(), Instant::now());
+        let status = Status::parse(r#"{"step":"pairing","name":"TV","key":"0b6f1c2a"}"#);
+        m.apply(Event::Direct(status), t);
+        assert_eq!(m.pairing.as_ref().map(|p| p.id.as_str()), Some("0b6f1c2a"));
+        assert!(m
+            .apply(Event::Paired("0b6f1c2a".into(), Ok(())), t)
+            .is_empty());
+        assert_eq!(m.pairing, None);
+    }
+
+    #[test]
+    fn adding_keeps_only_a_failure() {
+        let (mut m, t) = (Model::default(), Instant::now());
+        m.add_receiver("192.0.2.5");
+        m.apply(Event::Added(Ok("tv".into())), t);
+        assert_eq!(m.adding, None);
+        m.add_receiver("192.0.2.6");
+        m.apply(Event::Added(Err("no answer".into())), t);
+        assert_eq!(m.adding, Some(Err("no answer".into())));
+    }
+
+    #[test]
+    fn waking_waits_until_it_appears_or_fails() {
+        let (mut m, t) = (Model::default(), Instant::now());
+        assert_eq!(m.wake("tv"), [Command::Wake("tv".into())]);
+        m.apply(Event::Woke("tv".into(), Ok(())), t);
+        assert!(m.waking.contains("tv"));
+        let tv = Receiver {
+            id: "tv".into(),
+            ..Receiver::default()
+        };
+        m.apply(Event::Receivers(vec![tv]), t);
+        assert!(!m.waking.contains("tv"));
+        m.wake("tv");
+        m.apply(Event::Woke("tv".into(), Err("no way".into())), t);
+        assert!(m.waking.is_empty());
+        assert_eq!(m.error.as_deref(), Some("no way"));
+    }
+}

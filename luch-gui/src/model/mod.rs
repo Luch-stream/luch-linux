@@ -1,0 +1,174 @@
+//! Everything the window knows, changed only by what the person does and by what luchd says. Plain data and plain
+//! functions: no D-Bus and no drawing, so all of it is tested directly.
+
+mod cast;
+mod group;
+mod manage;
+mod pairing;
+mod settings;
+mod show;
+
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    time::Instant,
+};
+
+use crate::{
+    direct::{Offers, Status},
+    known::{Info, Known},
+    media::Volume,
+    messages::{Command, Event, GroupRequest, Pick, ReceiverSettings, Request, SenderSettings},
+    receivers::Receiver,
+    report::Report,
+    search::Search,
+    update::Update,
+    web::Browser,
+};
+pub use cast::Casting;
+pub use group::{Choice, GroupError, Refusal, Role};
+pub use pairing::{After, Pairing};
+pub use show::Show;
+
+#[derive(Default)]
+pub struct Model {
+    /// Whether luchd runs; `None` until the worker knows.
+    pub service: Option<bool>,
+    /// The person asked to start it, and neither it nor an error has come yet.
+    pub starting_service: bool,
+    /// `Sources()`: what can be shown from this computer.
+    pub sources: Vec<String>,
+    pub receiver_settings: HashMap<String, ReceiverSettings>,
+    pub sender: Option<SenderSettings>,
+    pub update: Update,
+    /// The last call that failed outside a show.
+    pub error: Option<String>,
+    /// What the desktop asks for; `None` without a settings portal.
+    pub dark_desktop: Option<bool>,
+    sizes: HashMap<String, (u32, u32)>,
+    /// As luchd last listed them.
+    pub receivers: Vec<Receiver>,
+    /// The code luchd waits for, if any.
+    pub pairing: Option<Pairing>,
+    shows: HashMap<String, Show>,
+    casts: HashMap<String, Casting>,
+    pub volumes: HashMap<String, Volume>,
+    /// `None` where `Quiet` does nothing.
+    pub quiet: Option<String>,
+    pub report: Option<Report>,
+    pub receiving: Option<bool>,
+    pub web_url: Option<String>,
+    pub browsers: Vec<Browser>,
+    pub direct: Option<Status>,
+    pub direct_offers: Option<Offers>,
+    /// The last search the person asked for.
+    pub search: Option<Search>,
+    /// `AddReceiver` is under way; its failure, in luchd's words.
+    pub adding: Option<Result<(), String>>,
+    pub known: Vec<Known>,
+    pub infos: HashMap<String, Info>,
+    /// "ask" or "always": whether a receiver may control this computer.
+    pub input_choices: HashMap<String, String>,
+    /// Receivers a wake was sent to, and not yet listed.
+    pub waking: HashSet<String>,
+    /// Receivers whose remote is being listened for.
+    pub learning: HashSet<String>,
+    /// When each failed show failed.
+    failed_at: HashMap<String, Instant>,
+    /// What the worker was last told to watch.
+    watching: Vec<String>,
+    /// The last show asked for on each receiver, to try it again.
+    requests: HashMap<String, Request>,
+    /// The group last asked for, by each of its receivers: to try it again, and to know a show is a group's.
+    group_requests: HashMap<String, GroupRequest>,
+    /// Why the last group call was refused, until read.
+    pub group_error: Option<GroupError>,
+    /// Receivers on their way into a group: the member that names the group, and the role.
+    joining: BTreeMap<String, (String, String)>,
+    /// Members the person took out of their group, until luchd lets them go.
+    removing: HashSet<String>,
+    /// The names of members that left their group by themselves while the others play on, until read.
+    pub left: Vec<String>,
+}
+
+impl Model {
+    /// Takes in what the worker reports; returns what it has to do next.
+    pub fn apply(&mut self, event: Event, now: Instant) -> Vec<Command> {
+        match event {
+            Event::PairingChanged(id, step) => return self.pairing_changed(&id, step),
+            Event::Paired(id, answer) => return self.code_answered(&id, answer),
+            Event::Connected(id, answer) => return self.connect_answered(&id, answer),
+            Event::Cast(id, answer) => return self.cast_answered(&id, answer),
+            Event::Presented(id, answer) => return self.presented(&id, answer),
+            Event::Quiet(quiet) => self.quiet = Some(quiet),
+            Event::Reported(answer) => self.reported(answer),
+            Event::ReportSent(answer) => {
+                self.report = Some(match answer {
+                    Ok(number) => Report::Sent(number),
+                    Err(why) => Report::Failed(why),
+                });
+            }
+            Event::Receiving(on) => self.receiving = on,
+            Event::Web(url, browsers) => {
+                (self.web_url, self.browsers) = (url, browsers);
+            }
+            Event::DirectOffers(offers) => self.direct_offers = Some(offers),
+            Event::Direct(status) => self.direct_changed(status),
+            Event::Search(search) => self.search = Some(search),
+            Event::Added(answer) => {
+                self.adding = answer.err().map(Err);
+            }
+            Event::Known(known) => self.known = known,
+            Event::Info(id, info, input) => self.info_read(id, info, input),
+            Event::Woke(id, answer) => self.woke(&id, answer),
+            Event::Learnt(id, answer) => return self.learnt(&id, answer),
+            Event::Page(id, page) => self.turned(&id, page),
+            Event::Media(id, playback) => return self.media(&id, playback),
+            Event::Volume(id, volume) => match volume {
+                Some(volume) => {
+                    self.volumes.insert(id, volume);
+                }
+                None => {
+                    self.volumes.remove(&id);
+                }
+            },
+            Event::Picked(id, Pick::Files, files) => return self.cast(&id, files),
+            Event::Picked(id, Pick::Presentation, files) => {
+                return files
+                    .into_iter()
+                    .next()
+                    .map(|file| self.present(&id, file))
+                    .unwrap_or_default()
+            }
+            Event::Mirrored(id, answer) => {
+                let asks = matches!(&answer, Err(why) if self.asks_for_pairing(&id, why));
+                if !asks {
+                    return self.mirrored(&id, answer, now);
+                }
+            }
+            Event::GroupMirrored(ids, answer) => return self.group_mirrored(&ids, answer, now),
+            Event::Joined(id, answer) => self.joined(&id, answer),
+            Event::Removed(id, answer) => self.removed(&id, answer),
+            Event::Stats(id, stats) => self.stats(&id, stats, now),
+            Event::Service(up) => self.service_changed(up),
+            Event::Sources(sources) => self.sources = sources,
+            Event::Receiver(id, settings) => {
+                self.receiver_settings.insert(id, settings);
+            }
+            Event::Sender(settings) => self.sender = Some(settings),
+            Event::Update(update) => self.update = update,
+            Event::Error(why) => {
+                self.starting_service = false;
+                self.error = Some(why);
+            }
+            Event::DarkDesktop(dark) => self.dark_desktop = Some(dark),
+            // A list read just before luchd went away can arrive after.
+            Event::Receivers(receivers) if self.service != Some(false) => {
+                return self.listed(receivers, now)
+            }
+            Event::Receivers(_) => {}
+            Event::MirrorFailed(id, reason) => self.failed(&id, reason, now),
+            Event::StopFailed(id, why) => self.stop_failed(&id, why),
+        }
+        Vec::new()
+    }
+}

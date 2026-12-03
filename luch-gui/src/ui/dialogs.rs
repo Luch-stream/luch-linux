@@ -1,0 +1,279 @@
+//! The questions the window asks on top of the list.
+
+use eframe::egui::{
+    self, Align2, Context, CornerRadius, FontId, Frame, Margin, RichText, Stroke, Ui,
+};
+
+use super::{cast::takes_files, widgets, Draw};
+use crate::{messages::Request, model::After, pairing::Step, theme::bold};
+
+impl Draw<'_> {
+    pub(super) fn dialogs(&mut self, ctx: &Context) {
+        if self.model.pairing.is_some() {
+            self.pairing(ctx);
+        } else {
+            self.view.code.clear();
+        }
+        if let Some(request) = self.view.second.clone() {
+            self.second(ctx, request);
+        }
+        if let Some((id, _)) = self.view.link.clone() {
+            self.link(ctx, &id);
+        }
+        if let Some(id) = self.view.forget.clone() {
+            self.forget(ctx, &id);
+        }
+        if let Some(files) = self.view.dropped.clone() {
+            self.where_to(ctx, files);
+        }
+    }
+
+    /// Another show is running: switch to the new one, or show on both (luchd can do either).
+    fn second(&mut self, ctx: &Context, request: Request) {
+        let mut done = false;
+        let closed = self.dialog(ctx, |d, ui| {
+            let others: Vec<(String, String)> = d
+                .model
+                .busy_besides(&request.id)
+                .iter()
+                .map(|r| (r.id.clone(), r.name.clone()))
+                .collect();
+            let names: Vec<&str> = others.iter().map(|(_, name)| name.as_str()).collect();
+            ui.label(
+                RichText::new(d.texts.t("second-title"))
+                    .family(bold())
+                    .size(17.0),
+            );
+            let (other, name) = (names.join(", "), d.name_of(&request.id));
+            ui.label(
+                d.texts
+                    .tf("second-text", &[("other", &other), ("name", &name)]),
+            );
+            let switch = widgets::primary(ui, &d.p, &d.texts.t("second-switch")).clicked();
+            let both = widgets::wide(ui, &d.texts.t("second-both")).clicked();
+            if switch {
+                for (id, _) in &others {
+                    d.out.extend(d.model.stop(id));
+                }
+            }
+            if switch || both {
+                d.out.extend(d.model.start(request.clone()));
+                done = true;
+            }
+            done |= widgets::wide(ui, &d.texts.t("cancel")).clicked();
+        });
+        if done || closed {
+            self.view.second = None;
+        }
+    }
+
+    /// Forgetting is only undone by typing a code again, so it is asked first.
+    fn forget(&mut self, ctx: &Context, id: &str) {
+        let mut done = false;
+        let closed = self.dialog(ctx, |d, ui| {
+            let name = d.name_of(id);
+            let title = d.texts.tf("forget-title", &[("name", &name)]);
+            ui.label(RichText::new(title).family(bold()).size(17.0));
+            ui.label(d.texts.t("forget-text"));
+            if widgets::primary(ui, &d.p, &d.texts.t("forget-yes")).clicked() {
+                d.out.extend(d.model.forget(id));
+                done = true;
+            }
+            done |= widgets::wide(ui, &d.texts.t("cancel")).clicked();
+        });
+        if done || closed {
+            self.view.forget = None;
+        }
+    }
+
+    /// Which receiver the dropped files are for.
+    fn where_to(&mut self, ctx: &Context, files: Vec<String>) {
+        let mut done = false;
+        let closed = self.dialog(ctx, |d, ui| {
+            ui.label(
+                RichText::new(d.texts.t("drop-title"))
+                    .family(bold())
+                    .size(17.0),
+            );
+            let takers: Vec<(String, String)> = d
+                .model
+                .receivers
+                .iter()
+                .filter(|r| takes_files(r))
+                .map(|r| (r.id.clone(), r.name.clone()))
+                .collect();
+            for (id, name) in takers {
+                if widgets::wide(ui, &name).clicked() {
+                    d.out.extend(d.model.cast(&id, files.clone()));
+                    done = true;
+                }
+            }
+            done |= widgets::wide(ui, &d.texts.t("cancel")).clicked();
+        });
+        if done || closed {
+            self.view.dropped = None;
+        }
+    }
+
+    /// A web address the receiver opens by itself: a video, a sound or a picture.
+    fn link(&mut self, ctx: &Context, id: &str) {
+        let mut done = false;
+        let closed = self.dialog(ctx, |d, ui| {
+            let title = ui
+                .label(
+                    RichText::new(d.texts.t("link-title"))
+                        .family(bold())
+                        .size(17.0),
+                )
+                .id;
+            ui.label(d.texts.tf("link-text", &[("name", &d.name_of(id))]));
+            let Some((_, link)) = &mut d.view.link else {
+                return;
+            };
+            let field = ui
+                .add(
+                    egui::TextEdit::singleline(link)
+                        .hint_text("https://")
+                        .desired_width(f32::INFINITY),
+                )
+                .labelled_by(title);
+            let address = link.trim().to_string();
+            let ready = address.starts_with("http://") || address.starts_with("https://");
+            let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let text = d.texts.t("show");
+            let clicked = ui
+                .add_enabled_ui(ready, |ui| widgets::primary(ui, &d.p, &text).clicked())
+                .inner;
+            if ready && (clicked || enter) {
+                d.out.extend(d.model.cast(id, vec![address]));
+                done = true;
+            }
+            done |= widgets::wide(ui, &d.texts.t("cancel")).clicked();
+        });
+        if done || closed {
+            self.view.link = None;
+        }
+    }
+
+    /// A box over the dimmed window. True when the person closed it with Esc or a click outside.
+    ///
+    /// One at a time: two would lie on top of each other, and a click meant for one answer the other. The first one
+    /// asked for is shown; the order in `draw` puts the questions that arrive by themselves last.
+    pub(super) fn dialog(&mut self, ctx: &Context, add: impl FnOnce(&mut Self, &mut Ui)) -> bool {
+        if std::mem::replace(&mut self.asking, true) {
+            return false;
+        }
+        let frame = Frame::new()
+            .fill(self.p.card)
+            .stroke(Stroke::new(1.0, self.p.border))
+            .corner_radius(CornerRadius::same(14))
+            .inner_margin(Margin::same(20));
+        egui::Modal::new(egui::Id::unique("dialog"))
+            .frame(frame)
+            .show(ctx, |ui| {
+                ui.set_width(300.0);
+                ui.spacing_mut().item_spacing.y = 10.0;
+                add(self, ui);
+            })
+            .should_close()
+    }
+
+    pub(super) fn name_of(&self, id: &str) -> String {
+        self.model
+            .receivers
+            .iter()
+            .find(|r| r.id == id)
+            .map_or_else(|| id.into(), |r| r.name.clone())
+    }
+
+    fn pairing(&mut self, ctx: &Context) {
+        let closed = self.dialog(ctx, |d, ui| {
+            let Some(pairing) = d.model.pairing.clone() else {
+                return;
+            };
+            // A direct connection's code comes from a TV not listed yet.
+            let name = match &d.model.direct {
+                Some(direct) if pairing.then == After::Nothing => direct.name.clone(),
+                _ => d.name_of(&pairing.id),
+            };
+            let name = [("name", name.as_str())];
+            let title = ui
+                .label(
+                    RichText::new(d.texts.t("pair-title"))
+                        .family(bold())
+                        .size(17.0),
+                )
+                .id;
+            if pairing.failed {
+                ui.label(d.texts.tf("pair-failed", &name));
+                d.reason(ui, pairing.error.as_deref());
+                if widgets::primary(ui, &d.p, &d.texts.t("retry")).clicked() {
+                    d.out.extend(d.model.pair_again());
+                }
+            } else if pairing.step == Step::Allow {
+                ui.label(d.texts.tf("pair-allow", &name));
+                ui.vertical_centered(|ui| ui.spinner());
+            } else if pairing.step == Step::Idle {
+                ui.label(d.texts.t("connecting"));
+                ui.vertical_centered(|ui| ui.spinner());
+            } else {
+                match &pairing.error {
+                    Some(why) => {
+                        ui.label(RichText::new(d.texts.tf("pair-wrong", &name)).color(d.p.danger));
+                        d.reason(ui, Some(why));
+                    }
+                    None => {
+                        ui.label(d.texts.tf("pair-text", &name));
+                    }
+                }
+                d.code(ui, title, pairing.checking);
+            }
+            if widgets::wide(ui, &d.texts.t("cancel")).clicked() {
+                d.model.cancel_pairing();
+            }
+        });
+        if closed {
+            self.model.cancel_pairing();
+        }
+    }
+
+    /// luchd's own words, small, for whoever wants them.
+    fn reason(&self, ui: &mut Ui, why: Option<&str>) {
+        if let Some(why) = why {
+            let why = self.texts.tf("failed-details", &[("reason", why)]);
+            ui.label(RichText::new(why).small().color(self.p.muted));
+        }
+    }
+
+    /// The field for the six digits and the button that sends them.
+    fn code(&mut self, ui: &mut Ui, title: egui::Id, checking: bool) {
+        let hint = self.texts.t("code");
+        let field = ui
+            .add(
+                egui::TextEdit::singleline(&mut self.view.code)
+                    .hint_text(hint)
+                    .font(FontId::new(28.0, bold()))
+                    .align(Align2::CENTER_CENTER)
+                    .margin(Margin::symmetric(8, 10))
+                    .desired_width(f32::INFINITY),
+            )
+            .labelled_by(title);
+        // The digits of what was typed or pasted ("123 456"), six of them at most.
+        self.view.code.retain(|c| c.is_ascii_digit());
+        self.view.code.truncate(6);
+        let ready = self.view.code.len() == 6 && !checking;
+        let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let text = if checking {
+            self.texts.t("connecting")
+        } else {
+            self.texts.t("connect")
+        };
+        let clicked = ui
+            .add_enabled_ui(ready, |ui| widgets::primary(ui, &self.p, &text).clicked())
+            .inner;
+        if ready && (clicked || enter) {
+            self.out.extend(self.model.send_code(&self.view.code));
+            self.view.code.clear();
+        }
+    }
+}
