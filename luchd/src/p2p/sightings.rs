@@ -260,7 +260,9 @@ mod tests {
         );
         assert_eq!(tv::mirror_way(g, &mice.id, "mirror").unwrap().id, mice.id);
         assert_eq!(
-            tv::mirror_way(g, "miracast:02:00:00:00:00:81", "mirror").unwrap().id,
+            tv::mirror_way(g, "miracast:02:00:00:00:00:81", "mirror")
+                .unwrap()
+                .id,
             "miracast:02:00:00:00:00:81"
         );
         assert_eq!(tv::describe(g)["transports"][1]["kind"], "miracast");

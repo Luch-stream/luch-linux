@@ -163,7 +163,10 @@ fn mirroring_and_media_each_take_their_best_way() {
         mirror_way(&both[0], "miracast:b", "mirror").unwrap().id,
         "miracast:b"
     );
-    assert_eq!(mirror_way(&both[0], "luch-b", "mirror").unwrap().id, "luch-b");
+    assert_eq!(
+        mirror_way(&both[0], "luch-b", "mirror").unwrap().id,
+        "luch-b"
+    );
     // A Cast TV that is a MICE sink too: its transports say so, with what each way does.
     let cast = group([
         entry(Kind::Cast, "cast:c", "192.168.1.44"),
@@ -180,7 +183,10 @@ fn mirroring_and_media_each_take_their_best_way() {
         serde_json::json!({"kind": "miracast", "id": "miracast:c", "can": ["mirror"], "control_ms": 100, "via": "mice"})
     );
     assert_eq!(row["transports"][0]["can"][0], "mirror");
-    assert_eq!(mirror_way(&cast[0], "cast:c", "mirror").unwrap().id, "cast:c");
+    assert_eq!(
+        mirror_way(&cast[0], "cast:c", "mirror").unwrap().id,
+        "cast:c"
+    );
     assert_eq!(
         mirror_way(&cast[0], "miracast:c", "mirror").unwrap().id,
         "miracast:c"
@@ -195,9 +201,21 @@ fn mirroring_and_media_each_take_their_best_way() {
     let mirror = RANKING.iter().find(|(n, _)| *n == "mirror").unwrap().1;
     assert_eq!(
         mirror,
-        [Kind::Luch, Kind::Cast, Kind::Miracast, Kind::AirPlay, Kind::Dlna]
+        [
+            Kind::Luch,
+            Kind::Cast,
+            Kind::Miracast,
+            Kind::AirPlay,
+            Kind::Dlna
+        ]
     );
-    for k in [Kind::Luch, Kind::Cast, Kind::AirPlay, Kind::Dlna, Kind::Miracast] {
+    for k in [
+        Kind::Luch,
+        Kind::Cast,
+        Kind::AirPlay,
+        Kind::Dlna,
+        Kind::Miracast,
+    ] {
         if k.can().contains(&"mirror") {
             assert!(mirror.contains(&k), "{k:?}");
         }
@@ -219,11 +237,23 @@ fn mirroring_and_sound_take_each_tvs_best_way_in_the_ranking() {
         entry(Kind::Miracast, "miracast:a", "192.168.1.50"),
     ]);
     assert_eq!(tv.len(), 1);
-    assert_eq!(tv[0].ways[0].id, "airplay:a", "AirPlay names the row: it plays links");
-    assert_eq!(mirror_way(&tv[0], "airplay:a", "mirror").unwrap().id, "miracast:a");
-    assert_eq!(mirror_way(&tv[0], "airplay:a", "audio").unwrap().id, "airplay:a");
+    assert_eq!(
+        tv[0].ways[0].id, "airplay:a",
+        "AirPlay names the row: it plays links"
+    );
+    assert_eq!(
+        mirror_way(&tv[0], "airplay:a", "mirror").unwrap().id,
+        "miracast:a"
+    );
+    assert_eq!(
+        mirror_way(&tv[0], "airplay:a", "audio").unwrap().id,
+        "airplay:a"
+    );
     // Miracast sends no sound alone: named by hand for it, the best way that does takes it.
-    assert_eq!(mirror_way(&tv[0], "miracast:a", "audio").unwrap().id, "airplay:a");
+    assert_eq!(
+        mirror_way(&tv[0], "miracast:a", "audio").unwrap().id,
+        "airplay:a"
+    );
     assert_eq!(
         describe(&tv[0])["mirror"],
         "miracast",
@@ -236,11 +266,23 @@ fn mirroring_and_sound_take_each_tvs_best_way_in_the_ranking() {
         entry(Kind::Cast, "cast:b", "192.168.1.51"),
     ]);
     assert_eq!(cast[0].ways[0].id, "cast:b");
-    assert_eq!(mirror_way(&cast[0], "cast:b", "mirror").unwrap().id, "cast:b");
-    assert_eq!(mirror_way(&cast[0], "cast:b", "audio").unwrap().id, "cast:b");
+    assert_eq!(
+        mirror_way(&cast[0], "cast:b", "mirror").unwrap().id,
+        "cast:b"
+    );
+    assert_eq!(
+        mirror_way(&cast[0], "cast:b", "audio").unwrap().id,
+        "cast:b"
+    );
     // AirPlay named by hand ("Other ways…") is taken for both.
-    assert_eq!(mirror_way(&cast[0], "airplay:b", "mirror").unwrap().id, "airplay:b");
-    assert_eq!(mirror_way(&cast[0], "airplay:b", "audio").unwrap().id, "airplay:b");
+    assert_eq!(
+        mirror_way(&cast[0], "airplay:b", "mirror").unwrap().id,
+        "airplay:b"
+    );
+    assert_eq!(
+        mirror_way(&cast[0], "airplay:b", "audio").unwrap().id,
+        "airplay:b"
+    );
     let luch = group([
         airplay("airplay:c", "192.168.1.52"),
         entry(Kind::Cast, "cast:c", "192.168.1.52"),
@@ -252,7 +294,10 @@ fn mirroring_and_sound_take_each_tvs_best_way_in_the_ranking() {
     // A speaker shows no screen: sound only, and the row says so.
     let alone = group([speaker("airplay:d", "192.168.1.53")]);
     assert!(mirror_way(&alone[0], "airplay:d", "mirror").is_none());
-    assert_eq!(mirror_way(&alone[0], "airplay:d", "audio").unwrap().id, "airplay:d");
+    assert_eq!(
+        mirror_way(&alone[0], "airplay:d", "audio").unwrap().id,
+        "airplay:d"
+    );
     assert_eq!(describe(&alone[0])["screen"], false);
     // A DLNA TV shows nothing and plays no sound alone.
     let dlna = group([entry(Kind::Dlna, "dlna:e", "192.168.1.54")]);

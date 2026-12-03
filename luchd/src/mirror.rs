@@ -2017,18 +2017,26 @@ pub fn capture_missing(video: bool, opus: bool, tone: bool) -> Option<String> {
     Some(missing_words(m, family(), gpu_vendor(), fast))
 }
 
+/// What a session's sound is made of: raw 16-bit PCM (`pcm`, limits::PCM) or Opus, from this computer's sound or a
+/// test tone (`tone`).
+#[derive(Clone, Copy)]
+struct SoundIn {
+    pcm: bool,
+    tone: Option<Tone>,
+}
+
 /// Video from the portal (`Some((fd, node))`) plus audio, or audio only when luch-kms does video.
-/// `pcm`: the sound goes as raw 16-bit PCM (limits::PCM, a receiver without Opus), else as Opus.
+/// `sound.pcm`: the sound goes as raw 16-bit PCM (limits::PCM, a receiver without Opus), else as Opus.
 fn pipeline(
     portal: Option<(Option<i32>, u32)>,
     size: Size,
     virtual_source: bool,
     group: bool,
     in_memory: bool,
-    pcm: bool,
-    tone: Option<Tone>,
+    sound: SoundIn,
     steady: bool,
 ) -> Result<gst::Pipeline, String> {
+    let SoundIn { pcm, tone } = sound;
     let keepalive = keepalive_ms(steady); // the last frame again while the screen is still
 
     // Newer gst-plugins-bad dropped vapostproc's `scale-method`; only pass it where it exists.
@@ -2213,8 +2221,7 @@ fn play_capture<R>(
     size: Size,
     virtual_source: bool,
     group: bool,
-    pcm: bool,
-    tone: Option<Tone>,
+    sound: SoundIn,
     steady: bool,
     prepare: impl Fn(&gst::Pipeline) -> R,
 ) -> Result<(gst::Pipeline, R), String> {
@@ -2225,12 +2232,20 @@ fn play_capture<R>(
     };
     let mut last = String::new();
     for &in_memory in ways {
-        let tried = pipeline(portal, size, virtual_source, group, in_memory, pcm, tone, steady)
-            .and_then(|p| {
-                // Its sinks connected before it plays: nothing queues up ahead of the receivers.
-                let r = prepare(&p);
-                first_picture(&p, portal.is_some()).map(|_| (p, r))
-            });
+        let tried = pipeline(
+            portal,
+            size,
+            virtual_source,
+            group,
+            in_memory,
+            sound,
+            steady,
+        )
+        .and_then(|p| {
+            // Its sinks connected before it plays: nothing queues up ahead of the receivers.
+            let r = prepare(&p);
+            first_picture(&p, portal.is_some()).map(|_| (p, r))
+        });
         match tried {
             Ok(p) => {
                 if in_memory && !first {
@@ -3542,8 +3557,7 @@ pub async fn run(
                 size,
                 virtual_source,
                 grouped,
-                pcm,
-                tone,
+                SoundIn { pcm, tone },
                 pic.steady,
                 |p| {
                     if std::env::var_os("LUCH_PROBE").is_some() {

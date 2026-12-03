@@ -91,12 +91,7 @@ async fn resolve(
     ) = reply.body().deserialize()?;
     // Every way to the device is bound to the interface it was found on (a full-tunnel VPN does not carry it).
     let ifname = crate::ifname(iface);
-    Ok(
-        make(name, &address, port, &crate::txt_map(&txt), &ifname).map(|d| Device {
-            ifname,
-            ..d
-        }),
-    )
+    Ok(make(name, &address, port, &crate::txt_map(&txt), &ifname).map(|d| Device { ifname, ..d }))
 }
 
 /// Follows a service type (`CAST_TYPE`, `wfd::mice::SERVICE`, AirPlay's two) on the LAN for as long as Avahi runs,

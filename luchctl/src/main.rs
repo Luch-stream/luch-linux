@@ -2250,7 +2250,10 @@ mod tests {
         assert!(sound_line(&recv.to_string())
             .unwrap()
             .starts_with("sound: to the ear 12 ms (p99 – ms)"));
-        assert_eq!(sound_line(&json!({"receiver": {"fps": 60}}).to_string()), None);
+        assert_eq!(
+            sound_line(&json!({"receiver": {"fps": 60}}).to_string()),
+            None
+        );
         assert_eq!(sound_line("not json"), None);
     }
 

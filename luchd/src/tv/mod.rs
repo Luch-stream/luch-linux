@@ -61,13 +61,19 @@ pub enum Kind {
 pub const RANKING: &[(&str, &[Kind])] = &[
     (
         "mirror",
-        &[Kind::Luch, Kind::Cast, Kind::Miracast, Kind::AirPlay, Kind::Dlna],
+        &[
+            Kind::Luch,
+            Kind::Cast,
+            Kind::Miracast,
+            Kind::AirPlay,
+            Kind::Dlna,
+        ],
     ),
+    ("audio", &[Kind::Luch, Kind::Cast, Kind::AirPlay]),
     (
-        "audio",
-        &[Kind::Luch, Kind::Cast, Kind::AirPlay],
+        "media",
+        &[Kind::Luch, Kind::Cast, Kind::AirPlay, Kind::Dlna],
     ),
-    ("media", &[Kind::Luch, Kind::Cast, Kind::AirPlay, Kind::Dlna]),
 ];
 
 impl Kind {
@@ -82,9 +88,15 @@ impl Kind {
     }
 
     pub fn parse(s: &str) -> Option<Kind> {
-        [Kind::Luch, Kind::Cast, Kind::AirPlay, Kind::Dlna, Kind::Miracast]
-            .into_iter()
-            .find(|k| k.as_str() == s)
+        [
+            Kind::Luch,
+            Kind::Cast,
+            Kind::AirPlay,
+            Kind::Dlna,
+            Kind::Miracast,
+        ]
+        .into_iter()
+        .find(|k| k.as_str() == s)
     }
 
     /// What can be done over it, as `Devices` lists it; an AirPlay device says it itself (`Entry::can`).

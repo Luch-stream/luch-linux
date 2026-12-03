@@ -140,7 +140,10 @@ pub fn agree_red(sound: &str, reads: &[bool]) -> bool {
 #[derive(Clone, Copy, Debug)]
 pub enum Ear<'a> {
     /// A Luch receiver: the formats it plays (`plays`, best first) and whether it reads copies (`reads_red`).
-    Luch { plays: &'a [&'static str], red: bool },
+    Luch {
+        plays: &'a [&'static str],
+        red: bool,
+    },
     /// An AirPlay device: it takes the sound off the group's tee before it is encoded (airplay/group.rs), so it has
     /// no say in the format nor in the copies.
     AirPlay,
@@ -282,7 +285,11 @@ mod tests {
         }
         // A Luch receiver with copies, one without, and an AirPlay speaker: Opus for both receivers, no copies (one
         // would not read them); the speaker changes neither, it takes the sound before the encoder.
-        let mixed = [luch(&red_plays, &red), luch(&plain_plays, &plain), Ear::AirPlay];
+        let mixed = [
+            luch(&red_plays, &red),
+            luch(&plain_plays, &plain),
+            Ear::AirPlay,
+        ];
         assert_eq!(agree_group(&mixed), (OPUS, false));
         assert_eq!(agree_group(&mixed[..2]), (OPUS, false));
         // Without the receiver that reads none, the copies go; the speaker still has no say.

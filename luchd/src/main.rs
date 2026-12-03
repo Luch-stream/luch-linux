@@ -3435,7 +3435,12 @@ async fn start_mirror(
                 });
             }
         }
-        ears.extend(group.iter().flat_map(|g| &g.speakers).map(|_| limits::Ear::AirPlay));
+        ears.extend(
+            group
+                .iter()
+                .flat_map(|g| &g.speakers)
+                .map(|_| limits::Ear::AirPlay),
+        );
         limits::agree_group(&ears)
     };
     let audio = match limits::in_codec(audio.clone(), sound, &target_plays) {
@@ -6162,7 +6167,9 @@ async fn serve() -> Result<(), Box<dyn Error>> {
     // Chromecasts, Miracast sinks on the LAN (MS-MICE) and AirPlay devices, each service type followed by itself.
     for (service, make) in [
         (tv::mdns::CAST_TYPE, tv::mdns::cast as tv::mdns::Make),
-        (tv::wfd::mice::SERVICE, |n, a, p, t, _| tv::wfd::mice::device(n, a, p, t)),
+        (tv::wfd::mice::SERVICE, |n, a, p, t, _| {
+            tv::wfd::mice::device(n, a, p, t)
+        }),
         (airplay::AIRPLAY_TYPE, airplay::from_airplay),
         (airplay::RAOP_TYPE, airplay::from_raop),
     ] {
