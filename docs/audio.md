@@ -189,6 +189,16 @@ Over 60 s, on the model card, in a container:
 | Latency, good network | | p50 12 to 14 ms, p99 15 to 17 ms |
 | Concealed (bad network) | | about 480 a minute (4 %), `resyncs` 0 |
 
+With copies of earlier frames (Opus, the same recorded packets and losses, read or left unread):
+
+| | Copies unread | Copies read |
+|---|---|---|
+| 60 s: discontinuities, concealed, repaired | 0, 511, 0 | 0, 1, 333 |
+| 10 min: discontinuities, concealed, repaired | 4 (0.4 a minute), 5105, 0 | 0, 20, 3305 |
+| Target, arrival to the card p99 (10 min) | 26.2 ms, 45.7 ms | 33.7 ms, 53.2 ms |
+
+Concealed counts frames lost and frames later than the target; repaired ones are both kinds, played from a copy.
+
 The model card's own ring (4 buffers) adds 35 ms after the sink, in both columns; a real device adds its buffer
 instead (20 ms in luch-recv). The bad network's jitter (p95 22 ms) sets the 30 ms. Before, the queue of 4 packets dropped its oldest, and the sound
 ran dry whenever a packet was a little late.
