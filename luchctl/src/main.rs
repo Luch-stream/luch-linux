@@ -94,6 +94,7 @@ trait Luch1 {
     #[zbus(property)]
     fn set_local_in_step(&self, on: bool) -> zbus::Result<()>;
     fn latency_lab(&self, id: &str, on: bool) -> zbus::Result<String>;
+    fn set_playout_delay(&self, id: &str, ms: u32) -> zbus::Result<()>;
     fn mirror_group(
         &self,
         ids: &[String],
@@ -135,6 +136,7 @@ const USAGE: &str = "usage: luchctl [--pick] [list | refresh | find [auto|all|md
                 | pair [r] [code] | paired | forget <r> | web [allow|deny <code> | forget <n>]
                 | receive on|off|status | update [now|check|on|off]
                 | latency [on|off] [r] | latency analyze <video> [--out prefix] [--fps n] [--readout-ms ms]
+                | delay [r] <ms> | delay default <ms>
                 | group interactive|watch <r>[=role] <r>[=role]... [--source S] | group add <r>[=role]
                 | group remove <r> | offset <r>|local <ms> | in-step [on|off]]
        r = receiver id or name, optional when there is only one; mirror defaults to fast; no arguments: interactive
@@ -1155,6 +1157,23 @@ async fn run(args: &[String]) -> Result<(), String> {
                 println!("latency lab off");
             }
         }
+        // A TV with Cast mirrors this long after capture: the running session's from its next frame, or the next ones'.
+        ["delay", rest @ ..] if !rest.is_empty() && rest.len() <= 2 => {
+            let (key, ms) = match rest {
+                [ms] => (None, *ms),
+                [k, ms] => (Some(*k), *ms),
+                _ => unreachable!(),
+            };
+            let ms: u32 = ms
+                .trim_end_matches("ms")
+                .parse()
+                .map_err(|_| format!("delay in ms, not {ms}"))?;
+            let id = match key {
+                Some("default") => String::new(),
+                k => find_id(&p, k).await?,
+            };
+            p.set_playout_delay(&id, ms).await.map_err(e)?
+        }
         [] => tui(&p).await.map_err(e)?,
         _ => return Err(USAGE.into()),
     }
@@ -1421,6 +1440,14 @@ fn stats_line(json: &str) -> String {
         return "(not mirroring)".into();
     }
     let n = |x: &serde_json::Value| x.as_f64().map(|f| format!("{f}")).unwrap_or("–".into());
+    // Cast Streaming: the TV plays each frame a set delay after capture; what counts is whether it keeps up.
+    if r["way"] == "cast-stream" {
+        return format!(
+            "cast-stream: delay {} ms (TV {} ms) | rtt {} ms · ack {} ms · host {} ms | send {} fps {} Mbit/s · resent {} dropped {}",
+            n(&r["delay_ms"]), n(&r["receiver_delay_ms"]), n(&r["rtt_ms"]), n(&r["ack_lag_ms"]), n(&s["host_ms"]),
+            n(&s["fps"]), n(&s["mbps"]), n(&r["retransmits"]), n(&r["dropped"])
+        );
+    }
     format!(
         "≈{} ms total | rtt {} ms · host {} ms · decode {} ms | send {} fps {} Mbit/s · shown {} fps · lost {} dropped {}",
         n(&v["est_ms"]), n(&s["rtt_ms"]), n(&s["host_ms"]), n(&r["decode_ms"]),
@@ -2010,6 +2037,18 @@ mod tests {
         assert_eq!(pairing_id(msg), Some("0b6f-tv"));
         assert_eq!(pairing_id("Living room TV refused the connection"), None);
         assert!(pair_code("123456") && !pair_code("Living") && !pair_code("12345"));
+    }
+
+    #[test]
+    fn cast_mirroring_stats_say_the_delay_and_how_it_keeps_up() {
+        let v = serde_json::json!({"sender": {"host_ms": 9.5, "fps": 60, "mbps": 7.9},
+            "receiver": {"way": "cast-stream", "delay_ms": 60, "receiver_delay_ms": 60, "rtt_ms": 4.2,
+                         "ack_lag_ms": 12.5, "retransmits": 3, "dropped": 0}});
+        assert_eq!(
+            stats_line(&v.to_string()),
+            "cast-stream: delay 60 ms (TV 60 ms) | rtt 4.2 ms · ack 12.5 ms · host 9.5 ms | send 60 fps 7.9 Mbit/s · \
+             resent 3 dropped 0"
+        );
     }
 
     #[test]

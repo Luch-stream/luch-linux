@@ -72,7 +72,8 @@ the capture, the receivers' playout and the test that proves it plays without a 
 can be installed. Certificate trust support depends on the TV browser. Videos, sounds and photos can also be *cast*:
 the receiver plays them itself in their own quality, like Chromecast (see **Use**). TVs without the Luch app (a hotel
 TV) are in the same list and play cast media too: Chromecasts and Google TVs over Google Cast, other smart TVs over
-DLNA; luchd picks the best way by itself (`docs/other-tvs.md`). Planned: presentation mode with a presenter view.
+DLNA; luchd picks the best way by itself (`docs/other-tvs.md`). A TV with Google Cast also mirrors the screen, as
+Chrome's tab casting does (Cast Streaming, about 100 ms plus the TV's own delay; `luchctl delay` tries less). Planned: presentation mode with a presenter view.
 
 **Control from the receiver.** A tablet or phone running the receiver can drive this desktop: real multitouch
 where you see it, or a touchpad mode. A stylus works with pressure where uinput is allowed. A keyboard, mouse or
@@ -185,6 +186,7 @@ luchctl direct "Living room TV"           # no common network: join the TV's own
 luchctl mirror                            # fast mode; the receiver name is optional when there is only one
 luchctl mirror "XGIMI MoGo 4 Laser" window # or monitor | window | virtual
 luchctl stats                             # live latency, fps, bitrate
+luchctl delay "Living room TV" 60         # a TV with Cast (no Luch app): its playout delay, in ms (default 100)
 luchctl stop
 luchctl info                              # the receiver's Android and what works worse on it
 luchctl audio sync                        # sound: auto | on | off | sync (per receiver, remembered)

@@ -420,9 +420,14 @@ function showFile(path) {
         });
 }
 
-/** A TV without the Luch app (luchd's "cast:" and "dlna:" ids): it plays files, it cannot mirror or sleep. */
+/** A TV without the Luch app (luchd's "cast:" and "dlna:" ids): it plays files, it cannot sleep or show documents. */
 function isTv(id) {
     return /^(cast|dlna):/.test(id);
+}
+
+/** Whether a row can show this screen: a Luch receiver, or a TV with Google Cast (Cast Streaming); DLNA cannot. */
+function canMirror(id) {
+    return !/^dlna:/.test(id);
 }
 
 /** Files picked in a dialog (zenity, or kdialog), or [] when cancelled or there is no dialog to show. */
@@ -774,7 +779,7 @@ class LuchToggle extends QuickMenuToggle {
                 add(T.stop, () => this._proxy.StopMirrorAsync(id));
             } else if (group && Group.candidates([[id]]).length > 0) {
                 add(G.addTo, () => this._proxy.AddToGroupAsync(group.members[0].id, id, ''));
-            } else if (!isTv(id)) {
+            } else if (canMirror(id)) {
                 add(T.fast, () => this._mirror(id, 'fast'));
                 add(T.monitor, () => this._mirror(id, 'monitor'));
                 add(T.window, () => this._mirror(id, 'window'));
@@ -1086,8 +1091,9 @@ class LuchToggle extends QuickMenuToggle {
                 this._proxy.StopMirrorAsync(id).catch(e => tell(T.failed(name), e));
             return;
         }
-        // One tap = the lowest-latency mode to the last (or only/first) receiver.
-        const target = this._rows.find(r => r[0] === this._lastId) ?? this._rows.find(r => !isTv(r[0]));
+        // One tap = the lowest-latency mode to the last (or only/first) receiver; a TV with Cast when there is no other.
+        const target = this._rows.find(r => r[0] === this._lastId) ?? this._rows.find(r => !isTv(r[0])) ??
+            this._rows.find(r => canMirror(r[0]));
         if (target)
             this._guarded(target[0], target[1], () => this._mirror(target[0], 'fast'))();
         else

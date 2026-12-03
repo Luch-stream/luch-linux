@@ -36,6 +36,7 @@ pub fn device(address: &str, port: u16, txt: &HashMap<String, String>) -> Option
         model: txt.get("md").cloned().unwrap_or_default(),
         address: address.parse().ok()?,
         port,
+        ifname: String::new(),
         control: Control::Cast,
     })
 }
@@ -79,7 +80,12 @@ async fn resolve(
         Vec<Vec<u8>>,
         u32,
     ) = reply.body().deserialize()?;
-    Ok(device(&address, port, &crate::txt_map(&txt)))
+    Ok(
+        device(&address, port, &crate::txt_map(&txt)).map(|d| Device {
+            ifname: crate::ifname(iface),
+            ..d
+        }),
+    )
 }
 
 /// Follows `_googlecast._tcp` on the LAN for as long as Avahi runs; `on_change` after every change to the list.

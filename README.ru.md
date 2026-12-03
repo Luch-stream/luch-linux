@@ -73,6 +73,8 @@ luchd по HTTPS (см. `docs/dbus.ru.md`), примите локальный с
 куда не поставить Android-приёмник. Возможность довериться сертификату зависит от браузера ТВ.
 Видео, звук и фото можно
 и *отправить* (cast): приёмник играет их сам, в их собственном качестве, как Chromecast (см. **Использование**).
+Телевизор с Google Cast без приложения Луча тоже повторяет экран, как вкладка Chrome (Cast Streaming, около 100 мс
+плюс задержка самого ТВ; `luchctl delay` пробует меньше).
 В планах: режим презентации с экраном докладчика.
 
 ## Как это устроено
@@ -180,6 +182,7 @@ luchctl direct "Living room TV"           # общей сети нет: войт
 luchctl mirror                            # режим fast; имя приёмника можно не указывать, если он один
 luchctl mirror "XGIMI MoGo 4 Laser" window # или monitor | window | virtual
 luchctl stats                             # задержка, fps, битрейт в реальном времени
+luchctl delay "Living room TV" 60         # ТВ с Cast (без Луча): его задержка показа, мс (по умолчанию 100)
 luchctl stop
 luchctl info                              # Android приёмника и что на нём работает хуже
 luchctl audio sync                        # звук: auto | on | off | sync (для каждого приёмника, запоминается)

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// node --test browser-extension/test
+// node --test browser-extension/test/*.test.js (a directory alone is taken for a module, and fails)
 "use strict";
 const test = require("node:test");
 const assert = require("node:assert/strict");

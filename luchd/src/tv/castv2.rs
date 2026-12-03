@@ -7,7 +7,7 @@
 //! The TV's certificate is not checked against Google's device CA: that needs the `deviceauth` challenge, which only
 //! matters against a fake Chromecast on one's own network, and the TV fetches only links made for it anyway.
 
-use std::{collections::HashMap, io, net::IpAddr, sync::Arc, time::Duration};
+use std::{collections::HashMap, io, sync::Arc, time::Duration};
 
 use serde_json::{json, Value};
 use tokio::{
@@ -269,7 +269,9 @@ impl ServerCertVerifier for AnyCertificate {
 
 type Tls = TlsStream<TcpStream>;
 
-async fn connect_tls(address: IpAddr, port: u16) -> io::Result<Tls> {
+/// TLS to a Cast device from the interface it is on (`super::ifname_of`), in its address's family.
+pub(super) async fn connect_tls(d: &Device) -> io::Result<Tls> {
+    let (address, port) = (d.address, d.port);
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
@@ -277,7 +279,15 @@ async fn connect_tls(address: IpAddr, port: u16) -> io::Result<Tls> {
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(AnyCertificate(provider)))
         .with_no_client_auth();
-    let tcp = timeout(Duration::from_secs(5), TcpStream::connect((address, port)))
+    let sock = if address.is_ipv4() {
+        tokio::net::TcpSocket::new_v4()?
+    } else {
+        tokio::net::TcpSocket::new_v6()?
+    };
+    if let Some(i) = super::ifname_of(d) {
+        sock.bind_device(Some(i.as_bytes()))?;
+    }
+    let tcp = timeout(Duration::from_secs(5), sock.connect((address, port).into()))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "no answer on the Cast port"))??;
     tcp.set_nodelay(true)?;
@@ -289,16 +299,16 @@ async fn connect_tls(address: IpAddr, port: u16) -> io::Result<Tls> {
 // ---------- the channel ----------
 
 /// One TLS connection to a Cast device: messages out, messages in (a reader task, as reads are not cancel-safe).
-struct Channel {
+pub(super) struct Channel {
     wr: WriteHalf<Tls>,
     inbox: mpsc::Receiver<io::Result<Message>>,
     next_id: u64,
-    last_in: Instant,
+    pub(super) last_in: Instant,
 }
 
 impl Channel {
-    async fn open(address: IpAddr, port: u16) -> io::Result<Channel> {
-        let tls = connect_tls(address, port).await?;
+    async fn open(d: &Device) -> io::Result<Channel> {
+        let tls = connect_tls(d).await?;
         let (mut rd, wr) = tokio::io::split(tls);
         let (tx, inbox) = mpsc::channel(32);
         tokio::spawn(async move {
@@ -323,12 +333,12 @@ impl Channel {
         })
     }
 
-    async fn send(&mut self, to: &str, ns: &str, v: &Value) -> io::Result<()> {
+    pub(super) async fn send(&mut self, to: &str, ns: &str, v: &Value) -> io::Result<()> {
         write_frame(&mut self.wr, &Message::json(SENDER, to, ns, v)).await
     }
 
     /// Sends `v` with a new requestId; returns that id.
-    async fn request(&mut self, to: &str, ns: &str, mut v: Value) -> io::Result<u64> {
+    pub(super) async fn request(&mut self, to: &str, ns: &str, mut v: Value) -> io::Result<u64> {
         self.next_id += 1;
         v["requestId"] = json!(self.next_id);
         self.send(to, ns, &v).await?;
@@ -336,7 +346,7 @@ impl Channel {
     }
 
     /// The next message that is not a heartbeat (PINGs are answered here).
-    async fn next(&mut self) -> io::Result<Message> {
+    pub(super) async fn next(&mut self) -> io::Result<Message> {
         loop {
             let m =
                 self.inbox.recv().await.unwrap_or_else(|| {
@@ -356,7 +366,7 @@ impl Channel {
     }
 
     /// Waits up to `t` for the answer to request `id`.
-    async fn answer(&mut self, id: u64, t: Duration) -> Result<Value, String> {
+    pub(super) async fn answer(&mut self, id: u64, t: Duration) -> Result<Value, String> {
         timeout(t, async {
             loop {
                 let v = self.next().await.map_err(|e| e.to_string())?.body();
@@ -367,6 +377,21 @@ impl Channel {
         })
         .await
         .map_err(|_| "the Chromecast did not answer".to_string())?
+    }
+
+    /// Closes app session `app` on the TV (it goes back to its home screen) and our connections.
+    pub(super) async fn close_app(&mut self, app: &str, transport: &str) {
+        let stop = json!({"type": "STOP", "sessionId": app});
+        if let Ok(id) = self.request(PLATFORM, NS_RECEIVER, stop).await {
+            let _ = self.answer(id, Duration::from_secs(3)).await;
+        }
+        let _ = self
+            .send(transport, NS_CONNECTION, &json!({"type": "CLOSE"}))
+            .await;
+        let _ = self
+            .send(PLATFORM, NS_CONNECTION, &json!({"type": "CLOSE"}))
+            .await;
+        let _ = self.wr.shutdown().await;
     }
 }
 
@@ -425,12 +450,12 @@ pub fn load(m: &Media, session: &str) -> Value {
     v
 }
 
-/// Our app in a RECEIVER_STATUS: its (sessionId, transportId).
-fn our_app(status: &Value) -> Option<(String, String)> {
+/// App `app` in a RECEIVER_STATUS: its (sessionId, transportId).
+pub(super) fn app_in(status: &Value, app: &str) -> Option<(String, String)> {
     status["status"]["applications"]
         .as_array()?
         .iter()
-        .find(|a| a["appId"] == DEFAULT_MEDIA_RECEIVER)
+        .find(|a| a["appId"] == app)
         .and_then(|a| {
             Some((
                 a["sessionId"].as_str()?.to_string(),
@@ -439,26 +464,29 @@ fn our_app(status: &Value) -> Option<(String, String)> {
         })
 }
 
-/// Launches the Default Media Receiver on `d` and loads `m`; returns once it plays or buffers.
-pub async fn play(
-    d: &Device,
-    m: Media,
-) -> Result<(Session, mpsc::UnboundedReceiver<Value>), String> {
-    let mut ch = Channel::open(d.address, d.port)
+/// An app running on the TV for us, its virtual connection open.
+pub(super) struct Launched {
+    pub ch: Channel,
+    pub app_session: String,
+    pub transport: String,
+    /// The TV's volume as its status said.
+    pub volume: Value,
+}
+
+/// Opens a channel to `d`, launches app `app` (`launch` is the rest of the LAUNCH request) and connects to it.
+pub(super) async fn launch(d: &Device, app: &str, launch: Value) -> Result<Launched, String> {
+    let mut ch = Channel::open(d)
         .await
         .map_err(|e| format!("{} ({}:{}): {e}", d.name, d.address, d.port))?;
     let io = |e: io::Error| e.to_string();
     ch.send(PLATFORM, NS_CONNECTION, &json!({"type": "CONNECT"}))
         .await
         .map_err(io)?;
-    let id = ch
-        .request(
-            PLATFORM,
-            NS_RECEIVER,
-            json!({"type": "LAUNCH", "appId": DEFAULT_MEDIA_RECEIVER}),
-        )
-        .await
-        .map_err(io)?;
+    let mut ask = json!({"type": "LAUNCH", "appId": app});
+    if let (Some(a), Value::Object(more)) = (ask.as_object_mut(), launch) {
+        a.extend(more);
+    }
+    let id = ch.request(PLATFORM, NS_RECEIVER, ask).await.map_err(io)?;
     // The app may take a few seconds to come up; a status without it is not yet the answer.
     let (app_session, transport, volume) = timeout(Duration::from_secs(20), async {
         loop {
@@ -471,7 +499,7 @@ pub async fn play(
                     ))
                 }
                 Some("RECEIVER_STATUS") => {
-                    if let Some((s, t)) = our_app(&v) {
+                    if let Some((s, t)) = app_in(&v, app) {
                         return Ok((s, t, v["status"]["volume"].clone()));
                     }
                 }
@@ -484,6 +512,26 @@ pub async fn play(
     ch.send(&transport, NS_CONNECTION, &json!({"type": "CONNECT"}))
         .await
         .map_err(io)?;
+    Ok(Launched {
+        ch,
+        app_session,
+        transport,
+        volume,
+    })
+}
+
+/// Launches the Default Media Receiver on `d` and loads `m`; returns once it plays or buffers.
+pub async fn play(
+    d: &Device,
+    m: Media,
+) -> Result<(Session, mpsc::UnboundedReceiver<Value>), String> {
+    let Launched {
+        mut ch,
+        app_session,
+        transport,
+        volume,
+    } = launch(d, DEFAULT_MEDIA_RECEIVER, json!({})).await?;
+    let io = |e: io::Error| e.to_string();
     let id = ch
         .request(&transport, NS_MEDIA, load(&m, &app_session))
         .await
@@ -629,28 +677,6 @@ impl Player {
         Ok(v)
     }
 
-    /// A Luch volume message as SET_VOLUME (level 0..1 on Cast, 0..100 for us).
-    fn volume_request(&self, v: &Value) -> Value {
-        let level = self.volume["level"].as_f64().unwrap_or(0.5);
-        let step = self.volume["stepInterval"]
-            .as_f64()
-            .filter(|s| *s > 0.0)
-            .unwrap_or(0.05);
-        let vol = if let Some(l) = v["level"].as_f64() {
-            json!({"level": (l / 100.0).clamp(0.0, 1.0)})
-        } else if let Some(s) = v["step"].as_f64() {
-            json!({"level": (level + s.signum() * step).clamp(0.0, 1.0)})
-        } else {
-            json!({"muted": v["muted"].as_bool().unwrap_or(false)})
-        };
-        json!({"type": "SET_VOLUME", "volume": vol})
-    }
-
-    fn volume_now(&self) -> Value {
-        json!({"level": (self.volume["level"].as_f64().unwrap_or(0.0) * 100.0).round() as i64,
-               "muted": self.volume["muted"].as_bool().unwrap_or(false)})
-    }
-
     async fn run(mut self, mut ends: Ends) {
         let mut ping = tokio::time::interval(PING_EVERY);
         let why = loop {
@@ -663,7 +689,7 @@ impl Player {
                             break "replaced";
                         }
                         Ask::Stop => {
-                            self.stop().await;
+                            self.ch.close_app(&self.app_session, &self.transport).await;
                             let _ = reply.send(Ok(json!({})));
                             break "sender";
                         }
@@ -671,7 +697,7 @@ impl Player {
                             ends.tell.asked();
                             self.media_request(c).map(|r| (self.transport.clone(), NS_MEDIA, r))
                         }
-                        Ask::Volume(v) => Ok((PLATFORM.to_string(), NS_RECEIVER, self.volume_request(v))),
+                        Ask::Volume(v) => Ok((PLATFORM.to_string(), NS_RECEIVER, volume_request(&self.volume, v))),
                     };
                     match req {
                         Err(e) => { let _ = reply.send(Err(e)); }
@@ -697,9 +723,9 @@ impl Player {
                         }
                         "RECEIVER_STATUS" => {
                             if v["status"]["volume"].is_object() { self.volume = v["status"]["volume"].clone(); }
-                            if let Some(r) = answer { let _ = r.send(Ok(self.volume_now())); }
+                            if let Some(r) = answer { let _ = r.send(Ok(volume_now(&self.volume))); }
                             // Another app took the TV, or ours was closed there.
-                            if our_app(&v).is_none_or(|(s, _)| s != self.app_session) { break "replaced"; }
+                            if app_in(&v, DEFAULT_MEDIA_RECEIVER).is_none_or(|(s, _)| s != self.app_session) { break "replaced"; }
                         }
                         "CLOSE" if m.namespace == NS_CONNECTION => break "receiver",
                         _ => {
@@ -716,31 +742,29 @@ impl Player {
         }
         ends.tell.stopped(why);
     }
+}
 
-    /// Closes our app on the TV (it goes back to its home screen) and our connections.
-    async fn stop(&mut self) {
-        if let Ok(id) = self
-            .ch
-            .request(
-                PLATFORM,
-                NS_RECEIVER,
-                json!({"type": "STOP", "sessionId": self.app_session}),
-            )
-            .await
-        {
-            let _ = self.ch.answer(id, Duration::from_secs(3)).await;
-        }
-        let t = self.transport.clone();
-        let _ = self
-            .ch
-            .send(&t, NS_CONNECTION, &json!({"type": "CLOSE"}))
-            .await;
-        let _ = self
-            .ch
-            .send(PLATFORM, NS_CONNECTION, &json!({"type": "CLOSE"}))
-            .await;
-        let _ = self.ch.wr.shutdown().await;
-    }
+/// A Luch volume message as SET_VOLUME (level 0..1 on Cast, 0..100 for us), from the TV's `volume` now.
+pub(super) fn volume_request(volume: &Value, v: &Value) -> Value {
+    let level = volume["level"].as_f64().unwrap_or(0.5);
+    let step = volume["stepInterval"]
+        .as_f64()
+        .filter(|s| *s > 0.0)
+        .unwrap_or(0.05);
+    let vol = if let Some(l) = v["level"].as_f64() {
+        json!({"level": (l / 100.0).clamp(0.0, 1.0)})
+    } else if let Some(s) = v["step"].as_f64() {
+        json!({"level": (level + s.signum() * step).clamp(0.0, 1.0)})
+    } else {
+        json!({"muted": v["muted"].as_bool().unwrap_or(false)})
+    };
+    json!({"type": "SET_VOLUME", "volume": vol})
+}
+
+/// The TV's `volume` as Luch tells it.
+pub(super) fn volume_now(volume: &Value) -> Value {
+    json!({"level": (volume["level"].as_f64().unwrap_or(0.0) * 100.0).round() as i64,
+           "muted": volume["muted"].as_bool().unwrap_or(false)})
 }
 
 #[cfg(test)]

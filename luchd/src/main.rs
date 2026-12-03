@@ -122,6 +122,8 @@ struct State {
     lab: Option<latency::Lab>,
     /// id -> the id of the group it plays in (PROTOCOL.md 4k), for every member.
     groups: HashMap<String, String>,
+    /// id -> the streams of its Cast Streaming session (a TV with Cast mirroring), for SetPlayoutDelay.
+    casts: HashMap<String, tv::cast_stream::Media>,
     /// mDNS's receivers that did not answer the last check (`check_mdns`). A TV switched off says no goodbye, and
     /// Avahi keeps it until its record expires, over an hour for Android's: listed as on, it could not be turned on.
     silent: std::collections::HashSet<String>,
@@ -445,10 +447,16 @@ impl Luch {
                 return Err(pairing_needed(&id, "the receiver", &st.pairing[&id]));
             }
             if let Some(d) = self.tvs.device(&id) {
-                return Err(fdo::Error::NotSupported(format!(
-                    "{} has no Luch app: it plays what is cast to it, but cannot show this screen",
-                    d.name
-                )));
+                return Err(fdo::Error::NotSupported(match d.kind {
+                    tv::Kind::Cast => format!(
+                        "{} has no Luch app: Mirror and Cast reach it without connecting",
+                        d.name
+                    ),
+                    _ => format!(
+                        "{} has no Luch app: it plays what is cast to it, but cannot show this screen",
+                        d.name
+                    ),
+                }));
             }
             if !st.found.contains_key(&id) {
                 return Err(fdo::Error::InvalidArgs(format!("unknown receiver: {id}")));
@@ -622,6 +630,7 @@ impl Luch {
     /// "fast" (full screen straight from KMS scanout via luch-kms, lowest latency),
     /// "monitor", "window" or "virtual" (a new GNOME virtual monitor, i.e. extend) via the
     /// screencast portal: its picker is shown the first time, later runs reuse a saved token.
+    /// A TV with Google Cast and no Luch app mirrors the same way through Cast Streaming (docs/other-tvs.md).
     /// Returns once the session is set up; it then runs until StopMirror or the receiver stops it.
     async fn mirror(
         &self,
@@ -649,6 +658,16 @@ impl Luch {
             return Err(fdo::Error::InvalidArgs(format!(
                 "bad size {width}x{height}"
             )));
+        }
+        // A TV whose best way is Google Cast mirrors through Cast Streaming; a Luch receiver at the same address wins.
+        let groups = self.groups().await;
+        if let Some(w) = tv::pick(&groups, &id, None).filter(|w| w.kind == tv::Kind::Cast) {
+            let d = self
+                .tvs
+                .device(&w.id)
+                .ok_or_else(|| fdo::Error::Failed("the TV went away".into()))?;
+            return start_cast_mirror(&self.st, conn, &self.tvs, &id, d, &source, (width, height))
+                .await;
         }
         if !self.st.lock().await.conns.contains_key(&id) {
             self.connect(id.clone(), conn).await?;
@@ -1110,7 +1129,7 @@ impl Luch {
         } else {
             id
         };
-        if on && !self.st.lock().await.found.contains_key(&id) {
+        if on && !self.st.lock().await.found.contains_key(&id) && self.tvs.device(&id).is_none() {
             return Err(fdo::Error::InvalidArgs(format!("unknown receiver {id}")));
         }
         let url = if on {
@@ -1127,6 +1146,27 @@ impl Luch {
         // Until a control channel is open, `start_mirror` tells the receiver.
         let _ = self.send_to(&id, json!({"t": "latency", "on": on})).await;
         Ok(url)
+    }
+
+    /// The playout delay of mirroring to a TV with Google Cast (Cast Streaming), in ms: how long after capture the
+    /// TV shows a frame. With `id` "" it is where the next sessions start (until luchd restarts;
+    /// `LUCH_CAST_DELAY_MS` wins over it); with a TV's id it changes its running session from the next frame on,
+    /// and the next ones too. Lower is snappier and loses more to a busy network. 1..5000; the default is 100.
+    async fn set_playout_delay(&self, id: String, ms: u32) -> fdo::Result<()> {
+        let ms = u16::try_from(ms)
+            .ok()
+            .filter(|m| (1..=tv::cast_stream::offer::MAX_DELAY_MS).contains(m))
+            .ok_or_else(|| fdo::Error::InvalidArgs(format!("delay in ms, 1..5000, not {ms}")))?;
+        if !id.is_empty() {
+            let media = self.st.lock().await.casts.get(&id).cloned();
+            media
+                .ok_or_else(|| {
+                    fdo::Error::InvalidArgs(format!("{id} is not mirroring through Cast"))
+                })?
+                .set_delay(ms);
+        }
+        tv::cast_stream::set_start_delay(ms);
+        Ok(())
     }
 
     async fn stop_mirror(&self, id: String) -> fdo::Result<()> {
@@ -2886,18 +2926,7 @@ async fn start_mirror(
     let audio_only = source == "audio";
     let kms = source == "fast" || mirror169;
     let niri_virtual = source == "virtual" && mirror::niri_virtual_available();
-    let source = match source {
-        "" | "monitor" | "fast" | "fast169" | "audio" => {
-            ashpd::desktop::screencast::SourceType::MONITOR
-        }
-        "window" => ashpd::desktop::screencast::SourceType::WINDOW,
-        "virtual" => ashpd::desktop::screencast::SourceType::VIRTUAL,
-        s => {
-            return Err(fdo::Error::InvalidArgs(format!(
-                "source must be fast|monitor|window|virtual|audio, not {s}"
-            )))
-        }
-    };
+    let source = mirror_source(source)?;
     if st.lock().await.mirrors.contains_key(id) {
         return Err(fdo::Error::Failed(format!("already mirroring to {id}")));
     }
@@ -3063,6 +3092,8 @@ async fn start_mirror(
         kms,
         codec,
         ws,
+        cast: None,
+        kbps: 0,
         size,
         niri_virtual,
         mirror169,
@@ -3123,7 +3154,6 @@ async fn start_mirror(
     let Conn { cmd, events, .. } = c;
     let events_rx = events.subscribe();
     drop(events);
-    let name = target.name.clone();
     {
         let (st, conn, id) = (st.clone(), conn.clone(), id.clone());
         tokio::spawn(async move {
@@ -3131,62 +3161,234 @@ async fn start_mirror(
             push_now_playing(&st, &conn, Some(&id)).await;
         });
     }
-    tokio::spawn(async move {
-        // The screen is on the TV: notifications are not for everyone in the room (sound only is not a screen).
-        let _quiet = match audio_only {
-            false => Some(quiet_session(&conn).await),
-            true => None,
-        };
-        let res = mirror::run(target, cmd, events_rx, stop_rx, stats.clone()).await;
-        let mut failure: Option<String> = None;
-        match res {
-            Ok(why) => {
-                eprintln!("[luchd] {name}: mirroring ended ({why})");
-                if why.starts_with("the receiver could not show") {
-                    reports::notify(
-                        &conn,
-                        &format!("{name} did not show the picture"),
-                        why,
-                        None,
-                    )
-                    .await;
-                }
-            }
-            Err(e) => {
-                eprintln!("[luchd] {name}: mirroring failed: {e}");
-                // A cancelled dialog or a receiver that ended it is told to clients, but is nobody's failure.
-                if !mirror::expected_end(&e) {
-                    luch_proto::crash::error("session", &format!("mirroring failed: {e}"));
-                }
-                failure = Some(e.to_string());
-            }
-        }
-        let members = {
-            let mut s = st.lock().await;
-            let last = stats.lock().unwrap().clone();
-            s.last_stats.insert(id.clone(), last);
-            // Everyone still in this session (a group's members come and go, and the first may have left it).
-            let ours: Vec<String> = s
-                .mirrors
-                .iter()
-                .filter(|(_, c)| c.same_channel(&stop_tx))
-                .map(|(m, _)| m.clone())
-                .collect();
-            for m in &ours {
-                s.mirrors.remove(m);
-                s.stats.remove(m);
-                s.sources.remove(m);
-                s.groups.remove(m);
-            }
-            ours
-        };
-        changed(&conn).await;
-        if let Some(reason) = failure {
-            for m in &members {
-                mirror_failed(&conn, m, &reason).await;
+    tokio::spawn(run_session(
+        st, conn, id, target, cmd, events_rx, stop_tx, stop_rx, stats,
+    ));
+    Ok(())
+}
+
+/// Runs a session that is set up until it ends, then lets go of it: every receiver still in it is free again, and its
+/// failure, if it failed, is told for each.
+#[allow(clippy::too_many_arguments)]
+async fn run_session(
+    st: Shared,
+    conn: Connection,
+    id: String,
+    target: mirror::Target,
+    cmd: mpsc::Sender<Cmd>,
+    events_rx: broadcast::Receiver<Value>,
+    stop_tx: mpsc::Sender<mirror::Ctl>,
+    stop_rx: mpsc::Receiver<mirror::Ctl>,
+    stats: mirror::Stats,
+) {
+    let name = target.name.clone();
+    // The screen is on the TV: notifications are not for everyone in the room (sound only is not a screen).
+    let _quiet = match target.audio_only {
+        false => Some(quiet_session(&conn).await),
+        true => None,
+    };
+    let res = mirror::run(target, cmd, events_rx, stop_rx, stats.clone()).await;
+    let mut failure: Option<String> = None;
+    match res {
+        Ok(why) => {
+            eprintln!("[luchd] {name}: mirroring ended ({why})");
+            if why.starts_with("the receiver could not show") {
+                reports::notify(
+                    &conn,
+                    &format!("{name} did not show the picture"),
+                    why,
+                    None,
+                )
+                .await;
             }
         }
-    });
+        Err(e) => {
+            eprintln!("[luchd] {name}: mirroring failed: {e}");
+            // A cancelled dialog or a receiver that ended it is told to clients, but is nobody's failure.
+            if !mirror::expected_end(&e) {
+                luch_proto::crash::error("session", &format!("mirroring failed: {e}"));
+            }
+            failure = Some(e.to_string());
+        }
+    }
+    let members = {
+        let mut s = st.lock().await;
+        let last = stats.lock().unwrap().clone();
+        s.last_stats.insert(id.clone(), last);
+        // Everyone still in this session (a group's members come and go, and the first may have left it).
+        let ours: Vec<String> = s
+            .mirrors
+            .iter()
+            .filter(|(_, c)| c.same_channel(&stop_tx))
+            .map(|(m, _)| m.clone())
+            .collect();
+        for m in &ours {
+            s.mirrors.remove(m);
+            s.stats.remove(m);
+            s.sources.remove(m);
+            s.groups.remove(m);
+            s.casts.remove(m);
+        }
+        ours
+    };
+    changed(&conn).await;
+    if let Some(reason) = failure {
+        for m in &members {
+            mirror_failed(&conn, m, &reason).await;
+        }
+    }
+}
+
+/// What `source` asks of the capture: the portal's source type; `fast` and `fast169` take KMS, `audio` the sound only.
+fn mirror_source(source: &str) -> fdo::Result<ashpd::desktop::screencast::SourceType> {
+    use ashpd::desktop::screencast::SourceType;
+    match source {
+        "" | "monitor" | "fast" | "fast169" | "audio" => Ok(SourceType::MONITOR),
+        "window" => Ok(SourceType::WINDOW),
+        "virtual" => Ok(SourceType::VIRTUAL),
+        s => Err(fdo::Error::InvalidArgs(format!(
+            "source must be fast|monitor|window|virtual|audio, not {s}"
+        ))),
+    }
+}
+
+/// Mirrors to a TV with Google Cast and no Luch (docs/other-tvs.md): the same capture modes, the media through a Cast
+/// Streaming session (tv/cast_stream) instead of Luch's UDP. `row` is the TV's row; `d` its Cast way.
+async fn start_cast_mirror(
+    st: &Shared,
+    conn: &Connection,
+    tvs: &Arc<tv::Tvs>,
+    row: &str,
+    d: tv::Device,
+    source_name: &str,
+    requested: (u32, u32),
+) -> fdo::Result<()> {
+    let source = mirror_source(source_name)?;
+    let mirror169 = source_name == "fast169";
+    let audio_only = source_name == "audio";
+    let kms = source_name == "fast" || mirror169;
+    let niri_virtual = source_name == "virtual" && mirror::niri_virtual_available();
+    if st.lock().await.mirrors.contains_key(row) {
+        return Err(fdo::Error::Failed(format!("already mirroring to {row}")));
+    }
+    if kms {
+        if let Some(why) = mirror::kms_permission_missing() {
+            return Err(fdo::Error::AccessDenied(why));
+        }
+    }
+    luch_proto::crash::private(&d.name);
+    // H.264 first, which every Cast receiver decodes; then whatever else this GPU encodes, for the TV to choose.
+    let codecs = if audio_only {
+        Vec::new()
+    } else {
+        let mut e = tokio::task::spawn_blocking(move || mirror::encoders(kms))
+            .await
+            .unwrap_or_default();
+        e.sort_by_key(|c| *c != p::session::AVC);
+        e
+    };
+    if !audio_only && codecs.is_empty() {
+        if let Some(m) = mirror::capture_missing(!kms, true) {
+            return Err(fdo::Error::Failed(m));
+        }
+        return Err(fdo::Error::Failed(
+            "this computer's GPU encodes no picture a TV with Cast takes (H.264, HEVC or AV1 over VA-API)".into(),
+        ));
+    }
+    // 1920x1080 at most, at the shape of the screen shown (a Cast receiver scales the picture to its screen).
+    let size = if requested != (0, 0) {
+        display::Size {
+            width: requested.0,
+            height: requested.1,
+        }
+    } else {
+        let (width, height) =
+            mirror::session_size(std::env::var("LUCH_SIZE").ok().as_deref(), None);
+        let shown = match source {
+            ashpd::desktop::screencast::SourceType::WINDOW => None,
+            _ => display::biggest_monitor().await.map(|m| m.0),
+        };
+        display::show_size(shown, display::Size { width, height })
+    };
+    // Sound only always carries sound, whatever the person chose for mirroring; a Cast receiver plays Opus or AAC.
+    let chosen_audio = if audio_only {
+        "on".to_string()
+    } else {
+        audio_choice(st, row).await
+    };
+    let audio = limits::start_audio(&chosen_audio, &Value::Null, mirror::AUDIO_FRAME_MS);
+    let started = tv::cast_stream::start(
+        &d,
+        tv::cast_stream::Want {
+            codecs,
+            width: size.width,
+            height: size.height,
+            fps: mirror::FPS,
+            kbps: mirror::kbps_for(size.width, size.height),
+            audio: audio.is_some(),
+            delay_ms: tv::cast_stream::start_delay(),
+        },
+    )
+    .await
+    .map_err(fdo::Error::Failed)?;
+    // A cast video playing there for us leaves the TV to the mirror, and SetVolume and StopCast reach it.
+    tvs.start(row, started.session.clone()).await;
+    let (left, _) = mpsc::unbounded_channel();
+    let target = mirror::Target {
+        name: d.name.clone(),
+        // The media goes through `cast`'s own socket (bound to the TV's interface, in its family): not used.
+        address: match d.address {
+            std::net::IpAddr::V4(a) => a,
+            std::net::IpAddr::V6(_) => std::net::Ipv4Addr::UNSPECIFIED,
+        },
+        ifname: tv::ifname_of(&d).unwrap_or_default(),
+        source,
+        size: display::Size {
+            width: started.width,
+            height: started.height,
+        },
+        kms,
+        codec: started.codec.unwrap_or(p::session::AVC),
+        niri_virtual,
+        mirror169,
+        ws: None,
+        cast: Some(started.media.clone()),
+        kbps: started.kbps,
+        audio: audio.filter(|_| started.media.audio.is_some()),
+        // AAC is encoded on the way out (cast_stream::aac): the capture hands over PCM.
+        sound: if started.media.sound == Some(tv::cast_stream::aac::MIME) {
+            limits::PCM
+        } else {
+            limits::OPUS
+        },
+        audio_only,
+        virtual_scale: 1.0,
+        input: None,
+        id: row.to_string(),
+        group: None,
+        left,
+    };
+    let (stop_tx, stop_rx) = mpsc::channel(4);
+    let stats = mirror::Stats::default();
+    {
+        let mut s = st.lock().await;
+        s.mirrors.insert(row.to_string(), stop_tx.clone());
+        s.stats.insert(row.to_string(), stats.clone());
+        s.sources.insert(row.to_string(), source_name.to_string());
+        s.casts.insert(row.to_string(), started.media);
+    }
+    changed(conn).await;
+    tokio::spawn(run_session(
+        st.clone(),
+        conn.clone(),
+        row.to_string(),
+        target,
+        started.cmd,
+        started.events,
+        stop_tx,
+        stop_rx,
+        stats,
+    ));
     Ok(())
 }
 

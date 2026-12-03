@@ -37,7 +37,7 @@ jobs:
         id: ffmpeg
         with:
           path: ffmpeg-static
-          key: ffmpeg-${{ env.FFMPEG }}-vaapi-static-1
+          key: ffmpeg-${{ env.FFMPEG }}-vaapi-aac-static-1
 
       - name: FFmpeg, static and minimal
         if: steps.ffmpeg.outputs.cache-hit != 'true'
@@ -47,7 +47,7 @@ jobs:
           ./configure --prefix="$GITHUB_WORKSPACE/ffmpeg-static" --enable-static --disable-shared --enable-pic \
             --disable-doc --disable-programs --disable-network --disable-x86asm --disable-everything \
             --disable-autodetect --enable-vaapi --enable-libdrm \
-            --enable-encoder=h264_vaapi,hevc_vaapi,av1_vaapi
+            --enable-encoder=h264_vaapi,hevc_vaapi,av1_vaapi,aac
           make -j"$(nproc)" install
 
       - uses: dtolnay/rust-toolchain@stable

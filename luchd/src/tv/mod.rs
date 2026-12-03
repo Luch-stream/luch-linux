@@ -1,11 +1,13 @@
 //! TVs without the Luch app (docs/other-tvs.md): DLNA/UPnP renderers and Chromecasts play what `Cast` is given,
-//! fetching it over HTTP from `cast::Server` like a Luch receiver does. They are found next to the Luch receivers
+//! fetching it over HTTP from `cast::Server` like a Luch receiver does; a Chromecast also mirrors the screen
+//! (cast_stream/: Cast Streaming). They are found next to the Luch receivers
 //! (SSDP, mDNS `_googlecast._tcp`), shown in the same list, one row per TV, and driven through the same D-Bus calls:
 //! `Cast`, `MediaCmd`, `MediaState`, `StopCast`, `SetVolume`. What they report is told as Luch's `media_state`.
 //!
 //! When one TV speaks several of these, the best is used (`Kind` is ordered by rank); a caller may name another
 //! with the `transport` option.
 
+pub mod cast_stream;
 pub mod castv2;
 pub mod dlna;
 pub mod mdns;
@@ -30,7 +32,8 @@ use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot, watch, Notify};
 
 /// How luchd talks to a TV, best first: Luch (its own receiver: mirroring, the lowest latency, everything), then
-/// Google Cast (state pushed to us, subtitles, speed, about 2 s to start), then DLNA (state polled once a second,
+/// Google Cast (mirroring through Cast Streaming at 100 ms of playout delay or so, state pushed to us, subtitles,
+/// speed, about 2 s to start), then DLNA (state polled once a second,
 /// subtitles only on some TVs, one speed).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Kind {
@@ -60,7 +63,7 @@ impl Kind {
             Kind::Luch => &[
                 "mirror", "media", "photo", "doc", "apps", "volume", "subs", "rate",
             ],
-            Kind::Cast => &["media", "photo", "volume", "subs", "rate"],
+            Kind::Cast => &["mirror", "media", "photo", "volume", "subs", "rate"],
             Kind::Dlna => &["media", "photo", "volume", "subs"],
         }
     }
@@ -86,7 +89,75 @@ pub struct Device {
     pub model: String,
     pub address: IpAddr,
     pub port: u16,
+    /// The interface it was found on; empty when that is not known (`ifname_of` works it out).
+    pub ifname: String,
     pub control: Control,
+}
+
+/// The interface a TV is reached through: where it was found, else the one whose network holds its address. Every
+/// socket to it is bound there, as luchd's sockets to receivers are: under a full-tunnel VPN the default route
+/// would carry it into the tunnel. None when no interface holds the address (it then goes by the routes).
+pub fn ifname_of(d: &Device) -> Option<String> {
+    Some(d.ifname.clone())
+        .filter(|i| !i.is_empty())
+        .or_else(|| iface_for(d.address))
+}
+
+/// The interface whose own network holds `addr` (IPv4 or IPv6); never a tunnel.
+pub fn iface_for(addr: IpAddr) -> Option<String> {
+    let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: getifaddrs fills `list`, freed below; each entry's addresses are read by their family.
+    if unsafe { libc::getifaddrs(&mut list) } != 0 {
+        return None;
+    }
+    let mut found = None;
+    let mut at = list;
+    while !at.is_null() && found.is_none() {
+        let i = unsafe { &*at };
+        at = i.ifa_next;
+        let (Some(a), Some(m)) = (unsafe { sockaddr_ip(i.ifa_addr) }, unsafe {
+            sockaddr_ip(i.ifa_netmask)
+        }) else {
+            continue;
+        };
+        let same = match (addr, a, m) {
+            (IpAddr::V4(x), IpAddr::V4(a), IpAddr::V4(m)) => {
+                u32::from(x) & u32::from(m) == u32::from(a) & u32::from(m)
+            }
+            (IpAddr::V6(x), IpAddr::V6(a), IpAddr::V6(m)) => {
+                u128::from(x) & u128::from(m) == u128::from(a) & u128::from(m)
+            }
+            _ => false,
+        };
+        if same {
+            let name = unsafe { std::ffi::CStr::from_ptr(i.ifa_name) }
+                .to_string_lossy()
+                .into_owned();
+            if !crate::is_tunnel(&name) {
+                found = Some(name);
+            }
+        }
+    }
+    unsafe { libc::freeifaddrs(list) };
+    found
+}
+
+/// SAFETY: `sa` is null or a sockaddr of its own `sa_family`'s size.
+unsafe fn sockaddr_ip(sa: *const libc::sockaddr) -> Option<IpAddr> {
+    if sa.is_null() {
+        return None;
+    }
+    match (*sa).sa_family as i32 {
+        libc::AF_INET => {
+            let v = &*(sa as *const libc::sockaddr_in);
+            Some(IpAddr::from(u32::from_be(v.sin_addr.s_addr).to_be_bytes()))
+        }
+        libc::AF_INET6 => {
+            let v = &*(sa as *const libc::sockaddr_in6);
+            Some(IpAddr::from(v.sin6_addr.s6_addr))
+        }
+        _ => None,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -184,15 +255,19 @@ fn way(w: &Entry) -> Value {
     json!({"kind": w.kind.as_str(), "id": w.id, "can": w.kind.can(), "control_ms": w.kind.control_ms()})
 }
 
-/// What `Capabilities` says of a TV that has no Luch welcome: its kind and modes, as a welcome would.
+/// What `Capabilities` says of a TV that has no Luch welcome: its kind and modes, as a welcome would ("mirror"
+/// and "audio", sound only, where it mirrors).
 pub fn capabilities(d: &Device) -> Value {
-    let modes: Vec<&str> = d
+    let mut modes: Vec<&str> = d
         .kind
         .can()
         .iter()
         .copied()
-        .filter(|c| ["media", "photo"].contains(c))
+        .filter(|c| ["mirror", "media", "photo"].contains(c))
         .collect();
+    if modes.contains(&"mirror") {
+        modes.push("audio");
+    }
     json!({"kind": d.kind.as_str(), "modes": modes, "name": d.name, "model": d.model})
 }
 
