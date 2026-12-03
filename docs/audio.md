@@ -62,6 +62,11 @@ AudioWorklet). It is the same as the Android receiver's group playout (`AudioPla
 - **Jitter buffer.** Each packet's lag behind its pts is measured against the floor, which is the lag of the fastest
   packets.
   - The floor follows them down at once. It rises at most 0.05 %, so it tracks the drift between the two clocks.
+  - Packets that come within 0.5 ms of each other came at once: they are one arrival, as late as the first of them
+    (the floor still takes each). A sender that sends four 5 ms frames at once every 20 ms (PCM cut from a
+    capture's 20 ms buffers) makes the first of each four 15 ms later than the last. Counted one by one, the firsts
+    were a quarter of the packets, and the 95th percentile covered only their 80th: PCM was concealed about once a
+    second on the worse phases of the card.
   - The target is the 95th percentile of the jitter over the last 2 s, plus one frame (the card takes 5 ms at a time)
     and a margin of 1 ms.
   - The target grows at once and shrinks by at most 0.1 % of the time passed.

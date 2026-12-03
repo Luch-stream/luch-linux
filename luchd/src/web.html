@@ -232,13 +232,13 @@ function draw(f) {
 
 // ---- audio: one playout for Opus and PCM, on the audio thread ----
 // The same algorithm as luch-recv's (playout.rs, docs/audio.md): a jitter buffer whose target is the 95th percentile
-// of the packets' lateness over 2 s, a PI regulator that keeps the wait on it by dropping or repeating one sample now
+// of the packets' lateness over 2 s (packets that come at once counted once), a PI regulator that keeps the wait on it by dropping or repeating one sample now
 // and then (at most 0.1 %, spread over 20 ms), a faded jump beyond 20 ms, and a packet not there in
 // time concealed from the sound before it. Packets come in decoded (Float32, stereo interleaved) with their sequence,
 // pts and nothing else; the arrival is the audio clock's when the worklet gets them.
 const PLAYOUT = `
 const FRAME = 240, FRAME_US = 5000, CH = 2, KP = 0.1, KI = 0.005, MAX_RATE = 0.001, DEAD_US = 200, HARD_US = 20000,
-  FADE = 144, WINDOW_US = 2e6, QUANTILE = 0.95, MARGIN_US = 1000, FLOOR_RISE = 0.0005, SETTLE_US = 3e5, STARVE = 8,
+  FADE = 144, WINDOW_US = 2e6, TOGETHER_US = 500, QUANTILE = 0.95, MARGIN_US = 1000, FLOOR_RISE = 0.0005, SETTLE_US = 3e5, STARVE = 8,
   HISTORY = 4 * FRAME, MIN_LAG = 2 * FRAME, MAX_LAG = 3 * FRAME, MATCH = FRAME, SLIDE = 4, RED_WAIT_FOR_US = 30e6;
 class Playout {
   constructor() {
@@ -285,7 +285,12 @@ class Playout {
     let floor = this.floor ? Math.min(this.floor[0] + FLOOR_RISE * (now - this.floor[1]), lag) : lag;
     if (this.floor && Math.abs(lag - floor) > 1e6) { this.floor = [lag, now]; this.jitter = []; return; }
     this.floor = [floor, now];
-    this.jitter.push([now, lag - floor]);
+    // Packets that come at once (frames sent together, a burst, all those the audio thread got between two render
+    // quanta) are one arrival, as late as its first: counted one by one, those right behind it would push it out of the
+    // quantile.
+    const last = this.jitter[this.jitter.length - 1];
+    if (last && now - last[0] < TOGETHER_US) { last[0] = now; last[1] = Math.max(last[1], lag - floor); }
+    else this.jitter.push([now, lag - floor]);
     while (now - this.jitter[0][0] > WINDOW_US) this.jitter.shift();
     const j = this.jitter.map(x => x[1]).sort((a, b) => a - b);
     const q = j[Math.round((j.length - 1) * QUANTILE)];

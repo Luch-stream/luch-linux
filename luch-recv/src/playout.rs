@@ -5,7 +5,8 @@
 //!
 //! - **How long to wait.** Each packet's lag behind its pts (arrival − pts, on two clocks, so up to a constant) is
 //!   measured against the floor, the lag of the fastest packets (it follows them down at once and rises slowly, so it
-//!   tracks the drift between the clocks). The target is the 95th percentile of that jitter over the last 2 s, plus
+//!   tracks the drift between the clocks). Packets that come at once are one arrival, as late as the first of them.
+//!   The target is the 95th percentile of that jitter over the last 2 s, plus
 //!   a frame (the card takes 5 ms at a time) and a millisecond: it grows at once and shrinks by at most 0.1 % of the
 //!   time passed.
 //! - **Keeping to it.** Before each packet is decoded its own wait (now − pts − floor) is compared with the target.
@@ -43,6 +44,8 @@ const HARD_US: f64 = 20_000.0;
 const FADE: usize = 144;
 /// The jitter measured over this long (µs), and the share of it waited for.
 const WINDOW_US: i64 = 2_000_000;
+/// Packets that come closer together than this (µs) came at once: one arrival for the quantile.
+const TOGETHER_US: i64 = 500;
 const QUANTILE: f64 = 0.95;
 const MARGIN_US: f64 = 1_000.0;
 /// How fast the floor may rise, in µs a µs: faster than any clock drift (500 ppm), slow beside the jitter.
@@ -193,7 +196,7 @@ pub struct Playout {
     last_pts: Option<i64>,
     /// The floor of arrival − pts (µs), and when it was last moved.
     floor: Option<(f64, i64)>,
-    /// (arrival, jitter) over the last WINDOW_US.
+    /// (arrival, jitter) over the last WINDOW_US, packets that came at once as one, as late as the latest of them.
     jitter: VecDeque<(i64, f64)>,
     /// The target wait (µs), and when it was last set (None before the first packet).
     target: f64,
@@ -374,7 +377,14 @@ impl Playout {
             return;
         }
         self.floor = Some((floor, now));
-        self.jitter.push_back((now, lag - floor));
+        // Packets that come at once (a sender that sends the frames of a 20 ms buffer together, a burst after a stall)
+        // are one arrival, as late as its first frame: that is the one waited for. Counted one by one, the frames right
+        // behind it would push it out of the quantile: with four 5 ms frames a send, the first of each is a quarter of
+        // the packets, and the 95th percentile covered only its 80th.
+        match self.jitter.back_mut() {
+            Some(j) if now - j.0 < TOGETHER_US => *j = (now, j.1.max(lag - floor)),
+            _ => self.jitter.push_back((now, lag - floor)),
+        }
         while self.jitter.front().is_some_and(|j| now - j.0 > WINDOW_US) {
             self.jitter.pop_front();
         }
@@ -1244,5 +1254,24 @@ mod replay {
                 assert_eq!(clicks(&y), 0, "{red:?}");
             }
         }
+    }
+
+    /// Four 5 ms frames a send every 20 ms (PCM cut from a capture's 20 ms buffers), each send up to 9 ms late: the
+    /// first of the four is 15 ms later than the last. The quantile is taken over sends, as late as their first frame,
+    /// so the frames behind it change nothing (22.5 ms). Taken over packets it was 21.6 ms with all four in, 22.3 ms
+    /// with two: the first frames' 80th and 90th percentiles.
+    #[test]
+    fn frames_that_come_together_are_one_arrival_for_the_quantile() {
+        let jitter = |keep: &dyn Fn(u32) -> bool| {
+            let mut p = Playout::new(2, Box::new(Pcm));
+            for (at, s) in sends(10.0, 4, 9_000.0, 300.0, 0.0, 5) {
+                if keep(s % 4) {
+                    p.push(s, pts(s), tone(s), at);
+                }
+            }
+            p.stats.jitter_ms
+        };
+        let (all, ends) = (jitter(&|_| true), jitter(&|k| k == 0 || k == 3));
+        assert!((all - ends).abs() < 0.01 && all > 22.4, "{all} {ends}");
     }
 }

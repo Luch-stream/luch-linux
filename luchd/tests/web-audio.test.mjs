@@ -302,6 +302,25 @@ test('copies on a network that loses nothing change nothing: the same sound, the
   }
 });
 
+test('frames that come together are one arrival for the quantile, as late as the first of them', () => {
+  // Four 5 ms frames a send every 20 ms, each send up to 9 ms late: the frames behind the first change nothing.
+  const jitter = keep => {
+    const {p, context} = playout(), rand = rng(5);
+    let sent = 0;
+    for (let n = 0; n < 500; n++) {
+      sent = Math.max(sent, n * 20000 + rand() * 9000);
+      for (let k = 0; k < 4; k++) {
+        if (!keep(k)) continue;
+        context.currentTime = (sent + 300 + 30 * k) / 1e6;
+        p.port.onmessage({data: {seq: n * 4 + k, pts: (n * 4 + k) * 5000, pcm: tone(0)}});
+      }
+    }
+    return p.playout.stats.jitter_ms;
+  };
+  const all = jitter(() => true), ends = jitter(k => k === 0 || k === 3);
+  assert.ok(Math.abs(all - ends) < 0.01 && all > 22.4, `${all} ${ends}`);
+});
+
 test('a new stream (reset) starts the playout over', () => {
   const {p} = playout();
   p.port.onmessage({data: {seq: 5, pts: 1, pcm: tone(0)}});
