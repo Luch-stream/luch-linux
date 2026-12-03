@@ -2184,7 +2184,26 @@ async fn open_window(conn: Connection, token: Option<String>) {
     }
 }
 
-/// The tray icon, and what it asks for: stops are done by the same methods D-Bus callers use.
+/// A stop asked from the tray, done by the same methods D-Bus callers use.
+async fn stop_show(conn: Connection, show: tray::Show) {
+    let Ok(luch) = conn
+        .object_server()
+        .interface::<_, Luch>(p::DBUS_PATH)
+        .await
+    else {
+        return;
+    };
+    let luch = luch.get().await;
+    let done = match show.screen {
+        true => luch.stop_mirror(show.id).await,
+        false => luch.stop_cast(show.id, &conn).await,
+    };
+    if let Err(e) = done {
+        eprintln!("[luchd] stop from the tray: {e}");
+    }
+}
+
+/// The tray icon and what it asks for.
 fn start_tray(conn: &Connection, st: Shared, tvs: Arc<tv::Tvs>) {
     let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
     if !tray::wanted(&desktop, std::path::Path::new("/.flatpak-info").exists()) {
@@ -2206,21 +2225,8 @@ fn start_tray(conn: &Connection, st: Shared, tvs: Arc<tv::Tvs>) {
                     continue;
                 }
             };
-            let Ok(luch) = conn
-                .object_server()
-                .interface::<_, Luch>(p::DBUS_PATH)
-                .await
-            else {
-                continue;
-            };
-            let luch = luch.get().await;
-            let done = match show.screen {
-                true => luch.stop_mirror(show.id).await,
-                false => luch.stop_cast(show.id, &conn).await,
-            };
-            if let Err(e) = done {
-                eprintln!("[luchd] stop from the tray: {e}");
-            }
+            // Each on its own: a TV that does not answer must not hold up "Stop all".
+            tokio::spawn(stop_show(conn.clone(), show));
         }
     });
 }
