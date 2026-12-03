@@ -133,6 +133,8 @@ impl Model {
                     return self.mirrored(&id, answer, now);
                 }
             }
+            // Not asked for yet.
+            Event::GroupMirrored(..) | Event::Joined(..) | Event::Removed(..) => {}
             Event::Stats(id, stats) => self.stats(&id, stats, now),
             Event::Service(up) => self.service_changed(up),
             Event::Sources(sources) => self.sources = sources,

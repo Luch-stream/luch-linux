@@ -349,6 +349,8 @@ async fn sender(luchd: &LuchProxy<'static>, events: &Events) {
     let settings = async {
         Ok::<_, zbus::Error>(SenderSettings {
             local_audio: luchd.local_audio().await?,
+            // An older luchd has no groups.
+            local_in_step: luchd.local_in_step().await.ok(),
             watch_device: luchd.watch_device().await?,
             update_check: luchd.update_check().await?,
         })
@@ -407,6 +409,27 @@ async fn run(luchd: LuchProxy<'static>, command: Command, events: Events) {
                 None => luchd.mirror(id, source).await,
             };
             events.send(Event::Mirrored(id.into(), answer.map_err(words)));
+        }
+        Command::MirrorGroup(group) => {
+            let answer = luchd
+                .mirror_group(&group.ids, &group.roles, &group.source, &group.mode)
+                .await;
+            events.send(Event::GroupMirrored(group.ids, answer.map_err(words)));
+        }
+        Command::AddToGroup { member, id, role } => {
+            let answer = luchd.add_to_group(&member, &id, &role).await;
+            events.send(Event::Joined(id, answer.map_err(words)));
+        }
+        Command::RemoveFromGroup(id) => {
+            let answer = luchd.remove_from_group(&id).await;
+            events.send(Event::Removed(id, answer.map_err(words)));
+        }
+        Command::SetOffset(id, ms) => {
+            told_if_refused(luchd.set_offset(&id, f64::from(ms)).await, &events)
+        }
+        Command::SetLocalInStep(on) => {
+            let done = luchd.set_local_in_step(on).await;
+            written(&luchd, done, &events).await;
         }
         Command::Stop(id) => {
             match luchd.stop_mirror(&id).await.map_err(words) {

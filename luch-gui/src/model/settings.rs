@@ -73,6 +73,12 @@ impl Model {
         if new.local_audio != old.local_audio {
             commands.push(Command::SetLocalAudio(new.local_audio));
         }
+        if let Some(on) = new
+            .local_in_step
+            .filter(|_| new.local_in_step != old.local_in_step)
+        {
+            commands.push(Command::SetLocalInStep(on));
+        }
         if new.watch_device != old.watch_device {
             commands.push(Command::SetWatchDevice(new.watch_device));
         }
@@ -92,6 +98,7 @@ mod tests {
 
     const ON: SenderSettings = SenderSettings {
         local_audio: true,
+        local_in_step: Some(true),
         watch_device: false,
         update_check: true,
     };
@@ -116,6 +123,11 @@ mod tests {
         };
         assert_eq!(m.set_sender(off), [Command::SetLocalAudio(false)]);
         assert_eq!(m.set_sender(off), []);
+        let apart = SenderSettings {
+            local_in_step: Some(false),
+            ..off
+        };
+        assert_eq!(m.set_sender(apart), [Command::SetLocalInStep(false)]);
     }
 
     #[test]

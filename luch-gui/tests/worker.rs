@@ -374,6 +374,7 @@ async fn learns_everything_when_luchd_appears() {
             && m.sender
                 == Some(SenderSettings {
                     local_audio: true,
+                    local_in_step: None,
                     watch_device: false,
                     update_check: true,
                 })

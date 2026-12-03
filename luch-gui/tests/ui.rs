@@ -54,6 +54,7 @@ fn model() -> Model {
         Event::Receivers(vec![receiver("a", "Living room"), receiver("b", "Bedroom")]),
         Event::Sender(SenderSettings {
             local_audio: true,
+            local_in_step: Some(true),
             watch_device: false,
             update_check: true,
         }),

@@ -23,6 +23,16 @@ pub trait Luch {
     fn mirror(&self, id: &str, source: &str) -> zbus::Result<()>;
     fn mirror_sized(&self, id: &str, source: &str, width: u32, height: u32) -> zbus::Result<()>;
     fn stop_mirror(&self, id: &str) -> zbus::Result<()>;
+    fn mirror_group(
+        &self,
+        ids: &[String],
+        roles: &[String],
+        source: &str,
+        mode: &str,
+    ) -> zbus::Result<()>;
+    fn add_to_group(&self, member: &str, id: &str, role: &str) -> zbus::Result<()>;
+    fn remove_from_group(&self, id: &str) -> zbus::Result<()>;
+    fn set_offset(&self, id: &str, ms: f64) -> zbus::Result<()>;
     fn stats(&self, id: &str) -> zbus::Result<String>;
     fn capabilities(&self, id: &str) -> zbus::Result<String>;
 
@@ -36,6 +46,10 @@ pub trait Luch {
     fn local_audio(&self) -> zbus::Result<bool>;
     #[zbus(property)]
     fn set_local_audio(&self, on: bool) -> zbus::Result<()>;
+    #[zbus(property)]
+    fn local_in_step(&self) -> zbus::Result<bool>;
+    #[zbus(property)]
+    fn set_local_in_step(&self, on: bool) -> zbus::Result<()>;
     #[zbus(property)]
     fn watch_device(&self) -> zbus::Result<bool>;
     #[zbus(property)]

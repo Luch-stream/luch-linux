@@ -24,6 +24,18 @@ pub struct Request {
     pub size: Option<(u32, u32)>,
 }
 
+/// Several receivers in step, as `MirrorGroup` takes them: the first one shows the picture.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GroupRequest {
+    pub ids: Vec<String>,
+    /// `video`, `audio` or `both`, one for each receiver.
+    pub roles: Vec<String>,
+    /// A word of `Sources()`, or `audio` for sound only.
+    pub source: String,
+    /// `interactive` or `watch`.
+    pub mode: String,
+}
+
 /// What the file dialog is for.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Pick {
@@ -49,6 +61,8 @@ pub struct ReceiverSettings {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SenderSettings {
     pub local_audio: bool,
+    /// While a group plays, this computer's sound waits for the receivers; `None` where luchd has no such setting.
+    pub local_in_step: Option<bool>,
     pub watch_device: bool,
     pub update_check: bool,
 }
@@ -56,7 +70,19 @@ pub struct SenderSettings {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     Mirror(Request),
+    /// Stops a show; any member of a group stops the whole group.
     Stop(String),
+    MirrorGroup(GroupRequest),
+    /// One more receiver, with its role, into the group `member` plays in.
+    AddToGroup {
+        member: String,
+        id: String,
+        role: String,
+    },
+    RemoveFromGroup(String),
+    /// A receiver's correction in a group, in ms, positive = later; `local` is this computer.
+    SetOffset(String, i32),
+    SetLocalInStep(bool),
     /// The code the receiver shows.
     Pair {
         id: String,
@@ -140,6 +166,12 @@ pub enum Event {
     Receivers(Vec<Receiver>),
     /// `Mirror` has answered.
     Mirrored(String, Result<(), String>),
+    /// `MirrorGroup` has answered, for these receivers.
+    GroupMirrored(Vec<String>, Result<(), String>),
+    /// `AddToGroup` has answered for this receiver.
+    Joined(String, Result<(), String>),
+    /// `RemoveFromGroup` has answered for this receiver.
+    Removed(String, Result<(), String>),
     Stats(String, Stats),
     MirrorFailed(String, String),
     StopFailed(String, String),
