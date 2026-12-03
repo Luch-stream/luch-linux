@@ -6,13 +6,14 @@
 //! (packets out, `k` in, end of connection quits). The socket belongs to `--uid` and is mode 0600.
 use std::ffi::{c_char, c_int, CString};
 use std::io::Read;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::fs::{fchown, OpenOptionsExt};
 use std::os::unix::net::UnixListener;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 extern "C" {
     fn luch_kms_main(argc: c_int, argv: *const *const c_char) -> c_int;
-    fn chown(path: *const c_char, uid: u32, gid: u32) -> c_int;
 }
 
 /// One option line from a client: only the options the grabber takes, with plain values.
@@ -38,26 +39,56 @@ fn options(line: &str) -> Option<Vec<String>> {
     Some(out)
 }
 
+/// The serving socket at `path`: mode 0600, `uid`'s, in a directory made `uid`'s. Root runs this in a directory that
+/// user owns (`$XDG_RUNTIME_DIR`), so no link there may be followed: the directory is opened once, not through a link,
+/// and the socket is made inside it as that user, leaving no owner or mode to change by name.
+fn listen(path: &Path, uid: Option<u32>) -> std::io::Result<UnixListener> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty());
+    let dir = dir.unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(dir)?;
+    if uid.is_some() {
+        fchown(&dir, uid, None)?;
+    }
+    let socket = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd())).join(name);
+    as_user(uid, || {
+        // A link there goes, not what it points at.
+        let _ = std::fs::remove_file(&socket);
+        // Born 0600.
+        // SAFETY: sets this process's file mode mask and puts it back; nothing else creates files meanwhile.
+        let mask = unsafe { libc::umask(0o177) };
+        let listener = UnixListener::bind(&socket);
+        // SAFETY: as above.
+        unsafe { libc::umask(mask) };
+        listener
+    })
+}
+
+/// `make` with the file system seeing this thread as `uid`: what it creates is theirs, and it can do no more there
+/// than they could.
+fn as_user<T>(uid: Option<u32>, make: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
+    let Some(uid) = uid else { return make() };
+    // SAFETY: changes only this thread's file system identity, put back below. It reports no failure: asking for an
+    // impossible one (-1) afterwards tells which is in force.
+    let before = unsafe { libc::setfsuid(uid) } as u32;
+    let made = if unsafe { libc::setfsuid(u32::MAX) } as u32 == uid {
+        make()
+    } else {
+        Err(std::io::ErrorKind::PermissionDenied.into())
+    };
+    // SAFETY: as above.
+    unsafe { libc::setfsuid(before) };
+    made
+}
+
 fn serve(path: &str, uid: Option<u32>) -> std::io::Result<()> {
-    if let Some(dir) = std::path::Path::new(path).parent() {
-        std::fs::create_dir_all(dir)?;
-        if let Some(u) = uid {
-            let c = CString::new(dir.to_string_lossy().as_bytes()).unwrap();
-            // SAFETY: valid NUL-terminated path.
-            unsafe { chown(c.as_ptr(), u, u32::MAX) };
-        }
-    }
-    let _ = std::fs::remove_file(path);
-    let listener = UnixListener::bind(path)?;
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-        if let Some(u) = uid {
-            let c = CString::new(path).unwrap();
-            // SAFETY: valid NUL-terminated path.
-            unsafe { chown(c.as_ptr(), u, u32::MAX) };
-        }
-    }
+    let listener = listen(Path::new(path), uid)?;
     eprintln!("luch-kms: serving {path}");
     let exe = std::env::current_exe()?;
     for conn in listener.incoming() {
@@ -180,7 +211,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{command, options, Run, USAGE};
+    use super::{command, listen, options, Run, USAGE};
 
     fn run(a: &[&str]) -> Run {
         command(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>())
@@ -227,6 +258,46 @@ mod tests {
         ] {
             assert!(matches!(run(wrong), Run::Wrong(_)), "{wrong:?}");
         }
+    }
+
+    #[test]
+    fn the_serving_socket_is_made_through_no_link() {
+        use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+        use std::os::unix::net::UnixStream;
+        let root = std::env::temp_dir().join(format!("luch-kms-serve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("elsewhere")).unwrap();
+        let me = std::fs::metadata("/proc/self").unwrap().uid();
+        let mode = |p: &str| {
+            let meta = std::fs::symlink_metadata(root.join(p)).unwrap();
+            meta.permissions().mode() & 0o777
+        };
+        let socket = root.join("luch/kms.sock");
+
+        // A link where the directory should be: refused, and nothing made behind it.
+        symlink(root.join("elsewhere"), root.join("luch")).unwrap();
+        assert!(listen(&socket, Some(me)).is_err());
+        assert!(!root.join("elsewhere/kms.sock").exists());
+
+        // A link where the socket should be: replaced, its target left as it was.
+        std::fs::remove_file(root.join("luch")).unwrap();
+        std::fs::create_dir(root.join("luch")).unwrap();
+        std::fs::write(root.join("other"), "x").unwrap();
+        std::fs::set_permissions(root.join("other"), std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+        symlink(root.join("other"), &socket).unwrap();
+        let _listener = listen(&socket, Some(me)).unwrap();
+        assert_eq!(std::fs::symlink_metadata(&socket).unwrap().uid(), me);
+        assert!(
+            listen(&socket, Some(me.wrapping_add(1))).is_err(),
+            "only root may make one for someone else"
+        );
+        let _listener = listen(&socket, Some(me)).unwrap();
+        assert_eq!(mode("other"), 0o644);
+        assert_eq!(std::fs::read(root.join("other")).unwrap(), b"x");
+        assert_eq!(mode("luch/kms.sock"), 0o600);
+        UnixStream::connect(&socket).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

@@ -1239,6 +1239,7 @@ name = "luch-kms"
 version = "0.5.2"
 dependencies = [
  "cc",
+ "libc",
  "pkg-config",
 ]
 
