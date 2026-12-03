@@ -425,6 +425,15 @@ impl Audio {
             .push(seq, pts, packet.to_vec(), now);
     }
 
+    /// A copy of an earlier frame from a packet's trailer, `back_us` behind that packet's own (PROTOCOL.md 4, audio).
+    pub fn push_copy(&self, seq: u32, pts: u32, packet: &[u8], back_us: i32) {
+        let now = self.clock.elapsed().as_micros() as i64;
+        self.playout
+            .lock()
+            .unwrap()
+            .push_copy(seq, pts, packet.to_vec(), back_us as i64, now);
+    }
+
     /// The playout's numbers for the stats (PROTOCOL.md 4, `audio`).
     pub fn stats(&self) -> playout::Stats {
         self.playout.lock().unwrap().stats.clone()

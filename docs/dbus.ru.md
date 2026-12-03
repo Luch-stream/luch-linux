@@ -198,7 +198,8 @@ DLNA. `Devices` говорит вид и все способы; опция `tran
 - `decode_ms` — время декодера, как его сообщает приёмник.
 - `est_ms` — `host_ms + rtt_ms / 2 + decode_ms`; собственная задержка дисплея не учтена.
 - `receiver.audio` — от приёмника, который это сообщает (luch-recv), числа его воспроизведения звука: `underruns`,
-  `overflow_dropped`, `plc` (скрытые кадры), `stretched`, `late`, `dropped`/`repeated` (сэмплы, которые регулятор
+  `overflow_dropped`, `plc` (скрытые кадры), `stretched`, `late`, `repaired` (кадры, сыгранные из копии в следующем
+  пакете), `dropped`/`repeated` (сэмплы, которые регулятор
   часов убрал или добавил), `resyncs`, `target_ms`, `jitter_ms`, `audio_ms_p50`/`audio_ms_p99` (от прихода до
   устройства). Что значит каждое — в [docs/audio.md](audio.md).
 - `idr` — запросы ключевого кадра: `asked`, `merged` (слитые с уже ждущим: члены группы, потерявшие один и тот же

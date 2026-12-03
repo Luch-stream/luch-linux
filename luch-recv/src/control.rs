@@ -155,7 +155,7 @@ fn capabilities(prefer_pcm: bool) -> Value {
         "decoders": dec.iter().map(|d| d.mime).collect::<Vec<_>>(),
         // Sound only too: PCM needs no decoder.
         "modes": ["mirror", "audio"],
-        "hw": {"video": video, "audio": sound,
+        "hw": {"video": video, "audio": sound, "audio_red": true,
                "display": {"type": "desktop"}},
         "limits": {"audio_latency_ms": 25, "limits": []},
         "bench": bench,

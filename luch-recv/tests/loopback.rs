@@ -10,6 +10,7 @@ use luch_proto::{
     crypt::{
         self, commitment, fingerprint, hex, unhex, Fingerprint, Seal, NONCE, RECEIVER, SENDER, TAG,
     },
+    red,
     wire::{self, F_CONFIG, F_IDR, KIND_AUDIO, KIND_VIDEO, SHARD},
 };
 use luch_recv::{
@@ -82,6 +83,12 @@ async fn tv(answer: Option<Answer>) -> Tv {
 
 /// `prefer_pcm`: the receiver run with `--prefer-pcm`.
 async fn tv_with(answer: Option<Answer>, prefer_pcm: bool) -> Tv {
+    tv_full(answer, prefer_pcm, false).await
+}
+
+/// `card`: the sound is played by the model sound card (dac.rs), 5 ms every 5 ms of the wall clock, as a real one
+/// would; a fakesink takes it as fast as it comes.
+async fn tv_full(answer: Option<Answer>, prefer_pcm: bool, card: bool) -> Tv {
     let dir = std::env::temp_dir().join(format!("luch-recv-test-{}", uuid::Uuid::new_v4()));
     let (tx, codes) = unbounded_channel();
     let person = Arc::new(Person {
@@ -100,12 +107,18 @@ async fn tv_with(answer: Option<Answer>, prefer_pcm: bool) -> Tv {
             tls_port: 0,
             media: player::Config {
                 video_sink: "fakesink".into(),
-                audio_sink: "fakesink".into(),
+                audio_sink: if card {
+                    "appsink caps=audio/x-raw,format=S16LE,layout=interleaved,rate=48000,channels=2 \
+                     max-buffers=4 drop=false"
+                } else {
+                    "fakesink"
+                }
+                .into(),
                 // Smaller than the test picture: the window is scaled down to it.
                 window: Some((200, 100)),
                 audio_buffer_ms: 20,
                 prefer_pcm,
-                tap: None,
+                tap: card.then(|| dir.join("played.wav")),
             },
         },
         person.clone(),
@@ -380,6 +393,42 @@ impl Media {
         for (h, chunk) in wire::shards(kind, flags, self.seq, pts, 20, &body) {
             let mut p = h.to_vec();
             p.extend_from_slice(chunk);
+            self.sock.send_to(&p, self.to).unwrap();
+        }
+    }
+}
+
+impl Media {
+    /// A sound frame with copies of earlier ones after it (PROTOCOL.md 4, audio), as luchd sends it; `lose`: the
+    /// network loses it, but it is copied into later packets all the same.
+    fn send_red(&mut self, copies: &mut red::Sent, data: &[u8], lose: bool) {
+        self.seq += 1;
+        let pts = self.seq.wrapping_mul(5000);
+        let flags = red::FLAG;
+        let body = match &self.seal {
+            Some(s) => {
+                let len = (data.len() + TAG) as u32;
+                s.seal(
+                    &wire::header(KIND_AUDIO, flags, 0, 1, self.seq, pts, len, 20),
+                    data,
+                )
+            }
+            None => data.to_vec(),
+        };
+        let mut p = wire::header(
+            KIND_AUDIO,
+            flags,
+            0,
+            1,
+            self.seq,
+            pts,
+            body.len() as u32,
+            20,
+        )
+        .to_vec();
+        p.extend_from_slice(&body);
+        copies.append(&mut p, self.seq);
+        if !lose {
             self.sock.send_to(&p, self.to).unwrap();
         }
     }
@@ -674,6 +723,48 @@ async fn an_av1_picture_is_decoded_and_announced() {
     assert_eq!(s["lost"], 0, "{s}");
     // The pictures keep their timestamps through the decoder: how long each took is known.
     assert!(s["decode_ms"].as_f64().unwrap() > 0.0, "{s}");
+}
+
+/// Redundant sound, sealed: the welcome says copies are read, and a frame lost on the way is played from its copy in
+/// a later packet (opened under the copy's own header) instead of being concealed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_sound_frame_is_played_from_its_copy() {
+    if !has(&["opusenc", "opusdec"]) {
+        return;
+    }
+    let mut tv = tv_full(None, false, true).await;
+    let me = Laptop::new();
+    let mut c = pair(&mut tv, &me).await;
+    c.send(json!({"t": "hello", "v": 1, "id": "x", "name": "x", "probe": true}))
+        .await;
+    assert_eq!(c.until("welcome").await["hw"]["audio_red"], true);
+    c.send(json!({"t": "start", "mode": "audio",
+        "audio": {"codec": "audio/opus", "rate": 48000, "channels": 2, "frame_ms": 5}}))
+        .await;
+    let ready = c.until("ready").await;
+    assert_eq!(ready["crypt"], "aes-128-gcm");
+    let mut audio = Media::new(&ready, "audio_port");
+    audio.send(KIND_AUDIO, F_CONFIG, &wire::opus_head());
+    let mut copies = red::Sent::new(5);
+    let mut every = tokio::time::interval(Duration::from_millis(5));
+    let mut lost = 0;
+    for (i, (p, _)) in opus(600).iter().enumerate() {
+        every.tick().await;
+        let lose = i % 50 == 25;
+        lost += lose as u64;
+        audio.send_red(&mut copies, p, lose);
+    }
+    let s = stats_until(&mut c, |s| {
+        s["lost"].as_u64() == Some(lost) && s["audio_decoded"].as_u64() > Some(500)
+    })
+    .await;
+    eprintln!("stats: {s}");
+    let a = &s["audio"];
+    let n = |k: &str| a[k].as_u64().unwrap();
+    // The first loss may come before the sound starts (it is measured for 300 ms first).
+    assert!(n("repaired") >= lost - 1, "{s}");
+    // Nothing concealed but the stream's end: 40 ms before it fades out.
+    assert!(n("plc") <= 8 * n("underruns"), "{s}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

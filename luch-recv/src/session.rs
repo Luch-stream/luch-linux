@@ -6,7 +6,8 @@ use crate::input;
 use crate::player::{self, Audio, Video};
 use luch_proto::{
     crypt::Seal,
-    wire::{self, Header, F_CONFIG, KIND_AUDIO},
+    red,
+    wire::{self, Header, F_CONFIG, HEADER, KIND_AUDIO},
 };
 use serde_json::{json, Value};
 use socket2::{Domain, Socket, Type};
@@ -147,6 +148,7 @@ struct AudioStats {
 fn audio_detail(s: &crate::playout::Stats) -> Value {
     json!({
         "underruns": s.underruns, "overflow_dropped": s.overflow_dropped, "plc": s.plc, "stretched": s.stretched, "late": s.late,
+        "repaired": s.repaired,
         "dropped": s.dropped, "repeated": s.repeated, "resyncs": s.resyncs,
         "target_ms": round1(s.target_ms), "jitter_ms": round1(s.jitter_ms),
         "audio_ms_p50": round1(s.audio_ms_at(0.5)), "audio_ms_p99": round1(s.audio_ms_at(0.99)),
@@ -505,6 +507,29 @@ fn sound(
         got += 1;
         let lost = (top.wrapping_sub(*first) + 1).saturating_sub(got);
         p.push(h.seq, h.pts_us, &frame);
+        // Copies of earlier frames (PROTOCOL.md 4, audio), each sealed under its own header: in the place of any
+        // that has not come.
+        if h.flags & red::FLAG != 0 {
+            for (c, body) in red::copies(&buf[..n], HEADER + h.len as usize) {
+                let back = h.seq.wrapping_sub(c.seq);
+                if back == 0 || back > red::MAX_BACK {
+                    continue;
+                }
+                let mut copy = body.to_vec();
+                if seal
+                    .as_ref()
+                    .is_some_and(|s| !s.open(&c.to_bytes(), &mut copy))
+                {
+                    continue;
+                }
+                p.push_copy(
+                    c.seq,
+                    c.pts_us,
+                    &copy,
+                    h.pts_us.wrapping_sub(c.pts_us) as i32,
+                );
+            }
+        }
         packets += 1;
         stats.lost.store(lost + seal_failed, Ordering::Relaxed);
     }
