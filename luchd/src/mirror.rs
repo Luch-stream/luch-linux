@@ -72,6 +72,8 @@ pub struct Target {
     pub ws: Option<WebMedia>,
     /// The `audio` part of `start` (limits::start_audio), or None for the picture only.
     pub audio: Option<Value>,
+    /// The sound starts silent: sent as silence until `Ctl::Mute(false)`.
+    pub muted: bool,
     /// Sound only, like a speaker (PROTOCOL.md 4d): no capture of the screen, no video stream.
     pub audio_only: bool,
     /// The receiver's input may drive this computer once the person allows it (PROTOCOL.md 4i).
@@ -1797,7 +1799,7 @@ fn pipeline(
     };
     let desc = format!(
         "{video} pulsesrc device=@DEFAULT_MONITOR@ do-timestamp=true buffer-time=10000 latency-time={lat} \
-           ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 {tee}\
+           ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 {tee}! volume name=sound \
            ! opusenc audio-type=restricted-lowdelay frame-size={AUDIO_FRAME_MS} bitrate={AUDIO_BPS} bitrate-type=cbr \
            ! appsink name=a sync=false",
         lat = AUDIO_FRAME_MS * 1000,
@@ -2676,6 +2678,15 @@ pub enum Ctl {
     Join(Member, tokio::sync::oneshot::Sender<Result<(), String>>),
     /// A member (by receiver id) leaves; answered with whether it was the last, which ends the group.
     Leave(String, tokio::sync::oneshot::Sender<Result<bool, String>>),
+    /// Silence the sound sent to the receivers, or let it be heard again; the stream goes on.
+    Mute(bool),
+}
+
+/// Silences what the capture pipeline sends, before its encoder: a receiver hears silence, nothing stops or restarts.
+fn silence(p: &gst::Pipeline, muted: bool) {
+    if let Some(volume) = p.by_name("sound") {
+        volume.set_property("mute", muted);
+    }
 }
 
 /// A receiver that answered its start: it is given its sockets in the session's loop.
@@ -2718,6 +2729,7 @@ pub async fn run(
         return Err(m);
     }
     let wants_input = t.input.as_ref().is_some_and(|i| i.receiver_can) && t.ws.is_none();
+    let mut muted = t.muted;
     let mut portal = ClosePortal(if t.kms || t.niri_virtual || t.audio_only {
         None
     } else {
@@ -2739,6 +2751,7 @@ pub async fn run(
                     Some(Ctl::Leave(_, tx)) => {
                         let _ = tx.send(Err("the show has not started yet".into()));
                     }
+                    Some(Ctl::Mute(now)) => muted = now,
                 },
             }
         };
@@ -2949,6 +2962,7 @@ pub async fn run(
         let (video, audio, idr) = (video.clone(), audio.clone(), idr.clone());
         tokio::task::spawn_blocking(move || {
             play_capture(source, size, virtual_source, grouped, |p| {
+                silence(p, muted);
                 if std::env::var_os("LUCH_PROBE").is_some() {
                     probe_stages(p);
                 }
@@ -3049,7 +3063,8 @@ pub async fn run(
                 // Rough glass-to-glass estimate without the display: capture+encode + one-way network + decode.
                 let decode = rx_stats["decode_ms"].as_f64().unwrap_or(0.0);
                 let est = host_ms + rtt.as_f64().unwrap_or(0.0) / 2.0 + decode;
-                let mut all = json!({"sender": sender, "receiver": rx_stats, "est_ms": round1(est), "idr": idr.counters()});
+                let mut all = json!({"sender": sender, "receiver": rx_stats, "est_ms": round1(est), "idr": idr.counters(),
+                                     "muted": muted});
                 if let Some(g) = gs.as_mut() {
                     if let Some(l) = local.as_mut() {
                         l.follow(&p);
@@ -3071,6 +3086,11 @@ pub async fn run(
                 *stats.lock().unwrap() = all;
             }
             c = ctl.recv() => match c {
+                Some(Ctl::Mute(now)) => {
+                    muted = now;
+                    silence(&p, muted);
+                    stats.lock().unwrap()["muted"] = json!(muted); // told at once, not with the next numbers
+                }
                 Some(Ctl::Join(mut m, reply)) => {
                     let Some(g) = gs.as_ref() else {
                         let _ = reply.send(Err("not playing in a group".into()));
@@ -3808,6 +3828,20 @@ mod tests {
         video.send_frame(b"P", 0, 7, 0);
         assert!(got(&b).is_empty());
         assert_eq!(got(&a), [(7, 0, 1800)]);
+    }
+
+    #[test]
+    fn the_sound_is_silenced_in_the_pipeline_and_back() {
+        gst::init().unwrap();
+        let Ok(p) = gst::parse::launch("audiotestsrc ! volume name=sound ! fakesink") else {
+            return eprintln!("no volume element: skipped");
+        };
+        let p = p.downcast::<gst::Pipeline>().unwrap();
+        let mute = || p.by_name("sound").unwrap().property::<bool>("mute");
+        silence(&p, true);
+        assert!(mute());
+        silence(&p, false);
+        assert!(!mute());
     }
 
     #[test]

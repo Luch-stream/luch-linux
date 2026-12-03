@@ -290,6 +290,7 @@ Live numbers as JSON, refreshed every second while mirroring, `{}` otherwise:
 ```json
 {
   "est_ms": 13.5,
+  "muted": false,
   "sender":   {"rtt_ms": 3.7, "host_ms": 5.6, "fps": 45, "mbps": 2.1, "encoder": "hevc_vaapi", "res": "1920x1080"},
   "receiver": {"decode_ms": 6.0, "fps": 47, "lost": 0, "dropped": 3, "decoder": "OMX.MS.HEVC.Decoder"}
 }
@@ -314,14 +315,21 @@ trails the picture) and `audio` (the sound mode in use). From the receiver's `we
 
 ### `SetAudio(s id, s mode)` / `GetAudio(s id) → s`
 
-The sound for the next show to a receiver, remembered in `~/.config/luch/audio`:
+The sound of shows to a receiver, remembered in `~/.config/luch/audio`. A running show takes `off`, and back to `on`
+or `auto`, at once; `sync` is set up by the receiver, so it takes effect with the next show:
 
 | `mode` | Sound |
 |--------|-------|
 | `auto` (default) | `sync` where the receiver cannot make its sound short (`audio_lag`: Android 5 and 6), else `on` |
 | `on` | played as it arrives, `audio_latency_ms` after the picture |
-| `off` | not sent: the picture only, the lowest latency |
+| `off` | silence is sent, so it can be switched on during the show |
 | `sync` | the receiver holds each picture back by its audio delay, so both come out together |
+
+### `MuteShow(s id, b muted)`
+
+Silences the sound mirrored to the receiver, or lets it be heard again, at once: the stream goes on and the
+receiver's own volume is left alone. It lasts as long as the session; `Stats` tells it as `muted`. Fails when nothing
+is mirrored to it.
 
 ### `SetInputChoice(s id, s choice)` / `InputChoice(s id) → s`
 
