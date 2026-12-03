@@ -332,10 +332,12 @@ mod tests {
         symlink(root.join("other"), &socket).unwrap();
         let _listener = listen(&socket, Some(me)).unwrap();
         assert_eq!(std::fs::symlink_metadata(&socket).unwrap().uid(), me);
-        assert!(
-            listen(&socket, Some(me.wrapping_add(1))).is_err(),
-            "only root may make one for someone else"
-        );
+        if me != 0 {
+            assert!(
+                listen(&socket, Some(me.wrapping_add(1))).is_err(),
+                "only root may make one for someone else"
+            );
+        }
         let _listener = listen(&socket, Some(me)).unwrap();
         assert_eq!(mode("other"), 0o644);
         assert_eq!(std::fs::read(root.join("other")).unwrap(), b"x");
