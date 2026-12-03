@@ -76,6 +76,8 @@ struct Draw<'a> {
     texts: &'a Texts,
     p: Palette,
     out: Vec<Command>,
+    /// A question is already on screen in this frame: any other waits for it to be answered.
+    asking: bool,
 }
 
 /// The widest the content grows; a wider window centers it.
@@ -96,6 +98,7 @@ pub fn draw(
         texts,
         p,
         out: Vec::new(),
+        asking: false,
     };
     egui::CentralPanel::default().frame(frame).show(ui, |ui| {
         let width = ui.available_width().min(COLUMN);

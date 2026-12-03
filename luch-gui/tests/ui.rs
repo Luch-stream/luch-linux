@@ -325,6 +325,29 @@ fn the_language_is_chosen_in_settings() {
 }
 
 #[test]
+fn a_browser_asking_waits_until_the_open_question_is_answered() {
+    let mut m = model();
+    let t = Instant::now();
+    m.start(request("a", "fast"));
+    let refused = "TV asks for pairing: enter the code it shows (`luchctl pair a`)";
+    m.apply(Event::Mirrored("a".into(), Err(refused.into())), t);
+    m.apply(Event::PairingChanged("a".into(), Step::Code), t);
+    let waiting = Browser {
+        id: "r1".into(),
+        name: "TV browser".into(),
+        address: "192.0.2.9".into(),
+        code: Some("4821".into()),
+    };
+    m.apply(Event::Web(None, vec![waiting]), t);
+    let h = window(m, "en");
+    h.get_by_label("Code on the screen");
+    assert!(
+        h.query_by_label("Allow").is_none(),
+        "one question at a time"
+    );
+}
+
+#[test]
 fn a_failed_pairing_says_why_and_offers_another_try() {
     let mut m = model();
     m.start(request("a", "fast"));

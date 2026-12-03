@@ -156,7 +156,13 @@ impl Draw<'_> {
     }
 
     /// A box over the dimmed window. True when the person closed it with Esc or a click outside.
+    ///
+    /// One at a time: two would lie on top of each other, and a click meant for one answer the other. The first one
+    /// asked for is shown; the order in `draw` puts the questions that arrive by themselves last.
     pub(super) fn dialog(&mut self, ctx: &Context, add: impl FnOnce(&mut Self, &mut Ui)) -> bool {
+        if std::mem::replace(&mut self.asking, true) {
+            return false;
+        }
         let frame = Frame::new()
             .fill(self.p.card)
             .stroke(Stroke::new(1.0, self.p.border))
