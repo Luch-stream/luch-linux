@@ -69,6 +69,9 @@ const MAX_LAG: usize = 3 * FRAME;
 const SLIDE: u32 = 4;
 /// The stretch matched: the last 5 ms.
 const MATCH: usize = FRAME;
+/// The most frames a card takes in one cycle (40 ms). More pulled at once are a sink that does not keep time yet
+/// (while it starts, frames go in as fast as they are made), not a card's cycle.
+const MAX_CYCLE: u32 = 8;
 /// After a frame was lost, the target covers the wait for a copy this long (µs).
 const RED_WAIT_FOR_US: i64 = 30_000_000;
 
@@ -434,11 +437,25 @@ impl Playout {
     /// The first fill of its buffer is one, and a late wake of the output thread: the frames it then pulls at once are
     /// pulled later than their turn, not sooner.
     fn cycle(&self) -> u32 {
-        let mut n: Vec<u32> = self.cycles.iter().map(|c| c.1).collect();
+        let mut n: Vec<u32> = self
+            .cycles
+            .iter()
+            .map(|c| c.1)
+            .filter(|&n| n <= MAX_CYCLE)
+            .collect();
         n.sort_unstable();
         n.get(((n.len().max(1) - 1) as f64 * 0.9).round() as usize)
             .copied()
             .unwrap_or(1)
+    }
+
+    /// How much sooner this frame is pulled than heard, for those pulled before it in this cycle of the card (µs).
+    fn ahead_in_cycle(&self) -> i64 {
+        if self.burst < MAX_CYCLE {
+            self.burst as i64 * FRAME_US
+        } else {
+            0
+        }
     }
 
     /// How long the packet of `pts` has waited by `now`, beyond the fastest packets' lag (µs).
@@ -498,7 +515,7 @@ impl Playout {
             return false;
         }
         while let Some((&s, p)) = self.queue.first_key_value() {
-            let e = self.waited(p.pts, now + self.burst as i64 * FRAME_US) - self.target;
+            let e = self.waited(p.pts, now + self.ahead_in_cycle()) - self.target;
             if e >= FRAME_US as f64 {
                 // Gone, and a copy of it coming later is of no use either.
                 self.queue.remove(&s);
@@ -537,10 +554,7 @@ impl Playout {
             // When its first sample will be heard: after the sound already waiting, and the frames pulled before it in
             // this cycle of the card.
             let waiting_us = (self.fifo.len() / self.ch) as f64 * 1e6 / RATE as f64;
-            match self.regulate(
-                p.pts,
-                now + waiting_us as i64 + self.burst as i64 * FRAME_US,
-            ) {
+            match self.regulate(p.pts, now + waiting_us as i64 + self.ahead_in_cycle()) {
                 Act::Skip(k) => {
                     self.fade_tail();
                     self.fade_in = true;
@@ -1383,5 +1397,22 @@ mod replay {
                 }
             }
         }
+    }
+
+    /// A sink that does not keep time yet (while it starts) takes frames as fast as they are made: dozens pulled at
+    /// once are not a card's cycle. Before, the target grew by that many frames and shrank at 1 ms a second (to 8 s
+    /// and 67 s in the loopback tests run in debug, where the sink took long to start).
+    #[test]
+    fn a_sink_that_takes_frames_as_fast_as_they_come_is_no_cycle() {
+        let mut p = Playout::new(2, Box::new(Pcm));
+        let mut out = vec![0i16; FRAME * 2];
+        for s in 0..1_000u32 {
+            let now = s as i64 * FRAME_US;
+            p.push(s, pts(s), tone(s), now + 300);
+            for _ in 0..if s < 200 { 20 } else { 1 } {
+                p.pull(&mut out, now + 1_000, 0);
+            }
+        }
+        assert!(p.stats.target_ms < 10.0, "{:?}", p.stats);
     }
 }
