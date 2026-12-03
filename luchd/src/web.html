@@ -297,6 +297,7 @@ class Playout {
     // While losses come (a copy that came before its frame, in the last 30 s), a lost frame's nearest copy is waited
     // for too.
     const red = this.lastGap !== null && now - this.lastGap < RED_WAIT_FOR_US ? this.redWait : 0;
+    // The worklet pulls each frame at its own time on the audio clock, 5 ms apart: the card's cycle is one frame here.
     const want = q + FRAME_US + MARGIN_US + red;
     const shrunk = this.targetAt === null ? 0 : this.target - MAX_RATE * Math.max(0, now - this.targetAt);
     this.target = Math.max(want, shrunk); this.targetAt = now;

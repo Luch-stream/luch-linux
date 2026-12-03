@@ -6,9 +6,8 @@
 //! - **How long to wait.** Each packet's lag behind its pts (arrival − pts, on two clocks, so up to a constant) is
 //!   measured against the floor, the lag of the fastest packets (it follows them down at once and rises slowly, so it
 //!   tracks the drift between the clocks). Packets that come at once are one arrival, as late as the first of them.
-//!   The target is the 95th percentile of that jitter over the last 2 s, plus
-//!   a frame (the card takes 5 ms at a time) and a millisecond: it grows at once and shrinks by at most 0.1 % of the
-//!   time passed.
+//!   The target is the 95th percentile of that jitter over the last 2 s, plus the card's cycle (the frames it takes
+//!   at once: 5 ms or more) and a millisecond: it grows at once and shrinks by at most 0.1 % of the time passed.
 //! - **Keeping to it.** Before each packet is decoded its own wait (now − pts − floor) is compared with the target.
 //!   A PI controller turns the error into a rate of single samples to drop or repeat, at most 0.1 % (inaudible).
 //!   Each one is spread over 20 ms by interpolation (the fifo read a quarter sample a frame faster or slower), so even
@@ -20,8 +19,9 @@
 //!   all is there and the sound plays sooner than the target, it is awaited (the wait grows by a frame). Only when
 //!   nothing has come for 40 ms does the sound fade out (an underrun), to start again at the target.
 //! - **Copies.** A sender may put copies of earlier frames into each packet (PROTOCOL.md 4, audio): one that has not
-//!   come is played from its copy instead of being concealed. While losses come (a copy that came before its frame, in the last 30 s), the target
-//!   also covers the wait for the nearest copy (10 ms for 5 ms frames, which come again two packets later).
+//!   come is played from its copy instead of being concealed. While losses come (a copy that came before its frame,
+//!   in the last 30 s), the target also covers the wait for the nearest copy (10 ms for 5 ms frames, which come again
+//!   two packets later).
 //!
 //! Pure code on 16-bit interleaved PCM at 48 kHz, its clock passed in: the tests run it against simulated networks.
 
@@ -212,6 +212,11 @@ pub struct Playout {
     dir: f64,
     frac: f64,
     last_ctl: Option<i64>,
+    /// The card's cycle: frames pulled already in this one, when the last was, and the most in one over the last
+    /// WINDOW_US (with when that was).
+    burst: u32,
+    last_pull: Option<i64>,
+    cycle: (u32, i64),
     /// Decoded sound waiting to be played, interleaved; `prev` is the frame played just before its first.
     fifo: VecDeque<i16>,
     prev: Vec<i16>,
@@ -255,6 +260,9 @@ impl Playout {
             dir: 0.0,
             frac: 0.0,
             last_ctl: None,
+            burst: 0,
+            last_pull: None,
+            cycle: (1, 0),
             fifo: VecDeque::new(),
             prev: vec![0; channels.max(1)],
             hist: VecDeque::new(),
@@ -391,11 +399,12 @@ impl Playout {
         let mut j: Vec<f64> = self.jitter.iter().map(|j| j.1).collect();
         j.sort_by(f64::total_cmp);
         let q = j[((j.len() - 1) as f64 * QUANTILE).round() as usize];
-        // A packet is decoded when the frame its first sample falls in is taken: up to a frame before it is heard.
-        // While losses come, a lost frame's copy is waited for too.
+        // A packet is decoded when the frame its first sample falls in is taken: up to a frame before it is heard, and
+        // a card that takes several frames a cycle takes them all at the first. While losses come, a lost frame's copy
+        // is waited for too.
         let losing = self.last_gap.is_some_and(|g| now - g < RED_WAIT_FOR_US);
         let red = if losing { self.red_wait } else { 0.0 };
-        let want = q + FRAME_US as f64 + MARGIN_US + red;
+        let want = q + (self.cycle.0 * FRAME_US as u32) as f64 + MARGIN_US + red;
         let shrunk = match self.target_at {
             Some(at) => self.target - MAX_RATE * (now - at).max(0) as f64,
             None => 0.0,
@@ -418,6 +427,16 @@ impl Playout {
     /// (the output's buffer), for the latency.
     pub fn pull(&mut self, out: &mut [i16], now: i64, ahead_us: i64) {
         debug_assert_eq!(out.len(), FRAME * self.ch);
+        // A card that takes several frames a cycle has them pulled together: the last as early as the first, though it
+        // is heard a few frames later. The target covers a whole cycle.
+        self.burst = match self.last_pull {
+            Some(t) if now - t < FRAME_US / 4 => self.burst + 1,
+            _ => 0,
+        };
+        self.last_pull = Some(now);
+        if self.burst >= self.cycle.0 || now - self.cycle.1 > WINDOW_US {
+            self.cycle = (self.burst + 1, now);
+        }
         if self.next.is_none() && !self.start(now) {
             out.fill(0);
             return;
@@ -449,7 +468,7 @@ impl Playout {
             return false;
         }
         while let Some((&s, p)) = self.queue.first_key_value() {
-            let e = self.waited(p.pts, now) - self.target;
+            let e = self.waited(p.pts, now + self.burst as i64 * FRAME_US) - self.target;
             if e >= FRAME_US as f64 {
                 // Gone, and a copy of it coming later is of no use either.
                 self.queue.remove(&s);
@@ -485,9 +504,13 @@ impl Playout {
         frame.resize(FRAME * self.ch, 0);
         let mut hold = false;
         if let Some(p) = self.queue.remove(&seq) {
-            // When its first sample will be heard: after the sound already waiting.
+            // When its first sample will be heard: after the sound already waiting, and the frames pulled before it in
+            // this cycle of the card.
             let waiting_us = (self.fifo.len() / self.ch) as f64 * 1e6 / RATE as f64;
-            match self.regulate(p.pts, now + waiting_us as i64) {
+            match self.regulate(
+                p.pts,
+                now + waiting_us as i64 + self.burst as i64 * FRAME_US,
+            ) {
                 Act::Skip(k) => {
                     self.fade_tail();
                     self.fade_in = true;
@@ -1273,5 +1296,25 @@ mod replay {
         };
         let (all, ends) = (jitter(&|_| true), jitter(&|k| k == 0 || k == 3));
         assert!((all - ends).abs() < 0.01 && all > 22.4, "{all} {ends}");
+    }
+
+    /// A card that takes 10 or 20 ms at a time has those frames pulled together, the last of them 5 or 15 ms before
+    /// it is heard. The target covers the whole cycle. Before, it covered one frame: with 5 ms frames each up to 9 ms
+    /// late, a 10 ms card concealed up to 1059 frames in 30 s, depending on its phase.
+    #[test]
+    fn a_card_that_takes_several_frames_at_once_has_them_all_in_time() {
+        let a = sends(30.0, 1, 9_000.0, 300.0, 0.0, 11);
+        for period in [2, 4] {
+            for k in 0..10 {
+                let phase_us = k * 500 * period as i64;
+                let (x, s) = replay(&a, false, Card { phase_us, period });
+                let name = format!("{} ms, phase {phase_us}: {s:?}", period * 5);
+                assert_eq!((s.plc, s.underruns, s.resyncs), (0, 0, 0), "{name}");
+                assert!(s.target_ms < 9.0 + 5.0 * period as f64 + 1.5, "{name}");
+                if k == 0 {
+                    assert_eq!(clicks(&x), 0, "{name}");
+                }
+            }
+        }
     }
 }

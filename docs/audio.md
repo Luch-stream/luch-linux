@@ -67,8 +67,12 @@ AudioWorklet). It is the same as the Android receiver's group playout (`AudioPla
     capture's 20 ms buffers) makes the first of each four 15 ms later than the last. Counted one by one, the firsts
     were a quarter of the packets, and the 95th percentile covered only their 80th: PCM was concealed about once a
     second on the worse phases of the card.
-  - The target is the 95th percentile of the jitter over the last 2 s, plus one frame (the card takes 5 ms at a time)
-    and a margin of 1 ms.
+  - The target is the 95th percentile of the jitter over the last 2 s, plus the card's cycle and a margin of 1 ms.
+  - The card's cycle is the most frames pulled at once (within 1.25 ms) over the last 2 s: one with a card that takes
+    5 ms at a time, two or four with one that takes 10 or 20 ms. Those are all pulled at the first, the last of them
+    a cycle before it is heard. The target used to cover one frame: with 5 ms frames each up to 9 ms late, a 10 ms
+    card concealed up to 1000 frames in 30 s, depending on its phase. The regulator counts each frame as heard
+    after those pulled before it in the cycle.
   - The target grows at once and shrinks by at most 0.1 % of the time passed.
   - The sound starts after 300 ms of watching, exactly at the target: the first packet's excess is trimmed from its
     start, which fades in.
