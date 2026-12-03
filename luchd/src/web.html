@@ -239,14 +239,15 @@ function draw(f) {
 const PLAYOUT = `
 const FRAME = 240, FRAME_US = 5000, CH = 2, KP = 0.1, KI = 0.005, MAX_RATE = 0.001, DEAD_US = 200, HARD_US = 20000,
   FADE = 144, WINDOW_US = 2e6, TOGETHER_US = 500, QUANTILE = 0.95, MARGIN_US = 2000, FLOOR_RISE = 0.0005, SETTLE_US = 3e5, START = 0.1, STARVE = 8,
-  HISTORY = 4 * FRAME, MIN_LAG = 2 * FRAME, MAX_LAG = 3 * FRAME, MATCH = FRAME, SLIDE = 4, RED_WAIT_FOR_US = 30e6;
+  HISTORY = 4 * FRAME, MIN_LAG = 2 * FRAME, MAX_LAG = 3 * FRAME, MATCH = FRAME, SLIDE = 4, RED_WAIT_FOR_US = 30e6,
+  HOLD_US = 60e6, HOLD_FALL = 0.001, HOLD_MAX_US = 5000;
 class Playout {
   constructor() {
     this.queue = new Map(); this.next = null; this.lastSeq = null; this.floor = null; this.jitter = [];
     this.target = 0; this.targetAt = null; this.integral = 0; this.error = 0; this.rate = 0; this.acc = 0;
     this.slide = 0; this.dir = 0; this.frac = 0;
     this.lastCtl = null; this.fifo = []; this.prev = [0, 0]; this.hist = []; this.concealed = 0; this.tail = [];
-    this.fadeIn = false; this.trim = 0; this.redWait = 0; this.lastGap = null; this.fed = null; this.seen = 0;
+    this.fadeIn = false; this.trim = 0; this.redWait = 0; this.lastGap = null; this.fed = null; this.seen = 0; this.held = 0; this.heldAt = 0;
     this.stats = {underruns: 0, overflow_dropped: 0, plc: 0, stretched: 0, late: 0, repaired: 0, dropped: 0,
                   repeated: 0, resyncs: 0, target_ms: 0, jitter_ms: 0, audio_ms: []};
   }
@@ -261,8 +262,9 @@ class Playout {
     const l = this.lastSeq;
     this.seen = l === null ? 1 : s > l ? (s - l < 32 ? this.seen << (s - l) : 0) | 1 : l - s < 32 ? this.seen | 1 << (l - s) : this.seen;
     this.lastSeq = l === null ? s : Math.max(l, s);
-    this.measure(pts, now);
-    if (this.next !== null && s < this.next) { this.stats.late++; return; }
+    const late = this.next !== null && s < this.next;
+    this.measure(pts, now, late);
+    if (late) { this.stats.late++; return; }
     this.queue.set(s, {pts, arrival: now, pcm, copy: false});   // over its copy, if that came first
   }
   // A copy of an earlier frame from a later packet (PROTOCOL.md 4), back µs behind it: in the frame's place unless
@@ -280,10 +282,10 @@ class Playout {
     while (this.queue.size > 400) { this.queue.delete(this.first()); this.stats.overflow_dropped++; }
   }
   first() { let m = Infinity; for (const k of this.queue.keys()) if (k < m) m = k; return m; }
-  measure(pts, now) {
+  measure(pts, now, late) {
     const lag = now - pts;
     let floor = this.floor ? Math.min(this.floor[0] + FLOOR_RISE * (now - this.floor[1]), lag) : lag;
-    if (this.floor && Math.abs(lag - floor) > 1e6) { this.floor = [lag, now]; this.jitter = []; return; }
+    if (this.floor && Math.abs(lag - floor) > 1e6) { this.floor = [lag, now]; this.jitter = []; this.held = 0; return; }
     this.floor = [floor, now];
     // Packets that come at once (frames sent together, a burst, all those the audio thread got between two render
     // quanta) are one arrival, as late as its first: counted one by one, those right behind it would push it out of the
@@ -294,13 +296,17 @@ class Playout {
     while (now - this.jitter[0][0] > WINDOW_US) this.jitter.shift();
     const j = this.jitter.map(x => x[1]).sort((a, b) => a - b);
     const q = j[Math.round((j.length - 1) * QUANTILE)];
+    // A packet that came after its turn: its lateness is held for a minute (then falls 1 ms a second), so that one
+    // that recurs is not concealed every time; only up to 5 ms past the quantile, a long tail is concealment's.
+    let held = this.held - HOLD_FALL * Math.max(0, now - this.heldAt - HOLD_US);
+    if (late) { held = Math.max(held, Math.min(lag - floor, q + HOLD_MAX_US)); this.held = held; this.heldAt = now; }
     // While losses come (a copy that came before its frame, in the last 30 s), a lost frame's nearest copy is waited
     // for too.
     const red = this.lastGap !== null && now - this.lastGap < RED_WAIT_FOR_US ? this.redWait : 0;
     // The worklet pulls each frame at its own time on the audio clock, 5 ms apart: the card's cycle is one frame here.
     // The start waits a tenth of the quantile more: the quantile of its few dozen arrivals is often lower than the
     // next seconds', and the regulator follows a growing target at 1 ms a second.
-    const want = q + FRAME_US + MARGIN_US + red + (this.next === null ? START * q : 0);
+    const want = Math.max(q, held) + FRAME_US + MARGIN_US + red + (this.next === null ? START * q : 0);
     const shrunk = this.targetAt === null ? 0 : this.target - MAX_RATE * Math.max(0, now - this.targetAt);
     // Until the sound plays there is nothing to keep steady: the target is what this moment wants.
     this.target = this.next === null ? want : Math.max(want, shrunk); this.targetAt = now;

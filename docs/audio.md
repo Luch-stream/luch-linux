@@ -78,6 +78,11 @@ AudioWorklet). It is the same as the Android receiver's group playout (`AudioPla
     a cycle before it is heard. The target used to cover one frame: with 5 ms frames each up to 9 ms late, a 10 ms
     card concealed up to 1000 frames in 30 s, depending on its phase. The regulator counts each frame as heard
     after those pulled before it in the cycle.
+  - A packet that came after its turn (it was concealed) has its lateness held: the target covers it for 60 s, then
+    falls by 1 ms a second. A late one that recurs (a sender's timer that slips, a card's period) is then concealed
+    until the regulator has reached the new target, not every time: on a replay with one packet a second 6 ms later
+    than the rest, 30 concealed in 30 s before, at most 6 in the first 15 s and none after. The hold reaches only
+    5 ms past the quantile: a stall or a long tail is concealment's, not a delay kept for a minute.
   - The target grows at once and shrinks by at most 0.1 % of the time passed. Before the sound starts it is just
     what the moment wants: a one-off then (the card's buffer filled at once) leaves nothing behind.
   - The sound starts after 300 ms of watching, exactly at the target: the first packet's excess is trimmed from its

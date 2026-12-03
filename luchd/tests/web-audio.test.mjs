@@ -333,6 +333,30 @@ test('PCM sent four frames at once, each send up to 9 ms late: nothing late, not
   }
 });
 
+test('a late packet that recurs is held: concealed only until the regulator has reached the new wait', () => {
+  // One packet a second 7 ms later than the rest, by hand on the fake audio thread: 30 concealed in 30 s before.
+  const run = secs => {
+    const {p, context} = playout(), rand = rng(17), pending = [];
+    for (let s = 0; s * 5000 < secs * 1e6; s++)
+      pending.push({at: s * 5000 + 2400 + rand() * 1000 + (s % 200 === 100 ? 7000 : 0), s});
+    pending.sort((a, b) => a.at - b.at);
+    for (let n = 0; n * 128 < secs * 48000; n++) {
+      const now = n * 128 / 48000 * 1e6;
+      context.currentTime = now / 1e6;
+      while (pending.length && pending[0].at <= now) {
+        const d = pending.shift();
+        p.port.onmessage({data: {seq: d.s, pts: d.s * 5000, pcm: tone(d.s * 240)}});
+      }
+      context.currentFrame = n * 128;
+      p.process([], [[new Float32Array(128), new Float32Array(128)]]);
+    }
+    return p.playout.report();
+  };
+  const early = run(15), all = run(30);
+  assert.ok(all.plc <= 8 && all.plc === early.plc, `${JSON.stringify(early)} ${JSON.stringify(all)}`);
+  assert.ok(all.target_ms < 16, JSON.stringify(all));   // the quantile, 5 ms held at most, a frame and 2 ms
+});
+
 test('a new stream (reset) starts the playout over', () => {
   const {p} = playout();
   p.port.onmessage({data: {seq: 5, pts: 1, pcm: tone(0)}});

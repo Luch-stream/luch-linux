@@ -72,6 +72,11 @@ const MATCH: usize = FRAME;
 /// The most frames a card takes in one cycle (40 ms). More pulled at once are a sink that does not keep time yet
 /// (while it starts, frames go in as fast as they are made), not a card's cycle.
 const MAX_CYCLE: u32 = 8;
+/// The lateness of a packet that came after its turn is covered this long (µs), then less by HOLD_FALL a µs, and
+/// never more than HOLD_MAX_US past the quantile.
+const HOLD_US: i64 = 60_000_000;
+const HOLD_FALL: f64 = 0.001;
+const HOLD_MAX_US: f64 = 5_000.0;
 /// After a frame was lost, the target covers the wait for a copy this long (µs).
 const RED_WAIT_FOR_US: i64 = 30_000_000;
 
@@ -243,6 +248,9 @@ pub struct Playout {
     last_gap: Option<i64>,
     /// The frames that came in their own packets, bit k for `last_seq` − k.
     seen: u64,
+    /// The lateness held from a packet that came after its turn (µs), and when it came.
+    held: f64,
+    held_at: i64,
     pub stats: Stats,
     frame: Vec<i16>,
 }
@@ -282,6 +290,8 @@ impl Playout {
             fed: None,
             last_gap: None,
             seen: 0,
+            held: 0.0,
+            held_at: 0,
             stats: Stats::default(),
             frame: vec![0; FRAME * channels.max(1)],
         }
@@ -313,8 +323,9 @@ impl Playout {
         self.last_seq = Some(self.last_seq.map_or(s, |l| l.max(s)));
         self.last_pts = Some(self.last_pts.map_or(p, |l| l.max(p)));
         // Late ones count most: they are the jitter the target has to cover.
-        self.measure(p, now);
-        if self.next.is_some_and(|n| s < n) {
+        let late = self.next.is_some_and(|n| s < n);
+        self.measure(p, now, late);
+        if late {
             self.stats.late += 1;
             return;
         }
@@ -380,7 +391,7 @@ impl Playout {
     }
 
     /// The jitter of a packet arriving now, and the target from it.
-    fn measure(&mut self, pts: i64, now: i64) {
+    fn measure(&mut self, pts: i64, now: i64, late: bool) {
         let lag = (now - pts) as f64;
         let floor = match self.floor {
             Some((f, at)) => (f + FLOOR_RISE * (now - at) as f64).min(lag),
@@ -390,6 +401,7 @@ impl Playout {
             // A second off the floor: the sender's clock was set anew, not a network. Measured from here.
             self.floor = Some((lag, now));
             self.jitter.clear();
+            self.held = 0.0;
             return;
         }
         self.floor = Some((floor, now));
@@ -407,6 +419,14 @@ impl Playout {
         let mut j: Vec<f64> = self.jitter.iter().map(|j| j.1).collect();
         j.sort_by(f64::total_cmp);
         let q = j[((j.len() - 1) as f64 * QUANTILE).round() as usize];
+        // A packet that came after its turn (it was concealed): its lateness is held, so that a late one that recurs
+        // (a sender's timer, a card's period) is not concealed every time. Only up to HOLD_MAX_US past the
+        // quantile: a long tail is concealment's, not a delay kept for a minute.
+        let mut held = self.held - HOLD_FALL * (now - self.held_at - HOLD_US).max(0) as f64;
+        if late {
+            held = held.max((lag - floor).min(q + HOLD_MAX_US));
+            (self.held, self.held_at) = (held, now);
+        }
         // A packet is decoded when the frame its first sample falls in is taken: up to a frame before it is heard, and
         // a card that takes several frames a cycle takes them all at the first. While losses come, a lost frame's copy
         // is waited for too.
@@ -416,7 +436,8 @@ impl Playout {
         // the regulator follows a growing target at 1 ms a second. So the start waits a tenth of the quantile more, which
         // the target then sheds as fast as the regulator follows (nothing on a steady network).
         let starting = if self.next.is_none() { START * q } else { 0.0 };
-        let want = q + (self.cycle() * FRAME_US as u32) as f64 + MARGIN_US + red + starting;
+        let want =
+            q.max(held) + (self.cycle() * FRAME_US as u32) as f64 + MARGIN_US + red + starting;
         let shrunk = match self.target_at {
             Some(at) => self.target - MAX_RATE * (now - at).max(0) as f64,
             None => 0.0,
@@ -1397,6 +1418,77 @@ mod replay {
                 }
             }
         }
+    }
+
+    /// 5 ms frames with a little jitter, and one a second 6 ms later than the rest (a sender's timer that slips now
+    /// and then): only 0.5 % of the packets, below the quantile. Each came after its turn and was concealed: 30 in
+    /// 30 s at most phases of the card. Its lateness is now held for a minute. The regulator takes the sound to the
+    /// new target at up to 1 ms a second, so a few more are concealed on the way (6 at most), none after 15 s.
+    #[test]
+    fn a_late_packet_that_recurs_is_concealed_only_until_it_is_held() {
+        let mut a = sends(30.0, 1, 1_000.0, 300.0, 0.0, 17);
+        for (at, s) in a.iter_mut() {
+            if *s % 200 == 100 {
+                *at += 6_000;
+            }
+        }
+        a.sort_by_key(|a| a.0);
+        let first: Vec<_> = a.iter().copied().filter(|a| a.0 < 15_000_000).collect();
+        for k in 0..10 {
+            let card = || Card {
+                phase_us: k * 500,
+                period: 1,
+            };
+            let early = replay(&first, false, card()).1;
+            let (x, s) = replay(&a, false, card());
+            let name = format!("phase {}: {early:?}\n{s:?}", k * 500);
+            assert!(s.plc <= 8 && s.plc == early.plc, "{name}");
+            assert!(s.target_ms < 14.0, "{name}");
+            assert_eq!(clicks(&x), 0, "{name}");
+        }
+    }
+
+    /// One packet 100 ms late in a steady stream: it is concealed, and the target holds no more than 5 ms past the
+    /// quantile for it, for a minute, then falls back by 1 ms a second.
+    #[test]
+    fn the_hold_is_capped_and_falls_after_a_minute() {
+        let mut a = sends(90.0, 1, 1_000.0, 300.0, 0.0, 19);
+        a.iter_mut()
+            .filter(|a| a.1 == 1_000)
+            .for_each(|a| a.0 += 100_000);
+        a.sort_by_key(|a| a.0);
+        let at = |secs: f64| {
+            let until: Vec<_> = a
+                .iter()
+                .copied()
+                .filter(|a| a.0 < (secs * 1e6) as i64)
+                .collect();
+            replay(
+                &until,
+                false,
+                Card {
+                    phase_us: 0,
+                    period: 1,
+                },
+            )
+            .1
+        };
+        let base = at(4.9);
+        let (held, still, fallen) = (at(10.0), at(64.0), at(85.0));
+        let name = format!("{base:?}\n{held:?}\n{still:?}\n{fallen:?}");
+        assert_eq!((held.plc, held.late), (1, 1), "{name}");
+        assert!(held.target_ms > base.target_ms + 3.0, "{name}");
+        assert!(
+            held.target_ms < base.jitter_ms + 5.0 + 7.5,
+            "capped: {name}"
+        );
+        assert!(still.target_ms > base.target_ms + 3.0, "{name}");
+        assert!(fallen.target_ms < base.target_ms + 0.5, "{name}");
+        assert_eq!(
+            (fallen.plc, fallen.underruns, fallen.resyncs),
+            (1, 0, 0),
+            "{name}"
+        );
     }
 
     /// A sink that does not keep time yet (while it starts) takes frames as fast as they are made: dozens pulled at
