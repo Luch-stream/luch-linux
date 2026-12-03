@@ -18,6 +18,7 @@ mod choice;
 mod desktop;
 mod gateway;
 mod native;
+mod progress;
 mod receive;
 mod report;
 
@@ -1139,15 +1140,31 @@ async fn update_now(p: &Luch1Proxy<'_>) -> Result<(), String> {
     p.install_update().await.map_err(e)?;
     let mut said = String::new();
     let mut setcap_done = false;
+    // On a terminal the download is one line that moves; elsewhere (a pipe, a log) it is said once.
+    let tty = std::io::stdout().is_terminal();
+    let style = progress::Style {
+        unicode: progress::unicode(|name| std::env::var(name).ok()),
+        color: std::env::var_os("NO_COLOR").is_none(),
+    };
+    let (mut drawn, mut flicker) = (false, false);
     loop {
         let v = update_state(&p.update().await.map_err(e)?);
         let state = v["state"].as_str().unwrap_or("");
+        let latest = v["latest"].as_str().unwrap_or("");
+        let percent = v["percent"].as_u64().unwrap_or(0);
+        if tty && state == "downloading" {
+            print_now(&progress::line(latest, percent, flicker, style));
+            drawn = true;
+        } else if drawn {
+            // Done, or failed: the bar's line stays as it is and the next words go below it.
+            if state != "failed" {
+                print_now(&progress::line(latest, 100, flicker, style));
+            }
+            println!();
+            drawn = false;
+        }
         let line = match state {
-            "downloading" => format!(
-                "downloading Luch {}… {}%",
-                v["latest"].as_str().unwrap_or(""),
-                v["percent"]
-            ),
+            "downloading" if !tty => format!("downloading Luch {latest}…"),
             "installing" => "installing…".into(),
             "waiting" => "installed; luchd restarts when nothing is shown on a TV".into(),
             "restarting" => "restarting luchd".into(),
@@ -1181,13 +1198,30 @@ async fn update_now(p: &Luch1Proxy<'_>) -> Result<(), String> {
             println!("done");
             return Ok(());
         }
-        if tokio::time::timeout(std::time::Duration::from_secs(30), changes.next())
-            .await
-            .is_ok_and(|c| c.is_none())
-        {
-            return Err("luchd went away".into());
+        let patience = tokio::time::sleep(std::time::Duration::from_secs(30));
+        tokio::pin!(patience);
+        loop {
+            tokio::select! {
+                change = changes.next() => match change {
+                    Some(_) => break,
+                    None => return Err("luchd went away".into()),
+                },
+                // The beam shimmers while the next bytes come.
+                _ = tokio::time::sleep(std::time::Duration::from_millis(200)), if drawn => {
+                    flicker = !flicker;
+                    print_now(&progress::line(latest, percent, flicker, style));
+                }
+                _ = &mut patience => break,
+            }
         }
     }
+}
+
+/// Prints without a line end, at once.
+fn print_now(text: &str) {
+    use std::io::Write;
+    print!("{text}");
+    let _ = std::io::stdout().flush();
 }
 
 const MEDIA_WORDS: [&str; 12] = [
