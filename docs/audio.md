@@ -72,11 +72,14 @@ AudioWorklet). It is the same as the Android receiver's group playout (`AudioPla
     is heard. The regulator holds the wait to ±0.2 ms. So of the margin, about 1.7 ms are left for a packet later
     than the quantile; with 1 ms, a few tenths were, and PCM sent four frames at a time was concealed now and then.
   - The card's cycle is the most frames pulled at once (within 1.25 ms) over the last 2 s: one with a card that takes
-    5 ms at a time, two or four with one that takes 10 or 20 ms. Those are all pulled at the first, the last of them
+    5 ms at a time, two or four with one that takes 10 or 20 ms (the 90th percentile of the cycles: a one-off, such
+    as the first fill of the card's buffer or a late wake of the output thread, is left out; the frames it pulls at
+    once are pulled later than their turn, not sooner). Those are all pulled at the first, the last of them
     a cycle before it is heard. The target used to cover one frame: with 5 ms frames each up to 9 ms late, a 10 ms
     card concealed up to 1000 frames in 30 s, depending on its phase. The regulator counts each frame as heard
     after those pulled before it in the cycle.
-  - The target grows at once and shrinks by at most 0.1 % of the time passed.
+  - The target grows at once and shrinks by at most 0.1 % of the time passed. Before the sound starts it is just
+    what the moment wants: a one-off then (the card's buffer filled at once) leaves nothing behind.
   - The sound starts after 300 ms of watching, exactly at the target: the first packet's excess is trimmed from its
     start, which fades in. Until it starts, the target is a tenth of the quantile longer. The quantile of those few
     dozen arrivals is often lower than the next seconds', and the regulator follows a growing target at 1 ms a

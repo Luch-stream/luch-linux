@@ -302,7 +302,8 @@ class Playout {
     // next seconds', and the regulator follows a growing target at 1 ms a second.
     const want = q + FRAME_US + MARGIN_US + red + (this.next === null ? START * q : 0);
     const shrunk = this.targetAt === null ? 0 : this.target - MAX_RATE * Math.max(0, now - this.targetAt);
-    this.target = Math.max(want, shrunk); this.targetAt = now;
+    // Until the sound plays there is nothing to keep steady: the target is what this moment wants.
+    this.target = this.next === null ? want : Math.max(want, shrunk); this.targetAt = now;
     this.stats.target_ms = this.target / 1000; this.stats.jitter_ms = q / 1000;
   }
   waited(pts, now) { return now - pts - (this.floor ? this.floor[0] + FLOOR_RISE * (now - this.floor[1]) : 0); }

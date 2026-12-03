@@ -217,11 +217,11 @@ pub struct Playout {
     dir: f64,
     frac: f64,
     last_ctl: Option<i64>,
-    /// The card's cycle: frames pulled already in this one, when the last was, and the most in one over the last
-    /// WINDOW_US (with when that was).
+    /// The card's cycle: frames pulled already in this one, when the last was, and each cycle's frames over the last
+    /// WINDOW_US (with when it started).
     burst: u32,
     last_pull: Option<i64>,
-    cycle: (u32, i64),
+    cycles: VecDeque<(i64, u32)>,
     /// Decoded sound waiting to be played, interleaved; `prev` is the frame played just before its first.
     fifo: VecDeque<i16>,
     prev: Vec<i16>,
@@ -267,7 +267,7 @@ impl Playout {
             last_ctl: None,
             burst: 0,
             last_pull: None,
-            cycle: (1, 0),
+            cycles: VecDeque::new(),
             fifo: VecDeque::new(),
             prev: vec![0; channels.max(1)],
             hist: VecDeque::new(),
@@ -413,15 +413,32 @@ impl Playout {
         // the regulator follows a growing target at 1 ms a second. So the start waits a tenth of the quantile more, which
         // the target then sheds as fast as the regulator follows (nothing on a steady network).
         let starting = if self.next.is_none() { START * q } else { 0.0 };
-        let want = q + (self.cycle.0 * FRAME_US as u32) as f64 + MARGIN_US + red + starting;
+        let want = q + (self.cycle() * FRAME_US as u32) as f64 + MARGIN_US + red + starting;
         let shrunk = match self.target_at {
             Some(at) => self.target - MAX_RATE * (now - at).max(0) as f64,
             None => 0.0,
         };
-        self.target = want.max(shrunk);
+        // Until the sound plays there is nothing to keep steady: the target is what this moment wants. A one-off
+        // before the start (the card's buffer filled at once, a heap of packets) leaves nothing behind.
+        self.target = if self.next.is_none() {
+            want
+        } else {
+            want.max(shrunk)
+        };
         self.target_at = Some(now);
         self.stats.target_ms = self.target / 1000.0;
         self.stats.jitter_ms = q / 1000.0;
+    }
+
+    /// The frames the card takes a cycle: the 90th percentile of the last WINDOW_US, so that a one-off is left out.
+    /// The first fill of its buffer is one, and a late wake of the output thread: the frames it then pulls at once are
+    /// pulled later than their turn, not sooner.
+    fn cycle(&self) -> u32 {
+        let mut n: Vec<u32> = self.cycles.iter().map(|c| c.1).collect();
+        n.sort_unstable();
+        n.get(((n.len().max(1) - 1) as f64 * 0.9).round() as usize)
+            .copied()
+            .unwrap_or(1)
     }
 
     /// How long the packet of `pts` has waited by `now`, beyond the fastest packets' lag (µs).
@@ -443,8 +460,12 @@ impl Playout {
             _ => 0,
         };
         self.last_pull = Some(now);
-        if self.burst >= self.cycle.0 || now - self.cycle.1 > WINDOW_US {
-            self.cycle = (self.burst + 1, now);
+        match self.cycles.back_mut() {
+            Some(c) if self.burst > 0 => c.1 += 1,
+            _ => self.cycles.push_back((now, 1)),
+        }
+        while self.cycles.front().is_some_and(|c| now - c.0 > WINDOW_US) {
+            self.cycles.pop_front();
         }
         if self.next.is_none() && !self.start(now) {
             out.fill(0);
@@ -1061,6 +1082,8 @@ mod tests {
     #[test]
     fn the_target_follows_the_jitter_up_at_once_and_down_slowly() {
         let mut p = Playout::new(2, Box::new(Pcm));
+        // Playing (no packet is pulled here): the target is kept steady.
+        p.next = Some(0);
         let mut tone = Tone { n: 0 };
         for i in 0..400u32 {
             let late = if i == 300 { 30_000 } else { 0 };
@@ -1212,7 +1235,8 @@ mod replay {
         v
     }
 
-    /// The card: every `period` frames' worth of time from `phase_us`, it takes `period` frames at once.
+    /// The card: every `period` frames' worth of time from `phase_us`, it takes `period` frames at once. At the start
+    /// it fills its 20 ms buffer: four frames more.
     pub struct Card {
         pub phase_us: i64,
         pub period: u32,
@@ -1242,7 +1266,8 @@ mod replay {
                 }
                 next += 1;
             }
-            for _ in 0..card.period {
+            let fill = if now == card.phase_us { 4 } else { 0 };
+            for _ in 0..card.period + fill {
                 p.pull(&mut out, now, 0);
                 played.extend(out.iter().step_by(2).map(|&v| v as f64 / 32768.0));
             }
