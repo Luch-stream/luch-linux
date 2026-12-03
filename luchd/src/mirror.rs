@@ -2329,8 +2329,9 @@ fn wire(
 
 /// While the capture hands out nothing (PipeWire stopped the stream: a suspend, a switch of sinks, a stall), silence
 /// in its place: a frame every 5 ms, its pts on from the last one's, so the receiver's playout keeps its timing
-/// instead of running dry, and has no gap to conceal. It starts after 20 ms without sound and stops when the capture
-/// goes on (or the pipeline is gone).
+/// instead of running dry, and has no gap to conceal. It starts after 100 ms without sound (a luchd that is merely
+/// slow sends its own sound late, and silence on top of it would be a gap) and stops when the capture goes on (or the
+/// pipeline is gone).
 fn keep_even(
     sink: gst::glib::WeakRef<gst_app::AppSink>,
     audio: Arc<Tx>,
@@ -2358,7 +2359,7 @@ fn keep_even(
                 let mut l = last.lock().unwrap();
                 let Some((at, pts)) = *l else { continue };
                 let behind = (at.elapsed().as_micros() / frame.as_micros()) as u32;
-                if behind < 4 {
+                if behind < 20 {
                     filling = false;
                     continue;
                 }
