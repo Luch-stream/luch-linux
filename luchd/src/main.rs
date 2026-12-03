@@ -700,7 +700,8 @@ impl Luch {
                 }
                 None => {
                     return Err(fdo::Error::NotSupported(format!(
-                        "{} cannot show this screen: it has neither Luch nor Miracast",
+                        "{} has no Luch app and is no Miracast sink: it plays what is cast to it, but cannot \
+                         show this screen",
                         g.ways[0].name
                     )))
                 }
