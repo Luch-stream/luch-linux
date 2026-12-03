@@ -2,13 +2,14 @@
 //! functions: no D-Bus and no drawing, so all of it is tested directly.
 
 mod cast;
+mod group;
 mod manage;
 mod pairing;
 mod settings;
 mod show;
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     time::Instant,
 };
 
@@ -16,7 +17,7 @@ use crate::{
     direct::{Offers, Status},
     known::{Info, Known},
     media::Volume,
-    messages::{Command, Event, Pick, ReceiverSettings, Request, SenderSettings},
+    messages::{Command, Event, GroupRequest, Pick, ReceiverSettings, Request, SenderSettings},
     receivers::Receiver,
     report::Report,
     search::Search,
@@ -24,6 +25,7 @@ use crate::{
     web::Browser,
 };
 pub use cast::Casting;
+pub use group::{Choice, GroupError, Refusal, Role};
 pub use pairing::{After, Pairing};
 pub use show::Show;
 
@@ -76,6 +78,16 @@ pub struct Model {
     watching: Vec<String>,
     /// The last show asked for on each receiver, to try it again.
     requests: HashMap<String, Request>,
+    /// The group last asked for, by each of its receivers: to try it again, and to know a show is a group's.
+    group_requests: HashMap<String, GroupRequest>,
+    /// Why the last group call was refused, until read.
+    pub group_error: Option<GroupError>,
+    /// Receivers on their way into a group: the member that names the group, and the role.
+    joining: BTreeMap<String, (String, String)>,
+    /// Members the person took out of their group, until luchd lets them go.
+    removing: HashSet<String>,
+    /// The names of members that left their group by themselves while the others play on, until read.
+    pub left: Vec<String>,
 }
 
 impl Model {
@@ -133,8 +145,9 @@ impl Model {
                     return self.mirrored(&id, answer, now);
                 }
             }
-            // Not asked for yet.
-            Event::GroupMirrored(..) | Event::Joined(..) | Event::Removed(..) => {}
+            Event::GroupMirrored(ids, answer) => return self.group_mirrored(&ids, answer, now),
+            Event::Joined(id, answer) => self.joined(&id, answer),
+            Event::Removed(id, answer) => self.removed(&id, answer),
             Event::Stats(id, stats) => self.stats(&id, stats, now),
             Event::Service(up) => self.service_changed(up),
             Event::Sources(sources) => self.sources = sources,

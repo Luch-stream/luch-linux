@@ -48,6 +48,7 @@ impl Model {
 
     /// The person asked for a show.
     pub fn start(&mut self, request: Request) -> Vec<Command> {
+        self.group_requests.remove(&request.id);
         self.shows
             .insert(request.id.clone(), Show::Starting { since: None });
         self.requests.insert(request.id.clone(), request.clone());
@@ -55,29 +56,37 @@ impl Model {
     }
 
     /// Silences the sound of what is shown on the receiver, or lets it be heard again: at once, the show goes on.
+    /// A group has one sound for all: it is silenced everywhere.
     pub fn hush(&mut self, id: &str, muted: bool) -> Vec<Command> {
         // Shown at once; the next numbers confirm it.
-        if let Some(Show::Showing(stats)) = self.shows.get_mut(id) {
-            stats.muted = muted;
+        for member in self.together_with(id) {
+            if let Some(Show::Showing(stats)) = self.shows.get_mut(&member) {
+                stats.muted = muted;
+            }
         }
         vec![Command::MuteShow(id.into(), muted)]
     }
 
     /// The same show as the last one asked for on this receiver.
     pub fn retry(&mut self, id: &str) -> Vec<Command> {
+        if let Some(group) = self.group_requests.get(id).cloned() {
+            return self.start_group(group);
+        }
         match self.requests.get(id).cloned() {
             Some(request) => self.start(request),
             None => Vec::new(),
         }
     }
 
-    /// Stop a show, or give up one that is starting.
+    /// Stop a show, or give up one that is starting. luchd stops a whole group when one of it is stopped.
     pub fn stop(&mut self, id: &str) -> Vec<Command> {
-        let pending = matches!(
-            self.shows.get(id),
-            Some(Show::Starting { since: None } | Show::Stopping { pending: true })
-        );
-        self.shows.insert(id.into(), Show::Stopping { pending });
+        for member in self.together_with(id) {
+            let pending = matches!(
+                self.shows.get(&member),
+                Some(Show::Starting { since: None } | Show::Stopping { pending: true })
+            );
+            self.shows.insert(member, Show::Stopping { pending });
+        }
         vec![Command::Stop(id.into())]
     }
 
@@ -136,6 +145,7 @@ impl Model {
             .filter(|r| r.able("media") && self.receivers.iter().all(|old| old.id != r.id))
             .map(|r| Command::LoadMedia(r.id.clone()))
             .collect();
+        self.note_leavers(&receivers);
         self.casts
             .retain(|id, _| receivers.iter().any(|r| &r.id == id));
         self.waking
@@ -144,6 +154,7 @@ impl Model {
             match self.shows.get_mut(&r.id) {
                 // Started somewhere else: `luchctl`, the GNOME menu, this window before a restart.
                 None if r.mirroring => {
+                    self.group_requests.remove(&r.id);
                     self.shows
                         .insert(r.id.clone(), Show::Showing(Stats::default()));
                 }
@@ -180,6 +191,9 @@ impl Model {
             ) || receivers.iter().any(|r| &r.id == id)
         });
         self.receivers = receivers;
+        if self.groups().is_empty() {
+            self.left.clear();
+        }
         new
     }
 

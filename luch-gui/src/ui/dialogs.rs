@@ -5,7 +5,7 @@ use eframe::egui::{
 };
 
 use super::{cast::takes_files, widgets, Draw};
-use crate::{messages::Request, pairing::Step, theme::bold};
+use crate::{messages::Request, model::After, pairing::Step, theme::bold};
 
 impl Draw<'_> {
     pub(super) fn dialogs(&mut self, ctx: &Context) {
@@ -187,8 +187,8 @@ impl Draw<'_> {
             };
             // A direct connection's code comes from a TV not listed yet.
             let name = match &d.model.direct {
-                Some(direct) if pairing.then.receiver().is_empty() => direct.name.clone(),
-                _ => d.name_of(pairing.then.receiver()),
+                Some(direct) if pairing.then == After::Nothing => direct.name.clone(),
+                _ => d.name_of(&pairing.id),
             };
             let name = [("name", name.as_str())];
             let title = ui

@@ -3,7 +3,7 @@
 
 use super::{Model, Show};
 use crate::{
-    messages::{Command, Request},
+    messages::{Command, GroupRequest, Request},
     pairing::{refusal, Step},
 };
 
@@ -12,19 +12,15 @@ use crate::{
 pub enum After {
     Mirror(Request),
     Cast(String, Vec<String>),
+    Group(GroupRequest),
+    /// Into the group `member` plays in.
+    Join {
+        member: String,
+        id: String,
+        role: String,
+    },
     /// A direct connection, which luchd carries on by itself.
     Nothing,
-}
-
-impl After {
-    /// The receiver's row it was asked for.
-    pub fn receiver(&self) -> &str {
-        match self {
-            After::Mirror(request) => &request.id,
-            After::Cast(id, _) => id,
-            After::Nothing => "",
-        }
-    }
 }
 
 /// A pairing the window asks the person about.
@@ -154,6 +150,8 @@ impl Model {
             Some(pairing) => match pairing.then {
                 After::Mirror(request) => self.start(request),
                 After::Cast(id, files) => self.cast(&id, files),
+                After::Group(request) => self.start_group(request),
+                After::Join { member, id, role } => self.add_to_group(&member, &id, &role),
                 After::Nothing => Vec::new(),
             },
             None => Vec::new(),

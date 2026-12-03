@@ -49,9 +49,12 @@ impl Model {
         if let Some(settings) = self.receiver_settings.get_mut(id) {
             settings.audio = mode.into();
         }
+        // A group has one sound: luchd switches it for all.
         if mode != "sync" && !self.sound_only(id) {
-            if let Some(Show::Showing(stats)) = self.shows.get_mut(id) {
-                stats.muted = mode == "off";
+            for member in self.together_with(id) {
+                if let Some(Show::Showing(stats)) = self.shows.get_mut(&member) {
+                    stats.muted = mode == "off";
+                }
             }
         }
         vec![Command::SetAudio(id.into(), mode.into())]
