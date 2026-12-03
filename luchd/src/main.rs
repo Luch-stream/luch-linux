@@ -2238,7 +2238,11 @@ fn start_tray(conn: &Connection, st: Shared, tvs: Arc<tv::Tvs>) {
 async fn busy(st: &Shared, tvs: &tv::Tvs) -> bool {
     {
         let s = st.lock().await;
-        if !s.mirrors.is_empty() || s.playing.values().any(plays) || s.lab.is_some() {
+        if !s.mirrors.is_empty()
+            || s.playing.values().any(plays)
+            || !s.stills.is_empty()
+            || s.lab.is_some()
+        {
             return true;
         }
     }
@@ -4549,6 +4553,8 @@ mod tests {
             .playing
             .insert("tv".into(), json!({"state": "ended"}));
         assert!(!busy(&st, &tvs).await);
+        st.lock().await.stills.insert("tv".into());
+        assert!(busy(&st, &tvs).await, "a photo or document is still up");
     }
 
     /// The tray names each show once: a group as one, a receiver that mirrors not again for what it holds.
