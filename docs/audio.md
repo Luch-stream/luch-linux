@@ -122,6 +122,15 @@ AudioWorklet). It is the same as the Android receiver's group playout (`AudioPla
     wait grows by one whole lag of the concealment, 10 to 15 ms (`stretched`). A 5 ms frame put in would step a tone's
     phase (997 Hz: 4.99 periods), a whole lag does not.
   - Only 40 ms of nothing fades the sound out (an underrun).
+- **Frame length.** Senders' frames may be 2.5 to 60 ms (`start.audio.frame_ms`: luchd sends 5, the Mac 20). Each
+  packet is decoded and played whole, at its own length (Opus from its TOC byte, PCM from its size); a packet that
+  never came is as long as the last one. Skips, the start's drop, concealment and `audio_ms` go by the packet's length;
+  the card is still fed 5 ms at a time, and a jump shorter than a packet leaves part of one out. Until December 2026
+  both playouts took every packet for 5 ms: a 20 ms one did not fit, was concealed from silence, and the sound was
+  concealment and jumps (305 concealed, 614 resyncs in 30 s on a real link). After a gap in long frames libopus takes
+  longer to come back (-10 dB off in its first ms after 20 ms frames, -32 dB after 5 ms ones; 40 ms frames stay -20 dB
+  off for a whole packet), so the concealment fades into a packet of 20 ms or more over 10 ms, not 5. Losses are
+  heard more with long frames without copies; with copies the tone stays clean at every length.
 - **Opus** is decoded by libopus itself, opened at run time (`luch-recv/src/opus.rs`). Nothing more to install: it is
   the library GStreamer's Opus plugin uses.
   - libopus's own concealment was clean for one lost packet. But with two losses within two packets it fell to near
