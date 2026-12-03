@@ -13,9 +13,9 @@ test('receivers with Luch and AirPlay devices can play together, other TVs not',
         ['web-3f0c', 'Web'], ['b2', 'Kitchen'], ['airplay:a28cc9004060', 'HomePod']];
     assert.deepEqual(G.candidates(rows), [['a1', 'Living room'], ['b2', 'Kitchen'],
         ['airplay:a28cc9004060', 'HomePod']]);
-    // AirPlay devices alone cannot start one: a TV with Luch leads.
+    // AirPlay devices alone start one too: their sound, this computer leading them.
     assert.ok(G.startable([['a1', 'Living room'], ['airplay:a28cc9004060', 'HomePod']]));
-    assert.ok(!G.startable([['airplay:a28cc9004060', 'HomePod'], ['airplay:0011223344aa', 'Kitchen speaker']]));
+    assert.ok(G.startable([['airplay:a28cc9004060', 'HomePod'], ['airplay:0011223344aa', 'Kitchen speaker']]));
     assert.ok(!G.startable([['a1', 'Living room']]));
 });
 
@@ -39,6 +39,10 @@ test('an AirPlay device is a speaker in every choice, and a TV with Luch leads',
         two.tick(id, false);
     assert.equal(two.view().error, en.tickLuch);
     assert.equal(two.result(), null);
+    // As music in every room they play this computer's sound by themselves.
+    two.setPreset('music');
+    assert.deepEqual(two.result(), {ids: ['airplay:a28cc9004060', 'airplay:0011223344aa'],
+        roles: ['audio', 'audio'], source: 'audio', mode: 'watch'});
 });
 
 test('an AirPlay device can be added to a playing group, and removed as its sound', () => {

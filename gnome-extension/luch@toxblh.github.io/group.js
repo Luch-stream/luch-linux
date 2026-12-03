@@ -36,7 +36,7 @@ const WORDS = {
         start: 'Показать',
         cancel: 'Отмена',
         tickTwo: 'Отметьте два ТВ или больше',
-        tickLuch: 'Отметьте и ТВ с Лучом: колонки AirPlay играют вместе с ним',
+        tickLuch: 'Картинку показывает ТВ с Лучом: отметьте и его, или выберите «Музыка во всех комнатах»',
         together: names => `Вместе: ${names.join(', ')}`,
         starting: 'Подстраиваю ТВ друг под друга…',
         inStep: s => `Все в такт, отстают от экрана на ${s} с`,
@@ -68,7 +68,7 @@ const WORDS = {
         start: 'Show',
         cancel: 'Cancel',
         tickTwo: 'Tick two TVs or more',
-        tickLuch: 'Tick a TV with Luch too: AirPlay speakers play along with it',
+        tickLuch: 'A TV with Luch shows the picture: tick one too, or choose Music in every room',
         together: names => `Together: ${names.join(', ')}`,
         starting: 'Matching the TVs to each other…',
         inStep: s => `All in step, ${s} s behind this screen`,
@@ -103,9 +103,10 @@ export function candidates(rows) {
     return rows.filter(r => !/^(cast|dlna|web)[:-]/.test(r[0])).map(r => [r[0], r[1]]);
 }
 
-/** Whether a group can start from these: two of them or more, one a Luch receiver (it leads the others). */
+/** Whether a group can start from these: two of them or more (AirPlay devices alone play its sound, this computer
+ * leading them). */
 export function startable(receivers) {
-    return receivers.length >= 2 && receivers.some(r => !isAirPlay(r[0]));
+    return receivers.length >= 2;
 }
 
 /**
@@ -120,6 +121,9 @@ export function plan(preset, ticked, picture, timing, t) {
     if (ticked.length < 2)
         return {error: t.tickTwo};
     const luch = ticked.filter(id => !isAirPlay(id));
+    // AirPlay devices only: they play this computer's sound in step with it, nothing shows the picture.
+    if (luch.length === 0 && preset === 'music')
+        return {ids: ticked, roles: ticked.map(() => 'audio'), source: 'audio', mode: 'watch'};
     if (luch.length === 0)
         return {error: t.tickLuch};
     let ids, roles;

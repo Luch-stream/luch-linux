@@ -56,10 +56,12 @@ test('TVs without Luch are told by their id', () => {
     const isAirPlay = new Function('id', ext.match(/function isAirPlay\(id\) \{([\s\S]*?)\n\}/)[1]);
     assert.ok(isAirPlay('airplay:a28cc9004060'));
     assert.ok(!isAirPlay('cast:1c4f3a2b9d8e7f60a1b2c3d4e5f60718'));
-    // An AirPlay row offers its sound only: no file, presentation, sleep or disconnect.
-    const row = ext.slice(ext.indexOf('} else if (isAirPlay(id)) {'), ext.indexOf('add(T.sendFile'));
-    assert.match(row, /add\(T\.audio, \(\) => this\._mirror\(id, 'audio'\)\)/);
-    assert.match(row, /if \(isAirPlay\(id\)\) \{\s*this\._section\.addMenuItem\(sub\);\s*continue;/);
+    // An AirPlay row offers its screen (an Apple TV, an AirPlay 2 TV) and its sound, and files as any TV without
+    // Luch: no presentation, sleep or disconnect.
+    const row = ext.slice(ext.indexOf('} else if (isAirPlay(id)) {'), ext.indexOf('} else if (!isTv(id)) {'));
+    for (const source of ['fast', 'monitor', 'window', 'audio'])
+        assert.match(row, new RegExp(`this\\._mirror\\(id, '${source}'\\)`));
+    assert.doesNotMatch(row, /'virtual'/);
 });
 
 test('the menu follows a direct connection, and only while it is under way', () => {

@@ -417,7 +417,8 @@ function isTv(id) {
     return /^(cast|dlna|airplay):/.test(id);
 }
 
-/** An AirPlay speaker, TV or Mac: it takes this computer's sound, nothing else. */
+/** An AirPlay speaker, TV or Mac: it takes this computer's sound; an Apple TV or an AirPlay 2 TV also this screen
+ * and files (luchd says in words when one cannot). */
 function isAirPlay(id) {
     return /^airplay:/.test(id);
 }
@@ -760,6 +761,9 @@ class LuchToggle extends QuickMenuToggle {
             } else if (group && Group.candidates([[id]]).length > 0) {
                 add(G.addTo, () => this._proxy.AddToGroupAsync(group.members[0].id, id, ''));
             } else if (isAirPlay(id)) {
+                add(T.fast, () => this._mirror(id, 'fast'));
+                add(T.monitor, () => this._mirror(id, 'monitor'));
+                add(T.window, () => this._mirror(id, 'window'));
                 add(T.audio, () => this._mirror(id, 'audio'));
             } else if (!isTv(id)) {
                 add(T.fast, () => this._mirror(id, 'fast'));
@@ -767,10 +771,6 @@ class LuchToggle extends QuickMenuToggle {
                 add(T.window, () => this._mirror(id, 'window'));
                 add(T.extend, () => this._mirror(id, 'virtual'));
                 add(T.audio, () => this._mirror(id, 'audio'));
-            }
-            if (isAirPlay(id)) {
-                this._section.addMenuItem(sub);
-                continue;
             }
             add(T.sendFile, async () => {
                 const files = await chooseFiles(T.chooseFiles);
