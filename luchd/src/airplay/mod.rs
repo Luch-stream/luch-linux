@@ -18,6 +18,7 @@ mod rtsp;
 pub mod screen;
 pub mod session;
 mod srp;
+pub mod still;
 mod tlv;
 
 #[cfg(test)]

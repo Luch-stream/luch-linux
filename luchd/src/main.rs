@@ -1949,17 +1949,47 @@ impl Luch {
             // Its pairing is ours: a code or a password it asks for is told as for its sound.
             let (target, link) =
                 airplay_link(&self.st, conn, &d, &self.sender_id, &self.host).await?;
-            airplay::play::play(&target, &d.id, link, m, &self.http)
-                .await
-                .map_err(|e| match e {
-                    airplay::session::Fail::Other(w) if w == airplay::play::NO_PHOTO => {
-                        fdo::Error::NotSupported(format!(
-                            "{}: {w}: show it on this screen and mirror (`luchctl mirror {row}`)",
-                            d.name
-                        ))
-                    }
-                    e => fdo::Error::Failed(format!("{}: {e}", d.name)),
-                })?
+            // A photo goes as it is (`/photo`, a JPEG); one it cannot take that way is mirrored as a still.
+            let urls: Vec<String> = msg["items"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|i| i["url"].as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let index = msg["index"].as_u64().unwrap_or(0) as usize;
+            let jpeg = match (m.photo, urls.get(index)) {
+                (true, Some(u)) => Some(
+                    srv.read(u, &self.http)
+                        .await
+                        .map_err(|e| fdo::Error::Failed(format!("{}: the photo: {e}", d.name)))?,
+                ),
+                _ => None,
+            };
+            let fail = |e: airplay::session::Fail| fdo::Error::Failed(format!("{}: {e}", d.name));
+            match airplay::play::play(&target, &d.id, link, m, &self.http, jpeg).await {
+                Err(airplay::session::Fail::Other(w)) if w == airplay::play::NO_PHOTO => {
+                    eprintln!("[luchd] {}: {w}: mirroring the photo", d.name);
+                    let (target, link) =
+                        airplay_link(&self.st, conn, &d, &self.sender_id, &self.host).await?;
+                    let (urls, http) = (Arc::new(urls), self.http.clone());
+                    let load: airplay::still::Load = Arc::new(move |n| {
+                        let (urls, http) = (urls.clone(), http.clone());
+                        Box::pin(async move {
+                            let u = urls.get(n).ok_or("no such photo")?;
+                            srv.read(u, &http).await
+                        })
+                    });
+                    let render: airplay::still::Render =
+                        Arc::new(|b, size| airplay::still::decode(&b, size));
+                    let count = msg["items"].as_array().map_or(1, Vec::len);
+                    airplay::still::show(&target, link, count, index, load, render)
+                        .await
+                        .map_err(fail)?
+                }
+                r => r.map_err(fail)?,
+            }
         } else {
             tv::play(&d, m, &self.http)
                 .await
@@ -3674,18 +3704,34 @@ async fn start_airplay_screen(
         ));
     }
     let (target, link) = airplay_link(st, conn, &d, sender_id, host).await?;
-    let o = Options {
+    let mut o = Options {
         latency: airplay_latency(),
         hevc,
         size: (requested != (0, 0)).then_some(requested),
         audio: with_sound,
     };
-    let screen = match Screen::start(&target, link, &o).await {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("[luchd] {}: AirPlay mirroring refused: {e}", d.name);
-            return Err(airplay_refusal(st, conn, &id, &d.name, e).await);
+    // A screen chosen in the portal's dialog may come long after this: its session starts at the first picture
+    // (screen::serve), at the size the device's announcement gives. The fast path has its picture at once.
+    let lazy = !kms;
+    let screen = if lazy {
+        let size = airplay::screen::Canvas::of(&link.info, link.features(&target)).size(o.size);
+        o.size = Some(size);
+        Err((link, std::time::Instant::now()))
+    } else {
+        match Screen::start(&target, link, &o).await {
+            Ok(s) => Ok(s),
+            Err(e) => {
+                eprintln!("[luchd] {}: AirPlay mirroring refused: {e}", d.name);
+                return Err(airplay_refusal(st, conn, &id, &d.name, e).await);
+            }
         }
+    };
+    let (screen_size, screen_codec) = match &screen {
+        Ok(s) => (s.size, s.codec),
+        Err(_) => (
+            o.size.unwrap_or((1920, 1080)),
+            if hevc { Codec::Hevc } else { Codec::H264 },
+        ),
     };
     let pcm = if with_sound {
         match tokio::task::spawn_blocking(airplay::capture::start).await {
@@ -3706,22 +3752,24 @@ async fn start_airplay_screen(
         Some((c, p)) => (Some(c), Some(p)),
         None => (None, None),
     };
-    eprintln!(
-        "[luchd] {}: AirPlay mirroring ({}, {}x{} on a {}x{} screen, {}, {} ms ahead)",
-        d.name,
-        screen.how,
-        screen.size.0,
-        screen.size.1,
-        screen.canvas.width,
-        screen.canvas.height,
-        screen.codec.mime(),
-        screen.latency.video_ms,
-    );
+    if let Ok(screen) = &screen {
+        eprintln!(
+            "[luchd] {}: AirPlay mirroring ({}, {}x{} on a {}x{} screen, {}, {} ms ahead)",
+            d.name,
+            screen.how,
+            screen.size.0,
+            screen.size.1,
+            screen.canvas.width,
+            screen.canvas.height,
+            screen.codec.mime(),
+            screen.latency.video_ms,
+        );
+    }
     let size = display::Size {
-        width: screen.size.0,
-        height: screen.size.1,
+        width: screen_size.0,
+        height: screen_size.1,
     };
-    let codec = match screen.codec {
+    let codec = match screen_codec {
         Codec::Hevc => HEVC,
         Codec::H264 => AVC,
     };
@@ -3779,16 +3827,55 @@ async fn start_airplay_screen(
                 let _ = events.send(json!({"t": "keyframe"}));
             }
         };
-        tokio::spawn(async move {
-            let why = screen
-                .run(frames_rx, pcm, asks_rx, keyframe, air_stats)
-                .await;
-            drop(capture);
-            eprintln!("[luchd] {name}: AirPlay mirroring ended ({why})");
-            if why != "stopped" {
-                let _ = events
-                    .send(json!({"t": "stop", "by": "receiver", "reason": "airplay", "why": why}));
+        let relink = {
+            let (st, conn, d, sender_id, host) = (
+                st.clone(),
+                conn.clone(),
+                d.clone(),
+                sender_id.to_string(),
+                host.to_string(),
+            );
+            move || async move {
+                airplay_link(&st, &conn, &d, &sender_id, &host)
+                    .await
+                    .map(|(_, l)| l)
+                    .map_err(|e| e.to_string())
             }
+        };
+        tokio::spawn(async move {
+            let end = match screen {
+                Ok(screen) => {
+                    screen
+                        .run(frames_rx, pcm, asks_rx, keyframe, air_stats)
+                        .await
+                }
+                Err(early) => {
+                    airplay::screen::serve(
+                        target,
+                        Some(early),
+                        relink,
+                        o,
+                        frames_rx,
+                        pcm,
+                        asks_rx,
+                        keyframe,
+                        air_stats,
+                    )
+                    .await
+                }
+            };
+            drop(capture);
+            eprintln!(
+                "[luchd] {name}: AirPlay mirroring ended ({}: {})",
+                end.reason, end.detail
+            );
+            if end.reason != "sender" {
+                // As a receiver says it: the stand-in's `stop` carries the device's reason and words.
+                let _ = events.send(
+                    json!({"t": "stop", "by": "receiver", "reason": end.reason, "detail": end.detail}),
+                );
+            }
+            end
         })
     };
     {
@@ -3840,8 +3927,11 @@ async fn start_airplay_screen(
     tokio::spawn(async move {
         let _quiet = quiet_session(&conn).await;
         let res = mirror::run(t, cmd, events_rx, stop_rx, stats.clone()).await;
-        let _ = tokio::time::timeout(Duration::from_secs(3), screen_task).await;
-        let failure = match res {
+        let end = match tokio::time::timeout(Duration::from_secs(3), screen_task).await {
+            Ok(Ok(end)) => Some(end),
+            _ => None,
+        };
+        let mut failure = match res {
             Ok(why) => {
                 eprintln!("[luchd] {name}: mirroring ended ({why})");
                 None
@@ -3851,9 +3941,22 @@ async fn start_airplay_screen(
                 (!mirror::expected_end(&e)).then(|| e.to_string())
             }
         };
+        // The device's own end: a failure (it went away, refused the session) is told as one.
+        if let Some(end) = end.as_ref().filter(|e| e.failed()) {
+            failure.get_or_insert_with(|| end.detail.clone());
+        }
         {
             let mut s = st.lock().await;
-            let last = stats.lock().unwrap().clone();
+            let mut last = stats.lock().unwrap().clone();
+            if last.is_null() {
+                last = json!({});
+            }
+            if let (Some(end), Some(o)) = (&end, last.as_object_mut()) {
+                o.insert(
+                    "ended".into(),
+                    json!({"reason": end.reason, "detail": end.detail}),
+                );
+            }
             s.last_stats.insert(id.clone(), last);
             if s.mirrors.get(&id).is_some_and(|c| c.same_channel(&stop_tx)) {
                 s.mirrors.remove(&id);

@@ -483,7 +483,10 @@ async fn the_screen_and_its_sound_reach_a_tv_as_tvpipe_describes() {
     let (tx, rx) = oneshot::channel();
     asks.send((Ask::Stop, tx)).await.unwrap();
     rx.await.unwrap().unwrap();
-    assert_eq!(run.await.unwrap(), "stopped");
+    assert_eq!(
+        run.await.unwrap(),
+        super::screen::End::new("sender", "stopped")
+    );
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     let l = f.log.lock().unwrap();
@@ -625,7 +628,7 @@ async fn a_link_plays_through_the_play_queue_and_its_state_comes_back() {
         .await
         .unwrap_or_else(|e| panic!("{e}"));
     let http = reqwest::Client::new();
-    let (s, mut states) = super::play::play(&t, "airplay:aabbcc001122", link, m, &http)
+    let (s, mut states) = super::play::play(&t, "airplay:aabbcc001122", link, m, &http, None)
         .await
         .unwrap_or_else(|e| panic!("{e}"));
     let mut seen = Vec::new();
@@ -687,4 +690,422 @@ async fn wait_for(
             return v;
         }
     }
+}
+
+#[tokio::test]
+async fn a_tv_that_wants_the_sound_setup_first_gets_the_other_order() {
+    use super::screen::{Frame, Options, Screen};
+    let f = Fake::start(fake::Config {
+        media_first: true,
+        lose: None,
+        ..tv()
+    })
+    .await;
+    let t = target(f.addr, Proto::AirPlay2);
+    let link = session::link(&t, &Auth::None)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let o = Options {
+        latency: "normal".into(),
+        audio: true,
+        ..Default::default()
+    };
+    let s = Screen::start(&t, link, &o)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        s.size,
+        (1280, 720),
+        "the screen read from /info after the sound's SETUP"
+    );
+    let (frames, frx) = mpsc::channel(4);
+    let (asks, arx) = mpsc::channel(4);
+    let run = tokio::spawn(s.run(frx, None, arx, || {}, session::Stats::default()));
+    for i in 0..3u8 {
+        frames
+            .send(Frame {
+                data: access_unit(i == 0, i + 1),
+                at: Instant::now(),
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (tx, rx) = oneshot::channel();
+    asks.send((Ask::Stop, tx)).await.unwrap();
+    rx.await.unwrap().unwrap();
+    assert_eq!(run.await.unwrap().reason, "sender");
+    let l = f.log.lock().unwrap();
+    let r: Vec<&str> = l
+        .requests
+        .iter()
+        .map(String::as_str)
+        .filter(|r| !r.starts_with("POST /pair") && *r != "POST /feedback")
+        .collect();
+    let at = |p: &str| {
+        r.iter()
+            .position(|x| x.starts_with(p))
+            .unwrap_or(usize::MAX)
+    };
+    // The refused session SETUP, the sound's with the session's keys, /info, the picture's, then RECORD.
+    let setups: Vec<usize> = r
+        .iter()
+        .enumerate()
+        .filter(|(_, x)| x.starts_with("SETUP"))
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(setups.len(), 3, "{r:?}");
+    assert!(at("RECORD") > setups[2], "{r:?}");
+    assert!(r[setups[1]..setups[2]].contains(&"GET /info"), "{r:?}");
+    assert!(
+        l.setup_session.as_ref().unwrap().get("streams").is_some(),
+        "the session's keys came with the sound"
+    );
+    assert!(l.bad_frames.is_empty(), "{:?}", l.bad_frames);
+    assert_eq!(l.frames.len(), 3);
+    assert!(l.event_answered);
+}
+
+#[tokio::test]
+async fn the_session_starts_at_the_first_picture_however_late_it_comes() {
+    use super::screen::{serve, Frame, Options};
+    let f = Fake::start(fake::Config { lose: None, ..tv() }).await;
+    let t = target(f.addr, Proto::AirPlay2);
+    let link = session::link(&t, &Auth::None)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let asked = Instant::now();
+    let (frames, frx) = mpsc::channel(4);
+    let (asks, arx) = mpsc::channel(4);
+    let o = Options {
+        latency: "normal".into(),
+        size: Some((1280, 720)),
+        ..Default::default()
+    };
+    let t2 = t.clone();
+    let run = tokio::spawn(serve(
+        t.clone(),
+        Some((link, Instant::now())),
+        move || async move {
+            session::link(&t2, &Auth::None)
+                .await
+                .map_err(|e| e.to_string())
+        },
+        o,
+        frx,
+        None,
+        arx,
+        || {},
+        session::Stats::default(),
+    ));
+    // The person takes a while in the screen-sharing dialog: nothing is set up meanwhile.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(
+        f.log.lock().unwrap().first_setup.is_none(),
+        "a session before any picture"
+    );
+    for i in 0..3u8 {
+        frames
+            .send(Frame {
+                data: access_unit(i == 0, i + 1),
+                at: Instant::now(),
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (tx, rx) = oneshot::channel();
+    asks.send((Ask::Stop, tx)).await.unwrap();
+    rx.await.unwrap().unwrap();
+    assert_eq!(run.await.unwrap().reason, "sender");
+    {
+        let l = f.log.lock().unwrap();
+        assert!(l.first_setup.unwrap().duration_since(asked) >= Duration::from_millis(1500));
+        assert_eq!(l.frames.len(), 3);
+        assert_eq!(l.codec_packets.len(), 1);
+    }
+    // Stopped before any picture: no session at all.
+    let g = Fake::start(fake::Config { lose: None, ..tv() }).await;
+    let t = target(g.addr, Proto::AirPlay2);
+    let (_frames, frx) = mpsc::channel::<Frame>(1);
+    let (asks, arx) = mpsc::channel(1);
+    let run = tokio::spawn(serve(
+        t.clone(),
+        None,
+        move || async move {
+            session::link(&t, &Auth::None)
+                .await
+                .map_err(|e| e.to_string())
+        },
+        Options::default(),
+        frx,
+        None,
+        arx,
+        || {},
+        session::Stats::default(),
+    ));
+    let (tx, rx) = oneshot::channel();
+    asks.send((Ask::Stop, tx)).await.unwrap();
+    rx.await.unwrap().unwrap();
+    assert_eq!(
+        run.await.unwrap(),
+        super::screen::End::new("sender", "stopped")
+    );
+    assert!(g.log.lock().unwrap().requests.is_empty());
+}
+
+#[tokio::test]
+async fn a_photo_on_a_tv_without_photo_is_mirrored_as_a_still_and_turns() {
+    use super::still::{self, I420};
+    let f = Fake::start(fake::Config { lose: None, ..tv() }).await;
+    let t = target(f.addr, Proto::AirPlay2);
+    // The fake has no /photo: a JPEG by link is refused, and play says so.
+    let link = session::link(&t, &Auth::None)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let photo = crate::tv::Media {
+        url: "http://127.0.0.1:9/x.jpg".into(),
+        photo: true,
+        ..Default::default()
+    };
+    let r = super::play::play(
+        &t,
+        "airplay:aabbcc001122",
+        link,
+        photo,
+        &reqwest::Client::new(),
+        Some(vec![0xff, 0xd8, 0xff, 0xd9]),
+    )
+    .await;
+    assert!(matches!(r, Err(Fail::Other(ref w)) if w == super::play::NO_PHOTO));
+    // Three photos; each a picture of its own grey, rendered at the size the session asks.
+    let sizes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = sizes.clone();
+    let render: still::Render = std::sync::Arc::new(move |bytes: Vec<u8>, size: (u32, u32)| {
+        seen.lock().unwrap().push(size);
+        Ok(I420::filled(size.0, size.1, (bytes[0], 128, 128)))
+    });
+    let load: still::Load =
+        std::sync::Arc::new(|n| Box::pin(async move { Ok(vec![60 + 40 * n as u8]) }));
+    let link = session::link(&t, &Auth::None)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let (s, mut states) = still::show(&t, link, 3, 0, load, render)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let mut seen_states = Vec::new();
+    let first = wait_for(&mut states, "playing", &mut seen_states).await;
+    assert_eq!(
+        (first["photo_index"].clone(), first["photos"].clone()),
+        (serde_json::json!(0), serde_json::json!(3))
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    s.ask(crate::tv::Ask::Cmd(serde_json::json!({"do": "next"})))
+        .await
+        .unwrap();
+    s.ask(crate::tv::Ask::Cmd(
+        serde_json::json!({"do": "photo_index", "index": 2}),
+    ))
+    .await
+    .unwrap();
+    s.ask(crate::tv::Ask::Cmd(serde_json::json!({"do": "prev"})))
+        .await
+        .unwrap();
+    assert!(s
+        .ask(crate::tv::Ask::Cmd(
+            serde_json::json!({"do": "photo_index", "index": 7})
+        ))
+        .await
+        .is_err());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let last = s.state();
+    assert_eq!(last["photo_index"], 1, "{last}");
+    s.ask(crate::tv::Ask::Stop).await.unwrap();
+    let end = wait_for(&mut states, "stopped", &mut seen_states).await;
+    assert_eq!(end["reason"], "sender");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // The device's 720p screen, each photo once, in the order turned to: 0, 1, 2, 1.
+    assert!(sizes.lock().unwrap().iter().all(|s| *s == (1280, 720)));
+    let l = f.log.lock().unwrap();
+    assert!(l.bad_frames.is_empty(), "{:?}", l.bad_frames);
+    assert_eq!(l.codec_packets.len(), 1, "one size, one codec packet");
+    let greys: Vec<u8> = l
+        .frames
+        .iter()
+        .map(|(h, au)| {
+            assert_eq!(h[5], 0x10, "every still is an IDR");
+            // The first sample of the first I_PCM macroblock: after the slice header, 384 bytes a macroblock.
+            let n = u32::from_be_bytes(au[..4].try_into().unwrap()) as usize;
+            assert_eq!(au[4], 0x65);
+            assert!(n > 3600 * 384, "a whole 1280x720 picture");
+            au[4..4 + n]
+                .windows(4)
+                .find(|w| w[0] == w[1] && w[1] == w[2] && w[2] == w[3])
+                .unwrap()[0]
+        })
+        .collect();
+    // Again when the TV asks for a keyframe (the fake does so at once): the same picture.
+    let mut greys = greys;
+    greys.dedup();
+    assert_eq!(greys, [60, 100, 140, 100]);
+    assert!(l.requests.iter().any(|r| r.starts_with("TEARDOWN")));
+}
+
+#[tokio::test]
+async fn an_hls_streams_tracks_are_told_and_chosen_a_files_are_not() {
+    use crate::{cast, tv};
+    let master = "#EXTM3U\n\
+        #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"English\",LANGUAGE=\"en\",DEFAULT=YES,URI=\"a_en.m3u8\"\n\
+        #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"Русский\",LANGUAGE=\"ru\",URI=\"a_ru.m3u8\"\n\
+        #EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"s\",NAME=\"English CC\",LANGUAGE=\"en\",URI=\"s_en.m3u8\"\n\
+        #EXT-X-STREAM-INF:BANDWIDTH=800000,AUDIO=\"a\",SUBTITLES=\"s\"\nv.m3u8\n";
+    let r = super::play::renditions(master);
+    assert_eq!(r.len(), 3);
+    assert_eq!(
+        (r[1].id(), r[1].name.as_str(), r[1].lang.as_str()),
+        ("a1".to_string(), "Русский", "ru")
+    );
+    assert_eq!(r[2].id(), "s0");
+    let f = Fake::start(tv()).await;
+    let t = target(f.addr, Proto::AirPlay2);
+    let srv =
+        cast::Server::serve(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap()).unwrap();
+    let dir = std::env::temp_dir().join(format!("luch-ap-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("index.m3u8"), master).unwrap();
+    let lo: std::net::IpAddr = std::net::Ipv4Addr::LOCALHOST.into();
+    let token = srv.share(
+        cast::Item::File(dir.join("index.m3u8")),
+        lo,
+        "application/vnd.apple.mpegurl",
+    );
+    let m = tv::Media {
+        url: srv.url(lo, &token, "index.m3u8"),
+        mime: "application/vnd.apple.mpegurl".into(),
+        ..Default::default()
+    };
+    let link = session::link(&t, &Auth::None)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let http = reqwest::Client::new();
+    let (s, mut states) = super::play::play(&t, "airplay:aabbcc001122", link, m, &http, None)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let mut seen = Vec::new();
+    let playing = wait_for(&mut states, "playing", &mut seen).await;
+    assert_eq!(playing["tracks"]["audio"][1]["id"], "a1", "{playing}");
+    assert_eq!(playing["tracks"]["sub"][0]["label"], "English CC");
+    s.ask(tv::Ask::Cmd(serde_json::json!({"do": "sub", "id": "s0"})))
+        .await
+        .unwrap();
+    s.ask(tv::Ask::Cmd(serde_json::json!({"do": "audio", "id": "a1"})))
+        .await
+        .unwrap();
+    assert!(s
+        .ask(tv::Ask::Cmd(serde_json::json!({"do": "sub", "id": "s9"})))
+        .await
+        .is_err());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        s.state()["sel"],
+        serde_json::json!({"sub": "s0", "audio": "a1"})
+    );
+    s.ask(tv::Ask::Stop).await.unwrap();
+    {
+        let l = f.log.lock().unwrap();
+        let chosen: Vec<&super::plist::Plist> = l
+            .commands
+            .iter()
+            .filter(|c| c.get("property").and_then(|p| p.as_str()) == Some("selectedMediaArray"))
+            .collect();
+        assert_eq!(chosen.len(), 2);
+        let last = chosen[1].get("value").and_then(|v| v.as_array()).unwrap();
+        let kinds: Vec<&str> = last
+            .iter()
+            .map(|o| {
+                o.get("MediaSelectionOptionsMediaType")
+                    .and_then(|v| v.as_str())
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(kinds, ["soun", "sbtl"], "both choices stay named");
+        assert_eq!(
+            last[0]
+                .get("MediaSelectionOptionsName")
+                .and_then(|v| v.as_str()),
+            Some("Русский")
+        );
+    }
+
+    // An MP4 file: no tracks told, and choosing one says why not.
+    let f = Fake::start(tv()).await;
+    let t = target(f.addr, Proto::AirPlay2);
+    std::fs::write(dir.join("film.mp4"), b"\x00\x00\x00\x18ftypmp42").unwrap();
+    let token = srv.share(cast::Item::File(dir.join("film.mp4")), lo, "video/mp4");
+    let m = tv::Media {
+        url: srv.url(lo, &token, "film.mp4"),
+        mime: "video/mp4".into(),
+        ..Default::default()
+    };
+    let link = session::link(&t, &Auth::None)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let (s, mut states) = super::play::play(&t, "airplay:aabbcc001122", link, m, &http, None)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let playing = wait_for(&mut states, "playing", &mut Vec::new()).await;
+    assert!(playing.get("tracks").is_none(), "{playing}");
+    let e = s
+        .ask(tv::Ask::Cmd(serde_json::json!({"do": "sub", "id": "s0"})))
+        .await
+        .unwrap_err();
+    assert_eq!(e, super::play::NO_TRACKS);
+    s.ask(tv::Ask::Stop).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_tv_that_stops_the_video_says_why() {
+    use crate::{cast, tv};
+    let f = Fake::start(tv()).await;
+    let t = target(f.addr, Proto::AirPlay2);
+    let srv =
+        cast::Server::serve(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap()).unwrap();
+    let dir = std::env::temp_dir().join(format!("luch-ap-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("film.mp4"), b"\x00\x00\x00\x18ftypmp42").unwrap();
+    let lo: std::net::IpAddr = std::net::Ipv4Addr::LOCALHOST.into();
+    let token = srv.share(cast::Item::File(dir.join("film.mp4")), lo, "video/mp4");
+    let m = tv::Media {
+        url: srv.url(lo, &token, "film.mp4"),
+        mime: "video/mp4".into(),
+        ..Default::default()
+    };
+    let link = session::link(&t, &Auth::None)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let (_s, mut states) = super::play::play(
+        &t,
+        "airplay:aabbcc001122",
+        link,
+        m,
+        &reqwest::Client::new(),
+        None,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("{e}"));
+    wait_for(&mut states, "playing", &mut Vec::new()).await;
+    // Someone takes the TV over from another phone: it stops ours, saying so.
+    f.event(super::plist::Plist::dict([
+        ("type", "playbackState".into()),
+        ("name", "stopped".into()),
+        ("reason", "a new session took the device".into()),
+    ]));
+    let end = wait_for(&mut states, "stopped", &mut Vec::new()).await;
+    assert_eq!(end["reason"], "receiver");
+    assert_eq!(
+        end["detail"],
+        "the TV stopped it (a new session took the device)"
+    );
 }

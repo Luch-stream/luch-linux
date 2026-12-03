@@ -1,0 +1,618 @@
+//! A photo on an AirPlay device that shows none by link (no `/photo`, or it refuses one): the photo mirrored as a
+//! still picture (docs/airplay.md, "Photos").
+//!
+//! The original is read here (`cast::Server::read`), turned upright by its EXIF orientation and fitted into the
+//! device's screen with bars (GStreamer: `decodebin`, `videoflip`, `videoscale add-borders`, as I420), and becomes one
+//! H.264 IDR picture made here: every macroblock `I_PCM`, the samples as they are (ITU-T H.264 7.3.5, 7.4.5). No
+//! encoder is needed, the picture is exact, and every H.264 decoder takes it; it is large (384 bytes a macroblock:
+//! about 3 MB at 1080p, so the picture is at most 1920x1080), which a still can afford: it goes once, again when the
+//! device asks for a keyframe, and every 10 s. The mirroring session (screen.rs) carries it with heartbeats between.
+//! Turning to another photo (`media_cmd` `{"do":"photo_index","index":n}`, `next`, `prev`) sends that one.
+
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use serde_json::{json, Value};
+use tokio::sync::mpsc;
+
+use super::{
+    screen::{self, Frame, Options, Screen},
+    session::{self, Ask as AirAsk, Fail, Link, Target},
+};
+use crate::tv;
+
+/// A picture in planes: Y (`w`×`h`), then U and V (each `w/2`×`h/2`); `w` and `h` even.
+#[derive(Clone, Debug, PartialEq)]
+pub struct I420 {
+    pub w: u32,
+    pub h: u32,
+    pub data: Vec<u8>,
+}
+
+impl I420 {
+    /// One colour all over (a test picture).
+    #[cfg(test)]
+    pub fn filled(w: u32, h: u32, (y, u, v): (u8, u8, u8)) -> I420 {
+        let (ys, cs) = ((w * h) as usize, (w * h / 4) as usize);
+        let mut data = vec![y; ys];
+        data.extend(std::iter::repeat_n(u, cs));
+        data.extend(std::iter::repeat_n(v, cs));
+        I420 { w, h, data }
+    }
+
+    fn at(&self, plane: usize, x: u32, y: u32) -> u8 {
+        let (w, h) = (self.w, self.h);
+        let (pw, ph, off) = match plane {
+            0 => (w, h, 0),
+            1 => (w / 2, h / 2, (w * h) as usize),
+            _ => (w / 2, h / 2, (w * h + w * h / 4) as usize),
+        };
+        // Beyond the picture (the macroblocks' padding, cropped away): its last row or column again.
+        let (x, y) = (x.min(pw - 1), y.min(ph - 1));
+        self.data[off + (y * pw + x) as usize]
+    }
+}
+
+// ---------- an I_PCM IDR picture ----------
+
+struct Bits {
+    out: Vec<u8>,
+    acc: u8,
+    n: u8,
+}
+
+impl Bits {
+    fn new() -> Bits {
+        Bits {
+            out: Vec::new(),
+            acc: 0,
+            n: 0,
+        }
+    }
+
+    fn bit(&mut self, b: bool) {
+        self.acc = self.acc << 1 | b as u8;
+        self.n += 1;
+        if self.n == 8 {
+            self.out.push(self.acc);
+            (self.acc, self.n) = (0, 0);
+        }
+    }
+
+    fn u(&mut self, v: u32, bits: u32) {
+        for i in (0..bits).rev() {
+            self.bit(v >> i & 1 == 1);
+        }
+    }
+
+    fn ue(&mut self, v: u32) {
+        let x = v as u64 + 1;
+        let len = 64 - x.leading_zeros();
+        self.u(0, len - 1);
+        for i in (0..len).rev() {
+            self.bit(x >> i & 1 == 1);
+        }
+    }
+
+    fn se(&mut self, v: i32) {
+        self.ue(if v > 0 {
+            2 * v as u32 - 1
+        } else {
+            (-2 * v) as u32
+        });
+    }
+
+    fn aligned(&self) -> bool {
+        self.n == 0
+    }
+
+    fn align_zero(&mut self) {
+        while !self.aligned() {
+            self.bit(false);
+        }
+    }
+
+    /// `rbsp_trailing_bits`: a one, then zeros to the byte.
+    fn trailing(mut self) -> Vec<u8> {
+        self.bit(true);
+        self.align_zero();
+        self.out
+    }
+}
+
+/// A NAL unit with its start code, its payload escaped (00 00 0x becomes 00 00 03 0x).
+fn nal(header: u8, rbsp: &[u8]) -> Vec<u8> {
+    let mut out = vec![0, 0, 0, 1, header];
+    let mut zeros = 0;
+    for &b in rbsp {
+        if zeros >= 2 && b <= 3 {
+            out.push(3);
+            zeros = 0;
+        }
+        out.push(b);
+        zeros = if b == 0 { zeros + 1 } else { 0 };
+    }
+    out
+}
+
+/// One access unit (Annex B): SPS, PPS and an IDR slice of `img` all in `I_PCM` macroblocks. Constrained Baseline,
+/// level 4.2 (a 1080p I_PCM picture is 25 Mbit: within its buffer); `idr_id` must differ from the previous IDR's.
+pub fn pcm_idr(img: &I420, idr_id: u32) -> Vec<u8> {
+    let (mbw, mbh) = (img.w.div_ceil(16), img.h.div_ceil(16));
+    let mut sps = Bits::new();
+    sps.u(66, 8); // profile_idc: Baseline
+    sps.u(0b1100_0000, 8); // constraint_set0 and 1: Constrained Baseline
+    sps.u(42, 8); // level_idc 4.2
+    sps.ue(0); // seq_parameter_set_id
+    sps.ue(0); // log2_max_frame_num_minus4
+    sps.ue(2); // pic_order_cnt_type: output order is decoding order
+    sps.ue(1); // max_num_ref_frames
+    sps.bit(false); // gaps_in_frame_num_value_allowed_flag
+    sps.ue(mbw - 1);
+    sps.ue(mbh - 1);
+    sps.bit(true); // frame_mbs_only_flag
+    sps.bit(true); // direct_8x8_inference_flag
+    let (cr, cb) = ((mbw * 16 - img.w) / 2, (mbh * 16 - img.h) / 2);
+    sps.bit(cr > 0 || cb > 0); // frame_cropping_flag (in 2-sample units for 4:2:0)
+    if cr > 0 || cb > 0 {
+        sps.ue(0);
+        sps.ue(cr);
+        sps.ue(0);
+        sps.ue(cb);
+    }
+    sps.bit(false); // vui_parameters_present_flag
+    let mut pps = Bits::new();
+    pps.ue(0); // pic_parameter_set_id
+    pps.ue(0); // seq_parameter_set_id
+    pps.bit(false); // entropy_coding_mode_flag: CAVLC
+    pps.bit(false); // bottom_field_pic_order_in_frame_present_flag
+    pps.ue(0); // num_slice_groups_minus1
+    pps.ue(0); // num_ref_idx_l0_default_active_minus1
+    pps.ue(0); // num_ref_idx_l1_default_active_minus1
+    pps.bit(false); // weighted_pred_flag
+    pps.u(0, 2); // weighted_bipred_idc
+    pps.se(0); // pic_init_qp_minus26
+    pps.se(0); // pic_init_qs_minus26
+    pps.se(0); // chroma_qp_index_offset
+    pps.bit(true); // deblocking_filter_control_present_flag
+    pps.bit(false); // constrained_intra_pred_flag
+    pps.bit(false); // redundant_pic_cnt_present_flag
+    let mut sl = Bits::new();
+    sl.ue(0); // first_mb_in_slice
+    sl.ue(7); // slice_type: I, all slices of the picture
+    sl.ue(0); // pic_parameter_set_id
+    sl.u(0, 4); // frame_num
+    sl.ue(idr_id); // idr_pic_id
+    sl.bit(false); // no_output_of_prior_pics_flag
+    sl.bit(false); // long_term_reference_flag
+    sl.se(0); // slice_qp_delta
+    sl.ue(1); // disable_deblocking_filter_idc: off
+              // Sample value 0 was not allowed in I_PCM before H.264's 2005 edition: 1 is as black.
+    let s = |v: u8| v.max(1);
+    for my in 0..mbh {
+        for mx in 0..mbw {
+            sl.ue(25); // mb_type I_PCM
+            sl.align_zero(); // pcm_alignment_zero_bit
+            for y in 0..16 {
+                for x in 0..16 {
+                    sl.out.push(s(img.at(0, mx * 16 + x, my * 16 + y)));
+                }
+            }
+            for plane in [1, 2] {
+                for y in 0..8 {
+                    for x in 0..8 {
+                        sl.out.push(s(img.at(plane, mx * 8 + x, my * 8 + y)));
+                    }
+                }
+            }
+        }
+    }
+    let mut au = nal(0x67, &sps.trailing());
+    au.extend(nal(0x68, &pps.trailing()));
+    au.extend(nal(0x65, &sl.trailing()));
+    au
+}
+
+// ---------- the photo upright and fitted ----------
+
+/// The EXIF orientation of a JPEG (1 upright .. 8), 1 when it says none.
+pub fn exif_orientation(jpeg: &[u8]) -> u8 {
+    let mut i = 2;
+    if !jpeg.starts_with(&[0xff, 0xd8]) {
+        return 1;
+    }
+    while i + 4 <= jpeg.len() && jpeg[i] == 0xff {
+        let marker = jpeg[i + 1];
+        let len = u16::from_be_bytes([jpeg[i + 2], jpeg[i + 3]]) as usize;
+        if marker == 0xda || len < 2 {
+            break;
+        }
+        let seg = &jpeg[(i + 4).min(jpeg.len())..(i + 2 + len).min(jpeg.len())];
+        if marker == 0xe1 && seg.starts_with(b"Exif\0\0") {
+            return tiff_orientation(&seg[6..]).unwrap_or(1);
+        }
+        i += 2 + len;
+    }
+    1
+}
+
+fn tiff_orientation(t: &[u8]) -> Option<u8> {
+    let le = match t.get(..2)? {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+    let u16_at = |o: usize| -> Option<u16> {
+        let b = t.get(o..o + 2)?;
+        Some(if le {
+            u16::from_le_bytes([b[0], b[1]])
+        } else {
+            u16::from_be_bytes([b[0], b[1]])
+        })
+    };
+    let u32_at = |o: usize| -> Option<u32> {
+        let b = t.get(o..o + 4)?;
+        let a = [b[0], b[1], b[2], b[3]];
+        Some(if le {
+            u32::from_le_bytes(a)
+        } else {
+            u32::from_be_bytes(a)
+        })
+    };
+    let ifd = u32_at(4)? as usize;
+    for k in 0..u16_at(ifd)? as usize {
+        let e = ifd + 2 + 12 * k;
+        if u16_at(e)? == 0x0112 {
+            return u16_at(e + 8)
+                .map(|v| v as u8)
+                .filter(|v| (1..=8).contains(v));
+        }
+    }
+    None
+}
+
+/// `videoflip`'s method that makes an EXIF orientation upright.
+pub fn flip_method(orientation: u8) -> &'static str {
+    match orientation {
+        2 => "horizontal-flip",
+        3 => "rotate-180",
+        4 => "vertical-flip",
+        5 => "upper-left-diagonal",
+        6 => "clockwise",
+        7 => "upper-right-diagonal",
+        8 => "counterclockwise",
+        _ => "none",
+    }
+}
+
+/// The GStreamer pipeline that makes `file` upright and fits it into `w`×`h` with bars, as I420.
+pub fn pipeline(file: &str, orientation: u8, (w, h): (u32, u32)) -> String {
+    format!(
+        "filesrc location=\"{}\" ! decodebin ! videoconvert ! videoflip method={} ! videoscale add-borders=true \
+         ! videoconvert ! video/x-raw,format=I420,width={w},height={h},pixel-aspect-ratio=1/1 \
+         ! appsink name=s sync=false max-buffers=1",
+        file.replace('"', "\\\""),
+        flip_method(orientation)
+    )
+}
+
+/// Decodes `bytes` (any picture GStreamer reads) upright into `size`, as I420.
+pub fn decode(bytes: &[u8], size: (u32, u32)) -> Result<I420, String> {
+    use gstreamer as gst;
+    use gstreamer::prelude::*;
+    gst::init().map_err(|e| format!("GStreamer: {e}"))?;
+    for e in [
+        "decodebin",
+        "videoflip",
+        "videoscale",
+        "videoconvert",
+        "appsink",
+    ] {
+        if gst::ElementFactory::find(e).is_none() {
+            return Err(format!(
+                "GStreamer's {e} is missing: install the GStreamer base and good plugins to show photos over AirPlay"
+            ));
+        }
+    }
+    let path = std::env::temp_dir().join(format!("luch-still-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+    let out = (|| {
+        let p = gst::parse::launch(&pipeline(
+            &path.to_string_lossy(),
+            exif_orientation(bytes),
+            size,
+        ))
+        .map_err(|e| format!("the photo: {e}"))?
+        .downcast::<gst::Pipeline>()
+        .map_err(|_| "the photo: not a pipeline".to_string())?;
+        let sink = p
+            .by_name("s")
+            .and_then(|e| e.downcast::<gstreamer_app::AppSink>().ok())
+            .ok_or("the photo: no sink")?;
+        p.set_state(gst::State::Playing)
+            .map_err(|e| format!("the photo: {e}"))?;
+        let sample = sink.try_pull_sample(gst::ClockTime::from_seconds(10));
+        let _ = p.set_state(gst::State::Null);
+        let sample =
+            sample.ok_or("the photo could not be read (not a picture GStreamer decodes?)")?;
+        let buf = sample.buffer().ok_or("the photo: no picture")?;
+        let map = buf.map_readable().map_err(|e| e.to_string())?;
+        let want = (size.0 * size.1 * 3 / 2) as usize;
+        if map.len() < want {
+            return Err(format!(
+                "the photo: {} bytes for {}x{}",
+                map.len(),
+                size.0,
+                size.1
+            ));
+        }
+        Ok(I420 {
+            w: size.0,
+            h: size.1,
+            data: map[..want].to_vec(),
+        })
+    })();
+    let _ = std::fs::remove_file(&path);
+    out
+}
+
+// ---------- the session ----------
+
+/// Reads photo `n`'s bytes.
+pub type Load = Arc<
+    dyn Fn(usize) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, String>> + Send>> + Send + Sync,
+>;
+/// Makes a photo's bytes a picture of a size (`decode`; a test gives its own).
+pub type Render = Arc<dyn Fn(Vec<u8>, (u32, u32)) -> Result<I420, String> + Send + Sync>;
+
+/// Every how long the picture goes again (a device that lost it, a decoder that wants one now and then).
+const AGAIN: Duration = Duration::from_secs(10);
+
+async fn picture(load: &Load, render: &Render, n: usize, size: (u32, u32)) -> Result<I420, String> {
+    let bytes = load(n).await?;
+    let render = render.clone();
+    tokio::task::spawn_blocking(move || render(bytes, size))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Shows photo `index` of `count` on the device `link` is paired with, by mirroring it; turns as asked.
+pub async fn show(
+    t: &Target,
+    link: Link,
+    count: usize,
+    index: usize,
+    load: Load,
+    render: Render,
+) -> Result<(tv::Session, mpsc::UnboundedReceiver<Value>), Fail> {
+    if count == 0 {
+        return Err(Fail::Other("no photo".into()));
+    }
+    let o = Options {
+        // At most 1080p: an I_PCM picture is 384 bytes a macroblock.
+        size: Some((1920, 1080)),
+        ..Default::default()
+    };
+    let screen = Screen::start(t, link, &o).await?;
+    let size = screen.size;
+    let mut index = index.min(count - 1);
+    let mut img = picture(&load, &render, index, size)
+        .await
+        .map_err(Fail::Other)?;
+    let (s, mut ends, states) = tv::session();
+    ends.tell.with("photos", json!(count));
+    ends.tell.with("photo_index", json!(index));
+    ends.tell.asked();
+    ends.tell.tell("playing", 0.0, None, 0.0);
+    let name = t.name.clone();
+    tokio::spawn(async move {
+        let (frames, frx) = mpsc::channel(2);
+        let (asks, arx): (AirAsks, _) = mpsc::channel(4);
+        let (ktx, mut keyframes) = mpsc::unbounded_channel::<()>();
+        let mut run = tokio::spawn(screen.run(
+            frx,
+            None,
+            arx,
+            move || {
+                let _ = ktx.send(());
+            },
+            session::Stats::default(),
+        ));
+        let mut idr = 0u32;
+        let send = async |img: &I420, idr: &mut u32| {
+            *idr = (*idr + 1) % 2;
+            let _ = frames
+                .send(Frame {
+                    data: pcm_idr(img, *idr),
+                    at: Instant::now(),
+                })
+                .await;
+        };
+        send(&img, &mut idr).await;
+        let mut again = tokio::time::interval(AGAIN);
+        again.reset();
+        let (reason, detail) = loop {
+            tokio::select! {
+                a = ends.asks.recv() => {
+                    let Some((a, reply)) = a else {
+                        stop(&asks).await;
+                        break ("replaced", String::new());
+                    };
+                    let replaced = matches!(a, tv::Ask::Leave);
+                    match a {
+                        tv::Ask::Stop | tv::Ask::Leave => {
+                            stop(&asks).await;
+                            let _ = reply.send(Ok(json!({})));
+                            break (if replaced { "replaced" } else { "sender" }, String::new());
+                        }
+                        tv::Ask::Cmd(c) => {
+                            ends.tell.asked();
+                            let to = match c["do"].as_str() {
+                                Some("photo_index") => c["index"].as_u64().map(|n| n as usize),
+                                Some("next") => Some((index + 1).min(count - 1)),
+                                Some("prev") => Some(index.saturating_sub(1)),
+                                Some("state") => Some(index),
+                                _ => None,
+                            };
+                            let r = match to {
+                                Some(n) if n < count => {
+                                    if n != index {
+                                        match picture(&load, &render, n, size).await {
+                                            Ok(p) => {
+                                                (img, index) = (p, n);
+                                                send(&img, &mut idr).await;
+                                                again.reset();
+                                                ends.tell.with("photo_index", json!(index));
+                                                Ok(json!({}))
+                                            }
+                                            Err(e) => Err(e),
+                                        }
+                                    } else {
+                                        ends.tell.with("photo_index", json!(index));
+                                        Ok(json!({}))
+                                    }
+                                }
+                                Some(n) => Err(format!("photo {n} of {count}: there is no such")),
+                                None => Err("a photo takes photo_index, next and prev".into()),
+                            };
+                            ends.tell.tell("playing", 0.0, None, 0.0);
+                            let _ = reply.send(r);
+                        }
+                        tv::Ask::Volume(_) => {
+                            let _ = reply.send(Err("a photo has no sound".into()));
+                        }
+                    }
+                }
+                Some(()) = keyframes.recv() => {
+                    send(&img, &mut idr).await;
+                    again.reset();
+                }
+                _ = again.tick() => send(&img, &mut idr).await,
+                end = &mut run => {
+                    let end = end.unwrap_or_else(|e| screen::End::new("error", &e.to_string()));
+                    eprintln!("[luchd] {name}: the photo's mirroring ended ({end})");
+                    let reason = match end.reason {
+                        "gone" => "gone",
+                        "sender" => "sender",
+                        _ => "receiver",
+                    };
+                    break (reason, end.detail);
+                }
+            }
+        };
+        ends.tell.stopped_because(reason, &detail);
+    });
+    Ok((s, states))
+}
+
+type AirAsks = mpsc::Sender<(AirAsk, tokio::sync::oneshot::Sender<Result<Value, String>>)>;
+
+/// Ends the mirroring session, waiting a little for its TEARDOWN.
+async fn stop(asks: &AirAsks) {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    if asks.send((AirAsk::Stop, tx)).await.is_ok() {
+        let _ = tokio::time::timeout(Duration::from_secs(3), rx).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_i_pcm_picture_carries_every_sample() {
+        // 40x24: three macroblocks across, two down, cropped to the picture.
+        let mut img = I420::filled(40, 24, (16, 128, 128));
+        for (i, b) in img.data.iter_mut().enumerate().take(40 * 24) {
+            *b = (i % 200) as u8 + 20;
+        }
+        let au = pcm_idr(&img, 1);
+        let units = screen::nal_units(&au);
+        assert_eq!(
+            units.iter().map(|u| u[0]).collect::<Vec<_>>(),
+            [0x67, 0x68, 0x65]
+        );
+        let sps = units[0];
+        assert_eq!(&sps[1..4], &[66, 0xc0, 42]);
+        // The slice: no 00 00 0x left unescaped, and its size the samples' (384 a macroblock) plus a little.
+        let slice = units[2];
+        assert!(slice
+            .windows(3)
+            .all(|w| !(w[0] == 0 && w[1] == 0 && w[2] <= 2)));
+        assert!(
+            slice.len() >= 6 * 384 && slice.len() < 6 * 384 + 200,
+            "{}",
+            slice.len()
+        );
+        // The first macroblock's luma follows its header: row 0 of the picture, then row 1.
+        let row0: Vec<u8> = (0..16).map(|x| img.data[x]).collect();
+        let at = slice
+            .windows(16)
+            .position(|w| w == &row0[..])
+            .expect("the first row");
+        assert_eq!(&slice[at + 16..at + 32], &img.data[40..56]);
+        // Turning to another IDR changes its id, nothing else of the picture.
+        assert_ne!(pcm_idr(&img, 0), au);
+        assert_eq!(pcm_idr(&img, 0).len(), au.len());
+        // The packer takes it as any encoder's picture: one codec packet, one IDR.
+        let p = screen::Packer::new(screen::Codec::H264, (40, 24))
+            .pack(&au)
+            .unwrap();
+        assert!(p.idr && p.config.is_some());
+        if let Ok(path) = std::env::var("LUCH_DUMP_STILL") {
+            // For a check by a real decoder elsewhere: ffmpeg -i <path> -f rawvideo -pix_fmt yuv420p out.yuv
+            std::fs::write(&path, &au).unwrap();
+            std::fs::write(format!("{path}.yuv"), &img.data).unwrap();
+        }
+    }
+
+    #[test]
+    fn photos_are_turned_upright_by_their_exif_orientation() {
+        // A JPEG's start with an APP1 Exif segment, big- and little-endian, Orientation (0x0112) = 6 and 8.
+        let jpeg = |le: bool, o: u16| {
+            let mut tiff = Vec::new();
+            type Bytes = (fn(u16) -> [u8; 2], fn(u32) -> [u8; 4]);
+            let (w16, w32): Bytes = if le {
+                (u16::to_le_bytes, u32::to_le_bytes)
+            } else {
+                (u16::to_be_bytes, u32::to_be_bytes)
+            };
+            tiff.extend_from_slice(if le { b"II" } else { b"MM" });
+            tiff.extend_from_slice(&w16(42));
+            tiff.extend_from_slice(&w32(8));
+            tiff.extend_from_slice(&w16(2));
+            for (tag, v) in [(0x010f_u16, 0u16), (0x0112, o)] {
+                tiff.extend_from_slice(&w16(tag));
+                tiff.extend_from_slice(&w16(3));
+                tiff.extend_from_slice(&w32(1));
+                tiff.extend_from_slice(&w16(v));
+                tiff.extend_from_slice(&[0, 0]);
+            }
+            tiff.extend_from_slice(&w32(0));
+            let mut seg = b"Exif\0\0".to_vec();
+            seg.extend(tiff);
+            let mut j = vec![0xff, 0xd8, 0xff, 0xe0, 0, 4, 0, 0, 0xff, 0xe1];
+            j.extend_from_slice(&((seg.len() + 2) as u16).to_be_bytes());
+            j.extend(seg);
+            j.extend_from_slice(&[0xff, 0xda, 0, 2]);
+            j
+        };
+        assert_eq!(exif_orientation(&jpeg(false, 6)), 6);
+        assert_eq!(exif_orientation(&jpeg(true, 8)), 8);
+        assert_eq!(exif_orientation(&[0xff, 0xd8, 0xff, 0xda, 0, 2]), 1);
+        assert_eq!(exif_orientation(b"\x89PNG"), 1);
+        assert_eq!(flip_method(6), "clockwise");
+        assert_eq!(flip_method(8), "counterclockwise");
+        let p = pipeline("/tmp/a b.jpg", 6, (1280, 720));
+        assert!(p.contains("videoflip method=clockwise"), "{p}");
+        assert!(p.contains("videoscale add-borders=true"), "{p}");
+        assert!(
+            p.contains("width=1280,height=720,pixel-aspect-ratio=1/1"),
+            "{p}"
+        );
+    }
+}

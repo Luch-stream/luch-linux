@@ -379,6 +379,7 @@ pub fn session() -> (Session, Ends, mpsc::UnboundedReceiver<Value>) {
                 last_sent: None,
                 asked: None,
                 force: false,
+                extra: serde_json::Map::new(),
             },
         },
         srx,
@@ -394,9 +395,38 @@ pub struct Teller {
     last_sent: Option<Instant>,
     asked: Option<Instant>,
     force: bool,
+    /// Told with every state from now on: `tracks` and `sel`, a photo's `photo_index` and `photos`.
+    extra: serde_json::Map<String, Value>,
 }
 
 impl Teller {
+    /// Adds `k` to every state told from now on (Null removes it); the next state is told even if the same.
+    pub fn with(&mut self, k: &str, v: Value) {
+        if v.is_null() {
+            self.extra.remove(k);
+        } else {
+            self.extra.insert(k.to_string(), v);
+        }
+        self.force = true;
+    }
+
+    /// Tells the last state again now, with what `with` added since (a choice made that the TV does not echo).
+    pub fn again(&mut self) {
+        let Some(state) = self.last["state"].as_str().map(String::from) else {
+            return;
+        };
+        if state == "stopped" {
+            return;
+        }
+        self.force = true;
+        let (pos, dur, rate) = (
+            self.last["pos"].as_f64().unwrap_or(0.0),
+            self.last["dur"].as_f64(),
+            self.last["rate"].as_f64().unwrap_or(0.0),
+        );
+        self.tell(&state, pos, dur, rate);
+    }
+
     /// We just asked the TV something: the next state is told even if it looks the same (a short seek, "do":
     /// "state"), and what follows is "by" the sender.
     pub fn asked(&mut self) {
@@ -432,8 +462,11 @@ impl Teller {
         } else {
             "receiver"
         };
-        let v = json!({"t": "media_state", "state": state, "pos": pos, "dur": dur, "rate": rate,
+        let mut v = json!({"t": "media_state", "state": state, "pos": pos, "dur": dur, "rate": rate,
                        "live": dur.is_none() && !matches!(state, "loading" | "error"), "by": by});
+        for (k, x) in &self.extra {
+            v[k] = x.clone();
+        }
         self.send(v);
     }
 
@@ -441,6 +474,16 @@ impl Teller {
     /// "replaced" (something else plays there now) or "gone" (the TV went away).
     pub fn stopped(&mut self, reason: &str) {
         self.send(json!({"t": "media_state", "state": "stopped", "reason": reason}));
+    }
+
+    /// The end, with what the TV said of it in words (`detail`), when it said anything.
+    pub fn stopped_because(&mut self, reason: &str, detail: &str) {
+        if detail.is_empty() {
+            return self.stopped(reason);
+        }
+        self.send(
+            json!({"t": "media_state", "state": "stopped", "reason": reason, "detail": detail}),
+        );
     }
 
     pub fn error(&mut self, detail: &str) {

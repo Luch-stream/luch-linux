@@ -1151,9 +1151,9 @@ impl Screen {
         mut asks: Asks,
         keyframe: impl Fn(),
         stats: Stats,
-    ) -> String {
+    ) -> End {
         let Some(data) = self.data.take() else {
-            return "the session ran already".into();
+            return End::new("error", "the session ran already");
         };
         let (rd, mut wr) = data.into_split();
         // One writer for the picture's connection, whole packets in order; the loop never waits on the network.
@@ -1163,7 +1163,10 @@ impl Screen {
             let gone = gone.clone();
             tokio::spawn(async move {
                 while let Some(p) = wrx.recv().await {
-                    let ok = tokio::time::timeout(Duration::from_secs(2), wr.write_all(&p)).await;
+                    // 2 s, and a second a megabyte more for a large picture (a still's I_PCM IDR).
+                    let wait =
+                        Duration::from_secs(2) + Duration::from_millis(p.len() as u64 / 1000);
+                    let ok = tokio::time::timeout(wait, wr.write_all(&p)).await;
                     if !matches!(ok, Ok(Ok(()))) {
                         gone.store(true, Ordering::Relaxed);
                         break;
@@ -1193,12 +1196,14 @@ impl Screen {
         let mut cbuf = [0u8; 128];
         let mut n = Numbers::new();
         let mut events = self.events.take();
+        // The device's last event other than a keyframe request: what it said before it ended.
+        let mut last_event: Option<String> = None;
         let why = loop {
             tokio::select! {
                 f = frames.recv() => {
                     let Some(f) = f else {
                         self.teardown().await;
-                        break "the picture ended".to_string();
+                        break End::new("sender", "the picture ended");
                     };
                     let Some(p) = packer.pack(&f.data) else { continue };
                     let mut time = picture_time(&self.clock, f.at, lead);
@@ -1234,7 +1239,7 @@ impl Screen {
                 _ = beat.tick(), if started.is_some() => {
                     let _ = wtx.try_send(heartbeat().to_vec());
                     if gone.load(Ordering::Relaxed) {
-                        break "the device stopped taking the picture".to_string();
+                        break End::new("error", "the device stopped taking the picture (the network or the device stalled)");
                     }
                 }
                 _ = feedback.tick() => {
@@ -1244,7 +1249,7 @@ impl Screen {
                             n.feedback_failed += 1;
                             eprintln!("[luchd] {}: /feedback answered {}", self.name, r.code());
                         }
-                        Err(e) => break format!("the device went away: {e}"),
+                        Err(e) => break End::new("gone", &format!("the device went away: {e}")),
                     }
                 }
                 c = recv_pcm(&mut pcm) => match c {
@@ -1285,18 +1290,26 @@ impl Screen {
                             n.asked_idr += 1;
                             keyframe();
                         }
-                        Some(other) => eprintln!("[luchd] {}: AirPlay event {other}", self.name),
+                        Some(other) => {
+                            eprintln!("[luchd] {}: AirPlay event {other}", self.name);
+                            last_event = Some(other.to_string());
+                        }
                         None => {}
                     }
                 }
                 _ = &mut closed => {
-                    break "the device ended the mirroring".to_string();
+                    // On the TV's remote, or another sender took it over.
+                    let detail = match &last_event {
+                        Some(e) => format!("the device ended the mirroring (it said {e})"),
+                        None => "the device ended the mirroring (on its remote, or another device took it over)".into(),
+                    };
+                    break End::new("receiver", &detail);
                 }
                 a = asks.recv() => match a {
                     Some((Ask::Stop, reply)) => {
                         self.teardown().await;
                         let _ = reply.send(Ok(json!({})));
-                        break "stopped".to_string();
+                        break End::new("sender", "stopped");
                     }
                     Some((Ask::Volume(v), reply)) => {
                         if let Some(l) = v["level"].as_f64() {
@@ -1314,7 +1327,7 @@ impl Screen {
                     }
                     None => {
                         self.teardown().await;
-                        break "stopped".to_string();
+                        break End::new("sender", "stopped");
                     }
                 },
             }
@@ -1324,6 +1337,113 @@ impl Screen {
         closed.abort();
         let _ = tokio::time::timeout(Duration::from_secs(1), writer).await;
         why
+    }
+}
+
+/// How long a link made before the first picture is used as it is; an older one is made again (a device may close an
+/// idle connection while the person is still choosing a window in the portal's dialog).
+const FRESH: Duration = Duration::from_secs(15);
+
+/// A mirroring session that starts at the first picture: the screen-sharing dialog may take the person a while, and a
+/// device shown nothing for long gives up. Until then a stop (and the end of the pictures) ends it without a session;
+/// `link`, made when it was asked for (so a pairing to do is said at once), is used when still fresh, else `relink`
+/// makes another. `o.size`, the size the encoder was set up for, is the size the device is told.
+#[allow(clippy::too_many_arguments)]
+pub async fn serve<L, F>(
+    t: Target,
+    mut link: Option<(Link, Instant)>,
+    relink: L,
+    o: Options,
+    mut frames: mpsc::Receiver<Frame>,
+    pcm: Option<mpsc::Receiver<Chunk>>,
+    mut asks: Asks,
+    keyframe: impl Fn(),
+    stats: Stats,
+) -> End
+where
+    L: FnOnce() -> F,
+    F: std::future::Future<Output = Result<Link, String>>,
+{
+    let first = loop {
+        tokio::select! {
+            f = frames.recv() => match f {
+                Some(f) => break f,
+                None => return End::new("sender", "the picture ended before it began"),
+            },
+            a = asks.recv() => match a {
+                Some((Ask::Stop, reply)) => {
+                    let _ = reply.send(Ok(json!({})));
+                    return End::new("sender", "stopped");
+                }
+                Some((Ask::Volume(_), reply)) => {
+                    let _ = reply.send(Err("the picture has not started yet".into()));
+                }
+                None => return End::new("sender", "stopped"),
+            },
+        }
+    };
+    let link = match link.take() {
+        Some((l, at)) if at.elapsed() < FRESH => l,
+        _ => match relink().await {
+            Ok(l) => l,
+            Err(e) => return End::new("error", &e),
+        },
+    };
+    let mut s = match Screen::start(&t, link, &o).await {
+        Ok(s) => s,
+        Err(e) => return End::new("error", &e.to_string()),
+    };
+    if let Some(size) = o.size {
+        s.size = size;
+    }
+    eprintln!(
+        "[luchd] {}: AirPlay mirroring ({}, {}x{} on a {}x{} screen, {}, {} ms ahead)",
+        t.name,
+        s.how,
+        s.size.0,
+        s.size.1,
+        s.canvas.width,
+        s.canvas.height,
+        s.codec.mime(),
+        s.latency.video_ms,
+    );
+    let (tx, rx) = mpsc::channel(4);
+    let _ = tx.send(first).await;
+    tokio::spawn(async move {
+        while let Some(f) = frames.recv().await {
+            if tx.send(f).await.is_err() {
+                break;
+            }
+        }
+    });
+    s.run(rx, pcm, asks, keyframe, stats).await
+}
+
+/// Why a session ended, as a receiver's `stop` says it: `reason` "sender" (we stopped it), "receiver" (the device or
+/// the person at it ended it), "gone" (the device went away) or "error"; `detail` in words.
+#[derive(Clone, Debug, PartialEq)]
+pub struct End {
+    pub reason: &'static str,
+    pub detail: String,
+}
+
+impl End {
+    pub fn new(reason: &'static str, detail: &str) -> End {
+        End {
+            reason,
+            detail: detail.to_string(),
+        }
+    }
+
+    /// A failure to tell (`MirrorFailed`), not an end someone chose.
+    pub fn failed(&self) -> bool {
+        matches!(self.reason, "gone" | "error")
+    }
+}
+
+impl std::fmt::Display for End {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.detail)
     }
 }
 

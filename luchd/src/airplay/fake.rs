@@ -54,6 +54,9 @@ pub struct Config {
     pub lose: Option<u64>,
     /// A TV that mirrors and plays links (features 0, 1, 7, 9, 48, 49), else a speaker.
     pub tv: bool,
+    /// A TV that takes a mirroring session only with the sound's SETUP (455 to one without streams), and RECORD
+    /// only once the streams are set up.
+    pub media_first: bool,
 }
 
 impl Default for Config {
@@ -65,6 +68,7 @@ impl Default for Config {
             busy: false,
             lose: Some(5),
             tv: false,
+            media_first: false,
         }
     }
 }
@@ -104,6 +108,10 @@ pub struct Log {
     /// The play queue's commands, opened, and the link's bytes as the TV fetched them (status, body).
     pub commands: Vec<Plist>,
     pub fetched: Vec<(u16, Vec<u8>)>,
+    /// When the first SETUP came.
+    pub first_setup: Option<Instant>,
+    /// The events connection's, for a test to say something on it.
+    pub events: Option<tokio::sync::mpsc::UnboundedSender<Plist>>,
 }
 
 pub struct Fake {
@@ -114,6 +122,13 @@ pub struct Fake {
 }
 
 impl Fake {
+    /// Sends `e` on the last events connection, as the device would.
+    pub fn event(&self, e: Plist) {
+        if let Some(tx) = &self.log.lock().unwrap().events {
+            let _ = tx.send(e);
+        }
+    }
+
     pub async fn start(cfg: Config) -> Fake {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
@@ -334,6 +349,11 @@ impl Conn {
                     "SETUP before pairing sealed the connection"
                 );
                 let p = plist::decode(&m.body).expect("SETUP with a binary plist");
+                self.log
+                    .lock()
+                    .unwrap()
+                    .first_setup
+                    .get_or_insert_with(Instant::now);
                 let kind = p
                     .get("streams")
                     .and_then(Plist::as_array)
@@ -379,20 +399,40 @@ impl Conn {
                     };
                     ports.1 = st.get("controlPort").and_then(Plist::as_u64).unwrap() as u16;
                     self.log.lock().unwrap().setup_stream = Some(p.clone());
+                    // Media first: the session's keys come with the sound's SETUP.
+                    let mut answer = Vec::new();
+                    if let Some(tp) = p.get("timingPort").and_then(Plist::as_u64) {
+                        for k in [
+                            "deviceID",
+                            "sessionUUID",
+                            "timingProtocol",
+                            "isScreenMirroringSession",
+                        ] {
+                            assert!(p.get(k).is_some(), "a media-first SETUP without {k}");
+                        }
+                        ports.0 = tp as u16;
+                        self.log.lock().unwrap().setup_session = Some(p.clone());
+                        let ev = self.events().await;
+                        answer.push(("eventPort".to_string(), Plist::from(ev as u64)));
+                    }
                     let (data, control, _) = self.media(peer, *ports, Some(shk)).await;
-                    ok(plist::encode(&Plist::dict([(
-                        "streams",
+                    answer.push((
+                        "streams".into(),
                         Plist::Array(vec![Plist::dict([
                             ("type", 96u64.into()),
                             ("dataPort", (data as u64).into()),
                             ("controlPort", (control as u64).into()),
                         ])]),
-                    )])))
+                    ));
+                    ok(plist::encode(&Plist::Dict(answer)))
                 } else {
                     for k in ["deviceID", "sessionUUID", "timingPort", "timingProtocol"] {
                         assert!(p.get(k).is_some(), "a session SETUP without {k}");
                     }
                     if p.get("isScreenMirroringSession").and_then(Plist::as_bool) == Some(true) {
+                        if self.cfg.media_first {
+                            return (455, Vec::new(), Vec::new(), None);
+                        }
                         for k in ["sourceVersion", "macAddress", "osBuildVersion", "name"] {
                             assert!(p.get(k).is_some(), "a mirroring SETUP without {k}");
                         }
@@ -431,6 +471,11 @@ impl Conn {
                 ok(Vec::new())
             }
             ("RECORD", _) if self.cfg.busy => (453, Vec::new(), Vec::new(), None),
+            ("RECORD", _)
+                if self.cfg.media_first && self.log.lock().unwrap().setup_video.is_none() =>
+            {
+                (455, Vec::new(), Vec::new(), None)
+            }
             ("RECORD", _) => ok(Vec::new()),
             ("SET_PARAMETER", _) => {
                 self.log
@@ -475,6 +520,7 @@ impl Conn {
         let port = l.local_addr().unwrap().port();
         let (secret, log) = (self.secret.clone().unwrap(), self.log.clone());
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Plist>();
+        self.log.lock().unwrap().events = Some(tx.clone());
         self.events = Some(tx);
         let first = if self.cfg.tv {
             plist::encode(&Plist::dict([("type", "forceKeyFrame".into())]))

@@ -39,6 +39,12 @@ const BPLIST: &str = "application/x-apple-binary-plist";
 /// What is said when a photo has to go another way: the device has no `/photo`, or refused it.
 pub const NO_PHOTO: &str = "it shows no photos by link";
 
+/// Why a track cannot be chosen: AirPlay tells a sender no tracks (`playbackInfo` has none), and its play queue picks
+/// one only by naming a rendition of an HLS playlist; a file's tracks are the TV player's own.
+pub const NO_TRACKS: &str =
+    "this AirPlay TV lets a sender choose subtitles and sound tracks only in an HLS stream: \
+choose them with the TV's remote";
+
 /// A CMTime of `secs`, as the play queue takes times.
 pub fn cmtime(secs: f64) -> Plist {
     Plist::dict([
@@ -168,6 +174,7 @@ pub async fn play(
     link: Link,
     m: Media,
     http: &reqwest::Client,
+    photo: Option<Vec<u8>>,
 ) -> Result<(tv::Session, mpsc::UnboundedReceiver<Value>), Fail> {
     let features = link.features(t);
     let queue = super::has(features, super::F_VIDEO_V2);
@@ -177,7 +184,11 @@ pub async fn play(
         if !super::has(features, super::F_PHOTO) {
             return Err(Fail::Other(NO_PHOTO.into()));
         }
-        p.photo(&m, http).await?;
+        // Only a JPEG goes as it is; anything else is shown by mirroring it.
+        match photo.filter(|b| b.starts_with(&[0xff, 0xd8])) {
+            Some(b) => p.photo(&b).await?,
+            None => return Err(Fail::Other(NO_PHOTO.into())),
+        }
         Way::Photo
     } else if queue {
         match p.queue(t, row, &m).await {
@@ -198,6 +209,11 @@ pub async fn play(
         return Err(Fail::Other("it plays no videos by link, only sound".into()));
     };
     let (s, mut ends, states) = tv::session();
+    // An HLS stream's tracks can be chosen (by naming its renditions); a file's cannot: none are told for it.
+    if matches!(way, Way::Queue { .. }) && hls(&m) {
+        p.renditions = fetch_renditions(http, &m.url).await;
+        ends.tell.with("tracks", tracks_json(&p.renditions));
+    }
     ends.tell.asked();
     ends.tell.tell(
         match way {
@@ -233,6 +249,118 @@ struct Player {
     dur: Option<f64>,
     level: f64,
     feedback: bool,
+    /// The HLS playlist's renditions (`#EXT-X-MEDIA`), what tracks can be chosen from; none for a file.
+    renditions: Vec<Rendition>,
+    /// The ids chosen ("audio", "sub").
+    selected: serde_json::Map<String, Value>,
+    /// What the TV said of the end, in words, for the `stopped` state.
+    detail: String,
+}
+
+/// A sound or subtitle rendition of an HLS master playlist: the play queue selects it by its name, language and
+/// place among those of its kind (`selectedMediaArray`, dart_cast).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Rendition {
+    /// "audio" or "sub".
+    pub kind: &'static str,
+    pub index: usize,
+    pub name: String,
+    pub lang: String,
+}
+
+impl Rendition {
+    pub fn id(&self) -> String {
+        format!(
+            "{}{}",
+            if self.kind == "audio" { "a" } else { "s" },
+            self.index
+        )
+    }
+
+    /// The `selectedMediaArray` entry that picks it.
+    pub fn option(&self) -> Plist {
+        Plist::dict([
+            (
+                "MediaSelectionOptionsMediaType",
+                (if self.kind == "audio" { "soun" } else { "sbtl" }).into(),
+            ),
+            ("MediaSelectionOptionsName", self.name.as_str().into()),
+            (
+                "MediaSelectionOptionsExtendedLanguageTag",
+                self.lang.as_str().into(),
+            ),
+            (
+                "MediaSelectionOptionsLanguageCode",
+                self.lang.as_str().into(),
+            ),
+            (
+                "MediaSelectionOptionsPersistentID",
+                (self.index as u64).into(),
+            ),
+            (
+                "MediaSelectionOptionsTaggedMediaCharacteristics",
+                Plist::Array(Vec::new()),
+            ),
+        ])
+    }
+}
+
+/// The sound and subtitle renditions an HLS master playlist names, in its order.
+pub fn renditions(playlist: &str) -> Vec<Rendition> {
+    let attr = |line: &str, k: &str| -> Option<String> {
+        let at = line.find(&format!("{k}="))? + k.len() + 1;
+        let rest = &line[at..];
+        Some(match rest.strip_prefix('"') {
+            Some(q) => q.split('"').next().unwrap_or("").to_string(),
+            None => rest.split(',').next().unwrap_or("").to_string(),
+        })
+    };
+    let (mut audio, mut subs) = (0, 0);
+    let mut out = Vec::new();
+    for line in playlist.lines().map(str::trim) {
+        let Some(l) = line.strip_prefix("#EXT-X-MEDIA:") else {
+            continue;
+        };
+        let (kind, n) = match attr(l, "TYPE").as_deref() {
+            Some("AUDIO") => ("audio", &mut audio),
+            Some("SUBTITLES") => ("sub", &mut subs),
+            _ => continue,
+        };
+        out.push(Rendition {
+            kind,
+            index: *n,
+            name: attr(l, "NAME").unwrap_or_default(),
+            lang: attr(l, "LANGUAGE").unwrap_or_default(),
+        });
+        *n += 1;
+    }
+    out
+}
+
+/// The renditions of the HLS playlist at `url`: none when it cannot be read (or is a media playlist).
+async fn fetch_renditions(http: &reqwest::Client, url: &str) -> Vec<Rendition> {
+    let Ok(r) = http.get(url).timeout(Duration::from_secs(5)).send().await else {
+        return Vec::new();
+    };
+    match r.text().await {
+        Ok(t) if t.len() < 1 << 20 => renditions(&t),
+        _ => Vec::new(),
+    }
+}
+
+/// `media_state`'s `tracks` of these renditions, or Null when there are none to choose from.
+fn tracks_json(r: &[Rendition]) -> Value {
+    let list = |kind: &str| -> Vec<Value> {
+        r.iter()
+            .filter(|x| x.kind == kind)
+            .map(|x| json!({"id": x.id(), "lang": x.lang, "label": x.name}))
+            .collect()
+    };
+    let (a, s) = (list("audio"), list("sub"));
+    if a.is_empty() && s.is_empty() {
+        return Value::Null;
+    }
+    json!({"audio": a, "sub": s})
 }
 
 impl Player {
@@ -254,6 +382,9 @@ impl Player {
             dur: None,
             level: 50.0,
             feedback: false,
+            renditions: Vec::new(),
+            selected: serde_json::Map::new(),
+            detail: String::new(),
         })
     }
 
@@ -403,17 +534,7 @@ impl Player {
     }
 
     /// `PUT /photo` with the picture's JPEG bytes.
-    async fn photo(&mut self, m: &Media, http: &reqwest::Client) -> Result<(), Fail> {
-        let bytes = http
-            .get(&m.url)
-            .timeout(Duration::from_secs(20))
-            .send()
-            .await
-            .and_then(|r| r.error_for_status())
-            .map_err(other)?
-            .bytes()
-            .await
-            .map_err(other)?;
+    async fn photo(&mut self, bytes: &[u8]) -> Result<(), Fail> {
         if !bytes.starts_with(&[0xff, 0xd8]) {
             return Err(Fail::Other(NO_PHOTO.into()));
         }
@@ -423,7 +544,7 @@ impl Player {
         ];
         let r = self
             .rtsp
-            .request("PUT", Some("/photo"), &h, Some("image/jpeg"), &bytes)
+            .request("PUT", Some("/photo"), &h, Some("image/jpeg"), bytes)
             .await?;
         if r.code() != 200 {
             return Err(Fail::Other(NO_PHOTO.into()));
@@ -479,9 +600,7 @@ impl Player {
                 self.ask_info().await;
                 return Ok(json!({}));
             }
-            "sub" | "audio" => {
-                return Err("choose subtitles and sound tracks with the TV's remote".into())
-            }
+            "sub" | "audio" => return Err(NO_TRACKS.into()),
             d => return Err(format!("unknown media command {d}")),
         };
         let pos = match c["do"].as_str() {
@@ -549,6 +668,54 @@ impl Player {
         }
     }
 
+    /// `{"do":"sub","id":"s1"|null}` or `{"do":"audio","id":"a0"}`: the rendition named to the TV's player.
+    async fn select(&mut self, c: &Value, tell: &mut tv::Teller) -> Result<Value, String> {
+        let kind = if c["do"] == "audio" { "audio" } else { "sub" };
+        if self.renditions.iter().all(|r| r.kind != kind) {
+            return Err(NO_TRACKS.into());
+        }
+        let picked = match c["id"].as_str() {
+            None | Some("off") if kind == "sub" => None,
+            Some(id) => Some(
+                self.renditions
+                    .iter()
+                    .find(|r| r.kind == kind && r.id() == id)
+                    .cloned()
+                    .ok_or_else(|| format!("no track {id}"))?,
+            ),
+            None => return Err("audio needs an id".into()),
+        };
+        // The other kind's choice stays as it is: the array names every selection the item should have.
+        let mut sel = self.selected.clone();
+        sel.insert(
+            kind.to_string(),
+            picked.as_ref().map_or(Value::Null, |r| json!(r.id())),
+        );
+        let options: Vec<Plist> = self
+            .renditions
+            .iter()
+            .filter(|r| sel.get(r.kind).and_then(Value::as_str) == Some(r.id().as_str()))
+            .map(Rendition::option)
+            .collect();
+        let code = self
+            .command(&Plist::dict([
+                ("type", "setProperty".into()),
+                ("property", "selectedMediaArray".into()),
+                ("value", Plist::Array(options)),
+                ("item", Plist::dict([("uuid", self.item.as_str().into())])),
+            ]))
+            .await
+            .map_err(|e| e.to_string())?;
+        if code != 200 {
+            return Err(format!("the TV answered {code}"));
+        }
+        sel.retain(|_, v| !v.is_null());
+        self.selected = sel.clone();
+        tell.with("sel", Value::Object(sel));
+        tell.again();
+        Ok(json!({}))
+    }
+
     /// Asks the queue's state (`playbackInfo`); its answer comes on the events connection.
     async fn ask_info(&mut self) {
         if let Some(Way::Queue { .. }) = self.way {
@@ -577,7 +744,24 @@ impl Player {
                 Some("ended")
             }
             (Some("notification"), Some("itemFailedToPlayToEnd"), _) => {
-                tell.error("the TV could not play it");
+                // Its words when it gives them (an NSError's description in the notification's parameters).
+                let why = [
+                    "error",
+                    "errorDescription",
+                    "reason",
+                    "localizedDescription",
+                ]
+                .iter()
+                .find_map(|k| {
+                    pget(k)
+                        .and_then(Plist::as_str)
+                        .or_else(|| pget(k)?.get("description")?.as_str())
+                });
+                self.detail = match why {
+                    Some(w) => format!("the TV could not play it: {w}"),
+                    None => "the TV could not play it".into(),
+                };
+                tell.error(&self.detail);
                 Some("receiver")
             }
             (Some("playbackState"), name, _) => {
@@ -624,6 +808,10 @@ impl Player {
                     self.tell(tell, "ended", d, d, None);
                     return Some("ended");
                 }
+                self.detail = match reason {
+                    Some(r) if !r.is_empty() => format!("the TV stopped it ({r})"),
+                    _ => "the TV stopped it (on its remote, or another device took it over)".into(),
+                };
                 return Some("receiver");
             }
             _ => {}
@@ -639,7 +827,10 @@ impl Player {
             .await
         {
             Ok(r) => r,
-            Err(_) => return Some("gone"),
+            Err(e) => {
+                self.detail = format!("the TV went away: {e}");
+                return Some("gone");
+            }
         };
         let Ok(p) = plist::decode(&r.body) else {
             return None;
@@ -662,7 +853,11 @@ impl Player {
             _ => {
                 *idle += 1;
                 // Nothing loaded for a while after it started: stopped on the TV.
-                (*idle > 5 && self.last.0 != "loading" || *idle > 30).then_some("receiver")
+                let gone = *idle > 5 && self.last.0 != "loading" || *idle > 30;
+                if gone {
+                    self.detail = "nothing plays on the TV any more".into();
+                }
+                gone.then_some("receiver")
             }
         }
     }
@@ -770,6 +965,11 @@ impl Player {
                             let _ = reply.send(Ok(json!({})));
                             break "sender";
                         }
+                        Ask::Cmd(c) if matches!(c["do"].as_str(), Some("sub" | "audio")) => {
+                            ends.tell.asked();
+                            let r = self.select(&c, &mut ends.tell).await;
+                            let _ = reply.send(r);
+                        }
                         Ask::Cmd(c) => {
                             ends.tell.asked();
                             let r = self.cmd(&c).await;
@@ -800,6 +1000,7 @@ impl Player {
                 _ = feedback.tick(), if self.feedback => {
                     if let Err(e) = self.rtsp.request("POST", Some("/feedback"), &[], None, &[]).await {
                         eprintln!("[luchd] {}: {e}", self.name);
+                        self.detail = format!("the TV went away: {e}");
                         break "gone";
                     }
                 }
@@ -819,6 +1020,7 @@ impl Player {
                 e = session::next_event(&mut events) => {
                     let Some(m) = e else {
                         // The events connection closed: the TV ended the session.
+                        self.detail = "the TV ended the session (on its remote, or another device took it over)".into();
                         break "receiver";
                     };
                     let Some(p) = session::event_body(&m) else { continue };
@@ -836,7 +1038,7 @@ impl Player {
                 }
             }
         };
-        ends.tell.stopped(why);
+        ends.tell.stopped_because(why, &self.detail);
     }
 }
 
