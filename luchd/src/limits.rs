@@ -136,6 +136,35 @@ pub fn agree_red(sound: &str, reads: &[bool]) -> bool {
     sound == OPUS && !reads.is_empty() && reads.iter().all(|&r| r)
 }
 
+/// One who hears a group's sound, as far as its format goes.
+#[derive(Clone, Copy, Debug)]
+pub enum Ear<'a> {
+    /// A Luch receiver: the formats it plays (`plays`, best first) and whether it reads copies (`reads_red`).
+    Luch { plays: &'a [&'static str], red: bool },
+    /// An AirPlay device: it takes the sound off the group's tee before it is encoded (airplay/group.rs), so it has
+    /// no say in the format nor in the copies.
+    AirPlay,
+}
+
+/// The sound of a session heard by `ears` (the first one's order decides): its one format (`agree`, Opus when no
+/// Luch receiver hears it) and whether its packets carry copies (`agree_red`, over the receivers that play that
+/// format; the others go without sound).
+pub fn agree_group(ears: &[Ear]) -> (&'static str, bool) {
+    let luch = || {
+        ears.iter().filter_map(|e| match e {
+            Ear::Luch { plays, red } => Some((*plays, *red)),
+            Ear::AirPlay => None,
+        })
+    };
+    let lists: Vec<&[&'static str]> = luch().map(|(plays, _)| plays).collect();
+    let sound = agree(&lists).unwrap_or(OPUS);
+    let reads: Vec<bool> = luch()
+        .filter(|(plays, _)| plays.contains(&sound))
+        .map(|(_, red)| red)
+        .collect();
+    (sound, agree_red(sound, &reads))
+}
+
 /// The `audio` part of `start` for a mode, in the receiver's best sound format, or None to send the picture only
 /// (sound off, or a receiver that plays no format luchd sends). "auto": `sync` where the sound cannot be made short
 /// (`audio_lag`), else plain sound.
@@ -237,6 +266,48 @@ mod tests {
             OPUS
         );
         assert_eq!(in_codec(a, OPUS, &plays(&ios)), None);
+    }
+
+    #[test]
+    fn a_mixed_group_agrees_on_one_sound_and_its_copies() {
+        let red = json!({"hw": {"audio": ["audio/opus"], "audio_red": true}});
+        let plain = json!({"hw": {"audio": ["audio/opus"]}});
+        let ios = json!({"hw": {"audio": ["audio/pcm"]}});
+        let (red_plays, plain_plays, ios_plays) = (plays(&red), plays(&plain), plays(&ios));
+        fn luch<'a>(plays: &'a [&'static str], welcome: &Value) -> Ear<'a> {
+            Ear::Luch {
+                plays,
+                red: reads_red(welcome),
+            }
+        }
+        // A Luch receiver with copies, one without, and an AirPlay speaker: Opus for both receivers, no copies (one
+        // would not read them); the speaker changes neither, it takes the sound before the encoder.
+        let mixed = [luch(&red_plays, &red), luch(&plain_plays, &plain), Ear::AirPlay];
+        assert_eq!(agree_group(&mixed), (OPUS, false));
+        assert_eq!(agree_group(&mixed[..2]), (OPUS, false));
+        // Without the receiver that reads none, the copies go; the speaker still has no say.
+        assert_eq!(
+            agree_group(&[luch(&red_plays, &red), Ear::AirPlay]),
+            (OPUS, true)
+        );
+        assert_eq!(
+            agree_group(&[Ear::AirPlay, luch(&red_plays, &red)]),
+            (OPUS, true)
+        );
+        // The iOS app leads: PCM, which leaves no room for copies; the receiver with copies plays no PCM and goes
+        // without sound, the speaker plays on.
+        assert_eq!(
+            agree_group(&[luch(&ios_plays, &ios), luch(&red_plays, &red), Ear::AirPlay]),
+            (PCM, false)
+        );
+        // One that plays nothing of the agreed format is not asked about copies: it goes without sound.
+        assert_eq!(
+            agree_group(&[luch(&red_plays, &red), luch(&ios_plays, &ios)]),
+            (OPUS, true)
+        );
+        // AirPlay devices alone: this computer's own copy is Opus, without copies.
+        assert_eq!(agree_group(&[Ear::AirPlay, Ear::AirPlay]), (OPUS, false));
+        assert_eq!(agree_group(&[]), (OPUS, false));
     }
 
     #[test]

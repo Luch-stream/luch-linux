@@ -3289,21 +3289,29 @@ async fn start_mirror(
         None => codec,
     };
     // The sound is one stream too: in a format every receiver with sound plays (PCM for the iOS app, which has no
-    // Opus). One that plays none of it goes without sound, and says so here.
+    // Opus), with copies of earlier frames when all of them read them. One that plays none of it goes without sound,
+    // and says so here; AirPlay speakers take it before it is encoded and have no say (limits::agree_group).
     let mut group = group;
     let target_plays = sound_formats(&r.name, id, &welcome);
     let primary_sound = group.as_ref().is_none_or(|g| g.primary.audio()) && audio.is_some();
-    let sound = {
-        let mut lists: Vec<&[&'static str]> = Vec::new();
+    let (sound, red) = {
+        let mut ears = Vec::new();
         if primary_sound {
-            lists.push(&target_plays);
+            ears.push(limits::Ear::Luch {
+                plays: &target_plays,
+                red: limits::reads_red(&welcome),
+            });
         }
         for m in group.iter().flat_map(|g| &g.members) {
             if m.who.audio() && m.audio.is_some() {
-                lists.push(&m.plays);
+                ears.push(limits::Ear::Luch {
+                    plays: &m.plays,
+                    red: m.red,
+                });
             }
         }
-        limits::agree(&lists).unwrap_or(limits::OPUS)
+        ears.extend(group.iter().flat_map(|g| &g.speakers).map(|_| limits::Ear::AirPlay));
+        limits::agree_group(&ears)
     };
     let audio = match limits::in_codec(audio.clone(), sound, &target_plays) {
         None if primary_sound => {
@@ -3322,19 +3330,6 @@ async fn start_mirror(
             );
         }
     }
-    // Copies of earlier frames in each sound packet, when everyone who hears it reads them: one stream for all.
-    let red = {
-        let mut reads = Vec::new();
-        if primary_sound && audio.is_some() {
-            reads.push(limits::reads_red(&welcome));
-        }
-        for m in group.iter().flat_map(|g| &g.members) {
-            if m.who.audio() && m.audio.is_some() {
-                reads.push(m.red);
-            }
-        }
-        limits::agree_red(sound, &reads)
-    };
     let (left_tx, mut left_rx) = mpsc::unbounded_channel::<String>();
     let gid = group.as_ref().map(|g| g.id.clone());
     let target = mirror::Target {
@@ -4348,6 +4343,7 @@ async fn start_airplay_group(
         }
     });
     let (left, mut left_rx) = mpsc::unbounded_channel::<String>();
+    let (sound, red) = limits::agree_group(&vec![limits::Ear::AirPlay; ids.len()]);
     let t = mirror::Target {
         name: host.to_string(),
         address: std::net::Ipv4Addr::LOCALHOST,
@@ -4363,8 +4359,8 @@ async fn start_airplay_group(
         kbps: 0,
         audio: limits::start_audio("on", &Value::Null, mirror::AUDIO_FRAME_MS),
         // The devices take the sound off the group's tee before it is encoded; this computer's own copy is Opus.
-        sound: limits::OPUS,
-        red: false,
+        sound,
+        red,
         audio_only: true,
         virtual_scale: 1.0,
         input: None,
