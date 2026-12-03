@@ -267,7 +267,28 @@ function crackles(x) {
   steps.forEach((d, i) => { if (Math.abs(wrap(d - med)) > 0.05) events.push(`phase ${d.toFixed(3)} at ${i} ms`); });
   const worstPhase = steps.reduce((w, d) => Math.max(w, Math.abs(wrap(d - med))), 0);
   fits.forEach((f, i) => { if (20 * Math.log10(f.amp / amp) < -1) events.push(`dip at ${i} ms`); });
-  return {events, blocks: fits.length, worstPhase};
+  // As luch-latency's: a click is a sample the tone's own course does not lead to (x[n+1] − 2cos(w)·x[n] + x[n−1]) by
+  // more than −30 dB of the tone; a gap is the tone 20 dB down for 1 ms blocks, soft when no click is at its edges.
+  // (A fade or a stretch moves the phase and the level without a click.) Times in ms from the sound's start.
+  const c2 = 2 * Math.cos(w), clicks = [], gaps = [], ms = n => (n - first) / 48;
+  for (let n = first + 48000; n < x.length - 961; n++) {
+    if (Math.abs(x[n + 1] - c2 * x[n] + x[n - 1]) / amp > 0.03) {
+      if (!clicks.length || ms(n) - clicks[clicks.length - 1] >= 10) clicks.push(ms(n));
+    }
+  }
+  let from = null;
+  for (let b = first + 48000; b + 48 <= x.length - 960; b += 48) {
+    let e = 0;
+    for (let i = b; i < b + 48; i++) e += x[i] * x[i];
+    const quiet = Math.sqrt(e / 48) < amp / Math.SQRT2 * 0.1;
+    if (quiet && from === null) from = b;
+    if (!quiet && from !== null) {
+      const at = ms(from), to = ms(b);
+      gaps.push({at, ms: to - at, soft: !clicks.some(k => Math.abs(k - at) < 5 || Math.abs(k - to) < 5)});
+      from = null;
+    }
+  }
+  return {events, blocks: fits.length, worstPhase, clicks, gaps};
 }
 
 test('a steady network: the tone untouched, at a short wait', () => {
@@ -275,8 +296,10 @@ test('a steady network: the tone untouched, at a short wait', () => {
   const c = crackles(out);
   assert.deepEqual(c.events, [], JSON.stringify(stats));
   assert.ok(c.blocks > 3500);
-  assert.ok(stats.audio_ms_p50 < 12, JSON.stringify(stats));
-  // The audio thread sees arrivals a block (2.7 ms) at a time: now and then one is a little late at the start.
+  // The audio thread sees arrivals a block (2.7 ms) at a time: now and then one is a little late at the start. It is
+  // waited for (the sound stretched a period, 10 to 15 ms), not dropped, and the regulator takes that up at 0.1 %: the
+  // wait stays a period over the target for a few seconds. (Before, the packet was concealed and dropped.)
+  assert.ok(stats.target_ms < 12 && stats.audio_ms_p50 < stats.target_ms + 15, JSON.stringify(stats));
   assert.ok(stats.plc <= 3, JSON.stringify(stats));
 });
 
@@ -345,7 +368,7 @@ test('PCM sent four frames at once, each send up to 9 ms late: nothing late, not
   }
 });
 
-test('a late packet that recurs is held: concealed only until the regulator has reached the new wait', () => {
+test('a late packet that recurs is covered: concealed only until the regulator has reached the new wait', () => {
   // One packet a second 7 ms later than the rest, by hand on the fake audio thread: 30 concealed in 30 s before.
   const run = secs => {
     const {p, context} = playout(), rand = rng(17), pending = [];
@@ -366,7 +389,8 @@ test('a late packet that recurs is held: concealed only until the regulator has 
   };
   const early = run(15), all = run(30);
   assert.ok(all.plc <= 8 && all.plc === early.plc, `${JSON.stringify(early)} ${JSON.stringify(all)}`);
-  assert.ok(all.target_ms < 16, JSON.stringify(all));   // the quantile, 5 ms held at most, a frame and 2 ms
+  // Its lateness is in every other half-second slot: in their 95th percentile, as NetEq's. A frame and 2 ms more.
+  assert.ok(all.target_ms < 17, JSON.stringify(all));
 });
 
 // Stalls of 80 to 250 ms every 5 to 20 s until `secs`, seeded, as [from, to] µs: Wi-Fi as a Mac's was on real runs.
@@ -376,34 +400,26 @@ function stallsOf(secs, seed) {
   return v;
 }
 
-// The first stall runs the sound dry; its length is then held as a late packet's lateness is, so the stalls after it
-// that are no longer play through: no underrun, no click. The wait covers the longest stall of the last minute and
-// little more, and falls a minute after it. Before, every stall ran it dry and it started again at a few ms.
+// A stall is stretched over (a period at a time) as long as the concealment lasts (90 ms), what comes after it played
+// and the delay it added caught up by leaving periods out. Only a longer one runs the sound dry, faded. No click
+// anywhere, every gap soft, and the wait stays low: the 30 ms cap, a frame, 2 ms (and the copies' wait). Before
+// (December 2026), each stall's length was held for a minute: up to 250 ms of delay.
 for (const [ms, red] of [[5, false], [5, true], [10, false], [20, false]]) {
-  test(`${ms} ms packets${red ? ' with copies' : ''} through Wi-Fi that stalls: dry once, then played through`, () => {
-    const st = stallsOf(90, 23), SECS = 240, len = s => s[1] - s[0];
-    // Only a stall longer than any in the minute before may run the sound dry, or click.
-    const record = i => st.slice(0, i).every(p => st[i][1] - p[1] > 60e6 || len(p) < len(st[i]));
-    const inRecord = t => st.some((s, i) => record(i) && t > s[0] && t < s[1] + 300e3);
-    const last = st[st.length - 1];
-    const held = st.filter(s => last[1] - s[1] < 60e6).reduce((a, b) => len(b) > len(a) ? b : a);
-    const marks = [last[1] + 1e6, held[1] + 59e6, (SECS - 0.01) * 1e6], at = [0, 0, 0], dry = [];
+  test(`${ms} ms packets${red ? ' with copies' : ''} through Wi-Fi that stalls: no click, a low wait`, () => {
+    const st = stallsOf(90, 23), SECS = 120, len = s => s[1] - s[0];
+    const dry = [];
     let runs = 0;
     const {out, stats} = play(SECS, {ms, red, netMs: 4, jitterMs: 0.25, ppm: 50, stalls: st, watch: (now, p) => {
       if (p.stats.underruns > runs) { runs = p.stats.underruns; dry.push(now); }
-      marks.forEach((m, k) => { if (Math.abs(now - m) < 1400) at[k] = p.target / 1000; });
     }});
-    const c = crackles(out);
-    // The detector's blocks are 1 ms from a second after the sound began.
-    const first = out.findIndex(v => Math.abs(v) > 0.05) / 48;
-    const strayClicks = c.events.filter(e => !inRecord((first + 1000 + +e.split(' at ')[1].split(' ')[0]) * 1000));
-    const name = `${JSON.stringify(stats)} target ${at.map(t => t.toFixed(1))} dry at ${dry} stray ${strayClicks}`;
-    assert.deepEqual(dry.filter(t => !inRecord(t)), [], name);
-    assert.ok(stats.underruns <= st.filter((s, i) => record(i)).length, name);
-    assert.deepEqual(strayClicks, [], name);
-    assert.ok(at[0] * 1000 > len(held) && at[0] * 1000 < len(held) + ms * 1000 + 15000 + (red ? 20000 : 0), name);
-    assert.ok(at[1] * 1000 > len(held), name);
-    assert.ok(at[2] < at[1] - 50, name);
+    const c = crackles(out), name = `${JSON.stringify(stats)} dry at ${dry} clicks ${c.clicks} gaps ${JSON.stringify(c.gaps)}`;
+    assert.deepEqual(c.clicks, [], name);
+    assert.ok(c.gaps.every(g => g.soft), name);
+    // Dry only in a stall longer than the cap and the concealment.
+    assert.ok(dry.every(t => st.some(s => len(s) > 100e3 && t > s[0] && t < s[1] + 50e3)), name);
+    assert.equal(stats.resyncs, 0, name);
+    assert.ok(stats.target_ms < 30 + ms + 2 + 1 + (red ? 20 : 0), name);
+    assert.ok(stats.audio_ms_p50 < stats.target_ms + 10, name);
   });
 }
 
@@ -415,7 +431,7 @@ test('a new stream (reset) starts the playout over', () => {
   assert.equal(p.playout.queue.size, 0);
 });
 
-test('the detector itself finds a single sample missing, and 2 dB less for 5 ms', () => {
+test('the detector itself finds a single sample missing, 2 dB less for 5 ms, and tells a cut from a fade', () => {
   const x = [];
   for (let i = 0; i < 48000 * 3; i++) x.push(Math.sin(i * 2 * Math.PI * 997 / 48000) * 0.5);
   assert.deepEqual(crackles(x).events, []);
@@ -423,6 +439,16 @@ test('the detector itself finds a single sample missing, and 2 dB less for 5 ms'
   assert.ok(crackles(cut).events.length >= 1, 'one sample gone');
   const dip = x.map((v, i) => i >= 100000 && i < 100240 ? v * 0.79 : v);
   assert.ok(crackles(dip).events.some(e => e.startsWith('dip')), 'a dip');
+  assert.deepEqual(crackles(x).clicks, []);
+  assert.equal(crackles(cut).clicks.length, 1, 'a sample gone is a click');
+  assert.equal(crackles(dip).clicks.length, 1, 'so is a step of 2 dB (in and out within 10 ms: one)');
+  // 20 ms cut out: a hard gap; 20 ms faded out and in over 5 ms each: a soft one, no click.
+  const hole = x.map((v, i) => i >= 100000 && i < 100960 ? 0 : v);
+  const g = crackles(hole);
+  assert.ok(g.clicks.length === 2 && g.gaps.length === 1 && !g.gaps[0].soft, JSON.stringify(g.gaps));
+  const ramp = i => Math.min(1, Math.max(0, Math.abs(i - 100720) - 480) / 240);
+  const f = crackles(x.map((v, i) => v * ramp(i)));
+  assert.ok(f.clicks.length === 0 && f.gaps.length === 1 && f.gaps[0].soft, JSON.stringify(f));
 });
 
 // Heavy loss, with and without jitter, frames sent in pairs: a lost frame with nothing after it here yet (the second
@@ -435,8 +461,10 @@ for (const loss of [0.05, 0.1]) for (const jitterMs of [0, 10]) for (const red o
     const name = `${JSON.stringify(stats)} worst ${c.worstPhase.toFixed(3)} rad, ${c.events.slice(0, 5)}`;
     assert.equal(stats.underruns, 0, name);
     assert.equal(stats.resyncs, 0, name);
-    assert.deepEqual(c.events.filter(e => !e.startsWith('dip')), [], name);
-    assert.ok(c.worstPhase < 0.02, name);
+    // No click, no gap. A wait for a packet that was lost (a stretch, then the loss concealed after all) moves the
+    // phase by up to 0.08 rad over the splice's 2 ms: no step. (Before stretches, it moved less than 0.02 rad.)
+    assert.deepEqual([c.clicks, c.gaps], [[], []], name);
+    assert.ok(c.worstPhase < 0.1, name);
   });
 }
 
@@ -486,16 +514,18 @@ for (const ms of [10, 20, 40]) {
     const c = crackles(out), name = `${JSON.stringify(stats)} worst ${c.worstPhase.toFixed(3)} ${c.events.slice(0, 5)}`;
     assert.equal(stats.underruns + stats.resyncs, 0, name);
     assert.ok(stats.plc > 0, name);
-    // A dip is a concealment past 20 ms (one lost 40 ms packet, two 20 ms ones in a row) fading.
-    assert.deepEqual(c.events.filter(e => !e.startsWith('dip')), [], name);
+    // A dip is a concealment past 30 ms (one lost 40 ms packet, two 20 ms ones in a row) fading; a stretch moves
+    // the phase smoothly. Neither is a click or a gap.
+    assert.deepEqual([c.clicks, c.gaps], [[], []], name);
   });
 
   test(`${ms} ms packets, 2 % lost, with copies: played from the copies, no crackle`, () => {
     const plain = play(30, {ms, loss: 0.02, jitterMs: 2});
     const {out, stats} = play(30, {ms, loss: 0.02, jitterMs: 2, red: true});
     const c = crackles(out), name = `${JSON.stringify(stats)} ${JSON.stringify(plain.stats)} ${c.events.slice(0, 5)}`;
-    // The first loss comes before the wait covers its copy: concealed, and 40 ms of it fade past 20 ms (a dip).
-    assert.deepEqual(c.events.filter(e => ms < 40 || !e.startsWith('dip')), [], name);
+    // The first loss comes before the wait covers its copy: concealed, and the concealment may fade past 30 ms (a
+    // dip), but with no click and no gap.
+    assert.deepEqual([c.clicks, c.gaps], [[], []], name);
     assert.ok(stats.repaired > 30000 / ms * 0.01, name);
     assert.ok(stats.plc * 5 < plain.stats.plc, name);
     assert.equal(stats.underruns + stats.resyncs, 0, name);

@@ -233,35 +233,44 @@ function draw(f) {
 }
 
 // ---- audio: one playout for Opus and PCM, on the audio thread ----
-// The same algorithm as luch-recv's (playout.rs, docs/audio.md): a jitter buffer whose target is the 95th percentile
-// of the packets' lateness over 2 s (packets that come at once counted once), a PI regulator that keeps the wait on it by dropping or repeating one sample now
-// and then (at most 0.1 %, spread over 20 ms), a faded jump beyond 20 ms, and a packet not there in
-// time concealed from the sound before it. Packets come in decoded (Float32, stereo interleaved) with their sequence,
-// pts and nothing else; the arrival is the audio clock's when the worklet gets them.
+// The same algorithm as luch-recv's (playout.rs, docs/audio.md): a jitter buffer whose target is NetEq's (the 95th
+// percentile of each half second's latest packet over 30 s, and of the last 2 s), capped at 30 ms; a PI regulator that
+// keeps the wait on it by dropping or repeating one sample now and then (at most 0.1 %, spread over 20 ms), a period
+// left out (cross-faded) while the sound is late, a stall stretched over a period at a time, and every gain change
+// at most 1/240 a sample: no step. Packets come in decoded (Float32, stereo interleaved) with their sequence, pts and
+// nothing else; the arrival is the audio clock's when the worklet gets them.
 const PLAYOUT = `
 const FRAME = 240, FRAME_US = 5000, CH = 2, KP = 0.1, KI = 0.005, MAX_RATE = 0.001, DEAD_US = 200, HARD_US = 20000,
-  FADE = 144, WINDOW_US = 2e6, TOGETHER_US = 500, QUANTILE = 0.95, MARGIN_US = 2000, FLOOR_RISE = 0.0005, SETTLE_US = 3e5, START = 0.1, STARVE = 8 * FRAME,
-  HISTORY = 4 * FRAME, MIN_LAG = 2 * FRAME, MAX_LAG = 3 * FRAME, MATCH = FRAME, SLIDE = 4, RED_WAIT_FOR_US = 30e6,
-  HOLD_US = 60e6, HOLD_MAX_US = 5000, STALL_MAX_US = 250000;
+  FADE = 240, WINDOW_US = 2e6, TOGETHER_US = 500, QUANTILE = 0.95, MARGIN_US = 2000, FLOOR_RISE = 0.0005, SETTLE_US = 3e5,
+  START = 0.1, STARVE = 18 * FRAME, SPLICE = 96, HISTORY = 4 * FRAME, MIN_LAG = 2 * FRAME, MAX_LAG = 3 * FRAME, MATCH = FRAME,
+  SLIDE = 4, RED_WAIT_FOR_US = 30e6, SLOT_US = 5e5, SLOTS = 60, REBASE_US = 2000, MAX_WAIT_US = 30000, SHRINK = 0.01,
+  ACCEL_EVERY_US = 1e5, ACCEL_FAST_US = 3e4, FAST_US = 5e4, HARD_LATE_US = 1.2e5;
+// The concealment's level after k samples concealed in a row: whole for 30 ms, silent by 90 ms.
+const plcGain = k => Math.max(1 - Math.max(k - 6 * FRAME, 0) / (12 * FRAME), 0);
+// The gain a sample on, heading for want: never more than 1/FADE a sample, so no start, stop or skip is a step.
+const stepGain = (g, want) => want > g ? Math.min(g + 1 / FADE, want) : Math.max(g - 1 / FADE, want);
+const cr = (p0, p1, p2, p3, t) => p1 + 0.5 * t * (p2 - p0 + t * (2 * p0 - 5 * p1 + 4 * p2 - p3 + t * (3 * (p1 - p2) + p3 - p0)));
 // Packets of any length (start.audio.frame_ms, 2.5 to 60 ms; a Mac sends 20): each played whole at its own length,
 // the card still fed 5 ms at a time. nominal: the length of a packet that never came, until one has (frames).
 class Playout {
   constructor(nominal = FRAME) {
-    this.nominal = nominal; this.packet = nominal;
-    this.queue = new Map(); this.next = null; this.lastSeq = null; this.floor = null; this.jitter = [];
-    this.target = 0; this.targetAt = null; this.integral = 0; this.error = 0; this.rate = 0; this.acc = 0;
-    this.slide = 0; this.dir = 0; this.frac = 0;
+    this.nominal = nominal; this.packet = nominal; this.maxWait = MAX_WAIT_US;
+    this.queue = new Map(); this.next = null; this.lastSeq = null; this.floor = null; this.jitter = []; this.slots = [];
+    this.rebase = null; this.target = 0; this.targetAt = null; this.integral = 0; this.error = 0; this.rate = 0; this.acc = 0;
+    this.slide = 0; this.dir = 0; this.frac = 0; this.gain = 0; this.lastAccel = null;
     this.lastCtl = null; this.fifo = []; this.prev = [0, 0]; this.hist = []; this.concealed = 0; this.tail = [];
-    this.fadeIn = false; this.trim = 0; this.redWait = 0; this.lastGap = null; this.fed = null; this.seen = 0; this.holds = [];
-    this.arrival = null;
+    this.trim = 0; this.redWait = 0; this.lastGap = null; this.fed = null; this.seen = 0;
     this.stats = {underruns: 0, overflow_dropped: 0, plc: 0, stretched: 0, late: 0, repaired: 0, dropped: 0,
-                  repeated: 0, resyncs: 0, target_ms: 0, jitter_ms: 0, audio_ms: []};
+                  repeated: 0, resyncs: 0, accelerated: 0, target_ms: 0, jitter_ms: 0, audio_ms: []};
   }
   // seq: u32 from the wire; pts: µs, unwrapped; pcm: the packet's stereo frames; now: µs on the audio clock.
   push(seq, pts, pcm, now) {
     const s = this.lastSeq === null ? seq : this.lastSeq + ((seq - this.lastSeq) | 0);
     if (this.lastSeq !== null && Math.abs(s - this.lastSeq) > 2000) {
-      const stats = this.stats; Object.assign(this, new Playout(this.nominal)); this.stats = stats; stats.resyncs++;
+      // A new stream: what is waiting plays out, fading to silence, before it starts.
+      this.fadeOut();
+      const keep = {stats: this.stats, fifo: this.fifo, prev: this.prev, maxWait: this.maxWait};
+      Object.assign(this, new Playout(this.nominal), keep); this.stats.resyncs++;
       return this.push(seq, pts, pcm, now);
     }
     // seen: the frames that came in their own packets, bit k for lastSeq − k.
@@ -269,13 +278,7 @@ class Playout {
     this.seen = l === null ? 1 : s > l ? (s - l < 32 ? this.seen << (s - l) : 0) | 1 : l - s < 32 ? this.seen | 1 << (l - s) : this.seen;
     this.lastSeq = l === null ? s : Math.max(l, s);
     const late = this.next !== null && s < this.next;
-    // The packets that came at once: when, how many, the sound they brought (µs), how long nothing came before them
-    // and how much of that the arrival before brought sound for.
-    const len = pcm.length / CH * 1e6 / 48000, a = this.arrival;
-    this.arrival = a && Math.abs(now - a.at) < TOGETHER_US
-      ? {...a, at: now, packets: a.packets + 1, sound: a.sound + len}
-      : {at: now, packets: 1, sound: len, quiet: a ? now - a.at : 0, covered: a ? a.sound : 0};
-    this.measure(pts, now, late, len);
+    this.measure(pts, now);
     if (late) { this.stats.late++; return; }
     this.queue.set(s, {pts, arrival: now, pcm, copy: false});   // over its copy, if that came first
   }
@@ -294,64 +297,68 @@ class Playout {
     while (this.queue.size > 400) { this.queue.delete(this.first()); this.stats.overflow_dropped++; }
   }
   first() { let m = Infinity; for (const k of this.queue.keys()) if (k < m) m = k; return m; }
-  measure(pts, now, late, len) {
+  measure(pts, now) {
     const lag = now - pts;
     let floor = this.floor ? Math.min(this.floor[0] + FLOOR_RISE * (now - this.floor[1]), lag) : lag;
-    if (this.floor && Math.abs(lag - floor) > 1e6) { this.floor = [lag, now]; this.jitter = []; this.holds = []; return; }
+    if (this.floor && Math.abs(lag - floor) > 1e6) { this.floor = [lag, now]; this.jitter = []; this.slots = []; return; }
+    // A network slower for good (a longer way, a sender that paused): no packet within REBASE_US of the floor for half
+    // a second. The floor goes up to the least of them; else, with the wait capped, every packet would be too late.
+    if (lag - floor > REBASE_US) {
+      if (!this.rebase) this.rebase = [now, lag - floor];
+      else {
+        this.rebase[1] = Math.min(this.rebase[1], lag - floor);
+        if (now - this.rebase[0] >= SLOT_US) {
+          const up = this.rebase[1]; this.rebase = null; floor += up;
+          for (const j of this.jitter) j[1] = Math.max(j[1] - up, 0);
+          for (const w of this.slots) w[1] = Math.max(w[1] - up, 0);
+        }
+      }
+    } else this.rebase = null;
     this.floor = [floor, now];
+    const late = lag - floor;
     // Packets that come at once (frames sent together, a burst, all those the audio thread got between two render
     // quanta) are one arrival, as late as its first: counted one by one, those right behind it would push it out of the
     // quantile.
     const last = this.jitter[this.jitter.length - 1];
-    if (last && now - last[0] < TOGETHER_US) { last[0] = now; last[1] = Math.max(last[1], lag - floor); }
-    else this.jitter.push([now, lag - floor]);
+    if (last && now - last[0] < TOGETHER_US) { last[0] = now; last[1] = Math.max(last[1], late); }
+    else this.jitter.push([now, late]);
     while (now - this.jitter[0][0] > WINDOW_US) this.jitter.shift();
     const j = this.jitter.map(x => x[1]).sort((a, b) => a - b);
     const q = j[Math.round((j.length - 1) * QUANTILE)];
-    // A packet that came after its turn: its lateness is held for a minute (then the target falls 1 ms a second), so
-    // that one that recurs is not concealed every time; only up to 5 ms past the quantile, a long tail is
-    // concealment's.
-    if (late) this.hold(now, Math.min(lag - floor, q + HOLD_MAX_US));
-    // A stall (a Wi-Fi link that stops sending, then sends all it kept at once): several packets together after
-    // nothing came for longer than the sound the last arrival brought, a late packet's hold and a packet (a shorter
-    // one cannot be told from a packet late on its own). The sound ran dry, and those of the burst are not late; but
-    // a stall comes again, as long or less, so its length is held too (up to STALL_MAX_US) and the next ones are
-    // played through: no more than the quiet, nor than the burst's lateness and a packet.
-    const a = this.arrival;
-    if (a && a.packets > 1 && a.quiet - a.covered > q + HOLD_MAX_US + len)
-      this.hold(now, Math.min(this.jitter[this.jitter.length - 1][1] + len, a.quiet, STALL_MAX_US));
-    while (this.holds.length && now - this.holds[0][0] > HOLD_US) this.holds.shift();
-    const held = this.holds.length ? this.holds[0][1] : 0;
+    // As WebRTC's NetEq: each half second's latest, the last 30 s of them, and their 95th percentile (the 4th latest).
+    const w = this.slots[this.slots.length - 1];
+    if (w && now - w[0] < SLOT_US) w[1] = Math.max(w[1], late); else this.slots.push([now, late]);
+    while (this.slots.length > SLOTS) this.slots.shift();
+    const ws = this.slots.map(x => x[1]).sort((a, b) => b - a), slow = ws[SLOTS - 1 - Math.round((SLOTS - 1) * QUANTILE)] ?? 0;
     // While losses come (a copy that came before its frame, in the last 30 s), a lost frame's nearest copy is waited
     // for too.
     const red = this.lastGap !== null && now - this.lastGap < RED_WAIT_FOR_US ? this.redWait : 0;
     // The worklet pulls each frame at its own time on the audio clock, 5 ms apart: the card's cycle is one frame here.
-    // The start waits a tenth of the quantile more: the quantile of its few dozen arrivals is often lower than the
-    // next seconds', and the regulator follows a growing target at 1 ms a second.
-    const want = Math.max(q, held) + FRAME_US + MARGIN_US + red + (this.next === null ? START * q : 0);
-    const shrunk = this.targetAt === null ? 0 : this.target - MAX_RATE * Math.max(0, now - this.targetAt);
+    // The start waits a tenth of the quantile more. Never more than maxWait for the network: a longer stall is
+    // stretched over and caught up, not waited out.
+    const want = Math.min(Math.max(q, slow), this.maxWait) + FRAME_US + MARGIN_US + red + (this.next === null ? START * q : 0);
+    const shrunk = this.targetAt === null ? 0 : this.target - SHRINK * Math.max(0, now - this.targetAt);
     // Until the sound plays there is nothing to keep steady: the target is what this moment wants.
     this.target = this.next === null ? want : Math.max(want, shrunk); this.targetAt = now;
-    this.stats.target_ms = this.target / 1000; this.stats.jitter_ms = q / 1000;
-  }
-  // Holds us of lateness from now on for HOLD_US: each later hold less than the one before (one no more than a
-  // later one's is of no more use), the most at the front.
-  hold(now, us) {
-    while (this.holds.length && this.holds[this.holds.length - 1][1] <= us) this.holds.pop();
-    this.holds.push([now, us]);
+    this.stats.target_ms = this.target / 1000; this.stats.jitter_ms = Math.max(q, slow) / 1000;
   }
   waited(pts, now) { return now - pts - (this.floor ? this.floor[0] + FLOOR_RISE * (now - this.floor[1]) : 0); }
   // The next 5 ms (FRAME stereo frames) into out, at now (µs).
   pull(out, now) {
-    if (this.next === null && !this.start(now)) { out.fill(0); return; }
+    // Stopped: what is left plays out first (it ends in a fade to silence), then the sound may start again.
+    if (this.next === null && (this.fifo.length || !this.start(now))) { this.drain(out); return; }
     while (this.fifo.length < (FRAME + 3) * CH && this.next !== null) this.feed(now);
-    if (this.fifo.length < (FRAME + 2) * CH) {
-      const n = Math.min(this.fifo.length / CH, FRAME); out.fill(0); this.slide = 0; this.frac = 0;
-      for (let i = 0; i < n * CH; i++) out[i] = this.fifo[i] * (1 - Math.floor(i / CH) / Math.max(n, 1));
-      this.fifo = [];
-      return;
-    }
+    if (this.fifo.length < (FRAME + 2) * CH) { this.drain(out); return; }
     this.render(out);
+  }
+  // Ran dry: up to a frame of what is left (an underrun's fade out), then silence.
+  drain(out) {
+    this.slide = 0; this.frac = 0; out.fill(0);
+    const n = Math.min(this.fifo.length, out.length);
+    for (let i = 0; i < n; i++) out[i] = this.fifo[i];
+    this.fifo = this.fifo.length - n < 3 * CH ? [] : this.fifo.slice(n);
+    const last = Math.max(n / CH, 1) - 1;
+    this.prev = [out[last * CH], out[last * CH + 1]];
   }
   start(now) {
     if (!this.jitter.length || now - this.jitter[0][0] < SETTLE_US) return false;
@@ -359,7 +366,8 @@ class Playout {
       const s = this.first(), p = this.queue.get(s), e = this.waited(p.pts, now) - this.target;
       if (e >= p.pcm.length / CH * 1e6 / 48000) { this.queue.delete(s); this.stats.overflow_dropped++; this.fed = s; continue; }
       if (e < 0) return false;
-      this.next = s; this.fadeIn = true; this.trim = Math.floor(e * 48000 / 1e6);
+      // The gain rises from 0; the history before the silence is no sound to go on from.
+      this.next = s; this.trim = Math.floor(e * 48000 / 1e6); this.hist = [];
       this.integral = 0; this.rate = 0; this.lastCtl = null; this.concealed = 0; this.tail = [];
       return true;
     }
@@ -368,7 +376,7 @@ class Playout {
   feed(now) {
     const seq = this.next;
     for (const k of [...this.queue.keys()]) if (k < seq) this.queue.delete(k);
-    let frame, hold = false;
+    let frame, hold = false, plc = null;
     const p = this.queue.get(seq);
     if (p) {
       this.queue.delete(seq);
@@ -376,61 +384,84 @@ class Playout {
       // The start may leave out the first samples: the first heard is that much later in the packet.
       const act = this.regulate(p.pts + this.trim * 1e6 / 48000, now + waiting, len);
       if (act.skip !== undefined) {
-        // Whole packets skipped, and the rest of the error left out of the start of the next one played.
-        this.fadeTail(); this.fadeIn = true;
+        // A cross-fade: the sound before goes on (extrapolated) into the first of the packet played next.
+        this.tail = this.continuation(this.tailLen());
         if (act.skip) { this.trim = act.trim; this.stats.overflow_dropped += act.skip; this.next = seq + act.skip; return; }
         this.trim += act.trim;
       }
-      if (act.silence) { this.fadeTail(); for (let i = 0; i < act.silence * CH; i++) this.fifo.push(0); this.fadeIn = true; }
+      if (act.silence) {
+        const m = this.fadeOut(); this.hist = [];
+        for (let i = 0; i < Math.max(act.silence - m, 0) * CH; i++) this.fifo.push(0);
+      }
       frame = Array.from(p.pcm);
       if (frame.length >= CH) this.packet = frame.length / CH;
       if (p.copy) this.stats.repaired++;
-      this.mend(frame);
       this.concealed = 0;
       this.stats.audio_ms.push((now - p.arrival + waiting) / 1000);
       // The last 2 s of packets.
       while (this.stats.audio_ms.length > Math.max(1, Math.round(2 * 48000 / this.packet))) this.stats.audio_ms.shift();
     } else if (!this.queue.size && this.concealed >= Math.max(STARVE, 2 * this.packet)) {
-      // Nothing for 40 ms (two packets, if longer): faded out; one long packet lost is no underrun.
-      this.stats.underruns++; this.next = null;
+      // Nothing for 90 ms (two packets, if longer): the concealment has faded out; start again at the target.
+      this.stats.underruns++; this.next = null; this.fadeOut();
       return;
     } else {
       this.stats.plc++;
-      // Nothing here and the sound too soon for the target: the packet is late; a stretch of concealment, whole lags
-      // of the sound (a 5 ms frame steps a tone's phase), is played before it. Whatever the packets' length.
-      const short = !this.queue.size && this.error < -FRAME_US / 2;
+      // Nothing at all here: the packet is late (a stall) or lost with nothing after it yet. It is waited for, the
+      // sound stretched a whole period at a time (NetEq's "expand"), and what comes is played, not dropped as late;
+      // what that adds is caught up after by leaving periods out. With packets after it here: concealed and skipped.
+      plc = this.concealed;
       let stretch;
-      [frame, stretch] = this.conceal(short ? -this.error : 0);
+      [frame, stretch] = this.conceal(!this.queue.size);
       this.concealed += frame.length / CH;
-      if (stretch) {
-        this.error += frame.length / CH * 1e6 / 48000; this.stats.stretched++; hold = true;
-      }
+      if (stretch) { this.error += frame.length / CH * 1e6 / 48000; this.stats.stretched++; hold = true; }
     }
     if (!hold) { this.next = seq + 1; this.fed = seq; }
-    for (const v of frame) this.hist.push(v);
+    // What a start or skip leaves out is of the packet's own sound, not of a concealment's.
+    const len = frame.length / CH, from = plc === null ? Math.min(this.trim, Math.max(len - 1, 0)) * CH : 0; this.trim = 0;
+    if (plc === null) this.mend(frame, from);
+    // The history is the sound before any gain.
+    for (let i = from; i < frame.length; i++) this.hist.push(frame[i]);
     if (this.hist.length > HISTORY * CH) this.hist.splice(0, this.hist.length - HISTORY * CH);
-    const len = frame.length / CH, from = Math.min(this.trim, Math.max(len - 1, 0)) * CH; this.trim = 0;
-    if (this.fadeIn) {
-      this.fadeIn = false;
-      for (let i = 0; i < Math.min(FADE, len - from / CH); i++)
-        for (let c = 0; c < CH; c++) frame[from + i * CH + c] *= (i + 1) / (FADE + 1);
+    this.put(frame, from, plc);
+  }
+  // Into the fifo, the gain heading for the concealment's level (plc: samples concealed before) or for 1.
+  put(frame, from, plc) {
+    for (let i = 0; i < (frame.length - from) / CH; i++) {
+      this.gain = stepGain(this.gain, plc === null ? 1 : plcGain(plc + i));
+      for (let c = 0; c < CH; c++) this.fifo.push(frame[from + i * CH + c] * this.gain);
     }
-    for (let i = from; i < frame.length; i++) this.fifo.push(frame[i]);
   }
-  fadeTail() {
-    const waiting = this.fifo.length / CH, k = Math.min(waiting, FADE);
-    for (let i = 0; i < k; i++)
-      for (let c = 0; c < CH; c++) this.fifo[(waiting - k + i) * CH + c] *= 1 - (i + 1) / k;
-    this.tail = [];
+  // The sound goes on (extrapolated) as the gain falls to 0: the samples it took.
+  fadeOut() {
+    const n = Math.ceil(this.gain * FADE), more = this.continuation(n);
+    for (let i = 0; i < n; i++) {
+      this.gain = stepGain(this.gain, 0);
+      for (let c = 0; c < CH; c++) this.fifo.push(more[i * CH + c] * this.gain);
+    }
+    this.gain = 0; this.tail = [];
+    return n;
   }
+  // How much of the sound before a real frame fades into it: 5 ms, 10 ms before packets of 20 ms or more.
+  tailLen() { return Math.min(Math.max(this.packet >> 1, FRAME), 2 * FRAME); }
   // len: the packet's length (µs).
   regulate(pts, at, len) {
     const e = this.waited(pts, at) - this.target;
     this.error = e;
-    if (Math.abs(e) > HARD_US) {
+    if (e > HARD_LATE_US || e < -HARD_US) {
       this.stats.resyncs++; this.integral = 0; this.rate = 0; this.lastCtl = null;
       const k = Math.floor(e / len);
       return e > 0 ? {skip: k, trim: Math.floor((e - k * len) * 48000 / 1e6)} : {silence: Math.floor(-e * 48000 / 1e6)};
+    }
+    // Late by a whole period of the sound or more: one period left out, cross-faded (NetEq's "accelerate"), at most
+    // every 100 ms (30 ms beyond 50 ms late).
+    const every = e > FAST_US ? ACCEL_FAST_US : ACCEL_EVERY_US;
+    if (e > MIN_LAG * 1e6 / 48000 + MARGIN_US / 2 && (this.lastAccel === null || at - this.lastAccel >= every)) {
+      const l = this.lag(), lag = l === null ? 0 : Math.round(l);
+      if (l !== null && e > lag * 1e6 / 48000 + MARGIN_US / 2) {
+        this.lastAccel = at; this.stats.accelerated++; this.integral = 0; this.rate = 0; this.lastCtl = null;
+        const n = Math.max(Math.round(len * 48000 / 1e6), 1), cut = this.trim + lag;
+        return cut < n ? {skip: 0, trim: lag} : {skip: Math.floor(cut / n), trim: cut % n};
+      }
     }
     const dt = this.lastCtl === null ? 0 : Math.min(Math.max((at - this.lastCtl) / 1e6, 0), 1);
     this.lastCtl = at;
@@ -440,32 +471,41 @@ class Playout {
     this.rate = Math.min(Math.max(prop + KI * this.integral, -MAX_RATE), MAX_RATE);
     return {};
   }
-  mend(frame) {
+  // A real frame after a concealment or a skip: the sound before goes on over its first half, then fades into it.
+  mend(frame, from) {
     if (!this.tail.length) return;
-    const n = Math.min(this.tail.length / CH, frame.length / CH), hold = n >> 1;
+    const n = Math.floor(Math.min(this.tail.length, frame.length - from) / CH), hold = n >> 1;
     for (let i = 0; i < n; i++) {
       const g = Math.max(i + 1 - hold, 0) / (n - hold + 1);
-      for (let c = 0; c < CH; c++) frame[i * CH + c] = this.tail[i * CH + c] * (1 - g) + frame[i * CH + c] * g;
+      for (let c = 0; c < CH; c++) frame[from + i * CH + c] = this.tail[i * CH + c] * (1 - g) + frame[from + i * CH + c] * g;
     }
     this.tail = [];
   }
-  // A packet that never came, as long as the last one. short: µs the sound is early; if a whole lag is no more than
-  // twice that, the stretch is a whole lag long. [the frame, whether it is a stretch]
-  conceal(short = 0) {
-    const h = this.hist, len = h.length / CH, packet = this.packet;
-    this.tail = [];
-    if (len < MAX_LAG + MATCH) return [new Array(packet * CH).fill(0), false];
+  // A packet that never came, from the sound before it. expand: nothing else is here, so it is a stretch of a whole
+  // period in place of a packet (the packet still to come). [the frame, whether it is a stretch]
+  conceal(expand) {
+    const lag = this.lag(), stretch = expand && lag !== null, n = stretch ? Math.round(lag) : this.packet;
+    this.splice(lag);
+    const ext = this.extrapolate(lag, n + this.tailLen());
+    this.tail = ext.slice(n * CH);
+    return [ext.slice(0, n * CH), stretch];
+  }
+  // The lag (10 to 15 ms) whose past best matches the last 5 ms of the history, to a twentieth of a sample; null
+  // while the history is shorter.
+  lag() {
+    const h = this.hist, len = h.length / CH;
+    if (len < MAX_LAG + MATCH) return null;
     const mono = i => h[i * CH] + h[i * CH + 1];
-    // The latest samples count most; the lag to a fraction of a sample from the peak's neighbours.
-    const scores = [];
-    for (let l = MIN_LAG; l <= Math.min(MAX_LAG, len - MATCH); l++) {
+    const score = y => {
       let xy = 0, yy = 0;
       for (let i = len - MATCH; i < len; i++) {
-        const w = ((i + MATCH + 1 - len) / MATCH) ** 2, y = mono(i - l);
-        xy += w * mono(i) * y; yy += w * y * y;
+        const w = ((i + MATCH + 1 - len) / MATCH) ** 2, v = y(i);
+        xy += w * mono(i) * v; yy += w * v * v;
       }
-      scores.push(yy > 0 ? xy / Math.sqrt(yy) : 0);
-    }
+      return yy > 0 ? xy / Math.sqrt(yy) : 0;
+    };
+    const last = Math.min(MAX_LAG, len - MATCH), scores = [];
+    for (let l = MIN_LAG; l <= last; l++) scores.push(score(i => mono(i - l)));
     let k = 0;
     for (let i = 1; i < scores.length; i++) if (scores[i] > scores[k]) k = i;
     let frac = 0;
@@ -473,31 +513,53 @@ class Playout {
       const a = scores[k - 1], b = scores[k], c = scores[k + 1], d = a - 2 * b + c;
       if (d < 0) frac = Math.min(Math.max(0.5 * (a - c) / d, -0.5), 0.5);
     }
-    const lag = MIN_LAG + k + frac;
-    const stretch = short && Math.round(lag) * 1e6 / 48000 <= 2 * short, n = stretch ? Math.round(lag) : packet;
-    const frame = new Array(n * CH).fill(0);
-    // Whole for 20 ms concealed in a row, then down to silence by 60 ms (k: frames concealed before).
-    const gain = k => Math.max(1 - Math.max(k - 4 * FRAME, 0) / (8 * FRAME), 0);
-    const g0 = gain(this.concealed), g1 = gain(this.concealed + n);
-    // The continuation the next real frame fades in from: 10 ms after packets of 20 ms or more, whose decoder takes
-    // longer to come back after a gap.
-    const tail = Math.min(Math.max(packet >> 1, FRAME), 2 * FRAME);
-    const sig = h.slice();
-    for (let i = 0; i < n + tail; i++) {
-      const x = len + i - lag, j = Math.floor(x), t = x - j;
+    const at = x => { const j = Math.floor(x); return cr(mono(j - 1), mono(j), mono(j + 1), mono(Math.min(j + 2, len - 1)), x - j); };
+    const rough = MIN_LAG + k + frac;
+    let best = rough, top = -Infinity;
+    for (let d = -10; d <= 10; d++) {
+      const l = Math.min(Math.max(rough + d * 0.05, MIN_LAG), last - 2), s = score(i => at(i - l));
+      if (s > top) { top = s; best = l; }
+    }
+    return best;
+  }
+  // n stereo frames that go on from the history (the fifo's tail spliced into them first).
+  continuation(n) { const lag = this.lag(); this.splice(lag); return this.extrapolate(lag, n); }
+  // The last SPLICE samples of the history and of the fifo (not heard yet) blend into the sound one lag before them,
+  // which the continuation goes on from (as G.711 Appendix I overlaps the last quarter period): no step where it starts.
+  splice(lag) {
+    if (lag === null) return;
+    const h = this.hist, len = h.length / CH, fl = this.fifo.length / CH;
+    const k = Math.min(SPLICE, fl, Math.max(len - Math.floor(lag) - 3, 0));
+    for (let i = 0; i < k; i++) {
+      const w = (i + 1) / (k + 1), x = len - k + i - lag, j = Math.floor(x), t = x - j;
       for (let c = 0; c < CH; c++) {
-        const at = n => sig[Math.min(n, len + i - 1) * CH + c];
-        const p0 = at(j - 1), p1 = at(j), p2 = at(j + 1), p3 = at(j + 2);
-        sig.push(p1 + 0.5 * t * (p2 - p0 + t * (2 * p0 - 5 * p1 + 4 * p2 - p3 + t * (3 * (p1 - p2) + p3 - p0))));
+        const v = cr(h[(j - 1) * CH + c], h[j * CH + c], h[(j + 1) * CH + c], h[(j + 2) * CH + c], t);
+        const a = (len - k + i) * CH + c, f = (fl - k + i) * CH + c;
+        h[a] = h[a] * (1 - w) + v * w;
+        this.fifo[f] = this.fifo[f] * (1 - w) + v * this.gain * w;
       }
     }
-    const ext = sig.slice(len * CH);
-    for (let i = 0; i < n; i++) {
-      const g = g0 + (g1 - g0) * i / n;
-      for (let c = 0; c < CH; c++) frame[i * CH + c] = ext[i * CH + c] * g;
+  }
+  // Each new sample the one lag before it; with no lag (a short history), the history back and forth from its end.
+  extrapolate(lag, n) {
+    const h = this.hist, len = h.length / CH, out = new Array(n * CH);
+    if (lag === null) {
+      for (let i = 0; i < n; i++) {
+        const k = len ? i % (2 * len) : 0, at = k < len ? len - 1 - k : k - len;
+        for (let c = 0; c < CH; c++) out[i * CH + c] = len ? h[at * CH + c] : 0;
+      }
+      return out;
     }
-    this.tail = ext.slice(n * CH).map(v => v * g1);
-    return [frame, stretch];
+    const sig = h.slice();
+    for (let i = 0; i < n; i++) {
+      const x = len + i - lag, j = Math.floor(x), t = x - j;
+      for (let c = 0; c < CH; c++) {
+        const at = m => sig[Math.min(m, len + i - 1) * CH + c];
+        sig.push(cr(at(j - 1), at(j), at(j + 1), at(j + 2), t));
+      }
+    }
+    for (let i = 0; i < n * CH; i++) out[i] = sig[len * CH + i];
+    return out;
   }
   // A dropped or repeated sample is spread over SLIDE frames (20 ms): the fifo read FRAME ± 1/SLIDE a frame.
   render(out) {
