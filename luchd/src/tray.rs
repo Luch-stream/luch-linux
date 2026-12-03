@@ -167,7 +167,12 @@ impl ksni::Tray for Tray {
     fn tool_tip(&self) -> ToolTip {
         ToolTip {
             title: "Luch".into(),
-            description: self.headline(),
+            // The description may hold markup, and receivers name themselves.
+            description: self
+                .headline()
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;"),
             ..Default::default()
         }
     }
@@ -256,6 +261,10 @@ mod tests {
         (tray, asks)
     }
 
+    fn tray_with(name: &str) -> (Tray, mpsc::UnboundedReceiver<Asked>) {
+        tray("en", vec![show("a", name)])
+    }
+
     /// The menu as text: a disabled line in brackets, a separator as "-".
     fn lines(tray: &Tray) -> Vec<String> {
         ksni::Tray::menu(tray)
@@ -334,6 +343,9 @@ mod tests {
         let (tray, _stops) = tray("en", vec![show("a", "my_tv")]);
         assert_eq!(lines(&tray)[0], "[Showing on my__tv]");
         assert_eq!(ksni::Tray::tool_tip(&tray).description, "Showing on my_tv");
+        let (tray, _asked) = tray_with("<b>&</b>");
+        let told = ksni::Tray::tool_tip(&tray).description;
+        assert_eq!(told, "Showing on &lt;b&gt;&amp;&lt;/b&gt;");
     }
 
     /// A tray that only notes who registers with it.
