@@ -818,7 +818,9 @@ async fn twenty_ms_opus_packets_are_played_whole() {
     // The card's file so far, 16-bit stereo after a 44-byte header: the tone up to 100 ms before the end.
     let bytes = std::fs::read(tv.dir.join("played.wav")).unwrap();
     let left: Vec<f64> = bytes[44..]
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|f| i16::from_le_bytes([f[0], f[1]]) as f64 / 32768.0)
         .collect();
     let last = left
