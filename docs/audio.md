@@ -81,8 +81,29 @@ AudioWorklet). It is the same as the Android receiver's group playout (`AudioPla
   - A packet that came after its turn (it was concealed) has its lateness held: the target covers it for 60 s, then
     falls by 1 ms a second. A late one that recurs (a sender's timer that slips, a card's period) is then concealed
     until the regulator has reached the new target, not every time: on a replay with one packet a second 6 ms later
-    than the rest, 30 concealed in 30 s before, at most 6 in the first 15 s and none after. The hold reaches only
-    5 ms past the quantile: a stall or a long tail is concealment's, not a delay kept for a minute.
+    than the rest, 30 concealed in 30 s before, at most 6 in the first 15 s and none after. That hold reaches only
+    5 ms past the quantile: a long tail is concealment's, not a delay kept for a minute.
+  - **A stall is held too.** Wi-Fi (a Mac's, on real runs) stops sending for 40 to 250 ms now and then, sometimes
+    every few seconds, then sends all it kept at once. The sound runs dry, fades out and starts again when the burst
+    comes; and nothing waited for the burst's packets, so they are not late, and nothing was held. The target stayed
+    at the last 2 s's few ms, and every stall after ran it dry again (19 underruns and 91 clicks in 150 s of 20 ms
+    Opus on a real link).
+    - Several packets that come together, after nothing came for longer than the sound the arrival before brought,
+      a late packet's hold and a packet, are a stall. A shorter one cannot be told from a packet late on its own.
+    - Its length is held for 60 s, as a late packet's lateness is: no more than the quiet before the burst, nor than
+      the burst's lateness and a packet (the first one held up may have been sent up to a packet after the stall
+      began, and the next stall may begin just as one is sent). So the first stall runs dry, and those after it as
+      long or shorter play through.
+    - At most 250 ms. Over 15 minutes of pings over that Wi-Fi, stalls were 40 to 80 ms most of the time, one in ten
+      150 ms or more, one in a hundred 250 ms or more (up to 420): those run dry rather than keep the sound that far
+      behind for a minute.
+    - The holds are kept as the most of the last minute's: a long stall is let go a minute after it, even while
+      shorter ones come. Then the target falls at 1 ms a second, as always.
+    - A simulation (5, 10 and 20 ms Opus with copies and without, and PCM; stalls of 80 to 250 ms every 5 to 20 s,
+      4 ms on the way otherwise) ran dry at every stall before (8 in 90 s); now at the first only, with clicks only at
+      the stalls longer than any of the minute before.
+    - What it costs: the wait is the longest stall of the last minute, and while the stalls go on, the sound is that
+      much later than the picture.
   - The target grows at once and shrinks by at most 0.1 % of the time passed. Before the sound starts it is just
     what the moment wants: a one-off then (the card's buffer filled at once) leaves nothing behind.
   - A heap of packets at the start (those that queued in the socket while the sound was set up, read at once) lifts
