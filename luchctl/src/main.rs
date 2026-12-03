@@ -142,6 +142,8 @@ const USAGE: &str = "usage: luchctl [--pick] [list | refresh | find [auto|all|md
        receiver, or with --relay through this computer (a VPN, a login); media: control it, no word: its state
        mirror audio: this computer's sound only, the TV as a speaker showing what plays (its remote's keys control
        the player here); also to an AirPlay speaker, TV, Apple TV or Mac (kind airplay; `volume` and `stop` too);
+       mirror to an Apple TV or an AirPlay 2 TV (LG, Samsung, Sony, Vizio, a Mac) shows the screen there with its
+       sound (LUCH_AIRPLAY_LATENCY=low|normal|wireless|ms); cast plays a file or link on it (the TV fetches it)
        cast also takes PDF, office files, text and code (others through LibreOffice)
        present: shows a PDF or a presentation on the receiver and opens the presenter view here (current and
        next slide, notes, timer; the mouse is a laser pointer, dragging draws, a clicker turns the slides)
@@ -164,7 +166,8 @@ const USAGE: &str = "usage: luchctl [--pick] [list | refresh | find [auto|all|md
        audio, a speaker); interactive keeps the picture as fast as alone, watch delays all alike (rooms, TV walls);
        group add: one more receiver into the group that plays (role: the picture and its sound, or a speaker when
        the group plays sound only); group remove: one out, the others play on, the last one out ends the group;
-       an AirPlay device plays in a group as a speaker (role audio), the first Luch receiver leading it;
+       an AirPlay device plays in a group as a speaker (role audio), the first Luch receiver leading it; a group of
+       AirPlay devices only plays this computer's sound (--source audio), in step with it here;
        offset: a receiver's own correction in ms (positive = later), for its output route; `local`: this computer's
        in-step: while a group plays, this computer's own sound plays as late as the receivers (on by default); its
        screen cannot wait, it is the source";
