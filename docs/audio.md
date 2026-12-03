@@ -78,33 +78,17 @@ AudioWorklet). It is the same as the Android receiver's group playout (`AudioPla
     a cycle before it is heard. The target used to cover one frame: with 5 ms frames each up to 9 ms late, a 10 ms
     card concealed up to 1000 frames in 30 s, depending on its phase. The regulator counts each frame as heard
     after those pulled before it in the cycle.
-  - A packet that came after its turn (it was concealed) has its lateness held: the target covers it for 60 s, then
-    falls by 1 ms a second. A late one that recurs (a sender's timer that slips, a card's period) is then concealed
-    until the regulator has reached the new target, not every time: on a replay with one packet a second 6 ms later
-    than the rest, 30 concealed in 30 s before, at most 6 in the first 15 s and none after. That hold reaches only
-    5 ms past the quantile: a long tail is concealment's, not a delay kept for a minute.
-  - **A stall is held too.** Wi-Fi (a Mac's, on real runs) stops sending for 40 to 250 ms now and then, sometimes
-    every few seconds, then sends all it kept at once. The sound runs dry, fades out and starts again when the burst
-    comes; and nothing waited for the burst's packets, so they are not late, and nothing was held. The target stayed
-    at the last 2 s's few ms, and every stall after ran it dry again (19 underruns and 91 clicks in 150 s of 20 ms
-    Opus on a real link).
-    - Several packets that come together, after nothing came for longer than the sound the arrival before brought,
-      a late packet's hold and a packet, are a stall. A shorter one cannot be told from a packet late on its own.
-    - Its length is held for 60 s, as a late packet's lateness is: no more than the quiet before the burst, nor than
-      the burst's lateness and a packet (the first one held up may have been sent up to a packet after the stall
-      began, and the next stall may begin just as one is sent). So the first stall runs dry, and those after it as
-      long or shorter play through.
-    - At most 250 ms. Over 15 minutes of pings over that Wi-Fi, stalls were 40 to 80 ms most of the time, one in ten
-      150 ms or more, one in a hundred 250 ms or more (up to 420): those run dry rather than keep the sound that far
-      behind for a minute.
-    - The holds are kept as the most of the last minute's: a long stall is let go a minute after it, even while
-      shorter ones come. Then the target falls at 1 ms a second, as always.
-    - A simulation (5, 10 and 20 ms Opus with copies and without, and PCM; stalls of 80 to 250 ms every 5 to 20 s,
-      4 ms on the way otherwise) ran dry at every stall before (8 in 90 s); now at the first only, with clicks only at
-      the stalls longer than any of the minute before.
-    - What it costs: the wait is the longest stall of the last minute, and while the stalls go on, the sound is that
-      much later than the picture.
-  - The target grows at once and shrinks by at most 0.1 % of the time passed. Before the sound starts it is just
+  - The target also covers the 95th percentile of each half second's latest packet over the last 30 s, as WebRTC's
+    NetEq keeps it (the 4th latest of 60 slots): a late packet or a stall that recurs is covered for 30 s, then
+    leaves the quantile. Never more than 30 ms of either (`--audio-wait`): what a longer stall would need is stretched
+    over and caught up rather than waited out (below).
+  - Until December 2026 late packets and stalls were held instead: a late packet's lateness (up to 5 ms past the
+    quantile) and a stall's length (up to 250 ms) for a minute. On a Mac's Wi-Fi (stalls of 40 to 80 ms every 0.3 to
+    1.2 s, 150 to 250 ms every 10 to 20 s) that kept the sound 250 to 300 ms behind the picture; before the hold,
+    every stall ran it dry with a click at each end (100 clicks in 150 s).
+  - A floor no packet comes within 2 ms of for half a second goes up to the least of them (a longer way, a sender
+    that paused): with the wait capped, every packet would be too late for it otherwise.
+  - The target grows at once and shrinks by at most 1 % of the time passed. Before the sound starts it is just
     what the moment wants: a one-off then (the card's buffer filled at once) leaves nothing behind.
   - A heap of packets at the start (those that queued in the socket while the sound was set up, read at once) lifts
     nothing: each is less late than the one before, so each lowers the floor it is measured against, and the start
@@ -120,51 +104,34 @@ AudioWorklet). It is the same as the Android receiver's group playout (`AudioPla
     repeat, at most 0.1 %.
   - Each drop or repeat is spread over 20 ms by Catmull-Rom interpolation (the fifo read a quarter sample a frame
     faster or slower), so a pure tone's phase moves 0.007 rad a ms. A sample cut at once would be a 0.13 rad jump.
-  - Beyond 20 ms of error, the playout jumps instead, with 3 ms fades: a skip or a moment of silence.
+  - Later than the target by a period of the sound (10 to 15 ms) and 1 ms, one period is left out, cross-faded from
+    the sound's continuation into the sound a period later (the same, for any steady pitch): NetEq's "accelerate",
+    at most every 100 ms (every 30 ms beyond 50 ms late), 10 to 15 % faster, 30 to 50 % beyond. What a stall left
+    behind is played and caught up within a second, where the regulator's 0.1 % took a minute.
+  - Beyond 120 ms late it skips at once, cross-faded; 20 ms too soon, it fades out and waits in silence.
 - **Concealment.** A packet not there in time is concealed from the sound before it.
+  - With nothing at all here (a stall, or a loss with nothing after it yet), the sound is stretched a whole period
+    at a time (NetEq's "expand") and the packet is still waited for: what comes is played, not dropped as late, and
+    what the stretch added is caught up by the accelerate above. With packets after it here, it was lost: concealed
+    for its length, and skipped (the Opus decoder told of the loss).
   - The concealment repeats the stretch 10 to 15 ms back that best matches the last 5 ms (its latest samples weighted
-    most), the lag taken to a fraction of a sample: a whole number of samples misses a tone's period by up to half a
-    sample, a 0.065 rad step at the splice.
-  - It plays at full level for 20 ms, then fades out by 60 ms, as G.711 Appendix I does.
+    most), the lag taken to a twentieth of a sample: a whole number of samples misses a tone's period by up to half a
+    sample, a 0.065 rad step that a stretch of several periods repeats each period.
+  - The last 2 ms of the sound before it (not heard yet) blend into the sound a period back, which the continuation
+    goes on from, as G.711 Appendix I overlaps the last quarter period: no step where it starts.
+  - It plays at full level for 30 ms, then fades out by 90 ms; then the sound has run dry (an underrun) and starts
+    again at the target when packets come. Over 90 ms nothing passes for the sound.
   - The concealment's continuation is faded into the next real frame over that frame's second half. An Opus decoder
     that missed a packet blends the old sound into its first 2.5 ms.
-  - A packet that comes after its slot is dropped (`late`).
-- **Copies.** A frame that has not come is played from its copy in a later packet (`repaired`), if the copy is there
-  by its time.
-  - A copy is not measured as jitter: it was meant to come late.
-  - While losses come (in the last 30 s a copy came before its frame), the target also covers the wait for the
-    nearest copy: 10 ms with 5 ms frames. Without losses it costs nothing. A gap in the sequence used to count, so on
-    a lossless network a single reordering raised the target by 10 ms for 30 s, only in a stream with copies.
-  - The primary frame, if it comes after its copy, takes the copy's place. A copy of a frame already played or
-    concealed is ignored, also while the sound is stopped after an underrun.
-  - The web receiver decodes Opus in sequence: after a gap, the packets wait for the missing one's copy while one can
-    still come (4 packets with 5 ms frames), and only in a stream that carries copies.
-  - When nothing at all is there and the sound plays sooner than the target, the packet is waited for instead: the
-    wait grows by one whole lag of the concealment, 10 to 15 ms (`stretched`). A 5 ms frame put in would step a tone's
-    phase (997 Hz: 4.99 periods), a whole lag does not.
-  - Only 40 ms of nothing fades the sound out (an underrun).
-- **Frame length.** Senders' frames may be 2.5 to 60 ms (`start.audio.frame_ms`: luchd sends 5, the Mac 20). Each
-  packet is decoded and played whole, at its own length (Opus from its TOC byte, PCM from its size); a packet that
-  never came is as long as the last one. Skips, the start's drop, concealment and `audio_ms` go by the packet's length;
-  the card is still fed 5 ms at a time, and a jump shorter than a packet leaves part of one out. Until December 2026
-  both playouts took every packet for 5 ms: a 20 ms one did not fit, was concealed from silence, and the sound was
-  concealment and jumps (305 concealed, 614 resyncs in 30 s on a real link). After a gap in long frames libopus takes
-  longer to come back (-10 dB off in its first ms after 20 ms frames, -32 dB after 5 ms ones; 40 ms frames stay -20 dB
-  off for a whole packet), so the concealment fades into a packet of 20 ms or more over 10 ms, not 5. Losses are
-  heard more with long frames without copies; with copies the tone stays clean at every length.
-- **Opus** is decoded by libopus itself, opened at run time (`luch-recv/src/opus.rs`). Nothing more to install: it is
-  the library GStreamer's Opus plugin uses.
-  - libopus's own concealment was clean for one lost packet. But with two losses within two packets it fell to near
-    silence, and the packets after came back 10 dB down for tens of ms.
-  - So the playout conceals, and the decoder is given the last packet again, its output unused. That keeps its state
-    in step with the encoder's, and the packets after the gap decode cleanly.
-  - The web receiver decodes with WebCodecs (no concealment there) into the same worklet. There is one worklet for
-    both formats and no AudioBufferSourceNode per frame.
-- **Output.** luch-recv's output thread pushes each 5 ms frame into `appsrc block=true` (one frame of room) in front
-  of the sink with its 20 ms buffer (`--audio-buffer`): the sink sets the pace.
-  - The web page asks for `AudioContext({sampleRate: 48000, latencyHint: 'interactive'})`.
-  - Packets reach the worklet over its MessagePort, transferred, not copied.
-  - A SharedArrayBuffer ring (which needs cross-origin isolation) is not done.
+- **No step.** The gain moves by 1/240 a sample at most: every start, stop, skip and concealment's fade takes 5 ms or
+  more, and every jump is a cross-fade from the sound's continuation, as ALVR's playout does them (it fades out on an
+  underrun, fades in after, and cross-fades an overflow's drain). Before, a start after a run dry faded in over what
+  was left of a packet (a few samples, sometimes: a click), and skips faded over 3 ms.
+- **Mac Wi-Fi, simulated** (`playout::tests::wifi_table`, 150 s, two seeds; arrival to the device, the device's own
+  buffer not counted): 5, 10 and 20 ms Opus, with copies and without, and PCM all play with no click, 8 to 11 gaps,
+  all soft (the 150 to 250 ms stalls), at a p50 of 39 to 52 ms and a p99 of 65 to 72 ms. The hold played at
+  250 to 257 ms; no hold and the old fades at 13 ms with 109 clicks. A cap of 0 plays at about 17 ms with many
+  more gaps; 60 ms at 68 to 78 ms.
 
 ### Stats
 
@@ -176,11 +143,12 @@ counts run from the session's start; the latency covers the last 2 s.
 | `underruns` | times the sound ran dry and faded out |
 | `overflow_dropped` | packets thrown away for being too far ahead: the start's trim, a burst after a stall, a skip |
 | `plc` | frames concealed |
-| `stretched` | of those, the ones the playout waited through (the wait grew a whole lag) |
+| `stretched` | of those, the ones the playout waited through (a stretch of a whole period) |
 | `late` | packets that came after their slot |
 | `repaired` | frames played from a copy in a later packet (the Android receiver's name) |
 | `dropped`, `repeated` | single samples the regulator took out or put in |
-| `resyncs` | jumps beyond 20 ms, and new streams |
+| `resyncs` | jumps beyond 120 ms late or 20 ms soon, and new streams |
+| `accelerated` | periods left out to catch up (luch-recv, web) |
 | `target_ms`, `jitter_ms` | the jitter buffer's target, and the jitter's 95th percentile |
 | `audio_ms_p50`, `audio_ms_p99` | arrival to the device: jitter buffer, decoded sound waiting, the device's buffer |
 
@@ -256,9 +224,10 @@ With copies of earlier frames (Opus, the same recorded packets and losses, read 
 | 10 min: discontinuities, concealed, repaired | 4 (0.4 a minute), 5105, 0 | 0, 20, 3305 |
 | Target, arrival to the card p99 (10 min) | 26.2 ms, 45.7 ms | 33.7 ms, 53.2 ms |
 
-Since late packets are held (above), this network's Pareto tail keeps the target near the top of its quantile plus
-5 ms: over 60 s, concealed 307 (was about 430) without copies and none with them, at a target of 37.5 and 45 ms
-(was 27 and 34.6), arrival to the card p99 58 and 66 ms.
+While late packets were held (until December 2026), this network's Pareto tail kept the target near the top of its
+quantile plus 5 ms: over 60 s, concealed 307 (was about 430) without copies and none with them, at a target of 37.5
+and 45 ms (was 27 and 34.6), arrival to the card p99 58 and 66 ms. Now the half-second slots cover that tail instead,
+up to the 30 ms cap.
 
 Concealed counts frames lost and frames later than the target; repaired ones are both kinds, played from a copy.
 
