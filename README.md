@@ -45,6 +45,7 @@ Measured on an Intel Arrow Lake laptop → XGIMI MoGo 4 Laser over Wi‑Fi, full
 | `luch-latency` | The latency lab: the test pattern, and the analyser of a phone's 240 fps video of both screens ([docs/latency-lab.md](docs/latency-lab.md)). |
 | `gnome-extension/` | GNOME Shell Quick Settings toggle «Luch». |
 | `docs/dbus.md` | D-Bus API reference. |
+| `docs/network.md` | What Luch marks for Wi-Fi's queues, and how to make a router honour it. |
 
 ![luchctl: receivers and live latency](docs/img/luchctl.png)
 
