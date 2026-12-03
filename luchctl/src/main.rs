@@ -669,7 +669,11 @@ async fn run(args: &[String]) -> Result<(), String> {
         ["stats", key @ ..] if key.len() <= 1 => {
             let id = find_id(&p, key.first().copied()).await?;
             loop {
-                println!("{}", stats_line(&p.stats(&id).await.map_err(e)?));
+                let json = p.stats(&id).await.map_err(e)?;
+                println!("{}", stats_line(&json));
+                if let Some(sound) = sound_line(&json) {
+                    println!("  {sound}");
+                }
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             }
         }
@@ -1466,6 +1470,50 @@ fn stats_line(json: &str) -> String {
     )
 }
 
+/// The sound's line from the daemon's Stats JSON (PROTOCOL.md 4, "Sound stats"): how far it trails the picture, its
+/// arrival to the ear, and how the receiver's playout fares. None for a session without sound, or a way that says
+/// nothing of it (Cast Streaming).
+fn sound_line(json: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(json).ok()?;
+    let r = &v["receiver"];
+    let a = &r["audio"];
+    // A receiver that reports the playout says how far the sound trails the picture in audio_after_video_ms, and
+    // audio_latency_ms is arrival to the ear there; an older one meant the trail by audio_latency_ms.
+    let after = match r.get("audio_after_video_ms") {
+        Some(ms) => ms.as_f64(),
+        None if a.is_object() => None,
+        None => r["audio_latency_ms"].as_f64(),
+    };
+    if after.is_none() && !a.is_object() {
+        return None;
+    }
+    let n = |x: &serde_json::Value| x.as_f64().map(|f| format!("{f}")).unwrap_or("–".into());
+    let mut parts = Vec::new();
+    if let Some(ms) = after {
+        parts.push(format!("{ms} ms after the picture"));
+    }
+    if a.is_object() {
+        parts.push(format!(
+            "to the ear {} ms (p99 {} ms) · D {} ms",
+            n(&a["audio_ms_p50"]),
+            n(&a["audio_ms_p99"]),
+            n(&a["target_ms"])
+        ));
+        parts.push(format!(
+            "underruns {} overflow {} plc {} late {} · dropped {} repeated {} ({} ppm) · resyncs {}",
+            n(&a["underruns"]),
+            n(&a["overflow_dropped"]),
+            n(&a["plc"]),
+            n(&a["late"]),
+            n(&a["dropped"]),
+            n(&a["repeated"]),
+            n(&a["rate_ppm"]),
+            n(&a["resyncs"])
+        ));
+    }
+    Some(format!("sound: {}", parts.join(" | ")))
+}
+
 fn draw(rows: &[ReceiverRow], stats: &[(usize, String)], note: &str) {
     print!("\x1b[2J\x1b[H"); // clear screen, cursor home
     println!("Luch — receivers on the LAN\n");
@@ -1509,7 +1557,12 @@ async fn tui(p: &Luch1Proxy<'_>) -> zbus::Result<()> {
     loop {
         let mut stats = Vec::new();
         for (i, r) in rows.iter().enumerate().filter(|(_, r)| r.7) {
-            stats.push((i, stats_line(&p.stats(&r.0).await?)));
+            let json = p.stats(&r.0).await?;
+            let line = match sound_line(&json) {
+                Some(sound) => format!("{}\n      {sound}", stats_line(&json)),
+                None => stats_line(&json),
+            };
+            stats.push((i, line));
         }
         draw(&rows, &stats, &note);
         tokio::select! {
@@ -2057,6 +2110,34 @@ mod tests {
         assert_eq!(pairing_id(msg), Some("0b6f-tv"));
         assert_eq!(pairing_id("Living room TV refused the connection"), None);
         assert!(pair_code("123456") && !pair_code("Living") && !pair_code("12345"));
+    }
+
+    #[test]
+    fn the_sound_line_reads_the_trail_from_the_new_key_and_the_old_one() {
+        use serde_json::json;
+        // A receiver with the playout's stats: audio_latency_ms is arrival to the ear, not the trail.
+        let new = json!({"sender": {"fps": 60}, "receiver": {"fps": 60, "audio_latency_ms": 31,
+            "audio_after_video_ms": 18, "audio": {"underruns": 0, "overflow_dropped": 0, "plc": 2, "late": 1,
+            "dropped": 3, "repeated": 0, "resyncs": 1, "rate_ppm": 120, "target_ms": 25, "audio_ms_p50": 31,
+            "audio_ms_p99": 44}}});
+        assert_eq!(
+            sound_line(&new.to_string()).unwrap(),
+            "sound: 18 ms after the picture | to the ear 31 ms (p99 44 ms) · D 25 ms | underruns 0 overflow 0 plc 2 \
+             late 1 · dropped 3 repeated 0 (120 ppm) · resyncs 1"
+        );
+        // An older receiver: audio_latency_ms is how far the sound trails the picture, and there is no audio block.
+        let old = json!({"sender": {"fps": 60}, "receiver": {"audio_latency_ms": 120}});
+        assert_eq!(
+            sound_line(&old.to_string()).unwrap(),
+            "sound: 120 ms after the picture"
+        );
+        // luch-recv reports the playout without either key; a session without sound has no line.
+        let recv = json!({"receiver": {"audio": {"audio_ms_p50": 12}}});
+        assert!(sound_line(&recv.to_string())
+            .unwrap()
+            .starts_with("sound: to the ear 12 ms (p99 – ms)"));
+        assert_eq!(sound_line(&json!({"receiver": {"fps": 60}}).to_string()), None);
+        assert_eq!(sound_line("not json"), None);
     }
 
     #[test]
