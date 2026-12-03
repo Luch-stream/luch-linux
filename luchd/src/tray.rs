@@ -35,7 +35,13 @@ pub fn changed() {
 /// Whether an icon belongs here. GNOME has no tray of its own and Luch's menu in its top bar; a Flatpak may not own
 /// the item's bus name, and comes with a widget of its own.
 pub fn wanted(desktop: &str, flatpak: bool) -> bool {
-    !flatpak && !desktop.split(':').any(|d| d.eq_ignore_ascii_case("gnome"))
+    let named: Vec<String> = desktop.split(':').map(str::to_ascii_lowercase).collect();
+    // Budgie and GNOME Flashback call themselves GNOME too, but have a tray and no GNOME Shell.
+    let shell = named.iter().any(|d| d == "gnome")
+        && !named
+            .iter()
+            .any(|d| d == "budgie" || d.starts_with("gnome-flashback"));
+    !flatpak && !shell
 }
 
 /// The menu's words, in the desktop's language.
@@ -437,6 +443,8 @@ mod tests {
     fn gnome_and_flatpak_go_without() {
         assert!(wanted("KDE", false));
         assert!(wanted("", false));
+        assert!(wanted("Budgie:GNOME", false));
+        assert!(wanted("GNOME-Flashback:GNOME", false));
         assert!(!wanted("GNOME", false));
         assert!(!wanted("ubuntu:GNOME", false));
         assert!(!wanted("KDE", true));
