@@ -4,22 +4,32 @@ luchd mirrors the screen to a TV, stick or adapter that has no Luch app but is a
 It is the source side of Wi-Fi Display R1/R2, fed by luchd's own capture and encoder. The TS and RTP are luchd's
 own too: no GStreamer or ffmpeg muxing. Code: `luchd/src/tv/wfd/`.
 
-The sink is reached in one of two ways:
+The sink is reached in one of two ways, both built:
 
 - **MS-MICE** (Miracast over Infrastructure): the sink is on the normal network. It is found as `_display._tcp`
-  over mDNS and invited over TCP 7250. This way is built.
-- **Wi-Fi Direct**: a P2P group with the sink. Built separately; it plugs in through the `Reach` trait (below).
+  over mDNS and invited over TCP 7250.
+- **Wi-Fi Direct**: a P2P group with the sink, the way most TVs do Miracast. The group is made by `luchd/src/p2p/`
+  ([wifi-direct.md](wifi-direct.md)); `p2p/session.rs` hands it to the session as a `Reach` (below).
+
+A TV reached both ways is one row with two Miracast ways, MS-MICE first: it needs no radio change. `Mirror` takes
+MICE then, and Wi-Fi Direct only for a TV the LAN does not reach (or when the Wi-Fi Direct way's own id is named).
 
 ## How a session goes
 
-1. **Found.** Avahi gives the `_display._tcp` instance: the instance name is the sink's name, the TXT
-   `container_id` its stable id (`miracast:<container_id>`). The row's kind is `miracast` and it can do `mirror`
+1. **Found.** Over MICE, Avahi gives the `_display._tcp` instance: the instance name is the sink's name, the TXT
+   `container_id` its stable id (`miracast:<container_id>`). Over Wi-Fi Direct, a search (`luchctl find miracast`)
+   hears the TV's WFD IE; its id is `miracast:<its P2P address>`. The row's kind is `miracast` and it can do `mirror`
    only. When a TV also has Luch or Cast at the same address, those win for mirroring: Luch, then Cast Streaming,
    then Miracast, then DLNA (`tv::RANKING`, [other-tvs.md](other-tvs.md)).
-2. **Invited** (MICE, `mice.rs`). We listen on a free TCP port on the address that reaches the sink. We connect to
-   the sink's 7250 and send SOURCE_READY: our name (UTF-16LE), that RTSP port, and a random 16-byte source id. RTSP
-   is taken only from the sink's address, within 30 s. A sink that closes the 7250 connection instead wants a PIN:
-   see below; luchd remembers that (until it restarts) and goes the secure way at once next time.
+2. **Invited.**
+   - Over Wi-Fi Direct: the group is made first (the TV may ask its person "Allow?"), our RTSP port 7236 is bound on
+     the group's interface as soon as it is up, and the TV connects to it by itself, as our WFD IE (a source,
+     available, RTSP 7236) told it; see "Over Wi-Fi Direct" below.
+   - Over MICE (`mice.rs`): we listen on a free TCP port on the address that reaches the sink, connect to the sink's
+     7250 and send SOURCE_READY: our name (UTF-16LE), that RTSP port, and a random 16-byte source id. A sink that
+     closes the 7250 connection instead wants a PIN: see below; luchd remembers that (until it restarts) and goes the
+     secure way at once next time.
+   - Either way RTSP is taken only from the sink's address, within 30 s.
 3. **RTSP** (`rtsp.rs`). The source speaks first.
    - M1 OPTIONS with `Require: org.wfa.wfd1.0`; the sink's M2 is answered.
    - M3 GET_PARAMETER asks for the R1 names plus `wfd2_video_formats`, `wfd2_audio_codecs` and
@@ -46,9 +56,11 @@ The sink is reached in one of two ways:
      keyframe asked for at once, pictures before it held back.
 6. **End.**
    - From us (`StopMirror`): SET_PARAMETER `wfd_trigger_method: TEARDOWN`, the sink's TEARDOWN (up to 2 s), then
-     STOP_PROJECTION on 7250.
+     STOP_PROJECTION on 7250, or the group removed.
    - From the sink: its TEARDOWN, a closed RTSP connection, or STOP_PROJECTION. The show ends the way a Luch
      receiver's `stop` does.
+   - The link lost (the group gone under the session, the RTSP connection broken): the show ends the same way, and
+     `MirrorFailed` says why ("the Wi-Fi Direct group with Living room TV ended ...").
 
 ## A sink that asks for a PIN
 
@@ -134,13 +146,35 @@ Built into the session, for every sink:
  "uibc_offered": ["GENERIC", "HIDC"], "stream": {"frames": 3600, "idr": 2, "bytes": 48000000, "nulls": 21000, "audio_pes": 6000, "resyncs": 0}}
 ```
 
-## For the Wi-Fi Direct layer: `Reach`
+## Over Wi-Fi Direct
+
+`Mirror(<row>)` for a TV reached only over Wi-Fi Direct returns at once: the group may take a minute while the TV asks
+its person. Until the picture comes the row counts as mirroring (StopMirror ends the attempt, and leaves no group), and
+each step goes out as `MirrorProgress` and in `Stats` (`{"state": "connecting", "step", "say"}`):
+
+| Step | Words | What happens |
+|---|---|---|
+| `looking` | Looking for the TV… | only when the TV was not heard in the last 5 minutes: a 10 s search |
+| `asking` | Asking the TV… | GO negotiation (intent 14 on our network's channel when the radio allows it), or joining the group a TV keeps (Roku) |
+| `allow` | Waiting for Allow on the TV | the TV said "not now", or nothing for 3 s: its "Allow?" is on screen; it has 60 s |
+| `connecting` | Connecting… | the group is up: addresses (ours 192.168.49.1 as the owner), 7236 bound on the group's interface, the TV's address (the owner's, or its lease from us in the neighbour table), its RTSP connection, M1-M7 |
+| `on` | Showing on … | the stream starts as over MICE |
+| `failed` | (the reason) | also `MirrorFailed`; the group is removed and the radio let go |
+
+One TV at a time: the radio has room for one group. From the first step to the group's end, a second Mirror over
+Wi-Fi Direct and Luch's own direct connection (`luchctl direct`) are refused in words. The end: `StopMirror` sends
+the TEARDOWN trigger, waits for the TV's TEARDOWN, and only then removes the group. A group that ends under the
+session (the TV switched off or out of reach; NetworkManager's connection no longer up, looked at twice a second) ends
+the session with why.
+
+The session's side of the link is the `Reach` trait; `p2p::session::Group` implements it for a group that is up:
 
 ```rust
 pub trait Reach: Send {
     fn sink(&self) -> IpAddr;              // the peer's address in the group: RTSP only from it, RTP to it
     fn local(&self) -> IpAddr;             // ours on the group's interface
     fn rtsp_port(&self) -> u16 { 7236 }    // what our WFD IE says
+    fn listener(&mut self) -> Option<TcpListener> { None } // 7236, bound the moment the group was up
     fn invite(&mut self, rtsp: SocketAddr) -> BoxFuture<'_, Result<(), String>>; // nothing to do over P2P
     fn refused(&mut self) -> BoxFuture<'_, String> { pending }  // the sink said no before connecting
     fn gone(&mut self) -> BoxFuture<'_, String>;  // resolves when the group goes away
@@ -148,9 +182,9 @@ pub trait Reach: Send {
 }
 ```
 
-Once a group is up, `tv::wfd::open(Box::new(group), &ours, name)` runs the whole RTSP session and gives an
-`Opened`. `serve(opened, cmd, events)` drives it alongside `mirror::run`, as `start_miracast` in `main.rs` does
-for MICE.
+`tv::wfd::open(Box::new(reach), &ours, name)` runs the RTSP session up to PLAY and gives an `Opened`; on any failure it
+ends the link. `serve(opened, cmd, events)` drives it alongside `mirror::run`, as `MiracastShow` in `main.rs` does
+for both ways.
 
 ## Tested without hardware
 
@@ -187,6 +221,18 @@ for MICE.
   canned frame; a 144 Hz screen paced to 60 (`mirror::tests`).
 - The sender over loopback: a second of 60 fps and sound keeps every timing rule; a restarted capture does not send
   the stream back in time.
+- Over Wi-Fi Direct (`p2p/session_tests.rs`): the fake wpa_supplicant and NetworkManager (`p2p/fake.rs`) glued to the
+  fake sink. When the group is up, the fake TV takes its address on a loopback subnet of the test's own (127.0.n.0/24
+  standing in for 192.168.49.0/24), reads the port and the source role from our WFD IE, and connects from its own
+  address. Whole sessions:
+  - a Samsung-like TV negotiated with, we own the group: steps asking, connecting; M1-M7; the TS taken apart;
+    StopMirror's TEARDOWN, then the group removed and the radio free;
+  - a Roku-like TV that keeps its own group, joined: its TEARDOWN ends the show and the group;
+  - a TV that asks "Allow?" (one prompt, the step said once), then loses the group mid-stream: the session ends with
+    why, and its RTSP connection is closed;
+  - a TV that refuses on its screen: the reason in words, nothing left behind;
+  - one TV at a time, and `luchctl direct` refused while a session is only connecting.
+- One row for a MICE sink heard over Wi-Fi Direct too, MICE first (`p2p/sightings.rs`).
 
 ## Not done
 
@@ -198,7 +244,9 @@ for MICE.
 - The TV's own mode changes (`microsoft_format_change_capability`) are not used.
 - **Mixed rows in GNOME**: `Devices` lists every way with what it does, and `Mirror(<miracast id>)` mirrors over
   Miracast even on a Cast or Luch row; the menu offering that per way comes with the transport menu.
-- **Wi-Fi Direct**: another branch, through `Reach`.
+- **Over Wi-Fi Direct**: no fallback from a failing MICE way to the same TV's Wi-Fi Direct way (name it by its id);
+  the WFD IE's "session available" bit is shown, not used; Roku-like TVs may want a patched wpa_supplicant
+  ([wifi-direct.md](wifi-direct.md#tvs-that-keep-their-own-group-roku)).
 
 ## Real-device test plan
 
@@ -212,11 +260,23 @@ None of this has met real hardware yet. Mirror with `luchctl mirror <id> fast`, 
    Then turn "require PIN" on: the first Mirror must close (logged "refused the invitation"), the PIN dialog
    opens, the PIN on the PC's screen is accepted, and the picture comes. Note whether it shows a picture at all
    with the stream unencrypted, and whatever Windows logs; try a wrong PIN once.
-2. **Samsung TV** (Tizen; MICE where the model has it, or Wi-Fi Direct once built): `samsung-sec`, CBP,
-   `wfd_sec_low_latency_mode on`, the full screen when Multi View is on. Hold a still screen for 60 s: no teardown.
-   Then 5 minutes: no 454.
-3. **LG TV** (webOS): 1080p60 through R2 (`mode` in Stats); the session survives past 45 s; note whether M16 is
-   refused.
+2. **Samsung TV over Wi-Fi Direct** (Tizen, Smart View / Screen Mirroring). First, once, as root, so luchd may choose
+   the channel and intent (without it NetworkManager alone, intent 7):
+   `sudo install -m 644 packaging/wifi-direct/zz-dev.luch.wpa-supplicant.conf /etc/dbus-1/system.d/ && sudo busctl
+   call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ReloadConfig`; the person must be in group
+   `wheel` (or `sudo`). Then `luchctl wifi-direct` (it says "searches through wpa_supplicant"), open screen mirroring
+   on the TV, `luchctl find miracast`, `luchctl mirror <TV> fast`.
+   - luchctl prints Asking the TV…, Waiting for Allow on the TV (answer it), Connecting…; picture within ~5 s of
+     Allow. Note the time from Mirror to picture.
+   - `samsung-sec`, CBP, `wfd_sec_low_latency_mode on`, the full screen when Multi View is on. Hold a still screen for
+     60 s: no teardown. Then 5 minutes: no 454.
+   - `luchctl stop`: the TV leaves the mirroring screen, and `iw dev` / `nmcli connection show --active` show no
+     `p2p-wlan0-*` / `Luch Miracast:` within seconds.
+   - Switch the TV off mid-stream: within ~1 s luchd logs "the Wi-Fi Direct group with ... ended", GNOME tells it.
+   - Deny on the TV: "refused this computer (Deny on the TV)", nothing left up.
+3. **LG TV** (webOS) over Wi-Fi Direct, the same steps: LG often owns the group and hands out addresses in the
+   handshake (`role` client in the `p2p: up` log line). 1080p60 through R2 (`mode` in Stats); the session survives
+   past 45 s; note whether M16 is refused.
 4. **Latency lab**: the flashing box on the laptop and the TV in one 240 fps shot, as for Luch
    (luch-latency notes). Count frames from the laptop's flash to the TV's.
    - Run once at the default lead of 100 ms, then with `LUCH_WFD_LEAD_MS=50` and `30`, and with

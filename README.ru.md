@@ -73,6 +73,9 @@ luchd по HTTPS (см. `docs/dbus.ru.md`), примите локальный с
 куда не поставить Android-приёмник. Возможность довериться сертификату зависит от браузера ТВ.
 Видео, звук и фото можно
 и *отправить* (cast): приёмник играет их сам, в их собственном качестве, как Chromecast (см. **Использование**).
+ТВ и адаптеры с Miracast тоже показывают экран (`docs/miracast.md`): по Wi-Fi Direct, как это делает большинство ТВ
+(Samsung, LG; находятся через `luchctl find miracast`, в первый раз ТВ спросит «Разрешить?»), или по сети (MS-MICE:
+«Беспроводной дисплей» Windows, некоторые ТВ и адаптеры).
 В планах: режим презентации с экраном докладчика.
 
 ## Как это устроено
@@ -178,6 +181,7 @@ luchctl find                              # mDNS не доходит: все а�
 luchctl add 192.168.1.20                  # приёмник по адресу или QR-ссылке
 luchctl direct "Living room TV"           # общей сети нет: войти в Wi-Fi самого ТВ (с разрешения на ТВ), потом назад
 luchctl wifi-direct                       # может ли этот компьютер достать ТВ с Miracast по Wi-Fi Direct, и если нет, почему
+luchctl find miracast                     # ТВ с Miracast по Wi-Fi Direct (на ТВ должен быть открыт «Screen Mirroring»)
 luchctl mirror                            # режим fast; имя приёмника можно не указывать, если он один
 luchctl mirror "XGIMI MoGo 4 Laser" window # или monitor | window | virtual
 luchctl stats                             # задержка, fps, битрейт в реальном времени
@@ -305,7 +309,9 @@ Flatpak Луча, а после пароля — плагин для Decky Loade
   (Ethernet остаётся) и возвращается, когда сеанс закончится, или по `luchctl direct off`. Нужен NetworkManager.
 - ТВ с Miracast не находятся (`luchctl find miracast`): `luchctl wifi-direct` простыми словами скажет, чего не хватает
   (драйвер без Wi-Fi Direct, iwd, D-Bus-политика wpa_supplicant, файрвол); список проверок в
-  [docs/wifi-direct.md](docs/wifi-direct.md).
+  [docs/wifi-direct.md](docs/wifi-direct.md). Показ на такой ТВ: `luchctl mirror <ТВ>` говорит каждый шаг (Asking the
+  TV…, Waiting for Allow on the TV, Connecting…); так — один ТВ за раз, а Wi-Fi ноутбука остаётся в своей сети, где
+  карта это умеет.
 - `fast` падает с «needs CAP_SYS_ADMIN»: повторите `setcap` (переустановка его сбрасывает).
 - Логи: `journalctl --user -u luchd -f`. `LUCH_PROBE=1` в окружении службы выводит задержку по этапам.
 

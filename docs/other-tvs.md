@@ -59,7 +59,7 @@ Mirroring has its own order, kept in one place (`tv::RANKING`) and given by `Dev
 |---|---|---|
 | 1. Luch | yes | 15-40 ms, everything else too |
 | 2. Cast Streaming | planned | ~150-300 ms, on every Chromecast and Google TV |
-| 3. Miracast | built (MS-MICE; Wi-Fi Direct in another branch) | ~100-250 ms, but few sinks are on the LAN, and Wi-Fi Direct takes the radio |
+| 3. Miracast | built (MS-MICE first, then Wi-Fi Direct) | ~100-250 ms, but few sinks are on the LAN, and Wi-Fi Direct takes the radio |
 | 4. DLNA | not used | a live MPEG-TS "video" plays seconds late |
 | AirPlay | out | FairPlay |
 
@@ -117,15 +117,11 @@ The way Chrome mirrors a tab: an offer/answer over CASTV2, then RTP over UDP, en
 
 ## Miracast
 
-Built over MS-MICE: [miracast.md](miracast.md) has how it works, the sink quirks, the tests and what is left.
-Still planned:
-
-1. **Over Wi-Fi Direct**: NetworkManager's `WifiP2P` device (`StartFind`, peers with WFD IEs, our WFD IEs through
-   `wifi-p2p.wfd-ies`), connect: the TV usually becomes group owner and hands us an address. Test: two
-   `mac80211_hwsim` radios in a Linux VM (Docker Desktop's kernel has no hwsim), wpa_supplicant on both. Once the
-   group is up it is a `tv::wfd::Reach`, and the RTSP session and stream are the ones MICE uses.
-2. Risks: drivers that cannot keep the hotel Wi-Fi and a P2P group at once (the laptop goes offline for the
-   session), TVs that insist on HDCP, the TV's prompt each time. Expect 100-250 ms.
+Built over MS-MICE and over Wi-Fi Direct: [miracast.md](miracast.md) has how it works, the sink quirks, the tests and
+what is left; [wifi-direct.md](wifi-direct.md) the group (wpa_supplicant and NetworkManager, the channel, the TVs that
+ask or keep their own group). A TV both ways is one row and mirrors over MS-MICE, which needs no radio change.
+Risks left for real devices: drivers that cannot keep the Wi-Fi network and a group at once (the laptop goes offline
+for the session), TVs that insist on HDCP, the TV's prompt each time. Expect 100-250 ms.
 
 ## Real-device test plan
 

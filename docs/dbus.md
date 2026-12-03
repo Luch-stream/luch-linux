@@ -47,15 +47,20 @@ Chromecasts and Google TVs (mDNS `_googlecast._tcp` through Avahi, ids `cast:<id
 M-SEARCH for `MediaRenderer:1` at start, every minute and on `Refresh`, ids `dlna:<UDN>`). A TV is one row whatever
 it speaks: the ways that share an address are put together, and the best one names the row and is used, Luch first,
 then Cast, then DLNA. `Devices` tells the kind and every way; the `transport` option of `Cast` picks another one.
-Miracast sinks on the network (MS-MICE, mDNS `_display._tcp`, ids `miracast:<container_id>`) are rows too; they
-only mirror ([miracast.md](miracast.md)).
+Miracast sinks are rows too, and only mirror ([miracast.md](miracast.md)): on the network (MS-MICE, mDNS
+`_display._tcp`, ids `miracast:<container_id>`) and over Wi-Fi Direct (heard by `Find("miracast")`, ids
+`miracast:<its P2P address>`, [wifi-direct.md](wifi-direct.md)). A TV both ways is one row; `Mirror` takes MS-MICE
+then (no radio change), Wi-Fi Direct only when the LAN does not reach it or that way's id is named.
 
 Such a TV plays media and photos (the first picture), with subtitles where it reads them; it cannot show documents
 or open its YouTube app from here (`Connect` fails with `NotSupported`). `Mirror` goes over the TV's best way that
 mirrors (`mirror` in `Devices`: Miracast for now; the `audio` source is not offered there); without one it fails
 with `NotSupported`. A Miracast sink set to ask for a PIN is paired like a Luch receiver: `Mirror` (or `Connect`)
 fails with "... asks for pairing ...", `Pairing` says `"digits": 8`, `Pair(id, pin)` with the 8 digits it shows,
-then `Mirror` again ([miracast.md](miracast.md#a-sink-that-asks-for-a-pin)). Its state comes
+then `Mirror` again ([miracast.md](miracast.md#a-sink-that-asks-for-a-pin)). Over Wi-Fi Direct `Mirror` returns at
+once and the group is made meanwhile (up to a minute while the TV asks "Allow?"): its steps come as `MirrorProgress`,
+a failure as `MirrorFailed`, and the row counts as mirroring (`StopMirror` ends the attempt). One TV at a time that
+way. A cast TV's state comes
 as `media_state` in `MediaState`/`MediaStateChanged` like a Luch receiver's, polled once a second over DLNA. Its
 volume can be set with `SetVolume` while it plays for us.
 
@@ -310,7 +315,8 @@ Stops mirroring and tells the receiver (`stop`). The control channel stays open.
 
 ### `Stats(s id) → s`
 
-Live numbers as JSON, refreshed every second while mirroring, `{}` otherwise:
+Live numbers as JSON, refreshed every second while mirroring, `{}` otherwise. While a show over Wi-Fi Direct makes its
+group: `{"state": "connecting", "way": "wifi-direct", "step", "say"}` (as `MirrorProgress`).
 
 ```json
 {
@@ -554,9 +560,18 @@ extension does, once a login) and call `AnswerQuiet`.
 ### `MirrorFailed(s id, s reason)`
 
 A show ended on an error after `Mirror` had returned, for example the portal refusing the capture or the pipeline not
-linking. `reason` is what luchd writes to its log, in English, fit to show as details. One signal for each receiver
+linking, a Miracast TV over Wi-Fi Direct refusing or not answering, or its group lost mid-show. `reason` is what luchd
+writes to its log, in English, fit to show as details. One signal for each receiver
 that was in the show, after `ReceiversChanged` has reported it gone. It is not sent when a person or the receiver ended
 the show, and it does not replace the error of a call such as `Mirror`.
+
+### `MirrorProgress(s id, s state)`
+
+A show to a Miracast TV over Wi-Fi Direct on its way, between `Mirror` and its picture ([miracast.md](miracast.md#over-wi-fi-direct)).
+`state` is JSON: `{"step": "looking" | "asking" | "allow" | "connecting", "say": the step in words}` ("Looking for the
+TV…", "Asking the TV…", "Waiting for Allow on the TV", "Connecting…"), then `{"step": "on", "say"}` or `{"step":
+"failed", "reason"}`. The same step is in `Stats` meanwhile. luchctl prints the words; the GNOME menu shows them in the
+row and tells the TV's Allow.
 
 ### `ReceiversChanged()`
 

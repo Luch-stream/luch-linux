@@ -2,8 +2,8 @@
 
 Miracast TVs (and other Wi-Fi Display sinks) are reached over Wi-Fi Direct (P2P): the computer and the TV make a
 small Wi-Fi network of their own, a *group*, and the Miracast session (RTSP on TCP 7236, then MPEG-TS over RTP) runs
-inside it. `luchd/src/p2p/` finds those TVs, makes the group and says where it stands; the Miracast session is built
-on top of it. Luch's own direct connection (PROTOCOL.md 4m) joins a group the Luch receiver made as a plain Wi-Fi
+inside it. `luchd/src/p2p/` finds those TVs, makes the group and says where it stands; `Mirror` on such a TV runs the
+Miracast session over it (`p2p/session.rs`; the session and its steps in words: [miracast.md](miracast.md#over-wi-fi-direct)). Luch's own direct connection (PROTOCOL.md 4m) joins a group the Luch receiver made as a plain Wi-Fi
 network, and uses this layer only for its checks (below).
 
 ## What it does
@@ -17,6 +17,8 @@ network, and uses this layer only for its checks (below).
 - **Connect**: GO negotiation, or joining the group a TV keeps (a Roku); the channel; addresses; timeouts with
   reasons in words. **Close**, and **cleanup** of groups left from before.
 - **Say what is missing**: `luchctl wifi-direct` (D-Bus `WifiDirect`).
+- **Mirror**: `luchctl mirror <TV>`, the GNOME menu, or D-Bus `Mirror`: the group, then the Miracast session in it,
+  then the group removed when the show ends. A TV that is on the LAN as an MS-MICE sink too is mirrored over MICE.
 
 The interface for the Miracast session (`p2p/mod.rs`):
 
@@ -30,7 +32,14 @@ p.close(&link).await;
 ```
 
 Steps reported: `negotiating` or `joining`, `waiting` (nothing for 3 s: the TV may show "Allow?"), `asking` (the TV
-said "not now"), `addressing`.
+said "not now"), `addressing`. The session tells them to the person as "Asking the TV…", "Waiting for Allow on the
+TV" and "Connecting…" (`MirrorProgress`).
+
+`p2p/session.rs` puts the session on top: `session::open(p2p, &sink, &want, &ours, &say)` claims the radio for one TV
+(a second session, and Luch's direct connection, are refused until the group is gone), connects, binds our RTSP port
+on `link.ours` the moment the group is up, finds the TV's address (`link.peer` as a client; as the owner, `peer`
+waits up to 20 s for its lease in the neighbour table), and gives `tv::wfd::open` a `Group`: its `gone` resolves when
+NetworkManager's connection for the group is no longer up, its `end` closes the group.
 
 ## How: wpa_supplicant and NetworkManager together
 
@@ -114,8 +123,8 @@ wpa_supplicant has no polkit; its D-Bus policy decides, and most distributions l
 also let group `netdev`). `packaging/wifi-direct/zz-dev.luch.wpa-supplicant.conf` lets groups `wheel` and `sudo` (people
 who could become root anyway) call `Properties` and `Interface.P2PDevice` and hear its signals; never everyone.
 Install it into `/etc/dbus-1/system.d/` (packages: `/usr/share/dbus-1/system.d/`), then
-`busctl call org.freedesktop.DBus / org.freedesktop.DBus ReloadConfig`. dbus-daemon notes a group a system lacks and
-goes on. Remove the file to take it back.
+`busctl call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ReloadConfig` (the commands are under
+"Real-device test plan"). dbus-daemon notes a group a system lacks and goes on. Remove the file to take it back.
 
 ## Cleanup
 
@@ -169,6 +178,13 @@ What an Intel laptop running a current distribution says, read without root and 
 
 `luchd/src/p2p/`: `cargo test -p luchd p2p::` under `dbus-run-session`.
 
+- `session_tests.rs`: the fakes below glued to the fake Miracast sink (`tv/wfd/fake_sink.rs`). The group lives on a
+  loopback subnet of each test's own (`Names::owner`, the fake's `subnet`): when it is up the fake TV takes its
+  address there, reads the port and the source role from our WFD IE, and connects. Full sessions: a Samsung-like TV
+  from GO negotiation through M1-M7 and a checked TS to TEARDOWN and the group removed; a Roku-like TV's own group
+  joined; a TV that asks, then leaves the group mid-stream (the session ends with why); a refusal on the TV's screen;
+  one TV at a time.
+
 - `fake.rs`: wpa_supplicant and NetworkManager on a private bus, sharing one radio with scripted TVs: a Samsung-like TV
   (GO negotiation at intent 7, DHCP on its side), a Roku-like one (its own group, ignores negotiation, takes a join,
   hands out addresses in the handshake), one that says "not now" while its person decides (one prompt however often
@@ -189,19 +205,29 @@ What an Intel laptop running a current distribution says, read without root and 
 ## Real-device test plan
 
 Needs: a Linux laptop with an Intel card, a Samsung or LG TV with screen mirroring, ideally a Roku and an Android TV.
+First, once, as root, the D-Bus policy (the person must be in group `wheel`, or `sudo` on Debian and Ubuntu):
+
+```sh
+sudo install -m 644 packaging/wifi-direct/zz-dev.luch.wpa-supplicant.conf /etc/dbus-1/system.d/
+sudo busctl call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ReloadConfig
+```
 
 1. `luchctl wifi-direct`: the verdict matches `iw list` and `nmcli device`. With the policy installed: "searches
    through wpa_supplicant".
 2. Open screen mirroring on the TV; `luchctl find miracast`: the TV listed within 10 s, its row beside its DLNA/Cast
    row when it has one (`gdbus call ... Devices`: one row, `transports` with `miracast`).
-3. Connect (the Miracast session or a test build calling `P2p::connect`): with the network on 2.4 GHz or 5 GHz 36-48,
-   expect `wpas` log "intent 14, the Wi-Fi network's own channel", the group on that channel (`iw dev`), our address
-   192.168.49.1, the TV's from the neighbour table within 5 s. Time from connect to addresses: expect 3-8 s, plus the
-   prompt.
+3. `luchctl mirror <TV> fast`: with the network on 2.4 GHz or 5 GHz 36-48, expect the log "intent 14, the Wi-Fi
+   network's own channel", the group on that channel (`iw dev`), our address 192.168.49.1, the TV's from the
+   neighbour table within 5 s, then "waiting for <TV> at 192.168.49.x on 192.168.49.1:7236" and the RTSP session.
+   Time from Mirror to addresses: expect 3-8 s, plus the prompt; to the picture, about 1 s more. Then `luchctl stop`:
+   the TEARDOWN, then "left the Wi-Fi Direct group".
 4. The TV's "Allow?": answer after 20 s: one prompt, `asking` then up. Deny: "refused this computer".
 5. Without the policy: the same through NetworkManager alone (intent 7): note who owns the group and whether the TV
    plays on 192.168.49.x.
 6. Network on a DFS channel: the group on 2.4 GHz channel 6; note whether the TV finishes joining.
 7. Roku: `owner` true in `luchctl wifi-direct`; the join gives a link and addresses; record whether RTSP starts.
 8. Kill luchd during a session: the group is gone within seconds (`iw dev`, `nmcli connection show --active`).
-9. A Luch receiver's `luchctl direct` while a Miracast group is up: refused in words before leaving the Wi-Fi.
+9. A Luch receiver's `luchctl direct` while a Miracast session over Wi-Fi Direct is up or still connecting: refused in
+   words before leaving the Wi-Fi.
+10. Switch the TV off mid-show: the show ends within a second with "the Wi-Fi Direct group with <TV> ended ...", and
+    no group is left.
