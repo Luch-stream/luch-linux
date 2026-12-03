@@ -622,8 +622,12 @@ async fn run(luchd: LuchProxy<'static>, command: Command, events: Events) {
 
 /// The desktop's browser, through xdg-open.
 fn open(address: &str, events: &Events) {
-    if let Err(e) = std::process::Command::new("xdg-open").arg(address).spawn() {
-        events.send(Event::Error(format!("xdg-open: {e}")));
+    match std::process::Command::new("xdg-open").arg(address).spawn() {
+        // Waited for, so that it does not stay behind as a zombie.
+        Ok(mut child) => {
+            std::thread::spawn(move || child.wait());
+        }
+        Err(e) => events.send(Event::Error(format!("xdg-open: {e}"))),
     }
 }
 
