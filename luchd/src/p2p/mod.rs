@@ -23,9 +23,9 @@ pub mod wpas;
 #[cfg(test)]
 pub(crate) mod fake;
 #[cfg(test)]
-mod session_tests;
+pub(crate) mod session_tests;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::{net::Ipv4Addr, path::PathBuf, sync::Mutex, time::Duration};
 
@@ -643,6 +643,22 @@ pub fn arp(text: &str) -> Vec<(Ipv4Addr, String, String)> {
         })
         .collect()
 }
+
+/// The services a session uses: wpa_supplicant and NetworkManager on the system bus; in tests, the fakes a test put
+/// in `TEST_SERVICES`.
+pub async fn services() -> Result<(Connection, Names), String> {
+    #[cfg(test)]
+    if let Some(t) = TEST_SERVICES.lock().unwrap().clone() {
+        return Ok(t);
+    }
+    let sys = Connection::system()
+        .await
+        .map_err(|e| format!("no system bus: {e}"))?;
+    Ok((sys, Names::default()))
+}
+
+#[cfg(test)]
+pub static TEST_SERVICES: Mutex<Option<(Connection, Names)>> = Mutex::new(None);
 
 /// On the system bus: what this computer can do, and the sinks heard lately (`WifiDirect`).
 pub async fn status() -> Value {

@@ -37,7 +37,7 @@ use crate::tv::wfd::{
 };
 
 /// A rig whose group lives on 127.0.`n`.0/24: our address there when we own it is .1.
-async fn rig_on(n: u8) -> Option<(Rig, Arc<P2p>)> {
+pub(crate) async fn rig_on(n: u8) -> Option<(Rig, Arc<P2p>)> {
     let mut r = rig(true, |s| s.subnet = [127, 0, n]).await?;
     r.names.owner = Ipv4Addr::new(127, 0, n, 1);
     let p = Arc::new(P2p::open(&r.client, &r.names).await.unwrap());
@@ -83,7 +83,7 @@ async fn tv_joins(world: Arc<World>, arp: PathBuf, at: Ipv4Addr, to: oneshot::Se
 }
 
 /// The fake TV at `at`, joining once the group is up.
-async fn tv(r: &Rig, at: Ipv4Addr, p: fake_sink::Profile) -> FakeSink {
+pub(crate) async fn tv(r: &Rig, at: Ipv4Addr, p: fake_sink::Profile) -> FakeSink {
     let (tx, rx) = oneshot::channel();
     tokio::spawn(tv_joins(r.world.clone(), r.names.arp.clone(), at, tx));
     FakeSink::direct(p, at.into(), rx).await

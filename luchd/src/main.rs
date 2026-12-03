@@ -3267,6 +3267,10 @@ async fn miracast_offer(
             return Err(fdo::Error::AccessDenied(why));
         }
     }
+    // The tests have no GPU: their capture (tests::fake_capture) makes H.264.
+    #[cfg(test)]
+    let encoders = [p::session::AVC];
+    #[cfg(not(test))]
     let encoders = tokio::task::spawn_blocking(move || mirror::encoders(kms))
         .await
         .unwrap_or_default();
@@ -3383,11 +3387,9 @@ async fn start_miracast_p2p(
             "this computer is showing over Wi-Fi Direct to {tv} already: its Wi-Fi has room for one TV that way"
         )));
     }
-    let sys = Connection::system()
-        .await
-        .map_err(|e| fdo::Error::Failed(format!("no system bus: {e}")))?;
+    let (sys, names) = p2p::services().await.map_err(fdo::Error::Failed)?;
     let radio = std::sync::Arc::new(
-        p2p::P2p::open(&sys, &p2p::Names::default())
+        p2p::P2p::open(&sys, &names)
             .await
             .map_err(|c| fdo::Error::NotSupported(c.why_not()))?,
     );
@@ -3567,8 +3569,14 @@ impl MiracastShow {
         let (cmd_tx, cmd_rx) = mpsc::channel(16);
         let (ev_tx, events_rx) = broadcast::channel(64);
         let session = tokio::spawn(tv::wfd::serve(opened, cmd_rx, ev_tx));
-        let _quiet = quiet_session(&conn).await;
-        let res = mirror::run(target, cmd_tx, events_rx, stop_rx, stats.clone()).await;
+        #[cfg(not(test))]
+        let res = {
+            let _quiet = quiet_session(&conn).await;
+            mirror::run(target, cmd_tx, events_rx, stop_rx, stats.clone()).await
+        };
+        // No screen to capture in the tests: pictures made up, driven the way mirror.rs drives a session.
+        #[cfg(test)]
+        let res = tests::fake_capture(target, cmd_tx, events_rx, stop_rx).await;
         // The capture is over; the RTSP session ends with it (TEARDOWN, then the link), and says why it ended.
         let why = session.await.unwrap_or_default();
         {
@@ -4756,6 +4764,250 @@ async fn serve() -> Result<(), Box<dyn Error>> {
 
 #[cfg(test)]
 mod tests {
+    /// A Miracast session's capture in the tests, which have no screen: `start` answered, then a picture every
+    /// 1/60 s into the sink's media until StopMirror (passed on as `stop`) or the sink's end.
+    pub(crate) async fn fake_capture(
+        t: crate::mirror::Target,
+        cmd: tokio::sync::mpsc::Sender<crate::mirror::Cmd>,
+        mut events: tokio::sync::broadcast::Receiver<serde_json::Value>,
+        mut ctl: tokio::sync::mpsc::Receiver<crate::mirror::Ctl>,
+    ) -> Result<&'static str, String> {
+        use crate::mirror::{Cmd, Ctl};
+        use serde_json::json;
+        let media = t.sink.expect("a Miracast sink's media").media;
+        cmd.send(Cmd::Send(json!({"t": "start"})))
+            .await
+            .map_err(|e| e.to_string())?;
+        while events.recv().await.map_err(|e| e.to_string())?["t"] != "ready" {}
+        let mut tick = tokio::time::interval(std::time::Duration::from_micros(16_667));
+        let mut frame = 0u64;
+        loop {
+            tokio::select! {
+                c = ctl.recv() => if matches!(c, Some(Ctl::Stop) | None) {
+                    let _ = cmd.send(Cmd::Send(json!({"t": "stop"}))).await;
+                    return Ok("stopped");
+                },
+                v = events.recv() => match v {
+                    Ok(v) if v["t"] == "stop" => return Ok("stopped by receiver"),
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ok("control channel closed"),
+                    _ => {}
+                },
+                _ = tick.tick() => {
+                    let idr = frame.is_multiple_of(60);
+                    media.video(&crate::tv::wfd::tests::au(idr, 400), idr, 1_000_000 + frame * 16_667);
+                    frame += 1;
+                }
+            }
+        }
+    }
+
+    /// The whole chain over D-Bus for a TV that is an MS-MICE sink nobody can reach and a Wi-Fi Direct TV: Mirror
+    /// on its row says the switch, the group is made, the fake TV gets the stream, StopMirror removes the group. Then
+    /// a TV that fails both ways: MirrorFailed names both reasons.
+    #[tokio::test]
+    async fn mirror_goes_on_to_wifi_direct_when_mice_cannot_reach_the_tv() {
+        use crate::p2p::{self, session_tests as st, tests as pt};
+        use crate::tv::wfd::{fake_sink, tests::profile, tests::SAMSUNG as SAMSUNG_M3};
+        use serde_json::Value;
+        let _radio = pt::RADIO.lock().await;
+        let _seen = p2p::sightings::TEST_LOCK.lock().await;
+        let Some((r, radio)) = st::rig_on(76).await else {
+            return;
+        };
+        *p2p::TEST_SERVICES.lock().unwrap() = Some((r.client.clone(), r.names.clone()));
+        // Two TVs, each an MS-MICE sink on a port nothing listens on, and heard over Wi-Fi Direct.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let tvs = crate::tv::Tvs::new();
+        let mut rows = Vec::new();
+        for (mac, n) in [(pt::SAMSUNG, 1), (pt::NO, 2)] {
+            let s = pt::sink(&radio, mac).await;
+            p2p::sightings::note(std::slice::from_ref(&s));
+            let txt = HashMap::from([(
+                "container_id".to_string(),
+                format!("5f1c2e3d-0000-1000-8000-00000000aa0{n}"),
+            )]);
+            let d = crate::tv::wfd::mice::device(&s.name, &format!("127.0.0.{n}"), closed, &txt)
+                .unwrap();
+            rows.push(d.id.clone());
+            tvs.saw(d);
+        }
+        let (discovery, _worker) = crate::discovery::Discovery::new();
+        let shared = crate::Shared::default();
+        let finder = crate::find::Finder::new(crate::find::Ctx {
+            st: shared.clone(),
+            sender_id: "test".into(),
+            host: "Linux Laptop".into(),
+            discovery: discovery.clone(),
+        });
+        let luch = crate::Luch {
+            st: shared,
+            sender_id: "test".into(),
+            host: "Linux Laptop".into(),
+            discovery,
+            ident: None,
+            finder,
+            tvs,
+            http: reqwest::Client::new(),
+            upd: Default::default(),
+        };
+        let server = zbus::connection::Builder::session()
+            .unwrap()
+            .serve_at(p::DBUS_PATH, luch)
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let dest = server.unique_name().unwrap().to_owned();
+        let signals = |member: &'static str| {
+            let client = r.client.clone();
+            async move {
+                let rule = zbus::MatchRule::builder()
+                    .msg_type(zbus::message::Type::Signal)
+                    .member(member)
+                    .unwrap()
+                    .build();
+                zbus::MessageStream::for_match_rule(rule, &client, None)
+                    .await
+                    .unwrap()
+            }
+        };
+        let mut progress = signals("MirrorProgress").await;
+        let mut failed = signals("MirrorFailed").await;
+        let call = |m: &'static str, id: String, source: Option<&'static str>| {
+            let (client, dest) = (r.client.clone(), dest.clone());
+            async move {
+                match source {
+                    Some(s) => {
+                        client
+                            .call_method(
+                                Some(dest.as_str()),
+                                p::DBUS_PATH,
+                                Some(p::DBUS_NAME),
+                                m,
+                                &(id, s),
+                            )
+                            .await
+                    }
+                    None => {
+                        client
+                            .call_method(
+                                Some(dest.as_str()),
+                                p::DBUS_PATH,
+                                Some(p::DBUS_NAME),
+                                m,
+                                &(id,),
+                            )
+                            .await
+                    }
+                }
+            }
+        };
+        async fn next(s: &mut zbus::MessageStream) -> (String, String) {
+            let m = tokio::time::timeout(Duration::from_secs(20), s.next())
+                .await
+                .expect("no signal")
+                .unwrap()
+                .unwrap();
+            m.body().deserialize().unwrap()
+        }
+        // One row per TV, named by its MICE way, with Wi-Fi Direct as its second way.
+        let devices: String = r
+            .client
+            .call_method(
+                Some(dest.as_str()),
+                p::DBUS_PATH,
+                Some(p::DBUS_NAME),
+                "Devices",
+                &(),
+            )
+            .await
+            .unwrap()
+            .body()
+            .deserialize()
+            .unwrap();
+        let devices: Value = serde_json::from_str(&devices).unwrap();
+        let row = devices
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["id"] == rows[0])
+            .unwrap_or_else(|| panic!("{devices}"));
+        assert_eq!(
+            row["transports"][1]["id"], "miracast:02:00:00:00:00:11",
+            "{row}"
+        );
+
+        let samsung = rows[0].clone();
+        let mut fake = st::tv(
+            &r,
+            std::net::Ipv4Addr::new(127, 0, 76, 23),
+            profile("SVDTZ6_5/SEC-UIBC3", SAMSUNG_M3),
+        )
+        .await;
+        call("Mirror", samsung.clone(), Some("monitor"))
+            .await
+            .unwrap();
+        let mut steps = Vec::new();
+        while steps.last().map(String::as_str) != Some("on") {
+            let (id, v) = next(&mut progress).await;
+            assert_eq!(id, samsung);
+            let v: Value = serde_json::from_str(&v).unwrap();
+            steps.push(v["step"].as_str().unwrap().to_string());
+            if steps.len() == 1 {
+                assert_eq!(v["say"], "MICE didn't answer, trying Wi-Fi Direct…");
+            }
+        }
+        assert_eq!(steps, ["switching", "asking", "connecting", "on"]);
+        fake.until(|s| *s == fake_sink::Seen::Playing).await;
+        let ts = fake_sink::capture_in_background(fake.rtp.try_clone().unwrap());
+        let until = Instant::now() + Duration::from_secs(5);
+        while ts.lock().unwrap().video.len() < 10 {
+            assert!(Instant::now() < until, "the TV got no stream");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            ts.lock().unwrap().errors.is_empty(),
+            "{:?}",
+            ts.lock().unwrap().errors
+        );
+        assert_eq!(p2p::busy().as_deref(), Some("p2p-wlan0-0"));
+
+        // StopMirror: the TEARDOWN, then the group removed.
+        call("StopMirror", samsung.clone(), None).await.unwrap();
+        fake.until(|s| *s == fake_sink::Seen::TeardownTrigger).await;
+        let until = Instant::now() + Duration::from_secs(5);
+        while p2p::busy().is_some() || p2p::session::held().is_some() {
+            assert!(Instant::now() < until, "the group outlived the show");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(r
+            .world
+            .calls()
+            .contains(&format!("nm deactivate {}", p2p::fake::NM_ACTIVE)));
+
+        // A TV that fails both ways.
+        let neighbour = rows[1].clone();
+        call("Mirror", neighbour.clone(), Some("monitor"))
+            .await
+            .unwrap();
+        let (id, why) = next(&mut failed).await;
+        assert_eq!(id, neighbour);
+        assert!(why.starts_with("over MS-MICE: 127.0.0.2:"), "{why}");
+        assert!(why.contains("cannot be reached over MS-MICE"), "{why}");
+        assert!(
+            why.ends_with(
+                "; over Wi-Fi Direct: Neighbour TV refused this computer (Deny on the TV)"
+            ),
+            "{why}"
+        );
+        *p2p::TEST_SERVICES.lock().unwrap() = None;
+        p2p::sightings::forget();
+    }
+
     /// A Miracast sink's PIN goes the way a Luch code goes: typed (Pair) into the channel, proved over the sealed
     /// connection, and Pair answered; a wrong one answered with why.
     #[tokio::test]

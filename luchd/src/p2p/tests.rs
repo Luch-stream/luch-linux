@@ -17,10 +17,10 @@ use super::{
     *,
 };
 
-pub(super) const SAMSUNG: [u8; 6] = [0x02, 0, 0, 0, 0, 0x11];
-pub(super) const ROKU: [u8; 6] = [0x02, 0, 0, 0, 0, 0x22];
-pub(super) const ASKS: [u8; 6] = [0x02, 0, 0, 0, 0, 0x33];
-pub(super) const NO: [u8; 6] = [0x02, 0, 0, 0, 0, 0x44];
+pub(crate) const SAMSUNG: [u8; 6] = [0x02, 0, 0, 0, 0, 0x11];
+pub(crate) const ROKU: [u8; 6] = [0x02, 0, 0, 0, 0, 0x22];
+pub(crate) const ASKS: [u8; 6] = [0x02, 0, 0, 0, 0, 0x33];
+pub(crate) const NO: [u8; 6] = [0x02, 0, 0, 0, 0, 0x44];
 const LG: [u8; 6] = [0x02, 0, 0, 0, 0, 0x55];
 
 /// A Samsung TV's WFD IE (a primary sink, available, HDCP), and the same while it asks or just after a session.
@@ -29,7 +29,7 @@ const SINK_BUSY: [u8; 9] = [0, 0, 6, 0x01, 0x01, 0x1c, 0x44, 0, 0x36];
 /// A phone that casts (a source) and a printer (no WFD IE at all).
 const PHONE: [u8; 9] = [0, 0, 6, 0x01, 0x10, 0x1c, 0x44, 0, 0x32];
 
-pub(super) fn mac(a: [u8; 6]) -> String {
+pub(crate) fn mac(a: [u8; 6]) -> String {
     a.iter()
         .map(|b| format!("{b:02x}"))
         .collect::<Vec<_>>()
@@ -69,7 +69,7 @@ fn tvs() -> Vec<Peer> {
 static N: AtomicU32 = AtomicU32::new(0);
 
 /// A world, its services on the test bus under names of their own, and how luchd finds them.
-pub(super) struct Rig {
+pub(crate) struct Rig {
     pub world: Arc<World>,
     pub names: Names,
     pub client: Connection,
@@ -85,7 +85,7 @@ impl Drop for Rig {
 }
 
 /// `wpas`: whether wpa_supplicant is on the bus; `set` changes the world first.
-pub(super) async fn rig(wpas: bool, set: impl FnOnce(&mut fake::St)) -> Option<Rig> {
+pub(crate) async fn rig(wpas: bool, set: impl FnOnce(&mut fake::St)) -> Option<Rig> {
     let client = Connection::session().await.ok()?;
     let n = N.fetch_add(1, Ordering::SeqCst);
     let pid = std::process::id();
@@ -118,7 +118,7 @@ pub(super) async fn rig(wpas: bool, set: impl FnOnce(&mut fake::St)) -> Option<R
     })
 }
 
-pub(super) fn want(within: Duration) -> Want {
+pub(crate) fn want(within: Duration) -> Want {
     Want {
         name: "Linux Laptop".into(),
         rtsp_port: 7236,
@@ -127,13 +127,13 @@ pub(super) fn want(within: Duration) -> Want {
 }
 
 /// The steps a connection went through.
-pub(super) fn steps() -> (Arc<Mutex<Vec<Step>>>, impl Fn(Step) + Send + Sync) {
+pub(crate) fn steps() -> (Arc<Mutex<Vec<Step>>>, impl Fn(Step) + Send + Sync) {
     let v = Arc::new(Mutex::new(Vec::new()));
     let w = v.clone();
     (v, move |s| w.lock().unwrap().push(s))
 }
 
-pub(super) async fn sink(p: &P2p, addr: [u8; 6]) -> Sink {
+pub(crate) async fn sink(p: &P2p, addr: [u8; 6]) -> Sink {
     p.find(Duration::from_millis(300))
         .await
         .unwrap()
@@ -143,7 +143,7 @@ pub(super) async fn sink(p: &P2p, addr: [u8; 6]) -> Sink {
 }
 
 /// One test at a time may hold "the radio" (`busy`).
-pub(super) static RADIO: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(crate) static RADIO: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[tokio::test]
 async fn a_search_says_who_we_are_first_and_lists_only_sinks_as_they_are_now() {

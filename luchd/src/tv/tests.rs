@@ -535,6 +535,8 @@ async fn next_signal(s: &mut zbus::MessageStream, want: &'static str) -> Value {
 #[tokio::test]
 async fn tvs_play_through_the_dbus_api() {
     use zbus::Connection;
+    // No Wi-Fi Direct sightings from another test in this list.
+    let _seen = crate::p2p::sightings::TEST_LOCK.lock().await;
     let Ok(client) = Connection::session().await else {
         eprintln!("no session bus: skipped");
         return;

@@ -18,6 +18,16 @@ const FORGET_AFTER: Duration = Duration::from_secs(300);
 
 static SEEN: Mutex<Option<HashMap<String, (Sink, Instant)>>> = Mutex::new(None);
 
+/// Held by tests that list TVs while another one notes sightings of its own.
+#[cfg(test)]
+pub static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Forgets every sighting (tests).
+#[cfg(test)]
+pub fn forget() {
+    *SEEN.lock().unwrap() = None;
+}
+
 pub fn note(sinks: &[Sink]) {
     let mut g = SEEN.lock().unwrap();
     let seen = g.get_or_insert_with(HashMap::new);
