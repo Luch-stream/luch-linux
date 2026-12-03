@@ -1,0 +1,160 @@
+# Sound on the Linux side
+
+How luchd records and sends the sound, how luch-recv and the web receiver play it, and the test that proves it has no
+crackle. The wire format is PROTOCOL.md section 4 (Opus or raw PCM, 5 ms a packet, 48 kHz stereo).
+
+## Sending (luchd)
+
+- **Capture.** While a session runs, the computer's sound goes to the `luch_cast` null sink, and luchd records its
+  monitor. The null sink is made in the stream's own format (`rate=48000 channels=2 format=s16le`: nothing is
+  resampled or converted before it is recorded) and is never suspended (`node.pause-on-idle=false`,
+  `session.suspend-timeout-seconds=0`), so the monitor keeps time through silence and the first sound is not cut.
+- `pulsesrc` records with 40 ms of buffer in 5 ms periods (`buffer-time=40000 latency-time=5000`). One late wake of
+  luchd loses nothing. It used to have 10 ms.
+- The buffers are stamped by the capture's own clock as it hands the samples out, not by when they reach the pipeline.
+  `do-timestamp` is gone: it put the scheduling jitter of every buffer into the pts, and the receiver's clock
+  regulator then chased that noise.
+- `LUCH_AUDIO_CAPTURE=pipewire` records with `pipewiresrc` straight on the sink instead:
+  - `stream.capture.sink=true`, with `media.type=Audio`; without it the session manager looks for a video node and
+    finds none.
+  - `node.latency=256/48000`, and `min-buffers=4`.
+  - Not the default yet: in a container it recorded, but not every time. It needs a check on real computers (below).
+- **PCM frames** are cut to 5 ms each with the pts of their first sample. After a capture gap (a buffer more than
+  2 ms off from where the last one ended) they start over at the new buffer's pts. Without this, the sound after the
+  gap would be stamped as if it had followed on.
+- **An even stream.** While the capture hands out nothing for 20 ms (PipeWire stopped the stream: a suspend, a switch
+  of sinks, a stall), luchd sends silence in its place: a frame every 5 ms, its pts on from the last one's. For Opus
+  this is a packet of silence from the same encoder settings. The receiver keeps its timing instead of running dry.
+- **OpusHead pre-skip** is 120 samples, the lookahead of the `restricted-lowdelay` encoder luchd runs. It was 312,
+  the lookahead of the voip and audio modes, so a decoder that honoured it cut 4 ms and set its timing that far off. A
+  test checks it against opusenc's own header.
+- **In-step playback here** (`in_step.rs`) plays a branch of the same capture with `pulsesink sync=true` on the
+  pipeline clock. It takes the timestamps above unchanged. Its drift against the output card is left to the sink's
+  default slaving, unchanged by this work.
+
+## Playing (luch-recv, web receiver)
+
+Both run one algorithm: `luch-recv/src/playout.rs`, and its copy in JavaScript in `luchd/src/web.html` (`PLAYOUT`, an
+AudioWorklet). It is the same as the Android receiver's group playout (`AudioPlayout.java`).
+
+- **Jitter buffer.** Each packet's lag behind its pts is measured against the floor, which is the lag of the fastest
+  packets.
+  - The floor follows them down at once. It rises at most 0.05 %, so it tracks the drift between the two clocks.
+  - The target is the 95th percentile of the jitter over the last 2 s, plus one frame (the card takes 5 ms at a time)
+    and a margin of 1 ms.
+  - The target grows at once and shrinks by at most 0.1 % of the time passed.
+  - The sound starts after 300 ms of watching, exactly at the target: the first packet's excess is trimmed from its
+    start, which fades in.
+- **Regulator.** Before each packet is decoded, its own wait is compared with the target.
+  - A PI controller (KP 0.1/s, KI 0.005/s², dead zone 200 µs) turns the error into a rate of single samples to drop or
+    repeat, at most 0.1 %.
+  - Each drop or repeat is spread over a whole 5 ms frame by Catmull-Rom interpolation, so even a pure tone keeps its
+    phase smooth. A sample cut at once would be a 0.13 rad jump.
+  - Beyond 20 ms of error, the playout jumps instead, with 3 ms fades: a skip or a moment of silence.
+- **Concealment.** A packet not there in time is concealed from the sound before it.
+  - The concealment repeats the stretch 10 to 15 ms back that best matches the last 5 ms.
+  - It plays at full level for 20 ms, then fades out by 60 ms, as G.711 Appendix I does.
+  - The concealment's continuation is faded into the next real frame over that frame's second half. An Opus decoder
+    that missed a packet blends the old sound into its first 2.5 ms.
+  - A packet that comes after its slot is dropped (`late`).
+  - When nothing at all is there and the sound plays sooner than the target, the packet is waited for instead: the
+    wait grows by a frame (`stretched`).
+  - Only 40 ms of nothing fades the sound out (an underrun).
+- **Opus** is decoded by libopus itself, opened at run time (`luch-recv/src/opus.rs`). Nothing more to install: it is
+  the library GStreamer's Opus plugin uses.
+  - libopus's own concealment was clean for one lost packet. But with two losses within two packets it fell to near
+    silence, and the packets after came back 10 dB down for tens of ms.
+  - So the playout conceals, and the decoder is given the last packet again, its output unused. That keeps its state
+    in step with the encoder's, and the packets after the gap decode cleanly.
+  - The web receiver decodes with WebCodecs (no concealment there) into the same worklet. There is one worklet for
+    both formats and no AudioBufferSourceNode per frame.
+- **Output.** luch-recv's output thread pushes each 5 ms frame into `appsrc block=true` (one frame of room) in front
+  of the sink with its 20 ms buffer (`--audio-buffer`): the sink sets the pace.
+  - The web page asks for `AudioContext({sampleRate: 48000, latencyHint: 'interactive'})`.
+  - Packets reach the worklet over its MessagePort, transferred, not copied.
+  - A SharedArrayBuffer ring (which needs cross-origin isolation) is not done.
+
+### Stats
+
+luch-recv's `stats` carry an `audio` block, also seen in luchd's `Stats` under `receiver.audio` (docs/dbus.md). The
+counts run from the session's start; the latency covers the last 2 s.
+
+| Field | Meaning |
+|-------|---------|
+| `underruns` | times the sound ran dry and faded out |
+| `overflow_dropped` | packets thrown away for being too far ahead: the start's trim, a burst after a stall, a skip |
+| `plc` | frames concealed |
+| `stretched` | of those, the ones the playout waited through (the wait grew a frame) |
+| `late` | packets that came after their slot |
+| `dropped`, `repeated` | single samples the regulator took out or put in |
+| `resyncs` | jumps beyond 20 ms, and new streams |
+| `target_ms`, `jitter_ms` | the jitter buffer's target, and the jitter's 95th percentile |
+| `audio_ms_p50`, `audio_ms_p99` | arrival to the device: jitter buffer, decoded sound waiting, the device's buffer |
+
+`lost` (the top level) counts packets that never came. `audio_latency_ms` is `audio_ms_p50`. The web page shows its
+`audio_ms_p50` in the overlay.
+
+## The test
+
+A test tone, a recording of exactly what the speakers would play, and a detector that finds every crackle in it.
+
+- **The tone.** `LUCH_TEST_TONE=997` makes luchd send a 997 Hz sine at half scale instead of the computer's sound.
+  `LUCH_TEST_DRIFT_PPM=200` runs its pipeline on a clock that much fast (or slow, if negative), as a sender's sound
+  card would be.
+- **The tap.** `LUCH_RECV_AUDIO_TAP=file.wav` makes luch-recv write what it hands to the sink.
+  - In the tests the sink is an `appsink`, played by a model sound card (`luch-recv/src/dac.rs`): 5 ms every 5 ms by
+    the wall clock, silence for whatever is not there in time, a 4-buffer ring in front.
+  - The WAV is what that card played. Its push-to-play latency goes to `file.json`.
+- **The detector** is `luch-latency tone file.wav`.
+  - It fits a sine to every 1 ms and, after a second of settling, flags three kinds of discontinuity: a jump of its
+    phase beyond the trend by more than 0.05 rad, a dip of its level by more than 1 dB, or a residual above -30 dB.
+  - It also gives THD+N.
+  - An interpolated drop of one sample moves the phase 0.026 rad per block, and a single sample cut moves it 0.13 rad.
+    So the detector sees a cut sample and passes a regulated one.
+- **The network** is a UDP shim in the test that does what `netem` would:
+  - 1 % loss, 2 % reordering;
+  - 5 ms of delay with 10 ms of Pareto jitter (α 3), seeded.
+- **The runs** (`luchd/src/sound_path.rs`) send luchd's tone to a real luch-recv, which plays it on the model card:
+  - a good network and one clock: 8 s;
+  - Opus through the bad network, the sender 200 ppm fast;
+  - PCM through the bad network, the sender 200 ppm slow.
+
+  The two bad-network runs take 60 s each (`LUCH_SOUND_TEST_SECS`), and they run in CI with `cargo test`. Ten
+  minutes of each is an ignored test. Every run asserts 0 discontinuities. The runs go one at a time, and the
+  recording ends at the stop.
+
+```sh
+cargo test -p luchd sound_path -- --nocapture                    # the three runs, 60 s each
+LUCH_SOUND_TEST_KEEP=/tmp cargo test -p luchd sound_path -- --nocapture   # keep the WAVs
+cargo test -p luchd sound_path -- --ignored --nocapture          # 10 minutes each
+node --test luchd/tests/web-audio.test.mjs                       # the web playout, the same tone through a network
+```
+
+### Results
+
+Over 60 s, on the model card, in a container:
+
+| | Before (pcm-audio) | After |
+|---|---|---|
+| Opus, +200 ppm, bad network | 2117 discontinuities, THD+N -18 dB, 2633 card underruns | 0, THD+N -53 dB, 0 underruns |
+| PCM, -200 ppm, bad network | 1807 discontinuities, THD+N -17 dB, 333 card underruns | 0, THD+N -54 dB, 0 underruns |
+| Opus, good network (7 s) | 1 to 10 | 0 |
+| Latency, bad network (arrival to the sink, `audio_ms`) | not measured (5 ms reported: the sink was left out) | p50 30 ms, p99 37 ms |
+| Latency, good network | | p50 12 to 14 ms, p99 15 to 17 ms |
+| Concealed (bad network) | | about 480 a minute (4 %), `resyncs` 0 |
+
+The model card's own ring (4 buffers) adds 35 ms after the sink, in both columns; a real device adds its buffer
+instead (20 ms in luch-recv). The bad network's jitter (p95 22 ms) sets the 30 ms. Before, the queue of 4 packets dropped its oldest, and the sound
+ran dry whenever a packet was a little late.
+
+The 95th percentile leaves about 3 % of packets late, and those are concealed. A 99th percentile would wait about
+10 ms longer for almost no concealment. On real Wi-Fi the jitter is far less than in this test.
+
+## What needs real hardware
+
+- The capture on a real desktop, both pulsesrc and `LUCH_AUDIO_CAPTURE=pipewire`. A container's PipeWire has no
+  real-time priority and a dummy driver, so it broke the tone before it was recorded, about 20 discontinuities a
+  second either way.
+- Device buffers: the 20 ms `--audio-buffer` of luch-recv's sink, and the web page's `outputLatency`.
+- Real Wi-Fi, and Bluetooth sinks.
+- In-step playback's drift against the local card over a long session.

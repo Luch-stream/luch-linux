@@ -65,7 +65,8 @@ encodes all three; the portal modes AV1 and H.264. Nothing extra to install: it 
 H.264. NVIDIA GPUs have no VA-API encoder, so luchd does not stream from them yet (NVENC is not wired in). In a group
 the picture takes the best codec every TV that shows it decodes well. `SetCodec` (D-Bus) forces one per receiver.
 
-Sound (Opus, 5 ms frames) is captured from the default output in every mode. Any browser with WebCodecs
+Sound (Opus, 5 ms frames) is captured from the default output in every mode ([docs/audio.md](docs/audio.md):
+the capture, the receivers' playout and the test that proves it plays without a crackle). Any browser with WebCodecs
 (including compatible TV browsers) is also a receiver: open the HTTPS `WebUrl` the daemon serves
 (see `docs/dbus.md`), accept the local certificate and press Watch — handy where no Android receiver
 can be installed. Certificate trust support depends on the TV browser. Videos, sounds and photos can also be *cast*:

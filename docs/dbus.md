@@ -299,6 +299,10 @@ Live numbers as JSON, refreshed every second while mirroring, `{}` otherwise:
 - `host_ms` — capture → encoded packet on the sender (scanout flip time in `fast` mode).
 - `decode_ms` — the receiver's decoder time, as it reports it.
 - `est_ms` — `host_ms + rtt_ms / 2 + decode_ms`; the display's own latency is not included.
+- `receiver.audio` — from a receiver that reports it (luch-recv), its sound playout: `underruns`,
+  `overflow_dropped`, `plc` (frames concealed), `stretched`, `late`, `dropped`/`repeated` (samples the clock
+  regulator took out or put in), `resyncs`, `target_ms`, `jitter_ms`, `audio_ms_p50`/`audio_ms_p99` (arrival to the
+  device). [docs/audio.md](audio.md) says what each one means.
 - `idr` — keyframe requests: `asked`, `merged` (into one already pending: a group's members that lost the same
   frame) and `sent` (IDRs forced). At most one IDR per 500 ms for the whole session; a request within that wait is
   kept and served at its end.
