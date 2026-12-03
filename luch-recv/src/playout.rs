@@ -6,21 +6,26 @@
 //! - **How long to wait.** Each packet's lag behind its pts (arrival − pts, on two clocks, so up to a constant) is
 //!   measured against the floor, the lag of the fastest packets (it follows them down at once and rises slowly, so it
 //!   tracks the drift between the clocks). Packets that come at once are one arrival, as late as the first of them.
-//!   The target is the 95th percentile of that jitter over the last 2 s, plus the card's cycle (the frames it takes
-//!   at once: 5 ms or more) and 2 ms: it grows at once and shrinks by at most 0.1 % of the time passed.
+//!   The target covers the larger of the 95th percentile of that jitter over the last 2 s and, as WebRTC's NetEq
+//!   keeps it, the 95th percentile of the latest arrival of each half second over the last 30 s; never more than
+//!   30 ms (`with_max_wait`). Then the card's cycle (the frames it takes at once: 5 ms or more) and 2 ms. It grows at
+//!   once and shrinks by at most 1 % of the time passed.
 //! - **Keeping to it.** Before each packet is decoded its own wait (now − pts − floor) is compared with the target.
 //!   A PI controller turns the error into a rate of single samples to drop or repeat, at most 0.1 % (inaudible).
 //!   Each one is spread over 20 ms by interpolation (the fifo read a quarter sample a frame faster or slower), so even
-//!   a pure tone keeps its phase smooth; the frames in between are the sender's samples untouched. Beyond 20 ms of error (a jump of the network, a new
-//!   stream) it is put right at once with 3 ms fades: a skip or a moment of silence.
-//! - **A packet not there in time** (lost, or later than the target allows) is concealed from the sound before it
-//!   (a stretch of 10 to 15 ms back that matches the last 5 ms, at full level for 20 ms, then fading out by 60 ms),
-//!   and the concealment fades into the next real frame. A late one that comes after is dropped; but when nothing at
-//!   all is there and the sound plays sooner than the target, it is awaited (the wait grows by a frame). Only when
-//!   nothing has come for 40 ms does the sound fade out (an underrun), to start again at the target.
-//! - **Late packets and stalls are held.** A packet that came after its turn raises the target to its lateness (up
-//!   to 5 ms past the quantile), and a stall of the network (nothing for a while, then a burst) to its length (up to
-//!   250 ms), for a minute: the next ones like it are played through, not concealed or run dry for again.
+//!   a pure tone keeps its phase smooth; the frames in between are the sender's samples untouched. Later than the
+//!   target by a whole period of the sound or more, one period (10 to 15 ms) is left out, cross-faded, at most every
+//!   100 ms (every 30 ms beyond 50 ms late): NetEq's "accelerate". Beyond 120 ms it skips at once, cross-faded; too
+//!   soon by 20 ms, it fades out and waits in silence.
+//! - **A packet not there in time.** With nothing at all here (a stall, or a loss with nothing after it yet), the
+//!   sound is stretched a whole period at a time from the sound before it (NetEq's "expand"), and what comes is
+//!   played, not dropped: what that added is caught up by leaving periods out. With packets after it here, it is
+//!   concealed for its own length and skipped. The concealment repeats a stretch 10 to 15 ms back that matches the
+//!   last 5 ms, at full level for 30 ms, then fading out by 90 ms, when the sound stops (an underrun) to start again
+//!   at the target. The sound that goes into a continuation is blended into it over 2 ms, and the continuation into
+//!   the next real frame.
+//! - **No step.** The gain moves by 1/240 a sample at most: every start, stop, skip and concealment's fade takes
+//!   5 ms or more, every jump is a cross-fade, as ALVR's playout does them.
 //! - **Copies.** A sender may put copies of earlier frames into each packet (PROTOCOL.md 4, audio): one that has not
 //!   come is played from its copy instead of being concealed. While losses come (a copy that came before its frame,
 //!   in the last 30 s), the target also covers the wait for the nearest copy (10 ms for 5 ms frames, which come again
@@ -47,10 +52,12 @@ const KI: f64 = 0.005; // s⁻²
 const MAX_RATE: f64 = 0.001;
 /// Below this error the proportional term rests (µs): the measurement's own noise.
 const DEAD_US: f64 = 200.0;
-/// Beyond this error the playout jumps instead of sliding (µs).
+/// Beyond this error (too soon) the playout puts in silence at once instead of sliding (µs).
 const HARD_US: f64 = 20_000.0;
-/// 3 ms fades for the jumps, in samples.
-const FADE: usize = 144;
+/// The gain moves at most this many samples from silence to whole: every start, end, jump and concealment's fade
+/// takes 5 ms at least, as ALVR's batches of 10 ms do. Steps of a sample or a few, as when a fade had only what was
+/// left of a packet, were clicks (100 in 150 s of stalls before).
+const FADE: usize = 240;
 /// The jitter measured over this long (µs), and the share of it waited for.
 const WINDOW_US: i64 = 2_000_000;
 /// Packets that come closer together than this (µs) came at once: one arrival for the quantile.
@@ -66,8 +73,11 @@ const FLOOR_RISE: f64 = 0.0005;
 const SETTLE_US: i64 = 300_000;
 /// What the start waits beyond the target, a share of the quantile: shed over the next seconds.
 const START: f64 = 0.1;
-/// Samples a channel concealed in a row, with nothing waiting, before the sound fades out: 40 ms.
-const STARVE: usize = 8 * FRAME;
+/// Samples a channel concealed in a row, with nothing waiting, before the sound stops: 90 ms, when the
+/// concealment has faded out (`plc_gain`).
+const STARVE: usize = 18 * FRAME;
+/// The samples a continuation's start is overlapped with (2 ms: a quarter of a period of 125 Hz).
+const SPLICE: usize = 96;
 /// The concealment's search: the last 20 ms kept; lags of 10 to 15 ms, so that the frame and the 5 ms after it are
 /// one stretch of the past, not a short period repeated (whose error would add up); some whole number of pitch
 /// periods of any voice or note falls there.
@@ -81,16 +91,46 @@ const MATCH: usize = FRAME;
 /// The most frames a card takes in one cycle (40 ms). More pulled at once are a sink that does not keep time yet
 /// (while it starts, frames go in as fast as they are made), not a card's cycle.
 const MAX_CYCLE: u32 = 8;
-/// The lateness of a packet that came after its turn is covered this long (µs), never more than HOLD_MAX_US past the
-/// quantile; then the target falls as it does, by 1 ms a second.
-const HOLD_US: i64 = 60_000_000;
-const HOLD_MAX_US: f64 = 5_000.0;
-/// A stall of the network is covered as long, up to this (µs). Over 15 minutes of a Mac's Wi-Fi, stalls were 40 to
-/// 80 ms most of the time, one in ten 150 ms or more, one in a hundred 250 ms or more (up to 420): those are rare
-/// enough to run dry for, rather than to wait that long for a minute.
-const STALL_MAX_US: f64 = 250_000.0;
+/// The network's lateness over a longer memory, as WebRTC's NetEq keeps it: the latest arrival of each SLOT_US, the
+/// last SLOTS of them (30 s), and their 95th percentile. A Wi-Fi link that stalls for 40 to 80 ms every second or so
+/// has a stall in most slots, so the target covers them; one late packet or one long stall a minute is in too few
+/// slots, so it is concealed instead of kept as a delay.
+const SLOT_US: i64 = 500_000;
+const SLOTS: usize = 60;
+/// The floor goes up when no packet has come within this of it for half a second (µs).
+const REBASE_US: f64 = 2_000.0;
+/// The network's part of the wait is never more than this (µs, `with_max_wait`): what a longer stall leaves is
+/// concealed, then caught up. ITU-R BT.1359 allows sound up to about 100 ms behind the picture before it is noticed;
+/// the device's buffer (20 to 40 ms) comes on top.
+const MAX_WAIT_US: f64 = 30_000.0;
+/// How fast the target falls, a share of the time passed (1 %: 10 ms a second). The playout follows it by leaving
+/// out periods of the sound.
+const SHRINK: f64 = 0.01;
+/// At most one period left out this often (µs), while the sound is late by less than FAST_US; beyond, every
+/// ACCEL_FAST_US (NetEq's "fast accelerate"). Beyond HARD_LATE_US late it skips at once, cross-faded.
+const ACCEL_EVERY_US: i64 = 100_000;
+const ACCEL_FAST_US: i64 = 30_000;
+const FAST_US: f64 = 50_000.0;
+const HARD_LATE_US: f64 = 120_000.0;
 /// After a frame was lost, the target covers the wait for a copy this long (µs).
 const RED_WAIT_FOR_US: i64 = 30_000_000;
+
+/// The concealment's level after `k` samples a channel concealed in a row: whole for 30 ms, then down to silence by
+/// 90 ms. A few pitch periods repeated are not heard as such, a long buzz is (G.711 Appendix I fades after 10 ms,
+/// libopus's own concealment keeps a pitch for about 100 ms); for music nothing conceals much longer.
+fn plc_gain(k: usize) -> f64 {
+    (1.0 - k.saturating_sub(6 * FRAME) as f64 / (12 * FRAME) as f64).max(0.0)
+}
+
+/// The gain a sample on from `g`, heading for `want`: never more than 1/FADE a sample.
+fn step_gain(g: f64, want: f64) -> f64 {
+    let d = 1.0 / FADE as f64;
+    if want > g {
+        (g + d).min(want)
+    } else {
+        (g - d).max(want)
+    }
+}
 
 /// Turns a packet into PCM.
 pub trait Decode: Send {
@@ -188,6 +228,8 @@ pub struct Stats {
     pub repeated: u32,
     /// Jumps of more than 20 ms (skips and silences with fades).
     pub resyncs: u32,
+    /// Periods of the sound left out to catch up (each 10 to 15 ms, cross-faded).
+    pub accelerated: u32,
     /// The wait the jitter buffer aims for, and the jitter's 95th percentile, in ms.
     pub target_ms: f64,
     pub jitter_ms: f64,
@@ -214,18 +256,6 @@ struct Packet {
     data: Vec<u8>,
     /// From a copy in a later packet.
     copy: bool,
-}
-
-/// Packets that came at once.
-#[derive(Clone, Copy)]
-struct Arrival {
-    /// When the last of them came, how many, and how much sound they brought (µs).
-    at: i64,
-    packets: u32,
-    sound: f64,
-    /// How long nothing came before them, and how much of that the arrival before brought sound for (µs).
-    quiet: f64,
-    covered: f64,
 }
 
 /// What the regulator makes of a packet about to be played.
@@ -277,8 +307,9 @@ pub struct Playout {
     /// Samples a channel concealed in a row, and the concealment's continuation, faded into the next real frame.
     concealed: usize,
     tail: Vec<i16>,
-    /// The next frame into the fifo fades in (a start, a jump), its first `trim` frames left out.
-    fade_in: bool,
+    /// The gain the samples go into the fifo with: it heads for 1, for the concealment's level while concealing, for
+    /// 0 before a silence, by 1/FADE a sample at most. The next frame's first `trim` frames are left out.
+    gain: f64,
     trim: usize,
     /// How far behind its packet the nearest copy comes (µs; 0 before any), when a copy last came before its frame
     /// (a loss), and the last frame played or concealed (a copy of it or one before is of no use, also while stopped).
@@ -287,17 +318,24 @@ pub struct Playout {
     last_gap: Option<i64>,
     /// The frames that came in their own packets, bit k for `last_seq` − k.
     seen: u64,
-    /// The packets that came last, at once (copies aside).
-    arrival: Option<Arrival>,
-    /// The lateness held, of packets that came after their turn and of stalls, over the last HOLD_US: (when, µs),
-    /// each later one less than the one before (one that is no more than a later one's is of no more use).
-    holds: VecDeque<(i64, f64)>,
+    /// The latest arrival of each of the last SLOTS slots: (when the slot began, µs late).
+    slots: VecDeque<(i64, f64)>,
+    /// Since when no packet has come within REBASE_US of the floor, and the least late of them.
+    rebase: Option<(i64, f64)>,
     pub stats: Stats,
     frame: Vec<i16>,
+    spare: Vec<i16>,
     /// The sender's frame length (`start.audio.frame_ms`), and the last packet's, in samples a channel: how long a
     /// packet that never came is.
     nominal: usize,
     packet: usize,
+    /// The most the network's part of the wait may be (µs), how fast the target may fall (µs a µs), and beyond what
+    /// lateness the playout skips at once (µs) rather than leaving out periods.
+    max_wait: f64,
+    shrink: f64,
+    hard_us: f64,
+    /// When a period was last left out.
+    last_accel: Option<i64>,
 }
 
 impl Playout {
@@ -329,18 +367,23 @@ impl Playout {
             hist: VecDeque::new(),
             concealed: 0,
             tail: Vec::new(),
-            fade_in: false,
+            gain: 0.0,
             trim: 0,
             red_wait: 0.0,
             fed: None,
             last_gap: None,
             seen: 0,
-            arrival: None,
-            holds: VecDeque::new(),
+            slots: VecDeque::new(),
+            rebase: None,
             stats: Stats::default(),
             frame: vec![0; MAX_PACKET * channels.max(1)],
+            spare: Vec::new(),
             nominal: FRAME,
             packet: FRAME,
+            max_wait: MAX_WAIT_US,
+            shrink: SHRINK,
+            hard_us: HARD_LATE_US,
+            last_accel: None,
         }
     }
 
@@ -350,6 +393,20 @@ impl Playout {
         let n = (ms * RATE as f64 / 1000.0).round() as usize;
         self.nominal = n.clamp(FRAME / 2, MAX_PACKET);
         self.packet = self.nominal;
+        self
+    }
+
+    /// The most the network's part of the wait may be (ms; 30 when not said). More rides out longer stalls whole, at
+    /// that much more delay.
+    pub fn with_max_wait(mut self, ms: f64) -> Playout {
+        self.max_wait = ms.max(0.0) * 1000.0;
+        self
+    }
+
+    /// How fast the target falls (a share of the time passed), and the skip's threshold (ms): for the tests.
+    #[cfg(test)]
+    fn with_tuning(mut self, shrink: f64, hard_ms: f64) -> Playout {
+        (self.shrink, self.hard_us) = (shrink, hard_ms * 1000.0);
         self
     }
 
@@ -386,23 +443,7 @@ impl Playout {
         self.last_pts = Some(self.last_pts.map_or(p, |l| l.max(p)));
         // Late ones count most: they are the jitter the target has to cover.
         let late = self.next.is_some_and(|n| s < n);
-        let len = self.length_us(&data);
-        self.arrival = Some(match self.arrival {
-            Some(a) if (now - a.at).abs() < TOGETHER_US => Arrival {
-                at: now,
-                packets: a.packets + 1,
-                sound: a.sound + len,
-                ..a
-            },
-            a => Arrival {
-                at: now,
-                packets: 1,
-                sound: len,
-                quiet: a.map_or(0.0, |a| (now - a.at) as f64),
-                covered: a.map_or(0.0, |a| a.sound),
-            },
-        });
-        self.measure(p, now, late, len);
+        self.measure(p, now);
         if late {
             self.stats.late += 1;
             return;
@@ -461,17 +502,22 @@ impl Playout {
     }
 
     fn restart(&mut self) {
+        // What is waiting plays out, fading to silence, before the new stream starts.
+        self.fade_out();
+        let (fifo, prev) = (std::mem::take(&mut self.fifo), self.prev.clone());
         let stats = std::mem::take(&mut self.stats);
         let fresh = Playout::new(self.ch, std::mem::replace(&mut self.dec, Box::new(Pcm)));
-        let nominal = self.nominal;
+        let (nominal, tuning) = (self.nominal, (self.max_wait, self.shrink, self.hard_us));
         *self = fresh;
         (self.nominal, self.packet) = (nominal, nominal);
+        (self.max_wait, self.shrink, self.hard_us) = tuning;
+        (self.fifo, self.prev) = (fifo, prev);
         self.stats = stats;
         self.stats.resyncs += 1;
     }
 
-    /// The jitter of a packet `len` µs long arriving now, and the target from it.
-    fn measure(&mut self, pts: i64, now: i64, late: bool, len: f64) {
+    /// The jitter of a packet arriving now, and the target from it.
+    fn measure(&mut self, pts: i64, now: i64) {
         let lag = (now - pts) as f64;
         let floor = match self.floor {
             Some((f, at)) => (f + FLOOR_RISE * (now - at) as f64).min(lag),
@@ -481,9 +527,39 @@ impl Playout {
             // A second off the floor: the sender's clock was set anew, not a network. Measured from here.
             self.floor = Some((lag, now));
             self.jitter.clear();
-            self.holds.clear();
+            self.slots.clear();
             return;
         }
+        // A network slower for good (a longer way, a sender that paused and went on with its pts): no packet has come
+        // within REBASE_US of the floor for half a second. The floor goes up to the least of them; else, with the wait
+        // capped, every packet would be too late for it.
+        let floor = match self.rebase {
+            Some((since, least)) if lag - floor > REBASE_US => {
+                let least = least.min(lag - floor);
+                if now - since >= SLOT_US {
+                    self.rebase = None;
+                    let up = least;
+                    self.jitter
+                        .iter_mut()
+                        .for_each(|j| j.1 = (j.1 - up).max(0.0));
+                    self.slots
+                        .iter_mut()
+                        .for_each(|j| j.1 = (j.1 - up).max(0.0));
+                    floor + up
+                } else {
+                    self.rebase = Some((since, least));
+                    floor
+                }
+            }
+            _ if lag - floor > REBASE_US => {
+                self.rebase = Some((now, lag - floor));
+                floor
+            }
+            _ => {
+                self.rebase = None;
+                floor
+            }
+        };
         self.floor = Some((floor, now));
         // Packets that come at once (a sender that sends the frames of a 20 ms buffer together, a burst after a stall)
         // are one arrival, as late as its first frame: that is the one waited for. Counted one by one, the frames right
@@ -499,31 +575,23 @@ impl Playout {
         let mut j: Vec<f64> = self.jitter.iter().map(|j| j.1).collect();
         j.sort_by(f64::total_cmp);
         let q = j[((j.len() - 1) as f64 * QUANTILE).round() as usize];
-        // A packet that came after its turn (it was concealed): its lateness is held, so that a late one that recurs
-        // (a sender's timer, a card's period) is not concealed every time. Only up to HOLD_MAX_US past the
-        // quantile: a long tail is concealment's, not a delay kept for a minute.
-        if late {
-            self.hold(now, (lag - floor).min(q + HOLD_MAX_US));
+        // The slots: each one's latest, the last 30 s of them, and their 95th percentile. The jitter of the last 2 s
+        // still counts at once (within a slot, the slot's own latest does too).
+        let late = lag - floor;
+        match self.slots.back_mut() {
+            Some(w) if now - w.0 < SLOT_US => w.1 = w.1.max(late),
+            _ => self.slots.push_back((now, late)),
         }
-        // A stall: a Wi-Fi link that stops sending for a while, then sends all it kept at once. Most of the time the
-        // sound has run dry and starts again, and those of the burst are not late (nothing was waiting for them);
-        // but a stall comes again, as long or less. So its length is held as a late packet's lateness is, and the
-        // stalls after it are played through. It lasted no longer than the quiet before the burst, nor than the
-        // burst's lateness and a packet (the first one held up may have been sent up to a packet after it began),
-        // and the next as long may begin just as one is sent: that much is held. It is a stall when several packets
-        // come together after nothing came for longer than the sound the last arrival brought, a late packet's hold
-        // and a packet: a shorter one cannot be told from a packet late on its own, which the next follows closely.
-        if let Some(a) = self
-            .arrival
-            .filter(|a| a.packets > 1 && a.quiet - a.covered > q + HOLD_MAX_US + len)
-        {
-            let burst = self.jitter.back().map_or(0.0, |j| j.1);
-            self.hold(now, (burst + len).min(a.quiet).min(STALL_MAX_US));
+        while self.slots.len() > SLOTS {
+            self.slots.pop_front();
         }
-        while self.holds.front().is_some_and(|h| now - h.0 > HOLD_US) {
-            self.holds.pop_front();
-        }
-        let held = self.holds.front().map_or(0.0, |h| h.1);
+        // The 95th percentile of 60: the fourth latest slot (none while there are fewer than four).
+        let mut w: Vec<f64> = self.slots.iter().map(|w| w.1).collect();
+        w.sort_by(|a, b| b.total_cmp(a));
+        let slow = w
+            .get(SLOTS - 1 - ((SLOTS - 1) as f64 * QUANTILE).round() as usize)
+            .copied()
+            .unwrap_or(0.0);
         // A packet is decoded when the frame its first sample falls in is taken: up to a frame before it is heard, and
         // a card that takes several frames a cycle takes them all at the first. While losses come, a lost frame's copy
         // is waited for too.
@@ -533,10 +601,13 @@ impl Playout {
         // the regulator follows a growing target at 1 ms a second. So the start waits a tenth of the quantile more, which
         // the target then sheds as fast as the regulator follows (nothing on a steady network).
         let starting = if self.next.is_none() { START * q } else { 0.0 };
-        let want =
-            q.max(held) + (self.cycle() * FRAME_US as u32) as f64 + MARGIN_US + red + starting;
+        let want = q.max(slow).min(self.max_wait)
+            + (self.cycle() * FRAME_US as u32) as f64
+            + MARGIN_US
+            + red
+            + starting;
         let shrunk = match self.target_at {
-            Some(at) => self.target - MAX_RATE * (now - at).max(0) as f64,
+            Some(at) => self.target - self.shrink * (now - at).max(0) as f64,
             None => 0.0,
         };
         // Until the sound plays there is nothing to keep steady: the target is what this moment wants. A one-off
@@ -548,15 +619,7 @@ impl Playout {
         };
         self.target_at = Some(now);
         self.stats.target_ms = self.target / 1000.0;
-        self.stats.jitter_ms = q / 1000.0;
-    }
-
-    /// Holds `us` of lateness from `now` on, for HOLD_US.
-    fn hold(&mut self, now: i64, us: f64) {
-        while self.holds.back().is_some_and(|h| h.1 <= us) {
-            self.holds.pop_back();
-        }
-        self.holds.push_back((now, us));
+        self.stats.jitter_ms = q.max(slow) / 1000.0;
     }
 
     /// The frames the card takes a cycle: the 90th percentile of the last WINDOW_US, so that a one-off is left out.
@@ -610,8 +673,9 @@ impl Playout {
         while self.cycles.front().is_some_and(|c| now - c.0 > WINDOW_US) {
             self.cycles.pop_front();
         }
-        if self.next.is_none() && !self.start(now) {
-            out.fill(0);
+        // Stopped: what is left plays out first (it ends in a fade to silence), then the sound may start again.
+        if self.next.is_none() && (!self.fifo.is_empty() || !self.start(now)) {
+            self.drain(out);
             return;
         }
         // Enough for this frame, a dropped sample and the interpolation's look ahead.
@@ -619,18 +683,27 @@ impl Playout {
             self.feed(now, ahead_us);
         }
         if self.fifo.len() < (FRAME + 2) * self.ch {
-            // Ran dry: what is left, faded out, then silence.
-            (self.slide, self.frac) = (0, 0.0);
-            // (Up to a frame of it: a sample or two more, kept for the interpolation, go.)
-            let n = (self.fifo.len() / self.ch).min(FRAME);
-            out.fill(0);
-            for (i, s) in self.fifo.drain(..).take(n * self.ch).enumerate() {
-                let g = 1.0 - (i / self.ch) as f64 / n.max(1) as f64;
-                out[i] = (s as f64 * g) as i16;
-            }
+            self.drain(out);
             return;
         }
         self.render(out);
+    }
+
+    /// Ran dry: up to a frame of what is left (the fade out of an underrun, a restart), then silence.
+    fn drain(&mut self, out: &mut [i16]) {
+        (self.slide, self.frac) = (0, 0.0);
+        out.fill(0);
+        let n = self.fifo.len().min(out.len());
+        for (o, s) in out.iter_mut().zip(self.fifo.drain(..n)) {
+            *o = s;
+        }
+        // A sample or two, kept for the interpolation: nothing to play them with.
+        if self.fifo.len() < 3 * self.ch {
+            self.fifo.clear();
+        }
+        if let Some(last) = out.chunks_exact(self.ch).nth((n / self.ch).max(1) - 1) {
+            self.prev.copy_from_slice(last);
+        }
     }
 
     /// Starts when the first packet waiting has waited the target, to the sample: packets that waited a frame longer
@@ -654,7 +727,9 @@ impl Playout {
                 return false;
             }
             self.next = Some(s);
-            self.fade_in = true;
+            // From silence: the gain rises from where it is (0 after an underrun's fade). The history before the
+            // silence is no sound to go on from: a period found across the two would not be one.
+            self.hist.clear();
             self.trim = (e * RATE as f64 / 1e6) as usize;
             self.integral = 0.0;
             self.rate = 0.0;
@@ -677,6 +752,8 @@ impl Playout {
         let mut frame = std::mem::take(&mut self.frame);
         frame.resize(MAX_PACKET * self.ch, 0);
         let mut hold = false;
+        // Concealed: how many samples were before this frame (its gain follows the concealment's).
+        let mut plc = None;
         if let Some(p) = self.queue.remove(&seq) {
             // When its first sample will be heard: after the sound already waiting, and the frames pulled before it in
             // this cycle of the card.
@@ -691,11 +768,22 @@ impl Playout {
                 len,
             ) {
                 Act::Skip(k, n) => {
-                    self.fade_tail();
-                    self.fade_in = true;
+                    // A cross-fade, as ALVR's on an overflow: the sound before goes on (extrapolated) into the
+                    // first of the packet played next, which takes over from it.
+                    self.tail = self.continuation(self.tail_len());
                     // From this packet's start, after what the start already leaves out of it; or the next's.
                     self.trim = if k > 0 { n } else { self.trim + n };
                     if k > 0 {
+                        // The decoder still decodes them, unheard: its state goes on as the encoder's did, and the
+                        // packet played next decodes as if nothing was left out.
+                        let mut spare = std::mem::take(&mut self.spare);
+                        spare.resize(MAX_PACKET * self.ch, 0);
+                        self.dec.decode(Some(&p.data), &mut spare);
+                        for s in seq + 1..seq + k {
+                            let q = self.queue.remove(&s);
+                            self.dec.decode(q.as_ref().map(|q| &q.data[..]), &mut spare);
+                        }
+                        self.spare = spare;
                         self.stats.overflow_dropped += k as u32;
                         self.next = Some(seq + k);
                         self.frame = frame;
@@ -703,25 +791,29 @@ impl Playout {
                     }
                 }
                 Act::Silence(n) => {
-                    self.fade_tail();
-                    self.fifo.extend(std::iter::repeat_n(0, n * self.ch));
-                    self.fade_in = true;
+                    // Faded out (the sound before goes on as it fades), the rest silent, and the gain rises again
+                    // with the packet.
+                    let m = self.fade_out();
+                    self.hist.clear();
+                    self.fifo
+                        .extend(std::iter::repeat_n(0, n.saturating_sub(m) * self.ch));
                 }
                 Act::Play => {}
             }
             // Whole frames of all channels.
             let n = self.dec.decode(Some(&p.data), &mut frame) / self.ch;
             if n == 0 {
-                self.conceal(&mut frame, None);
+                plc = Some(self.concealed);
+                let (n, _) = self.conceal(&mut frame, None);
+                self.concealed += n;
             } else {
                 frame.truncate(n * self.ch);
                 self.packet = n;
+                self.concealed = 0;
             }
             if p.copy {
                 self.stats.repaired += 1;
             }
-            self.mend(&mut frame);
-            self.concealed = 0;
             let ms = ((now - p.arrival) as f64 + waiting_us + ahead_us as f64) / 1000.0;
             self.stats.audio_ms.push_back(ms as f32);
             // The last 2 s of packets.
@@ -730,24 +822,33 @@ impl Playout {
                 self.stats.audio_ms.pop_front();
             }
         } else if self.queue.is_empty() && self.concealed >= STARVE.max(2 * self.packet) {
-            // Nothing for 40 ms (two packets, if longer): the sound has faded out; start again at the target when
-            // packets come. One long packet lost is no underrun: the next is due as the concealment ends.
+            // Nothing for 40 ms (two packets, if longer): the sound fades out the rest of the way, over 5 ms at most;
+            // start again at the target when packets come. One long packet lost is no underrun: the next is due as
+            // the concealment ends.
             self.stats.underruns += 1;
             self.next = None;
+            self.fade_out();
             self.frame = frame;
             return;
         } else {
             self.stats.plc += 1;
-            // The sound plays too soon for the target (which has just grown) and nothing at all is here: the packet is
-            // late, not lost. A stretch of concealment is played before it, the sound that much later: the quick way
-            // to the target, where the regulator would take seconds. Otherwise it is skipped.
-            // (Whatever the packets' length: a stretch is a lag of 10 to 15 ms, and 60 ms packets waited 11 ms short
-            // for seconds behind a target that grew at the start, a packet in three concealed.)
-            let short = self.queue.is_empty() && self.error < -(FRAME_US as f64) / 2.0;
-            let packet = self.packet * self.ch;
-            self.dec.decode(None, &mut frame[..packet]);
-            let (n, stretch) = self.conceal(&mut frame, short.then_some(-self.error));
+            // Nothing at all is here: the packet is late (a stall), or lost with nothing after it yet. It is waited
+            // for, the sound stretched by a whole period at a time (NetEq's "expand"), so that whatever comes is
+            // played, not thrown away as late; what that adds is caught up after by leaving periods out. With
+            // packets after it here, it was lost (or comes later than they): concealed for its length, and skipped.
+            let expand = self.queue.is_empty();
+            plc = Some(self.concealed);
+            let (n, stretch) = self.conceal(&mut frame, expand.then_some(f64::INFINITY));
             self.concealed += n;
+            if !stretch {
+                // The decoder is given the last packet again for the one it misses (none for a stretch: the packet
+                // it misses is still to come).
+                let packet = self.packet * self.ch;
+                let mut spare = std::mem::take(&mut self.spare);
+                spare.resize(packet, 0);
+                self.dec.decode(None, &mut spare);
+                self.spare = spare;
+            }
             if stretch {
                 self.error += n as f64 * 1e6 / RATE as f64;
                 self.stats.stretched += 1;
@@ -758,38 +859,60 @@ impl Playout {
             self.next = Some(seq + 1);
             self.fed = Some(seq);
         }
-        self.hist.extend(frame.iter().copied());
+        // Never the whole packet.
+        let len = frame.len() / self.ch;
+        // (What a start or a skip leaves out is of the packet's own sound: a concealment goes on from the sound before
+        // it, and a part of it left out would be a jump.)
+        let trim = std::mem::take(&mut self.trim);
+        let from = if plc.is_some() {
+            0
+        } else {
+            trim.min(len.saturating_sub(1)) * self.ch
+        };
+        // The sound before (a concealment's, or a skip's) goes on into the first that is heard.
+        if plc.is_none() {
+            self.mend(&mut frame[from..]);
+        }
+        // The history is the sound as decoded or concealed, before any gain: what it goes on from has no fade in it.
+        self.hist.extend(frame[from..].iter().copied());
         while self.hist.len() > HISTORY * self.ch {
             self.hist.pop_front();
         }
-        // Never the whole packet.
-        let len = frame.len() / self.ch;
-        let from = std::mem::take(&mut self.trim).min(len.saturating_sub(1)) * self.ch;
-        if std::mem::take(&mut self.fade_in) {
-            for i in 0..FADE.min(len - from / self.ch) {
-                let g = (i + 1) as f64 / (FADE + 1) as f64;
-                for c in 0..self.ch {
-                    let at = from + i * self.ch + c;
-                    frame[at] = (frame[at] as f64 * g) as i16;
-                }
-            }
-        }
-        self.fifo.extend(frame[from..].iter().copied());
+        self.put(&frame[from..], plc);
         self.frame = frame;
     }
 
-    /// Fades out the sound waiting in the fifo, ahead of a jump.
-    fn fade_tail(&mut self) {
-        let waiting = self.fifo.len() / self.ch;
-        let k = waiting.min(FADE);
-        for i in 0..k {
-            let g = 1.0 - (i + 1) as f64 / k as f64;
-            for c in 0..self.ch {
-                let at = (waiting - k + i) * self.ch + c;
-                self.fifo[at] = (self.fifo[at] as f64 * g) as i16;
-            }
+    /// Samples into the fifo, the gain heading for the concealment's level (`plc`: samples concealed before these) or
+    /// for 1, by 1/FADE a sample at most.
+    fn put(&mut self, frame: &[i16], plc: Option<usize>) {
+        let ch = self.ch;
+        for (i, f) in frame.chunks_exact(ch).enumerate() {
+            let want = plc.map_or(1.0, |k| plc_gain(k + i));
+            self.gain = step_gain(self.gain, want);
+            self.fifo
+                .extend(f.iter().map(|&v| (v as f64 * self.gain).round() as i16));
         }
+    }
+
+    /// The sound goes on (extrapolated) as the gain falls to 0, by 1/FADE a sample: the samples it took (FADE at most).
+    fn fade_out(&mut self) -> usize {
+        let n = (self.gain * FADE as f64).ceil() as usize;
+        let more = self.continuation(n);
+        for f in more.chunks_exact(self.ch) {
+            self.gain = step_gain(self.gain, 0.0);
+            self.fifo
+                .extend(f.iter().map(|&v| (v as f64 * self.gain).round() as i16));
+        }
+        self.gain = 0.0;
         self.tail.clear();
+        n
+    }
+
+    /// How much of the sound before a real frame fades into it: 5 ms, 10 ms before packets of 20 ms or more, whose
+    /// decoder takes longer to come back after a gap (libopus: -10 dB off in its first ms, -25 dB by its 5th, against
+    /// -32 dB in the first ms with 5 ms packets): the phase step at the splice went from 0.19 to 0.08 rad.
+    fn tail_len(&self) -> usize {
+        (self.packet / 2).clamp(FRAME, 2 * FRAME)
     }
 
     /// The error of the packet of `pts`, `len_us` long, first heard `at`: the rate of drops or repeats from it, or a
@@ -797,7 +920,7 @@ impl Playout {
     fn regulate(&mut self, pts: i64, at: i64, len_us: f64) -> Act {
         let e = self.waited(pts, at) - self.target;
         self.error = e;
-        if e.abs() > HARD_US {
+        if e > self.hard_us || e < -HARD_US {
             self.stats.resyncs += 1;
             self.integral = 0.0;
             self.rate = 0.0;
@@ -808,6 +931,37 @@ impl Playout {
                 Act::Skip(k as i64, ((e - k * len_us) * RATE as f64 / 1e6) as usize)
             } else {
                 Act::Silence((-e * RATE as f64 / 1e6) as usize)
+            };
+        }
+        // Too late by a whole period of the sound or more: one period is left out, the sound before going on
+        // (extrapolated) into the sound a period later, which for any steady pitch is the same. As NetEq's
+        // "accelerate", at most one every ACCEL_EVERY_US (10 to 15 % faster; 30 to 50 % beyond FAST_US): what a
+        // stall left behind is played and caught up within a second, where the regulator's 0.1 % took a minute.
+        if let Some(lag) = self
+            .lag()
+            .filter(|_| {
+                let every = if e > FAST_US {
+                    ACCEL_FAST_US
+                } else {
+                    ACCEL_EVERY_US
+                };
+                self.last_accel.is_none_or(|t| at - t >= every)
+            })
+            .map(|l| l.round())
+            .filter(|&l| e > l * 1e6 / RATE as f64 + MARGIN_US / 2.0)
+        {
+            self.last_accel = Some(at);
+            self.stats.accelerated += 1;
+            self.integral = 0.0;
+            self.rate = 0.0;
+            self.last_ctl = None;
+            // This packet's start (what is already left out of it, and the period), or the next ones'.
+            let len = (len_us * RATE as f64 / 1e6).round().max(1.0) as usize;
+            let cut = self.trim + lag as usize;
+            return if cut < len {
+                Act::Skip(0, lag as usize)
+            } else {
+                Act::Skip((cut / len) as i64, cut % len)
             };
         }
         let dt = self
@@ -825,7 +979,8 @@ impl Playout {
     /// decoder that missed a packet blends the sound before the gap into the first 2.5 ms it decodes after it (the
     /// codec's overlap); that half is not heard.
     fn mend(&mut self, frame: &mut [i16]) {
-        if self.tail.is_empty() {
+        if self.tail.is_empty() || frame.is_empty() {
+            self.tail.clear();
             return;
         }
         let n = (self.tail.len() / self.ch).min(frame.len() / self.ch);
@@ -841,28 +996,38 @@ impl Playout {
     }
 
     /// A frame for a packet that never came (as long as the last packet), from the sound before it: the stretch one lag
-    /// back, the lag whose past best matches the last 5 ms, fading out after 20 ms in a row. Its continuation is kept to fade into
-    /// the next real frame. `short`: the sound is that many µs early; if a whole lag is no more than twice that, the
-    /// stretch is a whole lag (a whole number of the sound's periods) in place of a frame, and its length in samples
-    /// is returned, with true. A frame put in alone (5 ms: 4.99 periods of 997 Hz) leaves the sound after it out of
-    /// phase.
+    /// back, the lag whose past best matches the last 5 ms. Its level is the gain's (`plc_gain`: whole for 30 ms in a
+    /// row, then fading), not the frame's. Its continuation is kept to fade into the next real frame. `short`: the
+    /// sound is that many µs early; if a whole lag is no more than twice that, the stretch is a whole lag (a whole
+    /// number of the sound's periods) in place of a frame, and its length in samples is returned, with true. A frame
+    /// put in alone (5 ms: 4.99 periods of 997 Hz) leaves the sound after it out of phase.
     fn conceal(&mut self, frame: &mut Vec<i16>, short: Option<f64>) -> (usize, bool) {
         let ch = self.ch;
-        let h: Vec<i16> = self.hist.iter().copied().collect();
-        let len = h.len() / ch;
         let packet = self.packet;
-        frame.clear();
-        frame.resize(packet * ch, 0);
-        self.tail.clear();
-        if len < MAX_LAG + MATCH {
-            return (packet, false);
-        }
-        let mono = |i: usize| {
-            h[i * ch..(i + 1) * ch]
-                .iter()
-                .map(|&s| s as f64)
-                .sum::<f64>()
+        let lag = self.lag();
+        let (n, stretch) = match (short, lag) {
+            (Some(us), Some(lag)) if lag.round() * 1e6 / RATE as f64 <= 2.0 * us => {
+                (lag.round() as usize, true)
+            }
+            _ => (packet, false),
         };
+        self.splice(lag);
+        let ext = self.extrapolate(lag, n + self.tail_len());
+        frame.clear();
+        frame.extend_from_slice(&ext[..n * ch]);
+        self.tail = ext[n * ch..].to_vec();
+        (n, stretch)
+    }
+
+    /// The lag (10 to 15 ms) whose past best matches the last 5 ms of the history, to a fraction of a sample; None
+    /// while the history is shorter.
+    fn lag(&self) -> Option<f64> {
+        let ch = self.ch;
+        let len = self.hist.len() / ch;
+        if len < MAX_LAG + MATCH {
+            return None;
+        }
+        let mono = |i: usize| (0..ch).map(|c| self.hist[i * ch + c] as f64).sum::<f64>();
         let score = |l: usize| {
             let (mut xy, mut yy) = (0.0, 0.0);
             for i in len - MATCH..len {
@@ -897,24 +1062,115 @@ impl Playout {
         } else {
             0.0
         };
-        let lag = (MIN_LAG + k) as f64 + frac;
-        let (n, stretch) = match short {
-            Some(us) if lag.round() * 1e6 / RATE as f64 <= 2.0 * us => (lag.round() as usize, true),
-            _ => (packet, false),
+        // Then to a twentieth of a sample, the history read between its samples: the parabola alone missed by up to a
+        // third of a sample, a step of 0.04 rad at the splice that a stretch of several periods repeats each period
+        // (a click every 10 ms in a tone).
+        let at = |x: f64| {
+            let j = x.floor() as usize;
+            let t = x - j as f64;
+            let (p0, p1, p2, p3) = (
+                mono(j - 1),
+                mono(j),
+                mono(j + 1),
+                mono((j + 2).min(len - 1)),
+            );
+            p1 + 0.5
+                * t
+                * (p2 - p0
+                    + t * (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3 + t * (3.0 * (p1 - p2) + p3 - p0)))
         };
-        // Gains at the frame's start and end: whole for 20 ms, then down to silence by 60 ms (as G.711's Appendix I
-        // concealment: a few pitch periods repeated are not heard as such, a long buzz is).
-        let gain =
-            |k: usize| (1.0 - k.saturating_sub(4 * FRAME) as f64 / (8 * FRAME) as f64).max(0.0);
-        let (g0, g1) = (gain(self.concealed), gain(self.concealed + n));
+        let fine = |l: f64| {
+            let (mut xy, mut yy) = (0.0, 0.0);
+            for i in len - MATCH..len {
+                let w = ((i + MATCH + 1 - len) as f64 / MATCH as f64).powi(2);
+                let y = at(i as f64 - l);
+                xy += w * mono(i) * y;
+                yy += w * y * y;
+            }
+            if yy > 0.0 {
+                xy / yy.sqrt()
+            } else {
+                0.0
+            }
+        };
+        let rough = (MIN_LAG + k) as f64 + frac;
+        let best = (-10..=10)
+            .map(|d| (rough + d as f64 * 0.05).clamp(MIN_LAG as f64, last as f64 - 2.0))
+            .max_by(|&a, &b| fine(a).total_cmp(&fine(b)))
+            .unwrap_or(rough);
+        Some(best)
+    }
+
+    /// `n` samples a channel that go on from the history: the best lag's, or with no lag (the history short, as just
+    /// after a start) the history backwards from its end, which has no step either. Silence would.
+    fn continuation(&mut self, n: usize) -> Vec<i16> {
+        let lag = self.lag();
+        self.splice(lag);
+        self.extrapolate(lag, n)
+    }
+
+    /// Readies the sound waiting for a continuation one `lag` back: its last SPLICE samples (not heard yet) blend into
+    /// the sound one lag before them, which the continuation goes on from, as G.711 Appendix I overlaps the last
+    /// quarter period. Where the history is not quite periodic (just after a cross-fade, or in music) the continuation
+    /// starts off its course by a step, and a stretch of several periods repeats it each period: a click every 10 ms.
+    fn splice(&mut self, lag: Option<f64>) {
+        let Some(lag) = lag else {
+            return;
+        };
+        let ch = self.ch;
+        let len = self.hist.len() / ch;
+        let k = SPLICE
+            .min(self.fifo.len() / ch)
+            .min(len.saturating_sub(lag as usize + 3));
+        let (fifo_len, g) = (self.fifo.len() / ch, self.gain);
+        for i in 0..k {
+            let w = (i + 1) as f64 / (k + 1) as f64;
+            let x = (len - k + i) as f64 - lag;
+            let j = x.floor() as usize;
+            let t = x - j as f64;
+            for c in 0..ch {
+                let at = |n: usize| self.hist[n * ch + c] as f64;
+                let (p0, p1, p2, p3) = (at(j - 1), at(j), at(j + 1), at(j + 2));
+                let v = p1
+                    + 0.5
+                        * t
+                        * (p2 - p0
+                            + t * (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3
+                                + t * (3.0 * (p1 - p2) + p3 - p0)));
+                let h = (len - k + i) * ch + c;
+                let blended = self.hist[h] as f64 * (1.0 - w) + v * w;
+                self.hist[h] = blended.round().clamp(i16::MIN as f64, i16::MAX as f64) as i16;
+                let f = (fifo_len - k + i) * ch + c;
+                self.fifo[f] = (self.fifo[f] as f64 * (1.0 - w) + v * g * w)
+                    .round()
+                    .clamp(i16::MIN as f64, i16::MAX as f64) as i16;
+            }
+        }
+    }
+
+    fn extrapolate(&self, lag: Option<f64>, n: usize) -> Vec<i16> {
+        let ch = self.ch;
+        let len = self.hist.len() / ch;
+        let Some(lag) = lag else {
+            let mut v = Vec::with_capacity(n * ch);
+            for i in 0..n {
+                for c in 0..ch {
+                    v.push(if len == 0 {
+                        0
+                    } else {
+                        // Back and forth over the history: len-1, len-2, ... 0, 0, 1, ...
+                        let k = i % (2 * len);
+                        let at = if k < len { len - 1 - k } else { k - len };
+                        self.hist[at * ch + c]
+                    });
+                }
+            }
+            return v;
+        };
         // The history and its continuation as one signal, each new sample the one `lag` before it (Catmull-Rom
         // between the samples around that point).
-        let mut sig: Vec<f64> = h.iter().map(|&v| v as f64).collect();
-        // The continuation the next real frame fades in from: 5 ms, 10 ms after packets of 20 ms or more, whose decoder
-        // takes longer to come back after a gap (libopus: -10 dB off in its first ms, -25 dB by its 5th, against -32
-        // dB in the first ms with 5 ms packets): the phase step at the splice went from 0.19 to 0.08 rad.
-        let tail = (packet / 2).clamp(FRAME, 2 * FRAME);
-        for i in 0..n + tail {
+        let mut sig: Vec<f64> = self.hist.iter().map(|&v| v as f64).collect();
+        for i in 0..n {
             let x = (len + i) as f64 - lag;
             let j = x.floor() as usize;
             let t = x - j as f64;
@@ -930,22 +1186,10 @@ impl Playout {
                 sig.push(v);
             }
         }
-        let ext: Vec<i16> = sig[len * ch..]
+        sig[len * ch..]
             .iter()
             .map(|v| v.round().clamp(i16::MIN as f64, i16::MAX as f64) as i16)
-            .collect();
-        frame.resize(n * ch, 0);
-        for i in 0..n {
-            let g = g0 + (g1 - g0) * i as f64 / n as f64;
-            for c in 0..ch {
-                frame[i * ch + c] = (ext[i * ch + c] as f64 * g) as i16;
-            }
-        }
-        self.tail = ext[n * ch..]
-            .iter()
-            .map(|&v| (v as f64 * g1) as i16)
-            .collect();
-        (n, stretch)
+            .collect()
     }
 
     /// One frame out of the fifo: the samples as they are, or, while a dropped or repeated sample is spread over
@@ -1083,6 +1327,9 @@ mod tests {
         /// Stalls of a Wi-Fi link, as a Mac's showed them: until this many seconds in, every 5 to 20 s nothing gets
         /// through for 80 to 250 ms (seeded), and what was held back comes at its end in a burst, 50 µs apart.
         stalls: (f64, u64),
+        /// A Mac's Wi-Fi as real runs showed it (seeded; 0: none): nothing through for 40 to 80 ms every 0.3 to 1.2 s,
+        /// for 150 to 250 ms every 10 to 20 s, what was held back coming at the end in a burst.
+        wifi: u64,
     }
 
     const STEADY: Net = Net {
@@ -1094,6 +1341,7 @@ mod tests {
         pairs: false,
         step: (0.0, 0.0),
         stalls: (0.0, 0),
+        wifi: 0,
     };
 
     /// `secs` of the tone through `net`, the sender `ppm` fast, played by a card on this receiver's clock; the
@@ -1124,7 +1372,11 @@ mod tests {
             Codec::Opus => Box::new(Opus::new(crate::opus::Decoder::new(RATE, 2).unwrap())),
             Codec::Pcm => Box::new(Pcm),
         };
-        let mut p = Playout::new(2, dec).with_frame_ms(ms);
+        let (wait, shrink, hard) = TUNING.with(|c| c.get());
+        let mut p = Playout::new(2, dec)
+            .with_frame_ms(ms)
+            .with_max_wait(wait)
+            .with_tuning(shrink, hard);
         let frames = (ms * RATE as f64 / 1000.0) as usize;
         let len_us = ms * 1000.0;
         let back = luch_proto::red::distances(ms as u32);
@@ -1140,7 +1392,9 @@ mod tests {
         let mut played = Vec::new();
         let mut now = 0i64;
         let end = (secs * 1e6) as i64;
-        let stalls = stalls(net.stalls);
+        let mut stalls = stalls(net.stalls);
+        stalls.extend(wifi(secs, net.wifi));
+        stalls.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut burst = 0i64;
         while now < end {
             while sent <= now as f64 {
@@ -1221,6 +1475,28 @@ mod tests {
             }
             v.push((t, t + 80e3 + 170e3 * rng.next()));
         }
+    }
+
+    /// `Net::wifi`'s stalls: (from, to) in µs.
+    fn wifi(secs: f64, seed: u64) -> Vec<(f64, f64)> {
+        if seed == 0 {
+            return Vec::new();
+        }
+        let mut v = Vec::new();
+        let mut rng = Rng(seed);
+        let (mut t, mut long) = (0.0, 10e6 * rng.next());
+        while t < secs * 1e6 {
+            let len = if t >= long {
+                long = t + 10e6 + 10e6 * rng.next();
+                150e3 + 100e3 * rng.next()
+            } else {
+                40e3 + 40e3 * rng.next()
+            };
+            v.push((t, t + len));
+            t += len + 300e3 + 900e3 * rng.next();
+        }
+        v.retain(|s| s.0 > 0.0);
+        v
     }
 
     /// The discontinuities of a take (luch-latency's tone detector), its first second left out.
@@ -1338,13 +1614,15 @@ mod tests {
                     let name = format!("loss {loss} jitter {pareto} copies {red}");
                     eprintln!("{name}: {} {s:?}", r.summary());
                     assert_eq!((s.underruns, s.resyncs), (0, 0), "{name}: {s:?}");
-                    let clicks = r
-                        .events
-                        .iter()
-                        .filter(|e| !matches!(e.kind, luch_latency::tone::Kind::Dip))
-                        .count();
-                    assert_eq!(clicks, 0, "{name}: {} {s:?}", r.summary());
-                    assert!(r.worst_phase_rad < 0.02, "{name}: {} {s:?}", r.summary());
+                    // No click, no gap. A wait for a packet that was lost (a stretch of the sound, then the loss
+                    // concealed after all) moves the tone's phase by up to 0.08 rad, over the splice's 2 ms: no
+                    // step. (Before stretches, the phase moved less than 0.02 rad.)
+                    assert!(
+                        r.clicks.is_empty() && r.gaps.is_empty(),
+                        "{name}: {} {s:?}",
+                        r.summary()
+                    );
+                    assert!(r.worst_phase_rad < 0.1, "{name}: {} {s:?}", r.summary());
                 }
             }
         }
@@ -1375,8 +1653,10 @@ mod tests {
         for i in 430..1_010u32 {
             p.push(i, i * 5_000, tone.packet(), (i * 5_000) as i64 + 1_000);
         }
-        // 2.9 s later: down by 0.1 % of it at most, though the jitter is gone.
-        assert!(p.stats.target_ms >= high - 3.0, "{:?}", p.stats);
+        // 2.9 s later: down by 1 % of it at most (the playout follows by leaving out periods), though the jitter is
+        // gone. (It fell by 0.1 % before.)
+        assert!(p.stats.target_ms >= high - 29.5, "{:?}", p.stats);
+        assert!(p.stats.target_ms < high, "{:?}", p.stats);
     }
 
     /// Running dry with a sample more than a frame left (kept for the interpolation): one frame out, no more.
@@ -1494,14 +1774,15 @@ mod tests {
 
     fn short(s: &Stats) -> String {
         format!(
-            "plc {} late {} repaired {} underruns {} resyncs {} skipped {} dropped {} repeated {} target {:.1} ms \
-             jitter {:.1} ms",
+            "plc {} late {} repaired {} underruns {} resyncs {} skipped {} accel {} dropped {} repeated {} target \
+             {:.1} ms jitter {:.1} ms",
             s.plc,
             s.late,
             s.repaired,
             s.underruns,
             s.resyncs,
             s.overflow_dropped,
+            s.accelerated,
             s.dropped,
             s.repeated,
             s.target_ms,
@@ -1656,8 +1937,9 @@ mod tests {
                     .iter()
                     .all(|s| (s.underruns, s.resyncs) == (0, 0))
                 // About 2 % of the packets lost, each concealed once.
-                && (without.plc as f64) > sent * 0.01
-                && (without.plc as f64) < sent * 0.04
+                // (Waits for a packet that turned out lost are concealment too, counted in `stretched`.)
+                && ((without.plc - without.stretched) as f64) > sent * 0.01
+                && ((without.plc - without.stretched) as f64) < sent * 0.04
                 && with.repaired as f64 > sent * 0.01
                 && with.plc * 5 < without.plc;
             if ok {
@@ -1692,109 +1974,151 @@ mod tests {
         }
     }
 
-    /// Wi-Fi that stalls, as a Mac's did on real runs (nothing through for 70 to 420 ms every few seconds to minutes,
-    /// then all of it at once; 4 ms on the way otherwise): here 80 to 250 ms every 5 to 20 s for 90 s, then 150 s
-    /// without one. Opus of 5, 10 and 20 ms with copies and without, and PCM.
-    ///
-    /// The first stall runs the sound dry: nothing was there to play. Its length is then held as a late packet's
-    /// lateness is, so the stalls after it that are no longer are played through: no underrun, no click, nothing
-    /// skipped. The wait is no more than the longest stall of the last minute needs; a minute after the last one it
-    /// starts to fall, at 1 ms a second.
-    ///
-    /// Before, every stall ran it dry and it started again at the target of the last 2 s (a few ms): 4 to 7 underruns
-    /// and a dozen clicks or more in each take.
-    #[test]
-    fn a_stall_is_played_through_once_its_length_is_held() {
-        if !have_opus() {
-            return;
+    thread_local! {
+        /// The caps the simulations' playouts get (ms): a stall's hold, the network's part of the wait.
+        static TUNING: std::cell::Cell<(f64, f64, f64)> =
+            const { std::cell::Cell::new((MAX_WAIT_US / 1000.0, SHRINK, HARD_LATE_US / 1000.0)) };
+    }
+
+    /// What a take through `Net::wifi` came to.
+    struct Take {
+        p50: f64,
+        p99: f64,
+        report: luch_latency::tone::Report,
+        stats: Stats,
+    }
+
+    impl Take {
+        fn line(&self) -> String {
+            let r = &self.report;
+            format!(
+                "delay p50 {:5.1} p99 {:5.1} ms | clicks {:3} | gaps {:3} ({:3} soft, {:5.0} ms) | {}",
+                self.p50,
+                self.p99,
+                r.clicks.len(),
+                r.gaps.len(),
+                r.soft_gaps(),
+                r.gaps.iter().map(|g| g.ms).sum::<f64>(),
+                short(&self.stats)
+            )
         }
-        const STALLS: (f64, u64) = (90.0, 23);
-        const SECS: f64 = 240.0;
-        let st = stalls(STALLS);
-        // The stalls longer than any in the minute before: only these may run the sound dry.
-        let longest = |i: usize| {
-            st[..i]
-                .iter()
-                .filter(|p| st[i].1 - p.1 < HOLD_US as f64)
-                .map(|p| p.1 - p.0)
-                .fold(0.0, f64::max)
+    }
+
+    /// `secs` of the tone in `ms` packets of `codec` (with copies if `red`) over a Mac's Wi-Fi (`Net::wifi`, seed
+    /// `seed`), the sender 50 ppm fast: arrival to the card's p50 and p99 over the whole take, its clicks and gaps.
+    fn wifi_take(codec: Codec, ms: f64, red: bool, secs: f64, seed: u64) -> Take {
+        let net = Net {
+            base_us: 4_000.0,
+            jitter_us: 250.0,
+            red,
+            wifi: seed,
+            ..STEADY
         };
-        let records: Vec<usize> = (0..st.len())
-            .filter(|&i| st[i].1 - st[i].0 > longest(i))
-            .collect();
-        // The longest of the last minute's stalls, held after the last.
-        let last = st.last().unwrap();
-        let held = st
-            .iter()
-            .filter(|p| last.1 - p.1 < HOLD_US as f64)
-            .max_by(|a, b| (a.1 - a.0).total_cmp(&(b.1 - b.0)))
-            .unwrap();
-        let held_us = held.1 - held.0;
+        let mut all: Vec<f32> = Vec::new();
+        let (x, stats) = simulate_with(secs, 50.0, net, codec, ms, |now, p| {
+            if now % 2_000_000 == 0 && now > 0 {
+                all.extend(p.stats.audio_ms.iter());
+            }
+        });
+        if let Ok(path) = std::env::var("DUMP") {
+            let b: Vec<u8> = x
+                .iter()
+                .flat_map(|v| ((v * 32768.0) as i16).to_le_bytes())
+                .collect();
+            std::fs::write(path, b).unwrap();
+        }
+        all.sort_by(f32::total_cmp);
+        let at = |q: f64| {
+            all.get(((all.len().max(1) - 1) as f64 * q) as usize)
+                .map_or(0.0, |&v| v as f64)
+        };
+        Take {
+            p50: at(0.5),
+            p99: at(0.99),
+            report: analyse(&x),
+            stats,
+        }
+    }
+
+    /// The cases the Wi-Fi takes run: PCM, and Opus of 5, 10 and 20 ms with copies and without.
+    fn wifi_cases() -> Vec<(Codec, f64, bool)> {
         let mut cases = vec![(Codec::Pcm, 5.0, false)];
         for ms in [5.0, 10.0, 20.0] {
             cases.extend([(Codec::Opus, ms, false), (Codec::Opus, ms, true)]);
         }
+        cases
+    }
+
+    /// A Mac's Wi-Fi as real runs showed it (`Net::wifi`: 40 to 80 ms with nothing through every 0.3 to 1.2 s, 150
+    /// to 250 ms every 10 to 20 s, a burst after each), 60 s of PCM and of Opus in 5, 10 and 20 ms packets, with copies
+    /// and without. The short stalls are waited out within the cap (30 ms) and stretched past it, what they leave
+    /// behind caught up by leaving out periods; only the long ones run dry, faded. No click anywhere, every gap soft,
+    /// and the wait no more than the cap's: p50 37 to 52 ms here (the card's 5 ms, the margin, the copies' wait).
+    /// Before (December 2026), each stall's length was held for a minute: 250 to 300 ms of delay, or, before that,
+    /// 100 clicks in 150 s.
+    #[test]
+    fn a_wifi_that_stalls_plays_without_a_click_at_a_low_wait() {
+        if !have_opus() {
+            return;
+        }
+        let long = wifi(60.0, 5).iter().filter(|s| s.1 - s.0 > 100e3).count() as u32;
         let mut bad = Vec::new();
-        for (codec, ms, red) in cases {
-            let net = Net {
-                base_us: 4_000.0,
-                jitter_us: 250.0,
-                red,
-                stalls: STALLS,
-                ..STEADY
-            };
-            // When each underrun came, and the target after the last stall, before the hold of the longest one ends,
-            // and at the end.
-            let (mut dry, mut runs) = (Vec::new(), 0);
-            let mut at = [0.0; 3];
-            let marks = [last.1 + 1e6, held.1 + 59e6, SECS * 1e6 - FRAME_US as f64];
-            let (x, s) = simulate_with(SECS, 50.0, net, codec, ms, |now, p| {
-                if p.stats.underruns > runs {
-                    runs = p.stats.underruns;
-                    dry.push(now as f64);
-                }
-                for (m, a) in marks.iter().zip(at.iter_mut()) {
-                    if (now as f64 - m).abs() < FRAME_US as f64 / 2.0 {
-                        *a = p.target / 1000.0;
-                    }
-                }
-            });
-            let r = analyse(&x);
-            // Within a stall that was the longest of its minute, or just after it.
-            let in_record = |t: f64| records.iter().any(|&i| t > st[i].0 && t < st[i].1 + 300e3);
-            let stray_dry = dry.iter().filter(|&&t| !in_record(t)).count();
-            let stray_clicks = r.events.iter().filter(|e| !in_record(e.at_s * 1e6)).count();
+        for (codec, ms, red) in wifi_cases() {
+            let t = wifi_take(codec, ms, red, 60.0, 5);
             let line = format!(
-                "{codec:?} {ms} ms{}: {} stalls, {} longest of their minute | {} | {} | target {:.1} ms after the \
-                 last stall, {:.1} as the hold ends, {:.1} at the end",
-                if red { " with copies" } else { "" },
-                st.len(),
-                records.len(),
-                r.summary(),
-                short(&s),
-                at[0],
-                at[1],
-                at[2]
+                "{codec:?} {ms}{}: {}",
+                if red { " red" } else { "" },
+                t.line()
             );
-            let ok = stray_dry == 0
-                && s.underruns as usize <= records.len()
-                && stray_clicks == 0
-                // It covers the longest stall, and not much more: up to a packet (the stall may have begun as one
-                // was sent), the jitter's few ms, the card and the margin; with copies, the wait for one (packets
-                // sent after the stall may come before the last of the burst, a copy before its frame). Held for a
-                // minute, then falling.
-                && at[0] * 1000.0 > held_us
-                && at[0] * 1000.0 < held_us + ms * 1000.0 + 15_000.0 + if red { 20_000.0 } else { 0.0 }
-                && at[1] * 1000.0 > held_us
-                && at[2] < at[1] - 50.0;
-            if ok {
-                eprintln!("{line}");
-            } else {
-                eprintln!("FAILED {line} (underruns at {dry:?})");
+            let ok = t.report.clicks.is_empty()
+                && t.report.soft_gaps() == t.report.gaps.len()
+                && t.p50 < 55.0
+                && t.stats.underruns <= long + 1
+                && t.stats.resyncs == 0;
+            eprintln!("{}{line}", if ok { "" } else { "FAILED " });
+            if !ok {
                 bad.push(line);
             }
         }
         assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    /// The Wi-Fi takes, printed: `cargo test -p luch-recv --release wifi_table -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn wifi_table() {
+        if !have_opus() {
+            return;
+        }
+        // TUNING="max wait ms,shrink,hard ms;..." to try others.
+        let tunings: Vec<(f64, f64, f64)> = std::env::var("TUNING")
+            .map(|t| {
+                t.split(';')
+                    .map(|c| {
+                        let v: Vec<f64> = c.split(',').map(|x| x.parse().unwrap()).collect();
+                        (v[0], v[1], v[2])
+                    })
+                    .collect()
+            })
+            .unwrap_or(vec![TUNING.with(|c| c.get())]);
+        let seeds: Vec<u64> = std::env::var("SEEDS")
+            .unwrap_or("5,6".into())
+            .split(',')
+            .map(|s| s.parse().unwrap())
+            .collect();
+        for tuning in tunings {
+            TUNING.with(|c| c.set(tuning));
+            for &seed in &seeds {
+                for (codec, ms, red) in wifi_cases() {
+                    let name = format!("{codec:?} {ms}{}", if red { " red" } else { "" });
+                    if std::env::var("ONLY").is_ok_and(|o| o != name) {
+                        continue;
+                    }
+                    let t = wifi_take(codec, ms, red, 150.0, seed);
+                    eprintln!("{tuning:?} seed {seed} {name:14} {}", t.line());
+                }
+            }
+        }
     }
 }
 
@@ -1958,7 +2282,8 @@ mod replay {
                 let (x, s) = replay(&a, false, Card { phase_us, period });
                 let name = format!("{} ms, phase {phase_us}: {s:?}", period * 5);
                 assert_eq!((s.plc, s.underruns, s.resyncs), (0, 0, 0), "{name}");
-                assert!(s.target_ms < 9.0 + 5.0 * period as f64 + 1.5, "{name}");
+                // (The latest of each half second, not the 95th percentile of the arrivals: up to 1 ms more.)
+                assert!(s.target_ms < 9.0 + 5.0 * period as f64 + 2.5, "{name}");
                 if k == 0 {
                     assert_eq!(clicks(&x), 0, "{name}");
                 }
@@ -2021,17 +2346,20 @@ mod replay {
             let early = replay(&first, false, card()).1;
             let (x, s) = replay(&a, false, card());
             let name = format!("phase {}: {early:?}\n{s:?}", k * 500);
-            assert!(s.plc <= 8 && s.plc == early.plc, "{name}");
+            // (Covered once it is in four half-second slots: up to 10 concealed on the way, 8 when the quantile was
+            // of arrivals and late packets were held.)
+            assert!(s.plc <= 10 && s.plc == early.plc, "{name}");
             assert!(s.target_ms < 14.0, "{name}");
             assert_eq!(clicks(&x), 0, "{name}");
         }
     }
 
-    /// One packet 100 ms late in a steady stream: it is concealed, and the target holds no more than 5 ms past the
-    /// quantile for it, for a minute, then falls back by 1 ms a second.
+    /// One packet 100 ms late in a steady stream: it is concealed (the sound stretched while nothing came, then
+    /// the packet skipped), and it raises the target for no more than the 2 s it is in the jitter's window: one late
+    /// slot of the 60 is not in their 95th percentile. Before, its lateness was held for a minute (5 ms of it).
     #[test]
-    fn the_hold_is_capped_and_falls_after_a_minute() {
-        let mut a = sends(90.0, 1, 1_000.0, 300.0, 0.0, 19);
+    fn one_late_packet_is_concealed_and_not_kept_as_a_delay() {
+        let mut a = sends(30.0, 1, 1_000.0, 300.0, 0.0, 19);
         a.iter_mut()
             .filter(|a| a.1 == 1_000)
             .for_each(|a| a.0 += 100_000);
@@ -2050,22 +2378,22 @@ mod replay {
                     period: 1,
                 },
             )
-            .1
         };
-        let base = at(4.9);
-        let (held, still, fallen) = (at(10.0), at(64.0), at(85.0));
-        let name = format!("{base:?}\n{held:?}\n{still:?}\n{fallen:?}");
-        assert_eq!((held.plc, held.late), (1, 1), "{name}");
-        assert!(held.target_ms > base.target_ms + 3.0, "{name}");
-        assert!(
-            held.target_ms < base.jitter_ms + 5.0 + 7.5,
-            "capped: {name}"
-        );
-        assert!(still.target_ms > base.target_ms + 3.0, "{name}");
-        assert!(fallen.target_ms < base.target_ms + 0.5, "{name}");
+        let base = at(4.9).1;
+        let (x, after) = at(30.0);
+        let name = format!("{base:?}\n{after:?}");
         assert_eq!(
-            (fallen.plc, fallen.underruns, fallen.resyncs),
+            (after.late, after.underruns, after.resyncs),
             (1, 0, 0),
+            "{name}"
+        );
+        assert!(after.plc >= 1 && after.plc - after.stretched <= 1, "{name}");
+        assert!(after.target_ms < base.target_ms + 0.5, "{name}");
+        assert_eq!(
+            luch_latency::tone::analyse(&x, RATE, &Default::default())
+                .clicks
+                .len(),
+            0,
             "{name}"
         );
     }
