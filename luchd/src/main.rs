@@ -804,6 +804,7 @@ impl Luch {
                         return start_airplay(&self.st, conn, d, &self.sender_id, &self.host).await;
                     }
                     let cast = self.cast_way(&w.id).await;
+                    wake_first(cast.as_ref(), &d.name).await;
                     return start_airplay_screen(
                         &self.st,
                         conn,
@@ -2375,12 +2376,13 @@ impl Luch {
         load: airplay::still::Load,
         conn: &Connection,
     ) -> fdo::Result<(tv::Session, mpsc::UnboundedReceiver<Value>)> {
+        let cast = self.cast_way(&d.id).await;
+        wake_first(cast.as_ref(), &d.name).await;
         let (target, link) = airplay_link(&self.st, conn, d, &self.sender_id, &self.host).await?;
         let render: airplay::still::Render = Arc::new(|b, size| airplay::still::decode(&b, size));
         let coder = tokio::task::spawn_blocking(airplay::still::Coder::best)
             .await
             .map_err(|e| fdo::Error::Failed(e.to_string()))?;
-        let cast = self.cast_way(&d.id).await;
         let again = airplay_again(&self.st, conn, d, &self.sender_id, &self.host, cast);
         airplay::still::show(&target, link, count, index, load, render, coder, again)
             .await
@@ -4539,6 +4541,17 @@ async fn airplay_link(
                 return Err(airplay_refusal(st, conn, &d.id, &d.name, e).await);
             }
         }
+    }
+}
+
+/// Before an AirPlay picture on a TV that has Google Cast too (an Android TV with an AirPlay app): such a TV under its
+/// screensaver ends the picture at once or keeps it hidden, and nothing tells which (Cast says the same awake or not).
+/// A Cast launch wakes it, ~2-3 s; a failed wake leaves the picture to try anyway.
+async fn wake_first(cast: Option<&tv::Device>, name: &str) {
+    let Some(cast) = cast else { return };
+    match tv::castv2::wake(cast).await {
+        Ok(()) => eprintln!("[luchd] {name}: woken through Cast before AirPlay"),
+        Err(e) => eprintln!("[luchd] {name}: could not wake it through Cast ({e}); AirPlay anyway"),
     }
 }
 
