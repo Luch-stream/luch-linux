@@ -684,6 +684,11 @@ impl Player {
                 _ = ping.tick() => {
                     if self.ch.last_in.elapsed() > DEAD_AFTER { break "gone"; }
                     if self.ch.send(PLATFORM, NS_HEARTBEAT, &json!({"type": "PING"})).await.is_err() { break "gone"; }
+                    // A Chromecast tells MEDIA_STATUS only when something changes: while it plays, where it is now
+                    // is told from the last status (the Teller sends it every 5 s), or the sender sees the start.
+                    if self.last.0 == "playing" {
+                        ends.tell.tell("playing", self.pos_now(), self.dur, self.rate);
+                    }
                 }
                 m = self.ch.next() => {
                     let Ok(m) = m else { break "gone" };
