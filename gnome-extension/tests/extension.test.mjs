@@ -51,7 +51,60 @@ test('TVs without Luch are told by their id', () => {
     const isTv = new Function('id', ext.match(/function isTv\(id\) \{([\s\S]*?)\n\}/)[1]);
     assert.ok(isTv('cast:1c4f3a2b9d8e7f60a1b2c3d4e5f60718'));
     assert.ok(isTv('dlna:5f1c2e3d-0000-1000-8000-0123456789ab'));
+    assert.ok(isTv('miracast:5f1c2e3d-0000-1000-8000-0123456789ab'));
     assert.ok(!isTv('3f0c2a8e-9d1b-4c7e-8a55-0b6f2d9e1c47'));
+    assert.ok(isTv('airplay:a28cc9004060'));
+    const isAirPlay = new Function('id', ext.match(/function isAirPlay\(id\) \{([\s\S]*?)\n\}/)[1]);
+    assert.ok(isAirPlay('airplay:a28cc9004060'));
+    assert.ok(!isAirPlay('cast:1c4f3a2b9d8e7f60a1b2c3d4e5f60718'));
+    // An AirPlay row offers its screen (an Apple TV, an AirPlay 2 TV) and its sound, and files as any TV without
+    // Luch: no presentation, sleep or disconnect.
+    const row = ext.slice(ext.indexOf('} else if (isAirPlay(id)) {'), ext.indexOf('} else if (canMirror(id)) {'));
+    for (const source of ['fast', 'monitor', 'window', 'audio'])
+        assert.match(row, new RegExp(`this\\._mirror\\(id, '${source}'\\)`));
+    assert.doesNotMatch(row, /'virtual'/);
+    // A speaker, which Devices marks "screen": false, is offered its sound only.
+    assert.match(row, /this\._devices\.get\(id\)\?\.screen !== false\) \{\n(\s+add\(T\.(fast|monitor|window).*\n){3}\s+\}\n\s+add\(T\.audio/);
+});
+
+test('a TV with Cast offers mirroring, a DLNA one does not', () => {
+    const canMirror = new Function('id', ext.match(/function canMirror\(id\) \{([\s\S]*?)\n\}/)[1]);
+    assert.ok(canMirror('cast:1c4f3a2b9d8e7f60a1b2c3d4e5f60718'));
+    assert.ok(canMirror('3f0c2a8e-9d1b-4c7e-8a55-0b6f2d9e1c47'));
+    assert.ok(!canMirror('dlna:5f1c2e3d-0000-1000-8000-0123456789ab'));
+    assert.match(ext, /else if \(canMirror\(id\)\) \{\n\s+add\(T\.fast/);
+    const tvs = readFileSync(new URL('../../luchd/src/tv/mod.rs', import.meta.url), 'utf8');
+    assert.match(tvs, /Kind::Cast => &\[\s*"mirror"/);
+});
+
+test('a PIN asked for by a Miracast sink goes to its own id, and its dialog hints 8 digits', () => {
+    const pairingId = new Function('text', ext.match(/function pairingId\(text\) \{([\s\S]*?)\n\}/)[1]);
+    assert.equal(pairingId('Living room TV asks for pairing: enter the code it shows (`luchctl pair miracast:5f1c`)'),
+        'miracast:5f1c');
+    assert.equal(pairingId('no such thing'), null);
+    assert.match(ext, /askCode\(name, state\.digits\)/);
+    assert.match(ext, /digits === 8 \? '1234 5678'/);
+});
+
+test('a Miracast sink is offered mirroring and nothing it cannot do', () => {
+    const mirrors = new Function('id', ext.match(/function canMirror\(id\) \{([\s\S]*?)\n\}/)[1]);
+    assert.ok(mirrors('miracast:5f1c2e3d-0000-1000-8000-0123456789ab'));
+    assert.ok(mirrors('3f0c2a8e-9d1b-4c7e-8a55-0b6f2d9e1c47'));
+    assert.ok(!mirrors('dlna:5f1c2e3d-0000-1000-8000-0123456789ab'));
+    // No file sending and no sound-only mode to a sink that plays neither.
+    assert.match(ext, /if \(!isMiracast\(id\)\)\n\s*add\(T\.audio/);
+    assert.match(ext, /if \(!isMiracast\(id\)\) \{\n\s*add\(T\.sendFile/);
+});
+
+test('a show over Wi-Fi Direct says each step in its row, and the Allow on the TV is told', () => {
+    const progressLine = new Function('json', 't', ext.match(/function progressLine\(json, t\) \{([\s\S]*?)\n\}/)[1]);
+    const t = {mirrorSteps: {asking: 'Asking the TV\u2026', allow: 'Waiting for Allow on the TV'}};
+    assert.equal(progressLine('{"step":"allow","say":"Waiting for Allow on the TV"}', t), 'Waiting for Allow on the TV');
+    assert.equal(progressLine('{"step":"on"}', t), null);
+    assert.equal(progressLine('not json', t), null);
+    assert.match(ext, /<signal name="MirrorProgress"><arg name="id" type="s"\/><arg name="state" type="s"\/><\/signal>/);
+    assert.match(ext, /if \(s\.step === 'allow'\)\n\s*Main\.notify\(T\.allowOnTv\(name\), ''\);/);
+    assert.match(ext, /miracast: 'Miracast TVs over Wi-Fi Direct'/);
 });
 
 test('the menu follows a direct connection, and only while it is under way', () => {
@@ -83,4 +136,13 @@ test('watching the TV has words in both languages', () => {
     assert.equal(words.length, 2);
     assert.ok(words.some(w => w.startsWith('Watch the TV')));
     assert.ok(words.some(w => w.startsWith('Следить')));
+});
+
+test('the sound format has its three choices in both languages, and luchd takes each', () => {
+    for (const lang of [...ext.matchAll(/soundFormats: \{auto: '([^']+)', opus: '([^']+)', pcm: '([^']+)'\}/g)])
+        assert.ok(lang[2].startsWith('Opus') && lang[3].startsWith('PCM'), lang[0]);
+    assert.equal([...ext.matchAll(/soundFormats: \{/g)].length, 2);
+    assert.match(ext, /for \(const each of \['auto', 'opus', 'pcm'\]\)/);
+    const limits = readFileSync(new URL('../../luchd/src/limits.rs', import.meta.url), 'utf8');
+    assert.match(limits, /AUDIO_FORMATS: \[&str; 3\] = \["auto", "opus", "pcm"\]/);
 });

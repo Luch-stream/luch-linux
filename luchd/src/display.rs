@@ -28,8 +28,120 @@ impl Size {
     }
 }
 
+/// The size a show of a screen of `source` pixels goes at to a receiver whose screen is `screen` (native_size): the
+/// largest of the source's own shape inside the receiver's screen, never more pixels than the source has (a bigger
+/// picture would only be scaled up here and down there), even for 4:2:0. No source known (a window, no Mutter): the
+/// receiver's screen as it is.
+pub fn show_size(source: Option<Size>, screen: Size) -> Size {
+    let Some(src) = source.filter(|s| s.width > 0 && s.height > 0) else {
+        return screen;
+    };
+    let scale = (screen.width as f64 / src.width as f64)
+        .min(screen.height as f64 / src.height as f64)
+        .min(1.0);
+    let even = |v: f64| ((v.round() as u32) & !1).max(16);
+    Size {
+        width: even(src.width as f64 * scale),
+        height: even(src.height as f64 * scale),
+    }
+}
+
+/// The receiver's screen, capped by what its decoder takes for `codec` (hw.video[codec].max), as a show's box.
+pub fn receiver_box(welcome: &Value, codec: &str) -> Option<Size> {
+    let screen = native_size(welcome)?;
+    let max = welcome["hw"]["video"][codec]["max"]
+        .as_str()
+        .and_then(|m| m.split_once('x'))
+        .and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?)));
+    Some(match max {
+        // A decoder's max is for its own orientation: either way round.
+        Some((w, h)) => {
+            let (lo, hi) = (w.min(h), w.max(h));
+            let cap = if screen.width >= screen.height {
+                Size {
+                    width: hi,
+                    height: lo,
+                }
+            } else {
+                Size {
+                    width: lo,
+                    height: hi,
+                }
+            };
+            show_size(Some(screen), cap)
+        }
+        None => screen,
+    })
+}
+
+/// The biggest monitor (what luch-kms takes: the largest plane): its pixels, where it lies in GNOME's layout, and the
+/// layout's bounding box, logical pixels. None without Mutter.
+pub async fn biggest_monitor() -> Option<(Size, crate::input::map::Rect, crate::input::map::Rect)> {
+    use crate::input::map::Rect;
+    let conn = Connection::session().await.ok()?;
+    let state = state(&conn).await.ok()?;
+    let logical_mode = number(&state.3, "layout-mode").unwrap_or(1) == 1;
+    let mut layout: Option<Rect> = None;
+    let mut best: Option<(Size, Rect)> = None;
+    for l in &state.2 {
+        let Some(monitor) = l.5.first().and_then(|s| state.1.iter().find(|m| &m.0 == s)) else {
+            continue;
+        };
+        let Some(mode) = current(monitor) else {
+            continue;
+        };
+        // Turned a quarter (transform 1, 3, 5, 7): the picture is as high as the mode is wide.
+        let (pw, ph) = if l.3 % 2 == 1 {
+            (mode.2, mode.1)
+        } else {
+            (mode.1, mode.2)
+        };
+        let div = if logical_mode { l.2 } else { 1.0 };
+        let r = Rect {
+            x: l.0 as f64,
+            y: l.1 as f64,
+            w: pw as f64 / div,
+            h: ph as f64 / div,
+        };
+        layout = Some(match layout {
+            None => r,
+            Some(b) => {
+                let (x0, y0) = (b.x.min(r.x), b.y.min(r.y));
+                let (x1, y1) = ((b.x + b.w).max(r.x + r.w), (b.y + b.h).max(r.y + r.h));
+                Rect {
+                    x: x0,
+                    y: y0,
+                    w: x1 - x0,
+                    h: y1 - y0,
+                }
+            }
+        });
+        let px = Size {
+            width: pw.max(0) as u32,
+            height: ph.max(0) as u32,
+        };
+        if best.is_none_or(|(b, _)| px.width * px.height > b.width * b.height) {
+            best = Some((px, r));
+        }
+    }
+    let (px, area) = best?;
+    Some((px, area, layout?))
+}
+
 /// Use display capabilities, never the decoder's unrelated maximum coded frame size.
 /// Browsers send physical screen dimensions; older Android receivers advertise physical modes.
+/// The scale a virtual monitor for this receiver gets: a tablet or phone draws at its own density (pixels per point:
+/// 2 on an iPad, 2.4375 on many phones), so the extended desktop is the size of its own apps; GNOME's scales are whole
+/// numbers without its experimental fractional scaling, so the nearest one, 1 to 3. A TV stays at 1.
+pub fn virtual_scale(welcome: &Value) -> f64 {
+    let display = &welcome["hw"]["display"];
+    let handheld = matches!(display["type"].as_str(), Some("tablet" | "phone"));
+    match display["density"].as_f64() {
+        Some(d) if handheld && d.is_finite() => d.round().clamp(1.0, 3.0),
+        _ => 1.0,
+    }
+}
+
 pub fn native_size(welcome: &Value) -> Option<Size> {
     let display = &welcome["hw"]["display"];
     // Android reports the size that already includes the current rotation; physical modes do not.
@@ -152,7 +264,8 @@ impl Layout {
             before_layout,
         })
     }
-    pub async fn place_new_right(&self, size: Size) -> Result<String, String> {
+    /// `scale`: what the virtual monitor should be drawn at (virtual_scale), when its mode takes it.
+    pub async fn place_new_right(&self, size: Size, scale: f64) -> Result<String, String> {
         let mut last_error = "virtual monitor did not appear".to_string();
         // PipeWire creates/resizes the monitor asynchronously. A changed layout serial also
         // needs a fresh snapshot; never reapply an old configuration after another change.
@@ -173,7 +286,7 @@ impl Layout {
                     let connector = monitor.0 .0.clone();
                     let keep =
                         with_newcomers(&state, &self.before_layout, &self.before, &connector);
-                    match place_right(&state, &connector, &keep) {
+                    match place_right(&state, &connector, &keep, scale) {
                         Ok(None) => return Ok(connector), // GNOME already placed it on the right.
                         Ok(Some(logical)) => {
                             let props = apply_props(&state)?;
@@ -347,6 +460,7 @@ fn place_right(
     state: &State,
     connector: &str,
     before: &[LogicalSnapshot],
+    scale: f64,
 ) -> Result<Option<Vec<Applied>>, String> {
     let target = state
         .2
@@ -368,6 +482,8 @@ fn place_right(
     };
     let mut applied = applied_from_snapshots(state, before)?;
     let mut monitors = Vec::new();
+    // The scale asked for when its mode lists it (Mutter refuses another), else the one it has.
+    let mut drawn_at = state.2[target].2;
     for spec in &state.2[target].5 {
         let monitor = state
             .1
@@ -375,9 +491,12 @@ fn place_right(
             .find(|m| &m.0 == spec)
             .ok_or("missing monitor")?;
         let mode = current(monitor).ok_or("missing active monitor mode")?;
+        if mode.5.iter().any(|s| (s - scale).abs() < 1e-6) {
+            drawn_at = scale;
+        }
         monitors.push((spec.0.clone(), mode.0.clone(), monitor_props(monitor)?));
     }
-    applied.push((x, y, state.2[target].2, state.2[target].3, false, monitors));
+    applied.push((x, y, drawn_at, state.2[target].3, false, monitors));
 
     // Nothing to change: the virtual monitor is already on the right, the physical ones are in place
     // and no extra monitor was switched on.
@@ -496,6 +615,97 @@ mod tests {
         }
     }
     #[test]
+    fn a_show_takes_the_screens_shape_inside_the_receivers_and_never_more_pixels() {
+        let ipad = Size {
+            width: 2388,
+            height: 1668,
+        };
+        let laptop = Size {
+            width: 1920,
+            height: 1200,
+        };
+        assert_eq!(show_size(Some(laptop), ipad), laptop, "no scaling up");
+        let tv = Size {
+            width: 1920,
+            height: 1080,
+        };
+        assert_eq!(
+            show_size(Some(laptop), tv),
+            Size {
+                width: 1728,
+                height: 1080
+            }
+        );
+        let uhd = Size {
+            width: 3840,
+            height: 2160,
+        };
+        assert_eq!(show_size(Some(uhd), tv), tv);
+        assert_eq!(
+            show_size(None, ipad),
+            ipad,
+            "a window: the receiver's screen"
+        );
+        let w = serde_json::json!({"hw": {"display": {"current": "2388x1668@120"},
+            "video": {"video/avc": {"max": "4096x2304"}, "video/hevc": {"max": "1920x1080"}}}});
+        assert_eq!(receiver_box(&w, "video/avc"), Some(ipad));
+        assert_eq!(
+            receiver_box(&w, "video/hevc"),
+            Some(Size {
+                width: 1546,
+                height: 1080
+            })
+        );
+        assert_eq!(receiver_box(&w, "video/av01"), Some(ipad), "no max given");
+    }
+
+    #[test]
+    fn a_tablets_virtual_monitor_is_drawn_at_its_density() {
+        let ipad = serde_json::json!({"hw": {"display": {"type": "tablet", "density": 2.0, "current": "2388x1668@120"}}});
+        let phone = serde_json::json!({"hw": {"display": {"type": "phone", "density": 2.4375}}});
+        let tv = serde_json::json!({"hw": {"display": {"type": "tv", "density": 2.0}}});
+        assert_eq!(virtual_scale(&ipad), 2.0);
+        assert_eq!(virtual_scale(&phone), 2.0);
+        assert_eq!(virtual_scale(&tv), 1.0, "a TV stays at 1");
+        assert_eq!(virtual_scale(&serde_json::json!({})), 1.0);
+        assert_eq!(
+            virtual_scale(
+                &serde_json::json!({"hw": {"display": {"type": "tablet", "density": 9.0}}})
+            ),
+            3.0
+        );
+
+        // The iPad's 2388x1668 monitor, right of a 1920x1080 laptop: at scale 2 when its mode lists it.
+        let laptop = monitor("laptop", 1920, 1080);
+        let mut virtual_monitor = monitor("virtual", 2388, 1668);
+        virtual_monitor.1[0].5 = vec![1.0, 2.0];
+        let logical = vec![
+            (0, 0, 1.0, 0, true, vec![laptop.0.clone()], Props::new()),
+            (
+                0,
+                1080,
+                1.0,
+                0,
+                false,
+                vec![virtual_monitor.0.clone()],
+                Props::new(),
+            ),
+        ];
+        let before = vec![snap("laptop", 0, 0, 1.0, 0, true, 1920)];
+        let mut state = (1, vec![laptop, virtual_monitor], logical, Props::new());
+        let applied = place_right(&state, "virtual", &before, 2.0)
+            .unwrap()
+            .unwrap();
+        assert_eq!((applied[1].0, applied[1].1, applied[1].2), (1920, 0, 2.0));
+        // A mode that does not list it keeps the scale it has.
+        state.1[1].1[0].5 = vec![1.0];
+        let applied = place_right(&state, "virtual", &before, 2.0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(applied[1].2, 1.0);
+    }
+
+    #[test]
     fn places_virtual_right_of_scaled_rotated_displays_without_changing_them() {
         let mut main = monitor("main", 2560, 1440);
         main.2.insert("is-underscanning".into(), true.into());
@@ -533,7 +743,9 @@ mod tests {
             logical,
             Props::new(),
         );
-        let applied = place_right(&state, "virtual", &before).unwrap().unwrap();
+        let applied = place_right(&state, "virtual", &before, 1.0)
+            .unwrap()
+            .unwrap();
         assert_eq!((applied[2].0, applied[2].1), (2768, 100));
         assert_eq!(
             (
@@ -558,7 +770,9 @@ mod tests {
             logical.3 = a.3;
             logical.4 = a.4;
         }
-        assert!(place_right(&state, "virtual", &before).unwrap().is_none());
+        assert!(place_right(&state, "virtual", &before, 1.0)
+            .unwrap()
+            .is_none());
     }
     #[test]
     fn physical_layout_uses_pixel_width_without_dividing_by_scale() {
@@ -572,7 +786,9 @@ mod tests {
         props.insert("layout-mode".into(), 2u32.into());
         let state = (1, vec![main, target], logical, props);
         let before = vec![snap("main", 0, 0, 2.0, 0, true, 3840)];
-        let applied = place_right(&state, "virtual", &before).unwrap().unwrap();
+        let applied = place_right(&state, "virtual", &before, 1.0)
+            .unwrap()
+            .unwrap();
         assert_eq!((applied[1].0, applied[1].1), (3840, 0));
     }
     #[test]
@@ -595,7 +811,9 @@ mod tests {
         ];
         let state = (1, vec![main, off, virtual_monitor], logical, Props::new());
         let before = vec![snap("main", 0, 0, 1.0, 0, true, 2560)];
-        let applied = place_right(&state, "virtual", &before).unwrap().unwrap();
+        let applied = place_right(&state, "virtual", &before, 1.0)
+            .unwrap()
+            .unwrap();
         // The monitor that was off is left out and the virtual one goes right of the active display.
         assert_eq!(applied.len(), 2);
         assert_eq!((applied[1].0, applied[1].1), (2560, 0));
@@ -626,7 +844,9 @@ mod tests {
             snap("left", 0, 0, 1.0, 0, false, 2560),
             snap("right", 2560, 0, 1.0, 0, true, 3440),
         ];
-        let applied = place_right(&state, "virtual", &before).unwrap().unwrap();
+        let applied = place_right(&state, "virtual", &before, 1.0)
+            .unwrap()
+            .unwrap();
         assert_eq!((applied[0].5[0].0.as_str(), applied[0].0), ("left", 0));
         assert_eq!((applied[1].5[0].0.as_str(), applied[1].0), ("right", 2560));
         assert!(applied[1].4); // the primary flag stays on the right display
@@ -663,7 +883,9 @@ mod tests {
         // Before extend the display ran at 144 Hz; Mutter then fell back to the 60 Hz mode.
         let mut before = snap("main", 0, 0, 1.0, 0, true, 2560);
         before.modes = vec![("main".into(), "2560x1440@144".into())];
-        let applied = place_right(&state, "virtual", &[before]).unwrap().unwrap();
+        let applied = place_right(&state, "virtual", &[before], 1.0)
+            .unwrap()
+            .unwrap();
         assert_eq!(applied[0].5[0].1, "2560x1440@144");
     }
     #[test]
@@ -717,7 +939,7 @@ mod tests {
         let state = (1, vec![main, other, ours], logical, Props::new());
         let before = vec![snap("main", 0, 0, 1.0, 0, true, 2560)];
         let keep = with_newcomers(&state, &before, &known(&["main"]), "Meta-2");
-        let applied = place_right(&state, "Meta-2", &keep).unwrap().unwrap();
+        let applied = place_right(&state, "Meta-2", &keep, 1.0).unwrap().unwrap();
         let at = |name: &str| {
             applied
                 .iter()

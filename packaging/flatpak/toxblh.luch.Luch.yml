@@ -29,6 +29,8 @@ finish-args:
   - --allow=bluetooth
   - --system-talk-name=org.bluez
   - --system-talk-name=org.freedesktop.NetworkManager
+  # Miracast TVs over Wi-Fi Direct (docs/wifi-direct.md): wpa_supplicant's policy still decides whether it answers.
+  - --system-talk-name=fi.w1.wpa_supplicant1
   - --filesystem=xdg-config/luch:create
   # A privileged luch-kms --serve (fast mode) listens here.
   - --filesystem=xdg-run/luch:create
@@ -39,7 +41,8 @@ build-options:
     RUSTFLAGS: -C link-arg=-lavcodec -C link-arg=-lavutil -C link-arg=-ldrm -C link-arg=-lEGL -C link-arg=-lGLESv2 -C link-arg=-lva
 
 modules:
-  # Only what luchd and luch-kms use: VA-API H.264 / HEVC / AV1 encoding on frames imported from DRM.
+  # Only what luchd and luch-kms use: VA-API H.264 / HEVC / AV1 encoding on frames imported from DRM, and AAC for a
+  # TV with Cast that takes no Opus.
   - name: ffmpeg
     config-opts:
       - --enable-shared
@@ -53,6 +56,7 @@ modules:
       - --enable-encoder=h264_vaapi
       - --enable-encoder=hevc_vaapi
       - --enable-encoder=av1_vaapi
+      - --enable-encoder=aac
       - --enable-hwaccel=h264_vaapi
       - --enable-hwaccel=hevc_vaapi
     sources:

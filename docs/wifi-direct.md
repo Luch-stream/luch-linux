@@ -1,0 +1,233 @@
+# Wi-Fi Direct
+
+Miracast TVs (and other Wi-Fi Display sinks) are reached over Wi-Fi Direct (P2P): the computer and the TV make a
+small Wi-Fi network of their own, a *group*, and the Miracast session (RTSP on TCP 7236, then MPEG-TS over RTP) runs
+inside it. `luchd/src/p2p/` finds those TVs, makes the group and says where it stands; `Mirror` on such a TV runs the
+Miracast session over it (`p2p/session.rs`; the session and its steps in words: [miracast.md](miracast.md#over-wi-fi-direct)). Luch's own direct connection (PROTOCOL.md 4m) joins a group the Luch receiver made as a plain Wi-Fi
+network, and uses this layer only for its checks (below).
+
+## What it does
+
+- **Find** (`luchctl find miracast`, also part of `find all`; never automatic, a search takes the radio off its
+  channel for a moment): the TVs nearby with what their WFD IE says: sink or source (only sinks are listed), session
+  available, RTSP port, throughput, HDCP, UIBC, coupled sink, R2 role, whether the TV keeps its own group. Each is a
+  row of `Devices` with kind `miracast`; a TV that is also on the LAN (mDNS, SSDP, Cast, MS-MICE) stays one row when it
+  can be told: by the LAN address in its WFD IE (subelement 8), by its MAC (a Wi-Fi Direct address is mostly the
+  Wi-Fi MAC with the locally administered bit set), or by an exact name no other row has.
+- **Connect**: GO negotiation, or joining the group a TV keeps (a Roku); the channel; addresses; timeouts with
+  reasons in words. **Close**, and **cleanup** of groups left from before.
+- **Say what is missing**: `luchctl wifi-direct` (D-Bus `WifiDirect`).
+- **Mirror**: `luchctl mirror <TV>`, the GNOME menu, or D-Bus `Mirror`: the group, then the Miracast session in it,
+  then the group removed when the show ends. A TV that is on the LAN as an MS-MICE sink too is mirrored over MICE.
+
+The interface for the Miracast session (`p2p/mod.rs`):
+
+```rust
+let p = P2p::open(&system_bus, &Names::default()).await?;     // Err(Caps): the reasons, in words
+let sinks = p.find(Duration::from_secs(10)).await?;           // Vec<Sink>: addr, name, model, wfd (wfd::Info), owner
+let link = p.connect(&sink, &Want { name, rtsp_port: 7236, within: Duration::from_secs(60) }, &|step| ...).await?;
+// link.iface ("p2p-wlan0-0": bind RTSP to it), link.role (Owner | Client), link.ours, link.prefix,
+// link.peer (the TV's address: at once as a client; as the owner `p.peer(&link, within)` waits for its DHCP lease)
+p.close(&link).await;
+```
+
+Steps reported: `negotiating` or `joining`, `waiting` (nothing for 3 s: the TV may show "Allow?"), `asking` (the TV
+said "not now"), `addressing`. The session tells them to the person as "Asking the TV…", "Waiting for Allow on the
+TV" and "Connecting…" (`MirrorProgress`).
+
+`p2p/session.rs` puts the session on top: `session::open(p2p, &sink, &want, &ours, &say)` claims the radio for one TV
+(a second session, and Luch's direct connection, are refused until the group is gone), connects, binds our RTSP port
+on `link.ours` the moment the group is up, finds the TV's address (`link.peer` as a client; as the owner, `peer`
+waits up to 20 s for its lease in the neighbour table), and gives `tv::wfd::open` a `Group`: its `gone` resolves when
+NetworkManager's connection for the group is no longer up, its `end` closes the group.
+
+## How: wpa_supplicant and NetworkManager together
+
+wpa_supplicant (`fi.w1.wpa_supplicant1`, `Interface.P2PDevice`) is the only part that lets us choose: our WFD IE set
+on the root object *before* the first search (`WFDIEs`), the group owner intent and the channel
+(`P2PDeviceConfig`: `GOIntent`, `OperRegClass`, `OperChannel`), the peers' IEs as they are now, whether a peer keeps a
+group (`groupcapability`), and `Connect` with `join`, `go_intent` and `frequency`.
+
+NetworkManager (`Device.WifiP2P`) is the only part that may give the group's interface an address without root,
+through polkit for the person at the computer: as a client it runs DHCP against the TV, as the group owner its
+"shared" method (dnsmasq). It negotiates with intent 7 and never joins, and it adopts a group that starts while one of
+its Wi-Fi Direct connections activates.
+
+So every group is a NetworkManager connection (`wifi-p2p`, kept in memory only, bound to luchd's bus connection: a
+crash leaves no group behind), and when wpa_supplicant answers us, our own request replaces NetworkManager's the
+moment it has made it (`Cancel`, then `Connect` with our intent, channel or `join`); the group that starts is still
+NetworkManager's connection, which gives it addresses. When wpa_supplicant does not answer us (its usual policy),
+NetworkManager alone does all of it with its fixed choices.
+
+**Addresses, decided:** NetworkManager, never our own DHCP server. A DHCP server needs UDP port 67 and an address on
+the group's interface, both root's; luchd runs as the person, and giving a network-facing daemon
+`CAP_NET_ADMIN`/`CAP_NET_BIND_SERVICE` for this would widen it a lot. NetworkManager already has both sides. As the
+owner, our address is moved onto 192.168.49.1/24 (`Reapply`), where every Miracast device and Android expect it;
+NetworkManager's own 10.42.0.1 makes some TVs finish RTSP and never play. As a client, a TV that hands out addresses
+in the handshake (P2P IP allocation, LG) gives them in `GroupStarted`; the others (Samsung) through DHCP, and the TV's
+address is the DHCP server's. As the owner, the TV's address is read from the neighbour table once it has its lease.
+
+Without NetworkManager there is no group: only a search (wpa_supplicant alone), and the reason says so.
+
+## The channel
+
+A group of ours goes on the channel the Wi-Fi network is on (one channel, no switching: lower latency, and a
+Samsung TV was seen not to finish WPS while the source hopped to a 5 GHz network). When that channel cannot carry a
+group, on 2.4 GHz channel 6 (then 1, then 11), else the driver chooses:
+
+- *radar detection* (5 GHz 52-144, DFS): never;
+- *no IR*: this computer may not start a network there. A laptop that has not learned its country marks every 5 GHz
+  channel so; next to a network it is on, the rules usually allow it (IR-concurrent), so the network's own non-DFS
+  channel is tried;
+- read from `iw list` and `iw dev` (no root needed); without `iw`, DFS channels are avoided and the rest tried.
+
+We ask for the group (intent 14, not 15: a TV at 15 would make both fail) only when that keeps one channel; otherwise
+intent 7 and the TV chooses. A TV that keeps its own group is joined on its channel.
+
+## TVs that keep their own group (Roku)
+
+They do not answer GO negotiation; a source must join, by WPS push button, and NetworkManager never does that. With
+wpa_supplicant open to us, luchd joins (`Connect` with `join`). What is known from others' work on Roku (rokast):
+joining this way gets a working link (WPS, DHCP), but a Roku starts the stream only for a source that joins the way an
+Android phone does: its own P2P-client interface, with the phone's exact P2P and WFD IEs in the very first
+association request. That needs a separately running, patched wpa_supplicant (vendor IEs in the association, a
+P2P-client interface kept in that mode), which is out of reach without patching the system's. So: Roku-like TVs are
+joined as well as stock wpa_supplicant allows; whether the stream then starts needs a real Roku.
+
+## TVs that ask "Allow?"
+
+Until its person answers, such a TV says "session not available" in its WFD IE, and answers GO negotiation with
+status 1 ("information currently unavailable"). luchd waits, and does not ask again (that would show the prompt
+twice). A Samsung was seen to go from `0x0111` to `0x0101` during the prompt and for a while after a session, and
+NetworkManager may keep an old value for long: availability is shown, never used to hide a TV. NetworkManager gives
+up after 45 s; the person's time for the prompt is that, at most.
+
+## Requirements
+
+| What | Check | Without it |
+|---|---|---|
+| A driver with P2P | `iw list`: `P2P-GO`, `P2P-client` under "Supported interface modes", a `P2P-device` | nothing; Intel (iwlwifi: AX200, AX201, AX210, AX211, BE200, newer CNVi) has it; Realtek on rtw88 has none |
+| wpa_supplicant built with `CONFIG_P2P` and `CONFIG_WIFI_DISPLAY` | as root: `busctl get-property fi.w1.wpa_supplicant1 /fi/w1/wpa_supplicant1 fi.w1.wpa_supplicant1 Capabilities` lists `p2p`; `... WFDIEs` answers | no Wi-Fi Direct, or TVs not seeing a source |
+| NetworkManager with the wpa_supplicant backend | `nmcli device` shows `p2p-dev-<wifi>` of type `wifi-p2p` | iwd as NetworkManager's backend gives it no Wi-Fi Direct here: `wifi.backend=wpa_supplicant` in NetworkManager.conf |
+| polkit lets the person control networking | `nmcli general permissions` | NetworkManager refuses the connection (e.g. over SSH) |
+| wpa_supplicant's D-Bus open to the person (optional) | `luchctl wifi-direct` has no "answers only root" hint | NetworkManager alone: intent 7, its channel, no joins |
+| Flatpak: `--system-talk-name=org.freedesktop.NetworkManager` and `fi.w1.wpa_supplicant1` | in the manifest | the reason names the `flatpak override` |
+
+Whether the Wi-Fi keeps its network meanwhile comes from `iw list`'s interface combinations: "#channels <= 2" with
+managed and P2P-GO/client together: yes (switching channels when they differ); "<= 1": only with the group on the
+network's channel; managed alone: the network drops while the group is up.
+
+## Permissions: wpa_supplicant's D-Bus policy
+
+wpa_supplicant has no polkit; its D-Bus policy decides, and most distributions let only root in (Debian and Ubuntu
+also let group `netdev`). `packaging/wifi-direct/zz-dev.luch.wpa-supplicant.conf` lets groups `wheel` and `sudo` (people
+who could become root anyway) call `Properties` and `Interface.P2PDevice` and hear its signals; never everyone.
+Install it into `/etc/dbus-1/system.d/` (packages: `/usr/share/dbus-1/system.d/`), then
+`busctl call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ReloadConfig` (the commands are under
+"Real-device test plan"). dbus-daemon notes a group a system lacks and goes on. Remove the file to take it back.
+
+## Cleanup
+
+- Our NetworkManager connections are named `Luch Miracast: <TV>`, kept in memory only, and bound to luchd's bus
+  connection: luchd ending ends them. At start luchd also deactivates any such connection left active.
+- Before a connection, a group interface (`p2p-<wifi>-N`) that no NetworkManager connection owns (a crashed tool's) is
+  removed: most radios have room for one group.
+- `close` deactivates the connection; NetworkManager removes the group.
+
+## Luch's own direct connection (4m)
+
+The Luch receiver makes a group and hands over its name and passphrase over Bluetooth; luchd joins it as a plain Wi-Fi
+client (`direct/nm.rs`), unchanged. Before it leaves its network, it now checks with this layer: not while a Miracast
+group holds the radio, and not to a channel this Wi-Fi cannot use (switched off by its country rules, or 5 GHz on a
+2.4 GHz-only card), said in words while the computer is still on its own network.
+
+## Troubleshooting checklist
+
+1. `luchctl wifi-direct`: what searches and connects, or why nothing can; the hints.
+2. `iw list` (interface modes, combinations, frequencies and their flags); `iw dev` (the network's channel, the
+   `P2P-device`, leftover `p2p-*` interfaces).
+3. `nmcli device`: `p2p-dev-<wifi>` present and not "unmanaged"; NetworkManager's log while connecting:
+   `journalctl -u NetworkManager -f`.
+4. The TV: screen mirroring (Smart View, Screen Mirroring, Miracast) open on it; answer its "Allow?" within 45 s.
+5. The group up, no address: a firewall. The TV needs DHCP (udp 67, when we own the group) and RTSP (tcp 7236) to
+   this computer on the group's interface. firewalld: add both to the zone that interface lands in (usually the
+   default zone, `firewall-cmd --get-default-zone`), e.g. `firewall-cmd --add-service=dhcp --add-port=7236/tcp`;
+   ufw: `ufw allow in on <the p2p interface> to any port 7236 proto tcp` and the same for udp 67.
+6. A Wi-Fi network on a DFS channel (5 GHz 52-144): the group goes to 2.4 GHz channel 6 and the radio switches between
+   the two; a TV that needs one channel may then fail. Move the network to channel 36-48 or 149-165, or to 2.4 GHz.
+7. A TV that keeps its own group (Roku): needs wpa_supplicant's policy (above); see what is known about it above.
+8. Stale state: a leftover `p2p-wlan0-N` is removed before each connection; `nmcli connection show --active` should not
+   list a `Luch Miracast:` connection after the session.
+
+## A test laptop, read-only
+
+What an Intel laptop running a current distribution says, read without root and without starting anything:
+
+- Intel Arrow Lake CNVi Wi-Fi (iwlwifi), modes include `P2P-client`, `P2P-GO`, `P2P-device`; combinations
+  `#{ managed } <= 1, #{ P2P-client, P2P-GO } <= 1, #{ P2P-device } <= 1, total <= 3, #channels <= 2` (keeps its network,
+  on two channels if needed) and `#{ managed } <= 1, #{ AP, P2P-client, P2P-GO } <= 1, ..., #channels <= 1`.
+- NetworkManager 1.56 with wpa_supplicant 2.11, `p2p-dev-<wifi>` of type `wifi-p2p` present: the NetworkManager path
+  works for the person.
+- wpa_supplicant's D-Bus policy: root only (`AccessDenied` even to read `Capabilities`): without the policy above,
+  NetworkManager alone.
+- Regulatory domain self-managed by the card, country not learned: every 5 GHz channel "no IR", 52 and up also radar.
+  The network was on 5 GHz channel 52 (DFS): a group of ours would go to 2.4 GHz channel 6, with the radio switching.
+- No firewalld, no ufw.
+
+## How it is tested (no hardware)
+
+`luchd/src/p2p/`: `cargo test -p luchd p2p::` under `dbus-run-session`.
+
+- `session_tests.rs`: the fakes below glued to the fake Miracast sink (`tv/wfd/fake_sink.rs`). The group lives on a
+  loopback subnet of each test's own (`Names::owner`, the fake's `subnet`): when it is up the fake TV takes its
+  address there, reads the port and the source role from our WFD IE, and connects. Full sessions: a Samsung-like TV
+  from GO negotiation through M1-M7 and a checked TS to TEARDOWN and the group removed; a Roku-like TV's own group
+  joined; a TV that asks, then leaves the group mid-stream (the session ends with why); a refusal on the TV's screen;
+  one TV at a time.
+
+- `fake.rs`: wpa_supplicant and NetworkManager on a private bus, sharing one radio with scripted TVs: a Samsung-like TV
+  (GO negotiation at intent 7, DHCP on its side), a Roku-like one (its own group, ignores negotiation, takes a join,
+  hands out addresses in the handshake), one that says "not now" while its person decides (one prompt however often
+  asked), one that refuses, an LG-like one at intent 3, a phone (a source) and a printer (no WFD IE). NetworkManager's
+  own request (intent 7, no join), its 45 s limit, its adoption of a group, DHCP, the shared method on 10.42.0.1,
+  `Reapply`, its WFD IEs kept from the first sighting, and wpa_supplicant's AccessDenied are copied.
+- `tests.rs`: our WFD IE set before the search; only sinks listed, availability as it is now; the Samsung-like TV
+  with our intent and channel (owner, moved to 192.168.49.1, the TV's address from the neighbour table); NetworkManager
+  alone (the TV owns it; or we do and move); the Roku-like TV joined, and without wpa_supplicant the error that names
+  the way out; the TV that asks waited for, one prompt, no second request; a refusal, silence and a TV gone, each in
+  words and leaving nothing behind; leftovers taken back (ours and an orphan group, never the Wi-Fi network); the
+  policy hint.
+- `wfd.rs`: IE vectors from real devices recorded by other open Miracast sources (Samsung Tizen available and asking,
+  LG webOS, an Android phone's association request captured over the air, gnome-network-displays' source IE), all
+  subelements, broken IEs. `channel.rs`: `iw` output of an Intel and a Realtek card, the channel choice in every case.
+  `probe.rs`: every reason. `sightings.rs`: one row per TV.
+
+## Real-device test plan
+
+Needs: a Linux laptop with an Intel card, a Samsung or LG TV with screen mirroring, ideally a Roku and an Android TV.
+First, once, as root, the D-Bus policy (the person must be in group `wheel`, or `sudo` on Debian and Ubuntu):
+
+```sh
+sudo install -m 644 packaging/wifi-direct/zz-dev.luch.wpa-supplicant.conf /etc/dbus-1/system.d/
+sudo busctl call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ReloadConfig
+```
+
+1. `luchctl wifi-direct`: the verdict matches `iw list` and `nmcli device`. With the policy installed: "searches
+   through wpa_supplicant".
+2. Open screen mirroring on the TV; `luchctl find miracast`: the TV listed within 10 s, its row beside its DLNA/Cast
+   row when it has one (`gdbus call ... Devices`: one row, `transports` with `miracast`).
+3. `luchctl mirror <TV> fast`: with the network on 2.4 GHz or 5 GHz 36-48, expect the log "intent 14, the Wi-Fi
+   network's own channel", the group on that channel (`iw dev`), our address 192.168.49.1, the TV's from the
+   neighbour table within 5 s, then "waiting for <TV> at 192.168.49.x on 192.168.49.1:7236" and the RTSP session.
+   Time from Mirror to addresses: expect 3-8 s, plus the prompt; to the picture, about 1 s more. Then `luchctl stop`:
+   the TEARDOWN, then "left the Wi-Fi Direct group".
+4. The TV's "Allow?": answer after 20 s: one prompt, `asking` then up. Deny: "refused this computer".
+5. Without the policy: the same through NetworkManager alone (intent 7): note who owns the group and whether the TV
+   plays on 192.168.49.x.
+6. Network on a DFS channel: the group on 2.4 GHz channel 6; note whether the TV finishes joining.
+7. Roku: `owner` true in `luchctl wifi-direct`; the join gives a link and addresses; record whether RTSP starts.
+8. Kill luchd during a session: the group is gone within seconds (`iw dev`, `nmcli connection show --active`).
+9. A Luch receiver's `luchctl direct` while a Miracast session over Wi-Fi Direct is up or still connecting: refused in
+   words before leaving the Wi-Fi.
+10. Switch the TV off mid-show: the show ends within a second with "the Wi-Fi Direct group with <TV> ended ...", and
+    no group is left.

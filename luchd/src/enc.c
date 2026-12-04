@@ -48,7 +48,7 @@ static int fail(char *err, size_t n, const char *what, int r) {
     return r;
 }
 
-LuchEnc *luch_enc_open(const char *render_node, const char *codec_name, int w, int h, int fps, int kbps, char *err, size_t errlen) {
+LuchEnc *luch_enc_open(const char *render_node, const char *codec_name, int w, int h, int fps, int kbps, const char *profile, char *err, size_t errlen) {
     LuchEnc *e = av_mallocz(sizeof *e);
     int r;
     if ((r = av_hwdevice_ctx_create(&e->drm_dev, AV_HWDEVICE_TYPE_DRM, render_node, NULL, 0)) < 0) { fail(err, errlen, "drm device", r); goto bad; }
@@ -87,6 +87,8 @@ LuchEnc *luch_enc_open(const char *render_node, const char *codec_name, int w, i
     av_dict_set(&o, "rc_mode", "VBR", 0);
     av_dict_set(&o, "idr_interval", "2147483647", 0);
     av_dict_set(&o, "sei", "0", 0);
+    // A Miracast sink was promised a profile in M4 (Samsung decodes Constrained Baseline only).
+    if (profile) av_dict_set(&o, "profile", profile, 0);
     r = avcodec_open2(c, codec, &o);
     av_dict_free(&o);
     if (r < 0) { char what[64]; snprintf(what, sizeof what, "open %s", codec_name); fail(err, errlen, what, r); goto bad; }

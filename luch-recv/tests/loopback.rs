@@ -10,6 +10,7 @@ use luch_proto::{
     crypt::{
         self, commitment, fingerprint, hex, unhex, Fingerprint, Seal, NONCE, RECEIVER, SENDER, TAG,
     },
+    red,
     wire::{self, F_CONFIG, F_IDR, KIND_AUDIO, KIND_VIDEO, SHARD},
 };
 use luch_recv::{
@@ -77,6 +78,17 @@ impl Drop for Tv {
 }
 
 async fn tv(answer: Option<Answer>) -> Tv {
+    tv_with(answer, false).await
+}
+
+/// `prefer_pcm`: the receiver run with `--prefer-pcm`.
+async fn tv_with(answer: Option<Answer>, prefer_pcm: bool) -> Tv {
+    tv_full(answer, prefer_pcm, false).await
+}
+
+/// `card`: the sound is played by the model sound card (dac.rs), 5 ms every 5 ms of the wall clock, as a real one
+/// would; a fakesink takes it as fast as it comes.
+async fn tv_full(answer: Option<Answer>, prefer_pcm: bool, card: bool) -> Tv {
     let dir = std::env::temp_dir().join(format!("luch-recv-test-{}", uuid::Uuid::new_v4()));
     let (tx, codes) = unbounded_channel();
     let person = Arc::new(Person {
@@ -95,10 +107,19 @@ async fn tv(answer: Option<Answer>) -> Tv {
             tls_port: 0,
             media: player::Config {
                 video_sink: "fakesink".into(),
-                audio_sink: "fakesink".into(),
+                audio_sink: if card {
+                    "appsink caps=audio/x-raw,format=S16LE,layout=interleaved,rate=48000,channels=2 \
+                     max-buffers=4 drop=false"
+                } else {
+                    "fakesink"
+                }
+                .into(),
                 // Smaller than the test picture: the window is scaled down to it.
                 window: Some((200, 100)),
                 audio_buffer_ms: 20,
+                audio_wait_ms: 30,
+                prefer_pcm,
+                tap: card.then(|| dir.join("played.wav")),
             },
         },
         person.clone(),
@@ -327,6 +348,8 @@ struct Media {
     to: SocketAddr,
     seal: Option<Seal>,
     seq: u32,
+    /// How far apart the frames' pts are (µs): 5 ms unless set.
+    frame_us: u32,
 }
 
 impl Media {
@@ -342,12 +365,18 @@ impl Media {
             to: SocketAddr::from(([127, 0, 0, 1], port)),
             seal,
             seq: 0,
+            frame_us: 5_000,
         }
+    }
+
+    /// A frame that never goes out: the receiver sees a hole in the sequence.
+    fn skip(&mut self) {
+        self.seq += 1;
     }
 
     fn send(&mut self, kind: u8, flags: u8, data: &[u8]) {
         self.seq += 1;
-        let pts = self.seq.wrapping_mul(5000);
+        let pts = self.seq.wrapping_mul(self.frame_us);
         let body = match &self.seal {
             Some(s) => {
                 let len = data.len() + TAG;
@@ -368,6 +397,42 @@ impl Media {
         for (h, chunk) in wire::shards(kind, flags, self.seq, pts, 20, &body) {
             let mut p = h.to_vec();
             p.extend_from_slice(chunk);
+            self.sock.send_to(&p, self.to).unwrap();
+        }
+    }
+}
+
+impl Media {
+    /// A sound frame with copies of earlier ones after it (PROTOCOL.md 4, audio), as luchd sends it; `lose`: the
+    /// network loses it, but it is copied into later packets all the same.
+    fn send_red(&mut self, copies: &mut red::Sent, data: &[u8], lose: bool) {
+        self.seq += 1;
+        let pts = self.seq.wrapping_mul(self.frame_us);
+        let flags = red::FLAG;
+        let body = match &self.seal {
+            Some(s) => {
+                let len = (data.len() + TAG) as u32;
+                s.seal(
+                    &wire::header(KIND_AUDIO, flags, 0, 1, self.seq, pts, len, 20),
+                    data,
+                )
+            }
+            None => data.to_vec(),
+        };
+        let mut p = wire::header(
+            KIND_AUDIO,
+            flags,
+            0,
+            1,
+            self.seq,
+            pts,
+            body.len() as u32,
+            20,
+        )
+        .to_vec();
+        p.extend_from_slice(&body);
+        copies.append(&mut p, self.seq);
+        if !lose {
             self.sock.send_to(&p, self.to).unwrap();
         }
     }
@@ -469,9 +534,15 @@ fn without_temporal_delimiters(tu: &[u8]) -> Vec<u8> {
 
 /// Opus as luchd sends it: 5 ms packets of 48 kHz stereo.
 fn opus(packets: u32) -> Vec<(Vec<u8>, bool)> {
+    opus_of(packets, 5)
+}
+
+/// Opus in packets of `ms` (Mac senders send 20 ms).
+fn opus_of(packets: u32, ms: u32) -> Vec<(Vec<u8>, bool)> {
     pull(&format!(
-        "audiotestsrc num-buffers={packets} samplesperbuffer=240 ! audio/x-raw,rate=48000,channels=2 ! \
-         opusenc audio-type=restricted-lowdelay frame-size=5 ! appsink name=out sync=false"
+        "audiotestsrc num-buffers={packets} samplesperbuffer={} ! audio/x-raw,rate=48000,channels=2 ! \
+         opusenc audio-type=restricted-lowdelay frame-size={ms} ! appsink name=out sync=false",
+        48 * ms
     ))
 }
 
@@ -664,6 +735,112 @@ async fn an_av1_picture_is_decoded_and_announced() {
     assert!(s["decode_ms"].as_f64().unwrap() > 0.0, "{s}");
 }
 
+/// Redundant sound, sealed: the welcome says copies are read, and a frame lost on the way is played from its copy in
+/// a later packet (opened under the copy's own header) instead of being concealed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_sound_frame_is_played_from_its_copy() {
+    if !has(&["opusenc", "opusdec"]) {
+        return;
+    }
+    let mut tv = tv_full(None, false, true).await;
+    let me = Laptop::new();
+    let mut c = pair(&mut tv, &me).await;
+    c.send(json!({"t": "hello", "v": 1, "id": "x", "name": "x", "probe": true}))
+        .await;
+    assert_eq!(c.until("welcome").await["hw"]["audio_red"], true);
+    c.send(json!({"t": "start", "mode": "audio",
+        "audio": {"codec": "audio/opus", "rate": 48000, "channels": 2, "frame_ms": 5}}))
+        .await;
+    let ready = c.until("ready").await;
+    assert_eq!(ready["crypt"], "aes-128-gcm");
+    let mut audio = Media::new(&ready, "audio_port");
+    audio.send(KIND_AUDIO, F_CONFIG, &wire::opus_head());
+    let mut copies = red::Sent::new(5);
+    let mut every = tokio::time::interval(Duration::from_millis(5));
+    let mut lost = 0;
+    for (i, (p, _)) in opus(600).iter().enumerate() {
+        every.tick().await;
+        let lose = i % 50 == 25;
+        lost += lose as u64;
+        audio.send_red(&mut copies, p, lose);
+    }
+    let s = stats_until(&mut c, |s| {
+        s["lost"].as_u64() == Some(lost) && s["audio_decoded"].as_u64() > Some(500)
+    })
+    .await;
+    eprintln!("stats: {s}");
+    let a = &s["audio"];
+    let n = |k: &str| a[k].as_u64().unwrap();
+    // The first loss may come before the sound starts (it is measured for 300 ms first).
+    assert!(n("repaired") >= lost - 1, "{s}");
+    // Nothing concealed but the stream's end (up to 90 ms, before it fades out). The sound may be stretched by a
+    // period while the lost frame's turn comes before the packet with its copy (that frame is then repaired, not
+    // concealed): no more than once a loss. (Before December 2026 nothing was stretched, and 40 ms concealed.)
+    assert!(n("plc") - n("stretched") <= 18 * n("underruns"), "{s}");
+    assert!(n("stretched") <= lost, "{s}");
+}
+
+/// 20 ms Opus packets of a 997 Hz tone, as a Mac sends them (`frame_ms` 20), played by the model card in real
+/// time: each is decoded whole, and what the card played is the tone without a click. Decoded into 5 ms, every one
+/// failed and was concealed from silence: the card played nothing at all.
+#[tokio::test(flavor = "multi_thread")]
+async fn twenty_ms_opus_packets_are_played_whole() {
+    if !has(&["opusenc", "opusdec"]) {
+        return;
+    }
+    let mut tv = tv_full(None, false, true).await;
+    let me = Laptop::new();
+    let mut c = pair(&mut tv, &me).await;
+    c.send(json!({"t": "start", "mode": "audio",
+        "audio": {"codec": "audio/opus", "rate": 48000, "channels": 2, "frame_ms": 20}}))
+        .await;
+    let ready = c.until("ready").await;
+    let mut audio = Media::new(&ready, "audio_port");
+    audio.frame_us = 20_000;
+    audio.send(KIND_AUDIO, F_CONFIG, &wire::opus_head());
+    let sound = pull(
+        "audiotestsrc wave=sine freq=997 volume=0.5 num-buffers=200 samplesperbuffer=960 ! \
+         audio/x-raw,rate=48000,channels=2 ! opusenc audio-type=restricted-lowdelay frame-size=20 ! \
+         appsink name=out sync=false",
+    );
+    assert!(sound.len() >= 200);
+    let mut every = tokio::time::interval(Duration::from_millis(20));
+    for (p, _) in &sound {
+        every.tick().await;
+        audio.send(KIND_AUDIO, 0, p);
+    }
+    let s = stats_until(&mut c, |s| s["audio"]["audio_ms_p50"].as_f64() > Some(0.0)).await;
+    eprintln!("stats: {s}");
+    let a = &s["audio"];
+    let n = |k: &str| a[k].as_u64().unwrap();
+    assert_eq!(s["lost"], 0, "{s}");
+    assert_eq!(
+        (n("plc"), n("late"), n("resyncs"), n("underruns")),
+        (0, 0, 0, 0),
+        "{s}"
+    );
+    // The card's file so far, 16-bit stereo after a 44-byte header: the tone up to 100 ms before the end.
+    let bytes = std::fs::read(tv.dir.join("played.wav")).unwrap();
+    let left: Vec<f64> = bytes[44..]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|f| i16::from_le_bytes([f[0], f[1]]) as f64 / 32768.0)
+        .collect();
+    let last = left
+        .iter()
+        .rposition(|v| v.abs() > 0.01)
+        .expect("the card played the tone");
+    let r = luch_latency::tone::analyse(
+        &left[..last.saturating_sub(4_800)],
+        48_000,
+        &Default::default(),
+    );
+    eprintln!("played: {}", r.summary());
+    assert!(r.seconds > 2.0, "{}", r.summary());
+    assert!(r.events.is_empty(), "{}", r.summary());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn sound_only_plays_and_now_playing_is_shown() {
     if !has(&["opusenc", "opusdec"]) {
@@ -681,9 +858,11 @@ async fn sound_only_plays_and_now_playing_is_shown() {
     audio.send(KIND_AUDIO, F_CONFIG, &wire::opus_head());
     c.send(json!({"t": "now_playing", "title": "Song", "artist": "Band", "app": "Spotify", "state": "playing"}))
         .await;
+    // In real time, as a sender sends: the playout follows the sender's clock.
+    let mut every = tokio::time::interval(Duration::from_millis(5));
     for (p, _) in opus(400) {
+        every.tick().await;
         audio.send(KIND_AUDIO, 0, &p);
-        tokio::time::sleep(Duration::from_millis(5)).await;
     }
     let s = stats_until(&mut c, |s| s["audio_decoded"].as_u64() > Some(50)).await;
     assert_eq!(s["lost"], 0, "{s}");
@@ -695,6 +874,58 @@ async fn sound_only_plays_and_now_playing_is_shown() {
         .unwrap()
         .iter()
         .any(|t| t == "Song | Band (Spotify)"));
+}
+
+/// Raw PCM sound only: listed after Opus (first with --prefer-pcm), played without a decoder or OpusHead, and the
+/// frames that never came counted as lost (the playout conceals them: playout.rs's own tests).
+#[tokio::test(flavor = "multi_thread")]
+async fn raw_pcm_sound_plays_and_is_listed() {
+    for prefer in [false, true] {
+        let mut tv = tv_with(None, prefer).await;
+        let me = Laptop::new();
+        let mut c = pair(&mut tv, &me).await;
+        c.send(json!({"t": "hello", "v": 1, "id": "x", "name": "x", "probe": true}))
+            .await;
+        let w = c.until("welcome").await;
+        let sound: Vec<&str> = w["hw"]["audio"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c.as_str())
+            .collect();
+        let want: &[&str] = match (player::plays_opus(), prefer) {
+            (false, _) => &["audio/pcm"],
+            (true, false) => &["audio/opus", "audio/pcm"],
+            (true, true) => &["audio/pcm", "audio/opus"],
+        };
+        assert_eq!(sound, want, "{w}");
+        assert!(w["modes"].as_array().unwrap().iter().any(|m| m == "audio"));
+        if prefer {
+            continue;
+        }
+        c.send(json!({"t": "start", "mode": "audio",
+            "audio": {"codec": "audio/pcm", "rate": 48000, "channels": 2, "frame_ms": 5}}))
+            .await;
+        let ready = c.until("ready").await;
+        let mut audio = Media::new(&ready, "audio_port");
+        let mut every = tokio::time::interval(Duration::from_millis(5));
+        for n in 0..400u32 {
+            every.tick().await;
+            let frame: Vec<u8> = (0..960u32).map(|i| ((i + n) % 251) as u8).collect();
+            if n % 100 == 50 {
+                audio.skip(); // never sent: lost
+                continue;
+            }
+            audio.send(KIND_AUDIO, 0, &frame);
+        }
+        let s = stats_until(&mut c, |s| {
+            s["audio_decoded"].as_u64() > Some(50) && s["lost"].as_u64() >= Some(3)
+        })
+        .await;
+        assert_eq!(s["decoder"], "pcm", "{s}");
+        assert!(s["lost"].as_u64() <= Some(4), "{s}");
+        assert!(s["audio_latency_ms"].as_u64().unwrap() <= 40, "{s}");
+    }
 }
 
 impl Channel {

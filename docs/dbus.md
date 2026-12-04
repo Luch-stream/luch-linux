@@ -47,11 +47,66 @@ Chromecasts and Google TVs (mDNS `_googlecast._tcp` through Avahi, ids `cast:<id
 M-SEARCH for `MediaRenderer:1` at start, every minute and on `Refresh`, ids `dlna:<UDN>`). A TV is one row whatever
 it speaks: the ways that share an address are put together, and the best one names the row and is used, Luch first,
 then Cast, then DLNA. `Devices` tells the kind and every way; the `transport` option of `Cast` picks another one.
+Miracast sinks are rows too, and only mirror ([miracast.md](miracast.md)): on the network (MS-MICE, mDNS
+`_display._tcp`, ids `miracast:<container_id>`) and over Wi-Fi Direct (heard by `Find("miracast")`, ids
+`miracast:<its P2P address>`, [wifi-direct.md](wifi-direct.md)). A TV both ways is one row; `Mirror` tries MS-MICE
+(no radio change) and goes on to Wi-Fi Direct by itself when MICE cannot reach the sink (not after a PIN asked for or
+a Deny); `MirrorFailed` then names both ways' reasons. A way named by its own id is used alone.
 
-Such a TV plays media and photos (the first picture), with subtitles where it reads them; it cannot mirror the screen,
-show documents or open its YouTube app from here (`Mirror` and `Connect` fail with `NotSupported`). Its state comes
+Such a TV plays media and photos (the first picture), with subtitles where it reads them; it cannot show documents
+or open its YouTube app from here, and `Connect` fails with `NotSupported` (`Mirror` and `Cast` reach it without
+connecting). `Mirror` goes over the TV's best way that mirrors (`mirror` in `Devices`: Cast Streaming, then
+Miracast, then AirPlay, [other-tvs.md](other-tvs.md); the `audio` source goes over Cast or AirPlay, not Miracast);
+without one it fails with `NotSupported`. A Miracast sink set to ask for a PIN is paired like a Luch receiver:
+`Mirror` (or `Connect`) fails with "... asks for pairing ...", `Pairing` says `"digits": 8`, `Pair(id, pin)` with the
+8 digits it shows, then `Mirror` again ([miracast.md](miracast.md#a-sink-that-asks-for-a-pin)). Over Wi-Fi Direct
+`Mirror` returns at once and the group is made meanwhile (up to a minute while the TV asks "Allow?"): its steps come
+as `MirrorProgress`, a failure as `MirrorFailed`, and the row counts as mirroring (`StopMirror` ends the attempt). One
+TV at a time that way. A cast TV's state comes
 as `media_state` in `MediaState`/`MediaStateChanged` like a Luch receiver's, polled once a second over DLNA. Its
 volume can be set with `SetVolume` while it plays for us.
+
+### AirPlay devices
+
+AirPlay speakers, TVs, Apple TVs, HomePods and Macs with "AirPlay Receiver" on (mDNS `_airplay._tcp` and
+`_raop._tcp` through Avahi, ids `airplay:<device id>`, kind `airplay`, between Cast and DLNA; after DLNA when it
+plays no links) take this computer's sound: `Mirror(id, "audio")` plays it there, as the audio-only show to a Luch
+receiver, until `StopMirror`; it shows as mirroring in `Receivers`, `Stats` has its numbers, `SetVolume` (and the
+volume keys) its volume. AirPlay 2 where the device pairs the HomeKit way, else AirPlay 1 (RAOP):
+[airplay.md](airplay.md).
+
+An Apple TV or an AirPlay 2 TV (LG, Samsung, Sony, Vizio, a Mac) also shows this screen: `Mirror(id, "fast" |
+"monitor" | "window" | "virtual")` (and `MirrorSized`) mirrors it there with its sound, H.264 at the device's screen
+size, until `StopMirror`; `Stats`' `receiver` part then has `way` `airplay-mirror`, `latency` (`low`, `normal`,
+`wireless`, `lg`, `fixed`: `LUCH_AIRPLAY_LATENCY`), `video_lead_ms`, `audio_lead_ms`, `fps`, `mbps`, `frames`,
+`dropped`, `keyframes_asked`, `feedback`. A device that mirrors only with FairPlay (an Apple TV 3, a Roku, a receiver
+app) answers `NotSupported` in words, as does a speaker. `Cast` plays a video, a song or a link there (the play
+queue, or `/play` on older Apple TVs; a photo with `/photo` where it takes it, else mirrored as a still picture that
+`photo_index`/`next`/`prev` turn), its state as `MediaStateChanged` and `MediaCommand` as for a Chromecast (subtitle
+and sound track choice only for HLS streams, whose renditions it reads: a file has no `tracks`). Its `stopped`
+carries the TV's `reason` and a `detail` in words; a mirroring the device ended says its reason in the same way
+(`MirrorFailed` when it went away or failed). For `monitor`/`window`/`virtual` the mirroring session starts at the
+first picture, however long the screen-sharing dialog takes. `Connect` is refused: there
+is nothing to connect to first. A TV that speaks DLNA or Cast and AirPlay is one row named by the better way; `Mirror`
+on it goes over AirPlay. A device of its Home's people only (`acl` 1) answers `AccessDenied` saying to allow everyone
+on the same network.
+
+A device that asks for a code (an Apple TV shows 4 digits) or its password answers `Mirror` with `AccessDenied`
+("... asks for pairing: type the code it shows (`luchctl pair <id>`)", "... asks for its AirPlay password: ...") and
+`PairChanged` (`step` `code` or `password`); `Pair(id, code)` with the code or the password pairs, the pairing is kept
+in `~/.config/luch/airplay.json`, and the next `Mirror` needs nothing. A device that refuses this computer (a Mac whose
+"Allow AirPlay for" is "Current User") is told with the setting to change; a busy one with `Failed`.
+Its `Stats`: `sender` (`fps`: packets a second, `mbps`) and `airplay`: `proto` (`airplay2` or `raop`), `pairing`
+(`transient`, `paired`, `raop`), `delay_ms` (how long after it is heard here each sound plays), `margin_ms` (how early
+the newest packet went out), `packets`, `resent`, `timing_asks` (the device's clock requests) and `volume`.
+
+In a group (`MirrorGroup`, `AddToGroup`, `RemoveFromGroup`) an AirPlay device is a speaker, role `audio` (`both` is
+taken as that, `video` is refused), with a Luch receiver leading, or AirPlay devices alone with source `audio` (this
+computer leads them and plays in step with them when `LocalInStep` is on; the group ends with its last device): it plays each sound frame when the receivers present
+it, at the group's D plus its own `SetOffset`. It needs D to be 300 ms at least (`need_ms`), so a group with one
+plays that late (in `interactive` the picture then waits for it beyond the tolerance, as for any slow speaker). Its
+entry in the group's `members` has `airplay` too: the numbers above, `delay_ms` being D plus its offset, `timed`
+`pts` and `flushes` (the clean jumps a change of D or of its offset made). `SetVolume` works on it as alone.
 
 ## Methods
 
@@ -73,14 +128,23 @@ Returns every known receiver as a tuple:
 ### `Devices() → s`
 
 Every row of `Receivers` as JSON, with how luchd reaches it: `id`, `name`, `model`, `address`, `kind` (`luch`,
-`cast`, `dlna`: the way used), `can` (what that way does: `mirror`, `media`, `photo`, `doc`, `apps`, `volume`, `subs`,
-`rate`), `control_ms` (about how long a command takes to show on the TV) and `transports` (every way to this TV, best
-first, as `{"kind","id"}`).
+`cast`, `dlna`, `airplay`, `miracast`: the way used; a TV heard only over Wi-Fi Direct has the address
+`p2p:<its address>`), `can` (what that way does: `mirror`, `media`, `photo`, `doc`, `apps`, `volume`, `subs`, `rate`,
+and `audio`: this computer's sound over AirPlay, also on a row whose other way names it; `mirror` likewise when
+another way shows the screen), `control_ms` (about how long a command takes to show on the TV), `mirror` (the kind of
+the way `Mirror` uses, or `null` when the TV cannot mirror; it may differ from `kind`), `transports` (every way to
+this TV, best first, as `{"kind","id","can","control_ms"}`: what each would do when picked by hand; Miracast over
+the network adds `"via": "mice"`), and
+`"screen": false` on a device without a screen (a HomePod, an AirPort, an AirPlay speaker: its `can` has no
+`mirror`, `media` or `photo`; TVs have no `screen` field). `Mirror` with a way's own id from `transports` uses that
+way when it mirrors (a Cast or Luch TV that is a Miracast sink too). The apps show each way with its icon and a line
+from `assets/transports/` (`ways.json`), and a row without a screen as a speaker.
 
 ```json
 [{"id": "cast:1c4f…", "name": "Living room TV", "model": "Chromecast", "address": "192.168.1.41", "kind": "cast",
-  "can": ["media", "photo", "volume", "subs", "rate"], "control_ms": 150,
-  "transports": [{"kind": "cast", "id": "cast:1c4f…"}, {"kind": "dlna", "id": "dlna:5f1c…"}]}]
+  "can": ["mirror", "media", "photo", "volume", "subs", "rate"], "control_ms": 150, "mirror": "cast",
+  "transports": [{"kind": "cast", "id": "cast:1c4f…", "can": ["mirror", "media", "photo", "volume", "subs", "rate"], "control_ms": 150},
+                 {"kind": "dlna", "id": "dlna:5f1c…", "can": ["media", "photo", "volume", "subs"], "control_ms": 600}]}]
 ```
 
 ### `Refresh()`
@@ -97,7 +161,8 @@ once every 30 s; luchd climbs it once by itself a second after it starts.
 Climbs the discovery ladder; returns at once, progress comes as `FindProgress`. `mode`: `auto` (mDNS and the
 sweep of the LAN, then Bluetooth), `all` (then also sound and the camera, which need the person: the TV says its
 address when asked, the code is held up to the camera; and which TVs nearby offer a direct connection), or a
-comma-separated list of `mdns`, `scan`, `ble`, `sound`, `qr`, `direct` to try at once. A climb already running is left to finish. Invalid modes fail with `InvalidArgs`.
+comma-separated list of `mdns`, `scan`, `ble`, `sound`, `qr`, `direct`, `miracast` (Miracast TVs over Wi-Fi Direct,
+also part of `all`: the search takes the radio off its channel for a moment) to try at once. A climb already running is left to finish. Invalid modes fail with `InvalidArgs`.
 `luchctl find [mode]` (default `all`) prints what it tries.
 
 ### `FindStatus() → s`
@@ -118,6 +183,18 @@ for first (12 s). Returns at once with `{"leaves": "<the Wi-Fi network this comp
 come as `DirectChanged`. A TV not paired yet asks for pairing: `PairChanged` and `Pair` then use `key`'s 8 hex
 digits as the id. Fails at once without NetworkManager or Wi-Fi, while another one is under way, or while on a TV's
 network already. `luchctl direct [r]`.
+
+### `WifiDirect() → s`
+
+Wi-Fi Direct on this computer, for Miracast TVs ([wifi-direct.md](wifi-direct.md)), as JSON:
+`{"caps": {"find", "connect", "concurrency", "reasons", "hints"}, "up", "sinks"}`. `find` and `connect` name what
+does it (`"wpa_supplicant"`, `"wpa_supplicant+NetworkManager"`, `"NetworkManager"`) or are `null`; `reasons` say
+in words why not (no P2P in the driver, iwd, wpa_supplicant built without it, the Flatpak sandbox, no
+NetworkManager); `concurrency` is whether the Wi-Fi keeps its network while a group is up (`any-channel`,
+`same-channel`, `never`, `unknown`); `hints` what would make it better (wpa_supplicant's D-Bus policy, a firewall).
+`up` is the interface of a group up now; `sinks` the TVs heard lately with what their WFD IE says (`role`,
+`available`, `rtsp_port`, `max_mbps`, `hdcp`, `uibc`, `owner`: keeps its own group). Those TVs are also rows of
+`Devices` with kind `miracast`, beside the same TV's LAN row when it can be told. `luchctl wifi-direct`.
 
 ### `DirectOff() → s`
 
@@ -168,6 +245,9 @@ check it digit by digit and pin each other's certificate; returns the `welcome`,
 wrong code ends this pairing (the TV shows a new code on the next `Connect`). Errors read as they are meant to be
 shown: "wrong code …", "Living room TV refused the connection", "… ignores this computer for 59 min".
 
+For a Miracast sink (`Pairing` says `"digits": 8`) it is the PIN on the sink's screen; it returns
+`{"t":"pin","accepted":true}`, and the next `Mirror` uses the proved connection. A wrong PIN fails with "wrong PIN …".
+
 ### `Pairing(s id) → s`
 
 Where pairing stands, as JSON: `step` `none`, `allow` (the TV asks its person first), `code` (call `Pair`), `paired`
@@ -215,6 +295,13 @@ GNOME 50 still labels portal-created monitors `MetaVendor`: its API has no displ
 Errors: `InvalidArgs` for a bad `source` or unknown id, `Failed` if already mirroring. A failure after the call has
 returned comes as `MirrorFailed`.
 
+On a TV with Google Cast (a `cast:` id) the same sources mirror through Cast Streaming, with no app on the TV: the
+TV's mirroring receiver is launched, and takes one of the codecs this computer encodes (H.264 first) and Opus sound,
+or AAC when it takes no Opus. Its sockets are bound to the interface the TV was found on, in its address's family. The picture is fitted to what the TV asks for, at most its `maxBitRate`. The TV plays every frame a set
+playout delay after capture: 100 ms unless `LUCH_CAST_DELAY_MS` or `SetPlayoutDelay` says otherwise. Stop,
+`SetVolume`, another phone casting, and the app closed on the TV work as for a Luch receiver. `Failed` when the TV
+takes none of the codecs offered.
+
 While a session runs, `luchd` holds `org.freedesktop.ScreenSaver.Inhibit` (KDE, GNOME and Steam answer it), so the
 screen does not go to sleep under the stream: a sleeping screen has nothing to capture. Nothing happens where nothing
 answers that interface.
@@ -229,14 +316,15 @@ twice the 1080p rate). The sizes a receiver can show are in `welcome.hw.display.
 ### `MirrorGroup(as ids, as roles, s source, s mode)`
 
 Mirrors to several receivers in step (PROTOCOL.md 4k): `ids[0]` shows the picture, every receiver presents what its
-role says (`video`, `audio` or `both`; the first one's is `video` or `both`, or `audio` with source `audio`). `mode` `interactive` keeps the picture
+role says (AirPlay devices among `ids` are speakers, `audio`, and the first Luch receiver is `ids[0]`'s place; a group
+of AirPlay devices only plays sound, source `audio`) (`video`, `audio` or `both`; the first one's is `video` or `both`, or `audio` with source `audio`). `mode` `interactive` keeps the picture
 as fast as alone and lets the sound wait for it (a TV and a speaker); `watch` gives every receiver the same playout
 delay, at least 150 ms (speakers in several rooms, a wall of TVs). Every receiver must be connected (it is connected
 when it is not) and announce `sync` in its welcome; a busy or older one is refused. `StopMirror` on any member ends the
 group; a member that leaves by itself (the first one too) is dropped and the others go on; the last one out ends it.
 The picture is H.264 when a member that shows it cannot decode HEVC. `Stats` of any member then has a `group` part:
 `id`, `mode`, `sound_only`, `d_video_ms`, `d_audio_ms` and the members playing now, each with `id`, `name`, `role`,
-`need_ms`, `video_pts_ms`, `route`, `offset_ms`; and `local`, this computer (`LocalInStep`): `in_step` (the setting),
+`need_ms`, `video_pts_ms`, `route`, `offset_ms` (an AirPlay device: `need_ms` 300, and `airplay`); and `local`, this computer (`LocalInStep`): `in_step` (the setting),
 `playing`, and while it plays `sink` (the output it plays to), `offset_ms`, `delay_ms` (D plus the offset: how late
 it plays), `latency_ms` (what the capture adds), `sink_latency_ms` (the output's own, as PulseAudio or PipeWire
 report it), `need_ms` (what D must at least be for it, counted with the receivers' up to 500 ms), `late` (its
@@ -252,18 +340,21 @@ Puts receiver `id` into the running group that `member` (any receiver in it) pla
 any other request) and its sound at the next OpusHead: never a P-frame of a picture it did not have. When it needs a
 larger D, D rises once for everyone at the same frame. `role` is `video`, `audio` or `both`; `""` is `both`, or
 `audio` in a group of sound only (where a picture role is refused). A group playing HEVC refuses a receiver without an
-HEVC decoder for a picture role. Answered once it plays, or with why not (10 s at most).
+HEVC decoder for a picture role. Answered once it plays, or with why not (10 s at most). An AirPlay device joins as a
+speaker (`""` or `audio`): its session opens first (pairing as for `Mirror`), and it plays from the group's next D on,
+which its need is part of already.
 
 ### `RemoveFromGroup(s id)`
 
-Takes receiver `id` out of the group it plays in: it gets `stop`, the others play on untouched; the last one out ends
-the group. `InvalidArgs` when it is in none.
+Takes receiver `id` out of the group it plays in: it gets `stop` (an AirPlay device: `TEARDOWN`), the others play on
+untouched; the last one out ends the group. `InvalidArgs` when it is in none.
 
 ### `SetOffset(s id, d ms)`
 
 A receiver's own correction in ms, positive = later, within ±1000 (the slider of a group, or a calibration's
 result). It is kept per receiver and output route (a TV with and without its soundbar are two entries), saved, and
-sent at once when the receiver is playing in a group. `id` `local` is this computer playing in step
+applied at once when the receiver is playing in a group (the group's `Stats` show it). An AirPlay device's is one entry
+(its route is `unknown`): it plays at D plus it, from a clean jump (`FLUSH`). `id` `local` is this computer playing in step
 (`LocalInStep`), kept per output (its PulseAudio sink name: the speakers and a headset are two entries) and applied
 within a second. A route without a saved value starts from a preset: HDMI ARC
 +40 ms, a Bluetooth speaker whose delay the platform does not report +150 ms.
@@ -285,7 +376,8 @@ Stops mirroring and tells the receiver (`stop`). The control channel stays open.
 
 ### `Stats(s id) → s`
 
-Live numbers as JSON, refreshed every second while mirroring, `{}` otherwise:
+Live numbers as JSON, refreshed every second while mirroring, `{}` otherwise. While a show over Wi-Fi Direct makes its
+group: `{"state": "connecting", "way": "wifi-direct", "step", "say"}` (as `MirrorProgress`).
 
 ```json
 {
@@ -299,18 +391,34 @@ Live numbers as JSON, refreshed every second while mirroring, `{}` otherwise:
 - `host_ms` — capture → encoded packet on the sender (scanout flip time in `fast` mode).
 - `decode_ms` — the receiver's decoder time, as it reports it.
 - `est_ms` — `host_ms + rtt_ms / 2 + decode_ms`; the display's own latency is not included.
+- `receiver.audio` — from a receiver that reports it (luch-recv), its sound playout: `underruns`,
+  `overflow_dropped`, `plc` (frames concealed), `stretched`, `late`, `repaired` (frames played from a copy in a later
+  packet), `dropped`/`repeated` (samples the clock
+  regulator took out or put in), `resyncs`, `target_ms`, `jitter_ms`, `audio_ms_p50`/`audio_ms_p99` (arrival to the
+  device). [docs/audio.md](audio.md) says what each one means.
+- On a TV mirrored through Cast Streaming, `receiver` is the sender's view of it instead:
+  `{"way": "cast-stream", "delay_ms", "receiver_delay_ms", "rtt_ms", "ack_lag_ms", "retransmits", "dropped",
+  "video": {...}, "audio": {...}}`. `delay_ms` is the playout delay asked for, `receiver_delay_ms` the one the TV's
+  feedback says it plays at, `ack_lag_ms` capture to the TV's ACK, `retransmits` packets sent again on its NACKs,
+  `dropped` frames not sent because too many were unacknowledged (a key frame follows). Per stream: `frames`,
+  `in_flight`, `kickstarts`, `plis`.
 - `idr` — keyframe requests: `asked`, `merged` (into one already pending: a group's members that lost the same
   frame) and `sent` (IDRs forced). At most one IDR per 500 ms for the whole session; a request within that wait is
   kept and served at its end.
 
 The same sender numbers are sent to the receiver (`sender_stats`) for its on-screen overlay.
 
+Mirroring to a Miracast sink, `receiver` holds the session instead: `way` (`miracast`), `sink`, `agent`, `mode`,
+`codec`, `sound`, `latency_mode`, `idr_requests`, `mbps`, `quirks`, `hdcp_offered`, `uibc_offered` and the stream's
+counters ([miracast.md](miracast.md#stats)).
+
 ### `Info(s id) → s`
 
 What a person should know about a receiver, as JSON: `paired` (its certificate is pinned), `encrypted` (the
 channel open now is TLS), `android` (e.g. `Android 5.1`; empty until it has been
 connected once), `limits` (what works worse on its Android, in plain words), `audio_latency_ms` (how far its sound
-trails the picture) and `audio` (the sound mode in use). From the receiver's `welcome` (`sdk`, `limits`).
+trails the picture), `audio` (the sound mode in use), `audio_format` (the sound format chosen for it,
+`SetAudioFormat`) and `plays` (the sound formats it plays that luchd sends, best first). From the receiver's `welcome` (`sdk`, `limits`).
 
 ### `SetAudio(s id, s mode)` / `GetAudio(s id) → s`
 
@@ -323,12 +431,37 @@ The sound for the next show to a receiver, remembered in `~/.config/luch/audio`:
 | `off` | not sent: the picture only, the lowest latency |
 | `sync` | the receiver holds each picture back by its audio delay, so both come out together |
 
+### `SetAudioFormat(s id, s format)` / `GetAudioFormat(s id) → s`, property `DefaultAudioFormat` (s, read-write)
+
+The format the sound goes in (PROTOCOL.md 4), remembered in `~/.config/luch/audio-format`. `DefaultAudioFormat` is
+the one for every receiver; `SetAudioFormat` gives one receiver its own, and `default` takes it back to the one for
+all (`GetAudioFormat` says `default` for a receiver without its own).
+
+| `format` | Sound |
+|----------|-------|
+| `auto` (default) | the receiver's own order: the first of its welcome's `hw.audio` that luchd sends (Opus on Android and luch-recv, PCM on the iOS app) |
+| `opus` | Opus, 5 ms packets at 128 kbit/s: small, the network barely notices it |
+| `pcm` | raw 16-bit PCM, 48 kHz stereo, 5 ms frames (960 bytes): no encoder or decoder in the way, about 1.5 Mbit/s |
+
+A format the receiver does not play falls back to the best one it does, said in the log. A group's sound is one
+stream: the format of the receiver that leads (the first one with sound), when every member with sound plays it, else
+the next it has that they all play. The web receiver lists what the browser plays (Opus by WebCodecs, PCM by an
+AudioWorklet); its id is new each visit, so only `DefaultAudioFormat` reaches it.
+
 ### `SetInputChoice(s id, s choice)` / `InputChoice(s id) → s`
 
 Whether a receiver's touch screen, keyboard, mouse and gamepads may control this computer without asking
 (PROTOCOL.md 4i, [input.md](input.md)): `ask` (default: a notification asks at its first use in a session, with
 allow once / always / don't allow) or `always` (what "Always allow" saves). Kept in `~/.config/luch/input`;
 `ask` takes an `always` back from the next session.
+### `SetPlayoutDelay(s id, u ms)`
+
+The playout delay for mirroring through Cast Streaming, 1 to 5000 ms: how long after capture a TV with Cast shows a
+frame. With an `id` mirroring through Cast it changes that session from its next frame (the TV is told in the frame
+itself), and the next sessions too; with `""` only the next sessions. Not kept across restarts of luchd
+(`LUCH_CAST_DELAY_MS` is). A TV may keep a longer delay than asked: `Stats` says what it plays at. Errors:
+`InvalidArgs` out of range, or for an id not mirroring through Cast.
+
 ### `LatencyLab(s id, b on) → s`
 
 The latency lab ([latency-lab.md](latency-lab.md)). `on`: serves a page on `127.0.0.1` (a free port) and returns its
@@ -525,9 +658,18 @@ extension does, once a login) and call `AnswerQuiet`.
 ### `MirrorFailed(s id, s reason)`
 
 A show ended on an error after `Mirror` had returned, for example the portal refusing the capture or the pipeline not
-linking. `reason` is what luchd writes to its log, in English, fit to show as details. One signal for each receiver
+linking, a Miracast TV over Wi-Fi Direct refusing or not answering, or its group lost mid-show. `reason` is what luchd
+writes to its log, in English, fit to show as details. One signal for each receiver
 that was in the show, after `ReceiversChanged` has reported it gone. It is not sent when a person or the receiver ended
 the show, and it does not replace the error of a call such as `Mirror`.
+
+### `MirrorProgress(s id, s state)`
+
+A show to a Miracast TV over Wi-Fi Direct on its way, between `Mirror` and its picture ([miracast.md](miracast.md#over-wi-fi-direct)).
+`state` is JSON: `{"step": "switching" | "looking" | "asking" | "allow" | "connecting", "say": the step in words}`
+("MICE didn't answer, trying Wi-Fi Direct…", "Looking for the TV…", "Asking the TV…", "Waiting for Allow on the TV", "Connecting…"), then `{"step": "on", "say"}` or `{"step":
+"failed", "reason"}`. The same step is in `Stats` meanwhile. luchctl prints the words; the GNOME menu shows them in the
+row and tells the TV's Allow.
 
 ### `ReceiversChanged()`
 

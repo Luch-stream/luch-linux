@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#222" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+  <!-- Miracast over the network (MS-MICE): a screen with a small network in it. -->
+  <rect x="1.75" y="2.25" width="12.5" height="9" rx="1.5"/>
+  <path d="M5.5 14h5"/>
+  <path d="M8 5.4L5.3 8.9M8 5.4l2.7 3.5M5.3 8.9h5.4" stroke-width="1"/>
+  <circle cx="8" cy="5.4" r="1.25" fill="#222" stroke="none"/>
+  <circle cx="5.3" cy="8.9" r="1.25" fill="#222" stroke="none"/>
+  <circle cx="10.7" cy="8.9" r="1.25" fill="#222" stroke="none"/>
+</svg>

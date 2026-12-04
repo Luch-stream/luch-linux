@@ -86,7 +86,7 @@ impl Receiver {
             gate: Mutex::new(gate),
             prompt,
             allow_plain,
-            caps: capabilities(),
+            caps: capabilities(media.prefer_pcm),
             media,
             current: Mutex::new(None),
             conns: AtomicU64::new(0),
@@ -145,19 +145,17 @@ impl Receiver {
 }
 
 /// The welcome's account of this computer: the codecs it decodes, what it does, and what works worse than on a TV.
-fn capabilities() -> Value {
+/// `prefer_pcm`: raw PCM first in `hw.audio`, so that a sender on auto sends it.
+fn capabilities(prefer_pcm: bool) -> Value {
     let dec = player::decoders();
     let (video, bench) = player::announce(&dec);
-    let opus = player::plays_opus();
-    let mut modes = vec!["mirror"];
-    if opus {
-        modes.push("audio");
-    }
+    let sound = player::sound_formats(player::plays_opus(), prefer_pcm);
     json!({
         // Every codec it decodes, on the processor too: a sender that has nothing better still gets a picture.
         "decoders": dec.iter().map(|d| d.mime).collect::<Vec<_>>(),
-        "modes": modes,
-        "hw": {"video": video, "audio": if opus { json!(["audio/opus"]) } else { json!([]) },
+        // Sound only too: PCM needs no decoder.
+        "modes": ["mirror", "audio"],
+        "hw": {"video": video, "audio": sound, "audio_red": true,
                "display": {"type": "desktop"}},
         "limits": {"audio_latency_ms": 25, "limits": []},
         "bench": bench,

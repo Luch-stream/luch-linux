@@ -4,9 +4,16 @@
 //! Receiver's `media` namespace (LOAD, PLAY, PAUSE, SEEK, SET_PLAYBACK_RATE, EDIT_TRACKS_INFO, GET_STATUS) with
 //! mediaSessionId checks. It fetches what it is given like the receiver's page does: the video as a <video> would,
 //! text tracks with an Origin, refused without CORS.
+//!
+//! It also runs the mirroring receiver (apps `0F5096E8` and `85CDB22F`) as Open Screen's receiver does: it answers an
+//! OFFER on the webrtc namespace with the streams it takes, then reads RTP on its UDP port, puts frames together,
+//! decrypts them with the offered key, answers Sender Reports with Receiver Reports, and sends Cast feedback (the
+//! checkpoint, NACKs of missing packets and whole frames, ACKs of later frames, its playout delay). A test may lose
+//! chosen packets once, hold back all feedback, or report a lost picture.
 
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashMap, HashSet},
+    net::UdpSocket,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -21,14 +28,30 @@ use tokio_rustls::{
     TlsAcceptor,
 };
 
-use super::castv2::{
-    read_frame, write_frame, Message, DEFAULT_MEDIA_RECEIVER, NS_CONNECTION, NS_HEARTBEAT,
-    NS_MEDIA, NS_RECEIVER, PLATFORM,
+use super::{
+    cast_stream::{crypto::FrameCipher, offer::NS_WEBRTC, rtcp, rtp, AUDIO_APP, MIRRORING_APP},
+    castv2::{
+        read_frame, write_frame, Message, DEFAULT_MEDIA_RECEIVER, NS_CONNECTION, NS_HEARTBEAT,
+        NS_MEDIA, NS_RECEIVER, PLATFORM,
+    },
 };
 
 #[derive(Debug, Default)]
 pub struct Tv {
     pub app: Option<String>,
+    /// The app running: the Default Media Receiver or a mirroring one.
+    pub app_id: String,
+    /// The last LAUNCH as it came.
+    pub launched: Value,
+    /// What the mirroring receiver takes (Cast codec names) and the limits its ANSWER gives.
+    pub takes: Vec<&'static str>,
+    pub constraints: Value,
+    /// The last OFFER, and what came of it.
+    pub offer: Value,
+    pub mirror: Option<Arc<Mutex<Mirrored>>>,
+    /// The address it listens on (its UDP too); where each sender connected from.
+    pub at: Option<std::net::IpAddr>,
+    pub peers: Vec<std::net::SocketAddr>,
     pub volume: f64,
     pub muted: bool,
     pub media_session: u64,
@@ -71,9 +94,10 @@ impl Tv {
             .app
             .iter()
             .map(|s| {
-                json!({"appId": DEFAULT_MEDIA_RECEIVER, "displayName": "Default Media Receiver", "sessionId": s,
+                let ns = if self.app_id == DEFAULT_MEDIA_RECEIVER { NS_MEDIA } else { NS_WEBRTC };
+                json!({"appId": self.app_id, "displayName": "Receiver", "sessionId": s,
                        "transportId": s, "statusText": "Ready To Cast", "isIdleScreen": false,
-                       "namespaces": [{"name": NS_MEDIA}, {"name": "urn:x-cast:com.google.cast.debugoverlay"}]})
+                       "namespaces": [{"name": ns}, {"name": "urn:x-cast:com.google.cast.debugoverlay"}]})
             })
             .collect();
         json!({"type": "RECEIVER_STATUS", "requestId": request,
@@ -104,6 +128,11 @@ pub struct FakeCast {
 impl FakeCast {
     /// Starts one on loopback; a video it is given lasts `dur` seconds.
     pub async fn start(dur: f64) -> FakeCast {
+        Self::start_on(std::net::Ipv4Addr::LOCALHOST.into(), dur).await
+    }
+
+    /// Starts one listening on `at` (`::1` for IPv6).
+    pub async fn start_on(at: std::net::IpAddr, dur: f64) -> FakeCast {
         let key = rcgen::KeyPair::generate().unwrap();
         let cert = rcgen::CertificateParams::new(vec!["Chromecast".into()])
             .unwrap()
@@ -121,10 +150,12 @@ impl FakeCast {
         )
         .unwrap();
         let acceptor = TlsAcceptor::from(Arc::new(config));
-        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let l = TcpListener::bind((at, 0)).await.unwrap();
         let port = l.local_addr().unwrap().port();
         let tv = Arc::new(Mutex::new(Tv {
             volume: 0.3,
+            takes: vec!["h264", "opus"],
+            at: Some(at),
             rate: 1.0,
             dur,
             state: "IDLE",
@@ -133,7 +164,8 @@ impl FakeCast {
         let t = tv.clone();
         tokio::spawn(async move {
             loop {
-                let (s, _) = l.accept().await.unwrap();
+                let (s, peer) = l.accept().await.unwrap();
+                t.lock().unwrap().peers.push(peer);
                 let (acceptor, t) = (acceptor.clone(), t.clone());
                 tokio::spawn(async move {
                     if let Ok(tls) = acceptor.accept(s).await {
@@ -154,10 +186,16 @@ impl FakeCast {
         t.push = Some(t.media_status(0));
     }
 
+    /// What the mirroring receiver got so far.
+    pub fn mirrored(&self) -> Option<Arc<Mutex<Mirrored>>> {
+        self.tv.lock().unwrap().mirror.clone()
+    }
+
     /// Another phone starts its own app: ours is gone.
     pub fn take_over(&self) {
         let mut t = self.tv.lock().unwrap();
         t.app = None;
+        t.mirror = None;
         t.media_session = 0;
         let mut s = t.receiver_status(0);
         s["status"]["applications"] = json!([{"appId": "233637DE", "displayName": "YouTube", "sessionId": "other",
@@ -266,9 +304,15 @@ async fn handle(m: Message, open: &mut HashSet<(String, String)>, tv: &Mutex<Tv>
             let mut t = tv.lock().unwrap();
             match ty.as_str() {
                 "GET_STATUS" => {}
-                "LAUNCH" if v["appId"] == DEFAULT_MEDIA_RECEIVER => {
+                "LAUNCH"
+                    if [DEFAULT_MEDIA_RECEIVER, MIRRORING_APP, AUDIO_APP]
+                        .contains(&v["appId"].as_str().unwrap_or("")) =>
+                {
                     t.app = Some(uuid::Uuid::new_v4().to_string());
+                    t.app_id = v["appId"].as_str().unwrap_or("").to_string();
+                    t.launched = v.clone();
                     t.media_session = 0;
+                    t.mirror = None;
                 }
                 "LAUNCH" => {
                     return reply(
@@ -285,6 +329,7 @@ async fn handle(m: Message, open: &mut HashSet<(String, String)>, tv: &Mutex<Tv>
                     }
                     t.app = None;
                     t.media_session = 0;
+                    t.mirror = None;
                 }
                 "SET_VOLUME" => {
                     if let Some(l) = v["volume"]["level"].as_f64() {
@@ -302,6 +347,9 @@ async fn handle(m: Message, open: &mut HashSet<(String, String)>, tv: &Mutex<Tv>
                 }
             }
             reply(NS_RECEIVER, t.receiver_status(id))
+        }
+        (NS_WEBRTC, dest) if Some(dest) == app.as_deref() && ty == "OFFER" => {
+            reply(NS_WEBRTC, answer_offer(&v, &mut tv.lock().unwrap()))
         }
         (NS_MEDIA, dest) if Some(dest) == app.as_deref() => match media(&ty, id, &v, tv).await {
             Some(v) => reply(NS_MEDIA, v),
@@ -426,4 +474,286 @@ async fn media(ty: &str, id: u64, v: &Value, tv: &Mutex<Tv>) -> Option<Value> {
         }
     }
     Some(t.media_status(id))
+}
+
+// ---------- the mirroring receiver ----------
+
+/// A frame as the mirroring receiver put it together and decrypted it.
+#[derive(Clone, Debug)]
+pub struct Got {
+    pub ssrc: u32,
+    pub id: i64,
+    pub key: bool,
+    pub referenced: u8,
+    pub rtp_timestamp: u32,
+    pub new_delay_ms: u16,
+    pub data: Vec<u8>,
+}
+
+/// What the mirroring receiver saw, and the test's hands on it.
+#[derive(Debug, Default)]
+pub struct Mirrored {
+    /// Where the sender's packets came from.
+    pub from: Option<std::net::SocketAddr>,
+    /// The SSRCs of the picture and the sound it took (0: none).
+    pub video: u32,
+    pub audio: u32,
+    pub frames: Vec<Got>,
+    /// Packets lost on purpose (frame id, packet id), and those of them that came again.
+    pub lost: Vec<(i64, u16)>,
+    pub came_again: Vec<(i64, u16)>,
+    /// Sender Reports (SSRC, RTP timestamp) and kickstarts (packets of frames already complete).
+    pub reports: Vec<(u32, u32)>,
+    pub duplicates: u32,
+    /// Packets to lose the first time they come.
+    pub lose: Vec<(i64, u16)>,
+    /// No feedback at all while set: the sender hears nothing back.
+    pub mute: bool,
+    /// Send a PLI for the picture on the next turn.
+    pub picture_lost: bool,
+}
+
+impl Mirrored {
+    pub fn of(&self, ssrc: u32) -> Vec<Got> {
+        self.frames
+            .iter()
+            .filter(|f| f.ssrc == ssrc)
+            .cloned()
+            .collect()
+    }
+}
+
+#[derive(Default)]
+struct Partial {
+    last: u16,
+    have: HashMap<u16, Vec<u8>>,
+    new_delay_ms: u16,
+}
+
+/// One stream the receiver took.
+struct Taken {
+    ssrc: u32,
+    receiver_ssrc: u32,
+    video: bool,
+    cipher: FrameCipher,
+    delay_ms: u16,
+    /// Frames still coming: their packets so far, the last packet id, and the new delay packet 0 said.
+    partial: BTreeMap<i64, Partial>,
+    complete: HashSet<i64>,
+    checkpoint: i64,
+    newest: i64,
+}
+
+fn unhex(s: &str) -> Option<[u8; 16]> {
+    let mut out = [0u8; 16];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(s.get(i * 2..i * 2 + 2)?, 16).ok()?;
+    }
+    (s.len() == 32).then_some(out)
+}
+
+/// The ANSWER to an OFFER: the first stream of each kind in a codec this receiver takes, a UDP port to send to.
+fn answer_offer(v: &Value, t: &mut Tv) -> Value {
+    t.offer = v.clone();
+    let seq = v["seqNum"].clone();
+    let mut chosen: Vec<&Value> = Vec::new();
+    for s in v["offer"]["supportedStreams"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let kind = s["type"].as_str().unwrap_or("");
+        let ok = t.takes.contains(&s["codecName"].as_str().unwrap_or(""))
+            && unhex(s["aesKey"].as_str().unwrap_or("")).is_some()
+            && unhex(s["aesIvMask"].as_str().unwrap_or("")).is_some()
+            && s["targetDelay"].as_u64().is_some_and(|d| d <= 5000);
+        if ok && !chosen.iter().any(|c| c["type"] == kind) {
+            chosen.push(s);
+        }
+    }
+    if chosen.is_empty() {
+        return json!({"type": "ANSWER", "seqNum": seq, "result": "error",
+                      "error": {"code": 2, "description": "no supported streams"}});
+    }
+    let sock = UdpSocket::bind((t.at.unwrap(), 0)).unwrap();
+    let port = sock.local_addr().unwrap().port();
+    let taken: Vec<Taken> = chosen
+        .iter()
+        .map(|s| Taken {
+            ssrc: s["ssrc"].as_u64().unwrap() as u32,
+            receiver_ssrc: s["ssrc"].as_u64().unwrap() as u32 + 1,
+            video: s["type"] == "video_source",
+            cipher: FrameCipher::new(
+                unhex(s["aesKey"].as_str().unwrap()).unwrap(),
+                unhex(s["aesIvMask"].as_str().unwrap()).unwrap(),
+            ),
+            delay_ms: s["targetDelay"].as_u64().unwrap_or(400) as u16,
+            partial: BTreeMap::new(),
+            complete: HashSet::new(),
+            checkpoint: -1,
+            newest: -1,
+        })
+        .collect();
+    let answer = json!({"type": "ANSWER", "seqNum": seq, "result": "ok", "answer": {
+        "castMode": "mirroring", "udpPort": port,
+        "sendIndexes": chosen.iter().map(|s| s["index"].clone()).collect::<Vec<_>>(),
+        "ssrcs": taken.iter().map(|s| s.receiver_ssrc).collect::<Vec<_>>(),
+        "constraints": t.constraints.clone(), "receiverRtcpEventLog": [], "rtpExtensions": [["adaptive_playout_delay"]]}});
+    let ssrc_of = |video: bool| {
+        taken
+            .iter()
+            .find(|s| s.video == video)
+            .map_or(0, |s| s.ssrc)
+    };
+    let m = Arc::new(Mutex::new(Mirrored {
+        video: ssrc_of(true),
+        audio: ssrc_of(false),
+        ..Default::default()
+    }));
+    t.mirror = Some(m.clone());
+    std::thread::spawn(move || receive(sock, taken, m));
+    answer
+}
+
+/// The receiver's UDP side, until the session is dropped from the TV (`Mirrored` has no other owner).
+fn receive(sock: UdpSocket, mut streams: Vec<Taken>, m: Arc<Mutex<Mirrored>>) {
+    sock.set_read_timeout(Some(Duration::from_millis(5)))
+        .unwrap();
+    let mut buf = [0u8; 2048];
+    let mut last_feedback = Instant::now();
+    while Arc::strong_count(&m) > 1 {
+        let mut changed = false;
+        if let Ok((n, from)) = sock.recv_from(&mut buf) {
+            let _ = sock.connect(from);
+            m.lock().unwrap().from = Some(from);
+            let b = &buf[..n];
+            if let Some((ssrc, ntp, ts)) = rtcp::parse_sender_report(b) {
+                m.lock().unwrap().reports.push((ssrc, ts));
+                if let Some(s) = streams.iter().find(|s| s.ssrc == ssrc) {
+                    let rr = rtcp::receiver_report(s.receiver_ssrc, ssrc, rtcp::report_id(ntp), 0);
+                    if !m.lock().unwrap().mute {
+                        let _ = sock.send(&rr);
+                    }
+                }
+            } else if let Some(p) = rtp::parse(b) {
+                if let Some(s) = streams.iter_mut().find(|s| s.ssrc == p.ssrc) {
+                    changed |= take_packet(s, &p, &m);
+                }
+            }
+        }
+        let mut mm = m.lock().unwrap();
+        if std::mem::take(&mut mm.picture_lost) {
+            if let Some(v) = streams.iter().find(|s| s.video) {
+                let _ = sock.send(&rtcp::picture_loss(v.receiver_ssrc, v.ssrc));
+            }
+        }
+        if mm.mute || !(changed || last_feedback.elapsed() > Duration::from_millis(30)) {
+            continue;
+        }
+        drop(mm);
+        last_feedback = Instant::now();
+        for s in &streams {
+            if s.newest >= 0 {
+                let _ = sock.send(&feedback(s));
+            }
+        }
+    }
+}
+
+/// One RTP packet in; true when it completed a frame.
+fn take_packet(s: &mut Taken, p: &rtp::Packet, m: &Mutex<Mirrored>) -> bool {
+    let id = if s.newest < 0 {
+        p.frame as i64
+    } else {
+        rtcp::expand(p.frame, s.newest + 127)
+    };
+    if id <= s.checkpoint || s.complete.contains(&id) {
+        m.lock().unwrap().duplicates += 1;
+        return false;
+    }
+    {
+        let mut mm = m.lock().unwrap();
+        if let Some(i) = mm.lose.iter().position(|l| *l == (id, p.packet_id)) {
+            mm.lose.remove(i);
+            mm.lost.push((id, p.packet_id));
+            return false;
+        }
+        if mm.lost.contains(&(id, p.packet_id)) {
+            mm.came_again.push((id, p.packet_id));
+        }
+    }
+    s.newest = s.newest.max(id);
+    if p.packet_id == 0 && p.new_delay_ms > 0 {
+        s.delay_ms = p.new_delay_ms;
+    }
+    let f = s.partial.entry(id).or_default();
+    f.last = p.last_packet_id;
+    f.have.insert(p.packet_id, p.payload.to_vec());
+    if p.packet_id == 0 {
+        f.new_delay_ms = p.new_delay_ms;
+    }
+    if f.have.len() != f.last as usize + 1 {
+        return false;
+    }
+    let f = s.partial.remove(&id).unwrap();
+    let mut data: Vec<u8> = (0..=f.last).flat_map(|i| f.have[&i].clone()).collect();
+    s.cipher.apply(id as u32, &mut data);
+    m.lock().unwrap().frames.push(Got {
+        ssrc: s.ssrc,
+        id,
+        key: p.key,
+        referenced: p.referenced,
+        rtp_timestamp: p.rtp_timestamp,
+        new_delay_ms: f.new_delay_ms,
+        data,
+    });
+    s.complete.insert(id);
+    while s.complete.remove(&(s.checkpoint + 1)) {
+        s.checkpoint += 1;
+    }
+    true
+}
+
+/// Cast feedback for a stream: the checkpoint, every missing packet (a whole frame when none of it came), later
+/// frames complete.
+fn feedback(s: &Taken) -> Vec<u8> {
+    let mut nacks = Vec::new();
+    for id in s.checkpoint + 1..=s.newest {
+        if s.complete.contains(&id) {
+            continue;
+        }
+        match s.partial.get(&id) {
+            None => nacks.push(rtcp::Nack {
+                frame: id as u8,
+                packet: rtcp::ALL_PACKETS,
+                more: 0,
+            }),
+            Some(f) => {
+                nacks.extend(
+                    (0..=f.last)
+                        .filter(|p| !f.have.contains_key(p))
+                        .map(|p| rtcp::Nack {
+                            frame: id as u8,
+                            packet: p,
+                            more: 0,
+                        }),
+                )
+            }
+        }
+    }
+    nacks.truncate(255);
+    let acks: Vec<u32> = s
+        .complete
+        .iter()
+        .map(|id| (id - s.checkpoint) as u32)
+        .filter(|a| *a >= 2)
+        .collect();
+    rtcp::feedback(
+        s.receiver_ssrc,
+        s.ssrc,
+        s.checkpoint as u8,
+        s.delay_ms,
+        &nacks,
+        &acks,
+    )
 }

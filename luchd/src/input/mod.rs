@@ -104,14 +104,28 @@ impl Input {
                                     continue;
                                 }
                             }
-                            match wire::parse(pkt, seal.as_ref()) {
+                            let parsed = wire::parse(pkt, seal.as_ref());
+                            let dbg = inject::debug();
+                            match parsed {
                                 // Sealed input was granted: one in the clear is not taken (no downgrade).
                                 Ok((_, false)) if seal.is_some() => {
                                     eprintln!("[luchd] input: dropped a datagram in the clear")
                                 }
                                 // A full queue means the injector is behind: the newer state will follow.
-                                Ok((p, _)) => {
-                                    let _ = tx.try_send(p);
+                                Ok((p, sealed)) => {
+                                    let summary =
+                                        dbg.then(|| describe(&p, sealed, p.token == token));
+                                    let queued = tx.try_send(p);
+                                    if let Some(s) = summary {
+                                        eprintln!(
+                                            "[luchd] input: {s}{}",
+                                            if queued.is_err() {
+                                                " DROPPED (injector behind)"
+                                            } else {
+                                                ""
+                                            }
+                                        );
+                                    }
                                 }
                                 Err(e) => eprintln!("[luchd] input: dropped a datagram ({e})"),
                             }
@@ -248,8 +262,19 @@ async fn run(
                 vec![]
             }
             p = rx.recv() => match p {
-                Some(p) if granted.load(Ordering::Relaxed) => tracker.apply(&p, Instant::now()),
-                Some(_) => vec![],
+                Some(p) if granted.load(Ordering::Relaxed) => {
+                    let ev = tracker.apply(&p, Instant::now());
+                    if inject::debug() {
+                        eprintln!("[luchd] input: seq {} gives {} events", p.seq, ev.len());
+                    }
+                    ev
+                }
+                Some(p) => {
+                    if inject::debug() {
+                        eprintln!("[luchd] input: seq {} before the grant: ignored", p.seq);
+                    }
+                    vec![]
+                }
                 None => break,
             },
             _ = tick.tick() => {
@@ -268,6 +293,63 @@ async fn run(
     for e in tracker.release_all() {
         inj.inject(e).await;
     }
+}
+
+/// A datagram in a line, for LUCH_INPUT_DEBUG: version, sequence, token, records.
+fn describe(p: &wire::Packet, sealed: bool, ours: bool) -> String {
+    use wire::{Record, Tool};
+    let recs: Vec<String> = p
+        .records
+        .iter()
+        .map(|r| match r {
+            Record::Touch(cs) => format!(
+                "touch[{}]",
+                cs.iter()
+                    .map(|c| format!(
+                        "{}:{}{}{} {},{} p{}",
+                        c.id,
+                        match c.tool {
+                            Tool::Finger => "finger",
+                            Tool::Stylus => "stylus",
+                            Tool::Eraser => "eraser",
+                        },
+                        if c.hover { " hover" } else { "" },
+                        if c.button { " btn" } else { "" },
+                        c.x,
+                        c.y,
+                        c.pressure
+                    ))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ),
+            Record::Pen(ps) => format!(
+                "pen[{}]",
+                ps.iter()
+                    .map(|i| format!(
+                        "{}: tilt {:?} rot {:?} dist {:?} btn {:?}",
+                        i.id, i.tilt, i.rotation, i.distance, i.buttons
+                    ))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ),
+            Record::Pointer(ptr) => format!(
+                "pointer[btn {:#b} abs {:?} rel {:?} wheel {:?}]",
+                ptr.buttons, ptr.abs, ptr.rel, ptr.wheel
+            ),
+            Record::Keys(k) => format!(
+                "keys[first {} events {:?} held {:?}]",
+                k.first, k.events, k.held
+            ),
+            Record::Gamepad(g) => format!("gamepad[{} btn {:#x}]", g.index, g.buttons),
+        })
+        .collect();
+    format!(
+        "v{} seq {} {}{}",
+        sealed as u8,
+        p.seq,
+        if ours { "" } else { "WRONG TOKEN " },
+        recs.join(" ")
+    )
 }
 
 /// The input part of a session, as `luchd` decides it before the capture starts.

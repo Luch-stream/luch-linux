@@ -16,6 +16,7 @@ extern "C" {
         h: c_int,
         fps: c_int,
         kbps: c_int,
+        profile: *const c_char,
         err: *mut c_char,
         n: usize,
     ) -> *mut Raw;
@@ -79,7 +80,7 @@ pub fn encoders(node: &str, mimes: &[&'static str]) -> Vec<&'static str> {
             if let Some(ok) = seen.lock().unwrap().get(&key) {
                 return *ok;
             }
-            let r = Encoder::open(node, ffmpeg_name(m), 1920, 1080, 60, 20_000);
+            let r = Encoder::open(node, ffmpeg_name(m), 1920, 1080, 60, 20_000, None);
             if let Err(e) = &r {
                 eprintln!("[luchd] {node}: no {} ({e})", ffmpeg_name(m));
             }
@@ -110,7 +111,8 @@ fn msg(buf: &[c_char]) -> String {
 }
 
 impl Encoder {
-    /// `codec`: an FFmpeg encoder name, `h264_vaapi` or `av1_vaapi` (see `crate::codecs`).
+    /// `codec`: an FFmpeg encoder name, `h264_vaapi` or `av1_vaapi` (see `crate::codecs`). `profile`: FFmpeg's name
+    /// of the profile a sink was promised ("constrained_baseline", "high"), None for the encoder's own.
     pub fn open(
         render_node: &str,
         codec: &str,
@@ -118,9 +120,14 @@ impl Encoder {
         h: u32,
         fps: u32,
         kbps: u32,
+        profile: Option<&str>,
     ) -> Result<Self, String> {
         let node = CString::new(render_node).map_err(|e| e.to_string())?;
         let codec = CString::new(codec).map_err(|e| e.to_string())?;
+        let profile = profile
+            .map(CString::new)
+            .transpose()
+            .map_err(|e| e.to_string())?;
         let mut err = [0 as c_char; 256];
         // SAFETY: valid C string and error buffer; returns NULL on failure.
         let p = unsafe {
@@ -131,6 +138,7 @@ impl Encoder {
                 h as c_int,
                 fps as c_int,
                 kbps as c_int,
+                profile.as_ref().map_or(std::ptr::null(), |p| p.as_ptr()),
                 err.as_mut_ptr(),
                 err.len(),
             )

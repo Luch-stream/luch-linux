@@ -1,6 +1,8 @@
 //! Chromecasts and Google TVs announce `_googlecast._tcp` over mDNS; Avahi browses and resolves them for us, as it
 //! does the Luch receivers. The TXT record names the device: `id` (stable), `fn` (its name), `md` (its model) and
-//! `ca`, a bit set of what it can do (1: video out).
+//! `ca`, a bit set of what it can do (1: video out). AirPlay devices (`_airplay._tcp`, `_raop._tcp`) are followed the
+//! same way (airplay/mod.rs reads their TXT), and so are Miracast sinks on the LAN (MS-MICE), which announce
+//! `_display._tcp` (wfd/mice.rs makes their rows).
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -36,26 +38,34 @@ pub fn device(address: &str, port: u16, txt: &HashMap<String, String>) -> Option
         model: txt.get("md").cloned().unwrap_or_default(),
         address: address.parse().ok()?,
         port,
+        ifname: String::new(),
         control: Control::Cast,
     })
 }
 
+/// Makes a device from an announcement: instance name, address, port, TXT and the interface it came on.
+pub type Make = fn(&str, &str, u16, &HashMap<String, String>, &str) -> Option<Device>;
+
+/// A Chromecast as `browse` makes it.
+pub fn cast(
+    _name: &str,
+    address: &str,
+    port: u16,
+    txt: &HashMap<String, String>,
+    _ifname: &str,
+) -> Option<Device> {
+    device(address, port, txt)
+}
+
 async fn resolve(
     sys: &Connection,
-    iface: i32,
-    proto: i32,
+    (iface, proto): (i32, i32),
     name: &str,
+    service: &str,
     domain: &str,
+    make: Make,
 ) -> zbus::Result<Option<Device>> {
-    let args = (
-        iface,
-        proto,
-        name,
-        CAST_TYPE,
-        domain,
-        AVAHI_PROTO_INET,
-        0u32,
-    );
+    let args = (iface, proto, name, service, domain, AVAHI_PROTO_INET, 0u32);
     let reply = sys
         .call_method(
             Some(AVAHI),
@@ -79,13 +89,18 @@ async fn resolve(
         Vec<Vec<u8>>,
         u32,
     ) = reply.body().deserialize()?;
-    Ok(device(&address, port, &crate::txt_map(&txt)))
+    // Every way to the device is bound to the interface it was found on (a full-tunnel VPN does not carry it).
+    let ifname = crate::ifname(iface);
+    Ok(make(name, &address, port, &crate::txt_map(&txt), &ifname).map(|d| Device { ifname, ..d }))
 }
 
-/// Follows `_googlecast._tcp` on the LAN for as long as Avahi runs; `on_change` after every change to the list.
+/// Follows a service type (`CAST_TYPE`, `wfd::mice::SERVICE`, AirPlay's two) on the LAN for as long as Avahi runs,
+/// each found service made a device by `make`; `on_change` after every change to the list.
 pub async fn browse(
     sys: Connection,
     tvs: Arc<Tvs>,
+    service: &'static str,
+    make: Make,
     on_change: impl Fn() + Send + Sync,
 ) -> zbus::Result<()> {
     let rule = MatchRule::builder()
@@ -100,7 +115,7 @@ pub async fn browse(
             "/",
             Some(AVAHI_SERVER),
             "ServiceBrowserNew",
-            &(AVAHI_IF_UNSPEC, AVAHI_PROTO_INET, CAST_TYPE, "", 0u32),
+            &(AVAHI_IF_UNSPEC, AVAHI_PROTO_INET, service, "", 0u32),
         )
         .await?
         .body()
@@ -130,7 +145,12 @@ pub async fn browse(
         }
         if member == "ItemRemove" {
             if let Some(id) = names.remove(&name) {
-                if tvs.remove(&id) {
+                let gone = if id.starts_with("airplay:") {
+                    tvs.remove_airplay(&id, service == crate::airplay::RAOP_TYPE)
+                } else {
+                    tvs.remove(&id)
+                };
+                if gone {
                     on_change();
                 }
             }
@@ -138,7 +158,7 @@ pub async fn browse(
         }
         match tokio::time::timeout(
             crate::HANDSHAKE_TIMEOUT,
-            resolve(&sys, iface, proto, &name, &domain),
+            resolve(&sys, (iface, proto), &name, service, &domain, make),
         )
         .await
         {

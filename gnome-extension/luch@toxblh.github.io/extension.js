@@ -21,11 +21,14 @@ import * as Group from './group.js';
 import {chooseGroup} from './groupDialog.js';
 import * as Receive from './receive.js';
 import * as Update from './update.js';
+import * as Ways from './ways.js';
+import * as WaysMenu from './waysMenu.js';
 
 const IFACE = `<node>
   <interface name="dev.luch.Luch1">
     <method name="Receivers"><arg type="a(sssssqbb)" direction="out"/></method>
     <method name="Refresh"/>
+    <method name="Devices"><arg type="s" direction="out"/></method>
     <method name="Mirror"><arg name="id" type="s" direction="in"/><arg name="source" type="s" direction="in"/></method>
     <method name="StopMirror"><arg name="id" type="s" direction="in"/></method>
     <method name="Disconnect"><arg name="id" type="s" direction="in"/></method>
@@ -51,6 +54,7 @@ const IFACE = `<node>
     <method name="RemoveFromGroup"><arg name="id" type="s" direction="in"/></method>
     <property name="WebUrl" type="s" access="read"/>
     <property name="Quiet" type="s" access="readwrite"/>
+    <property name="DefaultAudioFormat" type="s" access="readwrite"/>
     <property name="WatchDevice" type="b" access="readwrite"/>
     <property name="LocalInStep" type="b" access="readwrite"/>
     <property name="Update" type="s" access="read"/>
@@ -61,6 +65,7 @@ const IFACE = `<node>
     <signal name="FindProgress"><arg name="status" type="s"/></signal>
     <signal name="PairChanged"><arg name="id" type="s"/><arg name="state" type="s"/></signal>
     <signal name="DirectChanged"><arg name="status" type="s"/></signal>
+    <signal name="MirrorProgress"><arg name="id" type="s"/><arg name="state" type="s"/></signal>
     <signal name="QuietAsk"/>
   </interface>
 </node>`;
@@ -72,6 +77,7 @@ let ICON = null; // Gio.Icon from the extension dir, set in enable()
 const RU = GLib.get_language_names().some(l => l.startsWith('ru'));
 const G = Group.words(RU); // the words of showing on several TVs (group.js)
 const U = Update.words(RU); // the words of updating (update.js)
+const W = Ways.words(RU); // the words of the ways to a TV (ways.js)
 const T = RU ? {
     title: 'Луч',
     header: 'Показ экрана на ТВ',
@@ -102,6 +108,8 @@ const T = RU ? {
     choosePresentation: 'Презентация для показа (PDF, ODP, PPTX)',
     quiet: 'Не беспокоить при показе:',
     quietModes: {ask: 'Спросить при первом показе', on: 'Всегда', off: 'Никогда'},
+    soundFormat: 'Формат звука:',
+    soundFormats: {auto: 'Авто (как просит приёмник)', opus: 'Opus (сжатый)', pcm: 'PCM (без сжатия)'},
     quietTitle: 'Скрыть уведомления на время показа?',
     quietBody: 'Их увидят все, кто смотрит на экран. Ответ запомнится до выхода из сеанса.',
     quietHide: 'Скрыть',
@@ -119,7 +127,7 @@ const T = RU ? {
     findHarder: 'Искать настойчивее (Bluetooth, звук, QR-код)',
     rungs: {mdns: 'сеть (mDNS)', scan: 'все адреса сети', ble: 'Bluetooth',
         sound: 'звук ТВ через микрофон — на ТВ выберите «Сказать адрес звуком»', qr: 'QR-код ТВ через камеру',
-        direct: 'ТВ, к которым можно подключиться напрямую'},
+        direct: 'ТВ, к которым можно подключиться напрямую', miracast: 'Miracast-ТВ по Wi-Fi Direct'},
     trying: what => `Ищу: ${what}…`,
     direct: 'Подключиться напрямую (Wi-Fi Direct)…',
     directTo: name => `Подключиться к ${name} напрямую (Wi-Fi Direct)…`,
@@ -134,6 +142,8 @@ const T = RU ? {
         pairing: 'сопряжение', asking: 'разрешите подключение на ТВ', joining: 'подключаюсь к сети ТВ',
         connecting: 'подключаюсь к ТВ'},
     directing: (name, step) => `Напрямую${name ? ` к ${name}` : ''}: ${step}…`,
+    mirrorSteps: {switching: 'MICE не ответил, пробую Wi-Fi Direct…', looking: 'Ищу ТВ…', asking: 'Спрашиваю ТВ…', allow: 'Ждём «Разрешить» на ТВ',
+        connecting: 'Подключаюсь…'},
     report: 'Сообщить о проблеме…',
     reporting: 'Собираю отчёт…',
     reportWhat: 'Что случилось?',
@@ -182,6 +192,8 @@ const T = RU ? {
     choosePresentation: 'A presentation to show (PDF, ODP, PPTX)',
     quiet: 'Do not disturb while presenting:',
     quietModes: {ask: 'Ask the first time', on: 'Always', off: 'Never'},
+    soundFormat: 'Sound format:',
+    soundFormats: {auto: 'Auto (as the receiver asks)', opus: 'Opus (compressed)', pcm: 'PCM (uncompressed)'},
     quietTitle: 'Hide notifications while presenting?',
     quietBody: 'Everyone looking at the screen would see them. The answer holds until you log out.',
     quietHide: 'Hide them',
@@ -199,7 +211,8 @@ const T = RU ? {
     findHarder: 'Search harder (Bluetooth, sound, QR code)',
     rungs: {mdns: 'the network (mDNS)', scan: 'every address of the network', ble: 'Bluetooth',
         sound: 'the TV\u2019s sound through the microphone: on the TV, choose \u201cSay the address by sound\u201d',
-        qr: 'the TV\u2019s QR code through the camera', direct: 'TVs that connect directly'},
+        qr: 'the TV\u2019s QR code through the camera', direct: 'TVs that connect directly',
+        miracast: 'Miracast TVs over Wi-Fi Direct'},
     trying: what => `Looking: ${what}…`,
     direct: 'Connect directly (Wi-Fi Direct)…',
     directTo: name => `Connect directly to ${name} (Wi-Fi Direct)…`,
@@ -214,6 +227,8 @@ const T = RU ? {
         pairing: 'pairing', asking: 'allow the connection on the TV', joining: 'joining the TV\u2019s network',
         connecting: 'connecting to the TV'},
     directing: (name, step) => `Directly${name ? ` to ${name}` : ''}: ${step}…`,
+    mirrorSteps: {switching: 'MICE didn\u2019t answer, trying Wi-Fi Direct\u2026', looking: 'Looking for the TV\u2026', asking: 'Asking the TV\u2026', allow: 'Waiting for Allow on the TV',
+        connecting: 'Connecting\u2026'},
     report: 'Report a problem…',
     reporting: 'Collecting the report…',
     reportWhat: 'What happened?',
@@ -265,6 +280,17 @@ function directLine(json, t) {
     return step ? t.directing(s.name ?? '', step) : null;
 }
 
+/** Where a show over Wi-Fi Direct stands (MirrorProgress JSON), in words; null once it shows or failed. */
+function progressLine(json, t) {
+    let s;
+    try {
+        s = JSON.parse(json);
+    } catch (e) {
+        return null;
+    }
+    return t.mirrorSteps[s?.step] ?? null;
+}
+
 /** A refusal in plain words with what to do (plain.js); nothing when the person cancelled it themselves. */
 function tell(title, e) {
     const text = plainProblem(reason(e), RU);
@@ -277,13 +303,18 @@ function asksForPairing(text) {
     return /asks for pairing/.test(text);
 }
 
+// Whose code it is: the id in the refusal's `luchctl pair <id>` (a Miracast sink's own id under a TV's row).
+function pairingId(text) {
+    return /`luchctl pair ([^`]+)`/.exec(text)?.[1] ?? null;
+}
+
 // The code from the TV, typed in a small dialog; null when cancelled.
-function askCode(name) {
+function askCode(name, digits = 6) {
     const dialog = new ModalDialog.ModalDialog({destroyOnClose: true});
     const box = new St.BoxLayout({vertical: true, style: 'spacing: 12px; min-width: 320px;'});
     box.add_child(new St.Label({text: T.codeTitle(name), style: 'font-weight: bold; font-size: 1.2em;'}));
     box.add_child(new St.Label({text: T.codeHint}));
-    const entry = new St.Entry({can_focus: true, hint_text: '123 456', style: 'font-size: 1.6em;'});
+    const entry = new St.Entry({can_focus: true, hint_text: digits === 8 ? '1234 5678' : '123 456', style: 'font-size: 1.6em;'});
     box.add_child(entry);
     dialog.contentLayout.add_child(box);
     return new Promise(resolve => {
@@ -411,9 +442,27 @@ function showFile(path) {
         });
 }
 
-/** A TV without the Luch app (luchd's "cast:" and "dlna:" ids): it plays files, it cannot mirror or sleep. */
+/** A TV without the Luch app (luchd's "cast:", "dlna:", "airplay:" and "miracast:" ids): it cannot sleep or show a
+ * presentation. */
 function isTv(id) {
-    return /^(cast|dlna):/.test(id);
+    return /^(cast|dlna|airplay|miracast):/.test(id);
+}
+
+/** An AirPlay speaker, TV or Mac: it takes this computer's sound; an Apple TV or an AirPlay 2 TV also this screen
+ * and files (luchd says in words when one cannot). */
+function isAirPlay(id) {
+    return /^airplay:/.test(id);
+}
+
+/** A Miracast sink: it mirrors the screen and nothing else (no files, no sound alone). */
+function isMiracast(id) {
+    return /^miracast:/.test(id);
+}
+
+/** Whether a row can show this screen: a Luch receiver, a TV with Google Cast (Cast Streaming), a Miracast sink or
+ * an AirPlay TV; DLNA cannot. */
+function canMirror(id) {
+    return !/^dlna:/.test(id);
 }
 
 /** Files picked in a dialog (zenity, or kdialog), or [] when cancelled or there is no dialog to show. */
@@ -510,9 +559,12 @@ class LuchToggle extends QuickMenuToggle {
         this._finding = null; // what the discovery ladder is trying, from FindProgress
         this._direct = {offers: [], leaves: null}; // TVs that offer a direct connection (DirectOffers)
         this._directState = {step: 'idle'}; // where a direct connection stands (DirectChanged)
+        this._progress = new Map(); // id -> where a show over Wi-Fi Direct stands (MirrorProgress JSON)
         this._group = null; // the group playing (Stats' group part), null when none
         this._delayItem = null; // its "how far behind" line, refreshed every second
         this._receiving = null; // luch-recv's service: true on, false off, null not installed (no switch)
+        this._devices = new Map(); // id -> the row as Devices tells it: how luchd reaches that TV
+        this._forced = new Map(); // id -> the kind of way picked by hand for that TV ("Other ways…")
 
         this.menu.setHeader(ICON, T.title, T.header);
         this._section = new PopupMenu.PopupMenuSection();
@@ -536,6 +588,7 @@ class LuchToggle extends QuickMenuToggle {
                 this._render(null);
             });
             this._directId = proxy.connectSignal('DirectChanged', (_p, _sender, [status]) => this._onDirect(status));
+            this._progressId = proxy.connectSignal('MirrorProgress', (_p, _s, [id, state]) => this._onProgress(id, state));
             proxy.DirectStatusAsync().then(([status]) => {
                 this._directState = JSON.parse(status);
             }).catch(() => {}); // an older luchd
@@ -567,7 +620,7 @@ class LuchToggle extends QuickMenuToggle {
         if (state.step === 'allow') {
             Main.notify(T.allowOnTv(name), '');
         } else if (state.step === 'code') {
-            const code = await askCode(name);
+            const code = await askCode(name, state.digits);
             if (code === null)
                 return;
             this._typing.add(id);
@@ -600,6 +653,21 @@ class LuchToggle extends QuickMenuToggle {
             tell(T.failed(name), s.reason ?? '');
         else if (s.step === 'back')
             Main.notify(T.title, s.note ?? '');
+        this._render(null);
+    }
+
+    // A show over Wi-Fi Direct on its way: its row says the step; the TV's "Allow?" and a failure are told.
+    _onProgress(id, json) {
+        const s = JSON.parse(json);
+        const name = this._rows.find(r => r[0] === id)?.[1] ?? T.title;
+        if (progressLine(json, T))
+            this._progress.set(id, json);
+        else
+            this._progress.delete(id);
+        if (s.step === 'allow')
+            Main.notify(T.allowOnTv(name), '');
+        else if (s.step === 'failed')
+            tell(T.failed(name), s.reason ?? '');
         this._render(null);
     }
 
@@ -660,6 +728,12 @@ class LuchToggle extends QuickMenuToggle {
             [this._rows] = await this._proxy.ReceiversAsync();
         } catch (e) {
             this._rows = [];
+        }
+        try {
+            const [json] = await this._proxy.DevicesAsync();
+            this._devices = new Map(JSON.parse(json).map(d => [d.id, d]));
+        } catch (e) {
+            this._devices = new Map(); // an older luchd: the ids tell the way
         }
         try {
             const [json] = await this._proxy.DirectOffersAsync();
@@ -741,11 +815,16 @@ class LuchToggle extends QuickMenuToggle {
         }
         for (const [id, name, model, , , , connected, isMirroring] of this._rows) {
             const sub = new PopupMenu.PopupSubMenuMenuItem(name, true);
+            // The way it is reached on the row, what it can do beside its name, every way at the end of its menu.
+            const view = this._view(id);
             if (isMirroring)
                 sub.icon.icon_name = 'media-playback-start-symbolic';
             else
-                sub.icon.gicon = ICON;
-            sub.label.text = [name, model, isMirroring ? T.mirroringNow : ''].filter(Boolean).join(' · ');
+                sub.icon.gicon = WaysMenu.icon(view.way) ?? ICON;
+            const step = isMirroring && this._progress.has(id) ? progressLine(this._progress.get(id), T) : null;
+            sub.label.text = [name, model, isMirroring ? step ?? T.mirroringNow : ''].filter(Boolean).join(' · ');
+            WaysMenu.addBadges(sub, view);
+            const ways = () => WaysMenu.addWays(sub.menu, view, W, kind => this._pickWay(id, kind));
             const add = (label, fn) => sub.menu.addAction(label, this._guarded(id, name, fn));
             if (isMirroring && inGroup(id)) {
                 add(G.leave, () => this._proxy.RemoveFromGroupAsync(id));
@@ -753,18 +832,29 @@ class LuchToggle extends QuickMenuToggle {
                 add(T.stop, () => this._proxy.StopMirrorAsync(id));
             } else if (group && Group.candidates([[id]]).length > 0) {
                 add(G.addTo, () => this._proxy.AddToGroupAsync(group.members[0].id, id, ''));
-            } else if (!isTv(id)) {
+            } else if (isAirPlay(id)) {
+                // An Apple TV or an AirPlay 2 TV shows the screen too; a speaker (no screen in Devices) only plays.
+                if (this._devices.get(id)?.screen !== false) {
+                    add(T.fast, () => this._mirror(id, 'fast'));
+                    add(T.monitor, () => this._mirror(id, 'monitor'));
+                    add(T.window, () => this._mirror(id, 'window'));
+                }
+                add(T.audio, () => this._mirror(id, 'audio'));
+            } else if (canMirror(id)) {
                 add(T.fast, () => this._mirror(id, 'fast'));
                 add(T.monitor, () => this._mirror(id, 'monitor'));
                 add(T.window, () => this._mirror(id, 'window'));
                 add(T.extend, () => this._mirror(id, 'virtual'));
-                add(T.audio, () => this._mirror(id, 'audio'));
+                if (!isMiracast(id))
+                    add(T.audio, () => this._mirror(id, 'audio'));
             }
-            add(T.sendFile, async () => {
-                const files = await chooseFiles(T.chooseFiles);
-                if (files.length > 0)
-                    await this._proxy.CastAsync(id, files, '');
-            });
+            if (!isMiracast(id)) {
+                add(T.sendFile, async () => {
+                    const files = await chooseFiles(T.chooseFiles);
+                    if (files.length > 0)
+                        await this._proxy.CastAsync(id, files, Ways.castOptions(view));
+                });
+            }
             // A presentation needs the receiver's document view, which TVs without Luch do not have.
             if (!isTv(id)) {
                 add(T.present, async () => {
@@ -778,12 +868,14 @@ class LuchToggle extends QuickMenuToggle {
             if (connected)
                 add(T.stopCast, () => this._proxy.StopCastAsync(id));
             if (isTv(id)) {
+                ways();
                 this._section.addMenuItem(sub);
                 continue;
             }
             add(T.turnOff, () => this._proxy.SleepAsync(id));
             if (connected)
                 add(T.disconnect, () => this._proxy.DisconnectAsync(id));
+            ways();
             this._section.addMenuItem(sub);
         }
 
@@ -801,11 +893,13 @@ class LuchToggle extends QuickMenuToggle {
 
         // The settings and the rarely used, out of the way: do not disturb, watching the TV, the web receiver's address.
         const mode = this._proxy?.Quiet;
+        const format = this._proxy?.DefaultAudioFormat; // null from a luchd without it
         const watch = this._proxy?.WatchDevice; // null from a luchd without it
         const url = this._proxy?.WebUrl ?? '';
         const receiving = this._receiving;
         const checkUpdates = this._proxy?.UpdateCheck; // null from a luchd without updates
-        if (mode || typeof watch === 'boolean' || url || receiving !== null || typeof checkUpdates === 'boolean') {
+        if (mode || format || typeof watch === 'boolean' || url || receiving !== null ||
+            typeof checkUpdates === 'boolean') {
             const more = new PopupMenu.PopupSubMenuMenuItem(T.more, true);
             more.icon.icon_name = 'view-more-symbolic';
             // This computer as a receiver too (luch-recv): another device's screen and sound shown here.
@@ -813,7 +907,7 @@ class LuchToggle extends QuickMenuToggle {
                 const item = new PopupMenu.PopupSwitchMenuItem(T.receive, receiving);
                 item.connect('toggled', (_item, on) => this._setReceive(on));
                 more.menu.addMenuItem(item);
-                if (mode || typeof watch === 'boolean' || url || typeof checkUpdates === 'boolean')
+                if (mode || format || typeof watch === 'boolean' || url || typeof checkUpdates === 'boolean')
                     more.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
             }
             // Do not disturb while presenting or mirroring: the three choices in sight, the one in use marked.
@@ -826,9 +920,22 @@ class LuchToggle extends QuickMenuToggle {
                     item.setOrnament(each === mode ? PopupMenu.Ornament.DOT : PopupMenu.Ornament.NONE);
                 }
             }
+            // The sound as Opus or raw PCM for every receiver (`luchctl audio format <f> <r>` for one); from the next
+            // show on. Auto: each receiver's own order.
+            if (format) {
+                if (mode)
+                    more.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+                more.menu.addMenuItem(new PopupMenu.PopupMenuItem(T.soundFormat, {reactive: false}));
+                for (const each of ['auto', 'opus', 'pcm']) {
+                    const item = more.menu.addAction(T.soundFormats[each], () => {
+                        this._proxy.DefaultAudioFormat = each;
+                    });
+                    item.setOrnament(each === format ? PopupMenu.Ornament.DOT : PopupMenu.Ornament.NONE);
+                }
+            }
             // Off by default: a hot TV then shows no badge over the picture (PROTOCOL.md 5); from the next start on.
             if (typeof watch === 'boolean') {
-                if (mode)
+                if (mode || format)
                     more.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
                 const item = new PopupMenu.PopupSwitchMenuItem(T.watchDevice, watch);
                 item.connect('toggled', (_item, on) => {
@@ -838,7 +945,7 @@ class LuchToggle extends QuickMenuToggle {
             }
             // The daily look for a new version (luchd asks GitHub, nothing about this computer goes with it).
             if (typeof checkUpdates === 'boolean') {
-                if (mode && typeof watch !== 'boolean') // next to the other switch, else after the choices
+                if ((mode || format) && typeof watch !== 'boolean') // next to the other switch, else after the choices
                     more.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
                 const item = new PopupMenu.PopupSwitchMenuItem(U.check, checkUpdates);
                 item.connect('toggled', (_item, on) => {
@@ -848,7 +955,7 @@ class LuchToggle extends QuickMenuToggle {
             }
             // Built-in web receiver: the URL for the TV; opening it on the PC is a quick test.
             if (url) {
-                if (mode || typeof watch === 'boolean' || typeof checkUpdates === 'boolean')
+                if (mode || format || typeof watch === 'boolean' || typeof checkUpdates === 'boolean')
                     more.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
                 more.menu.addMenuItem(new PopupMenu.PopupMenuItem(T.web, {reactive: false}));
                 const item = new PopupMenu.PopupMenuItem(url, {reactive: false});
@@ -897,11 +1004,16 @@ class LuchToggle extends QuickMenuToggle {
             this._section.addMenuItem(item);
         }
         if (u?.setcap && u.setcap !== this._capGiven) {
-            // Right after an update started here the dialog comes by itself, once; else it waits for a tap.
+            // Right after an update started here the dialog comes by itself, once; after one luchd made by itself
+            // (nothing shown), a notification says so once with the button; the menu keeps the entry either way.
             if (this._updating) {
                 this._updating = false;
                 this._allowFast(u.setcap);
             } else {
+                if (this._capAsked !== u.setcap) {
+                    this._capAsked = u.setcap;
+                    askQuestion(U.setcapTitle, U.setcapBody, [[U.setcapAllow, () => this._allowFast(u.setcap)]]);
+                }
                 this._section.addAction(U.setcap, () => this._allowFast(u.setcap));
             }
         }
@@ -944,7 +1056,7 @@ class LuchToggle extends QuickMenuToggle {
     _renderGroup(group) {
         if (!group) {
             const can = Group.candidates(this._rows);
-            if (can.length >= 2)
+            if (Group.startable(can))
                 this._section.addAction(G.entry, () => this._startGroup(can));
             return;
         }
@@ -1003,7 +1115,21 @@ class LuchToggle extends QuickMenuToggle {
 
     _mirror(id, source) {
         this._lastId = id;
-        return this._proxy.MirrorAsync(id, source);
+        return this._proxy.MirrorAsync(this._view(id).id, source);
+    }
+
+    /** How a row's TV is reached: the way luchd picks, or the one picked by hand. */
+    _view(id) {
+        return Ways.rowView(id, this._devices.get(id), this._forced.get(id), RU);
+    }
+
+    /** A way picked by hand for a TV (null: let luchd pick again), kept for this session while that way is there. */
+    _pickWay(id, kind) {
+        if (kind)
+            this._forced.set(id, kind);
+        else
+            this._forced.delete(id);
+        this._render(null);
     }
 
     /**
@@ -1014,7 +1140,7 @@ class LuchToggle extends QuickMenuToggle {
     _guarded(id, name, fn) {
         return () => fn().catch(e => {
             if (asksForPairing(reason(e))) {
-                this._afterPairing.set(id, fn);
+                this._afterPairing.set(pairingId(reason(e)) ?? id, fn);
                 return;
             }
             logError(e, 'Luch');
@@ -1029,8 +1155,10 @@ class LuchToggle extends QuickMenuToggle {
                 this._proxy.StopMirrorAsync(id).catch(e => tell(T.failed(name), e));
             return;
         }
-        // One tap = the lowest-latency mode to the last (or only/first) receiver.
-        const target = this._rows.find(r => r[0] === this._lastId) ?? this._rows.find(r => !isTv(r[0]));
+        // One tap = the lowest-latency mode to the last (or only/first) receiver; a TV with Cast or AirPlay when there
+        // is no other (never a speaker: it has no screen).
+        const target = this._rows.find(r => r[0] === this._lastId) ?? this._rows.find(r => !isTv(r[0])) ??
+            this._rows.find(r => canMirror(r[0]) && this._devices.get(r[0])?.screen !== false);
         if (target)
             this._guarded(target[0], target[1], () => this._mirror(target[0], 'fast'))();
         else
@@ -1082,6 +1210,8 @@ class LuchToggle extends QuickMenuToggle {
             this._proxy.disconnectSignal(this._findId);
         if (this._directId)
             this._proxy.disconnectSignal(this._directId);
+        if (this._progressId)
+            this._proxy.disconnectSignal(this._progressId);
         if (this._quietId)
             this._proxy.disconnectSignal(this._quietId);
         if (this._propId)
@@ -1114,6 +1244,7 @@ class LuchIndicator extends SystemIndicator {
 export default class LuchExtension extends Extension {
     enable() {
         ICON = Gio.icon_new_for_string(`${this.path}/luch-symbolic.svg`);
+        WaysMenu.init(this.path);
         this._indicator = new LuchIndicator();
         Main.panel.statusArea.quickSettings.addExternalIndicator(this._indicator);
         this._cursor = new VirtualCursor();
@@ -1125,5 +1256,6 @@ export default class LuchExtension extends Extension {
         this._indicator?.destroy();
         this._indicator = null;
         ICON = null;
+        WaysMenu.init(null);
     }
 }

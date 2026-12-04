@@ -6,10 +6,11 @@ use crate::input;
 use crate::player::{self, Audio, Video};
 use luch_proto::{
     crypt::Seal,
-    wire::{self, Header, F_CONFIG, KIND_AUDIO},
+    red,
+    wire::{self, Header, F_CONFIG, HEADER, KIND_AUDIO},
 };
 use serde_json::{json, Value};
-use socket2::{Domain, Socket, Type};
+use socket2::{Domain, SockRef, Socket, Type};
 use std::{
     net::{IpAddr, SocketAddr, UdpSocket},
     sync::{
@@ -61,6 +62,17 @@ pub fn ifname_of(ip: IpAddr) -> Option<String> {
         libc::freeifaddrs(list);
         found
     }
+}
+
+/// DSCP EF (46) in the TOS byte: what the receiver sends back (input) goes in Wi-Fi's voice queue.
+pub const INPUT_TOS: u32 = 46 << 2;
+
+/// The video socket. The window's input goes back on it, marked EF for Wi-Fi's voice queue as the Mac and Android
+/// receivers send it; the mark is a wish, the session goes on without it.
+fn video_udp(local: IpAddr) -> std::io::Result<UdpSocket> {
+    let s = udp(local, VIDEO_PORT)?;
+    let _ = SockRef::from(&s).set_tos_v4(INPUT_TOS);
+    Ok(s)
 }
 
 /// A UDP socket on `local` (the address the sender reached this computer at), pinned to its interface when the
@@ -137,8 +149,21 @@ impl Drop for Session {
 struct AudioStats {
     latency_ms: AtomicU32,
     lost: AtomicU32,
-    /// Packets decoded and handed to the audio device.
+    /// Frames handed to the audio device.
     decoded: AtomicU32,
+    /// The playout's numbers (`audio` in the stats), refreshed each second.
+    detail: std::sync::Mutex<Value>,
+}
+
+/// The stats' `audio`: the playout's counts since the start and its latency over the last 2 s (docs/audio.md).
+fn audio_detail(s: &crate::playout::Stats) -> Value {
+    json!({
+        "underruns": s.underruns, "overflow_dropped": s.overflow_dropped, "accelerated": s.accelerated, "plc": s.plc, "stretched": s.stretched, "late": s.late,
+        "repaired": s.repaired,
+        "dropped": s.dropped, "repeated": s.repeated, "resyncs": s.resyncs,
+        "target_ms": round1(s.target_ms), "jitter_ms": round1(s.jitter_ms),
+        "audio_ms_p50": round1(s.audio_ms_at(0.5)), "audio_ms_p99": round1(s.audio_ms_at(0.99)),
+    })
 }
 
 impl Session {
@@ -161,16 +186,18 @@ impl Session {
         let audio = match audio_msg {
             Some(a) => {
                 let codec = a.get("codec").and_then(Value::as_str).unwrap_or("");
-                if codec != "audio/opus" {
+                if codec != player::OPUS && codec != player::PCM {
                     return Err(format!("no decoder for {codec}"));
                 }
                 let rate = a.get("rate").and_then(Value::as_u64).unwrap_or(48_000) as u32;
                 let ch = a.get("channels").and_then(Value::as_u64).unwrap_or(2) as u32;
-                Some(Audio::new(rate, ch.clamp(1, 2), &p.media)?)
+                // The sender's frame length (PROTOCOL.md 4, audio): Mac senders send 20 ms, luchd 5 ms.
+                let frame_ms = a.get("frame_ms").and_then(Value::as_f64).unwrap_or(5.0);
+                Some(Audio::new(codec, rate, ch.clamp(1, 2), frame_ms, &p.media)?)
             }
             None => None,
         };
-        let vsock = udp(p.local, VIDEO_PORT).map_err(|e| e.to_string())?;
+        let vsock = video_udp(p.local).map_err(|e| e.to_string())?;
         let asock = udp(p.local, AUDIO_PORT).map_err(|e| e.to_string())?;
         let ports = (
             vsock.local_addr().map_err(|e| e.to_string())?.port(),
@@ -189,7 +216,11 @@ impl Session {
                 ),
                 None => String::new(),
             },
-            if audio.is_some() { ", Opus sound" } else { "" },
+            match (&audio, msg["audio"]["codec"].as_str()) {
+                (Some(_), Some(player::PCM)) => ", PCM sound",
+                (Some(_), _) => ", Opus sound",
+                _ => "",
+            },
             if p.key.is_some() { ", sealed" } else { "" },
             p.local,
             ports.0,
@@ -388,7 +419,8 @@ fn picture(
                 "dropped": tick.frames.saturating_sub(n), "shown_seq": shown_seq,
                 "decoder": player.shown.decoder.lock().unwrap().clone(),
                 "audio_latency_ms": astats.latency_ms.load(Ordering::Relaxed), "video_hold_ms": 0,
-                "audio_decoded": astats.decoded.load(Ordering::Relaxed)
+                "audio_decoded": astats.decoded.load(Ordering::Relaxed),
+                "audio": astats.detail.lock().unwrap().clone()
             })));
             tick = Tick {
                 shown_before: shown,
@@ -404,7 +436,8 @@ fn round1(v: f64) -> f64 {
     (v * 10.0).round() / 10.0
 }
 
-/// The sound: one Opus packet a datagram, sealed as a frame of its own over TLS; the config packet carries OpusHead.
+/// The sound: one Opus packet or PCM frame a datagram, sealed as a frame of its own over TLS; Opus's config packet
+/// carries OpusHead.
 /// Without a picture (sound only) it sends the stats itself. With no `audio` in `start` the port is only held open.
 #[allow(clippy::too_many_arguments)]
 fn sound(
@@ -418,10 +451,33 @@ fn sound(
     alive: &AtomicBool,
 ) {
     let mut buf = vec![0u8; 2048];
-    let mut last: Option<u32> = None;
+    let (mut seal_failed, mut got, mut span) = (0u32, 0u32, None::<(u32, u32)>);
     let mut tick = Instant::now();
     let mut packets = 0u32;
     while !stop.load(Ordering::Relaxed) && alive.load(Ordering::Relaxed) {
+        // Each second, packets or not (the counts go on while the network is silent).
+        if let (true, Some(p)) = (tick.elapsed() >= Duration::from_secs(1), &player) {
+            let a = p.stats();
+            // The sound trails its arrival by this much: the jitter buffer, and the device's buffer after it.
+            stats
+                .latency_ms
+                .store(a.audio_ms_at(0.5).round() as u32, Ordering::Relaxed);
+            stats
+                .decoded
+                .store(p.shown.frames.load(Ordering::Relaxed), Ordering::Relaxed);
+            *stats.detail.lock().unwrap() = audio_detail(&a);
+            if let Some(o) = out {
+                let _ = o.send(line(json!({
+                    "t": "stats", "decode_ms": 0.0, "host_ms": 0.0, "fps": 0,
+                    "lost": stats.lost.load(Ordering::Relaxed), "dropped": 0, "shown_seq": 0,
+                    "decoder": p.shown.decoder.lock().unwrap().clone(), "packets": packets,
+                    "audio_decoded": p.shown.frames.load(Ordering::Relaxed),
+                    "audio_latency_ms": stats.latency_ms.load(Ordering::Relaxed), "video_hold_ms": 0,
+                    "audio": stats.detail.lock().unwrap().clone()
+                })));
+            }
+            (tick, packets) = (Instant::now(), 0);
+        }
         let Ok((n, from)) = sock.recv_from(&mut buf) else {
             if let Some(p) = &player {
                 if let Some((e, _)) = p.error() {
@@ -447,7 +503,7 @@ fn sound(
         let mut frame = data[..data.len().min(h.len as usize)].to_vec();
         if let Some(s) = &seal {
             if !s.open(&h.to_bytes(), &mut frame) {
-                stats.lost.fetch_add(1, Ordering::Relaxed);
+                seal_failed += 1;
                 continue;
             }
         }
@@ -455,31 +511,51 @@ fn sound(
             p.config(&frame);
             continue;
         }
-        if let Some(l) = last {
-            let gap = h.seq.wrapping_sub(l);
-            if gap == 0 || gap > u32::MAX / 2 {
-                continue; // repeated or late
+        // Frames the network lost: those of the sequence so far that never came (late ones came). Order and
+        // lateness are the playout's, which conceals what is missing when it is due.
+        let (first, top) = span.get_or_insert((h.seq, h.seq));
+        if h.seq.wrapping_sub(*top) < u32::MAX / 2 {
+            *top = h.seq;
+        }
+        got += 1;
+        let lost = (top.wrapping_sub(*first) + 1).saturating_sub(got);
+        p.push(h.seq, h.pts_us, &frame);
+        // Copies of earlier frames (PROTOCOL.md 4, audio), each sealed under its own header: in the place of any
+        // that has not come.
+        if h.flags & red::FLAG != 0 {
+            for (c, body) in red::copies(&buf[..n], HEADER + h.len as usize) {
+                let back = h.seq.wrapping_sub(c.seq);
+                if back == 0 || back > red::MAX_BACK {
+                    continue;
+                }
+                let mut copy = body.to_vec();
+                if seal
+                    .as_ref()
+                    .is_some_and(|s| !s.open(&c.to_bytes(), &mut copy))
+                {
+                    continue;
+                }
+                p.push_copy(
+                    c.seq,
+                    c.pts_us,
+                    &copy,
+                    h.pts_us.wrapping_sub(c.pts_us) as i32,
+                );
             }
-            stats.lost.fetch_add(gap - 1, Ordering::Relaxed);
         }
-        last = Some(h.seq);
-        p.push(&frame);
         packets += 1;
-        // The sound trails the picture by the device's buffer and about one packet being decoded.
-        stats
-            .latency_ms
-            .store(p.buffer_ms.load(Ordering::Relaxed) + 5, Ordering::Relaxed);
-        stats
-            .decoded
-            .store(p.shown.frames.load(Ordering::Relaxed), Ordering::Relaxed);
-        if let (Some(o), true) = (out, tick.elapsed() >= Duration::from_secs(1)) {
-            let _ = o.send(line(json!({
-                "t": "stats", "decode_ms": 0.0, "host_ms": 0.0, "fps": 0, "lost": stats.lost.load(Ordering::Relaxed),
-                "dropped": 0, "shown_seq": 0, "decoder": "opusdec", "packets": packets,
-                "audio_decoded": p.shown.frames.load(Ordering::Relaxed),
-                "audio_latency_ms": stats.latency_ms.load(Ordering::Relaxed), "video_hold_ms": 0
-            })));
-            (tick, packets) = (Instant::now(), 0);
-        }
+        stats.lost.store(lost + seal_failed, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod net_tests {
+    use super::*;
+
+    /// The video socket the input goes back on carries EF.
+    #[test]
+    fn input_goes_back_marked_ef() {
+        let s = video_udp(IpAddr::from([127, 0, 0, 1])).unwrap();
+        assert_eq!(SockRef::from(&s).tos_v4().unwrap(), 0xB8);
     }
 }

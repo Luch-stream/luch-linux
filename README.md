@@ -47,6 +47,7 @@ Measured on an Intel Arrow Lake laptop → XGIMI MoGo 4 Laser over Wi‑Fi, full
 | `luch-latency` | The latency lab: the test pattern, and the analyser of a phone's 240 fps video of both screens ([docs/latency-lab.md](docs/latency-lab.md)). |
 | `gnome-extension/` | GNOME Shell Quick Settings toggle «Luch». |
 | `docs/dbus.md` | D-Bus API reference. |
+| `docs/network.md` | What Luch marks for Wi-Fi's queues, and how to make a router honour it. |
 
 ![luchctl: receivers and live latency](docs/img/luchctl.png)
 
@@ -67,13 +68,21 @@ encodes all three; the portal modes AV1 and H.264. Nothing extra to install: it 
 H.264. NVIDIA GPUs have no VA-API encoder, so luchd does not stream from them yet (NVENC is not wired in). In a group
 the picture takes the best codec every TV that shows it decodes well. `SetCodec` (D-Bus) forces one per receiver.
 
-Sound (Opus, 5 ms frames) is captured from the default output in every mode. Any browser with WebCodecs
+Sound (Opus, 5 ms frames) is captured from the default output in every mode ([docs/audio.md](docs/audio.md):
+the capture, the receivers' playout and the test that proves it plays without a crackle). Any browser with WebCodecs
 (including compatible TV browsers) is also a receiver: open the HTTPS `WebUrl` the daemon serves
 (see `docs/dbus.md`), accept the local certificate and press Watch — handy where no Android receiver
 can be installed. Certificate trust support depends on the TV browser. Videos, sounds and photos can also be *cast*:
 the receiver plays them itself in their own quality, like Chromecast (see **Use**). TVs without the Luch app (a hotel
 TV) are in the same list and play cast media too: Chromecasts and Google TVs over Google Cast, other smart TVs over
-DLNA; luchd picks the best way by itself (`docs/other-tvs.md`). Planned: presentation mode with a presenter view.
+DLNA; luchd picks the best way by itself (`docs/other-tvs.md`). A TV with Google Cast also mirrors the screen, as
+Chrome's tab casting does (Cast Streaming, about 100 ms plus the TV's own delay; `luchctl delay` tries less). Miracast
+TVs and adapters mirror the screen too (`docs/miracast.md`): over Wi-Fi Direct, as most TVs do it (Samsung, LG; found
+with `luchctl find miracast`, the TV asks "Allow?" the first time), or over the network (MS-MICE: Windows' Wireless
+Display, some TVs and adapters). AirPlay speakers, TVs, Apple TVs and Macs are listed too and play this computer's
+sound (`luchctl mirror <r> audio`), alone or several in step; an Apple TV or an AirPlay 2 TV (LG, Samsung, Sony,
+Vizio) also shows this screen (`luchctl mirror <r>`) and plays cast videos and links; devices that mirror only with
+Apple's FairPlay are told so (`docs/airplay.md`). Planned: presentation mode with a presenter view.
 
 **Control from the receiver.** A tablet or phone running the receiver can drive this desktop: real multitouch
 where you see it, or a touchpad mode. A stylus works with pressure where uinput is allowed. A keyboard, mouse or
@@ -166,10 +175,11 @@ pairs again; a receiver with another certificate under a paired TV's id is refus
 
 **GNOME:** Quick Settings → **Luch**. A tap mirrors the whole screen in `fast` mode to the last or
 only receiver; the arrow opens the list with all modes. While mirroring, the toggle shows the
-estimated latency, and the list starts with **Stop mirroring to …**; do not disturb and the web receiver's address
-are under **More**. A refusal is told in plain words with what to do (`plain.js`). **Show on several TVs…**
+estimated latency, and the list starts with **Stop mirroring to …**; do not disturb, the sound format (Auto, Opus or
+raw PCM) and the web receiver's address are under **More**. A refusal is told in plain words with what to do (`plain.js`). **Show on several TVs…**
 (with two receivers or more) offers *This screen on all TVs*, *Music in every room* and *Screen here, sound there*
-with every TV ticked; while it plays, its item lists the TVs with **Remove …**, says how far behind the screen they
+with every TV ticked, AirPlay speakers too (they play the sound, in step, with a Luch receiver leading, or by
+themselves with this computer as "Music in every room"); while it plays, its item lists the TVs with **Remove …**, says how far behind the screen they
 are, and has **Add …** for the others (`luchctl group add|remove` too). **This computer plays in step** (on by
 default, `luchctl in-step on|off`) plays this computer's own sound as late as the TVs play it, instead of ahead of
 them; only the sound can wait, the picture on this screen is the source (docs/dbus.md, `LocalInStep`). On the TV,
@@ -184,12 +194,16 @@ luchctl refresh                           # rescan now; updates arrive asynchron
 luchctl find                              # mDNS gets nowhere: every LAN address, Bluetooth, the TV's sound, its QR code
 luchctl add 192.168.1.20                  # a receiver by its address or QR link
 luchctl direct "Living room TV"           # no common network: join the TV's own Wi-Fi (asked on the TV), back after
+luchctl wifi-direct                       # can this computer reach Miracast TVs over Wi-Fi Direct, and if not, why
+luchctl find miracast                     # Miracast TVs over Wi-Fi Direct (screen mirroring open on the TV)
 luchctl mirror                            # fast mode; the receiver name is optional when there is only one
 luchctl mirror "XGIMI MoGo 4 Laser" window # or monitor | window | virtual
 luchctl stats                             # live latency, fps, bitrate
+luchctl delay "Living room TV" 60         # a TV with Cast (no Luch app): its playout delay, in ms (default 100)
 luchctl stop
 luchctl info                              # the receiver's Android and what works worse on it
 luchctl audio sync                        # sound: auto | on | off | sync (per receiver, remembered)
+luchctl audio format pcm                  # the sound as raw PCM (or opus | auto); `audio format pcm <r>`: one receiver
 luchctl pair                              # type the code the TV shows; luchctl paired, luchctl forget <tv>
 luchctl web                               # browsers allowed to watch through the web receiver
 luchctl reports                           # crash and error reports the receivers handed over
@@ -315,6 +329,11 @@ there the whole screen (`fast`) works and the single-window modes do not.
   apart altogether: then `luchctl direct` (or "Connect directly" in the menu) asks the TV over Bluetooth for its own
   Wi-Fi Direct network and joins it while showing; the laptop leaves its Wi-Fi meanwhile (Ethernet stays) and comes
   back when the session ends or on `luchctl direct off`. It needs NetworkManager and a receiver that offers it.
+- Miracast TVs are not found (`luchctl find miracast`): `luchctl wifi-direct` says what is missing in plain words
+  (a driver without Wi-Fi Direct, iwd, wpa_supplicant's D-Bus policy, a firewall); the checklist is in
+  [docs/wifi-direct.md](docs/wifi-direct.md). Mirroring to one: `luchctl mirror <TV>` says each step (Asking the TV…,
+  Waiting for Allow on the TV, Connecting…); one TV at a time that way, and the laptop's Wi-Fi keeps its network
+  where the card allows it.
 - `fast` fails with «needs CAP_SYS_ADMIN»: run the `setcap` line again (reinstalling drops it).
 - Logs: `journalctl --user -u luchd -f`. `LUCH_PROBE=1` in the service environment prints
   per-stage latency.

@@ -23,3 +23,7 @@ rcgen = "0.13.2"
 base64 = "0.22"
 # The desktop's notification signals.
 futures-util = "0.3"
+
+[dev-dependencies]
+# The tone detector, to prove the playout has no crackle.
+luch-latency = { path = "../luch-latency" }

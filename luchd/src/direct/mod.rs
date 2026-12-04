@@ -155,6 +155,8 @@ async fn run(
     let id = welcome["id"].as_str().unwrap_or_default().to_string();
     let name = welcome["name"].as_str().unwrap_or(&o.name).to_string();
 
+    // Said before this computer leaves its network: a Miracast group holding the radio, a channel it cannot use.
+    crate::p2p::check_direct(offer.freq).await?;
     // Its network, then the TV on it as any receiver; the Bluetooth channel is done with once joined.
     say(conn, json!({"step": "joining", "name": name, "ssid": offer.ssid, "band": wire::band(offer.freq)})).await;
     let joined = nm::join(

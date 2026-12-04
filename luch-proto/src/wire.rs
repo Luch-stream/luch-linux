@@ -130,7 +130,10 @@ pub fn opus_head() -> [u8; 19] {
     h[..8].copy_from_slice(b"OpusHead");
     h[8] = 1; // version
     h[9] = 2; // channels
-    h[10..12].copy_from_slice(&312u16.to_le_bytes()); // pre-skip (opusenc lookahead)
+              // Pre-skip: the encoder's lookahead, the samples before the first real one. 2.5 ms for the restricted-lowdelay
+              // encoder luchd runs (no SILK, no delay compensation); 312 (6.5 ms) is that of the voip and audio modes. A
+              // decoder that takes it skips that much at the start and puts its timing that much behind.
+    h[10..12].copy_from_slice(&120u16.to_le_bytes());
     h[12..16].copy_from_slice(&48_000u32.to_le_bytes());
     h
 }

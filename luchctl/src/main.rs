@@ -21,6 +21,7 @@ mod native;
 mod progress;
 mod receive;
 mod report;
+mod ways;
 
 #[zbus::proxy(
     interface = "dev.luch.Luch1",
@@ -29,6 +30,7 @@ mod report;
 )]
 trait Luch1 {
     fn receivers(&self) -> zbus::Result<Vec<ReceiverRow>>;
+    fn devices(&self) -> zbus::Result<String>;
     fn refresh(&self) -> zbus::Result<()>;
     fn connect(&self, id: &str) -> zbus::Result<String>;
     fn disconnect(&self, id: &str) -> zbus::Result<()>;
@@ -38,6 +40,12 @@ trait Luch1 {
     fn capabilities(&self, id: &str) -> zbus::Result<String>;
     fn info(&self, id: &str) -> zbus::Result<String>;
     fn set_audio(&self, id: &str, mode: &str) -> zbus::Result<()>;
+    fn set_audio_format(&self, id: &str, format: &str) -> zbus::Result<()>;
+    fn get_audio_format(&self, id: &str) -> zbus::Result<String>;
+    #[zbus(property)]
+    fn default_audio_format(&self) -> zbus::Result<String>;
+    #[zbus(property)]
+    fn set_default_audio_format(&self, format: &str) -> zbus::Result<()>;
     fn reports(&self) -> zbus::Result<String>;
     fn report_url(&self, id: &str) -> zbus::Result<String>;
     fn dismiss_report(&self, id: &str) -> zbus::Result<()>;
@@ -68,6 +76,7 @@ trait Luch1 {
     fn add_receiver(&self, link: &str) -> zbus::Result<String>;
     fn direct(&self, key: &str) -> zbus::Result<String>;
     fn direct_off(&self) -> zbus::Result<String>;
+    fn wifi_direct(&self) -> zbus::Result<String>;
     #[zbus(signal)]
     fn direct_changed(&self, status: &str) -> zbus::Result<()>;
     #[zbus(signal)]
@@ -87,6 +96,7 @@ trait Luch1 {
     #[zbus(property)]
     fn set_local_in_step(&self, on: bool) -> zbus::Result<()>;
     fn latency_lab(&self, id: &str, on: bool) -> zbus::Result<String>;
+    fn set_playout_delay(&self, id: &str, ms: u32) -> zbus::Result<()>;
     fn mirror_group(
         &self,
         ids: &[String],
@@ -115,18 +125,20 @@ trait Luch1 {
     fn install_update(&self) -> zbus::Result<String>;
 }
 
-const USAGE: &str = "usage: luchctl [--pick] [list | refresh | find [auto|all|mdns,scan,ble,sound,qr,direct] | add <link|host[:port]> | connect [r] | disconnect [r] | mirror [r] [fast|monitor|window|virtual] | stop [r] | stats [r] | watch | id
+const USAGE: &str = "usage: luchctl [--pick] [list | refresh | find [auto|all|mdns,scan,ble,sound,qr,direct,miracast] | add <link|host[:port]> | connect [r] | disconnect [r] | mirror [r] [fast|monitor|window|virtual] | stop [r] | stats [r] | watch | id
                 | direct [r] | direct off
-                | info [r] | audio [r] auto|on|off|sync | reports | report <n> [open|dismiss] | reports auto [on|off]
+                | info [r] | audio [r] auto|on|off|sync | audio format [auto|opus|pcm [r]|default <r>] | reports | report <n> [open|dismiss] | reports auto [on|off]
                 | report [--keep-names] [--send] [what happened]
                 | known | wake [r] | wake <r> learn | wake <r> mac|ble <value>|off | sleep [r]
-                | cast [r] <file|link>... [--title T] [--start m:ss] [--sub file] [--relay] [--paused]
-                | media [r] [play|pause|toggle|seek m:ss|skip s|rate x|audio id|sub id|sub off|watch]
+                | cast [r] <file|link>... [--title T] [--start m:ss] [--sub file] [--relay] [--paused] [--way kind]
+                | ways [r]
+                | media [r] [play|pause|toggle|seek m:ss|skip s|rate x|audio id|sub id|sub off|next|prev|photo n|watch]
                 | volume [r] [0..100|+|-|mute|unmute] | page [r] next|prev|<n> | blank [r] on|off
                 | present [r] <file> | quiet [ask|on|off] | watch-device [on|off] | browser install
                 | pair [r] [code] | paired | forget <r> | web [allow|deny <code> | forget <n>]
-                | receive on|off|status | update [now|check|on|off]
+                | receive on|off|status | update [now|check|on|off] | wifi-direct
                 | latency [on|off] [r] | latency analyze <video> [--out prefix] [--fps n] [--readout-ms ms]
+                | delay [r] <ms> | delay default <ms>
                 | group interactive|watch <r>[=role] <r>[=role]... [--source S] | group add <r>[=role]
                 | group remove <r> | offset <r>|local <ms> | in-step [on|off]]
        r = receiver id or name, optional when there is only one; mirror defaults to fast; no arguments: interactive
@@ -134,6 +146,8 @@ const USAGE: &str = "usage: luchctl [--pick] [list | refresh | find [auto|all|md
        for a cast or present without any), take a pairing code and show what went wrong
        find: when the list stays empty (hotel Wi-Fi, a VPN): every address of the LAN, Bluetooth, then the TV's sound
        through the microphone and its QR code through the camera; add: a receiver by its QR link or address
+       wifi-direct: whether this computer can reach Miracast TVs over Wi-Fi Direct, why not, and those heard lately
+       (`find miracast` looks for them)
        direct: when no network joins this computer and the TV (guest Wi-Fi, no common LAN): asked over Bluetooth, the
        TV makes its own Wi-Fi network; this computer leaves its Wi-Fi for it while showing and comes back when the
        session ends or on `direct off`; r here is the TV's name or the start of its id, as `find direct` says it
@@ -141,16 +155,24 @@ const USAGE: &str = "usage: luchctl [--pick] [list | refresh | find [auto|all|md
        `wake <r> learn` picks up while you press the remote's power key with the receiver off)
        cast: photos, or a video or sound the receiver plays itself in its own quality; a link is fetched by the
        receiver, or with --relay through this computer (a VPN, a login); media: control it, no word: its state
+       ways: how luchd reaches a TV (Luch, Google Cast, DLNA...), what each way is and why to pick it; list shows them
+       in WAY, the one in use first, and what it can in CAN; cast --way picks another one than luchd would
        mirror audio: this computer's sound only, the TV as a speaker showing what plays (its remote's keys control
-       the player here); cast also takes PDF, office files, text and code (others through LibreOffice)
+       the player here); also to an AirPlay speaker, TV, Apple TV or Mac (kind airplay; `volume` and `stop` too);
+       mirror to an Apple TV or an AirPlay 2 TV (LG, Samsung, Sony, Vizio, a Mac) shows the screen there with its
+       sound (LUCH_AIRPLAY_LATENCY=low|normal|wireless|ms); cast plays a file or link on it (the TV fetches it)
+       cast also takes PDF, office files, text and code (others through LibreOffice)
        present: shows a PDF or a presentation on the receiver and opens the presenter view here (current and
        next slide, notes, timer; the mouse is a laser pointer, dragging draws, a clicker turns the slides)
+       audio format: the sound as Opus (small) or raw PCM (no codec, about 1.5 Mbit/s); auto: the receiver's own
+       order. Alone it is the one for every receiver; with a receiver, that one's own (default: back to the one for all)
        quiet: hide notification banners while presenting or mirroring (ask: the GNOME extension asks once)
        watch-device: watch the TV's heat and battery (off by default): on, a hot TV shows a badge over the picture
        from the next mirroring on
        browser install: lets the Luch browser extension reach luchd (Chrome, Chromium, Brave, Edge, Yandex, Firefox)
        pair: the first connection to a receiver shows a code on the TV, typed here (any command that connects asks
-       for it too); both then know each other and later connections need nothing. forget: pair again next time
+       for it too); both then know each other and later connections need nothing. forget: pair again next time.
+       An AirPlay device that asks for its password: `pair <r> <password>`, once
        report: one file in Downloads with the logs of this computer and of the receivers in use, what they are and
        what happened, to hand over (a chat, an issue); addresses and names are replaced unless --keep-names;
        --send also sends it to the developers (no account; when this build has a report address) and says its number
@@ -163,6 +185,8 @@ const USAGE: &str = "usage: luchctl [--pick] [list | refresh | find [auto|all|md
        audio, a speaker); interactive keeps the picture as fast as alone, watch delays all alike (rooms, TV walls);
        group add: one more receiver into the group that plays (role: the picture and its sound, or a speaker when
        the group plays sound only); group remove: one out, the others play on, the last one out ends the group;
+       an AirPlay device plays in a group as a speaker (role audio), the first Luch receiver leading it; a group of
+       AirPlay devices only plays this computer's sound (--source audio), in step with it here;
        offset: a receiver's own correction in ms (positive = later), for its output route; `local`: this computer's
        in-step: while a group plays, this computer's own sound plays as late as the receivers (on by default); its
        screen cannot wait, it is the source";
@@ -175,14 +199,18 @@ const LAB_STEPS: &str =
   luchctl latency off   when done";
 
 const AUDIO: [&str; 4] = ["auto", "on", "off", "sync"];
+const FORMATS: [&str; 3] = ["auto", "opus", "pcm"];
 
 const SOURCES: [&str; 5] = ["fast", "monitor", "window", "virtual", "audio"];
 
-/// How luchd reaches a receiver, from its id: TVs without Luch have "cast:" or "dlna:" ids (docs/dbus.md, Devices).
+/// How luchd reaches a receiver, from its id: TVs without Luch have "cast:", "dlna:", "airplay:" or "miracast:" ids
+/// (docs/dbus.md, Devices).
 pub fn kind_of(id: &str) -> &'static str {
     match id.split_once(':').map(|(k, _)| k) {
         Some("cast") => "cast",
         Some("dlna") => "dlna",
+        Some("airplay") => "airplay",
+        Some("miracast") => "miracast",
         _ => "luch",
     }
 }
@@ -205,16 +233,17 @@ fn found_by(discovered: &serde_json::Value, id: &str) -> String {
     }
 }
 
-fn print(rows: &[ReceiverRow], discovered: &serde_json::Value) {
+fn print(rows: &[ReceiverRow], discovered: &serde_json::Value, devices: &serde_json::Value) {
     if rows.is_empty() {
         println!("(no receivers: `luchctl find` tries harder)");
         return;
     }
     println!(
-        "{:<38} {:<20} {:<16} {:<21} {:<10} {:<5} {:<16} STATE",
-        "ID", "NAME", "MODEL", "ADDRESS", "IFACE", "KIND", "FOUND BY"
+        "{:<38} {:<20} {:<16} {:<21} {:<10} {:<14} {:<18} {:<16} STATE",
+        "ID", "NAME", "MODEL", "ADDRESS", "IFACE", "WAY", "CAN", "FOUND BY"
     );
     for (id, name, model, addr, ifname, port, connected, mirroring) in rows {
+        let (way, can) = ways::columns(id, ways::device(devices, id));
         let state = if *mirroring {
             "mirroring"
         } else if *connected {
@@ -223,9 +252,8 @@ fn print(rows: &[ReceiverRow], discovered: &serde_json::Value) {
             "-"
         };
         println!(
-            "{id:<38} {name:<20} {model:<16} {:<21} {ifname:<10} {:<5} {:<16} {state}",
+            "{id:<38} {name:<20} {model:<16} {:<21} {ifname:<10} {way:<14} {can:<18} {:<16} {state}",
             format!("{addr}:{port}"),
-            kind_of(id),
             found_by(discovered, id)
         );
     }
@@ -334,6 +362,8 @@ async fn show(
     p.mirror(id, source).await.map_err(&e)?;
     let started = tokio::time::Instant::now();
     let mut said = false;
+    // A Miracast TV over Wi-Fi Direct: the group comes first, its steps said as they come.
+    let mut step = String::new();
     loop {
         tokio::select! {
             Some(signal) = failed.next() => {
@@ -366,6 +396,13 @@ async fn show(
                         None => "the show ended before its first picture (see `luchctl stats`)".into(),
                     });
                 }
+                if let Some(now) = connecting(&stats) {
+                    if now != step {
+                        eprintln!("luchctl: {now}");
+                        step = now.to_string();
+                    }
+                    continue;
+                }
                 if !said
                     && (stats["state"] == "asking"
                         || started.elapsed() > std::time::Duration::from_millis(1500))
@@ -379,6 +416,13 @@ async fn show(
             }
         }
     }
+}
+
+/// While a show over Wi-Fi Direct makes its group (Stats: {"state": "connecting", "say": ...}): the step in words.
+fn connecting(stats: &serde_json::Value) -> Option<&str> {
+    (stats["state"] == "connecting")
+        .then(|| stats["say"].as_str())
+        .flatten()
 }
 
 /// `group`'s receivers (`name` or `name=role`) and its `--source` (default fast).
@@ -456,6 +500,15 @@ async fn find_id(p: &Luch1Proxy<'_>, key: Option<&str>) -> Result<String, String
     }
 }
 
+/// How luchd reaches each TV (Devices); null from a luchd older than TVs without Luch: then the ids tell.
+async fn devices(p: &Luch1Proxy<'_>) -> serde_json::Value {
+    p.devices()
+        .await
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
 /// How luchd found each receiver; empty from a luchd older than the discovery ladder.
 async fn discovered(p: &Luch1Proxy<'_>) -> serde_json::Value {
     p.discovered()
@@ -494,7 +547,11 @@ async fn run(args: &[String]) -> Result<(), String> {
     {
         ["list"] => {
             p.refresh().await.map_err(e)?;
-            print(&p.receivers().await.map_err(e)?, &discovered(&p).await);
+            print(
+                &p.receivers().await.map_err(e)?,
+                &discovered(&p).await,
+                &devices(&p).await,
+            );
             if let Some(line) = update_line(&p).await {
                 println!("\n{line}");
             }
@@ -555,9 +612,19 @@ async fn run(args: &[String]) -> Result<(), String> {
                     break;
                 }
             }
-            print(&p.receivers().await.map_err(e)?, &discovered(&p).await);
+            print(
+                &p.receivers().await.map_err(e)?,
+                &discovered(&p).await,
+                &devices(&p).await,
+            );
         }
         ["direct", "off"] => println!("{}", p.direct_off().await.map_err(e)?),
+        ["wifi-direct"] => {
+            let v = serde_json::from_str(&p.wifi_direct().await.map_err(e)?).unwrap_or_default();
+            for line in wifi_direct_lines(&v) {
+                println!("{line}");
+            }
+        }
         ["direct", key @ ..] if key.len() <= 1 => {
             direct_with(&p, key.first().copied().unwrap_or("")).await?
         }
@@ -629,7 +696,11 @@ async fn run(args: &[String]) -> Result<(), String> {
         ["stats", key @ ..] if key.len() <= 1 => {
             let id = find_id(&p, key.first().copied()).await?;
             loop {
-                println!("{}", stats_line(&p.stats(&id).await.map_err(e)?));
+                let json = p.stats(&id).await.map_err(e)?;
+                println!("{}", stats_line(&json));
+                if let Some(sound) = sound_line(&json) {
+                    println!("  {sound}");
+                }
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             }
         }
@@ -725,6 +796,18 @@ async fn run(args: &[String]) -> Result<(), String> {
                 .await
                 .map_err(e)?;
         }
+        ["ways", key @ ..] if key.len() <= 1 => {
+            let id = find_id(&p, key.first().copied()).await?;
+            let rows = p.receivers().await.map_err(e)?;
+            let name = rows
+                .iter()
+                .find(|r| r.0 == id)
+                .map_or(id.as_str(), |r| r.1.as_str());
+            print!(
+                "{}",
+                ways::explain(&id, ways::device(&devices(&p).await, &id), name)
+            );
+        }
         ["cast", rest @ ..] if !rest.is_empty() => {
             let (key, rest) = match rest {
                 [k, more @ ..] if !more.is_empty() && !looks_like_item(k) => (Some(*k), more),
@@ -781,6 +864,19 @@ async fn run(args: &[String]) -> Result<(), String> {
                 }
             );
             println!(
+                "sound format: {}, plays {}",
+                v["audio_format"].as_str().unwrap_or("auto"),
+                v["plays"]
+                    .as_array()
+                    .map(|l| l
+                        .iter()
+                        .filter_map(|c| c.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", "))
+                    .filter(|l| !l.is_empty())
+                    .unwrap_or_else(|| "none of luchd's".into())
+            );
+            println!(
                 "sound: {}{}",
                 v["audio"].as_str().unwrap_or("auto"),
                 v["audio_latency_ms"]
@@ -791,6 +887,28 @@ async fn run(args: &[String]) -> Result<(), String> {
             for l in v["limits"].as_array().into_iter().flatten() {
                 println!("  - {}", l.as_str().unwrap_or(""));
             }
+        }
+        ["audio", "format"] => {
+            let all = p.default_audio_format().await.map_err(e)?;
+            println!("sound format for every receiver: {all}");
+            for (id, name, ..) in p.receivers().await.map_err(e)? {
+                let own = p.get_audio_format(&id).await.map_err(e)?;
+                if own != "default" {
+                    println!("  {name}: {own}");
+                }
+            }
+        }
+        ["audio", "format", f] if FORMATS.contains(f) => {
+            p.set_default_audio_format(f).await.map_err(e)?
+        }
+        ["audio", "format", f, key] if FORMATS.contains(f) || *f == "default" => p
+            .set_audio_format(&find_id(&p, Some(key)).await?, f)
+            .await
+            .map_err(e)?,
+        ["audio", "format", ..] => {
+            return Err(
+                "audio format auto|opus|pcm [receiver], or audio format default <receiver>".into(),
+            )
         }
         ["audio", mode] if AUDIO.contains(mode) => p
             .set_audio(&find_id(&p, None).await?, mode)
@@ -1029,10 +1147,18 @@ async fn run(args: &[String]) -> Result<(), String> {
         ["watch"] => {
             let mut changes = p.receive_receivers_changed().await.map_err(e)?;
             p.refresh().await.map_err(e)?;
-            print(&p.receivers().await.map_err(e)?, &discovered(&p).await);
+            print(
+                &p.receivers().await.map_err(e)?,
+                &discovered(&p).await,
+                &devices(&p).await,
+            );
             while changes.next().await.is_some() {
                 println!("--- changed");
-                print(&p.receivers().await.map_err(e)?, &discovered(&p).await);
+                print(
+                    &p.receivers().await.map_err(e)?,
+                    &discovered(&p).await,
+                    &devices(&p).await,
+                );
             }
         }
         ["browser", "install"] => {
@@ -1069,6 +1195,23 @@ async fn run(args: &[String]) -> Result<(), String> {
             } else {
                 println!("latency lab off");
             }
+        }
+        // A TV with Cast mirrors this long after capture: the running session's from its next frame, or the next ones'.
+        ["delay", rest @ ..] if !rest.is_empty() && rest.len() <= 2 => {
+            let (key, ms) = match rest {
+                [ms] => (None, *ms),
+                [k, ms] => (Some(*k), *ms),
+                _ => unreachable!(),
+            };
+            let ms: u32 = ms
+                .trim_end_matches("ms")
+                .parse()
+                .map_err(|_| format!("delay in ms, not {ms}"))?;
+            let id = match key {
+                Some("default") => String::new(),
+                k => find_id(&p, k).await?,
+            };
+            p.set_playout_delay(&id, ms).await.map_err(e)?
         }
         [] => tui(&p).await.map_err(e)?,
         _ => return Err(USAGE.into()),
@@ -1224,9 +1367,9 @@ fn print_now(text: &str) {
     let _ = std::io::stdout().flush();
 }
 
-const MEDIA_WORDS: [&str; 12] = [
+const MEDIA_WORDS: [&str; 15] = [
     "play", "pause", "toggle", "seek", "skip", "rate", "speed", "audio", "sub", "state", "watch",
-    "off",
+    "off", "next", "prev", "photo",
 ];
 
 fn looks_like_item(s: &str) -> bool {
@@ -1247,6 +1390,7 @@ fn cast_args(args: &[&str]) -> Result<(Vec<String>, serde_json::Value), String> 
             "--sub" => subs.push(absolute(value()?)),
             "--relay" => o["via"] = "sender".into(),
             "--paused" => o["paused"] = true.into(),
+            "--way" => o["transport"] = value()?.into(),
             a if a.starts_with("--") => return Err(format!("unknown option {a}")),
             a => items.push(absolute(a)),
         }
@@ -1291,7 +1435,10 @@ fn media_command(words: &[&str]) -> Result<serde_json::Value, String> {
             .map_err(|_| "not a number".to_string())
     };
     Ok(match words {
-        [w @ ("play" | "pause" | "toggle" | "state")] => json!({"do": w}),
+        [w @ ("play" | "pause" | "toggle" | "state" | "next" | "prev")] => json!({"do": w}),
+        ["photo", n] => {
+            json!({"do": "photo_index", "index": n.parse::<u64>().map_err(|_| "not a photo number")?})
+        }
         ["seek", t] => json!({"do": "seek", "pos": parse_time(t)?}),
         ["skip", rest @ ..] => json!({"do": "skip", "by": num(rest.first())?}),
         ["rate" | "speed", rest @ ..] => json!({"do": "rate", "rate": num(rest.first())?}),
@@ -1368,11 +1515,63 @@ fn stats_line(json: &str) -> String {
         return "(not mirroring)".into();
     }
     let n = |x: &serde_json::Value| x.as_f64().map(|f| format!("{f}")).unwrap_or("–".into());
+    // Cast Streaming: the TV plays each frame a set delay after capture; what counts is whether it keeps up.
+    if r["way"] == "cast-stream" {
+        return format!(
+            "cast-stream: delay {} ms (TV {} ms) | rtt {} ms · ack {} ms · host {} ms | send {} fps {} Mbit/s · resent {} dropped {}",
+            n(&r["delay_ms"]), n(&r["receiver_delay_ms"]), n(&r["rtt_ms"]), n(&r["ack_lag_ms"]), n(&s["host_ms"]),
+            n(&s["fps"]), n(&s["mbps"]), n(&r["retransmits"]), n(&r["dropped"])
+        );
+    }
     format!(
         "≈{} ms total | rtt {} ms · host {} ms · decode {} ms | send {} fps {} Mbit/s · shown {} fps · lost {} dropped {}",
         n(&v["est_ms"]), n(&s["rtt_ms"]), n(&s["host_ms"]), n(&r["decode_ms"]),
         n(&s["fps"]), n(&s["mbps"]), n(&r["fps"]), n(&r["lost"]), n(&r["dropped"])
     )
+}
+
+/// The sound's line from the daemon's Stats JSON (PROTOCOL.md 4, "Sound stats"): how far it trails the picture, its
+/// arrival to the ear, and how the receiver's playout fares. None for a session without sound, or a way that says
+/// nothing of it (Cast Streaming).
+fn sound_line(json: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(json).ok()?;
+    let r = &v["receiver"];
+    let a = &r["audio"];
+    // A receiver that reports the playout says how far the sound trails the picture in audio_after_video_ms, and
+    // audio_latency_ms is arrival to the ear there; an older one meant the trail by audio_latency_ms.
+    let after = match r.get("audio_after_video_ms") {
+        Some(ms) => ms.as_f64(),
+        None if a.is_object() => None,
+        None => r["audio_latency_ms"].as_f64(),
+    };
+    if after.is_none() && !a.is_object() {
+        return None;
+    }
+    let n = |x: &serde_json::Value| x.as_f64().map(|f| format!("{f}")).unwrap_or("–".into());
+    let mut parts = Vec::new();
+    if let Some(ms) = after {
+        parts.push(format!("{ms} ms after the picture"));
+    }
+    if a.is_object() {
+        parts.push(format!(
+            "to the ear {} ms (p99 {} ms) · D {} ms",
+            n(&a["audio_ms_p50"]),
+            n(&a["audio_ms_p99"]),
+            n(&a["target_ms"])
+        ));
+        parts.push(format!(
+            "underruns {} overflow {} plc {} late {} · dropped {} repeated {} ({} ppm) · resyncs {}",
+            n(&a["underruns"]),
+            n(&a["overflow_dropped"]),
+            n(&a["plc"]),
+            n(&a["late"]),
+            n(&a["dropped"]),
+            n(&a["repeated"]),
+            n(&a["rate_ppm"]),
+            n(&a["resyncs"])
+        ));
+    }
+    Some(format!("sound: {}", parts.join(" | ")))
 }
 
 fn draw(rows: &[ReceiverRow], stats: &[(usize, String)], note: &str) {
@@ -1418,7 +1617,12 @@ async fn tui(p: &Luch1Proxy<'_>) -> zbus::Result<()> {
     loop {
         let mut stats = Vec::new();
         for (i, r) in rows.iter().enumerate().filter(|(_, r)| r.7) {
-            stats.push((i, stats_line(&p.stats(&r.0).await?)));
+            let json = p.stats(&r.0).await?;
+            let line = match sound_line(&json) {
+                Some(sound) => format!("{}\n      {sound}", stats_line(&json)),
+                None => stats_line(&json),
+            };
+            stats.push((i, line));
         }
         draw(&rows, &stats, &note);
         tokio::select! {
@@ -1598,9 +1802,9 @@ fn pairing_id(msg: &str) -> Option<&str> {
     Some(&rest[..rest.find('`')?])
 }
 
-/// Whether a word is a pairing code (six digits) rather than a receiver's name.
+/// Whether a word is a pairing code (six digits, or a Miracast sink's eight-digit PIN) rather than a receiver's name.
 fn pair_code(w: &str) -> bool {
-    w.len() == 6 && w.bytes().all(|b| b.is_ascii_digit())
+    (w.len() == 6 || w.len() == 8) && w.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Pairs with a receiver: connects (the TV shows a code, maybe after its person allows it), asks for the code
@@ -1610,6 +1814,15 @@ async fn pair_with(p: &Luch1Proxy<'_>, id: &str, code: Option<&str>) -> Result<(
         zbus::Error::MethodError(_, Some(d), _) => d,
         e => e.to_string(),
     };
+    // An AirPlay device has nothing to connect to: its code (or password) goes straight to luchd.
+    if kind_of(id) == "airplay" {
+        if let Some(c) = code {
+            p.pair(id, c).await.map_err(reason)?;
+            println!("paired: from now on it lets this computer in");
+            return Ok(());
+        }
+        return type_code(p, id, None).await;
+    }
     match p.connect(id).await {
         Ok(_) => {
             println!("already paired: the receiver lets this computer in");
@@ -1721,6 +1934,55 @@ async fn direct_with(p: &Luch1Proxy<'_>, key: &str) -> Result<(), String> {
 }
 
 /// A step of a direct connection (DirectChanged) in words; None for a failure, which is the command's error.
+/// `WifiDirect` in lines: what does it or why nothing can, whether the Wi-Fi keeps its network, the hints, and the TVs
+/// heard lately.
+fn wifi_direct_lines(v: &serde_json::Value) -> Vec<String> {
+    let c = &v["caps"];
+    let s = |x: &serde_json::Value| x.as_str().unwrap_or_default().to_string();
+    let mut out = vec![match (c["find"].as_str(), c["connect"].as_str()) {
+        (Some(f), Some(k)) => format!("Wi-Fi Direct: searches through {f}, connects through {k}"),
+        (Some(f), None) => format!("Wi-Fi Direct: searches through {f}, cannot connect"),
+        _ => "Wi-Fi Direct: not available".into(),
+    }];
+    let each = |k: &str| c[k].as_array().cloned().unwrap_or_default();
+    out.extend(each("reasons").iter().map(|r| format!("  why: {}", s(r))));
+    if let Some(k) = c["concurrency"].as_str() {
+        out.push(format!(
+            "  keeps its Wi-Fi network meanwhile: {}",
+            match k {
+                "any-channel" => "yes",
+                "same-channel" => "only with the group on its channel",
+                "never" => "no",
+                _ => "unknown",
+            }
+        ));
+    }
+    out.extend(each("hints").iter().map(|h| format!("  hint: {}", s(h))));
+    if let Some(i) = v["up"].as_str() {
+        out.push(format!("  a group is up on {i}"));
+    }
+    for t in v["sinks"].as_array().into_iter().flatten() {
+        out.push(format!(
+            "  {} ({}): {}, {}, RTSP {}{}",
+            s(&t["name"]),
+            s(&t["addr"]),
+            s(&t["role"]),
+            if t["available"] == true {
+                "available"
+            } else {
+                "busy or asking"
+            },
+            t["rtsp_port"],
+            if t["owner"] == true {
+                ", keeps its own group"
+            } else {
+                ""
+            }
+        ));
+    }
+    out
+}
+
 fn direct_line(s: &serde_json::Value) -> Option<String> {
     let name = s["name"].as_str().unwrap_or("the TV");
     let ssid = s["ssid"].as_str().unwrap_or("");
@@ -1748,12 +2010,82 @@ fn direct_line(s: &serde_json::Value) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn wifi_direct_is_said_in_lines() {
+        use super::wifi_direct_lines;
+        use serde_json::json;
+        let v = json!({"caps": {"find": "NetworkManager", "connect": "NetworkManager", "concurrency": "same-channel",
+                                "reasons": [], "hints": ["wpa_supplicant answers only root here"]},
+                       "up": null,
+                       "sinks": [{"name": "Living room TV", "addr": "02:00:00:00:00:11", "role": "sink",
+                                  "available": false, "rtsp_port": 7236, "owner": true}]});
+        assert_eq!(
+            wifi_direct_lines(&v),
+            vec![
+                "Wi-Fi Direct: searches through NetworkManager, connects through NetworkManager",
+                "  keeps its Wi-Fi network meanwhile: only with the group on its channel",
+                "  hint: wpa_supplicant answers only root here",
+                "  Living room TV (02:00:00:00:00:11): sink, busy or asking, RTSP 7236, keeps its own group",
+            ]
+        );
+        let no = json!({"caps": {"find": null, "connect": null, "reasons": ["this computer's Wi-Fi (rtw88) cannot do Wi-Fi Direct"], "hints": []}, "sinks": []});
+        assert_eq!(
+            wifi_direct_lines(&no),
+            vec![
+                "Wi-Fi Direct: not available",
+                "  why: this computer's Wi-Fi (rtw88) cannot do Wi-Fi Direct"
+            ]
+        );
+    }
+
     use super::*;
 
     /// A luchd whose shows fail after Mirror has returned (`fail`), or show a picture.
     struct FakeLuchd {
         fail: bool,
         showing: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        /// The sources Mirror was asked for.
+        asked: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        /// The sound formats set: (id, format), "" for the one for all.
+        formats: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    }
+
+    impl FakeLuchd {
+        fn new(fail: bool) -> FakeLuchd {
+            FakeLuchd {
+                fail,
+                showing: Default::default(),
+                asked: Default::default(),
+                formats: Default::default(),
+            }
+        }
+    }
+
+    /// The tests that take luchd's name on the private bus, one at a time.
+    static BUS_NAME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// Serves `fake` as luchd on the session bus; None (the test skipped) without one or with the name taken.
+    async fn serve(fake: FakeLuchd) -> Option<zbus::Connection> {
+        let server = zbus::connection::Builder::session()
+            .and_then(|b| b.name("dev.luch.Luch1"))
+            .map(|b| {
+                b.allow_name_replacements(false)
+                    .replace_existing_names(false)
+            })
+            .and_then(|b| b.serve_at("/dev/luch/Luch1", fake));
+        match server {
+            Ok(b) => match b.build().await {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    eprintln!("luchd's name is not free here ({e}): skipped");
+                    None
+                }
+            },
+            Err(e) => {
+                eprintln!("no session bus ({e}): skipped");
+                None
+            }
+        }
     }
 
     #[zbus::interface(name = "dev.luch.Luch1")]
@@ -1761,9 +2093,10 @@ mod tests {
         async fn mirror(
             &self,
             id: String,
-            _source: String,
+            source: String,
             #[zbus(signal_emitter)] e: zbus::object_server::SignalEmitter<'_>,
         ) {
+            self.asked.lock().unwrap().push(source);
             self.showing
                 .store(true, std::sync::atomic::Ordering::SeqCst);
             if self.fail {
@@ -1775,6 +2108,28 @@ mod tests {
                         Self::mirror_failed(&e, &id, "luch-kms: the screen is off or asleep").await;
                 });
             }
+        }
+
+        async fn set_audio_format(&self, id: String, format: String) {
+            self.formats.lock().unwrap().push((id, format));
+        }
+
+        async fn get_audio_format(&self, id: String) -> String {
+            let f = self.formats.lock().unwrap();
+            f.iter()
+                .rev()
+                .find(|(i, _)| *i == id)
+                .map_or("default".into(), |(_, f)| f.clone())
+        }
+
+        #[zbus(property)]
+        async fn default_audio_format(&self) -> String {
+            self.get_audio_format(String::new()).await
+        }
+
+        #[zbus(property)]
+        async fn set_default_audio_format(&self, format: String) {
+            self.formats.lock().unwrap().push((String::new(), format));
         }
 
         async fn stats(&self, _id: String) -> String {
@@ -1811,24 +2166,12 @@ mod tests {
     /// the picture flows. Needs a private session bus (dbus-run-session): it takes luchd's name, never from a real one.
     #[tokio::test(flavor = "multi_thread")]
     async fn mirror_waits_for_the_picture_or_the_failure() {
+        let _bus = BUS_NAME.lock().await;
         for fail in [true, false] {
-            let fake = FakeLuchd {
-                fail,
-                showing: Default::default(),
-            };
-            let server = zbus::connection::Builder::session()
-                .and_then(|b| b.name("dev.luch.Luch1"))
-                .map(|b| {
-                    b.allow_name_replacements(false)
-                        .replace_existing_names(false)
-                })
-                .and_then(|b| b.serve_at("/dev/luch/Luch1", fake));
-            let _server = match server {
-                Ok(b) => match b.build().await {
-                    Ok(c) => c,
-                    Err(e) => return eprintln!("luchd's name is not free here ({e}): skipped"),
-                },
-                Err(e) => return eprintln!("no session bus ({e}): skipped"),
+            let fake = FakeLuchd::new(fail);
+            let asked = fake.asked.clone();
+            let Some(_server) = serve(fake).await else {
+                return;
             };
             let conn = zbus::Connection::session().await.unwrap();
             let p = Luch1Proxy::new(&conn).await.unwrap();
@@ -1845,8 +2188,66 @@ mod tests {
                 );
             } else {
                 assert_eq!(r, Ok(()));
+                // The source word goes to luchd as it was typed: `mirror tv virtual` is never the fast mode.
+                for (args, want) in [
+                    (&["mirror", "tv", "virtual"][..], "virtual"),
+                    (&["mirror", "tv", "window"], "window"),
+                    (&["mirror", "virtual"], "virtual"),
+                    (&["mirror", "tv"], "fast"),
+                ] {
+                    asked.lock().unwrap().clear();
+                    let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+                    tokio::time::timeout(std::time::Duration::from_secs(10), run(&args))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(asked.lock().unwrap().as_slice(), [want], "{args:?}");
+                }
             }
         }
+    }
+
+    /// `luchctl audio format`: alone the one for every receiver, with a receiver its own, `default` back to the one
+    /// for all; a word it does not know is refused before luchd is asked.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_sound_format_is_set_for_all_or_for_one() {
+        let _bus = BUS_NAME.lock().await;
+        let fake = FakeLuchd::new(false);
+        let formats = fake.formats.clone();
+        let Some(_server) = serve(fake).await else {
+            return;
+        };
+        let luchctl = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            async move {
+                tokio::time::timeout(std::time::Duration::from_secs(10), run(&args))
+                    .await
+                    .unwrap()
+            }
+        };
+        luchctl(&["audio", "format", "pcm"]).await.unwrap();
+        luchctl(&["audio", "format", "opus", "TV"]).await.unwrap();
+        luchctl(&["audio", "format", "default", "tv"])
+            .await
+            .unwrap();
+        luchctl(&["audio", "format"]).await.unwrap();
+        assert!(luchctl(&["audio", "format", "aac"]).await.is_err());
+        assert!(luchctl(&["audio", "format", "default"]).await.is_err());
+        let set = |i: &str, f: &str| (i.to_string(), f.to_string());
+        assert_eq!(
+            formats.lock().unwrap().as_slice(),
+            [set("", "pcm"), set("tv", "opus"), set("tv", "default")]
+        );
+    }
+
+    #[test]
+    fn a_show_over_wifi_direct_says_its_steps() {
+        use serde_json::json;
+        let allow = json!({"state": "connecting", "way": "wifi-direct", "step": "allow",
+                           "say": "Waiting for Allow on the TV"});
+        assert_eq!(connecting(&allow), Some("Waiting for Allow on the TV"));
+        assert_eq!(connecting(&json!({"state": "asking"})), None);
+        assert_eq!(connecting(&json!({"sender": {"fps": 60}})), None);
     }
 
     #[test]
@@ -1856,6 +2257,50 @@ mod tests {
         assert_eq!(pairing_id(msg), Some("0b6f-tv"));
         assert_eq!(pairing_id("Living room TV refused the connection"), None);
         assert!(pair_code("123456") && !pair_code("Living") && !pair_code("12345"));
+        assert!(pair_code("12345678"), "a Miracast sink's PIN");
+    }
+
+    #[test]
+    fn the_sound_line_reads_the_trail_from_the_new_key_and_the_old_one() {
+        use serde_json::json;
+        // A receiver with the playout's stats: audio_latency_ms is arrival to the ear, not the trail.
+        let new = json!({"sender": {"fps": 60}, "receiver": {"fps": 60, "audio_latency_ms": 31,
+            "audio_after_video_ms": 18, "audio": {"underruns": 0, "overflow_dropped": 0, "plc": 2, "late": 1,
+            "dropped": 3, "repeated": 0, "resyncs": 1, "rate_ppm": 120, "target_ms": 25, "audio_ms_p50": 31,
+            "audio_ms_p99": 44}}});
+        assert_eq!(
+            sound_line(&new.to_string()).unwrap(),
+            "sound: 18 ms after the picture | to the ear 31 ms (p99 44 ms) · D 25 ms | underruns 0 overflow 0 plc 2 \
+             late 1 · dropped 3 repeated 0 (120 ppm) · resyncs 1"
+        );
+        // An older receiver: audio_latency_ms is how far the sound trails the picture, and there is no audio block.
+        let old = json!({"sender": {"fps": 60}, "receiver": {"audio_latency_ms": 120}});
+        assert_eq!(
+            sound_line(&old.to_string()).unwrap(),
+            "sound: 120 ms after the picture"
+        );
+        // luch-recv reports the playout without either key; a session without sound has no line.
+        let recv = json!({"receiver": {"audio": {"audio_ms_p50": 12}}});
+        assert!(sound_line(&recv.to_string())
+            .unwrap()
+            .starts_with("sound: to the ear 12 ms (p99 – ms)"));
+        assert_eq!(
+            sound_line(&json!({"receiver": {"fps": 60}}).to_string()),
+            None
+        );
+        assert_eq!(sound_line("not json"), None);
+    }
+
+    #[test]
+    fn cast_mirroring_stats_say_the_delay_and_how_it_keeps_up() {
+        let v = serde_json::json!({"sender": {"host_ms": 9.5, "fps": 60, "mbps": 7.9},
+            "receiver": {"way": "cast-stream", "delay_ms": 60, "receiver_delay_ms": 60, "rtt_ms": 4.2,
+                         "ack_lag_ms": 12.5, "retransmits": 3, "dropped": 0}});
+        assert_eq!(
+            stats_line(&v.to_string()),
+            "cast-stream: delay 60 ms (TV 60 ms) | rtt 4.2 ms · ack 12.5 ms · host 9.5 ms | send 60 fps 7.9 Mbit/s · \
+             resent 3 dropped 0"
+        );
     }
 
     #[test]
@@ -1952,6 +2397,11 @@ mod tests {
     fn the_kind_comes_from_the_id() {
         assert_eq!(kind_of("cast:1c4f3a2b9d8e7f60a1b2c3d4e5f60718"), "cast");
         assert_eq!(kind_of("dlna:5f1c2e3d-0000-1000-8000-0123456789ab"), "dlna");
+        assert_eq!(kind_of("airplay:a28cc9004060"), "airplay");
+        assert_eq!(
+            kind_of("miracast:5f1c2e3d-0000-1000-8000-0123456789ab"),
+            "miracast"
+        );
         assert_eq!(kind_of("3f0c2a8e-9d1b-4c7e-8a55-0b6f2d9e1c47"), "luch");
     }
 
@@ -1972,6 +2422,9 @@ mod tests {
         assert_eq!(o["title"], "A");
         assert!(cast_args(&["--paused"]).is_err());
         assert!(cast_args(&["a.mp4", "--title"]).is_err());
+        // Another way than luchd's own pick: the TV's DLNA instead of its Google Cast.
+        let (_, o) = cast_args(&["https://x.example/a.mp4", "--way", "dlna"]).unwrap();
+        assert_eq!(o["transport"], "dlna");
     }
 
     #[test]
@@ -1981,6 +2434,11 @@ mod tests {
             media_command(&["sub", "off"]).unwrap()["id"],
             serde_json::Value::Null
         );
+        assert_eq!(
+            media_command(&["photo", "2"]).unwrap(),
+            serde_json::json!({"do": "photo_index", "index": 2})
+        );
+        assert_eq!(media_command(&["next"]).unwrap()["do"], "next");
         assert!(media_command(&["fly"]).is_err());
     }
 

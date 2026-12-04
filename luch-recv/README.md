@@ -33,18 +33,24 @@ the user service `luch-recv.service` (contrib/, installed by `install.sh`, off u
   `avdec_*`), shown with `autovideosink`.
   The window opens at the stream's proportions within 1280x800 (`--window WxH`, or `native` for the stream's own
   size) and keeps them when resized. Closing it ends the session (`screen_closed`).
-- **Sound (4, 4d).** Opus, 5 ms packets, the OpusHead config packet honoured, played as soon as decoded through a
-  20 ms device buffer (`--audio-buffer MS`) and a 4-packet queue that drops its oldest: about 25 ms behind the
-  picture, and a sender whose clock runs fast cannot pile it up. Sound only (`"mode":"audio"`) works too, with
+- **Sound (4, 4d).** Opus, 5 ms packets, the OpusHead config packet honoured, or raw 16-bit PCM in 5 ms frames
+  (`audio/pcm`, no decoder at all; Opus by libopus itself), played through a jitter buffer just long enough for the
+  network (the 95th percentile of the packets' jitter: 12 to 15 ms from arrival to the sink on a quiet network) and
+  a 20 ms device buffer (`--audio-buffer MS`). A clock regulator takes up the drift between the sender's clock and
+  the sound card's, a sample at a time, so the sound never piles up nor runs dry. A packet that never came is
+  concealed from the sound before it, never clicked over ([docs/audio.md](../docs/audio.md)). `hw.audio` lists Opus,
+  then PCM; `--prefer-pcm` puts
+  PCM first, so that a sender on auto sends it (a sender's own choice still wins: `luchctl audio format`). Sound only (`"mode":"audio"`) works too, with
   `now_playing` shown as a notification. Media keys are not sent.
 - **Networks with a VPN (2).** Media sockets are bound to the address the sender connected to, and to its
   interface (`SO_BINDTODEVICE`, Linux 5.7+); datagrams from any address but the sender's are dropped. The control
   connection is pinned to that interface too.
 - **Stats** once a second: frames that reached the sink, the time from the push to the sink, the decoder GStreamer
-  chose, frames lost, the sound's latency.
+  chose, frames lost, the sound's latency, and the sound playout's numbers (`audio`: concealed, late, the regulator's
+  drops and repeats, the target, the latency's p50 and p99).
 
 The welcome lists `decoders` from what GStreamer has (a parser and a decoder for each codec, software ones too),
-`modes` (`mirror`, and `audio` when `opusdec` is there) and in `hw.video` only the hardware decoders, as Android
+`modes` (`mirror` and `audio`), `hw.audio` (the sound formats, best first) and in `hw.video` only the hardware decoders, as Android
 does: the element, `max` and `10bit` as its caps say. A sender then picks AV1 or HEVC by itself only where the GPU
 decodes it. There is no decoder benchmark: a desktop GPU decodes all three in a millisecond or two, so `bench` is just
 `{"prefer": ...}`, the best codec decoded in hardware (AV1, HEVC, then H.264).
@@ -73,6 +79,6 @@ window-rule {
 `LUCH_RECV_VIDEO_SINK=fakesink LUCH_RECV_AUDIO_SINK=fakesink luch-recv --no-announce` runs it with no window and no
 speakers; `LUCH_RECV_DEBUG=1` prints every datagram. The tests (`cargo test -p luch-recv`) play a sender over
 127.0.0.1 with luch-proto's own pairing and sealing code: pairing, a wrong code, a sealed session decoded with forged
-frames among it, sound only, and the plain port's Allow and Deny. luchd's own check against a real receiver runs
+frames among it, sound only in Opus and in PCM, and the plain port's Allow and Deny. luchd's own check against a real receiver runs
 against it too: start luch-recv, then `LUCH_TV=127.0.0.1:47802 LUCH_TV_CODE=<file with the code>
 cargo test -p luchd -- --ignored real_receiver`.

@@ -149,3 +149,38 @@ pub fn scan(image: &Path) -> Result<(), String> {
     }
     Ok(())
 }
+
+/// `tone FILE.wav`: the discontinuities and THD+N of a recorded test tone (tone.rs); fails when there are any.
+pub fn tone(args: &[String]) -> Result<(), String> {
+    let mut o = crate::tone::Options::default();
+    let mut file = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--freq" => o.freq = number(args, &mut i, "--freq")?,
+            "--settle" => o.settle_s = number(args, &mut i, "--settle")?,
+            a => file = Some(PathBuf::from(a)),
+        }
+        i += 1;
+    }
+    let file = file.ok_or("which WAV? luch-latency tone FILE.wav")?;
+    let bytes = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let (x, rate) = crate::tone::read_wav(&bytes)?;
+    let r = crate::tone::analyse(&x, rate, &o);
+    for e in r.events.iter().take(20) {
+        let hard = if e.hard { " hard" } else { "" };
+        println!("{:9.3} s  {:?} {:.3}{hard}", e.at_s, e.kind, e.size);
+    }
+    for k in r.clicks.iter().take(20) {
+        println!("{:9.3} s  click {:.1} dB", k.at_s, k.db);
+    }
+    for g in r.gaps.iter().take(20) {
+        let soft = if g.soft { "soft" } else { "hard" };
+        println!("{:9.3} s  gap {:.0} ms, {soft}", g.at_s, g.ms);
+    }
+    println!("{}", r.summary());
+    r.events
+        .is_empty()
+        .then_some(())
+        .ok_or("discontinuities found".into())
+}

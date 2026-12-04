@@ -104,6 +104,9 @@ CONF=${XDG_CONFIG_HOME:-$HOME/.config}
 UNITS=$CONF/systemd/user
 EXT=$DATA/gnome-shell/extensions/$UUID
 MARKER=$DATA/luch/install
+# The udev rule that gives the person at the seat /dev/uinput (a receiver's pen and gamepads), and its module.
+UINPUT_RULE=/etc/udev/rules.d/60-luch-uinput.rules
+UINPUT_LOAD=/etc/modules-load.d/luch-uinput.conf
 case $MODE in
     source) BIN=${LUCH_BIN:-${CARGO_HOME:-$HOME/.cargo}/bin} ;;
     *) BIN=${LUCH_BIN:-$HOME/.local/bin} ;;
@@ -132,6 +135,10 @@ if [ "$UNINSTALL" = 1 ]; then
     for d in .config/google-chrome .config/chromium .config/BraveSoftware/Brave-Browser .config/microsoft-edge \
         .config/yandex-browser; do rm -f "$HOME/$d/NativeMessagingHosts/dev.luch.luch.json"; done
     rm -f "$HOME/.mozilla/native-messaging-hosts/dev.luch.luch.json"
+    # The pen and gamepad rule, if this script wrote it (the password is asked for it).
+    if [ -f "$UINPUT_RULE" ] && grep -qs Luch "$UINPUT_RULE" && have sudo; then
+        sudo rm -f "$UINPUT_RULE" "$UINPUT_LOAD" && { sudo udevadm control --reload 2>/dev/null || :; }
+    fi
     [ -x /usr/local/libexec/luch/luch-kms ] &&
         t "Left: /usr/local/libexec/luch (remove it with sudo rm -r /usr/local/libexec/luch)." \
             "Осталось: /usr/local/libexec/luch (удалить: sudo rm -r /usr/local/libexec/luch)."
@@ -243,6 +250,24 @@ has_cap() { # file: whether it already has its capability
     return 1
 }
 
+# A receiver's pen and gamepads come through /dev/uinput, which most systems keep for root: a udev rule hands it to
+# the person at the seat (uaccess), as Steam's controller rules do. Without it luchd keeps the portal, where a pen is
+# a mouse. A Steam Deck already gives its user the device.
+NEED_UINPUT=0
+[ -w /dev/uinput ] || [ -f "$UINPUT_RULE" ] || NEED_UINPUT=1
+uinput_rule() {
+    sudo mkdir -p "${UINPUT_RULE%/*}" "${UINPUT_LOAD%/*}" || return 1
+    printf '%s\n' '# Luch: the pen and gamepads of a receiver (luchd uinput devices) for the person at the seat.' \
+        'KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"' |
+        sudo tee "$UINPUT_RULE" >/dev/null &&
+        echo uinput | sudo tee "$UINPUT_LOAD" >/dev/null || return 1
+    sudo modprobe uinput 2>/dev/null || :
+    if have udevadm; then
+        sudo udevadm control --reload 2>/dev/null || :
+        sudo udevadm trigger --name-match=uinput 2>/dev/null || :
+    fi
+}
+
 NEED_AVAHI=0
 case $(systemctl is-system-running 2>/dev/null || :) in
     running | degraded | starting) systemctl is-active --quiet avahi-daemon 2>/dev/null || NEED_AVAHI=1 ;;
@@ -330,6 +355,9 @@ if [ "$UPDATE" = 0 ]; then
     [ "$WANT_CAP" = 1 ] && todo="$todo
   - $(t "let its fastest mode read the screen (only the small luch-kms helper gets that permission)" \
         "разрешить самому быстрому режиму читать экран (это право получит только маленький помощник luch-kms)")"
+    [ "$NEED_UINPUT" = 1 ] && todo="$todo
+  - $(t "let a tablet's pen (pressure, tilt) and gamepads reach this computer (a udev rule for /dev/uinput)" \
+        "пускать перо планшета (нажим, наклон) и геймпады на этот компьютер (правило udev для /dev/uinput)")"
     [ "$NEED_AVAHI" = 1 ] && todo="$todo
   - $(t "turn on finding devices on the network (Avahi)" "включить поиск устройств в сети (Avahi)")"
     [ "$NEED_PUBLISH" = 1 ] && todo="$todo
@@ -355,6 +383,10 @@ if [ "$UPDATE" = 0 ]; then
         if [ -n "$MISSING" ] && [ "$FIXED" = 0 ]; then
             # shellcheck disable=SC2086 # one word per package
             install_packages $MISSING || t "Some packages did not install: $MISSING" "Не все пакеты поставились: $MISSING"
+        fi
+        if [ "$NEED_UINPUT" = 1 ]; then
+            uinput_rule || t "The pen and gamepad rule was not written: a pen stays a mouse." \
+                "Правило для пера и геймпадов не записано: перо остаётся мышью."
         fi
         if [ "$NEED_AVAHI" = 1 ]; then sudo systemctl enable --now avahi-daemon || :; fi
         if [ "$NEED_PUBLISH" = 1 ]; then

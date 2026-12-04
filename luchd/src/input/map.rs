@@ -15,7 +15,17 @@ pub struct Geometry {
     pub area: Rect,
     /// The bounding box of all outputs: what an absolute uinput device spans.
     pub layout: Rect,
+    /// Where the area shows inside the picture, as fractions of it: all of it, or less when it was fitted in with
+    /// bars (luch-kms' "fit" of a screen of another shape).
+    pub picture: Rect,
 }
+
+const WHOLE: Rect = Rect {
+    x: 0.0,
+    y: 0.0,
+    w: 1.0,
+    h: 1.0,
+};
 
 impl Geometry {
     /// One area that is all there is: a single monitor, or nothing better known.
@@ -26,7 +36,40 @@ impl Geometry {
             w,
             h,
         };
-        Geometry { area: r, layout: r }
+        Geometry {
+            area: r,
+            layout: r,
+            picture: WHOLE,
+        }
+    }
+
+    /// A screen of `source` pixels fitted into a picture of `video` pixels at its own shape, bars around it (what
+    /// luch-kms does by default): a point of the picture is first a point of the screen.
+    pub fn fitted(mut self, video: (u32, u32), source: (u32, u32)) -> Self {
+        let (vw, vh, sw, sh) = (
+            video.0 as f64,
+            video.1 as f64,
+            source.0 as f64,
+            source.1 as f64,
+        );
+        if vw <= 0.0 || vh <= 0.0 || sw <= 0.0 || sh <= 0.0 {
+            return self;
+        }
+        let s = (vw / sw).min(vh / sh);
+        let (w, h) = (sw * s / vw, sh * s / vh);
+        self.picture = Rect {
+            x: (1.0 - w) / 2.0,
+            y: (1.0 - h) / 2.0,
+            w,
+            h,
+        };
+        self
+    }
+
+    /// A point of the picture as a point of the area (0..1), the bars taken out.
+    fn inside(&self, x: f64, y: f64) -> (f64, f64) {
+        let p = self.picture;
+        (clamp((x - p.x) / p.w), clamp((y - p.y) / p.h))
     }
 
     /// From what the portal says of its stream (`position` and `size` are optional there), and the layout when known.
@@ -47,18 +90,30 @@ impl Geometry {
         Geometry {
             area,
             layout: layout.unwrap_or(area),
+            picture: WHOLE,
+        }
+    }
+
+    /// A monitor at `area` in a layout spanning `layout` (logical pixels).
+    pub fn of_monitor(area: Rect, layout: Rect) -> Self {
+        Geometry {
+            area,
+            layout,
+            picture: WHOLE,
         }
     }
 
     /// Logical pixels inside the stream, for the portal's Notify*Absolute and NotifyTouch* calls.
     pub fn stream_point(&self, x: f64, y: f64) -> (f64, f64) {
-        (clamp(x) * self.area.w, clamp(y) * self.area.h)
+        let (x, y) = self.inside(x, y);
+        (x * self.area.w, y * self.area.h)
     }
 
     /// A fraction of the whole desktop, for an absolute uinput device (compositors map those to every output).
     pub fn layout_fraction(&self, x: f64, y: f64) -> (f64, f64) {
-        let gx = self.area.x + clamp(x) * self.area.w;
-        let gy = self.area.y + clamp(y) * self.area.h;
+        let (x, y) = self.inside(x, y);
+        let gx = self.area.x + x * self.area.w;
+        let gy = self.area.y + y * self.area.h;
         (
             clamp((gx - self.layout.x) / self.layout.w),
             clamp((gy - self.layout.y) / self.layout.h),
@@ -115,12 +170,50 @@ pub fn niri_geometry(outputs: &serde_json::Value, name: &str) -> Option<Geometry
             h: h as f64,
         },
         layout: bounding(&all)?,
+        picture: WHOLE,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_screen_fitted_with_bars_maps_points_of_its_picture_only() {
+        let near = |a: (f64, f64), b: (f64, f64)| {
+            assert!(
+                (a.0 - b.0).abs() < 1e-6 && (a.1 - b.1).abs() < 1e-6,
+                "{a:?} != {b:?}"
+            )
+        };
+        // 1920x1200 fitted into 1920x1080: 1728x1080 in the middle, 96 px bars left and right.
+        let g = Geometry::alone(1920.0, 1200.0).fitted((1920, 1080), (1920, 1200));
+        let bar = 96.0 / 1920.0;
+        near(g.stream_point(bar, 0.0), (0.0, 0.0));
+        near(g.stream_point(1.0 - bar, 1.0), (1920.0, 1200.0));
+        near(g.stream_point(0.5, 0.5), (960.0, 600.0));
+        near(g.stream_point(0.0, 0.5), (0.0, 600.0)); // a touch on the bar is the edge
+                                                      // The same shape: nothing changes.
+        let same = Geometry::alone(1920.0, 1200.0).fitted((1920, 1200), (1920, 1200));
+        near(same.stream_point(0.25, 0.75), (480.0, 900.0));
+        // On a monitor of a larger layout, the uinput fraction.
+        let m = Geometry::of_monitor(
+            Rect {
+                x: 1920.0,
+                y: 0.0,
+                w: 1920.0,
+                h: 1200.0,
+            },
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 3840.0,
+                h: 1200.0,
+            },
+        )
+        .fitted((1920, 1080), (1920, 1200));
+        near(m.layout_fraction(bar, 0.0), (0.5, 0.0));
+    }
 
     #[test]
     fn niri_outputs_give_the_virtual_output_and_the_layout() {
