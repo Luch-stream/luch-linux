@@ -4,13 +4,14 @@ An AirPlay 2 speaker or TV, an Apple TV, a HomePod, a Mac with "AirPlay Receiver
 lists them with the other TVs (`kind` `airplay`) and
 
 - shows this screen with its sound on an Apple TV or an AirPlay 2 TV (`Mirror(id, "fast"|"monitor"|"window"|...)`,
-  `luchctl mirror <r>`, the GNOME menu): [The screen](#the-screen);
+  `luchctl mirror <r>`, the GNOME menu): [The screen](#the-screen); on an older receiver that mirrors only with
+  FairPlay (an Apple TV 3, a projector's AirPlay receiver, UxPlay) too: [FairPlay](#fairplay-the-old-way);
 - plays a video, a song or a link there, the TV fetching it itself (`Cast`, `luchctl cast <r> film.mp4`):
   [Videos and photos by link](#videos-and-photos-by-link);
 - plays this computer's sound on any of them, alone or several in step, with or without a Luch receiver
   (`Mirror(id, "audio")`, `MirrorGroup`): the rest of this page.
 
-What needs Apple's FairPlay, and so is not done: [FairPlay](#fairplay-what-is-not-done-and-why).
+How the old receivers are reached, and what of FairPlay is left out: [FairPlay](#fairplay-the-old-way).
 
 This page says how AirPlay works as the open implementations do it, what luchd implements and why, and what is left.
 
@@ -146,7 +147,7 @@ answers on UDP 319 and 320, ports only root (or `CAP_NET_BIND_SERVICE`) may open
 | Apple TV (tvOS) | both; flags 0x200 or 0x8 | a code after `/pair-pin-start`, unless "Allow access: everyone" | the code is 4 digits on the TV |
 | Mac, "AirPlay Receiver" (macOS 12+) | both; flags 0x204 | "Allow AirPlay for": *Current User*: only devices of the same Apple account, anything else gets 403 on `/pair-setup` (its log: "Unverified RTSP request denied"); *Anyone on the Same Network* / *Everyone*: transient; "Require password": the password | |
 | AirPort Express 1, older AV receivers, shairport-sync classic | `_raop._tcp` only | none, or an RAOP password | `et=0,1`; an AirPort wants `auth-setup` |
-| A receiver app on an Android TV or a projector (AirPlay 1, `AppleTV3,2`) | both, `_airplay._tcp` without `deviceid`; no HomeKit bits | none | `et=0,3,5`: sound as plain RAOP where the app takes it; its screen only by FairPlay (not ours), links and photos not offered (luchd plays them through a HomeKit pairing only). XGIMI's (AirTunes/220.68, Horizon 20 Pro on Android 14) takes no plain RAOP although it lists `et=0`: an AirPlay 1 SETUP gets 200 with no `Transport`, a plist SETUP without FairPlay's `ekey`/`eiv` gets "RAOP not initialized" (its log, 2026-12-04); luchd says so and points to its Cast or DLNA way |
+| A receiver app on an Android TV or a projector (AirPlay 1, `AppleTV3,2`) | both, `_airplay._tcp` without `deviceid`; no HomeKit bits | the raw one (feature 27), none without it | `et=0,3,5`: screen and sound the old way, keyed by FairPlay, on its `_raop._tcp` port ([FairPlay](#fairplay-the-old-way)); links and photos not offered (luchd plays them through a HomeKit pairing only). XGIMI's (AirTunes/220.68, MoGo 4, Horizon 20 Pro on Android 14) takes no plain RAOP although it lists `et=0`: an AirPlay 1 SETUP gets 200 with no `Transport`, a plist SETUP without FairPlay's `ekey`/`eiv` gets "RAOP not initialized" (its log, 2026-12-04) |
 | shairport-sync in AirPlay 2 mode | both | transient | takes PTP streams only: not reachable with NTP |
 
 ## What luchd does, and why
@@ -159,8 +160,10 @@ answers on UDP 319 and 320, ports only root (or `CAP_NET_BIND_SERVICE`) may open
   to the person as pairing (`PairChanged`, `Pair`), and the pairing made then is kept in
   `~/.config/luch/airplay.json` (0600) like the Luch receivers' pins. A pairing the device no longer takes is
   forgotten and the device asked as a stranger once more. A Mac that refuses is told in words, with the setting.
-- Not done: RSA-wrapped AES (`et=1` only: nothing current), FairPlay (`et=3`, `et=5`), ALAC (PCM is taken by all
-  of them), buffered streams (type 103) and PTP (a PTP clock on privileged ports, and seconds of latency), now
+- **The old way** (FairPlay) where a device has no HomeKit pairing but announces FairPlay SAP (feature 14) with its
+  screen: [FairPlay](#fairplay-the-old-way). Its sound goes that way too, also without the screen.
+- Not done: RSA-wrapped AES (`et=1` only: nothing current), FairPlay for AirPlay 1's RAOP (`ANNOUNCE` with
+  `fpaeskey`), ALAC beyond verbatim frames (PCM is taken by all the others), buffered streams (type 103) and PTP (a PTP clock on privileged ports, and seconds of latency), now
   playing and artwork.
 - The sound: the default output's monitor, as for the audio-only show to a Luch receiver, this computer silent
   meanwhile when `LocalAudio` is off. Each frame plays `LUCH_AIRPLAY_DELAY_MS` (500 ms) after it was heard here.
@@ -170,7 +173,7 @@ answers on UDP 319 and 320, ports only root (or `CAP_NET_BIND_SERVICE`) may open
 ## Code and tests
 
 `luchd/src/airplay/`: `plist.rs` (binary property lists), `tlv.rs`, `srp.rs`, `hap.rs` (pairings and the sealed
-channel), `md5.rs` (the digest), `rtsp.rs`, `rtp.rs` (packets, the clock, when each frame was heard), `session.rs`
+channel, the old raw pairing), `fairplay.rs` (FairPlay SAP, the sender's side, and the old way's AES), `md5.rs` (the digest), `rtsp.rs`, `rtp.rs` (packets, the clock, when each frame was heard), `session.rs`
 (the session, both protocols), `capture.rs` (GStreamer), `group.rs` (a speaker of an in-step group), `mod.rs`
 (announcements, what is kept), `fake.rs` (a fake receiver) and `tests.rs`.
 
@@ -331,20 +334,61 @@ Chromecast or a DLNA TV does:
   `photo_index`; `media_cmd` `{"do":"photo_index","index":n}`, `next` and `prev` turn to another photo of the
   `Cast`. Needs GStreamer's base and good plugins (`decodebin`, `videoflip`, `videoscale`).
 
-## FairPlay: what is not done, and why
+## FairPlay: the old way
 
-FairPlay is Apple's DRM. Its key exchange (`/fp-setup`) runs Apple's obfuscated code and tables; the open
-implementations carry those tables copied from Apple's binaries. Luch does not, for the licence and the law, and does
-not need them where the HomeKit pairing is there: the picture's key then comes from the pairing.
+Devices that pair only the old way (no HomeKit bits 38/43/46/48) want the stream's AES key wrapped by FairPlay SAP:
+an Apple TV 3, UxPlay, AirServer and similar receiver apps, the AirPlay receiver of XGIMI's projectors, likely Roku.
+luchd does it as Apple's senders do, with FairPlay SAP's sender side ported from doubletake
+(github.com/omarroth/doubletake, `internal/airplay/fairplay*.go`, LGPL-3.0-or-later, Omar Roth), which rests on the
+reverse engineering behind UxPlay and the projects before it. `fairplay.rs` says so at its top; its tests are
+doubletake's vectors, byte for byte (the SAP hash, the messages, the key wrapping, the tables' checksum), and its
+receiver's side (doubletake's `receiver_fairplay.go`, test-only) checks a session end to end.
+
+Where: a device without the HomeKit bits that announces screen mirroring (7) and FairPlay SAP (14), in
+`_airplay._tcp` or `_raop._tcp`'s `ft`; where `_raop._tcp` is there, its `et` has 3 and it asks for no password
+(a password the old way is not done: such a device keeps plain RAOP for its sound). `luchctl list` shows it with
+`mirror`, `audio`, `volume`; links and photos are not offered. Apple TVs, Macs, LG, Samsung and the rest with
+HomeKit pairing go on as before.
+
+The session (session.rs `legacy_link`, screen.rs), in order:
+
+1. `GET /info` on the `_raop._tcp` port. XGIMI's projectors announce `_airplay._tcp` on 7000 and `_raop._tcp` on
+   7001: 7000 is AirPlay 1's web server (a bare 200 with no `CSeq` to anything; `/server-info` and `/photo` answer
+   200, but a photo `PUT` there did not show), the RTSP is on 7001. luchd goes to the `_raop._tcp` port and says so
+   in words when it got a web server's answer. An Apple TV 3 has one port for both.
+2. With feature 27, the raw pairing: `POST /pair-setup` with a fresh Ed25519 key (32 bytes back), `POST /pair-verify`
+   twice (`X-Apple-PD: 1`): X25519, the signatures under AES-128-CTR keyed by SHA-512 of the secret. The RTSP stays
+   plain; the secret only keys the stream.
+3. `POST /fp-setup` twice (`X-Apple-ET: 32`): m1 16 bytes, m2 142; m3 164 bytes, m4 32 (checked against m3).
+4. `SETUP` of the session: a random 16-byte key wrapped into `ekey` (72 bytes), `eiv`, `et` 32 at its root,
+   `timingProtocol` NTP; the answer has `eventPort` (events plain) and `timingPort` (luchd asks its clock). The key
+   the device decrypts with is SHA-512(key || X25519 secret), first 16 bytes, after the raw pairing; the key itself
+   without one.
+5. `RECORD`, then the streams' `SETUP`s as for AirPlay 2, but no `shk` (the session's key keys them) and `eiv` as the
+   picture's `shiv`:
+   - sound: type 96, `ct` 2, `audioFormat` 0x40000 (ALAC 352/44100), verbatim ALAC frames; each packet's whole
+     16-byte blocks under AES-128-CBC from `eiv` afresh, the rest plain; syncs (0x80 0xd4) on the control port, the
+     device's timing requests answered;
+   - picture: type 110, H.264 over TCP, the frames under one AES-128-CTR keystream that goes on from frame to frame,
+     key and IV SHA-512("AirPlayStreamKey" / "AirPlayStreamIV" + `streamConnectionID` in decimal || key), first 16
+     bytes; the header's length is the plain one.
+
+Sound alone (`luchctl mirror <r> audio`) is the same without the picture: the session's `SETUP`, `RECORD`, the
+sound's `SETUP`. On XGIMI's MoGo 4 (AirTunes/220.68, `AppleTV3,2`) this sequence, by hand, gave picture and sound,
+the sound about 285 ms behind (2026-12-04).
+
+The fake receiver (`fake.rs`, `Config::old_way`) does the receiver's side: the raw pairing with its checks,
+`/fp-setup` with its own SAP, `ekey` opened (its HMAC checked) and hashed as UxPlay does, the sound opened with
+AES-CBC and the picture with AES-CTR. `tests.rs` mirrors to it with and without the raw pairing and compares what it
+opened with what was sent.
+
+Not done: FairPlay for AirPlay 1's `ANNOUNCE` (`et=3` with `fpaeskey`), a password or PIN the old way, links and
+photos the old way (AirPlay 1's `/play` and `/photo` on the web server port), the DRM side of FairPlay (protected
+media keys).
 
 - **Mirror without FairPlay**: Apple TVs on tvOS 26 (feature 14 set, yet they mirror with no `/fp-setup` after a
   HomeKit pairing), LG, Samsung, Sony, Vizio TVs with Apple's receiver SDK (feature 14 clear, `/fp-setup` answers
   404), a Mac with "AirPlay Receiver" set to "Everyone on the same network".
-- **Need FairPlay** (luchd says so in words: "it mirrors only with Apple's FairPlay encryption ..., which is Apple's
-  own and which Luch does not do: its sound can still play here"): devices that pair only the old way, without the
-  HomeKit bits 38/43/46/48: an Apple TV 3, UxPlay, AirServer and similar receiver apps, and likely Roku. Their sound
-  still plays where AirPlay 1's plain sound is open; not on XGIMI's receiver, which wants FairPlay's key for the sound
-  too (luchd: "it takes AirPlay sound only with Apple's FairPlay encryption ...: use its Google Cast or DLNA way").
 - **Who may play**: a device whose "Allow access" is "Only people sharing this home" (`acl` 1) answers 403; luchd
   says to set it to "Everyone" or "Anyone on the same network" (Home app on iPhone: Home Settings, Speakers & TV;
   on the TV: its AirPlay settings).
@@ -383,4 +427,7 @@ Screen and links (nothing of this is checked on a device yet), the TV's volume a
 8. **The end's reason**: mirroring, then another phone takes the TV over, then the TV's remote ends it, then the TV
    is unplugged: `luchctl stats <tv>` after each shows `ended` (`receiver`, `receiver`, `gone`) and the words.
    `luchctl mirror <tv> window` and wait 30 s in the dialog before choosing: the picture still starts.
-9. Note every prompt, every refusal and its words, and the Mac's log for each.
+9. **A projector the old way** (XGIMI MoGo 4, the TV's volume 0-3%): `luchctl list` shows it as `airplay` with
+   `mirror`; `luchctl mirror <projector>` shows this screen, `luchctl stats <projector>`: `airplay-mirror`, pairing
+   `fairplay+pairing`; `luchctl stop <projector>`; `luchctl mirror <projector> audio` plays the sound alone.
+10. Note every prompt, every refusal and its words, and the Mac's log for each.

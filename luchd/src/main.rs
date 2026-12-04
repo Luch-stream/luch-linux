@@ -2164,6 +2164,13 @@ impl Luch {
             tv::Kind::Luch | tv::Kind::AirPlay | tv::Kind::Miracast => {}
         }
         let (session, mut states) = if d.kind == tv::Kind::AirPlay {
+            if matches!(&d.control, tv::Control::AirPlay(i) if i.old_way()) {
+                return Err(fdo::Error::NotSupported(format!(
+                    "{}: it takes links and photos only by AirPlay 1's web server, which Luch does not drive: \
+                     mirror the screen to it instead",
+                    d.name
+                )));
+            }
             // Its pairing is ours: a code or a password it asks for is told as for its sound.
             let (target, link) =
                 airplay_link(&self.st, conn, &d, &self.sender_id, &self.host).await?;
@@ -4043,7 +4050,8 @@ async fn open_airplay(
     };
     let target = airplay::target(d, info, sender_id, host).ok_or_else(|| {
         fdo::Error::NotSupported(format!(
-            "{} takes only FairPlay-encrypted sound, which is Apple's: it cannot play from here",
+            "{} takes only encrypted AirPlay 1 sound (RSA or FairPlay) and does not say it mirrors the FairPlay way: \
+             it cannot play from here",
             d.name
         ))
     })?;
@@ -4216,15 +4224,16 @@ async fn airplay_link(
     let mut target = airplay::target(d, info, sender_id, host).ok_or_else(|| {
         fdo::Error::NotSupported(format!("{}: {}", d.name, airplay::FAIRPLAY_WORDS))
     })?;
-    if target.proto != airplay::session::Proto::AirPlay2 {
+    if target.proto == airplay::session::Proto::Raop {
         return Err(fdo::Error::NotSupported(format!(
             "{}: {}",
             d.name,
             airplay::FAIRPLAY_WORDS
         )));
     }
-    // The screen and links go to the AirPlay 2 port even when its sound would go another way.
-    if let Some(a) = &info.ap2 {
+    // The screen and links go to the AirPlay 2 port even when its sound would go another way; the old way's to its
+    // RTSP port, which `way` chose.
+    if let (Some(a), airplay::session::Proto::AirPlay2) = (&info.ap2, target.proto) {
         target.addr = SocketAddr::new(d.address, a.port);
     }
     let dir = config_dir().map_err(|e| fdo::Error::Failed(e.to_string()))?;
@@ -4795,6 +4804,9 @@ async fn airplay_pair(
         }
         (None, airplay::session::Proto::Raop) => {
             airplay::save_password(&dir, &d.id, &d.name, code).map_err(|e| e.to_string())
+        }
+        (None, airplay::session::Proto::FairPlay) => {
+            Err("it pairs by itself for each session (the old way): nothing to type".into())
         }
     };
     let state = match &done {

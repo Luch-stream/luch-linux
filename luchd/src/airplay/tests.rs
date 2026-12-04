@@ -576,6 +576,237 @@ async fn the_screen_and_its_sound_reach_a_tv_as_tvpipe_describes() {
     assert_eq!(st["latency"], "normal");
 }
 
+// ---------- the old way, keyed by FairPlay, on a fake projector (UxPlay's receiver, XGIMI's facts) ----------
+
+fn projector(raw_pairing: bool) -> (fake::Config, u64) {
+    let cfg = fake::Config {
+        tv: true,
+        old_way: true,
+        raw_pairing,
+        lose: Some(3),
+        ..Default::default()
+    };
+    // XGIMI's _raop._tcp `ft`: no HomeKit, FairPlay SAP (14), the raw pairing (27) when it has it.
+    let mut f: u64 = 0x1E_527F_FFF7;
+    if raw_pairing {
+        f |= 1 << 27;
+    }
+    (cfg, f)
+}
+
+/// The requests of the old way's setup, in order, before the first SETUP.
+fn old_way_setup(l: &fake::Log) -> Vec<&str> {
+    l.requests
+        .iter()
+        .map(String::as_str)
+        .take_while(|r| !r.starts_with("SETUP"))
+        .collect()
+}
+
+#[tokio::test]
+async fn the_screen_and_its_sound_reach_a_projector_the_old_way() {
+    use super::screen::{Frame, Options, Screen};
+    let (cfg, features) = projector(true);
+    let f = Fake::start(cfg).await;
+    let mut t = target(f.addr, Proto::FairPlay);
+    t.features = features;
+    let link = session::link(&t, &Auth::None)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(link.how, "fairplay+pairing");
+    assert!(link.fair.is_some());
+    let o = Options {
+        latency: "normal".into(),
+        hevc: false,
+        size: None,
+        audio: true,
+    };
+    let s = Screen::start(&t, link, &o)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let (frames, frx) = mpsc::channel(4);
+    let (pcm, prx) = mpsc::channel(64);
+    let (asks, arx) = mpsc::channel(4);
+    let stats = session::Stats::default();
+    let run = tokio::spawn(s.run(frx, Some(prx), arx, || {}, stats.clone()));
+    for i in 0..20u8 {
+        frames
+            .send(Frame {
+                data: access_unit(i % 10 == 0, i + 1),
+                at: Instant::now(),
+            })
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            pcm.send(Chunk {
+                pcm: tone(352 * 3),
+                at: Instant::now(),
+                delay: None,
+            })
+            .await
+            .unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let (tx, rx) = oneshot::channel();
+    asks.send((Ask::Stop, tx)).await.unwrap();
+    rx.await.unwrap().unwrap();
+    assert_eq!(
+        run.await.unwrap(),
+        super::screen::End::new("sender", "stopped")
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let l = f.log.lock().unwrap();
+    // /info, the raw pairing, FairPlay's two steps; the RTSP never sealed (the fake checks).
+    assert_eq!(
+        old_way_setup(&l),
+        [
+            "GET /info",
+            "POST /pair-setup",
+            "POST /pair-verify",
+            "POST /pair-verify",
+            "POST /fp-setup",
+            "POST /fp-setup"
+        ]
+    );
+    assert!(l.raw_paired);
+    assert_eq!(l.fp_setups, 2);
+    // The session's SETUP carries our key wrapped by FairPlay; the fake took it out (its HMAC right) and hashed it
+    // with the pairing's secret.
+    let session = l.setup_session.as_ref().unwrap();
+    assert_eq!(
+        session
+            .get("ekey")
+            .and_then(|v| v.as_data())
+            .map(<[u8]>::len),
+        Some(72)
+    );
+    assert_eq!(
+        session
+            .get("eiv")
+            .and_then(|v| v.as_data())
+            .map(<[u8]>::len),
+        Some(16)
+    );
+    assert_eq!(session.get("et").and_then(|v| v.as_u64()), Some(32));
+    assert_eq!(
+        session
+            .get("isScreenMirroringSession")
+            .and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    assert!(l.fair.is_some());
+    let stream = l.setup_stream.as_ref().unwrap();
+    let st = &stream.get("streams").and_then(|s| s.as_array()).unwrap()[0];
+    assert!(st.get("shk").is_none(), "no key on the plain connection");
+    // Every frame opened with the stream's AES-CTR: its units as the encoder gave them, IDRs marked.
+    assert!(l.bad_frames.is_empty(), "{:?}", l.bad_frames);
+    assert_eq!(l.codec_packets.len(), 1);
+    assert_eq!(l.frames.len(), 20);
+    for (i, (h, au)) in l.frames.iter().enumerate() {
+        let idr = i % 10 == 0;
+        assert_eq!(h[5] == 0x10, idr, "frame {i}");
+        assert_eq!(
+            u32::from_le_bytes(h[..4].try_into().unwrap()) as usize,
+            au.len()
+        );
+        let nal = if idr { 0x65 } else { 0x41 };
+        assert_eq!(au[..5], [0, 0, 0, 4, nal], "frame {i}");
+        assert_eq!(au[au.len() - 1], i as u8 + 1, "frame {i}");
+    }
+    // The sound opened with AES-CBC and eiv: ALAC frames, the whole of each.
+    assert!(l.audio.len() >= 15, "{} sound packets", l.audio.len());
+    assert!(l
+        .audio
+        .values()
+        .all(|(_, p)| p.len() == 1416 && p[..3] == [0x20, 0x00, 0x12]));
+    let expected = super::screen::alac_verbatim(&tone(352));
+    assert!(l.audio.values().any(|(_, p)| *p == expected));
+    assert_eq!(l.bad_packets, 0);
+    assert!(!l.syncs.is_empty());
+    assert_eq!(l.resent.len(), 1);
+    assert!(l.timing_answered >= 3);
+    // The events came plain.
+    assert!(l.event_answered);
+}
+
+#[tokio::test]
+async fn sound_alone_goes_the_old_way_to_a_projector_without_the_raw_pairing() {
+    let (cfg, features) = projector(false);
+    let f = Fake::start(cfg).await;
+    let mut t = target(f.addr, Proto::FairPlay);
+    t.features = features;
+    let o = Options {
+        delay: Duration::from_millis(300),
+        volume: None,
+    };
+    let s = Session::start(&t, &Auth::None, &o)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(s.how, "fairplay");
+    let p = play(s);
+    let tn = tone(352 * 40);
+    p.feed(&tn).await;
+    until(&f, "40 packets", |l| l.audio.len() >= 40).await;
+    assert_eq!(p.ask(Ask::Stop).await.unwrap(), serde_json::json!({}));
+    assert_eq!(p.run.await.unwrap(), "stopped");
+    let l = f.log.lock().unwrap();
+    // No pair-setup or pair-verify without feature 27: the key from ekey is used as it is.
+    assert_eq!(
+        old_way_setup(&l),
+        ["GET /info", "POST /fp-setup", "POST /fp-setup"]
+    );
+    assert!(!l.raw_paired);
+    let session = l.setup_session.as_ref().unwrap();
+    assert!(session.get("ekey").is_some() && session.get("eiv").is_some());
+    let stream = l.setup_stream.as_ref().unwrap();
+    let st = &stream.get("streams").and_then(|s| s.as_array()).unwrap()[0];
+    assert_eq!(
+        st.get("audioFormat").and_then(|v| v.as_u64()),
+        Some(0x40000)
+    );
+    assert!(st.get("shk").is_none());
+    // Each packet opened to the verbatim ALAC of its 352 frames, in order, the lost one sent again.
+    let seqs: Vec<u16> = l.audio.keys().copied().collect();
+    let start = seqs[0];
+    for (i, seq) in seqs.iter().take(40).enumerate() {
+        assert_eq!(*seq, start.wrapping_add(i as u16));
+        let want = super::screen::alac_verbatim(&tn[i * 1408..(i + 1) * 1408]);
+        assert_eq!(l.audio[seq].1, want, "packet {i}");
+    }
+    assert_eq!(l.bad_packets, 0);
+    assert_eq!(l.resent.len(), 1);
+    assert!(l.teardown);
+}
+
+#[tokio::test]
+async fn an_old_way_port_that_answers_as_a_web_server_is_told_apart() {
+    // XGIMI's port 7000: a bare 200 to anything, no CSeq.
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut s, _) = l.accept().await.unwrap();
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = s.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+            let _ = s
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await;
+        }
+    });
+    let t = target(addr, Proto::FairPlay);
+    let e = match session::link(&t, &Auth::None).await {
+        Ok(_) => panic!("linked to a web server"),
+        Err(e) => e.to_string(),
+    };
+    assert!(e.contains("AirPlay 1's web server"), "{e}");
+}
+
 #[tokio::test]
 async fn a_tv_that_pairs_only_the_old_way_is_told_it_needs_fairplay() {
     use super::Info;
@@ -602,6 +833,18 @@ async fn a_tv_that_pairs_only_the_old_way_is_told_it_needs_fairplay() {
     };
     assert_eq!(new.no_screen(), None);
     assert!(new.can().contains(&"mirror"));
+    // With FairPlay SAP (14), the old way Luch mirrors.
+    let fair = Info {
+        ap2: Some(a(1 << 7 | 1 << 9 | 1 << 14)),
+        raop: None,
+        ifname: String::new(),
+    };
+    assert_eq!(fair.no_screen(), None);
+    assert!(fair.can().contains(&"mirror"));
+    assert_eq!(
+        fair.way().map(|w| (w.0, w.1)),
+        Some((Proto::FairPlay, 7000))
+    );
 }
 
 #[tokio::test]

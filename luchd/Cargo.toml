@@ -27,6 +27,8 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 rcgen = "0.13.2"
 # Pairing (pair.rs) and sealed media (mirror.rs): the crypto rustls already uses.
 ring = "0.17"
+# Apple's older AirPlay (airplay/fairplay.rs): AES-128 for the FairPlay key, the picture (CTR) and the sound (CBC).
+aes = "0.8"
 # AirPlay's SRP pairing (airplay/srp.rs): 3072-bit arithmetic, pure Rust.
 num-bigint = "0.4"
 base64 = "0.22"

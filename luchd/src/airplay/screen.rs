@@ -11,9 +11,12 @@
 //!    (`DataStream-Salt<id>`), the header as AAD, and a heartbeat each second; `POST /feedback` every 2 s;
 //! 5. the sound as RTP to the device's data port, sealed like AirPlay 2 audio, with a sync each second.
 //!
-//! No FairPlay: with the HomeKit pairing the picture's key comes from the pairing, and an Apple TV 4K (tvOS 26), LG
-//! and Samsung TVs take it so (tvpipe's measurements). Devices that pair only the old way need FairPlay and are told
-//! so (mod.rs `FAIRPLAY_WORDS`).
+//! With the HomeKit pairing the picture's key comes from the pairing, and an Apple TV 4K (tvOS 26), LG and Samsung TVs
+//! take it so (tvpipe's measurements). Devices of the old way (an Apple TV 3, a projector's AirPlay receiver: no HomeKit
+//! pairing, FairPlay SAP announced) get the same session with what FairPlay gave (session.rs `legacy_link`): the RTSP
+//! plain, `ekey`, `eiv` and `et` 32 at the session's root, no `shk` in the sound's descriptor, `eiv` as the picture's
+//! `shiv`; the sound's packets under AES-128-CBC, the frames under one AES-128-CTR keystream (fairplay.rs), the
+//! sequence doubletake's sender uses and UxPlay's receiver takes.
 //!
 //! Timing is NTP: the device asks our clock on our timing port, and every picture and sound is stamped with the
 //! moment it was captured on that clock plus the lead of the latency profile (`Latency`).
@@ -36,7 +39,7 @@ use tokio::{
 };
 
 use super::{
-    hap,
+    fairplay, hap,
     plist::{self, Plist},
     rtp, rtsp,
     session::{self, Ask, Asks, Chunk, Events, Fail, Link, Stats, Target},
@@ -239,6 +242,31 @@ pub fn picture_key(secret: &[u8], stream_id: u64) -> [u8; 32] {
         "DataStream-Output-Encryption-Key",
         secret,
     )
+}
+
+/// A frame of the old way: its header (the plain length) and the access unit under the stream's AES-CTR, which goes on
+/// from frame to frame.
+pub fn ctr_frame(ctr: &mut fairplay::Ctr, idr: bool, time: u64, plain: &[u8]) -> Vec<u8> {
+    let mut out = frame_header(plain.len(), idr, time).to_vec();
+    let at = out.len();
+    out.extend_from_slice(plain);
+    ctr.apply(&mut out[at..]);
+    out
+}
+
+/// How a session's frames are keyed: from the pairing (ChaCha20-Poly1305), or the old way (AES-CTR of FairPlay's key).
+pub enum Sealer {
+    Pairing(FrameSeal),
+    FairPlay(Box<fairplay::Ctr>),
+}
+
+impl Sealer {
+    pub fn frame(&mut self, idr: bool, time: u64, plain: &[u8]) -> Vec<u8> {
+        match self {
+            Sealer::Pairing(s) => s.frame(idr, time, plain),
+            Sealer::FairPlay(c) => ctr_frame(c, idr, time, plain),
+        }
+    }
 }
 
 /// Seals frames: ChaCha20-Poly1305, the nonce a counter of frames from 0, the header (with the sealed length) as AAD.
@@ -517,6 +545,25 @@ pub fn audio_packet(seq: u16, rtptime: u32, payload: &[u8], key: &[u8; 32], n: u
     p
 }
 
+/// A sound packet of the old way: the same header, the payload's whole 16-byte blocks under AES-128-CBC from `iv`
+/// (afresh for each packet), the rest as it is.
+pub fn legacy_audio_packet(
+    seq: u16,
+    rtptime: u32,
+    payload: &[u8],
+    key: &[u8; 16],
+    iv: &[u8; 16],
+) -> Vec<u8> {
+    let mut p = vec![0x80, 0x60];
+    p.extend_from_slice(&seq.to_be_bytes());
+    p.extend_from_slice(&rtptime.to_be_bytes());
+    p.extend_from_slice(&[0; 4]);
+    let at = p.len();
+    p.extend_from_slice(payload);
+    fairplay::cbc_encrypt(key, iv, &mut p[at..]);
+    p
+}
+
 /// The NTP sync of a mirroring session (tvpipe §8.5): sample `rtp_play` (= `rtp_now` less the lead) is heard at `ntp`.
 pub fn sync(first: bool, rtp_play: u32, ntp: u64, rtp_now: u32) -> [u8; 20] {
     let mut p = [0u8; 20];
@@ -668,12 +715,20 @@ pub struct Options {
     pub audio: bool,
 }
 
+/// How the sound's packets are keyed.
+enum AudioKey {
+    /// Ours, in `shk` (ChaCha20-Poly1305).
+    Pairing([u8; 32]),
+    /// The old way: FairPlay's key and `eiv` (AES-128-CBC).
+    FairPlay([u8; 16], [u8; 16]),
+}
+
 /// The sound's side of a session: its sockets and key.
 struct Audio {
     data: UdpSocket,
     control: UdpSocket,
     their_control: SocketAddr,
-    key: [u8; 32],
+    key: AudioKey,
     sound: Sound,
 }
 
@@ -687,7 +742,8 @@ pub struct Screen {
     audio: Option<Audio>,
     timing: UdpSocket,
     clock: rtp::Clock,
-    key: [u8; 32],
+    /// The picture's sealing, taken by `run`.
+    sealer: Option<Sealer>,
     pub canvas: Canvas,
     pub size: (u32, u32),
     pub codec: Codec,
@@ -733,7 +789,10 @@ impl Screen {
             secret,
             info,
             how,
+            fair,
         } = link;
+        // The events come sealed with the pairing's secret, the old way plain.
+        let ev_secret = fair.is_none().then_some(&secret[..]);
         let features = info
             .get("features")
             .and_then(Plist::as_bits)
@@ -785,6 +844,10 @@ impl Screen {
                 d.push(("updateSessionRequest".into(), false.into()));
                 d.push(("combinedGetInfoWithControlSetup".into(), true.into()));
             }
+            // The old way: our key, wrapped by FairPlay, at the root of the SETUP that makes the session.
+            if let Some(f) = &fair {
+                d.extend(f.root());
+            }
             d
         };
         // 1. The session (control first; a device that refuses it wants it with the sound's SETUP).
@@ -811,7 +874,7 @@ impl Screen {
             said = SessionAnswer::of(p);
         }
         if let Some(port) = said.events {
-            events = Events::connect(&c, port, &secret, t).await;
+            events = Events::connect(&c, port, ev_secret, t).await;
         }
         // 2. The screen: in the SETUP's answer, else from /info now that a session exists.
         let mut screen_info = first
@@ -861,8 +924,11 @@ impl Screen {
                 ),
                 ("latencyMax".into(), lead.into()),
                 ("redundantAudio".into(), 2u64.into()),
-                ("shk".into(), Plist::Data(akey.to_vec())),
             ];
+            // The old way keys the sound with the session's key (`ekey`): no key of its own.
+            if fair.is_none() {
+                d.push(("shk".into(), Plist::Data(akey.to_vec())));
+            }
             if layout_s {
                 d.push(("isMedia".into(), false.into()));
                 d.push(("supportsDynamicStreamID".into(), true.into()));
@@ -930,7 +996,7 @@ impl Screen {
             said = SessionAnswer::of(&answer);
             record_pending = !said.skip_record;
             if let Some(port) = said.events {
-                events = Events::connect(&c, port, &secret, t).await;
+                events = Events::connect(&c, port, ev_secret, t).await;
             }
             screen_info = refresh_info(&mut c, t).await?;
         }
@@ -962,7 +1028,10 @@ impl Screen {
                     data,
                     control,
                     their_control: SocketAddr::new(peer.ip(), cp),
-                    key: akey,
+                    key: match &fair {
+                        Some(f) => AudioKey::FairPlay(f.key, f.eiv),
+                        None => AudioKey::Pairing(akey),
+                    },
                     sound,
                 })
             }
@@ -976,27 +1045,37 @@ impl Screen {
             _ => None,
         };
         // 5. The picture: its placeholders `shk` and `shiv` are the control keys' first bytes (nothing is keyed by
-        // them without FairPlay); its key comes from the pairing.
+        // them without FairPlay); its key comes from the pairing. The old way: `eiv` as `shiv`, no `shk` (it would
+        // show the key on the plain connection); the key comes from the session's.
         let ck = |info: &str| hap::derive("Control-Salt", info, &secret)[..16].to_vec();
-        let video = Plist::dict([(
-            "streams",
-            Plist::Array(vec![Plist::dict([
-                ("type", 110u64.into()),
-                ("streamConnectionID", video_id.into()),
-                ("latencyMs", (latency.video_ms as u64).into()),
-                (
-                    "timestampInfo",
-                    Plist::Array(
-                        ["SubSu", "BePxT", "AfPxT", "BefEn", "EmEnc"]
-                            .iter()
-                            .map(|n| Plist::dict([("name", (*n).into())]))
-                            .collect(),
-                    ),
+        let mut vd = vec![
+            ("type".to_string(), Plist::from(110u64)),
+            ("streamConnectionID".into(), video_id.into()),
+            ("latencyMs".into(), (latency.video_ms as u64).into()),
+            (
+                "timestampInfo".into(),
+                Plist::Array(
+                    ["SubSu", "BePxT", "AfPxT", "BefEn", "EmEnc"]
+                        .iter()
+                        .map(|n| Plist::dict([("name", (*n).into())]))
+                        .collect(),
                 ),
-                ("shk", Plist::Data(ck("Control-Write-Encryption-Key"))),
-                ("shiv", Plist::Data(ck("Control-Read-Encryption-Key"))),
-            ])]),
-        )]);
+            ),
+        ];
+        match &fair {
+            Some(f) => vd.push(("shiv".into(), Plist::Data(f.eiv.to_vec()))),
+            None => {
+                vd.push((
+                    "shk".into(),
+                    Plist::Data(ck("Control-Write-Encryption-Key")),
+                ));
+                vd.push((
+                    "shiv".into(),
+                    Plist::Data(ck("Control-Read-Encryption-Key")),
+                ));
+            }
+        }
+        let video = Plist::dict([("streams", Plist::Array(vec![Plist::Dict(vd)]))]);
         let r = c
             .request(
                 "SETUP",
@@ -1025,7 +1104,7 @@ impl Screen {
                 .and_then(Plist::as_u64)
                 .filter(|p| *p > 0)
             {
-                events = Events::connect(&c, port as u16, &secret, t).await;
+                events = Events::connect(&c, port as u16, ev_secret, t).await;
             }
         }
         let data = data_connection(SocketAddr::new(peer.ip(), data_port as u16), t).await?;
@@ -1050,7 +1129,13 @@ impl Screen {
             audio,
             timing,
             clock: rtp::Clock::new(),
-            key: picture_key(&secret, video_id),
+            sealer: Some(match &fair {
+                Some(f) => {
+                    let (key, iv) = fairplay::video_keys(&f.key, video_id);
+                    Sealer::FairPlay(Box::new(fairplay::Ctr::new(&key, &iv)))
+                }
+                None => Sealer::Pairing(FrameSeal::new(picture_key(&secret, video_id))),
+            }),
             canvas,
             size,
             codec,
@@ -1080,15 +1165,7 @@ impl Screen {
     /// Receivers of the AirServer kind want the sender to start the clock exchange: three requests to their port.
     async fn ask_their_clock(&self, port: u16) {
         let to = SocketAddr::new(self.rtsp.peer.ip(), port);
-        for seq in 1..=3u16 {
-            let mut req = [0u8; 32];
-            req[0] = 0x80;
-            req[1] = 0xd2;
-            req[2..4].copy_from_slice(&seq.to_be_bytes());
-            req[24..32].copy_from_slice(&self.clock.now().to_be_bytes());
-            let _ = self.timing.send_to(&req, to).await;
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+        session::ask_clock(&self.timing, to, &self.clock).await;
     }
 
     async fn set_volume(&mut self, db: f64) -> Result<(), Fail> {
@@ -1184,7 +1261,9 @@ impl Screen {
             })
         };
         let mut packer = Packer::new(self.codec, self.size);
-        let mut seal = FrameSeal::new(self.key);
+        let Some(mut seal) = self.sealer.take() else {
+            return End::new("error", "the session ran already");
+        };
         let lead = Duration::from_millis(self.latency.video_ms as u64);
         let mut last_time = 0u64;
         let mut started: Option<Instant> = None;
@@ -1610,13 +1689,18 @@ impl SoundOut {
                 self.sync(a, clock, l, true);
             }
             let seq = (self.packets as u16).wrapping_add(1);
-            let p = audio_packet(
-                seq,
-                Self::rtp(self.packed),
-                &a.sound.payload(&pcm),
-                &a.key,
-                self.sealed,
-            );
+            let p = match &a.key {
+                AudioKey::Pairing(k) => audio_packet(
+                    seq,
+                    Self::rtp(self.packed),
+                    &a.sound.payload(&pcm),
+                    k,
+                    self.sealed,
+                ),
+                AudioKey::FairPlay(k, iv) => {
+                    legacy_audio_packet(seq, Self::rtp(self.packed), &a.sound.payload(&pcm), k, iv)
+                }
+            };
             self.sealed += 1;
             let _ = a.data.try_send(&p);
             self.kept.push_back((seq, p));
