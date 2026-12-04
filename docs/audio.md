@@ -127,6 +127,22 @@ AudioWorklet). It is the same as the Android receiver's group playout (`AudioPla
   more, and every jump is a cross-fade from the sound's continuation, as ALVR's playout does them (it fades out on an
   underrun, fades in after, and cross-fades an overflow's drain). Before, a start after a run dry faded in over what
   was left of a packet (a few samples, sometimes: a click), and skips faded over 3 ms.
+- **Just after a start** (less than 40 ms of real sound, or a packet, since the sound began) a stall fades out rather
+  than being stretched: the history is then the decoder's first milliseconds and the fade in, and a stretch from it
+  repeated a step every period (-17 dB on a real run) or played it back and forth.
+- **Real runs** (December 2026, 150 s each, a 997 Hz tone, the receiver's WAV through `luch-latency tone`; delay is
+  arrival to the device's buffer, median and p99 of the receiver's 2 s figures):
+
+  | Sender → receiver | Sound | Held (before) p50 / p99 | Now p50 / p99 | Clicks held / now | Gaps now (all soft) |
+  |---|---|---|---|---|---|
+  | Mac (AWDL on) → Linux laptop, 2 runs each | Opus 5 ms, copies | 249 / 268 ms | 52 / 162 ms | 0 / 0 | 20 |
+  | the same | PCM | 235 / 256 ms | 40 / 109 ms | 2 / 0 | 12 |
+  | the same, 2 runs before the start fix | Opus 20, 10, 5 ms, PCM | 187 to 269 ms | 47 to 62 ms | 83 / 10 | 57 of 59 soft |
+  | Linux laptop (luchd) → luch-recv on the Mac, 2 runs each | Opus 5 ms | 55 / 91 ms | 39 / 80 ms | 5 / 0 | 0 |
+  | the same | PCM | 69 / 233 ms | 39 / 82 ms | 2 / 0 | 0 |
+
+  Pings over the same Wi-Fi meanwhile: p95 7 to 69 ms, up to 395 ms. The laptop sending (no AWDL on its side) had no
+  long stall: nothing ran dry. The Mac's runs dry at its 150 ms and longer stalls, softly.
 - **Mac Wi-Fi, simulated** (`playout::tests::wifi_table`, 150 s, two seeds; arrival to the device, the device's own
   buffer not counted): 5, 10 and 20 ms Opus, with copies and without, and PCM all play with no click, 8 to 11 gaps,
   all soft (the 150 to 250 ms stalls), at a p50 of 39 to 52 ms and a p99 of 65 to 72 ms. The hold played at
