@@ -773,8 +773,11 @@ async fn a_lost_sound_frame_is_played_from_its_copy() {
     let n = |k: &str| a[k].as_u64().unwrap();
     // The first loss may come before the sound starts (it is measured for 300 ms first).
     assert!(n("repaired") >= lost - 1, "{s}");
-    // Nothing concealed but the stream's end: 40 ms before it fades out.
-    assert!(n("plc") <= 8 * n("underruns"), "{s}");
+    // Nothing concealed but the stream's end (up to 90 ms, before it fades out). The sound may be stretched by a
+    // period while the lost frame's turn comes before the packet with its copy (that frame is then repaired, not
+    // concealed): no more than once a loss. (Before December 2026 nothing was stretched, and 40 ms concealed.)
+    assert!(n("plc") - n("stretched") <= 18 * n("underruns"), "{s}");
+    assert!(n("stretched") <= lost, "{s}");
 }
 
 /// 20 ms Opus packets of a 997 Hz tone, as a Mac sends them (`frame_ms` 20), played by the model card in real
