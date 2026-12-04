@@ -151,10 +151,17 @@ impl Info {
 
     /// Why its screen cannot be shown from here, in words; None when it can.
     pub fn no_screen(&self) -> Option<String> {
-        let Some(a) = self.ap2.as_ref() else {
+        // Without its `_airplay._tcp` announcement, `_raop._tcp`'s `ft` tells the same bits.
+        let Some(a) = self.ap2.as_ref().or(self.raop.as_ref()) else {
             return Some("it is an AirPlay 1 speaker: it plays sound only".into());
         };
         let f = a.features;
+        if self.ap2.is_none() && !bit(f, F_SCREEN) {
+            return Some("it is an AirPlay 1 speaker: it plays sound only".into());
+        }
+        if self.ap2.is_none() && homekit(f) {
+            return Some("its AirPlay 2 announcement has not been heard yet: try again in a moment".into());
+        }
         if !bit(f, F_SCREEN) {
             return Some("it takes no screen mirroring, only sound".into());
         }
@@ -165,16 +172,20 @@ impl Info {
     }
 
     /// A device without a screen (a HomePod, an AirPort, an AirPlay speaker): its model says so, or it announces
-    /// neither video (bits 0, 49), photos (1) nor screen mirroring (7). It plays sound only.
+    /// neither video (bits 0, 49), photos (1) nor screen mirroring (7), in `_airplay._tcp` or else in `_raop._tcp`'s
+    /// `ft` (a TV seen by its RAOP announcement alone has a screen still). It plays sound only.
     pub fn speaker(&self, model: &str) -> bool {
         if model.starts_with("AudioAccessory") || model.starts_with("AirPort") {
             return true;
         }
-        let f = self.features();
-        self.ap2.is_none()
-            || ![F_VIDEO_V1, F_PHOTO, F_SCREEN, F_VIDEO_V2]
-                .iter()
-                .any(|b| bit(f, *b))
+        let f = self
+            .ap2
+            .as_ref()
+            .or(self.raop.as_ref())
+            .map_or(0, |a| a.features);
+        ![F_VIDEO_V1, F_PHOTO, F_SCREEN, F_VIDEO_V2]
+            .iter()
+            .any(|b| bit(f, *b))
     }
 
     /// The feature bits of its AirPlay 2 announcement.
@@ -663,6 +674,24 @@ mod discovery_tests {
             assert!(tvs.remove_airplay("airplay:0200005e1022", true));
             assert!(tvs.devices().is_empty());
         }
+    }
+
+    #[test]
+    fn a_tv_heard_by_raop_alone_still_has_a_screen() {
+        let (_, raop) = projector();
+        let d = from_raop(PROJECTOR_RAOP, "192.0.2.82", 7001, &raop, "wlan0").unwrap();
+        let crate::tv::Control::AirPlay(info) = &d.control else {
+            panic!()
+        };
+        assert!(!info.speaker(&d.model));
+        assert_eq!(info.no_screen().as_deref(), Some(FAIRPLAY_WORDS));
+        // An AirPort Express says nothing of video: a speaker.
+        let old = txt(&[("et", "0,1"), ("am", "AirPort10,115")]);
+        let d = from_raop("0011223344AA@Kitchen", "192.0.2.9", 5000, &old, "eth0").unwrap();
+        let crate::tv::Control::AirPlay(info) = &d.control else {
+            panic!()
+        };
+        assert!(info.speaker(""));
     }
 
     #[test]
