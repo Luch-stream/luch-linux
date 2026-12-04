@@ -671,7 +671,7 @@ impl Session {
         }
         let tr = r.header("Transport").unwrap_or("").to_string();
         let data = rtsp::transport_option(&tr, "server_port")
-            .ok_or_else(|| Fail::Other("SETUP: no server port".into()))?;
+            .ok_or_else(|| Fail::Other(format!("SETUP: no server port in Transport \"{tr}\"")))?;
         let ctl = rtsp::transport_option(&tr, "control_port").unwrap_or(0);
         self.rtsp_session = r
             .header("Session")
