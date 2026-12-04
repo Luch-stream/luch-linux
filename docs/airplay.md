@@ -62,6 +62,19 @@ Every AirPlay device announces over mDNS; luchd follows both types through Avahi
 | Encryption | | `et=0,1,3,4,5`: none, RSA, FairPlay, MFi-SAP, FairPlay SAPv2.5 |
 | Password | `pw=true` | `pw=true` |
 
+Some responders (a projector's receiver app, `xgimi-dnssd`) answer queries with multicast responses sent from a UDP
+source port other than 5353. RFC 6762 §6 and §11 tell a full querier to drop those, and Avahi does: such a device is
+never resolved, while macOS, which takes them, shows it. So luchd also runs a small querier of its own for these two
+types only (`luchd/src/tv/mdns_own.rs`). It binds 5353 beside Avahi (SO_REUSEADDR and SO_REUSEPORT) on each IPv4 LAN
+interface and joins 224.0.0.251 there. It asks for both PTRs at the start, on every `Find` and `Refresh`, and again when
+a record reaches 80% or 90% of its TTL, plus every 5 minutes. It reads answers from any source port: the PTR leads to
+the instance, then its SRV and TXT, then the A of the SRV target, from the answer and additional sections, compressed
+names included. Records last for their TTL, and a TTL of 0 removes them. A packet that does not hold together is
+dropped whole. What this querier finds becomes the same devices as Avahi's. Where Avahi has the same announcement,
+Avahi's copy is used and the querier's copy is ignored. Where 5353 cannot be bound, luchd logs that once and uses
+Avahi alone. Like any other program that shares 5353 this way, the querier may receive a unicast datagram meant for
+Avahi; mDNS traffic is multicast almost always.
+
 Both announcements of one device become one row, `airplay:<id>` (the 12 hex digits, lower case). Some AirPlay 1
 receivers (an app on an Android TV or a projector, `model=AppleTV3,2`, `srcvers=220.68`) announce `_airplay._tcp`
 without `deviceid`: that half is `airplay:at-<address>` until the `_raop._tcp` half at the same address names the
