@@ -62,7 +62,10 @@ Every AirPlay device announces over mDNS; luchd follows both types through Avahi
 | Encryption | | `et=0,1,3,4,5`: none, RSA, FairPlay, MFi-SAP, FairPlay SAPv2.5 |
 | Password | `pw=true` | `pw=true` |
 
-Both announcements of one device become one row, `airplay:<id>` (the 12 hex digits, lower case). Feature bits that
+Both announcements of one device become one row, `airplay:<id>` (the 12 hex digits, lower case). Some AirPlay 1
+receivers (an app on an Android TV or a projector, `model=AppleTV3,2`, `srcvers=220.68`) announce `_airplay._tcp`
+without `deviceid`: that half is `airplay:at-<address>` until the `_raop._tcp` half at the same address names the
+device, and joins it, whichever comes first. An announcement that makes no device is logged as `left out`. Feature bits that
 matter here (OwnTone `features_map`, pyatv `AirPlayFlags`): 9 audio, 38 CoreUtils pairing and encryption, 40
 buffered audio, 41 PTP, 43 system pairing, 48 transient pairing. Status flags (`/info` `statusFlags`, OwnTone
 `airplay_status_flags`): 0x8 a PIN is needed, 0x80 a password, 0x200 a one-time pairing, 0x20000 busy.
@@ -130,6 +133,7 @@ answers on UDP 319 and 320, ports only root (or `CAP_NET_BIND_SERVICE`) may open
 | Apple TV (tvOS) | both; flags 0x200 or 0x8 | a code after `/pair-pin-start`, unless "Allow access: everyone" | the code is 4 digits on the TV |
 | Mac, "AirPlay Receiver" (macOS 12+) | both; flags 0x204 | "Allow AirPlay for": *Current User*: only devices of the same Apple account, anything else gets 403 on `/pair-setup` (its log: "Unverified RTSP request denied"); *Anyone on the Same Network* / *Everyone*: transient; "Require password": the password | |
 | AirPort Express 1, older AV receivers, shairport-sync classic | `_raop._tcp` only | none, or an RAOP password | `et=0,1`; an AirPort wants `auth-setup` |
+| A receiver app on an Android TV or a projector (AirPlay 1, `AppleTV3,2`) | both, `_airplay._tcp` without `deviceid`; no HomeKit bits | none | `et=0,3,5`: sound as plain RAOP; its screen only by FairPlay (not ours), links and photos not offered (luchd plays them through a HomeKit pairing only) |
 | shairport-sync in AirPlay 2 mode | both | transient | takes PTP streams only: not reachable with NTP |
 
 ## What luchd does, and why
