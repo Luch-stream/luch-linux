@@ -2366,7 +2366,10 @@ impl Luch {
     ) -> fdo::Result<(tv::Session, mpsc::UnboundedReceiver<Value>)> {
         let (target, link) = airplay_link(&self.st, conn, d, &self.sender_id, &self.host).await?;
         let render: airplay::still::Render = Arc::new(|b, size| airplay::still::decode(&b, size));
-        airplay::still::show(&target, link, count, index, load, render)
+        let coder = tokio::task::spawn_blocking(airplay::still::Coder::best)
+            .await
+            .map_err(|e| fdo::Error::Failed(e.to_string()))?;
+        airplay::still::show(&target, link, count, index, load, render, coder)
             .await
             .map_err(|e| fdo::Error::Failed(format!("{}: {e}", d.name)))
     }

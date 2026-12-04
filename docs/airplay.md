@@ -328,9 +328,17 @@ Chromecast or a DLNA TV does:
 - **Photos**: `PUT /photo` with the JPEG where the device has feature 1 and takes it. Any other photo (a device
   without `/photo`, or a PNG, HEIC, WebP) is **mirrored as a still** (`airplay/still.rs`): the original is read by
   luchd, turned upright by its EXIF orientation (`videoflip`), fitted into the device's screen with bars
-  (`videoscale add-borders`, at most 1920×1080), and sent as one H.264 IDR picture made here of `I_PCM` macroblocks
-  (the samples as they are: no encoder needed, exact, every decoder takes it; ffmpeg decodes it to the same bytes),
-  again when the device asks for a keyframe and every 10 s, heartbeats between. `media_state` carries `photos` and
+  (`videoscale add-borders`, at most 1920×1080), and sent as one H.264 IDR picture (Main profile, constant QP 20),
+  encoded once per photo from memory by the first of these that works here (said once in the log as `stills: …`):
+  `h264_vaapi` on the GPU (the picture uploaded to a VA surface), `libx264`, `libopenh264` (Constrained Baseline),
+  and only where none opens, one made by luchd of `I_PCM` macroblocks (the samples as they are; `LUCH_STILLS` asks
+  for one of these, or `pcm`). A 1080p slide (white, large text) is 14 KB from `h264_vaapi` (Intel Arrow Lake),
+  16 KB from `libx264`, 21 KB from `libopenh264`, and 3.15 MB as `I_PCM`. That last one is too large for Android
+  receivers: XGIMI's `APS-VideoPlayer` sizes its decoder's input buffer for a frame's raw samples (w×h×1.5, 3.11 MB at
+  1080p), and an `I_PCM` picture, the samples plus each macroblock's header, never fits
+  (`doDecode: java.nio.BufferOverflowException`, a black screen; at 1600×900 too, 2026-12-04). The picture goes
+  again when the device asks for a keyframe and every 10 s, heartbeats between, as two IDRs taking turns whose
+  `idr_pic_id`s differ (the encoder's, and the same picture with the id rewritten in the slice header). `media_state` carries `photos` and
   `photo_index`; `media_cmd` `{"do":"photo_index","index":n}`, `next` and `prev` turn to another photo of the
   `Cast`. Needs GStreamer's base and good plugins (`decodebin`, `videoflip`, `videoscale`).
 

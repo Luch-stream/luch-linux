@@ -2,12 +2,19 @@
 //! still picture (docs/airplay.md, "Photos").
 //!
 //! The original is read here (`cast::Server::read`), turned upright by its EXIF orientation and fitted into the
-//! device's screen with bars (GStreamer: `decodebin`, `videoflip`, `videoscale add-borders`, as I420), and becomes one
-//! H.264 IDR picture made here: every macroblock `I_PCM`, the samples as they are (ITU-T H.264 7.3.5, 7.4.5). No
-//! encoder is needed, the picture is exact, and every H.264 decoder takes it; it is large (384 bytes a macroblock:
-//! about 3 MB at 1080p, so the picture is at most 1920x1080), which a still can afford: it goes once, again when the
-//! device asks for a keyframe, and every 10 s. The mirroring session (screen.rs) carries it with heartbeats between.
-//! Turning to another photo (`media_cmd` `{"do":"photo_index","index":n}`, `next`, `prev`) sends that one.
+//! device's screen with bars (GStreamer: `decodebin`, `videoflip`, `videoscale add-borders`, as I420, at most
+//! 1920x1080), and becomes an H.264 IDR picture (`Coder`): encoded by FFmpeg from memory where it can (`h264_vaapi`
+//! on the GPU, the picture uploaded to a surface; else `libx264` or `libopenh264`), Main profile (openh264:
+//! Constrained Baseline) at a constant quantizer of 20 for sharp text, tens to a few hundred KB at 1080p. Only where
+//! no encoder opens is it made here with every macroblock `I_PCM`, the samples as they are (ITU-T H.264 7.3.5,
+//! 7.4.5): exact and taken by every H.264 decoder in principle, but 384 bytes a macroblock, about 3 MB at 1080p, and
+//! that is more than an Android receiver's decoder takes: its input buffer is sized for a frame's raw samples
+//! (w*h*1.5, 3.11 MB at 1080p), and an I_PCM picture, the samples plus the macroblocks' headers, never fits (XGIMI's
+//! `APS-VideoPlayer: doDecode: java.nio.BufferOverflowException`, a black screen, at 1080p and at 1600x900 alike,
+//! 2026-12-04). A picture is encoded once, as two IDRs with different `idr_pic_id`s that take turns: it goes again
+//! when the device asks for a keyframe and every 10 s, and two IDRs in a row must not share an id. The mirroring
+//! session (screen.rs) carries it with heartbeats between. Turning to another photo (`media_cmd`
+//! `{"do":"photo_index","index":n}`, `next`, `prev`) encodes and sends that one.
 
 use std::{
     future::Future,
@@ -35,7 +42,6 @@ pub struct I420 {
 
 impl I420 {
     /// One colour all over (a test picture).
-    #[cfg(test)]
     pub fn filled(w: u32, h: u32, (y, u, v): (u8, u8, u8)) -> I420 {
         let (ys, cs) = ((w * h) as usize, (w * h / 4) as usize);
         let mut data = vec![y; ys];
@@ -217,6 +223,286 @@ pub fn pcm_idr(img: &I420, idr_id: u32) -> Vec<u8> {
     au
 }
 
+// ---------- another idr_pic_id for an encoder's IDR ----------
+
+/// A NAL unit's payload with emulation prevention taken out (00 00 03 becomes 00 00).
+fn unescape(b: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(b.len());
+    let mut zeros = 0;
+    for &x in b {
+        if zeros >= 2 && x == 3 {
+            zeros = 0;
+            continue;
+        }
+        out.push(x);
+        zeros = if x == 0 { zeros + 1 } else { 0 };
+    }
+    out
+}
+
+struct Read<'a> {
+    b: &'a [u8],
+    pos: usize,
+}
+
+impl Read<'_> {
+    fn bit(&mut self) -> Option<u32> {
+        let v = self.b.get(self.pos / 8)? >> (7 - self.pos % 8) & 1;
+        self.pos += 1;
+        Some(v as u32)
+    }
+
+    fn u(&mut self, n: u32) -> Option<u32> {
+        (0..n).try_fold(0, |v, _| Some(v << 1 | self.bit()?))
+    }
+
+    fn ue(&mut self) -> Option<u32> {
+        let mut zeros = 0;
+        while self.bit()? == 0 {
+            zeros += 1;
+            if zeros > 31 {
+                return None;
+            }
+        }
+        Some((1u64 << zeros) as u32 - 1 + self.u(zeros)?)
+    }
+}
+
+/// The bits of `ue(v)` for `v`.
+fn ue_len(v: u32) -> usize {
+    2 * (31 - (v + 1).leading_zeros()) as usize + 1
+}
+
+/// What of an SPS a slice header needs: log2_max_frame_num, separate_colour_plane_flag, frame_mbs_only_flag. None
+/// for one with scaling lists (not parsed here).
+fn sps_fields(sps_rbsp: &[u8]) -> Option<(u32, bool, bool)> {
+    let mut r = Read {
+        b: sps_rbsp,
+        pos: 8,
+    };
+    let profile = r.u(8)?;
+    r.u(16)?;
+    r.ue()?;
+    let mut separate = false;
+    if [100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135].contains(&profile) {
+        if r.ue()? == 3 {
+            separate = r.bit()? == 1;
+        }
+        r.ue()?;
+        r.ue()?;
+        r.bit()?;
+        if r.bit()? == 1 {
+            return None;
+        }
+    }
+    let log2_frame_num = r.ue()? + 4;
+    match r.ue()? {
+        0 => {
+            r.ue()?;
+        }
+        1 => {
+            r.bit()?;
+            r.ue()?;
+            r.ue()?;
+            for _ in 0..r.ue()? {
+                r.ue()?;
+            }
+        }
+        _ => {}
+    }
+    r.ue()?;
+    r.bit()?;
+    r.ue()?;
+    r.ue()?;
+    Some((log2_frame_num, separate, r.bit()? == 1))
+}
+
+/// The `idr_pic_id` of `au`'s first IDR slice.
+pub fn idr_pic_id(au: &[u8]) -> Option<u32> {
+    let units = screen::nal_units(au);
+    let sps = units.iter().find(|u| u[0] & 0x1f == 7)?;
+    let fields = sps_fields(&unescape(sps))?;
+    let slice = units.iter().find(|u| u[0] & 0x1f == 5)?;
+    let rbsp = unescape(&slice[1..]);
+    id_bits(&rbsp, fields).map(|(_, _, id)| id)
+}
+
+/// Where a slice header's `idr_pic_id` is (its first bit, the bit after it) and what it is.
+fn id_bits(
+    rbsp: &[u8],
+    (log2_frame_num, separate, frame_mbs_only): (u32, bool, bool),
+) -> Option<(usize, usize, u32)> {
+    let mut r = Read { b: rbsp, pos: 0 };
+    r.ue()?;
+    r.ue()?;
+    r.ue()?;
+    if separate {
+        r.u(2)?;
+    }
+    r.u(log2_frame_num)?;
+    if !frame_mbs_only && r.bit()? == 1 {
+        r.bit()?;
+    }
+    let at = r.pos;
+    let id = r.ue()?;
+    Some((at, r.pos, id))
+}
+
+/// `au` (Annex B: SPS, PPS, IDR slices) with every IDR slice's `idr_pic_id` made `id`; and the id it had. Only an id
+/// whose code is as long as the old one's or a whole number of bytes longer (0 becomes 15: 1 bit, then 9) is put in,
+/// so the rest of the slice keeps its place within the byte (CABAC's data is byte-aligned) and nothing else moves.
+/// None when the stream is not one read here.
+pub fn with_idr_pic_id(au: &[u8], id: u32) -> Option<(Vec<u8>, u32)> {
+    let units = screen::nal_units(au);
+    let sps = units.iter().find(|u| u[0] & 0x1f == 7)?;
+    let fields = sps_fields(&unescape(sps))?;
+    let mut out = Vec::with_capacity(au.len() + 8);
+    let mut old = None;
+    for u in units {
+        if u[0] & 0x1f != 5 {
+            out.extend_from_slice(&[0, 0, 0, 1]);
+            out.extend_from_slice(u);
+            continue;
+        }
+        let rbsp = unescape(&u[1..]);
+        let (at, end, was) = id_bits(&rbsp, fields)?;
+        if old.is_some_and(|o| o != was)
+            || (ue_len(id) as isize - (end - at) as isize).rem_euclid(8) != 0
+        {
+            return None;
+        }
+        old = Some(was);
+        let mut w = Bits::new();
+        let mut rd = Read { b: &rbsp, pos: 0 };
+        for _ in 0..at {
+            w.bit(rd.bit()? == 1);
+        }
+        w.ue(id);
+        rd.pos = end;
+        while let Some(b) = rd.bit() {
+            w.bit(b == 1);
+        }
+        // The old rbsp ended on a byte; the new one is whole bytes longer.
+        if !w.aligned() {
+            return None;
+        }
+        out.extend(nal(u[0], &w.out));
+    }
+    Some((out, old?))
+}
+
+/// An `idr_pic_id` other than `old` that `with_idr_pic_id` can put in its place.
+fn other_idr_pic_id(old: u32) -> u32 {
+    (0..)
+        .find(|&v| v != old && (ue_len(v) as isize - ue_len(old) as isize).rem_euclid(8) == 0)
+        .expect("there is one")
+}
+
+// ---------- an encoded IDR picture ----------
+
+/// How a still becomes H.264.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Coder {
+    /// An FFmpeg encoder: `h264_vaapi` on a render node, or a software one (`node` None).
+    Ffmpeg {
+        node: Option<String>,
+        codec: &'static str,
+    },
+    /// Every macroblock I_PCM, made here (`pcm_idr`): no encoder needed, but too large for some receivers.
+    Pcm,
+}
+
+/// The constant quantizer of an encoded still: sharp text on a slide, a few hundred KB at most at 1080p.
+const QP: u32 = 20;
+
+impl Coder {
+    /// The first that encodes here, tried once in this order on a small picture: `h264_vaapi` on the GPU that shows
+    /// the screen (else the first render node), `libx264`, `libopenh264`, else I_PCM. `LUCH_STILLS` (one of those
+    /// names, or `pcm`) asks for one. Said once in the log.
+    pub fn best() -> Coder {
+        static BEST: std::sync::OnceLock<Coder> = std::sync::OnceLock::new();
+        BEST.get_or_init(|| {
+            let only = std::env::var("LUCH_STILLS").ok().filter(|s| !s.is_empty());
+            let node = crate::enc::display_render_node().unwrap_or_else(crate::mirror::render_node);
+            let tries = [
+                Coder::Ffmpeg {
+                    node: Some(node),
+                    codec: "h264_vaapi",
+                },
+                Coder::Ffmpeg {
+                    node: None,
+                    codec: "libx264",
+                },
+                Coder::Ffmpeg {
+                    node: None,
+                    codec: "libopenh264",
+                },
+            ];
+            let test = I420::filled(64, 64, (128, 128, 128));
+            let c = tries
+                .into_iter()
+                .filter(|c| only.as_deref().is_none_or(|o| o == c.name()))
+                .find(|c| match c.pictures(&test) {
+                    Ok(_) => true,
+                    Err(e) => {
+                        eprintln!("[luchd] stills: no {} ({e})", c.name());
+                        false
+                    }
+                })
+                .unwrap_or(Coder::Pcm);
+            eprintln!("[luchd] stills: {}", c.name());
+            c
+        })
+        .clone()
+    }
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            Coder::Ffmpeg { codec, .. } => codec,
+            Coder::Pcm => "I_PCM",
+        }
+    }
+
+    /// `img` as two IDR access units (Annex B, SPS and PPS in each) with different `idr_pic_id`s: the encoder's, and
+    /// the same with another id (encoders give every IDR the same id, VA-API's always 0).
+    pub fn pictures(&self, img: &I420) -> Result<[Vec<u8>; 2], String> {
+        match self {
+            Coder::Pcm => Ok([pcm_idr(img, 0), pcm_idr(img, 1)]),
+            Coder::Ffmpeg { node, codec } => {
+                // openh264 makes Constrained Baseline only.
+                let profile = (*codec != "libopenh264").then_some("main");
+                let a = crate::enc::encode_still(
+                    node.as_deref(),
+                    codec,
+                    (img.w, img.h),
+                    &img.data,
+                    QP,
+                    profile,
+                    1,
+                )?
+                .pop()
+                .ok_or("no picture")?;
+                let old = idr_pic_id(&a).ok_or("not an IDR read here")?;
+                let b = with_idr_pic_id(&a, other_idr_pic_id(old))
+                    .ok_or("not an IDR read here")?
+                    .0;
+                Ok([a, b])
+            }
+        }
+    }
+
+    /// `pictures`, falling back to I_PCM (said in the log) when the encoder fails on this one.
+    fn pictures_or_pcm(&self, img: &I420) -> [Vec<u8>; 2] {
+        self.pictures(img).unwrap_or_else(|e| {
+            eprintln!(
+                "[luchd] stills: {} failed ({e}), I_PCM for this one",
+                self.name()
+            );
+            Coder::Pcm.pictures(img).expect("I_PCM always makes one")
+        })
+    }
+}
+
 // ---------- the photo upright and fitted ----------
 
 /// The EXIF orientation of a JPEG (1 upright .. 8), 1 when it says none.
@@ -372,15 +658,23 @@ pub type Render = Arc<dyn Fn(Vec<u8>, (u32, u32)) -> Result<I420, String> + Send
 /// Every how long the picture goes again (a device that lost it, a decoder that wants one now and then).
 const AGAIN: Duration = Duration::from_secs(10);
 
-async fn picture(load: &Load, render: &Render, n: usize, size: (u32, u32)) -> Result<I420, String> {
+/// Photo `n` fitted into `size` and encoded (`Coder::pictures`).
+async fn picture(
+    load: &Load,
+    render: &Render,
+    coder: &Coder,
+    n: usize,
+    size: (u32, u32),
+) -> Result<[Vec<u8>; 2], String> {
     let bytes = load(n).await?;
-    let render = render.clone();
-    tokio::task::spawn_blocking(move || render(bytes, size))
+    let (render, coder) = (render.clone(), coder.clone());
+    tokio::task::spawn_blocking(move || render(bytes, size).map(|img| coder.pictures_or_pcm(&img)))
         .await
         .map_err(|e| e.to_string())?
 }
 
-/// Shows photo `index` of `count` on the device `link` is paired with, by mirroring it; turns as asked.
+/// Shows photo `index` of `count` on the device `link` is paired with, by mirroring it encoded by `coder`
+/// (`Coder::best`); turns as asked.
 pub async fn show(
     t: &Target,
     link: Link,
@@ -388,19 +682,20 @@ pub async fn show(
     index: usize,
     load: Load,
     render: Render,
+    coder: Coder,
 ) -> Result<(tv::Session, mpsc::UnboundedReceiver<Value>), Fail> {
     if count == 0 {
         return Err(Fail::Other("no photo".into()));
     }
     let o = Options {
-        // At most 1080p: an I_PCM picture is 384 bytes a macroblock.
+        // At most 1080p: an I_PCM picture is 384 bytes a macroblock (and over some decoders' input buffer even so).
         size: Some((1920, 1080)),
         ..Default::default()
     };
     let screen = Screen::start(t, link, &o).await?;
     let size = screen.size;
     let mut index = index.min(count - 1);
-    let mut img = picture(&load, &render, index, size)
+    let mut img = picture(&load, &render, &coder, index, size)
         .await
         .map_err(Fail::Other)?;
     let (s, mut ends, states) = tv::session();
@@ -422,12 +717,14 @@ pub async fn show(
             },
             session::Stats::default(),
         ));
-        let mut idr = 0u32;
-        let send = async |img: &I420, idr: &mut u32| {
-            *idr = (*idr + 1) % 2;
+        // Which of the picture's two IDRs goes next: they take turns, also across pictures (every pair has the same
+        // two ids, the coder's, so the one after the other always differs from the one sent before).
+        let mut idr = 0usize;
+        let send = async |img: &[Vec<u8>; 2], idr: &mut usize| {
+            *idr = 1 - *idr;
             let _ = frames
                 .send(Frame {
-                    data: pcm_idr(img, *idr),
+                    data: img[*idr].clone(),
                     at: Instant::now(),
                 })
                 .await;
@@ -461,7 +758,7 @@ pub async fn show(
                             let r = match to {
                                 Some(n) if n < count => {
                                     if n != index {
-                                        match picture(&load, &render, n, size).await {
+                                        match picture(&load, &render, &coder, n, size).await {
                                             Ok(p) => {
                                                 (img, index) = (p, n);
                                                 send(&img, &mut idr).await;
@@ -555,6 +852,17 @@ mod tests {
             .position(|w| w == &row0[..])
             .expect("the first row");
         assert_eq!(&slice[at + 16..at + 32], &img.data[40..56]);
+        // Its id put in again, as for an encoder's IDR: 1 becomes 2 (3 bits each), the same picture.
+        assert_eq!(with_idr_pic_id(&au, 1), Some((au.clone(), 1)));
+        let (two, _) = with_idr_pic_id(&au, other_idr_pic_id(1)).unwrap();
+        assert_eq!(idr_pic_id(&two), Some(2));
+        assert_eq!(two.len(), au.len());
+        // 0 becomes 15, a byte longer.
+        let zero = pcm_idr(&img, 0);
+        assert_eq!(other_idr_pic_id(0), 15);
+        let (fifteen, was) = with_idr_pic_id(&zero, 15).unwrap();
+        assert_eq!((was, fifteen.len()), (0, zero.len() + 1));
+        assert_eq!(idr_pic_id(&fifteen), Some(15));
         // Turning to another IDR changes its id, nothing else of the picture.
         assert_ne!(pcm_idr(&img, 0), au);
         assert_eq!(pcm_idr(&img, 0).len(), au.len());
@@ -567,6 +875,114 @@ mod tests {
             // For a check by a real decoder elsewhere: ffmpeg -i <path> -f rawvideo -pix_fmt yuv420p out.yuv
             std::fs::write(&path, &au).unwrap();
             std::fs::write(format!("{path}.yuv"), &img.data).unwrap();
+        }
+    }
+
+    /// A 1080p slide: white, a title and lines of large dark "text" (strokes of glyph-like widths), a gradient box.
+    fn slide() -> I420 {
+        let (w, h) = (1920u32, 1080u32);
+        let mut img = I420::filled(w, h, (235, 128, 128));
+        let mut seed = 7u32;
+        let mut rnd = |n: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (seed >> 16) % n
+        };
+        for (top, size) in [
+            (80, 96),
+            (260, 56),
+            (360, 56),
+            (460, 56),
+            (560, 56),
+            (660, 56),
+        ] {
+            let mut x = 120;
+            while x < 1300 {
+                let glyph = size * 6 / 10;
+                for _ in 0..3 {
+                    // A stroke: vertical or horizontal, the glyph's height or width.
+                    let (sx, sy, sw, sh) = if rnd(2) == 0 {
+                        (x + rnd(glyph - 8), top, 8 + size / 14, size)
+                    } else {
+                        (x, top + rnd(size - 8), glyph, 8 + size / 14)
+                    };
+                    for y in sy..(sy + sh).min(h) {
+                        for xx in sx..(sx + sw).min(w) {
+                            img.data[(y * w + xx) as usize] = 30;
+                        }
+                    }
+                }
+                x += glyph + 10 + if rnd(6) == 0 { size / 2 } else { 0 };
+            }
+        }
+        for y in 300..900 {
+            for x in 1400..1800 {
+                img.data[(y * w + x) as usize] = (16 + (x - 1400) / 2 + (y - 300) / 10) as u8;
+            }
+        }
+        img
+    }
+
+    #[test]
+    fn a_still_is_encoded_as_one_idr_a_decoder_shows() {
+        let img = slide();
+        let node = crate::enc::display_render_node().unwrap_or_else(crate::mirror::render_node);
+        let coders = [
+            Coder::Ffmpeg {
+                node: Some(node),
+                codec: "h264_vaapi",
+            },
+            Coder::Ffmpeg {
+                node: None,
+                codec: "libx264",
+            },
+            Coder::Ffmpeg {
+                node: None,
+                codec: "libopenh264",
+            },
+            Coder::Pcm,
+        ];
+        for c in coders {
+            let pics = match c.pictures(&img) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("{}: skipped, it does not encode here ({e})", c.name());
+                    continue;
+                }
+            };
+            for au in &pics {
+                let types: Vec<u8> = screen::nal_units(au).iter().map(|u| u[0] & 0x1f).collect();
+                for t in [7, 8, 5] {
+                    assert!(types.contains(&t), "{}: NAL types {types:?}", c.name());
+                }
+                assert!(!types.contains(&1), "{}: a non-IDR slice", c.name());
+                if c != Coder::Pcm {
+                    assert!(au.len() < 1_000_000, "{}: {} bytes", c.name(), au.len());
+                }
+                let p = screen::Packer::new(screen::Codec::H264, (img.w, img.h))
+                    .pack(au)
+                    .unwrap();
+                assert!(p.idr && p.config.is_some(), "{}", c.name());
+                // Decoded by FFmpeg: the picture, close to the original (PSNR of the luma).
+                let (w, h, y) = crate::enc::decode_luma(au).expect("decodes");
+                assert_eq!((w, h), (img.w, img.h), "{}", c.name());
+                let mse = y
+                    .iter()
+                    .zip(&img.data)
+                    .map(|(a, b)| (*a as f64 - *b as f64).powi(2))
+                    .sum::<f64>()
+                    / y.len() as f64;
+                let psnr = 10.0 * (255.0f64 * 255.0 / mse.max(1e-9)).log10();
+                eprintln!("{}: {} bytes, luma PSNR {psnr:.1} dB", c.name(), au.len());
+                assert!(psnr > 38.0, "{}: PSNR {psnr:.1}", c.name());
+            }
+            let ids: Vec<u32> = pics.iter().map(|p| idr_pic_id(p).unwrap()).collect();
+            assert_ne!(ids[0], ids[1], "{}: two IDRs of their own", c.name());
+            assert_eq!(
+                crate::enc::decode_luma(&pics[0]).unwrap(),
+                crate::enc::decode_luma(&pics[1]).unwrap(),
+                "{}: the same picture",
+                c.name()
+            );
         }
     }
 

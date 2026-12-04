@@ -2369,7 +2369,7 @@ fn dmabuf_of(sample: &gst::Sample) -> Result<crate::enc::Nv12Dmabuf, String> {
     })
 }
 
-fn render_node() -> String {
+pub(crate) fn render_node() -> String {
     let mut nodes: Vec<_> = std::fs::read_dir("/dev/dri")
         .into_iter()
         .flatten()

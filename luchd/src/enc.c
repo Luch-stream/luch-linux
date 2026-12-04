@@ -189,3 +189,142 @@ done:
     av_frame_free(&src);
     return r;
 }
+
+// ---------- a still picture: one I420 frame in memory -> H.264 IDRs ----------
+
+void luch_free(void *p) { av_free(p); }
+
+/// Encodes one I420 picture (`w`x`h`, even) `count` times (1 or 2), each an IDR access unit with SPS and PPS in Annex
+/// B, at constant quantizer `qp`. `render_node` non-NULL: `codec_name` is a VA-API encoder and the picture is uploaded
+/// to a surface (NV12); NULL: a software encoder (libx264, libopenh264) takes it as it is. Returns the bytes in all
+/// and points *out at them (av_malloc'ed: luch_free), sizes[i] each unit's; <0 is an error.
+int luch_still_encode(const char *render_node, const char *codec_name, int w, int h, const uint8_t *i420, int qp,
+                      const char *profile, int count, uint8_t **out, int *sizes, char *err, size_t errlen) {
+    AVBufferRef *dev = NULL, *frames = NULL;
+    AVCodecContext *c = NULL;
+    AVFrame *sw = NULL, *hw = NULL;
+    AVPacket *pkt = av_packet_alloc();
+    uint8_t *buf = NULL;
+    int r, total = 0, got = 0;
+    *out = NULL;
+    const AVCodec *codec = avcodec_find_encoder_by_name(codec_name);
+    if (!codec) { snprintf(err, errlen, "%s not available", codec_name); r = AVERROR_ENCODER_NOT_FOUND; goto done; }
+    c = avcodec_alloc_context3(codec);
+    c->width = w; c->height = h;
+    c->time_base = (AVRational){1, 25};
+    c->framerate = (AVRational){25, 1};
+    c->gop_size = 1; c->max_b_frames = 0;
+    c->color_range = AVCOL_RANGE_MPEG;
+    AVDictionary *o = NULL;
+    char q[8];
+    snprintf(q, sizeof q, "%d", qp);
+    if (render_node) {
+        if ((r = av_hwdevice_ctx_create(&dev, AV_HWDEVICE_TYPE_VAAPI, render_node, NULL, 0)) < 0) { fail(err, errlen, "vaapi device", r); goto done; }
+        frames = av_hwframe_ctx_alloc(dev);
+        AVHWFramesContext *f = (AVHWFramesContext *)frames->data;
+        f->format = AV_PIX_FMT_VAAPI; f->sw_format = AV_PIX_FMT_NV12; f->width = w; f->height = h; f->initial_pool_size = 0;
+        if ((r = av_hwframe_ctx_init(frames)) < 0) { fail(err, errlen, "vaapi frames", r); goto done; }
+        c->pix_fmt = AV_PIX_FMT_VAAPI;
+        c->hw_frames_ctx = av_buffer_ref(frames);
+        av_dict_set(&o, "rc_mode", "CQP", 0);
+        av_dict_set(&o, "qp", q, 0);
+        av_dict_set(&o, "idr_interval", "0", 0);
+        av_dict_set(&o, "sei", "0", 0);
+        c->compression_level = 1; // the driver's best quality: a still has time
+    } else {
+        c->pix_fmt = AV_PIX_FMT_YUV420P;
+        if (!strcmp(codec_name, "libx264")) {
+            av_dict_set(&o, "qp", q, 0);
+            av_dict_set(&o, "preset", "medium", 0);
+            av_dict_set(&o, "tune", "stillimage", 0);
+            av_dict_set(&o, "x264-params", "keyint=1:repeat-headers=1", 0);
+        } else {
+            // libopenh264 (Constrained Baseline only): its quantizer held where asked.
+            av_dict_set(&o, "rc_mode", "off", 0);
+            c->qmin = c->qmax = qp;
+        }
+    }
+    if (profile) av_dict_set(&o, "profile", profile, 0);
+    r = avcodec_open2(c, codec, &o);
+    av_dict_free(&o);
+    if (r < 0) { char what[64]; snprintf(what, sizeof what, "open %s", codec_name); fail(err, errlen, what, r); goto done; }
+
+    sw = av_frame_alloc();
+    sw->width = w; sw->height = h;
+    sw->format = render_node ? AV_PIX_FMT_NV12 : AV_PIX_FMT_YUV420P;
+    if ((r = av_frame_get_buffer(sw, 0)) < 0) { fail(err, errlen, "frame", r); goto done; }
+    const uint8_t *Y = i420, *U = i420 + (size_t)w * h, *V = U + (size_t)(w / 2) * (h / 2);
+    for (int y = 0; y < h; y++) memcpy(sw->data[0] + (size_t)y * sw->linesize[0], Y + (size_t)y * w, w);
+    for (int y = 0; y < h / 2; y++) {
+        const uint8_t *u = U + (size_t)y * (w / 2), *v = V + (size_t)y * (w / 2);
+        if (render_node) {
+            uint8_t *d = sw->data[1] + (size_t)y * sw->linesize[1];
+            for (int x = 0; x < w / 2; x++) { d[2 * x] = u[x]; d[2 * x + 1] = v[x]; }
+        } else {
+            memcpy(sw->data[1] + (size_t)y * sw->linesize[1], u, w / 2);
+            memcpy(sw->data[2] + (size_t)y * sw->linesize[2], v, w / 2);
+        }
+    }
+    AVFrame *in = sw;
+    if (render_node) {
+        hw = av_frame_alloc();
+        if ((r = av_hwframe_get_buffer(frames, hw, 0)) < 0) { fail(err, errlen, "vaapi surface", r); goto done; }
+        if ((r = av_hwframe_transfer_data(hw, sw, 0)) < 0) { fail(err, errlen, "upload", r); goto done; }
+        in = hw;
+    }
+    for (int i = 0; i < count; i++) {
+        in->pts = i;
+        in->pict_type = AV_PICTURE_TYPE_I;
+        in->flags |= AV_FRAME_FLAG_KEY;
+        if ((r = avcodec_send_frame(c, in)) < 0) { fail(err, errlen, "send_frame", r); goto done; }
+    }
+    if ((r = avcodec_send_frame(c, NULL)) < 0) { fail(err, errlen, "flush", r); goto done; }
+    while ((r = avcodec_receive_packet(c, pkt)) == 0) {
+        if (got < count) {
+            buf = av_realloc(buf, (size_t)total + pkt->size);
+            memcpy(buf + total, pkt->data, pkt->size);
+            sizes[got++] = pkt->size;
+            total += pkt->size;
+        }
+        av_packet_unref(pkt);
+    }
+    if (r != AVERROR_EOF) { fail(err, errlen, "receive_packet", r); goto done; }
+    if (got < count) { snprintf(err, errlen, "%s gave %d of %d pictures", codec_name, got, count); r = AVERROR_BUG; goto done; }
+    *out = buf; buf = NULL;
+    r = total;
+done:
+    av_free(buf);
+    av_frame_free(&hw);
+    av_frame_free(&sw);
+    av_packet_free(&pkt);
+    avcodec_free_context(&c);
+    av_buffer_unref(&frames);
+    av_buffer_unref(&dev);
+    return r;
+}
+
+/// Decodes one H.264 access unit (Annex B) with FFmpeg's own decoder (tests: is an encoded still a picture?). Copies
+/// its luma, cropped, into `y` (`cap` bytes) and says its size; returns 0, or <0 when it decodes to nothing.
+int luch_h264_luma(const uint8_t *au, int n, uint8_t *y, size_t cap, int *w, int *h) {
+    const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_H264);
+    if (!codec) return AVERROR_DECODER_NOT_FOUND;
+    AVCodecContext *c = avcodec_alloc_context3(codec);
+    AVPacket *p = av_packet_alloc();
+    AVFrame *f = av_frame_alloc();
+    int r = avcodec_open2(c, codec, NULL);
+    if (r >= 0) {
+        p->data = (uint8_t *)au; p->size = n;
+        r = avcodec_send_packet(c, p);
+        if (r >= 0) r = avcodec_send_packet(c, NULL);
+        if (r >= 0) r = avcodec_receive_frame(c, f);
+    }
+    if (r >= 0) {
+        *w = f->width; *h = f->height;
+        if ((size_t)f->width * f->height > cap) r = AVERROR(ENOSPC);
+        else for (int i = 0; i < f->height; i++) memcpy(y + (size_t)i * f->width, f->data[0] + (size_t)i * f->linesize[0], f->width);
+    }
+    av_frame_free(&f);
+    av_packet_free(&p);
+    avcodec_free_context(&c);
+    return r < 0 ? r : 0;
+}

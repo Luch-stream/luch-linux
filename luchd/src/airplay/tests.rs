@@ -1135,7 +1135,7 @@ async fn a_photo_on_a_tv_without_photo_is_mirrored_as_a_still_and_turns() {
     let link = session::link(&t, &Auth::None)
         .await
         .unwrap_or_else(|e| panic!("{e}"));
-    let (s, mut states) = still::show(&t, link, 3, 0, load, render)
+    let (s, mut states) = still::show(&t, link, 3, 0, load, render, still::Coder::Pcm)
         .await
         .unwrap_or_else(|e| panic!("{e}"));
     let mut seen_states = Vec::new();

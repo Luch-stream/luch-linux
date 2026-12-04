@@ -37,6 +37,31 @@ extern "C" {
     ) -> c_int;
     fn luch_enc_close(e: *mut Raw);
     fn luch_display_render(out: *mut c_char, n: usize) -> c_int;
+    #[allow(clippy::too_many_arguments)]
+    fn luch_still_encode(
+        node: *const c_char,
+        codec: *const c_char,
+        w: c_int,
+        h: c_int,
+        i420: *const u8,
+        qp: c_int,
+        profile: *const c_char,
+        count: c_int,
+        out: *mut *mut u8,
+        sizes: *mut c_int,
+        err: *mut c_char,
+        n: usize,
+    ) -> c_int;
+    fn luch_free(p: *mut u8);
+    #[cfg(test)]
+    fn luch_h264_luma(
+        au: *const u8,
+        n: c_int,
+        y: *mut u8,
+        cap: usize,
+        w: *mut c_int,
+        h: *mut c_int,
+    ) -> c_int;
 }
 
 use luch_proto::session::{AV1, HEVC};
@@ -189,6 +214,99 @@ impl Encoder {
         }
         Ok(())
     }
+}
+
+/// Encodes one I420 picture in memory (`w`x`h`, even; Y, then U, then V) `count` times (1 or 2), each one H.264 IDR
+/// access unit with its SPS and PPS (Annex B), at constant quantizer `qp`. `render_node`: on that GPU with `codec`, a
+/// VA-API encoder (`h264_vaapi`), the picture uploaded to a surface; None: `codec` is a software encoder (`libx264`,
+/// `libopenh264`). Two pictures carry different `idr_pic_id`s, so they may follow each other.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_still(
+    render_node: Option<&str>,
+    codec: &str,
+    (w, h): (u32, u32),
+    i420: &[u8],
+    qp: u32,
+    profile: Option<&str>,
+    count: usize,
+) -> Result<Vec<Vec<u8>>, String> {
+    if w % 2 != 0
+        || h % 2 != 0
+        || i420.len() < (w * h * 3 / 2) as usize
+        || !(1..=2).contains(&count)
+    {
+        return Err(format!(
+            "a still of {w}x{h} in {} bytes, {count} times",
+            i420.len()
+        ));
+    }
+    let node = render_node
+        .map(CString::new)
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    let codec = CString::new(codec).map_err(|e| e.to_string())?;
+    let profile = profile
+        .map(CString::new)
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    let mut err = [0 as c_char; 256];
+    let mut sizes = [0 as c_int; 2];
+    let mut out = std::ptr::null_mut();
+    // SAFETY: valid C strings or NULL, a picture of w*h*3/2 bytes (checked above), room for `count` sizes; on success
+    // `out` holds the returned number of bytes until luch_free.
+    let n = unsafe {
+        luch_still_encode(
+            node.as_ref().map_or(std::ptr::null(), |p| p.as_ptr()),
+            codec.as_ptr(),
+            w as c_int,
+            h as c_int,
+            i420.as_ptr(),
+            qp as c_int,
+            profile.as_ref().map_or(std::ptr::null(), |p| p.as_ptr()),
+            count as c_int,
+            &mut out,
+            sizes.as_mut_ptr(),
+            err.as_mut_ptr(),
+            err.len(),
+        )
+    };
+    if n < 0 {
+        return Err(msg(&err));
+    }
+    // SAFETY: as above; freed once, after copying.
+    let all = unsafe { std::slice::from_raw_parts(out, n as usize) }.to_vec();
+    unsafe { luch_free(out) };
+    let mut at = 0;
+    Ok(sizes[..count]
+        .iter()
+        .map(|&s| {
+            let u = all[at..at + s as usize].to_vec();
+            at += s as usize;
+            u
+        })
+        .collect())
+}
+
+/// Decodes one H.264 access unit with FFmpeg's decoder: its luma and size, None when it is no picture (tests).
+#[cfg(test)]
+pub fn decode_luma(au: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let mut y = vec![0u8; 4096 * 2304];
+    let (mut w, mut h) = (0, 0);
+    // SAFETY: `au` and `y` are valid for their lengths; the C side writes at most `cap` bytes.
+    let r = unsafe {
+        luch_h264_luma(
+            au.as_ptr(),
+            au.len() as c_int,
+            y.as_mut_ptr(),
+            y.len(),
+            &mut w,
+            &mut h,
+        )
+    };
+    (r == 0).then(|| {
+        y.truncate((w * h) as usize);
+        (w as u32, h as u32, y)
+    })
 }
 
 impl Drop for Encoder {
