@@ -8,7 +8,10 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
-use super::{hms, parse_hms, session, xml, Ask, Control, Device, Ends, Media, Session};
+use super::{
+    album::{Album, Turn},
+    hms, parse_hms, session, xml, Ask, Control, Device, Ends, Media, Session,
+};
 use crate::cast;
 
 const POLL: Duration = Duration::from_secs(1);
@@ -183,6 +186,134 @@ pub async fn play(
     let (s, ends, states) = session();
     tokio::spawn(run(av, rc, ends, m));
     Ok((s, states))
+}
+
+/// Shows the album's pictures on the renderer, each by SetAVTransportURI and Play (album.rs); returns once it took
+/// the first.
+pub async fn show_photos(
+    d: &Device,
+    a: Album,
+    http: &reqwest::Client,
+) -> Result<(Session, mpsc::UnboundedReceiver<Value>), String> {
+    let Control::Dlna {
+        av_transport,
+        av_type,
+        rendering,
+    } = &d.control
+    else {
+        return Err("not a DLNA renderer".into());
+    };
+    let av = Soap::new(http, av_transport, av_type);
+    let rc = rendering.as_ref().map(|(u, t)| Soap::new(http, u, t));
+    let first = Turn::To(a.index);
+    a.ready(first).await?;
+    let _ = av.call("Stop", &[("InstanceID", "0")]).await;
+    show(&av, a.shows(first)).await?;
+    let (s, mut ends, states) = session();
+    a.tell(&mut ends.tell);
+    ends.tell.asked();
+    ends.tell.tell("playing", 0.0, None, 0.0);
+    tokio::spawn(run_album(av, rc, ends, a));
+    Ok((s, states))
+}
+
+/// One picture: its link, then Play. A TV that takes no new link while it shows one is stopped first.
+async fn show(av: &Soap, m: &Media) -> Result<(), String> {
+    let set = |av: &Soap| {
+        let (url, meta) = (m.url.clone(), didl(m));
+        let av = av.clone();
+        async move {
+            av.call(
+                "SetAVTransportURI",
+                &[
+                    ("InstanceID", "0"),
+                    ("CurrentURI", &url),
+                    ("CurrentURIMetaData", &meta),
+                ],
+            )
+            .await
+        }
+    };
+    if set(av).await.is_err() {
+        let _ = av.call("Stop", &[("InstanceID", "0")]).await;
+        set(av).await?;
+    }
+    av.call("Play", &[("InstanceID", "0"), ("Speed", "1")])
+        .await
+        .map(|_| ())
+}
+
+/// Every how often a renderer showing pictures is asked whether it is still there and still ours.
+const PICTURE_POLL: Duration = Duration::from_secs(2);
+
+/// The session of an album: turns as asked; ends when the TV is gone or shows something else. A TV says STOPPED or
+/// PLAYING of a picture as it likes (many stop once it is on the screen), so neither ends it.
+async fn run_album(av: Soap, rc: Option<Soap>, mut ends: Ends, mut a: Album) {
+    let mut failures = 0;
+    let mut tick = tokio::time::interval(PICTURE_POLL);
+    let why = loop {
+        tokio::select! {
+            q = ends.asks.recv() => {
+                let Some((q, reply)) = q else { break "replaced" };
+                match q {
+                    Ask::Leave => {
+                        let _ = reply.send(Ok(json!({})));
+                        break "replaced";
+                    }
+                    Ask::Stop => {
+                        let r = av.call("Stop", &[("InstanceID", "0")]).await;
+                        let _ = reply.send(r.map(|_| json!({})));
+                        break "sender";
+                    }
+                    Ask::Cmd(c) => {
+                        ends.tell.asked();
+                        let r = match a.turn(&c) {
+                            Some(Ok(t)) if a.same(t) => Ok(json!({})),
+                            Some(Ok(t)) => match a.ready(t).await {
+                                Ok(()) => show(&av, a.shows(t)).await.map(|_| {
+                                    a.turned(t);
+                                    json!({})
+                                }),
+                                Err(e) => Err(e),
+                            },
+                            Some(Err(e)) => Err(e),
+                            None if c["do"] == "state" => Ok(json!({})),
+                            None => Err("pictures turn with next, prev and photo_index".into()),
+                        };
+                        a.tell(&mut ends.tell);
+                        ends.tell.tell("playing", 0.0, None, 0.0);
+                        let _ = reply.send(r);
+                    }
+                    Ask::Volume(v) => {
+                        let _ = reply.send(match &rc {
+                            Some(rc) => volume(rc, &v).await,
+                            None => Err("the TV keeps its volume to itself".into()),
+                        });
+                    }
+                }
+            }
+            _ = tick.tick() => {
+                match av.call("GetPositionInfo", &[("InstanceID", "0")]).await {
+                    Ok(p) => {
+                        failures = 0;
+                        let uri = xml::text(&p, "TrackURI").unwrap_or_default();
+                        let ours = a.items.iter().chain(a.blank.as_ref()).any(|m| same_link(&uri, &m.url));
+                        if !uri.is_empty() && !ours {
+                            break "replaced";
+                        }
+                    }
+                    Err(e) => {
+                        failures += 1;
+                        if failures >= 3 {
+                            eprintln!("[luchd] DLNA: {e}");
+                            break "gone";
+                        }
+                    }
+                }
+            }
+        }
+    };
+    ends.tell.stopped(why);
 }
 
 /// What the TV said last.

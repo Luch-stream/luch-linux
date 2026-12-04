@@ -1378,6 +1378,98 @@ async fn tvs_play_through_the_dbus_api() {
         .deserialize()
         .unwrap();
     assert_eq!(state, "{}");
+
+    // Photos and slides, in the same test: luchd's file server is one for the process, on the first test's runtime.
+    let devices: String = call!("Devices", &()).unwrap().body().deserialize().unwrap();
+    assert!(devices.contains("\"doc\""), "a Cast row shows documents: {devices}");
+
+    // Three photos, a slideshow every 2 s: they turn on their own; pause holds them.
+    let photos = pictures(3);
+    let kind: String = call!("Cast", &(id.as_str(), &photos, r#"{"interval":2}"#))
+        .unwrap()
+        .body()
+        .deserialize()
+        .unwrap();
+    assert_eq!(kind, "photo");
+    let v = next_signal(&mut signals, "playing").await;
+    assert_eq!((v["photos"].as_u64(), v["interval"].as_f64()), (Some(3), Some(2.0)));
+    let turned = timeout(Duration::from_secs(5), async {
+        loop {
+            let v = next_signal(&mut signals, "playing").await;
+            if v["photo_index"] == 1 {
+                return v;
+            }
+        }
+    })
+    .await
+    .expect("the slideshow turned");
+    assert_eq!(turned["by"], "sender");
+    call!("MediaCmd", &(id.as_str(), r#"{"do":"pause"}"#)).unwrap();
+    next_signal(&mut signals, "paused").await;
+    call!("StopCast", &(id.as_str())).unwrap();
+    assert_eq!(next_signal(&mut signals, "stopped").await["reason"], "sender");
+
+    // A presentation: its pages as pictures, turned from the presenter view or with DocPage.
+    if std::process::Command::new("pdftoppm").arg("-v").output().is_err() {
+        eprintln!("pdftoppm missing: the presentation skipped");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("luch-deck-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("talk.pdf");
+    std::fs::write(&file, pdf(4)).unwrap();
+    let loads_before = cast_tv.tv.lock().unwrap().loads.len();
+    let t = std::time::Instant::now();
+    let url: String = call!("Present", &(id.as_str(), file.to_string_lossy().as_ref()))
+        .unwrap()
+        .body()
+        .deserialize()
+        .unwrap();
+    eprintln!("Present to the fake Chromecast took {:?}", t.elapsed());
+    assert!(url.starts_with("http://127.0.0.1:"), "{url}");
+    let v = next_signal(&mut signals, "playing").await;
+    assert_eq!((v["photos"].as_u64(), v["photo_index"].as_u64()), (Some(4), Some(0)));
+    for (what, want) in [("next", "2/4"), ("4", "4/4"), ("next", "4/4"), ("prev", "3/4")] {
+        let t = std::time::Instant::now();
+        let r: String = call!("DocPage", &(id.as_str(), what))
+            .unwrap()
+            .body()
+            .deserialize()
+            .unwrap();
+        eprintln!("DocPage {what}: {r} in {:?}", t.elapsed());
+        assert_eq!(r, want);
+    }
+    {
+        let tv = cast_tv.tv.lock().unwrap();
+        let loads = &tv.loads[loads_before..];
+        assert_eq!(loads.len(), 4, "{loads:?}");
+        for (l, n) in loads.iter().zip([1, 2, 4, 3]) {
+            assert!(l.ends_with(&format!("/slide-{n}.jpg")), "{l}");
+        }
+    }
+    // The page is the TV's own picture: fetched from luchd's file server as a JPEG.
+    let last = cast_tv.tv.lock().unwrap().loads.last().unwrap().clone();
+    let jpeg = reqwest::get(&last).await.unwrap().bytes().await.unwrap();
+    assert_eq!(&jpeg[..2], &[0xff, 0xd8]);
+    // B in the presenter view, `luchctl blank`: a black picture, where GStreamer can make one.
+    match call!("Annotate", &(id.as_str(), r#"{"t":"blank","on":true}"#)) {
+        Ok(_) => {
+            let last = cast_tv.tv.lock().unwrap().loads.last().unwrap().clone();
+            assert!(last.ends_with("/black.jpg"), "{last}");
+            call!("Annotate", &(id.as_str(), r#"{"t":"blank","on":false}"#)).unwrap();
+            let last = cast_tv.tv.lock().unwrap().loads.last().unwrap().clone();
+            assert!(last.ends_with("/slide-3.jpg"), "{last}");
+        }
+        Err(e) => assert!(e.to_string().contains("cannot black"), "{e}"),
+    }
+    let ink = call!("Annotate", &(id.as_str(), r#"{"t":"pointer","x":0.5,"y":0.5}"#))
+        .unwrap_err()
+        .to_string();
+    assert!(ink.contains("only a Luch receiver"), "{ink}");
+    call!("StopCast", &(id.as_str())).unwrap();
+    assert_eq!(next_signal(&mut signals, "stopped").await["reason"], "sender");
+    let over = reqwest::get(&url).await.unwrap().status();
+    assert_eq!(over, 404, "the presenter view ends with the slides");
 }
 
 // ---------- against a real renderer ----------
@@ -1594,4 +1686,167 @@ fn the_shared_words_can_what_luchd_says() {
             .collect();
         assert_eq!(shared(way), sent, "{way}");
     }
+}
+
+// ---------- several pictures, slides ----------
+
+/// `n` files that pass for JPEG pictures (the fakes fetch them, they do not decode them).
+fn pictures(n: usize) -> Vec<String> {
+    let dir = std::env::temp_dir().join(format!("luch-album-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    (0..n)
+        .map(|i| {
+            let p = dir.join(format!("photo {i}.jpg"));
+            let mut b = vec![0xff, 0xd8, 0xff, 0xe0];
+            b.extend(std::iter::repeat_n(i as u8, 2000));
+            std::fs::write(&p, b).unwrap();
+            p.to_string_lossy().into_owned()
+        })
+        .collect()
+}
+
+/// A PDF of `pages` empty 16:9 pages, its cross-reference table right.
+fn pdf(pages: usize) -> Vec<u8> {
+    let mut objs = vec![
+        "<</Type/Catalog/Pages 2 0 R>>".to_string(),
+        format!(
+            "<</Type/Pages/Kids[{}]/Count {pages}>>",
+            (0..pages)
+                .map(|i| format!("{} 0 R", i + 3))
+                .collect::<Vec<_>>()
+                .join(" ")
+        ),
+    ];
+    for _ in 0..pages {
+        objs.push("<</Type/Page/Parent 2 0 R/MediaBox[0 0 480 270]>>".into());
+    }
+    let mut out = b"%PDF-1.4\n".to_vec();
+    let mut at = Vec::new();
+    for (i, o) in objs.iter().enumerate() {
+        at.push(out.len());
+        out.extend(format!("{} 0 obj{o}endobj\n", i + 1).bytes());
+    }
+    let xref = out.len();
+    out.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).bytes());
+    for a in at {
+        out.extend(format!("{a:010} 00000 n \n").bytes());
+    }
+    out.extend(
+        format!(
+            "trailer<</Size {}/Root 1 0 R>>\nstartxref\n{xref}\n%%EOF\n",
+            objs.len() + 1
+        )
+        .bytes(),
+    );
+    out
+}
+
+/// An album of `n` pictures served to loopback, a black one for blanking, and a log of what was readied.
+async fn album_of(
+    srv: &cast::Server,
+    n: usize,
+) -> (album::Album, Arc<Mutex<Vec<usize>>>) {
+    let mut files = pictures(n + 1);
+    let black = files.pop().unwrap();
+    let msg = cast::build(&files, &cast::Options::default(), srv, LOOPBACK, LOOPBACK).unwrap();
+    let mut a = album::from_message(&msg).unwrap();
+    let b = cast::build(&[black], &cast::Options::default(), srv, LOOPBACK, LOOPBACK).unwrap();
+    a.blank = Some(album::from_message(&b).unwrap().items.remove(0));
+    let readied = Arc::new(Mutex::new(Vec::new()));
+    let r = readied.clone();
+    a.prepare = Some(Arc::new(move |n| {
+        r.lock().unwrap().push(n);
+        Box::pin(async { Ok(()) })
+    }));
+    (a, readied)
+}
+
+#[tokio::test]
+async fn a_chromecast_turns_through_an_album() {
+    let fake = FakeCast::start(30.0).await;
+    let d = cast_txt(fake.port);
+    let srv = files().await;
+    let (a, readied) = album_of(&srv, 3).await;
+    let urls: Vec<String> = a.items.iter().map(|m| m.url.clone()).collect();
+    let black = a.blank.clone().unwrap().url;
+    let (s, mut rx) = show_photos(&d, a, &reqwest::Client::new()).await.unwrap();
+    let v = until(&mut rx, is("playing")).await;
+    assert_eq!((v["photo_index"].as_u64(), v["photos"].as_u64()), (Some(0), Some(3)));
+    let cmd = |c: Value| s.ask(Ask::Cmd(c));
+    // Each turn is one LOAD of a picture (streamType NONE); the picture interrupted before it ends nothing.
+    for (c, want) in [
+        (json!({"do": "next"}), 1),
+        (json!({"do": "photo_index", "index": 2}), 2),
+        (json!({"do": "prev"}), 1),
+    ] {
+        let t = std::time::Instant::now();
+        cmd(c).await.unwrap();
+        eprintln!("a turn on the fake Chromecast took {:?}", t.elapsed());
+        until(&mut rx, |v| v["photo_index"] == want).await;
+    }
+    // Next on the last picture, or the one shown, loads nothing.
+    cmd(json!({"do": "photo_index", "index": 1})).await.unwrap();
+    assert_eq!(
+        fake.tv.lock().unwrap().loads,
+        [&urls[0], &urls[1], &urls[2], &urls[1]].map(String::clone)
+    );
+    // Black, and back to the same picture.
+    cmd(json!({"do": "blank", "on": true})).await.unwrap();
+    until(&mut rx, |v| v["blank"] == true).await;
+    cmd(json!({"do": "blank", "on": false})).await.unwrap();
+    until(&mut rx, |v| v["blank"].is_null() && v["photo_index"] == 1).await;
+    {
+        let tv = fake.tv.lock().unwrap();
+        assert_eq!(tv.loads[4..], [black, urls[1].clone()]);
+        assert!(tv.loads.iter().all(|u| !u.is_empty()));
+        assert!(tv.log.iter().filter(|l| *l == "receiver LAUNCH").count() == 1, "one launch");
+    }
+    assert_eq!(*readied.lock().unwrap(), [0, 1, 2, 1, 1]);
+    assert!(cmd(json!({"do": "photo_index", "index": 3})).await.is_err());
+    assert!(cmd(json!({"do": "seek", "pos": 3})).await.is_err());
+    // Stays while shown (no time passes on a picture), ends on Stop.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(!s.ended());
+    s.ask(Ask::Stop).await.unwrap();
+    assert_eq!(until(&mut rx, is("stopped")).await["reason"], "sender");
+}
+
+#[tokio::test]
+async fn a_dlna_tv_turns_through_an_album() {
+    // A renderer that "plays" a picture for half a second and stops, as many do: the album stays.
+    let fake = FakeRenderer::start(0.5).await;
+    let http = reqwest::Client::new();
+    let d = ssdp::describe(&http, &fake.location)
+        .await
+        .unwrap()
+        .unwrap();
+    let srv = files().await;
+    let (a, _) = album_of(&srv, 3).await;
+    let urls: Vec<String> = a.items.iter().map(|m| m.url.clone()).collect();
+    let (s, mut rx) = show_photos(&d, a, &http).await.unwrap();
+    let v = until(&mut rx, is("playing")).await;
+    assert_eq!(v["photos"], 3);
+    assert_eq!(fake.av.lock().unwrap().uri, urls[0]);
+    let f = fake.av.lock().unwrap().fetches[0].clone();
+    assert_eq!(f.headers["contentfeatures.dlna.org"], cast::DLNA_PHOTO);
+    assert!(fake.av.lock().unwrap().meta.contains("object.item.imageItem.photo"));
+    let t = std::time::Instant::now();
+    s.ask(Ask::Cmd(json!({"do": "next"}))).await.unwrap();
+    eprintln!("a turn on the fake DLNA TV took {:?}", t.elapsed());
+    until(&mut rx, |v| v["photo_index"] == 1).await;
+    assert_eq!(fake.av.lock().unwrap().uri, urls[1]);
+    let acts = fake.actions();
+    let tail: Vec<&str> = acts
+        .iter()
+        .map(String::as_str)
+        .filter(|a| !a.starts_with("Get"))
+        .collect();
+    assert_eq!(tail, ["Stop", "SetAVTransportURI", "Play", "SetAVTransportURI", "Play"]);
+    // STOPPED after a while ends nothing; the TV showing something else does.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert!(!s.ended());
+    s.ask(Ask::Cmd(json!({"do": "blank", "on": true}))).await.unwrap();
+    until(&mut rx, |v| v["blank"] == true).await;
+    fake.av.lock().unwrap().uri = "http://192.0.2.9/other.mp4".into();
+    assert_eq!(until(&mut rx, is("stopped")).await["reason"], "replaced");
 }

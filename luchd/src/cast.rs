@@ -986,7 +986,7 @@ pub fn kind_of(s: &str) -> Kind {
     }
 }
 
-fn is_url(s: &str) -> bool {
+pub fn is_url(s: &str) -> bool {
     s.starts_with("http://") || s.starts_with("https://")
 }
 
@@ -1012,6 +1012,8 @@ pub struct Options {
     /// Relayed links fetched by the browser that cast them instead of luchd: the address of luchctl's gateway for
     /// the extension's `via: browser`, on the loopback only.
     pub through: Option<String>,
+    /// Several photos as a slideshow on a TV without Luch: the next one every this many seconds (at least 2).
+    pub interval: Option<f64>,
 }
 
 impl Options {
@@ -1030,6 +1032,7 @@ impl Options {
             poster: v["poster"].as_str().map(String::from),
             transport: v["transport"].as_str().map(String::from),
             through: v["through"].as_str().map(String::from),
+            interval: v["interval"].as_f64().filter(|i| i.is_finite() && *i > 0.0),
             sources: v["sources"]
                 .as_array()
                 .map(|a| {

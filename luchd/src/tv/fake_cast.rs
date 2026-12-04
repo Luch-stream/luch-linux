@@ -68,13 +68,17 @@ pub struct Tv {
     /// What came in: "namespace type".
     pub log: Vec<String>,
     pub pings_from_sender: u32,
+    /// Every LOAD's contentId, in order.
+    pub loads: Vec<String>,
+    /// What is loaded is a picture (streamType NONE): it stays on the screen, no time passes.
+    still: bool,
     /// A status to push to the sender now (the TV's remote, the end of the video).
     push: Option<Value>,
 }
 
 impl Tv {
     fn advance(&mut self) {
-        if self.state == "PLAYING" {
+        if self.state == "PLAYING" && !self.still {
             if let Some(s) = self.since {
                 self.pos += s.elapsed().as_secs_f64() * self.rate;
                 self.since = Some(Instant::now());
@@ -411,6 +415,15 @@ async fn media(ty: &str, id: u64, v: &Value, tv: &Mutex<Tv>) -> Option<Value> {
             ));
         }
         let mut t = tv.lock().unwrap();
+        // As the receiver does: what was loaded before is told as interrupted first.
+        if t.media_session != 0 && t.state != "IDLE" {
+            let mut was = t.media_status(0);
+            was["status"][0]["playerState"] = json!("IDLE");
+            was["status"][0]["idleReason"] = json!("INTERRUPTED");
+            t.push = Some(was);
+        }
+        t.loads.push(url.clone());
+        t.still = v["media"]["streamType"] == "NONE";
         t.tracks = tracks;
         t.media_session += 1;
         t.content = url;

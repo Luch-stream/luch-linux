@@ -53,6 +53,7 @@ export const WAYS = {
                 "mirror",
                 "media",
                 "photo",
+                "doc",
                 "volume",
                 "subs",
                 "rate",
@@ -117,6 +118,7 @@ export const WAYS = {
                 "mirror",
                 "media",
                 "photo",
+                "doc",
                 "audio",
                 "volume",
                 "rate"
@@ -158,6 +160,7 @@ export const WAYS = {
             "can": [
                 "media",
                 "photo",
+                "doc",
                 "volume",
                 "subs"
             ],

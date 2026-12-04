@@ -130,7 +130,7 @@ const USAGE: &str = "usage: luchctl [--pick] [list | refresh | find [auto|all|md
                 | info [r] | audio [r] auto|on|off|sync | audio format [auto|opus|pcm [r]|default <r>] | reports | report <n> [open|dismiss] | reports auto [on|off]
                 | report [--keep-names] [--send] [what happened]
                 | known | wake [r] | wake <r> learn | wake <r> mac|ble <value>|off | sleep [r]
-                | cast [r] <file|link>... [--title T] [--start m:ss] [--sub file] [--relay] [--paused] [--way kind]
+                | cast [r] <file|link>... [--title T] [--start m:ss] [--sub file] [--relay] [--paused] [--way kind] [--interval s]
                 | ways [r]
                 | media [r] [play|pause|toggle|seek m:ss|skip s|rate x|audio id|sub id|sub off|next|prev|photo n|watch]
                 | volume [r] [0..100|+|-|mute|unmute] | page [r] next|prev|<n> | blank [r] on|off
@@ -154,7 +154,8 @@ const USAGE: &str = "usage: luchctl [--pick] [list | refresh | find [auto|all|md
        wake: turns on a receiver luchd has talked to before (Wake-on-LAN, or the remote's Bluetooth signal that
        `wake <r> learn` picks up while you press the remote's power key with the receiver off)
        cast: photos, or a video or sound the receiver plays itself in its own quality; a link is fetched by the
-       receiver, or with --relay through this computer (a VPN, a login); media: control it, no word: its state
+       receiver, or with --relay through this computer (a VPN, a login); --interval: several photos as a slideshow
+       on a TV without Luch; media: control it, no word: its state
        ways: how luchd reaches a TV (Luch, Google Cast, DLNA...), what each way is and why to pick it; list shows them
        in WAY, the one in use first, and what it can in CAN; cast --way picks another one than luchd would
        mirror audio: this computer's sound only, the TV as a speaker showing what plays (its remote's keys control
@@ -1391,6 +1392,15 @@ fn cast_args(args: &[&str]) -> Result<(Vec<String>, serde_json::Value), String> 
             "--relay" => o["via"] = "sender".into(),
             "--paused" => o["paused"] = true.into(),
             "--way" => o["transport"] = value()?.into(),
+            "--interval" => {
+                let v = value()?;
+                o["interval"] = v
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|s| s.is_finite() && *s > 0.0)
+                    .ok_or(format!("--interval takes seconds, not {v}"))?
+                    .into()
+            }
             a if a.starts_with("--") => return Err(format!("unknown option {a}")),
             a => items.push(absolute(a)),
         }
@@ -2425,6 +2435,10 @@ mod tests {
         // Another way than luchd's own pick: the TV's DLNA instead of its Google Cast.
         let (_, o) = cast_args(&["https://x.example/a.mp4", "--way", "dlna"]).unwrap();
         assert_eq!(o["transport"], "dlna");
+        // Photos as a slideshow on a TV without Luch.
+        let (_, o) = cast_args(&["https://x.example/a.jpg", "--interval", "4"]).unwrap();
+        assert_eq!(o["interval"], 4.0);
+        assert!(cast_args(&["https://x.example/a.jpg", "--interval", "soon"]).is_err());
     }
 
     #[test]

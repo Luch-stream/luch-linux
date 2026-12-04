@@ -12,6 +12,7 @@
 //! AirPlay devices (airplay/) are in the list too, found over `_airplay._tcp` and `_raop._tcp`: they take this
 //! computer's sound (`Mirror(id, "audio")`), and an Apple TV or an AirPlay 2 TV also the screen and links.
 
+pub mod album;
 pub mod cast_stream;
 pub mod castv2;
 pub mod dlna;
@@ -75,6 +76,13 @@ pub const RANKING: &[(&str, &[Kind])] = &[
         "media",
         &[Kind::Luch, Kind::Cast, Kind::AirPlay, Kind::Dlna],
     ),
+    // A presentation: a Luch receiver draws the PDF itself; the others show its pages as pictures (album.rs), a
+    // turn taking a LOAD on Cast (~0.2-0.5 s), a still mirrored over AirPlay (~0.1-0.3 s, after its pairing), a
+    // SetAVTransportURI on DLNA (0.3-1.5 s).
+    (
+        "doc",
+        &[Kind::Luch, Kind::Cast, Kind::AirPlay, Kind::Dlna],
+    ),
 ];
 
 impl Kind {
@@ -107,11 +115,13 @@ impl Kind {
                 "mirror", "media", "photo", "doc", "apps", "volume", "subs", "rate", "audio",
             ],
             Kind::Cast => &[
-                "mirror", "media", "photo", "volume", "subs", "rate", "audio",
+                "mirror", "media", "photo", "doc", "volume", "subs", "rate", "audio",
             ],
             Kind::Miracast => &["mirror"],
-            Kind::Dlna => &["media", "photo", "volume", "subs"],
-            Kind::AirPlay => &["mirror", "media", "photo", "audio", "volume", "rate"],
+            Kind::Dlna => &["media", "photo", "doc", "volume", "subs"],
+            Kind::AirPlay => &[
+                "mirror", "media", "photo", "doc", "audio", "volume", "rate",
+            ],
         }
     }
 
@@ -271,7 +281,14 @@ impl From<&Device> for Entry {
                     .into_iter()
                     .filter(|c| !["mirror", "media", "photo"].contains(c))
                     .collect(),
-                Control::AirPlay(info) => info.can(),
+                // Slides are mirrored to it as stills: wherever its screen can be shown.
+                Control::AirPlay(info) => {
+                    let mut can = info.can();
+                    if can.contains(&"mirror") {
+                        can.insert(can.iter().position(|c| *c == "audio").unwrap_or(can.len()), "doc");
+                    }
+                    can
+                }
                 _ => d.kind.can().to_vec(),
             },
             screen: !matches!(&d.control, Control::AirPlay(info) if info.speaker(&d.model)),
@@ -451,8 +468,9 @@ pub struct Media {
 }
 
 impl Media {
-    /// The first (best) source of a `media` message, or the first picture of a `photo` one. Documents and the TV's
-    /// apps are Luch's alone.
+    /// The first (best) source of a `media` message, or the picture of a `photo` one to show first (all of them:
+    /// `album::from_message`). A document is shown as pictures of its pages (main.rs `slides_to_tv`); the TV's apps
+    /// are Luch's alone.
     pub fn from_message(m: &Value) -> Result<Media, String> {
         let s = |v: &Value| v.as_str().unwrap_or_default().to_string();
         match m["t"].as_str() {
@@ -476,18 +494,8 @@ impl Media {
                 photo: false,
                 ours: m["via"] == "sender",
             }),
-            Some("photo") => {
-                let p = &m["items"][0];
-                Ok(Media {
-                    url: s(&p["url"]),
-                    mime: s(&p["mime"]),
-                    title: s(&p["name"]),
-                    photo: true,
-                    ours: true,
-                    ..Default::default()
-                })
-            }
-            Some("doc") => Err("this TV cannot show documents: only a Luch receiver can".into()),
+            Some("photo") => album::from_message(m).map(|a| a.items[a.index].clone()),
+            Some("doc") => Err("a document goes to this TV as pictures of its pages".into()),
             Some("open_app") => {
                 Err("this TV cannot open YouTube from here: only a Luch receiver can".into())
             }
@@ -532,6 +540,11 @@ impl Session {
 
     pub fn state(&self) -> Value {
         self.state.borrow().clone()
+    }
+
+    /// Its states as they change.
+    pub fn watch(&self) -> watch::Receiver<Value> {
+        self.state.clone()
     }
 
     pub fn ended(&self) -> bool {
@@ -675,6 +688,11 @@ impl Teller {
         );
     }
 
+    /// Tells a state as it is: a session in front of another passes that one's states on (album.rs).
+    pub fn pass(&mut self, v: Value) {
+        self.send(v);
+    }
+
     pub fn error(&mut self, detail: &str) {
         self.send(json!({"t": "media_state", "state": "error", "detail": detail}));
     }
@@ -700,6 +718,27 @@ pub async fn play(
         // Its pairing is luchd's (main.rs `cast_to_tv`): it never comes here.
         Control::AirPlay(_) => Err(format!(
             "{}: an AirPlay device plays links through its pairing",
+            d.name
+        )),
+        Control::Mice => {
+            Err("a Miracast sink shows only a mirrored screen: Mirror it instead".into())
+        }
+    }
+}
+
+/// Shows the pictures of `a` on `d` one at a time (album.rs); returns once the TV shows the first, with the session
+/// and its states.
+pub async fn show_photos(
+    d: &Device,
+    a: album::Album,
+    http: &reqwest::Client,
+) -> Result<(Session, mpsc::UnboundedReceiver<Value>), String> {
+    match &d.control {
+        Control::Dlna { .. } => dlna::show_photos(d, a, http).await,
+        Control::Cast => castv2::show_photos(d, a).await,
+        // Mirrored as stills through its pairing (main.rs `cast_to_tv`): it never comes here.
+        Control::AirPlay(_) => Err(format!(
+            "{}: an AirPlay device shows pictures through its pairing",
             d.name
         )),
         Control::Mice => {
