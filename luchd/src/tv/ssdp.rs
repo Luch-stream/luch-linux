@@ -71,8 +71,22 @@ pub async fn search(target: Target, wait: Duration) -> std::io::Result<Vec<Answe
     sock.set_multicast_loop_v4(true)?;
     let mx = wait.as_secs().clamp(1, 5) as u32;
     let msg = m_search(RENDERER, mx);
-    // UDP may drop one; the spec suggests sending more than once.
+    // UDP may drop one; the spec suggests sending more than once. Out of every LAN interface too: under a VPN that
+    // takes all traffic, the group's route is the tunnel's (WireGuard's 0.0.0.0/0), where no TV answers.
+    let lans: Vec<_> = crate::find::scan::interfaces()
+        .into_iter()
+        .filter(crate::find::scan::scannable)
+        .map(|i| i.addr)
+        .collect();
+    let s = socket2::SockRef::from(&sock);
     for _ in 0..2 {
+        // An error on one interface leaves the others; only the default route's is fatal.
+        for a in &lans {
+            if s.set_multicast_if_v4(a).is_ok() {
+                let _ = sock.send_to(msg.as_bytes(), target.to).await;
+            }
+        }
+        let _ = s.set_multicast_if_v4(&std::net::Ipv4Addr::UNSPECIFIED);
         sock.send_to(msg.as_bytes(), target.to).await?;
     }
     let mut found: Vec<Answer> = Vec::new();
