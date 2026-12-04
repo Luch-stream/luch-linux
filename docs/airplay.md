@@ -147,7 +147,7 @@ answers on UDP 319 and 320, ports only root (or `CAP_NET_BIND_SERVICE`) may open
 | Apple TV (tvOS) | both; flags 0x200 or 0x8 | a code after `/pair-pin-start`, unless "Allow access: everyone" | the code is 4 digits on the TV |
 | Mac, "AirPlay Receiver" (macOS 12+) | both; flags 0x204 | "Allow AirPlay for": *Current User*: only devices of the same Apple account, anything else gets 403 on `/pair-setup` (its log: "Unverified RTSP request denied"); *Anyone on the Same Network* / *Everyone*: transient; "Require password": the password | |
 | AirPort Express 1, older AV receivers, shairport-sync classic | `_raop._tcp` only | none, or an RAOP password | `et=0,1`; an AirPort wants `auth-setup` |
-| A receiver app on an Android TV or a projector (AirPlay 1, `AppleTV3,2`) | both, `_airplay._tcp` without `deviceid`; no HomeKit bits | the raw one (feature 27), none without it | `et=0,3,5`: screen and sound the old way, keyed by FairPlay, on its `_raop._tcp` port ([FairPlay](#fairplay-the-old-way)); links and photos not offered (luchd plays them through a HomeKit pairing only). XGIMI's (AirTunes/220.68, MoGo 4, Horizon 20 Pro on Android 14) takes no plain RAOP although it lists `et=0`: an AirPlay 1 SETUP gets 200 with no `Transport`, a plist SETUP without FairPlay's `ekey`/`eiv` gets "RAOP not initialized" (its log, 2026-12-04) |
+| A receiver app on an Android TV or a projector (AirPlay 1, `AppleTV3,2`) | both, `_airplay._tcp` without `deviceid`; no HomeKit bits | the raw one (feature 27), none without it | `et=0,3,5`: screen and sound the old way, keyed by FairPlay, on its `_raop._tcp` port ([FairPlay](#fairplay-the-old-way)); photos and slides mirrored as stills, links not offered (luchd plays links through a HomeKit pairing only). XGIMI's (AirTunes/220.68, MoGo 4, Horizon 20 Pro on Android 14) takes no plain RAOP although it lists `et=0`: an AirPlay 1 SETUP gets 200 with no `Transport`, a plist SETUP without FairPlay's `ekey`/`eiv` gets "RAOP not initialized" (its log, 2026-12-04) |
 | shairport-sync in AirPlay 2 mode | both | transient | takes PTP streams only: not reachable with NTP |
 
 ## What luchd does, and why
@@ -347,7 +347,7 @@ receiver's side (doubletake's `receiver_fairplay.go`, test-only) checks a sessio
 Where: a device without the HomeKit bits that announces screen mirroring (7) and FairPlay SAP (14), in
 `_airplay._tcp` or `_raop._tcp`'s `ft`; where `_raop._tcp` is there, its `et` has 3 and it asks for no password
 (a password the old way is not done: such a device keeps plain RAOP for its sound). `luchctl list` shows it with
-`mirror`, `audio`, `volume`; links and photos are not offered. Apple TVs, Macs, LG, Samsung and the rest with
+`mirror`, `photo` (mirrored as stills, as are slides), `audio`, `volume`; links are not offered. Apple TVs, Macs, LG, Samsung and the rest with
 HomeKit pairing go on as before.
 
 The session (session.rs `legacy_link`, screen.rs), in order:

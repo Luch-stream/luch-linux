@@ -442,8 +442,8 @@ function showFile(path) {
         });
 }
 
-/** A TV without the Luch app (luchd's "cast:", "dlna:", "airplay:" and "miracast:" ids): it cannot sleep or show a
- * presentation. */
+/** A TV without the Luch app (luchd's "cast:", "dlna:", "airplay:" and "miracast:" ids): it cannot sleep, and shows
+ * a presentation only as pictures where Devices says "doc". */
 function isTv(id) {
     return /^(cast|dlna|airplay|miracast):/.test(id);
 }
@@ -855,8 +855,9 @@ class LuchToggle extends QuickMenuToggle {
                         await this._proxy.CastAsync(id, files, Ways.castOptions(view));
                 });
             }
-            // A presentation needs the receiver's document view, which TVs without Luch do not have.
-            if (!isTv(id)) {
+            // A presentation: drawn by a Luch receiver, or shown as pictures of its pages on a TV whose way says
+            // "doc" (Cast, AirPlay, DLNA; not one that only mirrors).
+            if (!isTv(id) || this._devices.get(id)?.can?.includes('doc')) {
                 add(T.present, async () => {
                     const [file] = await chooseFiles(T.choosePresentation, false);
                     if (!file)

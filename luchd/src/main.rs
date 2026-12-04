@@ -1665,6 +1665,9 @@ impl Luch {
             if let (Some(srv), Some(d)) = (FILES.get(), self.tvs.device(&id)) {
                 srv.forget(d.address);
             }
+            if let Some(p) = PRESENTER.get() {
+                p.end(&id);
+            }
             return r.map(|_| ()).map_err(fdo::Error::Failed);
         }
         self.send_to(&id, json!({"t": "stop"})).await?;
@@ -1795,6 +1798,31 @@ impl Luch {
     /// Turns the page of the document the receiver shows: "next", "prev" or a page number from 1. Returns
     /// "page/pages".
     async fn doc_page(&self, id: String, what: String) -> fdo::Result<String> {
+        // Slides shown as pictures on a TV without Luch: its session turns them.
+        let tv_state = self.tvs.with(&id, |s| s.state()).await;
+        if let Some(state) = tv_state.filter(|s| s["photos"].is_u64()) {
+            let (page, pages) = (
+                state["photo_index"].as_u64().unwrap_or(0),
+                state["photos"].as_u64().unwrap_or(0).max(1),
+            );
+            let to = match what.as_str() {
+                "next" | "+" => (page + 1).min(pages - 1),
+                "prev" | "-" => page.saturating_sub(1),
+                n => n
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|n| (1..=pages).contains(n))
+                    .map(|n| n - 1)
+                    .ok_or_else(|| {
+                        fdo::Error::InvalidArgs(format!("page 1..{pages}, next or prev"))
+                    })?,
+            };
+            let cmd = json!({"do": "photo_index", "index": to});
+            if let Some(r) = self.tvs.ask(&id, tv::Ask::Cmd(cmd)).await {
+                r.map_err(fdo::Error::Failed)?;
+            }
+            return Ok(format!("{}/{pages}", to + 1));
+        }
         let (page, pages) = self
             .st
             .lock()
@@ -1854,6 +1882,47 @@ impl Luch {
         .await
         .map_err(|e| fdo::Error::Failed(e.to_string()))?
         .map_err(fdo::Error::Failed)?;
+        // A TV without Luch shows the slides as pictures (tv/album.rs); one that only mirrors cannot show them.
+        let groups = self.groups().await;
+        if let Some(g) = groups.iter().find(|g| g.ways.iter().any(|w| w.id == id)) {
+            let row = g.ways[0].id.clone();
+            match tv::best_for(g, "doc") {
+                Some(w) if w.kind == tv::Kind::Luch => {}
+                Some(w) => {
+                    let d = self
+                        .tvs
+                        .device(&w.id)
+                        .ok_or_else(|| fdo::Error::Failed("the TV went away".into()))?;
+                    let (session, pages) = self.slides_to_tv(&row, &d, &pdf, &name, 0, conn).await?;
+                    let (cmd, events) = tv::album::deck(session);
+                    let srv = PRESENTER
+                        .get_or_try_init(present::Server::start)
+                        .await
+                        .map_err(|e| fdo::Error::Failed(format!("presenter view: {e}")))?;
+                    let show = present::Show::new(
+                        row,
+                        d.name.clone(),
+                        name,
+                        pdf,
+                        notes,
+                        false,
+                        cmd,
+                        events,
+                        0,
+                        pages as u64,
+                        Some(quiet_session(conn).await),
+                    );
+                    return Ok(srv.add(show));
+                }
+                None => {
+                    return Err(fdo::Error::NotSupported(format!(
+                        "{} shows no pictures from here, only a mirrored screen: mirror a second screen to it \
+                         (Mirror with \"virtual\") and show the presentation full screen there",
+                        g.ways[0].name
+                    )))
+                }
+            }
+        }
         let options = json!({ "title": name }).to_string();
         self.cast(
             id.clone(),
@@ -1903,6 +1972,18 @@ impl Luch {
         let v = present::sanitize(&v)
             .filter(|v| v["t"] != "doc_page")
             .ok_or_else(|| fdo::Error::InvalidArgs("not a pointer, ink or blank message".into()))?;
+        // Slides on a TV without Luch black out with a black picture; pointer and ink need a receiver.
+        if self.tvs.with(&id, |_| ()).await.is_some() {
+            if v["t"] != "blank" {
+                return Err(fdo::Error::NotSupported(
+                    "only a Luch receiver draws a pointer or ink".into(),
+                ));
+            }
+            let cmd = json!({"do": "blank", "on": v["on"]});
+            if let Some(r) = self.tvs.ask(&id, tv::Ask::Cmd(cmd)).await {
+                return r.map(|_| ()).map_err(fdo::Error::Failed);
+            }
+        }
         self.send_to(&id, v).await
     }
 
@@ -2138,6 +2219,8 @@ impl Luch {
     }
 
     /// `Cast` to a TV without Luch: the same message a Luch receiver would get, played through the TV's own way.
+    /// Several photos are an album the TV turns through (tv/album.rs), with `interval` a slideshow; a document is
+    /// shown as pictures of its pages (`slides_to_tv`).
     async fn cast_to_tv(
         &self,
         row: &str,
@@ -2146,6 +2229,30 @@ impl Luch {
         mut o: cast::Options,
         conn: &Connection,
     ) -> fdo::Result<String> {
+        if let Some(doc) = items
+            .iter()
+            .find(|i| cast::kind_of(i) == cast::Kind::Document)
+        {
+            if cast::is_url(doc) {
+                return Err(fdo::Error::InvalidArgs(
+                    "a document has to be a file on this computer".into(),
+                ));
+            }
+            let path = std::path::PathBuf::from(doc.strip_prefix("file://").unwrap_or(doc));
+            let name = o.title.clone().unwrap_or_else(|| {
+                path.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            });
+            let out = std::env::temp_dir().join(format!("luch-doc-{}", std::process::id()));
+            let pdf = tokio::task::spawn_blocking(move || cast::to_pdf(&path, &out))
+                .await
+                .map_err(|e| fdo::Error::Failed(e.to_string()))?
+                .map_err(fdo::Error::Failed)?;
+            self.slides_to_tv(row, &d, &pdf, &name, o.start.max(0.0) as usize, conn)
+                .await?;
+            return Ok("doc".into());
+        }
         // Such a TV cannot send a page's headers: a link that needs them goes through luchd.
         if !o.headers.is_empty() && o.via.is_none() {
             o.via = Some("sender".into());
@@ -2158,69 +2265,122 @@ impl Luch {
         let msg = cast::build(&items, &o, srv, d.address, me).map_err(fdo::Error::InvalidArgs)?;
         let kind = msg["t"].as_str().unwrap_or("").to_string();
         let mut m = tv::Media::from_message(&msg).map_err(fdo::Error::NotSupported)?;
+        let album = tv::album::from_message(&msg)
+            .ok()
+            .filter(|a| a.items.len() > 1 || o.interval.is_some());
         match d.kind {
             tv::Kind::Dlna => tv::dlna::prepare(srv, &m),
             tv::Kind::Cast => tv::castv2::prepare(srv, &mut m),
             tv::Kind::Luch | tv::Kind::AirPlay | tv::Kind::Miracast => {}
         }
-        let (session, mut states) = if d.kind == tv::Kind::AirPlay {
-            if matches!(&d.control, tv::Control::AirPlay(i) if i.old_way()) {
-                return Err(fdo::Error::NotSupported(format!(
-                    "{}: it takes links and photos only by AirPlay 1's web server, which Luch does not drive: \
-                     mirror the screen to it instead",
-                    d.name
-                )));
-            }
-            // Its pairing is ours: a code or a password it asks for is told as for its sound.
-            let (target, link) =
-                airplay_link(&self.st, conn, &d, &self.sender_id, &self.host).await?;
-            // A photo goes as it is (`/photo`, a JPEG); one it cannot take that way is mirrored as a still.
-            let urls: Vec<String> = msg["items"]
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|i| i["url"].as_str().map(String::from))
-                        .collect()
+        let urls: Vec<String> = msg["items"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|i| i["url"].as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        // An AirPlay device's photos come from our files, read here (`/photo` or mirrored as stills).
+        let load: airplay::still::Load = {
+            let (urls, http) = (Arc::new(urls.clone()), self.http.clone());
+            Arc::new(move |n| {
+                let (urls, http) = (urls.clone(), http.clone());
+                Box::pin(async move {
+                    let u = urls.get(n).ok_or("no such photo")?;
+                    srv.read(u, &http).await
                 })
-                .unwrap_or_default();
-            let index = msg["index"].as_u64().unwrap_or(0) as usize;
-            let jpeg = match (m.photo, urls.get(index)) {
-                (true, Some(u)) => Some(
-                    srv.read(u, &self.http)
-                        .await
-                        .map_err(|e| fdo::Error::Failed(format!("{}: the photo: {e}", d.name)))?,
-                ),
-                _ => None,
-            };
-            let fail = |e: airplay::session::Fail| fdo::Error::Failed(format!("{}: {e}", d.name));
-            match airplay::play::play(&target, &d.id, link, m, &self.http, jpeg).await {
-                Err(airplay::session::Fail::Other(w)) if w == airplay::play::NO_PHOTO => {
-                    eprintln!("[luchd] {}: {w}: mirroring the photo", d.name);
-                    let (target, link) =
-                        airplay_link(&self.st, conn, &d, &self.sender_id, &self.host).await?;
-                    let (urls, http) = (Arc::new(urls), self.http.clone());
-                    let load: airplay::still::Load = Arc::new(move |n| {
-                        let (urls, http) = (urls.clone(), http.clone());
-                        Box::pin(async move {
-                            let u = urls.get(n).ok_or("no such photo")?;
-                            srv.read(u, &http).await
-                        })
-                    });
-                    let render: airplay::still::Render =
-                        Arc::new(|b, size| airplay::still::decode(&b, size));
-                    let count = msg["items"].as_array().map_or(1, Vec::len);
-                    airplay::still::show(&target, link, count, index, load, render)
-                        .await
-                        .map_err(fail)?
-                }
-                r => r.map_err(fail)?,
+            })
+        };
+        let (session, states) = match (d.kind, album) {
+            (tv::Kind::AirPlay, Some(a)) => {
+                // Several photos: mirrored as stills, which turn without a new connection each.
+                self.airplay_stills(&d, a.items.len(), a.index, load, conn)
+                    .await?
             }
-        } else {
-            tv::play(&d, m, &self.http)
+            (_, Some(a)) => tv::show_photos(&d, a, &self.http)
                 .await
-                .map_err(fdo::Error::Failed)?
+                .map_err(fdo::Error::Failed)?,
+            (tv::Kind::AirPlay, None) if matches!(&d.control, tv::Control::AirPlay(i) if i.old_way()) =>
+            {
+                // A FairPlay-only device (XGIMI, Apple TV 3) plays links only by AirPlay 1's web server, which Luch
+                // does not drive; its pictures are mirrored as stills.
+                if !m.photo {
+                    return Err(fdo::Error::NotSupported(format!(
+                        "{}: it takes links only by AirPlay 1's web server, which Luch does not drive: \
+                         mirror the screen to it, or use its Google Cast or DLNA way",
+                        d.name
+                    )));
+                }
+                let index = msg["index"].as_u64().unwrap_or(0) as usize;
+                self.airplay_stills(&d, urls.len().max(1), index, load, conn)
+                    .await?
+            }
+            (tv::Kind::AirPlay, None) => {
+                // Its pairing is ours: a code or a password it asks for is told as for its sound.
+                let (target, link) =
+                    airplay_link(&self.st, conn, &d, &self.sender_id, &self.host).await?;
+                // A photo goes as it is (`/photo`, a JPEG); one it cannot take that way is mirrored as a still.
+                let index = msg["index"].as_u64().unwrap_or(0) as usize;
+                let jpeg =
+                    match (m.photo, urls.get(index)) {
+                        (true, Some(u)) => Some(srv.read(u, &self.http).await.map_err(|e| {
+                            fdo::Error::Failed(format!("{}: the photo: {e}", d.name))
+                        })?),
+                        _ => None,
+                    };
+                let fail =
+                    |e: airplay::session::Fail| fdo::Error::Failed(format!("{}: {e}", d.name));
+                match airplay::play::play(&target, &d.id, link, m, &self.http, jpeg).await {
+                    Err(airplay::session::Fail::Other(w)) if w == airplay::play::NO_PHOTO => {
+                        eprintln!("[luchd] {}: {w}: mirroring the photo", d.name);
+                        self.airplay_stills(&d, urls.len().max(1), index, load, conn)
+                            .await?
+                    }
+                    r => r.map_err(fail)?,
+                }
+            }
+            (_, None) => tv::play(&d, m, &self.http)
+                .await
+                .map_err(fdo::Error::Failed)?,
+        };
+        let (session, states) = match o.interval {
+            Some(secs) if kind == "photo" => {
+                tv::album::slideshow(session, states, Duration::from_secs_f64(secs))
+            }
+            _ => (session, states),
         };
         eprintln!("[luchd] {} plays {kind} over {}", d.name, d.kind.as_str());
+        self.follow_tv(row, &d, session, states, conn).await;
+        Ok(kind)
+    }
+
+    /// Photos mirrored as stills on an AirPlay device, through its pairing (airplay/still.rs).
+    async fn airplay_stills(
+        &self,
+        d: &tv::Device,
+        count: usize,
+        index: usize,
+        load: airplay::still::Load,
+        conn: &Connection,
+    ) -> fdo::Result<(tv::Session, mpsc::UnboundedReceiver<Value>)> {
+        let (target, link) = airplay_link(&self.st, conn, d, &self.sender_id, &self.host).await?;
+        let render: airplay::still::Render = Arc::new(|b, size| airplay::still::decode(&b, size));
+        airplay::still::show(&target, link, count, index, load, render)
+            .await
+            .map_err(|e| fdo::Error::Failed(format!("{}: {e}", d.name)))
+    }
+
+    /// What plays on a TV row now: StopCast, MediaCmd and SetVolume reach it, its states are told as
+    /// MediaStateChanged, and its files are no longer served once it stops.
+    async fn follow_tv(
+        &self,
+        row: &str,
+        d: &tv::Device,
+        session: tv::Session,
+        mut states: mpsc::UnboundedReceiver<Value>,
+        conn: &Connection,
+    ) {
         self.tvs.start(row, session.clone()).await;
         changed(conn).await;
         let (conn, row, tvs, address) =
@@ -2233,12 +2393,104 @@ impl Luch {
                 }
                 media_changed(&conn, &row, &v).await;
                 if v["state"] == "stopped" {
-                    srv.forget(address);
+                    if let Some(srv) = FILES.get() {
+                        srv.forget(address);
+                    }
                     changed(&conn).await;
                 }
             }
         });
-        Ok(kind)
+    }
+
+    /// A PDF on a TV without Luch, its pages as pictures of the TV's size (present::Slides): Cast and DLNA show
+    /// each by its link, AirPlay has each mirrored as a still. Pages are made when first shown and the next ones
+    /// ahead. Returns the session (turned by `photo_index`, `next`, `prev`, `blank`) and the number of pages.
+    async fn slides_to_tv(
+        &self,
+        row: &str,
+        d: &tv::Device,
+        pdf: &std::path::Path,
+        name: &str,
+        start: usize,
+        conn: &Connection,
+    ) -> fdo::Result<(tv::Session, usize)> {
+        let p = pdf.to_path_buf();
+        let slides =
+            tokio::task::spawn_blocking(move || present::Slides::new(&p, present::TV_SLIDE))
+                .await
+                .map_err(|e| fdo::Error::Failed(e.to_string()))?
+                .map_err(fdo::Error::Failed)?;
+        let slides = Arc::new(slides);
+        let pages = slides.pages;
+        let start = start.min(pages.saturating_sub(1));
+        // The first slide made here: a missing tool is told now, not as a TV that shows nothing.
+        let t = std::time::Instant::now();
+        slides.ready(start).await.map_err(fdo::Error::Failed)?;
+        eprintln!(
+            "[luchd] {name}: {pages} slides, the first made in {} ms",
+            t.elapsed().as_millis()
+        );
+        let (session, states) = if d.kind == tv::Kind::AirPlay {
+            let s = slides.clone();
+            let load: airplay::still::Load = Arc::new(move |n| {
+                let s = s.clone();
+                Box::pin(async move {
+                    s.ready_and_ahead(n).await?;
+                    tokio::fs::read(s.path(n)).await.map_err(|e| e.to_string())
+                })
+            });
+            self.airplay_stills(d, pages, start, load, conn).await?
+        } else {
+            let me = tv::local_for(d.address)
+                .map_err(|e| fdo::Error::Failed(format!("no way to {}: {e}", d.address)))?;
+            let srv = files()
+                .await
+                .map_err(|e| fdo::Error::Failed(format!("cannot serve files: {e}")))?;
+            let picture = |path: std::path::PathBuf, file: &str, title: String| {
+                let t = srv.share(cast::Item::File(path), d.address, "image/jpeg");
+                tv::Media {
+                    url: srv.url(me, &t, file),
+                    mime: "image/jpeg".into(),
+                    title,
+                    photo: true,
+                    ours: true,
+                    ..Default::default()
+                }
+            };
+            let items = (0..pages)
+                .map(|n| {
+                    picture(
+                        slides.path(n),
+                        &format!("slide-{}.jpg", n + 1),
+                        format!("{name} {}/{pages}", n + 1),
+                    )
+                })
+                .collect();
+            let mut album = tv::album::Album::new(items, start);
+            if slides.black().await {
+                album.blank = Some(picture(slides.black_path(), "black.jpg", name.to_string()));
+            }
+            let s = slides.clone();
+            album.prepare = Some(Arc::new(move |n| {
+                let s = s.clone();
+                Box::pin(async move { s.ready_and_ahead(n).await })
+            }));
+            tv::show_photos(d, album, &self.http)
+                .await
+                .map_err(fdo::Error::Failed)?
+        };
+        // The slides stay as long as the session: its states end with it.
+        let (s2, mut st2) = (slides, states);
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Some(v) = st2.recv().await {
+                let _ = tx.send(v);
+            }
+            drop(s2);
+        });
+        eprintln!("[luchd] {} shows {name} over {}", d.name, d.kind.as_str());
+        self.follow_tv(row, d, session.clone(), rx, conn).await;
+        Ok((session, pages))
     }
 
     async fn send_to(&self, id: &str, v: Value) -> fdo::Result<()> {
@@ -3816,6 +4068,28 @@ fn mirror_source(source: &str) -> fdo::Result<ashpd::desktop::screencast::Source
     }
 }
 
+/// The picture's size for Cast Streaming: as asked, else 1920x1080 (`LUCH_SIZE`) at most, at the shape of the screen
+/// shown (`shown`; a Cast receiver scales the picture to its screen). A second screen (`virtual`) is made at the TV's
+/// own shape and size, so it fills the TV without bars.
+fn cast_mirror_size(
+    source: ashpd::desktop::screencast::SourceType,
+    requested: (u32, u32),
+    shown: Option<display::Size>,
+) -> display::Size {
+    if requested != (0, 0) {
+        return display::Size {
+            width: requested.0,
+            height: requested.1,
+        };
+    }
+    let (width, height) = mirror::session_size(std::env::var("LUCH_SIZE").ok().as_deref(), None);
+    let tv = display::Size { width, height };
+    match source {
+        ashpd::desktop::screencast::SourceType::MONITOR => display::show_size(shown, tv),
+        _ => tv,
+    }
+}
+
 /// Mirrors to a TV with Google Cast and no Luch (docs/other-tvs.md): the same capture modes, the media through a Cast
 /// Streaming session (tv/cast_stream) instead of Luch's UDP. `row` is the TV's row; `d` its Cast way.
 async fn start_cast_mirror(
@@ -3859,21 +4133,13 @@ async fn start_cast_mirror(
             "this computer's GPU encodes no picture a TV with Cast takes (H.264, HEVC or AV1 over VA-API)".into(),
         ));
     }
-    // 1920x1080 at most, at the shape of the screen shown (a Cast receiver scales the picture to its screen).
-    let size = if requested != (0, 0) {
-        display::Size {
-            width: requested.0,
-            height: requested.1,
+    let shown = match source {
+        ashpd::desktop::screencast::SourceType::MONITOR if requested == (0, 0) => {
+            display::biggest_monitor().await.map(|m| m.0)
         }
-    } else {
-        let (width, height) =
-            mirror::session_size(std::env::var("LUCH_SIZE").ok().as_deref(), None);
-        let shown = match source {
-            ashpd::desktop::screencast::SourceType::WINDOW => None,
-            _ => display::biggest_monitor().await.map(|m| m.0),
-        };
-        display::show_size(shown, display::Size { width, height })
+        _ => None,
     };
+    let size = cast_mirror_size(source, requested, shown);
     // Sound only always carries sound, whatever the person chose for mirroring; a Cast receiver plays Opus or AAC.
     let chosen_audio = if audio_only {
         "on".to_string()
@@ -6412,6 +6678,11 @@ async fn serve() -> Result<(), Box<dyn Error>> {
 mod tests {
     /// A Miracast session's capture in the tests, which have no screen: `start` answered, then a picture every
     /// 1/60 s into the sink's media until StopMirror (passed on as `stop`) or the sink's end.
+    /// What the last fake capture was asked to capture, and at what size.
+    pub(crate) static CAPTURED: std::sync::Mutex<
+        Option<(ashpd::desktop::screencast::SourceType, crate::display::Size)>,
+    > = std::sync::Mutex::new(None);
+
     pub(crate) async fn fake_capture(
         t: crate::mirror::Target,
         cmd: tokio::sync::mpsc::Sender<crate::mirror::Cmd>,
@@ -6420,6 +6691,7 @@ mod tests {
     ) -> Result<&'static str, String> {
         use crate::mirror::{Cmd, Ctl};
         use serde_json::json;
+        *CAPTURED.lock().unwrap() = Some((t.source, t.size));
         let media = t.sink.expect("a Miracast sink's media").media;
         cmd.send(Cmd::Send(json!({"t": "start"})))
             .await
@@ -7734,5 +8006,138 @@ mod tests {
         let mut rd = BufReader::new(rd);
         assert_eq!(read_msg(&mut rd).await.unwrap().unwrap()["t"], "pong");
         assert!(read_msg(&mut rd).await.is_err());
+    }
+
+    #[test]
+    fn a_second_screen_on_a_cast_tv_is_the_tvs_size() {
+        use crate::display::Size;
+        use ashpd::desktop::screencast::SourceType;
+        if std::env::var("LUCH_SIZE").is_ok_and(|v| !v.trim().is_empty()) {
+            return eprintln!("LUCH_SIZE set: skipped");
+        }
+        let laptop = Some(Size {
+            width: 2560,
+            height: 1600,
+        });
+        let tv = Size {
+            width: 1920,
+            height: 1080,
+        };
+        // A screen shown keeps its shape inside the TV's box; a second screen is made at the TV's own.
+        assert_eq!(
+            super::cast_mirror_size(SourceType::MONITOR, (0, 0), laptop),
+            Size {
+                width: 1728,
+                height: 1080
+            }
+        );
+        assert_eq!(
+            super::cast_mirror_size(SourceType::VIRTUAL, (0, 0), laptop),
+            tv
+        );
+        assert_eq!(
+            super::cast_mirror_size(SourceType::VIRTUAL, (0, 0), None),
+            tv
+        );
+        assert_eq!(
+            super::cast_mirror_size(SourceType::WINDOW, (0, 0), None),
+            tv
+        );
+        assert_eq!(
+            super::cast_mirror_size(SourceType::VIRTUAL, (1280, 720), laptop),
+            Size {
+                width: 1280,
+                height: 720
+            }
+        );
+    }
+
+    /// `Mirror(id, "virtual")` to a Miracast sink over the network: the second screen is captured at the mode the
+    /// sink agreed to, the size the TV shows full.
+    #[tokio::test]
+    async fn a_second_screen_over_miracast_is_the_sinks_size() {
+        use crate::tv::wfd::{fake_sink, mice, tests as wt};
+        use ashpd::desktop::screencast::SourceType;
+        let _seen = crate::p2p::sightings::TEST_LOCK.lock().await;
+        let Ok(client) = zbus::Connection::session().await else {
+            return eprintln!("no session bus: skipped");
+        };
+        let sink = fake_sink::FakeSink::start(wt::profile(wt::SAMSUNG_AGENT, wt::SAMSUNG)).await;
+        let txt = HashMap::from([(
+            "container_id".to_string(),
+            "5f1c2e3d-0000-1000-8000-00000000bb01".to_string(),
+        )]);
+        let d = mice::device("[TV] Samsung", "127.0.0.1", sink.mice.port(), &txt).unwrap();
+        let id = d.id.clone();
+        let tvs = crate::tv::Tvs::new();
+        tvs.saw(d);
+        let (discovery, _worker) = crate::discovery::Discovery::new();
+        let shared = crate::Shared::default();
+        let finder = crate::find::Finder::new(crate::find::Ctx {
+            st: shared.clone(),
+            sender_id: "test".into(),
+            host: "Linux Laptop".into(),
+            discovery: discovery.clone(),
+        });
+        let luch = crate::Luch {
+            st: shared,
+            sender_id: "test".into(),
+            host: "Linux Laptop".into(),
+            discovery,
+            ident: None,
+            finder,
+            tvs,
+            http: reqwest::Client::new(),
+            upd: Default::default(),
+        };
+        let server = zbus::connection::Builder::session()
+            .unwrap()
+            .serve_at(p::DBUS_PATH, luch)
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let dest = server.unique_name().unwrap().to_owned();
+        let call = |m: &'static str, args: (String, &'static str)| {
+            let (client, dest) = (client.clone(), dest.clone());
+            async move {
+                client
+                    .call_method(
+                        Some(dest.as_str()),
+                        p::DBUS_PATH,
+                        Some(p::DBUS_NAME),
+                        m,
+                        &args,
+                    )
+                    .await
+            }
+        };
+        *CAPTURED.lock().unwrap() = None;
+        call("Mirror", (id.clone(), "virtual")).await.unwrap();
+        let mut got = None;
+        for _ in 0..100 {
+            got = *CAPTURED.lock().unwrap();
+            if got.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let (source, size) = got.expect("the capture started");
+        assert_eq!(source, SourceType::VIRTUAL);
+        assert_eq!(
+            (size.width, size.height),
+            (1920, 1080),
+            "the sink's 1080p mode"
+        );
+        client
+            .call_method(
+                Some(dest.as_str()),
+                p::DBUS_PATH,
+                Some(p::DBUS_NAME),
+                "StopMirror",
+                &(id,),
+            )
+            .await
+            .unwrap();
     }
 }

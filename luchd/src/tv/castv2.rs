@@ -26,7 +26,10 @@ use tokio_rustls::{
     },
 };
 
-use super::{session, Ask, Device, Ends, Media, Reply, Session};
+use super::{
+    album::{Album, Turn},
+    session, Ask, Device, Ends, Media, Reply, Session,
+};
 use crate::cast;
 
 pub const NS_CONNECTION: &str = "urn:x-cast:com.google.cast.tp.connection";
@@ -557,9 +560,65 @@ pub async fn play(
         last: (String::new(), 0.0, Instant::now()),
         volume,
         pending: HashMap::new(),
+        album: None,
+        turning: HashMap::new(),
     };
     match p.status(&first, &mut ends.tell) {
         // Over before it began (a picture shown and done, an error): the session ends with this.
+        Ending::Yes(why) => ends.tell.stopped(why),
+        Ending::No => {
+            tokio::spawn(p.run(ends));
+        }
+    }
+    Ok((s, states))
+}
+
+/// Launches the Default Media Receiver on `d` and shows the album's pictures there, one LOAD each (album.rs); returns
+/// once the first is shown. The receiver fetches each picture as it comes: a turn takes a LOAD and a fetch.
+pub async fn show_photos(
+    d: &Device,
+    a: Album,
+) -> Result<(Session, mpsc::UnboundedReceiver<Value>), String> {
+    let first = Turn::To(a.index);
+    a.ready(first).await?;
+    let Launched {
+        mut ch,
+        app_session,
+        transport,
+        volume,
+    } = launch(d, DEFAULT_MEDIA_RECEIVER, json!({})).await?;
+    let id = ch
+        .request(&transport, NS_MEDIA, load(a.shows(first), &app_session))
+        .await
+        .map_err(|e| e.to_string())?;
+    let answer = ch.answer(id, Duration::from_secs(30)).await?;
+    if answer["type"] != "MEDIA_STATUS" {
+        ch.close_app(&app_session, &transport).await;
+        return Err(format!(
+            "the Chromecast could not show it: {}",
+            answer["reason"]
+                .as_str()
+                .or(answer["type"].as_str())
+                .unwrap_or("?")
+        ));
+    }
+    let (s, mut ends, states) = session();
+    a.tell(&mut ends.tell);
+    ends.tell.asked();
+    let mut p = Player {
+        ch,
+        transport,
+        app_session,
+        media_session: None,
+        dur: None,
+        rate: 0.0,
+        last: (String::new(), 0.0, Instant::now()),
+        volume,
+        pending: HashMap::new(),
+        album: Some(a),
+        turning: HashMap::new(),
+    };
+    match p.status(&answer, &mut ends.tell) {
         Ending::Yes(why) => ends.tell.stopped(why),
         Ending::No => {
             tokio::spawn(p.run(ends));
@@ -579,6 +638,10 @@ struct Player {
     last: (String, f64, Instant),
     volume: Value,
     pending: HashMap<u64, Reply>,
+    /// Pictures shown one at a time (album.rs): each turn is a LOAD of its own.
+    album: Option<Album>,
+    /// The turn each LOAD in flight makes, by its request id.
+    turning: HashMap<u64, Turn>,
 }
 
 /// How a MEDIA_STATUS ends a session, if it does.
@@ -590,6 +653,9 @@ enum Ending {
 impl Player {
     /// Tells a MEDIA_STATUS as a media_state.
     fn status(&mut self, v: &Value, tell: &mut super::Teller) -> Ending {
+        if self.album.is_some() {
+            return self.picture_status(v, tell);
+        }
         let Some(s) = v["status"].as_array().and_then(|a| a.first()) else {
             // Nothing loaded any more: stopped on the TV (or by another phone).
             return if self.media_session.is_some() {
@@ -633,6 +699,43 @@ impl Player {
         self.last = (state.to_string(), pos, Instant::now());
         tell.tell(state, pos, self.dur, self.rate);
         Ending::No
+    }
+
+    /// A MEDIA_STATUS while pictures are shown: the receiver goes IDLE between them (INTERRUPTED by the next LOAD,
+    /// FINISHED or nothing loaded for a moment), which ends nothing; only a stop on the TV (CANCELLED) does, or the
+    /// app gone (RECEIVER_STATUS).
+    fn picture_status(&mut self, v: &Value, tell: &mut super::Teller) -> Ending {
+        if let Some(s) = v["status"].as_array().and_then(|a| a.first()) {
+            if s["playerState"] == "IDLE" && s["idleReason"] == "CANCELLED" {
+                return Ending::Yes("receiver");
+            }
+            // The picture before, interrupted by this one's LOAD, keeps its own id.
+            if let Some(id) = s["mediaSessionId"]
+                .as_u64()
+                .filter(|_| s["playerState"] != "IDLE")
+            {
+                self.media_session = Some(id);
+            }
+        }
+        tell.tell("playing", 0.0, None, 0.0);
+        Ending::No
+    }
+
+    /// A turn of the album: its LOAD sent, or why not.
+    async fn turn(&mut self, t: Turn) -> Result<Option<u64>, String> {
+        let a = self.album.as_ref().ok_or("no pictures here")?;
+        if a.same(t) {
+            return Ok(None);
+        }
+        a.ready(t).await?;
+        let req = load(a.shows(t), &self.app_session);
+        let id = self
+            .ch
+            .request(&self.transport, NS_MEDIA, req)
+            .await
+            .map_err(|_| "the Chromecast went away".to_string())?;
+        self.turning.insert(id, t);
+        Ok(Some(id))
     }
 
     fn pos_now(&self) -> f64 {
@@ -695,7 +798,32 @@ impl Player {
                         }
                         Ask::Cmd(c) => {
                             ends.tell.asked();
-                            self.media_request(c).map(|r| (self.transport.clone(), NS_MEDIA, r))
+                            match self.album.as_ref().and_then(|a| a.turn(c)) {
+                                Some(Err(e)) => {
+                                    let _ = reply.send(Err(e));
+                                    continue;
+                                }
+                                Some(Ok(t)) => {
+                                    match self.turn(t).await {
+                                        Ok(Some(id)) => { self.pending.insert(id, reply); }
+                                        Ok(None) => {
+                                            if let Some(a) = &self.album { a.tell(&mut ends.tell); }
+                                            ends.tell.tell("playing", 0.0, None, 0.0);
+                                            let _ = reply.send(Ok(json!({})));
+                                        }
+                                        Err(e) => {
+                                            let gone = e.contains("went away");
+                                            let _ = reply.send(Err(e));
+                                            if gone { break "gone"; }
+                                        }
+                                    }
+                                    continue;
+                                }
+                                None if self.album.is_some() && c["do"] != "state" => {
+                                    Err("pictures turn with next, prev and photo_index".to_string())
+                                }
+                                None => self.media_request(c).map(|r| (self.transport.clone(), NS_MEDIA, r)),
+                            }
                         }
                         Ask::Volume(v) => Ok((PLATFORM.to_string(), NS_RECEIVER, volume_request(&self.volume, v))),
                     };
@@ -723,6 +851,11 @@ impl Player {
                     let ty = v["type"].as_str().unwrap_or("");
                     match ty {
                         "MEDIA_STATUS" => {
+                            let turned = v["requestId"].as_u64().and_then(|id| self.turning.remove(&id));
+                            if let (Some(t), Some(a)) = (turned, self.album.as_mut()) {
+                                a.turned(t);
+                                a.tell(&mut ends.tell);
+                            }
                             if let Some(r) = answer { let _ = r.send(Ok(json!({}))); }
                             if let Ending::Yes(why) = self.status(&v, &mut ends.tell) { break why; }
                         }
@@ -734,6 +867,7 @@ impl Player {
                         }
                         "CLOSE" if m.namespace == NS_CONNECTION => break "receiver",
                         _ => {
+                            if let Some(id) = v["requestId"].as_u64() { self.turning.remove(&id); }
                             if let Some(r) = answer {
                                 let _ = r.send(Err(v["reason"].as_str().unwrap_or(ty).to_string()));
                             }

@@ -155,6 +155,10 @@ impl Info {
         if (ap2 && bit(f, F_SCREEN)) || self.old_way() {
             can.push("mirror");
         }
+        if self.old_way() {
+            // Its pictures are mirrored as stills (still.rs): its own photo way is AirPlay 1's web server.
+            can.push("photo");
+        }
         if ap2 && (bit(f, F_VIDEO_V2) || bit(f, F_VIDEO_V1)) {
             can.extend(["media", "photo"]);
         }
@@ -659,7 +663,7 @@ mod discovery_tests {
         };
         let (proto, port, a) = info.way().unwrap();
         assert_eq!((proto, port, a.password), (Proto::FairPlay, 7001, false));
-        assert_eq!(info.can(), ["mirror", "audio", "volume"]);
+        assert_eq!(info.can(), ["mirror", "photo", "audio", "volume"]);
         assert_eq!(info.no_screen(), None);
         // A password, or no FairPlay in its `et`: not the old way Luch does; its sound by RAOP.
         let mut locked = raop.clone();
@@ -698,13 +702,13 @@ mod discovery_tests {
             };
             assert!(info.ap2.is_some() && info.raop.is_some());
             // Its screen and sound go the old way (FairPlay) to the RTSP of its `_raop._tcp` port (7000 is AirPlay
-            // 1's web server), links and photos only by a HomeKit pairing it does not have.
+            // 1's web server); its photos and slides are mirrored as stills, links are not taken.
             assert_eq!(
                 info.way().map(|w| (w.0, w.1)),
                 Some((Proto::FairPlay, 7001))
             );
             assert_eq!(d.port, 7001);
-            assert_eq!(info.can(), ["mirror", "audio", "volume"]);
+            assert_eq!(info.can(), ["mirror", "photo", "audio", "volume"]);
             assert_eq!(info.no_screen(), None);
             // A projector, not a speaker; beside its Luch receiver, one row with both ways.
             let e = Entry::from(d);
@@ -729,7 +733,7 @@ mod discovery_tests {
             assert_eq!(t[1]["kind"], "airplay", "{row}");
             assert_eq!(
                 t[1]["can"],
-                serde_json::json!(["mirror", "audio", "volume"]),
+                serde_json::json!(["mirror", "photo", "doc", "audio", "volume"]),
                 "{row}"
             );
             // Its `_airplay._tcp` going away leaves the sound; `_raop._tcp` going too, nothing.

@@ -1,8 +1,40 @@
 # TVs without the Luch app
 
-A hotel TV, a friend's Chromecast, a TV whose shop has no Luch: "cast this video" and, later, "show this screen"
-should work there too. This page compares the ways such TVs can be reached, says which luchd uses and in what
-order, what is built (mirroring to Cast included), how it is tested without hardware, and the plan for Miracast.
+A hotel TV, a friend's Chromecast, a TV whose shop has no Luch: "cast this video", "show these photos", "present
+this deck", "show this screen" and "use the TV as a second monitor" should work there too. This page compares the ways
+such TVs can be reached, says which luchd uses and in what order, what each of these does on each way, what is built
+(mirroring to Cast included), how it is tested without hardware, and the plan for Miracast.
+
+## What each intent does on each way
+
+The sender says what to show; the way to the TV decides how. Luch does everything; the others as far as they can. The
+times are what a press takes to show from our side (the TV's own display adds its part), the ones in italics not yet
+measured on a real TV.
+
+| Intent | Luch | Google Cast | AirPlay | DLNA | Miracast |
+|---|---|---|---|---|---|
+| A file (video, sound) | the receiver plays it; ~1 s to start | Default Media Receiver, LOAD; 2-4 s to start, a command ~150 ms | the play queue (`/play` on older ones); 1-2 s | SetAVTransportURI + Play; 1-4 s, state polled | no |
+| One photo | the receiver shows it | LOAD of the picture | `PUT /photo` (a JPEG), else mirrored as a still | SetAVTransportURI of an `imageItem.photo` | no |
+| Several photos (an album) | the receiver turns them | one LOAD a turn, the app stays; *~0.2-0.5 s* a turn | mirrored as stills, one session; *~0.2-0.4 s* a turn | SetAVTransportURI + Play a turn; *0.3-1.5 s* | no |
+| A slideshow (`interval`) | the receiver's own | luchd turns every `interval` s (at least 2); pause/play hold it | the same | the same | no |
+| A presentation (`Present`, a PDF, .odp, .pptx) | the receiver draws the PDF at its resolution: laser, ink, blank; ~30 ms a turn | each page a 1920x1080 JPEG made here (bars kept), shown as a photo; blank as a black picture; *~0.2-0.5 s* a turn | each page mirrored as a still; *~0.2-0.4 s* a turn; no blank | each page a JPEG, as on Cast; blank; *0.3-1.5 s* a turn | refused with what to do instead: mirror a second screen and present there |
+| This screen | 15-40 ms | Cast Streaming, ~130-250 ms at a 100 ms delay | AirPlay mirroring, 75-170 ms lead | not used (see below) | ~100-250 ms |
+| A second monitor (`Mirror` "virtual") | at the receiver's own size | at the TV's size (1920x1080, or `LUCH_SIZE`), no bars | at the size the device announces | not used | at the mode the sink agreed |
+
+How a presentation reaches a TV without Luch (`Present`, `Cast` of a document): the way is the TV's best for "doc"
+(`tv::RANKING`: Luch, Cast, AirPlay, DLNA), so a TV with Luch keeps the receiver's own document view. The pages are made
+here (`present::Slides`: poppler's `pdftoppm`, or `mutool`, then GStreamer fits the page into 1920x1080 with black bars
+and makes a JPEG; without GStreamer's `jpegenc`, pdftoppm's own JPEG at that width), the one shown first before the TV
+is asked, each next one when first shown and the two after it (and the one before) ahead, so a turn waits only for the
+TV. They are served by luchd's file server to that TV only and gone with the session. The presenter view on this
+computer (notes, timer, both slides) works as with Luch: its page turns go to the TV's session, and a turn from
+elsewhere (`luchctl page`, `MediaCmd`, the TV's remote where it has one) comes back to it. The laser pointer and the ink
+need a receiver that draws them: on these TVs they are not shown.
+
+When the slides as pictures are not enough, mirror instead: a TV reached only by Miracast, a deck whose animations,
+transitions or videos matter, or a PDF viewer the person wants to drive. `Present` to a Miracast-only TV says so;
+`luchctl mirror <tv> virtual` gives a second screen at the TV's size (Cast Streaming, Miracast or AirPlay, whichever
+the TV ranks first), and the presentation app's own full-screen mode goes there.
 
 ## The ways, side by side
 
@@ -53,7 +85,7 @@ a TV and a speaker group: two rows). The best way names the row and is used:
 | 3 | **AirPlay** (play queue, `/play`) | **Miracast** (MS-MICE, then Wi-Fi Direct; ~100-250 ms) | AirPlay |
 | 4 | **DLNA** | **AirPlay** (75-170 ms lead) | |
 | 5 | Roku (planned) | the TV's browser (the web receiver, ~150-400 ms) | |
-| 6 | | DLNA's live MPEG-TS (a last resort, seconds) | |
+| 6 | | DLNA's live MPEG-TS (a last resort, seconds; not built) | |
 
 1. **Luch**: everything (mirroring, media, photos, documents, the TV's apps), the lowest latency.
 2. **Google Cast**: state pushed to us at once, subtitles, speed; a slower start.
@@ -75,7 +107,7 @@ Mirroring has its own order, kept in one place (`tv::RANKING`) and given by `Dev
 | 3. Miracast | built (MS-MICE first, then Wi-Fi Direct) | ~100-250 ms, but few sinks are on the LAN, and Wi-Fi Direct takes the radio |
 | 4. AirPlay | built (Apple TVs, AirPlay 2 TVs) | 75-170 ms lead, longer than the ways above; FairPlay-only devices are out |
 | 5. The TV's browser | the web receiver, a row of its own | ~150-400 ms, nothing to install |
-| 6. DLNA | not used | a live MPEG-TS "video" plays seconds late |
+| 6. DLNA | not used | a live MPEG-TS "video" plays seconds late (not built: see below) |
 
 `Mirror` to a row without Luch takes the first of these the TV has; a way named by hand (its own id) goes first. This
 computer's sound alone goes Luch, Cast Streaming, then AirPlay (Miracast sends no sound alone). Media keeps its order
@@ -96,8 +128,25 @@ computer's sound alone goes Luch, Cast Streaming, then AirPlay (Miracast sends n
 - AirPlay: `_airplay._tcp` and `_raop._tcp`; this computer's sound with `Mirror(id, "audio")`, alone or in groups
   (of AirPlay devices only too); its screen with `Mirror(id, <source>)` on Apple TVs and AirPlay 2 TVs; links with
   `Cast` (the play queue, `/play`, `/photo`) ([airplay.md](airplay.md)).
+- Photos and slides (`tv/album.rs`): several photos are an album the TV turns through (`media_cmd` `photo_index`,
+  `next`, `prev`; `photo_index` and `photos` in every state), with `"interval": s` in `Cast`'s options a slideshow
+  (`pause`/`play` hold it); a document cast to such a TV, or presented, is its pages as pictures. Cast: one LOAD a
+  turn in the same Default Media Receiver session (the picture it interrupts ends nothing). DLNA: SetAVTransportURI
+  and Play a turn, the link checked every 2 s (another link there: `replaced`); a TV that says STOPPED once the
+  picture is up keeps it. AirPlay: mirrored as stills (`airplay/still.rs`).
+- A second screen (`Mirror` "virtual") to a Cast TV is made at the TV's size; before, it took the shape of the
+  biggest screen here and showed with bars.
 - Not yet: Roku, YouTube through DIAL, DLNA's `GetProtocolInfo` check before casting, GENA events, pinning a
-  Chromecast's certificate.
+  Chromecast's certificate, DLNA's live screen (below).
+
+## DLNA's screen (not built)
+
+A DLNA TV can be given a link to a live MPEG-TS that is this screen, H.264 with a short GOP, sent with chunked HTTP:
+the last resort for a TV with nothing else. Not built: the pieces are there (the encoders' `MediaSink`, `wfd/ts.rs`'s
+muxer), but it needs a live item in `cast::Server` that starts each fetch at the tables and the next key frame, key
+frames asked for when a TV connects (the encoders make them on demand only), and a TV's player buffers 2-5 s of such a
+stream whatever we send: seconds of delay, for slides better shown as pictures (above) and for video better played
+as a file.
 
 ## Tested without hardware
 
@@ -110,8 +159,11 @@ computer's sound alone goes Luch, Cast Streaming, then AirPlay (Miracast sends n
   opened first, PINGs to the sender and a 10 s drop for silence, LAUNCH/STOP/SET_VOLUME, LOAD with mediaSessionId
   checks, the video fetched with `Range`, text tracks fetched with an `Origin` and refused without CORS or WebVTT.
 - `tv/tests.rs` drives luchd against both: found, played, paused, sought, volume, played to the end, stopped on the
-  TV's remote, taken over by another app, a silent heartbeat for 11 s; and the whole D-Bus API with both fakes at one
-  address (one row, two transports, the hidden choice).
+  TV's remote, taken over by another app, a silent heartbeat for 11 s; an album turned on each (one LOAD or one
+  SetAVTransportURI a turn, none for a turn to the picture shown, blank and back, a DLNA TV that stops after showing,
+  another link there); and the whole D-Bus API with both fakes at one address (one row, two transports, the hidden
+  choice; photos as a slideshow; `Present` of a 4-page PDF turned with `DocPage`, its pages fetched as JPEGs).
+  `tv/album.rs` checks the slideshow on a paused clock and the presenter view's side against a session.
 - `contrib/tv-test/gmediarender.sh`: the same against **gmrender-resurrect**, a real UPnP renderer, in Docker with
   fakesinks that keep time (no sound): found over SSDP, playing 1 s after `Cast`, paused, sought, volume, played out.
 - There is no open Cast receiver to run (the Default Media Receiver is Google's page on Google's runtime), so Cast
@@ -212,3 +264,12 @@ gmediarender on another Linux machine. Laptop and TVs on one network, TCP 47810 
    laptop and the TV together at 240 fps, `luchctl latency analyze <video>`; again after `luchctl delay <tv> 60`
    and `30`. Note where `TV ... ms` stops following, and where `dropped`/`resent` grow or the picture stutters.
    Stop from a phone's Cast, and with `luchctl stop`: the TV back to its ambient screen.
+9. Photos: `luchctl cast <id> a.jpg b.jpg c.jpg`, then `luchctl media <id> next`, `prev`, `photo 3`: how long a
+   turn takes to show (film it at 240 fps with the laptop's terminal in the picture). `luchctl cast <id> *.jpg
+   --interval 3`: a slideshow; `luchctl media <id> pause` holds it.
+10. Slides: `luchctl present <id> talk.pdf` (and a .pptx): the first slide, then turns from the presenter view and
+    from `luchctl page <id> next`; `luchctl blank <id> on` on Cast and DLNA. `Present` takes the row's best way; to
+    see another, `luchctl cast <id> talk.pdf --way dlna` (or `airplay`) shows the same slides without the presenter
+    view, turned with `luchctl media <id> next`. Note the turn time per way.
+11. A second screen: `luchctl mirror <id> virtual`: the new monitor in GNOME's settings at the TV's size (1920x1080
+    on Cast unless `LUCH_SIZE`), the TV full without bars.

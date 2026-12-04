@@ -5,9 +5,28 @@ opens a presenter view on this computer.
 
 - **On the TV**: the slide, drawn by the receiver from the PDF at the TV's own resolution (PROTOCOL.md 4g). The laser
   pointer and the ink are drawn by the receiver too, over the slide (4h): sharp on a 4K screen, and nothing waits
-  for a video encoder.
+  for a video encoder. A TV without Luch gets each slide as a picture (below).
 - **Here**: the current and the next slide, the speaker notes, the elapsed time (T pauses, R resets), the clock and the
   slide counter. Served by `luchd` on `127.0.0.1` only, under a random token, to a Host of this machine only.
+
+## On a TV without Luch
+
+A Chromecast, an AirPlay TV or a DLNA TV has no document view: there the slides go as pictures
+([other-tvs.md](other-tvs.md), "What each intent does on each way"). luchd makes each page a 1920x1080 JPEG (the page
+fitted in, black bars around it), the next ones while the current is shown, and the TV shows each as a photo: a LOAD on
+Cast, a still mirrored over AirPlay, SetAVTransportURI on DLNA. The presenter view here is the same: notes, timer,
+current and next slide, page turns by keys, clicks and a clicker; B blacks the TV out on Cast and DLNA (a black
+picture). What differs:
+
+- A turn takes the TV's time: about 0.2-0.5 s on a Chromecast, 0.2-0.4 s over AirPlay, 0.3-1.5 s on DLNA, against
+  ~30 ms on Luch (not yet measured on real TVs).
+- No laser pointer and no ink: only a receiver draws them.
+- Animations, transitions and videos in the deck are lost, as in the PDF a Luch receiver shows.
+- A TV that only mirrors (Miracast) shows no pictures: `Present` says so. Mirror a second screen to it (`luchctl
+  mirror <tv> virtual`) and put the presentation app's full-screen view there.
+
+Slides need `pdftoppm` (poppler-utils) or `mutool`, and GStreamer's `jpegenc` (good plugins) for the bars; without
+GStreamer's encoder pdftoppm's own JPEG is used and the TV fits it.
 
 ## Driving it
 

@@ -169,6 +169,217 @@ pub fn width_step(asked: u32) -> u32 {
     asked.clamp(160, 3840).div_ceil(160) * 160
 }
 
+// ---------- slides for a TV without Luch ----------
+
+/// The size slides are made at for a TV without Luch: Full HD, what every Chromecast, AirPlay and DLNA TV shows
+/// sharp (a 4K one scales it up as it does any photo).
+pub const TV_SLIDE: (u32, u32) = (1920, 1080);
+
+/// The pages of a PDF, counted by luchd's own reader (notes.rs), else by poppler's `pdfinfo`.
+pub fn page_count(pdf: &Path) -> Result<usize, String> {
+    let data = std::fs::read(pdf).map_err(|e| format!("{}: {e}", pdf.display()))?;
+    let n = crate::notes::pdf_notes(&data).len();
+    if n > 0 {
+        return Ok(n);
+    }
+    let info = std::process::Command::new("pdfinfo")
+        .arg(pdf)
+        .output()
+        .map_err(|_| {
+            "install poppler-utils (pdfinfo, pdftoppm) to show this document on this TV"
+        })?;
+    String::from_utf8_lossy(&info.stdout)
+        .lines()
+        .find_map(|l| l.strip_prefix("Pages:"))
+        .and_then(|n| n.trim().parse().ok())
+        .filter(|n| *n > 0)
+        .ok_or_else(|| format!("{}: no pages", pdf.display()))
+}
+
+/// Runs a GStreamer pipeline to its end (a picture made into a file). Blocking.
+fn run_pipeline(desc: &str) -> Result<(), String> {
+    use gstreamer as gst;
+    use gstreamer::prelude::*;
+    gst::init().map_err(|e| format!("GStreamer: {e}"))?;
+    let p = gst::parse::launch(desc).map_err(|e| format!("GStreamer: {e}"))?;
+    p.set_state(gst::State::Playing)
+        .map_err(|e| format!("GStreamer: {e}"))?;
+    let bus = p.bus().ok_or("GStreamer: no bus")?;
+    let r = match bus.timed_pop_filtered(
+        gst::ClockTime::from_seconds(20),
+        &[gst::MessageType::Eos, gst::MessageType::Error],
+    ) {
+        Some(m) => match m.view() {
+            gst::MessageView::Eos(_) => Ok(()),
+            gst::MessageView::Error(e) => Err(format!("GStreamer: {}", e.error())),
+            _ => Err("GStreamer: ?".into()),
+        },
+        None => Err("GStreamer: the picture took too long".into()),
+    };
+    let _ = p.set_state(gst::State::Null);
+    r
+}
+
+fn quoted(p: &Path) -> String {
+    format!("\"{}\"", p.to_string_lossy().replace('"', "\\\""))
+}
+
+/// Page `page` (from 0) of `pdf` as a JPEG of exactly `size`, the page fitted in with black bars, at `out`. Through
+/// pdftoppm (or mutool) and GStreamer's `videoscale add-borders`; without GStreamer's JPEG encoder, pdftoppm's own
+/// JPEG at the TV's width (the TV fits it to its screen). Blocking.
+pub fn slide_jpeg(pdf: &Path, page: u64, size: (u32, u32), out: &Path) -> Result<(), String> {
+    let dir = out.parent().unwrap_or(Path::new("."));
+    let png = render(pdf, page, size.0, dir)?;
+    let tmp = out.with_extension("part");
+    let fitted = run_pipeline(&format!(
+        "filesrc location={} ! decodebin ! videoconvert ! videoscale add-borders=true ! \
+         video/x-raw,width={},height={},pixel-aspect-ratio=1/1 ! videoconvert ! jpegenc quality=90 ! \
+         filesink location={}",
+        quoted(&png),
+        size.0,
+        size.1,
+        quoted(&tmp)
+    ));
+    let made = match fitted {
+        Ok(()) if tmp.is_file() => Ok(()),
+        _ => {
+            let n = (page + 1).to_string();
+            let root = dir.join(format!("j{page}"));
+            let r = std::process::Command::new("pdftoppm")
+                .args(["-jpeg", "-singlefile", "-f", &n, "-l", &n, "-scale-to-x"])
+                .arg(size.0.to_string())
+                .args(["-scale-to-y", "-1"])
+                .arg(pdf)
+                .arg(&root)
+                .output();
+            let jpg = root.with_extension("jpg");
+            match r {
+                Ok(o) if o.status.success() && jpg.is_file() => {
+                    std::fs::rename(&jpg, &tmp).map_err(|e| e.to_string())
+                }
+                _ => Err("install GStreamer's good plugins (jpegenc) or poppler-utils to show slides on this TV".into()),
+            }
+        }
+    };
+    let _ = std::fs::remove_file(&png);
+    made?;
+    std::fs::rename(&tmp, out).map_err(|e| e.to_string())
+}
+
+/// A black JPEG of `size`: the screen blacked out (B in the presenter view). Blocking.
+pub fn black_jpeg(size: (u32, u32), out: &Path) -> Result<(), String> {
+    let tmp = out.with_extension("part");
+    run_pipeline(&format!(
+        "videotestsrc num-buffers=1 pattern=black ! video/x-raw,width={},height={} ! videoconvert ! \
+         jpegenc quality=50 ! filesink location={}",
+        size.0,
+        size.1,
+        quoted(&tmp)
+    ))?;
+    std::fs::rename(&tmp, out).map_err(|e| e.to_string())
+}
+
+/// Makes slide `page` (from 0) of a PDF into a JPEG of a size at a path (`slide_jpeg`).
+pub type MakeSlide = fn(&Path, u64, (u32, u32), &Path) -> Result<(), String>;
+
+/// The slides of a PDF as pictures for a TV without Luch, each made when first asked for, and the next ones made
+/// ahead while it is shown: turning the page then only waits for the TV.
+pub struct Slides {
+    pdf: PathBuf,
+    dir: PathBuf,
+    pub size: (u32, u32),
+    pub pages: usize,
+    /// One picture made at a time: two at once would race for the same file and halve the speed of each.
+    busy: tokio::sync::Mutex<()>,
+    /// Makes one: `slide_jpeg`, or the tests' own.
+    make: MakeSlide,
+}
+
+impl Slides {
+    /// The slides of `pdf` (its pages counted now; blocking) at `size`.
+    pub fn new(pdf: &Path, size: (u32, u32)) -> Result<Slides, String> {
+        Ok(Slides::with(pdf, size, page_count(pdf)?, slide_jpeg))
+    }
+
+    pub fn with(pdf: &Path, size: (u32, u32), pages: usize, make: MakeSlide) -> Slides {
+        Slides {
+            pdf: pdf.to_path_buf(),
+            dir: std::env::temp_dir().join(format!(
+                "luch-slides-{}-{}",
+                std::process::id(),
+                uuid::Uuid::new_v4().simple()
+            )),
+            size,
+            pages,
+            busy: tokio::sync::Mutex::new(()),
+            make,
+        }
+    }
+
+    /// Where slide `n`'s picture is, once made.
+    pub fn path(&self, n: usize) -> PathBuf {
+        self.dir.join(format!("slide-{}.jpg", n + 1))
+    }
+
+    /// Where the black picture is, once made (`black`).
+    pub fn black_path(&self) -> PathBuf {
+        self.dir.join("black.jpg")
+    }
+
+    /// Makes the black picture; false when it cannot be made here (no blanking then).
+    pub async fn black(&self) -> bool {
+        let (out, size) = (self.black_path(), self.size);
+        let _ = std::fs::create_dir_all(&self.dir);
+        tokio::task::spawn_blocking(move || black_jpeg(size, &out))
+            .await
+            .is_ok_and(|r| r.is_ok())
+    }
+
+    /// Makes slide `n` if it is not made yet.
+    pub async fn ready(self: &Arc<Self>, n: usize) -> Result<(), String> {
+        if n >= self.pages {
+            return Err(format!(
+                "slide {} of {}: there is no such",
+                n + 1,
+                self.pages
+            ));
+        }
+        let out = self.path(n);
+        if out.is_file() {
+            return Ok(());
+        }
+        let _one = self.busy.lock().await;
+        if out.is_file() {
+            return Ok(());
+        }
+        std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
+        let (pdf, size, make) = (self.pdf.clone(), self.size, self.make);
+        tokio::task::spawn_blocking(move || make(&pdf, n as u64, size, &out))
+            .await
+            .map_err(|e| e.to_string())?
+    }
+
+    /// Slide `n` made, and the ones around it on their way: the next two, then the one before.
+    pub async fn ready_and_ahead(self: &Arc<Self>, n: usize) -> Result<(), String> {
+        let r = self.ready(n).await;
+        let me = self.clone();
+        tokio::spawn(async move {
+            for k in [n + 1, n + 2, n.wrapping_sub(1)] {
+                if k < me.pages {
+                    let _ = me.ready(k).await;
+                }
+            }
+        });
+        r
+    }
+}
+
+impl Drop for Slides {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
 // ---------- the shows and their server ----------
 
 /// A document shown on a receiver for this presenter view.
@@ -771,6 +982,80 @@ mod tests {
             "as wide as asked"
         );
         assert!(render(&pdf, 5, 320, &dir.join("cache")).is_err());
+    }
+
+    #[test]
+    fn slides_for_a_tv_are_its_size_with_bars() {
+        if std::process::Command::new("pdftoppm")
+            .arg("-v")
+            .output()
+            .is_err()
+        {
+            eprintln!("pdftoppm missing: skipped");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("luch-slide-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pdf = dir.join("one.pdf");
+        std::fs::write(&pdf, MINIMAL_PDF).unwrap();
+        assert_eq!(page_count(&pdf).unwrap(), 1);
+        let out = dir.join("s.jpg");
+        let t = Instant::now();
+        slide_jpeg(&pdf, 0, (640, 360), &out).unwrap();
+        eprintln!("one slide made in {:?}", t.elapsed());
+        let b = std::fs::read(&out).unwrap();
+        assert_eq!(&b[..2], &[0xff, 0xd8], "a JPEG");
+        // Its size from the frame header (SOF0..SOF2): exactly the TV's when GStreamer fitted it; else as wide.
+        let sof = b
+            .windows(2)
+            .position(|w| w[0] == 0xff && (0xc0..=0xc2).contains(&w[1]))
+            .unwrap();
+        let h = u16::from_be_bytes([b[sof + 5], b[sof + 6]]);
+        let w = u16::from_be_bytes([b[sof + 7], b[sof + 8]]);
+        assert_eq!(w, 640);
+        assert!(h == 360 || h == 480, "{w}x{h}");
+        eprintln!(
+            "{w}x{h}: {}",
+            if h == 360 {
+                "fitted with bars"
+            } else {
+                "pdftoppm's own"
+            }
+        );
+        assert!(slide_jpeg(&pdf, 3, (640, 360), &dir.join("x.jpg")).is_err());
+    }
+
+    #[tokio::test]
+    async fn slides_are_made_once_and_ahead() {
+        static MADE: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+        fn make(_: &Path, page: u64, _: (u32, u32), out: &Path) -> Result<(), String> {
+            MADE.lock().unwrap().push(page);
+            std::thread::sleep(Duration::from_millis(20));
+            std::fs::write(out, [0xff, 0xd8]).map_err(|e| e.to_string())
+        }
+        let s = Arc::new(Slides::with(
+            Path::new("/nonexistent.pdf"),
+            (64, 36),
+            5,
+            make,
+        ));
+        s.ready_and_ahead(1).await.unwrap();
+        assert!(s.path(1).is_file());
+        for _ in 0..100 {
+            if [2, 3, 0].iter().all(|n| s.path(*n).is_file()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!([2, 3, 0].iter().all(|n| s.path(*n).is_file()));
+        s.ready(2).await.unwrap();
+        let mut made = MADE.lock().unwrap().clone();
+        made.sort();
+        assert_eq!(made, [0, 1, 2, 3], "each once");
+        assert!(s.ready(5).await.is_err());
+        let dir = s.path(0).parent().unwrap().to_path_buf();
+        drop(s);
+        assert!(!dir.exists(), "gone with the show");
     }
 
     /// One empty A4-ish page, with a correct cross-reference table.

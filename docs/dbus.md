@@ -566,7 +566,10 @@ also answers DLNA's `getcontentFeatures.dlna.org` and `transferMode.dlna.org`, S
 a Chromecast's page (with its `OPTIONS` preflight), and serves SubRip files as WebVTT to a Chromecast.
 
 A TV without Luch cannot send a page's headers, so a link with `headers` goes through luchd there unless `via` says
-otherwise.
+otherwise. On such a TV several photos are an album turned with `MediaCmd` `next`, `prev` and
+`{"do":"photo_index","index":n}`, and `"interval": s` (at least 2) in `options` makes it a slideshow (`pause` and `play`
+hold it; states carry `interval`); a document is shown as pictures of its pages and returns `"doc"`
+([other-tvs.md](other-tvs.md), "What each intent does on each way").
 
 ### `MediaCmd(s id, s cmd)`
 
@@ -588,14 +591,16 @@ Ends what was cast (media or photos) and stops serving its files.
 
 Shows a PDF or a presentation (`.odp`, `.pptx` and the other documents `Cast` turns into PDF) on the receiver and
 returns the address of its presenter view, `http://127.0.0.1:<port>/<token>/`, to open in a browser on this computer:
-current and next slide, speaker notes, timer, slide counter, laser pointer and ink. See
-[presenting.md](presenting.md). Counts as presenting for `Quiet`.
+current and next slide, speaker notes, timer, slide counter, laser pointer and ink. On a TV without Luch (Cast,
+AirPlay, DLNA) the slides go as pictures, without the laser and the ink; a TV that only mirrors (Miracast) is refused
+with `NotSupported`. See [presenting.md](presenting.md). Counts as presenting for `Quiet`.
 
 ### `Annotate(s id, s msg)`
 
 Points or draws on what the receiver shows for us: `msg` is a `pointer`, `ink` or `blank` message of PROTOCOL.md 4h
 as JSON (coordinates are fractions of the picture). Cleaned (known fields only, coordinates clamped) and passed on
-as it comes: a caller sending pointer moves keeps them to one a frame itself.
+as it comes: a caller sending pointer moves keeps them to one a frame itself. On a TV without Luch showing slides
+only `blank` works (a black picture); a pointer or ink is `NotSupported`.
 
 ### `AnswerQuiet(b hide)`
 
