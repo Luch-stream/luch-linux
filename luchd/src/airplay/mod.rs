@@ -160,7 +160,9 @@ impl Info {
             return Some("it is an AirPlay 1 speaker: it plays sound only".into());
         }
         if self.ap2.is_none() && homekit(f) {
-            return Some("its AirPlay 2 announcement has not been heard yet: try again in a moment".into());
+            return Some(
+                "its AirPlay 2 announcement has not been heard yet: try again in a moment".into(),
+            );
         }
         if !bit(f, F_SCREEN) {
             return Some("it takes no screen mirroring, only sound".into());
@@ -597,7 +599,10 @@ mod discovery_tests {
             ("da", "true"),
             ("vs", "220.68"),
             ("sr", "44100"),
-            ("pk", "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"),
+            (
+                "pk",
+                "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+            ),
         ]);
         (ap, raop)
     }
@@ -635,7 +640,10 @@ mod discovery_tests {
             let all = tvs.devices();
             assert_eq!(all.len(), 1, "{all:?}");
             let d = &all[0];
-            assert_eq!((d.id.as_str(), d.name.as_str()), ("airplay:0200005e1022", "Projector"));
+            assert_eq!(
+                (d.id.as_str(), d.name.as_str()),
+                ("airplay:0200005e1022", "Projector")
+            );
             let Control::AirPlay(info) = &d.control else {
                 panic!("not AirPlay")
             };
