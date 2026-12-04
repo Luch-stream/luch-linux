@@ -330,4 +330,27 @@ mod tests {
         );
         assert!(!luch.contains("  - "), "{luch}");
     }
+
+    /// A projector with a Luch receiver and an AirPlay 1 receiver app (sound plain, screen only by FairPlay), as
+    /// luchd's Devices gives it: a screen, and AirPlay its second way, for sound only.
+    #[test]
+    fn a_tv_with_airplay_1_beside_luch_shows_both_and_airplay_for_sound() {
+        let row = json!({"id": "3f0c2a8e", "name": "Projector", "kind": "luch",
+            "can": ["mirror", "media", "photo", "audio", "volume", "rate", "subs", "doc", "apps"],
+            "transports": [
+                {"kind": "luch", "id": "3f0c2a8e", "can": ["mirror", "media", "photo", "audio", "volume"]},
+                {"kind": "airplay", "id": "airplay:0200005e1022", "can": ["audio", "volume"]}]});
+        assert_eq!(
+            columns("3f0c2a8e", &row),
+            ("luch/airplay".into(), "fast,mirror,media".into())
+        );
+        let text = explain("3f0c2a8e", &row, "Projector");
+        assert!(
+            text.contains(
+                "  airplay   AirPlay [audio]\n    \
+                 HomePod, AirPlay speakers, TVs with AirPlay 1: this computer's sound\n"
+            ),
+            "{text}"
+        );
+    }
 }

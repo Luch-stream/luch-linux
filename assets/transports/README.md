@@ -35,8 +35,9 @@ The front-ends map that to a way here:
 Badges of a row come from what its way can: `fast` when the way's screen shows within 50 ms (`screen_ms`: Luch),
 `mirror` with `mirror`, `media` with `media` or `photo`, `audio` when sound is all it takes, `speaker` when the row says
 `"screen": false`. A way whose `can` lacks `mirror` but has a `line_no_mirror` shows that line instead. luchd mirrors
-over Cast and AirPlay, so it only does for an AirPlay speaker; Cast's line without the screen is for a sender that
-does not mirror over Cast (the Mac app).
+over Cast and AirPlay, so it only does for an AirPlay speaker or a TV whose AirPlay is version 1 (its screen only by
+Apple's FairPlay, its sound plain RAOP: an Apple TV 3, a receiver app on an Android TV or a projector); Cast's line
+without the screen is for a sender that does not mirror over Cast (the Mac app).
 
 ### Devices with no screen (HomePod, AirPlay speakers)
 
@@ -52,8 +53,10 @@ screen (a HomePod, an AirPlay speaker or receiver: an AirPlay `features` without
   `mirror`, `media` and `speaker` together.
 
 Such a row then shows `audio` and `speaker` (`fast` never: AirPlay's `screen_ms` is above 50), and the way's
-`line_no_mirror` ("HomePod, AirPlay speakers: this computer's sound") in place of its line. An Apple TV, which has a
-screen, sends no `screen` and keeps AirPlay's `can` as luchd gives it.
+`line_no_mirror` ("HomePod, AirPlay speakers, TVs with AirPlay 1: this computer's sound") in place of its line. An
+Apple TV, which has a screen, sends no `screen` and keeps AirPlay's `can` as luchd gives it. A TV whose AirPlay is
+version 1 has a screen too, and sends no `screen`; its AirPlay way's `can` is `["audio", "volume"]`, so that way
+shows `audio` (no `speaker`) and the same `line_no_mirror`.
 
 ## Where the pictures come from, and the brands
 
