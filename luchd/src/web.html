@@ -244,7 +244,7 @@ const FRAME = 240, FRAME_US = 5000, CH = 2, KP = 0.1, KI = 0.005, MAX_RATE = 0.0
   FADE = 240, WINDOW_US = 2e6, TOGETHER_US = 500, QUANTILE = 0.95, MARGIN_US = 2000, FLOOR_RISE = 0.0005, SETTLE_US = 3e5,
   START = 0.1, STARVE = 18 * FRAME, SPLICE = 96, HISTORY = 4 * FRAME, MIN_LAG = 2 * FRAME, MAX_LAG = 3 * FRAME, MATCH = FRAME,
   SLIDE = 4, RED_WAIT_FOR_US = 30e6, SLOT_US = 5e5, SLOTS = 60, REBASE_US = 2000, MAX_WAIT_US = 30000, SHRINK = 0.01,
-  ACCEL_EVERY_US = 1e5, ACCEL_FAST_US = 3e4, FAST_US = 5e4, HARD_LATE_US = 1.2e5;
+  HEARD = 8 * FRAME, ACCEL_EVERY_US = 1e5, ACCEL_FAST_US = 3e4, FAST_US = 5e4, HARD_LATE_US = 1.2e5;
 // The concealment's level after k samples concealed in a row: whole for 30 ms, silent by 90 ms.
 const plcGain = k => Math.max(1 - Math.max(k - 6 * FRAME, 0) / (12 * FRAME), 0);
 // The gain a sample on, heading for want: never more than 1/FADE a sample, so no start, stop or skip is a step.
@@ -257,7 +257,7 @@ class Playout {
     this.nominal = nominal; this.packet = nominal; this.maxWait = MAX_WAIT_US;
     this.queue = new Map(); this.next = null; this.lastSeq = null; this.floor = null; this.jitter = []; this.slots = [];
     this.rebase = null; this.target = 0; this.targetAt = null; this.integral = 0; this.error = 0; this.rate = 0; this.acc = 0;
-    this.slide = 0; this.dir = 0; this.frac = 0; this.gain = 0; this.lastAccel = null;
+    this.slide = 0; this.dir = 0; this.frac = 0; this.gain = 0; this.lastAccel = null; this.heard = 0;
     this.lastCtl = null; this.fifo = []; this.prev = [0, 0]; this.hist = []; this.concealed = 0; this.tail = [];
     this.trim = 0; this.redWait = 0; this.lastGap = null; this.fed = null; this.seen = 0;
     this.stats = {underruns: 0, overflow_dropped: 0, plc: 0, stretched: 0, late: 0, repaired: 0, dropped: 0,
@@ -368,7 +368,7 @@ class Playout {
       if (e < 0) return false;
       // The gain rises from 0; the history before the silence is no sound to go on from.
       this.next = s; this.trim = Math.floor(e * 48000 / 1e6); this.hist = [];
-      this.integral = 0; this.rate = 0; this.lastCtl = null; this.concealed = 0; this.tail = [];
+      this.integral = 0; this.rate = 0; this.lastCtl = null; this.concealed = 0; this.heard = 0; this.tail = [];
       return true;
     }
     return false;
@@ -400,8 +400,9 @@ class Playout {
       this.stats.audio_ms.push((now - p.arrival + waiting) / 1000);
       // The last 2 s of packets.
       while (this.stats.audio_ms.length > Math.max(1, Math.round(2 * 48000 / this.packet))) this.stats.audio_ms.shift();
-    } else if (!this.queue.size && this.concealed >= Math.max(STARVE, 2 * this.packet)) {
-      // Nothing for 90 ms (two packets, if longer): the concealment has faded out; start again at the target.
+    } else if (!this.queue.size && (this.concealed >= Math.max(STARVE, 2 * this.packet) || this.heard < Math.min(HEARD, this.packet))) {
+      // Nothing for 90 ms (two packets, if longer), or this soon after a start (the period found would be of the
+      // fade in: a step every period): faded out; start again at the target.
       this.stats.underruns++; this.next = null; this.fadeOut();
       return;
     } else {
@@ -418,7 +419,7 @@ class Playout {
     if (!hold) { this.next = seq + 1; this.fed = seq; }
     // What a start or skip leaves out is of the packet's own sound, not of a concealment's.
     const len = frame.length / CH, from = plc === null ? Math.min(this.trim, Math.max(len - 1, 0)) * CH : 0; this.trim = 0;
-    if (plc === null) this.mend(frame, from);
+    if (plc === null) { this.mend(frame, from); this.heard += len; }
     // The history is the sound before any gain.
     for (let i = from; i < frame.length; i++) this.hist.push(frame[i]);
     if (this.hist.length > HISTORY * CH) this.hist.splice(0, this.hist.length - HISTORY * CH);

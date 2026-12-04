@@ -78,6 +78,10 @@ const START: f64 = 0.1;
 const STARVE: usize = 18 * FRAME;
 /// The samples a continuation's start is overlapped with (2 ms: a quarter of a period of 125 Hz).
 const SPLICE: usize = 96;
+/// Real sound needed since a start before a stall is stretched over: less, and the period found is of the decoder's
+/// first milliseconds and the fade in (on real runs, a stall just after a start then repeated a step every period,
+/// -17 dB, or played the history back and forth). It fades out instead: a soft gap.
+const HEARD: usize = 8 * FRAME;
 /// The concealment's search: the last 20 ms kept; lags of 10 to 15 ms, so that the frame and the 5 ms after it are
 /// one stretch of the past, not a short period repeated (whose error would add up); some whole number of pitch
 /// periods of any voice or note falls there.
@@ -306,6 +310,8 @@ pub struct Playout {
     hist: VecDeque<i16>,
     /// Samples a channel concealed in a row, and the concealment's continuation, faded into the next real frame.
     concealed: usize,
+    /// Samples a channel of real sound since the start: too few to go on from (`HEARD`), a stall fades out.
+    heard: usize,
     tail: Vec<i16>,
     /// The gain the samples go into the fifo with: it heads for 1, for the concealment's level while concealing, for
     /// 0 before a silence, by 1/FADE a sample at most. The next frame's first `trim` frames are left out.
@@ -366,6 +372,7 @@ impl Playout {
             prev: vec![0; channels.max(1)],
             hist: VecDeque::new(),
             concealed: 0,
+            heard: 0,
             tail: Vec::new(),
             gain: 0.0,
             trim: 0,
@@ -735,6 +742,7 @@ impl Playout {
             self.rate = 0.0;
             self.last_ctl = None;
             self.concealed = 0;
+            self.heard = 0;
             self.tail.clear();
             return true;
         }
@@ -821,9 +829,12 @@ impl Playout {
             while self.stats.audio_ms.len() > keep {
                 self.stats.audio_ms.pop_front();
             }
-        } else if self.queue.is_empty() && self.concealed >= STARVE.max(2 * self.packet) {
-            // Nothing for 40 ms (two packets, if longer): the sound fades out the rest of the way, over 5 ms at most;
-            // start again at the target when packets come. One long packet lost is no underrun: the next is due as
+        } else if self.queue.is_empty()
+            && (self.concealed >= STARVE.max(2 * self.packet)
+                || self.heard < HEARD.min(self.packet))
+        {
+            // Nothing for 90 ms (two packets, if longer), or nothing here this soon after a start: the sound fades out
+            // the rest of the way, over 5 ms at most; start again at the target when packets come. One long packet lost is no underrun: the next is due as
             // the concealment ends.
             self.stats.underruns += 1;
             self.next = None;
@@ -877,6 +888,10 @@ impl Playout {
         self.hist.extend(frame[from..].iter().copied());
         while self.hist.len() > HISTORY * self.ch {
             self.hist.pop_front();
+        }
+        if plc.is_none() {
+            // (The whole packet: one longer than HEARD is enough on its own, trimmed or not.)
+            self.heard += len;
         }
         self.put(&frame[from..], plc);
         self.frame = frame;
