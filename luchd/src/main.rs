@@ -1071,6 +1071,7 @@ impl Luch {
 
     /// Live mirroring numbers as JSON (sender side + the receiver's last stats), "{}" if idle.
     async fn stats(&self, id: String) -> String {
+        let id = self.mirror_key(id).await;
         let s = self.st.lock().await.stats.get(&id).cloned();
         s.map(|s| s.lock().unwrap().to_string())
             .unwrap_or_else(|| "{}".into())
@@ -1373,6 +1374,7 @@ impl Luch {
     }
 
     async fn stop_mirror(&self, id: String) -> fdo::Result<()> {
+        let id = self.mirror_key(id).await;
         let tx = self.st.lock().await.mirrors.get(&id).cloned();
         let tx = tx.ok_or_else(|| fdo::Error::InvalidArgs(format!("not mirroring: {id}")))?;
         let _ = tx.send(mirror::Ctl::Stop).await;
@@ -2110,6 +2112,24 @@ impl Luch {
 }
 
 impl Luch {
+    /// The id a mirroring is kept under, from any id of the same TV: Mirror takes a TV's row (say its DLNA or Cast
+    /// id) and mirrors by one of its ways (its AirPlay device), so StopMirror and Stats by the row find it too.
+    async fn mirror_key(&self, id: String) -> String {
+        if self.st.lock().await.mirrors.contains_key(&id) {
+            return id;
+        }
+        let groups = self.groups().await;
+        let Some(g) = groups.iter().find(|g| g.ways.iter().any(|w| w.id == id)) else {
+            return id;
+        };
+        let s = self.st.lock().await;
+        g.ways
+            .iter()
+            .find(|w| s.mirrors.contains_key(&w.id))
+            .map(|w| w.id.clone())
+            .unwrap_or(id)
+    }
+
     /// The AirPlay device a group's member `id` names: an `airplay:` id, or a row that is no Luch receiver and has
     /// an AirPlay way.
     async fn group_airplay(&self, id: &str) -> Option<tv::Device> {
