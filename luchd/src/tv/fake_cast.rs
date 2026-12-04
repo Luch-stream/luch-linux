@@ -43,6 +43,8 @@ pub struct Tv {
     pub app_id: String,
     /// The last LAUNCH as it came.
     pub launched: Value,
+    /// Apps this TV does not have (LAUNCH_ERROR NOT_FOUND), as some Google TVs lack the audio mirroring one.
+    pub lacks: Vec<&'static str>,
     /// What the mirroring receiver takes (Cast codec names) and the limits its ANSWER gives.
     pub takes: Vec<&'static str>,
     pub constraints: Value,
@@ -310,7 +312,8 @@ async fn handle(m: Message, open: &mut HashSet<(String, String)>, tv: &Mutex<Tv>
                 "GET_STATUS" => {}
                 "LAUNCH"
                     if [DEFAULT_MEDIA_RECEIVER, MIRRORING_APP, AUDIO_APP]
-                        .contains(&v["appId"].as_str().unwrap_or("")) =>
+                        .contains(&v["appId"].as_str().unwrap_or(""))
+                        && !t.lacks.contains(&v["appId"].as_str().unwrap_or("")) =>
                 {
                     t.app = Some(uuid::Uuid::new_v4().to_string());
                     t.app_id = v["appId"].as_str().unwrap_or("").to_string();
