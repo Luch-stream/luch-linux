@@ -62,7 +62,23 @@ Every AirPlay device announces over mDNS; luchd follows both types through Avahi
 | Encryption | | `et=0,1,3,4,5`: none, RSA, FairPlay, MFi-SAP, FairPlay SAPv2.5 |
 | Password | `pw=true` | `pw=true` |
 
-Both announcements of one device become one row, `airplay:<id>` (the 12 hex digits, lower case). Feature bits that
+Some responders (a projector's receiver app, `xgimi-dnssd`) answer queries with multicast responses sent from a UDP
+source port other than 5353. RFC 6762 §6 and §11 tell a full querier to drop those, and Avahi does: such a device is
+never resolved, while macOS, which takes them, shows it. So luchd also runs a small querier of its own for these two
+types only (`luchd/src/tv/mdns_own.rs`). It binds 5353 beside Avahi (SO_REUSEADDR and SO_REUSEPORT) on each IPv4 LAN
+interface and joins 224.0.0.251 there. It asks for both PTRs at the start, on every `Find` and `Refresh`, and again when
+a record reaches 80% or 90% of its TTL, plus every 5 minutes. It reads answers from any source port: the PTR leads to
+the instance, then its SRV and TXT, then the A of the SRV target, from the answer and additional sections, compressed
+names included. Records last for their TTL, and a TTL of 0 removes them. A packet that does not hold together is
+dropped whole. What this querier finds becomes the same devices as Avahi's. Where Avahi has the same announcement,
+Avahi's copy is used and the querier's copy is ignored. Where 5353 cannot be bound, luchd logs that once and uses
+Avahi alone. Like any other program that shares 5353 this way, the querier may receive a unicast datagram meant for
+Avahi; mDNS traffic is multicast almost always.
+
+Both announcements of one device become one row, `airplay:<id>` (the 12 hex digits, lower case). Some AirPlay 1
+receivers (an app on an Android TV or a projector, `model=AppleTV3,2`, `srcvers=220.68`) announce `_airplay._tcp`
+without `deviceid`: that half is `airplay:at-<address>` until the `_raop._tcp` half at the same address names the
+device, and joins it, whichever comes first. An announcement that makes no device is logged as `left out`. Feature bits that
 matter here (OwnTone `features_map`, pyatv `AirPlayFlags`): 9 audio, 38 CoreUtils pairing and encryption, 40
 buffered audio, 41 PTP, 43 system pairing, 48 transient pairing. Status flags (`/info` `statusFlags`, OwnTone
 `airplay_status_flags`): 0x8 a PIN is needed, 0x80 a password, 0x200 a one-time pairing, 0x20000 busy.
@@ -130,6 +146,7 @@ answers on UDP 319 and 320, ports only root (or `CAP_NET_BIND_SERVICE`) may open
 | Apple TV (tvOS) | both; flags 0x200 or 0x8 | a code after `/pair-pin-start`, unless "Allow access: everyone" | the code is 4 digits on the TV |
 | Mac, "AirPlay Receiver" (macOS 12+) | both; flags 0x204 | "Allow AirPlay for": *Current User*: only devices of the same Apple account, anything else gets 403 on `/pair-setup` (its log: "Unverified RTSP request denied"); *Anyone on the Same Network* / *Everyone*: transient; "Require password": the password | |
 | AirPort Express 1, older AV receivers, shairport-sync classic | `_raop._tcp` only | none, or an RAOP password | `et=0,1`; an AirPort wants `auth-setup` |
+| A receiver app on an Android TV or a projector (AirPlay 1, `AppleTV3,2`) | both, `_airplay._tcp` without `deviceid`; no HomeKit bits | none | `et=0,3,5`: sound as plain RAOP where the app takes it; its screen only by FairPlay (not ours), links and photos not offered (luchd plays them through a HomeKit pairing only). XGIMI's (AirTunes/220.68, Horizon 20 Pro on Android 14) takes no plain RAOP although it lists `et=0`: an AirPlay 1 SETUP gets 200 with no `Transport`, a plist SETUP without FairPlay's `ekey`/`eiv` gets "RAOP not initialized" (its log, 2026-12-04); luchd says so and points to its Cast or DLNA way |
 | shairport-sync in AirPlay 2 mode | both | transient | takes PTP streams only: not reachable with NTP |
 
 ## What luchd does, and why
@@ -326,7 +343,8 @@ not need them where the HomeKit pairing is there: the picture's key then comes f
 - **Need FairPlay** (luchd says so in words: "it mirrors only with Apple's FairPlay encryption ..., which is Apple's
   own and which Luch does not do: its sound can still play here"): devices that pair only the old way, without the
   HomeKit bits 38/43/46/48: an Apple TV 3, UxPlay, AirServer and similar receiver apps, and likely Roku. Their sound
-  still plays where AirPlay 1's plain sound is open.
+  still plays where AirPlay 1's plain sound is open; not on XGIMI's receiver, which wants FairPlay's key for the sound
+  too (luchd: "it takes AirPlay sound only with Apple's FairPlay encryption ...: use its Google Cast or DLNA way").
 - **Who may play**: a device whose "Allow access" is "Only people sharing this home" (`acl` 1) answers 403; luchd
   says to set it to "Everyone" or "Anyone on the same network" (Home app on iPhone: Home Settings, Speakers & TV;
   on the TV: its AirPlay settings).

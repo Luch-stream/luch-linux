@@ -16,6 +16,7 @@ pub mod cast_stream;
 pub mod castv2;
 pub mod dlna;
 pub mod mdns;
+pub mod mdns_own;
 pub mod ssdp;
 pub mod wfd;
 mod xml;
@@ -720,6 +721,11 @@ pub struct Tvs {
     devices: Mutex<HashMap<String, (Device, Instant)>>,
     sessions: tokio::sync::Mutex<HashMap<String, Session>>,
     pub refresh: Notify,
+    /// AirPlay announcements (the id their announcement makes, RAOP or not) known from our own mDNS listener alone
+    /// (mdns_own.rs), not from Avahi.
+    own: Mutex<std::collections::HashSet<(String, bool)>>,
+    /// Asks our own mDNS listener to ask the LAN again.
+    pub ask_mdns: Notify,
 }
 
 /// A device not seen again for this long is gone (SSDP has no reliable bye; Avahi tells removals itself).
@@ -734,6 +740,40 @@ impl Tvs {
     pub fn saw(&self, mut d: Device) -> bool {
         let mut all = self.devices.lock().unwrap();
         let mut merged = None;
+        if let Control::AirPlay(new) = &mut d.control {
+            // An announcement without a device id joins the device at its address; the one with the id takes
+            // over what was known by the address alone.
+            let by_address = |all: &HashMap<String, (Device, Instant)>, id_known: bool| {
+                all.iter()
+                    .find(|(id, (o, _))| {
+                        o.kind == Kind::AirPlay
+                            && o.address == d.address
+                            && crate::airplay::at(id).is_some() != id_known
+                    })
+                    .map(|(id, _)| id.clone())
+            };
+            if crate::airplay::at(&d.id).is_some() {
+                if let Some(id) = by_address(&all, true) {
+                    d.id = id;
+                }
+            } else if let Some(at) = by_address(&all, false) {
+                if let Some((
+                    Device {
+                        control: Control::AirPlay(had),
+                        name,
+                        ..
+                    },
+                    _,
+                )) = all.remove(&at)
+                {
+                    let mut info = had;
+                    info.merge(new);
+                    *new = info;
+                    // The `_airplay._tcp` instance is the device's own name; `_raop._tcp`'s has its MAC before it.
+                    d.name = name;
+                }
+            }
+        }
         if let Control::AirPlay(new) = &d.control {
             if let Some((
                 Device {
@@ -770,10 +810,57 @@ impl Tvs {
         self.devices.lock().unwrap().remove(id).is_some()
     }
 
+    /// The id an AirPlay device known by `id` goes by now: known by its address when it was announced, it may have
+    /// been named by its MAC since.
+    fn airplay_id(all: &HashMap<String, (Device, Instant)>, id: &str) -> String {
+        match crate::airplay::at(id) {
+            Some(addr) if !all.contains_key(id) => all
+                .iter()
+                .find(|(_, (d, _))| d.kind == Kind::AirPlay && d.address == addr)
+                .map_or(id.to_string(), |(id, _)| id.clone()),
+            _ => id.to_string(),
+        }
+    }
+
+    /// Avahi tells an AirPlay announcement (`raop`: `_raop._tcp`): from now on it is Avahi's, whatever our own
+    /// listener hears.
+    pub fn avahi_saw(&self, id: &str, raop: bool) {
+        self.own.lock().unwrap().remove(&(id.to_string(), raop));
+    }
+
+    /// An AirPlay announcement our own mDNS listener heard: noted like Avahi's unless Avahi already has it. True when
+    /// the list changed.
+    pub fn saw_own(&self, d: Device, raop: bool) -> bool {
+        let mut own = self.own.lock().unwrap();
+        let k = (d.id.clone(), raop);
+        if !own.contains(&k) {
+            let all = self.devices.lock().unwrap();
+            let avahis = all.get(&Self::airplay_id(&all, &d.id)).is_some_and(|(o, _)| {
+                matches!(&o.control, Control::AirPlay(i) if if raop { i.raop.is_some() } else { i.ap2.is_some() })
+            });
+            if avahis {
+                return false;
+            }
+        }
+        own.insert(k);
+        drop(own);
+        self.saw(d)
+    }
+
+    /// An announcement our own listener heard ran out or said goodbye: it goes unless it is Avahi's.
+    pub fn forget_own(&self, id: &str, raop: bool) -> bool {
+        if !self.own.lock().unwrap().remove(&(id.to_string(), raop)) {
+            return false;
+        }
+        self.remove_airplay(id, raop)
+    }
+
     /// One of an AirPlay device's announcements went away (`raop`: `_raop._tcp`, else `_airplay._tcp`); the device
     /// goes with the last one. True when the list changed.
     pub fn remove_airplay(&self, id: &str, raop: bool) -> bool {
         let mut all = self.devices.lock().unwrap();
+        let id = Self::airplay_id(&all, id);
+        let id = id.as_str();
         let Some((d, _)) = all.get_mut(id) else {
             return false;
         };

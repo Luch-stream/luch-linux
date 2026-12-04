@@ -151,10 +151,19 @@ impl Info {
 
     /// Why its screen cannot be shown from here, in words; None when it can.
     pub fn no_screen(&self) -> Option<String> {
-        let Some(a) = self.ap2.as_ref() else {
+        // Without its `_airplay._tcp` announcement, `_raop._tcp`'s `ft` tells the same bits.
+        let Some(a) = self.ap2.as_ref().or(self.raop.as_ref()) else {
             return Some("it is an AirPlay 1 speaker: it plays sound only".into());
         };
         let f = a.features;
+        if self.ap2.is_none() && !bit(f, F_SCREEN) {
+            return Some("it is an AirPlay 1 speaker: it plays sound only".into());
+        }
+        if self.ap2.is_none() && homekit(f) {
+            return Some(
+                "its AirPlay 2 announcement has not been heard yet: try again in a moment".into(),
+            );
+        }
         if !bit(f, F_SCREEN) {
             return Some("it takes no screen mirroring, only sound".into());
         }
@@ -165,16 +174,20 @@ impl Info {
     }
 
     /// A device without a screen (a HomePod, an AirPort, an AirPlay speaker): its model says so, or it announces
-    /// neither video (bits 0, 49), photos (1) nor screen mirroring (7). It plays sound only.
+    /// neither video (bits 0, 49), photos (1) nor screen mirroring (7), in `_airplay._tcp` or else in `_raop._tcp`'s
+    /// `ft` (a TV seen by its RAOP announcement alone has a screen still). It plays sound only.
     pub fn speaker(&self, model: &str) -> bool {
         if model.starts_with("AudioAccessory") || model.starts_with("AirPort") {
             return true;
         }
-        let f = self.features();
-        self.ap2.is_none()
-            || ![F_VIDEO_V1, F_PHOTO, F_SCREEN, F_VIDEO_V2]
-                .iter()
-                .any(|b| bit(f, *b))
+        let f = self
+            .ap2
+            .as_ref()
+            .or(self.raop.as_ref())
+            .map_or(0, |a| a.features);
+        ![F_VIDEO_V1, F_PHOTO, F_SCREEN, F_VIDEO_V2]
+            .iter()
+            .any(|b| bit(f, *b))
     }
 
     /// The feature bits of its AirPlay 2 announcement.
@@ -215,6 +228,14 @@ pub fn id_of(device_id: &str) -> Option<String> {
     (hex.len() == 12).then(|| format!("airplay:{hex}"))
 }
 
+/// The id of a device known by its address only (an `_airplay._tcp` announcement without `deviceid`).
+pub const AT: &str = "airplay:at-";
+
+/// The address of a device known by it only.
+pub fn at(id: &str) -> Option<IpAddr> {
+    id.strip_prefix(AT)?.parse().ok()
+}
+
 /// A device from its `_airplay._tcp` announcement: instance name, address, port and TXT.
 pub fn from_airplay(
     name: &str,
@@ -223,7 +244,12 @@ pub fn from_airplay(
     txt: &HashMap<String, String>,
     ifname: &str,
 ) -> Option<crate::tv::Device> {
-    let id = id_of(txt.get("deviceid")?)?;
+    // Some AirPlay 1 receivers (an app on an Android TV or a projector) announce no `deviceid`: such a device goes by
+    // its address until its `_raop._tcp` announcement, named by its MAC, says who it is (tv/mod.rs `Tvs::saw`).
+    let id = match txt.get("deviceid") {
+        Some(d) => id_of(d)?,
+        None => format!("{AT}{}", address.parse::<IpAddr>().ok()?),
+    };
     let a = Announce {
         port,
         features: features(txt.get("features").map(String::as_str).unwrap_or("0")),
@@ -542,6 +568,138 @@ mod discovery_tests {
         };
         assert!(info.way().is_none());
         assert!(from_raop("no-at-sign", "192.0.2.10", 5000, &fp, "eth0").is_none());
+    }
+
+    /// A projector with a third-party AirPlay 1 receiver beside its Luch receiver, as `dns-sd -L` shows it (the
+    /// address, MAC and key changed): `_airplay._tcp` without a `deviceid`, `_raop._tcp` named "<MAC with colons>@name"
+    /// on another port, FairPlay-only mirroring, plain RAOP sound.
+    fn projector() -> (HashMap<String, String>, HashMap<String, String>) {
+        let ap = txt(&[
+            ("model", "AppleTV3,2"),
+            ("srcvers", "220.68"),
+            ("features", "0x527FFFF7,0x1E"),
+            ("flags", "0x4"),
+            ("vv", "2"),
+        ]);
+        let raop = txt(&[
+            ("vv", "2"),
+            ("ss", "16"),
+            ("sv", "false"),
+            ("ch", "2"),
+            ("pw", "false"),
+            ("cn", "0,1,2,3"),
+            ("am", "AppleTV3,2"),
+            ("ft", "0x5A7FFFF7,0x1E"),
+            ("et", "0,3,5"),
+            ("txtvers", "1"),
+            ("sf", "0x4"),
+            ("md", "0,1,2"),
+            ("vn", "65537"),
+            ("tp", "TCP,UDP"),
+            ("da", "true"),
+            ("vs", "220.68"),
+            ("sr", "44100"),
+            (
+                "pk",
+                "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+            ),
+        ]);
+        (ap, raop)
+    }
+
+    const PROJECTOR_RAOP: &str = "02:00:00:5E:10:22@Projector";
+
+    #[test]
+    fn a_projectors_airplay_1_receiver_plays_sound_by_raop() {
+        let (_, raop) = projector();
+        let d = from_raop(PROJECTOR_RAOP, "192.0.2.82", 7001, &raop, "wlan0").unwrap();
+        assert_eq!(d.id, "airplay:0200005e1022");
+        assert_eq!((d.name.as_str(), d.port), ("Projector", 7001));
+        let crate::tv::Control::AirPlay(info) = &d.control else {
+            panic!("not AirPlay")
+        };
+        let (proto, port, a) = info.way().unwrap();
+        assert_eq!((proto, port, a.password), (Proto::Raop, 7001, false));
+        assert_eq!(info.can(), ["audio", "volume"]);
+    }
+
+    #[test]
+    fn a_projectors_airplay_announcement_without_deviceid_joins_its_raop_one() {
+        use crate::tv::{describe, group, Control, Entry, Kind, Tvs};
+        let (ap, raop) = projector();
+        let a = from_airplay("Projector", "192.0.2.82", 7000, &ap, "wlan0")
+            .expect("an _airplay._tcp announcement without deviceid is still a device");
+        assert_eq!(a.id, "airplay:at-192.0.2.82");
+        let r = from_raop(PROJECTOR_RAOP, "192.0.2.82", 7001, &raop, "wlan0").unwrap();
+        // Either may come first: one device, named by its MAC, both announcements in it.
+        for order in [[a.clone(), r.clone()], [r.clone(), a.clone()]] {
+            let tvs = Tvs::new();
+            for d in order {
+                assert!(tvs.saw(d));
+            }
+            let all = tvs.devices();
+            assert_eq!(all.len(), 1, "{all:?}");
+            let d = &all[0];
+            assert_eq!(
+                (d.id.as_str(), d.name.as_str()),
+                ("airplay:0200005e1022", "Projector")
+            );
+            let Control::AirPlay(info) = &d.control else {
+                panic!("not AirPlay")
+            };
+            assert!(info.ap2.is_some() && info.raop.is_some());
+            // Its sound goes by RAOP (no encryption), its screen only by FairPlay, links and photos only by a
+            // HomeKit pairing it does not have.
+            assert_eq!(info.way().map(|w| (w.0, w.1)), Some((Proto::Raop, 7001)));
+            assert_eq!(d.port, 7001);
+            assert_eq!(info.can(), ["audio", "volume"]);
+            assert_eq!(info.no_screen().as_deref(), Some(FAIRPLAY_WORDS));
+            // A projector, not a speaker; beside its Luch receiver, one row with both ways.
+            let e = Entry::from(d);
+            assert!(e.screen);
+            let luch = Entry {
+                kind: Kind::Luch,
+                id: "3f0c2a8e-9d1b-4c7e".into(),
+                name: "Projector".into(),
+                model: String::new(),
+                address: "192.0.2.82".into(),
+                ifname: "wlan0".into(),
+                port: 47800,
+                can: crate::tv::luch_can("3f0c2a8e-9d1b-4c7e"),
+                screen: true,
+            };
+            let rows = group([luch, e]);
+            assert_eq!(rows.len(), 1);
+            let row = describe(&rows[0]);
+            assert!(row.get("screen").is_none(), "{row}");
+            let t = &row["transports"];
+            assert_eq!(t[0]["kind"], "luch", "{row}");
+            assert_eq!(t[1]["kind"], "airplay", "{row}");
+            assert_eq!(t[1]["can"], serde_json::json!(["audio", "volume"]), "{row}");
+            // Its `_airplay._tcp` going away leaves the sound; `_raop._tcp` going too, nothing.
+            assert!(!tvs.remove_airplay("airplay:at-192.0.2.82", false));
+            assert!(tvs.device("airplay:0200005e1022").is_some());
+            assert!(tvs.remove_airplay("airplay:0200005e1022", true));
+            assert!(tvs.devices().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_tv_heard_by_raop_alone_still_has_a_screen() {
+        let (_, raop) = projector();
+        let d = from_raop(PROJECTOR_RAOP, "192.0.2.82", 7001, &raop, "wlan0").unwrap();
+        let crate::tv::Control::AirPlay(info) = &d.control else {
+            panic!()
+        };
+        assert!(!info.speaker(&d.model));
+        assert_eq!(info.no_screen().as_deref(), Some(FAIRPLAY_WORDS));
+        // An AirPort Express says nothing of video: a speaker.
+        let old = txt(&[("et", "0,1"), ("am", "AirPort10,115")]);
+        let d = from_raop("0011223344AA@Kitchen", "192.0.2.9", 5000, &old, "eth0").unwrap();
+        let crate::tv::Control::AirPlay(info) = &d.control else {
+            panic!()
+        };
+        assert!(info.speaker(""));
     }
 
     #[test]
