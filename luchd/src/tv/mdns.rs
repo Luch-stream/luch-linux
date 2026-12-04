@@ -168,7 +168,8 @@ pub async fn browse(
                     on_change();
                 }
             }
-            Ok(Ok(None)) => {}
+            // Said once per announcement: a device left out is otherwise not in the log at all.
+            Ok(Ok(None)) => eprintln!("[luchd] {service}: left out {name}"),
             Ok(Err(e)) => eprintln!("[luchd] resolve {name}: {e}"),
             Err(_) => eprintln!("[luchd] resolve {name}: timed out"),
         }
