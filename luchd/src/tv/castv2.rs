@@ -529,6 +529,8 @@ pub(super) async fn launch(d: &Device, app: &str, launch: Value) -> Result<Launc
 pub async fn wake(d: &Device) -> Result<(), String> {
     let mut l = launch(d, DEFAULT_MEDIA_RECEIVER, json!({})).await?;
     l.ch.close_app(&l.app_session, &l.transport).await;
+    // An XGIMI takes the next AirPlay picture into no window while the Cast app is still closing.
+    tokio::time::sleep(Duration::from_secs(2)).await;
     Ok(())
 }
 
