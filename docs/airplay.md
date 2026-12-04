@@ -146,7 +146,7 @@ answers on UDP 319 and 320, ports only root (or `CAP_NET_BIND_SERVICE`) may open
 | Apple TV (tvOS) | both; flags 0x200 or 0x8 | a code after `/pair-pin-start`, unless "Allow access: everyone" | the code is 4 digits on the TV |
 | Mac, "AirPlay Receiver" (macOS 12+) | both; flags 0x204 | "Allow AirPlay for": *Current User*: only devices of the same Apple account, anything else gets 403 on `/pair-setup` (its log: "Unverified RTSP request denied"); *Anyone on the Same Network* / *Everyone*: transient; "Require password": the password | |
 | AirPort Express 1, older AV receivers, shairport-sync classic | `_raop._tcp` only | none, or an RAOP password | `et=0,1`; an AirPort wants `auth-setup` |
-| A receiver app on an Android TV or a projector (AirPlay 1, `AppleTV3,2`) | both, `_airplay._tcp` without `deviceid`; no HomeKit bits | none | `et=0,3,5`: sound as plain RAOP; its screen only by FairPlay (not ours), links and photos not offered (luchd plays them through a HomeKit pairing only) |
+| A receiver app on an Android TV or a projector (AirPlay 1, `AppleTV3,2`) | both, `_airplay._tcp` without `deviceid`; no HomeKit bits | none | `et=0,3,5`: sound as plain RAOP where the app takes it; its screen only by FairPlay (not ours), links and photos not offered (luchd plays them through a HomeKit pairing only). XGIMI's (AirTunes/220.68, Horizon 20 Pro on Android 14) takes no plain RAOP although it lists `et=0`: an AirPlay 1 SETUP gets 200 with no `Transport`, a plist SETUP without FairPlay's `ekey`/`eiv` gets "RAOP not initialized" (its log, 2026-12-04); luchd says so and points to its Cast or DLNA way |
 | shairport-sync in AirPlay 2 mode | both | transient | takes PTP streams only: not reachable with NTP |
 
 ## What luchd does, and why
@@ -343,7 +343,8 @@ not need them where the HomeKit pairing is there: the picture's key then comes f
 - **Need FairPlay** (luchd says so in words: "it mirrors only with Apple's FairPlay encryption ..., which is Apple's
   own and which Luch does not do: its sound can still play here"): devices that pair only the old way, without the
   HomeKit bits 38/43/46/48: an Apple TV 3, UxPlay, AirServer and similar receiver apps, and likely Roku. Their sound
-  still plays where AirPlay 1's plain sound is open.
+  still plays where AirPlay 1's plain sound is open; not on XGIMI's receiver, which wants FairPlay's key for the sound
+  too (luchd: "it takes AirPlay sound only with Apple's FairPlay encryption ...: use its Google Cast or DLNA way").
 - **Who may play**: a device whose "Allow access" is "Only people sharing this home" (`acl` 1) answers 403; luchd
   says to set it to "Everyone" or "Anyone on the same network" (Home app on iPhone: Home Settings, Speakers & TV;
   on the TV: its AirPlay settings).
