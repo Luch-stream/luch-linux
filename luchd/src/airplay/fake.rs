@@ -70,6 +70,10 @@ pub struct Config {
     pub raw_pairing: bool,
     /// The mode its m2 picks (0-3).
     pub fp_mode: u8,
+    /// Ends this many sessions by closing the connection at their `ends_at`th `/feedback`: at the first, an
+    /// Android TV behind its screensaver (XGIMI's "closed the connection at POST").
+    pub ends: u32,
+    pub ends_at: u32,
 }
 
 impl Default for Config {
@@ -85,6 +89,8 @@ impl Default for Config {
             old_way: false,
             raw_pairing: true,
             fp_mode: 3,
+            ends: 0,
+            ends_at: 1,
         }
     }
 }
@@ -132,6 +138,8 @@ pub struct Log {
     pub fp_setups: u32,
     pub raw_paired: bool,
     pub fair: Option<([u8; 16], [u8; 16])>,
+    /// Sessions it ended (`Config::ends`).
+    pub ended: u32,
 }
 
 /// How the fake opens the sound.
@@ -218,6 +226,7 @@ impl Conn {
         let mut plain = Vec::new();
         let mut buf = vec![0u8; 65536];
         let mut sender_ports: (u16, u16) = (0, 0); // timing, control
+        let mut feedbacks = 0u32;
         loop {
             let n = match s.read(&mut buf).await {
                 Ok(0) | Err(_) => return,
@@ -236,6 +245,14 @@ impl Conn {
                     .unwrap()
                     .requests
                     .push(format!("{method} {target}"));
+                if (method.as_str(), target.as_str()) == ("POST", "/feedback") {
+                    feedbacks += 1;
+                    let mut l = self.log.lock().unwrap();
+                    if feedbacks == self.cfg.ends_at && l.ended < self.cfg.ends {
+                        l.ended += 1;
+                        return;
+                    }
+                }
                 let cseq = m.header("CSeq").unwrap_or("0").to_string();
                 let (code, headers, body, seal_after) = self
                     .answer(&m, &method, &target, &s, &mut sender_ports)

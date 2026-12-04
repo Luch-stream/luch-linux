@@ -23,7 +23,9 @@
 
 use std::{
     collections::VecDeque,
+    future::Future,
     net::{IpAddr, SocketAddr},
+    pin::Pin,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -1219,15 +1221,30 @@ impl Screen {
         .await;
     }
 
-    /// Shows `frames` (and plays `pcm`) until stopped, the pictures end, or the device ends it; returns why.
-    /// `keyframe` is called when the device asks for an IDR (or one was dropped on a slow network).
+    /// `run_on` with channels of its own (the tests; luchd runs a session through `run_waking`).
+    #[cfg(test)]
     pub async fn run(
-        mut self,
+        self,
         mut frames: mpsc::Receiver<Frame>,
         mut pcm: Option<mpsc::Receiver<Chunk>>,
         mut asks: Asks,
         keyframe: impl Fn(),
         stats: Stats,
+    ) -> End {
+        self.run_on(&mut frames, &mut pcm, &mut asks, &keyframe, &stats)
+            .await
+    }
+
+    /// Shows `frames` (and plays `pcm`) until stopped, the pictures end, or the device ends it; returns why.
+    /// `keyframe` is called when the device asks for an IDR (or one was dropped on a slow network). The channels are
+    /// borrowed: what is left of them goes on to another session (`run_waking`).
+    async fn run_on(
+        mut self,
+        frames: &mut mpsc::Receiver<Frame>,
+        pcm: &mut Option<mpsc::Receiver<Chunk>>,
+        asks: &mut Asks,
+        keyframe: &impl Fn(),
+        stats: &Stats,
     ) -> End {
         let Some(data) = self.data.take() else {
             return End::new("error", "the session ran already");
@@ -1331,14 +1348,14 @@ impl Screen {
                         Err(e) => break End::new("gone", &format!("the device went away: {e}")),
                     }
                 }
-                c = recv_pcm(&mut pcm) => match c {
+                c = recv_pcm(pcm) => match c {
                     Some(c) if started.is_some() => {
                         if let Some(a) = &self.audio {
                             sound.take(c, a, &self.clock, &self.latency);
                         }
                     }
                     Some(_) => {}
-                    None => pcm = None,
+                    None => *pcm = None,
                 },
                 _ = second.tick() => {
                     if let Some(a) = &self.audio {
@@ -1438,6 +1455,7 @@ pub async fn serve<L, F>(
     mut asks: Asks,
     keyframe: impl Fn(),
     stats: Stats,
+    again: Option<Again>,
 ) -> End
 where
     L: FnOnce() -> F,
@@ -1495,7 +1513,65 @@ where
             }
         }
     });
-    s.run(rx, pcm, asks, keyframe, stats).await
+    run_waking(s, &t, &o, again, rx, pcm, asks, keyframe, stats).await
+}
+
+/// How soon after its start a session the device ends is ended "at once": an Android TV behind its screensaver
+/// (XGIMI's, 2026-12-04) ends any AirPlay picture within a second or two, its sound alone not.
+pub const AT_ONCE: Duration = Duration::from_secs(4);
+
+/// Wakes the device another way and links to it again (main.rs: a Google Cast launch on the same TV).
+pub type Again =
+    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Result<Link, String>> + Send>> + Send + Sync>;
+
+/// `Screen::run`; a session the device ends at once (`End::at_once`) is started again after `again` woke it, once.
+/// Without `again`, or ended at once again, the end says the device may be asleep.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_waking(
+    s: Screen,
+    t: &Target,
+    o: &Options,
+    again: Option<Again>,
+    mut frames: mpsc::Receiver<Frame>,
+    mut pcm: Option<mpsc::Receiver<Chunk>>,
+    mut asks: Asks,
+    keyframe: impl Fn(),
+    stats: Stats,
+) -> End {
+    let size = s.size;
+    let began = Instant::now();
+    let end = s
+        .run_on(&mut frames, &mut pcm, &mut asks, &keyframe, &stats)
+        .await;
+    if !end.at_once(began.elapsed()) {
+        return end;
+    }
+    let Some(again) = again else {
+        return end.asleep();
+    };
+    let link = match again().await {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("[luchd] {}: could not wake it: {e}", t.name);
+            return end.asleep();
+        }
+    };
+    let mut s = match Screen::start(t, link, o).await {
+        Ok(s) => s,
+        Err(e) => return End::new("error", &e.to_string()).asleep(),
+    };
+    // The encoder's size, as the first session was told.
+    s.size = size;
+    keyframe();
+    let began = Instant::now();
+    let end = s
+        .run_on(&mut frames, &mut pcm, &mut asks, &keyframe, &stats)
+        .await;
+    if end.at_once(began.elapsed()) {
+        end.asleep()
+    } else {
+        end
+    }
 }
 
 /// Why a session ended, as a receiver's `stop` says it: `reason` "sender" (we stopped it), "receiver" (the device or
@@ -1517,6 +1593,18 @@ impl End {
     /// A failure to tell (`MirrorFailed`), not an end someone chose.
     pub fn failed(&self) -> bool {
         matches!(self.reason, "gone" | "error")
+    }
+
+    /// Ended by the device `ran` after the session started, sooner than `AT_ONCE`: no person at it does that.
+    pub fn at_once(&self, ran: Duration) -> bool {
+        matches!(self.reason, "gone" | "receiver") && ran < AT_ONCE
+    }
+
+    /// The same end, with what it likely means.
+    pub fn asleep(mut self) -> End {
+        self.detail +=
+            "; the TV may be asleep or showing a screensaver: wake it (its remote) and try again";
+        self
     }
 }
 

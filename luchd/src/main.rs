@@ -803,6 +803,7 @@ impl Luch {
                     if source == "audio" {
                         return start_airplay(&self.st, conn, d, &self.sender_id, &self.host).await;
                     }
+                    let cast = self.cast_way(&w.id).await;
                     return start_airplay_screen(
                         &self.st,
                         conn,
@@ -812,6 +813,7 @@ impl Luch {
                         &source,
                         (width, height),
                         true,
+                        cast,
                     )
                     .await;
                 }
@@ -2188,6 +2190,15 @@ impl Luch {
         self.tvs.device(&w.id)
     }
 
+    /// The Google Cast device of the TV way `id` leads to, when it has one: it wakes the TV for AirPlay
+    /// (`airplay_again`).
+    async fn cast_way(&self, id: &str) -> Option<tv::Device> {
+        let groups = self.groups().await;
+        let g = groups.iter().find(|g| g.ways.iter().any(|w| w.id == id))?;
+        let w = g.ways.iter().find(|w| w.kind == tv::Kind::Cast)?;
+        self.tvs.device(&w.id)
+    }
+
     /// Every TV with the ways to it, from the Luch receivers and the TVs found.
     async fn groups(&self) -> Vec<tv::Group> {
         let s = self.st.lock().await;
@@ -2369,7 +2380,9 @@ impl Luch {
         let coder = tokio::task::spawn_blocking(airplay::still::Coder::best)
             .await
             .map_err(|e| fdo::Error::Failed(e.to_string()))?;
-        airplay::still::show(&target, link, count, index, load, render, coder)
+        let cast = self.cast_way(&d.id).await;
+        let again = airplay_again(&self.st, conn, d, &self.sender_id, &self.host, cast);
+        airplay::still::show(&target, link, count, index, load, render, coder, again)
             .await
             .map_err(|e| fdo::Error::Failed(format!("{}: {e}", d.name)))
     }
@@ -4529,6 +4542,47 @@ async fn airplay_link(
     }
 }
 
+/// How an AirPlay picture the TV ended at once starts again (airplay/screen.rs `run_waking`): the TV woken through its
+/// Google Cast way `cast`, then linked to again. None without a Cast way.
+fn airplay_again(
+    st: &Shared,
+    conn: &Connection,
+    d: &tv::Device,
+    sender_id: &str,
+    host: &str,
+    cast: Option<tv::Device>,
+) -> Option<airplay::screen::Again> {
+    let cast = cast?;
+    let (st, conn, d, sender_id, host) = (
+        st.clone(),
+        conn.clone(),
+        d.clone(),
+        sender_id.to_string(),
+        host.to_string(),
+    );
+    Some(Arc::new(move || {
+        let (st, conn, d, sender_id, host, cast) = (
+            st.clone(),
+            conn.clone(),
+            d.clone(),
+            sender_id.clone(),
+            host.clone(),
+            cast.clone(),
+        );
+        Box::pin(async move {
+            tv::castv2::wake(&cast).await?;
+            eprintln!(
+                "[luchd] {}: the TV ended AirPlay at once (asleep or a screensaver?); woke it through Cast, trying again",
+                d.name
+            );
+            airplay_link(&st, &conn, &d, &sender_id, &host)
+                .await
+                .map(|(_, l)| l)
+                .map_err(|e| e.to_string())
+        })
+    }))
+}
+
 /// The latency profile asked for AirPlay mirroring (`LUCH_AIRPLAY_LATENCY`: low, normal, wireless or ms), else the
 /// automatic one.
 fn airplay_latency() -> String {
@@ -4549,6 +4603,7 @@ async fn start_airplay_screen(
     source: &str,
     requested: (u32, u32),
     with_sound: bool,
+    cast: Option<tv::Device>,
 ) -> fdo::Result<()> {
     use airplay::screen::{Codec, Frame, Options, Screen};
     use p::session::{AVC, HEVC};
@@ -4732,12 +4787,14 @@ async fn start_airplay_screen(
                     .map_err(|e| e.to_string())
             }
         };
+        let again = airplay_again(st, conn, &d, sender_id, host, cast);
         tokio::spawn(async move {
             let end = match screen {
                 Ok(screen) => {
-                    screen
-                        .run(frames_rx, pcm, asks_rx, keyframe, air_stats)
-                        .await
+                    airplay::screen::run_waking(
+                        screen, &target, &o, again, frames_rx, pcm, asks_rx, keyframe, air_stats,
+                    )
+                    .await
                 }
                 Err(early) => {
                     airplay::screen::serve(
@@ -4750,6 +4807,7 @@ async fn start_airplay_screen(
                         asks_rx,
                         keyframe,
                         air_stats,
+                        again,
                     )
                     .await
                 }

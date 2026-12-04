@@ -523,6 +523,15 @@ pub(super) async fn launch(d: &Device, app: &str, launch: Value) -> Result<Launc
     })
 }
 
+/// Wakes the TV: the Default Media Receiver launched and stopped again, so nothing of it stays on the screen. An
+/// Android TV's screensaver goes with the launch (and ends AirPlay pictures at once while it shows: screen.rs
+/// `run_waking`).
+pub async fn wake(d: &Device) -> Result<(), String> {
+    let mut l = launch(d, DEFAULT_MEDIA_RECEIVER, json!({})).await?;
+    l.ch.close_app(&l.app_session, &l.transport).await;
+    Ok(())
+}
+
 /// Launches the Default Media Receiver on `d` and loads `m`; returns once it plays or buffers.
 pub async fn play(
     d: &Device,

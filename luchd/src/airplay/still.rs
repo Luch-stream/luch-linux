@@ -674,7 +674,9 @@ async fn picture(
 }
 
 /// Shows photo `index` of `count` on the device `link` is paired with, by mirroring it encoded by `coder`
-/// (`Coder::best`); turns as asked.
+/// (`Coder::best`); turns as asked. A device that ends it at once is woken by `again` and shown it once more
+/// (`screen::run_waking`).
+#[allow(clippy::too_many_arguments)]
 pub async fn show(
     t: &Target,
     link: Link,
@@ -683,6 +685,7 @@ pub async fn show(
     load: Load,
     render: Render,
     coder: Coder,
+    again: Option<screen::Again>,
 ) -> Result<(tv::Session, mpsc::UnboundedReceiver<Value>), Fail> {
     if count == 0 {
         return Err(Fail::Other("no photo".into()));
@@ -703,20 +706,27 @@ pub async fn show(
     ends.tell.with("photo_index", json!(index));
     ends.tell.asked();
     ends.tell.tell("playing", 0.0, None, 0.0);
-    let name = t.name.clone();
+    let (name, t) = (t.name.clone(), t.clone());
     tokio::spawn(async move {
         let (frames, frx) = mpsc::channel(2);
         let (asks, arx): (AirAsks, _) = mpsc::channel(4);
         let (ktx, mut keyframes) = mpsc::unbounded_channel::<()>();
-        let mut run = tokio::spawn(screen.run(
-            frx,
-            None,
-            arx,
-            move || {
-                let _ = ktx.send(());
-            },
-            session::Stats::default(),
-        ));
+        let mut run = tokio::spawn(async move {
+            screen::run_waking(
+                screen,
+                &t,
+                &o,
+                again,
+                frx,
+                None,
+                arx,
+                move || {
+                    let _ = ktx.send(());
+                },
+                session::Stats::default(),
+            )
+            .await
+        });
         // Which of the picture's two IDRs goes next: they take turns, also across pictures (every pair has the same
         // two ids, the coder's, so the one after the other always differs from the one sent before).
         let mut idr = 0usize;

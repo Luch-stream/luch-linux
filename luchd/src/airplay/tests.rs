@@ -1,7 +1,13 @@
 //! A whole session against the fake receiver: pairing each way a device asks for it, the sound that arrives, the
 //! syncs, the clock, a lost packet sent again, the volume, the end.
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
 
 use tokio::sync::{mpsc, oneshot};
 
@@ -1041,6 +1047,7 @@ async fn the_session_starts_at_the_first_picture_however_late_it_comes() {
         arx,
         || {},
         session::Stats::default(),
+        None,
     ));
     // The person takes a while in the screen-sharing dialog: nothing is set up meanwhile.
     tokio::time::sleep(Duration::from_millis(1500)).await;
@@ -1088,6 +1095,7 @@ async fn the_session_starts_at_the_first_picture_however_late_it_comes() {
         arx,
         || {},
         session::Stats::default(),
+        None,
     ));
     let (tx, rx) = oneshot::channel();
     asks.send((Ask::Stop, tx)).await.unwrap();
@@ -1135,7 +1143,7 @@ async fn a_photo_on_a_tv_without_photo_is_mirrored_as_a_still_and_turns() {
     let link = session::link(&t, &Auth::None)
         .await
         .unwrap_or_else(|e| panic!("{e}"));
-    let (s, mut states) = still::show(&t, link, 3, 0, load, render, still::Coder::Pcm)
+    let (s, mut states) = still::show(&t, link, 3, 0, load, render, still::Coder::Pcm, None)
         .await
         .unwrap_or_else(|e| panic!("{e}"));
     let mut seen_states = Vec::new();
@@ -1351,4 +1359,262 @@ async fn a_tv_that_stops_the_video_says_why() {
         end["detail"],
         "the TV stopped it (a new session took the device)"
     );
+}
+
+// ---------- a TV that ends the picture at once (an Android TV behind its screensaver, XGIMI 2026-12-04) ----------
+
+/// Links again to `t` as `run_waking` asks, counting the wakes.
+fn again_counted(t: &Target, woken: &Arc<AtomicU32>) -> super::screen::Again {
+    let (t, woken) = (t.clone(), woken.clone());
+    Arc::new(move || {
+        let (t, woken) = (t.clone(), woken.clone());
+        Box::pin(async move {
+            woken.fetch_add(1, Ordering::Relaxed);
+            session::link(&t, &Auth::None)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    })
+}
+
+/// Mirrors a picture every 50 ms to a fake TV set up as `cfg` (`run_waking`, woken by `again` when given) and stops
+/// after `stop` if it still runs. Returns the end, the keyframes asked for and the fake.
+async fn mirror_to_sleepy(
+    cfg: fake::Config,
+    again: impl FnOnce(&Target) -> Option<super::screen::Again>,
+    stop: Duration,
+) -> (super::screen::End, u32, Fake) {
+    use super::screen::{run_waking, Frame, Options, Screen};
+    let f = Fake::start(cfg).await;
+    let t = target(f.addr, Proto::AirPlay2);
+    let link = session::link(&t, &Auth::None)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let o = Options {
+        latency: "normal".into(),
+        ..Default::default()
+    };
+    let s = Screen::start(&t, link, &o)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let (frames, frx) = mpsc::channel(4);
+    let (asks, arx) = mpsc::channel(4);
+    let keyframes = Arc::new(AtomicU32::new(0));
+    let k = keyframes.clone();
+    let again = again(&t);
+    let mut run = tokio::spawn(async move {
+        run_waking(
+            s,
+            &t,
+            &o,
+            again,
+            frx,
+            None,
+            arx,
+            move || {
+                k.fetch_add(1, Ordering::Relaxed);
+            },
+            session::Stats::default(),
+        )
+        .await
+    });
+    tokio::spawn(async move {
+        for i in 0u8.. {
+            let f = Frame {
+                data: access_unit(i % 10 == 0, i),
+                at: Instant::now(),
+            };
+            if frames.send(f).await.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+    let end = match tokio::time::timeout(stop, &mut run).await {
+        Ok(end) => end.unwrap(),
+        Err(_) => {
+            let (tx, rx) = oneshot::channel();
+            asks.send((Ask::Stop, tx)).await.unwrap();
+            rx.await.unwrap().unwrap();
+            run.await.unwrap()
+        }
+    };
+    (end, keyframes.load(Ordering::Relaxed), f)
+}
+
+fn records(f: &Fake) -> usize {
+    let l = f.log.lock().unwrap();
+    l.requests
+        .iter()
+        .filter(|r| r.starts_with("RECORD"))
+        .count()
+}
+
+#[test]
+fn only_an_end_by_the_device_soon_after_the_start_is_at_once() {
+    use super::screen::End;
+    let gone = End::new("gone", "the device went away");
+    assert!(gone.at_once(Duration::from_secs(1)));
+    assert!(End::new("receiver", "x").at_once(Duration::from_millis(3900)));
+    assert!(!gone.at_once(Duration::from_secs(5)));
+    assert!(!End::new("sender", "stopped").at_once(Duration::from_secs(1)));
+    assert!(!End::new("error", "x").at_once(Duration::from_secs(1)));
+    assert!(gone.asleep().detail.contains("screensaver"));
+}
+
+#[tokio::test]
+async fn a_tv_that_ends_the_picture_at_once_is_woken_and_shown_it_again_once() {
+    let woken = Arc::new(AtomicU32::new(0));
+    let cfg = fake::Config {
+        lose: None,
+        ends: 1,
+        ..tv()
+    };
+    let (end, keyframes, f) = mirror_to_sleepy(
+        cfg,
+        |t| Some(again_counted(t, &woken)),
+        Duration::from_millis(2500),
+    )
+    .await;
+    assert_eq!(end.reason, "sender", "{end:?}");
+    assert_eq!(woken.load(Ordering::Relaxed), 1);
+    assert_eq!(records(&f), 2, "a second session");
+    assert!(keyframes >= 1, "a keyframe asked for the new session");
+    let l = f.log.lock().unwrap();
+    assert_eq!(l.ended, 1);
+    assert!(l.bad_frames.is_empty(), "{:?}", l.bad_frames);
+    assert!(!l.codec_packets.is_empty());
+    assert!(l.frames.len() > 10, "{}", l.frames.len());
+}
+
+#[tokio::test]
+async fn a_tv_that_ends_it_at_once_again_is_said_to_be_asleep() {
+    let woken = Arc::new(AtomicU32::new(0));
+    let cfg = fake::Config {
+        lose: None,
+        ends: 5,
+        ..tv()
+    };
+    let (end, _, f) = mirror_to_sleepy(
+        cfg,
+        |t| Some(again_counted(t, &woken)),
+        Duration::from_secs(10),
+    )
+    .await;
+    assert_eq!(end.reason, "gone", "{end:?}");
+    assert!(end.detail.contains("screensaver"), "{}", end.detail);
+    assert_eq!(woken.load(Ordering::Relaxed), 1, "woken once");
+    assert_eq!(f.log.lock().unwrap().ended, 2);
+}
+
+#[tokio::test]
+async fn without_a_way_to_wake_it_the_end_says_it_may_be_asleep() {
+    let cfg = fake::Config {
+        lose: None,
+        ends: 1,
+        ..tv()
+    };
+    let (end, _, f) = mirror_to_sleepy(cfg, |_| None, Duration::from_secs(10)).await;
+    assert_eq!(end.reason, "gone", "{end:?}");
+    assert!(
+        end.detail.contains("closed the connection at POST"),
+        "{}",
+        end.detail
+    );
+    assert!(end.detail.contains("screensaver"), "{}", end.detail);
+    assert_eq!(records(&f), 1);
+}
+
+#[tokio::test]
+async fn a_tv_that_ends_the_picture_later_is_not_woken() {
+    let woken = Arc::new(AtomicU32::new(0));
+    // Its 4th /feedback, 6 s in: past `AT_ONCE`.
+    let cfg = fake::Config {
+        lose: None,
+        ends: 1,
+        ends_at: 4,
+        ..tv()
+    };
+    let (end, _, f) = mirror_to_sleepy(
+        cfg,
+        |t| Some(again_counted(t, &woken)),
+        Duration::from_secs(15),
+    )
+    .await;
+    assert_eq!(end.reason, "gone", "{end:?}");
+    assert!(!end.detail.contains("screensaver"), "{}", end.detail);
+    assert_eq!(woken.load(Ordering::Relaxed), 0);
+    assert_eq!(records(&f), 1);
+}
+
+#[tokio::test]
+async fn a_photo_the_tv_ends_at_once_is_shown_again_after_a_cast_launch_wakes_it() {
+    use super::still::{self, I420};
+    let f = Fake::start(fake::Config {
+        lose: None,
+        ends: 1,
+        ..tv()
+    })
+    .await;
+    let t = target(f.addr, Proto::AirPlay2);
+    // The same TV's Google Cast way.
+    let cast = crate::tv::fake_cast::FakeCast::start(10.0).await;
+    let txt = crate::txt_map(&[
+        b"id=1c4f3a2b9d8e7f60a1b2c3d4e5f60718".to_vec(),
+        b"md=XGIMI MoGo 4".to_vec(),
+        b"fn=Projector".to_vec(),
+        b"ca=4101".to_vec(),
+    ]);
+    let d = crate::tv::mdns::device("127.0.0.1", cast.port, &txt).unwrap();
+    let again: super::screen::Again = {
+        let t = t.clone();
+        Arc::new(move || {
+            let (t, d) = (t.clone(), d.clone());
+            Box::pin(async move {
+                crate::tv::castv2::wake(&d).await?;
+                session::link(&t, &Auth::None)
+                    .await
+                    .map_err(|e| e.to_string())
+            })
+        })
+    };
+    let render: still::Render =
+        Arc::new(|_, size: (u32, u32)| Ok(I420::filled(size.0, size.1, (90, 128, 128))));
+    let load: still::Load = Arc::new(|_| Box::pin(async { Ok(vec![0]) }));
+    let link = session::link(&t, &Auth::None)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let (s, mut states) = still::show(&t, link, 1, 0, load, render, still::Coder::Pcm, Some(again))
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let mut seen = Vec::new();
+    wait_for(&mut states, "playing", &mut seen).await;
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert_ne!(s.state()["state"], "stopped", "{seen:?}");
+    {
+        // Launched and stopped again: nothing of Cast stays on the TV.
+        let tv = cast.tv.lock().unwrap();
+        let receiver: Vec<&str> = tv
+            .log
+            .iter()
+            .filter(|l| l.starts_with("receiver"))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(receiver, ["receiver LAUNCH", "receiver STOP"]);
+        assert!(tv.app.is_none());
+    }
+    {
+        let l = f.log.lock().unwrap();
+        assert_eq!(l.ended, 1);
+        let records = l
+            .requests
+            .iter()
+            .filter(|r| r.starts_with("RECORD"))
+            .count();
+        assert_eq!(records, 2, "the photo in a second session");
+        assert!(!l.frames.is_empty());
+    }
+    s.ask(crate::tv::Ask::Stop).await.unwrap();
+    let end = wait_for(&mut states, "stopped", &mut seen).await;
+    assert_eq!(end["reason"], "sender");
 }
