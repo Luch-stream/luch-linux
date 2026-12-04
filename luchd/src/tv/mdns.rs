@@ -2,7 +2,8 @@
 //! does the Luch receivers. The TXT record names the device: `id` (stable), `fn` (its name), `md` (its model) and
 //! `ca`, a bit set of what it can do (1: video out). AirPlay devices (`_airplay._tcp`, `_raop._tcp`) are followed the
 //! same way (airplay/mod.rs reads their TXT), and so are Miracast sinks on the LAN (MS-MICE), which announce
-//! `_display._tcp` (wfd/mice.rs makes their rows).
+//! `_display._tcp` (wfd/mice.rs makes their rows). AirPlay responders that answer from a port other than 5353, which
+//! Avahi drops, are heard by our own listener too (mdns_own.rs).
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -164,6 +165,9 @@ pub async fn browse(
         {
             Ok(Ok(Some(d))) => {
                 names.insert(name, d.id.clone());
+                if d.id.starts_with("airplay:") {
+                    tvs.avahi_saw(&d.id, service == crate::airplay::RAOP_TYPE);
+                }
                 if tvs.saw(d) {
                     on_change();
                 }

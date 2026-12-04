@@ -333,6 +333,7 @@ impl Luch {
         });
         self.discovery.refresh();
         self.tvs.refresh.notify_one();
+        self.tvs.ask_mdns.notify_one();
         let _ = self.finder.start(conn, "auto").await;
     }
 
@@ -341,6 +342,7 @@ impl Luch {
     /// connection: only when the person asked), or some of "mdns,scan,ble,sound,qr,direct" at once. Progress comes as
     /// FindProgress.
     async fn find(&self, mode: String, #[zbus(connection)] conn: &Connection) -> fdo::Result<()> {
+        self.tvs.ask_mdns.notify_one();
         self.finder
             .start(conn, &mode)
             .await
@@ -6180,6 +6182,8 @@ async fn serve() -> Result<(), Box<dyn Error>> {
             }
         });
     }
+    // AirPlay responders Avahi does not hear (answers from a port other than 5353): our own listener.
+    tokio::spawn(tv::mdns_own::listen(tvs.clone(), on_change.clone()));
     eprintln!(
         "[luchd] {} id={id} name={host}; browsing {}",
         p::APP,
