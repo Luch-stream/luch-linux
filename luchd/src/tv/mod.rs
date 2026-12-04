@@ -734,6 +734,40 @@ impl Tvs {
     pub fn saw(&self, mut d: Device) -> bool {
         let mut all = self.devices.lock().unwrap();
         let mut merged = None;
+        if let Control::AirPlay(new) = &mut d.control {
+            // An announcement without a device id joins the device at its address; the one with the id takes
+            // over what was known by the address alone.
+            let by_address = |all: &HashMap<String, (Device, Instant)>, id_known: bool| {
+                all.iter()
+                    .find(|(id, (o, _))| {
+                        o.kind == Kind::AirPlay
+                            && o.address == d.address
+                            && crate::airplay::at(id).is_some() != id_known
+                    })
+                    .map(|(id, _)| id.clone())
+            };
+            if crate::airplay::at(&d.id).is_some() {
+                if let Some(id) = by_address(&all, true) {
+                    d.id = id;
+                }
+            } else if let Some(at) = by_address(&all, false) {
+                if let Some((
+                    Device {
+                        control: Control::AirPlay(had),
+                        name,
+                        ..
+                    },
+                    _,
+                )) = all.remove(&at)
+                {
+                    let mut info = had;
+                    info.merge(new);
+                    *new = info;
+                    // The `_airplay._tcp` instance is the device's own name; `_raop._tcp`'s has its MAC before it.
+                    d.name = name;
+                }
+            }
+        }
         if let Control::AirPlay(new) = &d.control {
             if let Some((
                 Device {
@@ -774,6 +808,15 @@ impl Tvs {
     /// goes with the last one. True when the list changed.
     pub fn remove_airplay(&self, id: &str, raop: bool) -> bool {
         let mut all = self.devices.lock().unwrap();
+        // Known by its address when it was announced, it may have been named by its MAC since.
+        let id = match crate::airplay::at(id) {
+            Some(addr) if !all.contains_key(id) => all
+                .iter()
+                .find(|(_, (d, _))| d.kind == Kind::AirPlay && d.address == addr)
+                .map_or(id.to_string(), |(id, _)| id.clone()),
+            _ => id.to_string(),
+        };
+        let id = id.as_str();
         let Some((d, _)) = all.get_mut(id) else {
             return false;
         };
