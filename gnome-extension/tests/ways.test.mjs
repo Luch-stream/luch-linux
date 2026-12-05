@@ -126,7 +126,8 @@ test('the menu asks luchd for Devices, mirrors and casts over the way in use', (
     assert.match(ext, /CastAsync\(id, files, Ways\.castOptions\(view\)\)/);
     // Every row ends with its ways, Luch receivers and TVs without Luch alike.
     const loop = ext.slice(ext.indexOf('const view = this._view(id);'), ext.indexOf('// Receivers that are off'));
-    assert.equal(loop.match(/ways\(\);\s*this\._section\.addMenuItem\(sub\);/g).length, 2);
+    assert.match(loop, /WaysMenu\.addWays\(row\.options, view, W, kind => this\._pickWay\(id, kind\)\);/);
+    assert.doesNotMatch(loop, /continue;/, 'no row leaves before its ways');
 });
 
 test('the Shell side uses only what ways.js has, and loads icons that exist', () => {

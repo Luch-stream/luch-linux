@@ -70,14 +70,10 @@ test('TVs without Luch are told by their id', () => {
     const isAirPlay = new Function('id', ext.match(/function isAirPlay\(id\) \{([\s\S]*?)\n\}/)[1]);
     assert.ok(isAirPlay('airplay:a28cc9004060'));
     assert.ok(!isAirPlay('cast:1c4f3a2b9d8e7f60a1b2c3d4e5f60718'));
-    // An AirPlay row offers its screen (an Apple TV, an AirPlay 2 TV) and its sound, and files as any TV without
-    // Luch: no presentation, sleep or disconnect.
-    const row = ext.slice(ext.indexOf('} else if (isAirPlay(id)) {'), ext.indexOf('} else if (canMirror(id)) {'));
-    for (const source of ['fast', 'monitor', 'window', 'audio'])
-        assert.match(row, new RegExp(`this\\._mirror\\(id, '${source}'\\)`));
-    assert.doesNotMatch(row, /'virtual'/);
-    // A speaker, which Devices marks "screen": false, is offered its sound only.
-    assert.match(row, /this\._devices\.get\(id\)\?\.screen !== false\) \{\n(\s+add\(T\.(fast|monitor|window).*\n){3}\s+\}\n\s+add\(T\.audio/);
+    // Which ways of showing each kind of TV offers is rows.js's (tests/rows.test.mjs): the row hands it the kind,
+    // and whether Devices says the device has a screen (an AirPlay speaker has none).
+    assert.match(ext, /canMirror: canMirror\(id\), airplay: isAirPlay\(id\), miracast: isMiracast\(id\),\n\s+screen: this\._devices\.get\(id\)\?\.screen,/);
+    assert.match(ext, /for \(const source of Rows\.sources\(tv\)\)/);
 });
 
 test('a TV with Cast offers mirroring, a DLNA one does not', () => {
@@ -85,7 +81,7 @@ test('a TV with Cast offers mirroring, a DLNA one does not', () => {
     assert.ok(canMirror('cast:1c4f3a2b9d8e7f60a1b2c3d4e5f60718'));
     assert.ok(canMirror('3f0c2a8e-9d1b-4c7e-8a55-0b6f2d9e1c47'));
     assert.ok(!canMirror('dlna:5f1c2e3d-0000-1000-8000-0123456789ab'));
-    assert.match(ext, /else if \(canMirror\(id\)\) \{\n\s+add\(T\.fast/);
+    assert.match(ext, /const what = Rows\.click\(tv, this\._picked\.get\(id\)\);/);
     const tvs = readFileSync(new URL('../../luchd/src/tv/mod.rs', import.meta.url), 'utf8');
     assert.match(tvs, /Kind::Cast => &\[\s*"mirror"/);
 });
@@ -104,8 +100,7 @@ test('a Miracast sink is offered mirroring and nothing it cannot do', () => {
     assert.ok(mirrors('miracast:5f1c2e3d-0000-1000-8000-0123456789ab'));
     assert.ok(mirrors('3f0c2a8e-9d1b-4c7e-8a55-0b6f2d9e1c47'));
     assert.ok(!mirrors('dlna:5f1c2e3d-0000-1000-8000-0123456789ab'));
-    // No file sending and no sound-only mode to a sink that plays neither.
-    assert.match(ext, /if \(!isMiracast\(id\)\)\n\s*add\(T\.audio/);
+    // No file sending and no sound-only mode to a sink that plays neither (sound only: rows.js).
     assert.match(ext, /if \(!isMiracast\(id\)\) \{\n\s*add\(T\.sendFile/);
 });
 

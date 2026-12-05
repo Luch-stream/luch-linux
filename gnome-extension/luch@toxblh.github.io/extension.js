@@ -23,6 +23,7 @@ import * as Receive from './receive.js';
 import * as Update from './update.js';
 import * as Ways from './ways.js';
 import * as WaysMenu from './waysMenu.js';
+import * as Rows from './rows.js';
 
 const IFACE = `<node>
   <interface name="dev.luch.Luch1">
@@ -450,6 +451,89 @@ function showFile(path) {
         });
 }
 
+/** The words of each way of showing a TV, as its row's options say them. */
+const SOURCE_WORDS = {fast: T.fast, monitor: T.monitor, window: T.window, virtual: T.extend, audio: T.audio};
+
+/** Where the way last picked for each TV is kept between sessions. */
+function pickedFile() {
+    return Gio.File.new_for_path(GLib.build_filenamev([GLib.get_user_config_dir(), 'luch', 'gnome-menu.json']));
+}
+
+function loadPicked() {
+    try {
+        const [, bytes] = pickedFile().load_contents(null);
+        return Rows.parsePicked(new TextDecoder().decode(bytes));
+    } catch {
+        return new Map();
+    }
+}
+
+function savePicked(map) {
+    try {
+        const f = pickedFile();
+        f.get_parent().make_directory_with_parents(null);
+    } catch {
+        // there already
+    }
+    try {
+        pickedFile().replace_contents(new TextEncoder().encode(Rows.serializePicked(map)), null, false,
+            Gio.FileCreateFlags.REPLACE_DESTINATION, null);
+    } catch (e) {
+        logError(e, 'Luch: keeping the way picked');
+    }
+}
+
+/**
+ * One TV in the menu: its icon, name and state; a click does what rows.js says (show the screen the way last picked,
+ * or stop it); the arrow at the end, or the right arrow key, opens `options` under it. The way a click shows is said
+ * small at the end of the line.
+ */
+const TvRow = GObject.registerClass(
+class TvRow extends PopupMenu.PopupBaseMenuItem {
+    _init(text) {
+        super._init();
+        this.icon = new St.Icon({style_class: 'popup-menu-icon'});
+        this.add_child(this.icon);
+        this.label = new St.Label({text, x_expand: true, y_align: Clutter.ActorAlign.CENTER});
+        this.add_child(this.label);
+        this.label_actor = this.label;
+        this._hint = new St.Label({y_align: Clutter.ActorAlign.CENTER, opacity: 150, style: 'font-size: smaller;'});
+        this.add_child(this._hint);
+        this._arrow = new St.Icon({icon_name: 'pan-end-symbolic', icon_size: 16});
+        const expander = new St.Button({
+            child: this._arrow, can_focus: false, y_align: Clutter.ActorAlign.CENTER,
+            style: 'padding: 4px 6px; border-radius: 99px;', style_class: 'button',
+        });
+        expander.connect('clicked', () => this.toggle());
+        this.add_child(expander);
+        this.options = new PopupMenu.PopupMenuSection();
+        this.options.actor.style = 'margin-left: 24px;';
+        this.options.actor.hide();
+        this.onToggled = null;
+    }
+
+    set hint(text) {
+        this._hint.text = text ?? '';
+        this._hint.visible = Boolean(text);
+    }
+
+    toggle() {
+        const open = !this.options.actor.visible;
+        this.options.actor.visible = open;
+        this._arrow.icon_name = open ? 'pan-down-symbolic' : 'pan-end-symbolic';
+        this.onToggled?.(open);
+    }
+
+    vfunc_key_press_event(event) {
+        const key = event.get_key_symbol();
+        if ((key === Clutter.KEY_Right) !== this.options.actor.visible && (key === Clutter.KEY_Right || key === Clutter.KEY_Left)) {
+            this.toggle();
+            return Clutter.EVENT_STOP;
+        }
+        return super.vfunc_key_press_event(event);
+    }
+});
+
 /** A TV without the Luch app (luchd's "cast:", "dlna:", "airplay:" and "miracast:" ids): it cannot sleep, and shows
  * a presentation only as pictures where Devices says "doc". */
 function isTv(id) {
@@ -573,6 +657,8 @@ class LuchToggle extends QuickMenuToggle {
         this._receiving = null; // luch-recv's service: true on, false off, null not installed (no switch)
         this._devices = new Map(); // id -> the row as Devices tells it: how luchd reaches that TV
         this._forced = new Map(); // id -> the kind of way picked by hand for that TV ("Other ways…")
+        this._open = new Set(); // the rows whose options are open, kept as the menu is drawn anew
+        this._picked = loadPicked(); // id -> the way of showing last picked for that TV: what a click on it does
 
         this.menu.setHeader(ICON, T.title, T.header);
         this._section = new PopupMenu.PopupMenuSection();
@@ -820,39 +906,52 @@ class LuchToggle extends QuickMenuToggle {
                 this._section.addAction(T.direct, () => this._connectDirectly('', null));
         }
         for (const [id, name, model, , , , connected, isMirroring] of this._rows) {
-            const sub = new PopupMenu.PopupSubMenuMenuItem(name, true);
-            // The way it is reached on the row, what it can do beside its name, every way at the end of its menu.
+            // One line per TV: a click shows the screen the way last picked for it (or stops what is shown), the
+            // arrow at its end opens the rest under it.
             const view = this._view(id);
-            if (isMirroring)
-                sub.icon.icon_name = 'media-playback-start-symbolic';
-            else
-                sub.icon.gicon = WaysMenu.icon(view.way) ?? ICON;
             const step = isMirroring && this._progress.has(id) ? progressLine(this._progress.get(id), T) : null;
-            sub.label.text = [name, model, isMirroring ? step ?? T.mirroringNow : ''].filter(Boolean).join(' · ');
-            WaysMenu.addBadges(sub, view);
-            const ways = () => WaysMenu.addWays(sub.menu, view, W, kind => this._pickWay(id, kind));
-            const add = (label, fn) => sub.menu.addAction(label, this._guarded(id, name, fn));
-            if (isMirroring && inGroup(id)) {
-                add(G.leave, () => this._proxy.RemoveFromGroupAsync(id));
-            } else if (isMirroring) {
-                add(T.stop, () => this._proxy.StopMirrorAsync(id));
-            } else if (group && Group.candidates([[id]]).length > 0) {
-                add(G.addTo, () => this._proxy.AddToGroupAsync(group.members[0].id, id, ''));
-            } else if (isAirPlay(id)) {
-                // An Apple TV or an AirPlay 2 TV shows the screen too; a speaker (no screen in Devices) only plays.
-                if (this._devices.get(id)?.screen !== false) {
-                    add(T.fast, () => this._mirror(id, 'fast'));
-                    add(T.monitor, () => this._mirror(id, 'monitor'));
-                    add(T.window, () => this._mirror(id, 'window'));
+            const row = new TvRow([name, model, isMirroring ? step ?? T.mirroringNow : ''].filter(Boolean).join(' · '));
+            if (isMirroring)
+                row.icon.icon_name = 'media-playback-start-symbolic';
+            else
+                row.icon.gicon = WaysMenu.icon(view.way) ?? ICON;
+            WaysMenu.addBadges(row, view);
+            const tv = {
+                canMirror: canMirror(id), airplay: isAirPlay(id), miracast: isMiracast(id),
+                screen: this._devices.get(id)?.screen, mirroring: isMirroring, inGroup: inGroup(id),
+                groupCandidate: !isMirroring && group && Group.candidates([[id]]).length > 0,
+            };
+            const add = (label, fn) => row.options.addAction(label, this._guarded(id, name, fn));
+            const show = source => this._guarded(id, name, () => this._mirror(id, source))();
+            const what = Rows.click(tv, this._picked.get(id));
+            row.connect('activate', () => {
+                if (what.do === 'leave')
+                    this._guarded(id, name, () => this._proxy.RemoveFromGroupAsync(id))();
+                else if (what.do === 'stop')
+                    this._guarded(id, name, () => this._proxy.StopMirrorAsync(id))();
+                else if (what.do === 'join')
+                    this._guarded(id, name, () => this._proxy.AddToGroupAsync(group.members[0].id, id, ''))();
+                else if (what.do === 'mirror')
+                    show(what.source);
+                else
+                    row.toggle();
+            });
+            row.hint = what.do === 'mirror' ? SOURCE_WORDS[what.source] : null;
+
+            // Under the arrow: the ways of showing (the click's one marked; picking one shows and keeps it), then
+            // files, the TV itself, the ways to it.
+            if (!isMirroring && !tv.groupCandidate) {
+                const preferred = Rows.preferred(tv, this._picked.get(id));
+                for (const source of Rows.sources(tv)) {
+                    const item = new PopupMenu.PopupMenuItem(SOURCE_WORDS[source]);
+                    item.setOrnament(source === preferred ? PopupMenu.Ornament.DOT : PopupMenu.Ornament.NONE);
+                    item.connect('activate', () => {
+                        this._picked.set(id, source);
+                        savePicked(this._picked);
+                        show(source);
+                    });
+                    row.options.addMenuItem(item);
                 }
-                add(T.audio, () => this._mirror(id, 'audio'));
-            } else if (canMirror(id)) {
-                add(T.fast, () => this._mirror(id, 'fast'));
-                add(T.monitor, () => this._mirror(id, 'monitor'));
-                add(T.window, () => this._mirror(id, 'window'));
-                add(T.extend, () => this._mirror(id, 'virtual'));
-                if (!isMiracast(id))
-                    add(T.audio, () => this._mirror(id, 'audio'));
             }
             if (!isMiracast(id)) {
                 add(T.sendFile, async () => {
@@ -874,16 +973,17 @@ class LuchToggle extends QuickMenuToggle {
             }
             if (connected)
                 add(T.stopCast, () => this._proxy.StopCastAsync(id));
-            if (isTv(id)) {
-                ways();
-                this._section.addMenuItem(sub);
-                continue;
+            if (!isTv(id)) {
+                add(T.turnOff, () => this._proxy.SleepAsync(id));
+                if (connected)
+                    add(T.disconnect, () => this._proxy.DisconnectAsync(id));
             }
-            add(T.turnOff, () => this._proxy.SleepAsync(id));
-            if (connected)
-                add(T.disconnect, () => this._proxy.DisconnectAsync(id));
-            ways();
-            this._section.addMenuItem(sub);
+            WaysMenu.addWays(row.options, view, W, kind => this._pickWay(id, kind));
+            if (this._open.has(id))
+                row.toggle();
+            row.onToggled = open => (open ? this._open.add(id) : this._open.delete(id));
+            this._section.addMenuItem(row);
+            this._section.addMenuItem(row.options);
         }
 
         // Receivers that are off on this network, under one "Turn on…": open it, tap a TV, it turns on (Wake-on-LAN

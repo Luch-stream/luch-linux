@@ -1,0 +1,38 @@
+// A TV's row: a click shows the screen the way last picked for it, stops what it shows, or opens its options.
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {sources, preferred, click, parsePicked, serializePicked} from '../luch@toxblh.github.io/rows.js';
+
+const luch = {canMirror: true};
+
+test('a Luch receiver offers every way, a Miracast TV no sound only, an AirPlay speaker only sound', () => {
+    assert.deepEqual(sources(luch), ['fast', 'monitor', 'window', 'virtual', 'audio']);
+    assert.deepEqual(sources({canMirror: true, miracast: true}), ['fast', 'monitor', 'window', 'virtual']);
+    assert.deepEqual(sources({airplay: true}), ['fast', 'monitor', 'window', 'audio']);
+    assert.deepEqual(sources({airplay: true, screen: false}), ['audio']);
+    assert.deepEqual(sources({canMirror: false}), []);
+});
+
+test('a click shows the screen the way last picked, or the first way when that one is not offered', () => {
+    assert.deepEqual(click(luch, undefined), {do: 'mirror', source: 'fast'});
+    assert.deepEqual(click(luch, 'window'), {do: 'mirror', source: 'window'});
+    assert.equal(preferred({canMirror: true, miracast: true}, 'audio'), 'fast');
+    assert.deepEqual(click({airplay: true, screen: false}, undefined), {do: 'mirror', source: 'audio'});
+});
+
+test('a click on a row that is shown stops it, or leaves the group; one that can join the group joins', () => {
+    assert.deepEqual(click({...luch, mirroring: true}, 'fast'), {do: 'stop'});
+    assert.deepEqual(click({...luch, mirroring: true, inGroup: true}, 'fast'), {do: 'leave'});
+    assert.deepEqual(click({...luch, groupCandidate: true}, 'fast'), {do: 'join'});
+});
+
+test('a TV that only takes files opens its options', () => {
+    assert.deepEqual(click({canMirror: false}, 'fast'), {do: 'open'});
+});
+
+test('the choices survive a session, and a broken file is no choice', () => {
+    const m = new Map([['tv1', 'window'], ['airplay:x', 'audio']]);
+    assert.deepEqual(parsePicked(serializePicked(m)), m);
+    assert.equal(parsePicked('{nope').size, 0);
+    assert.equal(parsePicked('{"a": 3}').size, 0);
+});
