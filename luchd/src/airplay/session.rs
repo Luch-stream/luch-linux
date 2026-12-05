@@ -1337,7 +1337,7 @@ impl Media {
                     fairplay::cbc_encrypt(key, iv, &mut alac);
                     [&h[..], &alac].concat()
                 }
-                None => rtp::audio(&h, &payload, s.key.as_ref()),
+                None => rtp::audio(&h, &payload, s.key.as_ref(), self.packets),
             };
             let _ = s.data.try_send(&p);
             self.backlog.push_back((seq, p));
