@@ -52,7 +52,7 @@ test("the stores' limits: name, description in every language, Firefox's data co
     assert.ok(msg.appDesc.message.length <= 132, `${lang} description: the Chrome Web Store takes 132`);
   }
   const gecko = firefox.browser_specific_settings.gecko;
-  assert.ok(parseFloat(gecko.strict_min_version) >= 140, "data_collection_permissions needs Firefox 140");
+  assert.ok(parseFloat(gecko.strict_min_version) >= 142, "data_collection_permissions needs Firefox 140, and Firefox for Android 142");
   assert.deepEqual(gecko.data_collection_permissions.required, ["browsingActivity", "websiteContent"]);
 });
 
