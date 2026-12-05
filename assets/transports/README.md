@@ -11,7 +11,8 @@ line on what it is and why to choose it.
 
 | Path | What |
 |---|---|
-| `src/*.svg` | the drawings, 16×16, with strokes: edit these |
+| `src/*.svg` | the drawings, 16×16, with strokes: edit these; every way's screen is the same rectangle (x 1.75–14.25, y 2.75–12.25, corners 2) |
+| `src/luch-beams.py` | draws Luch's mark into `src/luch.svg` (one ink) and `src/color/luch.svg` (its own pastel colours) |
 | `ways.json` | the words, English and Russian: each way's name, one line on what and why, the screen's delay, what it can do; the badges; why something is greyed out |
 | `build.py` | makes everything below from `src/` and `ways.json` (needs `pip install picosvg` and `rsvg-convert`) |
 | `symbolic/*-symbolic.svg` | fills only, `#222`: GNOME recolours them; macOS template images come from these |
@@ -64,7 +65,8 @@ Every drawing here is new, made for Luch, and licensed like the rest of Luch: **
 or file of another company is copied. The protocol's name is written next to its icon, which is the plain naming of
 what the app talks to.
 
-- **Luch**: our own `luch-symbolic.svg`.
+- **Luch**: our own mark, the screen lit through by a fan of beams with dust in the light, the beams going on
+  under it (`src/luch-beams.py`).
 - **Google Cast**: Google asks apps that use its Cast SDK to show the Cast button, and ships that icon with the SDK.
   Luch does not use the SDK (luchd speaks CASTV2 itself), and "Google Cast" and "Chromecast" are Google's marks for
   certified products. So the icon is our own drawing of the common convention (a screen with waves from its lower-left
@@ -73,11 +75,12 @@ what the app talks to.
 - **AirPlay**: Apple's AirPlay glyph (a screen over a triangle, and the audio one, rings over a triangle) is for
   products under Apple's licence ("Works with Apple AirPlay"); the SF Symbols `airplayvideo`/`airplayaudio` may be
   used only to refer to Apple's AirPlay, in apps on Apple's platforms. Luch is cross-platform and not licensed, so it
-  draws a neutral sign (rings rising from a point over a base, no screen, no triangle) on every platform, the Mac and
-  iPhone included, and writes "AirPlay" beside it.
-- **Miracast**: a Wi-Fi Alliance mark with a certification logo; not used. Ours is a screen with Wi-Fi in it.
-- **Miracast over the network** (Microsoft's MS-MICE): no logo exists; a screen with a small network in it.
-- **DLNA**: the DLNA logo is a certification mark; not used. Ours is a screen with a play mark, hung on a network.
+  draws its own: the same closed screen every way has, with a solid triangle standing inside it on its lower edge (in
+  Apple's glyph the triangle breaks through an open frame), on every platform, the Mac and iPhone included, and
+  writes "AirPlay" beside it.
+- **Miracast**: a Wi-Fi Alliance mark with a certification logo; not used. Ours is the screen with "WiFi Direct" written in it.
+- **Miracast over the network** (Microsoft's MS-MICE): no logo exists; the screen with "MIRA" written in it.
+- **DLNA**: the DLNA logo is a certification mark; not used. Ours is the screen with "DLNA" written in it.
 - **TV browser**: a screen with a globe.
 - Badges: generic signs (a flash, two windows, a play mark, a note, a speaker), drawn here.
 
