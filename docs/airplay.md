@@ -260,6 +260,7 @@ Screen mirroring as tvpipe's spec describes it for devices that pair the HomeKit
    the last 512 packets kept for resend requests.
 7. **Timing** is NTP: the device asks our clock; each picture is stamped with the moment it was captured (the encoder
    says how long it took, the `host` field of luchd's media header) plus the profile's lead.
+   The clock is answered during the setup too: an LG TV asks it there and answers no `SETUP` until it has it.
 8. **The end**: `TEARDOWN` with an empty dictionary (an LG restarts its AirPlay service on one without a body); an
    Apple TV that closes the connection instead has ended it too. Why it ended (`screen.rs` `End`) is said as a
    receiver's `stop` says it: `reason` `sender` (we stopped it), `receiver` (the events connection closed: the TV's

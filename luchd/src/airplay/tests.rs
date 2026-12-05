@@ -1618,3 +1618,26 @@ async fn a_photo_the_tv_ends_at_once_is_shown_again_after_a_cast_launch_wakes_it
     let end = wait_for(&mut states, "stopped", &mut seen).await;
     assert_eq!(end["reason"], "sender");
 }
+
+#[tokio::test]
+async fn a_tv_that_asks_the_time_during_the_setup_gets_it() {
+    use super::screen::{Options, Screen};
+    let f = Fake::start(fake::Config {
+        clock_first: true,
+        lose: None,
+        ..tv()
+    })
+    .await;
+    let t = target(f.addr, Proto::AirPlay2);
+    let link = session::link(&t, &Auth::None)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let o = Options {
+        latency: "normal".into(),
+        audio: true,
+        ..Default::default()
+    };
+    Screen::start(&t, link, &o)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+}

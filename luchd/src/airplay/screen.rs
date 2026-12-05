@@ -742,7 +742,7 @@ pub struct Screen {
     events: Option<Events>,
     data: Option<TcpStream>,
     audio: Option<Audio>,
-    timing: UdpSocket,
+    timing: Arc<UdpSocket>,
     clock: rtp::Clock,
     /// The picture's sealing, taken by `run`.
     sealer: Option<Sealer>,
@@ -753,6 +753,28 @@ pub struct Screen {
     pub how: &'static str,
     level: f64,
     muted: bool,
+}
+
+/// Answers the device's timing requests while the session is set up; stops when dropped, before `run` reads them.
+struct AnswerTiming(tokio::task::JoinHandle<()>);
+
+impl AnswerTiming {
+    fn start(timing: Arc<UdpSocket>, clock: rtp::Clock) -> AnswerTiming {
+        AnswerTiming(tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            while let Ok((len, from)) = timing.recv_from(&mut buf).await {
+                if let Some(reply) = rtp::timing_reply(&buf[..len], clock.now(), clock.now()) {
+                    let _ = timing.send_to(&reply, from).await;
+                }
+            }
+        }))
+    }
+}
+
+impl Drop for AnswerTiming {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 fn other(e: impl std::fmt::Display) -> Fail {
@@ -818,8 +840,11 @@ impl Screen {
         let local = c.local.ip();
         let peer = c.peer;
         let udp = || udp_near(local, t.ifname.as_deref()).map_err(other);
-        let timing = udp()?;
+        let timing = Arc::new(udp()?);
         let timing_port = timing.local_addr().map_err(other)?.port();
+        let clock = rtp::Clock::new();
+        // An LG TV asks our time during the setup and answers no SETUP until it has it.
+        let _answering = AnswerTiming::start(timing.clone(), clock);
         let (audio_id, video_id) = (random_id(), random_id());
         let host = match peer.ip() {
             IpAddr::V6(a) => format!("[{a}]"),
@@ -1130,7 +1155,7 @@ impl Screen {
             data: Some(data),
             audio,
             timing,
-            clock: rtp::Clock::new(),
+            clock,
             sealer: Some(match &fair {
                 Some(f) => {
                     let (key, iv) = fairplay::video_keys(&f.key, video_id);
