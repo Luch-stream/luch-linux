@@ -1,9 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#222" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-  <!-- DLNA / UPnP: the TV plays a file from the home network: a play mark, the screen hung on a network. -->
-  <rect x="1.75" y="1.75" width="12.5" height="8.75" rx="1.5"/>
-  <path d="M6.6 4.3L10.2 6.13 6.6 7.95z" fill="#222" stroke-width="1"/>
-  <path d="M8 10.5v3.25M3 13.75h10" stroke-width="1"/>
-  <circle cx="3.25" cy="13.75" r="1.1" fill="#222" stroke="none"/>
-  <circle cx="8" cy="13.75" r="1.1" fill="#222" stroke="none"/>
-  <circle cx="12.75" cy="13.75" r="1.1" fill="#222" stroke="none"/>
+  <!-- DLNA / UPnP: the word in the screen. -->
+  <rect x="1.75" y="2.75" width="12.5" height="9.5" rx="2"/>
+  <path d="M3.5 5.25v4.5h0.7424999999999999q0.9075 0 0.9075-1.3499999999999999v-1.8q0-1.3499999999999999-0.9075-1.3499999999999999z" stroke-width="0.8"/>
+  <path d="M5.95 5.25v4.5h1.65" stroke-width="0.8"/>
+  <path d="M8.4 9.75v-4.5l1.65 4.5v-4.5" stroke-width="0.8"/>
+  <path d="M10.85 9.75l0.825-4.5l0.825 4.5M11.18 8.175h0.9899999999999999" stroke-width="0.8"/>
 </svg>

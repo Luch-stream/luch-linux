@@ -14,6 +14,9 @@ Outputs:
     android/ic_<name>.xml         VectorDrawable, white, tinted by the view
     png/<name>-<size>.png         coloured, 16/20/24/32/48 px: the Windows tray menu, iOS and macOS fallbacks
     png/<name>-template-<size>.png black, for macOS template images
+
+A way may have its own colours: src/color/<name>.svg is then its color/ copy and coloured PNGs as drawn (Luch's
+pastel beams, from src/luch-beams.py); the one-ink copies still come from src/<name>.svg.
 """
 import json
 import pathlib
@@ -79,6 +82,14 @@ def vector(paths, note):
     )
 
 
+def own_colours(name):
+    """The way's own coloured drawing, if it has one."""
+    if not name.startswith("way-"):
+        return None
+    p = HERE / "src" / "color" / (name.split("-", 1)[1] + ".svg")
+    return p if p.exists() else None
+
+
 def note_of(name):
     kind, key = name.split("-", 1)
     entry = (WAYS["ways"] if kind == "way" else WAYS["badges"])[key]
@@ -104,6 +115,10 @@ def sheet(all_names):
             )
             if row == 3:
                 parts.append(f'<rect x="{i * cell}" y="168" width="{cell}" height="80" fill="{bg}"/>')
+            own = own_colours(n) if row == 2 else None
+            if own:
+                parts.append(f'<image x="{x}" y="{y}" width="64" height="64" href="{own.as_uri()}"/>')
+                continue
             parts.append(f'<g transform="translate({x},{y}) scale({scale})" fill="{fill}">{body}</g>')
     w = cell * cols
     doc = (
@@ -126,7 +141,8 @@ def main():
         sym = HERE / "symbolic" / f"{n}-symbolic.svg"
         sym.write_text(svg(paths, INK, note))
         col = HERE / "color" / f"{n}.svg"
-        col.write_text(svg(paths, color_of(n), note))
+        own = own_colours(n)
+        col.write_text(own.read_text() if own else svg(paths, color_of(n), note))
         (HERE / "android" / f"ic_{n.replace('-', '_')}.xml").write_text(vector(paths, note))
         black = HERE / "png" / ".black.svg"
         black.write_text(svg(paths, "#000000", note))

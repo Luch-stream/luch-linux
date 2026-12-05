@@ -1,7 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#222" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-  <!-- AirPlay, neutral: waves rising from a point over a base. Not Apple's glyph (a screen over a triangle). -->
-  <path d="M4.75 10.38A3.75 3.75 0 1 1 11.25 10.38"/>
-  <path d="M2.59 11.63A6.25 6.25 0 1 1 13.41 11.63"/>
-  <circle cx="8" cy="8.5" r="1.4" fill="#222" stroke="none"/>
-  <path d="M5 14.25h6"/>
+  <!-- AirPlay: a filled triangle rising from the bottom edge of the screen. Not Apple's mark. -->
+  <rect x="1.75" y="2.75" width="12.5" height="9.5" rx="2"/>
+  <path d="M4.9 12.25L8 7l3.1 5.25z" fill="#222" stroke-width="1"/>
 </svg>
