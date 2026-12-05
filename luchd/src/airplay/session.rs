@@ -343,7 +343,7 @@ pub struct Session {
     aes: Option<([u8; 16], [u8; 16])>,
     data: UdpSocket,
     control: UdpSocket,
-    timing: UdpSocket,
+    timing: Arc<UdpSocket>,
     their_control: SocketAddr,
     events: Option<Events>,
     clock: rtp::Clock,
@@ -599,6 +599,29 @@ async fn raw_pair(c: &mut rtsp::Client) -> Result<Option<Vec<u8>>, Fail> {
     Ok(Some(shared))
 }
 
+/// Answers the device's timing requests while a session is set up (an LG TV answers no `SETUP` until its clock is
+/// answered); stops when dropped, before the session's own loop reads them.
+pub(super) struct AnswerTiming(tokio::task::JoinHandle<()>);
+
+impl AnswerTiming {
+    pub(super) fn start(timing: Arc<UdpSocket>, clock: rtp::Clock) -> AnswerTiming {
+        AnswerTiming(tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            while let Ok((len, from)) = timing.recv_from(&mut buf).await {
+                if let Some(reply) = rtp::timing_reply(&buf[..len], clock.now(), clock.now()) {
+                    let _ = timing.send_to(&reply, from).await;
+                }
+            }
+        }))
+    }
+}
+
+impl Drop for AnswerTiming {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Receivers of the AirServer kind and the old way want the sender to start the clock exchange: three requests to
 /// their timing port.
 pub async fn ask_clock(timing: &UdpSocket, to: SocketAddr, clock: &rtp::Clock) {
@@ -624,9 +647,11 @@ impl Session {
         };
         let local = c.local.ip();
         let udp = || udp_near(local, t.ifname.as_deref()).map_err(|e| Fail::Other(e.to_string()));
-        let (control, timing, data) = (udp()?, udp()?, udp()?);
+        let (control, timing, data) = (udp()?, Arc::new(udp()?), udp()?);
         let ports = |s: &UdpSocket| s.local_addr().map(|a| a.port()).unwrap_or(0);
         let (control_port, timing_port) = (ports(&control), ports(&timing));
+        let clock = rtp::Clock::new();
+        let _answering = AnswerTiming::start(timing.clone(), clock);
         let mut s = Session {
             proto: t.proto,
             name: t.name.clone(),
@@ -637,7 +662,7 @@ impl Session {
             timing,
             their_control: t.addr,
             events: None,
-            clock: rtp::Clock::new(),
+            clock,
             ssrc: c.session_id,
             seq0: u16::from_be_bytes(hap::random::<2>()),
             rtp0: u32::from_be_bytes(hap::random::<4>()),

@@ -1641,3 +1641,19 @@ async fn a_tv_that_asks_the_time_during_the_setup_gets_it() {
         .await
         .unwrap_or_else(|e| panic!("{e}"));
 }
+
+#[tokio::test]
+async fn a_speaker_that_asks_the_time_during_the_setup_gets_it() {
+    let f = Fake::start(fake::Config {
+        clock_first: true,
+        ..fake::Config::default()
+    })
+    .await;
+    let o = Options {
+        delay: Duration::from_millis(300),
+        volume: None,
+    };
+    if let Err(e) = Session::start(&target(f.addr, Proto::AirPlay2), &Auth::None, &o).await {
+        panic!("{e}");
+    }
+}

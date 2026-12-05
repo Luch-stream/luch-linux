@@ -755,28 +755,6 @@ pub struct Screen {
     muted: bool,
 }
 
-/// Answers the device's timing requests while the session is set up; stops when dropped, before `run` reads them.
-struct AnswerTiming(tokio::task::JoinHandle<()>);
-
-impl AnswerTiming {
-    fn start(timing: Arc<UdpSocket>, clock: rtp::Clock) -> AnswerTiming {
-        AnswerTiming(tokio::spawn(async move {
-            let mut buf = [0u8; 64];
-            while let Ok((len, from)) = timing.recv_from(&mut buf).await {
-                if let Some(reply) = rtp::timing_reply(&buf[..len], clock.now(), clock.now()) {
-                    let _ = timing.send_to(&reply, from).await;
-                }
-            }
-        }))
-    }
-}
-
-impl Drop for AnswerTiming {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
 fn other(e: impl std::fmt::Display) -> Fail {
     Fail::Other(e.to_string())
 }
@@ -844,7 +822,7 @@ impl Screen {
         let timing_port = timing.local_addr().map_err(other)?.port();
         let clock = rtp::Clock::new();
         // An LG TV asks our time during the setup and answers no SETUP until it has it.
-        let _answering = AnswerTiming::start(timing.clone(), clock);
+        let _answering = session::AnswerTiming::start(timing.clone(), clock);
         let (audio_id, video_id) = (random_id(), random_id());
         let host = match peer.ip() {
             IpAddr::V6(a) => format!("[{a}]"),
