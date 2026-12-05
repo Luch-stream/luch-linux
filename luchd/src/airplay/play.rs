@@ -18,11 +18,15 @@
 
 use std::{
     net::{IpAddr, SocketAddr},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
 use serde_json::{json, Value};
-use tokio::{net::UdpSocket, sync::mpsc};
+use tokio::{
+    net::UdpSocket,
+    sync::{mpsc, Semaphore},
+};
 
 use super::{
     hap,
@@ -209,9 +213,10 @@ pub async fn play(
         return Err(Fail::Other("it plays no videos by link, only sound".into()));
     };
     let (s, mut ends, states) = tv::session();
+    let fetchable = Fetchable::new(&m.url);
     // An HLS stream's tracks can be chosen (by naming its renditions); a file's cannot: none are told for it.
     if matches!(way, Way::Queue { .. }) && hls(&m) {
-        p.renditions = fetch_renditions(http, &m.url).await;
+        p.renditions = fetch_renditions(http, &m.url, &fetchable).await;
         ends.tell.with("tracks", tracks_json(&p.renditions));
     }
     ends.tell.asked();
@@ -227,7 +232,7 @@ pub async fn play(
     p.rate = if m.paused { 0.0 } else { 1.0 };
     p.way = Some(way);
     let http = http.clone();
-    tokio::spawn(async move { p.run(ends, http).await });
+    tokio::spawn(async move { p.run(ends, http, fetchable).await });
     Ok((s, states))
 }
 
@@ -337,15 +342,113 @@ pub fn renditions(playlist: &str) -> Vec<Rendition> {
     out
 }
 
-/// The renditions of the HLS playlist at `url`: none when it cannot be read (or is a media playlist).
-async fn fetch_renditions(http: &reqwest::Client, url: &str) -> Vec<Rendition> {
+/// The renditions of the HLS playlist at `url`: none when it cannot be read (or is a media playlist). Where it
+/// redirected to and the places it names become fetchable for the TV.
+async fn fetch_renditions(http: &reqwest::Client, url: &str, f: &Fetchable) -> Vec<Rendition> {
     let Ok(r) = http.get(url).timeout(Duration::from_secs(5)).send().await else {
         return Vec::new();
     };
-    match r.text().await {
-        Ok(t) if t.len() < 1 << 20 => renditions(&t),
-        _ => Vec::new(),
+    f.add(r.url().as_str());
+    match read_capped(r, 1 << 20).await {
+        Some(b) => {
+            let t = String::from_utf8_lossy(&b);
+            f.add_named_in(&t);
+            renditions(&t)
+        }
+        None => Vec::new(),
     }
+}
+
+/// The most a fetch for the TV brings back, and how many run at once and wait.
+const FETCH_MAX: usize = 8 << 20;
+const FETCHES_AT_ONCE: usize = 2;
+const FETCHES_WAITING: usize = 16;
+/// The most places fetchable in a session.
+const ORIGINS_MAX: usize = 32;
+
+/// A body read as it comes, given up past `max` bytes.
+async fn read_capped(mut r: reqwest::Response, max: usize) -> Option<Vec<u8>> {
+    if r.content_length().is_some_and(|n| n > max as u64) {
+        return None;
+    }
+    let mut out = Vec::new();
+    while let Some(c) = r.chunk().await.ok()? {
+        if out.len() + c.len() > max {
+            return None;
+        }
+        out.extend_from_slice(&c);
+    }
+    Some(out)
+}
+
+/// Scheme, host and port of an http(s) link.
+fn origin(url: &str) -> Option<(String, String, u16)> {
+    let u = reqwest::Url::parse(url).ok()?;
+    if !matches!(u.scheme(), "http" | "https") {
+        return None;
+    }
+    Some((
+        u.scheme().to_string(),
+        u.host_str()?.to_ascii_lowercase(),
+        u.port_or_known_default()?,
+    ))
+}
+
+/// The places the TV may have us fetch from (`unhandledURL`): the media link's, where it redirected to, and the
+/// places a playlist from them names. Never one the TV brings: that would let it reach this computer and its
+/// network (localhost, the router) through us.
+#[derive(Clone, Default)]
+struct Fetchable(Arc<Mutex<Vec<(String, String, u16)>>>);
+
+impl Fetchable {
+    fn new(media: &str) -> Fetchable {
+        let f = Fetchable::default();
+        f.add(media);
+        f
+    }
+
+    fn add(&self, url: &str) {
+        let Some(o) = origin(url) else { return };
+        let mut l = self.0.lock().unwrap();
+        if !l.contains(&o) && l.len() < ORIGINS_MAX {
+            l.push(o);
+        }
+    }
+
+    /// The absolute links an HLS playlist names (variants, renditions, segments, keys).
+    fn add_named_in(&self, playlist: &str) {
+        if !playlist.trim_start().starts_with("#EXTM3U") {
+            return;
+        }
+        for scheme in ["http://", "https://"] {
+            for (at, _) in playlist.match_indices(scheme) {
+                let rest = &playlist[at..];
+                let end = rest
+                    .find(|c: char| c.is_whitespace() || c == '"' || c == ',')
+                    .unwrap_or(rest.len());
+                self.add(&rest[..end]);
+            }
+        }
+    }
+
+    fn allows(&self, url: &str) -> bool {
+        origin(url).is_some_and(|o| self.0.lock().unwrap().contains(&o))
+    }
+}
+
+/// The request headers of the TV's passed on: what a media fetch needs, never its cookies or credentials.
+fn passed_header(k: &str) -> bool {
+    matches!(
+        k.to_ascii_lowercase().as_str(),
+        "range"
+            | "if-range"
+            | "accept"
+            | "accept-language"
+            | "user-agent"
+            | "if-none-match"
+            | "if-modified-since"
+            | "x-playback-session-id"
+    )
 }
 
 /// `media_state`'s `tracks` of these renditions, or Null when there are none to choose from.
@@ -884,46 +987,63 @@ impl Player {
         }
     }
 
-    /// The TV asks us to fetch a link it could not (tvOS 27's `unhandledURL`): what it gets back.
-    async fn fetch_for_it(req: Plist, http: reqwest::Client) -> Plist {
+    /// The TV asks us to fetch a link it could not (tvOS 27's `unhandledURL`): what it gets back. Only from the
+    /// media's own places, with only a media fetch's headers, at most 8 MB.
+    async fn fetch_for_it(req: Plist, http: reqwest::Client, f: Fetchable) -> Plist {
         let r = req.get("request");
-        let s = |k: &str| {
-            r.and_then(|r| r.get(k))
-                .and_then(Plist::as_str)
-                .unwrap_or("")
-                .to_string()
+        let url = r
+            .and_then(|r| r.get("FCUP_Response_URL"))
+            .and_then(Plist::as_str)
+            .unwrap_or("")
+            .to_string();
+        let (code, headers, data) = if !f.allows(&url) {
+            eprintln!("[luchd] the TV asked to fetch {url}, not from the media's places: refused");
+            (403, Vec::new(), Vec::new())
+        } else {
+            let mut g = http.get(&url).timeout(Duration::from_secs(20));
+            if let Some(Plist::Dict(h)) = r.and_then(|r| r.get("FCUP_Response_Headers")) {
+                for (k, v) in h {
+                    if let Some(v) = v.as_str().filter(|_| passed_header(k)) {
+                        g = g.header(k.as_str(), v);
+                    }
+                }
+            }
+            match g.send().await {
+                Ok(resp) => {
+                    f.add(resp.url().as_str());
+                    let code = resp.status().as_u16() as u64;
+                    let headers: Vec<(String, Plist)> = resp
+                        .headers()
+                        .iter()
+                        .filter_map(|(k, v)| {
+                            Some((k.to_string(), Plist::from(v.to_str().ok()?)))
+                        })
+                        .collect();
+                    match read_capped(resp, FETCH_MAX).await {
+                        Some(data) => {
+                            f.add_named_in(&String::from_utf8_lossy(&data));
+                            (code, headers, data)
+                        }
+                        None => (502, Vec::new(), Vec::new()),
+                    }
+                }
+                Err(_) => (502, Vec::new(), Vec::new()),
+            }
         };
-        let url = s("FCUP_Response_URL");
+        Player::fetched(&req, code, headers, data)
+    }
+
+    /// The answer to an `unhandledURL`.
+    fn fetched(req: &Plist, code: u64, headers: Vec<(String, Plist)>, data: Vec<u8>) -> Plist {
+        let r = req.get("request");
+        let url = r
+            .and_then(|r| r.get("FCUP_Response_URL"))
+            .and_then(Plist::as_str)
+            .unwrap_or("");
         let rid = r
             .and_then(|r| r.get("FCUP_Response_RequestID"))
             .cloned()
             .unwrap_or(Plist::Int(0));
-        let mut g = http.get(&url).timeout(Duration::from_secs(20));
-        if let Some(Plist::Dict(h)) = r.and_then(|r| r.get("FCUP_Response_Headers")) {
-            for (k, v) in h {
-                if let Some(v) = v.as_str() {
-                    g = g.header(k.as_str(), v);
-                }
-            }
-        }
-        let (code, headers, data) = match g.send().await {
-            Ok(resp) => {
-                let code = resp.status().as_u16() as u64;
-                let headers: Vec<(String, Plist)> = resp
-                    .headers()
-                    .iter()
-                    .filter_map(|(k, v)| Some((k.to_string(), Plist::from(v.to_str().ok()?))))
-                    .collect();
-                let data = resp.bytes().await.map(|b| b.to_vec()).unwrap_or_default();
-                (code, headers, data)
-            }
-            Err(_) => (502, Vec::new(), Vec::new()),
-        };
-        let data = if data.len() > 8 << 20 {
-            Vec::new()
-        } else {
-            data
-        };
         Plist::dict([
             ("kind", "response".into()),
             ("type", "unhandledURL".into()),
@@ -934,7 +1054,7 @@ impl Player {
             (
                 "response",
                 Plist::dict([
-                    ("FCUP_Response_URL", url.as_str().into()),
+                    ("FCUP_Response_URL", url.into()),
                     ("FCUP_Response_RequestID", rid),
                     ("FCUP_Response_StatusCode", code.into()),
                     ("FCUP_Response_Headers", Plist::Dict(headers)),
@@ -944,13 +1064,15 @@ impl Player {
         ])
     }
 
-    async fn run(mut self, mut ends: Ends, http: reqwest::Client) {
+    async fn run(mut self, mut ends: Ends, http: reqwest::Client, fetchable: Fetchable) {
         let mut feedback = tokio::time::interval(Duration::from_secs(2));
         let mut poll = tokio::time::interval(Duration::from_secs(1));
         let mut tbuf = [0u8; 128];
         let mut events = self.events.take();
         let mut idle = 0u32;
         let (fetched_tx, mut fetched) = mpsc::channel::<Plist>(2);
+        let at_once = Arc::new(Semaphore::new(FETCHES_AT_ONCE));
+        let waiting = Arc::new(Semaphore::new(FETCHES_WAITING));
         let why = loop {
             tokio::select! {
                 a = ends.asks.recv() => {
@@ -1025,9 +1147,16 @@ impl Player {
                     };
                     let Some(p) = session::event_body(&m) else { continue };
                     if p.get("type").and_then(Plist::as_str) == Some("unhandledURL") {
-                        let (tx, http) = (fetched_tx.clone(), http.clone());
+                        let Ok(queued) = waiting.clone().try_acquire_owned() else {
+                            eprintln!("[luchd] {}: too many fetches asked by the TV at once: one refused", self.name);
+                            let _ = self.command(&Player::fetched(&p, 503, Vec::new(), Vec::new())).await;
+                            continue;
+                        };
+                        let (tx, http, f, at_once) = (fetched_tx.clone(), http.clone(), fetchable.clone(), at_once.clone());
                         tokio::spawn(async move {
-                            let _ = tx.send(Player::fetch_for_it(p, http).await).await;
+                            let _queued = queued;
+                            let Ok(_running) = at_once.acquire_owned().await else { return };
+                            let _ = tx.send(Player::fetch_for_it(p, http, f).await).await;
                         });
                         continue;
                     }
@@ -1158,5 +1287,109 @@ mod tests {
             device_id(&Plist::Dict(vec![]), "airplay:a28cc9004060"),
             "A2:8C:C9:00:40:60"
         );
+    }
+
+    /// A server answering every request with `body`, telling each request's head it got.
+    async fn server(body: Vec<u8>) -> (u16, mpsc::UnboundedReceiver<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = l.accept().await {
+                let (tx, body) = (tx.clone(), body.clone());
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    let mut b = [0u8; 4096];
+                    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                        let Ok(n) = c.read(&mut b).await else { return };
+                        if n == 0 {
+                            return;
+                        }
+                        head.extend_from_slice(&b[..n]);
+                    }
+                    let _ = tx.send(String::from_utf8_lossy(&head).to_lowercase());
+                    let h = "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nConnection: close\r\n\r\n";
+                    let _ = c.write_all(h.as_bytes()).await;
+                    let _ = c.write_all(&body).await;
+                });
+            }
+        });
+        (port, rx)
+    }
+
+    fn asked(url: &str, headers: &[(&str, &str)]) -> Plist {
+        Plist::dict([
+            ("type", "unhandledURL".into()),
+            ("messageID", 7u64.into()),
+            (
+                "request",
+                Plist::dict([
+                    ("FCUP_Response_URL", url.into()),
+                    ("FCUP_Response_RequestID", 3u64.into()),
+                    (
+                        "FCUP_Response_Headers",
+                        Plist::Dict(
+                            headers
+                                .iter()
+                                .map(|(k, v)| (k.to_string(), Plist::from(*v)))
+                                .collect(),
+                        ),
+                    ),
+                ]),
+            ),
+        ])
+    }
+
+    fn got(answer: &Plist) -> (u64, usize) {
+        let r = answer.get("response").unwrap();
+        (
+            r.get("FCUP_Response_StatusCode")
+                .and_then(Plist::as_u64)
+                .unwrap(),
+            r.get("FCUP_Response_Data")
+                .and_then(Plist::as_data)
+                .unwrap()
+                .len(),
+        )
+    }
+
+    #[tokio::test]
+    async fn the_tv_has_us_fetch_only_from_the_medias_places() {
+        let playlist = b"#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,URI=\"http://cdn.example:8080/a.m3u8\"\nseg.ts\n".to_vec();
+        let (media, mut heads) = server(playlist).await;
+        let (other, mut other_heads) = server(b"secret".to_vec()).await;
+        let http = reqwest::Client::new();
+        let f = Fetchable::new(&format!("http://127.0.0.1:{media}/live/index.m3u8"));
+        // Another port on this computer: not asked at all.
+        let a = Player::fetch_for_it(asked(&format!("http://127.0.0.1:{other}/admin"), &[]), http.clone(), f.clone()).await;
+        assert_eq!(got(&a), (403, 0));
+        assert!(other_heads.try_recv().is_err());
+        assert!(!f.allows("file:///etc/passwd"));
+        // The media's own place: fetched, with a media fetch's headers only.
+        let a = Player::fetch_for_it(
+            asked(
+                &format!("http://127.0.0.1:{media}/live/seg.ts"),
+                &[("Range", "bytes=0-99"), ("Cookie", "sid=1"), ("Authorization", "Basic eA==")],
+            ),
+            http.clone(),
+            f.clone(),
+        )
+        .await;
+        assert_eq!(got(&a).0, 200);
+        let head = heads.recv().await.unwrap();
+        assert!(head.contains("range: bytes=0-99"), "{head}");
+        assert!(!head.contains("cookie") && !head.contains("authorization"), "{head}");
+        // The playlist named another place: that one is fetchable now.
+        assert!(f.allows("http://cdn.example:8080/b/seg1.ts"));
+        assert!(!f.allows("http://cdn.example:8081/b/seg1.ts"));
+    }
+
+    #[tokio::test]
+    async fn a_fetch_for_the_tv_stops_at_8_mb() {
+        let (media, _heads) = server(vec![b'x'; FETCH_MAX + 1]).await;
+        let url = format!("http://127.0.0.1:{media}/big");
+        let a = Player::fetch_for_it(asked(&url, &[]), reqwest::Client::new(), Fetchable::new(&url)).await;
+        assert_eq!(got(&a), (502, 0));
     }
 }
