@@ -83,9 +83,113 @@ pub fn receiver_box(welcome: &Value, codec: &str) -> Option<Size> {
     })
 }
 
-/// The biggest monitor (what luch-kms takes: the largest plane): its pixels, where it lies in GNOME's layout, and the
-/// layout's bounding box, logical pixels. None without Mutter.
+/// The biggest monitor (what luch-kms takes: the largest plane): its pixels, where it lies in the desktop's layout,
+/// and the layout's bounding box, logical pixels. Asked of GNOME, else of KDE; None on other desktops.
 pub async fn biggest_monitor() -> Option<(Size, crate::input::map::Rect, crate::input::map::Rect)> {
+    match mutter_biggest().await {
+        Some(monitor) => Some(monitor),
+        None => kde_biggest()
+            .await
+            .map(|(_, px, area, layout)| (px, area, layout)),
+    }
+}
+
+/// `biggest_monitor` of KDE, with the monitor's connector name (`HDMI-A-1`). None on other desktops.
+pub async fn kde_biggest() -> Option<(
+    String,
+    Size,
+    crate::input::map::Rect,
+    crate::input::map::Rect,
+)> {
+    let kde = std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|d| d.split(':').any(|d| d == "KDE"));
+    if !kde {
+        return None;
+    }
+    let asked = tokio::task::spawn_blocking(|| {
+        std::process::Command::new("kscreen-doctor")
+            .arg("-j")
+            .stderr(std::process::Stdio::null())
+            .output()
+    });
+    let said = tokio::time::timeout(std::time::Duration::from_secs(2), asked)
+        .await
+        .ok()?
+        .ok()?
+        .ok()?;
+    kscreen_biggest(&serde_json::from_slice(&said.stdout).ok()?)
+}
+
+/// The biggest of the outputs that are on, from what `kscreen-doctor -j` prints.
+fn kscreen_biggest(
+    said: &Value,
+) -> Option<(
+    String,
+    Size,
+    crate::input::map::Rect,
+    crate::input::map::Rect,
+)> {
+    use crate::input::map::Rect;
+    let mut layout: Option<Rect> = None;
+    let mut best: Option<(String, Size, Rect)> = None;
+    for output in said["outputs"].as_array()? {
+        if output["enabled"] != true {
+            continue;
+        }
+        let Some(mode) = output["modes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|m| m["id"] == output["currentModeId"])
+        else {
+            continue;
+        };
+        let (Some(name), Some(w), Some(h)) = (
+            output["name"].as_str(),
+            mode["size"]["width"].as_u64(),
+            mode["size"]["height"].as_u64(),
+        ) else {
+            continue;
+        };
+        // A quarter turn either way (KScreen's rotation 2 and 8): the picture is as high as the mode is wide.
+        let (w, h) = match output["rotation"].as_u64() {
+            Some(2 | 8) => (h, w),
+            _ => (w, h),
+        };
+        let Some(px) = Size::new(w, h) else {
+            continue;
+        };
+        let scale = output["scale"].as_f64().filter(|s| *s > 0.0).unwrap_or(1.0);
+        let r = Rect {
+            x: output["pos"]["x"].as_f64().unwrap_or(0.0),
+            y: output["pos"]["y"].as_f64().unwrap_or(0.0),
+            w: w as f64 / scale,
+            h: h as f64 / scale,
+        };
+        layout = Some(layout.map_or(r, |b| union(b, r)));
+        if best
+            .as_ref()
+            .is_none_or(|(_, b, _)| px.width * px.height > b.width * b.height)
+        {
+            best = Some((name.into(), px, r));
+        }
+    }
+    let (name, px, area) = best?;
+    Some((name, px, area, layout?))
+}
+
+/// The smallest box around both.
+fn union(a: crate::input::map::Rect, b: crate::input::map::Rect) -> crate::input::map::Rect {
+    let (x0, y0) = (a.x.min(b.x), a.y.min(b.y));
+    let (x1, y1) = ((a.x + a.w).max(b.x + b.w), (a.y + a.h).max(b.y + b.h));
+    crate::input::map::Rect {
+        x: x0,
+        y: y0,
+        w: x1 - x0,
+        h: y1 - y0,
+    }
+}
+
+async fn mutter_biggest() -> Option<(Size, crate::input::map::Rect, crate::input::map::Rect)> {
     use crate::input::map::Rect;
     let conn = Connection::session().await.ok()?;
     let state = state(&conn).await.ok()?;
@@ -112,19 +216,7 @@ pub async fn biggest_monitor() -> Option<(Size, crate::input::map::Rect, crate::
             w: pw as f64 / div,
             h: ph as f64 / div,
         };
-        layout = Some(match layout {
-            None => r,
-            Some(b) => {
-                let (x0, y0) = (b.x.min(r.x), b.y.min(r.y));
-                let (x1, y1) = ((b.x + b.w).max(r.x + r.w), (b.y + b.h).max(r.y + r.h));
-                Rect {
-                    x: x0,
-                    y: y0,
-                    w: x1 - x0,
-                    h: y1 - y0,
-                }
-            }
-        });
+        layout = Some(layout.map_or(r, |b| union(b, r)));
         let px = Size {
             width: pw.max(0) as u32,
             height: ph.max(0) as u32,
@@ -666,6 +758,27 @@ mod tests {
             })
         );
         assert_eq!(receiver_box(&w, "video/av01"), Some(ipad), "no max given");
+    }
+
+    #[test]
+    fn kdes_biggest_screen_that_is_on() {
+        use crate::input::map::Rect;
+        let output = |name, enabled, x, (w, h): (u32, u32), scale, rotation| {
+            json!({"name": name, "enabled": enabled, "pos": {"x": x, "y": 0}, "scale": scale, "rotation": rotation,
+                   "currentModeId": "1", "modes": [{"id": "1", "size": {"width": w, "height": h}}]})
+        };
+        let said = json!({"outputs": [
+            output("eDP-1", false, 0, (2880, 1800), 1.6, 1),
+            output("HDMI-A-1", true, 0, (1920, 1080), 1.0, 1),
+            output("DP-1", true, 1920, (3840, 2160), 2.0, 2),
+        ]});
+        let (name, px, area, layout) = kscreen_biggest(&said).unwrap();
+        // The panel that is off does not count; the biggest stands turned and scaled.
+        assert_eq!((name.as_str(), px.width, px.height), ("DP-1", 2160, 3840));
+        let rect = |x, y, w, h| Rect { x, y, w, h };
+        assert_eq!(area, rect(1920.0, 0.0, 1080.0, 1920.0));
+        assert_eq!(layout, rect(0.0, 0.0, 3000.0, 1920.0));
+        assert_eq!(kscreen_biggest(&json!({"outputs": []})), None);
     }
 
     #[test]
