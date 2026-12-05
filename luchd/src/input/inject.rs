@@ -18,6 +18,8 @@ pub struct Injector {
     portal: Option<Arc<Remote>>,
     uinput: bool,
     geo: Geometry,
+    /// KDE: the output that is shown, which the uinput touch screen is given.
+    touch_output: Option<String>,
     kbd_mouse: Option<Device>,
     touch: Option<Device>,
     pen: Option<Device>,
@@ -44,6 +46,7 @@ impl Injector {
             portal,
             uinput,
             geo,
+            touch_output: None,
             kbd_mouse: None,
             touch: None,
             pen: None,
@@ -83,6 +86,11 @@ impl Injector {
 
     pub fn geometry(&self) -> &Geometry {
         &self.geo
+    }
+
+    /// Has KWin give the uinput touch screen the output `name`: its points are then fractions of that screen.
+    pub fn on_output(&mut self, name: String) {
+        self.touch_output = Some(name);
     }
 
     /// The RemoteDesktop session opened once the person allowed control (the fast mode, which needs no portal
@@ -349,7 +357,11 @@ impl Injector {
                 }
                 _ => -1,
             };
-            let fraction = at.map(|(x, y)| self.geo.layout_fraction(x, y));
+            let fraction = at.map(|(x, y)| match self.touch_output {
+                Some(_) => self.geo.area_fraction(x, y),
+                None => self.geo.layout_fraction(x, y),
+            });
+            let new = self.touch.is_none();
             let ev = uinput::touch_events(
                 slot % uinput::SLOTS as u32,
                 tracking,
@@ -358,6 +370,9 @@ impl Injector {
                 at.is_none() && self.slots.is_empty(),
             );
             Self::emit(&mut self.touch, uinput::touchscreen, &ev);
+            if new && self.touch.is_some() {
+                self.give_the_screen();
+            }
         } else {
             // No touch screen device: the first finger is the pointer, the others are ignored.
             if self.pointer_finger.is_none() && down {
@@ -380,6 +395,22 @@ impl Injector {
             }
         }
         Ok(())
+    }
+
+    /// KWin is told once, as the touch screen appears; it remembers for the next time.
+    fn give_the_screen(&self) {
+        let Some(output) = self.touch_output.clone() else {
+            return;
+        };
+        tokio::spawn(async move {
+            let given = async {
+                let conn = zbus::Connection::session().await?;
+                super::kwin::give(&conn, uinput::touchscreen().name, &output).await
+            };
+            if let Err(e) = given.await {
+                eprintln!("[luchd] input: the touch screen has no screen of its own: {e}");
+            }
+        });
     }
 
     async fn pen(&mut self, p: Option<Pen>) -> ashpd::Result<()> {

@@ -76,6 +76,10 @@ box of all outputs, which needs the captured area's position in the layout (`map
 monitor beside the laptop and outputs at negative coordinates). A window stream's position is unknown to uinput,
 so windows take input through the portal only.
 
+KWin gives a touch screen that is not tied to an output to the laptop's panel, even a panel that is off, and drops its
+touches. On KDE luchd therefore sets the uinput touch screen's `outputName` (D-Bus, `org.kde.KWin.InputDevice`) to the
+output that is shown, and sends it fractions of that output. The stylus is not tied to an output.
+
 ## Switches
 
 `LUCH_INPUT=off` turns input off. `uinput` skips the portal and uses uinput only. `portal` never uses uinput.

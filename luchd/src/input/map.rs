@@ -103,6 +103,11 @@ impl Geometry {
         }
     }
 
+    /// A point of the picture as a fraction of the area, for an absolute device the compositor gave that one screen.
+    pub fn area_fraction(&self, x: f64, y: f64) -> (f64, f64) {
+        self.inside(x, y)
+    }
+
     /// Logical pixels inside the stream, for the portal's Notify*Absolute and NotifyTouch* calls.
     pub fn stream_point(&self, x: f64, y: f64) -> (f64, f64) {
         let (x, y) = self.inside(x, y);
