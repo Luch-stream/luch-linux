@@ -125,7 +125,7 @@ trait Luch1 {
     fn install_update(&self) -> zbus::Result<String>;
 }
 
-const USAGE: &str = "usage: luchctl [--pick] [list | refresh | find [auto|all|mdns,scan,ble,sound,qr,direct,miracast] | add <link|host[:port]> | connect [r] | disconnect [r] | mirror [r] [fast|monitor|window|virtual] | stop [r] | stats [r] | watch | id
+const USAGE: &str = "usage: luchctl [--pick] [list | refresh | find [auto|all|mdns,scan,ble,sound,qr,direct,miracast] | add <link|host[:port]> | connect [r] | disconnect [r] | mirror [r] [fast|monitor|window|virtual] [--way airplay|cast|...] | stop [r] | stats [r] | watch | id
                 | direct [r] | direct off
                 | info [r] | audio [r] auto|on|off|sync | audio format [auto|opus|pcm [r]|default <r>] | reports | report <n> [open|dismiss] | reports auto [on|off]
                 | report [--keep-names] [--send] [what happened]
@@ -647,6 +647,24 @@ async fn run(args: &[String]) -> Result<(), String> {
             .disconnect(&find_id(&p, key.first().copied()).await?)
             .await
             .map_err(e)?,
+        ["mirror", rest @ ..] if rest.contains(&"--way") => {
+            let at = rest.iter().position(|a| *a == "--way").unwrap_or(0);
+            let kind = rest
+                .get(at + 1)
+                .ok_or("--way needs a kind: airplay, cast, dlna...")?;
+            let mut left: Vec<&str> = rest.to_vec();
+            left.drain(at..at + 2);
+            let (key, source) = match left.as_slice() {
+                [] => (None, "fast"),
+                [one] if SOURCES.contains(one) => (None, *one),
+                [key] => (Some(*key), "fast"),
+                [key, source] => (Some(*key), *source),
+                _ => return Err(USAGE.into()),
+            };
+            let id = find_id(&p, key).await?;
+            let way = ways::way_id(&id, ways::device(&devices(&p).await, &id), kind)?;
+            show(&p, &way, source, &e).await?
+        }
         ["mirror"] => show(&p, &find_id(&p, None).await?, "fast", &e).await?,
         // `mirror fast` with a single receiver: a known source word that isn't a receiver name.
         ["mirror", one] if SOURCES.contains(one) && find_id(&p, Some(one)).await.is_err() => {

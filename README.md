@@ -198,6 +198,7 @@ luchctl wifi-direct                       # can this computer reach Miracast TVs
 luchctl find miracast                     # Miracast TVs over Wi-Fi Direct (screen mirroring open on the TV)
 luchctl mirror                            # fast mode; the receiver name is optional when there is only one
 luchctl mirror "XGIMI MoGo 4 Laser" window # or monitor | window | virtual
+luchctl mirror "Living room TV" --way airplay # another way than the automatic one (`luchctl ways <r>` lists them)
 luchctl stats                             # live latency, fps, bitrate
 luchctl delay "Living room TV" 60         # a TV with Cast (no Luch app): its playout delay, in ms (default 100)
 luchctl stop

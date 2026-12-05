@@ -214,6 +214,19 @@ pub fn explain(id: &str, device: &Value, name: &str) -> String {
     out
 }
 
+/// The id of a TV's way of a kind ("airplay", "cast", "dlna"...): `mirror --way` sends the picture that way rather
+/// than the automatic one.
+pub fn way_id(id: &str, device: &Value, kind: &str) -> Result<String, String> {
+    let ways = of(id, device);
+    ways.iter()
+        .find(|w| w.kind == kind || w.way.as_deref() == Some(kind))
+        .map(|w| w.id.clone())
+        .ok_or_else(|| {
+            let kinds: Vec<&str> = ways.iter().map(|w| w.kind.as_str()).collect();
+            format!("no {kind} way to it; it has {}", kinds.join(", "))
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -224,6 +237,15 @@ mod tests {
             "transports": [
                 {"kind": "cast", "id": "cast:1c4f", "can": ["media", "photo", "volume", "subs", "rate"], "control_ms": 150},
                 {"kind": "dlna", "id": "dlna:5f1c", "can": ["media", "photo", "volume", "subs"], "control_ms": 600}]})
+    }
+
+    #[test]
+    fn mirror_way_picks_the_transport_of_that_kind() {
+        let tv = cast_and_dlna();
+        assert_eq!(way_id("cast:1c4f", &tv, "dlna").unwrap(), "dlna:5f1c");
+        assert_eq!(way_id("cast:1c4f", &tv, "cast").unwrap(), "cast:1c4f");
+        let e = way_id("cast:1c4f", &tv, "airplay").unwrap_err();
+        assert!(e.contains("cast, dlna"), "{e}");
     }
 
     #[test]
