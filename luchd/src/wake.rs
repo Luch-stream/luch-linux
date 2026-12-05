@@ -9,6 +9,9 @@
 //!   so after the learned advertisement every other counter value is sent as well.
 //!
 //! Everything stays on the LAN and in Bluetooth range: no cloud service is asked.
+//!
+//! Each receiver also keeps the network it was last seen on (`net`, see [`Lan`]), so that the menus offer to turn
+//! on only the receivers of the network this computer is on now (`here` in Known).
 
 use std::{
     collections::HashMap,
@@ -17,6 +20,7 @@ use std::{
     time::Duration,
 };
 
+use crate::find::scan;
 use futures_util::StreamExt;
 use serde_json::{json, Map, Value};
 use zbus::{
@@ -54,15 +58,118 @@ pub fn load() -> Map<String, Value> {
     file().map(|f| load_from(&f)).unwrap_or_default()
 }
 
-/// Notes a receiver luchd has just talked to: its name, model, address and, from the ARP table, its MAC.
+/// Notes a receiver luchd has just talked to: its name, model, address and, from the ARP table, its MAC and the
+/// network it is on.
 pub fn remember(id: &str, name: &str, model: &str, address: &str) {
     let Ok(f) = file() else { return };
-    let mac = std::fs::read_to_string("/proc/net/arp")
-        .ok()
-        .and_then(|t| arp_mac(&t, address));
+    let arp = std::fs::read_to_string("/proc/net/arp").unwrap_or_default();
+    let route = std::fs::read_to_string("/proc/net/route").unwrap_or_default();
+    let mac = arp_mac(&arp, address);
+    let lan = address.parse::<Ipv4Addr>().ok().and_then(|ip| {
+        let i = scan::iface_for(ip, &scan::interfaces(), &crate::lan_iface())?;
+        Some(Lan::of(&i, &route, &arp))
+    });
     let mut all = load_from(&f);
     merge(&mut all, id, name, model, address, mac);
+    if let (Some(lan), Some(r)) = (lan, all.get_mut(id)) {
+        lan.keep_in(r);
+    }
     save_to(&f, &all);
+}
+
+/// A network this computer is on, told apart from others by
+///
+/// - `gw`: the MAC of its default gateway, from the neighbour table. The same router at home, in the office or
+///   on a phone's hotspot stays the same whichever interface (Wi-Fi or cable) reaches it and whatever addresses it
+///   hands out, and two networks practically never share one: this is what decides when it is known on both sides;
+/// - `subnet`: its address range, e.g. "192.168.5.0/24", for when no gateway MAC is known (a LAN without a default
+///   route through it, or an entry the kernel has dropped). Weaker: many homes are 192.168.1.0/24.
+///
+/// The Wi-Fi name is not used: it needs NetworkManager, says nothing of a cable, and the same name ("Office",
+/// "FRITZ!Box") is common to unrelated networks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Lan {
+    pub gw: Option<String>,
+    pub subnet: String,
+}
+
+impl Lan {
+    /// The network of interface `i`, from /proc/net/route and /proc/net/arp.
+    pub fn of(i: &scan::Iface, route: &str, arp: &str) -> Lan {
+        let mask = if i.prefix == 0 {
+            0
+        } else {
+            u32::MAX << (32 - i.prefix)
+        };
+        let gw = gateway(route, &i.name).and_then(|g| arp_mac(arp, &g.to_string()));
+        Lan {
+            gw,
+            subnet: format!("{}/{}", Ipv4Addr::from(u32::from(i.addr) & mask), i.prefix),
+        }
+    }
+
+    /// The networks of every interface a receiver could be on (no VPN, no container bridge).
+    pub fn now() -> Vec<Lan> {
+        let arp = std::fs::read_to_string("/proc/net/arp").unwrap_or_default();
+        let route = std::fs::read_to_string("/proc/net/route").unwrap_or_default();
+        scan::interfaces()
+            .iter()
+            .filter(|i| scan::scannable(i))
+            .map(|i| Lan::of(i, &route, &arp))
+            .collect()
+    }
+
+    /// Whether this is the same network as `o`: by the gateway when both know it, else by the subnet.
+    pub fn same(&self, o: &Lan) -> bool {
+        match (&self.gw, &o.gw) {
+            (Some(a), Some(b)) => a == b,
+            _ => self.subnet == o.subnet,
+        }
+    }
+
+    fn from_json(v: &Value) -> Option<Lan> {
+        Some(Lan {
+            gw: v["gw"].as_str().map(str::to_string),
+            subnet: v["subnet"].as_str()?.to_string(),
+        })
+    }
+
+    /// Stores this as receiver `r`'s `net`. A gateway not known this time is kept from before on the same subnet.
+    fn keep_in(self, r: &mut Value) {
+        let mut lan = self;
+        if lan.gw.is_none() {
+            if let Some(old) = Lan::from_json(&r["net"]).filter(|o| o.subnet == lan.subnet) {
+                lan.gw = old.gw;
+            }
+        }
+        let mut net = json!({ "subnet": lan.subnet });
+        if let Some(gw) = lan.gw {
+            net["gw"] = json!(gw);
+        }
+        r["net"] = net;
+    }
+}
+
+/// The gateway of `ifname`'s default route in /proc/net/route (the main table; each address is the hex of its
+/// in-memory u32, so its bytes in this machine's order are the address's bytes).
+fn gateway(route: &str, ifname: &str) -> Option<Ipv4Addr> {
+    route.lines().skip(1).find_map(|l| {
+        let f: Vec<_> = l.split_whitespace().collect();
+        if f.len() < 3 || f[0] != ifname || f[1] != "00000000" {
+            return None;
+        }
+        let g = u32::from_str_radix(f[2], 16).ok().filter(|&g| g != 0)?;
+        Some(Ipv4Addr::from(g.to_ne_bytes()))
+    })
+}
+
+/// Whether receiver `r` was last seen on one of the networks `now`. One remembered before luchd kept networks (no
+/// `net`) counts as here: nothing says it is not.
+pub fn here(r: &Value, now: &[Lan]) -> bool {
+    match Lan::from_json(&r["net"]) {
+        Some(seen) => now.iter().any(|n| n.same(&seen)),
+        None => true,
+    }
 }
 
 fn merge(
@@ -543,6 +650,96 @@ mod tests {
         );
         assert_eq!(arp_mac(t, "192.168.1.21"), None);
         assert_eq!(arp_mac(t, "192.168.1.2"), None);
+    }
+
+    const ROUTE: &str =
+        "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n\
+        wg0\t00000000\t00000000\t0001\t0\t0\t0\t00000000\t0\t0\t0\n\
+        wlan0\t00000000\t0105A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0\n\
+        wlan0\t0005A8C0\t00000000\t0001\t0\t0\t600\t00FFFFFF\t0\t0\t0\n";
+    const ARP: &str =
+        "IP address       HW type     Flags       HW address            Mask     Device\n\
+        192.168.5.1      0x1         0x2         aa:bb:cc:00:00:01     *        wlan0\n";
+
+    fn wlan(addr: [u8; 4], prefix: u8) -> scan::Iface {
+        scan::Iface {
+            name: "wlan0".into(),
+            index: 3,
+            addr: Ipv4Addr::from(addr),
+            prefix,
+            flags: (libc::IFF_UP | libc::IFF_RUNNING) as u32,
+        }
+    }
+
+    #[test]
+    fn the_gateway_comes_from_the_default_route_of_the_interface() {
+        if cfg!(target_endian = "little") {
+            assert_eq!(gateway(ROUTE, "wlan0"), Some(Ipv4Addr::new(192, 168, 5, 1)));
+        }
+        assert_eq!(gateway(ROUTE, "wg0"), None, "a route with no gateway");
+        assert_eq!(gateway(ROUTE, "eth0"), None);
+    }
+
+    #[test]
+    fn a_network_is_its_gateway_and_its_subnet() {
+        let lan = Lan::of(&wlan([192, 168, 5, 84], 24), ROUTE, ARP);
+        assert_eq!(lan.subnet, "192.168.5.0/24");
+        if cfg!(target_endian = "little") {
+            assert_eq!(lan.gw.as_deref(), Some("aa:bb:cc:00:00:01"));
+        }
+        let no_gw = Lan::of(&wlan([192, 168, 5, 84], 24), ROUTE, "");
+        assert_eq!(no_gw.gw, None, "the gateway's MAC is not known");
+    }
+
+    #[test]
+    fn a_receiver_is_here_on_the_network_it_was_last_seen_on() {
+        let home = Lan {
+            gw: Some("aa:bb:cc:00:00:01".into()),
+            subnet: "192.168.1.0/24".into(),
+        };
+        let office = Lan {
+            gw: Some("11:22:33:00:00:01".into()),
+            subnet: "192.168.1.0/24".into(),
+        };
+        let mut tv = json!({ "name": "TV" });
+        assert!(here(&tv, &[]), "remembered before networks were kept");
+        home.clone().keep_in(&mut tv);
+        assert_eq!(
+            tv["net"],
+            json!({ "gw": "aa:bb:cc:00:00:01", "subnet": "192.168.1.0/24" })
+        );
+        assert!(here(&tv, std::slice::from_ref(&home)));
+        assert!(
+            !here(&tv, std::slice::from_ref(&office)),
+            "the same subnet behind another router is another network"
+        );
+        assert!(!here(&tv, &[]), "on no network at all");
+        assert!(
+            here(&tv, &[office.clone(), home.clone()]),
+            "Wi-Fi and cable at once"
+        );
+        // A gateway not known now: the subnet decides.
+        let unsure = Lan {
+            gw: None,
+            ..home.clone()
+        };
+        assert!(here(&tv, std::slice::from_ref(&unsure)));
+        let elsewhere = Lan {
+            gw: None,
+            subnet: "10.0.0.0/24".into(),
+        };
+        assert!(!here(&tv, &[elsewhere]));
+        // Seen again without a gateway on the same subnet: the gateway from before stays.
+        unsure.keep_in(&mut tv);
+        assert_eq!(tv["net"]["gw"], "aa:bb:cc:00:00:01");
+        // Seen on another subnet: that is where it is now.
+        Lan {
+            gw: None,
+            subnet: "10.0.0.0/24".into(),
+        }
+        .keep_in(&mut tv);
+        assert_eq!(tv["net"], json!({ "subnet": "10.0.0.0/24" }));
+        assert!(!here(&tv, &[home]));
     }
 
     #[test]

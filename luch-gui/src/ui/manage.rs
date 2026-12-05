@@ -1,6 +1,6 @@
-//! Looking after a TV (in its open card) and the TVs that are off (below the list).
+//! Looking after a TV (in its open card) and the TVs that are off ("Turn On…" below the list).
 
-use eframe::egui::{RichText, Ui};
+use eframe::egui::{CollapsingHeader, RichText, Role, Ui, WidgetInfo};
 
 use super::{widgets, Draw};
 use crate::{
@@ -47,37 +47,36 @@ impl Draw<'_> {
         }
     }
 
-    /// The TVs luchd knows that are off, each with a way to turn it on.
+    /// The TVs luchd knows that are off and that are on this network, under one "Turn On…" that opens to them:
+    /// a TV is chosen and turned on. Nothing when there is none.
     pub(super) fn off(&mut self, ui: &mut Ui) {
         let off: Vec<Known> = self.model.off().into_iter().cloned().collect();
         if off.is_empty() {
             return;
         }
-        let heading = RichText::new(self.texts.t("off-heading")).small();
-        ui.label(heading.color(self.p.muted));
-        for tv in off {
-            let p = self.p;
-            widgets::card(ui, &p, false, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(icon::TV).size(22.0).color(p.muted));
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 1.0;
-                        ui.label(RichText::new(&tv.name).family(bold()).size(15.0));
-                        ui.label(RichText::new(&tv.model).small().color(p.muted));
-                    });
-                });
-                self.wake_or_learn(ui, &tv);
+        let said = self.texts.t("turn-on-menu");
+        let menu = CollapsingHeader::new(format!("{}  {said}", icon::POWER))
+            .id_salt("turn-on-menu")
+            .default_open(false)
+            .show(ui, |ui| {
+                for tv in &off {
+                    self.wake_or_learn(ui, tv);
+                }
             });
-        }
+        menu.header_response
+            .widget_info(|| WidgetInfo::labeled(Role::Button, true, &said));
     }
 
+    /// One TV in "Turn On…": a button with its name that turns it on, or what it needs first.
     fn wake_or_learn(&mut self, ui: &mut Ui, tv: &Known) {
+        let name = format!("{}  {}", icon::TV, tv.name);
         if self.model.waking.contains(&tv.id) || self.model.learning.contains(&tv.id) {
             let waiting = if self.model.waking.contains(&tv.id) {
                 self.texts.t("waking")
             } else {
                 self.texts.t("learning")
             };
+            ui.label(name);
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label(waiting);
@@ -86,14 +85,14 @@ impl Draw<'_> {
         }
         if !tv.wake.is_empty() {
             let said = self.texts.t("turn-on");
-            let text = format!("{}  {said}", icon::POWER);
-            if widgets::named(widgets::wide(ui, &text), &said, &tv.name).clicked() {
+            if widgets::named(widgets::wide(ui, &name), &said, &tv.name).clicked() {
                 self.out.extend(self.model.wake(&tv.id));
             }
             return;
         }
         // luchd's hint is a command to type; this says the same for the button below.
         if tv.hint.is_some() {
+            ui.label(RichText::new(name).family(bold()));
             let hint = self.texts.t("learn-hint");
             ui.label(RichText::new(hint).small().color(self.p.muted));
             let said = self.texts.t("learn");

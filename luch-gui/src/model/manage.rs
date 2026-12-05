@@ -10,11 +10,12 @@ use crate::{
 };
 
 impl Model {
-    /// Known receivers that are off, which can be woken or could be after a step.
+    /// Known receivers that are off, which can be woken or could be after a step, on the network this computer is
+    /// on (one seen only at the office is no use at home).
     pub fn off(&self) -> Vec<&Known> {
         self.known
             .iter()
-            .filter(|k| !k.online && (!k.wake.is_empty() || k.hint.is_some()))
+            .filter(|k| !k.online && k.here && (!k.wake.is_empty() || k.hint.is_some()))
             .filter(|k| self.receivers.iter().all(|r| r.id != k.id))
             .collect()
     }
@@ -149,6 +150,7 @@ mod tests {
         Known {
             id: id.into(),
             online,
+            here: true,
             wake: wake.iter().map(|w| w.to_string()).collect(),
             ..Known::default()
         }
@@ -162,6 +164,10 @@ mod tests {
             known("on", true, &["wol"]),
             known("listed", false, &["wol"]),
             known("cannot", false, &[]),
+            Known {
+                here: false,
+                ..known("elsewhere", false, &["wol"])
+            },
         ];
         m.apply(Event::Known(list), t);
         let listed = Receiver {

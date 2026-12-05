@@ -47,6 +47,19 @@ test('the menu says what the discovery ladder tries', () => {
     assert.match(luchd, /async fn find_progress\(/);
 });
 
+test('only the TVs that are off on this network are offered to turn on', () => {
+    const asleepHere = new Function('json', ext.match(/function asleepHere\(json\) \{([\s\S]*?)\n\}/)[1]);
+    const known = [
+        {id: 'a', name: 'Living room', online: false, here: true, wake: ['wol']},
+        {id: 'b', name: 'Office', online: false, here: false, wake: ['wol']},
+        {id: 'c', name: 'Kitchen', online: true, here: true, wake: ['wol']},
+        {id: 'd', name: 'Projector', online: false, here: true, wake: []},
+        {id: 'e', name: 'Old luchd', online: false, wake: ['ble']},
+    ];
+    assert.deepEqual(asleepHere(JSON.stringify(known)), [['a', 'Living room'], ['e', 'Old luchd']]);
+    assert.match(luchd, /r\["here"\] = json!/);
+});
+
 test('TVs without Luch are told by their id', () => {
     const isTv = new Function('id', ext.match(/function isTv\(id\) \{([\s\S]*?)\n\}/)[1]);
     assert.ok(isTv('cast:1c4f3a2b9d8e7f60a1b2c3d4e5f60718'));

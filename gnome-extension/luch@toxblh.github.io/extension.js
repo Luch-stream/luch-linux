@@ -97,7 +97,7 @@ const T = RU ? {
     more: 'Ещё',
     web: 'Веб-приёмник: откройте этот адрес в браузере ТВ',
     webOpen: 'Открыть в браузере этого компьютера',
-    turnOn: name => `Включить ${name}`,
+    turnOn: 'Включить…',
     waking: name => `Включаю ${name}…`,
     audio: 'Только звук (как колонка)',
     sendFile: 'Показать файл…',
@@ -181,7 +181,7 @@ const T = RU ? {
     more: 'More',
     web: 'Web receiver: open this address in the TV\u2019s browser',
     webOpen: 'Open in this computer\u2019s browser',
-    turnOn: name => `Turn on ${name}`,
+    turnOn: 'Turn on…',
     waking: name => `Turning on ${name}…`,
     audio: 'Sound only (as a speaker)',
     sendFile: 'Show a file…',
@@ -252,6 +252,14 @@ const T = RU ? {
 /** A D-Bus error's own message, without the "GDBus.Error:...: " prefix. */
 function reason(e) {
     return String(e?.message ?? e).replace(/^GDBus\.Error:[^ ]+ /, '');
+}
+
+// The known receivers to offer to turn on, as [id, name]: off, with a way to wake them, and on the network this
+// computer is on now (`here`; an older luchd does not say, and then every one is).
+function asleepHere(json) {
+    return JSON.parse(json)
+        .filter(r => !r.online && r.here !== false && r.wake?.length > 0)
+        .map(r => [r.id, r.name]);
 }
 
 /** What the discovery ladder is trying now (FindProgress JSON), for the menu; null when it is not running. */
@@ -750,9 +758,7 @@ class LuchToggle extends QuickMenuToggle {
         }
         try {
             const [json] = await this._proxy.KnownAsync();
-            this._asleep = JSON.parse(json)
-                .filter(r => !r.online && r.wake?.length > 0)
-                .map(r => [r.id, r.name]);
+            this._asleep = asleepHere(json);
         } catch (e) {
             this._asleep = []; // an older luchd
         }
@@ -880,14 +886,19 @@ class LuchToggle extends QuickMenuToggle {
             this._section.addMenuItem(sub);
         }
 
-        // Receivers that are off: one tap turns them on (Wake-on-LAN or the remote's Bluetooth signal).
-        for (const [id, name] of this._asleep) {
-            const waking = this._waking.has(id);
-            const item = new PopupMenu.PopupImageMenuItem(
-                waking ? T.waking(name) : T.turnOn(name), 'system-shutdown-symbolic');
-            item.setSensitive(!waking);
-            item.connect('activate', () => this._wake(id));
-            this._section.addMenuItem(item);
+        // Receivers that are off on this network, under one "Turn on…": open it, tap a TV, it turns on (Wake-on-LAN
+        // or the remote's Bluetooth signal).
+        if (this._asleep.length > 0) {
+            const sub = new PopupMenu.PopupSubMenuMenuItem(T.turnOn, true);
+            sub.icon.icon_name = 'system-shutdown-symbolic';
+            for (const [id, name] of this._asleep) {
+                const waking = this._waking.has(id);
+                const item = new PopupMenu.PopupMenuItem(waking ? T.waking(name) : name);
+                item.setSensitive(!waking);
+                item.connect('activate', () => this._wake(id));
+                sub.menu.addMenuItem(item);
+            }
+            this._section.addMenuItem(sub);
         }
 
         this._renderGroup(group);

@@ -7,6 +7,9 @@ pub struct Known {
     pub model: String,
     /// On the network now.
     pub online: bool,
+    /// On the network this computer is on now, or last seen there: worth offering to turn on. True from a luchd
+    /// that does not say.
+    pub here: bool,
     /// The ways it can be turned on: `wol`, `ble`.
     pub wake: Vec<String>,
     /// What it needs first: an XGIMI wants its remote's signal learnt.
@@ -25,6 +28,7 @@ impl Known {
                 name: text(&k["name"]),
                 model: text(&k["model"]),
                 online: k["online"] == true,
+                here: k["here"] != false,
                 wake: k["wake"]
                     .as_array()
                     .into_iter()
@@ -78,6 +82,9 @@ mod tests {
             (k[0].online, k[0].hint.as_deref()),
             (false, Some("learn the remote"))
         );
+        assert!(k[0].here, "an older luchd does not say where it is");
+        let away = Known::parse(r#"[{"id":"b","online":false,"here":false,"wake":["wol"]}]"#);
+        assert!(!away[0].here);
         assert!(Known::parse("[]").is_empty());
     }
 

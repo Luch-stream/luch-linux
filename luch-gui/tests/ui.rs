@@ -579,16 +579,26 @@ fn a_tv_is_turned_off_and_forgotten_after_asking() {
 }
 
 #[test]
-fn a_tv_that_is_off_is_turned_on_from_below_the_list() {
+fn a_tv_that_is_off_here_is_turned_on_from_turn_on_below_the_list() {
     let mut m = model();
     let off = Known {
         id: "c".into(),
         name: "Kitchen".into(),
+        here: true,
         wake: vec!["wol".into()],
         ..Known::default()
     };
-    m.apply(Event::Known(vec![off]), Instant::now());
+    let away = Known {
+        id: "d".into(),
+        name: "Office".into(),
+        here: false,
+        ..off.clone()
+    };
+    m.apply(Event::Known(vec![off, away]), Instant::now());
     let mut h = window(m, "en");
+    assert!(h.query_by_label("Turn On: Kitchen").is_none(), "folded");
+    press(&mut h, "Turn On…");
+    assert!(h.query_by_label("Turn On: Office").is_none(), "not here");
     press(&mut h, "Turn On: Kitchen");
     h.get_by_label("Turning on…");
     assert_eq!(h.state().sent, [Command::Wake("c".into())]);

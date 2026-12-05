@@ -1237,8 +1237,9 @@ impl Luch {
     }
 
     /// Every receiver luchd has talked to, as a JSON array: `id`, `name`, `model`, `address`, `mac`, `ble`, `seen`
-    /// (unix time), `online` (on the LAN now), `wake` (the ways it can be turned on: "wol", "ble") and `hint` (what
-    /// to do when there is none yet).
+    /// (unix time), `online` (on the LAN now), `here` (on the network this computer is on now, or last seen there:
+    /// worth offering to turn on), `net` (that network: `gw`, `subnet`), `wake` (the ways it can be turned on: "wol",
+    /// "ble") and `hint` (what to do when there is none yet).
     async fn known(&self) -> String {
         // Avahi keeps a receiver for the record's TTL after it went to standby, so being found is not enough:
         // one not connected must also answer on its port now.
@@ -1261,12 +1262,14 @@ impl Luch {
             }
         });
         let online = futures_util::future::join_all(probes).await;
+        let lans = wake::Lan::now();
         let rows: Vec<Value> = known
             .into_iter()
             .zip(online)
             .map(|((id, mut r), online)| {
                 r["id"] = json!(id);
                 r["online"] = json!(online);
+                r["here"] = json!(online || wake::here(&r, &lans));
                 r["wake"] = json!(wake::methods(&r));
                 if let Some(h) = wake::hint(&r) {
                     r["hint"] = json!(h);
