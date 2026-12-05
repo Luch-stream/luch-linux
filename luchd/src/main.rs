@@ -4109,14 +4109,11 @@ fn mirror_source(source: &str) -> fdo::Result<ashpd::desktop::screencast::Source
     }
 }
 
-/// The picture's size for Cast Streaming: as asked, else 1920x1080 (`LUCH_SIZE`) at most, at the shape of the screen
-/// shown (`shown`; a Cast receiver scales the picture to its screen). A second screen (`virtual`) is made at the TV's
-/// own shape and size, so it fills the TV without bars.
-fn cast_mirror_size(
-    source: ashpd::desktop::screencast::SourceType,
-    requested: (u32, u32),
-    shown: Option<display::Size>,
-) -> display::Size {
+/// The picture's size for Cast Streaming: as asked, else 1920x1080 (`LUCH_SIZE`), 16:9 whatever is shown. A Cast
+/// receiver fills its screen with the picture it gets, so a 16:10 screen sent at its own shape lost its top and bottom
+/// on a Google TV; in the 16:9 box the capture puts bars around it, as Chrome does when it mirrors a tab. A second
+/// screen (`virtual`) is made at the box's size, so it fills the TV without bars.
+fn cast_mirror_size(requested: (u32, u32)) -> display::Size {
     if requested != (0, 0) {
         return display::Size {
             width: requested.0,
@@ -4124,11 +4121,7 @@ fn cast_mirror_size(
         };
     }
     let (width, height) = mirror::session_size(std::env::var("LUCH_SIZE").ok().as_deref(), None);
-    let tv = display::Size { width, height };
-    match source {
-        ashpd::desktop::screencast::SourceType::MONITOR => display::show_size(shown, tv),
-        _ => tv,
-    }
+    display::Size { width, height }
 }
 
 /// Mirrors to a TV with Google Cast and no Luch (docs/other-tvs.md): the same capture modes, the media through a Cast
@@ -4174,13 +4167,7 @@ async fn start_cast_mirror(
             "this computer's GPU encodes no picture a TV with Cast takes (H.264, HEVC or AV1 over VA-API)".into(),
         ));
     }
-    let shown = match source {
-        ashpd::desktop::screencast::SourceType::MONITOR if requested == (0, 0) => {
-            display::biggest_monitor().await.map(|m| m.0)
-        }
-        _ => None,
-    };
-    let size = cast_mirror_size(source, requested, shown);
+    let size = cast_mirror_size(requested);
     // Sound only always carries sound, whatever the person chose for mirroring; a Cast receiver plays Opus or AAC.
     let chosen_audio = if audio_only {
         "on".to_string()
@@ -8106,42 +8093,19 @@ mod tests {
     }
 
     #[test]
-    fn a_second_screen_on_a_cast_tv_is_the_tvs_size() {
+    fn a_cast_tv_gets_a_16_by_9_picture_whatever_is_shown() {
         use crate::display::Size;
-        use ashpd::desktop::screencast::SourceType;
         if std::env::var("LUCH_SIZE").is_ok_and(|v| !v.trim().is_empty()) {
             return eprintln!("LUCH_SIZE set: skipped");
         }
-        let laptop = Some(Size {
-            width: 2560,
-            height: 1600,
-        });
         let tv = Size {
             width: 1920,
             height: 1080,
         };
-        // A screen shown keeps its shape inside the TV's box; a second screen is made at the TV's own.
+        // Whatever is shown (a 16:10 laptop's screen, a window, a second screen): the 16:9 box, the capture adds bars.
+        assert_eq!(super::cast_mirror_size((0, 0)), tv);
         assert_eq!(
-            super::cast_mirror_size(SourceType::MONITOR, (0, 0), laptop),
-            Size {
-                width: 1728,
-                height: 1080
-            }
-        );
-        assert_eq!(
-            super::cast_mirror_size(SourceType::VIRTUAL, (0, 0), laptop),
-            tv
-        );
-        assert_eq!(
-            super::cast_mirror_size(SourceType::VIRTUAL, (0, 0), None),
-            tv
-        );
-        assert_eq!(
-            super::cast_mirror_size(SourceType::WINDOW, (0, 0), None),
-            tv
-        );
-        assert_eq!(
-            super::cast_mirror_size(SourceType::VIRTUAL, (1280, 720), laptop),
+            super::cast_mirror_size((1280, 720)),
             Size {
                 width: 1280,
                 height: 720

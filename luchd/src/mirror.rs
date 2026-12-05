@@ -3362,9 +3362,12 @@ pub async fn run(
     // The picture keeps the shared screen's or window's shape: a 16:10 laptop screen goes as 1728x1080 into a 1920x1080
     // box, and the receiver puts the bars around it, instead of the screen being squeezed into 16:9. A virtual monitor
     // is made at the receiver's size already.
-    // A sink was promised its mode's size exactly: the capture fits the screen into it with bars instead.
+    // A sink was promised its mode's size exactly, and a Chromecast fills its screen with whatever it gets (a 16:10
+    // screen would lose its top and bottom): for both the capture fits the screen into the box with bars instead.
     let size = match portal.0.as_ref().and_then(Capture::stream_size) {
-        Some(shared) if !virtual_source && t.sink.is_none() => fit_shape(size, shared),
+        Some(shared) if !virtual_source && t.sink.is_none() && t.cast.is_none() => {
+            fit_shape(size, shared)
+        }
         _ => size,
     };
     let _mode = if t.kms && t.mirror169 {
