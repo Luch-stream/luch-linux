@@ -48,7 +48,16 @@ pub fn show_size(source: Option<Size>, screen: Size) -> Size {
 
 /// The receiver's screen, capped by what its decoder takes for `codec` (hw.video[codec].max), as a show's box.
 pub fn receiver_box(welcome: &Value, codec: &str) -> Option<Size> {
-    let screen = native_size(welcome)?;
+    let mut screen = native_size(welcome)?;
+    // PROTOCOL.md 4a: until it says how it is turned, a phone or tablet is on its side. The welcome has how its own
+    // screens stood, upright for a phone often held sideways to watch.
+    let handheld = matches!(
+        welcome["hw"]["display"]["type"].as_str(),
+        Some("tablet" | "phone")
+    );
+    if handheld && screen.height > screen.width {
+        std::mem::swap(&mut screen.width, &mut screen.height);
+    }
     let max = welcome["hw"]["video"][codec]["max"]
         .as_str()
         .and_then(|m| m.split_once('x'))
@@ -657,6 +666,22 @@ mod tests {
             })
         );
         assert_eq!(receiver_box(&w, "video/av01"), Some(ipad), "no max given");
+    }
+
+    #[test]
+    fn a_phone_is_taken_to_be_on_its_side() {
+        let on_its_side = Size {
+            width: 2712,
+            height: 1220,
+        };
+        let phone = json!({"hw": {"display": {"type": "phone", "current": "1220x2712@120"}}});
+        assert_eq!(receiver_box(&phone, "video/avc"), Some(on_its_side));
+        // A screen of any other kind is taken as it says.
+        let wall = json!({"hw": {"display": {"type": "tv", "current": "1080x1920@60"}}});
+        assert_eq!(
+            receiver_box(&wall, "video/avc").map(|s| s.width),
+            Some(1080)
+        );
     }
 
     #[test]
