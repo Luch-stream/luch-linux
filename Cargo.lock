@@ -2697,6 +2697,7 @@ dependencies = [
  "reqwest",
  "ring",
  "rqrr",
+ "rustls-webpki",
  "serde",
  "serde_json",
  "socket2",
