@@ -4678,6 +4678,14 @@ async fn start_airplay_screen(
         size: (requested != (0, 0)).then_some(requested),
         audio: with_sound,
     };
+    // The fast path shows the biggest monitor: the picture takes its shape (16:10 stays 16:10, scaled into the
+    // device's screen), as an iPhone's does, and the device puts the bars where its own screen needs them. A 16:9
+    // picture of a 16:10 screen had bars of ours inside it, and a Mac's AirPlay receiver showed them with its own.
+    if kms && !mirror169 && o.size.is_none() {
+        if let Some((px, _, _)) = display::biggest_monitor().await {
+            o.size = Some((px.width, px.height));
+        }
+    }
     // A screen chosen in the portal's dialog may come long after this: its session starts at the first picture
     // (screen::serve), at the size the device's announcement gives. The fast path has its picture at once.
     let lazy = !kms;
