@@ -317,8 +317,9 @@ function pairingId(text) {
     return /`luchctl pair ([^`]+)`/.exec(text)?.[1] ?? null;
 }
 
-// The code from the TV, typed in a small dialog; null when cancelled.
-function askCode(name, digits = 6) {
+// The code from the TV, typed in a small dialog; null when cancelled. `opened` gets the way to close it from outside
+// (the pairing ended elsewhere: luchctl, another front-end, the TV), which answers null.
+function askCode(name, digits = 6, opened = () => {}) {
     const dialog = new ModalDialog.ModalDialog({destroyOnClose: true});
     const box = new St.BoxLayout({vertical: true, style: 'spacing: 12px; min-width: 320px;'});
     box.add_child(new St.Label({text: T.codeTitle(name), style: 'font-weight: bold; font-size: 1.2em;'}));
@@ -343,6 +344,7 @@ function askCode(name, digits = 6) {
         ]);
         dialog.open();
         global.stage.set_key_focus(entry);
+        opened(() => done(null));
     });
 }
 
@@ -644,6 +646,7 @@ class LuchToggle extends QuickMenuToggle {
         this._rows = [];
         this._asleep = []; // known receivers that are off and can be woken: [id, name]
         this._afterPairing = new Map(); // id -> the action that found the receiver asking for pairing
+        this._codeDialogs = new Map(); // ids with a code dialog open: its close
         this._typing = new Set(); // ids whose code was just typed: their failure is told by Pair itself
         this._waking = new Set();
         this._lastId = null;
@@ -714,7 +717,15 @@ class LuchToggle extends QuickMenuToggle {
         if (state.step === 'allow') {
             Main.notify(T.allowOnTv(name), '');
         } else if (state.step === 'code') {
-            const code = await askCode(name, state.digits);
+            // One dialog a receiver: luchd may ask again for the same pairing (a mirror and a retry both waiting).
+            if (this._codeDialogs.has(id))
+                return;
+            let code;
+            try {
+                code = await askCode(name, state.digits, close => this._codeDialogs.set(id, close));
+            } finally {
+                this._codeDialogs.delete(id);
+            }
             if (code === null)
                 return;
             this._typing.add(id);
@@ -729,7 +740,12 @@ class LuchToggle extends QuickMenuToggle {
             } finally {
                 this._typing.delete(id);
             }
+        } else if (state.step === 'paired') {
+            // Paired by another way (the code typed in luchctl or another front-end): the open dialog is not needed.
+            if (!this._typing.has(id))
+                this._codeDialogs.get(id)?.();
         } else if (state.step === 'failed') {
+            this._codeDialogs.get(id)?.();
             this._afterPairing.delete(id);
             if (!this._typing.has(id))
                 tell(T.failed(name), state.reason ?? '');

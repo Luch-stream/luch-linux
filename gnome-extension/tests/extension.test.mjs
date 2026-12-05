@@ -91,8 +91,16 @@ test('a PIN asked for by a Miracast sink goes to its own id, and its dialog hint
     assert.equal(pairingId('Living room TV asks for pairing: enter the code it shows (`luchctl pair miracast:5f1c`)'),
         'miracast:5f1c');
     assert.equal(pairingId('no such thing'), null);
-    assert.match(ext, /askCode\(name, state\.digits\)/);
+    assert.match(ext, /askCode\(name, state\.digits,/);
     assert.match(ext, /digits === 8 \? '1234 5678'/);
+});
+
+test('one code dialog a receiver, closed when the pairing ends another way', () => {
+    const onPair = ext.match(/async _onPair\(id, json\) \{([\s\S]*?)\n    \}\n/)[1];
+    assert.match(onPair, /if \(this\._codeDialogs\.has\(id\)\)\s+return;/, 'a second ask for the same TV opens nothing');
+    assert.match(onPair, /step === 'paired'[\s\S]*?this\._codeDialogs\.get\(id\)\?\.\(\)/, 'paired elsewhere closes it');
+    assert.match(onPair, /step === 'failed'[\s\S]*?this\._codeDialogs\.get\(id\)\?\.\(\)/, 'a failure closes it');
+    assert.match(ext, /opened\(\(\) => done\(null\)\)/);
 });
 
 test('a Miracast sink is offered mirroring and nothing it cannot do', () => {
