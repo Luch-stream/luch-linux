@@ -4190,7 +4190,10 @@ mod tests {
         last = Some((back, 5_000_000));
         assert_eq!(f.turn(back + ms(5), &mut last, 8), (vec![], false));
         assert_eq!(f.turn(back + ms(50), &mut last, 8), (vec![], false));
-        assert_eq!(f.turn(back + ms(100), &mut last, 8), (vec![5_100_000], true));
+        assert_eq!(
+            f.turn(back + ms(100), &mut last, 8),
+            (vec![5_100_000], true)
+        );
     }
 
     /// Pictures let through in one second of a screen at `hz` (each flip a new picture), and the longest gap.

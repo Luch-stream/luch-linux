@@ -435,7 +435,9 @@ fn cert_key(der: &[u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
     let short = || "certificate cut short".to_string();
     Ok((
         der.get(oid..oid + oid_len).ok_or_else(short)?.to_vec(),
-        der.get(bits + 1..bits + bits_len).ok_or_else(short)?.to_vec(),
+        der.get(bits + 1..bits + bits_len)
+            .ok_or_else(short)?
+            .to_vec(),
     ))
 }
 
@@ -1045,22 +1047,35 @@ mod tests {
         let mut app = Vec::new();
         // A second fragment of the same message telling a larger length: refused, not written past the first's.
         let mut l = Layer::new();
-        assert!(l.take_in(&fragment(1, 10, 0, 0, &[1, 2]), &mut app).unwrap().is_empty());
-        assert!(l.take_in(&fragment(1, 1000, 0, 900, &[3, 4]), &mut app).is_err());
-        assert!(l.take_in(&fragment(2, 10, 0, 2, &[3, 4]), &mut app).is_err());
+        assert!(l
+            .take_in(&fragment(1, 10, 0, 0, &[1, 2]), &mut app)
+            .unwrap()
+            .is_empty());
+        assert!(l
+            .take_in(&fragment(1, 1000, 0, 900, &[3, 4]), &mut app)
+            .is_err());
+        assert!(l
+            .take_in(&fragment(2, 10, 0, 2, &[3, 4]), &mut app)
+            .is_err());
         // A message of 16 MB is not made room for.
         let mut l = Layer::new();
-        assert!(l.take_in(&fragment(1, 0xff_ffff, 0, 0, &[1]), &mut app).is_err());
+        assert!(l
+            .take_in(&fragment(1, 0xff_ffff, 0, 0, &[1]), &mut app)
+            .is_err());
         assert!(l.partial.is_empty());
         // Messages far ahead are not kept.
         let mut l = Layer::new();
         for seq in 0..1000u16 {
-            l.take_in(&fragment(1, 1000, seq + 1, 0, &[1]), &mut app).unwrap();
+            l.take_in(&fragment(1, 1000, seq + 1, 0, &[1]), &mut app)
+                .unwrap();
         }
         assert!(l.partial.len() <= WINDOW as usize);
         // A message in two fragments still comes out whole.
         let mut l = Layer::new();
-        assert!(l.take_in(&fragment(1, 4, 0, 2, &[3, 4]), &mut app).unwrap().is_empty());
+        assert!(l
+            .take_in(&fragment(1, 4, 0, 2, &[3, 4]), &mut app)
+            .unwrap()
+            .is_empty());
         let done = l.take_in(&fragment(1, 4, 0, 0, &[1, 2]), &mut app).unwrap();
         assert_eq!(done.len(), 1);
         assert_eq!(&done[0].1[12..], &[1, 2, 3, 4]);

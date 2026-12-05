@@ -415,7 +415,8 @@ impl Reader<'_> {
                 let mut d = Vec::with_capacity(n.min(1024));
                 for i in 0..n {
                     let k = self.reference(from, i)?;
-                    let v = self.reference(from, n.checked_add(i).ok_or("property list: too long")?)?;
+                    let v =
+                        self.reference(from, n.checked_add(i).ok_or("property list: too long")?)?;
                     let key = match self.object(k, depth + 1)? {
                         Plist::Str(s) => s,
                         _ => return Err("property list: a key that is no string".into()),

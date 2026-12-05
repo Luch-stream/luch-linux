@@ -1015,9 +1015,7 @@ impl Player {
                     let headers: Vec<(String, Plist)> = resp
                         .headers()
                         .iter()
-                        .filter_map(|(k, v)| {
-                            Some((k.to_string(), Plist::from(v.to_str().ok()?)))
-                        })
+                        .filter_map(|(k, v)| Some((k.to_string(), Plist::from(v.to_str().ok()?))))
                         .collect();
                     match read_capped(resp, FETCH_MAX).await {
                         Some(data) => {
@@ -1356,13 +1354,20 @@ mod tests {
 
     #[tokio::test]
     async fn the_tv_has_us_fetch_only_from_the_medias_places() {
-        let playlist = b"#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,URI=\"http://cdn.example:8080/a.m3u8\"\nseg.ts\n".to_vec();
+        let playlist =
+            b"#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,URI=\"http://cdn.example:8080/a.m3u8\"\nseg.ts\n"
+                .to_vec();
         let (media, mut heads) = server(playlist).await;
         let (other, mut other_heads) = server(b"secret".to_vec()).await;
         let http = reqwest::Client::new();
         let f = Fetchable::new(&format!("http://127.0.0.1:{media}/live/index.m3u8"));
         // Another port on this computer: not asked at all.
-        let a = Player::fetch_for_it(asked(&format!("http://127.0.0.1:{other}/admin"), &[]), http.clone(), f.clone()).await;
+        let a = Player::fetch_for_it(
+            asked(&format!("http://127.0.0.1:{other}/admin"), &[]),
+            http.clone(),
+            f.clone(),
+        )
+        .await;
         assert_eq!(got(&a), (403, 0));
         assert!(other_heads.try_recv().is_err());
         assert!(!f.allows("file:///etc/passwd"));
@@ -1370,7 +1375,11 @@ mod tests {
         let a = Player::fetch_for_it(
             asked(
                 &format!("http://127.0.0.1:{media}/live/seg.ts"),
-                &[("Range", "bytes=0-99"), ("Cookie", "sid=1"), ("Authorization", "Basic eA==")],
+                &[
+                    ("Range", "bytes=0-99"),
+                    ("Cookie", "sid=1"),
+                    ("Authorization", "Basic eA=="),
+                ],
             ),
             http.clone(),
             f.clone(),
@@ -1379,7 +1388,10 @@ mod tests {
         assert_eq!(got(&a).0, 200);
         let head = heads.recv().await.unwrap();
         assert!(head.contains("range: bytes=0-99"), "{head}");
-        assert!(!head.contains("cookie") && !head.contains("authorization"), "{head}");
+        assert!(
+            !head.contains("cookie") && !head.contains("authorization"),
+            "{head}"
+        );
         // The playlist named another place: that one is fetchable now.
         assert!(f.allows("http://cdn.example:8080/b/seg1.ts"));
         assert!(!f.allows("http://cdn.example:8081/b/seg1.ts"));
@@ -1389,7 +1401,12 @@ mod tests {
     async fn a_fetch_for_the_tv_stops_at_8_mb() {
         let (media, _heads) = server(vec![b'x'; FETCH_MAX + 1]).await;
         let url = format!("http://127.0.0.1:{media}/big");
-        let a = Player::fetch_for_it(asked(&url, &[]), reqwest::Client::new(), Fetchable::new(&url)).await;
+        let a = Player::fetch_for_it(
+            asked(&url, &[]),
+            reqwest::Client::new(),
+            Fetchable::new(&url),
+        )
+        .await;
         assert_eq!(got(&a), (502, 0));
     }
 }

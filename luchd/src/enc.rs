@@ -54,6 +54,8 @@ extern "C" {
     ) -> c_int;
     fn luch_free(p: *mut u8);
     #[cfg(test)]
+    fn luch_has_h264_decoder() -> c_int;
+    #[cfg(test)]
     fn luch_h264_luma(
         au: *const u8,
         n: c_int,
@@ -285,6 +287,13 @@ pub fn encode_still(
             u
         })
         .collect())
+}
+
+/// Whether FFmpeg here has an H.264 decoder to check a picture with (CI's static build has encoders only).
+#[cfg(test)]
+pub fn has_h264_decoder() -> bool {
+    // SAFETY: no arguments; it only looks the decoder up.
+    unsafe { luch_has_h264_decoder() != 0 }
 }
 
 /// Decodes one H.264 access unit with FFmpeg's decoder: its luma and size, None when it is no picture (tests).

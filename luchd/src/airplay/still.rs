@@ -951,6 +951,10 @@ mod tests {
             },
             Coder::Pcm,
         ];
+        let decoder = crate::enc::has_h264_decoder();
+        if !decoder {
+            eprintln!("no H.264 decoder in this FFmpeg: the pictures are not decoded back");
+        }
         for c in coders {
             let pics = match c.pictures(&img) {
                 Ok(p) => p,
@@ -972,6 +976,9 @@ mod tests {
                     .pack(au)
                     .unwrap();
                 assert!(p.idr && p.config.is_some(), "{}", c.name());
+                if !decoder {
+                    continue;
+                }
                 // Decoded by FFmpeg: the picture, close to the original (PSNR of the luma).
                 let (w, h, y) = crate::enc::decode_luma(au).expect("decodes");
                 assert_eq!((w, h), (img.w, img.h), "{}", c.name());
@@ -987,6 +994,9 @@ mod tests {
             }
             let ids: Vec<u32> = pics.iter().map(|p| idr_pic_id(p).unwrap()).collect();
             assert_ne!(ids[0], ids[1], "{}: two IDRs of their own", c.name());
+            if !decoder {
+                continue;
+            }
             assert_eq!(
                 crate::enc::decode_luma(&pics[0]).unwrap(),
                 crate::enc::decode_luma(&pics[1]).unwrap(),

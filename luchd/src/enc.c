@@ -303,6 +303,9 @@ done:
     return r;
 }
 
+/// Whether this FFmpeg has an H.264 decoder (tests: CI's static FFmpeg is encoders only).
+int luch_has_h264_decoder(void) { return avcodec_find_decoder(AV_CODEC_ID_H264) != NULL; }
+
 /// Decodes one H.264 access unit (Annex B) with FFmpeg's own decoder (tests: is an encoded still a picture?). Copies
 /// its luma, cropped, into `y` (`cap` bytes) and says its size; returns 0, or <0 when it decodes to nothing.
 int luch_h264_luma(const uint8_t *au, int n, uint8_t *y, size_t cap, int *w, int *h) {
