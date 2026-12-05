@@ -2501,7 +2501,15 @@ fn wire(
     }
     let frames = Mutex::new(PcmFrames::default());
     let last: Arc<Mutex<Option<(std::time::Instant, u64)>>> = Arc::default();
-    keep_even(asink.downgrade(), audio.clone(), last.clone(), pcm);
+    // Bumped (under `last`'s lock) each time the capture delivered sound: what ends a stretch of silence.
+    let delivered = Arc::new(AtomicU64::new(0));
+    keep_even(
+        asink.downgrade(),
+        audio.clone(),
+        last.clone(),
+        delivered.clone(),
+        pcm,
+    );
     asink.set_callbacks(
         gst_app::AppSinkCallbacks::builder()
             .new_sample(move |s| {
@@ -2515,6 +2523,7 @@ fn wire(
                     for (frame, at) in frames.lock().unwrap().push(&map, pts) {
                         audio.send_frame(&frame, 0, at, lat);
                         *last = Some((std::time::Instant::now(), at));
+                        delivered.fetch_add(1, Ordering::Relaxed);
                     }
                     return Ok(gst::FlowSuccess::Ok);
                 }
@@ -2524,6 +2533,7 @@ fn wire(
                 let mut last = last.lock().unwrap();
                 audio.send_frame(&map, 0, pts, lat);
                 *last = Some((std::time::Instant::now(), pts));
+                delivered.fetch_add(1, Ordering::Relaxed);
                 Ok(gst::FlowSuccess::Ok)
             })
             .build(),
@@ -2534,12 +2544,13 @@ fn wire(
 /// While the capture hands out nothing (PipeWire stopped the stream: a suspend, a switch of sinks, a stall), silence
 /// in its place: a frame every 5 ms, its pts on from the last one's, so the receiver's playout keeps its timing
 /// instead of running dry, and has no gap to conceal. It starts after 100 ms without sound (a luchd that is merely
-/// slow sends its own sound late, and silence on top of it would be a gap) and stops when the capture goes on (or the
-/// pipeline is gone).
+/// slow sends its own sound late, and silence on top of it would be a gap) and stops when the capture delivers sound
+/// again (or the pipeline is gone).
 fn keep_even(
     sink: gst::glib::WeakRef<gst_app::AppSink>,
     audio: Arc<Tx>,
     last: Arc<Mutex<Option<(std::time::Instant, u64)>>>,
+    delivered: Arc<AtomicU64>,
     pcm: bool,
 ) {
     let spawned = std::thread::Builder::new()
@@ -2547,7 +2558,7 @@ fn keep_even(
         .spawn(move || {
             let frame = std::time::Duration::from_millis(AUDIO_FRAME_MS as u64);
             let mut silence: Option<Vec<u8>> = None;
-            let mut filling = false;
+            let mut filler = Filler::default();
             loop {
                 std::thread::sleep(frame);
                 match sink.upgrade() {
@@ -2561,10 +2572,12 @@ fn keep_even(
                     Some(_) => {}
                 }
                 let mut l = last.lock().unwrap();
-                let Some((at, pts)) = *l else { continue };
-                let behind = (at.elapsed().as_micros() / frame.as_micros()) as u32;
-                if behind < 20 {
-                    filling = false;
+                let (due, started) = filler.turn(
+                    std::time::Instant::now(),
+                    &mut l,
+                    delivered.load(Ordering::Relaxed),
+                );
+                if due.is_empty() {
                     continue;
                 }
                 let silence = silence.get_or_insert_with(|| {
@@ -2577,18 +2590,66 @@ fn keep_even(
                 if silence.is_empty() {
                     continue;
                 }
-                if !filling {
+                if started {
                     eprintln!("[luchd] the sound capture stopped: silence in its place");
-                    filling = true;
                 }
-                // Each frame due since the last one: at once the first time, then one a turn.
-                let pts = pts + behind as u64 * AUDIO_FRAME_MS as u64 * 1000;
-                audio.send_frame(silence, 0, pts, 0);
-                *l = Some((at + frame * behind, pts));
+                for pts in due {
+                    audio.send_frame(silence, 0, pts, 0);
+                }
             }
         });
     if let Err(e) = spawned {
         eprintln!("[luchd] silence keeper: {e}");
+    }
+}
+
+/// When silence is due in place of the capture's sound, turn by turn.
+#[derive(Default)]
+struct Filler {
+    /// Silence is being sent: since the capture last delivered (`delivered` was `seen`).
+    filling: bool,
+    seen: u64,
+}
+
+impl Filler {
+    /// Frames without sound before silence starts: 100 ms.
+    const START: u32 = 20;
+
+    /// The pts of the silent frames due at `now`, after the last frame sent (`last`, moved on past them), and
+    /// whether a stretch of silence starts with them. `delivered` counts what the capture delivered.
+    fn turn(
+        &mut self,
+        now: std::time::Instant,
+        last: &mut Option<(std::time::Instant, u64)>,
+        delivered: u64,
+    ) -> (Vec<u64>, bool) {
+        let Some((at, pts)) = *last else {
+            return (Vec::new(), false);
+        };
+        if self.filling && delivered != self.seen {
+            self.filling = false;
+        }
+        let frame = std::time::Duration::from_millis(AUDIO_FRAME_MS as u64);
+        let step = AUDIO_FRAME_MS as u64 * 1000;
+        let behind = (now.saturating_duration_since(at).as_micros() / frame.as_micros()) as u32;
+        let started = !self.filling;
+        if started && behind < Self::START {
+            return (Vec::new(), false);
+        }
+        if started || behind > Self::START {
+            // The first (or after a stall of this thread): at once, at where now is; what was missed is too late.
+            self.filling = true;
+            self.seen = delivered;
+            let pts = pts + behind as u64 * step;
+            *last = Some((at + frame * behind, pts));
+            return (vec![pts], started);
+        }
+        // Then each frame as it falls due.
+        let due: Vec<u64> = (1..=behind as u64).map(|i| pts + i * step).collect();
+        if let Some(&p) = due.last() {
+            *last = Some((at + frame * behind, p));
+        }
+        (due, false)
     }
 }
 
@@ -4098,6 +4159,39 @@ impl Restarts {
 #[cfg(test)]
 mod tests {
     use super::Pacer;
+
+    #[test]
+    fn silence_goes_every_frame_until_the_capture_delivers_again() {
+        use super::Filler;
+        use std::time::{Duration, Instant};
+        let ms = |n: u64| Duration::from_millis(n);
+        let t0 = Instant::now();
+        let mut f = Filler::default();
+        let mut last = Some((t0, 1_000_000u64));
+        // Under 100 ms without sound: nothing.
+        assert_eq!(f.turn(t0 + ms(95), &mut last, 7), (vec![], false));
+        // 100 ms: the first silent frame, at once, told once.
+        assert_eq!(f.turn(t0 + ms(100), &mut last, 7), (vec![1_100_000], true));
+        // Then one every 5 ms, its pts 5 ms on, without telling again.
+        let mut sent = Vec::new();
+        for i in 1..=40 {
+            let (due, started) = f.turn(t0 + ms(100 + 5 * i), &mut last, 7);
+            assert!(!started);
+            sent.extend(due);
+        }
+        assert_eq!(sent.len(), 40);
+        assert!(sent.windows(2).all(|w| w[1] - w[0] == 5_000));
+        assert_eq!(sent[0], 1_105_000);
+        // A turn late: the frames due meanwhile.
+        let (due, _) = f.turn(t0 + ms(315), &mut last, 7);
+        assert_eq!(due, vec![1_305_000, 1_310_000, 1_315_000]);
+        // The capture delivered: silence ends, and the next stall is told again.
+        let back = t0 + ms(320);
+        last = Some((back, 5_000_000));
+        assert_eq!(f.turn(back + ms(5), &mut last, 8), (vec![], false));
+        assert_eq!(f.turn(back + ms(50), &mut last, 8), (vec![], false));
+        assert_eq!(f.turn(back + ms(100), &mut last, 8), (vec![5_100_000], true));
+    }
 
     /// Pictures let through in one second of a screen at `hz` (each flip a new picture), and the longest gap.
     fn paced(hz: u64, fps: u32) -> (usize, u64) {
