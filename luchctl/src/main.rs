@@ -359,6 +359,18 @@ async fn show(
     source: &str,
     e: impl Fn(zbus::Error) -> String,
 ) -> Result<(), String> {
+    show_on(p, id, id, source, e).await
+}
+
+/// `show`, for a way of a receiver (`mirror --way`): the way's id is shown to, `row` is the receiver's line in the
+/// list, which says whether something is shown (a Mac's AirPlay way has no line of its own: it is in the Luch one).
+async fn show_on(
+    p: &Luch1Proxy<'_>,
+    id: &str,
+    row: &str,
+    source: &str,
+    e: impl Fn(zbus::Error) -> String,
+) -> Result<(), String> {
     let mut failed = p.receive_mirror_failed().await.map_err(&e)?;
     p.mirror(id, source).await.map_err(&e)?;
     let started = tokio::time::Instant::now();
@@ -380,7 +392,7 @@ async fn show(
                     return Ok(());
                 }
                 let rows = p.receivers().await.map_err(&e)?;
-                if !rows.iter().any(|r| r.0 == id && r.7) {
+                if !rows.iter().any(|r| (r.0 == id || r.0 == row) && r.7) {
                     // luchd lets go of the show, then says why: the reason may be a moment behind.
                     let late = tokio::time::timeout(std::time::Duration::from_secs(1), async {
                         while let Some(signal) = failed.next().await {
@@ -663,7 +675,7 @@ async fn run(args: &[String]) -> Result<(), String> {
             };
             let id = find_id(&p, key).await?;
             let way = ways::way_id(&id, ways::device(&devices(&p).await, &id), kind)?;
-            show(&p, &way, source, &e).await?
+            show_on(&p, &way, &id, source, &e).await?
         }
         ["mirror"] => show(&p, &find_id(&p, None).await?, "fast", &e).await?,
         // `mirror fast` with a single receiver: a known source word that isn't a receiver name.
