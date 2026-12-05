@@ -88,19 +88,24 @@ pub fn receiver_box(welcome: &Value, codec: &str) -> Option<Size> {
 pub async fn biggest_monitor() -> Option<(Size, crate::input::map::Rect, crate::input::map::Rect)> {
     match mutter_biggest().await {
         Some(monitor) => Some(monitor),
-        None => kde_biggest()
-            .await
-            .map(|(_, px, area, layout)| (px, area, layout)),
+        None => kde_biggest().await.map(|m| (m.px, m.area, m.layout)),
     }
 }
 
-/// `biggest_monitor` of KDE, with the monitor's connector name (`HDMI-A-1`). None on other desktops.
-pub async fn kde_biggest() -> Option<(
-    String,
-    Size,
-    crate::input::map::Rect,
-    crate::input::map::Rect,
-)> {
+/// A monitor as KDE tells it.
+#[derive(Debug, PartialEq)]
+pub struct KdeMonitor {
+    /// The connector's name (`HDMI-A-1`).
+    pub name: String,
+    /// Quarter turns from how the panel is built, as KWin counts them.
+    pub turns: u8,
+    pub px: Size,
+    pub area: crate::input::map::Rect,
+    pub layout: crate::input::map::Rect,
+}
+
+/// `biggest_monitor` of KDE. None on other desktops.
+pub async fn kde_biggest() -> Option<KdeMonitor> {
     let kde = std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|d| d.split(':').any(|d| d == "KDE"));
     if !kde {
         return None;
@@ -120,17 +125,10 @@ pub async fn kde_biggest() -> Option<(
 }
 
 /// The biggest of the outputs that are on, from what `kscreen-doctor -j` prints.
-fn kscreen_biggest(
-    said: &Value,
-) -> Option<(
-    String,
-    Size,
-    crate::input::map::Rect,
-    crate::input::map::Rect,
-)> {
+fn kscreen_biggest(said: &Value) -> Option<KdeMonitor> {
     use crate::input::map::Rect;
     let mut layout: Option<Rect> = None;
-    let mut best: Option<(String, Size, Rect)> = None;
+    let mut best: Option<(String, u8, Size, Rect)> = None;
     for output in said["outputs"].as_array()? {
         if output["enabled"] != true {
             continue;
@@ -150,11 +148,10 @@ fn kscreen_biggest(
         ) else {
             continue;
         };
-        // A quarter turn either way (KScreen's rotation 2 and 8): the picture is as high as the mode is wide.
-        let (w, h) = match output["rotation"].as_u64() {
-            Some(2 | 8) => (h, w),
-            _ => (w, h),
-        };
+        // KScreen's rotation is one bit: four quarter turns, then the same four flipped, which KWin's touch ignores.
+        let rotation = output["rotation"].as_u64().unwrap_or(1).max(1);
+        let turns = (rotation.trailing_zeros() % 4) as u8;
+        let (w, h) = if turns % 2 == 1 { (h, w) } else { (w, h) };
         let Some(px) = Size::new(w, h) else {
             continue;
         };
@@ -168,13 +165,19 @@ fn kscreen_biggest(
         layout = Some(layout.map_or(r, |b| union(b, r)));
         if best
             .as_ref()
-            .is_none_or(|(_, b, _)| px.width * px.height > b.width * b.height)
+            .is_none_or(|(_, _, b, _)| px.width * px.height > b.width * b.height)
         {
-            best = Some((name.into(), px, r));
+            best = Some((name.into(), turns, px, r));
         }
     }
-    let (name, px, area) = best?;
-    Some((name, px, area, layout?))
+    let (name, turns, px, area) = best?;
+    Some(KdeMonitor {
+        name,
+        turns,
+        px,
+        area,
+        layout: layout?,
+    })
 }
 
 /// The smallest box around both.
@@ -772,12 +775,19 @@ mod tests {
             output("HDMI-A-1", true, 0, (1920, 1080), 1.0, 1),
             output("DP-1", true, 1920, (3840, 2160), 2.0, 2),
         ]});
-        let (name, px, area, layout) = kscreen_biggest(&said).unwrap();
+        let m = kscreen_biggest(&said).unwrap();
         // The panel that is off does not count; the biggest stands turned and scaled.
-        assert_eq!((name.as_str(), px.width, px.height), ("DP-1", 2160, 3840));
+        assert_eq!(
+            (m.name.as_str(), m.turns, m.px.width, m.px.height),
+            ("DP-1", 1, 2160, 3840)
+        );
         let rect = |x, y, w, h| Rect { x, y, w, h };
-        assert_eq!(area, rect(1920.0, 0.0, 1080.0, 1920.0));
-        assert_eq!(layout, rect(0.0, 0.0, 3000.0, 1920.0));
+        assert_eq!(m.area, rect(1920.0, 0.0, 1080.0, 1920.0));
+        assert_eq!(m.layout, rect(0.0, 0.0, 3000.0, 1920.0));
+        // Turned and flipped (KScreen's 128) stands as high as its plain turn.
+        let flipped = json!({"outputs": [output("DP-1", true, 0, (1920, 1080), 1.0, 128)]});
+        let m = kscreen_biggest(&flipped).unwrap();
+        assert_eq!((m.turns, m.px.height), (3, 1920));
         assert_eq!(kscreen_biggest(&json!({"outputs": []})), None);
     }
 

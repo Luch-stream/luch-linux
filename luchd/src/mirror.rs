@@ -3562,8 +3562,8 @@ pub async fn run(
             let mut injector = Injector::new(remote, uinput, geo);
             if t.kms && uinput {
                 // KDE: the touch screen made for this show belongs to the screen that is shown.
-                if let Some((name, ..)) = crate::display::kde_biggest().await {
-                    injector.on_output(name);
+                if let Some(m) = crate::display::kde_biggest().await {
+                    injector.on_output(m.name, m.turns);
                 }
             }
             match crate::input::Input::start(sock, injector, clock.clone(), seal) {

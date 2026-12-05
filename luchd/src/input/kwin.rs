@@ -13,6 +13,17 @@ const MANAGER: &str = "org.kde.KWin.InputDeviceManager";
 const DEVICE: &str = "org.kde.KWin.InputDevice";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 
+/// A point of the upright screen as one of the unturned panel: what KWin takes a touch screen's points for, and then
+/// turns with the output (`turns` quarter turns).
+pub fn panel_point(turns: u8, (x, y): (f64, f64)) -> (f64, f64) {
+    match turns {
+        1 => (y, 1.0 - x),
+        2 => (1.0 - x, 1.0 - y),
+        3 => (1.0 - y, x),
+        _ => (x, y),
+    }
+}
+
 /// Gives the input device called `device` the output `output`, once KWin has seen it: a new device takes a moment.
 pub async fn give(conn: &Connection, device: &str, output: &str) -> zbus::Result<()> {
     for _ in 0..20 {
@@ -68,6 +79,25 @@ async fn assign(conn: &Connection, device: &str, output: &str) -> zbus::Result<b
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn a_turned_monitor_is_touched_where_it_shows() {
+        // KWin's devicePointToGlobalPosition for a 1920x1080 panel, as fractions of what then shows.
+        let kwin = |turns, (x, y): (f64, f64)| {
+            let (w, h) = (1920.0, 1080.0);
+            let (dx, dy) = (x * w, y * h);
+            match turns {
+                1 => ((h - dy) / h, dx / w),
+                2 => ((w - dx) / w, (h - dy) / h),
+                3 => (dy / h, (w - dx) / w),
+                _ => (dx / w, dy / h),
+            }
+        };
+        for turns in 0..4 {
+            let (x, y) = kwin(turns, panel_point(turns, (0.25, 0.1)));
+            assert!((x - 0.25).abs() < 1e-9 && (y - 0.1).abs() < 1e-9, "{turns}");
+        }
+    }
 
     struct Manager;
 

@@ -19,7 +19,7 @@ pub struct Injector {
     uinput: bool,
     geo: Geometry,
     /// KDE: the output that is shown, which the uinput touch screen is given.
-    touch_output: Option<String>,
+    touch_output: Option<(String, u8)>,
     kbd_mouse: Option<Device>,
     touch: Option<Device>,
     pen: Option<Device>,
@@ -89,8 +89,8 @@ impl Injector {
     }
 
     /// Has KWin give the uinput touch screen the output `name`: its points are then fractions of that screen.
-    pub fn on_output(&mut self, name: String) {
-        self.touch_output = Some(name);
+    pub fn on_output(&mut self, name: String, turns: u8) {
+        self.touch_output = Some((name, turns));
     }
 
     /// The RemoteDesktop session opened once the person allowed control (the fast mode, which needs no portal
@@ -358,7 +358,7 @@ impl Injector {
                 _ => -1,
             };
             let fraction = at.map(|(x, y)| match self.touch_output {
-                Some(_) => self.geo.area_fraction(x, y),
+                Some((_, turns)) => super::kwin::panel_point(turns, self.geo.area_fraction(x, y)),
                 None => self.geo.layout_fraction(x, y),
             });
             let new = self.touch.is_none();
@@ -399,7 +399,7 @@ impl Injector {
 
     /// KWin is told once, as the touch screen appears; it remembers for the next time.
     fn give_the_screen(&self) {
-        let Some(output) = self.touch_output.clone() else {
+        let Some((output, _)) = self.touch_output.clone() else {
             return;
         };
         tokio::spawn(async move {
