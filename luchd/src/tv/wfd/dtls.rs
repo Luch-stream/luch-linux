@@ -192,6 +192,11 @@ fn split(d: &[u8]) -> Result<Vec<&[u8]>, String> {
     Ok(out)
 }
 
+/// The largest handshake message taken: a certificate chain is a few kilobytes; the length is 24 bits off the wire.
+const MAX_MESSAGE: usize = 64 * 1024;
+/// How far past the next message a fragment may be and still be kept.
+const WINDOW: u16 = 8;
+
 /// Both sides' common state: sequence numbers, the transcript, reassembly, and the keys once agreed.
 struct Layer {
     write_epoch: u16,
@@ -315,11 +320,23 @@ impl Layer {
                         if off + flen > len {
                             return Err("DTLS: a fragment past its message".into());
                         }
-                        if seq >= self.next_msg_seq {
+                        if len > MAX_MESSAGE {
+                            return Err(format!("DTLS: a handshake message of {len} bytes"));
+                        }
+                        // Retransmits of what we have are behind the window; a sender does not run further
+                        // ahead than a flight.
+                        let ahead = seq.wrapping_sub(self.next_msg_seq);
+                        if seq >= self.next_msg_seq && ahead < WINDOW {
                             let e = self
                                 .partial
                                 .entry(seq)
                                 .or_insert_with(|| (ht, len, vec![0; len], vec![false; len]));
+                            if e.0 != ht || e.1 != len {
+                                return Err(format!(
+                                    "DTLS: message {seq} told as {} of {} bytes, then {ht} of {len}",
+                                    e.0, e.1
+                                ));
+                            }
                             e.2[off..off + flen].copy_from_slice(frag);
                             e.3[off..off + flen].iter_mut().for_each(|b| *b = true);
                         }
@@ -381,16 +398,20 @@ fn cert_key(der: &[u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
             (l0, 2)
         } else {
             let n = l0 & 0x7f;
+            if n == 0 || n > 4 {
+                return Err(format!("certificate: a length of {n} bytes"));
+            }
             let mut len = 0usize;
             for i in 0..n {
                 len = len << 8 | *b.get(at + 2 + i).ok_or("certificate cut short")? as usize;
             }
             (len, 2 + n)
         };
-        if at + hdr + len > b.len() {
+        let start = at.checked_add(hdr).ok_or("certificate cut short")?;
+        if start.checked_add(len).is_none_or(|end| end > b.len()) {
             return Err("certificate cut short".into());
         }
-        Ok((tag, at + hdr, len))
+        Ok((tag, start, len))
     }
     let (_, cert, _) = tlv(der, 0)?;
     let (_, tbs, _) = tlv(der, cert)?;
@@ -411,9 +432,10 @@ fn cert_key(der: &[u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
     if bits_len < 1 {
         return Err("certificate key empty".into());
     }
+    let short = || "certificate cut short".to_string();
     Ok((
-        der[oid..oid + oid_len].to_vec(),
-        der[bits + 1..bits + bits_len].to_vec(),
+        der.get(oid..oid + oid_len).ok_or_else(short)?.to_vec(),
+        der.get(bits + 1..bits + bits_len).ok_or_else(short)?.to_vec(),
     ))
 }
 
@@ -980,5 +1002,67 @@ mod tests {
         let sig = id.sign(b"hello", &rng);
         verify(&id.cert, ECDSA_SHA256, b"hello", &sig).unwrap();
         assert!(verify(&id.cert, ECDSA_SHA256, b"hellp", &sig).is_err());
+    }
+
+    #[test]
+    fn a_certificate_length_of_many_bytes_is_refused_not_wrapped() {
+        let rng = SystemRandom::new();
+        let id = Identity::new("Linux Laptop", &rng);
+        // The key's BIT STRING (03 42 00 04 ...) told as 2^64 - 1 bytes long: past the end only by wrapping.
+        let at = id
+            .cert
+            .windows(4)
+            .position(|w| w == [0x03, 0x42, 0x00, 0x04])
+            .unwrap();
+        let mut der = id.cert[..at + 1].to_vec();
+        der.push(0x88);
+        der.extend_from_slice(&[0xff; 8]);
+        der.extend_from_slice(&id.cert[at + 2..]);
+        assert!(cert_key(&der).is_err());
+        // Four length bytes are still read.
+        let mut der = id.cert[..at + 1].to_vec();
+        der.extend_from_slice(&[0x84, 0, 0, 0, 0x42]);
+        der.extend_from_slice(&id.cert[at + 2..]);
+        assert_eq!(cert_key(&der).unwrap().1.len(), 65);
+    }
+
+    /// A handshake record of epoch 0 holding one fragment.
+    fn fragment(ht: u8, len: usize, seq: u16, off: usize, frag: &[u8]) -> Vec<u8> {
+        let mut body = vec![ht];
+        body.extend_from_slice(&u24(len));
+        body.extend_from_slice(&seq.to_be_bytes());
+        body.extend_from_slice(&u24(off));
+        body.extend_from_slice(&u24(frag.len()));
+        body.extend_from_slice(frag);
+        let mut d = vec![CT_HANDSHAKE, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 0, 0];
+        d.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        d.extend_from_slice(&body);
+        d
+    }
+
+    #[test]
+    fn handshake_fragments_are_bounded() {
+        let mut app = Vec::new();
+        // A second fragment of the same message telling a larger length: refused, not written past the first's.
+        let mut l = Layer::new();
+        assert!(l.take_in(&fragment(1, 10, 0, 0, &[1, 2]), &mut app).unwrap().is_empty());
+        assert!(l.take_in(&fragment(1, 1000, 0, 900, &[3, 4]), &mut app).is_err());
+        assert!(l.take_in(&fragment(2, 10, 0, 2, &[3, 4]), &mut app).is_err());
+        // A message of 16 MB is not made room for.
+        let mut l = Layer::new();
+        assert!(l.take_in(&fragment(1, 0xff_ffff, 0, 0, &[1]), &mut app).is_err());
+        assert!(l.partial.is_empty());
+        // Messages far ahead are not kept.
+        let mut l = Layer::new();
+        for seq in 0..1000u16 {
+            l.take_in(&fragment(1, 1000, seq + 1, 0, &[1]), &mut app).unwrap();
+        }
+        assert!(l.partial.len() <= WINDOW as usize);
+        // A message in two fragments still comes out whole.
+        let mut l = Layer::new();
+        assert!(l.take_in(&fragment(1, 4, 0, 2, &[3, 4]), &mut app).unwrap().is_empty());
+        let done = l.take_in(&fragment(1, 4, 0, 0, &[1, 2]), &mut app).unwrap();
+        assert_eq!(done.len(), 1);
+        assert_eq!(&done[0].1[12..], &[1, 2, 3, 4]);
     }
 }
