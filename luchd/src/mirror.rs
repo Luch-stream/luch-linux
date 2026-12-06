@@ -2211,11 +2211,13 @@ fn vapostproc_nv12_formats() -> Vec<String> {
 }
 
 /// Whether a capture that failed may work with the portal's frames in memory: the compositor's DMA-BUF and
-/// pipewiresrc agreed on no format ("unhandled format": a modifier one side does not know, LUCH-15), or caps did
-/// not negotiate. Not a missing element or a stream that went away.
+/// pipewiresrc agreed on no format ("unhandled format": a modifier one side does not know, LUCH-15; "no more input
+/// formats": PipeWire found none both sides take, LUCH-2N), or caps did not negotiate. Not a missing element or a
+/// stream that went away.
 fn memory_may_help(e: &str) -> bool {
     [
         "unhandled format",
+        "no more input formats",
         "not-negotiated",
         "not negotiated",
         "could not link",
@@ -4477,6 +4479,10 @@ mod tests {
         ));
         assert!(memory_may_help(
             "pipeline: could not link vapostproc1 to v, vapostproc1 can't handle caps"
+        ));
+        // LUCH-2N/2O (CachyOS): PipeWire found no format both sides take: in memory there are others to offer.
+        assert!(memory_may_help(
+            "pipeline: stream error: no more input formats (Some(\"../src/gst/gstpipewiresrc.c(712)\"))"
         ));
         assert!(!memory_may_help("pipeline: stream error: target not found"));
         assert!(!memory_may_help("pipeline: no element \"vapostproc\""));
