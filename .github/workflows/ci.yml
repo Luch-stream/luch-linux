@@ -17,8 +17,9 @@ jobs:
     # option_env!; empty in forks: the button is hidden and nothing is sent).
     env:
       LUCH_REPORT_DSN: ${{ secrets.REPORT_DSN }}
-      # FFmpeg goes into luchd and luch-kms statically, cut down to the VA-API encoders they use: every distribution
-      # ships another libavcodec (Ubuntu .60, Fedora .61, ALT and Arch .62/.63), so the release runs on all of them.
+      # FFmpeg goes into luchd and luch-kms statically, cut down to the VA-API encoders they use and x264 (H.264 on the
+      # processor when no VA-API encoder starts): every distribution ships another libavcodec (Ubuntu .60, Fedora .61,
+      # ALT and Arch .62/.63), so the release runs on all of them.
       FFMPEG: "7.1.2"
       PKG_CONFIG_PATH: ${{ github.workspace }}/ffmpeg-static/lib/pkgconfig
       LIBAVCODEC_STATIC: "1"
@@ -31,23 +32,27 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential pkg-config \
             libva-dev libdrm-dev libegl-dev libgles-dev \
-            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-base
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-base nasm
 
       - uses: actions/cache@v4
         id: ffmpeg
         with:
           path: ffmpeg-static
-          key: ffmpeg-${{ env.FFMPEG }}-vaapi-aac-static-1
+          key: ffmpeg-${{ env.FFMPEG }}-vaapi-aac-x264-static-1
 
       - name: FFmpeg, static and minimal
         if: steps.ffmpeg.outputs.cache-hit != 'true'
         run: |
+          # x264 (GPL-2.0-or-later, as Luch is GPL-3.0-or-later), static, into the same prefix FFmpeg's pkg-config reads.
+          git clone --depth 1 --branch stable https://code.videolan.org/videolan/x264.git
+          (cd x264 && ./configure --prefix="$GITHUB_WORKSPACE/ffmpeg-static" --enable-static --enable-pic \
+            --disable-cli --disable-opencl && make -j"$(nproc)" install)
           curl -fsSL "https://ffmpeg.org/releases/ffmpeg-$FFMPEG.tar.xz" | tar xJ
           cd "ffmpeg-$FFMPEG"
           ./configure --prefix="$GITHUB_WORKSPACE/ffmpeg-static" --enable-static --disable-shared --enable-pic \
             --disable-doc --disable-programs --disable-network --disable-x86asm --disable-everything \
-            --disable-autodetect --enable-vaapi --enable-libdrm \
-            --enable-encoder=h264_vaapi,hevc_vaapi,av1_vaapi,aac
+            --disable-autodetect --enable-vaapi --enable-libdrm --enable-gpl --enable-libx264 \
+            --pkg-config-flags=--static --enable-encoder=h264_vaapi,hevc_vaapi,av1_vaapi,aac,libx264
           make -j"$(nproc)" install
 
       - uses: dtolnay/rust-toolchain@stable
@@ -78,6 +83,12 @@ jobs:
         run: |
           for b in luchd luch-kms; do
             if objdump -p "target/release/$b" | grep -E 'NEEDED +lib(avcodec|avutil)'; then exit 1; fi
+          done
+
+      - name: The release encodes H.264 on the processor (x264) when no VA-API encoder starts
+        run: |
+          for b in luchd luch-kms; do
+            nm "target/release/$b" | grep -q ff_libx264_encoder || { echo "$b has no libx264"; exit 1; }
           done
 
       - name: Package
