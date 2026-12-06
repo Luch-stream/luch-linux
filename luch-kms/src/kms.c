@@ -187,16 +187,24 @@ static EGLImage egl_import(EGLDisplay d, int fd, uint32_t fourcc, int w, int h, 
     return img;
 }
 
-static GLuint shader(GLenum type, const char *src) {
+/// A compiled shader, or 0 with the compiler's words in `why`.
+static GLuint shader(GLenum type, const char *src, char *why, size_t n) {
     GLuint s = glCreateShader(type);
     glShaderSource(s, 1, &src, NULL);
     glCompileShader(s);
     GLint ok; glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
-    if (!ok) { char log[1024]; glGetShaderInfoLog(s, sizeof log, NULL, log); DIE("shader: %s", log); }
+    if (!ok) {
+        char log[512] = "";
+        glGetShaderInfoLog(s, sizeof log, NULL, log);
+        snprintf(why, n, "shader: %s", log[0] ? log : "no log");
+        glDeleteShader(s);
+        return 0;
+    }
     return s;
 }
 
-static GLuint program(const char *frag) {
+/// A linked program of the vertex shader below and `frag`, or 0 with the compiler's or the linker's words in `why`.
+static GLuint program(const char *frag, char *why, size_t n) {
     // rot: how the picture lies in the scanout buffer (see upright_turns); uv is turned so the output stands upright.
     // In both the buffer and the output, y = 0 is the first row (the top of the picture).
     static const char *vs =
@@ -205,12 +213,21 @@ static GLuint program(const char *frag) {
         "void main() { vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));\n"
         "  uv = rot == 1 ? vec2(p.y, 1.0 - p.x) : rot == 2 ? vec2(1.0 - p.x, 1.0 - p.y) : rot == 3 ? vec2(1.0 - p.y, p.x) : p;\n"
         "  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0); }\n";
+    GLuint v = shader(GL_VERTEX_SHADER, vs, why, n), f = v ? shader(GL_FRAGMENT_SHADER, frag, why, n) : 0;
+    if (!f) { if (v) glDeleteShader(v); return 0; }
     GLuint p = glCreateProgram();
-    glAttachShader(p, shader(GL_VERTEX_SHADER, vs));
-    glAttachShader(p, shader(GL_FRAGMENT_SHADER, frag));
+    glAttachShader(p, v);
+    glAttachShader(p, f);
     glLinkProgram(p);
+    glDeleteShader(v); glDeleteShader(f); // freed with the program
     GLint ok; glGetProgramiv(p, GL_LINK_STATUS, &ok);
-    if (!ok) DIE("link failed");
+    if (!ok) {
+        char log[512] = "";
+        glGetProgramInfoLog(p, sizeof log, NULL, log);
+        snprintf(why, n, "link: %s", log[0] ? log : "no log");
+        glDeleteProgram(p);
+        return 0;
+    }
     return p;
 }
 
@@ -220,8 +237,10 @@ static GLuint program(const char *frag) {
 // 1 coverage, 2 none).
 #define MAX_LAYERS 6 // Intel's displays have up to five planes besides the cursor
 #define MAX_PLANES 16 // that can show on one screen
-#define FRAG_HEAD "#version 300 es\n#extension GL_OES_EGL_image_external_essl3 : require\nprecision highp float;\n" \
-                  "uniform samplerExternalOES l0, l1, l2, l3, l4, l5; uniform vec4 dst[6], area[6]; uniform int layers;\n" \
+// The layers' samplers and px_at, which blends them, are written for the number of layers the driver links
+// (frag_source): six external samplers and the cursor's are more than some drivers have units for (LUCH-3A).
+#define FRAG_TOP "#version 300 es\n#extension GL_OES_EGL_image_external_essl3 : require\nprecision highp float;\n"
+#define FRAG_HEAD "uniform vec4 dst[6], area[6]; uniform int layers;\n" \
                   "uniform vec2 how[6];\n" \
                   "uniform samplerExternalOES cur; uniform vec4 crect; uniform bool has_cur; uniform int taps;\n" \
                   "in vec2 uv; out vec4 o;\n" \
@@ -231,8 +250,7 @@ static GLuint program(const char *frag) {
                   "  vec4 k = texture(t, area[i].xy + q * area[i].zw);\n" \
                   "  if (how[i].y > 1.5) k.a = 1.0; else if (how[i].y > 0.5) k.rgb *= k.a;\n" \
                   "  k *= how[i].x; return k.rgb + c * (1.0 - k.a); }\n" \
-                  "vec3 px_at(vec2 p) { vec3 c = over(over(over(vec3(0.0), l0, 0, p), l1, 1, p), l2, 2, p);\n" \
-                  "  c = over(over(over(c, l3, 3, p), l4, 4, p), l5, 5, p);\n" \
+                  "vec3 px_at(vec2 p) { vec3 c = blend(p);\n" \
                   "  if (has_cur) { vec2 q = (p - crect.xy) / crect.zw;\n" \
                   "    if (all(greaterThanEqual(q, vec2(0.0))) && all(lessThan(q, vec2(1.0)))) {\n" \
                   "      vec4 k = texture(cur, q); c = k.rgb + c * (1.0 - k.a); } }\n" \
@@ -252,6 +270,49 @@ static const char *FRAG_UV = FRAG_HEAD
     "  float u = dot(c, vec3(-0.1146, -0.3854, 0.5)) * (224.0/255.0) + 128.0/255.0;\n"
     "  float v = dot(c, vec3(0.5, -0.4542, -0.0458)) * (224.0/255.0) + 128.0/255.0;\n"
     "  o = vec4(u, v, 0.0, 1.0); }\n";
+
+/// The layers the shaders blend, at most MAX_LAYERS: fewer when a driver cannot link that many samplers.
+static int max_layers = MAX_LAYERS;
+
+/// A fragment shader of `body` (FRAG_Y or FRAG_UV) blending `n` layers: their samplers l0.. and blend(), which lays
+/// them over black bottom up. malloc'ed.
+static char *frag_source(const char *body, int n) {
+    size_t cap = strlen(FRAG_TOP) + strlen(body) + 1024;
+    char *src = malloc(cap);
+    if (!src) DIE("out of memory");
+    size_t at = (size_t)snprintf(src, cap, "%suniform samplerExternalOES", FRAG_TOP);
+    for (int i = 0; i < n; i++) at += (size_t)snprintf(src + at, cap - at, "%s l%d", i ? "," : "", i);
+    at += (size_t)snprintf(src + at, cap - at, ";\nvec3 blend(vec2 p);\n%s\nvec3 blend(vec2 p) { vec3 c = vec3(0.0);", body);
+    for (int i = 0; i < n; i++) at += (size_t)snprintf(src + at, cap - at, " c = over(c, l%d, %d, p);", i, i);
+    snprintf(src + at, cap - at, " return c; }\n");
+    return src;
+}
+
+/// The Y and UV programs, with as many layers as the driver links: six, else three, else one (the cursor's sampler
+/// is one more). Neither linking even with one layer stops luch-kms, with the linker's words and the GPU's name.
+static void programs(GLuint progs[2]) {
+    static const int tries[] = {MAX_LAYERS, 3, 1};
+    char why[512] = "";
+    for (size_t t = 0; t < sizeof tries / sizeof *tries; t++) {
+        max_layers = tries[t];
+        const char *bodies[2] = {FRAG_Y, FRAG_UV};
+        for (int i = 0; i < 2; i++) {
+            char *src = frag_source(bodies[i], max_layers);
+            progs[i] = program(src, why, sizeof why);
+            free(src);
+            if (!progs[i]) break;
+        }
+        if (progs[0] && progs[1]) {
+            if (max_layers < MAX_LAYERS) fprintf(stderr, "luch-kms: the shaders blend at most %d plane(s) on this GPU\n", max_layers);
+            return;
+        }
+        if (progs[0]) glDeleteProgram(progs[0]);
+        progs[0] = progs[1] = 0;
+        fprintf(stderr, "luch-kms: the shaders with %d layer(s) do not build: %s\n", max_layers, why);
+    }
+    DIE("link failed: %s (GL_RENDERER %s, GL_VERSION %s)", why, (const char *)glGetString(GL_RENDERER),
+        (const char *)glGetString(GL_VERSION));
+}
 
 // ---------- caches ----------
 
@@ -681,17 +742,16 @@ int luch_kms_main(int argc, char **argv) {
     int turns = upright_turns(card, plane, crtc);
 
     EGLDisplay egl = egl_init(render);
-    GLuint prog_y = program(FRAG_Y), prog_uv = program(FRAG_UV);
-    GLuint progs[2] = { prog_y, prog_uv };
+    GLuint progs[2];
+    programs(progs);
     for (int i = 0; i < 2; i++) {
         glUseProgram(progs[i]);
-        glUniform1i(glGetUniformLocation(progs[i], "l0"), 0);
-        glUniform1i(glGetUniformLocation(progs[i], "l1"), 1);
-        glUniform1i(glGetUniformLocation(progs[i], "l2"), 2);
-        glUniform1i(glGetUniformLocation(progs[i], "l3"), 3);
-        glUniform1i(glGetUniformLocation(progs[i], "l4"), 4);
-        glUniform1i(glGetUniformLocation(progs[i], "l5"), 5);
-        glUniform1i(glGetUniformLocation(progs[i], "cur"), MAX_LAYERS);
+        for (int l = 0; l < max_layers; l++) {
+            char name[16];
+            snprintf(name, sizeof name, "l%d", l);
+            glUniform1i(glGetUniformLocation(progs[i], name), l);
+        }
+        glUniform1i(glGetUniformLocation(progs[i], "cur"), max_layers);
         glUniform1i(glGetUniformLocation(progs[i], "rot"), turns);
     }
 
@@ -800,6 +860,7 @@ int luch_kms_main(int argc, char **argv) {
                 read_mode(card, crtc, &screen_w, &screen_h); // the resolution may change during a show
                 memset(layers, 0, sizeof layers);
                 count = read_layers(card, crtc, planes, n_planes, fbs, layers);
+                if (count > max_layers) count = max_layers; // the bottom ones: the screen itself first
                 memcpy(read_fbs, fbs, sizeof fbs); read_at = t0;
             }
         } else {
@@ -867,7 +928,7 @@ int luch_kms_main(int argc, char **argv) {
         for (int i = 0; i < shown; i++) {
             glActiveTexture(GL_TEXTURE0 + i); glBindTexture(GL_TEXTURE_EXTERNAL_OES, sources[i]->tex);
         }
-        if (cs) { glActiveTexture(GL_TEXTURE0 + MAX_LAYERS); glBindTexture(GL_TEXTURE_EXTERNAL_OES, cs->tex); }
+        if (cs) { glActiveTexture(GL_TEXTURE0 + max_layers); glBindTexture(GL_TEXTURE_EXTERNAL_OES, cs->tex); }
         // Cursor rectangle on the picture, in 0..1; CRTC_W/H is the plane size (the cursor buffer is cropped to it).
         float rect[4] = { (float)cur.x / sw, (float)cur.y / sh, (float)(cur.w ? cur.w : cw) / sw, (float)(cur.h ? cur.h : ch) / sh };
         for (int i = 0; i < 2; i++) {
@@ -898,9 +959,9 @@ int luch_kms_main(int argc, char **argv) {
             memcpy(t->geo, geo, sizeof geo);
         }
         glBindFramebuffer(GL_FRAMEBUFFER, t->fbo[0]); glViewport(ox, oy, dw, dh);
-        glUseProgram(prog_y); glDrawArrays(GL_TRIANGLES, 0, 3);
+        glUseProgram(progs[0]); glDrawArrays(GL_TRIANGLES, 0, 3);
         glBindFramebuffer(GL_FRAMEBUFFER, t->fbo[1]); glViewport(ox / 2, oy / 2, dw / 2, dh / 2);
-        glUseProgram(prog_uv); glDrawArrays(GL_TRIANGLES, 0, 3);
+        glUseProgram(progs[1]); glDrawArrays(GL_TRIANGLES, 0, 3);
         glFinish(); // ponytail: CPU wait for the GPU; an EGL native fence would let VA wait on the GPU instead
         if (software) read_software_frame(t, f, W, H);
         int64_t t2 = mono_us();
