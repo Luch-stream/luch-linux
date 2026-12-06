@@ -3115,10 +3115,11 @@ fn wire(
                     }
                     let (pts, lat) = timing(s, buf.pts());
                     let map = buf.map_readable().map_err(|_| gst::FlowError::Error)?;
-                    video.send_frame(&map, if key { F_IDR } else { 0 }, pts, lat);
+                    // Started before it goes: what the receiver sees has begun (ladder.rs).
                     if key {
                         started.keyframe();
                     }
+                    video.send_frame(&map, if key { F_IDR } else { 0 }, pts, lat);
                     Ok(gst::FlowSuccess::Ok)
                 })
                 .build(),
@@ -3191,10 +3192,10 @@ fn wire(
                             nh.store(true, Ordering::Relaxed); // receiver may have (re)started its audio decoder
                         }
                         let (_, lat) = timing(s, pts_rt); // capture -> encoded, measured after encode
-                        video.send_frame(bytes, if idr { F_IDR } else { 0 }, pts, lat);
                         if idr {
                             started.keyframe();
                         }
+                        video.send_frame(bytes, if idr { F_IDR } else { 0 }, pts, lat);
                     };
                     let enc = enc.as_mut().unwrap();
                     let r = match &frame {
@@ -3835,15 +3836,17 @@ impl Grabber {
                 if idr {
                     need_head.store(true, Ordering::Relaxed);
                 }
+                if idr {
+                    // The rung has started (ladder.rs), told before the frame goes: once the receiver has it, the
+                    // show has begun.
+                    started.keyframe();
+                }
                 video.send_frame(
                     &buf,
                     if idr { F_IDR } else { 0 },
                     cap.saturating_sub(base),
                     lat,
                 );
-                if idr {
-                    started.keyframe(); // the rung has started (ladder.rs)
-                }
                 k.kick(); // a request the cooldown held back
             };
             if !ours.load(Ordering::SeqCst) {
