@@ -712,6 +712,8 @@ fn restore_audio_state(prev: &str, module: &str) {
 struct LocalMute {
     prev: String,
     module: String,
+    /// The loopback that plays the null sink's sound on `prev` (MuteStep::HearHere).
+    hear: Option<String>,
 }
 
 impl LocalMute {
@@ -734,6 +736,7 @@ impl LocalMute {
         let mute = LocalMute {
             prev: prev.clone(),
             module: module.clone(),
+            hear: None,
         };
         if let Ok(d) = crate::config_dir() {
             let _ = std::fs::write(d.join("restore-audio"), format!("{prev} {module}"));
@@ -752,6 +755,7 @@ impl LocalMute {
 
 impl Drop for LocalMute {
     fn drop(&mut self) {
+        self.hear_here(false);
         restore_audio_state(&self.prev, &self.module);
         if let Ok(d) = crate::config_dir() {
             let _ = std::fs::remove_file(d.join("restore-audio"));
@@ -760,6 +764,31 @@ impl Drop for LocalMute {
 }
 
 impl LocalMute {
+    /// The null sink's sound played on this computer's output too (`on`), through a loopback, or no longer.
+    fn hear_here(&mut self, on: bool) {
+        match (on, self.hear.take()) {
+            (true, None) => {
+                self.hear = pactl(&[
+                    "load-module",
+                    "module-loopback",
+                    &format!("source={CAST_SINK}.monitor"),
+                    &format!("sink={}", self.prev),
+                    "latency_msec=40",
+                    "source_dont_move=true",
+                    "sink_dont_move=true",
+                ]);
+                eprintln!(
+                    "[luchd] sound: played here too, through {CAST_SINK} (the show records it: it stays until the show ends)"
+                );
+            }
+            (true, Some(m)) => self.hear = Some(m),
+            (false, Some(m)) => {
+                let _ = pactl(&["unload-module", &m]);
+            }
+            (false, None) => {}
+        }
+    }
+
     /// The person chose another output while this computer plays in step (the sound menu): that output is the one
     /// played to from now on, and is put back at the end; the null sink is the default again and its streams on it.
     fn follow_choice(&mut self) {
@@ -793,6 +822,33 @@ impl LocalMute {
 
 static MUTE: std::sync::Mutex<Option<LocalMute>> = std::sync::Mutex::new(None);
 
+/// What the shared mute does when sessions start or end or a setting changes.
+#[derive(Debug, PartialEq)]
+enum MuteStep {
+    /// As it is (and not heard here, when the null sink is there).
+    Nothing,
+    /// The null sink made the default.
+    Make,
+    /// The null sink unloaded, the output back.
+    Unload,
+    /// The null sink stays, as a show records it; its sound is played on this computer's output too.
+    HearHere,
+}
+
+/// `active`: a session runs; `recording`: a show records the computer's sound already (a setting changed mid-show,
+/// or another session starts or ends); `made`: the null sink is there; `wanted`: the settings want the sound through
+/// it. The sink a show records is never unloaded under it: pulsesrc's stream would end, and the show with it
+/// (LUCH-3I). Nor made under it: the show goes on recording the output, whose sound would have moved away.
+fn mute_step(active: bool, recording: bool, made: bool, wanted: bool) -> MuteStep {
+    match (active, recording, made, wanted) {
+        (false, _, true, _) => MuteStep::Unload,
+        (true, true, true, false) => MuteStep::HearHere,
+        (true, false, true, false) => MuteStep::Unload,
+        (true, false, false, true) => MuteStep::Make,
+        _ => MuteStep::Nothing,
+    }
+}
+
 /// Whether a group plays with this computer in step now (a group session runs and the setting is on).
 fn in_step_wanted() -> bool {
     IN_STEP_SESSIONS.load(Ordering::SeqCst) > 0 && crate::in_step::on()
@@ -802,16 +858,33 @@ fn in_step_wanted() -> bool {
 /// sink, played here by the group's own branch, while a group plays with this computer in step.
 /// Called when a session starts or ends and when the setting changes. One shared mute, so with
 /// several sessions at once the sender is silent as long as any of them runs.
-pub fn sync_mute(session_active: bool) {
+///
+/// `recording`: a show records the computer's sound already (the setting changed mid-show, or another session starts
+/// or ends): the null sink it records is then kept, and a change waits for the next show (mute_step).
+pub fn sync_mute(session_active: bool, recording: bool) {
     let mut m = MUTE.lock().unwrap();
-    if session_active && (!local_audio() || in_step_wanted()) {
-        if m.is_none() {
-            *m = LocalMute::new();
+    let wanted = !local_audio() || in_step_wanted();
+    match mute_step(session_active, recording, m.is_some(), wanted) {
+        MuteStep::Make => *m = LocalMute::new(),
+        MuteStep::Unload => {
+            // The branch must be quiet before its output is the one recorded again.
+            crate::in_step::silence_all();
+            *m = None;
         }
-    } else {
-        // The branch must be quiet before its output is the one recorded again.
-        crate::in_step::silence_all();
-        *m = None;
+        MuteStep::HearHere => {
+            crate::in_step::silence_all();
+            if let Some(mute) = m.as_mut() {
+                mute.hear_here(true);
+            }
+        }
+        MuteStep::Nothing => {
+            if let Some(mute) = m.as_mut().filter(|_| wanted) {
+                mute.hear_here(false);
+            }
+            if session_active && recording && m.is_none() && wanted {
+                eprintln!("[luchd] sound: the show records this computer's output; the change applies from the next show");
+            }
+        }
     }
 }
 
@@ -913,11 +986,11 @@ pub(crate) struct MuteSession {
 
 impl MuteSession {
     pub(crate) fn start(group: bool) -> Self {
-        MUTE_SESSIONS.fetch_add(1, Ordering::SeqCst);
+        let before = MUTE_SESSIONS.fetch_add(1, Ordering::SeqCst);
         if group {
             IN_STEP_SESSIONS.fetch_add(1, Ordering::SeqCst);
         }
-        sync_mute(true);
+        sync_mute(true, before > 0);
         MuteSession { group }
     }
 }
@@ -927,7 +1000,8 @@ impl Drop for MuteSession {
         if self.group {
             IN_STEP_SESSIONS.fetch_sub(1, Ordering::SeqCst);
         }
-        sync_mute(MUTE_SESSIONS.fetch_sub(1, Ordering::SeqCst) > 1);
+        let others = MUTE_SESSIONS.fetch_sub(1, Ordering::SeqCst) > 1;
+        sync_mute(others, others);
     }
 }
 
@@ -2125,10 +2199,13 @@ fn pipeline(
              bitrate-type=cbr"
         )
     };
-    let capture = match tone {
-        Some(t) => t.source(),
-        None => sound_capture(),
-    };
+    let capture = named_first(
+        &match tone {
+            Some(t) => t.source(),
+            None => sound_capture(),
+        },
+        SOUND_ELEMENT,
+    );
     let desc = format!(
         "{video} {capture} ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 {tee}\
            {encode} ! appsink name=a sync=false"
@@ -2275,6 +2352,50 @@ fn play_capture<R>(
         }
     }
     Err(last)
+}
+
+/// What a show does about an error on its pipeline's bus.
+#[derive(Debug, PartialEq)]
+enum OnError {
+    /// The show ends, for this reason.
+    Ends(String),
+    /// The sound's capture failed (pipewire-pulse restarted, the sink it recorded went away): the sound is started
+    /// again, or the picture goes on without it.
+    Sound,
+}
+
+/// The name of the element that records the sound in a show's pipeline.
+const SOUND_ELEMENT: &str = "luch_sound";
+
+/// `err` from a show's pipeline: one of its sound's capture leaves the picture alone (LUCH-3I); any other ends the
+/// show.
+fn on_error(err: &gst::message::Error) -> OnError {
+    if err.src().is_some_and(|s| s.name() == SOUND_ELEMENT) {
+        OnError::Sound
+    } else {
+        OnError::Ends(pipeline_error(err))
+    }
+}
+
+/// The sound's capture of a playing show started again (a new connection to the sound server); false when it
+/// does not start, which leaves it stopped.
+fn restart_sound(p: &gst::Pipeline) -> bool {
+    let Some(snd) = p.by_name(SOUND_ELEMENT) else {
+        return false;
+    };
+    let _ = snd.set_state(gst::State::Null);
+    snd.sync_state_with_parent().is_ok() || {
+        let _ = snd.set_state(gst::State::Null);
+        false
+    }
+}
+
+/// `desc`'s first element given `name` (a description that starts with an element and its properties).
+fn named_first(desc: &str, name: &str) -> String {
+    match desc.split_once(' ') {
+        Some((element, rest)) => format!("{element} name={name} {rest}"),
+        None => format!("{desc} name={name}"),
+    }
 }
 
 /// A capture pipeline's error in words: pipewiresrc's "target not found" is the portal's stream gone (LUCH-19).
@@ -3881,6 +4002,7 @@ pub async fn run(
 
     let mut bus = p.bus().unwrap().stream();
     let mut restarts = Restarts::default();
+    let mut sound_restarts = Restarts::default();
     let mut second = tokio::time::interval(Duration::from_secs(1));
     let (mut rtt, mut rx_stats) = (Value::Null, Value::Null);
     let (mut last_frames, mut last_bytes, mut last_lat) = (0u64, 0u64, 0u64);
@@ -4206,7 +4328,7 @@ pub async fn run(
             }
             msg = bus.next() => match msg.as_ref().map(|m| m.view()) {
                 Some(gst::MessageView::Error(err))
-                    if !t.kms && gs.is_none() && format_lost(err) && restarts.allow(std::time::Instant::now()) =>
+                    if !t.kms && gs.is_none() && format_lost(err) && on_error(err) != OnError::Sound && restarts.allow(std::time::Instant::now()) =>
                 {
                     // The portal's stream changed its format (a window resized, an on-screen keyboard came up) and
                     // pipewiresrc did not agree on the new one: the same stream, started again, negotiates afresh.
@@ -4243,6 +4365,16 @@ pub async fn run(
                             let e = restarted.err().map(|e| e.to_string()).unwrap_or_default();
                             break Err(format!("{lost}; restart: {e}"));
                         }
+                    }
+                }
+                Some(gst::MessageView::Error(err)) if on_error(err) == OnError::Sound => {
+                    // The picture goes on. The sound is started again a few times; meanwhile, and for good after
+                    // that, the receivers get silence in its place (keep_even), so their playout keeps its timing.
+                    let e = format!("{} ({:?})", err.error(), err.debug());
+                    if sound_restarts.allow(std::time::Instant::now()) && restart_sound(&p) {
+                        eprintln!("[luchd] {}: the sound's capture failed ({e}); started it again", t.name);
+                    } else {
+                        eprintln!("[luchd] {}: the sound's capture failed ({e}); the picture goes on without sound", t.name);
                     }
                 }
                 Some(gst::MessageView::Error(err)) => {
@@ -4529,6 +4661,90 @@ mod tests {
         assert_eq!(after_format_lost(true, true), AfterLoss::Plays);
         assert_eq!(after_format_lost(false, false), AfterLoss::InMemory);
         assert_eq!(after_format_lost(false, true), AfterLoss::Ends);
+    }
+
+    /// LUCH-3I/3J/3K: "Disconnected: Connection terminated" from pulsesrc ended three shows in a row. Turning "play
+    /// the sound here too" on mid-show unloaded the null sink the show was recording; now the sink stays while a show
+    /// records it, and this computer hears it through a loopback; one turned off mid-show waits for the next show.
+    #[test]
+    fn a_sink_being_recorded_is_never_unloaded_mid_show() {
+        // Starting or ending sessions, as before.
+        assert_eq!(mute_step(true, false, false, true), MuteStep::Make);
+        assert_eq!(mute_step(false, false, true, true), MuteStep::Unload);
+        assert_eq!(mute_step(true, false, true, false), MuteStep::Unload);
+        // A setting changed while a show records the null sink.
+        assert_eq!(mute_step(true, true, true, false), MuteStep::HearHere);
+        assert_eq!(mute_step(true, true, true, true), MuteStep::Nothing);
+        assert_eq!(mute_step(true, true, false, true), MuteStep::Nothing);
+    }
+
+    /// LUCH-3I/3J/3K: an error of the sound's capture ended the picture too. It restarts the sound alone; the
+    /// picture's errors still end the show.
+    #[test]
+    fn a_sound_capture_error_does_not_end_the_picture() {
+        gst::init().unwrap();
+        let err = |name: &str, text: &str| {
+            let src = gst::ElementFactory::make("fakesrc")
+                .name(name)
+                .build()
+                .unwrap();
+            gst::message::Error::builder_from_error(gst::glib::Error::new(
+                gst::ResourceError::Failed,
+                text,
+            ))
+            .src(&src)
+            .debug("../ext/pulse/pulsesrc.c(1010): gst_pulsesrc_stream_state_changed ()")
+            .build()
+        };
+        let sound = err(SOUND_ELEMENT, "Disconnected: Connection terminated");
+        let gst::MessageView::Error(e) = sound.view() else {
+            unreachable!()
+        };
+        assert_eq!(on_error(e), OnError::Sound);
+        let picture = err("pipewiresrc0", "stream error: target not found");
+        let gst::MessageView::Error(e) = picture.view() else {
+            unreachable!()
+        };
+        assert!(matches!(on_error(e), OnError::Ends(_)));
+        // The sound's element in a show's pipeline goes by that name.
+        let tone = Tone {
+            freq: 440.0,
+            drift_ppm: 0.0,
+        };
+        for pcm in [true, false] {
+            let p = pipeline(
+                None,
+                Size::default(),
+                false,
+                false,
+                false,
+                SoundIn {
+                    pcm,
+                    tone: Some(tone),
+                },
+                false,
+            )
+            .unwrap();
+            assert!(p.by_name(SOUND_ELEMENT).is_some());
+            if pcm {
+                continue;
+            }
+            // Started again in a playing pipeline, it delivers again.
+            let a = p
+                .by_name("a")
+                .unwrap()
+                .downcast::<gst_app::AppSink>()
+                .unwrap();
+            p.set_state(gst::State::Playing).unwrap();
+            let pull = || a.try_pull_sample(gst::ClockTime::from_seconds(2)).is_some();
+            assert!(pull());
+            assert!(restart_sound(&p));
+            for _ in 0..20 {
+                let _ = a.try_pull_sample(gst::ClockTime::ZERO);
+            }
+            assert!(pull());
+            p.set_state(gst::State::Null).unwrap();
+        }
     }
 
     #[test]

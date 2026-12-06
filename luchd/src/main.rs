@@ -1414,7 +1414,7 @@ impl Luch {
     async fn set_local_audio(&self, on: bool) {
         mirror::set_local_audio(on);
         let active = !self.st.lock().await.mirrors.is_empty();
-        mirror::sync_mute(active);
+        mirror::sync_mute(active, active);
     }
 
     /// "This computer plays in step": while a group plays, this computer's own sound plays as late as the receivers
@@ -1429,7 +1429,7 @@ impl Luch {
     async fn set_local_in_step(&self, on: bool) {
         in_step::set(on);
         let active = !self.st.lock().await.mirrors.is_empty();
-        mirror::sync_mute(active);
+        mirror::sync_mute(active, active);
     }
 
     /// "Watch the TV's heat and battery": the next start asks the receiver for its heat badge (PROTOCOL.md 5).
