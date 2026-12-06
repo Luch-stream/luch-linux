@@ -2985,7 +2985,8 @@ fn timing(sink: &gst_app::AppSink, pts: Option<gst::ClockTime>) -> (u64, u16) {
     (pts.useconds(), lat.min(u16::MAX as u64) as u16)
 }
 
-/// A picture for the encoder of `wire`.
+/// A picture for the encoder of `wire`: made and taken at once, one at a time, so the mapped frame stays unboxed.
+#[allow(clippy::large_enum_variant)]
 enum Frame {
     Dmabuf(crate::enc::Nv12Dmabuf),
     Memory(gstreamer_video::VideoFrame<gstreamer_video::video_frame::Readable>),
@@ -3735,7 +3736,7 @@ type KmsIo = (
 /// line into luchd's log and kept for the words of its end.
 fn kms_child(exe: &std::path::Path, args: &[&str]) -> Result<KmsIo, String> {
     use std::process::{Command, Stdio};
-    let mut child = Command::new(&exe)
+    let mut child = Command::new(exe)
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
