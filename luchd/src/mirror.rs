@@ -2764,8 +2764,81 @@ impl KmsKick {
 }
 
 enum GrabberKind {
-    Child(std::process::Child),
+    Child(Arc<KmsChild>),
     Socket(std::os::unix::net::UnixStream),
+}
+
+/// luch-kms as a child: the process, and the last lines it wrote on stderr (each also goes to luchd's log), which
+/// say why it went when it went without its last words (a crash in a driver).
+struct KmsChild {
+    process: Mutex<std::process::Child>,
+    said: Arc<Mutex<std::collections::VecDeque<String>>>,
+    /// Set when its stderr closed: every line it wrote is in `said`.
+    done: Arc<AtomicBool>,
+}
+
+/// Lines of luch-kms' stderr kept for the words of its end.
+const KMS_LINES: usize = 12;
+
+impl KmsChild {
+    /// How the child ended (waited for up to a second: its stdout can close a moment before it is gone) and its last
+    /// lines, as words to add to why its stream stopped.
+    fn epitaph(&self) -> String {
+        let until = std::time::Instant::now() + Duration::from_secs(1);
+        let status = loop {
+            match self.process.lock().unwrap().try_wait() {
+                Ok(Some(s)) => break Some(s),
+                Ok(None) if std::time::Instant::now() < until => {}
+                _ => break None,
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        while !self.done.load(Ordering::SeqCst) && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let said: Vec<String> = self.said.lock().unwrap().iter().cloned().collect();
+        kms_epitaph(status, &said)
+    }
+}
+
+/// `; it was killed by SIGSEGV; its last lines: …`, from how luch-kms ended (None: still running) and what it said.
+fn kms_epitaph(status: Option<std::process::ExitStatus>, said: &[String]) -> String {
+    use std::os::unix::process::ExitStatusExt;
+    let how = match status {
+        None => "it was still running".to_string(),
+        Some(s) => match (s.code(), s.signal()) {
+            (Some(c), _) => format!("it exited with status {c}"),
+            (None, Some(n)) => format!(
+                "it was killed by {}{}",
+                signal_name(n),
+                if s.core_dumped() {
+                    " (core dumped)"
+                } else {
+                    ""
+                }
+            ),
+            _ => format!("it ended ({s})"),
+        },
+    };
+    if said.is_empty() {
+        format!("; {how}, saying nothing")
+    } else {
+        format!("; {how}; its last lines: {}", said.join(" | "))
+    }
+}
+
+fn signal_name(n: i32) -> String {
+    match n {
+        libc::SIGABRT => "SIGABRT".into(),
+        libc::SIGBUS => "SIGBUS".into(),
+        libc::SIGFPE => "SIGFPE".into(),
+        libc::SIGILL => "SIGILL".into(),
+        libc::SIGKILL => "SIGKILL".into(),
+        libc::SIGSEGV => "SIGSEGV".into(),
+        libc::SIGTERM => "SIGTERM".into(),
+        libc::SIGPIPE => "SIGPIPE".into(),
+        n => format!("signal {n}"),
+    }
 }
 
 impl Grabber {
@@ -2778,8 +2851,9 @@ impl Grabber {
         self.stopping.store(true, Ordering::SeqCst);
         match &mut self.kind {
             GrabberKind::Child(c) => {
-                let _ = c.kill();
-                let _ = c.wait();
+                let mut p = c.process.lock().unwrap();
+                let _ = p.kill();
+                let _ = p.wait();
             }
             GrabberKind::Socket(s) => {
                 let _ = s.shutdown(std::net::Shutdown::Both);
@@ -2866,8 +2940,7 @@ fn spawn_kms(
     idr: Arc<IdrGate>,
     dead: mpsc::UnboundedSender<String>,
 ) -> Result<Grabber, String> {
-    use std::io::{Read, Write};
-    use std::process::{Command, Stdio};
+    use std::io::Write;
     let (size, kbps) = (pic.size, pic.kbps);
     let mut opts = format!(
         "--size {}x{} --fps {FPS} --kbps {kbps} --codec {}",
@@ -2881,8 +2954,7 @@ fn spawn_kms(
     if pic.steady {
         opts += &format!(" --keepalive-ms {} --max-fps {FPS}", keepalive_ms(true));
     }
-    type Io = (GrabberKind, Box<dyn Read + Send>, Box<dyn Write + Send>);
-    let (kind, out, to): Io =
+    let (kind, out, to): KmsIo =
         match kms_socket().and_then(|p| std::os::unix::net::UnixStream::connect(p).ok()) {
             Some(mut s) => {
                 writeln!(s, "{opts}").map_err(|e| format!("luch-kms socket: {e}"))?;
@@ -2892,14 +2964,8 @@ fn spawn_kms(
             }
             None => {
                 let exe = kms_exe();
-                let mut child = Command::new(&exe)
-                    .args(opts.split(' '))
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .spawn()
-                    .map_err(|e| format!("{}: {e}", exe.display()))?;
-                let (out, to) = (child.stdout.take().unwrap(), child.stdin.take().unwrap());
-                (GrabberKind::Child(child), Box::new(out), Box::new(to))
+                let args: Vec<&str> = opts.split(' ').collect();
+                kms_child(&exe, &args)?
             }
         };
     let kick = Arc::new(KmsKick {
@@ -2909,6 +2975,56 @@ fn spawn_kms(
     Ok(Grabber::reading(
         kind, out, video, need_head, pipeline, kick, dead,
     ))
+}
+
+/// What luch-kms' stream is read from and written to, as a child process.
+type KmsIo = (
+    GrabberKind,
+    Box<dyn std::io::Read + Send>,
+    Box<dyn std::io::Write + Send>,
+);
+
+/// luch-kms (`exe`) started as a child: its stdout the stream, its stdin the keyframe requests, its stderr read line by
+/// line into luchd's log and kept for the words of its end.
+fn kms_child(exe: &std::path::Path, args: &[&str]) -> Result<KmsIo, String> {
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(&exe)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("{}: {e}", exe.display()))?;
+    let (out, to) = (child.stdout.take().unwrap(), child.stdin.take().unwrap());
+    let (said, done) = (
+        Arc::<Mutex<std::collections::VecDeque<String>>>::default(),
+        Arc::new(AtomicBool::new(false)),
+    );
+    if let Some(err) = child.stderr.take() {
+        let (said, done) = (said.clone(), done.clone());
+        let _ = std::thread::Builder::new()
+            .name("luch-kms-stderr".into())
+            .spawn(move || {
+                use std::io::BufRead;
+                for line in std::io::BufReader::new(err).lines().map_while(Result::ok) {
+                    eprintln!("{line}");
+                    let mut s = said.lock().unwrap();
+                    if s.len() == KMS_LINES {
+                        s.pop_front();
+                    }
+                    s.push_back(line);
+                }
+                done.store(true, Ordering::SeqCst);
+            });
+    } else {
+        done.store(true, Ordering::SeqCst);
+    }
+    let child = Arc::new(KmsChild {
+        process: Mutex::new(child),
+        said,
+        done,
+    });
+    Ok((GrabberKind::Child(child), Box::new(out), Box::new(to)))
 }
 
 impl Grabber {
@@ -2925,11 +3041,22 @@ impl Grabber {
         let stopping = Arc::new(AtomicBool::new(false));
         let ours = stopping.clone();
         let k = kick.clone();
+        let child = match &kind {
+            GrabberKind::Child(c) => Some(c.clone()),
+            GrabberKind::Socket(_) => None,
+        };
         let reader = std::thread::spawn(move || {
             let mut hdr = [0u8; 13];
             let mut buf = Vec::new();
             let mut base: Option<u64> = None;
-            let stopped = |e: std::io::Error| format!("luch-kms stopped sending ({e})");
+            // Its stream ended without its last words: how it ended, and what it said before (LUCH-24).
+            let stopped = |e: std::io::Error| {
+                let end = match (&child, ours.load(Ordering::SeqCst)) {
+                    (Some(c), false) => c.epitaph(),
+                    _ => String::new(),
+                };
+                format!("luch-kms stopped sending ({e}){end}")
+            };
             let why = loop {
                 if let Err(e) = out.read_exact(&mut hdr) {
                     break stopped(e);
@@ -5523,6 +5650,64 @@ mod tests {
         .parse()
         .unwrap();
         assert_eq!(nv12_drm_formats(&filter).len(), 4);
+    }
+
+    /// LUCH-24: "luch-kms stopped sending (failed to fill whole buffer)" said nothing of why. A helper that crashes
+    /// mid-stream (here a shell killing itself with SIGSEGV after a line on stderr) is reported with how it ended and
+    /// its last lines.
+    #[test]
+    fn a_helper_that_crashed_is_reported_with_its_signal_and_last_lines() {
+        gst::init().unwrap();
+        let (_rx, d) = pair();
+        let video = Arc::new(Tx::udp(KIND_VIDEO, vec![d]));
+        let (kind, out, to) = kms_child(
+            std::path::Path::new("/bin/sh"),
+            &[
+                "-c",
+                "echo 'luch-kms: drawing the planes' >&2; kill -SEGV $$",
+            ],
+        )
+        .unwrap();
+        let kick = Arc::new(KmsKick {
+            idr: Arc::new(IdrGate::new(Duration::from_millis(100))),
+            to: Mutex::new(to),
+        });
+        let (dead, mut died) = mpsc::unbounded_channel();
+        let g = Grabber::reading(
+            kind,
+            out,
+            video,
+            Arc::new(AtomicBool::new(false)),
+            gst::Pipeline::new(),
+            kick,
+            dead,
+        );
+        let why = died.blocking_recv().unwrap();
+        assert!(why.starts_with("luch-kms stopped sending"), "{why}");
+        assert!(why.contains("killed by SIGSEGV"), "{why}");
+        assert!(why.contains("luch-kms: drawing the planes"), "{why}");
+        g.stop();
+    }
+
+    #[test]
+    fn a_helper_that_died_says_how_and_its_last_lines() {
+        use std::os::unix::process::ExitStatusExt;
+        let said = vec![
+            "luch-kms: render node /dev/dri/renderD128".to_string(),
+            "boom".to_string(),
+        ];
+        assert_eq!(
+            kms_epitaph(Some(std::process::ExitStatus::from_raw(libc::SIGSEGV | 0x80)), &said),
+            "; it was killed by SIGSEGV (core dumped); its last lines: luch-kms: render node /dev/dri/renderD128 | boom"
+        );
+        assert_eq!(
+            kms_epitaph(Some(std::process::ExitStatus::from_raw(1 << 8)), &[]),
+            "; it exited with status 1, saying nothing"
+        );
+        assert_eq!(
+            kms_epitaph(None, &[]),
+            "; it was still running, saying nothing"
+        );
     }
 
     /// A luch-kms frame on its stream: length, IDR flag, scanout time, then the bytes.
