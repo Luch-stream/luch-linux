@@ -2,8 +2,8 @@
 //!
 //! `luch-kms --serve SOCKET [--uid N]` runs it as a small root service instead (for a sandboxed luchd, e.g. in
 //! Flatpak, where file capabilities do not work): each connection to SOCKET sends one line of options
-//! (`--size WxH --fps N --kbps N --codec h264|hevc|av1`), then gets the same stream and control a child would
-//! (packets out, `k` in, end of connection quits). The socket belongs to `--uid` and is mode 0600.
+//! (`--size WxH --fps N --kbps N --codec h264|hevc|av1 [--encode cpu]`), then gets the same stream and control a
+//! child would (packets out, `k` in, end of connection quits). The socket belongs to `--uid` and is mode 0600.
 use std::ffi::{c_char, c_int, c_ulong, CString, OsStr, OsString};
 use std::io::Read;
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -55,6 +55,8 @@ fn options(line: &str) -> Option<Vec<String>> {
                 .is_some_and(|(w, h)| w.parse::<u32>().is_ok() && h.parse::<u32>().is_ok()),
             "--fps" | "--kbps" | "--keepalive-ms" | "--max-fps" => v.parse::<u32>().is_ok(),
             "--codec" => ["h264", "hevc", "av1"].contains(&v),
+            // H.264 on the CPU at once: luchd's last rung, after the GPU's encoders refused.
+            "--encode" => ["va", "cpu"].contains(&v),
             "--profile" => ["constrained_baseline", "main", "high"].contains(&v),
             _ => false,
         };
@@ -156,10 +158,12 @@ fn serve(path: &str, uid: Option<u32>) -> std::io::Result<()> {
 const USAGE: &str = "\
 luch-kms: the screen straight from KMS, encoded on the GPU or CPU, for luchd (it starts it; nothing to run by hand)
 
-usage: luch-kms [--size WxH] [--fps N] [--kbps N] [--codec h264|hevc|av1] [--profile NAME]
-                [--keepalive-ms N] [--max-fps N] [--bench]
+usage: luch-kms [--size WxH] [--fps N] [--kbps N] [--codec h264|hevc|av1] [--encode va|cpu]
+                [--profile NAME] [--keepalive-ms N] [--max-fps N] [--bench]
                                     packets on stdout, `k` on stdin for a key frame, EOF quits;
-                                    --bench: no packets, timing on stderr
+                                    --bench: no packets, timing on stderr;
+                                    an encoder that refuses exits with status 3,
+                                    its last words starting \"encoder refused: \"
        luch-kms --serve SOCKET [--uid N]
                                     the same for a sandboxed luchd, one client a connection (as root)
        luch-kms --version | --help";
@@ -368,5 +372,70 @@ mod tests {
             "only the grabber's options"
         );
         assert!(options("--size big").is_none());
+    }
+
+    /// luchd's last rung of the fast mode: H.264 on the CPU, asked for (an encoder on the GPU that opened and then
+    /// refused its first frames).
+    #[test]
+    fn a_client_may_ask_for_the_cpu() {
+        for way in ["va", "cpu"] {
+            let line = format!("--codec h264 --encode {way}");
+            assert_eq!(options(&line).unwrap().last().unwrap(), way);
+        }
+        assert!(options("--encode gpu").is_none());
+        assert_eq!(run(&["--codec", "h264", "--encode", "cpu"]), Run::Grab);
+    }
+
+    extern "C" {
+        fn luch_kms_encoder_refusal(
+            render: *const std::ffi::c_char,
+            codec: *const std::ffi::c_char,
+            cpu: std::ffi::c_int,
+            why: *mut std::ffi::c_char,
+            n: usize,
+        ) -> std::ffi::c_int;
+    }
+
+    /// Whether luch-kms' encoder opens on `render` (as it does for a show, at a small size), and its words if not.
+    fn refusal(render: &str, codec: &str, cpu: bool) -> Option<String> {
+        let (render, codec) = (
+            std::ffi::CString::new(render).unwrap(),
+            std::ffi::CString::new(codec).unwrap(),
+        );
+        let mut why = [0 as std::ffi::c_char; 256];
+        // SAFETY: valid C strings and a buffer of its length; the C side NUL-terminates it.
+        let r = unsafe {
+            luch_kms_encoder_refusal(
+                render.as_ptr(),
+                codec.as_ptr(),
+                cpu as std::ffi::c_int,
+                why.as_mut_ptr(),
+                why.len(),
+            )
+        };
+        // SAFETY: NUL-terminated by the C side (zeroed before).
+        (r != 0).then(|| {
+            unsafe { std::ffi::CStr::from_ptr(why.as_ptr()) }
+                .to_string_lossy()
+                .into_owned()
+        })
+    }
+
+    /// AV1 and HEVC have no fallback in luch-kms: without their VA-API encoder it refuses, in words that say so (and
+    /// that luchd tells from a screen that is off or a missing permission). H.264 goes to the CPU instead.
+    #[test]
+    fn an_encoder_that_will_not_open_is_a_refusal() {
+        let nowhere = "/nonexistent/renderD199";
+        for codec in ["av1_vaapi", "hevc_vaapi"] {
+            let why = refusal(nowhere, codec, false).expect("refused");
+            assert!(why.contains(codec) || why.contains("vaapi"), "{why}");
+        }
+        // This FFmpeg's software H.264 (CI's has libx264): no refusal, with or without the CPU asked for.
+        let has_sw = refusal(nowhere, "h264_vaapi", true).is_none();
+        if has_sw {
+            assert_eq!(refusal(nowhere, "h264_vaapi", false), None);
+        } else {
+            assert!(refusal(nowhere, "h264_vaapi", false).is_some());
+        }
     }
 }

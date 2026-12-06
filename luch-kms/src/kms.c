@@ -44,21 +44,36 @@
 #include <xf86drmMode.h>
 
 static int64_t mono_us(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000LL + t.tv_nsec / 1000; }
-/// Says why luch-kms stops, on stderr and to luchd (a packet with flags bit1, as the stream's last), and exits.
-static void die_with(const char *fmt, ...) __attribute__((noreturn, format(printf, 1, 2)));
-static void die_with(const char *fmt, ...) {
+/// Says why luch-kms stops, on stderr and to luchd (a packet with flags bit1, as the stream's last), and exits with
+/// `status`. `prefix` starts the words.
+static void die_as(int status, const char *prefix, const char *fmt, va_list ap) __attribute__((noreturn));
+static void die_as(int status, const char *prefix, const char *fmt, va_list ap) {
     char why[512];
-    va_list ap; va_start(ap, fmt); vsnprintf(why, sizeof why, fmt, ap); va_end(ap);
+    size_t p = (size_t)snprintf(why, sizeof why, "%s", prefix);
+    vsnprintf(why + p, sizeof why - p, fmt, ap);
     fprintf(stderr, "luch-kms: %s\n", why);
     uint32_t len = strlen(why); uint8_t h[13] = {0};
     for (int i = 0; i < 4; i++) h[i] = len >> (24 - 8 * i);
     h[4] = 2;
     if (fwrite(h, 1, sizeof h, stdout) == sizeof h) fwrite(why, 1, len, stdout);
     fflush(stdout);
-    exit(1);
+    exit(status);
+}
+static void die_with(const char *fmt, ...) __attribute__((noreturn, format(printf, 1, 2)));
+static void die_with(const char *fmt, ...) { va_list ap; va_start(ap, fmt); die_as(1, "", fmt, ap); }
+// The encoder refused (it would not open, or took no frame, or its surfaces would not bind): luchd tells these by their
+// words ("encoder refused: ") and status, and starts the show again with another codec or on the CPU. Never for a
+// screen that is off, a missing permission or EGL (another codec would not help there).
+#define ENCODER_REFUSED_STATUS 3
+static void die_encoder(const char *fmt, ...) __attribute__((noreturn, format(printf, 1, 2)));
+static void die_encoder(const char *fmt, ...) {
+    va_list ap; va_start(ap, fmt); die_as(ENCODER_REFUSED_STATUS, "encoder refused: ", fmt, ap);
 }
 #define DIE(...) die_with(__VA_ARGS__)
 static void ck(int r, const char *what) { if (r < 0) { char s[128]; av_strerror(r, s, sizeof s); DIE("%s: %s", what, s); } }
+static void ck_encoder(int r, const char *what) {
+    if (r < 0) { char s[128]; av_strerror(r, s, sizeof s); die_encoder("%s: %s", what, s); }
+}
 
 
 // Mesa's radeonsi HEVC encoder leaves slice_loop_filter_across_slices_enabled_flag out of the slice header, while the PPS
@@ -351,10 +366,10 @@ static Target *software_target(EGLDisplay d, int W, int H) {
 static Target *target_for(EGLDisplay d, AVFrame *f, int W, int H) {
     VASurfaceID id = (VASurfaceID)(uintptr_t)f->data[3];
     for (int i = 0; i < n_targets; i++) if (targets[i].id == id) return &targets[i];
-    if (n_targets == 16) DIE("too many encoder surfaces");
+    if (n_targets == 16) die_encoder("too many encoder surfaces");
     AVFrame *drm = av_frame_alloc();
     drm->format = AV_PIX_FMT_DRM_PRIME;
-    ck(av_hwframe_map(drm, f, AV_HWFRAME_MAP_READ | AV_HWFRAME_MAP_WRITE), "export VA surface");
+    ck_encoder(av_hwframe_map(drm, f, AV_HWFRAME_MAP_READ | AV_HWFRAME_MAP_WRITE), "export VA surface");
     const AVDRMFrameDescriptor *dd = (void *)drm->data[0];
     Target *t = &targets[n_targets++];
     t->id = id;
@@ -368,12 +383,12 @@ static Target *target_for(EGLDisplay d, AVFrame *f, int W, int H) {
         uint32_t off = P->offset, pitch = P->pitch;
         uint32_t fourcc = l == 0 ? DRM_FORMAT_R8 : DRM_FORMAT_GR88;
         EGLImage img = egl_import(d, O->fd, fourcc, l == 0 ? W : W / 2, l == 0 ? AH : AH / 2, O->format_modifier, 1, &off, &pitch);
-        if (img == EGL_NO_IMAGE) DIE("cannot bind encoder surface plane %d", l);
+        if (img == EGL_NO_IMAGE) die_encoder("cannot bind encoder surface plane %d", l);
         GLuint tex; glGenTextures(1, &tex); glBindTexture(GL_TEXTURE_2D, tex);
         img_to_tex(GL_TEXTURE_2D, img);
         glGenFramebuffers(1, &t->fbo[l]); glBindFramebuffer(GL_FRAMEBUFFER, t->fbo[l]);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
-        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) DIE("encoder plane %d not renderable", l);
+        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) die_encoder("encoder plane %d not renderable", l);
     }
     av_frame_free(&drm); // EGL images keep their own reference to the buffer
     return t;
@@ -662,11 +677,98 @@ static void encoder_settings(AVCodecContext *c, int W, int H, int FPS, int KBPS)
     c->compression_level = 7;
 }
 
+// The encoder: VA-API first, the GL passes render straight into its surfaces. For H.264 any step of it may fail (no VA
+// driver, NVIDIA's decode-only one, an encoder that will not open): then the CPU encodes, and only then are the converted
+// planes read back from the GPU. `cpu` asks for the CPU at once (H.264: luchd's last rung, after the GPU's refused). AV1
+// and HEVC have no such fallback: luchd offers them only when it opened them, and steps down the ladder when they refuse
+// here. -1 with the words in `why` when no encoder opens; `*codec_name` becomes the one that did.
+static int open_encoder(const char *render, const char **codec_name, int cpu, int W, int H, int FPS, int KBPS,
+                        const char *profile, AVCodecContext **out, AVBufferRef **out_pool, int *software, char *why,
+                        size_t n) {
+    int h264 = !strcmp(*codec_name, "h264_vaapi");
+    AVBufferRef *drm_dev = NULL, *va_dev = NULL, *pool = NULL;
+    AVCodecContext *c = NULL;
+    int r = 0;
+    const char *failed = NULL;
+    char err[128];
+    *software = 0;
+    if (cpu && !h264) { snprintf(why, n, "%s is not encoded on the CPU", *codec_name); return -1; }
+    if (cpu) {
+        failed = "the CPU asked for";
+    } else if ((r = av_hwdevice_ctx_create(&drm_dev, AV_HWDEVICE_TYPE_DRM, render, NULL, 0)) < 0 ||
+               (r = av_hwdevice_ctx_create_derived(&va_dev, AV_HWDEVICE_TYPE_VAAPI, drm_dev, 0)) < 0) {
+        failed = "vaapi device";
+    } else {
+        pool = av_hwframe_ctx_alloc(va_dev);
+        AVHWFramesContext *pf = (void *)pool->data;
+        pf->format = AV_PIX_FMT_VAAPI; pf->sw_format = AV_PIX_FMT_NV12; pf->width = W; pf->height = H; pf->initial_pool_size = 6;
+        if ((r = av_hwframe_ctx_init(pool)) < 0) failed = "surface pool";
+    }
+    if (!failed) {
+        const AVCodec *codec = avcodec_find_encoder_by_name(*codec_name);
+        if (!codec) {
+            r = AVERROR_ENCODER_NOT_FOUND; failed = *codec_name;
+            if (!h264) {
+                snprintf(why, n, "%s not available (FFmpeg too old or built without it)", *codec_name);
+                av_buffer_unref(&pool); av_buffer_unref(&va_dev); av_buffer_unref(&drm_dev);
+                return -1;
+            }
+        } else {
+            c = avcodec_alloc_context3(codec);
+            encoder_settings(c, W, H, FPS, KBPS);
+            c->pix_fmt = AV_PIX_FMT_VAAPI; c->hw_frames_ctx = av_buffer_ref(pool);
+            AVDictionary *o = NULL;
+            av_dict_set(&o, "async_depth", "1", 0); av_dict_set(&o, "rc_mode", "VBR", 0);
+            av_dict_set(&o, "idr_interval", "2147483647", 0); av_dict_set(&o, "sei", "0", 0);
+            if (profile) av_dict_set(&o, "profile", profile, 0); // the profile a Miracast sink was promised
+            r = avcodec_open2(c, codec, &o);
+            av_dict_free(&o);
+            if (r < 0) { avcodec_free_context(&c); failed = *codec_name; }
+        }
+    }
+    if (failed) {
+        av_buffer_unref(&pool); av_buffer_unref(&va_dev); av_buffer_unref(&drm_dev);
+        av_strerror(r, err, sizeof err);
+        if (!h264) { snprintf(why, n, "%s: %s", failed, err); return -1; }
+        *software = 1;
+        *codec_name = avcodec_find_encoder_by_name("libx264") ? "libx264" : "libopenh264";
+        const AVCodec *codec = avcodec_find_encoder_by_name(*codec_name);
+        if (!codec) {
+            snprintf(why, n, "no VA-API H.264 (%s: %s), and this FFmpeg has neither libx264 nor libopenh264", failed,
+                     cpu ? "-" : err);
+            return -1;
+        }
+        if (cpu) fprintf(stderr, "luch-kms: H.264 on the CPU (%s), as asked\n", *codec_name);
+        else fprintf(stderr, "luch-kms: %s: %s; H.264 on the CPU (%s) instead\n", failed, err, *codec_name);
+        c = avcodec_alloc_context3(codec);
+        encoder_settings(c, W, H, FPS, KBPS);
+        c->pix_fmt = AV_PIX_FMT_YUV420P;
+        AVDictionary *o = NULL;
+        if (!strcmp(*codec_name, "libx264")) {
+            av_dict_set(&o, "preset", "ultrafast", 0);
+            av_dict_set(&o, "tune", "zerolatency", 0);
+            av_dict_set(&o, "x264-params", "repeat-headers=1:scenecut=0", 0);
+        }
+        if (profile) av_dict_set(&o, "profile", profile, 0);
+        r = avcodec_open2(c, codec, &o);
+        av_dict_free(&o);
+        if (r < 0) {
+            av_strerror(r, err, sizeof err);
+            avcodec_free_context(&c);
+            snprintf(why, n, "%s: %s", *codec_name, err);
+            return -1;
+        }
+    }
+    *out = c; *out_pool = pool;
+    return 0;
+}
+
 int luch_kms_main(int argc, char **argv) {
     const char *card_path = getenv("LUCH_KMS_CARD");
     const char *render_env = getenv("LUCH_KMS_RENDER");
     int W = 1920, H = 1080, FPS = 60, KBPS = 20000, bench = 0, keepalive_ms = 0, max_fps = 0;
     const char *codec_name = "h264_vaapi", *profile = NULL;
+    int cpu = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--bench")) bench = 1;
         else if (!strcmp(argv[i], "--size") && i + 1 < argc) sscanf(argv[++i], "%dx%d", &W, &H);
@@ -675,6 +777,7 @@ int luch_kms_main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--keepalive-ms") && i + 1 < argc) keepalive_ms = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--max-fps") && i + 1 < argc) max_fps = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--profile") && i + 1 < argc) profile = argv[++i];
+        else if (!strcmp(argv[i], "--encode") && i + 1 < argc) cpu = !strcmp(argv[++i], "cpu");
         else if (!strcmp(argv[i], "--codec") && i + 1 < argc) {
             i++;
             codec_name = !strcmp(argv[i], "hevc") ? "hevc_vaapi" : !strcmp(argv[i], "av1") ? "av1_vaapi" : "h264_vaapi";
@@ -755,64 +858,12 @@ int luch_kms_main(int argc, char **argv) {
         glUniform1i(glGetUniformLocation(progs[i], "rot"), turns);
     }
 
-    // VA-API first: the GL passes render straight into its surfaces. For H.264 any step of it may fail (no VA driver,
-    // NVIDIA's decode-only one, an encoder that will not open): then the CPU encodes, and only then are the converted
-    // planes read back from the GPU. AV1 and HEVC have no such fallback: luchd offers them only when it opened them.
-    int h264 = !strcmp(codec_name, "h264_vaapi");
-    AVBufferRef *drm_dev = NULL, *va_dev = NULL, *pool = NULL;
+    AVBufferRef *pool = NULL;
     AVCodecContext *c = NULL;
-    int software = 0, r;
-    const char *failed = NULL;
-    if ((r = av_hwdevice_ctx_create(&drm_dev, AV_HWDEVICE_TYPE_DRM, render, NULL, 0)) < 0 ||
-        (r = av_hwdevice_ctx_create_derived(&va_dev, AV_HWDEVICE_TYPE_VAAPI, drm_dev, 0)) < 0) {
-        failed = "vaapi device";
-    } else {
-        pool = av_hwframe_ctx_alloc(va_dev);
-        AVHWFramesContext *pf = (void *)pool->data;
-        pf->format = AV_PIX_FMT_VAAPI; pf->sw_format = AV_PIX_FMT_NV12; pf->width = W; pf->height = H; pf->initial_pool_size = 6;
-        if ((r = av_hwframe_ctx_init(pool)) < 0) failed = "surface pool";
-    }
-    if (!failed) {
-        const AVCodec *codec = avcodec_find_encoder_by_name(codec_name);
-        if (!codec) {
-            if (!h264) DIE("%s not available (FFmpeg too old or built without it)", codec_name);
-            r = AVERROR_ENCODER_NOT_FOUND; failed = codec_name;
-        } else {
-            c = avcodec_alloc_context3(codec);
-            encoder_settings(c, W, H, FPS, KBPS);
-            c->pix_fmt = AV_PIX_FMT_VAAPI; c->hw_frames_ctx = av_buffer_ref(pool);
-            AVDictionary *o = NULL;
-            av_dict_set(&o, "async_depth", "1", 0); av_dict_set(&o, "rc_mode", "VBR", 0);
-            av_dict_set(&o, "idr_interval", "2147483647", 0); av_dict_set(&o, "sei", "0", 0);
-            if (profile) av_dict_set(&o, "profile", profile, 0); // the profile a Miracast sink was promised
-            r = avcodec_open2(c, codec, &o);
-            av_dict_free(&o);
-            if (r < 0) { avcodec_free_context(&c); failed = codec_name; }
-        }
-    }
-    if (failed && !h264) ck(r, failed);
-    if (failed) {
-        char why[128];
-        av_strerror(r, why, sizeof why);
-        av_buffer_unref(&pool); av_buffer_unref(&va_dev); av_buffer_unref(&drm_dev);
-        software = 1;
-        codec_name = avcodec_find_encoder_by_name("libx264") ? "libx264" : "libopenh264";
-        const AVCodec *codec = avcodec_find_encoder_by_name(codec_name);
-        if (!codec) DIE("no VA-API H.264 (%s: %s), and this FFmpeg has neither libx264 nor libopenh264", failed, why);
-        fprintf(stderr, "luch-kms: %s: %s; H.264 on the CPU (%s) instead\n", failed, why, codec_name);
-        c = avcodec_alloc_context3(codec);
-        encoder_settings(c, W, H, FPS, KBPS);
-        c->pix_fmt = AV_PIX_FMT_YUV420P;
-        AVDictionary *o = NULL;
-        if (!strcmp(codec_name, "libx264")) {
-            av_dict_set(&o, "preset", "ultrafast", 0);
-            av_dict_set(&o, "tune", "zerolatency", 0);
-            av_dict_set(&o, "x264-params", "repeat-headers=1:scenecut=0", 0);
-        }
-        if (profile) av_dict_set(&o, "profile", profile, 0);
-        ck(avcodec_open2(c, codec, &o), codec_name);
-        av_dict_free(&o);
-    }
+    int software = 0;
+    char refused[384];
+    if (open_encoder(render, &codec_name, cpu, W, H, FPS, KBPS, profile, &c, &pool, &software, refused, sizeof refused) < 0)
+        die_encoder("%s", refused);
     fprintf(stderr, "luch-kms: plane %u -> %dx%d %s %d kbps, scale %s, turned %d deg (EGL convert, %s encode)\n", plane, W, H,
             codec_name, KBPS, scale_mode == SCALE_FILL ? "fill" : scale_mode == SCALE_STRETCH ? "stretch" : "fit", turns * 90,
             software ? "CPU" : "VA");
@@ -920,7 +971,7 @@ int luch_kms_main(int argc, char **argv) {
             ck(av_frame_get_buffer(f, 0), "software frame");
             t = software_target(egl, W, H);
         } else {
-            ck(av_hwframe_get_buffer(pool, f, 0), "surface");
+            ck_encoder(av_hwframe_get_buffer(pool, f, 0), "surface");
             t = target_for(egl, f, W, H);
         }
         int64_t t1 = mono_us();
@@ -968,7 +1019,7 @@ int luch_kms_main(int argc, char **argv) {
 
         f->pts = t0;
         if (force_idr) { f->pict_type = AV_PICTURE_TYPE_I; f->flags |= AV_FRAME_FLAG_KEY; force_idr = 0; }
-        ck(avcodec_send_frame(c, f), "send_frame");
+        ck_encoder(avcodec_send_frame(c, f), "send_frame");
         av_frame_free(&f);
         while (avcodec_receive_packet(c, pkt) == 0) {
             if ((pkt->flags & AV_PKT_FLAG_KEY) && !strcmp(codec_name, "hevc_vaapi") && av_packet_make_writable(pkt) >= 0)
@@ -992,5 +1043,14 @@ int luch_kms_main(int argc, char **argv) {
             frames = 0; s_grab = s_conv = s_enc = 0; stat_t = t3;
         }
     }
+    return 0;
+}
+
+// Whether the encoder for `codec` opens on `render` as it would for a show (at a small size): 0, or 1 with the words
+// of its refusal in `why`. luch-kms' tests call it; the grabber does the same through open_encoder.
+int luch_kms_encoder_refusal(const char *render, const char *codec, int cpu, char *why, size_t n) {
+    AVCodecContext *c = NULL; AVBufferRef *pool = NULL; int software = 0;
+    if (open_encoder(render, &codec, cpu, 256, 144, 60, 1000, NULL, &c, &pool, &software, why, n) < 0) return 1;
+    avcodec_free_context(&c); av_buffer_unref(&pool);
     return 0;
 }
