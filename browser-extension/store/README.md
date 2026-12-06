@@ -40,7 +40,7 @@ the Windows tray), so an update that adds an id needs nothing done by hand.
 | Copy | Chromium id | Firefox id |
 |---|---|---|
 | Loaded unpacked: the repository's folder, the release's `-chrome-` zip | `enoggfebgncdlpimolmheljkneecempd`, from the `key` in `manifest.json` | — |
-| Chrome Web Store (also what Edge, Brave, Opera, Vivaldi and Yandex install from it) | chosen by the store on the first upload; unknown until then | — |
+| Chrome Web Store (also what Edge, Brave, Opera, Vivaldi and Yandex install from it) | `ekjbcgaelnobmdedabnbedpflgphhdfk`, chosen by the store on the first upload (December 2026) | — |
 | Firefox: temporary, AMO listed or unlisted | — | `luch@toxblh.github.io` in every case (`browser_specific_settings`) |
 | Microsoft Edge Add-ons (not used: Edge installs from the Chrome Web Store) | chosen by that store | — |
 
