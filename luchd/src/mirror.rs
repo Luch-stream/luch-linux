@@ -4358,6 +4358,27 @@ pub async fn run(
         steady: t.sink.is_some(),
         encoding,
     };
+    // What a report made during this show says of it (the tags stay until the next show sets its own).
+    let path = if t.audio_only {
+        "sound only"
+    } else if t.kms {
+        "kms"
+    } else if nv.is_some() {
+        "portal (niri virtual output)"
+    } else {
+        "portal"
+    };
+    luch_proto::crash::set_tag("path", path);
+    luch_proto::crash::set_tag("codec", codec);
+    luch_proto::crash::set_tag(
+        "encoder",
+        if t.kms {
+            "luch-kms"
+        } else {
+            encoding.name(codec)
+        },
+    );
+    luch_proto::crash::set_extra("journal", "");
     // The capture, built and played until its first picture: zero copy where it can (`in_memory` false), else with
     // the portal's frames in memory.
     let start_capture = |in_memory: bool| {
@@ -4849,11 +4870,21 @@ pub async fn run(
                         eprintln!("[luchd] {}: the sound's capture failed ({e}); started it again", t.name);
                     } else {
                         eprintln!("[luchd] {}: the sound's capture failed ({e}); the picture goes on without sound", t.name);
+                        // For good: reported, with what PipeWire's journal says (the reason is there).
+                        luch_proto::crash::error_with(
+                            "sound",
+                            &format!("the sound's capture failed for good: {e}"),
+                            &[("journal", crate::log::sound_journal())],
+                        );
                     }
                 }
                 Some(gst::MessageView::Error(err)) => {
                     if primary_in {
                         let _ = cmd.send(Cmd::Send(json!({"t": "stop"}))).await;
+                    }
+                    // A sound-only show's capture: PipeWire's journal goes with its report.
+                    if err.src().is_some_and(|s| s.name().contains("pulse") || s.name() == SOUND_ELEMENT) {
+                        luch_proto::crash::set_extra("journal", &crate::log::sound_journal());
                     }
                     break Err(pipeline_error(err).into());
                 }

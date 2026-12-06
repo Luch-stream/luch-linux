@@ -2,6 +2,17 @@
 //! receivers via Avahi's D-Bus API, keeps control channels, mirrors the screen, exposes dev.luch.Luch1.
 //! TVs without Luch (DLNA renderers, Chromecasts) are found too and play cast media (tv.rs).
 
+/// luchd's own `eprintln!`, in every module below: the line goes to stderr as std's does, and the last ones are kept
+/// for the automatic reports (log.rs).
+macro_rules! eprintln {
+    () => {
+        $crate::log::line(String::new())
+    };
+    ($($arg:tt)*) => {
+        $crate::log::line(format!($($arg)*))
+    };
+}
+
 mod airplay;
 mod cast;
 mod direct;
@@ -13,6 +24,7 @@ mod in_step;
 mod input;
 mod latency;
 mod limits;
+mod log;
 mod mirror;
 mod mpris;
 mod notes;
@@ -6569,6 +6581,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     // A panic on any thread, and the failures below, reach the developers by themselves (luch_proto::crash).
     luch_proto::crash::install("luchd", env!("CARGO_PKG_VERSION"));
+    // With luchd's last log lines and its setup: a report says what led to it, and where.
+    luch_proto::crash::set_log(log::last);
+    log::describe_setup();
     let r = tokio::runtime::Runtime::new()?.block_on(serve());
     match &r {
         Err(e)

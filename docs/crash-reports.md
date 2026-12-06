@@ -26,13 +26,27 @@ sentry_client=<prog>/<version>`):
   `extra.location`: the file and line of the panic;
 - `fingerprint`: the kind, the part, the message with its numbers left out and the first three of the program's own
   functions, so that the same failure is one issue;
-- tags `prog`, `os`, `os_version`, `arch`, `kind`, `component`, `thread` (the thread's name); contexts `os` (name,
-  version, kernel) and `device` (the CPU architecture).
+- tags `prog`, `install`, `os`, `os_version`, `arch`, `kind`, `component`, `thread` (the thread's name); contexts
+  `os` (name, version, kernel) and `device` (the CPU architecture);
+- `user.id` and the tag `install`: an anonymous id of this computer's Luch, 32 random hex digits made once and kept in
+  `~/.config/luch/install-id` (delete the file for a new one). It says which reports came from the same computer;
+  it is made from nothing about the computer or the person;
+- luchd also sends its setup: tags `desktop` (`XDG_CURRENT_DESKTOP` and the session type), `gpu` (the GPUs' makers
+  and kernel drivers), `va_driver` (`LIBVA_DRIVER_NAME` when set), `flatpak`, and for the show running `path`
+  (`portal`, `kms`, …), `codec` and `encoder`; extra data `gstreamer` and `pipewire` (their versions);
+- luchd also sends its own last log lines (`extra.log`: at most the last 200 lines, each cut to 400 bytes, 32 KiB
+  in all), and with a sound capture that failed for good the last 40 lines of the user's journal for PipeWire, its
+  Pulse server and WirePlumber (`extra.journal`, at most 8 KiB).
 
-**Not sent**: logs, files, the screen, what was shown, the user's name, the computer's name, the names of the TVs,
-phones and computers it talked to, home directories (`/home/<user>`, `C:\Users\<user>`), IP and MAC addresses,
-e-mail addresses. They are replaced (`<user>`, `<host>`, `<name>`, `~`, `<ip>`, `<mac>`, `<email>`) before the
-report is written to disk. No event carries an id of the computer or the person (no `user`, no `server_name`).
+**Not sent**: files, the screen, what was shown, the user's name, the computer's name, the names of the TVs, phones
+and computers it talked to, home directories (`/home/<user>`, `C:\Users\<user>`), IP and MAC addresses, e-mail
+addresses, in any of the above, the log lines included. They are replaced (`<user>`, `<host>`, `<name>`, `~`,
+`<ip>`, `<mac>`, `<email>`) before the report is written to disk. No event carries the computer's name
+(`server_name`).
+
+**Not reported** at all: what is nobody's failure and is told to the person instead: a cancelled dialog, a receiver
+that ended the show or is busy, the shared screen gone, the fast mode without luch-kms or its permission, what this
+computer lacks for the capture.
 
 ## How often
 

@@ -5,8 +5,11 @@
 //!
 //! What an event holds: the program and its version, the kind (panic or error), the part that failed, the message,
 //! the function names and source lines of the stack, the thread's name, the OS, its version and the CPU
-//! architecture. Never logs, never the user's or the computer's name, home directories, IP or MAC addresses or
-//! e-mail addresses (`Scrub`). One event per kind of failure an hour and 30 a day per computer at most.
+//! architecture; an anonymous id of this computer's Luch (random, made once: its reports group together), what the
+//! program says of its setup (`tag`, `extra`: the desktop, the GPU, the path a show took) and its own last log lines
+//! (`set_log`, at most `LOG_BYTES`). Never the user's or the computer's name, home directories, IP or MAC addresses,
+//! e-mail addresses or the names of the devices it talked to (`Scrub`, `private`), in any of it. One event per kind
+//! of failure an hour and 30 a day per computer at most.
 //!
 //! Only in a build given a DSN (`LUCH_REPORT_DSN`, the same as "Send to the developers"); the person turns it off
 //! with `set_enabled(false)` (~/.config/luch/auto-reports: `off`). Reporting never blocks and never fails the program.
@@ -673,11 +676,13 @@ pub struct Record {
     pub location: Option<String>,
     pub frames: Vec<Frame>,
     pub thread: String,
+    /// What the program said of itself, scrubbed; its log cut to its last `LOG_BYTES`.
+    pub context: Context,
 }
 
 /// The JSON a spool file holds.
 fn spool_json(app: &App, r: &Record, time: u64) -> Value {
-    json!({
+    let mut v = json!({
         "v": 1,
         "kind": r.kind,
         "prog": app.prog,
@@ -694,7 +699,114 @@ fn spool_json(app: &App, r: &Record, time: u64) -> Value {
         "os_version": app.system.version,
         "kernel": app.system.kernel,
         "arch": app.system.arch,
-    })
+        "install": app.install,
+    });
+    let pairs = |p: &[(String, String)]| {
+        Value::Object(
+            p.iter()
+                .map(|(k, x)| (k.clone(), json!(x)))
+                .collect::<Map<String, Value>>(),
+        )
+    };
+    if !r.context.tags.is_empty() {
+        v["tags"] = pairs(&r.context.tags);
+    }
+    if !r.context.extra.is_empty() {
+        v["extra"] = pairs(&r.context.extra);
+    }
+    if !r.context.log.is_empty() {
+        v["log"] = json!(r.context.log);
+    }
+    v
+}
+
+/// The log in an event at most (its tail, whole lines).
+const LOG_BYTES: usize = 32 * 1024;
+
+/// The last of `lines` that fit in `LOG_BYTES` together (a line and its newline each).
+fn log_tail(lines: Vec<String>) -> Vec<String> {
+    let mut size = 0;
+    let keep = lines
+        .iter()
+        .rev()
+        .take_while(|l| {
+            size += l.len() + 1;
+            size <= LOG_BYTES
+        })
+        .count();
+    lines[lines.len() - keep..].to_vec()
+}
+
+/// What the program told of itself for its reports (`tag`, `extra`) and where its log lines come from (`set_log`).
+static TAGS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+static EXTRA: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+static LOG: OnceLock<fn() -> Vec<String>> = OnceLock::new();
+
+fn set(all: &Mutex<Vec<(String, String)>>, key: &str, value: &str) {
+    if let Ok(mut all) = all.lock() {
+        all.retain(|(k, _)| k != key);
+        if !value.is_empty() {
+            all.push((key.to_string(), value.to_string()));
+        }
+    }
+}
+
+/// A tag every report from now on carries (`key` → `value`, short); an empty value takes it away.
+pub fn set_tag(key: &str, value: &str) {
+    set(&TAGS, key, value);
+}
+
+/// A text every report from now on carries in its extra data; an empty value takes it away.
+pub fn set_extra(key: &str, value: &str) {
+    set(&EXTRA, key, value);
+}
+
+/// Where the program's own last log lines come from (oldest first); it must not wait for a lock (a report is made
+/// inside a panic too).
+pub fn set_log(lines: fn() -> Vec<String>) {
+    let _ = LOG.set(lines);
+}
+
+impl Context {
+    /// As the program told it, now. Never waits.
+    fn current() -> Context {
+        let get =
+            |m: &Mutex<Vec<(String, String)>>| m.try_lock().map(|v| v.clone()).unwrap_or_default();
+        Context {
+            tags: get(&TAGS),
+            extra: get(&EXTRA),
+            log: LOG.get().map(|f| f()).unwrap_or_default(),
+        }
+    }
+}
+
+/// The anonymous id of this computer's Luch programs in `dir`: made once (random), kept in `install-id`.
+fn install_id_in(dir: &Path) -> String {
+    let file = dir.join("install-id");
+    if let Ok(id) = std::fs::read_to_string(&file) {
+        let id = id.trim();
+        if id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return id.to_string();
+        }
+    }
+    let id = random_id();
+    let _ = std::fs::create_dir_all(dir).and_then(|_| std::fs::write(&file, format!("{id}\n")));
+    id
+}
+
+/// An extra's text in an event at most (its tail).
+const EXTRA_BYTES: usize = 8 * 1024;
+
+/// The tail of `s`, at most `max` bytes, from a character boundary.
+fn tail(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut i = s.len() - max;
+    while !s.is_char_boundary(i) {
+        i += 1;
+    }
+    &s[i..]
 }
 
 /// A tag's value: one line, 200 characters at most (Sentry's limit).
@@ -747,8 +859,17 @@ pub fn event(r: &Value, event_id: &str) -> Value {
         exception["stacktrace"] = json!({ "frames": frames });
     }
     let mut tags = Map::new();
+    // The program's own first: the fixed ones below win.
+    if let Some(t) = r["tags"].as_object() {
+        for (k, v) in t {
+            if let Some(v) = v.as_str().filter(|v| !v.is_empty()) {
+                tags.insert(tag(k), json!(tag(v)));
+            }
+        }
+    }
     for (k, v) in [
         ("prog", s("prog")),
+        ("install", s("install")),
         ("os", s("os")),
         ("os_version", s("os_version")),
         ("arch", s("arch")),
@@ -775,8 +896,27 @@ pub fn event(r: &Value, event_id: &str) -> Value {
             "device": {"arch": s("arch")},
         },
     });
+    let mut extra = Map::new();
     if let Some(l) = r["location"].as_str() {
-        ev["extra"] = json!({ "location": l });
+        extra.insert("location".into(), json!(l));
+    }
+    if let Some(x) = r["extra"].as_object() {
+        for (k, v) in x {
+            if let Some(v) = v.as_str() {
+                extra.insert(k.clone(), json!(tail(v, EXTRA_BYTES)));
+            }
+        }
+    }
+    if let Some(lines) = r["log"].as_array().filter(|l| !l.is_empty()) {
+        let text: Vec<&str> = lines.iter().filter_map(Value::as_str).collect();
+        extra.insert("log".into(), json!(text.join("\n")));
+    }
+    if !extra.is_empty() {
+        ev["extra"] = Value::Object(extra);
+    }
+    // Sentry counts the computers a failure hit by the user's id: this anonymous one.
+    if !s("install").is_empty() {
+        ev["user"] = json!({ "id": s("install") });
     }
     ev
 }
@@ -1085,6 +1225,20 @@ pub struct App {
     /// The config directory: the switch and the spool.
     pub dir: PathBuf,
     pub dsn: Dsn,
+    /// This computer's anonymous id (`install_id`).
+    pub install: String,
+}
+
+/// What the program says of itself in its reports besides the failure (`tag`, `extra`, `set_log`): kept as it is
+/// told, scrubbed when a report is made.
+#[derive(Default, Clone, Debug)]
+pub struct Context {
+    /// Short words to group and filter by (the desktop, the GPU, the path a show took).
+    pub tags: Vec<(String, String)>,
+    /// Longer texts (versions, a journal's tail).
+    pub extra: Vec<(String, String)>,
+    /// The program's own last log lines, oldest first.
+    pub log: Vec<String>,
 }
 
 static APP: OnceLock<App> = OnceLock::new();
@@ -1123,6 +1277,7 @@ pub fn install(prog: &str, version: &str) {
         version: version.to_string(),
         system: System::here(),
         scrub: Scrub::here(),
+        install: install_id_in(&dir),
         dir,
         dsn,
     };
@@ -1178,6 +1333,29 @@ pub fn error(component: &str, message: &str) {
     report(app, "error", component, message, None, Vec::new(), &thread);
 }
 
+/// `error` with texts of its own in its extra data (a journal's tail), besides the program's.
+pub fn error_with(component: &str, message: &str, extra: &[(&str, String)]) {
+    let Some(app) = APP.get() else { return };
+    let thread = std::thread::current()
+        .name()
+        .unwrap_or("unnamed")
+        .to_string();
+    let mut context = Context::current();
+    context
+        .extra
+        .extend(extra.iter().map(|(k, v)| (k.to_string(), v.clone())));
+    report_with(
+        app,
+        "error",
+        component,
+        message,
+        None,
+        Vec::new(),
+        &thread,
+        &context,
+    );
+}
+
 fn report(
     app: &App,
     kind: &'static str,
@@ -1186,6 +1364,29 @@ fn report(
     location: Option<String>,
     frames: Vec<Frame>,
     thread: &str,
+) {
+    report_with(
+        app,
+        kind,
+        component,
+        message,
+        location,
+        frames,
+        thread,
+        &Context::current(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn report_with(
+    app: &App,
+    kind: &'static str,
+    component: &str,
+    message: &str,
+    location: Option<String>,
+    frames: Vec<Frame>,
+    thread: &str,
+    context: &Context,
 ) {
     if !enabled_in(&app.dir) {
         return;
@@ -1209,6 +1410,19 @@ fn report(
             })
             .collect(),
         thread: sc.text(thread),
+        context: Context {
+            tags: context
+                .tags
+                .iter()
+                .map(|(k, v)| (k.clone(), sc.text(v)))
+                .collect(),
+            extra: context
+                .extra
+                .iter()
+                .map(|(k, v)| (k.clone(), sc.text(tail(v, EXTRA_BYTES))))
+                .collect(),
+            log: log_tail(context.log.iter().map(|l| sc.text(l)).collect()),
+        },
     };
     let json = spool_json(app, &r, now());
     let sig = json["signature"].as_str().unwrap_or("").to_string();
@@ -1303,7 +1517,85 @@ mod tests {
             ),
             dir: dir.to_path_buf(),
             dsn: Dsn::parse("http://pubkey@127.0.0.1:9/3").unwrap(),
+            install: "0123456789abcdef0123456789abcdef".into(),
         }
+    }
+
+    /// "I don't even know who this is": a report says which computer it came from (an anonymous id kept in the
+    /// config directory, the same for every report from there), what it runs and what the program did last, with
+    /// names, the home directory and addresses taken out, and bounded in size.
+    #[test]
+    fn a_report_carries_who_sent_it_its_setup_and_its_last_log_lines() {
+        let d = temp("context");
+        let id = install_id_in(&d);
+        assert_eq!(id.len(), 32, "{id}");
+        assert_eq!(install_id_in(&d), id, "kept, the same next time");
+        let mut a = app(&d);
+        a.install = id.clone();
+        let mut log: Vec<String> = (0..500)
+            .map(|i| format!("[luchd] line {i} {}", "x".repeat(400)))
+            .collect();
+        log.push("[luchd] Living room TV (192.168.1.20): mirroring from /home/alice/Videos on alices-laptop".into());
+        let ctx = Context {
+            tags: vec![
+                ("desktop".into(), "KDE (wayland)".into()),
+                ("path".into(), "portal".into()),
+                ("encoder".into(), "x264enc".into()),
+            ],
+            extra: vec![(
+                "journal".into(),
+                "pipewire-pulse[1234]: alice's client went away".into(),
+            )],
+            log,
+        };
+        private("Living room TV");
+        report_with(
+            &a,
+            "error",
+            "session",
+            "mirroring failed",
+            None,
+            vec![],
+            "main",
+            &ctx,
+        );
+        let kept = pending(&d.join(SPOOL));
+        let r: Value = serde_json::from_str(&std::fs::read_to_string(&kept[0]).unwrap()).unwrap();
+        let e = event(&r, "0123456789abcdef0123456789abcdef");
+        let mut wrong: Vec<String> = Vec::new();
+        let mut check = |ok: bool, what: &str| {
+            if !ok {
+                wrong.push(what.to_string());
+            }
+        };
+        check(e["user"]["id"] == id.as_str(), "the install id as the user");
+        check(
+            e["tags"]["install"] == id.as_str(),
+            "the install id as a tag",
+        );
+        check(e["tags"]["desktop"] == "KDE (wayland)", "a tag");
+        check(e["tags"]["encoder"] == "x264enc", "the encoder");
+        let log = e["extra"]["log"].as_str().unwrap_or("");
+        check(
+            log.contains("mirroring from ~/Videos on <host>"),
+            "the log, scrubbed",
+        );
+        check(
+            log.contains("<name> (<ip>)"),
+            &format!("a TV's name and address out: {}", tail(log, 200)),
+        );
+        check(!log.contains("line 0 "), "only the last lines");
+        check(log.len() <= LOG_BYTES, "the log bounded");
+        check(
+            e["extra"]["journal"]
+                .as_str()
+                .unwrap_or("")
+                .contains("<user>'s client"),
+            "an extra, scrubbed",
+        );
+        check(!e.to_string().contains("alice"), "no name anywhere");
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]
@@ -1543,6 +1835,7 @@ mod tests {
             location: Some("luchd/src/mirror.rs:77".into()),
             frames: frames(TRACE),
             thread: "tokio-runtime-worker".into(),
+            context: Context::default(),
         };
         spool_json(&a, &r, 1_767_323_045)
     }
@@ -1578,8 +1871,9 @@ mod tests {
         );
         assert_eq!(
             e["tags"],
-            json!({"prog": "luchd", "os": "Example Linux", "os_version": "41", "arch": "x86_64",
-                   "kind": "panic", "component": "panic", "thread": "tokio-runtime-worker"})
+            json!({"prog": "luchd", "install": "0123456789abcdef0123456789abcdef", "os": "Example Linux",
+                   "os_version": "41", "arch": "x86_64", "kind": "panic", "component": "panic",
+                   "thread": "tokio-runtime-worker"})
         );
         assert_eq!(
             e["contexts"],
@@ -1587,7 +1881,9 @@ mod tests {
                    "device": {"arch": "x86_64"}})
         );
         assert_eq!(e["extra"], json!({"location": "luchd/src/mirror.rs:77"}));
-        assert!(e.get("server_name").is_none() && e.get("user").is_none());
+        // No computer's name; the user only as the anonymous install id.
+        assert!(e.get("server_name").is_none());
+        assert_eq!(e["user"], json!({"id": "0123456789abcdef0123456789abcdef"}));
         let _ = std::fs::remove_dir_all(d);
     }
 
@@ -1602,6 +1898,7 @@ mod tests {
             location: None,
             frames: vec![],
             thread: "main".into(),
+            context: Context::default(),
         };
         let e = event(&spool_json(&a, &r, 5), "0123456789abcdef0123456789abcdef");
         assert_eq!(e["level"], "error");

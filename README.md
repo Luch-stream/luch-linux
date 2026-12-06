@@ -267,8 +267,10 @@ when building luchd, or in its environment (docs/dbus.md, `SendReport`).
 
 **Automatic crash reports.** In a build with that address, luchd, luchctl and luch-recv also send their crashes
 and the failures that end a session (the encoder did not start, a decoder failed) by themselves: what failed, where
-in the code, the program's version, the OS, its version and the CPU architecture. Never logs, files, user, computer
-or TV names, home directories or addresses, at most once an hour for the same failure and 30 a day.
+in the code, the program's version, the OS, its version and the CPU architecture, an anonymous random id of this
+computer's Luch, and from luchd its desktop, GPU, versions and last log lines. Never files, user, computer or TV
+names, home directories or addresses (taken out of the log lines too), at most once an hour for the same failure and
+30 a day.
 `luchctl reports auto off` turns it off ([docs/crash-reports.md](docs/crash-reports.md)).
 
 **Turning a receiver on.** luchd remembers every receiver it has connected to, so it can turn one on that is off
