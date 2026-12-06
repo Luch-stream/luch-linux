@@ -2817,14 +2817,18 @@ fn kms_exe() -> std::path::PathBuf {
         .unwrap_or_else(|| "luch-kms".into())
 }
 
-/// The codecs a session's path encodes on this computer's GPU, the most compact first (PROTOCOL.md 5 MIME types).
-/// `fast` (luch-kms) encodes AV1, HEVC and H.264 on the GPU that shows the screen; the portal path AV1 and H.264 (its
-/// HEVC would need luch-kms' fix of radeonsi's PPS first).
+/// The codecs a session's path encodes, the most compact first (PROTOCOL.md 5 MIME types). `fast` (luch-kms) encodes
+/// AV1, HEVC and H.264 on the GPU that shows the screen, falling back to software H.264; the portal path AV1 and H.264
+/// (its HEVC would need luch-kms' fix of radeonsi's PPS first).
 pub fn encoders(kms: bool) -> Vec<&'static str> {
     use luch_proto::session::{AV1, AVC, HEVC};
     if kms {
         let node = crate::enc::display_render_node().unwrap_or_else(render_node);
-        crate::enc::encoders(&node, &[AV1, HEVC, AVC])
+        let mut out = crate::enc::encoders(&node, &[AV1, HEVC, AVC]);
+        if !out.contains(&AVC) && crate::enc::software_encoder().is_some() {
+            out.push(AVC);
+        }
+        out
     } else {
         crate::enc::encoders(&render_node(), &[AV1, AVC])
     }
@@ -2839,7 +2843,7 @@ fn kms_codec(mime: &str) -> &'static str {
     }
 }
 
-/// Lowest-latency video: luch-kms (KMS scanout -> EGL NV12 -> VA-API encoder) as a child, or through its
+/// Lowest-latency video: luch-kms (KMS scanout -> EGL NV12 -> VA-API or software H.264 encoder) as a child, or through its
 /// socket, forwarding its packets as they come. `k` on its input forces an IDR. `dead` hears why the helper's stream
 /// ended when it was not stopped by us.
 #[allow(clippy::too_many_arguments)]

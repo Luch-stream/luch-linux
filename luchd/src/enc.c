@@ -51,6 +51,33 @@ static int fail(char *err, size_t n, const char *what, int r) {
 LuchEnc *luch_enc_open(const char *render_node, const char *codec_name, int w, int h, int fps, int kbps, const char *profile, char *err, size_t errlen) {
     LuchEnc *e = av_mallocz(sizeof *e);
     int r;
+    if (!strcmp(codec_name, "libx264") || !strcmp(codec_name, "libopenh264")) {
+        const AVCodec *codec = avcodec_find_encoder_by_name(codec_name);
+        if (!codec) { snprintf(err, errlen, "%s not available (FFmpeg built without it)", codec_name); goto bad; }
+        AVCodecContext *c = e->c = avcodec_alloc_context3(codec);
+        c->width = w; c->height = h;
+        c->time_base = (AVRational){1, 1000000};
+        c->framerate = (AVRational){fps, 1};
+        c->pix_fmt = AV_PIX_FMT_YUV420P;
+        c->max_b_frames = 0; c->refs = 1;
+        c->gop_size = INT16_MAX; c->keyint_min = INT16_MAX;
+        c->flags |= AV_CODEC_FLAG_CLOSED_GOP | AV_CODEC_FLAG_LOW_DELAY;
+        c->bit_rate = c->rc_max_rate = (int64_t)kbps * 1000;
+        c->rc_buffer_size = (int)((int64_t)kbps * 1000 / fps);
+        c->color_range = AVCOL_RANGE_MPEG;
+        AVDictionary *o = NULL;
+        if (!strcmp(codec_name, "libx264")) {
+            av_dict_set(&o, "preset", "ultrafast", 0);
+            av_dict_set(&o, "tune", "zerolatency", 0);
+            av_dict_set(&o, "x264-params", "repeat-headers=1:scenecut=0", 0);
+        }
+        if (profile) av_dict_set(&o, "profile", profile, 0);
+        r = avcodec_open2(c, codec, &o);
+        av_dict_free(&o);
+        if (r < 0) { char what[64]; snprintf(what, sizeof what, "open %s", codec_name); fail(err, errlen, what, r); goto bad; }
+        e->pkt = av_packet_alloc();
+        return e;
+    }
     if ((r = av_hwdevice_ctx_create(&e->drm_dev, AV_HWDEVICE_TYPE_DRM, render_node, NULL, 0)) < 0) { fail(err, errlen, "drm device", r); goto bad; }
     if ((r = av_hwdevice_ctx_create_derived(&e->va_dev, AV_HWDEVICE_TYPE_VAAPI, e->drm_dev, 0)) < 0) { fail(err, errlen, "vaapi device", r); goto bad; }
 

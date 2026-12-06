@@ -1,4 +1,4 @@
-//! Safe wrapper over enc.c: DMA-BUF NV12 -> h264_vaapi or av1_vaapi with Sunshine-style low-latency settings.
+//! Safe wrapper over enc.c: DMA-BUF NV12 -> VA-API, plus software H.264 encoder probing.
 
 use std::ffi::{c_char, c_int, CStr, CString};
 use std::os::fd::RawFd;
@@ -117,6 +117,13 @@ pub fn encoders(node: &str, mimes: &[&'static str]) -> Vec<&'static str> {
         .collect()
 }
 
+/// The software H.264 encoder to use when the GPU has no VA-API encoder.
+pub fn software_encoder() -> Option<&'static str> {
+    ["libx264", "libopenh264"].into_iter().find(|codec| {
+        Encoder::open("", codec, 64, 64, 60, 1_000, None).is_ok()
+    })
+}
+
 /// One NV12 DMA-BUF frame: a single fd holding both planes.
 pub struct Nv12Dmabuf {
     pub fd: RawFd,
@@ -138,7 +145,7 @@ fn msg(buf: &[c_char]) -> String {
 }
 
 impl Encoder {
-    /// `codec`: an FFmpeg encoder name, `h264_vaapi` or `av1_vaapi` (see `crate::codecs`). `profile`: FFmpeg's name
+    /// `codec`: an FFmpeg VA-API encoder name, or `libx264`/`libopenh264` for an availability probe. `profile`: FFmpeg's name
     /// of the profile a sink was promised ("constrained_baseline", "high"), None for the encoder's own.
     pub fn open(
         render_node: &str,

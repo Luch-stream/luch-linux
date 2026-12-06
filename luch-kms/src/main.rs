@@ -154,7 +154,7 @@ fn serve(path: &str, uid: Option<u32>) -> std::io::Result<()> {
 }
 
 const USAGE: &str = "\
-luch-kms: the screen straight from KMS, encoded on the GPU, for luchd (it starts it; nothing to run by hand)
+luch-kms: the screen straight from KMS, encoded on the GPU or CPU, for luchd (it starts it; nothing to run by hand)
 
 usage: luch-kms [--size WxH] [--fps N] [--kbps N] [--codec h264|hevc|av1] [--profile NAME]
                 [--keepalive-ms N] [--max-fps N] [--bench]

@@ -40,7 +40,7 @@ Measured on an Intel Arrow Lake laptop → XGIMI MoGo 4 Laser over Wi‑Fi, full
 | Part | What it does |
 |------|--------------|
 | `luchd` | User daemon. Finds receivers (`_luch._tcp` via Avahi), announces this machine (`_luchsrc._tcp`), keeps control channels, captures and streams, serves the D-Bus API `dev.luch.Luch1`. |
-| `luch-kms` | Small helper for the lowest-latency mode: reads the scanout framebuffer straight from KMS, converts it to NV12 with EGL shaders, encodes with VA-API. The only part that needs a capability (`CAP_SYS_ADMIN`). |
+| `luch-kms` | Small helper for the lowest-latency mode: reads the scanout framebuffer straight from KMS, converts it to NV12 with EGL shaders, encodes with VA-API or software H.264. The only part that needs a capability (`CAP_SYS_ADMIN`). |
 | `luchctl` | CLI and interactive terminal screen. |
 | `luch-gui` | A window for any desktop: the receivers, showing the screen, the settings. A front-end of the D-Bus API. |
 | `luch-recv` | The other way round: this computer as a receiver. Another sender's screen (a phone, a Mac, another `luchd`) in a window, with its sound; pairs with a code like a TV ([luch-recv/README.md](luch-recv/README.md)). |
@@ -55,7 +55,7 @@ Measured on an Intel Arrow Lake laptop → XGIMI MoGo 4 Laser over Wi‑Fi, full
 
 | Mode | How | Sender latency |
 |------|-----|----------------|
-| `fast` | whole primary monitor from KMS scanout, cursor composited, EGL → NV12 → VA-API (AV1, HEVC or H.264, see **Codecs**) | ≈ 5–6 ms |
+| `fast` | whole primary monitor from KMS scanout, cursor composited, EGL → NV12 → VA-API (AV1, HEVC or H.264) or software H.264 | ≈ 5–6 ms with VA-API |
 | `monitor` | screencast portal (PipeWire, DMA-BUF, zero copy) | ≈ 15–25 ms |
 | `window` | one window through the portal | as `monitor` |
 | `virtual` | extend the desktop: GNOME creates a monitor at the receiver’s display resolution, to the right | as `monitor` |
@@ -64,9 +64,9 @@ Measured on an Intel Arrow Lake laptop → XGIMI MoGo 4 Laser over Wi‑Fi, full
 the others (its own benchmark: within 1 ms, no worse stutters), else HEVC, else H.264: AV1 carries the same picture in
 the least data. luchd finds what the GPU encodes by opening each encoder once: AV1 on Intel Arc and Core Ultra
 (Meteor Lake and later) with `iHD`, and on AMD RDNA 3 and later with `radeonsi`, through FFmpeg's `av1_vaapi`. `fast`
-encodes all three; the portal modes AV1 and H.264. Nothing extra to install: it is the same VA-API driver as for
-H.264. NVIDIA GPUs have no VA-API encoder, so luchd does not stream from them yet (NVENC is not wired in). In a group
-the picture takes the best codec every TV that shows it decodes well. `SetCodec` (D-Bus) forces one per receiver.
+encodes all three; the portal modes AV1 and H.264. Without VA-API, `fast` automatically falls back to software H.264
+through `libx264` or `libopenh264`. In a group the picture takes the best codec every TV that shows it decodes well.
+`SetCodec` (D-Bus) forces one per receiver.
 
 Sound (Opus, 5 ms frames) is captured from the default output in every mode ([docs/audio.md](docs/audio.md):
 the capture, the receivers' playout and the test that proves it plays without a crackle). Any browser with WebCodecs
@@ -93,7 +93,7 @@ gamepads, the stylus and desktops without that portal (niri, wlroots) use uinput
 ## How it works
 
 ```
-KMS scanout ─▶ luch-kms ─(EGL: scale + RGB→NV12 into a VA surface)─▶ av1/hevc/h264_vaapi ─┐
+KMS scanout ─▶ luch-kms ─(EGL: scale + RGB→NV12)─▶ VA-API or libx264/libopenh264 ───────────┐
 portal/PipeWire ─▶ vapostproc ─▶ DMA-BUF ─▶ av1/h264_vaapi ───────────────────────────────┤
 PulseAudio/PipeWire monitor ─▶ Opus 5 ms ─────────────────────────────────────────────────┤
                                                                                          ▼
@@ -101,14 +101,14 @@ PulseAudio/PipeWire monitor ─▶ Opus 5 ms ───────────�
                           control: TCP JSON lines (hello/welcome, start/ready, keyframe, stats)
 ```
 
-Latency techniques come from Sunshine, Moonlight and ALVR: no copies anywhere, `async_depth=1`,
+Latency techniques come from Sunshine, Moonlight and ALVR: no frame copies on the hardware path, `async_depth=1`,
 no B-frames, one reference frame, infinite GOP with IDR on request, a one-frame VBV, the fastest
 encoder preset, and packets leave the moment the encoder returns them. Sockets are bound to the LAN
 interface, so a full-tunnel VPN never carries the stream.
 
 ## Requirements
 
-- Linux with a VA-API encoder (Intel iHD tested; AMD radeonsi should work) and Mesa EGL.
+- Linux with Mesa EGL and a VA-API encoder (Intel iHD tested; AMD radeonsi should work), or software `libx264` or `libopenh264` for `fast` mode.
 - GNOME or KDE Plasma on Wayland for the portal modes (Plasma: tested on the Steam Deck's desktop); `fast` works under
   any compositor that scans out through KMS.
 - `avahi-daemon`, PipeWire (with the Pulse server), GStreamer ≥ 1.24 with the `va`, `pipewire`,

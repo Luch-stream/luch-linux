@@ -4,7 +4,8 @@
 // copy, no PipeWire), imports it into EGL/GLES (Mesa understands every Intel modifier, including the
 // CCS-compressed ones the media engine can't read), scales + converts RGB->NV12 (BT.709, limited
 // range) with two shader passes straight into a VA-API surface, and encodes it with h264_vaapi, hevc_vaapi or
-// av1_vaapi (async_depth=1, Sunshine/ALVR settings). Same design as Sunshine's kmsgrab + EGL path.
+// av1_vaapi (async_depth=1, Sunshine/ALVR settings). Without VA-API, the converted H.264 planes are read back for
+// libx264 or libopenh264. Same design as Sunshine's kmsgrab + EGL path.
 //
 // Needs CAP_SYS_ADMIN for drmModeGetFB2 handles (as Sunshine's kmsgrab).
 // stdout: packets, each [u32 len BE][u8 flags: bit0 IDR][u64 capture_us BE (CLOCK_MONOTONIC)][len bytes]
@@ -265,6 +266,27 @@ typedef struct { uint32_t fb_id; ino_t ino; GLuint tex; EGLImage img; int fd; in
 typedef struct { Source s[8]; int next; } Cache;
 static Cache plane_cache[MAX_PLANES], cursor_cache;
 
+static Target *software_target(EGLDisplay d, int W, int H) {
+    (void)d;
+    if (n_targets) return &targets[0];
+    Target *t = &targets[n_targets++];
+    int AH = (H + 15) & ~15;
+    for (int l = 0; l < 2; l++) {
+        GLuint tex;
+        glGenTextures(1, &tex);
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexImage2D(GL_TEXTURE_2D, 0, l == 0 ? GL_R8 : GL_RG8, l == 0 ? W : W / 2,
+                     l == 0 ? AH : AH / 2, 0, l == 0 ? GL_RED : GL_RG, GL_UNSIGNED_BYTE, NULL);
+        glGenFramebuffers(1, &t->fbo[l]);
+        glBindFramebuffer(GL_FRAMEBUFFER, t->fbo[l]);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) DIE("software frame plane %d not renderable", l);
+    }
+    return t;
+}
+
 static Target *target_for(EGLDisplay d, AVFrame *f, int W, int H) {
     VASurfaceID id = (VASurfaceID)(uintptr_t)f->data[3];
     for (int i = 0; i < n_targets; i++) if (targets[i].id == id) return &targets[i];
@@ -294,6 +316,23 @@ static Target *target_for(EGLDisplay d, AVFrame *f, int W, int H) {
     }
     av_frame_free(&drm); // EGL images keep their own reference to the buffer
     return t;
+}
+
+static void read_software_frame(Target *t, AVFrame *f, int W, int H) {
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    static uint8_t *y_plane, *uv;
+    if (!y_plane) { y_plane = malloc((size_t)W * H); uv = malloc((size_t)W * H / 2); }
+    glBindFramebuffer(GL_FRAMEBUFFER, t->fbo[0]);
+    glReadBuffer(GL_COLOR_ATTACHMENT0);
+    glReadPixels(0, 0, W, H, GL_RED, GL_UNSIGNED_BYTE, y_plane);
+    for (int y = 0; y < H; y++)
+        memcpy(f->data[0] + (size_t)y * f->linesize[0], y_plane + (size_t)y * W, W);
+    glBindFramebuffer(GL_FRAMEBUFFER, t->fbo[1]);
+    glReadPixels(0, 0, W / 2, H / 2, GL_RG, GL_UNSIGNED_BYTE, uv);
+    for (int y = 0; y < H / 2; y++) for (int x = 0; x < W / 2; x++) {
+        f->data[1][(size_t)y * f->linesize[1] + x] = uv[(size_t)y * W + 2 * x];
+        f->data[2][(size_t)y * f->linesize[2] + x] = uv[(size_t)y * W + 2 * x + 1];
+    }
 }
 
 static Source *source_for(Cache *cache, EGLDisplay d, int card, uint32_t fb_id, int *w, int *h) {
@@ -645,34 +684,53 @@ int luch_kms_main(int argc, char **argv) {
         glUniform1i(glGetUniformLocation(progs[i], "rot"), turns);
     }
 
-    // Encoder and its NV12 surface pool (the GL passes render straight into these surfaces).
-    AVBufferRef *drm_dev = NULL, *va_dev = NULL;
-    ck(av_hwdevice_ctx_create(&drm_dev, AV_HWDEVICE_TYPE_DRM, render, NULL, 0), "drm device");
-    ck(av_hwdevice_ctx_create_derived(&va_dev, AV_HWDEVICE_TYPE_VAAPI, drm_dev, 0), "vaapi device");
-    AVBufferRef *pool = av_hwframe_ctx_alloc(va_dev);
-    AVHWFramesContext *pf = (void *)pool->data;
-    pf->format = AV_PIX_FMT_VAAPI; pf->sw_format = AV_PIX_FMT_NV12; pf->width = W; pf->height = H; pf->initial_pool_size = 6;
-    ck(av_hwframe_ctx_init(pool), "surface pool");
+    // Prefer rendering straight into VA-API surfaces. Without VA-API, H.264 falls back to a CPU encoder and only then
+    // are the converted planes read back from the GPU.
+    AVBufferRef *drm_dev = NULL, *va_dev = NULL, *pool = NULL;
+    int software = 0;
+    int hw_error = av_hwdevice_ctx_create(&drm_dev, AV_HWDEVICE_TYPE_DRM, render, NULL, 0);
+    if (hw_error >= 0) hw_error = av_hwdevice_ctx_create_derived(&va_dev, AV_HWDEVICE_TYPE_VAAPI, drm_dev, 0);
+    if (hw_error < 0 && !strcmp(codec_name, "h264_vaapi")) software = 1;
+    ck(hw_error < 0 && !software ? hw_error : 0, "vaapi device");
+    if (!software) {
+        pool = av_hwframe_ctx_alloc(va_dev);
+        AVHWFramesContext *pf = (void *)pool->data;
+        pf->format = AV_PIX_FMT_VAAPI; pf->sw_format = AV_PIX_FMT_NV12; pf->width = W; pf->height = H; pf->initial_pool_size = 6;
+        ck(av_hwframe_ctx_init(pool), "surface pool");
+    }
     const AVCodec *codec = avcodec_find_encoder_by_name(codec_name);
+    if (!codec && !strcmp(codec_name, "h264_vaapi")) software = 1;
+    if (software) {
+        codec_name = avcodec_find_encoder_by_name("libx264") ? "libx264" : "libopenh264";
+        codec = avcodec_find_encoder_by_name(codec_name);
+    }
     if (!codec) DIE("%s not available (FFmpeg too old or built without it)", codec_name);
-    // The same settings for all three. AV1: FFmpeg writes the sequence header into every key frame, and uses the
-    // low-power entrypoint where it is the only one (Intel's AV1 encoder).
     AVCodecContext *c = avcodec_alloc_context3(codec);
     c->width = W; c->height = H; c->time_base = (AVRational){1, 1000000}; c->framerate = (AVRational){FPS, 1};
-    c->pix_fmt = AV_PIX_FMT_VAAPI; c->hw_frames_ctx = av_buffer_ref(pool);
+    c->pix_fmt = software ? AV_PIX_FMT_YUV420P : AV_PIX_FMT_VAAPI;
+    if (!software) c->hw_frames_ctx = av_buffer_ref(pool);
     c->max_b_frames = 0; c->refs = 1; c->gop_size = INT16_MAX; c->keyint_min = INT16_MAX;
     c->flags |= AV_CODEC_FLAG_CLOSED_GOP | AV_CODEC_FLAG_LOW_DELAY; c->flags2 |= AV_CODEC_FLAG2_FAST;
     c->bit_rate = c->rc_max_rate = (int64_t)KBPS * 1000; c->rc_buffer_size = (int)((int64_t)KBPS * 1000 / FPS);
     c->color_range = AVCOL_RANGE_MPEG; c->colorspace = AVCOL_SPC_BT709; c->color_primaries = AVCOL_PRI_BT709; c->color_trc = AVCOL_TRC_BT709;
     c->compression_level = 7;
     AVDictionary *o = NULL;
-    av_dict_set(&o, "async_depth", "1", 0); av_dict_set(&o, "rc_mode", "VBR", 0);
-    av_dict_set(&o, "idr_interval", "2147483647", 0); av_dict_set(&o, "sei", "0", 0);
+    if (software) {
+        if (!strcmp(codec_name, "libx264")) {
+            av_dict_set(&o, "preset", "ultrafast", 0);
+            av_dict_set(&o, "tune", "zerolatency", 0);
+            av_dict_set(&o, "x264-params", "repeat-headers=1:scenecut=0", 0);
+        }
+    } else {
+        av_dict_set(&o, "async_depth", "1", 0); av_dict_set(&o, "rc_mode", "VBR", 0);
+        av_dict_set(&o, "idr_interval", "2147483647", 0); av_dict_set(&o, "sei", "0", 0);
+    }
     if (profile) av_dict_set(&o, "profile", profile, 0); // the profile a Miracast sink was promised
     ck(avcodec_open2(c, codec, &o), codec_name);
     av_dict_free(&o);
-    fprintf(stderr, "luch-kms: plane %u -> %dx%d %s %d kbps, scale %s, turned %d deg (EGL convert, VA encode)\n", plane, W, H,
-            codec_name, KBPS, scale_mode == SCALE_FILL ? "fill" : scale_mode == SCALE_STRETCH ? "stretch" : "fit", turns * 90);
+    fprintf(stderr, "luch-kms: plane %u -> %dx%d %s %d kbps, scale %s, turned %d deg (EGL convert, %s encode)\n", plane, W, H,
+            codec_name, KBPS, scale_mode == SCALE_FILL ? "fill" : scale_mode == SCALE_STRETCH ? "stretch" : "fit", turns * 90,
+            software ? "CPU" : "VA");
 
     // The screen: the CRTC of the plane found above, and every plane that can show on it.
     Plane planes[MAX_PLANES];
@@ -770,8 +828,15 @@ int luch_kms_main(int argc, char **argv) {
         Source *cs = cur.fb ? source_for(&cursor_cache, egl, card, cur.fb, &cw, &ch) : NULL;
 
         AVFrame *f = av_frame_alloc();
-        ck(av_hwframe_get_buffer(pool, f, 0), "surface");
-        Target *t = target_for(egl, f, W, H);
+        Target *t;
+        if (software) {
+            f->format = AV_PIX_FMT_YUV420P; f->width = W; f->height = H;
+            ck(av_frame_get_buffer(f, 0), "software frame");
+            t = software_target(egl, W, H);
+        } else {
+            ck(av_hwframe_get_buffer(pool, f, 0), "surface");
+            t = target_for(egl, f, W, H);
+        }
         int64_t t1 = mono_us();
 
         for (int i = 0; i < shown; i++) {
@@ -812,6 +877,7 @@ int luch_kms_main(int argc, char **argv) {
         glBindFramebuffer(GL_FRAMEBUFFER, t->fbo[1]); glViewport(ox / 2, oy / 2, dw / 2, dh / 2);
         glUseProgram(prog_uv); glDrawArrays(GL_TRIANGLES, 0, 3);
         glFinish(); // ponytail: CPU wait for the GPU; an EGL native fence would let VA wait on the GPU instead
+        if (software) read_software_frame(t, f, W, H);
         int64_t t2 = mono_us();
 
         f->pts = t0;
