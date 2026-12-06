@@ -3,6 +3,7 @@
 
 pub mod ask;
 pub mod inject;
+mod kwin;
 pub mod map;
 pub mod portal;
 pub mod state;
@@ -286,6 +287,9 @@ async fn run(
                 }
             }
         };
+        if granted.load(Ordering::Relaxed) {
+            inj.prepare();
+        }
         for e in events {
             inj.inject(e).await;
         }

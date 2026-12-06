@@ -3559,12 +3559,14 @@ pub async fn run(
                 .and_then(|k| Seal::new(&k));
             let on_demand =
                 remote.is_none() && !uinput && t.kms && crate::input::mode() != "uinput";
-            match crate::input::Input::start(
-                sock,
-                Injector::new(remote, uinput, geo),
-                clock.clone(),
-                seal,
-            ) {
+            let mut injector = Injector::new(remote, uinput, geo);
+            if t.kms && uinput {
+                // KDE: the touch screen made for this show belongs to the screen that is shown.
+                if let Some(m) = crate::display::kde_biggest().await {
+                    injector.on_output(m.name, m.turns);
+                }
+            }
+            match crate::input::Input::start(sock, injector, clock.clone(), seal) {
                 // The fast mode takes its picture without the portal, and without a writable /dev/uinput nothing
                 // injects: a RemoteDesktop session is opened for the input alone once the person allows it.
                 Ok(mut i) if on_demand => {

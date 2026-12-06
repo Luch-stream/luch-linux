@@ -48,7 +48,16 @@ pub fn show_size(source: Option<Size>, screen: Size) -> Size {
 
 /// The receiver's screen, capped by what its decoder takes for `codec` (hw.video[codec].max), as a show's box.
 pub fn receiver_box(welcome: &Value, codec: &str) -> Option<Size> {
-    let screen = native_size(welcome)?;
+    let mut screen = native_size(welcome)?;
+    // PROTOCOL.md 4a: until it says how it is turned, a phone or tablet is on its side. The welcome has how its own
+    // screens stood, upright for a phone often held sideways to watch.
+    let handheld = matches!(
+        welcome["hw"]["display"]["type"].as_str(),
+        Some("tablet" | "phone")
+    );
+    if handheld && screen.height > screen.width {
+        std::mem::swap(&mut screen.width, &mut screen.height);
+    }
     let max = welcome["hw"]["video"][codec]["max"]
         .as_str()
         .and_then(|m| m.split_once('x'))
@@ -74,9 +83,116 @@ pub fn receiver_box(welcome: &Value, codec: &str) -> Option<Size> {
     })
 }
 
-/// The biggest monitor (what luch-kms takes: the largest plane): its pixels, where it lies in GNOME's layout, and the
-/// layout's bounding box, logical pixels. None without Mutter.
+/// The biggest monitor (what luch-kms takes: the largest plane): its pixels, where it lies in the desktop's layout,
+/// and the layout's bounding box, logical pixels. Asked of GNOME, else of KDE; None on other desktops.
 pub async fn biggest_monitor() -> Option<(Size, crate::input::map::Rect, crate::input::map::Rect)> {
+    match mutter_biggest().await {
+        Some(monitor) => Some(monitor),
+        None => kde_biggest().await.map(|m| (m.px, m.area, m.layout)),
+    }
+}
+
+/// A monitor as KDE tells it.
+#[derive(Debug, PartialEq)]
+pub struct KdeMonitor {
+    /// The connector's name (`HDMI-A-1`).
+    pub name: String,
+    /// Quarter turns from how the panel is built, as KWin counts them.
+    pub turns: u8,
+    pub px: Size,
+    pub area: crate::input::map::Rect,
+    pub layout: crate::input::map::Rect,
+}
+
+/// `biggest_monitor` of KDE. None on other desktops.
+pub async fn kde_biggest() -> Option<KdeMonitor> {
+    let kde = std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|d| d.split(':').any(|d| d == "KDE"));
+    if !kde {
+        return None;
+    }
+    let asked = tokio::task::spawn_blocking(|| {
+        std::process::Command::new("kscreen-doctor")
+            .arg("-j")
+            .stderr(std::process::Stdio::null())
+            .output()
+    });
+    let said = tokio::time::timeout(std::time::Duration::from_secs(2), asked)
+        .await
+        .ok()?
+        .ok()?
+        .ok()?;
+    kscreen_biggest(&serde_json::from_slice(&said.stdout).ok()?)
+}
+
+/// The biggest of the outputs that are on, from what `kscreen-doctor -j` prints.
+fn kscreen_biggest(said: &Value) -> Option<KdeMonitor> {
+    use crate::input::map::Rect;
+    let mut layout: Option<Rect> = None;
+    let mut best: Option<(String, u8, Size, Rect)> = None;
+    for output in said["outputs"].as_array()? {
+        if output["enabled"] != true {
+            continue;
+        }
+        let Some(mode) = output["modes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|m| m["id"] == output["currentModeId"])
+        else {
+            continue;
+        };
+        let (Some(name), Some(w), Some(h)) = (
+            output["name"].as_str(),
+            mode["size"]["width"].as_u64(),
+            mode["size"]["height"].as_u64(),
+        ) else {
+            continue;
+        };
+        // KScreen's rotation is one bit: four quarter turns, then the same four flipped, which KWin's touch ignores.
+        let rotation = output["rotation"].as_u64().unwrap_or(1).max(1);
+        let turns = (rotation.trailing_zeros() % 4) as u8;
+        let (w, h) = if turns % 2 == 1 { (h, w) } else { (w, h) };
+        let Some(px) = Size::new(w, h) else {
+            continue;
+        };
+        let scale = output["scale"].as_f64().filter(|s| *s > 0.0).unwrap_or(1.0);
+        let r = Rect {
+            x: output["pos"]["x"].as_f64().unwrap_or(0.0),
+            y: output["pos"]["y"].as_f64().unwrap_or(0.0),
+            w: w as f64 / scale,
+            h: h as f64 / scale,
+        };
+        layout = Some(layout.map_or(r, |b| union(b, r)));
+        if best
+            .as_ref()
+            .is_none_or(|(_, _, b, _)| px.width * px.height > b.width * b.height)
+        {
+            best = Some((name.into(), turns, px, r));
+        }
+    }
+    let (name, turns, px, area) = best?;
+    Some(KdeMonitor {
+        name,
+        turns,
+        px,
+        area,
+        layout: layout?,
+    })
+}
+
+/// The smallest box around both.
+fn union(a: crate::input::map::Rect, b: crate::input::map::Rect) -> crate::input::map::Rect {
+    let (x0, y0) = (a.x.min(b.x), a.y.min(b.y));
+    let (x1, y1) = ((a.x + a.w).max(b.x + b.w), (a.y + a.h).max(b.y + b.h));
+    crate::input::map::Rect {
+        x: x0,
+        y: y0,
+        w: x1 - x0,
+        h: y1 - y0,
+    }
+}
+
+async fn mutter_biggest() -> Option<(Size, crate::input::map::Rect, crate::input::map::Rect)> {
     use crate::input::map::Rect;
     let conn = Connection::session().await.ok()?;
     let state = state(&conn).await.ok()?;
@@ -103,19 +219,7 @@ pub async fn biggest_monitor() -> Option<(Size, crate::input::map::Rect, crate::
             w: pw as f64 / div,
             h: ph as f64 / div,
         };
-        layout = Some(match layout {
-            None => r,
-            Some(b) => {
-                let (x0, y0) = (b.x.min(r.x), b.y.min(r.y));
-                let (x1, y1) = ((b.x + b.w).max(r.x + r.w), (b.y + b.h).max(r.y + r.h));
-                Rect {
-                    x: x0,
-                    y: y0,
-                    w: x1 - x0,
-                    h: y1 - y0,
-                }
-            }
-        });
+        layout = Some(layout.map_or(r, |b| union(b, r)));
         let px = Size {
             width: pw.max(0) as u32,
             height: ph.max(0) as u32,
@@ -657,6 +761,50 @@ mod tests {
             })
         );
         assert_eq!(receiver_box(&w, "video/av01"), Some(ipad), "no max given");
+    }
+
+    #[test]
+    fn kdes_biggest_screen_that_is_on() {
+        use crate::input::map::Rect;
+        let output = |name, enabled, x, (w, h): (u32, u32), scale, rotation| {
+            json!({"name": name, "enabled": enabled, "pos": {"x": x, "y": 0}, "scale": scale, "rotation": rotation,
+                   "currentModeId": "1", "modes": [{"id": "1", "size": {"width": w, "height": h}}]})
+        };
+        let said = json!({"outputs": [
+            output("eDP-1", false, 0, (2880, 1800), 1.6, 1),
+            output("HDMI-A-1", true, 0, (1920, 1080), 1.0, 1),
+            output("DP-1", true, 1920, (3840, 2160), 2.0, 2),
+        ]});
+        let m = kscreen_biggest(&said).unwrap();
+        // The panel that is off does not count; the biggest stands turned and scaled.
+        assert_eq!(
+            (m.name.as_str(), m.turns, m.px.width, m.px.height),
+            ("DP-1", 1, 2160, 3840)
+        );
+        let rect = |x, y, w, h| Rect { x, y, w, h };
+        assert_eq!(m.area, rect(1920.0, 0.0, 1080.0, 1920.0));
+        assert_eq!(m.layout, rect(0.0, 0.0, 3000.0, 1920.0));
+        // Turned and flipped (KScreen's 128) stands as high as its plain turn.
+        let flipped = json!({"outputs": [output("DP-1", true, 0, (1920, 1080), 1.0, 128)]});
+        let m = kscreen_biggest(&flipped).unwrap();
+        assert_eq!((m.turns, m.px.height), (3, 1920));
+        assert_eq!(kscreen_biggest(&json!({"outputs": []})), None);
+    }
+
+    #[test]
+    fn a_phone_is_taken_to_be_on_its_side() {
+        let on_its_side = Size {
+            width: 2712,
+            height: 1220,
+        };
+        let phone = json!({"hw": {"display": {"type": "phone", "current": "1220x2712@120"}}});
+        assert_eq!(receiver_box(&phone, "video/avc"), Some(on_its_side));
+        // A screen of any other kind is taken as it says.
+        let wall = json!({"hw": {"display": {"type": "tv", "current": "1080x1920@60"}}});
+        assert_eq!(
+            receiver_box(&wall, "video/avc").map(|s| s.width),
+            Some(1080)
+        );
     }
 
     #[test]
