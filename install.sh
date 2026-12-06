@@ -184,8 +184,10 @@ if [ "$UNINSTALL" = 1 ]; then
 fi
 
 OS=$(os_id)
-if have dpkg-query && have apt-get; then FAMILY=debian
-elif have apt-get && have rpm; then FAMILY=alt
+# ALT's apt-get is apt-rpm, and an ALT desktop may carry dpkg too (ALT KDE does): ALT is told by its os-release or
+# by apt being an rpm package, before dpkg is asked.
+if [ "$OS" = altlinux ] || { have apt-get && have rpm && rpm -q --quiet apt 2>/dev/null; }; then FAMILY=alt
+elif have dpkg-query && have apt-get; then FAMILY=debian
 elif have dnf; then FAMILY=fedora
 elif have pacman; then FAMILY=arch
 elif have zypper; then FAMILY=suse

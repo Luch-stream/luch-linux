@@ -22,7 +22,8 @@ case $ID in
     arch)
         grep -q '^DisableSandbox' /etc/pacman.conf || sed -i '/^\[options\]/a DisableSandbox' /etc/pacman.conf
         pacman -Sy --noconfirm --needed sudo curl python dbus binutils >/dev/null ;;
-    altlinux) apt-get update -qq && apt-get install -y -qq sudo su glibc-utils curl python3 dbus binutils shadow-utils >/dev/null ;;
+    # dpkg as on ALT KDE, where install.sh once took ALT for Debian.
+    altlinux) apt-get update -qq && apt-get install -y -qq sudo su glibc-utils curl python3 dbus binutils shadow-utils dpkg >/dev/null ;;
     *) echo "unknown distribution $ID" >&2; exit 2 ;;
 esac
 id "$U" >/dev/null 2>&1 || useradd -m -s /bin/sh "$U"
