@@ -266,6 +266,7 @@ pub async fn run(codec: &'static str, secs: u64, drift_ppm: f64, way: Way) -> Ru
         size: Default::default(),
         kms: false,
         codec: "video/avc",
+        shows: Vec::new(),
         niri_virtual: false,
         mirror169: false,
         ws: None,

@@ -1,0 +1,575 @@
+//! The encoders a show may start with, in order, and what luchd does when one refuses at the start.
+//!
+//! A probe opens each encoder once at 1920x1080 (enc::encoders), but an encoder that opened there may still refuse
+//! when the show starts: at its real size, against vapostproc's buffers, in luch-kms with its own surfaces, at the
+//! first frames. The show then goes on with the next rung of its ladder: the codec the receiver was given first, the
+//! other codecs this path encodes on the GPU and the receiver shows (AV1, HEVC, H.264), and only when every one of
+//! them refused, H.264 on the CPU. Each refusal is said in the log and reported once a process (which GPUs refuse
+//! what is the point), and a GPU's refusal is remembered: neither the offer nor the next show tries it again.
+
+use luch_proto::session::{AV1, AVC, HEVC};
+use std::collections::HashSet;
+use std::sync::Mutex;
+
+/// One rung: a codec (a MIME type of PROTOCOL.md), encoded on the GPU or (H.264 only) on the CPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Rung {
+    pub codec: &'static str,
+    pub gpu: bool,
+}
+
+/// The ladder of a show: `first` (the codec the session picked, the receiver's preference) where this path has it on
+/// the GPU, then the other codecs it has on the GPU (`gpu`) that the receiver shows (`shows`), the most compact
+/// first; then H.264 on the CPU when this computer has a software encoder (`cpu_h264`). `first` only on the CPU
+/// (H.264 without a GPU encoder) goes last with it: software only when no hardware encoder could start.
+pub fn build(
+    first: &'static str,
+    shows: &[&'static str],
+    gpu: &[&'static str],
+    cpu_h264: bool,
+) -> Vec<Rung> {
+    let on_gpu = |m: &str| gpu.contains(&m);
+    let mut out = Vec::new();
+    if on_gpu(first) {
+        out.push(Rung {
+            codec: first,
+            gpu: true,
+        });
+    }
+    for m in [AV1, HEVC, AVC] {
+        if m != first && on_gpu(m) && shows.contains(&m) {
+            out.push(Rung {
+                codec: m,
+                gpu: true,
+            });
+        }
+    }
+    if cpu_h264 && (first == AVC || shows.contains(&AVC)) {
+        out.push(Rung {
+            codec: AVC,
+            gpu: false,
+        });
+    }
+    out
+}
+
+/// The codecs a show's picture may step down to: those every receiver of it shows (`welcomes`: the target's and
+/// a group's members' that show the picture; luch_proto::session::shows) at the show's size (`fits`: its decoder's
+/// largest picture takes it), the most compact first.
+pub fn shown_by(
+    welcomes: &[&serde_json::Value],
+    fits: impl Fn(&serde_json::Value, &'static str) -> bool,
+) -> Vec<&'static str> {
+    luch_proto::session::CODECS
+        .into_iter()
+        .filter(|m| {
+            welcomes
+                .iter()
+                .all(|w| luch_proto::session::shows(w, m) && fits(w, m))
+        })
+        .collect()
+}
+
+/// The rungs of `ladder` that did not refuse before in this process (`refused`); all of them again when every one
+/// did (a refusal may have been the moment's: a GPU busy, a driver since updated by a restart of the desktop).
+pub fn usable(ladder: Vec<Rung>, refused: impl Fn(&Rung) -> bool) -> Vec<Rung> {
+    let left: Vec<Rung> = ladder.iter().copied().filter(|r| !refused(r)).collect();
+    if left.is_empty() {
+        ladder
+    } else {
+        left
+    }
+}
+
+/// Encoder refusals already said, by (render node, codec, encoding): each is reported once a process, and a GPU's
+/// is not tried again.
+#[derive(Default)]
+pub struct Refusals(HashSet<(String, &'static str, String)>);
+
+impl Refusals {
+    /// Notes a refusal; true the first time for its key (report it then).
+    pub fn note(&mut self, node: &str, codec: &'static str, encoding: &str) -> bool {
+        self.0
+            .insert((node.to_string(), codec, encoding.to_string()))
+    }
+
+    pub fn has(&self, node: &str, codec: &'static str, encoding: &str) -> bool {
+        self.0
+            .contains(&(node.to_string(), codec, encoding.to_string()))
+    }
+}
+
+/// This process's refusals.
+pub static REFUSED: Mutex<Option<Refusals>> = Mutex::new(None);
+
+/// `note` on this process's refusals.
+pub fn note(node: &str, codec: &'static str, encoding: &str) -> bool {
+    REFUSED
+        .lock()
+        .unwrap()
+        .get_or_insert_with(Default::default)
+        .note(node, codec, encoding)
+}
+
+/// `has` on this process's refusals.
+pub fn refused(node: &str, codec: &'static str, encoding: &str) -> bool {
+    REFUSED
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|r| r.has(node, codec, encoding))
+}
+
+/// The codecs to offer of those the probe opened on `node` (`codecs`): without the ones whose GPU encoding
+/// (`encoding`, its name for each codec) refused at a start in this process, unless that leaves none.
+pub fn offered(
+    node: &str,
+    codecs: Vec<&'static str>,
+    encoding: impl Fn(&'static str) -> String,
+) -> Vec<&'static str> {
+    let left: Vec<&'static str> = codecs
+        .iter()
+        .copied()
+        .filter(|m| !refused(node, m, &encoding(m)))
+        .collect();
+    if left.is_empty() {
+        codecs
+    } else {
+        left
+    }
+}
+
+/// One refusal of a show's start: the rung, its encoder's name and why.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Refusal {
+    pub rung: Rung,
+    pub encoding: String,
+    pub error: String,
+}
+
+/// What a show does after a rung refused.
+#[derive(Debug, PartialEq)]
+pub enum Step {
+    /// Starts again with this rung (its index in the ladder).
+    Next(usize),
+    /// Every rung refused: the show ends with these words, which name each refusal.
+    End(String),
+}
+
+/// A show climbing down its ladder: where it is, and every refusal so far.
+pub struct Climb {
+    pub rungs: Vec<Rung>,
+    pub at: usize,
+    pub refusals: Vec<Refusal>,
+}
+
+impl Climb {
+    pub fn new(rungs: Vec<Rung>) -> Self {
+        Climb {
+            rungs,
+            at: 0,
+            refusals: Vec::new(),
+        }
+    }
+
+    pub fn rung(&self) -> Rung {
+        self.rungs[self.at]
+    }
+
+    /// The rung now refused (`encoding` its encoder's name, `error` why): the next one, or the end of the show.
+    pub fn refused(&mut self, encoding: &str, error: &str) -> Step {
+        self.refusals.push(Refusal {
+            rung: self.rung(),
+            encoding: encoding.to_string(),
+            error: error.to_string(),
+        });
+        if self.at + 1 < self.rungs.len() {
+            self.at += 1;
+            return Step::Next(self.at);
+        }
+        let each: Vec<String> = self
+            .refusals
+            .iter()
+            .map(|r| format!("{} {}: {}", r.rung.codec, r.encoding, r.error))
+            .collect();
+        Step::End(format!(
+            "no encoder of this computer would start the picture: {}",
+            each.join("; ")
+        ))
+    }
+}
+
+/// The log's line of a refusal: `[luchd] encoder video/av01 av1_vaapi refused at start: …; next video/avc h264_vaapi`.
+pub fn refusal_line(r: &Refusal, next: Option<(&str, &str)>) -> String {
+    let next = match next {
+        Some((codec, encoding)) => format!("next {codec} {encoding}"),
+        None => "no other encoder".to_string(),
+    };
+    format!(
+        "[luchd] encoder {} {} refused at start: {}; {next}",
+        r.rung.codec, r.encoding, r.error
+    )
+}
+
+/// luch-kms' marker of an encoder that refused (kms.c, die_encoder): its last words start with it after
+/// "luch-kms: ", and it exits with KMS_REFUSED_STATUS.
+pub const KMS_REFUSED: &str = "encoder refused: ";
+pub const KMS_REFUSED_STATUS: i32 = 3;
+
+/// Whether luch-kms ended because its encoder refused (`why`: its last words or how it stopped, mirror::Grabber),
+/// which a step down the ladder may help; not for a screen that is off, a missing permission or a crash elsewhere.
+pub fn kms_refused(why: &str) -> bool {
+    why.contains(&format!("luch-kms: {KMS_REFUSED}"))
+        || why.contains(&format!("it exited with status {KMS_REFUSED_STATUS};"))
+        || why.contains(&format!("it exited with status {KMS_REFUSED_STATUS},"))
+}
+
+/// Whether the portal path's capture failed at its start because of its encoding (`e`: play_capture's words): the
+/// FFmpeg encoder in `wire` (enc.rs' "encoder: " and "encode: "), GStreamer's software encoder (named `venc`), or
+/// vapostproc that feeds the GPU's encoders. Not the portal's stream gone or the compositor's formats.
+pub fn portal_refused(e: &str) -> bool {
+    e.starts_with("encoder: ")
+        || e.starts_with("encode: ")
+        || e.contains(":venc:")
+        || e.contains("GstVaPostProc:")
+}
+
+/// What the first frames of a rung came to.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Begun {
+    /// Nothing yet.
+    Waiting,
+    /// A keyframe went out (or the wait for one ended): what fails after this is no refusal at the start.
+    Started,
+    /// The encoder refused before its first keyframe went out.
+    Refused(String),
+}
+
+/// The start of a rung, told by whoever encodes (wire, the luch-kms reader) and awaited by the show.
+pub struct Start(tokio::sync::watch::Sender<Begun>);
+
+impl Start {
+    pub fn new() -> (std::sync::Arc<Self>, tokio::sync::watch::Receiver<Begun>) {
+        let (tx, rx) = tokio::sync::watch::channel(Begun::Waiting);
+        (std::sync::Arc::new(Start(tx)), rx)
+    }
+
+    /// One that has started already: for a capture built again mid-show.
+    pub fn started() -> std::sync::Arc<Self> {
+        let (s, _) = Start::new();
+        s.0.send_replace(Begun::Started);
+        s
+    }
+
+    /// A keyframe went out.
+    pub fn keyframe(&self) {
+        self.0.send_if_modified(|b| {
+            let waiting = *b == Begun::Waiting;
+            if waiting {
+                *b = Begun::Started;
+            }
+            waiting
+        });
+    }
+
+    /// The encoder failed (`e`): true when that is a refusal at the start (nothing went out yet), which the show
+    /// answers with the next rung; false after the start, for the show's own handling.
+    pub fn failed(&self, e: &str) -> bool {
+        let mut refused = false;
+        self.0.send_if_modified(|b| match b {
+            Begun::Waiting => {
+                *b = Begun::Refused(e.to_string());
+                refused = true;
+                true
+            }
+            Begun::Refused(_) => {
+                refused = true;
+                false
+            }
+            Begun::Started => false,
+        });
+        refused
+    }
+
+    /// The show stopped waiting for a first keyframe (a still screen may send nothing): it counts as started.
+    pub fn stop_waiting(&self) {
+        self.keyframe();
+    }
+
+    pub fn begun(&self) -> Begun {
+        self.0.borrow().clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GPU: bool = true;
+    const CPU: bool = false;
+
+    fn r(codec: &'static str, gpu: bool) -> Rung {
+        Rung { codec, gpu }
+    }
+
+    #[test]
+    fn the_ladder_is_the_pick_then_the_gpus_other_codecs_then_the_cpu() {
+        let all = [AV1, HEVC, AVC];
+        // The receiver's pick first (HEVC), then AV1 and H.264 on the GPU, H.264 on the CPU last.
+        assert_eq!(
+            build(HEVC, &all, &all, true),
+            vec![r(HEVC, GPU), r(AV1, GPU), r(AVC, GPU), r(AVC, CPU)]
+        );
+        // Only what the receiver shows: no AV1 for a receiver without its hardware decoder.
+        assert_eq!(
+            build(HEVC, &[HEVC, AVC], &all, true),
+            vec![r(HEVC, GPU), r(AVC, GPU), r(AVC, CPU)]
+        );
+        // Only what this path has on the GPU (the portal path has no HEVC).
+        assert_eq!(
+            build(AV1, &all, &[AV1, AVC], true),
+            vec![r(AV1, GPU), r(AVC, GPU), r(AVC, CPU)]
+        );
+        // No software encoder here: the GPU's rungs only.
+        assert_eq!(
+            build(AV1, &all, &[AV1, AVC], false),
+            vec![r(AV1, GPU), r(AVC, GPU)]
+        );
+        // H.264 picked where the GPU has none: hardware first all the same, the CPU's H.264 last.
+        assert_eq!(
+            build(AVC, &all, &[AV1], true),
+            vec![r(AV1, GPU), r(AVC, CPU)]
+        );
+        // No GPU encoder at all: H.264 on the CPU, as before.
+        assert_eq!(build(AVC, &[AVC], &[], true), vec![r(AVC, CPU)]);
+        // Nothing to encode with.
+        assert!(build(AVC, &[AVC], &[], false).is_empty());
+    }
+
+    #[test]
+    fn the_codecs_to_step_down_to_are_those_every_receiver_shows_at_the_size() {
+        use serde_json::json;
+        let tv = json!({"decoders": [AV1, HEVC, AVC], "hw": {"video": {
+            AV1: {"hardware": true}, HEVC: {"hardware": true, "max": "1920x1080"}, AVC: {"hardware": true}}}});
+        let phone =
+            json!({"decoders": [HEVC, AVC], "hw": {"video": {HEVC: {"hardware": true}, AVC: {}}}});
+        let soft_av1 = json!({"decoders": [AV1, AVC], "hw": {"video": {AV1: {"hardware": false}}}});
+        let any = |_: &serde_json::Value, _: &'static str| true;
+        assert_eq!(shown_by(&[&tv], any), vec![AV1, HEVC, AVC]);
+        assert_eq!(
+            shown_by(&[&tv, &phone], any),
+            vec![HEVC, AVC],
+            "a group: what all show"
+        );
+        assert_eq!(
+            shown_by(&[&soft_av1], any),
+            vec![AVC],
+            "AV1 in software is not shown"
+        );
+        // At 4K the TV's HEVC decoder (1080p at most) is no rung.
+        let at_4k = |w: &serde_json::Value, m: &'static str| {
+            w["hw"]["video"][m]["max"]
+                .as_str()
+                .is_none_or(|x| x == "3840x2160")
+        };
+        assert_eq!(shown_by(&[&tv], at_4k), vec![AV1, AVC]);
+    }
+
+    #[test]
+    fn rungs_that_refused_before_are_skipped_unless_all_did() {
+        let ladder = vec![r(AV1, GPU), r(AVC, GPU), r(AVC, CPU)];
+        assert_eq!(
+            usable(ladder.clone(), |x| *x == r(AV1, GPU)),
+            vec![r(AVC, GPU), r(AVC, CPU)]
+        );
+        assert_eq!(
+            usable(ladder.clone(), |_| true),
+            ladder,
+            "all of them again"
+        );
+        assert_eq!(usable(ladder.clone(), |_| false), ladder);
+    }
+
+    #[test]
+    fn a_refusal_is_reported_once_per_node_codec_and_encoding() {
+        let mut seen = Refusals::default();
+        assert!(seen.note("/dev/dri/renderD128", AV1, "av1_vaapi"));
+        assert!(
+            !seen.note("/dev/dri/renderD128", AV1, "av1_vaapi"),
+            "said once"
+        );
+        assert!(
+            seen.note("/dev/dri/renderD129", AV1, "av1_vaapi"),
+            "another GPU"
+        );
+        assert!(
+            seen.note("/dev/dri/renderD128", AV1, "luch-kms/av1_vaapi"),
+            "another way"
+        );
+        assert!(
+            seen.note("/dev/dri/renderD128", AVC, "h264_vaapi"),
+            "another codec"
+        );
+        assert!(seen.has("/dev/dri/renderD128", AV1, "av1_vaapi"));
+        assert!(!seen.has("/dev/dri/renderD128", HEVC, "hevc_vaapi"));
+    }
+
+    #[test]
+    fn a_gpus_refusal_is_not_offered_again_in_this_process() {
+        let node = "/dev/dri/renderD-offered-test";
+        let name = |m: &'static str| crate::enc::ffmpeg_name(m).to_string();
+        assert_eq!(
+            offered(node, vec![AV1, HEVC, AVC], name),
+            vec![AV1, HEVC, AVC]
+        );
+        assert!(note(node, AV1, "av1_vaapi"));
+        assert!(!note(node, AV1, "av1_vaapi"));
+        assert!(refused(node, AV1, "av1_vaapi"));
+        assert_eq!(offered(node, vec![AV1, HEVC, AVC], name), vec![HEVC, AVC]);
+        // Another GPU's AV1 is offered still.
+        assert_eq!(
+            offered("/dev/dri/renderD-other", vec![AV1], name),
+            vec![AV1]
+        );
+        // All of them refused: offered all the same (the ladder tries them again).
+        assert_eq!(offered(node, vec![AV1], name), vec![AV1]);
+    }
+
+    #[test]
+    fn a_refusal_steps_down_and_the_last_one_ends_the_show_naming_each() {
+        let mut climb = Climb::new(vec![r(AV1, GPU), r(AVC, GPU), r(AVC, CPU)]);
+        assert_eq!(climb.rung(), r(AV1, GPU));
+        assert_eq!(
+            climb.refused(
+                "av1_vaapi",
+                "encoder: avcodec_open2: Function not implemented"
+            ),
+            Step::Next(1)
+        );
+        assert_eq!(climb.rung(), r(AVC, GPU));
+        assert_eq!(
+            climb.refused("h264_vaapi", "encode: vaSyncSurface failed"),
+            Step::Next(2)
+        );
+        assert_eq!(climb.rung(), r(AVC, CPU));
+        let Step::End(words) = climb.refused("x264enc", "x264enc: could not open") else {
+            panic!("the last rung ends the show")
+        };
+        for said in [
+            "video/av01 av1_vaapi: encoder: avcodec_open2: Function not implemented",
+            "video/avc h264_vaapi: encode: vaSyncSurface failed",
+            "video/avc x264enc: x264enc: could not open",
+        ] {
+            assert!(words.contains(said), "{words}");
+        }
+        assert_eq!(climb.refusals.len(), 3);
+        // A ladder of one rung ends at its refusal.
+        let mut one = Climb::new(vec![r(AVC, CPU)]);
+        assert!(matches!(one.refused("libx264", "no"), Step::End(_)));
+    }
+
+    #[test]
+    fn the_log_says_what_refused_and_what_comes_next() {
+        let refusal = Refusal {
+            rung: r(AV1, GPU),
+            encoding: "av1_vaapi".into(),
+            error: "encoder: avcodec_open2: Invalid argument".into(),
+        };
+        assert_eq!(
+            refusal_line(&refusal, Some(("video/avc", "h264_vaapi"))),
+            "[luchd] encoder video/av01 av1_vaapi refused at start: encoder: avcodec_open2: Invalid argument; \
+             next video/avc h264_vaapi"
+        );
+        assert_eq!(
+            refusal_line(&refusal, None),
+            "[luchd] encoder video/av01 av1_vaapi refused at start: encoder: avcodec_open2: Invalid argument; \
+             no other encoder"
+        );
+    }
+
+    #[test]
+    fn only_an_encoders_refusal_in_luch_kms_steps_down() {
+        // Its last words (kms.c's die_encoder), or its exit status when they did not get through.
+        assert!(kms_refused(
+            "luch-kms: encoder refused: av1_vaapi: Function not implemented"
+        ));
+        assert!(kms_refused(
+            "luch-kms stopped sending (failed to fill whole buffer); it exited with status 3; its last lines: \
+             luch-kms: render node /dev/dri/renderD128"
+        ));
+        // A screen that is off, a missing permission, a crash, an ordinary error: the show ends as before.
+        for not in [
+            "luch-kms: the screen is off or asleep: no display shows a picture now",
+            "luch-kms: cannot read the screen without CAP_SYS_ADMIN: sudo setcap cap_sys_admin+ep /usr/bin/luch-kms",
+            "luch-kms: EGL init failed",
+            "luch-kms stopped sending (failed to fill whole buffer); it was killed by SIGSEGV (core dumped), saying nothing",
+            "luch-kms stopped sending (failed to fill whole buffer); it exited with status 1; its last lines: \
+             luch-kms: link failed: x",
+            "luch-kms stopped sending (failed to fill whole buffer); it exited with status 31, saying nothing",
+        ] {
+            assert!(!kms_refused(not), "{not}");
+        }
+    }
+
+    #[test]
+    fn only_the_encoders_failure_in_the_portals_capture_steps_down() {
+        for refused in [
+            "encoder: avcodec_open2 av1_vaapi: Invalid argument",
+            "encode: vaapi_encode: Input/output error",
+            "pipeline: Could not initialize supporting library. (Some(\"../ext/x264/gstx264enc.c(1580): \
+             gst_x264_enc_init_encoder (): /GstPipeline:pipeline0/GstX264Enc:venc:\\nCannot initialize x264 encoder.\"))",
+            "pipeline: Internal data stream error. (Some(\"../libs/gst/base/gstbasetransform.c: \
+             /GstPipeline:pipeline0/GstVaPostProc:vapostproc0:\\nstreaming stopped, reason not-negotiated (-4)\"))",
+        ] {
+            assert!(portal_refused(refused), "{refused}");
+        }
+        for not in [
+            "the shared screen went away (sharing stopped from the desktop, or the screen was unplugged): show again",
+            "pipeline: Internal data stream error. (Some(\"../src/gst/gstpipewiresrc.c: \
+             /GstPipeline:pipeline0/GstPipeWireSrc:pipewiresrc0:\\nstreaming stopped, reason not-negotiated (-4)\"))",
+            "pipeline: no element \"vapostproc\"",
+            "pipeline: error",
+        ] {
+            assert!(!portal_refused(not), "{not}");
+        }
+    }
+
+    #[test]
+    fn a_failure_before_the_first_keyframe_is_a_refusal_and_after_it_is_not() {
+        let (s, rx) = Start::new();
+        assert_eq!(*rx.borrow(), Begun::Waiting);
+        assert!(
+            s.failed("encode: vaSyncSurface failed"),
+            "nothing went out yet"
+        );
+        assert_eq!(
+            *rx.borrow(),
+            Begun::Refused("encode: vaSyncSurface failed".into())
+        );
+        assert!(s.failed("encode: again"), "the same start, still refused");
+        assert_eq!(
+            s.begun(),
+            Begun::Refused("encode: vaSyncSurface failed".into()),
+            "the first words stay"
+        );
+
+        let (s, rx) = Start::new();
+        s.keyframe();
+        assert_eq!(*rx.borrow(), Begun::Started);
+        assert!(!s.failed("encode: later"), "mid-show: not the ladder's");
+        assert_eq!(s.begun(), Begun::Started);
+        s.keyframe();
+        assert_eq!(s.begun(), Begun::Started);
+
+        // A still screen sent nothing: the show stopped waiting, and a later failure is the show's own.
+        let (s, _rx) = Start::new();
+        s.stop_waiting();
+        assert!(!s.failed("encode: x"));
+        // A keyframe after a refusal does not undo it (the rung is being taken down).
+        let (s, _rx) = Start::new();
+        assert!(s.failed("encoder: no"));
+        s.keyframe();
+        assert!(matches!(s.begun(), Begun::Refused(_)));
+        assert_eq!(Start::started().begun(), Begun::Started);
+    }
+}

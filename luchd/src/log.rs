@@ -79,6 +79,27 @@ pub fn describe_setup() {
     });
 }
 
+/// The GPU behind a render node (`/dev/dri/renderD128`), as gpu_words names it: "AMD amdgpu"; "unknown" when
+/// /sys does not say.
+pub fn node_gpu(node: &str) -> String {
+    let Some(name) = std::path::Path::new(node).file_name() else {
+        return "unknown".into();
+    };
+    let dev = std::path::Path::new("/sys/class/drm")
+        .join(name)
+        .join("device");
+    match std::fs::read_to_string(dev.join("vendor")) {
+        Ok(vendor) => {
+            let driver = std::fs::read_link(dev.join("driver"))
+                .ok()
+                .and_then(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .unwrap_or_default();
+            gpu_words(&[(vendor, driver)])
+        }
+        Err(_) => "unknown".into(),
+    }
+}
+
 /// The desktop and its session, as `XDG_CURRENT_DESKTOP` and `XDG_SESSION_TYPE` say them: "KDE (wayland)".
 fn desktop_words(desktop: &str, session: &str) -> String {
     let desktop = if desktop.trim().is_empty() {

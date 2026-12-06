@@ -13,6 +13,11 @@ session or a feature, so that it gets fixed without anyone filing an issue. The 
   (`session`), the video capture or encoder failing (`video`), luchd not starting (`startup`); luch-recv's picture or
   sound decoder failing (`picture`, `sound`), a session that cannot start (`session`) and not being able to listen
   (`startup`). luchctl reports its panics only: its other errors are luchd's answers or typing mistakes.
+- **An encoder that refused at a show's start** (level `error`, component `encoder`), even when the show went on: luchd
+  steps down its ladder (the codec picked, the GPU's other codecs, H.264 on the CPU last) and reports each refusal
+  once a process, with the render node and its GPU (`node_gpu`: maker and kernel driver), the codec, the encoder
+  (`av1_vaapi`, `luch-kms/hevc_vaapi`, `x264enc`, …), the error and what took over, so that the GPUs that refuse an
+  encoder they opened in the probe are known.
 
 ## What is sent
 

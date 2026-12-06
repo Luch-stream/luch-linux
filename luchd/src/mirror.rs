@@ -25,6 +25,7 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{broadcast, mpsc};
 
 use crate::display::{Layout, Size};
+use crate::ladder::{Begun, Climb, Refusal, Rung, Start, Step};
 
 static VIRTUAL_SETUP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 use luch_proto::control;
@@ -143,6 +144,10 @@ pub struct Target {
     /// The picture's codec (luch_proto::session::pick_codec): one this path encodes (`encoders`) and the receiver
     /// decodes, "video/av01", "video/hevc" or "video/avc".
     pub codec: &'static str,
+    /// The codecs every receiver of the picture shows (luch_proto::session::shows), when they are receivers of ours:
+    /// the ladder's other rungs (ladder.rs) when `codec`'s encoder refuses at the start. Empty for any other receiver,
+    /// which keeps `codec`.
+    pub shows: Vec<&'static str>,
     /// Web receiver: browsers take no UDP, media goes over its websocket instead.
     pub niri_virtual: bool,
     pub mirror169: bool,
@@ -536,6 +541,33 @@ async fn start_without_sound(
         return Some(Err("control channel closed".into()));
     }
     Some(await_ready(events).await)
+}
+
+/// A start in `codec` (the show's first, or the next rung of its ladder after a refusal, as a new size is: the same
+/// start with its codec changed), and the receiver's `ready` with the ports and key of the session it made anew. A
+/// receiver that refuses its sound gets the start again without it (start_without_sound), and `start` keeps that.
+async fn start_in(
+    name: &str,
+    codec: &'static str,
+    start: &mut Value,
+    cmd: &mpsc::Sender<Cmd>,
+    events: &mut broadcast::Receiver<Value>,
+) -> Result<Value, String> {
+    if let Some(video) = start.get_mut("video") {
+        video["codec"] = json!(codec);
+    }
+    cmd.send(Cmd::Send(start.clone()))
+        .await
+        .map_err(|_| "control channel closed")?;
+    match await_ready(events).await {
+        Err(e) if e.starts_with(SOUND_REFUSED) => {
+            match start_without_sound(name, &e, start, cmd, events).await {
+                Some(r) => r,
+                None => Err(e),
+            }
+        }
+        r => r,
+    }
 }
 
 /// A receiver's error or stop after a start, in words: an ordinary stop, a busy receiver (LUCH-2U), its refusal by
@@ -2349,7 +2381,12 @@ impl Can {
         let find = |e: &str| gst::ElementFactory::find(e).is_some();
         Can {
             vapostproc: find("vapostproc"),
-            va: crate::enc::encoders(&render_node(), &[AV1, AVC]),
+            // Not one that refused at a start before (ladder.rs).
+            va: crate::ladder::offered(
+                &render_node(),
+                crate::enc::encoders(&render_node(), &[AV1, AVC]),
+                |m| crate::enc::ffmpeg_name(m).to_string(),
+            ),
             gst: ["x264enc", "openh264enc"].into_iter().find(|e| find(e)),
             ffmpeg: crate::enc::software_encoder(),
             convert: find("videoconvert") && find("videoscale"),
@@ -2357,17 +2394,130 @@ impl Can {
     }
 }
 
-/// The rungs of the ladder: the GPU's way for `codec`, else the CPU's for H.264; None when neither is there.
-pub fn encoding_for(codec: &str, can: &Can) -> Option<Encoding> {
-    if can.vapostproc && can.va.contains(&codec) {
-        return Some(Encoding::Va);
+impl Can {
+    /// The codecs the GPU's way encodes: the VA-API encoders that open, fed by vapostproc.
+    fn gpu(&self) -> Vec<&'static str> {
+        if self.vapostproc {
+            self.va.clone()
+        } else {
+            Vec::new()
+        }
     }
-    if codec != luch_proto::session::AVC || !can.convert {
-        return None;
+
+    /// H.264 on the CPU: GStreamer's encoder, else FFmpeg's, with videoconvert and videoscale to feed it.
+    fn cpu(&self) -> Option<Encoding> {
+        self.gst
+            .map(Encoding::Gst)
+            .or(self.ffmpeg.map(Encoding::Ffmpeg))
+            .filter(|_| self.convert)
     }
-    can.gst
-        .map(Encoding::Gst)
-        .or(can.ffmpeg.map(Encoding::Ffmpeg))
+}
+
+/// What a show's path encodes with: the codecs its GPU encodes (`gpu`, without the ones that refused at a start
+/// before), H.264 on the CPU (`cpu`), and the ladder they make for the show (ladder.rs), on the render node its
+/// refusals are known by.
+pub struct Ways {
+    kms: bool,
+    node: String,
+    gpu: Vec<&'static str>,
+    cpu: Option<Encoding>,
+    rungs: Vec<Rung>,
+}
+
+impl Ways {
+    /// A show of sound only: no picture to encode.
+    fn sound_only(codec: &'static str) -> Ways {
+        Ways {
+            kms: false,
+            node: String::new(),
+            gpu: Vec::new(),
+            cpu: None,
+            rungs: vec![Rung { codec, gpu: true }],
+        }
+    }
+
+    /// This computer's for a show in `codec` to a receiver that shows `shows` (empty: one not of ours, which keeps
+    /// its codec), on luch-kms' path (`kms`) or the portal's. Opens encoders the first time: not on the runtime.
+    fn here(kms: bool, codec: &'static str, shows: &[&'static str]) -> Ways {
+        use luch_proto::session::{AV1, AVC, HEVC};
+        let (node, gpu, cpu) = if kms {
+            let node = crate::enc::display_render_node().unwrap_or_else(render_node);
+            let gpu = crate::ladder::offered(
+                &node,
+                crate::enc::encoders(&node, &[AV1, HEVC, AVC]),
+                |m| encoder_name(true, m, Encoding::Va),
+            );
+            (
+                node,
+                gpu,
+                crate::enc::software_encoder().map(Encoding::Ffmpeg),
+            )
+        } else {
+            let can = Can::here();
+            (render_node(), can.gpu(), can.cpu())
+        };
+        let mut rungs = rungs_for(codec, shows, &gpu, cpu.is_some());
+        // luch-kms with nothing found here: it is tried as before, it may have what this luchd's FFmpeg has not.
+        if rungs.is_empty() && kms {
+            rungs.push(Rung { codec, gpu: true });
+        }
+        let mut ways = Ways {
+            kms,
+            node,
+            gpu,
+            cpu,
+            rungs,
+        };
+        let rungs = std::mem::take(&mut ways.rungs);
+        ways.rungs = crate::ladder::usable(rungs, |r| {
+            r.gpu && crate::ladder::refused(&ways.node, r.codec, &ways.name(*r))
+        });
+        ways
+    }
+
+    /// How a rung is encoded on this path.
+    fn encoding(&self, r: Rung) -> Encoding {
+        match (r.gpu, self.cpu) {
+            (true, _) => Encoding::Va,
+            (false, Some(e)) => e,
+            (false, None) => Encoding::Ffmpeg("libx264"),
+        }
+    }
+
+    /// A rung's encoder by name, for the log, the reports and the refusals: `av1_vaapi`, `x264enc`,
+    /// `luch-kms/hevc_vaapi`, `luch-kms/cpu`.
+    fn name(&self, r: Rung) -> String {
+        encoder_name(self.kms, r.codec, self.encoding(r))
+    }
+}
+
+/// An encoder by name (Ways::name).
+fn encoder_name(kms: bool, codec: &str, e: Encoding) -> String {
+    match (kms, e) {
+        (true, Encoding::Va) => format!("luch-kms/{}", crate::enc::ffmpeg_name(codec)),
+        (true, _) => "luch-kms/cpu".into(),
+        (false, e) => e.name(codec).to_string(),
+    }
+}
+
+/// A show's rungs: the ladder (ladder::build) for a receiver of ours, which says what it shows (`shows`); for any
+/// other (a browser, a Chromecast, a Miracast sink, AirPlay) its one codec, on the GPU where this path has it, else
+/// H.264 on the CPU: a new start in another codec is ours only.
+fn rungs_for(
+    codec: &'static str,
+    shows: &[&'static str],
+    gpu: &[&'static str],
+    cpu: bool,
+) -> Vec<Rung> {
+    if !shows.is_empty() {
+        return crate::ladder::build(codec, shows, gpu, cpu);
+    }
+    let rung = if gpu.contains(&codec) {
+        Some(Rung { codec, gpu: true })
+    } else {
+        (codec == luch_proto::session::AVC && cpu).then_some(Rung { codec, gpu: false })
+    };
+    rung.into_iter().collect()
 }
 
 impl Can {
@@ -2916,6 +3066,7 @@ fn wire(
     idr: Arc<IdrGate>,
     pic: Picture,
     pcm: bool,
+    started: Arc<Start>,
 ) -> Arc<AtomicBool> {
     let (size, codec) = (pic.size, pic.codec);
     let need_head = Arc::new(AtomicBool::new(true));
@@ -2942,6 +3093,7 @@ fn wire(
         let venc = p.by_name("venc");
         let video = video.clone();
         let idr = idr.clone();
+        let started = started.clone();
         vsink.set_callbacks(
             gst_app::AppSinkCallbacks::builder()
                 .new_sample(move |s| {
@@ -2963,6 +3115,9 @@ fn wire(
                     let (pts, lat) = timing(s, buf.pts());
                     let map = buf.map_readable().map_err(|_| gst::FlowError::Error)?;
                     video.send_frame(&map, if key { F_IDR } else { 0 }, pts, lat);
+                    if key {
+                        started.keyframe();
+                    }
                     Ok(gst::FlowSuccess::Ok)
                 })
                 .build(),
@@ -2979,7 +3134,12 @@ fn wire(
                 .new_sample(move |s| {
                     // Runs on the capture thread: encode and send right here, no queue in between.
                     let sample = s.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                    // Before the first keyframe an encoder's failure is a refusal at the start: the show takes the next
+                    // rung of its ladder and reports it there (ladder.rs). After it, the show's own.
                     let report = |e: String| {
+                        if started.failed(&e) {
+                            return;
+                        }
                         if !warned.swap(true, Ordering::Relaxed) {
                             eprintln!("[luchd] video: {e}");
                             luch_proto::crash::error("video", &e);
@@ -3031,6 +3191,9 @@ fn wire(
                         }
                         let (_, lat) = timing(s, pts_rt); // capture -> encoded, measured after encode
                         video.send_frame(bytes, if idr { F_IDR } else { 0 }, pts, lat);
+                        if idr {
+                            started.keyframe();
+                        }
                     };
                     let enc = enc.as_mut().unwrap();
                     let r = match &frame {
@@ -3476,7 +3639,10 @@ pub fn encoders(kms: bool) -> Vec<&'static str> {
     use luch_proto::session::{AV1, AVC, HEVC};
     if kms {
         let node = crate::enc::display_render_node().unwrap_or_else(render_node);
-        let mut out = crate::enc::encoders(&node, &[AV1, HEVC, AVC]);
+        let mut out =
+            crate::ladder::offered(&node, crate::enc::encoders(&node, &[AV1, HEVC, AVC]), |m| {
+                encoder_name(true, m, Encoding::Va)
+            });
         if !out.contains(&AVC) && crate::enc::software_encoder().is_some() {
             out.push(AVC);
         }
@@ -3484,6 +3650,28 @@ pub fn encoders(kms: bool) -> Vec<&'static str> {
     } else {
         portal_codecs(&Can::here())
     }
+}
+
+/// luch-kms' options for a show's picture (`--size … --codec …`), as a child's arguments or a socket's line.
+fn kms_options(pic: &Picture) -> String {
+    let mut opts = format!(
+        "--size {}x{} --fps {FPS} --kbps {} --codec {}",
+        pic.size.width,
+        pic.size.height,
+        pic.kbps,
+        kms_codec(pic.codec)
+    );
+    if let Some(p) = pic.profile {
+        opts += &format!(" --profile {p}");
+    }
+    if pic.steady {
+        opts += &format!(" --keepalive-ms {} --max-fps {FPS}", keepalive_ms(true));
+    }
+    // Only for the CPU's rung: an older `luch-kms --serve` refuses what it does not know.
+    if pic.encoding != Encoding::Va {
+        opts += " --encode cpu";
+    }
+    opts
 }
 
 /// luch-kms' name for a codec.
@@ -3497,7 +3685,7 @@ fn kms_codec(mime: &str) -> &'static str {
 
 /// Lowest-latency video: luch-kms (KMS scanout -> EGL NV12 -> VA-API or software H.264 encoder) as a child, or through its
 /// socket, forwarding its packets as they come. `k` on its input forces an IDR. `dead` hears why the helper's stream
-/// ended when it was not stopped by us.
+/// ended when it was not stopped by us; `started`, its first keyframe.
 #[allow(clippy::too_many_arguments)]
 fn spawn_kms(
     video: Arc<Tx>,
@@ -3506,21 +3694,10 @@ fn spawn_kms(
     pipeline: gst::Pipeline,
     idr: Arc<IdrGate>,
     dead: mpsc::UnboundedSender<String>,
+    started: Arc<Start>,
 ) -> Result<Grabber, String> {
     use std::io::Write;
-    let (size, kbps) = (pic.size, pic.kbps);
-    let mut opts = format!(
-        "--size {}x{} --fps {FPS} --kbps {kbps} --codec {}",
-        size.width,
-        size.height,
-        kms_codec(pic.codec)
-    );
-    if let Some(p) = pic.profile {
-        opts += &format!(" --profile {p}");
-    }
-    if pic.steady {
-        opts += &format!(" --keepalive-ms {} --max-fps {FPS}", keepalive_ms(true));
-    }
+    let opts = kms_options(&pic);
     let (kind, out, to): KmsIo =
         match kms_socket().and_then(|p| std::os::unix::net::UnixStream::connect(p).ok()) {
             Some(mut s) => {
@@ -3543,7 +3720,7 @@ fn spawn_kms(
         to: Mutex::new(to),
     });
     Ok(Grabber::reading(
-        kind, out, video, need_head, pipeline, kick, dead,
+        kind, out, video, need_head, pipeline, kick, dead, started,
     ))
 }
 
@@ -3598,7 +3775,8 @@ fn kms_child(exe: &std::path::Path, args: &[&str]) -> Result<KmsIo, String> {
 }
 
 impl Grabber {
-    /// Starts the thread that forwards the helper's packets from `out`.
+    /// Starts the thread that forwards the helper's packets from `out`; `started` hears its first keyframe.
+    #[allow(clippy::too_many_arguments)]
     fn reading(
         kind: GrabberKind,
         mut out: Box<dyn std::io::Read + Send>,
@@ -3607,6 +3785,7 @@ impl Grabber {
         pipeline: gst::Pipeline,
         kick: Arc<KmsKick>,
         dead: mpsc::UnboundedSender<String>,
+        started: Arc<Start>,
     ) -> Self {
         let stopping = Arc::new(AtomicBool::new(false));
         let ours = stopping.clone();
@@ -3661,6 +3840,9 @@ impl Grabber {
                     cap.saturating_sub(base),
                     lat,
                 );
+                if idr {
+                    started.keyframe(); // the rung has started (ladder.rs)
+                }
                 k.kick(); // a request the cooldown held back
             };
             if !ours.load(Ordering::SeqCst) {
@@ -3995,6 +4177,76 @@ pub enum Ctl {
     Offset(String, f64),
 }
 
+/// How long a rung waits for its first keyframe before it counts as started: luch-kms opens its encoder and sends
+/// its first picture at once (its start takes a moment on some GPUs); the portal may send nothing while the screen is
+/// still, and play_capture waited for its first picture already.
+const KMS_START_WAIT: Duration = Duration::from_secs(5);
+const PORTAL_START_WAIT: Duration = Duration::from_secs(2);
+
+/// Where a show's capture takes its picture and sound: the portal's stream (or a niri output), the size, a virtual
+/// monitor's, played in a group, the sound's format.
+type CaptureFrom = (Option<(Option<i32>, u32)>, Size, bool, bool, SoundIn);
+
+/// The capture, built and played until its first picture (play_capture), its frames wired to the receivers'
+/// streams (`video`, `audio`, keyframes as `idr` lets them) and its encoder's start told to `started`.
+async fn capture_with(
+    from: CaptureFrom,
+    pic: Picture,
+    in_memory: bool,
+    (video, audio, idr): (Arc<Tx>, Arc<Tx>, Arc<IdrGate>),
+    started: Arc<Start>,
+) -> Result<(gst::Pipeline, Arc<AtomicBool>, bool), String> {
+    let (source, size, virtual_source, grouped, sound) = from;
+    tokio::task::spawn_blocking(move || {
+        play_capture(
+            source,
+            size,
+            virtual_source,
+            grouped,
+            sound,
+            pic,
+            in_memory,
+            |p| {
+                if std::env::var_os("LUCH_PROBE").is_some() {
+                    probe_stages(p);
+                }
+                let (v, a, i, s) = (video.clone(), audio.clone(), idr.clone(), started.clone());
+                wire(p, v, a, i, pic, sound.pcm, s)
+            },
+        )
+    })
+    .await
+    .map_err(|e| format!("pipeline: {e}"))
+    .and_then(|r| r)
+}
+
+/// The refusals of a show's start, reported (luch_proto::crash), each once a process for its GPU, codec and encoder,
+/// with what took over (`took`): which GPUs refuse what is worth knowing even when the show went on.
+fn report_refusals(ways: &Ways, path: &str, refusals: &[Refusal], took: &str) {
+    for r in refusals {
+        if !crate::ladder::note(&ways.node, r.rung.codec, &r.encoding) {
+            continue;
+        }
+        luch_proto::crash::error_with(
+            "encoder",
+            &format!(
+                "encoder {} {} refused at start: {}",
+                r.rung.codec, r.encoding, r.error
+            ),
+            &[
+                ("path", path.to_string()),
+                ("render_node", ways.node.clone()),
+                ("node_gpu", crate::log::node_gpu(&ways.node)),
+                ("codec", r.rung.codec.to_string()),
+                ("encoding", r.encoding.clone()),
+                ("on", if r.rung.gpu { "gpu" } else { "cpu" }.to_string()),
+                ("error", r.error.clone()),
+                ("took_over", took.to_string()),
+            ],
+        );
+    }
+}
+
 /// A receiver that answered its start: it is given its sockets in the session's loop.
 type Joined = (
     Member,
@@ -4036,35 +4288,32 @@ pub async fn run(
     if let Some(m) = capture_missing(!t.kms && !t.audio_only, !pcm, t.tone.is_some()) {
         return Err(End::Outcome(m));
     }
-    // The portal's picture on the GPU where it can, else H.264 on the CPU (encoding_for).
-    let encoding = if t.kms || t.audio_only {
-        Encoding::Va
+    // The encoders this show may start with, in order (ladder.rs): the portal's picture on the GPU where it can,
+    // else H.264 on the CPU; luch-kms' on the GPU that shows the screen, H.264 on the CPU last. A receiver of our own
+    // (`shows`) may be given another codec when one refuses; any other gets its one codec.
+    let ways = if t.audio_only {
+        Ways::sound_only(t.codec)
     } else {
-        let can = tokio::task::spawn_blocking(Can::here)
+        let (kms, codec, shows) = (t.kms, t.codec, t.shows.clone());
+        tokio::task::spawn_blocking(move || Ways::here(kms, codec, &shows))
             .await
-            .unwrap_or_default();
-        match encoding_for(t.codec, &can) {
-            Some(e) => {
-                if e != Encoding::Va && !SOFTWARE_TOLD.swap(true, Ordering::Relaxed) {
-                    eprintln!(
-                        "[luchd] no VA-API {} for the portal's picture here (vapostproc {}, VA encoders {:?}): \
-                         encoding H.264 in software ({})",
-                        t.codec,
-                        if can.vapostproc { "there" } else { "missing" },
-                        can.va,
-                        e.name(t.codec)
-                    );
-                }
-                e
-            }
-            None => {
-                return Err(End::Outcome(format!(
-                    "this computer encodes no {} for the portal's picture, on its GPU or its CPU",
-                    t.codec
-                )))
-            }
-        }
+            .map_err(|e| format!("encoders: {e}"))?
     };
+    let Some(first) = ways.rungs.first().copied() else {
+        return Err(End::Outcome(format!(
+            "this computer encodes no {} for the {} picture, on its GPU or its CPU",
+            t.codec,
+            if t.kms { "fast mode's" } else { "portal's" }
+        )));
+    };
+    if !t.kms && !first.gpu && !SOFTWARE_TOLD.swap(true, Ordering::Relaxed) {
+        eprintln!(
+            "[luchd] no VA-API {} for the portal's picture here (VA encoders {:?}): encoding H.264 in software ({})",
+            t.codec,
+            ways.gpu,
+            ways.encoding(first).name(first.codec)
+        );
+    }
     let wants_input = t.input.as_ref().is_some_and(|i| i.receiver_can) && t.ws.is_none();
     let mut portal = ClosePortal(if t.kms || t.niri_virtual || t.audio_only {
         None
@@ -4129,7 +4378,7 @@ pub async fn run(
         None
     };
 
-    let codec = t.codec;
+    let codec = first.codec;
     let kbps = match kbps_for(size.width, size.height) {
         k if t.kbps > 0 => k.min(t.kbps),
         k => k,
@@ -4159,110 +4408,290 @@ pub async fn run(
             g.primary.offset_ms,
         );
     }
-    cmd.send(Cmd::Send(start.clone()))
-        .await
-        .map_err(|_| "control channel closed")?;
-    let ready = match await_ready(&mut events).await {
-        Err(e) if e.starts_with(SOUND_REFUSED) => {
-            match start_without_sound(&t.name, &e, &mut start, &cmd, &mut events).await {
-                Some(r) => r?,
-                None => return Err(e.into()),
-            }
-        }
-        r => r?,
-    };
-    // The receiver's sound: only when its start has it (sound off, or refused, sends it none).
-    let target_sound = start.get("audio").is_some();
-    // Web receivers take media over their websocket; everything else gets UDP sockets.
+    let source = portal
+        .0
+        .as_ref()
+        .map(|c| {
+            let (fd, node) = c.pipewire();
+            (Some(fd), node)
+        })
+        .or(nv.as_ref().map(|n| (None, n.node)));
+    let grouped = group.is_some();
+    let tone = t.tone;
     let idr = Arc::new(IdrGate::new(IDR_COOLDOWN));
-    let (video, audio) = if let Some(ws) = t.ws.clone() {
-        (
-            Arc::new(Tx::ws(KIND_VIDEO, ws.video, Some(idr.clone()))),
-            Arc::new(Tx::ws(KIND_AUDIO, ws.audio, None).with_red(t.red)),
-        )
-    } else if let Some(c) = t.cast.clone() {
-        (
-            Arc::new(Tx::cast(KIND_VIDEO, c.video)),
-            Arc::new(Tx::cast(KIND_AUDIO, c.audio.filter(|_| target_sound))),
-        )
-    } else if let Some(sink) = &t.sink {
-        (
-            Arc::new(Tx::with(KIND_VIDEO, Out::Sink(sink.media.clone()))),
-            Arc::new(Tx::with(KIND_AUDIO, Out::Sink(sink.media.clone()))),
-        )
+    let (kms_dead, mut kms_died) = mpsc::unbounded_channel::<String>();
+    // What a report made during this show says of it (the tags stay until the next show sets its own).
+    let path = if t.audio_only {
+        "sound only"
+    } else if t.kms {
+        "kms"
+    } else if nv.is_some() {
+        "portal (niri virtual output)"
     } else {
-        let (vp, ap) = control::ready_ports(&ready).ok_or(format!("bad ready: {ready}"))?;
-        let io = |e: std::io::Error| format!("udp: {e}");
-        // A group: every member gets the streams of its role, each on its own sockets.
-        // Each receiver seals with the key of its own ready (PROTOCOL.md 4); one key serves both kinds.
-        let key = media_key(&ready)?;
-        let (mut vto, mut ato) = (Vec::new(), Vec::new());
-        let primary = group.as_ref().map(|g| g.primary.clone());
-        if primary.as_ref().is_none_or(|p| p.video()) {
-            vto.push((
-                t.ifname.clone(),
-                SocketAddrV4::new(t.address, vp),
-                key.clone(),
-                t.id.clone(),
-            ));
-        }
-        if primary.as_ref().is_none_or(|p| p.audio()) && target_sound {
-            ato.push((
-                t.ifname.clone(),
-                SocketAddrV4::new(t.address, ap),
-                key,
-                t.id.clone(),
-            ));
-        }
-        if let Some(g) = group.as_mut() {
-            let video_block = start["video"].clone();
-            let gid = g.id.clone();
-            let info = (gid.as_str(), g.timeline, g.mode, g.tolerance_ms);
-            for m in g.members.iter_mut() {
-                let mut st = member_start(&video_block, &m.audio, info, &m.who);
-                m.cmd
-                    .send(Cmd::Send(st.clone()))
-                    .await
-                    .map_err(|_| format!("{}: control channel closed", m.who.name))?;
-                let r = match await_ready(&mut m.events).await {
-                    Err(e) if e.starts_with(SOUND_REFUSED) => {
-                        m.audio = None;
-                        match start_without_sound(&m.who.name, &e, &mut st, &m.cmd, &mut m.events)
+        "portal"
+    };
+    luch_proto::crash::set_tag("path", path);
+    luch_proto::crash::set_extra("journal", "");
+    // Down the ladder until a rung starts: a start in its codec (a new one after a refusal, as for a new size: new
+    // ports, a new key), the capture, luch-kms, and its first keyframe. An encoder that refuses before it is taken
+    // down, said and reported, and the next rung starts; any other failure ends the show as before.
+    let mut climb = Climb::new(ways.rungs.clone());
+    let (ready, video, audio, pic, mut p, mut need_head, mut in_memory, kms) = loop {
+        let rung = climb.rung();
+        let (codec, encoding) = (rung.codec, ways.encoding(rung));
+        let ready = start_in(&t.name, codec, &mut start, &cmd, &mut events).await?;
+        // The receiver's sound: only when its start has it (sound off, or refused, sends it none).
+        let target_sound = start.get("audio").is_some();
+        // Web receivers take media over their websocket; everything else gets UDP sockets.
+        let (video, audio) = if let Some(ws) = t.ws.clone() {
+            (
+                Arc::new(Tx::ws(KIND_VIDEO, ws.video, Some(idr.clone()))),
+                Arc::new(Tx::ws(KIND_AUDIO, ws.audio, None).with_red(t.red)),
+            )
+        } else if let Some(c) = t.cast.clone() {
+            (
+                Arc::new(Tx::cast(KIND_VIDEO, c.video)),
+                Arc::new(Tx::cast(KIND_AUDIO, c.audio.filter(|_| target_sound))),
+            )
+        } else if let Some(sink) = &t.sink {
+            (
+                Arc::new(Tx::with(KIND_VIDEO, Out::Sink(sink.media.clone()))),
+                Arc::new(Tx::with(KIND_AUDIO, Out::Sink(sink.media.clone()))),
+            )
+        } else {
+            let (vp, ap) = control::ready_ports(&ready).ok_or(format!("bad ready: {ready}"))?;
+            let io = |e: std::io::Error| format!("udp: {e}");
+            // A group: every member gets the streams of its role, each on its own sockets.
+            // Each receiver seals with the key of its own ready (PROTOCOL.md 4); one key serves both kinds.
+            let key = media_key(&ready)?;
+            let (mut vto, mut ato) = (Vec::new(), Vec::new());
+            let primary = group.as_ref().map(|g| g.primary.clone());
+            if primary.as_ref().is_none_or(|p| p.video()) {
+                vto.push((
+                    t.ifname.clone(),
+                    SocketAddrV4::new(t.address, vp),
+                    key.clone(),
+                    t.id.clone(),
+                ));
+            }
+            if primary.as_ref().is_none_or(|p| p.audio()) && target_sound {
+                ato.push((
+                    t.ifname.clone(),
+                    SocketAddrV4::new(t.address, ap),
+                    key,
+                    t.id.clone(),
+                ));
+            }
+            if let Some(g) = group.as_mut() {
+                let video_block = start["video"].clone();
+                let gid = g.id.clone();
+                let info = (gid.as_str(), g.timeline, g.mode, g.tolerance_ms);
+                for m in g.members.iter_mut() {
+                    let mut st = member_start(&video_block, &m.audio, info, &m.who);
+                    m.cmd
+                        .send(Cmd::Send(st.clone()))
+                        .await
+                        .map_err(|_| format!("{}: control channel closed", m.who.name))?;
+                    let r = match await_ready(&mut m.events).await {
+                        Err(e) if e.starts_with(SOUND_REFUSED) => {
+                            m.audio = None;
+                            match start_without_sound(
+                                &m.who.name,
+                                &e,
+                                &mut st,
+                                &m.cmd,
+                                &mut m.events,
+                            )
                             .await
-                        {
-                            Some(r) => r,
-                            None => Err(e),
+                            {
+                                Some(r) => r,
+                                None => Err(e),
+                            }
+                        }
+                        r => r,
+                    }
+                    .map_err(|e| format!("{}: {e}", m.who.name))?;
+                    let key = media_key(&r).map_err(|e| format!("{}: {e}", m.who.name))?;
+                    if let (true, Some(vp)) = (m.who.video(), port_of(&r, "video_port")) {
+                        vto.push((
+                            m.ifname.clone(),
+                            SocketAddrV4::new(m.address, vp),
+                            key.clone(),
+                            m.who.id.clone(),
+                        ));
+                    }
+                    if let (true, true, Some(ap)) =
+                        (m.who.audio(), m.audio.is_some(), port_of(&r, "audio_port"))
+                    {
+                        ato.push((
+                            m.ifname.clone(),
+                            SocketAddrV4::new(m.address, ap),
+                            key,
+                            m.who.id.clone(),
+                        ));
+                    }
+                }
+            }
+            (
+                Arc::new(Tx::open_many(KIND_VIDEO, &vto, 40, false).map_err(io)?),
+                Arc::new(Tx::open_many(KIND_AUDIO, &ato, 48, t.red).map_err(io)?),
+            )
+        };
+
+        let pic = Picture {
+            codec,
+            size,
+            kbps,
+            profile: t.sink.as_ref().and_then(|s| s.profile),
+            steady: t.sink.is_some(),
+            encoding,
+        };
+        luch_proto::crash::set_tag("codec", codec);
+        luch_proto::crash::set_tag(
+            "encoder",
+            &if t.kms {
+                ways.name(rung)
+            } else {
+                encoding.name(codec).to_string()
+            },
+        );
+        let (started, mut begun) = Start::new();
+        let sound = SoundIn { pcm, tone };
+        let captured = capture_with(
+            (source, size, virtual_source, grouped, sound),
+            pic,
+            false,
+            (video.clone(), audio.clone(), idr.clone()),
+            started.clone(),
+        )
+        .await;
+        let refused = match captured {
+            Ok((p, need_head, in_memory)) => {
+                let kms = if t.kms {
+                    match spawn_kms(
+                        video.clone(),
+                        need_head.clone(),
+                        pic,
+                        p.clone(),
+                        idr.clone(),
+                        kms_dead.clone(),
+                        started.clone(),
+                    ) {
+                        Ok(k) => Some(k),
+                        Err(e) => {
+                            let _ = p.set_state(gst::State::Null);
+                            let _ = cmd.send(Cmd::Send(json!({"t": "stop"}))).await;
+                            return Err(e.into());
                         }
                     }
-                    r => r,
+                } else {
+                    None
+                };
+                // Its first keyframe, a refusal before it, or a while without either (a still screen may send
+                // nothing on the portal's path): it has started then. Sound only has no picture to wait for.
+                if t.audio_only {
+                    started.stop_waiting();
                 }
-                .map_err(|e| format!("{}: {e}", m.who.name))?;
-                let key = media_key(&r).map_err(|e| format!("{}: {e}", m.who.name))?;
-                if let (true, Some(vp)) = (m.who.video(), port_of(&r, "video_port")) {
-                    vto.push((
-                        m.ifname.clone(),
-                        SocketAddrV4::new(m.address, vp),
-                        key.clone(),
-                        m.who.id.clone(),
-                    ));
-                }
-                if let (true, true, Some(ap)) =
-                    (m.who.audio(), m.audio.is_some(), port_of(&r, "audio_port"))
-                {
-                    ato.push((
-                        m.ifname.clone(),
-                        SocketAddrV4::new(m.address, ap),
-                        key,
-                        m.who.id.clone(),
-                    ));
+                let wait = tokio::time::sleep(if t.kms {
+                    KMS_START_WAIT
+                } else {
+                    PORTAL_START_WAIT
+                });
+                tokio::pin!(wait);
+                let refused = loop {
+                    tokio::select! {
+                        _ = begun.changed() => match begun.borrow().clone() {
+                            Begun::Refused(e) => break Some(e),
+                            Begun::Started => break None,
+                            Begun::Waiting => {}
+                        },
+                        _ = &mut wait => {
+                            started.stop_waiting();
+                            break None;
+                        }
+                        Some(why) = kms_died.recv() => {
+                            if crate::ladder::kms_refused(&why) {
+                                break Some(why);
+                            }
+                            let _ = p.set_state(gst::State::Null);
+                            if let Some(k) = kms {
+                                k.stop();
+                            }
+                            let _ = cmd.send(Cmd::Send(json!({"t": "stop"}))).await;
+                            return Err(kms_end(why));
+                        }
+                        c = ctl.recv() => match c {
+                            Some(Ctl::Stop) | None => {
+                                let _ = p.set_state(gst::State::Null);
+                                if let Some(k) = kms {
+                                    k.stop();
+                                }
+                                let _ = cmd.send(Cmd::Send(json!({"t": "stop"}))).await;
+                                return Ok("stopped");
+                            }
+                            Some(Ctl::Join(_, tx)) => {
+                                let _ = tx.send(Err("the show has not started yet".into()));
+                            }
+                            Some(Ctl::Leave(_, tx)) => {
+                                let _ = tx.send(Err("the show has not started yet".into()));
+                            }
+                            Some(Ctl::JoinAirPlay(_, tx)) => {
+                                let _ = tx.send(Err("the show has not started yet".into()));
+                            }
+                            Some(Ctl::Offset(..)) => {}
+                        },
+                    }
+                };
+                match refused {
+                    None => break (ready, video, audio, pic, p, need_head, in_memory, kms),
+                    Some(e) => {
+                        let _ = p.set_state(gst::State::Null);
+                        if let Some(k) = kms {
+                            k.stop();
+                        }
+                        while kms_died.try_recv().is_ok() {}
+                        e
+                    }
                 }
             }
+            Err(e) => match started.begun() {
+                Begun::Refused(w) => w,
+                _ if crate::ladder::portal_refused(&e) => e,
+                _ => {
+                    let _ = cmd.send(Cmd::Send(json!({"t": "stop"}))).await;
+                    return Err(e.into());
+                }
+            },
+        };
+        let name = ways.name(rung);
+        match climb.refused(&name, &refused) {
+            Step::Next(_) => {
+                let next = climb.rung();
+                eprintln!(
+                    "{}",
+                    crate::ladder::refusal_line(
+                        climb.refusals.last().unwrap(),
+                        Some((next.codec, &ways.name(next)))
+                    )
+                );
+            }
+            Step::End(words) => {
+                eprintln!(
+                    "{}",
+                    crate::ladder::refusal_line(climb.refusals.last().unwrap(), None)
+                );
+                report_refusals(&ways, path, &climb.refusals, "nothing: the show ended");
+                let _ = cmd.send(Cmd::Send(json!({"t": "stop"}))).await;
+                return Err(words.into());
+            }
         }
-        (
-            Arc::new(Tx::open_many(KIND_VIDEO, &vto, 40, false).map_err(io)?),
-            Arc::new(Tx::open_many(KIND_AUDIO, &ato, 48, t.red).map_err(io)?),
-        )
     };
+    let (codec, encoding) = (pic.codec, pic.encoding);
+    // Which GPUs refuse what, even when the next rung took over (that is the point).
+    if !climb.refusals.is_empty() {
+        let took = format!("{} {}", codec, ways.name(climb.rung()));
+        report_refusals(&ways, path, &climb.refusals, &took);
+    }
 
     // The receiver's input comes back on the video flow (PROTOCOL.md 4i); nothing is injected before a grant. In a
     // group its socket is the target's own (the first video destination when the target shows the picture), and the
@@ -4340,80 +4769,6 @@ pub async fn run(
         }
     }
 
-    let source = portal
-        .0
-        .as_ref()
-        .map(|c| {
-            let (fd, node) = c.pipewire();
-            (Some(fd), node)
-        })
-        .or(nv.as_ref().map(|n| (None, n.node)));
-    let grouped = group.is_some();
-    let tone = t.tone;
-    let pic = Picture {
-        codec,
-        size,
-        kbps,
-        profile: t.sink.as_ref().and_then(|s| s.profile),
-        steady: t.sink.is_some(),
-        encoding,
-    };
-    // What a report made during this show says of it (the tags stay until the next show sets its own).
-    let path = if t.audio_only {
-        "sound only"
-    } else if t.kms {
-        "kms"
-    } else if nv.is_some() {
-        "portal (niri virtual output)"
-    } else {
-        "portal"
-    };
-    luch_proto::crash::set_tag("path", path);
-    luch_proto::crash::set_tag("codec", codec);
-    luch_proto::crash::set_tag(
-        "encoder",
-        if t.kms {
-            "luch-kms"
-        } else {
-            encoding.name(codec)
-        },
-    );
-    luch_proto::crash::set_extra("journal", "");
-    // The capture, built and played until its first picture: zero copy where it can (`in_memory` false), else with
-    // the portal's frames in memory.
-    let start_capture = |in_memory: bool| {
-        let (video, audio, idr) = (video.clone(), audio.clone(), idr.clone());
-        async move {
-            tokio::task::spawn_blocking(move || {
-                play_capture(
-                    source,
-                    size,
-                    virtual_source,
-                    grouped,
-                    SoundIn { pcm, tone },
-                    pic,
-                    in_memory,
-                    |p| {
-                        if std::env::var_os("LUCH_PROBE").is_some() {
-                            probe_stages(p);
-                        }
-                        wire(p, video.clone(), audio.clone(), idr.clone(), pic, pcm)
-                    },
-                )
-            })
-            .await
-            .map_err(|e| format!("pipeline: {e}"))
-            .and_then(|r| r)
-        }
-    };
-    let started = start_capture(false).await;
-    let (mut p, mut need_head, mut in_memory) = match started {
-        Ok(r) => r,
-        Err(e) => {
-            let _ = cmd.send(Cmd::Send(json!({"t": "stop"}))).await;
-            return Err(e.into());
-        }
-    };
     if group.is_some() {
         // The pts clock is the pipeline's running time, the clock every pts here is on.
         let pc = p.clone();
@@ -4425,18 +4780,15 @@ pub async fn run(
         video.start_timeline();
         audio.start_timeline();
     }
-    let (kms_dead, mut kms_died) = mpsc::unbounded_channel::<String>();
-    let kms = if t.kms {
-        Some(spawn_kms(
-            video.clone(),
-            need_head.clone(),
+    // The capture built again mid-show (with the frames in memory, after its format was lost): this rung's.
+    let start_capture = |in_memory: bool| {
+        capture_with(
+            (source, size, virtual_source, grouped, SoundIn { pcm, tone }),
             pic,
-            p.clone(),
-            idr.clone(),
-            kms_dead,
-        )?)
-    } else {
-        None
+            in_memory,
+            (video.clone(), audio.clone(), idr.clone()),
+            Start::started(),
+        )
     };
     // A group's members: their events in one stream, tagged with the member's number (1..; 0 is the target).
     let (member_tx, mut member_rx) = mpsc::channel::<(usize, Value)>(64);
@@ -5281,6 +5633,18 @@ mod tests {
     #[test]
     fn without_va_api_the_portal_path_encodes_h264_in_software() {
         use luch_proto::session::{AV1, AVC};
+        // The one rung of a receiver not of ours, and how it is encoded.
+        let encoding_for = |codec, can: &Can| {
+            rungs_for(codec, &[], &can.gpu(), can.cpu().is_some())
+                .first()
+                .map(|r| {
+                    if r.gpu {
+                        Encoding::Va
+                    } else {
+                        can.cpu().unwrap()
+                    }
+                })
+        };
         let nvidia = Can {
             vapostproc: false,
             va: vec![],
@@ -5385,7 +5749,7 @@ mod tests {
             let video = Arc::new(Tx::udp(KIND_VIDEO, vec![d]));
             let audio = Arc::new(Tx::udp(KIND_AUDIO, vec![]));
             let idr = Arc::new(IdrGate::new(Duration::from_millis(100)));
-            wire(&p, video, audio, idr.clone(), pic, false);
+            wire(&p, video, audio, idr.clone(), pic, false, Start::started());
             p.set_state(gst::State::Playing).unwrap();
             let mut buf = [0u8; 2048];
             // The first datagram of each frame (its offset 0) and whether it is an IDR.
@@ -5409,6 +5773,64 @@ mod tests {
             idr.request();
             assert!(sps(&next(true)), "{encoding:?}: the keyframe asked for");
             p.set_state(gst::State::Null).unwrap();
+        }
+    }
+
+    /// The portal's rung has started when its first keyframe went out; an encoder that will not open (or encode)
+    /// before that is a refusal at the start, which the show answers with the next rung.
+    #[test]
+    fn the_encoder_tells_the_start_or_its_refusal() {
+        use crate::ladder::Begun;
+        gst::init().unwrap();
+        let run = |encoding: Encoding| {
+            let size = Size {
+                width: 320,
+                height: 180,
+            };
+            let pic = Picture {
+                codec: luch_proto::session::AVC,
+                size,
+                kbps: 2000,
+                profile: None,
+                steady: false,
+                encoding,
+            };
+            let desc = format!(
+                "videotestsrc is-live=true pattern=ball ! video/x-raw,width=640,height=480,framerate=30/1 \
+                 {}! appsink name=v sync=false max-buffers=1 drop=true \
+                 audiotestsrc is-live=true ! audioconvert ! audio/x-raw,rate=48000,channels=2 \
+                 ! opusenc frame-size=5 ! appsink name=a sync=false",
+                cpu_chain(size, pic)
+            );
+            let p = gst::parse::launch(&desc)
+                .unwrap()
+                .downcast::<gst::Pipeline>()
+                .unwrap();
+            let video = Arc::new(Tx::udp(KIND_VIDEO, vec![]));
+            let audio = Arc::new(Tx::udp(KIND_AUDIO, vec![]));
+            let idr = Arc::new(IdrGate::new(Duration::from_millis(100)));
+            let (started, begun) = Start::new();
+            wire(&p, video, audio, idr, pic, false, started);
+            p.set_state(gst::State::Playing).unwrap();
+            let until = std::time::Instant::now() + Duration::from_secs(5);
+            while *begun.borrow() == Begun::Waiting && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            p.set_state(gst::State::Null).unwrap();
+            let b = begun.borrow().clone();
+            b
+        };
+        match crate::enc::software_encoder() {
+            Some(e) => assert_eq!(run(Encoding::Ffmpeg(e)), Begun::Started),
+            None => eprintln!("FFmpeg has no software H.264 here: skipped"),
+        }
+        if gst::ElementFactory::find("x264enc").is_some() {
+            assert_eq!(run(Encoding::Gst("x264enc")), Begun::Started);
+        }
+        // An encoder FFmpeg does not have: refused before anything went out.
+        match run(Encoding::Ffmpeg("no_such_h264_encoder")) {
+            Begun::Refused(e) => assert!(crate::ladder::portal_refused(&e), "{e}"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -6079,6 +6501,7 @@ mod tests {
                 encoding: Encoding::Va,
             },
             false,
+            Start::started(),
         );
         p.set_state(gst::State::Playing).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
@@ -6494,6 +6917,129 @@ mod tests {
         ));
     }
 
+    /// A rung that refused at the start: the receiver gets the start again in the next rung's codec, as for a new size,
+    /// and its new `ready` (new ports, a new key) is the one the show goes on with. Over the real control messages, a
+    /// fake receiver answering.
+    #[tokio::test]
+    async fn the_next_rung_is_a_new_start_in_its_codec_and_a_new_ready() {
+        use luch_proto::session::{AV1, AVC};
+        let (cmd, mut sent) = mpsc::channel(4);
+        let (events_tx, mut events) = broadcast::channel(8);
+        let mut start = control::start(
+            Some(&control::Video {
+                codec: AV1,
+                width: 1920,
+                height: 1080,
+                fps: 60,
+            }),
+            Some(&json!({"codec": "audio/opus", "rate": 48000, "channels": 2, "frame_ms": 5})),
+        );
+        let receiver = tokio::spawn(async move {
+            let mut codecs = Vec::new();
+            for port in [1000, 2000] {
+                let Some(Cmd::Send(s)) = sent.recv().await else {
+                    panic!("no start")
+                };
+                assert_eq!(s["t"], "start");
+                assert_eq!(s["audio"]["codec"], "audio/opus", "the sound stays: {s}");
+                codecs.push(s["video"]["codec"].as_str().unwrap().to_string());
+                // What the first session said before it was replaced is not its answer.
+                events_tx.send(json!({"t": "keyframe"})).unwrap();
+                events_tx
+                    .send(json!({"t": "ready", "video_port": port, "audio_port": port + 1}))
+                    .unwrap();
+            }
+            codecs
+        });
+        let first = start_in("TV", AV1, &mut start, &cmd, &mut events)
+            .await
+            .unwrap();
+        assert_eq!(port_of(&first, "video_port"), Some(1000));
+        let next = start_in("TV", AVC, &mut start, &cmd, &mut events)
+            .await
+            .unwrap();
+        assert_eq!(port_of(&next, "video_port"), Some(2000));
+        assert_eq!(port_of(&next, "audio_port"), Some(2001));
+        assert_eq!(start["video"]["codec"], AVC);
+        assert_eq!(receiver.await.unwrap(), vec![AV1, AVC]);
+
+        // A receiver that refuses the next codec: its refusal is the answer.
+        let (cmd, mut sent) = mpsc::channel(4);
+        let (events_tx, mut events) = broadcast::channel(8);
+        tokio::spawn(async move {
+            let _ = sent.recv().await;
+            events_tx
+                .send(
+                    json!({"t": "error", "code": "codec", "detail": "video/hevc", "for": "start"}),
+                )
+                .unwrap();
+        });
+        let e = start_in(
+            "TV",
+            luch_proto::session::HEVC,
+            &mut start,
+            &cmd,
+            &mut events,
+        )
+        .await
+        .unwrap_err();
+        assert!(e.contains("video/hevc"), "{e}");
+    }
+
+    /// A receiver of ours gets the ladder; any other keeps its one codec, on the GPU, else H.264 on the CPU.
+    #[test]
+    fn a_receiver_not_of_ours_keeps_its_one_codec() {
+        use luch_proto::session::{AV1, AVC, HEVC};
+        let r = |codec, gpu| Rung { codec, gpu };
+        assert_eq!(
+            rungs_for(AV1, &[AV1, HEVC, AVC], &[AV1, AVC], true),
+            vec![r(AV1, true), r(AVC, true), r(AVC, false)]
+        );
+        assert_eq!(rungs_for(AVC, &[], &[AV1, AVC], true), vec![r(AVC, true)]);
+        assert_eq!(rungs_for(AVC, &[], &[AV1], true), vec![r(AVC, false)]);
+        assert_eq!(rungs_for(HEVC, &[], &[HEVC], true), vec![r(HEVC, true)]);
+        assert!(rungs_for(HEVC, &[], &[AV1], true).is_empty());
+        assert!(rungs_for(AVC, &[], &[], false).is_empty());
+        assert_eq!(encoder_name(true, AV1, Encoding::Va), "luch-kms/av1_vaapi");
+        assert_eq!(
+            encoder_name(true, AVC, Encoding::Ffmpeg("libx264")),
+            "luch-kms/cpu"
+        );
+        assert_eq!(encoder_name(false, HEVC, Encoding::Va), "hevc_vaapi");
+        assert_eq!(
+            encoder_name(false, AVC, Encoding::Gst("x264enc")),
+            "x264enc"
+        );
+    }
+
+    /// luch-kms' options for a rung: the codec, and the CPU asked for on the last rung (H.264 in software).
+    #[test]
+    fn luch_kms_is_asked_for_the_rungs_codec_and_way() {
+        use luch_proto::session::{AV1, AVC};
+        let pic = |codec, encoding| Picture {
+            codec,
+            size: Size {
+                width: 1920,
+                height: 1080,
+            },
+            kbps: 20_000,
+            profile: None,
+            steady: false,
+            encoding,
+        };
+        let gpu = kms_options(&pic(AV1, Encoding::Va));
+        assert!(gpu.contains("--codec av1"), "{gpu}");
+        assert!(
+            !gpu.contains("--encode"),
+            "{gpu}: an older luch-kms --serve takes it as before"
+        );
+        let cpu = kms_options(&pic(AVC, Encoding::Ffmpeg("libx264")));
+        assert!(
+            cpu.contains("--codec h264") && cpu.ends_with("--encode cpu"),
+            "{cpu}"
+        );
+    }
+
     #[tokio::test]
     async fn kms_idr_resends_opus_head_without_requesting_video_idr() {
         gst::init().unwrap();
@@ -6525,6 +7071,7 @@ mod tests {
                 encoding: Encoding::Va,
             },
             false,
+            Start::started(),
         );
         pipeline.set_state(gst::State::Playing).unwrap();
         for _ in 0..2 {
@@ -6689,6 +7236,7 @@ mod tests {
             gst::Pipeline::new(),
             kick,
             dead,
+            Start::new().0,
         );
         let why = died.blocking_recv().unwrap();
         assert!(why.starts_with("luch-kms stopped sending"), "{why}");
@@ -6752,6 +7300,7 @@ mod tests {
                 gst::Pipeline::new(),
                 kick,
                 dead,
+                Start::new().0,
             );
             helper.write_all(&kms_frame(true, 5_000, b"idr")).unwrap();
             (g, helper, died)
@@ -6805,6 +7354,66 @@ mod tests {
             "luch-kms: the screen is off or asleep: no display shows a picture now"
         );
         assert!(expected_end(&why));
+        g.stop();
+    }
+
+    /// The fast mode's rung has started when luch-kms' first keyframe went out; an encoder that refused before it
+    /// says so in its last words, which the show tells from the other ways luch-kms ends.
+    #[test]
+    fn the_kms_reader_tells_the_start_and_an_encoders_refusal() {
+        use crate::ladder::{Begun, Start};
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+        gst::init().unwrap();
+        let (rx, d) = pair();
+        rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let video = Arc::new(Tx::udp(KIND_VIDEO, vec![d]));
+        let idr = Arc::new(IdrGate::new(Duration::from_millis(100)));
+        let start = || {
+            let (ours, helper) = UnixStream::pair().unwrap();
+            let (out, to) = (ours.try_clone().unwrap(), ours.try_clone().unwrap());
+            let kick = Arc::new(KmsKick {
+                idr: idr.clone(),
+                to: Mutex::new(Box::new(to)),
+            });
+            let (dead, died) = mpsc::unbounded_channel();
+            let (started, begun) = Start::new();
+            let g = Grabber::reading(
+                GrabberKind::Socket(ours),
+                Box::new(out),
+                video.clone(),
+                Arc::new(AtomicBool::new(false)),
+                gst::Pipeline::new(),
+                kick,
+                dead,
+                started,
+            );
+            (g, helper, died, begun)
+        };
+        let mut buf = [0u8; 64];
+
+        // A P-frame is no start; the keyframe is.
+        let (g, mut helper, _died, begun) = start();
+        helper.write_all(&kms_frame(false, 1_000, b"p")).unwrap();
+        rx.recv(&mut buf).unwrap();
+        assert_eq!(*begun.borrow(), Begun::Waiting);
+        helper.write_all(&kms_frame(true, 2_000, b"idr")).unwrap();
+        rx.recv(&mut buf).unwrap();
+        assert_eq!(*begun.borrow(), Begun::Started);
+        g.stop();
+
+        // Its encoder refused before any picture: those words reach the show, and they are a refusal.
+        let (g, mut helper, mut died, begun) = start();
+        let text = b"encoder refused: av1_vaapi: Function not implemented";
+        let mut last = (text.len() as u32).to_be_bytes().to_vec();
+        last.push(2);
+        last.extend([0u8; 8]);
+        last.extend(text);
+        helper.write_all(&last).unwrap();
+        drop(helper);
+        let why = died.blocking_recv().unwrap();
+        assert!(crate::ladder::kms_refused(&why), "{why}");
+        assert_eq!(*begun.borrow(), Begun::Waiting);
         g.stop();
     }
 }

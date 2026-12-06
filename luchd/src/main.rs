@@ -22,6 +22,7 @@ mod enc;
 mod find;
 mod in_step;
 mod input;
+mod ladder;
 mod latency;
 mod limits;
 mod log;
@@ -3901,6 +3902,27 @@ async fn start_mirror(
         }
         None => codec,
     };
+    // The codecs the picture may step down to when its encoder refuses at the start (ladder.rs): what the target
+    // and every member that shows the picture show, at its size.
+    let shows = {
+        let s = st.lock().await;
+        let mut shown: Vec<&Value> = vec![&welcome];
+        shown.extend(
+            group
+                .iter()
+                .flat_map(|g| g.members.iter())
+                .filter(|m| m.who.video())
+                .map(|m| s.welcomes.get(&m.who.id).unwrap_or(&Value::Null)),
+        );
+        // A decoder's largest picture (hw.video[codec].max) is for either way round.
+        let (long, short) = (size.width.max(size.height), size.width.min(size.height));
+        ladder::shown_by(&shown, |w, m| {
+            w["hw"]["video"][m]["max"]
+                .as_str()
+                .and_then(p::session::parse_size)
+                .is_none_or(|(a, b)| a.max(b) >= long && a.min(b) >= short)
+        })
+    };
     // The sound is one stream too: in a format every receiver with sound plays (PCM for the iOS app, which has no
     // Opus), with copies of earlier frames when all of them read them. One that plays none of it goes without sound,
     // and says so here; AirPlay speakers take it before it is encoded and have no say (limits::agree_group).
@@ -3957,6 +3979,7 @@ async fn start_mirror(
         source,
         kms,
         codec,
+        shows,
         ws,
         cast: None,
         sink: None,
@@ -4228,6 +4251,7 @@ async fn start_cast_mirror(
         },
         kms,
         codec: started.codec.unwrap_or(p::session::AVC),
+        shows: Vec::new(),
         niri_virtual,
         mirror169,
         ws: None,
@@ -4902,6 +4926,7 @@ async fn start_airplay_screen(
         source: kind,
         kms,
         codec,
+        shows: Vec::new(),
         ws: Some(ws),
         size,
         niri_virtual,
@@ -5045,6 +5070,7 @@ async fn start_airplay_group(
         source: ashpd::desktop::screencast::SourceType::MONITOR,
         kms: false,
         codec: p::session::AVC,
+        shows: Vec::new(),
         ws: Some(ws),
         size: display::Size::default(),
         niri_virtual: false,
@@ -5511,6 +5537,7 @@ impl MiracastShow {
             },
             kms,
             codec: opened.codec(),
+            shows: Vec::new(),
             niri_virtual: source == "virtual" && mirror::niri_virtual_available(),
             mirror169: source == "fast169",
             ws: None,

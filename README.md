@@ -106,6 +106,12 @@ no B-frames, one reference frame, infinite GOP with IDR on request, a one-frame 
 encoder preset, and packets leave the moment the encoder returns them. Sockets are bound to the LAN
 interface, so a full-tunnel VPN never carries the stream.
 
+An encoder the probe opened may still refuse when the show starts (at its real size, with vapostproc's buffers, in
+luch-kms, at its first frames). The show then starts again on the next rung of its ladder: the codec picked first,
+the GPU's other codecs the receiver shows (AV1, HEVC, H.264), and only when all of them refused, H.264 on the CPU.
+The receiver gets a new `start` in that codec, as for a new size; the refusal is said in the log, reported, and not
+tried again until luchd restarts.
+
 ## Requirements
 
 - Linux with Mesa EGL and a VA-API encoder (Intel iHD tested; AMD radeonsi should work), or software `libx264` or `libopenh264` for `fast` mode.
