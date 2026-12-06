@@ -119,9 +119,9 @@ pub fn encoders(node: &str, mimes: &[&'static str]) -> Vec<&'static str> {
 
 /// The software H.264 encoder to use when the GPU has no VA-API encoder.
 pub fn software_encoder() -> Option<&'static str> {
-    ["libx264", "libopenh264"].into_iter().find(|codec| {
-        Encoder::open("", codec, 64, 64, 60, 1_000, None).is_ok()
-    })
+    ["libx264", "libopenh264"]
+        .into_iter()
+        .find(|codec| Encoder::open("", codec, 64, 64, 60, 1_000, None).is_ok())
 }
 
 /// One NV12 DMA-BUF frame: a single fd holding both planes.

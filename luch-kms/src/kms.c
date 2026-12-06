@@ -590,6 +590,17 @@ static uint32_t find_plane(int fd, uint32_t *crtc) {
 
 enum { SCALE_FIT, SCALE_FILL, SCALE_STRETCH };
 
+// What every encoder of luch-kms is opened with, VA-API or CPU: no B-frames, one reference, an IDR only when asked
+// (infinite GOP), CBR in a one-frame VBV, BT.709 limited range.
+static void encoder_settings(AVCodecContext *c, int W, int H, int FPS, int KBPS) {
+    c->width = W; c->height = H; c->time_base = (AVRational){1, 1000000}; c->framerate = (AVRational){FPS, 1};
+    c->max_b_frames = 0; c->refs = 1; c->gop_size = INT16_MAX; c->keyint_min = INT16_MAX;
+    c->flags |= AV_CODEC_FLAG_CLOSED_GOP | AV_CODEC_FLAG_LOW_DELAY; c->flags2 |= AV_CODEC_FLAG2_FAST;
+    c->bit_rate = c->rc_max_rate = (int64_t)KBPS * 1000; c->rc_buffer_size = (int)((int64_t)KBPS * 1000 / FPS);
+    c->color_range = AVCOL_RANGE_MPEG; c->colorspace = AVCOL_SPC_BT709; c->color_primaries = AVCOL_PRI_BT709; c->color_trc = AVCOL_TRC_BT709;
+    c->compression_level = 7;
+}
+
 int luch_kms_main(int argc, char **argv) {
     const char *card_path = getenv("LUCH_KMS_CARD");
     const char *render_env = getenv("LUCH_KMS_RENDER");
@@ -684,50 +695,64 @@ int luch_kms_main(int argc, char **argv) {
         glUniform1i(glGetUniformLocation(progs[i], "rot"), turns);
     }
 
-    // Prefer rendering straight into VA-API surfaces. Without VA-API, H.264 falls back to a CPU encoder and only then
-    // are the converted planes read back from the GPU.
+    // VA-API first: the GL passes render straight into its surfaces. For H.264 any step of it may fail (no VA driver,
+    // NVIDIA's decode-only one, an encoder that will not open): then the CPU encodes, and only then are the converted
+    // planes read back from the GPU. AV1 and HEVC have no such fallback: luchd offers them only when it opened them.
+    int h264 = !strcmp(codec_name, "h264_vaapi");
     AVBufferRef *drm_dev = NULL, *va_dev = NULL, *pool = NULL;
-    int software = 0;
-    int hw_error = av_hwdevice_ctx_create(&drm_dev, AV_HWDEVICE_TYPE_DRM, render, NULL, 0);
-    if (hw_error >= 0) hw_error = av_hwdevice_ctx_create_derived(&va_dev, AV_HWDEVICE_TYPE_VAAPI, drm_dev, 0);
-    if (hw_error < 0 && !strcmp(codec_name, "h264_vaapi")) software = 1;
-    ck(hw_error < 0 && !software ? hw_error : 0, "vaapi device");
-    if (!software) {
+    AVCodecContext *c = NULL;
+    int software = 0, r;
+    const char *failed = NULL;
+    if ((r = av_hwdevice_ctx_create(&drm_dev, AV_HWDEVICE_TYPE_DRM, render, NULL, 0)) < 0 ||
+        (r = av_hwdevice_ctx_create_derived(&va_dev, AV_HWDEVICE_TYPE_VAAPI, drm_dev, 0)) < 0) {
+        failed = "vaapi device";
+    } else {
         pool = av_hwframe_ctx_alloc(va_dev);
         AVHWFramesContext *pf = (void *)pool->data;
         pf->format = AV_PIX_FMT_VAAPI; pf->sw_format = AV_PIX_FMT_NV12; pf->width = W; pf->height = H; pf->initial_pool_size = 6;
-        ck(av_hwframe_ctx_init(pool), "surface pool");
+        if ((r = av_hwframe_ctx_init(pool)) < 0) failed = "surface pool";
     }
-    const AVCodec *codec = avcodec_find_encoder_by_name(codec_name);
-    if (!codec && !strcmp(codec_name, "h264_vaapi")) software = 1;
-    if (software) {
+    if (!failed) {
+        const AVCodec *codec = avcodec_find_encoder_by_name(codec_name);
+        if (!codec) {
+            if (!h264) DIE("%s not available (FFmpeg too old or built without it)", codec_name);
+            r = AVERROR_ENCODER_NOT_FOUND; failed = codec_name;
+        } else {
+            c = avcodec_alloc_context3(codec);
+            encoder_settings(c, W, H, FPS, KBPS);
+            c->pix_fmt = AV_PIX_FMT_VAAPI; c->hw_frames_ctx = av_buffer_ref(pool);
+            AVDictionary *o = NULL;
+            av_dict_set(&o, "async_depth", "1", 0); av_dict_set(&o, "rc_mode", "VBR", 0);
+            av_dict_set(&o, "idr_interval", "2147483647", 0); av_dict_set(&o, "sei", "0", 0);
+            if (profile) av_dict_set(&o, "profile", profile, 0); // the profile a Miracast sink was promised
+            r = avcodec_open2(c, codec, &o);
+            av_dict_free(&o);
+            if (r < 0) { avcodec_free_context(&c); failed = codec_name; }
+        }
+    }
+    if (failed && !h264) ck(r, failed);
+    if (failed) {
+        char why[128];
+        av_strerror(r, why, sizeof why);
+        av_buffer_unref(&pool); av_buffer_unref(&va_dev); av_buffer_unref(&drm_dev);
+        software = 1;
         codec_name = avcodec_find_encoder_by_name("libx264") ? "libx264" : "libopenh264";
-        codec = avcodec_find_encoder_by_name(codec_name);
-    }
-    if (!codec) DIE("%s not available (FFmpeg too old or built without it)", codec_name);
-    AVCodecContext *c = avcodec_alloc_context3(codec);
-    c->width = W; c->height = H; c->time_base = (AVRational){1, 1000000}; c->framerate = (AVRational){FPS, 1};
-    c->pix_fmt = software ? AV_PIX_FMT_YUV420P : AV_PIX_FMT_VAAPI;
-    if (!software) c->hw_frames_ctx = av_buffer_ref(pool);
-    c->max_b_frames = 0; c->refs = 1; c->gop_size = INT16_MAX; c->keyint_min = INT16_MAX;
-    c->flags |= AV_CODEC_FLAG_CLOSED_GOP | AV_CODEC_FLAG_LOW_DELAY; c->flags2 |= AV_CODEC_FLAG2_FAST;
-    c->bit_rate = c->rc_max_rate = (int64_t)KBPS * 1000; c->rc_buffer_size = (int)((int64_t)KBPS * 1000 / FPS);
-    c->color_range = AVCOL_RANGE_MPEG; c->colorspace = AVCOL_SPC_BT709; c->color_primaries = AVCOL_PRI_BT709; c->color_trc = AVCOL_TRC_BT709;
-    c->compression_level = 7;
-    AVDictionary *o = NULL;
-    if (software) {
+        const AVCodec *codec = avcodec_find_encoder_by_name(codec_name);
+        if (!codec) DIE("no VA-API H.264 (%s: %s), and this FFmpeg has neither libx264 nor libopenh264", failed, why);
+        fprintf(stderr, "luch-kms: %s: %s; H.264 on the CPU (%s) instead\n", failed, why, codec_name);
+        c = avcodec_alloc_context3(codec);
+        encoder_settings(c, W, H, FPS, KBPS);
+        c->pix_fmt = AV_PIX_FMT_YUV420P;
+        AVDictionary *o = NULL;
         if (!strcmp(codec_name, "libx264")) {
             av_dict_set(&o, "preset", "ultrafast", 0);
             av_dict_set(&o, "tune", "zerolatency", 0);
             av_dict_set(&o, "x264-params", "repeat-headers=1:scenecut=0", 0);
         }
-    } else {
-        av_dict_set(&o, "async_depth", "1", 0); av_dict_set(&o, "rc_mode", "VBR", 0);
-        av_dict_set(&o, "idr_interval", "2147483647", 0); av_dict_set(&o, "sei", "0", 0);
+        if (profile) av_dict_set(&o, "profile", profile, 0);
+        ck(avcodec_open2(c, codec, &o), codec_name);
+        av_dict_free(&o);
     }
-    if (profile) av_dict_set(&o, "profile", profile, 0); // the profile a Miracast sink was promised
-    ck(avcodec_open2(c, codec, &o), codec_name);
-    av_dict_free(&o);
     fprintf(stderr, "luch-kms: plane %u -> %dx%d %s %d kbps, scale %s, turned %d deg (EGL convert, %s encode)\n", plane, W, H,
             codec_name, KBPS, scale_mode == SCALE_FILL ? "fill" : scale_mode == SCALE_STRETCH ? "stretch" : "fit", turns * 90,
             software ? "CPU" : "VA");
