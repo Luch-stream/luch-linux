@@ -131,6 +131,7 @@ pub fn place(sinks: &[Sink], lan: &[Entry], arp: &str) -> Vec<Entry> {
                 port: s.wfd.rtsp_port,
                 can: Kind::Miracast.can().to_vec(),
                 screen: true,
+                media_last: false,
             }
         })
         .collect()
@@ -164,6 +165,7 @@ mod tests {
             port: 0,
             can: kind.can().to_vec(),
             screen: true,
+            media_last: false,
         }
     }
 

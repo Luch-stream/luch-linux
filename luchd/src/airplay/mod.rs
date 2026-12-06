@@ -161,6 +161,9 @@ impl Info {
         }
         if ap2 && (bit(f, F_VIDEO_V2) || bit(f, F_VIDEO_V1)) {
             can.extend(["media", "photo"]);
+        } else if self.web_port().is_some() {
+            // AirPlay 1's `/play` on its `_airplay._tcp` port (play.rs), unpaired.
+            can.push("media");
         }
         if self.way().is_some() {
             can.extend(["audio", "volume"]);
@@ -232,6 +235,15 @@ impl Info {
                 .as_ref()
                 .is_none_or(|r| r.et.contains(&3) && !r.password)
             && self.ap2.as_ref().is_none_or(|a| !a.password)
+    }
+
+    /// Where a device of the old way takes videos and links: AirPlay 1's `/play` on its `_airplay._tcp` port (its
+    /// web server; XGIMI's, 7000), unpaired, when that announcement says it plays video (bit 0). None otherwise.
+    pub fn web_port(&self) -> Option<u16> {
+        self.ap2
+            .as_ref()
+            .filter(|a| self.old_way() && bit(a.features, F_VIDEO_V1))
+            .map(|a| a.port)
     }
 
     pub fn merge(&mut self, other: &Info) {
@@ -664,6 +676,8 @@ mod discovery_tests {
         let (proto, port, a) = info.way().unwrap();
         assert_eq!((proto, port, a.password), (Proto::FairPlay, 7001, false));
         assert_eq!(info.can(), ["mirror", "photo", "audio", "volume"]);
+        // Links go to AirPlay 1's web server, its `_airplay._tcp` port: not heard yet.
+        assert_eq!(info.web_port(), None);
         assert_eq!(info.no_screen(), None);
         // A password, or no FairPlay in its `et`: not the old way Luch does; its sound by RAOP.
         let mut locked = raop.clone();
@@ -702,13 +716,14 @@ mod discovery_tests {
             };
             assert!(info.ap2.is_some() && info.raop.is_some());
             // Its screen and sound go the old way (FairPlay) to the RTSP of its `_raop._tcp` port (7000 is AirPlay
-            // 1's web server); its photos and slides are mirrored as stills, links are not taken.
+            // 1's web server); its photos and slides are mirrored as stills, links go to 7000's `/play`, unpaired.
             assert_eq!(
                 info.way().map(|w| (w.0, w.1)),
                 Some((Proto::FairPlay, 7001))
             );
             assert_eq!(d.port, 7001);
-            assert_eq!(info.can(), ["mirror", "photo", "audio", "volume"]);
+            assert_eq!(info.can(), ["mirror", "photo", "media", "audio", "volume"]);
+            assert_eq!(info.web_port(), Some(7000));
             assert_eq!(info.no_screen(), None);
             // A projector, not a speaker; beside its Luch receiver, one row with both ways.
             let e = Entry::from(d);
@@ -723,6 +738,7 @@ mod discovery_tests {
                 port: 47800,
                 can: crate::tv::luch_can("3f0c2a8e-9d1b-4c7e"),
                 screen: true,
+                media_last: false,
             };
             let rows = group([luch, e]);
             assert_eq!(rows.len(), 1);
@@ -733,7 +749,7 @@ mod discovery_tests {
             assert_eq!(t[1]["kind"], "airplay", "{row}");
             assert_eq!(
                 t[1]["can"],
-                serde_json::json!(["mirror", "photo", "doc", "audio", "volume"]),
+                serde_json::json!(["mirror", "photo", "media", "doc", "audio", "volume"]),
                 "{row}"
             );
             // Its `_airplay._tcp` going away leaves the sound; `_raop._tcp` going too, nothing.

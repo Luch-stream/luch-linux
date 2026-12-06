@@ -72,6 +72,7 @@ fn entry(kind: Kind, id: &str, address: &str) -> Entry {
         port: 1,
         can: kind.can().to_vec(),
         screen: true,
+        media_last: false,
     }
 }
 
@@ -306,6 +307,80 @@ fn mirroring_and_sound_take_each_tvs_best_way_in_the_ranking() {
     // Links: Luch, Cast, AirPlay, then DLNA.
     let media = RANKING.iter().find(|(n, _)| *n == "media").unwrap().1;
     assert_eq!(media, [Kind::Luch, Kind::Cast, Kind::AirPlay, Kind::Dlna]);
+}
+
+/// An AirPlay receiver of the old way (XGIMI's) plays links by AirPlay 1's `/play`, which tells nothing back of
+/// what plays: the TV's Google Cast or DLNA way plays them where it has one, AirPlay only where it has none or when
+/// named by hand. Its row is named as before, its screen still goes over AirPlay.
+#[test]
+fn an_old_way_airplay_tv_plays_links_last() {
+    use crate::airplay::{Announce, Info};
+    let a = |port: u16, features: u64| Announce {
+        port,
+        features,
+        flags: 0x44,
+        password: false,
+        et: vec![0, 3, 5],
+        home_only: false,
+    };
+    let ft: u64 = 0x1E_527F_FFF7 | 1 << 27;
+    let projector = |address: &str| {
+        Entry::from(&Device {
+            id: format!("airplay:{address}"),
+            kind: Kind::AirPlay,
+            name: "Projector".into(),
+            model: "AppleTV3,2".into(),
+            address: address.parse().unwrap(),
+            port: 7001,
+            ifname: String::new(),
+            control: Control::AirPlay(Info {
+                ap2: Some(a(7000, ft)),
+                raop: Some(a(7001, ft)),
+                ifname: String::new(),
+            }),
+        })
+    };
+    let alone = group([projector("192.168.1.60")]);
+    assert!(alone[0].ways[0].can.contains(&"media"));
+    assert_eq!(
+        pick(&alone, "airplay:192.168.1.60", None, "media")
+            .unwrap()
+            .id,
+        "airplay:192.168.1.60"
+    );
+    let dlna = group([
+        projector("192.168.1.61"),
+        entry(Kind::Dlna, "dlna:p", "192.168.1.61"),
+    ]);
+    assert_eq!(dlna.len(), 1, "{dlna:?}");
+    assert_eq!(dlna[0].ways[0].id, "dlna:p");
+    assert_eq!(
+        pick(&dlna, "airplay:192.168.1.61", None, "media")
+            .unwrap()
+            .id,
+        "dlna:p"
+    );
+    assert_eq!(
+        pick(&dlna, "dlna:p", None, "mirror").unwrap().kind,
+        Kind::AirPlay
+    );
+    assert_eq!(
+        pick(&dlna, "dlna:p", Some(Kind::AirPlay), "media")
+            .unwrap()
+            .kind,
+        Kind::AirPlay
+    );
+    let cast = group([
+        projector("192.168.1.62"),
+        entry(Kind::Dlna, "dlna:q", "192.168.1.62"),
+        entry(Kind::Cast, "cast:q", "192.168.1.62"),
+    ]);
+    assert_eq!(
+        pick(&cast, "airplay:192.168.1.62", None, "media")
+            .unwrap()
+            .id,
+        "cast:q"
+    );
 }
 
 #[tokio::test]

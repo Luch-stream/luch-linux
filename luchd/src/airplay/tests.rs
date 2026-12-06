@@ -924,6 +924,128 @@ async fn a_link_plays_through_the_play_queue_and_its_state_comes_back() {
         .any(|r| r == "TEARDOWN *" || r.starts_with("TEARDOWN")));
 }
 
+/// An XGIMI's AirPlay (the old way, keyed by FairPlay) plays a video by AirPlay 1's `/play` on its `_airplay._tcp`
+/// port, with no pairing; its `/playback-info` says nothing (`readyToPlay` 0 throughout, 2026-12-06), so what it plays
+/// is told from what it was asked, and it plays until stopped.
+#[tokio::test]
+async fn an_old_way_airplay_tv_plays_a_video_by_play_on_its_airplay_port() {
+    use crate::{cast, tv};
+    let (cfg, ft) = projector(true);
+    let f = Fake::start(fake::Config { lose: None, ..cfg }).await;
+    // Its RAOP port elsewhere (nothing answers there): the video must not go that way.
+    let raop = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let announce = |port: u16| super::Announce {
+        port,
+        features: ft,
+        flags: 0x44,
+        password: false,
+        et: vec![0, 3, 5],
+        home_only: false,
+    };
+    let info = super::Info {
+        ap2: Some(announce(f.addr.port())),
+        raop: Some(announce(raop.local_addr().unwrap().port())),
+        ifname: String::new(),
+    };
+    let d = tv::Device {
+        id: "airplay:040ccddf422c".into(),
+        kind: tv::Kind::AirPlay,
+        name: "Projector".into(),
+        model: "AppleTV3,2".into(),
+        address: f.addr.ip(),
+        port: raop.local_addr().unwrap().port(),
+        ifname: String::new(),
+        control: tv::Control::AirPlay(info.clone()),
+    };
+    assert!(tv::Entry::from(&d).can.contains(&"media"));
+    // As main.rs takes it: the target of its old way, the link to its web server's port.
+    let t = super::target(&d, &info, "sender-1", "Luch test").unwrap();
+    assert_eq!(t.proto, Proto::FairPlay);
+    let port = info
+        .web_port()
+        .expect("its links go to its _airplay._tcp port");
+    assert_eq!(port, f.addr.port());
+    let link = session::web_link(&t, port)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let srv =
+        cast::Server::serve(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap()).unwrap();
+    let dir = std::env::temp_dir().join(format!("luch-ap-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("Film.mp4");
+    std::fs::write(&file, b"\x00\x00\x00\x18ftypmp42 and the rest").unwrap();
+    let lo: std::net::IpAddr = std::net::Ipv4Addr::LOCALHOST.into();
+    let token = srv.share(cast::Item::File(file), lo, "video/mp4");
+    let m = tv::Media {
+        url: srv.url(lo, &token, "Film.mp4"),
+        mime: "video/mp4".into(),
+        start: 0.0,
+        ours: true,
+        ..Default::default()
+    };
+    let http = reqwest::Client::new();
+    let (s, mut states) = super::play::play(&t, &d.id, link, m, &http, None)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let mut seen = Vec::new();
+    wait_for(&mut states, "playing", &mut seen).await;
+    {
+        let l = f.log.lock().unwrap();
+        assert!(
+            l.requests.iter().any(|r| r == "POST /play"),
+            "{:?}",
+            l.requests
+        );
+        assert!(
+            !l.requests
+                .iter()
+                .any(|r| r.contains("pair") || r.contains("fp-setup")),
+            "{:?}",
+            l.requests
+        );
+        assert!(
+            l.played.as_deref().unwrap_or("").ends_with("/Film.mp4"),
+            "{:?}",
+            l.played
+        );
+    }
+    s.ask(tv::Ask::Cmd(serde_json::json!({"do": "pause"})))
+        .await
+        .unwrap();
+    wait_for(&mut states, "paused", &mut seen).await;
+    s.ask(tv::Ask::Cmd(serde_json::json!({"do": "seek", "pos": 20.0})))
+        .await
+        .unwrap();
+    // Where it was asked to go, still paused.
+    loop {
+        let v = wait_for(&mut states, "paused", &mut seen).await;
+        if v["pos"].as_f64().is_some_and(|x| (19.5..21.0).contains(&x)) {
+            break;
+        }
+    }
+    s.ask(tv::Ask::Cmd(serde_json::json!({"do": "play"})))
+        .await
+        .unwrap();
+    wait_for(&mut states, "playing", &mut seen).await;
+    // Its silence is not taken for an end.
+    tokio::time::sleep(Duration::from_secs(7)).await;
+    while let Ok(v) = states.try_recv() {
+        assert_eq!(v["state"], "playing", "{v} after {seen:?}");
+        seen.push(v);
+    }
+    s.ask(tv::Ask::Stop).await.unwrap();
+    let end = wait_for(&mut states, "stopped", &mut seen).await;
+    assert_eq!(end["reason"], "sender");
+    let l = f.log.lock().unwrap();
+    for r in [
+        "POST /rate?value=0.000000",
+        "POST /scrub?position=20.000000",
+        "POST /stop",
+    ] {
+        assert!(l.requests.iter().any(|x| x == r), "{r}: {:?}", l.requests);
+    }
+}
+
 async fn wait_for(
     states: &mut mpsc::UnboundedReceiver<serde_json::Value>,
     want: &str,

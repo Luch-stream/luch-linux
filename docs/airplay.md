@@ -147,7 +147,7 @@ answers on UDP 319 and 320, ports only root (or `CAP_NET_BIND_SERVICE`) may open
 | Apple TV (tvOS) | both; flags 0x200 or 0x8 | a code after `/pair-pin-start`, unless "Allow access: everyone" | the code is 4 digits on the TV |
 | Mac, "AirPlay Receiver" (macOS 12+) | both; flags 0x204 | "Allow AirPlay for": *Current User*: only devices of the same Apple account, anything else gets 403 on `/pair-setup` (its log: "Unverified RTSP request denied"); *Anyone on the Same Network* / *Everyone*: transient; "Require password": the password | |
 | AirPort Express 1, older AV receivers, shairport-sync classic | `_raop._tcp` only | none, or an RAOP password | `et=0,1`; an AirPort wants `auth-setup` |
-| A receiver app on an Android TV or a projector (AirPlay 1, `AppleTV3,2`) | both, `_airplay._tcp` without `deviceid`; no HomeKit bits | the raw one (feature 27), none without it | `et=0,3,5`: screen and sound the old way, keyed by FairPlay, on its `_raop._tcp` port ([FairPlay](#fairplay-the-old-way)); photos and slides mirrored as stills, links not offered (luchd plays links through a HomeKit pairing only). XGIMI's (AirTunes/220.68, MoGo 4, Horizon 20 Pro on Android 14) takes no plain RAOP although it lists `et=0`: an AirPlay 1 SETUP gets 200 with no `Transport`, a plist SETUP without FairPlay's `ekey`/`eiv` gets "RAOP not initialized" (its log, 2026-12-04) |
+| A receiver app on an Android TV or a projector (AirPlay 1, `AppleTV3,2`) | both, `_airplay._tcp` without `deviceid`; no HomeKit bits | the raw one (feature 27), none without it | `et=0,3,5`: screen and sound the old way, keyed by FairPlay, on its `_raop._tcp` port ([FairPlay](#fairplay-the-old-way)); photos and slides mirrored as stills; videos and links by AirPlay 1's `POST /play` on its `_airplay._tcp` port (7000), unpaired, where the TV has no Google Cast or DLNA way ([Videos and photos by link](#videos-and-photos-by-link)). XGIMI's (AirTunes/220.68, MoGo 4, Horizon 20 Pro on Android 14) takes no plain RAOP although it lists `et=0`: an AirPlay 1 SETUP gets 200 with no `Transport`, a plist SETUP without FairPlay's `ekey`/`eiv` gets "RAOP not initialized" (its log, 2026-12-04) |
 | shairport-sync in AirPlay 2 mode | both | transient | takes PTP streams only: not reachable with NTP |
 
 ## What luchd does, and why
@@ -313,6 +313,14 @@ Chromecast or a DLNA TV does:
   `stopped` (`sender`, `receiver`). A TV that asks us to fetch a link for it (`unhandledURL`) gets its bytes.
 - **`/play`** (feature 0 without 49, older Apple TVs, and the fallback where the queue is refused): `POST /play`,
   `/rate`, `/scrub`, `/stop` and `GET /playback-info` once a second, on the same connection as HTTP/1.1.
+- **A device of the old way** (keyed by FairPlay: XGIMI's projectors, `AppleTV3,2`): the same `/play` (a binary
+  plist: `Content-Location`, `Start-Position-Seconds`, `uuid`, `rate`) on its `_airplay._tcp` port (AirPlay 1's web
+  server, 7000; its RTSP is on the `_raop._tcp` port), with no pairing and no FairPlay (`session::web_link`), where
+  that announcement has video (bit 0). XGIMI's `/playback-info` says only `readyToPlay` 0, as an XML plist, whatever
+  plays, so the state and position told are those asked (`play`, `pause`, `seek`, `rate`), and its end is not seen:
+  the row plays until it is stopped. Shown on a MoGo 4 by luch-win (2026-12-06). As it tells nothing back it is the
+  last way for media: the TV's Google Cast, then DLNA, play them where it has those (`tv::Entry::media_last`); named
+  by hand (`"transport":"airplay"`) it plays them still.
 - `media_cmd`: `play`, `pause`, `toggle`, `seek`, `skip`, `rate`, `state`, and `sub`/`audio` for an HLS stream.
 - **Subtitles and sound tracks**: AirPlay tells a sender no tracks (`playbackInfo` has none), and the play queue
   picks one only by naming a rendition of an HLS master playlist (`setProperty selectedMediaArray` on the item, each
@@ -357,15 +365,17 @@ receiver's side (doubletake's `receiver_fairplay.go`, test-only) checks a sessio
 Where: a device without the HomeKit bits that announces screen mirroring (7) and FairPlay SAP (14), in
 `_airplay._tcp` or `_raop._tcp`'s `ft`; where `_raop._tcp` is there, its `et` has 3 and it asks for no password
 (a password the old way is not done: such a device keeps plain RAOP for its sound). `luchctl list` shows it with
-`mirror`, `photo` (mirrored as stills, as are slides), `audio`, `volume`; links are not offered. Apple TVs, Macs, LG, Samsung and the rest with
-HomeKit pairing go on as before.
+`mirror`, `photo` (mirrored as stills, as are slides), `audio`, `volume`, and `media` once its `_airplay._tcp`
+announcement says it plays video (AirPlay 1's `/play` on that port, unpaired: [Videos and photos by
+link](#videos-and-photos-by-link)). Apple TVs, Macs, LG, Samsung and the rest with HomeKit pairing go on as before.
 
 The session (session.rs `legacy_link`, screen.rs), in order:
 
 1. `GET /info` on the `_raop._tcp` port. XGIMI's projectors announce `_airplay._tcp` on 7000 and `_raop._tcp` on
    7001: 7000 is AirPlay 1's web server (a bare 200 with no `CSeq` to anything; `/server-info` and `/photo` answer
-   200, but a photo `PUT` there did not show), the RTSP is on 7001. luchd goes to the `_raop._tcp` port and says so
-   in words when it got a web server's answer. An Apple TV 3 has one port for both.
+   200, but a photo `PUT` there did not show; `POST /play` there plays a video or a link), the RTSP is on 7001.
+   luchd goes to the `_raop._tcp` port and says so in words when it got a web server's answer. An Apple TV 3 has one
+   port for both.
 2. With feature 27, the raw pairing: `POST /pair-setup` with a fresh Ed25519 key (32 bytes back), `POST /pair-verify`
    twice (`X-Apple-PD: 1`): X25519, the signatures under AES-128-CTR keyed by SHA-512 of the secret. The RTSP stays
    plain; the secret only keys the stream.

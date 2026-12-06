@@ -258,6 +258,9 @@ pub struct Entry {
     pub can: Vec<&'static str>,
     /// False for a device without a screen (an AirPlay speaker, a HomePod, an AirPort): sound only.
     pub screen: bool,
+    /// It plays media worse than any other way of the TV: AirPlay 1's `/play` on a device of the old way, which tells
+    /// nothing of what plays (XGIMI's). Taken for them only where the TV has no other way, or when named by hand.
+    pub media_last: bool,
 }
 
 impl From<&Device> for Entry {
@@ -290,15 +293,17 @@ impl From<&Device> for Entry {
                 _ => d.kind.can().to_vec(),
             },
             screen: !matches!(&d.control, Control::AirPlay(info) if info.speaker(&d.model)),
+            media_last: matches!(&d.control, Control::AirPlay(info) if info.web_port().is_some()),
         }
     }
 }
 
-/// Where a way stands among a TV's ways, for naming its row: the kind's order, an AirPlay device that plays no links
-/// after DLNA (a TV whose AirPlay only mirrors plays links best over DLNA still), Miracast last.
+/// Where a way stands among a TV's ways, for naming its row: the kind's order, an AirPlay device that plays no links,
+/// or plays them only by AirPlay 1 telling nothing back (`media_last`), after DLNA (a TV whose AirPlay only mirrors
+/// plays links best over DLNA still), Miracast last.
 fn rank(e: &Entry) -> u8 {
     match e.kind {
-        Kind::AirPlay if !e.can.contains(&"media") => Kind::Dlna as u8 + 1,
+        Kind::AirPlay if !e.can.contains(&"media") || e.media_last => Kind::Dlna as u8 + 1,
         Kind::Miracast => Kind::Miracast as u8 + 1,
         k => k as u8,
     }
@@ -355,15 +360,22 @@ pub fn pick<'a>(
 }
 
 /// The TV's best way that does `need`, by `RANKING`: one whose own `can` has it (an AirPlay speaker shows no screen);
-/// "audio" is done by every way that mirrors, and by AirPlay's sound.
+/// "audio" is done by every way that mirrors, and by AirPlay's sound. A way that plays media last (`media_last`)
+/// is taken for them only when no other way does.
 pub fn best_for<'a>(g: &'a Group, need: &str) -> Option<&'a Entry> {
     let order = RANKING
         .iter()
         .find(|(n, _)| *n == need)
         .map_or(&[][..], |(_, o)| *o);
-    order
-        .iter()
-        .find_map(|k| g.ways.iter().find(|w| w.kind == *k && does(w, need)))
+    let last = |w: &Entry| need == "media" && w.media_last;
+    let by = |late: bool| {
+        order.iter().find_map(|k| {
+            g.ways
+                .iter()
+                .find(|w| w.kind == *k && does(w, need) && last(w) == late)
+        })
+    };
+    by(false).or_else(|| by(true))
 }
 
 /// Whether a way does `need`: its kind is ranked for it and its `can` says so; for this computer's sound alone a way

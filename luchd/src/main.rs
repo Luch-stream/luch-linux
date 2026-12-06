@@ -2253,6 +2253,7 @@ impl Luch {
                 port: r.port,
                 can: tv::luch_can(&r.id),
                 screen: true,
+                media_last: false,
             })
             .collect();
         drop(s);
@@ -2351,18 +2352,43 @@ impl Luch {
                 .map_err(fdo::Error::Failed)?,
             (tv::Kind::AirPlay, None) if matches!(&d.control, tv::Control::AirPlay(i) if i.old_way()) =>
             {
-                // A FairPlay-only device (XGIMI, Apple TV 3) plays links only by AirPlay 1's web server, which Luch
-                // does not drive; its pictures are mirrored as stills.
-                if !m.photo {
-                    return Err(fdo::Error::NotSupported(format!(
-                        "{}: it takes links only by AirPlay 1's web server, which Luch does not drive: \
-                         mirror the screen to it, or use its Google Cast or DLNA way",
+                // A FairPlay-only device (XGIMI, Apple TV 3): its pictures are mirrored as stills; videos and links
+                // go by AirPlay 1's `/play` to its web server, its `_airplay._tcp` port, unpaired.
+                let tv::Control::AirPlay(info) = &d.control else {
+                    return Err(fdo::Error::Failed(format!(
+                        "{} is no AirPlay device",
                         d.name
                     )));
+                };
+                if m.photo {
+                    let index = msg["index"].as_u64().unwrap_or(0) as usize;
+                    self.airplay_stills(&d, urls.len().max(1), index, load, conn)
+                        .await?
+                } else {
+                    let port = info.web_port().ok_or_else(|| {
+                        fdo::Error::NotSupported(format!(
+                            "{}: its AirPlay plays videos by AirPlay 1's web server, which has not announced \
+                             itself (_airplay._tcp) yet: try again in a moment, or use its Google Cast or DLNA way",
+                            d.name
+                        ))
+                    })?;
+                    let target = airplay::target(&d, info, &self.sender_id, &self.host)
+                        .ok_or_else(|| {
+                            fdo::Error::NotSupported(format!(
+                                "{}: {}",
+                                d.name,
+                                airplay::FAIRPLAY_WORDS
+                            ))
+                        })?;
+                    let fail =
+                        |e: airplay::session::Fail| fdo::Error::Failed(format!("{}: {e}", d.name));
+                    let link = airplay::session::web_link(&target, port)
+                        .await
+                        .map_err(fail)?;
+                    airplay::play::play(&target, &d.id, link, m, &self.http, None)
+                        .await
+                        .map_err(fail)?
                 }
-                let index = msg["index"].as_u64().unwrap_or(0) as usize;
-                self.airplay_stills(&d, urls.len().max(1), index, load, conn)
-                    .await?
             }
             (tv::Kind::AirPlay, None) => {
                 // Its pairing is ours: a code or a password it asks for is told as for its sound.

@@ -12,7 +12,10 @@
 //!   pull requests #2846 and #2941 (MIT) and dart_cast's notes (MIT); an `unhandledURL` request (tvOS 27: "fetch it
 //!   for me") is answered with the file's bytes (pyatv #2948).
 //! - **`/play`** (AirPlay 1's video; older Apple TVs, feature 0 without 49): `POST /play` with the link,
-//!   `/rate`, `/scrub`, `/stop`, and `GET /playback-info` polled once a second.
+//!   `/rate`, `/scrub`, `/stop`, and `GET /playback-info` polled once a second. A device of the old way (XGIMI's
+//!   projectors, keyed by FairPlay) takes it on its `_airplay._tcp` port (AirPlay 1's web server), unpaired
+//!   (`session::web_link`); its `/playback-info` says only `readyToPlay` 0, so what plays is told from what it was
+//!   asked, and it plays until stopped.
 //! - **`PUT /photo`** with the JPEG's bytes where the device has feature 1 and takes it; anything else shows a photo
 //!   by mirroring it as a still picture (main.rs).
 
@@ -252,6 +255,9 @@ struct Player {
     /// The last state told, the position and when.
     last: (String, f64, Instant),
     dur: Option<f64>,
+    /// AirPlay 1 on an old way's web server (XGIMI's APS): its `/playback-info` says nothing (`readyToPlay` 0
+    /// throughout), so what plays is told from what it was asked, until stopped.
+    silent: bool,
     level: f64,
     feedback: bool,
     /// The HLS playlist's renditions (`#EXT-X-MEDIA`), what tracks can be chosen from; none for a file.
@@ -469,6 +475,7 @@ fn tracks_json(r: &[Rendition]) -> Value {
 impl Player {
     fn new(t: &Target, link: Link) -> Result<Player, Fail> {
         Ok(Player {
+            silent: link.how == "plain",
             name: t.name.clone(),
             secret: link.secret,
             rtsp: link.rtsp,
@@ -765,6 +772,19 @@ impl Player {
                     .await
                     .map_err(|e| e.to_string())?
                     .code();
+                if code == 200 && self.silent {
+                    // What it was asked is what it does now (it says nothing itself).
+                    let now = Instant::now();
+                    match (pos, rate) {
+                        (Some(p), _) => self.last = (self.last.0.clone(), p, now),
+                        (_, Some(r)) if r > 0.0 => {
+                            self.last = ("playing".into(), self.pos_now(), now);
+                            self.rate = r;
+                        }
+                        (_, Some(_)) => self.last = ("paused".into(), self.pos_now(), now),
+                        _ => {}
+                    }
+                }
                 ok(code)
             }
             _ => Err("a photo has nothing to play".into()),
@@ -935,8 +955,10 @@ impl Player {
                 return Some("gone");
             }
         };
-        let Ok(p) = plist::decode(&r.body) else {
-            return None;
+        let p = match plist::decode(&r.body) {
+            Ok(p) => p,
+            Err(_) if self.silent => Plist::Dict(Vec::new()),
+            Err(_) => return None,
         };
         let dur = seconds(p.get("duration"));
         let pos = seconds(p.get("position"));
@@ -951,6 +973,17 @@ impl Player {
                     self.tell(tell, "ended", Some(d), Some(d), None);
                     return Some("ended");
                 }
+                None
+            }
+            _ if self.silent && self.dur.is_none() && r.code() == 200 => {
+                // It says nothing: told from what it was asked (`cmd`), as long as it answers.
+                let state = if self.last.0 == "paused" {
+                    "paused"
+                } else {
+                    "playing"
+                };
+                let pos = self.pos_now();
+                self.tell(tell, state, Some(pos), None, None);
                 None
             }
             _ => {

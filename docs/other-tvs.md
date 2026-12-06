@@ -92,6 +92,8 @@ a TV and a speaker group: two rows). The best way names the row and is used:
 3. **AirPlay**: state pushed on the events connection, speed, the TV's own player; subtitles only inside an HLS
    stream; a pairing code the first time on an Apple TV. A device whose AirPlay plays no links (a speaker, a TV that
    only mirrors) goes after DLNA, and one without a screen is marked `"screen": false` in `Devices` (sound only).
+   A device of the old way (FairPlay: XGIMI's projectors) plays links by AirPlay 1's `/play`, which tells nothing
+   back (no state, no end): it is the last way for media, after the TV's Google Cast and DLNA (`media_last`).
 4. **DLNA**: on almost every TV, but state polled once a second, one speed, subtitles only on some TVs.
 
 `Devices` gives each row's kind, what it can do and `control_ms`; `Cast` takes
@@ -105,13 +107,13 @@ Mirroring has its own order, kept in one place (`tv::RANKING`) and given by `Dev
 | 1. Luch | yes | 15-40 ms, everything else too |
 | 2. Cast Streaming | built | ~130-250 ms at a 100 ms delay, on every Chromecast and Google TV |
 | 3. Miracast | built (MS-MICE first, then Wi-Fi Direct) | ~100-250 ms, but few sinks are on the LAN, and Wi-Fi Direct takes the radio |
-| 4. AirPlay | built (Apple TVs, AirPlay 2 TVs) | 75-170 ms lead, longer than the ways above; FairPlay-only devices are out |
+| 4. AirPlay | built (Apple TVs, AirPlay 2 TVs, and FairPlay-only devices the old way) | 75-170 ms lead, longer than the ways above |
 | 5. The TV's browser | the web receiver, a row of its own | ~150-400 ms, nothing to install |
 | 6. DLNA | not used | a live MPEG-TS "video" plays seconds late (not built: see below) |
 
 `Mirror` to a row without Luch takes the first of these the TV has; a way named by hand (its own id) goes first. This
 computer's sound alone goes Luch, Cast Streaming, then AirPlay (Miracast sends no sound alone). Media keeps its order
-(Luch, Cast, AirPlay, DLNA); a Miracast sink plays no media.
+(Luch, Cast, AirPlay, DLNA; an old-way AirPlay device's `/play` last of all); a Miracast sink plays no media.
 
 ## What is built
 
