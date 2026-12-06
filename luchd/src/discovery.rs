@@ -176,6 +176,14 @@ async fn remember(st: &Shared, conn: &Connection, r: &Receiver) {
 }
 
 impl Worker {
+    /// Without a system bus there is no Avahi: a receiver asked for is what the other rungs found, as it is.
+    pub async fn run_without_avahi(mut self, st: Shared) {
+        while let Some((id, reply)) = self.requests.recv().await {
+            let r = st.lock().await.found.get(&id).cloned();
+            let _ = reply.send(r.ok_or_else(|| format!("unknown receiver: {id}")));
+        }
+    }
+
     pub async fn run(mut self, sys: Connection, st: Shared, conn: Connection) -> zbus::Result<()> {
         let rule = MatchRule::builder()
             .msg_type(MsgType::Signal)

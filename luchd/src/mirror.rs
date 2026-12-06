@@ -298,9 +298,132 @@ const RECEIVER_ENDED: &str = "the receiver ended it: ";
 /// choice, closed the receiver's window, another device took the receiver, or the screen is off (the fast mode). Clients hear it (MirrorFailed); it
 /// is never sent as a crash report.
 pub fn expected_end(e: &str) -> bool {
+    quiet_end(e)
+        || e.starts_with(RECEIVER_BUSY)
+        || e.starts_with(KMS_MISSING)
+        || e.contains(SCREEN_GONE)
+}
+
+/// Of those, the ends that need no words at all where a show's failure is told only when it is one (a cancelled
+/// dialog, the receiver's own stop, the screen off).
+pub fn quiet_end(e: &str) -> bool {
     [PORTAL_CANCELLED, PORTAL_STOPPED, PORTAL_UNANSWERED].contains(&e)
         || e.starts_with(RECEIVER_ENDED)
         || e.contains(SCREEN_OFF)
+}
+
+/// The start of the words for a receiver that refused the start as busy (another device shows, and nobody there
+/// let this one in).
+const RECEIVER_BUSY: &str = "the receiver is busy: ";
+/// The start of the words for the fast mode without luch-kms installed.
+const KMS_MISSING: &str = "the fast mode needs luch-kms, which is not installed here";
+/// pipewiresrc's "target not found" in words: the portal's stream is gone (LUCH-19, 38).
+const SCREEN_GONE: &str =
+    "the shared screen went away (sharing stopped from the desktop, or the screen was unplugged)";
+
+/// How a show ended or did not start, when not as asked: an outcome is told to the person (MirrorFailed) and is
+/// nobody's failure, so it is never sent as a crash report; a failure is both.
+#[derive(Debug, PartialEq)]
+pub enum End {
+    Outcome(String),
+    Failure(String),
+}
+
+impl End {
+    pub fn text(&self) -> &str {
+        match self {
+            End::Outcome(s) | End::Failure(s) => s,
+        }
+    }
+
+    pub fn is_outcome(&self) -> bool {
+        matches!(self, End::Outcome(_))
+    }
+}
+
+impl std::fmt::Display for End {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.text())
+    }
+}
+
+/// An error in words from the code under a show: an outcome when its words are one (`expected_end`).
+impl From<String> for End {
+    fn from(e: String) -> End {
+        if expected_end(&e) {
+            End::Outcome(e)
+        } else {
+            End::Failure(e)
+        }
+    }
+}
+
+impl From<&str> for End {
+    fn from(e: &str) -> End {
+        End::from(e.to_string())
+    }
+}
+
+/// Why luch-kms' stream ended (`why`, its last words or how it stopped), as the show's end. Without CAP_SYS_ADMIN it
+/// reads no screen: the person's to set right (LUCH-2B), said with why when the file has it and the kernel ignores it.
+fn kms_end(why: String) -> End {
+    if why.contains("without CAP_SYS_ADMIN") {
+        return End::Outcome(kms_cap_ignored().unwrap_or(why));
+    }
+    End::from(why)
+}
+
+/// Why the fast mode cannot read the screen although luch-kms at `path` has the capability on file (`has_cap`): the
+/// kernel ignores file capabilities on a file system mounted `nosuid` (a home of its own) and for a process with
+/// `no_new_privs` (a systemd unit's NoNewPrivileges=, a sandbox), which its children inherit. None when it has no
+/// capability on file (setcap is the answer then) or nothing keeps it from working.
+fn cap_ignored(has_cap: bool, nosuid: bool, no_new_privs: bool, path: &str) -> Option<String> {
+    if !has_cap {
+        return None;
+    }
+    if nosuid {
+        return Some(format!(
+            "the fast mode cannot read the screen: luch-kms has its permission, but {path} is on a file system \
+             mounted nosuid, where the kernel ignores it. Install luch-kms elsewhere (/usr/local/bin) and set \
+             LUCH_KMS to it. The other modes work meanwhile"
+        ));
+    }
+    no_new_privs.then(|| {
+        "the fast mode cannot read the screen: luch-kms has its permission, but luchd runs with NoNewPrivileges \
+         (its systemd unit, or a sandbox), which keeps the programs it starts from using it. Take NoNewPrivileges= \
+         out of luchd's unit, or run `luch-kms --serve` outside it. The other modes work meanwhile"
+            .to_string()
+    })
+}
+
+/// cap_ignored for the luch-kms this luchd starts.
+fn kms_cap_ignored() -> Option<String> {
+    let exe = kms_exe();
+    let path = exe.to_str()?;
+    cap_ignored(
+        crate::update::has_cap(path),
+        mounted_nosuid(path),
+        no_new_privs(),
+        path,
+    )
+}
+
+/// Whether `path` is on a file system mounted nosuid.
+fn mounted_nosuid(path: &str) -> bool {
+    let Ok(c) = std::ffi::CString::new(path) else {
+        return false;
+    };
+    // SAFETY: a NUL-terminated path and a zeroed struct for statvfs to fill.
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    (unsafe { libc::statvfs(c.as_ptr(), &mut st) } == 0) && st.f_flag & libc::ST_NOSUID != 0
+}
+
+/// Whether luchd runs with no_new_privs (inherited by luch-kms).
+fn no_new_privs() -> bool {
+    std::fs::read_to_string("/proc/self/status").is_ok_and(|s| {
+        s.lines()
+            .any(|l| l.starts_with("NoNewPrivs:") && l.trim_end().ends_with('1'))
+    })
 }
 
 /// luch-kms' words when no display shows a picture (kms.c): the screen is off, nothing failed.
@@ -415,6 +538,50 @@ async fn start_without_sound(
     Some(await_ready(events).await)
 }
 
+/// A receiver's error or stop after a start, in words: an ordinary stop, a busy receiver (LUCH-2U), its refusal by
+/// its code and words; the message itself only when it says neither.
+fn receiver_error(v: &Value) -> String {
+    if let Some(stop) = receiver_stop(v) {
+        return stop;
+    }
+    let detail = v["detail"].as_str().filter(|d| !d.trim().is_empty());
+    match (v["t"].as_str(), v["code"].as_str()) {
+        (Some("error"), Some("busy")) => format!(
+            "{RECEIVER_BUSY}{}; nobody there let this computer show instead",
+            detail.unwrap_or("it is asking about another device, or another one shows on it")
+        ),
+        (Some("error"), Some(code)) => match detail {
+            Some(d) => format!("the receiver refused the show ({code}): {d}"),
+            None => format!("the receiver refused the show ({code})"),
+        },
+        _ => format!("receiver: {v}"),
+    }
+}
+
+/// The fast mode asked for, but luch-kms (`exe`) is not there (LUCH-2E).
+fn kms_not_installed(exe: &std::path::Path) -> String {
+    format!(
+        "{KMS_MISSING} ({} not found): install Luch's luch-kms, or choose another mode",
+        exe.display()
+    )
+}
+
+/// Why the fast mode cannot start here because luch-kms is not installed: no `luch-kms --serve` socket and no
+/// luch-kms next to luchd, at LUCH_KMS or on the PATH. None when there is one.
+pub fn kms_missing() -> Option<String> {
+    if kms_socket().is_some() {
+        return None;
+    }
+    let exe = kms_exe();
+    let found = if exe.components().count() > 1 {
+        exe.is_file()
+    } else {
+        std::env::var_os("PATH")
+            .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(&exe).is_file()))
+    };
+    (!found).then(|| kms_not_installed(&exe))
+}
+
 /// Waits for a receiver's `ready` (or its refusal) after a start.
 async fn await_ready(events: &mut broadcast::Receiver<Value>) -> Result<Value, String> {
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -427,9 +594,7 @@ async fn await_ready(events: &mut broadcast::Receiver<Value>) -> Result<Value, S
                         v["detail"].as_str().unwrap_or("?")
                     ))
                 }
-                Ok(v) if v["t"] == "error" || v["t"] == "stop" => {
-                    return Err(receiver_stop(&v).unwrap_or_else(|| format!("receiver: {v}")))
-                }
+                Ok(v) if v["t"] == "error" || v["t"] == "stop" => return Err(receiver_error(&v)),
                 Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
                 Err(_) => return Err("control channel closed".to_string()),
             }
@@ -2598,8 +2763,7 @@ fn named_first(desc: &str, name: &str) -> String {
 /// A capture pipeline's error in words: pipewiresrc's "target not found" is the portal's stream gone (LUCH-19).
 fn pipeline_error(err: &gst::message::Error) -> String {
     if err.error().to_string().contains("target not found") {
-        "the shared screen went away (sharing stopped from the desktop, or the screen was unplugged): show again"
-            .into()
+        format!("{SCREEN_GONE}: show again")
     } else {
         format!("pipeline: {} ({:?})", err.error(), err.debug())
     }
@@ -3283,7 +3447,8 @@ fn kms_permission_missing_for(exe: &std::path::Path, served: bool) -> Option<Str
         .to_str()
         .filter(|_| exe.is_absolute() && exe.is_file())?;
     if crate::update::has_cap(path) {
-        return None;
+        // On file, but the kernel may ignore it (nosuid, NoNewPrivileges): setcap would not help.
+        return cap_ignored(true, mounted_nosuid(path), no_new_privs(), path);
     }
     Some(format!(
         "the fast mode needs its permission again (luch-kms was replaced, by an update or a new install): \
@@ -3366,6 +3531,9 @@ fn spawn_kms(
             }
             None => {
                 let exe = kms_exe();
+                if let Some(missing) = kms_missing() {
+                    return Err(missing);
+                }
                 let args: Vec<&str> = opts.split(' ').collect();
                 kms_child(&exe, &args)?
             }
@@ -3841,7 +4009,7 @@ pub async fn run(
     mut events: broadcast::Receiver<Value>,
     mut ctl: mpsc::Receiver<Ctl>,
     stats: Stats,
-) -> Result<&'static str, String> {
+) -> Result<&'static str, End> {
     let _awake = ScreenAwake::start().await;
     let _mute = MuteSession::start(t.group.is_some());
     let size = t.size;
@@ -3857,15 +4025,16 @@ pub async fn run(
         match Layout::capture().await {
             Ok(l) => Some(l),
             Err(e) if e.contains("ServiceUnknown") => None,
-            Err(e) => return Err(e),
+            Err(e) => return Err(e.into()),
         }
     } else {
         None
     };
     // Before the person is asked to pick a screen: what this computer lacks for the capture, and what to install.
     let pcm = t.sound == crate::limits::PCM;
+    // What this computer lacks is told: nobody's failure.
     if let Some(m) = capture_missing(!t.kms && !t.audio_only, !pcm, t.tone.is_some()) {
-        return Err(m);
+        return Err(End::Outcome(m));
     }
     // The portal's picture on the GPU where it can, else H.264 on the CPU (encoding_for).
     let encoding = if t.kms || t.audio_only {
@@ -3889,10 +4058,10 @@ pub async fn run(
                 e
             }
             None => {
-                return Err(format!(
+                return Err(End::Outcome(format!(
                     "this computer encodes no {} for the portal's picture, on its GPU or its CPU",
                     t.codec
-                ))
+                )))
             }
         }
     };
@@ -3929,7 +4098,7 @@ pub async fn run(
         match captured {
             Ok(c) => Some(c),
             Err(e) if e == PORTAL_STOPPED => return Ok("stopped before the screen was chosen"),
-            Err(e) => return Err(e),
+            Err(e) => return Err(e.into()),
         }
     });
     // The picture keeps the shared screen's or window's shape: a 16:10 laptop screen goes as 1728x1080 into a 1920x1080
@@ -3997,7 +4166,7 @@ pub async fn run(
         Err(e) if e.starts_with(SOUND_REFUSED) => {
             match start_without_sound(&t.name, &e, &mut start, &cmd, &mut events).await {
                 Some(r) => r?,
-                None => return Err(e),
+                None => return Err(e.into()),
             }
         }
         r => r?,
@@ -4221,7 +4390,7 @@ pub async fn run(
         Ok(r) => r,
         Err(e) => {
             let _ = cmd.send(Cmd::Send(json!({"t": "stop"}))).await;
-            return Err(e);
+            return Err(e.into());
         }
     };
     if group.is_some() {
@@ -4278,7 +4447,7 @@ pub async fn run(
                 if let Some(c) = portal.0.take() {
                     c.close().await;
                 }
-                return Err(e);
+                return Err(e.into());
             }
         }
     } else {
@@ -4629,7 +4798,7 @@ pub async fn run(
                 if primary_in {
                     let _ = cmd.send(Cmd::Send(json!({"t": "stop"}))).await;
                 }
-                break Err(why);
+                break Err(kms_end(why));
             }
             msg = bus.next() => match msg.as_ref().map(|m| m.view()) {
                 Some(gst::MessageView::Error(err))
@@ -4659,7 +4828,7 @@ pub async fn run(
                                     if primary_in {
                                         let _ = cmd.send(Cmd::Send(json!({"t": "stop"}))).await;
                                     }
-                                    break Err(format!("{lost}; built again in memory: {e}"));
+                                    break Err(format!("{lost}; built again in memory: {e}").into());
                                 }
                             }
                         }
@@ -4668,7 +4837,7 @@ pub async fn run(
                                 let _ = cmd.send(Cmd::Send(json!({"t": "stop"}))).await;
                             }
                             let e = restarted.err().map(|e| e.to_string()).unwrap_or_default();
-                            break Err(format!("{lost}; restart: {e}"));
+                            break Err(format!("{lost}; restart: {e}").into());
                         }
                     }
                 }
@@ -4686,7 +4855,7 @@ pub async fn run(
                     if primary_in {
                         let _ = cmd.send(Cmd::Send(json!({"t": "stop"}))).await;
                     }
-                    break Err(pipeline_error(err));
+                    break Err(pipeline_error(err).into());
                 }
                 Some(gst::MessageView::Eos(_)) | None => break Ok("capture ended"),
                 _ => {}
@@ -5284,6 +5453,82 @@ mod tests {
             "not a file here"
         );
         let _ = std::fs::remove_file(f);
+    }
+
+    /// What is nobody's failure is told, not reported: a missing CAP_SYS_ADMIN (LUCH-2B), the shared screen gone
+    /// (LUCH-38, 19), a busy receiver (LUCH-2U), luch-kms not installed (LUCH-2E).
+    #[test]
+    fn outcomes_are_told_and_not_reported() {
+        // Each case checked, the wrong ones listed together.
+        let mut wrong: Vec<String> = Vec::new();
+        let mut check = |ok: bool, what: &str| {
+            if !ok {
+                wrong.push(what.to_string());
+            }
+        };
+        // LUCH-2B: luch-kms' own words.
+        let cap = kms_end(
+            "luch-kms: cannot read the screen without CAP_SYS_ADMIN: sudo setcap cap_sys_admin+ep /usr/bin/luch-kms"
+                .into(),
+        );
+        check(cap.is_outcome(), "LUCH-2B: CAP_SYS_ADMIN");
+        // A dead helper is still a failure.
+        check(
+            !kms_end("luch-kms stopped sending (failed to fill whole buffer)".into()).is_outcome(),
+            "a dead helper is a failure",
+        );
+        // LUCH-38 / 19: the portal's stream went away.
+        gst::init().unwrap();
+        let src = gst::ElementFactory::make("fakesrc").build().unwrap();
+        let gone = gst::message::Error::builder_from_error(gst::glib::Error::new(
+            gst::ResourceError::NotFound,
+            "stream error: target not found",
+        ))
+        .src(&src)
+        .build();
+        let gst::MessageView::Error(e) = gone.view() else {
+            unreachable!()
+        };
+        check(
+            End::from(pipeline_error(e)).is_outcome(),
+            "LUCH-38: target not found",
+        );
+        // LUCH-2U: a receiver that is busy, in words and not as its JSON.
+        let busy = receiver_error(&json!({"t": "error", "code": "busy", "for": "start",
+            "detail": "Phone is showing its screen here"}));
+        check(!busy.contains('{'), "LUCH-2U: busy in words");
+        check(End::from(busy).is_outcome(), "LUCH-2U: busy is an outcome");
+        // LUCH-2E: the fast mode without luch-kms.
+        check(
+            End::from(kms_not_installed(std::path::Path::new("luch-kms"))).is_outcome(),
+            "LUCH-2E: no luch-kms",
+        );
+        // The capability on file, but the kernel ignores it.
+        let nosuid =
+            cap_ignored(true, true, false, "/home/u/.local/bin/luch-kms").unwrap_or_default();
+        check(
+            nosuid.contains("nosuid") && !nosuid.contains("sudo setcap"),
+            "the capability ignored on a nosuid mount",
+        );
+        let nnp = cap_ignored(true, false, true, "/usr/bin/luch-kms").unwrap_or_default();
+        check(
+            nnp.contains("NoNewPrivileges"),
+            "the capability ignored under NoNewPrivileges",
+        );
+        check(
+            cap_ignored(true, false, false, "/usr/bin/luch-kms").is_none(),
+            "a capability that works",
+        );
+        check(
+            cap_ignored(false, true, true, "/usr/bin/luch-kms").is_none(),
+            "no capability on file",
+        );
+        // An unknown error stays a failure.
+        check(
+            !End::from("pipeline: internal data stream error".to_string()).is_outcome(),
+            "an unknown error",
+        );
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[test]

@@ -3771,6 +3771,10 @@ async fn start_mirror(
     }
     // The fast mode without its permission would only fail a moment later, in luch-kms' words.
     if kms {
+        // Not installed (LUCH-2E): said before anything is started, not as a failed helper.
+        if let Some(why) = mirror::kms_missing() {
+            return Err(fdo::Error::NotSupported(why));
+        }
         if let Some(why) = mirror::kms_permission_missing() {
             return Err(fdo::Error::AccessDenied(why));
         }
@@ -4060,8 +4064,9 @@ async fn run_session(
         }
         Err(e) => {
             eprintln!("[luchd] {name}: mirroring failed: {e}");
-            // A cancelled dialog or a receiver that ended it is told to clients, but is nobody's failure.
-            if !mirror::expected_end(&e) {
+            // An outcome (a cancelled dialog, a receiver that ended it or is busy, what this computer lacks) is told
+            // to clients, but is nobody's failure.
+            if !e.is_outcome() {
                 luch_proto::crash::error("session", &format!("mirroring failed: {e}"));
             }
             failure = Some(e.to_string());
@@ -4144,6 +4149,10 @@ async fn start_cast_mirror(
         return Err(fdo::Error::Failed(format!("already mirroring to {row}")));
     }
     if kms {
+        // Not installed (LUCH-2E): said before anything is started, not as a failed helper.
+        if let Some(why) = mirror::kms_missing() {
+            return Err(fdo::Error::NotSupported(why));
+        }
         if let Some(why) = mirror::kms_permission_missing() {
             return Err(fdo::Error::AccessDenied(why));
         }
@@ -4925,7 +4934,7 @@ async fn start_airplay_screen(
             }
             Err(e) => {
                 eprintln!("[luchd] {name}: mirroring failed: {e}");
-                (!mirror::expected_end(&e)).then(|| e.to_string())
+                (!mirror::quiet_end(e.text())).then(|| e.to_string())
             }
         };
         // The device's own end: a failure (it went away, refused the session) is told as one.
@@ -5090,7 +5099,7 @@ async fn start_airplay_group(
             }
             Err(e) => {
                 eprintln!("[luchd] AirPlay group failed: {e}");
-                Some(e)
+                Some(e.to_string())
             }
         };
         let members = {
@@ -5198,6 +5207,10 @@ async fn miracast_offer(
         }
     };
     if kms {
+        // Not installed (LUCH-2E): said before anything is started, not as a failed helper.
+        if let Some(why) = mirror::kms_missing() {
+            return Err(fdo::Error::NotSupported(why));
+        }
         if let Some(why) = mirror::kms_permission_missing() {
             return Err(fdo::Error::AccessDenied(why));
         }
@@ -5539,10 +5552,10 @@ impl MiracastShow {
             }
             Err(e) => {
                 eprintln!("[luchd] {name}: mirroring failed: {e}");
-                if !mirror::expected_end(&e) {
+                if !e.is_outcome() {
                     luch_proto::crash::error("session", &format!("miracast failed: {e}"));
                 }
-                mirror_failed(&conn, &row, &e).await;
+                mirror_failed(&conn, &row, e.text()).await;
             }
         }
     }
@@ -6666,14 +6679,28 @@ async fn serve() -> Result<(), Box<dyn Error>> {
     tokio::spawn(direct::go_back_after_restart());
     tokio::spawn(p2p::cleanup_after_restart());
     register_browser_host();
-    let sys = Connection::system().await?;
-    // ponytail: name collisions on the LAN are not handled (EntryGroup Collision state).
-    let _group = match publish(&sys, &id, &host).await {
-        Ok(g) => Some(g),
+    // No system bus (a container, WSL): luchd runs without Avahi (receivers are found by its other rungs), and
+    // without what needs the system's services (Wi-Fi Direct, waking TVs), rather than not at all (LUCH-3H).
+    let sys = match Connection::system().await {
+        Ok(c) => Some(c),
         Err(e) => {
-            eprintln!("[luchd] cannot publish {}: {e}", p::SENDER_TYPE);
+            eprintln!(
+                "[luchd] no system D-Bus ({e}): running without Avahi's mDNS and the system's services \
+                 (Wi-Fi Direct, waking TVs)"
+            );
             None
         }
+    };
+    // ponytail: name collisions on the LAN are not handled (EntryGroup Collision state).
+    let _group = match &sys {
+        Some(sys) => match publish(sys, &id, &host).await {
+            Ok(g) => Some(g),
+            Err(e) => {
+                eprintln!("[luchd] cannot publish {}: {e}", p::SENDER_TYPE);
+                None
+            }
+        },
+        None => None,
     };
     {
         // The first climb right away: a network without mDNS shows its receivers without anyone asking.
@@ -6716,7 +6743,8 @@ async fn serve() -> Result<(), Box<dyn Error>> {
         (airplay::AIRPLAY_TYPE, airplay::from_airplay),
         (airplay::RAOP_TYPE, airplay::from_raop),
     ] {
-        let (sys, tvs, on_change) = (sys.clone(), tvs.clone(), on_change.clone());
+        let Some(sys) = sys.clone() else { break };
+        let (tvs, on_change) = (tvs.clone(), on_change.clone());
         tokio::spawn(async move {
             if let Err(e) = tv::mdns::browse(sys, tvs, service, make, on_change).await {
                 eprintln!("[luchd] cannot browse {service}: {e}");
@@ -6762,7 +6790,11 @@ async fn serve() -> Result<(), Box<dyn Error>> {
         id.clone(),
         host.clone(),
     ));
-    worker.run(sys, st, conn).await?;
+    match sys {
+        Some(sys) => worker.run(sys, st, conn).await?,
+        // Everything else runs in its own task; this answers the receivers asked for.
+        None => worker.run_without_avahi(st).await,
+    }
     Err("avahi browse stream ended".into())
 }
 
@@ -6780,7 +6812,7 @@ mod tests {
         cmd: tokio::sync::mpsc::Sender<crate::mirror::Cmd>,
         mut events: tokio::sync::broadcast::Receiver<serde_json::Value>,
         mut ctl: tokio::sync::mpsc::Receiver<crate::mirror::Ctl>,
-    ) -> Result<&'static str, String> {
+    ) -> Result<&'static str, crate::mirror::End> {
         use crate::mirror::{Cmd, Ctl};
         use serde_json::json;
         *CAPTURED.lock().unwrap() = Some((t.source, t.size));
