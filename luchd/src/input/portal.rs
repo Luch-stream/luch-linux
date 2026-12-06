@@ -112,7 +112,8 @@ pub async fn open(
             let _ = session.close().await;
             return Err("remote desktop portal: no stream selected".into());
         };
-        if stream.source_type().is_some_and(|actual| actual != source) {
+        // Only a kept token restores another type than asked; a choice made in the dialog stands (mirror::portal).
+        if restore.is_some() && stream.source_type().is_some_and(|actual| actual != source) {
             let _ = session.close().await;
             continue;
         }

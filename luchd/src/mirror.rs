@@ -1684,7 +1684,9 @@ async fn portal(
             .streams()
             .first()
             .ok_or("portal: no stream selected")?;
-        if stream.source_type().is_some_and(|actual| actual != source) {
+        // Only a kept token can restore another type than asked; what the person picked in the dialog is what they
+        // want shown, whatever type the portal calls it (LUCH-2M: some portals name a screen a window, or none).
+        if restore.is_some() && stream.source_type().is_some_and(|actual| actual != source) {
             let _ = session.close().await;
             continue;
         }
