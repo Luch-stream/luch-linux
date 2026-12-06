@@ -35,6 +35,22 @@ extern "C" {
         err: *mut c_char,
         n: usize,
     ) -> c_int;
+    #[allow(clippy::too_many_arguments)]
+    fn luch_enc_encode_yuv(
+        e: *mut Raw,
+        y: *const u8,
+        ys: c_int,
+        u: *const u8,
+        us: c_int,
+        v: *const u8,
+        vs: c_int,
+        pts_us: i64,
+        force_idr: c_int,
+        out: *mut *const u8,
+        is_key: *mut c_int,
+        err: *mut c_char,
+        n: usize,
+    ) -> c_int;
     fn luch_enc_close(e: *mut Raw);
     fn luch_display_render(out: *mut c_char, n: usize) -> c_int;
     #[allow(clippy::too_many_arguments)]
@@ -203,6 +219,52 @@ impl Encoder {
                 f.pitches[0],
                 f.offsets[1],
                 f.pitches[1],
+                pts_us,
+                force_idr as c_int,
+                &mut data,
+                &mut key,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        if n < 0 {
+            return Err(format!("encode: {}", msg(&err)));
+        }
+        if n > 0 {
+            // SAFETY: enc.c guarantees `data` points at `n` bytes until the next encode call.
+            out(
+                unsafe { std::slice::from_raw_parts(data, n as usize) },
+                key != 0,
+            );
+        }
+        Ok(())
+    }
+}
+
+impl Encoder {
+    /// Encodes an I420 picture in memory (Y, U and V planes and their strides) with a software encoder (`libx264`,
+    /// `libopenh264`, opened at the picture's size); calls `out(bytes, is_idr)` with the packet before returning.
+    pub fn encode_yuv(
+        &mut self,
+        planes: [&[u8]; 3],
+        strides: [i32; 3],
+        pts_us: i64,
+        force_idr: bool,
+        out: impl FnOnce(&[u8], bool),
+    ) -> Result<(), String> {
+        let mut err = [0 as c_char; 256];
+        let (mut data, mut key) = (std::ptr::null(), 0);
+        // SAFETY: self.0 is a live encoder opened at the picture's size; the planes are valid for the call (FFmpeg
+        // copies a frame it does not own before keeping it).
+        let n = unsafe {
+            luch_enc_encode_yuv(
+                self.0,
+                planes[0].as_ptr(),
+                strides[0],
+                planes[1].as_ptr(),
+                strides[1],
+                planes[2].as_ptr(),
+                strides[2],
                 pts_us,
                 force_idr as c_int,
                 &mut data,

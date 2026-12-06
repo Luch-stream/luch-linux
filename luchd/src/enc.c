@@ -70,6 +70,9 @@ LuchEnc *luch_enc_open(const char *render_node, const char *codec_name, int w, i
             av_dict_set(&o, "preset", "ultrafast", 0);
             av_dict_set(&o, "tune", "zerolatency", 0);
             av_dict_set(&o, "x264-params", "repeat-headers=1:scenecut=0", 0);
+            av_dict_set(&o, "forced-idr", "1", 0); // a picture asked to be a keyframe is an IDR
+            // x264 has no constrained baseline by that name: its baseline is that.
+            if (profile && !strcmp(profile, "constrained_baseline")) profile = "baseline";
         }
         if (profile) av_dict_set(&o, "profile", profile, 0);
         r = avcodec_open2(c, codec, &o);
@@ -214,6 +217,41 @@ int luch_enc_encode(LuchEnc *e, int fd, uint64_t modifier, uint32_t off0, uint32
 done:
     av_frame_free(&dst); // unmaps the VA surface; the DMA-BUF stays owned by the caller
     av_frame_free(&src);
+    return r;
+}
+
+/// Encodes one I420 picture in memory with a software encoder (luch_enc_open with libx264 or libopenh264, at the
+/// picture's size). Returns as luch_enc_encode does.
+int luch_enc_encode_yuv(LuchEnc *e, const uint8_t *y, int ys, const uint8_t *u, int us, const uint8_t *v, int vs,
+                        int64_t pts_us, int force_idr, const uint8_t **out, int *is_key, char *err, size_t errlen) {
+    AVFrame *f = av_frame_alloc();
+    int r;
+    f->format = AV_PIX_FMT_YUV420P;
+    f->width = e->c->width; f->height = e->c->height;
+    f->data[0] = (uint8_t *)y; f->linesize[0] = ys;
+    f->data[1] = (uint8_t *)u; f->linesize[1] = us;
+    f->data[2] = (uint8_t *)v; f->linesize[2] = vs;
+    f->pts = pts_us;
+    if (force_idr) {
+        f->pict_type = AV_PICTURE_TYPE_I;
+        f->flags |= AV_FRAME_FLAG_KEY;
+    }
+    // Not reference counted: the encoder copies what it keeps.
+    if ((r = avcodec_send_frame(e->c, f)) < 0) { fail(err, errlen, "send_frame", r); goto done; }
+    r = 0;
+    while (avcodec_receive_packet(e->c, e->pkt) == 0) {
+        if ((size_t)(r + e->pkt->size) > e->out_cap) {
+            e->out_cap = (size_t)(r + e->pkt->size) * 2;
+            e->out = av_realloc(e->out, e->out_cap);
+        }
+        memcpy(e->out + r, e->pkt->data, e->pkt->size);
+        r += e->pkt->size;
+        *is_key = !!(e->pkt->flags & AV_PKT_FLAG_KEY);
+        av_packet_unref(e->pkt);
+    }
+    *out = e->out;
+done:
+    av_frame_free(&f);
     return r;
 }
 

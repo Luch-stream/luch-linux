@@ -84,6 +84,8 @@ struct Picture {
     profile: Option<&'static str>,
     /// A frame every 1/FPS s even on a still screen (a sink), not every 2/FPS s.
     steady: bool,
+    /// The portal's path: how it encodes (luch-kms encodes by itself).
+    encoding: Encoding,
 }
 
 /// How often a picture goes out on a still screen (ms): at half the rate for a Luch receiver; at the full rate for a
@@ -1954,7 +1956,7 @@ fn gpu_vendor() -> Option<u16> {
 }
 
 /// What a GStreamer element the capture needs is missing for, in words that say what to install.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone, Copy)]
 enum Missing {
     /// An element whose plugin is not installed.
     Plugin(&'static str),
@@ -1979,7 +1981,18 @@ fn missing_words(m: Missing, f: Family, vendor: Option<u16>, fast: bool) -> Stri
         };
         format!("GStreamer's {what} is not installed: install {p}, then show again{or_fast}")
     };
-    match m {
+    // Without VA-API the picture can be encoded on the CPU, by GStreamer's x264enc (openh264enc on Fedora).
+    let cpu = format!(
+        "; or, to encode on the CPU instead, install {}",
+        pkg(
+            "gstreamer1.0-plugins-ugly",
+            "gstreamer1-plugin-openh264",
+            "gst-plugins-ugly",
+            "gst-plugins-ugly1.0",
+            "gstreamer-plugins-ugly",
+        )
+    );
+    let words = match m {
         Missing::Plugin("vapostproc") => plugin(
             "VA-API plugin (vapostproc)",
             pkg(
@@ -2021,7 +2034,8 @@ fn missing_words(m: Missing, f: Family, vendor: Option<u16>, fast: bool) -> Stri
             ),
         ),
         Missing::VaDriver => match vendor {
-            Some(0x10de) => "this GPU (NVIDIA) has no VA-API video processing and encoding, which showing the screen needs: an Intel or AMD GPU does"
+            Some(0x10de) => "this GPU (NVIDIA) has no VA-API video processing and encoding for showing the screen, and \
+                             there is no software H.264 encoder"
                 .into(),
             Some(0x1002) => {
                 let driver = pkg(
@@ -2046,6 +2060,11 @@ fn missing_words(m: Missing, f: Family, vendor: Option<u16>, fast: bool) -> Stri
             _ => "no VA-API driver answers for this computer's GPU: install its VA-API driver (`vainfo` tells whether one works), then show again"
                 .into(),
         },
+    };
+    // Only the GPU's way is missing (lacks): the CPU's would do too.
+    match m {
+        Missing::VaDriver | Missing::Plugin("vapostproc") => format!("{words}{cpu}"),
+        Missing::Plugin(_) => words,
     }
 }
 
@@ -2083,6 +2102,23 @@ pub fn sound_capture() -> String {
 /// `tone`: a test tone instead of the computer's sound.
 pub fn capture_missing(video: bool, opus: bool, tone: bool) -> Option<String> {
     let have = |e: &str| gst::ElementFactory::find(e).is_some();
+    let va_plugin = gst::Registry::get().find_plugin("va").is_some();
+    let can = if video { Can::here() } else { Can::default() };
+    let m = lacks(video, opus, tone, have, va_plugin, &can)?;
+    let fast = available_sources().contains(&"fast");
+    Some(missing_words(m, family(), gpu_vendor(), fast))
+}
+
+/// What the capture lacks, from the elements there are (`have`), whether GStreamer's VA plugin is installed, and what
+/// the picture can be encoded with.
+fn lacks(
+    video: bool,
+    opus: bool,
+    tone: bool,
+    have: impl Fn(&str) -> bool,
+    va_plugin: bool,
+    can: &Can,
+) -> Option<Missing> {
     let sound = if tone { "audiotestsrc" } else { "pulsesrc" };
     let mut needed: Vec<&'static str> = if video {
         vec!["pipewiresrc", "vapostproc", sound, "appsink"]
@@ -2092,14 +2128,103 @@ pub fn capture_missing(video: bool, opus: bool, tone: bool) -> Option<String> {
     if opus {
         needed.push("opusenc");
     }
-    let m = needed.iter().find(|e| !have(e))?;
-    let m = if *m == "vapostproc" && gst::Registry::get().find_plugin("va").is_some() {
+    // Without vapostproc the picture goes to the CPU, when it can.
+    let m = needed
+        .iter()
+        .find(|e| !have(e) && !(**e == "vapostproc" && can.software()))?;
+    Some(if *m == "vapostproc" && va_plugin {
         Missing::VaDriver
     } else {
         Missing::Plugin(m)
+    })
+}
+
+/// How the portal's picture is encoded: zero copy on the GPU (vapostproc into an FFmpeg VA-API encoder), or, without
+/// one, H.264 on the CPU: GStreamer's x264enc or openh264enc in the pipeline, else FFmpeg's libx264 or libopenh264 when
+/// this build has them (a release's static FFmpeg has none).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Encoding {
+    Va,
+    Gst(&'static str),
+    Ffmpeg(&'static str),
+}
+
+impl Encoding {
+    /// Its encoder's name, for the stats and the log.
+    pub fn name(self, codec: &str) -> &'static str {
+        match self {
+            Encoding::Va => crate::enc::ffmpeg_name(codec),
+            Encoding::Gst(e) | Encoding::Ffmpeg(e) => e,
+        }
+    }
+}
+
+/// The CPU's encoding was said in the log (once a run).
+static SOFTWARE_TOLD: AtomicBool = AtomicBool::new(false);
+
+/// What this computer has for the portal's picture.
+#[derive(Clone, Debug, Default)]
+pub struct Can {
+    /// vapostproc is there: GStreamer's VA plugin found a VA driver with video processing.
+    pub vapostproc: bool,
+    /// The codecs the FFmpeg VA-API encoders open on the render node.
+    pub va: Vec<&'static str>,
+    /// GStreamer's software H.264 encoder.
+    pub gst: Option<&'static str>,
+    /// FFmpeg's.
+    pub ffmpeg: Option<&'static str>,
+    /// videoconvert and videoscale, which the CPU's way needs.
+    pub convert: bool,
+}
+
+impl Can {
+    /// This computer's, looked up once a process (opening the encoders takes a moment; enc::encoders keeps its own).
+    pub fn here() -> Can {
+        use luch_proto::session::{AV1, AVC};
+        let find = |e: &str| gst::ElementFactory::find(e).is_some();
+        Can {
+            vapostproc: find("vapostproc"),
+            va: crate::enc::encoders(&render_node(), &[AV1, AVC]),
+            gst: ["x264enc", "openh264enc"].into_iter().find(|e| find(e)),
+            ffmpeg: crate::enc::software_encoder(),
+            convert: find("videoconvert") && find("videoscale"),
+        }
+    }
+}
+
+/// The rungs of the ladder: the GPU's way for `codec`, else the CPU's for H.264; None when neither is there.
+pub fn encoding_for(codec: &str, can: &Can) -> Option<Encoding> {
+    if can.vapostproc && can.va.contains(&codec) {
+        return Some(Encoding::Va);
+    }
+    if codec != luch_proto::session::AVC || !can.convert {
+        return None;
+    }
+    can.gst
+        .map(Encoding::Gst)
+        .or(can.ffmpeg.map(Encoding::Ffmpeg))
+}
+
+impl Can {
+    /// H.264 can be encoded on the CPU.
+    fn software(&self) -> bool {
+        self.convert && (self.gst.is_some() || self.ffmpeg.is_some())
+    }
+}
+
+/// The codecs the portal's path encodes with `can`, the most compact first: the GPU's (only with vapostproc to feed
+/// them), then H.264 on the CPU.
+pub fn portal_codecs(can: &Can) -> Vec<&'static str> {
+    use luch_proto::session::AVC;
+    let mut out = if can.vapostproc {
+        can.va.clone()
+    } else {
+        Vec::new()
     };
-    let fast = available_sources().contains(&"fast");
-    Some(missing_words(m, family(), gpu_vendor(), fast))
+    if !out.contains(&AVC) && can.software() {
+        out.push(AVC);
+    }
+    out
 }
 
 /// What a session's sound is made of: raw 16-bit PCM (`pcm`, limits::PCM) or Opus, from this computer's sound or a
@@ -2112,6 +2237,9 @@ struct SoundIn {
 
 /// Video from the portal (`Some((fd, node))`) plus audio, or audio only when luch-kms does video.
 /// `sound.pcm`: the sound goes as raw 16-bit PCM (limits::PCM, a receiver without Opus), else as Opus.
+/// `pic.encoding`: vapostproc hands DMA-BUFs to the VA-API encoder in `wire`; on the CPU the frames are converted to
+/// I420 in memory, then encoded in the pipeline (GStreamer's encoder, `venc`) or in `wire` (FFmpeg's).
+#[allow(clippy::too_many_arguments)]
 fn pipeline(
     portal: Option<(Option<i32>, u32)>,
     size: Size,
@@ -2120,8 +2248,12 @@ fn pipeline(
     in_memory: bool,
     sound: SoundIn,
     steady: bool,
+    pic: Picture,
 ) -> Result<gst::Pipeline, String> {
     let SoundIn { pcm, tone } = sound;
+    let on_gpu = pic.encoding == Encoding::Va;
+    // The CPU takes the frames in memory only.
+    let in_memory = in_memory || !on_gpu;
     let keepalive = keepalive_ms(steady); // the last frame again while the screen is still
 
     // Newer gst-plugins-bad dropped vapostproc's `scale-method`; only pass it where it exists.
@@ -2140,6 +2272,7 @@ fn pipeline(
     // on AMD and the other way round); a list of the usual ones when its caps say nothing. LUCH_DRM_FORMAT overrides.
     let drm = std::env::var("LUCH_DRM_FORMAT")
         .map(|d| format!("\"{d}\""))
+        .or_else(|e| if on_gpu { Err(e) } else { Ok(String::new()) })
         .unwrap_or_else(|_| {
             let offered = vapostproc_nv12_formats();
             drm_caps_list(if offered.is_empty() {
@@ -2158,7 +2291,12 @@ fn pipeline(
     } else {
         String::new()
     };
-    let (capture_caps, fit) = if in_memory {
+    let (capture_caps, fit) = if in_memory && !on_gpu {
+        (
+            format!("video/x-raw,pixel-aspect-ratio=1/1{capture_size}"),
+            String::new(),
+        )
+    } else if in_memory {
         let scaler = if gst::ElementFactory::find("videoconvertscale").is_some() {
             "videoconvertscale n-threads=4"
         } else {
@@ -2176,12 +2314,17 @@ fn pipeline(
             String::new(),
         )
     };
+    let encode = match pic.encoding {
+        Encoding::Va => format!(
+            "{fit}! vapostproc {scale} \
+             ! video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format={drm},width={width},height={height} "
+        ),
+        _ => cpu_chain(size, pic),
+    };
     let video = portal.map(|(fd, node)| (fd.map(|f| format!("fd={f}")).unwrap_or_default(), node)).map(|(fd, node)| format!(
         "pipewiresrc {fd} path={node} do-timestamp=true always-copy=false keepalive-time={keepalive} \
            ! {capture_caps} ! queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream \
-           {fit}! vapostproc {scale} \
-           ! video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format={drm},width={width},height={height} \
-           ! appsink name=v sync=false max-buffers=1 drop=true "
+           {encode}! appsink name=v sync=false max-buffers=1 drop=true "
     )).unwrap_or_default();
     // A group's sound is also played here, in step (in_step.rs): its branch comes off this tee while it plays.
     let tee = if group {
@@ -2218,6 +2361,58 @@ fn pipeline(
         p.use_clock(Some(&t.clock()));
     }
     Ok(p)
+}
+
+/// The CPU's part of the picture's pipeline: scaled to `size` (with bars) and converted to I420, then encoded by
+/// GStreamer's encoder, or handed as it is to FFmpeg's in `wire`.
+fn cpu_chain(size: Size, pic: Picture) -> String {
+    let (width, height) = (size.width, size.height);
+    let convert = if gst::ElementFactory::find("videoconvertscale").is_some() {
+        format!(
+            "! videoconvertscale n-threads=4 add-borders=true \
+             ! video/x-raw,format=I420,width={width},height={height},pixel-aspect-ratio=1/1 "
+        )
+    } else {
+        format!(
+            "! videoscale add-borders=true ! video/x-raw,width={width},height={height},pixel-aspect-ratio=1/1 \
+             ! videoconvert n-threads=4 ! video/x-raw,format=I420 "
+        )
+    };
+    match pic.encoding {
+        Encoding::Gst(e) => format!("{convert}{}", gst_encoder(e, pic)),
+        _ => convert,
+    }
+}
+
+/// GStreamer's software H.264 encoder `e` (x264enc, openh264enc) as Luch encodes: no B-frames, no lookahead, a
+/// keyframe only when asked for (force-key-unit from `wire`) with its SPS and PPS, a one-frame VBV, Annex B access
+/// units. A sink's steady pace is kept before it (videorate): an encoded frame cannot be dropped after it.
+fn gst_encoder(e: &str, pic: Picture) -> String {
+    let pace = if pic.steady {
+        format!("! videorate drop-only=true max-rate={FPS} ")
+    } else {
+        String::new()
+    };
+    let enc = match e {
+        "openh264enc" => format!(
+            "openh264enc name=venc usage-type=screen complexity=low rate-control=bitrate bitrate={} \
+             gop-size=32767 enable-frame-skip=false",
+            pic.kbps * 1000
+        ),
+        _ => format!(
+            "x264enc name=venc tune=zerolatency speed-preset=ultrafast bframes=0 key-int-max=32767 \
+             bitrate={} vbv-buf-capacity={} byte-stream=true option-string=\"repeat-headers=1:scenecut=0\"",
+            pic.kbps,
+            (1000 / FPS).max(1)
+        ),
+    };
+    let profile = match pic.profile {
+        Some("constrained_baseline") => ",profile=constrained-baseline",
+        Some("main") => ",profile=main",
+        Some("high") => ",profile=high",
+        _ => "",
+    };
+    format!("{pace}! {enc} ! video/x-h264,stream-format=byte-stream,alignment=au{profile} ")
 }
 
 /// The NV12 modifiers tried when vapostproc's caps list none: Intel Y-tiled, AMD DCC, AMD 64KB tiled, linear.
@@ -2315,11 +2510,12 @@ fn play_capture<R>(
     virtual_source: bool,
     group: bool,
     sound: SoundIn,
-    steady: bool,
+    pic: Picture,
     in_memory: bool,
     prepare: impl Fn(&gst::Pipeline) -> R,
 ) -> Result<(gst::Pipeline, R, bool), String> {
-    let first = in_memory || portal_in_memory();
+    let steady = pic.steady;
+    let first = in_memory || portal_in_memory() || pic.encoding != Encoding::Va;
     let ways: &[bool] = match (portal.is_some(), first) {
         (true, false) => &[false, true],
         _ => &[first],
@@ -2334,6 +2530,7 @@ fn play_capture<R>(
             in_memory,
             sound,
             steady,
+            pic,
         )
         .and_then(|p| {
             // Its sinks connected before it plays: nothing queues up ahead of the receivers.
@@ -2474,6 +2671,28 @@ fn timing(sink: &gst_app::AppSink, pts: Option<gst::ClockTime>) -> (u64, u16) {
     (pts.useconds(), lat.min(u16::MAX as u64) as u16)
 }
 
+/// A picture for the encoder of `wire`.
+enum Frame {
+    Dmabuf(crate::enc::Nv12Dmabuf),
+    Memory(gstreamer_video::VideoFrame<gstreamer_video::video_frame::Readable>),
+}
+
+/// An I420 sample in memory, mapped for reading.
+fn i420_of(
+    sample: &gst::Sample,
+) -> Result<gstreamer_video::VideoFrame<gstreamer_video::video_frame::Readable>, String> {
+    let buf = sample.buffer_owned().ok_or("no buffer")?;
+    let info = sample
+        .caps()
+        .and_then(|c| gstreamer_video::VideoInfo::from_caps(c).ok())
+        .ok_or("no video caps")?;
+    if info.format() != gstreamer_video::VideoFormat::I420 {
+        return Err(format!("expected I420, got {:?}", info.format()));
+    }
+    gstreamer_video::VideoFrame::from_buffer_readable(buf, &info)
+        .map_err(|_| "cannot map the picture".to_string())
+}
+
 /// fd, modifier, plane offsets and pitches of an NV12 DMA-BUF sample.
 fn dmabuf_of(sample: &gst::Sample) -> Result<crate::enc::Nv12Dmabuf, String> {
     let buf = sample.buffer().ok_or("no buffer")?;
@@ -2550,10 +2769,42 @@ fn wire(
     let nh_audio = need_head.clone();
 
     let nh = need_head.clone();
-    if let Some(vsink) = p
+    let vsink = p
         .by_name("v")
-        .and_then(|v| v.downcast::<gst_app::AppSink>().ok())
-    {
+        .and_then(|v| v.downcast::<gst_app::AppSink>().ok());
+    if let (Some(vsink), Encoding::Gst(_)) = (&vsink, pic.encoding) {
+        // Encoded in the pipeline: each access unit as it comes; a keyframe asked of the encoder when the gate lets
+        // one through.
+        let venc = p.by_name("venc");
+        let video = video.clone();
+        let idr = idr.clone();
+        vsink.set_callbacks(
+            gst_app::AppSinkCallbacks::builder()
+                .new_sample(move |s| {
+                    let sample = s.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                    let buf = sample.buffer().ok_or(gst::FlowError::Error)?;
+                    if idr.due(std::time::Instant::now()) {
+                        if let Some(e) = &venc {
+                            e.send_event(
+                                gstreamer_video::UpstreamForceKeyUnitEvent::builder()
+                                    .all_headers(true)
+                                    .build(),
+                            );
+                        }
+                    }
+                    let key = !buf.flags().contains(gst::BufferFlags::DELTA_UNIT);
+                    if key {
+                        nh.store(true, Ordering::Relaxed);
+                    }
+                    let (pts, lat) = timing(s, buf.pts());
+                    let map = buf.map_readable().map_err(|_| gst::FlowError::Error)?;
+                    video.send_frame(&map, if key { F_IDR } else { 0 }, pts, lat);
+                    Ok(gst::FlowSuccess::Ok)
+                })
+                .build(),
+        );
+    } else if let Some(vsink) = vsink {
+        let on_gpu = pic.encoding == Encoding::Va;
         vsink.set_callbacks(
             gst_app::AppSinkCallbacks::builder()
                 // vapostproc only hands out DMA-BUFs to a peer that understands VideoMeta (plane offsets/strides).
@@ -2570,7 +2821,12 @@ fn wire(
                             luch_proto::crash::error("video", &e);
                         }
                     };
-                    let frame = match dmabuf_of(&sample) {
+                    // On the GPU a DMA-BUF; on the CPU (FFmpeg's encoder) an I420 picture in memory.
+                    let frame = match if on_gpu {
+                        dmabuf_of(&sample).map(Frame::Dmabuf)
+                    } else {
+                        i420_of(&sample).map(Frame::Memory)
+                    } {
                         Ok(f) => f,
                         Err(e) => {
                             report(e);
@@ -2589,7 +2845,7 @@ fn wire(
                     if enc.is_none() {
                         match crate::enc::Encoder::open(
                             &render_node(),
-                            crate::enc::ffmpeg_name(codec),
+                            pic.encoding.name(codec),
                             size.width,
                             size.height,
                             FPS,
@@ -2605,16 +2861,35 @@ fn wire(
                     }
                     let force = idr.due(std::time::Instant::now());
                     let (pts, _) = timing(s, pts_rt);
-                    let r =
-                        enc.as_mut()
-                            .unwrap()
-                            .encode(&frame, pts as i64, force, |bytes, idr| {
-                                if idr {
-                                    nh.store(true, Ordering::Relaxed); // receiver may have (re)started its audio decoder
-                                }
-                                let (_, lat) = timing(s, pts_rt); // capture -> encoded, measured after encode
-                                video.send_frame(bytes, if idr { F_IDR } else { 0 }, pts, lat);
-                            });
+                    let out = |bytes: &[u8], idr: bool| {
+                        if idr {
+                            nh.store(true, Ordering::Relaxed); // receiver may have (re)started its audio decoder
+                        }
+                        let (_, lat) = timing(s, pts_rt); // capture -> encoded, measured after encode
+                        video.send_frame(bytes, if idr { F_IDR } else { 0 }, pts, lat);
+                    };
+                    let enc = enc.as_mut().unwrap();
+                    let r = match &frame {
+                        Frame::Dmabuf(f) => enc.encode(f, pts as i64, force, out),
+                        Frame::Memory(f) => {
+                            use gstreamer_video::prelude::VideoFrameExt;
+                            let planes = [f.plane_data(0), f.plane_data(1), f.plane_data(2)];
+                            match planes {
+                                [Ok(y), Ok(u), Ok(v)] => enc.encode_yuv(
+                                    [y, u, v],
+                                    [
+                                        f.plane_stride()[0],
+                                        f.plane_stride()[1],
+                                        f.plane_stride()[2],
+                                    ],
+                                    pts as i64,
+                                    force,
+                                    out,
+                                ),
+                                _ => Err("an I420 picture without its planes".into()),
+                            }
+                        }
+                    };
                     if let Err(e) = r {
                         report(e);
                     }
@@ -3031,7 +3306,7 @@ fn kms_exe() -> std::path::PathBuf {
 
 /// The codecs a session's path encodes, the most compact first (PROTOCOL.md 5 MIME types). `fast` (luch-kms) encodes
 /// AV1, HEVC and H.264 on the GPU that shows the screen, falling back to software H.264; the portal path AV1 and H.264
-/// (its HEVC would need luch-kms' fix of radeonsi's PPS first).
+/// (its HEVC would need luch-kms' fix of radeonsi's PPS first), H.264 in software without VA-API (portal_codecs).
 pub fn encoders(kms: bool) -> Vec<&'static str> {
     use luch_proto::session::{AV1, AVC, HEVC};
     if kms {
@@ -3042,7 +3317,7 @@ pub fn encoders(kms: bool) -> Vec<&'static str> {
         }
         out
     } else {
-        crate::enc::encoders(&render_node(), &[AV1, AVC])
+        portal_codecs(&Can::here())
     }
 }
 
@@ -3592,6 +3867,35 @@ pub async fn run(
     if let Some(m) = capture_missing(!t.kms && !t.audio_only, !pcm, t.tone.is_some()) {
         return Err(m);
     }
+    // The portal's picture on the GPU where it can, else H.264 on the CPU (encoding_for).
+    let encoding = if t.kms || t.audio_only {
+        Encoding::Va
+    } else {
+        let can = tokio::task::spawn_blocking(Can::here)
+            .await
+            .unwrap_or_default();
+        match encoding_for(t.codec, &can) {
+            Some(e) => {
+                if e != Encoding::Va && !SOFTWARE_TOLD.swap(true, Ordering::Relaxed) {
+                    eprintln!(
+                        "[luchd] no VA-API {} for the portal's picture here (vapostproc {}, VA encoders {:?}): \
+                         encoding H.264 in software ({})",
+                        t.codec,
+                        if can.vapostproc { "there" } else { "missing" },
+                        can.va,
+                        e.name(t.codec)
+                    );
+                }
+                e
+            }
+            None => {
+                return Err(format!(
+                    "this computer encodes no {} for the portal's picture, on its GPU or its CPU",
+                    t.codec
+                ))
+            }
+        }
+    };
     let wants_input = t.input.as_ref().is_some_and(|i| i.receiver_can) && t.ws.is_none();
     let mut portal = ClosePortal(if t.kms || t.niri_virtual || t.audio_only {
         None
@@ -3883,6 +4187,7 @@ pub async fn run(
         kbps,
         profile: t.sink.as_ref().and_then(|s| s.profile),
         steady: t.sink.is_some(),
+        encoding,
     };
     // The capture, built and played until its first picture: zero copy where it can (`in_memory` false), else with
     // the portal's frames in memory.
@@ -3896,7 +4201,7 @@ pub async fn run(
                     virtual_source,
                     grouped,
                     SoundIn { pcm, tone },
-                    pic.steady,
+                    pic,
                     in_memory,
                     |p| {
                         if std::env::var_os("LUCH_PROBE").is_some() {
@@ -3991,7 +4296,7 @@ pub async fn run(
         } else if t.niri_virtual {
             "virtual (niri)".to_string()
         } else {
-            format!("portal {:?}", t.source)
+            format!("portal {:?}, {}", t.source, encoding.name(codec))
         }
     );
     // This computer's part of a group: its sound played here as late as the receivers play it.
@@ -4018,7 +4323,7 @@ pub async fn run(
                 let mbps = (bytes - last_bytes) as f64 * 8.0 / 1e6;
                 (last_frames, last_bytes, last_lat) = (frames, bytes, lat);
                 let sender = json!({"t": "sender_stats", "rtt_ms": rtt, "host_ms": round1(host_ms),
-                                    "fps": df, "mbps": round1(mbps), "virtual_monitor": virtual_monitor, "encoder": crate::enc::ffmpeg_name(codec), "res": format!("{}x{}", size.width, size.height)});
+                                    "fps": df, "mbps": round1(mbps), "virtual_monitor": virtual_monitor, "encoder": encoding.name(codec), "res": format!("{}x{}", size.width, size.height)});
                 if primary_in {
                     let _ = cmd.send(Cmd::Send(sender.clone())).await;
                 }
@@ -4723,6 +5028,14 @@ mod tests {
                     tone: Some(tone),
                 },
                 false,
+                Picture {
+                    codec: luch_proto::session::AVC,
+                    size: Size::default(),
+                    kbps: 1000,
+                    profile: None,
+                    steady: false,
+                    encoding: Encoding::Va,
+                },
             )
             .unwrap();
             assert!(p.by_name(SOUND_ELEMENT).is_some());
@@ -4761,6 +5074,142 @@ mod tests {
         ));
         assert!(!memory_may_help("pipeline: stream error: target not found"));
         assert!(!memory_may_help("pipeline: no element \"vapostproc\""));
+    }
+
+    /// LUCH-3B (NVIDIA), 3C (AMD on SteamOS), 2A (Intel on Fedora): the portal's path needed VA-API and failed with
+    /// "no VA-API driver ..." where there was none. With a software H.264 encoder it shows in H.264 on the CPU.
+    #[test]
+    fn without_va_api_the_portal_path_encodes_h264_in_software() {
+        use luch_proto::session::{AV1, AVC};
+        let nvidia = Can {
+            vapostproc: false,
+            va: vec![],
+            gst: Some("x264enc"),
+            ffmpeg: None,
+            convert: true,
+        };
+        assert_eq!(encoding_for(AVC, &nvidia), Some(Encoding::Gst("x264enc")));
+        assert_eq!(portal_codecs(&nvidia), vec![AVC]);
+        // Only FFmpeg's encoder (a distribution's build), no GStreamer one.
+        let ffmpeg = Can {
+            gst: None,
+            ffmpeg: Some("libx264"),
+            ..nvidia.clone()
+        };
+        assert_eq!(
+            encoding_for(AVC, &ffmpeg),
+            Some(Encoding::Ffmpeg("libx264"))
+        );
+        // VA-API's encoder opens, but vapostproc is not there (Fedora without the VA plugin): the CPU, and no AV1.
+        let no_post = Can {
+            va: vec![AV1, AVC],
+            ..nvidia.clone()
+        };
+        assert_eq!(portal_codecs(&no_post), vec![AVC]);
+        assert_eq!(encoding_for(AV1, &no_post), None);
+        assert_eq!(encoding_for(AVC, &no_post), Some(Encoding::Gst("x264enc")));
+        // The GPU first where it can.
+        let intel = Can {
+            vapostproc: true,
+            ..no_post.clone()
+        };
+        assert_eq!(encoding_for(AVC, &intel), Some(Encoding::Va));
+        assert_eq!(portal_codecs(&intel), vec![AV1, AVC]);
+        // Neither: nothing to offer, and capture_missing says why.
+        let none = Can {
+            gst: None,
+            ..Can::default()
+        };
+        assert_eq!(encoding_for(AVC, &none), None);
+        assert!(portal_codecs(&none).is_empty());
+        let have = |e: &str| e != "vapostproc";
+        assert_eq!(
+            lacks(true, true, false, have, true, &nvidia),
+            None,
+            "a software encoder is enough"
+        );
+        assert_eq!(
+            lacks(true, true, false, have, true, &none),
+            Some(Missing::VaDriver)
+        );
+        assert_eq!(
+            lacks(true, true, false, |e| e != "pipewiresrc", true, &nvidia),
+            Some(Missing::Plugin("pipewiresrc")),
+            "a missing plugin is still told"
+        );
+    }
+
+    /// The CPU's ways end to end, a test picture in place of the portal's: wired as a session wires them, each sends
+    /// an IDR with its SPS first, P-frames after it, and another IDR when one is asked for.
+    #[test]
+    fn the_cpu_encodes_the_picture_and_a_keyframe_when_asked() {
+        gst::init().unwrap();
+        let mut ways = Vec::new();
+        for e in ["x264enc", "openh264enc"] {
+            if gst::ElementFactory::find(e).is_some() {
+                ways.push(Encoding::Gst(e));
+            } else {
+                eprintln!("no {e} here: skipped");
+            }
+        }
+        match crate::enc::software_encoder() {
+            Some(e) => ways.push(Encoding::Ffmpeg(e)),
+            None => eprintln!("FFmpeg has no software H.264 here: skipped"),
+        }
+        for encoding in ways {
+            let size = Size {
+                width: 320,
+                height: 180,
+            };
+            let pic = Picture {
+                codec: luch_proto::session::AVC,
+                size,
+                kbps: 2000,
+                profile: None,
+                steady: false,
+                encoding,
+            };
+            let desc = format!(
+                "videotestsrc is-live=true pattern=ball ! video/x-raw,width=640,height=480,framerate=30/1 \
+                 {}! appsink name=v sync=false max-buffers=1 drop=true \
+                 audiotestsrc is-live=true ! audioconvert ! audio/x-raw,rate=48000,channels=2 \
+                 ! opusenc frame-size=5 ! appsink name=a sync=false",
+                cpu_chain(size, pic)
+            );
+            let p = gst::parse::launch(&desc)
+                .unwrap()
+                .downcast::<gst::Pipeline>()
+                .unwrap();
+            let (rx, d) = pair();
+            rx.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let video = Arc::new(Tx::udp(KIND_VIDEO, vec![d]));
+            let audio = Arc::new(Tx::udp(KIND_AUDIO, vec![]));
+            let idr = Arc::new(IdrGate::new(Duration::from_millis(100)));
+            wire(&p, video, audio, idr.clone(), pic, false);
+            p.set_state(gst::State::Playing).unwrap();
+            let mut buf = [0u8; 2048];
+            // The first datagram of each frame (its offset 0) and whether it is an IDR.
+            let mut next = |want_idr: bool| -> Vec<u8> {
+                for _ in 0..400 {
+                    let n = rx.recv(&mut buf).expect("a frame");
+                    let (h, shard) = luch_proto::wire::Header::parse(&buf[..n]).unwrap();
+                    if h.index == 0 && h.flags & 4 == 0 && (h.flags & F_IDR != 0) == want_idr {
+                        return shard.to_vec();
+                    }
+                }
+                panic!("{encoding:?}: no frame with idr={want_idr}");
+            };
+            let sps = |b: &[u8]| {
+                b.windows(4)
+                    .any(|w| w[..3] == [0, 0, 1] && w[3] & 0x1f == 7)
+            };
+            let first = next(true);
+            assert!(sps(&first), "{encoding:?}: an IDR without its SPS");
+            next(false);
+            idr.request();
+            assert!(sps(&next(true)), "{encoding:?}: the keyframe asked for");
+            p.set_state(gst::State::Null).unwrap();
+        }
     }
 
     #[test]
@@ -5351,6 +5800,7 @@ mod tests {
                 kbps: kbps_for(1920, 1080),
                 profile: None,
                 steady: false,
+                encoding: Encoding::Va,
             },
             false,
         );
@@ -5796,6 +6246,7 @@ mod tests {
                 kbps: kbps_for(1920, 1080),
                 profile: None,
                 steady: false,
+                encoding: Encoding::Va,
             },
             false,
         );
