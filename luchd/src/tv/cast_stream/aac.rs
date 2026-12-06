@@ -6,6 +6,7 @@
 //! frame leaves about 43 ms after its first sample was captured. Its timing is still its capture's, so the TV plays
 //! it in step with the picture; with a playout delay under about 50 ms the sound may come too late to play.
 
+use crate::compat::AsChunks as _;
 use std::{
     collections::VecDeque,
     ffi::{c_char, c_int, CStr},

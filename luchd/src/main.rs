@@ -2,6 +2,8 @@
 //! receivers via Avahi's D-Bus API, keeps control channels, mirrors the screen, exposes dev.luch.Luch1.
 //! TVs without Luch (DLNA renderers, Chromecasts) are found too and play cast media (tv.rs).
 
+#![allow(unstable_name_collisions)]
+mod compat;
 mod airplay;
 mod cast;
 mod direct;
@@ -3817,14 +3819,14 @@ async fn start_mirror(
             welcome["max"].as_str(),
         );
         display::Size { width, height }
-    } else if source == ashpd::desktop::screencast::SourceType::VIRTUAL {
+    } else if source == ashpd::desktop::screencast::SourceType::Virtual {
         display::native_size(&welcome).unwrap_or_default()
     } else {
         // The receiver's own screen (a Retina iPad is 2388x1668, not 1920x1080), capped by its decoder, at the shape
         // of the screen shown here and never more pixels than it has: bars only for the shape.
         let screen = display::receiver_box(&welcome, codec).unwrap_or_default();
         let shown = match source {
-            ashpd::desktop::screencast::SourceType::WINDOW => None,
+            ashpd::desktop::screencast::SourceType::Window => None,
             _ => display::biggest_monitor().await.map(|m| m.0),
         };
         display::show_size(shown, screen)
@@ -4100,9 +4102,9 @@ async fn run_session(
 fn mirror_source(source: &str) -> fdo::Result<ashpd::desktop::screencast::SourceType> {
     use ashpd::desktop::screencast::SourceType;
     match source {
-        "" | "monitor" | "fast" | "fast169" | "audio" => Ok(SourceType::MONITOR),
-        "window" => Ok(SourceType::WINDOW),
-        "virtual" => Ok(SourceType::VIRTUAL),
+        "" | "monitor" | "fast" | "fast169" | "audio" => Ok(SourceType::Monitor),
+        "window" => Ok(SourceType::Window),
+        "virtual" => Ok(SourceType::Virtual),
         s => Err(fdo::Error::InvalidArgs(format!(
             "source must be fast|monitor|window|virtual|audio, not {s}"
         ))),
@@ -4647,9 +4649,9 @@ async fn start_airplay_screen(
     let kms = source == "fast" || mirror169;
     let niri_virtual = source == "virtual" && mirror::niri_virtual_available();
     let kind = match source {
-        "" | "monitor" | "fast" | "fast169" => ashpd::desktop::screencast::SourceType::MONITOR,
-        "window" => ashpd::desktop::screencast::SourceType::WINDOW,
-        "virtual" => ashpd::desktop::screencast::SourceType::VIRTUAL,
+        "" | "monitor" | "fast" | "fast169" => ashpd::desktop::screencast::SourceType::Monitor,
+        "window" => ashpd::desktop::screencast::SourceType::Window,
+        "virtual" => ashpd::desktop::screencast::SourceType::Virtual,
         s => {
             return Err(fdo::Error::InvalidArgs(format!(
                 "source must be fast|monitor|window|virtual|audio, not {s}"
@@ -5021,7 +5023,7 @@ async fn start_airplay_group(
         name: host.to_string(),
         address: std::net::Ipv4Addr::LOCALHOST,
         ifname: String::new(),
-        source: ashpd::desktop::screencast::SourceType::MONITOR,
+        source: ashpd::desktop::screencast::SourceType::Monitor,
         kms: false,
         codec: p::session::AVC,
         ws: Some(ws),
@@ -5188,9 +5190,9 @@ async fn miracast_offer(
 )> {
     let kms = source == "fast" || source == "fast169";
     let kind = match source {
-        "" | "monitor" | "fast" | "fast169" => ashpd::desktop::screencast::SourceType::MONITOR,
-        "window" => ashpd::desktop::screencast::SourceType::WINDOW,
-        "virtual" => ashpd::desktop::screencast::SourceType::VIRTUAL,
+        "" | "monitor" | "fast" | "fast169" => ashpd::desktop::screencast::SourceType::Monitor,
+        "window" => ashpd::desktop::screencast::SourceType::Window,
+        "virtual" => ashpd::desktop::screencast::SourceType::Virtual,
         s => {
             return Err(fdo::Error::InvalidArgs(format!(
                 "a Miracast sink shows a screen or a window (fast|monitor|window|virtual), not {s}"
@@ -8192,7 +8194,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         let (source, size) = got.expect("the capture started");
-        assert_eq!(source, SourceType::VIRTUAL);
+        assert_eq!(source, SourceType::Virtual);
         assert_eq!(
             (size.width, size.height),
             (1920, 1080),

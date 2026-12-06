@@ -21,6 +21,7 @@
 //! Timing is NTP: the device asks our clock on our timing port, and every picture and sound is stamped with the
 //! moment it was captured on that clock plus the lead of the latency profile (`Latency`).
 
+use crate::compat::AsChunks as _;
 use std::{
     collections::VecDeque,
     future::Future,

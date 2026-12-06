@@ -4,6 +4,7 @@
 //! (`Ts`): PIDs, PSI version and CRC, continuity counters, PCR and PAT/PMT spacing, one PES per access unit, LPCM
 //! framing.
 
+use crate::compat::AsChunks as _;
 use std::{
     collections::HashMap,
     net::{IpAddr, SocketAddr, UdpSocket},

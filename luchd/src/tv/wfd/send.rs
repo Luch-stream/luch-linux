@@ -9,6 +9,7 @@
 //! The sender lives as long as the RTSP session: a capture started again behind it keeps the SSRC, the sequence
 //! numbers and the continuity counters, so the sink sees one stream (Samsung ends a session whose stream starts over).
 
+use crate::compat::AsChunks as _;
 use std::{
     io,
     net::{SocketAddr, UdpSocket},

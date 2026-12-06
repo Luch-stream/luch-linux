@@ -37,6 +37,7 @@
 //!
 //! Pure code on 16-bit interleaved PCM at 48 kHz, its clock passed in: the tests run it against simulated networks.
 
+use crate::compat::AsChunks as _;
 use std::collections::{BTreeMap, VecDeque};
 
 pub const RATE: u32 = 48_000;

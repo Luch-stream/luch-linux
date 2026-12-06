@@ -12,10 +12,10 @@ tokio.workspace = true
 serde_json = "1"
 uuid = { version = "1", features = ["v4"] }
 libc = "0.2"
-gstreamer = "0.25.4"
-gstreamer-app = { version = "0.25.2", features = ["v1_24"] }
+gstreamer = "0.24"
+gstreamer-app = { version = "0.24", features = ["v1_24"] }
 # The window's keys, mouse and touch (navigation events), for controlling the shown computer.
-gstreamer-video = { version = "0.25.4", features = ["v1_22"] }
+gstreamer-video = { version = "0.24", features = ["v1_22"] }
 socket2 = { version = "0.6.5", features = ["all"] }
 # The TLS port and pairing (PROTOCOL.md 3a): the same TLS stack as luchd.
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

@@ -81,16 +81,16 @@ impl Injector {
 
     /// What the grant's `accept` lists (PROTOCOL.md 4i).
     pub fn accepts(&self) -> Vec<&'static str> {
-        let pointer = self.has(DeviceType::POINTER) || self.uinput;
+        let pointer = self.has(DeviceType::Pointer) || self.uinput;
         let mut v = vec![];
         // A touch becomes the pointer where there is no touch screen; only an absolute pointer can follow it.
-        if self.has(DeviceType::TOUCHSCREEN) || self.has(DeviceType::POINTER) || self.uinput {
+        if self.has(DeviceType::Touchscreen) || self.has(DeviceType::Pointer) || self.uinput {
             v.push("touch");
         }
         if pointer {
             v.push("pointer");
         }
-        if self.has(DeviceType::KEYBOARD) || self.uinput {
+        if self.has(DeviceType::Keyboard) || self.uinput {
             v.push("keyboard");
         }
         if self.uinput {
@@ -117,7 +117,7 @@ impl Injector {
     /// otherwise land on another one. Once; KWin remembers it for the next time.
     pub fn prepare(&mut self) {
         let waiting = self.touch_output.as_ref().is_some_and(|s| !s.asked);
-        if !waiting || !self.uinput || self.has(DeviceType::POINTER) {
+        if !waiting || !self.uinput || self.has(DeviceType::Pointer) {
             return;
         }
         let made = Self::device(&mut self.touch, uinput::touchscreen).is_some();
@@ -212,7 +212,7 @@ impl Injector {
                 if let Some(p) = self
                     .portal
                     .clone()
-                    .filter(|_| self.has(DeviceType::POINTER))
+                    .filter(|_| self.has(DeviceType::Pointer))
                 {
                     p.rd.notify_pointer_motion(&p.session, dx, dy, Default::default())
                         .await?;
@@ -232,7 +232,7 @@ impl Injector {
                 if let Some(p) = self
                     .portal
                     .clone()
-                    .filter(|_| self.has(DeviceType::POINTER))
+                    .filter(|_| self.has(DeviceType::Pointer))
                 {
                     p.rd.notify_pointer_axis(
                         &p.session,
@@ -261,7 +261,7 @@ impl Injector {
                 if let Some(p) = self
                     .portal
                     .clone()
-                    .filter(|_| self.has(DeviceType::POINTER))
+                    .filter(|_| self.has(DeviceType::Pointer))
                 {
                     for (axis, steps) in
                         [(Axis::Vertical, vertical), (Axis::Horizontal, horizontal)]
@@ -293,7 +293,7 @@ impl Injector {
                 if let Some(p) = self
                     .portal
                     .clone()
-                    .filter(|_| self.has(DeviceType::KEYBOARD))
+                    .filter(|_| self.has(DeviceType::Keyboard))
                 {
                     p.rd.notify_keyboard_keycode(
                         &p.session,
@@ -329,7 +329,7 @@ impl Injector {
         if let Some(p) = self
             .portal
             .clone()
-            .filter(|_| self.has(DeviceType::POINTER))
+            .filter(|_| self.has(DeviceType::Pointer))
         {
             let (sx, sy) = self.geo.stream_point(x, y);
             p.rd.notify_pointer_motion_absolute(&p.session, p.node, sx, sy, Default::default())
@@ -343,7 +343,7 @@ impl Injector {
         if let Some(p) = self
             .portal
             .clone()
-            .filter(|_| self.has(DeviceType::POINTER))
+            .filter(|_| self.has(DeviceType::Pointer))
         {
             p.rd.notify_pointer_button(&p.session, code as i32, state(down), Default::default())
                 .await?;
@@ -361,7 +361,7 @@ impl Injector {
         if let Some(p) = self
             .portal
             .clone()
-            .filter(|_| self.has(DeviceType::TOUCHSCREEN))
+            .filter(|_| self.has(DeviceType::Touchscreen))
         {
             match at {
                 Some((x, y)) => {
@@ -393,7 +393,7 @@ impl Injector {
                         .await?
                 }
             }
-        } else if self.uinput && !self.has(DeviceType::POINTER) {
+        } else if self.uinput && !self.has(DeviceType::Pointer) {
             let first = self.slots.is_empty();
             let tracking = match (at, down) {
                 (Some(_), true) => {

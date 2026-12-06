@@ -14,7 +14,7 @@ pub struct Remote {
     pub rd: RemoteDesktop,
     pub session: Session<RemoteDesktop>,
     /// What the person allowed: keyboard, pointer, touch screen (any of them, or none).
-    pub devices: DeviceType,
+    pub devices: ashpd::enumflags2::BitFlags<DeviceType>,
     /// The PipeWire node of the stream: NotifyTouch* and NotifyPointerMotionAbsolute name it.
     pub node: u32,
     pub position: Option<(i32, i32)>,
@@ -22,9 +22,9 @@ pub struct Remote {
 }
 
 fn token_name(source: SourceType) -> &'static str {
-    if source == SourceType::VIRTUAL {
+    if source == SourceType::Virtual {
         "restore-token-remote-virtual"
-    } else if source == SourceType::WINDOW {
+    } else if source == SourceType::Window {
         "restore-token-remote-window"
     } else {
         "restore-token-remote"
@@ -42,7 +42,7 @@ pub async fn open(
     let e = |e: ashpd::Error| crate::mirror::portal_error("remote desktop portal", e);
     let token_path = dir.join(token_name(source));
     // A window is picked each time, as in mirror::portal: no choice is restored or kept for it.
-    let pick_each_time = source == SourceType::WINDOW;
+    let pick_each_time = source == SourceType::Window;
     let token = std::fs::read_to_string(&token_path)
         .ok()
         .filter(|t| !t.trim().is_empty() && !pick_each_time);
@@ -58,7 +58,7 @@ pub async fn open(
     let offered = rd
         .available_device_types()
         .await
-        .unwrap_or(DeviceType::KEYBOARD | DeviceType::POINTER);
+        .unwrap_or(DeviceType::Keyboard | DeviceType::Pointer);
     // A token of another source type restores that one: then ask again, as mirror::portal does.
     for restore in [token.as_deref().map(str::trim), None] {
         let session = rd.create_session(Default::default()).await.map_err(e)?;
@@ -68,9 +68,9 @@ pub async fn open(
                 SelectDevicesOptions::default()
                     .set_devices(
                         offered
-                            & (DeviceType::KEYBOARD
-                                | DeviceType::POINTER
-                                | DeviceType::TOUCHSCREEN),
+                            & (DeviceType::Keyboard
+                                | DeviceType::Pointer
+                                | DeviceType::Touchscreen),
                     )
                     .set_persist_mode(persist)
                     .set_restore_token(restore),
@@ -90,7 +90,7 @@ pub async fn open(
             &session,
             SelectSourcesOptions::default()
                 .set_cursor_mode(cursor)
-                .set_sources(source)
+                .set_sources(ashpd::enumflags2::BitFlags::from(source))
                 .set_multiple(false),
         )
         .await

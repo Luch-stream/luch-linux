@@ -15,6 +15,7 @@
 //! only makes D larger when the sink needs more than D gives.
 //! The picture on this screen is the source and cannot wait: only the sound plays in step.
 
+use crate::compat::AsChunks as _;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};

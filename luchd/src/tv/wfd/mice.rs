@@ -8,6 +8,7 @@
 //! its TLVs sealed as DTLS application data. The spec does not say how its key protects RTP, so the stream itself
 //! goes as without a PIN (docs/miracast.md).
 
+use crate::compat::AsChunks as _;
 use std::{
     collections::HashMap,
     net::{IpAddr, SocketAddr},

@@ -3,6 +3,7 @@
 //! Latency rules borrowed from Sunshine/Moonlight: newest frame only, no B-frames, one reference,
 //! one-frame CPB, IDR only on request, packets sent straight from the encoder thread.
 
+use crate::compat::AsChunks as _;
 use std::{
     net::{Ipv4Addr, SocketAddrV4, UdpSocket},
     os::fd::{AsRawFd, OwnedFd},
@@ -335,9 +336,9 @@ pub(crate) fn refused_restore_token(e: &ashpd::Error) -> bool {
 pub(crate) async fn cursor_mode(sc: &Screencast) -> Option<CursorMode> {
     let offered = sc.available_cursor_modes().await.ok()?;
     [
-        CursorMode::EMBEDDED,
-        CursorMode::METADATA,
-        CursorMode::HIDDEN,
+        CursorMode::Embedded,
+        CursorMode::Metadata,
+        CursorMode::Hidden,
     ]
     .into_iter()
     .find(|m| offered.contains(*m))
@@ -352,21 +353,21 @@ pub(crate) async fn offers(sc: &Screencast, source: SourceType) -> Result<(), St
     if offered.contains(source) {
         return Ok(());
     }
-    let what = if source == SourceType::VIRTUAL {
+    let what = if source == SourceType::Virtual {
         "a second (virtual) screen"
-    } else if source == SourceType::WINDOW {
+    } else if source == SourceType::Window {
         "one window"
     } else {
         "the whole screen"
     };
     let mut can = Vec::new();
-    if offered.contains(SourceType::MONITOR) {
+    if offered.contains(SourceType::Monitor) {
         can.push("the whole screen");
     }
-    if offered.contains(SourceType::WINDOW) {
+    if offered.contains(SourceType::Window) {
         can.push("one window");
     }
-    if offered.contains(SourceType::VIRTUAL) {
+    if offered.contains(SourceType::Virtual) {
         can.push("a second screen");
     }
     Err(format!(
@@ -1618,9 +1619,9 @@ async fn portal(
     String,
 > {
     let e = |e: ashpd::Error| portal_error("portal", e);
-    let token_name = if source == SourceType::VIRTUAL {
+    let token_name = if source == SourceType::Virtual {
         "restore-token-virtual"
-    } else if source == SourceType::WINDOW {
+    } else if source == SourceType::Window {
         "restore-token-window"
     } else {
         "restore-token"
@@ -1630,7 +1631,7 @@ async fn portal(
         .map_err(|e| e.to_string())?;
     // A window is picked each time (the person shows one window, then another): no choice is restored or kept.
     // A screen or a virtual one is kept until revoked: it is the same one show after show.
-    let pick_each_time = source == SourceType::WINDOW;
+    let pick_each_time = source == SourceType::Window;
     let token = std::fs::read_to_string(&token_path)
         .ok()
         .or_else(|| {
@@ -1653,7 +1654,7 @@ async fn portal(
         let session = sc.create_session(Default::default()).await.map_err(e)?;
         let opts = SelectSourcesOptions::default()
             .set_cursor_mode(cursor)
-            .set_sources(source)
+            .set_sources(ashpd::enumflags2::BitFlags::from(source))
             .set_multiple(false)
             .set_persist_mode(persist)
             .set_restore_token(restore);
@@ -1761,7 +1762,7 @@ async fn with_input_portal(a: crate::input::Answer) -> (crate::input::Answer, Op
         Err(_) => return (crate::input::Answer::No, None),
     };
     let never = tokio::sync::Notify::new();
-    match crate::input::portal::open(SourceType::MONITOR, &dir, &never).await {
+    match crate::input::portal::open(SourceType::Monitor, &dir, &never).await {
         Ok((r, fd)) => (a, Some((Arc::new(r), fd))),
         Err(e) => {
             eprintln!("[luchd] input: no RemoteDesktop session for the fast mode: {e}");
@@ -1789,7 +1790,7 @@ async fn capture(
 ) -> Result<Capture, String> {
     // KDE's RemoteDesktop session shares whole screens only: asked for a window it hands a screen, which is refused,
     // and the plain screencast then asked the person a second time. A single window goes there without the input.
-    if with_input && !(source == SourceType::WINDOW && on_kde()) {
+    if with_input && !(source == SourceType::Window && on_kde()) {
         let dir = crate::config_dir().map_err(|e| e.to_string())?;
         match crate::input::portal::open(source, &dir, cancel).await {
             Ok((r, fd)) => return Ok(Capture::Remote(Arc::new(r), fd)),
@@ -3301,7 +3302,7 @@ pub async fn run(
     let _awake = ScreenAwake::start().await;
     let _mute = MuteSession::start(t.group.is_some());
     let size = t.size;
-    let virtual_source = t.source == SourceType::VIRTUAL && !t.niri_virtual;
+    let virtual_source = t.source == SourceType::Virtual && !t.niri_virtual;
     let virtual_setup = if virtual_source {
         Some(VIRTUAL_SETUP.lock().await)
     } else {

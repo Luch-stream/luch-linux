@@ -64,7 +64,7 @@ async fn portal_session_permission_and_injection() {
     std::fs::create_dir_all(&dir).unwrap();
 
     // One RemoteDesktop session that carries the screencast: devices, sources, start, the PipeWire remote.
-    let (remote, _fd) = portal::open(SourceType::MONITOR, &dir, &tokio::sync::Notify::new())
+    let (remote, _fd) = portal::open(SourceType::Monitor, &dir, &tokio::sync::Notify::new())
         .await
         .unwrap();
     assert_eq!(
@@ -84,7 +84,7 @@ async fn portal_session_permission_and_injection() {
     );
     assert_eq!(
         remote.devices,
-        DeviceType::KEYBOARD | DeviceType::POINTER | DeviceType::TOUCHSCREEN
+        DeviceType::Keyboard | DeviceType::Pointer | DeviceType::Touchscreen
     );
     assert_eq!(
         std::fs::read_to_string(dir.join("restore-token-remote")).unwrap(),
@@ -93,7 +93,7 @@ async fn portal_session_permission_and_injection() {
 
     // The next session restores with the token: no dialog.
     let mark = len(&log);
-    let (pointer_only, _fd2) = portal::open(SourceType::MONITOR, &dir, &tokio::sync::Notify::new())
+    let (pointer_only, _fd2) = portal::open(SourceType::Monitor, &dir, &tokio::sync::Notify::new())
         .await
         .unwrap();
     assert_eq!(
@@ -278,7 +278,7 @@ async fn portal_session_permission_and_injection() {
 
     // A desktop that gives the pointer but no touch screen: the first finger is the pointer.
     let mut pointer_only = pointer_only;
-    pointer_only.devices = DeviceType::POINTER;
+    pointer_only.devices = DeviceType::Pointer;
     let (video, rx) = flow();
     // With sealed media and a receiver that seals input: the grant asks for version 1, and the clear is not taken.
     let key = [9u8; 16];
@@ -378,7 +378,7 @@ async fn portal_session_permission_and_injection() {
     std::fs::create_dir_all(&stall_dir).unwrap();
     let waiting = {
         let (dir, cancel) = (stall_dir.clone(), cancel.clone());
-        tokio::spawn(async move { portal::open(SourceType::MONITOR, &dir, &cancel).await })
+        tokio::spawn(async move { portal::open(SourceType::Monitor, &dir, &cancel).await })
     };
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!waiting.is_finished(), "still waiting for the person");

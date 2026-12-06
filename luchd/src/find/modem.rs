@@ -6,6 +6,7 @@
 //! too, though luchd only listens: the tests make their frames with it, and it is the reference the receiver's
 //! Chirp.java is checked against (the same tones for the same card).
 
+use crate::compat::AsChunks as _;
 use super::rs;
 
 pub const RATE: u32 = 48_000;

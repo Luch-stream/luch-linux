@@ -5,6 +5,7 @@
 //! notes pages and pulling the text back out of a PDF. Hidden slides are left out, as LibreOffice leaves them out of
 //! the PDF. A PDF has its notes in a `.pdfpc` file next to it (pdfpc, Beamer) or in its text annotations.
 
+use crate::compat::AsChunks as _;
 use std::{
     collections::{HashMap, HashSet},
     io::Read,
@@ -426,8 +427,7 @@ mod pdf {
     /// A string's text: UTF-16BE with its byte order mark, else PDFDocEncoding (taken as Latin-1).
     pub fn text(s: &[u8]) -> String {
         if let Some(rest) = s.strip_prefix(&[0xFE, 0xFF]) {
-            let units: Vec<u16> = rest
-                .as_chunks::<2>()
+            let units: Vec<u16> = crate::compat::AsChunks::as_chunks::<2>(rest)
                 .0
                 .iter()
                 .map(|&c| u16::from_be_bytes(c))
