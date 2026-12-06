@@ -2229,6 +2229,9 @@ fn memory_may_help(e: &str) -> bool {
 /// Builds the capture, `prepare`s it and plays it until its first picture: zero copy first (unless
 /// `portal_in_memory`), then, when the DMA-BUF path cannot agree on a format, with the frames in memory. A pipeline
 /// without the portal's video (the fast mode's sound) is only played.
+/// `in_memory`: only with the frames in memory (a show whose DMA-BUF capture stopped working). Returns also whether
+/// the frames come in memory.
+#[allow(clippy::too_many_arguments)]
 fn play_capture<R>(
     portal: Option<(Option<i32>, u32)>,
     size: Size,
@@ -2236,9 +2239,10 @@ fn play_capture<R>(
     group: bool,
     sound: SoundIn,
     steady: bool,
+    in_memory: bool,
     prepare: impl Fn(&gst::Pipeline) -> R,
-) -> Result<(gst::Pipeline, R), String> {
-    let first = portal_in_memory();
+) -> Result<(gst::Pipeline, R, bool), String> {
+    let first = in_memory || portal_in_memory();
     let ways: &[bool] = match (portal.is_some(), first) {
         (true, false) => &[false, true],
         _ => &[first],
@@ -2260,11 +2264,11 @@ fn play_capture<R>(
             first_picture(&p, portal.is_some()).map(|_| (p, r))
         });
         match tried {
-            Ok(p) => {
+            Ok((p, r)) => {
                 if in_memory && !first {
                     eprintln!("[luchd] capture: the DMA-BUF path failed ({last}); the frames come in memory");
                 }
-                return Ok(p);
+                return Ok((p, r, in_memory));
             }
             Err(e) if memory_may_help(&e) => last = e,
             Err(e) => return Err(e),
@@ -3759,29 +3763,35 @@ pub async fn run(
         profile: t.sink.as_ref().and_then(|s| s.profile),
         steady: t.sink.is_some(),
     };
-    let started = {
+    // The capture, built and played until its first picture: zero copy where it can (`in_memory` false), else with
+    // the portal's frames in memory.
+    let start_capture = |in_memory: bool| {
         let (video, audio, idr) = (video.clone(), audio.clone(), idr.clone());
-        tokio::task::spawn_blocking(move || {
-            play_capture(
-                source,
-                size,
-                virtual_source,
-                grouped,
-                SoundIn { pcm, tone },
-                pic.steady,
-                |p| {
-                    if std::env::var_os("LUCH_PROBE").is_some() {
-                        probe_stages(p);
-                    }
-                    wire(p, video.clone(), audio.clone(), idr.clone(), pic, pcm)
-                },
-            )
-        })
-        .await
-        .map_err(|e| format!("pipeline: {e}"))
-        .and_then(|r| r)
+        async move {
+            tokio::task::spawn_blocking(move || {
+                play_capture(
+                    source,
+                    size,
+                    virtual_source,
+                    grouped,
+                    SoundIn { pcm, tone },
+                    pic.steady,
+                    in_memory,
+                    |p| {
+                        if std::env::var_os("LUCH_PROBE").is_some() {
+                            probe_stages(p);
+                        }
+                        wire(p, video.clone(), audio.clone(), idr.clone(), pic, pcm)
+                    },
+                )
+            })
+            .await
+            .map_err(|e| format!("pipeline: {e}"))
+            .and_then(|r| r)
+        }
     };
-    let (p, need_head) = match started {
+    let started = start_capture(false).await;
+    let (mut p, mut need_head, mut in_memory) = match started {
         Ok(r) => r,
         Err(e) => {
             let _ = cmd.send(Cmd::Send(json!({"t": "stop"}))).await;
@@ -4203,13 +4213,35 @@ pub async fn run(
                     // A group is left to end: its timeline is the pipeline's running time, which starts over here.
                     eprintln!("[luchd] {}: capture lost its format ({}), starting it again", t.name, err.error());
                     let _ = p.set_state(gst::State::Null);
-                    match p.set_state(gst::State::Playing) {
-                        Ok(_) => idr.request(),
-                        Err(e) => {
+                    let restarted = p.set_state(gst::State::Playing);
+                    let lost = format!("pipeline: {} ({:?})", err.error(), err.debug());
+                    match after_format_lost(restarted.is_ok(), in_memory) {
+                        AfterLoss::Plays => idr.request(),
+                        // It would not start again in that format (LUCH-2R): built anew, the frames in memory.
+                        AfterLoss::InMemory => {
+                            let _ = p.set_state(gst::State::Null);
+                            eprintln!("[luchd] {}: the capture would not start again ({}); building it with the frames in memory", t.name, restarted.err().map(|e| e.to_string()).unwrap_or_default());
+                            match start_capture(true).await {
+                                Ok((np, nh, mem)) => {
+                                    (p, need_head, in_memory) = (np, nh, mem);
+                                    bus = p.bus().unwrap().stream();
+                                    idr.request();
+                                    need_head.store(true, Ordering::Relaxed);
+                                }
+                                Err(e) => {
+                                    if primary_in {
+                                        let _ = cmd.send(Cmd::Send(json!({"t": "stop"}))).await;
+                                    }
+                                    break Err(format!("{lost}; built again in memory: {e}"));
+                                }
+                            }
+                        }
+                        AfterLoss::Ends => {
                             if primary_in {
                                 let _ = cmd.send(Cmd::Send(json!({"t": "stop"}))).await;
                             }
-                            break Err(format!("pipeline: {} ({:?}); restart: {e}", err.error(), err.debug()));
+                            let e = restarted.err().map(|e| e.to_string()).unwrap_or_default();
+                            break Err(format!("{lost}; restart: {e}"));
                         }
                     }
                 }
@@ -4284,6 +4316,23 @@ fn format_lost(err: &gst::message::Error) -> bool {
     err.error().matches(gst::StreamError::Format)
         || text.contains("not-negotiated")
         || text.contains("negotiation failed")
+}
+
+/// What a show does once its capture lost its format and was started again (`restarted`: it plays again).
+#[derive(Debug, PartialEq)]
+enum AfterLoss {
+    Plays,
+    /// Built anew with the portal's frames in memory.
+    InMemory,
+    Ends,
+}
+
+fn after_format_lost(restarted: bool, in_memory: bool) -> AfterLoss {
+    match (restarted, in_memory) {
+        (true, _) => AfterLoss::Plays,
+        (false, false) => AfterLoss::InMemory,
+        (false, true) => AfterLoss::Ends,
+    }
 }
 
 /// Restarts of the capture within a session: a few in a row, then the error ends the show (a stream that keeps
@@ -4470,6 +4519,16 @@ mod tests {
             !f.is_empty() && f.iter().all(|x| x.starts_with("NV12:")),
             "{f:?}"
         );
+    }
+
+    /// LUCH-2R: a capture that lost its format mid-show and would not start again ("Element failed to change its
+    /// state", not-negotiated) ended the show. Unless its frames came in memory already, it is built again in memory.
+    #[test]
+    fn a_capture_that_will_not_start_again_is_built_again_in_memory() {
+        assert_eq!(after_format_lost(true, false), AfterLoss::Plays);
+        assert_eq!(after_format_lost(true, true), AfterLoss::Plays);
+        assert_eq!(after_format_lost(false, false), AfterLoss::InMemory);
+        assert_eq!(after_format_lost(false, true), AfterLoss::Ends);
     }
 
     #[test]
