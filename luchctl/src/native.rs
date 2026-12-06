@@ -254,7 +254,10 @@ pub fn manifest(path: &str, firefox: bool) -> Value {
 /// has the one the `key` in its manifest.json fixes; one from the Chrome Web Store has the store's. Each copy may
 /// talk to the host only when its id is here, and the same list is in luch-mac's NativeHost.swift and luch-win's
 /// browser.rs (browser-extension/store/README.md, "Extension ids").
-pub const CHROME_IDS: &[&str] = &["enoggfebgncdlpimolmheljkneecempd", "ekjbcgaelnobmdedabnbedpflgphhdfk"];
+pub const CHROME_IDS: &[&str] = &[
+    "enoggfebgncdlpimolmheljkneecempd",
+    "ekjbcgaelnobmdedabnbedpflgphhdfk",
+];
 
 /// Where each browser looks for host manifests of the current user.
 pub fn manifest_dirs(home: &str) -> Vec<(String, bool)> {
