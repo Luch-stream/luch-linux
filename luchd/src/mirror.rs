@@ -315,10 +315,19 @@ fn receiver_stop(v: &Value) -> Option<String> {
     Some(format!("{RECEIVER_ENDED}{why}"))
 }
 
-/// A portal call's failure in words, or PORTAL_CANCELLED when the person closed its dialog.
+/// A portal call's failure in words, or PORTAL_CANCELLED when the person closed its dialog. A D-Bus error is told by
+/// its name and message: ashpd shows one the bus knows (org.freedesktop.DBus.Error.*) only as "FDO error" (LUCH-2P).
 pub(crate) fn portal_error(what: &str, e: ashpd::Error) -> String {
+    use ashpd::zbus::{DBusError, Error as Bus};
+    let bus = |e: &Bus| match e {
+        Bus::FDO(f) => format!("{}: {}", f.name(), f.description().unwrap_or("no details")),
+        e => e.to_string(),
+    };
     match e {
         ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled) => PORTAL_CANCELLED.into(),
+        ashpd::Error::Zbus(z) | ashpd::Error::Portal(ashpd::PortalError::ZBus(z)) => {
+            format!("{what}: {}", bus(&z))
+        }
         e => format!("{what}: {e}"),
     }
 }
@@ -4441,6 +4450,18 @@ mod tests {
         );
         assert!(!expected_end(&failed));
         assert!(!expected_end("pipeline: no element \"vapostproc\""));
+        // A D-Bus error by its name and words, not as "FDO error" (LUCH-2P).
+        use ashpd::zbus::{fdo, Error as Bus};
+        let denied = || Bus::FDO(Box::new(fdo::Error::AccessDenied("not allowed".into())));
+        let want = "portal: org.freedesktop.DBus.Error.AccessDenied: not allowed";
+        assert_eq!(
+            portal_error(
+                "portal",
+                ashpd::Error::Portal(ashpd::PortalError::ZBus(denied()))
+            ),
+            want
+        );
+        assert_eq!(portal_error("portal", ashpd::Error::Zbus(denied())), want);
         assert!(refused_restore_token(&ashpd::Error::Portal(
             ashpd::PortalError::InvalidArgument("Restore token is not valid".into())
         )));
