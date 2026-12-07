@@ -8,7 +8,9 @@ Besides the daemon it carries what a Steam Deck needs, so one file is the whole 
   `luch-setup --list` / `--dry-run` / `--remove`.
 - `deck/decky-plugin`: the built plugin from `../../decky` (`pnpm build`, copy `dist/index.js`).
 - the fast-mode helper (`luch-kms` and the two FFmpeg libraries it needs) under `/app/share/luch/helper`:
-  Decky starts it as root, `luchd` in the sandbox talks to it through `$XDG_RUNTIME_DIR/luch/kms.sock`.
+  Decky starts root's copy of it (`/var/lib/luch/helper`, below) as root, `luchd` in the sandbox talks to it through
+  `$XDG_RUNTIME_DIR/luch/kms.sock`.
+- `deck/deckyheal/luch-deck-root.sh`: the root side (below).
 
 Build (crates are vendored offline):
 
@@ -24,8 +26,48 @@ Build (crates are vendored offline):
    checks its checksum, installs the Flatpak (`toxblh.luch.Luch`) and starts `luch-setup`.
 3. `luch-setup` asks for the password once and installs (a window with the progress): Decky Loader (installed or updated, from ALS,
    then GitHub), the Luch plugin, `luch-deckyheal` (a root timer that puts the plugin back and restarts or reinstalls Decky Loader if a
-   SteamOS update broke them), the Luch widget for the system tray (`deck/plasmoid`), and `luchd` as a service of the session.
+   SteamOS update broke them, and takes a new release when the Flatpak was updated), the Luch widget for the system tray
+   (`deck/plasmoid`), and `luchd` as a service of the session.
 4. Open the widget in the tray (Desktop Mode) or the Decky tab in Game Mode.
 
 `luch-setup --remove` takes it all away. Release files (`luch.flatpak`, `luch.flatpak.sha256`, `install.sh`) are published
 as the `deck-latest` release.
+
+## What runs as root, and where it comes from
+
+The Flatpak is installed for the user (`~/.local/share/flatpak`), so any program running as that user can change its
+files. Root therefore never runs, copies or trusts a file from it (issue #26). Three things run as root on a Deck: the
+password step of `luch-setup`, the Decky plugin (Decky runs it as root, and it starts `luch-kms --serve`), and
+`luch-deckyheal` every 15 minutes. All of them take what they install from a `luch.flatpak` that root downloads
+itself:
+
+1. root downloads `luch.flatpak` and `luch.flatpak.sha256` from the `deck-latest` release over HTTPS (GitHub, then
+   ALS) and refuses a file whose SHA-256 does not match;
+2. it unpacks it into a Flatpak installation of its own (`FLATPAK_USER_DIR` in a `mktemp -d` folder only root can
+   open; `--no-deps`, nothing runs from there);
+3. `deckyheal/luch-deck-root.sh install` from that copy puts, as root's files, the helper into `/var/lib/luch/helper`,
+   a copy of the plugin into `/var/lib/luch/plugin`, the self-heal scripts into `/var/lib/luch`, and records the
+   release (`/var/lib/luch/release`: its SHA-256 and commit);
+4. the plugin in Decky's folder is copied from `/var/lib/luch/plugin` as root's files; the Decky plugin starts only
+   `/var/lib/luch/helper/luch-kms`, and only when it, every library next to it and every folder above them are root's,
+   none is a link and no one else can write them.
+
+The user's Flatpak is only a sign: when its commit is not the one recorded, `luch-deckyheal` asks the release for its
+SHA-256 (a few bytes) and, when that changed, does 1-3 again (not during a show). A Flatpak that is not the published
+release (a developer's build) leaves root's copy as it is, with a line in `journalctl -u luch-deckyheal`. A plugin from
+the Decky store does 1-3 itself when `/var/lib/luch/helper` is missing.
+
+Root writes nothing in the home folder through a path the user controls: Decky Loader's version file, unit copy and
+`~/.steam/steam/.cef-enable-remote-debugging` are written as the user, the plugin folder is left alone when
+`~/homebrew` or `~/homebrew/plugins` is a link, the plasma folders an older store plugin made root's are given back
+without following links, and Decky's settings file is opened with `O_NOFOLLOW`. Decky's own unit is written from a
+template, never from the copy in `~/homebrew/services/.systemd`.
+
+What this does not change: Decky Loader itself lives in `~/homebrew`, which Decky's installer gives to the user, and
+runs `~/homebrew/services/PluginLoader` and every plugin's `main.py` as root. A program running as the user can replace
+those (rename `~/homebrew` and put another one there). That is Decky Loader's design, for every Decky plugin; Luch adds
+no way to root of its own. The setup's password step itself is started from the user's Flatpak (`luch-setup`), as any
+program that asks for the password is: a program that can change it could also just show its own password dialog.
+
+Tests: `packaging/flatpak/deck/tests/deck-root-test.sh` (root, in a throwaway container) and
+`python3 -m unittest discover -s decky/tests`.

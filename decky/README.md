@@ -13,4 +13,6 @@ Build: `pnpm install && pnpm build`, then copy the folder to `~/homebrew/plugins
 
 `luchd` with `MirrorSized`, `Sources` and `LocalAudio` (D-Bus, see `docs/dbus.md`) gives the full panel; an older
 `luchd` works with a fixed 1080p and the modes it has. The fast mode on a sandboxed `luchd` (Flatpak) needs the
-helper this plugin starts (`luch-kms --serve`).
+helper this plugin starts (`luch-kms --serve`): root's copy in `/var/lib/luch/helper`, which this plugin (or
+`luch-setup`) fetches from the release, checked against its SHA-256. It never starts or copies a file from the user's
+Flatpak (packaging/flatpak/README.md, *What runs as root*). Tests: `python3 -m unittest discover -s decky/tests`.

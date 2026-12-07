@@ -326,7 +326,9 @@ Konsole first. Then download **Install Luch** from the site (a shortcut) and ope
 after the password, the Decky Loader plugin (and Decky Loader itself when there is none), a Luch widget in the system
 tray, and a timer that puts the plugin back when a SteamOS update took it away. Show the screen from Game Mode (`···` →
 Decky → Luch) or from the widget in Desktop Mode; the first show to a TV pairs (the TV shows a code, typed in the panel).
-A Flatpak update brings the new panel and fast-mode helper along by itself. What goes where: `luch-setup --list`, and
+A Flatpak update brings the new panel and fast-mode helper along by itself: the self-heal timer, as root, downloads
+that release itself, checks its SHA-256 and installs them from there (root never takes a file from your Flatpak, which
+any program running as you could change). What goes where: `luch-setup --list`, and
 [packaging/flatpak](packaging/flatpak/README.md).
 
 The line from **Install** works on a Deck too: Luch then goes into the home folder, without the Game Mode panel; pick

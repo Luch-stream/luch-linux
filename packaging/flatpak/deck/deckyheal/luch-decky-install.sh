@@ -28,6 +28,32 @@ for r in json.load(sys.stdin):
 sys.exit(1)' "$ASSET" <<< "$j"
 }
 
+# Decky's release unit, as Decky publishes it: what is written when no source gives it (never the copy in the user's
+# folder, which root would then run).
+unit_template() {
+    cat <<'UNIT'
+[Unit]
+Description=SteamDeck Plugin Loader
+After=network.target
+[Service]
+Type=simple
+User=root
+Restart=always
+KillMode=process
+TimeoutStopSec=15
+ExecStart=${HOMEBREW_FOLDER}/services/PluginLoader
+WorkingDirectory=${HOMEBREW_FOLDER}/services
+Environment=UNPRIVILEGED_PATH=${HOMEBREW_FOLDER}
+Environment=PRIVILEGED_PATH=${HOMEBREW_FOLDER}
+Environment=LOG_LEVEL=INFO
+[Install]
+WantedBy=multi-user.target
+UNIT
+}
+# Files in the user's home are made by the user: root writing or changing owners there would follow a link the user
+# put in its way.
+as_user() { runuser -u "$LUCH_USER" -- "$@"; }
+
 # unit <source> -> the release unit file of Decky, from that source
 unit_url() { case $1 in als) echo "$ALS/raw/branch/main/dist/plugin_loader-release.service" ;;
                         github) echo "https://raw.githubusercontent.com/SteamDeckHomebrew/decky-loader/main/dist/plugin_loader-release.service" ;; esac; }
@@ -41,18 +67,20 @@ for src in $ORDER; do
     tmp=$(mktemp -d)
     say "$src: downloading Decky Loader $tag"
     curl -fL -m 300 -o "$tmp/PluginLoader" "$url" || { say "$src: download failed, trying the next source"; rm -rf "$tmp"; continue; }
-    curl -fsSL -m 30 -o "$tmp/unit" "$(unit_url "$src")" ||
-        cp "$HB/services/.systemd/plugin_loader-release.service" "$tmp/unit" 2>/dev/null ||
-        { say "$src: no unit file, trying the next source"; rm -rf "$tmp"; continue; }
+    curl -fsSL -m 30 -o "$tmp/unit" "$(unit_url "$src")" && grep -q '^ExecStart=${HOMEBREW_FOLDER}/services/PluginLoader$' "$tmp/unit" ||
+        unit_template > "$tmp/unit"
 
     systemctl stop plugin_loader 2>/dev/null
-    install -d -o "$LUCH_USER" "$HB" "$HB/plugins"
-    rm -rf "$HB/services"; install -d -o "$LUCH_USER" "$HB/services" "$HB/services/.systemd"
-    install -m755 "$tmp/PluginLoader" "$HB/services/PluginLoader"
-    echo "$tag" > "$HB/services/.loader.version"
+    # The layout Decky's own installer leaves: ~/homebrew and its folders the user's, the binary root's.
+    as_user mkdir -p "$HB/plugins" || { say "cannot make $HB"; rm -rf "$tmp"; exit 1; }
+    if [ -L "$HB" ] || [ -L "$HB/services" ]; then say "$HB/services is a link: not touched"; rm -rf "$tmp"; exit 1; fi
+    as_user rm -rf "$HB/services" 2>/dev/null || rm -rf "$HB/services"
+    as_user mkdir -p "$HB/services/.systemd" || { say "cannot make $HB/services"; rm -rf "$tmp"; exit 1; }
+    install -m755 "$tmp/PluginLoader" "$HB/services/PluginLoader"     # a new file: a link there is replaced, not followed
+    printf '%s\n' "$tag" | as_user tee "$HB/services/.loader.version" >/dev/null
     sed "s|\${HOMEBREW_FOLDER}|$HB|" "$tmp/unit" > /etc/systemd/system/plugin_loader.service
-    cp "$tmp/unit" "$HB/services/.systemd/plugin_loader-release.service"
-    touch "$HOME_DIR/.steam/steam/.cef-enable-remote-debugging" && chown "$LUCH_USER" "$HOME_DIR/.steam/steam/.cef-enable-remote-debugging"
+    as_user tee "$HB/services/.systemd/plugin_loader-release.service" < "$tmp/unit" >/dev/null
+    as_user touch "$HOME_DIR/.steam/steam/.cef-enable-remote-debugging" 2>/dev/null
     rm -rf "$tmp"
     systemctl daemon-reload; systemctl enable plugin_loader; systemctl start plugin_loader
     say "Decky Loader $tag installed from $src"; exit 0

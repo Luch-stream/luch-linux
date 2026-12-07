@@ -1,0 +1,196 @@
+"""The Decky backend runs as root (plugin.json: "root"). What it starts or writes as root must not come from, or go
+through, anything the Deck user can change: the user's Flatpak, the home folder (issue #26).
+
+    python3 -m unittest discover -s decky/tests
+
+Decky and aiohttp are stand-ins; root is the user running the test (TRUSTED_UIDS is widened to it).
+"""
+import getpass
+import importlib.util
+import os
+import pathlib
+import shutil
+import stat
+import sys
+import tempfile
+import atexit
+import types
+import unittest
+from unittest import mock
+
+HERE = pathlib.Path(__file__).resolve().parent
+# Not under /tmp: a folder anyone can write is never trusted, and root's files there would not count as root's.
+TMP = pathlib.Path(tempfile.mkdtemp(prefix=".luch-decky-test-", dir=os.path.expanduser("~"))).resolve()
+atexit.register(shutil.rmtree, TMP, True)
+
+
+def load(main_py):
+    decky = types.ModuleType("decky")
+    decky.DECKY_USER = getpass.getuser()
+    decky.DECKY_PLUGIN_DIR = str(TMP / "plugin")
+    decky.DECKY_PLUGIN_SETTINGS_DIR = str(TMP / "settings")
+    decky.logger = mock.MagicMock()
+    sys.modules["decky"] = decky
+    sys.modules.setdefault("aiohttp", types.ModuleType("aiohttp"))
+    spec = importlib.util.spec_from_file_location("luch_decky_main", main_py)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+main = load(HERE.parent / "main.py")
+
+
+def widen_trust(test):
+    """The test's own files stand for root's."""
+    if hasattr(main, "TRUSTED_UIDS"):
+        p = mock.patch.object(main, "TRUSTED_UIDS", (0, os.getuid()))
+        p.start()
+        test.addCleanup(p.stop)
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.dir = pathlib.Path(tempfile.mkdtemp(dir=TMP))
+        os.chmod(self.dir, 0o755)
+        widen_trust(self)
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def helper(self, folder, text="ok"):
+        folder.mkdir(parents=True, exist_ok=True)
+        exe = folder / "luch-kms"
+        exe.write_text(f"#!/bin/sh\necho {text}\n")
+        exe.chmod(0o755)
+        (folder / "libavcodec.so.61").write_text("lib")
+        return exe
+
+
+class TheHelperRootStarts(Base):
+    def test_the_users_flatpak_is_never_copied_or_started(self):
+        # The user's Flatpak, with a helper a program of the user's put there.
+        loc = self.dir / "home/.local/share/flatpak/app/toxblh.luch.Luch/current/active"
+        self.helper(loc / "files/share/luch/helper", "EVIL")
+        plugin_helper = self.dir / "plugin/helper"
+        with mock.patch.object(main, "_location", return_value=str(loc), create=True), \
+                mock.patch.object(main, "HELPER_DIR", str(plugin_helper)), \
+                mock.patch.object(main, "HELPER", str(self.dir / "store/helper/luch-kms"), create=True), \
+                mock.patch.object(main, "_installed", return_value=True), \
+                mock.patch.object(main.subprocess, "Popen") as popen, \
+                mock.patch.object(main, "_helper", None):
+            main._ensure_helper()
+            main._start_helper()
+        self.assertFalse((plugin_helper / "luch-kms").exists(), "the user's helper was copied")
+        for call in popen.call_args_list:
+            self.assertNotIn("EVIL", (pathlib.Path(call.args[0][0]).read_text()), "the user's helper was started")
+        popen.assert_not_called()
+
+    def test_roots_helper_is_started_with_its_own_libraries(self):
+        exe = self.helper(self.dir / "store/helper")
+        with mock.patch.object(main, "HELPER", str(exe), create=True), \
+                mock.patch.object(main.subprocess, "Popen") as popen, \
+                mock.patch.object(main, "_helper", None):
+            main._start_helper()
+        popen.assert_called_once()
+        argv, env = popen.call_args.args[0], popen.call_args.kwargs["env"]
+        self.assertEqual(argv[0], str(exe))
+        self.assertEqual(env["LD_LIBRARY_PATH"], str(exe.parent))
+
+    def test_a_helper_others_can_write_is_not_started(self):
+        exe = self.helper(self.dir / "store/helper")
+        for weak in (lambda: exe.chmod(0o777), lambda: (self.dir / "store/helper").chmod(0o777)):
+            exe.chmod(0o755)
+            (self.dir / "store/helper").chmod(0o755)
+            weak()
+            with mock.patch.object(main, "HELPER", str(exe), create=True), \
+                    mock.patch.object(main.subprocess, "Popen") as popen, \
+                    mock.patch.object(main, "_helper", None):
+                main._start_helper()
+            popen.assert_not_called()
+
+    def test_a_helper_through_a_link_is_not_started(self):
+        real = self.helper(self.dir / "real/helper")
+        (self.dir / "store").mkdir()
+        (self.dir / "store/helper").symlink_to(real.parent)
+        with mock.patch.object(main, "HELPER", str(self.dir / "store/helper/luch-kms"), create=True), \
+                mock.patch.object(main.subprocess, "Popen") as popen, \
+                mock.patch.object(main, "_helper", None):
+            main._start_helper()
+        popen.assert_not_called()
+
+    def test_a_library_of_someone_elses_is_not_loaded(self):
+        exe = self.helper(self.dir / "store/helper")
+        (exe.parent / "libavcodec.so.61").chmod(0o666)
+        with mock.patch.object(main, "HELPER", str(exe), create=True), \
+                mock.patch.object(main.subprocess, "Popen") as popen, \
+                mock.patch.object(main, "_helper", None):
+            main._start_helper()
+        popen.assert_not_called()
+
+
+class TheHomeFolder(Base):
+    def test_the_service_is_written_by_the_user_not_by_root(self):
+        unit = self.dir / "home/.config/systemd/user/luchd-flatpak.service"
+        runs = []
+
+        def as_user(*args, **kw):
+            runs.append((args, kw))
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        with mock.patch.object(main, "UNIT_FILE", str(unit)), \
+                mock.patch.object(main, "_as_user", side_effect=as_user), \
+                mock.patch.object(main.shutil, "chown") as chown, \
+                mock.patch.object(main.subprocess, "run"), \
+                mock.patch("builtins.open", side_effect=self.no_root_writes_in(self.dir / "home")):
+            main._enable_service()
+        chown.assert_not_called()
+        self.assertTrue(any(str(unit) in map(str, a) for a, _ in runs), "the unit was not written as the user")
+        self.assertTrue(any(main.UNIT == kw.get("input") for _, kw in runs), "the unit text was not handed over")
+
+    def no_root_writes_in(self, home):
+        real_open = open
+
+        def guarded(path, mode="r", *a, **kw):
+            if any(c in mode for c in "wax+") and str(path).startswith(str(home)):
+                raise AssertionError(f"root wrote {path}")
+            return real_open(path, mode, *a, **kw)
+        return guarded
+
+    def test_settings_are_not_written_through_a_link(self):
+        settings = self.dir / "settings/settings.json"
+        settings.parent.mkdir()
+        victim = self.dir / "victim"
+        victim.write_text("root's file\n")
+        settings.symlink_to(victim)
+        with mock.patch.object(main, "SETTINGS", str(settings)):
+            try:
+                main._save({"dim_screen": True})
+            except OSError:
+                pass
+        self.assertEqual(victim.read_text(), "root's file\n")
+
+
+class Trusted(Base):
+    def test_trusted(self):
+        exe = self.helper(self.dir / "store/helper")
+        self.assertTrue(main._trusted(str(exe)))
+        exe.chmod(0o775)
+        self.assertFalse(main._trusted(str(exe)))
+        self.assertFalse(main._trusted(str(self.dir / "missing")))
+
+    def test_someone_elses_file_is_not_trusted(self):
+        exe = self.helper(self.dir / "store/helper")
+        with mock.patch.object(main, "TRUSTED_UIDS", (0,)):
+            self.assertEqual(main._trusted(str(exe)), os.getuid() == 0)
+
+
+class Packaged(unittest.TestCase):
+    def test_the_flatpak_carries_this_backend(self):
+        packaged = HERE.parents[1] / "packaging/flatpak/deck/decky-plugin/main.py"
+        self.assertEqual(packaged.read_text(), (HERE.parent / "main.py").read_text(),
+                         "copy decky/main.py to packaging/flatpak/deck/decky-plugin/")
+
+
+if __name__ == "__main__":
+    unittest.main()

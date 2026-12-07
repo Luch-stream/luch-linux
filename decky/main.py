@@ -4,7 +4,6 @@ Decky runs plugins as the user, but the session bus address is not always in the
 so it is built from the user's runtime directory.
 """
 import asyncio
-import filecmp
 import glob
 import hashlib
 import json
@@ -13,6 +12,7 @@ import pwd
 import re
 import shutil
 import ssl
+import stat
 import subprocess
 import tempfile
 import time
@@ -32,10 +32,17 @@ USER = decky.DECKY_USER or "deck"
 UID = pwd.getpwnam(USER).pw_uid
 RUNTIME = f"/run/user/{UID}"
 SOCKET = f"{RUNTIME}/luch/kms.sock"
+# The fast-mode helper runs as root, so it is root's own copy, outside the home folder: luch-deck-root.sh puts it there
+# from a release root downloaded and checked itself. Never the user's Flatpak (issue #26): any program of the user's may
+# change that. An older Luch kept a copy in this plugin's folder: it is only looked for to stop it.
+STORE = "/var/lib/luch"
+HELPER = os.path.join(STORE, "helper", "luch-kms")
 HELPER_DIR = os.path.join(decky.DECKY_PLUGIN_DIR, "helper")
+TRUSTED_UIDS = (0,)
 
 _helper = None
 _dimmer_task = None
+_refreshing = False
 
 # Luch itself (luchd, luch-kms) is a Flatpak. A plugin from the Decky store brings only this panel, so the panel can fetch
 # and set up the rest itself, from the same release the installer on the Luch site uses (GitHub first, ALS after it).
@@ -121,50 +128,103 @@ def _sys_env():
     return env
 
 
-def _as_user(*args, timeout=60):
+def _as_user(*args, timeout=60, input=None):
     cmd = ["runuser", "-u", USER, "--", "env", f"XDG_RUNTIME_DIR={RUNTIME}",
            f"DBUS_SESSION_BUS_ADDRESS=unix:path={RUNTIME}/bus", *args]
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=_sys_env())
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=_sys_env(), input=input)
 
 
 def _installed():
     return os.path.isdir(os.path.join(HOME, ".local/share/flatpak/app", APP_ID))
 
 
-def _location():
-    r = _as_user("flatpak", "info", "--user", "--show-location", APP_ID, timeout=20)
-    return r.stdout.strip() if r.returncode == 0 else ""
+def _trusted(path):
+    """Whether root may run or load `path`: it and every folder above it are root's, none is a link, and no one else
+    can write any of them."""
+    path = os.path.abspath(path)
+    parts = path.split(os.sep)[1:]
+    cur = os.sep
+    for part in [""] + parts:
+        cur = os.path.join(cur, part) if part else cur
+        try:
+            st = os.lstat(cur)
+        except OSError:
+            return False
+        if stat.S_ISLNK(st.st_mode) or st.st_uid not in TRUSTED_UIDS or st.st_mode & 0o022:
+            return False
+    return stat.S_ISREG(st.st_mode)
+
+
+def _helper_ok():
+    """Root's helper and every library next to it are root's own."""
+    folder = os.path.dirname(HELPER)
+    if not _trusted(HELPER):
+        return False
+    try:
+        return all(_trusted(os.path.join(folder, f)) for f in os.listdir(folder))
+    except OSError:
+        return False
 
 
 def _ensure_helper():
-    """The fast-mode helper in this plugin's folder is the one that ships with the installed Flatpak. A plugin update
-    from the store replaces the folder, and a Flatpak update brings a new helper: either way it is copied again."""
-    loc = _location()
-    src = os.path.join(loc, "files/share/luch/helper") if loc else ""
-    if not os.path.isfile(os.path.join(src, "luch-kms")):
-        return False
-    dst = os.path.join(HELPER_DIR, "luch-kms")
-    if os.path.isfile(dst) and filecmp.cmp(os.path.join(src, "luch-kms"), dst, shallow=False):
-        return False
-    _kill_stale_helpers()
-    os.makedirs(HELPER_DIR, exist_ok=True)
-    shutil.copytree(src, HELPER_DIR, dirs_exist_ok=True)
-    os.chmod(dst, 0o755)
-    decky.logger.info("Luch helper copied from the Flatpak")
-    return True
+    """Whether root's helper is there. Nothing is copied from the user's Flatpak: when it is missing (a plugin from the
+    store, or a Deck set up by an older Luch), _refresh_root fetches the release."""
+    return _helper_ok()
 
 
 def _start_helper():
     global _helper
-    exe = os.path.join(HELPER_DIR, "luch-kms")
     if _helper and _helper.poll() is None:
         return
-    if os.path.isfile(exe):
-        env = dict(os.environ, LD_LIBRARY_PATH=HELPER_DIR)
-        _helper = subprocess.Popen([exe, "--serve", SOCKET, "--uid", str(UID)], env=env)
+    if _helper_ok():
+        env = dict(_sys_env(), LD_LIBRARY_PATH=os.path.dirname(HELPER))
+        _helper = subprocess.Popen([HELPER, "--serve", SOCKET, "--uid", str(UID)], env=env)
         decky.logger.info(f"Luch helper started (pid {_helper.pid})")
+    elif os.path.exists(HELPER):
+        decky.logger.error(f"{HELPER} is not root's alone: not started, fast mode off")
     else:
         decky.logger.info("Luch helper not found: fast mode off")
+
+
+def _install_root(bundle, sha):
+    """The helper (and, through luch-deck-root.sh, the plugin and the self-heal scripts) from a luch.flatpak root
+    downloaded and checked: unpacked into a Flatpak installation of root's own, in a folder only root can open."""
+    work = tempfile.mkdtemp(prefix="luch-root-")
+    try:
+        env = dict(_sys_env(), FLATPAK_USER_DIR=os.path.join(work, "fp"))
+        r = subprocess.run(["flatpak", "install", "--user", "--no-deps", "--noninteractive", "-y", bundle],
+                           env=env, capture_output=True, text=True, timeout=600)
+        if r.returncode != 0:
+            raise RuntimeError("unpack: " + (r.stderr or r.stdout).strip()[-200:])
+        commit = subprocess.run(["flatpak", "info", "--user", "-c", APP_ID], env=env, capture_output=True, text=True,
+                                timeout=60).stdout.strip()
+        share = os.path.join(work, "fp/app", APP_ID, "current/active/files/share/luch")
+        r = subprocess.run(["bash", os.path.join(share, "deckyheal/luch-deck-root.sh"), "install", share, sha, commit],
+                           env=_sys_env(), capture_output=True, text=True, timeout=300)
+        if r.returncode != 0:
+            raise RuntimeError("helper: " + r.stderr.strip()[-200:])
+        decky.logger.info(f"Luch helper installed from the release {commit}")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+async def _refresh_root():
+    """Root's helper is missing: the release, downloaded and checked here, brings it."""
+    global _refreshing
+    if _refreshing:
+        return
+    _refreshing = True
+    try:
+        path, sha = await _download()
+        try:
+            await asyncio.to_thread(_install_root, path, sha)
+        finally:
+            shutil.rmtree(os.path.dirname(path), ignore_errors=True)
+        _start_helper()
+    except Exception as e:
+        decky.logger.error(f"helper: {e}")
+    finally:
+        _refreshing = False
 
 
 def _ssl_context():
@@ -176,7 +236,8 @@ def _ssl_context():
 
 
 async def _download():
-    """luch.flatpak from the first source that gives a file with the right hash; returns its path."""
+    """luch.flatpak from the first source that gives a file with the right hash; returns its path and the hash. The
+    folder is root's: the user can read the file (to install it), not change it."""
     work = tempfile.mkdtemp(prefix="luch-install-", dir="/var/tmp")
     os.chmod(work, 0o755)
     async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=_ssl_context())) as http:
@@ -198,7 +259,7 @@ async def _download():
                             _inst["text"] = f"{got * 100 // total} %" if total else ""
                 if h.hexdigest() == want:
                     os.chmod(path, 0o644)
-                    return path
+                    return path, want
                 decky.logger.warning(f"{base}: the hash does not match")
             except Exception as e:
                 decky.logger.warning(f"{base}: {e}")
@@ -212,12 +273,10 @@ def _flatpak_install(path):
 
 
 def _enable_service():
-    os.makedirs(os.path.dirname(UNIT_FILE), exist_ok=True)
-    with open(UNIT_FILE, "w") as f:
-        f.write(UNIT)
-    for d in (os.path.dirname(UNIT_FILE), os.path.dirname(os.path.dirname(UNIT_FILE))):
-        shutil.chown(d, USER, USER)
-    shutil.chown(UNIT_FILE, USER, USER)
+    # Written by the user: root writing or changing owners in the home folder would follow a link the user put there.
+    r = _as_user("sh", "-c", 'mkdir -p "$(dirname "$1")" && cat > "$1"', "sh", UNIT_FILE, input=UNIT)
+    if r.returncode != 0:
+        raise RuntimeError("service: " + r.stderr.strip()[:200])
     _as_user("systemctl", "--user", "daemon-reload")
     r = _as_user("systemctl", "--user", "enable", "--now", "luchd-flatpak.service")
     if r.returncode != 0:
@@ -239,13 +298,21 @@ def _enable_service():
 async def _run_install():
     _inst.update(running=True, done=False, stage=1, text="", error="")
     try:
-        path = await _download()
+        path, sha = await _download()
         _inst.update(stage=2, text="")
-        await asyncio.to_thread(_flatpak_install, path)
-        shutil.rmtree(os.path.dirname(path), ignore_errors=True)
+        try:
+            await asyncio.to_thread(_flatpak_install, path)
+            # The helper root runs comes from the same checked file, not from the user's installation of it. Without
+            # it Luch still works, without the fast mode.
+            try:
+                await asyncio.to_thread(_install_root, path, sha)
+            except Exception as e:
+                decky.logger.error(f"helper: {e}")
+        finally:
+            shutil.rmtree(os.path.dirname(path), ignore_errors=True)
         _inst.update(stage=3)
         await asyncio.to_thread(_enable_service)
-        await asyncio.to_thread(_ensure_helper)
+        _kill_stale_helpers()
         _start_helper()
         _inst.update(stage=4)
         for _ in range(30):
@@ -268,12 +335,12 @@ def _kill_stale_helpers():
     """Decky restarts leave the previous run's helper alive (KillMode=process): one helper is enough.
     Returns how many were stopped: the streams they carried are gone with them."""
     n = 0
-    exe = os.path.join(HELPER_DIR, "luch-kms")
+    exes = (HELPER, os.path.join(HELPER_DIR, "luch-kms"))   # root's, and an older Luch's in the plugin folder
     for pid in filter(str.isdigit, os.listdir("/proc")):
         try:
             with open(f"/proc/{pid}/cmdline", "rb") as f:
                 argv = f.read().split(b"\0")
-            if argv[0].decode() == exe and b"--serve" in argv:
+            if argv[0].decode() in exes and b"--serve" in argv:
                 os.kill(int(pid), 15)
                 n += 1
         except (OSError, ValueError):
@@ -383,8 +450,11 @@ def _load():
 
 
 def _save(data):
+    """Written as root into Decky's settings folder, which is in the user's home: never through a link the user put
+    there (it would write root's files elsewhere)."""
     os.makedirs(os.path.dirname(SETTINGS), exist_ok=True)
-    with open(SETTINGS, "w") as f:
+    fd = os.open(SETTINGS, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
+    with os.fdopen(fd, "w") as f:
         json.dump(data, f)
 
 
@@ -501,7 +571,8 @@ class Plugin:
         if _kill_stale_helpers():
             await asyncio.to_thread(_stop_all)
         if _installed():
-            await asyncio.to_thread(_ensure_helper)
+            if not await asyncio.to_thread(_ensure_helper):
+                asyncio.create_task(_refresh_root())
             # luchd normally starts with the session; if it has not (the plugin was reloaded early), start it
             await asyncio.to_thread(_as_user, "systemctl", "--user", "start", "luchd-flatpak.service")
         _start_helper()
