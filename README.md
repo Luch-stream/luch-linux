@@ -112,6 +112,14 @@ the GPU's other codecs the receiver shows (AV1, HEVC, H.264), and only when all 
 The receiver gets a new `start` in that codec, as for a new size; the refusal is said in the log, reported, and not
 tried again until luchd restarts.
 
+An encoder that started may still break later (a GPU reset, a VA-API error on every picture, no picture out of it for
+120 pictures in). The show then goes on with the next rung below it in the same way: another codec takes a new
+`start` (`[luchd] start again with video/avc 1920x1080: av1_vaapi broke mid-show` in the log), the same codec on
+another encoder only its first keyframe (`[luchd] video/avc goes on with x264enc: no new start, a keyframe first`).
+The rung that broke is not tried again in that session; when none is left the show ends, naming each. A group ends
+instead, as its timeline is the capture's. `LUCH_ENCODER=fail-after:N` (luchd and luch-kms) breaks every encoder after
+N pictures, to watch the ladder on a computer whose encoders all work.
+
 ## Requirements
 
 - Linux with Mesa EGL and a VA-API encoder (Intel iHD tested; AMD radeonsi should work), or software `libx264` or `libopenh264` for `fast` mode.

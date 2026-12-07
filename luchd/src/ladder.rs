@@ -6,9 +6,15 @@
 //! other codecs this path encodes on the GPU and the receiver shows (AV1, HEVC, H.264), and only when every one of
 //! them refused, H.264 on the CPU. Each refusal is said in the log and reported once a process (which GPUs refuse
 //! what is the point), and a GPU's refusal is remembered: neither the offer nor the next show tries it again.
+//!
+//! An encoder that started may still break later in the show (a GPU that reset, a VA-API error on every picture, no
+//! picture out of it for a while): the show goes on with the next rung in the same way, and the rung that broke is not
+//! tried again in this session. Another codec takes a new start (PROTOCOL.md 4, "A later start"); the same codec on
+//! another encoder only a keyframe, which a new encoder begins with anyway.
 
 use luch_proto::session::{AV1, AVC, HEVC};
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 
 /// One rung: a codec (a MIME type of PROTOCOL.md), encoded on the GPU or (H.264 only) on the CPU.
@@ -139,12 +145,25 @@ pub fn offered(
     }
 }
 
-/// One refusal of a show's start: the rung, its encoder's name and why.
+/// One refusal of a show's start, or a break of a rung that had started: the rung, its encoder's name and why.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Refusal {
     pub rung: Rung,
     pub encoding: String,
     pub error: String,
+    /// It had started: it broke in the middle of the show.
+    pub mid_show: bool,
+}
+
+impl Refusal {
+    /// "refused at start" or "broke mid-show", as the log says it.
+    pub fn when(&self) -> &'static str {
+        if self.mid_show {
+            "broke mid-show"
+        } else {
+            "refused at start"
+        }
+    }
 }
 
 /// What a show does after a rung refused.
@@ -178,10 +197,21 @@ impl Climb {
 
     /// The rung now refused (`encoding` its encoder's name, `error` why): the next one, or the end of the show.
     pub fn refused(&mut self, encoding: &str, error: &str) -> Step {
+        self.down(encoding, error, false)
+    }
+
+    /// The rung that had started broke: the next one, or the end of the show. Rungs only go down, so one that broke
+    /// is not tried again in this session.
+    pub fn broke(&mut self, encoding: &str, error: &str) -> Step {
+        self.down(encoding, error, true)
+    }
+
+    fn down(&mut self, encoding: &str, error: &str, mid_show: bool) -> Step {
         self.refusals.push(Refusal {
             rung: self.rung(),
             encoding: encoding.to_string(),
             error: error.to_string(),
+            mid_show,
         });
         if self.at + 1 < self.rungs.len() {
             self.at += 1;
@@ -190,26 +220,77 @@ impl Climb {
         let each: Vec<String> = self
             .refusals
             .iter()
-            .map(|r| format!("{} {}: {}", r.rung.codec, r.encoding, r.error))
+            .map(|r| {
+                let when = if r.mid_show { " broke mid-show" } else { "" };
+                format!("{} {}{when}: {}", r.rung.codec, r.encoding, r.error)
+            })
             .collect();
+        let what = if self.refusals.iter().any(|r| r.mid_show) {
+            "go on with"
+        } else {
+            "start"
+        };
         Step::End(format!(
-            "no encoder of this computer would start the picture: {}",
+            "no encoder of this computer would {what} the picture: {}",
             each.join("; ")
         ))
     }
 }
 
-/// The log's line of a refusal: `[luchd] encoder video/av01 av1_vaapi refused at start: …; next video/avc h264_vaapi`.
+/// The log's line of a refusal or a break: `[luchd] encoder video/av01 av1_vaapi refused at start: …; next
+/// video/avc h264_vaapi`, or `… broke mid-show: …` (PROTOCOL.md 4, "A later start").
 pub fn refusal_line(r: &Refusal, next: Option<(&str, &str)>) -> String {
     let next = match next {
         Some((codec, encoding)) => format!("next {codec} {encoding}"),
         None => "no other encoder".to_string(),
     };
     format!(
-        "[luchd] encoder {} {} refused at start: {}; {next}",
-        r.rung.codec, r.encoding, r.error
+        "[luchd] encoder {} {} {}: {}; {next}",
+        r.rung.codec,
+        r.encoding,
+        r.when(),
+        r.error
     )
 }
+
+/// Whether going from rung `before` to `next` in the middle of a show takes a new start: another codec does (the
+/// receiver opens another decoder); the same codec on another encoder needs only the keyframe it begins with.
+pub fn new_start(before: Rung, next: Rung) -> bool {
+    before.codec != next.codec
+}
+
+/// The log's line of a start sent again in a session: `[luchd] start again with video/avc 1920x1080: av1_vaapi broke
+/// mid-show` (`why`: the encoder and what it did).
+pub fn again_line(codec: &str, (width, height): (u32, u32), why: &str) -> String {
+    format!("[luchd] start again with {codec} {width}x{height}: {why}")
+}
+
+/// The log's line of a rung of the same codec taking over mid-show, without a new start.
+pub fn same_codec_line(codec: &str, encoding: &str) -> String {
+    format!("[luchd] {codec} goes on with {encoding}: no new start, a keyframe first")
+}
+
+/// Failures in a row (no picture out in between) that make a started encoder broken: one now and then is the show's
+/// own and is only said.
+pub const BREAK_AFTER: u32 = 3;
+
+/// Pictures given in a row to a started encoder that gave none out: it has stopped (two seconds at 60 a second; a
+/// still screen gives it none, so it is not counted then). luch-kms counts the same (kms.c, luch_kms_broke).
+pub const STALL_FRAMES: u32 = 120;
+
+/// What `LUCH_ENCODER=fail-after:N` asks for: every encoder breaks after N pictures out, for a test of the ladder
+/// on a computer whose encoders all work. luch-kms reads the same variable.
+pub fn fail_after_of(v: Option<&str>) -> Option<u64> {
+    v?.strip_prefix("fail-after:")?.parse().ok()
+}
+
+/// This process's `fail_after_of`.
+pub fn fail_after() -> Option<u64> {
+    fail_after_of(std::env::var("LUCH_ENCODER").ok().as_deref())
+}
+
+/// The words of an encoder broken on purpose (`fail_after`).
+pub const FAILED_ON_PURPOSE: &str = "LUCH_ENCODER=fail-after: broken on purpose";
 
 /// luch-kms' marker of an encoder that refused (kms.c, die_encoder): its last words start with it after
 /// "luch-kms: ", and it exits with KMS_REFUSED_STATUS.
@@ -243,27 +324,72 @@ pub enum Begun {
     Started,
     /// The encoder refused before its first keyframe went out.
     Refused(String),
+    /// The encoder had started and broke in the middle of the show (BREAK_AFTER failures in a row, or STALL_FRAMES
+    /// pictures in without one out).
+    Broke(String),
 }
 
-/// The start of a rung, told by whoever encodes (wire, the luch-kms reader) and awaited by the show.
-pub struct Start(tokio::sync::watch::Sender<Begun>);
+/// The start of a rung and how its encoder fares after it, told by whoever encodes (wire, the luch-kms reader) and
+/// watched by the show.
+pub struct Start {
+    begun: tokio::sync::watch::Sender<Begun>,
+    /// Failures in a row since the last picture out.
+    failures: AtomicU32,
+    /// Pictures given since the last one out.
+    dry: AtomicU32,
+}
 
 impl Start {
     pub fn new() -> (std::sync::Arc<Self>, tokio::sync::watch::Receiver<Begun>) {
-        let (tx, rx) = tokio::sync::watch::channel(Begun::Waiting);
-        (std::sync::Arc::new(Start(tx)), rx)
+        let (begun, rx) = tokio::sync::watch::channel(Begun::Waiting);
+        let s = Start {
+            begun,
+            failures: AtomicU32::new(0),
+            dry: AtomicU32::new(0),
+        };
+        (std::sync::Arc::new(s), rx)
     }
 
-    /// One that has started already: for a capture built again mid-show.
-    pub fn started() -> std::sync::Arc<Self> {
-        let (s, _) = Start::new();
-        s.0.send_replace(Begun::Started);
-        s
+    /// One that has started already: for a capture built again mid-show, its encoder watched as before.
+    pub fn started() -> (std::sync::Arc<Self>, tokio::sync::watch::Receiver<Begun>) {
+        let (s, rx) = Start::new();
+        s.begun.send_replace(Begun::Started);
+        (s, rx)
+    }
+
+    /// A picture went out of the encoder: it works.
+    pub fn sent(&self) {
+        self.failures.store(0, Ordering::Relaxed);
+        self.dry.store(0, Ordering::Relaxed);
+    }
+
+    /// A picture went into the encoder: after the start, STALL_FRAMES of them in a row without one out break it.
+    pub fn fed(&self) {
+        if self.begun() != Begun::Started {
+            return;
+        }
+        let dry = self.dry.fetch_add(1, Ordering::Relaxed) + 1;
+        if dry >= STALL_FRAMES {
+            self.broke(format!(
+                "no picture out of the encoder for {dry} pictures in"
+            ));
+        }
+    }
+
+    fn broke(&self, e: String) {
+        self.begun.send_if_modified(|b| {
+            let started = *b == Begun::Started;
+            if started {
+                *b = Begun::Broke(e);
+            }
+            started
+        });
     }
 
     /// A keyframe went out.
     pub fn keyframe(&self) {
-        self.0.send_if_modified(|b| {
+        self.sent();
+        self.begun.send_if_modified(|b| {
             let waiting = *b == Begun::Waiting;
             if waiting {
                 *b = Begun::Started;
@@ -272,23 +398,31 @@ impl Start {
         });
     }
 
-    /// The encoder failed (`e`): true when that is a refusal at the start (nothing went out yet), which the show
-    /// answers with the next rung; false after the start, for the show's own handling.
+    /// The encoder failed (`e`): true when the show answers it with the next rung, a refusal at the start (nothing
+    /// went out yet) or the BREAK_AFTERth failure in a row after it; false for one now and then after the start,
+    /// which the show only says.
     pub fn failed(&self, e: &str) -> bool {
-        let mut refused = false;
-        self.0.send_if_modified(|b| match b {
+        let mut ladders = false;
+        self.begun.send_if_modified(|b| match b {
             Begun::Waiting => {
                 *b = Begun::Refused(e.to_string());
-                refused = true;
+                ladders = true;
                 true
             }
-            Begun::Refused(_) => {
-                refused = true;
+            Begun::Refused(_) | Begun::Broke(_) => {
+                ladders = true;
                 false
             }
-            Begun::Started => false,
+            Begun::Started => {
+                if self.failures.fetch_add(1, Ordering::Relaxed) + 1 < BREAK_AFTER {
+                    return false;
+                }
+                *b = Begun::Broke(e.to_string());
+                ladders = true;
+                true
+            }
         });
-        refused
+        ladders
     }
 
     /// The show stopped waiting for a first keyframe (a still screen may send nothing): it counts as started.
@@ -297,7 +431,7 @@ impl Start {
     }
 
     pub fn begun(&self) -> Begun {
-        self.0.borrow().clone()
+        self.begun.borrow().clone()
     }
 }
 
@@ -474,6 +608,7 @@ mod tests {
             rung: r(AV1, GPU),
             encoding: "av1_vaapi".into(),
             error: "encoder: avcodec_open2: Invalid argument".into(),
+            mid_show: false,
         };
         assert_eq!(
             refusal_line(&refusal, Some(("video/avc", "h264_vaapi"))),
@@ -570,6 +705,127 @@ mod tests {
         assert!(s.failed("encoder: no"));
         s.keyframe();
         assert!(matches!(s.begun(), Begun::Refused(_)));
-        assert_eq!(Start::started().begun(), Begun::Started);
+        assert_eq!(Start::started().0.begun(), Begun::Started);
+    }
+
+    #[test]
+    fn a_working_encoder_that_keeps_failing_broke_mid_show() {
+        let (s, rx) = Start::new();
+        s.keyframe();
+        // A failure now and then is the show's own (said once in the log): the picture goes on.
+        for _ in 1..BREAK_AFTER {
+            assert!(!s.failed("encode: vaSyncSurface failed"));
+        }
+        s.sent();
+        for _ in 1..BREAK_AFTER {
+            assert!(
+                !s.failed("encode: vaSyncSurface failed"),
+                "a picture out in between starts the count again"
+            );
+        }
+        assert_eq!(s.begun(), Begun::Started);
+        // BREAK_AFTER in a row: it broke, and the show steps down.
+        assert!(s.failed("encode: Input/output error"));
+        assert_eq!(
+            *rx.borrow(),
+            Begun::Broke("encode: Input/output error".into())
+        );
+        assert!(s.failed("encode: again"), "the ladder's now, said no more");
+        assert_eq!(
+            s.begun(),
+            Begun::Broke("encode: Input/output error".into()),
+            "the first words stay"
+        );
+        // Before its start the same failure is a refusal, as before.
+        let (s, _rx) = Start::new();
+        assert!(s.failed("encoder: no"));
+        assert!(matches!(s.begun(), Begun::Refused(_)));
+    }
+
+    #[test]
+    fn an_encoder_that_takes_pictures_and_gives_none_broke_mid_show() {
+        let (s, _rx) = Start::new();
+        // Before the start the wait for the first keyframe judges it, not this.
+        for _ in 0..STALL_FRAMES * 2 {
+            s.fed();
+        }
+        assert_eq!(s.begun(), Begun::Waiting);
+        s.keyframe();
+        for _ in 1..STALL_FRAMES {
+            s.fed();
+        }
+        s.sent();
+        for _ in 1..STALL_FRAMES {
+            s.fed();
+        }
+        assert_eq!(s.begun(), Begun::Started, "a picture out in between");
+        s.fed();
+        let Begun::Broke(why) = s.begun() else {
+            panic!("{:?}", s.begun())
+        };
+        assert_eq!(
+            why,
+            format!("no picture out of the encoder for {STALL_FRAMES} pictures in")
+        );
+    }
+
+    #[test]
+    fn a_break_mid_show_steps_down_and_the_last_one_ends_the_show_naming_each() {
+        let mut climb = Climb::new(vec![r(AV1, GPU), r(AVC, GPU), r(AVC, CPU)]);
+        // AV1 refused at the start, H.264 on the GPU started and later broke, the CPU's H.264 takes over.
+        assert_eq!(climb.refused("av1_vaapi", "encoder: no"), Step::Next(1));
+        assert_eq!(
+            climb.broke("h264_vaapi", "encode: Input/output error"),
+            Step::Next(2)
+        );
+        assert_eq!(climb.rung(), r(AVC, CPU));
+        assert_eq!(
+            refusal_line(climb.refusals.last().unwrap(), Some(("video/avc", "x264enc"))),
+            "[luchd] encoder video/avc h264_vaapi broke mid-show: encode: Input/output error; next video/avc x264enc"
+        );
+        // A rung that broke is never tried again in the session: the last one breaking ends it.
+        let Step::End(words) = climb.broke("x264enc", "x264enc: out of memory") else {
+            panic!("the last rung ends the show")
+        };
+        assert!(
+            words.starts_with("no encoder of this computer would go on with the picture: "),
+            "{words}"
+        );
+        for said in [
+            "video/av01 av1_vaapi: encoder: no",
+            "video/avc h264_vaapi broke mid-show: encode: Input/output error",
+            "video/avc x264enc broke mid-show: x264enc: out of memory",
+        ] {
+            assert!(words.contains(said), "{words}");
+        }
+        assert_eq!(
+            refusal_line(climb.refusals.last().unwrap(), None),
+            "[luchd] encoder video/avc x264enc broke mid-show: x264enc: out of memory; no other encoder"
+        );
+    }
+
+    #[test]
+    fn only_another_codec_takes_a_new_start_mid_show() {
+        assert!(new_start(r(AV1, GPU), r(AVC, GPU)));
+        assert!(
+            !new_start(r(AVC, GPU), r(AVC, CPU)),
+            "the same codec: a keyframe is enough"
+        );
+        assert_eq!(
+            again_line(AVC, (1920, 1080), "av1_vaapi broke mid-show"),
+            "[luchd] start again with video/avc 1920x1080: av1_vaapi broke mid-show"
+        );
+        assert_eq!(
+            same_codec_line(AVC, "x264enc"),
+            "[luchd] video/avc goes on with x264enc: no new start, a keyframe first"
+        );
+    }
+
+    #[test]
+    fn the_test_switch_fails_an_encoder_after_so_many_pictures() {
+        assert_eq!(fail_after_of(Some("fail-after:300")), Some(300));
+        assert_eq!(fail_after_of(Some("fail-after:x")), None);
+        assert_eq!(fail_after_of(Some("vaapi")), None);
+        assert_eq!(fail_after_of(None), None);
     }
 }

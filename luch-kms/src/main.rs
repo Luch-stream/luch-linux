@@ -438,4 +438,49 @@ mod tests {
             assert!(refusal(nowhere, "h264_vaapi", false).is_some());
         }
     }
+
+    extern "C" {
+        fn luch_kms_broke(
+            dry: *mut std::ffi::c_int,
+            got: std::ffi::c_int,
+            given: std::ffi::c_long,
+            fail_after: std::ffi::c_long,
+        ) -> *const std::ffi::c_char;
+    }
+
+    /// What one picture given to the encoder came to: None while the show goes on, else why its encoder broke.
+    fn broke(dry: &mut i32, got: bool, given: i64, fail_after: i64) -> Option<String> {
+        // SAFETY: a valid pointer; the C side returns NULL or a static string.
+        let w = unsafe { luch_kms_broke(dry, got as std::ffi::c_int, given as _, fail_after as _) };
+        (!w.is_null()).then(|| {
+            unsafe { std::ffi::CStr::from_ptr(w) }
+                .to_string_lossy()
+                .into_owned()
+        })
+    }
+
+    /// An encoder that took pictures and gave none for a long while has stopped (a GPU that reset, a driver gone
+    /// wrong): luch-kms ends as for a refusal, and luchd goes on with the next rung of its ladder. A packet out in
+    /// between starts the count again. LUCH_ENCODER=fail-after:N breaks it on purpose, for a test of that.
+    #[test]
+    fn an_encoder_that_gives_no_pictures_broke_mid_show() {
+        let mut dry = 0;
+        for given in 1..120 {
+            assert_eq!(broke(&mut dry, false, given, 0), None);
+        }
+        assert_eq!(broke(&mut dry, true, 120, 0), None);
+        for given in 121..240 {
+            assert_eq!(broke(&mut dry, false, given, 0), None);
+        }
+        assert_eq!(
+            broke(&mut dry, false, 240, 0).as_deref(),
+            Some("no picture out of the encoder for 120 pictures in")
+        );
+        let mut dry = 0;
+        assert_eq!(broke(&mut dry, true, 299, 300), None);
+        assert_eq!(
+            broke(&mut dry, true, 300, 300).as_deref(),
+            Some("LUCH_ENCODER=fail-after: broken on purpose")
+        );
+    }
 }
