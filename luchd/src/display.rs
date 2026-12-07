@@ -130,6 +130,11 @@ pub fn rung_size(aim: &Aim, welcomes: &[&Value], codec: &str, gpu: bool, fps: u3
             Size { width, height }
         }
         Aim::Virtual => native_size(w).unwrap_or_default(),
+        // No raise to `output` without knowing this computer's own screen (a window, a desktop that does not say
+        // its monitors): nothing says there are 4K pixels to show, and a window would be stretched to them.
+        Aim::Shown(None) if gpu => native_size(w)
+            .map(|n| box_of(w, codec, n))
+            .unwrap_or_default(),
         Aim::Shown(shown) => if gpu {
             receiver_box(w, codec, fps, *shown)
         } else {
@@ -1507,6 +1512,22 @@ mod tests {
         // A phone on its side, held into 1920x1080 in its shape.
         let phone = json!({"hw": {"display": {"type": "phone", "current": "1080x2400@120"}}});
         assert_eq!(software_box(&phone), Some(sz(1920, 864)));
+    }
+
+    #[test]
+    fn an_unknown_own_screen_is_no_reason_to_raise() {
+        // A window, or a desktop that does not say its monitors (sway): nothing says this computer has 4K to show,
+        // so the receiver's current, not its output.
+        let tv = json!({"hw": {"display": {"type": "tv", "current": "1920x1080@60", "output": "3840x2160@60"},
+            "video": {"video/hevc": all()}}});
+        assert_eq!(
+            rung_size(&Aim::Shown(None), &[&tv], HEVC, true, 60),
+            sz(1920, 1080)
+        );
+        assert_eq!(
+            rung_size(&Aim::Shown(Some(sz(3840, 2160))), &[&tv], HEVC, true, 60),
+            sz(3840, 2160)
+        );
     }
 
     #[test]
