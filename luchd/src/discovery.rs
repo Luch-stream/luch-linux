@@ -152,9 +152,43 @@ async fn free_browser(sys: &Connection, path: &OwnedObjectPath) {
         .await;
 }
 
+/// Where luch-recv, this computer's own receiver, keeps its id: its config dir, and the home's when luchd runs in a
+/// sandbox whose config dir is another.
+fn own_dirs() -> Vec<std::path::PathBuf> {
+    // luch-recv's config_dir: ~/.config/luch-recv, or under $XDG_CONFIG_HOME (luch-recv is no dependency of luchd's).
+    let mut dirs: Vec<std::path::PathBuf> = std::env::var_os("XDG_CONFIG_HOME")
+        .map(|c| std::path::PathBuf::from(c).join("luch-recv"))
+        .into_iter()
+        .collect();
+    if let Some(home) = std::env::var_os("HOME") {
+        let d = std::path::PathBuf::from(home)
+            .join(".config")
+            .join("luch-recv");
+        if !dirs.contains(&d) {
+            dirs.push(d);
+        }
+    }
+    dirs
+}
+
+/// Whether `id` is a receiver of one of `dirs` (read only: a computer without luch-recv keeps no file for it).
+fn is_own_in(id: &str, dirs: &[std::path::PathBuf]) -> bool {
+    dirs.iter()
+        .any(|d| std::fs::read_to_string(d.join("receiver-id")).is_ok_and(|s| s.trim() == id))
+}
+
+/// This computer's own receiver (luch-recv, "Receive on this computer") is not one to show on: it would show the
+/// screen inside itself. It is found whenever it runs, so it is told apart by its id, as the Mac does.
+pub(crate) fn is_own(id: &str) -> bool {
+    is_own_in(id, &own_dirs())
+}
+
 /// Publish changed metadata only; a failed resolution leaves the last known receiver intact.
 async fn remember(st: &Shared, conn: &Connection, r: &Receiver) {
     if is_tunnel(&r.ifname) {
+        return;
+    }
+    if is_own(&r.id) {
         return;
     }
     let mut s = st.lock().await;
@@ -317,6 +351,23 @@ impl Worker {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn this_computers_own_receiver_is_not_listed() {
+        let home = std::env::temp_dir().join(format!("luchd-own-{}", std::process::id()));
+        let dir = home.join(".config").join("luch-recv");
+        std::fs::create_dir_all(&dir).unwrap();
+        // No receiver here yet: nothing is this computer's.
+        assert!(!is_own_in("4f0c-own", std::slice::from_ref(&dir)));
+        std::fs::write(dir.join("receiver-id"), "4f0c-own\n").unwrap();
+        assert!(is_own_in("4f0c-own", std::slice::from_ref(&dir)));
+        assert!(!is_own_in("another-tv", std::slice::from_ref(&dir)));
+        // The id is only read, never made: a computer without luch-recv keeps no file for it.
+        let empty = home.join("none").join("luch-recv");
+        assert!(!is_own_in("4f0c-own", std::slice::from_ref(&empty)));
+        assert!(!empty.exists());
+        let _ = std::fs::remove_dir_all(&home);
+    }
     use super::*;
     fn service() -> Service {
         Service {
