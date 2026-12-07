@@ -182,7 +182,8 @@ impl Draw<'_> {
             &[],
         );
         if widgets::wide(ui, &self.texts.t("fast-allow")).clicked() {
-            self.out.push(Command::AllowFastMode(kms));
+            let from = self.model.update.setcap_from.clone();
+            self.out.push(Command::AllowFastMode(kms, from));
         }
     }
 

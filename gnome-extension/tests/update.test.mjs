@@ -47,6 +47,14 @@ test('the fast mode is allowed again through polkit, by the full path', () => {
     assert.deepEqual(Update.softwareArgv('package'), ['gnome-software', '--mode=updates']);
 });
 
+test('the fast mode\'s permission goes to root\'s copy, made from the user\'s, never to the user\'s own file', () => {
+    const argv = Update.setcapArgv('/usr/sbin/setcap', '/usr/local/libexec/luch/luch-kms', '/home/a/.local/bin/luch-kms');
+    assert.deepEqual(argv, ['pkexec', '/bin/sh', '-c', Update.KMS_ROOT_SH, 'sh', '/home/a/.local/bin/luch-kms',
+        '/usr/local/libexec/luch/luch-kms', '/usr/sbin/setcap']);
+    const install = readFileSync(new URL('../../install.sh', import.meta.url), 'utf8');
+    assert.ok(install.includes(`KMS_ROOT_SH='${Update.KMS_ROOT_SH}'`), 'the same lines as install.sh');
+});
+
 test('the property and the methods are the ones luchd serves', () => {
     const ext = readFileSync(new URL('../luch@toxblh.github.io/extension.js', import.meta.url), 'utf8');
     const luchd = readFileSync(new URL('../../luchd/src/main.rs', import.meta.url), 'utf8');

@@ -1136,13 +1136,13 @@ class LuchToggle extends QuickMenuToggle {
             // (nothing shown), a notification says so once with the button; the menu keeps the entry either way.
             if (this._updating) {
                 this._updating = false;
-                this._allowFast(u.setcap);
+                this._allowFast(u.setcap, u.setcap_from);
             } else {
                 if (this._capAsked !== u.setcap) {
                     this._capAsked = u.setcap;
-                    askQuestion(U.setcapTitle, U.setcapBody, [[U.setcapAllow, () => this._allowFast(u.setcap)]]);
+                    askQuestion(U.setcapTitle, U.setcapBody, [[U.setcapAllow, () => this._allowFast(u.setcap, u.setcap_from)]]);
                 }
-                this._section.addAction(U.setcap, () => this._allowFast(u.setcap));
+                this._section.addAction(U.setcap, () => this._allowFast(u.setcap, u.setcap_from));
             }
         }
     }
@@ -1164,14 +1164,14 @@ class LuchToggle extends QuickMenuToggle {
             run(argv).catch(e => logError(e, 'Luch: software'));
     }
 
-    async _allowFast(path) {
+    async _allowFast(path, from) {
         const setcap = Update.SETCAP.find(p => GLib.file_test(p, GLib.FileTest.EXISTS));
         if (!setcap) {
             Main.notify(U.setcapFailed, '');
             return;
         }
         try {
-            await run(Update.setcapArgv(setcap, path));
+            await run(Update.setcapArgv(setcap, path, from));
             this._capGiven = path;
             this._refresh();
         } catch (e) {

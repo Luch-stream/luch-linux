@@ -79,12 +79,13 @@ jobs:
       - name: Test the GNOME Files menu
         run: python3 -m unittest discover -s contrib/file-managers/nautilus
 
-      # Root takes nothing from files the user can change (issue #26): the Decky backend and the Steam Deck's
-      # root scripts. The shell tests write /etc and /var/lib for real: in throwaway containers.
-      - name: Test what root does (Steam Deck)
+      # Root takes nothing from files the user can change (issue #26): the Decky backend, the Steam Deck's root
+      # scripts and luch-kms' capability. The shell tests write /etc and /var/lib for real: in throwaway containers.
+      - name: Test what root does (Steam Deck, luch-kms)
         run: |
           python3 -m unittest discover -s decky/tests
           docker run --rm -v "$PWD:/src:ro" debian:trixie bash /src/packaging/flatpak/deck/tests/deck-root-test.sh
+          docker run --rm -v "$PWD:/src:ro" debian:trixie sh /src/contrib/tests/kms-root-test.sh
 
       - name: The release links no FFmpeg of the system
         run: |

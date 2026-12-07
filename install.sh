@@ -9,7 +9,7 @@
 # Everything goes into the home folder: the programs (~/.local/bin, or ~/.cargo/bin for a build), luchd's user
 # service, the GNOME extension, "Show on TV" in the file managers, the browser's connection to luchd. The password is
 # asked once, with one question, and only for what the system has to do: missing system packages, the fast mode's
-# permission to read the screen (setcap on luch-kms), network discovery (Avahi) and the firewall.
+# permission to read the screen (a copy of luch-kms root owns, with setcap), network discovery (Avahi) and the firewall.
 #
 #   --yes        answer yes to that question (a script, a fresh machine)
 #   --no-sudo    never ask for the password: the fast mode then stays off, the rest works
@@ -176,9 +176,10 @@ if [ "$UNINSTALL" = 1 ]; then
     if [ -f "$UINPUT_RULE" ] && grep -qs Luch "$UINPUT_RULE" && have_root; then
         root rm -f "$UINPUT_RULE" "$UINPUT_LOAD" && { root udevadm control --reload 2>/dev/null || :; }
     fi
-    [ -x /usr/local/libexec/luch/luch-kms ] &&
-        t "Left: /usr/local/libexec/luch (remove it with $ROOT_SHOWN rm -r /usr/local/libexec/luch)." \
-            "Осталось: /usr/local/libexec/luch (удалить: $ROOT_SHOWN rm -r /usr/local/libexec/luch)."
+    for d in /usr/local/libexec/luch /var/lib/luch-kms; do
+        [ -x "$d/luch-kms" ] &&
+            t "Left: $d (remove it with $ROOT_SHOWN rm -r $d)." "Осталось: $d (удалить: $ROOT_SHOWN rm -r $d)."
+    done
     t "Luch is removed. Your settings stay in $CONF/luch." "Луч удалён. Настройки остались в $CONF/luch."
     exit 0
 fi
@@ -277,11 +278,21 @@ gst_missing() {
     done
 }
 
-# The fast mode's helper needs a file capability, which a home mounted nosuid ignores: then it lives in /usr/local.
-KMS=$BIN/luch-kms
-if have findmnt && findmnt -no OPTIONS -T "$BIN" 2>/dev/null | grep -q nosuid; then
-    KMS=/usr/local/libexec/luch/luch-kms
+# The fast mode's helper needs a file capability (CAP_SYS_ADMIN). It goes only to a copy root owns, in a folder root
+# owns: the owner of a file can rewrite it in place through a shared mapping and the kernel keeps the capability, so on
+# the user's own copy any program of the user's would get it. The user's copy ($BIN/luch-kms) has none; root's is
+# made from it when the password is given. In /usr/local, or in /var/lib where /usr is read-only (SteamOS) or nosuid.
+KMS_USER=$BIN/luch-kms
+KMS=/usr/local/libexec/luch/luch-kms
+if have findmnt; then
+    case ,$(findmnt -no OPTIONS -T /usr/local 2>/dev/null), in *,ro,* | *,nosuid,*) KMS=/var/lib/luch-kms/luch-kms ;; esac
 fi
+# What root runs to make its copy: the user's file is read once, into a new file in root's folder, which gets the
+# capability before it takes the old one's place (a running luch-kms keeps its own). The same lines as the menus'
+# "Allow the fast mode again" (luchd's Update: setcap, setcap_from).
+KMS_ROOT_SH='set -e; umask 022; install -d -o root -g root -m 0755 "${2%/*}"; install -o root -g root -m 0755 "$1" "$2.new"; "$3" cap_sys_admin+ep "$2.new"; mv -f "$2.new" "$2"'
+kms_root() { root sh -c "$KMS_ROOT_SH" sh "$KMS_USER" "$KMS" setcap; }
+kms_root_quiet() { root_quiet sh -c "$KMS_ROOT_SH" sh "$KMS_USER" "$KMS" setcap; }
 has_cap() { # file: whether it already has its capability
     for g in getcap /usr/sbin/getcap /sbin/getcap; do
         if have "$g" || [ -x "$g" ]; then "$g" "$1" 2>/dev/null | grep -q cap_sys_admin; return; fi
@@ -378,7 +389,9 @@ ask_tty() { # prompt: true for yes
 }
 
 WANT_CAP=0
-if [ -f "$KMS" ] && has_cap "$KMS"; then :; else WANT_CAP=1; fi
+NEW_KMS=$KMS_USER
+[ "$MODE" = release ] && NEW_KMS=$SRC/bin/luch-kms
+if [ -f "$KMS" ] && has_cap "$KMS" && cmp -s "$NEW_KMS" "$KMS" && [ "$MODE" != source ]; then :; else WANT_CAP=1; fi
 SUDO=0
 if [ "$UPDATE" = 0 ]; then
     todo=
@@ -457,30 +470,27 @@ put() { # src dst mode
     mkdir -p "$(dirname "$2")"
     install -m"$3" "$1" "$2.new" && mv -f "$2.new" "$2"
 }
-KMS_CHANGED=0
 if [ "$MODE" = release ]; then
     mkdir -p "$BIN"
-    for b in luchd luchctl luch-recv luch-gui; do put "$SRC/bin/$b" "$BIN/$b" 755 || :; done
-    if [ "$KMS" = "$BIN/luch-kms" ]; then
-        put "$SRC/bin/luch-kms" "$KMS" 755 && KMS_CHANGED=1 || :
-    elif [ "$SUDO" = 1 ] || root_quiet true 2>/dev/null; then
-        if ! cmp -s "$SRC/bin/luch-kms" "$KMS"; then
-            root install -Dm755 "$SRC/bin/luch-kms" "$KMS" && KMS_CHANGED=1
-        fi
-    fi
-elif [ "$MODE" = source ] && [ "$KMS" != "$BIN/luch-kms" ] && [ "$SUDO" = 1 ]; then
-    root install -Dm755 "$BIN/luch-kms" "$KMS" && KMS_CHANGED=1
+    for b in luchd luchctl luch-kms luch-recv luch-gui; do put "$SRC/bin/$b" "$BIN/$b" 755 || :; done
 fi
-[ "$MODE" = source ] && KMS_CHANGED=1 # cargo install always writes it anew
-# An update asks again only when it replaced the helper; an install whenever it has no capability yet.
-if [ "$KMS_CHANGED" = 1 ] || { [ "$UPDATE" = 0 ] && ! has_cap "$KMS"; }; then
-    if [ "$SUDO" = 1 ] && [ -f "$KMS" ] && root setcap cap_sys_admin+ep "$KMS"; then :
-    elif [ -f "$KMS" ] && root_quiet setcap cap_sys_admin+ep "$KMS" 2>/dev/null; then :
+# An older Luch gave the capability to the user's own copy: a new file in its place has none.
+if [ -f "$KMS_USER" ] && has_cap "$KMS_USER"; then
+    cp "$KMS_USER" "$KMS_USER.new" && mv -f "$KMS_USER.new" "$KMS_USER"
+fi
+# Root's copy: the user's program, with the capability. Made now when the password was given (or is not needed); in
+# update mode luchd's menu asks for it otherwise (update.rs: LUCH_SETCAP, LUCH_KMS_FROM).
+kms_ok() { [ -f "$KMS" ] && cmp -s "$KMS_USER" "$KMS" && has_cap "$KMS"; }
+if [ -f "$KMS_USER" ] && ! kms_ok; then
+    if [ "$SUDO" = 1 ]; then kms_root || :
+    else kms_root_quiet 2>/dev/null || :; fi
+    if kms_ok; then :
     elif [ "$UPDATE" = 1 ]; then
-        echo "LUCH_SETCAP=$KMS" # luchd: the menu asks for the password (update.rs)
-    elif [ -f "$KMS" ]; then
-        t "The fast mode is off until: $ROOT_SHOWN setcap cap_sys_admin+ep $KMS (the other modes work)." \
-            "Быстрый режим выключен, пока не выполнить: $ROOT_SHOWN setcap cap_sys_admin+ep $KMS (остальные режимы работают)."
+        echo "LUCH_SETCAP=$KMS"
+        echo "LUCH_KMS_FROM=$KMS_USER"
+    else
+        t "The fast mode is off until this install runs again with the password, or \"Allow the fast mode\" in Luch's menu (the other modes work)." \
+            "Быстрый режим выключен, пока установка не запущена снова с паролем или не нажато «Разрешить быстрый режим» в меню Луча (остальные режимы работают)."
     fi
 fi
 
@@ -488,7 +498,8 @@ fi
 
 unit() { # name: contrib's unit with this install's paths
     sed "s|%h/.cargo/bin/|$BIN/|" "$SRC/contrib/$1"
-    if [ "$1" = luchd.service ] && [ "$KMS" != "$BIN/luch-kms" ]; then
+    # Root's copy of luch-kms; while there is none, luchd takes the one next to it (without the fast mode).
+    if [ "$1" = luchd.service ]; then
         printf '\n[Service]\nEnvironment=LUCH_KMS=%s\n' "$KMS"
     fi
 }

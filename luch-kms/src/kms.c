@@ -817,6 +817,11 @@ int luch_kms_main(int argc, char **argv) {
         if (!readable) {
             char self[256] = "luch-kms"; ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
             if (n > 0) self[n] = 0;
+            // Only a copy root owns may carry the capability: the owner of a file can rewrite it in place and keep it.
+            struct stat st;
+            if (stat(self, &st) == 0 && st.st_uid != 0)
+                DIE("cannot read the screen without CAP_SYS_ADMIN, which only a copy root owns may have (%s is not "
+                    "root's): run Luch's install again with the password, or \"Allow the fast mode again\" in its menu", self);
             DIE("cannot read the screen without CAP_SYS_ADMIN: sudo setcap cap_sys_admin+ep %s", self);
         }
     }

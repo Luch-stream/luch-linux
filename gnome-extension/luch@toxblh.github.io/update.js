@@ -81,8 +81,16 @@ export function item(u, t) {
 /** Where setcap is: pkexec wants the full path, and a desktop's PATH often lacks /usr/sbin. */
 export const SETCAP = ['/usr/sbin/setcap', '/sbin/setcap', '/usr/bin/setcap'];
 
-/** Gives luch-kms its capability back after an update replaced it, through polkit's password dialog. */
-export function setcapArgv(setcap, path) {
+/** What root runs to make its luch-kms from the user's copy: the same lines as install.sh's KMS_ROOT_SH ($1 the user's
+ * copy, $2 root's, $3 setcap). The capability goes only to a file root owns: on the user's own, any program of the
+ * user's could rewrite it in place and keep it. */
+export const KMS_ROOT_SH = 'set -e; umask 022; install -d -o root -g root -m 0755 "${2%/*}"; install -o root -g root -m 0755 "$1" "$2.new"; "$3" cap_sys_admin+ep "$2.new"; mv -f "$2.new" "$2"';
+
+/** Gives the fast mode its permission back after an update, through polkit's password dialog: root's copy made again
+ * from the user's (`from`), or, from an older luchd that names no copy, setcap on `path` itself. */
+export function setcapArgv(setcap, path, from) {
+    if (from)
+        return ['pkexec', '/bin/sh', '-c', KMS_ROOT_SH, 'sh', from, path, setcap];
     return ['pkexec', setcap, 'cap_sys_admin+ep', path];
 }
 

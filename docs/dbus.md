@@ -747,7 +747,8 @@ about this computer; `LUCH_UPDATE_URL` points it elsewhere). When it is newer, o
 | `how` | otherwise: what to do, one sentence in the desktop's language |
 | `check` | `UpdateCheck` |
 | `state` | `idle`, `checking`, `downloading` (with `percent`), `installing`, `waiting` (installed, luchd restarts when nothing is mirrored, cast or measured), `restarting`, `failed` (with `error`) |
-| `setcap` | the path of a `luch-kms` the update replaced: it needs `setcap cap_sys_admin+ep` again (the GNOME menu asks through polkit); empty when it has it |
+| `setcap` | root's `luch-kms` (the copy with the capability, `/usr/local/libexec/luch/luch-kms` or `/var/lib/luch-kms/luch-kms`) when the update brought a new one: root makes it again from `setcap_from` with a password (the menus run install.sh's `KMS_ROOT_SH` through polkit or sudo); empty when it is the new program and has the capability |
+| `setcap_from` | the user's copy root's is made from (`~/.local/bin/luch-kms`); empty from an older luchd, whose `setcap` was the file to `setcap` itself. The capability never goes on a file the user owns: the owner can rewrite it in place and keep it |
 | `relogin` | the GNOME extension changed: GNOME Shell loads it at the next login |
 
 `InstallUpdate` returns at once: it downloads the release's `luch-linux-<tag>-<arch>.tar.gz` (HTTPS only), checks it
@@ -821,7 +822,7 @@ proxy.connectSignal('ReceiversChanged', () => { /* refresh */ });
 | `~/.config/luch/known.json` | receivers luchd has connected to, with the ways to wake them |
 | `~/.config/luch/restore-token` | screencast portal restore token (no picker after the first time) |
 | `LUCH_KMS_SOCKET` | a privileged `luch-kms --serve SOCKET [--uid N]` that `luchd` uses for the `fast` mode instead of running `luch-kms` itself (default `$XDG_RUNTIME_DIR/luch/kms.sock`, used when it exists): for a `luchd` in a sandbox (Flatpak), where file capabilities do not work. The socket is owned by `--uid`, mode 0600 |
-| `LUCH_KMS` | the `luch-kms` to run (default: the one next to `luchd`, then `PATH`): one installed with `setcap` outside a `nosuid` mount such as many `/home` setups, where file capabilities are ignored |
+| `LUCH_KMS` | the `luch-kms` to run (default: the one next to `luchd`, then `PATH`): root's copy with the capability, which install.sh puts in `/usr/local/libexec/luch` (or `/var/lib/luch-kms`) and names in luchd's unit; the one next to `luchd` while it is not there |
 | `LUCH_DRM_FORMAT` | the one NV12 DRM format the screen capture asks `vapostproc` for (e.g. `NV12:0x0100000000000009`); by default the NV12 modifiers `vapostproc` offers on this GPU, from its caps |
 | `LUCH_KMS_CARD`, `LUCH_KMS_RENDER` | DRM card and render node for `luch-kms` (default: the card with an active plane, and the render node of the same GPU) |
 | `LUCH_PROBE=1` | per-stage latency probes in the `luchd` log |

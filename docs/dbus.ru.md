@@ -471,8 +471,11 @@ openssl x509 -in "${XDG_CONFIG_HOME:-$HOME/.config}/luch/web-cert.pem" -noout -f
 (`release` — поставлен install.sh из выпуска, luchd обновляет сам; `package`, `flatpak`, `source`), `can_install`,
 `how` (что сделать, если не может сам), `check`, `state` (`idle`, `checking`, `downloading` с `percent`,
 `installing`, `waiting` — установлено, luchd перезапустится, когда ничего не показывается, `restarting`, `failed` с
-`error`), `setcap` (путь `luch-kms`, которому снова нужен `setcap cap_sys_admin+ep`; меню GNOME спросит пароль через
-polkit), `relogin` (расширение GNOME изменилось: подхватится при следующем входе).
+`error`), `setcap` (копия `luch-kms` root с правом, `/usr/local/libexec/luch/luch-kms` или `/var/lib/luch-kms/luch-kms`,
+когда обновление принесло новый `luch-kms`: root делает её заново из `setcap_from`, меню спросят пароль через polkit или
+sudo), `setcap_from` (копия пользователя, `~/.local/bin/luch-kms`, из которой она делается; право никогда не ставится
+на файл пользователя: владелец может переписать его на месте и сохранить право), `relogin` (расширение GNOME
+изменилось: подхватится при следующем входе).
 
 `InstallUpdate` возвращается сразу: скачивает `luch-linux-<tag>-<arch>.tar.gz` (только HTTPS), сверяет с его
 `.sha256` (или дайджестом GitHub), распаковывает и запускает его `install.sh --update` в папку работающего luchd.
@@ -509,7 +512,7 @@ proxy.connectSignal('ReceiversChanged', () => { /* обновить */ });
 | `~/.config/luch/id` | id передатчика |
 | `~/.config/luch/known.json` | приёмники, к которым luchd подключался, и способы их включить |
 | `~/.config/luch/restore-token` | токен портала трансляции (после первого раза без диалога выбора) |
-| `LUCH_KMS` | какой `luch-kms` запускать (по умолчанию тот, что рядом с `luchd`, затем из `PATH`): установленный с `setcap` вне раздела `nosuid`, как `/home` во многих системах, где file capabilities не действуют |
+| `LUCH_KMS` | какой `luch-kms` запускать (по умолчанию тот, что рядом с `luchd`, затем из `PATH`): копия root с правом, которую install.sh кладёт в `/usr/local/libexec/luch` (или `/var/lib/luch-kms`) и прописывает в службу luchd; пока её нет — тот, что рядом с `luchd` |
 | `LUCH_DRM_FORMAT` | один формат NV12 DRM, который захват экрана просит у `vapostproc` (например `NV12:0x0100000000000009`); по умолчанию модификаторы NV12, которые `vapostproc` предлагает на этом GPU, из его caps |
 | `LUCH_KMS_CARD`, `LUCH_KMS_RENDER` | DRM-карта и render node для `luch-kms` (по умолчанию карта с активной плоскостью и render node того же GPU) |
 | `LUCH_PROBE=1` | замеры задержки по этапам в логе `luchd` |
