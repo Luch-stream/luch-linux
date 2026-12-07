@@ -12,8 +12,11 @@ sound track and subtitles. The TV's remote works too, and both stay in step.
    install` on Linux and macOS, `luch-win browser install` on Windows, does the same by hand): a native messaging
    host manifest for every browser it finds.
 2. Add the extension:
-   - From the stores, once it is there: the Chrome Web Store (Chrome, Edge, Brave, Opera, Vivaldi, Yandex) or
-     addons.mozilla.org (Firefox). `store/README.md` says how it gets there.
+   - **From the Chrome Web Store** (Chrome, Edge, Brave, Opera, Vivaldi, Yandex):
+
+     <a href="https://chromewebstore.google.com/detail/luch-%E2%80%94-send-videos-to-a-t/ekjbcgaelnobmdedabnbedpflgphhdfk"><img src="https://img.shields.io/chrome-web-store/v/ekjbcgaelnobmdedabnbedpflgphhdfk?style=for-the-badge&logo=googlechrome&logoColor=white&label=Add%20to%20Chrome&color=4285F4" height="28" alt="Luch for Chrome: send a page's video to a TV (Chrome Web Store)"></a>
+
+     Firefox's addons.mozilla.org: once it is there. `store/README.md` says how it gets to the stores.
    - **Chrome, Chromium, Brave, Edge** by hand: unzip a release's `luch-browser-extension-chrome-vX.zip` (or take
      this folder), `chrome://extensions` → *Developer mode* → *Load unpacked* → that folder. The `key` in the
      manifest keeps the extension's id (`enoggfebgncdlpimolmheljkneecempd`), which the host manifest allows.

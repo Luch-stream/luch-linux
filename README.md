@@ -9,6 +9,10 @@ game streaming, not of screen casting. It is a small, system-integrated take on 
 Sunshine/Moonlight idea: a daemon that finds receivers on the LAN, exposes itself on D-Bus, and
 streams the screen and sound in a few milliseconds.
 
+**A *To TV* button on every web video:** the Luch extension for Chrome, Edge, Brave and other Chromium browsers (Luch must be installed here too).
+
+<a href="https://chromewebstore.google.com/detail/luch-%E2%80%94-send-videos-to-a-t/ekjbcgaelnobmdedabnbedpflgphhdfk"><img src="https://img.shields.io/chrome-web-store/v/ekjbcgaelnobmdedabnbedpflgphhdfk?style=for-the-badge&logo=googlechrome&logoColor=white&label=Add%20to%20Chrome&color=4285F4" height="28" alt="Luch for Chrome: send a page's video to a TV (Chrome Web Store)"></a>
+
 ## Install
 
 1. Open a terminal, paste this line and press Enter. It asks for your password once.
@@ -253,7 +257,7 @@ in Dolphin *Show on TV with Luch* and *Present on TV with Luch…* ask which rec
 terminal, luchctl asks which receiver, a pairing code and says what went wrong through zenity or kdialog. The
 *Show on TV* launcher asks for the files first.
 
-**From the browser.** The extension in [browser-extension/](browser-extension/README.md) puts a *To TV* button on
+**From the browser.** The extension ([Chrome Web Store](https://chromewebstore.google.com/detail/luch-%E2%80%94-send-videos-to-a-t/ekjbcgaelnobmdedabnbedpflgphhdfk); source in [browser-extension/](browser-extension/README.md)) puts a *To TV* button on
 every web video and the TV's controls over the page's player. Each release has it as `luch-browser-extension-*`
 files; luchd connects it to itself when it starts (`luchctl browser install` by hand).
 
