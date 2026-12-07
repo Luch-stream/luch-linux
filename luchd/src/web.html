@@ -138,9 +138,20 @@ function reset() {
         audio_red: soundFormats().length > 0});
 }
 
+// What a start shows, as the log says it: "video/avc 1920x1080", or "sound only".
+const showing = m => m.video ? `${m.video.codec} ${m.video.width}x${m.video.height}` : 'sound only';
+let shown = null;                                 // the running session's start
+
 function ctrl(m) {
   switch (m.t) {
     case 'start':
+      // A later start on this connection: the sender changed its encoder (one refused or broke) or its size
+      // (PROTOCOL.md 4, "A later start"). The decoder is made again from the next keyframe.
+      if (shown) {
+        dropDecoder(); sps = null;
+        console.info(`Luch: start again in this session: ${showing(shown)} -> ${showing(m)}; decoder reopened`);
+      }
+      shown = m;
       setStreaming(true);
       sound = m.audio?.codec || 'audio/opus';
       // How far back the last copy of a frame comes (PROTOCOL.md 4): n−4 with 5 ms frames, n−2 with 10, else n−1.
@@ -162,7 +173,7 @@ function ctrl(m) {
     case 'denied': stopping = true; msg(T.denied, m.reason || '', true); break;
     case 'ping': send({t: 'pong', n: m.n}); break;
     case 'sender_stats': stat = m; break;
-    case 'stop': case 'bye': setStreaming(false); stopping = true; msg(T.stop, '', false); ws.close(); break;
+    case 'stop': case 'bye': shown = null; setStreaming(false); stopping = true; msg(T.stop, '', false); ws.close(); break;
     case 'error': setStreaming(false); msg(T.err, m.msg || m.code || '', true); break;
   }
 }
@@ -204,6 +215,10 @@ function askKeyframe() {
 function video(h, d, ts) {
   if (hidden) return;
   const key = !!(h.flags & 1);
+  // Another encoder of the same codec took over mid-show (no new start): its keyframe's SPS may name another
+  // profile or level, which the decoder was not configured for. It is made again for it.
+  const now = key && codecOf(d);
+  if (now && sps && now.some((x, i) => x !== sps[i])) { dropDecoder(); sps = null; }
   if (key && !sps) sps = codecOf(d);
   if (!vdec && sps) {
     try {

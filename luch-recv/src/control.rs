@@ -299,6 +299,7 @@ async fn handle<S>(
         session: Arc::new(Mutex::new(None)),
         wants_input: false,
         asking: None,
+        shown: None,
     };
     c.serve(&mut lines).await;
     if let Some(a) = c.asking.take() {
@@ -339,6 +340,31 @@ struct Conn {
     wants_input: bool,
     /// The question about a plain sender, while it is up.
     asking: Option<tokio::task::JoinHandle<()>>,
+    /// The start of this connection's session, while it runs: a later one says what changed.
+    shown: Option<Value>,
+}
+
+/// What a start shows, as the log says it: `video/avc 1920x1080`, or `sound only`.
+fn showing(start: &Value) -> String {
+    match start.get("video") {
+        Some(v) => format!(
+            "{} {}x{}",
+            v["codec"].as_str().unwrap_or("?"),
+            v["width"],
+            v["height"]
+        ),
+        None => "sound only".into(),
+    }
+}
+
+/// The log's line of a start after the first on one connection (PROTOCOL.md 4, "A later start"): the sender changed
+/// its encoder (one refused or broke) or its size, and the decoder was made again for it.
+fn again_line(sender: &str, before: &Value, now: &Value) -> String {
+    format!(
+        "[luch-recv] {sender}: start again in this session: {} -> {}; decoder reopened",
+        showing(before),
+        showing(now)
+    )
 }
 
 /// What a refused sender is told (section 3a), and how long it should wait.
@@ -756,6 +782,7 @@ impl Conn {
         }
         // Another quality, or the screen switched: this connection's own session makes way.
         let old = self.session.lock().unwrap().take();
+        let before = old.is_some().then(|| self.shown.take()).flatten();
         drop(old);
         let key = if self.fp.is_some() {
             match crypt::random::<{ crypt::KEY }>() {
@@ -800,6 +827,10 @@ impl Conn {
                 if v["mode"].as_str() != Some("audio") {
                     self.send(json!({"t": "keyframe"}));
                 }
+                if let Some(before) = &before {
+                    eprintln!("{}", again_line(&self.name, before, v));
+                }
+                self.shown = Some(v.clone());
                 *self.session.lock().unwrap() = Some(s);
                 *rx.current.lock().unwrap() = Some(Current {
                     conn: self.conn,
@@ -881,5 +912,26 @@ mod tests {
     #[test]
     fn the_codes_shown_read_in_halves() {
         assert_eq!(crate::desktop::spaced("042117"), "042 117");
+    }
+
+    /// A start after the first on the same connection: the sender changed its encoder or size (PROTOCOL.md 4), and
+    /// the log says from what to what.
+    #[test]
+    fn a_later_start_says_what_changed() {
+        let av1 =
+            json!({"t": "start", "video": {"codec": "video/av01", "width": 1920, "height": 1080}});
+        let avc =
+            json!({"t": "start", "video": {"codec": "video/avc", "width": 1920, "height": 1080}});
+        assert_eq!(
+            again_line("Linux Laptop", &av1, &avc),
+            "[luch-recv] Linux Laptop: start again in this session: video/av01 1920x1080 -> video/avc 1920x1080; \
+             decoder reopened"
+        );
+        let sound = json!({"t": "start", "mode": "audio", "audio": {"codec": "audio/opus"}});
+        assert_eq!(
+            again_line("Linux Laptop", &sound, &avc),
+            "[luch-recv] Linux Laptop: start again in this session: sound only -> video/avc 1920x1080; \
+             decoder reopened"
+        );
     }
 }
