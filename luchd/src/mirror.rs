@@ -148,6 +148,10 @@ pub struct Target {
     /// the ladder's other rungs (ladder.rs) when `codec`'s encoder refuses at the start. Empty for any other receiver,
     /// which keeps `codec`.
     pub shows: Vec<&'static str>,
+    /// The size of each rung of the ladder (ladder::Sizes, display::rung_size): a step down to another codec, or to
+    /// H.264 on the CPU, starts again at that one's size. None: every rung at `size` (a virtual monitor, a receiver
+    /// not of ours whose size was agreed).
+    pub sizes: Option<crate::ladder::Sizes>,
     /// Web receiver: browsers take no UDP, media goes over its websocket instead.
     pub niri_virtual: bool,
     pub mirror169: bool,
@@ -4359,12 +4363,16 @@ pub async fn run(
     // is made at the receiver's size already.
     // A sink was promised its mode's size exactly, and a Chromecast fills its screen with whatever it gets (a 16:10
     // screen would lose its top and bottom): for both the capture fits the screen into the box with bars instead.
-    let size = match portal.0.as_ref().and_then(Capture::stream_size) {
-        Some(shared) if !virtual_source && t.sink.is_none() && t.cast.is_none() => {
-            fit_shape(size, shared)
-        }
-        _ => size,
+    let shared = portal
+        .0
+        .as_ref()
+        .and_then(Capture::stream_size)
+        .filter(|_| !virtual_source && t.sink.is_none() && t.cast.is_none());
+    let shaped = |b: Size| match shared {
+        Some(shared) => fit_shape(b, shared),
+        None => b,
     };
+    let size = shaped(size);
     let _mode = if t.kms && t.mirror169 {
         switch_to_16x9(size.width).await
     } else {
@@ -4383,7 +4391,7 @@ pub async fn run(
     };
 
     let codec = first.codec;
-    let kbps = match kbps_for(size.width, size.height) {
+    let kbps_of = |size: Size| match kbps_for(size.width, size.height) {
         k if t.kbps > 0 => k.min(t.kbps),
         k => k,
     };
@@ -4443,6 +4451,13 @@ pub async fn run(
     let (ready, video, audio, pic, mut p, mut need_head, mut in_memory, kms) = loop {
         let rung = climb.rung();
         let (codec, encoding) = (rung.codec, ways.encoding(rung));
+        // Each rung at its own codec's size (ladder::Sizes); the receiver is told it with the start.
+        let size = t.sizes.as_ref().map_or(size, |s| shaped(s.of(rung)));
+        let kbps = kbps_of(size);
+        if let Some(v) = start.get_mut("video") {
+            v["width"] = json!(size.width);
+            v["height"] = json!(size.height);
+        }
         let ready = start_in(&t.name, codec, &mut start, &cmd, &mut events).await?;
         // The receiver's sound: only when its start has it (sound off, or refused, sends it none).
         let target_sound = start.get("audio").is_some();
@@ -4690,7 +4705,7 @@ pub async fn run(
             }
         }
     };
-    let (codec, encoding) = (pic.codec, pic.encoding);
+    let (codec, encoding, size) = (pic.codec, pic.encoding, pic.size);
     // Which GPUs refuse what, even when the next rung took over (that is the point).
     if !climb.refusals.is_empty() {
         let took = format!("{} {}", codec, ways.name(climb.rung()));

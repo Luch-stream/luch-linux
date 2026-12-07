@@ -46,9 +46,35 @@ pub fn show_size(source: Option<Size>, screen: Size) -> Size {
     }
 }
 
-/// The receiver's screen, capped by what its decoder takes for `codec` (hw.video[codec].max), as a show's box.
-pub fn receiver_box(welcome: &Value, codec: &str, fps: u32) -> Option<Size> {
-    let mut screen = screen_size(welcome, codec, fps)?;
+/// The receiver's screen for a picture in `codec` at `fps` (screen_size: `output` when its decoder takes it, never
+/// more pixels than `own`, this computer's screen shown), capped by what its decoder takes for `codec`
+/// (hw.video[codec].max), as a show's box. The size a mirror of a Luch receiver goes at, before show_size.
+pub fn receiver_box(welcome: &Value, codec: &str, fps: u32, own: Option<Size>) -> Option<Size> {
+    Some(box_of(
+        welcome,
+        codec,
+        screen_size(welcome, codec, fps, own)?,
+    ))
+}
+
+/// The box of H.264 encoded on the processor (the ladder's last rung): the receiver's `current` (no raise to
+/// `output`), capped by its H.264 decoder and held into 1920x1080 in its shape: 4K at 60 frames is more than a
+/// processor's encoder keeps up with.
+pub fn software_box(welcome: &Value) -> Option<Size> {
+    let b = box_of(welcome, luch_proto::session::AVC, native_size(welcome)?);
+    Some(software_cap(b))
+}
+
+/// A size held into 1920x1080 (long side first, its shape and orientation kept, even sides).
+fn software_cap(size: Size) -> Size {
+    let (l, s) = fit_into(long_first((size.width, size.height)), (1920, 1080));
+    let (width, height) = turned_like((size.width, size.height), (l, s));
+    Size { width, height }
+}
+
+/// `screen` turned as a handheld receiver is taken to be (on its side), and capped by its decoder's max for `codec`
+/// either way round.
+fn box_of(welcome: &Value, codec: &str, mut screen: Size) -> Size {
     // PROTOCOL.md 4a: until it says how it is turned, a phone or tablet is on its side. The welcome has how its own
     // screens stood, upright for a phone often held sideways to watch.
     let handheld = matches!(
@@ -58,14 +84,10 @@ pub fn receiver_box(welcome: &Value, codec: &str, fps: u32) -> Option<Size> {
     if handheld && screen.height > screen.width {
         std::mem::swap(&mut screen.width, &mut screen.height);
     }
-    let max = welcome["hw"]["video"][codec]["max"]
-        .as_str()
-        .and_then(|m| m.split_once('x'))
-        .and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?)));
-    Some(match max {
+    match welcome["hw"]["video"][codec]["max"].as_str().and_then(dims) {
         // A decoder's max is for its own orientation: either way round.
-        Some((w, h)) => {
-            let (lo, hi) = (w.min(h), w.max(h));
+        Some(max) => {
+            let (hi, lo) = long_first(max);
             let cap = if screen.width >= screen.height {
                 Size {
                     width: hi,
@@ -80,7 +102,54 @@ pub fn receiver_box(welcome: &Value, codec: &str, fps: u32) -> Option<Size> {
             show_size(Some(screen), cap)
         }
         None => screen,
-    })
+    }
+}
+
+/// How a mirror's size is chosen (start_mirror): a size the person asked for, `LUCH_SIZE`, a virtual monitor (at the
+/// receiver's `current`), or the receiver's box for each codec fitted to the monitor shown here (None: a window).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Aim {
+    Requested(Size),
+    Env(String),
+    Virtual,
+    Shown(Option<Size>),
+}
+
+/// The size of one rung of a show's ladder (ladder::Sizes): a picture in `codec`, on the GPU (`gpu`) or the processor,
+/// to `welcomes` (the target and a group's members that show the picture: the smallest of theirs), at `fps`. Each
+/// codec its own decoder's size; H.264 on the processor no raise and at most 1920x1080 (software_box).
+pub fn rung_size(aim: &Aim, welcomes: &[&Value], codec: &str, gpu: bool, fps: u32) -> Size {
+    let each = |w: &Value| match aim {
+        Aim::Requested(s) => *s,
+        Aim::Env(v) => {
+            // The codec's own decoder's max, else the welcome's (which is H.264's, PROTOCOL.md 3).
+            let max = w["hw"]["video"][codec]["max"]
+                .as_str()
+                .or(w["max"].as_str());
+            let (width, height) = luch_proto::session::session_size(Some(v), max);
+            Size { width, height }
+        }
+        Aim::Virtual => native_size(w).unwrap_or_default(),
+        Aim::Shown(shown) => if gpu {
+            receiver_box(w, codec, fps, *shown)
+        } else {
+            software_box(w)
+        }
+        .unwrap_or_default(),
+    };
+    let size = welcomes
+        .iter()
+        .map(|w| each(w))
+        .min_by_key(|s| u64::from(s.width) * u64::from(s.height))
+        .unwrap_or_default();
+    match aim {
+        // A virtual monitor is made once, at the receiver's size: every rung shows it as it is.
+        Aim::Virtual => size,
+        Aim::Shown(shown) if gpu => show_size(*shown, size),
+        Aim::Shown(shown) => software_cap(show_size(*shown, size)),
+        _ if gpu => size,
+        _ => software_cap(size),
+    }
 }
 
 /// The biggest monitor (what luch-kms takes: the largest plane): its pixels, where it lies in the desktop's layout,
@@ -246,37 +315,72 @@ pub fn virtual_scale(welcome: &Value) -> f64 {
     }
 }
 
-/// The size to aim a picture for `codec` at `fps` at: the mode the receiver's screen really runs at (`output`, PROTOCOL.md
-/// 5) when that is bigger than `current` in the same shape and its decoder says it takes that size at that rate (a TV
-/// that draws its menus at 1920x1080 on a 3840x2160 panel shows a video plane in 4K); otherwise native_size, as for
-/// receivers that do not send `output`.
-pub fn screen_size(welcome: &Value, codec: &str, fps: u32) -> Option<Size> {
-    let current = native_size(welcome)?;
-    let output = welcome["hw"]["display"]["output"]
+/// The size to aim a picture for `codec` at `fps` at (PROTOCOL.md 5): the mode the receiver's screen really runs at
+/// (`output`) when it is bigger than `current` on both sides, the same shape within a percent, held to 3840x2160 and
+/// to this computer's screen (`own`, never more pixels than it has) in its shape, at no more than 60 frames, and its
+/// decoder for `codec` says it takes that size at that rate (decodes); turned as `current` stands. Otherwise
+/// native_size, as for receivers that do not send `output`. Without `current` there is nothing to compare: no raise.
+/// The same rule as luch-win's quality::screen and the Mac's ReceiverCaps.screenSize (parity spec/screen.json).
+pub fn screen_size(welcome: &Value, codec: &str, fps: u32, own: Option<Size>) -> Option<Size> {
+    let display = &welcome["hw"]["display"];
+    let raised = display["current"]
         .as_str()
-        .and_then(mode_size)
-        .filter(|o| o.width > current.width && o.height > current.height)
-        // The same shape within a percent: a mode of another shape would put bars into the picture.
-        .filter(|o| {
-            let (a, b) = (
-                u64::from(o.width) * u64::from(current.height),
-                u64::from(o.height) * u64::from(current.width),
-            );
-            a.abs_diff(b) * 100 <= a
-        })
-        .filter(|o| decodes(&welcome["hw"]["video"][codec], *o, fps));
-    Some(output.unwrap_or(current))
+        .and_then(dims)
+        .and_then(|current| {
+            raise(
+                display["output"].as_str()?,
+                &welcome["hw"]["video"][codec],
+                current,
+                fps,
+                own,
+            )
+        });
+    raised.or_else(|| native_size(welcome))
 }
 
-/// Whether a receiver's hardware decoder (hw.video[codec]) says it takes `size` at `fps`: within its `max` either
-/// way round, and above 1080p its `2160p60` (or `2160p30` up to 30 frames) is true. A decoder that does not say
-/// is not taken to.
-fn decodes(decoder: &Value, size: Size, fps: u32) -> bool {
-    let (long, short) = (size.width.max(size.height), size.width.min(size.height));
+/// The UHD a `2160p60`/`2160p30` flag vouches for (Android asks areSizeAndRateSupported(3840, 2160, ..)).
+const UHD: (u32, u32) = (3840, 2160);
+
+/// screen_size's raise to `output`, or None.
+fn raise(
+    output: &str,
+    decoder: &Value,
+    current: (u32, u32),
+    fps: u32,
+    own: Option<Size>,
+) -> Option<Size> {
+    if fps > 60 {
+        return None;
+    }
+    let (cl, cs) = long_first(current);
+    let (ol, os) = long_first(dims(output)?);
+    // The same shape within a percent: a mode of another shape would put bars into the picture.
+    let (a, b) = (u64::from(ol) * u64::from(cs), u64::from(os) * u64::from(cl));
+    if a.abs_diff(b) * 100 > a {
+        return None;
+    }
+    let bx = match own {
+        Some(o) => {
+            let (l, s) = long_first((o.width, o.height));
+            (UHD.0.min(l), UHD.1.min(s))
+        }
+        None => UHD,
+    };
+    let (tl, ts) = fit_into((ol, os), bx);
+    if tl <= cl || ts <= cs || !decodes(decoder, (tl, ts), fps) {
+        return None;
+    }
+    let (width, height) = turned_like(current, (tl, ts));
+    Some(Size { width, height })
+}
+
+/// Whether a receiver's hardware decoder (hw.video[codec]) says it takes `(long, short)` at `fps`: within its `max`
+/// either way round, and above 1080p its `2160p60` (or `2160p30` up to 30 frames), at 1080p or less its `1080p60`
+/// above 30 frames. A decoder that does not say is not taken to.
+fn decodes(decoder: &Value, (long, short): (u32, u32), fps: u32) -> bool {
     let fits = decoder["max"]
         .as_str()
-        .and_then(|m| m.split_once('x'))
-        .and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?)))
+        .and_then(dims)
         .is_some_and(|(w, h)| w.max(h) >= long && w.min(h) >= short);
     let rate = match (u64::from(long) * u64::from(short) > 1920 * 1088, fps > 30) {
         (true, true) => "2160p60",
@@ -287,10 +391,44 @@ fn decodes(decoder: &Value, size: Size, fps: u32) -> bool {
     fits && decoder[rate] == true
 }
 
-/// "WxH@Hz" (or "WxH") as a size.
+/// "WxH" or "WxH@Hz" (`x` or `X`, both sides above 0): the one reading of `current`, `output`, `modes` and a
+/// decoder's `max`.
+pub fn dims(mode: &str) -> Option<(u32, u32)> {
+    let (w, h) = mode.trim().split('@').next()?.split_once(['x', 'X'])?;
+    let (w, h) = (w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?);
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+fn long_first((w, h): (u32, u32)) -> (u32, u32) {
+    (w.max(h), w.min(h))
+}
+
+/// `(long, short)` turned the way `like` stands.
+fn turned_like(like: (u32, u32), (long, short): (u32, u32)) -> (u32, u32) {
+    if like.0 < like.1 {
+        (short, long)
+    } else {
+        (long, short)
+    }
+}
+
+/// `(long, short)` scaled down into `bx` (long side first) with its shape kept, never up; even sides.
+fn fit_into((l, s): (u32, u32), (bl, bs): (u32, u32)) -> (u32, u32) {
+    let (l64, s64, bl64, bs64) = (u64::from(l), u64::from(s), u64::from(bl), u64::from(bs));
+    let (a, b) = if l <= bl && s <= bs {
+        (l, s)
+    } else if l64 * bs64 >= s64 * bl64 {
+        (bl, (s64 * bl64 / l64.max(1)) as u32)
+    } else {
+        ((l64 * bs64 / s64.max(1)) as u32, bs)
+    };
+    (a & !1, b & !1)
+}
+
+/// "WxH@Hz" (or "WxH") as a size within what luchd takes from the network.
 fn mode_size(mode: &str) -> Option<Size> {
-    let (w, h) = mode.split('@').next()?.split_once('x')?;
-    Size::new(w.parse().ok()?, h.parse().ok()?)
+    let (w, h) = dims(mode)?;
+    Size::new(w.into(), h.into())
 }
 
 pub fn native_size(welcome: &Value) -> Option<Size> {
@@ -791,16 +929,16 @@ mod tests {
         );
         let w = serde_json::json!({"hw": {"display": {"current": "2388x1668@120"},
             "video": {"video/avc": {"max": "4096x2304"}, "video/hevc": {"max": "1920x1080"}}}});
-        assert_eq!(receiver_box(&w, "video/avc", 60), Some(ipad));
+        assert_eq!(receiver_box(&w, "video/avc", 60, None), Some(ipad));
         assert_eq!(
-            receiver_box(&w, "video/hevc", 60),
+            receiver_box(&w, "video/hevc", 60, None),
             Some(Size {
                 width: 1546,
                 height: 1080
             })
         );
         assert_eq!(
-            receiver_box(&w, "video/av01", 60),
+            receiver_box(&w, "video/av01", 60, None),
             Some(ipad),
             "no max given"
         );
@@ -849,28 +987,28 @@ mod tests {
         let fhd = Size::default();
         let both =
             horizon(json!({"video/hevc": {"max": "4096x2304", "2160p30": true, "2160p60": true}}));
-        assert_eq!(screen_size(&both, "video/hevc", 60), Some(uhd));
-        assert_eq!(receiver_box(&both, "video/hevc", 60), Some(uhd));
+        assert_eq!(screen_size(&both, "video/hevc", 60, None), Some(uhd));
+        assert_eq!(receiver_box(&both, "video/hevc", 60, None), Some(uhd));
         // 4K only at 30: the picture keeps its 60 frames at the menus' size.
         let slow =
             horizon(json!({"video/hevc": {"max": "4096x2304", "2160p30": true, "2160p60": false}}));
-        assert_eq!(screen_size(&slow, "video/hevc", 60), Some(fhd));
-        assert_eq!(screen_size(&slow, "video/hevc", 30), Some(uhd));
+        assert_eq!(screen_size(&slow, "video/hevc", 60, None), Some(fhd));
+        assert_eq!(screen_size(&slow, "video/hevc", 30, None), Some(uhd));
         // No hardware decoder known for the codec: nothing says 4K plays.
-        assert_eq!(screen_size(&both, "video/avc", 60), Some(fhd));
+        assert_eq!(screen_size(&both, "video/avc", 60, None), Some(fhd));
         // An older receiver: no output, its current as before.
         let old = json!({"hw": {"display": {"type": "tv", "current": "1920x1080@60", "modes": ["3840x2160@60"]},
             "video": {"video/hevc": {"max": "4096x2304", "2160p60": true}}}});
-        assert_eq!(screen_size(&old, "video/hevc", 60), Some(fhd));
+        assert_eq!(screen_size(&old, "video/hevc", 60, None), Some(fhd));
         // Another shape than current (a mode that does not match the picture): current.
         let odd = json!({"hw": {"display": {"current": "1920x1080@60", "output": "4096x2160@60"},
             "video": {"video/hevc": {"max": "4096x2304", "2160p60": true}}}});
-        assert_eq!(screen_size(&odd, "video/hevc", 60), Some(fhd));
+        assert_eq!(screen_size(&odd, "video/hevc", 60, None), Some(fhd));
         // A phone held upright that draws below its panel: the panel, then on its side as before.
         let phone = json!({"hw": {"display": {"type": "phone", "current": "1008x2244@120", "output": "1344x2992@120"},
             "video": {"video/hevc": {"max": "4096x4096", "2160p60": true}}}});
         assert_eq!(
-            receiver_box(&phone, "video/hevc", 60),
+            receiver_box(&phone, "video/hevc", 60, None),
             Some(Size {
                 width: 2992,
                 height: 1344
@@ -885,11 +1023,14 @@ mod tests {
             height: 1220,
         };
         let phone = json!({"hw": {"display": {"type": "phone", "current": "1220x2712@120"}}});
-        assert_eq!(receiver_box(&phone, "video/avc", 60), Some(on_its_side));
+        assert_eq!(
+            receiver_box(&phone, "video/avc", 60, None),
+            Some(on_its_side)
+        );
         // A screen of any other kind is taken as it says.
         let wall = json!({"hw": {"display": {"type": "tv", "current": "1080x1920@60"}}});
         assert_eq!(
-            receiver_box(&wall, "video/avc", 60).map(|s| s.width),
+            receiver_box(&wall, "video/avc", 60, None).map(|s| s.width),
             Some(1080)
         );
     }
@@ -1199,5 +1340,232 @@ mod tests {
         ];
         let applied = applied_from_snapshots(&state, &before).unwrap();
         assert!(layout_matches(&applied, &state));
+    }
+
+    fn sz(width: u32, height: u32) -> Size {
+        Size { width, height }
+    }
+
+    /// A welcome with `current`, `output` (when given) and one HEVC decoder.
+    fn tv_with(current: &str, output: Option<&str>, hevc: Value) -> Value {
+        let mut display = json!({"type": "tv", "current": current});
+        if let Some(o) = output {
+            display["output"] = json!(o);
+        }
+        json!({"hw": {"display": display, "video": {"video/hevc": hevc}}})
+    }
+
+    const HEVC: &str = "video/hevc";
+    const ALL: &str = r#"{"max": "4096x2304", "1080p60": true, "2160p30": true, "2160p60": true}"#;
+
+    fn all() -> Value {
+        serde_json::from_str(ALL).unwrap()
+    }
+
+    #[test]
+    fn output_at_or_under_1080p_needs_1080p60_above_30_frames_and_only_max_at_30() {
+        // A 720p UI on a 1080p panel: the raise is ≤ 1080p, so 1080p60 is what vouches at 60 frames.
+        let with = tv_with(
+            "1280x720@60",
+            Some("1920x1080@60"),
+            json!({"max": "1920x1080", "1080p60": true}),
+        );
+        assert_eq!(screen_size(&with, HEVC, 60, None), Some(sz(1920, 1080)));
+        let without = tv_with(
+            "1280x720@60",
+            Some("1920x1080@60"),
+            json!({"max": "1920x1080", "1080p60": false}),
+        );
+        assert_eq!(screen_size(&without, HEVC, 60, None), Some(sz(1280, 720)));
+        // At 30 frames its max alone.
+        assert_eq!(screen_size(&without, HEVC, 30, None), Some(sz(1920, 1080)));
+        // Flags without a max: nothing says the size fits.
+        let no_max = tv_with(
+            "1280x720@60",
+            Some("1920x1080@60"),
+            json!({"1080p60": true, "2160p60": true}),
+        );
+        assert_eq!(screen_size(&no_max, HEVC, 30, None), Some(sz(1280, 720)));
+        assert_eq!(screen_size(&no_max, HEVC, 60, None), Some(sz(1280, 720)));
+    }
+
+    #[test]
+    fn a_decoders_max_is_taken_either_way_round() {
+        let tv = tv_with(
+            "1920x1080@60",
+            Some("3840x2160@60"),
+            json!({"max": "2160x4096", "2160p60": true}),
+        );
+        assert_eq!(screen_size(&tv, HEVC, 60, None), Some(sz(3840, 2160)));
+    }
+
+    #[test]
+    fn the_shape_within_a_percent() {
+        // 3840x2140 is 0.93% off 16:9 against 1920x1080: taken (fitted, even).
+        let near = tv_with("1920x1080@60", Some("3840x2140@60"), all());
+        assert_eq!(screen_size(&near, HEVC, 60, None), Some(sz(3840, 2140)));
+        // 3840x2130 is 1.4% off: current.
+        let off = tv_with("1920x1080@60", Some("3840x2130@60"), all());
+        assert_eq!(screen_size(&off, HEVC, 60, None), Some(sz(1920, 1080)));
+    }
+
+    #[test]
+    fn output_must_be_bigger_on_both_sides() {
+        // One side bigger only (the same shape within a percent, as wide as current): current.
+        let one = tv_with("1920x1080@60", Some("1920x1088@60"), all());
+        assert_eq!(screen_size(&one, HEVC, 60, None), Some(sz(1920, 1080)));
+        // Smaller than current (a 4K UI on a 1080p mode): current.
+        let smaller = tv_with("3840x2160@60", Some("1920x1080@60"), all());
+        assert_eq!(screen_size(&smaller, HEVC, 60, None), Some(sz(3840, 2160)));
+    }
+
+    #[test]
+    fn thirty_and_thirty_one_frames_and_more_than_sixty() {
+        let only30 = tv_with(
+            "1920x1080@60",
+            Some("3840x2160@60"),
+            json!({"max": "4096x2304", "2160p30": true, "2160p60": false}),
+        );
+        assert_eq!(screen_size(&only30, HEVC, 30, None), Some(sz(3840, 2160)));
+        assert_eq!(screen_size(&only30, HEVC, 31, None), Some(sz(1920, 1080)));
+        // Above 60 frames no flag vouches for it.
+        let tv = tv_with("1920x1080@60", Some("3840x2160@120"), all());
+        assert_eq!(screen_size(&tv, HEVC, 60, None), Some(sz(3840, 2160)));
+        assert_eq!(screen_size(&tv, HEVC, 61, None), Some(sz(1920, 1080)));
+    }
+
+    #[test]
+    fn output_above_uhd_is_held_to_uhd_in_its_shape() {
+        let big = json!({"max": "8192x8192", "2160p60": true});
+        let five_k = tv_with("2560x1440@60", Some("5120x2880@60"), big.clone());
+        assert_eq!(screen_size(&five_k, HEVC, 60, None), Some(sz(3840, 2160)));
+        let eight_k = tv_with("1920x1080@60", Some("7680x4320@60"), big);
+        assert_eq!(screen_size(&eight_k, HEVC, 60, None), Some(sz(3840, 2160)));
+    }
+
+    #[test]
+    fn never_more_pixels_than_this_computers_screen() {
+        let tv = tv_with("1920x1080@60", Some("3840x2160@60"), all());
+        assert_eq!(
+            screen_size(&tv, HEVC, 60, Some(sz(2560, 1440))),
+            Some(sz(2560, 1440))
+        );
+        // A screen turned upright counts long side first.
+        assert_eq!(
+            screen_size(&tv, HEVC, 60, Some(sz(1440, 2560))),
+            Some(sz(2560, 1440))
+        );
+        // A screen no bigger than the TV's menus: no raise.
+        assert_eq!(
+            screen_size(&tv, HEVC, 60, Some(sz(1920, 1200))),
+            Some(sz(1920, 1080))
+        );
+    }
+
+    #[test]
+    fn one_way_of_reading_sizes() {
+        // `X` and no `@Hz`, in current, output and max alike.
+        let tv = tv_with(
+            "1920X1080",
+            Some("3840X2160"),
+            json!({"max": "4096X2304", "2160p60": true}),
+        );
+        assert_eq!(screen_size(&tv, HEVC, 60, None), Some(sz(3840, 2160)));
+        assert_eq!(native_size(&tv), Some(sz(1920, 1080)));
+        // No current: no raise, the size the welcome otherwise gives (its biggest mode).
+        let none = json!({"hw": {"display": {"output": "3840x2160@60", "modes": ["1920x1080@60"]},
+            "video": {"video/hevc": all()}}});
+        assert_eq!(screen_size(&none, HEVC, 60, None), Some(sz(1920, 1080)));
+        let nothing =
+            json!({"hw": {"display": {"output": "3840x2160@60"}, "video": {"video/hevc": all()}}});
+        assert_eq!(screen_size(&nothing, HEVC, 60, None), None);
+    }
+
+    #[test]
+    fn a_picture_turned_like_current() {
+        // A phone held upright: output is said turned like current; the raise stays upright.
+        let phone = json!({"hw": {"display": {"type": "phone", "current": "1008x2244@120",
+            "output": "1344x2992@120"}, "video": {"video/hevc": {"max": "4096x4096", "2160p60": true}}}});
+        assert_eq!(screen_size(&phone, HEVC, 60, None), Some(sz(1344, 2992)));
+        // One whose output came on its side all the same: compared long side first, the result as current stands.
+        let turned = json!({"hw": {"display": {"type": "phone", "current": "1008x2244@120",
+            "output": "2992x1344@120"}, "video": {"video/hevc": {"max": "4096x4096", "2160p60": true}}}});
+        assert_eq!(screen_size(&turned, HEVC, 60, None), Some(sz(1344, 2992)));
+    }
+
+    #[test]
+    fn the_processors_h264_never_gets_more_than_1080p_nor_the_raise() {
+        let tv = json!({"hw": {"display": {"type": "tv", "current": "1920x1080@60", "output": "3840x2160@60"},
+            "video": {"video/avc": all(), "video/hevc": all()}}});
+        assert_eq!(software_box(&tv), Some(sz(1920, 1080)));
+        // A 4K UI too: 1080p on the processor.
+        let uhd = tv_with("3840x2160@60", None, all());
+        assert_eq!(software_box(&uhd), Some(sz(1920, 1080)));
+        // A smaller current stays as it is: the raise is not taken there.
+        let small = tv_with("1280x720@60", Some("1920x1080@60"), all());
+        assert_eq!(software_box(&small), Some(sz(1280, 720)));
+        // A phone on its side, held into 1920x1080 in its shape.
+        let phone = json!({"hw": {"display": {"type": "phone", "current": "1080x2400@120"}}});
+        assert_eq!(software_box(&phone), Some(sz(1920, 864)));
+    }
+
+    #[test]
+    fn each_rung_is_sized_for_its_own_codec() {
+        // H.264 stops at 1080p while HEVC takes 4K: an HEVC rung at 4K, an H.264 rung at 1080p, the processor's
+        // H.264 at 1080p.
+        let tv = json!({"hw": {"display": {"type": "tv", "current": "1920x1080@60", "output": "3840x2160@60"},
+            "video": {"video/hevc": all(), "video/avc": {"max": "1920x1088", "1080p60": true}}},
+            "max": "1920x1088"});
+        let shown = Some(sz(3840, 2160));
+        let aim = Aim::Shown(shown);
+        assert_eq!(rung_size(&aim, &[&tv], HEVC, true, 60), sz(3840, 2160));
+        assert_eq!(
+            rung_size(&aim, &[&tv], "video/avc", true, 60),
+            sz(1920, 1080)
+        );
+        assert_eq!(
+            rung_size(&aim, &[&tv], "video/avc", false, 60),
+            sz(1920, 1080)
+        );
+        // A size the person asked for: as it is on the GPU, held to 1080p on the processor.
+        let asked = Aim::Requested(sz(3840, 2160));
+        assert_eq!(rung_size(&asked, &[&tv], HEVC, true, 60), sz(3840, 2160));
+        assert_eq!(
+            rung_size(&asked, &[&tv], "video/avc", false, 60),
+            sz(1920, 1080)
+        );
+        // LUCH_SIZE=auto: the codec's own decoder max (hw.video[codec].max), not the welcome's (H.264's).
+        let env = Aim::Env("auto".into());
+        assert_eq!(rung_size(&env, &[&tv], HEVC, true, 60), sz(3840, 2160));
+        assert_eq!(
+            rung_size(&env, &[&tv], "video/avc", true, 60),
+            sz(1920, 1088)
+        );
+        // On the processor that is held into 1920x1080 in its shape.
+        assert_eq!(
+            rung_size(&env, &[&tv], "video/avc", false, 60),
+            sz(1904, 1080)
+        );
+    }
+
+    #[test]
+    fn a_virtual_monitor_stays_at_current() {
+        let tv = horizon(json!({"video/hevc": all()}));
+        assert_eq!(
+            rung_size(&Aim::Virtual, &[&tv], HEVC, true, 60),
+            sz(1920, 1080)
+        );
+    }
+
+    #[test]
+    fn a_group_takes_the_smallest_member_for_its_codec() {
+        let four_k = horizon(json!({"video/hevc": all()}));
+        let only_30 = horizon(json!({"video/hevc": {"max": "4096x2304", "2160p30": true}}));
+        let aim = Aim::Shown(Some(sz(3840, 2160)));
+        assert_eq!(rung_size(&aim, &[&four_k], HEVC, true, 60), sz(3840, 2160));
+        assert_eq!(
+            rung_size(&aim, &[&four_k, &only_30], HEVC, true, 60),
+            sz(1920, 1080)
+        );
     }
 }

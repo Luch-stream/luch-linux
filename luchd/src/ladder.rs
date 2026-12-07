@@ -53,6 +53,35 @@ pub fn build(
     out
 }
 
+/// The size of each rung's picture (display::rung_size): one for each codec on the GPU, its own decoder's, and one for
+/// H.264 on the CPU (no raise to the receiver's `output`, at most 1920x1080). A show that steps down to another
+/// codec starts it at that codec's size.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Sizes {
+    pub gpu: Vec<(&'static str, crate::display::Size)>,
+    pub cpu: crate::display::Size,
+}
+
+impl Sizes {
+    /// A codec's size on the GPU (1920x1080 for one not sized).
+    pub fn gpu_size(&self, codec: &str) -> crate::display::Size {
+        self.gpu
+            .iter()
+            .find(|(c, _)| *c == codec)
+            .map(|(_, s)| *s)
+            .unwrap_or_default()
+    }
+
+    /// The size of `rung`.
+    pub fn of(&self, rung: Rung) -> crate::display::Size {
+        if rung.gpu {
+            self.gpu_size(rung.codec)
+        } else {
+            self.cpu
+        }
+    }
+}
+
 /// The codecs a show's picture may step down to: those every receiver of it shows (`welcomes`: the target's and
 /// a group's members' that show the picture; luch_proto::session::shows) at the show's size (`fits`: its decoder's
 /// largest picture takes it), the most compact first.
@@ -310,6 +339,27 @@ mod tests {
 
     fn r(codec: &'static str, gpu: bool) -> Rung {
         Rung { codec, gpu }
+    }
+
+    #[test]
+    fn each_rung_has_its_own_size() {
+        use crate::display::Size;
+        let uhd = Size {
+            width: 3840,
+            height: 2160,
+        };
+        let sizes = Sizes {
+            gpu: vec![(HEVC, uhd), (AVC, Size::default())],
+            cpu: Size {
+                width: 1280,
+                height: 720,
+            },
+        };
+        assert_eq!(sizes.of(r(HEVC, GPU)), uhd);
+        assert_eq!(sizes.of(r(AVC, GPU)), Size::default());
+        assert_eq!(sizes.of(r(AVC, CPU)).width, 1280);
+        // A codec not sized: 1920x1080.
+        assert_eq!(sizes.of(r(AV1, GPU)), Size::default());
     }
 
     #[test]

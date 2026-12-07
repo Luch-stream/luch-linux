@@ -3846,31 +3846,26 @@ async fn start_mirror(
             .unwrap_or_default()
     };
     let codec = p::session::pick_codec(&welcome, &chosen, &encoders);
-    let size = if requested != (0, 0) {
-        display::Size {
+    // How the picture is sized (display::rung_size): each rung of its ladder for its own codec, below.
+    let aim = if requested != (0, 0) {
+        display::Aim::Requested(display::Size {
             width: requested.0,
             height: requested.1,
-        }
-    } else if std::env::var("LUCH_SIZE")
+        })
+    } else if let Some(v) = std::env::var("LUCH_SIZE")
         .ok()
-        .is_some_and(|v| !v.trim().is_empty())
+        .filter(|v| !v.trim().is_empty())
     {
-        let (width, height) = mirror::session_size(
-            std::env::var("LUCH_SIZE").ok().as_deref(),
-            welcome["max"].as_str(),
-        );
-        display::Size { width, height }
+        display::Aim::Env(v)
     } else if source == ashpd::desktop::screencast::SourceType::VIRTUAL {
-        display::native_size(&welcome).unwrap_or_default()
+        display::Aim::Virtual
     } else {
         // The receiver's own screen (a Retina iPad is 2388x1668, not 1920x1080), capped by its decoder, at the shape
         // of the screen shown here and never more pixels than it has: bars only for the shape.
-        let screen = display::receiver_box(&welcome, codec, mirror::FPS).unwrap_or_default();
-        let shown = match source {
+        display::Aim::Shown(match source {
             ashpd::desktop::screencast::SourceType::WINDOW => None,
             _ => display::biggest_monitor().await.map(|m| m.0),
-        };
-        display::show_size(shown, screen)
+        })
     };
     let ws = c.media.clone();
     // Sound only always carries sound, whatever the person chose for mirroring.
@@ -3929,8 +3924,9 @@ async fn start_mirror(
         None => codec,
     };
     // The codecs the picture may step down to when its encoder refuses at the start (ladder.rs): what the target
-    // and every member that shows the picture show, at its size.
-    let shows = {
+    // and every member that shows the picture show. Each rung is sized for its own codec, for all of them (the
+    // smallest), and H.264 on the processor at most 1080p (display::rung_size).
+    let (shows, sizes) = {
         let s = st.lock().await;
         let mut shown: Vec<&Value> = vec![&welcome];
         shown.extend(
@@ -3940,15 +3936,26 @@ async fn start_mirror(
                 .filter(|m| m.who.video())
                 .map(|m| s.welcomes.get(&m.who.id).unwrap_or(&Value::Null)),
         );
+        let sizes = ladder::Sizes {
+            gpu: p::session::CODECS
+                .into_iter()
+                .map(|m| (m, display::rung_size(&aim, &shown, m, true, mirror::FPS)))
+                .collect(),
+            cpu: display::rung_size(&aim, &shown, p::session::AVC, false, mirror::FPS),
+        };
         // A decoder's largest picture (hw.video[codec].max) is for either way round.
-        let (long, short) = (size.width.max(size.height), size.width.min(size.height));
-        ladder::shown_by(&shown, |w, m| {
+        let shows = ladder::shown_by(&shown, |w, m| {
+            let size = sizes.gpu_size(m);
+            let (long, short) = (size.width.max(size.height), size.width.min(size.height));
             w["hw"]["video"][m]["max"]
                 .as_str()
-                .and_then(p::session::parse_size)
+                .and_then(display::dims)
                 .is_none_or(|(a, b)| a.max(b) >= long && a.min(b) >= short)
-        })
+        });
+        (shows, sizes)
     };
+    // The first rung's size; mirror::run sizes each rung it climbs to from `sizes`.
+    let size = sizes.gpu_size(codec);
     // The sound is one stream too: in a format every receiver with sound plays (PCM for the iOS app, which has no
     // Opus), with copies of earlier frames when all of them read them. One that plays none of it goes without sound,
     // and says so here; AirPlay speakers take it before it is encoded and have no say (limits::agree_group).
@@ -4011,6 +4018,8 @@ async fn start_mirror(
         sink: None,
         kbps: 0,
         size,
+        // A virtual monitor is made once at its size: every rung shows it as it is.
+        sizes: (aim != display::Aim::Virtual).then_some(sizes),
         niri_virtual,
         mirror169,
         audio,
@@ -4278,6 +4287,7 @@ async fn start_cast_mirror(
         kms,
         codec: started.codec.unwrap_or(p::session::AVC),
         shows: Vec::new(),
+        sizes: None,
         niri_virtual,
         mirror169,
         ws: None,
@@ -4953,6 +4963,7 @@ async fn start_airplay_screen(
         kms,
         codec,
         shows: Vec::new(),
+        sizes: None,
         ws: Some(ws),
         size,
         niri_virtual,
@@ -5097,6 +5108,7 @@ async fn start_airplay_group(
         kms: false,
         codec: p::session::AVC,
         shows: Vec::new(),
+        sizes: None,
         ws: Some(ws),
         size: display::Size::default(),
         niri_virtual: false,
@@ -5564,6 +5576,7 @@ impl MiracastShow {
             kms,
             codec: opened.codec(),
             shows: Vec::new(),
+            sizes: None,
             niri_virtual: source == "virtual" && mirror::niri_virtual_available(),
             mirror169: source == "fast169",
             ws: None,
