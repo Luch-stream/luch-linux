@@ -1,5 +1,6 @@
 // Luch for the Plasma panel: the icon sits in the system tray; a click opens a popup with the receivers on the
-// network and what to show on each. It talks to luchd through luchctl (from the Luch Flatpak).
+// network and what to show on each. It talks to luchd through luchctl, found by contents/code/luchctl.sh however Luch
+// was installed (install.sh, a package or the Flatpak); without Luch it offers to install it.
 import QtQuick
 import QtQuick.Layouts
 import org.kde.plasma.plasmoid
@@ -13,7 +14,15 @@ PlasmoidItem {
 
     readonly property bool ru: Qt.locale().name.indexOf("ru") === 0
     function tr(en, ruText) { return ru ? ruText : en }
-    readonly property string ctl: "flatpak run --command=luchctl toxblh.luch.Luch "
+    readonly property string ctl: "sh '" + Qt.resolvedUrl("../code/luchctl.sh").toString().replace(/^file:\/\//, "") + "' "
+    // luchctl.sh said no Luch is installed: the popup offers the install instead of the receivers.
+    readonly property bool notInstalled: error.indexOf("luch-widget: no-luch") >= 0
+    property bool installing: false
+    function install() {
+        installing = true
+        exec.run(ctl + "--install", (code, out) => { installing = false; if (code !== 0) root.error = out.trim(); refresh() })
+    }
+    function startDaemon() { exec.run(ctl + "--start", () => refresh()) }
 
     property var receivers: []
     property string error: ""
@@ -306,12 +315,32 @@ PlasmoidItem {
                 anchors.centerIn: parent
                 width: parent.width - Kirigami.Units.gridUnit * 2
                 visible: list.count === 0
-                iconName: root.error !== "" ? "dialog-error" : "network-wireless"
-                text: root.error !== "" ? root.tr("Luch is not running", "Луч не запущен")
-                                         : root.tr("No receivers found", "Приёмники не найдены")
-                explanation: root.error !== "" ? root.error
+                iconName: root.notInstalled ? "download" : root.error !== "" ? "dialog-error" : "network-wireless"
+                text: root.notInstalled ? root.tr("Luch is not installed", "Луч не установлен")
+                    : root.error !== "" ? root.tr("Luch is not running", "Луч не запущен")
+                                        : root.tr("No receivers found", "Приёмники не найдены")
+                explanation: root.notInstalled
+                    ? root.tr("The widget needs Luch on this computer. The install opens in a terminal and asks for the password once.",
+                              "Виджету нужен Луч на этом компьютере. Установка откроется в терминале и один раз спросит пароль.")
+                    : root.error !== "" ? root.error
                     : root.tr("Open the Luch app on the TV, projector or phone in the same network.",
                               "Откройте приложение Луч на ТВ, проекторе или телефоне в той же сети.")
+                helpfulAction: root.notInstalled
+                    ? installAction
+                    : root.error !== "" ? startAction : null
+                Kirigami.Action {
+                    id: installAction
+                    icon.name: "download"
+                    enabled: !root.installing
+                    text: root.installing ? root.tr("Installing…", "Устанавливаем…") : root.tr("Install Luch", "Установить Луч")
+                    onTriggered: root.install()
+                }
+                Kirigami.Action {
+                    id: startAction
+                    icon.name: "media-playback-start"
+                    text: root.tr("Start Luch", "Запустить Луч")
+                    onTriggered: root.startDaemon()
+                }
             }
         }
     }

@@ -91,6 +91,9 @@ jobs:
             nm "target/release/$b" | grep -q ff_libx264_encoder || { echo "$b has no libx264"; exit 1; }
           done
 
+      - name: The KDE widget finds Luch however it was installed
+        run: sh packaging/flatpak/deck/plasmoid/test-luchctl.sh
+
       - name: Package
         run: |
           name=luch-linux-${GITHUB_REF_NAME//\//-}-x86_64
@@ -104,6 +107,10 @@ jobs:
           sed -n 's/^version = "\(.*\)"/\1/p' luchd/Cargo.toml | head -1 > "$name/VERSION"
           (cd gnome-extension/luch@toxblh.github.io && zip -qr "$GITHUB_WORKSPACE/luch@toxblh.github.io.shell-extension.zip" .)
           cp "luch@toxblh.github.io.shell-extension.zip" "$name/"
+          # The KDE Plasma widget on its own: "Install Widget From Local File…" or kpackagetool6 -i; it finds Luch or
+          # offers to install it (packaging/flatpak/deck/plasmoid).
+          (cd packaging/flatpak/deck/plasmoid && zip -qr "$GITHUB_WORKSPACE/luch-kde-plasmoid.plasmoid" metadata.json contents)
+          cp luch-kde-plasmoid.plasmoid "$name/"
           tar czf "$name.tar.gz" "$name"
           # luchd and the one-line install check the download against it (luchd/src/update.rs, install.sh).
           sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
@@ -117,6 +124,7 @@ jobs:
             ${{ env.PKG }}.sha256
             install.sh
             luch@toxblh.github.io.shell-extension.zip
+            luch-kde-plasmoid.plasmoid
 
       - name: Release
         if: startsWith(github.ref, 'refs/tags/v')
@@ -125,7 +133,7 @@ jobs:
         run: |
           gh release create "$GITHUB_REF_NAME" --generate-notes 2>/dev/null || true
           gh release upload "$GITHUB_REF_NAME" "$PKG" "$PKG.sha256" install.sh \
-            "luch@toxblh.github.io.shell-extension.zip" --clobber
+            "luch@toxblh.github.io.shell-extension.zip" luch-kde-plasmoid.plasmoid --clobber
 
   # The one-line install on fresh distributions, as a user with sudo, then luchd updating itself to a newer fake
   # release (contrib/tests/install-test.sh).
