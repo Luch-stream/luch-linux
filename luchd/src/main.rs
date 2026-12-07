@@ -3865,7 +3865,7 @@ async fn start_mirror(
     } else {
         // The receiver's own screen (a Retina iPad is 2388x1668, not 1920x1080), capped by its decoder, at the shape
         // of the screen shown here and never more pixels than it has: bars only for the shape.
-        let screen = display::receiver_box(&welcome, codec).unwrap_or_default();
+        let screen = display::receiver_box(&welcome, codec, mirror::FPS).unwrap_or_default();
         let shown = match source {
             ashpd::desktop::screencast::SourceType::WINDOW => None,
             _ => display::biggest_monitor().await.map(|m| m.0),

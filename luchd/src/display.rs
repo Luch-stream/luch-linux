@@ -47,8 +47,8 @@ pub fn show_size(source: Option<Size>, screen: Size) -> Size {
 }
 
 /// The receiver's screen, capped by what its decoder takes for `codec` (hw.video[codec].max), as a show's box.
-pub fn receiver_box(welcome: &Value, codec: &str) -> Option<Size> {
-    let mut screen = native_size(welcome)?;
+pub fn receiver_box(welcome: &Value, codec: &str, fps: u32) -> Option<Size> {
+    let mut screen = screen_size(welcome, codec, fps)?;
     // PROTOCOL.md 4a: until it says how it is turned, a phone or tablet is on its side. The welcome has how its own
     // screens stood, upright for a phone often held sideways to watch.
     let handheld = matches!(
@@ -246,14 +246,57 @@ pub fn virtual_scale(welcome: &Value) -> f64 {
     }
 }
 
+/// The size to aim a picture for `codec` at `fps` at: the mode the receiver's screen really runs at (`output`, PROTOCOL.md
+/// 5) when that is bigger than `current` in the same shape and its decoder says it takes that size at that rate (a TV
+/// that draws its menus at 1920x1080 on a 3840x2160 panel shows a video plane in 4K); otherwise native_size, as for
+/// receivers that do not send `output`.
+pub fn screen_size(welcome: &Value, codec: &str, fps: u32) -> Option<Size> {
+    let current = native_size(welcome)?;
+    let output = welcome["hw"]["display"]["output"]
+        .as_str()
+        .and_then(mode_size)
+        .filter(|o| o.width > current.width && o.height > current.height)
+        // The same shape within a percent: a mode of another shape would put bars into the picture.
+        .filter(|o| {
+            let (a, b) = (
+                u64::from(o.width) * u64::from(current.height),
+                u64::from(o.height) * u64::from(current.width),
+            );
+            a.abs_diff(b) * 100 <= a
+        })
+        .filter(|o| decodes(&welcome["hw"]["video"][codec], *o, fps));
+    Some(output.unwrap_or(current))
+}
+
+/// Whether a receiver's hardware decoder (hw.video[codec]) says it takes `size` at `fps`: within its `max` either
+/// way round, and above 1080p its `2160p60` (or `2160p30` up to 30 frames) is true. A decoder that does not say
+/// is not taken to.
+fn decodes(decoder: &Value, size: Size, fps: u32) -> bool {
+    let (long, short) = (size.width.max(size.height), size.width.min(size.height));
+    let fits = decoder["max"]
+        .as_str()
+        .and_then(|m| m.split_once('x'))
+        .and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?)))
+        .is_some_and(|(w, h)| w.max(h) >= long && w.min(h) >= short);
+    let rate = match (u64::from(long) * u64::from(short) > 1920 * 1088, fps > 30) {
+        (true, true) => "2160p60",
+        (true, false) => "2160p30",
+        (false, true) => "1080p60",
+        (false, false) => return fits,
+    };
+    fits && decoder[rate] == true
+}
+
+/// "WxH@Hz" (or "WxH") as a size.
+fn mode_size(mode: &str) -> Option<Size> {
+    let (w, h) = mode.split('@').next()?.split_once('x')?;
+    Size::new(w.parse().ok()?, h.parse().ok()?)
+}
+
 pub fn native_size(welcome: &Value) -> Option<Size> {
     let display = &welcome["hw"]["display"];
     // Android reports the size that already includes the current rotation; physical modes do not.
-    if let Some(size) = display["current"].as_str().and_then(|s| {
-        let resolution = s.split('@').next()?;
-        let (w, h) = resolution.split_once('x')?;
-        Size::new(w.parse().ok()?, h.parse().ok()?)
-    }) {
+    if let Some(size) = display["current"].as_str().and_then(mode_size) {
         return Some(size);
     }
     if let Some(size) = display["width"]
@@ -266,11 +309,7 @@ pub fn native_size(welcome: &Value) -> Option<Size> {
     display["modes"]
         .as_array()?
         .iter()
-        .filter_map(|mode| {
-            let resolution = mode.as_str()?.split('@').next()?;
-            let (w, h) = resolution.split_once('x')?;
-            Size::new(w.parse().ok()?, h.parse().ok()?)
-        })
+        .filter_map(|mode| mode_size(mode.as_str()?))
         .max_by_key(|s| u64::from(s.width) * u64::from(s.height))
 }
 
@@ -752,15 +791,19 @@ mod tests {
         );
         let w = serde_json::json!({"hw": {"display": {"current": "2388x1668@120"},
             "video": {"video/avc": {"max": "4096x2304"}, "video/hevc": {"max": "1920x1080"}}}});
-        assert_eq!(receiver_box(&w, "video/avc"), Some(ipad));
+        assert_eq!(receiver_box(&w, "video/avc", 60), Some(ipad));
         assert_eq!(
-            receiver_box(&w, "video/hevc"),
+            receiver_box(&w, "video/hevc", 60),
             Some(Size {
                 width: 1546,
                 height: 1080
             })
         );
-        assert_eq!(receiver_box(&w, "video/av01"), Some(ipad), "no max given");
+        assert_eq!(
+            receiver_box(&w, "video/av01", 60),
+            Some(ipad),
+            "no max given"
+        );
     }
 
     #[test]
@@ -791,6 +834,50 @@ mod tests {
         assert_eq!(kscreen_biggest(&json!({"outputs": []})), None);
     }
 
+    /// A Horizon 20 Pro: menus at 1920x1080 on a 3840x2160 panel (PROTOCOL.md 5, `output`).
+    fn horizon(video: Value) -> Value {
+        json!({"hw": {"display": {"type": "tv", "current": "1920x1080@60", "output": "3840x2160@60",
+            "modes": ["3840x2160@60"]}, "video": video}})
+    }
+
+    #[test]
+    fn a_tv_showing_4k_gets_4k_when_its_decoder_takes_it() {
+        let uhd = Size {
+            width: 3840,
+            height: 2160,
+        };
+        let fhd = Size::default();
+        let both =
+            horizon(json!({"video/hevc": {"max": "4096x2304", "2160p30": true, "2160p60": true}}));
+        assert_eq!(screen_size(&both, "video/hevc", 60), Some(uhd));
+        assert_eq!(receiver_box(&both, "video/hevc", 60), Some(uhd));
+        // 4K only at 30: the picture keeps its 60 frames at the menus' size.
+        let slow =
+            horizon(json!({"video/hevc": {"max": "4096x2304", "2160p30": true, "2160p60": false}}));
+        assert_eq!(screen_size(&slow, "video/hevc", 60), Some(fhd));
+        assert_eq!(screen_size(&slow, "video/hevc", 30), Some(uhd));
+        // No hardware decoder known for the codec: nothing says 4K plays.
+        assert_eq!(screen_size(&both, "video/avc", 60), Some(fhd));
+        // An older receiver: no output, its current as before.
+        let old = json!({"hw": {"display": {"type": "tv", "current": "1920x1080@60", "modes": ["3840x2160@60"]},
+            "video": {"video/hevc": {"max": "4096x2304", "2160p60": true}}}});
+        assert_eq!(screen_size(&old, "video/hevc", 60), Some(fhd));
+        // Another shape than current (a mode that does not match the picture): current.
+        let odd = json!({"hw": {"display": {"current": "1920x1080@60", "output": "4096x2160@60"},
+            "video": {"video/hevc": {"max": "4096x2304", "2160p60": true}}}});
+        assert_eq!(screen_size(&odd, "video/hevc", 60), Some(fhd));
+        // A phone held upright that draws below its panel: the panel, then on its side as before.
+        let phone = json!({"hw": {"display": {"type": "phone", "current": "1008x2244@120", "output": "1344x2992@120"},
+            "video": {"video/hevc": {"max": "4096x4096", "2160p60": true}}}});
+        assert_eq!(
+            receiver_box(&phone, "video/hevc", 60),
+            Some(Size {
+                width: 2992,
+                height: 1344
+            })
+        );
+    }
+
     #[test]
     fn a_phone_is_taken_to_be_on_its_side() {
         let on_its_side = Size {
@@ -798,11 +885,11 @@ mod tests {
             height: 1220,
         };
         let phone = json!({"hw": {"display": {"type": "phone", "current": "1220x2712@120"}}});
-        assert_eq!(receiver_box(&phone, "video/avc"), Some(on_its_side));
+        assert_eq!(receiver_box(&phone, "video/avc", 60), Some(on_its_side));
         // A screen of any other kind is taken as it says.
         let wall = json!({"hw": {"display": {"type": "tv", "current": "1080x1920@60"}}});
         assert_eq!(
-            receiver_box(&wall, "video/avc").map(|s| s.width),
+            receiver_box(&wall, "video/avc", 60).map(|s| s.width),
             Some(1080)
         );
     }
