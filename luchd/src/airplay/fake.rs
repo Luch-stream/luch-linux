@@ -130,6 +130,8 @@ pub struct Log {
     pub setup_video: Option<Plist>,
     pub codec_packets: Vec<([u8; 128], Vec<u8>)>,
     pub frames: Vec<([u8; 128], Vec<u8>)>,
+    /// How many frames had come when each RECORD came: a session's frames are those after its RECORD.
+    pub frames_at_record: Vec<usize>,
     pub heartbeats: u32,
     pub bad_frames: Vec<String>,
     /// The play queue's commands, opened, and the link's bytes as the TV fetched them (status, body).
@@ -245,11 +247,14 @@ impl Conn {
                 plain.drain(..used);
                 let (method, target) = m.method();
                 let (method, target) = (method.to_string(), target.to_string());
-                self.log
-                    .lock()
-                    .unwrap()
-                    .requests
-                    .push(format!("{method} {target}"));
+                {
+                    let mut l = self.log.lock().unwrap();
+                    l.requests.push(format!("{method} {target}"));
+                    if method == "RECORD" {
+                        let n = l.frames.len();
+                        l.frames_at_record.push(n);
+                    }
+                }
                 if (method.as_str(), target.as_str()) == ("POST", "/feedback") {
                     feedbacks += 1;
                     let mut l = self.log.lock().unwrap();

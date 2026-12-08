@@ -12,3 +12,9 @@ luch-proto = { path = "luch-proto" }
 opt-level = 3
 [profile.dev.package.rxing]
 opt-level = 3
+# The receiver's playout (its time stretch and concealment) keeps real time only optimised: unoptimised a 5 ms frame
+# took up to 3 ms to make, so the tests that play sound by the wall clock (luch-recv's loopback.rs, luchd's
+# sound_path) ran dry and crackled, and the playout's own replays took hours (a test run seemed to hang). The debug
+# assertions stay.
+[profile.dev.package.luch-recv]
+opt-level = 3

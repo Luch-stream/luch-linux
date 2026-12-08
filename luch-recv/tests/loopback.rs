@@ -546,6 +546,116 @@ fn opus_of(packets: u32, ms: u32) -> Vec<(Vec<u8>, bool)> {
     ))
 }
 
+// ---------- the machine's time ----------
+
+/// The most a test machine may stall and its take still be judged for what only time spoils.
+const KEPT: Duration = Duration::from_millis(5);
+
+/// The test's sender, sending every `period` by the wall clock, and how well this machine let it and the receiver
+/// keep that time: the sender's ticks (how late each came) and a thread of its own that sleeps 1 ms at a time for as
+/// long as the take lasts (the receiver's threads wait for the same processors). On a machine that stalled more than
+/// `KEPT` (a test machine busy with other work, an unoptimised build) packets reach the playout in bursts no network
+/// of the test's made: a frame concealed or stretched, a longer wait, are then the machine's and not judged. What
+/// does not depend on time (the sound decoded, the losses counted, frames repaired from their copies) always is.
+struct Pace {
+    period: Duration,
+    /// Made at the first tick: made before the test's media were (an encoder run between), its first tick was late
+    /// by that, not by the machine.
+    every: Option<tokio::time::Interval>,
+    late: Duration,
+    probe: Arc<std::sync::atomic::AtomicU64>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Pace {
+    fn every(period: Duration) -> Pace {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        let (probe, stop) = (
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (p, s) = (probe.clone(), stop.clone());
+        std::thread::spawn(move || {
+            while !s.load(Ordering::Relaxed) {
+                let t = std::time::Instant::now();
+                std::thread::sleep(Duration::from_millis(1));
+                let over = t.elapsed().saturating_sub(Duration::from_millis(1));
+                p.fetch_max(over.as_micros() as u64, Ordering::Relaxed);
+            }
+        });
+        Pace {
+            period,
+            every: None,
+            late: Duration::ZERO,
+            probe,
+            stop,
+        }
+    }
+
+    async fn tick(&mut self) {
+        let period = self.period;
+        let every = self
+            .every
+            .get_or_insert_with(|| tokio::time::interval(period));
+        let due = every.tick().await;
+        self.late = self.late.max(due.elapsed());
+    }
+
+    /// The longest stall seen so far.
+    fn worst(&self) -> Duration {
+        let probe = self.probe.load(std::sync::atomic::Ordering::Relaxed);
+        self.late.max(Duration::from_micros(probe))
+    }
+
+    /// Whether the machine kept time, said either way (`note`).
+    fn kept(&self) -> bool {
+        let worst = self.worst();
+        if worst > KEPT {
+            note(&format!(
+                "the machine stalled up to {worst:?} (the sender {:?}): timing not judged",
+                self.late
+            ));
+        } else {
+            note(&format!(
+                "the machine kept time within {worst:?}: timing judged"
+            ));
+        }
+        worst <= KEPT
+    }
+}
+
+/// A line on the test's own stderr, past libtest's capture: seen for a test that passes too (CI's log).
+fn note(line: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "[loopback] {line}");
+}
+
+/// A take that is judged for timing only when the machine kept time (it says whether it was). Once here; with
+/// LUCH_STRICT_TIMING=1 (CI) up to three times, and a failure when the machine kept time in none of them: there the
+/// timing must be judged, not skipped without a word.
+async fn timed<F: std::future::Future<Output = bool>>(name: &str, take: impl Fn() -> F) {
+    let strict = std::env::var("LUCH_STRICT_TIMING").is_ok_and(|v| v == "1");
+    let takes = if strict { 3 } else { 1 };
+    for n in 1..=takes {
+        if take().await {
+            return;
+        }
+        note(&format!(
+            "{name}: take {n} of {takes} not judged for timing"
+        ));
+    }
+    assert!(
+        !strict,
+        "{name}: the machine never kept time in {takes} takes (LUCH_STRICT_TIMING=1)"
+    );
+}
+
+impl Drop for Pace {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Stats until one says `ok`, at most 10 s.
 async fn stats_until(c: &mut Channel, ok: impl Fn(&Value) -> bool) -> Value {
     timeout(Duration::from_secs(10), async {
@@ -744,6 +854,10 @@ async fn a_lost_sound_frame_is_played_from_its_copy() {
     if !has(&["opusenc", "opusdec"]) {
         return;
     }
+    timed("a lost frame from its copy", a_lost_sound_frame_take).await;
+}
+
+async fn a_lost_sound_frame_take() -> bool {
     let mut tv = tv_full(None, false, true).await;
     let me = Laptop::new();
     let mut c = pair(&mut tv, &me).await;
@@ -758,7 +872,7 @@ async fn a_lost_sound_frame_is_played_from_its_copy() {
     let mut audio = Media::new(&ready, "audio_port");
     audio.send(KIND_AUDIO, F_CONFIG, &wire::opus_head());
     let mut copies = red::Sent::new(5);
-    let mut every = tokio::time::interval(Duration::from_millis(5));
+    let mut every = Pace::every(Duration::from_millis(5));
     let mut lost = 0;
     for (i, (p, _)) in opus(600).iter().enumerate() {
         every.tick().await;
@@ -773,13 +887,20 @@ async fn a_lost_sound_frame_is_played_from_its_copy() {
     eprintln!("stats: {s}");
     let a = &s["audio"];
     let n = |k: &str| a[k].as_u64().unwrap();
-    // The first loss may come before the sound starts (it is measured for 300 ms first).
+    // Judged only when the machine kept time (else tried again under LUCH_STRICT_TIMING): a stall longer than the
+    // copies reach back (a sender late by tens of ms) has a frame's turn come before its copy, which is then concealed.
+    if !every.kept() {
+        return false;
+    }
+    // Most, and all but the first: it may come before the sound starts (it is measured for 300 ms first).
+    assert!(n("repaired") * 10 >= lost * 8, "{s}");
     assert!(n("repaired") >= lost - 1, "{s}");
     // Nothing concealed but the stream's end (up to 90 ms, before it fades out). The sound may be stretched by a
     // period while the lost frame's turn comes before the packet with its copy (that frame is then repaired, not
     // concealed): no more than once a loss. (Before December 2026 nothing was stretched, and 40 ms concealed.)
     assert!(n("plc") - n("stretched") <= 18 * n("underruns"), "{s}");
     assert!(n("stretched") <= lost, "{s}");
+    true
 }
 
 /// 20 ms Opus packets of a 997 Hz tone, as a Mac sends them (`frame_ms` 20), played by the model card in real
@@ -790,6 +911,10 @@ async fn twenty_ms_opus_packets_are_played_whole() {
     if !has(&["opusenc", "opusdec"]) {
         return;
     }
+    timed("20 ms Opus packets", twenty_ms_take).await;
+}
+
+async fn twenty_ms_take() -> bool {
     let mut tv = tv_full(None, false, true).await;
     let me = Laptop::new();
     let mut c = pair(&mut tv, &me).await;
@@ -806,7 +931,7 @@ async fn twenty_ms_opus_packets_are_played_whole() {
          appsink name=out sync=false",
     );
     assert!(sound.len() >= 200);
-    let mut every = tokio::time::interval(Duration::from_millis(20));
+    let mut every = Pace::every(Duration::from_millis(20));
     for (p, _) in &sound {
         every.tick().await;
         audio.send(KIND_AUDIO, 0, p);
@@ -816,11 +941,8 @@ async fn twenty_ms_opus_packets_are_played_whole() {
     let a = &s["audio"];
     let n = |k: &str| a[k].as_u64().unwrap();
     assert_eq!(s["lost"], 0, "{s}");
-    assert_eq!(
-        (n("plc"), n("late"), n("resyncs"), n("underruns")),
-        (0, 0, 0, 0),
-        "{s}"
-    );
+    // Decoded whole: a 20 ms packet decoded into 5 ms failed and was concealed, every one of them.
+    assert!(n("plc") * 10 < sound.len() as u64, "{s}");
     // The card's file so far, 16-bit stereo after a 44-byte header: the tone up to 100 ms before the end.
     let bytes = std::fs::read(tv.dir.join("played.wav")).unwrap();
     let left: Vec<f64> = bytes[44..]
@@ -840,7 +962,16 @@ async fn twenty_ms_opus_packets_are_played_whole() {
     );
     eprintln!("played: {}", r.summary());
     assert!(r.seconds > 2.0, "{}", r.summary());
+    if !every.kept() {
+        return false;
+    }
+    assert_eq!(
+        (n("plc"), n("late"), n("resyncs"), n("underruns")),
+        (0, 0, 0, 0),
+        "{s}"
+    );
     assert!(r.events.is_empty(), "{}", r.summary());
+    true
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -848,6 +979,10 @@ async fn sound_only_plays_and_now_playing_is_shown() {
     if !has(&["opusenc", "opusdec"]) {
         return;
     }
+    timed("sound only", sound_only_take).await;
+}
+
+async fn sound_only_take() -> bool {
     let mut tv = tv(None).await;
     let me = Laptop::new();
     let mut c = pair(&mut tv, &me).await;
@@ -861,14 +996,13 @@ async fn sound_only_plays_and_now_playing_is_shown() {
     c.send(json!({"t": "now_playing", "title": "Song", "artist": "Band", "app": "Spotify", "state": "playing"}))
         .await;
     // In real time, as a sender sends: the playout follows the sender's clock.
-    let mut every = tokio::time::interval(Duration::from_millis(5));
+    let mut every = Pace::every(Duration::from_millis(5));
     for (p, _) in opus(400) {
         every.tick().await;
         audio.send(KIND_AUDIO, 0, &p);
     }
     let s = stats_until(&mut c, |s| s["audio_decoded"].as_u64() > Some(50)).await;
     assert_eq!(s["lost"], 0, "{s}");
-    assert!(s["audio_latency_ms"].as_u64().unwrap() <= 40, "{s}");
     assert!(tv
         .person
         .told
@@ -876,12 +1010,22 @@ async fn sound_only_plays_and_now_playing_is_shown() {
         .unwrap()
         .iter()
         .any(|t| t == "Song | Band (Spotify)"));
+    if !every.kept() {
+        return false;
+    }
+    assert!(s["audio_latency_ms"].as_u64().unwrap() <= 40, "{s}");
+    true
 }
 
 /// Raw PCM sound only: listed after Opus (first with --prefer-pcm), played without a decoder or OpusHead, and the
 /// frames that never came counted as lost (the playout conceals them: playout.rs's own tests).
 #[tokio::test(flavor = "multi_thread")]
 async fn raw_pcm_sound_plays_and_is_listed() {
+    timed("raw PCM", raw_pcm_take).await;
+}
+
+async fn raw_pcm_take() -> bool {
+    let mut kept = true;
     for prefer in [false, true] {
         let mut tv = tv_with(None, prefer).await;
         let me = Laptop::new();
@@ -910,7 +1054,7 @@ async fn raw_pcm_sound_plays_and_is_listed() {
             .await;
         let ready = c.until("ready").await;
         let mut audio = Media::new(&ready, "audio_port");
-        let mut every = tokio::time::interval(Duration::from_millis(5));
+        let mut every = Pace::every(Duration::from_millis(5));
         for n in 0..400u32 {
             every.tick().await;
             let frame: Vec<u8> = (0..960u32).map(|i| ((i + n) % 251) as u8).collect();
@@ -926,8 +1070,12 @@ async fn raw_pcm_sound_plays_and_is_listed() {
         .await;
         assert_eq!(s["decoder"], "pcm", "{s}");
         assert!(s["lost"].as_u64() <= Some(4), "{s}");
-        assert!(s["audio_latency_ms"].as_u64().unwrap() <= 40, "{s}");
+        kept &= every.kept();
+        if kept {
+            assert!(s["audio_latency_ms"].as_u64().unwrap() <= 40, "{s}");
+        }
     }
+    kept
 }
 
 impl Channel {

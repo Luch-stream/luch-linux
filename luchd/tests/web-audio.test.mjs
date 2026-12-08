@@ -187,12 +187,13 @@ function rng(seed) {
 // send up to that late (uniformly, never before the one before it), `per` frames a send, `netMs` on the way. `ms`:
 // the frames' length (start.audio.frame_ms), with the copies a sender puts in for it. `stalls`: a list of
 // [from, to] µs in which nothing gets through, what was held back coming at the end in a burst, 50 µs apart.
-// `watch(now, playout)` is called after each block.
+// `watch(now, playout)` is called after each block. `lossFrom`: nothing lost before this many seconds; `evenMs`: up to
+// that much more on the way, uniformly.
 function play(secs, {ppm = 0, loss = 0, jitterMs = 0, seed = 7, red = false, pairs = false, lateMs = 0, per = 1,
-                     netMs = 5, ms = 5, stalls = [], watch = () => {}} = {}) {
+                     netMs = 5, ms = 5, stalls = [], watch = () => {}, lossFrom = 0, evenMs = 0} = {}) {
   const {p, context} = playout();
   const rand = rng(seed), out = [], pending = [];
-  let burst = 0;
+  let burst = 0, lost = 0;
   const post = data => p.port.onmessage({data});
   if (ms !== 5) post({frameMs: ms});
   const frames = ms * 48, us = ms * 1000, backs = ms <= 5 ? [2, 4] : ms <= 10 ? [1, 2] : [1];
@@ -203,17 +204,18 @@ function play(secs, {ppm = 0, loss = 0, jitterMs = 0, seed = 7, red = false, pai
     while (nextSend <= now) {
       sentAt = lateMs ? Math.max(sentAt, nextSend + rand() * lateMs * 1000) : nextSend;
       for (let k = 0; k < per; k++) {
-        if (rand() >= loss) {
+        if (rand() >= loss || sentAt < lossFrom * 1e6) {
           const u = rand(), pareto = (Math.pow(1 - u, -1 / 3) - 1.5) / 0.866;  // α 3, mean 0, sd 1
           const held = pairs && seq % 2 === 0 ? sendEvery : 0;  // the first of a pair waits for the second
           let at = sentAt + held + k * 30 + Math.max(0, netMs * 1000 + pareto * jitterMs * 1000);
+          if (evenMs) at += rand() * evenMs * 1000;
           const stall = stalls.find(([from, to]) => at > from && sentAt < to);
           if (stall) {
             if (at < stall[1]) burst++;
             at = Math.max(at, stall[1] + netMs * 1000 + 50 * burst);
           } else burst = 0;
           pending.push({at, seq, pcm: tone(seq * frames, frames)});
-        }
+        } else lost++;
         seq++;
       }
       nextSend += sendEvery * per;
@@ -235,7 +237,7 @@ function play(secs, {ppm = 0, loss = 0, jitterMs = 0, seed = 7, red = false, pai
     out.push(...l);
     watch(now, p.playout);
   }
-  return {out, stats: p.playout.report()};
+  return {out, stats: p.playout.report(), lost};
 }
 
 function tone(from, n = 240) {
@@ -326,14 +328,41 @@ test('with copies, a lost frame is played from its copy: no crackle, and almost 
   assert.ok(stats.target_ms > plain.stats.target_ms + 9, 'the wait covers the nearest copy while losses come');
 });
 
-test('copies on a network that loses nothing change nothing: the same sound, the same stats', () => {
+// A network that starts losing while the sound plays, with a little Pareto jitter (luch-recv's
+// a_copy_on_its_way_is_waited_for_when_losses_begin): the frames right behind a lost one are here before its turn,
+// its copy a few ms after. The copy is waited for, not given up for a concealment and then dropped as late. Before,
+// with 1 ms of it, 4 of 13 were played from their copies; now 12 (14 with 2 ms: late ones too), the wait p99 25 to 28 ms.
+test('a copy on its way is waited for when losses begin', () => {
+  for (const jitterMs of [1, 2]) {
+    const net = {loss: 0.03, lossFrom: 5, jitterMs};
+    const {out, stats, lost} = play(8, {...net, red: true});
+    const line = `${jitterMs} ms: ${lost} lost, ${JSON.stringify(stats)}`;
+    assert.ok(lost > 10, line);
+    assert.ok(stats.repaired * 10 >= lost * 8, line);
+    assert.equal(stats.underruns, 0, line);
+    assert.ok(stats.audio_ms_p99 < 32, line);
+    assert.deepEqual(crackles(out).events, [], line);
+  }
+});
+
+// Copies on a network that loses nothing change nothing, but for a packet that comes after the one behind it: its
+// copy may still come, so it is waited for (stretched) instead of concealed and then dropped as late.
+test('copies on a network that loses nothing change nothing but a wait for a reordered packet', () => {
   for (const seed of [3, 7, 11]) {
     // The sender's timer late by up to 9 ms, a little jitter on the way, nothing lost.
     const net = {lateMs: 9, netMs: 0.3, jitterMs: 0.2, seed};
     const plain = play(20, net), red = play(20, {...net, red: true});
-    assert.equal(JSON.stringify(red.stats), JSON.stringify(plain.stats), `seed ${seed}`);
-    assert.equal(red.stats.repaired, 0);
-    assert.ok(red.out.every((v, i) => v === plain.out[i]), `seed ${seed}: the same sound`);
+    const line = `seed ${seed}: ${JSON.stringify(plain.stats)} ${JSON.stringify(red.stats)}`;
+    assert.equal(red.stats.repaired, 0, line);
+    if (plain.stats.late === 0) {
+      assert.equal(JSON.stringify(red.stats), JSON.stringify(plain.stats), line);
+      assert.ok(red.out.every((v, i) => v === plain.out[i]), `${line}: the same sound`);
+    } else {
+      assert.equal(red.stats.late, 0, line);
+      assert.equal(red.stats.stretched, plain.stats.late, line);
+      assert.equal(red.stats.plc, plain.stats.plc, line);
+      assert.deepEqual(crackles(red.out).events, [], line);
+    }
   }
 });
 

@@ -69,8 +69,11 @@ jobs:
 
       - name: Test
         # luch-kms builds its shaders on Mesa's llvmpipe: there, no GL context is a failure (LUCH_KMS_GL_REQUIRED).
+        # The sound tests that play by the wall clock are judged for timing here: a take the runner did not keep time
+        # in is tried again, and three without fail (luch-recv/tests/loopback.rs, `timed`).
         env:
           LUCH_KMS_GL_REQUIRED: "1"
+          LUCH_STRICT_TIMING: "1"
         run: cargo test --release --locked
 
       # luch-proto/protocol is luch-android's protocol/ (its JSON Schemas) at the commit SOURCE names: it must be that
@@ -157,6 +160,22 @@ jobs:
           gh release create "$GITHUB_REF_NAME" --generate-notes 2>/dev/null || true
           gh release upload "$GITHUB_REF_NAME" "$PKG" "$PKG.sha256" install.sh \
             "luch@toxblh.github.io.shell-extension.zip" luch-kde-plasmoid.plasmoid --clobber
+
+  # luch-recv's tests unoptimised as `cargo test` builds them: --release turns off the debug assertions and the
+  # overflow checks the playout's arithmetic is tested with (its own code is optimised there too, Cargo.toml).
+  recv-debug:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-base
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test luch-recv (debug)
+        run: cargo test --locked -p luch-recv
 
   # The one-line install on fresh distributions, as a user with sudo, then luchd updating itself to a newer fake
   # release (contrib/tests/install-test.sh).
