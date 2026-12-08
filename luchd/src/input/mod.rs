@@ -47,6 +47,16 @@ pub struct Input {
     /// The person's answer in this session, once given.
     answered: Option<Answer>,
     asking: bool,
+    /// The thread reading the socket: `end` waits for it.
+    reader: Option<std::thread::JoinHandle<()>>,
+}
+
+/// What a session's input hands on to the next rung's when an encoder breaks mid-show (ladder.rs): the person's
+/// answer, or a question still on the screen.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Carry {
+    pub answered: Option<Answer>,
+    pub asking: bool,
 }
 
 /// What to do with an `input_request`.
@@ -87,7 +97,7 @@ impl Input {
         let (tx, rx) = mpsc::channel::<wire::Packet>(64);
         let (attach, attached) = mpsc::unbounded_channel();
         let st = stop.clone();
-        std::thread::Builder::new()
+        let reader = std::thread::Builder::new()
             .name("luch-input".into())
             .spawn(move || {
                 let mut buf = [0u8; 2048];
@@ -163,7 +173,30 @@ impl Input {
             attach,
             answered: None,
             asking: false,
+            reader: Some(reader),
         })
+    }
+
+    /// Ends this input for the next rung's (a mid-show handover): waits until its thread no longer reads the socket,
+    /// as two readers of one socket would each take datagrams meant for the other, and says what goes on.
+    pub async fn end(mut self) -> Carry {
+        let carry = Carry {
+            answered: self.answered,
+            asking: self.asking,
+        };
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(r) = self.reader.take() {
+            // Within its read timeout (100 ms).
+            let _ = tokio::task::spawn_blocking(move || r.join()).await;
+        }
+        carry
+    }
+
+    /// The input of the rung before goes on here: its answer is given again, under this input's token, for the
+    /// receiver (it takes the newest grant); a question still open is answered here when it comes, not asked twice.
+    pub fn take_over(&mut self, c: Carry) -> Option<Value> {
+        self.asking = c.asking && c.answered.is_none();
+        c.answered.map(|a| self.answer(a))
     }
 
     pub fn can_inject(&self) -> bool {

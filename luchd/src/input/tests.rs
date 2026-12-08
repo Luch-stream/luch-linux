@@ -679,3 +679,75 @@ fn an_ipad_pencil_comes_draws_lifts_and_leaves() {
         ]
     );
 }
+
+/// A rung that takes over mid-show (ladder.rs) makes the session's input again: the person's answer goes with it, so a
+/// grant for this session alone is not lost. The receiver gets the grant again under the new input's token (it takes
+/// the newest), and the old input lets go of the socket before the new one reads it.
+#[tokio::test]
+async fn the_answer_goes_on_to_the_next_rungs_input() {
+    use super::{Carry, Step};
+    let geo = Geometry::alone(1920.0, 1080.0);
+    let (video, _rx) = flow();
+    let mut old = Input::start(
+        &video,
+        Injector::new(None, true, geo),
+        Default::default(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(old.request(), Step::Ask);
+    let first = old.answer(Answer::Once);
+    let carry = old.end().await;
+    assert_eq!(
+        carry,
+        Carry {
+            answered: Some(Answer::Once),
+            asking: false
+        }
+    );
+
+    let mut next = Input::start(
+        &video,
+        Injector::new(None, true, geo),
+        Default::default(),
+        None,
+    )
+    .unwrap();
+    let again = next.take_over(carry).expect("the grant is sent again");
+    assert_eq!(again["grant"], "once");
+    assert_ne!(again["token"], first["token"], "the new input's own token");
+    assert_eq!(
+        again["token"].as_str().unwrap(),
+        format!("{:016x}", next.token)
+    );
+    assert!(next.granted.load(std::sync::atomic::Ordering::Relaxed));
+    assert_eq!(next.request(), Step::Reply(again), "not asked again");
+
+    // A question still on the screen: its answer, when it comes, is the next input's; no second question.
+    let mut asking = Input::start(
+        &video,
+        Injector::new(None, true, geo),
+        Default::default(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(asking.request(), Step::Ask);
+    let carry = asking.end().await;
+    assert_eq!(
+        carry,
+        Carry {
+            answered: None,
+            asking: true
+        }
+    );
+    let mut next = Input::start(
+        &video,
+        Injector::new(None, true, geo),
+        Default::default(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(next.take_over(carry), None);
+    assert_eq!(next.request(), Step::Wait);
+    assert_eq!(next.answer(Answer::Always)["grant"], "always");
+}

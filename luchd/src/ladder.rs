@@ -283,9 +283,10 @@ pub fn refusal_line(r: &Refusal, next: Option<(&str, &str)>) -> String {
 }
 
 /// Whether going from rung `before` to `next` in the middle of a show takes a new start: another codec does (the
-/// receiver opens another decoder); the same codec on another encoder needs only the keyframe it begins with.
-pub fn new_start(before: Rung, next: Rung) -> bool {
-    before.codec != next.codec
+/// receiver opens another decoder), and so does another size (`sizes`: each rung's; None, one size for all), as
+/// PROTOCOL.md 4's "A later start" says; the same codec at the same size needs only the keyframe it begins with.
+pub fn new_start(before: Rung, next: Rung, sizes: Option<&Sizes>) -> bool {
+    before.codec != next.codec || sizes.is_some_and(|s| s.of(before) != s.of(next))
 }
 
 /// The log's line of a start sent again in a session: `[luchd] start again with video/avc 1920x1080: av1_vaapi broke
@@ -366,15 +367,25 @@ pub struct Start {
     failures: AtomicU32,
     /// Pictures given since the last one out.
     dry: AtomicU32,
+    /// `fail_after`: the encoder breaks on purpose after so many pictures out.
+    pub fail_after: Option<u64>,
 }
 
 impl Start {
     pub fn new() -> (std::sync::Arc<Self>, tokio::sync::watch::Receiver<Begun>) {
+        Self::failing_after(fail_after())
+    }
+
+    /// A start whose encoder breaks on purpose after `n` pictures out (LUCH_ENCODER=fail-after:N, or a test's).
+    pub fn failing_after(
+        n: Option<u64>,
+    ) -> (std::sync::Arc<Self>, tokio::sync::watch::Receiver<Begun>) {
         let (begun, rx) = tokio::sync::watch::channel(Begun::Waiting);
         let s = Start {
             begun,
             failures: AtomicU32::new(0),
             dry: AtomicU32::new(0),
+            fail_after: n,
         };
         (std::sync::Arc::new(s), rx)
     }
@@ -854,13 +865,40 @@ mod tests {
         );
     }
 
+    /// Another codec or another size takes a new start mid-show (PROTOCOL.md 4, "A later start"); the same codec at
+    /// the same size needs only the next encoder's keyframe.
     #[test]
-    fn only_another_codec_takes_a_new_start_mid_show() {
-        assert!(new_start(r(AV1, GPU), r(AVC, GPU)));
+    fn another_codec_or_size_takes_a_new_start_mid_show() {
+        let uhd = crate::display::Size {
+            width: 3840,
+            height: 2160,
+        };
+        let fhd = crate::display::Size {
+            width: 1920,
+            height: 1080,
+        };
+        let sizes = Sizes {
+            gpu: vec![(AVC, uhd), (AV1, uhd)],
+            cpu: fhd,
+        };
+        assert!(new_start(r(AV1, GPU), r(AVC, GPU), Some(&sizes)));
         assert!(
-            !new_start(r(AVC, GPU), r(AVC, CPU)),
-            "the same codec: a keyframe is enough"
+            new_start(r(AVC, GPU), r(AVC, CPU), Some(&sizes)),
+            "H.264 on the CPU is held to 1080p: the receiver is told the new size"
         );
+        let same = Sizes {
+            gpu: vec![(AVC, fhd)],
+            cpu: fhd,
+        };
+        assert!(
+            !new_start(r(AVC, GPU), r(AVC, CPU), Some(&same)),
+            "the same codec at the same size: a keyframe is enough"
+        );
+        assert!(
+            !new_start(r(AVC, GPU), r(AVC, CPU), None),
+            "one size for all"
+        );
+        assert!(new_start(r(AV1, GPU), r(AVC, GPU), None));
         assert_eq!(
             again_line(AVC, (1920, 1080), "av1_vaapi broke mid-show"),
             "[luchd] start again with video/avc 1920x1080: av1_vaapi broke mid-show"

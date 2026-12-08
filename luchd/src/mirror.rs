@@ -1619,6 +1619,37 @@ struct Tx {
     timeline: AtomicBool,
     /// The D every receiver of this kind gets now, and one that joins.
     delay: AtomicU16,
+    /// Added to every pts (µs): a rung of the same codec that takes over mid-show has a new pipeline, whose running
+    /// time starts over, while the stream goes on (`go_on`).
+    pts_base: AtomicU64,
+    /// The latest pts sent, with its base, and when it went (µs of the monotonic clock, `mono_us`).
+    pts_last: AtomicU64,
+    sent_at: AtomicU64,
+}
+
+/// The least gap left between the last frame of a rung that broke and the first of the one that goes on in its
+/// stream; the time the handover took, when longer.
+const HANDOVER_GAP_US: u64 = 20_000;
+
+/// A rung of the same codec goes on in the stream mid-show (ladder.rs): its pts start over with its pipeline, so they
+/// are put after the last ones sent, of both kinds alike, to keep the picture and the sound together. Without it the
+/// receivers would see the pts go back while the numbers go on (luch-recv takes a jump back of less than a second
+/// as sound that came late, and drops it).
+fn go_on(video: &Tx, audio: &Tx) {
+    let (last, at) = [video, audio]
+        .iter()
+        .map(|tx| {
+            (
+                tx.pts_last.load(Ordering::Relaxed),
+                tx.sent_at.load(Ordering::Relaxed),
+            )
+        })
+        .max()
+        .unwrap_or_default();
+    let gap = mono_us().saturating_sub(at).max(HANDOVER_GAP_US);
+    for tx in [video, audio] {
+        tx.pts_base.store(last + gap, Ordering::Relaxed);
+    }
 }
 
 enum Out {
@@ -1682,6 +1713,9 @@ impl Tx {
             lat_sum: AtomicU64::new(0),
             timeline: AtomicBool::new(false),
             delay: AtomicU16::new(0),
+            pts_base: AtomicU64::new(0),
+            pts_last: AtomicU64::new(0),
+            sent_at: AtomicU64::new(0),
         }
     }
 
@@ -1749,6 +1783,9 @@ impl Tx {
 
     // ponytail: one send() per shard; sendmmsg/UDP_SEGMENT if the syscall count ever shows up in profiles.
     fn send_frame(&self, data: &[u8], flags: u8, pts_us: u64, host_lat: u16) {
+        let pts_us = pts_us + self.pts_base.load(Ordering::Relaxed);
+        self.pts_last.fetch_max(pts_us, Ordering::Relaxed);
+        self.sent_at.store(mono_us(), Ordering::Relaxed);
         // An OpusHead takes a number from the top half (PROTOCOL.md 4, audio), a nonce of its own when sealed: the
         // frames' numbers run on without a gap, which a receiver would stand in for as a lost frame.
         let config = self.kind == KIND_AUDIO && flags & F_CONFIG != 0;
@@ -2090,6 +2127,45 @@ impl Capture {
 /// The RemoteDesktop session the fast mode opens for input alone, and the PipeWire remote of its stream (kept
 /// open, not read: the picture is luch-kms').
 type InputPortal = (Arc<crate::input::portal::Remote>, OwnedFd);
+
+/// A show the tests drive on a made-up screen (TEST_NODE), by its target's name: its ladder, and after how many
+/// pictures out each of its encoders breaks.
+type TestShow = (Vec<Rung>, u64);
+
+#[cfg(test)]
+static TEST_SHOWS: Mutex<Vec<(String, TestShow)>> = Mutex::new(Vec::new());
+
+/// The tests' show of this name, if any; never outside the tests.
+fn test_show(_name: &str) -> Option<TestShow> {
+    #[cfg(test)]
+    if let Some((_, s)) = TEST_SHOWS.lock().unwrap().iter().find(|(n, _)| n == _name) {
+        return Some(s.clone());
+    }
+    None
+}
+
+/// The PipeWire node that stands for the tests' made-up screen (a videotestsrc): never one in a show.
+const TEST_NODE: u32 = u32::MAX;
+
+/// Whether `node` is the tests' made-up screen; never outside the tests.
+fn test_node(node: u32) -> bool {
+    cfg!(test) && node == TEST_NODE
+}
+
+/// Where the input of the fast mode's RemoteDesktop session lands in a picture of `size`: luch-kms fits the screen
+/// into the picture at its shape, and its bars are no part of it.
+fn portal_geo(r: &crate::input::portal::Remote, size: Size) -> crate::input::map::Geometry {
+    let geo = crate::input::map::Geometry::from_stream(
+        r.position,
+        r.size,
+        (size.width, size.height),
+        None,
+    );
+    match r.size.filter(|s| s.0 > 0 && s.1 > 0) {
+        Some((w, h)) => geo.fitted((size.width, size.height), (w as u32, h as u32)),
+        None => geo,
+    }
+}
 
 /// The person allowed control in the fast mode: the RemoteDesktop session for it, the same monitor as the screen
 /// (asked once: its restore token is kept). Without it the answer is a no.
@@ -2690,11 +2766,17 @@ fn pipeline(
         ),
         _ => cpu_chain(size, pic),
     };
-    let video = portal.map(|(fd, node)| (fd.map(|f| format!("fd={f}")).unwrap_or_default(), node)).map(|(fd, node)| format!(
+    let video = portal.map(|(fd, node)| (fd.map(|f| format!("fd={f}")).unwrap_or_default(), node)).map(|(fd, node)| if test_node(node) {
+        // The tests' made-up screen: a picture of its own, in memory, through the same encoder and sink.
+        format!(
+            "videotestsrc is-live=true pattern=ball ! video/x-raw,width={width},height={height},framerate=30/1 \
+             {encode}! appsink name=v sync=false max-buffers=1 drop=true "
+        )
+    } else { format!(
         "pipewiresrc {fd} path={node} do-timestamp=true always-copy=false keepalive-time={keepalive} \
            ! {capture_caps} ! queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream \
            {encode}! appsink name=v sync=false max-buffers=1 drop=true "
-    )).unwrap_or_default();
+    )}).unwrap_or_default();
     // A group's sound is also played here, in step (in_step.rs): its branch comes off this tee while it plays.
     let tee = if group {
         format!("! tee name={} ", crate::in_step::TEE)
@@ -3123,8 +3205,8 @@ pub(crate) fn render_node() -> String {
 
 /// Whether the encoder breaks now for LUCH_ENCODER=fail-after:N (ladder::fail_after), counting a picture out of it
 /// in `out` each time it does not.
-fn broken_on_purpose(out: &AtomicU64) -> bool {
-    let Some(n) = crate::ladder::fail_after() else {
+fn broken_on_purpose(out: &AtomicU64, started: &Start) -> bool {
+    let Some(n) = started.fail_after else {
         return false;
     };
     out.fetch_add(1, Ordering::Relaxed) >= n
@@ -3175,7 +3257,7 @@ fn wire(
                 .new_sample(move |s| {
                     let sample = s.pull_sample().map_err(|_| gst::FlowError::Eos)?;
                     let buf = sample.buffer().ok_or(gst::FlowError::Error)?;
-                    if broken_on_purpose(&out) {
+                    if broken_on_purpose(&out, &started) {
                         started.failed(crate::ladder::FAILED_ON_PURPOSE);
                         return Ok(gst::FlowSuccess::Ok);
                     }
@@ -3268,7 +3350,7 @@ fn wire(
                     }
                     let force = idr.due(std::time::Instant::now());
                     let (pts, _) = timing(s, pts_rt);
-                    if broken_on_purpose(&sent) {
+                    if broken_on_purpose(&sent, &started) {
                         report(crate::ladder::FAILED_ON_PURPOSE.into());
                         return Ok(gst::FlowSuccess::Ok);
                     }
@@ -4402,8 +4484,10 @@ pub async fn run(
     };
     // Before the person is asked to pick a screen: what this computer lacks for the capture, and what to install.
     let pcm = t.sound == crate::limits::PCM;
+    let test_show = test_show(&t.name);
     // What this computer lacks is told: nobody's failure.
-    if let Some(m) = capture_missing(!t.kms && !t.audio_only, !pcm, t.tone.is_some()) {
+    let screen = !t.kms && !t.audio_only && test_show.is_none();
+    if let Some(m) = capture_missing(screen, !pcm, t.tone.is_some()) {
         return Err(End::Outcome(m));
     }
     // The encoders this show may start with, in order (ladder.rs): the portal's picture on the GPU where it can,
@@ -4411,6 +4495,14 @@ pub async fn run(
     // (`shows`) may be given another codec when one refuses; any other gets its one codec.
     let ways = if t.audio_only {
         Ways::sound_only(t.codec)
+    } else if let Some((rungs, _)) = test_show.clone() {
+        Ways {
+            kms: false,
+            node: String::new(),
+            gpu: Vec::new(),
+            cpu: Can::here().cpu(),
+            rungs,
+        }
     } else {
         let (kms, codec, shows) = (t.kms, t.codec, t.shows.clone());
         tokio::task::spawn_blocking(move || Ways::here(kms, codec, &shows))
@@ -4433,41 +4525,42 @@ pub async fn run(
         );
     }
     let wants_input = t.input.as_ref().is_some_and(|i| i.receiver_can) && t.ws.is_none();
-    let mut portal = ClosePortal(if t.kms || t.niri_virtual || t.audio_only {
-        None
-    } else {
-        let remote = wants_input && !matches!(crate::input::mode(), "off" | "uinput");
-        // Asking: the dialog is up. A Stop meanwhile takes it away and frees the slot; nobody answering ends it too.
-        *stats.lock().unwrap() =
-            json!({"state": "asking", "waiting_for": "the screen-sharing dialog on this computer"});
-        let cancel = tokio::sync::Notify::new();
-        let asked = capture(t.source, remote, &cancel);
-        tokio::pin!(asked);
-        let captured = loop {
-            tokio::select! {
-                c = &mut asked => break c,
-                c = ctl.recv() => match c {
-                    Some(Ctl::Stop) | None => cancel.notify_one(),
-                    Some(Ctl::Join(_, tx)) => {
-                        let _ = tx.send(Err("the show has not started yet".into()));
-                    }
-                    Some(Ctl::Leave(_, tx)) => {
-                        let _ = tx.send(Err("the show has not started yet".into()));
-                    }
-                    Some(Ctl::JoinAirPlay(_, tx)) => {
-                        let _ = tx.send(Err("the show has not started yet".into()));
-                    }
-                    Some(Ctl::Offset(..)) => {}
-                },
+    let mut portal = ClosePortal(
+        if t.kms || t.niri_virtual || t.audio_only || test_show.is_some() {
+            None
+        } else {
+            let remote = wants_input && !matches!(crate::input::mode(), "off" | "uinput");
+            // Asking: the dialog is up. A Stop meanwhile takes it away and frees the slot; nobody answering ends it too.
+            *stats.lock().unwrap() = json!({"state": "asking", "waiting_for": "the screen-sharing dialog on this computer"});
+            let cancel = tokio::sync::Notify::new();
+            let asked = capture(t.source, remote, &cancel);
+            tokio::pin!(asked);
+            let captured = loop {
+                tokio::select! {
+                    c = &mut asked => break c,
+                    c = ctl.recv() => match c {
+                        Some(Ctl::Stop) | None => cancel.notify_one(),
+                        Some(Ctl::Join(_, tx)) => {
+                            let _ = tx.send(Err("the show has not started yet".into()));
+                        }
+                        Some(Ctl::Leave(_, tx)) => {
+                            let _ = tx.send(Err("the show has not started yet".into()));
+                        }
+                        Some(Ctl::JoinAirPlay(_, tx)) => {
+                            let _ = tx.send(Err("the show has not started yet".into()));
+                        }
+                        Some(Ctl::Offset(..)) => {}
+                    },
+                }
+            };
+            *stats.lock().unwrap() = json!({});
+            match captured {
+                Ok(c) => Some(c),
+                Err(e) if e == PORTAL_STOPPED => return Ok("stopped before the screen was chosen"),
+                Err(e) => return Err(e.into()),
             }
-        };
-        *stats.lock().unwrap() = json!({});
-        match captured {
-            Ok(c) => Some(c),
-            Err(e) if e == PORTAL_STOPPED => return Ok("stopped before the screen was chosen"),
-            Err(e) => return Err(e.into()),
-        }
-    });
+        },
+    );
     // The picture keeps the shared screen's or window's shape: a 16:10 laptop screen goes as 1728x1080 into a 1920x1080
     // box, and the receiver puts the bars around it, instead of the screen being squeezed into 16:9. A virtual monitor
     // is made at the receiver's size already.
@@ -4537,7 +4630,8 @@ pub async fn run(
             let (fd, node) = c.pipewire();
             (Some(fd), node)
         })
-        .or(nv.as_ref().map(|n| (None, n.node)));
+        .or(nv.as_ref().map(|n| (None, n.node)))
+        .or(test_show.as_ref().map(|_| (None, TEST_NODE)));
     let grouped = group.is_some();
     let tone = t.tone;
     let idr = Arc::new(IdrGate::new(IDR_COOLDOWN));
@@ -4566,6 +4660,10 @@ pub async fn run(
     let mut virtual_monitor: Option<String> = None;
     // The fast mode's RemoteDesktop session for input, once opened; closed with the session.
     let mut input_portal: Option<InputPortal> = None;
+    // The person's answers to the receiver's input request, which may come in a later rung than the one that asked.
+    let (answer_tx, mut answers) = mpsc::channel::<(crate::input::Answer, Option<InputPortal>)>(1);
+    // The input of a rung that broke mid-show: what the next rung's input goes on with.
+    let mut carried: Option<crate::input::Carry> = None;
     let why = 'show: loop {
         // Its rung's start: Ok(None) when stopped meanwhile.
         let climbed = async {
@@ -4709,7 +4807,12 @@ pub async fn run(
                         encoding.name(codec).to_string()
                     },
                 );
-                let (started, mut begun) = Start::new();
+                let (started, mut begun) = Start::failing_after(
+                    test_show
+                        .as_ref()
+                        .map(|s| s.1)
+                        .or_else(crate::ladder::fail_after),
+                );
                 let sound = SoundIn { pcm, tone };
                 let captured = capture_with(
                     (source, size, virtual_source, grouped, sound),
@@ -4840,11 +4943,12 @@ pub async fn run(
                                 Some((next.codec, &ways.name(next)))
                             )
                         );
+                        let next_size = t.sizes.as_ref().map_or(size, |s| shaped(s.of(next)));
                         eprintln!(
                             "{}",
                             crate::ladder::again_line(
                                 next.codec,
-                                (size.width, size.height),
+                                (next_size.width, next_size.height),
                                 &format!("{name} refused at start")
                             )
                         );
@@ -4935,13 +5039,18 @@ pub async fn run(
             }
             _ => None,
         };
-        let (answer_tx, mut answers) =
-            mpsc::channel::<(crate::input::Answer, Option<InputPortal>)>(1);
-        // A portal opened for the input of the rung before: this one's input asks again.
-        if let Some((r, _fd)) = input_portal.take() {
-            let _ = r.session.close().await;
-        }
-        if let (Some(i), Some(cfg)) = (input.as_mut(), &t.input) {
+        // The rung before had the person's answer (or a question open): it goes on here, the portal opened for it too.
+        if let (Some(i), Some(c)) = (input.as_mut(), carried.take()) {
+            if let Some(p) = input_portal
+                .as_ref()
+                .filter(|_| i.needs_portal() && c.answered.is_some())
+            {
+                i.attach(p.0.clone(), portal_geo(&p.0, size));
+            }
+            if let Some(m) = i.take_over(c) {
+                let _ = cmd.send(Cmd::Send(m)).await;
+            }
+        } else if let (Some(i), Some(cfg)) = (input.as_mut(), &t.input) {
             if cfg.always && i.needs_portal() {
                 let tx = answer_tx.clone();
                 tokio::spawn(async move {
@@ -5036,7 +5145,12 @@ pub async fn run(
         // The words of an encoder that broke mid-show (ladder.rs): the show goes on with the next rung.
         let mut broke: Option<String> = None;
         let (mut rtt, mut rx_stats) = (Value::Null, Value::Null);
-        let (mut last_frames, mut last_bytes, mut last_lat) = (0u64, 0u64, 0u64);
+        // From where the stream is: a rung that goes on in it mid-show does not count the frames before as its own.
+        let (mut last_frames, mut last_bytes, mut last_lat) = (
+            video.seq.load(Ordering::Relaxed) as u64,
+            video.bytes.load(Ordering::Relaxed),
+            video.lat_sum.load(Ordering::Relaxed),
+        );
         let why = loop {
             tokio::select! {
                 _ = second.tick() => {
@@ -5241,17 +5355,7 @@ pub async fn run(
                 Some((a, opened)) = answers.recv(), if primary_in => {
                     if let Some(i) = input.as_mut() {
                         if let Some(p) = opened {
-                            let mut geo = crate::input::map::Geometry::from_stream(
-                                p.0.position,
-                                p.0.size,
-                                (size.width, size.height),
-                                None,
-                            );
-                            // luch-kms fits the screen into the picture at its shape: its bars are no part of it.
-                            if let Some((w, h)) = p.0.size.filter(|s| s.0 > 0 && s.1 > 0) {
-                                geo = geo.fitted((size.width, size.height), (w as u32, h as u32));
-                            }
-                            i.attach(p.0.clone(), geo);
+                            i.attach(p.0.clone(), portal_geo(&p.0, size));
                             input_portal = Some(p);
                         }
                         let _ = cmd.send(Cmd::Send(i.answer(a))).await;
@@ -5454,7 +5558,10 @@ pub async fn run(
         if let Some(k) = kms.take() {
             k.stop();
         }
-        drop(input);
+        // Its reader lets the socket go before the next rung's reads it; the person's answer goes on with it.
+        if let Some(i) = input.take() {
+            carried = Some(i.end().await);
+        }
         while kms_died.try_recv().is_ok() {}
         let Some(e) = broke else { break 'show why };
         let (before, name) = (climb.rung(), ways.name(climb.rung()));
@@ -5477,17 +5584,19 @@ pub async fn run(
                     "{}",
                     crate::ladder::refusal_line(last, Some((next.codec, &next_name)))
                 );
-                if crate::ladder::new_start(before, next) {
+                if crate::ladder::new_start(before, next, t.sizes.as_ref()) {
+                    let next_size = t.sizes.as_ref().map_or(size, |s| shaped(s.of(next)));
                     eprintln!(
                         "{}",
                         crate::ladder::again_line(
                             next.codec,
-                            (size.width, size.height),
+                            (next_size.width, next_size.height),
                             &format!("{name} broke mid-show")
                         )
                     );
                 } else {
                     eprintln!("{}", crate::ladder::same_codec_line(next.codec, &next_name));
+                    go_on(&video, &audio);
                     same = Some((ready, video, audio));
                 }
             }
@@ -7835,5 +7944,133 @@ mod tests {
         assert!(crate::ladder::kms_refused(&why), "{why}");
         assert_eq!(*begun.borrow(), Begun::Waiting);
         g.stop();
+    }
+
+    /// An encoder that breaks mid-show (LUCH_ENCODER=fail-after:N, here the test's own) gives way to the next rung
+    /// of the same codec and size through the whole show loop, on a made-up screen: no new start, the same stream
+    /// under the one key of its ready, its numbers going on and its pts never going back, the sound's with them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_same_codec_rung_goes_on_in_the_stream_mid_show() {
+        use luch_proto::session::AVC;
+        let _ = gst::init();
+        let Some(_) = Can::here().cpu() else {
+            eprintln!("no H.264 on the CPU here: skipped");
+            return;
+        };
+        let name = "Handover TV";
+        let cpu = Rung {
+            codec: AVC,
+            gpu: false,
+        };
+        TEST_SHOWS
+            .lock()
+            .unwrap()
+            .push((name.into(), (vec![cpu, cpu], 40)));
+        let (vsock, asock) = (
+            std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
+            std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
+        );
+        let (vport, aport) = (
+            vsock.local_addr().unwrap().port(),
+            asock.local_addr().unwrap().port(),
+        );
+        let (cmd_tx, mut cmd_rx) = mpsc::channel::<Cmd>(16);
+        let (ev_tx, ev_rx) = broadcast::channel::<Value>(16);
+        let starts = Arc::new(AtomicU64::new(0));
+        let counted = starts.clone();
+        tokio::spawn(async move {
+            while let Some(Cmd::Send(v)) = cmd_rx.recv().await {
+                if v["t"] == "start" {
+                    counted.fetch_add(1, Ordering::Relaxed);
+                    let _ = ev_tx.send(
+                        json!({"t": "ready", "video_port": vport, "audio_port": aport,
+                        "crypt": "aes-128-gcm", "key": "AAECAwQFBgcICQoLDA0ODw=="}),
+                    );
+                }
+            }
+        });
+        // Each kind's (seq, pts) per frame, in the order they came.
+        let read = |sock: std::net::UdpSocket| {
+            std::thread::spawn(move || {
+                sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let mut seen: Vec<(u32, u32)> = Vec::new();
+                let mut buf = [0u8; 2048];
+                while let Ok(n) = sock.recv(&mut buf) {
+                    let (h, _) = luch_proto::wire::Header::parse(&buf[..n]).unwrap();
+                    if h.seq & 0x8000_0000 == 0 && seen.last().is_none_or(|l| l.0 != h.seq) {
+                        seen.push((h.seq, h.pts_us));
+                    }
+                }
+                seen
+            })
+        };
+        let (video, audio) = (read(vsock), read(asock));
+        let (left, _left_rx) = mpsc::unbounded_channel();
+        let target = Target {
+            name: name.into(),
+            welcome: Value::Null,
+            address: [127, 0, 0, 1].into(),
+            ifname: "lo".into(),
+            source: SourceType::MONITOR,
+            size: Size {
+                width: 320,
+                height: 180,
+            },
+            kms: false,
+            codec: AVC,
+            shows: Vec::new(),
+            sizes: None,
+            niri_virtual: false,
+            mirror169: false,
+            ws: None,
+            cast: None,
+            sink: None,
+            kbps: 0,
+            audio: Some(
+                json!({"codec": crate::limits::OPUS, "rate": 48000, "channels": 2, "frame_ms": 5}),
+            ),
+            sound: crate::limits::OPUS,
+            red: false,
+            audio_only: false,
+            virtual_scale: 1.0,
+            input: None,
+            id: "tv".into(),
+            group: None,
+            left,
+            tone: Some(Tone {
+                freq: 997.0,
+                drift_ppm: 0.0,
+            }),
+        };
+        let (_ctl_tx, ctl_rx) = mpsc::channel(4);
+        let end = tokio::time::timeout(
+            Duration::from_secs(30),
+            run(target, cmd_tx, ev_rx, ctl_rx, Stats::default()),
+        )
+        .await
+        .expect("the show ended by itself");
+        // Both rungs broke on purpose: the last one ends the show, naming each.
+        let why = format!("{:?}", end.err().expect("the show ended in its encoders"));
+        assert_eq!(why.matches("broken on purpose").count(), 2, "{why}");
+        assert_eq!(
+            starts.load(Ordering::Relaxed),
+            1,
+            "the same codec and size: no new start"
+        );
+        let (video, audio) = (video.join().unwrap(), audio.join().unwrap());
+        assert!(video.len() > 60, "both rungs' pictures: {}", video.len());
+        for (kind, frames) in [("video", &video), ("audio", &audio)] {
+            for w in frames.windows(2) {
+                assert_eq!(
+                    w[1].0,
+                    w[0].0 + 1,
+                    "{kind}: numbers go on without a gap: {w:?}"
+                );
+                assert!(
+                    w[1].1 > w[0].1 || w[0].1 - w[1].1 > 1 << 31,
+                    "{kind}: pts went back: {w:?}"
+                );
+            }
+        }
     }
 }
