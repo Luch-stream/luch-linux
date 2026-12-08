@@ -173,7 +173,7 @@ const USAGE: &str = "usage: luchctl [--pick] [list | levels | refresh | find [au
        audio format: the sound as Opus (small) or raw PCM (no codec, about 1.5 Mbit/s); auto: the receiver's own
        order. Alone it is the one for every receiver; with a receiver, that one's own (default: back to the one for all)
        quiet: hide notification banners while presenting or mirroring (ask: the GNOME extension asks once)
-       watch-device: watch the TV's heat and battery (off by default): on, a hot TV shows a badge over the picture
+       watch-device: watch the TV's heat (off by default): on, a hot TV shows a badge over the picture
        from the next mirroring on
        browser install: lets the Luch browser extension reach luchd (Chrome, Chromium, Brave, Edge, Yandex, Firefox)
        pair: the first connection to a receiver shows a code on the TV, typed here (any command that connects asks

@@ -821,7 +821,7 @@ pub fn set_local_audio(on: bool) {
 
 static WATCH_DEVICE: AtomicBool = AtomicBool::new(false);
 
-/// "Watch the TV's heat and battery": a start asks the receiver for its heat badge (PROTOCOL.md 5). Off by default.
+/// "Watch the TV's heat": a start asks the receiver for its heat badge (PROTOCOL.md 5). Off by default.
 pub fn watch_device() -> bool {
     WATCH_DEVICE.load(Ordering::Relaxed)
 }

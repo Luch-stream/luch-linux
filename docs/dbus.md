@@ -742,9 +742,10 @@ start (`~/.config/luch/restore-banners`). Saved in `~/.config/luch/quiet`.
 
 ### `WatchDevice` (`b`, read/write, default `false`)
 
-"Watch the TV's heat and battery": a mirroring start asks the receiver for its heat badge over the picture
+"Watch the TV's heat": a mirroring start asks the receiver for its heat badge over the picture
 (`"watch_device":true`, PROTOCOL.md in luch-android, section 5). Off, a hot receiver shows nothing; it reports its
-battery and heat in `Stats` either way. Applies from the next start. Saved in `~/.config/luch/watch-device`.
+battery and heat in `Stats` either way, and its battery next to its name (`Devices` `levels`) does not depend on it.
+Applies from the next start. Saved in `~/.config/luch/watch-device`.
 
 ### `Update` (`s`, read), `UpdateCheck` (`b`, read/write, default `true`), `CheckUpdate() → s`, `InstallUpdate() → s`
 
