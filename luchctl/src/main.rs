@@ -848,19 +848,7 @@ async fn run(args: &[String]) -> Result<(), String> {
             let id = find_id(&p, key).await?;
             let kind = p.cast(&id, &items, &options.to_string()).await.map_err(e)?;
             let state = p.media_state(&id).await.unwrap_or_default();
-            if kind == "media" && state.contains("screen_not_shown") {
-                println!("{}", state_line(&state));
-                return Ok(());
-            }
-            println!(
-                "{}",
-                match kind.as_str() {
-                    "media" => "playing on the receiver; `luchctl media` follows it",
-                    "doc" => "the document is on the receiver; `luchctl page next` turns its pages",
-                    "app" => "opened in the TV's own app",
-                    _ => "on the receiver",
-                }
-            );
+            println!("{}", cast_line(&kind, &state));
         }
         ["media", rest @ ..] => {
             let (key, words) = match rest {
@@ -1507,6 +1495,21 @@ fn clock(s: f64) -> String {
 /// The TV could not bring its screen up and waits for someone to open Luch on it (`screen_not_shown`, PROTOCOL.md 4).
 const NOT_SHOWN: &str = "The TV did not open the player. Open Luch on the TV and the show opens (it waits a minute). \
                          To have it open by itself: Luch's settings on the TV, \"Open shows by itself\".";
+
+/// What `cast` says once luchd took it: `kind` as Cast returned it, `state` MediaState's answer right after.
+fn cast_line(kind: &str, state: &str) -> String {
+    // The TV did not open its player, whatever it was to show: said in words.
+    if state.contains("screen_not_shown") {
+        return state_line(state);
+    }
+    match kind {
+        "media" => "playing on the receiver; `luchctl media` follows it",
+        "doc" => "the document is on the receiver; `luchctl page next` turns its pages",
+        "app" => "opened in the TV's own app",
+        _ => "on the receiver",
+    }
+    .into()
+}
 
 fn state_line(json: &str) -> String {
     let v: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
@@ -2499,6 +2502,18 @@ mod tests {
         );
         assert_eq!(media_command(&["next"]).unwrap()["do"], "next");
         assert!(media_command(&["fly"]).is_err());
+    }
+
+    #[test]
+    fn a_cast_that_waits_for_the_tv_says_so_whatever_it_shows() {
+        let waiting = r#"{"state":"waiting","reason":"screen_not_shown","for":"photo"}"#;
+        for kind in ["media", "photo", "doc", "app"] {
+            assert!(
+                cast_line(kind, waiting).starts_with("waiting: The TV did not open the player."),
+                "{kind}"
+            );
+        }
+        assert_eq!(cast_line("photo", "{}"), "on the receiver");
     }
 
     #[test]

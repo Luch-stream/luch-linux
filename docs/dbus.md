@@ -548,7 +548,9 @@ answer. A TV that could not bring its screen up (`screen_not_shown`, PROTOCOL.md
 up") does not fail it: the show waits on the TV for a minute while its files stay served, luchd tells the person in
 a desktop notification and, for media, in `MediaStateChanged` as `{"state":"waiting","reason":"screen_not_shown"}`. The
 late ready takes the notification away; nobody opening it ends the show with `{"state":"stopped","reason":
-"screen_not_shown"}` and a notification saying so.
+"screen_not_shown"}` and a notification saying so (an app, which has no stop, after 70 s of luchd's own). Another
+error for the waiting show (`no_app`, `photo_failed`...) ends the wait in its own words. While a photo, a document or
+an app waits, `MediaState` answers `{"state":"waiting","reason":"screen_not_shown","for":kind}`.
 
 `options` is JSON or `""`: `title`, `start` (seconds), `paused`, `rate`, `subs` (paths or links), `mime` (for a link
 without an extension), `poster`, `via`, `headers` and `transport` (`luch`, `cast` or `dlna`: another way to the same TV
