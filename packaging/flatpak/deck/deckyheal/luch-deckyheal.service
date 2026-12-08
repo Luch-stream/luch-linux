@@ -1,9 +1,0 @@
-[Unit]
-Description=Luch: put the Decky plugin and Decky Loader back if an update broke them
-After=network-online.target
-
-[Service]
-Type=oneshot
-# Downloads and Decky Loader's checks have their own time limits; nothing of it may hang the next runs.
-TimeoutStartSec=30min
-ExecStart=/var/lib/luch/luch-deckyheal.sh

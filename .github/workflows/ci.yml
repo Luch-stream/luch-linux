@@ -98,13 +98,10 @@ jobs:
       - name: Test the GNOME Files menu
         run: python3 -m unittest discover -s contrib/file-managers/nautilus
 
-      # Root takes nothing from files the user can change (issue #26): the Decky backend, the Steam Deck's root
-      # scripts and luch-kms' capability. The shell tests write /etc and /var/lib for real: in throwaway containers.
-      - name: Test what root does (Steam Deck, luch-kms)
-        run: |
-          python3 -m unittest discover -s decky/tests
-          docker run --rm -v "$PWD:/src:ro" debian:trixie bash /src/packaging/flatpak/deck/tests/deck-root-test.sh
-          docker run --rm -v "$PWD:/src:ro" debian:trixie sh /src/contrib/tests/kms-root-test.sh
+      # Root takes nothing from files the user can change (issue #26): luch-kms' capability. The shell test writes
+      # /etc for real: in a throwaway container. The Steam Deck's root side is tested in luch-deck.
+      - name: Test what root does (luch-kms)
+        run: docker run --rm -v "$PWD:/src:ro" debian:trixie sh /src/contrib/tests/kms-root-test.sh
 
       - name: The release links no FFmpeg of the system
         run: |
@@ -119,7 +116,7 @@ jobs:
           done
 
       - name: The KDE widget finds Luch however it was installed
-        run: sh packaging/flatpak/deck/plasmoid/test-luchctl.sh
+        run: sh packaging/plasmoid/test-luchctl.sh
 
       - name: Package
         run: |
@@ -135,8 +132,8 @@ jobs:
           (cd gnome-extension/luch@toxblh.github.io && zip -qr "$GITHUB_WORKSPACE/luch@toxblh.github.io.shell-extension.zip" .)
           cp "luch@toxblh.github.io.shell-extension.zip" "$name/"
           # The KDE Plasma widget on its own: "Install Widget From Local File…" or kpackagetool6 -i; it finds Luch or
-          # offers to install it (packaging/flatpak/deck/plasmoid).
-          (cd packaging/flatpak/deck/plasmoid && zip -qr "$GITHUB_WORKSPACE/luch-kde-plasmoid.plasmoid" metadata.json contents)
+          # offers to install it (packaging/plasmoid).
+          (cd packaging/plasmoid && zip -qr "$GITHUB_WORKSPACE/luch-kde-plasmoid.plasmoid" metadata.json contents)
           cp luch-kde-plasmoid.plasmoid "$name/"
           tar czf "$name.tar.gz" "$name"
           # luchd and the one-line install check the download against it (luchd/src/update.rs, install.sh).

@@ -338,7 +338,7 @@ Decky → Luch) or from the widget in Desktop Mode; the first show to a TV pairs
 A Flatpak update brings the new panel and fast-mode helper along by itself: the self-heal timer, as root, downloads
 that release itself, checks its SHA-256 and installs them from there (root never takes a file from your Flatpak, which
 any program running as you could change). What goes where: `luch-setup --list`, and
-[packaging/flatpak](packaging/flatpak/README.md).
+[luch-deck](https://github.com/Luch-stream/luch-deck) (the Decky plugin, the Flatpak and the Deck's setup live there).
 
 The line from **Install** works on a Deck too: Luch then goes into the home folder, without the Game Mode panel; pick
 the TV with `luchctl` or *Show on TV* in Dolphin. SteamOS has every library it needs except GStreamer's VA plugin, so
