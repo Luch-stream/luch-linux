@@ -590,6 +590,30 @@ pub(super) async fn launch(d: &Device, app: &str, launch: Value) -> Result<Launc
     })
 }
 
+/// The TV's RECEIVER_STATUS `status` (its volume, what runs), asked with GET_STATUS on a connection of its own that
+/// launches nothing and closes again: what a menu shows next to the TV (PROTOCOL.md 4e).
+pub async fn status(d: &Device) -> Result<Value, String> {
+    let mut ch = Channel::open(d).await.map_err(|e| e.to_string())?;
+    let io = |e: io::Error| e.to_string();
+    ch.send(PLATFORM, NS_CONNECTION, &json!({"type": "CONNECT"}))
+        .await
+        .map_err(io)?;
+    let id = ch
+        .request(PLATFORM, NS_RECEIVER, json!({"type": "GET_STATUS"}))
+        .await
+        .map_err(io)?;
+    let v = ch.answer(id, Duration::from_secs(3)).await;
+    let _ = ch
+        .send(PLATFORM, NS_CONNECTION, &json!({"type": "CLOSE"}))
+        .await;
+    let _ = ch.wr.shutdown().await;
+    let v = v?;
+    match v["type"].as_str() {
+        Some("RECEIVER_STATUS") => Ok(v["status"].clone()),
+        other => Err(format!("the Chromecast answered {}", other.unwrap_or("?"))),
+    }
+}
+
 /// Wakes the TV: the Default Media Receiver launched and stopped again, so nothing of it stays on the screen. An
 /// Android TV's screensaver goes with the launch (and ends AirPlay pictures at once while it shows: screen.rs
 /// `run_waking`).

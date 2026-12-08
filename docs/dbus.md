@@ -135,6 +135,9 @@ another way shows the screen), `control_ms` (about how long a command takes to s
 the way `Mirror` uses, or `null` when the TV cannot mirror; it may differ from `kind`), `transports` (every way to
 this TV, best first, as `{"kind","id","can","control_ms"}`: what each would do when picked by hand; Miracast over
 the network adds `"via": "mice"`), and
+`levels` once the TV told its volume or battery (PROTOCOL.md 4e, `RefreshLevels`): `{"text": "🔊 35% · 🔋 80%",
+"volume": 35, "muted": false, "battery": 80, "charging": false}`, the numbers it has (no `volume` from a TV that keeps
+it in its amplifier, no `battery` without one), `text` as every Luch sender shows it next to the TV's name; and
 `"screen": false` on a device without a screen (a HomePod, an AirPort, an AirPlay speaker: its `can` has no
 `mirror`, `media` or `photo`; TVs have no `screen` field). `Mirror` with a way's own id from `transports` uses that
 way when it mirrors (a Cast or Luch TV that is a Miracast sink too). The apps show each way with its icon and a line
@@ -155,6 +158,16 @@ Overlapping requests share in-flight lookups. This does not connect to receivers
 active streams. The GNOME menu calls it when opened; the TUI calls it on entry and on `r`/Enter.
 The CLI also exposes `luchctl refresh`. It also starts the automatic discovery ladder (`Find("auto")`), at most
 once every 30 s; luchd climbs it once by itself a second after it starts.
+
+### `RefreshLevels()`
+
+Asks every TV listed for its volume, and its battery when it has one (PROTOCOL.md 4e), and returns at once: a Luch
+receiver not connected with a probe `hello` (the TV shows and keeps nothing), a Google Cast TV for its status
+(`GET_STATUS`), a DLNA renderer over RenderingControl (`GetVolume`, `GetMute`). All at once, each given 1.5 s; each
+answer comes as `LevelsChanged` and in `Devices`' `levels`, one that does not come leaves the old values. A connected
+receiver is not asked: it pushes every change (`volume`, `device`, the battery in `stats`), and `SetVolume`'s answer
+counts too. The GNOME menu, the window and the browser's popup call it when they open; `luchctl levels` waits for the
+answers, `luchctl list` shows the last known.
 
 ### `Find(s mode)`
 
@@ -675,6 +688,12 @@ A show to a Miracast TV over Wi-Fi Direct on its way, between `Mirror` and its p
 ("MICE didn't answer, trying Wi-Fi Direct…", "Looking for the TV…", "Asking the TV…", "Waiting for Allow on the TV", "Connecting…"), then `{"step": "on", "say"}` or `{"step":
 "failed", "reason"}`. The same step is in `Stats` meanwhile. luchctl prints the words; the GNOME menu shows them in the
 row and tells the TV's Allow.
+
+### `LevelsChanged(s id, s levels)`
+
+A TV's volume or battery changed: `id` is the way that told it (a row's id, or another of its `transports`), `levels`
+the way's own as JSON, in the shape of `Devices`' `levels`. The row's `levels` in `Devices` are those of its first way
+that has any.
 
 ### `ReceiversChanged()`
 
