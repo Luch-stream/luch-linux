@@ -169,6 +169,16 @@ mod tests {
         }
     }
 
+    /// The three blocks are what protocol/schema/start.json takes, in a start as a sender makes it.
+    #[test]
+    fn the_blocks_validate_in_a_start() {
+        for c in [SDR, PQ, HLG] {
+            let s = json!({"t": "start", "mode": "mirror", "video": {"codec": "video/hevc", "width": 3840,
+                "height": 2160, "fps": 60, "color": c.json()}});
+            crate::schema::assert_valid("start", &s);
+        }
+    }
+
     #[test]
     fn the_blocks_are_the_protocols() {
         assert_eq!(
