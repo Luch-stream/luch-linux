@@ -1,7 +1,7 @@
 // A TV's row: a click shows the screen the way last picked for it, stops what it shows, or opens its options.
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {sources, preferred, click, parsePicked, serializePicked} from '../luch@toxblh.github.io/rows.js';
+import {sources, preferred, click, parsePicked, serializePicked, label} from '../luch@toxblh.github.io/rows.js';
 
 const luch = {canMirror: true};
 
@@ -35,4 +35,12 @@ test('the choices survive a session, and a broken file is no choice', () => {
     assert.deepEqual(parsePicked(serializePicked(m)), m);
     assert.equal(parsePicked('{nope').size, 0);
     assert.equal(parsePicked('{"a": 3}').size, 0);
+});
+
+test('a row says the TV, its model and what it does, then its volume and battery once they are known', () => {
+    const tv = {levels: {text: '🔊 35% · 🔋 80%', volume: 35, muted: false, battery: 80, charging: false}};
+    assert.equal(label('Living room TV', 'Projector', '', tv), 'Living room TV · Projector — 🔊 35% · 🔋 80%');
+    assert.equal(label('Living room TV', '', 'Showing', {}), 'Living room TV · Showing');
+    assert.equal(label('Living room TV', 'TV', '', undefined), 'Living room TV · TV');
+    assert.equal(label('Living room TV', 'TV', '', {levels: {text: ''}}), 'Living room TV · TV');
 });

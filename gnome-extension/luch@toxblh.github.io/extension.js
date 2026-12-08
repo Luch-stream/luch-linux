@@ -29,6 +29,7 @@ const IFACE = `<node>
   <interface name="dev.luch.Luch1">
     <method name="Receivers"><arg type="a(sssssqbb)" direction="out"/></method>
     <method name="Refresh"/>
+    <method name="RefreshLevels"/>
     <method name="Devices"><arg type="s" direction="out"/></method>
     <method name="Mirror"><arg name="id" type="s" direction="in"/><arg name="source" type="s" direction="in"/></method>
     <method name="StopMirror"><arg name="id" type="s" direction="in"/></method>
@@ -63,6 +64,7 @@ const IFACE = `<node>
     <method name="CheckUpdate"><arg type="s" direction="out"/></method>
     <method name="InstallUpdate"><arg type="s" direction="out"/></method>
     <signal name="ReceiversChanged"/>
+    <signal name="LevelsChanged"><arg name="id" type="s"/><arg name="levels" type="s"/></signal>
     <signal name="FindProgress"><arg name="status" type="s"/></signal>
     <signal name="PairChanged"><arg name="id" type="s"/><arg name="state" type="s"/></signal>
     <signal name="DirectChanged"><arg name="status" type="s"/></signal>
@@ -679,6 +681,8 @@ class LuchToggle extends QuickMenuToggle {
                 return;
             }
             this._signalId = proxy.connectSignal('ReceiversChanged', () => this._refresh());
+            // The TVs' volume and battery come one by one, soon after the menu opens: drawn once for a burst.
+            this._levelsId = proxy.connectSignal('LevelsChanged', () => this._levelsSoon());
             this._pairId = proxy.connectSignal('PairChanged', (_p, _s, [id, state]) => this._onPair(id, state));
             this._findId = proxy.connectSignal('FindProgress', (_p, _sender, [status]) => {
                 this._finding = findLine(status, T);
@@ -823,8 +827,10 @@ class LuchToggle extends QuickMenuToggle {
 
     _discover() {
         this._checkReceive();
-        if (this._proxy?.g_name_owner)
+        if (this._proxy?.g_name_owner) {
             this._proxy.RefreshAsync().catch(e => logError(e, 'Luch: refresh discovery'));
+            this._proxy.RefreshLevelsAsync().catch(() => {}); // an older luchd
+        }
         this._refresh(); // Show the cache immediately; ReceiversChanged supplies new results.
     }
 
@@ -926,7 +932,7 @@ class LuchToggle extends QuickMenuToggle {
             // arrow at its end opens the rest under it.
             const view = this._view(id);
             const step = isMirroring && this._progress.has(id) ? progressLine(this._progress.get(id), T) : null;
-            const row = new TvRow([name, model, isMirroring ? step ?? T.mirroringNow : ''].filter(Boolean).join(' · '));
+            const row = new TvRow(Rows.label(name, model, isMirroring ? step ?? T.mirroringNow : '', this._devices.get(id)));
             if (isMirroring)
                 row.icon.icon_name = 'media-playback-start-symbolic';
             else
@@ -1326,8 +1332,23 @@ class LuchToggle extends QuickMenuToggle {
         this._statsTimer = 0;
     }
 
+    // The menu drawn again a moment after the first of a burst of LevelsChanged.
+    _levelsSoon() {
+        if (this._levelsTimer)
+            return;
+        this._levelsTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 150, () => {
+            this._levelsTimer = 0;
+            this._refresh();
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
     destroy() {
         this._stopStats();
+        if (this._levelsTimer)
+            GLib.source_remove(this._levelsTimer);
+        if (this._levelsId)
+            this._proxy.disconnectSignal(this._levelsId);
         if (this._menuId)
             this.menu.disconnect(this._menuId);
         if (this._signalId)

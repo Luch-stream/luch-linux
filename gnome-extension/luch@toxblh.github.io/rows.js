@@ -44,3 +44,13 @@ export function parsePicked(text) {
 export function serializePicked(map) {
     return JSON.stringify(Object.fromEntries(map));
 }
+
+/**
+ * The row's line: the TV, its model and what it does now, then its volume and battery as luchd's Devices says them
+ * (`levels`, PROTOCOL.md 4e) once they are known.
+ */
+export function label(name, model, doing, device) {
+    const line = [name, model, doing].filter(Boolean).join(' · ');
+    const levels = device?.levels?.text;
+    return typeof levels === 'string' && levels ? `${line} — ${levels}` : line;
+}
