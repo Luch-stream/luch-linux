@@ -117,8 +117,8 @@ ROOT_SCRIPT="
     sha=
     for base in $RELEASES; do
         rm -f \"\$T/luch.flatpak\" \"\$T/sum\"
-        if curl -fsSL --proto =https --proto-redir =https -m 30 -o \"\$T/sum\" \"\$base/luch.flatpak.sha256\" &&
-            curl -fsSL --proto =https --proto-redir =https -m 300 -o \"\$T/luch.flatpak\" \"\$base/luch.flatpak\"; then
+        if curl -fsSL --proto =https --proto-redir =https -m 30 --max-filesize 4096 -o \"\$T/sum\" \"\$base/luch.flatpak.sha256\" &&
+            curl -fsSL --proto =https --proto-redir =https -m 300 --max-filesize 268435456 -o \"\$T/luch.flatpak\" \"\$base/luch.flatpak\"; then
             want=\$(cut -d' ' -f1 \"\$T/sum\"); got=\$(sha256sum < \"\$T/luch.flatpak\" | cut -d' ' -f1)
             case \$want in *[!0-9a-f]*) want= ;; esac
             if [ \${#want} = 64 ] && [ \"\$got\" = \"\$want\" ]; then sha=\$got; break; fi

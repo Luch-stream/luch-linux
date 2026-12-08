@@ -21,6 +21,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 set -u
 umask 022
+LOCKED=                                          # this process's own: never taken from the environment
 APP=toxblh.luch.Luch
 STORE=/var/lib/luch
 RELEASES="https://github.com/Luch-stream/luch-linux/releases/download/deck-latest
@@ -36,9 +37,12 @@ hex64() { case $1 in *[!0-9a-f]*) return 1 ;; esac; [ ${#1} = 64 ]; }
 
 # /var/lib/luch, root's and closed to others' writes. An older Luch left a copy of the plugin there that the user owned:
 # whatever is not root's goes.
-store() {
+store_dir() {
     if [ -L "$STORE" ] || { [ -e "$STORE" ] && [ ! -d "$STORE" ]; }; then rm -f "$STORE"; fi
     mkdir -p "$STORE" && chown root:root "$STORE" && chmod 755 "$STORE" || die "cannot make $STORE"
+}
+store() {
+    lock
     local f
     for f in "$STORE"/* "$STORE"/.[!.]*; do
         [ -e "$f" ] || [ -L "$f" ] || continue
@@ -47,14 +51,19 @@ store() {
 }
 # Every file and folder under $1 is root's and no one else can write it; no link either (a release has none).
 all_root() { [ -e "$1" ] && [ -z "$(find "$1" \( -type l -o ! -user root -o -perm -0002 -o -perm -0020 \) -print -quit)" ]; }
-# One install at a time (the heal timer, the Decky plugin and luch-setup may all get to it). The lock file is root's
-# alone (0600): flock needs only a file one can open, and a user holding it would stop every install.
+# One install at a time (the heal timer, the Decky plugin and luch-setup may all get to it), and the store is looked
+# at only under the lock. The lock file is root's alone (0600): flock needs only a file one can open, and a user
+# holding it would stop every install. It is opened for appending, made if missing and never removed (two runs that
+# both found none would else each lock a file of their own); /var/lib/luch is root's, so no one else puts one there.
 lock() {
-    [ -n "${LOCKED:-}" ] && return 0
-    if [ -L "$STORE/.lock" ] || [ ! -f "$STORE/.lock" ]; then rm -rf "$STORE/.lock"; install -m600 /dev/null "$STORE/.lock"; fi
-    chmod 600 "$STORE/.lock" && exec 9>>"$STORE/.lock" && flock -w 600 9 || die "another install holds $STORE/.lock"
+    [ -n "$LOCKED" ] && return 0
+    store_dir
+    [ -L "$STORE/.lock" ] && rm -f "$STORE/.lock"     # an older Luch's store, not yet cleaned: root's own link
+    (umask 077; exec 9>>"$STORE/.lock") && exec 9>>"$STORE/.lock" && [ -f "$STORE/.lock" ] && chmod 600 "$STORE/.lock" &&
+        flock -w 600 9 || die "another install holds $STORE/.lock"
     LOCKED=1
 }
+unlock() { [ -n "$LOCKED" ] && exec 9>&-; LOCKED=; }
 state() { sed -n "s/^$1=//p" "$STORE/release" 2>/dev/null | tail -n1; }
 
 # After a failed download or install the same release is tried again later, each time twice as late (15 minutes, 30,
@@ -92,7 +101,7 @@ install_from() { # SHARE SHA256 COMMIT
     [ -f "$share/helper/luch-kms" ] && [ -f "$share/decky-plugin/main.py" ] || die "$share is not a Luch release"
     hex64 "$sha" && hex64 "$commit" || die "not a SHA-256 and a commit: $sha $commit"
     all_root "$share/" || die "$share is not root's: nothing is taken from it"
-    store; lock
+    store
     put_dir "$share/helper" "$STORE/helper" && chmod 755 "$STORE/helper/luch-kms" || die "cannot install the helper"
     put_dir "$share/decky-plugin" "$STORE/plugin" || die "cannot keep the plugin"
     rm -rf "$STORE/plugin/helper"
@@ -110,25 +119,29 @@ install_from() { # SHARE SHA256 COMMIT
             die "cannot install the self-heal's units"
         systemctl daemon-reload 2>/dev/null
     fi
-    printf 'sha256=%s\ncommit=%s\n' "$sha" "$commit" >"$STORE/release.new" && mv -f "$STORE/release.new" "$STORE/release"
+    # The releases installed before, newest first: a source still serving one of them is behind, not new.
+    { printf 'sha256=%s\ncommit=%s\n' "$sha" "$commit"
+      { state sha256; sed -n 's/^old=//p' "$STORE/release" 2>/dev/null; } | grep -vx "$sha" | grep -x '[0-9a-f]\{64\}' |
+          head -n 20 | sed 's/^/old=/'; } >"$STORE/release.new" && mv -f "$STORE/release.new" "$STORE/release"
     say "installed the release $commit (luch.flatpak $sha)"
 }
 
 # --- the release ----------------------------------------------------------------------------------------------------
 
-# The first source whose luch.flatpak has the SHA-256 it publishes, into the folder $1. Prints the SHA-256.
+CURL="curl -fsSL --proto =https --proto-redir =https"
+FLATPAK_MAX=268435456                              # luch.flatpak is a few MB: no source fills the disk
+# luch.flatpak with the SHA-256 $2 (the one published), from the first source that has it, into the folder $1. A source
+# that serves another one (a mirror not yet updated) is skipped: an older release is never taken for the new one.
 download() {
-    local base sha got
+    local base got
     for base in $RELEASES; do
-        rm -f "$1/luch.flatpak" "$1/luch.flatpak.sha256"
-        if curl -fsSL --proto =https --proto-redir =https -m 30 -o "$1/luch.flatpak.sha256" "$base/luch.flatpak.sha256" &&
-            sha=$(cut -d' ' -f1 "$1/luch.flatpak.sha256") && hex64 "$sha" &&
-            curl -fsSL --proto =https --proto-redir =https -m 300 -o "$1/luch.flatpak" "$base/luch.flatpak"; then
+        rm -f "$1/luch.flatpak"
+        if $CURL --max-filesize $FLATPAK_MAX -m 300 -o "$1/luch.flatpak" "$base/luch.flatpak"; then
             got=$(sha256sum <"$1/luch.flatpak" | cut -d' ' -f1)
-            [ "$got" = "$sha" ] && { echo "$sha"; return 0; }
-            say "$base: luch.flatpak does not match its SHA-256, trying the next source"
+            [ "$got" = "$2" ] && return 0
+            say "$base: luch.flatpak is not the published release ($got), trying the next source"
         else
-            say "$base: no release, trying the next source"
+            say "$base: no luch.flatpak, trying the next source"
         fi
     done
     return 1
@@ -137,7 +150,7 @@ download() {
 published() {
     local base t
     for base in $RELEASES; do
-        t=$(curl -fsSL --proto =https --proto-redir =https -m 30 "$base/luch.flatpak.sha256" 2>/dev/null | cut -d' ' -f1)
+        t=$($CURL --max-filesize 4096 -m 30 "$base/luch.flatpak.sha256" 2>/dev/null | head -c 4096 | cut -d' ' -f1)
         hex64 "$t" && { echo "$t"; return 0; }
     done
     return 1
@@ -165,15 +178,20 @@ update() { # [COMMIT of the user's Flatpak]
         fi
         return 3
     fi
+    if sed -n 's/^old=//p' "$STORE/release" 2>/dev/null | grep -qx "$sha"; then
+        say "the source that answered serves an older release ($sha); the helper stays at $(state commit)"
+        return 1
+    fi
     backoff_wait "$sha" || return 1
     tmp=$(mktemp -d) || return 1
-    local want=$sha
-    sha=$(download "$tmp") && commit=$(unpack "$tmp") &&
+    download "$tmp" "$sha" && commit=$(unpack "$tmp") && {
+        unlock          # the release's own script takes the lock to install
         bash "$tmp/fp/app/$APP/current/active/files/share/luch/deckyheal/luch-deck-root.sh" install \
-            "$tmp/fp/app/$APP/current/active/files/share/luch" "$sha" "$commit"
+            "$tmp/fp/app/$APP/current/active/files/share/luch" "$sha" "$commit"; }
     rc=$?
     rm -rf "$tmp"
-    if [ $rc = 0 ]; then rm -f "$FAILED"; else backoff_fail "$want"; fi
+    lock
+    if [ $rc = 0 ]; then rm -f "$FAILED"; else backoff_fail "$sha"; fi
     return $rc
 }
 
@@ -289,7 +307,20 @@ def rm(pl, name):
     except FileNotFoundError:
         return
     if stat.S_ISDIR(st.st_mode):
-        shutil.rmtree(name, dir_fd=pl)          # the fd-based walk: it follows no link
+        try:
+            shutil.rmtree(name, dir_fd=pl)      # the fd-based walk: it follows no link
+        except (OSError, RecursionError):
+            # Before Python 3.13 that walk keeps a descriptor per level and recurses: a tree the user made deep enough
+            # stops it. Its plugin.json goes then, so that Decky does not load the folder, and it is renamed out of
+            # the names Decky's plugin and the leftovers have.
+            fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=pl)
+            try:
+                os.unlink("plugin.json", dir_fd=fd)
+            except FileNotFoundError:
+                pass
+            finally:
+                os.close(fd)
+            os.rename(name, f".luch-gone.{os.getpid()}.{name.lstrip('.')}"[:200], src_dir_fd=pl, dst_dir_fd=pl)
     else:
         os.unlink(name, dir_fd=pl)
 
@@ -470,10 +501,10 @@ remove() { # USER
 case ${1:-} in
     install) [ $# = 4 ] || die "install SHARE SHA256 COMMIT"; install_from "$2" "$3" "$4" ;;
     update) update "${2:-}" ;;
-    deploy) [ $# = 2 ] || die "deploy USER"; store; lock; deploy "$2" ;;
+    deploy) [ $# = 2 ] || die "deploy USER"; store; deploy "$2" ;;
     deployed) [ $# = 2 ] || die "deployed USER"; deployed "$2" ;;
     missing) [ $# = 2 ] || die "missing USER"; plugin_py missing "$(home_of "$2")" "$(id -u "$2")" "$STORE/plugin" ;;
     setup) [ $# = 7 ] || die "setup USER MANAGE_DECKY NEED_DECKY SHARE SHA256 COMMIT"; shift; setup "$@" ;;
-    remove) [ $# = 2 ] || die "remove USER"; store; lock; remove "$2" ;;
+    remove) [ $# = 2 ] || die "remove USER"; store; remove "$2" ;;
     *) sed -n '2,/^# SPDX/p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
 esac

@@ -59,17 +59,24 @@ showing() {
         python3 -I -c 'import json, sys; sys.exit(0 if any(r[7] for r in json.load(sys.stdin)["data"][0]) else 1)' 2>/dev/null
 }
 # A show postpones a new release or a new plugin, at most 6 hours: what says a show runs is the user's own luchd.
+# $POSTPONED holds when it began to say so; it goes only when no show runs, so past 6 hours nothing waits any longer
+# until luchd says no show runs. Decided once per run: every step of this run sees the same answer.
 POSTPONED=/var/lib/luch/postponed
+POSTPONE=
 postpone() {
     local since
-    if ! showing; then rm -f "$POSTPONED"; return 1; fi
-    since=$(cat "$POSTPONED" 2>/dev/null)
-    case $since in '' | *[!0-9]*) since=$(date +%s); echo "$since" >"$POSTPONED" 2>/dev/null ;; esac
-    if [ $(($(date +%s) - since)) -ge 21600 ]; then
-        say "a show has been said to run for 6 hours: not waiting for it any longer"
-        rm -f "$POSTPONED"; return 1
+    if [ -z "$POSTPONE" ]; then
+        POSTPONE=1
+        if ! showing; then rm -f "$POSTPONED"
+        else
+            since=$(head -c 32 "$POSTPONED" 2>/dev/null)
+            case $since in '' | *[!0-9]*) since=$(date +%s); echo "$since" >"$POSTPONED" 2>/dev/null ;; esac
+            if [ $(($(date +%s) - since)) -ge 21600 ]; then
+                say "a show has been said to run since $(date -d "@$since" 2>/dev/null || echo "$since"): not waiting for it any longer"
+            else POSTPONE=0; fi
+        fi
     fi
-    return 0
+    return "$POSTPONE"
 }
 installed=$(as_user flatpak info -c toxblh.luch.Luch 2>/dev/null || true)
 # Only a commit (64 hex digits) is passed on from the user's Flatpak; anything else is no sign of a release.
@@ -86,8 +93,8 @@ bootstrap() {
     T=$(mktemp -d) || return 1
     for base in $RELEASES; do
         rm -f "$T/luch.flatpak" "$T/sum"
-        if curl -fsSL --proto =https --proto-redir =https -m 30 -o "$T/sum" "$base/luch.flatpak.sha256" &&
-            curl -fsSL --proto =https --proto-redir =https -m 300 -o "$T/luch.flatpak" "$base/luch.flatpak"; then
+        if curl -fsSL --proto =https --proto-redir =https --max-filesize 4096 -m 30 -o "$T/sum" "$base/luch.flatpak.sha256" &&
+            curl -fsSL --proto =https --proto-redir =https --max-filesize 268435456 -m 300 -o "$T/luch.flatpak" "$base/luch.flatpak"; then
             want=$(cut -d' ' -f1 "$T/sum"); got=$(sha256sum <"$T/luch.flatpak" | cut -d' ' -f1)
             if hex64 "$want" && [ "$got" = "$want" ]; then sha=$got; break; fi
             say "$base: luch.flatpak does not match its SHA-256"
