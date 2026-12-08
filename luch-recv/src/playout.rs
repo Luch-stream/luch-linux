@@ -902,10 +902,14 @@ impl Playout {
     /// packet that carries its nearest copy (`red_wait` behind it) has not come, nor any after it. The target covers
     /// that wait only once the regulator has followed it (1 ms a second): until then, with jitter, the packets right
     /// behind the lost one are here before its turn and it was concealed, its copy coming a few ms later and thrown
-    /// away. With 4 to 5 ms of jitter none of the first 19 losses of a stream was played from its copy.
+    /// away. With 4 to 5 ms of jitter none of the first 19 losses of a stream was played from its copy. Waited for no
+    /// longer than the copy's distance and the most the network's part of the target may be (40 ms; what the
+    /// concealment holds at full level): a carrier lost as well, or a network gone quiet with a packet behind the
+    /// lost frame here, ends in a concealment, not in a stretch without end.
     fn copy_to_come(&self, seq: i64, now: i64) -> bool {
         let losing = self.last_gap.is_some_and(|g| now - g < RED_WAIT_FOR_US);
-        if !losing || self.red_wait <= 0.0 {
+        let waited_us = self.concealed as f64 * 1e6 / RATE as f64;
+        if !losing || self.red_wait <= 0.0 || waited_us >= self.red_wait + self.max_wait {
             return false;
         }
         let len_us = self.packet as f64 * 1e6 / RATE as f64;
@@ -1645,6 +1649,14 @@ mod tests {
             let (x, s) = simulate(8.0, 100.0, net(true));
             let lost = without.plc - without.stretched;
             let name = format!("{jitter_us} µs: {lost} lost, {s:?}");
+            eprintln!(
+                "jitter up to {} ms: {lost} lost, repaired {}, plc {}, stretched {}, wait p99 {:.1} ms",
+                jitter_us * 4.0 / 1000.0,
+                s.repaired,
+                s.plc,
+                s.stretched,
+                s.audio_ms_at(0.99)
+            );
             assert!(lost > 10, "{name}");
             assert!(s.repaired * 10 >= lost * 8, "{name}");
             assert_eq!((s.underruns, s.resyncs), (0, 0), "{name}");
@@ -2456,6 +2468,51 @@ mod replay {
             0,
             "{name}"
         );
+    }
+
+    /// While losses come, a lost frame whose copy's packet has not come is waited for (`copy_to_come`); but when that
+    /// packet never comes either and nothing more does (the network gone quiet, one packet behind the lost frame
+    /// here), the wait ends: concealed, the packet behind played, and the sound stops as any starved one does. Before
+    /// the bound it was stretched on, without end, the packet behind it never played.
+    #[test]
+    fn a_copy_waited_for_is_given_up_when_nothing_more_comes() {
+        let mut p = Playout::new(2, Box::new(Pcm));
+        let mut out = vec![0i16; FRAME * 2];
+        let mut now = 0i64;
+        // 2 s steady with copies; frame 200 lost (so losses come: its copy comes before it), then 300 lost and only
+        // 301 after it, then nothing for a second.
+        for s in 0..=301u32 {
+            let at = s as i64 * FRAME_US + 300;
+            while now < at {
+                p.pull(&mut out, now, 0);
+                now += FRAME_US;
+            }
+            if s == 200 || s == 300 {
+                continue;
+            }
+            p.push(s, pts(s), tone(s), at);
+            for back in [2, 4].into_iter().filter(|&b| s >= b) {
+                p.push_copy(
+                    s - back,
+                    pts(s - back),
+                    tone(s - back),
+                    back as i64 * FRAME_US,
+                    at,
+                );
+            }
+        }
+        assert_eq!(p.stats.repaired, 1, "{:?}", p.stats);
+        let before = p.stats.clone();
+        for _ in 0..200 {
+            p.pull(&mut out, now, 0);
+            now += FRAME_US;
+        }
+        let s = &p.stats;
+        let name = format!("{before:?}\n{s:?}");
+        // Waited for (red_wait + max_wait, 40 ms: a few periods of 10 to 15 ms), then 301 played and the sound stopped.
+        assert!(s.stretched - before.stretched <= 8, "{name}");
+        assert_eq!(s.underruns - before.underruns, 1, "{name}");
+        assert!(p.next.is_none(), "{name}");
     }
 
     /// A sink that does not keep time yet (while it starts) takes frames as fast as they are made: dozens pulled at
