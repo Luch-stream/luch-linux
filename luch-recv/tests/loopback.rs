@@ -558,7 +558,10 @@ const KEPT: Duration = Duration::from_millis(5);
 /// of the test's made: a frame concealed or stretched, a longer wait, are then the machine's and not judged. What
 /// does not depend on time (the sound decoded, the losses counted, frames repaired from their copies) always is.
 struct Pace {
-    every: tokio::time::Interval,
+    period: Duration,
+    /// Made at the first tick: made before the test's media were (an encoder run between), its first tick was late
+    /// by that, not by the machine.
+    every: Option<tokio::time::Interval>,
     late: Duration,
     probe: Arc<std::sync::atomic::AtomicU64>,
     stop: Arc<std::sync::atomic::AtomicBool>,
@@ -581,7 +584,8 @@ impl Pace {
             }
         });
         Pace {
-            every: tokio::time::interval(period),
+            period,
+            every: None,
             late: Duration::ZERO,
             probe,
             stop,
@@ -589,7 +593,11 @@ impl Pace {
     }
 
     async fn tick(&mut self) {
-        let due = self.every.tick().await;
+        let period = self.period;
+        let every = self
+            .every
+            .get_or_insert_with(|| tokio::time::interval(period));
+        let due = every.tick().await;
         self.late = self.late.max(due.elapsed());
     }
 
