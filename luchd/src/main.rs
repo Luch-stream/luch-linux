@@ -119,6 +119,11 @@ struct State {
     levels: HashMap<String, levels::Levels>,
     /// Ways whose short query for levels is under way.
     asking: std::collections::HashSet<String>,
+    /// Ways by when their short query was last made, answered or not: none is asked twice within 5 s.
+    asked: HashMap<String, std::time::Instant>,
+    /// Ways by when their levels were last heard (a welcome, a pushed line, an answer): a failed query keeps them
+    /// for 2 minutes from then.
+    heard: HashMap<String, std::time::Instant>,
     docs: HashMap<String, (u64, u64)>, // id -> (page, pages) of the document it shows for us (4g)
     /// Receivers holding a photo or a document of ours: they send no `media_state` for those.
     stills: std::collections::HashSet<String>,
@@ -352,9 +357,10 @@ impl Luch {
         Value::Array(rows.collect()).to_string()
     }
 
-    /// Asks every TV listed for its volume and battery (PROTOCOL.md 4e): a Luch receiver not connected with the short
-    /// query, a Cast TV for its status, a DLNA renderer over RenderingControl. Returns at once; each answer comes as
-    /// LevelsChanged and in `Devices`' `levels`. A TV that does not answer within 1.5 s keeps what it had.
+    /// Asks the TVs listed for their volume and battery (PROTOCOL.md 4e): a Luch receiver from 0.5 on with the short
+    /// query, a Cast TV for its status, a DLNA renderer over RenderingControl; none this computer is connected or
+    /// sending to, none asked in the last 5 s. Returns at once; each answer comes as LevelsChanged and in `Devices`'
+    /// `levels`. A TV that does not answer within 1.5 s keeps what it had for 2 minutes from when it was last heard.
     async fn refresh_levels(&self, #[zbus(connection)] conn: &Connection) {
         tokio::spawn(levels::refresh(
             self.st.clone(),

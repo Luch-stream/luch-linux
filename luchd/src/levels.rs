@@ -4,20 +4,42 @@
 //! is asked for its RECEIVER_STATUS, a DLNA renderer for its RenderingControl's volume and mute. Each answer is told
 //! as it comes (`LevelsChanged`); none is waited for, and one that does not come in time leaves the old values.
 
-use std::{net::SocketAddr, time::Duration};
+use std::{
+    collections::HashSet,
+    net::SocketAddr,
+    time::{Duration, Instant},
+};
 
 use futures_util::{stream::FuturesUnordered, StreamExt};
-pub use luch_proto::levels::Levels;
+pub use luch_proto::levels::{should_ask, Levels};
 use serde_json::Value;
 use zbus::{object_server::SignalEmitter, Connection};
 
-use crate::{tv, Luch, Shared};
+use crate::{tv, Luch, Shared, State};
 
-/// How long one TV is given to answer the short query.
+/// How long one TV is given to answer the short query: connecting and its answer together.
 pub const WITHIN: Duration = Duration::from_millis(1500);
 
-/// A Luch receiver's levels by the short query: a probe hello on its plain port, the welcome, bye (PROTOCOL.md 1b,
-/// 4e). `id` and `host` are this computer's, as in every hello. None when nothing like a welcome comes `within`.
+/// A Luch receiver's welcome to the short query: a probe hello on its plain port, the welcome, bye (PROTOCOL.md 1b,
+/// 4e). `id` and `host` are this computer's, as in every hello. None when nothing like a welcome comes `within`, the
+/// connection included.
+async fn welcome(
+    addr: SocketAddr,
+    ifname: Option<&str>,
+    id: &str,
+    host: &str,
+    within: Duration,
+) -> Option<Value> {
+    let w = tokio::time::timeout(within, crate::probe(addr, ifname, id, host, None, within))
+        .await
+        .ok()?
+        .ok()?;
+    (w["t"] == "welcome").then_some(w)
+}
+
+/// A Luch receiver's levels by the short query, as a TV nothing was known of shows them (the tests' and luch-parity's
+/// way in; `refresh` applies the welcome to what is known).
+#[cfg_attr(not(test), allow(dead_code))]
 pub async fn query(
     addr: SocketAddr,
     ifname: Option<&str>,
@@ -25,24 +47,30 @@ pub async fn query(
     host: &str,
     within: Duration,
 ) -> Option<Levels> {
-    let w = tokio::time::timeout(within, crate::probe(addr, ifname, id, host, None, within))
-        .await
-        .ok()?
-        .ok()?;
-    (w["t"] == "welcome").then(|| {
-        let mut l = Levels::default();
-        l.apply_welcome(&w);
-        l
-    })
+    let w = welcome(addr, ifname, id, host, within).await?;
+    let mut l = Levels::default();
+    l.apply_welcome(&w);
+    Some(l)
 }
 
-/// Applies `f` to what is known of `id`; when that changed, tells it (`LevelsChanged`, the tray).
-pub async fn update(st: &Shared, conn: &Connection, id: &str, f: impl FnOnce(&mut Levels)) {
+/// Applies `f` to what is known of `id`, the values heard now (`heard`) or not; when they changed, tells it
+/// (`LevelsChanged`, the tray).
+async fn change(
+    st: &Shared,
+    conn: &Connection,
+    id: &str,
+    heard: bool,
+    f: impl FnOnce(&mut Levels, Duration),
+) {
     let now = {
         let mut s = st.lock().await;
+        let ago = s.heard.get(id).map_or(Duration::MAX, Instant::elapsed);
+        if heard {
+            s.heard.insert(id.to_string(), Instant::now());
+        }
         let l = s.levels.entry(id.to_string()).or_default();
         let before = l.clone();
-        f(l);
+        f(l, ago);
         (*l != before).then(|| l.to_json())
     };
     if let Some(json) = now {
@@ -51,6 +79,11 @@ pub async fn update(st: &Shared, conn: &Connection, id: &str, f: impl FnOnce(&mu
             let _ = Luch::levels_changed(&e, id, &json.to_string()).await;
         }
     }
+}
+
+/// Applies a line heard from or about `id` (a welcome, a pushed line, an answer) to what is known of it.
+pub async fn update(st: &Shared, conn: &Connection, id: &str, f: impl FnOnce(&mut Levels)) {
+    change(st, conn, id, true, |l, _| f(l)).await;
 }
 
 /// A line a connected receiver sent: its levels when it is about them (`volume`, `device`, `stats`).
@@ -67,13 +100,25 @@ enum Ask {
     Dlna(tv::Device),
 }
 
-/// Who to ask: Luch receivers listed but not connected (a connection's pushes keep those current), Cast TVs and DLNA
-/// renderers. A way already being asked is left alone, so menus opened one after another ask each TV once.
-async fn whom(st: &Shared, tvs: &tv::Tvs) -> Vec<(String, Ask)> {
-    let mut s = st.lock().await;
+/// What it answered.
+enum Got {
+    Welcome(Value),
+    Cast(Value),
+    Dlna(String, Option<String>),
+}
+
+/// Who to ask now (PROTOCOL.md 4e, "Whom it asks"), each marked as asked at `now`: Luch receivers listed that speak
+/// the probe (`tls_port` in their last welcome or `tls` in their TXT), Cast TVs and DLNA renderers; none this computer
+/// is connected or sending to (`playing`: the ways something plays on for us), none asked in the last 5 s.
+fn whom(
+    s: &mut State,
+    devices: Vec<tv::Device>,
+    playing: &HashSet<String>,
+    now: Instant,
+) -> Vec<(String, Ask)> {
     let mut out = Vec::new();
     for r in s.found.values() {
-        if s.conns.contains_key(&r.id) || !crate::listed(&s, r) {
+        if !crate::listed(s, r) {
             continue;
         }
         // The web receiver and a TV on its own Wi-Fi Direct network have no address to ask here.
@@ -83,18 +128,36 @@ async fn whom(st: &Shared, tvs: &tv::Tvs) -> Vec<(String, Ask)> {
         let ifname = Some(r.ifname.clone()).filter(|i| !i.is_empty());
         out.push((r.id.clone(), Ask::Luch(SocketAddr::new(ip, r.port), ifname)));
     }
-    for d in tvs.devices() {
+    for d in devices {
         match d.kind {
             tv::Kind::Cast => out.push((d.id.clone(), Ask::Cast(d))),
             tv::Kind::Dlna => out.push((d.id.clone(), Ask::Dlna(d))),
             _ => {}
         }
     }
-    out.retain(|(id, _)| s.asking.insert(id.clone()));
+    out.retain(|(id, ask)| {
+        // A Cast TV or a DLNA renderer always takes its question; a Luch receiver only from 0.5 on (the probe).
+        let tls = match ask {
+            Ask::Luch(..) => {
+                s.found.get(id).is_some_and(|r| r.tls_port > 0)
+                    || s.welcomes.get(id).is_some_and(|w| w["tls_port"].is_u64())
+            }
+            _ => true,
+        };
+        let connected =
+            s.conns.contains_key(id) || s.mirrors.contains_key(id) || playing.contains(id);
+        let asked = s.asked.get(id).map(|t| now.saturating_duration_since(*t));
+        should_ask(tls, connected, asked) && !s.asking.contains(id)
+    });
+    for (id, _) in &out {
+        s.asked.insert(id.clone(), now);
+        s.asking.insert(id.clone());
+    }
     out
 }
 
-/// The short query to every TV at once; each answer is applied as it comes. Returns when all answered or gave up.
+/// The short query to every TV that is to be asked, all at once; each answer is applied as it comes, each failure
+/// keeps young values and clears old ones. Returns when all answered or gave up.
 pub async fn refresh(
     st: Shared,
     conn: Connection,
@@ -103,7 +166,22 @@ pub async fn refresh(
     sender_id: String,
     host: String,
 ) {
-    let asks = whom(&st, &tvs).await;
+    let devices = tvs.devices();
+    let mut playing = HashSet::new();
+    let ids: Vec<String> = {
+        let s = st.lock().await;
+        s.found
+            .keys()
+            .cloned()
+            .chain(devices.iter().map(|d| d.id.clone()))
+            .collect()
+    };
+    for id in ids {
+        if tvs.with(&id, |_| ()).await.is_some() {
+            playing.insert(id);
+        }
+    }
+    let asks = whom(&mut *st.lock().await, devices, &playing, Instant::now());
     let mut all: FuturesUnordered<_> = asks
         .into_iter()
         .map(|(id, ask)| {
@@ -111,26 +189,20 @@ pub async fn refresh(
             async move {
                 let got = match ask {
                     Ask::Luch(addr, ifname) => {
-                        query(addr, ifname.as_deref(), sender_id, host, WITHIN).await
+                        welcome(addr, ifname.as_deref(), sender_id, host, WITHIN)
+                            .await
+                            .map(Got::Welcome)
                     }
                     Ask::Cast(d) => tokio::time::timeout(WITHIN, tv::castv2::status(&d))
                         .await
                         .ok()
                         .and_then(Result::ok)
-                        .map(|status| {
-                            let mut l = Levels::default();
-                            l.apply_cast(&status);
-                            l
-                        }),
+                        .map(Got::Cast),
                     Ask::Dlna(d) => tokio::time::timeout(WITHIN, tv::dlna::levels(&d, http))
                         .await
                         .ok()
                         .flatten()
-                        .map(|(volume, mute)| {
-                            let mut l = Levels::default();
-                            l.apply_dlna(Some(&volume), mute.as_deref());
-                            l
-                        }),
+                        .map(|(volume, mute)| Got::Dlna(volume, mute)),
                 };
                 (id, got)
             }
@@ -138,8 +210,16 @@ pub async fn refresh(
         .collect();
     while let Some((id, got)) = all.next().await {
         st.lock().await.asking.remove(&id);
-        if let Some(l) = got {
-            update(&st, &conn, &id, |old| *old = l).await;
+        match got {
+            Some(Got::Welcome(w)) => update(&st, &conn, &id, |l| l.apply_welcome(&w)).await,
+            Some(Got::Cast(status)) => update(&st, &conn, &id, |l| l.apply_cast(&status)).await,
+            Some(Got::Dlna(volume, mute)) => {
+                update(&st, &conn, &id, |l| {
+                    l.apply_dlna(Some(&volume), mute.as_deref())
+                })
+                .await
+            }
+            None => change(&st, &conn, &id, false, |l, ago| l.query_failed(ago)).await,
         }
     }
 }
@@ -176,6 +256,103 @@ mod tests {
             hello
         });
         (at, task)
+    }
+
+    /// A Luch receiver found by mDNS, its TXT `tls` given as `tls_port`.
+    fn found(s: &mut State, id: &str, tls_port: u16) {
+        s.found.insert(
+            id.to_string(),
+            crate::Receiver {
+                id: id.to_string(),
+                name: id.to_string(),
+                model: String::new(),
+                address: "192.0.2.7".into(),
+                ifname: String::new(),
+                ifindex: 0,
+                port: 47801,
+                tls_port,
+                service: "x".into(),
+            },
+        );
+    }
+
+    fn asked(s: &mut State, at: Instant) -> Vec<String> {
+        let mut ids: Vec<String> = whom(s, Vec::new(), &HashSet::new(), at)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        for id in &ids {
+            s.asking.remove(id); // as if each had answered at once
+        }
+        ids.sort();
+        ids
+    }
+
+    #[test]
+    fn a_tv_is_asked_once_in_5_s() {
+        let mut s = State::default();
+        found(&mut s, "a", 47802);
+        let t = Instant::now();
+        assert_eq!(asked(&mut s, t), ["a"]);
+        // A menu opened again, `luchctl list` in a loop: not again before its 5 s are up.
+        assert!(asked(&mut s, t + Duration::from_millis(100)).is_empty());
+        assert!(asked(&mut s, t + Duration::from_millis(4900)).is_empty());
+        assert_eq!(asked(&mut s, t + Duration::from_secs(5)), ["a"]);
+    }
+
+    #[test]
+    fn a_tv_being_asked_is_not_asked_again() {
+        let mut s = State::default();
+        found(&mut s, "a", 47802);
+        let t = Instant::now();
+        assert_eq!(whom(&mut s, Vec::new(), &HashSet::new(), t).len(), 1);
+        assert!(whom(
+            &mut s,
+            Vec::new(),
+            &HashSet::new(),
+            t + Duration::from_secs(6)
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn a_tv_this_computer_is_connected_or_sending_to_is_not_asked() {
+        let mut s = State::default();
+        found(&mut s, "connected", 47802);
+        found(&mut s, "mirrored", 47802);
+        found(&mut s, "playing", 47802);
+        found(&mut s, "free", 47802);
+        let (cmd, _) = tokio::sync::mpsc::channel(1);
+        let (events, _) = tokio::sync::broadcast::channel(1);
+        s.conns.insert(
+            "connected".into(),
+            crate::Conn {
+                cmd,
+                events,
+                media: None,
+                addrs: None,
+            },
+        );
+        s.mirrors
+            .insert("mirrored".into(), tokio::sync::mpsc::channel(1).0);
+        let playing = HashSet::from(["playing".to_string()]);
+        let got: Vec<String> = whom(&mut s, Vec::new(), &playing, Instant::now())
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(got, ["free"]);
+    }
+
+    #[test]
+    fn a_receiver_older_than_0_5_is_not_asked() {
+        let mut s = State::default();
+        found(&mut s, "old", 0);
+        found(&mut s, "txt", 47802);
+        found(&mut s, "welcome", 0);
+        s.welcomes
+            .insert("welcome".into(), json!({"t": "welcome", "tls_port": 47802}));
+        s.welcomes.insert("old".into(), json!({"t": "welcome"}));
+        assert_eq!(asked(&mut s, Instant::now()), ["txt", "welcome"]);
     }
 
     #[tokio::test]
