@@ -58,8 +58,10 @@ case "${1:-}" in
     --remove)
         # root's own script when it is there (root takes the plugin folder from it, not from here); an older install's
         # leftovers else
-        host pkexec sh -c "if [ -x /var/lib/luch/luch-deck-root.sh ] && [ \"\$(stat -c %u /var/lib/luch/luch-deck-root.sh)\" = 0 ]; then /var/lib/luch/luch-deck-root.sh remove '$(id -un)'; else
-            systemctl disable --now luch-deckyheal.timer 2>/dev/null; rm -rf /etc/systemd/system/luch-deckyheal.service /etc/systemd/system/luch-deckyheal.timer /etc/luch /var/lib/luch; systemctl daemon-reload; [ -L '$PLUGIN_DIR' ] || rm -rf '$PLUGIN_DIR'; systemctl restart plugin_loader; fi" || true
+        # The user and the plugin folder are arguments, not part of the script: nothing of theirs is read as code.
+        # The plugin folder of an older install is in the home folder: removed as the user, never by root by its path.
+        host pkexec sh -c 'if [ -x /var/lib/luch/luch-deck-root.sh ] && [ "$(stat -c %u /var/lib/luch/luch-deck-root.sh)" = 0 ]; then /var/lib/luch/luch-deck-root.sh remove "$1"; else
+            systemctl disable --now luch-deckyheal.timer 2>/dev/null; rm -rf /etc/systemd/system/luch-deckyheal.service /etc/systemd/system/luch-deckyheal.timer /etc/luch /var/lib/luch; systemctl daemon-reload; runuser -u "$1" -- rm -rf -- "$2" 2>/dev/null; systemctl restart plugin_loader; fi' sh "$(id -un)" "$PLUGIN_DIR" || true
         host sh -c "systemctl --user disable --now luchd-flatpak.service 2>/dev/null; rm -f '$UNIT'; systemctl --user daemon-reload
             rm -rf \$HOME/.local/share/plasma/plasmoids/toxblh.luch.panel
             qdbus6 org.kde.plasmashell /PlasmaShell org.kde.PlasmaShell.evaluateScript 'for (var p of panels()) for (var w of p.widgets()) if (w.type==\"org.kde.plasma.systemtray\") { w.currentConfigGroup=[\"General\"]; [\"extraItems\",\"shownItems\",\"hiddenItems\"].forEach(function(k){ var a=w.readConfig(k).toString().split(\",\").filter(function(i){ return i!=\"toxblh.luch.panel\" && i!=\"toxblh.luch.Luch\" && i!=\"toxblh.luch.Luch.desktop\" }); w.writeConfig(k, a.join(\",\")) }); w.reloadConfig() }' >/dev/null 2>&1; true"
@@ -101,10 +103,15 @@ fi
 # the release itself (GitHub, then ALS), checks it against the SHA-256 the release publishes and unpacks it into a
 # Flatpak installation of root's own, in a folder only root can open: what root installs and runs comes from there.
 RELEASES="https://github.com/Luch-stream/luch-linux/releases/download/deck-latest https://altlinux.space/Luch/luch-linux/releases/download/deck-latest"
+# The user, LUCH_MANAGE_DECKY and whether Decky Loader is needed are the script's arguments ($1 $2 $3), not part of its
+# text: nothing from the environment is read as code by root.
 ROOT_SCRIPT="
     set -e
     echo start
     umask 022
+    user=\$1 manage=\$2 need=\$3
+    case \$manage\$need in 00|01|10|11) ;; *) echo 'luch-setup: bad arguments' >&2; exit 1 ;; esac
+    id -u -- \"\$user\" >/dev/null
     T=\$(mktemp -d)
     trap 'rm -rf \"\$T\"' EXIT
     sha=
@@ -121,7 +128,7 @@ ROOT_SCRIPT="
     FLATPAK_USER_DIR=\"\$T/fp\" flatpak install --user --no-deps --noninteractive -y \"\$T/luch.flatpak\" >&2
     commit=\$(FLATPAK_USER_DIR=\"\$T/fp\" flatpak info --user -c $APP)
     S=\"\$T/fp/app/$APP/current/active/files/share/luch\"
-    bash \"\$S/deckyheal/luch-deck-root.sh\" setup '$USER_NAME' '$MANAGE_DECKY' '$need_decky' \"\$S\" \"\$sha\" \"\$commit\"
+    bash \"\$S/deckyheal/luch-deck-root.sh\" setup \"\$user\" \"\$manage\" \"\$need\" \"\$S\" \"\$sha\" \"\$commit\"
 "
 
 user_part() {
@@ -293,7 +300,7 @@ fail() {
 # Stages 1-2: Decky Loader and the plugin (root, one password prompt). The job prints "start" when the password is
 # accepted, a line per stage, and "exit:N" at the end.
 : > "$STF"
-( host pkexec sh -c "$ROOT_SCRIPT" >> "$STF" 2>> "$LOG"; echo "exit:$?" >> "$STF" ) & JOB=$!
+( host pkexec sh -c "$ROOT_SCRIPT" sh "$USER_NAME" "$MANAGE_DECKY" "$need_decky" >> "$STF" 2>> "$LOG"; echo "exit:$?" >> "$STF" ) & JOB=$!
 if [ "$MODE" = menu ]; then
     # Nothing but the system's password dialog is on the screen until the password is accepted.
     until grep -q '^start' "$STF" || job_over; do sleep 0.3; done

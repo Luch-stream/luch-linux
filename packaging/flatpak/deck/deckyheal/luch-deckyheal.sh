@@ -58,6 +58,43 @@ showing() {
         python3 -c 'import json, sys; sys.exit(0 if any(r[7] for r in json.load(sys.stdin)["data"][0]) else 1)' 2>/dev/null
 }
 installed=$(as_user flatpak info -c toxblh.luch.Luch 2>/dev/null || true)
+# Only a commit (64 hex digits) is passed on from the user's Flatpak; anything else is no sign of a release.
+commit=$installed
+case $commit in *[!0-9a-f]*) commit= ;; *) [ ${#commit} = 64 ] || commit= ;; esac
+
+# 1b. An install made by an older Luch: its heal put this script here, but there is no root's luch-deck-root.sh yet
+#     (and the plugin and helper there are copies the user owns). The release is downloaded, checked and installed from
+#     here, as luch-setup's password step does: no need to run luch-setup again.
+RELEASES="https://github.com/Luch-stream/luch-linux/releases/download/deck-latest https://altlinux.space/Luch/luch-linux/releases/download/deck-latest"
+hex64() { case $1 in *[!0-9a-f]*) return 1 ;; esac; [ ${#1} = 64 ]; }
+bootstrap() {
+    local T base want got sha='' rel S rc=1
+    T=$(mktemp -d) || return 1
+    for base in $RELEASES; do
+        rm -f "$T/luch.flatpak" "$T/sum"
+        if curl -fsSL --proto =https -m 30 -o "$T/sum" "$base/luch.flatpak.sha256" &&
+            curl -fsSL --proto =https -m 300 -o "$T/luch.flatpak" "$base/luch.flatpak"; then
+            want=$(cut -d' ' -f1 "$T/sum"); got=$(sha256sum <"$T/luch.flatpak" | cut -d' ' -f1)
+            if hex64 "$want" && [ "$got" = "$want" ]; then sha=$got; break; fi
+            say "$base: luch.flatpak does not match its SHA-256"
+        fi
+    done
+    if [ -z "$sha" ]; then
+        say "no source gave luch.flatpak with a matching SHA-256"
+    elif FLATPAK_USER_DIR="$T/fp" flatpak install --user --no-deps --noninteractive -y "$T/luch.flatpak" >/dev/null 2>&1 &&
+        rel=$(FLATPAK_USER_DIR="$T/fp" flatpak info --user -c toxblh.luch.Luch) && hex64 "$rel"; then
+        S=$T/fp/app/toxblh.luch.Luch/current/active/files/share/luch
+        bash "$S/deckyheal/luch-deck-root.sh" install "$S" "$sha" "$rel"; rc=$?
+    else
+        say "flatpak could not unpack luch.flatpak"
+    fi
+    rm -rf "$T"
+    return $rc
+}
+if [ -n "$installed" ] && { [ ! -x "$ROOT" ] || [ "$(stat -c %u "$ROOT")" != 0 ]; }; then
+    say "no root's luch-deck-root.sh (an install by an older Luch): taking the release"
+    bootstrap && say "the release is installed" || say "the release was not installed; at the next check"
+fi
 
 # 2. A new release: the user's Flatpak is not the commit root installed last (the user's Flatpak is only a sign here).
 #    luch-deck-root.sh downloads the release, checks its SHA-256 and takes the helper, the plugin and these scripts from
@@ -67,7 +104,7 @@ if [ -n "$installed" ] && [ -x "$ROOT" ]; then
     if showing; then
         say "a show is running: a new release is looked for at the next check"
     else
-        "$ROOT" update "$installed"
+        "$ROOT" update "$commit"
         case $? in
             0) say "a new release is installed"; restart=1 ;;
             3) ;;

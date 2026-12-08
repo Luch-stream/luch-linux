@@ -26,6 +26,8 @@ https://altlinux.space/Luch/luch-linux/releases/download/deck-latest"
 UNITS=/etc/systemd/system
 say() { echo "luch-deck-root: $*" >&2; }
 die() { say "$*"; exit 1; }
+# A SHA-256 or a Flatpak commit: 64 hex digits, nothing else.
+hex64() { case $1 in *[!0-9a-f]*) return 1 ;; esac; [ ${#1} = 64 ]; }
 [ "$(id -u)" = 0 ] || die "run as root"
 
 # --- the store ------------------------------------------------------------------------------------------------------
@@ -58,6 +60,7 @@ put_dir() {
 install_from() { # SHARE SHA256 COMMIT
     local share=$1 sha=$2 commit=$3 f
     [ -f "$share/helper/luch-kms" ] && [ -f "$share/decky-plugin/main.py" ] || die "$share is not a Luch release"
+    hex64 "$sha" && hex64 "$commit" || die "not a SHA-256 and a commit: $sha $commit"
     all_root "$share/" || die "$share is not root's: nothing is taken from it"
     store; lock
     put_dir "$share/helper" "$STORE/helper" && chmod 755 "$STORE/helper/luch-kms" || die "cannot install the helper"
@@ -86,7 +89,7 @@ download() {
     for base in $RELEASES; do
         rm -f "$1/luch.flatpak" "$1/luch.flatpak.sha256"
         if curl -fsSL --proto =https -m 30 -o "$1/luch.flatpak.sha256" "$base/luch.flatpak.sha256" &&
-            sha=$(cut -d' ' -f1 "$1/luch.flatpak.sha256") && [ ${#sha} = 64 ] &&
+            sha=$(cut -d' ' -f1 "$1/luch.flatpak.sha256") && hex64 "$sha" &&
             curl -fsSL --proto =https -m 300 -o "$1/luch.flatpak" "$base/luch.flatpak"; then
             got=$(sha256sum <"$1/luch.flatpak" | cut -d' ' -f1)
             [ "$got" = "$sha" ] && { echo "$sha"; return 0; }
@@ -102,7 +105,7 @@ published() {
     local base t
     for base in $RELEASES; do
         t=$(curl -fsSL --proto =https -m 30 "$base/luch.flatpak.sha256" 2>/dev/null | cut -d' ' -f1)
-        [ ${#t} = 64 ] && { echo "$t"; return 0; }
+        hex64 "$t" && { echo "$t"; return 0; }
     done
     return 1
 }
@@ -116,6 +119,7 @@ unpack() {
 
 update() { # [COMMIT of the user's Flatpak]
     local user=${1:-} sha commit tmp rc
+    hex64 "$user" || user=        # only a commit is taken from the user's Flatpak, nothing else goes into release
     store
     if [ -n "$user" ] && [ "$user" = "$(state commit)" ]; then return 3; fi
     sha=$(published) || { say "no source answered; the helper stays as it is"; return 1; }
@@ -139,36 +143,203 @@ update() { # [COMMIT of the user's Flatpak]
 # --- Decky ----------------------------------------------------------------------------------------------------------
 
 home_of() { getent passwd "$1" | cut -d: -f6; }
-# Decky's folder of the Luch plugin (a store install may name it otherwise), else homebrew/plugins/Luch. Fails when
-# the way there is not plain folders: ~/homebrew is the user's, and a link there would send root's writes elsewhere.
-plugin_dir() {
-    local hb d
-    hb=$(home_of "$1")/homebrew
-    for d in "$hb" "$hb/plugins"; do
-        [ -d "$d" ] && [ ! -L "$d" ] || { say "$d is not a folder (or is a link): the plugin is left alone"; return 1; }
-    done
-    for d in "$hb"/plugins/*/; do
-        d=${d%/}
-        [ -L "$d" ] && continue
-        grep -qs '"name": *"Luch' "$d/plugin.json" && { echo "$d"; return 0; }
-    done
-    echo "$hb/plugins/Luch"
+
+# Decky's plugin folder. ~/homebrew is the user's, so no path through it is ever used twice: the home folder is opened
+# through root's own folders, every step under it with O_NOFOLLOW, and all root does there (remove, create, copy,
+# owner, mode, rename) is relative to the folders it opened. A link the user puts in the way, before or during, is
+# not followed. The plugin's folder is the one whose plugin.json names Luch (a store install may name it otherwise),
+# of plain letters, digits, spaces and ._- only, else Luch.
+#   plugin_py deploy|deployed|remove HOME UID STORE_PLUGIN
+plugin_py() {
+    python3 - "$@" <<'EOF'
+import os, re, shutil, stat, sys
+
+DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+FILE = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}\Z")
+FILES = ("main.py", "dist/index.js", "plugin.json")
+cmd, home, uid, src = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
+
+
+def say(msg):
+    print("luch-deck-root: " + msg, file=sys.stderr)
+
+
+def open_home():
+    """The home folder, reached through folders that are root's alone (so the way there is root's to decide)."""
+    real = os.path.realpath(home)
+    fd = os.open("/", DIR)
+    try:
+        for part in [p for p in real.split("/") if p]:
+            st = os.fstat(fd)
+            if st.st_uid != 0 or st.st_mode & 0o022:
+                raise OSError(f"a folder above {real} is not root's alone")
+            nfd = os.open(part, DIR, dir_fd=fd)
+            os.close(fd)
+            fd = nfd
+        if os.fstat(fd).st_uid not in (0, uid):
+            raise OSError(f"{real} is not the user's")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def plugins():
+    """~/homebrew/plugins, opened; None when it is not there as plain folders."""
+    h = open_home()
+    try:
+        hb = os.open("homebrew", DIR, dir_fd=h)
+    except OSError:
+        return None
+    finally:
+        os.close(h)
+    try:
+        return os.open("plugins", DIR, dir_fd=hb)
+    except OSError:
+        return None
+    finally:
+        os.close(hb)
+
+
+def read(fd, rel):
+    """The file rel under the folder fd, not through a link; None when it is not a plain file there."""
+    parts = rel.split("/")
+    fds = []
+    try:
+        cur = fd
+        for part in parts[:-1]:
+            cur = os.open(part, DIR, dir_fd=cur)
+            fds.append(cur)
+        f = os.open(parts[-1], FILE, dir_fd=cur)
+        with os.fdopen(f, "rb") as fh:
+            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                return None
+            return fh.read(1 << 24)
+    except OSError:
+        return None
+    finally:
+        for f in fds:
+            os.close(f)
+
+
+def is_luch(pl, name):
+    try:
+        fd = os.open(name, DIR, dir_fd=pl)
+    except OSError:
+        return False
+    try:
+        text = read(fd, "plugin.json")
+    finally:
+        os.close(fd)
+    return text is not None and re.search(rb'"name": *"Luch', text) is not None
+
+
+def find(pl):
+    for name in sorted(os.listdir(pl)):
+        if NAME.match(name) and is_luch(pl, name):
+            return name
+    return "Luch"
+
+
+def rm(pl, name):
+    try:
+        st = os.stat(name, dir_fd=pl, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    if stat.S_ISDIR(st.st_mode):
+        shutil.rmtree(name, dir_fd=pl)          # the fd-based walk: it follows no link
+    else:
+        os.unlink(name, dir_fd=pl)
+
+
+def copy(s, d):
+    """root's store folder s into the new folder d: root's files, created here, modes set on them by descriptor."""
+    for e in os.scandir(s):
+        st = e.stat(follow_symlinks=False)
+        if stat.S_ISDIR(st.st_mode):
+            os.mkdir(e.name, 0o755, dir_fd=d)
+            sd = os.open(e.name, DIR, dir_fd=s)
+            dd = os.open(e.name, DIR, dir_fd=d)
+            try:
+                os.fchmod(dd, 0o755)
+                copy(sd, dd)
+            finally:
+                os.close(sd)
+                os.close(dd)
+        elif stat.S_ISREG(st.st_mode):
+            mode = 0o755 if st.st_mode & 0o111 else 0o644
+            sf = os.open(e.name, FILE, dir_fd=s)
+            df = os.open(e.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, mode, dir_fd=d)
+            with os.fdopen(sf, "rb") as a, os.fdopen(df, "wb") as b:
+                shutil.copyfileobj(a, b)
+                os.fchmod(b.fileno(), mode)
+
+
+def all_root(fd):
+    st = os.fstat(fd)
+    if st.st_uid != 0 or st.st_mode & 0o022:
+        return False
+    for e in os.scandir(fd):
+        st = e.stat(follow_symlinks=False)
+        if stat.S_ISLNK(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
+            return False
+        if stat.S_ISDIR(st.st_mode):
+            sub = os.open(e.name, DIR, dir_fd=fd)
+            try:
+                if not all_root(sub):
+                    return False
+            finally:
+                os.close(sub)
+    return True
+
+
+pl = plugins()
+if pl is None:
+    if cmd == "deploy":
+        say(f"{home}/homebrew/plugins is not a plain folder (or is a link): the plugin is left alone")
+        sys.exit(1)
+    sys.exit(0)                                  # nothing there to check or take away
+name = find(pl)
+if cmd == "deploy":
+    tmp, old = f".{name}.luch-new.{os.getpid()}", f".{name}.luch-old.{os.getpid()}"
+    rm(pl, tmp)
+    rm(pl, old)
+    os.mkdir(tmp, 0o755, dir_fd=pl)
+    d = os.open(tmp, DIR, dir_fd=pl)
+    if os.fstat(d).st_uid != 0:
+        say("the new plugin folder was swapped for another: the plugin is left alone")
+        sys.exit(1)
+    s = os.open(src, DIR)                        # root's store, checked by the caller
+    copy(s, d)
+    os.fchmod(d, 0o755)
+    try:
+        os.rename(name, old, src_dir_fd=pl, dst_dir_fd=pl)
+    except FileNotFoundError:
+        pass
+    os.rename(tmp, name, src_dir_fd=pl, dst_dir_fd=pl)
+    rm(pl, old)
+    say(f"the plugin is in {home}/homebrew/plugins/{name}")
+elif cmd == "deployed":
+    try:
+        d = os.open(name, DIR, dir_fd=pl)
+    except OSError:
+        sys.exit(1)
+    s = os.open(src, DIR)
+    same = all(read(s, f) is not None and read(s, f) == read(d, f) for f in FILES)
+    sys.exit(0 if same and all_root(d) else 1)
+elif cmd == "remove":
+    rm(pl, name)
+EOF
 }
 deploy() { # USER
-    local plug
     [ -f "$STORE/plugin/main.py" ] && all_root "$STORE/plugin" || die "no root's copy of the plugin in $STORE"
-    plug=$(plugin_dir "$1") || return 1
-    rm -rf "$plug" && mkdir -p "$plug" && cp -R "$STORE/plugin/." "$plug/" && chown -R root:root "$plug" &&
-        chmod -R u+rwX,go+rX,go-w "$plug" || die "cannot put the plugin into $plug"
-    say "the plugin is in $plug"
+    plugin_py deploy "$(home_of "$1")" "$(id -u "$1")" "$STORE/plugin"
 }
 # Whether Decky's plugin is root's copy, whole and root's own.
 deployed() { # USER
-    local plug f
     [ -f "$STORE/plugin/main.py" ] && all_root "$STORE/plugin" || return 0   # no copy to put there
-    plug=$(plugin_dir "$1") || return 0          # nothing to do there
-    for f in main.py dist/index.js plugin.json; do cmp -s "$STORE/plugin/$f" "$plug/$f" || return 1; done
-    all_root "$plug"
+    plugin_py deployed "$(home_of "$1")" "$(id -u "$1")" "$STORE/plugin"
 }
 
 # The Luch plugin 0.4.0 from the Decky store made these folders root's; the user's widget needs them back. Only plain
@@ -232,11 +403,10 @@ setup() { # USER MANAGE_DECKY NEED_DECKY SHARE SHA256 COMMIT
 }
 
 remove() { # USER
-    local plug
     systemctl disable --now luch-deckyheal.timer 2>/dev/null
     rm -f "$UNITS/luch-deckyheal.service" "$UNITS/luch-deckyheal.timer"; rm -rf /etc/luch
     systemctl daemon-reload
-    if plug=$(plugin_dir "$1"); then rm -rf "$plug"; fi
+    plugin_py remove "$(home_of "$1")" "$(id -u "$1")" "$STORE/plugin"
     pkill -x luch-kms
     rm -rf "$STORE"
     systemctl restart plugin_loader

@@ -71,12 +71,17 @@ for src in $ORDER; do
         unit_template > "$tmp/unit"
 
     systemctl stop plugin_loader 2>/dev/null
-    # The layout Decky's own installer leaves: ~/homebrew and its folders the user's, the binary root's.
+    # The layout Decky's own installer leaves: ~/homebrew and its folders the user's. Everything there is done as the
+    # user, the binary too: root removing or writing by a path in the home folder would follow a link the user put in
+    # its way. (The user can replace the binary in their own folder either way: that is Decky Loader's design.)
     as_user mkdir -p "$HB/plugins" || { say "cannot make $HB"; rm -rf "$tmp"; exit 1; }
     if [ -L "$HB" ] || [ -L "$HB/services" ]; then say "$HB/services is a link: not touched"; rm -rf "$tmp"; exit 1; fi
-    as_user rm -rf "$HB/services" 2>/dev/null || rm -rf "$HB/services"
+    # What the user cannot remove (a folder root made there) is moved aside, by the user, not removed by root.
+    as_user rm -rf "$HB/services" 2>/dev/null || as_user mv -T "$HB/services" "$HB/services.old.$$" ||
+        { say "cannot clear $HB/services"; rm -rf "$tmp"; exit 1; }
     as_user mkdir -p "$HB/services/.systemd" || { say "cannot make $HB/services"; rm -rf "$tmp"; exit 1; }
-    install -m755 "$tmp/PluginLoader" "$HB/services/PluginLoader"     # a new file: a link there is replaced, not followed
+    chmod 755 "$tmp"; chmod 644 "$tmp/PluginLoader"
+    as_user install -m755 "$tmp/PluginLoader" "$HB/services/PluginLoader" || { say "cannot write $HB/services"; rm -rf "$tmp"; exit 1; }
     printf '%s\n' "$tag" | as_user tee "$HB/services/.loader.version" >/dev/null
     sed "s|\${HOMEBREW_FOLDER}|$HB|" "$tmp/unit" > /etc/systemd/system/plugin_loader.service
     as_user tee "$HB/services/.systemd/plugin_loader-release.service" < "$tmp/unit" >/dev/null

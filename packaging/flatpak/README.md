@@ -55,13 +55,20 @@ itself:
 The user's Flatpak is only a sign: when its commit is not the one recorded, `luch-deckyheal` asks the release for its
 SHA-256 (a few bytes) and, when that changed, does 1-3 again (not during a show). A Flatpak that is not the published
 release (a developer's build) leaves root's copy as it is, with a line in `journalctl -u luch-deckyheal`. A plugin from
-the Decky store does 1-3 itself when `/var/lib/luch/helper` is missing.
+the Decky store does 1-3 itself when `/var/lib/luch/helper` is missing. A Deck set up by an older Luch (no
+root's `luch-deck-root.sh` yet) is moved over by `luch-deckyheal` on its next run: it does 1-3 itself.
 
-Root writes nothing in the home folder through a path the user controls: Decky Loader's version file, unit copy and
-`~/.steam/steam/.cef-enable-remote-debugging` are written as the user, the plugin folder is left alone when
-`~/homebrew` or `~/homebrew/plugins` is a link, the plasma folders an older store plugin made root's are given back
-without following links, and Decky's settings file is opened with `O_NOFOLLOW`. Decky's own unit is written from a
-template, never from the copy in `~/homebrew/services/.systemd`.
+Root follows no path the user controls in the home folder. Decky Loader's binary, version file, unit copy and
+`~/.steam/steam/.cef-enable-remote-debugging` are written (and an old `~/homebrew/services` removed) as the user. The
+plugin folder is reached from the home folder with every step opened without following a link (`~/homebrew`,
+`~/homebrew/plugins` and the plugin's own folder), and root's copy is made, given its owner and modes, and renamed
+into place relative to those opened folders: a link the user puts there, before or while root works, is refused or
+replaced, never followed. Only a folder named with letters, digits, spaces and `._-` is taken as the plugin's. Decky's
+settings file is reached the same way and written as a new file renamed over the old one, so a link or another file
+there is replaced, not written through or cut short. The plasma folders an older store plugin made root's are given
+back without following links. Decky's own unit is written from a template, never from the copy in
+`~/homebrew/services/.systemd`. The helper starts with root's `HOME`, no `XDG_*` and no Mesa shader cache, so Mesa
+reads nothing from the user's home. Of the user's Flatpak only a commit (64 hex digits) is ever read.
 
 What this does not change: Decky Loader itself lives in `~/homebrew`, which Decky's installer gives to the user, and
 runs `~/homebrew/services/PluginLoader` and every plugin's `main.py` as root. A program running as the user can replace

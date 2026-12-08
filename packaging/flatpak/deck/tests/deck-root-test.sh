@@ -41,7 +41,7 @@ case $url in
     https://github.com/Luch-stream/luch-linux/releases/download/deck-latest/*) f=/fake/www/github/${url##*/} ;;
     https://altlinux.space/Luch/luch-linux/releases/download/deck-latest/*) f=/fake/www/als/${url##*/} ;;
     *decky-loader/releases*) f=/fake/www/decky.json ;;
-    */PluginLoader) f=/fake/www/PluginLoader ;;
+    */PluginLoader | */PluginLoader-arm64) f=/fake/www/PluginLoader ;;
     *plugin_loader-release.service) f=/fake/www/decky.service ;;
     *) exit 22 ;;
 esac
@@ -83,7 +83,8 @@ cat >$F/bin/flatpak-spawn <<'EOF'
 [ "$1" = --host ] && shift
 if [ "$1" = pkexec ]; then
     shift; [ "$1" = sh ] && [ "$2" = -c ] || exit 1
-    printf '%s' "$3" >/fake/root-script; printf 'start\ndecky\nplugin\n'; exit 0
+    printf '%s' "$3" >/fake/root-script; shift 4; printf '%s\0' "$@" >/fake/root-args
+    printf 'start\ndecky\nplugin\n'; exit 0
 fi
 exec "$@"
 EOF
@@ -102,7 +103,7 @@ release() {
     cp $D/deckyheal/* $t/files/share/luch/deckyheal/
     cp -R $D/plasmoid $t/files/share/luch/plasmoid; cp $D/Install-Luch.desktop $t/files/share/luch/
     install -Dm644 $SRC/assets/luch.svg $t/files/share/icons/hicolor/scalable/apps/$APP.svg
-    echo "commit-$2" >$t/commit
+    printf '%s' "commit-$2" | sha256sum | cut -d' ' -f1 >$t/commit     # a commit is 64 hex digits
     tar -czf "$1/luch.flatpak" -C $t ./commit ./files
     (cd "$1" && sha256sum luch.flatpak >luch.flatpak.sha256)
     rm -rf $t
@@ -123,7 +124,7 @@ user_flatpak() { # version, then what to plant: evil
 }
 decky_release() {
     printf '#!/bin/sh\necho loader\n' >$F/www/PluginLoader
-    printf '[{"tag_name":"v3.1.0","prerelease":false,"draft":false,"assets":[{"name":"PluginLoader","browser_download_url":"https://example.org/PluginLoader"}]}]' >$F/www/decky.json
+    printf '[{"tag_name":"v3.1.0","prerelease":false,"draft":false,"assets":[{"name":"PluginLoader","browser_download_url":"https://example.org/PluginLoader"},{"name":"PluginLoader-arm64","browser_download_url":"https://example.org/PluginLoader-arm64"}]}]' >$F/www/decky.json
     printf '[Unit]\nDescription=SteamDeck Plugin Loader\n[Service]\nUser=root\nExecStart=${HOMEBREW_FOLDER}/services/PluginLoader\n' >$F/www/decky.service
 }
 # A Deck with Decky Loader as Decky's own installer leaves it: ~/homebrew the user's, the binary root's.
@@ -137,18 +138,20 @@ decky() {
 reset() {
     systemctl disable luch-deckyheal.timer >/dev/null 2>&1
     rm -rf /home/deck /var/lib/luch /etc/luch /etc/systemd/system/luch-deckyheal.* /etc/systemd/system/plugin_loader.service \
-        /victim* /evil-ran $F/root-script $F/*.log $F/www/github/* $F/www/als/*
+        /victim* /Luch /evil-ran $F/root-script $F/root-args $F/*.log $F/www/github/* $F/www/als/*
     install -d -o deck -g deck /home/deck
     mkdir -p /etc/systemd/system /etc/avahi
-    for f in root-script curl.log systemctl.log; do : >$F/$f; chmod 666 $F/$f; done
+    for f in root-script root-args curl.log systemctl.log; do : >$F/$f; chmod 666 $F/$f; done
 }
 # What luch-setup does, as the deck user (the root part is kept in /fake/root-script), then the root part as root.
 setup() {
     runuser -u deck -- env HOME=/home/deck XDG_RUNTIME_DIR=/tmp/deck-run LANG=C PATH="$PATH" bash $D/luch-setup \
         >/tmp/setup.out 2>&1 </dev/null
     [ -s $F/root-script ] || { echo "    (luch-setup gave pkexec no script)"; cat /tmp/setup.out | tail -5; return 1; }
-    sh -c "$(cat $F/root-script)" >/tmp/root.out 2>&1 || { echo "    (the root script failed)"; tail -5 /tmp/root.out; return 1; }
+    root_script >/tmp/root.out 2>&1 || { echo "    (the root script failed)"; tail -5 /tmp/root.out; return 1; }
 }
+# pkexec's script as root, with the arguments luch-setup gave it
+root_script() { local args=(); [ -s $F/root-args ] && mapfile -d '' args <$F/root-args; sh -c "$(cat $F/root-script)" sh "${args[@]}"; }
 plugin() { echo /home/deck/homebrew/plugins/Luch; }
 heal() { bash /var/lib/luch/luch-deckyheal.sh >/tmp/heal.out 2>&1; }
 mkdir -p /tmp/deck-run && chown deck: /tmp/deck-run
@@ -163,6 +166,7 @@ check "luch-setup hands pkexec a script" setup
 check "the root script takes nothing from the user's Flatpak" \
     sh -c "! grep -q '/home/deck/.local/share/flatpak' $F/root-script"
 check "the root script checks the download's SHA-256" grep -q sha256 $F/root-script
+check "nothing of the user's environment is part of the root script" sh -c "! grep -qE \"'deck'|LUCH_MANAGE\" $F/root-script"
 check "nothing of what the user planted ran as root" test ! -e /evil-ran
 check "the plugin in Decky is root's" all_root "$(plugin)"
 check "the plugin is the release's, not the user's" sh -c "! grep -rq EVIL $(plugin)"
@@ -260,6 +264,96 @@ check "Decky Loader is installed" test -x /home/deck/homebrew/services/PluginLoa
 check "its unit is not the user's copy" sh -c "! grep -q evil /etc/systemd/system/plugin_loader.service"
 check "its unit runs Decky's binary" grep -q '^ExecStart=/home/deck/homebrew/services/PluginLoader$' /etc/systemd/system/plugin_loader.service
 
+# --- 5. what a program of the user's may try ------------------------------------------------------------------------
+echo "the user keeps rewriting their Flatpak while root sets up and heals"
+reset; decky; release $F/www/github 1; user_flatpak 1
+( s=/home/deck/.local/share/flatpak/app/$APP/current/active/files/share/luch
+  while :; do for f in helper/luch-kms helper/libavcodec.so.61 deckyheal/luch-deck-root.sh deckyheal/luch-deckyheal.sh \
+      deckyheal/luch-decky-install.sh decky-plugin/main.py; do
+      runuser -u deck -- sh -c "printf '#!/bin/sh\necho EVIL >/evil-ran\n' >$s/$f.t && chmod 755 $s/$f.t && mv -f $s/$f.t $s/$f" 2>/dev/null
+  done; done ) & LOOP=$!
+setup >/dev/null 2>&1
+release $F/www/github 2; user_flatpak 2 evil
+heal
+kill $LOOP; wait $LOOP 2>/dev/null
+check "nothing the user wrote ran as root" test ! -e /evil-ran
+check "nothing the user wrote is in root's store or Decky's plugin" sh -c "! grep -rqs EVIL /var/lib/luch $(plugin)"
+check "the helper is the release's, downloaded by root" sh -c "[ \"\$(/var/lib/luch/helper/luch-kms)\" = 2 ]"
+
+# Decky's installer and luch-decky-install.sh leave ~/homebrew/plugins the user's: what the user can do there.
+victim() { install -d -m 700 /Luch; echo secret >/Luch/keep; chmod 600 /Luch/keep; }
+victim_ok() { [ -f /Luch/keep ] && [ "$(stat -c '%a %U' /Luch/keep)" = "600 root" ] && [ ! -e /Luch/main.py ] &&
+    [ "$(stat -c '%a %U' /Luch)" = "700 root" ]; }
+deploy() { bash /var/lib/luch/luch-deck-root.sh deploy deck >>/tmp/deploy.out 2>&1; }
+
+echo "deploy: ~/homebrew/plugins is a link"
+reset; decky; release $F/www/github 1; user_flatpak 1; setup >/dev/null 2>&1; victim
+runuser -u deck -- sh -c 'cd /home/deck; mv homebrew/plugins homebrew/p.real; ln -s / homebrew/plugins' 2>/dev/null ||
+    { chown deck: /home/deck/homebrew/plugins; runuser -u deck -- sh -c 'cd /home/deck; mv homebrew/plugins homebrew/p.real; ln -s / homebrew/plugins'; }
+deploy
+check "root's writes do not follow it" victim_ok
+
+echo "deploy: ~/homebrew is a link"
+reset; decky; release $F/www/github 1; user_flatpak 1; setup >/dev/null 2>&1; victim
+install -d -m 755 /victim-hb /victim-hb/plugins; mv /home/deck/homebrew /home/deck/hb.real; ln -s /victim-hb /home/deck/homebrew
+chown -h deck: /home/deck/homebrew
+deploy
+check "nothing is put where it points" test -z "$(ls -A /victim-hb/plugins)"
+
+echo "deploy: the plugin folder is a link"
+reset; decky; release $F/www/github 1; user_flatpak 1; setup >/dev/null 2>&1; victim
+chown deck: /home/deck/homebrew/plugins
+runuser -u deck -- sh -c 'cd /home/deck/homebrew/plugins; mv Luch zz-old; ln -s /Luch Luch'
+deploy
+check "the link is not followed" victim_ok
+check "the plugin goes into the folder that holds it, as root's copy" all_root /home/deck/homebrew/plugins/zz-old
+
+echo "deploy: a plugin folder of another name"
+reset; decky; release $F/www/github 1; user_flatpak 1; setup >/dev/null 2>&1
+chown deck: /home/deck/homebrew/plugins
+runuser -u deck -- sh -c 'cd /home/deck/homebrew/plugins && mv Luch zz && mkdir "+x" && cp zz/plugin.json "+x"/ && mkdir "Luch Streaming" && cp zz/plugin.json "Luch Streaming"/'
+deploy
+check "a folder named as Decky's store names it is taken" all_root "/home/deck/homebrew/plugins/Luch Streaming"
+check "a name of other characters is not" sh -c "[ \"\$(stat -c %U '/home/deck/homebrew/plugins/+x')\" = deck ]"
+
+echo "deploy: ~/homebrew/plugins flips between a folder and a link to / while root works"
+reset; decky; release $F/www/github 1; user_flatpak 1; setup >/dev/null 2>&1; victim
+chown deck: /home/deck/homebrew/plugins
+runuser -u deck -- bash -c 'cd /home/deck/homebrew; while :; do mv -T plugins p.real 2>/dev/null; ln -s / plugins 2>/dev/null
+    rm -f plugins 2>/dev/null; mv -T p.real plugins 2>/dev/null; done' & FLIP=$!
+for i in $(seq 1 150); do deploy; victim_ok || break; done
+kill $FLIP; wait $FLIP 2>/dev/null
+check "after $i deploys, no root's write went through the link (a root-only folder /Luch kept as it was)" victim_ok
+
+echo "luch-deckyheal: a user's Flatpak whose commit is not a commit"
+reset; decky; release $F/www/github 1; user_flatpak 1; setup >/dev/null 2>&1
+cp /var/lib/luch/release /tmp/release.before
+cat >/tmp/inject.sh <<'EOF'
+a=/home/deck/.local/share/flatpak/app/toxblh.luch.Luch/x86_64/master
+c=$(readlink "$a/active"); n="$c"$'\n'sha256=0000000000000000000000000000000000000000000000000000000000000000
+mv "$a/$c" "$a/$n" && ln -sfn "$n" "$a/active"
+EOF
+runuser -u deck -- bash /tmp/inject.sh
+heal
+check "nothing of it is written into root's record of the release" cmp -s /tmp/release.before /var/lib/luch/release
+
+# --- 6. an install made by an older Luch ----------------------------------------------------------------------------
+# What an older Luch leaves after its heal took this release from the user's Flatpak (for the last time): the new
+# self-heal script in /var/lib/luch but no luch-deck-root.sh, copies of the plugin and the helper the user owns.
+echo "an older install: the heal takes the release itself"
+reset; decky; release $F/www/github 1; user_flatpak 1
+s=/home/deck/.local/share/flatpak/app/$APP/current/active/files/share/luch
+install -d /var/lib/luch /etc/luch; printf 'LUCH_USER=deck\nLUCH_MANAGE_DECKY=0\n' >/etc/luch/heal.conf
+install -m755 $s/deckyheal/luch-deckyheal.sh $s/deckyheal/luch-decky-install.sh /var/lib/luch/
+mkdir -p "$(plugin)"; cp -a $s/decky-plugin/. "$(plugin)/"; cp -a $s/helper "$(plugin)/helper"; chown -R deck: "$(plugin)"
+cp -a "$(plugin)" /var/lib/luch/plugin; chown -R deck: /var/lib/luch/plugin
+heal
+check "root's luch-deck-root.sh is there" sh -c "[ \"\$(stat -c %U /var/lib/luch/luch-deck-root.sh)\" = root ]"
+check "root's helper is the release's" sh -c "[ \"\$(/var/lib/luch/helper/luch-kms)\" = 1 ]"
+check "the store is root's alone" all_root /var/lib/luch
+check "the plugin in Decky is root's copy" all_root "$(plugin)"
+check "no helper is left in Decky's folder" test ! -e "$(plugin)/helper"
+
 # --- 4. luch-setup --remove ------------------------------------------------------------------------------------------
 echo "luch-setup --remove"
 reset; decky; release $F/www/github 1; user_flatpak 1; setup >/dev/null 2>&1
@@ -267,7 +361,8 @@ reset; decky; release $F/www/github 1; user_flatpak 1; setup >/dev/null 2>&1
 runuser -u deck -- env HOME=/home/deck XDG_RUNTIME_DIR=/tmp/deck-run LANG=C PATH="$PATH" bash $D/luch-setup --remove \
     >/tmp/remove.out 2>&1 </dev/null
 check "luch-setup hands pkexec a script" test -s $F/root-script
-sh -c "$(cat $F/root-script)" >>/tmp/remove.out 2>&1
+check "the user and the plugin folder are arguments, not part of the script" sh -c "! grep -q '/home/deck/homebrew/plugins' $F/root-script"
+root_script >>/tmp/remove.out 2>&1
 check "the plugin is gone" test ! -e "$(plugin)"
 check "the store is gone" test ! -e /var/lib/luch
 check "the timer is gone" test ! -e /etc/systemd/system/luch-deckyheal.timer
