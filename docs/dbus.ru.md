@@ -130,6 +130,12 @@ password: ...») и сигналом `PairChanged` (`step` `code` или `passwo
 Добавляет приёмник по его QR-ссылке (`luch://connect?host=…&port=…&t=…`) или адресу (`host[:port]`), проверив
 пробным `hello`. Возвращает id. `luchctl add <ссылка|адрес>`.
 
+### `MediaGo(s id, s to)`
+
+Приёмник просит другую серию (`to`: `"next"` или `"prev"`) того, что ему дали через `Cast` с `nav`. Вызвавший кастует её
+(новый `Cast` на тот же id) или вызывает `NavFailed`; если за 30 с нет ни того ни другого, luchd сам сообщает приёмнику о
+неудаче. `luchctl native-host` передаёт его расширению браузера как `{"event":"go"}`.
+
 ### `FindProgress(s status)` (сигнал)
 
 Что пробует лестница: `{"running":true,"mode":"all","found":0,"elapsed":4.3,"rungs":[{"rung":"ble",
@@ -373,6 +379,14 @@ Cast показывает кадр (по умолчанию 100, или `LUCH_CA
 ### `StopCast(s id)`
 
 Завершает показанное (медиа или фото) и перестаёт раздавать его файлы.
+
+### `SetNav(s id, s nav)`, `NavFailed(s id, s detail)`
+
+Предыдущая и следующая серия того, что приёмник играет для нас (PROTOCOL.md 4b, «Episodes»). `nav` — JSON страницы:
+объект (`show`, `season`, `episode`, `title`, `prev`, `next`, `outro_at`, `by`) или `null`, если серий нет. Приёмник Luch
+получает его как `media_nav`; другие пути к ТВ и приёмник, однажды ответивший на `media_nav` `unknown`, его не получают.
+Опции `Cast` принимают тот же `nav` для первого `media`. `NavFailed` — ответ на `MediaGo`, который вызвавший выполнить не
+смог: приёмник получает `nav_failed`.
 
 ### `Sleep(s id)`
 

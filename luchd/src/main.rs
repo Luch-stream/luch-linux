@@ -28,6 +28,7 @@ mod limits;
 mod log;
 mod mirror;
 mod mpris;
+mod nav;
 mod notes;
 mod p2p;
 mod pair;
@@ -119,6 +120,10 @@ struct State {
     stills: std::collections::HashSet<String>,
     /// Receivers we stopped: a report still on its way is no longer news, until the next media_ready.
     stopped: std::collections::HashSet<String>,
+    /// Receivers' media_go waiting for the browser's other episode (nav.rs).
+    nav_waits: nav::Waits,
+    /// Receivers that answered media_nav with "unknown" (older ones): no more of it.
+    no_nav: std::collections::HashSet<String>,
     /// Receivers asking for pairing: where the code typed here goes, and the state for Pairing (JSON).
     codes: HashMap<String, mpsc::Sender<CodeTyped>>,
     pairing: HashMap<String, Value>,
@@ -1644,7 +1649,35 @@ impl Luch {
         .await
         .map_err(|_| fdo::Error::Failed("the receiver did not answer".into()))?;
         answer.map_err(fdo::Error::Failed)?;
+        // The other episode a media_go asked for, if it was one: answered.
+        self.st.lock().await.nav_waits.answered(&id);
         Ok(kind)
+    }
+
+    /// The previous and next episode of what a receiver plays for us, from the page (PROTOCOL.md 4b, "Episodes"):
+    /// `nav` is JSON, an object or null (no offer). Sent as `media_nav` to a Luch receiver; others have no use for it.
+    async fn set_nav(&self, id: String, nav: String) -> fdo::Result<()> {
+        let v = nav::parse(&nav).map_err(fdo::Error::InvalidArgs)?;
+        {
+            let s = self.st.lock().await;
+            if !s.conns.contains_key(&id) || s.no_nav.contains(&id) {
+                return Ok(());
+            }
+        }
+        self.send_to(&id, nav::media_nav(v)).await
+    }
+
+    /// The page could not switch to the episode a receiver's `media_go` asked for: the receiver hears `nav_failed`.
+    async fn nav_failed(&self, id: String, detail: String) -> fdo::Result<()> {
+        let connected = {
+            let mut s = self.st.lock().await;
+            s.nav_waits.answered(&id);
+            s.conns.contains_key(&id)
+        };
+        if !connected {
+            return Ok(());
+        }
+        self.send_to(&id, nav::failed(&detail)).await
     }
 
     /// Asks the receiver about what it plays: `cmd` is a `media_cmd` (PROTOCOL.md 4b) without "t", as JSON:
@@ -2121,6 +2154,11 @@ impl Luch {
     /// A receiver's `media_state` changed (JSON); {"state":"stopped"} when it ended.
     #[zbus(signal)]
     async fn media_state_changed(e: &SignalEmitter<'_>, id: &str, state: &str) -> zbus::Result<()>;
+
+    /// A receiver asks for the previous or next episode of what it plays: `to` is "prev" or "next". Whoever cast it
+    /// (the browser) casts that episode or calls NavFailed; after 30 s luchd tells the receiver it failed itself.
+    #[zbus(signal)]
+    async fn media_go(e: &SignalEmitter<'_>, id: &str, to: &str) -> zbus::Result<()>;
 
     /// A presentation or mirroring began and Quiet is "ask": ask the person, answer with AnswerQuiet.
     #[zbus(signal)]
@@ -3540,6 +3578,9 @@ async fn run_channel(
                     }
                     "bye" => break "bye from receiver",
                     "error" => {
+                        if v["for"] == "media_nav" && v["code"] == "unknown" {
+                            st.lock().await.no_nav.insert(id.clone()); // an older receiver
+                        }
                         eprintln!("[luchd] {name}: error {v}");
                         let _ = events.send(v);
                     }
@@ -3595,6 +3636,29 @@ async fn run_channel(
                     "volume" => {
                         st.lock().await.volumes.insert(id.clone(), v.clone());
                         let _ = events.send(v);
+                    }
+                    "media_go" => {
+                        // The receiver asks for another episode (PROTOCOL.md 4b, "Episodes"): to the browser.
+                        if let Some(to) = nav::to_of(&v) {
+                            let n = st.lock().await.nav_waits.asked(&id);
+                            if let Ok(e) = SignalEmitter::new(&conn, p::DBUS_PATH) {
+                                let _ = Luch::media_go(&e, &id, to).await;
+                            }
+                            let (st, id) = (st.clone(), id.clone());
+                            tokio::spawn(async move {
+                                tokio::time::sleep(nav::WAIT).await;
+                                let cmd = {
+                                    let mut s = st.lock().await;
+                                    if !s.nav_waits.expired(&id, n) {
+                                        return;
+                                    }
+                                    s.conns.get(&id).map(|c| c.cmd.clone())
+                                };
+                                if let Some(cmd) = cmd {
+                                    let _ = cmd.send(Cmd::Send(nav::failed("the browser did not switch the episode"))).await;
+                                }
+                            });
+                        }
                     }
                     "media_key" => {
                         // The TV's remote, for the player on this computer (PROTOCOL.md 4d).

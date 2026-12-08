@@ -1014,6 +1014,8 @@ pub struct Options {
     pub through: Option<String>,
     /// Several photos as a slideshow on a TV without Luch: the next one every this many seconds (at least 2).
     pub interval: Option<f64>,
+    /// Which episode it is and the ones beside it, from the page (PROTOCOL.md 4b, "Episodes"): passed on as it is.
+    pub nav: Option<Value>,
 }
 
 impl Options {
@@ -1033,6 +1035,7 @@ impl Options {
             transport: v["transport"].as_str().map(String::from),
             through: v["through"].as_str().map(String::from),
             interval: v["interval"].as_f64().filter(|i| i.is_finite() && *i > 0.0),
+            nav: Some(v["nav"].clone()).filter(Value::is_object),
             sources: v["sources"]
                 .as_array()
                 .map(|a| {
@@ -1294,6 +1297,9 @@ pub fn build(
     }
     if o.paused {
         msg["paused"] = json!(true);
+    }
+    if let Some(nav) = &o.nav {
+        msg["nav"] = nav.clone();
     }
     if let Some(r) = o.rate {
         msg["rate"] = json!(r);
@@ -2008,6 +2014,24 @@ mod tests {
         assert_eq!(kind_of("archive.zip"), Kind::Unknown);
         assert_eq!(sub_lang("film.en.srt"), "en");
         assert_eq!(sub_lang("film.srt"), "");
+    }
+
+    #[tokio::test]
+    async fn a_pages_nav_goes_with_the_media() {
+        let (srv, _) = server().await;
+        let tv: IpAddr = "192.168.1.30".parse().unwrap();
+        let me: IpAddr = "192.168.1.20".parse().unwrap();
+        let items = vec!["https://cdn.example/s1e5.m3u8".to_string()];
+        let o = Options::parse(r#"{"title":"Show · E5","nav":{"episode":5,"next":{"episode":6},"prev":null,"by":"kodik"}}"#).unwrap();
+        let m = build(&items, &o, &srv, tv, me).unwrap();
+        assert_eq!(m["nav"]["episode"], 5);
+        assert_eq!(m["nav"]["next"]["episode"], 6);
+        assert!(m["nav"]["prev"].is_null());
+        // Without one, or not an object: none.
+        for o in [r#"{"title":"x"}"#, r#"{"nav":"next"}"#, r#"{"nav":null}"#] {
+            let m = build(&items, &Options::parse(o).unwrap(), &srv, tv, me).unwrap();
+            assert!(m.get("nav").is_none(), "{o}");
+        }
     }
 
     #[tokio::test]

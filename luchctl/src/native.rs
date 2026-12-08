@@ -8,7 +8,10 @@
 //!      {"id":4,"op":"state","receiver":R}                → {"id":4,"ok":{media_state or {}}}
 //!      {"id":5,"op":"stop","receiver":R}                 → {"id":5,"ok":true}
 //!      {"id":6,"op":"version"}                           → {"id":6,"ok":"0.6.2"}
-//! Out, unasked: {"event":"state","receiver":R,"state":{...}} for every MediaStateChanged.
+//!      {"id":7,"op":"nav","receiver":R,"nav":{...}|null}  → {"id":7,"ok":true} (SetNav: the TV's media_nav)
+//!      {"id":8,"op":"nav","receiver":R,"failed":"why"}    → {"id":8,"ok":true} (NavFailed: the TV's nav_failed)
+//! Out, unasked: {"event":"state","receiver":R,"state":{...}} for every MediaStateChanged, and
+//! {"event":"go","receiver":R,"to":"next"|"prev"} for every MediaGo (the TV asks for another episode).
 //! A failure answers {"id":n,"error":"<luchd's reason>"}.
 //!
 //! A cast `via: browser` goes to luchd as one relayed through this process's gateway (gateway.rs), whose fetches the
@@ -153,8 +156,44 @@ pub async fn handle(
             p.stop_cast(&receiver()?).await.map_err(err_text)?;
             Ok(json!(true))
         }
+        "nav" => {
+            let id = receiver()?;
+            match nav_request(req)? {
+                Nav::Set(nav) => p.set_nav(&id, &nav).await.map_err(err_text)?,
+                Nav::Failed(why) => p.nav_failed(&id, &why).await.map_err(err_text)?,
+            }
+            Ok(json!(true))
+        }
         op => Err(format!("unknown op {op}")),
     }
+}
+
+/// What an `op:"nav"` asks: the page's episodes (JSON for SetNav) or that it could not switch (NavFailed).
+#[derive(Debug, PartialEq)]
+pub enum Nav {
+    Set(String),
+    Failed(String),
+}
+
+pub fn nav_request(req: &Value) -> Result<Nav, String> {
+    if let Some(why) = req.get("failed") {
+        return Ok(Nav::Failed(
+            why.as_str()
+                .unwrap_or("the page could not switch the episode")
+                .chars()
+                .take(300)
+                .collect(),
+        ));
+    }
+    match req.get("nav") {
+        Some(n) if n.is_object() || n.is_null() => Ok(Nav::Set(n.to_string())),
+        _ => Err("nav must be an object or null".into()),
+    }
+}
+
+/// The TV's media_go as the extension's event.
+pub fn go_event(id: &str, to: &str) -> Value {
+    json!({"event": "go", "receiver": id, "to": to})
 }
 
 type Out = Arc<Mutex<io::Stdout>>;
@@ -190,6 +229,19 @@ pub async fn run(p: Luch1Proxy<'static>) -> Result<(), String> {
                 let msg = json!({"event": "state", "receiver": a.id, "state": state});
                 if write_frame(&mut *out.lock().unwrap(), &msg).is_err() {
                     std::process::exit(0); // the browser has gone
+                }
+            }
+        });
+    }
+    // The TV asks for another episode: the extension switches it.
+    {
+        let out = out.clone();
+        let mut gos = p.receive_media_go().await.map_err(|e| e.to_string())?;
+        tokio::spawn(async move {
+            while let Some(g) = gos.next().await {
+                let Ok(a) = g.args() else { continue };
+                if write_frame(&mut *out.lock().unwrap(), &go_event(a.id, a.to)).is_err() {
+                    std::process::exit(0);
                 }
             }
         });
@@ -374,6 +426,39 @@ mod tests {
         assert_eq!(read_frame(&mut r).unwrap().unwrap()["op"], "receivers");
         assert_eq!(read_frame(&mut r).unwrap().unwrap()["op"], "état");
         assert!(read_frame(&mut r).unwrap().is_none());
+    }
+
+    #[test]
+    fn nav_requests_and_go_events() {
+        let set = nav_request(
+            &json!({"op": "nav", "receiver": "tv", "nav": {"episode": 5, "next": {"episode": 6}}}),
+        )
+        .unwrap();
+        let Nav::Set(text) = set else {
+            panic!("{set:?}")
+        };
+        assert_eq!(
+            serde_json::from_str::<Value>(&text).unwrap()["next"]["episode"],
+            6
+        );
+        assert_eq!(
+            nav_request(&json!({"nav": null})).unwrap(),
+            Nav::Set("null".into())
+        );
+        assert_eq!(
+            nav_request(&json!({"failed": "no list"})).unwrap(),
+            Nav::Failed("no list".into())
+        );
+        assert!(matches!(
+            nav_request(&json!({"failed": 5})).unwrap(),
+            Nav::Failed(_)
+        ));
+        assert!(nav_request(&json!({"nav": "next"})).is_err());
+        assert!(nav_request(&json!({})).is_err());
+        assert_eq!(
+            go_event("tv", "next"),
+            json!({"event": "go", "receiver": "tv", "to": "next"})
+        );
     }
 
     #[test]

@@ -59,6 +59,8 @@ trait Luch1 {
     fn media_cmd(&self, id: &str, cmd: &str) -> zbus::Result<()>;
     fn media_state(&self, id: &str) -> zbus::Result<String>;
     fn stop_cast(&self, id: &str) -> zbus::Result<()>;
+    fn set_nav(&self, id: &str, nav: &str) -> zbus::Result<()>;
+    fn nav_failed(&self, id: &str, detail: &str) -> zbus::Result<()>;
     fn sleep(&self, id: &str) -> zbus::Result<()>;
     fn set_volume(&self, id: &str, what: &str) -> zbus::Result<String>;
     fn get_volume(&self, id: &str) -> zbus::Result<String>;
@@ -113,6 +115,8 @@ trait Luch1 {
     fn mirror_failed(&self, id: &str, reason: &str) -> zbus::Result<()>;
     #[zbus(signal)]
     fn media_state_changed(&self, id: &str, state: &str) -> zbus::Result<()>;
+    #[zbus(signal)]
+    fn media_go(&self, id: &str, to: &str) -> zbus::Result<()>;
     #[zbus(property)]
     fn sender_id(&self) -> zbus::Result<String>;
     #[zbus(property)]
