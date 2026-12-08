@@ -21,66 +21,33 @@
   const send = (msg) => new Promise((res) => B.runtime.sendMessage(msg, (r) => res(r || { ok: false, error: "no answer" })));
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-  // ---- episodes: this frame's adapters (episodes.js) and the page's own players (main.js, in its world) ----------
-  /** Asks main.js, under a name the page cannot guess: {op, …} → its answer, or null after `ms`. */
-  const askPage = (() => {
-    const bytes = new Uint8Array(12);
-    crypto.getRandomValues(bytes);
-    const name = "luch-" + Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
-    let n = 0;
-    const wait = new Map();
-    document.addEventListener(`${name}:answer`, (e) => {
-      let a;
-      try {
-        a = JSON.parse(String(e.detail));
-      } catch (err) {
-        return;
-      }
-      const w = a && wait.get(a.n);
-      if (w) {
-        wait.delete(a.n);
-        w(a);
-      }
-    });
-    document.dispatchEvent(new CustomEvent("luch:bridge", { detail: name }));
-    return (op, extra, ms = 2500) => new Promise((res) => {
-      const id = ++n;
-      wait.set(id, res);
-      setTimeout(() => wait.delete(id) && res(null), ms);
-      document.dispatchEvent(new CustomEvent(`${name}:ask`, { detail: JSON.stringify(Object.assign({ n: id, op }, extra)) }));
-    });
-  })();
+  // ---- episodes: this frame's adapters (episodes.js). The page's own players (main.js) are asked by the
+  // background in the page's world, apart from this script: nothing the page says comes through here.
   const E = typeof LuchEpisodes !== "undefined" ? LuchEpisodes : null;
   const epCtx = () => ({
     doc: document, url: location.href, top: window === window.top,
     win: { postMessage: (m, o) => window.postMessage(m, o), location: { assign: (u) => location.assign(u) } },
     fetch: (u, o) => fetch(u, o),
   });
-  /** The best this frame finds about its episodes: {adapter, rank, nav} or null. */
+  /** The best this frame's adapters find: {adapter, nav} or null (the rank is the background's to know). */
   async function episodes() {
     if (!E) return null;
     const found = await E.readFrame(epCtx());
-    const page = await askPage("read", {});
-    for (const f of (page && page.found) || []) {
-      const nav = E.clean(f.nav);
-      if (nav && (nav.next || nav.prev)) found.push({ id: String(f.id), rank: Number(f.rank) || 9, nav, page: true });
-    }
-    found.sort((a, b) => a.rank - b.rank);
-    return found.length ? { adapter: found[0].id, rank: found[0].rank, nav: found[0].nav } : null;
+    return found.length ? { adapter: found[0].id, nav: found[0].nav } : null;
   }
   /** Switches the episode with the adapter that found it; the kind of change to expect. */
   async function goEpisode(adapter, to) {
     const own = E && E.adapter(adapter);
-    if (own) return own.go(epCtx(), to);
-    const a = await askPage("go", { id: adapter, to }, 5000);
-    if (!a || a.error) throw new Error((a && a.error) || "the page did not answer");
-    return String(a.kind || "src");
+    if (!own) throw new Error("no such adapter");
+    return own.go(epCtx(), to);
   }
   /** A new episode's player often waits for a click: started without sound, which browsers allow. */
   function nudge(v) {
     if (/(^|\.)(kodik|aniqit)/.test(location.hostname)) window.postMessage({ key: "kodik_player_api", value: { method: "play" } }, "*");
     if (!v) return;
     try {
+      // The page's own sound setting, kept before it is muted: the page gets it back when the cast ends.
+      if (!("luchMuted" in v.dataset)) v.dataset.luchMuted = v.muted ? "1" : "0";
       v.muted = true;
       const p = v.play();
       if (p && p.catch) p.catch(() => {});
@@ -234,13 +201,14 @@
 
   async function castVideo(v, receiver, fresh) {
     const r = await send(Object.assign({ op: "cast", receiver, fresh: !!fresh }, describe(v)));
-    if (!r.ok) return fresh ? r : toast(r.error);
-    if (r.choose) return chooseThen(v, r.choose);
-    if (r.app) return toast(`${T.app} ${r.name}`);
+    if (!r.ok) return fresh ? r : (toast(r.error), r);
+    if (r.choose) return chooseThen(v, r.choose), r;
+    if (r.app) return toast(`${T.app} ${r.name}`), r;
     if (cast && cast.video !== v) unhold(cast.video);
-    start(v, r.receiver, r.name);
+    if (!cast || cast.video !== v) start(v, r.receiver, r.name);
     cast.src = r.url;
     qualities(r.qualities || []);
+    return r;
   }
 
   function chooseThen(v, list) {
@@ -289,9 +257,11 @@
     if (!cast || e.target !== cast.video) return;
     const url = cast.video.currentSrc;
     if (switching && Date.now() < switching.until && !/^https?:/.test(url)) {
-      // The next episode in a player that streams through a blob: the background picks its new playlist.
+      // The next episode in a player that streams through a blob: the background picks its new playlist, once the
+      // page has loaded it (the source changes before).
+      const { receiver, until } = switching;
       switching = null;
-      castVideo(cast.video, cast.receiver, true);
+      takeOver(receiver, until - Date.now(), cast.video);
       return;
     }
     switching = null;
@@ -305,7 +275,7 @@
     // loadstart: a new source, even one this browser cannot play itself (HLS in a <video> outside Safari).
     v.addEventListener("loadstart", onPageSource, true);
     v.addEventListener("loadedmetadata", onPageSource, true);
-    v.dataset.luchMuted = v.muted ? "1" : "0";
+    if (!("luchMuted" in v.dataset)) v.dataset.luchMuted = v.muted ? "1" : "0";
     v.muted = true;
     v.addEventListener("play", onPagePlay, true);
   }
@@ -324,6 +294,7 @@
     const v = cast.video;
     unhold(v);
     v.muted = v.dataset.luchMuted === "1";
+    delete v.dataset.luchMuted;
     // Take up where the TV left off.
     const pos = LuchCore_position();
     if (pos > 0 && Number.isFinite(pos)) v.currentTime = pos;
@@ -444,10 +415,9 @@
     }
     const v = best();
     if (v && v !== cast.video && (!cast.video.isConnected || v.currentSrc)) {
-      const receiver = switching.receiver;
+      const { receiver, until } = switching;
       switching = null;
-      nudge(v);
-      castVideo(v, receiver, true);
+      takeOver(receiver, until - Date.now(), v);
     }
   }, 1000);
 
@@ -455,18 +425,20 @@
    * This frame came up while the TV waits for the episode it asked for: its video goes to that TV from the start,
    * once it has something to cast (started without sound if it waits for a click).
    */
-  async function takeOver(receiver, wait) {
-    const until = Date.now() + Math.min(wait || 30000, 30000);
+  async function takeOver(receiver, wait, video) {
+    const until = Date.now() + Math.min(wait || 25000, 25000);
     let nudged = false;
     while (Date.now() < until) {
-      const v = best();
+      const v = video && video.isConnected ? video : best();
       if (!nudged) {
         nudge(v);
         nudged = !!v;
       }
       if (v) {
         const r = await castVideo(v, receiver, true);
-        if (cast || (r && r.ok)) return;
+        // Cast, or too late (another frame cast it, the wait is over): either way this frame is done. Otherwise
+        // (a stream not loaded yet, nothing to cast yet) another look in a moment.
+        if (!r || r.ok || r.stale) return;
       }
       await sleep(1500);
     }
@@ -479,15 +451,12 @@
     }
     if (m.luch === "go") {
       goEpisode(m.adapter, m.to === "prev" ? "prev" : "next").then(
-        (kind) => {
-          if (cast && cast.receiver === m.receiver) switching = { receiver: m.receiver, until: Date.now() + 30000 };
-          reply({ ok: true, kind });
-        },
+        (kind) => reply({ ok: true, kind: String(kind) }),
         (e) => reply({ ok: false, error: String((e && e.message) || e) }));
       return true;
     }
     if (m.luch === "switching") {
-      if (cast && cast.receiver === m.receiver) switching = { receiver: m.receiver, until: Date.now() + 30000 };
+      if (cast && cast.receiver === m.receiver) switching = { receiver: m.receiver, until: Date.now() + Math.min(Number(m.ms) || 25000, 25000) };
       return;
     }
     if (m.luch === "best") {

@@ -40,16 +40,19 @@ test("both ask for the same and ship the same scripts", () => {
   for (const f of pkg.FILES) assert.ok(sh.includes(f), `make-firefox.sh copies ${f}`);
 });
 
-test("main.js runs in the page's own world from the start, in every frame; the browsers that can", () => {
+test("only session.js runs in the page's own world from the start; main.js goes in when the background asks", () => {
   for (const m of [chrome, firefox]) {
     const main = m.content_scripts.find((c) => c.world === "MAIN");
-    assert.deepEqual(main.js, ["main.js"]);
+    assert.deepEqual(main.js, ["session.js"]);
     assert.equal(main.run_at, "document_start", "before the page sets its MediaSession handlers");
     assert.equal(main.all_frames, true);
     const own = m.content_scripts.find((c) => c.world !== "MAIN");
     assert.deepEqual(own.js, ["core.js", "episodes.js", "content.js"]);
+    assert.ok(!m.content_scripts.some((c) => c.js.includes("main.js")), "main.js is not on every page");
+    assert.ok(m.permissions.includes("scripting"), "scripting.executeScript into the page's world");
   }
-  // content_scripts "world": Chrome 111, Firefox 128.
+  assert.ok(pkg.FILES.includes("session.js") && pkg.FILES.includes("main.js"));
+  // content_scripts "world" and scripting's world "MAIN": Chrome 111 (102), Firefox 128.
   assert.ok(Number(chrome.minimum_chrome_version) >= 111);
   assert.ok(parseFloat(firefox.browser_specific_settings.gecko.strict_min_version) >= 128);
 });

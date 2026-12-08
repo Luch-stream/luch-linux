@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// In the page's own world (content_scripts "world": "MAIN", document_start, every frame): the players whose episodes
-// only their JS API knows (Playerjs, Collaps, JW Player, Video.js with its playlist, YouTube's own player, Jellyfin and
-// Emby), and the page's MediaSession next/previous handlers, kept as the page sets them. The extension's content script
-// asks through a CustomEvent whose name it chooses ("luch:bridge" gives the name once); answers are JSON of plain
-// values only, which the extension does not trust further than episodes.js `clean`.
+// In the page's own world, put there by the background (scripting.executeScript, world "MAIN") the first time it asks
+// a frame: the players whose episodes only their JS API knows (Playerjs, Collaps, JW Player, Video.js with its
+// playlist, YouTube's own player, Jellyfin and Emby), and the MediaSession handlers session.js kept. The background
+// calls read() and go() under Symbol.for("luch.page") and gets their result straight back; no event carries it.
+// This is the page's world: the page can change anything here, so the background takes only plain values, cleans
+// them (episodes.js `clean`), ranks them itself (PAGE_RANK) and keeps their ids apart from its own adapters'.
 (function () {
   "use strict";
 
@@ -139,7 +140,9 @@
 
   // ---- the players -----------------------------------------------------------------------------------------------
 
-  const sessions = new WeakMap(); // window -> {nexttrack, previoustrack} as the page set them
+  /** The page's next/previous MediaSession handlers, as session.js kept them. */
+  const jellyfinSeen = new Map(); // item id -> {at, nav}
+  const handlers = (win) => win[Symbol.for("luch.mediasession")] || {};
 
   function jwInstance(win) {
     if (typeof win.jwplayer !== "function") return null;
@@ -281,6 +284,9 @@
         const ids = Array.from(win.document.querySelectorAll("video"))
           .map((v) => (String(v.currentSrc || v.src || "").match(/\/videos\/([0-9a-f]{32})\//i) || [])[1]).filter(Boolean);
         if (!ids.length) return null;
+        // Asked of the server once per episode playing, not on every read of the nav (every few seconds).
+        const hit = jellyfinSeen.get(ids[0]);
+        if (hit && Date.now() - hit.at < 600000) return hit.nav;
         const user = typeof api.getCurrentUserId === "function" ? api.getCurrentUserId() : undefined;
         const item = await api.getItem(user, ids[0]);
         if (!item || item.Type !== "Episode" || !item.SeriesId) return null;
@@ -289,11 +295,13 @@
         const at = items.findIndex((x) => x.Id === item.Id);
         const e = (x) => (x ? ep(x.ParentIndexNumber, x.IndexNumber, x.Name || "") : null);
         const { prev, next } = around(items, at);
-        return Object.assign({ by: "jellyfin", show: item.SeriesName || undefined }, e(item), { prev: e(prev), next: e(next) });
+        const nav = Object.assign({ by: "jellyfin", show: item.SeriesName || undefined }, e(item), { prev: e(prev), next: e(next) });
+        jellyfinSeen.set(ids[0], { at: Date.now(), nav });
+        return nav;
       },
       go(win, to) {
         // Its own player switches through the MediaSession handlers it sets (jellyfin-web mediaSessionSubscriber).
-        const h = (sessions.get(win) || {})[to === "next" ? "nexttrack" : "previoustrack"];
+        const h = handlers(win)[to === "next" ? "nexttrack" : "previoustrack"];
         if (!h) throw new Error("no handler");
         h({ action: to === "next" ? "nexttrack" : "previoustrack" });
         return "src";
@@ -303,7 +311,7 @@
       id: "mediasession",
       rank: RANK.mediasession,
       read(win) {
-        const h = sessions.get(win) || {};
+        const h = handlers(win);
         if (!h.nexttrack && !h.previoustrack) return null;
         const meta = (win.navigator.mediaSession && win.navigator.mediaSession.metadata) || {};
         const nav = { by: "mediasession", prev: h.previoustrack ? {} : null, next: h.nexttrack ? {} : null };
@@ -313,7 +321,7 @@
       },
       go(win, to) {
         const action = to === "next" ? "nexttrack" : "previoustrack";
-        const h = (sessions.get(win) || {})[action];
+        const h = handlers(win)[action];
         if (!h) throw new Error("no handler");
         h({ action });
         return "src";
@@ -341,50 +349,16 @@
     return p.go(win, to === "prev" ? "prev" : "next");
   }
 
-  /** Keeps the page's MediaSession next/previous handlers and answers the extension under the name it gives. */
-  function install(win) {
-    const proto = win.MediaSession && win.MediaSession.prototype;
-    if (proto && typeof proto.setActionHandler === "function") {
-      const original = proto.setActionHandler;
-      proto.setActionHandler = function (action, handler) {
-        if (action === "nexttrack" || action === "previoustrack") {
-          const h = sessions.get(win) || {};
-          h[action] = typeof handler === "function" ? handler : null;
-          sessions.set(win, h);
-        }
-        return original.apply(this, arguments);
-      };
-    }
-    const doc = win.document;
-    let name = null;
-    const answer = (body) => {
-      const detail = JSON.stringify(body);
-      doc.dispatchEvent(typeof win.CustomEvent === "function" ? new win.CustomEvent(`${name}:answer`, { detail })
-        : { type: `${name}:answer`, detail });
-    };
-    const onAsk = async (e) => {
-      let req;
-      try {
-        req = JSON.parse(String(e.detail));
-      } catch (err) {
-        return;
-      }
-      try {
-        if (req.op === "read") answer({ n: req.n, found: await readAll(win) });
-        else if (req.op === "go") answer({ n: req.n, kind: await go(win, String(req.id), req.to) });
-      } catch (err) {
-        answer({ n: req.n, error: String((err && err.message) || err) });
-      }
-    };
-    doc.addEventListener("luch:bridge", (e) => {
-      const n = String(e.detail || "");
-      if (name || !/^luch-[\w-]{1,64}$/.test(n)) return;
-      name = n;
-      doc.addEventListener(`${name}:ask`, onAsk);
+  /** What the background calls, under a symbol, once: read() → [{id, nav}], go(id, to) → the kind of change. */
+  function expose(win) {
+    const key = Symbol.for("luch.page");
+    if (win[key]) return;
+    Object.defineProperty(win, key, {
+      value: Object.freeze({ read: () => readAll(win), go: (id, to) => go(win, String(id), to) }),
     });
   }
 
-  const api = { playerjsNav, collapsNav, findTree, readAll, go, install, PLAYERS };
+  const api = { playerjsNav, collapsNav, findTree, readAll, go, expose, PLAYERS };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
-  else install(window);
+  else expose(window);
 })();

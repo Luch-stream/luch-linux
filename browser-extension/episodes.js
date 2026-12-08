@@ -106,7 +106,8 @@
   function merge(found, castFrame) {
     const offers = (found || []).filter((f) => f && f.nav && (f.nav.next || f.nav.prev));
     if (!offers.length) return null;
-    offers.sort((a, b) => a.rank - b.rank || (b.frameId === castFrame) - (a.frameId === castFrame));
+    // Between equals, our own adapters before a page world's players, then the frame that cast.
+    offers.sort((a, b) => a.rank - b.rank || !!a.page - !!b.page || (b.frameId === castFrame) - (a.frameId === castFrame));
     return offers[0];
   }
 
@@ -231,15 +232,27 @@
     }
     return null;
   }
+  /**
+   * A site's API answer, kept a while: the nav is read again every few seconds, the API is asked again only for
+   * another URL (another title, another episode) or after 10 minutes.
+   */
+  const jsonCache = new Map();
+  async function getJson(ctx, u) {
+    const hit = jsonCache.get(u);
+    if (hit && Date.now() - hit.at < 600000) return hit.value;
+    const r = await ctx.fetch(u, { credentials: "omit" });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    const value = await r.json();
+    jsonCache.set(u, { at: Date.now(), value });
+    if (jsonCache.size > 30) jsonCache.delete(jsonCache.keys().next().value);
+    return value;
+  }
+
   async function yummyApiList(ctx) {
     const slug = (ctx.url.match(/\/(?:catalog\/item|anime)\/([^/?#]+)/) || [])[1];
     const srcs = all(ctx.doc, "iframe[src]").map((f) => f.src).filter((u) => /^https?:|^\/\//.test(u));
     if (!slug || !srcs.length || !ctx.fetch) return null;
-    const get = async (u) => {
-      const r = await ctx.fetch(u, { credentials: "omit" });
-      if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      return r.json();
-    };
+    const get = (u) => getJson(ctx, u);
     const anime = await get(`${YUMMY_API}/anime/${encodeURIComponent(slug)}`);
     const id = anime && anime.response && anime.response.anime_id;
     if (id == null) return null;
@@ -337,13 +350,11 @@
     const id = (ctx.url.match(/\/anime\/video\/episode\/([\w-]+)/) || [])[1];
     if (!id || !ctx.fetch) return null;
     const base = new URL(ctx.url).origin;
-    const r = await ctx.fetch(`${base}/api/v1/anime/releases/episodes/${encodeURIComponent(id)}`, { credentials: "omit" });
-    if (!r.ok) return null;
-    const cur = await r.json();
+    const cur = await getJson(ctx, `${base}/api/v1/anime/releases/episodes/${encodeURIComponent(id)}`).catch(() => null);
+    if (!cur) return null;
     let release = cur.release || {};
     if (!Array.isArray(release.episodes) && release.id != null) {
-      const rr = await ctx.fetch(`${base}/api/v1/anime/releases/${encodeURIComponent(release.id)}`, { credentials: "omit" });
-      if (rr.ok) release = await rr.json();
+      release = (await getJson(ctx, `${base}/api/v1/anime/releases/${encodeURIComponent(release.id)}`).catch(() => null)) || release;
     }
     const list = (release.episodes || []).slice().sort((a, b) => a.ordinal - b.ordinal);
     return { base, cur, release, list, at: list.findIndex((e) => e.id === cur.id) };
@@ -530,7 +541,14 @@
     return out.sort((x, y) => x.rank - y.rank);
   }
 
-  const api = { RANK, adapters, adapter, readFrame, merge, clean, titleOf, nextWords, prevWords, num, linkNumber };
+  /**
+   * The players main.js reads in a page's own world, and their ranks: what that world says of its rank, or of a
+   * player it does not have, does not count.
+   */
+  const PAGE_RANK = Object.freeze({ playerjs: RANK.player, collaps: RANK.player, jwplayer: RANK.player, videojs: RANK.player,
+    youtube: RANK.site, jellyfin: RANK.site, mediasession: RANK.mediasession });
+
+  const api = { RANK, PAGE_RANK, adapters, adapter, readFrame, merge, clean, titleOf, nextWords, prevWords, num, linkNumber };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.LuchEpisodes = api;
 })(typeof self !== "undefined" ? self : this);

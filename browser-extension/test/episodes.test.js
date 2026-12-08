@@ -9,6 +9,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const E = require("../episodes.js");
 const M = require("../main.js");
+const S = require("../session.js");
 const { parseHTML } = require("./minidom.js");
 
 const FIX = path.join(__dirname, "fixtures", "episodes");
@@ -408,7 +409,7 @@ test("Jellyfin and Emby: the episode playing and its neighbours from the server 
 
 test("MediaSession: the page's own next and previous handlers, kept and called", async () => {
   const win = stubWindow({});
-  M.install(win);
+  S.install(win);
   const calls = [];
   win.navigator.mediaSession.setActionHandler("nexttrack", (d) => calls.push(d.action));
   win.navigator.mediaSession.metadata = { title: "Episode 4", album: "Show" };
@@ -423,17 +424,55 @@ test("MediaSession: the page's own next and previous handlers, kept and called",
   assert.equal((await M.readAll(win)).find((f) => f.id === "mediasession"), undefined);
 });
 
-test("the MAIN-world bridge answers only JSON with plain values, under the name the extension gave", async () => {
+test("session.js keeps the handlers without showing itself: the page's setActionHandler still looks native", () => {
+  const win = stubWindow({});
+  // As in a browser: the page's setActionHandler is native code.
+  win.MediaSession.prototype.setActionHandler = function setActionHandler() {}.bind(null);
+  const before = Function.prototype.toString.call(win.MediaSession.prototype.setActionHandler);
+  S.install(win);
+  assert.equal(Function.prototype.toString.call(win.MediaSession.prototype.setActionHandler), before);
+  S.install(win); // a second time changes nothing
+  win.navigator.mediaSession.setActionHandler("nexttrack", () => {});
+  assert.equal(typeof win[S.KEY].nexttrack, "function");
+});
+
+test("main.js answers the background under its symbol with plain values, once put in", async () => {
   const win = stubWindow({ jwplayer: () => ({ getPlaylist: () => [{ title: "A" }, { title: "B" }], getPlaylistIndex: () => 0, playlistNext() {} }) });
-  M.install(win);
-  const answers = [];
-  win.document.addEventListener("luch-x1:answer", (e) => answers.push(JSON.parse(e.detail)));
-  win.document.dispatchEvent({ type: "luch:bridge", detail: "luch-x1" });
-  win.document.dispatchEvent({ type: "luch:bridge", detail: "page-x2" }); // a second claim is ignored
-  win.document.dispatchEvent({ type: "luch-x1:ask", detail: JSON.stringify({ n: 1, op: "read" }) });
-  await new Promise((r) => setTimeout(r, 10));
-  assert.equal(answers.length, 1);
-  assert.equal(answers[0].n, 1);
-  assert.equal(answers[0].found[0].id, "jwplayer");
-  assert.equal(answers[0].found[0].nav.next.title, "B");
+  M.expose(win);
+  const page = win[Symbol.for("luch.page")];
+  const found = await page.read();
+  assert.equal(found[0].id, "jwplayer");
+  assert.equal(found[0].nav.next.title, "B");
+  assert.equal(await page.go("jwplayer", "next"), "src");
+  M.expose(win);
+  assert.equal(win[Symbol.for("luch.page")], page);
+});
+
+// ---- review: text a page could draw with, empty numbers, a merge it could win, an API asked every 5 s --------------
+
+test("clean: line breaks, direction marks and other controls become one plain line; an empty string is no number", () => {
+  const n = E.clean({ show: "Show\n\nFAKE: update now", title: "‮evil‬ ⁦x⁩\u0000", season: "", episode: " ",
+    next: { episode: 2, title: "a\r\nb‏" } });
+  assert.equal(n.show, "Show FAKE: update now");
+  assert.equal(n.title, "evil x");
+  assert.equal(n.season, undefined);
+  assert.equal(n.episode, undefined);
+  assert.equal(n.next.title, "a b");
+  assert.equal(E.clean({ title: "‮\n" }).title, undefined, "nothing left is no title");
+});
+
+test("merge: our own adapter wins over a page world's player of the same rank", () => {
+  const own = { frameId: 4, rank: 2, adapter: "kodik", nav: { next: { episode: 2 } } };
+  const page = { frameId: 0, rank: 2, adapter: "page:playerjs", page: true, nav: { next: { episode: 9 } } };
+  assert.equal(E.merge([page, own], 0).adapter, "kodik");
+  assert.equal(E.PAGE_RANK.playerjs, E.RANK.player);
+  assert.equal(E.PAGE_RANK.yummyanime, undefined);
+});
+
+test("the site's API is asked once for a page, not on every read", async () => {
+  const { ctx, did } = page("yummy-ep5.html", "https://ru.yummyani.me/catalog/item/frieren-cache", {
+    [`${API}/anime/frieren-cache`]: { response: { anime_id: 222 } }, [`${API}/anime/222/videos`]: videos });
+  await E.adapter("yummyanime").read(ctx);
+  await E.adapter("yummyanime").read(ctx);
+  assert.equal(did.fetched.filter((u) => u.endsWith("/222/videos")).length, 1);
 });

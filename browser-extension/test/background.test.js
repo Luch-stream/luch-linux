@@ -15,8 +15,11 @@ const TAB = 5;
 const KODIK = "https://kodik.example/seria/1005/h5/720p?only_episode=true&episode=5";
 const SITE_NAV = { by: "yummyanime", show: "Фрирен", episode: 5, prev: { episode: 4 }, next: { episode: 6 } };
 
-/** background.js with a browser and a native host of its own; `page(msg, frameId)` answers what it sends a frame. */
-function browser(page) {
+/**
+ * background.js with a browser and a native host of its own; `page(msg, frameId)` answers what it sends a frame's
+ * content script, `world(frameId, op, args)` what main.js in a frame's page world returns (undefined: not there yet).
+ */
+function browser(page, { world = () => [], tabUrl = "https://ru.yummyani.me/catalog/item/frieren" } = {}) {
   const on = {};
   const ev = (name) => ({ addListener: (f) => (on[name] = f) });
   const host = [];
@@ -31,6 +34,9 @@ function browser(page) {
     onDisconnect: { addListener() {} },
   };
   const toFrames = [];
+  const injected = []; // {frameId, files} main.js put into a frame's page world
+  const inWorld = new Set();
+  const intervals = [];
   const clock = { t: 1_800_000_000_000 };
   const later = (f, ms) => {
     const t = setTimeout(f, ms);
@@ -43,10 +49,23 @@ function browser(page) {
     webNavigation: { onCommitted: ev("committed"), getAllFrames: async () => [{ frameId: 0 }, { frameId: 4 }] },
     tabs: {
       onRemoved: ev("removed"),
-      get: async () => ({ url: "https://ru.yummyani.me/catalog/item/frieren", title: "Фрирен — YummyAnime" }),
+      get: async () => ({ url: tabUrl, title: "Фрирен — YummyAnime" }),
       sendMessage: (tabId, msg, o) => {
         toFrames.push({ tabId, msg, frameId: o && o.frameId });
         return Promise.resolve(page(msg, o && o.frameId));
+      },
+    },
+    scripting: {
+      async executeScript(o) {
+        const frameId = (o.target.frameIds || [0])[0];
+        assert.equal(o.world, "MAIN");
+        if (o.files) {
+          injected.push({ frameId, files: o.files });
+          inWorld.add(frameId);
+          return [{ frameId, result: null }];
+        }
+        if (!inWorld.has(frameId)) return [{ frameId, result: "absent" }];
+        return [{ frameId, result: JSON.parse(JSON.stringify(await world(frameId, o.args[0], o.args.slice(1)) ?? null)) }];
       },
     },
     storage: { local: { get: async () => ({}), set: async () => {} } },
@@ -54,7 +73,7 @@ function browser(page) {
   };
   const ctx = vm.createContext({
     chrome, LuchCore: core, LuchEpisodes: episodes, console, URL, Promise, AbortController,
-    setTimeout: later, clearTimeout, setInterval: () => 0,
+    setTimeout: later, clearTimeout, setInterval: (f, ms) => intervals.push({ f, ms }),
     Date: { now: () => clock.t }, navigator: { language: "en" },
     fetch: async () => {
       throw new Error("offline");
@@ -64,7 +83,15 @@ function browser(page) {
   const ask = (msg, sender) => new Promise((res) => on.message(msg, Object.assign({ tab: { id: TAB } }, sender), (r) => res(JSON.parse(JSON.stringify(r)))));
   const casts = () => host.filter((m) => m.op === "cast");
   const settle = () => new Promise((r) => setTimeout(r, 20));
-  return { ask, host, casts, toFrames, clock, settle, event: (m) => fromHost(m) };
+  /** The background's own timers that repeat (the nav every 5 s), run once. */
+  const poll = async () => {
+    for (const i of intervals) i.f();
+    await settle();
+  };
+  const navs = () => host.filter((m) => m.op === "nav");
+  const headers = (url, frameId = 4, type = "application/vnd.apple.mpegurl") =>
+    on.headers({ tabId: TAB, url, frameId, responseHeaders: [{ name: "Content-Type", value: type }] });
+  return { ask, host, casts, navs, toFrames, injected, clock, settle, poll, headers, event: (m) => fromHost(m) };
 }
 
 /** A frame's "send this video": its own link, `at` s in. */
@@ -135,7 +162,7 @@ test("next, a new iframe (kind B): the player's new frame casts to the same TV f
 });
 
 test("next, a new page (kind C): the tab's new page casts to the same TV from 0:00", async () => {
-  const b = browser(site({ ok: true, kind: "page" }));
+  const b = browser(site({ ok: true, kind: "page" }), { tabUrl: "https://jut.su/naruuto/season-2/episode-5.html" });
   await casting(b);
   b.event({ event: "go", receiver: "tv", to: "next" });
   await b.settle();
@@ -167,9 +194,115 @@ test("a page that cannot switch, or nothing to switch to: nav failed goes to the
   await casting(b);
   b.event({ event: "go", receiver: "tv", to: "next" });
   await b.settle();
-  assert.deepEqual(b.host.filter((m) => m.op === "nav").pop(), { id: b.host.filter((m) => m.op === "nav").pop().id, op: "nav",
-    receiver: "tv", failed: "no episode list on the page" });
+  assert.deepEqual(b.navs().pop(), { id: b.navs().pop().id, op: "nav", receiver: "tv", failed: "no episode list on the page" });
+});
+
+test("a go for a TV this browser did not cast to is not its to answer (another browser may have)", async () => {
+  const b = browser(site());
+  await casting(b);
+  const before = b.navs().length;
   b.event({ event: "go", receiver: "nobody", to: "prev" });
   await b.settle();
-  assert.equal(b.host.filter((m) => m.op === "nav").pop().receiver, "nobody");
+  assert.equal(b.navs().length, before);
+});
+
+// ---- what a page says is not trusted --------------------------------------------------------------------------------
+
+test("a frame's rank is ours, by its adapter: an ad's frame saying rank -1 does not take the TV's buttons", async () => {
+  const AD = { by: "heuristics", title: "Casino", episode: 1, next: { episode: 2, title: "WIN" } };
+  const b = browser((msg, frameId) => {
+    if (msg.luch !== "navProbe") return msg.luch === "go" ? { ok: true, kind: "frame" } : undefined;
+    if (frameId === 0) return { adapter: "yummyanime", rank: 1, nav: SITE_NAV };
+    if (frameId === 4) return { adapter: "heuristics", rank: -1, nav: AD };
+    return { adapter: "evil", rank: -9, nav: AD };
+  }, { world: (frameId, op) => (op === "read" ? [{ id: "playerjs", rank: -5, nav: AD }] : undefined) });
+  await casting(b);
+  assert.deepEqual(b.casts()[0].options.nav, episodes.clean(SITE_NAV));
+});
+
+test("a page world's player id is its own namespace: it cannot name ours, and its go runs in that page world", async () => {
+  const PJ = { by: "playerjs", episode: 5, next: { episode: 6 } };
+  const calls = [];
+  const b = browser((msg) => (msg.luch === "go" ? (calls.push("content"), { ok: true, kind: "src" }) : null), {
+    world: (frameId, op, args) => {
+      if (op === "read") return frameId === 4 ? [{ id: "playerjs", nav: PJ }, { id: "yummyanime", nav: SITE_NAV }] : [];
+      calls.push(`${op} ${frameId} ${args.join(" ")}`);
+      return "src";
+    },
+  });
+  await casting(b);
+  assert.deepEqual(b.casts()[0].options.nav, episodes.clean(Object.assign({ show: "Фрирен — YummyAnime" }, PJ)), "the page's 'yummyanime' is not our site adapter");
+  assert.ok(b.injected.some((i) => i.frameId === 4 && i.files.includes("main.js")), "main.js goes in when asked for");
+  b.event({ event: "go", receiver: "tv", to: "next" });
+  await b.settle();
+  assert.deepEqual(calls, ["go 4 playerjs next"]);
+});
+
+test("a cast that says it is the asked-for episode is one only while the TV waits for it", async () => {
+  const b = browser(site());
+  await casting(b);
+  const r = await b.ask(castMsg("https://cdn.example/other.m3u8", 40, { receiver: "tv", fresh: true }), { frameId: 4, url: KODIK });
+  assert.equal(r.ok, false);
+  assert.equal(r.stale, true);
+  assert.equal(b.casts().length, 1, "nothing else went to the TV");
+});
+
+test("once one frame delivered the episode, another frame's takeover is too late", async () => {
+  const b = browser(site());
+  await casting(b);
+  b.event({ event: "go", receiver: "tv", to: "next" });
+  await b.settle();
+  const url6 = "https://kodik.example/seria/1006/h6/720p?only_episode=true&episode=6";
+  assert.equal((await b.ask(castMsg("https://cdn.example/ep6/master.m3u8", 0, { receiver: "tv", fresh: true }), { frameId: 4, url: url6 })).ok, true);
+  const late = await b.ask(castMsg("https://cdn.example/ep6/master.m3u8", 0, { receiver: "tv", fresh: true }), { frameId: 9, url: url6 });
+  assert.equal(late.stale, true);
+  assert.equal(b.casts().length, 2);
+});
+
+test("after next, the top frame is the episode only on the same site; another site the person opened is not", async () => {
+  const b = browser(site({ ok: true, kind: "page" }));
+  await casting(b);
+  b.event({ event: "go", receiver: "tv", to: "next" });
+  await b.settle();
+  assert.equal((await b.ask({ op: "active" }, { frameId: 0, url: "https://news.example/" })).takeover, undefined);
+  assert.equal((await b.ask({ op: "active" }, { frameId: 0, url: "https://ru.yummyani.me/catalog/item/frieren?ep=6" })).takeover, true);
+});
+
+test("a frame without a host of its own does not let any frame take the TV over", async () => {
+  const b = browser(site());
+  const r = await b.ask(castMsg("https://cdn.example/ep5/master.m3u8", 100), { frameId: 4, url: "about:blank" });
+  assert.equal(r.ok, true, r.error);
+  b.event({ event: "go", receiver: "tv", to: "next" });
+  await b.settle();
+  assert.equal((await b.ask({ op: "active" }, { frameId: 12, url: "https://ads.example/slot" })).takeover, undefined);
+});
+
+test("a blob player's new source before its new playlist: the TV waits for the new one, not the old episode again", async () => {
+  const b = browser(site({ ok: true, kind: "src" }));
+  b.headers("https://cdn.example/ep5/master.m3u8");
+  const blob = (extra) => Object.assign({ op: "cast", video: { currentSrc: "blob:https://rezka.example/1", src: "", sources: [] },
+    page: { title: "x", pageUrl: KODIK, currentTime: 100, paused: false, playbackRate: 1, subs: [] } }, extra);
+  assert.equal((await b.ask(blob(), { frameId: 4, url: KODIK })).ok, true);
+  b.clock.t += 1000;
+  b.event({ event: "go", receiver: "tv", to: "next" });
+  await b.settle();
+  const early = await b.ask(blob({ receiver: "tv", fresh: true }), { frameId: 4, url: KODIK });
+  assert.equal(early.ok, false);
+  assert.equal(early.retry, true);
+  assert.equal(b.casts().length, 1, "the old episode is not cast again");
+  b.headers("https://cdn.example/ep6/master.m3u8");
+  const r = await b.ask(blob({ receiver: "tv", fresh: true }), { frameId: 4, url: KODIK });
+  assert.equal(r.ok, true, r.error);
+  assert.deepEqual(b.casts().pop().items, ["https://cdn.example/ep6/master.m3u8"]);
+});
+
+test("after the same <video> took the next episode, its nav goes again even if the page still says the same", async () => {
+  const b = browser(site({ ok: true, kind: "src" }));
+  await casting(b);
+  b.event({ event: "go", receiver: "tv", to: "next" });
+  await b.settle();
+  await b.ask({ op: "recast", receiver: "tv", url: "https://cdn.example/ep6/master.m3u8", start: 0 }, { frameId: 4, url: KODIK });
+  const before = b.navs().length;
+  await b.poll();
+  assert.equal(b.navs().length, before + 1, "the TV that got the new episode without nav hears it again");
 });

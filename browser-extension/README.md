@@ -75,8 +75,10 @@ How the video gets to the TV:
   YummyAnime (the site's own list, the same dubbing and player), Playerjs (its playlist, never into another dubbing),
   Collaps, JW Player and Video.js playlists, Jut.su, AniLiberty, Animevost, HDRezka, Jellyfin and Emby, else a page's
   MediaSession next/previous, schema.org `TVEpisode`, `rel=next` or a "next episode" link one episode on.
-  `episodes.js` reads the frame; `main.js` runs in the page's own world for players only their JS API knows, and
-  answers through an event named afresh for each frame. The other episode, a new source of the same `<video>`, a new
+  `episodes.js` reads the frame; `session.js` keeps a page's MediaSession handlers from the start, and `main.js`,
+  put into the page's own world when the background asks (`scripting`), reads the players only their JS API knows.
+  What comes from the page's world is the page's to make up: it is cleaned to plain one-line text, ranked by the
+  extension itself and kept apart from its own adapters. The other episode, a new source of the same `<video>`, a new
   iframe or a new page, goes to the same TV from its start; a player that waits for a click is started without sound.
 
 ## The host's messages
