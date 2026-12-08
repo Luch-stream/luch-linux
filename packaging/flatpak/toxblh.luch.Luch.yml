@@ -41,8 +41,22 @@ build-options:
     RUSTFLAGS: -C link-arg=-lavcodec -C link-arg=-lavutil -C link-arg=-ldrm -C link-arg=-lEGL -C link-arg=-lGLESv2 -C link-arg=-lva
 
 modules:
-  # Only what luchd and luch-kms use: VA-API H.264 / HEVC / AV1 encoding on frames imported from DRM, and AAC for a
-  # TV with Cast that takes no Opus.
+  # FFmpeg's headers for NVIDIA's encoder API (MIT, headers only): NVENC is loaded from NVIDIA's driver when it opens,
+  # in a Flatpak from the org.freedesktop.Platform.GL.nvidia extension matching the host's driver. Needs driver 520.56+.
+  - name: nv-codec-headers
+    buildsystem: simple
+    build-commands:
+      - make PREFIX=/app install
+    cleanup:
+      - '*'
+    sources:
+      - type: git
+        url: https://github.com/FFmpeg/nv-codec-headers.git
+        tag: n12.0.16.2
+        commit: 956b49b0d3a19465e8eb997b7e39c548ad9dd4b2
+
+  # Only what luchd and luch-kms use: VA-API H.264 / HEVC / AV1 encoding on frames imported from DRM, NVENC's on
+  # NVIDIA (pictures in memory), and AAC for a TV with Cast that takes no Opus.
   - name: ffmpeg
     config-opts:
       - --enable-shared
@@ -56,6 +70,11 @@ modules:
       - --enable-encoder=h264_vaapi
       - --enable-encoder=hevc_vaapi
       - --enable-encoder=av1_vaapi
+      - --enable-ffnvcodec
+      - --enable-nvenc
+      - --enable-encoder=h264_nvenc
+      - --enable-encoder=hevc_nvenc
+      - --enable-encoder=av1_nvenc
       - --enable-encoder=aac
       - --enable-hwaccel=h264_vaapi
       - --enable-hwaccel=hevc_vaapi

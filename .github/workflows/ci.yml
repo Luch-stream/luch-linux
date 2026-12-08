@@ -17,8 +17,8 @@ jobs:
     # option_env!; empty in forks: the button is hidden and nothing is sent).
     env:
       LUCH_REPORT_DSN: ${{ secrets.REPORT_DSN }}
-      # FFmpeg goes into luchd and luch-kms statically, cut down to the VA-API encoders they use and x264 (H.264 on the
-      # processor when no VA-API encoder starts): every distribution ships another libavcodec (Ubuntu .60, Fedora .61,
+      # FFmpeg goes into luchd and luch-kms statically, cut down to the VA-API and NVENC encoders they use and x264
+      # (H.264 on the processor when no GPU encoder starts): every distribution ships another libavcodec (Ubuntu .60, Fedora .61,
       # ALT and Arch .62/.63), so the release runs on all of them.
       FFMPEG: "7.1.2"
       PKG_CONFIG_PATH: ${{ github.workspace }}/ffmpeg-static/lib/pkgconfig
@@ -38,7 +38,7 @@ jobs:
         id: ffmpeg
         with:
           path: ffmpeg-static
-          key: ffmpeg-${{ env.FFMPEG }}-vaapi-aac-x264-static-1
+          key: ffmpeg-${{ env.FFMPEG }}-vaapi-nvenc-aac-x264-static-2
 
       - name: FFmpeg, static and minimal
         if: steps.ffmpeg.outputs.cache-hit != 'true'
@@ -47,12 +47,17 @@ jobs:
           git clone --depth 1 --branch stable https://code.videolan.org/videolan/x264.git
           (cd x264 && ./configure --prefix="$GITHUB_WORKSPACE/ffmpeg-static" --enable-static --enable-pic \
             --disable-cli --disable-opencl && make -j"$(nproc)" install)
+          # NVENC: FFmpeg's headers for NVIDIA's API (MIT, headers only; NVIDIA's driver brings libnvidia-encode and
+          # libcuda, loaded when the encoder opens). n12.0 asks for driver 520.56 or newer.
+          git clone --depth 1 --branch n12.0.16.2 https://github.com/FFmpeg/nv-codec-headers.git
+          make -C nv-codec-headers PREFIX="$GITHUB_WORKSPACE/ffmpeg-static" install
           curl -fsSL "https://ffmpeg.org/releases/ffmpeg-$FFMPEG.tar.xz" | tar xJ
           cd "ffmpeg-$FFMPEG"
           ./configure --prefix="$GITHUB_WORKSPACE/ffmpeg-static" --enable-static --disable-shared --enable-pic \
             --disable-doc --disable-programs --disable-network --disable-x86asm --disable-everything \
             --disable-autodetect --enable-vaapi --enable-libdrm --enable-gpl --enable-libx264 \
-            --pkg-config-flags=--static --enable-encoder=h264_vaapi,hevc_vaapi,av1_vaapi,aac,libx264
+            --enable-ffnvcodec --enable-nvenc --pkg-config-flags=--static \
+            --enable-encoder=h264_vaapi,hevc_vaapi,av1_vaapi,h264_nvenc,hevc_nvenc,av1_nvenc,aac,libx264
           make -j"$(nproc)" install
 
       - uses: dtolnay/rust-toolchain@stable
@@ -89,6 +94,14 @@ jobs:
         run: |
           for b in luchd luch-kms; do
             nm "target/release/$b" | grep -q ff_libx264_encoder || { echo "$b has no libx264"; exit 1; }
+          done
+
+      - name: The release encodes with NVENC on NVIDIA's driver (its VA-API driver decodes only)
+        run: |
+          for b in luchd luch-kms; do
+            for e in h264 hevc av1; do
+              nm "target/release/$b" | grep -q "ff_${e}_nvenc_encoder" || { echo "$b has no ${e}_nvenc"; exit 1; }
+            done
           done
 
       - name: The KDE widget finds Luch however it was installed
