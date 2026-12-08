@@ -13,6 +13,7 @@ import shutil
 import stat
 import sys
 import tempfile
+import threading
 import atexit
 import types
 import unittest
@@ -236,6 +237,32 @@ class TheSettingsFile(Base):
             self.assertEqual(victim.read_text(), "root's file\n")
             self.assertFalse((folder / "settings.json").is_symlink())
             victim.unlink()
+
+
+class WhatTheUserMayPutThere(Base):
+    def test_a_fifo_as_settings_json_does_not_hang_root(self):
+        folder = self.dir / "settings/Luch"
+        folder.mkdir(parents=True)
+        os.mkfifo(folder / "settings.json")
+        done = []
+        t = threading.Thread(target=lambda: done.append(main._load()), daemon=True)
+        with mock.patch.object(main, "SETTINGS", str(folder / "settings.json")):
+            t.start()
+            t.join(5)
+        self.assertEqual(done, [{}], "reading the settings hung on a FIFO")
+
+    def test_downloads_left_behind_are_cleaned_but_nothing_through_a_link(self):
+        downloads = self.dir / "var-tmp"
+        (downloads / "luch-install-old/x").mkdir(parents=True)
+        victim = self.dir / "victim"
+        victim.mkdir()
+        (victim / "keep").write_text("keep")
+        (downloads / "luch-install-link").symlink_to(victim)
+        (downloads / "other").mkdir()
+        with mock.patch.object(main, "DOWNLOADS", str(downloads)):
+            main._clean_downloads()
+        self.assertEqual(sorted(os.listdir(downloads)), ["luch-install-link", "other"])
+        self.assertTrue((victim / "keep").exists())
 
 
 class Trusted(Base):

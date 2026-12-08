@@ -47,6 +47,8 @@ _refreshing = False
 # Luch itself (luchd, luch-kms) is a Flatpak. A plugin from the Decky store brings only this panel, so the panel can fetch
 # and set up the rest itself, from the same release the installer on the Luch site uses (GitHub first, ALS after it).
 APP_ID = "toxblh.luch.Luch"
+DOWNLOADS = "/var/tmp"
+DOWNLOAD_MAX = 256 << 20     # luch.flatpak is a few MB; a source that sends more is not taken
 RELEASES = [
     "https://github.com/Luch-stream/luch-linux/releases/download/deck-latest",
     "https://altlinux.space/Luch/luch-linux/releases/download/deck-latest",
@@ -245,14 +247,24 @@ def _ssl_context():
 async def _download():
     """luch.flatpak from the first source that gives a file with the right hash; returns its path and the hash. The
     folder is root's: the user can read the file (to install it), not change it."""
-    work = tempfile.mkdtemp(prefix="luch-install-", dir="/var/tmp")
+    work = tempfile.mkdtemp(prefix="luch-install-", dir=DOWNLOADS)
     os.chmod(work, 0o755)
+    try:
+        return await _download_into(work)
+    except BaseException:
+        shutil.rmtree(work, ignore_errors=True)
+        raise
+
+
+async def _download_into(work):
     async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=_ssl_context())) as http:
         for base in RELEASES:
             try:
                 async with http.get(f"{base}/luch.flatpak.sha256", timeout=aiohttp.ClientTimeout(total=20)) as r:
                     r.raise_for_status()
-                    want = (await r.text()).split()[0]
+                    want = (await r.text(encoding="ascii", errors="replace"))[:200].split()[0]
+                if not re.fullmatch(r"[0-9a-f]{64}", want):
+                    raise RuntimeError("no SHA-256 published")
                 path = os.path.join(work, "luch.flatpak")
                 h = hashlib.sha256()
                 async with http.get(f"{base}/luch.flatpak", timeout=aiohttp.ClientTimeout(total=300)) as r:
@@ -263,6 +275,8 @@ async def _download():
                             f.write(chunk)
                             h.update(chunk)
                             got += len(chunk)
+                            if got > DOWNLOAD_MAX:
+                                raise RuntimeError("luch.flatpak is larger than any release")
                             _inst["text"] = f"{got * 100 // total} %" if total else ""
                 if h.hexdigest() == want:
                     os.chmod(path, 0o644)
@@ -271,6 +285,24 @@ async def _download():
             except Exception as e:
                 decky.logger.warning(f"{base}: {e}")
     raise RuntimeError("download")
+
+
+def _clean_downloads():
+    """What a download that stopped (Decky restarted half-way) left in /var/tmp: root's own folders only. /var/tmp is
+    open to all, so a link or someone else's folder of that name is left alone."""
+    try:
+        names = os.listdir(DOWNLOADS)
+    except OSError:
+        return
+    for name in names:
+        if not name.startswith("luch-install-"):
+            continue
+        try:
+            st = os.lstat(os.path.join(DOWNLOADS, name))
+            if stat.S_ISDIR(st.st_mode) and st.st_uid in TRUSTED_UIDS:
+                shutil.rmtree(os.path.join(DOWNLOADS, name))   # the fd-based walk: no link in it is followed
+        except OSError:
+            pass
 
 
 def _flatpak_install(path):
@@ -449,6 +481,7 @@ def _codec(rid, choice):
 
 
 _DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+SETTINGS_MAX = 1 << 20
 
 
 def _settings_dir(create=False):
@@ -484,11 +517,15 @@ def _load():
     try:
         fd = _settings_dir()
         try:
-            f = os.open(os.path.basename(SETTINGS), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+            # O_NONBLOCK: a FIFO put there opens at once and is refused as no plain file, instead of hanging root
+            f = os.open(os.path.basename(SETTINGS), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
+                        dir_fd=fd)
         finally:
             os.close(fd)
-        with os.fdopen(f) as fh:
-            return json.load(fh)
+        with os.fdopen(f, "rb") as fh:
+            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                return {}
+            return json.loads(fh.read(SETTINGS_MAX))
     except (OSError, ValueError):
         return {}
 
@@ -622,6 +659,7 @@ class Plugin:
         """Start the fast-mode grabber (a privileged luch-kms that only this user can talk to) and the screen dimmer."""
         global _dimmer_task
         _dim(False)   # a screen left dark by a crash comes back
+        _clean_downloads()
         _dimmer_task = asyncio.create_task(_dim_loop())
         if _kill_stale_helpers():
             await asyncio.to_thread(_stop_all)
