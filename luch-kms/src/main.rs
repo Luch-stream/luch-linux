@@ -438,4 +438,81 @@ mod tests {
             assert!(refusal(nowhere, "h264_vaapi", false).is_some());
         }
     }
+
+    extern "C" {
+        fn luch_kms_frag_source(uv: std::ffi::c_int, n: std::ffi::c_int) -> *mut std::ffi::c_char;
+        fn luch_kms_shaders_refusal(
+            n: std::ffi::c_int,
+            why: *mut std::ffi::c_char,
+            len: usize,
+        ) -> std::ffi::c_int;
+    }
+
+    /// The layer counts luch-kms tries, as programs() does: six, then three, then one.
+    const LAYER_TRIES: [i32; 3] = [6, 3, 1];
+
+    /// The fragment shader luch-kms builds for `n` layers (Y, or UV with `uv`).
+    fn frag_source(uv: bool, n: i32) -> String {
+        // SAFETY: returns a malloc'ed NUL-terminated string (or exits on no memory), freed here.
+        unsafe {
+            let p = luch_kms_frag_source(uv as std::ffi::c_int, n);
+            let s = std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned();
+            libc::free(p.cast());
+            s
+        }
+    }
+
+    /// NVIDIA's GLSL compiler takes no sampler as a function's parameter (LUCH-3N: "error C1102: incompatible type
+    /// for parameter #2"), though GLSL ES allows it: every layer's texture is read where its sampler is named, so a
+    /// sampler's type is never written between a function's parentheses.
+    #[test]
+    fn no_shader_function_takes_a_sampler() {
+        for n in LAYER_TRIES {
+            for uv in [false, true] {
+                let src = frag_source(uv, n);
+                let mut depth = 0i32;
+                for (at, ch) in src.char_indices() {
+                    match ch {
+                        '(' => depth += 1,
+                        ')' => depth -= 1,
+                        _ if depth > 0 && src[at..].starts_with("sampler") => {
+                            let line = src[..at].matches('\n').count() + 1;
+                            panic!("{n} layer(s), uv {uv}: a sampler in parentheses on line {line}:\n{src}");
+                        }
+                        _ => {}
+                    }
+                }
+                for i in 0..n {
+                    assert!(
+                        src.contains(&format!("texture(l{i},")),
+                        "{n} layer(s): l{i} is not read\n{src}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Every program luch-kms may ask a driver for builds, here on Mesa's software GL (llvmpipe, EGL surfaceless).
+    /// Without a GLES 3 context to build them in (no Mesa), there is nothing to check.
+    #[test]
+    fn the_shaders_build() {
+        for n in LAYER_TRIES {
+            let mut why = [0 as std::ffi::c_char; 2048];
+            // SAFETY: a buffer of its length; the C side NUL-terminates it.
+            let r = unsafe { luch_kms_shaders_refusal(n, why.as_mut_ptr(), why.len()) };
+            // SAFETY: NUL-terminated by the C side.
+            let why = unsafe { std::ffi::CStr::from_ptr(why.as_ptr()) }.to_string_lossy();
+            if r < 0 {
+                // CI has Mesa (LUCH_KMS_GL_REQUIRED=1): a missing context there is a failure, not a skip.
+                assert!(
+                    std::env::var_os("LUCH_KMS_GL_REQUIRED").is_none(),
+                    "no EGL/GLES 3 context, and CI asks for one"
+                );
+                eprintln!("no EGL/GLES 3 context here: the shaders are not built");
+                return;
+            }
+            assert_eq!(r, 0, "{n} layer(s): {why}");
+            eprintln!("{n} layer(s): the shaders build on {why}");
+        }
+    }
 }
