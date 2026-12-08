@@ -55,9 +55,10 @@ itself:
 The user's Flatpak is only a sign: when its commit is not the one recorded, `luch-deckyheal` asks the release for its
 SHA-256 (a few bytes) and, when that changed, does 1-3 again (not during a show, though at most 6 hours later: what
 says a show runs is the user's own luchd). A release that fails to download or install is tried again later, each
-time twice as late (15 minutes up to a day). Only the luch.flatpak whose SHA-256 the first source that answered
-published is taken: a source still serving another one (ALS not yet updated) is skipped, and a published SHA-256
-that root installed before is no update. A Flatpak that is not the published
+time twice as late (15 minutes up to a day). Everywhere root downloads a release (luch-setup, the heal, the plugin)
+it takes the SHA-256 the first source that answers publishes (GitHub; ALS only when GitHub cannot be reached) and
+then only the luch.flatpak with that SHA-256: a source still serving another one (ALS not yet updated) is skipped,
+and a release root installed before and replaced since is never installed again. A Flatpak that is not the published
 release (a developer's build) leaves root's copy as it is, with a line in `journalctl -u luch-deckyheal`. A plugin from
 the Decky store does 1-3 itself when `/var/lib/luch/helper` is missing. A Deck set up by an older Luch (no
 root's `luch-deck-root.sh` yet) is moved over by `luch-deckyheal` on its next run: it does 1-3 itself.
@@ -73,7 +74,8 @@ there is replaced, not written through or cut short. The plasma folders an older
 back without following links. Decky's own unit is written from a template, never downloaded nor taken from the copy in
 `~/homebrew/services/.systemd`. Decky Loader's binary comes only from Decky's release on GitHub (there is no mirror
 for it), only from that release's download URL, with a tag of Decky's shape and only when it matches the SHA-256
-GitHub publishes for it in the same answer; a release older than the Loader there is not installed. What root reads
+GitHub publishes for it in the same answer (GitHub's latest release). A Loader there that is newer (a prerelease
+the user chose) is kept. What root reads
 in the home folder it opens without blocking (a FIFO there hangs nothing) and only
 as a plain file, at most a set size. Installs take root's lock (`/var/lib/luch/.lock`, 0600), and a deploy that
 stopped half-way leaves nothing Decky would load. The helper starts with root's `HOME`, no `XDG_*` and no Mesa shader cache, so Mesa
@@ -98,6 +100,9 @@ and takes only a `luch.flatpak` with that SHA-256, so the order matters:
    keeps the release it has (an older one on ALS is never taken for the new one); keep this window short;
 4. then `install.sh` and `Install-Luch.desktop`, when they changed;
 5. last, the Decky plugin store entry, once both sources serve the new pair.
+
+Going back to an earlier release needs a new build of it (a new SHA-256): a Deck never installs again a luch.flatpak
+it installed before and replaced since.
 
 Tests: `packaging/flatpak/deck/tests/deck-root-test.sh` (root, in a throwaway container) and
 `python3 -m unittest discover -s decky/tests`.

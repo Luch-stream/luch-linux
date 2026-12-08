@@ -132,7 +132,7 @@ decky_release() { # [digest [tag]]: the SHA-256 the release publishes (default: 
     local d tag=${2:-v3.1.0} u; d=${1:-$(sha256sum <$F/www/PluginLoader | cut -d' ' -f1)}
     [ "$d" = none ] && d= || d=",\"digest\":\"sha256:$d\""
     u=https://github.com/SteamDeckHomebrew/decky-loader/releases/download/$tag
-    printf '[{"tag_name":"%s","prerelease":false,"draft":false,"assets":[{"name":"PluginLoader","browser_download_url":"%s/PluginLoader"%s},{"name":"PluginLoader-arm64","browser_download_url":"%s/PluginLoader-arm64"%s}]}]' "$tag" "$u" "$d" "$u" "$d" >$F/www/decky.json
+    printf '{"tag_name":"%s","prerelease":false,"draft":false,"assets":[{"name":"PluginLoader","browser_download_url":"%s/PluginLoader"%s},{"name":"PluginLoader-arm64","browser_download_url":"%s/PluginLoader-arm64"%s}]}' "$tag" "$u" "$d" "$u" "$d" >$F/www/decky.json
     printf '[Unit]\nDescription=SteamDeck Plugin Loader\n[Service]\nUser=root\nExecStart=${HOMEBREW_FOLDER}/services/PluginLoader\n' >$F/www/decky.service
 }
 # A Deck with Decky Loader as Decky's own installer leaves it: ~/homebrew the user's, the binary root's.
@@ -262,6 +262,10 @@ check "and it is tried again later" test -s /var/lib/luch/failed
 rm -f $F/www/github/*; rm -f /var/lib/luch/failed
 heal
 check "GitHub down, ALS behind: an older release is no update" sh -c "[ \"\$(/var/lib/luch/helper/luch-kms)\" = 2 ]"
+setup >/dev/null 2>&1
+check "nor does luch-setup run again then install it" sh -c "[ \"\$(/var/lib/luch/helper/luch-kms)\" = 2 ]"
+release $F/www/github 4; user_flatpak 4; rm -f /var/lib/luch/failed; heal
+check "and the next release installs as usual" sh -c "[ \"\$(/var/lib/luch/helper/luch-kms)\" = 4 ]"
 
 echo "luch-deckyheal, the plugin made the user's (an older Luch copied it so)"
 reset; decky; release $F/www/github 1; user_flatpak 1; setup >/dev/null 2>&1
@@ -342,6 +346,16 @@ printf '#!/bin/sh\necho newer\n' >/home/deck/homebrew/services/PluginLoader
 LUCH_USER=deck bash $D/deckyheal/luch-decky-install.sh >/tmp/decky.out 2>&1
 check "it is not put over it" grep -q newer /home/deck/homebrew/services/PluginLoader
 
+echo "luch-decky-install, a Decky prerelease there (v4.0.0-pre2)"
+reset; decky; decky_release; echo v4.0.0-pre2 >/home/deck/homebrew/services/.loader.version
+LUCH_USER=deck bash $D/deckyheal/luch-decky-install.sh >/tmp/decky.out 2>&1; rc=$?
+check "it is kept, and that is no failure (setup goes on)" test "$rc" = 0
+
+echo "luch-decky-install, no binary but a version file saying v9999"
+reset; decky; decky_release; echo v9999 >/home/deck/homebrew/services/.loader.version; rm -f /home/deck/homebrew/services/PluginLoader
+LUCH_USER=deck bash $D/deckyheal/luch-decky-install.sh >/tmp/decky.out 2>&1
+check "the Loader is put back" grep -q loader /home/deck/homebrew/services/PluginLoader
+
 echo "luch-decky-install, an evil unit from the network"
 reset; decky_release; install -d -o deck -g deck /home/deck/homebrew
 printf '[Service]\nUser=root\nExecStart=/home/deck/evil\n' >$F/www/decky.service
@@ -416,6 +430,19 @@ runuser -u deck -- sh -c 'cd /home/deck/homebrew/plugins && mkdir .Luch.luch-old
 check "the heal notices it" sh -c "! bash /var/lib/luch/luch-deck-root.sh deployed deck"
 heal
 check "and takes it away" test ! -e /home/deck/homebrew/plugins/.Luch.luch-old.999
+
+echo "deploy: a leftover too deep to remove"
+reset; decky; release $F/www/github 1; user_flatpak 1; setup >/dev/null 2>&1
+chown deck: /home/deck/homebrew/plugins
+runuser -u deck -- sh -c 'cd /home/deck/homebrew/plugins && mkdir .Luch.luch-old.999 && echo "{\"name\": \"Luch\"}" >.Luch.luch-old.999/plugin.json &&
+    cd .Luch.luch-old.999 && i=0 && while [ $i -lt 300 ]; do mkdir d && cd d || exit 1; i=$((i + 1)); done'
+(ulimit -n 100; heal)
+check "Decky gets no plugin.json from it" sh -c "! find /home/deck/homebrew/plugins -mindepth 2 -maxdepth 2 -name plugin.json -path '*/.*' | grep -q ."
+check "and the heal is content with the plugin then" bash /var/lib/luch/luch-deck-root.sh deployed deck
+: >$F/systemctl.log; (ulimit -n 100; heal)
+check "so the next heal does not restart Decky again" sh -c "! grep -q 'stop plugin_loader' $F/systemctl.log"
+bash /var/lib/luch/luch-deck-root.sh deploy deck >/dev/null 2>&1
+check "the next deploy that can, removes it" sh -c "! ls -A /home/deck/homebrew/plugins | grep -q '^\.luch'"
 
 echo "deploy: a FIFO as plugin.json"
 reset; decky; release $F/www/github 1; user_flatpak 1; setup >/dev/null 2>&1

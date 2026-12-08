@@ -265,6 +265,67 @@ class WhatTheUserMayPutThere(Base):
         self.assertTrue((victim / "keep").exists())
 
 
+class FakeResponse:
+    def __init__(self, body):
+        self.body, self.headers = body, {"Content-Length": str(len(body or b""))}
+        self.content = self
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *a):
+        return False
+
+    def raise_for_status(self):
+        if self.body is None:
+            raise RuntimeError("404")
+
+    async def read(self, n=-1):
+        return self.body[:n] if n >= 0 else self.body
+
+    async def iter_chunked(self, n):
+        for i in range(0, len(self.body), n):
+            yield self.body[i:i + n]
+
+
+class FakeSession:
+    def __init__(self, files):
+        self.files = files
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *a):
+        return False
+
+    def get(self, url, timeout=None):
+        return FakeResponse(self.files.get(url))
+
+
+class OnlyThePublishedRelease(Base):
+    def download(self, files):
+        import asyncio
+        import hashlib
+        files = {u: b for u, b in files.items()}
+        aio = types.SimpleNamespace(ClientSession=lambda connector=None: FakeSession(files),
+                                    TCPConnector=lambda ssl=None: None, ClientTimeout=lambda total=None: None)
+        with mock.patch.object(main, "aiohttp", aio), mock.patch.object(main, "_ssl_context", return_value=None), \
+                mock.patch.object(main, "RELEASES", ["https://gh", "https://als"]):
+            return asyncio.run(main._download_into(str(self.dir)))
+
+    def test_a_source_behind_is_not_taken_for_the_published_release(self):
+        import hashlib
+        new, old = b"release 2", b"release 1"
+        sha = lambda b: (hashlib.sha256(b).hexdigest() + "  luch.flatpak\n").encode()
+        with self.assertRaises(RuntimeError):
+            # GitHub publishes 2 but cannot serve it; ALS is still at 1 (its own SHA-256 matches its file)
+            self.download({"https://gh/luch.flatpak.sha256": sha(new),
+                           "https://als/luch.flatpak.sha256": sha(old), "https://als/luch.flatpak": old})
+        path, got = self.download({"https://gh/luch.flatpak.sha256": sha(new),
+                                   "https://als/luch.flatpak.sha256": sha(old), "https://als/luch.flatpak": new})
+        self.assertEqual(got, hashlib.sha256(new).hexdigest())
+
+
 class Trusted(Base):
     def test_trusted(self):
         exe = self.helper(self.dir / "store/helper")
