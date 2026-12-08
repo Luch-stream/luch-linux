@@ -1,0 +1,13 @@
+{"t":"welcome","v":1,"tls_port":47802,"id":"7d3c2b1a-0f9e-4d8c-b7a6-5e4d3c2b1a09","name":"Pixel","model":"Pixel 10 Pro XL",
+ "decoders":["video/avc","video/hevc","video/av01","video/x-vnd.on2.vp9"],"max":"4096x2176",
+ "modes":["mirror","photo","media","audio","doc","ink","latency","logs","ble_wake","direct"],
+ "apps":[],"media_types":["video/mp4"],"image_types":["image/jpeg","image/png","image/heif","image/avif"],
+ "sleep":"no","volume":{"level":20,"muted":true},"sdk":36,
+ "limits":{"audio_latency_ms":20,"limits":[]},"sync":{"v":1,"clock":true,"probe":true,"mic":false},
+ "hw":{"video":{"video/hevc":{"decoder":"c2.google.hevc.decoder","max":"4096x2176","1080p60":true,"1080p120":true,"2160p30":true,"2160p60":true,"10bit":true,"low_latency":true}},
+  "audio":["audio/opus","audio/pcm","audio/flac","audio/mp4a-latm"],"audio_red":true,
+  "display":{"modes":["1344x2992@120","1344x2992@60","1008x2244@120"],"current":"1080x2404@120","output":"1344x2992@120","rotation":0,
+   "density":2.4375,"refresh":120,"type":"phone","hdr":["hdr10","hlg","hdr10plus","5"],"game_mode":false},
+  "device":{"battery":81,"charge_mah":3900,"charging":false,"thermal":"light","headroom":0.42,"power_save":false,"interactive":true}},
+ "input":["touch","keyboard","mouse","gamepad"],"input_sealed":true,"touch_points":10,
+ "bench":null,"probe":true,"token":"ok"}

@@ -70,6 +70,18 @@ jobs:
       - name: Test
         run: cargo test --release --locked
 
+      # luch-proto/protocol is luch-android's protocol/ (its JSON Schemas) at the commit SOURCE names: it must be that
+      # copy, unchanged, and its own check must pass. The types in luch-proto's msg are tested against it above.
+      - name: The protocol's schemas are luch-android's
+        run: |
+          python3 -m pip install --quiet --break-system-packages jsonschema || python3 -m pip install --quiet jsonschema
+          python3 luch-proto/protocol/check.py
+          rev=$(awk '{print $2}' luch-proto/protocol/SOURCE)
+          git init -q /tmp/android && git -C /tmp/android fetch -q --depth 1 https://github.com/Luch-stream/luch-android.git "$rev"
+          git -C /tmp/android checkout -q FETCH_HEAD
+          sh /tmp/android/protocol/sync.sh /tmp/copy
+          diff -r /tmp/copy luch-proto/protocol
+
       - name: Test the GNOME extension
         run: node --test gnome-extension/tests/*.mjs
 

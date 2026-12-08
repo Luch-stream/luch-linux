@@ -189,24 +189,21 @@ pub async fn start(opts: Options, prompt: Arc<dyn desktop::Prompt>) -> std::io::
             .store(tls_port, std::sync::atomic::Ordering::Relaxed);
         tasks.push(tokio::spawn(control::serve_tls(l, rx.clone())));
     }
-    let decoders: Vec<&str> = rx.caps["decoders"]
-        .as_array()
-        .map(|a| a.iter().filter_map(|d| d.as_str()).collect())
-        .unwrap_or_default();
-    let hardware: Vec<String> = rx.caps["hw"]["video"]
-        .as_object()
-        .map(|v| {
-            v.iter()
-                .map(|(m, d)| format!("{m} by {}", d["decoder"].as_str().unwrap_or("?")))
-                .collect()
-        })
-        .unwrap_or_default();
-    let sound: Vec<&str> = rx.caps["hw"]["audio"]
-        .as_array()
-        .into_iter()
+    let decoders: Vec<&str> = rx
+        .caps
+        .decoders
+        .iter()
         .flatten()
-        .filter_map(|c| c.as_str())
+        .map(String::as_str)
         .collect();
+    let hw = rx.caps.hw.clone().unwrap_or_default();
+    let hardware: Vec<String> = hw
+        .video
+        .iter()
+        .flatten()
+        .map(|(m, d)| format!("{m} by {}", d.decoder.as_deref().unwrap_or("?")))
+        .collect();
+    let sound: Vec<&str> = hw.audio.iter().flatten().map(String::as_str).collect();
     eprintln!(
         "[luch-recv] {} id={} on port {plain_port}, TLS {tls_port}, decodes {}{}, sound {}",
         rx.name,

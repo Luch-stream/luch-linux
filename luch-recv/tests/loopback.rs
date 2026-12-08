@@ -580,6 +580,8 @@ async fn a_sender_pairs_with_the_code_and_is_let_in_at_once_after() {
     let w = c.recv().await.unwrap();
     assert_eq!(w["t"], "welcome", "paired: straight in, nothing asked");
     assert_eq!(w["tls_port"], tv.running.tls_port);
+    // As this computer's GStreamer has it, the welcome is protocol/schema's.
+    luch_proto::schema::assert_valid("welcome", &w);
     assert!(
         tv.codes.try_recv().is_err(),
         "no code shown the second time"
@@ -952,6 +954,7 @@ async fn a_plain_sender_waits_for_allow_and_its_media_is_not_sealed() {
         (Some("welcome"), Some(0))
     );
     assert_eq!(w["tls_port"], tv.running.tls_port, "where the TLS port is");
+    luch_proto::schema::assert_valid("welcome", &w);
     // Allowed by the person (the test's answer comes at once): start goes through, without a key.
     tokio::time::sleep(Duration::from_millis(100)).await;
     c.send(json!({"t": "start", "mode": "audio", "audio": {"codec": "audio/opus", "rate": 48000, "channels": 2}}))

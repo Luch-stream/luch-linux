@@ -6,6 +6,11 @@ license = "GPL-3.0-or-later"
 
 [dependencies]
 serde_json = "1"
+# The control messages as types (`msg`), from protocol/schema.
+serde = { version = "1", features = ["derive"] }
+# Checks messages against protocol/schema (`schema`), for the programs' tests: a full draft 2020-12 validator, the
+# schemas from the copy here, never fetched.
+jsonschema = { version = "0.65", default-features = false, optional = true }
 # Pairing and sealed media (the `crypt` module): the crypto rustls already uses.
 ring = { version = "0.17", optional = true }
 # Automatic crash reports (the `crash` module): HTTPS to the report server with the TLS stack the programs already
@@ -14,5 +19,9 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "tls1
 webpki-roots = { version = "1", optional = true }
 
 [features]
+schema = ["dep:jsonschema"]
 crypt = ["dep:ring"]
 crash = ["dep:rustls", "dep:webpki-roots"]
+
+[dev-dependencies]
+luch-proto = { path = ".", features = ["schema"] }

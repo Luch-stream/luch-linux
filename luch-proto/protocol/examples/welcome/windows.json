@@ -1,0 +1,6 @@
+{"t":"welcome","v":1,"tls_port":47802,"id":"5a4b3c2d-1e0f-4a9b-8c7d-6e5f4a3b2c1d","name":"Station","model":"Windows",
+ "decoders":["video/avc","video/hevc","video/av01"],"max":"2560x1440","modes":["mirror","audio"],"sleep":"no","bench":null,
+ "hw":{"video":{"video/avc":{"decoder":"d3d11va h264","max":"4096x4096","1080p60":true,"1080p120":true,"2160p30":true,"2160p60":true,"10bit":false,"low_latency":true}},
+  "audio":["audio/opus","audio/pcm"],"audio_red":true,
+  "display":{"modes":["2560x1440@144"],"current":"2560x1440@144","rotation":0,"refresh":144,"type":"desktop","hdr":[],"game_mode":false}},
+ "limits":{"audio_latency_ms":30,"limits":[]},"input":["keyboard","mouse","gamepad"],"input_sealed":true}

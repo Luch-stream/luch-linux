@@ -1,4 +1,5 @@
 //! Receiver display dimensions and temporary GNOME layout for extended desktops.
+use luch_proto::msg::{Message, VideoDecoder, Welcome};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use zbus::{zvariant::OwnedValue, Connection};
@@ -49,19 +50,25 @@ pub fn show_size(source: Option<Size>, screen: Size) -> Size {
 /// The receiver's screen for a picture in `codec` at `fps` (screen_size: `output` when its decoder takes it, never
 /// more pixels than `own`, this computer's screen shown), capped by what its decoder takes for `codec`
 /// (hw.video[codec].max), as a show's box. The size a mirror of a Luch receiver goes at, before show_size.
+#[cfg(test)]
 pub fn receiver_box(welcome: &Value, codec: &str, fps: u32, own: Option<Size>) -> Option<Size> {
-    Some(box_of(
-        welcome,
-        codec,
-        screen_size(welcome, codec, fps, own)?,
-    ))
+    receiver_box_of(&Welcome::read(welcome), codec, fps, own)
+}
+
+fn receiver_box_of(w: &Welcome, codec: &str, fps: u32, own: Option<Size>) -> Option<Size> {
+    Some(box_of(w, codec, screen_size_of(w, codec, fps, own)?))
 }
 
 /// The box of H.264 encoded on the processor (the ladder's last rung): the receiver's `current` (no raise to
 /// `output`), capped by its H.264 decoder and held into 1920x1080 in its shape: 4K at 60 frames is more than a
 /// processor's encoder keeps up with.
+#[cfg(test)]
 pub fn software_box(welcome: &Value) -> Option<Size> {
-    let b = box_of(welcome, luch_proto::session::AVC, native_size(welcome)?);
+    software_box_of(&Welcome::read(welcome))
+}
+
+fn software_box_of(w: &Welcome) -> Option<Size> {
+    let b = box_of(w, luch_proto::session::AVC, native_size_of(w)?);
     Some(software_cap(b))
 }
 
@@ -74,17 +81,18 @@ fn software_cap(size: Size) -> Size {
 
 /// `screen` turned as a handheld receiver is taken to be (on its side), and capped by its decoder's max for `codec`
 /// either way round.
-fn box_of(welcome: &Value, codec: &str, mut screen: Size) -> Size {
+fn box_of(w: &Welcome, codec: &str, mut screen: Size) -> Size {
     // PROTOCOL.md 4a: until it says how it is turned, a phone or tablet is on its side. The welcome has how its own
     // screens stood, upright for a phone often held sideways to watch.
-    let handheld = matches!(
-        welcome["hw"]["display"]["type"].as_str(),
-        Some("tablet" | "phone")
-    );
+    let handheld = matches!(w.display().kind.as_deref(), Some("tablet" | "phone"));
     if handheld && screen.height > screen.width {
         std::mem::swap(&mut screen.width, &mut screen.height);
     }
-    match welcome["hw"]["video"][codec]["max"].as_str().and_then(dims) {
+    match w
+        .video_decoder(codec)
+        .and_then(|d| d.max.as_deref())
+        .and_then(dims)
+    {
         // A decoder's max is for its own orientation: either way round.
         Some(max) => {
             let (hi, lo) = long_first(max);
@@ -119,32 +127,33 @@ pub enum Aim {
 /// to `welcomes` (the target and a group's members that show the picture: the smallest of theirs), at `fps`. Each
 /// codec its own decoder's size; H.264 on the processor no raise and at most 1920x1080 (software_box).
 pub fn rung_size(aim: &Aim, welcomes: &[&Value], codec: &str, gpu: bool, fps: u32) -> Size {
-    let each = |w: &Value| match aim {
+    let each = |w: &Welcome| match aim {
         Aim::Requested(s) => *s,
         Aim::Env(v) => {
             // The codec's own decoder's max, else the welcome's (which is H.264's, PROTOCOL.md 3).
-            let max = w["hw"]["video"][codec]["max"]
-                .as_str()
-                .or(w["max"].as_str());
+            let max = w
+                .video_decoder(codec)
+                .and_then(|d| d.max.as_deref())
+                .or(w.max.as_deref());
             let (width, height) = luch_proto::session::session_size(Some(v), max);
             Size { width, height }
         }
-        Aim::Virtual => native_size(w).unwrap_or_default(),
+        Aim::Virtual => native_size_of(w).unwrap_or_default(),
         // No raise to `output` without knowing this computer's own screen (a window, a desktop that does not say
         // its monitors): nothing says there are 4K pixels to show, and a window would be stretched to them.
-        Aim::Shown(None) if gpu => native_size(w)
+        Aim::Shown(None) if gpu => native_size_of(w)
             .map(|n| box_of(w, codec, n))
             .unwrap_or_default(),
         Aim::Shown(shown) => if gpu {
-            receiver_box(w, codec, fps, *shown)
+            receiver_box_of(w, codec, fps, *shown)
         } else {
-            software_box(w)
+            software_box_of(w)
         }
         .unwrap_or_default(),
     };
     let size = welcomes
         .iter()
-        .map(|w| each(w))
+        .map(|w| each(&Welcome::read(w)))
         .min_by_key(|s| u64::from(s.width) * u64::from(s.height))
         .unwrap_or_default();
     match aim {
@@ -312,9 +321,9 @@ async fn mutter_biggest() -> Option<(Size, crate::input::map::Rect, crate::input
 /// 2 on an iPad, 2.4375 on many phones), so the extended desktop is the size of its own apps; GNOME's scales are whole
 /// numbers without its experimental fractional scaling, so the nearest one, 1 to 3. A TV stays at 1.
 pub fn virtual_scale(welcome: &Value) -> f64 {
-    let display = &welcome["hw"]["display"];
-    let handheld = matches!(display["type"].as_str(), Some("tablet" | "phone"));
-    match display["density"].as_f64() {
+    let display = Welcome::read(welcome).display();
+    let handheld = matches!(display.kind.as_deref(), Some("tablet" | "phone"));
+    match display.density {
         Some(d) if handheld && d.is_finite() => d.round().clamp(1.0, 3.0),
         _ => 1.0,
     }
@@ -326,21 +335,27 @@ pub fn virtual_scale(welcome: &Value) -> f64 {
 /// decoder for `codec` says it takes that size at that rate (decodes); turned as `current` stands. Otherwise
 /// native_size, as for receivers that do not send `output`. Without `current` there is nothing to compare: no raise.
 /// The same rule as luch-win's quality::screen and the Mac's ReceiverCaps.screenSize (parity spec/screen.json).
+#[cfg(test)]
 pub fn screen_size(welcome: &Value, codec: &str, fps: u32, own: Option<Size>) -> Option<Size> {
-    let display = &welcome["hw"]["display"];
-    let raised = display["current"]
-        .as_str()
+    screen_size_of(&Welcome::read(welcome), codec, fps, own)
+}
+
+fn screen_size_of(w: &Welcome, codec: &str, fps: u32, own: Option<Size>) -> Option<Size> {
+    let display = w.display();
+    let raised = display
+        .current
+        .as_deref()
         .and_then(dims)
         .and_then(|current| {
             raise(
-                display["output"].as_str()?,
-                &welcome["hw"]["video"][codec],
+                display.output.as_deref()?,
+                w.video_decoder(codec),
                 current,
                 fps,
                 own,
             )
         });
-    raised.or_else(|| native_size(welcome))
+    raised.or_else(|| native_size_of(w))
 }
 
 /// The UHD a `2160p60`/`2160p30` flag vouches for (Android asks areSizeAndRateSupported(3840, 2160, ..)).
@@ -349,7 +364,7 @@ const UHD: (u32, u32) = (3840, 2160);
 /// screen_size's raise to `output`, or None.
 fn raise(
     output: &str,
-    decoder: &Value,
+    decoder: Option<&VideoDecoder>,
     current: (u32, u32),
     fps: u32,
     own: Option<Size>,
@@ -382,26 +397,28 @@ fn raise(
 /// Whether a receiver's hardware decoder (hw.video[codec]) says it takes `(long, short)` at `fps`: within its `max`
 /// either way round, and above 1080p its `2160p60` (or `2160p30` up to 30 frames), at 1080p or less its `1080p60`
 /// above 30 frames. A decoder that does not say is not taken to.
-fn decodes(decoder: &Value, (long, short): (u32, u32), fps: u32) -> bool {
-    let fits = decoder["max"]
-        .as_str()
+fn decodes(decoder: Option<&VideoDecoder>, (long, short): (u32, u32), fps: u32) -> bool {
+    let Some(decoder) = decoder else {
+        return false;
+    };
+    let fits = decoder
+        .max
+        .as_deref()
         .and_then(dims)
         .is_some_and(|(w, h)| w.max(h) >= long && w.min(h) >= short);
     let rate = match (u64::from(long) * u64::from(short) > 1920 * 1088, fps > 30) {
-        (true, true) => "2160p60",
-        (true, false) => "2160p30",
-        (false, true) => "1080p60",
+        (true, true) => decoder.p2160_60,
+        (true, false) => decoder.p2160_30,
+        (false, true) => decoder.p1080_60,
         (false, false) => return fits,
     };
-    fits && decoder[rate] == true
+    fits && rate == Some(true)
 }
 
 /// "WxH" or "WxH@Hz" (`x` or `X`, both sides above 0): the one reading of `current`, `output`, `modes` and a
-/// decoder's `max`.
+/// decoder's `max` (luch-proto's msg::size_of, PROTOCOL.md 5 rule 1).
 pub fn dims(mode: &str) -> Option<(u32, u32)> {
-    let (w, h) = mode.trim().split('@').next()?.split_once(['x', 'X'])?;
-    let (w, h) = (w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?);
-    (w > 0 && h > 0).then_some((w, h))
+    luch_proto::msg::size_of(mode)
 }
 
 fn long_first((w, h): (u32, u32)) -> (u32, u32) {
@@ -436,23 +453,28 @@ fn mode_size(mode: &str) -> Option<Size> {
     Size::new(w.into(), h.into())
 }
 
+#[cfg(test)]
 pub fn native_size(welcome: &Value) -> Option<Size> {
-    let display = &welcome["hw"]["display"];
+    native_size_of(&Welcome::read(welcome))
+}
+
+fn native_size_of(w: &Welcome) -> Option<Size> {
+    let display = w.display();
     // Android reports the size that already includes the current rotation; physical modes do not.
-    if let Some(size) = display["current"].as_str().and_then(mode_size) {
+    if let Some(size) = display.current.as_deref().and_then(mode_size) {
         return Some(size);
     }
-    if let Some(size) = display["width"]
-        .as_u64()
-        .zip(display["height"].as_u64())
-        .and_then(|(w, h)| Size::new(w, h))
+    if let Some(size) = display
+        .width
+        .zip(display.height)
+        .and_then(|(w, h)| Size::new(w.into(), h.into()))
     {
         return Some(size);
     }
-    display["modes"]
-        .as_array()?
+    display
+        .modes?
         .iter()
-        .filter_map(|mode| mode_size(mode.as_str()?))
+        .filter_map(|mode| mode_size(mode))
         .max_by_key(|s| u64::from(s.width) * u64::from(s.height))
 }
 

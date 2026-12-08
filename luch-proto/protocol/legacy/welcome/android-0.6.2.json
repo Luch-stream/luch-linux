@@ -1,0 +1,9 @@
+{"t":"welcome","v":1,"tls_port":47802,"id":"0b6f1c2a-5d1e-4c33-9a57-1f2e3d4c5b6a","name":"Living room TV","model":"Projector",
+ "decoders":["video/avc","video/hevc"],"max":"3840x2160","modes":["mirror","photo","media","audio","doc","ink","latency","logs"],
+ "apps":[],"media_types":["video/mp4"],"image_types":["image/jpeg","image/png"],"sleep":"off","volume":null,"sdk":30,
+ "limits":{"audio_latency_ms":20,"limits":["wifi_low_latency"]},"sync":{"v":1,"clock":true,"probe":true,"mic":false},
+ "hw":{"video":{"video/hevc":{"decoder":"OMX.MS.HEVC.Decoder","max":"3840x2160","1080p60":true,"1080p120":false,"2160p30":true,"2160p60":true,"10bit":true,"low_latency":true}},
+  "audio":["audio/opus","audio/pcm"],"audio_red":true,
+  "display":{"modes":["1920x1080@60"],"current":"1920x1080@60","rotation":0,"density":2,"refresh":60,"type":"tv","hdr":["hdr10","hlg"],"game_mode":false},
+  "device":{"charging":true,"thermal":"none","power_save":false,"interactive":true}},
+ "input":["keyboard","mouse","gamepad"],"input_sealed":true,"touch_points":0,"bench":null}

@@ -1,0 +1,460 @@
+//! The types against protocol/schema: the same fields, every example read and written back as it was, what older
+//! versions sent read with the meaning protocol/legacy gives it, and the jsonschema crate agreeing with check.py.
+
+use std::path::PathBuf;
+
+use serde_json::{json, Value};
+
+use super::*;
+use crate::schema;
+
+const MESSAGES: [&str; 5] = ["welcome", "hello", "display", "start", "error"];
+
+fn protocol() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("protocol")
+}
+
+/// The JSON files of protocol/<kind>/<message>, by name.
+fn files(kind: &str, message: &str) -> Vec<(String, Value)> {
+    let dir = protocol().join(kind).join(message);
+    let Ok(read) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut out: Vec<(String, Value)> = read
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .map(|p| {
+            let text = std::fs::read_to_string(&p).unwrap();
+            let name = p.file_name().unwrap().to_string_lossy().into_owned();
+            (name, serde_json::from_str(&text).unwrap())
+        })
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// Numbers as f64, so that 2 and 2.0 compare equal (a type writes a density or a level as a float).
+fn same_numbers(v: &Value) -> Value {
+    match v {
+        Value::Number(n) => json!(n.as_f64()),
+        Value::Array(a) => Value::Array(a.iter().map(same_numbers).collect()),
+        Value::Object(o) => Value::Object(
+            o.iter()
+                .map(|(k, v)| (k.clone(), same_numbers(v)))
+                .collect(),
+        ),
+        v => v.clone(),
+    }
+}
+
+/// `message` read into its type and written back.
+fn through_type(message: &str, v: &Value) -> Value {
+    match message {
+        "welcome" => Welcome::read(v).to_value(),
+        "hello" => Hello::read(v).to_value(),
+        "display" => DisplayMessage::read(v).to_value(),
+        "start" => Start::read(v).to_value(),
+        "error" => Error::read(v).to_value(),
+        _ => unreachable!(),
+    }
+}
+
+#[test]
+fn every_example_reads_into_its_type_and_back_unchanged() {
+    let mut seen = 0;
+    for m in MESSAGES {
+        for (name, v) in files("examples", m) {
+            let mut v = v;
+            // A null bench is left out when written: both mean "not measured yet".
+            if v["bench"].is_null() {
+                if let Some(o) = v.as_object_mut() {
+                    o.remove("bench");
+                }
+            }
+            assert_eq!(
+                same_numbers(&through_type(m, &v)),
+                same_numbers(&v),
+                "examples/{m}/{name}"
+            );
+            seen += 1;
+        }
+    }
+    assert!(
+        seen >= 15,
+        "found {seen} examples in {}",
+        protocol().display()
+    );
+}
+
+#[test]
+fn the_validator_here_agrees_with_check_py() {
+    for m in MESSAGES {
+        for (name, v) in files("examples", m) {
+            assert_eq!(
+                schema::errors(m, &v),
+                Vec::<String>::new(),
+                "examples/{m}/{name}"
+            );
+        }
+        for kind in ["invalid", "legacy"] {
+            for (name, v) in files(kind, m) {
+                assert!(
+                    !schema::errors(m, &v).is_empty(),
+                    "{kind}/{m}/{name} should not validate"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn what_older_receivers_sent_reads_as_legacy_says() {
+    let all = files("legacy", "welcome");
+    assert!(all.len() >= 3);
+    for (name, v) in &all {
+        let w = Welcome::read(v);
+        // Everything but the old forms reads as it was.
+        assert_eq!(w.id, v["id"].as_str().unwrap(), "{name}");
+        assert_eq!(
+            w.display().current.as_deref(),
+            v["hw"]["display"]["current"].as_str(),
+            "{name}"
+        );
+        match v["hw"]["display"]["hdr"] {
+            Value::Bool(false) => {
+                assert_eq!(w.display().hdr, Some(vec![]), "{name}: false is none")
+            }
+            Value::Bool(true) => {
+                assert_eq!(w.display().hdr, Some(vec![HDR10.to_string()]), "{name}")
+            }
+            _ => {}
+        }
+        if v["volume"].is_null() && v.get("volume").is_some() {
+            assert_eq!(w.volume, None, "{name}: null is left out");
+        }
+        // Written again, it is what a receiver may send now.
+        schema::assert_valid("welcome", &w.to_value());
+    }
+    let w = Welcome::read(&json!({"hw": {"display": {"hdr": true}}}));
+    assert_eq!(w.display().hdr, Some(vec!["hdr10".to_string()]));
+}
+
+#[test]
+fn a_field_of_the_wrong_type_reads_as_absent_and_the_rest_as_usual() {
+    let w = Welcome::read(
+        &json!({"t": "welcome", "v": 1, "id": "x", "name": "TV", "max": 1920,
+        "hw": {"display": {"current": "1920x1080@60", "output": 3840, "rotation": "90", "density": "2"},
+               "video": {"video/avc": true, "video/hevc": {"2160p60": "yes", "max": "3840x2160"}}},
+        "bench": {"prefer": null, "video/avc": {"ms": "fast"}, "video/hevc": {"ms": 5.2}}}),
+    );
+    assert_eq!((w.v, w.id.as_str(), w.max.as_deref()), (1, "x", None));
+    let d = w.display();
+    assert_eq!(
+        (d.current.as_deref(), d.output, d.rotation, d.density),
+        (Some("1920x1080@60"), None, None, None)
+    );
+    // A decoder entry of the wrong type is left out; the others read.
+    assert!(w.video_decoder("video/avc").is_none());
+    let hevc = w.video_decoder("video/hevc").unwrap();
+    assert_eq!(
+        (hevc.p2160_60, hevc.max.as_deref()),
+        (None, Some("3840x2160"))
+    );
+    let bench = w.bench.unwrap();
+    assert_eq!(bench.prefer, None);
+    assert_eq!(bench.results["video/hevc"].ms, Some(5.2));
+    assert_eq!(bench.results["video/avc"].ms, None);
+    // Not a welcome at all: an empty one, not a panic.
+    assert_eq!(Welcome::read(&json!("nonsense")), Welcome::default());
+}
+
+/// A welcome with every field the type has, each as a receiver would send it.
+fn every_field() -> Welcome {
+    let decoder = VideoDecoder {
+        decoder: Some("c2.mtk.hevc.decoder".into()),
+        hardware: Some(true),
+        max: Some("3840x2160".into()),
+        p1080_60: Some(true),
+        p1080_120: Some(false),
+        p2160_30: Some(true),
+        p2160_60: Some(true),
+        ten_bit: Some(true),
+        low_latency: Some(true),
+    };
+    let s = |v: &[&str]| Some(v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    Welcome {
+        v: 1,
+        id: "0b6f1c2a-5d1e-4c33-9a57-1f2e3d4c5b6a".into(),
+        name: "Living room TV".into(),
+        model: Some("TV".into()),
+        app: Some("luchd/0.7".into()),
+        tls_port: Some(47802),
+        decoders: s(&["video/avc", "video/hevc"]),
+        max: Some("3840x2160".into()),
+        modes: s(&["mirror", "audio"]),
+        apps: s(&["youtube"]),
+        media_types: s(&["video/mp4"]),
+        image_types: s(&["image/jpeg"]),
+        sleep: Some("on".into()),
+        volume: Some(Volume {
+            level: 40.0,
+            muted: false,
+        }),
+        sdk: Some(34),
+        limits: Some(Limits {
+            audio_latency_ms: Some(20),
+            limits: s(&["hdr_info"]),
+        }),
+        sync: Some(WelcomeSync {
+            v: Some(1),
+            clock: Some(true),
+            probe: Some(true),
+            mic: Some(false),
+        }),
+        hw: Some(Hardware {
+            video: Some([("video/hevc".to_string(), decoder)].into()),
+            audio: s(&["audio/opus", "audio/pcm"]),
+            audio_red: Some(true),
+            display: Some(Display {
+                kind: Some("tv".into()),
+                current: Some("1920x1080@60".into()),
+                output: Some("3840x2160@60".into()),
+                modes: s(&["3840x2160@60"]),
+                rotation: Some(0),
+                refresh: Some(60),
+                density: Some(2.0),
+                hdr: s(&["hdr10", "hlg"]),
+                game_mode: Some(true),
+                width: Some(3840),
+                height: Some(2160),
+            }),
+            device: Some(Device {
+                battery: Some(80),
+                charge_mah: Some(4000),
+                charging: Some(false),
+                thermal: Some("light".into()),
+                headroom: Some(0.4),
+                power_save: Some(false),
+                interactive: Some(true),
+            }),
+        }),
+        input: s(&["touch", "keyboard"]),
+        input_sealed: Some(true),
+        touch_points: Some(10),
+        bench: Some(Bench {
+            prefer: Some("video/hevc".into()),
+            res: Some("1920x1080".into()),
+            key: Some("34/x/0.7".into()),
+            results: [(
+                "video/hevc".to_string(),
+                BenchResult {
+                    ms: Some(5.2),
+                    p95: Some(6.0),
+                    frames: Some(115),
+                    decoder: Some("c2.mtk.hevc.decoder".into()),
+                    error: None,
+                },
+            )]
+            .into(),
+        }),
+        probe: Some(true),
+        token: Some("ok".into()),
+    }
+}
+
+/// The fields the schema names for each object of `value`, against the ones `value` has: the same, at every level.
+/// Maps keyed by MIME type (patternProperties, additionalProperties schemas) are walked into, not compared.
+fn same_fields(root: &Value, node: &Value, value: &Value, at: &str, missing: &mut Vec<String>) {
+    let node = resolve(root, node);
+    for key in ["oneOf", "anyOf"] {
+        if let Some(alts) = node[key].as_array() {
+            for alt in alts.iter().map(|a| resolve(root, a)) {
+                if alt["type"] == value_type(value)
+                    || alt.get("properties").is_some() && value.is_object()
+                {
+                    same_fields(root, &alt, value, at, missing);
+                    return;
+                }
+            }
+        }
+    }
+    let Some(obj) = value.as_object() else { return };
+    if let Some(props) = node["properties"].as_object() {
+        for k in props.keys() {
+            if !obj.contains_key(k) {
+                missing.push(format!("{at}/{k}: in the schema, not in the type"));
+            }
+        }
+        for (k, v) in obj {
+            match props.get(k) {
+                Some(p) => same_fields(root, p, v, &format!("{at}/{k}"), missing),
+                None => match node["patternProperties"]
+                    .as_object()
+                    .and_then(|pp| pp.values().next())
+                {
+                    Some(p) => same_fields(root, p, v, &format!("{at}/{k}"), missing),
+                    None => missing.push(format!("{at}/{k}: in the type, not in the schema")),
+                },
+            }
+        }
+    } else if let Some(each) = node.get("additionalProperties").filter(|a| a.is_object()) {
+        for (k, v) in obj {
+            same_fields(root, each, v, &format!("{at}/{k}"), missing);
+        }
+    }
+}
+
+fn value_type(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Object(_) => "object",
+        _ => "",
+    }
+}
+
+/// A `$ref` within the schema followed; `common.json` ones lead to plain values and need no walking.
+fn resolve(root: &Value, node: &Value) -> Value {
+    match node["$ref"].as_str().and_then(|r| r.strip_prefix("#/")) {
+        Some(path) => resolve(root, path.split('/').fold(root, |n, k| &n[k])),
+        None => node.clone(),
+    }
+}
+
+#[test]
+fn the_welcome_type_has_every_field_of_the_schema_and_no_other() {
+    let w = every_field().to_value();
+    schema::assert_valid("welcome", &w);
+    let root = schema::schema("welcome");
+    let mut faults = Vec::new();
+    same_fields(&root, &root, &w, "", &mut faults);
+    assert_eq!(faults, Vec::<String>::new());
+    // And the comparison does see a field the type would not have, or one the schema does not name.
+    let mut less = w.clone();
+    less["hw"]["display"]
+        .as_object_mut()
+        .unwrap()
+        .remove("output");
+    less["hw"]["display"]["hdr_types"] = json!([]);
+    same_fields(&root, &root, &less, "", &mut faults);
+    assert_eq!(
+        faults,
+        [
+            "/hw/display/output: in the schema, not in the type",
+            "/hw/display/hdr_types: in the type, not in the schema"
+        ]
+    );
+}
+
+#[test]
+fn the_other_types_have_every_field_of_their_schemas() {
+    let s = |v: &str| Some(v.to_string());
+    let hello = Hello {
+        v: 1,
+        id: "x".into(),
+        name: "L".into(),
+        app: s("luchd/0.7"),
+        want: Some(vec!["mirror".into()]),
+        probe: Some(true),
+        token: s("0badf00d"),
+        pair: Some(true),
+        via: s("ble"),
+    };
+    let display = DisplayMessage {
+        current: "1920x1080@60".into(),
+        output: s("3840x2160@60"),
+        rotation: Some(0),
+    };
+    let error = Error {
+        code: "busy".into(),
+        for_t: s("probe"),
+        detail: s("Someone else is showing"),
+        id: s("p7"),
+        sleep: s("off"),
+    };
+    let start = Start {
+        mode: "mirror".into(),
+        video: Some(StartVideo {
+            codec: "video/hevc".into(),
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            operating_rate: Some(true),
+        }),
+        audio: Some(StartAudio {
+            codec: s("audio/opus"),
+            rate: Some(48000),
+            channels: Some(2),
+            frame_ms: Some(5.0),
+            sync: Some(true),
+        }),
+        watch_device: Some(true),
+        group: Some(
+            json!({"id": "g1", "timeline": 7, "role": "both", "mode": "watch", "tolerance_ms": 20.0,
+            "offset_ms": 0.0}),
+        ),
+    };
+    for (m, v) in [
+        ("hello", hello.to_value()),
+        ("display", display.to_value()),
+        ("error", error.to_value()),
+        ("start", start.to_value()),
+    ] {
+        schema::assert_valid(m, &v);
+        let root = schema::schema(m);
+        let mut faults = Vec::new();
+        same_fields(&root, &root, &v, "", &mut faults);
+        assert_eq!(faults, Vec::<String>::new(), "{m}");
+    }
+}
+
+#[test]
+fn what_luch_proto_builds_validates() {
+    schema::assert_valid(
+        "hello",
+        &crate::control::hello("id-1", "Linux Laptop", &["mirror"]),
+    );
+    let video = crate::control::Video {
+        codec: "video/hevc",
+        width: 1920,
+        height: 1080,
+        fps: 60,
+    };
+    let audio = json!({"codec": "audio/opus", "rate": 48000, "channels": 2, "frame_ms": 5});
+    let mut s = crate::control::start(Some(&video), Some(&audio));
+    crate::control::watch_device(&mut s, true);
+    schema::assert_valid("start", &s);
+    schema::assert_valid("start", &crate::control::start(None, Some(&audio)));
+}
+
+/// hw.display.output (PROTOCOL.md 5): only the Android receiver sends it (Android 6+), the mode its screen really runs
+/// at; a welcome or display message without it is read as `current`. Sizes read by rule 1 of section 5.
+#[test]
+fn output_reads_and_sizes_read_as_protocol_5_says() {
+    let tv = Welcome::read(&json!({"t": "welcome", "v": 1, "id": "x", "name": "TV",
+        "hw": {"display": {"current": "1920x1080@60", "output": "3840x2160@60"}}}));
+    assert_eq!(tv.display().output.as_deref(), Some("3840x2160@60"));
+    let mac = Welcome::read(&json!({"t": "welcome", "v": 1, "id": "x", "name": "Mac",
+        "hw": {"display": {"current": "2560x1440@60"}}}));
+    assert_eq!(mac.display().output, None);
+    let turned = DisplayMessage::read(
+        &json!({"t": "display", "current": "2404x1080@120", "output": "2992x1344@120", "rotation": 90}),
+    );
+    assert_eq!(turned.output.as_deref(), Some("2992x1344@120"));
+    assert_eq!(size_of("3840x2160@60"), Some((3840, 2160)));
+    assert_eq!(size_of("3840X2160"), Some((3840, 2160)));
+    assert_eq!(size_of("1920x1080"), Some((1920, 1080)));
+    for bad in [
+        "0x1080",
+        "1920x0",
+        "1920",
+        "x1080",
+        "1920x-1",
+        "1920.5x1080",
+        "+1920x1080",
+        " 1920x1080",
+        "",
+    ] {
+        assert_eq!(size_of(bad), None, "{bad}");
+    }
+}

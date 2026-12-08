@@ -1,0 +1,62 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://luch.altlinux.team/protocol/schema/start.json",
+  "title": "Start",
+  "description": "A mirroring or sound-only session (PROTOCOL.md 4, 4d, 4k).",
+  "type": "object",
+  "required": ["t", "mode"],
+  "additionalProperties": false,
+  "properties": {
+    "t": {"const": "start"},
+    "mode": {"enum": ["mirror", "audio"]},
+    "video": {"$ref": "#/$defs/video"},
+    "audio": {"$ref": "#/$defs/audio"},
+    "watch_device": {"description": "Show the heat badge on the TV in this session (PROTOCOL.md 5).", "type": "boolean"},
+    "group": {"$ref": "#/$defs/group"}
+  },
+  "allOf": [
+    {"if": {"properties": {"mode": {"const": "mirror"}}}, "then": {"required": ["video"]}},
+    {"if": {"properties": {"mode": {"const": "audio"}}}, "then": {"required": ["audio"], "not": {"required": ["video"]}}}
+  ],
+  "$defs": {
+    "video": {
+      "title": "StartVideo",
+      "type": "object",
+      "required": ["codec", "width", "height", "fps"],
+      "additionalProperties": false,
+      "properties": {
+        "codec": {"description": "One of the welcome's decoders.", "$ref": "common.json#/$defs/videoMime"},
+        "width": {"description": "Pixels, even.", "type": "integer", "minimum": 16, "maximum": 8192},
+        "height": {"description": "Pixels, even.", "type": "integer", "minimum": 16, "maximum": 8192},
+        "fps": {"description": "Frames per second.", "type": "integer", "minimum": 1, "maximum": 240},
+        "operating_rate": {"description": "Ask the receiver's decoder to run flat out (Android's KEY_OPERATING_RATE).", "type": "boolean"}
+      }
+    },
+    "audio": {
+      "title": "StartAudio",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "codec": {"description": "audio/opus (also when left out) or audio/pcm, one the welcome's hw.audio lists.", "enum": ["audio/opus", "audio/pcm"]},
+        "rate": {"description": "Samples per second.", "type": "integer", "enum": [48000]},
+        "channels": {"type": "integer", "minimum": 1, "maximum": 8},
+        "frame_ms": {"description": "Milliseconds of sound a packet carries.", "type": "number", "exclusiveMinimum": 0, "maximum": 120},
+        "sync": {"description": "Hold the picture back to match the sound (PROTOCOL.md 4, Audio modes).", "type": "boolean"}
+      }
+    },
+    "group": {
+      "title": "StartGroup",
+      "description": "The group this receiver plays in (PROTOCOL.md 4k).",
+      "type": "object",
+      "required": ["id", "timeline", "role", "mode"],
+      "properties": {
+        "id": {"type": "string"},
+        "timeline": {"type": "integer", "minimum": 0},
+        "role": {"enum": ["audio", "video", "both"]},
+        "mode": {"enum": ["interactive", "watch"]},
+        "tolerance_ms": {"type": "number", "minimum": 0},
+        "offset_ms": {"type": "number"}
+      }
+    }
+  }
+}

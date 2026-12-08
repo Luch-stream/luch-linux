@@ -1,0 +1,7 @@
+{"t":"welcome","v":1,"tls_port":47802,"id":"9e8d7c6b-5a49-4382-9170-6f5e4d3c2b1a","name":"Linux Laptop","model":"Linux","max":"3840x2160",
+ "decoders":["video/avc","video/hevc","video/av01"],"modes":["mirror","audio"],
+ "hw":{"video":{"video/avc":{"decoder":"vah264dec","hardware":true,"low_latency":true,"10bit":false,"max":"4096x4096"},
+   "video/hevc":{"decoder":"vah265dec","hardware":true,"low_latency":true,"10bit":true,"max":"8192x8192"}},
+  "audio":["audio/opus","audio/pcm"],"audio_red":true,"display":{"type":"desktop"}},
+ "limits":{"audio_latency_ms":25,"limits":[]},"bench":{"prefer":"video/hevc"},
+ "input":["keyboard","mouse","gamepad"],"touch_points":0,"input_sealed":true}

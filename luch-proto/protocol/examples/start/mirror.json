@@ -1,0 +1,1 @@
+{"t":"start","mode":"mirror","video":{"codec":"video/hevc","width":1920,"height":1080,"fps":60},"audio":{"codec":"audio/opus","rate":48000,"channels":2,"frame_ms":5},"watch_device":true}

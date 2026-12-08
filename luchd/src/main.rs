@@ -3947,8 +3947,9 @@ async fn start_mirror(
         let shows = ladder::shown_by(&shown, |w, m| {
             let size = sizes.gpu_size(m);
             let (long, short) = (size.width.max(size.height), size.width.min(size.height));
-            w["hw"]["video"][m]["max"]
-                .as_str()
+            <p::msg::Welcome as p::msg::Message>::read(w)
+                .video_decoder(m)
+                .and_then(|d| d.max.as_deref())
                 .and_then(display::dims)
                 .is_none_or(|(a, b)| a.max(b) >= long && a.min(b) >= short)
         });

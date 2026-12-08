@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://luch.altlinux.team/protocol/schema/common.json",
+  "title": "Common",
+  "description": "Pieces the messages share: sizes, display modes, MIME types. PROTOCOL.md sections 3 and 5.",
+  "$defs": {
+    "size": {
+      "description": "A picture's size in pixels, \"WxH\" (\"3840x2160\").",
+      "type": "string",
+      "pattern": "^[1-9][0-9]{0,4}x[1-9][0-9]{0,4}$"
+    },
+    "mode": {
+      "description": "A display mode, \"WxH@Hz\": pixels and the refresh rate rounded to whole hertz (\"3840x2160@60\").",
+      "type": "string",
+      "pattern": "^[1-9][0-9]{0,4}x[1-9][0-9]{0,4}@[0-9]{1,3}$"
+    },
+    "videoMime": {
+      "description": "A video codec as Android's MediaCodec names it: video/avc (H.264), video/hevc, video/av01 (AV1), video/x-vnd.on2.vp9 (VP9).",
+      "type": "string",
+      "pattern": "^video/[a-z0-9.+-]+$"
+    },
+    "audioMime": {
+      "description": "A sound format's MIME type: audio/opus and audio/pcm for a session's sound, any other for cast media.",
+      "type": "string",
+      "pattern": "^audio/[a-z0-9.+-]+$"
+    },
+    "id": {
+      "description": "A device's id: a random UUID made once and kept (PROTOCOL.md 1a).",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "port": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 65535
+    }
+  }
+}

@@ -1,0 +1,507 @@
+//! The control messages protocol/schema writes down (luch-android's `protocol/`, copied into `luch-proto/protocol`
+//! with `sync.sh`), as types: `welcome`, `hello`, `display`, `start` and `error`. What a program sends is built from
+//! them, so a field of the wrong type does not compile; the tests check that they match the schema field for field
+//! and that every example and every older version's message (protocol/legacy) reads.
+//!
+//! Reading is lenient, as PROTOCOL.md 3 asks: a field of the wrong type reads as absent and the rest of the message as
+//! usual, an unknown field is ignored, and what older receivers sent reads with the meaning protocol/legacy gives it
+//! (`hw.display.hdr` `false` is `[]`). Writing leaves out every field that is `None`.
+
+use std::collections::BTreeMap;
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
+
+/// A message of the control channel: its `t`, and how it reads from and turns into JSON.
+pub trait Message: Serialize + DeserializeOwned + Default {
+    const T: &'static str;
+
+    /// The message as it goes on the wire, `t` first among equals.
+    fn to_value(&self) -> Value {
+        let mut v = serde_json::to_value(self).unwrap_or(Value::Null);
+        if let Value::Object(o) = &mut v {
+            o.insert("t".into(), Value::String(Self::T.into()));
+        }
+        v
+    }
+
+    /// Reads a message, whatever its `t`: fields that do not fit are left out, never an error.
+    fn read(v: &Value) -> Self {
+        Self::deserialize(v).unwrap_or_default()
+    }
+}
+
+/// A field read leniently: of the wrong type, it is as if it were not there.
+fn lenient<'de, D: Deserializer<'de>, T: DeserializeOwned>(d: D) -> Result<Option<T>, D::Error> {
+    Ok(T::deserialize(Value::deserialize(d)?).ok())
+}
+
+/// A required field read leniently: of the wrong type or missing, its default.
+fn lenient_or_default<'de, D: Deserializer<'de>, T: DeserializeOwned + Default>(
+    d: D,
+) -> Result<T, D::Error> {
+    Ok(T::deserialize(Value::deserialize(d)?).unwrap_or_default())
+}
+
+/// A map read leniently entry by entry: an entry of the wrong type is left out, the others read (`hw.video`).
+fn lenient_map<'de, D: Deserializer<'de>, T: DeserializeOwned>(
+    d: D,
+) -> Result<Option<BTreeMap<String, T>>, D::Error> {
+    Ok(match Value::deserialize(d)? {
+        Value::Object(o) => Some(
+            o.into_iter()
+                .filter_map(|(k, v)| Some((k, T::deserialize(v).ok()?)))
+                .collect(),
+        ),
+        _ => None,
+    })
+}
+
+/// `hw.display.hdr`: the HDR formats, or what Mac and Windows receivers before 0.7 sent, a Boolean (protocol/legacy:
+/// `false` is none, `true` HDR10, the format every HDR screen shows).
+fn hdr_list<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<String>>, D::Error> {
+    Ok(match Value::deserialize(d)? {
+        Value::Array(a) => Some(
+            a.into_iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect(),
+        ),
+        Value::Bool(false) => Some(Vec::new()),
+        Value::Bool(true) => Some(vec![HDR10.into()]),
+        _ => None,
+    })
+}
+
+pub const HDR10: &str = "hdr10";
+
+/// The receiver's answer to `hello` (PROTOCOL.md 3 and 5; protocol/schema/welcome.json).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Welcome {
+    /// 0 on the plain port, 1 over TLS.
+    #[serde(deserialize_with = "lenient_or_default")]
+    pub v: u32,
+    #[serde(deserialize_with = "lenient_or_default")]
+    pub id: String,
+    #[serde(deserialize_with = "lenient_or_default")]
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub model: Option<String>,
+    /// Only luchd's browser receiver says it.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub app: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub tls_port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub decoders: Option<Vec<String>>,
+    /// The largest picture H.264 is decoded at, "WxH"; each codec's own is `hw.video[mime].max`.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub max: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub modes: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub apps: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub media_types: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub image_types: Option<Vec<String>>,
+    /// "on", "off" or "no".
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub sleep: Option<String>,
+    /// Left out when apps may not set the volume (Android before 0.7 sent `null`, which reads as left out).
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub volume: Option<Volume>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub sdk: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub limits: Option<Limits>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub sync: Option<WelcomeSync>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub hw: Option<Hardware>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub input: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub input_sealed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub touch_points: Option<u32>,
+    /// None also for `null`, a receiver that has not measured yet.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub bench: Option<Bench>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub probe: Option<bool>,
+    /// "ok" or "bad".
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub token: Option<String>,
+}
+
+impl Message for Welcome {
+    const T: &'static str = "welcome";
+}
+
+/// `hw` (PROTOCOL.md 5): what the hardware says it can do.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Hardware {
+    /// Per video MIME type, its hardware decoder.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_map"
+    )]
+    pub video: Option<BTreeMap<String, VideoDecoder>>,
+    /// Sound formats played here, best first.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub audio: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub audio_red: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub display: Option<Display>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub device: Option<Device>,
+}
+
+/// One hardware decoder of `hw.video`. A flag that is not there is unknown, not false.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VideoDecoder {
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub decoder: Option<String>,
+    /// Desktop receivers: false for a decoder that runs on the processor.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub hardware: Option<bool>,
+    /// "WxH".
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub max: Option<String>,
+    #[serde(
+        rename = "1080p60",
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient"
+    )]
+    pub p1080_60: Option<bool>,
+    #[serde(
+        rename = "1080p120",
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient"
+    )]
+    pub p1080_120: Option<bool>,
+    #[serde(
+        rename = "2160p30",
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient"
+    )]
+    pub p2160_30: Option<bool>,
+    #[serde(
+        rename = "2160p60",
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient"
+    )]
+    pub p2160_60: Option<bool>,
+    #[serde(
+        rename = "10bit",
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient"
+    )]
+    pub ten_bit: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub low_latency: Option<bool>,
+}
+
+/// `hw.display`: the receiver's screen.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Display {
+    /// "tv", "tablet", "phone" or "desktop".
+    #[serde(
+        rename = "type",
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient"
+    )]
+    pub kind: Option<String>,
+    /// "WxH@Hz", turned the way it stands.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub current: Option<String>,
+    /// The mode the screen really runs at, "WxH@Hz", turned like `current`.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub output: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub modes: Option<Vec<String>>,
+    /// Degrees: 0, 90, 180 or 270.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub rotation: Option<u32>,
+    /// Hertz.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub refresh: Option<u32>,
+    /// Pixels per point at `current`.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub density: Option<f64>,
+    /// The HDR formats shown ("dolby_vision", "hdr10", "hlg", "hdr10plus"); empty for none.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "hdr_list")]
+    pub hdr: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub game_mode: Option<bool>,
+    /// luchd's browser receiver: the screen's pixels.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub width: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub height: Option<u32>,
+}
+
+/// `hw.device`: a snapshot of the device's state.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Device {
+    /// Percent.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub battery: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub charge_mah: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub charging: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub thermal: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub headroom: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub power_save: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub interactive: Option<bool>,
+}
+
+/// `bench`: measured decode times per video MIME type, and the codec to send.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Bench {
+    /// None also for `null`: nothing measured well.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub prefer: Option<String>,
+    /// "WxH" measured at.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub res: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub key: Option<String>,
+    /// Keyed by video MIME type.
+    #[serde(flatten, deserialize_with = "bench_results")]
+    pub results: BTreeMap<String, BenchResult>,
+}
+
+/// The entries of `bench` that are codecs: keys starting with `video/`, each read leniently.
+fn bench_results<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<BTreeMap<String, BenchResult>, D::Error> {
+    let all = BTreeMap::<String, Value>::deserialize(d)?;
+    Ok(all
+        .into_iter()
+        .filter(|(k, _)| k.starts_with("video/"))
+        .filter_map(|(k, v)| Some((k, BenchResult::deserialize(v).ok()?)))
+        .collect())
+}
+
+/// One codec's measurement (`ms`, `p95` in milliseconds, `frames`), or why there is none (`error`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BenchResult {
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub p95: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub frames: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub decoder: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub error: Option<String>,
+}
+
+/// `limits`: what works worse here than on Android 8.0+.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Limits {
+    /// How long the sound trails the picture, milliseconds.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub audio_latency_ms: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub limits: Option<Vec<String>>,
+}
+
+/// `sync` (PROTOCOL.md 4k).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WelcomeSync {
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub v: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub clock: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub probe: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub mic: Option<bool>,
+}
+
+/// The music volume (PROTOCOL.md 4e).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Volume {
+    /// Percent.
+    #[serde(deserialize_with = "lenient_or_default")]
+    pub level: f64,
+    #[serde(deserialize_with = "lenient_or_default")]
+    pub muted: bool,
+}
+
+/// The sender's first line (PROTOCOL.md 3; protocol/schema/hello.json).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Hello {
+    #[serde(deserialize_with = "lenient_or_default")]
+    pub v: u32,
+    #[serde(deserialize_with = "lenient_or_default")]
+    pub id: String,
+    #[serde(deserialize_with = "lenient_or_default")]
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub app: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub want: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub probe: Option<bool>,
+    /// 8 hex digits.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub pair: Option<bool>,
+    /// "ble".
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub via: Option<String>,
+}
+
+impl Message for Hello {
+    const T: &'static str = "hello";
+}
+
+/// How the picture's screen stands now (PROTOCOL.md 4, Turning; protocol/schema/display.json).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DisplayMessage {
+    /// "WxH@Hz".
+    #[serde(deserialize_with = "lenient_or_default")]
+    pub current: String,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub output: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub rotation: Option<u32>,
+}
+
+impl Message for DisplayMessage {
+    const T: &'static str = "display";
+}
+
+/// A mirroring or sound-only session (PROTOCOL.md 4, 4d, 4k; protocol/schema/start.json).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Start {
+    /// "mirror" or "audio".
+    #[serde(deserialize_with = "lenient_or_default")]
+    pub mode: String,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub video: Option<StartVideo>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub audio: Option<StartAudio>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub watch_device: Option<bool>,
+    /// The group's block (PROTOCOL.md 4k), as luchd's sync builds it.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub group: Option<Value>,
+}
+
+impl Message for Start {
+    const T: &'static str = "start";
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StartVideo {
+    #[serde(deserialize_with = "lenient_or_default")]
+    pub codec: String,
+    #[serde(deserialize_with = "lenient_or_default")]
+    pub width: u32,
+    #[serde(deserialize_with = "lenient_or_default")]
+    pub height: u32,
+    #[serde(deserialize_with = "lenient_or_default")]
+    pub fps: u32,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub operating_rate: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StartAudio {
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub codec: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub rate: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub channels: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub frame_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub sync: Option<bool>,
+}
+
+/// A request refused or failed (PROTOCOL.md 3; protocol/schema/error.json).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Error {
+    #[serde(deserialize_with = "lenient_or_default")]
+    pub code: String,
+    #[serde(
+        rename = "for",
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient"
+    )]
+    pub for_t: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub detail: Option<String>,
+    /// The id of the request refused, when it had one (a probe, PROTOCOL.md 4k).
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub id: Option<String>,
+    /// For `sleep_unavailable`: "off" or "no", as the welcome's `sleep`.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub sleep: Option<String>,
+}
+
+impl Message for Error {
+    const T: &'static str = "error";
+}
+
+impl Welcome {
+    /// `hw.display`, or an empty one.
+    pub fn display(&self) -> Display {
+        self.hw
+            .as_ref()
+            .and_then(|h| h.display.clone())
+            .unwrap_or_default()
+    }
+
+    /// `hw.video[mime]`.
+    pub fn video_decoder(&self, mime: &str) -> Option<&VideoDecoder> {
+        self.hw.as_ref()?.video.as_ref()?.get(mime)
+    }
+}
+
+/// "WxH" or "WxH@Hz" as its width and height, as PROTOCOL.md 5 reads sizes and modes (`current`, `output`, a
+/// decoder's `max`): the rate optional and not read, `x` or `X` between, both sides whole numbers above 0; anything
+/// else is None.
+pub fn size_of(mode: &str) -> Option<(u32, u32)> {
+    let (w, h) = mode.split('@').next()?.split_once(['x', 'X'])?;
+    let side = |t: &str| {
+        (!t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| t.parse::<u32>().ok())
+            .flatten()
+            .filter(|&n| n > 0)
+    };
+    Some((side(w)?, side(h)?))
+}
+
+#[cfg(test)]
+mod tests;

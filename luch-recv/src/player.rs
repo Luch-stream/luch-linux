@@ -6,6 +6,8 @@ use crate::playout::{self, Playout};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
+use luch_proto::msg::{Bench, VideoDecoder};
+use std::collections::BTreeMap;
 use std::{
     str::FromStr,
     sync::{
@@ -569,22 +571,31 @@ fn ten_bit(caps: &str) -> bool {
 /// `hw.video` and `bench` of the welcome. Only hardware decoders go into `hw.video`, as on Android: a sender picks HEVC
 /// or AV1 by itself only where the GPU decodes it. There is no decoder benchmark, but a desktop GPU decodes all three
 /// in a millisecond or two, so `prefer` is the best codec it decodes in hardware (AV1, HEVC, then H.264).
-pub fn announce(dec: &[Decoder]) -> (serde_json::Value, serde_json::Value) {
-    use serde_json::json;
-    let mut video = serde_json::Map::new();
-    for d in dec.iter().filter(|d| d.hardware) {
-        let mut c =
-            json!({"decoder": d.name, "hardware": true, "low_latency": true, "10bit": d.ten_bit});
-        if let Some((w, h)) = d.max {
-            c["max"] = json!(format!("{w}x{h}"));
-        }
-        video.insert(d.mime.to_string(), c);
-    }
+pub fn announce(dec: &[Decoder]) -> (BTreeMap<String, VideoDecoder>, Bench) {
+    let video: BTreeMap<String, VideoDecoder> = dec
+        .iter()
+        .filter(|d| d.hardware)
+        .map(|d| {
+            let c = VideoDecoder {
+                decoder: Some(d.name.clone()),
+                hardware: Some(true),
+                low_latency: Some(true),
+                ten_bit: Some(d.ten_bit),
+                max: d.max.map(|(w, h)| format!("{w}x{h}")),
+                ..Default::default()
+            };
+            (d.mime.to_string(), c)
+        })
+        .collect();
     let prefer = luch_proto::session::CODECS
         .into_iter()
         .find(|m| video.contains_key(*m))
         .unwrap_or(AVC);
-    (video.into(), json!({"prefer": prefer}))
+    let bench = Bench {
+        prefer: Some(prefer.to_string()),
+        ..Default::default()
+    };
+    (video, bench)
 }
 
 /// Whether Opus can be played here: libopus, which GStreamer's Opus plugin brings.
@@ -631,17 +642,17 @@ mod tests {
     #[test]
     fn only_hardware_decoders_are_announced_as_hardware_and_the_best_is_preferred() {
         let (video, bench) = announce(&[dec(AVC, true), dec(HEVC, true), dec(AV1, true)]);
-        assert_eq!(bench["prefer"], AV1);
-        assert_eq!(video[AV1]["max"], "8192x8192");
-        assert_eq!(video[AV1]["hardware"], true);
-        assert_eq!(video[HEVC]["10bit"], true);
+        assert_eq!(bench.prefer.as_deref(), Some(AV1));
+        assert_eq!(video[AV1].max.as_deref(), Some("8192x8192"));
+        assert_eq!(video[AV1].hardware, Some(true));
+        assert_eq!(video[HEVC].ten_bit, Some(true));
         // AV1 by dav1d on the processor: in decoders, not in hw.video, and HEVC is what to send.
         let (video, bench) = announce(&[dec(AVC, true), dec(HEVC, true), dec(AV1, false)]);
-        assert!(video.get(AV1).is_none());
-        assert_eq!(bench["prefer"], HEVC);
+        assert!(!video.contains_key(AV1));
+        assert_eq!(bench.prefer.as_deref(), Some(HEVC));
         let (video, bench) = announce(&[dec(AVC, false)]);
-        assert_eq!(video, serde_json::json!({}));
-        assert_eq!(bench["prefer"], AVC, "nothing in hardware");
+        assert!(video.is_empty());
+        assert_eq!(bench.prefer.as_deref(), Some(AVC), "nothing in hardware");
     }
 
     #[test]

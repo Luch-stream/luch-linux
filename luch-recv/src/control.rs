@@ -13,6 +13,7 @@ use crate::{
 use luch_proto::crypt::{
     self, commitment, hex, unhex, Fingerprint, DIGITS, NONCE, RECEIVER, SENDER,
 };
+use luch_proto::msg::{Display, Hardware, Limits, Message, Welcome};
 use serde_json::{json, Value};
 use std::{
     io,
@@ -54,7 +55,7 @@ pub struct Receiver {
     pub allow_plain: bool,
     pub media: player::Config,
     /// What the hardware can do, for the welcome (PROTOCOL.md 5).
-    pub caps: Value,
+    pub caps: Welcome,
     current: Mutex<Option<Current>>,
     conns: AtomicU64,
 }
@@ -94,24 +95,25 @@ impl Receiver {
     }
 
     fn welcome(&self, secure: bool) -> Value {
-        let mut w = json!({
-            "t": "welcome",
+        Welcome {
             // v1 over TLS; an older sender on the plain port hears v0 and where the TLS port is.
-            "v": if secure { luch_proto::VERSION_TLS } else { luch_proto::VERSION },
-            "tls_port": self.tls_port.load(Ordering::Relaxed),
-            "id": self.id, "name": self.name, "model": "Linux",
-            "max": "3840x2160",
-        });
-        for k in ["decoders", "modes", "hw", "limits", "bench"] {
-            w[k] = self.caps[k].clone();
+            v: if secure {
+                luch_proto::VERSION_TLS
+            } else {
+                luch_proto::VERSION
+            },
+            tls_port: Some(self.tls_port.load(Ordering::Relaxed)),
+            id: self.id.clone(),
+            name: self.name.clone(),
+            model: Some("Linux".into()),
+            max: Some("3840x2160".into()),
+            // The picture's window drives the sender when its person allows it (PROTOCOL.md 4i); sealed over TLS.
+            input: Some(crate::input::CAPTURES.map(String::from).to_vec()),
+            touch_points: Some(crate::input::TOUCH_POINTS),
+            input_sealed: secure.then_some(true),
+            ..self.caps.clone()
         }
-        // The picture's window drives the sender when its person allows it (PROTOCOL.md 4i); sealed over TLS.
-        w["input"] = json!(crate::input::CAPTURES);
-        w["touch_points"] = json!(crate::input::TOUCH_POINTS);
-        if secure {
-            w["input_sealed"] = json!(true);
-        }
-        w
+        .to_value()
     }
 
     /// Whether a session runs now that is not this connection's.
@@ -146,20 +148,38 @@ impl Receiver {
 
 /// The welcome's account of this computer: the codecs it decodes, what it does, and what works worse than on a TV.
 /// `prefer_pcm`: raw PCM first in `hw.audio`, so that a sender on auto sends it.
-fn capabilities(prefer_pcm: bool) -> Value {
-    let dec = player::decoders();
-    let (video, bench) = player::announce(&dec);
-    let sound = player::sound_formats(player::plays_opus(), prefer_pcm);
-    json!({
+fn capabilities(prefer_pcm: bool) -> Welcome {
+    caps_of(
+        &player::decoders(),
+        &player::sound_formats(player::plays_opus(), prefer_pcm),
+    )
+}
+
+/// The welcome's account of a computer with these decoders that plays `sound` (hw.audio, best first).
+fn caps_of(dec: &[player::Decoder], sound: &[&str]) -> Welcome {
+    let (video, bench) = player::announce(dec);
+    Welcome {
         // Every codec it decodes, on the processor too: a sender that has nothing better still gets a picture.
-        "decoders": dec.iter().map(|d| d.mime).collect::<Vec<_>>(),
+        decoders: Some(dec.iter().map(|d| d.mime.to_string()).collect()),
         // Sound only too: PCM needs no decoder.
-        "modes": ["mirror", "audio"],
-        "hw": {"video": video, "audio": sound, "audio_red": true,
-               "display": {"type": "desktop"}},
-        "limits": {"audio_latency_ms": 25, "limits": []},
-        "bench": bench,
-    })
+        modes: Some(vec!["mirror".into(), "audio".into()]),
+        hw: Some(Hardware {
+            video: Some(video),
+            audio: Some(sound.iter().map(|s| s.to_string()).collect()),
+            audio_red: Some(true),
+            display: Some(Display {
+                kind: Some("desktop".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        limits: Some(Limits {
+            audio_latency_ms: Some(25),
+            limits: Some(Vec::new()),
+        }),
+        bench: Some(bench),
+        ..Default::default()
+    }
 }
 
 pub async fn serve_plain(listener: TcpListener, rx: Arc<Receiver>) {
@@ -865,6 +885,45 @@ async fn sender_left(lines: &mut Lines) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn decoder(mime: &'static str, hardware: bool, max: Option<(u32, u32)>) -> player::Decoder {
+        player::Decoder {
+            mime,
+            name: format!("{}dec", &mime[6..]),
+            hardware,
+            max,
+            ten_bit: false,
+        }
+    }
+
+    /// What this computer says of itself is a welcome by protocol/schema, whatever it decodes and plays.
+    #[test]
+    fn the_welcomes_account_of_this_computer_is_the_schemas() {
+        use luch_proto::session::{AV1, AVC, HEVC};
+        for (dec, sound) in [
+            (
+                vec![
+                    decoder(AVC, true, Some((4096, 4096))),
+                    decoder(HEVC, true, None),
+                    decoder(AV1, false, None),
+                ],
+                vec![player::OPUS, player::PCM],
+            ),
+            (vec![decoder(AVC, false, None)], vec![player::PCM]),
+            (vec![], vec![player::PCM, player::OPUS]),
+        ] {
+            for secure in [false, true] {
+                let w = Welcome {
+                    v: u32::from(secure),
+                    id: "9e8d7c6b-5a49-4382-9170-6f5e4d3c2b1a".into(),
+                    name: "Linux Laptop".into(),
+                    input_sealed: secure.then_some(true),
+                    ..caps_of(&dec, &sound)
+                };
+                luch_proto::schema::assert_valid("welcome", &w.to_value());
+            }
+        }
+    }
 
     #[test]
     fn refusals_carry_their_wait_in_whole_seconds() {

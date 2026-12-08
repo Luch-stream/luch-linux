@@ -1,0 +1,7 @@
+{"t":"welcome","v":1,"tls_port":47812,"id":"C0FFEE00-1234-4567-89AB-CDEF01234567","name":"iPad","model":"iPad 27.2",
+ "max":"3840x2160","modes":["mirror"],"decoders":["video/avc","video/hevc"],
+ "hw":{"video":{"video/avc":{"decoder":"VideoToolbox H.264","max":"3840x2160","1080p60":true,"2160p60":true,"10bit":false,"low_latency":true}},
+  "audio":["audio/pcm"],"audio_red":true,
+  "display":{"type":"tablet","density":2,"current":"2388x1668@120","rotation":0,"refresh":120,"modes":["2388x1668@120"],"hdr":[],"game_mode":false}},
+ "bench":{"prefer":"video/hevc","res":"1920x1080"},
+ "input":["touch","stylus"],"input_sealed":true,"touch_points":10}

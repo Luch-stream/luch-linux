@@ -1,0 +1,11 @@
+{"t":"welcome","v":0,"tls_port":47802,"id":"11111111-2222-4333-8444-555555555555","name":"Old box","model":"MBOX",
+ "decoders":["video/avc","video/hevc"],"max":"1920x1088","modes":["mirror","photo","media","audio","doc","ink","latency","logs"],
+ "apps":[],"media_types":["video/mp4"],"image_types":["image/jpeg","image/png","image/gif","image/webp"],"sleep":"no","sdk":21,
+ "limits":{"audio_latency_ms":93,"limits":["audio_lag","decoder_low_latency","game_mode","wifi_low_latency","hdr_info","display_modes"]},
+ "sync":{"v":1,"clock":true,"probe":true,"mic":false},
+ "hw":{"video":{"video/avc":{"decoder":"OMX.amlogic.avc.decoder.awesome","max":"1920x1088","1080p60":true,"1080p120":false,"2160p30":false,"2160p60":false,"10bit":false,"low_latency":false}},
+  "audio":["audio/opus","audio/pcm","audio/mpeg"],"audio_red":true,
+  "display":{"modes":["1920x1080@60"],"current":"1920x1080@60","rotation":0,"density":1.5,"refresh":60,"type":"tv","hdr":[]},
+  "device":{"charging":true,"thermal":"none","power_save":false,"interactive":true}},
+ "input":["keyboard","mouse","gamepad"],"input_sealed":true,"touch_points":0,
+ "bench":{"video/avc":{"error":"decoded 3 of 120","decoder":"OMX.amlogic.avc.decoder.awesome"},"video/hevc":{"ms":12.5,"p95":15.3,"frames":115,"decoder":"OMX.amlogic.hevc.decoder.awesome"},"prefer":"video/hevc","res":"1920x1080","key":"21/KOT49H/0.6.2"}}

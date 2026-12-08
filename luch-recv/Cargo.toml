@@ -25,5 +25,7 @@ base64 = "0.22"
 futures-util = "0.3"
 
 [dev-dependencies]
+# The welcome checked against protocol/schema.
+luch-proto = { workspace = true, features = ["crypt", "crash", "schema"] }
 # The tone detector, to prove the playout has no crackle.
 luch-latency = { path = "../luch-latency" }

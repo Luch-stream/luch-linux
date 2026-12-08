@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://luch.altlinux.team/protocol/schema/display.json",
+  "title": "DisplayMessage",
+  "description": "How the picture's screen stands now: once the picture is up, and again whenever a phone or tablet turned (PROTOCOL.md 4, Turning). current and output as in the welcome's hw.display.",
+  "type": "object",
+  "required": ["t", "current"],
+  "additionalProperties": false,
+  "properties": {
+    "t": {"const": "display"},
+    "current": {"$ref": "common.json#/$defs/mode"},
+    "output": {"description": "As the welcome's hw.display.output (Android 6+ only), for the record: a sender sizes the picture from the welcome's and does not size it again when a display message arrives.", "$ref": "common.json#/$defs/mode"},
+    "rotation": {"description": "Degrees from the screen's natural orientation.", "enum": [0, 90, 180, 270]}
+  }
+}

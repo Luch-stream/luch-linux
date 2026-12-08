@@ -1,0 +1,1 @@
+{"t":"start","mode":"mirror","video":{"codec":"video/av01","width":3840,"height":2160,"fps":60,"operating_rate":true},"group":{"id":"g1","timeline":7,"role":"video","mode":"interactive","tolerance_ms":20.0,"offset_ms":-3.5}}

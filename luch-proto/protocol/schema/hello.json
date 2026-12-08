@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://luch.altlinux.team/protocol/schema/hello.json",
+  "title": "Hello",
+  "description": "The sender's first line on the control channel (PROTOCOL.md 3). A receiver ignores fields it does not know.",
+  "type": "object",
+  "required": ["t", "v", "id", "name"],
+  "additionalProperties": false,
+  "properties": {
+    "t": {"const": "hello"},
+    "v": {"description": "0 on the plain port, 1 over TLS.", "enum": [0, 1]},
+    "id": {"$ref": "common.json#/$defs/id"},
+    "name": {"description": "The sender's name for people (\"Linux Laptop\").", "type": "string"},
+    "app": {"description": "The sending program and its version (\"luchd/0.6.2\").", "type": "string"},
+    "want": {
+      "description": "What the sender means to do; reports and direct ask for something at once (PROTOCOL.md 6, 4m).",
+      "type": "array",
+      "uniqueItems": true,
+      "items": {"type": "string", "pattern": "^[a-z_]+$"}
+    },
+    "probe": {"description": "Discovery asking who is there: answered, nothing kept (PROTOCOL.md 1b).", "type": "boolean"},
+    "token": {"description": "The pairing token from the QR code or the sound (PROTOCOL.md 1e).", "type": "string", "pattern": "^[0-9a-f]{8}$"},
+    "pair": {"description": "Over TLS: the sender has no pin for this receiver, pair even if known (PROTOCOL.md 3a).", "type": "boolean"},
+    "via": {"description": "The connection came over Bluetooth (PROTOCOL.md 4m).", "enum": ["ble"]}
+  }
+}

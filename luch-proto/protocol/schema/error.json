@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://luch.altlinux.team/protocol/schema/error.json",
+  "title": "Error",
+  "description": "A request refused or failed, either way (PROTOCOL.md 3). Known codes: unknown, not_allowed, busy, start_failed, codec, photo_failed, media_failed, doc_failed, bad_link, bad_json, no_volume, no_app, no_ble, not_playing, denied, sleep_unavailable. A sender shows an unknown code's detail as it is.",
+  "type": "object",
+  "required": ["t", "code"],
+  "additionalProperties": false,
+  "properties": {
+    "t": {"const": "error"},
+    "code": {"type": "string", "pattern": "^[a-z_]+$"},
+    "for": {"description": "The t of the message refused.", "type": "string", "pattern": "^[a-z_]+$"},
+    "detail": {"description": "Words for the person.", "type": "string"},
+    "id": {"description": "The id of the request refused, when it had one (probe, PROTOCOL.md 4k).", "type": "string"},
+    "sleep": {"description": "For sleep_unavailable: why, as the welcome's sleep says it (PROTOCOL.md 4e).", "enum": ["off", "no"]}
+  }
+}

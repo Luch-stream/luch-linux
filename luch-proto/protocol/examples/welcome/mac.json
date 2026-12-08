@@ -1,0 +1,8 @@
+{"t":"welcome","v":1,"tls_port":47812,"id":"8F0E6A1C-2B3D-4E5F-8A9B-0C1D2E3F4A5B","name":"MacBook","model":"arm64",
+ "max":"3840x2160","modes":["mirror","audio"],"decoders":["video/avc","video/hevc","video/av01"],
+ "hw":{"video":{"video/avc":{"decoder":"VideoToolbox H.264","max":"3840x2160","1080p60":true,"2160p60":true,"10bit":false,"low_latency":true},
+   "video/hevc":{"decoder":"VideoToolbox HEVC","max":"3840x2160","1080p60":true,"2160p60":true,"10bit":false,"low_latency":true}},
+  "audio":["audio/opus","audio/pcm"],"audio_red":true,
+  "display":{"type":"desktop","density":2,"current":"3024x1964@120","rotation":0,"refresh":120,"modes":["3024x1964@120"],"hdr":[],"game_mode":false}},
+ "bench":{"prefer":"video/hevc","res":"1920x1080","video/hevc":{"ms":2.1}},
+ "input":["keyboard","mouse"],"input_sealed":true}

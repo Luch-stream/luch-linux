@@ -1,0 +1,217 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://luch.altlinux.team/protocol/schema/welcome.json",
+  "title": "Welcome",
+  "description": "The receiver's answer to hello: who it is and what it can do (PROTOCOL.md 3 and 5). What a receiver sends must validate; a sender reads every field as optional and must also take what older receivers sent (protocol/legacy/welcome).",
+  "type": "object",
+  "required": ["t", "v", "id", "name"],
+  "additionalProperties": false,
+  "properties": {
+    "t": {"const": "welcome"},
+    "v": {"description": "0 on the plain port, 1 over TLS (PROTOCOL.md 3a).", "enum": [0, 1]},
+    "id": {"$ref": "common.json#/$defs/id"},
+    "name": {"description": "The receiver's name for people (\"Living room TV\").", "type": "string"},
+    "model": {"description": "The device's model, for people and reports.", "type": "string"},
+    "app": {"description": "The receiving program and its version; only luchd's browser receiver says it.", "type": "string"},
+    "tls_port": {"description": "The TLS control port (v1), sent on both ports. 0: no TLS.", "$ref": "common.json#/$defs/port"},
+    "decoders": {
+      "description": "Video codecs the receiver decodes, best known first. A receiver without the list takes H.264.",
+      "type": "array",
+      "uniqueItems": true,
+      "items": {"$ref": "common.json#/$defs/videoMime"}
+    },
+    "max": {"description": "The largest picture H.264 is decoded at. Each codec's own is hw.video[mime].max.", "$ref": "common.json#/$defs/size"},
+    "modes": {
+      "description": "What can be started here now. v0 receivers sent [].",
+      "type": "array",
+      "uniqueItems": true,
+      "items": {"enum": ["mirror", "audio", "photo", "media", "doc", "ink", "latency", "logs", "ble_wake", "direct"]}
+    },
+    "apps": {"description": "The TV's own apps open_app can open (PROTOCOL.md 4f).", "type": "array", "items": {"enum": ["youtube"]}},
+    "media_types": {"description": "MIME types media plays (PROTOCOL.md 4b).", "type": "array", "items": {"type": "string", "pattern": "^[a-z]+/[a-z0-9.+-]+$"}},
+    "image_types": {"description": "Picture formats photo shows, each checked with a sample (PROTOCOL.md 4a).", "type": "array", "items": {"type": "string", "pattern": "^image/[a-z0-9.+-]+$"}},
+    "sleep": {"description": "Whether {\"t\":\"sleep\"} works: on, off (not turned on by the person), no (cannot).", "enum": ["on", "off", "no"]},
+    "volume": {"description": "The music volume when apps may set it (PROTOCOL.md 4e); left out when they may not.", "$ref": "#/$defs/volume"},
+    "sdk": {"description": "Android's API level (21 = Android 5.0).", "type": "integer", "minimum": 1},
+    "limits": {"$ref": "#/$defs/limits"},
+    "sync": {"$ref": "#/$defs/sync"},
+    "hw": {"$ref": "#/$defs/hw"},
+    "input": {
+      "description": "What the receiver captures for the sender (PROTOCOL.md 4i).",
+      "type": "array",
+      "uniqueItems": true,
+      "items": {"enum": ["touch", "stylus", "keyboard", "mouse", "gamepad"]}
+    },
+    "input_sealed": {"description": "Input can come sealed under the media key (4i, version 1).", "type": "boolean"},
+    "touch_points": {"description": "How many fingers the touch screen tells apart; 0 without one.", "type": "integer", "minimum": 0},
+    "bench": {
+      "description": "Measured decode times, or null until measured (PROTOCOL.md 5).",
+      "oneOf": [{"type": "null"}, {"$ref": "#/$defs/bench"}]
+    },
+    "probe": {"description": "The answer to a probe hello (PROTOCOL.md 1b).", "const": true},
+    "token": {"description": "Whether the hello's pairing token was right; absent when it had none (PROTOCOL.md 1e).", "enum": ["ok", "bad"]}
+  },
+  "$defs": {
+    "hw": {
+      "title": "Hardware",
+      "description": "What the hardware says it can do, read at once (PROTOCOL.md 5).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "video": {
+          "description": "Per video MIME type, the receiver's hardware decoder for it. A codec missing here is not decoded in hardware.",
+          "type": "object",
+          "propertyNames": {"$ref": "common.json#/$defs/videoMime"},
+          "additionalProperties": {"$ref": "#/$defs/videoDecoder"}
+        },
+        "audio": {
+          "description": "Sound formats played here, best first: first those a session's sound may come in (audio/opus, audio/pcm), then any other with a decoder (cast media). Without the list: Opus only.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": {"$ref": "common.json#/$defs/audioMime"}
+        },
+        "audio_red": {"description": "Redundant copies in sound packets are read (PROTOCOL.md 4, audio).", "type": "boolean"},
+        "display": {"$ref": "#/$defs/display"},
+        "device": {"$ref": "#/$defs/device"}
+      }
+    },
+    "videoDecoder": {
+      "title": "VideoDecoder",
+      "description": "One hardware decoder. A flag that is not there is unknown, not false.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "decoder": {"description": "The decoder's name (\"c2.mtk.hevc.decoder\").", "type": "string"},
+        "hardware": {"description": "Desktop receivers: false for a decoder that runs on the processor.", "type": "boolean"},
+        "max": {"description": "The largest picture it decodes.", "$ref": "common.json#/$defs/size"},
+        "1080p60": {"type": "boolean"},
+        "1080p120": {"type": "boolean"},
+        "2160p30": {"type": "boolean"},
+        "2160p60": {"type": "boolean"},
+        "10bit": {"description": "It decodes a 10-bit profile.", "type": "boolean"},
+        "low_latency": {"description": "It has a low-latency mode (Android 11 FEATURE_LowLatency).", "type": "boolean"}
+      }
+    },
+    "display": {
+      "title": "Display",
+      "description": "The receiver's screen (PROTOCOL.md 5).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {"description": "What the screen is: a sender adapts to handhelds, not to TVs.", "enum": ["tv", "tablet", "phone", "desktop"]},
+        "current": {"description": "The mode the receiver draws in now, turned the way it stands.", "$ref": "common.json#/$defs/mode"},
+        "output": {"description": "The mode the screen really runs at, turned like current: a TV drawing its menus at 1920x1080 on a 3840x2160 panel says current 1920x1080@60 and output 3840x2160@60. Only the Android receiver sends it (Android 6+); a welcome without it is read as output equal to current. Every sender aims at it by the rule of PROTOCOL.md 5.", "$ref": "common.json#/$defs/mode"},
+        "modes": {"description": "The screen's modes, in its natural orientation.", "type": "array", "items": {"$ref": "common.json#/$defs/mode"}},
+        "rotation": {"description": "Degrees the screen is turned from its natural orientation.", "enum": [0, 90, 180, 270]},
+        "refresh": {"description": "The refresh rate now, hertz.", "type": "integer", "minimum": 0},
+        "density": {"description": "Pixels per point (Android dp) at current: 2.4375 on a phone drawing at 1080x2404, 2 on an iPad.", "type": "number", "exclusiveMinimum": 0},
+        "hdr": {
+          "description": "The HDR formats the screen shows; [] for none. Older Mac and Windows receivers sent false (protocol/legacy).",
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "anyOf": [
+              {"enum": ["dolby_vision", "hdr10", "hlg", "hdr10plus"]},
+              {"description": "Android's number for a type this list does not name yet.", "type": "string", "pattern": "^[0-9]+$"}
+            ]
+          }
+        },
+        "game_mode": {"description": "Minimal post-processing (ALLM) can be asked for (Android 11).", "type": "boolean"},
+        "width": {"description": "luchd's browser receiver: the screen's pixels, when there is no current.", "type": "integer", "minimum": 1},
+        "height": {"description": "See width.", "type": "integer", "minimum": 1}
+      }
+    },
+    "device": {
+      "title": "Device",
+      "description": "A snapshot of the device's state; stats repeats a field when it changes (PROTOCOL.md 5).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "battery": {"description": "Percent; absent without a battery.", "type": "integer", "minimum": 0, "maximum": 100},
+        "charge_mah": {"description": "The charge counter, milliamp-hours.", "type": "integer", "minimum": 0},
+        "charging": {"description": "On power: plugged in, or no battery.", "type": "boolean"},
+        "thermal": {"enum": ["none", "light", "moderate", "severe", "critical", "emergency", "shutdown", "unknown"]},
+        "headroom": {"description": "Thermal load: 0 cool, 1 the severe throttling threshold; may exceed 1.", "type": "number", "minimum": 0},
+        "power_save": {"type": "boolean"},
+        "interactive": {"description": "The screen is on.", "type": "boolean"}
+      }
+    },
+    "bench": {
+      "title": "Bench",
+      "description": "Decode latency measured at 1920x1080, 60 fps, per video MIME type, and the codec to send (PROTOCOL.md 5).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "prefer": {"description": "The codec to encode for; null when nothing measured well.", "oneOf": [{"type": "null"}, {"$ref": "common.json#/$defs/videoMime"}]},
+        "res": {"description": "The size measured at.", "$ref": "common.json#/$defs/size"},
+        "key": {"description": "Android: the firmware and app version the result is for.", "type": "string"}
+      },
+      "patternProperties": {
+        "^video/": {"$ref": "#/$defs/benchResult"}
+      }
+    },
+    "benchResult": {
+      "title": "BenchResult",
+      "description": "One codec's measurement, or why there is none.",
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["ms"],
+          "additionalProperties": false,
+          "properties": {
+            "ms": {"description": "Median decode time, milliseconds.", "type": "number", "minimum": 0},
+            "p95": {"description": "95th percentile, milliseconds.", "type": "number", "minimum": 0},
+            "frames": {"description": "Frames counted.", "type": "integer", "minimum": 0},
+            "decoder": {"type": "string"}
+          }
+        },
+        {
+          "type": "object",
+          "required": ["error"],
+          "additionalProperties": false,
+          "properties": {
+            "error": {"type": "string"},
+            "decoder": {"type": "string"}
+          }
+        }
+      ]
+    },
+    "limits": {
+      "title": "Limits",
+      "description": "What works worse here than on Android 8.0+ (PROTOCOL.md 5).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "audio_latency_ms": {"description": "How long the sound trails the picture, milliseconds.", "type": "integer", "minimum": 0},
+        "limits": {
+          "description": "Known: audio_lag, decoder_low_latency, game_mode, wifi_low_latency, hdr_info, display_modes. Unknown ones are shown as they are.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": {"type": "string", "pattern": "^[a-z0-9_]+$"}
+        }
+      }
+    },
+    "sync": {
+      "title": "WelcomeSync",
+      "description": "Playing in step with other devices (PROTOCOL.md 4k).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "v": {"type": "integer", "minimum": 1},
+        "clock": {"type": "boolean"},
+        "probe": {"type": "boolean"},
+        "mic": {"type": "boolean"}
+      }
+    },
+    "volume": {
+      "title": "Volume",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["level", "muted"],
+      "properties": {
+        "level": {"description": "Percent.", "type": "number", "minimum": 0, "maximum": 100},
+        "muted": {"type": "boolean"}
+      }
+    }
+  }
+}
