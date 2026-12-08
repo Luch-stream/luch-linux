@@ -57,6 +57,8 @@ pub struct Input {
 pub struct Carry {
     pub answered: Option<Answer>,
     pub asking: bool,
+    /// Its token: kept by the next rung's input when the receiver had no new start (`start_with`).
+    pub token: u64,
 }
 
 /// What to do with an `input_request`.
@@ -71,6 +73,17 @@ pub enum Step {
 }
 
 impl Input {
+    /// `start_with` under a new token.
+    #[cfg(test)]
+    pub fn start(
+        video: &UdpSocket,
+        injector: Injector,
+        clock: Arc<std::sync::OnceLock<crate::sync::Now>>,
+        seal: Option<luch_proto::crypt::Seal>,
+    ) -> std::io::Result<Self> {
+        Self::start_with(video, injector, clock, seal, None)
+    }
+
     /// Listens on (a clone of) the session's video socket: input comes back on the flow the video goes out on.
     /// Nothing is injected before `grant(true)`.
     /// `clock`: in a group, the pts clock once it runs; the clock requests that come on this socket (a receiver
@@ -78,17 +91,22 @@ impl Input {
     /// reader.
     /// `seal`: the session's media key, when the receiver seals input (`input_sealed` in its welcome): the grant then
     /// asks for version 1 and only sealed datagrams that open are taken.
-    pub fn start(
+    /// `token`: the input before's, in the same start of the session (a rung of the same codec and size taking over
+    /// mid-show), which the receiver still sends with; None for a new one.
+    pub fn start_with(
         video: &UdpSocket,
         injector: Injector,
         clock: Arc<std::sync::OnceLock<crate::sync::Now>>,
         seal: Option<luch_proto::crypt::Seal>,
+        token: Option<u64>,
     ) -> std::io::Result<Self> {
         let sealed = seal.is_some();
         let sock = video.try_clone()?;
         // A timeout, not O_NONBLOCK: that flag would be shared with the encoder thread's sending socket.
         sock.set_read_timeout(Some(Duration::from_millis(100)))?;
-        let token = u64::from_be_bytes(uuid::Uuid::new_v4().as_bytes()[..8].try_into().unwrap());
+        let token = token.unwrap_or_else(|| {
+            u64::from_be_bytes(uuid::Uuid::new_v4().as_bytes()[..8].try_into().unwrap())
+        });
         let (granted, stop) = (
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(false)),
@@ -183,6 +201,7 @@ impl Input {
         let carry = Carry {
             answered: self.answered,
             asking: self.asking,
+            token: self.token,
         };
         self.stop.store(true, Ordering::Relaxed);
         if let Some(r) = self.reader.take() {
@@ -192,11 +211,14 @@ impl Input {
         carry
     }
 
-    /// The input of the rung before goes on here: its answer is given again, under this input's token, for the
-    /// receiver (it takes the newest grant); a question still open is answered here when it comes, not asked twice.
-    pub fn take_over(&mut self, c: Carry) -> Option<Value> {
+    /// The input of the rung before goes on here: its answer holds here too, and a question still open is answered
+    /// here when it comes, not asked twice. After a new start (`restarted`) the receiver has forgotten the answer,
+    /// which is returned to send it again; in the same start it keeps the grant and its token (`start_with`), and
+    /// nothing is sent.
+    pub fn take_over(&mut self, c: Carry, restarted: bool) -> Option<Value> {
         self.asking = c.asking && c.answered.is_none();
-        c.answered.map(|a| self.answer(a))
+        let m = self.answer(c.answered?);
+        restarted.then_some(m)
     }
 
     pub fn can_inject(&self) -> bool {

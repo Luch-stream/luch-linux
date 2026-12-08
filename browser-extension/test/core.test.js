@@ -282,4 +282,10 @@ test("a state that came after the re-cast was sent, before the host's answer, is
   assert.equal(c.castAnswered(cast, v, 1000, 800), "rearm");
   assert.equal(cast.state, fresh, "the TV's answer to this cast is kept");
   assert.equal(cast.at, 900);
+  // The last episode's periodic state, landing during the round trip, is no answer to this cast: forgotten, so
+  // the 10 s check for an older TV runs.
+  const playing = { video: v, state: { state: "playing", pos: 1300 }, at: 950 };
+  assert.equal(c.castAnswered(playing, v, 1000, 800), "rearm");
+  assert.equal(playing.state, null);
+  assert.equal(playing.at, 1000);
 });

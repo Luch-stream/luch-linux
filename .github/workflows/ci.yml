@@ -75,10 +75,12 @@ jobs:
       - name: Test
         # luch-kms builds its shaders on Mesa's llvmpipe: there, no GL context is a failure (LUCH_KMS_GL_REQUIRED).
         # The sound tests that play by the wall clock are judged for timing here: a take the runner did not keep time
-        # in is tried again, and three without fail (luch-recv/tests/loopback.rs, `timed`).
+        # in is tried again, and three without fail (luch-recv/tests/loopback.rs, `timed`). The show-loop test of a
+        # mid-show handover encodes H.264 on the CPU with the static FFmpeg's x264: missing, it fails here.
         env:
           LUCH_KMS_GL_REQUIRED: "1"
           LUCH_STRICT_TIMING: "1"
+          LUCH_TEST_X264_REQUIRED: "1"
         run: cargo test --release --locked
 
       # luch-proto/protocol is luch-android's protocol/ (its JSON Schemas) at the commit SOURCE names: it must be that

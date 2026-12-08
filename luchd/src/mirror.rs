@@ -1622,19 +1622,31 @@ struct Tx {
     /// Added to every pts (µs): a rung of the same codec that takes over mid-show has a new pipeline, whose running
     /// time starts over, while the stream goes on (`go_on`).
     pts_base: AtomicU64,
-    /// The latest pts sent, with its base, and when it went (µs of the monotonic clock, `mono_us`).
+    /// The latest pts sent, with its base, and when it went (µs of the monotonic clock, `mono_us`; 0: none yet).
     pts_last: AtomicU64,
     sent_at: AtomicU64,
+    /// A new pipeline goes on in this stream (`go_on`): its base, set at the first frame of either kind.
+    rebase: Mutex<Option<Arc<Rebase>>>,
+}
+
+/// Where the pts of a new pipeline in a running stream go on from, shared by its picture and its sound.
+struct Rebase {
+    /// The latest pts sent before, of both kinds, and when it went (`mono_us`; 0: none).
+    last: u64,
+    at: u64,
+    /// last + the time since, less the first new frame's own pts: added to every pts from then on.
+    base: std::sync::OnceLock<u64>,
 }
 
 /// The least gap left between the last frame of a rung that broke and the first of the one that goes on in its
 /// stream; the time the handover took, when longer.
 const HANDOVER_GAP_US: u64 = 20_000;
 
-/// A rung of the same codec goes on in the stream mid-show (ladder.rs): its pts start over with its pipeline, so they
-/// are put after the last ones sent, of both kinds alike, to keep the picture and the sound together. Without it the
-/// receivers would see the pts go back while the numbers go on (luch-recv takes a jump back of less than a second
-/// as sound that came late, and drops it).
+/// A new pipeline goes on in the stream (a rung of the same codec mid-show, ladder.rs; the capture started again after
+/// its format was lost): its running time, and so its pts, start over while the numbers go on. Its pts are put after
+/// the last ones sent, by the time that passed until its first frame (at least HANDOVER_GAP_US), the picture's and
+/// the sound's alike, to keep them together. Without it the receivers would see the pts go back (luch-recv takes a
+/// jump back of less than a second as sound that came late, and drops it).
 fn go_on(video: &Tx, audio: &Tx) {
     let (last, at) = [video, audio]
         .iter()
@@ -1646,9 +1658,13 @@ fn go_on(video: &Tx, audio: &Tx) {
         })
         .max()
         .unwrap_or_default();
-    let gap = mono_us().saturating_sub(at).max(HANDOVER_GAP_US);
+    let r = Arc::new(Rebase {
+        last,
+        at,
+        base: std::sync::OnceLock::new(),
+    });
     for tx in [video, audio] {
-        tx.pts_base.store(last + gap, Ordering::Relaxed);
+        *tx.rebase.lock().unwrap() = Some(r.clone());
     }
 }
 
@@ -1716,6 +1732,7 @@ impl Tx {
             pts_base: AtomicU64::new(0),
             pts_last: AtomicU64::new(0),
             sent_at: AtomicU64::new(0),
+            rebase: Mutex::new(None),
         }
     }
 
@@ -1783,9 +1800,21 @@ impl Tx {
 
     // ponytail: one send() per shard; sendmmsg/UDP_SEGMENT if the syscall count ever shows up in profiles.
     fn send_frame(&self, data: &[u8], flags: u8, pts_us: u64, host_lat: u16) {
+        let now = mono_us();
+        if let Some(r) = self.rebase.lock().unwrap().take() {
+            let base = *r.base.get_or_init(|| {
+                let since = if r.at == 0 {
+                    0
+                } else {
+                    now.saturating_sub(r.at)
+                };
+                (r.last + since.max(HANDOVER_GAP_US)).saturating_sub(pts_us)
+            });
+            self.pts_base.store(base, Ordering::Relaxed);
+        }
         let pts_us = pts_us + self.pts_base.load(Ordering::Relaxed);
         self.pts_last.fetch_max(pts_us, Ordering::Relaxed);
-        self.sent_at.store(mono_us(), Ordering::Relaxed);
+        self.sent_at.store(now, Ordering::Relaxed);
         // An OpusHead takes a number from the top half (PROTOCOL.md 4, audio), a nonce of its own when sealed: the
         // frames' numbers run on without a gap, which a receiver would stand in for as a lost frame.
         let config = self.kind == KIND_AUDIO && flags & F_CONFIG != 0;
@@ -2164,6 +2193,16 @@ fn portal_geo(r: &crate::input::portal::Remote, size: Size) -> crate::input::map
     match r.size.filter(|s| s.0 > 0 && s.1 > 0) {
         Some((w, h)) => geo.fitted((size.width, size.height), (w as u32, h as u32)),
         None => geo,
+    }
+}
+
+/// The person's answer to the show; one that comes after the show ended closes the RemoteDesktop session it opened.
+async fn hand_answer(
+    tx: &mpsc::Sender<(crate::input::Answer, Option<InputPortal>)>,
+    answer: (crate::input::Answer, Option<InputPortal>),
+) {
+    if let Err(mpsc::error::SendError((_, Some((r, _fd))))) = tx.send(answer).await {
+        let _ = r.session.close().await;
     }
 }
 
@@ -4664,6 +4703,8 @@ pub async fn run(
     let (answer_tx, mut answers) = mpsc::channel::<(crate::input::Answer, Option<InputPortal>)>(1);
     // The input of a rung that broke mid-show: what the next rung's input goes on with.
     let mut carried: Option<crate::input::Carry> = None;
+    // The next rung goes on in the same start (same codec and size): the receiver keeps its input grant and token.
+    let mut same_start = false;
     let why = 'show: loop {
         // Its rung's start: Ok(None) when stopped meanwhile.
         let climbed = async {
@@ -4674,6 +4715,7 @@ pub async fn run(
                 let size = t.sizes.as_ref().map_or(size, |s| shaped(s.of(rung)));
                 let kbps = kbps_of(size);
                 // A rung of the same codec taking over mid-show goes on in the session as it is: no new start.
+                same_start = same.is_some();
                 let (ready, video, audio) = match same.take() {
                     Some(going_on) => going_on,
                     None => {
@@ -5023,7 +5065,8 @@ pub async fn run(
                         injector.on_output(m.name, m.turns);
                     }
                 }
-                match crate::input::Input::start(sock, injector, clock.clone(), seal) {
+                let token = carried.filter(|_| same_start).map(|c| c.token);
+                match crate::input::Input::start_with(sock, injector, clock.clone(), seal, token) {
                     // The fast mode takes its picture without the portal, and without a writable /dev/uinput nothing
                     // injects: a RemoteDesktop session is opened for the input alone once the person allows it.
                     Ok(mut i) if on_demand => {
@@ -5047,16 +5090,14 @@ pub async fn run(
             {
                 i.attach(p.0.clone(), portal_geo(&p.0, size));
             }
-            if let Some(m) = i.take_over(c) {
+            if let Some(m) = i.take_over(c, !same_start) {
                 let _ = cmd.send(Cmd::Send(m)).await;
             }
         } else if let (Some(i), Some(cfg)) = (input.as_mut(), &t.input) {
             if cfg.always && i.needs_portal() {
                 let tx = answer_tx.clone();
                 tokio::spawn(async move {
-                    let _ = tx
-                        .send(with_input_portal(crate::input::Answer::Always).await)
-                        .await;
+                    hand_answer(&tx, with_input_portal(crate::input::Answer::Always).await).await;
                 });
             } else if let Some(grant) = i.remembered(cfg.always) {
                 let _ = cmd.send(Cmd::Send(grant)).await;
@@ -5395,7 +5436,7 @@ pub async fn run(
                                     } else {
                                         (a, None)
                                     };
-                                    let _ = tx.send(answer).await;
+                                    hand_answer(&tx, answer).await;
                                 });
                             }
                             (Some(_), _) => {}
@@ -5480,6 +5521,8 @@ pub async fn run(
                         // A group is left to end: its timeline is the pipeline's running time, which starts over here.
                         eprintln!("[luchd] {}: capture lost its format ({}), starting it again", t.name, err.error());
                         let _ = p.set_state(gst::State::Null);
+                        // Its running time starts over with it, built again or not: the pts go on from the last.
+                        go_on(&video, &audio);
                         let restarted = p.set_state(gst::State::Playing);
                         let lost = format!("pipeline: {} ({:?})", err.error(), err.debug());
                         match after_format_lost(restarted.is_ok(), in_memory) {
@@ -5615,6 +5658,13 @@ pub async fn run(
     }
     if let Some(c) = portal.0.take() {
         c.close().await;
+    }
+    // Answers that came too late for the show: the RemoteDesktop sessions opened for them are closed too.
+    answers.close();
+    while let Ok((_, opened)) = answers.try_recv() {
+        if let Some((r, _fd)) = opened {
+            let _ = r.session.close().await;
+        }
     }
     if let Some((r, _fd)) = input_portal.take() {
         let _ = r.session.close().await;
@@ -7946,6 +7996,47 @@ mod tests {
         g.stop();
     }
 
+    /// A new pipeline in a running stream (a same-codec rung, the capture started again after its format was lost):
+    /// its pts, which start over, go on after the last ones sent by the time that passed until its first frame, the
+    /// picture's and the sound's alike.
+    #[test]
+    fn a_new_pipeline_in_the_stream_goes_on_from_the_last_pts() {
+        struct Kept(Mutex<Vec<(bool, u64)>>);
+        impl MediaSink for Kept {
+            fn video(&self, _: &[u8], _: bool, pts_us: u64) {
+                self.0.lock().unwrap().push((true, pts_us));
+            }
+            fn audio(&self, _: &[u8], pts_us: u64) {
+                self.0.lock().unwrap().push((false, pts_us));
+            }
+        }
+        let kept = Arc::new(Kept(Mutex::default()));
+        let (video, audio) = (
+            Tx::with(KIND_VIDEO, Out::Sink(kept.clone())),
+            Tx::with(KIND_AUDIO, Out::Sink(kept.clone())),
+        );
+        // Nothing sent before: the base waits for something to go on from.
+        go_on(&video, &audio);
+        video.send_frame(b"v", F_IDR, 1_000, 0);
+        audio.send_frame(b"a", 0, 1_000, 0);
+        assert_eq!(
+            kept.0.lock().unwrap().clone(),
+            vec![(true, 20_000), (false, 20_000)]
+        );
+        video.send_frame(b"v", 0, 2_000_000, 0);
+        audio.send_frame(b"a", 0, 2_005_000, 0);
+        go_on(&video, &audio);
+        std::thread::sleep(Duration::from_millis(60));
+        // The new pipeline's first frames: its running time from about 0, the sound a little before the picture.
+        audio.send_frame(b"a", 0, 3_000, 0);
+        video.send_frame(b"v", F_IDR, 10_000, 0);
+        let got = kept.0.lock().unwrap().clone();
+        let (a, v) = (got[4].1, got[5].1);
+        let last = 2_024_000;
+        assert!(a >= last + 60_000 && a < last + 1_000_000, "{got:?}");
+        assert_eq!(v - a, 7_000, "one base for both: {got:?}");
+    }
+
     /// An encoder that breaks mid-show (LUCH_ENCODER=fail-after:N, here the test's own) gives way to the next rung
     /// of the same codec and size through the whole show loop, on a made-up screen: no new start, the same stream
     /// under the one key of its ready, its numbers going on and its pts never going back, the sound's with them.
@@ -7954,6 +8045,11 @@ mod tests {
         use luch_proto::session::AVC;
         let _ = gst::init();
         let Some(_) = Can::here().cpu() else {
+            // CI has x264 (LUCH_TEST_X264_REQUIRED=1): a missing one there is a failure, not a skip.
+            assert!(
+                std::env::var_os("LUCH_TEST_X264_REQUIRED").is_none(),
+                "no H.264 on the CPU, and CI asks for one"
+            );
             eprintln!("no H.264 on the CPU here: skipped");
             return;
         };
@@ -7992,10 +8088,13 @@ mod tests {
         // Each kind's (seq, pts) per frame, in the order they came.
         let read = |sock: std::net::UdpSocket| {
             std::thread::spawn(move || {
-                sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                // Long enough for the show to start; then 3 s without a packet is its end.
+                sock.set_read_timeout(Some(Duration::from_secs(30)))
+                    .unwrap();
                 let mut seen: Vec<(u32, u32)> = Vec::new();
                 let mut buf = [0u8; 2048];
                 while let Ok(n) = sock.recv(&mut buf) {
+                    sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
                     let (h, _) = luch_proto::wire::Header::parse(&buf[..n]).unwrap();
                     if h.seq & 0x8000_0000 == 0 && seen.last().is_none_or(|l| l.0 != h.seq) {
                         seen.push((h.seq, h.pts_us));
@@ -8059,6 +8158,8 @@ mod tests {
         );
         let (video, audio) = (video.join().unwrap(), audio.join().unwrap());
         assert!(video.len() > 60, "both rungs' pictures: {}", video.len());
+        // 5 ms frames over both rungs (about 2.5 s of the show).
+        assert!(audio.len() > 200, "the sound all along: {}", audio.len());
         for (kind, frames) in [("video", &video), ("audio", &audio)] {
             for w in frames.windows(2) {
                 assert_eq!(

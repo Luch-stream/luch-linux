@@ -681,41 +681,57 @@ fn an_ipad_pencil_comes_draws_lifts_and_leaves() {
 }
 
 /// A rung that takes over mid-show (ladder.rs) makes the session's input again: the person's answer goes with it, so a
-/// grant for this session alone is not lost. The receiver gets the grant again under the new input's token (it takes
-/// the newest), and the old input lets go of the socket before the new one reads it.
+/// grant for this session alone is not lost. In the same start the receiver keeps its grant and token, and the new
+/// input takes that token, sending nothing; after a new start the grant goes again, under a new token. The old input
+/// lets go of the socket before the new one reads it.
 #[tokio::test]
 async fn the_answer_goes_on_to_the_next_rungs_input() {
     use super::{Carry, Step};
     let geo = Geometry::alone(1920.0, 1080.0);
     let (video, _rx) = flow();
-    let mut old = Input::start(
-        &video,
-        Injector::new(None, true, geo),
-        Default::default(),
-        None,
-    )
-    .unwrap();
+    let start = |token| {
+        Input::start_with(
+            &video,
+            Injector::new(None, true, geo),
+            Default::default(),
+            None,
+            token,
+        )
+        .unwrap()
+    };
+    let mut old = start(None);
     assert_eq!(old.request(), Step::Ask);
     let first = old.answer(Answer::Once);
+    let token = old.token;
     let carry = old.end().await;
     assert_eq!(
         carry,
         Carry {
             answered: Some(Answer::Once),
-            asking: false
+            asking: false,
+            token
         }
     );
 
-    let mut next = Input::start(
-        &video,
-        Injector::new(None, true, geo),
-        Default::default(),
-        None,
-    )
-    .unwrap();
-    let again = next.take_over(carry).expect("the grant is sent again");
+    // The same start: the same token, granted, nothing sent.
+    let mut same = start(Some(carry.token));
+    assert_eq!(same.token, token);
+    assert_eq!(same.take_over(carry, false), None);
+    assert!(same.granted.load(std::sync::atomic::Ordering::Relaxed));
+    assert_eq!(
+        same.request(),
+        Step::Reply(first.clone()),
+        "not asked again"
+    );
+    let carry = same.end().await;
+
+    // A new start: the grant again, under the new input's own token.
+    let mut next = start(None);
+    let again = next
+        .take_over(carry, true)
+        .expect("the grant is sent again");
     assert_eq!(again["grant"], "once");
-    assert_ne!(again["token"], first["token"], "the new input's own token");
+    assert_ne!(again["token"], first["token"]);
     assert_eq!(
         again["token"].as_str().unwrap(),
         format!("{:016x}", next.token)
@@ -723,31 +739,25 @@ async fn the_answer_goes_on_to_the_next_rungs_input() {
     assert!(next.granted.load(std::sync::atomic::Ordering::Relaxed));
     assert_eq!(next.request(), Step::Reply(again), "not asked again");
 
+    // A "no" is the receiver's to hear again only after a new start.
+    let mut no = start(None);
+    assert_eq!(no.request(), Step::Ask);
+    no.answer(Answer::No);
+    let carry = no.end().await;
+    assert_eq!(start(Some(carry.token)).take_over(carry, false), None);
+    assert_eq!(
+        start(None).take_over(carry, true),
+        Some(serde_json::json!({"t": "input", "grant": "no"}))
+    );
+
     // A question still on the screen: its answer, when it comes, is the next input's; no second question.
-    let mut asking = Input::start(
-        &video,
-        Injector::new(None, true, geo),
-        Default::default(),
-        None,
-    )
-    .unwrap();
+    let mut asking = start(None);
     assert_eq!(asking.request(), Step::Ask);
     let carry = asking.end().await;
-    assert_eq!(
-        carry,
-        Carry {
-            answered: None,
-            asking: true
-        }
-    );
-    let mut next = Input::start(
-        &video,
-        Injector::new(None, true, geo),
-        Default::default(),
-        None,
-    )
-    .unwrap();
-    assert_eq!(next.take_over(carry), None);
+    assert_eq!(carry.answered, None);
+    assert!(carry.asking);
+    let mut next = start(Some(carry.token));
+    assert_eq!(next.take_over(carry, false), None);
     assert_eq!(next.request(), Step::Wait);
     assert_eq!(next.answer(Answer::Always)["grant"], "always");
 }
