@@ -279,7 +279,8 @@ fn play_and_format_read_leniently() {
         avc.fallback, None,
         "a fallback without its decoder's name is not read"
     );
-    // A whole number may be written as a float, as JSON Schema's integer allows; past u32 it is u32's largest.
+    // A whole number may be written as a float, as JSON Schema's integer allows; past u32 it is absent (a
+    // fallback without its max_fps is not read).
     let w2 = Welcome::read(
         &json!({"hw": {"play": {"v": 1.0, "video": {"video/avc": {"decoder": "d", "hw": true,
         "max": "1920x1080", "max_fps": 60.0, "fps": {"1080": 60.0}, "fallback": {"decoder": "s", "hw": false,
@@ -291,7 +292,13 @@ fn play_and_format_read_leniently() {
         (avc2.max_fps, avc2.fps.clone()),
         (60, rates(&[("1080", 60)]))
     );
-    assert_eq!(avc2.fallback.as_ref().unwrap().max_fps, u32::MAX);
+    assert_eq!(avc2.fallback, None);
+    assert_eq!(
+        Error::read(&json!({"format": {"codec": "video/avc", "w": 5000000000u64, "h": 1e20}}))
+            .format
+            .map(|f| (f.w, f.h)),
+        Some((None, None))
+    );
     assert_eq!(
         Error::read(&json!({"format": {"codec": "video/avc", "w": 1920.0}}))
             .format

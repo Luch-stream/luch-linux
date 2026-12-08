@@ -291,14 +291,15 @@ fn is_play_max(s: &str) -> bool {
             .is_some_and(|(w, h)| digits(w) && digits(h))
 }
 
-/// A whole number as JSON Schema's integer has it: 60 or 60.0; above u32's range it is u32::MAX.
+/// A whole number as JSON Schema's integer has it, 60 or 60.0, within u32: beyond it no rate or size is meant, and
+/// it reads as absent (as the Mac's reader has it).
 fn whole_of(v: &Value) -> Option<u32> {
     let n = v.as_u64().or_else(|| {
         v.as_f64()
-            .filter(|f| *f >= 0.0 && f.fract() == 0.0)
+            .filter(|f| *f >= 0.0 && f.fract() == 0.0 && *f <= u32::MAX as f64)
             .map(|f| f as u64)
     })?;
-    Some(n.min(u32::MAX as u64) as u32)
+    u32::try_from(n).ok()
 }
 
 /// A whole number read leniently: anything else is absent.
