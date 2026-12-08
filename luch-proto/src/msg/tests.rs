@@ -156,6 +156,19 @@ fn a_field_of_the_wrong_type_reads_as_absent_and_the_rest_as_usual() {
     );
     // A decoder entry of the wrong type is left out; the others read.
     assert!(w.video_decoder("video/avc").is_none());
+    // So is a list's entry: the good modes stay.
+    let listed = Welcome::read(&json!({"t": "welcome", "v": 1, "id": "x", "name": "TV",
+        "decoders": ["video/avc", 7, "video/hevc"],
+        "hw": {"display": {"modes": ["3840x2160@60", null, "1920x1080@60"]}, "audio": "audio/opus"}}));
+    assert_eq!(
+        listed.decoders,
+        Some(vec!["video/avc".to_string(), "video/hevc".to_string()])
+    );
+    assert_eq!(
+        listed.display().modes,
+        Some(vec!["3840x2160@60".to_string(), "1920x1080@60".to_string()])
+    );
+    assert_eq!(listed.hw.as_ref().and_then(|h| h.audio.clone()), None);
     let hevc = w.video_decoder("video/hevc").unwrap();
     assert_eq!(
         (hevc.p2160_60, hevc.max.as_deref()),

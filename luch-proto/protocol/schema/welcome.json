@@ -45,8 +45,8 @@
     "input_sealed": {"description": "Input can come sealed under the media key (4i, version 1).", "type": "boolean"},
     "touch_points": {"description": "How many fingers the touch screen tells apart; 0 without one.", "type": "integer", "minimum": 0},
     "bench": {
-      "description": "Measured decode times, or null until measured (PROTOCOL.md 5).",
-      "oneOf": [{"type": "null"}, {"$ref": "#/$defs/bench"}]
+      "description": "Measured decode times; left out until measured (PROTOCOL.md 5). Receivers before 0.7 sent null (protocol/legacy).",
+      "$ref": "#/$defs/bench"
     },
     "probe": {"description": "The answer to a probe hello (PROTOCOL.md 1b).", "const": true},
     "token": {"description": "Whether the hello's pairing token was right; absent when it had none (PROTOCOL.md 1e).", "enum": ["ok", "bad"]}

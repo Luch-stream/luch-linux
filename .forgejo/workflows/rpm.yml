@@ -12,6 +12,17 @@ jobs:
         run: apt-get update && apt-get install -y jq /usr/bin/add_changelog fuse-overlayfs git rust rust-cargo
       - uses: actions/checkout@v4
         with: { fetch-depth: 0 }
+      # luch-proto/protocol is luch-android's protocol/ at the commit SOURCE names, unchanged (as the GitHub CI checks):
+      # taken from ALS's luch-android, GitHub's if ALS has not got it yet.
+      - name: The protocol's schemas are luch-android's
+        run: |
+          rev=$(awk '{print $2}' luch-proto/protocol/SOURCE)
+          git init -q /tmp/android
+          git -C /tmp/android fetch -q --depth 1 https://altlinux.space/Luch/luch-android.git "$rev" \
+            || git -C /tmp/android fetch -q --depth 1 https://github.com/Luch-stream/luch-android.git "$rev"
+          git -C /tmp/android checkout -q FETCH_HEAD
+          sh /tmp/android/protocol/sync.sh /tmp/protocol-copy
+          diff -r /tmp/protocol-copy luch-proto/protocol
       - name: Prepare package
         run: ./build-aux/altlinux/prepare && git add -f luch.spec .gear/rules vendor .cargo && git add .
       - uses: actions/build-rpm-action@main

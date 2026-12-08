@@ -49,6 +49,8 @@ bluer = { version = "0.17", default-features = false, features = ["l2cap"] }
 serde = "1"
 
 [dev-dependencies]
+# The tests check what luchd sends (start, the browser's welcome) against protocol/schema; never in a build.
+luch-proto = { workspace = true, features = ["schema"] }
 # A real receiver for the pairing tests, end to end.
 luch-recv = { path = "../luch-recv" }
 # Pictures of QR codes for the tests of the reader.

@@ -6824,6 +6824,53 @@ mod tests {
         assert!(s.get("watch_device").is_none(), "off by default");
     }
 
+    /// Every start a group's member gets, as luchd builds it (its video as control::start makes it, its sound as
+    /// limits::start_audio, the group block), is protocol/schema's: a field start.json lacks fails here.
+    #[test]
+    fn a_members_start_is_the_schemas() {
+        let tv = json!({"hw": {"audio": ["audio/opus", "audio/pcm"]}, "limits": {"limits": ["audio_lag"]}});
+        let v = luch_proto::control::Video {
+            codec: "video/hevc",
+            width: 3840,
+            height: 2160,
+            fps: 60,
+        };
+        let video = luch_proto::control::start(Some(&v), None)["video"].clone();
+        for (mode, info) in [
+            ("on", ("g", 3, crate::sync::Mode::Interactive, 20.0)),
+            ("auto", ("g2", 0, crate::sync::Mode::Watching, 0.0)),
+        ] {
+            let audio = crate::limits::start_audio(mode, &tv, 5);
+            assert!(audio.is_some());
+            for role in ["audio", "video", "both"] {
+                let who = MemberId {
+                    id: "m".into(),
+                    name: "Member".into(),
+                    role: role.into(),
+                    offset_ms: -12.5,
+                };
+                luch_proto::schema::assert_valid(
+                    "start",
+                    &member_start(&video, &audio, info, &who),
+                );
+            }
+        }
+        let who = MemberId {
+            id: "m".into(),
+            name: "Member".into(),
+            role: "video".into(),
+            offset_ms: 0.0,
+        };
+        let mut colored = member_start(
+            &video,
+            &None,
+            ("g", 1, crate::sync::Mode::Interactive, 20.0),
+            &who,
+        );
+        colored["video"]["color"] = json!("bt2020");
+        assert!(!luch_proto::schema::errors("start", &colored).is_empty());
+    }
+
     #[test]
     fn pcm_goes_in_whole_5_ms_frames_with_their_own_pts() {
         let mut f = PcmFrames::default();

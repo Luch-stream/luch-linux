@@ -6154,6 +6154,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Prefixed<S> {
 }
 
 /// A web receiver: hello/welcome over the websocket, then it behaves like any other receiver
+/// The welcome a browser receiver (the web page) stands for, from its hello: what the rest of luchd reads of any
+/// receiver, in protocol/schema/welcome.json's shape. Browsers: H.264 everywhere (WebCodecs HEVC support is not
+/// universal); the sound formats the page plays (Opus by WebCodecs, PCM by an AudioWorklet), best first, a page
+/// without the list playing Opus; `audio_red` when it reads copies of earlier sound frames (a frame dropped for a
+/// full queue is played from them).
+fn web_welcome(hello: &Value, sender_id: &str, host: &str) -> Value {
+    let mut welcome = json!({"t": "welcome", "v": p::VERSION, "id": sender_id, "name": host, "app": p::APP,
+                         "bench": {"prefer": "video/avc"}, "hw": {"display": hello["display"]}});
+    if let Some(a) = hello["audio"].as_array() {
+        welcome["hw"]["audio"] = json!(a);
+    }
+    if hello["audio_red"] == true {
+        welcome["hw"]["audio_red"] = json!(true);
+    }
+    welcome
+}
+
 /// (start/ready, keyframe, pings); media goes back over the same socket as binary frames.
 #[allow(clippy::too_many_arguments)]
 async fn run_web<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
@@ -6206,18 +6223,7 @@ async fn run_web<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     let (cmd_tx, cmd_rx) = mpsc::channel(8);
     let (events, _) = broadcast::channel(16);
     let (media_tx, mut video_rx, mut audio_rx) = mirror::WebMedia::new();
-    // Browsers: H.264 everywhere (WebCodecs HEVC support is not universal).
-    let mut welcome = json!({"t": "welcome", "v": p::VERSION, "id": sender_id, "name": host, "app": p::APP,
-                         "bench": {"prefer": "video/avc"}, "hw": {"display": hello["display"]}});
-    // The sound formats the page plays (Opus by WebCodecs, PCM by an AudioWorklet), best first; a page without the
-    // list plays Opus.
-    if let Some(a) = hello["audio"].as_array() {
-        welcome["hw"]["audio"] = json!(a);
-    }
-    // A page that reads copies of earlier sound frames says so: a frame dropped for a full queue is played from them.
-    if hello["audio_red"] == true {
-        welcome["hw"]["audio_red"] = json!(true);
-    }
+    let welcome = web_welcome(&hello, &sender_id, &host);
     {
         let mut s = st.lock().await;
         s.found.insert(
@@ -6882,6 +6888,25 @@ async fn serve() -> Result<(), Box<dyn Error>> {
 
 #[cfg(test)]
 mod tests {
+    /// The browser receiver's welcome, made from what web.html says in its hello, is protocol/schema's.
+    #[test]
+    fn the_browser_receivers_welcome_is_the_schemas() {
+        let pages = [
+            json!({"t": "hello", "v": 0, "name": "Web", "model": "Chrome/131.0",
+                   "display": {"width": 3840, "height": 2160}, "mode": "fast",
+                   "audio": ["audio/opus", "audio/pcm"], "audio_red": true}),
+            json!({"t": "hello", "v": 0, "name": "Web", "display": {"width": 1170, "height": 2532}}),
+        ];
+        for hello in pages {
+            let w = web_welcome(&hello, "0b6f1c2a-5d1e-4c33-9a57-1f2e3d4c5b6a", "laptop");
+            luch_proto::schema::assert_valid("welcome", &w);
+            assert_eq!(
+                display::native_size(&w).map(|s| s.width),
+                hello["display"]["width"].as_u64().map(|w| w as u32)
+            );
+        }
+    }
+
     /// A Miracast session's capture in the tests, which have no screen: `start` answered, then a picture every
     /// 1/60 s into the sink's media until StopMirror (passed on as `stop`) or the sink's end.
     /// What the last fake capture was asked to capture, and at what size.

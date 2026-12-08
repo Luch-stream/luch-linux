@@ -5,3 +5,4 @@ them all.
 - `windows-0.6.4.json`, `mac-0.6.json`: `hw.display.hdr` was `false` (now the list of HDR formats; read `false` as
   `[]`, `true` as `["hdr10"]`).
 - `android-0.6.2.json`: `volume` was `null` when apps may not set the volume (now left out; read `null` as absent).
+- `android-0.6.2.json`, `windows-0.6.4.json`: `bench` was `null` until measured (now left out; read `null` as absent).

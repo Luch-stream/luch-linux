@@ -44,6 +44,21 @@ fn lenient_or_default<'de, D: Deserializer<'de>, T: DeserializeOwned + Default>(
     Ok(T::deserialize(Value::deserialize(d)?).unwrap_or_default())
 }
 
+/// A list read leniently entry by entry: an entry of the wrong type is left out, the others read (`modes`,
+/// `decoders`, `hw.audio`...).
+fn lenient_list<'de, D: Deserializer<'de>, T: DeserializeOwned>(
+    d: D,
+) -> Result<Option<Vec<T>>, D::Error> {
+    Ok(match Value::deserialize(d)? {
+        Value::Array(a) => Some(
+            a.into_iter()
+                .filter_map(|v| T::deserialize(v).ok())
+                .collect(),
+        ),
+        _ => None,
+    })
+}
+
 /// A map read leniently entry by entry: an entry of the wrong type is left out, the others read (`hw.video`).
 fn lenient_map<'de, D: Deserializer<'de>, T: DeserializeOwned>(
     d: D,
@@ -93,18 +108,33 @@ pub struct Welcome {
     pub app: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub tls_port: Option<u16>,
-    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_list"
+    )]
     pub decoders: Option<Vec<String>>,
     /// The largest picture H.264 is decoded at, "WxH"; each codec's own is `hw.video[mime].max`.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub max: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_list"
+    )]
     pub modes: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_list"
+    )]
     pub apps: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_list"
+    )]
     pub media_types: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_list"
+    )]
     pub image_types: Option<Vec<String>>,
     /// "on", "off" or "no".
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
@@ -120,7 +150,10 @@ pub struct Welcome {
     pub sync: Option<WelcomeSync>,
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub hw: Option<Hardware>,
-    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_list"
+    )]
     pub input: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub input_sealed: Option<bool>,
@@ -151,7 +184,10 @@ pub struct Hardware {
     )]
     pub video: Option<BTreeMap<String, VideoDecoder>>,
     /// Sound formats played here, best first.
-    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_list"
+    )]
     pub audio: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub audio_red: Option<bool>,
@@ -224,7 +260,10 @@ pub struct Display {
     /// The mode the screen really runs at, "WxH@Hz", turned like `current`.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub output: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_list"
+    )]
     pub modes: Option<Vec<String>>,
     /// Degrees: 0, 90, 180 or 270.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
@@ -320,7 +359,10 @@ pub struct Limits {
     /// How long the sound trails the picture, milliseconds.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub audio_latency_ms: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_list"
+    )]
     pub limits: Option<Vec<String>>,
 }
 
@@ -361,7 +403,10 @@ pub struct Hello {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub app: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_list"
+    )]
     pub want: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub probe: Option<bool>,

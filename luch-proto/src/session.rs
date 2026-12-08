@@ -17,10 +17,10 @@ pub fn kbps_for(w: u32, h: u32) -> u32 {
     (VIDEO_KBPS as f64 * ratio.sqrt()).max(VIDEO_KBPS as f64) as u32
 }
 
-/// `WxH`, even (4:2:0 chroma), within what encoders and receivers take.
+/// `WxH`, even (4:2:0 chroma), within what encoders and receivers take. Read as every size of the protocol is
+/// (crate::msg::size_of, PROTOCOL.md 5), with blanks around it allowed for a size a person typed.
 pub fn parse_size(s: &str) -> Option<(u32, u32)> {
-    let (w, h) = s.trim().split_once(['x', 'X'])?;
-    let (w, h) = (w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?);
+    let (w, h) = crate::msg::size_of(s.trim())?;
     (w >= 64 && h >= 64 && w <= 8192 && h <= 8192).then_some((w & !1, h & !1))
 }
 

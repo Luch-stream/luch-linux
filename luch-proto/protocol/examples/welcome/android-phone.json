@@ -10,4 +10,4 @@
    "density":2.4375,"refresh":120,"type":"phone","hdr":["hdr10","hlg","hdr10plus","5"],"game_mode":false},
   "device":{"battery":81,"charge_mah":3900,"charging":false,"thermal":"light","headroom":0.42,"power_save":false,"interactive":true}},
  "input":["touch","keyboard","mouse","gamepad"],"input_sealed":true,"touch_points":10,
- "bench":null,"probe":true,"token":"ok"}
+ "probe":true,"token":"ok"}

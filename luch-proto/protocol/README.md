@@ -34,9 +34,9 @@ the examples here and what older versions sent.
 | Repository | Types | Check |
 |---|---|---|
 | luch-android | `org.json` by hand | `WelcomeSchemaTest` (JVM, networknt json-schema-validator): the welcome `ControlServer` builds and the `display` message validate; CI runs `check.py` |
-| luch-linux | `luch-proto` `msg` (serde), copy in `luch-proto/protocol` | `luch-proto` tests: every example and legacy file reads, examples round-trip, the `jsonschema` crate agrees with `check.py`; `luch-recv`'s welcome and `luch-proto`'s `hello`/`start` validate; `luchd` reads the welcome as `msg::Welcome`; CI checks the copy is this one at `SOURCE` |
-| luch-win | `luch-proto` `msg` (the welcome is built as `msg::Welcome`) | the receiver's welcome and `display` validate (`receiver::tests`, with `luch-proto`'s `schema` feature) |
-| luch-mac | `ControlProtocol.swift` from `Tools/gen-protocol.py`, which reads `protocol/schema` | `SchemaTests`: `ReceiveCaps`' welcome validates, every example and legacy file decodes with nothing left over; CI checks the copy is this one at `SOURCE` and the generated file is up to date |
+| luch-linux | `luch-proto` `msg` (serde), copy in `luch-proto/protocol` | `luch-proto` tests: every example and legacy file reads, examples round-trip, the `jsonschema` crate agrees with `check.py`; `luch-recv`'s welcome, `luch-proto`'s `hello`/`start`, `luchd`'s start for a group's member and its browser receiver's welcome validate; `luchd` reads the welcome as `msg::Welcome`; CI checks the copy is this one at `SOURCE` |
+| luch-win | `luch-proto` `msg` (the welcome is built as `msg::Welcome`) | the receiver's welcome and `display` (`receiver::tests`) and a group member's `start` (`sync::tests`) validate, with `luch-proto`'s `schema` feature |
+| luch-mac | `ControlProtocol.swift` from `Tools/gen-protocol.py`, which reads `protocol/schema` | `SchemaTests`: `ReceiveCaps`' welcome and the `start`s `StartMessage` makes validate, every example and legacy file decodes with nothing left over; CI checks the copy is this one at `SOURCE` and the generated file is up to date |
 
 ## Adding a message
 
