@@ -114,6 +114,13 @@ AudioWorklet). It is the same as the Android receiver's group playout (`AudioPla
     at a time (NetEq's "expand") and the packet is still waited for: what comes is played, not dropped as late, and
     what the stretch added is caught up by the accelerate above. With packets after it here, it was lost: concealed
     for its length, and skipped (the Opus decoder told of the loss).
+  - Unless copies are sent and the packet carrying its nearest copy has not come either: then it is waited for the
+    same way, the first loss of a stream too, for at most the copy's distance and the network's cap (10 + 30 ms;
+    `copy_to_come`). The target covers that wait only while losses come and once the regulator has followed it
+    (1 ms a second); before, with 4 to 5 ms of jitter, the packets behind a lost frame came before its turn and its
+    copy just after: it was concealed and the copy thrown away as late, none of the first 19 losses of a stream played
+    from its copy (now all 19, the wait p99 25 to 26 ms). On a steady network with a wider tail the target covers the
+    copy's wait anyway, and nothing changed (below).
   - The concealment repeats the stretch 10 to 15 ms back that best matches the last 5 ms (its latest samples weighted
     most), the lag taken to a twentieth of a sample: a whole number of samples misses a tone's period by up to half a
     sample, a 0.065 rad step that a stretch of several periods repeats each period.
@@ -232,13 +239,22 @@ Over 60 s, on the model card, in a container:
 | Latency, good network | | p50 12 to 14 ms, p99 15 to 17 ms |
 | Concealed (bad network) | | about 480 a minute (4 %), `resyncs` 0 |
 
-With copies of earlier frames (Opus, the same recorded packets and losses, read or left unread):
+With copies of earlier frames (Opus, the same recorded packets and losses, read or left unread; the bad network
+above at 1 % and 3 % loss, December 2026; `copies_table` in `luchd/src/sound_path.rs`):
 
 | | Copies unread | Copies read |
 |---|---|---|
-| 60 s: discontinuities, concealed, repaired | 0, 511, 0 | 0, 1, 333 |
-| 10 min: discontinuities, concealed, repaired | 4 (0.4 a minute), 5105, 0 | 0, 20, 3305 |
-| Target, arrival to the card p99 (10 min) | 26.2 ms, 45.7 ms | 33.7 ms, 53.2 ms |
+| 60 s, 1 %: discontinuities, concealed, repaired | 0, 309, 0 | 0, 0, 248 |
+| 60 s, 3 %: discontinuities, concealed, repaired | 0, 534, 0 | 0, 3, 473 |
+| 10 min, 1 %: discontinuities, concealed, repaired | 0, 2944, 0 | 0, 3, 2308 |
+| 10 min, 3 %: discontinuities, concealed, repaired | 2, 5346, 0 | 0, 15, 4710 |
+| Target, arrival to the card p50 / p99 (10 min) | 37 ms, 55.2 / 57.1 ms | 44.5 ms, 62.5 / 64.6 ms |
+| Stretched, accelerated | 0, 0 | 0, 0 |
+
+Repaired is more than lost: copies also fill frames that came later than the target (the 2 % reordered and the
+tail). The wait for a copy still on its way (`copy_to_come`) changed none of these numbers, to the frame: here the
+target (44.5 ms) covers the copy's 10 ms anyway, and it is never waited for. It matters when losses begin on a network
+with little jitter (above).
 
 While late packets were held (until December 2026), this network's Pareto tail kept the target near the top of its
 quantile plus 5 ms: over 60 s, concealed 307 (was about 430) without copies and none with them, at a target of 37.5

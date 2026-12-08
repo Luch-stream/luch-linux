@@ -730,6 +730,44 @@ async fn pcm_through_a_bad_network_and_a_slow_clock_has_no_crackle() {
     kept_up(&p.stats);
 }
 
+/// Copies on the bad network, its loss 1 and 3 %, over 60 s and 10 min of luchd's Opus: the numbers for
+/// docs/audio.md. `LUCH_SOUND_TEST_KEEP=dir cargo test -p luchd --release -- --ignored copies_table --nocapture` (the
+/// packets recorded once, kept there, and replayed from there by the next run).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn copies_table() {
+    for secs in [60, 600] {
+        let sent = recorded(crate::limits::OPUS, secs, 200.0).await;
+        for loss in [0.01, 0.03] {
+            for red in [false, true] {
+                let p = replay(
+                    &sent,
+                    crate::limits::OPUS,
+                    200.0,
+                    Bad { loss, ..NETEM },
+                    red,
+                );
+                let r = p.report.unwrap();
+                let s = &p.stats;
+                eprintln!(
+                    "[copies table] {secs} s, loss {loss}, copies {}: discontinuities {}, lost {}, concealed {}, \
+                     repaired {}, stretched {}, accelerated {}, target {:.1} ms, arrival to card p50 {:.1} p99 {:.1} ms",
+                    if red { "read" } else { "unread" },
+                    r.events.len(),
+                    p.net.1,
+                    s.plc - s.stretched,
+                    s.repaired,
+                    s.stretched,
+                    s.accelerated,
+                    s.target_ms,
+                    s.audio_ms_at(0.5),
+                    s.audio_ms_at(0.99)
+                );
+            }
+        }
+    }
+}
+
 /// Ten minutes of each: `cargo test -p luchd -- --ignored ten_minutes --nocapture`.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]

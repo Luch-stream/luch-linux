@@ -20,7 +20,7 @@
 //! - **A packet not there in time.** With nothing at all here (a stall, or a loss with nothing after it yet), the
 //!   sound is stretched a whole period at a time from the sound before it (NetEq's "expand"), and what comes is
 //!   played, not dropped: what that added is caught up by leaving periods out. With packets after it here, it is
-//!   concealed for its own length and skipped. The concealment repeats a stretch 10 to 15 ms back that matches the
+//!   concealed for its own length and skipped, unless its copy is still on the way (below). The concealment repeats a stretch 10 to 15 ms back that matches the
 //!   last 5 ms, at full level for 30 ms, then fading out by 90 ms, when the sound stops (an underrun) to start again
 //!   at the target. The sound that goes into a continuation is blended into it over 2 ms, and the continuation into
 //!   the next real frame.
@@ -29,7 +29,10 @@
 //! - **Copies.** A sender may put copies of earlier frames into each packet (PROTOCOL.md 4, audio): one that has not
 //!   come is played from its copy instead of being concealed. While losses come (a copy that came before its frame,
 //!   in the last 30 s), the target also covers the wait for the nearest copy (10 ms for 5 ms frames, which come again
-//!   two packets later).
+//!   two packets later). With copies sent, a frame not here whose nearest copy's packet has not come either is
+//!   waited for as a stall is (stretched), the first loss of a stream too, for at most the copy's distance and the
+//!   network's cap (10 + 30 ms): with a few ms of jitter the packets behind a lost frame come before its turn, its
+//!   copy just after it (before December 2026 it was concealed, and its copy thrown away as late).
 //!
 //! - **Packets of any length.** A sender's frames may be 2.5 to 60 ms long (`start.audio.frame_ms`; Opus also says it
 //!   in each packet). Each is decoded whole, its own length; skips, concealment and the stats count in that length,
@@ -847,8 +850,8 @@ impl Playout {
             // for, the sound stretched by a whole period at a time (NetEq's "expand"), so that whatever comes is
             // played, not thrown away as late; what that adds is caught up after by leaving periods out. With
             // packets after it here, it was lost (or comes later than they): concealed for its length, and skipped;
-            // unless losses come and its copy is still on the way (`copy_to_come`): that is waited for the same way.
-            let expand = self.queue.is_empty() || self.copy_to_come(seq, now);
+            // unless copies are sent and its copy is still on the way (`copy_to_come`): that is waited for the same way.
+            let expand = self.queue.is_empty() || self.copy_to_come(seq);
             plc = Some(self.concealed);
             let (n, stretch) = self.conceal(&mut frame, expand.then_some(f64::INFINITY));
             self.concealed += n;
@@ -898,18 +901,18 @@ impl Playout {
         self.frame = frame;
     }
 
-    /// While losses come (copies were waited for in the target), whether frame `seq` may still come as a copy: the
-    /// packet that carries its nearest copy (`red_wait` behind it) has not come, nor any after it. The target covers
-    /// that wait only once the regulator has followed it (1 ms a second): until then, with jitter, the packets right
+    /// With copies sent (`red_wait`: the nearest one's distance), whether frame `seq` may still come as a copy: the
+    /// packet that carries its nearest copy has not come, nor any after it. The target covers that wait only while
+    /// losses come, and once the regulator has followed it (1 ms a second): until then, with jitter, the packets right
     /// behind the lost one are here before its turn and it was concealed, its copy coming a few ms later and thrown
-    /// away. With 4 to 5 ms of jitter none of the first 19 losses of a stream was played from its copy. Waited for no
-    /// longer than the copy's distance and the most the network's part of the target may be (40 ms; what the
-    /// concealment holds at full level): a carrier lost as well, or a network gone quiet with a packet behind the
-    /// lost frame here, ends in a concealment, not in a stretch without end.
-    fn copy_to_come(&self, seq: i64, now: i64) -> bool {
-        let losing = self.last_gap.is_some_and(|g| now - g < RED_WAIT_FOR_US);
+    /// away. With 4 to 5 ms of jitter none of the first 19 losses of a stream was played from its copy. Not only while
+    /// losses come: the first loss of a stream is waited for too. Waited for no longer than the copy's distance and
+    /// the most the network's part of the target may be (10 + 30 ms; the concealment holds its full level for 30 ms):
+    /// a carrier lost as well, or a network gone quiet with a packet behind the lost frame here, ends in a
+    /// concealment, not in a stretch without end.
+    fn copy_to_come(&self, seq: i64) -> bool {
         let waited_us = self.concealed as f64 * 1e6 / RATE as f64;
-        if !losing || self.red_wait <= 0.0 || waited_us >= self.red_wait + self.max_wait {
+        if self.red_wait <= 0.0 || waited_us >= self.red_wait + self.max_wait {
             return false;
         }
         let len_us = self.packet as f64 * 1e6 / RATE as f64;
@@ -1634,7 +1637,7 @@ mod tests {
     /// A network that starts losing while the sound plays, with 4 to 5 ms of jitter: the frames right behind a lost
     /// one are here before its turn, its copy (two packets later) a few ms after. The target grows by the copy's wait
     /// at once, the sound follows at 1 ms a second; meanwhile the copy is waited for (stretched), not given up. Before,
-    /// none of the first 19 losses was played from its copy (18 of 19 without jitter); now 18, the wait (p99) 25 ms.
+    /// none of the first 19 losses was played from its copy (18 of 19 without jitter); now all 19 (18 while only losses after the first were waited for), the wait (p99) 25 to 26 ms.
     #[test]
     fn a_copy_on_its_way_is_waited_for_when_losses_begin() {
         for jitter_us in [1_000.0, 1_250.0] {
@@ -1649,16 +1652,8 @@ mod tests {
             let (x, s) = simulate(8.0, 100.0, net(true));
             let lost = without.plc - without.stretched;
             let name = format!("{jitter_us} µs: {lost} lost, {s:?}");
-            eprintln!(
-                "jitter up to {} ms: {lost} lost, repaired {}, plc {}, stretched {}, wait p99 {:.1} ms",
-                jitter_us * 4.0 / 1000.0,
-                s.repaired,
-                s.plc,
-                s.stretched,
-                s.audio_ms_at(0.99)
-            );
             assert!(lost > 10, "{name}");
-            assert!(s.repaired * 10 >= lost * 8, "{name}");
+            assert_eq!(s.repaired, lost, "{name}");
             assert_eq!((s.underruns, s.resyncs), (0, 0), "{name}");
             assert!(s.audio_ms_at(0.99) < 30.0, "{name}");
             assert!(analyse(&x).events.is_empty(), "{}", analyse(&x).summary());
@@ -2470,7 +2465,7 @@ mod replay {
         );
     }
 
-    /// While losses come, a lost frame whose copy's packet has not come is waited for (`copy_to_come`); but when that
+    /// With copies sent, a lost frame whose copy's packet has not come is waited for (`copy_to_come`); but when that
     /// packet never comes either and nothing more does (the network gone quiet, one packet behind the lost frame
     /// here), the wait ends: concealed, the packet behind played, and the sound stops as any starved one does. Before
     /// the bound it was stretched on, without end, the packet behind it never played.
@@ -2509,8 +2504,13 @@ mod replay {
         }
         let s = &p.stats;
         let name = format!("{before:?}\n{s:?}");
-        // Waited for (red_wait + max_wait, 40 ms: a few periods of 10 to 15 ms), then 301 played and the sound stopped.
-        assert!(s.stretched - before.stretched <= 8, "{name}");
+        // Stretched by periods of 10 to 15 ms: for the copy up to red_wait + max_wait (40 ms), then 301 played, then up
+        // to the 90 ms a starved sound is concealed for: (40 + 90) / 10 at most. Then it stopped.
+        assert!(s.stretched - before.stretched <= 13, "{name}");
+        // 301 taken in, no longer waiting: decoded, its 5 ms here part of the period left out (`accelerated`) to catch up
+        // the 40 ms waited.
+        assert!(p.queue.is_empty(), "301 taken: {name}");
+        assert_eq!(s.accelerated - before.accelerated, 1, "{name}");
         assert_eq!(s.underruns - before.underruns, 1, "{name}");
         assert!(p.next.is_none(), "{name}");
     }

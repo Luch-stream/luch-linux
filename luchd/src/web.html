@@ -284,6 +284,16 @@ class Playout {
   }
   // A copy of an earlier frame from a later packet (PROTOCOL.md 4), back µs behind it: in the frame's place unless
   // that is here or its time has gone. Not measured as jitter: it was meant to come late.
+  // With copies sent (redWait: the nearest one's distance), whether frame seq may still come as a copy: the packet
+  // carrying it has not come, nor any after it (luch-recv's playout.rs, copy_to_come). With a few ms of jitter the
+  // packets behind a lost frame are here before its turn, its copy a few ms after. Waited for no longer than the copy's
+  // distance and maxWait: a carrier lost too, or a network gone quiet, ends in a concealment.
+  copyToCome(seq) {
+    if (!this.redWait || this.concealed * 1e6 / 48000 >= this.redWait + this.maxWait) return false;
+    const carrier = seq + Math.max(1, Math.round(this.redWait / (this.packet * 1e6 / 48000)));
+    return this.lastSeq !== null && this.lastSeq < carrier;
+  }
+
   pushCopy(seq, pts, pcm, back, now) {
     if (this.lastSeq === null) return;
     this.redWait = this.redWait ? Math.min(this.redWait, back) : back;
@@ -409,10 +419,11 @@ class Playout {
       this.stats.plc++;
       // Nothing at all here: the packet is late (a stall) or lost with nothing after it yet. It is waited for, the
       // sound stretched a whole period at a time (NetEq's "expand"), and what comes is played, not dropped as late;
-      // what that adds is caught up after by leaving periods out. With packets after it here: concealed and skipped.
+      // what that adds is caught up after by leaving periods out. With packets after it here: concealed and skipped;
+      // unless copies are sent and its copy is still on the way (copyToCome): that is waited for the same way.
       plc = this.concealed;
       let stretch;
-      [frame, stretch] = this.conceal(!this.queue.size);
+      [frame, stretch] = this.conceal(!this.queue.size || this.copyToCome(seq));
       this.concealed += frame.length / CH;
       if (stretch) { this.error += frame.length / CH * 1e6 / 48000; this.stats.stretched++; hold = true; }
     }
