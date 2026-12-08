@@ -1723,19 +1723,23 @@ async fn a_photo_the_tv_ends_at_once_is_shown_again_after_a_cast_launch_wakes_it
             .filter(|r| r.starts_with("RECORD"))
             .count()
     };
-    let frames = || f.log.lock().unwrap().frames.len();
     let until = Instant::now() + Duration::from_secs(20);
     while records() < 2 && Instant::now() < until {
         assert_ne!(s.state()["state"], "stopped", "{seen:?}");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     // And the photo in it: frames after the second RECORD (the first session's are there already).
-    let before = frames();
-    while frames() <= before && Instant::now() < until {
+    let second = || {
+        let l = f.log.lock().unwrap();
+        l.frames_at_record
+            .get(1)
+            .is_some_and(|&at| l.frames.len() > at)
+    };
+    while !second() && Instant::now() < until {
         assert_ne!(s.state()["state"], "stopped", "{seen:?}");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(frames() > before, "no frame in the second session");
+    assert!(second(), "no frame in the second session");
     assert_ne!(s.state()["state"], "stopped", "{seen:?}");
     {
         // Launched and stopped again: nothing of Cast stays on the TV.
