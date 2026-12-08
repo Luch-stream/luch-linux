@@ -132,9 +132,16 @@ impl Pacer {
     }
 }
 
+/// What this computer's picture can be (luch_proto::color): SDR only, as neither the portal's nor luch-kms's capture
+/// takes HDR yet; the start says BT.709 and the encoders write it (enc.c, cpu_chain, luch-kms).
+const COLOR: luch_proto::color::Sender<'static> = luch_proto::color::SDR_ONLY;
+
 /// Where and what to mirror.
 pub struct Target {
     pub name: String,
+    /// The receiver's welcome, for the picture's colour (luch_proto::color::choose); null for a receiver not of ours
+    /// (a browser, Cast, a Miracast sink), which gets SDR.
+    pub welcome: Value,
     pub address: Ipv4Addr,
     pub ifname: String,
     pub source: SourceType,
@@ -548,11 +555,13 @@ async fn start_without_sound(
 }
 
 /// A start in `codec` (the show's first, or the next rung of its ladder after a refusal, as a new size is: the same
-/// start with its codec changed), and the receiver's `ready` with the ports and key of the session it made anew. A
+/// start with its codec changed, and the picture's colour for it and the receiver of `welcome`: PROTOCOL.md 4,
+/// `video.color`, luch_proto::color), and the receiver's `ready` with the ports and key of the session it made anew. A
 /// receiver that refuses its sound gets the start again without it (start_without_sound), and `start` keeps that.
 async fn start_in(
     name: &str,
     codec: &'static str,
+    welcome: &Value,
     start: &mut Value,
     cmd: &mpsc::Sender<Cmd>,
     events: &mut broadcast::Receiver<Value>,
@@ -560,6 +569,7 @@ async fn start_in(
     if let Some(video) = start.get_mut("video") {
         video["codec"] = json!(codec);
     }
+    luch_proto::color::put(start, welcome, &COLOR);
     cmd.send(Cmd::Send(start.clone()))
         .await
         .map_err(|_| "control channel closed")?;
@@ -2682,19 +2692,20 @@ fn pipeline(
     Ok(p)
 }
 
-/// The CPU's part of the picture's pipeline: scaled to `size` (with bars) and converted to I420, then encoded by
-/// GStreamer's encoder, or handed as it is to FFmpeg's in `wire`.
+/// The CPU's part of the picture's pipeline: scaled to `size` (with bars) and converted to I420 with the BT.709
+/// matrix (limited range, what `start.video.color` says; x264enc writes it into the VUI), then encoded by GStreamer's
+/// encoder, or handed as it is to FFmpeg's in `wire`.
 fn cpu_chain(size: Size, pic: Picture) -> String {
     let (width, height) = (size.width, size.height);
     let convert = if gst::ElementFactory::find("videoconvertscale").is_some() {
         format!(
             "! videoconvertscale n-threads=4 add-borders=true \
-             ! video/x-raw,format=I420,width={width},height={height},pixel-aspect-ratio=1/1 "
+             ! video/x-raw,format=I420,width={width},height={height},pixel-aspect-ratio=1/1,colorimetry=bt709 "
         )
     } else {
         format!(
             "! videoscale add-borders=true ! video/x-raw,width={width},height={height},pixel-aspect-ratio=1/1 \
-             ! videoconvert n-threads=4 ! video/x-raw,format=I420 "
+             ! videoconvert n-threads=4 ! video/x-raw,format=I420,colorimetry=bt709 "
         )
     };
     match pic.encoding {
@@ -4458,7 +4469,7 @@ pub async fn run(
             v["width"] = json!(size.width);
             v["height"] = json!(size.height);
         }
-        let ready = start_in(&t.name, codec, &mut start, &cmd, &mut events).await?;
+        let ready = start_in(&t.name, codec, &t.welcome, &mut start, &cmd, &mut events).await?;
         // The receiver's sound: only when its start has it (sound off, or refused, sends it none).
         let target_sound = start.get("audio").is_some();
         // Web receivers take media over their websocket; everything else gets UDP sockets.
@@ -5722,6 +5733,23 @@ mod tests {
         );
     }
 
+    /// The SPS NAL unit (header byte first) of an Annex B access unit's start.
+    fn sps_nal(au: &[u8]) -> Option<Vec<u8>> {
+        let at = au
+            .windows(4)
+            .position(|w| w[..3] == [0, 0, 1] && w[3] & 0x1f == 7)?
+            + 3;
+        let end = au[at..]
+            .windows(3)
+            .position(|w| w == [0, 0, 1])
+            .map_or(au.len(), |n| at + n);
+        let mut nal = au[at..end].to_vec();
+        while nal.last() == Some(&0) {
+            nal.pop(); // the next start code's leading zero
+        }
+        Some(nal)
+    }
+
     /// The CPU's ways end to end, a test picture in place of the portal's: wired as a session wires them, each sends
     /// an IDR with its SPS first, P-frames after it, and another IDR when one is asked for.
     #[test]
@@ -5788,6 +5816,20 @@ mod tests {
             };
             let first = next(true);
             assert!(sps(&first), "{encoding:?}: an IDR without its SPS");
+            // The SPS says SDR BT.709, limited range, as `start.video.color` does (luch_proto::color::SDR): a
+            // receiver does not have to guess the matrix. GStreamer's openh264enc writes no colour description.
+            let nal = sps_nal(&first).expect("the SPS");
+            let said = luch_proto::h264::read_sps(&nal).and_then(|s| s.signal);
+            if encoding != Encoding::Gst("openh264enc") {
+                assert_eq!(
+                    said,
+                    Some(luch_proto::h264::Signal {
+                        full_range: false,
+                        colour: Some((1, 1, 1))
+                    }),
+                    "{encoding:?}"
+                );
+            }
             next(false);
             idr.request();
             assert!(sps(&next(true)), "{encoding:?}: the keyframe asked for");
@@ -6962,6 +7004,8 @@ mod tests {
                 assert_eq!(s["t"], "start");
                 assert_eq!(s["audio"]["codec"], "audio/opus", "the sound stays: {s}");
                 codecs.push(s["video"]["codec"].as_str().unwrap().to_string());
+                // Each start says its picture's colour: SDR BT.709, as Linux captures no HDR yet, even to an HDR TV.
+                assert_eq!(s["video"]["color"], luch_proto::color::SDR.json(), "{s}");
                 // What the first session said before it was replaced is not its answer.
                 events_tx.send(json!({"t": "keyframe"})).unwrap();
                 events_tx
@@ -6970,11 +7014,13 @@ mod tests {
             }
             codecs
         });
-        let first = start_in("TV", AV1, &mut start, &cmd, &mut events)
+        let hdr_tv = json!({"hw": {"display": {"hdr": ["hdr10", "hlg"]},
+            "video": {AV1: {"10bit": true}, AVC: {"10bit": true}}}});
+        let first = start_in("TV", AV1, &hdr_tv, &mut start, &cmd, &mut events)
             .await
             .unwrap();
         assert_eq!(port_of(&first, "video_port"), Some(1000));
-        let next = start_in("TV", AVC, &mut start, &cmd, &mut events)
+        let next = start_in("TV", AVC, &hdr_tv, &mut start, &cmd, &mut events)
             .await
             .unwrap();
         assert_eq!(port_of(&next, "video_port"), Some(2000));
@@ -6996,6 +7042,7 @@ mod tests {
         let e = start_in(
             "TV",
             luch_proto::session::HEVC,
+            &Value::Null,
             &mut start,
             &cmd,
             &mut events,

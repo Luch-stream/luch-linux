@@ -260,6 +260,7 @@ pub async fn run(codec: &'static str, secs: u64, drift_ppm: f64, way: Way) -> Ru
     let (left, _left_rx) = mpsc::unbounded_channel();
     let target = mirror::Target {
         name: "Living room TV".into(),
+        welcome: Value::Null,
         address: [127, 0, 0, 1].into(),
         ifname: "lo".into(),
         source: ashpd::desktop::screencast::SourceType::MONITOR,

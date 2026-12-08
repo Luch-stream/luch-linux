@@ -4007,6 +4007,7 @@ async fn start_mirror(
     let gid = group.as_ref().map(|g| g.id.clone());
     let target = mirror::Target {
         name: r.name.clone(),
+        welcome: welcome.clone(),
         address,
         ifname: r.ifname.clone(),
         source,
@@ -4273,6 +4274,7 @@ async fn start_cast_mirror(
     let (left, _) = mpsc::unbounded_channel();
     let target = mirror::Target {
         name: d.name.clone(),
+        welcome: Value::Null,
         // The media goes through `cast`'s own socket (bound to the TV's interface, in its family): not used.
         address: match d.address {
             std::net::IpAddr::V4(a) => a,
@@ -4957,6 +4959,7 @@ async fn start_airplay_screen(
     let (left, _left_rx) = mpsc::unbounded_channel::<String>();
     let t = mirror::Target {
         name: d.name.clone(),
+        welcome: Value::Null,
         address,
         ifname: info.ifname.clone(),
         source: kind,
@@ -5102,6 +5105,7 @@ async fn start_airplay_group(
     let (sound, red) = limits::agree_group(&vec![limits::Ear::AirPlay; ids.len()]);
     let t = mirror::Target {
         name: host.to_string(),
+        welcome: Value::Null,
         address: std::net::Ipv4Addr::LOCALHOST,
         ifname: String::new(),
         source: ashpd::desktop::screencast::SourceType::MONITOR,
@@ -5566,6 +5570,7 @@ impl MiracastShow {
         let (left_tx, _) = mpsc::unbounded_channel::<String>();
         let target = mirror::Target {
             name: name.clone(),
+            welcome: Value::Null,
             address,
             ifname: String::new(),
             source: kind,

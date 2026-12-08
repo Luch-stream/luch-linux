@@ -17,6 +17,10 @@
 #include <unistd.h>
 #include <time.h>
 
+// SDR BT.709 said in the stream (VUI / sequence header), as `start.video.color` says it (luch_proto::color::SDR): with
+// only the range given, FFmpeg writes no colour description and a receiver guesses the matrix. luch-kms does the same.
+#define BT709(c) ((c)->colorspace = AVCOL_SPC_BT709, (c)->color_primaries = AVCOL_PRI_BT709, (c)->color_trc = AVCOL_TRC_BT709)
+
 static double now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
 static double t_map, t_send; static int t_n;
 
@@ -64,7 +68,7 @@ LuchEnc *luch_enc_open(const char *render_node, const char *codec_name, int w, i
         c->flags |= AV_CODEC_FLAG_CLOSED_GOP | AV_CODEC_FLAG_LOW_DELAY;
         c->bit_rate = c->rc_max_rate = (int64_t)kbps * 1000;
         c->rc_buffer_size = (int)((int64_t)kbps * 1000 / fps);
-        c->color_range = AVCOL_RANGE_MPEG;
+        c->color_range = AVCOL_RANGE_MPEG; BT709(c);
         AVDictionary *o = NULL;
         if (!strcmp(codec_name, "libx264")) {
             av_dict_set(&o, "preset", "ultrafast", 0);
@@ -108,7 +112,7 @@ LuchEnc *luch_enc_open(const char *render_node, const char *codec_name, int w, i
     c->flags2 |= AV_CODEC_FLAG2_FAST;
     c->bit_rate = c->rc_max_rate = (int64_t)kbps * 1000;
     c->rc_buffer_size = (int)((int64_t)kbps * 1000 / fps); // one-frame VBV: no frame overshoots the link
-    c->color_range = AVCOL_RANGE_MPEG;
+    c->color_range = AVCOL_RANGE_MPEG; BT709(c);
     // Fastest driver preset (target usage 7), as ALVR uses on Intel: less motion search on the EUs.
     const char *cl = getenv("LUCH_CL");
     c->compression_level = cl ? atoi(cl) : 7;
@@ -279,7 +283,7 @@ int luch_still_encode(const char *render_node, const char *codec_name, int w, in
     c->time_base = (AVRational){1, 25};
     c->framerate = (AVRational){25, 1};
     c->gop_size = 1; c->max_b_frames = 0;
-    c->color_range = AVCOL_RANGE_MPEG;
+    c->color_range = AVCOL_RANGE_MPEG; BT709(c);
     AVDictionary *o = NULL;
     char q[8];
     snprintf(q, sizeof q, "%d", qp);
