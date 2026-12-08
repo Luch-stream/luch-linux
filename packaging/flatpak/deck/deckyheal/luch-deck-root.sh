@@ -32,6 +32,10 @@ die() { say "$*"; exit 1; }
 # A SHA-256 or a Flatpak commit: 64 hex digits, nothing else.
 hex64() { case $1 in *[!0-9a-f]*) return 1 ;; esac; [ ${#1} = 64 ]; }
 [ "$(id -u)" = 0 ] || die "run as root"
+# The lock's descriptor (9) is not handed to what this starts: a program that stays (a service, a helper flatpak
+# starts) would else hold the lock after this script ended.
+systemctl() { command systemctl "$@" 9>&-; }
+flatpak() { command flatpak "$@" 9>&-; }
 
 # --- the store ------------------------------------------------------------------------------------------------------
 
@@ -102,6 +106,11 @@ install_from() { # SHARE SHA256 COMMIT
     hex64 "$sha" && hex64 "$commit" || die "not a SHA-256 and a commit: $sha $commit"
     all_root "$share/" || die "$share is not root's: nothing is taken from it"
     store
+    # A release root installed before and replaced since is not installed again: a source still serving it is behind.
+    # (Going back to an earlier build needs a new build: a new SHA-256.)
+    if sed -n 's/^old=//p' "$STORE/release" 2>/dev/null | grep -qx "$sha"; then
+        die "luch.flatpak $sha is an older release than the one installed ($(state sha256)): not installed"
+    fi
     put_dir "$share/helper" "$STORE/helper" && chmod 755 "$STORE/helper/luch-kms" || die "cannot install the helper"
     put_dir "$share/decky-plugin" "$STORE/plugin" || die "cannot keep the plugin"
     rm -rf "$STORE/plugin/helper"
@@ -216,6 +225,8 @@ NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}\Z")
 # What a deploy that stopped half-way leaves next to the plugin's folder. Decky loads every folder with a plugin.json,
 # hidden ones too, so they are removed, whichever deploy made them.
 LEFT = re.compile(r"\..+\.luch-(new|old)\.[0-9]+\Z")
+# What a leftover too deep to remove was renamed to (see rm): no plugin.json, tried again at each deploy and remove.
+GONE = re.compile(r"\.luch-gone\.[0-9]+\.[0-9]+\Z")
 FILES = ("main.py", "dist/index.js", "plugin.json")
 cmd, home, uid, src = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
 
@@ -310,19 +321,39 @@ def rm(pl, name):
         try:
             shutil.rmtree(name, dir_fd=pl)      # the fd-based walk: it follows no link
         except (OSError, RecursionError):
-            # Before Python 3.13 that walk keeps a descriptor per level and recurses: a tree the user made deep enough
-            # stops it. Its plugin.json goes then, so that Decky does not load the folder, and it is renamed out of
-            # the names Decky's plugin and the leftovers have.
-            fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=pl)
+            # That walk keeps a descriptor open per level (and before Python 3.13 recurses): a tree the user made deep
+            # enough stops it. Then its plugin.json goes, so that Decky does not load the folder, and it is renamed to
+            # .luch-gone.<pid>.<n>, a name neither Decky's plugin nor a leftover has; each deploy and remove tries to
+            # remove those again.
             try:
-                os.unlink("plugin.json", dir_fd=fd)
-            except FileNotFoundError:
-                pass
-            finally:
-                os.close(fd)
-            os.rename(name, f".luch-gone.{os.getpid()}.{name.lstrip('.')}"[:200], src_dir_fd=pl, dst_dir_fd=pl)
+                fd = os.open(name, DIR, dir_fd=pl)
+                try:
+                    rm_quiet(fd, "plugin.json")
+                finally:
+                    os.close(fd)
+                for n in range(1000):
+                    gone = f".luch-gone.{os.getpid()}.{n}"
+                    try:
+                        os.stat(gone, dir_fd=pl, follow_symlinks=False)
+                    except FileNotFoundError:
+                        os.rename(name, gone, src_dir_fd=pl, dst_dir_fd=pl)
+                        break
+            except OSError as e:
+                say(f"cannot clear {name}: {e}")
     else:
         os.unlink(name, dir_fd=pl)
+
+
+def rm_quiet(pl, name):
+    """name in pl removed as far as it can be, whatever it is (a file, a folder, a folder too deep to remove)."""
+    try:
+        st = os.stat(name, dir_fd=pl, follow_symlinks=False)
+        if stat.S_ISDIR(st.st_mode):
+            shutil.rmtree(name, dir_fd=pl)
+        else:
+            os.unlink(name, dir_fd=pl)
+    except (OSError, RecursionError):
+        pass
 
 
 def copy(s, d):
@@ -374,9 +405,12 @@ if pl is None:
     sys.exit(0)                                  # nothing there to check, take away or miss
 name = find(pl)
 left = [n for n in os.listdir(pl) if LEFT.match(n)]
+gone = [n for n in os.listdir(pl) if GONE.match(n)]
 if cmd == "deploy":
     for n in left:
         rm(pl, n)
+    for n in gone:
+        rm_quiet(pl, n)
     tmp, old = f".{name}.luch-new.{os.getpid()}", f".{name}.luch-old.{os.getpid()}"
     os.mkdir(tmp, 0o755, dir_fd=pl)
     d = os.open(tmp, DIR, dir_fd=pl)
@@ -412,6 +446,8 @@ elif cmd == "deployed":
 elif cmd == "remove":
     for n in left:
         rm(pl, n)
+    for n in gone:
+        rm_quiet(pl, n)
     rm(pl, name)
 EOF
 }
@@ -471,7 +507,7 @@ setup() { # USER MANAGE_DECKY NEED_DECKY SHARE SHA256 COMMIT
     id -u -- "$user" >/dev/null || die "no user $user"
     exec 3>&1 1>&2                                   # stdout is luch-setup's progress: only the stage names go there
     install_from "$4" "$5" "$6"
-    if [ "$need" = 1 ]; then LUCH_USER=$user "$STORE/luch-decky-install.sh" || die "Decky Loader did not install"; fi
+    if [ "$need" = 1 ]; then LUCH_USER=$user "$STORE/luch-decky-install.sh" 9>&- || die "Decky Loader did not install"; fi
     echo decky >&3
     deploy "$user" || die "the plugin was not installed"
     mkdir -p /etc/luch
