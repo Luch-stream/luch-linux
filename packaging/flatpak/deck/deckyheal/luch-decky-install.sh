@@ -14,22 +14,23 @@ hex64() { case $1 in *[!0-9a-f]*) return 1 ;; esac; [ ${#1} = 64 ]; }
 # A release tag as Decky names them (v3.1.0, v3.1.0-pre1): nothing that could become a path in a URL.
 tag_ok() { [[ $1 =~ ^v[0-9][0-9A-Za-z.+-]*$ ]] && [ ${#1} -le 40 ]; }
 
-# release -> "tag url sha256": the newest stable release with this asset, the URL GitHub serves it from, and the
-# SHA-256 GitHub publishes for it. Anything else (another tag shape, a URL off Decky's releases, no digest) is no release.
+# release -> "tag url sha256": GitHub's latest release of Decky (releases/latest: the newest that is no prerelease and
+# no draft), the URL GitHub serves this asset from, and the SHA-256 GitHub publishes for it. Anything else (another tag
+# shape, a URL off Decky's releases, no digest) is no release.
 release() {
-    $CURL --max-filesize 4194304 -m 15 "https://api.github.com/repos/$REPO/releases" | head -c 4194304 | python3 -I -c '
+    $CURL --max-filesize 1048576 -m 15 "https://api.github.com/repos/$REPO/releases/latest" | head -c 1048576 | python3 -I -c '
 import json, re, sys
 asset, repo = sys.argv[1], sys.argv[2]
-for r in json.load(sys.stdin):
-    if r.get("prerelease") or r.get("draft"): continue
-    tag = r.get("tag_name", "")
-    for a in r.get("assets", []):
-        if a.get("name") != asset: continue
-        url, d = a.get("browser_download_url", ""), str(a.get("digest") or "")
-        if not (re.fullmatch(r"v[0-9][0-9A-Za-z.+-]{0,39}", tag) and re.fullmatch(r"sha256:[0-9a-f]{64}", d)
-                and url == f"https://github.com/{repo}/releases/download/{tag}/{asset}"):
-            sys.exit(1)
-        print(tag, url, d[7:]); sys.exit(0)
+r = json.load(sys.stdin)
+if not isinstance(r, dict) or r.get("prerelease") or r.get("draft"): sys.exit(1)
+tag = r.get("tag_name", "")
+if not (isinstance(tag, str) and len(tag) <= 40 and re.fullmatch(r"v[0-9][0-9A-Za-z.+-]*", tag)): sys.exit(1)
+for a in r.get("assets", []):
+    if a.get("name") != asset: continue
+    url, d = a.get("browser_download_url", ""), str(a.get("digest") or "")
+    if not (re.fullmatch(r"sha256:[0-9a-f]{64}", d) and url == f"https://github.com/{repo}/releases/download/{tag}/{asset}"):
+        sys.exit(1)
+    print(tag, url, d[7:]); sys.exit(0)
 sys.exit(1)' "$ASSET" "$REPO"
 }
 
@@ -65,11 +66,13 @@ tag_ok "$tag" && hex64 "$sha" || { say "not a release: $rel"; exit 1; }
 [ "${1:-}" = latest ] && { echo "$tag"; exit 0; }
 
 HOME_DIR=$(getent passwd "$LUCH_USER" | cut -d: -f6); HB=$HOME_DIR/homebrew
-# No downgrade: a release older than the Loader there is not installed (the version file is the user's: only a tag of
-# Decky's shape is taken from it).
+# No downgrade: a Loader there that says it is newer than the release (a prerelease the user chose) is kept, and that
+# counts as done. Only when its binary is there: the version file is the user's, and with no binary a version in it
+# (v9999) must not stop the repair.
 have=$(head -c 64 "$HB/services/.loader.version" 2>/dev/null | head -n1)
-if tag_ok "$have" && [ "$have" != "$tag" ] && [ "$(printf '%s\n%s\n' "$have" "$tag" | sort -V | tail -n1)" = "$have" ]; then
-    say "Decky Loader $have is newer than the release $tag: not replaced"; exit 1
+if [ -x "$HB/services/PluginLoader" ] && tag_ok "$have" && [ "$have" != "$tag" ] &&
+    [ "$(printf '%s\n%s\n' "$have" "$tag" | sort -V | tail -n1)" = "$have" ]; then
+    say "Decky Loader $have is newer than the release $tag: kept"; exit 0
 fi
 tmp=$(mktemp -d) || { say "cannot make a temporary folder"; exit 1; }
 say "downloading Decky Loader $tag"
