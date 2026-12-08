@@ -4,8 +4,9 @@
 // copy, no PipeWire), imports it into EGL/GLES (Mesa understands every Intel modifier, including the
 // CCS-compressed ones the media engine can't read), scales + converts RGB->NV12 (BT.709, limited
 // range) with two shader passes straight into a VA-API surface, and encodes it with h264_vaapi, hevc_vaapi or
-// av1_vaapi (async_depth=1, Sunshine/ALVR settings). Without VA-API, the converted H.264 planes are read back for
-// libx264 or libopenh264. Same design as Sunshine's kmsgrab + EGL path.
+// av1_vaapi (async_depth=1, Sunshine/ALVR settings). Without VA-API (NVIDIA's driver encodes none), the converted
+// planes are read back for NVENC (h264_nvenc, hevc_nvenc, av1_nvenc), else for libx264 or libopenh264 (H.264). Same
+// design as Sunshine's kmsgrab + EGL path.
 //
 // Needs CAP_SYS_ADMIN for drmModeGetFB2 handles (as Sunshine's kmsgrab).
 // stdout: packets, each [u32 len BE][u8 flags: bit0 IDR][u64 capture_us BE (CLOCK_MONOTONIC)][len bytes]
@@ -182,23 +183,73 @@ static EGLDisplay egl_init(const char *render) {
     return d;
 }
 
-/// EGLImage over one layer of a DMA-BUF (up to 4 planes, one fd).
-static EGLImage egl_import(EGLDisplay d, int fd, uint32_t fourcc, int w, int h, uint64_t mod, int nplanes,
-                           const uint32_t *offsets, const uint32_t *pitches) {
+/// The attributes eglCreateImage takes for one layer of a DMA-BUF (up to 4 planes, one fd), EGL_NONE last, in `a`
+/// (room for 64); returns how many. A buffer without a modifier (DRM_FORMAT_MOD_INVALID) is told none: the driver
+/// then lays it out as it made it.
+static int import_attrs(EGLAttrib *a, int fd, uint32_t fourcc, int w, int h, uint64_t mod, int nplanes,
+                        const uint32_t *offsets, const uint32_t *pitches) {
     static const EGLint fd_k[] = { EGL_DMA_BUF_PLANE0_FD_EXT, EGL_DMA_BUF_PLANE1_FD_EXT, EGL_DMA_BUF_PLANE2_FD_EXT, EGL_DMA_BUF_PLANE3_FD_EXT };
     static const EGLint off_k[] = { EGL_DMA_BUF_PLANE0_OFFSET_EXT, EGL_DMA_BUF_PLANE1_OFFSET_EXT, EGL_DMA_BUF_PLANE2_OFFSET_EXT, EGL_DMA_BUF_PLANE3_OFFSET_EXT };
     static const EGLint pit_k[] = { EGL_DMA_BUF_PLANE0_PITCH_EXT, EGL_DMA_BUF_PLANE1_PITCH_EXT, EGL_DMA_BUF_PLANE2_PITCH_EXT, EGL_DMA_BUF_PLANE3_PITCH_EXT };
     static const EGLint lo_k[] = { EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT, EGL_DMA_BUF_PLANE1_MODIFIER_LO_EXT, EGL_DMA_BUF_PLANE2_MODIFIER_LO_EXT, EGL_DMA_BUF_PLANE3_MODIFIER_LO_EXT };
     static const EGLint hi_k[] = { EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT, EGL_DMA_BUF_PLANE1_MODIFIER_HI_EXT, EGL_DMA_BUF_PLANE2_MODIFIER_HI_EXT, EGL_DMA_BUF_PLANE3_MODIFIER_HI_EXT };
-    EGLAttrib a[64]; int n = 0;
+    int n = 0;
     a[n++] = EGL_WIDTH; a[n++] = w; a[n++] = EGL_HEIGHT; a[n++] = h; a[n++] = EGL_LINUX_DRM_FOURCC_EXT; a[n++] = fourcc;
-    for (int i = 0; i < nplanes; i++) {
+    for (int i = 0; i < nplanes && i < 4; i++) {
         a[n++] = fd_k[i]; a[n++] = fd; a[n++] = off_k[i]; a[n++] = offsets[i]; a[n++] = pit_k[i]; a[n++] = pitches[i];
+        if (mod == DRM_FORMAT_MOD_INVALID) continue;
         a[n++] = lo_k[i]; a[n++] = (EGLAttrib)(mod & 0xffffffff); a[n++] = hi_k[i]; a[n++] = (EGLAttrib)(mod >> 32);
     }
     a[n++] = EGL_NONE;
+    return n;
+}
+
+/// The modifier a framebuffer's buffer is laid out by, from drmModeGetFB2's `flags` and `modifier`:
+/// DRM_FORMAT_MOD_INVALID (none) when it was made without one. GetFB2 says 0 then, which is LINEAR, and EGL told LINEAR
+/// for a tiled buffer reads it as rows (a scrambled picture); told none, the driver takes it as it made it. Sunshine's
+/// kmsgrab reads it the same way.
+static uint64_t fb_modifier(uint32_t flags, uint64_t modifier) {
+    return flags & DRM_MODE_FB_MODIFIERS ? modifier : DRM_FORMAT_MOD_INVALID;
+}
+
+/// What the driver's list of modifiers for a format (eglQueryDmaBufModifiersEXT, `n` of them) says of `mod`.
+enum { MOD_LISTED, MOD_NOT_LISTED, MOD_NONE_LISTED, MOD_NONE };
+static int modifier_verdict(uint64_t mod, const uint64_t *listed, int n) {
+    if (mod == DRM_FORMAT_MOD_INVALID) return MOD_NONE;
+    if (n <= 0) return MOD_NONE_LISTED;
+    for (int i = 0; i < n; i++) if (listed[i] == mod) return MOD_LISTED;
+    return MOD_NOT_LISTED;
+}
+
+/// Why the last scanout buffer did not import ("" while they do): the words luch-kms ends with when none does for a
+/// while (a driver that takes none of them would otherwise leave the receiver with no picture and no reason).
+static char import_why[384];
+
+/// Records (and says once, not for every frame) why EGL would not take a buffer of `fourcc` with modifier `mod`.
+static void import_refused(EGLDisplay d, uint32_t fourcc, uint64_t mod, EGLint err) {
+    static const char *said[] = {
+        "the driver lists this modifier for the format", "the driver does not list this modifier for the format",
+        "the driver lists no modifiers for the format", "a buffer made without a modifier",
+    };
+    uint64_t listed[128]; EGLBoolean external[128]; EGLint n = 0;
+    PFNEGLQUERYDMABUFMODIFIERSEXTPROC query = (PFNEGLQUERYDMABUFMODIFIERSEXTPROC)eglGetProcAddress("eglQueryDmaBufModifiersEXT");
+    if (!query || !query(d, (EGLint)fourcc, 128, (EGLuint64KHR *)listed, external, &n)) n = 0;
+    int v = modifier_verdict(mod, listed, n), external_only = 0;
+    for (int i = 0; v == MOD_LISTED && i < n; i++) if (listed[i] == mod) external_only = external[i];
+    char was[sizeof import_why];
+    memcpy(was, import_why, sizeof was);
+    snprintf(import_why, sizeof import_why, "EGL takes no %.4s buffer with modifier 0x%llx (EGL error 0x%x; %s%s)",
+             (const char *)&fourcc, (unsigned long long)mod, err, said[v], external_only ? ", external only" : "");
+    if (strcmp(was, import_why)) fprintf(stderr, "luch-kms: %s\n", import_why);
+}
+
+/// EGLImage over one layer of a DMA-BUF (up to 4 planes, one fd).
+static EGLImage egl_import(EGLDisplay d, int fd, uint32_t fourcc, int w, int h, uint64_t mod, int nplanes,
+                           const uint32_t *offsets, const uint32_t *pitches) {
+    EGLAttrib a[64];
+    import_attrs(a, fd, fourcc, w, h, mod, nplanes, offsets, pitches);
     EGLImage img = eglCreateImage(d, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, NULL, a);
-    if (img == EGL_NO_IMAGE) fprintf(stderr, "luch-kms: eglCreateImage(%.4s mod 0x%llx) failed: 0x%x\n", (char *)&fourcc, (unsigned long long)mod, eglGetError());
+    if (img == EGL_NO_IMAGE) import_refused(d, fourcc, mod, eglGetError());
     return img;
 }
 
@@ -394,20 +445,49 @@ static Target *target_for(EGLDisplay d, AVFrame *f, int W, int H) {
     return t;
 }
 
+/// How glReadPixels reads a plane of `channels` (1: the Y plane's R8, 2: the UV plane's RG8), given the pair the
+/// driver names for it (GL_IMPLEMENTATION_COLOR_READ_FORMAT and _TYPE): GL_RED or GL_RG bytes where it names that pair
+/// (Mesa does), else RGBA bytes, the one pair GLES 3 promises everywhere. `*bpp`: the bytes a pixel takes.
+static int read_format(int channels, int impl_format, int impl_type, int *bpp) {
+    int own = channels == 1 ? GL_RED : GL_RG;
+    if (impl_format == own && impl_type == GL_UNSIGNED_BYTE) { *bpp = channels; return own; }
+    *bpp = 4;
+    return GL_RGBA;
+}
+
+/// The converted planes into `f` (YUV420P) for an encoder that takes the picture in memory (the CPU's, NVENC).
 static void read_software_frame(Target *t, AVFrame *f, int W, int H) {
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
-    static uint8_t *y_plane, *uv;
-    if (!y_plane) { y_plane = malloc((size_t)W * H); uv = malloc((size_t)W * H / 2); }
-    glBindFramebuffer(GL_FRAMEBUFFER, t->fbo[0]);
-    glReadBuffer(GL_COLOR_ATTACHMENT0);
-    glReadPixels(0, 0, W, H, GL_RED, GL_UNSIGNED_BYTE, y_plane);
-    for (int y = 0; y < H; y++)
-        memcpy(f->data[0] + (size_t)y * f->linesize[0], y_plane + (size_t)y * W, W);
-    glBindFramebuffer(GL_FRAMEBUFFER, t->fbo[1]);
-    glReadPixels(0, 0, W / 2, H / 2, GL_RG, GL_UNSIGNED_BYTE, uv);
-    for (int y = 0; y < H / 2; y++) for (int x = 0; x < W / 2; x++) {
-        f->data[1][(size_t)y * f->linesize[1] + x] = uv[(size_t)y * W + 2 * x];
-        f->data[2][(size_t)y * f->linesize[2] + x] = uv[(size_t)y * W + 2 * x + 1];
+    static uint8_t *buf;
+    static int fmt[2], bpp[2];
+    if (!buf && !(buf = malloc((size_t)W * H * 4))) DIE("out of memory");
+    for (int l = 0; l < 2; l++) {
+        int w = l ? W / 2 : W, h = l ? H / 2 : H;
+        glBindFramebuffer(GL_FRAMEBUFFER, t->fbo[l]);
+        glReadBuffer(GL_COLOR_ATTACHMENT0);
+        if (!fmt[l]) {
+            GLint impl_format = 0, impl_type = 0;
+            glGetIntegerv(GL_IMPLEMENTATION_COLOR_READ_FORMAT, &impl_format);
+            glGetIntegerv(GL_IMPLEMENTATION_COLOR_READ_TYPE, &impl_type);
+            fmt[l] = read_format(l + 1, impl_format, impl_type, &bpp[l]);
+            if (bpp[l] == 4) fprintf(stderr, "luch-kms: plane %d read back as RGBA (the driver reads it as 0x%x/0x%x)\n", l, impl_format, impl_type);
+        }
+        for (int i = 0; i < 8 && glGetError() != GL_NO_ERROR; i++) {} // earlier errors are not this read's
+        glReadPixels(0, 0, w, h, fmt[l], GL_UNSIGNED_BYTE, buf);
+        GLenum e = glGetError();
+        if (e != GL_NO_ERROR)
+            DIE("cannot read the converted picture back from the GPU (glReadPixels error 0x%x, plane %d as 0x%x; GL_RENDERER %s)", e, l,
+                fmt[l], (const char *)glGetString(GL_RENDERER));
+        const int b = bpp[l];
+        for (int y = 0; y < h; y++) {
+            const uint8_t *row = buf + (size_t)y * w * b;
+            if (!l && b == 1) { memcpy(f->data[0] + (size_t)y * f->linesize[0], row, w); continue; }
+            for (int x = 0; x < w; x++) {
+                if (!l) { f->data[0][(size_t)y * f->linesize[0] + x] = row[(size_t)x * b]; continue; }
+                f->data[1][(size_t)y * f->linesize[1] + x] = row[(size_t)x * b];
+                f->data[2][(size_t)y * f->linesize[2] + x] = row[(size_t)x * b + 1];
+            }
+        }
     }
 }
 
@@ -418,9 +498,14 @@ static Source *source_for(Cache *cache, EGLDisplay d, int card, uint32_t fb_id, 
     drmModeFB2 *fb = drmModeGetFB2(card, fb_id);
     if (!fb || !fb->handles[0]) { if (fb) drmModeFreeFB2(fb); return NULL; }
     int fd = -1;
-    drmPrimeHandleToFD(card, fb->handles[0], DRM_CLOEXEC | DRM_RDWR, &fd);
+    int exported = drmPrimeHandleToFD(card, fb->handles[0], DRM_CLOEXEC | DRM_RDWR, &fd) == 0 && fd >= 0 ? 0 : errno ? errno : EIO;
     for (int i = 0; i < 4; i++) if (fb->handles[i] && (i == 0 || fb->handles[i] != fb->handles[0])) {
         struct drm_gem_close gc = { .handle = fb->handles[i] }; drmIoctl(card, DRM_IOCTL_GEM_CLOSE, &gc);
+    }
+    if (exported) {
+        snprintf(import_why, sizeof import_why, "the driver gives no DMA-BUF of the screen's buffer (%s)", strerror(exported));
+        drmModeFreeFB2(fb);
+        return NULL;
     }
     struct stat st;
     ino_t ino = (fd >= 0 && fstat(fd, &st) == 0) ? st.st_ino : 0;
@@ -429,7 +514,8 @@ static Source *source_for(Cache *cache, EGLDisplay d, int card, uint32_t fb_id, 
         *w = sources[i].w; *h = sources[i].h; return &sources[i];
     }
     int np = 0; while (np < 4 && fb->handles[np]) np++;
-    EGLImage img = egl_import(d, fd, fb->pixel_format, fb->width, fb->height, fb->modifier, np, fb->offsets, fb->pitches);
+    EGLImage img = egl_import(d, fd, fb->pixel_format, fb->width, fb->height, fb_modifier(fb->flags, fb->modifier), np,
+                              fb->offsets, fb->pitches);
     *w = fb->width; *h = fb->height;
     drmModeFreeFB2(fb);
     if (img == EGL_NO_IMAGE) { close(fd); return NULL; }
@@ -588,6 +674,40 @@ static int read_layers(int fd, uint32_t crtc, const Plane *planes, int n, const 
     return count;
 }
 
+/// luch-kms' words when no display shows a picture, from the driver of a card (`driver`, as drmGetVersion names it) and
+/// NVIDIA's kernel modesetting switch (`modeset`, /sys/module/nvidia_drm/parameters/modeset). NVIDIA's driver without
+/// modesetting (nvidia-drm.modeset=0, its default before driver 560) gives KMS no planes at all: that is no screen
+/// that is off (luchd keeps quiet about one), and it is said with the way out.
+static void no_screen_words(const char *driver, const char *modeset, char *out, size_t n) {
+    if (driver && !strcmp(driver, "nvidia-drm") && modeset && (modeset[0] == 'N' || modeset[0] == '0'))
+        snprintf(out, n, "NVIDIA's driver runs without kernel modesetting (nvidia-drm.modeset=0), so the fast mode cannot "
+                         "see the screen: add nvidia-drm.modeset=1 to the kernel's command line and restart, or choose "
+                         "another mode");
+    else
+        snprintf(out, n, "the screen is off or asleep: no display shows a picture now");
+}
+
+/// no_screen_words for this computer: NVIDIA's words when a card is NVIDIA's and its modesetting is off.
+static void say_no_screen(const char *card_path) __attribute__((noreturn));
+static void say_no_screen(const char *card_path) {
+    char driver[32] = "", modeset[8] = "", words[384];
+    for (int i = 0; i < 8 && !driver[0]; i++) {
+        char probe[32];
+        snprintf(probe, sizeof probe, "/dev/dri/card%d", i);
+        if (card_path && i) break;
+        int fd = open(card_path ? card_path : probe, O_RDWR | O_CLOEXEC);
+        if (fd < 0) continue;
+        drmVersionPtr v = drmGetVersion(fd);
+        if (v && v->name && !strcmp(v->name, "nvidia-drm")) snprintf(driver, sizeof driver, "%s", v->name);
+        if (v) drmFreeVersion(v);
+        close(fd);
+    }
+    FILE *m = driver[0] ? fopen("/sys/module/nvidia_drm/parameters/modeset", "r") : NULL;
+    if (m) { if (!fgets(modeset, sizeof modeset, m)) modeset[0] = 0; fclose(m); }
+    no_screen_words(driver, modeset, words, sizeof words);
+    DIE("%s", words);
+}
+
 /// The size of the picture `crtc` drives now; left as it was while the display is off.
 static void read_mode(int fd, uint32_t crtc, int *w, int *h) {
     drmModeCrtc *m = drmModeGetCrtc(fd, crtc);
@@ -677,11 +797,52 @@ static void encoder_settings(AVCodecContext *c, int W, int H, int FPS, int KBPS)
     c->compression_level = 7;
 }
 
-// The encoder: VA-API first, the GL passes render straight into its surfaces. For H.264 any step of it may fail (no VA
-// driver, NVIDIA's decode-only one, an encoder that will not open): then the CPU encodes, and only then are the converted
-// planes read back from the GPU. `cpu` asks for the CPU at once (H.264: luchd's last rung, after the GPU's refused). AV1
-// and HEVC have no such fallback: luchd offers them only when it opened them, and steps down the ladder when they refuse
-// here. -1 with the words in `why` when no encoder opens; `*codec_name` becomes the one that did.
+/// The NVENC encoder of a VA-API encoder's codec (h264_vaapi: h264_nvenc), NULL for none.
+static const char *nvenc_name(const char *vaapi) {
+    return !strcmp(vaapi, "h264_vaapi") ? "h264_nvenc" : !strcmp(vaapi, "hevc_vaapi") ? "hevc_nvenc"
+         : !strcmp(vaapi, "av1_vaapi") ? "av1_nvenc" : NULL;
+}
+
+/// NVENC (`name`: h264_nvenc, hevc_nvenc, av1_nvenc) opened as luch-kms' other encoders are (encoder_settings), for
+/// pictures in memory (YUV420P, read back from the GPU): FFmpeg loads NVIDIA's libraries when it opens, so an FFmpeg built
+/// with NVENC opens it only on a computer with NVIDIA's driver and a GPU that encodes the codec. Its fastest preset,
+/// tuned for the lowest latency, CBR, a packet for every picture at once, an IDR for a picture asked to be a keyframe.
+/// 0, or -1 with the words in `why`.
+static int open_nvenc(const char *name, int W, int H, int FPS, int KBPS, const char *profile, AVCodecContext **out,
+                      char *why, size_t n) {
+    const AVCodec *codec = avcodec_find_encoder_by_name(name);
+    if (!codec) { snprintf(why, n, "%s not available (FFmpeg built without it)", name); return -1; }
+    AVCodecContext *c = avcodec_alloc_context3(codec);
+    encoder_settings(c, W, H, FPS, KBPS);
+    c->pix_fmt = AV_PIX_FMT_YUV420P;
+    AVDictionary *o = NULL;
+    av_dict_set(&o, "preset", "p1", 0);
+    av_dict_set(&o, "tune", "ull", 0);
+    av_dict_set(&o, "rc", "cbr", 0);
+    av_dict_set(&o, "zerolatency", "1", 0);
+    av_dict_set(&o, "delay", "0", 0);
+    av_dict_set(&o, "forced-idr", "1", 0);
+    // NVENC's H.264 has no constrained baseline by that name: its baseline is that.
+    if (profile) av_dict_set(&o, "profile", !strcmp(profile, "constrained_baseline") ? "baseline" : profile, 0);
+    int r = avcodec_open2(c, codec, &o);
+    av_dict_free(&o);
+    if (r < 0) {
+        char err[128];
+        av_strerror(r, err, sizeof err);
+        snprintf(why, n, "%s: %s", name, err);
+        avcodec_free_context(&c);
+        return -1;
+    }
+    *out = c;
+    return 0;
+}
+
+// The encoder: VA-API first, the GL passes render straight into its surfaces. Any step of it may fail (no VA driver,
+// NVIDIA's decode-only one, an encoder that will not open): then NVENC, where FFmpeg has it and NVIDIA's driver opens it,
+// and for H.264 then the CPU; for those two the converted planes are read back from the GPU (`*software`). `cpu` asks
+// for the CPU at once (H.264: luchd's last rung, after the GPU's refused). AV1 and HEVC have no CPU fallback: luchd
+// offers them only when it opened them, and steps down the ladder when they refuse here. -1 with the words in `why`
+// when no encoder opens; `*codec_name` becomes the one that did.
 static int open_encoder(const char *render, const char **codec_name, int cpu, int W, int H, int FPS, int KBPS,
                         const char *profile, AVCodecContext **out, AVBufferRef **out_pool, int *software, char *why,
                         size_t n) {
@@ -704,15 +865,11 @@ static int open_encoder(const char *render, const char **codec_name, int cpu, in
         pf->format = AV_PIX_FMT_VAAPI; pf->sw_format = AV_PIX_FMT_NV12; pf->width = W; pf->height = H; pf->initial_pool_size = 6;
         if ((r = av_hwframe_ctx_init(pool)) < 0) failed = "surface pool";
     }
+    int missing = 0;
     if (!failed) {
         const AVCodec *codec = avcodec_find_encoder_by_name(*codec_name);
         if (!codec) {
-            r = AVERROR_ENCODER_NOT_FOUND; failed = *codec_name;
-            if (!h264) {
-                snprintf(why, n, "%s not available (FFmpeg too old or built without it)", *codec_name);
-                av_buffer_unref(&pool); av_buffer_unref(&va_dev); av_buffer_unref(&drm_dev);
-                return -1;
-            }
+            r = AVERROR_ENCODER_NOT_FOUND; failed = *codec_name; missing = 1;
         } else {
             c = avcodec_alloc_context3(codec);
             encoder_settings(c, W, H, FPS, KBPS);
@@ -729,17 +886,27 @@ static int open_encoder(const char *render, const char **codec_name, int cpu, in
     if (failed) {
         av_buffer_unref(&pool); av_buffer_unref(&va_dev); av_buffer_unref(&drm_dev);
         av_strerror(r, err, sizeof err);
-        if (!h264) { snprintf(why, n, "%s: %s", failed, err); return -1; }
+        char va_why[192], nv_why[192] = "";
+        if (missing) snprintf(va_why, sizeof va_why, "%s not available (FFmpeg too old or built without it)", failed);
+        else snprintf(va_why, sizeof va_why, "%s: %s", failed, cpu ? "-" : err);
+        const char *nv = cpu ? NULL : nvenc_name(*codec_name);
+        if (nv && open_nvenc(nv, W, H, FPS, KBPS, profile, &c, nv_why, sizeof nv_why) == 0) {
+            fprintf(stderr, "luch-kms: %s; %s instead\n", va_why, nv);
+            *codec_name = nv; *software = 1; *out = c; *out_pool = NULL;
+            return 0;
+        }
+        if (!h264) { snprintf(why, n, "%s%s%s", va_why, nv_why[0] ? "; " : "", nv_why); return -1; }
         *software = 1;
         *codec_name = avcodec_find_encoder_by_name("libx264") ? "libx264" : "libopenh264";
         const AVCodec *codec = avcodec_find_encoder_by_name(*codec_name);
         if (!codec) {
-            snprintf(why, n, "no VA-API H.264 (%s: %s), and this FFmpeg has neither libx264 nor libopenh264", failed,
-                     cpu ? "-" : err);
+            snprintf(why, n, "no GPU H.264 (%s%s%s), and this FFmpeg has neither libx264 nor libopenh264", va_why,
+                     nv_why[0] ? "; " : "", nv_why);
             return -1;
         }
         if (cpu) fprintf(stderr, "luch-kms: H.264 on the CPU (%s), as asked\n", *codec_name);
-        else fprintf(stderr, "luch-kms: %s: %s; H.264 on the CPU (%s) instead\n", failed, err, *codec_name);
+        else fprintf(stderr, "luch-kms: %s%s%s; H.264 on the CPU (%s) instead\n", va_why, nv_why[0] ? "; " : "", nv_why,
+                     *codec_name);
         c = avcodec_alloc_context3(codec);
         encoder_settings(c, W, H, FPS, KBPS);
         c->pix_fmt = AV_PIX_FMT_YUV420P;
@@ -800,8 +967,9 @@ int luch_kms_main(int argc, char **argv) {
         drmModePlaneRes *pr = drmModeGetPlaneResources(card);
         if (pr) { drmModeFreePlaneResources(pr); plane = find_plane(card, &crtc); }
     }
-    // No plane shows a framebuffer: every display is off (asleep, or the lid closed). luchd knows these words.
-    if (!plane) DIE("the screen is off or asleep: no display shows a picture now");
+    // No plane shows a framebuffer: every display is off (asleep, or the lid closed). luchd knows these words. Or NVIDIA's
+    // driver has no modesetting, said so.
+    if (!plane) say_no_screen(card_path);
     // Without CAP_SYS_ADMIN the kernel gives the framebuffer's size but no handle to its buffer: nothing to read.
     {
         drmModePlane *pl = drmModeGetPlane(card, plane);
@@ -866,7 +1034,7 @@ int luch_kms_main(int argc, char **argv) {
         die_encoder("%s", refused);
     fprintf(stderr, "luch-kms: plane %u -> %dx%d %s %d kbps, scale %s, turned %d deg (EGL convert, %s encode)\n", plane, W, H,
             codec_name, KBPS, scale_mode == SCALE_FILL ? "fill" : scale_mode == SCALE_STRETCH ? "stretch" : "fit", turns * 90,
-            software ? "CPU" : "VA");
+            !software ? "VA" : strstr(codec_name, "_nvenc") ? "NVENC" : "CPU");
 
     // The screen: the CRTC of the plane found above, and every plane that can show on it.
     Plane planes[MAX_PLANES];
@@ -893,6 +1061,9 @@ int luch_kms_main(int argc, char **argv) {
     // a quarter frame early for its slot still goes; later slots do not pile up (as luchd's Pacer).
     const int64_t slot_us = max_fps > 0 ? 1000000 / max_fps : 0;
     int64_t due_us = 0;
+    // Since when the screen shows buffers of which none imports (0: they do). A driver that takes none of them would
+    // otherwise leave the receiver with no picture and luchd with no reason.
+    int64_t unread_since = 0;
 
     for (;;) {
         // Control: 'k' = IDR, EOF = quit. The 1 ms poll is also the flip-detection tick.
@@ -956,7 +1127,15 @@ int luch_kms_main(int argc, char **argv) {
             how[2 * shown] = opacity; how[2 * shown + 1] = mode;
             sources[shown++] = s;
         }
-        if (!shown) continue;
+        if (!shown) {
+            if (!unread_since) unread_since = t0;
+            else if (t0 - unread_since > 3000000)
+                DIE("cannot read the screen's picture: %s (EGL %s %s, GL_RENDERER %s)",
+                    import_why[0] ? import_why : "its buffers do not import", eglQueryString(egl, EGL_VENDOR),
+                    eglQueryString(egl, EGL_VERSION), (const char *)glGetString(GL_RENDERER));
+            continue;
+        }
+        unread_since = 0;
         if (shown != last_count) {
             fprintf(stderr, "luch-kms: %d plane(s) on the screen\n", shown);
             last_count = shown;
@@ -1053,4 +1232,28 @@ int luch_kms_encoder_refusal(const char *render, const char *codec, int cpu, cha
     if (open_encoder(render, &codec, cpu, 256, 144, 60, 1000, NULL, &c, &pool, &software, why, n) < 0) return 1;
     avcodec_free_context(&c); av_buffer_unref(&pool);
     return 0;
+}
+
+// ---------- for the tests ----------
+
+// The attributes egl_import gives eglCreateImage (EGL_NONE last) in `out` (room for `cap`, at least 64); returns
+// how many.
+int luch_kms_import_attrs(int fd, uint32_t fourcc, int w, int h, uint64_t mod, int nplanes, const uint32_t *offsets,
+                          const uint32_t *pitches, intptr_t *out, int cap) {
+    EGLAttrib a[64];
+    int n = import_attrs(a, fd, fourcc, w, h, mod, nplanes, offsets, pitches);
+    for (int i = 0; i < n && i < cap; i++) out[i] = (intptr_t)a[i];
+    return n;
+}
+
+// Whether this FFmpeg has the encoder `name`.
+int luch_kms_has_encoder(const char *name) { return avcodec_find_encoder_by_name(name) != NULL; }
+
+uint64_t luch_kms_fb_modifier(uint32_t flags, uint64_t modifier) { return fb_modifier(flags, modifier); }
+int luch_kms_read_format(int channels, int impl_format, int impl_type, int *bpp) {
+    return read_format(channels, impl_format, impl_type, bpp);
+}
+int luch_kms_modifier_verdict(uint64_t mod, const uint64_t *listed, int n) { return modifier_verdict(mod, listed, n); }
+void luch_kms_no_screen_words(const char *driver, const char *modeset, char *out, size_t n) {
+    no_screen_words(driver, modeset, out, n);
 }
