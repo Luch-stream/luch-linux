@@ -257,15 +257,26 @@ async def _download():
 
 
 async def _download_into(work):
+    """The SHA-256 the first source that answers publishes (GitHub; ALS only when GitHub cannot be reached), then only
+    the luch.flatpak with that SHA-256, from whichever source has it: a source behind the other is never taken."""
     async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=_ssl_context())) as http:
+        want = None
         for base in RELEASES:
             try:
                 async with http.get(f"{base}/luch.flatpak.sha256", timeout=aiohttp.ClientTimeout(total=20)) as r:
                     r.raise_for_status()
                     # a few bytes are all a SHA-256 needs: no more of the answer is read, whatever its size
-                    want = ((await r.content.read(4096)).decode("ascii", "replace").split() or [""])[0]
-                if not re.fullmatch(r"[0-9a-f]{64}", want):
-                    raise RuntimeError("no SHA-256 published")
+                    w = ((await r.content.read(4096)).decode("ascii", "replace").split() or [""])[0]
+                if re.fullmatch(r"[0-9a-f]{64}", w):
+                    want = w
+                    break
+                decky.logger.warning(f"{base}: no SHA-256 published")
+            except Exception as e:
+                decky.logger.warning(f"{base}: {e}")
+        if want is None:
+            raise RuntimeError("no source publishes a SHA-256")
+        for base in RELEASES:
+            try:
                 path = os.path.join(work, "luch.flatpak")
                 h = hashlib.sha256()
                 async with http.get(f"{base}/luch.flatpak", timeout=aiohttp.ClientTimeout(total=300)) as r:
@@ -282,7 +293,7 @@ async def _download_into(work):
                 if h.hexdigest() == want:
                     os.chmod(path, 0o644)
                     return path, want
-                decky.logger.warning(f"{base}: the hash does not match")
+                decky.logger.warning(f"{base}: luch.flatpak is not the published release")
             except Exception as e:
                 decky.logger.warning(f"{base}: {e}")
     raise RuntimeError("download")

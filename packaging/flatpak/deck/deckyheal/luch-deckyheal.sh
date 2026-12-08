@@ -91,17 +91,26 @@ hex64() { case $1 in *[!0-9a-f]*) return 1 ;; esac; [ ${#1} = 64 ]; }
 bootstrap() {
     local T base want got sha='' rel S rc=1
     T=$(mktemp -d) || return 1
+    # The SHA-256 published by the first source that answers (GitHub, ALS only when GitHub cannot be reached), then
+    # only the luch.flatpak with that SHA-256, from whichever source has it: a source behind is never taken.
+    want=
     for base in $RELEASES; do
-        rm -f "$T/luch.flatpak" "$T/sum"
-        if curl -fsSL --proto =https --proto-redir =https --max-filesize 4096 -m 30 -o "$T/sum" "$base/luch.flatpak.sha256" &&
-            curl -fsSL --proto =https --proto-redir =https --max-filesize 268435456 -m 300 -o "$T/luch.flatpak" "$base/luch.flatpak"; then
-            want=$(cut -d' ' -f1 "$T/sum"); got=$(sha256sum <"$T/luch.flatpak" | cut -d' ' -f1)
-            if hex64 "$want" && [ "$got" = "$want" ]; then sha=$got; break; fi
-            say "$base: luch.flatpak does not match its SHA-256"
+        want=$(curl -fsSL --proto =https --proto-redir =https --max-filesize 4096 -m 30 "$base/luch.flatpak.sha256" 2>/dev/null |
+            head -c 4096 | cut -d' ' -f1)
+        hex64 "$want" && break
+        want=
+    done
+    for base in $RELEASES; do
+        [ -n "$want" ] || break
+        rm -f "$T/luch.flatpak"
+        if curl -fsSL --proto =https --proto-redir =https --max-filesize 268435456 -m 300 -o "$T/luch.flatpak" "$base/luch.flatpak"; then
+            got=$(sha256sum <"$T/luch.flatpak" | cut -d' ' -f1)
+            if [ "$got" = "$want" ]; then sha=$got; break; fi
+            say "$base: luch.flatpak is not the published release"
         fi
     done
     if [ -z "$sha" ]; then
-        say "no source gave luch.flatpak with a matching SHA-256"
+        say "no source gave the published luch.flatpak"
     elif FLATPAK_USER_DIR="$T/fp" flatpak install --user --no-deps --noninteractive -y "$T/luch.flatpak" 2>&1 &&
         rel=$(FLATPAK_USER_DIR="$T/fp" flatpak info --user -c toxblh.luch.Luch) && hex64 "$rel"; then
         S=$T/fp/app/toxblh.luch.Luch/current/active/files/share/luch
@@ -168,7 +177,7 @@ fi
 running=$(as_user flatpak ps --columns=child-pid,commit 2>/dev/null | while read -r pid commit; do
     tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q -- '-- luchd' && echo "$commit"; done | head -n1)
 if [ -n "$installed" ] && [ -n "$running" ] && [ "${installed#"$running"}" = "$installed" ]; then
-    if showing; then say "luchd runs an older Flatpak; a show is running, restarting it at the next check"
+    if postpone; then say "luchd runs an older Flatpak; a show is running, restarting it at the next check"
     else say "luchd runs an older Flatpak, restarting it"; as_user systemctl --user restart luchd-flatpak.service || true; fi
 fi
 

@@ -114,18 +114,27 @@ ROOT_SCRIPT="
     id -u -- \"\$user\" >/dev/null
     T=\$(mktemp -d)
     trap 'rm -rf \"\$T\"' EXIT
-    sha=
+    # the SHA-256 the first source that answers publishes (GitHub; ALS when GitHub cannot be reached), then only the
+    # luch.flatpak with it, from whichever source has it: a source behind the other is never taken
+    sha= want=
     for base in $RELEASES; do
-        rm -f \"\$T/luch.flatpak\" \"\$T/sum\"
-        if curl -fsSL --proto =https --proto-redir =https -m 30 --max-filesize 4096 -o \"\$T/sum\" \"\$base/luch.flatpak.sha256\" &&
-            curl -fsSL --proto =https --proto-redir =https -m 300 --max-filesize 268435456 -o \"\$T/luch.flatpak\" \"\$base/luch.flatpak\"; then
-            want=\$(cut -d' ' -f1 \"\$T/sum\"); got=\$(sha256sum < \"\$T/luch.flatpak\" | cut -d' ' -f1)
+        if curl -fsSL --proto =https --proto-redir =https -m 30 --max-filesize 4096 -o \"\$T/sum\" \"\$base/luch.flatpak.sha256\"; then
+            want=\$(head -c 4096 \"\$T/sum\" | cut -d' ' -f1)
             case \$want in *[!0-9a-f]*) want= ;; esac
-            if [ \${#want} = 64 ] && [ \"\$got\" = \"\$want\" ]; then sha=\$got; break; fi
-            echo \"luch-setup: \$base: luch.flatpak does not match its SHA-256\" >&2
+            [ \${#want} = 64 ] && break
+            want=
         fi
     done
-    [ -n \"\$sha\" ] || { echo 'luch-setup: no source gave luch.flatpak with a matching SHA-256' >&2; exit 1; }
+    [ -n \"\$want\" ] || { echo 'luch-setup: no source publishes a SHA-256 for luch.flatpak' >&2; exit 1; }
+    for base in $RELEASES; do
+        rm -f \"\$T/luch.flatpak\"
+        if curl -fsSL --proto =https --proto-redir =https -m 300 --max-filesize 268435456 -o \"\$T/luch.flatpak\" \"\$base/luch.flatpak\"; then
+            got=\$(sha256sum < \"\$T/luch.flatpak\" | cut -d' ' -f1)
+            if [ \"\$got\" = \"\$want\" ]; then sha=\$got; break; fi
+            echo \"luch-setup: \$base: luch.flatpak is not the published release\" >&2
+        fi
+    done
+    [ -n \"\$sha\" ] || { echo 'luch-setup: no source gave the published luch.flatpak' >&2; exit 1; }
     FLATPAK_USER_DIR=\"\$T/fp\" flatpak install --user --no-deps --noninteractive -y \"\$T/luch.flatpak\" >&2
     commit=\$(FLATPAK_USER_DIR=\"\$T/fp\" flatpak info --user -c $APP)
     S=\"\$T/fp/app/$APP/current/active/files/share/luch\"
