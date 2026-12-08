@@ -113,7 +113,7 @@ impl Levels {
         }
     }
 
-    /// Nothing to show: no volume and no battery.
+    /// Nothing known: no volume and no battery. A full battery alone is known but shows nothing (`text` is empty).
     pub fn is_empty(&self) -> bool {
         self.volume.is_none() && self.battery.is_none()
     }
@@ -125,13 +125,13 @@ impl Levels {
 
     /// The text next to the TV's name: `🔊 35%` (`🔇` when muted), then the battery (`🔌` on the cable, `🪫` at
     /// 20% or less, else `🔋`), ` · ` between; empty when there is nothing to show. Without `low_glyph` (a system
-    /// with no 🪫, U+1FAAB) a low battery reads `🔋 15% !`.
+    /// with no 🪫, U+1FAAB) a low battery reads `🔋 15% !`. A full battery (100%) is not shown.
     pub fn text_with(&self, low_glyph: bool) -> String {
         let mut parts = Vec::new();
         if let Some(v) = self.volume {
             parts.push(format!("{} {v}%", if self.muted { "🔇" } else { "🔊" }));
         }
-        if let Some(b) = self.battery {
+        if let Some(b) = self.battery.filter(|&b| b < 100) {
             parts.push(if self.charging {
                 format!("🔌 {b}%")
             } else if b > LOW {

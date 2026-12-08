@@ -137,7 +137,7 @@ this TV, best first, as `{"kind","id","can","control_ms"}`: what each would do w
 the network adds `"via": "mice"`), and
 `levels` once the TV told its volume or battery (PROTOCOL.md 4e, `RefreshLevels`): `{"text": "🔊 35% · 🔋 80%",
 "volume": 35, "muted": false, "battery": 80, "charging": false}`, the numbers it has (no `volume` from a TV that keeps
-it in its amplifier, no `battery` without one), `text` as every Luch sender shows it next to the TV's name; and
+it in its amplifier, no `battery` without one), `text` as every Luch sender shows it next to the TV's name (no battery in it at 100%, so it may be empty); and
 `"screen": false` on a device without a screen (a HomePod, an AirPort, an AirPlay speaker: its `can` has no
 `mirror`, `media` or `photo`; TVs have no `screen` field). `Mirror` with a way's own id from `transports` uses that
 way when it mirrors (a Cast or Luch TV that is a Miracast sink too). The apps show each way with its icon and a line
@@ -744,7 +744,7 @@ start (`~/.config/luch/restore-banners`). Saved in `~/.config/luch/quiet`.
 
 "Watch the TV's heat": a mirroring start asks the receiver for its heat badge over the picture
 (`"watch_device":true`, PROTOCOL.md in luch-android, section 5). Off, a hot receiver shows nothing; it reports its
-battery and heat in `Stats` either way, and its battery next to its name (`Devices` `levels`) does not depend on it.
+battery and heat in `Stats` either way, and its battery next to its name (`Devices` `levels`, shown below 100%) does not depend on it.
 Applies from the next start. Saved in `~/.config/luch/watch-device`.
 
 ### `Update` (`s`, read), `UpdateCheck` (`b`, read/write, default `true`), `CheckUpdate() → s`, `InstallUpdate() → s`

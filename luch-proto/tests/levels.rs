@@ -52,7 +52,7 @@ fn every_row_of_the_table_reads_the_same() {
                 l.text_with(false)
             ));
         }
-        if l.is_empty() != text.is_empty() {
+        if l.is_empty() && !text.is_empty() {
             wrong.push(format!("{name}: is_empty {}", l.is_empty()));
         }
     }
