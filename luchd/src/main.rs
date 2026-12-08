@@ -4073,14 +4073,18 @@ async fn run_channel(
     reader.abort();
     let _ = wr.shutdown().await;
     eprintln!("[luchd] {name}: channel closed ({why})");
-    {
+    let waited = {
         let mut s = st.lock().await;
         s.conns.remove(&id);
         s.casters.stop(&id);
         s.playing.remove(&id);
         s.stills.remove(&id);
         s.secure.remove(&id);
-        s.waiting.remove(&id);
+        s.waiting.remove(&id)
+    };
+    // A show that waited for the TV's screen waits no more: its note goes too.
+    if let Some(w) = waited {
+        close_note(&conn, w.note).await;
     }
     changed(&conn).await;
 }
@@ -8001,6 +8005,38 @@ mod tests {
             "{:?}",
             notes_of("TV cancel")
         );
+    }
+
+    /// The channel closes while a show waits (the TV went off, the network dropped): the waiting note goes with it.
+    #[tokio::test]
+    async fn a_closed_channel_takes_the_waiting_note_away() {
+        let st = Shared::default();
+        let (mut tv, mut seen, _bus) = channel_to("TV gone", &st).await;
+        tv_says(
+            &mut tv,
+            json!({"t": "error", "code": "screen_not_shown", "for": "media"}),
+        )
+        .await;
+        heard(&mut seen).await;
+        assert!(st.lock().await.waiting.contains_key("rx"));
+        assert_eq!(notes_of("TV gone").len(), 1);
+        drop(tv);
+        timeout(Duration::from_secs(5), async {
+            while st.lock().await.conns.contains_key("rx")
+                || st.lock().await.waiting.contains_key("rx")
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the channel closed");
+        timeout(Duration::from_secs(5), async {
+            while !notes_of("TV gone")[0].1 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the waiting note is taken away");
     }
 
     /// MediaState says a photo, a document or an app waits too (luchctl cast reads it for any kind).
