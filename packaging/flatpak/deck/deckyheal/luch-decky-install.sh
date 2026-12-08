@@ -6,30 +6,46 @@
 set -u
 ORDER=${LUCH_DECKY_ORDER:-"als github"}
 ALS=${LUCH_DECKY_ALS:-https://altlinux.space/plafonlinux/decky-loader}
-GH=https://github.com/SteamDeckHomebrew/decky-loader
 case "$(uname -m)" in aarch64 | arm64) ASSET=PluginLoader-arm64 ;; *) ASSET=PluginLoader ;; esac
 say() { echo "luch-decky: $*" >&2; }
 
-# release <source> -> "tag url", from the release list of that source
+CURL="curl -fsSL --proto =https --proto-redir =https"
+hex64() { case $1 in *[!0-9a-f]*) return 1 ;; esac; [ ${#1} = 64 ]; }
+
+# release <source> -> "tag url sha256", from the release list of that source; the SHA-256 is the asset's digest as the
+# source publishes it (GitHub does), "-" when it gives none
 release() {
     local api
     case $1 in
         als) api="${ALS/\/\/altlinux.space\//\/\/altlinux.space\/api\/v1\/repos\/}/releases?limit=10" ;;
         github) api=https://api.github.com/repos/SteamDeckHomebrew/decky-loader/releases ;;
     esac
-    local j; j=$(curl -fsSL -m 15 "$api") || return 1
-    python3 -c '
+    local j; j=$($CURL -m 15 "$api") || return 1
+    python3 -I -c '
 import json, sys
 for r in json.load(sys.stdin):
     if r.get("prerelease") or r.get("draft"): continue
     for a in r.get("assets", []):
         if a["name"] == sys.argv[1]:
-            print(r["tag_name"], a["browser_download_url"]); sys.exit(0)
+            d = a.get("digest") or ""
+            print(r["tag_name"], a["browser_download_url"], d[7:] if d.startswith("sha256:") else "-"); sys.exit(0)
 sys.exit(1)' "$ASSET" <<< "$j"
 }
+# gh_digest TAG -> the SHA-256 GitHub publishes for this asset of Decky's release TAG (for a mirror that gives none)
+gh_digest() {
+    $CURL -m 15 "https://api.github.com/repos/SteamDeckHomebrew/decky-loader/releases/tags/$1" | python3 -I -c '
+import json, sys
+j = json.load(sys.stdin)
+for r in (j if isinstance(j, list) else [j]):
+    if r.get("tag_name") != sys.argv[2]: continue
+    for a in r.get("assets", []):
+        if a["name"] == sys.argv[1] and str(a.get("digest", "")).startswith("sha256:"):
+            print(a["digest"][7:]); sys.exit(0)
+sys.exit(1)' "$ASSET" "$1"
+}
 
-# Decky's release unit, as Decky publishes it: what is written when no source gives it (never the copy in the user's
-# folder, which root would then run).
+# Decky's release unit, as Decky publishes it (dist/plugin_loader-release.service), written from here: never downloaded
+# (root would run what it says) and never the copy in the user's folder.
 unit_template() {
     cat <<'UNIT'
 [Unit]
@@ -54,21 +70,21 @@ UNIT
 # put in its way.
 as_user() { runuser -u "$LUCH_USER" -- "$@"; }
 
-# unit <source> -> the release unit file of Decky, from that source
-unit_url() { case $1 in als) echo "$ALS/raw/branch/main/dist/plugin_loader-release.service" ;;
-                        github) echo "https://raw.githubusercontent.com/SteamDeckHomebrew/decky-loader/main/dist/plugin_loader-release.service" ;; esac; }
-
 for src in $ORDER; do
     rel=$(release "$src") || { say "$src: no release found, trying the next source"; continue; }
-    tag=${rel%% *}; url=${rel#* }
+    read -r tag url sha <<<"$rel"
     [ "${1:-}" = latest ] && { echo "$tag"; exit 0; }
 
     HOME_DIR=$(getent passwd "$LUCH_USER" | cut -d: -f6); HB=$HOME_DIR/homebrew
     tmp=$(mktemp -d)
     say "$src: downloading Decky Loader $tag"
-    curl -fL -m 300 -o "$tmp/PluginLoader" "$url" || { say "$src: download failed, trying the next source"; rm -rf "$tmp"; continue; }
-    curl -fsSL -m 30 -o "$tmp/unit" "$(unit_url "$src")" && grep -q '^ExecStart=${HOMEBREW_FOLDER}/services/PluginLoader$' "$tmp/unit" ||
-        unit_template > "$tmp/unit"
+    # Root runs this binary: only with the SHA-256 Decky's release publishes for it (GitHub's, for a mirror without one).
+    hex64 "$sha" || sha=$(gh_digest "$tag") || sha=
+    hex64 "$sha" || { say "$src: no SHA-256 published for Decky Loader $tag, not installed"; rm -rf "$tmp"; continue; }
+    $CURL -m 300 -o "$tmp/PluginLoader" "$url" || { say "$src: download failed, trying the next source"; rm -rf "$tmp"; continue; }
+    got=$(sha256sum <"$tmp/PluginLoader" | cut -d' ' -f1)
+    [ "$got" = "$sha" ] || { say "$src: Decky Loader $tag does not match its SHA-256, trying the next source"; rm -rf "$tmp"; continue; }
+    unit_template >"$tmp/unit"
 
     systemctl stop plugin_loader 2>/dev/null
     # The layout Decky's own installer leaves: ~/homebrew and its folders the user's. Everything there is done as the
