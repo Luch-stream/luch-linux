@@ -46,7 +46,7 @@ fn rss_mb() -> f64 {
 /// A second of 1080p60 H.264 that does not compress (noise): about 30 KB a frame, as a busy screen.
 fn picture() -> Vec<(Vec<u8>, bool)> {
     let p = gst::parse::launch(
-        "videotestsrc pattern=snow num-buffers=60 ! video/x-raw,width=1920,height=1080,framerate=60/1 ! \
+        "videotestsrc pattern=snow num-buffers=60 ! video/x-raw,format=I420,width=1920,height=1080,framerate=60/1 ! \
          x264enc tune=zerolatency speed-preset=ultrafast key-int-max=30 bframes=0 bitrate=15000 ! \
          video/x-h264,stream-format=byte-stream,alignment=au ! appsink name=out sync=false",
     )
@@ -81,6 +81,9 @@ async fn an_ended_session_gives_its_memory_back() {
         return;
     }
     let frames = picture();
+    // What the encoder freed is given back first: only what the receiver keeps is counted below.
+    // SAFETY: malloc_trim only gives free pages of the allocator's own heaps back.
+    unsafe { libc::malloc_trim(0) };
     let dir = std::env::temp_dir().join(format!("luch-recv-memory-{}", uuid::Uuid::new_v4()));
     let running = luch_recv::start(
         Options {
@@ -160,16 +163,25 @@ async fn an_ended_session_gives_its_memory_back() {
         send(json!({"t": "stop"})).await;
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
+    // The last session is dropped some time after its stop: wait for the resident size to settle.
+    let mut after = rss_mb();
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let now = rss_mb();
+        if (now - after).abs() < 0.5 {
+            break;
+        }
+        after = now;
+    }
     // What the receiver kept: its resident size less what is left once the allocator is told to give back all it
     // can (the decoder's libraries, loaded once, stay either way).
-    let after = rss_mb();
     // SAFETY: malloc_trim only gives free pages of the allocator's own heaps back.
     unsafe { libc::malloc_trim(0) };
     let trimmed = rss_mb();
     eprintln!("resident after four sessions: {after:.1} MB, {trimmed:.1} MB once trimmed");
     let _ = std::fs::remove_dir_all(&dir);
     assert!(
-        after - trimmed < 10.0,
+        after - trimmed < 2.0,
         "{:.1} MB of freed memory kept after the sessions ended",
         after - trimmed
     );
