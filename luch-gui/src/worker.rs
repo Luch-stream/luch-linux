@@ -140,6 +140,9 @@ fn words(e: zbus::Error) -> String {
     }
 }
 
+/// How long after a TV's levels changed the list waits for the other TVs' before it is read again.
+const LEVELS_SETTLE: Duration = Duration::from_millis(150);
+
 /// Serves the window over one connection until it closes its commands. `presence` says each time luchd appears or
 /// goes away.
 pub async fn serve(
@@ -169,6 +172,8 @@ pub async fn serve(
     let mut watched = Vec::new();
     let mut tick = tokio::time::interval(POLL);
     let mut polling: Option<JoinHandle<()>> = None;
+    // When the list is read again after a burst of LevelsChanged.
+    let mut levels_due: Option<tokio::time::Instant> = None;
     loop {
         tokio::select! {
             command = commands.recv() => match command {
@@ -191,8 +196,13 @@ pub async fn serve(
                 let (luchd, events) = (luchd.clone(), events.clone());
                 tokio::spawn(async move { known(&luchd, &events).await });
             }
-            // A TV's volume or battery: the list again (they come one by one after RefreshLevels).
+            // A TV's volume or battery: they come one by one after RefreshLevels, so the list is read again once,
+            // a moment after the first of them, and not for each.
             Some(_) = levels.next() => {
+                levels_due.get_or_insert_with(|| tokio::time::Instant::now() + LEVELS_SETTLE);
+            }
+            _ = tokio::time::sleep_until(levels_due.unwrap_or_else(tokio::time::Instant::now)), if levels_due.is_some() => {
+                levels_due = None;
                 tokio::spawn(list(luchd.clone(), events.clone()));
             }
             Some(signal) = failed.next() => {
