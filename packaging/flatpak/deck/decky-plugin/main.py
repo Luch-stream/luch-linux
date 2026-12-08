@@ -262,7 +262,8 @@ async def _download_into(work):
             try:
                 async with http.get(f"{base}/luch.flatpak.sha256", timeout=aiohttp.ClientTimeout(total=20)) as r:
                     r.raise_for_status()
-                    want = (await r.text(encoding="ascii", errors="replace"))[:200].split()[0]
+                    # a few bytes are all a SHA-256 needs: no more of the answer is read, whatever its size
+                    want = ((await r.content.read(4096)).decode("ascii", "replace").split() or [""])[0]
                 if not re.fullmatch(r"[0-9a-f]{64}", want):
                     raise RuntimeError("no SHA-256 published")
                 path = os.path.join(work, "luch.flatpak")
