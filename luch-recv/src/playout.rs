@@ -345,6 +345,8 @@ pub struct Playout {
     hard_us: f64,
     /// When a period was last left out.
     last_accel: Option<i64>,
+    /// How many times the lag was searched for (a few hundred thousand multiplications each): for the tests.
+    searches: std::cell::Cell<u32>,
 }
 
 impl Playout {
@@ -394,6 +396,7 @@ impl Playout {
             shrink: SHRINK,
             hard_us: HARD_LATE_US,
             last_accel: None,
+            searches: std::cell::Cell::new(0),
         }
     }
 
@@ -975,16 +978,18 @@ impl Playout {
         // (extrapolated) into the sound a period later, which for any steady pitch is the same. As NetEq's
         // "accelerate", at most one every ACCEL_EVERY_US (10 to 15 % faster; 30 to 50 % beyond FAST_US): what a
         // stall left behind is played and caught up within a second, where the regulator's 0.1 % took a minute.
-        if let Some(lag) = self
-            .lag()
-            .filter(|_| {
-                let every = if e > FAST_US {
-                    ACCEL_FAST_US
-                } else {
-                    ACCEL_EVERY_US
-                };
-                self.last_accel.is_none_or(|t| at - t >= every)
-            })
+        // The lag is searched for only when a period may be left out: late by the shortest lag at least, and not too
+        // soon after the last. Searched for every frame, it was most of the playout's processor time.
+        let every = if e > FAST_US {
+            ACCEL_FAST_US
+        } else {
+            ACCEL_EVERY_US
+        };
+        let may = e > MIN_LAG as f64 * 1e6 / RATE as f64 + MARGIN_US / 2.0
+            && self.last_accel.is_none_or(|t| at - t >= every);
+        if let Some(lag) = may
+            .then(|| self.lag())
+            .flatten()
             .map(|l| l.round())
             .filter(|&l| e > l * 1e6 / RATE as f64 + MARGIN_US / 2.0)
         {
@@ -1065,7 +1070,12 @@ impl Playout {
         if len < MAX_LAG + MATCH {
             return None;
         }
-        let mono = |i: usize| (0..ch).map(|c| self.hist[i * ch + c] as f64).sum::<f64>();
+        self.searches.set(self.searches.get() + 1);
+        // The channels summed once (the search reads each sample a few hundred times).
+        let mono: Vec<f64> = (0..len)
+            .map(|i| (0..ch).map(|c| self.hist[i * ch + c] as f64).sum::<f64>())
+            .collect();
+        let mono = |i: usize| mono[i];
         let score = |l: usize| {
             let (mut xy, mut yy) = (0.0, 0.0);
             for i in len - MATCH..len {
@@ -1134,8 +1144,9 @@ impl Playout {
         let rough = (MIN_LAG + k) as f64 + frac;
         let best = (-10..=10)
             .map(|d| (rough + d as f64 * 0.05).clamp(MIN_LAG as f64, last as f64 - 2.0))
-            .max_by(|&a, &b| fine(a).total_cmp(&fine(b)))
-            .unwrap_or(rough);
+            .map(|l| (l, fine(l)))
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map_or(rough, |(l, _)| l);
         Some(best)
     }
 
@@ -1563,6 +1574,27 @@ mod tests {
         assert_eq!((s.plc, s.underruns, s.resyncs), (0, 0, 0), "{s:?}");
         assert!(s.dropped + s.repeated <= 2, "{s:?}");
         assert!(s.target_ms < 8.0, "{s:?}");
+    }
+
+    /// The lag search is for concealing and for sound late by a period: a steady stream never needs it, and running it
+    /// for every frame took a tenth of the receiver's processor time.
+    #[test]
+    fn a_steady_stream_never_searches_for_a_lag() {
+        let mut searches = 0;
+        simulate_with(
+            5.0,
+            0.0,
+            Net {
+                loss: 0.0,
+                jitter_us: 0.0,
+                red: false,
+                ..STEADY
+            },
+            Codec::Pcm,
+            5.0,
+            |_, p| searches = p.searches.get(),
+        );
+        assert_eq!(searches, 0);
     }
 
     #[test]

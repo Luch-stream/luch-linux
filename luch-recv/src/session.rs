@@ -141,6 +141,18 @@ impl Drop for Session {
         for t in self.threads.drain(..) {
             let _ = t.join();
         }
+        // The players ended with their threads: what they freed goes back to the system.
+        give_back_memory();
+    }
+}
+
+/// glibc keeps memory freed by a thread in that thread's arena for the next allocation: after a few 1080p sessions,
+/// some 90 MB of a decoder's pictures, held while no session runs, maybe for hours. This returns it to the kernel.
+fn give_back_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: malloc_trim only gives free pages of the allocator's own heaps back; nothing in use is touched.
+    unsafe {
+        libc::malloc_trim(0);
     }
 }
 

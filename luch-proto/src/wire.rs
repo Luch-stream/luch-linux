@@ -155,8 +155,12 @@ pub struct Push {
 
 struct Cur {
     hdr: Header,
-    shards: Vec<Option<Vec<u8>>>,
+    /// The shards one after another as they came: in order (as they nearly always come) they are the frame already.
+    buf: Vec<u8>,
+    /// Where each shard is in `buf` (offset, length); None until it comes.
+    at: Vec<Option<(u32, u32)>>,
     got: usize,
+    in_order: bool,
 }
 
 /// Opens a sealed frame in place (PROTOCOL.md 4, sealed media), given its header; false when it does not.
@@ -229,22 +233,36 @@ impl Assembler {
             Some(_) => return out, // a late shard of a frame already given up
             None => {}
         }
+        // One buffer for the whole frame, sized by its header (no more than its shards can carry: a forged length
+        // reserves nothing), instead of one per shard: a 1080p key frame is over a hundred shards.
         let cur = self.cur.get_or_insert_with(|| Cur {
             hdr: *h,
-            shards: vec![None; h.data_shards as usize],
+            buf: Vec::with_capacity((h.len as usize).min(h.data_shards as usize * SHARD)),
+            at: vec![None; h.data_shards as usize],
             got: 0,
+            in_order: true,
         });
         let i = h.index as usize;
-        if i < cur.shards.len() && cur.shards[i].is_none() {
-            cur.shards[i] = Some(data.to_vec());
+        if i < cur.at.len() && cur.at[i].is_none() {
+            cur.in_order &= i == cur.got;
+            cur.at[i] = Some((cur.buf.len() as u32, data.len() as u32));
+            cur.buf.extend_from_slice(data);
             cur.got += 1;
         }
-        if cur.got < cur.shards.len() {
+        if cur.got < cur.at.len() {
             return out;
         }
         let c = self.cur.take().unwrap();
         self.last_done = Some(c.hdr.seq);
-        let mut data: Vec<u8> = c.shards.into_iter().flatten().flatten().collect();
+        let mut data = if c.in_order {
+            c.buf
+        } else {
+            let mut d = Vec::with_capacity(c.buf.len());
+            for &(o, n) in c.at.iter().flatten() {
+                d.extend_from_slice(&c.buf[o as usize..(o + n) as usize]);
+            }
+            d
+        };
         data.truncate(c.hdr.len as usize);
         if let Some(open) = self.open.as_mut() {
             if !open(&c.hdr, &mut data) {
