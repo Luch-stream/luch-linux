@@ -224,11 +224,12 @@ pub async fn refresh(
     }
 }
 
-/// The levels of a row of `Devices`: those of its first way that has any.
+/// The levels of a row of `Devices`: those of its first way that has something to show (a full battery alone
+/// shows nothing, and another way's volume goes first then).
 pub fn of_row(s: &crate::State, ways: &[tv::Entry]) -> Option<Value> {
     ways.iter()
         .filter_map(|w| s.levels.get(&w.id))
-        .find(|l| !l.is_empty())
+        .find(|l| !l.text().is_empty())
         .map(Levels::to_json)
 }
 
@@ -286,6 +287,32 @@ mod tests {
         }
         ids.sort();
         ids
+    }
+
+    #[test]
+    fn a_full_battery_alone_leaves_the_row_to_another_way() {
+        let way = |kind, id: &str| tv::Entry {
+            kind,
+            id: id.to_string(),
+            name: "TV".into(),
+            model: String::new(),
+            address: "192.0.2.7".into(),
+            ifname: String::new(),
+            port: 0,
+            can: Vec::new(),
+            screen: true,
+            media_last: false,
+        };
+        let mut s = State::default();
+        let mut luch = Levels::default();
+        luch.apply_welcome(&json!({"hw": {"device": {"battery": 100, "charging": true}}}));
+        s.levels.insert("luch".into(), luch);
+        let mut cast = Levels::default();
+        cast.apply_cast(&json!({"volume": {"level": 0.35, "muted": false}}));
+        s.levels.insert("cast".into(), cast);
+        let ways = [way(tv::Kind::Luch, "luch"), way(tv::Kind::Cast, "cast")];
+        assert_eq!(of_row(&s, &ways).unwrap()["text"], "🔊 35%");
+        assert_eq!(of_row(&s, &ways[..1]), None, "a full battery alone shows nothing");
     }
 
     #[test]

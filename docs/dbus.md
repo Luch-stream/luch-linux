@@ -137,7 +137,7 @@ this TV, best first, as `{"kind","id","can","control_ms"}`: what each would do w
 the network adds `"via": "mice"`), and
 `levels` once the TV told its volume or battery (PROTOCOL.md 4e, `RefreshLevels`): `{"text": "🔊 35% · 🔋 80%",
 "volume": 35, "muted": false, "battery": 80, "charging": false}`, the numbers it has (no `volume` from a TV that keeps
-it in its amplifier, no `battery` without one), `text` as every Luch sender shows it next to the TV's name (no battery in it at 100%, so it may be empty); and
+it in its amplifier, no `battery` without one), `text` as every Luch sender shows it next to the TV's name (no battery in it at 100%: a TV that told only a full battery has no `levels`); and
 `"screen": false` on a device without a screen (a HomePod, an AirPort, an AirPlay speaker: its `can` has no
 `mirror`, `media` or `photo`; TVs have no `screen` field). `Mirror` with a way's own id from `transports` uses that
 way when it mirrors (a Cast or Luch TV that is a Miracast sink too). The apps show each way with its icon and a line
