@@ -1,6 +1,7 @@
 //! The Luch protocol as every implementation shares it: constants, the control channel's lines and messages
 //! (`control`), the media datagram (`wire`) and its redundant sound copies (`red`), the session numbers (`session`),
-//! H.264 parameter sets that a decoder shows at once (`h264`) and, with the `crypt` feature, pairing's commitments and
+//! H.264 parameter sets that a decoder shows at once (`h264`), the TV's volume and battery as senders show them
+//! (`levels`) and, with the `crypt` feature, pairing's commitments and
 //! sealed media (`crypt`), and with the `crash` feature the automatic crash reports every program sends (`crash`). No
 //! platform code: it builds for Linux, Windows and anything else Rust targets.
 
@@ -12,6 +13,7 @@ pub mod crypt;
 pub mod h264;
 #[cfg(feature = "crypt")]
 pub mod input;
+pub mod levels;
 pub mod red;
 pub mod session;
 pub mod wire;
