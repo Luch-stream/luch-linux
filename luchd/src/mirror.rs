@@ -2448,7 +2448,7 @@ impl Ways {
             let node = crate::enc::display_render_node().unwrap_or_else(render_node);
             let gpu = crate::ladder::offered(
                 &node,
-                crate::enc::encoders(&node, &[AV1, HEVC, AVC]),
+                crate::enc::kms_encoders(&node, &[AV1, HEVC, AVC]),
                 |m| encoder_name(true, m, Encoding::Va),
             );
             (
@@ -3639,16 +3639,17 @@ fn kms_exe() -> std::path::PathBuf {
 }
 
 /// The codecs a session's path encodes, the most compact first (PROTOCOL.md 5 MIME types). `fast` (luch-kms) encodes
-/// AV1, HEVC and H.264 on the GPU that shows the screen, falling back to software H.264; the portal path AV1 and H.264
+/// AV1, HEVC and H.264 on the GPU that shows the screen (VA-API, else NVENC), falling back to software H.264; the portal path AV1 and H.264
 /// (its HEVC would need luch-kms' fix of radeonsi's PPS first), H.264 in software without VA-API (portal_codecs).
 pub fn encoders(kms: bool) -> Vec<&'static str> {
     use luch_proto::session::{AV1, AVC, HEVC};
     if kms {
         let node = crate::enc::display_render_node().unwrap_or_else(render_node);
-        let mut out =
-            crate::ladder::offered(&node, crate::enc::encoders(&node, &[AV1, HEVC, AVC]), |m| {
-                encoder_name(true, m, Encoding::Va)
-            });
+        let mut out = crate::ladder::offered(
+            &node,
+            crate::enc::kms_encoders(&node, &[AV1, HEVC, AVC]),
+            |m| encoder_name(true, m, Encoding::Va),
+        );
         if !out.contains(&AVC) && crate::enc::software_encoder().is_some() {
             out.push(AVC);
         }

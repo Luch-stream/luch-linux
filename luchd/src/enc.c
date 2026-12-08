@@ -51,7 +51,10 @@ static int fail(char *err, size_t n, const char *what, int r) {
 LuchEnc *luch_enc_open(const char *render_node, const char *codec_name, int w, int h, int fps, int kbps, const char *profile, char *err, size_t errlen) {
     LuchEnc *e = av_mallocz(sizeof *e);
     int r;
-    if (!strcmp(codec_name, "libx264") || !strcmp(codec_name, "libopenh264")) {
+    // Pictures in memory: the software encoders, and NVENC (h264_nvenc, hevc_nvenc, av1_nvenc), which luchd opens only
+    // to learn whether luch-kms' would (it encodes on its own GPU, found by NVIDIA's driver, not by a render node).
+    int nvenc = strstr(codec_name, "_nvenc") != NULL;
+    if (!strcmp(codec_name, "libx264") || !strcmp(codec_name, "libopenh264") || nvenc) {
         const AVCodec *codec = avcodec_find_encoder_by_name(codec_name);
         if (!codec) { snprintf(err, errlen, "%s not available (FFmpeg built without it)", codec_name); goto bad; }
         AVCodecContext *c = e->c = avcodec_alloc_context3(codec);
@@ -72,6 +75,15 @@ LuchEnc *luch_enc_open(const char *render_node, const char *codec_name, int w, i
             av_dict_set(&o, "x264-params", "repeat-headers=1:scenecut=0", 0);
             av_dict_set(&o, "forced-idr", "1", 0); // a picture asked to be a keyframe is an IDR
             // x264 has no constrained baseline by that name: its baseline is that.
+            if (profile && !strcmp(profile, "constrained_baseline")) profile = "baseline";
+        }
+        if (nvenc) { // as luch-kms opens it
+            av_dict_set(&o, "preset", "p1", 0);
+            av_dict_set(&o, "tune", "ull", 0);
+            av_dict_set(&o, "rc", "cbr", 0);
+            av_dict_set(&o, "zerolatency", "1", 0);
+            av_dict_set(&o, "delay", "0", 0);
+            av_dict_set(&o, "forced-idr", "1", 0);
             if (profile && !strcmp(profile, "constrained_baseline")) profile = "baseline";
         }
         if (profile) av_dict_set(&o, "profile", profile, 0);

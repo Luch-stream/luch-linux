@@ -133,6 +133,51 @@ pub fn encoders(node: &str, mimes: &[&'static str]) -> Vec<&'static str> {
         .collect()
 }
 
+/// The FFmpeg NVENC encoder of a codec (as ffmpeg_name): luch-kms' encoder after VA-API, on NVIDIA's driver.
+pub fn nvenc_name(mime: &str) -> &'static str {
+    match mime {
+        AV1 => "av1_nvenc",
+        HEVC => "hevc_nvenc",
+        _ => "h264_nvenc",
+    }
+}
+
+/// Which of `mimes` luch-kms encodes on the GPU, the order kept: those VA-API opens (`va`), and those NVENC opens
+/// (`nvenc`), which luch-kms tries after VA-API (NVIDIA's VA-API driver decodes only).
+fn gpu_codecs(
+    mimes: &[&'static str],
+    va: &[&'static str],
+    nvenc: impl Fn(&'static str) -> bool,
+) -> Vec<&'static str> {
+    mimes
+        .iter()
+        .copied()
+        .filter(|m| va.contains(m) || nvenc(m))
+        .collect()
+}
+
+/// Which of `mimes` luch-kms encodes on the GPU at `node`: VA-API's (encoders), then NVENC's, found by opening it once
+/// at 1920x1080 (remembered for the life of the process; a failure is said once in the log).
+pub fn kms_encoders(node: &str, mimes: &[&'static str]) -> Vec<&'static str> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static SEEN: OnceLock<Mutex<HashMap<&'static str, bool>>> = OnceLock::new();
+    let seen = SEEN.get_or_init(Default::default);
+    let va = encoders(node, mimes);
+    gpu_codecs(mimes, &va, |m| {
+        let name = nvenc_name(m);
+        if let Some(ok) = seen.lock().unwrap().get(name) {
+            return *ok;
+        }
+        let r = Encoder::open("", name, 1920, 1080, 60, 20_000, None);
+        if let Err(e) = &r {
+            eprintln!("[luchd] no {name} ({e})");
+        }
+        seen.lock().unwrap().insert(name, r.is_ok());
+        r.is_ok()
+    })
+}
+
 /// The software H.264 encoder to use when the GPU has no VA-API encoder.
 pub fn software_encoder() -> Option<&'static str> {
     ["libx264", "libopenh264"]
@@ -161,7 +206,7 @@ fn msg(buf: &[c_char]) -> String {
 }
 
 impl Encoder {
-    /// `codec`: an FFmpeg VA-API encoder name, or `libx264`/`libopenh264` for an availability probe. `profile`: FFmpeg's name
+    /// `codec`: an FFmpeg VA-API encoder name, or `libx264`/`libopenh264`/an NVENC one for an availability probe. `profile`: FFmpeg's name
     /// of the profile a sink was promised ("constrained_baseline", "high"), None for the encoder's own.
     pub fn open(
         render_node: &str,
@@ -391,5 +436,42 @@ impl Drop for Encoder {
     fn drop(&mut self) {
         // SAFETY: self.0 came from luch_enc_open and is freed exactly once.
         unsafe { luch_enc_close(self.0) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{gpu_codecs, nvenc_name, Encoder};
+    use luch_proto::session::{AV1, AVC, HEVC};
+
+    /// On NVIDIA no codec opens on VA-API (its driver decodes only) while NVENC opens HEVC and H.264 (an RTX 3060;
+    /// AV1 from the RTX 40s): luch-kms' GPU encodes those, offered as the GPU's, the most compact first. Elsewhere
+    /// VA-API's are offered as before, and NVENC adds what VA-API lacks.
+    #[test]
+    fn nvenc_counts_as_the_gpu_for_luch_kms() {
+        let all = [AV1, HEVC, AVC];
+        let rtx3060 = |m| m != AV1;
+        assert_eq!(gpu_codecs(&all, &[], rtx3060), vec![HEVC, AVC]);
+        assert_eq!(gpu_codecs(&all, &[AV1, AVC], |_| false), vec![AV1, AVC]);
+        assert_eq!(gpu_codecs(&all, &[AVC], rtx3060), vec![HEVC, AVC]);
+        assert_eq!(gpu_codecs(&all, &[], |_| false), Vec::<&str>::new());
+        assert_eq!(
+            [AV1, HEVC, AVC].map(nvenc_name),
+            ["av1_nvenc", "hevc_nvenc", "h264_nvenc"]
+        );
+    }
+
+    /// NVENC opens for pictures in memory, as the software encoders do, and needs no render node: here (no NVIDIA
+    /// driver) it is refused in its own words, not in VA-API's.
+    #[test]
+    fn nvenc_is_opened_on_its_own() {
+        match Encoder::open("", "h264_nvenc", 1920, 1080, 60, 20_000, None) {
+            Ok(_) => eprintln!("h264_nvenc opens here: an NVIDIA GPU"),
+            Err(e) if e.contains("not available") => eprintln!("this FFmpeg has no NVENC: {e}"),
+            Err(e) => assert!(
+                e.contains("h264_nvenc") && !e.contains("vaapi") && !e.contains("drm device"),
+                "{e}"
+            ),
+        }
     }
 }
