@@ -133,6 +133,97 @@ pub fn encoders(node: &str, mimes: &[&'static str]) -> Vec<&'static str> {
         .collect()
 }
 
+/// The FFmpeg NVENC encoder of a codec (as ffmpeg_name): luch-kms' encoder after VA-API, on NVIDIA's driver.
+pub fn nvenc_name(mime: &str) -> &'static str {
+    match mime {
+        AV1 => "av1_nvenc",
+        HEVC => "hevc_nvenc",
+        _ => "h264_nvenc",
+    }
+}
+
+/// Which of `mimes` luch-kms encodes on the GPU, the order kept, and whether by NVENC: those VA-API opens (`va`);
+/// only when it opens none and the screen is NVIDIA's (`nvidia`; its VA-API driver decodes only), those NVENC opens
+/// (`nvenc`, not asked otherwise). VA-API's zero copy is never passed over for NVENC, which reads the picture back, and
+/// on a laptop whose screen is Intel's or AMD's NVENC would wake the NVIDIA GPU.
+fn gpu_codecs(
+    mimes: &[&'static str],
+    va: &[&'static str],
+    nvidia: bool,
+    nvenc: impl Fn(&'static str) -> bool,
+) -> (Vec<&'static str>, bool) {
+    if !va.is_empty() || !nvidia {
+        return (
+            mimes.iter().copied().filter(|m| va.contains(m)).collect(),
+            false,
+        );
+    }
+    (mimes.iter().copied().filter(|m| nvenc(m)).collect(), true)
+}
+
+/// Whether the kernel driver behind a render node is NVIDIA's, from where `/sys/class/drm/<node>/device/driver`
+/// links (`.../drivers/nvidia`).
+fn nvidia_driver(link: &std::path::Path) -> bool {
+    link.file_name().is_some_and(|n| n == "nvidia")
+}
+
+/// Whether the render node `node` (`/dev/dri/renderD128`) is NVIDIA's GPU.
+fn node_is_nvidia(node: &str) -> bool {
+    let Some(name) = std::path::Path::new(node).file_name() else {
+        return false;
+    };
+    let link = std::path::Path::new("/sys/class/drm")
+        .join(name)
+        .join("device/driver");
+    std::fs::read_link(link).is_ok_and(|l| nvidia_driver(&l))
+}
+
+/// The render nodes whose GPU codecs luch-kms encodes with NVENC (kms_encoders found no VA-API encoder there).
+fn nvenc_nodes() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static NODES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    NODES.get_or_init(Default::default)
+}
+
+/// Which of `mimes` luch-kms encodes on the GPU at `node`: VA-API's (encoders); on NVIDIA's GPU without them, NVENC's,
+/// found by opening it once at 1920x1080 (remembered for the life of the process; what did not open is said once).
+pub fn kms_encoders(node: &str, mimes: &[&'static str]) -> Vec<&'static str> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static SEEN: OnceLock<Mutex<HashMap<&'static str, bool>>> = OnceLock::new();
+    let seen = SEEN.get_or_init(Default::default);
+    let va = encoders(node, mimes);
+    let (out, by_nvenc) = gpu_codecs(mimes, &va, !va.is_empty() || node_is_nvidia(node), |m| {
+        let name = nvenc_name(m);
+        if let Some(ok) = seen.lock().unwrap().get(name) {
+            return *ok;
+        }
+        let r = Encoder::open("", name, 1920, 1080, 60, 20_000, None);
+        if let Err(e) = &r {
+            eprintln!("[luchd] {node}: no {name} ({e})");
+        }
+        seen.lock().unwrap().insert(name, r.is_ok());
+        r.is_ok()
+    });
+    let mut nodes = nvenc_nodes().lock().unwrap();
+    // Named NVENC only where it opened something: a GPU rung luchd tries with nothing found is luch-kms' VA-API first.
+    if by_nvenc && !out.is_empty() {
+        nodes.insert(node.to_string());
+    } else {
+        nodes.remove(node);
+    }
+    out
+}
+
+/// The encoder luch-kms uses for a codec on the GPU at `node`: NVENC's where kms_encoders found that, else VA-API's.
+pub fn kms_encoder(node: &str, mime: &str) -> &'static str {
+    if nvenc_nodes().lock().unwrap().contains(node) {
+        nvenc_name(mime)
+    } else {
+        ffmpeg_name(mime)
+    }
+}
+
 /// The software H.264 encoder to use when the GPU has no VA-API encoder.
 pub fn software_encoder() -> Option<&'static str> {
     ["libx264", "libopenh264"]
@@ -161,7 +252,7 @@ fn msg(buf: &[c_char]) -> String {
 }
 
 impl Encoder {
-    /// `codec`: an FFmpeg VA-API encoder name, or `libx264`/`libopenh264` for an availability probe. `profile`: FFmpeg's name
+    /// `codec`: an FFmpeg VA-API encoder name, or `libx264`/`libopenh264`/an NVENC one for an availability probe. `profile`: FFmpeg's name
     /// of the profile a sink was promised ("constrained_baseline", "high"), None for the encoder's own.
     pub fn open(
         render_node: &str,
@@ -391,5 +482,72 @@ impl Drop for Encoder {
     fn drop(&mut self) {
         // SAFETY: self.0 came from luch_enc_open and is freed exactly once.
         unsafe { luch_enc_close(self.0) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{gpu_codecs, kms_encoder, nvenc_name, nvenc_nodes, nvidia_driver, Encoder};
+    use luch_proto::session::{AV1, AVC, HEVC};
+
+    /// On NVIDIA no codec opens on VA-API (its driver decodes only) while NVENC opens HEVC and H.264 (an RTX 3060;
+    /// AV1 from the RTX 40s): luch-kms' GPU encodes those, the most compact first. Where VA-API opens anything, its
+    /// codecs alone, NVENC not even asked (an Optimus laptop: no NVIDIA GPU woken, no read-back preferred to zero copy).
+    #[test]
+    fn nvenc_counts_as_the_gpu_for_luch_kms() {
+        let all = [AV1, HEVC, AVC];
+        let rtx3060 = |m| m != AV1;
+        assert_eq!(
+            gpu_codecs(&all, &[], true, rtx3060),
+            (vec![HEVC, AVC], true)
+        );
+        assert_eq!(
+            gpu_codecs(&all, &[AV1, AVC], true, |_| unreachable!()),
+            (vec![AV1, AVC], false)
+        );
+        assert_eq!(
+            gpu_codecs(&all, &[AVC], true, |_| unreachable!()),
+            (vec![AVC], false)
+        );
+        assert_eq!(
+            gpu_codecs(&all, &[], false, |_| unreachable!()),
+            (vec![], false),
+            "not NVIDIA's screen"
+        );
+        assert_eq!(gpu_codecs(&all, &[], true, |_| false), (vec![], true));
+        assert_eq!(
+            [AV1, HEVC, AVC].map(nvenc_name),
+            ["av1_nvenc", "hevc_nvenc", "h264_nvenc"]
+        );
+        assert!(nvidia_driver("../../../../bus/pci/drivers/nvidia".as_ref()));
+        for other in [
+            "../../../../bus/pci/drivers/i915",
+            "../../bus/pci/drivers/amdgpu",
+            "/drivers/nouveau",
+        ] {
+            assert!(!nvidia_driver(other.as_ref()), "{other}");
+        }
+        // Named by the encoder that does it: no NVENC rung logged or reported as VA-API's.
+        assert_eq!(kms_encoder("/dev/dri/renderD199", HEVC), "hevc_vaapi");
+        nvenc_nodes()
+            .lock()
+            .unwrap()
+            .insert("/dev/dri/renderD199".into());
+        assert_eq!(kms_encoder("/dev/dri/renderD199", HEVC), "hevc_nvenc");
+        nvenc_nodes().lock().unwrap().remove("/dev/dri/renderD199");
+    }
+
+    /// NVENC opens for pictures in memory, as the software encoders do, and needs no render node: here (no NVIDIA
+    /// driver) it is refused in its own words, not in VA-API's.
+    #[test]
+    fn nvenc_is_opened_on_its_own() {
+        match Encoder::open("", "h264_nvenc", 1920, 1080, 60, 20_000, None) {
+            Ok(_) => eprintln!("h264_nvenc opens here: an NVIDIA GPU"),
+            Err(e) if e.contains("not available") => eprintln!("this FFmpeg has no NVENC: {e}"),
+            Err(e) => assert!(
+                e.contains("h264_nvenc") && !e.contains("vaapi") && !e.contains("drm device"),
+                "{e}"
+            ),
+        }
     }
 }

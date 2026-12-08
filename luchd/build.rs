@@ -10,6 +10,9 @@ fn main() {
             cc.include(p);
         }
     }
+    // NVENC's options and which card shows the screen, shared with luch-kms (luch-kms/src/nvenc.h, cards.h).
+    let manifest = std::env::var("CARGO_MANIFEST_DIR").expect("cargo sets it");
+    cc.include(std::path::Path::new(&manifest).join("../luch-kms/src"));
     cc.file("src/enc.c")
         .file("src/aac.c")
         .flag("-O2")
@@ -20,4 +23,6 @@ fn main() {
     }
     println!("cargo:rerun-if-changed=src/enc.c");
     println!("cargo:rerun-if-changed=src/aac.c");
+    println!("cargo:rerun-if-changed=../luch-kms/src/nvenc.h");
+    println!("cargo:rerun-if-changed=../luch-kms/src/cards.h");
 }

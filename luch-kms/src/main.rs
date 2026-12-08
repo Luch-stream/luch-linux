@@ -33,14 +33,23 @@ fn drop_foreign_environment() {
     if unsafe { getauxval(AT_SECURE) } == 0 {
         return;
     }
-    let kept: Vec<(OsString, OsString)> = std::env::vars_os().filter(|(n, _)| own(n)).collect();
+    let kept = privileged_environment(std::env::vars_os().collect());
     // SAFETY: first thing in main, so nothing else is reading the environment.
     unsafe { clearenv() };
     for (name, value) in kept {
         std::env::set_var(name, value);
     }
-    // Without HOME in the environment Mesa still finds the caller's, and would load shaders cached there.
-    std::env::set_var("MESA_SHADER_CACHE_DISABLE", "true");
+}
+
+/// The environment luch-kms runs in with privileges, of the caller's `vars`: its own settings, and the shader caches
+/// off whatever the caller said. Without HOME in the environment Mesa still finds the caller's, and would load shaders
+/// cached there.
+fn privileged_environment(vars: Vec<(OsString, OsString)>) -> Vec<(OsString, OsString)> {
+    let mut kept: Vec<(OsString, OsString)> = vars.into_iter().filter(|(n, _)| own(n)).collect();
+    kept.push(("MESA_SHADER_CACHE_DISABLE".into(), "true".into()));
+    // NVIDIA's driver keeps its own cache, also found without HOME.
+    kept.push(("__GL_SHADER_DISK_CACHE".into(), "0".into()));
+    kept
 }
 
 /// One option line from a client: only the options the grabber takes, with plain values.
@@ -245,7 +254,8 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{command, listen, options, own, Run, USAGE};
+    use super::{command, listen, options, own, privileged_environment, Run, USAGE};
+    use std::ffi::OsString;
 
     fn run(a: &[&str]) -> Run {
         command(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>())
@@ -556,5 +566,373 @@ mod tests {
             broke(&mut dry, true, 300, 300).as_deref(),
             Some("LUCH_ENCODER=fail-after: broken on purpose")
         );
+    }
+
+    extern "C" {
+        fn luch_kms_import_attrs(
+            fd: std::ffi::c_int,
+            fourcc: u32,
+            w: std::ffi::c_int,
+            h: std::ffi::c_int,
+            modifier: u64,
+            nplanes: std::ffi::c_int,
+            offsets: *const u32,
+            pitches: *const u32,
+            out: *mut isize,
+            cap: std::ffi::c_int,
+        ) -> std::ffi::c_int;
+        fn luch_kms_fb_modifier(flags: u32, modifier: u64) -> u64;
+    }
+
+    /// DRM_FORMAT_MOD_INVALID: no modifier.
+    const MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
+    /// DRM_MODE_FB_MODIFIERS: the framebuffer was made with a modifier.
+    const FB_MODIFIERS: u32 = 2;
+    /// EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT, _HI_EXT.
+    const MODIFIER_LO: isize = 0x3443;
+    const MODIFIER_HI: isize = 0x3444;
+
+    /// The attribute keys (every other entry, up to EGL_NONE) egl_import gives for a one-plane buffer.
+    fn import_keys(modifier: u64) -> Vec<isize> {
+        let mut out = [0isize; 64];
+        // SAFETY: one plane's offset and pitch, and a buffer of 64 attributes.
+        let n = unsafe {
+            luch_kms_import_attrs(
+                3,
+                0x3432_5258,
+                1920,
+                1080,
+                modifier,
+                1,
+                &0,
+                &7680,
+                out.as_mut_ptr(),
+                64,
+            )
+        };
+        out[..n as usize].iter().step_by(2).copied().collect()
+    }
+
+    /// A framebuffer made without a modifier (no DRM_MODE_FB_MODIFIERS: X11 drivers, an older compositor) reads back
+    /// with modifier 0, which is LINEAR: told so, EGL would read a tiled buffer as rows and scramble the picture.
+    /// It is imported with no modifier at all, as the driver laid it out (Sunshine's kmsgrab does the same).
+    #[test]
+    fn a_framebuffer_without_a_modifier_is_imported_with_none() {
+        // SAFETY: plain values.
+        let (implicit, tiled) = unsafe {
+            (
+                luch_kms_fb_modifier(0, 0),
+                luch_kms_fb_modifier(FB_MODIFIERS, 0x0300_0000_0060_6015),
+            )
+        };
+        assert_eq!(implicit, MOD_INVALID);
+        assert_eq!(
+            tiled, 0x0300_0000_0060_6015,
+            "NVIDIA's block-linear modifier as given"
+        );
+        // SAFETY: a plain value.
+        assert_eq!(
+            unsafe { luch_kms_fb_modifier(FB_MODIFIERS, 0) },
+            0,
+            "LINEAR when said so"
+        );
+        let keys = import_keys(MOD_INVALID);
+        assert!(
+            !keys.contains(&MODIFIER_LO) && !keys.contains(&MODIFIER_HI),
+            "{keys:x?}"
+        );
+        let keys = import_keys(0x0300_0000_0060_6015);
+        assert!(
+            keys.contains(&MODIFIER_LO) && keys.contains(&MODIFIER_HI),
+            "{keys:x?}"
+        );
+        assert_eq!(*keys.last().unwrap(), 0x3038, "EGL_NONE last");
+    }
+
+    extern "C" {
+        fn luch_kms_read_format(
+            channels: std::ffi::c_int,
+            impl_format: std::ffi::c_int,
+            impl_type: std::ffi::c_int,
+            bpp: *mut std::ffi::c_int,
+        ) -> std::ffi::c_int;
+        fn luch_kms_modifier_verdict(
+            modifier: u64,
+            listed: *const u64,
+            n: std::ffi::c_int,
+        ) -> std::ffi::c_int;
+        fn luch_kms_no_screen_words(
+            nvidia: std::ffi::c_int,
+            modeset: *const std::ffi::c_char,
+            nvidia_connected: std::ffi::c_int,
+            other_connected: std::ffi::c_int,
+            out: *mut std::ffi::c_char,
+            n: usize,
+        );
+        fn luch_kms_has_encoder(name: *const std::ffi::c_char) -> std::ffi::c_int;
+        fn luch_kms_firmware_fb(driver: *const std::ffi::c_char) -> std::ffi::c_int;
+        fn luch_kms_encoder_refusal_as(
+            render: *const std::ffi::c_char,
+            codec: *const std::ffi::c_char,
+            cpu: std::ffi::c_int,
+            nvidia: std::ffi::c_int,
+            why: *mut std::ffi::c_char,
+            n: usize,
+        ) -> std::ffi::c_int;
+        fn luch_kms_unread_gives_up(
+            ticks: *const i64,
+            on_screen: *const std::ffi::c_int,
+            shown: *const std::ffi::c_int,
+            n: std::ffi::c_int,
+        ) -> std::ffi::c_int;
+    }
+
+    const GL_RED: i32 = 0x1903;
+    const GL_RG: i32 = 0x8227;
+    const GL_RGBA: i32 = 0x1908;
+    const GL_BGRA: i32 = 0x80E1;
+    const GL_UNSIGNED_BYTE: i32 = 0x1401;
+    const GL_FLOAT: i32 = 0x1406;
+
+    fn read_format(channels: i32, format: i32, kind: i32) -> (i32, i32) {
+        let mut bpp = 0;
+        // SAFETY: plain values and an int to write.
+        let f = unsafe { luch_kms_read_format(channels, format, kind, &mut bpp) };
+        (f, bpp)
+    }
+
+    /// GLES 3 promises glReadPixels only RGBA bytes, and one more pair the driver names: the Y (R8) and UV (RG8)
+    /// planes are read as GL_RED and GL_RG where it names those (Mesa does), else as RGBA, four bytes a pixel, never
+    /// in a pair it refuses (GL_INVALID_OPERATION: an empty, green picture for the CPU's or NVENC's encoder).
+    #[test]
+    fn planes_are_read_back_in_a_pair_the_driver_takes() {
+        assert_eq!(read_format(1, GL_RED, GL_UNSIGNED_BYTE), (GL_RED, 1));
+        assert_eq!(read_format(2, GL_RG, GL_UNSIGNED_BYTE), (GL_RG, 2));
+        assert_eq!(read_format(1, GL_RGBA, GL_UNSIGNED_BYTE), (GL_RGBA, 4));
+        assert_eq!(read_format(2, GL_RED, GL_UNSIGNED_BYTE), (GL_RGBA, 4));
+        assert_eq!(read_format(1, GL_BGRA, GL_UNSIGNED_BYTE), (GL_RGBA, 4));
+        assert_eq!(read_format(1, GL_RED, GL_FLOAT), (GL_RGBA, 4));
+        assert_eq!(
+            read_format(2, 0, 0),
+            (GL_RGBA, 4),
+            "a driver that names nothing"
+        );
+    }
+
+    /// Why EGL would not take a scanout buffer, as the driver's list of modifiers for its format tells it
+    /// (eglQueryDmaBufModifiersEXT): the words luch-kms ends with instead of showing nothing (NVIDIA's block-linear
+    /// modifiers are not Mesa's, and a buffer from one GPU may be offered to another's EGL).
+    #[test]
+    fn a_buffer_egl_refuses_is_told_by_its_modifier() {
+        let listed = [0u64, 0x0300_0000_0060_6015];
+        let verdict = |m: u64, l: &[u64]| {
+            // SAFETY: a slice and its length.
+            unsafe { luch_kms_modifier_verdict(m, l.as_ptr(), l.len() as std::ffi::c_int) }
+        };
+        assert_eq!(verdict(0x0300_0000_0060_6015, &listed), 0, "listed");
+        assert_eq!(verdict(0x0300_0000_0060_6014, &listed), 1, "not listed");
+        assert_eq!(verdict(0, &[]), 2, "the driver lists none");
+        assert_eq!(verdict(MOD_INVALID, &listed), 3, "no modifier");
+    }
+
+    /// What luch-kms says when no plane shows a picture: of NVIDIA's card (`nvidia`), its modesetting switch, whether it
+    /// has a display connected, and whether another GPU's card has one.
+    fn no_screen_words(nvidia: bool, modeset: &str, nvidia_on: bool, other_on: bool) -> String {
+        let m = std::ffi::CString::new(modeset).unwrap();
+        let mut out = [0 as std::ffi::c_char; 512];
+        // SAFETY: a C string and a buffer of its length; the C side NUL-terminates it.
+        unsafe {
+            luch_kms_no_screen_words(
+                nvidia as std::ffi::c_int,
+                m.as_ptr(),
+                nvidia_on as std::ffi::c_int,
+                other_on as std::ffi::c_int,
+                out.as_mut_ptr(),
+                out.len(),
+            );
+            std::ffi::CStr::from_ptr(out.as_ptr())
+        }
+        .to_string_lossy()
+        .into_owned()
+    }
+
+    const OFF: &str = "the screen is off or asleep: no display shows a picture now";
+
+    /// NVIDIA's driver without kernel modesetting (nvidia-drm.modeset=0, the default before driver 560) has no
+    /// planes to read: that is said, with the way out, and not taken for a screen that is off (which luchd keeps
+    /// quiet about as nobody's failure). On a laptop with Intel's or AMD's GPU too (Optimus), whose display is on the
+    /// other GPU, a sleeping screen is still a screen that is off.
+    #[test]
+    fn nvidia_without_modesetting_is_not_a_screen_that_is_off() {
+        let nv = no_screen_words(true, "N", false, false);
+        assert!(!nv.contains("the screen is off"), "{nv}");
+        assert!(nv.contains("nvidia-drm.modeset=1"), "{nv}");
+        assert_eq!(
+            no_screen_words(true, "N", false, true),
+            OFF,
+            "Optimus, Intel's screen asleep"
+        );
+        assert_eq!(no_screen_words(true, "0", true, true), OFF);
+        for modeset in ["Y", "1", ""] {
+            assert_eq!(
+                no_screen_words(true, modeset, false, false),
+                OFF,
+                "{modeset}"
+            );
+        }
+        assert_eq!(no_screen_words(false, "", false, true), OFF);
+        assert_eq!(no_screen_words(false, "N", false, false), OFF);
+    }
+
+    /// NVIDIA's own X driver draws the screen without KMS even with modesetting on: its card has a display connected
+    /// and no plane shows anything, which is what a screen that is off looks like too. The words say both, so luchd,
+    /// which knows whether the session is X11, can tell; with another GPU's display connected it is a screen off.
+    #[test]
+    fn nvidia_with_a_display_and_no_plane_names_its_x_driver() {
+        let words = no_screen_words(true, "Y", true, false);
+        assert!(words.starts_with(OFF), "{words}");
+        assert!(words.contains("NVIDIA") && words.contains("X11"), "{words}");
+        assert_eq!(no_screen_words(true, "Y", true, true), OFF);
+    }
+
+    /// luch-kms gives up when the screen shows buffers of which none imports for more than 3 s, over at least 30
+    /// tries; a screen that goes off in between (no buffer to import) starts the count again.
+    #[test]
+    fn unread_buffers_end_the_show_only_when_they_go_on_failing() {
+        let gives_up = |ticks: &[(i64, i32, i32)]| {
+            let t: Vec<i64> = ticks.iter().map(|x| x.0).collect();
+            let on: Vec<i32> = ticks.iter().map(|x| x.1).collect();
+            let shown: Vec<i32> = ticks.iter().map(|x| x.2).collect();
+            // SAFETY: three arrays of the same length.
+            unsafe {
+                luch_kms_unread_gives_up(t.as_ptr(), on.as_ptr(), shown.as_ptr(), t.len() as i32)
+            }
+        };
+        let failing = |from: i64, to: i64| (from..to).step_by(10_000).map(|t| (t, 1, 0));
+        let all: Vec<_> = failing(0, 3_200_000).collect();
+        assert!(gives_up(&all) >= 0, "320 failures over 3.2 s");
+        // Two failures 4 s apart with the screen off between them: not 3 s of failing.
+        assert_eq!(
+            gives_up(&[(0, 1, 0), (2_000_000, 0, 0), (4_000_000, 1, 0)]),
+            -1
+        );
+        let mut gap: Vec<_> = failing(0, 2_000_000).collect();
+        gap.push((2_000_000, 0, 0));
+        gap.extend(failing(2_010_000, 4_500_000));
+        assert_eq!(gives_up(&gap), -1, "off between two runs of 2 s and 2.5 s");
+        let mut ok: Vec<_> = failing(0, 2_000_000).collect();
+        ok.push((2_000_000, 1, 1));
+        ok.extend(failing(2_010_000, 4_500_000));
+        assert_eq!(gives_up(&ok), -1, "one picture shown between them");
+        assert_eq!(
+            gives_up(&[(0, 1, 0), (3_500_000, 1, 0)]),
+            -1,
+            "two tries are not 30"
+        );
+    }
+
+    /// luch-kms' refusal of `codec` with the screen on NVIDIA's GPU or not; None when an encoder opened (NVENC on a
+    /// computer with NVIDIA's driver).
+    fn refusal_as(codec: &str, nvidia: bool) -> Option<String> {
+        let (render, codec) = (
+            std::ffi::CString::new("/nonexistent/renderD199").unwrap(),
+            std::ffi::CString::new(codec).unwrap(),
+        );
+        let mut why = [0 as std::ffi::c_char; 512];
+        // SAFETY: C strings and a buffer of its length; the C side NUL-terminates it.
+        let r = unsafe {
+            luch_kms_encoder_refusal_as(
+                render.as_ptr(),
+                codec.as_ptr(),
+                0,
+                nvidia as std::ffi::c_int,
+                why.as_mut_ptr(),
+                why.len(),
+            )
+        };
+        // SAFETY: NUL-terminated by the C side.
+        (r != 0).then(|| {
+            unsafe { std::ffi::CStr::from_ptr(why.as_ptr()) }
+                .to_string_lossy()
+                .into_owned()
+        })
+    }
+
+    /// NVENC after VA-API on NVIDIA's display GPU only (NVIDIA's VA-API driver decodes only): HEVC is refused after
+    /// NVENC was tried too, in words naming both. Where the screen is another GPU's (Intel's or AMD's, an Optimus
+    /// laptop's), NVENC is not tried: it would wake the NVIDIA GPU and read the picture back from the other one.
+    #[test]
+    fn nvenc_is_tried_after_vaapi() {
+        let name = std::ffi::CString::new("hevc_nvenc").unwrap();
+        // SAFETY: a C string.
+        let has = unsafe { luch_kms_has_encoder(name.as_ptr()) } != 0;
+        // On a computer whose NVENC opens HEVC there is no refusal: NVENC was tried, which is the point.
+        match refusal_as("hevc_vaapi", true) {
+            None => assert!(has, "an encoder opened without hevc_nvenc in this FFmpeg"),
+            Some(why) => {
+                assert!(why.contains("vaapi"), "{why}");
+                if has {
+                    assert!(why.contains("hevc_nvenc"), "{why}");
+                } else {
+                    eprintln!("this FFmpeg has no hevc_nvenc: only VA-API is tried");
+                }
+            }
+        }
+        // No VA-API at a render node that is not there, and no NVENC off NVIDIA: refused on any computer.
+        let elsewhere = refusal_as("hevc_vaapi", false).expect("HEVC has no CPU fallback");
+        assert!(!elsewhere.contains("nvenc"), "{elsewhere}");
+    }
+
+    /// A firmware framebuffer's card (simpledrm and its kin: the boot console, left as a card of its own where NVIDIA's
+    /// driver runs without modesetting) is no GPU's: it neither shows the screen luch-kms reads nor counts as another
+    /// GPU's display when no plane shows anything.
+    #[test]
+    fn a_firmware_framebuffer_is_no_gpu() {
+        let fw = |d: &str| {
+            let d = std::ffi::CString::new(d).unwrap();
+            // SAFETY: a C string.
+            unsafe { luch_kms_firmware_fb(d.as_ptr()) != 0 }
+        };
+        for d in ["simpledrm", "efidrm", "vesadrm", "ofdrm"] {
+            assert!(fw(d), "{d}");
+        }
+        for d in [
+            "nvidia-drm",
+            "i915",
+            "xe",
+            "amdgpu",
+            "nouveau",
+            "vc4",
+            "virtio_gpu",
+            "simpledrmx",
+            "",
+        ] {
+            assert!(!fw(d), "{d}");
+        }
+    }
+
+    /// With privileges nothing of the caller's environment stays but luch-kms' own settings, and no driver loads
+    /// shaders cached by the caller: Mesa's cache and NVIDIA's are off whatever the caller set.
+    #[test]
+    fn with_privileges_no_shader_cache_is_read() {
+        let caller = [
+            ("PATH", "/usr/bin"),
+            ("LUCH_KMS_CARD", "/dev/dri/card1"),
+            ("__GL_SHADER_DISK_CACHE", "1"),
+            ("__GL_SHADER_DISK_CACHE_PATH", "/home/me/.nv"),
+            ("MESA_SHADER_CACHE_DISABLE", "false"),
+        ]
+        .map(|(n, v)| (OsString::from(n), OsString::from(v)));
+        let env = privileged_environment(caller.to_vec());
+        let get = |n: &str| {
+            env.iter()
+                .find(|(k, _)| k == n)
+                .map(|(_, v)| v.to_str().unwrap())
+        };
+        assert_eq!(get("LUCH_KMS_CARD"), Some("/dev/dri/card1"));
+        assert_eq!(get("__GL_SHADER_DISK_CACHE"), Some("0"));
+        assert_eq!(get("MESA_SHADER_CACHE_DISABLE"), Some("true"));
+        assert_eq!(get("PATH"), None);
+        assert_eq!(get("__GL_SHADER_DISK_CACHE_PATH"), None);
     }
 }

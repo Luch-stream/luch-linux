@@ -16,6 +16,8 @@
 #include <string.h>
 #include <unistd.h>
 #include <time.h>
+#include "cards.h"
+#include "nvenc.h"
 
 // SDR BT.709 said in the stream (VUI / sequence header), as `start.video.color` says it (luch_proto::color::SDR): with
 // only the range given, FFmpeg writes no colour description and a receiver guesses the matrix. luch-kms does the same.
@@ -55,7 +57,10 @@ static int fail(char *err, size_t n, const char *what, int r) {
 LuchEnc *luch_enc_open(const char *render_node, const char *codec_name, int w, int h, int fps, int kbps, const char *profile, char *err, size_t errlen) {
     LuchEnc *e = av_mallocz(sizeof *e);
     int r;
-    if (!strcmp(codec_name, "libx264") || !strcmp(codec_name, "libopenh264")) {
+    // Pictures in memory: the software encoders, and NVENC (h264_nvenc, hevc_nvenc, av1_nvenc), which luchd opens only
+    // to learn whether luch-kms' would (it encodes on its own GPU, found by NVIDIA's driver, not by a render node).
+    int nvenc = luch_is_nvenc(codec_name);
+    if (!strcmp(codec_name, "libx264") || !strcmp(codec_name, "libopenh264") || nvenc) {
         const AVCodec *codec = avcodec_find_encoder_by_name(codec_name);
         if (!codec) { snprintf(err, errlen, "%s not available (FFmpeg built without it)", codec_name); goto bad; }
         AVCodecContext *c = e->c = avcodec_alloc_context3(codec);
@@ -78,7 +83,8 @@ LuchEnc *luch_enc_open(const char *render_node, const char *codec_name, int w, i
             // x264 has no constrained baseline by that name: its baseline is that.
             if (profile && !strcmp(profile, "constrained_baseline")) profile = "baseline";
         }
-        if (profile) av_dict_set(&o, "profile", profile, 0);
+        if (nvenc) luch_nvenc_options(&o, profile); // as luch-kms opens it
+        else if (profile) av_dict_set(&o, "profile", profile, 0);
         r = avcodec_open2(c, codec, &o);
         av_dict_free(&o);
         if (r < 0) { char what[64]; snprintf(what, sizeof what, "open %s", codec_name); fail(err, errlen, what, r); goto bad; }
@@ -137,12 +143,14 @@ bad:
 /// luch-kms picks it. Its encoders are the ones `fast` mode has. Returns 0 when no card shows anything.
 int luch_display_render(char *out, size_t n) {
     const char *only = getenv("LUCH_KMS_CARD");
+    const int pass_firmware = !only && luch_gpu_card_exists(); // as luch-kms (cards.h)
     for (int i = 0; i < 8; i++) {
         char path[32];
         snprintf(path, sizeof path, "/dev/dri/card%d", i);
         if (only && i) break;
         int fd = open(only ? only : path, O_RDWR | O_CLOEXEC);
         if (fd < 0) continue;
+        if (pass_firmware && luch_card_is_firmware(fd)) { close(fd); continue; }
         drmSetClientCap(fd, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1);
         int on = 0;
         drmModePlaneRes *pr = drmModeGetPlaneResources(fd);
