@@ -291,8 +291,28 @@ fn is_play_max(s: &str) -> bool {
             .is_some_and(|(w, h)| digits(w) && digits(h))
 }
 
+/// A whole number as JSON Schema's integer has it: 60 or 60.0; above u32's range it is u32::MAX.
+fn whole_of(v: &Value) -> Option<u32> {
+    let n = v.as_u64().or_else(|| {
+        v.as_f64()
+            .filter(|f| *f >= 0.0 && f.fract() == 0.0)
+            .map(|f| f as u64)
+    })?;
+    Some(n.min(u32::MAX as u64) as u32)
+}
+
+/// A whole number read leniently: anything else is absent.
+fn whole<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
+    Ok(whole_of(&Value::deserialize(d)?))
+}
+
+/// A required whole number: anything else and the object it is in is not read.
+fn whole_required<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    whole_of(&Value::deserialize(d)?).ok_or_else(|| serde::de::Error::custom("not a whole number"))
+}
+
 fn play_v<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
-    Ok(lenient::<D, u32>(d)?.filter(|v| *v == 1))
+    Ok(whole(d)?.filter(|v| *v == 1))
 }
 
 fn play_video<'de, D: Deserializer<'de>>(
@@ -314,7 +334,7 @@ fn play_rates<'de, D: Deserializer<'de>>(d: D) -> Result<Option<BTreeMap<String,
 fn rates_of(o: serde_json::Map<String, Value>) -> BTreeMap<String, u32> {
     o.into_iter()
         .filter(|(k, _)| PLAY_SIZES.contains(&k.as_str()))
-        .filter_map(|(k, v)| Some((k, u32::deserialize(v).ok()?)))
+        .filter_map(|(k, v)| Some((k, whole_of(&v)?)))
         .filter(|(_, r)| PLAY_RATES.contains(r))
         .collect()
 }
@@ -372,6 +392,7 @@ pub struct PlayDecoder {
     #[serde(deserialize_with = "play_max")]
     pub max: String,
     /// Its rate at `max`; 0 for none.
+    #[serde(deserialize_with = "whole_required")]
     pub max_fps: u32,
     #[serde(deserialize_with = "play_rates_required")]
     pub fps: BTreeMap<String, u32>,
@@ -385,6 +406,7 @@ pub struct PlayCodec {
     pub hw: bool,
     #[serde(deserialize_with = "play_max")]
     pub max: String,
+    #[serde(deserialize_with = "whole_required")]
     pub max_fps: u32,
     #[serde(deserialize_with = "play_rates_required")]
     pub fps: BTreeMap<String, u32>,
@@ -791,7 +813,7 @@ impl Message for Error {
 
 /// `error.format`: a source's codec, size and rate only. Without a codec that is a video MIME type it is not read; a
 /// size below 1 or a rate not above 0 reads as absent.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ErrorFormat {
     /// The source's codec as a MIME type.
     #[serde(deserialize_with = "video_mime")]
@@ -826,7 +848,7 @@ fn video_mime<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
 }
 
 fn side<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
-    Ok(lenient::<D, u32>(d)?.filter(|n| *n >= 1))
+    Ok(whole(d)?.filter(|n| *n >= 1))
 }
 
 fn rate<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
