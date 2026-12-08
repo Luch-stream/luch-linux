@@ -54,8 +54,22 @@ fi
 uid=$(id -u "$LUCH_USER")
 as_user() { runuser -u "$LUCH_USER" -- env XDG_RUNTIME_DIR=/run/user/$uid DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus "$@"; }
 showing() {
-    as_user busctl --user --json=short call dev.luch.Luch1 /dev/luch/Luch1 dev.luch.Luch1 Receivers 2>/dev/null |
-        python3 -c 'import json, sys; sys.exit(0 if any(r[7] for r in json.load(sys.stdin)["data"][0]) else 1)' 2>/dev/null
+    as_user busctl --user --json=short --timeout=10 call dev.luch.Luch1 /dev/luch/Luch1 dev.luch.Luch1 Receivers 2>/dev/null |
+        head -c 1048576 |
+        python3 -I -c 'import json, sys; sys.exit(0 if any(r[7] for r in json.load(sys.stdin)["data"][0]) else 1)' 2>/dev/null
+}
+# A show postpones a new release or a new plugin, at most 6 hours: what says a show runs is the user's own luchd.
+POSTPONED=/var/lib/luch/postponed
+postpone() {
+    local since
+    if ! showing; then rm -f "$POSTPONED"; return 1; fi
+    since=$(cat "$POSTPONED" 2>/dev/null)
+    case $since in '' | *[!0-9]*) since=$(date +%s); echo "$since" >"$POSTPONED" 2>/dev/null ;; esac
+    if [ $(($(date +%s) - since)) -ge 21600 ]; then
+        say "a show has been said to run for 6 hours: not waiting for it any longer"
+        rm -f "$POSTPONED"; return 1
+    fi
+    return 0
 }
 installed=$(as_user flatpak info -c toxblh.luch.Luch 2>/dev/null || true)
 # Only a commit (64 hex digits) is passed on from the user's Flatpak; anything else is no sign of a release.
@@ -72,8 +86,8 @@ bootstrap() {
     T=$(mktemp -d) || return 1
     for base in $RELEASES; do
         rm -f "$T/luch.flatpak" "$T/sum"
-        if curl -fsSL --proto =https -m 30 -o "$T/sum" "$base/luch.flatpak.sha256" &&
-            curl -fsSL --proto =https -m 300 -o "$T/luch.flatpak" "$base/luch.flatpak"; then
+        if curl -fsSL --proto =https --proto-redir =https -m 30 -o "$T/sum" "$base/luch.flatpak.sha256" &&
+            curl -fsSL --proto =https --proto-redir =https -m 300 -o "$T/luch.flatpak" "$base/luch.flatpak"; then
             want=$(cut -d' ' -f1 "$T/sum"); got=$(sha256sum <"$T/luch.flatpak" | cut -d' ' -f1)
             if hex64 "$want" && [ "$got" = "$want" ]; then sha=$got; break; fi
             say "$base: luch.flatpak does not match its SHA-256"
@@ -81,7 +95,7 @@ bootstrap() {
     done
     if [ -z "$sha" ]; then
         say "no source gave luch.flatpak with a matching SHA-256"
-    elif FLATPAK_USER_DIR="$T/fp" flatpak install --user --no-deps --noninteractive -y "$T/luch.flatpak" >/dev/null 2>&1 &&
+    elif FLATPAK_USER_DIR="$T/fp" flatpak install --user --no-deps --noninteractive -y "$T/luch.flatpak" 2>&1 &&
         rel=$(FLATPAK_USER_DIR="$T/fp" flatpak info --user -c toxblh.luch.Luch) && hex64 "$rel"; then
         S=$T/fp/app/toxblh.luch.Luch/current/active/files/share/luch
         bash "$S/deckyheal/luch-deck-root.sh" install "$S" "$sha" "$rel"; rc=$?
@@ -91,9 +105,24 @@ bootstrap() {
     rm -rf "$T"
     return $rc
 }
+# After a failure it is tried again later, each time twice as late (15 minutes, 30, an hour... at most a day).
+BFAIL=/var/lib/luch/failed-bootstrap
 if [ -n "$installed" ] && { [ ! -x "$ROOT" ] || [ "$(stat -c %u "$ROOT")" != 0 ]; }; then
-    say "no root's luch-deck-root.sh (an install by an older Luch): taking the release"
-    bootstrap && say "the release is installed" || say "the release was not installed; at the next check"
+    n=0 next=0
+    read -r n next <"$BFAIL" 2>/dev/null
+    case $n$next in '' | *[!0-9]*) n=0 next=0 ;; esac
+    if [ "$(date +%s)" -lt "$next" ]; then
+        say "no root's luch-deck-root.sh; the release failed $n time(s), tried again after $(date -d "@$next" 2>/dev/null || echo "$next")"
+    else
+        say "no root's luch-deck-root.sh (an install by an older Luch): taking the release"
+        if bootstrap; then
+            say "the release is installed"; rm -f "$BFAIL"
+        else
+            n=$((n + 1)); d=86400; [ "$n" -le 7 ] && d=$((900 << (n - 1)))
+            mkdir -p /var/lib/luch && printf '%s %s\n' "$n" "$(($(date +%s) + d))" >"$BFAIL"
+            say "the release was not installed; tried again in $((d / 60)) minutes"
+        fi
+    fi
 fi
 
 # 2. A new release: the user's Flatpak is not the commit root installed last (the user's Flatpak is only a sign here).
@@ -101,7 +130,7 @@ fi
 #    it. Not while a show runs (the helper and Decky Loader restart): the next run does it.
 restart=0
 if [ -n "$installed" ] && [ -x "$ROOT" ]; then
-    if showing; then
+    if postpone; then
         say "a show is running: a new release is looked for at the next check"
     else
         "$ROOT" update "$commit"
@@ -116,15 +145,9 @@ fi
 # 2b. The plugin in Decky must be root's copy, whole and root's own (an older Luch copied the user's files there): put
 #     back at once when a file is missing, else not during a show.
 if [ -x "$ROOT" ] && ! "$ROOT" deployed "$LUCH_USER"; then
-    missing=1
-    for d in "$HB"/plugins/*/; do
-        if grep -qs '"name": *"Luch' "${d}plugin.json"; then
-            missing=0
-            for f in main.py dist/index.js plugin.json; do [ -e "$d$f" ] || missing=1; done
-            break
-        fi
-    done
-    if [ "$missing" = 1 ] || ! showing; then restart=1
+    # Whether a file of it is missing, looked at by root's script without following a link or opening a FIFO there.
+    missing=0; "$ROOT" missing "$LUCH_USER" && missing=1
+    if [ "$missing" = 1 ] || ! postpone; then restart=1
     else say "the plugin in Decky is not root's copy; a show is running, at the next check"; fi
 fi
 if [ "$restart" = 1 ]; then

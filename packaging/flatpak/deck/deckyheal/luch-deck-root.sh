@@ -12,6 +12,8 @@
 #                                                   installed: download, check, unpack, install. Exit 0 when it
 #                                                   installed one, 3 when there was nothing new, else it failed
 #   luch-deck-root.sh deploy USER                   root's copy of the plugin into Decky's plugin folder
+#   luch-deck-root.sh deployed USER                 0 when Decky's plugin is root's copy, whole and alone
+#   luch-deck-root.sh missing USER                  0 when a file of the plugin is missing in Decky's folder
 #   luch-deck-root.sh setup USER MANAGE_DECKY NEED_DECKY SHARE SHA256 COMMIT
 #                                                   what luch-setup's password is for; prints "decky" and "plugin"
 #                                                   on stdout as it gets through those stages
@@ -43,16 +45,44 @@ store() {
         all_root "$f" && [ ! -L "$f" ] || { say "not root's, removed: $f"; rm -rf "$f"; }
     done
 }
-# Every file and folder under $1 is root's and no one else can write it.
-all_root() { [ -e "$1" ] && [ -z "$(find "$1" \( ! -user root -o -perm -0002 -o -perm -0020 \) -print -quit)" ]; }
-# One install at a time (the heal timer and the Decky plugin may both get to it).
-lock() { exec 9>"$STORE/.lock" && flock -w 600 9 || die "another install holds $STORE/.lock"; }
+# Every file and folder under $1 is root's and no one else can write it; no link either (a release has none).
+all_root() { [ -e "$1" ] && [ -z "$(find "$1" \( -type l -o ! -user root -o -perm -0002 -o -perm -0020 \) -print -quit)" ]; }
+# One install at a time (the heal timer, the Decky plugin and luch-setup may all get to it). The lock file is root's
+# alone (0600): flock needs only a file one can open, and a user holding it would stop every install.
+lock() {
+    [ -n "${LOCKED:-}" ] && return 0
+    if [ -L "$STORE/.lock" ] || [ ! -f "$STORE/.lock" ]; then rm -rf "$STORE/.lock"; install -m600 /dev/null "$STORE/.lock"; fi
+    chmod 600 "$STORE/.lock" && exec 9>>"$STORE/.lock" && flock -w 600 9 || die "another install holds $STORE/.lock"
+    LOCKED=1
+}
 state() { sed -n "s/^$1=//p" "$STORE/release" 2>/dev/null | tail -n1; }
+
+# After a failed download or install the same release is tried again later, each time twice as late (15 minutes, 30,
+# an hour... at most a day), not every 15 minutes. $STORE/failed: the release's SHA-256, how often, when again.
+FAILED=$STORE/failed
+backoff_wait() { # SHA256: 0 when it may be tried now
+    local key n next
+    read -r key n next <"$FAILED" 2>/dev/null || return 0
+    [ "$key" = "$1" ] || return 0
+    case $n$next in '' | *[!0-9]*) return 0 ;; esac
+    [ "$(date +%s)" -ge "$next" ] && return 0
+    say "the release $1 failed $n time(s); tried again after $(date -d "@$next" 2>/dev/null || echo "$next")"
+    return 1
+}
+backoff_fail() { # SHA256
+    local key='' n=0 next d
+    read -r key n next <"$FAILED" 2>/dev/null
+    { [ "$key" = "$1" ] && case $n in '' | *[!0-9]*) false ;; esac; } || n=0
+    n=$((n + 1)); d=86400
+    [ "$n" -le 7 ] && d=$((900 << (n - 1)))
+    printf '%s %s %s\n' "$1" "$n" "$(($(date +%s) + d))" >"$FAILED.new" && mv -f "$FAILED.new" "$FAILED"
+}
 
 # Root's copy of the folder $1 at $2: root's files, the old one replaced in one rename (a running helper keeps its own).
 put_dir() {
     local new="$2.new.$$" old="$2.old.$$"
-    rm -rf "$new" && cp -R "$1" "$new" && chown -R root:root "$new" && chmod -R u+rwX,go+rX,go-w "$new" || return 1
+    rm -rf "$2".new.* "$2".old.*                    # what an install that stopped half-way left
+    cp -R "$1" "$new" && chown -R root:root "$new" && chmod -R u+rwX,go+rX,go-w "$new" || return 1
     if [ -e "$2" ]; then mv "$2" "$old"; fi
     mv "$new" "$2" && rm -rf "$old"
 }
@@ -71,10 +101,13 @@ install_from() { # SHARE SHA256 COMMIT
             die "cannot install $f"
     done
     mkdir -p "$STORE/units"
-    for f in luch-deckyheal.service luch-deckyheal.timer; do install -m644 "$share/deckyheal/$f" "$STORE/units/$f"; done
+    for f in luch-deckyheal.service luch-deckyheal.timer; do
+        install -m644 "$share/deckyheal/$f" "$STORE/units/$f" || die "cannot install $f"
+    done
     # The timer's units follow the release, once luch-setup has put them in.
     if [ -f "$UNITS/luch-deckyheal.timer" ]; then
-        install -m644 "$STORE/units/luch-deckyheal.service" "$STORE/units/luch-deckyheal.timer" "$UNITS/"
+        install -m644 "$STORE/units/luch-deckyheal.service" "$STORE/units/luch-deckyheal.timer" "$UNITS/" ||
+            die "cannot install the self-heal's units"
         systemctl daemon-reload 2>/dev/null
     fi
     printf 'sha256=%s\ncommit=%s\n' "$sha" "$commit" >"$STORE/release.new" && mv -f "$STORE/release.new" "$STORE/release"
@@ -88,9 +121,9 @@ download() {
     local base sha got
     for base in $RELEASES; do
         rm -f "$1/luch.flatpak" "$1/luch.flatpak.sha256"
-        if curl -fsSL --proto =https -m 30 -o "$1/luch.flatpak.sha256" "$base/luch.flatpak.sha256" &&
+        if curl -fsSL --proto =https --proto-redir =https -m 30 -o "$1/luch.flatpak.sha256" "$base/luch.flatpak.sha256" &&
             sha=$(cut -d' ' -f1 "$1/luch.flatpak.sha256") && hex64 "$sha" &&
-            curl -fsSL --proto =https -m 300 -o "$1/luch.flatpak" "$base/luch.flatpak"; then
+            curl -fsSL --proto =https --proto-redir =https -m 300 -o "$1/luch.flatpak" "$base/luch.flatpak"; then
             got=$(sha256sum <"$1/luch.flatpak" | cut -d' ' -f1)
             [ "$got" = "$sha" ] && { echo "$sha"; return 0; }
             say "$base: luch.flatpak does not match its SHA-256, trying the next source"
@@ -104,7 +137,7 @@ download() {
 published() {
     local base t
     for base in $RELEASES; do
-        t=$(curl -fsSL --proto =https -m 30 "$base/luch.flatpak.sha256" 2>/dev/null | cut -d' ' -f1)
+        t=$(curl -fsSL --proto =https --proto-redir =https -m 30 "$base/luch.flatpak.sha256" 2>/dev/null | cut -d' ' -f1)
         hex64 "$t" && { echo "$t"; return 0; }
     done
     return 1
@@ -127,16 +160,20 @@ update() { # [COMMIT of the user's Flatpak]
         # The user's Flatpak is another build (one from a developer, or an older one): nothing to take.
         if [ -n "$user" ] && [ "$user" != "$(state seen)" ]; then
             say "the installed Flatpak ($user) is not the published release; the helper stays at $(state commit)"
-            printf 'seen=%s\n' "$user" >>"$STORE/release"
+            { grep -v '^seen=' "$STORE/release"; printf 'seen=%s\n' "$user"; } >"$STORE/release.new" &&
+                mv -f "$STORE/release.new" "$STORE/release"
         fi
         return 3
     fi
+    backoff_wait "$sha" || return 1
     tmp=$(mktemp -d) || return 1
+    local want=$sha
     sha=$(download "$tmp") && commit=$(unpack "$tmp") &&
         bash "$tmp/fp/app/$APP/current/active/files/share/luch/deckyheal/luch-deck-root.sh" install \
             "$tmp/fp/app/$APP/current/active/files/share/luch" "$sha" "$commit"
     rc=$?
     rm -rf "$tmp"
+    if [ $rc = 0 ]; then rm -f "$FAILED"; else backoff_fail "$want"; fi
     return $rc
 }
 
@@ -151,12 +188,16 @@ home_of() { getent passwd "$1" | cut -d: -f6; }
 # of plain letters, digits, spaces and ._- only, else Luch.
 #   plugin_py deploy|deployed|remove HOME UID STORE_PLUGIN
 plugin_py() {
-    python3 - "$@" <<'EOF'
+    python3 -I - "$@" <<'EOF'
 import os, re, shutil, stat, sys
 
 DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-FILE = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+# O_NONBLOCK: a FIFO the user put there opens at once (and is then refused as no plain file) instead of hanging root.
+FILE = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}\Z")
+# What a deploy that stopped half-way leaves next to the plugin's folder. Decky loads every folder with a plugin.json,
+# hidden ones too, so they are removed, whichever deploy made them.
+LEFT = re.compile(r"\..+\.luch-(new|old)\.[0-9]+\Z")
 FILES = ("main.py", "dist/index.js", "plugin.json")
 cmd, home, uid, src = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
 
@@ -202,8 +243,8 @@ def plugins():
         os.close(hb)
 
 
-def read(fd, rel):
-    """The file rel under the folder fd, not through a link; None when it is not a plain file there."""
+def read(fd, rel, limit=1 << 24):
+    """The file rel under the folder fd, not through a link, at most limit bytes; None when it is not a plain file."""
     parts = rel.split("/")
     fds = []
     try:
@@ -215,7 +256,7 @@ def read(fd, rel):
         with os.fdopen(f, "rb") as fh:
             if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
                 return None
-            return fh.read(1 << 24)
+            return fh.read(limit)
     except OSError:
         return None
     finally:
@@ -229,7 +270,7 @@ def is_luch(pl, name):
     except OSError:
         return False
     try:
-        text = read(fd, "plugin.json")
+        text = read(fd, "plugin.json", 1 << 16)
     finally:
         os.close(fd)
     return text is not None and re.search(rb'"name": *"Luch', text) is not None
@@ -299,12 +340,13 @@ if pl is None:
     if cmd == "deploy":
         say(f"{home}/homebrew/plugins is not a plain folder (or is a link): the plugin is left alone")
         sys.exit(1)
-    sys.exit(0)                                  # nothing there to check or take away
+    sys.exit(0)                                  # nothing there to check, take away or miss
 name = find(pl)
+left = [n for n in os.listdir(pl) if LEFT.match(n)]
 if cmd == "deploy":
+    for n in left:
+        rm(pl, n)
     tmp, old = f".{name}.luch-new.{os.getpid()}", f".{name}.luch-old.{os.getpid()}"
-    rm(pl, tmp)
-    rm(pl, old)
     os.mkdir(tmp, 0o755, dir_fd=pl)
     d = os.open(tmp, DIR, dir_fd=pl)
     if os.fstat(d).st_uid != 0:
@@ -320,7 +362,15 @@ if cmd == "deploy":
     os.rename(tmp, name, src_dir_fd=pl, dst_dir_fd=pl)
     rm(pl, old)
     say(f"the plugin is in {home}/homebrew/plugins/{name}")
+elif cmd == "missing":
+    try:
+        d = os.open(name, DIR, dir_fd=pl)
+    except OSError:
+        sys.exit(0)
+    sys.exit(0 if any(read(d, f, 1) is None for f in FILES) else 1)
 elif cmd == "deployed":
+    if left:
+        sys.exit(1)
     try:
         d = os.open(name, DIR, dir_fd=pl)
     except OSError:
@@ -329,6 +379,8 @@ elif cmd == "deployed":
     same = all(read(s, f) is not None and read(s, f) == read(d, f) for f in FILES)
     sys.exit(0 if same and all_root(d) else 1)
 elif cmd == "remove":
+    for n in left:
+        rm(pl, n)
     rm(pl, name)
 EOF
 }
@@ -347,7 +399,7 @@ deployed() { # USER
 fix_home() { # USER
     local uid gid
     uid=$(id -u "$1") gid=$(id -g "$1")
-    python3 - "$(home_of "$1")" "$uid" "$gid" <<'EOF' || say "could not check the plasma folders"
+    python3 -I - "$(home_of "$1")" "$uid" "$gid" <<'EOF' || say "could not check the plasma folders"
 import os, shutil, sys
 home, uid, gid = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
 FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -384,14 +436,17 @@ EOF
 
 setup() { # USER MANAGE_DECKY NEED_DECKY SHARE SHA256 COMMIT
     local user=$1 manage=$2 need=$3
+    case $manage$need in 00 | 01 | 10 | 11) ;; *) die "bad arguments" ;; esac
+    id -u -- "$user" >/dev/null || die "no user $user"
     exec 3>&1 1>&2                                   # stdout is luch-setup's progress: only the stage names go there
     install_from "$4" "$5" "$6"
     if [ "$need" = 1 ]; then LUCH_USER=$user "$STORE/luch-decky-install.sh" || die "Decky Loader did not install"; fi
     echo decky >&3
     deploy "$user" || die "the plugin was not installed"
     mkdir -p /etc/luch
-    printf 'LUCH_USER=%s\nLUCH_MANAGE_DECKY=%s\n' "$user" "$manage" >/etc/luch/heal.conf
-    install -m644 "$STORE/units/luch-deckyheal.service" "$STORE/units/luch-deckyheal.timer" "$UNITS/"
+    printf 'LUCH_USER=%q\nLUCH_MANAGE_DECKY=%q\n' "$user" "$manage" >/etc/luch/heal.conf      # sourced by the heal
+    install -m644 "$STORE/units/luch-deckyheal.service" "$STORE/units/luch-deckyheal.timer" "$UNITS/" ||
+        die "cannot install the self-heal's units"
     systemctl daemon-reload; systemctl enable --now luch-deckyheal.timer
     fix_home "$user"
     if grep -qsE '^disable-(user-service-)?publishing=yes' /etc/avahi/avahi-daemon.conf; then
@@ -415,9 +470,10 @@ remove() { # USER
 case ${1:-} in
     install) [ $# = 4 ] || die "install SHARE SHA256 COMMIT"; install_from "$2" "$3" "$4" ;;
     update) update "${2:-}" ;;
-    deploy) [ $# = 2 ] || die "deploy USER"; store; deploy "$2" ;;
+    deploy) [ $# = 2 ] || die "deploy USER"; store; lock; deploy "$2" ;;
     deployed) [ $# = 2 ] || die "deployed USER"; deployed "$2" ;;
+    missing) [ $# = 2 ] || die "missing USER"; plugin_py missing "$(home_of "$2")" "$(id -u "$2")" "$STORE/plugin" ;;
     setup) [ $# = 7 ] || die "setup USER MANAGE_DECKY NEED_DECKY SHARE SHA256 COMMIT"; shift; setup "$@" ;;
-    remove) [ $# = 2 ] || die "remove USER"; remove "$2" ;;
+    remove) [ $# = 2 ] || die "remove USER"; store; lock; remove "$2" ;;
     *) sed -n '2,/^# SPDX/p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
 esac

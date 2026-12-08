@@ -60,7 +60,7 @@ case "${1:-}" in
         # leftovers else
         # The user and the plugin folder are arguments, not part of the script: nothing of theirs is read as code.
         # The plugin folder of an older install is in the home folder: removed as the user, never by root by its path.
-        host pkexec sh -c 'if [ -x /var/lib/luch/luch-deck-root.sh ] && [ "$(stat -c %u /var/lib/luch/luch-deck-root.sh)" = 0 ]; then /var/lib/luch/luch-deck-root.sh remove "$1"; else
+        host pkexec /bin/sh -c 'if [ -x /var/lib/luch/luch-deck-root.sh ] && [ "$(stat -c %u /var/lib/luch/luch-deck-root.sh)" = 0 ]; then /var/lib/luch/luch-deck-root.sh remove "$1"; else
             systemctl disable --now luch-deckyheal.timer 2>/dev/null; rm -rf /etc/systemd/system/luch-deckyheal.service /etc/systemd/system/luch-deckyheal.timer /etc/luch /var/lib/luch; systemctl daemon-reload; runuser -u "$1" -- rm -rf -- "$2" 2>/dev/null; systemctl restart plugin_loader; fi' sh "$(id -un)" "$PLUGIN_DIR" || true
         host sh -c "systemctl --user disable --now luchd-flatpak.service 2>/dev/null; rm -f '$UNIT'; systemctl --user daemon-reload
             rm -rf \$HOME/.local/share/plasma/plasmoids/toxblh.luch.panel
@@ -117,9 +117,10 @@ ROOT_SCRIPT="
     sha=
     for base in $RELEASES; do
         rm -f \"\$T/luch.flatpak\" \"\$T/sum\"
-        if curl -fsSL --proto =https -m 30 -o \"\$T/sum\" \"\$base/luch.flatpak.sha256\" &&
-            curl -fsSL --proto =https -m 300 -o \"\$T/luch.flatpak\" \"\$base/luch.flatpak\"; then
+        if curl -fsSL --proto =https --proto-redir =https -m 30 -o \"\$T/sum\" \"\$base/luch.flatpak.sha256\" &&
+            curl -fsSL --proto =https --proto-redir =https -m 300 -o \"\$T/luch.flatpak\" \"\$base/luch.flatpak\"; then
             want=\$(cut -d' ' -f1 \"\$T/sum\"); got=\$(sha256sum < \"\$T/luch.flatpak\" | cut -d' ' -f1)
+            case \$want in *[!0-9a-f]*) want= ;; esac
             if [ \${#want} = 64 ] && [ \"\$got\" = \"\$want\" ]; then sha=\$got; break; fi
             echo \"luch-setup: \$base: luch.flatpak does not match its SHA-256\" >&2
         fi
@@ -300,7 +301,7 @@ fail() {
 # Stages 1-2: Decky Loader and the plugin (root, one password prompt). The job prints "start" when the password is
 # accepted, a line per stage, and "exit:N" at the end.
 : > "$STF"
-( host pkexec sh -c "$ROOT_SCRIPT" sh "$USER_NAME" "$MANAGE_DECKY" "$need_decky" >> "$STF" 2>> "$LOG"; echo "exit:$?" >> "$STF" ) & JOB=$!
+( host pkexec /bin/sh -c "$ROOT_SCRIPT" sh "$USER_NAME" "$MANAGE_DECKY" "$need_decky" >> "$STF" 2>> "$LOG"; echo "exit:$?" >> "$STF" ) & JOB=$!
 if [ "$MODE" = menu ]; then
     # Nothing but the system's password dialog is on the screen until the password is accepted.
     until grep -q '^start' "$STF" || job_over; do sleep 0.3; done
