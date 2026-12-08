@@ -615,6 +615,18 @@ as JSON (coordinates are fractions of the picture). Cleaned (known fields only, 
 as it comes: a caller sending pointer moves keeps them to one a frame itself. On a TV without Luch showing slides
 only `blank` works (a black picture); a pointer or ink is `NotSupported`.
 
+### `SetNav(s id, s nav)`, `NavFailed(s id, s detail)`
+
+The previous and next episode of what a receiver plays for us (PROTOCOL.md 4b, "Episodes"). `nav` is the page's JSON,
+an object (`show`, `season`, `episode`, `title`, `prev`, `next`, `outro_at`, `by`) or `null` for none; a Luch receiver
+gets it as `media_nav` and offers those episodes; another way to the TV ignores it, as does a receiver that answered
+`media_nav` with `unknown` on its current connection (a new connection asks again). Only those fields go on, by
+PROTOCOL.md 4b's rule: JSON numbers from 0 to 2^53 - 1, text one plain line of at most 200 code points (control,
+invisible and direction characters become spaces). `Cast`'s options take the same `nav` for the first `media`.
+`NavFailed` answers a `MediaGo` the caller could not carry out: the receiver hears `nav_failed`. Both are taken only
+from the caller of the last `Cast` to that receiver (`AccessDenied` from anyone else), by the id it cast to; another
+sender's `Cast` without `nav` takes the last one's episodes off the TV (`media_nav` null).
+
 ### `AnswerQuiet(b hide)`
 
 The answer to `QuietAsk`: hide notification banners while presenting or mirroring, or not. Kept until `luchd` stops.
@@ -644,6 +656,14 @@ A browser opened the web receiver and waits: its page shows `code`. luchd also a
 ### `MediaStateChanged(s id, s state)`
 
 Every `media_state` from a receiver, and `{"state":"stopped","reason":...}` when it ends.
+
+### `MediaGo(s id, s to)`
+
+A receiver asks for the other episode (`to`: `"next"` or `"prev"`) of what `Cast` gave it with `nav`. The caller casts
+that episode (a new `Cast` to the same id) or calls `NavFailed`; with neither within 30 s luchd tells the receiver it
+failed itself. The signal goes to the last caller of `Cast` for that id alone (to everyone when that is not known), and
+`luchctl native-host` passes it on as `{"event":"go"}` only for a receiver its own browser cast to. A `to` other than
+those two is logged and ignored.
 
 ### `FindProgress(s status)`
 

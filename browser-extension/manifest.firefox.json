@@ -11,7 +11,8 @@
     "webNavigation",
     "cookies",
     "storage",
-    "declarativeNetRequestWithHostAccess"
+    "declarativeNetRequestWithHostAccess",
+    "scripting"
   ],
   "host_permissions": [
     "<all_urls>"
@@ -19,6 +20,7 @@
   "background": {
     "scripts": [
       "core.js",
+      "episodes.js",
       "background.js"
     ]
   },
@@ -28,10 +30,24 @@
         "<all_urls>"
       ],
       "js": [
+        "session.js"
+      ],
+      "all_frames": true,
+      "match_about_blank": true,
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
         "core.js",
+        "episodes.js",
         "content.js"
       ],
       "all_frames": true,
+      "match_about_blank": true,
       "run_at": "document_idle"
     }
   ],

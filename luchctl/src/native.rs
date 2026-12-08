@@ -9,10 +9,15 @@
 //!      {"id":5,"op":"stop","receiver":R}                 → {"id":5,"ok":true}
 //!      {"id":6,"op":"version"}                           → {"id":6,"ok":"0.6.2"}
 //!      {"id":7,"op":"levels"}                            → {"id":7,"ok":[{"id":R,"levels":{...}}]}
+//!      {"id":8,"op":"nav","receiver":R,"nav":{...}|null}  → {"id":8,"ok":true} (SetNav: the TV's media_nav)
+//!      {"id":9,"op":"nav","receiver":R,"failed":"why"}    → {"id":9,"ok":true} (NavFailed: the TV's nav_failed)
 //! A row of "receivers" carries "levels": {"text":"🔊 35% · 🔋 80%","volume","muted","battery","charging"} (PROTOCOL.md
 //! 4e), the fields not known left out, {} when nothing is. "levels" answers with what is known and asks every TV
 //! again (RefreshLevels).
 //! Out, unasked: {"event":"state","receiver":R,"state":{...}} for every MediaStateChanged;
+//!               {"event":"go","receiver":R,"to":"next"|"prev"} for a MediaGo of a TV this browser cast to (the TV
+//!               asks for another episode; luchd sends the signal to the Cast's caller, and another browser's host
+//!               passes on none of its);
 //!               {"event":"levels","tvs":[{"id":R,"levels":{...}}]} for 2.5 s after a "levels", for each TV whose
 //!               levels changed (LevelsChanged), under its row's id.
 //! A failure answers {"id":n,"error":"<luchd's reason>"}.
@@ -55,6 +60,21 @@ pub fn read_frame(r: &mut impl Read) -> io::Result<Option<Value>> {
     serde_json::from_slice(&buf)
         .map(Some)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+/// The extension's next request: a frame that is not JSON (a lone surrogate the page's text left, say) is skipped,
+/// not the end of the host; None when stdin ends or a length cannot be trusted (the stream is out of step then).
+pub fn next_request(r: &mut impl Read) -> Option<Value> {
+    loop {
+        match read_frame(r) {
+            Ok(Some(v)) => return Some(v),
+            Ok(None) => return None,
+            Err(e) if e.get_ref().is_some_and(|i| i.is::<serde_json::Error>()) => {
+                eprintln!("luchctl native-host: a message that is not JSON, skipped: {e}");
+            }
+            Err(_) => return None,
+        }
+    }
 }
 
 pub fn write_frame(w: &mut impl Write, v: &Value) -> io::Result<()> {
@@ -191,8 +211,63 @@ pub async fn handle(
             p.stop_cast(&receiver()?).await.map_err(err_text)?;
             Ok(json!(true))
         }
+        "nav" => {
+            let id = receiver()?;
+            match nav_request(req)? {
+                Nav::Set(nav) => p.set_nav(&id, &nav).await.map_err(err_text)?,
+                Nav::Failed(why) => p.nav_failed(&id, &why).await.map_err(err_text)?,
+            }
+            Ok(json!(true))
+        }
         op => Err(format!("unknown op {op}")),
     }
+}
+
+/// What an `op:"nav"` asks: the page's episodes (JSON for SetNav) or that it could not switch (NavFailed).
+#[derive(Debug, PartialEq)]
+pub enum Nav {
+    Set(String),
+    Failed(String),
+}
+
+pub fn nav_request(req: &Value) -> Result<Nav, String> {
+    if let Some(why) = req.get("failed") {
+        return Ok(Nav::Failed(
+            why.as_str()
+                .unwrap_or("the page could not switch the episode")
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .take(300)
+                .collect(),
+        ));
+    }
+    match req.get("nav") {
+        Some(n) if n.is_object() || n.is_null() => Ok(Nav::Set(n.to_string())),
+        _ => Err("nav must be an object or null".into()),
+    }
+}
+
+/// The receivers this browser cast to: a TV's media_go (a D-Bus signal every luchctl hears) goes only to the browser
+/// that cast there, not to another browser's host on the same desktop.
+#[derive(Default)]
+pub struct Owned(std::collections::HashSet<String>);
+
+impl Owned {
+    pub fn cast(&mut self, id: &str) {
+        self.0.insert(id.to_string());
+    }
+    pub fn stop(&mut self, id: &str) {
+        self.0.remove(id);
+    }
+    pub fn wants(&self, id: &str) -> bool {
+        self.0.contains(id)
+    }
+}
+type Owners = Arc<Mutex<Owned>>;
+
+/// The TV's media_go as the extension's event.
+pub fn go_event(id: &str, to: &str) -> Value {
+    json!({"event": "go", "receiver": id, "to": to})
 }
 
 type Out = Arc<Mutex<io::Stdout>>;
@@ -246,6 +321,7 @@ async fn gateway(gw: &Gateways, out: &Out) -> io::Result<Arc<Gateway>> {
 pub async fn run(p: Luch1Proxy<'static>) -> Result<(), String> {
     let out: Out = Arc::new(Mutex::new(io::stdout()));
     let gw: Gateways = Arc::default();
+    let owners: Owners = Arc::default();
     // Media state from luchd, passed on as it comes.
     {
         let out = out.clone();
@@ -264,10 +340,27 @@ pub async fn run(p: Luch1Proxy<'static>) -> Result<(), String> {
             }
         });
     }
+    // The TV asks for another episode: the extension switches it.
+    {
+        let out = out.clone();
+        let owners = owners.clone();
+        let mut gos = p.receive_media_go().await.map_err(|e| e.to_string())?;
+        tokio::spawn(async move {
+            while let Some(g) = gos.next().await {
+                let Ok(a) = g.args() else { continue };
+                if !owners.lock().unwrap().wants(a.id) {
+                    continue; // another browser's cast: its host answers
+                }
+                if write_frame(&mut *out.lock().unwrap(), &go_event(a.id, a.to)).is_err() {
+                    std::process::exit(0);
+                }
+            }
+        });
+    }
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Value>(16);
     std::thread::spawn(move || {
         let mut stdin = io::stdin().lock();
-        while let Ok(Some(v)) = read_frame(&mut stdin) {
+        while let Some(v) = next_request(&mut stdin) {
             if tx.blocking_send(v).is_err() {
                 break;
             }
@@ -284,10 +377,20 @@ pub async fn run(p: Luch1Proxy<'static>) -> Result<(), String> {
         let p = p.clone();
         let out = out.clone();
         let gw = gw.clone();
+        let owners = owners.clone();
         tokio::spawn(async move {
             let id = req["id"].clone();
             let msg = match handle(&p, &req, &gw, &out).await {
-                Ok(v) => json!({"id": id, "ok": v}),
+                Ok(v) => {
+                    if let Some(r) = req["receiver"].as_str() {
+                        match req["op"].as_str() {
+                            Some("cast") => owners.lock().unwrap().cast(r),
+                            Some("stop") => owners.lock().unwrap().stop(r),
+                            _ => {}
+                        }
+                    }
+                    json!({"id": id, "ok": v})
+                }
                 Err(e) => json!({"id": id, "error": e}),
             };
             let _ = write_frame(&mut *out.lock().unwrap(), &msg);
@@ -478,6 +581,70 @@ mod tests {
         assert_eq!(read_frame(&mut r).unwrap().unwrap()["op"], "receivers");
         assert_eq!(read_frame(&mut r).unwrap().unwrap()["op"], "état");
         assert!(read_frame(&mut r).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_go_is_passed_on_only_for_a_tv_this_browser_cast_to() {
+        let mut o = Owned::default();
+        assert!(!o.wants("tv"), "another browser's cast");
+        o.cast("tv");
+        assert!(o.wants("tv"));
+        assert!(!o.wants("other"));
+        o.stop("tv");
+        assert!(!o.wants("tv"));
+    }
+
+    #[test]
+    fn nav_requests_and_go_events() {
+        let set = nav_request(
+            &json!({"op": "nav", "receiver": "tv", "nav": {"episode": 5, "next": {"episode": 6}}}),
+        )
+        .unwrap();
+        let Nav::Set(text) = set else {
+            panic!("{set:?}")
+        };
+        assert_eq!(
+            serde_json::from_str::<Value>(&text).unwrap()["next"]["episode"],
+            6
+        );
+        assert_eq!(
+            nav_request(&json!({"nav": null})).unwrap(),
+            Nav::Set("null".into())
+        );
+        assert_eq!(
+            nav_request(&json!({"failed": "no list"})).unwrap(),
+            Nav::Failed("no list".into())
+        );
+        assert!(matches!(
+            nav_request(&json!({"failed": 5})).unwrap(),
+            Nav::Failed(_)
+        ));
+        assert!(nav_request(&json!({"nav": "next"})).is_err());
+        assert!(nav_request(&json!({})).is_err());
+        assert_eq!(
+            go_event("tv", "next"),
+            json!({"event": "go", "receiver": "tv", "to": "next"})
+        );
+    }
+
+    #[test]
+    fn a_frame_that_is_not_json_is_skipped_not_the_end() {
+        let frame = |b: &[u8]| {
+            let mut v = (b.len() as u32).to_ne_bytes().to_vec();
+            v.extend_from_slice(b);
+            v
+        };
+        let mut all = frame(br#"{"id":1,"op":"nav","nav":{"title":"\ud800"}}"#); // a lone surrogate
+        all.extend(frame(b"{x}"));
+        all.extend(frame(br#"{"id":2,"op":"receivers"}"#));
+        let mut r = io::Cursor::new(all);
+        assert_eq!(next_request(&mut r).unwrap()["id"], 2);
+        assert!(next_request(&mut r).is_none());
+        let mut huge = io::Cursor::new((MAX_IN + 1).to_ne_bytes().to_vec());
+        assert!(
+            next_request(&mut huge).is_none(),
+            "a length it cannot trust ends it"
+        );
     }
 
     #[test]

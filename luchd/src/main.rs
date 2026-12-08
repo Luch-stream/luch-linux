@@ -29,6 +29,7 @@ mod limits;
 mod log;
 mod mirror;
 mod mpris;
+mod nav;
 mod notes;
 mod p2p;
 mod pair;
@@ -129,6 +130,13 @@ struct State {
     stills: std::collections::HashSet<String>,
     /// Receivers we stopped: a report still on its way is no longer news, until the next media_ready.
     stopped: std::collections::HashSet<String>,
+    /// Receivers' media_go waiting for the browser's other episode (nav.rs).
+    nav_waits: nav::Waits,
+    /// Receivers that answered media_nav with "unknown" (older ones): no more of it.
+    no_nav: std::collections::HashSet<String>,
+    /// Who cast to each receiver last, under which id (nav.rs): its MediaGo goes to that caller alone, and only that
+    /// caller's SetNav and NavFailed count.
+    casters: nav::Casters,
     /// Receivers asking for pairing: where the code typed here goes, and the state for Pairing (JSON).
     codes: HashMap<String, mpsc::Sender<CodeTyped>>,
     pairing: HashMap<String, Value>,
@@ -1556,132 +1564,60 @@ impl Luch {
         items: Vec<String>,
         options: String,
         #[zbus(connection)] conn: &Connection,
+        #[zbus(header)] hdr: zbus::message::Header<'_>,
     ) -> fdo::Result<String> {
-        let o = cast::Options::parse(&options).map_err(fdo::Error::InvalidArgs)?;
-        let forced = match o.transport.as_deref() {
-            None | Some("") | Some("auto") => None,
-            Some(t) => Some(tv::Kind::parse(t).ok_or_else(|| {
-                fdo::Error::InvalidArgs(format!(
-                    "transport must be luch, cast, airplay or dlna, not {t}"
-                ))
-            })?),
+        let caller = hdr.sender().map(|s| s.to_string());
+        self.cast_from(id, items, options, conn, caller).await
+    }
+
+    /// The previous and next episode of what a receiver plays for us, from the page (PROTOCOL.md 4b, "Episodes"):
+    /// `nav` is JSON, an object or null (no offer). Sent as `media_nav` to a Luch receiver; others have no use for it.
+    /// Taken only from the receiver's caster (`Cast`'s caller), under the id it cast to.
+    async fn set_nav(
+        &self,
+        id: String,
+        nav: String,
+        #[zbus(header)] hdr: zbus::message::Header<'_>,
+    ) -> fdo::Result<()> {
+        let v = nav::parse(&nav).map_err(fdo::Error::InvalidArgs)?;
+        let sender = hdr.sender().map(|s| s.to_string());
+        let id = {
+            let s = self.st.lock().await;
+            if !s.casters.may(&id, sender.as_deref()) {
+                return Err(fdo::Error::AccessDenied("another sender cast there".into()));
+            }
+            let id = s.casters.conn_of(&id);
+            if !s.conns.contains_key(&id) || s.no_nav.contains(&id) {
+                return Ok(());
+            }
+            id
         };
-        let groups = self.groups().await;
-        // A TV reached only by Miracast (on the LAN or over Wi-Fi Direct) has no way that plays media.
-        let mirror_only = groups
-            .iter()
-            .find(|g| g.ways.iter().any(|w| w.id == id))
-            .filter(|g| g.ways.iter().all(|w| w.kind == tv::Kind::Miracast));
-        let way = tv::pick(&groups, &id, forced, "media")
-            .or(mirror_only.map(|g| &g.ways[0]))
-            .cloned();
-        if forced.is_some() && way.is_none() {
-            return Err(fdo::Error::InvalidArgs(format!(
-                "{id} cannot be reached that way: see Devices for its transports"
-            )));
-        }
-        // Several things for one TV: the row's id stays the handle, whichever way it plays.
-        let id = match way {
-            Some(w) if w.kind == tv::Kind::Miracast => {
-                return Err(fdo::Error::NotSupported(format!(
-                    "{} is a Miracast sink: it shows a mirrored screen (Mirror), not media",
-                    w.name
-                )));
+        self.send_to(&id, nav::media_nav(v)).await
+    }
+
+    /// The page could not switch to the episode a receiver's `media_go` asked for: the receiver hears `nav_failed`.
+    async fn nav_failed(
+        &self,
+        id: String,
+        detail: String,
+        #[zbus(header)] hdr: zbus::message::Header<'_>,
+    ) -> fdo::Result<()> {
+        let sender = hdr.sender().map(|s| s.to_string());
+        let (id, connected) = {
+            let mut s = self.st.lock().await;
+            if !s.casters.may(&id, sender.as_deref()) {
+                return Err(fdo::Error::AccessDenied("another sender cast there".into()));
             }
-            Some(w) if w.kind != tv::Kind::Luch => {
-                let d = self
-                    .tvs
-                    .device(&w.id)
-                    .ok_or_else(|| fdo::Error::Failed("the TV went away".into()))?;
-                return self.cast_to_tv(&id, d, items, o, conn).await;
-            }
-            Some(w) => w.id,
-            None => id,
+            let id = s.casters.conn_of(&id);
+            s.nav_waits.answered(&id);
+            let connected = s.conns.contains_key(&id);
+            (id, connected)
         };
-        if !self.st.lock().await.conns.contains_key(&id) {
-            self.connect(id.clone(), conn).await?;
+        if !connected {
+            return Ok(());
         }
-        let c = self.st.lock().await.conns.get(&id).cloned();
-        let c = c.ok_or_else(|| fdo::Error::Failed("receiver went away".into()))?;
-        let (me, tv) = c
-            .addrs
-            .ok_or_else(|| fdo::Error::NotSupported("the web receiver cannot play media".into()))?;
-        let srv = files()
-            .await
-            .map_err(|e| fdo::Error::Failed(format!("cannot serve files: {e}")))?;
-        // Documents that are not PDF yet are turned into PDF first (LibreOffice; takes a few seconds).
-        let mut items = items;
-        for i in items.iter_mut() {
-            if cast::kind_of(i) == cast::Kind::Document && !i.to_ascii_lowercase().ends_with(".pdf")
-            {
-                let path = std::path::PathBuf::from(i.strip_prefix("file://").unwrap_or(i));
-                let out = std::env::temp_dir().join(format!("luch-doc-{}", std::process::id()));
-                let pdf = tokio::task::spawn_blocking(move || cast::to_pdf(&path, &out))
-                    .await
-                    .map_err(|e| fdo::Error::Failed(e.to_string()))?
-                    .map_err(fdo::Error::Failed)?;
-                *i = pdf.to_string_lossy().into_owned();
-            }
-        }
-        let msg = cast::build(&items, &o, srv, tv, me).map_err(fdo::Error::InvalidArgs)?;
-        let wire_kind = msg["t"].as_str().unwrap_or("").to_string();
-        let kind = if wire_kind == "open_app" {
-            "app".to_string()
-        } else {
-            wire_kind.clone()
-        };
-        let mut events = c.events.subscribe();
-        c.cmd
-            .send(Cmd::Send(msg))
-            .await
-            .map_err(|_| fdo::Error::Failed("channel closed".into()))?;
-        let answer = timeout(Duration::from_secs(10), async {
-            loop {
-                match events.recv().await {
-                    Ok(v)
-                        if v["t"] == "media_ready"
-                            || v["t"] == "photo_ready"
-                            || v["t"] == "doc_ready"
-                            || v["t"] == "app_opened" =>
-                    {
-                        return Ok(())
-                    }
-                    Ok(v)
-                        if v["t"] == "error" && v["for"] == "open_app" && v["code"] == "no_app" =>
-                    {
-                        return Err("the TV has no YouTube app".to_string())
-                    }
-                    Ok(v)
-                        if v["t"] == "error"
-                            && v["for"] == wire_kind.as_str()
-                            && v["code"] == "unknown" =>
-                    {
-                        return Err(format!(
-                            "this receiver version cannot show {kind} yet: update it"
-                        ))
-                    }
-                    Ok(v)
-                        if v["t"] == "error"
-                            && (v["for"] == wire_kind.as_str() || v["for"].is_null()) =>
-                    {
-                        return Err(format!(
-                            "{}{}",
-                            v["code"].as_str().unwrap_or("error"),
-                            v["detail"]
-                                .as_str()
-                                .map(|d| format!(": {d}"))
-                                .unwrap_or_default()
-                        ))
-                    }
-                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(_) => return Err("channel closed".to_string()),
-                }
-            }
-        })
-        .await
-        .map_err(|_| fdo::Error::Failed("the receiver did not answer".into()))?;
-        answer.map_err(fdo::Error::Failed)?;
-        Ok(kind)
+        let detail: String = nav::line(&detail).chars().take(300).collect();
+        self.send_to(&id, nav::failed(&detail)).await
     }
 
     /// Asks the receiver about what it plays: `cmd` is a `media_cmd` (PROTOCOL.md 4b) without "t", as JSON:
@@ -1719,6 +1655,11 @@ impl Luch {
         id: String,
         #[zbus(connection)] conn: &Connection,
     ) -> fdo::Result<()> {
+        {
+            let mut s = self.st.lock().await;
+            let c = s.casters.conn_of(&id);
+            s.casters.stop(&c);
+        }
         if let Some(r) = self.tvs.stop(&id).await {
             if let (Some(srv), Some(d)) = (FILES.get(), self.tvs.device(&id)) {
                 srv.forget(d.address);
@@ -1988,11 +1929,12 @@ impl Luch {
             }
         }
         let options = json!({ "title": name }).to_string();
-        self.cast(
+        self.cast_from(
             id.clone(),
             vec![pdf.to_string_lossy().into_owned()],
             options,
             conn,
+            None,
         )
         .await?;
         let (c, welcome, doc, receiver_name) = {
@@ -2169,12 +2111,167 @@ impl Luch {
     #[zbus(signal)]
     async fn media_state_changed(e: &SignalEmitter<'_>, id: &str, state: &str) -> zbus::Result<()>;
 
+    /// A receiver asks for the previous or next episode of what it plays: `to` is "prev" or "next". Whoever cast it
+    /// (the browser) casts that episode or calls NavFailed; after 30 s luchd tells the receiver it failed itself.
+    #[zbus(signal)]
+    async fn media_go(e: &SignalEmitter<'_>, id: &str, to: &str) -> zbus::Result<()>;
+
     /// A presentation or mirroring began and Quiet is "ask": ask the person, answer with AnswerQuiet.
     #[zbus(signal)]
     async fn quiet_ask(e: &SignalEmitter<'_>) -> zbus::Result<()>;
 }
 
 impl Luch {
+    /// `Cast`, from D-Bus or luchd itself (`caller`: the D-Bus caller's unique name, whose MediaGo it gets).
+    async fn cast_from(
+        &self,
+        id: String,
+        items: Vec<String>,
+        options: String,
+        conn: &Connection,
+        caller: Option<String>,
+    ) -> fdo::Result<String> {
+        let asked = id.clone();
+        let o = cast::Options::parse(&options).map_err(fdo::Error::InvalidArgs)?;
+        let with_nav = o.nav.is_some();
+        let forced = match o.transport.as_deref() {
+            None | Some("") | Some("auto") => None,
+            Some(t) => Some(tv::Kind::parse(t).ok_or_else(|| {
+                fdo::Error::InvalidArgs(format!(
+                    "transport must be luch, cast, airplay or dlna, not {t}"
+                ))
+            })?),
+        };
+        let groups = self.groups().await;
+        // A TV reached only by Miracast (on the LAN or over Wi-Fi Direct) has no way that plays media.
+        let mirror_only = groups
+            .iter()
+            .find(|g| g.ways.iter().any(|w| w.id == id))
+            .filter(|g| g.ways.iter().all(|w| w.kind == tv::Kind::Miracast));
+        let way = tv::pick(&groups, &id, forced, "media")
+            .or(mirror_only.map(|g| &g.ways[0]))
+            .cloned();
+        if forced.is_some() && way.is_none() {
+            return Err(fdo::Error::InvalidArgs(format!(
+                "{id} cannot be reached that way: see Devices for its transports"
+            )));
+        }
+        // Several things for one TV: the row's id stays the handle, whichever way it plays.
+        let id = match way {
+            Some(w) if w.kind == tv::Kind::Miracast => {
+                return Err(fdo::Error::NotSupported(format!(
+                    "{} is a Miracast sink: it shows a mirrored screen (Mirror), not media",
+                    w.name
+                )));
+            }
+            Some(w) if w.kind != tv::Kind::Luch => {
+                let d = self
+                    .tvs
+                    .device(&w.id)
+                    .ok_or_else(|| fdo::Error::Failed("the TV went away".into()))?;
+                return self.cast_to_tv(&id, d, items, o, conn).await;
+            }
+            Some(w) => w.id,
+            None => id,
+        };
+        if !self.st.lock().await.conns.contains_key(&id) {
+            self.connect(id.clone(), conn).await?;
+        }
+        let c = self.st.lock().await.conns.get(&id).cloned();
+        let c = c.ok_or_else(|| fdo::Error::Failed("receiver went away".into()))?;
+        let (me, tv) = c
+            .addrs
+            .ok_or_else(|| fdo::Error::NotSupported("the web receiver cannot play media".into()))?;
+        let srv = files()
+            .await
+            .map_err(|e| fdo::Error::Failed(format!("cannot serve files: {e}")))?;
+        // Documents that are not PDF yet are turned into PDF first (LibreOffice; takes a few seconds).
+        let mut items = items;
+        for i in items.iter_mut() {
+            if cast::kind_of(i) == cast::Kind::Document && !i.to_ascii_lowercase().ends_with(".pdf")
+            {
+                let path = std::path::PathBuf::from(i.strip_prefix("file://").unwrap_or(i));
+                let out = std::env::temp_dir().join(format!("luch-doc-{}", std::process::id()));
+                let pdf = tokio::task::spawn_blocking(move || cast::to_pdf(&path, &out))
+                    .await
+                    .map_err(|e| fdo::Error::Failed(e.to_string()))?
+                    .map_err(fdo::Error::Failed)?;
+                *i = pdf.to_string_lossy().into_owned();
+            }
+        }
+        let msg = cast::build(&items, &o, srv, tv, me).map_err(fdo::Error::InvalidArgs)?;
+        let wire_kind = msg["t"].as_str().unwrap_or("").to_string();
+        let kind = if wire_kind == "open_app" {
+            "app".to_string()
+        } else {
+            wire_kind.clone()
+        };
+        let mut events = c.events.subscribe();
+        c.cmd
+            .send(Cmd::Send(msg))
+            .await
+            .map_err(|_| fdo::Error::Failed("channel closed".into()))?;
+        let answer = timeout(Duration::from_secs(10), async {
+            loop {
+                match events.recv().await {
+                    Ok(v)
+                        if v["t"] == "media_ready"
+                            || v["t"] == "photo_ready"
+                            || v["t"] == "doc_ready"
+                            || v["t"] == "app_opened" =>
+                    {
+                        return Ok(())
+                    }
+                    Ok(v)
+                        if v["t"] == "error" && v["for"] == "open_app" && v["code"] == "no_app" =>
+                    {
+                        return Err("the TV has no YouTube app".to_string())
+                    }
+                    Ok(v)
+                        if v["t"] == "error"
+                            && v["for"] == wire_kind.as_str()
+                            && v["code"] == "unknown" =>
+                    {
+                        return Err(format!(
+                            "this receiver version cannot show {kind} yet: update it"
+                        ))
+                    }
+                    Ok(v)
+                        if v["t"] == "error"
+                            && (v["for"] == wire_kind.as_str() || v["for"].is_null()) =>
+                    {
+                        return Err(format!(
+                            "{}{}",
+                            v["code"].as_str().unwrap_or("error"),
+                            v["detail"]
+                                .as_str()
+                                .map(|d| format!(": {d}"))
+                                .unwrap_or_default()
+                        ))
+                    }
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(_) => return Err("channel closed".to_string()),
+                }
+            }
+        })
+        .await
+        .map_err(|_| fdo::Error::Failed("the receiver did not answer".into()))?;
+        answer.map_err(fdo::Error::Failed)?;
+        // The other episode a media_go asked for, if it was one: answered. Its next MediaGo goes to this caller.
+        let other = {
+            let mut s = self.st.lock().await;
+            s.nav_waits.answered(&id);
+            let before = s.casters.go_to(&id).and_then(|(_, who)| who);
+            s.casters.cast(&id, &asked, caller.as_deref());
+            before.is_some() && before != caller && !s.no_nav.contains(&id)
+        };
+        // Another sender's cast without episodes: the TV drops the last one's buttons.
+        if other && !with_nav {
+            let _ = self.send_to(&id, nav::media_nav(Value::Null)).await;
+        }
+        Ok(kind)
+    }
+
     /// The id a mirroring is kept under, from any id of the same TV: Mirror takes a TV's row (say its DLNA or Cast
     /// id) and mirrors by one of its ways (its AirPlay device), so StopMirror and Stats by the row find it too.
     async fn mirror_key(&self, id: String) -> String {
@@ -3333,6 +3430,8 @@ async fn install(
     let (events, _) = broadcast::channel(64);
     {
         let mut st = st.lock().await;
+        // A new connection may be an updated receiver: it is asked for media_nav again.
+        st.no_nav.remove(&id);
         st.conns.insert(
             id.clone(),
             Conn {
@@ -3606,6 +3705,9 @@ async fn run_channel(
                     }
                     "bye" => break "bye from receiver",
                     "error" => {
+                        if v["for"] == "media_nav" && v["code"] == "unknown" {
+                            st.lock().await.no_nav.insert(id.clone()); // an older receiver
+                        }
                         eprintln!("[luchd] {name}: error {v}");
                         let _ = events.send(v);
                     }
@@ -3669,6 +3771,54 @@ async fn run_channel(
                         levels::heard(&st, &conn, &id, &v).await;
                         let _ = events.send(v);
                     }
+                    "media_go" => {
+                        // The receiver asks for another episode (PROTOCOL.md 4b, "Episodes"): to the browser.
+                        if let Some(to) = nav::to_of(&v) {
+                            let (n, to_whom) = {
+                                let mut s = st.lock().await;
+                                (s.nav_waits.asked(&id), s.casters.go_to(&id))
+                            };
+                            // To whoever cast there, under the id it cast to (a TV's row); another browser's host
+                            // would not know the page. Everyone when the caller is not known or has left the bus.
+                            let (as_id, mut caller) = to_whom.unwrap_or_else(|| (id.clone(), None));
+                            if let Some(c) = caller.clone() {
+                                let here = match zbus::fdo::DBusProxy::new(&conn).await {
+                                    Ok(d) => match zbus::names::BusName::try_from(c.as_str()) {
+                                        Ok(name) => d.name_has_owner(name).await.unwrap_or(true),
+                                        Err(_) => false,
+                                    },
+                                    Err(_) => true,
+                                };
+                                if !here {
+                                    st.lock().await.casters.gone(&c);
+                                    caller = None;
+                                }
+                            }
+                            if let Ok(e) = SignalEmitter::new(&conn, p::DBUS_PATH) {
+                                let e = match caller.as_deref().map(zbus::names::BusName::try_from) {
+                                    Some(Ok(name)) => e.set_destination(name),
+                                    _ => e,
+                                };
+                                let _ = Luch::media_go(&e, &as_id, to).await;
+                            }
+                            let (st, id) = (st.clone(), id.clone());
+                            tokio::spawn(async move {
+                                tokio::time::sleep(nav::WAIT).await;
+                                let cmd = {
+                                    let mut s = st.lock().await;
+                                    if !s.nav_waits.expired(&id, n) {
+                                        return;
+                                    }
+                                    s.conns.get(&id).map(|c| c.cmd.clone())
+                                };
+                                if let Some(cmd) = cmd {
+                                    let _ = cmd.send(Cmd::Send(nav::failed("the browser did not switch the episode"))).await;
+                                }
+                            });
+                        } else {
+                            eprintln!("[luchd] {name}: media_go to {}: not next or prev, ignored", v["to"]);
+                        }
+                    }
                     "media_key" => {
                         // The TV's remote, for the player on this computer (PROTOCOL.md 4d).
                         let key = v["key"].as_str().unwrap_or("").to_string();
@@ -3722,6 +3872,7 @@ async fn run_channel(
     {
         let mut s = st.lock().await;
         s.conns.remove(&id);
+        s.casters.stop(&id);
         s.playing.remove(&id);
         s.stills.remove(&id);
         s.secure.remove(&id);

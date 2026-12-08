@@ -18,7 +18,7 @@ test("Chrome: a service worker, no background scripts, the key that fixes its id
 });
 
 test("Firefox: background scripts with core.js first, and the id the host manifest allows", () => {
-  assert.deepEqual(firefox.background, { scripts: ["core.js", "background.js"] });
+  assert.deepEqual(firefox.background, { scripts: ["core.js", "episodes.js", "background.js"] });
   assert.equal(firefox.browser_specific_settings.gecko.id, "luch@toxblh.github.io");
 });
 
@@ -26,11 +26,13 @@ test("both ask for the same and ship the same scripts", () => {
   assert.ok(!chrome.permissions.includes("activeTab"), "the host permissions already cover the open tab");
   assert.deepEqual(chrome.permissions, firefox.permissions);
   assert.deepEqual(chrome.host_permissions, firefox.host_permissions);
-  assert.deepEqual(chrome.content_scripts, firefox.content_scripts);
+  // Chrome's match_origin_as_fallback aside (Firefox goes by match_about_blank), the same scripts in the same frames.
+  const plain = (list) => list.map(({ match_origin_as_fallback, ...c }) => c);
+  assert.deepEqual(plain(chrome.content_scripts), plain(firefox.content_scripts));
   assert.equal(chrome.version, firefox.version);
   for (const f of pkg.FILES) assert.ok(fs.existsSync(path.join(dir, f)), f);
   // What the manifests and the popup load is all packed.
-  const used = [...chrome.content_scripts[0].js, ...firefox.background.scripts, chrome.background.service_worker,
+  const used = [...chrome.content_scripts.flatMap((c) => c.js), ...firefox.background.scripts, chrome.background.service_worker,
     chrome.action.default_popup, ...Object.values(chrome.icons), "popup.js"];
   for (const f of used) assert.ok(pkg.FILES.includes(f), f);
   for (const src of fs.readFileSync(path.join(dir, "popup.html"), "utf8").matchAll(/src="([^"]+)"/g)) {
@@ -38,6 +40,26 @@ test("both ask for the same and ship the same scripts", () => {
   }
   const sh = fs.readFileSync(path.join(dir, "make-firefox.sh"), "utf8");
   for (const f of pkg.FILES) assert.ok(sh.includes(f), `make-firefox.sh copies ${f}`);
+});
+
+test("only session.js runs in the page's own world from the start; main.js goes in when the background asks", () => {
+  for (const m of [chrome, firefox]) {
+    const main = m.content_scripts.find((c) => c.world === "MAIN");
+    assert.deepEqual(main.js, ["session.js"]);
+    assert.equal(main.run_at, "document_start", "before the page sets its MediaSession handlers");
+    assert.equal(main.all_frames, true);
+    const own = m.content_scripts.find((c) => c.world !== "MAIN");
+    assert.deepEqual(own.js, ["core.js", "episodes.js", "content.js"]);
+    assert.ok(!m.content_scripts.some((c) => c.js.includes("main.js")), "main.js is not on every page");
+    assert.ok(m.permissions.includes("scripting"), "scripting.executeScript into the page's world");
+    // A player in an about:blank or srcdoc frame (built by the page's script) is a frame like any other.
+    for (const c of m.content_scripts) assert.equal(c.match_about_blank, true);
+  }
+  for (const c of chrome.content_scripts) assert.equal(c.match_origin_as_fallback, true);
+  assert.ok(pkg.FILES.includes("session.js") && pkg.FILES.includes("main.js"));
+  // content_scripts "world" and scripting's world "MAIN": Chrome 111 (102), Firefox 128.
+  assert.ok(Number(chrome.minimum_chrome_version) >= 111);
+  assert.ok(parseFloat(firefox.browser_specific_settings.gecko.strict_min_version) >= 128);
 });
 
 test("the stores' limits: name, description in every language, Firefox's data consent", () => {

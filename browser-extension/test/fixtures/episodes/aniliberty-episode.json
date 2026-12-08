@@ -1,0 +1,74 @@
+{
+ "id": "uuid-2",
+ "ordinal": 2,
+ "name": "Серия про 2",
+ "opening": {
+  "start": 0,
+  "stop": 90
+ },
+ "ending": {
+  "start": 1302,
+  "stop": 1400
+ },
+ "release": {
+  "id": 9000,
+  "name": {
+   "main": "Фрирен",
+   "english": "Frieren"
+  },
+  "episodes": [
+   {
+    "id": "uuid-3",
+    "ordinal": 3,
+    "name": "Серия про 3",
+    "opening": {
+     "start": 0,
+     "stop": 90
+    },
+    "ending": {
+     "start": 1303,
+     "stop": 1400
+    }
+   },
+   {
+    "id": "uuid-1",
+    "ordinal": 1,
+    "name": "Начало",
+    "opening": {
+     "start": 0,
+     "stop": 90
+    },
+    "ending": {
+     "start": 1301,
+     "stop": 1400
+    }
+   },
+   {
+    "id": "uuid-2",
+    "ordinal": 2,
+    "name": "Серия про 2",
+    "opening": {
+     "start": 0,
+     "stop": 90
+    },
+    "ending": {
+     "start": 1302,
+     "stop": 1400
+    }
+   },
+   {
+    "id": "uuid-4",
+    "ordinal": 4,
+    "name": "Серия про 4",
+    "opening": {
+     "start": 0,
+     "stop": 90
+    },
+    "ending": {
+     "start": 1304,
+     "stop": 1400
+    }
+   }
+  ]
+ }
+}

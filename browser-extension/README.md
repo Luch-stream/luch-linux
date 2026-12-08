@@ -70,6 +70,16 @@ How the video gets to the TV:
   Media3) and on a Chromecast; an older Luch receiver says so instead. The same receivers play HLS in fragmented MP4
   (PeerTube) and with separate sound tracks. Relayed, a manifest's pieces come through this computer too.
 - Sites with DRM (Netflix and the like) cannot be cast this way.
+- **Previous and next episode** on the TV (its buttons under the controls, the remote's previous/next keys, "next
+  episode in N…" near the end) where the page says which episode plays: Kodik (not in a site's one-episode iframe),
+  YummyAnime (the site's own list, the same dubbing and player), Playerjs (its playlist, never into another dubbing),
+  Collaps, JW Player and Video.js playlists, Jut.su, AniLiberty, Animevost, HDRezka, Jellyfin and Emby, else a page's
+  MediaSession next/previous, schema.org `TVEpisode`, `rel=next` or a "next episode" link one episode on.
+  `episodes.js` reads the frame; `session.js` keeps a page's MediaSession handlers from the start, and `main.js`,
+  put into the page's own world when the background asks (`scripting`), reads the players only their JS API knows.
+  What comes from the page's world is the page's to make up: it is cleaned to plain one-line text, ranked by the
+  extension itself and kept apart from its own adapters. The other episode, a new source of the same `<video>`, a new
+  iframe or a new page, goes to the same TV from its start; a player that waits for a click is started without sound.
 
 ## The host's messages
 
@@ -89,6 +99,8 @@ Requests and their answers:
 | `{"id":5,"op":"stop","receiver":R}` | `{"id":5,"ok":true}` |
 | `{"id":6,"op":"version"}` | `{"id":6,"ok":"0.4.0"}` |
 | `{"id":7,"op":"levels"}` | `{"id":7,"ok":[{"id":R,"levels":{…}}]}`, then `{"event":"levels","tvs":[…]}` for 2.5 s (below) |
+| `{"id":8,"op":"nav","receiver":R,"nav":{…}\|null}` | `{"id":8,"ok":true}`: the TV gets `media_nav` |
+| `{"id":9,"op":"nav","receiver":R,"failed":"why"}` | `{"id":9,"ok":true}`: the TV gets `nav_failed` for its `media_go` |
 
 A failure answers `{"id":n,"error":"<reason>"}`; `bad_link` in it means the TV refused the link at once (a host it
 cannot resolve), and the extension tries the next way. Unasked, the host sends `{"event":"state","receiver":R,
@@ -104,6 +116,11 @@ then asks every TV again (luchd's `RefreshLevels`: a Luch TV with the probe hell
 renderer over RenderingControl) and for 2.5 s sends `{"event":"levels","tvs":[{"id":R,"levels":{…}}]}` for each TV
 whose levels changed, `R` the row's id. Nothing waits for the TVs; one that does not answer keeps its values. A host
 that knows nothing of levels answers `levels` with an error, and the popup shows none.
+
+**Episodes** (luch-android PROTOCOL.md 4b, "Episodes"). `options.nav` of a `cast` is the episode playing and its
+neighbours; the host puts it into the TV's `media` (a TV other than Luch ignores it). When the TV asks for the other
+episode the host sends `{"event":"go","receiver":R,"to":"next"|"prev"}`; the extension answers with a new `cast` of that
+episode, or `op:"nav"` with `failed`. A host that heard neither within 30 s tells the TV `nav_failed` itself.
 
 **Through the browser** (`via: browser`) the host shares a link with the TV as for a relayed one, but every request
 the TV makes for it, a playlist's pieces included, becomes a fetch the extension makes:
