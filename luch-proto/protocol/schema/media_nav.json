@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://luch.altlinux.team/protocol/schema/media_nav.json",
+  "title": "MediaNav",
+  "description": "Where the video playing (media, PROTOCOL.md 4b) sits in a series, sent again whenever that changes; null takes the offer of other episodes away. The same object is media's nav.",
+  "type": "object",
+  "required": ["t", "nav"],
+  "additionalProperties": false,
+  "properties": {
+    "t": {"const": "media_nav"},
+    "nav": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/nav"}]}
+  },
+  "$defs": {
+    "episode": {
+      "description": "Another episode: what the receiver shows on its button. All may be left out.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "season": {"type": ["number", "null"], "minimum": 0, "maximum": 9007199254740991},
+        "episode": {"type": ["number", "null"], "minimum": 0, "maximum": 9007199254740991},
+        "title": {"type": "string", "maxLength": 200}
+      }
+    },
+    "nav": {
+      "description": "The episode playing and its neighbours. Every field may be left out; prev and next null or absent when there is no such episode.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "show": {"description": "The series' name.", "type": "string", "maxLength": 200},
+        "season": {"type": ["number", "null"], "minimum": 0, "maximum": 9007199254740991},
+        "episode": {"description": "May be 12.5 (a recap).", "type": ["number", "null"], "minimum": 0, "maximum": 9007199254740991},
+        "title": {"description": "The episode's own name.", "type": "string", "maxLength": 200},
+        "prev": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/episode"}]},
+        "next": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/episode"}]},
+        "outro_at": {"description": "Where the end credits begin, s.", "type": ["number", "null"], "minimum": 0, "maximum": 9007199254740991},
+        "by": {"description": "Who found it (a player or site adapter's id), for reports; lowercased by a receiver, which drops one that then fails the pattern.", "type": "string", "pattern": "^[a-z0-9_.-]{1,40}$"}
+      }
+    }
+  }
+}

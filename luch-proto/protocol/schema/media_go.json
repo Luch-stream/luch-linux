@@ -1,0 +1,13 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://luch.altlinux.team/protocol/schema/media_go.json",
+  "title": "MediaGo",
+  "description": "The receiver asks the sender of the media for the previous or next episode (PROTOCOL.md 4b, Episodes); only for a side media's nav has. The answer is a new media, or error nav_failed for media_go.",
+  "type": "object",
+  "required": ["t", "to"],
+  "additionalProperties": false,
+  "properties": {
+    "t": {"const": "media_go"},
+    "to": {"enum": ["next", "prev"]}
+  }
+}
