@@ -252,17 +252,19 @@ static GLuint program(const char *frag, char *why, size_t n) {
 // 1 coverage, 2 none).
 #define MAX_LAYERS 6 // Intel's displays have up to five planes besides the cursor
 #define MAX_PLANES 16 // that can show on one screen
-// The layers' samplers and px_at, which blends them, are written for the number of layers the driver links
+// The layers' samplers and blend(), which lays them over each other, are written for the number of layers the driver links
 // (frag_source): six external samplers and the cursor's are more than some drivers have units for (LUCH-3A).
 #define FRAG_TOP "#version 300 es\n#extension GL_OES_EGL_image_external_essl3 : require\nprecision highp float;\n"
 #define FRAG_HEAD "uniform vec4 dst[6], area[6]; uniform int layers;\n" \
                   "uniform vec2 how[6];\n" \
                   "uniform samplerExternalOES cur; uniform vec4 crect; uniform bool has_cur; uniform int taps;\n" \
                   "in vec2 uv; out vec4 o;\n" \
-                  "vec3 over(vec3 c, samplerExternalOES t, int i, vec2 p) { if (i >= layers) return c;\n" \
-                  "  vec2 q = (p - dst[i].xy) / dst[i].zw;\n" \
-                  "  if (any(lessThan(q, vec2(0.0))) || any(greaterThan(q, vec2(1.0)))) return c;\n" \
-                  "  vec4 k = texture(t, area[i].xy + q * area[i].zw);\n" \
+                  /* Where layer i's rectangle covers p, its texel k (read by blend(), which names the layer's sampler) */ \
+                  /* laid over c. No GLSL function here takes a sampler: NVIDIA's compiler refuses one (LUCH-3N).     */ \
+                  "bool inside(int i, vec2 p, out vec2 t) { vec2 q = (p - dst[i].xy) / dst[i].zw;\n" \
+                  "  t = area[i].xy + q * area[i].zw;\n" \
+                  "  return !(any(lessThan(q, vec2(0.0))) || any(greaterThan(q, vec2(1.0)))); }\n" \
+                  "vec3 over(vec3 c, vec4 k, int i) {\n" \
                   "  if (how[i].y > 1.5) k.a = 1.0; else if (how[i].y > 0.5) k.rgb *= k.a;\n" \
                   "  k *= how[i].x; return k.rgb + c * (1.0 - k.a); }\n" \
                   "vec3 px_at(vec2 p) { vec3 c = blend(p);\n" \
@@ -290,16 +292,19 @@ static const char *FRAG_UV = FRAG_HEAD
 static int max_layers = MAX_LAYERS;
 
 /// A fragment shader of `body` (FRAG_Y or FRAG_UV) blending `n` layers: their samplers l0.. and blend(), which lays
-/// them over black bottom up. malloc'ed.
+/// them over black bottom up, each layer's texture read inline by its own sampler's name. malloc'ed.
 static char *frag_source(const char *body, int n) {
-    size_t cap = strlen(FRAG_TOP) + strlen(body) + 1024;
+    size_t cap = strlen(FRAG_TOP) + strlen(body) + 256 + (size_t)n * 160;
     char *src = malloc(cap);
     if (!src) DIE("out of memory");
     size_t at = (size_t)snprintf(src, cap, "%suniform samplerExternalOES", FRAG_TOP);
     for (int i = 0; i < n; i++) at += (size_t)snprintf(src + at, cap - at, "%s l%d", i ? "," : "", i);
-    at += (size_t)snprintf(src + at, cap - at, ";\nvec3 blend(vec2 p);\n%s\nvec3 blend(vec2 p) { vec3 c = vec3(0.0);", body);
-    for (int i = 0; i < n; i++) at += (size_t)snprintf(src + at, cap - at, " c = over(c, l%d, %d, p);", i, i);
-    snprintf(src + at, cap - at, " return c; }\n");
+    at += (size_t)snprintf(src + at, cap - at, ";\nvec3 blend(vec2 p);\n%s\nvec3 blend(vec2 p) { vec3 c = vec3(0.0); vec2 t;", body);
+    for (int i = 0; i < n; i++)
+        at += (size_t)snprintf(src + at, cap - at,
+                               "\n  if (%d >= layers) return c; if (inside(%d, p, t)) c = over(c, texture(l%d, t), %d);",
+                               i, i, i, i);
+    snprintf(src + at, cap - at, "\n  return c; }\n");
     return src;
 }
 
@@ -1053,4 +1058,31 @@ int luch_kms_encoder_refusal(const char *render, const char *codec, int cpu, cha
     if (open_encoder(render, &codec, cpu, 256, 144, 60, 1000, NULL, &c, &pool, &software, why, n) < 0) return 1;
     avcodec_free_context(&c); av_buffer_unref(&pool);
     return 0;
+}
+
+// The fragment shader luch-kms builds for `n` layers: the Y one, or the UV one with `uv`. malloc'ed. For the tests.
+char *luch_kms_frag_source(int uv, int n) { return frag_source(uv ? FRAG_UV : FRAG_Y, n); }
+
+// Whether the programs for `n` layers build on the default EGL display (Mesa's surfaceless one, llvmpipe without a
+// GPU): 0, 1 with the compiler's or linker's words in `why`, or -1 with no EGL/GLES 3 context to build them in. For
+// the tests; the grabber builds them through programs().
+int luch_kms_shaders_refusal(int n, char *why, size_t len) {
+    snprintf(why, len, "no EGL");
+    EGLDisplay d = eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, NULL);
+    if (d == EGL_NO_DISPLAY || !eglInitialize(d, NULL, NULL) || !eglBindAPI(EGL_OPENGL_ES_API)) return -1;
+    const EGLint ctx_attr[] = { EGL_CONTEXT_MAJOR_VERSION, 3, EGL_NONE };
+    EGLContext ctx = eglCreateContext(d, EGL_NO_CONFIG_KHR, EGL_NO_CONTEXT, ctx_attr);
+    if (ctx == EGL_NO_CONTEXT || !eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, ctx)) { eglTerminate(d); return -1; }
+    int r = 0;
+    for (int uv = 0; uv < 2 && !r; uv++) {
+        char *src = luch_kms_frag_source(uv, n);
+        GLuint p = program(src, why, len);
+        free(src);
+        if (p) glDeleteProgram(p); else r = 1;
+    }
+    if (!r) snprintf(why, len, "%s", (const char *)glGetString(GL_RENDERER));
+    eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    eglDestroyContext(d, ctx);
+    eglTerminate(d);
+    return r;
 }
