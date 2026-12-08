@@ -607,7 +607,8 @@ only `blank` works (a black picture); a pointer or ink is `NotSupported`.
 The previous and next episode of what a receiver plays for us (PROTOCOL.md 4b, "Episodes"). `nav` is the page's JSON,
 an object (`show`, `season`, `episode`, `title`, `prev`, `next`, `outro_at`, `by`) or `null` for none; a Luch receiver
 gets it as `media_nav` and offers those episodes; another way to the TV ignores it, as does a receiver that answered
-`media_nav` with `unknown` once. `Cast`'s options take the same `nav` for the first `media`. `NavFailed` answers a
+`media_nav` with `unknown` on its current connection (a new connection asks again). Only those fields go on: numbers
+as numbers, text as one plain line of at most 300 characters (control and direction characters become spaces). `Cast`'s options take the same `nav` for the first `media`. `NavFailed` answers a
 `MediaGo` the caller could not carry out: the receiver hears `nav_failed`.
 
 ### `AnswerQuiet(b hide)`
@@ -644,7 +645,9 @@ Every `media_state` from a receiver, and `{"state":"stopped","reason":...}` when
 
 A receiver asks for the other episode (`to`: `"next"` or `"prev"`) of what `Cast` gave it with `nav`. The caller casts
 that episode (a new `Cast` to the same id) or calls `NavFailed`; with neither within 30 s luchd tells the receiver it
-failed itself. `luchctl native-host` passes it to the browser extension as `{"event":"go"}`.
+failed itself. The signal goes to the last caller of `Cast` for that id alone (to everyone when that is not known), and
+`luchctl native-host` passes it on as `{"event":"go"}` only for a receiver its own browser cast to. A `to` other than
+those two is logged and ignored.
 
 ### `FindProgress(s status)`
 

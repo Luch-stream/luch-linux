@@ -11,7 +11,8 @@
 //!      {"id":7,"op":"nav","receiver":R,"nav":{...}|null}  → {"id":7,"ok":true} (SetNav: the TV's media_nav)
 //!      {"id":8,"op":"nav","receiver":R,"failed":"why"}    → {"id":8,"ok":true} (NavFailed: the TV's nav_failed)
 //! Out, unasked: {"event":"state","receiver":R,"state":{...}} for every MediaStateChanged, and
-//! {"event":"go","receiver":R,"to":"next"|"prev"} for every MediaGo (the TV asks for another episode).
+//! {"event":"go","receiver":R,"to":"next"|"prev"} for a MediaGo of a TV this browser cast to (the TV asks for
+//! another episode; luchd sends the signal to the Cast's caller, and another browser's host passes on none of its).
 //! A failure answers {"id":n,"error":"<luchd's reason>"}.
 //!
 //! A cast `via: browser` goes to luchd as one relayed through this process's gateway (gateway.rs), whose fetches the
@@ -181,6 +182,7 @@ pub fn nav_request(req: &Value) -> Result<Nav, String> {
             why.as_str()
                 .unwrap_or("the page could not switch the episode")
                 .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
                 .take(300)
                 .collect(),
         ));
@@ -190,6 +192,24 @@ pub fn nav_request(req: &Value) -> Result<Nav, String> {
         _ => Err("nav must be an object or null".into()),
     }
 }
+
+/// The receivers this browser cast to: a TV's media_go (a D-Bus signal every luchctl hears) goes only to the browser
+/// that cast there, not to another browser's host on the same desktop.
+#[derive(Default)]
+pub struct Owned(std::collections::HashSet<String>);
+
+impl Owned {
+    pub fn cast(&mut self, id: &str) {
+        self.0.insert(id.to_string());
+    }
+    pub fn stop(&mut self, id: &str) {
+        self.0.remove(id);
+    }
+    pub fn wants(&self, id: &str) -> bool {
+        self.0.contains(id)
+    }
+}
+type Owners = Arc<Mutex<Owned>>;
 
 /// The TV's media_go as the extension's event.
 pub fn go_event(id: &str, to: &str) -> Value {
@@ -215,6 +235,7 @@ async fn gateway(gw: &Gateways, out: &Out) -> io::Result<Arc<Gateway>> {
 pub async fn run(p: Luch1Proxy<'static>) -> Result<(), String> {
     let out: Out = Arc::new(Mutex::new(io::stdout()));
     let gw: Gateways = Arc::default();
+    let owners: Owners = Arc::default();
     // Media state from luchd, passed on as it comes.
     {
         let out = out.clone();
@@ -236,10 +257,14 @@ pub async fn run(p: Luch1Proxy<'static>) -> Result<(), String> {
     // The TV asks for another episode: the extension switches it.
     {
         let out = out.clone();
+        let owners = owners.clone();
         let mut gos = p.receive_media_go().await.map_err(|e| e.to_string())?;
         tokio::spawn(async move {
             while let Some(g) = gos.next().await {
                 let Ok(a) = g.args() else { continue };
+                if !owners.lock().unwrap().wants(a.id) {
+                    continue; // another browser's cast: its host answers
+                }
                 if write_frame(&mut *out.lock().unwrap(), &go_event(a.id, a.to)).is_err() {
                     std::process::exit(0);
                 }
@@ -266,10 +291,20 @@ pub async fn run(p: Luch1Proxy<'static>) -> Result<(), String> {
         let p = p.clone();
         let out = out.clone();
         let gw = gw.clone();
+        let owners = owners.clone();
         tokio::spawn(async move {
             let id = req["id"].clone();
             let msg = match handle(&p, &req, &gw, &out).await {
-                Ok(v) => json!({"id": id, "ok": v}),
+                Ok(v) => {
+                    if let Some(r) = req["receiver"].as_str() {
+                        match req["op"].as_str() {
+                            Some("cast") => owners.lock().unwrap().cast(r),
+                            Some("stop") => owners.lock().unwrap().stop(r),
+                            _ => {}
+                        }
+                    }
+                    json!({"id": id, "ok": v})
+                }
                 Err(e) => json!({"id": id, "error": e}),
             };
             let _ = write_frame(&mut *out.lock().unwrap(), &msg);
@@ -426,6 +461,17 @@ mod tests {
         assert_eq!(read_frame(&mut r).unwrap().unwrap()["op"], "receivers");
         assert_eq!(read_frame(&mut r).unwrap().unwrap()["op"], "état");
         assert!(read_frame(&mut r).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_go_is_passed_on_only_for_a_tv_this_browser_cast_to() {
+        let mut o = Owned::default();
+        assert!(!o.wants("tv"), "another browser's cast");
+        o.cast("tv");
+        assert!(o.wants("tv"));
+        assert!(!o.wants("other"));
+        o.stop("tv");
+        assert!(!o.wants("tv"));
     }
 
     #[test]
