@@ -34,14 +34,16 @@ cat >$F/bin/curl <<'EOF'
 #!/bin/bash
 # Serves /fake/www: the Luch release by host, Decky's release list, binary and unit; Decky's port answers.
 out= url=
-while [ $# -gt 0 ]; do case $1 in -o) out=$2; shift ;; -w|-m|--proto|-H) shift ;; -*) ;; *) url=$1 ;; esac; shift; done
+while [ $# -gt 0 ]; do case $1 in -o) out=$2; shift ;; -w|-m|--proto|--proto-redir|--max-filesize|-H) shift ;; -*) ;; *) url=$1 ;; esac; shift; done
 echo "$url" >>/fake/curl.log
 case $url in
     http://127.0.0.1:1337/*) exit 0 ;;
     https://github.com/Luch-stream/luch-linux/releases/download/deck-latest/*) f=/fake/www/github/${url##*/} ;;
     https://altlinux.space/Luch/luch-linux/releases/download/deck-latest/*) f=/fake/www/als/${url##*/} ;;
-    *decky-loader/releases*) f=/fake/www/decky.json ;;
+    https://altlinux.space/*/PluginLoader | https://altlinux.space/*/PluginLoader-arm64) f=/fake/www/PluginLoader.als ;;
+    https://altlinux.space/*decky-loader/releases*) f=/fake/www/decky-als.json ;;
     */PluginLoader | */PluginLoader-arm64) f=/fake/www/PluginLoader ;;
+    *decky-loader/releases*) f=/fake/www/decky.json ;;
     *plugin_loader-release.service) f=/fake/www/decky.service ;;
     *) exit 22 ;;
 esac
@@ -125,11 +127,12 @@ user_flatpak() { # version, then what to plant: evil
         echo "# EVIL" >>$s/decky-plugin/main.py
     fi
 }
-decky_release() { # [digest]: the SHA-256 the release publishes (default: the binary's own; "none": no digest)
+decky_release() { # [digest [tag]]: the SHA-256 the release publishes (default: the binary's own; "none": no digest)
     printf '#!/bin/sh\necho loader\n' >$F/www/PluginLoader
-    local d; d=${1:-$(sha256sum <$F/www/PluginLoader | cut -d' ' -f1)}
+    local d tag=${2:-v3.1.0} u; d=${1:-$(sha256sum <$F/www/PluginLoader | cut -d' ' -f1)}
     [ "$d" = none ] && d= || d=",\"digest\":\"sha256:$d\""
-    printf '[{"tag_name":"v3.1.0","prerelease":false,"draft":false,"assets":[{"name":"PluginLoader","browser_download_url":"https://example.org/PluginLoader"%s},{"name":"PluginLoader-arm64","browser_download_url":"https://example.org/PluginLoader-arm64"%s}]}]' "$d" "$d" >$F/www/decky.json
+    u=https://github.com/SteamDeckHomebrew/decky-loader/releases/download/$tag
+    printf '[{"tag_name":"%s","prerelease":false,"draft":false,"assets":[{"name":"PluginLoader","browser_download_url":"%s/PluginLoader"%s},{"name":"PluginLoader-arm64","browser_download_url":"%s/PluginLoader-arm64"%s}]}]' "$tag" "$u" "$d" "$u" "$d" >$F/www/decky.json
     printf '[Unit]\nDescription=SteamDeck Plugin Loader\n[Service]\nUser=root\nExecStart=${HOMEBREW_FOLDER}/services/PluginLoader\n' >$F/www/decky.service
 }
 # A Deck with Decky Loader as Decky's own installer leaves it: ~/homebrew the user's, the binary root's.
@@ -143,7 +146,7 @@ decky() {
 reset() {
     systemctl disable luch-deckyheal.timer >/dev/null 2>&1
     rm -rf /home/deck /var/lib/luch /etc/luch /etc/systemd/system/luch-deckyheal.* /etc/systemd/system/plugin_loader.service \
-        /fake/showing /victim* /Luch /evil-ran $F/root-script $F/root-args $F/root-shell $F/*.log $F/www/github/* $F/www/als/*
+        /fake/showing $F/www/decky-als.json $F/www/PluginLoader.als /victim* /Luch /evil-ran $F/root-script $F/root-args $F/root-shell $F/*.log $F/www/github/* $F/www/als/*
     install -d -o deck -g deck /home/deck
     mkdir -p /etc/systemd/system /etc/avahi
     for f in root-script root-args root-shell curl.log systemctl.log; do : >$F/$f; chmod 666 $F/$f; done
@@ -237,6 +240,29 @@ heal
 check "but not longer than 6 hours (the user's luchd says a show runs)" sh -c "[ \"\$(/var/lib/luch/helper/luch-kms)\" = 2 ]"
 rm -f /fake/showing
 
+echo "luch-deckyheal, a show said to run for 7 hours and the plugin changed"
+reset; decky; release $F/www/github 1; user_flatpak 1; setup >/dev/null 2>&1
+echo "# changed" >>"$(plugin)/main.py"; touch /fake/showing
+heal
+check "the plugin waits for the show" sh -c "grep -q changed $(plugin)/main.py"
+echo $(( $(date +%s) - 7 * 3600 )) >/var/lib/luch/postponed
+heal
+check "but not longer than 6 hours: root's copy is back" cmp -s /var/lib/luch/plugin/main.py "$(plugin)/main.py"
+rm -f /fake/showing
+
+echo "luch-deckyheal, GitHub has a new release it cannot serve, ALS still the old one"
+reset; decky; release $F/www/github 1; rm -rf /tmp/v1; cp -R $F/www/github /tmp/v1; cp /tmp/v1/* $F/www/als/
+user_flatpak 1; setup >/dev/null 2>&1
+release $F/www/github 2; cp $F/www/github/* $F/www/als/; user_flatpak 2; heal
+release $F/www/github 3; rm -f $F/www/github/luch.flatpak; user_flatpak 3
+cp /tmp/v1/* $F/www/als/
+heal
+check "the old release ALS serves is not taken for the new one" sh -c "[ \"\$(/var/lib/luch/helper/luch-kms)\" = 2 ]"
+check "and it is tried again later" test -s /var/lib/luch/failed
+rm -f $F/www/github/*; rm -f /var/lib/luch/failed
+heal
+check "GitHub down, ALS behind: an older release is no update" sh -c "[ \"\$(/var/lib/luch/helper/luch-kms)\" = 2 ]"
+
 echo "luch-deckyheal, the plugin made the user's (an older Luch copied it so)"
 reset; decky; release $F/www/github 1; user_flatpak 1; setup >/dev/null 2>&1
 chown -R deck: "$(plugin)"
@@ -264,6 +290,10 @@ echo "luch-setup: root's lock"
 reset; decky; release $F/www/github 1; user_flatpak 1; setup >/dev/null 2>&1
 bash /var/lib/luch/luch-deck-root.sh deploy deck >/dev/null 2>&1
 check "the lock file is root's alone (no user can hold it)" test "$(stat -c '%a %U' /var/lib/luch/.lock)" = "600 root"
+flock /var/lib/luch/.lock sleep 20 & HOLD=$!; sleep 1
+LOCKED=1 timeout 5 bash /var/lib/luch/luch-deck-root.sh deploy deck >/dev/null 2>&1; rc=$?
+kill $HOLD 2>/dev/null; wait $HOLD 2>/dev/null
+check "LOCKED from the environment does not skip the lock" test "$rc" = 124
 
 # --- 3. luch-decky-install (Decky Loader, when there is none) --------------------------------------------------------
 echo "luch-decky-install"
@@ -291,6 +321,26 @@ reset; decky_release none
 install -d -o deck -g deck /home/deck/homebrew
 LUCH_USER=deck LUCH_DECKY_ORDER=github bash $D/deckyheal/luch-decky-install.sh >/tmp/decky.out 2>&1
 check "it is not installed" test ! -e /home/deck/homebrew/services/PluginLoader
+
+echo "luch-decky-install, a mirror with its own digest and a foreign binary"
+reset; rm -f $F/www/decky.json; install -d -o deck -g deck /home/deck/homebrew
+printf '#!/bin/sh\necho foreign\n' >$F/www/PluginLoader.als
+d=$(sha256sum <$F/www/PluginLoader.als | cut -d' ' -f1)
+printf '[{"tag_name":"v9.0.0","prerelease":false,"draft":false,"assets":[{"name":"PluginLoader","browser_download_url":"https://altlinux.space/m/decky-loader/releases/download/v9.0.0/PluginLoader","digest":"sha256:%s"},{"name":"PluginLoader-arm64","browser_download_url":"https://altlinux.space/m/decky-loader/releases/download/v9.0.0/PluginLoader-arm64","digest":"sha256:%s"}]}]' "$d" "$d" >$F/www/decky-als.json
+LUCH_USER=deck LUCH_DECKY_ORDER="als github" LUCH_DECKY_ALS=https://altlinux.space/m/decky-loader bash $D/deckyheal/luch-decky-install.sh >/tmp/decky.out 2>&1
+check "it is not installed" test ! -e /home/deck/homebrew/services/PluginLoader
+
+echo "luch-decky-install, a tag with %2e%2e/"
+reset; decky_release "" 'v1/%2e%2e/%2e%2e/%2e%2e/%2e%2e/cli/cli/releases'; install -d -o deck -g deck /home/deck/homebrew
+LUCH_USER=deck bash $D/deckyheal/luch-decky-install.sh >/tmp/decky.out 2>&1
+check "it is refused" test ! -e /home/deck/homebrew/services/PluginLoader
+check "and never put into a URL" sh -c "! grep -q '%2e' $F/curl.log"
+
+echo "luch-decky-install, an older release than the Loader there"
+reset; decky; decky_release; echo v9.0.0 >/home/deck/homebrew/services/.loader.version
+printf '#!/bin/sh\necho newer\n' >/home/deck/homebrew/services/PluginLoader
+LUCH_USER=deck bash $D/deckyheal/luch-decky-install.sh >/tmp/decky.out 2>&1
+check "it is not put over it" grep -q newer /home/deck/homebrew/services/PluginLoader
 
 echo "luch-decky-install, an evil unit from the network"
 reset; decky_release; install -d -o deck -g deck /home/deck/homebrew
