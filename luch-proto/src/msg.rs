@@ -191,6 +191,9 @@ pub struct Hardware {
     pub audio: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub audio_red: Option<bool>,
+    /// What cast media plays here (PROTOCOL.md 5, hw.play).
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub play: Option<Play>,
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub display: Option<Display>,
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
@@ -241,6 +244,113 @@ pub struct VideoDecoder {
     pub ten_bit: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub low_latency: Option<bool>,
+}
+
+/// `hw.play` (PROTOCOL.md 5): what cast media (4b) plays here, the criteria a sender picks a source by. Empty when the
+/// receiver could not read it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Play {
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub v: Option<u32>,
+    /// Per video MIME type with a decoder at all; one missing has none.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_map"
+    )]
+    pub video: Option<BTreeMap<String, PlayCodec>>,
+}
+
+/// The sizes `hw.play` gives rates for, by their short side.
+pub const PLAY_SIZES: [&str; 5] = ["2160", "1440", "1080", "720", "480"];
+/// The rates it gives, 0 for none.
+pub const PLAY_RATES: [u32; 6] = [0, 24, 25, 30, 50, 60];
+
+/// Per size by its short side, the highest of 60, 50, 30, 25, 24 the decoder plays it at (0 for none), read entry
+/// by entry: another size, or a rate between the steps or of the wrong type, is left out.
+fn play_rates<'de, D: Deserializer<'de>>(d: D) -> Result<Option<BTreeMap<String, u32>>, D::Error> {
+    Ok(match Value::deserialize(d)? {
+        Value::Object(o) => Some(
+            o.into_iter()
+                .filter(|(k, _)| PLAY_SIZES.contains(&k.as_str()))
+                .filter_map(|(k, v)| Some((k, u32::deserialize(v).ok()?)))
+                .filter(|(_, r)| PLAY_RATES.contains(r))
+                .collect(),
+        ),
+        _ => None,
+    })
+}
+
+/// The rates a required `fps` holds, empty when it is not an object.
+fn play_rates_or_default<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<BTreeMap<String, u32>, D::Error> {
+    Ok(play_rates(d)?.unwrap_or_default())
+}
+
+/// One decoder for cast media (`hw.play.video[mime].fallback`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlayDecoder {
+    #[serde(deserialize_with = "lenient_or_default")]
+    pub decoder: String,
+    /// A hardware decoder.
+    #[serde(deserialize_with = "lenient_or_default")]
+    pub hw: bool,
+    /// The largest size it plays, "WxH"; empty for none.
+    #[serde(deserialize_with = "lenient_or_default")]
+    pub max: String,
+    /// Its rate at `max`; 0 for none.
+    #[serde(deserialize_with = "lenient_or_default")]
+    pub max_fps: u32,
+    #[serde(deserialize_with = "play_rates_or_default")]
+    pub fps: BTreeMap<String, u32>,
+}
+
+/// `hw.play.video[mime]`: the decoder that does the most for a codec, with what it takes, where its rates came from
+/// and the best software one.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlayCodec {
+    #[serde(deserialize_with = "lenient_or_default")]
+    pub decoder: String,
+    #[serde(deserialize_with = "lenient_or_default")]
+    pub hw: bool,
+    #[serde(deserialize_with = "lenient_or_default")]
+    pub max: String,
+    #[serde(deserialize_with = "lenient_or_default")]
+    pub max_fps: u32,
+    #[serde(deserialize_with = "play_rates_or_default")]
+    pub fps: BTreeMap<String, u32>,
+    /// Where the rates came from: "points", "measured" or "declared".
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub by: Option<String>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_list"
+    )]
+    pub profiles: Option<Vec<String>>,
+    #[serde(
+        rename = "10bit",
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient"
+    )]
+    pub ten_bit: Option<bool>,
+    /// The HDR profiles the decoder takes ("hdr10", "hdr10plus").
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_list"
+    )]
+    pub hdr: Option<Vec<String>>,
+    /// Sizes whose rate a playback here took back, with the rate declared before.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "play_rates"
+    )]
+    pub lowered: Option<BTreeMap<String, u32>>,
+    /// The best software decoder when the first is hardware.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub fallback: Option<PlayDecoder>,
 }
 
 /// `hw.display`: the receiver's screen.
@@ -585,6 +695,13 @@ pub struct Error {
     /// The id of the request refused, when it had one (a probe, PROTOCOL.md 4k).
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub id: Option<String>,
+    /// For `media_failed`: `cannot_decode`, the TV's decoders cannot play any source (PROTOCOL.md 4b); other values
+    /// may come.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub why: Option<String>,
+    /// With `why` `cannot_decode`: the biggest source beyond the decoders.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub format: Option<ErrorFormat>,
     /// For `sleep_unavailable`: "off" or "no", as the welcome's `sleep`.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub sleep: Option<String>,
@@ -594,6 +711,21 @@ impl Message for Error {
     const T: &'static str = "error";
 }
 
+/// `error.format`: a source's codec, size and rate only.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ErrorFormat {
+    /// The source's codec as a MIME type.
+    #[serde(deserialize_with = "lenient_or_default")]
+    pub codec: String,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub w: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub h: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub fps: Option<f64>,
+}
+
 impl Welcome {
     /// `hw.display`, or an empty one.
     pub fn display(&self) -> Display {
@@ -601,6 +733,11 @@ impl Welcome {
             .as_ref()
             .and_then(|h| h.display.clone())
             .unwrap_or_default()
+    }
+
+    /// `hw.play.video[mime]`: what cast media of that codec plays at here.
+    pub fn play(&self, mime: &str) -> Option<&PlayCodec> {
+        self.hw.as_ref()?.play.as_ref()?.video.as_ref()?.get(mime)
     }
 
     /// `hw.video[mime]`.

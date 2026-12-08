@@ -223,6 +223,51 @@ fn a_chromaticity_of_another_length_reads_as_absent() {
     }
 }
 
+fn rates(r: &[(&str, u32)]) -> BTreeMap<String, u32> {
+    r.iter().map(|(k, v)| (k.to_string(), *v)).collect()
+}
+
+/// hw.play and an error's format read leniently: a rate between the steps, a size not in the list or a value of the
+/// wrong type is left out, a codec that is not an object too, and the rest reads.
+#[test]
+fn play_and_format_read_leniently() {
+    let w = Welcome::read(
+        &json!({"t": "welcome", "v": 1, "id": "x", "name": "TV", "hw": {"play": {"v": 1, "video": {
+        "video/avc": {"decoder": "c2.mtk.avc.decoder", "hw": true, "max": "1920x1080", "max_fps": 45,
+            "fps": {"1080": 45, "720": 60, "4320": 30, "480": "60"}, "lowered": {"1080": 60, "720": 7},
+            "fallback": {"decoder": 3, "hw": false, "max": "", "max_fps": 0, "fps": []}},
+        "video/hevc": "c2.mtk.hevc.decoder"}}}}),
+    );
+    let avc = w.play("video/avc").unwrap();
+    assert_eq!(avc.decoder, "c2.mtk.avc.decoder");
+    assert_eq!(
+        avc.max_fps, 45,
+        "max_fps is any whole number, as the schema has it"
+    );
+    assert_eq!(avc.fps, rates(&[("720", 60)]));
+    assert_eq!(avc.lowered, Some(rates(&[("1080", 60)])));
+    let fb = avc.fallback.as_ref().unwrap();
+    assert_eq!((fb.decoder.as_str(), fb.fps.len()), ("", 0));
+    assert!(w.play("video/hevc").is_none());
+    // What was read back writes something the schema takes.
+    schema::assert_valid("welcome", &w.to_value());
+
+    let e = Error::read(
+        &json!({"t": "error", "code": "media_failed", "why": "cannot_decode",
+        "format": {"codec": "video/x-vnd.on2.vp9", "w": "3840", "h": 2160, "fps": 30}}),
+    );
+    let f = e.format.unwrap();
+    assert_eq!(
+        (f.codec.as_str(), f.w, f.h, f.fps),
+        ("video/x-vnd.on2.vp9", None, Some(2160), Some(30.0))
+    );
+    assert_eq!(e.why.as_deref(), Some("cannot_decode"));
+    assert_eq!(
+        Error::read(&json!({"code": "x", "format": "vp9"})).format,
+        None
+    );
+}
+
 /// A welcome with every field the type has, each as a receiver would send it.
 fn every_field() -> Welcome {
     let decoder = VideoDecoder {
@@ -270,6 +315,34 @@ fn every_field() -> Welcome {
             video: Some([("video/hevc".to_string(), decoder)].into()),
             audio: s(&["audio/opus", "audio/pcm"]),
             audio_red: Some(true),
+            play: Some(Play {
+                v: Some(1),
+                video: Some(
+                    [(
+                        "video/hevc".to_string(),
+                        PlayCodec {
+                            decoder: "c2.mtk.hevc.decoder".into(),
+                            hw: true,
+                            max: "3840x2160".into(),
+                            max_fps: 60,
+                            fps: rates(&[("2160", 60), ("1080", 60)]),
+                            by: Some("points".into()),
+                            profiles: s(&["main", "main10"]),
+                            ten_bit: Some(true),
+                            hdr: s(&["hdr10"]),
+                            lowered: Some(rates(&[("2160", 60)])),
+                            fallback: Some(PlayDecoder {
+                                decoder: "c2.android.hevc.decoder".into(),
+                                hw: false,
+                                max: "1920x1080".into(),
+                                max_fps: 30,
+                                fps: rates(&[("2160", 0), ("1080", 30)]),
+                            }),
+                        },
+                    )]
+                    .into(),
+                ),
+            }),
             display: Some(Display {
                 kind: Some("tv".into()),
                 current: Some("1920x1080@60".into()),
@@ -424,6 +497,13 @@ fn the_other_types_have_every_field_of_their_schemas() {
         for_t: s("probe"),
         detail: s("Someone else is showing"),
         id: s("p7"),
+        why: s("cannot_decode"),
+        format: Some(ErrorFormat {
+            codec: "video/x-vnd.on2.vp9".into(),
+            w: Some(3840),
+            h: Some(2160),
+            fps: Some(30.0),
+        }),
         sleep: s("off"),
     };
     let start = Start {
