@@ -372,32 +372,53 @@ pub(super) async fn connect_tls(d: &Device) -> io::Result<Tls> {
 pub(super) struct Channel {
     wr: WriteHalf<Tls>,
     inbox: mpsc::Receiver<io::Result<Message>>,
+    /// Ends the reader task with the channel: a TV that says nothing would keep it and its connection forever.
+    _reader: Reader,
     next_id: u64,
     pub(super) last_in: Instant,
+}
+
+/// The task reading a channel's messages; dropped, it is stopped.
+struct Reader(tokio::task::AbortHandle);
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Reads messages from `rd` into the inbox it returns until the connection ends, the inbox is dropped or the
+/// `Reader` is.
+fn read_into<R: AsyncRead + Unpin + Send + 'static>(
+    mut rd: R,
+) -> (mpsc::Receiver<io::Result<Message>>, Reader) {
+    let (tx, inbox) = mpsc::channel(32);
+    let task = tokio::spawn(async move {
+        loop {
+            let m = read_frame(&mut rd).await;
+            let end = !matches!(m, Ok(Some(_)));
+            let item = match m {
+                Ok(Some(m)) => Ok(m),
+                Ok(None) => Err(io::Error::new(io::ErrorKind::UnexpectedEof, "closed")),
+                Err(e) => Err(e),
+            };
+            if tx.send(item).await.is_err() || end {
+                return;
+            }
+        }
+    });
+    (inbox, Reader(task.abort_handle()))
 }
 
 impl Channel {
     async fn open(d: &Device) -> io::Result<Channel> {
         let tls = connect_tls(d).await?;
-        let (mut rd, wr) = tokio::io::split(tls);
-        let (tx, inbox) = mpsc::channel(32);
-        tokio::spawn(async move {
-            loop {
-                let m = read_frame(&mut rd).await;
-                let end = !matches!(m, Ok(Some(_)));
-                let item = match m {
-                    Ok(Some(m)) => Ok(m),
-                    Ok(None) => Err(io::Error::new(io::ErrorKind::UnexpectedEof, "closed")),
-                    Err(e) => Err(e),
-                };
-                if tx.send(item).await.is_err() || end {
-                    return;
-                }
-            }
-        });
+        let (rd, wr) = tokio::io::split(tls);
+        let (inbox, reader) = read_into(rd);
         Ok(Channel {
             wr,
             inbox,
+            _reader: reader,
             next_id: 0,
             last_in: Instant::now(),
         })
@@ -1010,6 +1031,27 @@ pub(super) fn volume_now(volume: &Value) -> Value {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn a_dropped_channel_stops_reading_a_silent_tv() {
+        // The TV's end of the connection says nothing, as a TV that hangs: the read waits for ever.
+        let (ours, mut tv) = tokio::io::duplex(64);
+        let (inbox, reader) = super::read_into(ours);
+        tokio::task::yield_now().await;
+        drop(reader);
+        drop(inbox);
+        // The reader gone, our end of the connection is dropped: the TV's end reads its end.
+        let mut buf = [0u8; 8];
+        let gone = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            tokio::io::AsyncReadExt::read(&mut tv, &mut buf),
+        )
+        .await;
+        assert!(
+            matches!(gone, Ok(Ok(0))),
+            "the reader still holds the connection"
+        );
+    }
+
     use super::*;
 
     /// A DER element: tag, length, contents.
