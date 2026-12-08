@@ -441,6 +441,30 @@ impl Message for DisplayMessage {
     const T: &'static str = "display";
 }
 
+/// The receiver's battery now (PROTOCOL.md 4e; protocol/schema/device.json): sent on every percent it moves and when
+/// the cable goes in or out, in a session or not.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeviceMessage {
+    /// Percent, 0 to 100; None without a battery (or one out of that range: as no battery).
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "percent")]
+    pub battery: Option<u8>,
+    /// On power: plugged in, or no battery.
+    #[serde(deserialize_with = "lenient_or_default")]
+    pub charging: bool,
+}
+
+impl Message for DeviceMessage {
+    const T: &'static str = "device";
+}
+
+/// A whole percent, 0 to 100, as the schema allows it: anything else reads as absent.
+fn percent<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u8>, D::Error> {
+    Ok(u8::deserialize(Value::deserialize(d)?)
+        .ok()
+        .filter(|p| *p <= 100))
+}
+
 /// A mirroring or sound-only session (PROTOCOL.md 4, 4d, 4k; protocol/schema/start.json).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]

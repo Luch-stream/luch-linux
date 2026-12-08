@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use super::*;
 use crate::schema;
 
-const MESSAGES: [&str; 5] = ["welcome", "hello", "display", "start", "error"];
+const MESSAGES: [&str; 6] = ["welcome", "hello", "display", "start", "error", "device"];
 
 fn protocol() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("protocol")
@@ -56,6 +56,7 @@ fn through_type(message: &str, v: &Value) -> Value {
         "display" => DisplayMessage::read(v).to_value(),
         "start" => Start::read(v).to_value(),
         "error" => Error::read(v).to_value(),
+        "device" => DeviceMessage::read(v).to_value(),
         _ => unreachable!(),
     }
 }
@@ -180,6 +181,46 @@ fn a_field_of_the_wrong_type_reads_as_absent_and_the_rest_as_usual() {
     assert_eq!(bench.results["video/avc"].ms, None);
     // Not a welcome at all: an empty one, not a panic.
     assert_eq!(Welcome::read(&json!("nonsense")), Welcome::default());
+}
+
+/// The battery message (PROTOCOL.md 4e): a battery out of range or of the wrong type reads as absent, as no battery.
+#[test]
+fn a_device_message_reads_its_battery_only_in_range() {
+    let d = DeviceMessage::read(&json!({"t": "device", "battery": 79, "charging": false}));
+    assert_eq!((d.battery, d.charging), (Some(79), false));
+    let on_mains = DeviceMessage::read(&json!({"t": "device", "charging": true}));
+    assert_eq!((on_mains.battery, on_mains.charging), (None, true));
+    for bad in [json!(101), json!(-1), json!("50"), json!(50.5)] {
+        let d = DeviceMessage::read(&json!({"t": "device", "battery": bad, "charging": true}));
+        assert_eq!(d.battery, None, "{bad}");
+        assert!(!schema::errors(
+            "device",
+            &json!({"t": "device", "battery": bad, "charging": true})
+        )
+        .is_empty());
+    }
+}
+
+/// A chromaticity is [x, y], two numbers (start.json's xy): a list of another length reads as absent, never cut or
+/// padded, and only that point is lost.
+#[test]
+fn a_chromaticity_of_another_length_reads_as_absent() {
+    for bad in [json!([0.708]), json!([0.708, 0.292, 0.1]), json!([])] {
+        let s = Start::read(&json!({"t": "start", "mode": "mirror",
+            "video": {"codec": "video/hevc", "width": 1920, "height": 1080, "fps": 60,
+                      "color": {"primaries": "bt2020", "transfer": "pq", "matrix": "bt2020nc", "range": "limited",
+                                "bits": 10, "hdr_meta": {"mastering": {"r": bad, "g": [0.17, 0.797]}}}}}));
+        let m = s
+            .video
+            .unwrap()
+            .color
+            .unwrap()
+            .hdr_meta
+            .unwrap()
+            .mastering
+            .unwrap();
+        assert_eq!((m.r, m.g), (None, Some([0.17, 0.797])), "{bad}");
+    }
 }
 
 /// A welcome with every field the type has, each as a receiver would send it.
@@ -426,7 +467,12 @@ fn the_other_types_have_every_field_of_their_schemas() {
             "offset_ms": 0.0}),
         ),
     };
+    let device = DeviceMessage {
+        battery: Some(79),
+        charging: false,
+    };
     for (m, v) in [
+        ("device", device.to_value()),
         ("hello", hello.to_value()),
         ("display", display.to_value()),
         ("error", error.to_value()),
