@@ -1,0 +1,326 @@
+{
+ "response": [
+  {
+   "video_id": 101,
+   "number": "1",
+   "index": 1,
+   "iframe_url": "//kodik.example/seria/1001/h1/720p?only_episode=true&season=1&episode=1",
+   "data": {
+    "player": "Kodik",
+    "dubbing": "AniLibria"
+   },
+   "skips": {}
+  },
+  {
+   "video_id": 102,
+   "number": "2",
+   "index": 2,
+   "iframe_url": "//kodik.example/seria/1002/h2/720p?only_episode=true&season=1&episode=2",
+   "data": {
+    "player": "Kodik",
+    "dubbing": "AniLibria"
+   },
+   "skips": {}
+  },
+  {
+   "video_id": 103,
+   "number": "3",
+   "index": 3,
+   "iframe_url": "//kodik.example/seria/1003/h3/720p?only_episode=true&season=1&episode=3",
+   "data": {
+    "player": "Kodik",
+    "dubbing": "AniLibria"
+   },
+   "skips": {}
+  },
+  {
+   "video_id": 104,
+   "number": "4",
+   "index": 4,
+   "iframe_url": "//kodik.example/seria/1004/h4/720p?only_episode=true&season=1&episode=4",
+   "data": {
+    "player": "Kodik",
+    "dubbing": "AniLibria"
+   },
+   "skips": {}
+  },
+  {
+   "video_id": 105,
+   "number": "5",
+   "index": 5,
+   "iframe_url": "//kodik.example/seria/1005/h5/720p?only_episode=true&season=1&episode=5",
+   "data": {
+    "player": "Kodik",
+    "dubbing": "AniLibria"
+   },
+   "skips": {
+    "opening": {
+     "time": 90,
+     "length": 89
+    },
+    "ending": {
+     "time": 1310,
+     "length": 90
+    }
+   }
+  },
+  {
+   "video_id": 106,
+   "number": "6",
+   "index": 6,
+   "iframe_url": "//kodik.example/seria/1006/h6/720p?only_episode=true&season=1&episode=6",
+   "data": {
+    "player": "Kodik",
+    "dubbing": "AniLibria"
+   },
+   "skips": {}
+  },
+  {
+   "video_id": 107,
+   "number": "7",
+   "index": 7,
+   "iframe_url": "//kodik.example/seria/1007/h7/720p?only_episode=true&season=1&episode=7",
+   "data": {
+    "player": "Kodik",
+    "dubbing": "AniLibria"
+   },
+   "skips": {}
+  },
+  {
+   "video_id": 108,
+   "number": "1",
+   "index": 1,
+   "iframe_url": "//kodik.example/seria/1001/h1/720p?t=sb&only_episode=true&season=1&episode=1",
+   "data": {
+    "player": "Kodik",
+    "dubbing": "Студийная Банда"
+   },
+   "skips": {}
+  },
+  {
+   "video_id": 109,
+   "number": "2",
+   "index": 2,
+   "iframe_url": "//kodik.example/seria/1002/h2/720p?t=sb&only_episode=true&season=1&episode=2",
+   "data": {
+    "player": "Kodik",
+    "dubbing": "Студийная Банда"
+   },
+   "skips": {}
+  },
+  {
+   "video_id": 110,
+   "number": "3",
+   "index": 3,
+   "iframe_url": "//kodik.example/seria/1003/h3/720p?t=sb&only_episode=true&season=1&episode=3",
+   "data": {
+    "player": "Kodik",
+    "dubbing": "Студийная Банда"
+   },
+   "skips": {}
+  },
+  {
+   "video_id": 111,
+   "number": "4",
+   "index": 4,
+   "iframe_url": "//kodik.example/seria/1004/h4/720p?t=sb&only_episode=true&season=1&episode=4",
+   "data": {
+    "player": "Kodik",
+    "dubbing": "Студийная Банда"
+   },
+   "skips": {}
+  },
+  {
+   "video_id": 112,
+   "number": "5",
+   "index": 5,
+   "iframe_url": "//kodik.example/seria/1005/h5/720p?t=sb&only_episode=true&season=1&episode=5",
+   "data": {
+    "player": "Kodik",
+    "dubbing": "Студийная Банда"
+   },
+   "skips": {
+    "opening": {
+     "time": 90,
+     "length": 89
+    },
+    "ending": {
+     "time": 1310,
+     "length": 90
+    }
+   }
+  },
+  {
+   "video_id": 113,
+   "number": "7",
+   "index": 7,
+   "iframe_url": "//kodik.example/seria/1007/h7/720p?t=sb&only_episode=true&season=1&episode=7",
+   "data": {
+    "player": "Kodik",
+    "dubbing": "Студийная Банда"
+   },
+   "skips": {}
+  },
+  {
+   "video_id": 114,
+   "number": "1",
+   "index": 1,
+   "iframe_url": "//alloha.example/?token=t&season=1&episode=1",
+   "data": {
+    "player": "Alloha",
+    "dubbing": "AniLibria"
+   },
+   "skips": {}
+  },
+  {
+   "video_id": 115,
+   "number": "2",
+   "index": 2,
+   "iframe_url": "//alloha.example/?token=t&season=1&episode=2",
+   "data": {
+    "player": "Alloha",
+    "dubbing": "AniLibria"
+   },
+   "skips": {}
+  },
+  {
+   "video_id": 116,
+   "number": "3",
+   "index": 3,
+   "iframe_url": "//alloha.example/?token=t&season=1&episode=3",
+   "data": {
+    "player": "Alloha",
+    "dubbing": "AniLibria"
+   },
+   "skips": {}
+  },
+  {
+   "video_id": 117,
+   "number": "4",
+   "index": 4,
+   "iframe_url": "//alloha.example/?token=t&season=1&episode=4",
+   "data": {
+    "player": "Alloha",
+    "dubbing": "AniLibria"
+   },
+   "skips": {}
+  },
+  {
+   "video_id": 118,
+   "number": "5",
+   "index": 5,
+   "iframe_url": "//alloha.example/?token=t&season=1&episode=5",
+   "data": {
+    "player": "Alloha",
+    "dubbing": "AniLibria"
+   },
+   "skips": {
+    "opening": {
+     "time": 90,
+     "length": 89
+    },
+    "ending": {
+     "time": 1310,
+     "length": 90
+    }
+   }
+  },
+  {
+   "video_id": 119,
+   "number": "6",
+   "index": 6,
+   "iframe_url": "//alloha.example/?token=t&season=1&episode=6",
+   "data": {
+    "player": "Alloha",
+    "dubbing": "AniLibria"
+   },
+   "skips": {}
+  },
+  {
+   "video_id": 120,
+   "number": "7",
+   "index": 7,
+   "iframe_url": "//alloha.example/?token=t&season=1&episode=7",
+   "data": {
+    "player": "Alloha",
+    "dubbing": "AniLibria"
+   },
+   "skips": {}
+  },
+  {
+   "video_id": 121,
+   "number": "1",
+   "index": 1,
+   "iframe_url": "//alloha.example/?token=t&season=1&episode=1&t=sb",
+   "data": {
+    "player": "Alloha",
+    "dubbing": "Студийная Банда"
+   },
+   "skips": {}
+  },
+  {
+   "video_id": 122,
+   "number": "2",
+   "index": 2,
+   "iframe_url": "//alloha.example/?token=t&season=1&episode=2&t=sb",
+   "data": {
+    "player": "Alloha",
+    "dubbing": "Студийная Банда"
+   },
+   "skips": {}
+  },
+  {
+   "video_id": 123,
+   "number": "3",
+   "index": 3,
+   "iframe_url": "//alloha.example/?token=t&season=1&episode=3&t=sb",
+   "data": {
+    "player": "Alloha",
+    "dubbing": "Студийная Банда"
+   },
+   "skips": {}
+  },
+  {
+   "video_id": 124,
+   "number": "4",
+   "index": 4,
+   "iframe_url": "//alloha.example/?token=t&season=1&episode=4&t=sb",
+   "data": {
+    "player": "Alloha",
+    "dubbing": "Студийная Банда"
+   },
+   "skips": {}
+  },
+  {
+   "video_id": 125,
+   "number": "5",
+   "index": 5,
+   "iframe_url": "//alloha.example/?token=t&season=1&episode=5&t=sb",
+   "data": {
+    "player": "Alloha",
+    "dubbing": "Студийная Банда"
+   },
+   "skips": {
+    "opening": {
+     "time": 90,
+     "length": 89
+    },
+    "ending": {
+     "time": 1310,
+     "length": 90
+    }
+   }
+  },
+  {
+   "video_id": 126,
+   "number": "7",
+   "index": 7,
+   "iframe_url": "//alloha.example/?token=t&season=1&episode=7&t=sb",
+   "data": {
+    "player": "Alloha",
+    "dubbing": "Студийная Банда"
+   },
+   "skips": {}
+  }
+ ]
+}

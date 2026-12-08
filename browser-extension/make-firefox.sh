@@ -6,6 +6,6 @@ set -e
 cd "$(dirname "$0")"
 rm -rf dist/firefox
 mkdir -p dist/firefox
-cp -R core.js background.js content.js popup.html popup.js icon-48.png icon-128.png _locales dist/firefox/
+cp -R core.js episodes.js main.js background.js content.js popup.html popup.js icon-48.png icon-128.png _locales dist/firefox/
 cp manifest.firefox.json dist/firefox/manifest.json
 echo "$(pwd)/dist/firefox"

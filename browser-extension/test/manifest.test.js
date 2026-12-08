@@ -18,7 +18,7 @@ test("Chrome: a service worker, no background scripts, the key that fixes its id
 });
 
 test("Firefox: background scripts with core.js first, and the id the host manifest allows", () => {
-  assert.deepEqual(firefox.background, { scripts: ["core.js", "background.js"] });
+  assert.deepEqual(firefox.background, { scripts: ["core.js", "episodes.js", "background.js"] });
   assert.equal(firefox.browser_specific_settings.gecko.id, "luch@toxblh.github.io");
 });
 
@@ -30,7 +30,7 @@ test("both ask for the same and ship the same scripts", () => {
   assert.equal(chrome.version, firefox.version);
   for (const f of pkg.FILES) assert.ok(fs.existsSync(path.join(dir, f)), f);
   // What the manifests and the popup load is all packed.
-  const used = [...chrome.content_scripts[0].js, ...firefox.background.scripts, chrome.background.service_worker,
+  const used = [...chrome.content_scripts.flatMap((c) => c.js), ...firefox.background.scripts, chrome.background.service_worker,
     chrome.action.default_popup, ...Object.values(chrome.icons), "popup.js"];
   for (const f of used) assert.ok(pkg.FILES.includes(f), f);
   for (const src of fs.readFileSync(path.join(dir, "popup.html"), "utf8").matchAll(/src="([^"]+)"/g)) {
@@ -38,6 +38,20 @@ test("both ask for the same and ship the same scripts", () => {
   }
   const sh = fs.readFileSync(path.join(dir, "make-firefox.sh"), "utf8");
   for (const f of pkg.FILES) assert.ok(sh.includes(f), `make-firefox.sh copies ${f}`);
+});
+
+test("main.js runs in the page's own world from the start, in every frame; the browsers that can", () => {
+  for (const m of [chrome, firefox]) {
+    const main = m.content_scripts.find((c) => c.world === "MAIN");
+    assert.deepEqual(main.js, ["main.js"]);
+    assert.equal(main.run_at, "document_start", "before the page sets its MediaSession handlers");
+    assert.equal(main.all_frames, true);
+    const own = m.content_scripts.find((c) => c.world !== "MAIN");
+    assert.deepEqual(own.js, ["core.js", "episodes.js", "content.js"]);
+  }
+  // content_scripts "world": Chrome 111, Firefox 128.
+  assert.ok(Number(chrome.minimum_chrome_version) >= 111);
+  assert.ok(parseFloat(firefox.browser_specific_settings.gecko.strict_min_version) >= 128);
 });
 
 test("the stores' limits: name, description in every language, Firefox's data consent", () => {

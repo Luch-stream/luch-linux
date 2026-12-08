@@ -3,7 +3,7 @@
 // (`luchctl`, see luchctl/src/native.rs) and passes the TV's playback state to the tab that cast. For a cast "through
 // the browser" it also fetches what the TV asks for, for the host to pass on (README, "The host's messages").
 "use strict";
-if (typeof importScripts === "function" && typeof LuchCore === "undefined") importScripts("core.js");
+if (typeof importScripts === "function" && typeof LuchCore === "undefined") importScripts("core.js", "episodes.js");
 const B = typeof browser !== "undefined" ? browser : chrome;
 const HOST = "dev.luch.host";
 
@@ -28,7 +28,7 @@ function remember(tabId, url, type, frameId) {
   }
   const list = seen.get(tabId) || [];
   if (list.some((s) => s.url === url)) return;
-  list.push({ url, kind, type: type || "", frameId });
+  list.push({ url, kind, type: type || "", frameId, at: Date.now() });
   if (list.length > 40) list.shift();
   seen.set(tabId, list);
 }
@@ -46,6 +46,9 @@ B.webNavigation &&
       seen.delete(d.tabId);
       subsSeen.delete(d.tabId);
       pieces.delete(d.tabId);
+    } else if (seen.has(d.tabId)) {
+      // An iframe that loads another page (a site's next episode in the same player frame) drops what it loaded.
+      seen.set(d.tabId, seen.get(d.tabId).filter((s) => s.frameId !== d.frameId));
     }
   });
 B.tabs.onRemoved.addListener((tabId) => {
@@ -136,6 +139,7 @@ function ask(op, fields, ms = 15000) {
 function onHostMessage(m) {
   if (m.t) return onFetchMessage(m);
   if (m.event === "state") return onState(m.receiver, m.state);
+  if (m.event === "go") return void onGo(m.receiver, m.to);
   const w = waiting.get(m.id);
   if (!w) return;
   waiting.delete(m.id);
@@ -275,6 +279,10 @@ async function castVia(receiver, c, via) {
     const cookie = via === "sender" || (c.request.trusted && via === "direct") ? await cookieFor(c.request.url) : "";
     const options = LuchCore.castOptions(Object.assign({}, c.request, { via, cookie }));
     if (c.sources.length > 1) options.sources = c.sources;
+    if (c.nav) {
+      options.nav = c.nav.nav;
+      c.sentNav = JSON.stringify(c.nav.nav);
+    }
     try {
       return await ask("cast", { receiver, items: [c.request.url], options });
     } catch (e) {
@@ -311,6 +319,10 @@ async function castFromTab(tabId, frameId, frameUrl, req) {
   const list = await receivers();
   const receiver = req.receiver || (await chosenReceiver(list));
   if (!receiver) return { choose: list };
+  // The next episode, after the TV asked for it: from its start, playing, wherever the page left it.
+  const pending = takeover(tabId, frameId, frameUrl);
+  const fresh = !!req.fresh || !!(pending && pending.receiver === receiver);
+  if (fresh) req.page = Object.assign({}, req.page, { currentTime: 0, paused: false });
   const yt = LuchCore.youtubeLink(frameUrl || (req.page && req.page.pageUrl));
   if (yt) {
     // The TV's own YouTube app, from the same moment; the page's player stays as it is.
@@ -321,7 +333,11 @@ async function castFromTab(tabId, frameId, frameUrl, req) {
     return { receiver, name, app: "youtube" };
   }
   const dash = LuchCore.playsDash(list.find((r) => r.id === receiver));
-  const src = LuchCore.pickSource(req.video, seen.get(tabId), frameId, dash);
+  // After a switch, what the page loaded since (the same frame may still list the episode before).
+  let links = seen.get(tabId) || [];
+  const since = fresh && navPending.get(tabId);
+  if (since && links.some((s) => s.at >= since.at)) links = links.filter((s) => s.at >= since.at);
+  const src = LuchCore.pickSource(req.video, links, frameId, dash);
   if (!src) {
     const why = LuchCore.whyNoSource(req.video, (seen.get(tabId) || []).length, pieces.get(tabId) || 0);
     throw new Error(LuchCore.noSourceText(why, req.page && req.page.lang));
@@ -333,7 +349,10 @@ async function castFromTab(tabId, frameId, frameUrl, req) {
   const sources = src.kind === "file" ? LuchCore.sourcesOf(src.url, src.mime, await probeVariants(src.url)) : [];
   const subs = [...new Set([...(req.page.subs || []), ...(subsSeen.get(tabId) || [])])];
   const request = Object.assign({}, req.page, { url: src.url, mime: src.mime, trusted: trust, subs });
-  const c = { tabId, frameId, frameUrl, via, request, sources, state: null, tried: [via] };
+  // Which episode it is and the ones beside it, when the page says (episodes.js); a page slow to say gets it later.
+  const nav = await Promise.race([probeNav(tabId, frameId), new Promise((r) => setTimeout(() => r(undefined), 1200))]);
+  if (nav) request.title = LuchEpisodes.titleOf(nav.nav, request.title);
+  const c = { tabId, frameId, frameUrl, via, request, sources, state: null, tried: [via], nav: nav || null };
   casts.set(receiver, c);
   try {
     await castVia(receiver, c, via);
@@ -347,7 +366,9 @@ async function castFromTab(tabId, frameId, frameUrl, req) {
     }
     throw e;
   }
+  if (fresh) navPending.delete(tabId);
   await B.storage.local.set({ receiver });
+  if (nav === undefined) refreshNav(receiver);
   const name = (list.find((r) => r.id === receiver) || {}).name || "TV";
   return { receiver, name, via: c.via, kind: src.kind, url: src.url, qualities: sources.map((s) => ({ url: s.url, h: s.h })) };
 }
@@ -372,15 +393,138 @@ async function siteOf(tabId, frameUrl) {
 async function recast(receiver, url, start) {
   const c = casts.get(receiver);
   if (!c) throw new Error("nothing cast to that receiver");
+  // The same <video> got the next episode the TV asked for: from its start, and its own episodes once the page says.
+  const next = navPending.get(c.tabId);
+  const episode = !!(next && next.receiver === receiver);
+  if (episode) {
+    navPending.delete(c.tabId);
+    start = 0;
+    c.nav = null;
+  }
   const target = url || c.request.url;
   const request = Object.assign({}, c.request, { url: target, currentTime: start, paused: false });
   const cookie = c.via === "sender" || request.trusted ? await cookieFor(target) : "";
   const options = LuchCore.castOptions(Object.assign({}, request, { via: c.via, cookie }));
   if (!url && c.sources.length > 1) options.sources = c.sources;
+  if (c.nav && !episode) options.nav = c.nav.nav;
   c.request = request;
   await ask("cast", { receiver, items: [target], options });
+  if (episode) setTimeout(() => refreshNav(receiver), 1500);
   return {};
 }
+
+// ---- previous and next episode (luch-android PROTOCOL.md 4b, "Episodes"; episodes.js, main.js) ----------------------
+//
+// Each frame of the cast's tab says what its adapters find; the best goes with the cast as `nav` and again as it
+// changes. The TV's "next" comes as {event:"go"}: the frame whose adapter found it switches the episode, and the
+// first video the tab then plays (the same <video>, a new iframe, a new page) goes to the same TV from its start.
+
+/** tabId -> {receiver, to, at, host}: an episode asked for, its video awaited for NAV_WAIT_MS. */
+const navPending = new Map();
+const NAV_WAIT_MS = 30000;
+
+/** What the frames of a tab find: {nav, frameId, adapter} or null. */
+async function probeNav(tabId, castFrame) {
+  let frames = [{ frameId: 0 }];
+  try {
+    frames = (await B.webNavigation.getAllFrames({ tabId })) || frames;
+  } catch (e) {
+    // only the top frame then
+  }
+  const found = await Promise.all(frames.map((f) => Promise.race([
+    B.tabs.sendMessage(tabId, { luch: "navProbe" }, { frameId: f.frameId }).catch(() => null),
+    new Promise((r) => setTimeout(() => r(null), 3000)),
+  ]).then((r) => (r && r.nav ? { frameId: f.frameId, rank: r.rank, adapter: r.adapter, nav: LuchEpisodes.clean(r.nav) } : null))));
+  const best = LuchEpisodes.merge(found.filter(Boolean), castFrame);
+  if (!best) return null;
+  // The TV's title wants the show: the tab's own title when the adapter did not say (Kodik's frame knows none).
+  if (!best.nav.show) {
+    try {
+      const t = (await B.tabs.get(tabId)).title;
+      if (t && best.frameId !== 0) best.nav.show = t.slice(0, 300);
+    } catch (e) {
+      // no title then
+    }
+  }
+  return { nav: best.nav, frameId: best.frameId, adapter: best.adapter };
+}
+
+/** Sends the cast's episodes again when they changed (the list came late, another episode plays now). */
+async function refreshNav(receiver) {
+  const c = casts.get(receiver);
+  if (!c || c.noNav) return;
+  const nav = await probeNav(c.tabId, c.frameId);
+  if (casts.get(receiver) !== c) return;
+  c.nav = nav;
+  const text = JSON.stringify(nav ? nav.nav : null);
+  if (text === (c.sentNav || "null")) return;
+  c.sentNav = text;
+  try {
+    await ask("nav", { receiver, nav: nav ? nav.nav : null });
+  } catch (e) {
+    if (/unknown op/.test(e.message)) c.noNav = true; // an older Luch app
+  }
+}
+setInterval(() => {
+  for (const receiver of casts.keys()) refreshNav(receiver);
+}, 5000);
+
+function navFailed(receiver, why) {
+  for (const [tabId, p] of navPending) if (p.receiver === receiver) navPending.delete(tabId);
+  ask("nav", { receiver, failed: why }).catch(() => {});
+}
+
+/** The TV asks for the previous or next episode. */
+async function onGo(receiver, to) {
+  const c = casts.get(receiver);
+  to = to === "prev" ? "prev" : "next";
+  if (!c || !c.nav || !c.nav.nav[to]) return navFailed(receiver, "no such episode on the page");
+  let host = "";
+  try {
+    host = new URL(c.frameUrl).host;
+  } catch (e) {
+    // a frame without one
+  }
+  const p = { receiver, to, at: Date.now(), host };
+  navPending.set(c.tabId, p);
+  setTimeout(() => {
+    if (navPending.get(c.tabId) === p) navFailed(receiver, "the page did not start the other episode");
+  }, NAV_WAIT_MS - 5000);
+  // The frame that cast watches for its video's new source (a player that keeps its <video>).
+  if (c.frameId !== c.nav.frameId) toTab(c.tabId, { luch: "switching", receiver }, c.frameId);
+  let r = null;
+  try {
+    r = await B.tabs.sendMessage(c.tabId, { luch: "go", to, adapter: c.nav.adapter, receiver }, { frameId: c.nav.frameId });
+  } catch (e) {
+    r = { ok: false, error: String(e.message || e) };
+  }
+  if (!r || !r.ok) {
+    if (navPending.get(c.tabId) === p) navFailed(receiver, (r && r.error) || "the page could not switch the episode");
+    return;
+  }
+  p.kind = r.kind;
+}
+
+/**
+ * Whether a frame that comes up in a tab is where the episode asked for plays: the tab's own new page, or a frame
+ * of the same player's site (an ad's iframe meanwhile is not). Returns the pending switch or null.
+ */
+function takeover(tabId, frameId, frameUrl) {
+  const p = navPending.get(tabId);
+  if (!p) return null;
+  if (Date.now() - p.at > NAV_WAIT_MS) {
+    navPending.delete(tabId);
+    return null;
+  }
+  let host = "";
+  try {
+    host = new URL(frameUrl).host;
+  } catch (e) {
+    // none
+  }
+  return frameId === 0 || !p.host || host === p.host ? p : null;
+}
+
 
 /**
  * The popup's "send this page's video": each frame says what its best video is, and only the frame with the one
@@ -430,11 +574,15 @@ B.runtime.onMessage.addListener((msg, sender, reply) => {
       case "state":
         return { state: await ask("state", { receiver: msg.receiver }) };
       case "stop":
+        for (const [t, p] of navPending) if (p.receiver === msg.receiver) navPending.delete(t);
         casts.delete(msg.receiver);
         await ask("stop", { receiver: msg.receiver });
         return {};
       case "active": {
-        // Only the frame that cast, reloaded: another page in the tab (the next episode) starts afresh.
+        // The episode the TV asked for, in a new frame or page of the tab: it casts its video from the start.
+        const p = takeover(tabId, sender.frameId, sender.url);
+        if (p) return { receiver: p.receiver, takeover: true, wait: Math.max(0, NAV_WAIT_MS - (Date.now() - p.at)) };
+        // Otherwise only the frame that cast, reloaded: another page in the tab starts afresh.
         for (const [receiver, c] of casts) {
           if (c.tabId !== tabId || c.frameUrl !== sender.url) continue;
           c.frameId = sender.frameId; // a reloaded iframe has a new one
