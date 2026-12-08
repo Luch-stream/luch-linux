@@ -208,7 +208,7 @@
 
   async function castVideo(v, receiver, fresh) {
     const r = await send(Object.assign({ op: "cast", receiver, fresh: !!fresh }, describe(v)));
-    if (!r.ok) return fresh ? r : (toast(r.error), r);
+    if (!r.ok) return fresh ? r : (toast(LuchCore.screenNote(null, 0, navigator.language, r.error) || r.error), r);
     if (r.choose) return chooseThen(v, r.choose), r;
     if (r.app) return toast(`${T.app} ${r.name}`), r;
     if (cast && cast.video !== v) unhold(cast.video);
@@ -239,14 +239,38 @@
 
   // ---- while it plays on the TV ------------------------------------------------------------------------------
   function start(v, receiver, name) {
-    cast = { receiver, name, video: v, state: null, at: Date.now() };
+    cast = { receiver, name, video: v, state: null, at: Date.now(), timer: 0 };
+    watchScreen(cast);
     holdPage(v);
     btn.style.display = "none";
     $(".title").textContent = `${T.on} ${name}`;
     $(".note").textContent = T.loading;
     panel.style.display = "flex";
     follow();
-    send({ op: "state", receiver });
+    // A host may say the TV waits (screen_not_shown) before the cast's answer reaches this page: asked once here.
+    const c0 = cast;
+    send({ op: "state", receiver }).then((r) => {
+      const s = r && r.ok && r.state;
+      if (cast !== c0 || cast.state || !s || s.reason !== "screen_not_shown") return;
+      cast.state = s;
+      toast(LuchCore.screenNote(s, 0, navigator.language), 15000);
+      draw();
+    });
+  }
+
+  /**
+   * An older TV never says it did not open its player: no state from it for a while says the same. Armed again when
+   * the extension goes another way to the TV (a "note"), as that cast starts afresh.
+   */
+  function watchScreen(c) {
+    clearTimeout(c.timer);
+    c.timer = setTimeout(() => {
+      // A state came (the TV's own, or the host's waiting, already said): nothing to add.
+      if (cast !== c || c.state) return;
+      const said = LuchCore.screenNote(null, LuchCore.SCREEN_WAIT_MS, navigator.language);
+      $(".note").textContent = said;
+      toast(said);
+    }, LuchCore.SCREEN_WAIT_MS);
   }
 
   /** The page's own video stays paused and silent; its play button asks the TV instead. */
@@ -344,7 +368,8 @@
     if (!dragging && s.dur) $(".seek").value = String(Math.round((pos / s.dur) * 1000));
     $(".seek").disabled = !s.dur;
     $(".time").textContent = s.dur ? `${clock(pos)} / ${clock(s.dur)}` : clock(pos);
-    $(".note").textContent = { loading: T.loading, paused: T.paused, ended: T.ended }[s.state] || (s.w ? `${s.w}×${s.h}` : "");
+    $(".note").textContent = LuchCore.screenNote(s, 0, navigator.language) ||
+      { loading: T.loading, paused: T.paused, ended: T.ended }[s.state] || (s.w ? `${s.w}×${s.h}` : "");
     $(".rate").value = String(s.rate || 1);
     fill($(".audio"), (s.tracks && s.tracks.audio) || [], s.sel && s.sel.audio, T.sound, false);
     fill($(".sub"), (s.tracks && s.tracks.sub) || [], s.sel && s.sel.sub, T.subs, true);
@@ -477,6 +502,9 @@
       return;
     }
     if (m.luch === "state" && cast && m.receiver === cast.receiver) {
+      // The TV waits for someone to open Luch on it, or nobody did: said once, and in the panel while it waits.
+      const said = LuchCore.screenNote(m.state, 0, navigator.language);
+      if (said && (!cast.state || cast.state.reason !== m.state.reason || cast.state.state !== m.state.state)) toast(said, 15000);
       if (m.state.state === "stopped") return releasePage();
       if (m.state.state === "error" && (!cast.state || cast.state.state !== "error")) {
         toast(`${T.failed}${m.state.detail ? ` (${m.state.detail})` : ""}`);
@@ -486,6 +514,7 @@
       draw();
     } else if (m.luch === "note") {
       toast(m.text === "browser" ? T.browser : T.relay);
+      if (cast && !cast.state) watchScreen(cast);
     } else if (m.luch === "error") {
       toast(m.text);
     } else if (m.luch === "castBiggest") {
@@ -496,7 +525,7 @@
   });
 
   let toastTimer = 0;
-  function toast(text) {
+  function toast(text, ms = 5000) {
     let t = shadow.querySelector(".toast");
     if (!t) {
       t = document.createElement("div");
@@ -507,7 +536,7 @@
     t.textContent = text;
     t.style.display = "block";
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => (t.style.display = "none"), 5000);
+    toastTimer = setTimeout(() => (t.style.display = "none"), ms);
   }
 
   // A page reloaded while casting picks the panel up again.

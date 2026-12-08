@@ -104,7 +104,11 @@ Requests and their answers:
 
 A failure answers `{"id":n,"error":"<reason>"}`; `bad_link` in it means the TV refused the link at once (a host it
 cannot resolve), and the extension tries the next way. Unasked, the host sends `{"event":"state","receiver":R,
-"state":{…}}` as the TV's playback changes, and `{"state":"stopped"}` at the end. `options` are luchd's `Cast` options
+"state":{…}}` as the TV's playback changes, and `{"state":"stopped"}` at the end. A TV that could not open its player
+(PROTOCOL.md 4, "When the screen does not come up") does not fail the cast: the host sends
+`{"state":"waiting","reason":"screen_not_shown"}` while the show waits on the TV for a minute, then the TV's own states
+once someone opens Luch there, or `{"state":"stopped","reason":"screen_not_shown"}`. The extension says so over the page,
+and says the same to an older TV that shows no state within 10 s of the cast. `options` are luchd's `Cast` options
 (docs/dbus.md) with `via`: `direct`, `sender` or `browser`.
 
 **The TV's volume and battery** (PROTOCOL.md 4e). Each row of the `receivers` answer carries `"levels"`:

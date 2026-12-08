@@ -8,6 +8,8 @@ pub enum State {
     Paused,
     Ended,
     Error,
+    /// The TV did not open its player and waits for someone to open Luch on it (`screen_not_shown`).
+    Waiting,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -29,6 +31,7 @@ impl Playback {
             "paused" => State::Paused,
             "ended" => State::Ended,
             "error" => State::Error,
+            "waiting" => State::Waiting,
             _ => return None,
         };
         Some(Playback {
@@ -90,6 +93,14 @@ mod tests {
     fn a_live_stream_has_no_length() {
         let p = Playback::parse(r#"{"state":"paused","pos":1,"dur":null}"#).unwrap();
         assert_eq!((p.state, p.duration), (State::Paused, None));
+    }
+
+    /// The TV could not bring its screen up: the show waits there for a minute (PROTOCOL.md 4).
+    #[test]
+    fn a_show_waiting_for_the_tv() {
+        let p =
+            Playback::parse(r#"{"t":"media_state","state":"waiting","reason":"screen_not_shown"}"#);
+        assert_eq!(p.map(|p| p.state), Some(State::Waiting));
     }
 
     #[test]

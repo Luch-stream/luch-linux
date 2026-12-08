@@ -553,8 +553,42 @@
     return list.map((r) => (now.has(r.id) ? Object.assign({}, r, { levels: now.get(r.id) }) : r));
   }
 
+
+  // ---- a TV that did not open its player (PROTOCOL.md 4, "When the screen does not come up") ----
+
+  /** How long after the cast an older receiver, which never says screen_not_shown, has to show any state. */
+  const SCREEN_WAIT_MS = 10000;
+  const SCREEN_TEXT = {
+    en: {
+      waiting: "The TV did not open the player. Open Luch on the TV and the show opens (it waits a minute). To have it open by itself: Luch's settings on the TV, \"Open shows by itself\".",
+      nobody: "Nobody opened the show on the TV",
+      silent: "The TV did not open the player: open Luch on the TV",
+      dropped: "The TV did not open the player: open Luch on the TV and send the video again",
+    },
+    ru: {
+      waiting: "ТВ не открыл плеер. Откройте Луч на ТВ: показ откроется сам (ждёт минуту). Чтобы открывалось без этого: на ТВ Луч → Настройки → «Открывать показ самому».",
+      nobody: "Никто не открыл показ на ТВ",
+      silent: "ТВ не открыл плеер: откройте Луч на ТВ",
+      dropped: "ТВ не открыл плеер: откройте Луч на ТВ и отправьте видео снова",
+    },
+  };
+
+  /**
+   * What to tell the person about the TV's screen, or null: the host's `state` for the cast (null or {} while the TV
+   * has said nothing), `waitedMs` since the cast was answered, and `error`, a cast the host failed (an older host
+   * fails it on screen_not_shown). The waiting state's text stays until the TV's own states come (its late start).
+   */
+  function screenNote(state, waitedMs, lang, error) {
+    const t = SCREEN_TEXT[/^ru/i.test(lang || "") ? "ru" : "en"];
+    // That host has given the show up: nothing will open by itself.
+    if (error !== undefined) return /screen_not_shown/.test(error || "") ? t.dropped : null;
+    if (state && state.reason === "screen_not_shown") return state.state === "stopped" ? t.nobody : t.waiting;
+    if (state && state.state) return null;
+    return waitedMs >= SCREEN_WAIT_MS ? t.silent : null;
+  }
+
   const api = { levelsText, withLevels, whyNoSource, noSourceText, playsDash, youtubeLink, isSegment, mediaElements, chooseVideo, qualityOf, variantLinks, sourcesOf, isSubtitle, kindOf, mimeOf, isPrivateHost, chooseVia, pickSource, castOptions, retryVia, refusal, clock,
-    positionNow, passedBack, toBase64, pump, hostProblem, hostText, downloadsFor, CHUNK, WINDOW, MIME, DOWNLOADS };
+    positionNow, passedBack, toBase64, pump, hostProblem, hostText, downloadsFor, screenNote, SCREEN_WAIT_MS, CHUNK, WINDOW, MIME, DOWNLOADS };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.LuchCore = api;
 })(typeof self !== "undefined" ? self : this);

@@ -57,6 +57,8 @@ luch-recv = { path = "../luch-recv" }
 qrcode = { version = "0.14", default-features = false }
 # A paused clock for the tests of the discovery ladder.
 tokio = { workspace = true, features = ["test-util"] }
+# A D-Bus connection of a test's own (peer to peer), without a session bus.
+zbus = { workspace = true, features = ["p2p"] }
 
 [build-dependencies]
 cc = "1.11.3"

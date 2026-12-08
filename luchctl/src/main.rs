@@ -876,15 +876,8 @@ async fn run(args: &[String]) -> Result<(), String> {
             let (items, options) = cast_args(rest)?;
             let id = find_id(&p, key).await?;
             let kind = p.cast(&id, &items, &options.to_string()).await.map_err(e)?;
-            println!(
-                "{}",
-                match kind.as_str() {
-                    "media" => "playing on the receiver; `luchctl media` follows it",
-                    "doc" => "the document is on the receiver; `luchctl page next` turns its pages",
-                    "app" => "opened in the TV's own app",
-                    _ => "on the receiver",
-                }
-            );
+            let state = p.media_state(&id).await.unwrap_or_default();
+            println!("{}", cast_line(&kind, &state));
         }
         ["media", rest @ ..] => {
             let (key, words) = match rest {
@@ -1528,11 +1521,36 @@ fn clock(s: f64) -> String {
 }
 
 /// One human line from a media_state.
+/// The TV could not bring its screen up and waits for someone to open Luch on it (`screen_not_shown`, PROTOCOL.md 4).
+const NOT_SHOWN: &str = "The TV did not open the player. Open Luch on the TV and the show opens (it waits a minute). \
+                         To have it open by itself: Luch's settings on the TV, \"Open shows by itself\".";
+
+/// What `cast` says once luchd took it: `kind` as Cast returned it, `state` MediaState's answer right after.
+fn cast_line(kind: &str, state: &str) -> String {
+    // The TV did not open its player, whatever it was to show: said in words.
+    if state.contains("screen_not_shown") {
+        return state_line(state);
+    }
+    match kind {
+        "media" => "playing on the receiver; `luchctl media` follows it",
+        "doc" => "the document is on the receiver; `luchctl page next` turns its pages",
+        "app" => "opened in the TV's own app",
+        _ => "on the receiver",
+    }
+    .into()
+}
+
 fn state_line(json: &str) -> String {
     let v: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
     let Some(state) = v["state"].as_str() else {
         return "(nothing playing)".into();
     };
+    if v["reason"] == "screen_not_shown" {
+        return match state {
+            "stopped" => "stopped: Nobody opened the show on the TV".into(),
+            _ => format!("{state}: {NOT_SHOWN}"),
+        };
+    }
     let mut line = state.to_string();
     if let Some(pos) = v["pos"].as_f64() {
         line += &format!(" {}", clock(pos));
@@ -2556,6 +2574,18 @@ mod tests {
     }
 
     #[test]
+    fn a_cast_that_waits_for_the_tv_says_so_whatever_it_shows() {
+        let waiting = r#"{"state":"waiting","reason":"screen_not_shown","for":"photo"}"#;
+        for kind in ["media", "photo", "doc", "app"] {
+            assert!(
+                cast_line(kind, waiting).starts_with("waiting: The TV did not open the player."),
+                "{kind}"
+            );
+        }
+        assert_eq!(cast_line("photo", "{}"), "on the receiver");
+    }
+
+    #[test]
     fn state_lines() {
         let s = r#"{"state":"playing","pos":75.2,"dur":3600,"rate":1.5,"w":3840,"h":2160,"by":"receiver",
             "tracks":{"audio":[{"id":"a1","label":"English"},{"id":"a2","label":"Русский"}],"sub":[]},
@@ -2563,5 +2593,15 @@ mod tests {
         assert_eq!(state_line(s),
             "playing 1:15 / 1:00:00 · 1.5x · 3840x2160 · sound: a1 English, *a2 Русский (on the TV)");
         assert_eq!(state_line("{}"), "(nothing playing)");
+        // The TV did not open its player (PROTOCOL.md 4, "When the screen does not come up").
+        assert_eq!(
+            state_line(r#"{"t":"media_state","state":"waiting","reason":"screen_not_shown"}"#),
+            "waiting: The TV did not open the player. Open Luch on the TV and the show opens (it waits a minute). \
+             To have it open by itself: Luch's settings on the TV, \"Open shows by itself\"."
+        );
+        assert_eq!(
+            state_line(r#"{"state":"stopped","reason":"screen_not_shown"}"#),
+            "stopped: Nobody opened the show on the TV"
+        );
     }
 }

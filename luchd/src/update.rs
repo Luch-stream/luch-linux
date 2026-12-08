@@ -182,6 +182,18 @@ pub fn ru() -> bool {
     locale().starts_with("ru")
 }
 
+/// "ru", "uk" or "en": the desktop's language among those luchd's notifications are written in.
+pub fn lang() -> &'static str {
+    let l = locale();
+    if l.starts_with("ru") {
+        "ru"
+    } else if l.starts_with("uk") {
+        "uk"
+    } else {
+        "en"
+    }
+}
+
 /// What the latest release offers for this computer.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Release {

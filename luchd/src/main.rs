@@ -104,6 +104,34 @@ struct Conn {
     addrs: Option<(std::net::IpAddr, std::net::IpAddr)>,
 }
 
+/// A show waiting on the TV for its screen (`screen_not_shown`).
+#[derive(Clone, Debug)]
+struct Wait {
+    /// The desktop notification saying so, 0 when none could be shown.
+    note: u32,
+    /// Tells this wait from a later one of the same receiver (the timer of `open_app`, a notification answered late).
+    gen: u64,
+    /// What waits: "media", "photo", "doc" or "open_app".
+    kind: String,
+}
+
+/// How long an app opened on the TV may wait for its screen: the protocol has no stop for `open_app`, so luchd gives
+/// up by itself, as the receiver does for the others after its minute.
+const APP_WAIT: Duration = if cfg!(test) {
+    Duration::from_millis(400)
+} else {
+    Duration::from_secs(70)
+};
+
+/// MediaState's answer: the media's last state, else a show waiting for the TV's screen, else nothing.
+fn waiting_state(playing: Option<&Value>, waiting: Option<&Wait>) -> Value {
+    match (playing, waiting) {
+        (Some(p), _) => p.clone(),
+        (None, Some(w)) => json!({"state": "waiting", "reason": "screen_not_shown", "for": w.kind}),
+        (None, None) => json!({}),
+    }
+}
+
 #[derive(Default)]
 struct State {
     found: HashMap<String, Receiver>,
@@ -137,6 +165,9 @@ struct State {
     /// Who cast to each receiver last, under which id (nav.rs): its MediaGo goes to that caller alone, and only that
     /// caller's SetNav and NavFailed count.
     casters: nav::Casters,
+    /// Receivers whose show waits for its screen (`screen_not_shown`): id -> the desktop notification saying so
+    /// (0 when none could be shown), taken away by the late ready or the stop.
+    waiting: HashMap<String, Wait>,
     /// Receivers asking for pairing: where the code typed here goes, and the state for Pairing (JSON).
     codes: HashMap<String, mpsc::Sender<CodeTyped>>,
     pairing: HashMap<String, Value>,
@@ -1640,13 +1671,8 @@ impl Luch {
         if let Some(s) = self.tvs.with(&id, |s| s.state()).await {
             return s.to_string();
         }
-        self.st
-            .lock()
-            .await
-            .playing
-            .get(&id)
-            .map(|v| v.to_string())
-            .unwrap_or_else(|| "{}".into())
+        let s = self.st.lock().await;
+        waiting_state(s.playing.get(&id), s.waiting.get(&id)).to_string()
     }
 
     /// Ends what the receiver plays or shows for us (media or photos).
@@ -1671,11 +1697,15 @@ impl Luch {
         }
         self.send_to(&id, json!({"t": "stop"})).await?;
         // The receiver does not answer a sender's stop: the end is told here.
-        let (was, was_still) = {
+        let (was, was_still, said) = {
             let mut s = self.st.lock().await;
             s.stopped.insert(id.clone());
-            (s.playing.remove(&id).is_some(), s.stills.remove(&id))
+            let said = s.waiting.remove(&id);
+            (s.playing.remove(&id).is_some(), s.stills.remove(&id), said)
         };
+        if let Some(w) = said {
+            close_note(conn, w.note).await;
+        }
         if was_still {
             tray::changed();
         }
@@ -2207,49 +2237,21 @@ impl Luch {
             wire_kind.clone()
         };
         let mut events = c.events.subscribe();
+        // A new show: an earlier stop no longer holds its answers back (see show_waits).
+        self.st.lock().await.stopped.remove(&id);
         c.cmd
             .send(Cmd::Send(msg))
             .await
             .map_err(|_| fdo::Error::Failed("channel closed".into()))?;
-        let answer = timeout(Duration::from_secs(10), async {
+        let answer = timeout(FIRST_ANSWER, async {
             loop {
                 match events.recv().await {
-                    Ok(v)
-                        if v["t"] == "media_ready"
-                            || v["t"] == "photo_ready"
-                            || v["t"] == "doc_ready"
-                            || v["t"] == "app_opened" =>
-                    {
-                        return Ok(())
+                    Ok(v) => {
+                        if let Some(a) = first_answer(&v, &wire_kind, &kind) {
+                            return a;
+                        }
                     }
-                    Ok(v)
-                        if v["t"] == "error" && v["for"] == "open_app" && v["code"] == "no_app" =>
-                    {
-                        return Err("the TV has no YouTube app".to_string())
-                    }
-                    Ok(v)
-                        if v["t"] == "error"
-                            && v["for"] == wire_kind.as_str()
-                            && v["code"] == "unknown" =>
-                    {
-                        return Err(format!(
-                            "this receiver version cannot show {kind} yet: update it"
-                        ))
-                    }
-                    Ok(v)
-                        if v["t"] == "error"
-                            && (v["for"] == wire_kind.as_str() || v["for"].is_null()) =>
-                    {
-                        return Err(format!(
-                            "{}{}",
-                            v["code"].as_str().unwrap_or("error"),
-                            v["detail"]
-                                .as_str()
-                                .map(|d| format!(": {d}"))
-                                .unwrap_or_default()
-                        ))
-                    }
-                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
                     Err(_) => return Err("channel closed".to_string()),
                 }
             }
@@ -2870,6 +2872,188 @@ async fn check_updates(conn: Connection, upd: Updates, st: Shared, tvs: Arc<tv::
                 }
             }
         }
+    }
+}
+
+/// The receiver could not bring its screen up for a show (`screen_not_shown`, PROTOCOL.md 4): the show waits on the TV
+/// for a minute. The person is told in a notification and, for media, in its state; the cast goes on meanwhile.
+async fn show_waits(st: &Shared, conn: &Connection, id: &str, name: &str, v: &Value) {
+    static GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let gen = GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let kind = v["for"].as_str().unwrap_or("").to_string();
+    let waiting = json!({"t": "media_state", "state": "waiting", "reason": "screen_not_shown"});
+    let before = {
+        let mut s = st.lock().await;
+        // The person stopped it just before the TV said so: nothing waits.
+        if s.stopped.contains(id) {
+            return;
+        }
+        if kind == "media" {
+            s.playing.insert(id.to_string(), waiting.clone());
+        }
+        let w = Wait {
+            note: 0,
+            gen,
+            kind: kind.clone(),
+        };
+        s.waiting.insert(id.to_string(), w).map_or(0, |w| w.note)
+    };
+    if kind == "media" {
+        media_changed(conn, id, &waiting).await;
+    }
+    let said = note(conn, name, limits::not_shown_text(update::lang()), before).await;
+    let kept = match st.lock().await.waiting.get_mut(id) {
+        Some(w) if w.gen == gen => {
+            w.note = said;
+            true
+        }
+        _ => false,
+    };
+    if !kept {
+        // The wait ended while the notification was on its way (a stop, the late ready).
+        close_note(conn, said).await;
+        return;
+    }
+    if kind == "open_app" {
+        // No stop comes for an app: luchd gives up by itself.
+        let (st, conn, id, name) = (st.clone(), conn.clone(), id.to_string(), name.to_string());
+        tokio::spawn(async move {
+            tokio::time::sleep(APP_WAIT).await;
+            let w = {
+                let mut s = st.lock().await;
+                match s.waiting.get(&id) {
+                    Some(w) if w.gen == gen => s.waiting.remove(&id),
+                    _ => None,
+                }
+            };
+            if let Some(w) = w {
+                close_note(&conn, w.note).await;
+                note(&conn, &name, limits::nobody_opened_text(update::lang()), 0).await;
+            }
+        });
+    }
+}
+
+/// Another error for the show that waits (the app missing, a file the TV could not open): the wait ends in its own
+/// words, as the first answer would have said it.
+async fn wait_failed(st: &Shared, conn: &Connection, id: &str, name: &str, v: &Value) {
+    let (w, was_media) = {
+        let mut s = st.lock().await;
+        let Some(w) = s.waiting.get(id) else {
+            return;
+        };
+        if v["for"] != w.kind.as_str() && !v["for"].is_null() {
+            return;
+        }
+        let w = s.waiting.remove(id).expect("just seen");
+        let was_media = s.playing.remove(id).is_some();
+        (w, was_media)
+    };
+    let why = match first_answer(v, &w.kind, &w.kind) {
+        Some(Err(why)) => why,
+        _ => v["code"].as_str().unwrap_or("error").to_string(),
+    };
+    if was_media {
+        let end = json!({"t": "media_state", "state": "stopped", "reason": v["code"]});
+        media_changed(conn, id, &end).await;
+    }
+    close_note(conn, w.note).await;
+    note(conn, name, &why, 0).await;
+}
+
+/// The late ready of a show that waited for the TV's screen: the note goes, the media's state starts afresh.
+async fn wait_over(st: &Shared, conn: &Connection, id: &str) {
+    let (said, was_media) = {
+        let mut s = st.lock().await;
+        let Some(w) = s.waiting.remove(id) else {
+            return;
+        };
+        let was_media = s.playing.get(id).is_some_and(|p| p["state"] == "waiting");
+        let loading = json!({"t": "media_state", "state": "loading"});
+        if was_media {
+            s.playing.insert(id.to_string(), loading);
+        }
+        (w.note, was_media)
+    };
+    if was_media {
+        media_changed(conn, id, &json!({"t": "media_state", "state": "loading"})).await;
+    }
+    close_note(conn, said).await;
+}
+
+/// A desktop notification from `summary` (the TV's name) replacing `replaces` (0: none); its id, 0 when none was shown.
+async fn note(conn: &Connection, summary: &str, body: &str, replaces: u32) -> u32 {
+    #[cfg(test)]
+    {
+        let _ = conn;
+        let mut n = tests::NOTES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(old) = n.iter_mut().find(|x| replaces != 0 && x.0 == replaces) {
+            old.2 = body.to_string();
+            return replaces;
+        }
+        let id = n.len() as u32 + 1;
+        n.push((id, summary.to_string(), body.to_string(), false));
+        id
+    }
+    #[cfg(not(test))]
+    {
+        let Ok(proxy) = zbus::Proxy::new(
+            conn,
+            "org.freedesktop.Notifications",
+            "/org/freedesktop/Notifications",
+            "org.freedesktop.Notifications",
+        )
+        .await
+        else {
+            return 0;
+        };
+        let hints: HashMap<&str, zbus::zvariant::Value> = HashMap::new();
+        let actions: Vec<&str> = vec![];
+        proxy
+            .call(
+                "Notify",
+                &(
+                    "Luch",
+                    replaces,
+                    "video-display",
+                    summary,
+                    body,
+                    actions,
+                    hints,
+                    -1i32,
+                ),
+            )
+            .await
+            .unwrap_or_else(|e| {
+                eprintln!("[luchd] notification: {e}");
+                0
+            })
+    }
+}
+
+/// Takes a notification of `note` away (0: none was shown).
+async fn close_note(conn: &Connection, id: u32) {
+    if id == 0 {
+        return;
+    }
+    #[cfg(test)]
+    {
+        let _ = conn;
+        let mut n = tests::NOTES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(x) = n.iter_mut().find(|x| x.0 == id) {
+            x.3 = true;
+        }
+    }
+    #[cfg(not(test))]
+    if let Ok(proxy) = zbus::Proxy::new(
+        conn,
+        "org.freedesktop.Notifications",
+        "/org/freedesktop/Notifications",
+        "org.freedesktop.Notifications",
+    )
+    .await
+    {
+        let _: zbus::Result<()> = proxy.call("CloseNotification", &(id,)).await;
     }
 }
 
@@ -3709,6 +3893,11 @@ async fn run_channel(
                             st.lock().await.no_nav.insert(id.clone()); // an older receiver
                         }
                         eprintln!("[luchd] {name}: error {v}");
+                        if v["code"] == "screen_not_shown" {
+                            show_waits(&st, &conn, &id, &name, &v).await;
+                        } else {
+                            wait_failed(&st, &conn, &id, &name, &v).await;
+                        }
                         let _ = events.send(v);
                     }
                     "media_ready" => {
@@ -3717,10 +3906,12 @@ async fn run_channel(
                             s.stopped.remove(&id);
                             s.stills.remove(&id); // the media takes its place
                         }
+                        wait_over(&st, &conn, &id).await;
                         let _ = events.send(v);
                     }
                     "doc_ready" | "doc_page" => {
                         if v["t"] == "doc_ready" {
+                            wait_over(&st, &conn, &id).await;
                             st.lock().await.stills.insert(id.clone());
                             tray::changed();
                         }
@@ -3742,11 +3933,16 @@ async fn run_channel(
                     }
                     // The TV's battery, pushed in a session or not (PROTOCOL.md 4e).
                     "device" => levels::heard(&st, &conn, &id, &v).await,
-                    "ready" | "keyframe" | "sleeping" | "app_opened" | "blank" | "input_request"
-                    | "logs" | "display" => {
+                    "app_opened" => {
+                        wait_over(&st, &conn, &id).await;
+                        let _ = events.send(v);
+                    }
+                    "ready" | "keyframe" | "sleeping" | "blank" | "input_request" | "logs"
+                    | "display" => {
                         let _ = events.send(v);
                     }
                     "photo_ready" => {
+                        wait_over(&st, &conn, &id).await;
                         st.lock().await.stills.insert(id.clone());
                         tray::changed();
                         let _ = events.send(v);
@@ -3763,6 +3959,14 @@ async fn run_channel(
                         if was_playing {
                             media_changed(&conn, &id, &json!({"t": "media_state", "state": "stopped",
                                                                "reason": v["reason"]})).await;
+                        }
+                        // Only a show that still waited was not opened: after a cancel nobody is told so.
+                        if let Some(w) = st.lock().await.waiting.remove(&id) {
+                            close_note(&conn, w.note).await;
+                            if v["reason"] == "screen_not_shown" {
+                                let lang = update::lang();
+                                note(&conn, &name, limits::nobody_opened_text(lang), 0).await;
+                            }
                         }
                         let _ = events.send(v);
                     }
@@ -3876,8 +4080,51 @@ async fn run_channel(
         s.playing.remove(&id);
         s.stills.remove(&id);
         s.secure.remove(&id);
+        s.waiting.remove(&id);
     }
     changed(&conn).await;
+}
+
+/// How long a sender waits for the receiver's first answer to media, a photo, a document or an app: a TV that cannot
+/// bring its screen up says `screen_not_shown` at about 6.5 s (PROTOCOL.md 4, "When the screen does not come up").
+const FIRST_ANSWER: Duration = Duration::from_secs(10);
+
+/// The receiver's first answer to a cast of `wire_kind` (`media`, `photo`, `doc`, `open_app`; `kind` as said to the
+/// person): Ok when it goes on, the reason when it failed, None for a message that is no answer.
+fn first_answer(v: &Value, wire_kind: &str, kind: &str) -> Option<Result<(), String>> {
+    let t = v["t"].as_str().unwrap_or("");
+    if matches!(
+        t,
+        "media_ready" | "photo_ready" | "doc_ready" | "app_opened"
+    ) {
+        return Some(Ok(()));
+    }
+    if t != "error" {
+        return None;
+    }
+    if v["for"] == "open_app" && v["code"] == "no_app" {
+        return Some(Err("the TV has no YouTube app".to_string()));
+    }
+    // The TV could not bring its screen up: the show waits there (run_channel tells the person), files still served.
+    if v["for"] == wire_kind && v["code"] == "screen_not_shown" {
+        return Some(Ok(()));
+    }
+    if v["for"] == wire_kind && v["code"] == "unknown" {
+        return Some(Err(format!(
+            "this receiver version cannot show {kind} yet: update it"
+        )));
+    }
+    if v["for"] == wire_kind || v["for"].is_null() {
+        return Some(Err(format!(
+            "{}{}",
+            v["code"].as_str().unwrap_or("error"),
+            v["detail"]
+                .as_str()
+                .map(|d| format!(": {d}"))
+                .unwrap_or_default()
+        )));
+    }
+    None
 }
 
 /// The presenter views (present.rs); started when first needed.
@@ -7524,6 +7771,253 @@ mod tests {
         assert_eq!(taken["ids"], json!([id]));
         assert_eq!(reports::list().len(), 1);
         let _ = std::fs::remove_dir_all(home);
+    }
+
+    /// The TV cannot bring its screen up (PROTOCOL.md 4, "When the screen does not come up"): the cast is not a
+    /// failure, it goes on while the TV waits.
+    #[test]
+    fn a_screen_not_shown_is_no_failed_cast() {
+        let not_shown = json!({"t": "error", "code": "screen_not_shown", "for": "media"});
+        assert_eq!(first_answer(&not_shown, "media", "media"), Some(Ok(())));
+        let photo = json!({"t": "error", "code": "screen_not_shown", "for": "photo"});
+        assert_eq!(first_answer(&photo, "photo", "photo"), Some(Ok(())));
+        // Another show's: not this answer.
+        assert_eq!(first_answer(&photo, "media", "media"), None);
+        let failed = json!({"t": "error", "code": "media_failed", "for": "media", "detail": "404"});
+        assert_eq!(
+            first_answer(&failed, "media", "media"),
+            Some(Err("media_failed: 404".into()))
+        );
+        assert_eq!(
+            first_answer(&json!({"t": "doc_ready", "pages": 3}), "doc", "doc"),
+            Some(Ok(()))
+        );
+        assert_eq!(first_answer(&json!({"t": "stats"}), "media", "media"), None);
+        // The error comes at about 6.5 s: the wait for the first answer is longer.
+        assert!(FIRST_ANSWER >= Duration::from_secs(10));
+    }
+
+    /// The notifications luchd would have shown in the tests: (id, summary, body, taken away).
+    pub(crate) static NOTES: std::sync::Mutex<Vec<(u32, String, String, bool)>> =
+        std::sync::Mutex::new(Vec::new());
+
+    /// The notifications shown about `tv`: (body, taken away).
+    fn notes_of(tv: &str) -> Vec<(String, bool)> {
+        let n = NOTES.lock().unwrap_or_else(|e| e.into_inner());
+        n.iter()
+            .filter(|x| x.1 == tv)
+            .map(|x| (x.2.clone(), x.3))
+            .collect()
+    }
+
+    /// A D-Bus connection of its own (peer to peer), so these tests need no session bus; the server end is kept.
+    async fn p2p() -> (Connection, Connection) {
+        let (a, b) = tokio::net::UnixStream::pair().unwrap();
+        let guid = zbus::Guid::generate();
+        let (server, client) = tokio::join!(
+            zbus::connection::Builder::unix_stream(a)
+                .server(guid)
+                .unwrap()
+                .p2p()
+                .build(),
+            zbus::connection::Builder::unix_stream(b).p2p().build(),
+        );
+        (client.unwrap(), server.unwrap())
+    }
+
+    /// A control channel to a fake TV named `tv`: luchd's side runs run_channel; the TV's writer and luchd's events.
+    async fn channel_to(
+        tv: &str,
+        st: &Shared,
+    ) -> (
+        tokio::net::tcp::OwnedWriteHalf,
+        broadcast::Receiver<Value>,
+        Connection,
+    ) {
+        let (conn, server) = p2p().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client, (sock, _)) = tokio::join!(tokio::net::TcpStream::connect(addr), async {
+            listener.accept().await.unwrap()
+        });
+        let (rd, wr) = client.unwrap().into_split();
+        let rd: Reader = BufReader::new(Box::new(rd));
+        let wr: Writer = Box::new(wr);
+        let (cmd_tx, cmd_rx) = mpsc::channel(8);
+        std::mem::forget(cmd_tx);
+        let (events, seen) = broadcast::channel(16);
+        tokio::spawn(run_channel(
+            tv.into(),
+            "rx".into(),
+            rd,
+            wr,
+            cmd_rx,
+            events,
+            st.clone(),
+            conn,
+        ));
+        let (srd, swr) = sock.into_split();
+        std::mem::forget(srd);
+        (swr, seen, server)
+    }
+
+    async fn tv_says(w: &mut tokio::net::tcp::OwnedWriteHalf, v: Value) {
+        w.write_all(format!("{v}\n").as_bytes()).await.unwrap();
+    }
+
+    async fn heard(r: &mut broadcast::Receiver<Value>) -> Value {
+        timeout(Duration::from_secs(5), r.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    /// The show waits on the TV after `screen_not_shown`: luchd tells the person (the media's state says so too),
+    /// a late `media_ready` takes the note away, a `stop` with that reason says nobody opened it.
+    #[tokio::test]
+    async fn a_show_waits_on_the_tv_until_its_late_ready() {
+        let st = Shared::default();
+        let (mut tv, mut seen, _bus) = channel_to("TV late", &st).await;
+        tv_says(
+            &mut tv,
+            json!({"t": "error", "code": "screen_not_shown", "for": "media"}),
+        )
+        .await;
+        assert_eq!(heard(&mut seen).await["code"], "screen_not_shown");
+        {
+            let s = st.lock().await;
+            assert!(s.waiting.contains_key("rx"));
+            assert_eq!(s.playing["rx"]["state"], "waiting");
+            assert_eq!(s.playing["rx"]["reason"], "screen_not_shown");
+        }
+        let notes = notes_of("TV late");
+        assert_eq!(notes.len(), 1);
+        assert!(!notes[0].0.is_empty(), "{notes:?}");
+        tv_says(&mut tv, json!({"t": "media_ready"})).await;
+        assert_eq!(heard(&mut seen).await["t"], "media_ready");
+        {
+            let s = st.lock().await;
+            assert!(!s.waiting.contains_key("rx"), "a late ready ends the wait");
+            assert_eq!(s.playing["rx"]["state"], "loading");
+        }
+        assert!(notes_of("TV late")[0].1, "the note is taken away");
+
+        tv_says(
+            &mut tv,
+            json!({"t": "error", "code": "screen_not_shown", "for": "photo"}),
+        )
+        .await;
+        heard(&mut seen).await;
+        assert!(st.lock().await.waiting.contains_key("rx"));
+        tv_says(
+            &mut tv,
+            json!({"t": "stop", "by": "receiver", "reason": "screen_not_shown"}),
+        )
+        .await;
+        assert_eq!(heard(&mut seen).await["reason"], "screen_not_shown");
+        assert!(!st.lock().await.waiting.contains_key("rx"));
+        let notes = notes_of("TV late");
+        assert_eq!(
+            notes.last().unwrap().0,
+            limits::nobody_opened_text(update::lang())
+        );
+    }
+
+    /// Another error after `screen_not_shown` (the app missing, a document that could not open) ends the wait with
+    /// its own words, not "nobody opened" later.
+    #[tokio::test]
+    async fn a_late_error_ends_the_wait_in_its_own_words() {
+        let st = Shared::default();
+        let (mut tv, mut seen, _bus) = channel_to("TV error", &st).await;
+        tv_says(
+            &mut tv,
+            json!({"t": "error", "code": "screen_not_shown", "for": "media"}),
+        )
+        .await;
+        heard(&mut seen).await;
+        tv_says(
+            &mut tv,
+            json!({"t": "error", "code": "media_failed", "for": "media", "detail": "404"}),
+        )
+        .await;
+        heard(&mut seen).await;
+        {
+            let s = st.lock().await;
+            assert!(!s.waiting.contains_key("rx"), "the wait is over");
+            assert!(!s.playing.contains_key("rx"), "nothing plays");
+        }
+        let notes = notes_of("TV error");
+        assert!(notes[0].1, "the waiting note is taken away");
+        assert_eq!(notes.last().unwrap().0, "media_failed: 404");
+    }
+
+    /// An app has no stop in the protocol: luchd gives up waiting by itself.
+    #[tokio::test]
+    async fn an_app_nobody_opens_ends_on_luchds_own_timer() {
+        let st = Shared::default();
+        let (mut tv, mut seen, _bus) = channel_to("TV app", &st).await;
+        tv_says(
+            &mut tv,
+            json!({"t": "error", "code": "screen_not_shown", "for": "open_app"}),
+        )
+        .await;
+        heard(&mut seen).await;
+        assert!(st.lock().await.waiting.contains_key("rx"));
+        tokio::time::sleep(APP_WAIT + Duration::from_millis(400)).await;
+        assert!(!st.lock().await.waiting.contains_key("rx"), "given up");
+        let notes = notes_of("TV app");
+        assert!(notes[0].1);
+        assert_eq!(
+            notes.last().unwrap().0,
+            limits::nobody_opened_text(update::lang())
+        );
+    }
+
+    /// The person cancelled just before the TV's screen_not_shown came: nothing waits, nobody is told it does.
+    #[tokio::test]
+    async fn a_cancelled_show_does_not_wait() {
+        let st = Shared::default();
+        let (mut tv, mut seen, _bus) = channel_to("TV cancel", &st).await;
+        st.lock().await.stopped.insert("rx".into());
+        tv_says(
+            &mut tv,
+            json!({"t": "error", "code": "screen_not_shown", "for": "media"}),
+        )
+        .await;
+        heard(&mut seen).await;
+        {
+            let s = st.lock().await;
+            assert!(!s.waiting.contains_key("rx"));
+            assert!(!s.playing.contains_key("rx"));
+        }
+        tv_says(
+            &mut tv,
+            json!({"t": "stop", "by": "receiver", "reason": "screen_not_shown"}),
+        )
+        .await;
+        heard(&mut seen).await;
+        assert!(
+            notes_of("TV cancel").is_empty(),
+            "{:?}",
+            notes_of("TV cancel")
+        );
+    }
+
+    /// MediaState says a photo, a document or an app waits too (luchctl cast reads it for any kind).
+    #[test]
+    fn media_state_says_what_waits() {
+        let w = Wait {
+            note: 0,
+            gen: 1,
+            kind: "photo".into(),
+        };
+        assert_eq!(
+            waiting_state(None, Some(&w)),
+            json!({"state": "waiting", "reason": "screen_not_shown", "for": "photo"})
+        );
+        let playing = json!({"t": "media_state", "state": "playing"});
+        assert_eq!(waiting_state(Some(&playing), Some(&w)), playing);
+        assert_eq!(waiting_state(None, None), json!({}));
     }
 
     /// A TV made of Rust for the pairing tests: its own certificate, any client certificate let through and
