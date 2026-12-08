@@ -1,0 +1,1 @@
+{"t":"error","code":"media_failed","for":"media","detail":"this TV cannot decode VP9 2160p","why":"cannot_decode","format":{"codec":"video/x-vnd.on2.vp9","w":3840,"h":2160,"fps":30}}

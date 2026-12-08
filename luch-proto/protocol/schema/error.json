@@ -12,6 +12,19 @@
     "for": {"description": "The t of the message refused.", "type": "string", "pattern": "^[a-z_]+$"},
     "detail": {"description": "Words for the person.", "type": "string"},
     "id": {"description": "The id of the request refused, when it had one (probe, PROTOCOL.md 4k).", "type": "string"},
+    "why": {"description": "For media_failed: cannot_decode, the TV's decoders cannot play any source (PROTOCOL.md 4b); not a failure to report. Other values may come.", "type": "string", "pattern": "^[a-z_]+$"},
+    "format": {
+      "description": "With why cannot_decode: the biggest source beyond the decoders.",
+      "type": "object",
+      "required": ["codec"],
+      "additionalProperties": false,
+      "properties": {
+        "codec": {"description": "The source's codec as a MIME type.", "type": "string", "pattern": "^video/[a-z0-9.+-]+$"},
+        "w": {"type": "integer", "minimum": 1},
+        "h": {"type": "integer", "minimum": 1},
+        "fps": {"type": "number", "exclusiveMinimum": 0}
+      }
+    },
     "sleep": {"description": "For sleep_unavailable: why, as the welcome's sleep says it (PROTOCOL.md 4e).", "enum": ["off", "no"]}
   }
 }

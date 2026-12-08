@@ -71,8 +71,69 @@
           "items": {"$ref": "common.json#/$defs/audioMime"}
         },
         "audio_red": {"description": "Redundant copies in sound packets are read (PROTOCOL.md 4, audio).", "type": "boolean"},
+        "play": {"$ref": "#/$defs/play"},
         "display": {"$ref": "#/$defs/display"},
         "device": {"$ref": "#/$defs/device"}
+      }
+    },
+    "play": {
+      "title": "Play",
+      "description": "What cast media (4b) plays here, the criteria a sender picks a source by (PROTOCOL.md 5, hw.play). Empty when it could not be read.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "v": {"const": 1},
+        "video": {
+          "description": "Per video MIME type with a decoder at all; one missing has none.",
+          "type": "object",
+          "propertyNames": {"$ref": "common.json#/$defs/videoMime"},
+          "additionalProperties": {"$ref": "#/$defs/playCodec"}
+        }
+      }
+    },
+    "playRates": {
+      "description": "Per size by its short side, the highest of 60, 50, 30, 25, 24 the decoder plays it at; 0 for none.",
+      "type": "object",
+      "propertyNames": {"enum": ["2160", "1440", "1080", "720", "480"]},
+      "additionalProperties": {"enum": [0, 24, 25, 30, 50, 60]}
+    },
+    "playMax": {
+      "description": "The largest size it plays (\"3840x2160\"); empty for none.",
+      "type": "string",
+      "pattern": "^([0-9]+x[0-9]+)?$"
+    },
+    "playDecoder": {
+      "title": "PlayDecoder",
+      "description": "One decoder for cast media.",
+      "type": "object",
+      "required": ["decoder", "hw", "max", "max_fps", "fps"],
+      "additionalProperties": false,
+      "properties": {
+        "decoder": {"description": "The decoder's name.", "type": "string"},
+        "hw": {"description": "A hardware decoder.", "type": "boolean"},
+        "max": {"$ref": "#/$defs/playMax"},
+        "max_fps": {"description": "Its rate at max; 0 for none.", "type": "integer", "minimum": 0},
+        "fps": {"$ref": "#/$defs/playRates"}
+      }
+    },
+    "playCodec": {
+      "title": "PlayCodec",
+      "description": "The decoder that does the most for a codec, with what it takes, where its rates came from and the best software one.",
+      "type": "object",
+      "required": ["decoder", "hw", "max", "max_fps", "fps"],
+      "additionalProperties": false,
+      "properties": {
+        "decoder": {"description": "The decoder's name.", "type": "string"},
+        "hw": {"description": "A hardware decoder.", "type": "boolean"},
+        "max": {"$ref": "#/$defs/playMax"},
+        "max_fps": {"description": "Its rate at max; 0 for none.", "type": "integer", "minimum": 0},
+        "fps": {"$ref": "#/$defs/playRates"},
+        "by": {"description": "Where the rates came from.", "enum": ["points", "measured", "declared"]},
+        "profiles": {"type": "array", "uniqueItems": true, "items": {"type": "string"}},
+        "10bit": {"type": "boolean"},
+        "hdr": {"description": "The HDR profiles the decoder takes.", "type": "array", "uniqueItems": true, "items": {"enum": ["hdr10", "hdr10plus"]}},
+        "lowered": {"description": "Sizes whose rate a playback here took back, with the rate declared before.", "$ref": "#/$defs/playRates"},
+        "fallback": {"description": "The best software decoder when the first is hardware.", "$ref": "#/$defs/playDecoder"}
       }
     },
     "videoDecoder": {

@@ -10,6 +10,11 @@
    "video/hevc":{"decoder":"c2.mtk.hevc.decoder","max":"4096x2304","1080p60":true,"1080p120":true,"2160p30":true,"2160p60":true,"10bit":true,"low_latency":true},
    "video/av01":{"decoder":"c2.mtk.av1.decoder","max":"4096x2304","1080p60":true,"1080p120":false,"2160p30":true,"2160p60":true,"10bit":true,"low_latency":true}},
   "audio":["audio/opus","audio/pcm","audio/ac3","audio/eac3","audio/mp4a-latm","audio/mpeg","audio/vorbis"],"audio_red":true,
+  "play":{"v":1,"video":{
+   "video/hevc":{"decoder":"c2.mtk.hevc.decoder","hw":true,"max":"3840x2160","max_fps":60,"fps":{"2160":60,"1440":60,"1080":60,"720":60,"480":60},
+    "by":"points","profiles":["main","main10"],"10bit":true,"hdr":["hdr10","hdr10plus"],"lowered":{"2160":60},
+    "fallback":{"decoder":"c2.android.hevc.decoder","hw":false,"max":"1920x1080","max_fps":30,"fps":{"2160":0,"1440":0,"1080":30,"720":60,"480":60}}},
+   "video/x-vnd.on2.vp8":{"decoder":"c2.android.vp8.decoder","hw":false,"max":"","max_fps":0,"fps":{"2160":0,"1440":0,"1080":0,"720":0,"480":0},"by":"declared","profiles":[],"10bit":false,"hdr":[]}}},
   "display":{"modes":["3840x2160@60","3840x2160@50","1920x1080@60"],"current":"1920x1080@60","output":"3840x2160@60","rotation":0,
    "density":2.0,"refresh":60,"type":"tv","hdr":["dolby_vision","hdr10","hlg","hdr10plus"],"game_mode":true},
   "device":{"charging":true,"thermal":"none","power_save":false,"interactive":true}},
