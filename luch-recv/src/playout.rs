@@ -846,8 +846,9 @@ impl Playout {
             // Nothing at all is here: the packet is late (a stall), or lost with nothing after it yet. It is waited
             // for, the sound stretched by a whole period at a time (NetEq's "expand"), so that whatever comes is
             // played, not thrown away as late; what that adds is caught up after by leaving periods out. With
-            // packets after it here, it was lost (or comes later than they): concealed for its length, and skipped.
-            let expand = self.queue.is_empty();
+            // packets after it here, it was lost (or comes later than they): concealed for its length, and skipped;
+            // unless losses come and its copy is still on the way (`copy_to_come`): that is waited for the same way.
+            let expand = self.queue.is_empty() || self.copy_to_come(seq, now);
             plc = Some(self.concealed);
             let (n, stretch) = self.conceal(&mut frame, expand.then_some(f64::INFINITY));
             self.concealed += n;
@@ -895,6 +896,21 @@ impl Playout {
         }
         self.put(&frame[from..], plc);
         self.frame = frame;
+    }
+
+    /// While losses come (copies were waited for in the target), whether frame `seq` may still come as a copy: the
+    /// packet that carries its nearest copy (`red_wait` behind it) has not come, nor any after it. The target covers
+    /// that wait only once the regulator has followed it (1 ms a second): until then, with jitter, the packets right
+    /// behind the lost one are here before its turn and it was concealed, its copy coming a few ms later and thrown
+    /// away. With 4 to 5 ms of jitter none of the first 19 losses of a stream was played from its copy.
+    fn copy_to_come(&self, seq: i64, now: i64) -> bool {
+        let losing = self.last_gap.is_some_and(|g| now - g < RED_WAIT_FOR_US);
+        if !losing || self.red_wait <= 0.0 {
+            return false;
+        }
+        let len_us = self.packet as f64 * 1e6 / RATE as f64;
+        let carrier = seq + (self.red_wait / len_us).round().max(1.0) as i64;
+        self.last_seq.is_some_and(|l| l < carrier)
     }
 
     /// Samples into the fifo, the gain heading for the concealment's level (`plc`: samples concealed before these) or
@@ -1328,6 +1344,8 @@ mod tests {
 
     struct Net {
         loss: f64,
+        /// Lost only from this many seconds in: a network that starts losing while the sound plays.
+        loss_from: f64,
         /// On the way: `base_us`, and up to 4 × `jitter_us` more (most packets much less).
         base_us: f64,
         jitter_us: f64,
@@ -1349,6 +1367,7 @@ mod tests {
 
     const STEADY: Net = Net {
         loss: 0.0,
+        loss_from: 0.0,
         base_us: 1_000.0,
         jitter_us: 0.0,
         red: false,
@@ -1420,7 +1439,7 @@ mod tests {
                     None => pcm.iter().flat_map(|v| v.to_le_bytes()).collect(),
                 };
                 all.push((pts, data.clone()));
-                if rng.next() >= net.loss {
+                if rng.next() >= net.loss || sent < net.loss_from * 1e6 {
                     let j = rng.next();
                     let delay = if net.pareto {
                         let x = 1.0 / (1.0 - j).powf(1.0 / 3.0);
@@ -1606,6 +1625,32 @@ mod tests {
         assert!(s.repaired > 100, "{s:?}");
         assert!(s.plc * 10 < without.plc, "{s:?} {without:?}");
         assert!(s.target_ms > without.target_ms + 9.0, "{s:?} {without:?}");
+    }
+
+    /// A network that starts losing while the sound plays, with 4 to 5 ms of jitter: the frames right behind a lost
+    /// one are here before its turn, its copy (two packets later) a few ms after. The target grows by the copy's wait
+    /// at once, the sound follows at 1 ms a second; meanwhile the copy is waited for (stretched), not given up. Before,
+    /// none of the first 19 losses was played from its copy (18 of 19 without jitter); now 18, the wait (p99) 25 ms.
+    #[test]
+    fn a_copy_on_its_way_is_waited_for_when_losses_begin() {
+        for jitter_us in [1_000.0, 1_250.0] {
+            let net = |red| Net {
+                loss: 0.03,
+                loss_from: 5.0,
+                jitter_us,
+                red,
+                ..STEADY
+            };
+            let (_, without) = simulate(8.0, 100.0, net(false));
+            let (x, s) = simulate(8.0, 100.0, net(true));
+            let lost = without.plc - without.stretched;
+            let name = format!("{jitter_us} µs: {lost} lost, {s:?}");
+            assert!(lost > 10, "{name}");
+            assert!(s.repaired * 10 >= lost * 8, "{name}");
+            assert_eq!((s.underruns, s.resyncs), (0, 0), "{name}");
+            assert!(s.audio_ms_at(0.99) < 30.0, "{name}");
+            assert!(analyse(&x).events.is_empty(), "{}", analyse(&x).summary());
+        }
     }
 
     /// Heavy loss, with and without jitter, frames sent in pairs: a lost frame with nothing after it here yet (the
