@@ -73,6 +73,10 @@ trait Luch1 {
     fn web_clients(&self) -> zbus::Result<String>;
     fn forget_web(&self, id: &str) -> zbus::Result<()>;
     fn approve_web(&self, request: &str, allow: bool) -> zbus::Result<()>;
+    fn screen_asks(&self) -> zbus::Result<String>;
+    fn answer_screen_ask(&self, id: &str, answer: &str) -> zbus::Result<()>;
+    fn screen_ask_setting(&self, id: &str) -> zbus::Result<String>;
+    fn set_screen_ask_setting(&self, id: &str, setting: &str) -> zbus::Result<()>;
     fn find(&self, mode: &str) -> zbus::Result<()>;
     fn find_status(&self) -> zbus::Result<String>;
     fn discovered(&self) -> zbus::Result<String>;
@@ -143,6 +147,7 @@ const USAGE: &str = "usage: luchctl [--pick] [list | levels | refresh | find [au
                 | volume [r] [0..100|+|-|mute|unmute] | page [r] next|prev|<n> | blank [r] on|off
                 | present [r] <file> | quiet [ask|on|off] | watch-device [on|off] | browser install
                 | pair [r] [code] | paired | forget <r> | web [allow|deny <code> | forget <n>]
+                | asks [<r> allow|allow_always|deny | <r> setting [first|ask|never]]
                 | receive on|off|status | update [now|check|on|off] | wifi-direct
                 | latency [on|off] [r] | latency analyze <video> [--out prefix] [--fps n] [--readout-ms ms]
                 | delay [r] <ms> | delay default <ms>
@@ -1116,6 +1121,43 @@ async fn run(args: &[String]) -> Result<(), String> {
             p.forget_web(b["id"].as_str().unwrap_or(""))
                 .await
                 .map_err(e)?;
+        }
+        // A TV asking for this screen (PROTOCOL.md 4n): who asks now, the answer, and the setting per TV.
+        ["asks"] => {
+            let all: Vec<serde_json::Value> =
+                serde_json::from_str(&p.screen_asks().await.map_err(e)?).unwrap_or_default();
+            if all.is_empty() {
+                println!("(no TV is asking for this screen)");
+            }
+            for a in &all {
+                println!(
+                    "{} asks for this screen: luchctl asks {} allow|{}deny",
+                    a["name"].as_str().unwrap_or("?"),
+                    a["id"].as_str().unwrap_or("?"),
+                    if a["always"] == true {
+                        "allow_always|"
+                    } else {
+                        ""
+                    }
+                );
+            }
+        }
+        ["asks", tv, answer @ ("allow" | "allow_always" | "deny")] => {
+            let id = match find_id(&p, Some(tv)).await {
+                Ok(id) => id,
+                Err(_) => tv.to_string(),
+            };
+            p.answer_screen_ask(&id, answer).await.map_err(e)?;
+        }
+        ["asks", tv, "setting"] | ["asks", tv, "setting", _] => {
+            let id = match find_id(&p, Some(tv)).await {
+                Ok(id) => id,
+                Err(_) => tv.to_string(),
+            };
+            if let [_, _, _, new] = args {
+                p.set_screen_ask_setting(&id, new).await.map_err(e)?;
+            }
+            println!("{}", p.screen_ask_setting(&id).await.map_err(e)?);
         }
         ["known"] => {
             let (all, _) = known(&p, None).await?;

@@ -94,6 +94,86 @@ impl Identity {
     }
 }
 
+impl Identity {
+    /// TLS from a receiver (a TV asking for this screen, PROTOCOL.md 4n): this identity as the server certificate,
+    /// the TV's certificate asked for and required, its fingerprint judged afterwards against the pins
+    /// ([`client_fp`]).
+    pub fn acceptor(&self) -> io::Result<tokio_rustls::TlsAcceptor> {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .map_err(io::Error::other)?
+            .with_client_cert_verifier(Arc::new(AnyClient { provider }))
+            .with_single_cert(
+                vec![self.cert.clone()],
+                self.key().map_err(io::Error::other)?,
+            )
+            .map_err(io::Error::other)?;
+        Ok(tokio_rustls::TlsAcceptor::from(Arc::new(config)))
+    }
+}
+
+/// The fingerprint of the certificate a TLS client showed, if it showed one.
+pub fn client_fp(c: &rustls::ServerConnection) -> Option<Fingerprint> {
+    c.peer_certificates()?.first().map(|d| fingerprint(d))
+}
+
+/// Any one client certificate is let through the handshake (which proves the client holds its key); whether it is
+/// a paired receiver's is decided by its fingerprint, as a receiver judges senders. There is no CA on a LAN.
+#[derive(Debug)]
+pub struct AnyClient {
+    provider: Arc<CryptoProvider>,
+}
+
+impl rustls::server::danger::ClientCertVerifier for AnyClient {
+    fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+        &[]
+    }
+
+    fn verify_client_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _now: UnixTime,
+    ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
+        Ok(rustls::server::danger::ClientCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
 /// A receiver's certificate is trusted for being the paired one, not for a CA's signature (there is none on a LAN).
 /// The handshake signature is still checked: the receiver must hold that certificate's key.
 #[derive(Debug)]

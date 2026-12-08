@@ -650,6 +650,18 @@ The browsers allowed to watch this screen through the web receiver (`id`, `name`
 and the one waiting to be (`waiting`, `code`); letting it in or not (the notification's buttons do the same);
 forgetting an allowed one (it is asked about again next time).
 
+### `ScreenAsks() → s`, `AnswerScreenAsk(s id, s answer)`, `ScreenAskSetting(s id) → s`, `SetScreenAskSetting(s id, s setting)`
+
+A paired TV may ask for this screen (PROTOCOL.md 4n, in luch-android): luchd takes its request on the ask port
+(47804, or any free one), announced as `ask=<port>` in this computer's `_luchsrc._tcp` TXT, over TLS with the
+certificates of the pairing. An unpaired TV is answered `not_paired` and nobody is asked. `ScreenAsks` lists the TVs
+whose question is up (`id`, `name`, `always`: Allow always is offered); `AnswerScreenAsk` answers one with `allow`,
+`allow_always` or `deny`, as the notification's buttons do. On a yes luchd mirrors to that TV as `Mirror(id, "fast")`
+does, and a notification with Stop stays while it shows. The setting per TV (JSON `{"setting", "always"}`):
+`first` (the default: asked with Allow, Allow always and Deny until Allow always is chosen, then yes at once), `ask`
+(asked every time, Allow and Deny) or `never`; another setting forgets Allow always, and so does `Forget`. Kept in
+`~/.config/luch/screen-asks.json`. `luchctl asks` does all of it.
+
 ## Signals
 
 ### `PairChanged(s id, s state)`
@@ -660,6 +672,11 @@ Pairing moved on; `state` as in `Pairing`. The GNOME extension asks for the code
 
 A browser opened the web receiver and waits: its page shows `code`. luchd also asks with a desktop notification
 (Allow / Deny).
+
+### `ScreenAsked(s id, s name, b always)`
+
+A paired TV asks for this screen and its person is asked (`always`: Allow always is offered). Answered with
+`AnswerScreenAsk`; luchd also asks with a desktop notification.
 
 ### `MediaStateChanged(s id, s state)`
 

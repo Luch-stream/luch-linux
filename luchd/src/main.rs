@@ -14,6 +14,7 @@ macro_rules! eprintln {
 }
 
 mod airplay;
+mod asks;
 mod cast;
 mod direct;
 mod discovery;
@@ -182,6 +183,9 @@ struct State {
     /// and the way back for ApproveWeb.
     web_waiting: HashMap<String, (Value, oneshot::Sender<bool>)>,
     web_limits: web_auth::Limits,
+    /// TVs asking for this screen whose question is up (asks.rs, PROTOCOL.md 4n): receiver id -> what it is (for
+    /// ScreenAsks) and the way back for AnswerScreenAsk.
+    screen_asks: HashMap<String, (Value, oneshot::Sender<luch_proto::screen_ask::Person>)>,
     /// id -> how it was found: "mdns", "scan", "ble", "sound", "qr", "manual" (PROTOCOL.md 1).
     via: HashMap<String, std::collections::BTreeSet<&'static str>>,
     /// id -> its Bluetooth signal strength in dBm, when it was heard: the nearest is listed first.
@@ -774,6 +778,8 @@ impl Luch {
     /// Forgets a receiver's pinned certificate: the next connection pairs again with a new code.
     async fn forget(&self, id: String) -> fdo::Result<()> {
         let dir = config_dir().map_err(|e| fdo::Error::Failed(e.to_string()))?;
+        // A TV forgotten is asked about from the start again once paired (PROTOCOL.md 4n).
+        let _ = asks::forget(&dir, &id);
         if id.starts_with("airplay:") {
             return match airplay::forget(&dir, &id) {
                 Ok(true) => Ok(()),
@@ -2108,6 +2114,66 @@ impl Luch {
             Err(e) => Err(fdo::Error::Failed(e.to_string())),
         }
     }
+
+    /// The TVs asking for this screen now (PROTOCOL.md 4n), as a JSON array of {id, name, always}: `always` when
+    /// the question offers Allow always. Answered with AnswerScreenAsk or the notification's buttons.
+    async fn screen_asks(&self) -> String {
+        let rows: Vec<Value> = self
+            .st
+            .lock()
+            .await
+            .screen_asks
+            .values()
+            .map(|(v, _)| v.clone())
+            .collect();
+        Value::Array(rows).to_string()
+    }
+
+    /// Answers a TV's question: "allow", "allow_always" (remembered for that TV) or "deny".
+    async fn answer_screen_ask(&self, id: String, answer: String) -> fdo::Result<()> {
+        use luch_proto::screen_ask::Person;
+        let person = match Person::parse(&answer) {
+            Some(p @ (Person::Allow | Person::AllowAlways | Person::Deny)) => p,
+            _ => {
+                return Err(fdo::Error::InvalidArgs(format!(
+                    "answer must be allow|allow_always|deny, not {answer}"
+                )))
+            }
+        };
+        let w = self.st.lock().await.screen_asks.remove(&id);
+        let (_, tx) = w.ok_or_else(|| fdo::Error::InvalidArgs(format!("no TV asking as {id}")))?;
+        let _ = tx.send(person);
+        Ok(())
+    }
+
+    /// What this computer answers a paired TV that asks for its screen (PROTOCOL.md 4n), as JSON:
+    /// {"setting": "first" (yes after the first yes, the default) | "ask" (every time) | "never",
+    ///  "always": Allow always was chosen for it}.
+    async fn screen_ask_setting(&self, id: String) -> fdo::Result<String> {
+        let dir = config_dir().map_err(|e| fdo::Error::Failed(e.to_string()))?;
+        let (setting, always) = asks::setting(&dir, &id);
+        Ok(json!({"setting": setting.as_str(), "always": always}).to_string())
+    }
+
+    /// Sets it: "first", "ask" or "never". Another setting than before also forgets Allow always.
+    async fn set_screen_ask_setting(&self, id: String, setting: String) -> fdo::Result<()> {
+        let dir = config_dir().map_err(|e| fdo::Error::Failed(e.to_string()))?;
+        let new = luch_proto::screen_ask::Setting::parse(&setting).ok_or_else(|| {
+            fdo::Error::InvalidArgs(format!("setting must be first|ask|never, not {setting}"))
+        })?;
+        let (old, always) = asks::setting(&dir, &id);
+        asks::set(&dir, &id, new, always && old == new)
+            .map_err(|e| fdo::Error::Failed(e.to_string()))
+    }
+
+    /// A paired TV asks for this screen and its person is asked: `always` when Allow always is offered.
+    #[zbus(signal)]
+    async fn screen_asked(
+        e: &SignalEmitter<'_>,
+        id: &str,
+        name: &str,
+        always: bool,
+    ) -> zbus::Result<()>;
 
     /// A browser opened the web receiver and waits to be allowed: its page shows `code` too.
     #[zbus(signal)]
@@ -6897,7 +6963,12 @@ fn txt_map(txt: &[Vec<u8>]) -> HashMap<String, String> {
         .collect()
 }
 
-async fn publish(sys: &Connection, id: &str, host: &str) -> zbus::Result<OwnedObjectPath> {
+async fn publish(
+    sys: &Connection,
+    id: &str,
+    host: &str,
+    ask: Option<u16>,
+) -> zbus::Result<OwnedObjectPath> {
     let group: OwnedObjectPath = sys
         .call_method(Some(AVAHI), "/", Some(AVAHI_SERVER), "EntryGroupNew", &())
         .await?
@@ -6909,6 +6980,8 @@ async fn publish(sys: &Connection, id: &str, host: &str) -> zbus::Result<OwnedOb
         format!("name={host}"),
     ]
     .into_iter()
+    // A TV may ask for this screen there (PROTOCOL.md 4n).
+    .chain(ask.map(|port| format!("ask={port}")))
     .map(String::into_bytes)
     .collect();
     let eg = Some("org.freedesktop.Avahi.EntryGroup");
@@ -7182,6 +7255,243 @@ fn register_browser_host() {
     });
 }
 
+/// What the ask port (asks.rs) needs of luchd: the shows, the question as a notification and through D-Bus, and
+/// Mirror.
+struct AskHost {
+    conn: Connection,
+    st: Shared,
+}
+
+impl asks::Host for AskHost {
+    fn showing(&self, tv: &str) -> futures_util::future::BoxFuture<'_, bool> {
+        let tv = tv.to_string();
+        Box::pin(async move { self.st.lock().await.mirrors.contains_key(&tv) })
+    }
+
+    fn ask(
+        &self,
+        tv: &str,
+        name: &str,
+        always: bool,
+    ) -> futures_util::future::BoxFuture<'_, luch_proto::screen_ask::Person> {
+        let (tv, name) = (tv.to_string(), name.to_string());
+        Box::pin(async move {
+            use luch_proto::screen_ask::Person;
+            let (tx, rx) = oneshot::channel();
+            self.st.lock().await.screen_asks.insert(
+                tv.clone(),
+                (json!({"id": tv, "name": name, "always": always}), tx),
+            );
+            // Whatever ends the wait (an answer, the TV going, the minute), the question goes with it.
+            struct Gone {
+                st: Shared,
+                tv: String,
+                note: Arc<std::sync::Mutex<Option<(zbus::Proxy<'static>, u32)>>>,
+            }
+            impl Drop for Gone {
+                fn drop(&mut self) {
+                    let (st, tv) = (self.st.clone(), self.tv.clone());
+                    let note = self.note.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    tokio::spawn(async move {
+                        st.lock().await.screen_asks.remove(&tv);
+                        if let Some((p, id)) = note {
+                            let _ = timeout(
+                                Duration::from_secs(2),
+                                p.call::<_, _, ()>("CloseNotification", &(id,)),
+                            )
+                            .await;
+                        }
+                    });
+                }
+            }
+            let gone = Gone {
+                st: self.st.clone(),
+                tv: tv.clone(),
+                note: Arc::default(),
+            };
+            if let Ok(iface) = self
+                .conn
+                .object_server()
+                .interface::<_, Luch>(p::DBUS_PATH)
+                .await
+            {
+                let _ = Luch::screen_asked(iface.signal_emitter(), &tv, &name, always).await;
+            }
+            let from_note = async {
+                match ask_note(&self.conn, &name, always, &gone.note).await {
+                    Some(p) => p,
+                    // No notification server: the answer comes through AnswerScreenAsk only.
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                p = from_note => p,
+                p = rx => p.unwrap_or(Person::Dismissed),
+            }
+        })
+    }
+
+    fn start(&self, tv: &str, name: &str) {
+        let (conn, st, tv, name) = (
+            self.conn.clone(),
+            self.st.clone(),
+            tv.to_string(),
+            name.to_string(),
+        );
+        tokio::spawn(async move {
+            let Ok(iface) = conn
+                .object_server()
+                .interface::<_, Luch>(p::DBUS_PATH)
+                .await
+            else {
+                return;
+            };
+            let started = iface
+                .get()
+                .await
+                .mirror(tv.clone(), "fast".into(), &conn)
+                .await;
+            if let Err(e) = started {
+                eprintln!("[luchd] {name} asked for this screen, but it could not be shown: {e}");
+                note(
+                    &conn,
+                    &name,
+                    &format!("This screen could not be shown: {e}"),
+                    0,
+                )
+                .await;
+                return;
+            }
+            showing_note(&conn, &st, &tv, &name).await;
+        });
+    }
+}
+
+/// The question as a notification: Allow, (Allow always,) Deny; closed by its person, Dismissed. None when there is
+/// no notification server.
+async fn ask_note(
+    conn: &Connection,
+    tv: &str,
+    always: bool,
+    shown: &std::sync::Mutex<Option<(zbus::Proxy<'static>, u32)>>,
+) -> Option<luch_proto::screen_ask::Person> {
+    use luch_proto::screen_ask::Person;
+    let proxy = zbus::Proxy::new(
+        conn,
+        "org.freedesktop.Notifications",
+        "/org/freedesktop/Notifications",
+        "org.freedesktop.Notifications",
+    )
+    .await
+    .ok()?;
+    let mut clicks = proxy.receive_signal("ActionInvoked").await.ok()?;
+    let mut closed = proxy.receive_signal("NotificationClosed").await.ok()?;
+    let mut hints: HashMap<&str, zbus::zvariant::Value> = HashMap::new();
+    hints.insert("urgency", zbus::zvariant::Value::U8(2)); // stays until answered
+    let mut actions = vec!["allow", "Allow"];
+    if always {
+        actions.extend(["allow_always", "Allow always"]);
+    }
+    actions.extend(["deny", "Deny"]);
+    let id: u32 = proxy
+        .call(
+            "Notify",
+            &(
+                "Luch",
+                0u32,
+                "video-display",
+                format!("{tv} asks for this screen"),
+                format!("Show this computer's screen on {tv}?"),
+                actions,
+                hints,
+                0i32,
+            ),
+        )
+        .await
+        .map_err(|e| eprintln!("[luchd] screen request question: {e}"))
+        .ok()?;
+    *shown.lock().unwrap_or_else(|e| e.into_inner()) = Some((proxy, id));
+    loop {
+        tokio::select! {
+            Some(m) = clicks.next() => {
+                if let Ok((nid, action)) = m.body().deserialize::<(u32, String)>() {
+                    if nid == id {
+                        return Some(Person::parse(&action).unwrap_or(Person::Dismissed));
+                    }
+                }
+            }
+            Some(m) = closed.next() => {
+                // 2: closed by its person. An expiry (1) or a close by luchd (3) is not their answer.
+                if let Ok((nid, reason)) = m.body().deserialize::<(u32, u32)>() {
+                    if nid == id && reason == 2 {
+                        return Some(Person::Dismissed);
+                    }
+                }
+            }
+            else => return None,
+        }
+    }
+}
+
+/// While a show a TV asked for goes on, a notification says so, with Stop (PROTOCOL.md 4n, 5).
+async fn showing_note(conn: &Connection, st: &Shared, tv: &str, name: &str) {
+    let Ok(proxy) = zbus::Proxy::new(
+        conn,
+        "org.freedesktop.Notifications",
+        "/org/freedesktop/Notifications",
+        "org.freedesktop.Notifications",
+    )
+    .await
+    else {
+        return;
+    };
+    let Ok(mut clicks) = proxy.receive_signal("ActionInvoked").await else {
+        return;
+    };
+    let mut hints: HashMap<&str, zbus::zvariant::Value> = HashMap::new();
+    hints.insert("resident", zbus::zvariant::Value::Bool(true));
+    let id: u32 = match proxy
+        .call(
+            "Notify",
+            &(
+                "Luch",
+                0u32,
+                "video-display",
+                format!("{name} is showing this screen"),
+                format!("{name} asked for it. Stop to end the show."),
+                vec!["stop", "Stop"],
+                hints,
+                0i32,
+            ),
+        )
+        .await
+    {
+        Ok(id) => id,
+        Err(e) => return eprintln!("[luchd] notification: {e}"),
+    };
+    loop {
+        tokio::select! {
+            Some(m) = clicks.next() => {
+                if let Ok((nid, action)) = m.body().deserialize::<(u32, String)>() {
+                    if nid == id && action == "stop" {
+                        let tx = st.lock().await.mirrors.get(tv).cloned();
+                        if let Some(tx) = tx {
+                            let _ = tx.send(mirror::Ctl::Stop).await;
+                        }
+                        break;
+                    }
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                if !st.lock().await.mirrors.contains_key(tv) {
+                    break;
+                }
+            }
+        }
+    }
+    let _: zbus::Result<()> = proxy.call("CloseNotification", &(id,)).await;
+}
+
 async fn serve() -> Result<(), Box<dyn Error>> {
     gstreamer::init()?;
     let id = sender_id()?;
@@ -7197,6 +7507,7 @@ async fn serve() -> Result<(), Box<dyn Error>> {
             None
         }
     };
+    let ask_ident = ident.clone();
     let (discovery, worker) = discovery::Discovery::new();
     let finder = find::Finder::new(find::Ctx {
         st: st.clone(),
@@ -7222,7 +7533,7 @@ async fn serve() -> Result<(), Box<dyn Error>> {
                 sender_id: id.clone(),
                 host: host.clone(),
                 discovery,
-                ident,
+                ident: ident.clone(),
                 finder: finder.clone(),
                 tvs: tvs.clone(),
                 http: reqwest::Client::new(),
@@ -7259,9 +7570,34 @@ async fn serve() -> Result<(), Box<dyn Error>> {
             None
         }
     };
+    // TVs asking for this screen (PROTOCOL.md 4n): only with a certificate to answer them with.
+    let ask_port = match (ask_ident, config_dir()) {
+        (Some(ident), Ok(dir)) => {
+            let host_name = host.clone();
+            let h: Arc<dyn asks::Host> = Arc::new(AskHost {
+                conn: conn.clone(),
+                st: st.clone(),
+            });
+            match (
+                asks::Asks::new(dir, &ident, h, host_name),
+                asks::Asks::bind().await,
+            ) {
+                (Ok(a), Ok(l)) => {
+                    let port = l.local_addr().map(|a| a.port()).ok();
+                    tokio::spawn(a.serve(l));
+                    port
+                }
+                (Err(e), _) | (_, Err(e)) => {
+                    eprintln!("[luchd] no ask port for TVs: {e}");
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
     // ponytail: name collisions on the LAN are not handled (EntryGroup Collision state).
     let _group = match &sys {
-        Some(sys) => match publish(sys, &id, &host).await {
+        Some(sys) => match publish(sys, &id, &host, ask_port).await {
             Ok(g) => Some(g),
             Err(e) => {
                 eprintln!("[luchd] cannot publish {}: {e}", p::SENDER_TYPE);
