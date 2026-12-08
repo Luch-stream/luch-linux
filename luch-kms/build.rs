@@ -23,4 +23,5 @@ fn main() {
         pkg_config::probe_library(lib).unwrap_or_else(|e| panic!("{lib}: {e}"));
     }
     println!("cargo:rerun-if-changed=src/kms.c");
+    println!("cargo:rerun-if-changed=src/nvenc.h");
 }

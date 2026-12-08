@@ -33,23 +33,24 @@ fn drop_foreign_environment() {
     if unsafe { getauxval(AT_SECURE) } == 0 {
         return;
     }
-    let kept: Vec<(OsString, OsString)> = std::env::vars_os().filter(|(n, _)| own(n)).collect();
+    let kept = privileged_environment(std::env::vars_os().collect());
     // SAFETY: first thing in main, so nothing else is reading the environment.
     unsafe { clearenv() };
     for (name, value) in kept {
         std::env::set_var(name, value);
     }
-    for (name, value) in FORCED_ENVIRONMENT {
-        std::env::set_var(name, value);
-    }
 }
 
-/// Set with privileges, whatever the caller said. Without HOME in the environment Mesa still finds the caller's, and
-/// would load shaders cached there; NVIDIA's driver keeps its own cache, off the same way.
-const FORCED_ENVIRONMENT: [(&str, &str); 2] = [
-    ("MESA_SHADER_CACHE_DISABLE", "true"),
-    ("__GL_SHADER_DISK_CACHE", "0"),
-];
+/// The environment luch-kms runs in with privileges, of the caller's `vars`: its own settings, and the shader caches
+/// off whatever the caller said. Without HOME in the environment Mesa still finds the caller's, and would load shaders
+/// cached there.
+fn privileged_environment(vars: Vec<(OsString, OsString)>) -> Vec<(OsString, OsString)> {
+    let mut kept: Vec<(OsString, OsString)> = vars.into_iter().filter(|(n, _)| own(n)).collect();
+    kept.push(("MESA_SHADER_CACHE_DISABLE".into(), "true".into()));
+    // NVIDIA's driver keeps its own cache, also found without HOME.
+    kept.push(("__GL_SHADER_DISK_CACHE".into(), "0".into()));
+    kept
+}
 
 /// One option line from a client: only the options the grabber takes, with plain values.
 fn options(line: &str) -> Option<Vec<String>> {
@@ -253,7 +254,8 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{command, listen, options, own, Run, FORCED_ENVIRONMENT, USAGE};
+    use super::{command, listen, options, own, privileged_environment, Run, USAGE};
+    use std::ffi::OsString;
 
     fn run(a: &[&str]) -> Run {
         command(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>())
@@ -541,12 +543,28 @@ mod tests {
             n: std::ffi::c_int,
         ) -> std::ffi::c_int;
         fn luch_kms_no_screen_words(
-            driver: *const std::ffi::c_char,
+            nvidia: std::ffi::c_int,
             modeset: *const std::ffi::c_char,
+            nvidia_connected: std::ffi::c_int,
+            other_connected: std::ffi::c_int,
             out: *mut std::ffi::c_char,
             n: usize,
         );
         fn luch_kms_has_encoder(name: *const std::ffi::c_char) -> std::ffi::c_int;
+        fn luch_kms_encoder_refusal_as(
+            render: *const std::ffi::c_char,
+            codec: *const std::ffi::c_char,
+            cpu: std::ffi::c_int,
+            nvidia: std::ffi::c_int,
+            why: *mut std::ffi::c_char,
+            n: usize,
+        ) -> std::ffi::c_int;
+        fn luch_kms_unread_gives_up(
+            ticks: *const i64,
+            on_screen: *const std::ffi::c_int,
+            shown: *const std::ffi::c_int,
+            n: std::ffi::c_int,
+        ) -> std::ffi::c_int;
     }
 
     const GL_RED: i32 = 0x1903;
@@ -597,64 +615,167 @@ mod tests {
         assert_eq!(verdict(MOD_INVALID, &listed), 3, "no modifier");
     }
 
-    fn no_screen_words(driver: &str, modeset: &str) -> String {
-        let (d, m) = (
-            std::ffi::CString::new(driver).unwrap(),
-            std::ffi::CString::new(modeset).unwrap(),
-        );
+    /// What luch-kms says when no plane shows a picture: of NVIDIA's card (`nvidia`), its modesetting switch, whether it
+    /// has a display connected, and whether another GPU's card has one.
+    fn no_screen_words(nvidia: bool, modeset: &str, nvidia_on: bool, other_on: bool) -> String {
+        let m = std::ffi::CString::new(modeset).unwrap();
         let mut out = [0 as std::ffi::c_char; 512];
-        // SAFETY: C strings and a buffer of its length; the C side NUL-terminates it.
+        // SAFETY: a C string and a buffer of its length; the C side NUL-terminates it.
         unsafe {
-            luch_kms_no_screen_words(d.as_ptr(), m.as_ptr(), out.as_mut_ptr(), out.len());
+            luch_kms_no_screen_words(
+                nvidia as std::ffi::c_int,
+                m.as_ptr(),
+                nvidia_on as std::ffi::c_int,
+                other_on as std::ffi::c_int,
+                out.as_mut_ptr(),
+                out.len(),
+            );
             std::ffi::CStr::from_ptr(out.as_ptr())
         }
         .to_string_lossy()
         .into_owned()
     }
 
+    const OFF: &str = "the screen is off or asleep: no display shows a picture now";
+
     /// NVIDIA's driver without kernel modesetting (nvidia-drm.modeset=0, the default before driver 560) has no
     /// planes to read: that is said, with the way out, and not taken for a screen that is off (which luchd keeps
-    /// quiet about as nobody's failure).
+    /// quiet about as nobody's failure). On a laptop with Intel's or AMD's GPU too (Optimus), whose display is on the
+    /// other GPU, a sleeping screen is still a screen that is off.
     #[test]
     fn nvidia_without_modesetting_is_not_a_screen_that_is_off() {
-        let off = "the screen is off or asleep";
-        let nv = no_screen_words("nvidia-drm", "N");
-        assert!(!nv.contains(off), "{nv}");
+        let nv = no_screen_words(true, "N", false, false);
+        assert!(!nv.contains("the screen is off"), "{nv}");
         assert!(nv.contains("nvidia-drm.modeset=1"), "{nv}");
-        for (driver, modeset) in [
-            ("nvidia-drm", "Y"),
-            ("i915", ""),
-            ("amdgpu", "N"),
-            ("nvidia-drm", ""),
-        ] {
-            let words = no_screen_words(driver, modeset);
-            assert!(words.starts_with(off), "{driver} {modeset}: {words}");
+        assert_eq!(
+            no_screen_words(true, "N", false, true),
+            OFF,
+            "Optimus, Intel's screen asleep"
+        );
+        assert_eq!(no_screen_words(true, "0", true, true), OFF);
+        for modeset in ["Y", "1", ""] {
+            assert_eq!(
+                no_screen_words(true, modeset, false, false),
+                OFF,
+                "{modeset}"
+            );
         }
+        assert_eq!(no_screen_words(false, "", false, true), OFF);
+        assert_eq!(no_screen_words(false, "N", false, false), OFF);
     }
 
-    /// NVENC where FFmpeg has it and VA-API refuses (NVIDIA's VA-API driver decodes only): HEVC (and AV1) are refused
-    /// only after NVENC was tried too, in words that name both, and H.264 still goes to the CPU after them.
+    /// NVIDIA's own X driver draws the screen without KMS even with modesetting on: its card has a display connected
+    /// and no plane shows anything, which is what a screen that is off looks like too. The words say both, so luchd,
+    /// which knows whether the session is X11, can tell; with another GPU's display connected it is a screen off.
+    #[test]
+    fn nvidia_with_a_display_and_no_plane_names_its_x_driver() {
+        let words = no_screen_words(true, "Y", true, false);
+        assert!(words.starts_with(OFF), "{words}");
+        assert!(words.contains("NVIDIA") && words.contains("X11"), "{words}");
+        assert_eq!(no_screen_words(true, "Y", true, true), OFF);
+    }
+
+    /// luch-kms gives up when the screen shows buffers of which none imports for more than 3 s, over at least 30
+    /// tries; a screen that goes off in between (no buffer to import) starts the count again.
+    #[test]
+    fn unread_buffers_end_the_show_only_when_they_go_on_failing() {
+        let gives_up = |ticks: &[(i64, i32, i32)]| {
+            let t: Vec<i64> = ticks.iter().map(|x| x.0).collect();
+            let on: Vec<i32> = ticks.iter().map(|x| x.1).collect();
+            let shown: Vec<i32> = ticks.iter().map(|x| x.2).collect();
+            // SAFETY: three arrays of the same length.
+            unsafe {
+                luch_kms_unread_gives_up(t.as_ptr(), on.as_ptr(), shown.as_ptr(), t.len() as i32)
+            }
+        };
+        let failing = |from: i64, to: i64| (from..to).step_by(10_000).map(|t| (t, 1, 0));
+        let all: Vec<_> = failing(0, 3_200_000).collect();
+        assert!(gives_up(&all) >= 0, "320 failures over 3.2 s");
+        // Two failures 4 s apart with the screen off between them: not 3 s of failing.
+        assert_eq!(
+            gives_up(&[(0, 1, 0), (2_000_000, 0, 0), (4_000_000, 1, 0)]),
+            -1
+        );
+        let mut gap: Vec<_> = failing(0, 2_000_000).collect();
+        gap.push((2_000_000, 0, 0));
+        gap.extend(failing(2_010_000, 4_500_000));
+        assert_eq!(gives_up(&gap), -1, "off between two runs of 2 s and 2.5 s");
+        let mut ok: Vec<_> = failing(0, 2_000_000).collect();
+        ok.push((2_000_000, 1, 1));
+        ok.extend(failing(2_010_000, 4_500_000));
+        assert_eq!(gives_up(&ok), -1, "one picture shown between them");
+        assert_eq!(
+            gives_up(&[(0, 1, 0), (3_500_000, 1, 0)]),
+            -1,
+            "two tries are not 30"
+        );
+    }
+
+    fn refusal_as(codec: &str, nvidia: bool) -> String {
+        let (render, codec) = (
+            std::ffi::CString::new("/nonexistent/renderD199").unwrap(),
+            std::ffi::CString::new(codec).unwrap(),
+        );
+        let mut why = [0 as std::ffi::c_char; 512];
+        // SAFETY: C strings and a buffer of its length; the C side NUL-terminates it.
+        let r = unsafe {
+            luch_kms_encoder_refusal_as(
+                render.as_ptr(),
+                codec.as_ptr(),
+                0,
+                nvidia as std::ffi::c_int,
+                why.as_mut_ptr(),
+                why.len(),
+            )
+        };
+        assert_ne!(r, 0, "no GPU here");
+        // SAFETY: NUL-terminated by the C side.
+        unsafe { std::ffi::CStr::from_ptr(why.as_ptr()) }
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    /// NVENC after VA-API on NVIDIA's display GPU only (NVIDIA's VA-API driver decodes only): HEVC is refused after
+    /// NVENC was tried too, in words naming both. Where the screen is another GPU's (Intel's or AMD's, an Optimus
+    /// laptop's), NVENC is not tried: it would wake the NVIDIA GPU and read the picture back from the other one.
     #[test]
     fn nvenc_is_tried_after_vaapi() {
-        let nowhere = "/nonexistent/renderD199";
-        let why = refusal(nowhere, "hevc_vaapi", false).expect("no GPU here");
         let name = std::ffi::CString::new("hevc_nvenc").unwrap();
         // SAFETY: a C string.
-        if unsafe { luch_kms_has_encoder(name.as_ptr()) } != 0 {
-            assert!(why.contains("hevc_nvenc"), "{why}");
+        let has = unsafe { luch_kms_has_encoder(name.as_ptr()) } != 0;
+        let on_nvidia = refusal_as("hevc_vaapi", true);
+        assert!(on_nvidia.contains("vaapi"), "{on_nvidia}");
+        if has {
+            assert!(on_nvidia.contains("hevc_nvenc"), "{on_nvidia}");
         } else {
             eprintln!("this FFmpeg has no hevc_nvenc: only VA-API is tried");
         }
-        assert!(why.contains("vaapi"), "{why}");
+        let elsewhere = refusal_as("hevc_vaapi", false);
+        assert!(!elsewhere.contains("nvenc"), "{elsewhere}");
     }
 
-    /// With privileges no driver loads shaders cached by the caller: Mesa's cache and NVIDIA's (which also looks
-    /// for the caller's home) are both off.
+    /// With privileges nothing of the caller's environment stays but luch-kms' own settings, and no driver loads
+    /// shaders cached by the caller: Mesa's cache and NVIDIA's are off whatever the caller set.
     #[test]
     fn with_privileges_no_shader_cache_is_read() {
-        for name in ["MESA_SHADER_CACHE_DISABLE", "__GL_SHADER_DISK_CACHE"] {
-            assert!(FORCED_ENVIRONMENT.iter().any(|(n, _)| *n == name), "{name}");
-        }
-        assert!(FORCED_ENVIRONMENT.contains(&("__GL_SHADER_DISK_CACHE", "0")));
+        let caller = [
+            ("PATH", "/usr/bin"),
+            ("LUCH_KMS_CARD", "/dev/dri/card1"),
+            ("__GL_SHADER_DISK_CACHE", "1"),
+            ("__GL_SHADER_DISK_CACHE_PATH", "/home/me/.nv"),
+            ("MESA_SHADER_CACHE_DISABLE", "false"),
+        ]
+        .map(|(n, v)| (OsString::from(n), OsString::from(v)));
+        let env = privileged_environment(caller.to_vec());
+        let get = |n: &str| {
+            env.iter()
+                .find(|(k, _)| k == n)
+                .map(|(_, v)| v.to_str().unwrap())
+        };
+        assert_eq!(get("LUCH_KMS_CARD"), Some("/dev/dri/card1"));
+        assert_eq!(get("__GL_SHADER_DISK_CACHE"), Some("0"));
+        assert_eq!(get("MESA_SHADER_CACHE_DISABLE"), Some("true"));
+        assert_eq!(get("PATH"), None);
+        assert_eq!(get("__GL_SHADER_DISK_CACHE_PATH"), None);
     }
 }

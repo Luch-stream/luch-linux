@@ -43,6 +43,7 @@
 #include <unistd.h>
 #include <xf86drm.h>
 #include <xf86drmMode.h>
+#include "nvenc.h"
 
 static int64_t mono_us(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000LL + t.tv_nsec / 1000; }
 /// Says why luch-kms stops, on stderr and to luchd (a packet with flags bit1, as the stream's last), and exits with
@@ -221,7 +222,7 @@ static int modifier_verdict(uint64_t mod, const uint64_t *listed, int n) {
     return MOD_NOT_LISTED;
 }
 
-/// Why the last scanout buffer did not import ("" while they do): the words luch-kms ends with when none does for a
+/// Why the last scanout buffer did not import ("" since one did): the words luch-kms ends with when none does for a
 /// while (a driver that takes none of them would otherwise leave the receiver with no picture and no reason).
 static char import_why[384];
 
@@ -232,15 +233,22 @@ static void import_refused(EGLDisplay d, uint32_t fourcc, uint64_t mod, EGLint e
         "the driver lists no modifiers for the format", "a buffer made without a modifier",
     };
     uint64_t listed[128]; EGLBoolean external[128]; EGLint n = 0;
-    PFNEGLQUERYDMABUFMODIFIERSEXTPROC query = (PFNEGLQUERYDMABUFMODIFIERSEXTPROC)eglGetProcAddress("eglQueryDmaBufModifiersEXT");
+    const char *exts = eglQueryString(d, EGL_EXTENSIONS);
+    int can_list = exts && strstr(exts, "EGL_EXT_image_dma_buf_import_modifiers");
+    PFNEGLQUERYDMABUFMODIFIERSEXTPROC query =
+        can_list ? (PFNEGLQUERYDMABUFMODIFIERSEXTPROC)eglGetProcAddress("eglQueryDmaBufModifiersEXT") : NULL;
     if (!query || !query(d, (EGLint)fourcc, 128, (EGLuint64KHR *)listed, external, &n)) n = 0;
     int v = modifier_verdict(mod, listed, n), external_only = 0;
     for (int i = 0; v == MOD_LISTED && i < n; i++) if (listed[i] == mod) external_only = external[i];
-    char was[sizeof import_why];
-    memcpy(was, import_why, sizeof was);
-    snprintf(import_why, sizeof import_why, "EGL takes no %.4s buffer with modifier 0x%llx (EGL error 0x%x; %s%s)",
-             (const char *)&fourcc, (unsigned long long)mod, err, said[v], external_only ? ", external only" : "");
-    if (strcmp(was, import_why)) fprintf(stderr, "luch-kms: %s\n", import_why);
+    snprintf(import_why, sizeof import_why, "EGL takes no %.4s buffer with modifier 0x%llx (EGL error 0x%x; %s%s%s)",
+             (const char *)&fourcc, (unsigned long long)mod, err, said[v], external_only ? ", external only" : "",
+             can_list ? "" : "; EGL has no EGL_EXT_image_dma_buf_import_modifiers");
+    // Said once, not for every frame (a cursor that never imports is tried with every picture).
+    static char last_said[sizeof import_why];
+    if (strcmp(last_said, import_why)) {
+        fprintf(stderr, "luch-kms: %s\n", import_why);
+        memcpy(last_said, import_why, sizeof last_said);
+    }
 }
 
 /// EGLImage over one layer of a DMA-BUF (up to 4 planes, one fd).
@@ -519,6 +527,7 @@ static Source *source_for(Cache *cache, EGLDisplay d, int card, uint32_t fb_id, 
     *w = fb->width; *h = fb->height;
     drmModeFreeFB2(fb);
     if (img == EGL_NO_IMAGE) { close(fd); return NULL; }
+    import_why[0] = 0;
     Source *s = &sources[cache->next++ % 8];
     if (s->tex) { glDeleteTextures(1, &s->tex); eglDestroyImage(d, s->img); close(s->fd); }
     s->fb_id = fb_id; s->ino = ino; s->img = img; s->fd = fd; s->w = *w; s->h = *h;
@@ -674,38 +683,75 @@ static int read_layers(int fd, uint32_t crtc, const Plane *planes, int n, const 
     return count;
 }
 
-/// luch-kms' words when no display shows a picture, from the driver of a card (`driver`, as drmGetVersion names it) and
-/// NVIDIA's kernel modesetting switch (`modeset`, /sys/module/nvidia_drm/parameters/modeset). NVIDIA's driver without
-/// modesetting (nvidia-drm.modeset=0, its default before driver 560) gives KMS no planes at all: that is no screen
-/// that is off (luchd keeps quiet about one), and it is said with the way out.
-static void no_screen_words(const char *driver, const char *modeset, char *out, size_t n) {
-    if (driver && !strcmp(driver, "nvidia-drm") && modeset && (modeset[0] == 'N' || modeset[0] == '0'))
+#define SCREEN_OFF_WORDS "the screen is off or asleep: no display shows a picture now"
+
+/// luch-kms' words when no plane shows a picture, from what the cards say: whether one is NVIDIA's (`nvidia`), its kernel
+/// modesetting switch (`modeset`, /sys/module/nvidia_drm/parameters/modeset), whether it has a display connected
+/// (`nvidia_connected`) and whether another GPU's card has one (`other_connected`).
+/// - NVIDIA's driver without modesetting (nvidia-drm.modeset=0, its default before driver 560) gives KMS no planes at
+///   all: that is no screen that is off (luchd keeps quiet about one), and it is said with the way out.
+/// - NVIDIA's own X driver draws the screen without KMS even with modesetting on, which looks just like a screen that
+///   is off: both are said, luchd knows whether the session is X11.
+/// - Where another GPU has a display (an Optimus laptop's Intel or AMD screen), it is a screen that is off.
+static void no_screen_words(int nvidia, const char *modeset, int nvidia_connected, int other_connected, char *out,
+                            size_t n) {
+    if (!nvidia || other_connected)
+        snprintf(out, n, SCREEN_OFF_WORDS);
+    else if (modeset && (modeset[0] == 'N' || modeset[0] == '0'))
         snprintf(out, n, "NVIDIA's driver runs without kernel modesetting (nvidia-drm.modeset=0), so the fast mode cannot "
                          "see the screen: add nvidia-drm.modeset=1 to the kernel's command line and restart, or choose "
                          "another mode");
+    else if (nvidia_connected)
+        snprintf(out, n, SCREEN_OFF_WORDS " (NVIDIA: under X11 NVIDIA's X driver shows the screen without KMS)");
     else
-        snprintf(out, n, "the screen is off or asleep: no display shows a picture now");
+        snprintf(out, n, SCREEN_OFF_WORDS);
 }
 
-/// no_screen_words for this computer: NVIDIA's words when a card is NVIDIA's and its modesetting is off.
+/// Whether the card `fd` has a display connected.
+static int has_display(int fd) {
+    drmModeRes *res = drmModeGetResources(fd);
+    int on = 0;
+    for (int i = 0; res && i < res->count_connectors && !on; i++) {
+        drmModeConnector *c = drmModeGetConnector(fd, res->connectors[i]);
+        on = c && c->connection == DRM_MODE_CONNECTED;
+        if (c) drmModeFreeConnector(c);
+    }
+    if (res) drmModeFreeResources(res);
+    return on;
+}
+
+/// no_screen_words for this computer's cards, and luch-kms ends with them.
 static void say_no_screen(const char *card_path) __attribute__((noreturn));
 static void say_no_screen(const char *card_path) {
-    char driver[32] = "", modeset[8] = "", words[384];
-    for (int i = 0; i < 8 && !driver[0]; i++) {
+    int nvidia = 0, nvidia_connected = 0, other_connected = 0;
+    char modeset[8] = "", words[384];
+    for (int i = 0; i < 8; i++) {
         char probe[32];
         snprintf(probe, sizeof probe, "/dev/dri/card%d", i);
         if (card_path && i) break;
         int fd = open(card_path ? card_path : probe, O_RDWR | O_CLOEXEC);
         if (fd < 0) continue;
         drmVersionPtr v = drmGetVersion(fd);
-        if (v && v->name && !strcmp(v->name, "nvidia-drm")) snprintf(driver, sizeof driver, "%s", v->name);
+        int nv = v && v->name && !strcmp(v->name, "nvidia-drm");
         if (v) drmFreeVersion(v);
+        nvidia |= nv;
+        if (has_display(fd)) { if (nv) nvidia_connected = 1; else other_connected = 1; }
         close(fd);
     }
-    FILE *m = driver[0] ? fopen("/sys/module/nvidia_drm/parameters/modeset", "r") : NULL;
+    FILE *m = nvidia ? fopen("/sys/module/nvidia_drm/parameters/modeset", "r") : NULL;
     if (m) { if (!fgets(modeset, sizeof modeset, m)) modeset[0] = 0; fclose(m); }
-    no_screen_words(driver, modeset, words, sizeof words);
+    no_screen_words(nvidia, modeset, nvidia_connected, other_connected, words, sizeof words);
     DIE("%s", words);
+}
+
+/// How long the screen's buffers have not imported: luch-kms gives up on them (unread_step says 1) after more than 3 s
+/// and at least 30 tries in a row. A tick with no buffer on the screen (`on_screen` 0: it is off) or with a picture
+/// shown starts the count again.
+typedef struct { int64_t since; int tries; } Unread;
+static int unread_step(Unread *u, int64_t t, int on_screen, int shown) {
+    if (!on_screen || shown) { u->since = 0; u->tries = 0; return 0; }
+    if (!u->tries++) u->since = t;
+    return u->tries >= 30 && t - u->since > 3000000;
 }
 
 /// The size of the picture `crtc` drives now; left as it was while the display is off.
@@ -797,6 +843,19 @@ static void encoder_settings(AVCodecContext *c, int W, int H, int FPS, int KBPS)
     c->compression_level = 7;
 }
 
+/// Whether the GPU at the render node `render` is NVIDIA's (its kernel driver nvidia-drm): the only one luch-kms tries
+/// NVENC on. On a laptop whose screen is Intel's or AMD's, NVENC would wake the NVIDIA GPU and take the picture read back
+/// from the other one.
+static int render_is_nvidia(const char *render) {
+    int fd = open(render, O_RDWR | O_CLOEXEC);
+    if (fd < 0) return 0;
+    drmVersionPtr v = drmGetVersion(fd);
+    int nv = v && v->name && !strcmp(v->name, "nvidia-drm");
+    if (v) drmFreeVersion(v);
+    close(fd);
+    return nv;
+}
+
 /// The NVENC encoder of a VA-API encoder's codec (h264_vaapi: h264_nvenc), NULL for none.
 static const char *nvenc_name(const char *vaapi) {
     return !strcmp(vaapi, "h264_vaapi") ? "h264_nvenc" : !strcmp(vaapi, "hevc_vaapi") ? "hevc_nvenc"
@@ -816,14 +875,7 @@ static int open_nvenc(const char *name, int W, int H, int FPS, int KBPS, const c
     encoder_settings(c, W, H, FPS, KBPS);
     c->pix_fmt = AV_PIX_FMT_YUV420P;
     AVDictionary *o = NULL;
-    av_dict_set(&o, "preset", "p1", 0);
-    av_dict_set(&o, "tune", "ull", 0);
-    av_dict_set(&o, "rc", "cbr", 0);
-    av_dict_set(&o, "zerolatency", "1", 0);
-    av_dict_set(&o, "delay", "0", 0);
-    av_dict_set(&o, "forced-idr", "1", 0);
-    // NVENC's H.264 has no constrained baseline by that name: its baseline is that.
-    if (profile) av_dict_set(&o, "profile", !strcmp(profile, "constrained_baseline") ? "baseline" : profile, 0);
+    luch_nvenc_options(&o, profile);
     int r = avcodec_open2(c, codec, &o);
     av_dict_free(&o);
     if (r < 0) {
@@ -838,12 +890,12 @@ static int open_nvenc(const char *name, int W, int H, int FPS, int KBPS, const c
 }
 
 // The encoder: VA-API first, the GL passes render straight into its surfaces. Any step of it may fail (no VA driver,
-// NVIDIA's decode-only one, an encoder that will not open): then NVENC, where FFmpeg has it and NVIDIA's driver opens it,
+// NVIDIA's decode-only one, an encoder that will not open): then, on NVIDIA's GPU (`nvidia`), NVENC where FFmpeg has it,
 // and for H.264 then the CPU; for those two the converted planes are read back from the GPU (`*software`). `cpu` asks
 // for the CPU at once (H.264: luchd's last rung, after the GPU's refused). AV1 and HEVC have no CPU fallback: luchd
 // offers them only when it opened them, and steps down the ladder when they refuse here. -1 with the words in `why`
 // when no encoder opens; `*codec_name` becomes the one that did.
-static int open_encoder(const char *render, const char **codec_name, int cpu, int W, int H, int FPS, int KBPS,
+static int open_encoder(const char *render, const char **codec_name, int cpu, int nvidia, int W, int H, int FPS, int KBPS,
                         const char *profile, AVCodecContext **out, AVBufferRef **out_pool, int *software, char *why,
                         size_t n) {
     int h264 = !strcmp(*codec_name, "h264_vaapi");
@@ -889,7 +941,7 @@ static int open_encoder(const char *render, const char **codec_name, int cpu, in
         char va_why[192], nv_why[192] = "";
         if (missing) snprintf(va_why, sizeof va_why, "%s not available (FFmpeg too old or built without it)", failed);
         else snprintf(va_why, sizeof va_why, "%s: %s", failed, cpu ? "-" : err);
-        const char *nv = cpu ? NULL : nvenc_name(*codec_name);
+        const char *nv = cpu || !nvidia ? NULL : nvenc_name(*codec_name);
         if (nv && open_nvenc(nv, W, H, FPS, KBPS, profile, &c, nv_why, sizeof nv_why) == 0) {
             fprintf(stderr, "luch-kms: %s; %s instead\n", va_why, nv);
             *codec_name = nv; *software = 1; *out = c; *out_pool = NULL;
@@ -1030,7 +1082,8 @@ int luch_kms_main(int argc, char **argv) {
     AVCodecContext *c = NULL;
     int software = 0;
     char refused[384];
-    if (open_encoder(render, &codec_name, cpu, W, H, FPS, KBPS, profile, &c, &pool, &software, refused, sizeof refused) < 0)
+    if (open_encoder(render, &codec_name, cpu, render_is_nvidia(render), W, H, FPS, KBPS, profile, &c, &pool, &software,
+                     refused, sizeof refused) < 0)
         die_encoder("%s", refused);
     fprintf(stderr, "luch-kms: plane %u -> %dx%d %s %d kbps, scale %s, turned %d deg (EGL convert, %s encode)\n", plane, W, H,
             codec_name, KBPS, scale_mode == SCALE_FILL ? "fill" : scale_mode == SCALE_STRETCH ? "stretch" : "fit", turns * 90,
@@ -1061,9 +1114,9 @@ int luch_kms_main(int argc, char **argv) {
     // a quarter frame early for its slot still goes; later slots do not pile up (as luchd's Pacer).
     const int64_t slot_us = max_fps > 0 ? 1000000 / max_fps : 0;
     int64_t due_us = 0;
-    // Since when the screen shows buffers of which none imports (0: they do). A driver that takes none of them would
-    // otherwise leave the receiver with no picture and luchd with no reason.
-    int64_t unread_since = 0;
+    // How long the screen has shown buffers of which none imports. A driver that takes none of them would otherwise
+    // leave the receiver with no picture and luchd with no reason.
+    Unread unread = {0};
 
     for (;;) {
         // Control: 'k' = IDR, EOF = quit. The 1 ms poll is also the flip-detection tick.
@@ -1095,6 +1148,7 @@ int luch_kms_main(int argc, char **argv) {
         // A moving hardware cursor flips no plane, so it counts as a change too.
         Cursor cur = cursor_plane ? read_cursor(card, &cpp) : (Cursor){0};
         int changed = memcmp(&cur, &last_cur, sizeof cur) != 0 || memcmp(layers, last_layers, sizeof layers) != 0;
+        if (!count) unread_step(&unread, t0, 0, 0); // the screen is off: nothing failed to import
         if (!count || (!changed && t0 - last_out < keepalive_us && !force_idr)) continue;
         if (slot_us && !force_idr && due_us && t0 + slot_us / 4 < due_us) continue;
         if (slot_us) {
@@ -1128,14 +1182,13 @@ int luch_kms_main(int argc, char **argv) {
             sources[shown++] = s;
         }
         if (!shown) {
-            if (!unread_since) unread_since = t0;
-            else if (t0 - unread_since > 3000000)
+            if (unread_step(&unread, t0, 1, 0))
                 DIE("cannot read the screen's picture: %s (EGL %s %s, GL_RENDERER %s)",
                     import_why[0] ? import_why : "its buffers do not import", eglQueryString(egl, EGL_VENDOR),
                     eglQueryString(egl, EGL_VERSION), (const char *)glGetString(GL_RENDERER));
             continue;
         }
-        unread_since = 0;
+        unread_step(&unread, t0, 1, 1);
         if (shown != last_count) {
             fprintf(stderr, "luch-kms: %d plane(s) on the screen\n", shown);
             last_count = shown;
@@ -1229,7 +1282,9 @@ int luch_kms_main(int argc, char **argv) {
 // of its refusal in `why`. luch-kms' tests call it; the grabber does the same through open_encoder.
 int luch_kms_encoder_refusal(const char *render, const char *codec, int cpu, char *why, size_t n) {
     AVCodecContext *c = NULL; AVBufferRef *pool = NULL; int software = 0;
-    if (open_encoder(render, &codec, cpu, 256, 144, 60, 1000, NULL, &c, &pool, &software, why, n) < 0) return 1;
+    if (open_encoder(render, &codec, cpu, render_is_nvidia(render), 256, 144, 60, 1000, NULL, &c, &pool, &software, why,
+                     n) < 0)
+        return 1;
     avcodec_free_context(&c); av_buffer_unref(&pool);
     return 0;
 }
@@ -1254,6 +1309,21 @@ int luch_kms_read_format(int channels, int impl_format, int impl_type, int *bpp)
     return read_format(channels, impl_format, impl_type, bpp);
 }
 int luch_kms_modifier_verdict(uint64_t mod, const uint64_t *listed, int n) { return modifier_verdict(mod, listed, n); }
-void luch_kms_no_screen_words(const char *driver, const char *modeset, char *out, size_t n) {
-    no_screen_words(driver, modeset, out, n);
+void luch_kms_no_screen_words(int nvidia, const char *modeset, int nvidia_connected, int other_connected, char *out,
+                              size_t n) {
+    no_screen_words(nvidia, modeset, nvidia_connected, other_connected, out, n);
+}
+// The tick (index) at which luch-kms gives up on buffers that do not import, of `n` ticks at times `t` (us), with a
+// buffer on the screen or not, a picture shown or not; -1 if it does not.
+int luch_kms_unread_gives_up(const int64_t *t, const int *on_screen, const int *shown, int n) {
+    Unread u = {0};
+    for (int i = 0; i < n; i++) if (unread_step(&u, t[i], on_screen[i], shown[i])) return i;
+    return -1;
+}
+// luch_kms_encoder_refusal with the screen on NVIDIA's GPU (`nvidia`) or another's, whatever `render` is.
+int luch_kms_encoder_refusal_as(const char *render, const char *codec, int cpu, int nvidia, char *why, size_t n) {
+    AVCodecContext *c = NULL; AVBufferRef *pool = NULL; int software = 0;
+    if (open_encoder(render, &codec, cpu, nvidia, 256, 144, 60, 1000, NULL, &c, &pool, &software, why, n) < 0) return 1;
+    avcodec_free_context(&c); av_buffer_unref(&pool);
+    return 0;
 }
