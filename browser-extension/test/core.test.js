@@ -219,3 +219,18 @@ test("the browser's words for a Luch app that is missing, too old or not running
   assert.deepEqual(c.downloadsFor("cros"), ["win", "mac", "linux"]);
   for (const os of c.downloadsFor("")) assert.match(c.DOWNLOADS[os], /^https:\/\/github\.com\/Luch-stream\//);
 });
+
+test("a TV's levels: the host's text, filled in as each answer comes", () => {
+  assert.equal(c.levelsText({ text: "🔊 35% · 🔋 80%", volume: 35, muted: false, battery: 80, charging: false }), "🔊 35% · 🔋 80%");
+  assert.equal(c.levelsText(undefined), "");
+  assert.equal(c.levelsText({ text: 35 }), "");
+  const list = [{ id: "a", name: "Living room TV" }, { id: "b", name: "Bedroom TV", levels: { text: "🔇 12%" } }];
+  assert.equal(c.levelsText({}), "", "nothing known yet");
+  // The host's "levels" answer and its events carry the TVs that changed, as [{id, levels}].
+  const next = c.withLevels(list, [{ id: "a", levels: { text: "🔊 35%" } }, { id: "gone", levels: { text: "🔊 1%" } }]);
+  assert.equal(c.levelsText(next[0].levels), "🔊 35%");
+  assert.equal(c.levelsText(next[1].levels), "🔇 12%");
+  assert.equal(c.levelsText(list[0].levels), "", "the list it was given stays as it was");
+  assert.deepEqual(c.withLevels(list, []), list);
+  assert.deepEqual(c.withLevels(list, undefined), list);
+});

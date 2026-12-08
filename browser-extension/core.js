@@ -535,7 +535,25 @@
     return all.includes(os) ? [os].concat(all.filter((o) => o !== os)) : all;
   }
 
-  const api = { whyNoSource, noSourceText, playsDash, youtubeLink, isSegment, mediaElements, chooseVideo, qualityOf, variantLinks, sourcesOf, isSubtitle, kindOf, mimeOf, isPrivateHost, chooseVia, pickSource, castOptions, retryVia, refusal, clock,
+  /**
+   * A TV's volume and battery as the host says them ({text: "🔊 35% · 🔋 80%", volume, muted, battery, charging};
+   * PROTOCOL.md 4e): the text shown next to its name, empty when it told none.
+   */
+  function levelsText(levels) {
+    return levels && typeof levels.text === "string" ? levels.text : "";
+  }
+
+  /**
+   * The list with the TVs' levels as the host's `levels` answer or event says them now (`tvs`: [{id, levels}]); TVs
+   * it does not list are passed over.
+   */
+  function withLevels(list, tvs) {
+    const now = new Map((tvs || []).map((t) => [t.id, t.levels]));
+    if (!list.some((r) => now.has(r.id))) return list;
+    return list.map((r) => (now.has(r.id) ? Object.assign({}, r, { levels: now.get(r.id) }) : r));
+  }
+
+  const api = { levelsText, withLevels, whyNoSource, noSourceText, playsDash, youtubeLink, isSegment, mediaElements, chooseVideo, qualityOf, variantLinks, sourcesOf, isSubtitle, kindOf, mimeOf, isPrivateHost, chooseVia, pickSource, castOptions, retryVia, refusal, clock,
     positionNow, passedBack, toBase64, pump, hostProblem, hostText, downloadsFor, CHUNK, WINDOW, MIME, DOWNLOADS };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.LuchCore = api;
