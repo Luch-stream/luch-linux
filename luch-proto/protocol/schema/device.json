@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://luch.altlinux.team/protocol/schema/device.json",
+  "title": "DeviceMessage",
+  "description": "The receiver's battery now, to every connected sender, in a session or not: on every percent it moves and at once when the cable goes in or out (PROTOCOL.md 4e). The fields mean what the welcome's hw.device fields of the same name mean.",
+  "type": "object",
+  "required": ["t", "charging"],
+  "additionalProperties": false,
+  "properties": {
+    "t": {"const": "device"},
+    "battery": {"description": "Percent; absent without a battery.", "type": "integer", "minimum": 0, "maximum": 100},
+    "charging": {"description": "On power: plugged in, or no battery.", "type": "boolean"}
+  }
+}

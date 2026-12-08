@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://luch.altlinux.team/protocol/schema/error.json",
   "title": "Error",
-  "description": "A request refused or failed, either way (PROTOCOL.md 3). Known codes: unknown, not_allowed, busy, start_failed, codec, photo_failed, media_failed, doc_failed, bad_link, bad_json, no_volume, no_app, no_ble, not_playing, denied, sleep_unavailable. A sender shows an unknown code's detail as it is.",
+  "description": "A request refused or failed, either way (PROTOCOL.md 3). Known codes: unknown, not_allowed, busy, start_failed, codec, photo_failed, media_failed, doc_failed, bad_link, bad_json, no_volume, no_app, no_ble, not_playing, denied, sleep_unavailable, screen_not_shown (the TV could not show its player: for media or photo, PROTOCOL.md 4b), nav_failed (for media_go, PROTOCOL.md 4b). A sender shows an unknown code's detail as it is.",
   "type": "object",
   "required": ["t", "code"],
   "additionalProperties": false,

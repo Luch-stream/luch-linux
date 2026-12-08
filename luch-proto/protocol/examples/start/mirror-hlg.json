@@ -1,0 +1,1 @@
+{"t":"start","mode":"mirror","video":{"codec":"video/av01","width":3840,"height":2160,"fps":60,"color":{"primaries":"bt2020","transfer":"hlg","matrix":"bt2020nc","range":"limited","bits":10}},"audio":{"codec":"audio/opus","rate":48000,"channels":2,"frame_ms":5}}

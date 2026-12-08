@@ -393,6 +393,25 @@ fn the_other_types_have_every_field_of_their_schemas() {
             height: 1080,
             fps: 60,
             operating_rate: Some(true),
+            color: Some(StartColor {
+                primaries: "bt2020".into(),
+                transfer: "pq".into(),
+                matrix: "bt2020nc".into(),
+                range: "limited".into(),
+                bits: 10,
+                hdr_meta: Some(StartHdrMeta {
+                    max_cll: Some(1000.0),
+                    max_fall: Some(400.0),
+                    mastering: Some(StartMastering {
+                        r: Some([0.708, 0.292]),
+                        g: Some([0.17, 0.797]),
+                        b: Some([0.131, 0.046]),
+                        white: Some([0.3127, 0.329]),
+                        max_nits: Some(1000.0),
+                        min_nits: Some(0.0001),
+                    }),
+                }),
+            }),
         }),
         audio: Some(StartAudio {
             codec: s("audio/opus"),

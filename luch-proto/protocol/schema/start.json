@@ -29,8 +29,54 @@
         "width": {"description": "Pixels, even.", "type": "integer", "minimum": 16, "maximum": 8192},
         "height": {"description": "Pixels, even.", "type": "integer", "minimum": 16, "maximum": 8192},
         "fps": {"description": "Frames per second.", "type": "integer", "minimum": 1, "maximum": 240},
-        "operating_rate": {"description": "Ask the receiver's decoder to run flat out (Android's KEY_OPERATING_RATE).", "type": "boolean"}
+        "operating_rate": {"description": "Ask the receiver's decoder to run flat out (Android's KEY_OPERATING_RATE).", "type": "boolean"},
+        "color": {"description": "How the picture's pixels are to be read (PROTOCOL.md 4, Colour); the stream's VUI says the same. Left out by an older sender: the receiver reads the VUI alone.", "$ref": "#/$defs/color"}
       }
+    },
+    "color": {
+      "title": "StartColor",
+      "description": "One of three: SDR bt709/bt709/bt709/limited/8, HDR10 bt2020/pq/bt2020nc/limited/10 (with hdr_meta when the sender knows it), HLG bt2020/hlg/bt2020nc/limited/10.",
+      "type": "object",
+      "required": ["primaries", "transfer", "matrix", "range", "bits"],
+      "additionalProperties": false,
+      "properties": {
+        "primaries": {"enum": ["bt709", "bt2020"]},
+        "transfer": {"enum": ["bt709", "pq", "hlg"]},
+        "matrix": {"enum": ["bt709", "bt2020nc"]},
+        "range": {"enum": ["limited", "full"]},
+        "bits": {"description": "Bits per sample.", "type": "integer", "enum": [8, 10]},
+        "hdr_meta": {"$ref": "#/$defs/hdrMeta"}
+      }
+    },
+    "hdrMeta": {
+      "title": "StartHdrMeta",
+      "description": "HDR10's static metadata (SMPTE ST 2086, CTA-861.3). Every field may be left out; what is left out is unknown.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "max_cll": {"description": "Maximum content light level, cd/m².", "type": "number", "minimum": 0, "maximum": 65535},
+        "max_fall": {"description": "Maximum frame-average light level, cd/m².", "type": "number", "minimum": 0, "maximum": 65535},
+        "mastering": {"$ref": "#/$defs/mastering"}
+      }
+    },
+    "mastering": {
+      "title": "StartMastering",
+      "description": "The mastering display: its primaries and white point, each [x, y] (CIE 1931), and its luminance range.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "r": {"$ref": "#/$defs/xy"},
+        "g": {"$ref": "#/$defs/xy"},
+        "b": {"$ref": "#/$defs/xy"},
+        "white": {"$ref": "#/$defs/xy"},
+        "max_nits": {"description": "cd/m².", "type": "number", "minimum": 0, "maximum": 65535},
+        "min_nits": {"description": "cd/m².", "type": "number", "minimum": 0, "maximum": 6.5535}
+      }
+    },
+    "xy": {
+      "description": "A chromaticity, [x, y] (CIE 1931): two numbers.",
+      "type": "array",
+      "items": {"type": "number", "minimum": 0, "maximum": 1}
     },
     "audio": {
       "title": "StartAudio",

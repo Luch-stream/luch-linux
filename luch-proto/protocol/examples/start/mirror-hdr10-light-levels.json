@@ -1,0 +1,1 @@
+{"t":"start","mode":"mirror","video":{"codec":"video/hevc","width":3840,"height":2160,"fps":60,"color":{"primaries":"bt2020","transfer":"pq","matrix":"bt2020nc","range":"limited","bits":10,"hdr_meta":{"max_cll":1000,"max_fall":400,"mastering":{"r":[0.708,0.292],"g":[0.17,0.797],"b":[0.131,0.046],"white":[0.3127,0.329],"max_nits":1000,"min_nits":0.0001}}}}}

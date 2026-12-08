@@ -1,0 +1,1 @@
+{"t":"start","mode":"mirror","video":{"codec":"video/avc","width":1920,"height":1080,"fps":60,"color":{"primaries":"bt709","transfer":"bt709","matrix":"bt709","range":"limited","bits":8}},"audio":{"codec":"audio/opus","rate":48000,"channels":2,"frame_ms":5,"sync":false},"watch_device":true}

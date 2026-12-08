@@ -476,6 +476,57 @@ pub struct StartVideo {
     pub fps: u32,
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub operating_rate: Option<bool>,
+    /// How the picture's pixels are to be read (PROTOCOL.md 4, Colour); absent from an older sender.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub color: Option<StartColor>,
+}
+
+/// `start.video.color`: SDR BT.709, HDR10 (PQ) or HLG, with HDR10's static metadata when the sender knows it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StartColor {
+    #[serde(deserialize_with = "lenient_or_default")]
+    pub primaries: String,
+    #[serde(deserialize_with = "lenient_or_default")]
+    pub transfer: String,
+    #[serde(deserialize_with = "lenient_or_default")]
+    pub matrix: String,
+    #[serde(deserialize_with = "lenient_or_default")]
+    pub range: String,
+    #[serde(deserialize_with = "lenient_or_default")]
+    pub bits: u8,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub hdr_meta: Option<StartHdrMeta>,
+}
+
+/// HDR10's static metadata (SMPTE ST 2086, CTA-861.3), in cd/m²; what is left out is unknown.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StartHdrMeta {
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub max_cll: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub max_fall: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub mastering: Option<StartMastering>,
+}
+
+/// The mastering display: primaries and white point as CIE 1931 [x, y], its luminance range in cd/m².
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StartMastering {
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub r: Option<[f64; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub g: Option<[f64; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub b: Option<[f64; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub white: Option<[f64; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub max_nits: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub min_nits: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
