@@ -1622,16 +1622,20 @@ struct Tx {
     /// Added to every pts (µs): a rung of the same codec that takes over mid-show has a new pipeline, whose running
     /// time starts over, while the stream goes on (`go_on`).
     pts_base: AtomicU64,
-    /// The latest pts sent, with its base, and when it went (µs of the monotonic clock, `mono_us`; 0: none yet).
+    /// The latest pts sent, with its base, and when its frame was captured (µs of the monotonic clock, `mono_us`:
+    /// when it went less its host latency; 0: none yet).
     pts_last: AtomicU64,
-    sent_at: AtomicU64,
+    captured_at: AtomicU64,
     /// A new pipeline goes on in this stream (`go_on`): its base, set at the first frame of either kind.
     rebase: Mutex<Option<Arc<Rebase>>>,
+    /// Counts the new pipelines (`go_on`): a pts made on an older one's timeline (the silence keeper's, from the
+    /// capture's last frame) is not sent once the next has begun (`send_filler`).
+    epoch: AtomicU64,
 }
 
 /// Where the pts of a new pipeline in a running stream go on from, shared by its picture and its sound.
 struct Rebase {
-    /// The latest pts sent before, of both kinds, and when it went (`mono_us`; 0: none).
+    /// The latest pts sent before, of both kinds, and when its frame was captured (`mono_us`; 0: none).
     last: u64,
     at: u64,
     /// last + the time since, less the first new frame's own pts: added to every pts from then on.
@@ -1644,16 +1648,17 @@ const HANDOVER_GAP_US: u64 = 20_000;
 
 /// A new pipeline goes on in the stream (a rung of the same codec mid-show, ladder.rs; the capture started again after
 /// its format was lost): its running time, and so its pts, start over while the numbers go on. Its pts are put after
-/// the last ones sent, by the time that passed until its first frame (at least HANDOVER_GAP_US), the picture's and
-/// the sound's alike, to keep them together. Without it the receivers would see the pts go back (luch-recv takes a
-/// jump back of less than a second as sound that came late, and drops it).
+/// the last ones sent, by the time that passed between the capture of the last frame and of its first (at least
+/// HANDOVER_GAP_US), the picture's and the sound's alike, to keep them together; capture, not sending, so that a first
+/// frame slow out of a fresh encoder does not move the whole timeline on by its wait. Without it the receivers would
+/// see the pts go back (luch-recv takes a jump back of less than a second as sound that came late, and drops it).
 fn go_on(video: &Tx, audio: &Tx) {
     let (last, at) = [video, audio]
         .iter()
         .map(|tx| {
             (
                 tx.pts_last.load(Ordering::Relaxed),
-                tx.sent_at.load(Ordering::Relaxed),
+                tx.captured_at.load(Ordering::Relaxed),
             )
         })
         .max()
@@ -1664,7 +1669,9 @@ fn go_on(video: &Tx, audio: &Tx) {
         base: std::sync::OnceLock::new(),
     });
     for tx in [video, audio] {
-        *tx.rebase.lock().unwrap() = Some(r.clone());
+        let mut rebase = tx.rebase.lock().unwrap();
+        tx.epoch.fetch_add(1, Ordering::Relaxed);
+        *rebase = Some(r.clone());
     }
 }
 
@@ -1731,8 +1738,9 @@ impl Tx {
             delay: AtomicU16::new(0),
             pts_base: AtomicU64::new(0),
             pts_last: AtomicU64::new(0),
-            sent_at: AtomicU64::new(0),
+            captured_at: AtomicU64::new(0),
             rebase: Mutex::new(None),
+            epoch: AtomicU64::new(0),
         }
     }
 
@@ -1798,23 +1806,47 @@ impl Tx {
         self.dests().into_iter().next()
     }
 
-    // ponytail: one send() per shard; sendmmsg/UDP_SEGMENT if the syscall count ever shows up in profiles.
+    /// The pipelines gone on to in this stream so far (`go_on`): what `send_filler` is given.
+    fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Relaxed)
+    }
+
+    /// Silence in place of the capture's sound (`keep_even`), its pts on from the last frame of the pipeline `epoch`
+    /// counted: sent only while that pipeline is still the stream's; false, and nothing sent, once another has begun,
+    /// whose base the old timeline's pts must neither set nor take.
+    fn send_filler(&self, data: &[u8], pts_us: u64, epoch: u64) -> bool {
+        self.send(data, 0, pts_us, 0, Some(epoch))
+    }
+
     fn send_frame(&self, data: &[u8], flags: u8, pts_us: u64, host_lat: u16) {
+        self.send(data, flags, pts_us, host_lat, None);
+    }
+
+    // ponytail: one send() per shard; sendmmsg/UDP_SEGMENT if the syscall count ever shows up in profiles.
+    fn send(&self, data: &[u8], flags: u8, pts_us: u64, host_lat: u16, epoch: Option<u64>) -> bool {
         let now = mono_us();
-        if let Some(r) = self.rebase.lock().unwrap().take() {
-            let base = *r.base.get_or_init(|| {
-                let since = if r.at == 0 {
-                    0
-                } else {
-                    now.saturating_sub(r.at)
-                };
-                (r.last + since.max(HANDOVER_GAP_US)).saturating_sub(pts_us)
-            });
-            self.pts_base.store(base, Ordering::Relaxed);
+        // When the frame was captured: host_lat is in 0.1 ms.
+        let captured = now.saturating_sub(host_lat as u64 * 100);
+        {
+            let mut rebase = self.rebase.lock().unwrap();
+            if epoch.is_some_and(|e| e != self.epoch.load(Ordering::Relaxed)) {
+                return false;
+            }
+            if let Some(r) = rebase.take() {
+                let base = *r.base.get_or_init(|| {
+                    let since = if r.at == 0 {
+                        0
+                    } else {
+                        captured.saturating_sub(r.at)
+                    };
+                    (r.last + since.max(HANDOVER_GAP_US)).saturating_sub(pts_us)
+                });
+                self.pts_base.store(base, Ordering::Relaxed);
+            }
         }
         let pts_us = pts_us + self.pts_base.load(Ordering::Relaxed);
         self.pts_last.fetch_max(pts_us, Ordering::Relaxed);
-        self.sent_at.store(now, Ordering::Relaxed);
+        self.captured_at.store(captured, Ordering::Relaxed);
         // An OpusHead takes a number from the top half (PROTOCOL.md 4, audio), a nonce of its own when sealed: the
         // frames' numbers run on without a gap, which a receiver would stand in for as a lost frame.
         let config = self.kind == KIND_AUDIO && flags & F_CONFIG != 0;
@@ -1960,6 +1992,7 @@ impl Tx {
             }
             Out::Cast(_) => {}
         }
+        true
     }
 }
 
@@ -3495,7 +3528,8 @@ fn wire(
 /// in its place: a frame every 5 ms, its pts on from the last one's, so the receiver's playout keeps its timing
 /// instead of running dry, and has no gap to conceal. It starts after 100 ms without sound (a luchd that is merely
 /// slow sends its own sound late, and silence on top of it would be a gap) and stops when the capture delivers sound
-/// again (or the pipeline is gone).
+/// again. It lasts as long as the pipeline: through a restart of the capture (its format lost), when it starts over
+/// from the new pipeline's first sound (`Keeper`).
 fn keep_even(
     sink: gst::glib::WeakRef<gst_app::AppSink>,
     audio: Arc<Tx>,
@@ -3508,27 +3542,14 @@ fn keep_even(
         .spawn(move || {
             let frame = std::time::Duration::from_millis(AUDIO_FRAME_MS as u64);
             let mut silence: Option<Vec<u8>> = None;
-            let mut filler = Filler::default();
+            let mut keeper = Keeper::new(&audio);
             loop {
                 std::thread::sleep(frame);
                 match sink.upgrade() {
                     None => break,
-                    Some(s) if s.current_state() == gst::State::Null => {
-                        if last.lock().unwrap().is_some() {
-                            break;
-                        }
-                        continue;
-                    }
+                    // Not started yet, or stopped to start again: nothing to keep even.
+                    Some(s) if s.current_state() == gst::State::Null => continue,
                     Some(_) => {}
-                }
-                let mut l = last.lock().unwrap();
-                let (due, started) = filler.turn(
-                    std::time::Instant::now(),
-                    &mut l,
-                    delivered.load(Ordering::Relaxed),
-                );
-                if due.is_empty() {
-                    continue;
                 }
                 let silence = silence.get_or_insert_with(|| {
                     if pcm {
@@ -3540,16 +3561,66 @@ fn keep_even(
                 if silence.is_empty() {
                     continue;
                 }
-                if started {
+                let mut l = last.lock().unwrap();
+                if keeper.turn(
+                    &audio,
+                    std::time::Instant::now(),
+                    &mut l,
+                    delivered.load(Ordering::Relaxed),
+                    silence,
+                ) {
                     eprintln!("[luchd] the sound capture stopped: silence in its place");
-                }
-                for pts in due {
-                    audio.send_frame(silence, 0, pts, 0);
                 }
             }
         });
     if let Err(e) = spawned {
         eprintln!("[luchd] silence keeper: {e}");
+    }
+}
+
+/// The silence keeper's turn, within one pipeline of the stream: when another has begun (`go_on`, the capture started
+/// again), the last frame it knew is on the old timeline, so it is forgotten and the keeper waits for the new
+/// pipeline's first sound.
+struct Keeper {
+    filler: Filler,
+    epoch: u64,
+}
+
+impl Keeper {
+    fn new(audio: &Tx) -> Self {
+        Keeper {
+            filler: Filler::default(),
+            epoch: audio.epoch(),
+        }
+    }
+
+    /// Sends the silence due at `now` after `last` (the capture's last frame, moved on past it); whether a stretch
+    /// of silence started.
+    fn turn(
+        &mut self,
+        audio: &Tx,
+        now: std::time::Instant,
+        last: &mut Option<(std::time::Instant, u64)>,
+        delivered: u64,
+        silence: &[u8],
+    ) -> bool {
+        if audio.epoch() != self.epoch {
+            self.forget(audio, last);
+            return false;
+        }
+        let (due, started) = self.filler.turn(now, last, delivered);
+        for pts in due {
+            if !audio.send_filler(silence, pts, self.epoch) {
+                self.forget(audio, last);
+                return false;
+            }
+        }
+        started
+    }
+
+    fn forget(&mut self, audio: &Tx, last: &mut Option<(std::time::Instant, u64)>) {
+        *self = Keeper::new(audio);
+        *last = None;
     }
 }
 
@@ -5065,8 +5136,15 @@ pub async fn run(
                         injector.on_output(m.name, m.turns);
                     }
                 }
-                let token = carried.filter(|_| same_start).map(|c| c.token);
-                match crate::input::Input::start_with(sock, injector, clock.clone(), seal, token) {
+                let going_on = carried.filter(|_| same_start);
+                match crate::input::Input::start_with(
+                    sock,
+                    injector,
+                    clock.clone(),
+                    seal,
+                    going_on.map(|c| c.token),
+                    going_on.and_then(|c| c.last_seq),
+                ) {
                     // The fast mode takes its picture without the portal, and without a writable /dev/uinput nothing
                     // injects: a RemoteDesktop session is opened for the input alone once the person allows it.
                     Ok(mut i) if on_demand => {
@@ -5095,6 +5173,8 @@ pub async fn run(
             }
         } else if let (Some(i), Some(cfg)) = (input.as_mut(), &t.input) {
             if cfg.always && i.needs_portal() {
+                // The "always" opens its session now: a request meanwhile waits for it, nobody is asked.
+                i.asking();
                 let tx = answer_tx.clone();
                 tokio::spawn(async move {
                     hand_answer(&tx, with_input_portal(crate::input::Answer::Always).await).await;
@@ -5397,9 +5477,15 @@ pub async fn run(
                     if let Some(i) = input.as_mut() {
                         if let Some(p) = opened {
                             i.attach(p.0.clone(), portal_geo(&p.0, size));
-                            input_portal = Some(p);
+                            // One RemoteDesktop session at a time: one opened before this answer is closed.
+                            if let Some((old, _fd)) = input_portal.replace(p) {
+                                let _ = old.session.close().await;
+                            }
                         }
                         let _ = cmd.send(Cmd::Send(i.answer(a))).await;
+                    } else if let Some((r, _fd)) = opened {
+                        // No input in this rung (it would not start): the session opened for it goes.
+                        let _ = r.session.close().await;
                     }
                     if a == crate::input::Answer::Always {
                         crate::save_choice(crate::input::ask::CHOICES_FILE, &t.id, "always");
@@ -5431,7 +5517,8 @@ pub async fn run(
                                 let portal = input.as_ref().is_some_and(|i| i.needs_portal());
                                 tokio::spawn(async move {
                                     let a = crate::input::ask::ask(&dbus, &name, &devices, crate::input::ask::TIMEOUT).await;
-                                    let answer = if portal && a != crate::input::Answer::No {
+                                    // The show ended while the person answered: no session to open for it.
+                                    let answer = if portal && a != crate::input::Answer::No && !tx.is_closed() {
                                         with_input_portal(a).await
                                     } else {
                                         (a, None)
@@ -8037,6 +8124,98 @@ mod tests {
         assert_eq!(v - a, 7_000, "one base for both: {got:?}");
     }
 
+    /// The new pipeline's timeline is put on from the capture of the last frame to the capture of its first: a first
+    /// frame slow out of its fresh encoder (150 ms here) does not move the whole timeline on by that wait.
+    #[test]
+    fn a_new_pipeline_goes_on_from_the_capture_of_its_first_frame() {
+        struct Kept(Mutex<Vec<u64>>);
+        impl MediaSink for Kept {
+            fn video(&self, _: &[u8], _: bool, pts_us: u64) {
+                self.0.lock().unwrap().push(pts_us);
+            }
+            fn audio(&self, _: &[u8], _: u64) {}
+        }
+        let kept = Arc::new(Kept(Mutex::default()));
+        let (video, audio) = (
+            Tx::with(KIND_VIDEO, Out::Sink(kept.clone())),
+            Tx::with(KIND_AUDIO, Out::Sink(kept.clone())),
+        );
+        let before_first = std::time::Instant::now();
+        video.send_frame(b"v", 0, 1_000_000, 0);
+        let after_first = std::time::Instant::now();
+        std::thread::sleep(Duration::from_millis(200));
+        go_on(&video, &audio);
+        // Captured 150 ms ago, about 50 ms after the last frame was (more on a busy machine: the sleep is a least).
+        let before_second = std::time::Instant::now();
+        video.send_frame(b"v", F_IDR, 5_000, 1_500);
+        let after_second = std::time::Instant::now();
+        let got = kept.0.lock().unwrap().clone();
+        let gap = got[1] - got[0];
+        let us = |d: Duration| d.as_micros() as u64;
+        let (least, most) = (
+            us(before_second - after_first).saturating_sub(150_000),
+            us(after_second - before_first) - 150_000,
+        );
+        assert!(
+            (least..=most).contains(&gap),
+            "{got:?}: the gap {gap} µs, not from the capture in {least}..={most}"
+        );
+    }
+
+    /// The silence keeper of a capture that started again (its format lost) sends nothing on the old timeline once
+    /// the new pipeline has begun: its pts would set (or take) the new base and the stream would jump back. It goes on
+    /// from the new pipeline's own sound.
+    #[test]
+    fn the_silence_of_a_restarted_capture_goes_on_from_the_new_pipeline() {
+        struct Kept(Mutex<Vec<(bool, u64)>>);
+        impl MediaSink for Kept {
+            fn video(&self, _: &[u8], _: bool, pts_us: u64) {
+                self.0.lock().unwrap().push((true, pts_us));
+            }
+            fn audio(&self, _: &[u8], pts_us: u64) {
+                self.0.lock().unwrap().push((false, pts_us));
+            }
+        }
+        let kept = Arc::new(Kept(Mutex::default()));
+        let (video, audio) = (
+            Tx::with(KIND_VIDEO, Out::Sink(kept.clone())),
+            Tx::with(KIND_AUDIO, Out::Sink(kept.clone())),
+        );
+        video.send_frame(b"v", 0, 60_000_000, 0);
+        audio.send_frame(b"a", 0, 60_005_000, 0);
+        let mut keeper = Keeper::new(&audio);
+        let now = std::time::Instant::now();
+        // The capture's sound stopped 200 ms ago, on the old pipeline's timeline.
+        let mut last = Some((now - Duration::from_millis(200), 60_005_000));
+        let stale = audio.epoch();
+        go_on(&video, &audio);
+        assert!(
+            !audio.send_filler(b"s", 60_010_000, stale),
+            "an old timeline's silence is not sent"
+        );
+        assert!(!keeper.turn(&audio, now, &mut last, 0, b"s"));
+        assert_eq!(last, None, "the old pipeline's last frame is forgotten");
+        assert_eq!(kept.0.lock().unwrap().len(), 2, "nothing sent");
+        // The new pipeline: its running time from about 0, its sound the first frame.
+        audio.send_frame(b"a", 0, 3_000, 0);
+        video.send_frame(b"v", F_IDR, 10_000, 0);
+        // Then its sound stops: the keeper fills from its last frame.
+        let mut last = Some((now - Duration::from_millis(150), 3_000));
+        assert!(keeper.turn(&audio, now, &mut last, 1, b"s"));
+        let got = kept.0.lock().unwrap().clone();
+        assert_eq!(got.len(), 5, "{got:?}");
+        for w in got.windows(2).skip(1) {
+            assert!(w[1].1 > 60_005_000, "pts never go back: {got:?}");
+        }
+        let (a, v, silence) = (got[2].1, got[3].1, got[4].1);
+        assert_eq!(v - a, 7_000, "{got:?}");
+        assert_eq!(
+            silence,
+            a + 150_000,
+            "30 frames on from the new sound: {got:?}"
+        );
+    }
+
     /// An encoder that breaks mid-show (LUCH_ENCODER=fail-after:N, here the test's own) gives way to the next rung
     /// of the same codec and size through the whole show loop, on a made-up screen: no new start, the same stream
     /// under the one key of its ready, its numbers going on and its pts never going back, the sound's with them.
@@ -8149,7 +8328,7 @@ mod tests {
         .await
         .expect("the show ended by itself");
         // Both rungs broke on purpose: the last one ends the show, naming each.
-        let why = format!("{:?}", end.err().expect("the show ended in its encoders"));
+        let why = format!("{:?}", end.expect_err("the show ended in its encoders"));
         assert_eq!(why.matches("broken on purpose").count(), 2, "{why}");
         assert_eq!(
             starts.load(Ordering::Relaxed),
@@ -8158,8 +8337,18 @@ mod tests {
         );
         let (video, audio) = (video.join().unwrap(), audio.join().unwrap());
         assert!(video.len() > 60, "both rungs' pictures: {}", video.len());
-        // 5 ms frames over both rungs (about 2.5 s of the show).
+        // 5 ms frames over both rungs (about 2.5 s of the show), the second rung's too: its first picture is the 41st
+        // (the first broke after 40), and sound goes on past it.
         assert!(audio.len() > 200, "the sound all along: {}", audio.len());
+        let second = video[40].1;
+        let after = audio
+            .iter()
+            .filter(|a| a.1.wrapping_sub(second) < 1 << 31)
+            .count();
+        assert!(
+            after > 50,
+            "the sound goes on in the second rung: {after} frames after its first picture"
+        );
         for (kind, frames) in [("video", &video), ("audio", &audio)] {
             for w in frames.windows(2) {
                 assert_eq!(

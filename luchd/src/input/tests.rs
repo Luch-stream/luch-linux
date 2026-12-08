@@ -696,6 +696,7 @@ async fn the_answer_goes_on_to_the_next_rungs_input() {
             Default::default(),
             None,
             token,
+            None,
         )
         .unwrap()
     };
@@ -709,7 +710,8 @@ async fn the_answer_goes_on_to_the_next_rungs_input() {
         Carry {
             answered: Some(Answer::Once),
             asking: false,
-            token
+            token,
+            last_seq: None,
         }
     );
 
@@ -760,4 +762,94 @@ async fn the_answer_goes_on_to_the_next_rungs_input() {
     assert_eq!(next.take_over(carry, false), None);
     assert_eq!(next.request(), Step::Wait);
     assert_eq!(next.answer(Answer::Always)["grant"], "always");
+}
+
+/// In the same start the next rung's input takes only datagrams newer than the last its input before took (a
+/// replayed one is not injected again), and what came while no input read the socket is dropped, not played at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_next_rungs_input_takes_only_newer_datagrams() {
+    let geo = Geometry::alone(1920.0, 1080.0);
+    let (video, rx) = flow();
+    let start = |token, last| {
+        Input::start_with(
+            &video,
+            Injector::new(None, true, geo),
+            Default::default(),
+            None,
+            token,
+            last,
+        )
+        .unwrap()
+    };
+    let send = |seq: u32, token: u64| {
+        rx.send(&encode(
+            &Packet {
+                seq,
+                time_us: 0,
+                token,
+                records: vec![Record::Touch(vec![finger(0, 100, 100)])],
+            },
+            None,
+        ))
+        .unwrap();
+    };
+    let taken = |i: &Input, want: Option<u32>| {
+        let i = i.seen.clone();
+        async move {
+            for _ in 0..50 {
+                let n = i.load(std::sync::atomic::Ordering::Relaxed);
+                if (n != 0).then(|| (n - 1) as u32) == want {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            match i.load(std::sync::atomic::Ordering::Relaxed) {
+                0 => None,
+                n => Some((n - 1) as u32),
+            }
+        }
+    };
+    let old = start(None, None);
+    old.grant(true);
+    let token = old.token;
+    send(5, token);
+    assert_eq!(taken(&old, Some(5)).await, Some(5));
+    let carry = old.end().await;
+    assert_eq!(carry.last_seq, Some(5));
+
+    // Sent while nothing reads the socket: dropped when the next input starts.
+    send(6, token);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let same = start(Some(token), carry.last_seq);
+    same.grant(true);
+    assert_eq!(same.last_seq(), Some(5));
+    // A replay of the last one taken is not taken; a newer one is.
+    send(5, token);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        same.last_seq(),
+        Some(5),
+        "neither the replay nor the stale one is taken"
+    );
+    send(7, token);
+    assert_eq!(taken(&same, Some(7)).await, Some(7));
+}
+
+/// The "always" of a show whose RemoteDesktop session opens first: a request before its answer waits, nobody is asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_before_the_always_answer_waits() {
+    use super::Step;
+    let geo = Geometry::alone(1920.0, 1080.0);
+    let (video, _rx) = flow();
+    let mut i = Input::start(
+        &video,
+        Injector::new(None, true, geo),
+        Default::default(),
+        None,
+    )
+    .unwrap();
+    i.asking();
+    assert_eq!(i.request(), Step::Wait);
+    let grant = i.answer(Answer::Always);
+    assert_eq!(i.request(), Step::Reply(grant));
 }

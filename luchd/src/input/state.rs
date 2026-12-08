@@ -94,6 +94,8 @@ pub fn norm(v: u16) -> f64 {
 pub struct Tracker {
     pub token: u64,
     last_seq: Option<u32>,
+    /// `last_seq` + 1 (0: none), for the input that ends to hand on (`Input::end`).
+    seen: std::sync::Arc<std::sync::atomic::AtomicU64>,
     last_rx: Option<Instant>,
     fingers: BTreeMap<u8, (u16, u16)>,
     pen: Option<Pen>,
@@ -106,9 +108,29 @@ pub struct Tracker {
 }
 
 impl Tracker {
+    #[cfg(test)]
     pub fn new(token: u64) -> Self {
         Tracker {
             token,
+            ..Default::default()
+        }
+    }
+
+    /// Under `token`, after datagram `last_seq` (the input before's, in the same start): one not newer is late or
+    /// replayed and is dropped. `seen` follows the last one taken.
+    pub fn going_on(
+        token: u64,
+        last_seq: Option<u32>,
+        seen: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    ) -> Self {
+        seen.store(
+            last_seq.map_or(0, |s| s as u64 + 1),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        Tracker {
+            token,
+            last_seq,
+            seen,
             ..Default::default()
         }
     }
@@ -128,6 +150,8 @@ impl Tracker {
             return vec![];
         }
         self.last_seq = Some(p.seq);
+        self.seen
+            .store(p.seq as u64 + 1, std::sync::atomic::Ordering::Relaxed);
         self.last_rx = Some(now);
         let mut out = vec![];
         // A pen record adds to the touch record's stylus, wherever it is in the datagram.

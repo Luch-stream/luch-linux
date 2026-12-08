@@ -18,7 +18,7 @@ mod tests;
 use std::{
     net::UdpSocket,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
     time::Duration,
@@ -49,6 +49,8 @@ pub struct Input {
     asking: bool,
     /// The thread reading the socket: `end` waits for it.
     reader: Option<std::thread::JoinHandle<()>>,
+    /// The last datagram taken, + 1 (0: none): handed on by `end`.
+    seen: Arc<AtomicU64>,
 }
 
 /// What a session's input hands on to the next rung's when an encoder breaks mid-show (ladder.rs): the person's
@@ -59,6 +61,8 @@ pub struct Carry {
     pub asking: bool,
     /// Its token: kept by the next rung's input when the receiver had no new start (`start_with`).
     pub token: u64,
+    /// The last datagram it took: the next rung's, under the same token, takes only newer ones (no replay).
+    pub last_seq: Option<u32>,
 }
 
 /// What to do with an `input_request`.
@@ -81,7 +85,7 @@ impl Input {
         clock: Arc<std::sync::OnceLock<crate::sync::Now>>,
         seal: Option<luch_proto::crypt::Seal>,
     ) -> std::io::Result<Self> {
-        Self::start_with(video, injector, clock, seal, None)
+        Self::start_with(video, injector, clock, seal, None, None)
     }
 
     /// Listens on (a clone of) the session's video socket: input comes back on the flow the video goes out on.
@@ -92,16 +96,22 @@ impl Input {
     /// `seal`: the session's media key, when the receiver seals input (`input_sealed` in its welcome): the grant then
     /// asks for version 1 and only sealed datagrams that open are taken.
     /// `token`: the input before's, in the same start of the session (a rung of the same codec and size taking over
-    /// mid-show), which the receiver still sends with; None for a new one.
+    /// mid-show), which the receiver still sends with; None for a new one. `last_seq`: the last datagram that input
+    /// took; only newer ones are taken here. What came while no input read the socket (the next rung starting, up to
+    /// seconds) is dropped, not played at once: taps and keys from then are stale.
     pub fn start_with(
         video: &UdpSocket,
         injector: Injector,
         clock: Arc<std::sync::OnceLock<crate::sync::Now>>,
         seal: Option<luch_proto::crypt::Seal>,
         token: Option<u64>,
+        last_seq: Option<u32>,
     ) -> std::io::Result<Self> {
         let sealed = seal.is_some();
         let sock = video.try_clone()?;
+        if token.is_some() {
+            drain(&sock);
+        }
         // A timeout, not O_NONBLOCK: that flag would be shared with the encoder thread's sending socket.
         sock.set_read_timeout(Some(Duration::from_millis(100)))?;
         let token = token.unwrap_or_else(|| {
@@ -173,10 +183,11 @@ impl Input {
                     }
                 }
             })?;
+        let seen = Arc::new(AtomicU64::new(0));
         tokio::spawn(run(
             rx,
             attached,
-            Tracker::new(token),
+            Tracker::going_on(token, last_seq, seen.clone()),
             injector,
             granted.clone(),
         ));
@@ -192,23 +203,34 @@ impl Input {
             answered: None,
             asking: false,
             reader: Some(reader),
+            seen,
         })
+    }
+
+    /// The last datagram taken, if any.
+    pub fn last_seq(&self) -> Option<u32> {
+        match self.seen.load(Ordering::Relaxed) {
+            0 => None,
+            n => Some((n - 1) as u32),
+        }
     }
 
     /// Ends this input for the next rung's (a mid-show handover): waits until its thread no longer reads the socket,
     /// as two readers of one socket would each take datagrams meant for the other, and says what goes on.
     pub async fn end(mut self) -> Carry {
-        let carry = Carry {
-            answered: self.answered,
-            asking: self.asking,
-            token: self.token,
-        };
         self.stop.store(true, Ordering::Relaxed);
         if let Some(r) = self.reader.take() {
             // Within its read timeout (100 ms).
             let _ = tokio::task::spawn_blocking(move || r.join()).await;
         }
-        carry
+        // What the injecting task has taken by now; one still in its queue is dropped with it.
+        tokio::task::yield_now().await;
+        Carry {
+            answered: self.answered,
+            asking: self.asking,
+            token: self.token,
+            last_seq: self.last_seq(),
+        }
     }
 
     /// The input of the rung before goes on here: its answer holds here too, and a question still open is answered
@@ -268,6 +290,14 @@ impl Input {
         }
     }
 
+    /// An answer is on its way without a question (the "always" of a show whose RemoteDesktop session opens first):
+    /// a request meanwhile waits for it.
+    pub fn asking(&mut self) {
+        if self.answered.is_none() {
+            self.asking = true;
+        }
+    }
+
     /// The person answered: the gate opens (or stays shut) and this goes to the receiver.
     pub fn answer(&mut self, a: Answer) -> Value {
         self.asking = false;
@@ -301,6 +331,22 @@ impl Drop for Input {
         // The thread ends within its read timeout; the task then lets everything go.
         self.stop.store(true, Ordering::Relaxed);
     }
+}
+
+/// Drops what waits on the socket, without waiting (MSG_DONTWAIT: the socket's own flags are shared with the sender).
+fn drain(sock: &UdpSocket) {
+    use std::os::fd::AsRawFd;
+    let mut buf = [0u8; 2048];
+    // SAFETY: a valid socket and a buffer of the length given.
+    while unsafe {
+        libc::recv(
+            sock.as_raw_fd(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            libc::MSG_DONTWAIT,
+        )
+    } >= 0
+    {}
 }
 
 async fn run(
