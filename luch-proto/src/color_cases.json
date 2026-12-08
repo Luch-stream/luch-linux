@@ -1,0 +1,893 @@
+{
+ "about": "The colour of a mirror's picture (PROTOCOL.md 4, start.video.color), from the receiver's welcome, the codec and what the sender can capture and encode: `sender.hdr` the transfers this sender's screen is captured in, best first (\"pq\", \"hlg\"; empty: an SDR screen, HDR off or not done on this platform), `sender.ten_bit` the codecs its encoder does in 10 bits. HDR only when the screen is HDR, the codec is HEVC or AV1, hw.video[codec][\"10bit\"] is true, the encoder does 10 bits of the codec and the TV's screen (hw.display.hdr: a list, its strings read and anything else in it skipped; an older receiver's true is [\"hdr10\"], false or anything else none) shows the transfer: pq with hdr10 or hdr10plus, hlg with hlg; the sender's order first. Else SDR BT.709. `tone_map`: the screen is HDR but SDR goes, so the sender captures the system's SDR rendering. `want` names one of `colors`; the drivers say the whole block (luchd luch_proto::color::choose, luch-win color::choose, Mac StreamColor.choose).",
+ "colors": {
+  "sdr": {
+   "primaries": "bt709",
+   "transfer": "bt709",
+   "matrix": "bt709",
+   "range": "limited",
+   "bits": 8
+  },
+  "pq": {
+   "primaries": "bt2020",
+   "transfer": "pq",
+   "matrix": "bt2020nc",
+   "range": "limited",
+   "bits": 10
+  },
+  "hlg": {
+   "primaries": "bt2020",
+   "transfer": "hlg",
+   "matrix": "bt2020nc",
+   "range": "limited",
+   "bits": 10
+  }
+ },
+ "cases": [
+  {
+   "id": "sdr-screen-hdr-tv",
+   "codec": "video/hevc",
+   "sender": {
+    "hdr": [],
+    "ten_bit": [
+     "video/hevc"
+    ]
+   },
+   "welcome": {
+    "hw": {
+     "display": {
+      "type": "tv",
+      "current": "1920x1080@60",
+      "hdr": [
+       "hdr10",
+       "hlg"
+      ]
+     },
+     "video": {
+      "video/hevc": {
+       "max": "4096x2304",
+       "1080p60": true,
+       "2160p60": true,
+       "10bit": true
+      }
+     }
+    }
+   },
+   "want": "sdr",
+   "tone_map": false
+  },
+  {
+   "id": "sdr-screen-sdr-tv",
+   "codec": "video/hevc",
+   "sender": {
+    "hdr": [],
+    "ten_bit": [
+     "video/hevc"
+    ]
+   },
+   "welcome": {
+    "hw": {
+     "display": {
+      "type": "tv",
+      "current": "1920x1080@60",
+      "hdr": []
+     },
+     "video": {
+      "video/hevc": {
+       "max": "4096x2304",
+       "1080p60": true,
+       "2160p60": true,
+       "10bit": true
+      }
+     }
+    }
+   },
+   "want": "sdr",
+   "tone_map": false
+  },
+  {
+   "id": "pq-screen-hdr10-tv",
+   "codec": "video/hevc",
+   "sender": {
+    "hdr": [
+     "pq"
+    ],
+    "ten_bit": [
+     "video/hevc"
+    ]
+   },
+   "welcome": {
+    "hw": {
+     "display": {
+      "type": "tv",
+      "current": "1920x1080@60",
+      "hdr": [
+       "hdr10"
+      ]
+     },
+     "video": {
+      "video/hevc": {
+       "max": "4096x2304",
+       "1080p60": true,
+       "2160p60": true,
+       "10bit": true
+      }
+     }
+    }
+   },
+   "want": "pq",
+   "tone_map": false
+  },
+  {
+   "id": "horizon-20-pro-like",
+   "codec": "video/hevc",
+   "sender": {
+    "hdr": [
+     "pq"
+    ],
+    "ten_bit": [
+     "video/hevc"
+    ]
+   },
+   "welcome": {
+    "hw": {
+     "display": {
+      "type": "tv",
+      "current": "1920x1080@60",
+      "hdr": [
+       "hdr10",
+       "hlg",
+       "hdr10plus",
+       "dolby_vision"
+      ]
+     },
+     "video": {
+      "video/hevc": {
+       "max": "4096x2304",
+       "1080p60": true,
+       "2160p60": true,
+       "10bit": true
+      }
+     }
+    }
+   },
+   "want": "pq",
+   "tone_map": false
+  },
+  {
+   "id": "pq-screen-tv-without-hdr",
+   "codec": "video/hevc",
+   "sender": {
+    "hdr": [
+     "pq"
+    ],
+    "ten_bit": [
+     "video/hevc"
+    ]
+   },
+   "welcome": {
+    "hw": {
+     "display": {
+      "type": "tv",
+      "current": "1920x1080@60",
+      "hdr": []
+     },
+     "video": {
+      "video/hevc": {
+       "max": "4096x2304",
+       "1080p60": true,
+       "2160p60": true,
+       "10bit": true
+      }
+     }
+    }
+   },
+   "want": "sdr",
+   "tone_map": true
+  },
+  {
+   "id": "pq-screen-hlg-only-tv",
+   "codec": "video/hevc",
+   "sender": {
+    "hdr": [
+     "pq"
+    ],
+    "ten_bit": [
+     "video/hevc"
+    ]
+   },
+   "welcome": {
+    "hw": {
+     "display": {
+      "type": "tv",
+      "current": "1920x1080@60",
+      "hdr": [
+       "hlg"
+      ]
+     },
+     "video": {
+      "video/hevc": {
+       "max": "4096x2304",
+       "1080p60": true,
+       "2160p60": true,
+       "10bit": true
+      }
+     }
+    }
+   },
+   "want": "sdr",
+   "tone_map": true
+  },
+  {
+   "id": "pq-and-hlg-screen-hlg-tv",
+   "codec": "video/hevc",
+   "sender": {
+    "hdr": [
+     "pq",
+     "hlg"
+    ],
+    "ten_bit": [
+     "video/hevc"
+    ]
+   },
+   "welcome": {
+    "hw": {
+     "display": {
+      "type": "tv",
+      "current": "1920x1080@60",
+      "hdr": [
+       "hlg"
+      ]
+     },
+     "video": {
+      "video/hevc": {
+       "max": "4096x2304",
+       "1080p60": true,
+       "2160p60": true,
+       "10bit": true
+      }
+     }
+    }
+   },
+   "want": "hlg",
+   "tone_map": false
+  },
+  {
+   "id": "sender-order-wins-pq",
+   "codec": "video/hevc",
+   "sender": {
+    "hdr": [
+     "pq",
+     "hlg"
+    ],
+    "ten_bit": [
+     "video/hevc"
+    ]
+   },
+   "welcome": {
+    "hw": {
+     "display": {
+      "type": "tv",
+      "current": "1920x1080@60",
+      "hdr": [
+       "hlg",
+       "hdr10"
+      ]
+     },
+     "video": {
+      "video/hevc": {
+       "max": "4096x2304",
+       "1080p60": true,
+       "2160p60": true,
+       "10bit": true
+      }
+     }
+    }
+   },
+   "want": "pq",
+   "tone_map": false
+  },
+  {
+   "id": "sender-order-wins-hlg",
+   "codec": "video/hevc",
+   "sender": {
+    "hdr": [
+     "hlg",
+     "pq"
+    ],
+    "ten_bit": [
+     "video/hevc"
+    ]
+   },
+   "welcome": {
+    "hw": {
+     "display": {
+      "type": "tv",
+      "current": "1920x1080@60",
+      "hdr": [
+       "hdr10",
+       "hlg"
+      ]
+     },
+     "video": {
+      "video/hevc": {
+       "max": "4096x2304",
+       "1080p60": true,
+       "2160p60": true,
+       "10bit": true
+      }
+     }
+    }
+   },
+   "want": "hlg",
+   "tone_map": false
+  },
+  {
+   "id": "hdr10plus-alone-takes-pq",
+   "codec": "video/hevc",
+   "sender": {
+    "hdr": [
+     "pq"
+    ],
+    "ten_bit": [
+     "video/hevc"
+    ]
+   },
+   "welcome": {
+    "hw": {
+     "display": {
+      "type": "tv",
+      "current": "1920x1080@60",
+      "hdr": [
+       "hdr10plus"
+      ]
+     },
+     "video": {
+      "video/hevc": {
+       "max": "4096x2304",
+       "1080p60": true,
+       "2160p60": true,
+       "10bit": true
+      }
+     }
+    }
+   },
+   "want": "pq",
+   "tone_map": false
+  },
+  {
+   "id": "dolby-vision-alone-no-pq",
+   "codec": "video/hevc",
+   "sender": {
+    "hdr": [
+     "pq"
+    ],
+    "ten_bit": [
+     "video/hevc"
+    ]
+   },
+   "welcome": {
+    "hw": {
+     "display": {
+      "type": "tv",
+      "current": "1920x1080@60",
+      "hdr": [
+       "dolby_vision"
+      ]
+     },
+     "video": {
+      "video/hevc": {
+       "max": "4096x2304",
+       "1080p60": true,
+       "2160p60": true,
+       "10bit": true
+      }
+     }
+    }
+   },
+   "want": "sdr",
+   "tone_map": true
+  },
+  {
+   "id": "android-number-only",
+   "codec": "video/hevc",
+   "sender": {
+    "hdr": [
+     "pq"
+    ],
+    "ten_bit": [
+     "video/hevc"
+    ]
+   },
+   "welcome": {
+    "hw": {
+     "display": {
+      "type": "tv",
+      "current": "1920x1080@60",
+      "hdr": [
+       "5"
+      ]
+     },
+     "video": {
+      "video/hevc": {
+       "max": "4096x2304",
+       "1080p60": true,
+       "2160p60": true,
+       "10bit": true
+      }
+     }
+    }
+   },
+   "want": "sdr",
+   "tone_map": true
+  },
+  {
+   "id": "old-receiver-true-is-hdr10",
+   "codec": "video/hevc",
+   "sender": {
+    "hdr": [
+     "pq"
+    ],
+    "ten_bit": [
+     "video/hevc"
+    ]
+   },
+   "welcome": {
+    "hw": {
+     "display": {
+      "type": "tv",
+      "current": "1920x1080@60",
+      "hdr": true
+     },
+     "video": {
+      "video/hevc": {
+       "max": "4096x2304",
+       "1080p60": true,
+       "2160p60": true,
+       "10bit": true
+      }
+     }
+    }
+   },
+   "want": "pq",
+   "tone_map": false
+  },
+  {
+   "id": "mixed-list-keeps-the-strings",
+   "codec": "video/hevc",
+   "sender": {
+    "hdr": [
+     "pq"
+    ],
+    "ten_bit": [
+     "video/hevc"
+    ]
+   },
+   "welcome": {
+    "hw": {
+     "display": {
+      "type": "tv",
+      "current": "1920x1080@60",
+      "hdr": [
+       "hdr10",
+       5
+      ]
+     },
+     "video": {
+      "video/hevc": {
+       "max": "4096x2304",
+       "1080p60": true,
+       "2160p60": true,
+       "10bit": true
+      }
+     }
+    }
+   },
+   "want": "pq",
+   "tone_map": false
+  },
+  {
+   "id": "old-receiver-false",
+   "codec": "video/hevc",
+   "sender": {
+    "hdr": [
+     "pq"
+    ],
+    "ten_bit": [
+     "video/hevc"
+    ]
+   },
+   "welcome": {
+    "hw": {
+     "display": {
+      "type": "tv",
+      "current": "1920x1080@60",
+      "hdr": false
+     },
+     "video": {
+      "video/hevc": {
+       "max": "4096x2304",
+       "1080p60": true,
+       "2160p60": true,
+       "10bit": true
+      }
+     }
+    }
+   },
+   "want": "sdr",
+   "tone_map": true
+  },
+  {
+   "id": "no-hdr-key",
+   "codec": "video/hevc",
+   "sender": {
+    "hdr": [
+     "pq"
+    ],
+    "ten_bit": [
+     "video/hevc"
+    ]
+   },
+   "welcome": {
+    "hw": {
+     "display": {
+      "type": "tv",
+      "current": "1920x1080@60"
+     },
+     "video": {
+      "video/hevc": {
+       "max": "4096x2304",
+       "1080p60": true,
+       "2160p60": true,
+       "10bit": true
+      }
+     }
+    }
+   },
+   "want": "sdr",
+   "tone_map": true
+  },
+  {
+   "id": "hdr-not-a-list",
+   "codec": "video/hevc",
+   "sender": {
+    "hdr": [
+     "pq"
+    ],
+    "ten_bit": [
+     "video/hevc"
+    ]
+   },
+   "welcome": {
+    "hw": {
+     "display": {
+      "type": "tv",
+      "current": "1920x1080@60",
+      "hdr": "hdr10"
+     },
+     "video": {
+      "video/hevc": {
+       "max": "4096x2304",
+       "1080p60": true,
+       "2160p60": true,
+       "10bit": true
+      }
+     }
+    }
+   },
+   "want": "sdr",
+   "tone_map": true
+  },
+  {
+   "id": "decoder-not-10bit",
+   "codec": "video/hevc",
+   "sender": {
+    "hdr": [
+     "pq"
+    ],
+    "ten_bit": [
+     "video/hevc"
+    ]
+   },
+   "welcome": {
+    "hw": {
+     "display": {
+      "type": "tv",
+      "current": "1920x1080@60",
+      "hdr": [
+       "hdr10"
+      ]
+     },
+     "video": {
+      "video/hevc": {
+       "max": "4096x2304",
+       "1080p60": true,
+       "2160p60": true,
+       "10bit": false
+      }
+     }
+    }
+   },
+   "want": "sdr",
+   "tone_map": true
+  },
+  {
+   "id": "decoder-says-nothing-of-10bit",
+   "codec": "video/hevc",
+   "sender": {
+    "hdr": [
+     "pq"
+    ],
+    "ten_bit": [
+     "video/hevc"
+    ]
+   },
+   "welcome": {
+    "hw": {
+     "display": {
+      "type": "tv",
+      "current": "1920x1080@60",
+      "hdr": [
+       "hdr10"
+      ]
+     },
+     "video": {
+      "video/hevc": {
+       "max": "4096x2304",
+       "1080p60": true,
+       "2160p60": true
+      }
+     }
+    }
+   },
+   "want": "sdr",
+   "tone_map": true
+  },
+  {
+   "id": "decoder-10bit-as-a-string",
+   "codec": "video/hevc",
+   "sender": {
+    "hdr": [
+     "pq"
+    ],
+    "ten_bit": [
+     "video/hevc"
+    ]
+   },
+   "welcome": {
+    "hw": {
+     "display": {
+      "type": "tv",
+      "current": "1920x1080@60",
+      "hdr": [
+       "hdr10"
+      ]
+     },
+     "video": {
+      "video/hevc": {
+       "max": "4096x2304",
+       "1080p60": true,
+       "2160p60": true,
+       "10bit": "true"
+      }
+     }
+    }
+   },
+   "want": "sdr",
+   "tone_map": true
+  },
+  {
+   "id": "no-decoder-for-the-codec",
+   "codec": "video/av01",
+   "sender": {
+    "hdr": [
+     "pq"
+    ],
+    "ten_bit": [
+     "video/hevc",
+     "video/av01"
+    ]
+   },
+   "welcome": {
+    "hw": {
+     "display": {
+      "type": "tv",
+      "current": "1920x1080@60",
+      "hdr": [
+       "hdr10"
+      ]
+     },
+     "video": {
+      "video/hevc": {
+       "max": "4096x2304",
+       "1080p60": true,
+       "2160p60": true,
+       "10bit": true
+      }
+     }
+    }
+   },
+   "want": "sdr",
+   "tone_map": true
+  },
+  {
+   "id": "avc-stays-sdr",
+   "codec": "video/avc",
+   "sender": {
+    "hdr": [
+     "pq"
+    ],
+    "ten_bit": [
+     "video/hevc",
+     "video/avc"
+    ]
+   },
+   "welcome": {
+    "hw": {
+     "display": {
+      "type": "tv",
+      "current": "1920x1080@60",
+      "hdr": [
+       "hdr10"
+      ]
+     },
+     "video": {
+      "video/avc": {
+       "max": "4096x2304",
+       "1080p60": true,
+       "2160p60": true,
+       "10bit": true
+      }
+     }
+    }
+   },
+   "want": "sdr",
+   "tone_map": true
+  },
+  {
+   "id": "encoder-without-10bit",
+   "codec": "video/hevc",
+   "sender": {
+    "hdr": [
+     "pq"
+    ],
+    "ten_bit": []
+   },
+   "welcome": {
+    "hw": {
+     "display": {
+      "type": "tv",
+      "current": "1920x1080@60",
+      "hdr": [
+       "hdr10"
+      ]
+     },
+     "video": {
+      "video/hevc": {
+       "max": "4096x2304",
+       "1080p60": true,
+       "2160p60": true,
+       "10bit": true
+      }
+     }
+    }
+   },
+   "want": "sdr",
+   "tone_map": true
+  },
+  {
+   "id": "encoder-10bit-other-codec",
+   "codec": "video/hevc",
+   "sender": {
+    "hdr": [
+     "pq"
+    ],
+    "ten_bit": [
+     "video/av01"
+    ]
+   },
+   "welcome": {
+    "hw": {
+     "display": {
+      "type": "tv",
+      "current": "1920x1080@60",
+      "hdr": [
+       "hdr10"
+      ]
+     },
+     "video": {
+      "video/hevc": {
+       "max": "4096x2304",
+       "1080p60": true,
+       "2160p60": true,
+       "10bit": true
+      }
+     }
+    }
+   },
+   "want": "sdr",
+   "tone_map": true
+  },
+  {
+   "id": "av1-10bit-pq",
+   "codec": "video/av01",
+   "sender": {
+    "hdr": [
+     "pq"
+    ],
+    "ten_bit": [
+     "video/av01"
+    ]
+   },
+   "welcome": {
+    "hw": {
+     "display": {
+      "type": "tv",
+      "current": "1920x1080@60",
+      "hdr": [
+       "hdr10"
+      ]
+     },
+     "video": {
+      "video/av01": {
+       "max": "4096x2304",
+       "1080p60": true,
+       "2160p60": true,
+       "10bit": true
+      }
+     }
+    }
+   },
+   "want": "pq",
+   "tone_map": false
+  },
+  {
+   "id": "no-hw-at-all",
+   "codec": "video/hevc",
+   "sender": {
+    "hdr": [
+     "pq"
+    ],
+    "ten_bit": [
+     "video/hevc"
+    ]
+   },
+   "welcome": {},
+   "want": "sdr",
+   "tone_map": true
+  },
+  {
+   "id": "hlg-via-av1",
+   "codec": "video/av01",
+   "sender": {
+    "hdr": [
+     "hlg"
+    ],
+    "ten_bit": [
+     "video/av01"
+    ]
+   },
+   "welcome": {
+    "hw": {
+     "display": {
+      "type": "tv",
+      "current": "1920x1080@60",
+      "hdr": [
+       "hlg"
+      ]
+     },
+     "video": {
+      "video/av01": {
+       "max": "4096x2304",
+       "1080p60": true,
+       "2160p60": true,
+       "10bit": true
+      }
+     }
+    }
+   },
+   "want": "hlg",
+   "tone_map": false
+  }
+ ]
+}

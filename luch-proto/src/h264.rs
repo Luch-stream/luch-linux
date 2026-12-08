@@ -22,6 +22,17 @@ pub struct Sps {
     pub vui: bool,
     /// `max_num_reorder_frames` and `max_dec_frame_buffering`, when the VUI has a bitstream restriction.
     pub restriction: Option<(u32, u32)>,
+    /// The VUI's video signal type, when it has one.
+    pub signal: Option<Signal>,
+}
+
+/// An SPS's video signal type: the range, and the colour description (H.273 code points: 1 is BT.709 for all
+/// three; 9, 16 or 18 and 9 BT.2020 with PQ or HLG) when it says one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Signal {
+    pub full_range: bool,
+    /// colour_primaries, transfer_characteristics, matrix_coefficients.
+    pub colour: Option<(u8, u8, u8)>,
 }
 
 /// An SPS NAL unit (its header byte first, emulation prevention bytes in) rewritten for output without delay; None
@@ -228,6 +239,7 @@ fn parse(rbsp: &[u8]) -> Option<(Sps, At)> {
         restriction_kept: None,
     };
     let mut restriction = None;
+    let mut signal = None;
     if vui {
         if r.bits(1)? == 1 && r.bits(8)? == 255 {
             r.bits(32)?; // sar_width, sar_height
@@ -236,10 +248,15 @@ fn parse(rbsp: &[u8]) -> Option<(Sps, At)> {
             r.bits(1)?; // overscan_appropriate_flag
         }
         if r.bits(1)? == 1 {
-            r.bits(4)?; // video_format, video_full_range_flag
-            if r.bits(1)? == 1 {
-                r.bits(24)?; // colour primaries, transfer, matrix
-            }
+            r.bits(3)?; // video_format
+            let full_range = r.bits(1)? == 1;
+            let colour = if r.bits(1)? == 1 {
+                let c = r.bits(24)?;
+                Some(((c >> 16) as u8, (c >> 8) as u8, c as u8))
+            } else {
+                None
+            };
+            signal = Some(Signal { full_range, colour });
         }
         if r.bits(1)? == 1 {
             r.ue()?; // chroma_sample_loc_type_top_field
@@ -283,6 +300,7 @@ fn parse(rbsp: &[u8]) -> Option<(Sps, At)> {
             height_map_units,
             vui,
             restriction,
+            signal,
         },
         at,
     ))
