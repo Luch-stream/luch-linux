@@ -503,6 +503,11 @@ mod tests {
             // SAFETY: NUL-terminated by the C side.
             let why = unsafe { std::ffi::CStr::from_ptr(why.as_ptr()) }.to_string_lossy();
             if r < 0 {
+                // CI has Mesa (LUCH_KMS_GL_REQUIRED=1): a missing context there is a failure, not a skip.
+                assert!(
+                    std::env::var_os("LUCH_KMS_GL_REQUIRED").is_none(),
+                    "no EGL/GLES 3 context, and CI asks for one"
+                );
                 eprintln!("no EGL/GLES 3 context here: the shaders are not built");
                 return;
             }
