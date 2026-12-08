@@ -212,7 +212,8 @@
     if (r.choose) return chooseThen(v, r.choose), r;
     if (r.app) return toast(`${T.app} ${r.name}`), r;
     if (cast && cast.video !== v) unhold(cast.video);
-    if (!cast || cast.video !== v) start(v, r.receiver, r.name);
+    if (LuchCore.castAnswered(cast, v, Date.now()) === "start") start(v, r.receiver, r.name);
+    else watchCast(cast);
     cast.src = r.url;
     qualities(r.qualities || []);
     return r;
@@ -240,19 +241,24 @@
   // ---- while it plays on the TV ------------------------------------------------------------------------------
   function start(v, receiver, name) {
     cast = { receiver, name, video: v, state: null, at: Date.now(), timer: 0 };
-    watchScreen(cast);
     holdPage(v);
     btn.style.display = "none";
     $(".title").textContent = `${T.on} ${name}`;
-    $(".note").textContent = T.loading;
     panel.style.display = "flex";
     follow();
+    watchCast(cast);
+  }
+
+  /** A cast to the TV begins (a first one, or the next episode in the same video): it is followed from nothing. */
+  function watchCast(c) {
+    watchScreen(c);
+    $(".note").textContent = T.loading;
     // A host may say the TV waits (screen_not_shown) before the cast's answer reaches this page: asked once here.
-    const c0 = cast;
-    send({ op: "state", receiver }).then((r) => {
+    const at = c.at;
+    send({ op: "state", receiver: c.receiver }).then((r) => {
       const s = r && r.ok && r.state;
-      if (cast !== c0 || cast.state || !s || s.reason !== "screen_not_shown") return;
-      cast.state = s;
+      if (cast !== c || c.at !== at || c.state || !s || s.reason !== "screen_not_shown") return;
+      c.state = s;
       toast(LuchCore.screenNote(s, 0, navigator.language), 15000);
       draw();
     });

@@ -263,3 +263,14 @@ test("a host that still fails the cast on screen_not_shown is said in words too,
     "ТВ не открыл плеер: откройте Луч на ТВ и отправьте видео снова");
   assert.equal(c.screenNote(null, 0, "en", "media_failed: 404"), null);
 });
+
+test("a cast of the same video (the next episode in the same player) is a new cast: the 10 s check runs again", () => {
+  const v = {};
+  const cast = { video: v, state: { state: "playing" }, at: 1 };
+  assert.equal(c.castAnswered(cast, v, 500), "rearm");
+  assert.equal(cast.state, null, "the last episode's state is not taken for the TV's answer");
+  assert.equal(cast.at, 500);
+  assert.equal(c.screenNote(cast.state, c.SCREEN_WAIT_MS, "en"), "The TV did not open the player: open Luch on the TV");
+  assert.equal(c.castAnswered(cast, {}, 600), "start", "another video starts its own cast");
+  assert.equal(c.castAnswered(null, v, 600), "start");
+});

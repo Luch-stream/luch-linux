@@ -587,8 +587,20 @@
     return waitedMs >= SCREEN_WAIT_MS ? t.silent : null;
   }
 
+  /**
+   * What a cast the host took does to the page's cast `c`: another video starts a cast of its own ("start"); the same
+   * video (the next episode in the same player, a cast again) keeps its panel but is a new cast to the TV ("rearm"):
+   * the last show's state is forgotten, so an older TV's silence is noticed again from `now`.
+   */
+  function castAnswered(c, video, now) {
+    if (!c || c.video !== video) return "start";
+    c.state = null;
+    c.at = now;
+    return "rearm";
+  }
+
   const api = { levelsText, withLevels, whyNoSource, noSourceText, playsDash, youtubeLink, isSegment, mediaElements, chooseVideo, qualityOf, variantLinks, sourcesOf, isSubtitle, kindOf, mimeOf, isPrivateHost, chooseVia, pickSource, castOptions, retryVia, refusal, clock,
-    positionNow, passedBack, toBase64, pump, hostProblem, hostText, downloadsFor, screenNote, SCREEN_WAIT_MS, CHUNK, WINDOW, MIME, DOWNLOADS };
+    positionNow, passedBack, toBase64, pump, hostProblem, hostText, downloadsFor, screenNote, castAnswered, SCREEN_WAIT_MS, CHUNK, WINDOW, MIME, DOWNLOADS };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.LuchCore = api;
 })(typeof self !== "undefined" ? self : this);
