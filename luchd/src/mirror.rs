@@ -376,6 +376,24 @@ impl From<&str> for End {
 /// Why luch-kms' stream ended (`why`, its last words or how it stopped), as the show's end. Without CAP_SYS_ADMIN it
 /// reads no screen: the person's to set right (LUCH-2B), said with why when the file has it and the kernel ignores it.
 fn kms_end(why: String) -> End {
+    kms_end_in(why, &std::env::var("XDG_SESSION_TYPE").unwrap_or_default())
+}
+
+/// luch-kms' note when no plane shows a picture and NVIDIA's card has a display (kms.c no_screen_words): a screen that
+/// is off, or NVIDIA's X driver, which shows the screen without KMS.
+const KMS_NVIDIA_NO_PLANE: &str =
+    "(NVIDIA: under X11 NVIDIA's X driver shows the screen without KMS)";
+
+/// kms_end in a session of `session_type` (XDG_SESSION_TYPE): under X11 luch-kms' NVIDIA note is NVIDIA's X driver, the
+/// person's to choose around, said, and no quiet screen that is off.
+fn kms_end_in(why: String, session_type: &str) -> End {
+    if why.contains(KMS_NVIDIA_NO_PLANE) && session_type == "x11" {
+        return End::Outcome(
+            "the fast mode cannot read this screen: under X11 NVIDIA's own X driver shows it without the kernel's \
+             modesetting, which is what the fast mode reads. Choose another mode, or a Wayland session"
+                .into(),
+        );
+    }
     if why.contains("without CAP_SYS_ADMIN") {
         return End::Outcome(kms_cap_ignored().unwrap_or(why));
     }
@@ -2449,7 +2467,7 @@ impl Ways {
             let gpu = crate::ladder::offered(
                 &node,
                 crate::enc::kms_encoders(&node, &[AV1, HEVC, AVC]),
-                |m| encoder_name(true, m, Encoding::Va),
+                |m| encoder_name(true, &node, m, Encoding::Va),
             );
             (
                 node,
@@ -2489,16 +2507,16 @@ impl Ways {
     }
 
     /// A rung's encoder by name, for the log, the reports and the refusals: `av1_vaapi`, `x264enc`,
-    /// `luch-kms/hevc_vaapi`, `luch-kms/cpu`.
+    /// `luch-kms/hevc_vaapi`, `luch-kms/hevc_nvenc`, `luch-kms/cpu`.
     fn name(&self, r: Rung) -> String {
-        encoder_name(self.kms, r.codec, self.encoding(r))
+        encoder_name(self.kms, &self.node, r.codec, self.encoding(r))
     }
 }
 
-/// An encoder by name (Ways::name).
-fn encoder_name(kms: bool, codec: &str, e: Encoding) -> String {
+/// An encoder by name (Ways::name); luch-kms' on the GPU at `node` as enc::kms_encoder found it (VA-API's or NVENC's).
+fn encoder_name(kms: bool, node: &str, codec: &str, e: Encoding) -> String {
     match (kms, e) {
-        (true, Encoding::Va) => format!("luch-kms/{}", crate::enc::ffmpeg_name(codec)),
+        (true, Encoding::Va) => format!("luch-kms/{}", crate::enc::kms_encoder(node, codec)),
         (true, _) => "luch-kms/cpu".into(),
         (false, e) => e.name(codec).to_string(),
     }
@@ -3648,7 +3666,7 @@ pub fn encoders(kms: bool) -> Vec<&'static str> {
         let mut out = crate::ladder::offered(
             &node,
             crate::enc::kms_encoders(&node, &[AV1, HEVC, AVC]),
-            |m| encoder_name(true, m, Encoding::Va),
+            |m| encoder_name(true, &node, m, Encoding::Va),
         );
         if !out.contains(&AVC) && crate::enc::software_encoder().is_some() {
             out.push(AVC);
@@ -5945,6 +5963,18 @@ mod tests {
                 .into(),
         );
         check(cap.is_outcome(), "LUCH-2B: CAP_SYS_ADMIN");
+        // NVIDIA's card with a display and no plane: under X11 NVIDIA's X driver, told; under Wayland a screen off.
+        let nvidia = "luch-kms: the screen is off or asleep: no display shows a picture now \
+                      (NVIDIA: under X11 NVIDIA's X driver shows the screen without KMS)";
+        let x11 = kms_end_in(nvidia.into(), "x11");
+        check(
+            x11.is_outcome() && !quiet_end(x11.text()) && x11.text().contains("X11"),
+            "NVIDIA under X11: said, not quiet",
+        );
+        check(
+            quiet_end(kms_end_in(nvidia.into(), "wayland").text()),
+            "NVIDIA under Wayland: the screen is off",
+        );
         // A dead helper is still a failure.
         check(
             !kms_end("luch-kms stopped sending (failed to fill whole buffer)".into()).is_outcome(),
@@ -7020,14 +7050,17 @@ mod tests {
         assert_eq!(rungs_for(HEVC, &[], &[HEVC], true), vec![r(HEVC, true)]);
         assert!(rungs_for(HEVC, &[], &[AV1], true).is_empty());
         assert!(rungs_for(AVC, &[], &[], false).is_empty());
-        assert_eq!(encoder_name(true, AV1, Encoding::Va), "luch-kms/av1_vaapi");
         assert_eq!(
-            encoder_name(true, AVC, Encoding::Ffmpeg("libx264")),
+            encoder_name(true, "", AV1, Encoding::Va),
+            "luch-kms/av1_vaapi"
+        );
+        assert_eq!(
+            encoder_name(true, "", AVC, Encoding::Ffmpeg("libx264")),
             "luch-kms/cpu"
         );
-        assert_eq!(encoder_name(false, HEVC, Encoding::Va), "hevc_vaapi");
+        assert_eq!(encoder_name(false, "", HEVC, Encoding::Va), "hevc_vaapi");
         assert_eq!(
-            encoder_name(false, AVC, Encoding::Gst("x264enc")),
+            encoder_name(false, "", AVC, Encoding::Gst("x264enc")),
             "x264enc"
         );
     }

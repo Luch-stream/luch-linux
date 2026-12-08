@@ -16,6 +16,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <time.h>
+#include "nvenc.h"
 
 static double now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
 static double t_map, t_send; static int t_n;
@@ -53,7 +54,7 @@ LuchEnc *luch_enc_open(const char *render_node, const char *codec_name, int w, i
     int r;
     // Pictures in memory: the software encoders, and NVENC (h264_nvenc, hevc_nvenc, av1_nvenc), which luchd opens only
     // to learn whether luch-kms' would (it encodes on its own GPU, found by NVIDIA's driver, not by a render node).
-    int nvenc = strstr(codec_name, "_nvenc") != NULL;
+    int nvenc = luch_is_nvenc(codec_name);
     if (!strcmp(codec_name, "libx264") || !strcmp(codec_name, "libopenh264") || nvenc) {
         const AVCodec *codec = avcodec_find_encoder_by_name(codec_name);
         if (!codec) { snprintf(err, errlen, "%s not available (FFmpeg built without it)", codec_name); goto bad; }
@@ -77,16 +78,8 @@ LuchEnc *luch_enc_open(const char *render_node, const char *codec_name, int w, i
             // x264 has no constrained baseline by that name: its baseline is that.
             if (profile && !strcmp(profile, "constrained_baseline")) profile = "baseline";
         }
-        if (nvenc) { // as luch-kms opens it
-            av_dict_set(&o, "preset", "p1", 0);
-            av_dict_set(&o, "tune", "ull", 0);
-            av_dict_set(&o, "rc", "cbr", 0);
-            av_dict_set(&o, "zerolatency", "1", 0);
-            av_dict_set(&o, "delay", "0", 0);
-            av_dict_set(&o, "forced-idr", "1", 0);
-            if (profile && !strcmp(profile, "constrained_baseline")) profile = "baseline";
-        }
-        if (profile) av_dict_set(&o, "profile", profile, 0);
+        if (nvenc) luch_nvenc_options(&o, profile); // as luch-kms opens it
+        else if (profile) av_dict_set(&o, "profile", profile, 0);
         r = avcodec_open2(c, codec, &o);
         av_dict_free(&o);
         if (r < 0) { char what[64]; snprintf(what, sizeof what, "open %s", codec_name); fail(err, errlen, what, r); goto bad; }

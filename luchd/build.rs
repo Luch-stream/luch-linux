@@ -10,6 +10,8 @@ fn main() {
             cc.include(p);
         }
     }
+    // NVENC's options, shared with luch-kms (luch-kms/src/nvenc.h).
+    cc.include("../luch-kms/src");
     cc.file("src/enc.c")
         .file("src/aac.c")
         .flag("-O2")
@@ -20,4 +22,5 @@ fn main() {
     }
     println!("cargo:rerun-if-changed=src/enc.c");
     println!("cargo:rerun-if-changed=src/aac.c");
+    println!("cargo:rerun-if-changed=../luch-kms/src/nvenc.h");
 }
