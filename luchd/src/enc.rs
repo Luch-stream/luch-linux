@@ -206,7 +206,8 @@ pub fn kms_encoders(node: &str, mimes: &[&'static str]) -> Vec<&'static str> {
         r.is_ok()
     });
     let mut nodes = nvenc_nodes().lock().unwrap();
-    if by_nvenc {
+    // Named NVENC only where it opened something: a GPU rung luchd tries with nothing found is luch-kms' VA-API first.
+    if by_nvenc && !out.is_empty() {
         nodes.insert(node.to_string());
     } else {
         nodes.remove(node);

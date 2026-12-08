@@ -551,6 +551,7 @@ mod tests {
             n: usize,
         );
         fn luch_kms_has_encoder(name: *const std::ffi::c_char) -> std::ffi::c_int;
+        fn luch_kms_firmware_fb(driver: *const std::ffi::c_char) -> std::ffi::c_int;
         fn luch_kms_encoder_refusal_as(
             render: *const std::ffi::c_char,
             codec: *const std::ffi::c_char,
@@ -711,7 +712,9 @@ mod tests {
         );
     }
 
-    fn refusal_as(codec: &str, nvidia: bool) -> String {
+    /// luch-kms' refusal of `codec` with the screen on NVIDIA's GPU or not; None when an encoder opened (NVENC on a
+    /// computer with NVIDIA's driver).
+    fn refusal_as(codec: &str, nvidia: bool) -> Option<String> {
         let (render, codec) = (
             std::ffi::CString::new("/nonexistent/renderD199").unwrap(),
             std::ffi::CString::new(codec).unwrap(),
@@ -728,11 +731,12 @@ mod tests {
                 why.len(),
             )
         };
-        assert_ne!(r, 0, "no GPU here");
         // SAFETY: NUL-terminated by the C side.
-        unsafe { std::ffi::CStr::from_ptr(why.as_ptr()) }
-            .to_string_lossy()
-            .into_owned()
+        (r != 0).then(|| {
+            unsafe { std::ffi::CStr::from_ptr(why.as_ptr()) }
+                .to_string_lossy()
+                .into_owned()
+        })
     }
 
     /// NVENC after VA-API on NVIDIA's display GPU only (NVIDIA's VA-API driver decodes only): HEVC is refused after
@@ -743,15 +747,49 @@ mod tests {
         let name = std::ffi::CString::new("hevc_nvenc").unwrap();
         // SAFETY: a C string.
         let has = unsafe { luch_kms_has_encoder(name.as_ptr()) } != 0;
-        let on_nvidia = refusal_as("hevc_vaapi", true);
-        assert!(on_nvidia.contains("vaapi"), "{on_nvidia}");
-        if has {
-            assert!(on_nvidia.contains("hevc_nvenc"), "{on_nvidia}");
-        } else {
-            eprintln!("this FFmpeg has no hevc_nvenc: only VA-API is tried");
+        // On a computer whose NVENC opens HEVC there is no refusal: NVENC was tried, which is the point.
+        match refusal_as("hevc_vaapi", true) {
+            None => assert!(has, "an encoder opened without hevc_nvenc in this FFmpeg"),
+            Some(why) => {
+                assert!(why.contains("vaapi"), "{why}");
+                if has {
+                    assert!(why.contains("hevc_nvenc"), "{why}");
+                } else {
+                    eprintln!("this FFmpeg has no hevc_nvenc: only VA-API is tried");
+                }
+            }
         }
-        let elsewhere = refusal_as("hevc_vaapi", false);
+        // No VA-API at a render node that is not there, and no NVENC off NVIDIA: refused on any computer.
+        let elsewhere = refusal_as("hevc_vaapi", false).expect("HEVC has no CPU fallback");
         assert!(!elsewhere.contains("nvenc"), "{elsewhere}");
+    }
+
+    /// A firmware framebuffer's card (simpledrm and its kin: the boot console, left as a card of its own where NVIDIA's
+    /// driver runs without modesetting) is no GPU's: it neither shows the screen luch-kms reads nor counts as another
+    /// GPU's display when no plane shows anything.
+    #[test]
+    fn a_firmware_framebuffer_is_no_gpu() {
+        let fw = |d: &str| {
+            let d = std::ffi::CString::new(d).unwrap();
+            // SAFETY: a C string.
+            unsafe { luch_kms_firmware_fb(d.as_ptr()) != 0 }
+        };
+        for d in ["simpledrm", "efidrm", "vesadrm", "ofdrm"] {
+            assert!(fw(d), "{d}");
+        }
+        for d in [
+            "nvidia-drm",
+            "i915",
+            "xe",
+            "amdgpu",
+            "nouveau",
+            "vc4",
+            "virtio_gpu",
+            "simpledrmx",
+            "",
+        ] {
+            assert!(!fw(d), "{d}");
+        }
     }
 
     /// With privileges nothing of the caller's environment stays but luch-kms' own settings, and no driver loads

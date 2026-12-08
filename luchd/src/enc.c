@@ -16,6 +16,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <time.h>
+#include "cards.h"
 #include "nvenc.h"
 
 static double now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
@@ -138,12 +139,14 @@ bad:
 /// luch-kms picks it. Its encoders are the ones `fast` mode has. Returns 0 when no card shows anything.
 int luch_display_render(char *out, size_t n) {
     const char *only = getenv("LUCH_KMS_CARD");
+    const int pass_firmware = !only && luch_gpu_card_exists(); // as luch-kms (cards.h)
     for (int i = 0; i < 8; i++) {
         char path[32];
         snprintf(path, sizeof path, "/dev/dri/card%d", i);
         if (only && i) break;
         int fd = open(only ? only : path, O_RDWR | O_CLOEXEC);
         if (fd < 0) continue;
+        if (pass_firmware && luch_card_is_firmware(fd)) { close(fd); continue; }
         drmSetClientCap(fd, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1);
         int on = 0;
         drmModePlaneRes *pr = drmModeGetPlaneResources(fd);

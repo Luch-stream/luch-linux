@@ -43,6 +43,7 @@
 #include <unistd.h>
 #include <xf86drm.h>
 #include <xf86drmMode.h>
+#include "cards.h"
 #include "nvenc.h"
 
 static int64_t mono_us(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000LL + t.tv_nsec / 1000; }
@@ -226,6 +227,15 @@ static int modifier_verdict(uint64_t mod, const uint64_t *listed, int n) {
 /// while (a driver that takes none of them would otherwise leave the receiver with no picture and no reason).
 static char import_why[384];
 
+/// Whether `why` was said already, among the last 8 different reasons (buffers that take turns, a plane's and the
+/// cursor's, each said once); remembered if not.
+static int said_before(const char *why) {
+    static char said[8][384]; static int next;
+    for (int i = 0; i < 8; i++) if (!strcmp(said[i], why)) return 1;
+    snprintf(said[next++ % 8], sizeof said[0], "%s", why);
+    return 0;
+}
+
 /// Records (and says once, not for every frame) why EGL would not take a buffer of `fourcc` with modifier `mod`.
 static void import_refused(EGLDisplay d, uint32_t fourcc, uint64_t mod, EGLint err) {
     static const char *said[] = {
@@ -244,11 +254,7 @@ static void import_refused(EGLDisplay d, uint32_t fourcc, uint64_t mod, EGLint e
              (const char *)&fourcc, (unsigned long long)mod, err, said[v], external_only ? ", external only" : "",
              can_list ? "" : "; EGL has no EGL_EXT_image_dma_buf_import_modifiers");
     // Said once, not for every frame (a cursor that never imports is tried with every picture).
-    static char last_said[sizeof import_why];
-    if (strcmp(last_said, import_why)) {
-        fprintf(stderr, "luch-kms: %s\n", import_why);
-        memcpy(last_said, import_why, sizeof last_said);
-    }
+    if (!said_before(import_why)) fprintf(stderr, "luch-kms: %s\n", import_why);
 }
 
 /// EGLImage over one layer of a DMA-BUF (up to 4 planes, one fd).
@@ -720,22 +726,23 @@ static int has_display(int fd) {
     return on;
 }
 
-/// no_screen_words for this computer's cards, and luch-kms ends with them.
-static void say_no_screen(const char *card_path) __attribute__((noreturn));
-static void say_no_screen(const char *card_path) {
+/// no_screen_words for this computer's cards (all of them, LUCH_KMS_CARD or not), and luch-kms ends with them. A
+/// firmware framebuffer's card (simpledrm: the boot console NVIDIA's driver left without modesetting) is no GPU with a
+/// display.
+static void say_no_screen(void) __attribute__((noreturn));
+static void say_no_screen(void) {
     int nvidia = 0, nvidia_connected = 0, other_connected = 0;
     char modeset[8] = "", words[384];
     for (int i = 0; i < 8; i++) {
         char probe[32];
         snprintf(probe, sizeof probe, "/dev/dri/card%d", i);
-        if (card_path && i) break;
-        int fd = open(card_path ? card_path : probe, O_RDWR | O_CLOEXEC);
+        int fd = open(probe, O_RDWR | O_CLOEXEC);
         if (fd < 0) continue;
         drmVersionPtr v = drmGetVersion(fd);
-        int nv = v && v->name && !strcmp(v->name, "nvidia-drm");
+        int nv = v && v->name && !strcmp(v->name, "nvidia-drm"), fw = v && luch_firmware_fb(v->name);
         if (v) drmFreeVersion(v);
         nvidia |= nv;
-        if (has_display(fd)) { if (nv) nvidia_connected = 1; else other_connected = 1; }
+        if (!fw && has_display(fd)) { if (nv) nvidia_connected = 1; else other_connected = 1; }
         close(fd);
     }
     FILE *m = nvidia ? fopen("/sys/module/nvidia_drm/parameters/modeset", "r") : NULL;
@@ -877,6 +884,10 @@ static int open_nvenc(const char *name, int W, int H, int FPS, int KBPS, const c
     AVDictionary *o = NULL;
     luch_nvenc_options(&o, profile);
     int r = avcodec_open2(c, codec, &o);
+    // What this FFmpeg's NVENC does not know is left in `o` (cbr_padding before FFmpeg 7.1: CBR then pads a still
+    // screen with filler bits).
+    for (const AVDictionaryEntry *e = NULL; r >= 0 && (e = av_dict_get(o, "", e, AV_DICT_IGNORE_SUFFIX));)
+        fprintf(stderr, "luch-kms: this FFmpeg's %s has no option %s\n", name, e->key);
     av_dict_free(&o);
     if (r < 0) {
         char err[128];
@@ -1006,14 +1017,17 @@ int luch_kms_main(int argc, char **argv) {
     const char *scale_env = getenv("LUCH_ASPECT");
     int scale_mode = !scale_env ? SCALE_FIT : !strcmp(scale_env, "fill") ? SCALE_FILL : !strcmp(scale_env, "stretch") ? SCALE_STRETCH : SCALE_FIT;
 
-    // The card driving a display: LUCH_KMS_CARD, or the first /dev/dri/cardN with an active plane.
+    // The card driving a display: LUCH_KMS_CARD, or the first /dev/dri/cardN with an active plane; a firmware
+    // framebuffer's (simpledrm's boot console) only where no GPU has a card.
     int card = -1; uint32_t plane = 0, crtc = 0; char probe[32];
+    const int pass_firmware = !card_path && luch_gpu_card_exists();
     for (int n = 0; n < 8 && !plane; n++) {
         if (card_path && n) break;
         snprintf(probe, sizeof probe, "/dev/dri/card%d", n);
         const char *path = card_path ? card_path : probe;
         if (card >= 0) close(card);
         if ((card = open(path, O_RDWR | O_CLOEXEC)) < 0) continue;
+        if (pass_firmware && luch_card_is_firmware(card)) continue;
         drmSetClientCap(card, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1);
         drmSetClientCap(card, DRM_CLIENT_CAP_ATOMIC, 1);
         drmModePlaneRes *pr = drmModeGetPlaneResources(card);
@@ -1021,7 +1035,7 @@ int luch_kms_main(int argc, char **argv) {
     }
     // No plane shows a framebuffer: every display is off (asleep, or the lid closed). luchd knows these words. Or NVIDIA's
     // driver has no modesetting, said so.
-    if (!plane) say_no_screen(card_path);
+    if (!plane) say_no_screen();
     // Without CAP_SYS_ADMIN the kernel gives the framebuffer's size but no handle to its buffer: nothing to read.
     {
         drmModePlane *pl = drmModeGetPlane(card, plane);
@@ -1300,6 +1314,9 @@ int luch_kms_import_attrs(int fd, uint32_t fourcc, int w, int h, uint64_t mod, i
     for (int i = 0; i < n && i < cap; i++) out[i] = (intptr_t)a[i];
     return n;
 }
+
+// Whether `driver` is a firmware framebuffer's (cards.h).
+int luch_kms_firmware_fb(const char *driver) { return luch_firmware_fb(driver); }
 
 // Whether this FFmpeg has the encoder `name`.
 int luch_kms_has_encoder(const char *name) { return avcodec_find_encoder_by_name(name) != NULL; }

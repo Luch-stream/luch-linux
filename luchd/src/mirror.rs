@@ -376,7 +376,23 @@ impl From<&str> for End {
 /// Why luch-kms' stream ended (`why`, its last words or how it stopped), as the show's end. Without CAP_SYS_ADMIN it
 /// reads no screen: the person's to set right (LUCH-2B), said with why when the file has it and the kernel ignores it.
 fn kms_end(why: String) -> End {
-    kms_end_in(why, &std::env::var("XDG_SESSION_TYPE").unwrap_or_default())
+    let var = |n: &str| std::env::var(n).unwrap_or_default();
+    kms_end_in(
+        why,
+        x11_session(
+            &var("XDG_SESSION_TYPE"),
+            &var("WAYLAND_DISPLAY"),
+            &var("DISPLAY"),
+        ),
+    )
+}
+
+/// Whether luchd runs in an X11 session, from XDG_SESSION_TYPE, WAYLAND_DISPLAY and DISPLAY. A systemd user unit often
+/// has no XDG_SESSION_TYPE (i3, Xfce, Cinnamon and MATE import only DISPLAY and XAUTHORITY), and startx leaves "tty":
+/// then a DISPLAY without a WAYLAND_DISPLAY is X11.
+fn x11_session(session_type: &str, wayland_display: &str, display: &str) -> bool {
+    session_type == "x11"
+        || (session_type != "wayland" && wayland_display.is_empty() && !display.is_empty())
 }
 
 /// luch-kms' note when no plane shows a picture and NVIDIA's card has a display (kms.c no_screen_words): a screen that
@@ -384,10 +400,10 @@ fn kms_end(why: String) -> End {
 const KMS_NVIDIA_NO_PLANE: &str =
     "(NVIDIA: under X11 NVIDIA's X driver shows the screen without KMS)";
 
-/// kms_end in a session of `session_type` (XDG_SESSION_TYPE): under X11 luch-kms' NVIDIA note is NVIDIA's X driver, the
-/// person's to choose around, said, and no quiet screen that is off.
-fn kms_end_in(why: String, session_type: &str) -> End {
-    if why.contains(KMS_NVIDIA_NO_PLANE) && session_type == "x11" {
+/// kms_end in an X11 session (`x11`) or another: under X11 luch-kms' NVIDIA note is NVIDIA's X driver, the person's to
+/// choose around, said, and no quiet screen that is off.
+fn kms_end_in(why: String, x11: bool) -> End {
+    if why.contains(KMS_NVIDIA_NO_PLANE) && x11 {
         return End::Outcome(
             "the fast mode cannot read this screen: under X11 NVIDIA's own X driver shows it without the kernel's \
              modesetting, which is what the fast mode reads. Choose another mode, or a Wayland session"
@@ -5923,6 +5939,31 @@ mod tests {
         assert_eq!(r.err(), Some(PORTAL_STOPPED));
     }
 
+    /// X11 is told by XDG_SESSION_TYPE, and where a user unit lacks it (i3, Xfce, Cinnamon, MATE) or startx left
+    /// "tty", by a DISPLAY without a WAYLAND_DISPLAY.
+    #[test]
+    fn an_x11_session_is_told_without_xdg_session_type() {
+        assert!(x11_session("x11", "", ":0"));
+        assert!(x11_session("x11", "", ""));
+        assert!(x11_session("", "", ":0"), "a user unit with DISPLAY only");
+        assert!(x11_session("tty", "", ":0"), "startx");
+        assert!(
+            !x11_session("wayland", "wayland-0", ":0"),
+            "Xwayland's DISPLAY is no X11 session"
+        );
+        assert!(!x11_session("", "wayland-0", ":0"));
+        assert!(!x11_session("tty", "", ""), "a console");
+        assert!(!x11_session("", "", ""));
+    }
+
+    /// luch-kms' note that NVIDIA's card has a display and no plane, as kms.c writes it: the words luchd looks for.
+    #[test]
+    fn luch_kms_says_the_nvidia_note_luchd_looks_for() {
+        let kms = include_str!("../../luch-kms/src/kms.c");
+        assert!(kms.contains(KMS_NVIDIA_NO_PLANE), "{KMS_NVIDIA_NO_PLANE}");
+        assert!(kms.contains(&format!("#define SCREEN_OFF_WORDS \"{SCREEN_OFF}")));
+    }
+
     #[test]
     fn a_luch_kms_without_its_permission_is_said_before_the_show() {
         let f = std::env::temp_dir().join(format!("luch-kms-nocap-{}", uuid::Uuid::new_v4()));
@@ -5966,13 +6007,13 @@ mod tests {
         // NVIDIA's card with a display and no plane: under X11 NVIDIA's X driver, told; under Wayland a screen off.
         let nvidia = "luch-kms: the screen is off or asleep: no display shows a picture now \
                       (NVIDIA: under X11 NVIDIA's X driver shows the screen without KMS)";
-        let x11 = kms_end_in(nvidia.into(), "x11");
+        let x11 = kms_end_in(nvidia.into(), true);
         check(
             x11.is_outcome() && !quiet_end(x11.text()) && x11.text().contains("X11"),
             "NVIDIA under X11: said, not quiet",
         );
         check(
-            quiet_end(kms_end_in(nvidia.into(), "wayland").text()),
+            quiet_end(kms_end_in(nvidia.into(), false).text()),
             "NVIDIA under Wayland: the screen is off",
         );
         // A dead helper is still a failure.
