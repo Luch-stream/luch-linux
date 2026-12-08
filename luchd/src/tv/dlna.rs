@@ -722,9 +722,12 @@ mod tests {
     #[tokio::test]
     async fn a_slow_mute_keeps_the_volume() {
         let d = renderer(std::time::Duration::from_secs(5)).await;
-        let within = std::time::Duration::from_millis(400);
+        let (within, http) = (
+            std::time::Duration::from_millis(400),
+            reqwest::Client::new(),
+        );
         let t = std::time::Instant::now();
-        let got = levels(&d, &reqwest::Client::new(), within).await;
+        let got = levels(&d, &http, within).await;
         assert_eq!(got, Some(("35".to_string(), None)));
         assert!(
             t.elapsed() < within + std::time::Duration::from_millis(300),
