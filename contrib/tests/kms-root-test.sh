@@ -73,5 +73,24 @@ check "and the password is asked for root's copy" grep -qx "LUCH_SETCAP=$K" /tmp
 echo "the home folder"
 check "the capability is never on a file the user owns" sh -c "! getcap -r $H 2>/dev/null | grep -q cap_sys_admin"
 
+echo "what root's step takes from its arguments (the menus hand it luchd's setcap_from, which the user can set)"
+sudo_on
+sed -n "s/^KMS_ROOT_SH='\(.*\)'\$/\1/p" /src/install.sh >/tmp/ks.sh; chmod 644 /tmp/ks.sh
+# root's step as the menus run it: through sudo, as u (a script, so that check's sh -c can run it)
+printf '#!/bin/sh\nsu - u -c "sudo sh /tmp/ks.sh $*" >/dev/null 2>&1\n' >/usr/local/bin/ks; chmod 755 /usr/local/bin/ks
+as_u "printf '#!/bin/sh\necho mine\n' >$H/k; chmod 755 $H/k"
+check "the user's own plain file is taken" sh -c "ks $H/k $K setcap && [ \"\$($K)\" = mine ] && getcap $K | grep -q cap_sys_admin"
+as_u "ln -sf /etc/shadow $H/k-link"
+check "a link to /etc/shadow is refused" sh -c "! ks $H/k-link $K setcap"
+check "and root's copy is still the user's file, not /etc/shadow" sh -c "[ \"\$($K)\" = mine ] && ! cmp -s /etc/shadow $K"
+check "a file of root's is refused" sh -c "! ks /etc/shadow $K setcap"
+id v >/dev/null 2>&1 || useradd -m -s /bin/sh v
+printf '#!/bin/sh\necho v\n' >/home/v/k; chown v: /home/v/k; chmod 755 /home/v/k /home/v
+check "another user's file is refused" sh -c "! ks /home/v/k $K setcap && [ \"\$($K)\" = mine ]"
+check "root's copy goes nowhere else" sh -c "! ks $H/k /etc/luch-kms setcap && [ ! -e /etc/luch-kms ]"
+as_u "printf '#!/bin/sh\ntouch /pwned\n' >$H/setcap; chmod 755 $H/setcap"
+check "no program of the user's runs as setcap" sh -c "! ks $H/k $K $H/setcap && [ ! -e /pwned ]"
+sudo_off
+
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ]

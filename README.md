@@ -176,7 +176,10 @@ processes (Sunshine's KMS capture needs the same). It is given to the tiny `luch
 root owns (`/usr/local/libexec/luch`, or `/var/lib/luch-kms` where `/usr` is read-only): never `setcap` a `luch-kms` in
 your home folder. The owner of a file can rewrite it in place (through a shared mapping) and the kernel keeps the
 capability, so on your own copy any program running as you would get `CAP_SYS_ADMIN`. Luch up to 0.6.2 did exactly
-that; its next update moves the capability to root's copy (the menu asks for the password once).
+that; its next update moves the capability to root's copy (the menu asks for the password once). Root's copy is made
+from your copy as it is at the moment you give the password (install.sh, an update, or *Allow the fast mode again*):
+only from a plain file of yours (not a link), only into one of those two folders, so give the password only to a Luch
+you installed yourself.
 
 ## Use
 

@@ -289,8 +289,10 @@ if have findmnt; then
 fi
 # What root runs to make its copy: the user's file is read once, into a new file in root's folder, which gets the
 # capability before it takes the old one's place (a running luch-kms keeps its own). The same lines as the menus'
-# "Allow the fast mode again" (luchd's Update: setcap, setcap_from).
-KMS_ROOT_SH='set -e; umask 022; install -d -o root -g root -m 0755 "${2%/*}"; install -o root -g root -m 0755 "$1" "$2.new"; "$3" cap_sys_admin+ep "$2.new"; mv -f "$2.new" "$2"'
+# "Allow the fast mode again" (luchd's Update: setcap, setcap_from). Root's copy is whatever that file holds when the
+# password is given, so it is taken only from a plain file of the user who asked (no link: checked on the file opened),
+# only to one of root's two places, and the capability is given by setcap only.
+KMS_ROOT_SH='set -e; umask 022; case $2 in /usr/local/libexec/luch/luch-kms|/var/lib/luch-kms/luch-kms) ;; *) echo "luch: not a place for luch-kms: $2" >&2; exit 2;; esac; case $3 in setcap|/usr/sbin/setcap|/sbin/setcap|/usr/bin/setcap|/bin/setcap) ;; *) echo "luch: not setcap: $3" >&2; exit 2;; esac; [ -f "$1" ] && [ ! -L "$1" ] || { echo "luch: not a plain file: $1" >&2; exit 2; }; exec 3<"$1"; u=$(stat -L -c %u /dev/fd/3); [ -f /dev/fd/3 ] && [ ! -L "$1" ] && [ "$(stat -L -c %d:%i /dev/fd/3)" = "$(stat -c %d:%i -- "$1")" ] && [ "$u" != 0 ] && [ "$u" = "${PKEXEC_UID:-${SUDO_UID:-$u}}" ] || { echo "luch: $1 is not a file of the user who asked" >&2; exit 2; }; install -d -o root -g root -m 0755 "${2%/*}"; rm -f "$2.new"; cat <&3 >"$2.new"; chown root:root "$2.new"; chmod 0755 "$2.new"; "$3" cap_sys_admin+ep "$2.new"; mv -f "$2.new" "$2"'
 kms_root() { root sh -c "$KMS_ROOT_SH" sh "$KMS_USER" "$KMS" setcap; }
 kms_root_quiet() { root_quiet sh -c "$KMS_ROOT_SH" sh "$KMS_USER" "$KMS" setcap; }
 has_cap() { # file: whether it already has its capability
