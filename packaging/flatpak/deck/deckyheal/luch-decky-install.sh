@@ -1,47 +1,36 @@
 #!/bin/bash
-# Installs or updates Decky Loader from the first source that answers: the ALS mirror, then GitHub, or the other way
-# round (LUCH_DECKY_ORDER="github als"). Run as root; LUCH_USER is the Deck user.
-#   luch-decky-install.sh latest    print the latest release tag from the first source that answers
+# Installs or updates Decky Loader from its GitHub release. Run as root; LUCH_USER is the Deck user.
+#   luch-decky-install.sh latest    print the latest release tag
 #   luch-decky-install.sh           install it (PluginLoader, version file, systemd unit) and start the loader
+# Root runs PluginLoader, so it comes only from Decky's own release on GitHub, with the SHA-256 GitHub publishes for it
+# in the same answer. There is no mirror: a mirror's release list could name any tag, binary and digest.
 set -u
-ORDER=${LUCH_DECKY_ORDER:-"als github"}
-ALS=${LUCH_DECKY_ALS:-https://altlinux.space/plafonlinux/decky-loader}
+REPO=SteamDeckHomebrew/decky-loader
 case "$(uname -m)" in aarch64 | arm64) ASSET=PluginLoader-arm64 ;; *) ASSET=PluginLoader ;; esac
 say() { echo "luch-decky: $*" >&2; }
 
 CURL="curl -fsSL --proto =https --proto-redir =https"
 hex64() { case $1 in *[!0-9a-f]*) return 1 ;; esac; [ ${#1} = 64 ]; }
+# A release tag as Decky names them (v3.1.0, v3.1.0-pre1): nothing that could become a path in a URL.
+tag_ok() { [[ $1 =~ ^v[0-9][0-9A-Za-z.+-]*$ ]] && [ ${#1} -le 40 ]; }
 
-# release <source> -> "tag url sha256", from the release list of that source; the SHA-256 is the asset's digest as the
-# source publishes it (GitHub does), "-" when it gives none
+# release -> "tag url sha256": the newest stable release with this asset, the URL GitHub serves it from, and the
+# SHA-256 GitHub publishes for it. Anything else (another tag shape, a URL off Decky's releases, no digest) is no release.
 release() {
-    local api
-    case $1 in
-        als) api="${ALS/\/\/altlinux.space\//\/\/altlinux.space\/api\/v1\/repos\/}/releases?limit=10" ;;
-        github) api=https://api.github.com/repos/SteamDeckHomebrew/decky-loader/releases ;;
-    esac
-    local j; j=$($CURL -m 15 "$api") || return 1
-    python3 -I -c '
-import json, sys
+    $CURL --max-filesize 4194304 -m 15 "https://api.github.com/repos/$REPO/releases" | head -c 4194304 | python3 -I -c '
+import json, re, sys
+asset, repo = sys.argv[1], sys.argv[2]
 for r in json.load(sys.stdin):
     if r.get("prerelease") or r.get("draft"): continue
+    tag = r.get("tag_name", "")
     for a in r.get("assets", []):
-        if a["name"] == sys.argv[1]:
-            d = a.get("digest") or ""
-            print(r["tag_name"], a["browser_download_url"], d[7:] if d.startswith("sha256:") else "-"); sys.exit(0)
-sys.exit(1)' "$ASSET" <<< "$j"
-}
-# gh_digest TAG -> the SHA-256 GitHub publishes for this asset of Decky's release TAG (for a mirror that gives none)
-gh_digest() {
-    $CURL -m 15 "https://api.github.com/repos/SteamDeckHomebrew/decky-loader/releases/tags/$1" | python3 -I -c '
-import json, sys
-j = json.load(sys.stdin)
-for r in (j if isinstance(j, list) else [j]):
-    if r.get("tag_name") != sys.argv[2]: continue
-    for a in r.get("assets", []):
-        if a["name"] == sys.argv[1] and str(a.get("digest", "")).startswith("sha256:"):
-            print(a["digest"][7:]); sys.exit(0)
-sys.exit(1)' "$ASSET" "$1"
+        if a.get("name") != asset: continue
+        url, d = a.get("browser_download_url", ""), str(a.get("digest") or "")
+        if not (re.fullmatch(r"v[0-9][0-9A-Za-z.+-]{0,39}", tag) and re.fullmatch(r"sha256:[0-9a-f]{64}", d)
+                and url == f"https://github.com/{repo}/releases/download/{tag}/{asset}"):
+            sys.exit(1)
+        print(tag, url, d[7:]); sys.exit(0)
+sys.exit(1)' "$ASSET" "$REPO"
 }
 
 # Decky's release unit, as Decky publishes it (dist/plugin_loader-release.service), written from here: never downloaded
@@ -70,40 +59,41 @@ UNIT
 # put in its way.
 as_user() { runuser -u "$LUCH_USER" -- "$@"; }
 
-for src in $ORDER; do
-    rel=$(release "$src") || { say "$src: no release found, trying the next source"; continue; }
-    read -r tag url sha <<<"$rel"
-    [ "${1:-}" = latest ] && { echo "$tag"; exit 0; }
+rel=$(release) || { say "no Decky Loader release with a published SHA-256 found on GitHub"; exit 1; }
+read -r tag url sha <<<"$rel"
+tag_ok "$tag" && hex64 "$sha" || { say "not a release: $rel"; exit 1; }
+[ "${1:-}" = latest ] && { echo "$tag"; exit 0; }
 
-    HOME_DIR=$(getent passwd "$LUCH_USER" | cut -d: -f6); HB=$HOME_DIR/homebrew
-    tmp=$(mktemp -d)
-    say "$src: downloading Decky Loader $tag"
-    # Root runs this binary: only with the SHA-256 Decky's release publishes for it (GitHub's, for a mirror without one).
-    hex64 "$sha" || sha=$(gh_digest "$tag") || sha=
-    hex64 "$sha" || { say "$src: no SHA-256 published for Decky Loader $tag, not installed"; rm -rf "$tmp"; continue; }
-    $CURL -m 300 -o "$tmp/PluginLoader" "$url" || { say "$src: download failed, trying the next source"; rm -rf "$tmp"; continue; }
-    got=$(sha256sum <"$tmp/PluginLoader" | cut -d' ' -f1)
-    [ "$got" = "$sha" ] || { say "$src: Decky Loader $tag does not match its SHA-256, trying the next source"; rm -rf "$tmp"; continue; }
-    unit_template >"$tmp/unit"
+HOME_DIR=$(getent passwd "$LUCH_USER" | cut -d: -f6); HB=$HOME_DIR/homebrew
+# No downgrade: a release older than the Loader there is not installed (the version file is the user's: only a tag of
+# Decky's shape is taken from it).
+have=$(head -c 64 "$HB/services/.loader.version" 2>/dev/null | head -n1)
+if tag_ok "$have" && [ "$have" != "$tag" ] && [ "$(printf '%s\n%s\n' "$have" "$tag" | sort -V | tail -n1)" = "$have" ]; then
+    say "Decky Loader $have is newer than the release $tag: not replaced"; exit 1
+fi
+tmp=$(mktemp -d) || { say "cannot make a temporary folder"; exit 1; }
+say "downloading Decky Loader $tag"
+$CURL --max-filesize 268435456 -m 300 -o "$tmp/PluginLoader" "$url" || { say "download failed"; rm -rf "$tmp"; exit 1; }
+got=$(sha256sum <"$tmp/PluginLoader" | cut -d' ' -f1)
+[ "$got" = "$sha" ] || { say "Decky Loader $tag does not match the SHA-256 GitHub publishes: not installed"; rm -rf "$tmp"; exit 1; }
+unit_template >"$tmp/unit"
 
-    systemctl stop plugin_loader 2>/dev/null
-    # The layout Decky's own installer leaves: ~/homebrew and its folders the user's. Everything there is done as the
-    # user, the binary too: root removing or writing by a path in the home folder would follow a link the user put in
-    # its way. (The user can replace the binary in their own folder either way: that is Decky Loader's design.)
-    as_user mkdir -p "$HB/plugins" || { say "cannot make $HB"; rm -rf "$tmp"; exit 1; }
-    if [ -L "$HB" ] || [ -L "$HB/services" ]; then say "$HB/services is a link: not touched"; rm -rf "$tmp"; exit 1; fi
-    # What the user cannot remove (a folder root made there) is moved aside, by the user, not removed by root.
-    as_user rm -rf "$HB/services" 2>/dev/null || as_user mv -T "$HB/services" "$HB/services.old.$$" ||
-        { say "cannot clear $HB/services"; rm -rf "$tmp"; exit 1; }
-    as_user mkdir -p "$HB/services/.systemd" || { say "cannot make $HB/services"; rm -rf "$tmp"; exit 1; }
-    chmod 755 "$tmp"; chmod 644 "$tmp/PluginLoader"
-    as_user install -m755 "$tmp/PluginLoader" "$HB/services/PluginLoader" || { say "cannot write $HB/services"; rm -rf "$tmp"; exit 1; }
-    printf '%s\n' "$tag" | as_user tee "$HB/services/.loader.version" >/dev/null
-    sed "s|\${HOMEBREW_FOLDER}|$HB|" "$tmp/unit" > /etc/systemd/system/plugin_loader.service
-    as_user tee "$HB/services/.systemd/plugin_loader-release.service" < "$tmp/unit" >/dev/null
-    as_user touch "$HOME_DIR/.steam/steam/.cef-enable-remote-debugging" 2>/dev/null
-    rm -rf "$tmp"
-    systemctl daemon-reload; systemctl enable plugin_loader; systemctl start plugin_loader
-    say "Decky Loader $tag installed from $src"; exit 0
-done
-say "no source answered (tried: $ORDER)"; exit 1
+systemctl stop plugin_loader 2>/dev/null
+# The layout Decky's own installer leaves: ~/homebrew and its folders the user's. Everything there is done as the
+# user, the binary too: root removing or writing by a path in the home folder would follow a link the user put in
+# its way. (The user can replace the binary in their own folder either way: that is Decky Loader's design.)
+as_user mkdir -p "$HB/plugins" || { say "cannot make $HB"; rm -rf "$tmp"; exit 1; }
+if [ -L "$HB" ] || [ -L "$HB/services" ]; then say "$HB/services is a link: not touched"; rm -rf "$tmp"; exit 1; fi
+# What the user cannot remove (a folder root made there) is moved aside, by the user, not removed by root.
+as_user rm -rf "$HB/services" 2>/dev/null || as_user mv -T "$HB/services" "$HB/services.old.$$" ||
+    { say "cannot clear $HB/services"; rm -rf "$tmp"; exit 1; }
+as_user mkdir -p "$HB/services/.systemd" || { say "cannot make $HB/services"; rm -rf "$tmp"; exit 1; }
+chmod 755 "$tmp"; chmod 644 "$tmp/PluginLoader"
+as_user install -m755 "$tmp/PluginLoader" "$HB/services/PluginLoader" || { say "cannot write $HB/services"; rm -rf "$tmp"; exit 1; }
+printf '%s\n' "$tag" | as_user tee "$HB/services/.loader.version" >/dev/null
+sed "s|\${HOMEBREW_FOLDER}|$HB|" "$tmp/unit" > /etc/systemd/system/plugin_loader.service
+as_user tee "$HB/services/.systemd/plugin_loader-release.service" < "$tmp/unit" >/dev/null
+as_user touch "$HOME_DIR/.steam/steam/.cef-enable-remote-debugging" 2>/dev/null
+rm -rf "$tmp"
+systemctl daemon-reload; systemctl enable plugin_loader; systemctl start plugin_loader
+say "Decky Loader $tag installed"
