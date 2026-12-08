@@ -157,6 +157,9 @@ fn capabilities(prefer_pcm: bool) -> Value {
         "modes": ["mirror", "audio"],
         "hw": {"video": video, "audio": sound, "audio_red": true,
                "display": {"type": "desktop"}},
+        // A nominal figure, not a measurement (luchd shows it only with the `audio_lag` limit): on a good network the
+        // playout holds a packet 12 to 14 ms (p50; p99 15 to 17, docs/audio.md), the sound card's buffer about 10 more.
+        // The stats' audio_latency_ms is the one measured. (The Windows receiver says 30.)
         "limits": {"audio_latency_ms": 25, "limits": []},
         "bench": bench,
     })
