@@ -1711,7 +1711,23 @@ async fn a_photo_the_tv_ends_at_once_is_shown_again_after_a_cast_launch_wakes_it
         .unwrap_or_else(|e| panic!("{e}"));
     let mut seen = Vec::new();
     wait_for(&mut states, "playing", &mut seen).await;
-    tokio::time::sleep(Duration::from_millis(2500)).await;
+    // Ended at its first /feedback, woken (the Cast app launched and stopped, then castv2::wake's 2 s for the TV to
+    // close it), and linked again: the second RECORD. Waited for, not timed: the wake alone takes 2 s, and a busy or
+    // unoptimised test machine more than the half second left of a fixed 2.5 s.
+    let records = || {
+        f.log
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .filter(|r| r.starts_with("RECORD"))
+            .count()
+    };
+    let until = Instant::now() + Duration::from_secs(20);
+    while records() < 2 && Instant::now() < until {
+        assert_ne!(s.state()["state"], "stopped", "{seen:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     assert_ne!(s.state()["state"], "stopped", "{seen:?}");
     {
         // Launched and stopped again: nothing of Cast stays on the TV.

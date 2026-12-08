@@ -1053,6 +1053,15 @@ mod tests {
         made.sort();
         assert_eq!(made, [0, 1, 2, 3], "each once");
         assert!(s.ready(5).await.is_err());
+        // The work ahead holds the slides until it ends: its last picture is on disk before it lets go, and on this
+        // test's single thread it lets go only when next polled. Then the show is the only holder.
+        for _ in 0..100 {
+            if Arc::strong_count(&s) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(Arc::strong_count(&s), 1, "the work ahead is done");
         let dir = s.path(0).parent().unwrap().to_path_buf();
         drop(s);
         assert!(!dir.exists(), "gone with the show");
