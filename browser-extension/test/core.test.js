@@ -289,3 +289,20 @@ test("a state that came after the re-cast was sent, before the host's answer, is
   assert.equal(playing.state, null);
   assert.equal(playing.at, 1000);
 });
+
+test("a state the TV sends only on a change, come since the re-cast was sent, is the new cast's and stays", () => {
+  const v = {};
+  // A cast that starts paused: the TV says so once (media_state goes on every change, and periodically only while
+  // playing), so nothing follows for the 10 s check to see.
+  for (const state of [{ state: "paused", pos: 0 }, { state: "loading" }]) {
+    const cast = { video: v, state, at: 900 };
+    assert.equal(c.castAnswered(cast, v, 1000, 800), "rearm");
+    assert.equal(cast.state, state, state.state);
+    assert.equal(cast.at, 900);
+    assert.equal(c.screenNote(cast.state, c.SCREEN_WAIT_MS, "en"), null, "no false 'did not open the player'");
+  }
+  // The same state come before the re-cast was sent is the last episode's.
+  const old = { video: v, state: { state: "paused", pos: 40 }, at: 700 };
+  assert.equal(c.castAnswered(old, v, 1000, 800), "rearm");
+  assert.equal(old.state, null);
+});
