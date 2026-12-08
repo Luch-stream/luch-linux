@@ -198,10 +198,8 @@ pub async fn refresh(
                         .ok()
                         .and_then(Result::ok)
                         .map(Got::Cast),
-                    Ask::Dlna(d) => tokio::time::timeout(WITHIN, tv::dlna::levels(&d, http))
+                    Ask::Dlna(d) => tv::dlna::levels(&d, http, WITHIN)
                         .await
-                        .ok()
-                        .flatten()
                         .map(|(volume, mute)| Got::Dlna(volume, mute)),
                 };
                 (id, got)
@@ -312,7 +310,11 @@ mod tests {
         s.levels.insert("cast".into(), cast);
         let ways = [way(tv::Kind::Luch, "luch"), way(tv::Kind::Cast, "cast")];
         assert_eq!(of_row(&s, &ways).unwrap()["text"], "🔊 35%");
-        assert_eq!(of_row(&s, &ways[..1]), None, "a full battery alone shows nothing");
+        assert_eq!(
+            of_row(&s, &ways[..1]),
+            None,
+            "a full battery alone shows nothing"
+        );
     }
 
     #[test]

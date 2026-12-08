@@ -507,8 +507,14 @@ async fn command(av: &Soap, c: &Value, seen: &Seen) -> Result<Value, String> {
 }
 
 /// A renderer's RenderingControl answers for its levels (PROTOCOL.md 4e): GetVolume's `CurrentVolume`, and GetMute's
-/// `CurrentMute` when it can tell it. None without RenderingControl or a volume.
-pub async fn levels(d: &Device, http: &reqwest::Client) -> Option<(String, Option<String>)> {
+/// `CurrentMute` when it can tell it. None without RenderingControl or a volume `within` the query's time. The mute is
+/// asked in what is left of it (at least 0.1 s, as the Mac does), and a mute that does not come in time is only the
+/// mute not told: the volume read stays.
+pub async fn levels(
+    d: &Device,
+    http: &reqwest::Client,
+    within: std::time::Duration,
+) -> Option<(String, Option<String>)> {
     let Control::Dlna {
         rendering: Some((url, ty)),
         ..
@@ -516,12 +522,17 @@ pub async fn levels(d: &Device, http: &reqwest::Client) -> Option<(String, Optio
     else {
         return None;
     };
+    let start = std::time::Instant::now();
     let rc = Soap::new(http, url, ty);
     let master = [("InstanceID", "0"), ("Channel", "Master")];
-    let level = xml::text(&rc.call("GetVolume", &master).await.ok()?, "CurrentVolume")?;
-    let muted = match rc.call("GetMute", &master).await {
-        Ok(m) => xml::text(&m, "CurrentMute"),
-        Err(_) => None,
+    let volume = tokio::time::timeout(within, rc.call("GetVolume", &master));
+    let level = xml::text(&volume.await.ok()?.ok()?, "CurrentVolume")?;
+    let left = within
+        .saturating_sub(start.elapsed())
+        .max(std::time::Duration::from_millis(100));
+    let muted = match tokio::time::timeout(left, rc.call("GetMute", &master)).await {
+        Ok(Ok(m)) => xml::text(&m, "CurrentMute"),
+        _ => None,
     };
     Some((level, muted))
 }
@@ -634,6 +645,91 @@ mod tests {
         });
         assert!(
             song.contains("object.item.audioItem.musicTrack") && song.contains("audio/mpeg:*\"")
+        );
+    }
+
+    /// A RenderingControl that answers GetVolume at once and GetMute after `mute_after`.
+    async fn renderer(mute_after: std::time::Duration) -> Device {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = l.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    // The whole request, envelope and all, before the answer.
+                    while !String::from_utf8_lossy(&req).contains("</s:Envelope>") {
+                        match s.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => req.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&req).to_string();
+                    let body = if req.contains("#GetMute") {
+                        tokio::time::sleep(mute_after).await;
+                        "<CurrentMute>1</CurrentMute>"
+                    } else {
+                        "<CurrentVolume>35</CurrentVolume>"
+                    };
+                    let body = format!("<s:Envelope><s:Body>{body}</s:Body></s:Envelope>");
+                    let _ = s
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                });
+            }
+        });
+        Device {
+            id: "dlna:uuid:slow".into(),
+            kind: super::super::Kind::Dlna,
+            name: "Living room TV".into(),
+            model: String::new(),
+            address: at.ip(),
+            port: at.port(),
+            ifname: String::new(),
+            control: Control::Dlna {
+                av_transport: format!("http://{at}/av"),
+                av_type: "urn:schemas-upnp-org:service:AVTransport:1".into(),
+                rendering: Some((
+                    format!("http://{at}/rc"),
+                    "urn:schemas-upnp-org:service:RenderingControl:1".into(),
+                )),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn levels_read_the_volume_and_the_mute() {
+        let d = renderer(std::time::Duration::ZERO).await;
+        let got = levels(
+            &d,
+            &reqwest::Client::new(),
+            std::time::Duration::from_millis(1500),
+        )
+        .await;
+        assert_eq!(got, Some(("35".to_string(), Some("1".to_string()))));
+    }
+
+    /// A TV slow to tell its mute keeps the volume it told (the Mac does the same): the mute is asked in what is left
+    /// of the 1.5 s, and only the mute is given up.
+    #[tokio::test]
+    async fn a_slow_mute_keeps_the_volume() {
+        let d = renderer(std::time::Duration::from_secs(5)).await;
+        let within = std::time::Duration::from_millis(400);
+        let t = std::time::Instant::now();
+        let got = levels(&d, &reqwest::Client::new(), within).await;
+        assert_eq!(got, Some(("35".to_string(), None)));
+        assert!(
+            t.elapsed() < within + std::time::Duration::from_millis(300),
+            "{:?}",
+            t.elapsed()
         );
     }
 
