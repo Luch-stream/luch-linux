@@ -124,8 +124,9 @@ struct State {
     nav_waits: nav::Waits,
     /// Receivers that answered media_nav with "unknown" (older ones): no more of it.
     no_nav: std::collections::HashSet<String>,
-    /// Who cast to each receiver last (its D-Bus unique name): the receiver's MediaGo goes to it alone.
-    casters: HashMap<String, String>,
+    /// Who cast to each receiver last, under which id (nav.rs): its MediaGo goes to that caller alone, and only that
+    /// caller's SetNav and NavFailed count.
+    casters: nav::Casters,
     /// Receivers asking for pairing: where the code typed here goes, and the state for Pairing (JSON).
     codes: HashMap<String, mpsc::Sender<CodeTyped>>,
     pairing: HashMap<String, Value>,
@@ -1534,27 +1535,51 @@ impl Luch {
 
     /// The previous and next episode of what a receiver plays for us, from the page (PROTOCOL.md 4b, "Episodes"):
     /// `nav` is JSON, an object or null (no offer). Sent as `media_nav` to a Luch receiver; others have no use for it.
-    async fn set_nav(&self, id: String, nav: String) -> fdo::Result<()> {
+    /// Taken only from the receiver's caster (`Cast`'s caller), under the id it cast to.
+    async fn set_nav(
+        &self,
+        id: String,
+        nav: String,
+        #[zbus(header)] hdr: zbus::message::Header<'_>,
+    ) -> fdo::Result<()> {
         let v = nav::parse(&nav).map_err(fdo::Error::InvalidArgs)?;
-        {
+        let sender = hdr.sender().map(|s| s.to_string());
+        let id = {
             let s = self.st.lock().await;
+            if !s.casters.may(&id, sender.as_deref()) {
+                return Err(fdo::Error::AccessDenied("another sender cast there".into()));
+            }
+            let id = s.casters.conn_of(&id);
             if !s.conns.contains_key(&id) || s.no_nav.contains(&id) {
                 return Ok(());
             }
-        }
+            id
+        };
         self.send_to(&id, nav::media_nav(v)).await
     }
 
     /// The page could not switch to the episode a receiver's `media_go` asked for: the receiver hears `nav_failed`.
-    async fn nav_failed(&self, id: String, detail: String) -> fdo::Result<()> {
-        let connected = {
+    async fn nav_failed(
+        &self,
+        id: String,
+        detail: String,
+        #[zbus(header)] hdr: zbus::message::Header<'_>,
+    ) -> fdo::Result<()> {
+        let sender = hdr.sender().map(|s| s.to_string());
+        let (id, connected) = {
             let mut s = self.st.lock().await;
+            if !s.casters.may(&id, sender.as_deref()) {
+                return Err(fdo::Error::AccessDenied("another sender cast there".into()));
+            }
+            let id = s.casters.conn_of(&id);
             s.nav_waits.answered(&id);
-            s.conns.contains_key(&id)
+            let connected = s.conns.contains_key(&id);
+            (id, connected)
         };
         if !connected {
             return Ok(());
         }
+        let detail: String = nav::line(&detail).chars().take(300).collect();
         self.send_to(&id, nav::failed(&detail)).await
     }
 
@@ -1593,6 +1618,11 @@ impl Luch {
         id: String,
         #[zbus(connection)] conn: &Connection,
     ) -> fdo::Result<()> {
+        {
+            let mut s = self.st.lock().await;
+            let c = s.casters.conn_of(&id);
+            s.casters.stop(&c);
+        }
         if let Some(r) = self.tvs.stop(&id).await {
             if let (Some(srv), Some(d)) = (FILES.get(), self.tvs.device(&id)) {
                 srv.forget(d.address);
@@ -2054,7 +2084,9 @@ impl Luch {
         conn: &Connection,
         caller: Option<String>,
     ) -> fdo::Result<String> {
+        let asked = id.clone();
         let o = cast::Options::parse(&options).map_err(fdo::Error::InvalidArgs)?;
+        let with_nav = o.nav.is_some();
         let forced = match o.transport.as_deref() {
             None | Some("") | Some("auto") => None,
             Some(t) => Some(tv::Kind::parse(t).ok_or_else(|| {
@@ -2179,13 +2211,16 @@ impl Luch {
         .map_err(|_| fdo::Error::Failed("the receiver did not answer".into()))?;
         answer.map_err(fdo::Error::Failed)?;
         // The other episode a media_go asked for, if it was one: answered. Its next MediaGo goes to this caller.
-        {
+        let other = {
             let mut s = self.st.lock().await;
             s.nav_waits.answered(&id);
-            match caller {
-                Some(c) => s.casters.insert(id.clone(), c),
-                None => s.casters.remove(&id),
-            };
+            let before = s.casters.go_to(&id).and_then(|(_, who)| who);
+            s.casters.cast(&id, &asked, caller.as_deref());
+            before.is_some() && before != caller && !s.no_nav.contains(&id)
+        };
+        // Another sender's cast without episodes: the TV drops the last one's buttons.
+        if other && !with_nav {
+            let _ = self.send_to(&id, nav::media_nav(Value::Null)).await;
         }
         Ok(kind)
     }
@@ -3666,18 +3701,32 @@ async fn run_channel(
                     "media_go" => {
                         // The receiver asks for another episode (PROTOCOL.md 4b, "Episodes"): to the browser.
                         if let Some(to) = nav::to_of(&v) {
-                            let (n, caster) = {
+                            let (n, to_whom) = {
                                 let mut s = st.lock().await;
-                                (s.nav_waits.asked(&id), s.casters.get(&id).cloned())
+                                (s.nav_waits.asked(&id), s.casters.go_to(&id))
                             };
-                            // To whoever cast there (another browser's host would not know the page); everyone
-                            // when the caller is not known.
+                            // To whoever cast there, under the id it cast to (a TV's row); another browser's host
+                            // would not know the page. Everyone when the caller is not known or has left the bus.
+                            let (as_id, mut caller) = to_whom.unwrap_or_else(|| (id.clone(), None));
+                            if let Some(c) = caller.clone() {
+                                let here = match zbus::fdo::DBusProxy::new(&conn).await {
+                                    Ok(d) => match zbus::names::BusName::try_from(c.as_str()) {
+                                        Ok(name) => d.name_has_owner(name).await.unwrap_or(true),
+                                        Err(_) => false,
+                                    },
+                                    Err(_) => true,
+                                };
+                                if !here {
+                                    st.lock().await.casters.gone(&c);
+                                    caller = None;
+                                }
+                            }
                             if let Ok(e) = SignalEmitter::new(&conn, p::DBUS_PATH) {
-                                let e = match caster.as_deref().map(zbus::names::BusName::try_from) {
+                                let e = match caller.as_deref().map(zbus::names::BusName::try_from) {
                                     Some(Ok(name)) => e.set_destination(name),
                                     _ => e,
                                 };
-                                let _ = Luch::media_go(&e, &id, to).await;
+                                let _ = Luch::media_go(&e, &as_id, to).await;
                             }
                             let (st, id) = (st.clone(), id.clone());
                             tokio::spawn(async move {
@@ -3750,6 +3799,7 @@ async fn run_channel(
     {
         let mut s = st.lock().await;
         s.conns.remove(&id);
+        s.casters.stop(&id);
         s.playing.remove(&id);
         s.stills.remove(&id);
         s.secure.remove(&id);

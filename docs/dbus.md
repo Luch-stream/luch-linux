@@ -607,9 +607,12 @@ only `blank` works (a black picture); a pointer or ink is `NotSupported`.
 The previous and next episode of what a receiver plays for us (PROTOCOL.md 4b, "Episodes"). `nav` is the page's JSON,
 an object (`show`, `season`, `episode`, `title`, `prev`, `next`, `outro_at`, `by`) or `null` for none; a Luch receiver
 gets it as `media_nav` and offers those episodes; another way to the TV ignores it, as does a receiver that answered
-`media_nav` with `unknown` on its current connection (a new connection asks again). Only those fields go on: numbers
-as numbers, text as one plain line of at most 300 characters (control and direction characters become spaces). `Cast`'s options take the same `nav` for the first `media`. `NavFailed` answers a
-`MediaGo` the caller could not carry out: the receiver hears `nav_failed`.
+`media_nav` with `unknown` on its current connection (a new connection asks again). Only those fields go on, by
+PROTOCOL.md 4b's rule: JSON numbers from 0 to 2^53 - 1, text one plain line of at most 200 code points (control,
+invisible and direction characters become spaces). `Cast`'s options take the same `nav` for the first `media`.
+`NavFailed` answers a `MediaGo` the caller could not carry out: the receiver hears `nav_failed`. Both are taken only
+from the caller of the last `Cast` to that receiver (`AccessDenied` from anyone else), by the id it cast to; another
+sender's `Cast` without `nav` takes the last one's episodes off the TV (`media_nav` null).
 
 ### `AnswerQuiet(b hide)`
 

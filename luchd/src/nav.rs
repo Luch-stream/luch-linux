@@ -21,8 +21,10 @@ pub fn parse(json: &str) -> Result<Value, String> {
     }
 }
 
-/// Control and direction characters (line breaks, U+202E…) as a space, runs of spaces as one, at most 300 chars.
-fn line(s: &str) -> String {
+/// The text rule of PROTOCOL.md 4b, as on every side: control, invisible and direction characters (line breaks,
+/// U+2028, U+200B, U+202E…) as a space, runs of spaces as one, trimmed, at most 200 code points, trimmed again.
+pub const TEXT_MAX: usize = 200;
+pub fn line(s: &str) -> String {
     let unsafe_char = |c: char| {
         c.is_control()
             || matches!(c, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}'
@@ -32,22 +34,18 @@ fn line(s: &str) -> String {
         .chars()
         .map(|c| if unsafe_char(c) { ' ' } else { c })
         .collect();
-    spaced
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(300)
-        .collect()
+    let one = spaced.split_whitespace().collect::<Vec<_>>().join(" ");
+    one.chars()
+        .take(TEXT_MAX)
+        .collect::<String>()
+        .trim_end()
+        .to_string()
 }
 
+/// A JSON number only (a string of one is not), finite, 0 to 2^53 - 1.
 fn number(v: &Value) -> Option<Value> {
-    let n = match v {
-        Value::Number(n) => n.as_f64()?,
-        Value::String(s) if !s.trim().is_empty() => s.trim().parse::<f64>().ok()?,
-        _ => return None,
-    };
-    if !n.is_finite() || n < 0.0 {
+    let n = v.as_f64()?;
+    if !n.is_finite() || !(0.0..=9_007_199_254_740_991.0).contains(&n) {
         return None;
     }
     Some(if n.fract() == 0.0 && n < 9.0e15 {
@@ -101,15 +99,10 @@ pub fn clean(v: &Value) -> Value {
             o.insert(k.into(), episode(e));
         }
     }
-    let by: String = v["by"]
-        .as_str()
-        .unwrap_or("")
-        .to_lowercase()
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
-        .take(40)
-        .collect();
-    if !by.is_empty() {
+    let by = v["by"].as_str().unwrap_or("").to_lowercase();
+    let word =
+        |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '.' | '-');
+    if (1..=40).contains(&by.len()) && by.chars().all(word) {
         o.insert("by".into(), json!(by));
     }
     Value::Object(o)
@@ -129,6 +122,60 @@ pub fn to_of(msg: &Value) -> Option<&'static str> {
         Some("next") => Some("next"),
         Some("prev") => Some("prev"),
         _ => None,
+    }
+}
+
+/// Who cast to each receiver, by its connection's id: the id the caller named (a TV's row may differ from its Luch
+/// receiver's) and the caller's D-Bus unique name. MediaGo goes to that caller under its own id; SetNav and NavFailed
+/// for that receiver are taken from it alone.
+#[derive(Default)]
+pub struct Casters(HashMap<String, (String, Option<String>)>);
+
+impl Casters {
+    pub fn cast(&mut self, conn: &str, asked: &str, caller: Option<&str>) {
+        self.0.insert(
+            conn.to_string(),
+            (asked.to_string(), caller.map(String::from)),
+        );
+    }
+
+    /// The cast ended (StopCast, the connection closed).
+    pub fn stop(&mut self, conn: &str) {
+        self.0.remove(conn);
+    }
+
+    /// A caller left the bus: its receivers' MediaGo goes to everyone again.
+    pub fn gone(&mut self, caller: &str) {
+        for (_, who) in self.0.values_mut() {
+            if who.as_deref() == Some(caller) {
+                *who = None;
+            }
+        }
+    }
+
+    /// Where a receiver's MediaGo goes: the id its caller knows it by, and the caller (None: everyone).
+    pub fn go_to(&self, conn: &str) -> Option<(String, Option<String>)> {
+        self.0.get(conn).cloned()
+    }
+
+    /// The connection a caller's id means (a row's id, or the receiver's own).
+    pub fn conn_of(&self, id: &str) -> String {
+        if self.0.contains_key(id) {
+            return id.to_string();
+        }
+        self.0
+            .iter()
+            .find(|(_, (asked, _))| asked == id)
+            .map(|(conn, _)| conn.clone())
+            .unwrap_or_else(|| id.to_string())
+    }
+
+    /// Whether `sender` may set or fail the nav of what `id` plays: its caster, or anyone when none is known.
+    pub fn may(&self, id: &str, sender: Option<&str>) -> bool {
+        match self.0.get(&self.conn_of(id)) {
+            Some((_, Some(owner))) => sender == Some(owner.as_str()),
+            _ => true,
+        }
     }
 }
 
@@ -188,22 +235,74 @@ mod tests {
     #[test]
     fn a_nav_is_cleaned_to_its_fields_and_plain_one_line_text() {
         let n = parse(
-            r#"{"show":"Show\n\nFAKE","title":"\u202eevil\u202c \u2066x\u2069","season":"2","episode":5,
-                "outro_at":-3,"by":"Kodik!","url":"https://x","next":{"episode":6,"title":"a\r\nb","extra":1},
-                "prev":"nope"}"#,
+            r#"{"show":"Show\n\u2028FAKE","title":"\u202eevil\u202c \u2066x\u2069\u200b\ufeff","season":"2","episode":5,
+                "outro_at":-3,"by":"Kodik","url":"https://x","next":{"episode":6,"title":"a\r\nb\u0085c","extra":1},
+                "prev":[1]}"#,
         )
         .unwrap();
         assert_eq!(n["show"], "Show FAKE");
         assert_eq!(n["title"], "evil x");
-        assert_eq!(n["season"], 2, "a number, from a string of one too");
+        assert!(
+            n.get("season").is_none(),
+            "a number only, not a string of one"
+        );
         assert_eq!(n["episode"], 5);
         assert!(n.get("outro_at").is_none());
         assert_eq!(n["by"], "kodik");
         assert!(n.get("url").is_none());
-        assert_eq!(n["next"], json!({"episode": 6, "title": "a b"}));
+        assert_eq!(n["next"], json!({"episode": 6, "title": "a b c"}));
         assert_eq!(n["prev"], Value::Null);
+        assert!(parse(r#"{"episode":9007199254740992}"#)
+            .unwrap()
+            .get("episode")
+            .is_none());
+        assert!(
+            parse(r#"{"by":"x y"}"#).unwrap().get("by").is_none(),
+            "by is one word or nothing"
+        );
+    }
+
+    #[test]
+    fn text_is_cut_at_200_code_points_never_inside_one() {
         let long = parse(&json!({"title": "я".repeat(500)}).to_string()).unwrap();
-        assert_eq!(long["title"].as_str().unwrap().chars().count(), 300);
+        assert_eq!(long["title"].as_str().unwrap().chars().count(), 200);
+        let emoji =
+            parse(&json!({"title": format!("{}😀😀", "a".repeat(199))}).to_string()).unwrap();
+        assert_eq!(
+            emoji["title"].as_str().unwrap(),
+            format!("{}😀", "a".repeat(199))
+        );
+    }
+
+    #[test]
+    fn who_cast_where_answers_for_that_receiver_alone() {
+        let mut c = Casters::default();
+        // The extension cast to the TV's row; luchd plays it on the Luch receiver of that row.
+        c.cast("luch-1", "row-7", Some(":1.42"));
+        assert_eq!(
+            c.go_to("luch-1"),
+            Some(("row-7".to_string(), Some(":1.42".to_string())))
+        );
+        assert_eq!(
+            c.conn_of("row-7"),
+            "luch-1",
+            "SetNav by the row reaches the receiver"
+        );
+        assert_eq!(c.conn_of("luch-1"), "luch-1");
+        assert_eq!(c.conn_of("other"), "other");
+        assert!(c.may("row-7", Some(":1.42")));
+        assert!(
+            !c.may("row-7", Some(":1.99")),
+            "another sender's SetNav or NavFailed is not taken"
+        );
+        assert!(!c.may("row-7", None));
+        // Its owner gone from the bus: whoever asks next is told (the signal to everyone).
+        c.gone(":1.42");
+        assert_eq!(c.go_to("luch-1"), Some(("row-7".to_string(), None)));
+        assert!(c.may("row-7", Some(":1.99")), "no owner: anyone may");
+        c.cast("luch-1", "luch-1", Some(":1.50"));
+        c.stop("luch-1");
+        assert_eq!(c.go_to("luch-1"), None);
     }
 
     #[test]

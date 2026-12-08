@@ -55,6 +55,21 @@ pub fn read_frame(r: &mut impl Read) -> io::Result<Option<Value>> {
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
+/// The extension's next request: a frame that is not JSON (a lone surrogate the page's text left, say) is skipped,
+/// not the end of the host; None when stdin ends or a length cannot be trusted (the stream is out of step then).
+pub fn next_request(r: &mut impl Read) -> Option<Value> {
+    loop {
+        match read_frame(r) {
+            Ok(Some(v)) => return Some(v),
+            Ok(None) => return None,
+            Err(e) if e.get_ref().is_some_and(|i| i.is::<serde_json::Error>()) => {
+                eprintln!("luchctl native-host: a message that is not JSON, skipped: {e}");
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
 pub fn write_frame(w: &mut impl Write, v: &Value) -> io::Result<()> {
     let s = v.to_string();
     w.write_all(&(s.len() as u32).to_ne_bytes())?;
@@ -274,7 +289,7 @@ pub async fn run(p: Luch1Proxy<'static>) -> Result<(), String> {
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Value>(16);
     std::thread::spawn(move || {
         let mut stdin = io::stdin().lock();
-        while let Ok(Some(v)) = read_frame(&mut stdin) {
+        while let Some(v) = next_request(&mut stdin) {
             if tx.blocking_send(v).is_err() {
                 break;
             }
@@ -504,6 +519,26 @@ mod tests {
         assert_eq!(
             go_event("tv", "next"),
             json!({"event": "go", "receiver": "tv", "to": "next"})
+        );
+    }
+
+    #[test]
+    fn a_frame_that_is_not_json_is_skipped_not_the_end() {
+        let frame = |b: &[u8]| {
+            let mut v = (b.len() as u32).to_ne_bytes().to_vec();
+            v.extend_from_slice(b);
+            v
+        };
+        let mut all = frame(br#"{"id":1,"op":"nav","nav":{"title":"\ud800"}}"#); // a lone surrogate
+        all.extend(frame(b"{x}"));
+        all.extend(frame(br#"{"id":2,"op":"receivers"}"#));
+        let mut r = io::Cursor::new(all);
+        assert_eq!(next_request(&mut r).unwrap()["id"], 2);
+        assert!(next_request(&mut r).is_none());
+        let mut huge = io::Cursor::new((MAX_IN + 1).to_ne_bytes().to_vec());
+        assert!(
+            next_request(&mut huge).is_none(),
+            "a length it cannot trust ends it"
         );
     }
 
