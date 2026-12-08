@@ -89,6 +89,7 @@ drop-title = Where to show the files?
 photo-on = A photo is on the screen. The TV's remote goes through them.
 document-on = A document is on the screen.
 media-failed = The receiver could not play it.
+media-waiting = The TV did not open the player. Open Luch on the TV and the show opens (it waits a minute). To have it open by itself: Luch's settings on the TV, "Open shows by itself".
 play = Play
 pause = Pause
 replay = Play Again

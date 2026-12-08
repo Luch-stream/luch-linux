@@ -196,6 +196,26 @@ pub fn in_codec(block: Option<Value>, codec: &str, plays: &[&'static str]) -> Op
     Some(a)
 }
 
+/// The receiver's `screen_not_shown` (PROTOCOL.md 4, "When the screen does not come up"): the show waits on the TV.
+pub fn not_shown_text(ru: bool) -> &'static str {
+    if ru {
+        "ТВ не открыл плеер. Откройте Луч на ТВ — показ откроется сам (ждёт минуту). \
+         Чтобы открывалось без этого: на ТВ Луч → Настройки → «Открывать показ самому»."
+    } else {
+        "The TV did not open the player. Open Luch on the TV and the show opens (it waits a minute). \
+         To have it open by itself: Luch's settings on the TV, \"Open shows by itself\"."
+    }
+}
+
+/// The receiver's `stop` with reason `screen_not_shown`: nobody opened the show in its minute.
+pub fn nobody_opened_text(ru: bool) -> &'static str {
+    if ru {
+        "Никто не открыл показ на ТВ"
+    } else {
+        "Nobody opened the show on the TV"
+    }
+}
+
 /// What the receiver's `{"t":"stop","by":"receiver","reason":...}` means.
 pub fn stop_reason(v: &Value) -> &'static str {
     match v["reason"].as_str() {
@@ -204,8 +224,9 @@ pub fn stop_reason(v: &Value) -> &'static str {
             "the picture was closed on the receiver (Home, another app, or its screen went off)"
         }
         Some("screen_not_shown") => {
-            "the receiver could not show the picture: allow Luch to display over other apps on it \
-             (adb shell appops set ru.toxblh.luch SYSTEM_ALERT_WINDOW allow)"
+            "the receiver could not show the picture and nobody opened Luch on it: let it open shows by itself \
+             (on the TV, Luch's settings, \"Open shows by itself\"; or adb shell appops set ru.toxblh.luch \
+             SYSTEM_ALERT_WINDOW allow, ru.toxblh.luch.dev for a development build)"
         }
         _ => "stopped by receiver",
     }
@@ -369,5 +390,28 @@ mod tests {
     fn stop_reasons() {
         assert!(stop_reason(&json!({"reason": "screen_not_shown"})).contains("SYSTEM_ALERT_WINDOW"));
         assert_eq!(stop_reason(&json!({})), "stopped by receiver");
+        // A development build of the TV app has its own package: the hint names both.
+        let not_shown = stop_reason(&json!({"reason": "screen_not_shown"}));
+        assert!(not_shown.contains("ru.toxblh.luch.dev"), "{not_shown}");
+        assert!(not_shown.contains("Open shows by itself"), "{not_shown}");
+    }
+
+    #[test]
+    fn the_tv_not_opening_the_player_is_said_in_words() {
+        assert_eq!(
+            not_shown_text(true),
+            "ТВ не открыл плеер. Откройте Луч на ТВ — показ откроется сам (ждёт минуту). \
+             Чтобы открывалось без этого: на ТВ Луч → Настройки → «Открывать показ самому»."
+        );
+        assert_eq!(
+            not_shown_text(false),
+            "The TV did not open the player. Open Luch on the TV and the show opens (it waits a minute). \
+             To have it open by itself: Luch's settings on the TV, \"Open shows by itself\"."
+        );
+        assert_eq!(nobody_opened_text(true), "Никто не открыл показ на ТВ");
+        assert_eq!(
+            nobody_opened_text(false),
+            "Nobody opened the show on the TV"
+        );
     }
 }

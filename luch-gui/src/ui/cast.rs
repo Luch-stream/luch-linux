@@ -162,6 +162,11 @@ impl Draw<'_> {
             ui.label(RichText::new(self.texts.t("media-failed")).color(self.p.danger));
             return self.stop_file(ui, r, "stop");
         }
+        // The TV did not open its player: the show waits there for someone to open Luch (PROTOCOL.md 4).
+        if playback.state == State::Waiting {
+            ui.label(RichText::new(self.texts.t("media-waiting")).color(self.p.accent_text));
+            return self.stop_file(ui, r, "cancel");
+        }
         if let Some(duration) = playback.duration {
             self.position(ui, r, playback.position, duration);
         }
