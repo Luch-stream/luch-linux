@@ -24,7 +24,7 @@ the examples here and what older versions sent.
 - **Optional unless required.** `required` lists what every version has always sent; everything else may be missing,
   and a missing flag is "unknown", not `false`.
 - **Units** are in the field's name (`_ms`, `_mah`, `_port`) or its `description`.
-- **Keywords**: only those `check.py` lists in `KEYWORDS` (types, `const`, `enum`, `pattern`, lengths and bounds,
+- **Keywords**: only those `check.py` lists in `KEYWORDS` (types, `const`, `enum`, `pattern`, lengths and bounds (`minItems`/`maxItems` too),
   `properties`, `required`, `additionalProperties`, `patternProperties`, `propertyNames`, `items`, `uniqueItems`,
   `oneOf`, `anyOf`, `allOf`, `not`, `if`/`then`, local and `common.json` `$ref`s). The Swift tests validate with a
   small validator of their own that knows exactly these; `check.py` fails on any other.

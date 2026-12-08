@@ -22,7 +22,7 @@ SCHEMA = HERE / "schema"
 # its own) understands. Annotations (title, description, examples, $comment) mean nothing to validation.
 KEYWORDS = {
     "$schema", "$id", "$ref", "$defs", "$comment", "title", "description", "examples",
-    "type", "const", "enum", "pattern", "minLength", "maxLength", "minimum", "maximum", "exclusiveMinimum",
+    "type", "const", "enum", "pattern", "minLength", "maxLength", "minItems", "maxItems", "minimum", "maximum", "exclusiveMinimum",
     "properties", "required", "additionalProperties", "patternProperties", "propertyNames",
     "items", "uniqueItems", "oneOf", "anyOf", "allOf", "not", "if", "then",
 }
