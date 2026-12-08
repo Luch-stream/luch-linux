@@ -139,7 +139,7 @@ impl Draw<'_> {
                 } else {
                     (self.texts.t("tv"), self.p.muted)
                 };
-                ui.label(RichText::new(line).small().color(color));
+                ui.label(RichText::new(r.with_levels(line)).small().color(color));
             });
             if r.can_mirror() || ready {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

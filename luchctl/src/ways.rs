@@ -176,6 +176,11 @@ pub fn device<'a>(devices: &'a Value, id: &str) -> &'a Value {
         .unwrap_or(&Value::Null)
 }
 
+/// The TV's volume and battery as `Devices` tells them for its row (`🔊 35% · 🔋 80%`), empty when not known.
+pub fn levels(device: &Value) -> &str {
+    device["levels"]["text"].as_str().unwrap_or("")
+}
+
 /// `list`'s WAY column: every way, the one in use first ("cast/dlna"); and CAN: its badges ("media").
 pub fn columns(id: &str, device: &Value) -> (String, String) {
     let ways = of(id, device);
@@ -314,6 +319,15 @@ mod tests {
             badges(Some("airplay"), &s(&["audio", "volume"]), false),
             ["audio", "speaker"]
         );
+    }
+
+    #[test]
+    fn the_levels_are_the_rows_text() {
+        let devices = json!([{"id": "a", "levels": {"text": "🔊 35% · 🔋 80%", "volume": 35, "muted": false}},
+                             {"id": "b"}]);
+        assert_eq!(levels(device(&devices, "a")), "🔊 35% · 🔋 80%");
+        assert_eq!(levels(device(&devices, "b")), "");
+        assert_eq!(levels(device(&Value::Null, "a")), "");
     }
 
     #[test]

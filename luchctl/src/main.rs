@@ -32,6 +32,7 @@ trait Luch1 {
     fn receivers(&self) -> zbus::Result<Vec<ReceiverRow>>;
     fn devices(&self) -> zbus::Result<String>;
     fn refresh(&self) -> zbus::Result<()>;
+    fn refresh_levels(&self) -> zbus::Result<()>;
     fn connect(&self, id: &str) -> zbus::Result<String>;
     fn disconnect(&self, id: &str) -> zbus::Result<()>;
     fn mirror(&self, id: &str, source: &str) -> zbus::Result<()>;
@@ -110,6 +111,8 @@ trait Luch1 {
     #[zbus(signal)]
     fn receivers_changed(&self) -> zbus::Result<()>;
     #[zbus(signal)]
+    fn levels_changed(&self, id: &str, levels: &str) -> zbus::Result<()>;
+    #[zbus(signal)]
     fn mirror_failed(&self, id: &str, reason: &str) -> zbus::Result<()>;
     #[zbus(signal)]
     fn media_state_changed(&self, id: &str, state: &str) -> zbus::Result<()>;
@@ -125,7 +128,7 @@ trait Luch1 {
     fn install_update(&self) -> zbus::Result<String>;
 }
 
-const USAGE: &str = "usage: luchctl [--pick] [list | refresh | find [auto|all|mdns,scan,ble,sound,qr,direct,miracast] | add <link|host[:port]> | connect [r] | disconnect [r] | mirror [r] [fast|monitor|window|virtual] [--way airplay|cast|...] | stop [r] | stats [r] | watch | id
+const USAGE: &str = "usage: luchctl [--pick] [list | levels | refresh | find [auto|all|mdns,scan,ble,sound,qr,direct,miracast] | add <link|host[:port]> | connect [r] | disconnect [r] | mirror [r] [fast|monitor|window|virtual] [--way airplay|cast|...] | stop [r] | stats [r] | watch | id
                 | direct [r] | direct off
                 | info [r] | audio [r] auto|on|off|sync | audio format [auto|opus|pcm [r]|default <r>] | reports | report <n> [open|dismiss] | reports auto [on|off]
                 | report [--keep-names] [--send] [what happened]
@@ -156,6 +159,8 @@ const USAGE: &str = "usage: luchctl [--pick] [list | refresh | find [auto|all|md
        cast: photos, or a video or sound the receiver plays itself in its own quality; a link is fetched by the
        receiver, or with --relay through this computer (a VPN, a login); --interval: several photos as a slideshow
        on a TV without Luch; media: control it, no word: its state
+       levels: each TV's volume and battery (a Luch TV, Google Cast, DLNA), asked now; list shows the last known in
+       LEVELS: 🔊 35% (🔇 muted), 🔋 80% (🔌 charging, 🪫 low)
        ways: how luchd reaches a TV (Luch, Google Cast, DLNA...), what each way is and why to pick it; list shows them
        in WAY, the one in use first, and what it can in CAN; cast --way picks another one than luchd would
        mirror audio: this computer's sound only, the TV as a speaker showing what plays (its remote's keys control
@@ -240,11 +245,12 @@ fn print(rows: &[ReceiverRow], discovered: &serde_json::Value, devices: &serde_j
         return;
     }
     println!(
-        "{:<38} {:<20} {:<16} {:<21} {:<10} {:<14} {:<18} {:<16} STATE",
-        "ID", "NAME", "MODEL", "ADDRESS", "IFACE", "WAY", "CAN", "FOUND BY"
+        "{:<38} {:<20} {:<16} {:<21} {:<10} {:<14} {:<18} {:<16} {:<10} LEVELS",
+        "ID", "NAME", "MODEL", "ADDRESS", "IFACE", "WAY", "CAN", "FOUND BY", "STATE"
     );
     for (id, name, model, addr, ifname, port, connected, mirroring) in rows {
         let (way, can) = ways::columns(id, ways::device(devices, id));
+        let levels = ways::levels(ways::device(devices, id));
         let state = if *mirroring {
             "mirroring"
         } else if *connected {
@@ -253,7 +259,7 @@ fn print(rows: &[ReceiverRow], discovered: &serde_json::Value, devices: &serde_j
             "-"
         };
         println!(
-            "{id:<38} {name:<20} {model:<16} {:<21} {ifname:<10} {way:<14} {can:<18} {:<16} {state}",
+            "{id:<38} {name:<20} {model:<16} {:<21} {ifname:<10} {way:<14} {can:<18} {:<16} {state:<10} {levels}",
             format!("{addr}:{port}"),
             found_by(discovered, id)
         );
@@ -558,8 +564,27 @@ async fn run(args: &[String]) -> Result<(), String> {
         .collect::<Vec<_>>()
         .as_slice()
     {
+        ["levels"] => {
+            // Every TV asked at once; what came within the short query's time is printed.
+            let mut came = p.receive_levels_changed().await.map_err(e)?;
+            p.refresh_levels().await.map_err(e)?;
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(1800), async {
+                while came.next().await.is_some() {}
+            })
+            .await;
+            let devices = devices(&p).await;
+            for (id, name, ..) in p.receivers().await.map_err(e)? {
+                let levels = ways::levels(ways::device(&devices, &id));
+                println!(
+                    "{name:<24} {}",
+                    if levels.is_empty() { "-" } else { levels }
+                );
+            }
+        }
         ["list"] => {
             p.refresh().await.map_err(e)?;
+            // For the next list (and the menus): `levels` waits for the answers.
+            let _ = p.refresh_levels().await;
             print(
                 &p.receivers().await.map_err(e)?,
                 &discovered(&p).await,

@@ -150,6 +150,7 @@ pub async fn serve(
 ) -> zbus::Result<()> {
     // Listen before any command can run: a show must not fail unheard.
     let mut changed = luchd.receive_receivers_changed().await?;
+    let mut levels = luchd.receive_levels_changed().await?;
     let mut failed = luchd.receive_mirror_failed().await?;
     let mut pairing = luchd.receive_pair_changed().await?;
     let mut media = luchd.receive_media_state_changed().await?;
@@ -189,6 +190,10 @@ pub async fn serve(
                 tokio::spawn(list(luchd.clone(), events.clone()));
                 let (luchd, events) = (luchd.clone(), events.clone());
                 tokio::spawn(async move { known(&luchd, &events).await });
+            }
+            // A TV's volume or battery: the list again (they come one by one after RefreshLevels).
+            Some(_) = levels.next() => {
+                tokio::spawn(list(luchd.clone(), events.clone()));
             }
             Some(signal) = failed.next() => {
                 if let Ok(a) = signal.args() {
@@ -236,8 +241,9 @@ pub async fn serve(
 
 /// Everything the window shows when luchd has just appeared.
 async fn load(luchd: LuchProxy<'static>, events: Events) {
-    // Also starts luchd's search for receivers.
+    // Also starts luchd's search for receivers, and asks the TVs for their volume and battery (an older luchd cannot).
     let _ = luchd.refresh().await;
+    let _ = luchd.refresh_levels().await;
     match luchd.sources().await {
         Ok(sources) => events.send(Event::Sources(sources)),
         Err(e) => events.send(Event::Error(words(e))),
