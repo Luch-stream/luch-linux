@@ -97,6 +97,22 @@ class TheHelperRootStarts(Base):
         self.assertEqual(argv[0], str(exe))
         self.assertEqual(env["LD_LIBRARY_PATH"], str(exe.parent))
 
+    def test_the_helper_takes_nothing_of_the_users_home_from_its_environment(self):
+        # Mesa (EGL) in the root helper reads drirc and its shader cache from HOME and XDG_*.
+        exe = self.helper(self.dir / "store/helper")
+        user_env = {"HOME": "/home/deck", "XDG_CACHE_HOME": "/home/deck/.cache", "XDG_CONFIG_HOME": "/home/deck/.config",
+                    "XDG_DATA_DIRS": "/home/deck/.local/share", "LD_PRELOAD": "/home/deck/evil.so"}
+        with mock.patch.dict(main.os.environ, user_env), \
+                mock.patch.object(main, "HELPER", str(exe), create=True), \
+                mock.patch.object(main.subprocess, "Popen") as popen, \
+                mock.patch.object(main, "_helper", None):
+            main._start_helper()
+        env = popen.call_args.kwargs["env"]
+        self.assertEqual(env["HOME"], "/root")
+        self.assertEqual(env["MESA_SHADER_CACHE_DISABLE"], "true")
+        self.assertEqual([k for k in env if k.startswith("XDG_")], [])
+        self.assertNotIn("LD_PRELOAD", env)
+
     def test_a_helper_others_can_write_is_not_started(self):
         exe = self.helper(self.dir / "store/helper")
         for weak in (lambda: exe.chmod(0o777), lambda: (self.dir / "store/helper").chmod(0o777)):
@@ -169,6 +185,57 @@ class TheHomeFolder(Base):
             except OSError:
                 pass
         self.assertEqual(victim.read_text(), "root's file\n")
+
+
+class TheSettingsFile(Base):
+    """Decky's settings folder is in the user's home (~/homebrew/settings/<plugin>): root writes there."""
+
+    def settings(self):
+        return mock.patch.object(main, "SETTINGS", str(self.dir / "settings/Luch/settings.json"))
+
+    def test_they_are_kept(self):
+        with self.settings():
+            main._save({"dim_screen": True})
+            self.assertEqual(main._load(), {"dim_screen": True})
+            main._save({"dim_screen": False})
+            self.assertEqual(main._load(), {"dim_screen": False})
+        self.assertEqual(sorted(os.listdir(self.dir / "settings/Luch")), ["settings.json"])
+
+    def test_not_written_through_a_linked_folder(self):
+        # ~/homebrew/settings/Luch made a link to a folder of root's: no settings.json may appear there.
+        victim = self.dir / "victim"
+        victim.mkdir(mode=0o700)
+        (self.dir / "settings").mkdir()
+        (self.dir / "settings/Luch").symlink_to(victim)
+        with self.settings():
+            with self.assertRaises(OSError):
+                main._save({"dim_screen": True})
+            self.assertEqual(main._load(), {})
+        self.assertEqual(os.listdir(victim), [])
+
+    def test_not_written_through_a_linked_folder_higher_up(self):
+        victim = self.dir / "victim"
+        (victim / "Luch").mkdir(parents=True)
+        (self.dir / "settings").symlink_to(victim)
+        with self.settings():
+            with self.assertRaises(OSError):
+                main._save({"dim_screen": True})
+        self.assertEqual(os.listdir(victim / "Luch"), [])
+
+    def test_a_file_linked_there_is_replaced_not_cut_short(self):
+        # settings.json as a symbolic or a hard link to another file: that file stays as it was.
+        folder = self.dir / "settings/Luch"
+        folder.mkdir(parents=True)
+        for link in (os.symlink, os.link):
+            victim = self.dir / "victim-file"
+            victim.write_text("root's file\n")
+            (folder / "settings.json").unlink(missing_ok=True)
+            link(victim, folder / "settings.json")
+            with self.settings():
+                main._save({"dim_screen": True})
+            self.assertEqual(victim.read_text(), "root's file\n")
+            self.assertFalse((folder / "settings.json").is_symlink())
+            victim.unlink()
 
 
 class Trusted(Base):

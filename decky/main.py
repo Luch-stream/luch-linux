@@ -172,13 +172,20 @@ def _ensure_helper():
     return _helper_ok()
 
 
+def _helper_env():
+    """The helper runs as root and loads Mesa (EGL), which reads its settings and shader cache from HOME and XDG_*:
+    root's own, never the user's, and no shader cache at all. Its libraries come from root's folder only."""
+    env = {k: v for k, v in _sys_env().items() if not k.startswith("XDG_")}
+    env.update(HOME="/root", MESA_SHADER_CACHE_DISABLE="true", LD_LIBRARY_PATH=os.path.dirname(HELPER))
+    return env
+
+
 def _start_helper():
     global _helper
     if _helper and _helper.poll() is None:
         return
     if _helper_ok():
-        env = dict(_sys_env(), LD_LIBRARY_PATH=os.path.dirname(HELPER))
-        _helper = subprocess.Popen([HELPER, "--serve", SOCKET, "--uid", str(UID)], env=env)
+        _helper = subprocess.Popen([HELPER, "--serve", SOCKET, "--uid", str(UID)], env=_helper_env())
         decky.logger.info(f"Luch helper started (pid {_helper.pid})")
     elif os.path.exists(HELPER):
         decky.logger.error(f"{HELPER} is not root's alone: not started, fast mode off")
@@ -441,21 +448,69 @@ def _codec(rid, choice):
         return choice.get("codec", "auto")
 
 
+_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+def _settings_dir(create=False):
+    """Decky's settings folder of this plugin, opened. It is in the user's home, which any program of the user's may
+    change: the home folder is reached through root's own folders, and each step under it is opened without following
+    a link (a link the user put anywhere on the way is refused, not followed)."""
+    path = os.path.abspath(os.path.dirname(SETTINGS))
+    home = os.path.realpath(HOME)
+    rel = os.path.relpath(path, home)
+    if rel == os.pardir or rel.startswith(os.pardir + os.sep):
+        base, rel = "/", path.lstrip("/")          # not under the home folder: every step without a link
+    else:
+        base = home
+    fd = os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        for part in [p for p in rel.split(os.sep) if p not in ("", os.curdir)]:
+            try:
+                nfd = os.open(part, _DIR, dir_fd=fd)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                os.mkdir(part, 0o755, dir_fd=fd)
+                nfd = os.open(part, _DIR, dir_fd=fd)
+            os.close(fd)
+            fd = nfd
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def _load():
     try:
-        with open(SETTINGS) as f:
-            return json.load(f)
+        fd = _settings_dir()
+        try:
+            f = os.open(os.path.basename(SETTINGS), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+        finally:
+            os.close(fd)
+        with os.fdopen(f) as fh:
+            return json.load(fh)
     except (OSError, ValueError):
         return {}
 
 
 def _save(data):
-    """Written as root into Decky's settings folder, which is in the user's home: never through a link the user put
-    there (it would write root's files elsewhere)."""
-    os.makedirs(os.path.dirname(SETTINGS), exist_ok=True)
-    fd = os.open(SETTINGS, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
-    with os.fdopen(fd, "w") as f:
-        json.dump(data, f)
+    """Written as root into Decky's settings folder, in the user's home: reached without following a link, written as
+    a new file and renamed over the old one in that folder. A link or someone else's file there is replaced, never
+    written through or cut short."""
+    fd = _settings_dir(create=True)
+    name = os.path.basename(SETTINGS)
+    tmp = f".{name}.{os.getpid()}.new"
+    try:
+        try:
+            os.unlink(tmp, dir_fd=fd)
+        except FileNotFoundError:
+            pass
+        f = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644, dir_fd=fd)
+        with os.fdopen(f, "w") as out:
+            json.dump(data, out)
+        os.replace(tmp, name, src_dir_fd=fd, dst_dir_fd=fd)
+    finally:
+        os.close(fd)
 
 
 class Plugin:
