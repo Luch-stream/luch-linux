@@ -1463,7 +1463,7 @@ impl Luch {
     /// The latest release and what updating does here (JSON, update.rs): `current`, `latest`, `available`, `page`,
     /// `kind` (release | package | flatpak | source), `can_install`, `how` (what a person does when it cannot),
     /// `check`, `state` (idle | checking | downloading | installing | waiting | restarting | failed), `error`,
-    /// `percent`, `setcap` (luch-kms needs `setcap cap_sys_admin+ep` with a password), `relogin`.
+    /// `percent`, `setcap` (root's luch-kms to make again, with a password), `setcap_from` (from this copy), `relogin`.
     #[zbus(property)]
     async fn update(&self) -> String {
         update_json(&self.upd)
@@ -2597,19 +2597,27 @@ async fn changed(conn: &Connection) {
 
 fn update_json(upd: &Updates) -> String {
     let mut s = upd.lock().unwrap();
-    // luch-kms waits for its capability after an update replaced it, also after the restart that finished it; given
-    // (from the menu, luchctl or by hand), it is no longer asked for.
+    // Root's luch-kms waits to be made again from the user's new copy after an update, also after the restart that
+    // finished it; once made (from the menu, luchctl or by hand), it is no longer asked for.
     let path = s
         .setcap
         .clone()
         .or_else(|| update::setting("setcap"))
         .filter(|p| !p.is_empty());
+    let from = s
+        .setcap_from
+        .clone()
+        .or_else(|| update::setting("setcap_from"))
+        .filter(|p| !p.is_empty());
     if let Some(p) = path {
-        if update::has_cap(&p) {
+        if update::kms_ready(&p, from.as_deref()) {
             s.setcap = None;
+            s.setcap_from = None;
             update::set("setcap", "");
+            update::set("setcap_from", "");
         } else {
             s.setcap = Some(p);
+            s.setcap_from = from;
         }
     }
     s.json(&update::kind(), update::ru()).to_string()
@@ -2869,9 +2877,14 @@ async fn run_update(
     update::set("updating", &rel.version);
     update::set("relogin", if installed.relogin { "1" } else { "" });
     update::set("setcap", installed.setcap.as_deref().unwrap_or(""));
+    update::set(
+        "setcap_from",
+        installed.setcap_from.as_deref().unwrap_or(""),
+    );
     {
         let mut s = upd.lock().unwrap();
         s.setcap = installed.setcap;
+        s.setcap_from = installed.setcap_from;
         s.relogin = installed.relogin;
         s.state = "waiting".into();
     }

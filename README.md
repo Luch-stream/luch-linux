@@ -152,7 +152,7 @@ git clone https://github.com/Luch-stream/luch-linux && cd luch-linux
 ```
 
 In a checkout, `install.sh` builds and installs `luchd`, `luchctl`, `luch-kms`, `luch-recv` and `luch-gui` into `~/.cargo/bin`, grants
-`luch-kms` `CAP_SYS_ADMIN` (asks for sudo), installs and starts the `luchd` user service,
+a root-owned copy of `luch-kms` `CAP_SYS_ADMIN` (asks for sudo), installs and starts the `luchd` user service,
 installs the GNOME extension, adds the window to the applications menu and puts *Show on TV* into the file
 managers (below). Log out and back in once so
 GNOME Shell loads the extension.
@@ -161,8 +161,10 @@ Manual steps, if you prefer:
 
 ```sh
 cargo install --path luchd && cargo install --path luchctl && cargo install --path luch-kms
-sudo setcap cap_sys_admin+ep ~/.cargo/bin/luch-kms      # again after every reinstall of luch-kms
+sudo install -D -o root -g root -m 0755 ~/.cargo/bin/luch-kms /usr/local/libexec/luch/luch-kms  # again after every
+sudo setcap cap_sys_admin+ep /usr/local/libexec/luch/luch-kms                                # rebuild of luch-kms
 install -Dm644 contrib/luchd.service ~/.config/systemd/user/luchd.service
+printf '[Service]\nEnvironment=LUCH_KMS=/usr/local/libexec/luch/luch-kms\n' >>~/.config/systemd/user/luchd.service
 systemctl --user daemon-reload && systemctl --user enable --now luchd
 cp -r gnome-extension/luch@toxblh.github.io ~/.local/share/gnome-shell/extensions/
 gnome-extensions enable luch@toxblh.github.io           # after re-login on Wayland
@@ -170,7 +172,14 @@ gnome-extensions enable luch@toxblh.github.io           # after re-login on Wayl
 
 Why `CAP_SYS_ADMIN`: the kernel only hands out framebuffer handles of other clients to privileged
 processes (Sunshine's KMS capture needs the same). It is given to the tiny `luch-kms` binary only;
-`luchd` runs unprivileged. Without it, use the portal modes.
+`luchd` runs unprivileged. Without it, use the portal modes. The capability goes only on a copy root owns, in a folder
+root owns (`/usr/local/libexec/luch`, or `/var/lib/luch-kms` where `/usr` is read-only): never `setcap` a `luch-kms` in
+your home folder. The owner of a file can rewrite it in place (through a shared mapping) and the kernel keeps the
+capability, so on your own copy any program running as you would get `CAP_SYS_ADMIN`. Luch up to 0.6.2 did exactly
+that; its next update moves the capability to root's copy (the menu asks for the password once). Root's copy is made
+from your copy as it is at the moment you give the password (install.sh, an update, or *Allow the fast mode again*):
+only from a plain file of yours (not a link), only into one of those two folders, so give the password only to a Luch
+you installed yourself.
 
 ## Use
 
@@ -326,7 +335,9 @@ Konsole first. Then download **Install Luch** from the site (a shortcut) and ope
 after the password, the Decky Loader plugin (and Decky Loader itself when there is none), a Luch widget in the system
 tray, and a timer that puts the plugin back when a SteamOS update took it away. Show the screen from Game Mode (`···` →
 Decky → Luch) or from the widget in Desktop Mode; the first show to a TV pairs (the TV shows a code, typed in the panel).
-A Flatpak update brings the new panel and fast-mode helper along by itself. What goes where: `luch-setup --list`, and
+A Flatpak update brings the new panel and fast-mode helper along by itself: the self-heal timer, as root, downloads
+that release itself, checks its SHA-256 and installs them from there (root never takes a file from your Flatpak, which
+any program running as you could change). What goes where: `luch-setup --list`, and
 [packaging/flatpak](packaging/flatpak/README.md).
 
 The line from **Install** works on a Deck too: Luch then goes into the home folder, without the Game Mode panel; pick
@@ -347,7 +358,8 @@ there the whole screen (`fast`) works and the single-window modes do not.
   [docs/wifi-direct.md](docs/wifi-direct.md). Mirroring to one: `luchctl mirror <TV>` says each step (Asking the TV…,
   Waiting for Allow on the TV, Connecting…); one TV at a time that way, and the laptop's Wi-Fi keeps its network
   where the card allows it.
-- `fast` fails with «needs CAP_SYS_ADMIN»: run the `setcap` line again (reinstalling drops it).
+- `fast` fails with «needs CAP_SYS_ADMIN»: *Allow the fast mode again* in the menu, `luchctl update now`, or the
+  install again with the password (a new `luch-kms` has no capability until root's copy is made from it).
 - Logs: `journalctl --user -u luchd -f`. `LUCH_PROBE=1` in the service environment prints
   per-stage latency.
 - The receiver cannot control the computer: answer the notification, or check `LUCH_INPUT` is not `off`.

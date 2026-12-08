@@ -332,8 +332,10 @@ async fn get(http: &reqwest::Client, url: &str) -> Result<reqwest::Response, Str
 /// What install.sh said about it, in update mode.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Installed {
-    /// luch-kms changed and lost its capability: `setcap cap_sys_admin+ep <path>` needs a password.
+    /// Root's copy of luch-kms (the one with the capability) is not the new program: it is made again from
+    /// `setcap_from`, the user's copy, with a password (install.sh's KMS_ROOT_SH).
     pub setcap: Option<String>,
+    pub setcap_from: Option<String>,
     /// The GNOME extension changed: GNOME Shell loads it at the next login.
     pub relogin: bool,
 }
@@ -388,12 +390,28 @@ pub async fn install(tarball: &Path, bin: &Path) -> Result<Installed, String> {
 }
 
 pub fn parse_installed(text: &str) -> Installed {
+    let line = |key: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(key))
+            .map(|s| s.trim().to_string())
+    };
     Installed {
-        setcap: text
-            .lines()
-            .find_map(|l| l.strip_prefix("LUCH_SETCAP="))
-            .map(|s| s.trim().to_string()),
+        setcap: line("LUCH_SETCAP="),
+        setcap_from: line("LUCH_KMS_FROM="),
         relogin: text.lines().any(|l| l.trim() == "LUCH_RELOGIN=1"),
+    }
+}
+
+/// Whether root's luch-kms at `path` is ready: it has its capability and is the program at `from` (the user's copy an
+/// update brought), when there is one to compare with.
+pub fn kms_ready(path: &str, from: Option<&str>) -> bool {
+    has_cap(path) && from.is_none_or(|f| same_content(path, f))
+}
+
+fn same_content(a: &str, b: &str) -> bool {
+    match (std::fs::read(a), std::fs::read(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => false,
     }
 }
 
@@ -457,6 +475,7 @@ pub struct Status {
     /// Downloaded percent while downloading.
     pub percent: u8,
     pub setcap: Option<String>,
+    pub setcap_from: Option<String>,
     pub relogin: bool,
 }
 
@@ -478,6 +497,7 @@ impl Status {
             "error": self.error,
             "percent": self.percent,
             "setcap": self.setcap.as_deref().unwrap_or(""),
+            "setcap_from": self.setcap_from.as_deref().unwrap_or(""),
             "relogin": self.relogin,
         })
     }
@@ -641,11 +661,50 @@ mod tests {
 
     #[test]
     fn install_sh_tells_what_is_left() {
-        let i =
-            parse_installed("installed\nLUCH_SETCAP=/home/a/.local/bin/luch-kms\nLUCH_RELOGIN=1\n");
-        assert_eq!(i.setcap.as_deref(), Some("/home/a/.local/bin/luch-kms"));
+        let i = parse_installed(
+            "installed\nLUCH_SETCAP=/usr/local/libexec/luch/luch-kms\nLUCH_KMS_FROM=/home/a/.local/bin/luch-kms\nLUCH_RELOGIN=1\n",
+        );
+        assert_eq!(
+            i.setcap.as_deref(),
+            Some("/usr/local/libexec/luch/luch-kms")
+        );
+        assert_eq!(
+            i.setcap_from.as_deref(),
+            Some("/home/a/.local/bin/luch-kms")
+        );
         assert!(i.relogin);
         assert_eq!(parse_installed("ok\n"), Installed::default());
+    }
+
+    #[test]
+    fn roots_luch_kms_is_ready_only_as_the_new_program() {
+        let dir = std::env::temp_dir().join(format!("luch-kms-ready-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        std::fs::write(&a, b"one").unwrap();
+        std::fs::write(&b, b"one").unwrap();
+        assert!(same_content(a.to_str().unwrap(), b.to_str().unwrap()));
+        std::fs::write(&b, b"two").unwrap();
+        assert!(!same_content(a.to_str().unwrap(), b.to_str().unwrap()));
+        assert!(!same_content(
+            a.to_str().unwrap(),
+            dir.join("none").to_str().unwrap()
+        ));
+        // No capability on a file a test makes: never ready.
+        assert!(!kms_ready(a.to_str().unwrap(), None));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_update_says_where_roots_copy_comes_from() {
+        let s = Status {
+            setcap: Some("/usr/local/libexec/luch/luch-kms".into()),
+            setcap_from: Some("/home/a/.local/bin/luch-kms".into()),
+            ..Default::default()
+        };
+        let v = s.json(&Kind::Source, false);
+        assert_eq!(v["setcap"], "/usr/local/libexec/luch/luch-kms");
+        assert_eq!(v["setcap_from"], "/home/a/.local/bin/luch-kms");
     }
 
     #[test]

@@ -480,8 +480,8 @@ async fn run(luchd: LuchProxy<'static>, command: Command, events: Events) {
         Command::StartService => {
             let _ = tokio::task::spawn_blocking(move || start_service(&events)).await;
         }
-        Command::AllowFastMode(path) => {
-            match tokio::task::spawn_blocking(move || allow_fast_mode(&path)).await {
+        Command::AllowFastMode(path, from) => {
+            match tokio::task::spawn_blocking(move || allow_fast_mode(&path, &from)).await {
                 Ok(Ok(())) => settings(luchd, events).await,
                 Ok(Err(why)) => events.send(Event::Error(why)),
                 Err(e) => events.send(Event::Error(e.to_string())),
@@ -645,13 +645,13 @@ fn told(answer: zbus::Result<String>, events: &Events) {
 }
 
 /// `pkexec` wants the full path of `setcap`, which a desktop's PATH often lacks (as the GNOME menu does it).
-fn allow_fast_mode(kms: &str) -> Result<(), String> {
+fn allow_fast_mode(kms: &str, from: &str) -> Result<(), String> {
     let setcap = ["/usr/sbin/setcap", "/sbin/setcap", "/usr/bin/setcap"]
         .into_iter()
         .find(|path| std::path::Path::new(path).exists())
         .ok_or("setcap is not installed")?;
     let done = std::process::Command::new("pkexec")
-        .args([setcap, "cap_sys_admin+ep", kms])
+        .args(fast_mode_argv(setcap, kms, from))
         .output()
         .map_err(|e| format!("pkexec: {e}"))?;
     if done.status.success() {
@@ -674,8 +674,49 @@ fn start_service(events: &Events) {
     }
 }
 
+/// What root runs to make its luch-kms from the user's copy: the same lines as install.sh's KMS_ROOT_SH (`$1` the
+/// user's copy, `$2` root's, `$3` setcap). The capability goes only to a file root owns: on the user's own, any program
+/// of the user's could rewrite it in place and keep it.
+pub const KMS_ROOT_SH: &str = r#"set -e; umask 022; case $2 in /usr/local/libexec/luch/luch-kms|/var/lib/luch-kms/luch-kms) ;; *) echo "luch: not a place for luch-kms: $2" >&2; exit 2;; esac; case $3 in setcap|/usr/sbin/setcap|/sbin/setcap|/usr/bin/setcap|/bin/setcap) ;; *) echo "luch: not setcap: $3" >&2; exit 2;; esac; [ -f "$1" ] && [ ! -L "$1" ] || { echo "luch: not a plain file: $1" >&2; exit 2; }; exec 3<"$1"; u=$(stat -L -c %u /dev/fd/3); [ -f /dev/fd/3 ] && [ ! -L "$1" ] && [ "$(stat -L -c %d:%i /dev/fd/3)" = "$(stat -c %d:%i -- "$1")" ] && [ "$u" != 0 ] && [ "$u" = "${PKEXEC_UID:-${SUDO_UID:-$u}}" ] || { echo "luch: $1 is not a file of the user who asked" >&2; exit 2; }; install -d -o root -g root -m 0755 "${2%/*}"; rm -f "$2.new"; cat <&3 >"$2.new"; chown root:root "$2.new"; chmod 0755 "$2.new"; "$3" cap_sys_admin+ep "$2.new"; mv -f "$2.new" "$2""#;
+
+/// The command (after `sudo` or `pkexec`) that gives the fast mode its permission: root's copy made from `from`, or,
+/// from an older luchd that names no copy, setcap on `kms` itself.
+pub fn fast_mode_argv(setcap: &str, kms: &str, from: &str) -> Vec<String> {
+    if from.is_empty() {
+        return [setcap, "cap_sys_admin+ep", kms].map(String::from).to_vec();
+    }
+    ["/bin/sh", "-c", KMS_ROOT_SH, "sh", from, kms, setcap]
+        .map(String::from)
+        .to_vec()
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_fast_mode_is_given_to_roots_copy_only() {
+        let argv = super::fast_mode_argv(
+            "/usr/sbin/setcap",
+            "/usr/local/libexec/luch/luch-kms",
+            "/home/a/.local/bin/luch-kms",
+        );
+        assert_eq!(argv[..3], ["/bin/sh", "-c", super::KMS_ROOT_SH]);
+        assert_eq!(
+            argv[3..],
+            [
+                "sh",
+                "/home/a/.local/bin/luch-kms",
+                "/usr/local/libexec/luch/luch-kms",
+                "/usr/sbin/setcap"
+            ]
+        );
+        let install =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../install.sh")).unwrap();
+        assert!(
+            install.contains(&format!("KMS_ROOT_SH='{}'", super::KMS_ROOT_SH)),
+            "the same lines as install.sh"
+        );
+    }
+
     use super::*;
 
     #[test]

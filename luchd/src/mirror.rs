@@ -3619,11 +3619,27 @@ fn kms_permission_missing_for(exe: &std::path::Path, served: bool) -> Option<Str
         // On file, but the kernel may ignore it (nosuid, NoNewPrivileges): setcap would not help.
         return cap_ignored(true, mounted_nosuid(path), no_new_privs(), path);
     }
-    Some(format!(
-        "the fast mode needs its permission again (luch-kms was replaced, by an update or a new install): \
-         \"Allow the fast mode again\" in the Luch menu asks for your password, or run: \
-         sudo setcap cap_sys_admin+ep {path}. The other modes work meanwhile"
-    ))
+    use std::os::unix::fs::MetadataExt;
+    let roots = std::fs::metadata(path).is_ok_and(|m| m.uid() == 0);
+    Some(permission_words(path, roots))
+}
+
+/// What to do for a luch-kms at `path` without its capability. Only a copy root owns may have it: the owner of a file
+/// can rewrite it in place and keep the capability, so on the user's own copy it would be the user's to misuse.
+fn permission_words(path: &str, roots: bool) -> String {
+    if roots {
+        format!(
+            "the fast mode needs its permission again (luch-kms was replaced, by an update or a new install): \
+             \"Allow the fast mode again\" in the Luch menu asks for your password, or run: \
+             sudo setcap cap_sys_admin+ep {path}. The other modes work meanwhile"
+        )
+    } else {
+        format!(
+            "the fast mode needs its permission, which only a copy of luch-kms that root owns may have ({path} is \
+             yours): \"Allow the fast mode again\" in the Luch menu asks for your password, or run the install \
+             again. The other modes work meanwhile"
+        )
+    }
 }
 
 fn kms_exe() -> std::path::PathBuf {
@@ -5910,10 +5926,15 @@ mod tests {
         std::fs::write(&f, b"#!/bin/sh\n").unwrap();
         let why = kms_permission_missing_for(&f, false).unwrap();
         assert!(why.contains("Allow the fast mode again"), "{why}");
+        // setcap is suggested only for a file root owns.
+        let roots = permission_words("/usr/local/libexec/luch/luch-kms", true);
         assert!(
-            why.contains(&format!("setcap cap_sys_admin+ep {}", f.display())),
-            "{why}"
+            roots.contains("setcap cap_sys_admin+ep /usr/local/libexec/luch/luch-kms"),
+            "{roots}"
         );
+        let users = permission_words("/home/a/.local/bin/luch-kms", false);
+        assert!(!users.contains("setcap"), "{users}");
+        assert!(users.contains("Allow the fast mode again"), "{users}");
         assert_eq!(
             kms_permission_missing_for(&f, true),
             None,

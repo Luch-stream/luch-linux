@@ -9,6 +9,9 @@
 # replaced (a modified Loader, such as the Russian build, would be overwritten). LUCH_MANAGE_DECKY=1 gives the old
 # behaviour: update it if outdated, and reinstall it if it breaks. luch-deckyheal (a root timer it sets up) puts the
 # plugin back and restarts Decky Loader if an update breaks them.
+# Root takes nothing from this Flatpak (it is the user's, and any program of the user's may change it): the root part
+# downloads luch.flatpak itself, checks its SHA-256 and installs the plugin, the fast-mode helper and the self-heal from
+# that copy (deckyheal/luch-deck-root.sh, issue #26).
 set -euo pipefail
 MANAGE_DECKY=${LUCH_MANAGE_DECKY:-0}
 
@@ -34,11 +37,13 @@ UNIT=$HOME/.config/systemd/user/luchd-flatpak.service
 
 list() {
     cat <<EOF
-$PLUGIN_DIR   the Decky Loader plugin and the fast-mode helper (needs root: the folder belongs to Decky)
+$PLUGIN_DIR   the Decky Loader plugin, root's (the folder belongs to Decky)
+/var/lib/luch/helper   the fast-mode helper (luch-kms), root's: Decky starts it as root
 $UNIT   starts luchd with your session
 ~/.local/share/plasma/plasmoids/toxblh.luch.panel   the Luch widget for the system tray (a popup to pick the receiver and the mode)
 /etc/systemd/system/luch-deckyheal.{service,timer}, /var/lib/luch/, /etc/luch/   the self-heal: at boot and every 15 minutes it
-    puts the plugin back and restarts Decky Loader if an update broke them (journalctl -u luch-deckyheal)
+    puts the plugin back and restarts Decky Loader if an update broke them, and takes a new release (downloaded and
+    checked by root) when the Flatpak was updated (journalctl -u luch-deckyheal)
 EOF
 }
 
@@ -51,7 +56,12 @@ case "${1:-}" in
     --dry-run) DRY=1 ;;
     --list) list; exit 0 ;;
     --remove)
-        host pkexec sh -c "systemctl disable --now luch-deckyheal.timer 2>/dev/null; rm -rf /etc/systemd/system/luch-deckyheal.service /etc/systemd/system/luch-deckyheal.timer /etc/luch /var/lib/luch; systemctl daemon-reload; rm -rf '$PLUGIN_DIR'; systemctl restart plugin_loader" || true
+        # root's own script when it is there (root takes the plugin folder from it, not from here); an older install's
+        # leftovers else
+        # The user and the plugin folder are arguments, not part of the script: nothing of theirs is read as code.
+        # The plugin folder of an older install is in the home folder: removed as the user, never by root by its path.
+        host pkexec /bin/sh -c 'if [ -x /var/lib/luch/luch-deck-root.sh ] && [ "$(stat -c %u /var/lib/luch/luch-deck-root.sh)" = 0 ]; then /var/lib/luch/luch-deck-root.sh remove "$1"; else
+            systemctl disable --now luch-deckyheal.timer 2>/dev/null; rm -rf /etc/systemd/system/luch-deckyheal.service /etc/systemd/system/luch-deckyheal.timer /etc/luch /var/lib/luch; systemctl daemon-reload; runuser -u "$1" -- rm -rf -- "$2" 2>/dev/null; systemctl restart plugin_loader; fi' sh "$(id -un)" "$PLUGIN_DIR" || true
         host sh -c "systemctl --user disable --now luchd-flatpak.service 2>/dev/null; rm -f '$UNIT'; systemctl --user daemon-reload
             rm -rf \$HOME/.local/share/plasma/plasmoids/toxblh.luch.panel
             qdbus6 org.kde.plasmashell /PlasmaShell org.kde.PlasmaShell.evaluateScript 'for (var p of panels()) for (var w of p.widgets()) if (w.type==\"org.kde.plasma.systemtray\") { w.currentConfigGroup=[\"General\"]; [\"extraItems\",\"shownItems\",\"hiddenItems\"].forEach(function(k){ var a=w.readConfig(k).toString().split(\",\").filter(function(i){ return i!=\"toxblh.luch.panel\" && i!=\"toxblh.luch.Luch\" && i!=\"toxblh.luch.Luch.desktop\" }); w.writeConfig(k, a.join(\",\")) }); w.reloadConfig() }' >/dev/null 2>&1; true"
@@ -74,7 +84,8 @@ fi
 LOG=${XDG_CACHE_HOME:-$HOME/.cache}/luch-setup.log
 mkdir -p "$(dirname "$LOG")"; : > "$LOG"
 STF=${XDG_RUNTIME_DIR:-/tmp}/luch-setup.progress
-LOC=$(host flatpak info --show-location toxblh.luch.Luch)
+APP=toxblh.luch.Luch
+LOC=$(host flatpak info --show-location $APP)
 USER_NAME=$(id -un)
 LOGO="$LOC/files/share/luch/luch.png"
 # The dialogs show the Luch icon by name; the session may not look in the Flatpak exports yet, so tell kdialog where they are.
@@ -88,32 +99,46 @@ if [ "$MANAGE_DECKY" = 1 ]; then
     if [ -n "$new" ] && [ "$cur" != "$new" ]; then need_decky=1; fi
 fi
 
-# All the root work is one pkexec (one password prompt). It prints a line after each stage it finishes.
+# All the root work is one pkexec (one password prompt). It prints a line after each stage it finishes. It downloads
+# the release itself (GitHub, then ALS), checks it against the SHA-256 the release publishes and unpacks it into a
+# Flatpak installation of root's own, in a folder only root can open: what root installs and runs comes from there.
+RELEASES="https://github.com/Luch-stream/luch-linux/releases/download/deck-latest https://altlinux.space/Luch/luch-linux/releases/download/deck-latest"
+# The user, LUCH_MANAGE_DECKY and whether Decky Loader is needed are the script's arguments ($1 $2 $3), not part of its
+# text: nothing from the environment is read as code by root.
 ROOT_SCRIPT="
     set -e
     echo start
-    mkdir -p /var/lib/luch /etc/luch
-    install -m755 '$LOC/files/share/luch/deckyheal/luch-decky-install.sh' /var/lib/luch/luch-decky-install.sh
-    if [ $need_decky = 1 ]; then LUCH_USER='$USER_NAME' /var/lib/luch/luch-decky-install.sh; fi
-    echo decky
-    rm -rf '$PLUGIN_DIR'
-    mkdir -p '$PLUGIN_DIR/helper' /var/lib/luch /etc/luch
-    cp -a '$LOC/files/share/luch/decky-plugin/.' '$PLUGIN_DIR/'
-    cp -a '$LOC/files/share/luch/helper/.' '$PLUGIN_DIR/helper/'
-    chmod 755 '$PLUGIN_DIR/helper/luch-kms'
-    rm -rf /var/lib/luch/plugin; cp -a '$PLUGIN_DIR' /var/lib/luch/plugin
-    install -m755 '$LOC/files/share/luch/deckyheal/luch-deckyheal.sh' /var/lib/luch/luch-deckyheal.sh
-    install -m644 '$LOC/files/share/luch/deckyheal/luch-deckyheal.service' '$LOC/files/share/luch/deckyheal/luch-deckyheal.timer' /etc/systemd/system/
-    printf 'LUCH_USER=$USER_NAME\nLUCH_MANAGE_DECKY=$MANAGE_DECKY\n' > /etc/luch/heal.conf
-    systemctl daemon-reload; systemctl enable --now luch-deckyheal.timer
-    # The Luch plugin 0.4.0 from the Decky store made these folders as root; the widget (put by the user below) needs them back.
-    for d in '$HOME/.local/share/plasma' '$HOME/.local/share/plasma/plasmoids' '$HOME/.local/share/icons/hicolor/scalable/apps'; do
-        if [ -d \"\$d\" ]; then chown '$USER_NAME:' \"\$d\"; fi
+    umask 022
+    user=\$1 manage=\$2 need=\$3
+    case \$manage\$need in 00|01|10|11) ;; *) echo 'luch-setup: bad arguments' >&2; exit 1 ;; esac
+    id -u -- \"\$user\" >/dev/null
+    T=\$(mktemp -d)
+    trap 'rm -rf \"\$T\"' EXIT
+    # the SHA-256 the first source that answers publishes (GitHub; ALS when GitHub cannot be reached), then only the
+    # luch.flatpak with it, from whichever source has it: a source behind the other is never taken
+    sha= want=
+    for base in $RELEASES; do
+        if curl -fsSL --proto =https --proto-redir =https -m 30 --max-filesize 4096 -o \"\$T/sum\" \"\$base/luch.flatpak.sha256\"; then
+            want=\$(head -c 4096 \"\$T/sum\" | cut -d' ' -f1)
+            case \$want in *[!0-9a-f]*) want= ;; esac
+            [ \${#want} = 64 ] && break
+            want=
+        fi
     done
-    if [ -e '$HOME/.local/share/plasma/plasmoids/toxblh.luch.panel' ]; then chown -R '$USER_NAME:' '$HOME/.local/share/plasma/plasmoids/toxblh.luch.panel'; fi
-    if grep -qsE '^disable-(user-service-)?publishing=yes' /etc/avahi/avahi-daemon.conf; then sed -i -E 's/^(disable-(user-service-)?publishing)=yes/\\1=no/' /etc/avahi/avahi-daemon.conf; systemctl restart avahi-daemon; fi
-    systemctl restart plugin_loader
-    echo plugin
+    [ -n \"\$want\" ] || { echo 'luch-setup: no source publishes a SHA-256 for luch.flatpak' >&2; exit 1; }
+    for base in $RELEASES; do
+        rm -f \"\$T/luch.flatpak\"
+        if curl -fsSL --proto =https --proto-redir =https -m 300 --max-filesize 268435456 -o \"\$T/luch.flatpak\" \"\$base/luch.flatpak\"; then
+            got=\$(sha256sum < \"\$T/luch.flatpak\" | cut -d' ' -f1)
+            if [ \"\$got\" = \"\$want\" ]; then sha=\$got; break; fi
+            echo \"luch-setup: \$base: luch.flatpak is not the published release\" >&2
+        fi
+    done
+    [ -n \"\$sha\" ] || { echo 'luch-setup: no source gave the published luch.flatpak' >&2; exit 1; }
+    FLATPAK_USER_DIR=\"\$T/fp\" flatpak install --user --no-deps --noninteractive -y \"\$T/luch.flatpak\" >&2
+    commit=\$(FLATPAK_USER_DIR=\"\$T/fp\" flatpak info --user -c $APP)
+    S=\"\$T/fp/app/$APP/current/active/files/share/luch\"
+    bash \"\$S/deckyheal/luch-deck-root.sh\" setup \"\$user\" \"\$manage\" \"\$need\" \"\$S\" \"\$sha\" \"\$commit\"
 "
 
 user_part() {
@@ -285,7 +310,7 @@ fail() {
 # Stages 1-2: Decky Loader and the plugin (root, one password prompt). The job prints "start" when the password is
 # accepted, a line per stage, and "exit:N" at the end.
 : > "$STF"
-( host pkexec sh -c "$ROOT_SCRIPT" >> "$STF" 2>> "$LOG"; echo "exit:$?" >> "$STF" ) & JOB=$!
+( host pkexec /bin/sh -c "$ROOT_SCRIPT" sh "$USER_NAME" "$MANAGE_DECKY" "$need_decky" >> "$STF" 2>> "$LOG"; echo "exit:$?" >> "$STF" ) & JOB=$!
 if [ "$MODE" = menu ]; then
     # Nothing but the system's password dialog is on the screen until the password is accepted.
     until grep -q '^start' "$STF" || job_over; do sleep 0.3; done
@@ -316,5 +341,6 @@ if [ "$MODE" = gui ]; then
     kd --title "$TITLE" --ok-label "$(t 'Finish' 'Завершить')" --msgbox "$DONE_MSG"$'\n\n'"$HINT"
 else
     draw 4 0 100 "$DONE_MSG"
-    F=; line "$C_MUT$HINT" ${#HINT}; printf '%s' "$F"
+    # Without a terminal (and without kdialog) there are no colours: plain lines.
+    if [ $tty = 1 ]; then F=; line "$C_MUT$HINT" ${#HINT}; printf '%s' "$F"; else printf '%s\n%s\n' "$DONE_MSG" "$HINT"; fi
 fi

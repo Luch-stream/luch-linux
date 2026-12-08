@@ -1355,17 +1355,17 @@ async fn update_now(p: &Luch1Proxy<'_>) -> Result<(), String> {
             said = line;
         }
         let setcap = v["setcap"].as_str().unwrap_or("");
+        let from = v["setcap_from"].as_str().unwrap_or("");
         if !setcap.is_empty() && !setcap_done {
             setcap_done = true;
             println!("the fast mode needs its permission again (sudo asks for your password)");
+            let argv = fast_mode_argv("setcap", setcap, from);
             let ok = std::process::Command::new("sudo")
-                .args(["setcap", "cap_sys_admin+ep", setcap])
+                .args(&argv)
                 .status()
                 .is_ok_and(|s| s.success());
             if !ok {
-                println!(
-                    "not given: the other modes work; later: sudo setcap cap_sys_admin+ep {setcap}"
-                );
+                println!("not given: the other modes work; later: luchctl update now, or the install again");
             }
         }
         if state == "restarting" {
@@ -2048,8 +2048,48 @@ fn direct_line(s: &serde_json::Value) -> Option<String> {
     })
 }
 
+/// What root runs to make its luch-kms from the user's copy: the same lines as install.sh's KMS_ROOT_SH (`$1` the
+/// user's copy, `$2` root's, `$3` setcap). The capability goes only to a file root owns: on the user's own, any program
+/// of the user's could rewrite it in place and keep it.
+pub const KMS_ROOT_SH: &str = r#"set -e; umask 022; case $2 in /usr/local/libexec/luch/luch-kms|/var/lib/luch-kms/luch-kms) ;; *) echo "luch: not a place for luch-kms: $2" >&2; exit 2;; esac; case $3 in setcap|/usr/sbin/setcap|/sbin/setcap|/usr/bin/setcap|/bin/setcap) ;; *) echo "luch: not setcap: $3" >&2; exit 2;; esac; [ -f "$1" ] && [ ! -L "$1" ] || { echo "luch: not a plain file: $1" >&2; exit 2; }; exec 3<"$1"; u=$(stat -L -c %u /dev/fd/3); [ -f /dev/fd/3 ] && [ ! -L "$1" ] && [ "$(stat -L -c %d:%i /dev/fd/3)" = "$(stat -c %d:%i -- "$1")" ] && [ "$u" != 0 ] && [ "$u" = "${PKEXEC_UID:-${SUDO_UID:-$u}}" ] || { echo "luch: $1 is not a file of the user who asked" >&2; exit 2; }; install -d -o root -g root -m 0755 "${2%/*}"; rm -f "$2.new"; cat <&3 >"$2.new"; chown root:root "$2.new"; chmod 0755 "$2.new"; "$3" cap_sys_admin+ep "$2.new"; mv -f "$2.new" "$2""#;
+
+/// The command (after `sudo` or `pkexec`) that gives the fast mode its permission: root's copy made from `from`, or,
+/// from an older luchd that names no copy, setcap on `kms` itself.
+pub fn fast_mode_argv(setcap: &str, kms: &str, from: &str) -> Vec<String> {
+    if from.is_empty() {
+        return [setcap, "cap_sys_admin+ep", kms].map(String::from).to_vec();
+    }
+    ["/bin/sh", "-c", KMS_ROOT_SH, "sh", from, kms, setcap]
+        .map(String::from)
+        .to_vec()
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_fast_mode_is_given_to_roots_copy_only() {
+        let argv = super::fast_mode_argv(
+            "/usr/sbin/setcap",
+            "/usr/local/libexec/luch/luch-kms",
+            "/home/a/.local/bin/luch-kms",
+        );
+        assert_eq!(argv[..3], ["/bin/sh", "-c", super::KMS_ROOT_SH]);
+        assert_eq!(
+            argv[3..],
+            [
+                "sh",
+                "/home/a/.local/bin/luch-kms",
+                "/usr/local/libexec/luch/luch-kms",
+                "/usr/sbin/setcap"
+            ]
+        );
+        let install =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../install.sh")).unwrap();
+        assert!(
+            install.contains(&format!("KMS_ROOT_SH='{}'", super::KMS_ROOT_SH)),
+            "the same lines as install.sh"
+        );
+    }
     #[test]
     fn wifi_direct_is_said_in_lines() {
         use super::wifi_direct_lines;

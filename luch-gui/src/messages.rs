@@ -101,7 +101,8 @@ pub enum Command {
     InstallUpdate,
     StartService,
     /// Gives the `luch-kms` at this path its right again, through polkit's password dialog.
-    AllowFastMode(String),
+    /// Root's luch-kms, and the user's copy it is made from.
+    AllowFastMode(String, String),
     /// Whose `Stats` to read over and over.
     Watch(Vec<String>),
     /// Ask which files to send to this receiver, in the desktop's dialog with this title.

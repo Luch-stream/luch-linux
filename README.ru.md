@@ -148,7 +148,7 @@ git clone https://github.com/Luch-stream/luch-linux && cd luch-linux
 ```
 
 В копии репозитория `install.sh` собирает и ставит `luchd`, `luchctl`, `luch-kms`, `luch-recv` и `luch-gui` в `~/.cargo/bin`, выдаёт
-`luch-kms` право `CAP_SYS_ADMIN` (спросит sudo), ставит и запускает пользовательскую службу
+право `CAP_SYS_ADMIN` копии `luch-kms`, принадлежащей root (спросит sudo), ставит и запускает пользовательскую службу
 `luchd`, ставит расширение GNOME, добавляет окно в меню приложений и «Показать на ТВ» в файловые менеджеры (ниже). Выйдите из сеанса и
 войдите снова, чтобы GNOME Shell подхватил расширение.
 
@@ -156,8 +156,10 @@ git clone https://github.com/Luch-stream/luch-linux && cd luch-linux
 
 ```sh
 cargo install --path luchd && cargo install --path luchctl && cargo install --path luch-kms
-sudo setcap cap_sys_admin+ep ~/.cargo/bin/luch-kms      # повторять после каждой переустановки luch-kms
+sudo install -D -o root -g root -m 0755 ~/.cargo/bin/luch-kms /usr/local/libexec/luch/luch-kms  # повторять после
+sudo setcap cap_sys_admin+ep /usr/local/libexec/luch/luch-kms                                # каждой сборки luch-kms
 install -Dm644 contrib/luchd.service ~/.config/systemd/user/luchd.service
+printf '[Service]\nEnvironment=LUCH_KMS=/usr/local/libexec/luch/luch-kms\n' >>~/.config/systemd/user/luchd.service
 systemctl --user daemon-reload && systemctl --user enable --now luchd
 cp -r gnome-extension/luch@toxblh.github.io ~/.local/share/gnome-shell/extensions/
 gnome-extensions enable luch@toxblh.github.io           # на Wayland — после повторного входа
@@ -165,7 +167,14 @@ gnome-extensions enable luch@toxblh.github.io           # на Wayland — по�
 
 Зачем `CAP_SYS_ADMIN`: ядро отдаёт дескрипторы чужих буферов экрана только привилегированным
 процессам (захвату KMS у Sunshine нужно то же самое). Право получает только крошечный бинарник
-`luch-kms`, а `luchd` работает без привилегий. Без этого права используйте режимы через портал.
+`luch-kms`, а `luchd` работает без привилегий. Без этого права используйте режимы через портал. Право ставится только
+на копию, которая принадлежит root и лежит в папке root (`/usr/local/libexec/luch`, или `/var/lib/luch-kms`, где `/usr`
+только для чтения): никогда не делайте `setcap` для `luch-kms` в домашней папке. Владелец файла может переписать его на
+месте (через общее отображение в память), а ядро сохранит право, так что на вашей копии `CAP_SYS_ADMIN` получила бы
+любая программа, запущенная от вас. Луч до 0.6.2 включительно делал именно так; его следующее обновление переносит право на копию
+root (меню один раз спросит пароль). Копия root делается из вашей такой, какая она в момент ввода пароля
+(install.sh, обновление или «Разрешить быстрый режим снова»): только из обычного вашего файла (не ссылки) и только в одну
+из этих двух папок, поэтому вводите пароль только для Луча, который поставили сами.
 
 ## Использование
 
@@ -316,7 +325,9 @@ luchd или в его окружении (docs/dbus.md, `SendReport`).
 Flatpak Луча, а после пароля — плагин для Decky Loader (и сам Decky Loader, если его нет), виджет Луча в трее и таймер,
 который возвращает плагин, если его убрало обновление SteamOS. Экран показывается из игрового режима (`···` → Decky →
 Луч) или из виджета в режиме рабочего стола; первый показ на ТВ — сопряжение (ТВ показывает код, его вводят в панели).
-Обновление Flatpak само приносит новую панель и помощник быстрого режима. Что куда ставится: `luch-setup --list` и
+Обновление Flatpak само приносит новую панель и помощник быстрого режима: таймер самовосстановления от root сам
+скачивает этот выпуск, сверяет SHA-256 и ставит их оттуда (root никогда не берёт файлы из вашего Flatpak: его может
+изменить любая программа, запущенная от вас). Что куда ставится: `luch-setup --list` и
 [packaging/flatpak](packaging/flatpak/README.md).
 
 Строка из раздела **Установка** на Деке тоже работает: тогда Луч ставится в домашнюю папку, без панели для игрового
@@ -335,7 +346,8 @@ Flatpak Луча, а после пароля — плагин для Decky Loade
   [docs/wifi-direct.md](docs/wifi-direct.md). Показ на такой ТВ: `luchctl mirror <ТВ>` говорит каждый шаг (Asking the
   TV…, Waiting for Allow on the TV, Connecting…); так — один ТВ за раз, а Wi-Fi ноутбука остаётся в своей сети, где
   карта это умеет.
-- `fast` падает с «needs CAP_SYS_ADMIN»: повторите `setcap` (переустановка его сбрасывает).
+- `fast` падает с «needs CAP_SYS_ADMIN»: «Разрешить быстрый режим снова» в меню, `luchctl update now` или повторная
+  установка с паролем (у нового `luch-kms` нет права, пока из него не сделана копия root).
 - Логи: `journalctl --user -u luchd -f`. `LUCH_PROBE=1` в окружении службы выводит задержку по этапам.
 
 ## Лицензия

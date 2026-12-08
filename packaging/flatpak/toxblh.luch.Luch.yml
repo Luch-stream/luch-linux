@@ -82,6 +82,7 @@ modules:
       - install -Dm644 packaging/flatpak/deck/Install-Luch.desktop /app/share/luch/Install-Luch.desktop
       - install -Dm755 packaging/flatpak/deck/deckyheal/luch-deckyheal.sh /app/share/luch/deckyheal/luch-deckyheal.sh
       - install -Dm755 packaging/flatpak/deck/deckyheal/luch-decky-install.sh /app/share/luch/deckyheal/luch-decky-install.sh
+      - install -Dm755 packaging/flatpak/deck/deckyheal/luch-deck-root.sh /app/share/luch/deckyheal/luch-deck-root.sh
       - install -Dm644 packaging/flatpak/deck/deckyheal/luch-deckyheal.service /app/share/luch/deckyheal/luch-deckyheal.service
       - install -Dm644 packaging/flatpak/deck/deckyheal/luch-deckyheal.timer /app/share/luch/deckyheal/luch-deckyheal.timer
       - install -Dm644 assets/luch.png /app/share/luch/luch.png

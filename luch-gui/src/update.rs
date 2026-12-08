@@ -9,8 +9,10 @@ pub struct Update {
     pub can_install: bool,
     pub how: String,
     pub state: State,
-    /// The path of a `luch-kms` an update replaced: the fast mode needs `setcap` on it again.
+    /// Root's `luch-kms` (the one with the capability), to make again after an update: the fast mode is off until then.
     pub setcap: Option<String>,
+    /// The user's copy it is made from (empty from an older luchd: then setcap on `setcap` itself).
+    pub setcap_from: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -47,6 +49,7 @@ impl Update {
             how: text("how"),
             state,
             setcap: Some(text("setcap")).filter(|path| !path.is_empty()),
+            setcap_from: text("setcap_from"),
         }
     }
 }
@@ -67,8 +70,14 @@ mod tests {
 
     #[test]
     fn a_replaced_helper_waits_for_its_right() {
-        let u = Update::parse(r#"{"setcap":"/home/a/.local/bin/luch-kms"}"#);
-        assert_eq!(u.setcap.as_deref(), Some("/home/a/.local/bin/luch-kms"));
+        let u = Update::parse(
+            r#"{"setcap":"/usr/local/libexec/luch/luch-kms","setcap_from":"/home/a/.local/bin/luch-kms"}"#,
+        );
+        assert_eq!(
+            u.setcap.as_deref(),
+            Some("/usr/local/libexec/luch/luch-kms")
+        );
+        assert_eq!(u.setcap_from, "/home/a/.local/bin/luch-kms");
         assert_eq!(Update::parse(r#"{"setcap":""}"#).setcap, None);
     }
 
