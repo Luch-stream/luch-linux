@@ -665,6 +665,12 @@ fn member_start(
     who: &MemberId,
 ) -> Value {
     let mut start = if who.video() {
+        let mut video = video.clone();
+        // One picture for every TV of the group: SDR BT.709, whatever the first TV's start chose (as the Mac and
+        // Windows send it).
+        if video.is_object() {
+            video["color"] = luch_proto::color::SDR.json();
+        }
         json!({"t": "start", "mode": "mirror", "video": video})
     } else {
         json!({"t": "start", "mode": "audio"})
@@ -6942,6 +6948,29 @@ mod tests {
         );
         colored["video"]["color"] = json!("bt2020");
         assert!(!luch_proto::schema::errors("start", &colored).is_empty());
+    }
+
+    /// A group's members share one picture: SDR BT.709, whatever colour the first TV's start chose (as the Mac and
+    /// Windows do).
+    #[test]
+    fn a_member_is_sent_sdr() {
+        let mut video =
+            json!({"codec": luch_proto::session::HEVC, "width": 3840, "height": 2160, "fps": 60});
+        video["color"] = luch_proto::color::PQ.json();
+        let who = MemberId {
+            id: "m".into(),
+            name: "Member".into(),
+            role: "both".into(),
+            offset_ms: 0.0,
+        };
+        let s = member_start(
+            &video,
+            &None,
+            ("g", 1, crate::sync::Mode::Interactive, 20.0),
+            &who,
+        );
+        assert_eq!(s["video"]["color"], luch_proto::color::SDR.json());
+        luch_proto::schema::assert_valid("start", &s);
     }
 
     #[test]
