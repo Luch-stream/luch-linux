@@ -2140,9 +2140,21 @@ impl Luch {
                 )))
             }
         };
-        let w = self.st.lock().await.screen_asks.remove(&id);
-        let (_, tx) = w.ok_or_else(|| fdo::Error::InvalidArgs(format!("no TV asking as {id}")))?;
-        let _ = tx.send(person);
+        let mut st = self.st.lock().await;
+        let offered = st.screen_asks.get(&id).map(|(v, _)| v["always"] == true);
+        match offered {
+            None => return Err(fdo::Error::InvalidArgs(format!("no TV asking as {id}"))),
+            // Allow always only where the question offers it (not under "ask every time").
+            Some(false) if person == Person::AllowAlways => {
+                return Err(fdo::Error::InvalidArgs(
+                    "this question offers allow or deny only".into(),
+                ))
+            }
+            Some(_) => {}
+        }
+        if let Some((_, tx)) = st.screen_asks.remove(&id) {
+            let _ = tx.send(person);
+        }
         Ok(())
     }
 
@@ -7277,23 +7289,34 @@ impl asks::Host for AskHost {
         let (tv, name) = (tv.to_string(), name.to_string());
         Box::pin(async move {
             use luch_proto::screen_ask::Person;
+            static GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            let gen = GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let (tx, rx) = oneshot::channel();
             self.st.lock().await.screen_asks.insert(
                 tv.clone(),
-                (json!({"id": tv, "name": name, "always": always}), tx),
+                (
+                    json!({"id": tv, "name": name, "always": always, "gen": gen}),
+                    tx,
+                ),
             );
             // Whatever ends the wait (an answer, the TV going, the minute), the question goes with it.
             struct Gone {
                 st: Shared,
                 tv: String,
+                /// This question's, so that a late cleanup never takes the TV's next question away.
+                gen: u64,
                 note: Arc<std::sync::Mutex<Option<(zbus::Proxy<'static>, u32)>>>,
             }
             impl Drop for Gone {
                 fn drop(&mut self) {
-                    let (st, tv) = (self.st.clone(), self.tv.clone());
+                    let (st, tv, gen) = (self.st.clone(), self.tv.clone(), self.gen);
                     let note = self.note.lock().unwrap_or_else(|e| e.into_inner()).take();
                     tokio::spawn(async move {
-                        st.lock().await.screen_asks.remove(&tv);
+                        let mut s = st.lock().await;
+                        if s.screen_asks.get(&tv).is_some_and(|(v, _)| v["gen"] == gen) {
+                            s.screen_asks.remove(&tv);
+                        }
+                        drop(s);
                         if let Some((p, id)) = note {
                             let _ = timeout(
                                 Duration::from_secs(2),
@@ -7307,6 +7330,7 @@ impl asks::Host for AskHost {
             let gone = Gone {
                 st: self.st.clone(),
                 tv: tv.clone(),
+                gen,
                 note: Arc::default(),
             };
             if let Ok(iface) = self
@@ -7367,6 +7391,14 @@ impl asks::Host for AskHost {
     }
 }
 
+/// Text for a notification, which servers may read as markup: a TV's name is shown as it is, never as a link or a
+/// picture.
+fn markup(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
 /// The question as a notification: Allow, (Allow always,) Deny; closed by its person, Dismissed. None when there is
 /// no notification server.
 async fn ask_note(
@@ -7400,8 +7432,8 @@ async fn ask_note(
                 "Luch",
                 0u32,
                 "video-display",
-                format!("{tv} asks for this screen"),
-                format!("Show this computer's screen on {tv}?"),
+                format!("{} asks for this screen", markup(tv)),
+                format!("Show this computer's screen on {}?", markup(tv)),
                 actions,
                 hints,
                 0i32,
@@ -7457,8 +7489,8 @@ async fn showing_note(conn: &Connection, st: &Shared, tv: &str, name: &str) {
                 "Luch",
                 0u32,
                 "video-display",
-                format!("{name} is showing this screen"),
-                format!("{name} asked for it. Stop to end the show."),
+                format!("{} is showing this screen", markup(name)),
+                format!("{} asked for it. Stop to end the show.", markup(name)),
                 vec!["stop", "Stop"],
                 hints,
                 0i32,

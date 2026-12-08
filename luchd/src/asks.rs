@@ -8,7 +8,7 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use futures_util::future::BoxFuture;
@@ -16,7 +16,7 @@ use luch_proto::msg::{Message, ScreenRequest};
 use luch_proto::screen_ask::{self as rule, Decision, Facts, History, Person, Setting};
 use serde_json::{json, Value};
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
+    io::{AsyncReadExt, BufReader},
     net::{TcpListener, TcpStream},
 };
 
@@ -54,18 +54,33 @@ fn settings(dir: &Path) -> HashMap<String, Value> {
         .unwrap_or_default()
 }
 
-/// The setting for a TV and whether Allow always was chosen for it.
+/// Written whole under another name and renamed: a crash in between leaves the old settings, never none.
+fn save(dir: &Path, all: &HashMap<String, Value>) -> io::Result<()> {
+    let tmp = dir.join("screen-asks.json.new");
+    fs::write(&tmp, serde_json::to_vec_pretty(all)?)?;
+    fs::rename(tmp, dir.join("screen-asks.json"))
+}
+
+/// The pin a remembered yes belongs to: the TV paired again under its id with another key is asked again.
+fn pin_of(dir: &Path, tv: &str) -> String {
+    pair::pinned_fp(dir, tv)
+        .map(|f| pair::hex(&f))
+        .unwrap_or_default()
+}
+
+/// The setting for a TV and whether Allow always was chosen for it, with the certificate it is paired with now.
 pub fn setting(dir: &Path, tv: &str) -> (Setting, bool) {
     let all = settings(dir);
     let Some(v) = all.get(tv) else {
         return (Setting::First, false);
     };
+    let pin = pin_of(dir, tv);
     (
         v["setting"]
             .as_str()
             .and_then(Setting::parse)
             .unwrap_or_default(),
-        v["always"].as_bool().unwrap_or(false),
+        v["always"].as_bool().unwrap_or(false) && !pin.is_empty() && v["fp"] == pin.as_str(),
     )
 }
 
@@ -73,25 +88,38 @@ pub fn set(dir: &Path, tv: &str, setting: Setting, always: bool) -> io::Result<(
     let mut all = settings(dir);
     all.insert(
         tv.to_string(),
-        json!({"setting": setting.as_str(), "always": always}),
+        json!({"setting": setting.as_str(), "always": always, "fp": pin_of(dir, tv)}),
     );
-    fs::write(
-        dir.join("screen-asks.json"),
-        serde_json::to_vec_pretty(&all)?,
-    )
+    save(dir, &all)
 }
 
 /// Forgetting a TV's pairing forgets its setting.
 pub fn forget(dir: &Path, tv: &str) -> io::Result<()> {
     let mut all = settings(dir);
     if all.remove(tv).is_some() {
-        fs::write(
-            dir.join("screen-asks.json"),
-            serde_json::to_vec_pretty(&all)?,
-        )?;
+        save(dir, &all)?;
     }
     Ok(())
 }
+
+/// A TV's name as it may be shown: one line, at most 200 characters (the schema's bound), no control characters.
+pub fn clean_name(name: &str) -> String {
+    let one: String = name
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(200)
+        .collect();
+    let one = one.trim().to_string();
+    if one.is_empty() {
+        "A TV".into()
+    } else {
+        one
+    }
+}
+
+/// Connections at once, in all and from one address: what a stranger on the LAN can hold open here.
+const CONNS: usize = 16;
+const CONNS_PER_ADDRESS: usize = 4;
 
 // ---------- the port ----------
 
@@ -103,7 +131,26 @@ pub struct Asks {
     /// This computer's name, for the words a TV shows.
     me: String,
     limits: Mutex<(History, bool)>,
-    start: Instant,
+    /// Open connections by address (CONNS, CONNS_PER_ADDRESS).
+    open: Mutex<HashMap<std::net::IpAddr, usize>>,
+}
+
+/// One connection counted while it lasts.
+struct Open<'a>(
+    &'a Mutex<HashMap<std::net::IpAddr, usize>>,
+    std::net::IpAddr,
+);
+
+impl Drop for Open<'_> {
+    fn drop(&mut self) {
+        let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = m.get_mut(&self.1) {
+            *n -= 1;
+            if *n == 0 {
+                m.remove(&self.1);
+            }
+        }
+    }
 }
 
 /// Lets the one question go when its connection ends, however it ends.
@@ -128,7 +175,7 @@ impl Asks {
             host,
             me,
             limits: Mutex::new((History::default(), false)),
-            start: Instant::now(),
+            open: Mutex::default(),
         }))
     }
 
@@ -147,8 +194,18 @@ impl Asks {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;
             };
+            {
+                let mut m = self.open.lock().unwrap_or_else(|e| e.into_inner());
+                let all: usize = m.values().sum();
+                let here = m.entry(from.ip()).or_default();
+                if all >= CONNS || *here >= CONNS_PER_ADDRESS {
+                    continue; // dropped: closed at once
+                }
+                *here += 1;
+            }
             let me = self.clone();
             tokio::spawn(async move {
+                let _open = Open(&me.open, from.ip());
                 if let Err(e) = me.one(s).await {
                     eprintln!("[luchd] screen request from {from}: {e}");
                 }
@@ -156,23 +213,35 @@ impl Asks {
         }
     }
 
+    /// Wall-clock seconds: the windows of the limits go on while the computer sleeps.
     fn now(&self) -> u64 {
-        self.start.elapsed().as_secs()
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
     }
 
     async fn one(&self, s: TcpStream) -> io::Result<()> {
         let _ = s.set_nodelay(true);
-        let tls = tokio::time::timeout(HELLO, self.acceptor.accept(s))
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "no TLS handshake"))??;
-        let fp = pair::client_fp(tls.get_ref().1)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "no certificate"))?;
-        let (rd, mut wr) = tokio::io::split(tls);
-        let mut rd = BufReader::new(rd);
-        let first = tokio::time::timeout(HELLO, crate::read_msg(&mut rd))
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "no request"))??
-            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "closed"))?;
+        // The handshake and the request within one deadline.
+        let (fp, mut rd, mut wr, first) = tokio::time::timeout(HELLO, async {
+            let tls = self.acceptor.accept(s).await?;
+            let fp = pair::client_fp(tls.get_ref().1)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "no certificate"))?;
+            let (rd, wr) = tokio::io::split(tls);
+            let mut rd = BufReader::new(rd);
+            let first = crate::read_msg(&mut rd)
+                .await?
+                .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "closed"))?;
+            Ok::<_, io::Error>((fp, rd, wr, first))
+        })
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "no TLS handshake and request in time",
+            )
+        })??;
         if first["t"] != ScreenRequest::T {
             let t = first["t"].as_str().unwrap_or("").to_string();
             crate::send(&mut wr, &json!({"t": "error", "code": "unknown", "for": t})).await?;
@@ -186,12 +255,18 @@ impl Asks {
             .and_then(|v| v["name"].as_str().map(str::to_string))
             .filter(|n| !n.is_empty() && paired)
             .unwrap_or_else(|| req.name.clone());
+        let name = clean_name(&name);
         let (setting, always) = setting(&self.dir, &req.id);
         let showing = paired && self.host.showing(&req.id).await;
         let key = pair::hex(&fp);
         let decision = {
             let mut l = self.limits.lock().unwrap_or_else(|e| e.into_inner());
-            let (asked, denied) = l.0.ages(&key, self.now());
+            // A TV that is not paired leaves nothing behind (it gets not_paired whatever its history).
+            let (asked, denied) = if paired {
+                l.0.ages(&key, self.now())
+            } else {
+                (Vec::new(), Vec::new())
+            };
             let d = rule::decide(&Facts {
                 paired,
                 setting,
@@ -228,8 +303,8 @@ impl Asks {
         crate::send(&mut wr, &rule::answer_line(&decision, None)).await?;
         // The TV saying anything more, or going, withdraws the request.
         let withdrawn = async {
-            let mut junk = String::new();
-            let _ = rd.read_line(&mut junk).await;
+            let mut one = [0u8; 1];
+            let _ = rd.read(&mut one).await;
         };
         let person = tokio::select! {
             p = tokio::time::timeout(ASK, self.host.ask(&req.id, &name, offer)) => p.unwrap_or(Person::Timeout),
@@ -549,6 +624,41 @@ mod tests {
         assert_eq!(a["reason"], "denied");
         assert!(a["retry_s"].as_u64().unwrap() > 3500);
         assert_eq!(r.fake.asked.lock().unwrap().len(), 3);
+        fs::remove_dir_all(&r.dir).unwrap();
+    }
+
+    #[test]
+    fn allow_always_belongs_to_the_pairing_it_was_given_under() {
+        let dir = std::env::temp_dir().join(format!("luch-asks-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        pair::pin(&dir, TV, &[1; 32], "Living room TV").unwrap();
+        set(&dir, TV, Setting::First, true).unwrap();
+        assert_eq!(setting(&dir, TV), (Setting::First, true));
+        // Paired again under its id with another key: asked again, the setting kept.
+        pair::pin(&dir, TV, &[2; 32], "Living room TV").unwrap();
+        assert_eq!(setting(&dir, TV), (Setting::First, false));
+        set(&dir, TV, Setting::Never, false).unwrap();
+        assert!(!dir.join("screen-asks.json.new").exists());
+        assert_eq!(setting(&dir, TV), (Setting::Never, false));
+        forget(&dir, TV).unwrap();
+        assert_eq!(setting(&dir, TV), (Setting::First, false));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_tvs_name_is_one_short_line() {
+        assert_eq!(clean_name("Living\nroom\u{7}TV"), "Living room TV");
+        assert_eq!(clean_name(&"x".repeat(5000)).chars().count(), 200);
+        assert_eq!(clean_name(" \t "), "A TV");
+    }
+
+    #[tokio::test]
+    async fn an_unpaired_certificate_leaves_no_history() {
+        let r = rig(Some(Person::Allow)).await;
+        for _ in 0..3 {
+            let mut rd = request(&r, TV).await;
+            assert_eq!(answer(&mut rd).await["reason"], "not_paired");
+        }
         fs::remove_dir_all(&r.dir).unwrap();
     }
 }

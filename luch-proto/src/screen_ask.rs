@@ -186,7 +186,12 @@ pub fn answered(setting: Setting, always: bool, person: Person) -> After {
     };
     let (decision, always, strike) = match person {
         Person::Allow => (Decision::Yes { remembered: false }, always, false),
-        Person::AllowAlways => (Decision::Yes { remembered: false }, true, false),
+        // Only the default setting offers it: under "ask every time" it is an Allow, nothing remembered.
+        Person::AllowAlways => (
+            Decision::Yes { remembered: false },
+            always || setting == Setting::First,
+            false,
+        ),
         Person::Deny => (no("denied"), always, true),
         Person::Timeout => (no("timeout"), always, false),
         Person::Dismissed => (no("dismissed"), always, false),
@@ -210,12 +215,17 @@ pub struct History {
 impl History {
     /// The ages (seconds ago) of `tv`'s questions and Denies at `now`; older than their windows are forgotten.
     pub fn ages(&mut self, tv: &str, now: u64) -> (Vec<u64>, Vec<u64>) {
+        // Nothing is made for a TV without history: a stranger's certificates leave nothing behind.
         let age = |m: &mut HashMap<String, Vec<u64>>, window: u64| {
-            let list = m.entry(tv.to_string()).or_default();
+            let Some(list) = m.get_mut(tv) else {
+                return Vec::new();
+            };
             list.retain(|t| now.saturating_sub(*t) < window);
-            list.iter()
-                .map(|t| now.saturating_sub(*t))
-                .collect::<Vec<u64>>()
+            let ages: Vec<u64> = list.iter().map(|t| now.saturating_sub(*t)).collect();
+            if list.is_empty() {
+                m.remove(tv);
+            }
+            ages
         };
         (
             age(&mut self.asked, PACE_WINDOW_S),
@@ -307,6 +317,13 @@ mod tests {
     }
 
     #[test]
+    fn allow_always_under_ask_every_time_is_an_allow() {
+        let after = answered(Setting::Ask, false, Person::AllowAlways);
+        assert_eq!(after.decision, Decision::Yes { remembered: false });
+        assert!(!after.always);
+    }
+
+    #[test]
     fn ask_every_time_and_never() {
         let ask = Facts {
             setting: Setting::Ask,
@@ -379,6 +396,10 @@ mod tests {
         assert_eq!(h.ages("tv", 600), (vec![100], vec![600]));
         assert_eq!(h.ages("tv", 3600), (vec![], vec![]));
         assert_eq!(h.ages("other", 3600), (vec![], vec![]));
+        assert!(
+            h.asked.is_empty() && h.denied.is_empty(),
+            "nothing kept for the empty"
+        );
     }
 
     #[test]
