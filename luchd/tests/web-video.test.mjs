@@ -96,3 +96,24 @@ test('a decoder is closed on a reset and on an error, and keyframes are asked at
   r.frame(false);
   assert.equal(r.keyframes(), 2);
 });
+
+test('a later start reopens the decoder and says what changed; another encoder of the codec reopens it too', () => {
+  const r = receiver();
+  const said = [];
+  r.context.console.info = s => said.push(s);
+  r.run('playerStart = () => Promise.resolve()');           // no sound here
+  const start = (codec, width) => r.run(`ctrl(${JSON.stringify({t: 'start', video: {codec, width, height: 1080}})})`);
+  start('video/avc', 1920);
+  r.frame(true);
+  assert.deepEqual(said, [], 'the first start is no change');
+  start('video/avc', 1280);
+  assert.ok(r.decoders[0].closed);
+  assert.deepEqual(said, ['Luch: start again in this session: video/avc 1920x1080 -> video/avc 1280x1080; decoder reopened']);
+  r.frame(true);
+  assert.equal(r.decoders.length, 2);
+  // No start: the same codec from another encoder, whose SPS says Constrained Baseline 3.1 instead of High 4.0.
+  r.run('video({flags: 1}, new Uint8Array([0, 0, 1, 0x67, 0x42, 0xc0, 0x1f, 0xac, 0, 0, 1, 0x65, 1]), 0)');
+  assert.ok(r.decoders[1].closed);
+  assert.equal(r.decoders[2].config.codec, 'avc1.42c01f');
+  assert.deepEqual(r.decoders[2].chunks, ['key']);
+});

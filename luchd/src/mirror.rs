@@ -3087,6 +3087,15 @@ pub(crate) fn render_node() -> String {
         .unwrap_or_else(|| "/dev/dri/renderD128".into())
 }
 
+/// Whether the encoder breaks now for LUCH_ENCODER=fail-after:N (ladder::fail_after), counting a picture out of it
+/// in `out` each time it does not.
+fn broken_on_purpose(out: &AtomicU64) -> bool {
+    let Some(n) = crate::ladder::fail_after() else {
+        return false;
+    };
+    out.fetch_add(1, Ordering::Relaxed) >= n
+}
+
 /// Hooks the appsinks to the senders; returns the "resend OpusHead" flag (set on every video IDR).
 /// `idr` takes every keyframe request of the session; the encoder asks it once per frame.
 /// Without a "v" sink only audio is wired.
@@ -3126,11 +3135,17 @@ fn wire(
         let video = video.clone();
         let idr = idr.clone();
         let started = started.clone();
+        let out = AtomicU64::new(0);
         vsink.set_callbacks(
             gst_app::AppSinkCallbacks::builder()
                 .new_sample(move |s| {
                     let sample = s.pull_sample().map_err(|_| gst::FlowError::Eos)?;
                     let buf = sample.buffer().ok_or(gst::FlowError::Error)?;
+                    if broken_on_purpose(&out) {
+                        started.failed(crate::ladder::FAILED_ON_PURPOSE);
+                        return Ok(gst::FlowSuccess::Ok);
+                    }
+                    started.sent();
                     if idr.due(std::time::Instant::now()) {
                         if let Some(e) = &venc {
                             e.send_event(
@@ -3157,6 +3172,7 @@ fn wire(
         );
     } else if let Some(vsink) = vsink {
         let on_gpu = pic.encoding == Encoding::Va;
+        let sent = AtomicU64::new(0);
         vsink.set_callbacks(
             gst_app::AppSinkCallbacks::builder()
                 // vapostproc only hands out DMA-BUFs to a peer that understands VideoMeta (plane offsets/strides).
@@ -3218,7 +3234,13 @@ fn wire(
                     }
                     let force = idr.due(std::time::Instant::now());
                     let (pts, _) = timing(s, pts_rt);
+                    if broken_on_purpose(&sent) {
+                        report(crate::ladder::FAILED_ON_PURPOSE.into());
+                        return Ok(gst::FlowSuccess::Ok);
+                    }
+                    started.fed();
                     let out = |bytes: &[u8], idr: bool| {
+                        started.sent();
                         if idr {
                             nh.store(true, Ordering::Relaxed); // receiver may have (re)started its audio decoder
                         }
@@ -4271,18 +4293,28 @@ async fn capture_with(
     .and_then(|r| r)
 }
 
-/// The refusals of a show's start, reported (luch_proto::crash), each once a process for its GPU, codec and encoder,
-/// with what took over (`took`): which GPUs refuse what is worth knowing even when the show went on.
+/// The refusals of a show's start and the breaks of its encoders mid-show, reported (luch_proto::crash), each once a
+/// process for its GPU, codec and encoder, with what took over (`took`): which GPUs refuse or break on what is worth
+/// knowing even when the show went on. A break is not remembered as a refusal: the next show offers that encoder
+/// again (the GPU may have come back), and only this one stepped past it.
 fn report_refusals(ways: &Ways, path: &str, refusals: &[Refusal], took: &str) {
     for r in refusals {
-        if !crate::ladder::note(&ways.node, r.rung.codec, &r.encoding) {
+        let key = if r.mid_show {
+            format!("{} mid-show", r.encoding)
+        } else {
+            r.encoding.clone()
+        };
+        if !crate::ladder::note(&ways.node, r.rung.codec, &key) {
             continue;
         }
         luch_proto::crash::error_with(
             "encoder",
             &format!(
-                "encoder {} {} refused at start: {}",
-                r.rung.codec, r.encoding, r.error
+                "encoder {} {} {}: {}",
+                r.rung.codec,
+                r.encoding,
+                r.when(),
+                r.error
             ),
             &[
                 ("path", path.to_string()),
@@ -4489,836 +4521,954 @@ pub async fn run(
     luch_proto::crash::set_extra("journal", "");
     // Down the ladder until a rung starts: a start in its codec (a new one after a refusal, as for a new size: new
     // ports, a new key), the capture, luch-kms, and its first keyframe. An encoder that refuses before it is taken
-    // down, said and reported, and the next rung starts; any other failure ends the show as before.
+    // down, said and reported, and the next rung starts; any other failure ends the show as before. An encoder that
+    // started and broke later in the show comes back here for the next rung (the one that broke is behind: never
+    // tried again in this session); another codec takes a new start, the same codec goes on in the session as it is.
     let mut climb = Climb::new(ways.rungs.clone());
-    let (ready, video, audio, pic, mut p, mut need_head, mut in_memory, kms) = loop {
-        let rung = climb.rung();
-        let (codec, encoding) = (rung.codec, ways.encoding(rung));
-        // Each rung at its own codec's size (ladder::Sizes); the receiver is told it with the start.
-        let size = t.sizes.as_ref().map_or(size, |s| shaped(s.of(rung)));
-        let kbps = kbps_of(size);
-        if let Some(v) = start.get_mut("video") {
-            v["width"] = json!(size.width);
-            v["height"] = json!(size.height);
-        }
-        let ready = start_in(&t.name, codec, &t.welcome, &mut start, &cmd, &mut events).await?;
-        // The receiver's sound: only when its start has it (sound off, or refused, sends it none).
-        let target_sound = start.get("audio").is_some();
-        // Web receivers take media over their websocket; everything else gets UDP sockets.
-        let (video, audio) = if let Some(ws) = t.ws.clone() {
-            (
-                Arc::new(Tx::ws(KIND_VIDEO, ws.video, Some(idr.clone()))),
-                Arc::new(Tx::ws(KIND_AUDIO, ws.audio, None).with_red(t.red)),
-            )
-        } else if let Some(c) = t.cast.clone() {
-            (
-                Arc::new(Tx::cast(KIND_VIDEO, c.video)),
-                Arc::new(Tx::cast(KIND_AUDIO, c.audio.filter(|_| target_sound))),
-            )
-        } else if let Some(sink) = &t.sink {
-            (
-                Arc::new(Tx::with(KIND_VIDEO, Out::Sink(sink.media.clone()))),
-                Arc::new(Tx::with(KIND_AUDIO, Out::Sink(sink.media.clone()))),
-            )
-        } else {
-            let (vp, ap) = control::ready_ports(&ready).ok_or(format!("bad ready: {ready}"))?;
-            let io = |e: std::io::Error| format!("udp: {e}");
-            // A group: every member gets the streams of its role, each on its own sockets.
-            // Each receiver seals with the key of its own ready (PROTOCOL.md 4); one key serves both kinds.
-            let key = media_key(&ready)?;
-            let (mut vto, mut ato) = (Vec::new(), Vec::new());
-            let primary = group.as_ref().map(|g| g.primary.clone());
-            if primary.as_ref().is_none_or(|p| p.video()) {
-                vto.push((
-                    t.ifname.clone(),
-                    SocketAddrV4::new(t.address, vp),
-                    key.clone(),
-                    t.id.clone(),
-                ));
-            }
-            if primary.as_ref().is_none_or(|p| p.audio()) && target_sound {
-                ato.push((
-                    t.ifname.clone(),
-                    SocketAddrV4::new(t.address, ap),
-                    key,
-                    t.id.clone(),
-                ));
-            }
-            if let Some(g) = group.as_mut() {
-                let video_block = start["video"].clone();
-                let gid = g.id.clone();
-                let info = (gid.as_str(), g.timeline, g.mode, g.tolerance_ms);
-                for m in g.members.iter_mut() {
-                    let mut st = member_start(&video_block, &m.audio, info, &m.who);
-                    m.cmd
-                        .send(Cmd::Send(st.clone()))
-                        .await
-                        .map_err(|_| format!("{}: control channel closed", m.who.name))?;
-                    let r = match await_ready(&mut m.events).await {
-                        Err(e) if e.starts_with(SOUND_REFUSED) => {
-                            m.audio = None;
-                            match start_without_sound(
-                                &m.who.name,
-                                &e,
-                                &mut st,
-                                &m.cmd,
-                                &mut m.events,
+    let mut same: Option<(Value, Arc<Tx>, Arc<Tx>)> = None;
+    let mut first_speakers = first_speakers;
+    let mut virtual_setup = virtual_setup;
+    let mut virtual_monitor: Option<String> = None;
+    // The fast mode's RemoteDesktop session for input, once opened; closed with the session.
+    let mut input_portal: Option<InputPortal> = None;
+    let why = 'show: loop {
+        // Its rung's start: Ok(None) when stopped meanwhile.
+        let climbed = async {
+            Ok::<_, End>(Some(loop {
+                let rung = climb.rung();
+                let (codec, encoding) = (rung.codec, ways.encoding(rung));
+                // Each rung at its own codec's size (ladder::Sizes); the receiver is told it with the start.
+                let size = t.sizes.as_ref().map_or(size, |s| shaped(s.of(rung)));
+                let kbps = kbps_of(size);
+                // A rung of the same codec taking over mid-show goes on in the session as it is: no new start.
+                let (ready, video, audio) = match same.take() {
+                    Some(going_on) => going_on,
+                    None => {
+                        if let Some(v) = start.get_mut("video") {
+                            v["width"] = json!(size.width);
+                            v["height"] = json!(size.height);
+                        }
+                        let ready =
+                            start_in(&t.name, codec, &t.welcome, &mut start, &cmd, &mut events)
+                                .await?;
+                        // The receiver's sound: only when its start has it (sound off, or refused, sends it none).
+                        let target_sound = start.get("audio").is_some();
+                        // Web receivers take media over their websocket; everything else gets UDP sockets.
+                        let (video, audio) = if let Some(ws) = t.ws.clone() {
+                            (
+                                Arc::new(Tx::ws(KIND_VIDEO, ws.video, Some(idr.clone()))),
+                                Arc::new(Tx::ws(KIND_AUDIO, ws.audio, None).with_red(t.red)),
                             )
-                            .await
-                            {
-                                Some(r) => r,
-                                None => Err(e),
+                        } else if let Some(c) = t.cast.clone() {
+                            (
+                                Arc::new(Tx::cast(KIND_VIDEO, c.video)),
+                                Arc::new(Tx::cast(KIND_AUDIO, c.audio.filter(|_| target_sound))),
+                            )
+                        } else if let Some(sink) = &t.sink {
+                            (
+                                Arc::new(Tx::with(KIND_VIDEO, Out::Sink(sink.media.clone()))),
+                                Arc::new(Tx::with(KIND_AUDIO, Out::Sink(sink.media.clone()))),
+                            )
+                        } else {
+                            let (vp, ap) = control::ready_ports(&ready)
+                                .ok_or(format!("bad ready: {ready}"))?;
+                            let io = |e: std::io::Error| format!("udp: {e}");
+                            // A group: every member gets the streams of its role, each on its own sockets.
+                            // Each receiver seals with the key of its own ready (PROTOCOL.md 4); one key serves both kinds.
+                            let key = media_key(&ready)?;
+                            let (mut vto, mut ato) = (Vec::new(), Vec::new());
+                            let primary = group.as_ref().map(|g| g.primary.clone());
+                            if primary.as_ref().is_none_or(|p| p.video()) {
+                                vto.push((
+                                    t.ifname.clone(),
+                                    SocketAddrV4::new(t.address, vp),
+                                    key.clone(),
+                                    t.id.clone(),
+                                ));
                             }
-                        }
-                        r => r,
+                            if primary.as_ref().is_none_or(|p| p.audio()) && target_sound {
+                                ato.push((
+                                    t.ifname.clone(),
+                                    SocketAddrV4::new(t.address, ap),
+                                    key,
+                                    t.id.clone(),
+                                ));
+                            }
+                            if let Some(g) = group.as_mut() {
+                                let video_block = start["video"].clone();
+                                let gid = g.id.clone();
+                                let info = (gid.as_str(), g.timeline, g.mode, g.tolerance_ms);
+                                for m in g.members.iter_mut() {
+                                    let mut st = member_start(&video_block, &m.audio, info, &m.who);
+                                    m.cmd.send(Cmd::Send(st.clone())).await.map_err(|_| {
+                                        format!("{}: control channel closed", m.who.name)
+                                    })?;
+                                    let r = match await_ready(&mut m.events).await {
+                                        Err(e) if e.starts_with(SOUND_REFUSED) => {
+                                            m.audio = None;
+                                            match start_without_sound(
+                                                &m.who.name,
+                                                &e,
+                                                &mut st,
+                                                &m.cmd,
+                                                &mut m.events,
+                                            )
+                                            .await
+                                            {
+                                                Some(r) => r,
+                                                None => Err(e),
+                                            }
+                                        }
+                                        r => r,
+                                    }
+                                    .map_err(|e| format!("{}: {e}", m.who.name))?;
+                                    let key = media_key(&r)
+                                        .map_err(|e| format!("{}: {e}", m.who.name))?;
+                                    if let (true, Some(vp)) =
+                                        (m.who.video(), port_of(&r, "video_port"))
+                                    {
+                                        vto.push((
+                                            m.ifname.clone(),
+                                            SocketAddrV4::new(m.address, vp),
+                                            key.clone(),
+                                            m.who.id.clone(),
+                                        ));
+                                    }
+                                    if let (true, true, Some(ap)) = (
+                                        m.who.audio(),
+                                        m.audio.is_some(),
+                                        port_of(&r, "audio_port"),
+                                    ) {
+                                        ato.push((
+                                            m.ifname.clone(),
+                                            SocketAddrV4::new(m.address, ap),
+                                            key,
+                                            m.who.id.clone(),
+                                        ));
+                                    }
+                                }
+                            }
+                            (
+                                Arc::new(Tx::open_many(KIND_VIDEO, &vto, 40, false).map_err(io)?),
+                                Arc::new(Tx::open_many(KIND_AUDIO, &ato, 48, t.red).map_err(io)?),
+                            )
+                        };
+                        (ready, video, audio)
                     }
-                    .map_err(|e| format!("{}: {e}", m.who.name))?;
-                    let key = media_key(&r).map_err(|e| format!("{}: {e}", m.who.name))?;
-                    if let (true, Some(vp)) = (m.who.video(), port_of(&r, "video_port")) {
-                        vto.push((
-                            m.ifname.clone(),
-                            SocketAddrV4::new(m.address, vp),
-                            key.clone(),
-                            m.who.id.clone(),
-                        ));
-                    }
-                    if let (true, true, Some(ap)) =
-                        (m.who.audio(), m.audio.is_some(), port_of(&r, "audio_port"))
-                    {
-                        ato.push((
-                            m.ifname.clone(),
-                            SocketAddrV4::new(m.address, ap),
-                            key,
-                            m.who.id.clone(),
-                        ));
-                    }
-                }
-            }
-            (
-                Arc::new(Tx::open_many(KIND_VIDEO, &vto, 40, false).map_err(io)?),
-                Arc::new(Tx::open_many(KIND_AUDIO, &ato, 48, t.red).map_err(io)?),
-            )
-        };
-
-        let pic = Picture {
-            codec,
-            size,
-            kbps,
-            profile: t.sink.as_ref().and_then(|s| s.profile),
-            steady: t.sink.is_some(),
-            encoding,
-        };
-        luch_proto::crash::set_tag("codec", codec);
-        luch_proto::crash::set_tag(
-            "encoder",
-            &if t.kms {
-                ways.name(rung)
-            } else {
-                encoding.name(codec).to_string()
-            },
-        );
-        let (started, mut begun) = Start::new();
-        let sound = SoundIn { pcm, tone };
-        let captured = capture_with(
-            (source, size, virtual_source, grouped, sound),
-            pic,
-            false,
-            (video.clone(), audio.clone(), idr.clone()),
-            started.clone(),
-        )
-        .await;
-        let refused = match captured {
-            Ok((p, need_head, in_memory)) => {
-                let kms = if t.kms {
-                    match spawn_kms(
-                        video.clone(),
-                        need_head.clone(),
-                        pic,
-                        p.clone(),
-                        idr.clone(),
-                        kms_dead.clone(),
-                        started.clone(),
-                    ) {
-                        Ok(k) => Some(k),
-                        Err(e) => {
-                            let _ = p.set_state(gst::State::Null);
-                            let _ = cmd.send(Cmd::Send(json!({"t": "stop"}))).await;
-                            return Err(e.into());
-                        }
-                    }
-                } else {
-                    None
                 };
-                // Its first keyframe, a refusal before it, or a while without either (a still screen may send
-                // nothing on the portal's path): it has started then. Sound only has no picture to wait for.
-                if t.audio_only {
-                    started.stop_waiting();
-                }
-                let wait = tokio::time::sleep(if t.kms {
-                    KMS_START_WAIT
-                } else {
-                    PORTAL_START_WAIT
-                });
-                tokio::pin!(wait);
-                let refused = loop {
-                    tokio::select! {
-                        _ = begun.changed() => match begun.borrow().clone() {
-                            Begun::Refused(e) => break Some(e),
-                            Begun::Started => break None,
-                            Begun::Waiting => {}
-                        },
-                        _ = &mut wait => {
+
+                let pic = Picture {
+                    codec,
+                    size,
+                    kbps,
+                    profile: t.sink.as_ref().and_then(|s| s.profile),
+                    steady: t.sink.is_some(),
+                    encoding,
+                };
+                luch_proto::crash::set_tag("codec", codec);
+                luch_proto::crash::set_tag(
+                    "encoder",
+                    &if t.kms {
+                        ways.name(rung)
+                    } else {
+                        encoding.name(codec).to_string()
+                    },
+                );
+                let (started, mut begun) = Start::new();
+                let sound = SoundIn { pcm, tone };
+                let captured = capture_with(
+                    (source, size, virtual_source, grouped, sound),
+                    pic,
+                    false,
+                    (video.clone(), audio.clone(), idr.clone()),
+                    started.clone(),
+                )
+                .await;
+                let refused = match captured {
+                    Ok((p, need_head, in_memory)) => {
+                        let kms = if t.kms {
+                            match spawn_kms(
+                                video.clone(),
+                                need_head.clone(),
+                                pic,
+                                p.clone(),
+                                idr.clone(),
+                                kms_dead.clone(),
+                                started.clone(),
+                            ) {
+                                Ok(k) => Some(k),
+                                Err(e) => {
+                                    let _ = p.set_state(gst::State::Null);
+                                    let _ = cmd.send(Cmd::Send(json!({"t": "stop"}))).await;
+                                    return Err(e.into());
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        // Its first keyframe, a refusal before it, or a while without either (a still screen may send
+                        // nothing on the portal's path): it has started then. Sound only has no picture to wait for.
+                        if t.audio_only {
                             started.stop_waiting();
-                            break None;
                         }
-                        Some(why) = kms_died.recv() => {
-                            if crate::ladder::kms_refused(&why) {
-                                break Some(why);
+                        let wait = tokio::time::sleep(if t.kms {
+                            KMS_START_WAIT
+                        } else {
+                            PORTAL_START_WAIT
+                        });
+                        tokio::pin!(wait);
+                        let refused = loop {
+                            tokio::select! {
+                                _ = begun.changed() => {
+                                    let now = begun.borrow().clone();
+                                    match now {
+                                        Begun::Refused(e) => break Some(e),
+                                        Begun::Started => break None,
+                                        // Started and broke at once: the show sees it as soon as it plays.
+                                        Begun::Broke(_) => {
+                                            begun.mark_changed();
+                                            break None;
+                                        }
+                                        Begun::Waiting => {}
+                                    }
+                                }
+                                _ = &mut wait => {
+                                    started.stop_waiting();
+                                    break None;
+                                }
+                                Some(why) = kms_died.recv() => {
+                                    if crate::ladder::kms_refused(&why) {
+                                        break Some(why);
+                                    }
+                                    let _ = p.set_state(gst::State::Null);
+                                    if let Some(k) = kms {
+                                        k.stop();
+                                    }
+                                    let _ = cmd.send(Cmd::Send(json!({"t": "stop"}))).await;
+                                    return Err(kms_end(why));
+                                }
+                                c = ctl.recv() => match c {
+                                    Some(Ctl::Stop) | None => {
+                                        let _ = p.set_state(gst::State::Null);
+                                        if let Some(k) = kms {
+                                            k.stop();
+                                        }
+                                        let _ = cmd.send(Cmd::Send(json!({"t": "stop"}))).await;
+                                        return Ok(None);
+                                    }
+                                    Some(Ctl::Join(_, tx)) => {
+                                        let _ = tx.send(Err("the show has not started yet".into()));
+                                    }
+                                    Some(Ctl::Leave(_, tx)) => {
+                                        let _ = tx.send(Err("the show has not started yet".into()));
+                                    }
+                                    Some(Ctl::JoinAirPlay(_, tx)) => {
+                                        let _ = tx.send(Err("the show has not started yet".into()));
+                                    }
+                                    Some(Ctl::Offset(..)) => {}
+                                },
                             }
-                            let _ = p.set_state(gst::State::Null);
-                            if let Some(k) = kms {
-                                k.stop();
+                        };
+                        match refused {
+                            None => {
+                                break (
+                                    ready, video, audio, pic, p, need_head, in_memory, kms, begun,
+                                )
                             }
-                            let _ = cmd.send(Cmd::Send(json!({"t": "stop"}))).await;
-                            return Err(kms_end(why));
-                        }
-                        c = ctl.recv() => match c {
-                            Some(Ctl::Stop) | None => {
+                            Some(e) => {
                                 let _ = p.set_state(gst::State::Null);
                                 if let Some(k) = kms {
                                     k.stop();
                                 }
-                                let _ = cmd.send(Cmd::Send(json!({"t": "stop"}))).await;
-                                return Ok("stopped");
+                                while kms_died.try_recv().is_ok() {}
+                                e
                             }
-                            Some(Ctl::Join(_, tx)) => {
-                                let _ = tx.send(Err("the show has not started yet".into()));
-                            }
-                            Some(Ctl::Leave(_, tx)) => {
-                                let _ = tx.send(Err("the show has not started yet".into()));
-                            }
-                            Some(Ctl::JoinAirPlay(_, tx)) => {
-                                let _ = tx.send(Err("the show has not started yet".into()));
-                            }
-                            Some(Ctl::Offset(..)) => {}
-                        },
+                        }
                     }
+                    Err(e) => match started.begun() {
+                        Begun::Refused(w) => w,
+                        _ if crate::ladder::portal_refused(&e) => e,
+                        _ => {
+                            let _ = cmd.send(Cmd::Send(json!({"t": "stop"}))).await;
+                            return Err(e.into());
+                        }
+                    },
                 };
-                match refused {
-                    None => break (ready, video, audio, pic, p, need_head, in_memory, kms),
-                    Some(e) => {
-                        let _ = p.set_state(gst::State::Null);
-                        if let Some(k) = kms {
-                            k.stop();
-                        }
-                        while kms_died.try_recv().is_ok() {}
-                        e
+                let name = ways.name(rung);
+                match climb.refused(&name, &refused) {
+                    Step::Next(_) => {
+                        let next = climb.rung();
+                        eprintln!(
+                            "{}",
+                            crate::ladder::refusal_line(
+                                climb.refusals.last().unwrap(),
+                                Some((next.codec, &ways.name(next)))
+                            )
+                        );
+                        eprintln!(
+                            "{}",
+                            crate::ladder::again_line(
+                                next.codec,
+                                (size.width, size.height),
+                                &format!("{name} refused at start")
+                            )
+                        );
+                    }
+                    Step::End(words) => {
+                        eprintln!(
+                            "{}",
+                            crate::ladder::refusal_line(climb.refusals.last().unwrap(), None)
+                        );
+                        report_refusals(&ways, path, &climb.refusals, "nothing: the show ended");
+                        let _ = cmd.send(Cmd::Send(json!({"t": "stop"}))).await;
+                        return Err(words.into());
                     }
                 }
-            }
-            Err(e) => match started.begun() {
-                Begun::Refused(w) => w,
-                _ if crate::ladder::portal_refused(&e) => e,
-                _ => {
-                    let _ = cmd.send(Cmd::Send(json!({"t": "stop"}))).await;
-                    return Err(e.into());
-                }
-            },
-        };
-        let name = ways.name(rung);
-        match climb.refused(&name, &refused) {
-            Step::Next(_) => {
-                let next = climb.rung();
-                eprintln!(
-                    "{}",
-                    crate::ladder::refusal_line(
-                        climb.refusals.last().unwrap(),
-                        Some((next.codec, &ways.name(next)))
-                    )
-                );
-            }
-            Step::End(words) => {
-                eprintln!(
-                    "{}",
-                    crate::ladder::refusal_line(climb.refusals.last().unwrap(), None)
-                );
-                report_refusals(&ways, path, &climb.refusals, "nothing: the show ended");
-                let _ = cmd.send(Cmd::Send(json!({"t": "stop"}))).await;
-                return Err(words.into());
-            }
+            }))
         }
-    };
-    let (codec, encoding, size) = (pic.codec, pic.encoding, pic.size);
-    // Which GPUs refuse what, even when the next rung took over (that is the point).
-    if !climb.refusals.is_empty() {
-        let took = format!("{} {}", codec, ways.name(climb.rung()));
-        report_refusals(&ways, path, &climb.refusals, &took);
-    }
-
-    // The receiver's input comes back on the video flow (PROTOCOL.md 4i); nothing is injected before a grant. In a
-    // group its socket is the target's own (the first video destination when the target shows the picture), and the
-    // clock requests a receiver without sound sends there (4k) are answered by the same reader, once the pts clock
-    // is there.
-    let clock: Arc<std::sync::OnceLock<crate::sync::Now>> = Arc::default();
-    let input_dest = video.first().filter(|d| d.member == t.id);
-    let input_sock = input_dest.as_ref().map(|d| &d.sock);
-    let mut input = match (&t.input, input_sock) {
-        (Some(_), Some(sock)) if wants_input && crate::input::mode() != "off" => {
-            use crate::input::{inject::Injector, map::Geometry};
-            let remote = portal.0.as_ref().and_then(Capture::remote);
-            let geo = match (&remote, &nv) {
-                (Some(r), _) => {
-                    Geometry::from_stream(r.position, r.size, (size.width, size.height), None)
-                }
-                (None, Some(n)) => niri_outputs()
-                    .await
-                    .and_then(|v| crate::input::map::niri_geometry(&v, &n._output.0))
-                    .unwrap_or_else(|| Geometry::alone(size.width as f64, size.height as f64)),
-                // The fast mode: luch-kms takes the biggest monitor and fits it in the picture at its own shape.
-                (None, None) if t.kms => match crate::display::biggest_monitor().await {
-                    Some((px, area, layout)) => Geometry::of_monitor(area, layout)
-                        .fitted((size.width, size.height), (px.width, px.height)),
-                    None => Geometry::alone(size.width as f64, size.height as f64),
-                },
-                (None, None) => Geometry::alone(size.width as f64, size.height as f64),
+        .await;
+        let (ready, video, audio, pic, mut p, mut need_head, mut in_memory, mut kms, mut begun) =
+            match climbed {
+                Ok(Some(up)) => up,
+                Ok(None) => break 'show Ok("stopped"),
+                Err(e) => break 'show Err(e),
             };
-            let uinput = crate::input::mode() != "portal" && crate::input::uinput::allowed();
-            // Sealed input when the receiver can seal it and the session's media is sealed (PROTOCOL.md 4i).
-            let seal = t
-                .input
-                .as_ref()
-                .filter(|cfg| cfg.receiver_seals)
-                .and_then(|_| media_key(&ready).ok().flatten())
-                .and_then(|k| Seal::new(&k));
-            let on_demand =
-                remote.is_none() && !uinput && t.kms && crate::input::mode() != "uinput";
-            let mut injector = Injector::new(remote, uinput, geo);
-            if t.kms && uinput {
-                // KDE: the touch screen made for this show belongs to the screen that is shown.
-                if let Some(m) = crate::display::kde_biggest().await {
-                    injector.on_output(m.name, m.turns);
-                }
-            }
-            match crate::input::Input::start(sock, injector, clock.clone(), seal) {
-                // The fast mode takes its picture without the portal, and without a writable /dev/uinput nothing
-                // injects: a RemoteDesktop session is opened for the input alone once the person allows it.
-                Ok(mut i) if on_demand => {
-                    i.portal_on_demand();
-                    Some(i)
-                }
-                Ok(i) => Some(i),
-                Err(e) => {
-                    eprintln!("[luchd] input: {e}");
-                    None
-                }
-            }
+        let (codec, encoding, size) = (pic.codec, pic.encoding, pic.size);
+        // Which GPUs refuse what, even when the next rung took over (that is the point).
+        if !climb.refusals.is_empty() {
+            let took = format!("{} {}", codec, ways.name(climb.rung()));
+            report_refusals(&ways, path, &climb.refusals, &took);
         }
-        _ => None,
-    };
-    let (answer_tx, mut answers) = mpsc::channel::<(crate::input::Answer, Option<InputPortal>)>(1);
-    // The fast mode's RemoteDesktop session for input, once opened; closed with the session.
-    let mut input_portal: Option<InputPortal> = None;
-    if let (Some(i), Some(cfg)) = (input.as_mut(), &t.input) {
-        if cfg.always && i.needs_portal() {
-            let tx = answer_tx.clone();
-            tokio::spawn(async move {
-                let _ = tx
-                    .send(with_input_portal(crate::input::Answer::Always).await)
-                    .await;
-            });
-        } else if let Some(grant) = i.remembered(cfg.always) {
-            let _ = cmd.send(Cmd::Send(grant)).await;
-        }
-    }
 
-    if group.is_some() {
-        // The pts clock is the pipeline's running time, the clock every pts here is on.
-        let pc = p.clone();
-        let now: crate::sync::Now =
-            Arc::new(move || pc.current_running_time().map(|t| t.useconds()));
-        let _ = clock.set(now.clone());
-        video.answer_clock(now.clone(), input.is_some());
-        audio.answer_clock(now, false);
-        video.start_timeline();
-        audio.start_timeline();
-    }
-    // The capture built again mid-show (with the frames in memory, after its format was lost): this rung's.
-    let start_capture = |in_memory: bool| {
-        capture_with(
-            (source, size, virtual_source, grouped, SoundIn { pcm, tone }),
-            pic,
-            in_memory,
-            (video.clone(), audio.clone(), idr.clone()),
-            Start::started(),
-        )
-    };
-    // A group's members: their events in one stream, tagged with the member's number (1..; 0 is the target).
-    let (member_tx, mut member_rx) = mpsc::channel::<(usize, Value)>(64);
-    let mut gs = group.map(|g| GroupState::new(g, member_tx));
-    // Its AirPlay members: their sound off the tee, at the group's moments (airplay/group.rs).
-    let mut speakers = crate::airplay::group::Speakers::default();
-    if let Some(g) = gs.as_mut() {
-        for sp in first_speakers {
-            let (name, k) = (sp.who.name.clone(), g.add_speaker(sp.who.clone()));
-            if let Err(e) = speakers.add(&p, k, sp, g.events.clone()) {
-                eprintln!("[luchd] {name}: cannot play in the group: {e}");
-                if let Some(id) = g.leave(k, &video, &audio) {
-                    let _ = t.left.send(id);
+        // The receiver's input comes back on the video flow (PROTOCOL.md 4i); nothing is injected before a grant. In a
+        // group its socket is the target's own (the first video destination when the target shows the picture), and the
+        // clock requests a receiver without sound sends there (4k) are answered by the same reader, once the pts clock
+        // is there.
+        let clock: Arc<std::sync::OnceLock<crate::sync::Now>> = Arc::default();
+        let input_dest = video.first().filter(|d| d.member == t.id);
+        let input_sock = input_dest.as_ref().map(|d| &d.sock);
+        let mut input = match (&t.input, input_sock) {
+            (Some(_), Some(sock)) if wants_input && crate::input::mode() != "off" => {
+                use crate::input::{inject::Injector, map::Geometry};
+                let remote = portal.0.as_ref().and_then(Capture::remote);
+                let geo = match (&remote, &nv) {
+                    (Some(r), _) => {
+                        Geometry::from_stream(r.position, r.size, (size.width, size.height), None)
+                    }
+                    (None, Some(n)) => niri_outputs()
+                        .await
+                        .and_then(|v| crate::input::map::niri_geometry(&v, &n._output.0))
+                        .unwrap_or_else(|| Geometry::alone(size.width as f64, size.height as f64)),
+                    // The fast mode: luch-kms takes the biggest monitor and fits it in the picture at its own shape.
+                    (None, None) if t.kms => match crate::display::biggest_monitor().await {
+                        Some((px, area, layout)) => Geometry::of_monitor(area, layout)
+                            .fitted((size.width, size.height), (px.width, px.height)),
+                        None => Geometry::alone(size.width as f64, size.height as f64),
+                    },
+                    (None, None) => Geometry::alone(size.width as f64, size.height as f64),
+                };
+                let uinput = crate::input::mode() != "portal" && crate::input::uinput::allowed();
+                // Sealed input when the receiver can seal it and the session's media is sealed (PROTOCOL.md 4i).
+                let seal = t
+                    .input
+                    .as_ref()
+                    .filter(|cfg| cfg.receiver_seals)
+                    .and_then(|_| media_key(&ready).ok().flatten())
+                    .and_then(|k| Seal::new(&k));
+                let on_demand =
+                    remote.is_none() && !uinput && t.kms && crate::input::mode() != "uinput";
+                let mut injector = Injector::new(remote, uinput, geo);
+                if t.kms && uinput {
+                    // KDE: the touch screen made for this show belongs to the screen that is shown.
+                    if let Some(m) = crate::display::kde_biggest().await {
+                        injector.on_output(m.name, m.turns);
+                    }
+                }
+                match crate::input::Input::start(sock, injector, clock.clone(), seal) {
+                    // The fast mode takes its picture without the portal, and without a writable /dev/uinput nothing
+                    // injects: a RemoteDesktop session is opened for the input alone once the person allows it.
+                    Ok(mut i) if on_demand => {
+                        i.portal_on_demand();
+                        Some(i)
+                    }
+                    Ok(i) => Some(i),
+                    Err(e) => {
+                        eprintln!("[luchd] input: {e}");
+                        None
+                    }
                 }
             }
+            _ => None,
+        };
+        let (answer_tx, mut answers) =
+            mpsc::channel::<(crate::input::Answer, Option<InputPortal>)>(1);
+        // A portal opened for the input of the rung before: this one's input asks again.
+        if let Some((r, _fd)) = input_portal.take() {
+            let _ = r.session.close().await;
         }
-    }
-    // Receivers joining the running group, once they answered their start.
-    let (joined_tx, mut joined) = mpsc::channel::<Joined>(4);
-    let video_block = start["video"].clone();
-    // The target is in the session until it leaves a group that plays on without it.
-    let mut primary_in = true;
-    let virtual_monitor = if let Some(layout) = &layout {
-        match layout.place_new_right(size, t.virtual_scale).await {
-            Ok(connector) => Some(connector),
-            Err(e) => {
-                let _ = p.set_state(gst::State::Null);
-                let _ = cmd.send(Cmd::Send(json!({"t": "stop"}))).await;
-                if let Some(c) = portal.0.take() {
-                    c.close().await;
-                }
-                return Err(e.into());
+        if let (Some(i), Some(cfg)) = (input.as_mut(), &t.input) {
+            if cfg.always && i.needs_portal() {
+                let tx = answer_tx.clone();
+                tokio::spawn(async move {
+                    let _ = tx
+                        .send(with_input_portal(crate::input::Answer::Always).await)
+                        .await;
+                });
+            } else if let Some(grant) = i.remembered(cfg.always) {
+                let _ = cmd.send(Cmd::Send(grant)).await;
             }
         }
-    } else {
-        None
-    };
-    drop(virtual_setup);
-    eprintln!(
-        "[luchd] mirroring to {} ({}): {}",
-        t.name,
-        t.address,
-        if t.audio_only {
-            "sound only".to_string()
-        } else if t.kms {
-            "fast (luch-kms)".to_string()
-        } else if t.niri_virtual {
-            "virtual (niri)".to_string()
-        } else {
-            format!("portal {:?}, {}", t.source, encoding.name(codec))
-        }
-    );
-    // This computer's part of a group: its sound played here as late as the receivers play it.
-    let mut local = gs.as_ref().map(|_| crate::in_step::Local::default());
-    if let Some(l) = local.as_mut() {
-        l.follow(&p);
-    }
 
-    let mut bus = p.bus().unwrap().stream();
-    let mut restarts = Restarts::default();
-    let mut sound_restarts = Restarts::default();
-    let mut second = tokio::time::interval(Duration::from_secs(1));
-    let (mut rtt, mut rx_stats) = (Value::Null, Value::Null);
-    let (mut last_frames, mut last_bytes, mut last_lat) = (0u64, 0u64, 0u64);
-    let why = loop {
-        tokio::select! {
-            _ = second.tick() => {
-                // Sender-side numbers, once a second: to the receiver (for its on-screen overlay) and to D-Bus.
-                let frames = video.seq.load(Ordering::Relaxed) as u64;
-                let bytes = video.bytes.load(Ordering::Relaxed);
-                let lat = video.lat_sum.load(Ordering::Relaxed);
-                let df = frames - last_frames;
-                let host_ms = if df > 0 { (lat - last_lat) as f64 / df as f64 / 10.0 } else { 0.0 };
-                let mbps = (bytes - last_bytes) as f64 * 8.0 / 1e6;
-                (last_frames, last_bytes, last_lat) = (frames, bytes, lat);
-                let sender = json!({"t": "sender_stats", "rtt_ms": rtt, "host_ms": round1(host_ms),
-                                    "fps": df, "mbps": round1(mbps), "virtual_monitor": virtual_monitor, "encoder": encoding.name(codec), "res": format!("{}x{}", size.width, size.height)});
-                if primary_in {
-                    let _ = cmd.send(Cmd::Send(sender.clone())).await;
-                }
-                for c in gs.iter().flat_map(|g| g.others()) {
-                    let _ = c.send(Cmd::Send(sender.clone())).await;
-                }
-                // Rough glass-to-glass estimate without the display: capture+encode + one-way network + decode.
-                let decode = rx_stats["decode_ms"].as_f64().unwrap_or(0.0);
-                let est = host_ms + rtt.as_f64().unwrap_or(0.0) / 2.0 + decode;
-                let mut all = json!({"sender": sender, "receiver": rx_stats, "est_ms": round1(est), "idr": idr.counters()});
-                if let Some(g) = gs.as_mut() {
-                    if let Some(l) = local.as_mut() {
-                        l.follow(&p);
-                    }
-                    all["group"] = tick_group(g, &speakers, &video, &audio, local.as_ref().and_then(|l| l.need()));
-                    all["group"]["sound_only"] = json!(t.audio_only);
-                    if let Some(l) = local.as_mut() {
-                        all["group"]["local"] = l.apply(g.d.1);
-                    }
-                    for (k, offset) in g.offsets_to_send() {
-                        let msg = Cmd::Send(json!({"t": "offset", "ms": offset}));
-                        match g.cmd(k) {
-                            Some(c) => { let _ = c.send(msg).await; }
-                            None if k == 0 && primary_in => { let _ = cmd.send(msg).await; }
-                            None => {}
-                        }
-                    }
-                }
-                *stats.lock().unwrap() = all;
-            }
-            c = ctl.recv() => match c {
-                Some(Ctl::Join(mut m, reply)) => {
-                    let Some(g) = gs.as_ref() else {
-                        let _ = reply.send(Err("not playing in a group".into()));
-                        continue;
-                    };
-                    if g.find(&m.who.id).is_some() {
-                        let _ = reply.send(Err(format!("{} is in the group already", m.who.name)));
-                        continue;
-                    }
-                    match join_role(&m.who.role, &m.who.name, t.audio_only, codec, &m.shows) {
-                        Ok(role) => m.who.role = role,
-                        Err(e) => {
-                            let _ = reply.send(Err(e));
-                            continue;
-                        }
-                    }
-                    // Sound in the session's format, or none for a member that does not play it.
-                    m.audio = crate::limits::in_codec(m.audio.take(), t.sound, &m.plays);
-                    // Its start, with the group's timeline; the session plays on while it answers.
-                    let start = member_start(&video_block, &m.audio, g.info(), &m.who);
-                    let tx = joined_tx.clone();
-                    tokio::spawn(async move {
-                        let mut start = start;
-                        let r = match m.cmd.send(Cmd::Send(start.clone())).await {
-                            Ok(()) => match await_ready(&mut m.events).await {
-                                Err(e) if e.starts_with(SOUND_REFUSED) => {
-                                    m.audio = None;
-                                    let (name, cmd) = (m.who.name.clone(), m.cmd.clone());
-                                    start_without_sound(&name, &e, &mut start, &cmd, &mut m.events)
-                                        .await
-                                        .unwrap_or(Err(e))
-                                }
-                                r => r,
-                            },
-                            Err(_) => Err("control channel closed".into()),
-                        };
-                        let _ = tx.send((m, r, reply)).await;
-                    });
-                }
-                Some(Ctl::Leave(id, reply)) => {
-                    let Some(g) = gs.as_mut() else {
-                        let _ = reply.send(Err("not playing in a group".into()));
-                        continue;
-                    };
-                    let Some(k) = g.find(&id) else {
-                        let _ = reply.send(Err(format!("{id} is not in this group")));
-                        continue;
-                    };
-                    let stop = Cmd::Send(json!({"t": "stop"}));
-                    let _ = match g.cmd(k) {
-                        _ if speakers.has(k) => {
-                            speakers.remove(k);
-                            Ok(())
-                        }
-                        Some(c) => c.send(stop).await,
-                        None => cmd.send(stop).await,
-                    };
+        if group.is_some() {
+            // The pts clock is the pipeline's running time, the clock every pts here is on.
+            let pc = p.clone();
+            let now: crate::sync::Now =
+                Arc::new(move || pc.current_running_time().map(|t| t.useconds()));
+            let _ = clock.set(now.clone());
+            video.answer_clock(now.clone(), input.is_some());
+            audio.answer_clock(now, false);
+            video.start_timeline();
+            audio.start_timeline();
+        }
+        // The capture built again mid-show (with the frames in memory, after its format was lost): this rung's, its
+        // encoder watched as before (`started`).
+        let start_capture = |in_memory: bool, started: Arc<Start>| {
+            capture_with(
+                (source, size, virtual_source, grouped, SoundIn { pcm, tone }),
+                pic,
+                in_memory,
+                (video.clone(), audio.clone(), idr.clone()),
+                started,
+            )
+        };
+        // A group's members: their events in one stream, tagged with the member's number (1..; 0 is the target).
+        let (member_tx, mut member_rx) = mpsc::channel::<(usize, Value)>(64);
+        let mut gs = group.take().map(|g| GroupState::new(g, member_tx));
+        // Its AirPlay members: their sound off the tee, at the group's moments (airplay/group.rs).
+        let mut speakers = crate::airplay::group::Speakers::default();
+        if let Some(g) = gs.as_mut() {
+            for sp in std::mem::take(&mut first_speakers) {
+                let (name, k) = (sp.who.name.clone(), g.add_speaker(sp.who.clone()));
+                if let Err(e) = speakers.add(&p, k, sp, g.events.clone()) {
+                    eprintln!("[luchd] {name}: cannot play in the group: {e}");
                     if let Some(id) = g.leave(k, &video, &audio) {
-                        eprintln!("[luchd] {id} left the group");
                         let _ = t.left.send(id);
                     }
-                    if k == 0 {
-                        primary_in = false;
-                        input = None;
-                    }
-                    let last = g.playing() == 0;
-                    let _ = reply.send(Ok(last));
-                    if last {
-                        break Ok("the last receiver left the group");
-                    }
                 }
-                Some(Ctl::JoinAirPlay(sp, reply)) => {
-                    let Some(g) = gs.as_mut() else {
-                        let _ = reply.send(Err("not playing in a group".into()));
-                        continue;
-                    };
-                    if g.find(&sp.who.id).is_some() {
-                        let _ = reply.send(Err(format!("{} is in the group already", sp.who.name)));
-                        continue;
+            }
+        }
+        // Receivers joining the running group, once they answered their start.
+        let (joined_tx, mut joined) = mpsc::channel::<Joined>(4);
+        let video_block = start["video"].clone();
+        // The target is in the session until it leaves a group that plays on without it.
+        let mut primary_in = true;
+        // Placed once a session: a rung after a break mid-show shows on the same virtual monitor.
+        if let (None, Some(layout)) = (&virtual_monitor, &layout) {
+            match layout.place_new_right(size, t.virtual_scale).await {
+                Ok(connector) => virtual_monitor = Some(connector),
+                Err(e) => {
+                    let _ = p.set_state(gst::State::Null);
+                    let _ = cmd.send(Cmd::Send(json!({"t": "stop"}))).await;
+                    break 'show Err(e.into());
+                }
+            }
+        }
+        drop(virtual_setup.take());
+        eprintln!(
+            "[luchd] mirroring to {} ({}): {}",
+            t.name,
+            t.address,
+            if t.audio_only {
+                "sound only".to_string()
+            } else if t.kms {
+                "fast (luch-kms)".to_string()
+            } else if t.niri_virtual {
+                "virtual (niri)".to_string()
+            } else {
+                format!("portal {:?}, {}", t.source, encoding.name(codec))
+            }
+        );
+        // This computer's part of a group: its sound played here as late as the receivers play it.
+        let mut local = gs.as_ref().map(|_| crate::in_step::Local::default());
+        if let Some(l) = local.as_mut() {
+            l.follow(&p);
+        }
+
+        let mut bus = p.bus().unwrap().stream();
+        let mut restarts = Restarts::default();
+        let mut sound_restarts = Restarts::default();
+        let mut second = tokio::time::interval(Duration::from_secs(1));
+        // The words of an encoder that broke mid-show (ladder.rs): the show goes on with the next rung.
+        let mut broke: Option<String> = None;
+        let (mut rtt, mut rx_stats) = (Value::Null, Value::Null);
+        let (mut last_frames, mut last_bytes, mut last_lat) = (0u64, 0u64, 0u64);
+        let why = loop {
+            tokio::select! {
+                _ = second.tick() => {
+                    // Sender-side numbers, once a second: to the receiver (for its on-screen overlay) and to D-Bus.
+                    let frames = video.seq.load(Ordering::Relaxed) as u64;
+                    let bytes = video.bytes.load(Ordering::Relaxed);
+                    let lat = video.lat_sum.load(Ordering::Relaxed);
+                    let df = frames - last_frames;
+                    let host_ms = if df > 0 { (lat - last_lat) as f64 / df as f64 / 10.0 } else { 0.0 };
+                    let mbps = (bytes - last_bytes) as f64 * 8.0 / 1e6;
+                    (last_frames, last_bytes, last_lat) = (frames, bytes, lat);
+                    let sender = json!({"t": "sender_stats", "rtt_ms": rtt, "host_ms": round1(host_ms),
+                                        "fps": df, "mbps": round1(mbps), "virtual_monitor": virtual_monitor, "encoder": encoding.name(codec), "res": format!("{}x{}", size.width, size.height)});
+                    if primary_in {
+                        let _ = cmd.send(Cmd::Send(sender.clone())).await;
                     }
-                    // It plays from the next second's D on, which its own need is part of already.
-                    let (name, k) = (sp.who.name.clone(), g.add_speaker(sp.who.clone()));
-                    match speakers.add(&p, k, sp, g.events.clone()) {
-                        Ok(()) => {
-                            eprintln!("[luchd] {name} joined the group (AirPlay, audio)");
+                    for c in gs.iter().flat_map(|g| g.others()) {
+                        let _ = c.send(Cmd::Send(sender.clone())).await;
+                    }
+                    // Rough glass-to-glass estimate without the display: capture+encode + one-way network + decode.
+                    let decode = rx_stats["decode_ms"].as_f64().unwrap_or(0.0);
+                    let est = host_ms + rtt.as_f64().unwrap_or(0.0) / 2.0 + decode;
+                    let mut all = json!({"sender": sender, "receiver": rx_stats, "est_ms": round1(est), "idr": idr.counters()});
+                    if let Some(g) = gs.as_mut() {
+                        if let Some(l) = local.as_mut() {
+                            l.follow(&p);
+                        }
+                        all["group"] = tick_group(g, &speakers, &video, &audio, local.as_ref().and_then(|l| l.need()));
+                        all["group"]["sound_only"] = json!(t.audio_only);
+                        if let Some(l) = local.as_mut() {
+                            all["group"]["local"] = l.apply(g.d.1);
+                        }
+                        for (k, offset) in g.offsets_to_send() {
+                            let msg = Cmd::Send(json!({"t": "offset", "ms": offset}));
+                            match g.cmd(k) {
+                                Some(c) => { let _ = c.send(msg).await; }
+                                None if k == 0 && primary_in => { let _ = cmd.send(msg).await; }
+                                None => {}
+                            }
+                        }
+                    }
+                    *stats.lock().unwrap() = all;
+                }
+                c = ctl.recv() => match c {
+                    Some(Ctl::Join(mut m, reply)) => {
+                        let Some(g) = gs.as_ref() else {
+                            let _ = reply.send(Err("not playing in a group".into()));
+                            continue;
+                        };
+                        if g.find(&m.who.id).is_some() {
+                            let _ = reply.send(Err(format!("{} is in the group already", m.who.name)));
+                            continue;
+                        }
+                        match join_role(&m.who.role, &m.who.name, t.audio_only, codec, &m.shows) {
+                            Ok(role) => m.who.role = role,
+                            Err(e) => {
+                                let _ = reply.send(Err(e));
+                                continue;
+                            }
+                        }
+                        // Sound in the session's format, or none for a member that does not play it.
+                        m.audio = crate::limits::in_codec(m.audio.take(), t.sound, &m.plays);
+                        // Its start, with the group's timeline; the session plays on while it answers.
+                        let start = member_start(&video_block, &m.audio, g.info(), &m.who);
+                        let tx = joined_tx.clone();
+                        tokio::spawn(async move {
+                            let mut start = start;
+                            let r = match m.cmd.send(Cmd::Send(start.clone())).await {
+                                Ok(()) => match await_ready(&mut m.events).await {
+                                    Err(e) if e.starts_with(SOUND_REFUSED) => {
+                                        m.audio = None;
+                                        let (name, cmd) = (m.who.name.clone(), m.cmd.clone());
+                                        start_without_sound(&name, &e, &mut start, &cmd, &mut m.events)
+                                            .await
+                                            .unwrap_or(Err(e))
+                                    }
+                                    r => r,
+                                },
+                                Err(_) => Err("control channel closed".into()),
+                            };
+                            let _ = tx.send((m, r, reply)).await;
+                        });
+                    }
+                    Some(Ctl::Leave(id, reply)) => {
+                        let Some(g) = gs.as_mut() else {
+                            let _ = reply.send(Err("not playing in a group".into()));
+                            continue;
+                        };
+                        let Some(k) = g.find(&id) else {
+                            let _ = reply.send(Err(format!("{id} is not in this group")));
+                            continue;
+                        };
+                        let stop = Cmd::Send(json!({"t": "stop"}));
+                        let _ = match g.cmd(k) {
+                            _ if speakers.has(k) => {
+                                speakers.remove(k);
+                                Ok(())
+                            }
+                            Some(c) => c.send(stop).await,
+                            None => cmd.send(stop).await,
+                        };
+                        if let Some(id) = g.leave(k, &video, &audio) {
+                            eprintln!("[luchd] {id} left the group");
+                            let _ = t.left.send(id);
+                        }
+                        if k == 0 {
+                            primary_in = false;
+                            input = None;
+                        }
+                        let last = g.playing() == 0;
+                        let _ = reply.send(Ok(last));
+                        if last {
+                            break Ok("the last receiver left the group");
+                        }
+                    }
+                    Some(Ctl::JoinAirPlay(sp, reply)) => {
+                        let Some(g) = gs.as_mut() else {
+                            let _ = reply.send(Err("not playing in a group".into()));
+                            continue;
+                        };
+                        if g.find(&sp.who.id).is_some() {
+                            let _ = reply.send(Err(format!("{} is in the group already", sp.who.name)));
+                            continue;
+                        }
+                        // It plays from the next second's D on, which its own need is part of already.
+                        let (name, k) = (sp.who.name.clone(), g.add_speaker(sp.who.clone()));
+                        match speakers.add(&p, k, sp, g.events.clone()) {
+                            Ok(()) => {
+                                eprintln!("[luchd] {name} joined the group (AirPlay, audio)");
+                                let _ = reply.send(Ok(()));
+                            }
+                            Err(e) => {
+                                g.leave(k, &video, &audio);
+                                let _ = reply.send(Err(format!("{name}: {e}")));
+                            }
+                        }
+                    }
+                    Some(Ctl::Offset(id, ms)) => {
+                        let Some(g) = gs.as_mut() else { continue };
+                        let Some(k) = g.find(&id) else { continue };
+                        g.offsets[k].0 = ms;
+                        if speakers.has(k) {
+                            speakers.set_delay(k, g.d.1, ms);
+                        } else {
+                            let msg = Cmd::Send(json!({"t": "offset", "ms": ms}));
+                            match g.cmd(k) {
+                                Some(c) => { let _ = c.send(msg).await; }
+                                None if k == 0 && primary_in => { let _ = cmd.send(msg).await; }
+                                None => {}
+                            }
+                        }
+                    }
+                    Some(Ctl::Stop) | None => {
+                        if primary_in {
+                            let _ = cmd.send(Cmd::Send(json!({"t": "stop"}))).await;
+                        }
+                        break Ok("stopped");
+                    }
+                },
+                Some((m, ready, reply)) = joined.recv() => {
+                    let name = m.who.name.clone();
+                    let Some(g) = gs.as_mut() else { continue };
+                    let opened = ready.and_then(|r| {
+                        let seal = || media_key(&r).map(|k| k.as_deref().and_then(Seal::new));
+                        let io = |e: std::io::Error| format!("udp: {e}");
+                        let mut new = Vec::new();
+                        if let (true, Some(vp)) = (m.who.video(), port_of(&r, "video_port")) {
+                            let d = Dest::open(&m.ifname, SocketAddrV4::new(m.address, vp), 40, seal()?).map_err(io)?;
+                            new.push(video.join(d.of_member(&m.who.id)));
+                        }
+                        if let (true, true, Some(ap)) = (m.who.audio(), m.audio.is_some(), port_of(&r, "audio_port")) {
+                            let d = Dest::open(&m.ifname, SocketAddrV4::new(m.address, ap), 48, seal()?).map_err(io)?;
+                            new.push(audio.join(d.of_member(&m.who.id).with_red(t.red && m.red)));
+                        }
+                        Ok(new)
+                    });
+                    match opened {
+                        Ok(new) => {
+                            if let Some(now) = clock.get() {
+                                new.iter().for_each(|d| answer_clock_on(d, now.clone()));
+                            }
+                            // It starts from the next keyframe and OpusHead, which every member gets anew.
+                            if m.who.video() {
+                                idr.request();
+                                if let Some(k) = &kms {
+                                    k.kick();
+                                }
+                            }
+                            need_head.store(true, Ordering::Relaxed);
+                            eprintln!("[luchd] {name} joined the group ({})", m.who.role);
+                            g.add(m.who, m.cmd, m.events);
                             let _ = reply.send(Ok(()));
                         }
                         Err(e) => {
-                            g.leave(k, &video, &audio);
+                            video.drop_member(&m.who.id);
+                            audio.drop_member(&m.who.id);
+                            let _ = m.cmd.send(Cmd::Send(json!({"t": "stop"}))).await;
                             let _ = reply.send(Err(format!("{name}: {e}")));
                         }
                     }
                 }
-                Some(Ctl::Offset(id, ms)) => {
-                    let Some(g) = gs.as_mut() else { continue };
-                    let Some(k) = g.find(&id) else { continue };
-                    g.offsets[k].0 = ms;
-                    if speakers.has(k) {
-                        speakers.set_delay(k, g.d.1, ms);
-                    } else {
-                        let msg = Cmd::Send(json!({"t": "offset", "ms": ms}));
-                        match g.cmd(k) {
-                            Some(c) => { let _ = c.send(msg).await; }
-                            None if k == 0 && primary_in => { let _ = cmd.send(msg).await; }
-                            None => {}
+                Some((a, opened)) = answers.recv(), if primary_in => {
+                    if let Some(i) = input.as_mut() {
+                        if let Some(p) = opened {
+                            let mut geo = crate::input::map::Geometry::from_stream(
+                                p.0.position,
+                                p.0.size,
+                                (size.width, size.height),
+                                None,
+                            );
+                            // luch-kms fits the screen into the picture at its shape: its bars are no part of it.
+                            if let Some((w, h)) = p.0.size.filter(|s| s.0 > 0 && s.1 > 0) {
+                                geo = geo.fitted((size.width, size.height), (w as u32, h as u32));
+                            }
+                            i.attach(p.0.clone(), geo);
+                            input_portal = Some(p);
                         }
+                        let _ = cmd.send(Cmd::Send(i.answer(a))).await;
+                    }
+                    if a == crate::input::Answer::Always {
+                        crate::save_choice(crate::input::ask::CHOICES_FILE, &t.id, "always");
                     }
                 }
-                Some(Ctl::Stop) | None => {
+                ev = events.recv(), if primary_in => match ev {
+                    Ok(v) if v["t"] == "keyframe" => {
+                        idr.request();
+                        if let Some(k) = &kms {
+                            k.kick();
+                        }
+                    }
+                    Ok(v) if v["t"] == "stats" => {
+                        if let Some(g) = gs.as_mut() {
+                            g.report(0, &v);
+                        }
+                        rx_stats = v;
+                    }
+                    Ok(v) if v["t"] == "input_request" => {
+                        use crate::input::Step;
+                        match (input.as_mut().map(|i| i.request()), &t.input) {
+                            (Some(Step::Reply(m)), _) => {
+                                let _ = cmd.send(Cmd::Send(m)).await;
+                            }
+                            (Some(Step::Ask), Some(cfg)) => {
+                                let (dbus, name, tx) = (cfg.dbus.clone(), t.name.clone(), answer_tx.clone());
+                                let devices: Vec<String> = v["devices"].as_array().into_iter().flatten()
+                                    .filter_map(|d| d.as_str().map(String::from)).collect();
+                                let portal = input.as_ref().is_some_and(|i| i.needs_portal());
+                                tokio::spawn(async move {
+                                    let a = crate::input::ask::ask(&dbus, &name, &devices, crate::input::ask::TIMEOUT).await;
+                                    let answer = if portal && a != crate::input::Answer::No {
+                                        with_input_portal(a).await
+                                    } else {
+                                        (a, None)
+                                    };
+                                    let _ = tx.send(answer).await;
+                                });
+                            }
+                            (Some(_), _) => {}
+                            (None, _) => {
+                                let _ = cmd.send(Cmd::Send(json!({"t": "input", "grant": "no"}))).await;
+                            }
+                        }
+                    }
+                    Ok(v) if v["t"] == "_rtt" => rtt = json!(round1(v["ms"].as_f64().unwrap_or(0.0))),
+                    Ok(v) if v["t"] == "stop" => {
+                        eprintln!("[luchd] {}: receiver sent {v}", t.name);
+                        let Some(g) = gs.as_mut() else { break Ok(crate::limits::stop_reason(&v)) };
+                        // In a group the others play on without it.
+                        if let Some(id) = g.leave(0, &video, &audio) {
+                            let _ = t.left.send(id);
+                        }
+                        (primary_in, input) = (false, None);
+                        if g.playing() == 0 {
+                            break Ok(crate::limits::stop_reason(&v));
+                        }
+                    }
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(_) => {
+                        let Some(g) = gs.as_mut() else { break Ok("control channel closed") };
+                        if let Some(id) = g.leave(0, &video, &audio) {
+                            let _ = t.left.send(id);
+                        }
+                        (primary_in, input) = (false, None);
+                        if g.playing() == 0 {
+                            break Ok("control channel closed");
+                        }
+                    }
+                },
+                Some((k, v)) = member_rx.recv() => match v["t"].as_str() {
+                    Some("keyframe") => {
+                        idr.request();
+                        if let Some(k) = &kms {
+                            k.kick();
+                        }
+                    }
+                    Some("stats") => {
+                        if let Some(g) = gs.as_mut() {
+                            g.report(k, &v);
+                        }
+                    }
+                    Some("stop") | Some("_closed") => {
+                        // A member left by itself: the others go on without it; the last one out ends the group.
+                        speakers.remove(k);
+                        let Some(g) = gs.as_mut() else { continue };
+                        if let Some(id) = g.leave(k, &video, &audio) {
+                            eprintln!("[luchd] group member {id} left: {v}");
+                            let _ = t.left.send(id);
+                        }
+                        if g.playing() == 0 {
+                            break Ok("the last receiver left the group");
+                        }
+                    }
+                    _ => {}
+                },
+                Ok(()) = begun.changed() => {
+                    if let Begun::Broke(e) = begun.borrow_and_update().clone() {
+                        broke = Some(e);
+                        break Ok("its encoder broke");
+                    }
+                }
+                Some(why) = kms_died.recv() => {
+                    if crate::ladder::kms_refused(&why) {
+                        broke = Some(why);
+                        break Ok("its encoder broke");
+                    }
                     if primary_in {
                         let _ = cmd.send(Cmd::Send(json!({"t": "stop"}))).await;
                     }
-                    break Ok("stopped");
+                    break Err(kms_end(why));
                 }
-            },
-            Some((m, ready, reply)) = joined.recv() => {
-                let name = m.who.name.clone();
-                let Some(g) = gs.as_mut() else { continue };
-                let opened = ready.and_then(|r| {
-                    let seal = || media_key(&r).map(|k| k.as_deref().and_then(Seal::new));
-                    let io = |e: std::io::Error| format!("udp: {e}");
-                    let mut new = Vec::new();
-                    if let (true, Some(vp)) = (m.who.video(), port_of(&r, "video_port")) {
-                        let d = Dest::open(&m.ifname, SocketAddrV4::new(m.address, vp), 40, seal()?).map_err(io)?;
-                        new.push(video.join(d.of_member(&m.who.id)));
-                    }
-                    if let (true, true, Some(ap)) = (m.who.audio(), m.audio.is_some(), port_of(&r, "audio_port")) {
-                        let d = Dest::open(&m.ifname, SocketAddrV4::new(m.address, ap), 48, seal()?).map_err(io)?;
-                        new.push(audio.join(d.of_member(&m.who.id).with_red(t.red && m.red)));
-                    }
-                    Ok(new)
-                });
-                match opened {
-                    Ok(new) => {
-                        if let Some(now) = clock.get() {
-                            new.iter().for_each(|d| answer_clock_on(d, now.clone()));
-                        }
-                        // It starts from the next keyframe and OpusHead, which every member gets anew.
-                        if m.who.video() {
-                            idr.request();
-                            if let Some(k) = &kms {
-                                k.kick();
+                msg = bus.next() => match msg.as_ref().map(|m| m.view()) {
+                    Some(gst::MessageView::Error(err))
+                        if !t.kms && gs.is_none() && format_lost(err) && on_error(err) != OnError::Sound && restarts.allow(std::time::Instant::now()) =>
+                    {
+                        // The portal's stream changed its format (a window resized, an on-screen keyboard came up) and
+                        // pipewiresrc did not agree on the new one: the same stream, started again, negotiates afresh.
+                        // A group is left to end: its timeline is the pipeline's running time, which starts over here.
+                        eprintln!("[luchd] {}: capture lost its format ({}), starting it again", t.name, err.error());
+                        let _ = p.set_state(gst::State::Null);
+                        let restarted = p.set_state(gst::State::Playing);
+                        let lost = format!("pipeline: {} ({:?})", err.error(), err.debug());
+                        match after_format_lost(restarted.is_ok(), in_memory) {
+                            AfterLoss::Plays => idr.request(),
+                            // It would not start again in that format (LUCH-2R): built anew, the frames in memory.
+                            AfterLoss::InMemory => {
+                                let _ = p.set_state(gst::State::Null);
+                                eprintln!("[luchd] {}: the capture would not start again ({}); building it with the frames in memory", t.name, restarted.err().map(|e| e.to_string()).unwrap_or_default());
+                                let (started, b) = Start::started();
+                                begun = b;
+                                match start_capture(true, started).await {
+                                    Ok((np, nh, mem)) => {
+                                        (p, need_head, in_memory) = (np, nh, mem);
+                                        bus = p.bus().unwrap().stream();
+                                        idr.request();
+                                        need_head.store(true, Ordering::Relaxed);
+                                    }
+                                    Err(e) => {
+                                        if primary_in {
+                                            let _ = cmd.send(Cmd::Send(json!({"t": "stop"}))).await;
+                                        }
+                                        break Err(format!("{lost}; built again in memory: {e}").into());
+                                    }
+                                }
+                            }
+                            AfterLoss::Ends => {
+                                if primary_in {
+                                    let _ = cmd.send(Cmd::Send(json!({"t": "stop"}))).await;
+                                }
+                                let e = restarted.err().map(|e| e.to_string()).unwrap_or_default();
+                                break Err(format!("{lost}; restart: {e}").into());
                             }
                         }
-                        need_head.store(true, Ordering::Relaxed);
-                        eprintln!("[luchd] {name} joined the group ({})", m.who.role);
-                        g.add(m.who, m.cmd, m.events);
-                        let _ = reply.send(Ok(()));
                     }
-                    Err(e) => {
-                        video.drop_member(&m.who.id);
-                        audio.drop_member(&m.who.id);
-                        let _ = m.cmd.send(Cmd::Send(json!({"t": "stop"}))).await;
-                        let _ = reply.send(Err(format!("{name}: {e}")));
+                    Some(gst::MessageView::Error(err)) if on_error(err) == OnError::Sound => {
+                        // The picture goes on. The sound is started again a few times; meanwhile, and for good after
+                        // that, the receivers get silence in its place (keep_even), so their playout keeps its timing.
+                        let e = format!("{} ({:?})", err.error(), err.debug());
+                        if sound_restarts.allow(std::time::Instant::now()) && restart_sound(&p) {
+                            eprintln!("[luchd] {}: the sound's capture failed ({e}); started it again", t.name);
+                        } else {
+                            eprintln!("[luchd] {}: the sound's capture failed ({e}); the picture goes on without sound", t.name);
+                            // For good: reported, with what PipeWire's journal says (the reason is there).
+                            luch_proto::crash::error_with(
+                                "sound",
+                                &format!("the sound's capture failed for good: {e}"),
+                                &[("journal", crate::log::sound_journal())],
+                            );
+                        }
                     }
-                }
+                    // The portal's encoder (GStreamer's, or vapostproc that feeds the GPU's) broke.
+                    Some(gst::MessageView::Error(err)) if crate::ladder::portal_refused(&pipeline_error(err)) => {
+                        broke = Some(pipeline_error(err));
+                        break Ok("its encoder broke");
+                    }
+                    Some(gst::MessageView::Error(err)) => {
+                        if primary_in {
+                            let _ = cmd.send(Cmd::Send(json!({"t": "stop"}))).await;
+                        }
+                        // A sound-only show's capture: PipeWire's journal goes with its report.
+                        if err.src().is_some_and(|s| s.name().contains("pulse") || s.name() == SOUND_ELEMENT) {
+                            luch_proto::crash::set_extra("journal", &crate::log::sound_journal());
+                        }
+                        break Err(pipeline_error(err).into());
+                    }
+                    Some(gst::MessageView::Eos(_)) | None => break Ok("capture ended"),
+                    _ => {}
+                },
             }
-            Some((a, opened)) = answers.recv(), if primary_in => {
-                if let Some(i) = input.as_mut() {
-                    if let Some(p) = opened {
-                        let mut geo = crate::input::map::Geometry::from_stream(
-                            p.0.position,
-                            p.0.size,
-                            (size.width, size.height),
-                            None,
-                        );
-                        // luch-kms fits the screen into the picture at its shape: its bars are no part of it.
-                        if let Some((w, h)) = p.0.size.filter(|s| s.0 > 0 && s.1 > 0) {
-                            geo = geo.fitted((size.width, size.height), (w as u32, h as u32));
-                        }
-                        i.attach(p.0.clone(), geo);
-                        input_portal = Some(p);
-                    }
-                    let _ = cmd.send(Cmd::Send(i.answer(a))).await;
-                }
-                if a == crate::input::Answer::Always {
-                    crate::save_choice(crate::input::ask::CHOICES_FILE, &t.id, "always");
-                }
-            }
-            ev = events.recv(), if primary_in => match ev {
-                Ok(v) if v["t"] == "keyframe" => {
-                    idr.request();
-                    if let Some(k) = &kms {
-                        k.kick();
-                    }
-                }
-                Ok(v) if v["t"] == "stats" => {
-                    if let Some(g) = gs.as_mut() {
-                        g.report(0, &v);
-                    }
-                    rx_stats = v;
-                }
-                Ok(v) if v["t"] == "input_request" => {
-                    use crate::input::Step;
-                    match (input.as_mut().map(|i| i.request()), &t.input) {
-                        (Some(Step::Reply(m)), _) => {
-                            let _ = cmd.send(Cmd::Send(m)).await;
-                        }
-                        (Some(Step::Ask), Some(cfg)) => {
-                            let (dbus, name, tx) = (cfg.dbus.clone(), t.name.clone(), answer_tx.clone());
-                            let devices: Vec<String> = v["devices"].as_array().into_iter().flatten()
-                                .filter_map(|d| d.as_str().map(String::from)).collect();
-                            let portal = input.as_ref().is_some_and(|i| i.needs_portal());
-                            tokio::spawn(async move {
-                                let a = crate::input::ask::ask(&dbus, &name, &devices, crate::input::ask::TIMEOUT).await;
-                                let answer = if portal && a != crate::input::Answer::No {
-                                    with_input_portal(a).await
-                                } else {
-                                    (a, None)
-                                };
-                                let _ = tx.send(answer).await;
-                            });
-                        }
-                        (Some(_), _) => {}
-                        (None, _) => {
-                            let _ = cmd.send(Cmd::Send(json!({"t": "input", "grant": "no"}))).await;
-                        }
-                    }
-                }
-                Ok(v) if v["t"] == "_rtt" => rtt = json!(round1(v["ms"].as_f64().unwrap_or(0.0))),
-                Ok(v) if v["t"] == "stop" => {
-                    eprintln!("[luchd] {}: receiver sent {v}", t.name);
-                    let Some(g) = gs.as_mut() else { break Ok(crate::limits::stop_reason(&v)) };
-                    // In a group the others play on without it.
-                    if let Some(id) = g.leave(0, &video, &audio) {
-                        let _ = t.left.send(id);
-                    }
-                    (primary_in, input) = (false, None);
-                    if g.playing() == 0 {
-                        break Ok(crate::limits::stop_reason(&v));
-                    }
-                }
-                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
-                Err(_) => {
-                    let Some(g) = gs.as_mut() else { break Ok("control channel closed") };
-                    if let Some(id) = g.leave(0, &video, &audio) {
-                        let _ = t.left.send(id);
-                    }
-                    (primary_in, input) = (false, None);
-                    if g.playing() == 0 {
-                        break Ok("control channel closed");
-                    }
-                }
-            },
-            Some((k, v)) = member_rx.recv() => match v["t"].as_str() {
-                Some("keyframe") => {
-                    idr.request();
-                    if let Some(k) = &kms {
-                        k.kick();
-                    }
-                }
-                Some("stats") => {
-                    if let Some(g) = gs.as_mut() {
-                        g.report(k, &v);
-                    }
-                }
-                Some("stop") | Some("_closed") => {
-                    // A member left by itself: the others go on without it; the last one out ends the group.
-                    speakers.remove(k);
-                    let Some(g) = gs.as_mut() else { continue };
-                    if let Some(id) = g.leave(k, &video, &audio) {
-                        eprintln!("[luchd] group member {id} left: {v}");
-                        let _ = t.left.send(id);
-                    }
-                    if g.playing() == 0 {
-                        break Ok("the last receiver left the group");
-                    }
-                }
-                _ => {}
-            },
-            Some(why) = kms_died.recv() => {
+        };
+        for c in gs.iter().flat_map(|g| g.others()) {
+            let _ = c.send(Cmd::Send(json!({"t": "stop"}))).await;
+        }
+        speakers.stop_all().await;
+        let _ = p.set_state(gst::State::Null);
+        if let Some(k) = kms.take() {
+            k.stop();
+        }
+        drop(input);
+        while kms_died.try_recv().is_ok() {}
+        let Some(e) = broke else { break 'show why };
+        let (before, name) = (climb.rung(), ways.name(climb.rung()));
+        let step = climb.broke(&name, &e);
+        let last = climb.refusals.last().unwrap();
+        match step {
+            // A group's timeline is its pipeline's running time, which a new capture starts over: it ends.
+            _ if gs.is_some() => {
+                eprintln!("{}", crate::ladder::refusal_line(last, None));
+                report_refusals(&ways, path, &climb.refusals, "nothing: a group ends");
                 if primary_in {
                     let _ = cmd.send(Cmd::Send(json!({"t": "stop"}))).await;
                 }
-                break Err(kms_end(why));
+                break 'show Err(format!("the encoder {name} broke mid-show: {e}").into());
             }
-            msg = bus.next() => match msg.as_ref().map(|m| m.view()) {
-                Some(gst::MessageView::Error(err))
-                    if !t.kms && gs.is_none() && format_lost(err) && on_error(err) != OnError::Sound && restarts.allow(std::time::Instant::now()) =>
-                {
-                    // The portal's stream changed its format (a window resized, an on-screen keyboard came up) and
-                    // pipewiresrc did not agree on the new one: the same stream, started again, negotiates afresh.
-                    // A group is left to end: its timeline is the pipeline's running time, which starts over here.
-                    eprintln!("[luchd] {}: capture lost its format ({}), starting it again", t.name, err.error());
-                    let _ = p.set_state(gst::State::Null);
-                    let restarted = p.set_state(gst::State::Playing);
-                    let lost = format!("pipeline: {} ({:?})", err.error(), err.debug());
-                    match after_format_lost(restarted.is_ok(), in_memory) {
-                        AfterLoss::Plays => idr.request(),
-                        // It would not start again in that format (LUCH-2R): built anew, the frames in memory.
-                        AfterLoss::InMemory => {
-                            let _ = p.set_state(gst::State::Null);
-                            eprintln!("[luchd] {}: the capture would not start again ({}); building it with the frames in memory", t.name, restarted.err().map(|e| e.to_string()).unwrap_or_default());
-                            match start_capture(true).await {
-                                Ok((np, nh, mem)) => {
-                                    (p, need_head, in_memory) = (np, nh, mem);
-                                    bus = p.bus().unwrap().stream();
-                                    idr.request();
-                                    need_head.store(true, Ordering::Relaxed);
-                                }
-                                Err(e) => {
-                                    if primary_in {
-                                        let _ = cmd.send(Cmd::Send(json!({"t": "stop"}))).await;
-                                    }
-                                    break Err(format!("{lost}; built again in memory: {e}").into());
-                                }
-                            }
-                        }
-                        AfterLoss::Ends => {
-                            if primary_in {
-                                let _ = cmd.send(Cmd::Send(json!({"t": "stop"}))).await;
-                            }
-                            let e = restarted.err().map(|e| e.to_string()).unwrap_or_default();
-                            break Err(format!("{lost}; restart: {e}").into());
-                        }
-                    }
+            Step::Next(_) => {
+                let next = climb.rung();
+                let next_name = ways.name(next);
+                eprintln!(
+                    "{}",
+                    crate::ladder::refusal_line(last, Some((next.codec, &next_name)))
+                );
+                if crate::ladder::new_start(before, next) {
+                    eprintln!(
+                        "{}",
+                        crate::ladder::again_line(
+                            next.codec,
+                            (size.width, size.height),
+                            &format!("{name} broke mid-show")
+                        )
+                    );
+                } else {
+                    eprintln!("{}", crate::ladder::same_codec_line(next.codec, &next_name));
+                    same = Some((ready, video, audio));
                 }
-                Some(gst::MessageView::Error(err)) if on_error(err) == OnError::Sound => {
-                    // The picture goes on. The sound is started again a few times; meanwhile, and for good after
-                    // that, the receivers get silence in its place (keep_even), so their playout keeps its timing.
-                    let e = format!("{} ({:?})", err.error(), err.debug());
-                    if sound_restarts.allow(std::time::Instant::now()) && restart_sound(&p) {
-                        eprintln!("[luchd] {}: the sound's capture failed ({e}); started it again", t.name);
-                    } else {
-                        eprintln!("[luchd] {}: the sound's capture failed ({e}); the picture goes on without sound", t.name);
-                        // For good: reported, with what PipeWire's journal says (the reason is there).
-                        luch_proto::crash::error_with(
-                            "sound",
-                            &format!("the sound's capture failed for good: {e}"),
-                            &[("journal", crate::log::sound_journal())],
-                        );
-                    }
+            }
+            Step::End(words) => {
+                eprintln!("{}", crate::ladder::refusal_line(last, None));
+                report_refusals(&ways, path, &climb.refusals, "nothing: the show ended");
+                if primary_in {
+                    let _ = cmd.send(Cmd::Send(json!({"t": "stop"}))).await;
                 }
-                Some(gst::MessageView::Error(err)) => {
-                    if primary_in {
-                        let _ = cmd.send(Cmd::Send(json!({"t": "stop"}))).await;
-                    }
-                    // A sound-only show's capture: PipeWire's journal goes with its report.
-                    if err.src().is_some_and(|s| s.name().contains("pulse") || s.name() == SOUND_ELEMENT) {
-                        luch_proto::crash::set_extra("journal", &crate::log::sound_journal());
-                    }
-                    break Err(pipeline_error(err).into());
-                }
-                Some(gst::MessageView::Eos(_)) | None => break Ok("capture ended"),
-                _ => {}
-            },
+                break 'show Err(words.into());
+            }
         }
     };
-    for c in gs.iter().flat_map(|g| g.others()) {
-        let _ = c.send(Cmd::Send(json!({"t": "stop"}))).await;
-    }
-    speakers.stop_all().await;
-    let _ = p.set_state(gst::State::Null);
-    if let Some(k) = kms {
-        k.stop();
-    }
     if let Some(n) = nv {
         let _ = n.session.call::<_, _, ()>("Stop", &()).await;
     }
-    drop(input);
     if let Some(c) = portal.0.take() {
         c.close().await;
     }
@@ -5828,7 +5978,15 @@ mod tests {
             let video = Arc::new(Tx::udp(KIND_VIDEO, vec![d]));
             let audio = Arc::new(Tx::udp(KIND_AUDIO, vec![]));
             let idr = Arc::new(IdrGate::new(Duration::from_millis(100)));
-            wire(&p, video, audio, idr.clone(), pic, false, Start::started());
+            wire(
+                &p,
+                video,
+                audio,
+                idr.clone(),
+                pic,
+                false,
+                Start::started().0,
+            );
             p.set_state(gst::State::Playing).unwrap();
             let mut buf = [0u8; 2048];
             // The first datagram of each frame (its offset 0) and whether it is an IDR.
@@ -6599,7 +6757,7 @@ mod tests {
                 encoding: Encoding::Va,
             },
             false,
-            Start::started(),
+            Start::started().0,
         );
         p.set_state(gst::State::Playing).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
@@ -7244,7 +7402,7 @@ mod tests {
                 encoding: Encoding::Va,
             },
             false,
-            Start::started(),
+            Start::started().0,
         );
         pipeline.set_state(gst::State::Playing).unwrap();
         for _ in 0..2 {

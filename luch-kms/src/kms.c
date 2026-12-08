@@ -75,6 +75,22 @@ static void ck_encoder(int r, const char *what) {
     if (r < 0) { char s[128]; av_strerror(r, s, sizeof s); die_encoder("%s: %s", what, s); }
 }
 
+// Pictures given in a row to the encoder without a packet out: it has stopped (a GPU that reset, a driver gone wrong).
+// luchd counts the same for its own encoders (ladder.rs, STALL_FRAMES).
+#define STALL_FRAMES 120
+
+// What one picture given to the encoder came to (`got`: a packet came out; `given`: pictures given so far;
+// `fail_after`: LUCH_ENCODER=fail-after:N, else 0): NULL while the show goes on, else why the encoder broke. luch-kms
+// then ends as for a refusal, and luchd goes on with the next rung of its ladder (PROTOCOL.md 4, "A later start").
+const char *luch_kms_broke(int *dry, int got, long given, long fail_after) {
+    if (fail_after > 0 && given >= fail_after) return "LUCH_ENCODER=fail-after: broken on purpose";
+    *dry = got ? 0 : *dry + 1;
+    if (*dry < STALL_FRAMES) return NULL;
+    static char why[64];
+    snprintf(why, sizeof why, "no picture out of the encoder for %d pictures in", *dry);
+    return why;
+}
+
 
 // Mesa's radeonsi HEVC encoder leaves slice_loop_filter_across_slices_enabled_flag out of the slice header, while the PPS
 // that ffmpeg writes says pps_loop_filter_across_slices_enabled_flag = 1, i.e. that the flag is there: every decoder
@@ -894,7 +910,11 @@ int luch_kms_main(int argc, char **argv) {
     int count = 0, last_count = -1;
     int64_t read_at = 0;
     Cursor last_cur = {0};
-    int force_idr = 0, frames = 0;
+    int force_idr = 0, frames = 0, dry = 0;
+    long given = 0;
+    // LUCH_ENCODER=fail-after:N: the encoder breaks after N pictures, for a test of luchd's ladder mid-show.
+    const char *fail_env = getenv("LUCH_ENCODER");
+    long fail_after = fail_env && !strncmp(fail_env, "fail-after:", 11) ? atol(fail_env + 11) : 0;
     double s_grab = 0, s_conv = 0, s_enc = 0;
     int64_t last_out = 0, stat_t = mono_us();
     // The last frame again while the screen is still: at fps/2, or as asked (a Miracast sink wants every frame).
@@ -1031,7 +1051,9 @@ int luch_kms_main(int argc, char **argv) {
         if (force_idr) { f->pict_type = AV_PICTURE_TYPE_I; f->flags |= AV_FRAME_FLAG_KEY; force_idr = 0; }
         ck_encoder(avcodec_send_frame(c, f), "send_frame");
         av_frame_free(&f);
-        while (avcodec_receive_packet(c, pkt) == 0) {
+        int got = 0, r;
+        while ((r = avcodec_receive_packet(c, pkt)) == 0) {
+            got = 1;
             if ((pkt->flags & AV_PKT_FLAG_KEY) && !strcmp(codec_name, "hevc_vaapi") && av_packet_make_writable(pkt) >= 0)
                 hevc_fix_pps(pkt->data, pkt->size);
             if (!bench) {
@@ -1044,6 +1066,9 @@ int luch_kms_main(int argc, char **argv) {
             }
             av_packet_unref(pkt);
         }
+        if (r != AVERROR(EAGAIN)) ck_encoder(r, "receive_packet");
+        const char *broke = luch_kms_broke(&dry, got, ++given, fail_after);
+        if (broke) die_encoder("%s", broke);
         int64_t t3 = mono_us();
         last_out = t3;
         frames++; s_grab += (t1 - t0) / 1e3; s_conv += (t2 - t1) / 1e3; s_enc += (t3 - t2) / 1e3;
