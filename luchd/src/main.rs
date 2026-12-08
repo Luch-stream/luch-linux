@@ -241,6 +241,9 @@ async fn found(
     rssi: Option<i16>,
     token: Option<String>,
 ) {
+    if discovery::is_own(&r.id) {
+        return;
+    }
     let mut s = st.lock().await;
     let fresh = !s.found.contains_key(&r.id);
     let id = r.id.clone();
