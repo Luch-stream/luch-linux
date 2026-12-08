@@ -207,12 +207,13 @@
   });
 
   async function castVideo(v, receiver, fresh) {
+    const sent = Date.now();
     const r = await send(Object.assign({ op: "cast", receiver, fresh: !!fresh }, describe(v)));
     if (!r.ok) return fresh ? r : (toast(LuchCore.screenNote(null, 0, navigator.language, r.error) || r.error), r);
     if (r.choose) return chooseThen(v, r.choose), r;
     if (r.app) return toast(`${T.app} ${r.name}`), r;
     if (cast && cast.video !== v) unhold(cast.video);
-    if (LuchCore.castAnswered(cast, v, Date.now()) === "start") start(v, r.receiver, r.name);
+    if (LuchCore.castAnswered(cast, v, Date.now(), sent) === "start") start(v, r.receiver, r.name);
     else watchCast(cast);
     cast.src = r.url;
     qualities(r.qualities || []);

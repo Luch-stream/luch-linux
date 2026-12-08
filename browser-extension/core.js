@@ -590,12 +590,15 @@
   /**
    * What a cast the host took does to the page's cast `c`: another video starts a cast of its own ("start"); the same
    * video (the next episode in the same player, a cast again) keeps its panel but is a new cast to the TV ("rearm"):
-   * the last show's state is forgotten, so an older TV's silence is noticed again from `now`.
+   * a state from before the cast was sent (`sent`) is the last show's and is forgotten, so an older TV's silence is
+   * noticed again from `now`; one that came since (the TV's answer before the host's) is this cast's and stays.
    */
-  function castAnswered(c, video, now) {
+  function castAnswered(c, video, now, sent) {
     if (!c || c.video !== video) return "start";
-    c.state = null;
-    c.at = now;
+    if (!(c.state && c.at >= sent)) {
+      c.state = null;
+      c.at = now;
+    }
     return "rearm";
   }
 

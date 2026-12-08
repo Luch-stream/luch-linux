@@ -267,10 +267,19 @@ test("a host that still fails the cast on screen_not_shown is said in words too,
 test("a cast of the same video (the next episode in the same player) is a new cast: the 10 s check runs again", () => {
   const v = {};
   const cast = { video: v, state: { state: "playing" }, at: 1 };
-  assert.equal(c.castAnswered(cast, v, 500), "rearm");
+  assert.equal(c.castAnswered(cast, v, 500, 400), "rearm");
   assert.equal(cast.state, null, "the last episode's state is not taken for the TV's answer");
   assert.equal(cast.at, 500);
   assert.equal(c.screenNote(cast.state, c.SCREEN_WAIT_MS, "en"), "The TV did not open the player: open Luch on the TV");
-  assert.equal(c.castAnswered(cast, {}, 600), "start", "another video starts its own cast");
-  assert.equal(c.castAnswered(null, v, 600), "start");
+  assert.equal(c.castAnswered(cast, {}, 600, 550), "start", "another video starts its own cast");
+  assert.equal(c.castAnswered(null, v, 600, 550), "start");
+});
+
+test("a state that came after the re-cast was sent, before the host's answer, is the new cast's and stays", () => {
+  const v = {};
+  const fresh = { state: "waiting", reason: "screen_not_shown" };
+  const cast = { video: v, state: fresh, at: 900 };
+  assert.equal(c.castAnswered(cast, v, 1000, 800), "rearm");
+  assert.equal(cast.state, fresh, "the TV's answer to this cast is kept");
+  assert.equal(cast.at, 900);
 });
