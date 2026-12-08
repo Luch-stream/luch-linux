@@ -8,7 +8,16 @@ use serde_json::{json, Value};
 use super::*;
 use crate::schema;
 
-const MESSAGES: [&str; 6] = ["welcome", "hello", "display", "start", "error", "device"];
+const MESSAGES: [&str; 8] = [
+    "welcome",
+    "hello",
+    "display",
+    "start",
+    "error",
+    "device",
+    "screen_request",
+    "screen_answer",
+];
 
 fn protocol() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("protocol")
@@ -57,6 +66,8 @@ fn through_type(message: &str, v: &Value) -> Value {
         "start" => Start::read(v).to_value(),
         "error" => Error::read(v).to_value(),
         "device" => DeviceMessage::read(v).to_value(),
+        "screen_request" => ScreenRequest::read(v).to_value(),
+        "screen_answer" => ScreenAnswer::read(v).to_value(),
         _ => unreachable!(),
     }
 }
@@ -634,7 +645,42 @@ fn the_other_types_have_every_field_of_their_schemas() {
         battery: Some(79),
         charging: false,
     };
+    let request = ScreenRequest {
+        id: "6f1c2a9e-4b7d-4e3a-9c21-0d5e8f7a6b13".into(),
+        name: "Living room TV".into(),
+        app: Some("luch-android/0.5.3".into()),
+    };
+    let refused = ScreenAnswer {
+        answer: "no".into(),
+        reason: Some("busy".into()),
+        retry_s: Some(30),
+        detail: Some("Another TV is asking".into()),
+        remembered: None,
+    };
+    let remembered = ScreenAnswer {
+        answer: "yes".into(),
+        remembered: Some(true),
+        ..ScreenAnswer::default()
+    };
+    // A refusal and a remembered yes never share their fields (the schema's allOf): between them, all of them.
+    schema::assert_valid("screen_answer", &remembered.to_value());
+    schema::assert_valid("screen_answer", &refused.to_value());
+    let mut both: Vec<String> = [refused.to_value(), remembered.to_value()]
+        .iter()
+        .flat_map(|v| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>())
+        .collect();
+    both.sort();
+    both.dedup();
+    let mut named: Vec<String> = schema::schema("screen_answer")["properties"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    named.sort();
+    assert_eq!(both, named, "screen_answer");
     for (m, v) in [
+        ("screen_request", request.to_value()),
         ("device", device.to_value()),
         ("hello", hello.to_value()),
         ("display", display.to_value()),

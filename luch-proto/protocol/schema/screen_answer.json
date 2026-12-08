@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://luch.altlinux.team/protocol/schema/screen_answer.json",
+  "title": "ScreenAnswer",
+  "description": "A sender's answer to a screen_request (PROTOCOL.md 4n). asking: the person at the sender is being asked (at most once, before the answer). yes: the sender now starts its usual mirror to that receiver over its own control channel. no: nothing is shown, for reason.",
+  "type": "object",
+  "required": ["t", "answer"],
+  "additionalProperties": false,
+  "properties": {
+    "t": {"const": "screen_answer"},
+    "answer": {"enum": ["asking", "yes", "no"]},
+    "reason": {
+      "description": "With no only. denied: the person said Deny (or the TV was denied too often lately, with retry_s). never: the person set Never for this TV. not_paired: the TV's certificate is not one this sender paired with. busy: another question is up, or this TV asked too often lately (retry_s). timeout: nobody answered in 60 s. dismissed: the question was closed without an answer. unavailable: this sender cannot show its screen now (the detail says why). Other values may come: a receiver shows the detail, or a refusal in its own words.",
+      "type": "string",
+      "pattern": "^[a-z_]+$"
+    },
+    "retry_s": {"description": "With no: the seconds after which this TV may ask again and be asked about.", "type": "integer", "minimum": 0},
+    "detail": {"description": "Words for the person.", "type": "string"},
+    "remembered": {"description": "With yes: the answer came from the setting for this TV (Allow always), nobody was asked now.", "type": "boolean"}
+  },
+  "allOf": [
+    {"if": {"properties": {"answer": {"const": "no"}}, "required": ["answer"]}, "then": {"required": ["reason"]}},
+    {"if": {"properties": {"answer": {"enum": ["asking", "yes"]}}, "required": ["answer"]}, "then": {"not": {"anyOf": [{"required": ["reason"]}, {"required": ["retry_s"]}]}}},
+    {"if": {"properties": {"answer": {"enum": ["asking", "no"]}}, "required": ["answer"]}, "then": {"not": {"required": ["remembered"]}}}
+  ]
+}

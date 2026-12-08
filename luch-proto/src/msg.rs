@@ -861,6 +861,43 @@ fn why<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
         .filter(|w| !w.is_empty() && w.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')))
 }
 
+/// A receiver asking a sender for its screen (PROTOCOL.md 4n; protocol/schema/screen_request.json).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScreenRequest {
+    #[serde(deserialize_with = "lenient_or_default")]
+    pub id: String,
+    #[serde(deserialize_with = "lenient_or_default")]
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub app: Option<String>,
+}
+
+impl Message for ScreenRequest {
+    const T: &'static str = "screen_request";
+}
+
+/// A sender's answer to a screen_request (PROTOCOL.md 4n; protocol/schema/screen_answer.json).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScreenAnswer {
+    /// "asking", "yes" or "no".
+    #[serde(deserialize_with = "lenient_or_default")]
+    pub answer: String,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub retry_s: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub remembered: Option<bool>,
+}
+
+impl Message for ScreenAnswer {
+    const T: &'static str = "screen_answer";
+}
+
 impl Welcome {
     /// `hw.display`, or an empty one.
     pub fn display(&self) -> Display {

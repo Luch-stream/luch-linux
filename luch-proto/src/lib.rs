@@ -20,6 +20,7 @@ pub mod msg;
 pub mod red;
 #[cfg(feature = "schema")]
 pub mod schema;
+pub mod screen_ask;
 pub mod session;
 pub mod wire;
 

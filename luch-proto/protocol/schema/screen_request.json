@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://luch.altlinux.team/protocol/schema/screen_request.json",
+  "title": "ScreenRequest",
+  "description": "A receiver asking a sender for its screen (PROTOCOL.md 4n): the first line the receiver sends on the sender's ask port, over TLS with both certificates. The sender trusts the certificate, not these fields: id must be the receiver it pinned that certificate under.",
+  "type": "object",
+  "required": ["t", "id", "name"],
+  "additionalProperties": false,
+  "properties": {
+    "t": {"const": "screen_request"},
+    "id": {"description": "The receiver's id, as its mDNS TXT says it.", "$ref": "common.json#/$defs/id"},
+    "name": {"description": "The receiver's name for people (\"Living room TV\").", "type": "string", "minLength": 1, "maxLength": 200},
+    "app": {"description": "The receiving program and its version (\"luch-android/0.5.3\").", "type": "string"}
+  }
+}
