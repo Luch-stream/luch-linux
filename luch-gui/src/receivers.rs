@@ -13,6 +13,8 @@ pub struct Receiver {
     /// What `Devices` says can be done with it: `mirror`, `media`, `photo`, `doc`, `apps`, `volume`, `subs`, `rate`.
     /// Empty when luchd is older than `Devices`.
     pub can: Vec<String>,
+    /// Its volume and battery as `Devices` says them (`🔊 35% · 🔋 80%`, PROTOCOL.md 4e); empty while not known.
+    pub levels: String,
 }
 
 impl Receiver {
@@ -37,6 +39,15 @@ impl Receiver {
         self.able("mirror")
     }
 
+    /// The card's second line with the TV's volume and battery after it, once they are known.
+    pub fn with_levels(&self, line: String) -> String {
+        if self.levels.is_empty() {
+            line
+        } else {
+            format!("{line} — {}", self.levels)
+        }
+    }
+
     /// luchd does not say what kind of device this is; a projector usually says so in its name or model.
     pub fn is_projector(&self) -> bool {
         [&self.name, &self.model].iter().any(|text| {
@@ -56,6 +67,7 @@ impl From<Row> for Receiver {
             model,
             mirroring,
             can: Vec::new(),
+            levels: String::new(),
         }
     }
 }
@@ -86,6 +98,10 @@ pub fn with_devices(mut receivers: Vec<Receiver>, devices: &str) -> Vec<Receiver
             .flatten()
             .filter_map(|c| c.as_str().map(String::from))
             .collect();
+        r.levels = device
+            .and_then(|d| d["levels"]["text"].as_str())
+            .unwrap_or_default()
+            .to_string();
     }
     receivers
 }
@@ -138,6 +154,21 @@ mod tests {
         let r = with_devices(rows.into(), devices);
         assert!(r[0].can_mirror() && r[0].able("volume") && !r[0].able("doc"));
         assert!(!r[1].can_mirror() && r[1].able("media") && !r[1].able("volume"));
+    }
+
+    #[test]
+    fn devices_say_each_tvs_volume_and_battery() {
+        let rows = ["tv", "dlna:5f1c"].map(|id| Receiver::from(row(id, "TV", "", false)));
+        let devices = r#"[{"id":"tv","can":["mirror"],"levels":{"text":"🔊 35% · 🔋 80%","volume":35,"muted":false}},
+                          {"id":"dlna:5f1c","can":["media"]}]"#;
+        let r = with_devices(rows.into(), devices);
+        assert_eq!(r[0].levels, "🔊 35% · 🔋 80%");
+        assert_eq!(
+            r[0].with_levels("Projector".into()),
+            "Projector — 🔊 35% · 🔋 80%"
+        );
+        assert_eq!(r[1].levels, "");
+        assert_eq!(r[1].with_levels("TV".into()), "TV");
     }
 
     #[test]

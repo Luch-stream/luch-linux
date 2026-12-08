@@ -8,7 +8,13 @@
 //!      {"id":4,"op":"state","receiver":R}                → {"id":4,"ok":{media_state or {}}}
 //!      {"id":5,"op":"stop","receiver":R}                 → {"id":5,"ok":true}
 //!      {"id":6,"op":"version"}                           → {"id":6,"ok":"0.6.2"}
-//! Out, unasked: {"event":"state","receiver":R,"state":{...}} for every MediaStateChanged.
+//!      {"id":7,"op":"levels"}                            → {"id":7,"ok":[{"id":R,"levels":{...}}]}
+//! A row of "receivers" carries "levels": {"text":"🔊 35% · 🔋 80%","volume","muted","battery","charging"} (PROTOCOL.md
+//! 4e), the fields not known left out, {} when nothing is. "levels" answers with what is known and asks every TV
+//! again (RefreshLevels).
+//! Out, unasked: {"event":"state","receiver":R,"state":{...}} for every MediaStateChanged;
+//!               {"event":"levels","tvs":[{"id":R,"levels":{...}}]} for 2.5 s after a "levels", for each TV whose
+//!               levels changed (LevelsChanged), under its row's id.
 //! A failure answers {"id":n,"error":"<luchd's reason>"}.
 //!
 //! A cast `via: browser` goes to luchd as one relayed through this process's gateway (gateway.rs), whose fetches the
@@ -68,7 +74,7 @@ fn err_text(e: zbus::Error) -> String {
 /// One request to luchd; the answer's `ok` value or the reason it failed. `gw` makes the gateway a cast through the
 /// browser needs.
 pub async fn handle(
-    p: &Luch1Proxy<'_>,
+    p: &Luch1Proxy<'static>,
     req: &Value,
     gw: &Gateways,
     out: &Out,
@@ -84,6 +90,7 @@ pub async fn handle(
         "receivers" => {
             let _ = p.refresh().await;
             let rows = p.receivers().await.map_err(err_text)?;
+            let devices = crate::devices(p).await;
             let mut list = Vec::new();
             for (id, name, model, _, _, _, connected, mirroring) in rows {
                 // Whether it plays media, from its last welcome; null until luchd has talked to it once.
@@ -96,13 +103,44 @@ pub async fn handle(
                 let kind = crate::kind_of(&id);
                 // What its media plays (DASH or not), from the same welcome.
                 let types = w["media_types"].clone();
-                list.push(
-                    json!({"id": id, "name": name, "model": model, "connected": connected,
-                                 "mirroring": mirroring, "media": media, "kind": kind,
-                                 "media_types": types}),
-                );
+                let mut row = json!({"id": id, "name": name, "model": model, "connected": connected,
+                                     "mirroring": mirroring, "media": media, "kind": kind,
+                                     "media_types": types});
+                add_levels(&mut row, &devices);
+                list.push(row);
             }
             Ok(Value::Array(list))
+        }
+        "levels" => {
+            // Listening before asking, so no answer is missed; the answers go out for the next 2.5 s.
+            let changes = p.receive_levels_changed().await.map_err(err_text)?;
+            p.refresh_levels().await.map_err(err_text)?;
+            let (out, p2) = (out.clone(), p.clone());
+            tokio::spawn(async move {
+                let mut changes = changes;
+                let _ = tokio::time::timeout(LEVELS_FOR, async {
+                    while let Some(c) = changes.next().await {
+                        let Ok(a) = c.args() else { continue };
+                        let Some(tv) = levels_of_way(&crate::devices(&p2).await, a.id) else {
+                            continue;
+                        };
+                        let msg = json!({"event": "levels", "tvs": [tv]});
+                        if write_frame(&mut *out.lock().unwrap(), &msg).is_err() {
+                            return;
+                        }
+                    }
+                })
+                .await;
+            });
+            let devices = crate::devices(p).await;
+            Ok(Value::Array(
+                p.receivers()
+                    .await
+                    .map_err(err_text)?
+                    .into_iter()
+                    .map(|row| json!({"id": row.0, "levels": row_levels(&devices, &row.0)}))
+                    .collect(),
+            ))
         }
         "cast" => {
             let items: Vec<String> = req["items"]
@@ -158,6 +196,38 @@ pub async fn handle(
 }
 
 type Out = Arc<Mutex<io::Stdout>>;
+
+/// How long after a "levels" the TVs' answers are passed on: their 1.5 s, and some.
+const LEVELS_FOR: std::time::Duration = std::time::Duration::from_millis(2500);
+
+/// A row's levels as `Devices` has them, `{}` when nothing is known.
+fn row_levels(devices: &Value, id: &str) -> Value {
+    let l = &crate::ways::device(devices, id)["levels"];
+    if l.is_object() {
+        l.clone()
+    } else {
+        json!({})
+    }
+}
+
+/// A row of "receivers" with its levels.
+fn add_levels(row: &mut Value, devices: &Value) {
+    let id = row["id"].as_str().unwrap_or_default().to_string();
+    row["levels"] = row_levels(devices, &id);
+}
+
+/// `{"id", "levels"}` for a LevelsChanged of way `way`: under the id of the row it is a way of, with that row's levels
+/// now. None for a way no row has.
+fn levels_of_way(devices: &Value, way: &str) -> Option<Value> {
+    let row = devices.as_array()?.iter().find(|d| {
+        d["id"] == way
+            || d["transports"]
+                .as_array()
+                .is_some_and(|t| t.iter().any(|w| w["id"] == way))
+    })?;
+    let id = row["id"].as_str()?;
+    Some(json!({"id": id, "levels": row_levels(devices, id)}))
+}
 
 async fn gateway(gw: &Gateways, out: &Out) -> io::Result<Arc<Gateway>> {
     let mut g = gw.lock().await;
@@ -364,6 +434,40 @@ pub fn install(exe: &str, home: &str) -> io::Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_ways_levels_reach_the_popup_under_its_rows_id() {
+        let devices = json!([
+            {"id": "cast:1", "transports": [{"id": "cast:1"}, {"id": "dlna:2"}],
+             "levels": {"text": "🔊 35%", "volume": 35, "muted": false}},
+            {"id": "r", "transports": [{"id": "r"}]}
+        ]);
+        // The DLNA way of the Cast TV told it: the popup knows the row by the Cast id.
+        assert_eq!(
+            levels_of_way(&devices, "dlna:2"),
+            Some(
+                json!({"id": "cast:1", "levels": {"text": "🔊 35%", "volume": 35, "muted": false}})
+            )
+        );
+        // A row that has none (any more) says so with {}.
+        assert_eq!(
+            levels_of_way(&devices, "r"),
+            Some(json!({"id": "r", "levels": {}}))
+        );
+        assert_eq!(levels_of_way(&devices, "gone"), None);
+    }
+
+    #[test]
+    fn rows_carry_their_levels_when_known() {
+        let devices =
+            json!([{"id": "r", "levels": {"text": "🔇 12%", "volume": 12, "muted": true}}]);
+        let mut row = json!({"id": "r"});
+        add_levels(&mut row, &devices);
+        assert_eq!(row["levels"]["text"], "🔇 12%");
+        let mut other = json!({"id": "x"});
+        add_levels(&mut other, &devices);
+        assert_eq!(other["levels"], json!({}));
+    }
 
     #[test]
     fn frames_round_trip_and_end() {

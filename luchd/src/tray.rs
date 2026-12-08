@@ -15,6 +15,8 @@ pub struct Show {
     pub name: String,
     /// This computer's screen or sound (`StopMirror`), else a file the receiver holds (`StopCast`).
     pub screen: bool,
+    /// The TV's volume and battery as the menus say them (`🔊 35% · 🔋 80%`), empty when it told none.
+    pub levels: String,
 }
 
 /// What the person asked the icon for.
@@ -118,27 +120,40 @@ impl Tray {
         }
     }
 
-    /// The items for what is shown: one show named with its Stop, or a Stop each and one for all.
+    /// A line that only tells something.
+    fn note(label: &str) -> MenuItem<Tray> {
+        StandardItem {
+            label: label.replace('_', "__"),
+            enabled: false,
+            ..Default::default()
+        }
+        .into()
+    }
+
+    /// The items for what is shown: one show named with its levels and its Stop, or the levels of each, a Stop each
+    /// and one for all.
     fn show_items(&self) -> Vec<MenuItem<Self>> {
         if let [only] = self.shows.as_slice() {
-            let headline = StandardItem {
-                label: self.headline().replace('_', "__"),
-                enabled: false,
-                ..Default::default()
-            };
-            return vec![
-                headline.into(),
-                Tray::stops(self.words.stop.into(), vec![only.clone()]),
-            ];
+            let mut items = vec![Tray::note(&self.headline())];
+            if !only.levels.is_empty() {
+                items.push(Tray::note(&only.levels));
+            }
+            items.push(Tray::stops(self.words.stop.into(), vec![only.clone()]));
+            return items;
         }
         let mut items: Vec<MenuItem<Self>> = self
             .shows
             .iter()
-            .map(|s| {
-                let label = self.words.stop_on.replace("{}", &s.name);
-                Tray::stops(label, vec![s.clone()])
-            })
+            .filter(|s| !s.levels.is_empty())
+            .map(|s| Tray::note(&format!("{}: {}", s.name, s.levels)))
             .collect();
+        if !items.is_empty() {
+            items.push(MenuItem::Separator);
+        }
+        items.extend(self.shows.iter().map(|s| {
+            let label = self.words.stop_on.replace("{}", &s.name);
+            Tray::stops(label, vec![s.clone()])
+        }));
         items.push(MenuItem::Separator);
         items.push(Tray::stops(self.words.stop_all.into(), self.shows.clone()));
         items
@@ -247,6 +262,7 @@ mod tests {
             id: id.into(),
             name: name.into(),
             screen: true,
+            levels: String::new(),
         }
     }
 
@@ -319,6 +335,30 @@ mod tests {
         click(&mut tray, 3);
         assert_eq!(stops.try_recv(), Ok(Asked::Stop(a)));
         assert_eq!(stops.try_recv(), Ok(Asked::Stop(b)));
+    }
+
+    #[test]
+    fn the_tvs_levels_stand_under_its_name() {
+        let mut one = show("a", "TV");
+        one.levels = "🔊 35% · 🔋 80%".into();
+        let (single, _stops) = tray("en", vec![one.clone()]);
+        assert_eq!(
+            lines(&single),
+            ["[Showing on TV]", "[🔊 35% · 🔋 80%]", "Stop showing"]
+        );
+        // Several shows: each TV that told its levels gets a line of its own, before the stops.
+        let (several, _stops) = tray("en", vec![one, show("b", "Bedroom")]);
+        assert_eq!(
+            lines(&several),
+            [
+                "[TV: 🔊 35% · 🔋 80%]",
+                "-",
+                "Stop showing on TV",
+                "Stop showing on Bedroom",
+                "-",
+                "Stop all"
+            ]
+        );
     }
 
     #[test]

@@ -15,6 +15,7 @@ pub trait Luch {
     fn receivers(&self) -> zbus::Result<Vec<Row>>;
     fn devices(&self) -> zbus::Result<String>;
     fn refresh(&self) -> zbus::Result<()>;
+    fn refresh_levels(&self) -> zbus::Result<()>;
     fn sources(&self) -> zbus::Result<Vec<String>>;
 
     fn connect(&self, id: &str) -> zbus::Result<String>;
@@ -113,6 +114,8 @@ pub trait Luch {
     fn direct_changed(&self, status: &str) -> zbus::Result<()>;
     #[zbus(signal)]
     fn receivers_changed(&self) -> zbus::Result<()>;
+    #[zbus(signal)]
+    fn levels_changed(&self, id: &str, levels: &str) -> zbus::Result<()>;
     #[zbus(signal)]
     fn mirror_failed(&self, id: &str, reason: &str) -> zbus::Result<()>;
     #[zbus(signal)]

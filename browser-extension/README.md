@@ -88,11 +88,22 @@ Requests and their answers:
 | `{"id":4,"op":"state","receiver":R}` | `{"id":4,"ok":{media_state, or {}}}` |
 | `{"id":5,"op":"stop","receiver":R}` | `{"id":5,"ok":true}` |
 | `{"id":6,"op":"version"}` | `{"id":6,"ok":"0.4.0"}` |
+| `{"id":7,"op":"levels"}` | `{"id":7,"ok":[{"id":R,"levels":{…}}]}`, then `{"event":"levels","tvs":[…]}` for 2.5 s (below) |
 
 A failure answers `{"id":n,"error":"<reason>"}`; `bad_link` in it means the TV refused the link at once (a host it
 cannot resolve), and the extension tries the next way. Unasked, the host sends `{"event":"state","receiver":R,
 "state":{…}}` as the TV's playback changes, and `{"state":"stopped"}` at the end. `options` are luchd's `Cast` options
 (docs/dbus.md) with `via`: `direct`, `sender` or `browser`.
+
+**The TV's volume and battery** (PROTOCOL.md 4e). Each row of the `receivers` answer carries `"levels"`:
+`{"text":"🔊 35% · 🔋 80%","volume":35,"muted":false,"battery":80,"charging":false}`, the fields not known left out
+(`{}` when nothing is: no `volume` from a TV that keeps its volume in its amplifier, no `battery` without one). `text`
+is what the popup shows next to the TV's name. When the popup has listed the TVs it asks
+`{"id":7,"op":"levels"}`; the host answers at once `{"id":7,"ok":[{"id":R,"levels":{…}}, …]}` with what it knows,
+then asks every TV again (luchd's `RefreshLevels`: a Luch TV with the probe hello, a Cast TV for its status, a DLNA
+renderer over RenderingControl) and for 2.5 s sends `{"event":"levels","tvs":[{"id":R,"levels":{…}}]}` for each TV
+whose levels changed, `R` the row's id. Nothing waits for the TVs; one that does not answer keeps its values. A host
+that knows nothing of levels answers `levels` with an error, and the popup shows none.
 
 **Through the browser** (`via: browser`) the host shares a link with the TV as for a relayed one, but every request
 the TV makes for it, a playlist's pieces included, becomes a fetch the extension makes:

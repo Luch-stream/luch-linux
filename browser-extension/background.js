@@ -136,6 +136,7 @@ function ask(op, fields, ms = 15000) {
 function onHostMessage(m) {
   if (m.t) return onFetchMessage(m);
   if (m.event === "state") return onState(m.receiver, m.state);
+  if (m.event === "levels") return onLevels(m.tvs);
   const w = waiting.get(m.id);
   if (!w) return;
   waiting.delete(m.id);
@@ -294,10 +295,25 @@ async function cookieFor(url) {
   }
 }
 
+/** receiver id -> its volume and battery as the host last told them (PROTOCOL.md 4e). */
+const levels = new Map();
+
+/**
+ * TVs' volume and battery as the host tells them ([{id, levels}]): its answer to "levels", then each change while
+ * it asks the TVs again. The popup, when open, fills them in next to the TVs' names.
+ */
+function onLevels(tvs) {
+  if (!Array.isArray(tvs)) return;
+  for (const t of tvs) levels.set(t.id, t.levels);
+  B.runtime.sendMessage({ luch: "levels", tvs }).catch(() => {}); // no popup open
+}
+
 async function receivers() {
   const list = await ask("receivers", {});
-  // Receivers that said they cannot play media (an older Luch) are left out; unknown ones stay.
-  return list.filter((r) => !/^web/i.test(r.model || "") && r.media !== false);
+  // Receivers that said they cannot play media (an older Luch) are left out; unknown ones stay. Levels heard since
+  // the host listed them are newer than its list.
+  const shown = list.filter((r) => !/^web/i.test(r.model || "") && r.media !== false);
+  return LuchCore.withLevels(shown, [...levels].map(([id, l]) => ({ id, levels: l })));
 }
 
 async function chosenReceiver(list) {
@@ -408,6 +424,10 @@ B.runtime.onMessage.addListener((msg, sender, reply) => {
     switch (msg.op) {
       case "receivers":
         return Object.assign({ list: await receivers() }, await B.storage.local.get(["receiver", "trusted"]));
+      case "levels":
+        // What is known now; the host asks the TVs again and tells each answer as it comes (an older host: none).
+        onLevels(await ask("levels", {}, 3000).catch(() => []));
+        return {};
       case "choose":
         await B.storage.local.set({ receiver: msg.receiver });
         return {};

@@ -506,6 +506,26 @@ async fn command(av: &Soap, c: &Value, seen: &Seen) -> Result<Value, String> {
     .map(|_| json!({}))
 }
 
+/// A renderer's RenderingControl answers for its levels (PROTOCOL.md 4e): GetVolume's `CurrentVolume`, and GetMute's
+/// `CurrentMute` when it can tell it. None without RenderingControl or a volume.
+pub async fn levels(d: &Device, http: &reqwest::Client) -> Option<(String, Option<String>)> {
+    let Control::Dlna {
+        rendering: Some((url, ty)),
+        ..
+    } = &d.control
+    else {
+        return None;
+    };
+    let rc = Soap::new(http, url, ty);
+    let master = [("InstanceID", "0"), ("Channel", "Master")];
+    let level = xml::text(&rc.call("GetVolume", &master).await.ok()?, "CurrentVolume")?;
+    let muted = match rc.call("GetMute", &master).await {
+        Ok(m) => xml::text(&m, "CurrentMute"),
+        Err(_) => None,
+    };
+    Some((level, muted))
+}
+
 /// A Luch `volume` message ({"level"}, {"step"}, {"muted"}) done over RenderingControl; the volume after it.
 async fn volume(rc: &Soap, v: &Value) -> Result<Value, String> {
     let master = [("InstanceID", "0"), ("Channel", "Master")];

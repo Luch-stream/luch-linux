@@ -152,6 +152,8 @@ test('watching the TV has words in both languages', () => {
     assert.equal(words.length, 2);
     assert.ok(words.some(w => w.startsWith('Watch the TV')));
     assert.ok(words.some(w => w.startsWith('Следить')));
+    // The battery next to a TV's name is shown whatever it says (PROTOCOL.md 4e): it is about the heat alone.
+    for (const w of words) assert.doesNotMatch(w, /battery|батаре/i, w);
 });
 
 test('the sound format has its three choices in both languages, and luchd takes each', () => {

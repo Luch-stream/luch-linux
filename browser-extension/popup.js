@@ -66,6 +66,8 @@ function load() {
       return;
     }
     showReceivers(r);
+    // The TVs' volume and battery: asked now, filled in as each answer comes; the list never waits for them.
+    send({ op: "levels" });
   });
 }
 
@@ -142,7 +144,11 @@ function showReceivers(r) {
       send({ op: "choose", receiver: rec.id });
     };
     const text = document.createElement("span");
-    text.append(rec.name, document.createElement("br"), small(rec.model || ""));
+    // The TV's volume and battery next to its name (PROTOCOL.md 4e): what is known now, each answer as it comes.
+    const lv = small(LuchCore.levelsText(rec.levels));
+    lv.className = "levels";
+    lv.dataset.receiver = rec.id;
+    text.append(rec.name, " ", lv, document.createElement("br"), small(rec.model || ""));
     l.append(i, text);
     list.appendChild(l);
     // Cookies go to a TV only when the person says it is theirs; otherwise a link that needs a login is relayed.
@@ -175,6 +181,15 @@ async function checkAccess() {
   b.onclick = () => B.permissions.request(all).then((ok) => ok && (box.hidden = true));
   box.append(p, b);
 }
+
+B.runtime.onMessage.addListener((m) => {
+  if (!m || m.luch !== "levels" || !Array.isArray(m.tvs)) return;
+  for (const t of m.tvs) {
+    for (const el of document.querySelectorAll("small.levels")) {
+      if (el.dataset.receiver === t.id) el.textContent = LuchCore.levelsText(t.levels);
+    }
+  }
+});
 
 load();
 checkAccess();

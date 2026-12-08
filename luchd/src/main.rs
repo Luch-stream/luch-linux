@@ -24,6 +24,7 @@ mod in_step;
 mod input;
 mod ladder;
 mod latency;
+mod levels;
 mod limits;
 mod log;
 mod mirror;
@@ -114,6 +115,15 @@ struct State {
     audio: HashMap<String, String>, // id -> "auto" | "on" | "off" | "sync": a person's choice of the sound
     playing: HashMap<String, Value>, // id -> last media_state of what it plays for us (PROTOCOL.md 4b)
     volumes: HashMap<String, Value>, // id -> the receiver's last {"level","muted"} (PROTOCOL.md 4e)
+    /// id (a way to a TV) -> its volume and battery for the menus (levels.rs, PROTOCOL.md 4e).
+    levels: HashMap<String, levels::Levels>,
+    /// Ways whose short query for levels is under way.
+    asking: std::collections::HashSet<String>,
+    /// Ways by when their short query was last made, answered or not: none is asked twice within 5 s.
+    asked: HashMap<String, std::time::Instant>,
+    /// Ways by when their levels were last heard (a welcome, a pushed line, an answer): a failed query keeps them
+    /// for 2 minutes from then.
+    heard: HashMap<String, std::time::Instant>,
     docs: HashMap<String, (u64, u64)>, // id -> (page, pages) of the document it shows for us (4g)
     /// Receivers holding a photo or a document of ours: they send no `media_state` for those.
     stills: std::collections::HashSet<String>,
@@ -338,7 +348,31 @@ impl Luch {
     /// "volume", "subs", "rate"), `control_ms` (about how long a command takes to show) and `transports`, every
     /// way to that TV, best first, as {kind, id, can, control_ms}.
     async fn devices(&self) -> String {
-        Value::Array(self.groups().await.iter().map(tv::describe).collect()).to_string()
+        let groups = self.groups().await;
+        let s = self.st.lock().await;
+        let rows = groups.iter().map(|g| {
+            let mut row = tv::describe(g);
+            if let Some(l) = levels::of_row(&s, &g.ways) {
+                row["levels"] = l;
+            }
+            row
+        });
+        Value::Array(rows.collect()).to_string()
+    }
+
+    /// Asks the TVs listed for their volume and battery (PROTOCOL.md 4e): a Luch receiver from 0.5 on with the short
+    /// query, a Cast TV for its status, a DLNA renderer over RenderingControl; none this computer is connected or
+    /// sending to, none asked in the last 5 s. Returns at once; each answer comes as LevelsChanged and in `Devices`'
+    /// `levels`. A TV that does not answer within 1.5 s keeps what it had for 2 minutes from when it was last heard.
+    async fn refresh_levels(&self, #[zbus(connection)] conn: &Connection) {
+        tokio::spawn(levels::refresh(
+            self.st.clone(),
+            conn.clone(),
+            self.tvs.clone(),
+            self.http.clone(),
+            self.sender_id.clone(),
+            self.host.clone(),
+        ));
     }
 
     /// Starts an immediate Avahi rescan, a search for other TVs and, at most every 30 s, the automatic ladder (a
@@ -1448,7 +1482,7 @@ impl Luch {
         mirror::sync_mute(active, active);
     }
 
-    /// "Watch the TV's heat and battery": the next start asks the receiver for its heat badge (PROTOCOL.md 5).
+    /// "Watch the TV's heat": the next start asks the receiver for its heat badge (PROTOCOL.md 5).
     /// Off by default; saved across restarts.
     #[zbus(property)]
     async fn watch_device(&self) -> bool {
@@ -1774,10 +1808,16 @@ impl Luch {
                 .map_err(|_| fdo::Error::Failed("the AirPlay device did not answer".into()))?
                 .map_err(|_| fdo::Error::Failed("the AirPlay session ended".into()))?
                 .map_err(fdo::Error::Failed)?;
-            self.st.lock().await.volumes.insert(id, v.clone());
+            self.st.lock().await.volumes.insert(id.clone(), v.clone());
             return Ok(v.to_string());
         }
         if let Some(r) = self.tvs.ask(&id, tv::Ask::Volume(msg.clone())).await {
+            if let Ok(v) = &r {
+                // The TV's volume after the change, for its row's levels (a Cast or DLNA TV pushes none).
+                let mut said = v.clone();
+                said["t"] = json!("volume");
+                levels::update(&self.st, conn, &id, |l| l.apply(&said)).await;
+            }
             return r.map(|v| v.to_string()).map_err(fdo::Error::Failed);
         }
         if let Some(d) = self.tvs.device(&id) {
@@ -2055,6 +2095,10 @@ impl Luch {
 
     #[zbus(signal)]
     async fn receivers_changed(e: &SignalEmitter<'_>) -> zbus::Result<()>;
+
+    /// A way's volume or battery changed (`Devices`' `levels` of its row, as JSON).
+    #[zbus(signal)]
+    async fn levels_changed(e: &SignalEmitter<'_>, id: &str, levels: &str) -> zbus::Result<()>;
 
     /// The browsers allowed to watch this screen through the web receiver, and the one waiting to be (with
     /// `waiting` and its `code`), as a JSON array of {id, name, address, allowed, used}.
@@ -2909,13 +2953,18 @@ fn plays(state: &Value) -> bool {
 
 /// What is shown for someone right now, for the tray icon: the screens first, a group as one, then the files.
 async fn shown(st: Shared, tvs: Arc<tv::Tvs>) -> Vec<tray::Show> {
+    let casting = tvs.playing().await;
+    let s = st.lock().await;
     let show = |id: &str, name: String, screen| tray::Show {
         id: id.to_string(),
         name,
         screen,
+        levels: s
+            .levels
+            .get(id)
+            .map(levels::Levels::text)
+            .unwrap_or_default(),
     };
-    let casting = tvs.playing().await;
-    let s = st.lock().await;
     let name = |id: &str| match s.found.get(id) {
         Some(r) => r.name.clone(),
         None => tvs.device(id).map_or_else(|| id.to_string(), |d| d.name),
@@ -3293,7 +3342,7 @@ async fn install(
                 addrs: Some(addrs),
             },
         );
-        st.welcomes.insert(id.clone(), welcome);
+        st.welcomes.insert(id.clone(), welcome.clone());
         if secure {
             st.secure.insert(id.clone());
         } else {
@@ -3313,6 +3362,7 @@ async fn install(
         r.ifname,
         if secure { ", TLS" } else { ", not encrypted" }
     );
+    levels::update(st, conn, &id, |l| l.apply_welcome(&welcome)).await;
     changed(conn).await;
     tokio::spawn(run_channel(
         r.name,
@@ -3584,8 +3634,14 @@ async fn run_channel(
                         }
                         let _ = events.send(v);
                     }
-                    "ready" | "keyframe" | "stats" | "sleeping" | "app_opened" | "blank"
-                    | "input_request" | "logs" | "display" => {
+                    "stats" => {
+                        levels::heard(&st, &conn, &id, &v).await;
+                        let _ = events.send(v);
+                    }
+                    // The TV's battery, pushed in a session or not (PROTOCOL.md 4e).
+                    "device" => levels::heard(&st, &conn, &id, &v).await,
+                    "ready" | "keyframe" | "sleeping" | "app_opened" | "blank" | "input_request"
+                    | "logs" | "display" => {
                         let _ = events.send(v);
                     }
                     "photo_ready" => {
@@ -3610,6 +3666,7 @@ async fn run_channel(
                     }
                     "volume" => {
                         st.lock().await.volumes.insert(id.clone(), v.clone());
+                        levels::heard(&st, &conn, &id, &v).await;
                         let _ = events.send(v);
                     }
                     "media_key" => {
