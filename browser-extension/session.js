@@ -15,13 +15,17 @@
     // A Proxy of the page's own function: the page sees it as before (its toString says native code).
     proto.setActionHandler = new Proxy(proto.setActionHandler, {
       apply(target, self, args) {
-        const [action, handler] = args;
+        // By index, not destructuring (the page's own Array iterator could be changed); kept only once the page's
+        // own call went through, as it would have without us.
+        const out = Reflect.apply(target, self, args);
+        const action = args[0], handler = args[1];
         if (action === "nexttrack" || action === "previoustrack") kept[action] = typeof handler === "function" ? handler : null;
-        return Reflect.apply(target, self, args);
+        return out;
       },
     });
   }
 
-  if (typeof module !== "undefined" && module.exports) module.exports = { install, KEY };
+  // In a page `module` may be the site's own: only where there is no window (the tests, in Node) is it ours.
+  if (typeof window === "undefined") module.exports = { install, KEY };
   else install(window);
 })();

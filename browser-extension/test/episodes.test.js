@@ -258,11 +258,11 @@ test("the site wins over the player in its iframe, the player over MediaSession 
 test("what goes to the TV is clean: numbers as numbers, short strings, no other fields", () => {
   const n = E.clean({ by: "Kodik!", show: "x".repeat(500), season: "2", episode: 5, url: "https://x", next: { episode: "6", title: 7, extra: 1 },
     prev: null, outro_at: -5 });
-  assert.deepEqual(Object.keys(n).sort(), ["by", "episode", "next", "prev", "season", "show"]);
-  assert.equal(n.show.length, 300);
-  assert.equal(n.season, 2);
-  assert.deepEqual(n.next, { episode: 6 });
-  assert.equal(n.by, "kodik");
+  // The shared rule (PROTOCOL.md 4b): a "by" that is not one plain word, numbers given as strings: left out.
+  assert.deepEqual(Object.keys(n).sort(), ["episode", "next", "prev", "show"]);
+  assert.equal(n.show.length, 200);
+  assert.deepEqual(n.next, {});
+  assert.equal(E.clean({ by: "Kodik" }).by, "kodik");
   assert.equal(E.titleOf({ show: "Фрирен", season: 1, episode: 5, title: "Серия 5" }, "kodik player"), "Фрирен · S1 E5 · Серия 5");
   assert.equal(E.titleOf(null, "Page"), "Page");
 });
@@ -443,7 +443,6 @@ test("main.js answers the background under its symbol with plain values, once pu
   const found = await page.read();
   assert.equal(found[0].id, "jwplayer");
   assert.equal(found[0].nav.next.title, "B");
-  assert.equal(await page.go("jwplayer", "next"), "src");
   M.expose(win);
   assert.equal(win[Symbol.for("luch.page")], page);
 });
@@ -465,8 +464,10 @@ test("merge: our own adapter wins over a page world's player of the same rank", 
   const own = { frameId: 4, rank: 2, adapter: "kodik", nav: { next: { episode: 2 } } };
   const page = { frameId: 0, rank: 2, adapter: "page:playerjs", page: true, nav: { next: { episode: 9 } } };
   assert.equal(E.merge([page, own], 0).adapter, "kodik");
-  assert.equal(E.PAGE_RANK.playerjs, E.RANK.player);
-  assert.equal(E.PAGE_RANK.yummyanime, undefined);
+  assert.equal(E.pageRank("playerjs", "https://x.example/", false), E.RANK.player);
+  assert.equal(E.pageRank("yummyanime", "", true), undefined);
+  assert.equal(E.pageRank("constructor", "", true), undefined);
+  assert.equal(E.pageRank("__proto__", "", true), undefined);
 });
 
 test("the site's API is asked once for a page, not on every read", async () => {
@@ -475,4 +476,48 @@ test("the site's API is asked once for a page, not on every read", async () => {
   await E.adapter("yummyanime").read(ctx);
   await E.adapter("yummyanime").read(ctx);
   assert.equal(did.fetched.filter((u) => u.endsWith("/222/videos")).length, 1);
+});
+
+// ---- second review: one rule for a nav's text on every side (PROTOCOL.md 4b) ---------------------------------------
+
+test("clean: the shared rule — JSON numbers only, 200 code points never split, the whole character set", () => {
+  const n = E.clean({ show: "A\u2028B\u2029C", title: "x\u200by\u200dz\u2060\u2065\ufeff\ufff9w", season: "2", episode: 9007199254740992,
+    outro_at: 12.5, next: { episode: 2, title: "t", extra: { deep: 1 } }, prev: [1], extra: "no" });
+  assert.equal(n.show, "A B C");
+  assert.equal(n.title, "x y z w");
+  assert.equal(n.season, undefined, "a string is no number");
+  assert.equal(n.episode, undefined, "beyond 2^53 - 1");
+  assert.equal(n.outro_at, 12.5);
+  assert.deepEqual(n.next, { episode: 2, title: "t" });
+  assert.equal(n.prev, null);
+  assert.equal(n.extra, undefined);
+  const cut = E.clean({ title: "a".repeat(199) + "😀😀" }).title;
+  assert.equal(cut, "a".repeat(199) + "😀");
+  assert.ok(!/[\ud800-\udbff]$/.test(cut));
+  assert.equal(Array.from(E.clean({ title: "я".repeat(500) }).title).length, 200);
+});
+
+test("main.js and session.js in a page that has its own `module`: theirs is left alone", () => {
+  const vm = require("node:vm");
+  const fs = require("node:fs");
+  const path = require("node:path");
+  for (const file of ["main.js", "session.js"]) {
+    const site = { exports: { mine: true } };
+    class MediaSession { setActionHandler() {} }
+    const win = { document: { querySelectorAll: () => [], getElementById: () => null }, MediaSession, navigator: {}, location: { hostname: "x" } };
+    win.window = win;
+    const ctx = vm.createContext(Object.assign(win, { module: site }));
+    vm.runInContext(fs.readFileSync(path.join(__dirname, "..", file), "utf8"), ctx);
+    assert.deepEqual(site.exports, { mine: true }, file);
+  }
+});
+
+test("main.js go answers {ok, kind} or {ok: false, error}", async () => {
+  const win = stubWindow({ jwplayer: () => ({ getPlaylist: () => [{ title: "A" }, { title: "B" }], getPlaylistIndex: () => 0, playlistNext() {} }) });
+  M.expose(win);
+  const page = win[Symbol.for("luch.page")];
+  assert.deepEqual(await page.go("jwplayer", "next"), { ok: true, kind: "src" });
+  const bad = await page.go("collaps", "next");
+  assert.equal(bad.ok, false);
+  assert.equal(typeof bad.error, "string");
 });

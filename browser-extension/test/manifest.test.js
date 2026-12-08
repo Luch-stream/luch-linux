@@ -26,7 +26,9 @@ test("both ask for the same and ship the same scripts", () => {
   assert.ok(!chrome.permissions.includes("activeTab"), "the host permissions already cover the open tab");
   assert.deepEqual(chrome.permissions, firefox.permissions);
   assert.deepEqual(chrome.host_permissions, firefox.host_permissions);
-  assert.deepEqual(chrome.content_scripts, firefox.content_scripts);
+  // Chrome's match_origin_as_fallback aside (Firefox goes by match_about_blank), the same scripts in the same frames.
+  const plain = (list) => list.map(({ match_origin_as_fallback, ...c }) => c);
+  assert.deepEqual(plain(chrome.content_scripts), plain(firefox.content_scripts));
   assert.equal(chrome.version, firefox.version);
   for (const f of pkg.FILES) assert.ok(fs.existsSync(path.join(dir, f)), f);
   // What the manifests and the popup load is all packed.
@@ -50,7 +52,10 @@ test("only session.js runs in the page's own world from the start; main.js goes 
     assert.deepEqual(own.js, ["core.js", "episodes.js", "content.js"]);
     assert.ok(!m.content_scripts.some((c) => c.js.includes("main.js")), "main.js is not on every page");
     assert.ok(m.permissions.includes("scripting"), "scripting.executeScript into the page's world");
+    // A player in an about:blank or srcdoc frame (built by the page's script) is a frame like any other.
+    for (const c of m.content_scripts) assert.equal(c.match_about_blank, true);
   }
+  for (const c of chrome.content_scripts) assert.equal(c.match_origin_as_fallback, true);
   assert.ok(pkg.FILES.includes("session.js") && pkg.FILES.includes("main.js"));
   // content_scripts "world" and scripting's world "MAIN": Chrome 111 (102), Firefox 128.
   assert.ok(Number(chrome.minimum_chrome_version) >= 111);

@@ -354,11 +354,22 @@
     const key = Symbol.for("luch.page");
     if (win[key]) return;
     Object.defineProperty(win, key, {
-      value: Object.freeze({ read: () => readAll(win), go: (id, to) => go(win, String(id), to) }),
+      value: Object.freeze({
+        read: () => readAll(win),
+        // {ok, kind} or {ok: false, error}: a throw would reach the background as nothing at all.
+        go: async (id, to) => {
+          try {
+            return { ok: true, kind: String(await go(win, String(id), to)) };
+          } catch (e) {
+            return { ok: false, error: String((e && e.message) || e).slice(0, 300) };
+          }
+        },
+      }),
     });
   }
 
   const api = { playerjsNav, collapsNav, findTree, readAll, go, expose, PLAYERS };
-  if (typeof module !== "undefined" && module.exports) module.exports = api;
+  // In a page `module` may be the site's own: only where there is no window (the tests, in Node) is it ours.
+  if (typeof window === "undefined") module.exports = api;
   else expose(window);
 })();

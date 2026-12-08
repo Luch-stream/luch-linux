@@ -53,18 +53,18 @@
   // ---- what goes out --------------------------------------------------------------------------------------------
 
   // Control and direction characters (line breaks, U+202E and the like) would let a page draw on the TV what it
-  // wants; a nav's text is one plain line.
+  // wants; a nav's text is one plain line. The rule is PROTOCOL.md 4b's, the same in luchd, the Mac's and Windows'
+  // hosts and on the TV: these characters a space, spaces collapsed, at most 200 code points (a pair never split).
   // eslint-disable-next-line no-control-regex
   const UNSAFE = /[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff\ufff9-\ufffb]/g;
+  const TEXT_MAX = 200;
   const line = (s) => String(s).replace(UNSAFE, " ").replace(/\s+/g, " ").trim();
-  const cut = (s) => line(s).slice(0, 300);
-  const number = (v) => {
-    const n = typeof v === "string" ? (v.trim() ? Number(v) : NaN) : v;
-    return typeof n === "number" && Number.isFinite(n) && n >= 0 ? n : undefined;
-  };
+  const cut = (s) => Array.from(line(s)).slice(0, TEXT_MAX).join("").trim();
+  /** A JSON number only (a string of one is not), finite, 0 to 2^53 - 1. */
+  const number = (v) => (typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= Number.MAX_SAFE_INTEGER ? v : undefined);
 
   function cleanEpisode(e) {
-    if (e == null || typeof e !== "object") return null;
+    if (e == null || typeof e !== "object" || Array.isArray(e)) return null;
     const o = {};
     const s = number(e.season), n = number(e.episode);
     if (s !== undefined) o.season = s;
@@ -74,11 +74,12 @@
   }
 
   /**
-   * A nav as the protocol has it (media_nav.json): only its fields, numbers as numbers, strings at most 300 long.
+   * A nav as the protocol has it (media_nav.json, PROTOCOL.md 4b): only its fields, numbers as JSON numbers, text one
+   * line of at most 200 code points.
    * What a page's own world said is never trusted further than that.
    */
   function clean(nav) {
-    if (!nav || typeof nav !== "object") return null;
+    if (!nav || typeof nav !== "object" || Array.isArray(nav)) return null;
     const o = {};
     for (const k of ["show", "title"]) if (typeof nav[k] === "string" && cut(nav[k])) o[k] = cut(nav[k]);
     for (const k of ["season", "episode", "outro_at"]) {
@@ -86,8 +87,8 @@
       if (n !== undefined) o[k] = n;
     }
     for (const k of ["prev", "next"]) if (k in nav) o[k] = cleanEpisode(nav[k]);
-    const by = String(nav.by || "").toLowerCase().replace(/[^a-z0-9_.-]/g, "").slice(0, 40);
-    if (by) o.by = by;
+    const by = typeof nav.by === "string" ? nav.by.toLowerCase() : "";
+    if (/^[a-z0-9_.-]{1,40}$/.test(by)) o.by = by;
     return o;
   }
 
@@ -545,10 +546,20 @@
    * The players main.js reads in a page's own world, and their ranks: what that world says of its rank, or of a
    * player it does not have, does not count.
    */
-  const PAGE_RANK = Object.freeze({ playerjs: RANK.player, collaps: RANK.player, jwplayer: RANK.player, videojs: RANK.player,
-    youtube: RANK.site, jellyfin: RANK.site, mediasession: RANK.mediasession });
+  const PAGE_RANK = new Map([["playerjs", RANK.player], ["collaps", RANK.player], ["jwplayer", RANK.player],
+    ["videojs", RANK.player], ["youtube", RANK.site], ["jellyfin", RANK.site], ["mediasession", RANK.mediasession]]);
+  /**
+   * A page world's player's rank where it was found, or undefined: YouTube only in a YouTube frame, Jellyfin and Emby
+   * (whose page could be any host) only in the frame that cast, the others anywhere.
+   */
+  function pageRank(id, frameUrl, castingFrame) {
+    if (typeof id !== "string" || !PAGE_RANK.has(id)) return undefined;
+    if (id === "youtube" && !/(^|\.)youtube\.com$/.test(hostOf(frameUrl || ""))) return undefined;
+    if (id === "jellyfin" && !castingFrame) return undefined;
+    return PAGE_RANK.get(id);
+  }
 
-  const api = { RANK, PAGE_RANK, adapters, adapter, readFrame, merge, clean, titleOf, nextWords, prevWords, num, linkNumber };
+  const api = { RANK, PAGE_RANK, pageRank, adapters, adapter, readFrame, merge, clean, titleOf, nextWords, prevWords, num, linkNumber };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.LuchEpisodes = api;
 })(typeof self !== "undefined" ? self : this);

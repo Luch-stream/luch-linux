@@ -19,7 +19,8 @@ const SITE_NAV = { by: "yummyanime", show: "Фрирен", episode: 5, prev: { e
  * background.js with a browser and a native host of its own; `page(msg, frameId)` answers what it sends a frame's
  * content script, `world(frameId, op, args)` what main.js in a frame's page world returns (undefined: not there yet).
  */
-function browser(page, { world = () => [], tabUrl = "https://ru.yummyani.me/catalog/item/frieren" } = {}) {
+function browser(page, { world = () => [], tabUrl = "https://ru.yummyani.me/catalog/item/frieren",
+  frames = [{ frameId: 0, url: "https://ru.yummyani.me/catalog/item/frieren" }, { frameId: 4, url: KODIK }] } = {}) {
   const on = {};
   const ev = (name) => ({ addListener: (f) => (on[name] = f) });
   const host = [];
@@ -38,15 +39,17 @@ function browser(page, { world = () => [], tabUrl = "https://ru.yummyani.me/cata
   const inWorld = new Set();
   const intervals = [];
   const clock = { t: 1_800_000_000_000 };
+  const timers = [];
   const later = (f, ms) => {
     const t = setTimeout(f, ms);
     if (t.unref) t.unref();
+    timers.push({ f, ms });
     return t;
   };
   const chrome = {
     runtime: { connectNative: () => port, onMessage: ev("message"), id: "luch" },
     webRequest: { onHeadersReceived: ev("headers") },
-    webNavigation: { onCommitted: ev("committed"), getAllFrames: async () => [{ frameId: 0 }, { frameId: 4 }] },
+    webNavigation: { onCommitted: ev("committed"), getAllFrames: async () => frames },
     tabs: {
       onRemoved: ev("removed"),
       get: async () => ({ url: tabUrl, title: "Фрирен — YummyAnime" }),
@@ -91,7 +94,10 @@ function browser(page, { world = () => [], tabUrl = "https://ru.yummyani.me/cata
   const navs = () => host.filter((m) => m.op === "nav");
   const headers = (url, frameId = 4, type = "application/vnd.apple.mpegurl") =>
     on.headers({ tabId: TAB, url, frameId, responseHeaders: [{ name: "Content-Type", value: type }] });
-  return { ask, host, casts, navs, toFrames, injected, clock, settle, poll, headers, event: (m) => fromHost(m) };
+  /** The episode's wait runs out (its 25 s timer, run now). */
+  const giveUp = () => [...timers].reverse().find((t) => t.ms === 25000).f();
+  const committed = (frameId, url) => on.committed({ tabId: TAB, frameId, url });
+  return { ask, host, casts, navs, toFrames, injected, clock, settle, poll, headers, committed, giveUp, event: (m) => fromHost(m) };
 }
 
 /** A frame's "send this video": its own link, `at` s in. */
@@ -227,7 +233,7 @@ test("a page world's player id is its own namespace: it cannot name ours, and it
     world: (frameId, op, args) => {
       if (op === "read") return frameId === 4 ? [{ id: "playerjs", nav: PJ }, { id: "yummyanime", nav: SITE_NAV }] : [];
       calls.push(`${op} ${frameId} ${args.join(" ")}`);
-      return "src";
+      return { ok: true, kind: "src" };
     },
   });
   await casting(b);
@@ -305,4 +311,107 @@ test("after the same <video> took the next episode, its nav goes again even if t
   const before = b.navs().length;
   await b.poll();
   assert.equal(b.navs().length, before + 1, "the TV that got the new episode without nav hears it again");
+});
+
+// ---- second review ------------------------------------------------------------------------------------------------
+
+test("a page world's go that failed, or said something else, is a failure the TV hears at once", async () => {
+  for (const answer of [{ ok: false, error: "no player" }, { ok: true, kind: "elsewhere" }, null, "src"]) {
+    const b = browser(() => null, { world: (frameId, op) => (op === "read"
+      ? (frameId === 4 ? [{ id: "playerjs", nav: { episode: 5, next: { episode: 6 } } }] : []) : answer) });
+    await casting(b);
+    b.event({ event: "go", receiver: "tv", to: "next" });
+    await b.settle();
+    assert.ok(b.navs().some((m) => m.failed), `answer ${JSON.stringify(answer)}`);
+  }
+});
+
+test("rank by where a player may be: youtube only on YouTube, jellyfin only in the frame that cast; odd ids none", async () => {
+  const NAV = (n) => ({ episode: n, next: { episode: n + 1 } });
+  const b = browser(() => null, {
+    frames: [{ frameId: 0, url: "https://ru.yummyani.me/x" }, { frameId: 4, url: KODIK }, { frameId: 12, url: "https://ads.example/slot" }],
+    world: (frameId, op) => {
+      if (op !== "read") return undefined;
+      if (frameId === 12) return [{ id: "youtube", nav: NAV(100) }, { id: "jellyfin", nav: NAV(200) }, { id: "constructor", nav: NAV(300) },
+        { id: "__proto__", nav: NAV(400) }];
+      if (frameId === 4) return [...Array(7).fill({ id: "nope", nav: NAV(1) }), { id: "videojs", nav: NAV(500) }];
+      return [{ id: "playerjs", nav: NAV(5) }];
+    },
+  });
+  await casting(b);
+  assert.equal(b.casts()[0].options.nav.episode, 5, "frame 12's claims and frame 4's eighth answer count for nothing");
+});
+
+test("the nav is read again only where it was found, the top and the frame that cast; all frames after a navigation", async () => {
+  const b = browser(site(), { frames: [{ frameId: 0, url: "https://ru.yummyani.me/x" }, { frameId: 4, url: KODIK },
+    { frameId: 12, url: "https://ads.example/a" }, { frameId: 13, url: "https://ads.example/b" }] });
+  await casting(b);
+  const probed = () => new Set(b.toFrames.filter((f) => f.msg.luch === "navProbe").map((f) => f.frameId));
+  b.toFrames.length = 0;
+  await b.poll();
+  assert.deepEqual([...probed()].sort((x, y) => x - y), [0, 4]);
+  b.committed(13, "https://ads.example/c");
+  b.toFrames.length = 0;
+  await b.poll();
+  assert.deepEqual([...probed()].sort((x, y) => x - y), [0, 4, 12, 13]);
+});
+
+test("the next episode from another CDN in the same <video>: sent once the page says the episode changed", async () => {
+  let nav = SITE_NAV;
+  const b = browser((msg, frameId) => {
+    if (msg.luch === "navProbe") return frameId === 0 ? { adapter: "yummyanime", nav } : null;
+    if (msg.luch === "go") return { ok: true, kind: "src" };
+    return undefined;
+  });
+  await casting(b);
+  b.event({ event: "go", receiver: "tv", to: "next" });
+  await b.settle();
+  nav = { by: "yummyanime", episode: 6, prev: { episode: 5 }, next: { episode: 7 } };
+  await b.ask({ op: "recast", receiver: "tv", url: "https://other-cdn.example/ep6/master.m3u8", start: 0 }, { frameId: 4, url: KODIK });
+  await b.settle();
+  const last = b.casts().pop();
+  assert.deepEqual(last.items, ["https://other-cdn.example/ep6/master.m3u8"]);
+  assert.equal(last.options.start, 0);
+});
+
+test("something from another site that is not the episode (an ad): held, and sent only if nothing else came by the end", async () => {
+  const b = browser(site({ ok: true, kind: "src" }));
+  await casting(b);
+  b.event({ event: "go", receiver: "tv", to: "next" });
+  await b.settle();
+  await b.ask({ op: "recast", receiver: "tv", url: "https://ads.example/ad.m3u8", start: 0 }, { frameId: 4, url: KODIK });
+  await b.settle();
+  assert.equal(b.casts().length, 1, "the page still says episode 5: the TV keeps what it plays");
+  await b.ask({ op: "recast", receiver: "tv", url: "https://cdn.example/ep6/master.m3u8", start: 0 }, { frameId: 4, url: KODIK });
+  assert.deepEqual(b.casts().pop().items, ["https://cdn.example/ep6/master.m3u8"]);
+});
+
+test("a held source from another site goes to the TV at the deadline rather than nav_failed", async () => {
+  const b = browser(site({ ok: true, kind: "src" }));
+  await casting(b);
+  b.event({ event: "go", receiver: "tv", to: "next" });
+  await b.settle();
+  await b.ask({ op: "recast", receiver: "tv", url: "https://far-cdn.example/ep6/master.m3u8", start: 0 }, { frameId: 4, url: KODIK });
+  b.giveUp();
+  await b.settle();
+  assert.deepEqual(b.casts().pop().items, ["https://far-cdn.example/ep6/master.m3u8"]);
+  assert.ok(!b.navs().some((m) => m.failed));
+});
+
+test("prev after next in a blob player: a playlist seen before counts as new when it loads again", async () => {
+  const b = browser(site({ ok: true, kind: "src" }));
+  b.headers("https://cdn.example/ep5/master.m3u8");
+  const blob = (extra) => Object.assign({ op: "cast", video: { currentSrc: "blob:https://x.example/1", src: "", sources: [] },
+    page: { title: "x", pageUrl: KODIK, currentTime: 100, paused: false, playbackRate: 1, subs: [] } }, extra);
+  await b.ask(blob(), { frameId: 4, url: KODIK });
+  b.clock.t += 1000;
+  b.headers("https://cdn.example/ep6/master.m3u8");
+  b.clock.t += 1000;
+  b.event({ event: "go", receiver: "tv", to: "prev" });
+  await b.settle();
+  b.clock.t += 1000;
+  b.headers("https://cdn.example/ep5/master.m3u8"); // seen before, loaded again
+  const r = await b.ask(blob({ receiver: "tv", fresh: true }), { frameId: 4, url: KODIK });
+  assert.equal(r.ok, true, r.error);
+  assert.deepEqual(b.casts().pop().items, ["https://cdn.example/ep5/master.m3u8"]);
 });

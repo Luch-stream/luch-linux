@@ -41,13 +41,20 @@
     if (!own) throw new Error("no such adapter");
     return own.go(epCtx(), to);
   }
+  /** Each video's own mute before Luch muted it (out of the page's sight, unlike a data- attribute). */
+  const mutedBefore = new WeakMap();
+  function giveSoundBack(v) {
+    if (!v || !mutedBefore.has(v)) return;
+    v.muted = mutedBefore.get(v);
+    mutedBefore.delete(v);
+  }
   /** A new episode's player often waits for a click: started without sound, which browsers allow. */
   function nudge(v) {
     if (/(^|\.)(kodik|aniqit)/.test(location.hostname)) window.postMessage({ key: "kodik_player_api", value: { method: "play" } }, "*");
     if (!v) return;
     try {
       // The page's own sound setting, kept before it is muted: the page gets it back when the cast ends.
-      if (!("luchMuted" in v.dataset)) v.dataset.luchMuted = v.muted ? "1" : "0";
+      if (!mutedBefore.has(v)) mutedBefore.set(v, v.muted);
       v.muted = true;
       const p = v.play();
       if (p && p.catch) p.catch(() => {});
@@ -275,7 +282,7 @@
     // loadstart: a new source, even one this browser cannot play itself (HLS in a <video> outside Safari).
     v.addEventListener("loadstart", onPageSource, true);
     v.addEventListener("loadedmetadata", onPageSource, true);
-    if (!("luchMuted" in v.dataset)) v.dataset.luchMuted = v.muted ? "1" : "0";
+    if (!mutedBefore.has(v)) mutedBefore.set(v, v.muted);
     v.muted = true;
     v.addEventListener("play", onPagePlay, true);
   }
@@ -293,8 +300,7 @@
     if (!cast) return;
     const v = cast.video;
     unhold(v);
-    v.muted = v.dataset.luchMuted === "1";
-    delete v.dataset.luchMuted;
+    giveSoundBack(v);
     // Take up where the TV left off.
     const pos = LuchCore_position();
     if (pos > 0 && Number.isFinite(pos)) v.currentTime = pos;
@@ -427,21 +433,26 @@
    */
   async function takeOver(receiver, wait, video) {
     const until = Date.now() + Math.min(wait || 25000, 25000);
-    let nudged = false;
+    let nudged = null;
+    // Not cast after all (another frame did, the wait ran out): the video it started without sound gets it back.
+    const done = () => {
+      if (nudged && (!cast || cast.video !== nudged)) giveSoundBack(nudged);
+    };
     while (Date.now() < until) {
       const v = video && video.isConnected ? video : best();
-      if (!nudged) {
+      if (!nudged && v) {
         nudge(v);
-        nudged = !!v;
+        nudged = v;
       }
       if (v) {
         const r = await castVideo(v, receiver, true);
         // Cast, or too late (another frame cast it, the wait is over): either way this frame is done. Otherwise
         // (a stream not loaded yet, nothing to cast yet) another look in a moment.
-        if (!r || r.ok || r.stale) return;
+        if (!r || r.ok || r.stale) return done();
       }
       await sleep(1500);
     }
+    done();
   }
 
   B.runtime.onMessage.addListener((m, sender, reply) => {
