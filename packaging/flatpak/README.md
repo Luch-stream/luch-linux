@@ -53,7 +53,9 @@ itself:
    none is a link and no one else can write them.
 
 The user's Flatpak is only a sign: when its commit is not the one recorded, `luch-deckyheal` asks the release for its
-SHA-256 (a few bytes) and, when that changed, does 1-3 again (not during a show). A Flatpak that is not the published
+SHA-256 (a few bytes) and, when that changed, does 1-3 again (not during a show, though at most 6 hours later: what
+says a show runs is the user's own luchd). A release that fails to download or install is tried again later, each
+time twice as late (15 minutes up to a day). A Flatpak that is not the published
 release (a developer's build) leaves root's copy as it is, with a line in `journalctl -u luch-deckyheal`. A plugin from
 the Decky store does 1-3 itself when `/var/lib/luch/helper` is missing. A Deck set up by an older Luch (no
 root's `luch-deck-root.sh` yet) is moved over by `luch-deckyheal` on its next run: it does 1-3 itself.
@@ -66,8 +68,11 @@ into place relative to those opened folders: a link the user puts there, before 
 replaced, never followed. Only a folder named with letters, digits, spaces and `._-` is taken as the plugin's. Decky's
 settings file is reached the same way and written as a new file renamed over the old one, so a link or another file
 there is replaced, not written through or cut short. The plasma folders an older store plugin made root's are given
-back without following links. Decky's own unit is written from a template, never from the copy in
-`~/homebrew/services/.systemd`. The helper starts with root's `HOME`, no `XDG_*` and no Mesa shader cache, so Mesa
+back without following links. Decky's own unit is written from a template, never downloaded nor taken from the copy in
+`~/homebrew/services/.systemd`, and Decky Loader's binary is installed only when it matches the SHA-256 its release
+on GitHub publishes (a mirror without a SHA-256 of its own must serve the same binary). What root reads in the home folder it opens without blocking (a FIFO there hangs nothing) and only
+as a plain file, at most a set size. Installs take root's lock (`/var/lib/luch/.lock`, 0600), and a deploy that
+stopped half-way leaves nothing Decky would load. The helper starts with root's `HOME`, no `XDG_*` and no Mesa shader cache, so Mesa
 reads nothing from the user's home. Of the user's Flatpak only a commit (64 hex digits) is ever read.
 
 What this does not change: Decky Loader itself lives in `~/homebrew`, which Decky's installer gives to the user, and
