@@ -144,7 +144,7 @@ mod tests {
     fn the_parity_table() {
         let spec: Value = serde_json::from_str(include_str!("color_cases.json")).unwrap();
         let cases = spec["cases"].as_array().unwrap();
-        assert!(cases.len() >= 25);
+        assert!(cases.len() >= 27);
         for c in cases {
             let strs = |k: &str| -> Vec<&str> {
                 c["sender"][k]

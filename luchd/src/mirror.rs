@@ -2645,8 +2645,8 @@ fn pipeline(
     };
     let encode = match pic.encoding {
         Encoding::Va => format!(
-            "{fit}! vapostproc {scale} \
-             ! video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format={drm},width={width},height={height} "
+            "{fit}! vapostproc {scale} ! {} ",
+            va_caps(&drm, width, height)
         ),
         _ => cpu_chain(size, pic),
     };
@@ -2690,6 +2690,16 @@ fn pipeline(
         p.use_clock(Some(&t.clock()));
     }
     Ok(p)
+}
+
+/// What vapostproc hands the VA-API encoder: NV12 DMA-BUFs of `drm` at the picture's size, converted with BT.709
+/// (what enc.c writes into the stream's VUI) whatever the size: GStreamer would otherwise pick the matrix by height,
+/// BT.601 up to 576 lines and BT.2020 from 2160.
+fn va_caps(drm: &str, width: u32, height: u32) -> String {
+    format!(
+        "video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format={drm},width={width},height={height},\
+         colorimetry=bt709"
+    )
 }
 
 /// The CPU's part of the picture's pipeline: scaled to `size` (with bars) and converted to I420 with the BT.709
@@ -7271,6 +7281,20 @@ mod tests {
         .parse()
         .unwrap();
         assert_eq!(nv12_drm_formats(&filter).len(), 4);
+    }
+
+    /// vapostproc converts with the matrix the stream's VUI says (BT.709), at 4K and at a small rung alike.
+    #[test]
+    fn vapostproc_converts_with_bt709_at_every_size() {
+        gst::init().unwrap();
+        for (w, h) in [(3840, 2160), (1024, 576)] {
+            let caps = va_caps("\"NV12:0x0\"", w, h);
+            assert!(caps.contains("colorimetry=bt709"), "{caps}");
+            let parsed: gst::Caps = caps.parse().unwrap();
+            let s = parsed.structure(0).unwrap();
+            assert_eq!(s.get::<&str>("colorimetry").unwrap(), "bt709");
+            assert_eq!(s.get::<i32>("width").unwrap(), w as i32);
+        }
     }
 
     /// LUCH-24: "luch-kms stopped sending (failed to fill whole buffer)" said nothing of why. A helper that crashes
