@@ -133,14 +133,14 @@ test("YummyAnime: next clicks the site's own episode button (Kodik is not asked)
   const { ctx, doc, did } = page("yummy-ep5.html", YUMMY);
   const kind = await E.adapter("yummyanime").go(ctx, "next");
   assert.equal(kind, "frame");
-  const six = doc.querySelectorAll('[role="button"]').find((b) => /^6/.test(b.textContent.trim()));
+  const six = Array.from(doc.querySelectorAll('[role="button"]')).find((b) => /^6/.test(b.textContent.trim()));
   assert.equal(six.clicked, 1);
   assert.equal(did.posted.length, 0);
   // With the API's list the button of the next episode of that dubbing is clicked (7 after 5 in the gap).
   const sb = page("yummy-ep5.html", YUMMY, yummyApi);
   sb.doc.querySelector("iframe").setAttribute("src", "https://kodik.example/seria/1005/h5/720p?t=sb&only_episode=true&season=1&episode=5");
   await E.adapter("yummyanime").go(sb.ctx, "next");
-  const seven = sb.doc.querySelectorAll('[role="button"]').find((b) => /^7/.test(b.textContent.trim()));
+  const seven = Array.from(sb.doc.querySelectorAll('[role="button"]')).find((b) => /^7/.test(b.textContent.trim()));
   assert.equal(seven.clicked, 1);
 });
 

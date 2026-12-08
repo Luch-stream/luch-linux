@@ -22,6 +22,8 @@
     return m ? Number(m[1].replace(",", ".")) : null;
   }
 
+  /** querySelectorAll as an Array: a NodeList has no map, find or findIndex. */
+  const all = (root, sel) => Array.from(root.querySelectorAll(sel));
   const text = (el) => (el ? String(el.textContent || "").replace(/\s+/g, " ").trim() : "");
 
   function hostOf(url) {
@@ -50,9 +52,14 @@
 
   // ---- what goes out --------------------------------------------------------------------------------------------
 
-  const cut = (s) => String(s).slice(0, 300);
+  // Control and direction characters (line breaks, U+202E and the like) would let a page draw on the TV what it
+  // wants; a nav's text is one plain line.
+  // eslint-disable-next-line no-control-regex
+  const UNSAFE = /[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff\ufff9-\ufffb]/g;
+  const line = (s) => String(s).replace(UNSAFE, " ").replace(/\s+/g, " ").trim();
+  const cut = (s) => line(s).slice(0, 300);
   const number = (v) => {
-    const n = typeof v === "string" ? Number(v) : v;
+    const n = typeof v === "string" ? (v.trim() ? Number(v) : NaN) : v;
     return typeof n === "number" && Number.isFinite(n) && n >= 0 ? n : undefined;
   };
 
@@ -62,7 +69,7 @@
     const s = number(e.season), n = number(e.episode);
     if (s !== undefined) o.season = s;
     if (n !== undefined) o.episode = n;
-    if (typeof e.title === "string" && e.title.trim()) o.title = cut(e.title.trim());
+    if (typeof e.title === "string" && cut(e.title)) o.title = cut(e.title);
     return o;
   }
 
@@ -73,7 +80,7 @@
   function clean(nav) {
     if (!nav || typeof nav !== "object") return null;
     const o = {};
-    for (const k of ["show", "title"]) if (typeof nav[k] === "string" && nav[k].trim()) o[k] = cut(nav[k].trim());
+    for (const k of ["show", "title"]) if (typeof nav[k] === "string" && cut(nav[k])) o[k] = cut(nav[k]);
     for (const k of ["season", "episode", "outro_at"]) {
       const n = number(nav[k]);
       if (n !== undefined) o[k] = n;
@@ -138,12 +145,12 @@
 
   // Kodik: the serial player's own lists in its frame; change_episode through its postMessage API ([P]: the live
   // app.serial bundle, track-anime's copy of the player API docs). Never in an iframe a site made for one episode.
-  const KODIK_HOST = /(^|\.)(kodik(player)?\.[a-z]+|kodik\.(info|biz|cc)|aniqit\.com|kodik\.example)$/;
+  const KODIK_HOST = /(^|\.)(kodik(player)?\.[a-z]+|kodik\.(info|biz|cc)|aniqit\.com)$/;
   function kodikList(doc) {
-    const seasons = doc.querySelectorAll(".serial-seasons-box option");
+    const seasons = all(doc, ".serial-seasons-box option");
     const chosenSeason = seasons.find((o) => o.selected) || seasons[0];
     const curSeason = chosenSeason ? num(chosenSeason.value) : null;
-    const current = doc.querySelectorAll(".serial-series-box option").find((o) => o.selected);
+    const current = all(doc, ".serial-series-box option").find((o) => o.selected);
     const list = [];
     let at = -1;
     const push = (season, o) => {
@@ -153,8 +160,8 @@
     };
     const groups = seasons.length ? seasons.map((s) => num(s.value)) : [curSeason];
     for (const s of groups) {
-      let opts = s != null ? doc.querySelectorAll(`.series-options .season-${s} option`) : [];
-      if (!opts.length && s === curSeason) opts = doc.querySelectorAll(".serial-series-box option");
+      let opts = s != null ? all(doc, `.series-options .season-${s} option`) : [];
+      if (!opts.length && s === curSeason) opts = all(doc, ".serial-series-box option");
       for (const o of opts) push(s, o);
     }
     return { list, at };
@@ -196,27 +203,38 @@
     const sel = doc.querySelector('[role="button"][data-selected="1"]');
     if (!sel) return null;
     const wrap = sel.parentElement;
-    const row = wrap && wrap.parentElement ? wrap.parentElement.children : [];
+    const row = wrap && wrap.parentElement ? Array.from(wrap.parentElement.children) : [];
     const buttons = row.map((w) => (w.matches('[role="button"]') ? w : w.querySelector('[role="button"]'))).filter(Boolean);
     return { buttons, at: buttons.indexOf(sel) };
   }
-  /** "//kodik.example/seria/1/h/720p?a=1" in a comparable form: host, path and sorted query, no scheme. */
-  function sameFrame(a, b) {
-    const norm = (u) => {
-      try {
-        const x = new URL(u, "https://x.invalid/");
-        const q = [...x.searchParams.entries()].map(([k, v]) => `${k}=${v}`).sort().join("&");
-        return `${x.hostname}${x.pathname.replace(/\/+$/, "")}?${q}`;
-      } catch (e) {
-        return String(u);
-      }
-    };
-    return norm(a) === norm(b);
+  /** A player URL in comparable parts, no scheme: "host/path" and the sorted query. */
+  function frameKey(u) {
+    try {
+      const x = new URL(u, "https://x.invalid/");
+      const q = [...x.searchParams.entries()].map(([k, v]) => `${k}=${v}`).sort().join("&");
+      return { path: `${x.hostname}${x.pathname.replace(/\/+$/, "")}`, query: q };
+    } catch (e) {
+      return { path: String(u), query: "" };
+    }
+  }
+  /**
+   * The video of the API's list that one of the page's iframes shows: the same host and path; when more than one
+   * has that, the same query too (players add their own parameters, so the query alone decides nothing).
+   */
+  function yummyCurrent(videos, srcs) {
+    for (const src of srcs) {
+      const k = frameKey(src);
+      const same = videos.filter((v) => v.iframe_url && frameKey(v.iframe_url).path === k.path);
+      if (same.length === 1) return same[0];
+      const exact = same.find((v) => frameKey(v.iframe_url).query === k.query);
+      if (exact) return exact;
+    }
+    return null;
   }
   async function yummyApiList(ctx) {
     const slug = (ctx.url.match(/\/(?:catalog\/item|anime)\/([^/?#]+)/) || [])[1];
-    const frame = ctx.doc.querySelector("iframe[src]");
-    if (!slug || !frame || !ctx.fetch) return null;
+    const srcs = all(ctx.doc, "iframe[src]").map((f) => f.src).filter((u) => /^https?:|^\/\//.test(u));
+    if (!slug || !srcs.length || !ctx.fetch) return null;
     const get = async (u) => {
       const r = await ctx.fetch(u, { credentials: "omit" });
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
@@ -225,10 +243,10 @@
     const anime = await get(`${YUMMY_API}/anime/${encodeURIComponent(slug)}`);
     const id = anime && anime.response && anime.response.anime_id;
     if (id == null) return null;
-    const all = await get(`${YUMMY_API}/anime/${encodeURIComponent(id)}/videos`);
-    const videos = (all && all.response) || [];
+    const listed = await get(`${YUMMY_API}/anime/${encodeURIComponent(id)}/videos`);
+    const videos = (listed && listed.response) || [];
     const kind = (v) => [(v.data && v.data.player) || v.player || "", (v.data && v.data.dubbing) || v.dubbing || ""].join("\u0000");
-    const cur = videos.find((v) => v.iframe_url && sameFrame(v.iframe_url, frame.src));
+    const cur = yummyCurrent(videos, srcs);
     if (!cur) return null;
     const list = videos.filter((v) => kind(v) === kind(cur) && num(v.number) != null).sort((a, b) => num(a.number) - num(b.number));
     return { list, at: list.indexOf(cur) };
@@ -286,7 +304,7 @@
     where: "top",
     detect: (ctx) => ctx.top && /(^|\.)jut\.su$/.test(hostOf(ctx.url)),
     read(ctx) {
-      const js = ctx.doc.querySelectorAll("script").map((s) => s.textContent).join("\n");
+      const js = all(ctx.doc, "script").map((s) => s.textContent).join("\n");
       const v = (k) => num((js.match(new RegExp(`${k}\\s*=\\s*"?([\\d.]+)`)) || [])[1]);
       const fromLink = (a) => {
         if (!a) return null;
@@ -359,7 +377,7 @@
   // HDRezka and its mirrors: the player is in the page; episodes per season in lists, one shown ([R]: MALSync,
   // HdRezkaApi). A click makes the site load the episode into the same <video>.
   function rezkaList(doc) {
-    const items = doc.querySelectorAll(".b-simple_episode__item[data-episode_id]");
+    const items = all(doc, ".b-simple_episode__item[data-episode_id]");
     const list = items.map((li) => Object.assign(ep(li.getAttribute("data-season_id"), li.getAttribute("data-episode_id"), text(li)), { li }));
     list.sort((a, b) => (a.season || 0) - (b.season || 0) || a.episode - b.episode);
     return { list, at: list.findIndex((e) => e.li.classList.contains("active")) };
@@ -396,7 +414,7 @@
     where: "top",
     detect: (ctx) => ctx.top && !!ctx.doc.querySelector("#items .epizode"),
     read(ctx) {
-      const items = ctx.doc.querySelectorAll("#items .epizode");
+      const items = all(ctx.doc, "#items .epizode");
       const at = items.findIndex((e) => e.classList.contains("active"));
       if (at < 0) return null;
       const e = (el) => (el ? ep(null, num(text(el)), num(text(el)) == null ? text(el) : "") : null);
@@ -405,7 +423,7 @@
       return Object.assign({ by: "animevost", show: h1 ? h1.split(" / ")[0] : undefined }, e(items[at]), { prev: e(prev), next: e(next) });
     },
     async go(ctx, to) {
-      const items = ctx.doc.querySelectorAll("#items .epizode");
+      const items = all(ctx.doc, "#items .epizode");
       const at = items.findIndex((e) => e.classList.contains("active"));
       const t = at >= 0 && items[at + (to === "next" ? 1 : -1)];
       if (!t) throw new Error("no such episode");
@@ -424,8 +442,8 @@
       } catch (e) {
         continue;
       }
-      const all = [].concat(data && data["@graph"] ? data["@graph"] : data);
-      const e = all.find((x) => x && /TVEpisode|Episode/.test([].concat(x["@type"]).join(" ")));
+      const items = [].concat(data && data["@graph"] ? data["@graph"] : data);
+      const e = items.find((x) => x && /TVEpisode|Episode/.test([].concat(x["@type"]).join(" ")));
       if (e) {
         const season = e.partOfSeason && (e.partOfSeason.seasonNumber != null ? e.partOfSeason.seasonNumber : null);
         const series = (e.partOfSeries && e.partOfSeries.name) || (e.partOfTVSeries && e.partOfTVSeries.name);

@@ -4,6 +4,22 @@
 // [attr], [attr=v], [attr*=v], [attr^=v], [attr$=v], :not(simple), descendant and child combinators, comma lists.
 "use strict";
 
+// Like the browser's NodeList / HTMLCollection: index access, length, item(), iteration (and forEach for NodeList),
+// but none of Array's map, find, filter, findIndex… so code that treats them as arrays fails here as it would there.
+function collection(items, kind) {
+  const c = Object.create(kind === "NodeList" ? NodeListProto : HTMLCollectionProto);
+  items.forEach((n, i) => { c[i] = n; });
+  Object.defineProperty(c, "length", { value: items.length });
+  return c;
+}
+const HTMLCollectionProto = {
+  item(i) { return this[i] || null; },
+  *[Symbol.iterator]() { for (let i = 0; i < this.length; i++) yield this[i]; },
+};
+const NodeListProto = Object.assign(Object.create(HTMLCollectionProto), {
+  forEach(fn, self) { for (let i = 0; i < this.length; i++) fn.call(self, this[i], i, this); },
+});
+
 const VOID = new Set(["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"]);
 const RAW = new Set(["script", "style", "textarea", "title"]);
 
@@ -11,13 +27,15 @@ class Node {
   constructor(tagName, attrs, doc) {
     this.tagName = tagName ? tagName.toUpperCase() : null;
     this.attrs = attrs || {};
-    this.children = [];
-    this.childNodes = [];
+    this.kids = [];
+    this.nodes = [];
     this.parentElement = null;
     this.ownerDocument = doc;
     this.text = "";
     this.clicked = 0;
   }
+  get children() { return collection(this.kids, "HTMLCollection"); }
+  get childNodes() { return collection(this.nodes, "NodeList"); }
   get id() { return this.attrs.id || ""; }
   get className() { return this.attrs.class || ""; }
   get classList() {
@@ -36,7 +54,7 @@ class Node {
   setAttribute(k, v) { this.attrs[k] = String(v); }
   get textContent() {
     if (this.tagName === null) return this.text;
-    return this.childNodes.map((c) => c.textContent).join("");
+    return this.nodes.map((c) => c.textContent).join("");
   }
   get innerText() { return this.textContent; }
   get selected() { return this.hasAttribute("selected"); }
@@ -52,8 +70,8 @@ class Node {
   sibling(step) {
     const p = this.parentElement;
     if (!p) return null;
-    const i = p.children.indexOf(this);
-    return p.children[i + step] || null;
+    const i = p.kids.indexOf(this);
+    return p.kids[i + step] || null;
   }
   click() {
     this.clicked++;
@@ -68,13 +86,13 @@ class Node {
     const groups = parse(sel);
     const out = [];
     const walk = (n) => {
-      for (const c of n.children) {
+      for (const c of n.kids) {
         if (matches(c, groups)) out.push(c);
         walk(c);
       }
     };
     walk(this);
-    return out;
+    return collection(out, "NodeList");
   }
   querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
 }
@@ -153,8 +171,8 @@ function parseHTML(html, url = "https://example.com/") {
     const p = top();
     n.parentElement = p === doc ? null : p;
     n.parent = p;
-    if (n.tagName) p.children.push(n);
-    p.childNodes.push(n);
+    if (n.tagName) p.kids.push(n);
+    p.nodes.push(n);
   };
   const re = /<!--[\s\S]*?-->|<!DOCTYPE[^>]*>|<\/([a-zA-Z][\w-]*)\s*>|<([a-zA-Z][\w-]*)((?:\s+[^\s=>\/]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))?)*)\s*(\/?)>|([^<]+|<)/g;
   let m;
@@ -180,7 +198,7 @@ function parseHTML(html, url = "https://example.com/") {
         const stop = end < 0 ? html.length : end;
         const t = new Node(null, null, doc);
         t.text = tag === "title" || tag === "textarea" ? decode(html.slice(re.lastIndex, stop)) : html.slice(re.lastIndex, stop);
-        n.childNodes.push(t);
+        n.nodes.push(t);
         re.lastIndex = stop;
       } else if (!VOID.has(tag) && !m[4]) {
         stack.push(n);
@@ -191,7 +209,7 @@ function parseHTML(html, url = "https://example.com/") {
       add(t);
     }
   }
-  doc.documentElement = doc.children[0] || null;
+  doc.documentElement = doc.kids[0] || null;
   doc.body = doc.querySelector("body");
   doc.head = doc.querySelector("head");
   Object.defineProperty(doc, "title", { get: () => { const t = doc.querySelector("title"); return t ? t.textContent.trim() : ""; } });
