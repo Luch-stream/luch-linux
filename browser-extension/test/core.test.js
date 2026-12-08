@@ -219,3 +219,29 @@ test("the browser's words for a Luch app that is missing, too old or not running
   assert.deepEqual(c.downloadsFor("cros"), ["win", "mac", "linux"]);
   for (const os of c.downloadsFor("")) assert.match(c.DOWNLOADS[os], /^https:\/\/github\.com\/Luch-stream\//);
 });
+
+test("a TV that did not open its player is said in words, and its late start clears it", () => {
+  const waiting = { t: "media_state", state: "waiting", reason: "screen_not_shown" };
+  assert.equal(c.screenNote(waiting, 0, "ru-RU"),
+    "ТВ не открыл плеер. Откройте Луч на ТВ — показ откроется сам (ждёт минуту). Чтобы открывалось без этого: на ТВ Луч → Настройки → «Открывать показ самому».");
+  assert.equal(c.screenNote(waiting, 0, "en-US"),
+    "The TV did not open the player. Open Luch on the TV and the show opens (it waits a minute). To have it open by itself: Luch's settings on the TV, \"Open shows by itself\".");
+  assert.equal(c.screenNote({ state: "stopped", reason: "screen_not_shown" }, 30000, "ru"), "Никто не открыл показ на ТВ");
+  assert.equal(c.screenNote({ state: "stopped", reason: "screen_not_shown" }, 30000, "en"), "Nobody opened the show on the TV");
+  // The late media_ready brings the TV's own states: nothing to say any more.
+  assert.equal(c.screenNote({ state: "loading" }, 12000, "ru"), null);
+  assert.equal(c.screenNote({ state: "playing", pos: 1 }, 12000, "en"), null);
+});
+
+test("an older TV that says nothing for 10 s after the cast is asked to be opened", () => {
+  assert.equal(c.screenNote(null, 9000, "ru"), null);
+  assert.equal(c.screenNote(null, 10000, "ru"), "ТВ не открыл плеер: откройте Луч на ТВ");
+  assert.equal(c.screenNote({}, 10000, "en"), "The TV did not open the player: open Luch on the TV");
+  assert.equal(c.SCREEN_WAIT_MS, 10000);
+});
+
+test("a host that still fails the cast on screen_not_shown is said in words too", () => {
+  assert.equal(c.screenNote(null, 0, "en", "screen_not_shown"),
+    "The TV did not open the player. Open Luch on the TV and the show opens (it waits a minute). To have it open by itself: Luch's settings on the TV, \"Open shows by itself\".");
+  assert.equal(c.screenNote(null, 0, "en", "media_failed: 404"), null);
+});
