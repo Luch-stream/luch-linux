@@ -227,16 +227,31 @@ fn rates(r: &[(&str, u32)]) -> BTreeMap<String, u32> {
     r.iter().map(|(k, v)| (k.to_string(), *v)).collect()
 }
 
-/// hw.play and an error's format read leniently: a rate between the steps, a size not in the list or a value of the
-/// wrong type is left out, a codec that is not an object too, and the rest reads.
+/// hw.play and an error's format read as the schema has them, so that what was read writes back valid: a rate
+/// between the steps, a size not in the list or a value of the wrong type is left out; a codec without a required
+/// field, under a name that is no video MIME type, or not an object is left out; an enum's other values, `v` other
+/// than 1, sizes below 1 and repeats too.
 #[test]
 fn play_and_format_read_leniently() {
     let w = Welcome::read(
-        &json!({"t": "welcome", "v": 1, "id": "x", "name": "TV", "hw": {"play": {"v": 1, "video": {
+        &json!({"t": "welcome", "v": 1, "id": "x", "name": "TV", "hw": {"play": {"v": 2, "video": {
         "video/avc": {"decoder": "c2.mtk.avc.decoder", "hw": true, "max": "1920x1080", "max_fps": 45,
             "fps": {"1080": 45, "720": 60, "4320": 30, "480": "60"}, "lowered": {"1080": 60, "720": 7},
-            "fallback": {"decoder": 3, "hw": false, "max": "", "max_fps": 0, "fps": []}},
-        "video/hevc": "c2.mtk.hevc.decoder"}}}}),
+            "by": "guessed", "profiles": ["main", "main", 3], "hdr": ["dolby_vision", "hdr10", "hdr10"],
+            "fallback": {"decoder": 3, "hw": false, "max": "", "max_fps": 0, "fps": {}}},
+        "video/hevc": "c2.mtk.hevc.decoder",
+        "video/av01": {"decoder": "d", "hw": true, "max": "4k", "max_fps": 60, "fps": {}},
+        "video/x-vnd.on2.vp9": {"decoder": "d", "hw": true, "max_fps": 60, "fps": {}},
+        "video/x-vnd.on2.vp8": {"decoder": "d", "hw": true, "max": "", "max_fps": 0, "fps": []},
+        "VIDEO/AVC": {"decoder": "d", "hw": true, "max": "", "max_fps": 0, "fps": {}},
+        "audio/opus": {"decoder": "d", "hw": true, "max": "", "max_fps": 0, "fps": {}}}}}}),
+    );
+    let play = w.hw.as_ref().unwrap().play.as_ref().unwrap();
+    assert_eq!(play.v, None, "v is 1 or nothing");
+    assert_eq!(
+        play.video.as_ref().unwrap().keys().collect::<Vec<_>>(),
+        ["video/avc"],
+        "only a whole entry under a video MIME type reads"
     );
     let avc = w.play("video/avc").unwrap();
     assert_eq!(avc.decoder, "c2.mtk.avc.decoder");
@@ -246,26 +261,74 @@ fn play_and_format_read_leniently() {
     );
     assert_eq!(avc.fps, rates(&[("720", 60)]));
     assert_eq!(avc.lowered, Some(rates(&[("1080", 60)])));
-    let fb = avc.fallback.as_ref().unwrap();
-    assert_eq!((fb.decoder.as_str(), fb.fps.len()), ("", 0));
-    assert!(w.play("video/hevc").is_none());
-    // What was read back writes something the schema takes.
+    assert_eq!(avc.by, None);
+    assert_eq!(avc.profiles.as_deref(), Some(&["main".to_string()][..]));
+    assert_eq!(avc.hdr.as_deref(), Some(&["hdr10".to_string()][..]));
+    assert_eq!(
+        avc.fallback, None,
+        "a fallback without its decoder's name is not read"
+    );
     schema::assert_valid("welcome", &w.to_value());
 
     let e = Error::read(
         &json!({"t": "error", "code": "media_failed", "why": "cannot_decode",
         "format": {"codec": "video/x-vnd.on2.vp9", "w": "3840", "h": 2160, "fps": 30}}),
     );
-    let f = e.format.unwrap();
+    let f = e.format.clone().unwrap();
     assert_eq!(
         (f.codec.as_str(), f.w, f.h, f.fps),
         ("video/x-vnd.on2.vp9", None, Some(2160), Some(30.0))
     );
     assert_eq!(e.why.as_deref(), Some("cannot_decode"));
-    assert_eq!(
-        Error::read(&json!({"code": "x", "format": "vp9"})).format,
-        None
+    schema::assert_valid("error", &e.to_value());
+    for bad in [
+        json!("vp9"),
+        json!({}),
+        json!({"w": 3840}),
+        json!({"codec": 7}),
+        json!({"codec": "VP9"}),
+    ] {
+        let e = Error::read(&json!({"t": "error", "code": "media_failed", "format": bad}));
+        assert_eq!(e.format, None, "{bad}");
+        schema::assert_valid("error", &e.to_value());
+    }
+    let e = Error::read(
+        &json!({"t": "error", "code": "media_failed", "why": "Cannot Decode",
+        "format": {"codec": "video/avc", "w": 0, "h": 0, "fps": -5}}),
     );
+    assert_eq!(e.why, None);
+    assert_eq!(
+        e.format.as_ref().map(|f| (f.w, f.h, f.fps)),
+        Some((None, None, None))
+    );
+    schema::assert_valid("error", &e.to_value());
+}
+
+/// The wrong hw.play, error format and chromaticities of protocol/invalid read as something valid: what these
+/// types read writes back as the schema has it. (The older fields keep the crate's rule of reading a value of the
+/// right type as it is: `"rotation": 45` reads as 45.)
+#[test]
+fn wrong_play_format_and_xy_read_as_something_valid() {
+    let mut seen = 0;
+    for (m, name) in [
+        ("welcome", "play-rate-not-a-step.json"),
+        ("error", "format-with-detail.json"),
+        ("start", "xy-one-number.json"),
+        ("start", "xy-three-numbers.json"),
+    ] {
+        let (_, v) = files("invalid", m)
+            .into_iter()
+            .find(|(n, _)| n == name)
+            .unwrap_or_else(|| panic!("invalid/{m}/{name}"));
+        let back = through_type(m, &v);
+        assert_eq!(
+            schema::errors(m, &back),
+            Vec::<String>::new(),
+            "invalid/{m}/{name} read back: {back}"
+        );
+        seen += 1;
+    }
+    assert_eq!(seen, 4);
 }
 
 /// A welcome with every field the type has, each as a receiver would send it.
