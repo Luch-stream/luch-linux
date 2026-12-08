@@ -544,11 +544,13 @@
       waiting: "The TV did not open the player. Open Luch on the TV and the show opens (it waits a minute). To have it open by itself: Luch's settings on the TV, \"Open shows by itself\".",
       nobody: "Nobody opened the show on the TV",
       silent: "The TV did not open the player: open Luch on the TV",
+      dropped: "The TV did not open the player: open Luch on the TV and send the video again",
     },
     ru: {
-      waiting: "ТВ не открыл плеер. Откройте Луч на ТВ — показ откроется сам (ждёт минуту). Чтобы открывалось без этого: на ТВ Луч → Настройки → «Открывать показ самому».",
+      waiting: "ТВ не открыл плеер. Откройте Луч на ТВ: показ откроется сам (ждёт минуту). Чтобы открывалось без этого: на ТВ Луч → Настройки → «Открывать показ самому».",
       nobody: "Никто не открыл показ на ТВ",
       silent: "ТВ не открыл плеер: откройте Луч на ТВ",
+      dropped: "ТВ не открыл плеер: откройте Луч на ТВ и отправьте видео снова",
     },
   };
 
@@ -559,7 +561,8 @@
    */
   function screenNote(state, waitedMs, lang, error) {
     const t = SCREEN_TEXT[/^ru/i.test(lang || "") ? "ru" : "en"];
-    if (error !== undefined) return /screen_not_shown/.test(error || "") ? t.waiting : null;
+    // That host has given the show up: nothing will open by itself.
+    if (error !== undefined) return /screen_not_shown/.test(error || "") ? t.dropped : null;
     if (state && state.reason === "screen_not_shown") return state.state === "stopped" ? t.nobody : t.waiting;
     if (state && state.state) return null;
     return waitedMs >= SCREEN_WAIT_MS ? t.silent : null;

@@ -194,17 +194,8 @@
 
   // ---- while it plays on the TV ------------------------------------------------------------------------------
   function start(v, receiver, name) {
-    cast = { receiver, name, video: v, state: null, at: Date.now(), since: Date.now() };
-    // An older TV never says it did not open its player: nothing from it for a while says the same.
-    const c = cast;
-    setTimeout(() => {
-      if (cast !== c) return;
-      const said = LuchCore.screenNote(c.state, Date.now() - c.since, navigator.language);
-      if (said) {
-        $(".note").textContent = said;
-        toast(said);
-      }
-    }, LuchCore.SCREEN_WAIT_MS);
+    cast = { receiver, name, video: v, state: null, at: Date.now(), timer: 0 };
+    watchScreen(cast);
     holdPage(v);
     btn.style.display = "none";
     $(".title").textContent = `${T.on} ${name}`;
@@ -220,6 +211,21 @@
       toast(LuchCore.screenNote(s, 0, navigator.language), 15000);
       draw();
     });
+  }
+
+  /**
+   * An older TV never says it did not open its player: no state from it for a while says the same. Armed again when
+   * the extension goes another way to the TV (a "note"), as that cast starts afresh.
+   */
+  function watchScreen(c) {
+    clearTimeout(c.timer);
+    c.timer = setTimeout(() => {
+      // A state came (the TV's own, or the host's waiting, already said): nothing to add.
+      if (cast !== c || c.state) return;
+      const said = LuchCore.screenNote(null, LuchCore.SCREEN_WAIT_MS, navigator.language);
+      $(".note").textContent = said;
+      toast(said);
+    }, LuchCore.SCREEN_WAIT_MS);
   }
 
   /** The page's own video stays paused and silent; its play button asks the TV instead. */
@@ -305,7 +311,7 @@
     if (!dragging && s.dur) $(".seek").value = String(Math.round((pos / s.dur) * 1000));
     $(".seek").disabled = !s.dur;
     $(".time").textContent = s.dur ? `${clock(pos)} / ${clock(s.dur)}` : clock(pos);
-    $(".note").textContent = LuchCore.screenNote(s, Date.now() - cast.since, navigator.language) ||
+    $(".note").textContent = LuchCore.screenNote(s, 0, navigator.language) ||
       { loading: T.loading, paused: T.paused, ended: T.ended }[s.state] || (s.w ? `${s.w}×${s.h}` : "");
     $(".rate").value = String(s.rate || 1);
     fill($(".audio"), (s.tracks && s.tracks.audio) || [], s.sel && s.sel.audio, T.sound, false);
@@ -381,7 +387,7 @@
     }
     if (m.luch === "state" && cast && m.receiver === cast.receiver) {
       // The TV waits for someone to open Luch on it, or nobody did: said once, and in the panel while it waits.
-      const said = LuchCore.screenNote(m.state, Date.now() - cast.since, navigator.language);
+      const said = LuchCore.screenNote(m.state, 0, navigator.language);
       if (said && (!cast.state || cast.state.reason !== m.state.reason || cast.state.state !== m.state.state)) toast(said, 15000);
       if (m.state.state === "stopped") return releasePage();
       if (m.state.state === "error" && (!cast.state || cast.state.state !== "error")) {
@@ -392,6 +398,7 @@
       draw();
     } else if (m.luch === "note") {
       toast(m.text === "browser" ? T.browser : T.relay);
+      if (cast && !cast.state) watchScreen(cast);
     } else if (m.luch === "error") {
       toast(m.text);
     } else if (m.luch === "castBiggest") {

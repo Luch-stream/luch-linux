@@ -223,7 +223,7 @@ test("the browser's words for a Luch app that is missing, too old or not running
 test("a TV that did not open its player is said in words, and its late start clears it", () => {
   const waiting = { t: "media_state", state: "waiting", reason: "screen_not_shown" };
   assert.equal(c.screenNote(waiting, 0, "ru-RU"),
-    "ТВ не открыл плеер. Откройте Луч на ТВ — показ откроется сам (ждёт минуту). Чтобы открывалось без этого: на ТВ Луч → Настройки → «Открывать показ самому».");
+    "ТВ не открыл плеер. Откройте Луч на ТВ: показ откроется сам (ждёт минуту). Чтобы открывалось без этого: на ТВ Луч → Настройки → «Открывать показ самому».");
   assert.equal(c.screenNote(waiting, 0, "en-US"),
     "The TV did not open the player. Open Luch on the TV and the show opens (it waits a minute). To have it open by itself: Luch's settings on the TV, \"Open shows by itself\".");
   assert.equal(c.screenNote({ state: "stopped", reason: "screen_not_shown" }, 30000, "ru"), "Никто не открыл показ на ТВ");
@@ -240,8 +240,11 @@ test("an older TV that says nothing for 10 s after the cast is asked to be opene
   assert.equal(c.SCREEN_WAIT_MS, 10000);
 });
 
-test("a host that still fails the cast on screen_not_shown is said in words too", () => {
+test("a host that still fails the cast on screen_not_shown is said in words too, with no promise", () => {
+  // That host has dropped the show: nothing opens by itself, the person sends it again.
   assert.equal(c.screenNote(null, 0, "en", "screen_not_shown"),
-    "The TV did not open the player. Open Luch on the TV and the show opens (it waits a minute). To have it open by itself: Luch's settings on the TV, \"Open shows by itself\".");
+    "The TV did not open the player: open Luch on the TV and send the video again");
+  assert.equal(c.screenNote(null, 0, "ru", "screen_not_shown"),
+    "ТВ не открыл плеер: откройте Луч на ТВ и отправьте видео снова");
   assert.equal(c.screenNote(null, 0, "en", "media_failed: 404"), null);
 });
