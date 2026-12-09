@@ -59,24 +59,38 @@ pub struct Planned {
 /// The files (as named by the person or the device, and their sizes) in their order: each inline while those inline
 /// so far stay within [`INLINE_MAX`], else an upload within its limits, else left out.
 pub fn plan(files: &[(&str, u64)]) -> Vec<Planned> {
+    let files: Vec<(&str, Option<u64>)> = files.iter().map(|&(n, b)| (n, Some(b))).collect();
+    plan_files(&files)
+}
+
+/// [`plan`], with a file that cannot be read (`None`) left out: it takes its name in the event and no room.
+pub fn plan_files(files: &[(&str, Option<u64>)]) -> Vec<Planned> {
     let mut names = Names::default();
     let (mut inline, mut uploaded, mut uploads) = (0u64, 0u64, 0usize);
     files
         .iter()
         .map(|&(raw, bytes)| {
             let name = names.take(raw);
-            let way = if inline + bytes <= INLINE_MAX {
-                inline += bytes;
-                Way::Inline
-            } else if bytes <= UPLOAD_MAX
-                && uploads < UPLOADS
-                && uploaded + bytes <= EVENT_UPLOADS_MAX
-            {
-                uploaded += bytes;
-                uploads += 1;
-                Way::Upload
-            } else {
-                Way::LeftOut
+            let Some(bytes) = bytes else {
+                return Planned {
+                    name,
+                    bytes: 0,
+                    way: Way::LeftOut,
+                };
+            };
+            let way = match (inline.checked_add(bytes), uploaded.checked_add(bytes)) {
+                (Some(i), _) if i <= INLINE_MAX => {
+                    inline = i;
+                    Way::Inline
+                }
+                (_, Some(u))
+                    if bytes <= UPLOAD_MAX && uploads < UPLOADS && u <= EVENT_UPLOADS_MAX =>
+                {
+                    uploaded = u;
+                    uploads += 1;
+                    Way::Upload
+                }
+                _ => Way::LeftOut,
             };
             Planned { name, bytes, way }
         })
@@ -473,6 +487,38 @@ mod tests {
         let p = plan(&files);
         assert!(p[..12].iter().all(|f| f.way == Way::Upload));
         assert_eq!((p[12].way, p[12].name.as_str()), (Way::LeftOut, "v12.mp4"));
+    }
+
+    #[test]
+    fn huge_or_unreadable_files_never_overflow_the_plan() {
+        assert_eq!(
+            planned(&[
+                ("a.bin", u64::MAX),
+                ("b.txt", 10),
+                ("c.mp4", u64::MAX - 5),
+                ("d.mp4", MIB)
+            ]),
+            want(&[
+                ("left_out", "a.bin"),
+                ("inline", "b.txt"),
+                ("left_out", "c.mp4"),
+                ("upload", "d.mp4")
+            ])
+        );
+        let p = plan_files(&[("gone.mp4", None), ("gone.mp4", Some(10)), ("x", None)]);
+        let got: Vec<(Way, &str, u64)> = p
+            .iter()
+            .map(|f| (f.way, f.name.as_str(), f.bytes))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (Way::LeftOut, "gone.mp4", 0),
+                (Way::Inline, "gone-2.mp4", 10),
+                (Way::LeftOut, "x", 0)
+            ],
+            "an unreadable file takes a name and no room"
+        );
     }
 
     #[test]
