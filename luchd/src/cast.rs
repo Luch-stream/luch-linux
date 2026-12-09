@@ -140,6 +140,13 @@ impl Server {
                 return t.clone();
             }
         }
+        // A TV plays one conversion at a time: a new one ends the one before (its thread, encoder and pieces).
+        if matches!(item, Item::Conv(_)) {
+            self.shared
+                .lock()
+                .unwrap()
+                .retain(|_, e| !(matches!(e.item, Item::Conv(_)) && e.client == client));
+        }
         let token = uuid::Uuid::new_v4().simple().to_string();
         self.shared.lock().unwrap().insert(
             token.clone(),
@@ -737,15 +744,28 @@ async fn send_converted(
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
-    let body: Result<(Vec<u8>, &str), String> = if what == "index.m3u8" {
-        Ok((job.playlist().into_bytes(), crate::conv::HLS_MIME))
+    let body: Result<(std::sync::Arc<Vec<u8>>, &str), String> = if what == "index.m3u8" {
+        Ok((
+            std::sync::Arc::new(job.playlist().into_bytes()),
+            crate::conv::HLS_MIME,
+        ))
     } else {
         let piece = what
             .strip_suffix(".m4s")
             .and_then(|n| n.parse::<usize>().ok());
         let init = what == "init.mp4";
-        if piece.is_none() && !init {
+        let mime = if init {
+            "video/mp4"
+        } else {
+            "video/iso.segment"
+        };
+        if !init && piece.is_none_or(|i| i >= job.pieces()) {
             return respond(wr, 404, &h, b"").await;
+        }
+        if req.head {
+            // Asking what it is makes nothing.
+            h.push(("Content-Type", mime));
+            return respond(wr, 200, &h, b"").await;
         }
         let got = tokio::task::spawn_blocking(move || match piece {
             Some(i) => job.piece(i, crate::conv::WAIT),
@@ -753,18 +773,11 @@ async fn send_converted(
         })
         .await
         .unwrap_or_else(|e| Err(e.to_string()));
-        got.map(|b| {
-            (
-                b.to_vec(),
-                if init {
-                    "video/mp4"
-                } else {
-                    "video/iso.segment"
-                },
-            )
-        })
+        got.map(|b| (b, mime))
     };
     match body {
+        // A piece past the source's real end (its length was told longer than it is) has nothing in it.
+        Ok((b, _)) if b.is_empty() => respond(wr, 404, &h, b"").await,
         Ok((b, mime)) => {
             h.push(("Content-Type", mime));
             respond(wr, 200, &h, if req.head { b"" } else { &b }).await

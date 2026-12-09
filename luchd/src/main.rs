@@ -2437,6 +2437,7 @@ impl Luch {
                         tried: converted,
                         tv,
                         me,
+                        seq: RETRY_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                     },
                 ),
                 None => s.converts.remove(&id),
@@ -4283,7 +4284,11 @@ async fn run_channel(
                         }
                         if v["state"] == "error" && v["why"] == "cannot_decode" {
                             let (st, id, v) = (st.clone(), id.clone(), v.clone());
-                            tokio::spawn(async move { retry_converted(&st, &id, &v).await });
+                            tokio::spawn(async move {
+                                if let Ok(srv) = files().await {
+                                    retry_converted(&st, &id, &v, srv).await
+                                }
+                            });
                         }
                         media_changed(&conn, &id, &v).await;
                         let _ = events.send(v);
@@ -4319,6 +4324,7 @@ async fn run_channel(
     let waited = {
         let mut s = st.lock().await;
         s.conns.remove(&id);
+        s.converts.remove(&id);
         s.casters.stop(&id);
         s.playing.remove(&id);
         s.stills.remove(&id);
@@ -4402,7 +4408,12 @@ struct Retry {
     tried: bool,
     tv: std::net::IpAddr,
     me: std::net::IpAddr,
+    /// Which cast this is: a retry sends only while the TV still shows it.
+    seq: u64,
 }
+
+/// Numbers the casts that may be retried converted.
+static RETRY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The local file among a cast's items that `cast::build` sends as media.
 fn media_file(items: &[String]) -> Option<std::path::PathBuf> {
@@ -4459,7 +4470,7 @@ async fn convert_media(
 
 /// The TV found out while playing that it cannot decode the file (`media_state` error, `cannot_decode`): the same
 /// file once more, converted, from where it was (PROTOCOL.md 4b).
-async fn retry_converted(st: &Shared, id: &str, state: &Value) {
+async fn retry_converted(st: &Shared, id: &str, state: &Value, srv: &cast::Server) {
     let (r, welcome, cmd, pos) = {
         let mut s = st.lock().await;
         let Some(r) = s.converts.get_mut(id).filter(|r| !r.tried) else {
@@ -4476,7 +4487,6 @@ async fn retry_converted(st: &Shared, id: &str, state: &Value) {
             pos,
         )
     };
-    let Ok(srv) = files().await else { return };
     let codec = state["format"]["codec"]
         .as_str()
         .map(str::to_string)
@@ -4485,6 +4495,12 @@ async fn retry_converted(st: &Shared, id: &str, state: &Value) {
         Ok(Some(mut m)) => {
             if pos > 0.0 {
                 m["start"] = json!(pos);
+            }
+            // Converting took a while: sent only while the TV still shows that cast (not stopped, nothing else
+            // cast since).
+            let still = st.lock().await.converts.get(id).map(|x| x.seq) == Some(r.seq);
+            if !still {
+                return;
             }
             eprintln!(
                 "[luchd] {id}: cannot decode {}: sent converted",
@@ -8758,12 +8774,16 @@ mod tests {
                     tried: false,
                     tv: lo,
                     me: lo,
+                    seq: 7,
                 },
             );
         }
+        // A server of the test's own: the daemon's (FILES) would live on this test's runtime and die with it.
+        let srv = cast::Server::serve(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap())
+            .unwrap();
         let failed = json!({"t": "media_state", "state": "error", "pos": 4.5, "why": "cannot_decode",
                             "format": {"codec": "video/avc", "w": 320, "h": 180}});
-        retry_converted(&st, "tv", &failed).await;
+        retry_converted(&st, "tv", &failed, &srv).await;
         let Ok(Cmd::Send(m)) = rx.try_recv() else {
             panic!("nothing sent");
         };
@@ -8776,8 +8796,12 @@ mod tests {
             .as_str()
             .unwrap()
             .ends_with("/index.m3u8"));
-        retry_converted(&st, "tv", &failed).await;
+        retry_converted(&st, "tv", &failed, &srv).await;
         assert!(rx.try_recv().is_err(), "once only");
+        // Stopped since: nothing to retry.
+        st.lock().await.converts.remove("tv");
+        retry_converted(&st, "tv", &failed, &srv).await;
+        assert!(rx.try_recv().is_err(), "nothing after the cast is over");
     }
 
     /// A receiver that has reports gets them taken over the control channel: answered with `reports_taken`, kept on

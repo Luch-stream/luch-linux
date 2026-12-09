@@ -23,6 +23,8 @@ pub const PIECE_S: f64 = 4.0;
 const AHEAD: usize = 4;
 /// Pieces kept in memory at most (about a minute behind and ahead); older ones are made again if asked.
 const KEEP: usize = 30;
+/// Bytes of pieces kept in memory at most.
+const KEEP_BYTES: usize = 256 << 20;
 /// How long a request for a piece waits for it.
 pub const WAIT: Duration = Duration::from_secs(60);
 const MAX_TRACKS: usize = 16;
@@ -331,7 +333,6 @@ struct State {
     asked: Option<usize>,
     failed: Option<String>,
     stop: bool,
-    made: usize,
 }
 
 impl std::fmt::Debug for Job {
@@ -500,11 +501,6 @@ impl Job {
             s = cv.wait_timeout(s, left).unwrap().0;
         }
     }
-
-    /// How many pieces were made so far (a seek makes some twice).
-    pub fn made(&self) -> usize {
-        self.shared.0.lock().unwrap().made
-    }
 }
 
 /// The job's thread: the piece asked for, then the next ones up to AHEAD past it; a request elsewhere starts a run
@@ -574,14 +570,18 @@ fn work(conv: Conv, shared: Arc<(Mutex<State>, Condvar)>, starts: Vec<f64>, dur:
             s.init = init.map(Arc::new);
         }
         s.pieces.insert(i, Arc::new(bytes));
-        s.made += 1;
-        // Keep the pieces around the one asked last.
-        if s.pieces.len() > KEEP {
-            let asked = s.asked.unwrap_or(i);
-            let mut far: Vec<usize> = s.pieces.keys().copied().collect();
-            far.sort_by_key(|k| std::cmp::Reverse((*k as i64 - asked as i64).abs()));
-            for k in far.into_iter().take(s.pieces.len() - KEEP) {
-                s.pieces.remove(&k);
+        // Keep the pieces around the one asked last, by count and by size (a remux of a high-rate film is tens of
+        // megabytes a piece); never the one just made.
+        let asked = s.asked.unwrap_or(i);
+        let mut far: Vec<usize> = s.pieces.keys().copied().filter(|k| *k != i).collect();
+        far.sort_by_key(|k| std::cmp::Reverse((*k as i64 - asked as i64).abs()));
+        let mut bytes: usize = s.pieces.values().map(|p| p.len()).sum();
+        for k in far {
+            if s.pieces.len() <= KEEP && bytes <= KEEP_BYTES {
+                break;
+            }
+            if let Some(p) = s.pieces.remove(&k) {
+                bytes -= p.len();
             }
         }
         at = (r == 0).then_some(i + 1);
@@ -607,8 +607,10 @@ pub fn prepare(
     tools: &Tools,
 ) -> Result<Option<(Arc<Job>, Probed)>, String> {
     let probed = probe(path)?;
-    let mut hw = tools.mimes();
+    // The encoders still to try: one that would not open is gone from both the plan's and the job's choice.
+    let mut left = tools.clone();
     loop {
+        let hw = left.mimes();
         let enc = Encoders {
             hw: &hw,
             ten_bit: &[],
@@ -621,7 +623,7 @@ pub fn prepare(
             return Ok(None);
         }
         let codec = plan.video.as_ref().map(|v| v.codec.clone());
-        match Job::start(path, &probed, plan.clone(), track, tools) {
+        match Job::start(path, &probed, plan.clone(), track, &left) {
             Ok(job) => {
                 eprintln!(
                     "[luchd] {}: converted ({:?}: {}){}",
@@ -638,7 +640,7 @@ pub fn prepare(
             Err(e) => match codec {
                 Some(c) if hw.contains(&c.as_str()) => {
                     eprintln!("[luchd] {}: {e}; trying the next encoder", path.display());
-                    hw.retain(|m| *m != c);
+                    left.hw.retain(|(m, _)| *m != c);
                 }
                 _ => return Err(e),
             },
@@ -838,35 +840,88 @@ mod tests {
 
     /// Streams the TV plays in a container it does not take: copied into HLS. A piece made by a run that started
     /// there (a seek) is the one made in order, byte for byte but for the fragment's sequence number.
-    #[tokio::test]
-    async fn remux_pieces_are_the_same_whichever_order() {
-        let mut tv = plain_tv();
-        tv["media_types"] = json!(["video/mp4", HLS]);
-        tv["hw"]["play"]["video"]["video/x-vnd.on2.vp9"] = tv["hw"]["play"]["video"][AVC].clone();
+    async fn same_whichever_order(clip: &str, tv: &Value, track: usize, why: &str) {
         let tools = Tools::default();
-        let (job, _) = prepare(&media("clip-vp9.webm"), &tv, 0, None, &tools)
+        let (job, _) = prepare(&media(clip), tv, track, None, &tools)
             .unwrap()
             .unwrap();
         assert_eq!(
             (job.plan.way, job.plan.why.clone()),
-            (Way::Remux, vec!["container video/webm".to_string()])
+            (Way::Remux, vec![why.to_string()])
         );
         let n = job.pieces();
-        let (back, pieces, _) = fetch_all(job, &(0..n).collect::<Vec<_>>()).await;
-        assert_eq!(back.probe.v.unwrap().codec, "video/x-vnd.on2.vp9");
-        let (job, _) = prepare(&media("clip-vp9.webm"), &tv, 0, None, &tools)
+        assert!(n >= 2, "{clip}: {n} pieces");
+        let (_, pieces, _) = fetch_all(job, &(0..n).collect::<Vec<_>>()).await;
+        let (job, _) = prepare(&media(clip), tv, track, None, &tools)
             .unwrap()
             .unwrap();
         let mut order: Vec<usize> = (0..n).rev().collect();
         order.push(0);
         let (_, seeked, _) = fetch_all(job, &order).await;
         for i in 0..n {
-            assert_eq!(seeked[i].len(), pieces[i].len(), "piece {i}");
+            assert!(!pieces[i].is_empty(), "{clip}: piece {i} empty");
+            assert_eq!(seeked[i].len(), pieces[i].len(), "{clip}: piece {i}");
             // The samples are the same, and so is where the piece starts (tfdt); the fragment's number and the
             // duration guessed for its last sample may not be.
-            assert_eq!(mdat(&seeked[i]), mdat(&pieces[i]), "piece {i}'s samples");
-            assert_eq!(tfdt(&seeked[i]), tfdt(&pieces[i]), "piece {i}'s start");
+            assert_eq!(
+                mdat(&seeked[i]),
+                mdat(&pieces[i]),
+                "{clip}: piece {i}'s samples"
+            );
+            assert_eq!(
+                tfdt(&seeked[i]),
+                tfdt(&pieces[i]),
+                "{clip}: piece {i}'s start"
+            );
         }
+    }
+
+    #[tokio::test]
+    async fn remux_pieces_are_the_same_whichever_order() {
+        let mut tv = plain_tv();
+        tv["media_types"] = json!(["video/mp4", HLS]);
+        tv["hw"]["play"]["video"]["video/x-vnd.on2.vp9"] = tv["hw"]["play"]["video"][AVC].clone();
+        same_whichever_order("clip-vp9.webm", &tv, 0, "container video/webm").await;
+        // MPEG-TS seeks by decoding time and lands past the keyframe asked for: the run starts before it.
+        tv["hw"]["play"]["audio"][AC3] = json!({"by": "passthrough"});
+        same_whichever_order("clip-ts.ts", &tv, 0, "container video/mp2t").await;
+    }
+
+    /// AAC in ADTS frames (MPEG-TS) has nothing an MP4 can describe it with: converted to AAC as it goes, and the
+    /// pieces play.
+    #[tokio::test]
+    async fn adts_sound_from_mpeg_ts_goes_into_the_pieces() {
+        let mut tv = plain_tv();
+        tv["media_types"] = json!(["video/mp4", HLS]);
+        let (job, probed) = prepare(&media("clip-ts.ts"), &tv, 1, None, &Tools::default())
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.plan.way, Way::Remux);
+        assert_eq!(probed.probe.a[1].codec, AAC);
+        let n = job.pieces();
+        let (back, pieces, _) = fetch_all(job, &(0..n).collect::<Vec<_>>()).await;
+        assert_eq!(
+            back.probe.a.first().map(|a| a.codec.as_str()),
+            Some(AAC),
+            "the pieces' sound reads back"
+        );
+        for (i, p) in pieces.iter().enumerate() {
+            assert!(mdat(p).len() > 1000, "piece {i}");
+        }
+    }
+
+    /// A hardware H.264 encoder that will not open leaves H.264 on the processor, not a failure.
+    #[test]
+    fn a_hardware_h264_that_will_not_open_leaves_the_processor_one() {
+        let tools = Tools {
+            hw: vec![(AVC, "h264_nothing")],
+            soft: Some("libx264"),
+            device: String::new(),
+        };
+        let (job, _) = prepare(&media("clip-vp9.webm"), &plain_tv(), 0, None, &tools)
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.plan.video.as_ref().unwrap().codec, AVC);
     }
 
     /// VP9 on a TV without it: the picture re-encoded (H.264 on the processor here), a keyframe at every piece's

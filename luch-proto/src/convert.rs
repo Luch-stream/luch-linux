@@ -213,7 +213,11 @@ fn lists(v: &Value, s: &str) -> bool {
 /// neither plays AAC and MP3, as every Android does.
 pub fn sound_plays(welcome: &Value, codec: &str) -> bool {
     match welcome["hw"]["play"]["audio"].as_object() {
-        Some(m) => m.contains_key(codec),
+        // As the typed welcome reads it: an entry whose way is not one of the protocol's is none.
+        Some(m) => m
+            .get(codec)
+            .and_then(|e| e["by"].as_str())
+            .is_some_and(|b| crate::msg::PLAY_SOUND_BY.contains(&b)),
         None if welcome["hw"]["audio"].is_array() => lists(&welcome["hw"]["audio"], codec),
         None => codec == AAC || codec == "audio/mpeg",
     }
@@ -370,8 +374,7 @@ fn hdr_shown(hdr: &str) -> &str {
     }
 }
 
-/// The converted sound: AC-3 5.1 for a TV that plays AC-3 and a source of more than two channels, else AAC (stereo,
-/// or 5.1 from more).
+/// The converted sound: AC-3 5.1 for a TV that plays AC-3 and a source of more than two channels, else AAC stereo.
 fn sound_out(welcome: &Value, a: &SoundTrack) -> SoundOut {
     if a.ch > 2 && sound_plays(welcome, AC3) {
         SoundOut {
@@ -436,7 +439,12 @@ fn plan_inner(
     if let (false, Some(a)) = (sound_ok, a) {
         why.push(format!("sound {}", a.codec));
     }
-    if container_ok && video_ok && sound_ok {
+    // A conversion goes out as HLS: a receiver whose player does not list it (or that lists nothing, as before
+    // media_types) gets the file as it is, as it did before conversions.
+    if (container_ok && video_ok && sound_ok) || !lists(&welcome["media_types"], HLS) {
+        if !container_ok || !video_ok || !sound_ok {
+            why.push("no HLS to convert to".into());
+        }
         return Plan {
             way: Way::Direct,
             video: None,
@@ -620,7 +628,7 @@ mod tests {
 
     #[test]
     fn older_receiver_without_play() {
-        let w = json!({"decoders": [AVC], "max": "1920x1080"});
+        let w = json!({"decoders": [AVC], "max": "1920x1080", "media_types": ["video/mp4", HLS]});
         assert_eq!(
             plan(&w, &probe("video/mp4", AVC, 1920, 1080, AAC), 0, &ENC).way,
             Way::Direct,
@@ -630,7 +638,8 @@ mod tests {
             plan(&w, &probe("video/mp4", AVC, 1920, 1080, AC3), 0, &ENC).way,
             Way::Sound
         );
-        let w = json!({"decoders": [AVC], "max": "1920x1080", "hw": {"audio": [AAC]}});
+        let w = json!({"decoders": [AVC], "max": "1920x1080", "hw": {"audio": [AAC]},
+                       "media_types": ["video/mp4", HLS]});
         assert_eq!(
             plan(&w, &probe("video/mp4", AVC, 1920, 1080, AAC), 0, &ENC).way,
             Way::Direct
@@ -638,6 +647,35 @@ mod tests {
         assert_eq!(
             plan(&w, &probe("video/mp4", HEVC, 1920, 1080, AAC), 0, &ENC).way,
             Way::Video
+        );
+    }
+
+    /// A receiver whose player takes no HLS (or says nothing of what it takes) gets the file as it is.
+    #[test]
+    fn no_hls_no_conversion() {
+        let w = json!({"decoders": [AVC], "max": "1920x1080"});
+        let p = plan(
+            &w,
+            &probe("video/x-matroska", HEVC, 1920, 1080, AC3),
+            0,
+            &ENC,
+        );
+        assert_eq!(p.way, Way::Direct);
+        assert_eq!(
+            p.why.last().map(String::as_str),
+            Some("no HLS to convert to")
+        );
+        let mut tv = tv_4k();
+        tv["media_types"] = json!(["video/mp4"]);
+        assert_eq!(
+            plan(
+                &tv,
+                &probe("video/mp4", "video/x-vnd.on2.vp9", 1920, 1080, AAC),
+                0,
+                &ENC
+            )
+            .way,
+            Way::Direct
         );
     }
 

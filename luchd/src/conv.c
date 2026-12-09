@@ -284,7 +284,19 @@ struct LuchConv {
     uint8_t *init;
     size_t init_len;
     double tol;        // how far before a boundary a copied keyframe still starts the next piece
+    double read_t;     // the latest time read from either lane since the run began, seconds
+    int failed;        // a write of this piece failed
 };
+
+// How far before a boundary a packet (other than a copied keyframe) already belongs to the next piece: the same
+// both where a run starts and where a piece ends, so a packet near a boundary is in exactly one piece.
+#define EDGE 0.001
+// How far before a run's start the input is sought: a container that seeks by decoding time (MPEG-TS) lands a
+// packet or two past where asked, after the keyframe the run starts at.
+#define SEEK_BACK 2.0
+// How far past a boundary the other lane may run while one has nothing for the next piece (its stream ended, or a
+// gap): then that one holds nothing more back.
+#define LANE_AHEAD 3.0
 
 // avio's write callback took a non-const buffer before FFmpeg 7.
 #if LIBAVFORMAT_VERSION_MAJOR >= 61
@@ -308,7 +320,9 @@ static int write_buf(void *opaque, uint8_t *data, int size) {
 
 static void push(Lane *l, AVPacket *pkt, AVRational tb, double origin) {
     Out *o = calloc(1, sizeof *o);
+    if (!o) return;
     o->pkt = av_packet_clone(pkt);
+    if (!o->pkt) { free(o); return; }
     int64_t ts = pkt->pts != AV_NOPTS_VALUE ? pkt->pts : pkt->dts;
     o->t = ts == AV_NOPTS_VALUE ? 0 : ts * av_q2d(tb) - origin;
     if (l->tail) l->tail->next = o; else l->head = o;
@@ -376,7 +390,10 @@ static int open_video_encoder(LuchConv *c, char *err, size_t en) {
         av_opt_set(e->priv_data, "rate_control", "cbr", 0);
     }
     if (is_hw(g->venc)) {
-        int r = av_hwdevice_ctx_create(&c->hw_dev, AV_HWDEVICE_TYPE_VAAPI, g->device[0] ? g->device : NULL, NULL, 0);
+        // The device is opened once: every run (each seek) makes only a new encoder on it.
+        int r = 0;
+        if (!c->hw_dev)
+            r = av_hwdevice_ctx_create(&c->hw_dev, AV_HWDEVICE_TYPE_VAAPI, g->device[0] ? g->device : NULL, NULL, 0);
         if (r < 0) { say(err, en, "VA-API device", r); return r; }
         c->v.hw_frames = av_hwframe_ctx_alloc(c->hw_dev);
         AVHWFramesContext *f = (AVHWFramesContext *)c->v.hw_frames->data;
@@ -513,6 +530,7 @@ LuchConv *luch_conv_open(const char *path, const LuchConvCfg *cfg, char *err, si
     c->cfg = *cfg;
     if (c->cfg.seg <= 0) c->cfg.seg = 4;
     c->v.in = c->a.in = -1;
+    c->read_t = -1e9;
     c->pkt = av_packet_alloc();
     c->frame = av_frame_alloc();
     if (open_input(&c->ic, path, err, en) < 0) goto fail;
@@ -530,6 +548,16 @@ LuchConv *luch_conv_open(const char *path, const LuchConvCfg *cfg, char *err, si
     }
     for (unsigned i = 0; i < c->ic->nb_streams; i++)
         if ((int)i != c->v.in && (int)i != c->a.in) c->ic->streams[i]->discard = AVDISCARD_ALL;
+    // AAC in ADTS frames (MPEG-TS, a bare .aac) has no AudioSpecificConfig for the MP4 to carry: converted to AAC
+    // rather than copied, the same way in every run.
+    if (c->a.in >= 0 && !c->cfg.aenc[0] && c->a.ist->codecpar->codec_id == AV_CODEC_ID_AAC &&
+        c->a.ist->codecpar->extradata_size == 0) {
+        int ch = c->a.ist->codecpar->ch_layout.nb_channels;
+        snprintf(c->cfg.aenc, sizeof c->cfg.aenc, "aac");
+        c->cfg.ch = ch > 2 ? 6 : 2;
+        c->cfg.akbps = ch > 2 ? 384 : 192;
+    }
+    cfg = &c->cfg;
     if (c->v.in >= 0 && cfg->venc[0]) {
         if (open_decoder(c->v.ist, &c->v.dec, err, en) < 0) goto fail;
         if (open_video_encoder(c, err, en) < 0) goto fail;
@@ -586,7 +614,16 @@ int luch_conv_seek(LuchConv *c, double start, char *err, size_t en) {
     }
     int r = open_muxer(c, err, en);
     if (r < 0) return r;
-    int64_t ts = (int64_t)((start + c->origin) * AV_TIME_BASE);
+    c->read_t = -1e9;
+    if (start <= 0) {
+        r = av_seek_frame(c->ic, -1, 0, AVSEEK_FLAG_BACKWARD);
+        if (r < 0) r = avformat_seek_file(c->ic, -1, INT64_MIN, 0, 0, 0);
+        return 0;  // an input that cannot seek is read from where it is: its start
+    }
+    // A little before the start, the keyframe at or before it: the run's own first keyframe (a copied picture) or
+    // the pictures the decoder needs before it are then read, whichever way the container seeks.
+    int64_t ts = (int64_t)((start - SEEK_BACK + c->origin) * AV_TIME_BASE);
+    if (ts < 0) ts = 0;
     r = avformat_seek_file(c->ic, -1, INT64_MIN, ts, ts, 0);
     if (r < 0) r = av_seek_frame(c->ic, -1, ts, AVSEEK_FLAG_BACKWARD);
     if (r < 0 && start > 0) { say(err, en, "seek", r); return r; }
@@ -608,14 +645,15 @@ static void encode_picture(LuchConv *c, AVFrame *f) {
     int64_t pts = f->best_effort_timestamp != AV_NOPTS_VALUE ? f->best_effort_timestamp : f->pts;
     if (pts == AV_NOPTS_VALUE) return;
     double t = pts * av_q2d(tb) - c->origin;
-    if (t < c->start - 0.001) return;  // before this run's first piece
+    if (t < c->start - EDGE) return;  // before this run's first piece
     // A halved rate keeps every other picture.
     double src_fps = av_q2d(l->ist->avg_frame_rate.num ? l->ist->avg_frame_rate : l->ist->r_frame_rate);
     if (g->fps > 0 && src_fps > g->fps * 1.5 && (l->frame_n++ % 2)) return;
     AVFrame *sf = c->sframe;
     av_frame_make_writable(sf);
-    if (!l->sws)
-        l->sws = sws_getContext(f->width, f->height, f->format, g->w, g->h, sf->format, SWS_BILINEAR, NULL, NULL, NULL);
+    // Rebuilt when the source's size or format changes midway (a recording's channel change).
+    l->sws = sws_getCachedContext(l->sws, f->width, f->height, f->format, g->w, g->h, sf->format, SWS_BILINEAR, NULL,
+                                  NULL, NULL);
     if (!l->sws) return;
     sws_scale(l->sws, (const uint8_t *const *)f->data, f->linesize, 0, f->height, sf->data, sf->linesize);
     AVFrame *in = sf;
@@ -717,6 +755,11 @@ static void pump(LuchConv *c) {
     }
     Lane *l = c->pkt->stream_index == c->v.in ? &c->v : c->pkt->stream_index == c->a.in ? &c->a : NULL;
     if (l) {
+        int64_t rt = c->pkt->dts != AV_NOPTS_VALUE ? c->pkt->dts : c->pkt->pts;
+        if (rt != AV_NOPTS_VALUE) {
+            double t = rt * av_q2d(l->ist->time_base) - c->origin;
+            if (t > c->read_t) c->read_t = t;
+        }
         if (l->dec) {
             decode(c, l, c->pkt);
         } else {
@@ -725,7 +768,7 @@ static void pump(LuchConv *c) {
             // A copied picture starts at this run's first keyframe at or past its start; a copied sound at the
             // start's time.
             if (!l->started) {
-                if (l == &c->v ? (c->pkt->flags & AV_PKT_FLAG_KEY) && t >= c->start - c->tol : t >= c->start - 0.001)
+                if (l == &c->v ? (c->pkt->flags & AV_PKT_FLAG_KEY) && t >= c->start - c->tol : t >= c->start - EDGE)
                     l->started = 1;
             }
             if (l->started) push(l, c->pkt, l->ist->time_base, c->origin);
@@ -742,7 +785,7 @@ static int count_before(LuchConv *c, Lane *l, double end, int *found) {
     int copied_video = l == &c->v && !l->enc;
     for (Out *o = l->head; o; o = o->next, n++) {
         int boundary = copied_video ? (o->pkt->flags & AV_PKT_FLAG_KEY) && o->t >= end - c->tol
-                                    : o->t >= end - (l == &c->v ? 1e-4 : 0.001);
+                                    : o->t >= end - EDGE;
         if (boundary) {
             *found = 1;
             return n;
@@ -761,12 +804,9 @@ int luch_conv_piece(LuchConv *c, double end, const uint8_t **data, size_t *len, 
             if (l->in < 0 || l->done) continue;
             int found;
             count_before(c, l, end, &found);
-            // A lane that holds a lot already does not hold the rest up (a file whose sound stopped early).
-            if (!found) {
-                int n = 0;
-                for (Out *o = l->head; o; o = o->next) n++;
-                if (n < 4000) ready = 0;
-            }
+            // A lane with nothing past the boundary yet while the input was read well past it (its stream ended
+            // early, or has a gap) holds nothing back: the rest is not read into memory waiting for it.
+            if (!found && c->read_t < end + LANE_AHEAD) ready = 0;
         }
         if (ready || c->eof) break;
         pump(c);
@@ -778,6 +818,7 @@ int luch_conv_piece(LuchConv *c, double end, const uint8_t **data, size_t *len, 
         left[i] = lanes[i]->in < 0 ? 0 : count_before(c, lanes[i], end, &found);
     }
     c->len = 0;
+    c->failed = 0;
     int wrote = 0;
     // Every piece's tfdt is its first packet's own time, not the sum of the durations before it (which drifts by
     // the milliseconds a Matroska file rounds to): a piece made after a seek then starts at the same time.
@@ -804,7 +845,7 @@ int luch_conv_piece(LuchConv *c, double end, const uint8_t **data, size_t *len, 
         av_packet_rescale_ts(p, tb, c->oc->streams[pick->out]->time_base);
         p->pos = -1;
         int r = av_write_frame(c->oc, p);
-        if (r < 0) { say(err, en, "write", r); }
+        if (r < 0) { say(err, en, "write", r); c->failed = 1; }
         else wrote++;
         av_packet_free(&o->pkt);
         free(o);
@@ -821,6 +862,7 @@ int luch_conv_piece(LuchConv *c, double end, const uint8_t **data, size_t *len, 
     size_t from = split_init(c);
     *data = c->buf + from;
     *len = c->len - from;
+    if (c->failed) return -1;
     int more = !c->eof;
     for (int i = 0; i < 2; i++) more |= lanes[i]->head != NULL;
     return more ? 0 : 1;
