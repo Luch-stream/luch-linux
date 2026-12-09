@@ -55,6 +55,10 @@ pub const DESCRIPTION: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 
 const AVT: &str = "urn:schemas-upnp-org:service:AVTransport:1";
 const RC: &str = "urn:schemas-upnp-org:service:RenderingControl:1";
+const CM: &str = "urn:schemas-upnp-org:service:ConnectionManager:1";
+/// What a TV says it plays (GetProtocolInfo's Sink): videos, pictures, MP3 and LPCM.
+pub const TV_SINK: &str = "http-get:*:video/mp4:*,http-get:*:image/jpeg:*,http-get:*:audio/mpeg:*,\
+                           http-get:*:audio/L16;rate=48000;channels=2:DLNA.ORG_PN=LPCM";
 const ENVELOPE: &str = "http://schemas.xmlsoap.org/soap/envelope/";
 const ENCODING: &str = "http://schemas.xmlsoap.org/soap/encoding/";
 
@@ -79,6 +83,8 @@ pub struct Av {
     /// Every action asked, in order.
     pub actions: Vec<String>,
     pub fetches: Vec<Fetch>,
+    /// GetProtocolInfo's Sink.
+    pub sink: String,
 }
 
 impl Av {
@@ -129,6 +135,7 @@ impl FakeRenderer {
             muted: false,
             actions: Vec::new(),
             fetches: Vec::new(),
+            sink: TV_SINK.into(),
         }));
         let (desc, a) = (DESCRIPTION.replace("{UDN}", &udn), av.clone());
         tokio::spawn(async move {
@@ -236,6 +243,9 @@ async fn serve(s: tokio::net::TcpStream, desc: &str, av: &Mutex<Av>) -> std::io:
             ("POST", "/upnp/control/RenderingControl1") => {
                 soap(&h, &String::from_utf8_lossy(&body), RC, av).await
             }
+            ("POST", "/upnp/control/ConnectionManager1") => {
+                soap(&h, &String::from_utf8_lossy(&body), CM, av).await
+            }
             _ => (404, "text/plain", String::new()),
         };
         let head = format!(
@@ -272,6 +282,7 @@ fn arguments(action: &str) -> Option<&'static [&'static str]> {
         "GetVolume" | "GetMute" => &["InstanceID", "Channel"],
         "SetVolume" => &["InstanceID", "Channel", "DesiredVolume"],
         "SetMute" => &["InstanceID", "Channel", "DesiredMute"],
+        "GetProtocolInfo" => &[],
         _ => return None,
     })
 }
@@ -316,7 +327,7 @@ async fn soap(
         at += i;
         args.insert(*name, xml::text(&inner[at..], name).unwrap_or_default());
     }
-    if args["InstanceID"] != "0" {
+    if args.get("InstanceID").is_some_and(|i| i != "0") {
         return fault((718, "Invalid InstanceID"));
     }
     let result = act(&action, &args, av).await;
@@ -345,6 +356,12 @@ async fn act(
     av: &Mutex<Av>,
 ) -> Result<Vec<(&'static str, String)>, Fault> {
     av.lock().unwrap().actions.push(action.to_string());
+    if action == "GetProtocolInfo" {
+        return Ok(vec![
+            ("Source", String::new()),
+            ("Sink", av.lock().unwrap().sink.clone()),
+        ]);
+    }
     if action == "SetAVTransportURI" {
         let uri = args["CurrentURI"].clone();
         let meta = args["CurrentURIMetaData"].clone();

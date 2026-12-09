@@ -53,6 +53,8 @@ pub enum Item {
         headers: Vec<(String, String)>,
         through: Option<String>,
     },
+    /// This computer's sound as it is captured (tv/live.rs): each fetch gets it from then on, without an end.
+    Live(Arc<crate::tv::live::Live>),
 }
 
 #[derive(Clone, Debug)]
@@ -190,6 +192,7 @@ impl Server {
                     .map_err(|e| e.to_string())
             }
             Item::RelayFolder { .. } => Err("a folder is no picture".into()),
+            Item::Live(_) => Err("a live stream has no end to read to".into()),
         }
     }
 
@@ -224,6 +227,11 @@ impl Server {
             .lock()
             .unwrap()
             .retain(|_, e| e.client != client);
+    }
+
+    /// `token` is no longer served (a live stream that ended).
+    pub fn unshare(&self, token: &str) {
+        self.shared.lock().unwrap().remove(token);
     }
 
     /// Whether `token` is still served (a stop forgets a receiver's links).
@@ -290,6 +298,7 @@ impl Server {
                     true
                 }
                 Item::File(p) => send_file(&mut wr, p, &entry.mime, &req, &extra).await?,
+                Item::Live(l) => send_live(&mut wr, l, &req).await?,
                 Item::Relay {
                     url,
                     headers,
@@ -455,6 +464,56 @@ impl Server {
         }
         Ok(!chunked)
     }
+}
+
+/// A live stream (tv/live.rs): its type and DLNA's live headers, no length, then the sound from now on until the
+/// fetch goes away or the stream ends. A request for a later byte than the first is answered 416: nothing of it is
+/// kept. The connection ends with it.
+async fn send_live(
+    wr: &mut tokio::net::tcp::OwnedWriteHalf,
+    live: &Arc<crate::tv::live::Live>,
+    req: &Request,
+) -> io::Result<bool> {
+    let from_start = req.range.as_deref().is_none_or(|r| {
+        r.trim()
+            .strip_prefix("bytes=")
+            .is_some_and(|x| x.trim().starts_with("0-"))
+    });
+    if !from_start {
+        respond(wr, 416, &[("Content-Range", "bytes */*")], b"").await?;
+        return Ok(false);
+    }
+    let mut head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nCache-Control: no-cache, no-store\r\nAccept-Ranges: none\r\n\
+         Connection: close\r\n",
+        live.format.mime
+    );
+    if req.dlna_features {
+        head.push_str(&format!(
+            "contentFeatures.dlna.org: {}\r\n",
+            live.format.dlna_features()
+        ));
+    }
+    head.push_str(&format!(
+        "transferMode.dlna.org: {}\r\n",
+        req.transfer_mode.as_deref().unwrap_or("Streaming")
+    ));
+    if req.origin {
+        head.push_str("Access-Control-Allow-Origin: *\r\n");
+    }
+    head.push_str("\r\n");
+    wr.write_all(head.as_bytes()).await?;
+    if req.head {
+        return Ok(false);
+    }
+    let mut l = live.listen();
+    if !l.head.is_empty() {
+        wr.write_all(&l.head).await?;
+    }
+    while let Some(b) = l.next().await {
+        wr.write_all(&b).await?;
+    }
+    Ok(false)
 }
 
 /// How a relayed link is fetched: with the page's headers, by luchd or through the browser's gateway.

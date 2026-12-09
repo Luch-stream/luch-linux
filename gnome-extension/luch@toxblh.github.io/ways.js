@@ -150,8 +150,8 @@ export const WAYS = {
                 "ru": "DLNA"
             },
             "line": {
-                "en": "Almost any smart TV: videos and photos only; the screen comes seconds late",
-                "ru": "Почти любой умный ТВ: только видео и фото; экран — с опозданием в секунды"
+                "en": "Almost any smart TV and many speakers: videos, photos and this computer's sound; seconds late",
+                "ru": "Почти любой умный ТВ и многие колонки: видео, фото и звук этого компьютера; с опозданием в секунды"
             },
             "screen_ms": [
                 1000,
@@ -162,7 +162,8 @@ export const WAYS = {
                 "photo",
                 "doc",
                 "volume",
-                "subs"
+                "subs",
+                "audio"
             ],
             "color": "#A0662B"
         }

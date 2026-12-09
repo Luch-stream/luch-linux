@@ -651,6 +651,31 @@ pub async fn play(
     d: &Device,
     m: Media,
 ) -> Result<(Session, mpsc::UnboundedReceiver<Value>), String> {
+    play_with(d, m, false).await
+}
+
+/// The LOAD of this computer's sound as a live stream (tv/live.rs): a LIVE stream of music, with no duration.
+pub fn load_live(m: &Media, session: &str) -> Value {
+    let mut v = load(m, session);
+    v["media"]["streamType"] = json!("LIVE");
+    v["media"]["metadata"]["metadataType"] = json!(3);
+    v
+}
+
+/// Launches the Default Media Receiver on `d` (a speaker group, a speaker) and plays this computer's sound from
+/// the live stream `m` links to; returns once it plays or buffers.
+pub async fn play_live(
+    d: &Device,
+    m: Media,
+) -> Result<(Session, mpsc::UnboundedReceiver<Value>), String> {
+    play_with(d, m, true).await
+}
+
+async fn play_with(
+    d: &Device,
+    m: Media,
+    live: bool,
+) -> Result<(Session, mpsc::UnboundedReceiver<Value>), String> {
     let Launched {
         mut ch,
         app_session,
@@ -658,10 +683,12 @@ pub async fn play(
         volume,
     } = launch(d, DEFAULT_MEDIA_RECEIVER, json!({})).await?;
     let io = |e: io::Error| e.to_string();
-    let id = ch
-        .request(&transport, NS_MEDIA, load(&m, &app_session))
-        .await
-        .map_err(io)?;
+    let ask = if live {
+        load_live(&m, &app_session)
+    } else {
+        load(&m, &app_session)
+    };
+    let id = ch.request(&transport, NS_MEDIA, ask).await.map_err(io)?;
     let first = ch.answer(id, Duration::from_secs(30)).await?;
     if first["type"] != "MEDIA_STATUS" {
         return Err(format!(

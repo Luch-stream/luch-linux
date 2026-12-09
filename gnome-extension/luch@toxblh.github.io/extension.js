@@ -105,6 +105,8 @@ const T = RU ? {
     turnOn: 'Включить…',
     waking: name => `Включаю ${name}…`,
     audio: 'Только звук (как колонка)',
+    audioLate: n => `Играть звук этого компьютера (отстаёт примерно на ${n} с)`,
+    speakers: 'Колонки',
     sendFile: 'Показать файл…',
     stopCast: 'Убрать файл с экрана ТВ',
     turnOff: 'Выключить ТВ',
@@ -193,6 +195,8 @@ const T = RU ? {
     turnOn: 'Turn on…',
     waking: name => `Turning on ${name}…`,
     audio: 'Sound only (as a speaker)',
+    audioLate: n => `Play this computer\u2019s sound (about ${n} s behind)`,
+    speakers: 'Speakers',
     sendFile: 'Show a file…',
     stopCast: 'Stop showing the file',
     turnOff: 'Turn the TV off',
@@ -1030,7 +1034,12 @@ class LuchToggle extends QuickMenuToggle {
             if (offers.length === 0 && !note && !this._finding && this._rows.length === 0)
                 this._section.addAction(T.direct, () => this._connectDirectly('', null));
         }
-        for (const [id, name, model, , , , connected, isMirroring] of this._rows) {
+        // TVs, then the speakers under their own heading.
+        const {tvs, speakers} = Rows.speakersLast(this._rows, id => this._devices.get(id)?.screen === false);
+        for (const r of [...tvs, ...speakers]) {
+            const [id, name, model, , , , connected, isMirroring] = r;
+            if (r === speakers[0])
+                this._section.addMenuItem(new PopupMenu.PopupSeparatorMenuItem(T.speakers));
             // One line per TV: a click shows the screen the way last picked for it (or stops what is shown), the
             // arrow at its end opens the rest under it.
             const view = this._view(id);
@@ -1043,7 +1052,7 @@ class LuchToggle extends QuickMenuToggle {
             WaysMenu.addBadges(row, view);
             const tv = {
                 canMirror: canMirror(id), airplay: isAirPlay(id), miracast: isMiracast(id),
-                screen: this._devices.get(id)?.screen, mirroring: isMirroring, inGroup: inGroup(id),
+                screen: this._devices.get(id)?.screen, canAudio: this._devices.get(id)?.can?.includes('audio') ?? false, mirroring: isMirroring, inGroup: inGroup(id),
                 groupCandidate: !isMirroring && group && Group.candidates([[id]]).length > 0,
             };
             const add = (label, fn) => row.options.addAction(label, this._guarded(id, name, fn));
@@ -1061,14 +1070,17 @@ class LuchToggle extends QuickMenuToggle {
                 else
                     row.toggle();
             });
-            row.hint = what.do === 'mirror' ? SOURCE_WORDS[what.source] : null;
+            // Sound that plays seconds late says so (a Cast group, a DLNA speaker: luchd's `sound_ms`).
+            const words = source => source === 'audio'
+                ? Rows.soundWords(T.audio, this._devices.get(id)?.sound_ms, T.audioLate) : SOURCE_WORDS[source];
+            row.hint = what.do === 'mirror' ? words(what.source) : null;
 
             // Under the arrow: the ways of showing (the click's one marked; picking one shows and keeps it), then
             // files, the TV itself, the ways to it.
             if (!isMirroring && !tv.groupCandidate) {
                 const preferred = Rows.preferred(tv, this._picked.get(id));
                 for (const source of Rows.sources(tv)) {
-                    const item = new PopupMenu.PopupMenuItem(SOURCE_WORDS[source]);
+                    const item = new PopupMenu.PopupMenuItem(words(source));
                     item.setOrnament(source === preferred ? PopupMenu.Ornament.DOT : PopupMenu.Ornament.NONE);
                     item.connect('activate', () => {
                         this._picked.set(id, source);

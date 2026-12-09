@@ -852,6 +852,35 @@ impl Luch {
                         .tvs
                         .device(&w.id)
                         .ok_or_else(|| fdo::Error::Failed("the TV went away".into()))?;
+                    // A speaker group plays only what it fetches: the sound as a live stream. A speaker plays it
+                    // through Cast Streaming's audio app (a fraction of a second behind), else the same way.
+                    if let tv::Control::CastSpeaker { group } = d.control {
+                        let live = |d| {
+                            start_live_sound(
+                                &self.st, conn, &self.tvs, &self.http, &row, d, &self.host,
+                            )
+                        };
+                        if group {
+                            return live(d).await;
+                        }
+                        return match start_cast_mirror(
+                            &self.st,
+                            conn,
+                            &self.tvs,
+                            &row,
+                            d.clone(),
+                            &source,
+                            (width, height),
+                        )
+                        .await
+                        {
+                            Err(fdo::Error::Failed(e)) if !e.starts_with("already") => {
+                                eprintln!("[luchd] {}: no Cast Streaming ({e}): sound as a live stream", d.name);
+                                live(d).await
+                            }
+                            r => r,
+                        };
+                    }
                     return start_cast_mirror(
                         &self.st,
                         conn,
@@ -913,6 +942,17 @@ impl Luch {
                         (width, height),
                         true,
                         cast,
+                    )
+                    .await;
+                }
+                // This computer's sound as a live stream the renderer fetches (tv/live.rs).
+                Some(w) if w.kind == tv::Kind::Dlna && need == "audio" => {
+                    let d = self
+                        .tvs
+                        .device(&w.id)
+                        .ok_or_else(|| fdo::Error::Failed("the TV went away".into()))?;
+                    return start_live_sound(
+                        &self.st, conn, &self.tvs, &self.http, &row, d, &self.host,
                     )
                     .await;
                 }
@@ -4272,8 +4312,26 @@ async fn quiet_session(conn: &Connection) -> quiet::Session {
 /// Serves cast files, relayed links and covers to receivers; started when first needed.
 static FILES: tokio::sync::OnceCell<cast::Server> = tokio::sync::OnceCell::const_new();
 
+#[cfg(not(test))]
 async fn files() -> io::Result<&'static cast::Server> {
     FILES.get_or_try_init(cast::Server::start).await
+}
+
+/// In the tests every test has a runtime of its own, which takes its tasks with it when it ends: the one server
+/// runs on a runtime of its own that lives as long as the tests.
+#[cfg(test)]
+async fn files() -> io::Result<&'static cast::Server> {
+    FILES
+        .get_or_try_init(|| async {
+            let (tx, rx) = oneshot::channel();
+            std::thread::spawn(move || {
+                let rt = tokio::runtime::Runtime::new().expect("a runtime");
+                let _ = tx.send(rt.block_on(cast::Server::start()));
+                rt.block_on(std::future::pending::<()>());
+            });
+            rx.await.map_err(io::Error::other)?
+        })
+        .await
 }
 
 /// The cover's token per (receiver, cover): the same link while the cover stays.
@@ -4933,6 +4991,166 @@ async fn start_cast_mirror(
         stats,
     ));
     Ok(())
+}
+
+/// This computer's sound to a speaker that plays only what it fetches (tv/live.rs): a Cast speaker group (or a
+/// speaker without Cast Streaming) through the Default Media Receiver, a DLNA renderer through SetAVTransportURI.
+/// The capture runs as a sound-only session whose frames go into the live stream; the speaker is then told to
+/// play its link. Its volume is the speaker's own (`SetVolume` on the row); StopMirror stops both, and the speaker
+/// stopped on its own side (or taken by another app) ends the session. It plays seconds behind (`tv::sound_ms`).
+async fn start_live_sound(
+    st: &Shared,
+    conn: &Connection,
+    tvs: &Arc<tv::Tvs>,
+    http: &reqwest::Client,
+    row: &str,
+    d: tv::Device,
+    host: &str,
+) -> fdo::Result<()> {
+    use tv::live;
+    if st.lock().await.mirrors.contains_key(row) {
+        return Err(fdo::Error::Failed(format!("already mirroring to {row}")));
+    }
+    let aac_ok = tv::cast_stream::aac::available();
+    let format = match &d.control {
+        tv::Control::Dlna { sink, .. } => live::for_dlna(sink, aac_ok)
+            .map_err(|e| fdo::Error::NotSupported(format!("{}: {e}", d.name)))?,
+        _ => live::for_cast(aac_ok),
+    };
+    luch_proto::crash::private(&d.name);
+    let stream = live::Live::new(format.clone()).map_err(fdo::Error::Failed)?;
+    let srv = files()
+        .await
+        .map_err(|e| fdo::Error::Failed(format!("cannot serve the sound: {e}")))?;
+    let me = tv::local_for(d.address)
+        .map_err(|e| fdo::Error::Failed(format!("no way to {}: {e}", d.address)))?;
+    let token = srv.share(cast::Item::Live(stream.clone()), d.address, &format.mime);
+    let media = tv::Media {
+        url: srv.url(me, &token, format.file()),
+        mime: format.mime.clone(),
+        title: format!("{host}: sound"),
+        ours: true,
+        ..Default::default()
+    };
+    let (left, _) = mpsc::unbounded_channel();
+    let target = mirror::Target {
+        name: d.name.clone(),
+        welcome: Value::Null,
+        address: v4(d.address),
+        ifname: tv::ifname_of(&d).unwrap_or_default(),
+        source: ashpd::desktop::screencast::SourceType::MONITOR,
+        size: display::Size {
+            width: 0,
+            height: 0,
+        },
+        kms: false,
+        codec: p::session::AVC,
+        shows: Vec::new(),
+        sizes: None,
+        niri_virtual: false,
+        mirror169: false,
+        ws: None,
+        cast: None,
+        sink: Some(mirror::Sink {
+            media: stream.clone(),
+            profile: None,
+        }),
+        kbps: 0,
+        audio: Some(json!({"codec": limits::PCM, "rate": 48000, "channels": 2,
+                           "frame_ms": mirror::AUDIO_FRAME_MS})),
+        sound: limits::PCM,
+        red: false,
+        audio_only: true,
+        virtual_scale: 1.0,
+        input: None,
+        id: row.to_string(),
+        group: None,
+        left,
+        tone: mirror::Tone::from_env(),
+    };
+    let (stop_tx, stop_rx) = mpsc::channel(4);
+    let stats = mirror::Stats::default();
+    {
+        let mut s = st.lock().await;
+        s.mirrors.insert(row.to_string(), stop_tx.clone());
+        s.stats.insert(row.to_string(), stats.clone());
+        s.sources.insert(row.to_string(), "audio".to_string());
+    }
+    changed(conn).await;
+    // The capture first: the speaker fetches the link as it is told to play, and answers once it has sound.
+    let (cmd_tx, cmd_rx) = mpsc::channel(16);
+    let (ev_tx, events_rx) = broadcast::channel(64);
+    let (tv_tx, tv_rx) = oneshot::channel();
+    tokio::spawn(live::serve(stream.clone(), tv_rx, cmd_rx, ev_tx));
+    {
+        let (st, conn, row, name, token, stop_tx) = (
+            st.clone(),
+            conn.clone(),
+            row.to_string(),
+            d.name.clone(),
+            token.clone(),
+            stop_tx.clone(),
+        );
+        tokio::spawn(async move {
+            #[cfg(not(test))]
+            let res = mirror::run(target, cmd_tx, events_rx, stop_rx, stats.clone()).await;
+            #[cfg(test)]
+            let res = tests::fake_capture(target, cmd_tx, events_rx, stop_rx).await;
+            srv.unshare(&token);
+            {
+                let mut s = st.lock().await;
+                s.last_stats
+                    .insert(row.clone(), stats.lock().unwrap().clone());
+                if s.mirrors
+                    .get(&row)
+                    .is_some_and(|c| c.same_channel(&stop_tx))
+                {
+                    s.mirrors.remove(&row);
+                    s.stats.remove(&row);
+                    s.sources.remove(&row);
+                }
+            }
+            changed(&conn).await;
+            match res {
+                Ok(why) => eprintln!("[luchd] {name}: sound ended ({why})"),
+                Err(e) => {
+                    eprintln!("[luchd] {name}: sound failed: {e}");
+                    if !e.is_outcome() {
+                        luch_proto::crash::error("session", &format!("live sound failed: {e}"));
+                    }
+                    mirror_failed(&conn, &row, e.text()).await;
+                }
+            }
+        });
+    }
+    let played = match &d.control {
+        tv::Control::Dlna { .. } => tv::dlna::play_live(&d, media, &format, http).await,
+        _ => tv::castv2::play_live(&d, media).await,
+    };
+    match played {
+        Ok((session, mut states)) => {
+            eprintln!(
+                "[luchd] {} plays this computer's sound ({}, about {} s behind)",
+                d.name,
+                format.mime,
+                match d.kind {
+                    tv::Kind::Dlna => tv::live::DLNA_MS,
+                    _ => tv::live::CAST_HTTP_MS,
+                } / 1000
+            );
+            // Its volume and its end go through the session, as a cast's do.
+            tvs.start(row, session.clone()).await;
+            tokio::spawn(async move { while states.recv().await.is_some() {} });
+            let _ = tv_tx.send(session);
+            Ok(())
+        }
+        Err(e) => {
+            // The capture stops as a person's stop: the call's error says why.
+            let _ = stop_tx.send(mirror::Ctl::Stop).await;
+            drop(tv_tx);
+            Err(fdo::Error::Failed(format!("{}: {e}", d.name)))
+        }
+    }
 }
 
 // ---------- AirPlay (airplay/) ----------
@@ -7959,7 +8177,8 @@ mod tests {
         use crate::mirror::{Cmd, Ctl};
         use serde_json::json;
         *CAPTURED.lock().unwrap() = Some((t.source, t.size));
-        let media = t.sink.expect("a Miracast sink's media").media;
+        let audio_only = t.audio_only;
+        let media = t.sink.expect("a sink's media").media;
         cmd.send(Cmd::Send(json!({"t": "start"})))
             .await
             .map_err(|e| e.to_string())?;
@@ -7978,6 +8197,13 @@ mod tests {
                     _ => {}
                 },
                 _ = tick.tick() => {
+                    if audio_only {
+                        // 16.7 ms of PCM: 48 kHz stereo, 16-bit, a ramp to tell the frames apart.
+                        let pcm: Vec<u8> = (0..800u32 * 4).map(|i| (i as u64 + frame) as u8).collect();
+                        media.audio(&pcm, 1_000_000 + frame * 16_667);
+                        frame += 1;
+                        continue;
+                    }
                     let idr = frame.is_multiple_of(60);
                     media.video(&crate::tv::wfd::tests::au(idr, 400), idr, 1_000_000 + frame * 16_667);
                     frame += 1;

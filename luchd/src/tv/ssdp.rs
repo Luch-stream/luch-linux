@@ -15,6 +15,7 @@ pub const GROUP: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(239, 255, 255, 2
 pub const RENDERER: &str = "urn:schemas-upnp-org:device:MediaRenderer:1";
 const AV_TRANSPORT: &str = "urn:schemas-upnp-org:service:AVTransport:";
 const RENDERING: &str = "urn:schemas-upnp-org:service:RenderingControl:";
+const CONNECTION: &str = "urn:schemas-upnp-org:service:ConnectionManager:";
 const MAX_DESCRIPTION: usize = 256 * 1024;
 
 /// Where to search and how far: the real group with the TTL the spec asks for (2), or, in tests, TTL 0 (the packet
@@ -125,7 +126,41 @@ pub async fn describe(http: &reqwest::Client, location: &str) -> Result<Option<D
     if body.len() > MAX_DESCRIPTION {
         return Err(format!("{location}: description too long"));
     }
-    Ok(device(location, &String::from_utf8_lossy(&body)))
+    let desc = String::from_utf8_lossy(&body);
+    let Some(mut d) = device(location, &desc) else {
+        return Ok(None);
+    };
+    // What it plays: the format of this computer's sound for it, and whether it is a speaker (tv/live.rs). A
+    // renderer that does not say is taken as it was before.
+    if let (Some((url, ty)), Control::Dlna { sink, .. }) =
+        (connection_manager(location, &desc), &mut d.control)
+    {
+        let soap = super::dlna::Soap::new(http, &url, &ty);
+        if let Ok(r) = soap.call("GetProtocolInfo", &[]).await {
+            *sink = xml::text(&r, "Sink")
+                .map(|t| {
+                    t.split(',')
+                        .map(|p| p.trim().to_string())
+                        .filter(|p| !p.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+        }
+    }
+    Ok(Some(d))
+}
+
+/// The ConnectionManager's control URL (absolute) and service type, when the description has one.
+fn connection_manager(location: &str, desc: &str) -> Option<(String, String)> {
+    let base = xml::text(desc, "URLBase")
+        .filter(|b| b.starts_with("http"))
+        .unwrap_or_else(|| location.to_string());
+    xml::all(desc, "service").into_iter().find_map(|s| {
+        let ty = xml::text(s, "serviceType")?;
+        let url = xml::text(s, "controlURL")?;
+        ty.starts_with(CONNECTION)
+            .then(|| (crate::cast::resolve(&base, &url), ty))
+    })
 }
 
 /// The device a description makes, its control URLs made absolute (against URLBase, else the LOCATION).
@@ -180,6 +215,7 @@ pub fn device(location: &str, desc: &str) -> Option<Device> {
             av_transport,
             av_type,
             rendering,
+            sink: Vec::new(),
         },
     })
 }
