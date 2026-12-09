@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use super::*;
 use crate::schema;
 
-const MESSAGES: [&str; 8] = [
+const MESSAGES: [&str; 9] = [
     "welcome",
     "hello",
     "display",
@@ -17,6 +17,7 @@ const MESSAGES: [&str; 8] = [
     "device",
     "screen_request",
     "screen_answer",
+    "report_started",
 ];
 
 fn protocol() -> PathBuf {
@@ -68,6 +69,7 @@ fn through_type(message: &str, v: &Value) -> Value {
         "device" => DeviceMessage::read(v).to_value(),
         "screen_request" => ScreenRequest::read(v).to_value(),
         "screen_answer" => ScreenAnswer::read(v).to_value(),
+        "report_started" => ReportStarted::read(v).to_value(),
         _ => unreachable!(),
     }
 }
@@ -657,6 +659,12 @@ fn the_other_types_have_every_field_of_their_schemas() {
         name: "Living room TV".into(),
         app: Some("luch-android/0.5.3".into()),
     };
+    let started = ReportStarted {
+        id: "6f1c2a9e-4b7d-4e3a-9c21-0d5e8f7a6b13".into(),
+        name: "Living room TV".into(),
+        report: "0123456789abcdef0123456789abcdef".into(),
+        app: Some("luch-android/0.6.3".into()),
+    };
     let refused = ScreenAnswer {
         answer: "no".into(),
         reason: Some("busy".into()),
@@ -688,6 +696,7 @@ fn the_other_types_have_every_field_of_their_schemas() {
     assert_eq!(both, named, "screen_answer");
     for (m, v) in [
         ("screen_request", request.to_value()),
+        ("report_started", started.to_value()),
         ("device", device.to_value()),
         ("hello", hello.to_value()),
         ("display", display.to_value()),

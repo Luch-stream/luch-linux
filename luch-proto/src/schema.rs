@@ -8,7 +8,7 @@ use serde_json::Value;
 const BASE: &str = "https://luch.altlinux.team/protocol/schema/";
 
 /// The schemas, by message.
-pub const SCHEMAS: [(&str, &str); 9] = [
+pub const SCHEMAS: [(&str, &str); 10] = [
     ("common", include_str!("../protocol/schema/common.json")),
     ("welcome", include_str!("../protocol/schema/welcome.json")),
     ("hello", include_str!("../protocol/schema/hello.json")),
@@ -23,6 +23,10 @@ pub const SCHEMAS: [(&str, &str); 9] = [
     (
         "screen_answer",
         include_str!("../protocol/schema/screen_answer.json"),
+    ),
+    (
+        "report_started",
+        include_str!("../protocol/schema/report_started.json"),
     ),
 ];
 
