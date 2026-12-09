@@ -42,7 +42,7 @@ jobs:
         id: ffmpeg
         with:
           path: ffmpeg-static
-          key: ffmpeg-${{ env.FFMPEG }}-vaapi-nvenc-aac-x264-conv-static-3
+          key: ffmpeg-${{ env.FFMPEG }}-vaapi-nvenc-aac-x264-conv-static-4
 
       - name: FFmpeg, static and minimal
         if: steps.ffmpeg.outputs.cache-hit != 'true'

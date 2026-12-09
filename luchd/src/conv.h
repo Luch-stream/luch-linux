@@ -50,5 +50,7 @@ int luch_conv_seek(LuchConv *c, double start, char *err, size_t en);
 // The piece from where the last one ended (or the seek) to `end`: 0, or 1 when nothing follows it.
 int luch_conv_piece(LuchConv *c, double end, const uint8_t **data, size_t *len, char *err, size_t en);
 void luch_conv_close(LuchConv *c);
+// Threads each decoder and software encoder takes from now on; 0 (the default): as many as suit the machine.
+void luch_conv_threads(int n);
 int luch_conv_has_encoder(const char *name);
 #endif

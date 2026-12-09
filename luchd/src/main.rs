@@ -2412,7 +2412,7 @@ impl Luch {
         let mut msg = base.clone();
         let mut converted = false;
         if let Some(p) = &file {
-            match convert_media(&base, p, &welcome, None, srv, tv, me).await {
+            match convert_media(&base, p, &welcome, None, srv, tv, me, None).await {
                 Ok(Some(m)) => (msg, converted) = (m, true),
                 Ok(None) => {}
                 Err(e) => eprintln!("[luchd] {}: not converted: {e}", p.display()),
@@ -2482,7 +2482,7 @@ impl Luch {
                     .filter(|r| !r.tried)
                     .map(|r| r.tried = true);
                 if again.is_some() {
-                    match convert_media(&base, p, &welcome, Some(codec), srv, tv, me).await {
+                    match convert_media(&base, p, &welcome, Some(codec), srv, tv, me, None).await {
                         Ok(Some(m)) => {
                             msg = m;
                             continue;
@@ -4442,6 +4442,7 @@ async fn conv_tools() -> conv::Tools {
 
 /// `base` (a `media` for the local file `path`) converted for the receiver of `welcome`, or None when it plays the
 /// file as it is; `failed`: the codec it said it cannot decode.
+#[allow(clippy::too_many_arguments)]
 async fn convert_media(
     base: &Value,
     path: &std::path::Path,
@@ -4450,6 +4451,7 @@ async fn convert_media(
     srv: &cast::Server,
     tv: std::net::IpAddr,
     me: std::net::IpAddr,
+    still: Option<(&Shared, &str, u64)>,
 ) -> Result<Option<Value>, String> {
     let tools = conv_tools().await;
     let (p, w) = (path.to_path_buf(), welcome.clone());
@@ -4461,7 +4463,19 @@ async fn convert_media(
         return Ok(None);
     };
     let plan = job.plan.clone();
+    // A retry shares (and so ends the TV's conversion before) only while its cast is still the one on the TV.
+    let guard = match still {
+        Some((st, id, seq)) => {
+            let s = st.lock().await;
+            if s.converts.get(id).map(|x| x.seq) != Some(seq) {
+                return Ok(None);
+            }
+            Some(s)
+        }
+        None => None,
+    };
     let t = srv.share(cast::Item::Conv(job), tv, conv::HLS_MIME);
+    drop(guard);
     let mut m = base.clone();
     m["via"] = json!("sender");
     m["src"] = json!([conv::src(&srv.url(me, &t, "index.m3u8"), &probed, &plan)]);
@@ -4491,7 +4505,18 @@ async fn retry_converted(st: &Shared, id: &str, state: &Value, srv: &cast::Serve
         .as_str()
         .map(str::to_string)
         .unwrap_or_default();
-    match convert_media(&r.base, &r.path, &welcome, Some(codec), srv, r.tv, r.me).await {
+    match convert_media(
+        &r.base,
+        &r.path,
+        &welcome,
+        Some(codec),
+        srv,
+        r.tv,
+        r.me,
+        Some((st, id, r.seq)),
+    )
+    .await
+    {
         Ok(Some(mut m)) => {
             if pos > 0.0 {
                 m["start"] = json!(pos);

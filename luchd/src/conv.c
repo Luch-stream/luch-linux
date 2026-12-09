@@ -267,6 +267,7 @@ typedef struct Lane {
     AVAudioFifo *fifo;
     int64_t next_pts;  // in 1/sample_rate
     int started;
+    double in_t;       // the latest input time read for this lane in the run, seconds
 } Lane;
 
 struct LuchConv {
@@ -284,8 +285,8 @@ struct LuchConv {
     uint8_t *init;
     size_t init_len;
     double tol;        // how far before a boundary a copied keyframe still starts the next piece
-    double read_t;     // the latest time read from either lane since the run began, seconds
     int failed;        // a write of this piece failed
+    double last_end;   // where the run's previous piece ended, seconds (-inf before its first)
 };
 
 // How far before a boundary a packet (other than a copied keyframe) already belongs to the next piece: the same
@@ -294,8 +295,8 @@ struct LuchConv {
 // How far before a run's start the input is sought: a container that seeks by decoding time (MPEG-TS) lands a
 // packet or two past where asked, after the keyframe the run starts at.
 #define SEEK_BACK 2.0
-// How far past a boundary the other lane may run while one has nothing for the next piece (its stream ended, or a
-// gap): then that one holds nothing more back.
+// How far past a boundary the other lane's output may run while one, whose input has not reached the boundary, has
+// nothing for the next piece (its stream ended, or a gap): then that one holds nothing more back.
 #define LANE_AHEAD 3.0
 
 // avio's write callback took a non-const buffer before FFmpeg 7.
@@ -339,6 +340,10 @@ static void drop_all(Lane *l) {
     l->tail = NULL;
 }
 
+// Threads each decoder and software encoder takes; 0: as many as suit the machine.
+static int threads = 0;
+void luch_conv_threads(int n) { threads = n; }
+
 static int is_hw(const char *enc) { return strstr(enc, "_vaapi") != NULL; }
 
 static int open_video_encoder(LuchConv *c, char *err, size_t en) {
@@ -359,6 +364,7 @@ static int open_video_encoder(LuchConv *c, char *err, size_t en) {
     e->rc_buffer_size = (int)(e->bit_rate * 2);
     e->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
     e->sample_aspect_ratio = (AVRational){1, 1};
+    e->thread_count = threads;
     // 8 bits out is SDR BT.709; 10 keeps the source's colour (HDR on a screen that shows it).
     if (g->bits > 8) {
         AVCodecParameters *p = c->v.ist->codecpar;
@@ -427,7 +433,7 @@ static int open_decoder(AVStream *st, AVCodecContext **out, char *err, size_t en
     AVCodecContext *x = avcodec_alloc_context3(d);
     avcodec_parameters_to_context(x, st->codecpar);
     x->pkt_timebase = st->time_base;
-    x->thread_count = 0;
+    x->thread_count = threads;
     int r = avcodec_open2(x, d, NULL);
     if (r < 0) { avcodec_free_context(&x); say(err, en, "decoder", r); return r; }
     *out = x;
@@ -515,12 +521,52 @@ static size_t split_init(LuchConv *c) {
         if (!memcmp(c->buf + at + 4, "moof", 4) || size < 8 || at + size > c->len) break;
         at += size;
     }
-    if (at && !c->init) {
+    // The init piece only when a fragment follows it: a muxer that could not write one has written no init.
+    if (at && !c->init && at + 8 <= c->len && !memcmp(c->buf + at + 4, "moof", 4)) {
         c->init = malloc(at);
         memcpy(c->init, c->buf, at);
         c->init_len = at;
     }
     return at;
+}
+
+// The time of the first (or, `last`, the latest) packet of lane `l` from where the input stands, reading at most `n`
+// packets; NAN when none.
+static double lane_time(LuchConv *c, Lane *l, int n, int last) {
+    double t = NAN;
+    while (n-- > 0 && av_read_frame(c->ic, c->pkt) >= 0) {
+        if (c->pkt->stream_index == l->in) {
+            int64_t ts = c->pkt->pts != AV_NOPTS_VALUE ? c->pkt->pts : c->pkt->dts;
+            if (ts != AV_NOPTS_VALUE) {
+                double x = ts * av_q2d(l->ist->time_base) - c->origin;
+                if (!last) { av_packet_unref(c->pkt); return x; }
+                if (isnan(t) || x > t) t = x;
+            }
+        }
+        av_packet_unref(c->pkt);
+    }
+    return t;
+}
+
+// The sound runs from the picture's start to near the file's end (within two pieces): read from the file, as
+// containers say little of each stream's own start and length (Matroska: nothing). Leaves the input at its start.
+static int sound_covers(LuchConv *c) {
+    int ok = 1;
+    av_seek_frame(c->ic, -1, 0, AVSEEK_FLAG_BACKWARD);
+    double v0 = lane_time(c, &c->v, 1000, 0);
+    av_seek_frame(c->ic, -1, 0, AVSEEK_FLAG_BACKWARD);
+    double a0 = lane_time(c, &c->a, 4000, 0);
+    if (isnan(a0) || (!isnan(v0) && a0 - v0 > 0.5)) ok = 0;
+    double total = c->ic->duration > 0 ? c->ic->duration / (double)AV_TIME_BASE : 0;
+    if (ok && total > 4 * c->cfg.seg) {
+        int64_t ts = (int64_t)((total - 2 * c->cfg.seg + c->origin) * AV_TIME_BASE);
+        if (avformat_seek_file(c->ic, -1, INT64_MIN, ts, ts, 0) >= 0) {
+            double a1 = lane_time(c, &c->a, 1 << 20, 1);
+            if (isnan(a1) || a1 < total - 2 * c->cfg.seg) ok = 0;
+        }
+    }
+    av_seek_frame(c->ic, -1, 0, AVSEEK_FLAG_BACKWARD);
+    return ok;
 }
 
 LuchConv *luch_conv_open(const char *path, const LuchConvCfg *cfg, char *err, size_t en) {
@@ -530,7 +576,7 @@ LuchConv *luch_conv_open(const char *path, const LuchConvCfg *cfg, char *err, si
     c->cfg = *cfg;
     if (c->cfg.seg <= 0) c->cfg.seg = 4;
     c->v.in = c->a.in = -1;
-    c->read_t = -1e9;
+    c->v.in_t = c->a.in_t = c->last_end = -1e9;
     c->pkt = av_packet_alloc();
     c->frame = av_frame_alloc();
     if (open_input(&c->ic, path, err, en) < 0) goto fail;
@@ -556,6 +602,15 @@ LuchConv *luch_conv_open(const char *path, const LuchConvCfg *cfg, char *err, si
         snprintf(c->cfg.aenc, sizeof c->cfg.aenc, "aac");
         c->cfg.ch = ch > 2 ? 6 : 2;
         c->cfg.akbps = ch > 2 ? 384 : 192;
+    }
+    // A copied AC-3 or E-AC-3 track has its description written from its first packet: a run whose first piece has
+    // none (sound that starts late, or ends early and is sought past) could write no init. Such a track goes as AAC.
+    if (c->a.in >= 0 && !c->cfg.aenc[0] && c->v.in >= 0 &&
+        (c->a.ist->codecpar->codec_id == AV_CODEC_ID_AC3 || c->a.ist->codecpar->codec_id == AV_CODEC_ID_EAC3) &&
+        !sound_covers(c)) {
+        snprintf(c->cfg.aenc, sizeof c->cfg.aenc, "aac");
+        c->cfg.ch = 2;
+        c->cfg.akbps = 192;
     }
     cfg = &c->cfg;
     if (c->v.in >= 0 && cfg->venc[0]) {
@@ -614,7 +669,7 @@ int luch_conv_seek(LuchConv *c, double start, char *err, size_t en) {
     }
     int r = open_muxer(c, err, en);
     if (r < 0) return r;
-    c->read_t = -1e9;
+    c->v.in_t = c->a.in_t = c->last_end = -1e9;
     if (start <= 0) {
         r = av_seek_frame(c->ic, -1, 0, AVSEEK_FLAG_BACKWARD);
         if (r < 0) r = avformat_seek_file(c->ic, -1, INT64_MIN, 0, 0, 0);
@@ -758,7 +813,7 @@ static void pump(LuchConv *c) {
         int64_t rt = c->pkt->dts != AV_NOPTS_VALUE ? c->pkt->dts : c->pkt->pts;
         if (rt != AV_NOPTS_VALUE) {
             double t = rt * av_q2d(l->ist->time_base) - c->origin;
-            if (t > c->read_t) c->read_t = t;
+            if (t > l->in_t) l->in_t = t;
         }
         if (l->dec) {
             decode(c, l, c->pkt);
@@ -804,9 +859,15 @@ int luch_conv_piece(LuchConv *c, double end, const uint8_t **data, size_t *len, 
             if (l->in < 0 || l->done) continue;
             int found;
             count_before(c, l, end, &found);
-            // A lane with nothing past the boundary yet while the input was read well past it (its stream ended
-            // early, or has a gap) holds nothing back: the rest is not read into memory waiting for it.
-            if (!found && c->read_t < end + LANE_AHEAD) ready = 0;
+            // A lane with nothing past the boundary whose own input has not reached it either, while the other lane's
+            // output is well past it (its stream ended early, or has a gap), holds nothing back: the rest is not read
+            // into memory waiting for it. A lane whose input is past the boundary still has it inside its decoder
+            // or encoder, and is read on.
+            if (!found) {
+                Lane *o = lanes[1 - i];
+                int starved = l->in_t < end && o->in >= 0 && o->tail && o->tail->t >= end + LANE_AHEAD;
+                if (!starved) ready = 0;
+            }
         }
         if (ready || c->eof) break;
         pump(c);
@@ -817,6 +878,18 @@ int luch_conv_piece(LuchConv *c, double end, const uint8_t **data, size_t *len, 
         int found;
         left[i] = lanes[i]->in < 0 ? 0 : count_before(c, lanes[i], end, &found);
     }
+    // Sound that comes late (MPEG-TS hands over a stream's last packets only at its end) and belongs to a piece
+    // already made is dropped, not put into this one.
+    if (c->last_end > -1e8)
+        while (c->a.head && left[1] > 0 && c->a.head->t < c->last_end - EDGE) {
+            Out *o = c->a.head;
+            c->a.head = o->next;
+            if (!c->a.head) c->a.tail = NULL;
+            left[1]--;
+            av_packet_free(&o->pkt);
+            free(o);
+        }
+    c->last_end = end;
     c->len = 0;
     c->failed = 0;
     int wrote = 0;
@@ -851,13 +924,14 @@ int luch_conv_piece(LuchConv *c, double end, const uint8_t **data, size_t *len, 
         free(o);
     }
     if (wrote) {
-        av_write_frame(c->oc, NULL);  // the fragment: moof + mdat
+        int r = av_write_frame(c->oc, NULL);  // the fragment: moof + mdat
         avio_flush(c->oc->pb);
         // A run's first flush writes only ftyp and moov (delay_moov); its packets go with the next.
-        if (split_init(c) == c->len) {
-            av_write_frame(c->oc, NULL);
+        if (r >= 0 && split_init(c) == c->len) {
+            r = av_write_frame(c->oc, NULL);
             avio_flush(c->oc->pb);
         }
+        if (r < 0) { say(err, en, "fragment", r); return -1; }
     }
     size_t from = split_init(c);
     *data = c->buf + from;

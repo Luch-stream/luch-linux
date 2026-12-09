@@ -103,6 +103,8 @@ extern "C" {
     ) -> c_int;
     fn luch_conv_close(c: *mut CConv);
     fn luch_conv_has_encoder(name: *const c_char) -> c_int;
+    #[cfg(test)]
+    fn luch_conv_threads(n: c_int);
 }
 
 fn text(b: &[c_char]) -> String {
@@ -571,10 +573,17 @@ fn work(conv: Conv, shared: Arc<(Mutex<State>, Condvar)>, starts: Vec<f64>, dur:
         }
         s.pieces.insert(i, Arc::new(bytes));
         // Keep the pieces around the one asked last, by count and by size (a remux of a high-rate film is tens of
-        // megabytes a piece); never the one just made.
+        // megabytes a piece): never the one just made nor those from the one asked to AHEAD past it (they would be
+        // made again at once), and the ones behind it first.
         let asked = s.asked.unwrap_or(i);
-        let mut far: Vec<usize> = s.pieces.keys().copied().filter(|k| *k != i).collect();
-        far.sort_by_key(|k| std::cmp::Reverse((*k as i64 - asked as i64).abs()));
+        let keep = |k: usize| k == i || (asked..=asked + AHEAD).contains(&k);
+        let mut far: Vec<usize> = s.pieces.keys().copied().filter(|k| !keep(*k)).collect();
+        far.sort_by_key(|k| {
+            (
+                *k > asked,
+                std::cmp::Reverse((*k as i64 - asked as i64).abs()),
+            )
+        });
         let mut bytes: usize = s.pieces.values().map(|p| p.len()).sum();
         for k in far {
             if s.pieces.len() <= KEEP && bytes <= KEEP_BYTES {
@@ -682,6 +691,9 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr};
 
     fn media(name: &str) -> std::path::PathBuf {
+        // One thread a codec: the rest of luchd's tests (timing ones among them) run beside these.
+        // SAFETY: sets a plain int the converters read when they open.
+        unsafe { luch_conv_threads(1) };
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/media")
             .join(name)
@@ -907,6 +919,32 @@ mod tests {
         );
         for (i, p) in pieces.iter().enumerate() {
             assert!(mdat(p).len() > 1000, "piece {i}");
+        }
+    }
+
+    /// AC-3 that starts late (here at 5 s of 9): an MP4 describes a copied AC-3 track from its first packet, which a
+    /// run from the start has none of; it goes as AAC, and every piece is made, in order or after a seek.
+    #[tokio::test]
+    async fn ac3_that_starts_late_goes_as_aac() {
+        let mut tv = plain_tv();
+        tv["media_types"] = json!(["video/mp4", HLS]);
+        tv["hw"]["play"]["audio"][AC3] = json!({"by": "passthrough"});
+        let tools = Tools::default();
+        for order in [vec![0, 1], vec![1, 0]] {
+            let (job, _) = prepare(&media("clip-ac3-late.mkv"), &tv, 0, None, &tools)
+                .unwrap()
+                .unwrap();
+            assert_eq!(job.plan.way, Way::Remux);
+            let n = job.pieces();
+            let mut all: Vec<usize> = order.clone();
+            all.extend(2..n);
+            let (back, pieces, _) = fetch_all(job, &all).await;
+            assert_eq!(
+                back.probe.a.first().map(|a| a.codec.as_str()),
+                Some(AAC),
+                "{order:?}"
+            );
+            assert!(pieces.iter().all(|p| !mdat(p).is_empty()), "{order:?}");
         }
     }
 

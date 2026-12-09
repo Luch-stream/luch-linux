@@ -650,6 +650,16 @@ mod tests {
         );
     }
 
+    /// A hw.play.audio entry whose way is not the protocol's is none, as the typed welcome reads it.
+    #[test]
+    fn a_sound_way_not_the_protocols_is_none() {
+        let mut tv = tv_4k();
+        tv["hw"]["play"]["audio"]["audio/vnd.dts"] = json!({"by": "software"});
+        assert!(!sound_plays(&tv, "audio/vnd.dts"));
+        tv["hw"]["play"]["audio"]["audio/vnd.dts"] = json!({"by": "ext"});
+        assert!(sound_plays(&tv, "audio/vnd.dts"));
+    }
+
     /// A receiver whose player takes no HLS (or says nothing of what it takes) gets the file as it is.
     #[test]
     fn no_hls_no_conversion() {
