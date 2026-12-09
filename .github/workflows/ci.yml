@@ -121,7 +121,7 @@ jobs:
       - name: The release links no FFmpeg of the system
         run: |
           for b in luchd luch-kms; do
-            if objdump -p "target/release/$b" | grep -E 'NEEDED +lib(avcodec|avutil)'; then exit 1; fi
+            if objdump -p "target/release/$b" | grep -E 'NEEDED +lib(avcodec|avutil|avformat|swscale|swresample)'; then exit 1; fi
           done
 
       - name: The release encodes H.264 on the processor (x264) when no VA-API encoder starts
