@@ -429,13 +429,16 @@ test("a state is told with the seq of the cast it belongs to: the previous episo
   // The episode re-cast: while the background prepares it and while the host has it, the last episode's end comes.
   const again = b.ask(castMsg("https://cdn.example/ep6/master.m3u8", 0), { frameId: 4, url: KODIK });
   b.event({ event: "state", receiver: "tv", state: { state: "ended", pos: 1420 } });
-  late = [{ state: "paused", pos: 1420 }, { state: "ended", pos: 1420 }];
+  // While the host has it: the last episode's late pause and end, then the new one's own first states (the TV sends
+  // them right after media_ready, which may reach the browser before the host's answer).
+  late = [{ state: "paused", pos: 1420 }, { state: "ended", pos: 1420 }, { state: "loading" }, { state: "paused", pos: 0 }];
   const second = await again;
   assert.equal(second.ok, true, second.error);
   assert.equal(typeof second.seq, "number");
   assert.notEqual(second.seq, first.seq);
-  assert.equal(told().length, 4, "the late ones were told");
-  for (const m of told().slice(1)) assert.notEqual(m.seq, second.seq, m.state.state);
+  assert.equal(told().length, 6, "the late ones were told");
+  for (const m of told().slice(1, 4)) assert.notEqual(m.seq, second.seq, `${m.state.state} ${m.state.pos}`);
+  for (const m of told().slice(4)) assert.equal(m.seq, second.seq, `${m.state.state} ${m.state.pos}`);
   b.event({ event: "state", receiver: "tv", state: { state: "loading" } });
   await b.settle();
   assert.equal(told().at(-1).seq, second.seq, "the new episode's state, after the host's answer");

@@ -307,3 +307,17 @@ test("the previous episode's late ended or paused, come between the re-cast and 
   assert.equal(c.castAnswered(none, v, 1000, undefined), "rearm");
   assert.equal(none.state, null);
 });
+
+test("a state come while the host has a re-cast is the new cast's only when it can be: its start, not the last's end", () => {
+  // The new cast's: the host's waiting for the TV's screen, its loading, a start paused where it was asked to start.
+  assert.equal(c.inFlightState({ state: "waiting", reason: "screen_not_shown" }, 0), true);
+  assert.equal(c.inFlightState({ state: "loading" }, 0), true);
+  assert.equal(c.inFlightState({ state: "paused", pos: 0.4 }, 0), true);
+  assert.equal(c.inFlightState({ state: "paused", pos: 61 }, 60), true);
+  // The last episode's: paused elsewhere, its end, its error, its periodic playing (the next comes within 5 s).
+  assert.equal(c.inFlightState({ state: "paused", pos: 1420 }, 0), false);
+  assert.equal(c.inFlightState({ state: "ended", pos: 1420 }, 0), false);
+  assert.equal(c.inFlightState({ state: "error", detail: "x" }, 0), false);
+  assert.equal(c.inFlightState({ state: "playing", pos: 3 }, 0), false);
+  assert.equal(c.inFlightState(null, 0), false);
+});

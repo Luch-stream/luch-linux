@@ -269,7 +269,8 @@ async function onState(receiver, state) {
     }
     return;
   }
-  toTab(c.tabId, { luch: "state", receiver, state, at: Date.now(), seq: c.seq }, c.frameId);
+  const ours = !c.asking || LuchCore.inFlightState(state, c.request.currentTime);
+  toTab(c.tabId, { luch: "state", receiver, state, at: Date.now(), seq: ours ? c.seq : undefined }, c.frameId);
   if (state.state === "stopped") casts.delete(receiver);
 }
 
@@ -278,12 +279,11 @@ async function onState(receiver, state) {
  * refuses the link at once (a host it cannot resolve: `bad_link`). The person hears of each other way taken.
  */
 /**
- * Each cast the host answered, numbered: a state is told to the page with the number of the cast it came under, so a
- * re-cast's page tells its own from the previous episode's late ones (LuchCore.castAnswered). A state that comes
- * before the host's answer, while the background prepares the cast or the host has it, carries the previous number or
- * none: the TV sends its states for the new media only after media_ready (MediaCast.java), and luchd answers the cast
- * then, so what comes before is the previous media's (the host's own waiting for the TV's screen is asked for again
- * once answered).
+ * Each cast from a page (castFromTab, and its other ways), numbered as it goes to the host: a state is told to the
+ * page with the number of the cast it is from, so a re-cast's page tells its own from the previous episode's late
+ * ones (LuchCore.castAnswered). One that comes while the background still prepares the cast is the previous media's
+ * (no number); one while the host has it is the new cast's only when LuchCore.inFlightState says it can be. A recast
+ * of the same <video>'s new source (recast, sendEpisode) is no new cast to the page and is not numbered.
  */
 let castSeq = 0;
 
@@ -301,15 +301,16 @@ async function castVia(receiver, c, via) {
       options.nav = c.nav.nav;
       c.sentNav = JSON.stringify(c.nav.nav);
     }
+    c.seq = ++castSeq;
+    c.asking = true;
     try {
-      const r = await ask("cast", { receiver, items: [c.request.url], options }, CAST_WAIT_MS);
-      // States from here on are this cast's (see castSeq).
-      c.seq = ++castSeq;
-      return r;
+      return await ask("cast", { receiver, items: [c.request.url], options }, CAST_WAIT_MS);
     } catch (e) {
       const next = LuchCore.retryVia(c.tried, LuchCore.refusal(e.message));
       if (!next) throw e;
       via = next;
+    } finally {
+      c.asking = false;
     }
   }
 }

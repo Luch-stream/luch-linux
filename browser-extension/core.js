@@ -605,8 +605,21 @@
     return "rearm";
   }
 
+  /**
+   * Whether a state that comes while the host has a re-cast (sent, not yet answered) is the new cast's: the host's
+   * waiting for the TV's screen, the TV's loading, or paused where the cast was asked to start (`start`, s; a cast
+   * that starts paused, which the TV says only once). Anything else then (paused elsewhere, ended, an error, the
+   * periodic playing, whose next comes within 5 s) is the previous media's: the TV sends the new one's states only
+   * after media_ready, but they may reach the browser before the host's answer, behind the last episode's late ones.
+   */
+  function inFlightState(state, start) {
+    if (!state) return false;
+    if (state.reason === "screen_not_shown" || state.state === "loading") return true;
+    return state.state === "paused" && Math.abs((Number(state.pos) || 0) - (Number(start) || 0)) <= 2;
+  }
+
   const api = { levelsText, withLevels, whyNoSource, noSourceText, playsDash, youtubeLink, isSegment, mediaElements, chooseVideo, qualityOf, variantLinks, sourcesOf, isSubtitle, kindOf, mimeOf, isPrivateHost, chooseVia, pickSource, castOptions, retryVia, refusal, clock,
-    positionNow, passedBack, toBase64, pump, hostProblem, hostText, downloadsFor, screenNote, castAnswered, SCREEN_WAIT_MS, CHUNK, WINDOW, MIME, DOWNLOADS };
+    positionNow, passedBack, toBase64, pump, hostProblem, hostText, downloadsFor, screenNote, castAnswered, inFlightState, SCREEN_WAIT_MS, CHUNK, WINDOW, MIME, DOWNLOADS };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.LuchCore = api;
 })(typeof self !== "undefined" ? self : this);
