@@ -43,6 +43,8 @@ pub enum Pick {
     Files,
     /// A PDF or a presentation to present.
     Presentation,
+    /// Files to attach to the report being written.
+    Report,
 }
 
 /// What luchd remembers for one receiver, and the sizes worth offering it.
@@ -121,8 +123,8 @@ pub enum Command {
     LoadMedia(String),
     /// "ask", "on" or "off": hide notification banners while showing (GNOME only).
     SetQuiet(String),
-    /// Write a report file saying what happened.
-    Report(String),
+    /// Write a report file saying what happened, with ReportWith's options (the files attached, a TV's report).
+    Report(String, String),
     /// Send the report at this path to the developers.
     SendReport(String),
     /// This computer as a receiver: luch-recv's user service.
@@ -199,8 +201,10 @@ pub enum Event {
     /// The `Quiet` setting, only where it works.
     Quiet(String),
     Reported(Result<Written, String>),
-    /// With the report's number.
-    ReportSent(Result<String, String>),
+    /// With the report's number and the files that did not go.
+    ReportSent(Result<(String, Vec<String>), String>),
+    /// Open the report form joined to a TV's report (luchd's OpenReport): its id and the TV's name.
+    OpenReport(String, String),
     /// Whether this computer receives; `None` where luch-recv is not installed.
     Receiving(Option<bool>),
     /// The web receiver's address (`None` without a network) and its browsers.

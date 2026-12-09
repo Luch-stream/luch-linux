@@ -715,9 +715,79 @@ fn a_report_is_written_and_sent_only_when_asked() {
     assert_eq!(
         h.state().sent[1..],
         [
-            Command::Report(String::new()),
+            Command::Report(String::new(), r#"{"files":[]}"#.into()),
             Command::SendReport("/home/a/Downloads/r.zip".into())
         ]
+    );
+}
+
+#[test]
+fn a_tvs_report_opens_the_form_joined_to_it_with_the_files_picked() {
+    let mut h = window(model(), "en");
+    h.set_size(eframe::egui::vec2(460.0, 1400.0));
+    let t = Instant::now();
+    let id = "0123456789abcdef0123456789abcdef";
+    h.state_mut()
+        .model
+        .apply(Event::OpenReport(id.into(), "Living room TV".into()), t);
+    h.run_steps(2);
+    h.get_by_label("The TV Living room TV is reporting a problem: describe it here");
+    press(&mut h, "Attach Files…");
+    assert_eq!(
+        h.state().sent.last(),
+        Some(&Command::PickFiles(
+            String::new(),
+            Pick::Report,
+            "Attach Files…".into()
+        ))
+    );
+    h.state_mut().model.apply(
+        Event::Picked(String::new(), Pick::Report, vec!["/home/a/v.mp4".into()]),
+        t,
+    );
+    h.run_steps(2);
+    h.get_by_label("Attached: v.mp4");
+    press(&mut h, "Make the File");
+    assert_eq!(
+        h.state().sent.last(),
+        Some(&Command::Report(
+            String::new(),
+            format!(r#"{{"files":["/home/a/v.mp4"],"report":"{id}"}}"#)
+        ))
+    );
+}
+
+#[test]
+fn a_tvs_report_leaves_a_form_being_written_alone_and_late_files_are_dropped() {
+    let mut h = window(model(), "en");
+    press(&mut h, "Settings");
+    h.set_size(eframe::egui::vec2(460.0, 1400.0));
+    h.run_steps(2);
+    press(&mut h, "Report a Problem…");
+    let t = Instant::now();
+    h.state_mut().model.apply(
+        Event::Picked(String::new(), Pick::Report, vec!["/home/a/a.png".into()]),
+        t,
+    );
+    h.state_mut().model.apply(
+        Event::OpenReport(
+            "0123456789abcdef0123456789abcdef".into(),
+            "Living room TV".into(),
+        ),
+        t,
+    );
+    h.run_steps(2);
+    h.get_by_label("Report a Problem");
+    h.get_by_label("Attached: a.png");
+    assert_eq!(h.state().model.report_join, None);
+    press(&mut h, "Close");
+    h.state_mut().model.apply(
+        Event::Picked(String::new(), Pick::Report, vec!["/home/a/late.png".into()]),
+        t,
+    );
+    assert!(
+        h.state().model.report_files.is_empty(),
+        "picked after the form closed"
     );
 }
 

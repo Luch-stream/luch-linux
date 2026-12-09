@@ -191,6 +191,9 @@ struct State {
     /// TVs asking for this screen whose question is up (asks.rs, PROTOCOL.md 4n): receiver id -> what it is (for
     /// ScreenAsks) and the way back for AnswerScreenAsk.
     screen_asks: HashMap<String, (Value, oneshot::Sender<luch_proto::screen_ask::Person>)>,
+    /// Paired TVs whose person is reporting a problem there (PROTOCOL.md 6d), newest last: {id, name, report,
+    /// number, time}, for TvReports.
+    tv_reports: Vec<Value>,
     /// id -> how it was found: "mdns", "scan", "ble", "sound", "qr", "manual" (PROTOCOL.md 1).
     via: HashMap<String, std::collections::BTreeSet<&'static str>>,
     /// id -> its Bluetooth signal strength in dBm, when it was heard: the nearest is listed first.
@@ -1334,15 +1337,31 @@ impl Luch {
     /// unless `keep_names`. Nothing is sent anywhere. Returns JSON: `path`, `description` (a few lines for a chat),
     /// `issue` (a new-issue link, filled in) and `notes` (receivers that gave no log, and why).
     async fn report(&self, text: String, keep_names: bool) -> fdo::Result<String> {
-        problem::report(self, &text, !keep_names)
+        self.report_with(text, keep_names, String::new()).await
+    }
+
+    /// Report with `options` (JSON, both optional): `report`, a TV's report id this one joins (PROTOCOL.md 6d, from
+    /// ReportStarted), and `files`, absolute paths of files the person attached, sent beside the zip by
+    /// SendReport. Returns what Report does, and `report`, `number` (`LUCH-` and the report id's start) and
+    /// `attached` (the files' names).
+    async fn report_with(
+        &self,
+        text: String,
+        keep_names: bool,
+        options: String,
+    ) -> fdo::Result<String> {
+        let asked = problem::Asked::parse(&options).map_err(fdo::Error::InvalidArgs)?;
+        problem::report(self, &text, !keep_names, asked)
             .await
             .map(|v| v.to_string())
             .map_err(|e| fdo::Error::Failed(format!("cannot write the report: {e}")))
     }
 
     /// "Send to the developers": the report at `path` (one `Report` made since luchd started) to the DSN this build
-    /// carries (`LUCH_REPORT_DSN`), as an event and then the zip. Returns JSON: `number` (`LUCH-` and 8 hex digits,
-    /// for the person to tell), `event_id`, `attached` and `attach_error` when the zip did not go.
+    /// carries (`LUCH_REPORT_DSN`), as an event, its files as PROTOCOL.md 6b says (small ones in it, the others to
+    /// luch-files after it). Returns JSON: `number` (`LUCH-` and 8 hex digits, for the person to tell), `report`,
+    /// `event_id`, `files` (each `name`, `title`, `bytes`, `way`, `sent`, `error`) and `not_sent` (the titles of
+    /// the files that did not go).
     async fn send_report(&self, path: String) -> fdo::Result<String> {
         let dsn = report_send::dsn().ok_or_else(|| {
             fdo::Error::NotSupported("this build sends reports nowhere (LUCH_REPORT_DSN)".into())
@@ -2215,6 +2234,16 @@ impl Luch {
         Value::Array(rows).to_string()
     }
 
+    /// Paired TVs whose person is reporting a problem there now (PROTOCOL.md 6d), as a JSON array of {id, name,
+    /// report, number, time}, newest last, for an hour: ReportWith with {"report": ...} joins one.
+    async fn tv_reports(&self) -> String {
+        let mut st = self.st.lock().await;
+        let now = unix_now();
+        st.tv_reports
+            .retain(|r| now.saturating_sub(r["time"].as_u64().unwrap_or(0)) < TV_REPORT_S);
+        Value::Array(st.tv_reports.clone()).to_string()
+    }
+
     /// Answers a TV's question: "allow", "allow_always" (remembered for that TV) or "deny".
     async fn answer_screen_ask(&self, id: String, answer: String) -> fdo::Result<()> {
         use luch_proto::screen_ask::Person;
@@ -2272,6 +2301,21 @@ impl Luch {
         name: &str,
         always: bool,
     ) -> zbus::Result<()>;
+
+    /// A paired TV's person is reporting a problem there (PROTOCOL.md 6d): `report` is its id, to join with
+    /// ReportWith. luchd shows a notification of its own too.
+    #[zbus(signal)]
+    async fn report_started(
+        e: &SignalEmitter<'_>,
+        id: &str,
+        name: &str,
+        report: &str,
+    ) -> zbus::Result<()>;
+
+    /// The person pressed "Describe it" on that notification: a UI opens its "Report a problem" form joined to
+    /// `report` (ReportWith's {"report": ...}), saying it is for the TV `name`.
+    #[zbus(signal)]
+    async fn open_report(e: &SignalEmitter<'_>, report: &str, name: &str) -> zbus::Result<()>;
 
     /// A browser opened the web receiver and waits to be allowed: its page shows `code` too.
     #[zbus(signal)]
@@ -7400,6 +7444,14 @@ fn register_browser_host() {
 struct AskHost {
     conn: Connection,
     st: Shared,
+    /// Each TV's report notification (PROTOCOL.md 6d): its id, replaced by the TV's next report rather than shown
+    /// again beside it, and the task waiting for its button.
+    report_notes: Arc<std::sync::Mutex<HashMap<String, ReportNote>>>,
+}
+
+struct ReportNote {
+    id: Arc<std::sync::atomic::AtomicU32>,
+    task: tokio::task::AbortHandle,
 }
 
 impl asks::Host for AskHost {
@@ -7481,6 +7533,58 @@ impl asks::Host for AskHost {
                 p = rx => p.unwrap_or(Person::Dismissed),
             }
         })
+    }
+
+    fn report_started(&self, tv: &str, name: &str, report: &str) {
+        let (conn, st, tv, name, report) = (
+            self.conn.clone(),
+            self.st.clone(),
+            tv.to_string(),
+            name.to_string(),
+            report.to_string(),
+        );
+        // The TV's earlier report: its notification is replaced, its wait ends.
+        let mut notes = self.report_notes.lock().unwrap_or_else(|e| e.into_inner());
+        let shown = match notes.remove(&tv) {
+            Some(old) => {
+                old.task.abort();
+                old.id
+            }
+            None => Arc::default(),
+        };
+        let id = shown.clone();
+        let key = tv.clone();
+        let task = tokio::spawn(async move {
+            let now = unix_now();
+            {
+                let mut s = st.lock().await;
+                s.tv_reports.retain(|r| {
+                    now.saturating_sub(r["time"].as_u64().unwrap_or(0)) < TV_REPORT_S
+                        && r["id"] != tv.as_str()
+                });
+                s.tv_reports
+                    .push(json!({"id": tv, "name": name, "report": report,
+                    "number": luch_proto::report_files::number(&report), "time": now}));
+            }
+            let Ok(iface) = conn
+                .object_server()
+                .interface::<_, Luch>(p::DBUS_PATH)
+                .await
+            else {
+                return;
+            };
+            let _ = Luch::report_started(iface.signal_emitter(), &tv, &name, &report).await;
+            if report_note(&conn, &name, &id).await {
+                let _ = Luch::open_report(iface.signal_emitter(), &report, &name).await;
+            }
+        });
+        notes.insert(
+            key,
+            ReportNote {
+                id: shown,
+                task: task.abort_handle(),
+            },
+        );
     }
 
     fn start(&self, tv: &str, name: &str) {
@@ -7566,7 +7670,7 @@ async fn ask_note(
                 "Luch",
                 0u32,
                 "video-display",
-                format!("{} asks for this screen", markup(tv)),
+                format!("{tv} asks for this screen"),
                 format!("Show this computer's screen on {}?", markup(tv)),
                 actions,
                 hints,
@@ -7599,6 +7703,89 @@ async fn ask_note(
     }
 }
 
+/// A TV's report the person here may join (PROTOCOL.md 6d) lasts this long in TvReports and its notification.
+const TV_REPORT_S: u64 = 3600;
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// "The TV <name> is reporting a problem: describe it here", with "Describe it": true when the person pressed it
+/// (within the hour), false when it was closed, went or there is no notification server.
+async fn report_note(conn: &Connection, tv: &str, shown: &std::sync::atomic::AtomicU32) -> bool {
+    let Ok(proxy) = zbus::Proxy::new(
+        conn,
+        "org.freedesktop.Notifications",
+        "/org/freedesktop/Notifications",
+        "org.freedesktop.Notifications",
+    )
+    .await
+    else {
+        return false;
+    };
+    let (Ok(mut clicks), Ok(mut closed)) = (
+        proxy.receive_signal("ActionInvoked").await,
+        proxy.receive_signal("NotificationClosed").await,
+    ) else {
+        return false;
+    };
+    let mut hints: HashMap<&str, zbus::zvariant::Value> = HashMap::new();
+    hints.insert("resident", zbus::zvariant::Value::Bool(true));
+    let id: u32 = match proxy
+        .call(
+            "Notify",
+            &(
+                "Luch",
+                shown.load(std::sync::atomic::Ordering::Relaxed),
+                "dialog-warning",
+                format!("The TV {tv} is reporting a problem: describe it here"),
+                "What went wrong on this computer, and files to attach: they join the TV's report. Nothing is \
+                 sent until you send it."
+                    .to_string(),
+                vec!["default", "Describe it", "describe", "Describe it"],
+                hints,
+                0i32,
+            ),
+        )
+        .await
+    {
+        Ok(id) => id,
+        Err(e) => {
+            eprintln!("[luchd] notification: {e}");
+            return false;
+        }
+    };
+    shown.store(id, std::sync::atomic::Ordering::Relaxed);
+    let answer = timeout(Duration::from_secs(TV_REPORT_S), async {
+        loop {
+            tokio::select! {
+                Some(m) = clicks.next() => {
+                    if let Ok((nid, action)) = m.body().deserialize::<(u32, String)>() {
+                        if nid == id && (action == "describe" || action == "default") {
+                            return true;
+                        }
+                    }
+                }
+                Some(m) = closed.next() => {
+                    if let Ok((nid, _)) = m.body().deserialize::<(u32, u32)>() {
+                        if nid == id {
+                            return false;
+                        }
+                    }
+                }
+                else => return false,
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+    let _: zbus::Result<()> = proxy.call("CloseNotification", &(id,)).await;
+    answer
+}
+
 /// While a show a TV asked for goes on, a notification says so, with Stop (PROTOCOL.md 4n, 5).
 async fn showing_note(conn: &Connection, st: &Shared, tv: &str, name: &str) {
     let Ok(proxy) = zbus::Proxy::new(
@@ -7623,7 +7810,7 @@ async fn showing_note(conn: &Connection, st: &Shared, tv: &str, name: &str) {
                 "Luch",
                 0u32,
                 "video-display",
-                format!("{} is showing this screen", markup(name)),
+                format!("{name} is showing this screen"),
                 format!("{} asked for it. Stop to end the show.", markup(name)),
                 vec!["stop", "Stop"],
                 hints,
@@ -7744,6 +7931,7 @@ async fn serve() -> Result<(), Box<dyn Error>> {
             let h: Arc<dyn asks::Host> = Arc::new(AskHost {
                 conn: conn.clone(),
                 st: st.clone(),
+                report_notes: Arc::default(),
             });
             match (
                 asks::Asks::new(dir, &ident, h, host_name),

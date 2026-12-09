@@ -51,6 +51,8 @@ trait Luch1 {
     fn report_url(&self, id: &str) -> zbus::Result<String>;
     fn dismiss_report(&self, id: &str) -> zbus::Result<()>;
     fn report(&self, text: &str, keep_names: bool) -> zbus::Result<String>;
+    fn report_with(&self, text: &str, keep_names: bool, options: &str) -> zbus::Result<String>;
+    fn tv_reports(&self) -> zbus::Result<String>;
     fn send_report(&self, path: &str) -> zbus::Result<String>;
     fn known(&self) -> zbus::Result<String>;
     fn wake(&self, id: &str) -> zbus::Result<String>;
@@ -140,7 +142,7 @@ trait Luch1 {
 const USAGE: &str = "usage: luchctl [--pick] [list | levels | refresh | find [auto|all|mdns,scan,ble,sound,qr,direct,miracast] | add <link|host[:port]> | connect [r] | disconnect [r] | mirror [r] [fast|monitor|window|virtual] [--way airplay|cast|...] | stop [r] | stats [r] | watch | id
                 | direct [r] | direct off
                 | info [r] | audio [r] auto|on|off|sync | audio format [auto|opus|pcm [r]|default <r>] | reports | report <n> [open|dismiss] | reports auto [on|off]
-                | report [--keep-names] [--send] [what happened]
+                | report [--keep-names] [--send] [--join <report id>] [--file <path>]... [what happened] | reports tv
                 | known | wake [r] | wake <r> learn | wake <r> mac|ble <value>|off | sleep [r]
                 | cast [r] <file|link>... [--title T] [--start m:ss] [--sub file] [--relay] [--paused] [--way kind] [--interval s]
                 | ways [r]
@@ -194,7 +196,9 @@ const USAGE: &str = "usage: luchctl [--pick] [list | levels | refresh | find [au
        An AirPlay device that asks for its password: `pair <r> <password>`, once
        report: one file in Downloads with the logs of this computer and of the receivers in use, what they are and
        what happened, to hand over (a chat, an issue); addresses and names are replaced unless --keep-names;
-       --send also sends it to the developers (no account; when this build has a report address) and says its number
+       --send also sends it to the developers (no account; when this build has a report address) and says its number;
+       --file attaches a file (a video, a screenshot: sent beside it), --join makes it part of a TV's report
+       reports tv: the TVs whose person is reporting a problem now (each paired TV says so), to --join
        reports auto: whether crashes and failures of luchd, luchctl and luch-recv go to the developers by themselves
        (on by default in a build with a report address): what failed, where in the code, the OS and its version, no
        logs, names or addresses
@@ -1053,15 +1057,17 @@ async fn run(args: &[String]) -> Result<(), String> {
                 );
             }
         }
+        ["reports", "tv"] => print!("{}", report::tv_reports(&p.tv_reports().await.map_err(e)?)),
         ["report", rest @ ..] if report::is_problem(rest) => {
-            let (keep, send, mut text) = report::args(rest)?;
-            if text.is_empty() {
-                text = report::ask();
+            let mut a = report::args(rest)?;
+            if a.text.is_empty() {
+                a.text = report::ask();
             }
+            let options = report::options(&a)?;
             eprintln!("collecting the logs (up to 10 s for each receiver)…");
-            let out = p.report(&text, keep).await.map_err(e)?;
-            print!("{}", report::lines(&out, keep));
-            if send {
+            let out = p.report_with(&a.text, a.keep, &options).await.map_err(e)?;
+            print!("{}", report::lines(&out, a.keep));
+            if a.send {
                 let v: serde_json::Value = serde_json::from_str(&out).unwrap_or_default();
                 if v["can_send"] != true {
                     return Err(

@@ -18,10 +18,25 @@ impl Written {
     }
 }
 
-/// The number `SendReport` gives, to quote when asking about it.
-pub fn number(json: &str) -> String {
+/// The number `SendReport` gives, to quote when asking about it, and the files that did not go.
+pub fn sent(json: &str) -> (String, Vec<String>) {
     let v: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
-    v["number"].as_str().unwrap_or_default().into()
+    let not_sent = v["not_sent"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|n| n.as_str().map(String::from))
+        .collect();
+    (v["number"].as_str().unwrap_or_default().into(), not_sent)
+}
+
+/// ReportWith's options: the files attached and the TV's report it joins.
+pub fn options(files: &[String], join: Option<&str>) -> String {
+    let mut v = serde_json::json!({"files": files});
+    if let Some(r) = join {
+        v["report"] = serde_json::json!(r);
+    }
+    v.to_string()
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -29,7 +44,8 @@ pub enum Report {
     Writing,
     Written(Written),
     Sending(Written),
-    Sent(String),
+    /// The number, and the files that did not go.
+    Sent(String, Vec<String>),
     /// With luchd's words.
     Failed(String),
 }
@@ -45,6 +61,18 @@ mod tests {
             (w.path.as_str(), w.can_send),
             ("/home/a/Downloads/r.zip", true)
         );
-        assert_eq!(number(r#"{"number":"LUCH-1a2b3c4d"}"#), "LUCH-1a2b3c4d");
+        assert_eq!(
+            sent(r#"{"number":"LUCH-1A2B3C4D","not_sent":["a.mp4"]}"#),
+            ("LUCH-1A2B3C4D".to_string(), vec!["a.mp4".to_string()])
+        );
+        assert_eq!(
+            sent(r#"{"number":"LUCH-1A2B3C4D"}"#).1,
+            Vec::<String>::new()
+        );
+        assert_eq!(options(&[], None), r#"{"files":[]}"#);
+        assert_eq!(
+            options(&["/a.mp4".into()], Some("0123456789abcdef0123456789abcdef")),
+            r#"{"files":["/a.mp4"],"report":"0123456789abcdef0123456789abcdef"}"#
+        );
     }
 }

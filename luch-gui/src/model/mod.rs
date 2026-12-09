@@ -55,6 +55,14 @@ pub struct Model {
     /// `None` where `Quiet` does nothing.
     pub quiet: Option<String>,
     pub report: Option<Report>,
+    /// The TV's report the form joins (its id, the TV's name), from OpenReport.
+    pub report_join: Option<(String, String)>,
+    /// The files attached to the report being written.
+    pub report_files: Vec<String>,
+    /// OpenReport came: the form is to open.
+    report_open: bool,
+    /// The report form is open.
+    report_form: bool,
     pub receiving: Option<bool>,
     pub web_url: Option<String>,
     pub browsers: Vec<Browser>,
@@ -103,10 +111,12 @@ impl Model {
             Event::Reported(answer) => self.reported(answer),
             Event::ReportSent(answer) => {
                 self.report = Some(match answer {
-                    Ok(number) => Report::Sent(number),
+                    Ok((number, not_sent)) => Report::Sent(number, not_sent),
                     Err(why) => Report::Failed(why),
                 });
             }
+            Event::OpenReport(report, name) => self.open_report(report, name),
+            Event::Picked(_, Pick::Report, files) => self.attach(files),
             Event::Receiving(on) => self.receiving = on,
             Event::Web(url, browsers) => {
                 (self.web_url, self.browsers) = (url, browsers);

@@ -51,6 +51,7 @@ const IFACE = `<node>
     <method name="DirectStatus"><arg type="s" direction="out"/></method>
     <method name="DirectOffers"><arg type="s" direction="out"/></method>
     <method name="Report"><arg name="text" type="s" direction="in"/><arg name="keep_names" type="b" direction="in"/><arg type="s" direction="out"/></method>
+    <method name="ReportWith"><arg name="text" type="s" direction="in"/><arg name="keep_names" type="b" direction="in"/><arg name="options" type="s" direction="in"/><arg type="s" direction="out"/></method>
     <method name="SendReport"><arg name="path" type="s" direction="in"/><arg type="s" direction="out"/></method>
     <method name="MirrorGroup"><arg name="ids" type="as" direction="in"/><arg name="roles" type="as" direction="in"/><arg name="source" type="s" direction="in"/><arg name="mode" type="s" direction="in"/></method>
     <method name="AddToGroup"><arg name="member" type="s" direction="in"/><arg name="id" type="s" direction="in"/><arg name="role" type="s" direction="in"/></method>
@@ -71,6 +72,7 @@ const IFACE = `<node>
     <signal name="DirectChanged"><arg name="status" type="s"/></signal>
     <signal name="MirrorProgress"><arg name="id" type="s"/><arg name="state" type="s"/></signal>
     <signal name="QuietAsk"/>
+    <signal name="OpenReport"><arg name="report" type="s"/><arg name="name" type="s"/></signal>
   </interface>
 </node>`;
 const LuchProxy = Gio.DBusProxy.makeProxyWrapper(IFACE);
@@ -162,7 +164,11 @@ const T = RU ? {
     reportSend: 'Отправить разработчикам',
     reportSending: 'Отправляю отчёт разработчикам…',
     reportSent: n => `Отправлено. Номер отчёта ${n} — назовите его, если будете писать в чат.`,
-    reportSentNoFile: n => `Отправлено. Номер отчёта ${n} — назовите его, если будете писать в чат. Сам файл сервер не принял: пришлите его, если попросим.`,
+    reportSentNoFile: (n, names) => `Отправлено. Номер отчёта ${n} — назовите его, если будете писать в чат. Не ушли: ${names.join(', ')} — пришлите их, если попросим.`,
+    reportJoin: name => `ТВ «${name}» сообщает о проблеме: опишите её здесь`,
+    reportAttach: 'Приложить файлы…',
+    reportAttached: names => `Приложены: ${names.join(', ')}`,
+    reportPick: 'Файлы к отчёту',
     reportNotSent: e => `Не отправлено: ${reason(e)}. Файл остался в «Загрузках»: его можно показать, перетащить в чат или приложить к issue.`,
     reportCopyNumber: 'Скопировать номер',
     close: 'Закрыть',
@@ -247,7 +253,11 @@ const T = RU ? {
     reportSend: 'Send to the developers',
     reportSending: 'Sending the report to the developers…',
     reportSent: n => `Sent. Report number ${n} — tell it to us if you write in the chat.`,
-    reportSentNoFile: n => `Sent. Report number ${n} — tell it to us if you write in the chat. The server did not take the file itself: send it if we ask.`,
+    reportSentNoFile: (n, names) => `Sent. Report number ${n} — tell it to us if you write in the chat. These did not go: ${names.join(', ')} — send them if we ask.`,
+    reportJoin: name => `The TV ${name} is reporting a problem: describe it here`,
+    reportAttach: 'Attach files…',
+    reportAttached: names => `Attached: ${names.join(', ')}`,
+    reportPick: 'Files for the report',
     reportNotSent: e => `Not sent: ${reason(e)}. The file is still in Downloads: show it, drag it into a chat or attach it to an issue.`,
     reportCopyNumber: 'Copy the number',
     close: 'Close',
@@ -378,18 +388,33 @@ function confirm(title, body, yes) {
     });
 }
 
-/** The report's short form: what happened, and whether to hide addresses and names (on by default). */
-function reportForm() {
+/**
+ * The report's short form: what happened, the files attached, and whether to hide addresses and names (on by default).
+ * `join`: {report, name} of a TV's report it joins (the title says so); `before`: the form as it was before files
+ * were picked. Resolves {text, hide, files, pick}: `pick` when Attach files was pressed (the form closes meanwhile,
+ * as a file chooser cannot be used under a shell dialog), null when cancelled.
+ */
+function reportForm(join, before) {
     const dialog = new ModalDialog.ModalDialog({destroyOnClose: true});
     const box = new St.BoxLayout({vertical: true, style: 'spacing: 12px; min-width: 420px;'});
-    box.add_child(new St.Label({text: T.reportWhat, style: 'font-weight: bold; font-size: 1.2em;'}));
-    const entry = new St.Entry({can_focus: true, hint_text: T.reportHint, style: 'min-height: 5em;'});
+    const title = new St.Label({text: join ? T.reportJoin(join.name) : T.reportWhat,
+        style: 'font-weight: bold; font-size: 1.2em;'});
+    title.clutter_text.line_wrap = true;
+    box.add_child(title);
+    const entry = new St.Entry({can_focus: true, hint_text: T.reportHint, style: 'min-height: 5em;',
+        text: before?.text ?? ''});
     entry.clutter_text.single_line_mode = false;
     entry.clutter_text.activatable = false;
     entry.clutter_text.line_wrap = true;
     box.add_child(entry);
+    const files = before?.files ?? [];
+    if (files.length) {
+        const list = new St.Label({text: T.reportAttached(files.map(f => GLib.path_get_basename(f)))});
+        list.clutter_text.line_wrap = true;
+        box.add_child(list);
+    }
     const hide = new CheckBox(T.reportHide);
-    hide.checked = true;
+    hide.checked = before?.hide ?? true;
     box.add_child(hide);
     dialog.contentLayout.add_child(box);
     return new Promise(resolve => {
@@ -401,15 +426,75 @@ function reportForm() {
             dialog.close();
             resolve(value);
         };
+        const now = pick => ({text: entry.get_text(), hide: hide.checked, files, pick});
         dialog.connect('closed', () => done(null));
         dialog.setButtons([
             {label: T.cancel, action: () => done(null), key: Clutter.KEY_Escape},
-            {label: T.reportMake, action: () => done({text: entry.get_text(), hide: hide.checked}), default: true},
+            {label: T.reportAttach, action: () => done(now(true))},
+            {label: T.reportMake, action: () => done(now(false)), default: true},
         ]);
         dialog.open();
         global.stage.set_key_focus(entry);
     });
 }
+
+/** The file chooser open now: its subscription and how it ends, so that disable() takes it away. */
+let picking = null;
+
+/** Ends the file chooser's wait: nothing picked, or (`gone`, the extension going) null, which ends the report too. */
+function stopPicking(gone = true) {
+    if (!picking)
+        return;
+    const {sub, resolve} = picking;
+    picking = null;
+    Gio.DBus.session.signal_unsubscribe(sub);
+    resolve(gone ? null : []);
+}
+
+/** Files to attach, from the desktop's file chooser (xdg-desktop-portal FileChooser); none when cancelled. */
+function pickFiles() {
+    stopPicking(false);
+    return new Promise(resolve => {
+        const bus = Gio.DBus.session;
+        const token = `luch${GLib.random_int()}`;
+        const sender = bus.get_unique_name().replace(/^:/, '').replace(/\./g, '_');
+        const listen = handle => bus.signal_subscribe('org.freedesktop.portal.Desktop',
+            'org.freedesktop.portal.Request', 'Response', handle, null, Gio.DBusSignalFlags.NONE,
+            (_c, _s, _p, _i, _n, params) => {
+                if (!picking)
+                    return;
+                bus.signal_unsubscribe(picking.sub);
+                picking = null;
+                const [code, results] = params.deep_unpack();
+                const uris = code === 0 && results.uris ? results.uris.deep_unpack() : [];
+                resolve(uris.map(u => Gio.File.new_for_uri(u).get_path()).filter(p => p));
+            });
+        // Subscribed before asking, on the handle the portal will use (its documented way), so no answer is missed.
+        picking = {sub: listen(`/org/freedesktop/portal/desktop/request/${sender}/${token}`), resolve};
+        const options = {
+            multiple: new GLib.Variant('b', true),
+            handle_token: new GLib.Variant('s', token),
+        };
+        bus.call('org.freedesktop.portal.Desktop', '/org/freedesktop/portal/desktop',
+            'org.freedesktop.portal.FileChooser', 'OpenFile', new GLib.Variant('(ssa{sv})', ['', T.reportPick, options]),
+            null, Gio.DBusCallFlags.NONE, -1, null, (c, res) => {
+                try {
+                    const [handle] = c.call_finish(res).deep_unpack();
+                    // An older portal answers on a handle of its own making.
+                    if (picking && !handle.endsWith(`/${sender}/${token}`)) {
+                        bus.signal_unsubscribe(picking.sub);
+                        picking.sub = listen(handle);
+                    }
+                } catch (e) {
+                    console.warn(`luch: file chooser: ${e.message}`);
+                    stopPicking(false);
+                }
+            });
+    });
+}
+
+/** SendReport waits for the uploads (PROTOCOL.md 6b), far past D-Bus's default of 25 s. */
+const SEND_TIMEOUT_MS = 3 * 3600 * 1000;
 
 /**
  * The report written: where it is, who gave no log, and what to do with it; the buttons leave the dialog open.
@@ -695,8 +780,23 @@ class LuchToggle extends QuickMenuToggle {
                 this._directState = JSON.parse(status);
             }).catch(() => {}); // an older luchd
             this._quiet = new QuietAsker(proxy, askQuestion, T);
-            this._reporter = new Reporter(proxy, {
+            // ReportWith as the proxy calls it, SendReport with a timeout long enough for its uploads.
+            const reports = {
+                ReportWithAsync: (...a) => proxy.ReportWithAsync(...a),
+                SendReportAsync: path => new Promise((resolve, reject) => {
+                    proxy.call('SendReport', new GLib.Variant('(s)', [path]), Gio.DBusCallFlags.NONE, SEND_TIMEOUT_MS,
+                        null, (p, res) => {
+                            try {
+                                resolve(p.call_finish(res).deep_unpack());
+                            } catch (e) {
+                                reject(e);
+                            }
+                        });
+                }),
+            };
+            this._reporter = new Reporter(reports, {
                 form: reportForm,
+                pick: pickFiles,
                 busy: on => {
                     this._reporting = on;
                     this._render(null);
@@ -709,6 +809,9 @@ class LuchToggle extends QuickMenuToggle {
                 open: url => Gio.AppInfo.launch_default_for_uri(url, null),
             }, T);
             this._quietId = proxy.connectSignal('QuietAsk', () => this._quiet.onAsk());
+            // "Describe it" on luchd's notification of a TV's report (PROTOCOL.md 6d): the form, joined to it.
+            this._openReportId = proxy.connectSignal('OpenReport', (_p, _s, [report, name]) =>
+                this._reporter.run({report, name}));
             this._ownerId = proxy.connect('notify::g-name-owner', () => this._discover());
             this._propId = proxy.connect('g-properties-changed', () => this._refresh());
             this._discover();
@@ -1368,6 +1471,9 @@ class LuchToggle extends QuickMenuToggle {
             this._proxy.disconnectSignal(this._progressId);
         if (this._quietId)
             this._proxy.disconnectSignal(this._quietId);
+        if (this._openReportId)
+            this._proxy.disconnectSignal(this._openReportId);
+        stopPicking();
         if (this._propId)
             this._proxy.disconnect(this._propId);
         if (this._ownerId)

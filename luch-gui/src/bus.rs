@@ -89,7 +89,7 @@ pub trait Luch {
     fn quiet(&self) -> zbus::Result<String>;
     #[zbus(property)]
     fn set_quiet(&self, mode: &str) -> zbus::Result<()>;
-    fn report(&self, text: &str, keep_names: bool) -> zbus::Result<String>;
+    fn report_with(&self, text: &str, keep_names: bool, options: &str) -> zbus::Result<String>;
     fn send_report(&self, path: &str) -> zbus::Result<String>;
     fn direct_offers(&self) -> zbus::Result<String>;
     fn direct_status(&self) -> zbus::Result<String>;
@@ -120,4 +120,6 @@ pub trait Luch {
     fn mirror_failed(&self, id: &str, reason: &str) -> zbus::Result<()>;
     #[zbus(signal)]
     fn pair_changed(&self, id: &str, state: &str) -> zbus::Result<()>;
+    #[zbus(signal)]
+    fn open_report(&self, report: &str, name: &str) -> zbus::Result<()>;
 }

@@ -882,6 +882,26 @@ impl Message for ScreenRequest {
     const T: &'static str = "screen_request";
 }
 
+/// A receiver telling a paired sender that its person is making a problem report there (PROTOCOL.md 6d;
+/// protocol/schema/report_started.json): the first and only line on the sender's ask port.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReportStarted {
+    #[serde(deserialize_with = "lenient_or_default")]
+    pub id: String,
+    #[serde(deserialize_with = "lenient_or_default")]
+    pub name: String,
+    /// The report's id (6b): 32 lowercase hex digits.
+    #[serde(deserialize_with = "lenient_or_default")]
+    pub report: String,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub app: Option<String>,
+}
+
+impl Message for ReportStarted {
+    const T: &'static str = "report_started";
+}
+
 /// A sender's answer to a screen_request (PROTOCOL.md 4n; protocol/schema/screen_answer.json).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
