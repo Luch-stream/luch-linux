@@ -1653,6 +1653,8 @@ const HANDOVER_GAP_US: u64 = 20_000;
 /// frame slow out of a fresh encoder does not move the whole timeline on by its wait. Without it the receivers would
 /// see the pts go back (luch-recv takes a jump back of less than a second as sound that came late, and drops it).
 fn go_on(video: &Tx, audio: &Tx) {
+    // Both locks held while reading: a frame either is in what is read, or waits and goes on the new timeline.
+    let mut locks = [video, audio].map(|tx| tx.rebase.lock().unwrap());
     let (last, at) = [video, audio]
         .iter()
         .map(|tx| {
@@ -1668,10 +1670,9 @@ fn go_on(video: &Tx, audio: &Tx) {
         at,
         base: std::sync::OnceLock::new(),
     });
-    for tx in [video, audio] {
-        let mut rebase = tx.rebase.lock().unwrap();
+    for (tx, rebase) in [video, audio].into_iter().zip(locks.iter_mut()) {
         tx.epoch.fetch_add(1, Ordering::Relaxed);
-        *rebase = Some(r.clone());
+        **rebase = Some(r.clone());
     }
 }
 
@@ -1827,7 +1828,7 @@ impl Tx {
         let now = mono_us();
         // When the frame was captured: host_lat is in 0.1 ms.
         let captured = now.saturating_sub(host_lat as u64 * 100);
-        {
+        let pts_us = {
             let mut rebase = self.rebase.lock().unwrap();
             if epoch.is_some_and(|e| e != self.epoch.load(Ordering::Relaxed)) {
                 return false;
@@ -1843,10 +1844,12 @@ impl Tx {
                 });
                 self.pts_base.store(base, Ordering::Relaxed);
             }
-        }
-        let pts_us = pts_us + self.pts_base.load(Ordering::Relaxed);
-        self.pts_last.fetch_max(pts_us, Ordering::Relaxed);
-        self.captured_at.store(captured, Ordering::Relaxed);
+            // Under the lock: go_on reads them under it, so a frame let through before it is in what it reads.
+            let pts_us = pts_us + self.pts_base.load(Ordering::Relaxed);
+            self.pts_last.fetch_max(pts_us, Ordering::Relaxed);
+            self.captured_at.store(captured, Ordering::Relaxed);
+            pts_us
+        };
         // An OpusHead takes a number from the top half (PROTOCOL.md 4, audio), a nonce of its own when sealed: the
         // frames' numbers run on without a gap, which a receiver would stand in for as a lost frame.
         let config = self.kind == KIND_AUDIO && flags & F_CONFIG != 0;
@@ -3511,7 +3514,9 @@ fn wire(
                     return Ok(gst::FlowSuccess::Ok);
                 }
                 if nh_audio.swap(false, Ordering::Relaxed) {
-                    audio.send_frame(&opus_head(), F_CONFIG, pts, 0);
+                    // With the sound's latency: on a new pipeline it is the first packet, whose capture places the
+                    // new timeline (go_on).
+                    audio.send_frame(&opus_head(), F_CONFIG, pts, lat);
                 }
                 let mut last = last.lock().unwrap();
                 audio.send_frame(&map, 0, pts, lat);

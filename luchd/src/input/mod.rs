@@ -51,6 +51,8 @@ pub struct Input {
     reader: Option<std::thread::JoinHandle<()>>,
     /// The last datagram taken, + 1 (0: none): handed on by `end`.
     seen: Arc<AtomicU64>,
+    /// The task injecting what the thread read: `end` waits for it too.
+    task: Option<tokio::task::JoinHandle<()>>,
 }
 
 /// What a session's input hands on to the next rung's when an encoder breaks mid-show (ladder.rs): the person's
@@ -184,7 +186,7 @@ impl Input {
                 }
             })?;
         let seen = Arc::new(AtomicU64::new(0));
-        tokio::spawn(run(
+        let task = tokio::spawn(run(
             rx,
             attached,
             Tracker::going_on(token, last_seq, seen.clone()),
@@ -203,6 +205,7 @@ impl Input {
             answered: None,
             asking: false,
             reader: Some(reader),
+            task: Some(task),
             seen,
         })
     }
@@ -223,8 +226,11 @@ impl Input {
             // Within its read timeout (100 ms).
             let _ = tokio::task::spawn_blocking(move || r.join()).await;
         }
-        // What the injecting task has taken by now; one still in its queue is dropped with it.
-        tokio::task::yield_now().await;
+        // The injecting task ends with the thread's queue: what was queued is played, what is held let go, before
+        // the next rung's input starts; the last it took is then known. A portal that stalls is not waited for long.
+        if let Some(t) = self.task.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(1), t).await;
+        }
         Carry {
             answered: self.answered,
             asking: self.asking,
@@ -337,16 +343,22 @@ impl Drop for Input {
 fn drain(sock: &UdpSocket) {
     use std::os::fd::AsRawFd;
     let mut buf = [0u8; 2048];
-    // SAFETY: a valid socket and a buffer of the length given.
-    while unsafe {
-        libc::recv(
-            sock.as_raw_fd(),
-            buf.as_mut_ptr().cast(),
-            buf.len(),
-            libc::MSG_DONTWAIT,
-        )
-    } >= 0
-    {}
+    // Until nothing waits: an error the socket had pending (ECONNREFUSED from an ICMP error, as the reader takes it)
+    // or a signal does not end it. Bounded: a socket that keeps failing is left to the reader.
+    for _ in 0..4096 {
+        // SAFETY: a valid socket and a buffer of the length given.
+        let n = unsafe {
+            libc::recv(
+                sock.as_raw_fd(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                libc::MSG_DONTWAIT,
+            )
+        };
+        if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock {
+            break;
+        }
+    }
 }
 
 async fn run(
