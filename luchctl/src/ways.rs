@@ -181,6 +181,37 @@ pub fn levels(device: &Value) -> &str {
     device["levels"]["text"].as_str().unwrap_or("")
 }
 
+/// What the TV shows as `Devices` tells it for its row (`▶ showing Film from Phone`, PROTOCOL.md 4o), empty when
+/// nothing is.
+pub fn show(device: &Value) -> &str {
+    device["show"]["text"].as_str().unwrap_or("")
+}
+
+/// The controls `Devices` offers for the TV's show, as `control` takes them (`pause`, `skip -10`).
+pub fn buttons(device: &Value) -> Vec<String> {
+    device["show"]["buttons"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|b| {
+            let what = b["do"].as_str()?;
+            Some(match b["by"].as_f64() {
+                Some(by) => format!("{what} {by}"),
+                None => what.to_string(),
+            })
+        })
+        .collect()
+}
+
+/// `list`'s last column: the levels, then what the TV shows.
+pub fn with_show(device: &Value) -> String {
+    [levels(device), show(device)]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
 /// `list`'s WAY column: every way, the one in use first ("cast/dlna"); and CAN: its badges ("media").
 pub fn columns(id: &str, device: &Value) -> (String, String) {
     let ways = of(id, device);
@@ -242,6 +273,17 @@ mod tests {
             "transports": [
                 {"kind": "cast", "id": "cast:1c4f", "can": ["media", "photo", "volume", "subs", "rate"], "control_ms": 150},
                 {"kind": "dlna", "id": "dlna:5f1c", "can": ["media", "photo", "volume", "subs"], "control_ms": 600}]})
+    }
+
+    /// `list` says the TV's show after its levels; `control` lists its buttons as it takes them (PROTOCOL.md 4o).
+    #[test]
+    fn the_show_follows_the_levels_and_its_buttons_read_as_commands() {
+        let tv = json!({"levels": {"text": "🔊 35%"}, "show": {"text": "▶ showing Film from Phone",
+            "buttons": [{"do": "pause", "label": "Pause"}, {"do": "skip", "by": -10, "label": "Back 10 s"}]}});
+        assert_eq!(with_show(&tv), "🔊 35% · ▶ showing Film from Phone");
+        assert_eq!(buttons(&tv), ["pause", "skip -10"]);
+        assert_eq!(with_show(&json!({"levels": {"text": "🔊 35%"}})), "🔊 35%");
+        assert_eq!(with_show(&json!({})), "");
     }
 
     #[test]

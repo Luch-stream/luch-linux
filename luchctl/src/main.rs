@@ -59,6 +59,7 @@ trait Luch1 {
     fn cast(&self, id: &str, items: &[String], options: &str) -> zbus::Result<String>;
     fn media_cmd(&self, id: &str, cmd: &str) -> zbus::Result<()>;
     fn media_state(&self, id: &str) -> zbus::Result<String>;
+    fn show_control(&self, id: &str, what: &str, by: f64) -> zbus::Result<()>;
     fn stop_cast(&self, id: &str) -> zbus::Result<()>;
     fn set_nav(&self, id: &str, nav: &str) -> zbus::Result<()>;
     fn nav_failed(&self, id: &str, detail: &str) -> zbus::Result<()>;
@@ -144,6 +145,7 @@ const USAGE: &str = "usage: luchctl [--pick] [list | levels | refresh | find [au
                 | cast [r] <file|link>... [--title T] [--start m:ss] [--sub file] [--relay] [--paused] [--way kind] [--interval s]
                 | ways [r]
                 | media [r] [play|pause|toggle|seek m:ss|skip s|rate x|audio id|sub id|sub off|next|prev|photo n|watch]
+                | control [r] [play|pause|toggle|next|prev|stop|skip <s>]
                 | volume [r] [0..100|+|-|mute|unmute] | page [r] next|prev|<n> | blank [r] on|off
                 | present [r] <file> | quiet [ask|on|off] | watch-device [on|off] | browser install
                 | pair [r] [code] | paired | forget <r> | web [allow|deny <code> | forget <n>]
@@ -170,6 +172,8 @@ const USAGE: &str = "usage: luchctl [--pick] [list | levels | refresh | find [au
        on a TV without Luch; media: control it, no word: its state
        levels: each TV's volume and battery (a Luch TV, Google Cast, DLNA), asked now; list shows the last known in
        LEVELS: 🔊 35% (🔇 muted), 🔋 80% (🔌 charging, 🪫 low)
+       control: what a Luch TV shows, whoever shows it (list says it after LEVELS: ▶ showing Film from Phone), and
+       its controls; play, pause, next... are sent from any computer paired with the TV
        ways: how luchd reaches a TV (Luch, Google Cast, DLNA...), what each way is and why to pick it; list shows them
        in WAY, the one in use first, and what it can in CAN; cast --way picks another one than luchd would
        mirror audio: this computer's sound only, the TV as a speaker showing what plays (its remote's keys control
@@ -254,12 +258,12 @@ fn print(rows: &[ReceiverRow], discovered: &serde_json::Value, devices: &serde_j
         return;
     }
     println!(
-        "{:<38} {:<20} {:<16} {:<21} {:<10} {:<14} {:<18} {:<16} {:<10} LEVELS",
+        "{:<38} {:<20} {:<16} {:<21} {:<10} {:<14} {:<18} {:<16} {:<10} LEVELS, SHOW",
         "ID", "NAME", "MODEL", "ADDRESS", "IFACE", "WAY", "CAN", "FOUND BY", "STATE"
     );
     for (id, name, model, addr, ifname, port, connected, mirroring) in rows {
         let (way, can) = ways::columns(id, ways::device(devices, id));
-        let levels = ways::levels(ways::device(devices, id));
+        let levels = ways::with_show(ways::device(devices, id));
         let state = if *mirroring {
             "mirroring"
         } else if *connected {
@@ -883,6 +887,56 @@ async fn run(args: &[String]) -> Result<(), String> {
             let kind = p.cast(&id, &items, &options.to_string()).await.map_err(e)?;
             let state = p.media_state(&id).await.unwrap_or_default();
             println!("{}", cast_line(&kind, &state));
+        }
+        ["control", rest @ ..] => {
+            let is_word = |w: &str| {
+                matches!(
+                    w,
+                    "play" | "pause" | "toggle" | "next" | "prev" | "stop" | "skip"
+                )
+            };
+            let (key, words) = match rest {
+                [k, more @ ..] if !is_word(k) => (Some(*k), more),
+                _ => (None, rest),
+            };
+            let id = find_id(&p, key).await?;
+            match words {
+                [] => {
+                    // Asked now, as the menus do when they open.
+                    let mut came = p.receive_levels_changed().await.map_err(e)?;
+                    let _ = p.refresh_levels().await;
+                    let _ = tokio::time::timeout(std::time::Duration::from_millis(1800), async {
+                        while let Some(c) = came.next().await {
+                            if c.args().is_ok_and(|a| a.id == id) {
+                                break;
+                            }
+                        }
+                    })
+                    .await;
+                    let devices = devices(&p).await;
+                    let d = ways::device(&devices, &id);
+                    match ways::show(d) {
+                        "" => println!("nothing shown (or the TV does not say)"),
+                        line => {
+                            println!("{line}");
+                            let buttons = ways::buttons(d);
+                            if !buttons.is_empty() {
+                                println!("controls: {}", buttons.join(", "));
+                            }
+                        }
+                    }
+                }
+                ["skip", by] => {
+                    let by: f64 = by
+                        .parse()
+                        .map_err(|_| format!("skip: seconds, e.g. 10 or -10, not {by}"))?;
+                    p.show_control(&id, "skip", by).await.map_err(e)?;
+                }
+                [w] if is_word(w) && *w != "skip" => {
+                    p.show_control(&id, w, 0.0).await.map_err(e)?
+                }
+                _ => return Err(USAGE.into()),
+            }
         }
         ["media", rest @ ..] => {
             let (key, words) = match rest {
