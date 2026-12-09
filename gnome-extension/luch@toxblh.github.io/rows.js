@@ -56,7 +56,8 @@ export function label(name, model, doing, device) {
     return after ? `${line} — ${after}` : line;
 }
 
-const DOS = ['play', 'pause', 'toggle', 'seek', 'skip', 'next', 'prev', 'stop'];
+// Not seek: no button names a position.
+const DOS = ['play', 'pause', 'toggle', 'skip', 'next', 'prev', 'stop'];
 
 /**
  * The controls of what the TV shows (PROTOCOL.md 4o), in luchd's order with its labels: {label, do, by}, `by` 0

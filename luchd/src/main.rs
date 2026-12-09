@@ -214,6 +214,19 @@ struct State {
     silent: std::collections::HashSet<String>,
 }
 
+/// A receiver's TLS port: its TXT `tls`, else its last welcome's `tls_port`; 0 for one older than pairing.
+fn tls_port_of(s: &State, r: &Receiver) -> u16 {
+    match r.tls_port {
+        0 => s
+            .welcomes
+            .get(&r.id)
+            .and_then(|w| w["tls_port"].as_u64())
+            .and_then(|p| u16::try_from(p).ok())
+            .unwrap_or(0),
+        p => p,
+    }
+}
+
 /// Whether a found receiver is listed: not one of mDNS's that stopped answering, unless a channel to it is open.
 fn listed(s: &State, r: &Receiver) -> bool {
     !s.silent.contains(&r.id) || s.conns.contains_key(&r.id)
@@ -1688,32 +1701,61 @@ impl Luch {
     /// the show cannot do that now).
     async fn show_control(&self, id: String, what: String, by: f64) -> fdo::Result<()> {
         let cmd = show::command(&what, by).map_err(fdo::Error::InvalidArgs)?;
-        let r = self.st.lock().await.found.get(&id).cloned();
-        let r = r.ok_or_else(|| {
-            fdo::Error::InvalidArgs(format!("not a Luch receiver listed now: {id}"))
-        })?;
+        // A row's id may be another way to the TV (Cast, DLNA): the show is its Luch way's.
+        let luch = self
+            .groups()
+            .await
+            .into_iter()
+            .find(|g| g.ways.iter().any(|w| w.id == id))
+            .and_then(|g| g.ways.into_iter().find(|w| w.kind == tv::Kind::Luch))
+            .map_or(id.clone(), |w| w.id);
+        let (r, tls_port, own, conn) = {
+            let s = self.st.lock().await;
+            let r = s.found.get(&luch).cloned().ok_or_else(|| {
+                fdo::Error::InvalidArgs(format!("not a Luch receiver listed now: {id}"))
+            })?;
+            let own = s
+                .shows
+                .get(&luch)
+                .and_then(|sh| sh.now.as_ref())
+                .and_then(|n| n.from.as_ref())
+                .is_some_and(|f| f.id == self.sender_id);
+            let port = tls_port_of(&s, &r);
+            (r, port, own, s.conns.contains_key(&luch))
+        };
+        // This computer's own show goes on the connection that started it, as before 4o.
+        if own && conn {
+            return self.send_to(&luch, cmd).await;
+        }
+        let pinned = config_dir().ok().and_then(|d| pair::pinned_fp(&d, &luch));
+        let (Some(me), Some(pin)) = (self.ident.as_deref(), pinned) else {
+            return Err(fdo::Error::AccessDenied(format!(
+                "this computer is not paired with {}: only a paired device controls what it shows (`luchctl pair`)",
+                r.name
+            )));
+        };
+        if tls_port == 0 {
+            return Err(fdo::Error::AccessDenied(format!(
+                "{} was paired but now offers no encryption: refused",
+                r.name
+            )));
+        }
         let ip: std::net::IpAddr = r
             .address
             .parse()
             .map_err(|_| fdo::Error::Failed(format!("{} has no address to reach", r.name)))?;
-        let pinned = config_dir().ok().and_then(|d| pair::pinned_fp(&d, &id));
-        let me = self.ident.as_deref();
-        let (at, tls) = match (me, pinned) {
-            (Some(me), Some(pin)) if r.tls_port > 0 => {
-                (SocketAddr::new(ip, r.tls_port), Some((me, pin)))
-            }
-            (_, Some(_)) => {
-                return Err(fdo::Error::AccessDenied(format!(
-                    "{} was paired but now offers no encryption: refused",
-                    r.name
-                )))
-            }
-            _ => (SocketAddr::new(ip, r.port), None),
-        };
         let ifname = Some(r.ifname.as_str()).filter(|i| !i.is_empty());
-        show::control(at, ifname, tls, &self.sender_id, &self.host, &cmd)
-            .await
-            .map_err(|e| fdo::Error::Failed(format!("{}: {e}", r.name)))
+        let at = SocketAddr::new(ip, tls_port);
+        show::control(
+            at,
+            ifname,
+            Some((me, pin)),
+            &self.sender_id,
+            &self.host,
+            &cmd,
+        )
+        .await
+        .map_err(|e| fdo::Error::Failed(format!("{}: {e}", r.name)))
     }
 
     /// The last `media_state` from the receiver as JSON, "{}" when it plays nothing for us.
@@ -4120,7 +4162,8 @@ async fn run_channel(
                         }
                         // Another device stopped our show (PROTOCOL.md 4o): the person is told who.
                         if v["reason"] == "stopped_elsewhere" {
-                            let who = nav::line(v["who"].as_str().unwrap_or(""));
+                            // The mirror's own end is only logged: this is the one word of it.
+                            let who = who_stopped(&v);
                             note(&conn, &name, &limits::stopped_elsewhere_text(update::lang(), &who), 0).await;
                         }
                         // Only a show that still waited was not opened: after a cancel nobody is told so.
@@ -7476,6 +7519,12 @@ impl asks::Host for AskHost {
     }
 }
 
+/// The name in a `stop` of `stopped_elsewhere` (PROTOCOL.md 4o), for a notification: made up on another device, so
+/// one short line (as the show's line has names) and never markup; empty when it has none.
+fn who_stopped(v: &Value) -> String {
+    markup(&p::show::short(v["who"].as_str().unwrap_or("")))
+}
+
 /// Text for a notification, which servers may read as markup: a TV's name is shown as it is, never as a link or a
 /// picture.
 fn markup(s: &str) -> String {
@@ -8621,6 +8670,15 @@ mod tests {
                 addr
             }
         }
+    }
+
+    #[test]
+    fn who_stopped_the_show_is_one_short_plain_line() {
+        let v = json!({"t": "stop", "reason": "stopped_elsewhere", "who": " <b>Tom</b> & Jerry\n"});
+        assert_eq!(who_stopped(&v), "&lt;b&gt;Tom&lt;/b&gt; &amp; Jerry");
+        let long = json!({"who": "A".repeat(80)});
+        assert_eq!(who_stopped(&long), format!("{}…", "A".repeat(60)));
+        assert_eq!(who_stopped(&json!({"who": 3})), "");
     }
 
     /// An update installed while something is shown waits: luchd restarts only when nothing is mirrored or cast.

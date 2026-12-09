@@ -675,7 +675,7 @@ async fn await_ready(events: &mut broadcast::Receiver<Value>) -> Result<Value, S
                         v["detail"].as_str().unwrap_or("?")
                     ))
                 }
-                Ok(v) if v["t"] == "error" || v["t"] == "stop" => return Err(receiver_error(&v)),
+                Ok(v) if v["t"] == "stop" || answers_start(&v) => return Err(receiver_error(&v)),
                 Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
                 Err(_) => return Err("control channel closed".to_string()),
             }
@@ -683,6 +683,12 @@ async fn await_ready(events: &mut broadcast::Receiver<Value>) -> Result<Value, S
     })
     .await
     .map_err(|_| "receiver did not answer start".to_string())?
+}
+
+/// An error that refuses the start: one for `start`, or for nothing named (older receivers). One for another request
+/// on the same connection (a `media_cmd` of 4o, a `volume`) is not about this show.
+fn answers_start(v: &Value) -> bool {
+    v["t"] == "error" && matches!(v["for"].as_str(), None | Some("start"))
 }
 
 fn port_of(ready: &Value, k: &str) -> Option<u16> {
@@ -7533,6 +7539,10 @@ mod tests {
             }),
             Some(&json!({"codec": "audio/opus", "rate": 48000, "channels": 2, "frame_ms": 5})),
         );
+        // Another request's refusal on the same connection (PROTOCOL.md 4o) is passed over.
+        events_tx
+            .send(json!({"t": "error", "code": "cannot", "for": "media_cmd"}))
+            .unwrap();
         events_tx
             .send(json!({"t": "error", "code": "codec", "detail": "audio/opus", "for": "start"}))
             .unwrap();

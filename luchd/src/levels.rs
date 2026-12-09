@@ -44,6 +44,37 @@ pub async fn welcome(
     (w["t"] == "welcome").then_some(w)
 }
 
+/// The short query of a Luch receiver, all of it `within`: a TV paired with this computer over TLS (`tls`: its TLS
+/// address, this computer's certificate and the TV's pin), any other on its `plain` address. A TLS answer that is no
+/// welcome or a TLS failure that is not the time running out (another certificate, a TV that asks to pair again)
+/// falls back to the plain port in the time left: its welcome then tells the levels, not the show (to an unpaired
+/// sender a show is only busy). The welcome, and whether its show counts.
+pub async fn ask_luch(
+    plain: SocketAddr,
+    tls: Option<(SocketAddr, &pair::Identity, pair::Fingerprint)>,
+    ifname: Option<&str>,
+    id: &str,
+    host: &str,
+    within: Duration,
+) -> Option<(Value, bool)> {
+    let deadline = tokio::time::Instant::now() + within;
+    if let Some((at, me, pin)) = tls {
+        let asked = crate::probe_over(at, ifname, Some((me, pin)), id, host, within);
+        match tokio::time::timeout_at(deadline, asked).await {
+            Err(_) => return None,
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::TimedOut => return None,
+            Ok(Ok(w)) if w["t"] == "welcome" => return Some((w, true)),
+            Ok(_) => {}
+        }
+    }
+    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if left.is_zero() {
+        return None;
+    }
+    let w = welcome(plain, ifname, None, id, host, left).await?;
+    Some((w, tls.is_none()))
+}
+
 /// A Luch receiver's levels by the short query, as a TV nothing was known of shows them (the tests' and luch-parity's
 /// way in; `refresh` applies the welcome to what is known).
 #[cfg_attr(not(test), allow(dead_code))]
@@ -134,7 +165,8 @@ enum Ask {
 
 /// What it answered.
 enum Got {
-    Welcome(Value),
+    /// A welcome, and whether what it says of the show counts (not from the plain port of a paired TV).
+    Welcome(Value, bool),
     Cast(Value),
     Dlna(String, Option<String>),
 }
@@ -158,14 +190,7 @@ fn whom(
             continue;
         };
         let ifname = Some(r.ifname.clone()).filter(|i| !i.is_empty());
-        let tls_port = match r.tls_port {
-            0 => s
-                .welcomes
-                .get(&r.id)
-                .and_then(|w| w["tls_port"].as_u64())
-                .unwrap_or(0) as u16,
-            p => p,
-        };
+        let tls_port = crate::tls_port_of(s, r);
         out.push((
             r.id.clone(),
             Ask::Luch(SocketAddr::new(ip, r.port), ifname, tls_port),
@@ -181,10 +206,7 @@ fn whom(
     out.retain(|(id, ask)| {
         // A Cast TV or a DLNA renderer always takes its question; a Luch receiver only from 0.5 on (the probe).
         let tls = match ask {
-            Ask::Luch(..) => {
-                s.found.get(id).is_some_and(|r| r.tls_port > 0)
-                    || s.welcomes.get(id).is_some_and(|w| w["tls_port"].is_u64())
-            }
+            Ask::Luch(_, _, tls_port) => *tls_port > 0,
             _ => true,
         };
         let connected =
@@ -237,15 +259,15 @@ pub async fn refresh(
             async move {
                 let got = match ask {
                     Ask::Luch(addr, ifname, tls_port) => {
-                        let (at, tls) = match (me, pinned) {
+                        let tls = match (me, pinned) {
                             (Some(me), Some(pin)) if tls_port > 0 => {
-                                (SocketAddr::new(addr.ip(), tls_port), Some((me, pin)))
+                                Some((SocketAddr::new(addr.ip(), tls_port), me, pin))
                             }
-                            _ => (addr, None),
+                            _ => None,
                         };
-                        welcome(at, ifname.as_deref(), tls, sender_id, host, WITHIN)
+                        ask_luch(addr, tls, ifname.as_deref(), sender_id, host, WITHIN)
                             .await
-                            .map(Got::Welcome)
+                            .map(|(w, show)| Got::Welcome(w, show))
                     }
                     Ask::Cast(d) => tokio::time::timeout(WITHIN, tv::castv2::status(&d))
                         .await
@@ -263,7 +285,8 @@ pub async fn refresh(
     while let Some((id, got)) = all.next().await {
         st.lock().await.asking.remove(&id);
         match got {
-            Some(Got::Welcome(w)) => welcomed(&st, &conn, &id, &w).await,
+            Some(Got::Welcome(w, true)) => welcomed(&st, &conn, &id, &w).await,
+            Some(Got::Welcome(w, false)) => update(&st, &conn, &id, |l| l.apply_welcome(&w)).await,
             Some(Got::Cast(status)) => update(&st, &conn, &id, |l| l.apply_cast(&status)).await,
             Some(Got::Dlna(volume, mute)) => {
                 update(&st, &conn, &id, |l| {
@@ -464,6 +487,43 @@ mod tests {
             (hello["t"].as_str(), hello["probe"].as_bool()),
             (Some("hello"), Some(true))
         );
+    }
+
+    /// A paired TV whose TLS port shows another certificate is still asked on its plain port, within the one
+    /// deadline: its levels count, the show it tells an unpaired sender does not.
+    #[tokio::test]
+    async fn a_failed_tls_query_falls_back_to_the_plain_port_for_the_levels() {
+        let dir = std::env::temp_dir().join(format!("luch-fallback-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let me = pair::Identity::load(&dir).unwrap();
+        let (tv, other) = (crate::tests::tv::Tv::new(), crate::tests::tv::Tv::new());
+        let tls_at = tv.serve(|_, _, _, _| async {}).await;
+        let (plain, rx) = receiver(
+            json!({"t": "welcome", "v": 0, "volume": {"level": 35, "muted": false},
+            "show": {"kind": "busy"}}),
+        )
+        .await;
+        let t = Instant::now();
+        let (w, show) = ask_luch(
+            plain,
+            Some((tls_at, &me, other.fp)),
+            None,
+            "s",
+            "Linux Laptop",
+            WITHIN,
+        )
+        .await
+        .unwrap();
+        assert!(t.elapsed() < WITHIN);
+        assert_eq!((w["volume"]["level"].as_u64(), show), (Some(35), false));
+        assert_eq!(rx.await.unwrap()["probe"], true);
+        // Unpaired: the plain port, and its show counts.
+        let (plain, _rx) =
+            receiver(json!({"t": "welcome", "v": 0, "show": {"kind": "busy"}})).await;
+        let (_, show) = ask_luch(plain, None, None, "s", "Linux Laptop", WITHIN)
+            .await
+            .unwrap();
+        assert!(show);
     }
 
     #[tokio::test]

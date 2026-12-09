@@ -137,7 +137,7 @@ this TV, best first, as `{"kind","id","can","control_ms"}`: what each would do w
 the network adds `"via": "mice"`), and
 `levels` once the TV told its volume or battery (PROTOCOL.md 4e, `RefreshLevels`): `{"text": "🔊 35% · 🔋 80%",
 "volume": 35, "muted": false, "battery": 80, "charging": false}`, the numbers it has (no `volume` from a TV that keeps
-it in its amplifier, no `battery` without one), `text` as every Luch sender shows it next to the TV's name (no battery in it at 100%: a TV that told only a full battery has no `levels`);;
+it in its amplifier, no `battery` without one), `text` as every Luch sender shows it next to the TV's name (no battery in it at 100%: a TV that told only a full battery has no `levels`);
 `show` when a Luch TV shows something (PROTOCOL.md 4o; told only to a computer paired with it, over TLS; an
 unpaired one hears only that it is busy): `{"text": "▶ showing Big Buck Bunny from Linux Laptop", "buttons":
 [{"do": "pause", "label": "Pause"}, {"do": "skip", "by": -10, "label": "Back 10 s"}, ...]}`, `text` as every Luch
@@ -168,7 +168,8 @@ once every 30 s; luchd climbs it once by itself a second after it starts.
 
 Asks every TV listed for its volume, and its battery when it has one (PROTOCOL.md 4e), and returns at once: a Luch
 receiver not connected with a probe `hello` (the TV shows and keeps nothing; over TLS with its pin when it is paired
-with this computer, so that its welcome also says what it shows, `show`), a Google Cast TV for its status
+with this computer, so that its welcome also says what it shows, `show`; when TLS fails otherwise than by time, the
+plain port in the time left, for the levels only), a Google Cast TV for its status
 (`GET_STATUS`), a DLNA renderer over RenderingControl (`GetVolume`, `GetMute`). All at once, each given 1.5 s; each
 answer comes as `LevelsChanged` and in `Devices`' `levels`, one that does not come leaves the old values. A connected
 receiver is not asked: it pushes every change (`volume`, `device`, the battery in `stats`), and `SetVolume`'s answer
@@ -605,14 +606,16 @@ Controls what the receiver plays: `cmd` is a `media_cmd` without `"t"`, as JSON:
 
 ### `ShowControl(s id, s what, d by)`
 
-Controls what a Luch TV shows, whoever shows it (PROTOCOL.md 4o): `what` is `play`, `pause`, `toggle`, `seek`,
-`skip` (by `by` seconds, negative back; `by` is read for `skip` only), `next`, `prev` or `stop`, as the row's
-`show.buttons` offer them. It goes on a connection of its own, over TLS with the TV's pin when it is paired with this
-computer (else on the plain port, where the TV takes it only for this computer's own show), whose hello wants only
-`control`: the TV lets it in quietly (no toast, not listed as connected). Returns once the TV says what it shows now,
-or after 1.5 s without a refusal; fails with the TV's refusal in words (`only a paired device controls another's
-show`, `nothing is shown on the TV`, `the show cannot do that now`). The new state comes as `LevelsChanged` and in
-`Devices`. When another device stops this computer's show, luchd tells the person who did ("Phone stopped the show").
+Controls what a Luch TV shows, whoever shows it (PROTOCOL.md 4o): `what` is `play`, `pause`, `toggle`, `skip` (by
+`by` seconds, negative back; `by` is read for `skip` only), `next`, `prev` or `stop`, as the row's `show.buttons`
+offer them. `id` is the row's id or any of its ways: the show is the TV's Luch way's. This computer's own show goes
+on the connection that started it. Another's goes on a connection of its own, over TLS with the TV's pin, whose hello
+wants only `control`: the TV lets it in quietly (no toast, not listed as connected), and luchd waits 1.5 s for a
+refusal. A TV this computer is not paired with is not asked: `AccessDenied`, "not paired" (on its plain port it would
+refuse anyway, and an older receiver would take the hello for a sender and ask its person). Fails with the TV's
+refusal in words (`nothing is shown on the TV`, `the show cannot do that now`), or when it hung up without an
+answer. The new state comes as `LevelsChanged` and in `Devices`. When another device stops this computer's show,
+luchd tells the person who did ("Phone stopped the show").
 
 ### `MediaState(s id) → s`
 

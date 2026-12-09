@@ -47,7 +47,7 @@ test('a row says the TV, its model and what it does, then its volume and battery
 
 test('what the TV shows follows its levels, and its controls are the ones luchd offers', () => {
     const show = {text: '▶ showing Film from Phone', buttons: [
-        {do: 'pause', label: 'Pause'}, {do: 'skip', by: -10, label: 'Back 10 s'}, {do: 'volume', label: 'Louder'},
+        {do: 'pause', label: 'Pause'}, {do: 'skip', by: -10, label: 'Back 10 s'}, {do: 'volume', label: 'Louder'}, {do: 'seek', label: 'Start'},
         {do: 'stop'}]};
     assert.equal(label('Living room TV', 'TV', '', {levels: {text: '🔊 35%'}, show}),
         'Living room TV · TV — 🔊 35% · ▶ showing Film from Phone');

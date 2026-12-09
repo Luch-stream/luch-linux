@@ -82,7 +82,7 @@ impl Show {
         if s.kind == "busy" {
             return "▶ busy".into();
         }
-        let mut what = cut(s.title.as_deref().unwrap_or(""));
+        let mut what = short(s.title.as_deref().unwrap_or(""));
         if what.is_empty() {
             what = match s.kind.as_str() {
                 "mirror" => "screen",
@@ -99,7 +99,7 @@ impl Show {
         }
         let who = match &s.from {
             Some(f) if !f.id.is_empty() && f.id == own_id => "this device".into(),
-            Some(f) => Some(cut(f.name.as_deref().unwrap_or("")))
+            Some(f) => Some(short(f.name.as_deref().unwrap_or("")))
                 .filter(|n| !n.is_empty())
                 .unwrap_or_else(|| "another device".into()),
             None => "another device".into(),
@@ -157,8 +157,9 @@ impl Show {
     }
 }
 
-/// A title or a name as shown: the text rule, then at most 60 code points, trimmed, with `…` when cut.
-fn cut(s: &str) -> String {
+/// A title or a name as shown: the text rule, then at most 60 code points, trimmed, with `…` when cut (the name of
+/// who stopped a show, too).
+pub fn short(s: &str) -> String {
     let clean = line(s);
     if clean.chars().count() <= WHAT_MAX {
         return clean;
