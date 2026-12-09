@@ -7,7 +7,7 @@ the examples here and what older versions sent.
 
 | Path | What |
 |---|---|
-| `schema/<message>.json` | the message: `welcome`, `hello`, `display`, `start`, `error`, `screen_request`, `screen_answer` (and the rest of the schema directory); `common.json` holds the shared pieces (sizes, modes, MIME types) |
+| `schema/<message>.json` | the message: `welcome`, `hello`, `display`, `start`, `error`, `screen_request`, `screen_answer`, `report_started` (and the rest of the schema directory); `common.json` holds the shared pieces (sizes, modes, MIME types) |
 | `examples/<message>/` | messages that must validate: what each receiver or sender sends today |
 | `legacy/<message>/` | what older versions really sent: must **not** validate (nobody may send it again), but every reader must still read it (`legacy/welcome/README.md` says how) |
 | `invalid/<message>/` | messages that must not validate, so that every validator is seen to refuse them for the same reasons |
