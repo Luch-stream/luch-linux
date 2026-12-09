@@ -2,7 +2,8 @@
 //! (`control`), the control messages protocol/schema writes down as types (`msg`, checked against the schema with the `schema`
 //! feature), a mirror's colour, SDR or HDR (`color`), the media datagram (`wire`) and its redundant sound copies
 //! (`red`), the session numbers (`session`), H.264 parameter sets that a decoder shows at once (`h264`), the TV's
-//! volume and battery as senders show them (`levels`) and, with the `crypt` feature, pairing's commitments and
+//! volume and battery as senders show them (`levels`), what it shows and the controls for it (`show`), the text rule
+//! for what others made up (`text`) and, with the `crypt` feature, pairing's commitments and
 //! sealed media (`crypt`), and with the `crash` feature the automatic crash reports every program sends (`crash`). No
 //! platform code: it builds for Linux, Windows and anything else Rust targets.
 
@@ -22,6 +23,8 @@ pub mod red;
 pub mod schema;
 pub mod screen_ask;
 pub mod session;
+pub mod show;
+pub mod text;
 pub mod wire;
 
 /// The plain control port's version (older receivers); `VERSION_TLS` on the TLS port, with pairing (PROTOCOL.md 3a).

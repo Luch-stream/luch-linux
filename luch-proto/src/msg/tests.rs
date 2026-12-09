@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use super::*;
 use crate::schema;
 
-const MESSAGES: [&str; 8] = [
+const MESSAGES: [&str; 10] = [
     "welcome",
     "hello",
     "display",
@@ -17,6 +17,8 @@ const MESSAGES: [&str; 8] = [
     "device",
     "screen_request",
     "screen_answer",
+    "show_state",
+    "media_cmd",
 ];
 
 fn protocol() -> PathBuf {
@@ -68,6 +70,8 @@ fn through_type(message: &str, v: &Value) -> Value {
         "device" => DeviceMessage::read(v).to_value(),
         "screen_request" => ScreenRequest::read(v).to_value(),
         "screen_answer" => ScreenAnswer::read(v).to_value(),
+        "show_state" => ShowState::read(v).to_value(),
+        "media_cmd" => MediaCmd::read(v).to_value(),
         _ => unreachable!(),
     }
 }
@@ -401,6 +405,7 @@ fn every_field() -> Welcome {
             level: 40.0,
             muted: false,
         }),
+        show: Some(every_show()),
         sdk: Some(34),
         limits: Some(Limits {
             audio_latency_ms: Some(20),
@@ -491,9 +496,38 @@ fn every_field() -> Welcome {
     }
 }
 
+/// A show with every field, as a receiver would send it to a paired sender.
+fn every_show() -> Show {
+    Show {
+        kind: "media".into(),
+        from: Some(ShowFrom {
+            id: "5f0c3a52-8d7e-4c1b-9a51-2b7d0e9f4c10".into(),
+            name: Some("Linux Laptop".into()),
+        }),
+        title: Some("Big Buck Bunny".into()),
+        state: Some("playing".into()),
+        pos: Some(12.5),
+        dur: Some(Some(596.5)),
+        rate: Some(1.0),
+        live: Some(false),
+        at: Some(0),
+        of: Some(1),
+        can: Some(vec!["pause".into(), "stop".into()]),
+    }
+}
+
 /// The fields the schema names for each object of `value`, against the ones `value` has: the same, at every level.
 /// Maps keyed by MIME type (patternProperties, additionalProperties schemas) are walked into, not compared.
 fn same_fields(root: &Value, node: &Value, value: &Value, at: &str, missing: &mut Vec<String>) {
+    // A piece of common.json (the show) is walked in there, its own `$ref`s against it.
+    if let Some(path) = node["$ref"]
+        .as_str()
+        .and_then(|r| r.strip_prefix("common.json#/"))
+    {
+        let common = schema::schema("common");
+        let piece = path.split('/').fold(&common, |n, k| &n[k]).clone();
+        return same_fields(&common, &piece, value, at, missing);
+    }
     let node = resolve(root, node);
     for key in ["oneOf", "anyOf"] {
         if let Some(alts) = node[key].as_array() {
@@ -541,7 +575,7 @@ fn value_type(v: &Value) -> &'static str {
     }
 }
 
-/// A `$ref` within the schema followed; `common.json` ones lead to plain values and need no walking.
+/// A `$ref` within the schema followed (`same_fields` follows those into `common.json`).
 fn resolve(root: &Value, node: &Value) -> Value {
     match node["$ref"].as_str().and_then(|r| r.strip_prefix("#/")) {
         Some(path) => resolve(root, path.split('/').fold(root, |n, k| &n[k])),
@@ -686,7 +720,19 @@ fn the_other_types_have_every_field_of_their_schemas() {
         .collect();
     named.sort();
     assert_eq!(both, named, "screen_answer");
+    let show = ShowState {
+        show: Some(every_show()),
+    };
+    let cmd = MediaCmd {
+        do_: "sub".into(),
+        pos: Some(1.0),
+        by: Some(-10.0),
+        rate: Some(1.5),
+        id: Some(None),
+    };
     for (m, v) in [
+        ("show_state", show.to_value()),
+        ("media_cmd", cmd.to_value()),
         ("screen_request", request.to_value()),
         ("device", device.to_value()),
         ("hello", hello.to_value()),
@@ -751,4 +797,43 @@ fn output_reads_and_sizes_read_as_protocol_5_says() {
     ] {
         assert_eq!(size_of(bad), None, "{bad}");
     }
+}
+
+/// The show (PROTOCOL.md 4o): null is kept apart from left out where the schema allows it (a live stream's `dur`,
+/// subtitles off), a value of the wrong type reads as absent, and a push whose show is not an object carries none.
+#[test]
+fn a_show_and_a_media_cmd_read_as_the_schema_has_them() {
+    let s = ShowState::read(
+        &json!({"t": "show_state", "show": {"kind": "media", "dur": null, "at": 2.0,
+        "of": "12", "title": 3, "from": {"id": "x"}}}),
+    )
+    .show
+    .unwrap();
+    assert_eq!(
+        (s.dur, s.at, s.of, s.title, s.from.unwrap().name),
+        (Some(None), Some(2), None, None, None)
+    );
+    assert_eq!(
+        Show::read(&json!({"kind": "media", "dur": 5})).dur,
+        Some(Some(5.0))
+    );
+    assert_eq!(Show::read(&json!({"kind": "media"})).dur, None);
+    for none in [
+        json!({"t": "show_state"}),
+        json!({"t": "show_state", "show": "busy"}),
+    ] {
+        assert_eq!(ShowState::read(&none).show, None, "{none}");
+    }
+    let off = MediaCmd::read(&json!({"t": "media_cmd", "do": "sub", "id": null}));
+    assert_eq!((off.do_.as_str(), off.id), ("sub", Some(None)));
+    let skip = MediaCmd {
+        do_: "skip".into(),
+        by: Some(10.0),
+        ..MediaCmd::default()
+    };
+    assert_eq!(
+        skip.to_value(),
+        json!({"t": "media_cmd", "do": "skip", "by": 10.0})
+    );
+    schema::assert_valid("media_cmd", &skip.to_value());
 }

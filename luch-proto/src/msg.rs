@@ -1,7 +1,8 @@
 //! The control messages protocol/schema writes down (luch-android's `protocol/`, copied into `luch-proto/protocol`
-//! with `sync.sh`), as types: `welcome`, `hello`, `display`, `start` and `error`. What a program sends is built from
-//! them, so a field of the wrong type does not compile; the tests check that they match the schema field for field
-//! and that every example and every older version's message (protocol/legacy) reads.
+//! with `sync.sh`), as types: `welcome`, `hello`, `display`, `start`, `error` and the others of the schema
+//! directory. What a program sends is built from them, so a field of the wrong type does not compile; the tests check
+//! that they match the schema field for field and that every example and every older version's message
+//! (protocol/legacy) reads.
 //!
 //! Reading is lenient, as PROTOCOL.md 3 asks: a field of the wrong type reads as absent and the rest of the message as
 //! usual, an unknown field is ignored, and what older receivers sent reads with the meaning protocol/legacy gives it
@@ -142,6 +143,9 @@ pub struct Welcome {
     /// Left out when apps may not set the volume (Android before 0.7 sent `null`, which reads as left out).
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub volume: Option<Volume>,
+    /// What the TV shows now (PROTOCOL.md 4o); left out by an older receiver.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub show: Option<Show>,
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub sdk: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
@@ -897,6 +901,106 @@ pub struct ScreenAnswer {
 
 impl Message for ScreenAnswer {
     const T: &'static str = "screen_answer";
+}
+
+/// A value that may be null on purpose (`dur` of a live stream, `sub`'s `id` to turn subtitles off): left out is
+/// None, null is Some(None), anything of the wrong type is left out.
+fn nullable<'de, D: Deserializer<'de>, T: DeserializeOwned>(
+    d: D,
+) -> Result<Option<Option<T>>, D::Error> {
+    Ok(match Value::deserialize(d)? {
+        Value::Null => Some(None),
+        v => T::deserialize(v).ok().map(Some),
+    })
+}
+
+/// What the TV shows now (PROTOCOL.md 4o; common.json's `show`), in the welcome and in `show_state`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Show {
+    /// "none", "busy", "mirror", "audio", "media", "photo" or "doc"; another reads as it is and shows nothing.
+    #[serde(deserialize_with = "lenient_or_default")]
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub from: Option<ShowFrom>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub title: Option<String>,
+    /// "loading", "playing" or "paused".
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub state: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub pos: Option<f64>,
+    /// Some(None): null, a live stream or not known.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "nullable")]
+    pub dur: Option<Option<f64>>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub rate: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub live: Option<bool>,
+    /// The photo or the page shown, from 0.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "whole")]
+    pub at: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "whole")]
+    pub of: Option<u32>,
+    /// The `media_cmd` do's that work on it now.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_list"
+    )]
+    pub can: Option<Vec<String>>,
+}
+
+impl Show {
+    /// A show read leniently: fields that do not fit are left out; not an object, an empty one.
+    pub fn read(v: &Value) -> Show {
+        Show::deserialize(v).unwrap_or_default()
+    }
+}
+
+/// Whose show it is: its sender's hello `id` and `name`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShowFrom {
+    #[serde(deserialize_with = "lenient_or_default")]
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub name: Option<String>,
+}
+
+/// The TV's show changed (PROTOCOL.md 4o; protocol/schema/show_state.json): pushed to paired senders only.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShowState {
+    /// None when it is missing or not an object: such a push changes nothing.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub show: Option<Show>,
+}
+
+impl Message for ShowState {
+    const T: &'static str = "show_state";
+}
+
+/// A sender asks the TV to change what it shows (PROTOCOL.md 4b, 4o; protocol/schema/media_cmd.json).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MediaCmd {
+    #[serde(rename = "do", deserialize_with = "lenient_or_default")]
+    pub do_: String,
+    /// seek: seconds from the start.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub pos: Option<f64>,
+    /// skip: seconds, negative backwards.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub by: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub rate: Option<f64>,
+    /// audio, sub: the track's id; Some(None), null, turns subtitles off.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "nullable")]
+    pub id: Option<Option<String>>,
+}
+
+impl Message for MediaCmd {
+    const T: &'static str = "media_cmd";
 }
 
 impl Welcome {

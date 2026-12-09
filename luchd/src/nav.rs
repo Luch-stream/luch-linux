@@ -21,26 +21,8 @@ pub fn parse(json: &str) -> Result<Value, String> {
     }
 }
 
-/// The text rule of PROTOCOL.md 4b, as on every side: control, invisible and direction characters (line breaks,
-/// U+2028, U+200B, U+202E…) as a space, runs of spaces as one, trimmed, at most 200 code points, trimmed again.
-pub const TEXT_MAX: usize = 200;
-pub fn line(s: &str) -> String {
-    let unsafe_char = |c: char| {
-        c.is_control()
-            || matches!(c, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}'
-                | '\u{feff}' | '\u{fff9}'..='\u{fffb}')
-    };
-    let spaced: String = s
-        .chars()
-        .map(|c| if unsafe_char(c) { ' ' } else { c })
-        .collect();
-    let one = spaced.split_whitespace().collect::<Vec<_>>().join(" ");
-    one.chars()
-        .take(TEXT_MAX)
-        .collect::<String>()
-        .trim_end()
-        .to_string()
-}
+/// The text rule of PROTOCOL.md 4b, as on every side (luch-proto's, which a TV's show is said by too).
+pub use luch_proto::text::line;
 
 /// A JSON number only (a string of one is not), finite, 0 to 2^53 - 1.
 fn number(v: &Value) -> Option<Value> {
