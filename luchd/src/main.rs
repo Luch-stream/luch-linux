@@ -39,6 +39,7 @@ mod problem;
 mod quiet;
 mod report_send;
 mod reports;
+mod show;
 #[cfg(test)]
 mod sound_path;
 mod sync;
@@ -147,6 +148,10 @@ struct State {
     volumes: HashMap<String, Value>, // id -> the receiver's last {"level","muted"} (PROTOCOL.md 4e)
     /// id (a way to a TV) -> its volume and battery for the menus (levels.rs, PROTOCOL.md 4e).
     levels: HashMap<String, levels::Levels>,
+    /// id (a way to a TV) -> what it shows (show.rs, PROTOCOL.md 4o), kept as its levels are.
+    shows: HashMap<String, show::Show>,
+    /// This computer's hello id: a show of its own is said to be "from this device".
+    own_id: String,
     /// Ways whose short query for levels is under way.
     asking: std::collections::HashSet<String>,
     /// Ways by when their short query was last made, answered or not: none is asked twice within 5 s.
@@ -398,6 +403,9 @@ impl Luch {
             if let Some(l) = levels::of_row(&s, &g.ways) {
                 row["levels"] = l;
             }
+            if let Some(show) = levels::show_of_row(&s, &g.ways) {
+                row["show"] = show;
+            }
             row
         });
         Value::Array(rows.collect()).to_string()
@@ -413,6 +421,7 @@ impl Luch {
             conn.clone(),
             self.tvs.clone(),
             self.http.clone(),
+            self.ident.clone(),
             self.sender_id.clone(),
             self.host.clone(),
         ));
@@ -1670,6 +1679,41 @@ impl Luch {
         }
         v["t"] = json!("media_cmd");
         self.send_to(&id, v).await
+    }
+
+    /// A control of what a Luch TV shows, whoever shows it (PROTOCOL.md 4o; `Devices`' `show.buttons`): `what` is
+    /// `play`, `pause`, `toggle`, `seek`, `skip` (by `by` seconds, negative back), `next`, `prev` or `stop`. Sent on
+    /// a connection of its own (TLS with the TV's pin when it is paired with this computer), which the TV lets in
+    /// quietly; fails with the TV's refusal in words (only a paired device controls another's show, nothing shown,
+    /// the show cannot do that now).
+    async fn show_control(&self, id: String, what: String, by: f64) -> fdo::Result<()> {
+        let cmd = show::command(&what, by).map_err(fdo::Error::InvalidArgs)?;
+        let r = self.st.lock().await.found.get(&id).cloned();
+        let r = r.ok_or_else(|| {
+            fdo::Error::InvalidArgs(format!("not a Luch receiver listed now: {id}"))
+        })?;
+        let ip: std::net::IpAddr = r
+            .address
+            .parse()
+            .map_err(|_| fdo::Error::Failed(format!("{} has no address to reach", r.name)))?;
+        let pinned = config_dir().ok().and_then(|d| pair::pinned_fp(&d, &id));
+        let me = self.ident.as_deref();
+        let (at, tls) = match (me, pinned) {
+            (Some(me), Some(pin)) if r.tls_port > 0 => {
+                (SocketAddr::new(ip, r.tls_port), Some((me, pin)))
+            }
+            (_, Some(_)) => {
+                return Err(fdo::Error::AccessDenied(format!(
+                    "{} was paired but now offers no encryption: refused",
+                    r.name
+                )))
+            }
+            _ => (SocketAddr::new(ip, r.port), None),
+        };
+        let ifname = Some(r.ifname.as_str()).filter(|i| !i.is_empty());
+        show::control(at, ifname, tls, &self.sender_id, &self.host, &cmd)
+            .await
+            .map_err(|e| fdo::Error::Failed(format!("{}: {e}", r.name)))
     }
 
     /// The last `media_state` from the receiver as JSON, "{}" when it plays nothing for us.
@@ -3519,7 +3563,12 @@ struct Opened {
 /// (section 1e). `probe`: discovery only asks who is there, and says bye after the welcome. This is the plain hello;
 /// open_channel makes it the TLS one.
 fn hello(id: &str, host: &str, token: Option<&str>, probe: bool) -> Value {
-    let mut h = p::control::hello(id, host, &["mirror", "media", "photo", "reports", "input"]);
+    // `show`: the TV's show_state pushes on this connection (PROTOCOL.md 4o), for its row in the menus.
+    let mut h = p::control::hello(
+        id,
+        host,
+        &["mirror", "media", "photo", "reports", "input", "show"],
+    );
     if let Some(t) = token {
         h["token"] = json!(t);
     }
@@ -3576,10 +3625,41 @@ async fn probe(
     token: Option<&str>,
     connect_in: Duration,
 ) -> io::Result<Value> {
-    let h = hello(id, host, token, true);
+    probe_hello(
+        addr,
+        ifname,
+        None,
+        &hello(id, host, token, true),
+        connect_in,
+    )
+    .await
+}
+
+/// The same probe, over TLS with `tls` (this computer's certificate and the receiver's pin) at `addr`, the TLS port,
+/// for a receiver paired with this computer: the short query of PROTOCOL.md 4e, whose welcome then says what the TV
+/// shows (4o).
+pub(crate) async fn probe_over(
+    addr: SocketAddr,
+    ifname: Option<&str>,
+    tls: Option<(&pair::Identity, pair::Fingerprint)>,
+    id: &str,
+    host: &str,
+    connect_in: Duration,
+) -> io::Result<Value> {
+    probe_hello(addr, ifname, tls, &hello(id, host, None, true), connect_in).await
+}
+
+/// `h` and the first answer to it, then bye.
+async fn probe_hello(
+    addr: SocketAddr,
+    ifname: Option<&str>,
+    tls: Option<(&pair::Identity, pair::Fingerprint)>,
+    h: &Value,
+    connect_in: Duration,
+) -> io::Result<Value> {
     let mut o = timeout(connect_in + find::scan::WELCOME_TIMEOUT, async {
         let stream = connect_from(addr, ifname, connect_in).await?;
-        open_channel(stream, &h, None, None).await
+        open_channel(stream, h, tls.map(|t| t.0), tls.map(|t| t.1)).await
     })
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "no welcome"))??;
@@ -3723,7 +3803,7 @@ async fn install(
         r.ifname,
         if secure { ", TLS" } else { ", not encrypted" }
     );
-    levels::update(st, conn, &id, |l| l.apply_welcome(&welcome)).await;
+    levels::welcomed(st, conn, &id, &welcome).await;
     changed(conn).await;
     tokio::spawn(run_channel(
         r.name,
@@ -4009,8 +4089,8 @@ async fn run_channel(
                         levels::heard(&st, &conn, &id, &v).await;
                         let _ = events.send(v);
                     }
-                    // The TV's battery, pushed in a session or not (PROTOCOL.md 4e).
-                    "device" => levels::heard(&st, &conn, &id, &v).await,
+                    // The TV's battery, pushed in a session or not (PROTOCOL.md 4e), and what it shows (4o).
+                    "device" | "show_state" => levels::heard(&st, &conn, &id, &v).await,
                     "app_opened" => {
                         wait_over(&st, &conn, &id).await;
                         let _ = events.send(v);
@@ -4037,6 +4117,11 @@ async fn run_channel(
                         if was_playing {
                             media_changed(&conn, &id, &json!({"t": "media_state", "state": "stopped",
                                                                "reason": v["reason"]})).await;
+                        }
+                        // Another device stopped our show (PROTOCOL.md 4o): the person is told who.
+                        if v["reason"] == "stopped_elsewhere" {
+                            let who = nav::line(v["who"].as_str().unwrap_or(""));
+                            note(&conn, &name, &limits::stopped_elsewhere_text(update::lang(), &who), 0).await;
                         }
                         // Only a show that still waited was not opened: after a cancel nobody is told so.
                         if let Some(w) = st.lock().await.waiting.remove(&id) {
@@ -7529,6 +7614,7 @@ async fn serve() -> Result<(), Box<dyn Error>> {
     let id = sender_id()?;
     let host = short_host();
     let st = Shared::default();
+    st.lock().await.own_id = id.clone();
     let ident = match config_dir()
         .map_err(Box::<dyn Error>::from)
         .and_then(|d| pair::Identity::load(&d))

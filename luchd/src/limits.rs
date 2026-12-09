@@ -224,6 +224,19 @@ pub fn nobody_opened_text(lang: &str) -> &'static str {
     }
 }
 
+/// The receiver's `stop` with reason `stopped_elsewhere` (PROTOCOL.md 4o): `who`, the hello name of the device that
+/// stopped this computer's show, already one plain line; another device when it is empty.
+pub fn stopped_elsewhere_text(lang: &str, who: &str) -> String {
+    match (lang, who.is_empty()) {
+        ("ru", true) => "Показ остановили с другого устройства".into(),
+        ("ru", false) => format!("{who} остановил(а) показ"),
+        ("uk", true) => "Показ зупинили з іншого пристрою".into(),
+        ("uk", false) => format!("{who} зупинив(-ла) показ"),
+        (_, true) => "Another device stopped the show".into(),
+        (_, false) => format!("{who} stopped the show"),
+    }
+}
+
 /// What the receiver's `{"t":"stop","by":"receiver","reason":...}` means.
 pub fn stop_reason(v: &Value) -> &'static str {
     match v["reason"].as_str() {
@@ -232,6 +245,7 @@ pub fn stop_reason(v: &Value) -> &'static str {
             "the picture was closed on the receiver (Home, another app, or its screen went off)"
         }
         Some("screen_not_shown") => nobody_opened_text("en"),
+        Some("stopped_elsewhere") => "another device stopped it",
         _ => "stopped by receiver",
     }
 }
@@ -397,6 +411,27 @@ mod tests {
         assert_eq!(
             stop_reason(&json!({"reason": "screen_not_shown"})),
             "Nobody opened the show on the TV"
+        );
+        assert_eq!(
+            stop_reason(&json!({"reason": "stopped_elsewhere", "who": "Phone"})),
+            "another device stopped it"
+        );
+    }
+
+    /// Another paired device stopped this computer's show (PROTOCOL.md 4o): the person hears who.
+    #[test]
+    fn who_stopped_the_show_is_said() {
+        assert_eq!(
+            stopped_elsewhere_text("en", "Phone"),
+            "Phone stopped the show"
+        );
+        assert_eq!(
+            stopped_elsewhere_text("en", ""),
+            "Another device stopped the show"
+        );
+        assert_eq!(
+            stopped_elsewhere_text("ru", "Phone"),
+            "Phone остановил(а) показ"
         );
     }
 

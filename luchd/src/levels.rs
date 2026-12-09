@@ -3,6 +3,8 @@
 //! with the short query (a probe hello: the TV shows and keeps nothing) when a menu opens (`RefreshLevels`). A Cast TV
 //! is asked for its RECEIVER_STATUS, a DLNA renderer for its RenderingControl's volume and mute. Each answer is told
 //! as it comes (`LevelsChanged`); none is waited for, and one that does not come in time leaves the old values.
+//! What a Luch TV shows (PROTOCOL.md 4o, show.rs) comes with the same welcomes and pushes, and is told the same way:
+//! a paired TV is asked over TLS with its pin, so that its welcome says what it shows and who shows it.
 
 use std::{
     collections::HashSet,
@@ -15,25 +17,30 @@ pub use luch_proto::levels::{should_ask, Levels};
 use serde_json::Value;
 use zbus::{object_server::SignalEmitter, Connection};
 
-use crate::{tv, Luch, Shared, State};
+use crate::{pair, show::Show, tv, Luch, Shared, State};
 
 /// How long one TV is given to answer the short query: connecting and its answer together.
 pub const WITHIN: Duration = Duration::from_millis(1500);
 
-/// A Luch receiver's welcome to the short query: a probe hello on its plain port, the welcome, bye (PROTOCOL.md 1b,
-/// 4e). `id` and `host` are this computer's, as in every hello. None when nothing like a welcome comes `within`, the
-/// connection included.
-async fn welcome(
+/// A Luch receiver's welcome to the short query: a probe hello, the welcome, bye (PROTOCOL.md 1b, 4e). On its plain
+/// port, or with `tls` (this computer's certificate and the TV's pin) on its TLS port at `addr`, for a TV paired
+/// with this computer: only that welcome says what it shows (4o). `id` and `host` are this computer's, as in every
+/// hello. None when nothing like a welcome comes `within`, the connection included.
+pub async fn welcome(
     addr: SocketAddr,
     ifname: Option<&str>,
+    tls: Option<(&pair::Identity, pair::Fingerprint)>,
     id: &str,
     host: &str,
     within: Duration,
 ) -> Option<Value> {
-    let w = tokio::time::timeout(within, crate::probe(addr, ifname, id, host, None, within))
-        .await
-        .ok()?
-        .ok()?;
+    let w = tokio::time::timeout(
+        within,
+        crate::probe_over(addr, ifname, tls, id, host, within),
+    )
+    .await
+    .ok()?
+    .ok()?;
     (w["t"] == "welcome").then_some(w)
 }
 
@@ -47,31 +54,33 @@ pub async fn query(
     host: &str,
     within: Duration,
 ) -> Option<Levels> {
-    let w = welcome(addr, ifname, id, host, within).await?;
+    let w = welcome(addr, ifname, None, id, host, within).await?;
     let mut l = Levels::default();
     l.apply_welcome(&w);
     Some(l)
 }
 
-/// Applies `f` to what is known of `id`, the values heard now (`heard`) or not; when they changed, tells it
-/// (`LevelsChanged`, the tray).
+/// Applies `f` to what is known of `id`, its levels and its show, heard now (`heard`) or not; when they changed,
+/// tells it (`LevelsChanged`, the tray).
 async fn change(
     st: &Shared,
     conn: &Connection,
     id: &str,
     heard: bool,
-    f: impl FnOnce(&mut Levels, Duration),
+    f: impl FnOnce(&mut Levels, &mut Show, Duration),
 ) {
     let now = {
-        let mut s = st.lock().await;
+        let mut guard = st.lock().await;
+        let s = &mut *guard;
         let ago = s.heard.get(id).map_or(Duration::MAX, Instant::elapsed);
         if heard {
             s.heard.insert(id.to_string(), Instant::now());
         }
         let l = s.levels.entry(id.to_string()).or_default();
-        let before = l.clone();
-        f(l, ago);
-        (*l != before).then(|| l.to_json())
+        let show = s.shows.entry(id.to_string()).or_default();
+        let before = (l.clone(), show.clone());
+        f(l, show, ago);
+        ((l.clone(), show.clone()) != before).then(|| way_json(l, show, &s.own_id))
     };
     if let Some(json) = now {
         crate::tray::changed();
@@ -81,21 +90,44 @@ async fn change(
     }
 }
 
-/// Applies a line heard from or about `id` (a welcome, a pushed line, an answer) to what is known of it.
-pub async fn update(st: &Shared, conn: &Connection, id: &str, f: impl FnOnce(&mut Levels)) {
-    change(st, conn, id, true, |l, _| f(l)).await;
+/// A way's levels as `LevelsChanged` tells them, with its show (`show`, as in `Devices`) when something is shown.
+fn way_json(l: &Levels, show: &Show, own_id: &str) -> Value {
+    let mut v = l.to_json();
+    let s = show.to_json(own_id);
+    if s.get("text").is_some() {
+        v["show"] = s;
+    }
+    v
 }
 
-/// A line a connected receiver sent: its levels when it is about them (`volume`, `device`, `stats`).
+/// Applies a line heard from or about `id` (a welcome, a pushed line, an answer) to what is known of it.
+pub async fn update(st: &Shared, conn: &Connection, id: &str, f: impl FnOnce(&mut Levels)) {
+    change(st, conn, id, true, |l, _, _| f(l)).await;
+}
+
+/// A welcome from `id` (a connection's, the short query's): its levels and what it shows.
+pub async fn welcomed(st: &Shared, conn: &Connection, id: &str, w: &Value) {
+    change(st, conn, id, true, |l, s, _| {
+        l.apply_welcome(w);
+        s.apply_welcome(w);
+    })
+    .await;
+}
+
+/// A line a connected receiver sent: its levels when it is about them (`volume`, `device`, `stats`), its show
+/// (`show_state`).
 pub async fn heard(st: &Shared, conn: &Connection, id: &str, v: &Value) {
-    if matches!(v["t"].as_str(), Some("volume" | "device" | "stats")) {
-        update(st, conn, id, |l| l.apply(v)).await;
+    match v["t"].as_str() {
+        Some("volume" | "device" | "stats") => update(st, conn, id, |l| l.apply(v)).await,
+        Some("show_state") => change(st, conn, id, true, |_, s, _| s.apply(v)).await,
+        _ => {}
     }
 }
 
 /// What one way to a TV is asked, and where.
 enum Ask {
-    Luch(SocketAddr, Option<String>),
+    /// Its plain address, its interface, and its TLS port (0: none).
+    Luch(SocketAddr, Option<String>, u16),
     Cast(tv::Device),
     Dlna(tv::Device),
 }
@@ -126,7 +158,18 @@ fn whom(
             continue;
         };
         let ifname = Some(r.ifname.clone()).filter(|i| !i.is_empty());
-        out.push((r.id.clone(), Ask::Luch(SocketAddr::new(ip, r.port), ifname)));
+        let tls_port = match r.tls_port {
+            0 => s
+                .welcomes
+                .get(&r.id)
+                .and_then(|w| w["tls_port"].as_u64())
+                .unwrap_or(0) as u16,
+            p => p,
+        };
+        out.push((
+            r.id.clone(),
+            Ask::Luch(SocketAddr::new(ip, r.port), ifname, tls_port),
+        ));
     }
     for d in devices {
         match d.kind {
@@ -157,15 +200,18 @@ fn whom(
 }
 
 /// The short query to every TV that is to be asked, all at once; each answer is applied as it comes, each failure
-/// keeps young values and clears old ones. Returns when all answered or gave up.
+/// keeps young values and clears old ones. Returns when all answered or gave up. A Luch TV paired with this computer
+/// (`ident`, and its pin) is asked on its TLS port, any other on its plain one.
 pub async fn refresh(
     st: Shared,
     conn: Connection,
     tvs: std::sync::Arc<tv::Tvs>,
     http: reqwest::Client,
+    ident: Option<std::sync::Arc<pair::Identity>>,
     sender_id: String,
     host: String,
 ) {
+    let dir = crate::config_dir().ok();
     let devices = tvs.devices();
     let mut playing = HashSet::new();
     let ids: Vec<String> = {
@@ -186,10 +232,18 @@ pub async fn refresh(
         .into_iter()
         .map(|(id, ask)| {
             let (http, sender_id, host) = (&http, &sender_id, &host);
+            let pinned = dir.as_deref().and_then(|d| pair::pinned_fp(d, &id));
+            let me = ident.as_deref();
             async move {
                 let got = match ask {
-                    Ask::Luch(addr, ifname) => {
-                        welcome(addr, ifname.as_deref(), sender_id, host, WITHIN)
+                    Ask::Luch(addr, ifname, tls_port) => {
+                        let (at, tls) = match (me, pinned) {
+                            (Some(me), Some(pin)) if tls_port > 0 => {
+                                (SocketAddr::new(addr.ip(), tls_port), Some((me, pin)))
+                            }
+                            _ => (addr, None),
+                        };
+                        welcome(at, ifname.as_deref(), tls, sender_id, host, WITHIN)
                             .await
                             .map(Got::Welcome)
                     }
@@ -209,7 +263,7 @@ pub async fn refresh(
     while let Some((id, got)) = all.next().await {
         st.lock().await.asking.remove(&id);
         match got {
-            Some(Got::Welcome(w)) => update(&st, &conn, &id, |l| l.apply_welcome(&w)).await,
+            Some(Got::Welcome(w)) => welcomed(&st, &conn, &id, &w).await,
             Some(Got::Cast(status)) => update(&st, &conn, &id, |l| l.apply_cast(&status)).await,
             Some(Got::Dlna(volume, mute)) => {
                 update(&st, &conn, &id, |l| {
@@ -217,7 +271,13 @@ pub async fn refresh(
                 })
                 .await
             }
-            None => change(&st, &conn, &id, false, |l, ago| l.query_failed(ago)).await,
+            None => {
+                change(&st, &conn, &id, false, |l, s, ago| {
+                    l.query_failed(ago);
+                    s.query_failed(ago);
+                })
+                .await
+            }
         }
     }
 }
@@ -229,6 +289,14 @@ pub fn of_row(s: &crate::State, ways: &[tv::Entry]) -> Option<Value> {
         .filter_map(|w| s.levels.get(&w.id))
         .find(|l| !l.text().is_empty())
         .map(Levels::to_json)
+}
+
+/// The show of a row of `Devices`: that of its first way that shows something, as `Show::to_json` has it.
+pub fn show_of_row(s: &crate::State, ways: &[tv::Entry]) -> Option<Value> {
+    ways.iter()
+        .filter_map(|w| s.shows.get(&w.id))
+        .map(|sh| sh.to_json(&s.own_id))
+        .find(|j| j.get("text").is_some())
 }
 
 #[cfg(test)]

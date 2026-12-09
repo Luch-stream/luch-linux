@@ -485,6 +485,7 @@ fn receiver_stop(v: &Value) -> Option<String> {
         "back" => "Back was pressed on it",
         "screen_closed" => "it left the picture (Home, another app, or its window closed)",
         "replaced" => "another device took its place",
+        "stopped_elsewhere" => "another device stopped it",
         _ => return None,
     };
     Some(format!("{RECEIVER_ENDED}{why}"))

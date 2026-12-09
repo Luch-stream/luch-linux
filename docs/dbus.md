@@ -137,7 +137,12 @@ this TV, best first, as `{"kind","id","can","control_ms"}`: what each would do w
 the network adds `"via": "mice"`), and
 `levels` once the TV told its volume or battery (PROTOCOL.md 4e, `RefreshLevels`): `{"text": "🔊 35% · 🔋 80%",
 "volume": 35, "muted": false, "battery": 80, "charging": false}`, the numbers it has (no `volume` from a TV that keeps
-it in its amplifier, no `battery` without one), `text` as every Luch sender shows it next to the TV's name (no battery in it at 100%: a TV that told only a full battery has no `levels`); and
+it in its amplifier, no `battery` without one), `text` as every Luch sender shows it next to the TV's name (no battery in it at 100%: a TV that told only a full battery has no `levels`);;
+`show` when a Luch TV shows something (PROTOCOL.md 4o; told only to a computer paired with it, over TLS; an
+unpaired one hears only that it is busy): `{"text": "▶ showing Big Buck Bunny from Linux Laptop", "buttons":
+[{"do": "pause", "label": "Pause"}, {"do": "skip", "by": -10, "label": "Back 10 s"}, ...]}`, `text` as every Luch
+sender shows it after the levels (`⏸ paused …`, `▶ busy`, `from this device` for this computer's own show), each
+button what `ShowControl` sends for it, in the menu's order; and
 `"screen": false` on a device without a screen (a HomePod, an AirPort, an AirPlay speaker: its `can` has no
 `mirror`, `media` or `photo`; TVs have no `screen` field). `Mirror` with a way's own id from `transports` uses that
 way when it mirrors (a Cast or Luch TV that is a Miracast sink too). The apps show each way with its icon and a line
@@ -162,7 +167,8 @@ once every 30 s; luchd climbs it once by itself a second after it starts.
 ### `RefreshLevels()`
 
 Asks every TV listed for its volume, and its battery when it has one (PROTOCOL.md 4e), and returns at once: a Luch
-receiver not connected with a probe `hello` (the TV shows and keeps nothing), a Google Cast TV for its status
+receiver not connected with a probe `hello` (the TV shows and keeps nothing; over TLS with its pin when it is paired
+with this computer, so that its welcome also says what it shows, `show`), a Google Cast TV for its status
 (`GET_STATUS`), a DLNA renderer over RenderingControl (`GetVolume`, `GetMute`). All at once, each given 1.5 s; each
 answer comes as `LevelsChanged` and in `Devices`' `levels`, one that does not come leaves the old values. A connected
 receiver is not asked: it pushes every change (`volume`, `device`, the battery in `stats`), and `SetVolume`'s answer
@@ -597,6 +603,17 @@ Controls what the receiver plays: `cmd` is a `media_cmd` without `"t"`, as JSON:
 `{"do":"seek","pos":90}`, `{"do":"skip","by":-10}`, `{"do":"rate","rate":1.5}`, `{"do":"audio","id":"a2"}`,
 `{"do":"sub","id":"s0"}` (`null`: off), `{"do":"state"}` (report now).
 
+### `ShowControl(s id, s what, d by)`
+
+Controls what a Luch TV shows, whoever shows it (PROTOCOL.md 4o): `what` is `play`, `pause`, `toggle`, `seek`,
+`skip` (by `by` seconds, negative back; `by` is read for `skip` only), `next`, `prev` or `stop`, as the row's
+`show.buttons` offer them. It goes on a connection of its own, over TLS with the TV's pin when it is paired with this
+computer (else on the plain port, where the TV takes it only for this computer's own show), whose hello wants only
+`control`: the TV lets it in quietly (no toast, not listed as connected). Returns once the TV says what it shows now,
+or after 1.5 s without a refusal; fails with the TV's refusal in words (`only a paired device controls another's
+show`, `nothing is shown on the TV`, `the show cannot do that now`). The new state comes as `LevelsChanged` and in
+`Devices`. When another device stops this computer's show, luchd tells the person who did ("Phone stopped the show").
+
 ### `MediaState(s id) → s`
 
 The last `media_state` (JSON): `state` (`loading`, `playing`, `paused`, `ended`, `error`; `waiting` while the TV has
@@ -736,9 +753,9 @@ row and tells the TV's Allow.
 
 ### `LevelsChanged(s id, s levels)`
 
-A TV's volume or battery changed: `id` is the way that told it (a row's id, or another of its `transports`), `levels`
-the way's own as JSON, in the shape of `Devices`' `levels`. The row's `levels` in `Devices` are those of its first way
-that has any.
+A TV's volume, battery or show changed: `id` is the way that told it (a row's id, or another of its `transports`),
+`levels` the way's own as JSON, in the shape of `Devices`' `levels`, with `show` (as in `Devices`) while it shows
+something. The row's `levels` and `show` in `Devices` are those of its first way that has any.
 
 ### `ReceiversChanged()`
 
