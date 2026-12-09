@@ -145,6 +145,23 @@ pub async fn welcomed(st: &Shared, conn: &Connection, id: &str, w: &Value) {
     .await;
 }
 
+/// The short query's welcome: its levels and its show. A paired TV heard only on its plain port (its TLS refused this
+/// computer: it forgot the pairing, or another certificate answers) is taken as an unpaired sender sees it, as the
+/// phone and the Mac do: busy or none at most, so its last show and buttons are not kept.
+fn take_query(l: &mut Levels, s: &mut Show, w: &Value, counts: bool) {
+    l.apply_welcome(w);
+    if counts {
+        s.apply_welcome(w);
+    } else {
+        let kind = match w["show"]["kind"].as_str() {
+            Some(k @ ("busy" | "none")) => k,
+            Some(_) => "busy",
+            None => "none",
+        };
+        s.apply_welcome(&serde_json::json!({"t": "welcome", "show": {"kind": kind}}));
+    }
+}
+
 /// A line a connected receiver sent: its levels when it is about them (`volume`, `device`, `stats`), its show
 /// (`show_state`).
 pub async fn heard(st: &Shared, conn: &Connection, id: &str, v: &Value) {
@@ -285,8 +302,12 @@ pub async fn refresh(
     while let Some((id, got)) = all.next().await {
         st.lock().await.asking.remove(&id);
         match got {
-            Some(Got::Welcome(w, true)) => welcomed(&st, &conn, &id, &w).await,
-            Some(Got::Welcome(w, false)) => update(&st, &conn, &id, |l| l.apply_welcome(&w)).await,
+            Some(Got::Welcome(w, counts)) => {
+                change(&st, &conn, &id, true, |l, s, _| {
+                    take_query(l, s, &w, counts)
+                })
+                .await
+            }
             Some(Got::Cast(status)) => update(&st, &conn, &id, |l| l.apply_cast(&status)).await,
             Some(Got::Dlna(volume, mute)) => {
                 update(&st, &conn, &id, |l| {
@@ -473,6 +494,27 @@ mod tests {
             .insert("welcome".into(), json!({"t": "welcome", "tls_port": 47802}));
         s.welcomes.insert("old".into(), json!({"t": "welcome"}));
         assert_eq!(asked(&mut s, Instant::now()), ["txt", "welcome"]);
+    }
+
+    #[test]
+    fn a_paired_tv_heard_only_on_its_plain_port_shows_busy_at_most() {
+        let (mut l, mut s) = (Levels::default(), Show::default());
+        let showing = json!({"t": "welcome", "v": 0, "volume": {"level": 20, "muted": false},
+            "show": {"kind": "media", "title": "Film", "state": "playing", "from": {"id": "x", "name": "Phone"},
+                     "can": ["pause", "stop"]}});
+        take_query(&mut l, &mut s, &showing, true);
+        assert!(s.to_json("me").get("text").is_some());
+        let plain = json!({"t": "welcome", "v": 0, "volume": {"level": 35, "muted": false}, "show": {"kind": "busy"}});
+        take_query(&mut l, &mut s, &plain, false);
+        assert_eq!(s.to_json("me")["text"], "▶ busy");
+        assert!(s
+            .to_json("me")
+            .get("buttons")
+            .is_none_or(|b| b.as_array().is_some_and(|b| b.is_empty())));
+        assert!(l.text().contains("35"));
+        // Whatever more its plain port says is not taken.
+        take_query(&mut l, &mut s, &showing, false);
+        assert_eq!(s.to_json("me")["text"], "▶ busy");
     }
 
     #[tokio::test]
