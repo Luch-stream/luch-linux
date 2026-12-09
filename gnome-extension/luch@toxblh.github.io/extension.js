@@ -1090,7 +1090,9 @@ class LuchToggle extends QuickMenuToggle {
                     row.options.addMenuItem(item);
                 }
             }
-            if (!isMiracast(id)) {
+            // Files for a TV that plays them: not a speaker of this computer's sound alone (its `can` says).
+            const plays = this._devices.get(id)?.can;
+            if (!isMiracast(id) && (!Array.isArray(plays) || ['media', 'photo', 'doc'].some(c => plays.includes(c)))) {
                 add(T.sendFile, async () => {
                     const files = await chooseFiles(T.chooseFiles);
                     if (files.length > 0)

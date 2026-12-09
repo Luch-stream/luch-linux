@@ -474,6 +474,11 @@ async fn send_live(
     live: &Arc<crate::tv::live::Live>,
     req: &Request,
 ) -> io::Result<bool> {
+    // The stream is over: nothing to send (the token goes with it).
+    let Some(mut l) = live.listen() else {
+        respond(wr, 404, &[], b"").await?;
+        return Ok(false);
+    };
     let from_start = req.range.as_deref().is_none_or(|r| {
         r.trim()
             .strip_prefix("bytes=")
@@ -506,7 +511,6 @@ async fn send_live(
     if req.head {
         return Ok(false);
     }
-    let mut l = live.listen();
     if !l.head.is_empty() {
         wr.write_all(&l.head).await?;
     }
@@ -1483,6 +1487,74 @@ mod tests {
         let p = dir.join(name);
         std::fs::write(&p, data).unwrap();
         p
+    }
+
+    /// A live stream: its type and DLNA's live headers without a length, the sound from the fetch on, a later byte
+    /// refused, and its end ends the fetch (EOF) and every later one.
+    #[tokio::test]
+    async fn a_live_stream_flows_until_it_ends() {
+        use crate::mirror::MediaSink;
+        use crate::tv::live::{Format, Kind, Live};
+        use tokio::io::AsyncReadExt;
+        let (srv, addr) = server().await;
+        let live = Live::new(Format::of(Kind::L16)).unwrap();
+        let token = srv.share(Item::Live(live.clone()), addr.ip(), &live.format.mime);
+        let (code, _, _) = get(addr, &format!("/{token}/sound.pcm"), Some("bytes=100-")).await;
+        assert_eq!(code, 416);
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(
+            format!(
+                "GET /{token}/sound.pcm HTTP/1.1\r\nHost: x\r\ngetcontentFeatures.dlna.org: 1\r\n\
+                     transferMode.dlna.org: Streaming\r\nRange: bytes=0-\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        // The answer's head, then the sound sent after it.
+        let mut got = Vec::new();
+        let mut buf = [0u8; 4096];
+        while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = s.read(&mut buf).await.unwrap();
+            got.extend_from_slice(&buf[..n]);
+        }
+        let head = String::from_utf8_lossy(&got).to_string();
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert!(
+            head.contains("Content-Type: audio/L16;rate=48000;channels=2"),
+            "{head}"
+        );
+        assert!(
+            head.contains("contentFeatures.dlna.org: DLNA.ORG_PN=LPCM;DLNA.ORG_OP=00"),
+            "{head}"
+        );
+        assert!(head.contains("transferMode.dlna.org: Streaming"), "{head}");
+        assert!(
+            !head.to_ascii_lowercase().contains("content-length"),
+            "{head}"
+        );
+        let mut body = Vec::new();
+        for _ in 0..200 {
+            live.audio(&[1, 2, 3, 4], 0);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            if let Ok(Ok(n)) =
+                tokio::time::timeout(Duration::from_millis(5), s.read(&mut buf)).await
+            {
+                body.extend_from_slice(&buf[..n]);
+            }
+            if body.len() >= 8 {
+                break;
+            }
+        }
+        assert!(body.starts_with(&[2, 1, 4, 3]), "big-endian: {body:?}");
+        live.end();
+        srv.unshare(&token);
+        let rest = tokio::time::timeout(Duration::from_secs(2), s.read_to_end(&mut body))
+            .await
+            .expect("the fetch ends with the stream");
+        assert!(rest.is_ok());
+        assert_eq!(live.stats()["listeners"], 0);
+        assert!(!srv.has(&token));
     }
 
     #[test]

@@ -382,7 +382,9 @@ pub fn sound_ms(e: &Entry) -> Option<u32> {
         return None;
     }
     match e.kind {
-        Kind::Cast if cast_group(e) => Some(live::CAST_HTTP_MS),
+        Kind::Cast if cast_group(e) || live::without_cast_streaming(&e.id) => {
+            Some(live::CAST_HTTP_MS)
+        }
         Kind::Cast if !e.screen => Some(live::CAST_STREAM_MS),
         Kind::Dlna => Some(live::DLNA_MS),
         _ => None,
@@ -876,6 +878,21 @@ impl Tvs {
                     *new = info;
                     // The `_airplay._tcp` instance is the device's own name; `_raop._tcp`'s has its MAC before it.
                     d.name = name;
+                }
+            }
+        }
+        // A renderer whose GetProtocolInfo failed this time keeps what it said before: a speaker stays one.
+        if let Control::Dlna { sink, .. } = &mut d.control {
+            if sink.is_empty() {
+                if let Some((
+                    Device {
+                        control: Control::Dlna { sink: had, .. },
+                        ..
+                    },
+                    _,
+                )) = all.get(&d.id)
+                {
+                    sink.clone_from(had);
                 }
             }
         }

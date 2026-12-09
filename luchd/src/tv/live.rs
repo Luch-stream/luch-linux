@@ -30,6 +30,28 @@ pub const DLNA_MS: u32 = 3000;
 /// The model a Cast speaker group announces in its TXT record (`md`).
 pub const CAST_GROUP_MODEL: &str = "Google Cast Group";
 
+/// The Cast speakers (by device id) that refused Cast Streaming: they play the live stream, `CAST_HTTP_MS` behind.
+static NO_CAST_STREAMING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// `id` refused Cast Streaming's audio app: its sound goes as the live stream from now on.
+pub fn refused_cast_streaming(id: &str) {
+    let mut all = NO_CAST_STREAMING.lock().unwrap();
+    if !all.iter().any(|x| x == id) {
+        all.push(id.to_string());
+    }
+}
+
+/// Whether `id` refused Cast Streaming before.
+pub fn without_cast_streaming(id: &str) -> bool {
+    NO_CAST_STREAMING.lock().unwrap().iter().any(|x| x == id)
+}
+
+/// Whether Cast Streaming's failure means the device has no way to take it (no app, no stream it takes): then the
+/// live stream is worth trying. A device that cannot be reached is not.
+pub fn worth_the_live_stream(why: &str) -> bool {
+    why.contains("NOT_FOUND") || why.contains("no supported streams")
+}
+
 const RATE: u32 = 48_000;
 const CHANNELS: u16 = 2;
 /// Frames kept for a fetch that is slow for a moment: about 2.5 s of 5 ms frames (or of AAC frames, 21 ms each).
@@ -163,6 +185,13 @@ pub fn for_dlna(sink: &[String], aac_ok: bool) -> Result<Format, String> {
             }
         }
     }
+    // "Anything" (`*`, `audio/*`): as good as saying nothing.
+    if mimes
+        .iter()
+        .any(|m| ["*", "audio/*"].contains(&base(m).as_str()))
+    {
+        return Ok(Format::of(Kind::L16));
+    }
     Err("it takes none of the live sound formats this computer sends (LPCM, WAV or AAC)".into())
 }
 
@@ -197,10 +226,11 @@ pub fn wav_header() -> Vec<u8> {
 /// One live stream: the capture hands it PCM (`MediaSink::audio`), every fetch of its link gets what comes next.
 pub struct Live {
     pub format: Format,
-    tx: broadcast::Sender<Arc<Vec<u8>>>,
+    /// None once the stream is over (`end`): every fetch then ends.
+    tx: Mutex<Option<broadcast::Sender<Arc<Vec<u8>>>>>,
     aac: Option<Mutex<aac::Encoder>>,
     bytes: AtomicU64,
-    listeners: AtomicUsize,
+    listeners: Arc<AtomicUsize>,
 }
 
 impl std::fmt::Debug for Live {
@@ -225,24 +255,30 @@ impl Live {
         let (tx, _) = broadcast::channel(BACKLOG);
         Ok(Arc::new(Live {
             format,
-            tx,
+            tx: Mutex::new(Some(tx)),
             aac,
             bytes: AtomicU64::new(0),
-            listeners: AtomicUsize::new(0),
+            listeners: Arc::default(),
         }))
     }
 
-    /// What a new fetch is sent first (WAV's header), and the frames from now on.
-    pub fn listen(self: &Arc<Self>) -> Listener {
+    /// What a new fetch is sent first (WAV's header), and the frames from now on; None once the stream is over.
+    pub fn listen(&self) -> Option<Listener> {
+        let rx = self.tx.lock().unwrap().as_ref()?.subscribe();
         self.listeners.fetch_add(1, Ordering::Relaxed);
-        Listener {
+        Some(Listener {
             head: match self.format.kind {
                 Kind::Wav => wav_header(),
                 _ => Vec::new(),
             },
-            rx: self.tx.subscribe(),
-            live: self.clone(),
-        }
+            rx,
+            count: self.listeners.clone(),
+        })
+    }
+
+    /// The stream is over: every fetch ends (the speaker sees the end of its HTTP answer), no new one starts.
+    pub fn end(&self) {
+        self.tx.lock().unwrap().take();
     }
 
     /// How many fetch it now, and what went out (bytes, all fetches together).
@@ -252,12 +288,12 @@ impl Live {
     }
 
     fn out(&self, b: Vec<u8>) {
-        if self.tx.receiver_count() > 0 {
-            self.bytes.fetch_add(
-                (b.len() * self.tx.receiver_count()) as u64,
-                Ordering::Relaxed,
-            );
-            let _ = self.tx.send(Arc::new(b));
+        let tx = self.tx.lock().unwrap();
+        let Some(tx) = tx.as_ref() else { return };
+        if tx.receiver_count() > 0 {
+            self.bytes
+                .fetch_add((b.len() * tx.receiver_count()) as u64, Ordering::Relaxed);
+            let _ = tx.send(Arc::new(b));
         }
     }
 }
@@ -294,7 +330,7 @@ impl crate::mirror::MediaSink for Live {
 pub struct Listener {
     pub head: Vec<u8>,
     rx: broadcast::Receiver<Arc<Vec<u8>>>,
-    live: Arc<Live>,
+    count: Arc<AtomicUsize>,
 }
 
 impl Listener {
@@ -312,7 +348,7 @@ impl Listener {
 
 impl Drop for Listener {
     fn drop(&mut self) {
-        self.live.listeners.fetch_sub(1, Ordering::Relaxed);
+        self.count.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -413,6 +449,10 @@ mod tests {
         let adts = s(&["http-get:*:audio/vnd.dlna.adts:DLNA.ORG_PN=AAC_ADTS"]);
         assert_eq!(for_dlna(&adts, true).unwrap().mime, "audio/vnd.dlna.adts");
         assert!(for_dlna(&adts, false).is_err(), "no AAC encoder here");
+        let any = s(&["http-get:*:*:*"]);
+        assert_eq!(for_dlna(&any, true).unwrap().kind, Kind::L16, "anything");
+        let audio_any = s(&["http-get:*:audio/*:*"]);
+        assert_eq!(for_dlna(&audio_any, false).unwrap().kind, Kind::L16);
         let mp3 = s(&["http-get:*:audio/mpeg:*"]);
         let e = for_dlna(&mp3, true).unwrap_err();
         assert!(e.contains("LPCM, WAV or AAC"), "{e}");
@@ -460,10 +500,10 @@ mod tests {
     async fn lpcm_goes_out_big_endian_to_each_listener_from_when_it_listens() {
         let live = Live::new(Format::of(Kind::L16)).unwrap();
         live.audio(&[1, 2, 3, 4], 0); // nobody listens yet: gone
-        let mut a = live.listen();
+        let mut a = live.listen().unwrap();
         assert!(a.head.is_empty());
         live.audio(&[1, 2, 3, 4], 5_000);
-        let mut b = live.listen();
+        let mut b = live.listen().unwrap();
         live.audio(&[5, 6, 7, 8], 10_000);
         assert_eq!(*a.next().await.unwrap(), vec![2, 1, 4, 3]);
         assert_eq!(*a.next().await.unwrap(), vec![6, 5, 8, 7]);
@@ -471,12 +511,18 @@ mod tests {
         assert_eq!(live.stats()["listeners"], 2);
         drop(a);
         assert_eq!(live.stats()["listeners"], 1);
+        // Its end ends every fetch, and no new one starts.
+        live.end();
+        assert!(b.next().await.is_none());
+        assert!(live.listen().is_none());
+        drop(b);
+        assert_eq!(live.stats()["listeners"], 0);
     }
 
     #[tokio::test]
     async fn a_wav_listener_gets_the_header_first() {
         let live = Live::new(Format::of(Kind::Wav)).unwrap();
-        let mut l = live.listen();
+        let mut l = live.listen().unwrap();
         assert_eq!(l.head, wav_header());
         live.audio(&[1, 2, 3, 4], 0);
         assert_eq!(*l.next().await.unwrap(), vec![1, 2, 3, 4], "as it is");
@@ -489,7 +535,7 @@ mod tests {
             return;
         }
         let live = Live::new(Format::of(Kind::Adts)).unwrap();
-        let mut l = live.listen();
+        let mut l = live.listen().unwrap();
         // 0.1 s of silence in 5 ms frames.
         for n in 0..20u64 {
             live.audio(&[0u8; 960], n * 5_000);

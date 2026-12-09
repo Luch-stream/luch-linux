@@ -139,7 +139,13 @@ the network adds `"via": "mice"`), and
 "volume": 35, "muted": false, "battery": 80, "charging": false}`, the numbers it has (no `volume` from a TV that keeps
 it in its amplifier, no `battery` without one), `text` as every Luch sender shows it next to the TV's name (no battery in it at 100%: a TV that told only a full battery has no `levels`); and
 `"screen": false` on a device without a screen (a HomePod, an AirPort, an AirPlay speaker: its `can` has no
-`mirror`, `media` or `photo`; TVs have no `screen` field). `Mirror` with a way's own id from `transports` uses that
+`mirror`, `media` or `photo`; TVs have no `screen` field; a Google Cast speaker or speaker group and a DLNA renderer
+that plays sound alone are such rows too, their `can` `audio` and `volume`, a renderer's also `media`), `"group":
+true` on a Google Cast speaker group (a row of its own, never merged with the device it is announced from), and
+`sound_ms` (on the row and on each way of `transports`) where this computer's sound alone plays seconds late: a Cast
+group or a DLNA renderer through a live HTTP stream (about 3000), a Cast speaker through Cast Streaming (about 300;
+3000 once it refused Cast Streaming). `Mirror(id, "audio")` on such a row plays this computer's sound there
+(docs/other-tvs.md, "Speakers"); `SetVolume` is the speaker's own volume. `Mirror` with a way's own id from `transports` uses that
 way when it mirrors (a Cast or Luch TV that is a Miracast sink too). The apps show each way with its icon and a line
 from `assets/transports/` (`ways.json`), and a row without a screen as a speaker.
 

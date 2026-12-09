@@ -187,7 +187,14 @@ pub fn columns(id: &str, device: &Value) -> (String, String) {
     let tags: Vec<&str> = ways.iter().map(Way::tag).collect();
     let mut can = ways.first().map(|w| w.badges.join(",")).unwrap_or_default();
     // Sound alone that plays seconds late (a Cast group, a DLNA speaker) says how late.
-    if let Some(ms) = device["sound_ms"].as_u64().filter(|ms| *ms >= 1000) {
+    // Only where sound alone is what the row is for (a speaker), not next to a TV's videos.
+    let speaker = ways
+        .first()
+        .is_some_and(|w| w.badges.iter().any(|b| *b == "audio" || *b == "speaker"));
+    if let Some(ms) = device["sound_ms"]
+        .as_u64()
+        .filter(|ms| *ms >= 1000 && speaker)
+    {
         can = format!("{can},~{}s", (ms + 500) / 1000);
     }
     (
@@ -332,6 +339,13 @@ mod tests {
         assert_eq!(
             columns("cast:g", &group),
             ("cast".to_string(), "audio,speaker,~3s".to_string())
+        );
+        let tv = json!({"id": "dlna:t", "kind": "dlna", "can": ["media", "photo", "audio"], "sound_ms": 3000,
+                        "transports": [{"kind": "dlna", "id": "dlna:t", "can": ["media", "photo", "audio"]}]});
+        assert_eq!(
+            columns("dlna:t", &tv).1,
+            "media",
+            "a TV's videos are not late"
         );
     }
 

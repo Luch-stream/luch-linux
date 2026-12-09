@@ -860,7 +860,7 @@ impl Luch {
                                 &self.st, conn, &self.tvs, &self.http, &row, d, &self.host,
                             )
                         };
-                        if group {
+                        if group || tv::live::without_cast_streaming(&d.id) {
                             return live(d).await;
                         }
                         return match start_cast_mirror(
@@ -874,8 +874,9 @@ impl Luch {
                         )
                         .await
                         {
-                            Err(fdo::Error::Failed(e)) if !e.starts_with("already") => {
+                            Err(fdo::Error::Failed(e)) if tv::live::worth_the_live_stream(&e) => {
                                 eprintln!("[luchd] {}: no Cast Streaming ({e}): sound as a live stream", d.name);
+                                tv::live::refused_cast_streaming(&d.id);
                                 live(d).await
                             }
                             r => r,
@@ -2540,7 +2541,11 @@ impl Luch {
     async fn cast_way(&self, id: &str) -> Option<tv::Device> {
         let groups = self.groups().await;
         let g = groups.iter().find(|g| g.ways.iter().any(|w| w.id == id))?;
-        let w = g.ways.iter().find(|w| w.kind == tv::Kind::Cast)?;
+        // A TV's Cast, never a speaker's (a speaker has no screen to wake).
+        let w = g
+            .ways
+            .iter()
+            .find(|w| w.kind == tv::Kind::Cast && w.screen)?;
         self.tvs.device(&w.id)
     }
 
@@ -5083,13 +5088,14 @@ async fn start_live_sound(
     let (tv_tx, tv_rx) = oneshot::channel();
     tokio::spawn(live::serve(stream.clone(), tv_rx, cmd_rx, ev_tx));
     {
-        let (st, conn, row, name, token, stop_tx) = (
+        let (st, conn, row, name, token, stop_tx, stream) = (
             st.clone(),
             conn.clone(),
             row.to_string(),
             d.name.clone(),
             token.clone(),
             stop_tx.clone(),
+            stream.clone(),
         );
         tokio::spawn(async move {
             #[cfg(not(test))]
@@ -5097,6 +5103,8 @@ async fn start_live_sound(
             #[cfg(test)]
             let res = tests::fake_capture(target, cmd_tx, events_rx, stop_rx).await;
             srv.unshare(&token);
+            // Every fetch of it ends: the speaker hears the end of its stream.
+            stream.end();
             {
                 let mut s = st.lock().await;
                 s.last_stats
@@ -5138,10 +5146,18 @@ async fn start_live_sound(
                     _ => tv::live::CAST_HTTP_MS,
                 } / 1000
             );
+            // The capture ended while the speaker took the link (stopped, or failed): the speaker stops too.
+            let ours = session.clone();
+            if let Err(session) = tv_tx.send(session) {
+                let _ = session.ask(tv::Ask::Stop).await;
+                return Err(fdo::Error::Failed(format!(
+                    "{}: the sound stopped before it played",
+                    d.name
+                )));
+            }
             // Its volume and its end go through the session, as a cast's do.
-            tvs.start(row, session.clone()).await;
+            tvs.start(row, ours).await;
             tokio::spawn(async move { while states.recv().await.is_some() {} });
-            let _ = tv_tx.send(session);
             Ok(())
         }
         Err(e) => {

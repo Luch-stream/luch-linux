@@ -2055,6 +2055,41 @@ mod speakers {
         );
     }
 
+    /// A renderer that does not answer GetProtocolInfo this time stays the speaker it said it was; a Cast speaker
+    /// that refused Cast Streaming says the live stream's delay from then on.
+    #[test]
+    fn what_a_speaker_said_is_kept() {
+        let tvs = Tvs::new();
+        let speaker = |sink: Vec<String>| Device {
+            id: "dlna:kept".into(),
+            kind: Kind::Dlna,
+            name: "Kitchen".into(),
+            model: String::new(),
+            address: "192.168.1.91".parse().unwrap(),
+            port: 80,
+            ifname: String::new(),
+            control: Control::Dlna {
+                av_transport: "http://192.168.1.91/av".into(),
+                av_type: "urn:schemas-upnp-org:service:AVTransport:1".into(),
+                rendering: None,
+                sink,
+            },
+        };
+        tvs.saw(speaker(vec!["http-get:*:audio/mpeg:*".into()]));
+        tvs.saw(speaker(Vec::new()));
+        assert!(!Entry::from(&tvs.device("dlna:kept").unwrap()).screen);
+        let nest = Entry::from(&cast_speaker(8009, "n9", "Den", "Google Nest Audio"));
+        assert_eq!(sound_ms(&nest), Some(live::CAST_STREAM_MS));
+        live::refused_cast_streaming("cast:n9");
+        assert_eq!(sound_ms(&nest), Some(live::CAST_HTTP_MS));
+        assert!(live::worth_the_live_stream(
+            "the Chromecast could not start its player: NOT_FOUND"
+        ));
+        assert!(!live::worth_the_live_stream(
+            "Den (192.168.1.9:8009): connection refused"
+        ));
+    }
+
     /// The whole chain over D-Bus: a Cast speaker group and a DLNA speaker are listed as speakers; Mirror(…,
     /// "audio") has each play this computer's sound from a live stream (the group a LIVE LOAD of AAC or WAV, the
     /// renderer the WAV it said it plays), SetVolume reaches the speaker, StopMirror stops it.
