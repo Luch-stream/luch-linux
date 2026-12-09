@@ -123,11 +123,18 @@ impl Names {
         let mut out = name.clone();
         while self.0.contains(&out) {
             n += 1;
-            let tail = format!("-{n}{ext}");
-            // Within the limit: the stem gives way from its start.
+            let mut tail = format!("-{n}{ext}");
+            if tail.len() > NAME_MAX {
+                // an odd extension: the tail keeps its last NAME_MAX characters (all ASCII by now)
+                tail = tail[tail.len() - NAME_MAX..].to_string();
+            }
+            // Within the limit: the stem gives way from its start; never a leading dot.
             let room = NAME_MAX.saturating_sub(tail.len());
             let stem = &stem[stem.len().saturating_sub(room)..];
-            out = format!("{stem}{tail}");
+            out = format!("{stem}{tail}").trim_start_matches('.').to_string();
+            if out.is_empty() {
+                out = format!("file-{n}");
+            }
         }
         self.0.insert(out.clone());
         out
@@ -760,5 +767,16 @@ mod tests {
             "the first went out of the window"
         );
         assert!(!h.take("tv", &r(12), 1600, true));
+    }
+
+    #[test]
+    fn a_taken_name_with_an_odd_extension_stays_a_name_of_80() {
+        let raw = format!("a.{}", "x".repeat(78));
+        let mut names = Names::default();
+        let first = names.take(&raw);
+        let second = names.take(&raw);
+        assert_eq!(first.len(), 80);
+        assert_ne!(first, second);
+        assert!(second.len() <= 80 && !second.starts_with('.'), "{second}");
     }
 }
