@@ -1,12 +1,24 @@
 name: RPM
 on:
-  push: { branches: [main, dev] }
+  push:
+    branches: [main, dev]
+    tags: ['v*']
   workflow_dispatch:
 jobs:
   rpm:
-    runs-on: als-huge
+    name: RPM (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
     container:
       image: altlinux.space/alt-gnome/hasherc:latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # arch is Go's name: amd64 is x86_64, arm64 is aarch64. hasherc builds arm64 in arm64 containers: on an
+        # x86_64 runner under its qemu (binfmt_misc), several times slower. A runner on an ARM machine registered
+        # for Luch with the label aarch64 builds it natively: put that label here.
+        include:
+          - { arch: amd64, runner: als-huge }
+          - { arch: arm64, runner: als-huge }
     steps:
       - name: Install tools
         run: apt-get update && apt-get install -y jq /usr/bin/add_changelog fuse-overlayfs git rust rust-cargo
@@ -26,9 +38,36 @@ jobs:
       - name: Prepare package
         run: ./build-aux/altlinux/prepare && git add -f luch.spec .gear/rules vendor .cargo && git add .
       - uses: actions/build-rpm-action@main
-        with: { branch: sisyphus, arch: amd64 }
+        with:
+          branch: sisyphus
+          arch: ${{ matrix.arch }}
       - uses: actions/upload-rpm-action@main
         with:
           directory: ~/.cache/hasherc/luch/out/RPMS
           token: ${{ secrets.REGISTRY_TOKEN }}
-          group: ${{ github.ref_name == 'main' && 'atomic-niri-main/sisyphus' || 'atomic-niri-dev/sisyphus' }}
+          # A v* tag's packages go to main's group as well.
+          group: ${{ github.ref_name == 'dev' && 'atomic-niri-dev/sisyphus' || 'atomic-niri-main/sisyphus' }}
+      - name: Attach to the release
+        shell: bash
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          api="$GITHUB_SERVER_URL/api/v1/repos/$GITHUB_REPOSITORY"
+          auth=(-H "Authorization: token $TOKEN")
+          # Both architectures' jobs come here: whichever is second finds the release the first made.
+          release() { local r; r=$(curl -fsS "${auth[@]}" "$api/releases/tags/$TAG") && jq -er .id <<< "$r"; }
+          id=$(release) || {
+            curl -fsS "${auth[@]}" -H 'Content-Type: application/json' -X POST "$api/releases" \
+              -d "$(jq -n --arg t "$TAG" '{tag_name: $t, name: $t}')" > /dev/null || :
+            id=$(release)
+          }
+          find -L ~/.cache/hasherc/luch/out/RPMS -type f -name '*.rpm' ! -name '*-debuginfo-*' | while read -r f; do
+            name=$(basename "$f")
+            # A rerun replaces its file of the same name.
+            old=$(curl -fsS "${auth[@]}" "$api/releases/$id/assets" | jq -r --arg n "$name" '.[] | select(.name == $n) | .id')
+            [ -z "$old" ] || curl -fsS "${auth[@]}" -X DELETE "$api/releases/$id/assets/$old"
+            curl -fsS "${auth[@]}" -F "attachment=@$f" "$api/releases/$id/assets?name=$name" > /dev/null
+            echo "attached $name"
+          done
