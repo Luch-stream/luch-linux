@@ -724,7 +724,13 @@ async fn play_with(
     };
     match p.status(&first, &mut ends.tell) {
         // Over before it began (a picture shown and done, an error): the session ends with this.
-        Ending::Yes(why) => ends.tell.stopped(why),
+        Ending::Yes(why) => {
+            // A live stream the receiver could not play: its app is closed, as for a refused LOAD.
+            if live {
+                p.ch.close_app(&p.app_session, &p.transport).await;
+            }
+            ends.tell.stopped(why)
+        }
         Ending::No => {
             tokio::spawn(p.run(ends));
         }

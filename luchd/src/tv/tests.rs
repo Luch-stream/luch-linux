@@ -718,6 +718,41 @@ async fn a_speaker_that_cannot_take_the_live_stream_is_left_with_nothing_launche
     assert_eq!(fake.tv.lock().unwrap().app, None);
 }
 
+/// A speaker that answers the live stream's LOAD as already over (it could not play it) is left with nothing
+/// launched either, and the session it gives is over.
+#[tokio::test]
+async fn a_speaker_that_ends_the_live_stream_at_once_is_left_with_nothing_launched() {
+    let fake = FakeCast::start(60.0).await;
+    fake.tv.lock().unwrap().load_ends = Some("ERROR");
+    let d = cast_txt(fake.port);
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let srv = cast::Server::serve(l).unwrap();
+    let stream = live::Live::new(live::Format::of(live::Kind::Wav)).unwrap();
+    let token = srv.share(
+        cast::Item::Live(stream.clone()),
+        addr.ip(),
+        &stream.format.mime,
+    );
+    let m = Media {
+        url: format!("http://{addr}/{token}/sound.wav"),
+        mime: stream.format.mime.clone(),
+        ..Default::default()
+    };
+    let pcm = stream.clone();
+    let feed = tokio::spawn(async move {
+        loop {
+            crate::mirror::MediaSink::audio(&*pcm, &[0u8; 960], 0);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    let (s, _states) = castv2::play_live(&d, m).await.unwrap();
+    feed.abort();
+    stream.end();
+    assert!(s.ended(), "the session is over");
+    assert_eq!(fake.tv.lock().unwrap().app, None);
+}
+
 /// A Cast receiver drops a sender that stays silent; a session that lasts longer than its timeout must keep
 /// sending PINGs and answering the TV's.
 #[tokio::test]

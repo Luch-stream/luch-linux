@@ -75,6 +75,8 @@ pub struct Tv {
     /// The last LOAD's media as it came, and the Content-Type its link answered with.
     pub load: Value,
     pub fetched_type: String,
+    /// Set: a LOAD is answered as already over, IDLE with this reason (a receiver that cannot play it).
+    pub load_ends: Option<&'static str>,
     /// What is loaded is a picture (streamType NONE): it stays on the screen, no time passes.
     still: bool,
     /// A status to push to the sender now (the TV's remote, the end of the video).
@@ -454,7 +456,11 @@ async fn media(ty: &str, id: u64, v: &Value, tv: &Mutex<Tv>) -> Option<Value> {
             .as_array()
             .map(|a| a.iter().filter_map(Value::as_u64).collect())
             .unwrap_or_default();
-        if v["autoplay"].as_bool().unwrap_or(true) {
+        if let Some(r) = t.load_ends {
+            t.state = "IDLE";
+            t.idle_reason = Some(r);
+            t.since = None;
+        } else if v["autoplay"].as_bool().unwrap_or(true) {
             t.state = "PLAYING";
             t.since = Some(Instant::now());
         } else {
