@@ -125,7 +125,7 @@ vapostproc, в luch-kms, на первых кадрах). Тогда показ 
 
 ```sh
 # Ubuntu / Debian
-sudo apt install build-essential pkg-config libavcodec-dev libavutil-dev libva-dev libdrm-dev \
+sudo apt install build-essential pkg-config libavformat-dev libavcodec-dev libswscale-dev libswresample-dev libavutil-dev libva-dev libdrm-dev \
   libegl-dev libgles-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
 # Fedora
 sudo dnf install gcc pkgconf-pkg-config ffmpeg-free-devel libva-devel libdrm-devel mesa-libEGL-devel \
@@ -133,7 +133,7 @@ sudo dnf install gcc pkgconf-pkg-config ffmpeg-free-devel libva-devel libdrm-dev
 # Arch
 sudo pacman -S base-devel ffmpeg libva libdrm mesa gstreamer gst-plugins-base
 # ALT Linux
-sudo apt-get install libavcodec-devel libavutil-devel libva-devel libdrm-devel libglvnd-devel \
+sudo apt-get install libavformat-devel libavcodec-devel libswscale-devel libswresample-devel libavutil-devel libva-devel libdrm-devel libglvnd-devel \
   gstreamer1.0-devel gst-plugins1.0-devel
 ```
 
