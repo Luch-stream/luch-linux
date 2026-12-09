@@ -43,14 +43,65 @@ pub struct Made {
     pub attached: Vec<Attached>,
 }
 
-/// A file the person attached to a report: where it is and what it is called (as redacted as the report).
+/// A file the person attached to a report: where it is, what it is called (as redacted as the report) and its size
+/// and time when it was attached: one that changed since is not sent.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Attached {
     pub path: PathBuf,
     pub name: String,
+    pub bytes: u64,
+    pub mtime: Option<SystemTime>,
 }
 
-/// The reports this luchd made, by path: only these are sent, so no other file can leave through SendReport.
+/// A file checked for attaching (see [`check_file`]): its real path, size and time.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Checked {
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub mtime: Option<SystemTime>,
+}
+
+/// The folders under the home folder no file is attached from (besides every hidden one).
+const SECRET: [&str; 4] = [".ssh", ".gnupg", ".config", ".local/share/keyrings"];
+
+/// Whether a file may be attached to a report (ReportWith): any program on the session bus can ask, so only a plain
+/// file the person could have picked: an absolute path to a regular file that is not a link and not empty, with no
+/// part of its path (as given and as it really is) starting with a dot, and nothing under `home`'s `.ssh`,
+/// `.gnupg`, `.config` or `.local/share/keyrings`.
+pub fn check_file(path: &Path, home: Option<&Path>) -> Result<Checked, String> {
+    let shown = path.display();
+    let not_file = || format!("{shown} is not a file");
+    if !path.is_absolute() {
+        return Err(not_file());
+    }
+    let md = std::fs::symlink_metadata(path).map_err(|_| not_file())?;
+    if !md.file_type().is_file() {
+        return Err(not_file());
+    }
+    let real = path.canonicalize().map_err(|_| not_file())?;
+    let hidden = |p: &Path| {
+        p.components().any(|c| {
+            matches!(c, std::path::Component::Normal(n) if n.to_string_lossy().starts_with('.'))
+        })
+    };
+    let secret = |p: &Path| home.is_some_and(|h| SECRET.iter().any(|d| p.starts_with(h.join(d))));
+    if hidden(path) || hidden(&real) || secret(path) || secret(&real) {
+        return Err(format!(
+            "{shown} is not attached: files in hidden or secret folders are not"
+        ));
+    }
+    if md.len() == 0 {
+        return Err(format!("{shown} is empty"));
+    }
+    Ok(Checked {
+        path: real,
+        bytes: md.len(),
+        mtime: md.modified().ok(),
+    })
+}
+
+/// The reports this luchd made, by path: only these and the files attached to them (checked by [`check_file`] when
+/// they were) are sent through SendReport.
 static MADE: Mutex<Option<HashMap<PathBuf, Made>>> = Mutex::new(None);
 
 pub fn keep(path: &Path, made: Made) {
@@ -221,45 +272,78 @@ fn sha256(path: &Path) -> String {
         .collect()
 }
 
-/// One PUT of a file to luch-files, streamed from the disk with its Content-Length.
-async fn put(http: &reqwest::Client, url: &str, path: &Path, bytes: u64) -> Reply {
-    let Ok(file) = tokio::fs::File::open(path).await else {
-        return Reply::Network;
-    };
-    let stream = futures_util::stream::unfold(file, |mut f| async move {
-        use tokio::io::AsyncReadExt;
-        let mut buf = vec![0u8; 1 << 16];
-        match f.read(&mut buf).await {
-            Ok(0) => None,
-            Ok(n) => {
-                buf.truncate(n);
-                Some((Ok::<_, std::io::Error>(buf), f))
+/// An upload that makes no progress (no more of the file taken, no answer) for this long is a network error.
+const STALL: Duration = if cfg!(test) {
+    Duration::from_millis(300)
+} else {
+    Duration::from_secs(60)
+};
+
+/// One PUT of a file to luch-files, streamed from the disk with its Content-Length (no more than that is read). Err:
+/// the file cannot be read.
+async fn put(http: &reqwest::Client, url: &str, path: &Path, bytes: u64) -> Result<Reply, String> {
+    use tokio::io::AsyncReadExt;
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(|e| format!("cannot read it: {e}"))?;
+    let start = std::time::Instant::now();
+    let ms = move |t: std::time::Instant| t.duration_since(start).as_millis() as u64;
+    // When the stream last gave a piece of the file: the request's progress.
+    let last = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let seen = last.clone();
+    let stream = futures_util::stream::unfold(file.take(bytes), move |mut f| {
+        let seen = seen.clone();
+        async move {
+            let mut buf = vec![0u8; 1 << 16];
+            let r = f.read(&mut buf).await;
+            seen.store(
+                ms(std::time::Instant::now()),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            match r {
+                Ok(0) => None,
+                Ok(n) => {
+                    buf.truncate(n);
+                    Some((Ok::<_, std::io::Error>(buf), f))
+                }
+                Err(e) => Some((Err(e), f)),
             }
-            Err(e) => Some((Err(e), f)),
         }
     });
-    // A minute, and as long again as the file takes at 256 KiB/s.
-    let wait = WAIT + Duration::from_secs(bytes / (256 * 1024));
-    let r = match http
-        .put(url)
-        .header("Content-Length", bytes)
-        .header("Content-Type", "application/octet-stream")
-        .timeout(wait)
-        .body(reqwest::Body::wrap_stream(stream))
-        .send()
-        .await
-    {
-        Ok(r) => r,
-        Err(_) => return Reply::Network,
+    let request = async {
+        let r = http
+            .put(url)
+            .header("Content-Length", bytes)
+            .header("Content-Type", "application/octet-stream")
+            .body(reqwest::Body::wrap_stream(stream))
+            .send()
+            .await
+            .ok()?;
+        let status = r.status().as_u16();
+        let retry = r
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .map(String::from);
+        let body = r.text().await.ok()?;
+        Some((status, retry, body))
     };
-    let status = r.status().as_u16();
-    let retry = r
-        .headers()
-        .get("retry-after")
-        .and_then(|v| v.to_str().ok())
-        .map(String::from);
-    let Ok(body) = r.text().await else {
-        return Reply::Network;
+    let stalled = async {
+        loop {
+            tokio::time::sleep(STALL / 4).await;
+            let idle = ms(std::time::Instant::now())
+                .saturating_sub(last.load(std::sync::atomic::Ordering::Relaxed));
+            if Duration::from_millis(idle) >= STALL {
+                return;
+            }
+        }
+    };
+    let (status, retry, body) = tokio::select! {
+        r = request => match r {
+            Some(r) => r,
+            None => return Ok(Reply::Network),
+        },
+        _ = stalled => return Ok(Reply::Network),
     };
     let sha = if status == 409 {
         let p = path.to_path_buf();
@@ -269,7 +353,7 @@ async fn put(http: &reqwest::Client, url: &str, path: &Path, bytes: u64) -> Repl
     } else {
         String::new()
     };
-    files::reply(status, &body, retry.as_deref(), &sha)
+    Ok(files::reply(status, &body, retry.as_deref(), &sha))
 }
 
 /// One file sent, with its retries: Ok, or why not and whether the files after it are left out too.
@@ -282,7 +366,9 @@ async fn upload(
 ) -> Result<(), (String, bool)> {
     let mut retries = 0;
     loop {
-        let r = put(http, url, path, bytes).await;
+        let r = put(http, url, path, bytes)
+            .await
+            .map_err(|why| (why, false))?;
         match files::next(&r, retries) {
             Next::Done => return Ok(()),
             Next::Retry(s) => {
@@ -301,6 +387,63 @@ pub async fn send(http: &reqwest::Client, dsn: &Dsn, path: &Path) -> Result<Valu
     send_with(http, dsn, path, &sleep()).await
 }
 
+/// The reports being sent now: a second SendReport of one waits for nothing and is refused (another event would be
+/// made of it).
+static SENDING: Mutex<Option<std::collections::HashSet<PathBuf>>> = Mutex::new(None);
+
+/// One report's send, while it lasts.
+pub struct Sending(PathBuf);
+
+impl Sending {
+    pub fn begin(path: &Path) -> Result<Sending, String> {
+        let mut all = SENDING.lock().unwrap_or_else(|e| e.into_inner());
+        if !all
+            .get_or_insert_with(Default::default)
+            .insert(path.to_path_buf())
+        {
+            return Err(format!(
+                "{} is being sent already: wait for that send's answer",
+                path.display()
+            ));
+        }
+        Ok(Sending(path.to_path_buf()))
+    }
+}
+
+impl Drop for Sending {
+    fn drop(&mut self) {
+        if let Some(all) = SENDING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            all.remove(&self.0);
+        }
+    }
+}
+
+/// A file as it is now, if it is the one attached: its size, else why it is not sent.
+fn still(a: &Attached) -> Result<u64, String> {
+    let md = std::fs::symlink_metadata(&a.path).map_err(|e| format!("cannot read it: {e}"))?;
+    if !md.file_type().is_file() {
+        return Err("cannot read it: not a file any more".into());
+    }
+    if md.len() != a.bytes || md.modified().ok() != a.mtime {
+        return Err("it changed after the report was made: make the report again".into());
+    }
+    Ok(a.bytes)
+}
+
+/// At most `bytes` of a file, and exactly that many, or why not.
+fn read_exactly(path: &Path, bytes: u64) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let f = std::fs::File::open(path).map_err(|e| format!("cannot read it: {e}"))?;
+    let mut b = Vec::with_capacity(bytes as usize);
+    f.take(bytes)
+        .read_to_end(&mut b)
+        .map_err(|e| format!("cannot read it: {e}"))?;
+    if b.len() as u64 != bytes {
+        return Err("it changed after the report was made: make the report again".into());
+    }
+    Ok(b)
+}
+
 pub async fn send_with(
     http: &reqwest::Client,
     dsn: &Dsn,
@@ -313,45 +456,38 @@ pub async fn send_with(
             path.display()
         )
     })?;
-    // The person's files first, then the zip: (title, path, size or why it cannot be read).
-    let mut all: Vec<(String, PathBuf, Result<u64, String>)> = m
+    let _sending = Sending::begin(path)?;
+    // The person's files first, as they were attached, then the zip: (title, path, size or why it is not sent).
+    let all: Vec<(String, PathBuf, Result<u64, String>)> = m
         .attached
         .iter()
-        .map(|a| (a.name.clone(), a.path.clone()))
-        .chain([(m.file.clone(), path.to_path_buf())])
-        .map(|(title, p)| {
-            let size = std::fs::metadata(&p)
-                .map_err(|e| format!("cannot read it: {e}"))
-                .and_then(|md| {
-                    md.is_file()
-                        .then_some(md.len())
-                        .ok_or_else(|| "not a file".to_string())
-                });
-            (title, p, size)
-        })
+        .map(|a| (a.name.clone(), a.path.clone(), still(a)))
+        .chain([(
+            m.file.clone(),
+            path.to_path_buf(),
+            std::fs::metadata(path)
+                .map(|md| md.len())
+                .map_err(|e| format!("cannot read it: {e}")),
+        )])
         .collect();
-    // A file that cannot be read takes no room.
-    let sizes: Vec<(&str, u64)> = all
+    let sizes: Vec<(&str, Option<u64>)> = all
         .iter()
-        .map(|(t, _, s)| (t.as_str(), *s.as_ref().unwrap_or(&u64::MAX)))
+        .map(|(t, _, s)| (t.as_str(), s.as_ref().ok().copied()))
         .collect();
-    let plan = files::plan(&sizes);
+    let plan = files::plan_files(&sizes);
     let id = uuid::Uuid::new_v4().simple().to_string();
     let base = files::files_base(&dsn.url).ok_or("the report address has no host")?;
     let mut out: Vec<Value> = Vec::new();
     let (mut inline, mut uploads, mut b64) = (Vec::new(), Vec::new(), 0);
-    for ((title, p, size), planned) in all.iter_mut().zip(&plan) {
+    for ((title, p, size), planned) in all.iter().zip(&plan) {
         let mut row = json!({"name": planned.name, "title": title, "way": planned.way.as_str(), "sent": false});
         match size {
-            Err(e) => {
-                row["way"] = json!(Way::LeftOut.as_str());
-                row["error"] = json!(e);
-            }
+            Err(e) => row["error"] = json!(e),
             Ok(bytes) => {
                 row["bytes"] = json!(bytes);
                 let mime = files::mime_of(&planned.name).to_string();
                 match planned.way {
-                    Way::Inline => match std::fs::read(&*p) {
+                    Way::Inline => match read_exactly(p, *bytes) {
                         Ok(b) => {
                             b64 += b.len().div_ceil(3) * 4;
                             row["sent"] = json!(true);
@@ -362,7 +498,7 @@ pub async fn send_with(
                                 bytes: b,
                             });
                         }
-                        Err(e) => row["error"] = json!(format!("cannot read it: {e}")),
+                        Err(e) => row["error"] = json!(e),
                     },
                     Way::Upload => uploads.push(files::Upload {
                         name: planned.name.clone(),
@@ -451,6 +587,8 @@ pub(crate) mod tests {
         Reply(u16, &'static str, Vec<(&'static str, String)>),
         /// Closes the connection without an answer.
         Drop,
+        /// Takes the whole request and answers nothing for a while.
+        Silent,
     }
 
     /// A loopback HTTP server answering each request with the next of `answers` (status, body); what it got comes
@@ -505,6 +643,7 @@ pub(crate) mod tests {
                         continue;
                     }
                     Answer::Reply(s, r, h) => (s, r, h),
+                    Answer::Silent => (0, "", Vec::new()),
                 };
                 let len: usize = headers["content-length"].parse().unwrap();
                 let mut body = buf[end + 4..].to_vec();
@@ -520,6 +659,13 @@ pub(crate) mod tests {
                     body,
                 })
                 .unwrap();
+                if status == 0 {
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        drop(c);
+                    });
+                    continue;
+                }
                 let extra: String = extra.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
                 let out = format!(
                     "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra}\
@@ -661,9 +807,12 @@ pub(crate) mod tests {
         for (name, bytes) in attached {
             let p = dir.join(name);
             std::fs::write(&p, bytes).unwrap();
+            let c = check_file(&p, None).unwrap();
             m.attached.push(Attached {
-                path: p,
+                path: c.path,
                 name: name.to_string(),
+                bytes: c.bytes,
+                mtime: c.mtime,
             });
         }
         keep(&path, m);
@@ -935,6 +1084,140 @@ pub(crate) mod tests {
             e["extra"]["computer/luchd.log"].as_str().unwrap().len(),
             left
         );
+    }
+
+    #[tokio::test]
+    async fn a_report_being_sent_is_not_sent_again_meanwhile() {
+        let (dir, path) = made_with(&[]);
+        let dsn = Dsn::parse("http://k@127.0.0.1:9/3").unwrap();
+        let held = Sending::begin(&path).unwrap();
+        let e = send(&reqwest::Client::new(), &dsn, &path)
+            .await
+            .unwrap_err();
+        assert!(e.contains("is being sent already"), "{e}");
+        drop(held);
+        assert!(
+            Sending::begin(&path).is_ok(),
+            "free again once that send ends"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_file_changed_or_gone_since_the_report_was_made_is_not_sent() {
+        let (dir, path) = made_with(&[("a.mp4", vec![7; 400_000]), ("b.txt", b"note".to_vec())]);
+        std::fs::write(dir.join("a.mp4"), vec![7; 400_001]).unwrap();
+        std::fs::remove_file(dir.join("b.txt")).unwrap();
+        let (port, mut got) = fake_server(vec![(200, "{}")]).await;
+        let dsn = Dsn::parse(&format!("http://k@127.0.0.1:{port}/3")).unwrap();
+        let (pause, took) = pauses();
+        let r = send_with(&reqwest::Client::new(), &dsn, &path, &pause)
+            .await
+            .unwrap();
+        assert_eq!(r["not_sent"], json!(["a.mp4", "b.txt"]));
+        assert_eq!(r["files"][0]["way"], "left_out");
+        assert!(
+            r["files"][0]["error"].as_str().unwrap().contains("changed"),
+            "{r}"
+        );
+        assert!(
+            r["files"][1]["error"]
+                .as_str()
+                .unwrap()
+                .starts_with("cannot read it"),
+            "{r}"
+        );
+        assert_eq!(r["files"][2]["sent"], true, "the zip");
+        got.recv().await.unwrap();
+        assert!(got.try_recv().is_err(), "no upload tried");
+        assert!(took.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_file_that_cannot_be_opened_fails_at_once_without_retries() {
+        let (pause, took) = pauses();
+        let e = upload(
+            &reqwest::Client::new(),
+            "http://127.0.0.1:9/luch-files/e/a.mp4",
+            Path::new("/nonexistent/a.mp4"),
+            10,
+            &pause,
+        )
+        .await
+        .unwrap_err();
+        assert!(e.0.starts_with("cannot read it"), "{}", e.0);
+        assert!(!e.1);
+        assert!(took.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_upload_that_stalls_is_tried_again() {
+        let (dir, path) = made_with(&[("a.mp4", vec![7; 300_000])]);
+        let (port, _got) = fake_server_with(vec![
+            Answer::Reply(200, "{}", vec![]),
+            Answer::Silent,
+            Answer::Reply(201, "{}", vec![]),
+        ])
+        .await;
+        let dsn = Dsn::parse(&format!("http://k@127.0.0.1:{port}/3")).unwrap();
+        let (pause, took) = pauses();
+        let r = send_with(&reqwest::Client::new(), &dsn, &path, &pause)
+            .await
+            .unwrap();
+        assert_eq!(
+            *took.lock().unwrap(),
+            [2],
+            "no answer within the stall time is a network error"
+        );
+        assert_eq!(r["files"][0]["sent"], true);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn only_plain_files_outside_hidden_and_secret_folders_may_be_attached() {
+        let base = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("luch-attach-{}", uuid::Uuid::new_v4()));
+        let home = base.join("home");
+        for d in [
+            "home/.ssh",
+            "home/.config/luch",
+            "home/.local/share/keyrings",
+            "home/Videos",
+            "home/.hidden",
+        ] {
+            std::fs::create_dir_all(base.join(d)).unwrap();
+        }
+        let write = |p: &str, b: &[u8]| {
+            std::fs::write(base.join(p), b).unwrap();
+            base.join(p)
+        };
+        let ok = write("home/Videos/a.mp4", b"video");
+        let c = check_file(&ok, Some(&home)).unwrap();
+        assert_eq!((c.path.clone(), c.bytes), (ok.clone(), 5));
+        assert!(c.mtime.is_some());
+        let refused = |p: &Path| check_file(p, Some(&home)).unwrap_err();
+        assert!(refused(&write("home/Videos/empty.mp4", b"")).contains("empty"));
+        assert!(refused(&write("home/.ssh/id_ed25519", b"key")).contains("not attached"));
+        assert!(refused(&write("home/.config/luch/x.txt", b"x")).contains("not attached"));
+        assert!(refused(&write("home/.local/share/keyrings/k", b"x")).contains("not attached"));
+        assert!(refused(&write("home/.hidden/a.png", b"x")).contains("not attached"));
+        assert!(refused(&write("home/Videos/.a.png", b"x")).contains("not attached"));
+        assert!(refused(&base.join("home/Videos")).contains("not a file"));
+        assert!(refused(Path::new("Videos/a.mp4")).contains("not a file"));
+        assert!(refused(&base.join("home/Videos/none.mp4")).contains("not a file"));
+        // A link, or a folder that is a link into a hidden one.
+        std::os::unix::fs::symlink(
+            base.join("home/.ssh/id_ed25519"),
+            base.join("home/Videos/key.mp4"),
+        )
+        .unwrap();
+        assert!(refused(&base.join("home/Videos/key.mp4")).contains("not a file"));
+        std::os::unix::fs::symlink(base.join("home/.ssh"), base.join("home/Videos/keys")).unwrap();
+        assert!(refused(&base.join("home/Videos/keys/id_ed25519")).contains("not attached"));
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[tokio::test]

@@ -7316,6 +7316,14 @@ fn register_browser_host() {
 struct AskHost {
     conn: Connection,
     st: Shared,
+    /// Each TV's report notification (PROTOCOL.md 6d): its id, replaced by the TV's next report rather than shown
+    /// again beside it, and the task waiting for its button.
+    report_notes: Arc<std::sync::Mutex<HashMap<String, ReportNote>>>,
+}
+
+struct ReportNote {
+    id: Arc<std::sync::atomic::AtomicU32>,
+    task: tokio::task::AbortHandle,
 }
 
 impl asks::Host for AskHost {
@@ -7407,7 +7415,18 @@ impl asks::Host for AskHost {
             name.to_string(),
             report.to_string(),
         );
-        tokio::spawn(async move {
+        // The TV's earlier report: its notification is replaced, its wait ends.
+        let mut notes = self.report_notes.lock().unwrap_or_else(|e| e.into_inner());
+        let shown = match notes.remove(&tv) {
+            Some(old) => {
+                old.task.abort();
+                old.id
+            }
+            None => Arc::default(),
+        };
+        let id = shown.clone();
+        let key = tv.clone();
+        let task = tokio::spawn(async move {
             let now = unix_now();
             {
                 let mut s = st.lock().await;
@@ -7427,10 +7446,17 @@ impl asks::Host for AskHost {
                 return;
             };
             let _ = Luch::report_started(iface.signal_emitter(), &tv, &name, &report).await;
-            if report_note(&conn, &name).await {
+            if report_note(&conn, &name, &id).await {
                 let _ = Luch::open_report(iface.signal_emitter(), &report, &name).await;
             }
         });
+        notes.insert(
+            key,
+            ReportNote {
+                id: shown,
+                task: task.abort_handle(),
+            },
+        );
     }
 
     fn start(&self, tv: &str, name: &str) {
@@ -7510,7 +7536,7 @@ async fn ask_note(
                 "Luch",
                 0u32,
                 "video-display",
-                format!("{} asks for this screen", markup(tv)),
+                format!("{tv} asks for this screen"),
                 format!("Show this computer's screen on {}?", markup(tv)),
                 actions,
                 hints,
@@ -7555,7 +7581,7 @@ fn unix_now() -> u64 {
 
 /// "The TV <name> is reporting a problem: describe it here", with "Describe it": true when the person pressed it
 /// (within the hour), false when it was closed, went or there is no notification server.
-async fn report_note(conn: &Connection, tv: &str) -> bool {
+async fn report_note(conn: &Connection, tv: &str, shown: &std::sync::atomic::AtomicU32) -> bool {
     let Ok(proxy) = zbus::Proxy::new(
         conn,
         "org.freedesktop.Notifications",
@@ -7579,9 +7605,9 @@ async fn report_note(conn: &Connection, tv: &str) -> bool {
             "Notify",
             &(
                 "Luch",
-                0u32,
+                shown.load(std::sync::atomic::Ordering::Relaxed),
                 "dialog-warning",
-                format!("The TV {} is reporting a problem: describe it here", markup(tv)),
+                format!("The TV {tv} is reporting a problem: describe it here"),
                 "What went wrong on this computer, and files to attach: they join the TV's report. Nothing is \
                  sent until you send it."
                     .to_string(),
@@ -7598,6 +7624,7 @@ async fn report_note(conn: &Connection, tv: &str) -> bool {
             return false;
         }
     };
+    shown.store(id, std::sync::atomic::Ordering::Relaxed);
     let answer = timeout(Duration::from_secs(TV_REPORT_S), async {
         loop {
             tokio::select! {
@@ -7649,7 +7676,7 @@ async fn showing_note(conn: &Connection, st: &Shared, tv: &str, name: &str) {
                 "Luch",
                 0u32,
                 "video-display",
-                format!("{} is showing this screen", markup(name)),
+                format!("{name} is showing this screen"),
                 format!("{} asked for it. Stop to end the show.", markup(name)),
                 vec!["stop", "Stop"],
                 hints,
@@ -7769,6 +7796,7 @@ async fn serve() -> Result<(), Box<dyn Error>> {
             let h: Arc<dyn asks::Host> = Arc::new(AskHost {
                 conn: conn.clone(),
                 st: st.clone(),
+                report_notes: Arc::default(),
             });
             match (
                 asks::Asks::new(dir, &ident, h, host_name),

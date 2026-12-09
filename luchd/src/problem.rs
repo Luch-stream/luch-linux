@@ -675,22 +675,22 @@ pub struct Snapshot {
     /// The report's id (PROTOCOL.md 6b): a new one, or a TV's this computer joins (6d).
     pub report: String,
     /// The files the person attached, sent with the report (not put into the zip).
-    pub attached: Vec<PathBuf>,
+    pub attached: Vec<crate::report_send::Checked>,
 }
 
 /// What a report is asked for besides its text (ReportWith's options): a TV's report id to join, files to attach.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Asked {
     pub report: Option<String>,
-    pub files: Vec<PathBuf>,
+    pub files: Vec<crate::report_send::Checked>,
 }
 
 /// Files attached to one report at most (luch-files takes 12; the rest would be left out anyway).
 const ATTACH_MAX: usize = 32;
 
 impl Asked {
-    /// ReportWith's options: {"report": "<32 hex>", "files": ["/absolute/path", ...]}, both optional; each file must
-    /// be a regular file now.
+    /// ReportWith's options: {"report": "<32 hex>", "files": ["/absolute/path", ...]}, both optional; each file as
+    /// report_send::check_file takes it (a plain file, not empty, not a link, nothing hidden or secret).
     pub fn parse(options: &str) -> Result<Asked, String> {
         let v: Value = if options.trim().is_empty() {
             json!({})
@@ -705,10 +705,8 @@ impl Asked {
         let mut files = Vec::new();
         for f in v["files"].as_array().into_iter().flatten() {
             let p = PathBuf::from(f.as_str().ok_or("files are paths")?);
-            if !p.is_absolute() || !p.is_file() {
-                return Err(format!("{} is not a file", p.display()));
-            }
-            files.push(p);
+            let home = std::env::var_os("HOME").map(PathBuf::from);
+            files.push(crate::report_send::check_file(&p, home.as_deref())?);
         }
         if files.len() > ATTACH_MAX {
             return Err(format!("at most {ATTACH_MAX} files"));
@@ -1023,9 +1021,11 @@ pub fn write(s: &Snapshot, dir: &Path) -> io::Result<Value> {
     let attached: Vec<crate::report_send::Attached> = s
         .attached
         .iter()
-        .map(|p| crate::report_send::Attached {
-            path: p.clone(),
-            name: r.text(&p.file_name().unwrap_or_default().to_string_lossy()),
+        .map(|c| crate::report_send::Attached {
+            path: c.path.clone(),
+            name: r.text(&c.path.file_name().unwrap_or_default().to_string_lossy()),
+            bytes: c.bytes,
+            mtime: c.mtime,
         })
         .collect();
     crate::report_send::keep(
@@ -1676,7 +1676,7 @@ mod tests {
         let shot = dir.join("anna-laptop shot.png");
         std::fs::write(&shot, b"\x89PNG").unwrap();
         let mut s = snapshot(true);
-        s.attached = vec![shot.clone()];
+        s.attached = vec![crate::report_send::check_file(&shot, None).unwrap()];
         let out = write(&s, &dir).unwrap();
         assert_eq!(out["report"], "0123456789abcdef0123456789abcdef");
         assert_eq!(out["number"], "LUCH-01234567");
@@ -1696,10 +1696,16 @@ mod tests {
 
     #[test]
     fn report_with_takes_a_tvs_report_id_and_files_only() {
-        let dir = std::env::temp_dir().join(format!("luch-problem-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("luch-problem-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join(".hidden")).unwrap();
         let f = dir.join("a.mp4");
         std::fs::write(&f, b"x").unwrap();
+        std::fs::write(dir.join("empty.mp4"), b"").unwrap();
+        std::fs::write(dir.join(".hidden/b.mp4"), b"x").unwrap();
+        std::os::unix::fs::symlink(&f, dir.join("link.mp4")).unwrap();
         assert_eq!(Asked::parse("").unwrap(), Asked::default());
         assert_eq!(Asked::parse("{}").unwrap(), Asked::default());
         let a = Asked::parse(
@@ -1710,8 +1716,17 @@ mod tests {
             a.report.as_deref(),
             Some("0123456789abcdef0123456789abcdef")
         );
-        assert_eq!(a.files, vec![f.clone()]);
+        assert_eq!(
+            a.files
+                .iter()
+                .map(|c| (c.path.clone(), c.bytes))
+                .collect::<Vec<_>>(),
+            vec![(f.clone(), 1)]
+        );
         for bad in [
+            json!({"files": [dir.join("empty.mp4")]}),
+            json!({"files": [dir.join("link.mp4")]}),
+            json!({"files": [dir.join(".hidden/b.mp4")]}),
             json!({"report": "LUCH-01234567"}),
             json!({"report": 5}),
             json!({"files": ["relative.mp4"]}),
