@@ -12,12 +12,23 @@ permissions:
 
 jobs:
   build:
-    runs-on: ubuntu-24.04
+    name: build (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-24.04 }
+          # 64-bit ARM (Raspberry Pi 4/5, Snapdragon laptops, Asahi): the same, without NVENC (FFmpeg's NVENC here
+          # is for NVIDIA's x86_64 driver).
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
     # luchd's "Send to the developers" and the automatic crash reports of luchd, luchctl and luch-recv (built in with
     # option_env!; empty in forks: the button is hidden and nothing is sent).
     env:
       LUCH_REPORT_DSN: ${{ secrets.REPORT_DSN }}
-      # FFmpeg goes into luchd and luch-kms statically, cut down to the VA-API and NVENC encoders they use and x264
+      ARCH: ${{ matrix.arch }}
+      NVENC: ${{ matrix.arch == 'x86_64' && '1' || '' }}
+      # FFmpeg goes into luchd and luch-kms statically, cut down to the VA-API and (x86_64) NVENC encoders they use and x264
       # (H.264 on the processor when no GPU encoder starts), and what converting a file for a TV reads and writes
       # (luchd/src/conv.c: the common demuxers and decoders, AAC and AC-3, fragmented MP4): every distribution ships another libavcodec (Ubuntu .60, Fedora .61,
       # ALT and Arch .62/.63), so the release runs on all of them.
@@ -42,7 +53,7 @@ jobs:
         id: ffmpeg
         with:
           path: ffmpeg-static
-          key: ffmpeg-${{ env.FFMPEG }}-vaapi-nvenc-aac-x264-conv-static-4
+          key: ffmpeg-${{ env.FFMPEG }}-${{ matrix.arch }}-vaapi-nvenc-aac-x264-conv-static-4
 
       - name: FFmpeg, static and minimal
         if: steps.ffmpeg.outputs.cache-hit != 'true'
@@ -51,17 +62,21 @@ jobs:
           git clone --depth 1 --branch stable https://code.videolan.org/videolan/x264.git
           (cd x264 && ./configure --prefix="$GITHUB_WORKSPACE/ffmpeg-static" --enable-static --enable-pic \
             --disable-cli --disable-opencl && make -j"$(nproc)" install)
-          # NVENC: FFmpeg's headers for NVIDIA's API (MIT, headers only; NVIDIA's driver brings libnvidia-encode and
-          # libcuda, loaded when the encoder opens). n12.0 asks for driver 520.56 or newer.
-          git clone --depth 1 --branch n12.0.16.2 https://github.com/FFmpeg/nv-codec-headers.git
-          make -C nv-codec-headers PREFIX="$GITHUB_WORKSPACE/ffmpeg-static" install
+          # NVENC (x86_64): FFmpeg's headers for NVIDIA's API (MIT, headers only; NVIDIA's driver brings
+          # libnvidia-encode and libcuda, loaded when the encoder opens). n12.0 asks for driver 520.56 or newer.
+          nv="" nv_encoders=""
+          if [ "$NVENC" = 1 ]; then
+            git clone --depth 1 --branch n12.0.16.2 https://github.com/FFmpeg/nv-codec-headers.git
+            make -C nv-codec-headers PREFIX="$GITHUB_WORKSPACE/ffmpeg-static" install
+            nv="--enable-ffnvcodec --enable-nvenc" nv_encoders=",h264_nvenc,hevc_nvenc,av1_nvenc"
+          fi
           curl -fsSL "https://ffmpeg.org/releases/ffmpeg-$FFMPEG.tar.xz" | tar xJ
           cd "ffmpeg-$FFMPEG"
           ./configure --prefix="$GITHUB_WORKSPACE/ffmpeg-static" --enable-static --disable-shared --enable-pic \
             --disable-doc --disable-programs --disable-network --disable-x86asm --disable-everything \
             --disable-autodetect --enable-vaapi --enable-libdrm --enable-gpl --enable-libx264 \
-            --enable-ffnvcodec --enable-nvenc --pkg-config-flags=--static \
-            --enable-encoder=h264_vaapi,hevc_vaapi,av1_vaapi,h264_nvenc,hevc_nvenc,av1_nvenc,aac,ac3,libx264 \
+            $nv --pkg-config-flags=--static \
+            --enable-encoder=h264_vaapi,hevc_vaapi,av1_vaapi,aac,ac3,libx264$nv_encoders \
             --enable-protocol=file --enable-demuxer=matroska,mov,mpegts,avi,flv,mpegps,asf,ogg,mp3,flac,wav,aac \
             --enable-muxer=mp4 --enable-swscale --enable-swresample \
             --enable-decoder=h264,hevc,vp8,vp9,mpeg1video,mpeg2video,mpeg4,msmpeg4v3,vc1,wmv3,theora,mjpeg,aac,aac_latm,ac3,eac3,dca,truehd,mlp,mp3,mp2,opus,vorbis,flac,alac,wmav2,wmapro,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le,pcm_s16be,pcm_bluray,pcm_dvd \
@@ -131,6 +146,7 @@ jobs:
           done
 
       - name: The release encodes with NVENC on NVIDIA's driver (its VA-API driver decodes only)
+        if: matrix.arch == 'x86_64'
         run: |
           for b in luchd luch-kms; do
             for e in h264 hevc av1; do
@@ -143,7 +159,7 @@ jobs:
 
       - name: Package
         run: |
-          name=luch-linux-${GITHUB_REF_NAME//\//-}-x86_64
+          name=luch-linux-${GITHUB_REF_NAME//\//-}-$ARCH
           mkdir -p "$name/bin" "$name/gnome-extension" "$name/assets"
           cp target/release/{luchd,luchctl,luch-kms,luch-recv,luch-gui} "$name/bin/"
           strip "$name"/bin/*
@@ -165,7 +181,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: luch-linux
+          name: luch-linux-${{ matrix.arch }}
           path: |
             ${{ env.PKG }}
             ${{ env.PKG }}.sha256
@@ -179,8 +195,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" --generate-notes 2>/dev/null || true
-          gh release upload "$GITHUB_REF_NAME" "$PKG" "$PKG.sha256" install.sh \
-            "luch@toxblh.github.io.shell-extension.zip" luch-kde-plasmoid.plasmoid --clobber
+          # The files that are the same for every architecture come from the x86_64 build.
+          common=""
+          [ "$ARCH" = x86_64 ] && common="install.sh luch@toxblh.github.io.shell-extension.zip luch-kde-plasmoid.plasmoid"
+          # shellcheck disable=SC2086
+          gh release upload "$GITHUB_REF_NAME" "$PKG" "$PKG.sha256" $common --clobber
 
   # luch-recv's tests unoptimised as `cargo test` builds them: --release turns off the debug assertions and the
   # overflow checks the playout's arithmetic is tested with (its own code is optimised there too, Cargo.toml).
@@ -202,16 +221,21 @@ jobs:
   # release (contrib/tests/install-test.sh).
   install:
     needs: build
-    runs-on: ubuntu-24.04
+    name: install (${{ matrix.image }}, ${{ matrix.arch }})
+    runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     strategy:
       fail-fast: false
       matrix:
+        arch: [x86_64, aarch64]
         image: ["ubuntu:24.04", "fedora:43", "archlinux:latest", "alt:sisyphus"]
+        exclude:
+          # Arch Linux's image is x86_64 only (Arch Linux ARM is another project, with no official image).
+          - { arch: aarch64, image: "archlinux:latest" }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          name: luch-linux
+          name: luch-linux-${{ matrix.arch }}
           path: dist
       - name: Install on ${{ matrix.image }}, then update
         run: docker run --rm -v "$PWD/dist:/dist:ro" -v "$PWD/contrib/tests:/t:ro" "${{ matrix.image }}" sh /t/install-test.sh
