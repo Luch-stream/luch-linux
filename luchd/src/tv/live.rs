@@ -486,6 +486,9 @@ mod tests {
     #[test]
     fn the_wav_header_says_48_khz_stereo_16_bit_with_no_end() {
         let h = wav_header();
+        // Endless: RIFF and data both 0xFFFFFFFF, the size players take as unknown.
+        assert_eq!(&h[4..8], &u32::MAX.to_le_bytes());
+        assert_eq!(&h[40..44], &u32::MAX.to_le_bytes());
         assert_eq!(h.len(), 44);
         assert_eq!(&h[0..4], b"RIFF");
         assert_eq!(&h[8..16], b"WAVEfmt ");

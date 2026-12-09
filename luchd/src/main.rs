@@ -5135,6 +5135,13 @@ async fn start_live_sound(
         tv::Control::Dlna { .. } => tv::dlna::play_live(&d, media, &format, http).await,
         _ => tv::castv2::play_live(&d, media).await,
     };
+    // A speaker that answered the LOAD as already over could not play it: an error, not a start.
+    let played = match played {
+        Ok((session, _)) if session.ended() => {
+            Err("it could not play this computer's sound".to_string())
+        }
+        p => p,
+    };
     match played {
         Ok((session, mut states)) => {
             eprintln!(
