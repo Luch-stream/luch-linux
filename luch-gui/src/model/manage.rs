@@ -27,7 +27,38 @@ impl Model {
 
     pub fn write_report(&mut self, what: &str) -> Vec<Command> {
         self.report = Some(Report::Writing);
-        vec![Command::Report(what.into())]
+        let join = self.report_join.as_ref().map(|(r, _)| r.as_str());
+        vec![Command::Report(
+            what.into(),
+            crate::report::options(&self.report_files, join),
+        )]
+    }
+
+    /// A TV's report to join (PROTOCOL.md 6d): a new form for it.
+    pub(super) fn open_report(&mut self, report: String, name: String) {
+        self.report_join = Some((report, name));
+        self.report_files.clear();
+        self.report = None;
+        self.report_open = true;
+    }
+
+    /// Whether the form is to open now (once per OpenReport).
+    pub fn take_report_open(&mut self) -> bool {
+        std::mem::take(&mut self.report_open)
+    }
+
+    pub(super) fn attach(&mut self, files: Vec<String>) {
+        for f in files {
+            if !self.report_files.contains(&f) {
+                self.report_files.push(f);
+            }
+        }
+    }
+
+    /// The form closed: what it was for goes with it.
+    pub fn report_closed(&mut self) {
+        self.report_join = None;
+        self.report_files.clear();
     }
 
     pub fn send_report(&mut self) -> Vec<Command> {

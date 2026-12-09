@@ -505,8 +505,17 @@ addresses become `192.0.2.N`, IPv6 `2001:db8::N`, MACs `02:00:00:00:00:NN`, this
 `Computer`, the receivers' names and ids `Receiver N`, the login name `user` and the home folder `~`, the same
 stand-in each time within the file. Returns JSON: `path`, `description` (a few lines for a chat: what happened,
 versions, receivers, the file's name), `issue` (luch-linux's new-issue page with title and body filled in, asking for
-the file), `notes` (who gave no log, and why) and `can_send` (this build has a report address: `SendReport` works).
-Takes up to ~12 s.
+the file), `notes` (who gave no log, and why), `can_send` (this build has a report address: `SendReport` works),
+`report` (the report's id, 32 hex digits, PROTOCOL.md 6b), `number` (`LUCH-` and its first 8, upper case) and
+`attached` (the names of the files attached). Takes up to ~12 s.
+
+### `ReportWith(s text, b keep_names, s options) → s`
+
+`Report` with `options` (JSON, both optional): `files`, absolute paths of files the person attached (a video, a
+screenshot: they are sent beside the zip, not put in it), and `report`, a TV's report id to join (PROTOCOL.md 6d, from
+`ReportStarted` or `TvReports`): the report then carries that id, so its number is the TV's. `Report(text, k)` is
+`ReportWith(text, k, "")`. Errors: `InvalidArgs` for a report id that is not 32 lowercase hex digits or a path that
+is not a file.
 
 ### `SendReport(s path) → s`
 
@@ -516,12 +525,28 @@ The address is a DSN (`https://<key>@<host>/<project>`) built in with `LUCH_REPO
 variable in luchd's environment; without one this fails and `can_send` is false. Two Sentry envelopes are POSTed to
 `https://<host>/api/<project>/envelope/` (`X-Sentry-Auth: Sentry sentry_version=7, sentry_key=<key>,
 sentry_client=luch/<version>`): an `event` (level `info`, "Problem report: <first line of what happened>", release
-`luch-linux@<version>`, tags `app`, `os`, `receivers` (models), `codec`, contexts `os` and `device`, and in `extra`
-what happened, `about.txt` and each log of the file by its name, the last 64 KB of each, under 800 KB in all: as
-redacted as the file), then the zip as an `attachment` of the same event (best effort: a server that refuses it does
-not fail the send). Returns JSON: `number` (`LUCH-` and the event id's first 8 hex digits, for the person to tell in
-a chat), `event_id`, `attached` and `attach_error` when the zip did not go. Errors say why (unreachable, refused key,
-too many reports now).
+`luch-linux@<version>`, tags `app`, `os`, `receivers` (models), `codec`, `report` (the report id) and `uploads`,
+contexts `os` and `device`, and in `extra` what happened, `about.txt` and each log of the file by its name, the last
+64 KB of each, under 800 KB in all with the files in it: as redacted as the file). Each send is a new event id. The
+files (those attached, then the zip) go as PROTOCOL.md 6b says (`luch_proto::report_files`): in their order, each in
+the event (base64 under `extra["file:<name>"]`, listed in `extra.attachments`) while those in it stay within 280 KiB,
+else `PUT <scheme>://<the DSN's host>/luch-files/<event id>/<name>` after the event is in (listed beforehand in
+`extra.uploads`; 200 MiB each, 12 and 400 MiB per event, the rest left out), streamed with its `Content-Length` and
+tried again on a network error, `400 incomplete`, 429 and 503 (after `Retry-After`, at most 60 s, or 2, 4, 8, 16 s)
+and on `403 event_unknown` (5, 10, 20, 40 s: GlitchTip's queue). No Sentry attachment: GlitchTip drops them. The
+report is sent once the event is in. Returns JSON: `number` (`LUCH-` and the report id's first 8 hex digits, for the
+person to tell in a chat), `report`, `event_id`, `files` (each `name`, `title`, `bytes`, `way`: `inline`, `upload`
+or `left_out`, `sent`, and `error` when it did not go) and `not_sent` (the titles of those). Errors say why
+(unreachable, refused key, too many reports now).
+
+### `TvReports() → s`
+
+The paired TVs whose person is reporting a problem there now (PROTOCOL.md 6d), as a JSON array of `{id, name,
+report, number, time}`, for an hour after each said so. A TV says `report_started` on the ask port (see
+`ScreenAsks`): taken only from the TV whose certificate is pinned under its id (anything else is closed, shown
+nowhere and not kept), once per report id and at most 5 per TV in 10 minutes; nothing is answered. luchd then shows
+"The TV <name> is reporting a problem: describe it here" with "Describe it" (`OpenReport`). Nothing leaves this
+computer unless the person sends that report. `luchctl reports tv` lists them, `luchctl report --join <id>` joins.
 
 ### `Known() → s`
 
@@ -677,6 +702,12 @@ A browser opened the web receiver and waits: its page shows `code`. luchd also a
 
 A paired TV asks for this screen and its person is asked (`always`: Allow always is offered). Answered with
 `AnswerScreenAsk`; luchd also asks with a desktop notification.
+
+### `ReportStarted(s id, s name, s report)`, `OpenReport(s report, s name)`
+
+A paired TV's person is reporting a problem there (see `TvReports`); and the person pressed "Describe it" on luchd's
+notification of it: a UI (the GNOME extension, Luch's window) opens its "Report a problem" form joined to `report`
+(`ReportWith` with `{"report": ...}`).
 
 ### `MediaStateChanged(s id, s state)`
 

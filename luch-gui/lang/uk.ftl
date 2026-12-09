@@ -176,6 +176,10 @@ report-send-hint = Лише якщо натиснете: розробники о
 report-send = Надіслати розробникам
 report-sending = Надсилаю…
 report-sent = Надіслано. Номер звіту: { $number }.
+report-join = ТВ «{ $tv }» повідомляє про проблему: опишіть її тут
+report-attach = Додати файли…
+report-attached = Додано: { $files }
+report-not-sent = Не надіслано: { $files }. Надішліть їх, якщо попросимо.
 
 ## Pairing
 

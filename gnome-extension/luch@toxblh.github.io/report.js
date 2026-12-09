@@ -1,17 +1,20 @@
-// "Report a problem…": a short form, luchd's Report (one file in Downloads with the logs of this computer and of the
-// receivers), then what to do with the file: show it (to drag into a chat), copy a description, open an issue, or,
-// when this luchd has a report address, send it to the developers (SendReport) and get its number to tell.
+// "Report a problem…": a short form (what happened, files to attach), luchd's ReportWith (one file in Downloads with
+// the logs of this computer and of the receivers), then what to do with the file: show it (to drag into a chat), copy
+// a description, open an issue, or, when this luchd has a report address, send it to the developers (SendReport,
+// the attached files with it) and get its number to tell. The same form joins a TV's report (OpenReport, PROTOCOL.md
+// 6d): its id goes with the report, and the number told is the TV's.
 // Nothing is sent anywhere by itself. The dialogs and the desktop calls come from extension.js, so this runs in tests.
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 export default class Reporter {
     /**
-     * @param proxy  the dev.luch.Luch1 proxy (ReportAsync, SendReportAsync)
-     * @param ui     {form(): Promise<{text, hide} | null>, busy(on), done(report, [[label, callback], ...]) → view
-     *               {say(text, [[label, callback], ...])}, failed(error)}
+     * @param proxy  the dev.luch.Luch1 proxy (ReportWithAsync, SendReportAsync)
+     * @param ui     {form(join, before): Promise<{text, hide, files, pick} | null> (`pick`: the person asked to attach
+     *               files, the form is closed meanwhile), pick(): Promise<[path]>, busy(on), done(report, [[label,
+     *               callback], ...]) → view {say(text, [[label, callback], ...])}, failed(error)}
      * @param desk   {showFile(path), copy(text), open(url)}
      * @param text   {reportShow, reportCopy, reportIssue, reportSend, reportSending, reportSent(number),
-     *               reportSentNoFile(number), reportNotSent(error), reportCopyNumber}
+     *               reportSentNoFile(number, names), reportNotSent(error), reportCopyNumber}
      */
     constructor(proxy, ui, desk, text) {
         Object.assign(this, {proxy, ui, desk, text});
@@ -19,17 +22,28 @@ export default class Reporter {
         this.sending = false;
     }
 
-    /** The whole of it, from the form; a second press while a report is collected does nothing. */
-    async run() {
+    /**
+     * The whole of it, from the form; a second press while a report is collected does nothing. `join`: {report, name}
+     * of a TV's report this one joins.
+     */
+    async run(join = null) {
         if (this.running)
             return;
         this.running = true;
         try {
-            const answer = await this.ui.form();
+            let answer = await this.ui.form(join, null);
+            while (answer?.pick) {
+                const more = await this.ui.pick();
+                const files = [...(answer.files ?? []), ...more.filter(f => !(answer.files ?? []).includes(f))];
+                answer = await this.ui.form(join, {...answer, files, pick: false});
+            }
             if (!answer)
                 return;
             this.ui.busy(true);
-            const [json] = await this.proxy.ReportAsync(answer.text.trim(), !answer.hide);
+            const options = {files: answer.files ?? []};
+            if (join?.report)
+                options.report = join.report;
+            const [json] = await this.proxy.ReportWithAsync(answer.text.trim(), !answer.hide, JSON.stringify(options));
             const r = JSON.parse(json);
             const view = this.ui.done(r, this._actions(r, () => view));
         } catch (e) {
@@ -61,7 +75,8 @@ export default class Reporter {
         try {
             const [json] = await this.proxy.SendReportAsync(r.path);
             const s = JSON.parse(json);
-            view.say(s.attached === false ? this.text.reportSentNoFile(s.number) : this.text.reportSent(s.number),
+            const notSent = s.not_sent ?? [];
+            view.say(notSent.length ? this.text.reportSentNoFile(s.number, notSent) : this.text.reportSent(s.number),
                 [[this.text.reportCopyNumber, () => this.desk.copy(s.number)]]);
         } catch (e) {
             view.say(this.text.reportNotSent(e), this._actions(r, () => view));

@@ -156,6 +156,7 @@ pub async fn serve(
     let mut levels = luchd.receive_levels_changed().await?;
     let mut failed = luchd.receive_mirror_failed().await?;
     let mut pairing = luchd.receive_pair_changed().await?;
+    let mut open_report = luchd.receive_open_report().await?;
     let mut media = luchd.receive_media_state_changed().await?;
     let mut search = luchd.receive_find_progress().await?;
     let mut direct = luchd.receive_direct_changed().await?;
@@ -228,6 +229,11 @@ pub async fn serve(
                 if let Ok(a) = signal.args() {
                     let playback = Playback::parse(a.state());
                     events.send(Event::Media(a.id().to_string(), playback));
+                }
+            }
+            Some(signal) = open_report.next() => {
+                if let Ok(a) = signal.args() {
+                    events.send(Event::OpenReport(a.report().to_string(), a.name().to_string()));
                 }
             }
             Some(signal) = pairing.next() => {
@@ -510,14 +516,14 @@ async fn run(luchd: LuchProxy<'static>, command: Command, events: Events) {
             written(&luchd, done, &events).await;
         }
         // Names and addresses are replaced in it, as by default in the GNOME menu and `luchctl report`.
-        Command::Report(what) => {
-            let answer = luchd.report(&what, false).await;
+        Command::Report(what, options) => {
+            let answer = luchd.report_with(&what, false, &options).await;
             let answer = answer.map(|json| Written::parse(&json)).map_err(words);
             events.send(Event::Reported(answer));
         }
         Command::SendReport(path) => {
             let answer = luchd.send_report(&path).await;
-            let answer = answer.map(|json| report::number(&json)).map_err(words);
+            let answer = answer.map(|json| report::sent(&json)).map_err(words);
             events.send(Event::ReportSent(answer));
         }
         Command::LoadReceiving => {
@@ -582,7 +588,7 @@ async fn run(luchd: LuchProxy<'static>, command: Command, events: Events) {
         Command::PickFiles(id, what, title) => {
             let conn = luchd.inner().connection();
             let (many, filter) = match what {
-                Pick::Files => (true, None),
+                Pick::Files | Pick::Report => (true, None),
                 Pick::Presentation => (
                     false,
                     Some(chooser::Filter {

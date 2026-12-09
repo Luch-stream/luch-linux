@@ -67,6 +67,15 @@ nothing more of that report.
 `~/.config/luch/auto-reports`, which every Luch program of this user reads before writing or sending a report, and
 drops the reports waiting. On Windows: **Send Crash Reports Automatically** in the tray menu.
 
+## Problem reports and their files
+
+A report the person sends (**Send to the developers**, `luchctl report --send`, docs/dbus.md `SendReport`) is not
+automatic and goes the same way: one GlitchTip event per send, with the report's id in the `report` tag (the number
+`LUCH-…` is its start; a computer joining a TV's report carries the TV's, PROTOCOL.md 6d). GlitchTip drops Sentry
+attachments, so the report's files (the zip, the files the person attached) go as PROTOCOL.md 6b says: small ones in
+the event, the others to luch-files (`/luch-files/<event id>/<name>` on the DSN's host) after it, with retries
+(`luch_proto::report_files`, the same rule as every sender; luch-parity `spec/report_files.json`).
+
 ## Where reports go
 
 Only a build given a DSN sends anything, the same one as **Send to the developers**: `LUCH_REPORT_DSN=<DSN> cargo

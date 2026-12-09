@@ -2,7 +2,10 @@
 //! in this sender's `_luchsrc._tcp` TXT. A TV connects over TLS with the certificate it paired with, says
 //! `screen_request`, and is answered by `luch_proto::screen_ask` from its pin, the person's setting for it and the
 //! limits; a question goes to the person through the [`Host`] (a notification, luchctl), and a yes starts the usual
-//! mirror. Nothing is shown and nobody is asked for a TV whose certificate is not the one pinned under its id.
+//! mirror. Nothing is shown and nobody is asked for a TV whose certificate is not the one pinned under its id. The
+//! same port takes a TV's `report_started` (PROTOCOL.md 6d): its person is reporting a problem there, and the person
+//! here is offered to join the report (luch_proto::report_files::Started: once per report, a pace per TV); nothing
+//! is answered.
 use std::{
     collections::HashMap,
     fs, io,
@@ -12,7 +15,8 @@ use std::{
 };
 
 use futures_util::future::BoxFuture;
-use luch_proto::msg::{Message, ScreenRequest};
+use luch_proto::msg::{Message, ReportStarted, ScreenRequest};
+use luch_proto::report_files::Started;
 use luch_proto::screen_ask::{self as rule, Decision, Facts, History, Person, Setting};
 use serde_json::{json, Value};
 use tokio::{
@@ -42,6 +46,8 @@ pub trait Host: Send + Sync + 'static {
     fn ask(&self, tv: &str, name: &str, always: bool) -> BoxFuture<'_, Person>;
     /// Starts showing this screen on the TV, as Mirror does, and says so while it shows.
     fn start(&self, tv: &str, name: &str);
+    /// The TV's person is reporting a problem there (PROTOCOL.md 6d): offer the person here to join `report`.
+    fn report_started(&self, tv: &str, name: &str, report: &str);
 }
 
 // ---------- the person's setting per TV ----------
@@ -131,6 +137,8 @@ pub struct Asks {
     /// This computer's name, for the words a TV shows.
     me: String,
     limits: Mutex<(History, bool)>,
+    /// The TVs' report_started taken.
+    started: Mutex<Started>,
     /// Open connections by address (CONNS, CONNS_PER_ADDRESS).
     open: Mutex<HashMap<std::net::IpAddr, usize>>,
 }
@@ -175,6 +183,7 @@ impl Asks {
             host,
             me,
             limits: Mutex::new((History::default(), false)),
+            started: Mutex::default(),
             open: Mutex::default(),
         }))
     }
@@ -207,7 +216,7 @@ impl Asks {
             tokio::spawn(async move {
                 let _open = Open(&me.open, from.ip());
                 if let Err(e) = me.one(s).await {
-                    eprintln!("[luchd] screen request from {from}: {e}");
+                    eprintln!("[luchd] a TV's request from {from}: {e}");
                 }
             });
         }
@@ -242,6 +251,12 @@ impl Asks {
                 "no TLS handshake and request in time",
             )
         })??;
+        if first["t"] == ReportStarted::T {
+            let fp_hex = pair::hex(&fp);
+            self.report_started(&fp, &fp_hex, &ReportStarted::read(&first));
+            // Nothing is answered: the TV is told nothing of what this computer does with it.
+            return Ok(());
+        }
         if first["t"] != ScreenRequest::T {
             let t = first["t"].as_str().unwrap_or("").to_string();
             crate::send(&mut wr, &json!({"t": "error", "code": "unknown", "for": t})).await?;
@@ -337,6 +352,33 @@ impl Asks {
         Ok(())
     }
 
+    /// A TV's report_started: shown only from the TV whose certificate is pinned under its id, once per report id
+    /// and at most 5 per TV in 10 minutes (luch_proto::report_files::started); anything else leaves nothing behind.
+    fn report_started(&self, fp: &[u8; 32], key: &str, m: &ReportStarted) {
+        let paired = luch_proto::report_files::is_report_id(&m.report)
+            && pair::pinned_fp(&self.dir, &m.id).as_ref() == Some(fp);
+        let now = self.now();
+        let take = self
+            .started
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take(key, &m.report, now, paired);
+        if !take {
+            return;
+        }
+        let name = pair::pinned(&self.dir)
+            .get(&m.id)
+            .and_then(|v| v["name"].as_str().map(str::to_string))
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| m.name.clone());
+        let name = clean_name(&name);
+        eprintln!(
+            "[luchd] {name} is reporting a problem ({})",
+            luch_proto::report_files::number(&m.report)
+        );
+        self.host.report_started(&m.id, &name, &m.report);
+    }
+
     /// Words for the TV's person with a refusal.
     fn detail(&self, d: &Decision, tv: &str) -> Option<String> {
         let me = &self.me;
@@ -381,6 +423,7 @@ mod tests {
         dropped: AtomicUsize,
         started: Mutex<Vec<String>>,
         showing: Mutex<Vec<String>>,
+        reported: Mutex<Vec<(String, String, String)>>,
     }
 
     struct Dropped<'a>(&'a AtomicUsize);
@@ -412,6 +455,12 @@ mod tests {
         fn start(&self, tv: &str, _name: &str) {
             self.started.lock().unwrap().push(tv.to_string());
         }
+        fn report_started(&self, tv: &str, name: &str, report: &str) {
+            self.reported
+                .lock()
+                .unwrap()
+                .push((tv.into(), name.into(), report.into()));
+        }
     }
 
     struct Rig {
@@ -435,6 +484,7 @@ mod tests {
             dropped: AtomicUsize::new(0),
             started: Mutex::default(),
             showing: Mutex::default(),
+            reported: Mutex::default(),
         });
         let asks = Asks::new(dir.clone(), &sender, fake.clone(), "Linux Laptop".into()).unwrap();
         let l = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -471,6 +521,91 @@ mod tests {
             .unwrap();
         luch_proto::schema::assert_valid("screen_answer", &v);
         v
+    }
+
+    /// The TV's side of 6d: TLS as for a request, the one line, then nothing comes back before the sender closes.
+    async fn tell(r: &Rig, id: &str, report: &str) {
+        let (connector, _) = r.tv.connector(Some(r.sender.fp)).unwrap();
+        let s = TcpStream::connect(("127.0.0.1", r.port)).await.unwrap();
+        let name = tokio_rustls::rustls::pki_types::ServerName::try_from("luch").unwrap();
+        let mut tls = connector.connect(name, s).await.unwrap();
+        let line = json!({"t": "report_started", "id": id, "name": "Living room TV", "report": report,
+                          "app": "luch-android/0.6.3"});
+        luch_proto::schema::assert_valid("report_started", &line);
+        tls.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+        let mut rest = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(5), tls.read_to_end(&mut rest))
+            .await
+            .expect("the sender closes");
+        assert!(
+            rest.is_empty(),
+            "answered {:?}",
+            String::from_utf8_lossy(&rest)
+        );
+    }
+
+    fn report(i: u32) -> String {
+        format!("{i:032x}")
+    }
+
+    #[tokio::test]
+    async fn a_paired_tvs_report_is_offered_once() {
+        let r = rig(None).await;
+        pair::pin(&r.dir, TV, &r.tv.fp, "Living room TV (pinned)").unwrap();
+        tell(&r, TV, &report(1)).await;
+        tell(&r, TV, &report(1)).await;
+        assert_eq!(
+            *r.fake.reported.lock().unwrap(),
+            vec![(
+                TV.to_string(),
+                "Living room TV (pinned)".to_string(),
+                report(1)
+            )]
+        );
+        assert!(r.fake.asked.lock().unwrap().is_empty());
+        fs::remove_dir_all(&r.dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_report_from_a_tv_not_pinned_under_its_id_shows_nothing() {
+        let r = rig(None).await;
+        tell(&r, TV, &report(1)).await;
+        pair::pin(&r.dir, "another-tv", &r.tv.fp, "Kitchen TV").unwrap();
+        tell(&r, TV, &report(2)).await;
+        assert!(r.fake.reported.lock().unwrap().is_empty());
+        // Nothing was kept of them: paired now, the same reports are offered.
+        pair::pin(&r.dir, TV, &r.tv.fp, "Living room TV").unwrap();
+        tell(&r, TV, &report(1)).await;
+        assert_eq!(r.fake.reported.lock().unwrap().len(), 1);
+        fs::remove_dir_all(&r.dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn at_most_five_reports_of_a_tv_in_ten_minutes() {
+        let r = rig(None).await;
+        pair::pin(&r.dir, TV, &r.tv.fp, "Living room TV").unwrap();
+        for i in 0..7 {
+            tell(&r, TV, &report(i)).await;
+        }
+        assert_eq!(r.fake.reported.lock().unwrap().len(), 5);
+        // A screen request is answered as before: the reports are not its questions.
+        let mut rd = request(&r, TV).await;
+        assert_eq!(answer(&mut rd).await["answer"], "asking");
+        fs::remove_dir_all(&r.dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn another_first_line_is_unknown() {
+        let r = rig(None).await;
+        let (connector, _) = r.tv.connector(Some(r.sender.fp)).unwrap();
+        let s = TcpStream::connect(("127.0.0.1", r.port)).await.unwrap();
+        let name = tokio_rustls::rustls::pki_types::ServerName::try_from("luch").unwrap();
+        let mut tls = connector.connect(name, s).await.unwrap();
+        tls.write_all(b"{\"t\":\"hello\"}\n").await.unwrap();
+        let mut rd = BufReader::new(tls);
+        let v = crate::read_msg(&mut rd).await.unwrap().unwrap();
+        assert_eq!(v, json!({"t": "error", "code": "unknown", "for": "hello"}));
+        fs::remove_dir_all(&r.dir).unwrap();
     }
 
     #[tokio::test]

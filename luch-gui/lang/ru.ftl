@@ -176,6 +176,10 @@ report-send-hint = Только если нажмёте: разработчик�
 report-send = Отправить разработчикам
 report-sending = Отправляю…
 report-sent = Отправлено. Номер отчёта: { $number }.
+report-join = ТВ «{ $tv }» сообщает о проблеме: опишите её здесь
+report-attach = Приложить файлы…
+report-attached = Приложены: { $files }
+report-not-sent = Не ушли: { $files }. Пришлите их, если попросим.
 
 ## Pairing
 

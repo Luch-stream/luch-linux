@@ -176,6 +176,10 @@ report-send-hint = Only if you press it: the developers get the file.
 report-send = Send to the Developers
 report-sending = Sending…
 report-sent = Sent. Its number is { $number }.
+report-join = The TV { $tv } is reporting a problem: describe it here
+report-attach = Attach Files…
+report-attached = Attached: { $files }
+report-not-sent = These did not go: { $files }. Send them if we ask.
 
 ## Pairing
 
