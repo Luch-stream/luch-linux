@@ -1,0 +1,1 @@
+{"t":"welcome","v":1,"tls_port":47802,"id":"0b6f1c2a-5d1e-4c33-9a57-1f2e3d4c5b6a","name":"Living room TV","hw":{"play":{"v":1,"video":{"video/avc":{"decoder":"c2.mtk.avc.decoder","hw":true,"max":"1920x1080","max_fps":45,"fps":{"1080":60}}},"audio":{"audio/vnd.dts":{"by":"software"}}}}}

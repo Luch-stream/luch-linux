@@ -55,6 +55,9 @@ pub enum Item {
     },
     /// This computer's sound as it is captured (tv/live.rs): each fetch gets it from then on, without an end.
     Live(Arc<crate::tv::live::Live>),
+    /// A file converted for the TV (conv.rs): our link's path after the token is `index.m3u8`, `init.mp4` or a
+    /// piece, `<n>.m4s`.
+    Conv(std::sync::Arc<crate::conv::Job>),
 }
 
 #[derive(Clone, Debug)]
@@ -192,6 +195,7 @@ impl Server {
                     .map_err(|e| e.to_string())
             }
             Item::RelayFolder { .. } => Err("a folder is no picture".into()),
+            Item::Conv(_) => Err("a conversion is no picture".into()),
             Item::Live(_) => Err("a live stream has no end to read to".into()),
         }
     }
@@ -299,6 +303,13 @@ impl Server {
                 }
                 Item::File(p) => send_file(&mut wr, p, &entry.mime, &req, &extra).await?,
                 Item::Live(l) => send_live(&mut wr, l, &req).await?,
+                Item::Conv(job) => {
+                    let rest = req.path.trim_start_matches('/');
+                    let rest = rest.split_once('/').map(|(_, r)| r).unwrap_or("");
+                    let rest = rest.split('?').next().unwrap_or("");
+                    send_converted(&mut wr, job.clone(), rest, &req, &extra).await?;
+                    true
+                }
                 Item::Relay {
                     url,
                     headers,
@@ -712,6 +723,57 @@ async fn respond<W: tokio::io::AsyncWrite + Unpin>(
     head.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
     wr.write_all(head.as_bytes()).await?;
     wr.write_all(body).await
+}
+
+/// One thing of a conversion: its playlist, its init piece or a piece, made first if need be (conv.rs).
+async fn send_converted(
+    wr: &mut tokio::net::tcp::OwnedWriteHalf,
+    job: std::sync::Arc<crate::conv::Job>,
+    what: &str,
+    req: &Request,
+    extra: &[(String, String)],
+) -> io::Result<()> {
+    let mut h: Vec<(&str, &str)> = extra
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let body: Result<(Vec<u8>, &str), String> = if what == "index.m3u8" {
+        Ok((job.playlist().into_bytes(), crate::conv::HLS_MIME))
+    } else {
+        let piece = what
+            .strip_suffix(".m4s")
+            .and_then(|n| n.parse::<usize>().ok());
+        let init = what == "init.mp4";
+        if piece.is_none() && !init {
+            return respond(wr, 404, &h, b"").await;
+        }
+        let got = tokio::task::spawn_blocking(move || match piece {
+            Some(i) => job.piece(i, crate::conv::WAIT),
+            None => job.init(crate::conv::WAIT),
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+        got.map(|b| {
+            (
+                b.to_vec(),
+                if init {
+                    "video/mp4"
+                } else {
+                    "video/iso.segment"
+                },
+            )
+        })
+    };
+    match body {
+        Ok((b, mime)) => {
+            h.push(("Content-Type", mime));
+            respond(wr, 200, &h, if req.head { b"" } else { &b }).await
+        }
+        Err(e) => {
+            eprintln!("[luchd] conversion: {what}: {e}");
+            respond(wr, 503, &h, b"").await
+        }
+    }
 }
 
 /// `bytes=a-b`, `bytes=a-` or `bytes=-n` of a file `size` long: the first and last byte, or None if unsatisfiable.

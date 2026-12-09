@@ -1,0 +1,922 @@
+//! A file the TV cannot play as it is, converted as the TV asks for it (PROTOCOL.md 4b, "What the TV cannot play"):
+//! conv.c reads what is in it and makes the pieces of an HLS playlist of fMP4; luch_proto::convert decides how far to
+//! go. A `Job` makes pieces on a thread of its own, the one asked for first, and a few ahead of where the TV plays, so
+//! seeking anywhere costs one piece; cast.rs serves the playlist, the init piece and the pieces.
+
+use std::{
+    collections::HashMap,
+    ffi::{c_char, c_int, CStr, CString},
+    path::Path,
+    sync::{Arc, Condvar, Mutex},
+    time::{Duration, Instant},
+};
+
+use luch_proto::convert::{self, Encoders, Plan, Probe, SoundTrack, VideoTrack, Way, AC3, HLS};
+use luch_proto::session::{AV1, AVC, HEVC};
+use serde_json::{json, Value};
+
+/// The playlist's MIME type.
+pub const HLS_MIME: &str = HLS;
+/// A piece's length: re-encoded pictures are cut exactly there; copied ones at the first keyframe past it.
+pub const PIECE_S: f64 = 4.0;
+/// Pieces made ahead of the one the TV asked for last.
+const AHEAD: usize = 4;
+/// Pieces kept in memory at most (about a minute behind and ahead); older ones are made again if asked.
+const KEEP: usize = 30;
+/// How long a request for a piece waits for it.
+pub const WAIT: Duration = Duration::from_secs(60);
+const MAX_TRACKS: usize = 16;
+
+#[repr(C)]
+struct CTrack {
+    codec: [c_char; 48],
+    ch: c_int,
+    index: c_int,
+}
+
+#[repr(C)]
+struct CProbe {
+    container: [c_char; 48],
+    dur: f64,
+    vindex: c_int,
+    vcodec: [c_char; 48],
+    vprofile: [c_char; 16],
+    bits: c_int,
+    w: c_int,
+    h: c_int,
+    fps: f64,
+    hdr: [c_char; 8],
+    na: c_int,
+    a: [CTrack; MAX_TRACKS],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CCfg {
+    venc: [c_char; 32],
+    device: [c_char; 64],
+    w: c_int,
+    h: c_int,
+    bits: c_int,
+    kbps: c_int,
+    fps: f64,
+    aenc: [c_char; 16],
+    ch: c_int,
+    akbps: c_int,
+    audio: c_int,
+    seg: f64,
+    tol: f64,
+}
+
+#[repr(C)]
+struct CConv {
+    _p: [u8; 0],
+}
+
+extern "C" {
+    fn luch_conv_probe(path: *const c_char, out: *mut CProbe, err: *mut c_char, en: usize)
+        -> c_int;
+    fn luch_conv_keys(
+        path: *const c_char,
+        out: *mut f64,
+        max: c_int,
+        err: *mut c_char,
+        en: usize,
+    ) -> c_int;
+    fn luch_conv_open(
+        path: *const c_char,
+        cfg: *const CCfg,
+        err: *mut c_char,
+        en: usize,
+    ) -> *mut CConv;
+    fn luch_conv_init(c: *mut CConv, data: *mut *const u8, len: *mut usize) -> c_int;
+    fn luch_conv_seek(c: *mut CConv, start: f64, err: *mut c_char, en: usize) -> c_int;
+    fn luch_conv_piece(
+        c: *mut CConv,
+        end: f64,
+        data: *mut *const u8,
+        len: *mut usize,
+        err: *mut c_char,
+        en: usize,
+    ) -> c_int;
+    fn luch_conv_close(c: *mut CConv);
+    fn luch_conv_has_encoder(name: *const c_char) -> c_int;
+}
+
+fn text(b: &[c_char]) -> String {
+    // SAFETY: the C side writes NUL-terminated strings into these arrays (snprintf).
+    unsafe { CStr::from_ptr(b.as_ptr()) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn put(dst: &mut [c_char], s: &str) {
+    let n = dst.len() - 1;
+    for (d, b) in dst.iter_mut().zip(s.bytes().take(n)) {
+        *d = b as c_char;
+    }
+}
+
+fn c_path(p: &Path) -> Result<CString, String> {
+    CString::new(p.as_os_str().as_encoded_bytes()).map_err(|_| "a path with a NUL".to_string())
+}
+
+/// What is in a file, and each sound track's stream index in it.
+#[derive(Debug, Clone)]
+pub struct Probed {
+    pub probe: Probe,
+    pub streams: Vec<i32>,
+}
+
+pub fn probe(path: &Path) -> Result<Probed, String> {
+    let p = c_path(path)?;
+    // SAFETY: CProbe is plain data; zeroes are a valid start for it.
+    let mut out: CProbe = unsafe { std::mem::zeroed() };
+    let mut err = [0 as c_char; 256];
+    // SAFETY: valid pointers and lengths; the C side only writes within them.
+    if unsafe { luch_conv_probe(p.as_ptr(), &mut out, err.as_mut_ptr(), err.len()) } < 0 {
+        return Err(text(&err));
+    }
+    let n = (out.na.max(0) as usize).min(MAX_TRACKS);
+    let v = (out.vindex >= 0).then(|| VideoTrack {
+        codec: text(&out.vcodec),
+        profile: text(&out.vprofile),
+        bits: out.bits.max(8) as u32,
+        w: out.w.max(0) as u32,
+        h: out.h.max(0) as u32,
+        fps: out.fps,
+        hdr: text(&out.hdr),
+    });
+    Ok(Probed {
+        probe: Probe {
+            container: text(&out.container),
+            dur: out.dur,
+            v,
+            a: out.a[..n]
+                .iter()
+                .map(|t| SoundTrack {
+                    codec: text(&t.codec),
+                    ch: t.ch.max(0) as u32,
+                })
+                .collect(),
+        },
+        streams: out.a[..n].iter().map(|t| t.index).collect(),
+    })
+}
+
+/// The video's keyframe times, seconds.
+pub fn keys(path: &Path) -> Result<Vec<f64>, String> {
+    let p = c_path(path)?;
+    let mut out = vec![0f64; 200_000];
+    let mut err = [0 as c_char; 256];
+    // SAFETY: as in probe.
+    let n = unsafe {
+        luch_conv_keys(
+            p.as_ptr(),
+            out.as_mut_ptr(),
+            out.len() as c_int,
+            err.as_mut_ptr(),
+            err.len(),
+        )
+    };
+    if n < 0 {
+        return Err(text(&err));
+    }
+    out.truncate(n as usize);
+    Ok(out)
+}
+
+pub fn has_encoder(name: &str) -> bool {
+    let n = CString::new(name).unwrap_or_default();
+    // SAFETY: a valid C string.
+    unsafe { luch_conv_has_encoder(n.as_ptr()) == 1 }
+}
+
+/// Where the pieces start: every PIECE_S seconds for a re-encoded picture (cut there exactly), else at the first
+/// keyframe at least PIECE_S after the last start (a copied picture can only be cut at its keyframes). Also the
+/// tolerance conv.c cuts a copied picture with: half the closest keyframes' distance, at most a quarter second.
+pub fn starts(dur: f64, keys: Option<&[f64]>) -> (Vec<f64>, f64) {
+    let mut out = vec![0.0];
+    match keys {
+        Some(k) if k.len() > 1 => {
+            for t in k {
+                if *t - out[out.len() - 1] >= PIECE_S - 1e-6 {
+                    out.push(*t);
+                }
+            }
+            let gap = k
+                .windows(2)
+                .map(|w| w[1] - w[0])
+                .fold(f64::INFINITY, f64::min);
+            (out, (gap / 2.0).clamp(0.001, 0.25))
+        }
+        _ => {
+            let mut t = PIECE_S;
+            while t < dur - 0.5 {
+                out.push(t);
+                t += PIECE_S;
+            }
+            (out, 0.25)
+        }
+    }
+}
+
+/// The VOD playlist of pieces starting at `starts`, the last one ending at `dur`.
+pub fn playlist(starts: &[f64], dur: f64) -> String {
+    let lens: Vec<f64> = starts
+        .iter()
+        .enumerate()
+        .map(|(i, s)| starts.get(i + 1).copied().unwrap_or(dur.max(*s + 0.1)) - s)
+        .collect();
+    let target = lens.iter().fold(1.0f64, |a, b| a.max(*b)).ceil() as u32;
+    let mut s = format!(
+        "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:{target}\n#EXT-X-PLAYLIST-TYPE:VOD\n\
+         #EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-MAP:URI=\"init.mp4\"\n"
+    );
+    for (i, l) in lens.iter().enumerate() {
+        s.push_str(&format!("#EXTINF:{l:.3},\n{i}.m4s\n"));
+    }
+    s.push_str("#EXT-X-ENDLIST\n");
+    s
+}
+
+/// The encoders a plan's codecs are made with on this machine.
+#[derive(Debug, Clone, Default)]
+pub struct Tools {
+    /// Per video MIME type, its hardware encoder's FFmpeg name.
+    pub hw: Vec<(&'static str, &'static str)>,
+    /// H.264 on the processor (libx264, libopenh264).
+    pub soft: Option<&'static str>,
+    /// VA-API's render node.
+    pub device: String,
+}
+
+impl Tools {
+    /// The GPU luch-kms encodes on (VA-API, else NVENC), and software H.264. Opens each encoder once (enc.rs).
+    pub fn here() -> Tools {
+        let node = crate::enc::display_render_node().unwrap_or_else(crate::mirror::render_node);
+        let hw = crate::enc::kms_encoders(&node, &[AV1, HEVC, AVC]);
+        let nv = crate::enc::nvenc_on(&node);
+        Tools {
+            hw: hw
+                .into_iter()
+                .map(|m| {
+                    (
+                        m,
+                        if nv {
+                            crate::enc::nvenc_name(m)
+                        } else {
+                            crate::enc::ffmpeg_name(m)
+                        },
+                    )
+                })
+                .collect(),
+            soft: crate::enc::software_encoder(),
+            device: node,
+        }
+    }
+
+    fn mimes(&self) -> Vec<&'static str> {
+        self.hw.iter().map(|(m, _)| *m).collect()
+    }
+
+    fn name(&self, mime: &str) -> Option<&'static str> {
+        self.hw
+            .iter()
+            .find(|(m, _)| *m == mime)
+            .map(|(_, n)| *n)
+            .or(if mime == AVC { self.soft } else { None })
+    }
+}
+
+/// What a `media` message's `src` says of a conversion: the playlist, its codec and size.
+pub fn src(url: &str, probed: &Probed, plan: &Plan) -> Value {
+    let mut s = json!({"url": url, "mime": HLS});
+    let v = plan
+        .video
+        .as_ref()
+        .map(|v| (v.codec.clone(), v.w, v.h, v.fps));
+    let v = v.or(probed
+        .probe
+        .v
+        .as_ref()
+        .map(|v| (v.codec.clone(), v.w, v.h, v.fps)));
+    if let Some((codec, w, h, fps)) = v {
+        s["codec"] = json!(codec
+            .trim_start_matches("video/")
+            .replace("av01", "av1")
+            .replace("x-vnd.on2.", ""));
+        s["w"] = json!(w);
+        s["h"] = json!(h);
+        if fps > 0.0 {
+            s["fps"] = json!((fps * 1000.0).round() / 1000.0);
+        }
+    }
+    s
+}
+
+/// A file's conversion, made piece by piece on its own thread as the TV asks.
+pub struct Job {
+    shared: Arc<(Mutex<State>, Condvar)>,
+    starts: Vec<f64>,
+    dur: f64,
+    /// Made pieces and bytes, for the log and tests.
+    pub plan: Plan,
+}
+
+#[derive(Default)]
+struct State {
+    init: Option<Arc<Vec<u8>>>,
+    pieces: HashMap<usize, Arc<Vec<u8>>>,
+    asked: Option<usize>,
+    failed: Option<String>,
+    stop: bool,
+    made: usize,
+}
+
+impl std::fmt::Debug for Job {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Job({:?}, {} pieces)", self.plan.way, self.starts.len())
+    }
+}
+
+impl PartialEq for Job {
+    fn eq(&self, o: &Job) -> bool {
+        std::ptr::eq(self, o)
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.shared.0.lock().unwrap().stop = true;
+        self.shared.1.notify_all();
+    }
+}
+
+struct Conv(*mut CConv);
+// SAFETY: the converter is used by one thread at a time (the job's), never shared.
+unsafe impl Send for Conv {}
+impl Drop for Conv {
+    fn drop(&mut self) {
+        // SAFETY: opened by luch_conv_open, closed once.
+        unsafe { luch_conv_close(self.0) }
+    }
+}
+
+impl Job {
+    /// Opens the conversion (an encoder that will not open fails here, before the TV is told of it) and starts its
+    /// thread.
+    pub fn start(
+        path: &Path,
+        probed: &Probed,
+        plan: Plan,
+        track: usize,
+        tools: &Tools,
+    ) -> Result<Arc<Job>, String> {
+        let mut cfg: CCfg = CCfg {
+            venc: [0; 32],
+            device: [0; 64],
+            w: 0,
+            h: 0,
+            bits: 8,
+            kbps: 0,
+            fps: 0.0,
+            aenc: [0; 16],
+            ch: 2,
+            akbps: 192,
+            audio: probed
+                .streams
+                .get(track)
+                .or(probed.streams.first())
+                .copied()
+                .unwrap_or(-1),
+            seg: PIECE_S,
+            tol: 0.25,
+        };
+        if let Some(v) = &plan.video {
+            let name = tools
+                .name(&v.codec)
+                .ok_or_else(|| format!("no encoder for {}", v.codec))?;
+            put(&mut cfg.venc, name);
+            put(&mut cfg.device, &tools.device);
+            cfg.w = v.w as c_int;
+            cfg.h = v.h as c_int;
+            cfg.bits = v.bits as c_int;
+            cfg.kbps = v.kbps as c_int;
+            cfg.fps = v.fps;
+        }
+        if let Some(s) = &plan.sound {
+            // AC-3 where this FFmpeg has its encoder; else AAC stereo.
+            let ac3 = s.codec == AC3 && has_encoder("ac3");
+            put(&mut cfg.aenc, if ac3 { "ac3" } else { "aac" });
+            cfg.ch = if ac3 { s.ch as c_int } else { 2 };
+            cfg.akbps = if ac3 { s.kbps as c_int } else { 192 };
+        }
+        let copied_video = probed.probe.v.is_some() && plan.video.is_none();
+        let k = if copied_video {
+            Some(keys(path)?)
+        } else {
+            None
+        };
+        let (starts, tol) = starts(probed.probe.dur, k.as_deref());
+        cfg.tol = tol;
+        let p = c_path(path)?;
+        let mut err = [0 as c_char; 256];
+        // SAFETY: valid pointers; the converter is closed by Conv's Drop.
+        let c = unsafe { luch_conv_open(p.as_ptr(), &cfg, err.as_mut_ptr(), err.len()) };
+        if c.is_null() {
+            return Err(text(&err));
+        }
+        let conv = Conv(c);
+        let job = Arc::new(Job {
+            shared: Arc::default(),
+            starts: starts.clone(),
+            dur: probed.probe.dur,
+            plan,
+        });
+        let shared = job.shared.clone();
+        let dur = probed.probe.dur;
+        std::thread::Builder::new()
+            .name("luch-conv".into())
+            .spawn(move || work(conv, shared, starts, dur))
+            .map_err(|e| e.to_string())?;
+        Ok(job)
+    }
+
+    pub fn playlist(&self) -> String {
+        playlist(&self.starts, self.dur)
+    }
+
+    pub fn pieces(&self) -> usize {
+        self.starts.len()
+    }
+
+    /// Piece `i`, made if need be; waits for it up to `wait`.
+    pub fn piece(&self, i: usize, wait: Duration) -> Result<Arc<Vec<u8>>, String> {
+        if i >= self.starts.len() {
+            return Err("no such piece".into());
+        }
+        let (m, cv) = &*self.shared;
+        let mut s = m.lock().unwrap();
+        s.asked = Some(i);
+        cv.notify_all();
+        let until = Instant::now() + wait;
+        loop {
+            if let Some(p) = s.pieces.get(&i) {
+                return Ok(p.clone());
+            }
+            if let Some(e) = &s.failed {
+                return Err(e.clone());
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err("the piece took too long".into());
+            }
+            s = cv.wait_timeout(s, left).unwrap().0;
+        }
+    }
+
+    /// The init piece: known once a first piece is made (the TV asks for it first, so that is piece 0 or where it
+    /// starts).
+    pub fn init(&self, wait: Duration) -> Result<Arc<Vec<u8>>, String> {
+        let (m, cv) = &*self.shared;
+        let mut s = m.lock().unwrap();
+        if s.asked.is_none() {
+            s.asked = Some(0);
+            cv.notify_all();
+        }
+        let until = Instant::now() + wait;
+        loop {
+            if let Some(p) = &s.init {
+                return Ok(p.clone());
+            }
+            if let Some(e) = &s.failed {
+                return Err(e.clone());
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err("the conversion took too long to start".into());
+            }
+            s = cv.wait_timeout(s, left).unwrap().0;
+        }
+    }
+
+    /// How many pieces were made so far (a seek makes some twice).
+    pub fn made(&self) -> usize {
+        self.shared.0.lock().unwrap().made
+    }
+}
+
+/// The job's thread: the piece asked for, then the next ones up to AHEAD past it; a request elsewhere starts a run
+/// there (conv.c seeks).
+fn work(conv: Conv, shared: Arc<(Mutex<State>, Condvar)>, starts: Vec<f64>, dur: f64) {
+    let (m, cv) = &*shared;
+    let mut at: Option<usize> = None; // the next piece the current run makes
+    let mut err = [0 as c_char; 256];
+    loop {
+        let next = {
+            let mut s = m.lock().unwrap();
+            loop {
+                if s.stop {
+                    return;
+                }
+                if let Some(asked) = s.asked {
+                    let missing = (asked..(asked + AHEAD + 1).min(starts.len()))
+                        .find(|i| !s.pieces.contains_key(i));
+                    if let Some(i) = missing {
+                        break i;
+                    }
+                }
+                s = cv.wait(s).unwrap();
+            }
+        };
+        // Go on with the run when the piece is its next one (or just ahead of it), else start one there.
+        let run_on = at.is_some_and(|a| a <= next && next <= a + 1);
+        let i = if run_on { at.unwrap_or(next) } else { next };
+        if !run_on {
+            // SAFETY: the converter is this thread's.
+            if unsafe { luch_conv_seek(conv.0, starts[i], err.as_mut_ptr(), err.len()) } < 0 {
+                fail(&shared, text(&err));
+                return;
+            }
+        }
+        let end = starts.get(i + 1).copied().unwrap_or(dur + 3600.0);
+        let (mut data, mut len): (*const u8, usize) = (std::ptr::null(), 0);
+        // SAFETY: as above; data stays valid until the next call into the converter.
+        let r = unsafe {
+            luch_conv_piece(
+                conv.0,
+                end,
+                &mut data,
+                &mut len,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        if r < 0 {
+            fail(&shared, text(&err));
+            return;
+        }
+        // SAFETY: the C side says how many bytes it holds there.
+        let bytes = if len == 0 {
+            Vec::new()
+        } else {
+            unsafe { std::slice::from_raw_parts(data, len) }.to_vec()
+        };
+        let init = {
+            let (mut d, mut l): (*const u8, usize) = (std::ptr::null(), 0);
+            // SAFETY: as above.
+            unsafe { luch_conv_init(conv.0, &mut d, &mut l) };
+            (l > 0).then(|| unsafe { std::slice::from_raw_parts(d, l) }.to_vec())
+        };
+        let mut s = m.lock().unwrap();
+        if s.init.is_none() {
+            s.init = init.map(Arc::new);
+        }
+        s.pieces.insert(i, Arc::new(bytes));
+        s.made += 1;
+        // Keep the pieces around the one asked last.
+        if s.pieces.len() > KEEP {
+            let asked = s.asked.unwrap_or(i);
+            let mut far: Vec<usize> = s.pieces.keys().copied().collect();
+            far.sort_by_key(|k| std::cmp::Reverse((*k as i64 - asked as i64).abs()));
+            for k in far.into_iter().take(s.pieces.len() - KEEP) {
+                s.pieces.remove(&k);
+            }
+        }
+        at = (r == 0).then_some(i + 1);
+        cv.notify_all();
+    }
+}
+
+fn fail(shared: &Arc<(Mutex<State>, Condvar)>, why: String) {
+    eprintln!("[luchd] conversion: {why}");
+    let (m, cv) = &**shared;
+    m.lock().unwrap().failed = Some(why);
+    cv.notify_all();
+}
+
+/// The plan for `path` on the receiver of `welcome` and the job that makes it, or None when it plays as it is.
+/// `failed`: the codec the receiver said it cannot decode (its retry). An encoder that will not open is left for
+/// the next one down: the hardware ones, then H.264 on the processor.
+pub fn prepare(
+    path: &Path,
+    welcome: &Value,
+    track: usize,
+    failed: Option<&str>,
+    tools: &Tools,
+) -> Result<Option<(Arc<Job>, Probed)>, String> {
+    let probed = probe(path)?;
+    let mut hw = tools.mimes();
+    loop {
+        let enc = Encoders {
+            hw: &hw,
+            ten_bit: &[],
+        };
+        let plan = match failed {
+            Some(f) => convert::plan_after_failure(welcome, &probed.probe, track, &enc, f),
+            None => convert::plan(welcome, &probed.probe, track, &enc),
+        };
+        if plan.way == Way::Direct {
+            return Ok(None);
+        }
+        let codec = plan.video.as_ref().map(|v| v.codec.clone());
+        match Job::start(path, &probed, plan.clone(), track, tools) {
+            Ok(job) => {
+                eprintln!(
+                    "[luchd] {}: converted ({:?}: {}){}",
+                    path.display(),
+                    plan.way,
+                    plan.why.join(", "),
+                    plan.video
+                        .as_ref()
+                        .map(|v| format!(" to {} {}x{}@{}", v.codec, v.w, v.h, v.fps))
+                        .unwrap_or_default()
+                );
+                return Ok(Some((job, probed)));
+            }
+            Err(e) => match codec {
+                Some(c) if hw.contains(&c.as_str()) => {
+                    eprintln!("[luchd] {}: {e}; trying the next encoder", path.display());
+                    hw.retain(|m| *m != c);
+                }
+                _ => return Err(e),
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn starts_from_keyframes_or_every_piece() {
+        let (s, tol) = starts(20.0, Some(&[0.0, 2.0, 4.0, 5.0, 9.5, 12.0, 16.0, 18.0]));
+        assert_eq!(s, [0.0, 4.0, 9.5, 16.0]);
+        assert_eq!(tol, 0.25);
+        let (s, tol) = starts(10.0, Some(&[0.0, 0.3, 4.2, 8.4]));
+        assert_eq!(s, [0.0, 4.2, 8.4]);
+        assert!((tol - 0.15).abs() < 1e-9);
+        assert_eq!(starts(10.0, None).0, [0.0, 4.0, 8.0]);
+        assert_eq!(
+            starts(8.2, None).0,
+            [0.0, 4.0],
+            "a last piece of 0.2 s joins the one before"
+        );
+    }
+
+    #[test]
+    fn playlist_is_vod_with_every_piece() {
+        let p = playlist(&[0.0, 4.0, 9.5], 12.0);
+        assert!(p.contains("#EXT-X-PLAYLIST-TYPE:VOD\n"));
+        assert!(p.contains("#EXT-X-TARGETDURATION:6\n"));
+        assert!(p.contains("#EXT-X-MAP:URI=\"init.mp4\"\n"));
+        assert!(p.contains("#EXTINF:5.500,\n1.m4s\n#EXTINF:2.500,\n2.m4s\n#EXT-X-ENDLIST\n"));
+    }
+
+    use crate::cast::{Item, Server};
+    use luch_proto::convert::AAC;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    fn media(name: &str) -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/media")
+            .join(name)
+    }
+
+    /// A TV like the F-Droid build on a box without passthrough: H.264 and HEVC to 1080p, no DTS, no VP9.
+    fn plain_tv() -> Value {
+        json!({"media_types": ["video/mp4", "video/x-matroska", "video/webm", HLS],
+          "hw": {"display": {"current": "1920x1080@60"},
+            "play": {"v": 1, "video": {
+              AVC: {"decoder": "a", "hw": true, "max": "1920x1080", "max_fps": 60,
+                    "fps": {"1080": 60, "720": 60, "480": 60}},
+              HEVC: {"decoder": "h", "hw": true, "max": "1920x1080", "max_fps": 60,
+                     "fps": {"1080": 60, "720": 60, "480": 60}}},
+              "audio": {AAC: {"by": "decoder"}, "audio/opus": {"by": "decoder"}}}}})
+    }
+
+    #[test]
+    fn probe_reads_what_is_in_the_file() {
+        let p = probe(&media("clip-dts.mkv")).unwrap();
+        assert_eq!(p.probe.container, "video/x-matroska");
+        let v = p.probe.v.as_ref().unwrap();
+        assert_eq!(
+            (v.codec.as_str(), v.profile.as_str(), v.bits, v.w, v.h),
+            (AVC, "high", 8, 320, 180)
+        );
+        assert!((v.fps - 24.0).abs() < 0.01);
+        assert_eq!(
+            p.probe.a,
+            [SoundTrack {
+                codec: "audio/vnd.dts".into(),
+                ch: 2
+            }]
+        );
+        assert!((p.probe.dur - 9.0).abs() < 0.2, "{}", p.probe.dur);
+        let w = probe(&media("clip-vp9.webm")).unwrap();
+        assert_eq!(w.probe.container, "video/webm");
+        assert_eq!(w.probe.v.unwrap().codec, "video/x-vnd.on2.vp9");
+        let k = keys(&media("clip-dts.mkv")).unwrap();
+        assert_eq!(k.len(), 9, "a keyframe a second: {k:?}");
+    }
+
+    /// The top-level boxes of an MP4 piece, (type, body).
+    fn boxes(d: &[u8]) -> Vec<(&str, &[u8])> {
+        let mut out = Vec::new();
+        let mut at = 0;
+        while at + 8 <= d.len() {
+            let size = u32::from_be_bytes(d[at..at + 4].try_into().unwrap()) as usize;
+            if size < 8 || at + size > d.len() {
+                break;
+            }
+            out.push((
+                std::str::from_utf8(&d[at + 4..at + 8]).unwrap_or("?"),
+                &d[at + 8..at + size],
+            ));
+            at += size;
+        }
+        out
+    }
+
+    fn mdat(d: &[u8]) -> Vec<u8> {
+        boxes(d)
+            .into_iter()
+            .filter(|b| b.0 == "mdat")
+            .flat_map(|b| b.1.to_vec())
+            .collect()
+    }
+
+    /// Every track's tfdt in a piece's moof (its trafs' tfdt boxes, as they are).
+    fn tfdt(d: &[u8]) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        for (t, moof) in boxes(d) {
+            if t != "moof" {
+                continue;
+            }
+            for (t, traf) in boxes(moof) {
+                if t == "traf" {
+                    out.extend(
+                        boxes(traf)
+                            .into_iter()
+                            .filter(|b| b.0 == "tfdt")
+                            .map(|b| b.1.to_vec()),
+                    );
+                }
+            }
+        }
+        assert!(!out.is_empty(), "a piece has its start");
+        out
+    }
+
+    async fn get(url: &str) -> Vec<u8> {
+        let r = reqwest::get(url).await.unwrap();
+        assert_eq!(r.status(), 200, "{url}");
+        r.bytes().await.unwrap().to_vec()
+    }
+
+    /// Serves `job` on the loopback, fetches the playlist, the init piece and every piece (in `order`) as a TV
+    /// would, and writes them one after the other into a file that is then read back as MP4.
+    async fn fetch_all(job: Arc<Job>, order: &[usize]) -> (Probed, Vec<Vec<u8>>, String) {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv = Server::serve(l).unwrap();
+        let me = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let n = job.pieces();
+        let t = srv.share(Item::Conv(job), me, HLS);
+        let url = srv.url(me, &t, "index.m3u8");
+        let list = String::from_utf8(get(&url).await).unwrap();
+        let base = url.trim_end_matches("index.m3u8");
+        let mut pieces = vec![Vec::new(); n];
+        for i in order {
+            pieces[*i] = get(&format!("{base}{i}.m4s")).await;
+        }
+        let mut all = get(&format!("{base}init.mp4")).await;
+        for p in &pieces {
+            all.extend_from_slice(p);
+        }
+        let out = std::env::temp_dir().join(format!("luch-conv-{}.mp4", uuid::Uuid::new_v4()));
+        std::fs::write(&out, &all).unwrap();
+        let back = probe(&out).unwrap();
+        let _ = std::fs::remove_file(out);
+        (back, pieces, list)
+    }
+
+    /// DTS on a TV without it: the picture copied, the sound AAC, every piece served; a piece made after a seek is
+    /// the one made in order (but for the fragment's sequence number).
+    #[tokio::test]
+    async fn dts_is_converted_and_served_as_hls() {
+        let tools = Tools::default();
+        let (job, probed) = prepare(&media("clip-dts.mkv"), &plain_tv(), 0, None, &tools)
+            .unwrap()
+            .expect("not direct");
+        assert_eq!(job.plan.way, Way::Sound);
+        assert_eq!(job.plan.why, ["sound audio/vnd.dts"]);
+        assert_eq!(src("u", &probed, &job.plan)["codec"], "avc");
+        let n = job.pieces();
+        assert_eq!(n, 3, "keyframes every second, pieces from 4 s: 0, 4, 8");
+        let order: Vec<usize> = (0..n).collect();
+        let (back, pieces, list) = fetch_all(job, &order).await;
+        assert!(list.contains("#EXT-X-PLAYLIST-TYPE:VOD"));
+        assert_eq!(back.probe.v.as_ref().unwrap().codec, AVC);
+        assert_eq!(back.probe.a.len(), 1);
+        assert_eq!(back.probe.a[0].codec, AAC);
+        assert!(pieces.iter().all(|p| !p.is_empty()), "every piece has data");
+
+        // Pieces in another order, each a run of its own (a seek): the sound is encoded afresh from there, so
+        // the bytes differ a little, but the pieces are there and about as long.
+        let (job, _) = prepare(&media("clip-dts.mkv"), &plain_tv(), 0, None, &tools)
+            .unwrap()
+            .unwrap();
+        let (back, seeked, _) = fetch_all(job, &[2, 0, 1]).await;
+        assert_eq!(back.probe.a[0].codec, AAC);
+        for i in 0..n {
+            let (a, b) = (seeked[i].len() as f64, pieces[i].len() as f64);
+            assert!((a - b).abs() / b < 0.02, "piece {i}: {a} against {b}");
+        }
+    }
+
+    /// Streams the TV plays in a container it does not take: copied into HLS. A piece made by a run that started
+    /// there (a seek) is the one made in order, byte for byte but for the fragment's sequence number.
+    #[tokio::test]
+    async fn remux_pieces_are_the_same_whichever_order() {
+        let mut tv = plain_tv();
+        tv["media_types"] = json!(["video/mp4", HLS]);
+        tv["hw"]["play"]["video"]["video/x-vnd.on2.vp9"] = tv["hw"]["play"]["video"][AVC].clone();
+        let tools = Tools::default();
+        let (job, _) = prepare(&media("clip-vp9.webm"), &tv, 0, None, &tools)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (job.plan.way, job.plan.why.clone()),
+            (Way::Remux, vec!["container video/webm".to_string()])
+        );
+        let n = job.pieces();
+        let (back, pieces, _) = fetch_all(job, &(0..n).collect::<Vec<_>>()).await;
+        assert_eq!(back.probe.v.unwrap().codec, "video/x-vnd.on2.vp9");
+        let (job, _) = prepare(&media("clip-vp9.webm"), &tv, 0, None, &tools)
+            .unwrap()
+            .unwrap();
+        let mut order: Vec<usize> = (0..n).rev().collect();
+        order.push(0);
+        let (_, seeked, _) = fetch_all(job, &order).await;
+        for i in 0..n {
+            assert_eq!(seeked[i].len(), pieces[i].len(), "piece {i}");
+            // The samples are the same, and so is where the piece starts (tfdt); the fragment's number and the
+            // duration guessed for its last sample may not be.
+            assert_eq!(mdat(&seeked[i]), mdat(&pieces[i]), "piece {i}'s samples");
+            assert_eq!(tfdt(&seeked[i]), tfdt(&pieces[i]), "piece {i}'s start");
+        }
+    }
+
+    /// VP9 on a TV without it: the picture re-encoded (H.264 on the processor here), a keyframe at every piece's
+    /// start, Opus kept (the TV lists it).
+    #[tokio::test]
+    async fn vp9_is_re_encoded_with_a_keyframe_at_every_piece() {
+        let tools = Tools {
+            soft: Some("libx264"),
+            ..Default::default()
+        };
+        let (job, _) = prepare(&media("clip-vp9.webm"), &plain_tv(), 0, None, &tools)
+            .unwrap()
+            .expect("not direct");
+        assert_eq!(job.plan.way, Way::Video);
+        let v = job.plan.video.clone().unwrap();
+        assert_eq!((v.codec.as_str(), v.w, v.h), (AVC, 320, 180));
+        assert_eq!(job.plan.sound, None, "Opus plays on this TV");
+        let n = job.pieces();
+        assert_eq!(n, 3);
+        let (back, _, _) = fetch_all(job, &[0, 1, 2]).await;
+        assert_eq!(back.probe.v.as_ref().unwrap().codec, AVC);
+        assert_eq!(back.probe.a[0].codec, "audio/opus");
+    }
+
+    /// An encoder that will not open is passed over for the next: here the "hardware" HEVC encoder does not exist,
+    /// so H.264 on the processor.
+    #[test]
+    fn an_encoder_that_will_not_open_is_passed_over() {
+        let tools = Tools {
+            hw: vec![(HEVC, "hevc_nothing")],
+            soft: Some("libx264"),
+            device: String::new(),
+        };
+        let (job, _) = prepare(&media("clip-vp9.webm"), &plain_tv(), 0, None, &tools)
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.plan.video.as_ref().unwrap().codec, AVC);
+    }
+
+    /// The TV said it cannot decode H.264 after all (its decoder failed): re-encoded in HEVC... where this sender has
+    /// no HEVC encoder, H.264 is all it has, and the plan still re-encodes rather than send the same file again.
+    #[test]
+    fn after_cannot_decode_the_picture_is_re_encoded() {
+        let tools = Tools {
+            soft: Some("libx264"),
+            ..Default::default()
+        };
+        let (job, _) = prepare(&media("clip-dts.mkv"), &plain_tv(), 0, Some(AVC), &tools)
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.plan.way, Way::Video);
+    }
+}

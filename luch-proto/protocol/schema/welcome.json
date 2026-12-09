@@ -88,7 +88,23 @@
           "type": "object",
           "propertyNames": {"$ref": "common.json#/$defs/videoMime"},
           "additionalProperties": {"$ref": "#/$defs/playCodec"}
+        },
+        "audio": {
+          "description": "Per sound MIME type, how cast media's sound in it plays here; one missing does not play, and a sender converts it. Without the map: hw.audio's list.",
+          "type": "object",
+          "propertyNames": {"$ref": "common.json#/$defs/audioMime"},
+          "additionalProperties": {"$ref": "#/$defs/playSound"}
         }
+      }
+    },
+    "playSound": {
+      "title": "PlaySound",
+      "description": "How one sound format plays.",
+      "type": "object",
+      "required": ["by"],
+      "additionalProperties": false,
+      "properties": {
+        "by": {"description": "decoder: the system's decoder; ext: the receiver's own (FFmpeg); passthrough: as it is to the TV's or a receiver's sound system over HDMI.", "enum": ["decoder", "ext", "passthrough"]}
       }
     },
     "playRates": {

@@ -16,6 +16,7 @@ macro_rules! eprintln {
 mod airplay;
 mod asks;
 mod cast;
+mod conv;
 mod direct;
 mod discovery;
 mod display;
@@ -144,6 +145,8 @@ struct State {
     codec: HashMap<String, String>, // id -> "auto" | "avc" | "hevc" | "av1": a person's choice of the video codec
     audio: HashMap<String, String>, // id -> "auto" | "on" | "off" | "sync": a person's choice of the sound
     playing: HashMap<String, Value>, // id -> last media_state of what it plays for us (PROTOCOL.md 4b)
+    /// id -> the local file it plays for us, for a converted retry when it says it cannot decode it (conv.rs).
+    converts: HashMap<String, Retry>,
     volumes: HashMap<String, Value>, // id -> the receiver's last {"level","muted"} (PROTOCOL.md 4e)
     /// id (a way to a TV) -> its volume and battery for the menus (levels.rs, PROTOCOL.md 4e).
     levels: HashMap<String, levels::Levels>,
@@ -1751,6 +1754,7 @@ impl Luch {
             let mut s = self.st.lock().await;
             let c = s.casters.conn_of(&id);
             s.casters.stop(&c);
+            s.converts.remove(&c);
         }
         if let Some(r) = self.tvs.stop(&id).await {
             if let (Some(srv), Some(d)) = (FILES.get(), self.tvs.device(&id)) {
@@ -2392,36 +2396,104 @@ impl Luch {
                 *i = pdf.to_string_lossy().into_owned();
             }
         }
-        let msg = cast::build(&items, &o, srv, tv, me).map_err(fdo::Error::InvalidArgs)?;
+        let base = cast::build(&items, &o, srv, tv, me).map_err(fdo::Error::InvalidArgs)?;
+        // A local file the TV cannot play as it is goes converted (PROTOCOL.md 4b, "What the TV cannot play").
+        let file = (base["t"] == "media" && o.sources.is_empty())
+            .then(|| media_file(&items))
+            .flatten();
+        let welcome = self
+            .st
+            .lock()
+            .await
+            .welcomes
+            .get(&id)
+            .cloned()
+            .unwrap_or(Value::Null);
+        let mut msg = base.clone();
+        let mut converted = false;
+        if let Some(p) = &file {
+            match convert_media(&base, p, &welcome, None, srv, tv, me).await {
+                Ok(Some(m)) => (msg, converted) = (m, true),
+                Ok(None) => {}
+                Err(e) => eprintln!("[luchd] {}: not converted: {e}", p.display()),
+            }
+        }
         let wire_kind = msg["t"].as_str().unwrap_or("").to_string();
         let kind = if wire_kind == "open_app" {
             "app".to_string()
         } else {
             wire_kind.clone()
         };
-        let mut events = c.events.subscribe();
         // A new show: an earlier stop no longer holds its answers back (see show_waits).
-        self.st.lock().await.stopped.remove(&id);
-        c.cmd
-            .send(Cmd::Send(msg))
-            .await
-            .map_err(|_| fdo::Error::Failed("channel closed".into()))?;
-        let answer = timeout(FIRST_ANSWER, async {
-            loop {
-                match events.recv().await {
-                    Ok(v) => {
-                        if let Some(a) = first_answer(&v, &wire_kind, &kind) {
-                            return a;
+        {
+            let mut s = self.st.lock().await;
+            s.stopped.remove(&id);
+            match &file {
+                Some(p) => s.converts.insert(
+                    id.clone(),
+                    Retry {
+                        path: p.clone(),
+                        base: base.clone(),
+                        tried: converted,
+                        tv,
+                        me,
+                    },
+                ),
+                None => s.converts.remove(&id),
+            };
+        }
+        let answer = loop {
+            let mut events = c.events.subscribe();
+            c.cmd
+                .send(Cmd::Send(msg.clone()))
+                .await
+                .map_err(|_| fdo::Error::Failed("channel closed".into()))?;
+            let answer = timeout(FIRST_ANSWER, async {
+                loop {
+                    match events.recv().await {
+                        Ok(v) => {
+                            if v["t"] == "error"
+                                && v["why"] == "cannot_decode"
+                                && v["for"] == wire_kind.as_str()
+                            {
+                                return Err(Answer::CannotDecode(v));
+                            }
+                            if let Some(a) = first_answer(&v, &wire_kind, &kind) {
+                                return a.map_err(Answer::Other);
+                            }
                         }
+                        Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(_) => return Err(Answer::Other("channel closed".to_string())),
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(_) => return Err("channel closed".to_string()),
+                }
+            })
+            .await
+            .map_err(|_| fdo::Error::Failed("the receiver did not answer".into()))?;
+            // The TV cannot decode it: once more, converted for what it says (PROTOCOL.md 4b).
+            if let (Err(Answer::CannotDecode(v)), Some(p)) = (&answer, &file) {
+                let codec = v["format"]["codec"].as_str().unwrap_or("").to_string();
+                let again = self
+                    .st
+                    .lock()
+                    .await
+                    .converts
+                    .get_mut(&id)
+                    .filter(|r| !r.tried)
+                    .map(|r| r.tried = true);
+                if again.is_some() {
+                    match convert_media(&base, p, &welcome, Some(codec), srv, tv, me).await {
+                        Ok(Some(m)) => {
+                            msg = m;
+                            continue;
+                        }
+                        Ok(None) => {}
+                        Err(e) => eprintln!("[luchd] {}: not converted: {e}", p.display()),
+                    }
                 }
             }
-        })
-        .await
-        .map_err(|_| fdo::Error::Failed("the receiver did not answer".into()))?;
-        answer.map_err(fdo::Error::Failed)?;
+            break answer;
+        };
+        answer.map_err(|a| fdo::Error::Failed(a.into()))?;
         // The other episode a media_go asked for, if it was one: answered. Its next MediaGo goes to this caller.
         let other = {
             let mut s = self.st.lock().await;
@@ -4209,6 +4281,10 @@ async fn run_channel(
                             }
                             s.playing.insert(id.clone(), v.clone());
                         }
+                        if v["state"] == "error" && v["why"] == "cannot_decode" {
+                            let (st, id, v) = (st.clone(), id.clone(), v.clone());
+                            tokio::spawn(async move { retry_converted(&st, &id, &v).await });
+                        }
                         media_changed(&conn, &id, &v).await;
                         let _ = events.send(v);
                     }
@@ -4296,6 +4372,129 @@ fn first_answer(v: &Value, wire_kind: &str, kind: &str) -> Option<Result<(), Str
         )));
     }
     None
+}
+
+/// A cast's first answer that is not a yes.
+enum Answer {
+    /// The TV cannot decode what it was sent (its error, with `format`).
+    CannotDecode(Value),
+    Other(String),
+}
+
+impl From<Answer> for String {
+    fn from(a: Answer) -> String {
+        match a {
+            Answer::CannotDecode(v) => first_answer(&v, "media", "media")
+                .and_then(|r| r.err())
+                .unwrap_or_else(|| "cannot_decode".into()),
+            Answer::Other(s) => s,
+        }
+    }
+}
+
+/// A local file cast as media, kept for one converted retry (conv.rs).
+#[derive(Clone)]
+struct Retry {
+    path: std::path::PathBuf,
+    /// The `media` as built for the file itself.
+    base: Value,
+    /// Converted already after the TV said it cannot decode it (or converted from the start and failed since).
+    tried: bool,
+    tv: std::net::IpAddr,
+    me: std::net::IpAddr,
+}
+
+/// The local file among a cast's items that `cast::build` sends as media.
+fn media_file(items: &[String]) -> Option<std::path::PathBuf> {
+    let first = items
+        .iter()
+        .find(|i| cast::kind_of(i) == cast::Kind::Media)?;
+    if cast::is_url(first) {
+        return None;
+    }
+    let p = std::path::PathBuf::from(first.strip_prefix("file://").unwrap_or(first));
+    std::fs::canonicalize(&p).ok().filter(|p| p.is_file())
+}
+
+/// The encoders conversions use here, found once (opening each takes a moment).
+async fn conv_tools() -> conv::Tools {
+    static TOOLS: tokio::sync::OnceCell<conv::Tools> = tokio::sync::OnceCell::const_new();
+    TOOLS
+        .get_or_init(|| async {
+            tokio::task::spawn_blocking(conv::Tools::here)
+                .await
+                .unwrap_or_default()
+        })
+        .await
+        .clone()
+}
+
+/// `base` (a `media` for the local file `path`) converted for the receiver of `welcome`, or None when it plays the
+/// file as it is; `failed`: the codec it said it cannot decode.
+async fn convert_media(
+    base: &Value,
+    path: &std::path::Path,
+    welcome: &Value,
+    failed: Option<String>,
+    srv: &cast::Server,
+    tv: std::net::IpAddr,
+    me: std::net::IpAddr,
+) -> Result<Option<Value>, String> {
+    let tools = conv_tools().await;
+    let (p, w) = (path.to_path_buf(), welcome.clone());
+    let made =
+        tokio::task::spawn_blocking(move || conv::prepare(&p, &w, 0, failed.as_deref(), &tools))
+            .await
+            .map_err(|e| e.to_string())??;
+    let Some((job, probed)) = made else {
+        return Ok(None);
+    };
+    let plan = job.plan.clone();
+    let t = srv.share(cast::Item::Conv(job), tv, conv::HLS_MIME);
+    let mut m = base.clone();
+    m["via"] = json!("sender");
+    m["src"] = json!([conv::src(&srv.url(me, &t, "index.m3u8"), &probed, &plan)]);
+    Ok(Some(m))
+}
+
+/// The TV found out while playing that it cannot decode the file (`media_state` error, `cannot_decode`): the same
+/// file once more, converted, from where it was (PROTOCOL.md 4b).
+async fn retry_converted(st: &Shared, id: &str, state: &Value) {
+    let (r, welcome, cmd, pos) = {
+        let mut s = st.lock().await;
+        let Some(r) = s.converts.get_mut(id).filter(|r| !r.tried) else {
+            return;
+        };
+        r.tried = true;
+        let r = r.clone();
+        let pos = state["pos"].as_f64().unwrap_or(0.0);
+        let Some(c) = s.conns.get(id) else { return };
+        (
+            r,
+            s.welcomes.get(id).cloned().unwrap_or(Value::Null),
+            c.cmd.clone(),
+            pos,
+        )
+    };
+    let Ok(srv) = files().await else { return };
+    let codec = state["format"]["codec"]
+        .as_str()
+        .map(str::to_string)
+        .unwrap_or_default();
+    match convert_media(&r.base, &r.path, &welcome, Some(codec), srv, r.tv, r.me).await {
+        Ok(Some(mut m)) => {
+            if pos > 0.0 {
+                m["start"] = json!(pos);
+            }
+            eprintln!(
+                "[luchd] {id}: cannot decode {}: sent converted",
+                r.path.display()
+            );
+            let _ = cmd.send(Cmd::Send(m)).await;
+        }
+        Ok(None) => {}
+        Err(e) => eprintln!("[luchd] {}: not converted: {e}", r.path.display()),
+    }
 }
 
 /// The presenter views (present.rs); started when first needed.
@@ -8520,6 +8719,65 @@ mod tests {
             .unwrap();
         let (id, reason): (String, String) = msg.body().deserialize().unwrap();
         assert_eq!((id.as_str(), reason.as_str()), ("tv", "portal: refused"));
+    }
+
+    /// A TV that finds out while playing that it cannot decode a file (media_state error, cannot_decode) gets it
+    /// again, converted to what its welcome says it plays, from where it was; only once (PROTOCOL.md 4b).
+    #[tokio::test]
+    async fn cannot_decode_while_playing_sends_it_converted_once() {
+        let lo = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        let st = Shared::default();
+        let (tx, mut rx) = mpsc::channel(4);
+        let (events, _) = broadcast::channel(4);
+        let clip =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/media/clip-dts.mkv");
+        {
+            let mut s = st.lock().await;
+            s.conns.insert(
+                "tv".into(),
+                Conn {
+                    cmd: tx,
+                    events,
+                    media: None,
+                    addrs: Some((lo, lo)),
+                },
+            );
+            s.welcomes.insert(
+                "tv".into(),
+                json!({"media_types": ["video/x-matroska", "application/vnd.apple.mpegurl"],
+                  "hw": {"display": {"current": "1920x1080@60"}, "play": {"v": 1,
+                    "video": {"video/avc": {"decoder": "a", "hw": true, "max": "1920x1080", "max_fps": 60,
+                              "fps": {"1080": 60, "720": 60, "480": 60}}},
+                    "audio": {"audio/vnd.dts": {"by": "ext"}, "audio/mp4a-latm": {"by": "decoder"}}}}}),
+            );
+            s.converts.insert(
+                "tv".into(),
+                Retry {
+                    path: clip,
+                    base: json!({"t": "media", "via": "sender", "src": [{"url": "http://x/clip.mkv"}], "title": "clip"}),
+                    tried: false,
+                    tv: lo,
+                    me: lo,
+                },
+            );
+        }
+        let failed = json!({"t": "media_state", "state": "error", "pos": 4.5, "why": "cannot_decode",
+                            "format": {"codec": "video/avc", "w": 320, "h": 180}});
+        retry_converted(&st, "tv", &failed).await;
+        let Ok(Cmd::Send(m)) = rx.try_recv() else {
+            panic!("nothing sent");
+        };
+        assert_eq!(m["t"], "media");
+        assert_eq!(m["via"], "sender");
+        assert_eq!(m["start"], 4.5);
+        assert_eq!(m["title"], "clip");
+        assert_eq!(m["src"][0]["mime"], "application/vnd.apple.mpegurl");
+        assert!(m["src"][0]["url"]
+            .as_str()
+            .unwrap()
+            .ends_with("/index.m3u8"));
+        retry_converted(&st, "tv", &failed).await;
+        assert!(rx.try_recv().is_err(), "once only");
     }
 
     /// A receiver that has reports gets them taken over the control channel: answered with `reports_taken`, kept on
