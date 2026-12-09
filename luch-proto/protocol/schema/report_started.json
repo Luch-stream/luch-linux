@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://luch.altlinux.team/protocol/schema/report_started.json",
+  "title": "ReportStarted",
+  "description": "A TV telling a paired computer that its person is making a problem report there (PROTOCOL.md 6d): the first line on the sender's ask port (4n), over TLS with both certificates. The sender trusts the certificate, not these fields: id must be the receiver it pinned that certificate under. It answers nothing and closes.",
+  "type": "object",
+  "required": ["t", "id", "name", "report"],
+  "additionalProperties": false,
+  "properties": {
+    "t": {"const": "report_started"},
+    "id": {"description": "The receiver's id, as its mDNS TXT says it.", "$ref": "common.json#/$defs/id"},
+    "name": {"description": "The receiver's name for people (\"Living room TV\").", "type": "string", "minLength": 1, "maxLength": 200},
+    "report": {"description": "The report's id (6b): 32 lowercase hex digits, made when the TV's report form opened. What the computer sends for it carries it in its \"report\" tag.", "type": "string", "pattern": "^[0-9a-f]{32}$"},
+    "app": {"description": "The receiving program and its version (\"luch-android/0.6.3\").", "type": "string"}
+  }
+}

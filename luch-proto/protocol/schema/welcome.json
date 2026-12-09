@@ -32,6 +32,7 @@
     "image_types": {"description": "Picture formats photo shows, each checked with a sample (PROTOCOL.md 4a).", "type": "array", "items": {"type": "string", "pattern": "^image/[a-z0-9.+-]+$"}},
     "sleep": {"description": "Whether {\"t\":\"sleep\"} works: on, off (not turned on by the person), no (cannot).", "enum": ["on", "off", "no"]},
     "volume": {"description": "The music volume when apps may set it (PROTOCOL.md 4e); left out when they may not.", "$ref": "#/$defs/volume"},
+    "show": {"description": "What the TV shows now (PROTOCOL.md 4o): all of it to a paired sender, only none or busy to another; left out by an older receiver.", "$ref": "common.json#/$defs/show"},
     "sdk": {"description": "Android's API level (21 = Android 5.0).", "type": "integer", "minimum": 1},
     "limits": {"$ref": "#/$defs/limits"},
     "sync": {"$ref": "#/$defs/sync"},

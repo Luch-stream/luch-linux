@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://luch.altlinux.team/protocol/schema/common.json",
   "title": "Common",
-  "description": "Pieces the messages share: sizes, display modes, MIME types. PROTOCOL.md sections 3 and 5.",
+  "description": "Pieces the messages share: sizes, display modes, MIME types, what the TV shows. PROTOCOL.md sections 3, 4o and 5.",
   "$defs": {
     "size": {
       "description": "A picture's size in pixels, \"WxH\" (\"3840x2160\").",
@@ -34,6 +34,106 @@
       "type": "integer",
       "minimum": 0,
       "maximum": 65535
+    },
+    "show": {
+      "title": "Show",
+      "description": "What the TV shows now (PROTOCOL.md 4o), in the welcome and in show_state. A sender not paired with the TV (the plain port) is told only none or busy. Every field but kind may be left out; a field of the wrong type reads as absent.",
+      "type": "object",
+      "required": [
+        "kind"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "description": "none: nothing; busy: something, to a sender that may not know what; mirror: a screen; audio: sound only; media: a video or sound the TV plays itself; photo; doc.",
+          "enum": [
+            "none",
+            "busy",
+            "mirror",
+            "audio",
+            "media",
+            "photo",
+            "doc"
+          ]
+        },
+        "from": {
+          "description": "Whose show it is: the hello's id and name of the sender that started it.",
+          "type": "object",
+          "required": [
+            "id"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "$ref": "#/$defs/id"
+            },
+            "name": {
+              "type": "string",
+              "maxLength": 200
+            }
+          }
+        },
+        "title": {
+          "description": "The media's title, the now_playing title of a mirror or sound, the document's or the photo's name.",
+          "type": "string",
+          "maxLength": 400
+        },
+        "state": {
+          "description": "Of media, or the now_playing of a mirror or sound.",
+          "enum": [
+            "loading",
+            "playing",
+            "paused"
+          ]
+        },
+        "pos": {
+          "description": "Seconds played when this was said; it moves on by rate while playing.",
+          "type": "number",
+          "minimum": 0
+        },
+        "dur": {
+          "description": "Seconds in all; null for a live stream or when unknown.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "rate": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "live": {
+          "type": "boolean"
+        },
+        "at": {
+          "description": "Photos: the index shown; a document: the page shown. From 0.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "of": {
+          "description": "Photos: how many; a document: its pages.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "can": {
+          "description": "The media_cmd do's that work on this show now, for any paired sender (PROTOCOL.md 4o).",
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "play",
+              "pause",
+              "toggle",
+              "seek",
+              "skip",
+              "next",
+              "prev",
+              "stop"
+            ]
+          }
+        }
+      }
     }
   }
 }

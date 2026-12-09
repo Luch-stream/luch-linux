@@ -2,7 +2,7 @@
  "decoders":["video/avc","video/hevc","video/av01","video/x-vnd.on2.vp9"],"max":"4096x2176",
  "modes":["mirror","photo","media","audio","doc","ink","latency","logs","ble_wake","direct"],
  "apps":[],"media_types":["video/mp4"],"image_types":["image/jpeg","image/png","image/heif","image/avif"],
- "sleep":"no","volume":{"level":20,"muted":true},"sdk":36,
+ "sleep":"no","volume":{"level":20,"muted":true},"show":{"kind":"busy"},"sdk":36,
  "limits":{"audio_latency_ms":20,"limits":[]},"sync":{"v":1,"clock":true,"probe":true,"mic":false},
  "hw":{"video":{"video/hevc":{"decoder":"c2.google.hevc.decoder","max":"4096x2176","1080p60":true,"1080p120":true,"2160p30":true,"2160p60":true,"10bit":true,"low_latency":true}},
   "audio":["audio/opus","audio/pcm","audio/flac","audio/mp4a-latm"],"audio_red":true,

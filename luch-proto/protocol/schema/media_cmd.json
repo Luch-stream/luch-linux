@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://luch.altlinux.team/protocol/schema/media_cmd.json",
+  "title": "MediaCmd",
+  "description": "A sender asks the TV to change what it shows (PROTOCOL.md 4b, 4o). From the show's sender every do; from another paired sender only those in the show's can (play, pause, toggle, seek, skip, next, prev, stop), on any kind of show. Refused: error not_allowed (not paired), nothing_shown, cannot (not in can).",
+  "type": "object",
+  "required": ["t", "do"],
+  "additionalProperties": false,
+  "properties": {
+    "t": {"const": "media_cmd"},
+    "do": {"enum": ["play", "pause", "toggle", "seek", "skip", "rate", "audio", "sub", "state", "next", "prev", "stop"]},
+    "pos": {"description": "seek: seconds from the start.", "type": "number", "minimum": 0},
+    "by": {"description": "skip: seconds, negative backwards.", "type": "number"},
+    "rate": {"description": "rate: the speed, 0.25 to 4.", "type": "number", "exclusiveMinimum": 0},
+    "id": {"description": "audio, sub: the track's id; null turns subtitles off.", "type": ["string", "null"]}
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://luch.altlinux.team/protocol/schema/show_state.json",
+  "title": "ShowState",
+  "description": "What the TV shows now, pushed to every paired connection whose hello's want lists show or control, whenever any of it but pos changes and when pos jumps (PROTOCOL.md 4o). Never on the plain port.",
+  "type": "object",
+  "required": ["t", "show"],
+  "additionalProperties": false,
+  "properties": {
+    "t": {"const": "show_state"},
+    "show": {"$ref": "common.json#/$defs/show"}
+  }
+}
