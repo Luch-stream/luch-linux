@@ -219,7 +219,8 @@ pub fn wav_header() -> Vec<u8> {
     h.extend_from_slice(&block.to_le_bytes());
     h.extend_from_slice(&16u16.to_le_bytes());
     h.extend_from_slice(b"data");
-    h.extend_from_slice(&(u32::MAX - 36).to_le_bytes());
+    // An endless stream's size: 0xFFFFFFFF, the "unknown" players take, not a length a renderer would stop at.
+    h.extend_from_slice(&u32::MAX.to_le_bytes());
     h
 }
 

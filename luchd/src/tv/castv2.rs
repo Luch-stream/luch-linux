@@ -688,17 +688,26 @@ async fn play_with(
     } else {
         load(&m, &app_session)
     };
-    let id = ch.request(&transport, NS_MEDIA, ask).await.map_err(io)?;
-    let first = ch.answer(id, Duration::from_secs(30)).await?;
-    if first["type"] != "MEDIA_STATUS" {
-        return Err(format!(
-            "the Chromecast could not play it: {}",
-            first["reason"]
-                .as_str()
-                .or(first["type"].as_str())
-                .unwrap_or("?")
-        ));
-    }
+    // A LOAD that fails or is never answered (a live stream that ended before the receiver had any) closes the
+    // receiver app again, as show_photos does: nothing is left launched on the TV or speaker.
+    let first = match ch.request(&transport, NS_MEDIA, ask).await.map_err(io) {
+        Ok(id) => ch.answer(id, Duration::from_secs(30)).await,
+        Err(e) => Err(e),
+    };
+    let first = match first {
+        Ok(f) if f["type"] == "MEDIA_STATUS" => f,
+        Ok(f) => {
+            ch.close_app(&app_session, &transport).await;
+            return Err(format!(
+                "the Chromecast could not play it: {}",
+                f["reason"].as_str().or(f["type"].as_str()).unwrap_or("?")
+            ));
+        }
+        Err(e) => {
+            ch.close_app(&app_session, &transport).await;
+            return Err(e);
+        }
+    };
     let (s, mut ends, states) = session();
     let mut p = Player {
         ch,

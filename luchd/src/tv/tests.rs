@@ -698,6 +698,24 @@ async fn a_chromecast_refuses_what_it_cannot_fetch() {
     };
     let e = play(&d, m, &reqwest::Client::new()).await.err().unwrap();
     assert!(e.contains("LOAD_FAILED"), "{e}");
+    // Nothing is left launched on it.
+    assert_eq!(fake.tv.lock().unwrap().app, None);
+}
+
+/// A speaker that cannot fetch this computer's sound (the stream ended before it had any) is not left with the
+/// receiver app launched.
+#[tokio::test]
+async fn a_speaker_that_cannot_take_the_live_stream_is_left_with_nothing_launched() {
+    let fake = FakeCast::start(60.0).await;
+    let d = cast_txt(fake.port);
+    let m = Media {
+        url: "http://127.0.0.1:9/sound.aac".into(),
+        mime: "audio/aac".into(),
+        ..Default::default()
+    };
+    let e = castv2::play_live(&d, m).await.err().unwrap();
+    assert!(e.contains("LOAD_FAILED"), "{e}");
+    assert_eq!(fake.tv.lock().unwrap().app, None);
 }
 
 /// A Cast receiver drops a sender that stays silent; a session that lasts longer than its timeout must keep
