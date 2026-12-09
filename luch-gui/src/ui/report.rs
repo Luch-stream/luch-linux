@@ -13,7 +13,7 @@ impl Draw<'_> {
     pub(super) fn report_card(&mut self, ui: &mut Ui) {
         if widgets::wide(ui, &self.texts.t("report")).clicked() {
             self.view.report = Some(String::new());
-            self.model.report = None;
+            self.model.report_opened();
         }
     }
 

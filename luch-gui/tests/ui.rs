@@ -757,6 +757,40 @@ fn a_tvs_report_opens_the_form_joined_to_it_with_the_files_picked() {
     );
 }
 
+#[test]
+fn a_tvs_report_leaves_a_form_being_written_alone_and_late_files_are_dropped() {
+    let mut h = window(model(), "en");
+    press(&mut h, "Settings");
+    h.set_size(eframe::egui::vec2(460.0, 1400.0));
+    h.run_steps(2);
+    press(&mut h, "Report a Problem…");
+    let t = Instant::now();
+    h.state_mut().model.apply(
+        Event::Picked(String::new(), Pick::Report, vec!["/home/a/a.png".into()]),
+        t,
+    );
+    h.state_mut().model.apply(
+        Event::OpenReport(
+            "0123456789abcdef0123456789abcdef".into(),
+            "Living room TV".into(),
+        ),
+        t,
+    );
+    h.run_steps(2);
+    h.get_by_label("Report a Problem");
+    h.get_by_label("Attached: a.png");
+    assert_eq!(h.state().model.report_join, None);
+    press(&mut h, "Close");
+    h.state_mut().model.apply(
+        Event::Picked(String::new(), Pick::Report, vec!["/home/a/late.png".into()]),
+        t,
+    );
+    assert!(
+        h.state().model.report_files.is_empty(),
+        "picked after the form closed"
+    );
+}
+
 /// `a` (Living room) and `b` (Bedroom) playing as a group, as luchd lists them and tells their numbers.
 fn group(m: &mut Model) {
     let t = Instant::now();

@@ -61,6 +61,8 @@ pub struct Model {
     pub report_files: Vec<String>,
     /// OpenReport came: the form is to open.
     report_open: bool,
+    /// The report form is open.
+    report_form: bool,
     pub receiving: Option<bool>,
     pub web_url: Option<String>,
     pub browsers: Vec<Browser>,

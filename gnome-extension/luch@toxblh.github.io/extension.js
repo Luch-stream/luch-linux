@@ -437,20 +437,39 @@ function reportForm(join, before) {
     });
 }
 
+/** The file chooser open now: its subscription and how it ends, so that disable() takes it away. */
+let picking = null;
+
+/** Ends the file chooser's wait: nothing picked, or (`gone`, the extension going) null, which ends the report too. */
+function stopPicking(gone = true) {
+    if (!picking)
+        return;
+    const {sub, resolve} = picking;
+    picking = null;
+    Gio.DBus.session.signal_unsubscribe(sub);
+    resolve(gone ? null : []);
+}
+
 /** Files to attach, from the desktop's file chooser (xdg-desktop-portal FileChooser); none when cancelled. */
 function pickFiles() {
+    stopPicking(false);
     return new Promise(resolve => {
         const bus = Gio.DBus.session;
         const token = `luch${GLib.random_int()}`;
         const sender = bus.get_unique_name().replace(/^:/, '').replace(/\./g, '_');
-        const handle = `/org/freedesktop/portal/desktop/request/${sender}/${token}`;
-        const sub = bus.signal_subscribe('org.freedesktop.portal.Desktop', 'org.freedesktop.portal.Request',
-            'Response', handle, null, Gio.DBusSignalFlags.NONE, (_c, _s, _p, _i, _n, params) => {
-                bus.signal_unsubscribe(sub);
+        const listen = handle => bus.signal_subscribe('org.freedesktop.portal.Desktop',
+            'org.freedesktop.portal.Request', 'Response', handle, null, Gio.DBusSignalFlags.NONE,
+            (_c, _s, _p, _i, _n, params) => {
+                if (!picking)
+                    return;
+                bus.signal_unsubscribe(picking.sub);
+                picking = null;
                 const [code, results] = params.deep_unpack();
                 const uris = code === 0 && results.uris ? results.uris.deep_unpack() : [];
                 resolve(uris.map(u => Gio.File.new_for_uri(u).get_path()).filter(p => p));
             });
+        // Subscribed before asking, on the handle the portal will use (its documented way), so no answer is missed.
+        picking = {sub: listen(`/org/freedesktop/portal/desktop/request/${sender}/${token}`), resolve};
         const options = {
             multiple: new GLib.Variant('b', true),
             handle_token: new GLib.Variant('s', token),
@@ -459,15 +478,22 @@ function pickFiles() {
             'org.freedesktop.portal.FileChooser', 'OpenFile', new GLib.Variant('(ssa{sv})', ['', T.reportPick, options]),
             null, Gio.DBusCallFlags.NONE, -1, null, (c, res) => {
                 try {
-                    c.call_finish(res);
+                    const [handle] = c.call_finish(res).deep_unpack();
+                    // An older portal answers on a handle of its own making.
+                    if (picking && !handle.endsWith(`/${sender}/${token}`)) {
+                        bus.signal_unsubscribe(picking.sub);
+                        picking.sub = listen(handle);
+                    }
                 } catch (e) {
-                    bus.signal_unsubscribe(sub);
                     console.warn(`luch: file chooser: ${e.message}`);
-                    resolve([]);
+                    stopPicking(false);
                 }
             });
     });
 }
+
+/** SendReport waits for the uploads (PROTOCOL.md 6b), far past D-Bus's default of 25 s. */
+const SEND_TIMEOUT_MS = 3 * 3600 * 1000;
 
 /**
  * The report written: where it is, who gave no log, and what to do with it; the buttons leave the dialog open.
@@ -753,7 +779,21 @@ class LuchToggle extends QuickMenuToggle {
                 this._directState = JSON.parse(status);
             }).catch(() => {}); // an older luchd
             this._quiet = new QuietAsker(proxy, askQuestion, T);
-            this._reporter = new Reporter(proxy, {
+            // ReportWith as the proxy calls it, SendReport with a timeout long enough for its uploads.
+            const reports = {
+                ReportWithAsync: (...a) => proxy.ReportWithAsync(...a),
+                SendReportAsync: path => new Promise((resolve, reject) => {
+                    proxy.call('SendReport', new GLib.Variant('(s)', [path]), Gio.DBusCallFlags.NONE, SEND_TIMEOUT_MS,
+                        null, (p, res) => {
+                            try {
+                                resolve(p.call_finish(res).deep_unpack());
+                            } catch (e) {
+                                reject(e);
+                            }
+                        });
+                }),
+            };
+            this._reporter = new Reporter(reports, {
                 form: reportForm,
                 pick: pickFiles,
                 busy: on => {
@@ -1428,6 +1468,7 @@ class LuchToggle extends QuickMenuToggle {
             this._proxy.disconnectSignal(this._quietId);
         if (this._openReportId)
             this._proxy.disconnectSignal(this._openReportId);
+        stopPicking();
         if (this._propId)
             this._proxy.disconnect(this._propId);
         if (this._ownerId)

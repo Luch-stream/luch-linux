@@ -20,7 +20,7 @@ function fixture(answer, reply = Promise.resolve([JSON.stringify(REPORT)]), send
     };
     const ui = {
         form: (join, before) => { forms.push([join, before]); return Promise.resolve(answers.shift() ?? null); },
-        pick: () => Promise.resolve(picked.shift() ?? []),
+        pick: () => Promise.resolve(picked.length ? picked.shift() : []),
         busy: on => busy.push(on),
         done: (r, actions) => {
             shown.push({r, actions});
@@ -90,6 +90,13 @@ test('files are picked with the form closed, then it comes back as it was with t
     assert.deepEqual(f.calls, [['x y', true, {files: ['/a.mp4', '/b.png']}]]);
 });
 
+test('a file chooser ended by the extension going ends the report', async () => {
+    const f = fixture([{text: 'x', hide: true, files: [], pick: true}], undefined, null, [null]);
+    await f.reporter.run();
+    assert.equal(f.forms.length, 1);
+    assert.deepEqual(f.calls, []);
+});
+
 test('joining a TV’s report carries its id, and the form says which TV', async () => {
     const join = {report: '0123456789abcdef0123456789abcdef', name: 'Living room TV'};
     const f = fixture({text: 'no picture', hide: true, files: ['/v.mp4']});
@@ -124,6 +131,36 @@ test('a second press while collecting does not start another', async () => {
     finish([JSON.stringify(REPORT)]);
     await first;
     assert.equal(f.calls.length, 1);
+});
+
+test('an OpenReport while a report is being made is logged, not run', async () => {
+    let finish;
+    const f = fixture({text: 'x', hide: true}, new Promise(r => { finish = r; }));
+    const first = f.reporter.run();
+    const logged = [];
+    const warn = console.warn;
+    console.warn = m => logged.push(m);
+    try {
+        await f.reporter.run({report: '0123456789abcdef0123456789abcdef', name: 'TV'});
+    } finally {
+        console.warn = warn;
+    }
+    finish([JSON.stringify(REPORT)]);
+    await first;
+    assert.equal(f.calls.length, 1);
+    assert.match(logged[0], /TV.*0123456789abcdef0123456789abcdef/);
+});
+
+test('SendReport is called with a long timeout: uploads take longer than D-Bus’s default 25 s', () => {
+    const ext = readFileSync(new URL('../luch@toxblh.github.io/extension.js', import.meta.url), 'utf8');
+    assert.match(ext, /proxy\.call\('SendReport', new GLib\.Variant\('\(s\)', \[path\]\), Gio\.DBusCallFlags\.NONE, SEND_TIMEOUT_MS/);
+    assert.match(ext, /const SEND_TIMEOUT_MS = 3 \* 3600 \* 1000;/);
+});
+
+test('a file chooser still open goes with the extension', () => {
+    const ext = readFileSync(new URL('../luch@toxblh.github.io/extension.js', import.meta.url), 'utf8');
+    assert.match(ext, /stopPicking\(\);/);
+    assert.match(ext, /const \[handle\] = c\.call_finish\(res\)\.deep_unpack\(\);/);
 });
 
 test('Report is what luchd serves, with the arguments the extension passes', () => {

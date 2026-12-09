@@ -34,8 +34,12 @@ impl Model {
         )]
     }
 
-    /// A TV's report to join (PROTOCOL.md 6d): a new form for it.
+    /// A TV's report to join (PROTOCOL.md 6d): a new form for it, unless one is being written and not sent yet.
     pub(super) fn open_report(&mut self, report: String, name: String) {
+        if self.report_form && !matches!(self.report, Some(Report::Sent(..))) {
+            eprintln!("luch: {name} is reporting a problem ({report}), but a report is being written here");
+            return;
+        }
         self.report_join = Some((report, name));
         self.report_files.clear();
         self.report = None;
@@ -44,10 +48,24 @@ impl Model {
 
     /// Whether the form is to open now (once per OpenReport).
     pub fn take_report_open(&mut self) -> bool {
-        std::mem::take(&mut self.report_open)
+        let open = std::mem::take(&mut self.report_open);
+        self.report_form |= open;
+        open
     }
 
+    /// The person opened the form.
+    pub fn report_opened(&mut self) {
+        self.report = None;
+        self.report_join = None;
+        self.report_files.clear();
+        self.report_form = true;
+    }
+
+    /// Files picked for the form; dropped when it closed meanwhile.
     pub(super) fn attach(&mut self, files: Vec<String>) {
+        if !self.report_form {
+            return;
+        }
         for f in files {
             if !self.report_files.contains(&f) {
                 self.report_files.push(f);
@@ -59,6 +77,7 @@ impl Model {
     pub fn report_closed(&mut self) {
         self.report_join = None;
         self.report_files.clear();
+        self.report_form = false;
     }
 
     pub fn send_report(&mut self) -> Vec<Command> {

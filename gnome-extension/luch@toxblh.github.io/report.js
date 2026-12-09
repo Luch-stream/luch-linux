@@ -10,7 +10,7 @@ export default class Reporter {
     /**
      * @param proxy  the dev.luch.Luch1 proxy (ReportWithAsync, SendReportAsync)
      * @param ui     {form(join, before): Promise<{text, hide, files, pick} | null> (`pick`: the person asked to attach
-     *               files, the form is closed meanwhile), pick(): Promise<[path]>, busy(on), done(report, [[label,
+     *               files, the form is closed meanwhile), pick(): Promise<[path] | null> (null: the extension went), busy(on), done(report, [[label,
      *               callback], ...]) → view {say(text, [[label, callback], ...])}, failed(error)}
      * @param desk   {showFile(path), copy(text), open(url)}
      * @param text   {reportShow, reportCopy, reportIssue, reportSend, reportSending, reportSent(number),
@@ -27,13 +27,18 @@ export default class Reporter {
      * of a TV's report this one joins.
      */
     async run(join = null) {
-        if (this.running)
+        if (this.running) {
+            if (join)
+                console.warn(`luch: ${join.name} is reporting a problem (${join.report}), but a report is being made here`);
             return;
+        }
         this.running = true;
         try {
             let answer = await this.ui.form(join, null);
             while (answer?.pick) {
                 const more = await this.ui.pick();
+                if (more === null)
+                    return; // the extension went meanwhile
                 const files = [...(answer.files ?? []), ...more.filter(f => !(answer.files ?? []).includes(f))];
                 answer = await this.ui.form(join, {...answer, files, pick: false});
             }
