@@ -3,22 +3,33 @@ on:
   push:
     branches: [main, dev]
     tags: ['v*']
+  # main's arm64 package, every night (see the matrix).
+  schedule:
+    - cron: '30 1 * * *'
   workflow_dispatch:
+# A branch's push cancels its earlier push's build (Forgejo's default); a nightly or hand-started build is in a group
+# of its own and is not cancelled by pushes.
+concurrency:
+  group: rpm-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' }}
 jobs:
   rpm:
     name: RPM (${{ matrix.arch }})
-    runs-on: ${{ matrix.runner }}
+    # A runner on an ARM machine registered for Luch would build arm64 natively (and could then on every push):
+    # runs-on: ${{ matrix.arch == 'arm64' && '<its label>' || 'als-huge' }}
+    runs-on: als-huge
     container:
       image: altlinux.space/alt-gnome/hasherc:latest
     strategy:
       fail-fast: false
       matrix:
-        # arch is Go's name: amd64 is x86_64, arm64 is aarch64. hasherc builds arm64 in arm64 containers: on an
-        # x86_64 runner under its qemu (binfmt_misc), several times slower. A runner on an ARM machine registered
-        # for Luch with the label aarch64 builds it natively: put that label here.
-        include:
-          - { arch: amd64, runner: als-huge }
-          - { arch: arm64, runner: als-huge }
+        # arch is Go's name: amd64 is x86_64, arm64 is aarch64. hasherc builds arm64 in arm64 containers, on this
+        # x86_64 runner under its qemu (binfmt_misc): over an hour. A branch's next push cancels its running build
+        # (concurrency above), and main has several an hour, so a branch push builds amd64 only; arm64 is built for
+        # v* tags, every night and by hand.
+        arch: >-
+          ${{ fromJSON(startsWith(github.ref, 'refs/heads/') && github.event_name == 'push'
+          && '["amd64"]' || '["amd64", "arm64"]') }}
     steps:
       - name: Install tools
         run: apt-get update && apt-get install -y jq /usr/bin/add_changelog fuse-overlayfs git rust rust-cargo
