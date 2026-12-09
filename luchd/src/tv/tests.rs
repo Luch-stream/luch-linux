@@ -2249,7 +2249,8 @@ mod speakers {
         let cast = FakeCast::start(600.0).await;
         cast.tv.lock().unwrap().lacks = vec![AUDIO_APP, MIRRORING_APP];
         let tvs = Tvs::new();
-        tvs.saw(cast_speaker(cast.port, "n1", "Kitchen", "Google Nest Mini"));
+        // An id of its own: what it refused is remembered for the whole process.
+        tvs.saw(cast_speaker(cast.port, "n2", "Kitchen", "Google Nest Mini"));
         let (discovery, _worker) = crate::discovery::Discovery::new();
         let st = crate::Shared::default();
         let finder = crate::find::Finder::new(crate::find::Ctx {
@@ -2283,7 +2284,7 @@ mod speakers {
                 luch_proto::DBUS_PATH,
                 Some(luch_proto::DBUS_NAME),
                 "Mirror",
-                &("cast:n1", "audio"),
+                &("cast:n2", "audio"),
             )
             .await
             .unwrap();

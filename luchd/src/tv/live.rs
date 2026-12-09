@@ -377,6 +377,11 @@ pub async fn serve(
                 }
                 Some(Cmd::Send(v)) if v["t"] != "stop" => {}
                 Some(_) | None => {
+                    // A speaker that took the link just now, its session not yet taken here, is stopped too.
+                    if session.is_none() {
+                        tv.close();
+                        session = tv.try_recv().ok();
+                    }
                     if let Some(s) = &session {
                         let _ = s.ask(super::Ask::Stop).await;
                     }
