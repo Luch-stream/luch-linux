@@ -189,17 +189,28 @@ jobs:
             luch@toxblh.github.io.shell-extension.zip
             luch-kde-plasmoid.plasmoid
 
+  # A v* tag's release, once every architecture is built: a release without one of them (the latest, which install.sh
+  # and luchd fetch) would leave its machines with nothing to install.
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: luch-linux-*
+          path: dist
+          # install.sh, the GNOME extension and the KDE widget are the same in each.
+          merge-multiple: true
       - name: Release
-        if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
+        working-directory: dist
         run: |
-          gh release create "$GITHUB_REF_NAME" --generate-notes 2>/dev/null || true
-          # The files that are the same for every architecture come from the x86_64 build.
-          common=""
-          [ "$ARCH" = x86_64 ] && common="install.sh luch@toxblh.github.io.shell-extension.zip luch-kde-plasmoid.plasmoid"
-          # shellcheck disable=SC2086
-          gh release upload "$GITHUB_REF_NAME" "$PKG" "$PKG.sha256" $common --clobber
+          ls -l
+          gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --generate-notes 2>/dev/null || true
+          gh release upload "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" luch-linux-*.tar.gz luch-linux-*.tar.gz.sha256 \
+            install.sh "luch@toxblh.github.io.shell-extension.zip" luch-kde-plasmoid.plasmoid --clobber
 
   # luch-recv's tests unoptimised as `cargo test` builds them: --release turns off the debug assertions and the
   # overflow checks the playout's arithmetic is tested with (its own code is optimised there too, Cargo.toml).
