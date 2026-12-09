@@ -40,6 +40,7 @@ const IFACE = `<node>
     <method name="Sleep"><arg name="id" type="s" direction="in"/></method>
     <method name="Cast"><arg name="id" type="s" direction="in"/><arg name="items" type="as" direction="in"/><arg name="options" type="s" direction="in"/><arg type="s" direction="out"/></method>
     <method name="StopCast"><arg name="id" type="s" direction="in"/></method>
+    <method name="ShowControl"><arg name="id" type="s" direction="in"/><arg name="what" type="s" direction="in"/><arg name="by" type="d" direction="in"/></method>
     <method name="Find"><arg name="mode" type="s" direction="in"/></method>
     <method name="Present"><arg name="id" type="s" direction="in"/><arg name="file" type="s" direction="in"/><arg type="s" direction="out"/></method>
     <method name="AnswerQuiet"><arg name="hide" type="b" direction="in"/></method>
@@ -960,6 +961,10 @@ class LuchToggle extends QuickMenuToggle {
             });
             row.hint = what.do === 'mirror' ? SOURCE_WORDS[what.source] : null;
 
+            // Under the arrow: what the TV shows can be paused, turned or stopped from here, whoever shows it
+            // (PROTOCOL.md 4o); the menu is drawn again when the TV says what changed.
+            for (const c of Rows.controls(this._devices.get(id)))
+                add(c.label, () => this._proxy.ShowControlAsync(id, c.do, c.by));
             // Under the arrow: the ways of showing (the click's one marked; picking one shows and keeps it), then
             // files, the TV itself, the ways to it.
             if (!isMirroring && !tv.groupCandidate) {

@@ -1,7 +1,7 @@
 // A TV's row: a click shows the screen the way last picked for it, stops what it shows, or opens its options.
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {sources, preferred, click, parsePicked, serializePicked, label} from '../luch@toxblh.github.io/rows.js';
+import {sources, preferred, click, parsePicked, serializePicked, label, controls} from '../luch@toxblh.github.io/rows.js';
 
 const luch = {canMirror: true};
 
@@ -43,4 +43,16 @@ test('a row says the TV, its model and what it does, then its volume and battery
     assert.equal(label('Living room TV', '', 'Showing', {}), 'Living room TV · Showing');
     assert.equal(label('Living room TV', 'TV', '', undefined), 'Living room TV · TV');
     assert.equal(label('Living room TV', 'TV', '', {levels: {text: ''}}), 'Living room TV · TV');
+});
+
+test('what the TV shows follows its levels, and its controls are the ones luchd offers', () => {
+    const show = {text: '▶ showing Film from Phone', buttons: [
+        {do: 'pause', label: 'Pause'}, {do: 'skip', by: -10, label: 'Back 10 s'}, {do: 'volume', label: 'Louder'},
+        {do: 'stop'}]};
+    assert.equal(label('Living room TV', 'TV', '', {levels: {text: '🔊 35%'}, show}),
+        'Living room TV · TV — 🔊 35% · ▶ showing Film from Phone');
+    assert.equal(label('Living room TV', '', '', {show}), 'Living room TV — ▶ showing Film from Phone');
+    assert.deepEqual(controls({show}), [{label: 'Pause', do: 'pause', by: 0}, {label: 'Back 10 s', do: 'skip', by: -10}]);
+    assert.deepEqual(controls({}), []);
+    assert.deepEqual(controls({show: {text: 'x', buttons: 'stop'}}), []);
 });

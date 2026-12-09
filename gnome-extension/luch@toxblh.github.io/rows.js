@@ -47,10 +47,24 @@ export function serializePicked(map) {
 
 /**
  * The row's line: the TV, its model and what it does now, then its volume and battery as luchd's Devices says them
- * (`levels`, PROTOCOL.md 4e) once they are known.
+ * (`levels`, PROTOCOL.md 4e) once they are known, then what the TV shows, whoever shows it (`show`, 4o).
  */
 export function label(name, model, doing, device) {
     const line = [name, model, doing].filter(Boolean).join(' · ');
-    const levels = device?.levels?.text;
-    return typeof levels === 'string' && levels ? `${line} — ${levels}` : line;
+    const text = v => (typeof v === 'string' ? v : '');
+    const after = [text(device?.levels?.text), text(device?.show?.text)].filter(Boolean).join(' · ');
+    return after ? `${line} — ${after}` : line;
+}
+
+const DOS = ['play', 'pause', 'toggle', 'seek', 'skip', 'next', 'prev', 'stop'];
+
+/**
+ * The controls of what the TV shows (PROTOCOL.md 4o), in luchd's order with its labels: {label, do, by}, `by` 0
+ * but for skip. Only what ShowControl takes; nothing without a show.
+ */
+export function controls(device) {
+    const buttons = Array.isArray(device?.show?.buttons) ? device.show.buttons : [];
+    return buttons
+        .filter(b => DOS.includes(b?.do) && typeof b.label === 'string' && b.label)
+        .map(b => ({label: b.label, do: b.do, by: Number.isFinite(b.by) ? b.by : 0}));
 }
