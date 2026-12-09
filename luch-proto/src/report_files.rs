@@ -16,13 +16,32 @@ pub const EVENT_UPLOADS_MAX: u64 = 400 * 1024 * 1024;
 pub const UPLOADS: usize = 12;
 /// A name at most, in characters.
 pub const NAME_MAX: usize = 80;
-/// A file over this is asked about first (luch-files' `OPTIONS <its address>?size=<bytes>`): 204 (it would be taken)
-/// or 405 (a service without the check) and it is PUT; any other answer is that file's answer for [`next`].
+/// A file over this, and only such a file, is asked about first (luch-files' `OPTIONS <its address>?size=<bytes>`):
+/// any 2xx (204 from luch-files, or a proxy answering OPTIONS itself: never taken as done) or 405/501 (a service
+/// without the check) and it is PUT; any other answer is that file's answer for [`next`].
 pub const CHECK_OVER: u64 = 1 << 20;
 
 /// Whether the pre-check's answer lets the PUT go.
 pub fn check_lets_put(status: u16) -> bool {
-    status == 204 || status == 405
+    (200..=299).contains(&status) || check_unknown(status)
+}
+
+/// Whether the pre-check's answer says the service does not know OPTIONS: the rest of the report's uploads are PUT
+/// without asking.
+pub fn check_unknown(status: u16) -> bool {
+    status == 405 || status == 501
+}
+
+/// Whether a big file's retry after the PUT's `reply` asks again: not after 429 or 503 (the question would spend the
+/// rate token the answer asked to wait for), yes after any other (network, `incomplete`, `event_unknown`).
+pub fn ask_again_after(reply: &Reply) -> bool {
+    !matches!(
+        reply,
+        Reply::Answer {
+            status: 429 | 503,
+            ..
+        }
+    )
 }
 
 /// An upload is sent again at most this many times.
@@ -788,8 +807,13 @@ mod tests {
 
     #[test]
     fn the_pre_check_lets_the_put_go_on_204_and_405_only() {
-        assert!(check_lets_put(204) && check_lets_put(405));
-        assert!(!check_lets_put(200) && !check_lets_put(403) && !check_lets_put(409));
+        assert!(check_lets_put(204) && check_lets_put(200) && check_lets_put(299));
+        assert!(check_lets_put(405) && check_lets_put(501));
+        assert!(!check_lets_put(403) && !check_lets_put(409) && !check_lets_put(503));
+        assert!(check_unknown(405) && check_unknown(501) && !check_unknown(204));
+        assert!(!ask_again_after(&st(429, "rate")) && !ask_again_after(&st(503, "busy")));
+        assert!(ask_again_after(&Reply::Network) && ask_again_after(&st(400, "incomplete")));
+        assert!(ask_again_after(&st(403, "event_unknown")));
         assert_eq!(CHECK_OVER, 1_048_576);
     }
 

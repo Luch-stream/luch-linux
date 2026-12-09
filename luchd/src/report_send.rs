@@ -385,30 +385,38 @@ async fn check(http: &reqwest::Client, url: &str, path: &Path, bytes: u64) -> Re
     read_answer(status, retry, &body, path).await
 }
 
-/// One file sent, with its retries (a file over CHECK_OVER asked about first): Ok, or why not and whether the files after it are left out too.
+/// One file sent, with its retries: Ok, or why not and whether the files after it are left out too. A file over
+/// CHECK_OVER is asked about first, again before each retry except after the PUT's 429 or 503; `no_check` is set once
+/// the service shows it does not know the question, and then no upload of this report asks.
 async fn upload(
     http: &reqwest::Client,
     url: &str,
     path: &Path,
     bytes: u64,
     pause: &Pause,
+    no_check: &mut bool,
 ) -> Result<(), (String, bool)> {
     let mut retries = 0;
+    let mut ask = bytes > files::CHECK_OVER;
     loop {
-        let asked = if bytes > files::CHECK_OVER {
-            Some(check(http, url, path, bytes).await)
-        } else {
-            None
-        };
-        let r = match asked {
-            Some(Reply::Answer { status, .. }) if files::check_lets_put(status) => None,
-            a => a,
-        };
+        let mut r = None;
+        if ask && !*no_check {
+            match check(http, url, path, bytes).await {
+                Reply::Answer { status, .. } if files::check_lets_put(status) => {
+                    *no_check = files::check_unknown(status);
+                }
+                a => r = Some(a),
+            }
+        }
         let r = match r {
             Some(r) => r,
-            None => put(http, url, path, bytes)
-                .await
-                .map_err(|why| (why, false))?,
+            None => {
+                let r = put(http, url, path, bytes)
+                    .await
+                    .map_err(|why| (why, false))?;
+                ask = bytes > files::CHECK_OVER && files::ask_again_after(&r);
+                r
+            }
         };
         match files::next(&r, retries) {
             Next::Done => return Ok(()),
@@ -574,6 +582,7 @@ pub async fn send_with(
     .await?;
     // The event is in: the report is sent, whatever the uploads do.
     let mut stop: Option<String> = None;
+    let mut no_check = false;
     for u in &uploads {
         let i = plan
             .iter()
@@ -584,7 +593,7 @@ pub async fn send_with(
             row["error"] = json!(why);
             continue;
         }
-        match upload(http, &u.url, &all[i].1, u.bytes, pause).await {
+        match upload(http, &u.url, &all[i].1, u.bytes, pause, &mut no_check).await {
             Ok(()) => row["sent"] = json!(true),
             Err((why, stop_rest)) => {
                 eprintln!(
@@ -1214,6 +1223,111 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn any_2xx_to_the_question_goes_on_to_the_put() {
+        // A proxy answering OPTIONS itself (200) is not luch-files saying the file is there.
+        let (dir, path) = made_with(&[("a.mp4", vec![7; BIG])]);
+        let (port, mut got) = fake_server(vec![(200, "{}"), (200, ""), (201, "{}")]).await;
+        let dsn = Dsn::parse(&format!("http://k@127.0.0.1:{port}/3")).unwrap();
+        let (pause, _) = pauses();
+        let r = send_with(&reqwest::Client::new(), &dsn, &path, &pause)
+            .await
+            .unwrap();
+        assert_eq!(r["files"][0]["sent"], true);
+        let l = lines(&mut got);
+        assert!(
+            l.len() == 3 && l[1].starts_with("OPTIONS ") && l[2].starts_with("PUT "),
+            "{l:?}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_service_without_the_question_is_not_asked_again_in_that_report() {
+        // 501 to the first big file: neither its retry nor the next big file asks.
+        let (dir, path) = made_with(&[("a.mp4", vec![7; BIG]), ("b.mp4", vec![8; BIG])]);
+        let (port, mut got) = fake_server(vec![
+            (200, "{}"),
+            (501, ""),
+            (503, r#"{"error":"busy"}"#),
+            (400, r#"{"error":"incomplete"}"#),
+            (201, "{}"),
+            (201, "{}"),
+        ])
+        .await;
+        let dsn = Dsn::parse(&format!("http://k@127.0.0.1:{port}/3")).unwrap();
+        let (pause, took) = pauses();
+        let r = send_with(&reqwest::Client::new(), &dsn, &path, &pause)
+            .await
+            .unwrap();
+        assert_eq!(r["not_sent"], json!([]), "{r}");
+        assert_eq!(*took.lock().unwrap(), [2, 4]);
+        let l = lines(&mut got);
+        let verbs: Vec<&str> = l[1..]
+            .iter()
+            .map(|l| l.split(' ').next().unwrap())
+            .collect();
+        assert_eq!(verbs, ["OPTIONS", "PUT", "PUT", "PUT", "PUT"], "{l:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_put_told_to_wait_is_sent_again_without_a_new_question() {
+        // 429 and 503 to the PUT: straight to the PUT; a cut-short PUT (400 incomplete): asked again.
+        let (dir, path) = made_with(&[("a.mp4", vec![7; BIG])]);
+        let (port, mut got) = fake_server(vec![
+            (200, "{}"),
+            (204, ""),
+            (429, r#"{"error":"rate"}"#),
+            (503, r#"{"error":"busy"}"#),
+            (400, r#"{"error":"incomplete"}"#),
+            (204, ""),
+            (201, "{}"),
+        ])
+        .await;
+        let dsn = Dsn::parse(&format!("http://k@127.0.0.1:{port}/3")).unwrap();
+        let (pause, took) = pauses();
+        let r = send_with(&reqwest::Client::new(), &dsn, &path, &pause)
+            .await
+            .unwrap();
+        assert_eq!(r["files"][0]["sent"], true, "{r}");
+        assert_eq!(*took.lock().unwrap(), [2, 4, 8]);
+        let l = lines(&mut got);
+        let verbs: Vec<&str> = l[1..]
+            .iter()
+            .map(|l| l.split(' ').next().unwrap())
+            .collect();
+        assert_eq!(
+            verbs,
+            ["OPTIONS", "PUT", "PUT", "PUT", "OPTIONS", "PUT"],
+            "{l:?}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_small_file_is_never_asked_about_even_after_a_retry() {
+        let (dir, path) = made_with(&[("a.mp4", vec![7; 400_000])]);
+        let (port, mut got) = fake_server(vec![
+            (200, "{}"),
+            (403, r#"{"error":"event_unknown"}"#),
+            (400, r#"{"error":"incomplete"}"#),
+            (201, "{}"),
+        ])
+        .await;
+        let dsn = Dsn::parse(&format!("http://k@127.0.0.1:{port}/3")).unwrap();
+        let (pause, took) = pauses();
+        let r = send_with(&reqwest::Client::new(), &dsn, &path, &pause)
+            .await
+            .unwrap();
+        assert_eq!(r["files"][0]["sent"], true, "{r}");
+        assert_eq!(*took.lock().unwrap(), [5, 4]);
+        let l = lines(&mut got);
+        assert!(l[1..].iter().all(|l| l.starts_with("PUT ")), "{l:?}");
+        assert_eq!(l.len(), 4);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn a_report_being_sent_is_not_sent_again_meanwhile() {
         let (dir, path) = made_with(&[]);
         let dsn = Dsn::parse("http://k@127.0.0.1:9/3").unwrap();
@@ -1270,6 +1384,7 @@ pub(crate) mod tests {
             Path::new("/nonexistent/a.mp4"),
             10,
             &pause,
+            &mut false,
         )
         .await
         .unwrap_err();

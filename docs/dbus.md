@@ -537,7 +537,8 @@ the event (base64 under `extra["file:<name>"]`, listed in `extra.attachments`) w
 else `PUT <scheme>://<the DSN's host>/luch-files/<event id>/<name>` after the event is in (listed beforehand in
 `extra.uploads`; 200 MiB each, 12 and 400 MiB per event, the rest left out), streamed with its `Content-Length` (no progress for
 60 s is a network error; a file over 1 MiB is asked about first with `OPTIONS <its address>?size=<bytes>`, and only
-a 204 or 405 lets the PUT go, any other answer counts as the PUT's) and tried again on a network error, `400 incomplete`, 429 and 503 (after `Retry-After`, at most 60 s, or 2, 4, 8, 16 s)
+a 2xx (a proxy's own answer too, never taken as done) or a 405/501 lets the PUT go, any other answer counts as the
+PUT's; after a 405/501 no file of that report is asked about, and a retry after the PUT's 429 or 503 goes straight to the PUT) and tried again on a network error, `400 incomplete`, 429 and 503 (after `Retry-After`, at most 60 s, or 2, 4, 8, 16 s)
 and on `403 event_unknown` (5, 10, 20, 40 s: GlitchTip's queue). No Sentry attachment: GlitchTip drops them. The
 report is sent once the event is in. Returns JSON: `number` (`LUCH-` and the report id's first 8 hex digits, for the
 person to tell in a chat), `report`, `event_id`, `files` (each `name`, `title`, `bytes`, `way`: `inline`, `upload`
