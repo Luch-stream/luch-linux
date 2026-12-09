@@ -345,6 +345,11 @@ async fn put(http: &reqwest::Client, url: &str, path: &Path, bytes: u64) -> Resu
         },
         _ = stalled => return Ok(Reply::Network),
     };
+    Ok(read_answer(status, retry, &body, path).await)
+}
+
+/// An answer of luch-files as `next` takes it: a 409's sha256 compared with the file's own.
+async fn read_answer(status: u16, retry: Option<String>, body: &str, path: &Path) -> Reply {
     let sha = if status == 409 {
         let p = path.to_path_buf();
         tokio::task::spawn_blocking(move || sha256(&p))
@@ -353,10 +358,34 @@ async fn put(http: &reqwest::Client, url: &str, path: &Path, bytes: u64) -> Resu
     } else {
         String::new()
     };
-    Ok(files::reply(status, &body, retry.as_deref(), &sha))
+    files::reply(status, body, retry.as_deref(), &sha)
 }
 
-/// One file sent, with its retries: Ok, or why not and whether the files after it are left out too.
+/// luch-files' pre-check of a PUT of `bytes` to `url` (PROTOCOL.md 6b): 204 when it would be taken now, else the
+/// refusal the PUT would get, 405 from a service without it.
+async fn check(http: &reqwest::Client, url: &str, path: &Path, bytes: u64) -> Reply {
+    let r = match http
+        .request(reqwest::Method::OPTIONS, format!("{url}?size={bytes}"))
+        .timeout(WAIT)
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(_) => return Reply::Network,
+    };
+    let status = r.status().as_u16();
+    let retry = r
+        .headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .map(String::from);
+    let Ok(body) = r.text().await else {
+        return Reply::Network;
+    };
+    read_answer(status, retry, &body, path).await
+}
+
+/// One file sent, with its retries (a file over CHECK_OVER asked about first): Ok, or why not and whether the files after it are left out too.
 async fn upload(
     http: &reqwest::Client,
     url: &str,
@@ -366,9 +395,21 @@ async fn upload(
 ) -> Result<(), (String, bool)> {
     let mut retries = 0;
     loop {
-        let r = put(http, url, path, bytes)
-            .await
-            .map_err(|why| (why, false))?;
+        let asked = if bytes > files::CHECK_OVER {
+            Some(check(http, url, path, bytes).await)
+        } else {
+            None
+        };
+        let r = match asked {
+            Some(Reply::Answer { status, .. }) if files::check_lets_put(status) => None,
+            a => a,
+        };
+        let r = match r {
+            Some(r) => r,
+            None => put(http, url, path, bytes)
+                .await
+                .map_err(|why| (why, false))?,
+        };
         match files::next(&r, retries) {
             Next::Done => return Ok(()),
             Next::Retry(s) => {
@@ -645,7 +686,10 @@ pub(crate) mod tests {
                     Answer::Reply(s, r, h) => (s, r, h),
                     Answer::Silent => (0, "", Vec::new()),
                 };
-                let len: usize = headers["content-length"].parse().unwrap();
+                // An OPTIONS has no body.
+                let len: usize = headers
+                    .get("content-length")
+                    .map_or(0, |l| l.parse().unwrap());
                 let mut body = buf[end + 4..].to_vec();
                 while body.len() < len {
                     let mut chunk = [0u8; 65536];
@@ -1084,6 +1128,89 @@ pub(crate) mod tests {
             e["extra"]["computer/luchd.log"].as_str().unwrap().len(),
             left
         );
+    }
+
+    /// Over CHECK_OVER: asked about first.
+    const BIG: usize = 1_100_000;
+
+    fn lines(got: &mut tokio::sync::mpsc::UnboundedReceiver<Got>) -> Vec<String> {
+        let mut out = Vec::new();
+        while let Ok(g) = got.try_recv() {
+            out.push(g.line);
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn a_big_file_is_asked_about_first_and_waits_for_the_event() {
+        let (dir, path) = made_with(&[("a.mp4", vec![7; BIG])]);
+        let (port, mut got) = fake_server(vec![
+            (200, "{}"),
+            (403, r#"{"error":"event_unknown"}"#),
+            (204, ""),
+            (201, "{}"),
+        ])
+        .await;
+        let dsn = Dsn::parse(&format!("http://k@127.0.0.1:{port}/3")).unwrap();
+        let (pause, took) = pauses();
+        let r = send_with(&reqwest::Client::new(), &dsn, &path, &pause)
+            .await
+            .unwrap();
+        assert_eq!(*took.lock().unwrap(), [5]);
+        assert_eq!(r["files"][0]["sent"], true);
+        let id = r["event_id"].as_str().unwrap();
+        assert_eq!(
+            lines(&mut got)[1..],
+            [
+                format!("OPTIONS /luch-files/{id}/a.mp4?size={BIG} HTTP/1.1"),
+                format!("OPTIONS /luch-files/{id}/a.mp4?size={BIG} HTTP/1.1"),
+                format!("PUT /luch-files/{id}/a.mp4 HTTP/1.1"),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_big_file_already_there_is_not_sent_again() {
+        let (dir, path) = made_with(&[("a.mp4", vec![7; BIG])]);
+        let sha = sha256(&dir.join("a.mp4"));
+        let same: &'static str =
+            Box::leak(format!(r#"{{"error":"exists","sha256":"{sha}"}}"#).into_boxed_str());
+        let (port, mut got) = fake_server(vec![(200, "{}"), (409, same)]).await;
+        let dsn = Dsn::parse(&format!("http://k@127.0.0.1:{port}/3")).unwrap();
+        let (pause, _) = pauses();
+        let r = send_with(&reqwest::Client::new(), &dsn, &path, &pause)
+            .await
+            .unwrap();
+        assert_eq!(r["files"][0]["sent"], true);
+        let l = lines(&mut got);
+        assert_eq!(l.len(), 2, "{l:?}");
+        assert!(l[1].starts_with("OPTIONS "));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn an_older_luch_files_without_the_check_takes_the_put() {
+        let (dir, path) = made_with(&[("a.mp4", vec![7; BIG]), ("b.mp4", vec![8; 300_000])]);
+        let (port, mut got) =
+            fake_server(vec![(200, "{}"), (405, ""), (201, "{}"), (201, "{}")]).await;
+        let dsn = Dsn::parse(&format!("http://k@127.0.0.1:{port}/3")).unwrap();
+        let (pause, took) = pauses();
+        let r = send_with(&reqwest::Client::new(), &dsn, &path, &pause)
+            .await
+            .unwrap();
+        assert!(took.lock().unwrap().is_empty());
+        assert_eq!(r["not_sent"], json!([]));
+        let l = lines(&mut got);
+        assert!(
+            l[1].starts_with("OPTIONS ") && l[2].starts_with("PUT "),
+            "{l:?}"
+        );
+        assert!(
+            l[3].starts_with("PUT "),
+            "a file of 1 MiB or less is not asked about: {l:?}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

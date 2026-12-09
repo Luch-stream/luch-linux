@@ -16,6 +16,15 @@ pub const EVENT_UPLOADS_MAX: u64 = 400 * 1024 * 1024;
 pub const UPLOADS: usize = 12;
 /// A name at most, in characters.
 pub const NAME_MAX: usize = 80;
+/// A file over this is asked about first (luch-files' `OPTIONS <its address>?size=<bytes>`): 204 (it would be taken)
+/// or 405 (a service without the check) and it is PUT; any other answer is that file's answer for [`next`].
+pub const CHECK_OVER: u64 = 1 << 20;
+
+/// Whether the pre-check's answer lets the PUT go.
+pub fn check_lets_put(status: u16) -> bool {
+    status == 204 || status == 405
+}
+
 /// An upload is sent again at most this many times.
 pub const RETRIES: usize = 4;
 /// The pauses before each retry: after a network error, `400 incomplete`, 429 and 503 (unless `Retry-After` says,
@@ -775,6 +784,13 @@ mod tests {
         assert_eq!(mime_of("a.ZIP"), "application/zip");
         assert_eq!(mime_of("v.mp4"), "video/mp4");
         assert_eq!(mime_of("x"), "application/octet-stream");
+    }
+
+    #[test]
+    fn the_pre_check_lets_the_put_go_on_204_and_405_only() {
+        assert!(check_lets_put(204) && check_lets_put(405));
+        assert!(!check_lets_put(200) && !check_lets_put(403) && !check_lets_put(409));
+        assert_eq!(CHECK_OVER, 1_048_576);
     }
 
     // The rows of luch-parity's spec/report_started.json.
