@@ -207,13 +207,12 @@
   });
 
   async function castVideo(v, receiver, fresh) {
-    const sent = Date.now();
     const r = await send(Object.assign({ op: "cast", receiver, fresh: !!fresh }, describe(v)));
     if (!r.ok) return fresh ? r : (toast(LuchCore.screenNote(null, 0, navigator.language, r.error) || r.error), r);
     if (r.choose) return chooseThen(v, r.choose), r;
     if (r.app) return toast(`${T.app} ${r.name}`), r;
     if (cast && cast.video !== v) unhold(cast.video);
-    if (LuchCore.castAnswered(cast, v, Date.now(), sent) === "start") start(v, r.receiver, r.name);
+    if (LuchCore.castAnswered(cast, v, Date.now(), r.seq) === "start") start(v, r.receiver, r.name, r.seq);
     else watchCast(cast);
     cast.src = r.url;
     qualities(r.qualities || []);
@@ -240,8 +239,8 @@
   document.addEventListener("click", () => (menu.style.display = "none"));
 
   // ---- while it plays on the TV ------------------------------------------------------------------------------
-  function start(v, receiver, name) {
-    cast = { receiver, name, video: v, state: null, at: Date.now(), timer: 0 };
+  function start(v, receiver, name, seq) {
+    cast = { receiver, name, video: v, state: null, at: Date.now(), timer: 0, seq };
     holdPage(v);
     btn.style.display = "none";
     $(".title").textContent = `${T.on} ${name}`;
@@ -517,6 +516,7 @@
         toast(`${T.failed}${m.state.detail ? ` (${m.state.detail})` : ""}`);
       }
       cast.state = m.state;
+      cast.seq = m.seq;
       cast.at = m.at || Date.now();
       draw();
     } else if (m.luch === "note") {
@@ -552,7 +552,7 @@
     if (r.ok && r.receiver) {
       const v = best();
       if (v) {
-        start(v, r.receiver, "TV");
+        start(v, r.receiver, "TV", r.seq);
         cast.state = r.state;
       }
     }

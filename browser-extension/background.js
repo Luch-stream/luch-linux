@@ -269,7 +269,7 @@ async function onState(receiver, state) {
     }
     return;
   }
-  toTab(c.tabId, { luch: "state", receiver, state, at: Date.now() }, c.frameId);
+  toTab(c.tabId, { luch: "state", receiver, state, at: Date.now(), seq: c.seq }, c.frameId);
   if (state.state === "stopped") casts.delete(receiver);
 }
 
@@ -277,6 +277,16 @@ async function onState(receiver, state) {
  * Casts `c.request` to `receiver` the way `via` says, and on along the ways LuchCore.retryVia gives while the receiver
  * refuses the link at once (a host it cannot resolve: `bad_link`). The person hears of each other way taken.
  */
+/**
+ * Each cast the host answered, numbered: a state is told to the page with the number of the cast it came under, so a
+ * re-cast's page tells its own from the previous episode's late ones (LuchCore.castAnswered). A state that comes
+ * before the host's answer, while the background prepares the cast or the host has it, carries the previous number or
+ * none: the TV sends its states for the new media only after media_ready (MediaCast.java), and luchd answers the cast
+ * then, so what comes before is the previous media's (the host's own waiting for the TV's screen is asked for again
+ * once answered).
+ */
+let castSeq = 0;
+
 async function castVia(receiver, c, via) {
   for (;;) {
     if (via !== c.via) {
@@ -292,7 +302,10 @@ async function castVia(receiver, c, via) {
       c.sentNav = JSON.stringify(c.nav.nav);
     }
     try {
-      return await ask("cast", { receiver, items: [c.request.url], options }, CAST_WAIT_MS);
+      const r = await ask("cast", { receiver, items: [c.request.url], options }, CAST_WAIT_MS);
+      // States from here on are this cast's (see castSeq).
+      c.seq = ++castSeq;
+      return r;
     } catch (e) {
       const next = LuchCore.retryVia(c.tried, LuchCore.refusal(e.message));
       if (!next) throw e;
@@ -401,7 +414,8 @@ async function castFromTab(tabId, frameId, frameUrl, req) {
   await B.storage.local.set({ receiver });
   if (nav === undefined) refreshNav(receiver);
   const name = (list.find((r) => r.id === receiver) || {}).name || "TV";
-  return { receiver, name, via: c.via, kind: src.kind, url: src.url, qualities: sources.map((s) => ({ url: s.url, h: s.h })) };
+  return { receiver, name, via: c.via, kind: src.kind, url: src.url, seq: c.seq,
+    qualities: sources.map((s) => ({ url: s.url, h: s.h })) };
 }
 
 /** The site a choice of the popup's is kept for: the tab's host (the top page's, for a player in an iframe). */
@@ -743,7 +757,7 @@ B.runtime.onMessage.addListener((msg, sender, reply) => {
         for (const [receiver, c] of casts) {
           if (c.tabId !== tabId || c.frameUrl !== sender.url) continue;
           c.frameId = sender.frameId; // a reloaded iframe has a new one
-          return { receiver, state: c.state };
+          return { receiver, state: c.state, seq: c.seq };
         }
         return {};
       }

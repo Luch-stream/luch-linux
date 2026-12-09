@@ -19,7 +19,7 @@ const SITE_NAV = { by: "yummyanime", show: "Фрирен", episode: 5, prev: { e
  * background.js with a browser and a native host of its own; `page(msg, frameId)` answers what it sends a frame's
  * content script, `world(frameId, op, args)` what main.js in a frame's page world returns (undefined: not there yet).
  */
-function browser(page, { world = () => [], tabUrl = "https://ru.yummyani.me/catalog/item/frieren",
+function browser(page, { world = () => [], inFlight = () => {}, tabUrl = "https://ru.yummyani.me/catalog/item/frieren",
   frames = [{ frameId: 0, url: "https://ru.yummyani.me/catalog/item/frieren" }, { frameId: 4, url: KODIK }] } = {}) {
   const on = {};
   const ev = (name) => ({ addListener: (f) => (on[name] = f) });
@@ -28,6 +28,7 @@ function browser(page, { world = () => [], tabUrl = "https://ru.yummyani.me/cata
   const port = {
     postMessage(m) {
       host.push(JSON.parse(JSON.stringify(m))); // as the browser passes it: JSON
+      inFlight(m, fromHost); // what the host says while it has the request, before its answer
       setImmediate(() => fromHost({ id: m.id, ok: m.op === "receivers" ? [{ id: "tv", name: "TV", model: "", media: true }]
         : m.op === "cast" ? "media" : true }));
     },
@@ -414,4 +415,28 @@ test("prev after next in a blob player: a playlist seen before counts as new whe
   const r = await b.ask(blob({ receiver: "tv", fresh: true }), { frameId: 4, url: KODIK });
   assert.equal(r.ok, true, r.error);
   assert.deepEqual(b.casts().pop().items, ["https://cdn.example/ep5/master.m3u8"]);
+});
+
+test("a state is told with the seq of the cast it belongs to: the previous episode's, late, never with the re-cast's", async () => {
+  let late = [];
+  const b = browser(site(), { inFlight: (m, say) => m.op === "cast" && late.splice(0).forEach((state) =>
+    say({ event: "state", receiver: "tv", state })) });
+  const first = await casting(b);
+  const told = () => b.toFrames.filter((f) => f.msg.luch === "state").map((f) => f.msg);
+  b.event({ event: "state", receiver: "tv", state: { state: "playing", pos: 1400 } });
+  await b.settle();
+  assert.equal(told().at(-1).seq, first.seq, "the cast's own state");
+  // The episode re-cast: while the background prepares it and while the host has it, the last episode's end comes.
+  const again = b.ask(castMsg("https://cdn.example/ep6/master.m3u8", 0), { frameId: 4, url: KODIK });
+  b.event({ event: "state", receiver: "tv", state: { state: "ended", pos: 1420 } });
+  late = [{ state: "paused", pos: 1420 }, { state: "ended", pos: 1420 }];
+  const second = await again;
+  assert.equal(second.ok, true, second.error);
+  assert.equal(typeof second.seq, "number");
+  assert.notEqual(second.seq, first.seq);
+  assert.equal(told().length, 4, "the late ones were told");
+  for (const m of told().slice(1)) assert.notEqual(m.seq, second.seq, m.state.state);
+  b.event({ event: "state", receiver: "tv", state: { state: "loading" } });
+  await b.settle();
+  assert.equal(told().at(-1).seq, second.seq, "the new episode's state, after the host's answer");
 });

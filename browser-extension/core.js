@@ -590,18 +590,18 @@
   /**
    * What a cast the host took does to the page's cast `c`: another video starts a cast of its own ("start"); the same
    * video (the next episode in the same player, a cast again) keeps its panel but is a new cast to the TV ("rearm"):
-   * the last show's state is forgotten, so an older TV's silence is noticed again from `now`. A state come since the
-   * cast was sent (`sent`) is this cast's and stays (the host's word that the TV waits for its screen, a cast that
-   * starts paused, which the TV says only once), unless it is `playing`: the TV sends that every 5 s, so one landing
-   * meanwhile may still be the last episode's, and the next comes well within the 10 s check.
+   * the last show's state is forgotten, so an older TV's silence is noticed again from `now`. A state the background
+   * told under this cast's `seq` (come after the host's answer, before the answer reached this page: the host's word
+   * that the TV waits for its screen, a cast that starts paused, which the TV says only once) is this cast's and stays;
+   * one under another seq or none is the previous episode's (its late "ended" or "paused") and goes.
    */
-  function castAnswered(c, video, now, sent) {
+  function castAnswered(c, video, now, seq) {
     if (!c || c.video !== video) return "start";
-    const fresh = c.state && c.at >= sent && (c.state.reason === "screen_not_shown" || c.state.state !== "playing");
-    if (!fresh) {
+    if (!(c.state && seq !== undefined && c.seq === seq)) {
       c.state = null;
       c.at = now;
     }
+    c.seq = seq;
     return "rearm";
   }
 

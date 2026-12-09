@@ -267,7 +267,7 @@ test("a host that still fails the cast on screen_not_shown is said in words too,
 test("a cast of the same video (the next episode in the same player) is a new cast: the 10 s check runs again", () => {
   const v = {};
   const cast = { video: v, state: { state: "playing" }, at: 1 };
-  assert.equal(c.castAnswered(cast, v, 500, 400), "rearm");
+  assert.equal(c.castAnswered(cast, v, 500, 2), "rearm");
   assert.equal(cast.state, null, "the last episode's state is not taken for the TV's answer");
   assert.equal(cast.at, 500);
   assert.equal(c.screenNote(cast.state, c.SCREEN_WAIT_MS, "en"), "The TV did not open the player: open Luch on the TV");
@@ -275,34 +275,35 @@ test("a cast of the same video (the next episode in the same player) is a new ca
   assert.equal(c.castAnswered(null, v, 600, 550), "start");
 });
 
-test("a state that came after the re-cast was sent, before the host's answer, is the new cast's and stays", () => {
+test("a state told under the re-cast's own seq, before its answer reached the page, is the new cast's and stays", () => {
   const v = {};
-  const fresh = { state: "waiting", reason: "screen_not_shown" };
-  const cast = { video: v, state: fresh, at: 900 };
-  assert.equal(c.castAnswered(cast, v, 1000, 800), "rearm");
-  assert.equal(cast.state, fresh, "the TV's answer to this cast is kept");
-  assert.equal(cast.at, 900);
-  // The last episode's periodic state, landing during the round trip, is no answer to this cast: forgotten, so
-  // the 10 s check for an older TV runs.
-  const playing = { video: v, state: { state: "playing", pos: 1300 }, at: 950 };
-  assert.equal(c.castAnswered(playing, v, 1000, 800), "rearm");
-  assert.equal(playing.state, null);
-  assert.equal(playing.at, 1000);
-});
-
-test("a state the TV sends only on a change, come since the re-cast was sent, is the new cast's and stays", () => {
-  const v = {};
-  // A cast that starts paused: the TV says so once (media_state goes on every change, and periodically only while
-  // playing), so nothing follows for the 10 s check to see.
-  for (const state of [{ state: "paused", pos: 0 }, { state: "loading" }]) {
-    const cast = { video: v, state, at: 900 };
-    assert.equal(c.castAnswered(cast, v, 1000, 800), "rearm");
+  // The host's word that the TV waits for its screen, a cast that starts paused (the TV says so only once), its
+  // loading, even its periodic playing: all told under this cast's seq, so all this cast's.
+  for (const state of [{ state: "waiting", reason: "screen_not_shown" }, { state: "paused", pos: 0 }, { state: "loading" },
+    { state: "playing", pos: 1 }]) {
+    const cast = { video: v, state, seq: 8, at: 900 };
+    assert.equal(c.castAnswered(cast, v, 1000, 8), "rearm");
     assert.equal(cast.state, state, state.state);
     assert.equal(cast.at, 900);
-    assert.equal(c.screenNote(cast.state, c.SCREEN_WAIT_MS, "en"), null, "no false 'did not open the player'");
+    assert.equal(cast.seq, 8);
+    if (!state.reason) assert.equal(c.screenNote(cast.state, c.SCREEN_WAIT_MS, "en"), null, "no false 'did not open the player'");
   }
-  // The same state come before the re-cast was sent is the last episode's.
-  const old = { video: v, state: { state: "paused", pos: 40 }, at: 700 };
-  assert.equal(c.castAnswered(old, v, 1000, 800), "rearm");
-  assert.equal(old.state, null);
+});
+
+test("the previous episode's late ended or paused, come between the re-cast and its answer, is not the new cast's", () => {
+  const v = {};
+  // Told under the previous cast's seq (or under none: while the host had the cast, before it answered): forgotten,
+  // so the 10 s check for an older TV runs from the answer.
+  for (const [state, seq] of [[{ state: "ended", pos: 1420 }, 7], [{ state: "paused", pos: 40 }, 7],
+    [{ state: "ended" }, undefined], [{ state: "waiting", reason: "screen_not_shown" }, 7]]) {
+    const cast = { video: v, state, seq, at: 950 };
+    assert.equal(c.castAnswered(cast, v, 1000, 8), "rearm");
+    assert.equal(cast.state, null, `${state.state} ${seq}`);
+    assert.equal(cast.at, 1000);
+    assert.equal(cast.seq, 8, "later states are compared with this cast's seq");
+  }
+  // A host that tells no seq at all: nothing before the answer is taken for this cast's.
+  const none = { video: v, state: { state: "paused" }, at: 950 };
+  assert.equal(c.castAnswered(none, v, 1000, undefined), "rearm");
+  assert.equal(none.state, null);
 });
