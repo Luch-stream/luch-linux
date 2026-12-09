@@ -302,7 +302,8 @@ async function castVia(receiver, c, via) {
       c.sentNav = JSON.stringify(c.nav.nav);
     }
     c.seq = ++castSeq;
-    c.asking = true;
+    // Asks in flight (a retry another way may overlap the first).
+    c.asking = (c.asking || 0) + 1;
     try {
       return await ask("cast", { receiver, items: [c.request.url], options }, CAST_WAIT_MS);
     } catch (e) {
@@ -310,7 +311,7 @@ async function castVia(receiver, c, via) {
       if (!next) throw e;
       via = next;
     } finally {
-      c.asking = false;
+      c.asking -= 1;
     }
   }
 }
