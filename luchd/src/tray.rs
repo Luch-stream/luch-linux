@@ -1,8 +1,13 @@
-//! The tray icon (StatusNotifierItem): there while something is shown for someone, whoever started it, with a way to
-//! stop it and, where Luch's window is installed, to open it. Nothing of luchd's state is kept here: [`run`] asks what is
-//! shown whenever [`changed`] says something may have changed, and hands back what the person asked for.
+//! The tray icon (StatusNotifierItem): there all the time unless the person turned it off ([`Choice`]; on "auto" it is
+//! off where GNOME's extension or Plasma's widget already puts Luch in the panel, and on GNOME Shell, which has no
+//! tray). Its menu names what is shown, whoever started it, with a way to stop it, lists the TVs this screen can go to
+//! and, where Luch's window is installed, opens it. Nothing of luchd's state is kept here: [`run`] asks what is shown
+//! whenever [`changed`] says something may have changed, and hands back what the person asked for.
 
-use std::future::Future;
+use std::{
+    future::Future,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use ksni::{menu::StandardItem, MenuItem, ToolTip, TrayMethods};
 use tokio::sync::{mpsc, Notify};
@@ -19,23 +24,86 @@ pub struct Show {
     pub levels: String,
 }
 
+/// A TV this computer's screen can be shown on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tv {
+    pub id: String,
+    pub name: String,
+}
+
 /// What the person asked the icon for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Asked {
     Stop(Show),
+    /// Show this computer's screen on this TV.
+    Mirror(String),
     /// Open Luch's window; with the tray's token for it to come to the front, where the tray gave one.
     Open(Option<String>),
 }
 
 static CHANGED: Notify = Notify::const_new();
+/// Whether the icon is shown at all ([`shown_by`]).
+static SHOWN: AtomicBool = AtomicBool::new(false);
 
-/// What is shown may have changed.
+/// What is shown, or the TVs, may have changed.
 pub fn changed() {
     CHANGED.notify_one();
 }
 
-/// Whether an icon belongs here. GNOME has no tray of its own and Luch's menu in its top bar; a Flatpak may not own
-/// the item's bus name, and comes with a widget of its own.
+/// Shows or hides the icon.
+pub fn show(on: bool) {
+    SHOWN.store(on, Ordering::SeqCst);
+    changed();
+}
+
+/// Whether the icon is shown now.
+pub fn is_shown() -> bool {
+    SHOWN.load(Ordering::SeqCst)
+}
+
+/// The person's choice of the icon (`TrayIcon`, kept in ~/.config/luch/tray).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Choice {
+    /// As fits the desktop ([`shown_by`]).
+    Auto,
+    On,
+    Off,
+}
+
+impl Choice {
+    pub fn parse(s: &str) -> Option<Choice> {
+        match s.trim() {
+            "auto" => Some(Choice::Auto),
+            "on" => Some(Choice::On),
+            "off" => Some(Choice::Off),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Choice::Auto => "auto",
+            Choice::On => "on",
+            Choice::Off => "off",
+        }
+    }
+}
+
+/// Whether the icon is shown: as the person chose; on "auto" where the desktop has a tray ([`wanted`]) and Luch's own
+/// menu is not in its panel already (`panel_has_luch`: GNOME's extension or Plasma's widget on). Never in a Flatpak,
+/// which may not own the item's bus name and comes with a widget of its own. Turned on by hand on GNOME Shell, it
+/// shows where an extension gives the shell a tray (AppIndicator, as Ubuntu has).
+pub fn shown_by(choice: Choice, desktop: &str, flatpak: bool, panel_has_luch: bool) -> bool {
+    match choice {
+        _ if flatpak => false,
+        Choice::On => true,
+        Choice::Off => false,
+        Choice::Auto => wanted(desktop, false) && !panel_has_luch,
+    }
+}
+
+/// Whether an icon belongs here by itself. GNOME Shell has no tray of its own, and Luch's extension for its top bar;
+/// a Flatpak may not own the item's bus name, and comes with a widget of its own.
 pub fn wanted(desktop: &str, flatpak: bool) -> bool {
     let named: Vec<String> = desktop.split(':').map(str::to_ascii_lowercase).collect();
     // Budgie and GNOME Flashback call themselves GNOME too, but have a tray and no GNOME Shell.
@@ -53,6 +121,8 @@ struct Words {
     stop_on: &'static str,
     stop_all: &'static str,
     open: &'static str,
+    show_here: &'static str,
+    no_tvs: &'static str,
 }
 
 fn words(locale: &str) -> Words {
@@ -63,6 +133,8 @@ fn words(locale: &str) -> Words {
             stop_on: "Зупинити показ на {}",
             stop_all: "Зупинити все",
             open: "Відкрити Luch",
+            show_here: "Показати екран на",
+            no_tvs: "Телевізорів поки не знайдено",
         }
     } else if locale.starts_with("ru") {
         Words {
@@ -71,6 +143,8 @@ fn words(locale: &str) -> Words {
             stop_on: "Остановить показ на {}",
             stop_all: "Остановить всё",
             open: "Открыть Luch",
+            show_here: "Показать экран на",
+            no_tvs: "Телевизоры пока не найдены",
         }
     } else {
         Words {
@@ -79,12 +153,16 @@ fn words(locale: &str) -> Words {
             stop_on: "Stop showing on {}",
             stop_all: "Stop all",
             open: "Open Luch",
+            show_here: "Show this screen on",
+            no_tvs: "No TVs found yet",
         }
     }
 }
 
 struct Tray {
     shows: Vec<Show>,
+    /// The TVs this screen can go to.
+    tvs: Vec<Tv>,
     words: Words,
     /// Whether there is a window to open.
     window: bool,
@@ -93,6 +171,9 @@ struct Tray {
 
 impl Tray {
     fn headline(&self) -> String {
+        if self.shows.is_empty() {
+            return String::new();
+        }
         let names: Vec<&str> = self.shows.iter().map(|s| s.name.as_str()).collect();
         self.words.showing_on.replace("{}", &names.join(", "))
     }
@@ -111,6 +192,32 @@ impl Tray {
             ..Default::default()
         }
         .into()
+    }
+
+    /// The TVs this screen can be shown on, but for those that show something of this computer already.
+    fn tv_items(&self) -> Vec<MenuItem<Self>> {
+        let busy = |tv: &Tv| self.shows.iter().any(|s| s.id == tv.id);
+        let free: Vec<&Tv> = self.tvs.iter().filter(|tv| !busy(tv)).collect();
+        if free.is_empty() {
+            return if self.shows.is_empty() {
+                vec![Tray::note(self.words.no_tvs)]
+            } else {
+                Vec::new()
+            };
+        }
+        let mut items = vec![Tray::note(self.words.show_here)];
+        items.extend(free.into_iter().map(|tv| {
+            let id = tv.id.clone();
+            StandardItem {
+                label: tv.name.replace('_', "__"),
+                activate: Box::new(move |tray: &mut Tray| {
+                    let _ = tray.asked.send(Asked::Mirror(id.clone()));
+                }),
+                ..Default::default()
+            }
+            .into()
+        }));
+        items
     }
 
     fn open(&self) {
@@ -133,6 +240,9 @@ impl Tray {
     /// The items for what is shown: one show named with its levels and its Stop, or the levels of each, a Stop each
     /// and one for all.
     fn show_items(&self) -> Vec<MenuItem<Self>> {
+        if self.shows.is_empty() {
+            return Vec::new();
+        }
         if let [only] = self.shows.as_slice() {
             let mut items = vec![Tray::note(&self.headline())];
             if !only.levels.is_empty() {
@@ -194,8 +304,15 @@ impl ksni::Tray for Tray {
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
         let mut items = self.show_items();
-        if self.window {
+        let tvs = self.tv_items();
+        if !items.is_empty() && !tvs.is_empty() {
             items.push(MenuItem::Separator);
+        }
+        items.extend(tvs);
+        if self.window {
+            if !items.is_empty() {
+                items.push(MenuItem::Separator);
+            }
             let open = StandardItem {
                 label: self.words.open.into(),
                 activate: Box::new(|tray: &mut Tray| tray.open()),
@@ -207,32 +324,44 @@ impl ksni::Tray for Tray {
     }
 }
 
-/// Keeps the icon for as long as luchd runs. Without a tray (none at all, or a panel that starts after luchd) nothing
-/// happens until one appears.
-pub async fn run<F, Fut, W, WFut>(
+/// Keeps the icon while [`show`] says so, for as long as luchd runs. Without a tray (none at all, or a panel that
+/// starts after luchd) nothing happens until one appears.
+pub async fn run<F, Fut, T, TFut, W, WFut>(
     shown: F,
+    tvs: T,
     window: W,
     asked: mpsc::UnboundedSender<Asked>,
     locale: String,
 ) where
     F: Fn() -> Fut,
     Fut: Future<Output = Vec<Show>>,
+    T: Fn() -> TFut,
+    TFut: Future<Output = Vec<Tv>>,
     W: Fn() -> WFut,
     WFut: Future<Output = bool>,
 {
     let mut icon: Option<ksni::Handle<Tray>> = None;
     loop {
         CHANGED.notified().await;
-        let shows = shown().await;
-        if shows.is_empty() {
+        if !SHOWN.load(Ordering::SeqCst) {
             if let Some(handle) = icon.take() {
                 handle.shutdown().await;
             }
-        } else if let Some(handle) = icon.as_ref().filter(|h| !h.is_closed()) {
-            handle.update(|tray| tray.shows = shows).await;
+            continue;
+        }
+        let shows = shown().await;
+        let list = tvs().await;
+        if let Some(handle) = icon.as_ref().filter(|h| !h.is_closed()) {
+            handle
+                .update(|tray| {
+                    tray.shows = shows;
+                    tray.tvs = list;
+                })
+                .await;
         } else {
             let tray = Tray {
                 shows,
+                tvs: list,
                 words: words(&locale),
                 window: window().await,
                 asked: asked.clone(),
@@ -270,6 +399,7 @@ mod tests {
         let (asked, asks) = mpsc::unbounded_channel();
         let tray = Tray {
             shows,
+            tvs: Vec::new(),
             words: words(locale),
             window: false,
             asked,
@@ -412,7 +542,7 @@ mod tests {
             .unwrap_or_else(|_| panic!("no {what}"))
     }
 
-    /// The icon as a panel meets it: it registers when something is shown, its menu stops the show, and it leaves.
+    /// The icon as a panel meets it: it registers when shown, its menu stops the show, and it leaves when switched off.
     /// Runs on the private bus of `dbus-run-session -- cargo test`; skipped where a real tray owns the name.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_tray_gets_the_icon_while_something_is_shown() {
@@ -440,11 +570,17 @@ mod tests {
         let read = shows.clone();
         let icon = tokio::spawn(run(
             move || std::future::ready(read.lock().unwrap().clone()),
+            || {
+                std::future::ready(vec![Tv {
+                    id: "b".into(),
+                    name: "Bedroom".into(),
+                }])
+            },
             || std::future::ready(false),
             stop,
             "en".into(),
         ));
-        changed();
+        super::show(true);
         let item = soon("registration", items.recv()).await.unwrap();
 
         let menu = zbus::Proxy::new(&panel, item.as_str(), "/MenuBar", "com.canonical.dbusmenu")
@@ -475,9 +611,14 @@ mod tests {
         let asked = soon("stop", stops.recv()).await;
         assert_eq!(asked, Some(Asked::Stop(show("a", "TV"))));
 
+        // Nothing shown: the icon stays, with the TVs; switched off, it leaves.
         shows.lock().unwrap().clear();
         changed();
+        tokio::time::sleep(Duration::from_millis(200)).await;
         let bus = zbus::fdo::DBusProxy::new(&panel).await.unwrap();
+        let name = zbus::names::BusName::try_from(item.as_str()).unwrap();
+        assert!(bus.name_has_owner(name.clone()).await.unwrap());
+        super::show(false);
         let name = zbus::names::BusName::try_from(item.as_str()).unwrap();
         soon("goodbye", async {
             while bus.name_has_owner(name.clone()).await.unwrap() {
@@ -486,6 +627,68 @@ mod tests {
         })
         .await;
         icon.abort();
+    }
+
+    fn tv(id: &str, name: &str) -> Tv {
+        Tv {
+            id: id.into(),
+            name: name.into(),
+        }
+    }
+
+    #[test]
+    fn with_nothing_shown_the_menu_lists_the_tvs_and_opens_the_window() {
+        let (mut tray, mut asks) = tray("en", Vec::new());
+        assert_eq!(lines(&tray), ["[No TVs found yet]"]);
+        assert_eq!(ksni::Tray::tool_tip(&tray).description, "");
+        tray.tvs = vec![tv("a", "Hall"), tv("b", "my_tv")];
+        tray.window = true;
+        assert_eq!(
+            lines(&tray),
+            ["[Show this screen on]", "Hall", "my__tv", "-", "Open Luch"]
+        );
+        click(&mut tray, 2);
+        assert_eq!(asks.try_recv(), Ok(Asked::Mirror("b".into())));
+        click(&mut tray, 4);
+        assert_eq!(asks.try_recv(), Ok(Asked::Open(None)));
+    }
+
+    #[test]
+    fn a_tv_that_shows_is_stopped_not_offered() {
+        let (mut tray, _asks) = tray("ru", vec![show("a", "Зал")]);
+        tray.tvs = vec![tv("a", "Зал"), tv("b", "Спальня")];
+        assert_eq!(
+            lines(&tray),
+            [
+                "[Идёт показ на Зал]",
+                "Остановить показ",
+                "-",
+                "[Показать экран на]",
+                "Спальня"
+            ]
+        );
+        tray.tvs.pop();
+        assert_eq!(lines(&tray), ["[Идёт показ на Зал]", "Остановить показ"]);
+    }
+
+    #[test]
+    fn the_icon_is_there_as_chosen_and_on_auto_where_no_panel_has_luch() {
+        use Choice::*;
+        assert!(shown_by(Auto, "KDE", false, false));
+        assert!(!shown_by(Auto, "KDE", false, true), "Plasma's widget is on");
+        assert!(
+            !shown_by(Auto, "GNOME", false, false),
+            "GNOME Shell has no tray"
+        );
+        assert!(shown_by(Auto, "XFCE", false, false));
+        assert!(shown_by(On, "KDE", false, true));
+        assert!(shown_by(On, "ubuntu:GNOME", false, true), "AppIndicator");
+        assert!(!shown_by(Off, "KDE", false, false));
+        assert!(!shown_by(On, "KDE", true, false), "never in a Flatpak");
+        for c in [Auto, On, Off] {
+            assert_eq!(Choice::parse(c.as_str()), Some(c));
+        }
+        assert_eq!(Choice::parse("yes"), None);
     }
 
     #[test]

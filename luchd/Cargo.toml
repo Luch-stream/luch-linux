@@ -7,6 +7,8 @@ license = "GPL-3.0-or-later"
 [dependencies]
 luch-proto = { workspace = true, features = ["crypt", "crash"] }
 luch-latency = { path = "../luch-latency" }
+# GNOME's extension, Plasma's widget, Phosh's tile and the file managers' menus, installed from the window (desktop.rs).
+luch-integrations = { path = "../luch-integrations" }
 zbus.workspace = true
 tokio.workspace = true
 serde_json = "1"

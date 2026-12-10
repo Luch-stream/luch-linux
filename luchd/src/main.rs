@@ -17,6 +17,7 @@ mod airplay;
 mod asks;
 mod cast;
 mod conv;
+mod desktop;
 mod direct;
 mod discovery;
 mod display;
@@ -2466,6 +2467,84 @@ impl Luch {
             .unwrap_or_else(|| "{}".into())
     }
 
+    /// Luch in the desktops and the tray icon, as JSON (docs/dbus.md, "Desktop integration"): `tray` (`choice`,
+    /// `shown`, `gnome_shell`, `flatpak`) and `items`, one per integration (`gnome-shell`, `plasma`, `phosh`,
+    /// `nautilus`, `dolphin`) with `here`, `installed` (none | user | system), `user_copy`, `enabled`, `version`,
+    /// `shipped`, `update`, `can_install`, `needs`, `package`, `relogin`.
+    async fn integrations(&self) -> String {
+        desktop::integrations().await.to_string()
+    }
+
+    /// Installs or updates an integration for this person from the copy Luch ships, and switches it on; returns
+    /// `{"id", "next", "status"}`. Phosh's tile comes with the package `luch-phosh` only: it is asked of PackageKit
+    /// (`"next": "package"`), and `IntegrationsChanged` tells how that ended.
+    async fn install_integration(
+        &self,
+        id: String,
+        #[zbus(connection)] conn: &Connection,
+    ) -> fdo::Result<String> {
+        let out = desktop::install(&id).await.map_err(fdo::Error::Failed)?;
+        let Some(kind) = serde_json::from_str::<Value>(&out)
+            .ok()
+            .filter(|v| v["next"] == "package")
+            .and_then(|_| luch_integrations::Kind::parse(&id))
+        else {
+            integrations_changed(conn, &id, "").await;
+            return Ok(out);
+        };
+        let conn = conn.clone();
+        tokio::spawn(async move {
+            let error = desktop::install_package(kind)
+                .await
+                .err()
+                .unwrap_or_default();
+            if !error.is_empty() {
+                eprintln!("[luchd] {error}");
+            }
+            integrations_changed(&conn, kind.id(), &error).await;
+        });
+        Ok(out)
+    }
+
+    /// Removes this person's copy of an integration (Phosh's tile: switched off; a system package's copy stays).
+    async fn remove_integration(
+        &self,
+        id: String,
+        #[zbus(connection)] conn: &Connection,
+    ) -> fdo::Result<String> {
+        let out = desktop::remove(&id).await.map_err(fdo::Error::Failed)?;
+        integrations_changed(conn, &id, "").await;
+        Ok(out)
+    }
+
+    /// The tray icon: `auto` (the default: shown where the desktop has a tray and neither GNOME's extension nor
+    /// Plasma's widget is on), `on` or `off`. Saved across restarts.
+    #[zbus(property)]
+    async fn tray_icon(&self) -> String {
+        desktop::tray_choice().as_str().into()
+    }
+
+    #[zbus(property)]
+    async fn set_tray_icon(&self, choice: String) -> fdo::Result<()> {
+        let c = tray::Choice::parse(&choice).ok_or_else(|| {
+            fdo::Error::InvalidArgs(format!("the tray icon is auto|on|off, not {choice}"))
+        })?;
+        desktop::save_tray_choice(c).map_err(|e| fdo::Error::Failed(e.to_string()))?;
+        desktop::apply_tray().await;
+        Ok(())
+    }
+
+    /// Whether the tray icon is shown now.
+    #[zbus(property)]
+    async fn tray_icon_shown(&self) -> bool {
+        tray::is_shown()
+    }
+
+    /// An integration was installed, updated or removed (`error` empty), or its install failed (`error` says why).
+    #[zbus(signal)]
+    async fn integrations_changed(e: &SignalEmitter<'_>, id: &str, error: &str)
+        -> zbus::Result<()>;
+
     #[zbus(signal)]
     async fn receivers_changed(e: &SignalEmitter<'_>) -> zbus::Result<()>;
 
@@ -3613,6 +3692,13 @@ impl moving::Steps for MoveSteps {
     }
 }
 
+/// Says that an integration changed.
+async fn integrations_changed(conn: &Connection, id: &str, error: &str) {
+    if let Ok(e) = SignalEmitter::new(conn, p::DBUS_PATH) {
+        let _ = Luch::integrations_changed(&e, id, error).await;
+    }
+}
+
 async fn changed(conn: &Connection) {
     tray::changed();
     if let Ok(e) = SignalEmitter::new(conn, p::DBUS_PATH) {
@@ -3708,9 +3794,15 @@ async fn check_once(conn: &Connection, upd: &Updates, quiet: bool) -> Result<(),
 /// The daily check, and the one notification per new version. A start right after an update says it is done.
 async fn check_updates(conn: Connection, upd: Updates, st: Shared, tvs: Arc<tv::Tvs>) {
     let ru = update::ru();
+    // The person's copies of GNOME's extension, Plasma's widget and the menus, as this Luch ships them; then the tray.
+    let (updated, ext_relogin) = desktop::update_copies().await;
+    for id in updated {
+        integrations_changed(&conn, id, "").await;
+    }
+    desktop::apply_tray().await;
     if let Some(v) = update::setting("updating").filter(|v| v == update::current()) {
         update::set("updating", "");
-        let relogin = update::setting("relogin").as_deref() == Some("1");
+        let relogin = update::setting("relogin").as_deref() == Some("1") || ext_relogin;
         update::set("relogin", "");
         let body = match (relogin, ru) {
             (true, false) => "The menu in the top bar updates at your next login.",
@@ -4227,17 +4319,56 @@ async fn stop_show(conn: Connection, show: tray::Show) {
     }
 }
 
-/// The tray icon and what it asks for.
-fn start_tray(conn: &Connection, st: Shared, tvs: Arc<tv::Tvs>) {
-    let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
-    if !tray::wanted(&desktop, std::path::Path::new("/.flatpak-info").exists()) {
+/// A show of this screen asked from the tray, on the first way `Sources` names, as the window starts one.
+async fn mirror_from_tray(conn: Connection, id: String) {
+    let Ok(luch) = conn
+        .object_server()
+        .interface::<_, Luch>(p::DBUS_PATH)
+        .await
+    else {
         return;
+    };
+    let luch = luch.get().await;
+    let source = luch.sources().await.into_iter().next();
+    let source = source.unwrap_or_else(|| "monitor".into());
+    if let Err(e) = luch.mirror(id, source, &conn).await {
+        eprintln!("[luchd] show from the tray: {e}");
+        let words = match e {
+            fdo::Error::Failed(w) | fdo::Error::InvalidArgs(w) => w,
+            e => e.to_string(),
+        };
+        note(&conn, "Luch", &words, 0).await;
     }
+}
+
+/// The TVs for the tray: `Devices`' rows that show a screen.
+async fn tray_tvs(conn: Connection) -> Vec<tray::Tv> {
+    let Ok(luch) = conn
+        .object_server()
+        .interface::<_, Luch>(p::DBUS_PATH)
+        .await
+    else {
+        return Vec::new();
+    };
+    let devices = luch.get().await.devices().await;
+    desktop::screen_tvs(&devices)
+}
+
+/// The tray icon and what it asks for; shown or not as `TrayIcon` and the desktop say (desktop.rs).
+fn start_tray(conn: &Connection, st: Shared, tvs: Arc<tv::Tvs>) {
     let (asked, mut asks) = mpsc::unbounded_channel::<tray::Asked>();
     let what = move || shown(st.clone(), tvs.clone());
     let bus = conn.clone();
     let window = move || window_installed(bus.clone());
-    tokio::spawn(tray::run(what, window, asked, update::message_locale()));
+    let bus = conn.clone();
+    let list = move || tray_tvs(bus.clone());
+    tokio::spawn(tray::run(
+        what,
+        list,
+        window,
+        asked,
+        update::message_locale(),
+    ));
     let conn = conn.clone();
     tokio::spawn(async move {
         while let Some(ask) = asks.recv().await {
@@ -4246,6 +4377,10 @@ fn start_tray(conn: &Connection, st: Shared, tvs: Arc<tv::Tvs>) {
                 tray::Asked::Open(token) => {
                     // Starting the window takes a moment: not in the way of a Stop.
                     tokio::spawn(open_window(conn.clone(), token));
+                    continue;
+                }
+                tray::Asked::Mirror(id) => {
+                    tokio::spawn(mirror_from_tray(conn.clone(), id));
                     continue;
                 }
             };
