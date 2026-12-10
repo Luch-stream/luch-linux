@@ -109,7 +109,8 @@ test('a Miracast sink is offered mirroring and nothing it cannot do', () => {
     assert.ok(mirrors('3f0c2a8e-9d1b-4c7e-8a55-0b6f2d9e1c47'));
     assert.ok(!mirrors('dlna:5f1c2e3d-0000-1000-8000-0123456789ab'));
     // No file sending and no sound-only mode to a sink that plays neither (sound only: rows.js).
-    assert.match(ext, /if \(!isMiracast\(id\)\) \{\n\s*add\(T\.sendFile/);
+    // ... nor to a speaker, whose `can` has none of media, photo or doc.
+    assert.match(ext, /if \(!isMiracast\(id\) && \(!Array\.isArray\(plays\) \|\| \['media', 'photo', 'doc'\]\.some\(c => plays\.includes\(c\)\)\)\) \{\n\s*add\(T\.sendFile/);
 });
 
 test('a show over Wi-Fi Direct says each step in its row, and the Allow on the TV is told', () => {

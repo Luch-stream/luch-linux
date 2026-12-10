@@ -1,0 +1,706 @@
+//! What a sender does with a file the TV cannot play as it is (PROTOCOL.md 4b, "What the TV cannot play"): the plan
+//! from what is in the file (`Probe`, read by the platform's demuxer) and the receiver's welcome. The cheapest way
+//! that plays: the file as it is, its streams in another container, its sound converted, or its picture re-encoded
+//! in hardware at a size and rate the TV's decoders play. The same rule on every sender (luch-parity
+//! spec/convert.json; the Mac's `Convert.plan` is a port of this one).
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::session::{AV1, AVC, HEVC};
+
+/// The container every conversion goes out in: an HLS playlist of fMP4 pieces the sender makes as they are asked for.
+pub const HLS: &str = "application/vnd.apple.mpegurl";
+pub const AAC: &str = "audio/mp4a-latm";
+pub const AC3: &str = "audio/ac3";
+/// Sizes by their short side, as hw.play rates them, largest first.
+const LADDER: [(u32, u32); 5] = [
+    (3840, 2160),
+    (2560, 1440),
+    (1920, 1080),
+    (1280, 720),
+    (854, 480),
+];
+/// Sound formats an fMP4 piece carries as they are (and every player reads there); any other is converted when the
+/// container changes.
+const MP4_SOUND: [&str; 8] = [
+    AAC,
+    AC3,
+    "audio/eac3",
+    "audio/mpeg",
+    "audio/opus",
+    "audio/flac",
+    "audio/alac",
+    "audio/eac3-joc",
+];
+/// Video an fMP4 piece carries as it is.
+const MP4_VIDEO: [&str; 4] = [AVC, HEVC, AV1, "video/x-vnd.on2.vp9"];
+/// The order a re-encoded picture's codec is chosen in: less data for the same picture first.
+const ENCODE_ORDER: [&str; 3] = [AV1, HEVC, AVC];
+
+/// What is in a file, as the platform's demuxer reads it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Probe {
+    /// The container's MIME type: video/mp4, video/x-matroska, video/webm, video/mp2t, video/x-msvideo...
+    pub container: String,
+    /// Seconds; 0 when unknown.
+    pub dur: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub v: Option<VideoTrack>,
+    /// The sound tracks; the first is played unless the person chose another.
+    pub a: Vec<SoundTrack>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VideoTrack {
+    /// The codec's MIME type as hw.play names it (video/avc, video/hevc, video/av01, video/x-vnd.on2.vp9) or any
+    /// other (video/mpeg2, video/mp4v-es, video/wvc1...).
+    pub codec: String,
+    /// As hw.play names profiles: baseline, main, high, high10, high422 (H.264), main, main10, rext (HEVC, AV1),
+    /// 0..3 (VP9); empty when unknown.
+    pub profile: String,
+    /// Bits per sample: 8, 10, 12.
+    pub bits: u32,
+    pub w: u32,
+    pub h: u32,
+    pub fps: f64,
+    /// hdr10, hlg, dv5, dv8 (Dolby Vision profiles) or empty for SDR.
+    pub hdr: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SoundTrack {
+    /// The format's MIME type as Media3 names it: audio/mp4a-latm, audio/ac3, audio/eac3, audio/vnd.dts,
+    /// audio/true-hd, audio/flac, audio/opus...
+    pub codec: String,
+    pub ch: u32,
+}
+
+/// What this sender can encode a picture in, in hardware (MIME types), and which of those in 10 bits.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Encoders<'a> {
+    pub hw: &'a [&'a str],
+    pub ten_bit: &'a [&'a str],
+}
+
+/// How far a plan goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Way {
+    /// The file as it is.
+    Direct,
+    /// Its streams copied into HLS.
+    Remux,
+    /// The picture copied, the sound converted.
+    Sound,
+    /// The picture re-encoded (the sound converted or copied).
+    Video,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VideoOut {
+    pub codec: String,
+    pub w: u32,
+    pub h: u32,
+    pub fps: f64,
+    /// 10 keeps HDR (the TV's screen shows it); 8 is SDR BT.709, tone-mapped from an HDR source.
+    pub bits: u32,
+    pub tone_map: bool,
+    pub kbps: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SoundOut {
+    pub codec: String,
+    pub ch: u32,
+    pub kbps: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Plan {
+    pub way: Way,
+    /// Re-encoded picture; None copies it (or there is none).
+    pub video: Option<VideoOut>,
+    /// Converted sound; None copies it (or there is none).
+    pub sound: Option<SoundOut>,
+    /// Why it is not direct, in words for logs: "container video/x-msvideo", "sound audio/vnd.dts"...
+    pub why: Vec<String>,
+}
+
+/// The size class of a picture: the ladder's short side at or above its own (a 1920x800 film is a 1080 one).
+fn class(w: u32, h: u32) -> Option<&'static str> {
+    let (long, short) = (w.max(h), w.min(h));
+    let names = ["2160", "1440", "1080", "720", "480"];
+    let mut out = None;
+    for (i, (lw, lh)) in LADDER.iter().enumerate() {
+        if short <= *lh && long <= *lw {
+            out = Some(names[i]);
+        }
+    }
+    out
+}
+
+/// The step a source's rate needs: 23.976 is 24, 29.97 is 30, 59.94 is 60.
+fn step(fps: f64) -> u32 {
+    let f = if fps > 0.0 { fps } else { 30.0 };
+    [24, 25, 30, 50, 60]
+        .into_iter()
+        .find(|s| f <= *s as f64 + 0.5)
+        .unwrap_or(60)
+}
+
+/// The receiver's decoder for `codec` plays `w`x`h` at `fps`: hw.play's first decoder (a software one only where
+/// there is no hardware one), by its rate for the size class; without hw.play, `decoders` lists it (H.264 by
+/// default) and the size is within the welcome's `max`.
+fn plays_size(welcome: &Value, codec: &str, w: u32, h: u32, fps: f64) -> bool {
+    let play = &welcome["hw"]["play"]["video"];
+    if play.is_object() {
+        let Some(c) = play.get(codec) else {
+            return false;
+        };
+        let Some(cl) = class(w, h) else {
+            return false;
+        };
+        return c["fps"][cl].as_u64().unwrap_or(0) as u32 >= step(fps);
+    }
+    let listed = match welcome["decoders"].as_array() {
+        Some(d) => d.iter().any(|m| m.as_str() == Some(codec)),
+        None => codec == AVC,
+    };
+    let fits_max = match welcome["max"].as_str().and_then(size_of) {
+        Some((mw, mh)) => w.max(h) <= mw.max(mh) && w.min(h) <= mw.min(mh),
+        None => w.max(h) <= 1920 && w.min(h) <= 1080,
+    };
+    listed && fits_max
+}
+
+/// The video as it is plays: the codec and its size and rate, its profile when hw.play lists them, more than 8
+/// bits only where the decoder says 10bit, and Dolby Vision profile 5 (no HDR10 base to fall back to) only on a TV
+/// that decodes Dolby Vision.
+fn video_plays(welcome: &Value, v: &VideoTrack) -> Result<(), String> {
+    if !plays_size(welcome, &v.codec, v.w, v.h, v.fps) {
+        return Err(format!("video {} {}x{}@{}", v.codec, v.w, v.h, step(v.fps)));
+    }
+    let c = &welcome["hw"]["play"]["video"][&v.codec];
+    if !v.profile.is_empty() {
+        if let Some(p) = c["profiles"].as_array() {
+            if !p.is_empty() && !p.iter().any(|x| x.as_str() == Some(&v.profile)) {
+                return Err(format!("profile {} of {}", v.profile, v.codec));
+            }
+        }
+    }
+    if v.bits > 8 && c.is_object() && c["10bit"] != true {
+        return Err(format!("{} bits of {}", v.bits, v.codec));
+    }
+    if v.bits > 10 {
+        return Err(format!("{} bits", v.bits));
+    }
+    if v.hdr == "dv5" && !lists(&welcome["decoders"], "video/dolby-vision") {
+        return Err("Dolby Vision 5".into());
+    }
+    Ok(())
+}
+
+fn lists(v: &Value, s: &str) -> bool {
+    v.as_array()
+        .is_some_and(|a| a.iter().any(|x| x.as_str() == Some(s)))
+}
+
+/// The sound format plays here: hw.play.audio lists it, or (an older receiver) hw.audio does; a receiver with
+/// neither plays AAC and MP3, as every Android does.
+pub fn sound_plays(welcome: &Value, codec: &str) -> bool {
+    match welcome["hw"]["play"]["audio"].as_object() {
+        // As the typed welcome reads it: an entry whose way is not one of the protocol's is none.
+        Some(m) => m
+            .get(codec)
+            .and_then(|e| e["by"].as_str())
+            .is_some_and(|b| crate::msg::PLAY_SOUND_BY.contains(&b)),
+        None if welcome["hw"]["audio"].is_array() => lists(&welcome["hw"]["audio"], codec),
+        None => codec == AAC || codec == "audio/mpeg",
+    }
+}
+
+/// The receiver's player takes the container: `media_types` lists it (an older receiver without the list takes
+/// MP4).
+fn container_plays(welcome: &Value, container: &str) -> bool {
+    match welcome["media_types"].as_array() {
+        Some(_) => lists(&welcome["media_types"], container),
+        None => container == "video/mp4",
+    }
+}
+
+fn size_of(s: &str) -> Option<(u32, u32)> {
+    let s = s.split('@').next()?;
+    let (w, h) = s.split_once('x')?;
+    Some((w.parse().ok()?, h.parse().ok()?))
+}
+
+/// The screen a re-encoded picture is sized for: the mode the TV shows (`hw.display.output`), else the size it
+/// draws at (`current`), else 1920x1080.
+fn screen(welcome: &Value) -> (u32, u32) {
+    let d = &welcome["hw"]["display"];
+    d["output"]
+        .as_str()
+        .and_then(size_of)
+        .or_else(|| d["current"].as_str().and_then(size_of))
+        .map(|(w, h)| (w.max(h), w.min(h)))
+        .unwrap_or((1920, 1080))
+}
+
+/// `w`x`h` scaled down (never up) to fit `long`x`short` in its own shape, even sides.
+fn fit(w: u32, h: u32, long: u32, short: u32) -> (u32, u32) {
+    let (sl, ss) = (w.max(h) as u64, w.min(h) as u64);
+    let (bl, bs) = (long as u64, short as u64);
+    let (nl, ns) = if sl <= bl && ss <= bs {
+        (sl, ss)
+    } else if sl * bs >= ss * bl {
+        (bl, ss * bl / sl)
+    } else {
+        (sl * bs / ss, bs)
+    };
+    let even = |x: u64| (x as u32).max(2) & !1;
+    if w >= h {
+        (even(nl), even(ns))
+    } else {
+        (even(ns), even(nl))
+    }
+}
+
+/// Bit rate for a re-encoded picture: H.264 at 1080p30 takes 8 Mbit/s, more pixels take more, over 30 fps half as
+/// much again; HEVC needs 0.6 of that and AV1 0.5.
+fn kbps(codec: &str, w: u32, h: u32, fps: f64) -> u32 {
+    let px = (w as f64 * h as f64) / (1920.0 * 1080.0);
+    let rate = if fps > 30.5 { 1.5 } else { 1.0 };
+    let codec_k = match codec {
+        AV1 => 0.5,
+        HEVC => 0.6,
+        _ => 1.0,
+    };
+    ((8000.0 * px * rate * codec_k) as u32).clamp(1500, 40000) / 100 * 100
+}
+
+/// The re-encoded picture: for each codec this sender encodes in hardware (AV1, HEVC, H.264), the biggest size, no
+/// bigger than the source and the TV's screen, that the TV's decoder plays at the source's rate, stepping down the
+/// ladder; at the smallest a rate over 30 halves. The biggest picture wins, then the codec order. 10 bits and HDR
+/// only when the source has them, the decoder says 10bit, the screen shows that HDR and the encoder does 10 bits of
+/// the codec; else SDR, tone-mapped from HDR. A hardware encoder goes before the processor's H.264 (at most
+/// 1920x1080) whatever the size; with nothing that fits, H.264 720p.
+fn video_out(welcome: &Value, v: &VideoTrack, enc: &Encoders, avoid: Option<&str>) -> VideoOut {
+    let (sl, ss) = screen(welcome);
+    let start = fit(v.w.max(2), v.h.max(2), sl, ss);
+    let src_fps = if v.fps > 0.0 { v.fps } else { 30.0 };
+    let mut best: Option<((bool, u64, usize), VideoOut)> = None;
+    for (rank, codec) in ENCODE_ORDER.iter().enumerate() {
+        let hw = enc.hw.contains(codec);
+        if !(hw || *codec == AVC) || avoid == Some(*codec) {
+            continue;
+        }
+        let mut sizes = vec![start];
+        for (lw, lh) in LADDER {
+            let f = fit(start.0, start.1, lw, lh);
+            if f.0 * f.1 < start.0 * start.1 && !sizes.contains(&f) {
+                sizes.push(f);
+            }
+        }
+        let mut found = None;
+        'size: for fps in [src_fps, if src_fps > 30.5 { src_fps / 2.0 } else { 0.0 }] {
+            if fps <= 0.0 {
+                continue;
+            }
+            for (w, h) in &sizes {
+                if plays_size(welcome, codec, *w, *h, fps) {
+                    found = Some((*w, *h, fps));
+                    break 'size;
+                }
+            }
+        }
+        // H.264 on the processor: at most 1920x1080, as luchd's mirror never raises it.
+        let found = match found {
+            Some((w, h, f)) if !hw => {
+                let (w, h) = fit(w, h, 1920, 1080);
+                Some((w, h, f))
+            }
+            f => f,
+        };
+        let Some((w, h, fps)) = found else { continue };
+        let c = &welcome["hw"]["play"]["video"][*codec];
+        let shows = !v.hdr.is_empty()
+            && v.hdr != "dv5"
+            && lists(&welcome["hw"]["display"]["hdr"], hdr_shown(&v.hdr));
+        let ten = v.bits > 8 && c["10bit"] == true && enc.ten_bit.contains(codec) && hw;
+        let bits = if ten && (shows || v.hdr.is_empty()) {
+            10
+        } else {
+            8
+        };
+        let out = VideoOut {
+            codec: codec.to_string(),
+            w,
+            h,
+            fps: (fps * 1000.0).round() / 1000.0,
+            bits,
+            tone_map: !v.hdr.is_empty() && bits == 8,
+            kbps: kbps(codec, w, h, fps),
+        };
+        // A hardware encoder first, then the biggest picture, then the codec order.
+        let key = (hw, w as u64 * h as u64, ENCODE_ORDER.len() - rank);
+        if best.as_ref().is_none_or(|(k, _)| key > *k) {
+            best = Some((key, out));
+        }
+    }
+    best.map(|b| b.1).unwrap_or_else(|| {
+        let (w, h) = fit(start.0, start.1, 1280, 720);
+        VideoOut {
+            codec: AVC.into(),
+            w,
+            h,
+            fps: src_fps.min(30.0),
+            bits: 8,
+            tone_map: !v.hdr.is_empty(),
+            kbps: kbps(AVC, w, h, 30.0),
+        }
+    })
+}
+
+/// The name display.hdr gives the transfer a source's HDR is in.
+fn hdr_shown(hdr: &str) -> &str {
+    match hdr {
+        "hlg" => "hlg",
+        "dv8" => "hdr10",
+        h => h,
+    }
+}
+
+/// The converted sound: AC-3 5.1 for a TV that plays AC-3 and a source of more than two channels, else AAC stereo.
+fn sound_out(welcome: &Value, a: &SoundTrack) -> SoundOut {
+    if a.ch > 2 && sound_plays(welcome, AC3) {
+        SoundOut {
+            codec: AC3.into(),
+            ch: 6,
+            kbps: 640,
+        }
+    } else {
+        SoundOut {
+            codec: AAC.into(),
+            ch: 2,
+            kbps: 192,
+        }
+    }
+}
+
+/// The plan for `probe` on the receiver of `welcome`, playing sound track `track` (0 the first).
+pub fn plan(welcome: &Value, probe: &Probe, track: usize, enc: &Encoders) -> Plan {
+    plan_inner(welcome, probe, track, enc, None)
+}
+
+/// The plan after the receiver said it cannot decode `failed` (its `format.codec`): the picture re-encoded, in
+/// another codec than the one that failed where one fits.
+pub fn plan_after_failure(
+    welcome: &Value,
+    probe: &Probe,
+    track: usize,
+    enc: &Encoders,
+    failed: &str,
+) -> Plan {
+    plan_inner(welcome, probe, track, enc, Some(failed))
+}
+
+fn plan_inner(
+    welcome: &Value,
+    probe: &Probe,
+    track: usize,
+    enc: &Encoders,
+    failed: Option<&str>,
+) -> Plan {
+    let mut why = Vec::new();
+    let container_ok = container_plays(welcome, &probe.container);
+    if !container_ok {
+        why.push(format!("container {}", probe.container));
+    }
+    let video_ok = match &probe.v {
+        None => true,
+        Some(_) if failed.is_some() => {
+            why.push(format!("cannot decode {}", failed.unwrap_or_default()));
+            false
+        }
+        Some(v) => match video_plays(welcome, v) {
+            Ok(()) => true,
+            Err(e) => {
+                why.push(e);
+                false
+            }
+        },
+    };
+    let a = probe.a.get(track).or(probe.a.first());
+    let sound_ok = a.is_none_or(|a| sound_plays(welcome, &a.codec));
+    if let (false, Some(a)) = (sound_ok, a) {
+        why.push(format!("sound {}", a.codec));
+    }
+    // A conversion goes out as HLS: a receiver whose player does not list it (or that lists nothing, as before
+    // media_types) gets the file as it is, as it did before conversions.
+    if (container_ok && video_ok && sound_ok) || !lists(&welcome["media_types"], HLS) {
+        if !container_ok || !video_ok || !sound_ok {
+            why.push("no HLS to convert to".into());
+        }
+        return Plan {
+            way: Way::Direct,
+            video: None,
+            sound: None,
+            why,
+        };
+    }
+    // Leaving the container: what fMP4 does not carry is converted too.
+    let video_ok = video_ok
+        && probe
+            .v
+            .as_ref()
+            .is_none_or(|v| MP4_VIDEO.contains(&v.codec.as_str()));
+    let sound_ok = sound_ok && a.is_none_or(|a| MP4_SOUND.contains(&a.codec.as_str()));
+    let sound = (!sound_ok)
+        .then(|| a.map(|a| sound_out(welcome, a)))
+        .flatten();
+    let video = match &probe.v {
+        Some(v) if !video_ok => Some(video_out(welcome, v, enc, failed)),
+        _ => None,
+    };
+    let way = if video.is_some() {
+        Way::Video
+    } else if sound.is_some() {
+        Way::Sound
+    } else {
+        Way::Remux
+    };
+    Plan {
+        way,
+        video,
+        sound,
+        why,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn tv_4k() -> Value {
+        json!({"media_types": ["video/mp4", "video/x-matroska", "video/webm", HLS],
+          "decoders": [AVC, HEVC],
+          "hw": {"audio": ["audio/opus", "audio/pcm", AAC, AC3],
+            "display": {"current": "1920x1080@60", "output": "3840x2160@60", "hdr": ["hdr10"]},
+            "play": {"v": 1, "video": {
+              AVC: {"decoder": "a", "hw": true, "max": "4096x2160", "max_fps": 30,
+                    "fps": {"2160": 30, "1440": 60, "1080": 60, "720": 60, "480": 60}, "profiles": ["baseline", "main", "high"]},
+              HEVC: {"decoder": "h", "hw": true, "max": "3840x2160", "max_fps": 60, "10bit": true,
+                     "fps": {"2160": 60, "1440": 60, "1080": 60, "720": 60, "480": 60}, "profiles": ["main", "main10"]}},
+              "audio": {AAC: {"by": "decoder"}, AC3: {"by": "passthrough"}}}}})
+    }
+
+    fn probe(container: &str, codec: &str, w: u32, h: u32, sound: &str) -> Probe {
+        Probe {
+            container: container.into(),
+            dur: 60.0,
+            v: Some(VideoTrack {
+                codec: codec.into(),
+                profile: String::new(),
+                bits: 8,
+                w,
+                h,
+                fps: 23.976,
+                hdr: String::new(),
+            }),
+            a: vec![SoundTrack {
+                codec: sound.into(),
+                ch: 6,
+            }],
+        }
+    }
+
+    const ENC: Encoders = Encoders {
+        hw: &[HEVC, AVC],
+        ten_bit: &[HEVC],
+    };
+
+    #[test]
+    fn plays_as_it_is() {
+        let p = plan(
+            &tv_4k(),
+            &probe("video/x-matroska", HEVC, 3840, 2160, AC3),
+            0,
+            &ENC,
+        );
+        assert_eq!(p.way, Way::Direct, "{:?}", p.why);
+    }
+
+    #[test]
+    fn container_only() {
+        let p = plan(
+            &tv_4k(),
+            &probe("video/x-msvideo", AVC, 1280, 720, AC3),
+            0,
+            &ENC,
+        );
+        assert_eq!((p.way, p.video, p.sound), (Way::Remux, None, None));
+    }
+
+    #[test]
+    fn dts_becomes_ac3_with_the_picture_copied() {
+        let p = plan(
+            &tv_4k(),
+            &probe("video/x-matroska", HEVC, 1920, 1080, "audio/vnd.dts"),
+            0,
+            &ENC,
+        );
+        assert_eq!(p.way, Way::Sound);
+        assert_eq!(p.sound.unwrap().codec, AC3);
+        assert_eq!(p.why, ["sound audio/vnd.dts"]);
+    }
+
+    #[test]
+    fn vp9_on_a_tv_without_it_is_hevc_at_the_screen() {
+        let mut pr = probe(
+            "video/webm",
+            "video/x-vnd.on2.vp9",
+            3840,
+            2160,
+            "audio/opus",
+        );
+        pr.v.as_mut().unwrap().fps = 60.0;
+        let p = plan(&tv_4k(), &pr, 0, &ENC);
+        assert_eq!(p.way, Way::Video);
+        let v = p.video.unwrap();
+        assert_eq!(
+            (v.codec.as_str(), v.w, v.h, v.fps),
+            (HEVC, 3840, 2160, 60.0)
+        );
+        assert_eq!(
+            p.sound.unwrap().codec,
+            AC3,
+            "Opus 5.1 is not listed by this TV: AC-3, which it passes through"
+        );
+    }
+
+    #[test]
+    fn size_ladder_and_rate_halving() {
+        // A TV whose only decoder is H.264 up to 1080p30.
+        let w = json!({"media_types": [HLS, "video/mp4"], "hw": {"play": {"video": {AVC: {"decoder": "a",
+            "hw": true, "max": "1920x1080", "max_fps": 30, "fps": {"1080": 30, "720": 60, "480": 60}}}}}});
+        let mut pr = probe("video/mp4", HEVC, 3840, 2160, AAC);
+        pr.v.as_mut().unwrap().fps = 60.0;
+        let v = plan(&w, &pr, 0, &ENC).video.unwrap();
+        assert_eq!((v.codec.as_str(), v.w, v.h, v.fps), (AVC, 1280, 720, 60.0));
+    }
+
+    #[test]
+    fn hdr_kept_only_where_shown() {
+        let mut pr = probe("video/mp4", "video/x-vnd.on2.vp9", 3840, 2160, AAC);
+        let v = pr.v.as_mut().unwrap();
+        v.bits = 10;
+        v.hdr = "hdr10".into();
+        let out = plan(&tv_4k(), &pr, 0, &ENC).video.unwrap();
+        assert_eq!((out.bits, out.tone_map), (10, false));
+        let mut sdr = tv_4k();
+        sdr["hw"]["display"]["hdr"] = json!([]);
+        let out = plan(&sdr, &pr, 0, &ENC).video.unwrap();
+        assert_eq!((out.bits, out.tone_map), (8, true));
+    }
+
+    #[test]
+    fn hi10p_is_re_encoded() {
+        let mut pr = probe("video/x-matroska", AVC, 1920, 1080, AAC);
+        pr.v.as_mut().unwrap().profile = "high10".into();
+        pr.v.as_mut().unwrap().bits = 10;
+        let p = plan(&tv_4k(), &pr, 0, &ENC);
+        assert_eq!(p.way, Way::Video);
+        assert_eq!(p.video.unwrap().codec, HEVC);
+    }
+
+    #[test]
+    fn after_a_failure_another_codec() {
+        let pr = probe("video/mp4", HEVC, 3840, 2160, AAC);
+        let p = plan_after_failure(&tv_4k(), &pr, 0, &ENC, HEVC);
+        assert_eq!(p.way, Way::Video);
+        assert_eq!(p.video.unwrap().codec, AVC);
+    }
+
+    #[test]
+    fn older_receiver_without_play() {
+        let w = json!({"decoders": [AVC], "max": "1920x1080", "media_types": ["video/mp4", HLS]});
+        assert_eq!(
+            plan(&w, &probe("video/mp4", AVC, 1920, 1080, AAC), 0, &ENC).way,
+            Way::Direct,
+            "no hw.audio: AAC plays on every Android"
+        );
+        assert_eq!(
+            plan(&w, &probe("video/mp4", AVC, 1920, 1080, AC3), 0, &ENC).way,
+            Way::Sound
+        );
+        let w = json!({"decoders": [AVC], "max": "1920x1080", "hw": {"audio": [AAC]},
+                       "media_types": ["video/mp4", HLS]});
+        assert_eq!(
+            plan(&w, &probe("video/mp4", AVC, 1920, 1080, AAC), 0, &ENC).way,
+            Way::Direct
+        );
+        assert_eq!(
+            plan(&w, &probe("video/mp4", HEVC, 1920, 1080, AAC), 0, &ENC).way,
+            Way::Video
+        );
+    }
+
+    /// A hw.play.audio entry whose way is not the protocol's is none, as the typed welcome reads it.
+    #[test]
+    fn a_sound_way_not_the_protocols_is_none() {
+        let mut tv = tv_4k();
+        tv["hw"]["play"]["audio"]["audio/vnd.dts"] = json!({"by": "software"});
+        assert!(!sound_plays(&tv, "audio/vnd.dts"));
+        tv["hw"]["play"]["audio"]["audio/vnd.dts"] = json!({"by": "ext"});
+        assert!(sound_plays(&tv, "audio/vnd.dts"));
+    }
+
+    /// A receiver whose player takes no HLS (or says nothing of what it takes) gets the file as it is.
+    #[test]
+    fn no_hls_no_conversion() {
+        let w = json!({"decoders": [AVC], "max": "1920x1080"});
+        let p = plan(
+            &w,
+            &probe("video/x-matroska", HEVC, 1920, 1080, AC3),
+            0,
+            &ENC,
+        );
+        assert_eq!(p.way, Way::Direct);
+        assert_eq!(
+            p.why.last().map(String::as_str),
+            Some("no HLS to convert to")
+        );
+        let mut tv = tv_4k();
+        tv["media_types"] = json!(["video/mp4"]);
+        assert_eq!(
+            plan(
+                &tv,
+                &probe("video/mp4", "video/x-vnd.on2.vp9", 1920, 1080, AAC),
+                0,
+                &ENC
+            )
+            .way,
+            Way::Direct
+        );
+    }
+
+    #[test]
+    fn fit_keeps_shape_and_even_sides() {
+        assert_eq!(fit(3840, 1600, 1920, 1080), (1920, 800));
+        assert_eq!(
+            fit(1080, 1920, 1280, 720),
+            (720, 1280),
+            "the box is long x short"
+        );
+        assert_eq!(fit(640, 360, 1920, 1080), (640, 360));
+        assert_eq!(class(1920, 800), Some("1080"));
+        assert_eq!(class(7680, 4320), None);
+        assert_eq!(step(23.976), 24);
+        assert_eq!(step(59.94), 60);
+    }
+}

@@ -178,6 +178,11 @@ fn node_is_nvidia(node: &str) -> bool {
     std::fs::read_link(link).is_ok_and(|l| nvidia_driver(&l))
 }
 
+/// Whether the GPU at `node` encodes by NVENC (kms_encoders found no VA-API encoder there and NVENC opened).
+pub fn nvenc_on(node: &str) -> bool {
+    nvenc_nodes().lock().unwrap().contains(node)
+}
+
 /// The render nodes whose GPU codecs luch-kms encodes with NVENC (kms_encoders found no VA-API encoder there).
 fn nvenc_nodes() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
     static NODES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =

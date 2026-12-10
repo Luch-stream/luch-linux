@@ -267,6 +267,49 @@ pub struct Play {
         deserialize_with = "play_video"
     )]
     pub video: Option<BTreeMap<String, PlayCodec>>,
+    /// Per sound MIME type, how cast media's sound in it plays; one missing does not play (a sender converts it).
+    /// Absent from an older receiver: `hw.audio`'s list.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "play_audio"
+    )]
+    pub audio: Option<BTreeMap<String, PlaySound>>,
+}
+
+/// How one sound format plays (`hw.play.audio[mime]`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PlaySound {
+    /// "decoder" (the system's), "ext" (the receiver's own, FFmpeg) or "passthrough" (as it is, over HDMI).
+    #[serde(deserialize_with = "play_sound_by")]
+    pub by: String,
+}
+
+/// The ways a sound format plays.
+pub const PLAY_SOUND_BY: [&str; 3] = ["decoder", "ext", "passthrough"];
+
+/// A sound MIME type as common.json's audioMime has it.
+pub fn is_audio_mime(s: &str) -> bool {
+    s.strip_prefix("audio/").is_some_and(|r| {
+        !r.is_empty()
+            && r.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"+.-".contains(&b))
+    })
+}
+
+fn play_sound_by<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let s = String::deserialize(d)?;
+    if PLAY_SOUND_BY.contains(&s.as_str()) {
+        Ok(s)
+    } else {
+        Err(serde::de::Error::custom("not a way a sound plays"))
+    }
+}
+
+fn play_audio<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<Option<BTreeMap<String, PlaySound>>, D::Error> {
+    Ok(lenient_map::<D, PlaySound>(d)?
+        .map(|m| m.into_iter().filter(|(k, _)| is_audio_mime(k)).collect()))
 }
 
 /// The sizes `hw.play` gives rates for, by their short side.

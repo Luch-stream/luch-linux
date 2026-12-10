@@ -348,6 +348,30 @@ fn play_and_format_read_leniently() {
     schema::assert_valid("error", &e.to_value());
 }
 
+/// hw.play.audio reads entry by entry: a way not named, a name that is no sound MIME type or a value that is no
+/// object is left out, the rest kept.
+#[test]
+fn play_audio_reads_leniently() {
+    let w = Welcome::read(&json!({"hw": {"play": {"v": 1, "audio": {
+        "audio/ac3": {"by": "passthrough"}, "audio/vnd.dts": {"by": "ext"}, "audio/mp4a-latm": {"by": "decoder"},
+        "audio/true-hd": {"by": "software"}, "video/avc": {"by": "decoder"}, "audio/flac": "decoder",
+        "audio/opus": {}}}}}));
+    let audio = w.hw.unwrap().play.unwrap().audio.unwrap();
+    assert_eq!(
+        audio
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.by.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("audio/ac3", "passthrough"),
+            ("audio/mp4a-latm", "decoder"),
+            ("audio/vnd.dts", "ext")
+        ]
+    );
+    let none = Welcome::read(&json!({"hw": {"play": {"v": 1, "audio": []}}}));
+    assert_eq!(none.hw.unwrap().play.unwrap().audio, None);
+}
+
 /// The wrong hw.play, error format and chromaticities of protocol/invalid read as something valid: what these
 /// types read writes back as the schema has it. (The older fields keep the crate's rule of reading a value of the
 /// right type as it is: `"rotation": 45` reads as 45.)
@@ -450,6 +474,7 @@ fn every_field() -> Welcome {
                     )]
                     .into(),
                 ),
+                audio: Some([("audio/vnd.dts".to_string(), PlaySound { by: "ext".into() })].into()),
             }),
             display: Some(Display {
                 kind: Some("tv".into()),

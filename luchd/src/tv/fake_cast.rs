@@ -72,6 +72,11 @@ pub struct Tv {
     pub pings_from_sender: u32,
     /// Every LOAD's contentId, in order.
     pub loads: Vec<String>,
+    /// The last LOAD's media as it came, and the Content-Type its link answered with.
+    pub load: Value,
+    pub fetched_type: String,
+    /// Set: a LOAD is answered as already over, IDLE with this reason (a receiver that cannot play it).
+    pub load_ends: Option<&'static str>,
     /// What is loaded is a picture (streamType NONE): it stays on the screen, no time passes.
     still: bool,
     /// A status to push to the sender now (the TV's remote, the end of the video).
@@ -380,6 +385,18 @@ async fn media(ty: &str, id: u64, v: &Value, tv: &Mutex<Tv>) -> Option<Value> {
             .send()
             .await;
         let fetched = video.as_ref().is_ok_and(|r| r.status().is_success());
+        let ctype = video
+            .as_ref()
+            .ok()
+            .and_then(|r| {
+                r.headers()
+                    .get("content-type")?
+                    .to_str()
+                    .ok()
+                    .map(String::from)
+            })
+            .unwrap_or_default();
+        drop(video);
         if !ok_stream || !fetched || v["media"]["contentType"].as_str().is_none() {
             return Some(json!({"type": "LOAD_FAILED", "requestId": id}));
         }
@@ -426,6 +443,8 @@ async fn media(ty: &str, id: u64, v: &Value, tv: &Mutex<Tv>) -> Option<Value> {
             t.push = Some(was);
         }
         t.loads.push(url.clone());
+        t.load = v["media"].clone();
+        t.fetched_type = ctype;
         t.still = v["media"]["streamType"] == "NONE";
         t.tracks = tracks;
         t.media_session += 1;
@@ -437,7 +456,11 @@ async fn media(ty: &str, id: u64, v: &Value, tv: &Mutex<Tv>) -> Option<Value> {
             .as_array()
             .map(|a| a.iter().filter_map(Value::as_u64).collect())
             .unwrap_or_default();
-        if v["autoplay"].as_bool().unwrap_or(true) {
+        if let Some(r) = t.load_ends {
+            t.state = "IDLE";
+            t.idle_reason = Some(r);
+            t.since = None;
+        } else if v["autoplay"].as_bool().unwrap_or(true) {
             t.state = "PLAYING";
             t.since = Some(Instant::now());
         } else {

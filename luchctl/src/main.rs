@@ -179,7 +179,9 @@ const USAGE: &str = "usage: luchctl [--pick] [list | levels | refresh | find [au
        ways: how luchd reaches a TV (Luch, Google Cast, DLNA...), what each way is and why to pick it; list shows them
        in WAY, the one in use first, and what it can in CAN; cast --way picks another one than luchd would
        mirror audio: this computer's sound only, the TV as a speaker showing what plays (its remote's keys control
-       the player here); also to an AirPlay speaker, TV, Apple TV or Mac (kind airplay; `volume` and `stop` too);
+       the player here); also to an AirPlay speaker, TV, Apple TV or Mac (kind airplay; `volume` and `stop` too),
+       a Google Cast speaker or speaker group, or a DLNA renderer (a live stream they play seconds behind: CAN
+       says ~3s; `volume` and `stop` too);
        mirror to an Apple TV or an AirPlay 2 TV (LG, Samsung, Sony, Vizio, a Mac) shows the screen there with its
        sound (LUCH_AIRPLAY_LATENCY=low|normal|wireless|ms); cast plays a file or link on it (the TV fetches it)
        cast also takes PDF, office files, text and code (others through LibreOffice)

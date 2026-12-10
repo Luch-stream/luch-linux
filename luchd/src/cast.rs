@@ -53,6 +53,11 @@ pub enum Item {
         headers: Vec<(String, String)>,
         through: Option<String>,
     },
+    /// This computer's sound as it is captured (tv/live.rs): each fetch gets it from then on, without an end.
+    Live(Arc<crate::tv::live::Live>),
+    /// A file converted for the TV (conv.rs): our link's path after the token is `index.m3u8`, `init.mp4` or a
+    /// piece, `<n>.m4s`.
+    Conv(std::sync::Arc<crate::conv::Job>),
 }
 
 #[derive(Clone, Debug)]
@@ -135,6 +140,13 @@ impl Server {
                 return t.clone();
             }
         }
+        // A TV plays one conversion at a time: a new one ends the one before (its thread, encoder and pieces).
+        if matches!(item, Item::Conv(_)) {
+            self.shared
+                .lock()
+                .unwrap()
+                .retain(|_, e| !(matches!(e.item, Item::Conv(_)) && e.client == client));
+        }
         let token = uuid::Uuid::new_v4().simple().to_string();
         self.shared.lock().unwrap().insert(
             token.clone(),
@@ -190,6 +202,8 @@ impl Server {
                     .map_err(|e| e.to_string())
             }
             Item::RelayFolder { .. } => Err("a folder is no picture".into()),
+            Item::Conv(_) => Err("a conversion is no picture".into()),
+            Item::Live(_) => Err("a live stream has no end to read to".into()),
         }
     }
 
@@ -224,6 +238,11 @@ impl Server {
             .lock()
             .unwrap()
             .retain(|_, e| e.client != client);
+    }
+
+    /// `token` is no longer served (a live stream that ended).
+    pub fn unshare(&self, token: &str) {
+        self.shared.lock().unwrap().remove(token);
     }
 
     /// Whether `token` is still served (a stop forgets a receiver's links).
@@ -290,6 +309,14 @@ impl Server {
                     true
                 }
                 Item::File(p) => send_file(&mut wr, p, &entry.mime, &req, &extra).await?,
+                Item::Live(l) => send_live(&mut wr, l, &req).await?,
+                Item::Conv(job) => {
+                    let rest = req.path.trim_start_matches('/');
+                    let rest = rest.split_once('/').map(|(_, r)| r).unwrap_or("");
+                    let rest = rest.split('?').next().unwrap_or("");
+                    send_converted(&mut wr, job.clone(), rest, &req, &extra).await?;
+                    true
+                }
                 Item::Relay {
                     url,
                     headers,
@@ -455,6 +482,60 @@ impl Server {
         }
         Ok(!chunked)
     }
+}
+
+/// A live stream (tv/live.rs): its type and DLNA's live headers, no length, then the sound from now on until the
+/// fetch goes away or the stream ends. A request for a later byte than the first is answered 416: nothing of it is
+/// kept. The connection ends with it.
+async fn send_live(
+    wr: &mut tokio::net::tcp::OwnedWriteHalf,
+    live: &Arc<crate::tv::live::Live>,
+    req: &Request,
+) -> io::Result<bool> {
+    // The stream is over: nothing to send (the token goes with it).
+    let Some(mut l) = live.listen() else {
+        respond(wr, 404, &[], b"").await?;
+        return Ok(false);
+    };
+    let from_start = req.range.as_deref().is_none_or(|r| {
+        r.trim()
+            .strip_prefix("bytes=")
+            .is_some_and(|x| x.trim().starts_with("0-"))
+    });
+    if !from_start {
+        respond(wr, 416, &[("Content-Range", "bytes */*")], b"").await?;
+        return Ok(false);
+    }
+    let mut head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nCache-Control: no-cache, no-store\r\nAccept-Ranges: none\r\n\
+         Connection: close\r\n",
+        live.format.mime
+    );
+    if req.dlna_features {
+        head.push_str(&format!(
+            "contentFeatures.dlna.org: {}\r\n",
+            live.format.dlna_features()
+        ));
+    }
+    head.push_str(&format!(
+        "transferMode.dlna.org: {}\r\n",
+        req.transfer_mode.as_deref().unwrap_or("Streaming")
+    ));
+    if req.origin {
+        head.push_str("Access-Control-Allow-Origin: *\r\n");
+    }
+    head.push_str("\r\n");
+    wr.write_all(head.as_bytes()).await?;
+    if req.head {
+        return Ok(false);
+    }
+    if !l.head.is_empty() {
+        wr.write_all(&l.head).await?;
+    }
+    while let Some(b) = l.next().await {
+        wr.write_all(&b).await?;
+    }
+    Ok(false)
 }
 
 /// How a relayed link is fetched: with the page's headers, by luchd or through the browser's gateway.
@@ -649,6 +730,63 @@ async fn respond<W: tokio::io::AsyncWrite + Unpin>(
     head.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
     wr.write_all(head.as_bytes()).await?;
     wr.write_all(body).await
+}
+
+/// One thing of a conversion: its playlist, its init piece or a piece, made first if need be (conv.rs).
+async fn send_converted(
+    wr: &mut tokio::net::tcp::OwnedWriteHalf,
+    job: std::sync::Arc<crate::conv::Job>,
+    what: &str,
+    req: &Request,
+    extra: &[(String, String)],
+) -> io::Result<()> {
+    let mut h: Vec<(&str, &str)> = extra
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let body: Result<(std::sync::Arc<Vec<u8>>, &str), String> = if what == "index.m3u8" {
+        Ok((
+            std::sync::Arc::new(job.playlist().into_bytes()),
+            crate::conv::HLS_MIME,
+        ))
+    } else {
+        let piece = what
+            .strip_suffix(".m4s")
+            .and_then(|n| n.parse::<usize>().ok());
+        let init = what == "init.mp4";
+        let mime = if init {
+            "video/mp4"
+        } else {
+            "video/iso.segment"
+        };
+        if !init && piece.is_none_or(|i| i >= job.pieces()) {
+            return respond(wr, 404, &h, b"").await;
+        }
+        if req.head {
+            // Asking what it is makes nothing.
+            h.push(("Content-Type", mime));
+            return respond(wr, 200, &h, b"").await;
+        }
+        let got = tokio::task::spawn_blocking(move || match piece {
+            Some(i) => job.piece(i, crate::conv::WAIT),
+            None => job.init(crate::conv::WAIT),
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+        got.map(|b| (b, mime))
+    };
+    match body {
+        // A piece past the source's real end (its length was told longer than it is) has nothing in it.
+        Ok((b, _)) if b.is_empty() => respond(wr, 404, &h, b"").await,
+        Ok((b, mime)) => {
+            h.push(("Content-Type", mime));
+            respond(wr, 200, &h, if req.head { b"" } else { &b }).await
+        }
+        Err(e) => {
+            eprintln!("[luchd] conversion: {what}: {e}");
+            respond(wr, 503, &h, b"").await
+        }
+    }
 }
 
 /// `bytes=a-b`, `bytes=a-` or `bytes=-n` of a file `size` long: the first and last byte, or None if unsatisfiable.
@@ -1424,6 +1562,74 @@ mod tests {
         let p = dir.join(name);
         std::fs::write(&p, data).unwrap();
         p
+    }
+
+    /// A live stream: its type and DLNA's live headers without a length, the sound from the fetch on, a later byte
+    /// refused, and its end ends the fetch (EOF) and every later one.
+    #[tokio::test]
+    async fn a_live_stream_flows_until_it_ends() {
+        use crate::mirror::MediaSink;
+        use crate::tv::live::{Format, Kind, Live};
+        use tokio::io::AsyncReadExt;
+        let (srv, addr) = server().await;
+        let live = Live::new(Format::of(Kind::L16)).unwrap();
+        let token = srv.share(Item::Live(live.clone()), addr.ip(), &live.format.mime);
+        let (code, _, _) = get(addr, &format!("/{token}/sound.pcm"), Some("bytes=100-")).await;
+        assert_eq!(code, 416);
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(
+            format!(
+                "GET /{token}/sound.pcm HTTP/1.1\r\nHost: x\r\ngetcontentFeatures.dlna.org: 1\r\n\
+                     transferMode.dlna.org: Streaming\r\nRange: bytes=0-\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        // The answer's head, then the sound sent after it.
+        let mut got = Vec::new();
+        let mut buf = [0u8; 4096];
+        while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = s.read(&mut buf).await.unwrap();
+            got.extend_from_slice(&buf[..n]);
+        }
+        let head = String::from_utf8_lossy(&got).to_string();
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert!(
+            head.contains("Content-Type: audio/L16;rate=48000;channels=2"),
+            "{head}"
+        );
+        assert!(
+            head.contains("contentFeatures.dlna.org: DLNA.ORG_PN=LPCM;DLNA.ORG_OP=00"),
+            "{head}"
+        );
+        assert!(head.contains("transferMode.dlna.org: Streaming"), "{head}");
+        assert!(
+            !head.to_ascii_lowercase().contains("content-length"),
+            "{head}"
+        );
+        let mut body = Vec::new();
+        for _ in 0..200 {
+            live.audio(&[1, 2, 3, 4], 0);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            if let Ok(Ok(n)) =
+                tokio::time::timeout(Duration::from_millis(5), s.read(&mut buf)).await
+            {
+                body.extend_from_slice(&buf[..n]);
+            }
+            if body.len() >= 8 {
+                break;
+            }
+        }
+        assert!(body.starts_with(&[2, 1, 4, 3]), "big-endian: {body:?}");
+        live.end();
+        srv.unshare(&token);
+        let rest = tokio::time::timeout(Duration::from_secs(2), s.read_to_end(&mut body))
+            .await
+            .expect("the fetch ends with the stream");
+        assert!(rest.is_ok());
+        assert_eq!(live.stats()["listeners"], 0);
+        assert!(!srv.has(&token));
     }
 
     #[test]

@@ -83,7 +83,7 @@ a TV and a speaker group: two rows). The best way names the row and is used:
 | 1 | **Luch** | **Luch** (15-40 ms) | **Luch** |
 | 2 | **Google Cast** | **Cast Streaming** (~130-250 ms at a 100 ms delay) | Google Cast (Cast Streaming, sound only) |
 | 3 | **AirPlay** (play queue, `/play`) | **Miracast** (MS-MICE, then Wi-Fi Direct; ~100-250 ms) | AirPlay |
-| 4 | **DLNA** | **AirPlay** (75-170 ms lead) | |
+| 4 | **DLNA** | **AirPlay** (75-170 ms lead) | DLNA (a live HTTP stream, seconds) |
 | 5 | Roku (planned) | the TV's browser (the web receiver, ~150-400 ms) | |
 | 6 | | DLNA's live MPEG-TS (a last resort, seconds; not built) | |
 
@@ -117,7 +117,7 @@ computer's sound alone goes Luch, Cast Streaming, then AirPlay (Miracast sends n
 
 ## What is built
 
-- Discovery: `_googlecast._tcp` through Avahi (only devices with video out), SSDP M-SEARCH at start, every minute
+- Discovery: `_googlecast._tcp` through Avahi (speakers and speaker groups too: see "Speakers" below), SSDP M-SEARCH at start, every minute
   and on `Refresh` (devices not seen for 200 s are dropped). Both join `Receivers` without changing its signature;
   `Devices` is new.
 - `luchd/src/tv/`: `castv2.rs` (the protobuf framing by hand, TLS, virtual connections, heartbeat, LAUNCH, LOAD with
@@ -127,6 +127,28 @@ computer's sound alone goes Luch, Cast Streaming, then AirPlay (Miracast sends n
 - `cast::Server`, which every TV fetches from, now also answers `getcontentFeatures.dlna.org` and
   `transferMode.dlna.org`, adds Samsung's `CaptionInfo.sec`, sends CORS to a page that asks and answers its `OPTIONS`
   preflight, and serves SubRip as WebVTT to a Chromecast.
+- Speakers (`tv/live.rs`): a Google Cast device without video out (`ca` bit 1 clear) is a speaker row
+  (`"screen": false`, can `audio` and `volume`); one whose model is `Google Cast Group` is a speaker group, announced
+  as its own `_googlecast` entry at its leader's address and on its own port: always a row of its own (`"group":
+  true`), never merged with the device it comes from. A DLNA renderer's ConnectionManager `GetProtocolInfo` is asked
+  when it is found: a renderer that plays sound and nothing to look at is a speaker row too. `Mirror(id, "audio")`:
+  - a Cast speaker plays through Cast Streaming's audio app (`85CDB22F`, about 0.3 s behind), as Chrome sends a
+    tab's sound; one without it, and every speaker group, through the Default Media Receiver: a `LIVE` LOAD of a
+    live HTTP stream of this computer's sound from `cast::Server` (AAC in ADTS frames, WAV where this build has no
+    AAC encoder), about 2-4 s behind (the receiver buffers before it plays);
+  - a DLNA renderer gets the same live stream by SetAVTransportURI, in the first format it lists of LPCM
+    (`audio/L16;rate=48000;channels=2`, DLNA's mandatory audio format, no encoding), WAV, AAC/ADTS (by its own MIME
+    spelling); a renderer that lists only MP3 is told so (there is no MP3 encoder in luchd). DIDL `res` with the DLNA
+    profile, `OP=00`, streaming transfer; the HTTP answer has no length, no ranges (a later byte is 416). About 1-5 s
+    behind, by renderer.
+
+  `Devices` gives `sound_ms` (on the row and on each way) where the sound alone plays seconds late, and the menus
+  say it ("Play this computer's sound (about 3 s behind)"); speakers are listed after the TVs under "Speakers".
+  `SetVolume` is the speaker's own volume (Cast receiver volume, RenderingControl). Every fetch gets the sound from
+  the moment it connects; one that falls behind loses what it missed (about 2.5 s kept) rather than drift further.
+  Several speakers at once: each row is its own `Mirror` (each its own capture and stream; their delays differ, they
+  are not in step). One stream to several DLNA renderers in step is not possible over plain UPnP AV (no shared
+  clock); a Cast speaker group is how Cast plays in step.
 - AirPlay: `_airplay._tcp` and `_raop._tcp`; this computer's sound with `Mirror(id, "audio")`, alone or in groups
   (of AirPlay devices only too); its screen with `Mirror(id, <source>)` on Apple TVs and AirPlay 2 TVs; links with
   `Cast` (the play queue, `/play`, `/photo`) ([airplay.md](airplay.md)).

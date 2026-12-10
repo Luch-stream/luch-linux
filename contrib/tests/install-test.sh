@@ -3,7 +3,8 @@
 #
 #     docker run --rm -v "$PWD/dist:/dist:ro" -v "$PWD/contrib/tests:/t:ro" fedora:43 sh /t/install-test.sh
 #
-# /dist holds a release as CI makes it: luch-linux-<tag>-x86_64.tar.gz, its .sha256 and install.sh. Run as root:
+# /dist holds a release as CI makes it: luch-linux-<tag>-<arch>.tar.gz for this machine's uname -m, its .sha256 and
+# install.sh. Run as root:
 # it adds a user with sudo, serves /dist as a release on 127.0.0.1, installs as that user through the one line
 # (curl | sh), checks every program finds its libraries and GStreamer plugins, opens the window under Xvfb, starts
 # luchd on a session bus, then
@@ -12,6 +13,7 @@
 set -eu
 DIST=${DIST:-/dist}
 U=grandma
+ARCH=$(uname -m)
 say() { printf '\n=== %s\n' "$*"; }
 
 say "tools for the test (not Luch's dependencies: install.sh brings those)"
@@ -34,9 +36,9 @@ if [ "$ID" = altlinux ]; then
     control sudo public 2>/dev/null || :
 fi
 
-tar_=$(ls "$DIST"/luch-linux-*-x86_64.tar.gz | head -1)
+tar_=$(ls "$DIST"/luch-linux-*-$ARCH.tar.gz | head -1)
 name=${tar_##*/}
-tag=${name#luch-linux-}; tag=${tag%-x86_64.tar.gz}
+tag=${name#luch-linux-}; tag=${tag%-$ARCH.tar.gz}
 WEB=/srv/luch
 mkdir -p "$WEB/$tag" && cp "$DIST/$name" "$DIST/$name.sha256" "$WEB/$tag/" && cp "$DIST/install.sh" "$WEB/"
 (cd "$WEB" && python3 -m http.server 8000 --bind 127.0.0.1 >/tmp/http.log 2>&1 &)
@@ -93,16 +95,16 @@ dbus-daemon --system --fork 2>/dev/null || dbus-daemon --system --fork --nopidfi
 # The newer release: the same programs with a mark at the end of luchd, so that the update is seen to land.
 next=v99.0.0
 mkdir -p /tmp/next && tar -xzf "$DIST/$name" -C /tmp/next
-mv "/tmp/next/luch-linux-$tag-x86_64" "/tmp/next/luch-linux-$next-x86_64"
-printf 'LUCH-TEST-MARK' >>"/tmp/next/luch-linux-$next-x86_64/bin/luchd"
-echo 99.0.0 >"/tmp/next/luch-linux-$next-x86_64/VERSION"
+mv "/tmp/next/luch-linux-$tag-$ARCH" "/tmp/next/luch-linux-$next-$ARCH"
+printf 'LUCH-TEST-MARK' >>"/tmp/next/luch-linux-$next-$ARCH/bin/luchd"
+echo 99.0.0 >"/tmp/next/luch-linux-$next-$ARCH/VERSION"
 mkdir -p "$WEB/$next"
-(cd /tmp/next && tar czf "$WEB/$next/luch-linux-$next-x86_64.tar.gz" "luch-linux-$next-x86_64")
-(cd "$WEB/$next" && sha256sum "luch-linux-$next-x86_64.tar.gz" >"luch-linux-$next-x86_64.tar.gz.sha256")
+(cd /tmp/next && tar czf "$WEB/$next/luch-linux-$next-$ARCH.tar.gz" "luch-linux-$next-$ARCH")
+(cd "$WEB/$next" && sha256sum "luch-linux-$next-$ARCH.tar.gz" >"luch-linux-$next-$ARCH.tar.gz.sha256")
 cat >"$WEB/latest.json" <<EOF
 {"tag_name": "$next", "html_url": "http://127.0.0.1:8000/$next", "draft": false, "prerelease": false, "assets": [
- {"name": "luch-linux-$next-x86_64.tar.gz", "browser_download_url": "http://127.0.0.1:8000/$next/luch-linux-$next-x86_64.tar.gz"},
- {"name": "luch-linux-$next-x86_64.tar.gz.sha256", "browser_download_url": "http://127.0.0.1:8000/$next/luch-linux-$next-x86_64.tar.gz.sha256"}]}
+ {"name": "luch-linux-$next-$ARCH.tar.gz", "browser_download_url": "http://127.0.0.1:8000/$next/luch-linux-$next-$ARCH.tar.gz"},
+ {"name": "luch-linux-$next-$ARCH.tar.gz.sha256", "browser_download_url": "http://127.0.0.1:8000/$next/luch-linux-$next-$ARCH.tar.gz.sha256"}]}
 EOF
 cat >/tmp/session.sh <<'EOF'
 set -u

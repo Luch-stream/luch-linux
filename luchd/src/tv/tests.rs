@@ -300,10 +300,24 @@ fn mirroring_and_sound_take_each_tvs_best_way_in_the_ranking() {
         "airplay:d"
     );
     assert_eq!(describe(&alone[0])["screen"], false);
-    // A DLNA TV shows nothing and plays no sound alone.
+    // A DLNA TV shows nothing, and plays this computer's sound as a live stream, seconds behind.
     let dlna = group([entry(Kind::Dlna, "dlna:e", "192.168.1.54")]);
     assert!(mirror_way(&dlna[0], "dlna:e", "mirror").is_none());
-    assert!(mirror_way(&dlna[0], "dlna:e", "audio").is_none());
+    assert_eq!(
+        mirror_way(&dlna[0], "dlna:e", "audio").unwrap().id,
+        "dlna:e"
+    );
+    assert_eq!(describe(&dlna[0])["sound_ms"], crate::tv::live::DLNA_MS);
+    // A TV with Cast and DLNA plays the sound over Cast Streaming, and says no delay of seconds.
+    let both = group([
+        entry(Kind::Cast, "cast:f", "192.168.1.55"),
+        entry(Kind::Dlna, "dlna:f", "192.168.1.55"),
+    ]);
+    assert_eq!(
+        mirror_way(&both[0], "cast:f", "audio").unwrap().kind,
+        Kind::Cast
+    );
+    assert!(describe(&both[0]).get("sound_ms").is_none());
     // Links: Luch, Cast, AirPlay, then DLNA.
     let media = RANKING.iter().find(|(n, _)| *n == "media").unwrap().1;
     assert_eq!(media, [Kind::Luch, Kind::Cast, Kind::AirPlay, Kind::Dlna]);
@@ -497,9 +511,10 @@ async fn a_dlna_tv_is_found_and_plays_to_the_end() {
         assert_eq!(av.uri, m.url);
     }
     let acts = fake.actions();
+    // What it plays was asked when it was found (the format of this computer's sound for it).
     assert_eq!(
-        &acts[..3],
-        ["Stop", "SetAVTransportURI", "Play"],
+        &acts[..4],
+        ["GetProtocolInfo", "Stop", "SetAVTransportURI", "Play"],
         "{acts:?}"
     );
 
@@ -683,6 +698,59 @@ async fn a_chromecast_refuses_what_it_cannot_fetch() {
     };
     let e = play(&d, m, &reqwest::Client::new()).await.err().unwrap();
     assert!(e.contains("LOAD_FAILED"), "{e}");
+    // Nothing is left launched on it.
+    assert_eq!(fake.tv.lock().unwrap().app, None);
+}
+
+/// A speaker that cannot fetch this computer's sound (the stream ended before it had any) is not left with the
+/// receiver app launched.
+#[tokio::test]
+async fn a_speaker_that_cannot_take_the_live_stream_is_left_with_nothing_launched() {
+    let fake = FakeCast::start(60.0).await;
+    let d = cast_txt(fake.port);
+    let m = Media {
+        url: "http://127.0.0.1:9/sound.aac".into(),
+        mime: "audio/aac".into(),
+        ..Default::default()
+    };
+    let e = castv2::play_live(&d, m).await.err().unwrap();
+    assert!(e.contains("LOAD_FAILED"), "{e}");
+    assert_eq!(fake.tv.lock().unwrap().app, None);
+}
+
+/// A speaker that answers the live stream's LOAD as already over (it could not play it) is left with nothing
+/// launched either, and the session it gives is over.
+#[tokio::test]
+async fn a_speaker_that_ends_the_live_stream_at_once_is_left_with_nothing_launched() {
+    let fake = FakeCast::start(60.0).await;
+    fake.tv.lock().unwrap().load_ends = Some("ERROR");
+    let d = cast_txt(fake.port);
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let srv = cast::Server::serve(l).unwrap();
+    let stream = live::Live::new(live::Format::of(live::Kind::Wav)).unwrap();
+    let token = srv.share(
+        cast::Item::Live(stream.clone()),
+        addr.ip(),
+        &stream.format.mime,
+    );
+    let m = Media {
+        url: format!("http://{addr}/{token}/sound.wav"),
+        mime: stream.format.mime.clone(),
+        ..Default::default()
+    };
+    let pcm = stream.clone();
+    let feed = tokio::spawn(async move {
+        loop {
+            crate::mirror::MediaSink::audio(&*pcm, &[0u8; 960], 0);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    let (s, _states) = castv2::play_live(&d, m).await.unwrap();
+    feed.abort();
+    stream.end();
+    assert!(s.ended(), "the session is over");
+    assert_eq!(fake.tv.lock().unwrap().app, None);
 }
 
 /// A Cast receiver drops a sender that stays silent; a session that lasts longer than its timeout must keep
@@ -1984,4 +2052,297 @@ async fn a_dlna_tv_turns_through_an_album() {
     until(&mut rx, |v| v["blank"] == true).await;
     fake.av.lock().unwrap().uri = "http://192.0.2.9/other.mp4".into();
     assert_eq!(until(&mut rx, is("stopped")).await["reason"], "replaced");
+}
+
+// ---------- this computer's sound to speakers without Luch (tv/live.rs) ----------
+
+mod speakers {
+    use super::*;
+    use crate::tv::{
+        cast_stream::{AUDIO_APP, MIRRORING_APP},
+        live,
+    };
+
+    fn cast_speaker(port: u16, id: &str, name: &str, model: &str) -> Device {
+        let txt = crate::txt_map(&[
+            format!("id={id}").into_bytes(),
+            format!("md={model}").into_bytes(),
+            format!("fn={name}").into_bytes(),
+            b"ca=199204".to_vec(),
+        ]);
+        mdns::device("127.0.0.1", port, &txt).unwrap()
+    }
+
+    /// Speakers are rows of their own: a Cast group never joins the device it is announced from, a Cast speaker
+    /// and a DLNA renderer of sound alone say they have no screen, and how far behind they play.
+    #[test]
+    fn speakers_and_groups_are_rows_that_say_their_delay() {
+        let mut tv = cast_speaker(8009, "tv", "Living room TV", "Chromecast");
+        tv.control = Control::Cast;
+        let group_at_tv = cast_speaker(32187, "g1", "Whole house", live::CAST_GROUP_MODEL);
+        let nest = cast_speaker(8009, "n1", "Kitchen", "Google Nest Mini");
+        let mut nest_entry = Entry::from(&nest);
+        nest_entry.address = "192.168.1.90".into();
+        let rows = group([Entry::from(&tv), Entry::from(&group_at_tv), nest_entry]);
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        let by = |id: &str| rows.iter().find(|g| g.ways[0].id == id).unwrap();
+        let g = describe(by("cast:g1"));
+        assert_eq!(g["screen"], false);
+        assert_eq!(g["group"], true);
+        assert_eq!(g["can"], json!(["audio", "volume"]));
+        assert_eq!(g["sound_ms"], live::CAST_HTTP_MS);
+        assert_eq!(g["transports"][0]["sound_ms"], live::CAST_HTTP_MS);
+        let n = describe(by("cast:n1"));
+        assert_eq!(n["screen"], false);
+        assert!(n.get("group").is_none());
+        assert_eq!(n["sound_ms"], live::CAST_STREAM_MS);
+        assert!(mirror_way(by("cast:n1"), "cast:n1", "mirror").is_none());
+        assert_eq!(
+            mirror_way(by("cast:g1"), "cast:g1", "audio").unwrap().id,
+            "cast:g1"
+        );
+        let t = describe(by("cast:tv"));
+        assert!(
+            t.get("screen").is_none() && t.get("sound_ms").is_none(),
+            "{t}"
+        );
+    }
+
+    /// A renderer that does not answer GetProtocolInfo this time stays the speaker it said it was; a Cast speaker
+    /// that refused Cast Streaming says the live stream's delay from then on.
+    #[test]
+    fn what_a_speaker_said_is_kept() {
+        let tvs = Tvs::new();
+        let speaker = |sink: Vec<String>| Device {
+            id: "dlna:kept".into(),
+            kind: Kind::Dlna,
+            name: "Kitchen".into(),
+            model: String::new(),
+            address: "192.168.1.91".parse().unwrap(),
+            port: 80,
+            ifname: String::new(),
+            control: Control::Dlna {
+                av_transport: "http://192.168.1.91/av".into(),
+                av_type: "urn:schemas-upnp-org:service:AVTransport:1".into(),
+                rendering: None,
+                sink,
+            },
+        };
+        tvs.saw(speaker(vec!["http-get:*:audio/mpeg:*".into()]));
+        tvs.saw(speaker(Vec::new()));
+        assert!(!Entry::from(&tvs.device("dlna:kept").unwrap()).screen);
+        let nest = Entry::from(&cast_speaker(8009, "n9", "Den", "Google Nest Audio"));
+        assert_eq!(sound_ms(&nest), Some(live::CAST_STREAM_MS));
+        live::refused_cast_streaming("cast:n9");
+        assert_eq!(sound_ms(&nest), Some(live::CAST_HTTP_MS));
+        assert!(live::worth_the_live_stream(
+            "the Chromecast could not start its player: NOT_FOUND"
+        ));
+        assert!(!live::worth_the_live_stream(
+            "Den (192.168.1.9:8009): connection refused"
+        ));
+    }
+
+    /// The whole chain over D-Bus: a Cast speaker group and a DLNA speaker are listed as speakers; Mirror(…,
+    /// "audio") has each play this computer's sound from a live stream (the group a LIVE LOAD of AAC or WAV, the
+    /// renderer the WAV it said it plays), SetVolume reaches the speaker, StopMirror stops it.
+    #[tokio::test]
+    async fn a_cast_group_and_a_dlna_speaker_play_this_computers_sound() {
+        use zbus::Connection;
+        let _seen = crate::p2p::sightings::TEST_LOCK.lock().await;
+        let Ok(client) = Connection::session().await else {
+            eprintln!("no session bus: skipped");
+            return;
+        };
+        let dlna = FakeRenderer::start(600.0).await;
+        dlna.av.lock().unwrap().sink = "http-get:*:audio/mpeg:*,http-get:*:audio/x-wav:*".into();
+        let cast = FakeCast::start(600.0).await;
+        let tvs = Tvs::new();
+        let http = reqwest::Client::new();
+        tvs.saw(
+            ssdp::describe(&http, &dlna.location)
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        tvs.saw(cast_speaker(
+            cast.port,
+            "g1",
+            "Whole house",
+            live::CAST_GROUP_MODEL,
+        ));
+        let (discovery, _worker) = crate::discovery::Discovery::new();
+        let st = crate::Shared::default();
+        let finder = crate::find::Finder::new(crate::find::Ctx {
+            st: st.clone(),
+            sender_id: "test".into(),
+            host: "Linux Laptop".into(),
+            discovery: discovery.clone(),
+        });
+        let luch = crate::Luch {
+            st,
+            sender_id: "test".into(),
+            host: "Linux Laptop".into(),
+            discovery,
+            ident: None,
+            finder,
+            tvs: tvs.clone(),
+            http,
+            upd: Default::default(),
+        };
+        let server = zbus::connection::Builder::session()
+            .unwrap()
+            .serve_at(luch_proto::DBUS_PATH, luch)
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let dest = server.unique_name().unwrap().to_owned();
+        macro_rules! call {
+            ($m:expr, $args:expr) => {
+                client
+                    .call_method(
+                        Some(dest.as_str()),
+                        luch_proto::DBUS_PATH,
+                        Some(luch_proto::DBUS_NAME),
+                        $m,
+                        $args,
+                    )
+                    .await
+            };
+        }
+        let devices: String = call!("Devices", &()).unwrap().body().deserialize().unwrap();
+        let devices: Value = serde_json::from_str(&devices).unwrap();
+        let rows = devices.as_array().unwrap();
+        assert_eq!(rows.len(), 2, "{devices}");
+        let row = |kind: &str| rows.iter().find(|r| r["kind"] == kind).unwrap().clone();
+        let (g, d) = (row("cast"), row("dlna"));
+        assert_eq!(
+            (g["screen"].clone(), d["screen"].clone()),
+            (json!(false), json!(false))
+        );
+        assert_eq!(g["group"], true);
+        assert_eq!(d["sound_ms"], live::DLNA_MS);
+        assert!(d["can"].as_array().unwrap().contains(&json!("audio")));
+        let (gid, did) = (g["id"].as_str().unwrap(), d["id"].as_str().unwrap());
+
+        // The group: a LIVE LOAD of the stream, fetched.
+        call!("Mirror", &(gid, "audio")).unwrap();
+        let want = live::for_cast(crate::tv::cast_stream::aac::available()).mime;
+        {
+            let t = cast.tv.lock().unwrap();
+            assert_eq!(t.app_id, crate::tv::castv2::DEFAULT_MEDIA_RECEIVER);
+            assert_eq!(t.load["streamType"], "LIVE");
+            assert_eq!(t.load["contentType"], want.as_str());
+            assert_eq!(t.fetched_type, want);
+        }
+        let again = call!("Mirror", &(gid, "audio")).unwrap_err().to_string();
+        assert!(again.contains("already"), "{again}");
+        let vol: String = call!("SetVolume", &(gid, "40"))
+            .unwrap()
+            .body()
+            .deserialize()
+            .unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&vol).unwrap()["level"], 40);
+        call!("StopMirror", &(gid)).unwrap();
+        timeout(Duration::from_secs(5), async {
+            while cast.tv.lock().unwrap().app.is_some() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the group's player closed");
+
+        // The DLNA speaker: the WAV it said it plays, with DLNA's live headers.
+        call!("Mirror", &(did, "audio")).unwrap();
+        {
+            let a = dlna.av.lock().unwrap();
+            assert!(
+                a.meta.contains("http-get:*:audio/x-wav:DLNA.ORG_OP=00"),
+                "{}",
+                a.meta
+            );
+            let f = a.fetches.last().unwrap();
+            assert_eq!(f.status, 200);
+            assert_eq!(f.headers["content-type"], "audio/x-wav");
+            assert_eq!(f.headers["transfermode.dlna.org"], "Streaming");
+            assert!(!f.headers.contains_key("content-length"));
+            assert!(a.actions.iter().any(|x| x == "Play"));
+        }
+        call!("StopMirror", &(did)).unwrap();
+        timeout(Duration::from_secs(5), async {
+            while dlna.av.lock().unwrap().actions.last().map(String::as_str) != Some("Stop") {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the renderer stopped");
+
+        // A renderer that plays only MP3 is told so.
+        dlna.av.lock().unwrap().sink = "http-get:*:audio/mpeg:*".into();
+        tvs.saw(
+            ssdp::describe(&reqwest::Client::new(), &dlna.location)
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        let e = call!("Mirror", &(did, "audio")).unwrap_err().to_string();
+        assert!(e.contains("LPCM, WAV or AAC"), "{e}");
+    }
+
+    /// A Cast speaker without Cast Streaming's apps plays the sound from the live stream instead.
+    #[tokio::test]
+    async fn a_speaker_without_cast_streaming_takes_the_live_stream() {
+        use zbus::Connection;
+        let _seen = crate::p2p::sightings::TEST_LOCK.lock().await;
+        let Ok(client) = Connection::session().await else {
+            eprintln!("no session bus: skipped");
+            return;
+        };
+        let cast = FakeCast::start(600.0).await;
+        cast.tv.lock().unwrap().lacks = vec![AUDIO_APP, MIRRORING_APP];
+        let tvs = Tvs::new();
+        // An id of its own: what it refused is remembered for the whole process.
+        tvs.saw(cast_speaker(cast.port, "n2", "Kitchen", "Google Nest Mini"));
+        let (discovery, _worker) = crate::discovery::Discovery::new();
+        let st = crate::Shared::default();
+        let finder = crate::find::Finder::new(crate::find::Ctx {
+            st: st.clone(),
+            sender_id: "test".into(),
+            host: "Linux Laptop".into(),
+            discovery: discovery.clone(),
+        });
+        let luch = crate::Luch {
+            st,
+            sender_id: "test".into(),
+            host: "Linux Laptop".into(),
+            discovery,
+            ident: None,
+            finder,
+            tvs,
+            http: reqwest::Client::new(),
+            upd: Default::default(),
+        };
+        let server = zbus::connection::Builder::session()
+            .unwrap()
+            .serve_at(luch_proto::DBUS_PATH, luch)
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let dest = server.unique_name().unwrap().to_owned();
+        client
+            .call_method(
+                Some(dest.as_str()),
+                luch_proto::DBUS_PATH,
+                Some(luch_proto::DBUS_NAME),
+                "Mirror",
+                &("cast:n2", "audio"),
+            )
+            .await
+            .unwrap();
+        let t = cast.tv.lock().unwrap();
+        assert_eq!(t.load["streamType"], "LIVE");
+        assert!(t.log.iter().any(|l| l.contains("LAUNCH")), "{:?}", t.log);
+    }
 }

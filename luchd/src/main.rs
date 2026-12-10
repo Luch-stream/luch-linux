@@ -16,6 +16,7 @@ macro_rules! eprintln {
 mod airplay;
 mod asks;
 mod cast;
+mod conv;
 mod direct;
 mod discovery;
 mod display;
@@ -145,6 +146,8 @@ struct State {
     codec: HashMap<String, String>, // id -> "auto" | "avc" | "hevc" | "av1": a person's choice of the video codec
     audio: HashMap<String, String>, // id -> "auto" | "on" | "off" | "sync": a person's choice of the sound
     playing: HashMap<String, Value>, // id -> last media_state of what it plays for us (PROTOCOL.md 4b)
+    /// id -> the local file it plays for us, for a converted retry when it says it cannot decode it (conv.rs).
+    converts: HashMap<String, Retry>,
     volumes: HashMap<String, Value>, // id -> the receiver's last {"level","muted"} (PROTOCOL.md 4e)
     /// id (a way to a TV) -> its volume and battery for the menus (levels.rs, PROTOCOL.md 4e).
     levels: HashMap<String, levels::Levels>,
@@ -874,6 +877,36 @@ impl Luch {
                         .tvs
                         .device(&w.id)
                         .ok_or_else(|| fdo::Error::Failed("the TV went away".into()))?;
+                    // A speaker group plays only what it fetches: the sound as a live stream. A speaker plays it
+                    // through Cast Streaming's audio app (a fraction of a second behind), else the same way.
+                    if let tv::Control::CastSpeaker { group } = d.control {
+                        let live = |d| {
+                            start_live_sound(
+                                &self.st, conn, &self.tvs, &self.http, &row, d, &self.host,
+                            )
+                        };
+                        if group || tv::live::without_cast_streaming(&d.id) {
+                            return live(d).await;
+                        }
+                        return match start_cast_mirror(
+                            &self.st,
+                            conn,
+                            &self.tvs,
+                            &row,
+                            d.clone(),
+                            &source,
+                            (width, height),
+                        )
+                        .await
+                        {
+                            Err(fdo::Error::Failed(e)) if tv::live::worth_the_live_stream(&e) => {
+                                eprintln!("[luchd] {}: no Cast Streaming ({e}): sound as a live stream", d.name);
+                                tv::live::refused_cast_streaming(&d.id);
+                                live(d).await
+                            }
+                            r => r,
+                        };
+                    }
                     return start_cast_mirror(
                         &self.st,
                         conn,
@@ -935,6 +968,17 @@ impl Luch {
                         (width, height),
                         true,
                         cast,
+                    )
+                    .await;
+                }
+                // This computer's sound as a live stream the renderer fetches (tv/live.rs).
+                Some(w) if w.kind == tv::Kind::Dlna && need == "audio" => {
+                    let d = self
+                        .tvs
+                        .device(&w.id)
+                        .ok_or_else(|| fdo::Error::Failed("the TV went away".into()))?;
+                    return start_live_sound(
+                        &self.st, conn, &self.tvs, &self.http, &row, d, &self.host,
                     )
                     .await;
                 }
@@ -1796,6 +1840,7 @@ impl Luch {
             let mut s = self.st.lock().await;
             let c = s.casters.conn_of(&id);
             s.casters.stop(&c);
+            s.converts.remove(&c);
         }
         if let Some(r) = self.tvs.stop(&id).await {
             if let (Some(srv), Some(d)) = (FILES.get(), self.tvs.device(&id)) {
@@ -2437,36 +2482,105 @@ impl Luch {
                 *i = pdf.to_string_lossy().into_owned();
             }
         }
-        let msg = cast::build(&items, &o, srv, tv, me).map_err(fdo::Error::InvalidArgs)?;
+        let base = cast::build(&items, &o, srv, tv, me).map_err(fdo::Error::InvalidArgs)?;
+        // A local file the TV cannot play as it is goes converted (PROTOCOL.md 4b, "What the TV cannot play").
+        let file = (base["t"] == "media" && o.sources.is_empty())
+            .then(|| media_file(&items))
+            .flatten();
+        let welcome = self
+            .st
+            .lock()
+            .await
+            .welcomes
+            .get(&id)
+            .cloned()
+            .unwrap_or(Value::Null);
+        let mut msg = base.clone();
+        let mut converted = false;
+        if let Some(p) = &file {
+            match convert_media(&base, p, &welcome, None, srv, tv, me, None).await {
+                Ok(Some(m)) => (msg, converted) = (m, true),
+                Ok(None) => {}
+                Err(e) => eprintln!("[luchd] {}: not converted: {e}", p.display()),
+            }
+        }
         let wire_kind = msg["t"].as_str().unwrap_or("").to_string();
         let kind = if wire_kind == "open_app" {
             "app".to_string()
         } else {
             wire_kind.clone()
         };
-        let mut events = c.events.subscribe();
         // A new show: an earlier stop no longer holds its answers back (see show_waits).
-        self.st.lock().await.stopped.remove(&id);
-        c.cmd
-            .send(Cmd::Send(msg))
-            .await
-            .map_err(|_| fdo::Error::Failed("channel closed".into()))?;
-        let answer = timeout(FIRST_ANSWER, async {
-            loop {
-                match events.recv().await {
-                    Ok(v) => {
-                        if let Some(a) = first_answer(&v, &wire_kind, &kind) {
-                            return a;
+        {
+            let mut s = self.st.lock().await;
+            s.stopped.remove(&id);
+            match &file {
+                Some(p) => s.converts.insert(
+                    id.clone(),
+                    Retry {
+                        path: p.clone(),
+                        base: base.clone(),
+                        tried: converted,
+                        tv,
+                        me,
+                        seq: RETRY_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                    },
+                ),
+                None => s.converts.remove(&id),
+            };
+        }
+        let answer = loop {
+            let mut events = c.events.subscribe();
+            c.cmd
+                .send(Cmd::Send(msg.clone()))
+                .await
+                .map_err(|_| fdo::Error::Failed("channel closed".into()))?;
+            let answer = timeout(FIRST_ANSWER, async {
+                loop {
+                    match events.recv().await {
+                        Ok(v) => {
+                            if v["t"] == "error"
+                                && v["why"] == "cannot_decode"
+                                && v["for"] == wire_kind.as_str()
+                            {
+                                return Err(Answer::CannotDecode(v));
+                            }
+                            if let Some(a) = first_answer(&v, &wire_kind, &kind) {
+                                return a.map_err(Answer::Other);
+                            }
                         }
+                        Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(_) => return Err(Answer::Other("channel closed".to_string())),
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(_) => return Err("channel closed".to_string()),
+                }
+            })
+            .await
+            .map_err(|_| fdo::Error::Failed("the receiver did not answer".into()))?;
+            // The TV cannot decode it: once more, converted for what it says (PROTOCOL.md 4b).
+            if let (Err(Answer::CannotDecode(v)), Some(p)) = (&answer, &file) {
+                let codec = v["format"]["codec"].as_str().unwrap_or("").to_string();
+                let again = self
+                    .st
+                    .lock()
+                    .await
+                    .converts
+                    .get_mut(&id)
+                    .filter(|r| !r.tried)
+                    .map(|r| r.tried = true);
+                if again.is_some() {
+                    match convert_media(&base, p, &welcome, Some(codec), srv, tv, me, None).await {
+                        Ok(Some(m)) => {
+                            msg = m;
+                            continue;
+                        }
+                        Ok(None) => {}
+                        Err(e) => eprintln!("[luchd] {}: not converted: {e}", p.display()),
+                    }
                 }
             }
-        })
-        .await
-        .map_err(|_| fdo::Error::Failed("the receiver did not answer".into()))?;
-        answer.map_err(fdo::Error::Failed)?;
+            break answer;
+        };
+        answer.map_err(|a| fdo::Error::Failed(a.into()))?;
         // The other episode a media_go asked for, if it was one: answered. Its next MediaGo goes to this caller.
         let other = {
             let mut s = self.st.lock().await;
@@ -2586,7 +2700,11 @@ impl Luch {
     async fn cast_way(&self, id: &str) -> Option<tv::Device> {
         let groups = self.groups().await;
         let g = groups.iter().find(|g| g.ways.iter().any(|w| w.id == id))?;
-        let w = g.ways.iter().find(|w| w.kind == tv::Kind::Cast)?;
+        // A TV's Cast, never a speaker's (a speaker has no screen to wake).
+        let w = g
+            .ways
+            .iter()
+            .find(|w| w.kind == tv::Kind::Cast && w.screen)?;
         self.tvs.device(&w.id)
     }
 
@@ -4292,6 +4410,14 @@ async fn run_channel(
                             }
                             s.playing.insert(id.clone(), v.clone());
                         }
+                        if v["state"] == "error" && v["why"] == "cannot_decode" {
+                            let (st, id, v) = (st.clone(), id.clone(), v.clone());
+                            tokio::spawn(async move {
+                                if let Ok(srv) = files().await {
+                                    retry_converted(&st, &id, &v, srv).await
+                                }
+                            });
+                        }
                         media_changed(&conn, &id, &v).await;
                         let _ = events.send(v);
                     }
@@ -4326,6 +4452,7 @@ async fn run_channel(
     let waited = {
         let mut s = st.lock().await;
         s.conns.remove(&id);
+        s.converts.remove(&id);
         s.casters.stop(&id);
         s.playing.remove(&id);
         s.stills.remove(&id);
@@ -4381,6 +4508,164 @@ fn first_answer(v: &Value, wire_kind: &str, kind: &str) -> Option<Result<(), Str
     None
 }
 
+/// A cast's first answer that is not a yes.
+enum Answer {
+    /// The TV cannot decode what it was sent (its error, with `format`).
+    CannotDecode(Value),
+    Other(String),
+}
+
+impl From<Answer> for String {
+    fn from(a: Answer) -> String {
+        match a {
+            Answer::CannotDecode(v) => first_answer(&v, "media", "media")
+                .and_then(|r| r.err())
+                .unwrap_or_else(|| "cannot_decode".into()),
+            Answer::Other(s) => s,
+        }
+    }
+}
+
+/// A local file cast as media, kept for one converted retry (conv.rs).
+#[derive(Clone)]
+struct Retry {
+    path: std::path::PathBuf,
+    /// The `media` as built for the file itself.
+    base: Value,
+    /// Converted already after the TV said it cannot decode it (or converted from the start and failed since).
+    tried: bool,
+    tv: std::net::IpAddr,
+    me: std::net::IpAddr,
+    /// Which cast this is: a retry sends only while the TV still shows it.
+    seq: u64,
+}
+
+/// Numbers the casts that may be retried converted.
+static RETRY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The local file among a cast's items that `cast::build` sends as media.
+fn media_file(items: &[String]) -> Option<std::path::PathBuf> {
+    let first = items
+        .iter()
+        .find(|i| cast::kind_of(i) == cast::Kind::Media)?;
+    if cast::is_url(first) {
+        return None;
+    }
+    let p = std::path::PathBuf::from(first.strip_prefix("file://").unwrap_or(first));
+    std::fs::canonicalize(&p).ok().filter(|p| p.is_file())
+}
+
+/// The encoders conversions use here, found once (opening each takes a moment).
+async fn conv_tools() -> conv::Tools {
+    static TOOLS: tokio::sync::OnceCell<conv::Tools> = tokio::sync::OnceCell::const_new();
+    TOOLS
+        .get_or_init(|| async {
+            tokio::task::spawn_blocking(conv::Tools::here)
+                .await
+                .unwrap_or_default()
+        })
+        .await
+        .clone()
+}
+
+/// `base` (a `media` for the local file `path`) converted for the receiver of `welcome`, or None when it plays the
+/// file as it is; `failed`: the codec it said it cannot decode.
+#[allow(clippy::too_many_arguments)]
+async fn convert_media(
+    base: &Value,
+    path: &std::path::Path,
+    welcome: &Value,
+    failed: Option<String>,
+    srv: &cast::Server,
+    tv: std::net::IpAddr,
+    me: std::net::IpAddr,
+    still: Option<(&Shared, &str, u64)>,
+) -> Result<Option<Value>, String> {
+    let tools = conv_tools().await;
+    let (p, w) = (path.to_path_buf(), welcome.clone());
+    let made =
+        tokio::task::spawn_blocking(move || conv::prepare(&p, &w, 0, failed.as_deref(), &tools))
+            .await
+            .map_err(|e| e.to_string())??;
+    let Some((job, probed)) = made else {
+        return Ok(None);
+    };
+    let plan = job.plan.clone();
+    // A retry shares (and so ends the TV's conversion before) only while its cast is still the one on the TV.
+    let guard = match still {
+        Some((st, id, seq)) => {
+            let s = st.lock().await;
+            if s.converts.get(id).map(|x| x.seq) != Some(seq) {
+                return Ok(None);
+            }
+            Some(s)
+        }
+        None => None,
+    };
+    let t = srv.share(cast::Item::Conv(job), tv, conv::HLS_MIME);
+    drop(guard);
+    let mut m = base.clone();
+    m["via"] = json!("sender");
+    m["src"] = json!([conv::src(&srv.url(me, &t, "index.m3u8"), &probed, &plan)]);
+    Ok(Some(m))
+}
+
+/// The TV found out while playing that it cannot decode the file (`media_state` error, `cannot_decode`): the same
+/// file once more, converted, from where it was (PROTOCOL.md 4b).
+async fn retry_converted(st: &Shared, id: &str, state: &Value, srv: &cast::Server) {
+    let (r, welcome, cmd, pos) = {
+        let mut s = st.lock().await;
+        let Some(r) = s.converts.get_mut(id).filter(|r| !r.tried) else {
+            return;
+        };
+        r.tried = true;
+        let r = r.clone();
+        let pos = state["pos"].as_f64().unwrap_or(0.0);
+        let Some(c) = s.conns.get(id) else { return };
+        (
+            r,
+            s.welcomes.get(id).cloned().unwrap_or(Value::Null),
+            c.cmd.clone(),
+            pos,
+        )
+    };
+    let codec = state["format"]["codec"]
+        .as_str()
+        .map(str::to_string)
+        .unwrap_or_default();
+    match convert_media(
+        &r.base,
+        &r.path,
+        &welcome,
+        Some(codec),
+        srv,
+        r.tv,
+        r.me,
+        Some((st, id, r.seq)),
+    )
+    .await
+    {
+        Ok(Some(mut m)) => {
+            if pos > 0.0 {
+                m["start"] = json!(pos);
+            }
+            // Converting took a while: sent only while the TV still shows that cast (not stopped, nothing else
+            // cast since).
+            let still = st.lock().await.converts.get(id).map(|x| x.seq) == Some(r.seq);
+            if !still {
+                return;
+            }
+            eprintln!(
+                "[luchd] {id}: cannot decode {}: sent converted",
+                r.path.display()
+            );
+            let _ = cmd.send(Cmd::Send(m)).await;
+        }
+        Ok(None) => {}
+        Err(e) => eprintln!("[luchd] {}: not converted: {e}", r.path.display()),
+    }
+}
+
 /// The presenter views (present.rs); started when first needed.
 static PRESENTER: tokio::sync::OnceCell<present::Server> = tokio::sync::OnceCell::const_new();
 
@@ -4400,8 +4685,26 @@ async fn quiet_session(conn: &Connection) -> quiet::Session {
 /// Serves cast files, relayed links and covers to receivers; started when first needed.
 static FILES: tokio::sync::OnceCell<cast::Server> = tokio::sync::OnceCell::const_new();
 
+#[cfg(not(test))]
 async fn files() -> io::Result<&'static cast::Server> {
     FILES.get_or_try_init(cast::Server::start).await
+}
+
+/// In the tests every test has a runtime of its own, which takes its tasks with it when it ends: the one server
+/// runs on a runtime of its own that lives as long as the tests.
+#[cfg(test)]
+async fn files() -> io::Result<&'static cast::Server> {
+    FILES
+        .get_or_try_init(|| async {
+            let (tx, rx) = oneshot::channel();
+            std::thread::spawn(move || {
+                let rt = tokio::runtime::Runtime::new().expect("a runtime");
+                let _ = tx.send(rt.block_on(cast::Server::start()));
+                rt.block_on(std::future::pending::<()>());
+            });
+            rx.await.map_err(io::Error::other)?
+        })
+        .await
 }
 
 /// The cover's token per (receiver, cover): the same link while the cover stays.
@@ -5061,6 +5364,184 @@ async fn start_cast_mirror(
         stats,
     ));
     Ok(())
+}
+
+/// This computer's sound to a speaker that plays only what it fetches (tv/live.rs): a Cast speaker group (or a
+/// speaker without Cast Streaming) through the Default Media Receiver, a DLNA renderer through SetAVTransportURI.
+/// The capture runs as a sound-only session whose frames go into the live stream; the speaker is then told to
+/// play its link. Its volume is the speaker's own (`SetVolume` on the row); StopMirror stops both, and the speaker
+/// stopped on its own side (or taken by another app) ends the session. It plays seconds behind (`tv::sound_ms`).
+async fn start_live_sound(
+    st: &Shared,
+    conn: &Connection,
+    tvs: &Arc<tv::Tvs>,
+    http: &reqwest::Client,
+    row: &str,
+    d: tv::Device,
+    host: &str,
+) -> fdo::Result<()> {
+    use tv::live;
+    if st.lock().await.mirrors.contains_key(row) {
+        return Err(fdo::Error::Failed(format!("already mirroring to {row}")));
+    }
+    let aac_ok = tv::cast_stream::aac::available();
+    let format = match &d.control {
+        tv::Control::Dlna { sink, .. } => live::for_dlna(sink, aac_ok)
+            .map_err(|e| fdo::Error::NotSupported(format!("{}: {e}", d.name)))?,
+        _ => live::for_cast(aac_ok),
+    };
+    luch_proto::crash::private(&d.name);
+    let stream = live::Live::new(format.clone()).map_err(fdo::Error::Failed)?;
+    let srv = files()
+        .await
+        .map_err(|e| fdo::Error::Failed(format!("cannot serve the sound: {e}")))?;
+    let me = tv::local_for(d.address)
+        .map_err(|e| fdo::Error::Failed(format!("no way to {}: {e}", d.address)))?;
+    let token = srv.share(cast::Item::Live(stream.clone()), d.address, &format.mime);
+    let media = tv::Media {
+        url: srv.url(me, &token, format.file()),
+        mime: format.mime.clone(),
+        title: format!("{host}: sound"),
+        ours: true,
+        ..Default::default()
+    };
+    let (left, _) = mpsc::unbounded_channel();
+    let target = mirror::Target {
+        name: d.name.clone(),
+        welcome: Value::Null,
+        address: v4(d.address),
+        ifname: tv::ifname_of(&d).unwrap_or_default(),
+        source: ashpd::desktop::screencast::SourceType::MONITOR,
+        size: display::Size {
+            width: 0,
+            height: 0,
+        },
+        kms: false,
+        codec: p::session::AVC,
+        shows: Vec::new(),
+        sizes: None,
+        niri_virtual: false,
+        mirror169: false,
+        ws: None,
+        cast: None,
+        sink: Some(mirror::Sink {
+            media: stream.clone(),
+            profile: None,
+        }),
+        kbps: 0,
+        audio: Some(json!({"codec": limits::PCM, "rate": 48000, "channels": 2,
+                           "frame_ms": mirror::AUDIO_FRAME_MS})),
+        sound: limits::PCM,
+        red: false,
+        audio_only: true,
+        virtual_scale: 1.0,
+        input: None,
+        id: row.to_string(),
+        group: None,
+        left,
+        tone: mirror::Tone::from_env(),
+    };
+    let (stop_tx, stop_rx) = mpsc::channel(4);
+    let stats = mirror::Stats::default();
+    {
+        let mut s = st.lock().await;
+        s.mirrors.insert(row.to_string(), stop_tx.clone());
+        s.stats.insert(row.to_string(), stats.clone());
+        s.sources.insert(row.to_string(), "audio".to_string());
+    }
+    changed(conn).await;
+    // The capture first: the speaker fetches the link as it is told to play, and answers once it has sound.
+    let (cmd_tx, cmd_rx) = mpsc::channel(16);
+    let (ev_tx, events_rx) = broadcast::channel(64);
+    let (tv_tx, tv_rx) = oneshot::channel();
+    tokio::spawn(live::serve(stream.clone(), tv_rx, cmd_rx, ev_tx));
+    {
+        let (st, conn, row, name, token, stop_tx, stream) = (
+            st.clone(),
+            conn.clone(),
+            row.to_string(),
+            d.name.clone(),
+            token.clone(),
+            stop_tx.clone(),
+            stream.clone(),
+        );
+        tokio::spawn(async move {
+            #[cfg(not(test))]
+            let res = mirror::run(target, cmd_tx, events_rx, stop_rx, stats.clone()).await;
+            #[cfg(test)]
+            let res = tests::fake_capture(target, cmd_tx, events_rx, stop_rx).await;
+            srv.unshare(&token);
+            // Every fetch of it ends: the speaker hears the end of its stream.
+            stream.end();
+            {
+                let mut s = st.lock().await;
+                s.last_stats
+                    .insert(row.clone(), stats.lock().unwrap().clone());
+                if s.mirrors
+                    .get(&row)
+                    .is_some_and(|c| c.same_channel(&stop_tx))
+                {
+                    s.mirrors.remove(&row);
+                    s.stats.remove(&row);
+                    s.sources.remove(&row);
+                }
+            }
+            changed(&conn).await;
+            match res {
+                Ok(why) => eprintln!("[luchd] {name}: sound ended ({why})"),
+                Err(e) => {
+                    eprintln!("[luchd] {name}: sound failed: {e}");
+                    if !e.is_outcome() {
+                        luch_proto::crash::error("session", &format!("live sound failed: {e}"));
+                    }
+                    mirror_failed(&conn, &row, e.text()).await;
+                }
+            }
+        });
+    }
+    let played = match &d.control {
+        tv::Control::Dlna { .. } => tv::dlna::play_live(&d, media, &format, http).await,
+        _ => tv::castv2::play_live(&d, media).await,
+    };
+    // A speaker that answered the LOAD as already over could not play it: an error, not a start.
+    let played = match played {
+        Ok((session, _)) if session.ended() => {
+            Err("it could not play this computer's sound".to_string())
+        }
+        p => p,
+    };
+    match played {
+        Ok((session, mut states)) => {
+            eprintln!(
+                "[luchd] {} plays this computer's sound ({}, about {} s behind)",
+                d.name,
+                format.mime,
+                match d.kind {
+                    tv::Kind::Dlna => tv::live::DLNA_MS,
+                    _ => tv::live::CAST_HTTP_MS,
+                } / 1000
+            );
+            // The capture ended while the speaker took the link (stopped, or failed): the speaker stops too.
+            let ours = session.clone();
+            if let Err(session) = tv_tx.send(session) {
+                let _ = session.ask(tv::Ask::Stop).await;
+                return Err(fdo::Error::Failed(format!(
+                    "{}: the sound stopped before it played",
+                    d.name
+                )));
+            }
+            // Its volume and its end go through the session, as a cast's do.
+            tvs.start(row, ours).await;
+            tokio::spawn(async move { while states.recv().await.is_some() {} });
+            Ok(())
+        }
+        Err(e) => {
+            // The capture stops as a person's stop: the call's error says why.
+            let _ = stop_tx.send(mirror::Ctl::Stop).await;
+            drop(tv_tx);
+            Err(fdo::Error::Failed(format!("{}: {e}", d.name)))
+        }
+    }
 }
 
 // ---------- AirPlay (airplay/) ----------
@@ -8094,7 +8575,8 @@ mod tests {
         use crate::mirror::{Cmd, Ctl};
         use serde_json::json;
         *CAPTURED.lock().unwrap() = Some((t.source, t.size));
-        let media = t.sink.expect("a Miracast sink's media").media;
+        let audio_only = t.audio_only;
+        let media = t.sink.expect("a sink's media").media;
         cmd.send(Cmd::Send(json!({"t": "start"})))
             .await
             .map_err(|e| e.to_string())?;
@@ -8113,6 +8595,13 @@ mod tests {
                     _ => {}
                 },
                 _ = tick.tick() => {
+                    if audio_only {
+                        // 16.7 ms of PCM: 48 kHz stereo, 16-bit, a ramp to tell the frames apart.
+                        let pcm: Vec<u8> = (0..800u32 * 4).map(|i| (i as u64 + frame) as u8).collect();
+                        media.audio(&pcm, 1_000_000 + frame * 16_667);
+                        frame += 1;
+                        continue;
+                    }
                     let idr = frame.is_multiple_of(60);
                     media.video(&crate::tv::wfd::tests::au(idr, 400), idr, 1_000_000 + frame * 16_667);
                     frame += 1;
@@ -8406,6 +8895,73 @@ mod tests {
             .unwrap();
         let (id, reason): (String, String) = msg.body().deserialize().unwrap();
         assert_eq!((id.as_str(), reason.as_str()), ("tv", "portal: refused"));
+    }
+
+    /// A TV that finds out while playing that it cannot decode a file (media_state error, cannot_decode) gets it
+    /// again, converted to what its welcome says it plays, from where it was; only once (PROTOCOL.md 4b).
+    #[tokio::test]
+    async fn cannot_decode_while_playing_sends_it_converted_once() {
+        let lo = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        let st = Shared::default();
+        let (tx, mut rx) = mpsc::channel(4);
+        let (events, _) = broadcast::channel(4);
+        let clip =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/media/clip-dts.mkv");
+        {
+            let mut s = st.lock().await;
+            s.conns.insert(
+                "tv".into(),
+                Conn {
+                    cmd: tx,
+                    events,
+                    media: None,
+                    addrs: Some((lo, lo)),
+                },
+            );
+            s.welcomes.insert(
+                "tv".into(),
+                json!({"media_types": ["video/x-matroska", "application/vnd.apple.mpegurl"],
+                  "hw": {"display": {"current": "1920x1080@60"}, "play": {"v": 1,
+                    "video": {"video/avc": {"decoder": "a", "hw": true, "max": "1920x1080", "max_fps": 60,
+                              "fps": {"1080": 60, "720": 60, "480": 60}}},
+                    "audio": {"audio/vnd.dts": {"by": "ext"}, "audio/mp4a-latm": {"by": "decoder"}}}}}),
+            );
+            s.converts.insert(
+                "tv".into(),
+                Retry {
+                    path: clip,
+                    base: json!({"t": "media", "via": "sender", "src": [{"url": "http://x/clip.mkv"}], "title": "clip"}),
+                    tried: false,
+                    tv: lo,
+                    me: lo,
+                    seq: 7,
+                },
+            );
+        }
+        // A server of the test's own: the daemon's (FILES) would live on this test's runtime and die with it.
+        let srv = cast::Server::serve(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap())
+            .unwrap();
+        let failed = json!({"t": "media_state", "state": "error", "pos": 4.5, "why": "cannot_decode",
+                            "format": {"codec": "video/avc", "w": 320, "h": 180}});
+        retry_converted(&st, "tv", &failed, &srv).await;
+        let Ok(Cmd::Send(m)) = rx.try_recv() else {
+            panic!("nothing sent");
+        };
+        assert_eq!(m["t"], "media");
+        assert_eq!(m["via"], "sender");
+        assert_eq!(m["start"], 4.5);
+        assert_eq!(m["title"], "clip");
+        assert_eq!(m["src"][0]["mime"], "application/vnd.apple.mpegurl");
+        assert!(m["src"][0]["url"]
+            .as_str()
+            .unwrap()
+            .ends_with("/index.m3u8"));
+        retry_converted(&st, "tv", &failed, &srv).await;
+        assert!(rx.try_recv().is_err(), "once only");
+        // Stopped since: nothing to retry.
+        st.lock().await.converts.remove("tv");
+        retry_converted(&st, "tv", &failed, &srv).await;
+        assert!(rx.try_recv().is_err(), "nothing after the cast is over");
     }
 
     /// A receiver that has reports gets them taken over the control channel: answered with `reports_taken`, kept on

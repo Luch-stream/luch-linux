@@ -8,7 +8,7 @@ Url: https://github.com/Luch-stream/luch-linux
 Source: %name-%version.tar
 
 BuildRequires: rpm-build-rust rust rust-cargo gcc pkg-config clang
-BuildRequires: libavcodec-devel libavutil-devel libva-devel libdrm-devel libglvnd-devel
+BuildRequires: libavformat-devel libavcodec-devel libswscale-devel libswresample-devel libavutil-devel libva-devel libdrm-devel libglvnd-devel
 BuildRequires: gstreamer1.0-devel gst-plugins1.0-devel
 
 Requires: avahi-daemon
@@ -27,7 +27,7 @@ plays its sound (the user service luch-recv.service, off until switched on).
 
 %build
 # The linker needs the libraries after the objects of the static KMS helper.
-export RUSTFLAGS="-C link-arg=-lavcodec -C link-arg=-lavutil -C link-arg=-ldrm -C link-arg=-lEGL -C link-arg=-lGLESv2 -C link-arg=-lva"
+export RUSTFLAGS="-C link-arg=-lavformat -C link-arg=-lavcodec -C link-arg=-lswscale -C link-arg=-lswresample -C link-arg=-lavutil -C link-arg=-ldrm -C link-arg=-lEGL -C link-arg=-lGLESv2 -C link-arg=-lva"
 cargo build --release --offline --locked
 
 %install

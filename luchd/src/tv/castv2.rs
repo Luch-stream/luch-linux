@@ -651,6 +651,31 @@ pub async fn play(
     d: &Device,
     m: Media,
 ) -> Result<(Session, mpsc::UnboundedReceiver<Value>), String> {
+    play_with(d, m, false).await
+}
+
+/// The LOAD of this computer's sound as a live stream (tv/live.rs): a LIVE stream of music, with no duration.
+pub fn load_live(m: &Media, session: &str) -> Value {
+    let mut v = load(m, session);
+    v["media"]["streamType"] = json!("LIVE");
+    v["media"]["metadata"]["metadataType"] = json!(3);
+    v
+}
+
+/// Launches the Default Media Receiver on `d` (a speaker group, a speaker) and plays this computer's sound from
+/// the live stream `m` links to; returns once it plays or buffers.
+pub async fn play_live(
+    d: &Device,
+    m: Media,
+) -> Result<(Session, mpsc::UnboundedReceiver<Value>), String> {
+    play_with(d, m, true).await
+}
+
+async fn play_with(
+    d: &Device,
+    m: Media,
+    live: bool,
+) -> Result<(Session, mpsc::UnboundedReceiver<Value>), String> {
     let Launched {
         mut ch,
         app_session,
@@ -658,20 +683,31 @@ pub async fn play(
         volume,
     } = launch(d, DEFAULT_MEDIA_RECEIVER, json!({})).await?;
     let io = |e: io::Error| e.to_string();
-    let id = ch
-        .request(&transport, NS_MEDIA, load(&m, &app_session))
-        .await
-        .map_err(io)?;
-    let first = ch.answer(id, Duration::from_secs(30)).await?;
-    if first["type"] != "MEDIA_STATUS" {
-        return Err(format!(
-            "the Chromecast could not play it: {}",
-            first["reason"]
-                .as_str()
-                .or(first["type"].as_str())
-                .unwrap_or("?")
-        ));
-    }
+    let ask = if live {
+        load_live(&m, &app_session)
+    } else {
+        load(&m, &app_session)
+    };
+    // A LOAD that fails or is never answered (a live stream that ended before the receiver had any) closes the
+    // receiver app again, as show_photos does: nothing is left launched on the TV or speaker.
+    let first = match ch.request(&transport, NS_MEDIA, ask).await.map_err(io) {
+        Ok(id) => ch.answer(id, Duration::from_secs(30)).await,
+        Err(e) => Err(e),
+    };
+    let first = match first {
+        Ok(f) if f["type"] == "MEDIA_STATUS" => f,
+        Ok(f) => {
+            ch.close_app(&app_session, &transport).await;
+            return Err(format!(
+                "the Chromecast could not play it: {}",
+                f["reason"].as_str().or(f["type"].as_str()).unwrap_or("?")
+            ));
+        }
+        Err(e) => {
+            ch.close_app(&app_session, &transport).await;
+            return Err(e);
+        }
+    };
     let (s, mut ends, states) = session();
     let mut p = Player {
         ch,
@@ -688,7 +724,14 @@ pub async fn play(
     };
     match p.status(&first, &mut ends.tell) {
         // Over before it began (a picture shown and done, an error): the session ends with this.
-        Ending::Yes(why) => ends.tell.stopped(why),
+        Ending::Yes(why) => {
+            // A live stream the receiver could not play: its app is closed, as for a refused LOAD; not when another
+            // sender's LOAD took it ("replaced"), whose media the app now plays.
+            if live && why != "replaced" {
+                p.ch.close_app(&p.app_session, &p.transport).await;
+            }
+            ends.tell.stopped(why)
+        }
         Ending::No => {
             tokio::spawn(p.run(ends));
         }

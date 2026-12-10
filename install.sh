@@ -107,8 +107,10 @@ os_id() { (. /etc/os-release 2>/dev/null && echo "${ID:-}") || :; }
 
 if [ "$MODE" = fetch ] && [ "$UNINSTALL" = 0 ]; then
     arch=$(uname -m)
-    [ "$arch" = x86_64 ] || die "$(t "There is no ready-made Luch for $arch yet. Build it: git clone $REPO && cd luch-linux && ./install.sh" \
-        "Готового Луча для $arch пока нет. Соберите его: git clone $REPO && cd luch-linux && ./install.sh")"
+    # The releases have x86_64 and aarch64 (64-bit ARM: Raspberry Pi 4/5, Snapdragon laptops, Asahi).
+    case $arch in x86_64 | aarch64) ;; *) die "$(t "There is no ready-made Luch for $arch yet. Build it: git clone $REPO && cd luch-linux && ./install.sh" \
+        "Готового Луча для $arch пока нет. Соберите его: git clone $REPO && cd luch-linux && ./install.sh")" ;;
+    esac
     # The latest release's tag: the page it redirects to (no API, no rate limit), or LUCH_TAG.
     tag=${LUCH_TAG:-}
     if [ -z "$tag" ] && have curl; then
@@ -271,7 +273,7 @@ fi
 gst_missing() {
     for p in pipewire pulseaudio opus audioconvert audioresample va app coreelements videoparsersbad autodetect; do
         found=
-        for d in /usr/lib/x86_64-linux-gnu/gstreamer-1.0 /usr/lib64/gstreamer-1.0 /usr/lib/gstreamer-1.0; do
+        for d in "/usr/lib/$(uname -m)-linux-gnu/gstreamer-1.0" /usr/lib64/gstreamer-1.0 /usr/lib/gstreamer-1.0; do
             [ -e "$d/libgst$p.so" ] && found=1 && break
         done
         [ -n "$found" ] || printf '%s ' "$p"

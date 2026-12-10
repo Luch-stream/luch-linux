@@ -216,7 +216,18 @@ pub fn with_show(device: &Value) -> String {
 pub fn columns(id: &str, device: &Value) -> (String, String) {
     let ways = of(id, device);
     let tags: Vec<&str> = ways.iter().map(Way::tag).collect();
-    let can = ways.first().map(|w| w.badges.join(",")).unwrap_or_default();
+    let mut can = ways.first().map(|w| w.badges.join(",")).unwrap_or_default();
+    // Sound alone that plays seconds late (a Cast group, a DLNA speaker) says how late.
+    // Only where sound alone is what the row is for (a speaker), not next to a TV's videos.
+    let speaker = ways
+        .first()
+        .is_some_and(|w| w.badges.iter().any(|b| *b == "audio" || *b == "speaker"));
+    if let Some(ms) = device["sound_ms"]
+        .as_u64()
+        .filter(|ms| *ms >= 1000 && speaker)
+    {
+        can = format!("{can},~{}s", (ms + 500) / 1000);
+    }
     (
         tags.join("/"),
         if can.is_empty() { "-".into() } else { can },
@@ -364,6 +375,23 @@ mod tests {
     }
 
     #[test]
+    fn a_speaker_says_how_late_its_sound_plays() {
+        let group = json!({"id": "cast:g", "kind": "cast", "can": ["audio", "volume"], "screen": false,
+                           "sound_ms": 3000, "transports": [{"kind": "cast", "id": "cast:g", "can": ["audio", "volume"]}]});
+        assert_eq!(
+            columns("cast:g", &group),
+            ("cast".to_string(), "audio,speaker,~3s".to_string())
+        );
+        let tv = json!({"id": "dlna:t", "kind": "dlna", "can": ["media", "photo", "audio"], "sound_ms": 3000,
+                        "transports": [{"kind": "dlna", "id": "dlna:t", "can": ["media", "photo", "audio"]}]});
+        assert_eq!(
+            columns("dlna:t", &tv).1,
+            "media",
+            "a TV's videos are not late"
+        );
+    }
+
+    #[test]
     fn the_levels_are_the_rows_text() {
         let devices = json!([{"id": "a", "levels": {"text": "🔊 35% · 🔋 80%", "volume": 35, "muted": false}},
                              {"id": "b"}]);
@@ -398,7 +426,7 @@ mod tests {
              * cast      Google Cast (automatic) [media]\n    \
              Chromecast, Google TV: videos and photos in full quality, ~2 s to start\n\
              \x20 dlna      DLNA [media]\n    \
-             Almost any smart TV: videos and photos only; the screen comes seconds late\n\
+             Almost any smart TV and many speakers: videos, photos and this computer's sound; seconds late\n\
              \x20 - Google Cast cannot show this screen\n"
         );
         let luch = explain("3f0c2a8e", &Value::Null, "Living room TV");

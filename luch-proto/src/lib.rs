@@ -10,6 +10,7 @@
 
 pub mod color;
 pub mod control;
+pub mod convert;
 #[cfg(feature = "crash")]
 pub mod crash;
 #[cfg(feature = "crypt")]

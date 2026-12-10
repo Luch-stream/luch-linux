@@ -1,7 +1,7 @@
 // A TV's row: a click shows the screen the way last picked for it, stops what it shows, or opens its options.
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {sources, preferred, click, parsePicked, serializePicked, label, controls} from '../luch@toxblh.github.io/rows.js';
+import {sources, preferred, click, parsePicked, serializePicked, label, controls, speakersLast, soundWords} from '../luch@toxblh.github.io/rows.js';
 
 const luch = {canMirror: true};
 
@@ -55,4 +55,23 @@ test('what the TV shows follows its levels, and its controls are the ones luchd 
     assert.deepEqual(controls({show}), [{label: 'Pause', do: 'pause', by: 0}, {label: 'Back 10 s', do: 'skip', by: -10}]);
     assert.deepEqual(controls({}), []);
     assert.deepEqual(controls({show: {text: 'x', buttons: 'stop'}}), []);
+});
+
+test('a speaker of any kind takes the sound alone; a DLNA TV offers it under its arrow, a click opens it', () => {
+    assert.deepEqual(sources({canMirror: true, screen: false}), ['audio'], 'a Cast speaker or group');
+    assert.deepEqual(sources({canMirror: false, canAudio: true, screen: false}), ['audio'], 'a DLNA speaker');
+    assert.deepEqual(click({canMirror: false, canAudio: true, screen: false}, undefined), {do: 'mirror', source: 'audio'});
+    assert.deepEqual(sources({canMirror: false, canAudio: true}), ['audio'], 'a DLNA TV');
+    assert.deepEqual(click({canMirror: false, canAudio: true}, 'audio'), {do: 'open'});
+});
+
+test('speakers come after the TVs, and sound seconds late says how late', () => {
+    const rows = [['cast:g'], ['tv1'], ['dlna:s'], ['tv2']];
+    const {tvs, speakers} = speakersLast(rows, id => id === 'cast:g' || id === 'dlna:s');
+    assert.deepEqual(tvs, [['tv1'], ['tv2']]);
+    assert.deepEqual(speakers, [['cast:g'], ['dlna:s']]);
+    const late = n => `about ${n} s`;
+    assert.equal(soundWords('Sound only', 3000, late), 'about 3 s');
+    assert.equal(soundWords('Sound only', 300, late), 'Sound only');
+    assert.equal(soundWords('Sound only', undefined, late), 'Sound only');
 });
