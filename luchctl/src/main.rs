@@ -496,6 +496,27 @@ async fn show_on(
     }
 }
 
+/// What `add` says of the receiver luchd listed (`id`): added, or already listed at another address than the link's
+/// (found there first, by mDNS), which is the one shows go to.
+fn added_line(link: &str, id: &str, rows: &[ReceiverRow]) -> String {
+    let host = link
+        .trim()
+        .trim_start_matches("luch://")
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    let host = host.rsplit_once(':').map_or(host, |(h, _)| h);
+    match rows.iter().find(|r| r.0 == id) {
+        Some(r) if !r.3.is_empty() && r.3 != host && !link.trim().starts_with("luch://") => {
+            format!(
+                "already listed: {} at {}:{} ({id}), the address shows go to",
+                r.1, r.3, r.5
+            )
+        }
+        _ => format!("added {id}"),
+    }
+}
+
 /// What a show that has no picture yet waits for, said once each: its asking (the portal's dialog, or the click an
 /// X11 desktop without the portal waits for, LUCH-44), then a start slow past it (its first picture).
 struct Waiting {
@@ -787,7 +808,8 @@ async fn run(args: &[String]) -> Result<(), String> {
         }
         ["add", link] => {
             let id = p.add_receiver(link).await.map_err(e)?;
-            println!("added {id}");
+            let rows = p.receivers().await.unwrap_or_default();
+            println!("{}", added_line(link, &id, &rows));
         }
         ["refresh"] => p.refresh().await.map_err(e)?,
         ["id"] => println!("{}", p.sender_id().await.map_err(e)?),
@@ -2488,6 +2510,36 @@ mod tests {
         assert!(w.step(&asking, ms(t, 250)).unwrap().contains("dialog"));
         assert!(w.step(&click, ms(t, 5_000)).unwrap().contains("a click"));
         assert_eq!(w.step(&click, ms(t, 6_000)), None);
+    }
+
+    /// A receiver added by an address it is already listed under another one at says so (it was "receiver went
+    /// away" before).
+    #[test]
+    fn an_add_of_a_receiver_listed_elsewhere_says_where() {
+        let row = |address: &str| -> luch_proto::ReceiverRow {
+            (
+                "tv-id".into(),
+                "Living room".into(),
+                String::new(),
+                address.into(),
+                "eth0".into(),
+                47800,
+                false,
+                false,
+            )
+        };
+        assert_eq!(
+            super::added_line("127.0.0.1:47800", "tv-id", &[row("192.168.5.20")]),
+            "already listed: Living room at 192.168.5.20:47800 (tv-id), the address shows go to"
+        );
+        assert_eq!(
+            super::added_line("192.168.5.20:47800", "tv-id", &[row("192.168.5.20")]),
+            "added tv-id"
+        );
+        assert_eq!(
+            super::added_line("192.168.5.20", "tv-id", &[]),
+            "added tv-id"
+        );
     }
 
     #[test]
