@@ -90,15 +90,21 @@ pub fn route(force: Option<&str>, x11: bool, picked: bool, screencast: bool) -> 
 
 /// Whether luchd runs in an X11 session with a display to open (mirror::x11_session, and DISPLAY set). A user unit
 /// of a Wayland session may have XWayland's DISPLAY and neither WAYLAND_DISPLAY nor XDG_SESSION_TYPE: a compositor's
-/// socket in XDG_RUNTIME_DIR then says Wayland, unless XDG_SESSION_TYPE says x11.
+/// socket in XDG_RUNTIME_DIR that answers then says Wayland (one left by a compositor that is gone does not), unless
+/// XDG_SESSION_TYPE says x11. `LUCH_CAPTURE=x11` with a DISPLAY says X11 whatever the rest.
 pub fn session() -> bool {
     let var = |n: &str| std::env::var(n).unwrap_or_default();
+    if forced().as_deref() == Some("x11") && !var("DISPLAY").is_empty() {
+        return true;
+    }
     let wayland_socket = std::fs::read_dir(var("XDG_RUNTIME_DIR"))
         .map(|d| {
             d.flatten().any(|e| {
                 let n = e.file_name();
                 let n = n.to_string_lossy();
-                n.starts_with("wayland-") && !n.ends_with(".lock")
+                n.starts_with("wayland-")
+                    && !n.ends_with(".lock")
+                    && std::os::unix::net::UnixStream::connect(e.path()).is_ok()
             })
         })
         .unwrap_or(false);
@@ -128,8 +134,8 @@ pub fn forced() -> Option<String> {
 }
 
 /// Whether the desktop's xdg-desktop-portal has the ScreenCast interface (its `version` answers). Cinnamon's, MATE's
-/// and Xfce's (xdg-desktop-portal-xapp, -gtk) have none. Not knowing in 5 s counts as none. Kept for a minute:
-/// `Sources`, `Screens` and every show ask.
+/// and Xfce's (xdg-desktop-portal-xapp, -gtk) have none. Not knowing in 5 s counts as none. An answer is kept for a
+/// minute (`Sources`, `Screens` and every show ask); not knowing (a portal still starting at login) is not kept.
 pub async fn portal_screencast() -> bool {
     static KEPT: std::sync::Mutex<Option<(Instant, bool)>> = std::sync::Mutex::new(None);
     if let Some((at, has)) = *KEPT.lock().unwrap() {
@@ -137,12 +143,17 @@ pub async fn portal_screencast() -> bool {
             return has;
         }
     }
-    let has = ask_portal_screencast().await;
-    *KEPT.lock().unwrap() = Some((Instant::now(), has));
-    has
+    match ask_portal_screencast().await {
+        Some(has) => {
+            *KEPT.lock().unwrap() = Some((Instant::now(), has));
+            has
+        }
+        None => false,
+    }
 }
 
-async fn ask_portal_screencast() -> bool {
+/// Some(whether it has ScreenCast) when the portal answered; None when it could not be asked in 5 s.
+async fn ask_portal_screencast() -> Option<bool> {
     let ask = async {
         let conn = zbus::Connection::session().await.ok()?;
         let p = zbus::Proxy::new(
@@ -153,12 +164,27 @@ async fn ask_portal_screencast() -> bool {
         )
         .await
         .ok()?;
-        p.get_property::<u32>("version").await.ok()
+        // No such interface is an answer (a portal without ScreenCast); no portal at all is too.
+        match p.get_property::<u32>("version").await {
+            Ok(v) => Some(v > 0),
+            Err(zbus::Error::FDO(e))
+                if matches!(
+                    *e,
+                    zbus::fdo::Error::UnknownInterface(_)
+                        | zbus::fdo::Error::InvalidArgs(_)
+                        | zbus::fdo::Error::ServiceUnknown(_)
+                        | zbus::fdo::Error::UnknownObject(_)
+                ) =>
+            {
+                Some(false)
+            }
+            Err(_) => None,
+        }
     };
-    matches!(
-        tokio::time::timeout(Duration::from_secs(5), ask).await,
-        Ok(Some(v)) if v > 0
-    )
+    tokio::time::timeout(Duration::from_secs(5), ask)
+        .await
+        .ok()
+        .flatten()
 }
 
 /// The route of a show this luchd would take now (`picked`: it names its monitor or window).
@@ -767,9 +793,27 @@ impl XTest {
                     picture,
                     wheel: (0.0, 0.0),
                 };
-                while let Ok(job) = rx.recv() {
+                let mut next = None;
+                while let Some(mut job) = next.take().or_else(|| rx.recv().ok()) {
+                    // Pointer moves that piled up (an X server grabbed for a while) go as the last one alone.
+                    while matches!(job, Do::Pointer(..)) {
+                        match rx.try_recv() {
+                            Ok(later @ Do::Pointer(..)) => job = later,
+                            Ok(other) => {
+                                next = Some(other);
+                                break;
+                            }
+                            Err(_) => break,
+                        }
+                    }
                     if let Err(e) = i.run(job) {
                         eprintln!("[luchd] input: XTest: {e}");
+                    }
+                    // The errors of what was sent come back as events: said, not left to pile up.
+                    while let Ok(Some(ev)) = i.d.conn.poll_for_event() {
+                        if let Event::Error(e) = ev {
+                            eprintln!("[luchd] input: XTest: {e:?}");
+                        }
                     }
                 }
             })
