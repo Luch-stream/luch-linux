@@ -2,7 +2,9 @@
 
 Sends a video from any web page to a TV with Luch. The TV plays the video itself, in the quality the site offers up
 to what its screen can show. The page gets the TV's controls along the top of its own player (the site's own controls stay usable below and drive the TV too): play/pause, position, speed, quality,
-sound track and subtitles. The TV's remote works too, and both stay in step.
+sound track and subtitles. The TV's remote works too, and both stay in step. The speed chosen on a site (on the page's
+player, these controls or the TV's remote) is that site's next cast's too; the TV shows the tab's icon and title
+next to the video's name.
 
 ## Setup
 

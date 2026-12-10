@@ -183,6 +183,16 @@
   addEventListener("scroll", () => (cast ? follow() : place()), { passive: true, capture: true });
   addEventListener("resize", () => (cast ? follow() : place()));
 
+  /** The video's own name, where the page's MediaSession says it (its player's metadata), else "". */
+  function mediaTitle() {
+    try {
+      const m = navigator.mediaSession && navigator.mediaSession.metadata;
+      return m && typeof m.title === "string" ? m.title.slice(0, 400) : "";
+    } catch (e) {
+      return "";
+    }
+  }
+
   function describe(v) {
     return {
       video: { currentSrc: v.currentSrc, src: v.src, sources: [...v.querySelectorAll("source")].map((s) => ({ src: s.src, type: s.type })),
@@ -190,7 +200,7 @@
       page: {
         // A video that has played to its end starts again from the beginning on the TV (a short clip on a loop); a
         // live stream (no end) from where the TV joins it.
-        title: document.title, pageUrl: location.href, userAgent: navigator.userAgent,
+        title: document.title, mediaTitle: mediaTitle(), pageUrl: location.href, userAgent: navigator.userAgent,
         currentTime: v.ended || v.duration === Infinity ? 0 : v.currentTime,
         lang: navigator.language,
         // A video the page never started (an iframe player waiting for its first click) plays on the TV; one paused

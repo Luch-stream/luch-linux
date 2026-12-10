@@ -1,0 +1,1 @@
+{"t":"media","via":"sender","src":[{"url":"http://192.168.1.20:47810/abc/film.mkv","mime":"video/x-matroska","w":3840,"h":2160,"codec":"hevc","fps":24}],"title":"film.mkv","subs":[{"id":"s1","url":"http://192.168.1.20:47810/abc/film.en.srt","mime":"application/x-subrip","lang":"en","label":"English"}]}

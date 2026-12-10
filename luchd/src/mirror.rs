@@ -317,6 +317,7 @@ pub fn expected_end(e: &str) -> bool {
     quiet_end(e)
         || e.starts_with(RECEIVER_BUSY)
         || e.starts_with(KMS_MISSING)
+        || e.starts_with(NO_SCREENCAST)
         || e.contains(SCREEN_GONE)
 }
 
@@ -336,6 +337,14 @@ const KMS_MISSING: &str = "the fast mode needs luch-kms, which is not installed 
 /// pipewiresrc's "target not found" in words: the portal's stream is gone (LUCH-19, 38).
 const SCREEN_GONE: &str =
     "the shared screen went away (sharing stopped from the desktop, or the screen was unplugged)";
+/// The desktop's xdg-desktop-portal has no screen sharing at all (LUCH-44).
+const NO_SCREENCAST: &str = "this desktop has no screen sharing (its xdg-desktop-portal has no \
+     org.freedesktop.portal.ScreenCast: Cinnamon, MATE and Xfce on X11 have none); the fast mode (luch-kms) \
+     captures without it";
+/// The compositor's stream and the capture agreed on no format (LUCH-4D, 3V): the kept choice is forgotten.
+const FORMAT_REFUSED: &str =
+    "the desktop's screen sharing offered no picture format this capture takes; the \
+     screen chosen before is forgotten: show again to pick it anew";
 
 /// How a show ended or did not start, when not as asked: an outcome is told to the person (MirrorFailed) and is
 /// nobody's failure, so it is never sent as a crash report; a failure is both.
@@ -499,8 +508,27 @@ pub(crate) fn portal_error(what: &str, e: ashpd::Error) -> String {
         Bus::FDO(f) => format!("{}: {}", f.name(), f.description().unwrap_or("no details")),
         e => e.to_string(),
     };
+    // LUCH-44: a portal without the interface at all (Cinnamon, MATE, Xfce on X11) answers InvalidArgs or
+    // UnknownInterface naming it, in the desktop's language.
+    let no_screencast = |e: &Bus| match e {
+        Bus::FDO(f) => {
+            let name = f.name();
+            let words = f.description().unwrap_or("");
+            (name.ends_with(".InvalidArgs")
+                || name.ends_with(".UnknownInterface")
+                || name.ends_with(".UnknownMethod"))
+                && (words.contains("org.freedesktop.portal.ScreenCast")
+                    || words.contains("org.freedesktop.portal.RemoteDesktop"))
+        }
+        _ => false,
+    };
     match e {
         ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled) => PORTAL_CANCELLED.into(),
+        ashpd::Error::Zbus(z) | ashpd::Error::Portal(ashpd::PortalError::ZBus(z))
+            if no_screencast(&z) =>
+        {
+            NO_SCREENCAST.to_string()
+        }
         ashpd::Error::Zbus(z) | ashpd::Error::Portal(ashpd::PortalError::ZBus(z)) => {
             format!("{what}: {}", bus(&z))
         }
@@ -2847,34 +2875,7 @@ fn pipeline(
     // frame is the receiver's size, and a window came out stretched. Not by vapostproc's add-borders: on AMD it cannot
     // work them out for a DMA-BUF output, and paints them green (NV12) or white (RGB).
     let (width, height) = (size.width, size.height);
-    let capture_size = if virtual_source {
-        format!(",width={width},height={height}")
-    } else {
-        String::new()
-    };
-    let (capture_caps, fit) = if in_memory && !on_gpu {
-        (
-            format!("video/x-raw,pixel-aspect-ratio=1/1{capture_size}"),
-            String::new(),
-        )
-    } else if in_memory {
-        let scaler = if gst::ElementFactory::find("videoconvertscale").is_some() {
-            "videoconvertscale n-threads=4"
-        } else {
-            "videoscale"
-        };
-        (
-            // KWin leaves the pixel aspect ratio open (1/2147483647 once fixated): the bars cannot be worked out
-            // from that. Screen pixels are square.
-            format!("video/x-raw,pixel-aspect-ratio=1/1{capture_size}"),
-            format!("! {scaler} add-borders=true ! video/x-raw,width={width},height={height},pixel-aspect-ratio=1/1 "),
-        )
-    } else {
-        (
-            format!("video/x-raw(memory:DMABuf){capture_size}"),
-            String::new(),
-        )
-    };
+    let (capture_caps, fit) = capture_caps(in_memory, on_gpu, virtual_source, width, height);
     let encode = match pic.encoding {
         Encoding::Va => format!(
             "{fit}! vapostproc {scale} ! {} ",
@@ -2928,6 +2929,42 @@ fn pipeline(
         p.use_clock(Some(&t.clock()));
     }
     Ok(p)
+}
+
+/// What pipewiresrc is asked for, and what puts it at the receiver's size after it (`fit`, in memory on the GPU; the
+/// CPU's chain scales on its own). A virtual screen is asked at the receiver's size first, then at any: KWin's
+/// virtual output (a restored one, or one resized mid-show) can be another size, and fixed width and height then
+/// agree on nothing ("no more input formats" at the start, not-negotiated mid-show: LUCH-4D..4I, 3V, 40).
+fn capture_caps(
+    in_memory: bool,
+    on_gpu: bool,
+    virtual_source: bool,
+    width: u32,
+    height: u32,
+) -> (String, String) {
+    // KWin leaves the pixel aspect ratio open (1/2147483647 once fixated): the bars cannot be worked out from that.
+    // Screen pixels are square.
+    let kind = if in_memory {
+        "video/x-raw,pixel-aspect-ratio=1/1"
+    } else {
+        "video/x-raw(memory:DMABuf)"
+    };
+    let caps = if virtual_source {
+        format!("{kind},width={width},height={height};{kind}")
+    } else {
+        kind.to_string()
+    };
+    let fit = if in_memory && on_gpu {
+        let scaler = if gst::ElementFactory::find("videoconvertscale").is_some() {
+            "videoconvertscale n-threads=4"
+        } else {
+            "videoscale"
+        };
+        format!("! {scaler} add-borders=true ! video/x-raw,width={width},height={height},pixel-aspect-ratio=1/1 ")
+    } else {
+        String::new()
+    };
+    (caps, fit)
 }
 
 /// What vapostproc hands the VA-API encoder: NV12 DMA-BUFs of `drm` at the picture's size, converted with BT.709
@@ -3126,7 +3163,48 @@ fn play_capture<R>(
             Err(e) => return Err(e),
         }
     }
+    // Neither way agreed with the portal's stream: a kept choice (a restored virtual output) is forgotten, so the
+    // next show asks with the dialog and gets a fresh stream instead of failing the same way at once.
+    // Only a portal's stream (it comes with its fd): niri's own output keeps no choice.
+    if portal.is_some_and(|(fd, node)| fd.is_some() && !test_node(node)) && forgets_choice(&last) {
+        if let Ok(dir) = crate::config_dir() {
+            forget_restore_tokens(&dir);
+        }
+        return Err(format_failure_words(&last));
+    }
     Err(last)
+}
+
+/// Whether a capture that would not start is one the portal's kept choice may be behind: pipewiresrc and the
+/// compositor's stream agreed on no format, not an encoder's refusal (vapostproc's not-negotiated, a link) that the
+/// ladder steps past in the same session.
+fn forgets_choice(e: &str) -> bool {
+    (e.contains("no more input formats") || e.contains("unhandled format"))
+        && !crate::ladder::portal_refused(e)
+}
+
+/// The portal's kept choices (`portal`'s restore tokens) in `dir`, removed.
+fn forget_restore_tokens(dir: &std::path::Path) {
+    // The plain ScreenCast's (portal) and the RemoteDesktop's that carries the receiver's input (input::portal).
+    for f in [
+        "restore-token",
+        "restore-token-virtual",
+        "restore-token-window",
+        "restore-token-remote",
+        "restore-token-remote-virtual",
+        "restore-token-remote-window",
+    ] {
+        let _ = std::fs::remove_file(dir.join(f));
+    }
+}
+
+/// A format failure in words for the person, with the pipeline's own after it for the report.
+fn format_failure_words(e: &str) -> String {
+    if forgets_choice(e) {
+        format!("{FORMAT_REFUSED} ({e})")
+    } else {
+        e.to_string()
+    }
 }
 
 /// What a show does about an error on its pipeline's bus.
@@ -6718,6 +6796,126 @@ mod tests {
         assert!(refused_restore_token(&ashpd::Error::Portal(
             ashpd::PortalError::InvalidArgument("Restore token is not valid".into())
         )));
+    }
+
+    #[test]
+    fn a_portal_without_screen_sharing_is_said_in_words() {
+        // LUCH-44: Cinnamon on X11 (xdg-desktop-portal 1.18 with the XApp backend) has no ScreenCast; the bus says
+        // so as InvalidArgs, in the desktop's language.
+        use ashpd::zbus::{fdo, Error as Bus};
+        let missing = |words: &str| Bus::FDO(Box::new(fdo::Error::InvalidArgs(words.into())));
+        for words in [
+            "Интерфейс “org.freedesktop.portal.ScreenCast” не существует",
+            "No such interface “org.freedesktop.portal.ScreenCast”",
+        ] {
+            let said = portal_error("portal", ashpd::Error::Zbus(missing(words)));
+            assert!(said.starts_with(NO_SCREENCAST), "{said}");
+            let said = portal_error(
+                "portal",
+                ashpd::Error::Portal(ashpd::PortalError::ZBus(missing(words))),
+            );
+            assert!(said.starts_with(NO_SCREENCAST), "{said}");
+        }
+        let unknown = Bus::FDO(Box::new(fdo::Error::UnknownInterface(
+            "org.freedesktop.portal.ScreenCast".into(),
+        )));
+        let said = portal_error("portal", ashpd::Error::Zbus(unknown));
+        assert!(said.starts_with(NO_SCREENCAST));
+        // Told to the person, not a crash report: one per attempt on every such desktop (review).
+        assert!(expected_end(&said) && !quiet_end(&said));
+        // Another InvalidArgs (a bad option) stays as the bus said it.
+        let other = portal_error("portal", ashpd::Error::Zbus(missing("bad option")));
+        assert_eq!(
+            other,
+            "portal: org.freedesktop.DBus.Error.InvalidArgs: bad option"
+        );
+    }
+
+    #[test]
+    fn a_virtual_screen_takes_any_size_when_its_own_will_not_agree() {
+        // LUCH-4D..4I, 3V, 40: KWin's virtual output (or a restored one) at another size than the receiver's made
+        // fixed width and height agree on nothing ("no more input formats"), at the start or once it changed size
+        // mid-show (not-negotiated). The receiver's size first, then any: the scaler makes it the receiver's.
+        gst::init().unwrap();
+        for (in_memory, on_gpu) in [(true, false), (true, true), (false, true)] {
+            let (caps, fit) = capture_caps(in_memory, on_gpu, true, 1920, 1080);
+            let parsed: gst::Caps = caps.parse().expect(&caps);
+            assert_eq!(parsed.size(), 2, "{caps}");
+            let first = parsed.structure(0).unwrap();
+            assert_eq!(first.get::<i32>("width").ok(), Some(1920), "{caps}");
+            assert_eq!(first.get::<i32>("height").ok(), Some(1080), "{caps}");
+            let any = parsed.structure(1).unwrap();
+            assert!(
+                !any.has_field("width") && !any.has_field("height"),
+                "{caps}"
+            );
+            assert_eq!(
+                parsed.features(0).unwrap().contains("memory:DMABuf"),
+                !in_memory,
+                "{caps}"
+            );
+            assert_eq!(
+                parsed.features(1).unwrap().contains("memory:DMABuf"),
+                !in_memory,
+                "{caps}"
+            );
+            // In memory on the GPU the scaler puts it at the receiver's size; on the CPU cpu_chain does.
+            assert_eq!(
+                fit.contains("add-borders=true"),
+                in_memory && on_gpu,
+                "{fit}"
+            );
+        }
+        // A screen or a window: any size, as before.
+        let (caps, _) = capture_caps(true, false, false, 1920, 1080);
+        assert_eq!(caps, "video/x-raw,pixel-aspect-ratio=1/1");
+        let (caps, _) = capture_caps(false, true, false, 1920, 1080);
+        assert_eq!(caps, "video/x-raw(memory:DMABuf)");
+    }
+
+    #[test]
+    fn a_kept_choice_that_will_not_agree_on_a_format_is_forgotten() {
+        // LUCH-4D..4H, 3V, 40: one show after another failed at once on a restored portal choice; forgotten, the
+        // next show asks with the dialog and gets a fresh stream.
+        let dir = std::env::temp_dir().join(format!("luch-tokens-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // The plain ScreenCast's and the RemoteDesktop's (input::portal, a receiver that takes input) (review).
+        let all = [
+            "restore-token",
+            "restore-token-virtual",
+            "restore-token-window",
+            "restore-token-remote",
+            "restore-token-remote-virtual",
+            "restore-token-remote-window",
+        ];
+        for f in all.iter().chain(["keep"].iter()) {
+            std::fs::write(dir.join(f), "t").unwrap();
+        }
+        forget_restore_tokens(&dir);
+        for f in all {
+            assert!(!dir.join(f).exists(), "{f}");
+        }
+        assert!(dir.join("keep").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+        // Which failures forget it: the format ones, not a stream that went away.
+        assert!(forgets_choice(
+            "pipeline: stream error: no more input formats (Some(\"x\"))"
+        ));
+        assert!(forgets_choice(
+            "pipeline: stream error: unhandled format (Some(\"x\"))"
+        ));
+        assert!(!forgets_choice(&format!("{SCREEN_GONE}: show again")));
+        // An encoder's refusal the ladder steps past is no fault of the kept choice (review).
+        assert!(!forgets_choice(
+            "pipeline: Internal data stream error. (Some(\"/GstPipeline:pipeline0/GstVaPostProc:vapostproc0: \
+             streaming stopped, reason not-negotiated (-4)\"))"
+        ));
+        assert!(!forgets_choice("pipeline: could not link vapostproc1 to v"));
+        // The words the person sees after it.
+        let said =
+            format_failure_words("pipeline: stream error: no more input formats (Some(\"x\"))");
+        assert!(said.starts_with(FORMAT_REFUSED), "{said}");
+        assert_eq!(format_failure_words("pipeline: other"), "pipeline: other");
     }
 
     #[test]

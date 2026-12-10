@@ -238,6 +238,7 @@
     if (o.mime) out.mime = o.mime;
     if (o.playbackRate && o.playbackRate !== 1) out.rate = o.playbackRate;
     if (o.paused) out.paused = true;
+    if (o.tabPage) out.page = o.tabPage;
     if (o.poster && /^https?:/.test(o.poster)) out.poster = o.poster;
     const headers = {};
     if (o.pageUrl && /^https?:/.test(o.pageUrl)) {
@@ -255,6 +256,37 @@
     const subs = (o.subs || []).filter((s) => /^https?:/.test(s));
     if (subs.length) out.subs = subs;
     return out;
+  }
+
+  // The speeds the TV plays (PROTOCOL.md 4b: 0.25 to 4) and how many sites keep theirs.
+  const RATE_MIN = 0.25, RATE_MAX = 4, RATE_SITES = 200;
+  const isRate = (r) => typeof r === "number" && Number.isFinite(r) && r >= RATE_MIN && r <= RATE_MAX;
+
+  /**
+   * The speed the person chose on a site (`site`: the tab's host), remembered for its next cast: a new object, the
+   * site newest, at most 200 sites (the oldest go); 1× forgets the site. Anything else changes nothing.
+   */
+  function rememberRate(rates, site, rate) {
+    if (!site || !isRate(rate)) return rates;
+    rate = Math.round(rate * 1000) / 1000; // a receiver's float32 (1.100000023841858) is 1.1
+    const out = {};
+    for (const [k, v] of Object.entries(rates || {})) if (k !== site && isRate(v)) out[k] = v;
+    if (rate !== 1) out[site] = rate;
+    const keys = Object.keys(out);
+    for (const k of keys.slice(0, Math.max(0, keys.length - RATE_SITES))) delete out[k];
+    return out;
+  }
+
+  /**
+   * A cast's speed: the page's own when it is not 1× (the person set it there; held to 0.25–4, as the TV would),
+   * else the site's remembered one. A page's 1× is its default too, so it cannot tell a 1× chosen from none.
+   */
+  function rateFor(rates, site, pageRate) {
+    if (typeof pageRate === "number" && Number.isFinite(pageRate) && pageRate > 0 && pageRate !== 1) {
+      return Math.min(RATE_MAX, Math.max(RATE_MIN, pageRate));
+    }
+    const r = rates && site ? rates[site] : undefined;
+    return isRate(r) ? r : 1;
   }
 
   /**
@@ -630,7 +662,7 @@
     return { id, path: { 16: `icons/${id}-${ink}-16.png`, 32: `icons/${id}-${ink}-32.png` } };
   }
 
-  const api = { trayIcon, levelsText, withLevels, whyNoSource, noSourceText, playsDash, youtubeLink, isSegment, mediaElements, chooseVideo, qualityOf, variantLinks, sourcesOf, isSubtitle, kindOf, mimeOf, isPrivateHost, chooseVia, pickSource, castOptions, retryVia, refusal, clock,
+    const api = { trayIcon, levelsText, withLevels, whyNoSource, noSourceText, playsDash, youtubeLink, isSegment, mediaElements, chooseVideo, qualityOf, variantLinks, sourcesOf, isSubtitle, kindOf, mimeOf, isPrivateHost, chooseVia, pickSource, castOptions, rememberRate, rateFor, retryVia, refusal, clock,
     positionNow, passedBack, toBase64, pump, hostProblem, hostText, downloadsFor, screenNote, castAnswered, inFlightState, SCREEN_WAIT_MS, CHUNK, WINDOW, MIME, DOWNLOADS };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.LuchCore = api;
