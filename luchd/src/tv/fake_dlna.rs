@@ -87,6 +87,8 @@ pub struct Av {
     pub sink: String,
     /// Seek answered 701 while STOPPED (AVTransport lets a renderer seek there or not).
     pub no_seek_stopped: bool,
+    /// Seek answered OK while STOPPED and not done (a renderer with no pipeline yet that says yes anyway).
+    pub ignores_seek_stopped: bool,
     /// Where it played from each time it started playing (seconds), in order.
     pub played_from: Vec<f64>,
 }
@@ -143,6 +145,7 @@ impl FakeRenderer {
             fetches: Vec::new(),
             sink: TV_SINK.into(),
             no_seek_stopped: false,
+            ignores_seek_stopped: false,
             played_from: Vec::new(),
         }));
         let (desc, a) = (DESCRIPTION.replace("{UDN}", &udn), av.clone());
@@ -471,6 +474,9 @@ async fn act(
             let t = parse_hms(&args["Target"]).ok_or((711, "Illegal seek target"))?;
             if t > a.dur {
                 return Err((711, "Illegal seek target"));
+            }
+            if a.state == "STOPPED" && a.ignores_seek_stopped {
+                return Ok(vec![]);
             }
             a.pos = t;
             if a.state == "PLAYING" {

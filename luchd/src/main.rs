@@ -5532,13 +5532,17 @@ async fn start_live_sound(
         _ = &mut captured => tokio::time::timeout(SPEAKER_GRACE, &mut play).await.ok(),
     };
     let Some(played) = played else {
-        let stopped = match &d.control {
-            tv::Control::Dlna { .. } => tv::dlna::stop(&d, http).await,
-            _ => tv::castv2::close_receiver(&d).await,
-        };
-        if let Err(e) = stopped {
-            eprintln!("[luchd] {}: could not stop it: {e}", d.name);
-        }
+        // Stopped on the side: the call answers at the grace's end, not after the speaker's own timeouts.
+        let (speaker, http) = (d.clone(), http.clone());
+        tokio::spawn(async move {
+            let stopped = match &speaker.control {
+                tv::Control::Dlna { .. } => tv::dlna::stop(&speaker, &http).await,
+                _ => tv::castv2::close_receiver(&speaker).await,
+            };
+            if let Err(e) = stopped {
+                eprintln!("[luchd] {}: could not stop it: {e}", speaker.name);
+            }
+        });
         return Err(fdo::Error::Failed(format!(
             "{}: the sound stopped before it played",
             d.name

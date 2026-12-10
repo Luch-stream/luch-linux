@@ -338,6 +338,12 @@ pub async fn run(codec: &'static str, secs: u64, drift_ppm: f64, way: Way) -> Ru
             Way::Record => 100,
         }))
         .await;
+        // A frame that never came back would leave the count short for ever: a failure, not a hang.
+        assert!(
+            Instant::now() < until + Duration::from_secs(120),
+            "{} of {frames} frames came back",
+            recorded()
+        );
         assert!(
             !session.is_finished(),
             "the session ended early: {:?}",

@@ -588,8 +588,8 @@ async fn a_dlna_tv_stopped_on_its_remote_or_by_us() {
 }
 
 /// A show paused at 0:30 cast again (a re-cast, a hand-over from mirroring) starts there and stays paused: a DLNA
-/// renderer is sent the Seek before Play, so it never plays from the start first; one that seeks only once it plays
-/// still gets there.
+/// renderer is sent the Seek before Play, so it never plays from the start first; one that seeks only once it plays,
+/// or says yes to a Seek while stopped and does nothing, still gets there.
 #[tokio::test]
 async fn a_dlna_tv_given_a_paused_show_seeks_before_it_plays() {
     let srv = files().await;
@@ -605,9 +605,11 @@ async fn a_dlna_tv_given_a_paused_show_seeks_before_it_plays() {
         LOOPBACK,
     )
     .unwrap();
-    for refuses in [false, true] {
+    // Taken while stopped; refused (701); said yes to and not done.
+    for (refuses, ignores) in [(false, false), (true, false), (false, true)] {
         let fake = FakeRenderer::start(600.0).await;
         fake.av.lock().unwrap().no_seek_stopped = refuses;
+        fake.av.lock().unwrap().ignores_seek_stopped = ignores;
         let http = reqwest::Client::new();
         let d = ssdp::describe(&http, &fake.location)
             .await
@@ -620,7 +622,7 @@ async fn a_dlna_tv_given_a_paused_show_seeks_before_it_plays() {
         assert!(p["pos"].as_f64().unwrap() >= 30.0, "{p}");
         let a = fake.av.lock().unwrap();
         let at = |x: &str| a.actions.iter().position(|y| y == x);
-        if refuses {
+        if refuses || ignores {
             assert!(
                 at("Play") < a.actions.iter().rposition(|y| y == "Seek"),
                 "{:?}",
@@ -2600,5 +2602,57 @@ mod speakers {
                 .is_err(),
             "a stop on the speaker is no failure"
         );
+        assert!(
+            cast.tv.lock().unwrap().app.is_some(),
+            "the receiver app stopped on the speaker is the speaker's to keep"
+        );
+    }
+
+    /// A DLNA speaker whose renderer fails while it plays the live stream (its transport in ERROR) ends the session as
+    /// an error the person is told, as a Cast speaker's does.
+    #[tokio::test]
+    async fn a_dlna_speaker_that_fails_while_it_plays_is_told() {
+        use futures_util::StreamExt;
+        let _seen = crate::p2p::sightings::TEST_LOCK.lock().await;
+        let dlna = FakeRenderer::start(600.0).await;
+        dlna.av.lock().unwrap().sink = "http-get:*:audio/x-wav:*".into();
+        let http = reqwest::Client::new();
+        let d = ssdp::describe(&http, &dlna.location)
+            .await
+            .unwrap()
+            .unwrap();
+        let id = d.id.clone();
+        let name = d.name.clone();
+        let tvs = Tvs::new();
+        tvs.saw(d);
+        let Some((client, _server, dest)) = luchd_with(tvs).await else {
+            eprintln!("no session bus: skipped");
+            return;
+        };
+        let rule = zbus::MatchRule::builder()
+            .msg_type(zbus::message::Type::Signal)
+            .member("MirrorFailed")
+            .unwrap()
+            .build();
+        let mut failed = zbus::MessageStream::for_match_rule(rule, &client, Some(8))
+            .await
+            .unwrap();
+        call(&client, &dest, "Mirror", &(id.as_str(), "audio"))
+            .await
+            .unwrap();
+        dlna.av.lock().unwrap().state = "ERROR";
+        let reason = timeout(Duration::from_secs(10), async {
+            loop {
+                let m = failed.next().await.unwrap().unwrap();
+                let (from, reason): (String, String) = m.body().deserialize().unwrap();
+                if from == id {
+                    return reason;
+                }
+            }
+        })
+        .await
+        .expect("MirrorFailed for the DLNA speaker");
+        assert!(reason.contains(&name), "{reason}");
+        assert!(reason.contains("could not play"), "{reason}");
     }
 }

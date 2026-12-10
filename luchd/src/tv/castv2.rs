@@ -1077,7 +1077,7 @@ impl Player {
                         }
                         "CLOSE" if m.namespace == NS_CONNECTION => break "receiver",
                         // Its player's error, told unasked while this computer's sound plays: the stream is over.
-                        "ERROR" | "LOAD_FAILED" if self.live && answer.is_none() => {
+                        "ERROR" | "LOAD_FAILED" if self.live && answer.is_none() && m.namespace == NS_MEDIA => {
                             if let Ending::Yes(why) = self.fail("the Chromecast could not play it", &mut ends.tell) { break why; }
                         }
                         _ => {
