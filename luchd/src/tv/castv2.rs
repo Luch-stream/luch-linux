@@ -646,6 +646,33 @@ pub async fn wake(d: &Device) -> Result<(), String> {
     Ok(())
 }
 
+/// Closes the Default Media Receiver on `d` if it runs there, on a connection of its own: what a start that was let
+/// go of (its LOAD never answered) left launched.
+pub async fn close_receiver(d: &Device) -> Result<(), String> {
+    timeout(Duration::from_secs(5), async {
+        let mut ch = Channel::open(d).await.map_err(|e| e.to_string())?;
+        ch.send(PLATFORM, NS_CONNECTION, &json!({"type": "CONNECT"}))
+            .await
+            .map_err(|e| e.to_string())?;
+        let id = ch
+            .request(PLATFORM, NS_RECEIVER, json!({"type": "GET_STATUS"}))
+            .await
+            .map_err(|e| e.to_string())?;
+        let v = ch.answer(id, Duration::from_secs(3)).await?;
+        match app_in(&v, DEFAULT_MEDIA_RECEIVER) {
+            Some((app, transport)) => ch.close_app(&app, &transport).await,
+            None => {
+                let _ = ch
+                    .send(PLATFORM, NS_CONNECTION, &json!({"type": "CLOSE"}))
+                    .await;
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| "the Chromecast did not answer".to_string())?
+}
+
 /// Launches the Default Media Receiver on `d` and loads `m`; returns once it plays or buffers.
 pub async fn play(
     d: &Device,
@@ -721,6 +748,8 @@ async fn play_with(
         pending: HashMap::new(),
         album: None,
         turning: HashMap::new(),
+        live,
+        failed: None,
     };
     match p.status(&first, &mut ends.tell) {
         // Over before it began (a picture shown and done, an error): the session ends with this.
@@ -783,6 +812,8 @@ pub async fn show_photos(
         pending: HashMap::new(),
         album: Some(a),
         turning: HashMap::new(),
+        live: false,
+        failed: None,
     };
     match p.status(&answer, &mut ends.tell) {
         Ending::Yes(why) => ends.tell.stopped(why),
@@ -808,6 +839,11 @@ struct Player {
     album: Option<Album>,
     /// The turn each LOAD in flight makes, by its request id.
     turning: HashMap<u64, Turn>,
+    /// This computer's sound as a live stream (tv/live.rs), which has no end of its own.
+    live: bool,
+    /// Why the receiver could not play it (IDLE with ERROR, an ERROR of its player; a live stream "finished"): a live
+    /// one's app is closed and its end says this (`stopped_because("error", ..)`).
+    failed: Option<&'static str>,
 }
 
 /// How a MEDIA_STATUS ends a session, if it does.
@@ -848,14 +884,15 @@ impl Player {
             "PAUSED" => "paused",
             "BUFFERING" | "LOADING" => "loading",
             "IDLE" => match s["idleReason"].as_str() {
+                // A live stream has no end: one that finished was cut off.
+                Some("FINISHED") if self.live => {
+                    return self.fail("the speaker stopped playing the stream", tell);
+                }
                 Some("FINISHED") => {
                     tell.tell("ended", self.dur.unwrap_or(pos), self.dur, self.rate);
                     return Ending::Yes("ended");
                 }
-                Some("ERROR") => {
-                    tell.error("the Chromecast could not play it");
-                    return Ending::Yes("receiver");
-                }
+                Some("ERROR") => return self.fail("the Chromecast could not play it", tell),
                 Some("INTERRUPTED") => return Ending::Yes("replaced"),
                 Some(_) => return Ending::Yes("receiver"),
                 None => "loading",
@@ -865,6 +902,13 @@ impl Player {
         self.last = (state.to_string(), pos, Instant::now());
         tell.tell(state, pos, self.dur, self.rate);
         Ending::No
+    }
+
+    /// The receiver could not play it: told as an error, and the session ends.
+    fn fail(&mut self, why: &'static str, tell: &mut super::Teller) -> Ending {
+        self.failed = Some(why);
+        tell.error(why);
+        Ending::Yes("receiver")
     }
 
     /// A MEDIA_STATUS while pictures are shown: the receiver goes IDLE between them (INTERRUPTED by the next LOAD,
@@ -1032,6 +1076,10 @@ impl Player {
                             if app_in(&v, DEFAULT_MEDIA_RECEIVER).is_none_or(|(s, _)| s != self.app_session) { break "replaced"; }
                         }
                         "CLOSE" if m.namespace == NS_CONNECTION => break "receiver",
+                        // Its player's error, told unasked while this computer's sound plays: the stream is over.
+                        "ERROR" | "LOAD_FAILED" if self.live && answer.is_none() && m.namespace == NS_MEDIA => {
+                            if let Ending::Yes(why) = self.fail("the Chromecast could not play it", &mut ends.tell) { break why; }
+                        }
                         _ => {
                             if let Some(id) = v["requestId"].as_u64() { self.turning.remove(&id); }
                             if let Some(r) = answer {
@@ -1045,7 +1093,15 @@ impl Player {
         for (_, r) in self.pending.drain() {
             let _ = r.send(Err("the Chromecast is no longer playing".into()));
         }
-        ends.tell.stopped(why);
+        // A speaker whose player failed on this computer's sound is not left with the receiver app on a dead stream,
+        // as luch-win does; one stopped on the speaker, or taken by another sender, is the speaker's to keep.
+        match self.failed.filter(|_| self.live) {
+            Some(failed) => {
+                self.ch.close_app(&self.app_session, &self.transport).await;
+                ends.tell.stopped_because("error", failed);
+            }
+            None => ends.tell.stopped(why),
+        }
     }
 }
 
@@ -1242,5 +1298,19 @@ mod tests {
         assert_eq!(l["activeTrackIds"], json!([1]));
         assert_eq!(l["currentTime"], 12.0);
         assert_eq!(l["autoplay"], true);
+        // A show paused at 0:30 cast again: where it starts and that it stays paused go in the one LOAD, so the
+        // receiver never plays from the start first.
+        let paused = load(
+            &Media {
+                start: 30.0,
+                paused: true,
+                ..m
+            },
+            "s-1",
+        );
+        assert_eq!(
+            (paused["currentTime"].clone(), paused["autoplay"].clone()),
+            (json!(30.0), json!(false))
+        );
     }
 }

@@ -356,12 +356,14 @@ impl Drop for Listener {
 /// The session's control channel for a speaker that fetches the stream: the capture's `start` is answered with
 /// `ready` at once (the renderer fetches only once the capture runs); once the renderer plays (`tv`) its end (stopped
 /// on the speaker, another app or phone took it) stops the capture, and the capture's end stops the renderer. A
-/// renderer that never took the link (`tv` dropped) ends the session too.
+/// renderer that never took the link (`tv` dropped) ends the session too. A renderer that could not play it (its
+/// end's reason "error") leaves its words in `failed` before the capture is stopped, for the person to be told.
 pub async fn serve(
     live: Arc<Live>,
     tv: oneshot::Receiver<super::Session>,
     mut cmd: mpsc::Receiver<Cmd>,
     events: broadcast::Sender<Value>,
+    failed: Arc<Mutex<Option<String>>>,
 ) {
     let mut tv = tv;
     let mut session: Option<super::Session> = None;
@@ -405,9 +407,12 @@ pub async fn serve(
                     None => std::future::pending().await,
                 }
             } => {
-                let over = changed.is_err()
-                    || state.as_ref().is_some_and(|w| w.borrow()["state"] == "stopped");
-                if over {
+                let end = state.as_ref().map(|w| w.borrow().clone()).unwrap_or_default();
+                if end["state"] == "stopped" && end["reason"] == "error" {
+                    let why = end["detail"].as_str().unwrap_or("it could not play the stream");
+                    *failed.lock().unwrap() = Some(why.to_string());
+                }
+                if changed.is_err() || end["state"] == "stopped" {
                     stopped(&events, "screen_closed");
                     return;
                 }
@@ -561,7 +566,7 @@ mod tests {
         let (tv_tx, tv_rx) = oneshot::channel();
         let (cmd, cmd_rx) = mpsc::channel(4);
         let (ev, mut evs) = broadcast::channel(16);
-        let task = tokio::spawn(serve(live.clone(), tv_rx, cmd_rx, ev));
+        let task = tokio::spawn(serve(live.clone(), tv_rx, cmd_rx, ev, Arc::default()));
         cmd.send(Cmd::Send(json!({"t": "start"}))).await.unwrap();
         let ready = loop {
             let v = evs.recv().await.unwrap();
@@ -586,7 +591,7 @@ mod tests {
         let (tv_tx, tv_rx) = oneshot::channel::<super::super::Session>();
         let (_cmd, cmd_rx) = mpsc::channel(4);
         let (ev, mut evs) = broadcast::channel(16);
-        let task = tokio::spawn(serve(live, tv_rx, cmd_rx, ev));
+        let task = tokio::spawn(serve(live, tv_rx, cmd_rx, ev, Arc::default()));
         drop(tv_tx);
         let stop = loop {
             let v = evs.recv().await.unwrap();

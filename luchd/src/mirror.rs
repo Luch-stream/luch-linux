@@ -199,6 +199,54 @@ pub struct Target {
 pub struct Tone {
     pub freq: f64,
     pub drift_ppm: f64,
+    /// Set (the sound path's recorded runs): the tone is not live but made a 5 ms buffer at a time as the gate lets
+    /// one through, so what luchd sends is the same however busy the machine is (no wall clock to fall behind).
+    pub gate: Option<&'static Gate>,
+}
+
+/// Lets a paced tone's buffers through one permit each (`Tone::gate`); once closed, none.
+#[derive(Debug, Default)]
+pub struct Gate {
+    /// Permits left, and whether it is closed.
+    state: Mutex<(u64, bool)>,
+    turn: std::sync::Condvar,
+}
+
+impl PartialEq for Gate {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+
+impl Gate {
+    /// `n` more buffers may go.
+    #[cfg(test)]
+    pub fn allow(&self, n: u64) {
+        self.state.lock().unwrap().0 += n;
+        self.turn.notify_all();
+    }
+
+    /// Nothing more goes: a buffer waiting is let go of (and dropped).
+    #[cfg(test)]
+    pub fn close(&self) {
+        self.state.lock().unwrap().1 = true;
+        self.turn.notify_all();
+    }
+
+    /// Waits for a permit and takes it; false once closed.
+    fn pass(&self) -> bool {
+        let mut s = self.state.lock().unwrap();
+        loop {
+            if s.1 {
+                return false;
+            }
+            if s.0 > 0 {
+                s.0 -= 1;
+                return true;
+            }
+            s = self.turn.wait(s).unwrap();
+        }
+    }
 }
 
 impl Tone {
@@ -212,14 +260,16 @@ impl Tone {
         Some(Tone {
             freq,
             drift_ppm: num("LUCH_TEST_DRIFT_PPM").unwrap_or(0.0),
+            gate: None,
         })
     }
 
     /// The source in a pipeline description: half of full scale, in 5 ms buffers.
     fn source(&self) -> String {
         format!(
-            "audiotestsrc is-live=true wave=sine freq={} volume=0.5 samplesperbuffer=240 \
+            "audiotestsrc is-live={} wave=sine freq={} volume=0.5 samplesperbuffer=240 \
              ! audio/x-raw,format=S16LE,rate=48000,channels=2",
+            self.gate.is_none(),
             self.freq
         )
     }
@@ -2935,6 +2985,21 @@ fn pipeline(
     if let Some(t) = tone.filter(|t| t.drift_ppm != 0.0) {
         p.use_clock(Some(&t.clock()));
     }
+    if let Some(gate) = tone.and_then(|t| t.gate) {
+        let pad = p
+            .by_name(SOUND_ELEMENT)
+            .and_then(|e| e.static_pad("src"))
+            .ok_or("pipeline: the tone has no source pad")?;
+        pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+            if gate.pass() {
+                gst::PadProbeReturn::Ok
+            } else {
+                // Closed: the session is ending; the tone waits instead of spinning until the pipeline stops.
+                std::thread::sleep(std::time::Duration::from_millis(AUDIO_FRAME_MS as u64));
+                gst::PadProbeReturn::Drop
+            }
+        });
+    }
     Ok(p)
 }
 
@@ -3615,13 +3680,21 @@ fn wire(
     let last: Arc<Mutex<Option<(std::time::Instant, u64)>>> = Arc::default();
     // Bumped (under `last`'s lock) each time the capture delivered sound: what ends a stretch of silence.
     let delivered = Arc::new(AtomicU64::new(0));
-    keep_even(
-        asink.downgrade(),
-        audio.clone(),
-        last.clone(),
-        delivered.clone(),
-        pcm,
-    );
+    // A sound source that is not live (a paced test tone, `Tone::gate`) makes its sound as it is let, never by the
+    // wall clock: it has no stall to fill, and a busy machine's slowness is no capture's stop.
+    let live = p
+        .by_name(SOUND_ELEMENT)
+        .filter(|e| e.find_property("is-live").is_some())
+        .is_none_or(|e| e.property::<bool>("is-live"));
+    if live {
+        keep_even(
+            asink.downgrade(),
+            audio.clone(),
+            last.clone(),
+            delivered.clone(),
+            pcm,
+        );
+    }
     asink.set_callbacks(
         gst_app::AppSinkCallbacks::builder()
             .new_sample(move |s| {
@@ -6307,6 +6380,7 @@ mod tests {
         let tone = Tone {
             freq: 440.0,
             drift_ppm: 0.0,
+            gate: None,
         };
         for pcm in [true, false] {
             let p = pipeline(
@@ -8802,6 +8876,7 @@ mod tests {
             tone: Some(Tone {
                 freq: 997.0,
                 drift_ppm: 0.0,
+                gate: None,
             }),
         };
         let (_ctl_tx, ctl_rx) = mpsc::channel(4);

@@ -150,17 +150,11 @@ impl Lan {
     }
 }
 
-/// The gateway of `ifname`'s default route in /proc/net/route (the main table; each address is the hex of its
-/// in-memory u32, so its bytes in this machine's order are the address's bytes).
+/// The gateway of `ifname`'s default route in /proc/net/route.
 fn gateway(route: &str, ifname: &str) -> Option<Ipv4Addr> {
-    route.lines().skip(1).find_map(|l| {
-        let f: Vec<_> = l.split_whitespace().collect();
-        if f.len() < 3 || f[0] != ifname || f[1] != "00000000" {
-            return None;
-        }
-        let g = u32::from_str_radix(f[2], 16).ok().filter(|&g| g != 0)?;
-        Some(Ipv4Addr::from(g.to_ne_bytes()))
-    })
+    scan::gateways(route)
+        .into_iter()
+        .find_map(|(n, g)| (n == ifname).then_some(g))
 }
 
 /// Whether receiver `r` was last seen on one of the networks `now`. One remembered before luchd kept networks (no

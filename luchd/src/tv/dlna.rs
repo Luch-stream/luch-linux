@@ -177,7 +177,7 @@ pub async fn play(
     http: &reqwest::Client,
 ) -> Result<(Session, mpsc::UnboundedReceiver<Value>), String> {
     let meta = didl(&m);
-    play_with(d, m, meta, http).await
+    play_with(d, m, meta, http, false).await
 }
 
 /// Starts this computer's sound on the renderer: `m` is the live stream's link, `f` its format.
@@ -188,7 +188,7 @@ pub async fn play_live(
     http: &reqwest::Client,
 ) -> Result<(Session, mpsc::UnboundedReceiver<Value>), String> {
     let meta = didl_live(&m, f);
-    play_with(d, m, meta, http).await
+    play_with(d, m, meta, http, true).await
 }
 
 async fn play_with(
@@ -196,6 +196,7 @@ async fn play_with(
     m: Media,
     meta: String,
     http: &reqwest::Client,
+    live: bool,
 ) -> Result<(Session, mpsc::UnboundedReceiver<Value>), String> {
     let Control::Dlna {
         av_transport,
@@ -219,11 +220,42 @@ async fn play_with(
         ],
     )
     .await?;
+    // Where it starts goes before Play (AVTransport lets a stopped renderer seek), so a show paused at 0:30 and cast
+    // again never plays from the start first; a renderer that seeks only once it plays, or said yes and did not, is
+    // sought then (`run`).
+    let sought = m.start > 0.0
+        && av
+            .call(
+                "Seek",
+                &[
+                    ("InstanceID", "0"),
+                    ("Unit", "REL_TIME"),
+                    ("Target", &hms(m.start)),
+                ],
+            )
+            .await
+            .is_ok();
     av.call("Play", &[("InstanceID", "0"), ("Speed", "1")])
         .await?;
     let (s, ends, states) = session();
-    tokio::spawn(run(av, rc, ends, m));
+    tokio::spawn(run(av, rc, ends, m, sought, live));
     Ok((s, states))
+}
+
+/// Stops the renderer, on a request of its own: what a start that was let go of left playing.
+pub async fn stop(d: &Device, http: &reqwest::Client) -> Result<(), String> {
+    let Control::Dlna {
+        av_transport,
+        av_type,
+        ..
+    } = &d.control
+    else {
+        return Err("not a DLNA renderer".into());
+    };
+    Soap::new(http, av_transport, av_type)
+        .call("Stop", &[("InstanceID", "0")])
+        .await
+        .map(|_| ())
 }
 
 /// Shows the album's pictures on the renderer, each by SetAVTransportURI and Play (album.rs); returns once it took
@@ -395,15 +427,19 @@ async fn poll(av: &Soap) -> Result<Seen, String> {
     })
 }
 
-/// The session: polls the TV, tells its state, does what it is asked, until it ends.
-async fn run(av: Soap, rc: Option<Soap>, mut ends: Ends, m: Media) {
+/// The session: polls the TV, tells its state, does what it is asked, until it ends. `sought`: the start position
+/// was taken before Play, and is checked once it plays. `live`: this computer's sound (tv/live.rs), whose failure
+/// ends as an error the person is told (`stopped_because("error", ..)`).
+async fn run(av: Soap, rc: Option<Soap>, mut ends: Ends, m: Media, sought: bool, live: bool) {
     let started = Instant::now();
     let mut seen = Seen::default();
     let mut played = false;
     let mut playing_since: Option<Instant> = None;
     let mut failures = 0;
-    // A start position and a paused start can only be set once the TV plays.
+    // A start position and a paused start are set once the TV plays: one taken before Play (`sought`) only if the
+    // renderer is not there (some say yes to a Seek while stopped and do nothing).
     let mut start_at = (m.start > 0.0).then_some(m.start);
+    let mut failed: Option<&'static str> = None;
     let mut pause_once = m.paused;
     let mut tick = tokio::time::interval(POLL);
     let why = loop {
@@ -455,7 +491,7 @@ async fn run(av: Soap, rc: Option<Soap>, mut ends: Ends, m: Media) {
                     "PLAYING" if now.dur.is_none() && playing_since.get_or_insert_with(Instant::now).elapsed() < LIVE_AFTER => "loading",
                     "PLAYING" => {
                         played = true;
-                        if let Some(t) = start_at.take() {
+                        if let Some(t) = start_at.take().filter(|t| !sought || now.pos < t - 2.0) {
                             let _ = av.call("Seek", &[("InstanceID", "0"), ("Unit", "REL_TIME"), ("Target", &hms(t))]).await;
                         }
                         if std::mem::take(&mut pause_once) {
@@ -465,6 +501,7 @@ async fn run(av: Soap, rc: Option<Soap>, mut ends: Ends, m: Media) {
                     }
                     "PAUSED_PLAYBACK" | "PAUSED_RECORDING" => { played = true; "paused" }
                     "ERROR" => {
+                        failed = Some("the TV could not play it");
                         ends.tell.error("the TV could not play it");
                         break "receiver";
                     }
@@ -478,7 +515,8 @@ async fn run(av: Soap, rc: Option<Soap>, mut ends: Ends, m: Media) {
                         break "receiver";
                     }
                     _ if started.elapsed() > START_WITHIN => {
-                        ends.tell.error("the TV did not start playing it (it may not know this kind of file)");
+                        failed = Some("the TV did not start playing it (it may not know this kind of file)");
+                        ends.tell.error(failed.unwrap_or_default());
                         break "receiver";
                     }
                     _ => "loading",
@@ -488,7 +526,10 @@ async fn run(av: Soap, rc: Option<Soap>, mut ends: Ends, m: Media) {
             }
         }
     };
-    ends.tell.stopped(why);
+    match failed.filter(|_| live) {
+        Some(f) => ends.tell.stopped_because("error", f),
+        None => ends.tell.stopped(why),
+    }
 }
 
 /// Links are equal for a TV that echoes them back percent-decoded or with its own escaping.

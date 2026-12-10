@@ -740,7 +740,8 @@ impl Teller {
     }
 
     /// The end: `reason` "ended" (played to the end), "sender" (StopCast), "receiver" (stopped on the TV),
-    /// "replaced" (something else plays there now) or "gone" (the TV went away).
+    /// "replaced" (something else plays there now), "gone" (the TV went away) or "error" (it could not play this
+    /// computer's sound, its words the `detail`: `stopped_because`).
     pub fn stopped(&mut self, reason: &str) {
         self.send(json!({"t": "media_state", "state": "stopped", "reason": reason}));
     }

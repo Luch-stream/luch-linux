@@ -5487,7 +5487,17 @@ async fn start_live_sound(
     let (cmd_tx, cmd_rx) = mpsc::channel(16);
     let (ev_tx, events_rx) = broadcast::channel(64);
     let (tv_tx, tv_rx) = oneshot::channel();
-    tokio::spawn(live::serve(stream.clone(), tv_rx, cmd_rx, ev_tx));
+    // What the speaker said when it could not play it (live::serve), told once the capture ended.
+    let failed: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
+    tokio::spawn(live::serve(
+        stream.clone(),
+        tv_rx,
+        cmd_rx,
+        ev_tx,
+        failed.clone(),
+    ));
+    // Dropped once the capture ended (stopped here, or it broke off).
+    let (captured_tx, mut captured) = oneshot::channel::<()>();
     {
         let (st, conn, row, name, token, stop_tx, stream) = (
             st.clone(),
@@ -5499,6 +5509,7 @@ async fn start_live_sound(
             stream.clone(),
         );
         tokio::spawn(async move {
+            let _captured = captured_tx;
             #[cfg(not(test))]
             let res = mirror::run(target, cmd_tx, events_rx, stop_rx, stats.clone()).await;
             #[cfg(test)]
@@ -5520,7 +5531,14 @@ async fn start_live_sound(
                 }
             }
             changed(&conn).await;
+            let failed = failed.lock().unwrap().take();
             match res {
+                // The speaker could not play it (its player's error): an outcome the person is told, no crash.
+                Ok(_) if failed.is_some() => {
+                    let why = failed.unwrap_or_default();
+                    eprintln!("[luchd] {name}: the speaker failed: {why}");
+                    mirror_failed(&conn, &row, &format!("{name}: {why}")).await;
+                }
                 Ok(why) => eprintln!("[luchd] {name}: sound ended ({why})"),
                 Err(e) => {
                     eprintln!("[luchd] {name}: sound failed: {e}");
@@ -5532,9 +5550,36 @@ async fn start_live_sound(
             }
         });
     }
-    let played = match &d.control {
-        tv::Control::Dlna { .. } => tv::dlna::play_live(&d, media, &format, http).await,
-        _ => tv::castv2::play_live(&d, media).await,
+    let play = async {
+        match &d.control {
+            tv::Control::Dlna { .. } => tv::dlna::play_live(&d, media, &format, http).await,
+            _ => tv::castv2::play_live(&d, media).await,
+        }
+    };
+    tokio::pin!(play);
+    // Stopped (or the sound broke off) while the speaker is being told to play: it gets a moment to answer, so its
+    // session can be stopped; one that does not (a receiver may never answer a live stream that went quiet) is let
+    // go of and stopped on a connection of its own, as luch-win does. Never the LOAD's whole 30 s.
+    let played = tokio::select! {
+        r = &mut play => Some(r),
+        _ = &mut captured => tokio::time::timeout(SPEAKER_GRACE, &mut play).await.ok(),
+    };
+    let Some(played) = played else {
+        // Stopped on the side: the call answers at the grace's end, not after the speaker's own timeouts.
+        let (speaker, http) = (d.clone(), http.clone());
+        tokio::spawn(async move {
+            let stopped = match &speaker.control {
+                tv::Control::Dlna { .. } => tv::dlna::stop(&speaker, &http).await,
+                _ => tv::castv2::close_receiver(&speaker).await,
+            };
+            if let Err(e) = stopped {
+                eprintln!("[luchd] {}: could not stop it: {e}", speaker.name);
+            }
+        });
+        return Err(fdo::Error::Failed(format!(
+            "{}: the sound stopped before it played",
+            d.name
+        )));
     };
     // A speaker that answered the LOAD as already over could not play it: an error, not a start.
     let played = match played {
@@ -5576,6 +5621,9 @@ async fn start_live_sound(
         }
     }
 }
+
+/// How long a speaker still being told to play gets to answer once the sound was stopped (`start_live_sound`).
+const SPEAKER_GRACE: Duration = Duration::from_secs(3);
 
 // ---------- AirPlay (airplay/) ----------
 
