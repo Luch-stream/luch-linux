@@ -272,9 +272,10 @@ async function onState(receiver, state) {
   const ours = !c.asking || LuchCore.inFlightState(state, c.request.currentTime);
   // A speed chosen on the TV's own remote is the site's too: only once this cast went (a state before it, or
   // while it is asked, may be the last media's).
-  if (ours && !c.asking && c.seq !== undefined && state.by === "receiver" && typeof state.rate === "number" && state.rate !== c.rate) {
-    c.rate = state.rate;
-    c.request = Object.assign({}, c.request, { playbackRate: state.rate });
+  if (ours && !c.asking && c.seq !== undefined && state.by === "receiver" && typeof state.rate === "number"
+    && Math.round(state.rate * 1000) / 1000 !== c.rate) {
+    c.rate = Math.round(state.rate * 1000) / 1000; // the receiver's float32 as the step it was
+    c.request = Object.assign({}, c.request, { playbackRate: c.rate });
     rememberSiteRate(c.site, state.rate).catch(() => {});
   }
   toTab(c.tabId, { luch: "state", receiver, state, at: Date.now(), seq: ours ? c.seq : undefined }, c.frameId);
