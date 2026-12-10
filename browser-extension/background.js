@@ -121,6 +121,11 @@ function hostHint(why) {
  * a first cast to a TV not paired yet waits for the person to type its PIN (Windows: up to 150 s) or allow it.
  */
 const CAST_WAIT_MS = 180000;
+/** A move ends within luchd's 30 s from when the new TV took it, which a TV not paired yet takes up to 180 s for
+ * (its PIN); the host waits 200 s. */
+const MOVE_WAIT_MS = 210000;
+/** How long a cast stopped by a move made elsewhere waits for the host's "moved" event before it ends. */
+const MOVED_OFF_MS = 15000;
 
 function ask(op, fields, ms = 15000) {
   return new Promise((resolve, reject) => {
@@ -148,6 +153,7 @@ function onHostMessage(m) {
   if (m.event === "state") return onState(m.receiver, m.state);
   if (m.event === "levels") return onLevels(m.tvs);
   if (m.event === "go") return void onGo(m.receiver, m.to);
+  if (m.event === "moved") return void moved(m.from, m.to);
   const w = waiting.get(m.id);
   if (!w) return;
   waiting.delete(m.id);
@@ -257,6 +263,31 @@ function toTab(tabId, msg, frameId) {
 async function onState(receiver, state) {
   const c = casts.get(receiver);
   if (!c) return;
+  // The show moves to another TV: the old one's states are no longer the page's (its stop, once the new TV plays).
+  if (c.moving && c.moving.from === receiver) {
+    if (state.state === "stopped") casts.delete(receiver);
+    return;
+  }
+  // A move made elsewhere (GNOME, luch-gui, luchctl) stopped it ("moved"): the show goes on on the new TV, which
+  // the host's "moved" event names next. Kept for it a while; ended if it never comes.
+  if (!c.moving && state.state === "stopped" && state.reason === "moved") {
+    clearTimeout(c.movedOff);
+    c.movedOff = setTimeout(() => {
+      if (casts.get(receiver) !== c) return;
+      casts.delete(receiver);
+      toTab(c.tabId, { luch: "state", receiver, state, at: Date.now(), seq: c.seq }, c.frameId);
+    }, MOVED_OFF_MS);
+    return;
+  }
+  // The new TV's states while the move runs: the page still knows the cast by the old TV until it is told it moved.
+  // No other way is tried meanwhile: the move is luchd's to end.
+  if (c.moving && c.moving.to === receiver) {
+    c.state = state;
+    if (state.state !== "stopped") {
+      toTab(c.tabId, { luch: "state", receiver: c.moving.from, state, at: Date.now(), seq: c.seq }, c.frameId);
+    }
+    return;
+  }
   c.state = state;
   const next = LuchCore.retryVia(c.tried, state);
   if (next) {
@@ -346,8 +377,12 @@ function onLevels(tvs) {
   B.runtime.sendMessage({ luch: "levels", tvs }).catch(() => {}); // no popup open
 }
 
+/** receiver id -> its name, as the host last listed it: the page says which TV the cast moved to. */
+const names = new Map();
+
 async function receivers() {
   const list = await ask("receivers", {});
+  for (const r of list) names.set(r.id, r.name);
   // Receivers that said they cannot play media (an older Luch) are left out; unknown ones stay. Levels heard since
   // the host listed them are newer than its list.
   const shown = list.filter((r) => !/^web/i.test(r.model || "") && r.media !== false);
@@ -751,6 +786,55 @@ async function castPage(tabId, receiver) {
   return { frameId };
 }
 
+/**
+ * Moves what plays on `from` to the TV `to` (PROTOCOL.md 4p): luchd starts it there and stops the old TV once the new
+ * one plays. What this browser cast follows it: the page hears the new TV's states, its episodes go there. A move that
+ * did not happen leaves everything on the old TV and fails with the words luchd told the person.
+ */
+async function moveShow(from, to) {
+  const c = casts.get(from);
+  // Another cast of this browser on the new TV (another tab's): kept aside, back if the move does not happen.
+  const there = casts.get(to);
+  if (c) {
+    c.moving = { from, to };
+    casts.set(to, c);
+  }
+  try {
+    const r = await ask("move", { receiver: from, to }, MOVE_WAIT_MS);
+    moved(from, to, c);
+    // What the other tab cast there is over: the TV plays the moved show now.
+    if (there && there !== c && !(there.tabId === c.tabId && there.frameId === c.frameId)
+      && !(there.state && there.state.state === "ended")) toTab(there.tabId, { luch: "state", receiver: to, state: { state: "stopped", reason: "moved" },
+      at: Date.now() }, there.frameId);
+    return { words: (r && r.words) || "" };
+  } catch (e) {
+    if (c) {
+      delete c.moving;
+      if (casts.get(to) === c) casts.delete(to);
+    }
+    if (there && there !== c) casts.set(to, there);
+    throw e;
+  }
+}
+
+/**
+ * The show `from` played is on `to` now (this browser's move, or one made in GNOME, luch-gui or luchctl: the host's
+ * {"event":"moved"}): its cast, its episodes and the chosen TV are `to`'s, and the page is told so. `c`: the cast that
+ * was moved, when this browser's own move set it aside.
+ */
+function moved(from, to, c = casts.get(from)) {
+  if (c) {
+    clearTimeout(c.movedOff);
+    delete c.moving;
+    if (casts.get(from) === c) casts.delete(from);
+    casts.set(to, c);
+    toTab(c.tabId, { luch: "moved", from, to, name: names.get(to) || "" }, c.frameId);
+  }
+  for (const p of navPending.values()) if (p.receiver === from) p.receiver = to;
+  B.storage.local.get("receiver").then(({ receiver }) => receiver === from && B.storage.local.set({ receiver: to }))
+    .catch(() => {});
+}
+
 B.runtime.onMessage.addListener((msg, sender, reply) => {
   const tabId = sender.tab ? sender.tab.id : msg.tabId;
   const run = async () => {
@@ -789,6 +873,8 @@ B.runtime.onMessage.addListener((msg, sender, reply) => {
       }
       case "state":
         return { state: await ask("state", { receiver: msg.receiver }) };
+      case "move":
+        return moveShow(msg.receiver, msg.to);
       case "stop":
         for (const [t, p] of navPending) if (p.receiver === msg.receiver) navPending.delete(t);
         casts.delete(msg.receiver);

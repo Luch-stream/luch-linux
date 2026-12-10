@@ -67,6 +67,7 @@ pub trait Luch {
 
     fn cast(&self, id: &str, items: &[String], options: &str) -> zbus::Result<String>;
     fn stop_cast(&self, id: &str) -> zbus::Result<()>;
+    fn move_show(&self, from: &str, to: &str) -> zbus::Result<()>;
     fn present(&self, id: &str, file: &str) -> zbus::Result<String>;
     fn doc_page(&self, id: &str, what: &str) -> zbus::Result<String>;
     fn media_cmd(&self, id: &str, cmd: &str) -> zbus::Result<()>;
@@ -119,6 +120,8 @@ pub trait Luch {
     fn receivers_changed(&self) -> zbus::Result<()>;
     #[zbus(signal)]
     fn levels_changed(&self, id: &str, levels: &str) -> zbus::Result<()>;
+    #[zbus(signal)]
+    fn show_moved(&self, from: &str, to: &str, moved: bool, words: &str) -> zbus::Result<()>;
     #[zbus(signal)]
     fn mirror_failed(&self, id: &str, reason: &str) -> zbus::Result<()>;
     #[zbus(signal)]

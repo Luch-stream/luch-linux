@@ -127,6 +127,9 @@ impl Model {
 
     /// luchd's list is the truth about what is being shown, whoever started it.
     pub(super) fn listed(&mut self, receivers: Vec<Receiver>, now: Instant) -> Vec<Command> {
+        // A TV gone from the list says no more about its move.
+        self.moving
+            .retain(|id| receivers.iter().any(|r| &r.id == id));
         // What a receiver already plays is asked once, when it first appears.
         let new: Vec<Command> = receivers
             .iter()

@@ -507,6 +507,18 @@
         (e) => reply({ ok: false, error: String((e && e.message) || e) }));
       return true;
     }
+    if (m.luch === "moved") {
+      // The show went to another TV (PROTOCOL.md 4p): the panel, its controls and the episodes are that TV's now.
+      if (cast && cast.receiver === m.from) {
+        cast.receiver = m.to;
+        if (m.name) {
+          cast.name = m.name;
+          $(".title").textContent = `${T.on} ${m.name}`;
+        }
+        if (switching && switching.receiver === m.from) switching.receiver = m.to;
+      }
+      return;
+    }
     if (m.luch === "switching") {
       if (cast && cast.receiver === m.receiver) switching = { receiver: m.receiver, until: Date.now() + Math.min(Number(m.ms) || 25000, 25000) };
       return;

@@ -473,6 +473,52 @@ fn the_volume_of_a_playing_film() {
     );
 }
 
+/// A film this computer plays on one TV offers the others under "Move to"; one that cannot take it is greyed out.
+#[test]
+fn a_playing_film_moves_to_another_tv() {
+    use luch_gui::receivers::Move;
+    let mut m = model();
+    let t = Instant::now();
+    let mut living = receiver("a", "Living room");
+    living.moves = vec![
+        Move {
+            id: "b".into(),
+            name: "Bedroom".into(),
+            enabled: true,
+            reason: None,
+        },
+        Move {
+            id: "dlna:5".into(),
+            name: "Kitchen".into(),
+            enabled: false,
+            reason: Some("cannot play this sound".into()),
+        },
+    ];
+    m.apply(Event::Receivers(vec![living, receiver("b", "Bedroom")]), t);
+    let film = r#"{"state":"playing","pos":5,"dur":60}"#;
+    m.apply(Event::Media("a".into(), Playback::parse(film)), t);
+    let mut h = window(m, "en");
+    h.get_by_label("Move to");
+    press(
+        &mut h,
+        "Move to Kitchen (cannot play this sound): Living room",
+    );
+    assert!(h.state().sent.is_empty(), "a greyed-out TV takes nothing");
+    press(&mut h, "Move to Bedroom: Living room");
+    assert_eq!(h.state().sent, [Command::MoveShow("a".into(), "b".into())]);
+    // Until luchd says how it ended, the card says it moves, even with the TV it goes to left out of the entries.
+    h.get_by_label("Moving…");
+    let moves = std::mem::take(&mut h.state_mut().model.receivers[0].moves);
+    h.run_steps(3);
+    h.get_by_label("Moving…");
+    h.state_mut().model.receivers[0].moves = moves;
+    h.state_mut()
+        .model
+        .apply(Event::Moved("a".into()), Instant::now());
+    h.run_steps(3);
+    h.get_by_label("Move to");
+}
+
 #[test]
 fn a_presentation_turns_pages() {
     let mut m = model();

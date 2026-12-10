@@ -352,6 +352,7 @@ impl Draw<'_> {
                 } else {
                     self.numbers(ui, &stats);
                 }
+                self.moves(ui, r);
                 let said = self.texts.t("stop");
                 stop = Some((format!("{}  {said}", icon::STOP), said));
             }

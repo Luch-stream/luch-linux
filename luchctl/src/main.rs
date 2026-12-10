@@ -64,6 +64,9 @@ trait Luch1 {
     fn media_cmd(&self, id: &str, cmd: &str) -> zbus::Result<()>;
     fn media_state(&self, id: &str) -> zbus::Result<String>;
     fn show_control(&self, id: &str, what: &str, by: f64) -> zbus::Result<()>;
+    fn move_show(&self, from: &str, to: &str) -> zbus::Result<()>;
+    #[zbus(signal)]
+    fn show_moved(&self, from: &str, to: &str, moved: bool, words: &str) -> zbus::Result<()>;
     fn stop_cast(&self, id: &str) -> zbus::Result<()>;
     fn set_nav(&self, id: &str, nav: &str) -> zbus::Result<()>;
     fn nav_failed(&self, id: &str, detail: &str) -> zbus::Result<()>;
@@ -149,7 +152,7 @@ const USAGE: &str = "usage: luchctl [--pick] [list | levels | refresh | find [au
                 | cast [r] <file|link>... [--title T] [--start m:ss] [--sub file] [--relay] [--paused] [--way kind] [--interval s]
                 | ways [r]
                 | media [r] [play|pause|toggle|seek m:ss|skip s|rate x|audio id|sub id|sub off|next|prev|photo n|watch]
-                | control [r] [play|pause|toggle|next|prev|stop|skip <s>]
+                | control [r] [play|pause|toggle|next|prev|stop|skip <s>] | move [r] <to>
                 | volume [r] [0..100|+|-|mute|unmute] | page [r] next|prev|<n> | blank [r] on|off
                 | present [r] <file> | quiet [ask|on|off] | watch-device [on|off] | browser install
                 | pair [r] [code] | paired | forget <r> | web [allow|deny <code> | forget <n>]
@@ -540,6 +543,9 @@ async fn playing_group(p: &Luch1Proxy<'_>) -> Result<String, String> {
 }
 
 /// Receiver by id or name; with no key, the only receiver on the LAN.
+/// How long `move` waits for luchd's word on the move: a Cast to a TV not paired yet may wait for its PIN.
+const MOVE_WAIT: std::time::Duration = std::time::Duration::from_secs(200);
+
 async fn find_id(p: &Luch1Proxy<'_>, key: Option<&str>) -> Result<String, String> {
     let rows = p.receivers().await.map_err(|e| e.to_string())?;
     let Some(key) = key else {
@@ -966,6 +972,11 @@ async fn run(args: &[String]) -> Result<(), String> {
                             }
                         }
                     }
+                    // This computer's own show there may go to another TV (`luchctl move`).
+                    let to = ways::move_labels(d);
+                    if !to.is_empty() {
+                        println!("move to: {}", to.join(", "));
+                    }
                 }
                 ["skip", by] => {
                     let by: f64 = by
@@ -977,6 +988,46 @@ async fn run(args: &[String]) -> Result<(), String> {
                     p.show_control(&id, w, 0.0).await.map_err(e)?
                 }
                 _ => return Err(USAGE.into()),
+            }
+        }
+        ["move", rest @ ..] if !rest.is_empty() && rest.len() <= 2 => {
+            let devices = devices(&p).await;
+            let from = match rest {
+                [from, _] => find_id(&p, Some(from)).await?,
+                _ => match ways::moving_from(&devices).as_slice() {
+                    [one] => one.clone(),
+                    [] => return Err("nothing of this computer's plays on a TV to move".into()),
+                    _ => {
+                        return Err(
+                            "this computer plays on several TVs: name the one to move from".into(),
+                        )
+                    }
+                },
+            };
+            let to = ways::move_to(ways::device(&devices, &from), rest[rest.len() - 1])?;
+            // Listened to before the move, which says how it ended only by this signal: by the rows' ids, which
+            // luchd names a move by whichever of a TV's ids it was asked with.
+            let rows = |id: &str| ways::row_ids(&devices, id);
+            let (from_ids, to_ids) = (rows(&from), rows(&to));
+            let mut ends = p.receive_show_moved().await.map_err(e)?;
+            p.move_show(&from, &to).await.map_err(e)?;
+            let end = tokio::time::timeout(MOVE_WAIT, async {
+                while let Some(m) = ends.next().await {
+                    let Ok(a) = m.args() else { continue };
+                    if from_ids.iter().any(|i| i == a.from) && to_ids.iter().any(|i| i == a.to) {
+                        return Some((a.moved, a.words.to_string()));
+                    }
+                }
+                None
+            })
+            .await;
+            match end {
+                Ok(Some((true, words))) => println!("{words}"),
+                Ok(Some((false, words))) => return Err(words),
+                _ => return Err(
+                    "luchd did not say how the move ended (`luchctl list` shows where it plays)"
+                        .into(),
+                ),
             }
         }
         ["media", rest @ ..] => {

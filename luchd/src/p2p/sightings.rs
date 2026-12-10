@@ -40,6 +40,25 @@ pub fn forget() {
     *SEEN.lock().unwrap() = None;
 }
 
+/// A test's own sightings: what another test heard is forgotten first, nobody else notes any while it runs, and
+/// what it heard is forgotten when it ends (a row of its own would show in the next test's `Devices`).
+#[cfg(test)]
+pub struct Isolated(#[allow(dead_code)] tokio::sync::MutexGuard<'static, ()>);
+
+#[cfg(test)]
+pub async fn isolated() -> Isolated {
+    let g = TEST_LOCK.lock().await;
+    forget();
+    Isolated(g)
+}
+
+#[cfg(test)]
+impl Drop for Isolated {
+    fn drop(&mut self) {
+        forget();
+    }
+}
+
 pub fn note(sinks: &[Sink]) {
     let mut g = SEEN.lock().unwrap();
     let seen = g.get_or_insert_with(HashMap::new);

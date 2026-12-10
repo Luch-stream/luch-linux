@@ -144,7 +144,15 @@ it in its amplifier, no `battery` without one), `text` as every Luch sender show
 unpaired one hears only that it is busy): `{"text": "▶ showing Big Buck Bunny from Linux Laptop", "buttons":
 [{"do": "pause", "label": "Pause"}, {"do": "skip", "by": -10, "label": "Back 10 s"}, ...]}`, `text` as every Luch
 sender shows it after the levels (`⏸ paused …`, `▶ busy`, `from this device` for this computer's own show), each
-button what `ShowControl` sends for it, in the menu's order; and
+button what `ShowControl` sends for it, in the menu's order;
+`move` on the row where this computer's own show plays (media it cast that has not ended, a mirror, its sound alone;
+PROTOCOL.md 4p): the other TVs it may go to with `MoveShow`, in the list's order, as `[{"id": "luch-2", "label":
+"Bedroom TV", "enabled": true}, {"id": "dlna:5f1c…", "label": "Kitchen TV — cannot show this screen", "enabled":
+false, "reason": "cannot show this screen"}]` (the reasons: `does not play videos`, `cannot show this screen`,
+`cannot play this sound`; luch-proto's `handover::targets` over the rows, a Luch receiver by its welcome's `modes`),
+left out: a row without a screen (a speaker) for media or a mirror (for this computer's sound the rule above decides),
+and a row that holds a show of this computer's already (a mirror, a group's member, media it cast that plays), which a
+move would end; missing when there is nothing to move or nowhere to go; and
 `"possible": true` on a row heard over Wi-Fi Direct that answered without a WFD IE (a TV that tells only sources
 sending theirs, which NetworkManager cannot send before it connects): maybe a screen, a row of its own (never merged
 into a LAN row), shown under the Miracast search; `Mirror` on it connects as on any Miracast row, and once connected
@@ -716,6 +724,32 @@ refusal in words (`nothing is shown on the TV`, `the show cannot do that now`), 
 answer. The new state comes as `LevelsChanged` and in `Devices`. When another device stops this computer's show,
 luchd tells the person who did ("Phone stopped the show").
 
+### `MoveShow(s from, s to)`
+
+Moves this computer's own show on the TV `from` (any id of its row) to the TV `to`, one of the row's `move` entries
+that is enabled (PROTOCOL.md 4p); returns once the move has begun. Media is cast again to `to` as `Cast` gave it (the
+same items, title, subtitles, headers, poster and episodes; converted again for that TV when it cannot decode it and
+luchd has a converted retry to send), at the old TV's position moved on by the time since its last `media_state`
+(before any, the media sent counts as `loading` at its `start`), its speed on Luch and Cast, paused if it was; once
+`to` lists some tracks (empty lists while it loads are none), up to 5 s after the move, the same audio and subtitles are
+asked for by language and label (`MediaCmd`). What `to` told before it was asked (a show of ours that ended there) is
+not the move's. A mirror or this computer's sound starts on `to` (`Mirror` with the same source) as a second session
+while the first goes on: on Cast, AirPlay and Miracast over the LAN it is taken when `Mirror` returns, on a Luch
+receiver once it says `ready` (or sends its first keyframe) and over Wi-Fi Direct once the picture is on. The old TV
+gets `StopCast` or `StopMirror` only once the new one plays (or holds it paused); its `MediaStateChanged` `stopped`
+then says `"reason": "moved"`, so that a client that cast it keeps the show for the `ShowMoved` that follows. While
+a mirror still connects there (Wi-Fi Direct, the person accepting it) the 30 s do not run: the session's own limits
+end it. A converted retry that cannot be made is a refusal at once. A refusal (`Cast` or `Mirror` failing,
+a `media_state` `error` or `ended`, a stop or a closed connection on that TV before it played, a mirror's session
+failing or ending there) or 30 s from when it took the request without playing (not counting the time it waits for
+someone to open its screen, `screen_not_shown`) stops what the move started there, nothing else (a start it never took
+is not stopped), and leaves the old one as it was. The end comes as `ShowMoved` and a desktop notification in the person's language (English, Russian,
+Ukrainian): `Moved to Bedroom TV`, or `Could not move to Bedroom TV: <why>. Still on Living room TV.` Fails at once
+with `InvalidArgs` for a TV not listed or the one it plays on, `NotSupported` with the greyed entry's label or, for a
+TV left out, `<name> — has no screen` or `<name> — shows something of this computer's already`, `Failed` when nothing
+of this computer's plays on `from` or a move of either TV is under way. `luchctl move [from] <to>` (by id or name)
+waits for the end (200 s at most) and prints it.
+
 ### `MediaState(s id) → s`
 
 The last `media_state` (JSON): `state` (`loading`, `playing`, `paused`, `ended`, `error`; `waiting` while the TV has
@@ -806,6 +840,13 @@ notification of it: a UI (the GNOME extension, Luch's window) opens its "Report 
 ### `MediaStateChanged(s id, s state)`
 
 Every `media_state` from a receiver, and `{"state":"stopped","reason":...}` when it ends.
+
+### `ShowMoved(s from, s to, b moved, s words)`
+
+A `MoveShow` is over: `from` and `to` are the rows' ids, `moved` whether the show is on `to` now, `words` what the
+person was told (`Moved to Bedroom TV`, `Could not move to Bedroom TV: it did not start within 30 s. Still on Living
+room TV.`), in the person's language). `luchctl native-host` passes it on as `{"event":"moved","from","to"}` when
+the show moved and `from` is a receiver its own browser cast to; luch-gui shows "Moving…" on the card until it comes.
 
 ### `MediaGo(s id, s to)`
 

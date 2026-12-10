@@ -84,6 +84,7 @@ impl Draw<'_> {
             Casting::Media(playback) => {
                 self.player(ui, r, playback);
                 self.volume(ui, r);
+                self.moves(ui, r);
             }
             Casting::Photo => {
                 ui.label(self.texts.t("photo-on"));
@@ -228,6 +229,53 @@ impl Draw<'_> {
                 }
             });
         });
+    }
+
+    /// "Move to": the other TVs this computer's own show here may go to (PROTOCOL.md 4p), as luchd offers them; one
+    /// that cannot take it is greyed out with why. luchd says how the move ended in a notification.
+    pub(super) fn moves(&mut self, ui: &mut Ui, r: &Receiver) {
+        // Before the entries: while it moves, the TV it goes to is left out of them, so there may be none.
+        if self.model.moving.contains(&r.id) {
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().color(self.p.accent_text));
+                ui.label(self.texts.t("moving"));
+            });
+            return;
+        }
+        if r.moves.is_empty() {
+            return;
+        }
+        ui.label(
+            RichText::new(self.texts.t("move-to"))
+                .small()
+                .color(self.p.muted),
+        );
+        for m in &r.moves {
+            let why = m.reason.as_deref().map(|reason| match reason {
+                "does not play videos" => self.texts.t("move-no-video"),
+                "cannot show this screen" => self.texts.t("move-no-screen"),
+                "cannot play this sound" => self.texts.t("move-no-sound"),
+                other => other.to_string(),
+            });
+            let said = self.texts.tf("move-to-tv", &[("name", &m.name)]);
+            // A greyed one says why to a screen reader too.
+            let said = match &why {
+                Some(why) => format!("{said} ({why})"),
+                None => said,
+            };
+            let text = match &why {
+                Some(why) => format!("{}  {}  ({why})", icon::FORWARD, m.name),
+                None => format!("{}  {}", icon::FORWARD, m.name),
+            };
+            let clicked = ui
+                .add_enabled_ui(m.enabled, |ui| {
+                    widgets::named(widgets::wide(ui, &text), &said, &r.name).clicked()
+                })
+                .inner;
+            if clicked {
+                self.out.extend(self.model.move_show(&r.id, &m.id));
+            }
+        }
     }
 
     /// Mute and the level, once the receiver has said it, where it can set it.

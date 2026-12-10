@@ -154,6 +154,21 @@ impl Model {
     }
 
     /// Ends what was sent, or gives up sending.
+    /// What plays on `from` goes to `to` (PROTOCOL.md 4p): luchd starts it there and stops it here once it plays;
+    /// the panel follows the TVs' states. Only to a TV luchd offers and does not grey out.
+    pub fn move_show(&mut self, from: &str, to: &str) -> Vec<Command> {
+        let offered = self
+            .receivers
+            .iter()
+            .find(|r| r.id == from)
+            .is_some_and(|r| r.moves.iter().any(|m| m.id == to && m.enabled));
+        if offered && self.moving.insert(from.to_string()) {
+            vec![Command::MoveShow(from.into(), to.into())]
+        } else {
+            Vec::new()
+        }
+    }
+
     pub fn stop_cast(&mut self, id: &str) -> Vec<Command> {
         self.casts.remove(id);
         vec![Command::StopCast(id.into())]
@@ -227,6 +242,38 @@ mod tests {
         let mut m = Model::default();
         assert_eq!(m.cast("tv", files()), [Command::Cast("tv".into(), files())]);
         m
+    }
+
+    /// A move goes to luchd only to a TV it offers for that row and does not grey out.
+    #[test]
+    fn a_show_moves_only_where_luchd_offers() {
+        use crate::receivers::{Move, Receiver};
+        let mut m = Model::default();
+        let to = |id: &str, enabled| Move {
+            id: id.into(),
+            name: id.into(),
+            enabled,
+            reason: None,
+        };
+        m.receivers = vec![Receiver {
+            id: "tv".into(),
+            moves: vec![to("bedroom", true), to("kitchen", false)],
+            ..Receiver::default()
+        }];
+        assert_eq!(
+            m.move_show("tv", "bedroom"),
+            [Command::MoveShow("tv".into(), "bedroom".into())]
+        );
+        assert!(m.moving.contains("tv"), "Moving… until luchd says");
+        assert!(
+            m.move_show("tv", "bedroom").is_empty(),
+            "one move at a time"
+        );
+        m.apply(Event::Moved("tv".into()), Instant::now());
+        assert!(m.moving.is_empty());
+        assert!(m.move_show("tv", "kitchen").is_empty());
+        assert!(m.move_show("tv", "garage").is_empty());
+        assert!(m.move_show("bedroom", "tv").is_empty());
     }
 
     #[test]

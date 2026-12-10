@@ -1422,7 +1422,7 @@ mod cast_mirroring {
 async fn tvs_play_through_the_dbus_api() {
     use zbus::Connection;
     // No Wi-Fi Direct sightings from another test in this list.
-    let _seen = crate::p2p::sightings::TEST_LOCK.lock().await;
+    let _seen = crate::p2p::sightings::isolated().await;
     let Ok(client) = Connection::session().await else {
         eprintln!("no session bus: skipped");
         return;
@@ -2208,7 +2208,7 @@ mod speakers {
     #[tokio::test]
     async fn a_cast_group_and_a_dlna_speaker_play_this_computers_sound() {
         use zbus::Connection;
-        let _seen = crate::p2p::sightings::TEST_LOCK.lock().await;
+        let _seen = crate::p2p::sightings::isolated().await;
         let Ok(client) = Connection::session().await else {
             eprintln!("no session bus: skipped");
             return;
@@ -2353,7 +2353,7 @@ mod speakers {
     #[tokio::test]
     async fn a_speaker_without_cast_streaming_takes_the_live_stream() {
         use zbus::Connection;
-        let _seen = crate::p2p::sightings::TEST_LOCK.lock().await;
+        let _seen = crate::p2p::sightings::isolated().await;
         let Ok(client) = Connection::session().await else {
             eprintln!("no session bus: skipped");
             return;
@@ -2473,7 +2473,7 @@ mod speakers {
     /// and the receiver app is closed on a connection of its own, as luch-win does.
     #[tokio::test]
     async fn a_speaker_stopped_while_its_load_hangs_is_let_go_and_closed() {
-        let _seen = crate::p2p::sightings::TEST_LOCK.lock().await;
+        let _seen = crate::p2p::sightings::isolated().await;
         let cast = FakeCast::start(600.0).await;
         cast.tv.lock().unwrap().load_takes = Duration::from_secs(60);
         let tvs = Tvs::new();
@@ -2528,7 +2528,7 @@ mod speakers {
     #[tokio::test]
     async fn a_speaker_that_fails_while_it_plays_is_closed_and_the_person_told() {
         use futures_util::StreamExt;
-        let _seen = crate::p2p::sightings::TEST_LOCK.lock().await;
+        let _seen = crate::p2p::sightings::isolated().await;
         let cast = FakeCast::start(600.0).await;
         let tvs = Tvs::new();
         tvs.saw(cast_speaker(
@@ -2614,7 +2614,7 @@ mod speakers {
     #[tokio::test]
     async fn a_dlna_speaker_that_fails_while_it_plays_is_told() {
         use futures_util::StreamExt;
-        let _seen = crate::p2p::sightings::TEST_LOCK.lock().await;
+        let _seen = crate::p2p::sightings::isolated().await;
         let dlna = FakeRenderer::start(600.0).await;
         dlna.av.lock().unwrap().sink = "http-get:*:audio/x-wav:*".into();
         let http = reqwest::Client::new();
@@ -2656,4 +2656,208 @@ mod speakers {
         assert!(reason.contains(&name), "{reason}");
         assert!(reason.contains("could not play"), "{reason}");
     }
+}
+
+// ---------- moving the show to another TV (PROTOCOL.md 4p, MoveShow) ----------
+
+/// A Chromecast named `name` on `at`, with an id of its own.
+fn cast_named(at: &str, port: u16, id: &str, name: &str) -> Device {
+    let txt = crate::txt_map(&[
+        format!("id={id}").into_bytes(),
+        b"md=Chromecast".to_vec(),
+        format!("fn={name}").into_bytes(),
+        b"ca=4101".to_vec(),
+    ]);
+    mdns::device(at, port, &txt).unwrap()
+}
+
+/// Two TVs over D-Bus: what plays on the first moves to the second, which starts where the first was and plays
+/// before the first one is stopped; then a move the TV refuses leaves the show where it was, and the person reads why.
+#[tokio::test]
+async fn the_show_moves_to_another_tv_through_the_dbus_api() {
+    use futures_util::StreamExt;
+    use zbus::Connection;
+    let _seen = crate::p2p::sightings::isolated().await;
+    let Ok(client) = Connection::session().await else {
+        eprintln!("no session bus: skipped");
+        return;
+    };
+    let living = FakeCast::start(600.0).await;
+    let bedroom = FakeCast::start_on(std::net::Ipv4Addr::new(127, 0, 0, 2).into(), 600.0).await;
+    let tvs = Tvs::new();
+    let a = cast_named("127.0.0.1", living.port, "aa01", "Living room TV");
+    let b = cast_named("127.0.0.2", bedroom.port, "bb02", "Bedroom TV");
+    let (a_id, b_id) = (a.id.clone(), b.id.clone());
+    tvs.saw(a);
+    tvs.saw(b);
+    let (discovery, _worker) = crate::discovery::Discovery::new();
+    let st = crate::Shared::default();
+    let finder = crate::find::Finder::new(crate::find::Ctx {
+        st: st.clone(),
+        sender_id: "test".into(),
+        host: "Linux Laptop".into(),
+        discovery: discovery.clone(),
+    });
+    let luch = crate::Luch {
+        st,
+        sender_id: "test".into(),
+        host: "Linux Laptop".into(),
+        discovery,
+        ident: None,
+        finder,
+        tvs,
+        http: reqwest::Client::new(),
+        upd: Default::default(),
+    };
+    let server = zbus::connection::Builder::session()
+        .unwrap()
+        .serve_at(luch_proto::DBUS_PATH, luch)
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    let dest = server.unique_name().unwrap().to_owned();
+    let signals = |member: &'static str| {
+        let client = client.clone();
+        async move {
+            let rule = zbus::MatchRule::builder()
+                .msg_type(zbus::message::Type::Signal)
+                .member(member)
+                .unwrap()
+                .build();
+            zbus::MessageStream::for_match_rule(rule, &client, None)
+                .await
+                .unwrap()
+        }
+    };
+    let mut states = signals("MediaStateChanged").await;
+    let mut moved = signals("ShowMoved").await;
+    macro_rules! call {
+        ($m:expr, $args:expr) => {
+            client
+                .call_method(
+                    Some(dest.as_str()),
+                    luch_proto::DBUS_PATH,
+                    Some(luch_proto::DBUS_NAME),
+                    $m,
+                    $args,
+                )
+                .await
+        };
+    }
+    let devices = || async {
+        let d: String = call!("Devices", &()).unwrap().body().deserialize().unwrap();
+        serde_json::from_str::<Value>(&d).unwrap()
+    };
+    let row = |d: &Value, id: &str| {
+        d.as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == id)
+            .cloned()
+            .unwrap_or_else(|| panic!("no {id} in {d}"))
+    };
+    macro_rules! next_move {
+        () => {{
+            let m = timeout(Duration::from_secs(40), moved.next())
+                .await
+                .expect("no ShowMoved")
+                .unwrap()
+                .unwrap();
+            m.body()
+                .deserialize::<(String, String, bool, String)>()
+                .unwrap()
+        }};
+    }
+
+    // Nothing of ours plays: nothing to move, no entries.
+    assert!(row(&devices().await, &a_id).get("move").is_none());
+    let e = call!("MoveShow", &(a_id.as_str(), b_id.as_str()))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("nothing of this computer's plays"), "{e}");
+
+    let items = video_and_subs();
+    let kind: String = call!(
+        "Cast",
+        &(
+            a_id.as_str(),
+            &items[..1],
+            r#"{"title":"Holiday","start":100}"#
+        )
+    )
+    .unwrap()
+    .body()
+    .deserialize()
+    .unwrap();
+    assert_eq!(kind, "media");
+    next_signal(&mut states, "playing").await;
+    let d = devices().await;
+    // The two fakes' entries alone: rows other tests on the same daemon state left (a Wi-Fi Direct TV) are theirs.
+    let ours = |m: &Value| -> Vec<Value> {
+        m.as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["id"] == a_id || e["id"] == b_id)
+            .cloned()
+            .collect()
+    };
+    assert_eq!(
+        ours(&row(&d, &a_id)["move"]),
+        [json!({"id": b_id, "label": "Bedroom TV", "enabled": true})]
+    );
+    assert!(row(&d, &b_id).get("move").is_none(), "nothing plays there");
+    let e = call!("MoveShow", &(a_id.as_str(), a_id.as_str()))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("is where it plays"), "{e}");
+
+    call!("MoveShow", &(a_id.as_str(), b_id.as_str())).unwrap();
+    let (from, to, ok, words) = next_move!();
+    assert_eq!((from.as_str(), to.as_str()), (a_id.as_str(), b_id.as_str()));
+    assert!(ok, "{words}");
+    assert_eq!(words, "Moved to Bedroom TV");
+    {
+        let b = bedroom.tv.lock().unwrap();
+        assert!(b.log.iter().any(|l| l == "media LOAD"), "{:?}", b.log);
+        assert_eq!(b.state, "PLAYING");
+        assert!(b.pos >= 100.0, "started where the first TV was: {}", b.pos);
+    }
+    {
+        let a = living.tv.lock().unwrap();
+        assert!(a.log.iter().any(|l| l == "receiver STOP"), "{:?}", a.log);
+        assert_eq!(a.app, None, "the old TV's player is closed");
+    }
+    // The show is on the second TV now: its row offers the first.
+    let d = devices().await;
+    assert!(row(&d, &a_id).get("move").is_none(), "{d}");
+    assert_eq!(ours(&row(&d, &b_id)["move"])[0]["id"], a_id.as_str());
+    let notes = crate::tests::NOTES.lock().unwrap().clone();
+    assert!(
+        notes.iter().any(|n| n.2 == "Moved to Bedroom TV"),
+        "{notes:?}"
+    );
+
+    // The first TV now cannot play it: the second one plays on and is not stopped.
+    living.tv.lock().unwrap().load_ends = Some("ERROR");
+    let stops = |t: &FakeCast| {
+        t.tv.lock()
+            .unwrap()
+            .log
+            .iter()
+            .filter(|l| *l == "receiver STOP")
+            .count()
+    };
+    let before = stops(&bedroom);
+    call!("MoveShow", &(b_id.as_str(), a_id.as_str())).unwrap();
+    let (_, _, ok, words) = next_move!();
+    assert!(!ok);
+    assert!(
+        words.starts_with("Could not move to Living room TV: ")
+            && words.ends_with(". Still on Bedroom TV."),
+        "{words}"
+    );
+    assert_eq!(stops(&bedroom), before, "the old TV got nothing");
+    assert_eq!(bedroom.tv.lock().unwrap().state, "PLAYING");
+    call!("StopCast", &(b_id.as_str())).unwrap();
 }

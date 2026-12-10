@@ -203,6 +203,77 @@ pub fn buttons(device: &Value) -> Vec<String> {
         .collect()
 }
 
+/// Every id of the row `id` is one of (its own and its ways'), for matching luchd's signals by row.
+pub fn row_ids(devices: &Value, id: &str) -> Vec<String> {
+    let row = devices.as_array().into_iter().flatten().find(|d| {
+        d["id"] == id
+            || d["transports"]
+                .as_array()
+                .is_some_and(|t| t.iter().any(|w| w["id"] == id))
+    });
+    let mut ids = vec![id.to_string()];
+    if let Some(r) = row {
+        ids.extend(r["id"].as_str().map(String::from));
+        for w in r["transports"].as_array().into_iter().flatten() {
+            ids.extend(w["id"].as_str().map(String::from));
+        }
+    }
+    ids.dedup();
+    ids
+}
+
+/// The rows where this computer's own show plays that may move (`Devices`' `move`, PROTOCOL.md 4p).
+pub fn moving_from(devices: &Value) -> Vec<String> {
+    devices
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|d| d["move"].as_array().is_some_and(|m| !m.is_empty()))
+        .filter_map(|d| d["id"].as_str().map(String::from))
+        .collect()
+}
+
+/// The entries under the row's "Move to", as luchd words them (`Bedroom TV — does not play videos`).
+pub fn move_labels(device: &Value) -> Vec<String> {
+    device["move"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m["label"].as_str().map(String::from))
+        .collect()
+}
+
+/// The TV `key` (its id, or its name in any case) among the row's "Move to": its id, or why it cannot be.
+pub fn move_to(device: &Value, key: &str) -> Result<String, String> {
+    let items = device["move"].as_array().cloned().unwrap_or_default();
+    if items.is_empty() {
+        return Err("nothing of this computer's plays there to move".into());
+    }
+    let name = |m: &Value| {
+        let label = m["label"].as_str().unwrap_or("");
+        match m["reason"].as_str() {
+            Some(r) => label
+                .strip_suffix(&format!(" — {r}"))
+                .unwrap_or(label)
+                .to_string(),
+            None => label.to_string(),
+        }
+    };
+    let hits: Vec<&Value> = items
+        .iter()
+        .filter(|m| m["id"] == key || name(m).eq_ignore_ascii_case(key))
+        .collect();
+    match hits.as_slice() {
+        [one] if one["enabled"] == true => Ok(one["id"].as_str().unwrap_or("").to_string()),
+        [one] => Err(one["label"].as_str().unwrap_or(key).to_string()),
+        [] => Err(format!(
+            "no '{key}' to move to; it can go to: {}",
+            move_labels(device).join(", ")
+        )),
+        _ => Err(format!("'{key}' is ambiguous, use the id")),
+    }
+}
+
 /// `list`'s last column: the levels, then what the TV shows.
 pub fn with_show(device: &Value) -> String {
     [levels(device), show(device)]
@@ -278,6 +349,29 @@ pub fn way_id(id: &str, device: &Value, kind: &str) -> Result<String, String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// `move`: the TV by id or name among the row's entries; a greyed one says why; the rows it can come from.
+    #[test]
+    fn move_finds_the_tv_among_the_rows_entries() {
+        let row = json!({"id": "cast:1", "move": [
+            {"id": "luch-2", "label": "Bedroom TV", "enabled": true},
+            {"id": "dlna:3", "label": "Kitchen TV — cannot show this screen", "enabled": false, "reason": "cannot show this screen"}]});
+        assert_eq!(move_to(&row, "bedroom tv"), Ok("luch-2".into()));
+        assert_eq!(move_to(&row, "luch-2"), Ok("luch-2".into()));
+        assert_eq!(
+            move_to(&row, "Kitchen TV"),
+            Err("Kitchen TV — cannot show this screen".into())
+        );
+        let none = move_to(&row, "Garage").unwrap_err();
+        assert!(none.contains("Bedroom TV, Kitchen TV"), "{none}");
+        assert!(move_to(&json!({"id": "x"}), "Bedroom TV").is_err());
+        let devices = json!([row, {"id": "luch-2"}, {"id": "y", "move": []}]);
+        assert_eq!(moving_from(&devices), ["cast:1"]);
+        let devices = json!([{"id": "cast:1", "transports": [{"id": "cast:1"}, {"id": "dlna:2"}]}]);
+        let ids = row_ids(&devices, "dlna:2");
+        assert!(ids.contains(&"cast:1".to_string()) && ids.contains(&"dlna:2".to_string()));
+        assert_eq!(row_ids(&devices, "other"), ["other"]);
+    }
 
     fn cast_and_dlna() -> Value {
         json!({"id": "cast:1c4f", "name": "Living room TV", "kind": "cast", "can": ["media", "photo", "rate"],

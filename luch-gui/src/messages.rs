@@ -117,6 +117,8 @@ pub enum Command {
     /// Send files or links to a receiver.
     Cast(String, Vec<String>),
     StopCast(String),
+    /// This computer's own show on the first TV to the second (`MoveShow`); luchd says how it ended in a notification.
+    MoveShow(String, String),
     /// A `media_cmd` without `t`, as `MediaCmd` takes it.
     MediaCommand(String, String),
     /// What a receiver plays now.
@@ -180,6 +182,8 @@ pub enum Event {
     Removed(String, Result<(), String>),
     Stats(String, Stats),
     MirrorFailed(String, String),
+    /// A move of the show on this TV is over (`ShowMoved`, or `MoveShow` refused at once): luchd said how.
+    Moved(String),
     StopFailed(String, String),
     PairingChanged(String, Step),
     /// `Pair` has answered.

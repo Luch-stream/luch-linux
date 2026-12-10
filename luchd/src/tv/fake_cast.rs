@@ -60,7 +60,8 @@ pub struct Tv {
     pub content: String,
     pub state: &'static str,
     pub idle_reason: Option<&'static str>,
-    pos: f64,
+    /// Where it is in the video, as of `since`.
+    pub pos: f64,
     since: Option<Instant>,
     pub rate: f64,
     pub dur: f64,
@@ -388,7 +389,12 @@ async fn media(ty: &str, id: u64, v: &Value, tv: &Mutex<Tv>) -> Option<Value> {
         let url = v["media"]["contentId"].as_str()?.to_string();
         let ok_stream =
             ["BUFFERED", "LIVE", "NONE"].contains(&v["media"]["streamType"].as_str().unwrap_or(""));
-        let http = reqwest::Client::new();
+        // From its own address, as a TV on the LAN fetches: luchd serves a file to the TV it cast it to alone.
+        let at = tv.lock().unwrap().at;
+        let http = reqwest::Client::builder()
+            .local_address(at)
+            .build()
+            .unwrap();
         // The page's <video> asks for the start of the file.
         let video = http
             .get(&url)

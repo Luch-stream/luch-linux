@@ -78,6 +78,26 @@ export function controls(device) {
 }
 
 /**
+ * Where this computer's own show on the TV may move (PROTOCOL.md 4p, luchd's Devices `move`): {id, label, enabled},
+ * in luchd's order with its words (a greyed-out one says why in its label). Nothing when nothing of ours plays there.
+ */
+export function moves(device, reasons = {}) {
+    const items = Array.isArray(device?.move) ? device.move : [];
+    return items
+        .filter(m => typeof m?.id === 'string' && m.id && typeof m.label === 'string' && m.label)
+        .map(m => ({id: m.id, label: translated(m, reasons), enabled: m.enabled === true}));
+}
+
+/** A greyed entry's label with its reason in the menu's language (`reasons`: luchd's words -> the person's). */
+function translated(m, reasons) {
+    const said = typeof m.reason === 'string' ? reasons[m.reason] : undefined;
+    const suffix = ` \u2014 ${m.reason}`;
+    if (!said || !m.label.endsWith(suffix))
+        return m.label;
+    return `${m.label.slice(0, -suffix.length)} \u2014 ${said}`;
+}
+
+/**
  * The rows in the menu's order: TVs first, then speakers (`isSpeaker(id)`: a row without a screen), each as luchd
  * gave them.
  */

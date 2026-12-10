@@ -11,14 +11,20 @@
 //!      {"id":7,"op":"levels"}                            → {"id":7,"ok":[{"id":R,"levels":{...}}]}
 //!      {"id":8,"op":"nav","receiver":R,"nav":{...}|null}  → {"id":8,"ok":true} (SetNav: the TV's media_nav)
 //!      {"id":9,"op":"nav","receiver":R,"failed":"why"}    → {"id":9,"ok":true} (NavFailed: the TV's nav_failed)
-//! A row of "receivers" carries "levels": {"text":"🔊 35% · 🔋 80%","volume","muted","battery","charging"} (PROTOCOL.md
-//! 4e), the fields not known left out, {} when nothing is, and "show": {"text","buttons"} when the TV shows something
-//! (4o, as Devices has it). "levels" answers with what is known and asks every TV
+//!      {"id":10,"op":"move","receiver":R,"to":T}          → {"id":10,"ok":{"to":T,"words":"Moved to Bedroom TV"}}
+//!                                                           once it is over (MoveShow, PROTOCOL.md 4p); a move that
+//!                                                           did not happen fails with the words the person reads
+//! A row of "receivers" carries "move": the TVs this computer's own show there may go to (`Devices`' entries
+//! {"id","label","enabled","reason"}), [] when none; "levels": {"text":"🔊 35% · 🔋 80%","volume","muted","battery",
+//! "charging"} (PROTOCOL.md 4e), the fields not known left out, {} when nothing is, and "show": {"text","buttons"} when
+//! the TV shows something (4o, as Devices has it). "levels" answers with what is known and asks every TV
 //! again (RefreshLevels).
 //! Out, unasked: {"event":"state","receiver":R,"state":{...}} for every MediaStateChanged;
 //!               {"event":"go","receiver":R,"to":"next"|"prev"} for a MediaGo of a TV this browser cast to (the TV
 //!               asks for another episode; luchd sends the signal to the Cast's caller, and another browser's host
 //!               passes on none of its);
+//!               {"event":"moved","from":R,"to":T} for a ShowMoved that took this browser's cast to T (whoever
+//!               moved it);
 //!               {"event":"levels","tvs":[{"id":R,"levels":{...}}]} for 2.5 s after a "levels", for each TV whose
 //!               levels changed (LevelsChanged), under its row's id.
 //! A failure answers {"id":n,"error":"<luchd's reason>"}.
@@ -128,6 +134,7 @@ pub async fn handle(
                                      "mirroring": mirroring, "media": media, "kind": kind,
                                      "media_types": types});
                 add_levels(&mut row, &devices);
+                row["move"] = row_move(&devices, &id);
                 list.push(row);
             }
             Ok(Value::Array(list))
@@ -220,6 +227,39 @@ pub async fn handle(
             }
             Ok(json!(true))
         }
+        "move" => {
+            let from = receiver()?;
+            let to = req["to"]
+                .as_str()
+                .ok_or("no TV to move to".to_string())?
+                .to_string();
+            // Listened to before the move, whose end comes only as this signal; it names the TVs' rows.
+            let mut ends = p.receive_show_moved().await.map_err(err_text)?;
+            let devices = crate::devices(p).await;
+            let (from_ids, to_ids) = (
+                crate::ways::row_ids(&devices, &from),
+                crate::ways::row_ids(&devices, &to),
+            );
+            p.move_show(&from, &to).await.map_err(err_text)?;
+            // A Cast to a TV not paired yet waits for its PIN (up to 180 s): the move's end comes after that.
+            let end = tokio::time::timeout(std::time::Duration::from_secs(200), async {
+                while let Some(m) = ends.next().await {
+                    if let Ok(a) = m.args() {
+                        if from_ids.iter().any(|i| i == a.from) && to_ids.iter().any(|i| i == a.to)
+                        {
+                            return Some((a.moved, a.words.to_string()));
+                        }
+                    }
+                }
+                None
+            })
+            .await;
+            match end {
+                Ok(Some((true, words))) => Ok(json!({"to": to, "words": words})),
+                Ok(Some((false, words))) => Err(words),
+                _ => Err("luchd did not say how the move ended".into()),
+            }
+        }
         op => Err(format!("unknown op {op}")),
     }
 }
@@ -246,6 +286,20 @@ pub fn nav_request(req: &Value) -> Result<Nav, String> {
         Some(n) if n.is_object() || n.is_null() => Ok(Nav::Set(n.to_string())),
         _ => Err("nav must be an object or null".into()),
     }
+}
+
+/// A ShowMoved for the extension: `{"event":"moved","from","to"}` when what moved is this browser's cast (`from`:
+/// the ids of the old TV's row, the browser's cast under one of them), which then belongs to `to`; None for a move
+/// that did not happen or another's show.
+pub fn moved_event(owned: &mut Owned, from: &[String], to: &str, moved: bool) -> Option<Value> {
+    let ours = from
+        .iter()
+        .find(|i| owned.wants(i))
+        .filter(|_| moved)?
+        .clone();
+    owned.stop(&ours);
+    owned.cast(to);
+    Some(json!({"event": "moved", "from": ours, "to": to}))
 }
 
 /// The receivers this browser cast to: a TV's media_go (a D-Bus signal every luchctl hears) goes only to the browser
@@ -292,6 +346,15 @@ fn row_levels(devices: &Value, id: &str) -> Value {
 }
 
 /// A row of "receivers" with its levels.
+/// The row's "Move to" entries from `Devices` (PROTOCOL.md 4p), [] when it has none.
+pub fn row_move(devices: &Value, id: &str) -> Value {
+    devices
+        .as_array()
+        .and_then(|a| a.iter().find(|d| d["id"] == id))
+        .and_then(|d| d["move"].as_array())
+        .map_or(json!([]), |m| json!(m))
+}
+
 fn add_levels(row: &mut Value, devices: &Value) {
     let id = row["id"].as_str().unwrap_or_default().to_string();
     row["levels"] = row_levels(devices, &id);
@@ -363,6 +426,29 @@ pub async fn run(p: Luch1Proxy<'static>) -> Result<(), String> {
             }
         });
     }
+    // The show moved to another TV, whoever moved it (GNOME, luch-gui, luchctl, this browser): what this browser cast
+    // there follows it, its episodes too.
+    {
+        let out = out.clone();
+        let owners = owners.clone();
+        let mut moves = p.receive_show_moved().await.map_err(|e| e.to_string())?;
+        let p = p.clone();
+        tokio::spawn(async move {
+            while let Some(m) = moves.next().await {
+                let Ok(a) = m.args() else { continue };
+                if !a.moved {
+                    continue;
+                }
+                let from = crate::ways::row_ids(&crate::devices(&p).await, a.from);
+                let Some(ev) = moved_event(&mut owners.lock().unwrap(), &from, a.to, true) else {
+                    continue;
+                };
+                if write_frame(&mut *out.lock().unwrap(), &ev).is_err() {
+                    std::process::exit(0);
+                }
+            }
+        });
+    }
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Value>(16);
     std::thread::spawn(move || {
         let mut stdin = io::stdin().lock();
@@ -392,6 +478,14 @@ pub async fn run(p: Luch1Proxy<'static>) -> Result<(), String> {
                         match req["op"].as_str() {
                             Some("cast") => owners.lock().unwrap().cast(r),
                             Some("stop") => owners.lock().unwrap().stop(r),
+                            // What this browser cast is on the new TV now: its episodes' asks come from there.
+                            Some("move") => {
+                                let mut o = owners.lock().unwrap();
+                                o.stop(r);
+                                if let Some(to) = v["to"].as_str() {
+                                    o.cast(to);
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -543,6 +637,33 @@ pub fn install(exe: &str, home: &str) -> io::Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A move of this browser's cast, made anywhere, is passed on and the cast belongs to the new TV; another's or
+    /// one that did not happen is not.
+    #[test]
+    fn a_move_of_this_browsers_cast_is_passed_on() {
+        let mut o = Owned::default();
+        o.cast("tv1");
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(moved_event(&mut o, &ids(&["tv1"]), "tv2", false), None);
+        assert_eq!(moved_event(&mut o, &ids(&["other"]), "tv2", true), None);
+        // ShowMoved names the row; the browser cast under another of its ways.
+        assert_eq!(
+            moved_event(&mut o, &ids(&["row1", "tv1"]), "tv2", true),
+            Some(json!({"event": "moved", "from": "tv1", "to": "tv2"}))
+        );
+        assert!(o.wants("tv2") && !o.wants("tv1"));
+    }
+
+    /// A row's "Move to" entries come as `Devices` has them; none is [].
+    #[test]
+    fn a_row_says_where_its_show_may_move() {
+        let devices = json!([{"id": "cast:1", "move": [{"id": "luch-2", "label": "Bedroom TV", "enabled": true}]},
+            {"id": "luch-2"}]);
+        assert_eq!(row_move(&devices, "cast:1")[0]["label"], "Bedroom TV");
+        assert_eq!(row_move(&devices, "luch-2"), json!([]));
+        assert_eq!(row_move(&Value::Null, "x"), json!([]));
+    }
 
     #[test]
     fn a_ways_levels_reach_the_popup_under_its_rows_id() {

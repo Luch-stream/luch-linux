@@ -103,6 +103,7 @@ Requests and their answers:
 | `{"id":7,"op":"levels"}` | `{"id":7,"ok":[{"id":R,"levels":{…}}]}`, then `{"event":"levels","tvs":[…]}` for 2.5 s (below) |
 | `{"id":8,"op":"nav","receiver":R,"nav":{…}\|null}` | `{"id":8,"ok":true}`: the TV gets `media_nav` |
 | `{"id":9,"op":"nav","receiver":R,"failed":"why"}` | `{"id":9,"ok":true}`: the TV gets `nav_failed` for its `media_go` |
+| `{"id":10,"op":"move","receiver":R,"to":T}` | `{"id":10,"ok":{"to":T,"words":"Moved to Bedroom TV"}}` once the move is over (below) |
 
 A failure answers `{"id":n,"error":"<reason>"}`; `bad_link` in it means the TV refused the link at once (a host it
 cannot resolve), and the extension tries the next way. Unasked, the host sends `{"event":"state","receiver":R,
@@ -122,6 +123,20 @@ then asks every TV again (luchd's `RefreshLevels`: a Luch TV with the probe hell
 renderer over RenderingControl) and for 2.5 s sends `{"event":"levels","tvs":[{"id":R,"levels":{…}}]}` for each TV
 whose levels changed, `R` the row's id. Nothing waits for the TVs; one that does not answer keeps its values. A host
 that knows nothing of levels answers `levels` with an error, and the popup shows none.
+
+**Moving the show to another TV** (PROTOCOL.md 4p). A row of `receivers` where this computer's own show plays carries
+`"move"`: luchd's `Devices` entries `[{"id":T,"label":"Bedroom TV","enabled":true}, {"id":…,"label":"Kitchen TV —
+cannot show this screen","enabled":false,"reason":"cannot show this screen"}]`, `[]` when there is none. The popup
+lists them under the row as "Move to:", a greyed one not to be picked. `{"op":"move"}` runs luchd's `MoveShow` and
+answers when it is over: the new TV plays and the old one is stopped, or a refusal (or 30 s) left the old one as it
+was and the answer is an error with the words luchd told the person (`Could not move to Bedroom TV: … Still on Living
+room TV.`). While it runs the background sends the page the new TV's states under the old TV's id and none of the old
+one's (its stop is the move's); after it, what this browser cast belongs to `T`, its episodes too, and the page hears
+`{"luch":"moved","from":R,"to":T,"name":…}` and drives `T`. A move made elsewhere (GNOME, luch-gui, `luchctl move`)
+reaches the extension as the host's `{"event":"moved","from":R,"to":T}` (luchd's `ShowMoved`, for a receiver this
+browser cast to) and does the same; the old TV's `stopped` with `"reason":"moved"` before it does not end the page's
+cast (it ends after 15 s if no `moved` comes). Another cast of this browser on `T` is set aside while it runs and given back when
+the move did not happen. The popup's greyed reasons are in its language where it has words for them.
 
 **Episodes** (luch-android PROTOCOL.md 4b, "Episodes"). `options.nav` of a `cast` is the episode playing and its
 neighbours; the host puts it into the TV's `media` (a TV other than Luch ignores it). When the TV asks for the other

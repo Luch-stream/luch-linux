@@ -76,6 +76,8 @@ pub(crate) struct Rig {
     _wpas: Option<Connection>,
     _nm: Connection,
     dir: std::path::PathBuf,
+    /// What this rig's searches hear is its own: no other test lists it, none lists another's.
+    _seen: super::sightings::Isolated,
 }
 
 impl Drop for Rig {
@@ -87,6 +89,7 @@ impl Drop for Rig {
 /// `wpas`: whether wpa_supplicant is on the bus; `set` changes the world first.
 pub(crate) async fn rig(wpas: bool, set: impl FnOnce(&mut fake::St)) -> Option<Rig> {
     let client = Connection::session().await.ok()?;
+    let seen = super::sightings::isolated().await;
     let n = N.fetch_add(1, Ordering::SeqCst);
     let pid = std::process::id();
     let world = World::new(tvs());
@@ -115,6 +118,7 @@ pub(crate) async fn rig(wpas: bool, set: impl FnOnce(&mut fake::St)) -> Option<R
         _wpas: w,
         _nm: nm,
         dir,
+        _seen: seen,
     })
 }
 
