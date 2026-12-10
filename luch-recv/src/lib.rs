@@ -29,6 +29,8 @@ pub struct Options {
     pub name: String,
     pub allow_plain: bool,
     pub announce: bool,
+    /// The address to listen on; `0.0.0.0` means every address of both families, IPv4 and IPv6 on the same ports
+    /// (PROTOCOL.md 2).
     pub listen: Ipv4Addr,
     /// The plain and the TLS control ports to try first; any free one when taken (0: any).
     pub plain_port: u16,
@@ -114,6 +116,7 @@ pub fn txt_of(model: &str, id: &str, name: &str, decoders: &[&str], tls_port: u1
 async fn announce(
     name: &str,
     port: u16,
+    both: bool,
     txt: Vec<String>,
 ) -> zbus::Result<(Connection, OwnedObjectPath)> {
     let sys = Connection::system().await?;
@@ -124,9 +127,11 @@ async fn announce(
         .deserialize()?;
     let txt: Vec<Vec<u8>> = txt.into_iter().map(String::into_bytes).collect();
     let eg = Some("org.freedesktop.Avahi.EntryGroup");
+    // Both families (AVAHI_PROTO_UNSPEC): its A and AAAA records, over mDNS on IPv4 and IPv6 (PROTOCOL.md 2); IPv4
+    // alone (AVAHI_PROTO_INET) when it listens on one IPv4 address only.
     let args = (
         -1i32,
-        0i32,
+        if both { -1i32 } else { 0i32 },
         0u32,
         format!("{name} \u{b7} Luch"),
         luch_proto::RECEIVER_TYPE,
@@ -143,10 +148,96 @@ async fn announce(
 }
 
 async fn listen(ip: Ipv4Addr, port: u16) -> std::io::Result<TcpListener> {
+    if ip.is_unspecified() {
+        return both(port).or_else(|_| both(0));
+    }
     match TcpListener::bind((ip, port)).await {
         Ok(l) => Ok(l),
         Err(_) => TcpListener::bind((ip, 0)).await,
     }
+}
+
+/// A listener on every address of both families on `port` (0: any): IPv6 with IPV6_V6ONLY off, so that an IPv4
+/// sender comes as `::ffff:a.b.c.d` (control::canonical reads it as IPv4), else IPv4 alone where IPv6 is off.
+fn both(port: u16) -> std::io::Result<TcpListener> {
+    use socket2::{Domain, Socket, Type};
+    use std::net::{Ipv6Addr, SocketAddr};
+    let v6 = (|| {
+        let s = Socket::new(Domain::IPV6, Type::STREAM, None)?;
+        s.set_only_v6(false)?;
+        s.set_reuse_address(true)?;
+        s.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)).into())?;
+        Ok::<_, std::io::Error>(s)
+    })();
+    let s = match v6 {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => return Err(e),
+        Err(_) => {
+            let s = Socket::new(Domain::IPV4, Type::STREAM, None)?;
+            s.set_reuse_address(true)?;
+            s.bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)).into())?;
+            s
+        }
+    };
+    s.listen(128)?;
+    s.set_nonblocking(true)?;
+    TcpListener::from_std(s.into())
+}
+
+/// This computer's own addresses, IPv6 ones with their flags (/proc/net/if_inet6: a temporary or deprecated one is
+/// never put in a link).
+pub fn own_addresses() -> Vec<luch_proto::addr::Own> {
+    let mut out = Vec::new();
+    let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: getifaddrs fills `list`, freed below; each entry is read by its family.
+    unsafe {
+        if libc::getifaddrs(&mut list) == 0 {
+            let mut cur = list;
+            while !cur.is_null() {
+                let a = (*cur).ifa_addr;
+                if !a.is_null() && (*a).sa_family as i32 == libc::AF_INET {
+                    let sin = &*(a as *const libc::sockaddr_in);
+                    out.push(luch_proto::addr::Own {
+                        ip: Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr)).into(),
+                        iface: std::ffi::CStr::from_ptr((*cur).ifa_name)
+                            .to_string_lossy()
+                            .into_owned(),
+                        temporary: false,
+                    });
+                }
+                cur = (*cur).ifa_next;
+            }
+            libc::freeifaddrs(list);
+        }
+    }
+    let v6 = std::fs::read_to_string("/proc/net/if_inet6").unwrap_or_default();
+    out.extend(own_v6(&v6));
+    out
+}
+
+/// The lines of /proc/net/if_inet6 (`<32 hex> <index> <prefix> <scope> <flags> <name>`); IFA_F_TEMPORARY 0x01,
+/// IFA_F_DEPRECATED 0x20, IFA_F_TENTATIVE 0x40.
+fn own_v6(text: &str) -> Vec<luch_proto::addr::Own> {
+    text.lines()
+        .filter_map(|l| {
+            let f: Vec<_> = l.split_whitespace().collect();
+            let bits = u128::from_str_radix(f.first()?, 16).ok()?;
+            let flags = u32::from_str_radix(f.get(4)?, 16).ok()?;
+            Some(luch_proto::addr::Own {
+                ip: std::net::Ipv6Addr::from(bits).into(),
+                iface: f.get(5)?.to_string(),
+                temporary: flags & (0x01 | 0x20 | 0x40) != 0,
+            })
+        })
+        .collect()
+}
+
+/// The link a person gives a sender for this receiver (PROTOCOL.md 1e, no token: luch-recv shows no QR code): its
+/// IPv4 address, else a stable global or unique-local IPv6 one, else its link-local one, in brackets and without a
+/// zone. None without an address on a LAN.
+pub fn own_link(addrs: &[luch_proto::addr::Own], port: u16) -> Option<String> {
+    let host = luch_proto::addr::url_host(luch_proto::addr::own_host(addrs)?);
+    Some(format!("luch://connect?host={host}&port={port}"))
 }
 
 /// A receiver listening and announced: the ports it took, and the tasks that serve them.
@@ -237,12 +328,25 @@ pub async fn start(opts: Options, prompt: Arc<dyn desktop::Prompt>) -> std::io::
         },
         sound.join(", ")
     );
+    // What it is reached at: every address when it listens on all, else the one it listens on.
+    let reached: Vec<luch_proto::addr::Own> = if opts.listen.is_unspecified() {
+        own_addresses()
+    } else {
+        own_addresses()
+            .into_iter()
+            .filter(|o| o.ip == std::net::IpAddr::V4(opts.listen))
+            .collect()
+    };
+    if let Some(link) = own_link(&reached, plain_port) {
+        eprintln!("[luch-recv] senders add it by hand with `luchctl add {link}`");
+    }
     #[cfg(feature = "desktop")]
     let announced = if opts.announce {
         let model = rx.media.about().model;
         match announce(
             &rx.name,
             plain_port,
+            opts.listen.is_unspecified(),
             txt_of(&model, &rx.id, &rx.name, &decoders, tls_port),
         )
         .await
@@ -275,6 +379,42 @@ pub async fn start(opts: Options, prompt: Arc<dyn desktop::Prompt>) -> std::io::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The link written for a person (PROTOCOL.md 1e): IPv4 first, a stable IPv6 one in brackets, else link-local
+    /// without its zone; never a temporary one, a VPN's or loopback.
+    #[test]
+    fn the_link_names_ipv4_then_a_stable_ipv6_in_brackets() {
+        let v6 = own_v6(
+            "00000000000000000000000000000001 01 80 10 80       lo\n\
+             fe800000000000000000000000000001 02 40 20 80    wlan0\n\
+             20010db8000000000000000000000099 02 40 00 01    wlan0\n\
+             20010db8000000000000000000000020 02 40 00 00    wlan0\n\
+             fd000008000000000000000000000005 03 40 00 00      wg0\n",
+        );
+        assert_eq!(
+            own_link(&v6, 47800).as_deref(),
+            Some("luch://connect?host=[2001:db8::20]&port=47800")
+        );
+        assert_eq!(
+            own_link(&v6[..3], 47800).as_deref(),
+            Some("luch://connect?host=[fe80::1]&port=47800")
+        );
+        let mut all = v6.clone();
+        all.push(luch_proto::addr::Own {
+            ip: [192, 168, 1, 20].into(),
+            iface: "wlan0".into(),
+            temporary: false,
+        });
+        assert_eq!(
+            own_link(&all, 47800).as_deref(),
+            Some("luch://connect?host=192.168.1.20&port=47800")
+        );
+        assert_eq!(own_link(&v6[..1], 47800), None);
+        // What luchd reads back from it.
+        let l =
+            luch_proto::addr::read_link("luch://connect?host=[2001:db8::20]&port=47800").unwrap();
+        assert_eq!(l.host.to_string(), "2001:db8::20");
+    }
 
     #[test]
     fn the_txt_record_names_the_tls_port() {

@@ -222,10 +222,12 @@ impl Media {
             Seal::new(&k)
         });
         let port = ready[port_key].as_u64().unwrap_or(0) as u16;
-        let local: IpAddr = if host.is_loopback() {
-            [127, 0, 0, 1].into()
-        } else {
-            [0, 0, 0, 0].into()
+        // In the control connection's family (PROTOCOL.md 4: IPv6 control, IPv6 media).
+        let local: IpAddr = match (host, host.is_loopback()) {
+            (IpAddr::V4(_), true) => [127, 0, 0, 1].into(),
+            (IpAddr::V4(_), false) => [0, 0, 0, 0].into(),
+            (IpAddr::V6(_), true) => std::net::Ipv6Addr::LOCALHOST.into(),
+            (IpAddr::V6(_), false) => std::net::Ipv6Addr::UNSPECIFIED.into(),
         };
         Ok(Media {
             sock: UdpSocket::bind((local, 0))?,

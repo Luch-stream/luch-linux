@@ -166,7 +166,10 @@ mod tests {
             let room = in_a_room(&img, size, 640, 480, (200, 100));
             let got = cards(640, 480, &room);
             assert_eq!(got.len(), 1, "tv style {tv}");
-            assert_eq!(got[0].addr, Some((Ipv4Addr::new(192, 168, 1, 20), 47800)));
+            assert_eq!(
+                got[0].addr,
+                Some((Ipv4Addr::new(192, 168, 1, 20).into(), 47800))
+            );
             assert_eq!(got[0].token.as_deref(), Some("0badf00d"));
             assert_eq!(got[0].id, "3f0c2a8e");
         }
@@ -196,7 +199,7 @@ mod tests {
         assert_eq!(
             (c.addr, c.token.as_deref(), c.id.as_str()),
             (
-                Some((Ipv4Addr::new(192, 168, 1, 20), 47800)),
+                Some((Ipv4Addr::new(192, 168, 1, 20).into(), 47800)),
                 Some("0badf00d"),
                 ""
             )

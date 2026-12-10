@@ -59,7 +59,8 @@ pub enum Item {
     /// This computer's sound as it is captured (tv/live.rs): each fetch gets it from then on, without an end.
     Live(Arc<crate::tv::live::Live>),
     /// A file converted for the TV (conv.rs): our link's path after the token is `index.m3u8`, `init.mp4` or a
-    /// piece, `<n>.m4s`.
+    /// piece, `<n>.m4s`; `master.m3u8`, a part's (`v/`, `a<k>/`) or a subtitle rendition's (`s<k>/index.m3u8`,
+    /// `s<k>/0.vtt`).
     Conv(std::sync::Arc<crate::conv::Job>),
 }
 
@@ -86,10 +87,8 @@ pub struct Server {
 impl Server {
     /// Listens on [`PORT`], or any free port if it is taken.
     pub async fn start() -> io::Result<Server> {
-        let l = match TcpListener::bind(("0.0.0.0", PORT)).await {
-            Ok(l) => l,
-            Err(_) => TcpListener::bind(("0.0.0.0", 0)).await?,
-        };
+        // IPv4 and IPv6 alike: a receiver reached over IPv6 fetches over it (PROTOCOL.md 2, 4a).
+        let l = crate::listen_both(PORT).or_else(|_| crate::listen_both(0))?;
         Self::serve(l)
     }
 
@@ -175,10 +174,13 @@ impl Server {
             .retain(|_, e| !(matches!(e.item, Item::Conv(_)) && e.client == client));
     }
 
+    /// The link to one of ours at `host` (this computer's address on the control connection): an IPv6 one in
+    /// brackets, without a zone (PROTOCOL.md 2).
     pub fn url(&self, host: IpAddr, token: &str, name: &str) -> String {
         format!(
-            "http://{}/{token}/{}",
-            SocketAddr::new(host, self.port),
+            "http://{}:{}/{token}/{}",
+            luch_proto::addr::url_host(host),
+            self.port,
             encode(name)
         )
     }
@@ -279,7 +281,7 @@ impl Server {
     }
 
     async fn connection(&self, sock: TcpStream, peer: SocketAddr) -> io::Result<()> {
-        let local = sock.local_addr()?.ip();
+        let local = served_at(&sock)?;
         let (rd, mut wr) = sock.into_split();
         let mut rd = BufReader::new(rd);
         loop {
@@ -307,7 +309,9 @@ impl Server {
                 }
                 continue;
             };
-            if canonical(entry.client) != canonical(peer.ip()) {
+            // From the receiver's control address, or for a global IPv6 one its /64: it may fetch from a temporary
+            // address of its own (PROTOCOL.md 2).
+            if !luch_proto::addr::same_peer(entry.client, peer.ip()) {
                 respond(&mut wr, 403, &[], b"").await?;
                 if req.close {
                     return Ok(());
@@ -434,7 +438,11 @@ impl Server {
                     client,
                     "",
                 );
-                format!("http://{}/{t}/", SocketAddr::new(local, self.port))
+                format!(
+                    "http://{}:{}/{t}/",
+                    luch_proto::addr::url_host(local),
+                    self.port
+                )
             });
             let mut h: Vec<(&str, &str)> = vec![("Content-Type", "application/dash+xml")];
             h.extend(extra.iter().map(|(k, v)| (k.as_str(), v.as_str())));
@@ -567,16 +575,15 @@ struct Way<'a> {
     through: &'a Option<String>,
 }
 
+/// The address a connection to the server reached this computer at, as links name it: an IPv4 one taken on the
+/// dual-stack listener (`::ffff:a.b.c.d`) is the IPv4 address (PROTOCOL.md 2).
+fn served_at(sock: &TcpStream) -> io::Result<IpAddr> {
+    Ok(luch_proto::addr::canonical(sock.local_addr()?.ip()))
+}
+
 /// The link the browser's way is asked for: `through` (ending in "/") and the link, percent-encoded whole.
 pub fn through_url(through: &str, url: &str) -> String {
     format!("{through}{}", encode(url))
-}
-
-fn canonical(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
-        v4 => v4,
-    }
 }
 
 fn host_of(url: &str) -> &str {
@@ -767,6 +774,43 @@ async fn send_converted(
     req: &Request,
     extra: &[(String, String)],
 ) -> io::Result<()> {
+    // A text subtitle track's rendition (`s<k>/`): its playlist, or its one WebVTT piece made first.
+    if let Some((part, rest)) = what.split_once('/').filter(|(p, _)| p.starts_with('s')) {
+        let mut h: Vec<(&str, &str)> = extra
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let (j, part, rest, head) = (job.clone(), part.to_string(), rest.to_string(), req.head);
+        // Asking what it is makes nothing.
+        let found = tokio::task::spawn_blocking(move || {
+            if head && rest == "0.vtt" {
+                j.sub_file(&part, "index.m3u8")
+                    .map(|r| r.map(|_| (std::sync::Arc::new(Vec::new()), false)))
+            } else {
+                j.sub_file(&part, &rest)
+            }
+        })
+        .await
+        .unwrap_or_else(|e| Some(Err(e.to_string())));
+        return match found {
+            Some(Ok((body, list))) => {
+                h.push((
+                    "Content-Type",
+                    if list {
+                        list_mime
+                    } else {
+                        "text/vtt; charset=utf-8"
+                    },
+                ));
+                respond(wr, 200, &h, if req.head { b"" } else { &body }).await
+            }
+            Some(Err(e)) => {
+                eprintln!("[luchd] conversion: {what}: {e}");
+                respond(wr, 503, &h, b"").await
+            }
+            None => respond(wr, 404, &h, b"").await,
+        };
+    }
     // A part of it (a film of several sound tracks: `v/` the picture alone, `a<k>/` a track): that part's job.
     if let Some((part, rest)) = what.split_once('/') {
         let (j, name) = (job.clone(), part.to_string());
@@ -788,13 +832,15 @@ async fn send_converted(
         .collect();
     let body: Result<(std::sync::Arc<Vec<u8>>, &str), String> = if what == "index.m3u8" {
         Ok((std::sync::Arc::new(job.playlist().into_bytes()), list_mime))
-    } else if what == "master.m3u8" {
+    } else if what == "master.m3u8" || what == "subs.m3u8" {
         if req.head {
             h.push(("Content-Type", list_mime));
             return respond(wr, 200, &h, b"").await;
         }
         // Its codecs are read from the init piece, made first.
-        tokio::task::spawn_blocking(move || job.master(crate::conv::WAIT))
+        // subs.m3u8 (a Luch receiver's, Job::entry): the sound chosen, in index.m3u8; master.m3u8: each a rendition.
+        let muxed = what == "subs.m3u8";
+        tokio::task::spawn_blocking(move || job.master(crate::conv::WAIT, muxed))
             .await
             .unwrap_or_else(|e| Err(e.to_string()))
             .map(|m| (std::sync::Arc::new(m.into_bytes()), list_mime))
@@ -1719,6 +1765,45 @@ mod tests {
         assert!(rest.is_ok());
         assert_eq!(live.stats()["listeners"], 0);
         assert!(!srv.has(&token));
+    }
+
+    /// The file server listens on both families (PROTOCOL.md 2): an IPv4 receiver fetches as before (its address
+    /// mapped, compared as IPv4), an IPv6 one over IPv6, each only what was shared with it; links in brackets.
+    #[tokio::test]
+    async fn files_are_served_over_both_families_with_links_in_brackets() {
+        // On the dual-stack listener an IPv4 connection's own address is said mapped: links name the IPv4 one.
+        let l = crate::listen_both(0).unwrap();
+        let port = l.local_addr().unwrap().port();
+        let _c = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let (s, _) = l.accept().await.unwrap();
+        assert_eq!(
+            served_at(&s).unwrap(),
+            "127.0.0.1".parse::<IpAddr>().unwrap()
+        );
+        drop(s);
+        let srv = Server::serve(l).unwrap();
+        let p = temp_file("both.txt", b"hello");
+        let v4: IpAddr = "127.0.0.1".parse().unwrap();
+        let t4 = srv.share(Item::File(p.clone()), v4, "text/plain");
+        let (code, _, body) =
+            get(SocketAddr::new(v4, port), &format!("/{t4}/both.txt"), None).await;
+        assert_eq!((code, body.as_slice()), (200, &b"hello"[..]));
+        let u = srv.url("2001:db8::20".parse().unwrap(), "tok", "a b.txt");
+        assert_eq!(u, format!("http://[2001:db8::20]:{port}/tok/a%20b.txt"));
+        assert!(srv
+            .url("fe80::1".parse().unwrap(), "tok", "x")
+            .starts_with("http://[fe80::1]:"));
+        if !crate::find::tests::has_v6() {
+            return;
+        }
+        let v6: IpAddr = "::1".parse().unwrap();
+        // Shared with the IPv4 receiver: not for another address.
+        let (code, _, _) = get(SocketAddr::new(v6, port), &format!("/{t4}/both.txt"), None).await;
+        assert_eq!(code, 403);
+        let t6 = srv.share(Item::File(p), v6, "text/plain");
+        let (code, _, body) =
+            get(SocketAddr::new(v6, port), &format!("/{t6}/both.txt"), None).await;
+        assert_eq!((code, body.as_slice()), (200, &b"hello"[..]));
     }
 
     #[test]

@@ -135,17 +135,15 @@ pub struct Asks {
     limits: Mutex<(History, bool)>,
     /// The TVs' report_started taken.
     started: Mutex<Started>,
-    /// Open connections by address (CONNS, CONNS_PER_ADDRESS).
-    open: Mutex<HashMap<std::net::IpAddr, usize>>,
+    /// Open connections by address (CONNS, CONNS_PER_ADDRESS), a global IPv6 one by its /64
+    /// (luch_proto::addr::peer_key: one device has it whole).
+    open: Mutex<HashMap<String, usize>>,
     /// How long the person is asked (`ASK`; a test's own).
     ask: Duration,
 }
 
 /// One connection counted while it lasts.
-struct Open<'a>(
-    &'a Mutex<HashMap<std::net::IpAddr, usize>>,
-    std::net::IpAddr,
-);
+struct Open<'a>(&'a Mutex<HashMap<String, usize>>, String);
 
 impl Drop for Open<'_> {
     fn drop(&mut self) {
@@ -200,10 +198,8 @@ impl Asks {
 
     /// The ask port: [`PORT`], else any free one.
     pub async fn bind() -> io::Result<TcpListener> {
-        match TcpListener::bind(("0.0.0.0", PORT)).await {
-            Ok(l) => Ok(l),
-            Err(_) => TcpListener::bind(("0.0.0.0", 0)).await,
-        }
+        // IPv4 and IPv6 alike (PROTOCOL.md 4n).
+        crate::listen_both(PORT).or_else(|_| crate::listen_both(0))
     }
 
     /// Takes TVs' requests on `listener` for as long as luchd runs.
@@ -216,7 +212,7 @@ impl Asks {
             {
                 let mut m = self.open.lock().unwrap_or_else(|e| e.into_inner());
                 let all: usize = m.values().sum();
-                let here = m.entry(from.ip()).or_default();
+                let here = m.entry(luch_proto::addr::peer_key(from.ip())).or_default();
                 if all >= CONNS || *here >= CONNS_PER_ADDRESS {
                     continue; // dropped: closed at once
                 }
@@ -224,7 +220,7 @@ impl Asks {
             }
             let me = self.clone();
             tokio::spawn(async move {
-                let _open = Open(&me.open, from.ip());
+                let _open = Open(&me.open, luch_proto::addr::peer_key(from.ip()));
                 if let Err(e) = me.one(s).await {
                     eprintln!("[luchd] a TV's request from {from}: {e}");
                 }

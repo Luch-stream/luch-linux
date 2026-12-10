@@ -499,15 +499,16 @@ async fn show_on(
 /// What `add` says of the receiver luchd listed (`id`): added, or already listed at another address than the link's
 /// (found there first, by mDNS), which is the one shows go to.
 fn added_line(link: &str, id: &str, rows: &[ReceiverRow]) -> String {
-    let host = link
-        .trim()
-        .trim_start_matches("luch://")
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or_default();
-    let host = host.rsplit_once(':').map_or(host, |(h, _)| h);
+    // `host`, `host:port`, an IPv6 one alone or `[2001:db8::20]:47800`; a zone is no other address.
+    let text = link.trim();
+    let host = match text.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or_default(),
+        None if text.matches(':').count() == 1 => text.split(':').next().unwrap_or_default(),
+        None => text,
+    };
+    let ip = |a: &str| luch_proto::addr::Host::parse(a).map(|h| h.ip);
     match rows.iter().find(|r| r.0 == id) {
-        Some(r) if !r.3.is_empty() && r.3 != host && !link.trim().starts_with("luch://") => {
+        Some(r) if ip(&r.3).is_some() && ip(&r.3) != ip(host) && !text.starts_with("luch://") => {
             format!(
                 "already listed: {} at {}:{} ({id}), the address shows go to",
                 r.1, r.3, r.5
@@ -2539,6 +2540,14 @@ mod tests {
         assert_eq!(
             super::added_line("192.168.5.20", "tv-id", &[]),
             "added tv-id"
+        );
+        assert_eq!(
+            super::added_line("[fe80::1%eth0]:47800", "tv-id", &[row("fe80::1%wlan0")]),
+            "added tv-id"
+        );
+        assert!(
+            super::added_line("2001:db8::20", "tv-id", &[row("192.168.5.20")])
+                .starts_with("already listed")
         );
     }
 

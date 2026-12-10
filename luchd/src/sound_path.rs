@@ -286,6 +286,7 @@ pub async fn run(codec: &'static str, secs: u64, drift_ppm: f64, way: Way) -> Ru
         name: "Living room TV".into(),
         welcome: Value::Null,
         address: [127, 0, 0, 1].into(),
+        local: None,
         ifname: "lo".into(),
         source: ashpd::desktop::screencast::SourceType::MONITOR,
         size: Default::default(),

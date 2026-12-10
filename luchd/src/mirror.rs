@@ -4,7 +4,7 @@
 //! one-frame CPB, IDR only on request, packets sent straight from the encoder thread.
 
 use std::{
-    net::{Ipv4Addr, SocketAddrV4, UdpSocket},
+    net::{IpAddr, SocketAddr, UdpSocket},
     os::fd::{AsRawFd, OwnedFd},
     sync::{
         atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering},
@@ -142,7 +142,11 @@ pub struct Target {
     /// The receiver's welcome, for the picture's colour (luch_proto::color::choose); null for a receiver not of ours
     /// (a browser, Cast, a Miracast sink), which gets SDR.
     pub welcome: Value,
-    pub address: Ipv4Addr,
+    /// The receiver's address, of either family (a link-local IPv6 one is reached on `ifname`).
+    pub address: IpAddr,
+    /// This computer's address on the control connection: the media is sent from it (PROTOCOL.md 2, 4), the
+    /// receiver takes it only from there. None where there is no such connection (Cast, Miracast, the browser).
+    pub local: Option<IpAddr>,
     pub ifname: String,
     pub source: SourceType,
     pub size: Size,
@@ -315,7 +319,9 @@ pub struct MemberId {
 /// Another receiver of a group: its control channel and where its streams go.
 pub struct Member {
     pub who: MemberId,
-    pub address: Ipv4Addr,
+    pub address: IpAddr,
+    /// This computer's address on its control connection (`Target::local`).
+    pub local: Option<IpAddr>,
     pub ifname: String,
     pub audio: Option<Value>,
     /// The sound formats it plays (limits::plays): it gets sound only in the session's own.
@@ -1776,17 +1782,31 @@ fn copies(on: bool) -> Copies {
 }
 
 impl Dest {
+    /// A socket to `to` on `ifname`, bound first to `local` (the control connection's own address, PROTOCOL.md 2:
+    /// else the kernel may pick an IPv6 temporary address, and the receiver takes media from the control's alone).
     fn open(
         ifname: &str,
-        to: SocketAddrV4,
+        local: Option<IpAddr>,
+        to: SocketAddr,
         dscp: u32,
         seal: Option<Seal>,
     ) -> std::io::Result<Self> {
         use socket2::{Domain, Protocol, Socket, Type};
-        let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+        let s = Socket::new(Domain::for_address(to), Type::DGRAM, Some(Protocol::UDP))?;
         s.bind_device(Some(ifname.as_bytes()))?;
-        s.set_tos_v4(dscp << 2)?; // CS5 video / CS6 audio -> Wi-Fi WMM video/voice queues
+        // CS5 video / CS6 audio -> Wi-Fi WMM video/voice queues
+        if to.is_ipv4() {
+            s.set_tos_v4(dscp << 2)?;
+        } else {
+            s.set_tclass_v6(dscp << 2)?;
+        }
         s.set_send_buffer_size(1 << 20)?;
+        if let Some(from) = local
+            .map(luch_proto::addr::canonical)
+            .filter(|l| l.is_ipv4() == to.is_ipv4() && !l.is_unspecified())
+        {
+            s.bind(&media_to(ifname, from, 0).into())?;
+        }
         s.connect(&to.into())?;
         Ok(Dest {
             seal,
@@ -1903,7 +1923,16 @@ impl IdrGate {
 }
 
 /// Where one receiver's stream goes: its interface, its address, its media key (from its `ready`, TLS only) and its id.
-type MediaTo = (String, SocketAddrV4, Option<Vec<u8>>, String);
+type MediaTo = (String, Option<IpAddr>, SocketAddr, Option<Vec<u8>>, String);
+
+/// `address` at `port` reached on `ifname`: a link-local IPv6 address with that interface's scope id.
+pub fn media_to(ifname: &str, address: IpAddr, port: u16) -> SocketAddr {
+    let mut a = SocketAddr::new(address, port);
+    if let (SocketAddr::V6(v6), true) = (&mut a, luch_proto::addr::is_link_local(address)) {
+        v6.set_scope_id(crate::if_index(ifname));
+    }
+    a
+}
 
 /// How far back the capture's sound may come and be dropped as already filled with silence (`Tx::send`): about a
 /// stall's worth, never a clock that jumped.
@@ -2010,9 +2039,15 @@ impl Tx {
     fn open_many(kind: u8, to: &[MediaTo], dscp: u32, red: bool) -> std::io::Result<Self> {
         let dests = to
             .iter()
-            .map(|(ifname, addr, key, id)| {
-                Dest::open(ifname, *addr, dscp, key.as_deref().and_then(Seal::new))
-                    .map(|d| d.of_member(id).with_red(red))
+            .map(|(ifname, local, addr, key, id)| {
+                Dest::open(
+                    ifname,
+                    *local,
+                    *addr,
+                    dscp,
+                    key.as_deref().and_then(Seal::new),
+                )
+                .map(|d| d.of_member(id).with_red(red))
             })
             .collect::<std::io::Result<Vec<_>>>()?;
         Ok(Self::udp(kind, dests))
@@ -5444,7 +5479,7 @@ pub async fn run(
     let nv = if t.niri_virtual {
         Some(
             niri_virtual(
-                &format!("LUCH-{}", t.address.to_string().replace('.', "-")),
+                &format!("LUCH-{}", t.address.to_string().replace(['.', ':'], "-")),
                 (size.width, size.height),
             )
             .await?,
@@ -5590,7 +5625,8 @@ pub async fn run(
                             if primary.as_ref().is_none_or(|p| p.video()) {
                                 vto.push((
                                     t.ifname.clone(),
-                                    SocketAddrV4::new(t.address, vp),
+                                    t.local,
+                                    media_to(&t.ifname, t.address, vp),
                                     key.clone(),
                                     t.id.clone(),
                                 ));
@@ -5598,7 +5634,8 @@ pub async fn run(
                             if primary.as_ref().is_none_or(|p| p.audio()) && target_sound {
                                 ato.push((
                                     t.ifname.clone(),
-                                    SocketAddrV4::new(t.address, ap),
+                                    t.local,
+                                    media_to(&t.ifname, t.address, ap),
                                     key,
                                     t.id.clone(),
                                 ));
@@ -5638,7 +5675,8 @@ pub async fn run(
                                     {
                                         vto.push((
                                             m.ifname.clone(),
-                                            SocketAddrV4::new(m.address, vp),
+                                            m.local,
+                                            media_to(&m.ifname, m.address, vp),
                                             key.clone(),
                                             m.who.id.clone(),
                                         ));
@@ -5650,7 +5688,8 @@ pub async fn run(
                                     ) {
                                         ato.push((
                                             m.ifname.clone(),
-                                            SocketAddrV4::new(m.address, ap),
+                                            m.local,
+                                            media_to(&m.ifname, m.address, ap),
                                             key,
                                             m.who.id.clone(),
                                         ));
@@ -6344,11 +6383,11 @@ pub async fn run(
                         let io = |e: std::io::Error| format!("udp: {e}");
                         let mut new = Vec::new();
                         if let (true, Some(vp)) = (m.who.video(), port_of(&r, "video_port")) {
-                            let d = Dest::open(&m.ifname, SocketAddrV4::new(m.address, vp), 40, seal()?).map_err(io)?;
+                            let d = Dest::open(&m.ifname, m.local, media_to(&m.ifname, m.address, vp), 40, seal()?).map_err(io)?;
                             new.push(video.join(d.of_member(&m.who.id)));
                         }
                         if let (true, true, Some(ap)) = (m.who.audio(), m.audio.is_some(), port_of(&r, "audio_port")) {
-                            let d = Dest::open(&m.ifname, SocketAddrV4::new(m.address, ap), 48, seal()?).map_err(io)?;
+                            let d = Dest::open(&m.ifname, m.local, media_to(&m.ifname, m.address, ap), 48, seal()?).map_err(io)?;
                             new.push(audio.join(d.of_member(&m.who.id).with_red(t.red && m.red)));
                         }
                         Ok(new)
@@ -6977,6 +7016,42 @@ mod tests {
     }
     use super::*;
     use luch_proto::wire::{F_PARITY, SHARD};
+
+    /// The media goes from the control connection's own address, in its family (PROTOCOL.md 2, 4): IPv4 and IPv6.
+    #[test]
+    fn media_goes_from_the_control_connections_address() {
+        let mut families = vec![("127.0.0.1", "127.0.0.1")];
+        if crate::find::tests::has_v6() {
+            families.push(("::1", "::1"));
+        }
+        for (local, to) in families {
+            let rx = UdpSocket::bind((to, 0)).unwrap();
+            rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let at = rx.local_addr().unwrap();
+            let d = Dest::open(
+                "lo",
+                Some(local.parse().unwrap()),
+                media_to("lo", at.ip(), at.port()),
+                40,
+                None,
+            )
+            .unwrap();
+            d.sock.send(b"x").unwrap();
+            let mut b = [0u8; 4];
+            let (_, from) = rx.recv_from(&mut b).unwrap();
+            assert_eq!(from.ip(), local.parse::<IpAddr>().unwrap());
+            assert_eq!(from.port(), d.sock.local_addr().unwrap().port());
+        }
+        // A link-local receiver is reached with the scope of its interface.
+        let SocketAddr::V6(ll) = media_to("lo", "fe80::1".parse().unwrap(), 5) else {
+            panic!()
+        };
+        assert_eq!(ll.scope_id(), crate::if_index("lo"));
+        assert_eq!(
+            media_to("lo", "2001:db8::1".parse().unwrap(), 5).to_string(),
+            "[2001:db8::1]:5"
+        );
+    }
 
     #[test]
     fn the_picture_keeps_the_shape_of_what_is_shared() {
@@ -8456,7 +8531,8 @@ mod tests {
                 role: role.into(),
                 offset_ms: 0.0,
             },
-            address: Ipv4Addr::LOCALHOST,
+            address: IpAddr::from([127, 0, 0, 1]),
+            local: None,
             ifname: String::new(),
             audio: None,
             plays: vec![crate::limits::OPUS],
@@ -9957,6 +10033,7 @@ mod tests {
             name: name.into(),
             welcome: Value::Null,
             address: [127, 0, 0, 1].into(),
+            local: None,
             ifname: "lo".into(),
             source: SourceType::MONITOR,
             size: Size {
@@ -10183,6 +10260,7 @@ mod x11_show {
                 name: name.into(),
                 welcome: Value::Null,
                 address: [127, 0, 0, 1].into(),
+                local: None,
                 ifname: "lo".into(),
                 source,
                 size: Size {

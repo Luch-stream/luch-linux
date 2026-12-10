@@ -101,6 +101,10 @@ impl Lookups {
                 &service.domain,
             )
             .await
+            .map(|r| {
+                r.map_err(|why| eprintln!("[luchd] ignored {}: {why}", service.name))
+                    .ok()
+            })
             .map_err(|e| e.to_string())
         });
     }
@@ -122,9 +126,10 @@ impl Lookups {
 }
 
 async fn browser(sys: &Connection) -> zbus::Result<OwnedObjectPath> {
+    // mDNS over both families: on an IPv6-only network a receiver is announced over IPv6 alone.
     let args = (
         AVAHI_IF_UNSPEC,
-        AVAHI_PROTO_INET,
+        AVAHI_PROTO_UNSPEC,
         p::RECEIVER_TYPE,
         "",
         0u32,
@@ -209,6 +214,58 @@ async fn remember(st: &Shared, conn: &Connection, r: &Receiver) {
     changed(conn).await;
 }
 
+/// Which of a receiver's addresses to connect to, of those mDNS resolved with the interface each came on
+/// (luch_proto::addr::pick, PROTOCOL.md 2).
+pub(crate) fn choose(found: &[(&str, &str)]) -> Option<String> {
+    luch_proto::addr::pick(found)
+}
+
+/// How long the other family's answer is waited for once one has come without a usable IPv4 address: Avahi answers
+/// for a family the host has not only when it gives up (seconds).
+pub(crate) const OTHER_FAMILY_GRACE: Duration = Duration::from_millis(300);
+
+/// An IPv4 address outside 169.254/16: what the rule takes first (PROTOCOL.md 2), so nothing more is waited for.
+pub(crate) fn usable_v4(address: &str) -> bool {
+    matches!(address.parse::<std::net::IpAddr>(), Ok(std::net::IpAddr::V4(v)) if !v.is_link_local())
+}
+
+/// The A and AAAA lookups of one receiver, asked together: a usable IPv4 answer (`usable`) is taken at once and the
+/// IPv6 one not waited for; an IPv6 answer first waits `grace` for the IPv4 one; without a usable IPv4 answer the IPv6
+/// one is waited for whole, and when IPv6 failed the IPv4 one is. None: not waited for.
+pub(crate) async fn both_families<T, E>(
+    v4: impl std::future::Future<Output = Result<T, E>>,
+    v6: impl std::future::Future<Output = Result<T, E>>,
+    usable: impl Fn(&T) -> bool,
+    grace: Duration,
+) -> (Option<Result<T, E>>, Option<Result<T, E>>) {
+    tokio::pin!(v4);
+    tokio::pin!(v6);
+    let good = |r: &Result<T, E>| r.as_ref().is_ok_and(&usable);
+    tokio::select! {
+        a = &mut v4 => {
+            if good(&a) {
+                return (Some(a), None);
+            }
+            (Some(a), Some(v6.await))
+        }
+        b = &mut v6 => {
+            if b.is_err() {
+                return (Some(v4.await), Some(b));
+            }
+            match tokio::time::timeout(grace, &mut v4).await {
+                Ok(a) => (Some(a), Some(b)),
+                Err(_) => (None, Some(b)),
+            }
+        }
+    }
+}
+
+/// An AAAA record's address (type 28, 16 bytes).
+pub(crate) fn aaaa(ty: u16, rdata: &[u8]) -> Option<std::net::Ipv6Addr> {
+    let b: [u8; 16] = rdata.try_into().ok()?;
+    (ty == 28).then(|| std::net::Ipv6Addr::from(b))
+}
+
 impl Worker {
     /// Without a system bus there is no Avahi: a receiver asked for is what the other rungs found, as it is.
     pub async fn run_without_avahi(mut self, st: Shared) {
@@ -284,7 +341,7 @@ impl Worker {
                     let Some(pending) = lookups.finish(&key, generation) else { continue; };
                     match &result {
                         Ok(Some(r)) => remember(&st, &conn, r).await,
-                        Ok(None) => eprintln!("[luchd] ignored {}: no id or unsupported v", key.name),
+                        Ok(None) => {} // said where it was resolved, with why
                         Err(e) => eprintln!("[luchd] resolve {} failed: {e}; will retry on refresh", key.name),
                     }
                     for (id, reply) in pending.waiters {
@@ -318,6 +375,8 @@ impl Worker {
                         services.remove(&key);
                         if scan.is_some() { removed_during_scan.insert(key.clone()); }
                         lookups.remove(&key);
+                        // Announced over IPv4 and IPv6 alike: gone when the last of them is.
+                        if services.iter().any(|s| s.iface == key.iface && s.name == key.name) { continue; }
                         let mut s = st.lock().await;
                         let before = s.found.len();
                         let gone: Vec<String> = s.found.values()
@@ -376,6 +435,80 @@ mod tests {
             name: "receiver".into(),
             domain: "local".into(),
         }
+    }
+
+    /// A receiver with addresses of both families is reached at its IPv4 one; on an IPv6-only network at its global
+    /// one, not the link-local; alone, the link-local one with this interface as its zone (PROTOCOL.md 2).
+    #[test]
+    fn the_address_of_a_receiver_is_picked_by_the_rule() {
+        assert_eq!(
+            choose(&[("fe80::1", "wlan0"), ("192.168.1.20", "wlan0")]).as_deref(),
+            Some("192.168.1.20")
+        );
+        assert_eq!(
+            choose(&[("fe80::1", "wlan0"), ("2001:db8::20", "wlan0")]).as_deref(),
+            Some("2001:db8::20")
+        );
+        assert_eq!(
+            choose(&[("fe80::1", "wlan0")]).as_deref(),
+            Some("fe80::1%wlan0")
+        );
+        assert_eq!(choose(&[("fe80::1", "wg0")]), None);
+        let mut rdata = [0u8; 16];
+        rdata[0] = 0x20;
+        rdata[1] = 0x01;
+        rdata[15] = 0x20;
+        assert_eq!(aaaa(28, &rdata), Some("2001::20".parse().unwrap()));
+        assert_eq!(aaaa(1, &rdata[..4]), None);
+    }
+
+    /// An IPv4-only receiver is not held up by its AAAA lookup (Avahi answers it only by giving up), an IPv6-only one
+    /// not by its A lookup longer than the grace; a receiver of both families gets both when they come close together.
+    #[tokio::test(start_paused = true)]
+    async fn the_two_families_are_combined_without_waiting_for_a_missing_one() {
+        use std::future::pending;
+        let after = |ms: u64, v: Result<&'static str, &'static str>| async move {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            v
+        };
+        let ok4 = |s: &&str| usable_v4(s);
+        let g = OTHER_FAMILY_GRACE;
+        let t0 = tokio::time::Instant::now();
+        let (a, b) = both_families(after(10, Ok("192.168.1.20")), pending(), ok4, g).await;
+        assert_eq!((a, b), (Some(Ok("192.168.1.20")), None));
+        assert!(t0.elapsed() < Duration::from_millis(50));
+        let t0 = tokio::time::Instant::now();
+        let (a, b) = both_families(pending(), after(10, Ok("2001:db8::20")), ok4, g).await;
+        assert_eq!((a, b), (None, Some(Ok("2001:db8::20"))));
+        assert!(t0.elapsed() <= g + Duration::from_millis(20));
+        let (a, b) = both_families(
+            after(100, Ok("192.168.1.20")),
+            after(10, Ok("fe80::1")),
+            ok4,
+            g,
+        )
+        .await;
+        assert_eq!((a, b), (Some(Ok("192.168.1.20")), Some(Ok("fe80::1"))));
+        // A 169.254 address is no reason to stop: the IPv6 one is waited for.
+        let (a, b) = both_families(
+            after(10, Ok("169.254.3.4")),
+            after(4000, Ok("2001:db8::20")),
+            ok4,
+            g,
+        )
+        .await;
+        assert_eq!((a, b), (Some(Ok("169.254.3.4")), Some(Ok("2001:db8::20"))));
+        // No IPv6: the IPv4 answer is waited for whole.
+        let (a, b) = both_families(
+            after(5000, Ok("192.168.1.20")),
+            after(10, Err("timeout")),
+            ok4,
+            g,
+        )
+        .await;
+        assert_eq!((a, b), (Some(Ok("192.168.1.20")), Some(Err("timeout"))));
+        let both = [("192.168.1.20", "wlan0"), ("fe80::1", "wlan0")];
+        assert_eq!(choose(&both).as_deref(), Some("192.168.1.20"));
     }
 
     #[tokio::test]

@@ -9,6 +9,7 @@
 //! and with the `crash` feature the automatic crash reports every program sends (`crash`). No platform code: it
 //! builds for Linux, Windows and anything else Rust targets.
 
+pub mod addr;
 pub mod color;
 pub mod control;
 pub mod convert;

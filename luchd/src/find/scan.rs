@@ -3,7 +3,11 @@
 //! and the neighbours the kernel already knows before them, gets a connection to the control port and, where one
 //! is accepted, the real hello. Bounded: so many at once, so many in all, so long.
 
-use std::{future::Future, net::Ipv4Addr, time::Duration};
+use std::{
+    future::Future,
+    net::{Ipv4Addr, Ipv6Addr},
+    time::Duration,
+};
 
 use futures_util::{stream, Stream, StreamExt};
 
@@ -27,48 +31,10 @@ pub struct Iface {
     pub flags: u32,
 }
 
-/// Names of interfaces that are never a LAN with a TV on it: VPNs and other tunnels, cellular links (Android's
-/// `rmnet`, `ccmni`, its 464xlat `v4-`), and the bridges of containers and virtual machines on this computer. One list
-/// on every platform (PROTOCOL.md 1b; luch-parity spec/sweep.json `not_a_lan`). A hotspot this computer serves
-/// (NetworkManager's on wlan0, an `ap0`) is a LAN: its clients are swept.
-pub const NOT_A_LAN: [&str; 36] = [
-    "tun",
-    "tap",
-    "wg",
-    "ppp",
-    "ipsec",
-    "utun",
-    "gif",
-    "stf",
-    "tailscale",
-    "zt",
-    "nordlynx",
-    "proton",
-    "docker",
-    "br-",
-    "veth",
-    "virbr",
-    "lxc",
-    "podman",
-    "vmnet",
-    "vboxnet",
-    "awdl",
-    "llw",
-    "anpi",
-    "rmnet",
-    "r_rmnet",
-    "rev_rmnet",
-    "v4-",
-    "clat",
-    "ccmni",
-    "pdp",
-    "seth_lte",
-    "wwan",
-    "epdg",
-    "dummy",
-    "sit",
-    "ip6tnl",
-];
+/// Names of interfaces that are never a LAN with a TV on it (luch_proto::addr, one list on every platform: PROTOCOL.md
+/// 1b; luch-parity spec/sweep.json `not_a_lan`). A hotspot this computer serves (NetworkManager's on wlan0, an `ap0`)
+/// is a LAN: its clients are swept.
+pub use luch_proto::addr::NOT_A_LAN;
 
 /// Section 2: never through a VPN. Point-to-point links (tun, wg, ppp) and loopback are left out by their flags,
 /// tunnels without that flag (a tap, a Tailscale interface) by name.
@@ -249,6 +215,132 @@ where
         .map(probe)
         .buffer_unordered(limit)
         .filter_map(std::future::ready)
+}
+
+/// One of this computer's IPv6 addresses (/proc/net/if_inet6).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Iface6 {
+    pub name: String,
+    pub index: u32,
+    pub addr: Ipv6Addr,
+    pub prefix: u8,
+    /// IFA_F_* (0x01 temporary, 0x20 deprecated, 0x40 tentative).
+    pub flags: u32,
+}
+
+/// The IPv6 addresses of /proc/net/if_inet6: `<32 hex> <index> <prefix> <scope> <flags> <name>`, hex numbers.
+pub fn parse_if_inet6(text: &str) -> Vec<Iface6> {
+    text.lines()
+        .filter_map(|l| {
+            let f: Vec<_> = l.split_whitespace().collect();
+            if f.len() < 6 || f[0].len() != 32 {
+                return None;
+            }
+            let addr = Ipv6Addr::from(u128::from_str_radix(f[0], 16).ok()?);
+            Some(Iface6 {
+                name: f[5].to_string(),
+                index: u32::from_str_radix(f[1], 16).ok()?,
+                addr,
+                prefix: u8::from_str_radix(f[2], 16).ok()?,
+                flags: u32::from_str_radix(f[4], 16).ok()?,
+            })
+        })
+        .collect()
+}
+
+/// This computer's IPv6 addresses.
+pub fn interfaces6() -> Vec<Iface6> {
+    parse_if_inet6(&std::fs::read_to_string("/proc/net/if_inet6").unwrap_or_default())
+}
+
+/// Every interface's flags (IFF_*), by name, of whatever family its addresses are.
+pub fn iface_flags() -> std::collections::HashMap<String, u32> {
+    let mut out = std::collections::HashMap::new();
+    let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: getifaddrs fills ifap with a list that freeifaddrs releases below; nothing outlives it.
+    if unsafe { libc::getifaddrs(&mut ifap) } != 0 {
+        return out;
+    }
+    let mut p = ifap;
+    while !p.is_null() {
+        // SAFETY: p is a node of the list getifaddrs returned.
+        let ifa = unsafe { &*p };
+        p = ifa.ifa_next;
+        // SAFETY: ifa_name is a NUL-terminated string owned by the list.
+        let name = unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) }
+            .to_string_lossy()
+            .into_owned();
+        out.insert(name, ifa.ifa_flags);
+    }
+    // SAFETY: the list from getifaddrs, freed once.
+    unsafe { libc::freeifaddrs(ifap) };
+    out
+}
+
+/// Section 2, for IPv6 as for IPv4 (`scannable`): up and running, not loopback, not point-to-point (a VPN whatever
+/// its name), and not a name on the list. An interface whose flags are not known is not one.
+pub fn lan6(name: &str, flags: &std::collections::HashMap<String, u32>) -> bool {
+    let Some(&f) = flags.get(name) else {
+        return false;
+    };
+    let up = f & libc::IFF_UP as u32 != 0 && f & libc::IFF_RUNNING as u32 != 0;
+    let odd = f & (libc::IFF_LOOPBACK | libc::IFF_POINTOPOINT) as u32 != 0;
+    up && !odd && !luch_proto::addr::not_a_lan(name)
+}
+
+/// The interface of the IPv6 default route in /proc/net/ipv6_route (an IPv6-only network has no IPv4 one), when it
+/// is a LAN (`lan6`: a full-tunnel VPN's default route is not).
+pub fn default_v6_iface(
+    route: &str,
+    flags: &std::collections::HashMap<String, u32>,
+) -> Option<String> {
+    route.lines().find_map(|l| {
+        let f: Vec<_> = l.split_whitespace().collect();
+        (f.len() >= 10 && f[0].bytes().all(|b| b == b'0') && f[1] == "00" && lan6(f[9], flags))
+            .then(|| f[9].to_string())
+    })
+}
+
+/// The interfaces to try an IPv6 address through, in order (PROTOCOL.md 2): a link-local one through every LAN with
+/// a link-local address of its own (the default route's first), any other through the LAN whose prefix holds it, then
+/// the default route's, then the other LANs with a global address. Never a tunnel; loopback for `::1` alone.
+pub fn ifaces_for6(
+    ip: Ipv6Addr,
+    ifaces: &[Iface6],
+    flags: &std::collections::HashMap<String, u32>,
+    lan: &str,
+) -> Vec<(String, u32)> {
+    if ip.is_loopback() {
+        return ifaces
+            .iter()
+            .find(|i| i.addr.is_loopback())
+            .map(|i| vec![(i.name.clone(), i.index)])
+            .unwrap_or_default();
+    }
+    let link_local = luch_proto::addr::is_link_local(ip.into());
+    let usable = |i: &&Iface6| {
+        !i.addr.is_loopback()
+            && lan6(&i.name, flags)
+            && luch_proto::addr::is_link_local(i.addr.into()) == link_local
+    };
+    let on_link = |i: &Iface6| {
+        let bits = u32::from(i.prefix.min(128));
+        let mask = if bits == 0 {
+            0
+        } else {
+            u128::MAX << (128 - bits)
+        };
+        u128::from(i.addr) & mask == u128::from(ip) & mask
+    };
+    let mut order: Vec<&Iface6> = ifaces.iter().filter(usable).collect();
+    order.sort_by_key(|i| (link_local || !on_link(i), i.name != lan));
+    let mut out: Vec<(String, u32)> = Vec::new();
+    for i in order {
+        if !out.iter().any(|(n, _)| *n == i.name) {
+            out.push((i.name.clone(), i.index));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -512,6 +604,72 @@ mod tests {
         assert_eq!(at([172, 16, 9, 9]).as_deref(), Some("eth0"));
         // Inside the VPN's subnet, but a receiver is never reached through it: the LAN is used instead.
         assert_eq!(at([10, 1, 2, 3]).as_deref(), Some("wlan0"));
+    }
+
+    #[test]
+    fn ipv6_addresses_are_tried_through_the_lans_that_have_their_kind() {
+        let text = "\
+00000000000000000000000000000001 01 80 10 80       lo
+fe800000000000000000000000000001 02 40 20 80    wlan0
+20010db8000000010000000000000005 02 40 00 00    wlan0
+20010db8000000010000000000000099 02 40 00 01    wlan0
+fe800000000000000000000000000002 03 40 20 80     eth0
+fe800000000000000000000000000003 04 40 20 80      wg0
+fd123456789a00000000000000000005 03 40 00 00     eth0
+";
+        let ifs = parse_if_inet6(text);
+        let up = (libc::IFF_UP | libc::IFF_RUNNING) as u32;
+        let mut flags: std::collections::HashMap<String, u32> = [
+            ("lo", up | libc::IFF_LOOPBACK as u32),
+            ("wlan0", up),
+            ("eth0", up),
+            ("wg0", up | libc::IFF_POINTOPOINT as u32),
+        ]
+        .into_iter()
+        .map(|(n, f)| (n.to_string(), f))
+        .collect();
+        assert_eq!(ifs.len(), 7);
+        assert_eq!(ifs[3].flags, 1, "temporary");
+        let names = |ip: &str, lan: &str| -> Vec<String> {
+            ifaces_for6(ip.parse().unwrap(), &ifs, &flags, lan)
+                .into_iter()
+                .map(|(n, _)| n)
+                .collect()
+        };
+        // Link-local: every LAN in turn, the default route's first; never the VPN.
+        assert_eq!(names("fe80::9", "eth0"), ["eth0", "wlan0"]);
+        // Global: the LAN whose /64 holds it, then the default route's.
+        assert_eq!(names("2001:db8:0:1::20", "eth0"), ["wlan0", "eth0"]);
+        assert_eq!(names("fd12:3456:789a::20", "wlan0"), ["eth0", "wlan0"]);
+        assert_eq!(names("::1", "wlan0"), ["lo"]);
+        let route = "\
+00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe800000000000000000000000000001 00000400 00000001 00000000 00450003    wlan0
+00000000000000000000000000000000 00 00000000000000000000000000000000 00 00000000000000000000000000000000 ffffffff 00000001 00000000 00200200       lo
+";
+        assert_eq!(default_v6_iface(route, &flags).as_deref(), Some("wlan0"));
+        // A VPN named outside the list is still point-to-point: never tried, never the default route's LAN.
+        let vpn = "\
+fe800000000000000000000000000007 05 40 20 80  corpvpn
+20010db8000000020000000000000007 05 40 00 00  corpvpn
+";
+        let mut more = ifs.clone();
+        more.extend(parse_if_inet6(vpn));
+        flags.insert("corpvpn".into(), up | libc::IFF_POINTOPOINT as u32);
+        let names = |ip: &str| -> Vec<String> {
+            ifaces_for6(ip.parse().unwrap(), &more, &flags, "corpvpn")
+                .into_iter()
+                .map(|(n, _)| n)
+                .collect()
+        };
+        assert_eq!(names("fe80::9"), ["wlan0", "eth0"]);
+        assert_eq!(names("2001:db8:0:2::20"), ["wlan0", "eth0"]);
+        let vpn_route = "\
+00000000000000000000000000000000 00 00000000000000000000000000000000 00 00000000000000000000000000000000 00000400 00000001 00000000 00000001  corpvpn
+";
+        assert_eq!(default_v6_iface(vpn_route, &flags), None);
+        // Down, or not known: not a LAN.
+        flags.insert("wlan0".into(), 0);
+        assert_eq!(default_v6_iface(route, &flags), None);
     }
 
     #[test]

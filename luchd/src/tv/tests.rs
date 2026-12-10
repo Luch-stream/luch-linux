@@ -1334,6 +1334,9 @@ mod cast_mirroring {
     /// A TV found at an IPv6 address mirrors over IPv6: the connection, the offer and the media in its family.
     #[tokio::test]
     async fn a_tv_at_an_ipv6_address_mirrors() {
+        if !crate::find::tests::has_v6() {
+            return;
+        }
         let six: IpAddr = std::net::Ipv6Addr::LOCALHOST.into();
         let fake = FakeCast::start_on(six, 600.0).await;
         let txt = crate::txt_map(&[

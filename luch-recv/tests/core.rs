@@ -131,6 +131,18 @@ async fn receiver_with(
     Arc<Mutex<Seen>>,
     std::path::PathBuf,
 ) {
+    receiver_on(seen, [127, 0, 0, 1].into()).await
+}
+
+async fn receiver_on(
+    seen: Arc<Mutex<Seen>>,
+    listen: std::net::Ipv4Addr,
+) -> (
+    luch_recv::Running,
+    UnboundedReceiver<String>,
+    Arc<Mutex<Seen>>,
+    std::path::PathBuf,
+) {
     let dir = std::env::temp_dir().join(format!("luch-recv-core-{}", uuid::Uuid::new_v4()));
     let (tx, codes) = unbounded_channel();
     let running = luch_recv::start(
@@ -139,7 +151,7 @@ async fn receiver_with(
             name: "OBS: Test".into(),
             allow_plain: false,
             announce: false,
-            listen: [127, 0, 0, 1].into(),
+            listen,
             plain_port: 0,
             tls_port: 0,
             media: Arc::new(Rec(seen.clone())),
@@ -158,6 +170,48 @@ async fn receiver() -> (
     std::path::PathBuf,
 ) {
     receiver_with(Arc::new(Mutex::new(Seen::default()))).await
+}
+
+/// A receiver on every address listens on IPv4 and IPv6 at the same ports (PROTOCOL.md 2): a sender over IPv6 pairs,
+/// starts and has its picture taken from its own address, a sender over IPv4 too (its mapped address read as IPv4).
+#[tokio::test(flavor = "multi_thread")]
+async fn senders_of_both_families_pair_and_show_on_one_port() {
+    if std::net::TcpListener::bind("[::1]:0").is_err() {
+        return eprintln!("no IPv6 loopback here: skipped");
+    }
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let (running, mut codes, _, dir) = receiver_on(seen.clone(), [0, 0, 0, 0].into()).await;
+    for host in ["::1", "127.0.0.1"] {
+        let host: IpAddr = host.parse().unwrap();
+        let me = Laptop::new();
+        let (mut c, _) = testing::pair(host, running.tls_port, &me, || async {
+            tokio::time::timeout(Duration::from_secs(5), codes.recv())
+                .await
+                .ok()
+                .flatten()
+        })
+        .await
+        .unwrap();
+        c.send(json!({"t": "start", "mode": "mirror",
+            "video": {"codec": "video/avc", "width": 320, "height": 240, "fps": 30}}))
+            .await;
+        let ready = c.until("ready").await.unwrap();
+        let before = seen.lock().unwrap().units.len();
+        let mut video = testing::Media::new(&ready, "video_port", host).unwrap();
+        let mut au = vec![0, 0, 0, 1, 9, 0xf0, 0, 0, 1, 5];
+        au.extend(std::iter::repeat_n(7u8, 100));
+        for i in 0..20u32 {
+            video.video(&au, i == 0, i * 33_333);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let after = seen.lock().unwrap().units.len();
+        assert!(after > before, "{host}: no picture taken");
+        c.send(json!({"t": "stop"})).await;
+        drop(c);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    drop(running);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A decoder that waits for a key frame (opened again mid-stream) has the sender asked for one every 300 ms, not

@@ -193,7 +193,7 @@ pub async fn serve_plain(listener: TcpListener, rx: Arc<Receiver>) {
                         Ok(l) => l,
                         Err(e) => return eprintln!("[luch-recv] {peer}: {e}"),
                     };
-                    handle(sock, peer, local, None, rx).await;
+                    handle(sock, canonical(peer), local, None, rx).await;
                 });
             }
             Err(e) => {
@@ -224,7 +224,7 @@ pub async fn serve_tls(listener: TcpListener, rx: Arc<Receiver>) {
                         Err(_) => return eprintln!("[luch-recv] {peer}: TLS handshake timed out"),
                     };
                     match tls::peer_fp(&tls) {
-                        Ok(fp) => handle(tls, peer, local, Some(fp), rx).await,
+                        Ok(fp) => handle(tls, canonical(peer), local, Some(fp), rx).await,
                         Err(e) => eprintln!("[luch-recv] {peer}: {e}"),
                     }
                 });
@@ -241,11 +241,27 @@ pub async fn serve_tls(listener: TcpListener, rx: Arc<Receiver>) {
 /// a VPN's default route never carries the answers.
 fn prepare(sock: &TcpStream) -> io::Result<SocketAddr> {
     sock.set_nodelay(true)?;
-    let local = sock.local_addr()?;
-    if let Some(dev) = session::ifname_of(local.ip()).filter(|n| n != "lo") {
+    let local = canonical(sock.local_addr()?);
+    let scope = match local {
+        SocketAddr::V6(a) => a.scope_id(),
+        SocketAddr::V4(_) => 0,
+    };
+    if let Some(dev) = session::ifname_at(local.ip(), scope).filter(|n| n != "lo") {
         let _ = socket2::SockRef::from(sock).bind_device(Some(dev.as_bytes()));
     }
     Ok(local)
+}
+
+/// A dual-stack socket's address of an IPv4 peer (`::ffff:a.b.c.d`) as the IPv4 one (PROTOCOL.md 2); an IPv6 one as
+/// it is, its scope id kept.
+pub fn canonical(a: SocketAddr) -> SocketAddr {
+    match a {
+        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+            Some(v4) => SocketAddr::new(IpAddr::V4(v4), v6.port()),
+            None => a,
+        },
+        v4 => v4,
+    }
 }
 
 /// Lines from the sender, read by a task of their own so that waiting for them can be given up at any point.
@@ -422,6 +438,11 @@ impl Conn {
         self.peer.ip().to_string()
     }
 
+    /// What the gate counts this sender's address by (luch_proto::addr::peer_key).
+    fn peer_key(&self) -> String {
+        luch_proto::addr::peer_key(self.peer.ip())
+    }
+
     /// The next line, answering pings on the way; Gone after 30 s of silence, or when the sender left.
     async fn next(&self, lines: &mut Lines, wait: Duration) -> Next {
         match timeout(wait, lines.recv()).await {
@@ -547,7 +568,8 @@ impl Conn {
 
     /// A sender without TLS cannot pair: each of its connections is allowed here, or by `--allow`.
     fn ask_plain(&mut self) {
-        let (rx, ip, name) = (self.rx.clone(), self.ip(), self.name.clone());
+        // Bans count a global IPv6 sender by its /64 (PROTOCOL.md 2): it has the whole of it.
+        let (rx, ip, name) = (self.rx.clone(), self.peer_key(), self.name.clone());
         if rx.allow_plain {
             eprintln!("[luch-recv] {name} {ip} without encryption: let in (--allow)");
             self.allowed.store(true, Ordering::Relaxed);
@@ -608,7 +630,7 @@ impl Conn {
     /// welcome alone would be refused by it, and it could not get in until it was forgotten here.
     async fn admit(&mut self, fp: Fingerprint, pair: bool, lines: &mut Lines) -> bool {
         let rx = self.rx.clone();
-        let (fph, ip, name) = (hex(&fp), self.ip(), self.name.clone());
+        let (fph, ip, name) = (hex(&fp), self.peer_key(), self.name.clone());
         let now = now_ms();
         let verdict = if pair {
             rx.gate.lock().unwrap().check_pairing(&fph, &ip, now)
@@ -827,6 +849,10 @@ impl Conn {
                 IpAddr::from([0, 0, 0, 0])
             } else {
                 self.local.ip()
+            },
+            scope: match self.local {
+                SocketAddr::V6(a) => a.scope_id(),
+                SocketAddr::V4(_) => 0,
             },
             key,
             media: rx.media.clone(),

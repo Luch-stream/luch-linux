@@ -192,6 +192,12 @@ enum Got {
 /// Who to ask now (PROTOCOL.md 4e, "Whom it asks"), each marked as asked at `now`: Luch receivers listed that speak
 /// the probe (`tls_port` in their last welcome or `tls` in their TXT), Cast TVs and DLNA renderers; none this computer
 /// is connected or sending to (`playing`: the ways something plays on for us), none asked in the last 5 s.
+/// The same address on another port, its scope id kept (a link-local IPv6 one).
+fn with_port(mut a: SocketAddr, port: u16) -> SocketAddr {
+    a.set_port(port);
+    a
+}
+
 fn whom(
     s: &mut State,
     devices: Vec<tv::Device>,
@@ -204,15 +210,13 @@ fn whom(
             continue;
         }
         // The web receiver and a TV on its own Wi-Fi Direct network have no address to ask here.
-        let Ok(ip) = r.address.parse::<std::net::IpAddr>() else {
+        // An IPv6 one of either kind (a link-local one with its zone as the scope id).
+        let Ok(at) = crate::at(&r.address, r.port) else {
             continue;
         };
         let ifname = Some(r.ifname.clone()).filter(|i| !i.is_empty());
         let tls_port = crate::tls_port_of(s, r);
-        out.push((
-            r.id.clone(),
-            Ask::Luch(SocketAddr::new(ip, r.port), ifname, tls_port),
-        ));
+        out.push((r.id.clone(), Ask::Luch(at, ifname, tls_port)));
     }
     for d in devices {
         match d.kind {
@@ -279,7 +283,7 @@ pub async fn refresh(
                     Ask::Luch(addr, ifname, tls_port) => {
                         let tls = match (me, pinned) {
                             (Some(me), Some(pin)) if tls_port > 0 => {
-                                Some((SocketAddr::new(addr.ip(), tls_port), me, pin))
+                                Some((with_port(addr, tls_port), me, pin))
                             }
                             _ => None,
                         };

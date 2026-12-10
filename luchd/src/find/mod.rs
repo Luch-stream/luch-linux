@@ -23,7 +23,7 @@ pub mod scan;
 
 use std::{
     future::Future,
-    net::{Ipv4Addr, SocketAddr},
+    net::{IpAddr, SocketAddr},
     pin::Pin,
     sync::Arc,
     time::Duration,
@@ -409,26 +409,56 @@ pub async fn reach_id(
     rssi: Option<i16>,
 ) -> Result<(String, crate::Receiver), String> {
     let (ip, port) = card.addr.ok_or("no address")?;
-    let iface = scan::iface_for(ip, &scan::interfaces(), &crate::lan_iface())
-        .ok_or_else(|| format!("no network interface reaches {ip}"))?;
-    let bind = (!ip.is_loopback()).then_some(iface.name.as_str());
-    let welcome = crate::probe(
-        SocketAddr::from((ip, port)),
-        bind,
-        &ctx.sender_id,
-        &ctx.host,
-        card.token.as_deref(),
-        crate::HANDSHAKE_TIMEOUT,
-    )
-    .await
-    .map_err(|e| {
-        format!("{ip}:{port} does not answer here ({e}): the network may keep devices apart")
+    let at = luch_proto::addr::host_port(&ip.to_string(), port);
+    // Where to try it from (section 2): the IPv4 LAN that holds it, or for IPv6 each LAN that may (a link-local
+    // address names no interface of ours: each in turn).
+    let ways: Vec<(String, u32)> = match ip {
+        IpAddr::V4(v4) => scan::iface_for(v4, &scan::interfaces(), &crate::lan_iface())
+            .map(|i| vec![(i.name, i.index)])
+            .unwrap_or_default(),
+        IpAddr::V6(v6) => scan::ifaces_for6(
+            v6,
+            &scan::interfaces6(),
+            &scan::iface_flags(),
+            &crate::lan_iface(),
+        ),
+    };
+    if ways.is_empty() {
+        return Err(format!("no network interface reaches {ip}"));
+    }
+    let mut last = String::new();
+    let mut answered = None;
+    for (name, index) in ways {
+        let mut to = SocketAddr::new(ip, port);
+        if let (SocketAddr::V6(a), true) = (&mut to, luch_proto::addr::is_link_local(ip)) {
+            a.set_scope_id(index);
+        }
+        let bind = (!ip.is_loopback()).then_some(name.as_str());
+        match crate::probe(
+            to,
+            bind,
+            &ctx.sender_id,
+            &ctx.host,
+            card.token.as_deref(),
+            crate::HANDSHAKE_TIMEOUT,
+        )
+        .await
+        {
+            Ok(w) => {
+                answered = Some((w, name, index));
+                break;
+            }
+            Err(e) => last = e.to_string(),
+        }
+    }
+    let (welcome, name, index) = answered.ok_or_else(|| {
+        format!("{at} does not answer here ({last}): the network may keep devices apart")
     })?;
-    let r = receiver_from(&welcome, ip, port, &iface.name, iface.index)
-        .ok_or_else(|| format!("{ip}:{port} is not a Luch receiver"))?;
+    let r = receiver_from(&welcome, ip, port, &name, index)
+        .ok_or_else(|| format!("{at} is not a Luch receiver"))?;
     if !r.id.replace('-', "").starts_with(&card.id) {
         return Err(format!(
-            "{ip}:{port} is another receiver ({}) than the one heard",
+            "{at} is another receiver ({}) than the one heard",
             r.name
         ));
     }
@@ -443,10 +473,11 @@ pub async fn reach_id(
     Ok((name, reached))
 }
 
-/// A receiver from its welcome (only a v0 welcome with an id counts).
+/// A receiver from its welcome (only a v0 welcome with an id counts). A link-local IPv6 address is kept with the
+/// interface it was reached through as its zone (`fe80::1%wlan0`, luch_proto::addr::Host::text).
 pub fn receiver_from(
     w: &Value,
-    ip: Ipv4Addr,
+    ip: impl Into<IpAddr>,
     port: u16,
     ifname: &str,
     ifindex: u32,
@@ -454,12 +485,18 @@ pub fn receiver_from(
     if w["t"] != "welcome" || w["v"].as_u64() != Some(luch_proto::VERSION as u64) {
         return None;
     }
+    let ip = luch_proto::addr::canonical(ip.into());
+    let zone = if ip.is_ipv6() && luch_proto::addr::is_link_local(ip) {
+        ifname.to_string()
+    } else {
+        String::new()
+    };
     let id = w["id"].as_str().filter(|s| !s.is_empty())?.to_string();
     Some(Receiver {
         name: w["name"].as_str().unwrap_or(&id).to_string(),
         model: w["model"].as_str().unwrap_or_default().to_string(),
         id,
-        address: ip.to_string(),
+        address: luch_proto::addr::Host { ip, zone }.text(),
         ifname: ifname.to_string(),
         ifindex: ifindex as i32,
         port,
@@ -644,7 +681,75 @@ fn say_found(names: &[String]) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::net::Ipv4Addr;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Whether this computer has IPv6 loopback (a container may not): the tests over ::1 are skipped without it.
+    pub(crate) fn has_v6() -> bool {
+        let ok = std::net::TcpListener::bind("[::1]:0").is_ok();
+        if !ok {
+            eprintln!("no IPv6 loopback here: skipped");
+        }
+        ok
+    }
+
+    /// A receiver at an IPv6 address answers the probe there (the socket in its family), and is kept as found: a
+    /// link-local one with the interface it was reached through as its zone.
+    #[tokio::test]
+    async fn a_receiver_at_an_ipv6_address_is_probed_and_kept() {
+        let w = json!({"t": "welcome", "v": 0, "id": "3f0c2a8e-1", "name": "TV"});
+        let ll =
+            receiver_from(&w, "fe80::1".parse::<IpAddr>().unwrap(), 47800, "wlan0", 3).unwrap();
+        assert_eq!(ll.address, "fe80::1%wlan0");
+        let g = receiver_from(
+            &w,
+            "2001:db8::20".parse::<IpAddr>().unwrap(),
+            47800,
+            "wlan0",
+            3,
+        )
+        .unwrap();
+        assert_eq!(g.address, "2001:db8::20");
+        let m = receiver_from(
+            &w,
+            "::ffff:192.168.1.20".parse::<IpAddr>().unwrap(),
+            1,
+            "wlan0",
+            3,
+        )
+        .unwrap();
+        assert_eq!(m.address, "192.168.1.20");
+        if !has_v6() {
+            return;
+        }
+        let a = fake_receiver(
+            "::1",
+            "3f0c2a8e-9d1b-4c7e-8a55-0b6f2d9e1c47",
+            "Living room TV",
+            false,
+        )
+        .await;
+        let at = crate::at("::1", a.port).unwrap();
+        let w = crate::probe(
+            at,
+            None,
+            "s",
+            "Linux Laptop",
+            Some("0badf00d"),
+            scan::CONNECT_TIMEOUT,
+        )
+        .await
+        .unwrap();
+        assert_eq!(w["token"], "ok");
+        let r = receiver_from(&w, at.ip(), a.port, "lo", 1).unwrap();
+        assert_eq!(
+            (r.address.as_str(), r.name.as_str()),
+            ("::1", "Living room TV")
+        );
+        // What a person types reaches it the same way.
+        let card = card::parse_link(&format!("[::1]:{}", a.port)).unwrap();
+        assert_eq!(card.addr, Some(("::1".parse().unwrap(), a.port)));
+    }
 
     /// A binary PGM (P5) picture: width, height, pixels.
     pub(crate) fn read_pgm(b: &[u8]) -> (usize, usize, &[u8]) {
