@@ -8146,6 +8146,33 @@ fn last_route(id: &str) -> String {
 
 // ---------- web receiver ----------
 
+/// A socket address with an IPv4-mapped IPv6 address as the IPv4 one; an IPv6 one as it is.
+fn canonical_at(a: SocketAddr) -> SocketAddr {
+    match p::addr::canonical(a.ip()) {
+        std::net::IpAddr::V4(v4) => SocketAddr::new(v4.into(), a.port()),
+        _ => a,
+    }
+}
+
+/// Where an old plain-HTTP link to the web receiver is sent on (`https://<this>/…`): this computer's address on the
+/// connection, an IPv6 one in brackets; a link-local one means nothing without the browser's zone, so the Host the
+/// browser asked for is kept as it wrote it.
+fn redirect_host(local: SocketAddr, head: &str) -> String {
+    if p::addr::is_link_local(local.ip()) && local.is_ipv6() {
+        if let Some(h) = head.lines().find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.trim()
+                .eq_ignore_ascii_case("host")
+                .then(|| v.trim().to_string())
+        }) {
+            if !h.is_empty() && !h.contains(['/', ' ', '\\', '@']) {
+                return h;
+            }
+        }
+    }
+    format!("{}:{}", p::addr::url_host(local.ip()), local.port())
+}
+
 /// The whole receiver in one file, served at `/`.
 const PAGE: &str = include_str!("web.html");
 
@@ -8183,6 +8210,8 @@ async fn serve_web(st: Shared, dbus: Connection, sender_id: String, host: String
         let Ok(local) = stream.local_addr() else {
             continue;
         };
+        // The dual-stack listener says an IPv4 browser and this computer's IPv4 address as mapped ones.
+        let (peer, local) = (canonical_at(peer), canonical_at(local));
         let acceptor = match identity.for_ip(local.ip()) {
             Ok(a) => a,
             Err(e) => {
@@ -8207,7 +8236,7 @@ async fn serve_web(st: Shared, dbus: Connection, sender_id: String, host: String
                         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "HTTP header timeout"))??;
                     let text = String::from_utf8_lossy(&head);
                     let path = text.split_whitespace().nth(1).filter(|p| p.starts_with('/')).unwrap_or("/");
-                    let response = format!("HTTP/1.1 302 Found\r\nLocation: https://{local}{path}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    let response = format!("HTTP/1.1 302 Found\r\nLocation: https://{}{path}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", redirect_host(local, &text));
                     stream.write_all(response.as_bytes()).await?;
                     return stream.shutdown().await;
                 }
@@ -8476,7 +8505,16 @@ async fn run_web<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     if !allowed {
         let who = hello["model"].as_str().unwrap_or("a browser").to_string();
         if let Err(why) =
-            approve_browser(&mut sink, &st, &dbus, dir, &who, &peer.ip().to_string()).await
+            // Limits count a global IPv6 browser by its /64 (PROTOCOL.md 2).
+            approve_browser(
+                &mut sink,
+                &st,
+                &dbus,
+                dir,
+                &who,
+                &p::addr::peer_key(peer.ip()),
+            )
+            .await
         {
             eprintln!("[luchd] web {peer}: not let in ({why})");
             let _ = sink
@@ -8679,6 +8717,7 @@ fn lan_iface() -> String {
         .or_else(|| {
             find::scan::default_v6_iface(
                 &std::fs::read_to_string("/proc/net/ipv6_route").unwrap_or_default(),
+                &find::scan::iface_flags(),
             )
         })
         .unwrap_or_default()
@@ -8753,9 +8792,10 @@ type Resolved = (
 );
 
 /// A receiver announced by mDNS, at the address of it the rule picks (PROTOCOL.md 2, luch_proto::addr::pick): its A
-/// record and its AAAA ones asked for together, every AAAA record of its host when it has no usable IPv4 address (an
+/// record and its AAAA one asked for at once, an IPv4 address taken as soon as it comes (Avahi answers for a family
+/// the host has not only when it gives up), and every AAAA record of its host when it has no usable IPv4 address (an
 /// IPv6-only network: a global or unique-local one is taken before its link-local one, which keeps this interface as
-/// its zone).
+/// its zone). Ok(Err): announced, but not a receiver to list, and why.
 async fn resolve(
     sys: &Connection,
     iface: i32,
@@ -8763,39 +8803,43 @@ async fn resolve(
     name: &str,
     ty: &str,
     domain: &str,
-) -> zbus::Result<Option<Receiver>> {
-    let (v4, v6) = tokio::join!(
+) -> zbus::Result<Result<Receiver, String>> {
+    let (v4, v6) = discovery::both_families(
         resolve_as(sys, iface, proto, name, ty, domain, AVAHI_PROTO_INET),
         resolve_as(sys, iface, proto, name, ty, domain, AVAHI_PROTO_INET6),
-    );
+        |r: &Resolved| discovery::usable_v4(&r.7),
+        discovery::OTHER_FAMILY_GRACE,
+    )
+    .await;
     let first = match (&v4, &v6) {
-        (Ok(r), _) | (Err(_), Ok(r)) => r.clone(),
-        (Err(e), Err(_)) => return Err(e.clone()),
+        (Some(Ok(r)), _) | (_, Some(Ok(r))) => r.clone(),
+        (Some(Err(e)), _) | (_, Some(Err(e))) => return Err(e.clone()),
+        (None, None) => return Err(zbus::Error::Failure("no answer".into())),
     };
     let (ifindex, _, service, _, _, host, _, _, port, txt, _) = first;
     let t = txt_map(&txt);
     if t.get("v").is_some_and(|v| v != "0") {
-        return Ok(None);
+        return Ok(Err("an unsupported protocol version".into()));
     }
     let Some(id) = t.get("id").cloned() else {
-        return Ok(None);
+        return Ok(Err("no id".into()));
     };
     let here = ifname(ifindex);
     let mut found: Vec<String> = [&v4, &v6]
         .into_iter()
-        .filter_map(|r| r.as_ref().ok().map(|r| r.7.clone()))
+        .filter_map(|r| r.as_ref()?.as_ref().ok().map(|r| r.7.clone()))
         .collect();
-    let usable_v4 = found.iter().any(|a| {
-        matches!(a.parse::<std::net::IpAddr>(), Ok(std::net::IpAddr::V4(v)) if !v.is_link_local())
-    });
-    if !usable_v4 && !host.is_empty() {
+    if !found.iter().any(|a| discovery::usable_v4(a)) && !host.is_empty() {
         found.extend(aaaa_records(sys, ifindex, &host).await);
     }
     let pairs: Vec<(&str, &str)> = found.iter().map(|a| (a.as_str(), here.as_str())).collect();
     let Some(address) = discovery::choose(&pairs) else {
-        return Ok(None);
+        return Ok(Err(format!(
+            "found on {here}, which is not a LAN (a VPN, a container's or a virtual machine's network), \
+             with no address to reach it there"
+        )));
     };
-    Ok(Some(Receiver {
+    Ok(Ok(Receiver {
         name: t.get("name").cloned().unwrap_or_else(|| service.clone()),
         model: t.get("model").cloned().unwrap_or_default(),
         id,
@@ -10090,6 +10134,31 @@ mod tests {
     }
 
     use super::*;
+
+    /// The web receiver's redirect names this computer as a URL may (PROTOCOL.md 2): IPv4 as it is, never mapped, an
+    /// IPv6 one in brackets without a zone, a link-local one by the Host the browser used.
+    #[test]
+    fn the_web_receivers_redirect_is_a_valid_url() {
+        let at = |s: &str| canonical_at(s.parse().unwrap());
+        let head = "GET / HTTP/1.1\r\nHost: [fe80::1%25wlan0]:47801\r\n";
+        assert_eq!(
+            redirect_host(at("[::ffff:192.168.1.5]:47801"), head),
+            "192.168.1.5:47801"
+        );
+        assert_eq!(
+            redirect_host(at("[2001:db8::5]:47801"), head),
+            "[2001:db8::5]:47801"
+        );
+        let ll: SocketAddr = "[fe80::5%3]:47801".parse().unwrap();
+        assert_eq!(redirect_host(ll, head), "[fe80::1%25wlan0]:47801");
+        assert_eq!(redirect_host(ll, "GET / HTTP/1.1\r\n"), "[fe80::5]:47801");
+        assert_eq!(at("[::ffff:192.168.1.5]:9").to_string(), "192.168.1.5:9");
+        // The browser's limits: one global IPv6 browser is its /64.
+        assert_eq!(
+            p::addr::peer_key("2001:db8:1:2::9".parse().unwrap()),
+            "2001:db8:1:2::/64"
+        );
+    }
 
     /// The listeners take IPv4 and IPv6 on one port (PROTOCOL.md 2, 4n): an IPv4 peer comes mapped and is read as
     /// IPv4; a receiver's address with a zone is connected to with its scope id.

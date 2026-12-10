@@ -403,7 +403,12 @@ pub async fn reach(
         IpAddr::V4(v4) => scan::iface_for(v4, &scan::interfaces(), &crate::lan_iface())
             .map(|i| vec![(i.name, i.index)])
             .unwrap_or_default(),
-        IpAddr::V6(v6) => scan::ifaces_for6(v6, &scan::interfaces6(), &crate::lan_iface()),
+        IpAddr::V6(v6) => scan::ifaces_for6(
+            v6,
+            &scan::interfaces6(),
+            &scan::iface_flags(),
+            &crate::lan_iface(),
+        ),
     };
     if ways.is_empty() {
         return Err(format!("no network interface reaches {ip}"));

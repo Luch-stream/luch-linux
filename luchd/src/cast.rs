@@ -280,7 +280,7 @@ impl Server {
     }
 
     async fn connection(&self, sock: TcpStream, peer: SocketAddr) -> io::Result<()> {
-        let local = sock.local_addr()?.ip();
+        let local = served_at(&sock)?;
         let (rd, mut wr) = sock.into_split();
         let mut rd = BufReader::new(rd);
         loop {
@@ -437,7 +437,11 @@ impl Server {
                     client,
                     "",
                 );
-                format!("http://{}/{t}/", SocketAddr::new(local, self.port))
+                format!(
+                    "http://{}:{}/{t}/",
+                    luch_proto::addr::url_host(local),
+                    self.port
+                )
             });
             let mut h: Vec<(&str, &str)> = vec![("Content-Type", "application/dash+xml")];
             h.extend(extra.iter().map(|(k, v)| (k.as_str(), v.as_str())));
@@ -568,6 +572,12 @@ async fn send_live(
 struct Way<'a> {
     headers: &'a [(String, String)],
     through: &'a Option<String>,
+}
+
+/// The address a connection to the server reached this computer at, as links name it: an IPv4 one taken on the
+/// dual-stack listener (`::ffff:a.b.c.d`) is the IPv4 address (PROTOCOL.md 2).
+fn served_at(sock: &TcpStream) -> io::Result<IpAddr> {
+    Ok(luch_proto::addr::canonical(sock.local_addr()?.ip()))
 }
 
 /// The link the browser's way is asked for: `through` (ending in "/") and the link, percent-encoded whole.
@@ -1721,8 +1731,16 @@ mod tests {
     /// mapped, compared as IPv4), an IPv6 one over IPv6, each only what was shared with it; links in brackets.
     #[tokio::test]
     async fn files_are_served_over_both_families_with_links_in_brackets() {
+        // On the dual-stack listener an IPv4 connection's own address is said mapped: links name the IPv4 one.
         let l = crate::listen_both(0).unwrap();
         let port = l.local_addr().unwrap().port();
+        let _c = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let (s, _) = l.accept().await.unwrap();
+        assert_eq!(
+            served_at(&s).unwrap(),
+            "127.0.0.1".parse::<IpAddr>().unwrap()
+        );
+        drop(s);
         let srv = Server::serve(l).unwrap();
         let p = temp_file("both.txt", b"hello");
         let v4: IpAddr = "127.0.0.1".parse().unwrap();
