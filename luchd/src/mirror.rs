@@ -9738,6 +9738,45 @@ mod x11_show {
         assert_eq!(key, Some(38), "KEY_A, X's keycode 38");
     }
 
+    /// A click picks the window under it, as `xwininfo` does; a right click cancels.
+    #[test]
+    #[ignore = "needs an X server: contrib/tests/x11-test.sh"]
+    fn x11_a_click_picks_the_window() {
+        use std::sync::atomic::AtomicBool;
+        assert!(ready());
+        let (mut xterm, id) = red_window("luch-x11-pick", "40x10+300+200");
+        let (x, y, w, h) = Display::open().unwrap().window_area(id).unwrap();
+        let pick = |button: &'static str| {
+            let picking = std::thread::spawn(|| {
+                Display::open()
+                    .unwrap()
+                    .click_window(&AtomicBool::new(false), Duration::from_secs(10))
+            });
+            std::thread::sleep(Duration::from_millis(700));
+            xdotool(&[
+                "mousemove",
+                &(x + w as i32 / 2).to_string(),
+                &(y + h as i32 / 2).to_string(),
+            ]);
+            xdotool(&["click", button]);
+            picking.join().unwrap()
+        };
+        assert_eq!(pick("1"), Ok(id), "a left click on it");
+        // xterm names itself by WM_NAME alone: the show is named by it all the same.
+        let g = Display::open()
+            .unwrap()
+            .grab(true, Some(&Pick::Window(id)), &AtomicBool::new(false))
+            .unwrap();
+        assert!(g.name.contains("\"luch-x11-pick\""), "{}", g.name);
+        assert_eq!(
+            pick("3"),
+            Err(crate::mirror::PORTAL_CANCELLED.to_string()),
+            "a right click"
+        );
+        let _ = xterm.kill();
+        let _ = xterm.wait();
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs an X server: contrib/tests/x11-test.sh"]
     async fn x11_show_of_a_named_monitor_and_no_second_screen() {

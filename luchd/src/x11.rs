@@ -358,6 +358,16 @@ impl Display {
             .unwrap_or_default()
     }
 
+    /// A window's title: _NET_WM_NAME, else WM_NAME (xterm and older programs set only that).
+    fn title(&self, win: u32, net_wm_name: u32) -> String {
+        let title = self.text(win, net_wm_name);
+        if title.is_empty() {
+            self.text(win, AtomEnum::WM_NAME.into())
+        } else {
+            title
+        }
+    }
+
     /// The monitors, left to right, then top to bottom.
     pub fn monitors(&self) -> Vec<Monitor> {
         let listed = self
@@ -429,10 +439,7 @@ impl Display {
             let Some(area) = self.window_area(id) else {
                 continue;
             };
-            let mut title = self.text(id, name);
-            if title.is_empty() {
-                title = self.text(id, AtomEnum::WM_NAME.into());
-            }
+            let title = self.title(id, name);
             // WM_CLASS: instance\0class\0; the class names the program.
             let class = self.text(id, AtomEnum::WM_CLASS.into());
             let app = class
@@ -622,7 +629,7 @@ impl Display {
         let (.., w, h) = self.window_area(id).ok_or_else(|| {
             format!("the window 0x{id:x} is gone or not shown (minimized?): pick it again")
         })?;
-        let title = self.text(id, self.atom("_NET_WM_NAME")?);
+        let title = self.title(id, self.atom("_NET_WM_NAME")?);
         Ok(Grab {
             display: self.name.clone(),
             what: Grabbed::Window(id),
