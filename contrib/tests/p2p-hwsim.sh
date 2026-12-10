@@ -215,7 +215,15 @@ fi
 wpa_cli -p $RUN/tv1 -i wlan1 p2p_stop_find >/dev/null
 wpa_cli -p $RUN/tv1 -i wlan1 p2p_group_add freq=2437 >/dev/null
 sleep 3
-iw dev wlan0 scan trigger freq 2437 >/dev/null 2>&1 || nmcli device wifi rescan ifname wlan0 >/dev/null 2>&1
+# Passive, the cache flushed first: a group owner (hostapd) puts its P2P and WFD IEs in a probe response only for a
+# request that carried them, so an active scan's entry would show neither; its beacon always has both, and beacons
+# are what the scan dump holds from the system's own background scans.
+if iw dev wlan0 scan trigger freq 2437 passive flush >/dev/null 2>&1; then
+    note "scan: passive, on 2437 MHz"
+else
+    nmcli device wifi rescan ifname wlan0 >/dev/null 2>&1
+    note "scan: NetworkManager's (iw could not trigger one)"
+fi
 sleep 4
 id luchhwsim >/dev/null 2>&1 || useradd -M -s /usr/sbin/nologin luchhwsim
 su -s /bin/sh luchhwsim -c "iw dev wlan0 scan dump -u" >$RUN/dump 2>$RUN/dump.err
@@ -241,7 +249,7 @@ diag() {
         echo "--- tv$n log (P2P setup)"; grep -E 'p2p-dev|P2P: (Add|Remov|Fail|Could)|Failed|failed' $RUN/tv$n.log 2>/dev/null | head -n 30
     done
     echo "--- scan dump"; cat $RUN/dump.err 2>/dev/null
-    awk '/^BSS/ {p = ($0 ~ /^BSS 52:/)} p' $RUN/dump 2>/dev/null | sed -n '/Version2/,$p' | head -n 40
+    grep -E '^BSS|SSID|elements from|P2P|50:6f:9a|WFD' $RUN/dump 2>/dev/null | head -n 30
     echo "--- journal"; journalctl -b --no-pager -u NetworkManager -u wpa_supplicant 2>/dev/null | tail -n 80
 }
 [ $FAIL = 0 ] || diag
