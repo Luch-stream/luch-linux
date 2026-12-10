@@ -669,9 +669,20 @@ pub fn kms_missing() -> Option<String> {
 /// (`stopped`).
 const START_ANSWER: Duration = Duration::from_secs(65);
 
+/// How long a group member's start waits, while the group's start waits on it and Stop is not heard: as before.
+const MEMBER_ANSWER: Duration = Duration::from_secs(5);
+
 /// Waits for a receiver's `ready` (or its refusal) after a start.
 async fn await_ready(events: &mut broadcast::Receiver<Value>) -> Result<Value, String> {
-    tokio::time::timeout(START_ANSWER, async {
+    await_ready_within(events, START_ANSWER).await
+}
+
+/// `await_ready` for at most `within`.
+async fn await_ready_within(
+    events: &mut broadcast::Receiver<Value>,
+    within: Duration,
+) -> Result<Value, String> {
+    tokio::time::timeout(within, async {
         loop {
             match events.recv().await {
                 Ok(v) if v["t"] == "ready" => return Ok(v),
@@ -4891,7 +4902,7 @@ pub async fn run(
                                     m.cmd.send(Cmd::Send(st.clone())).await.map_err(|_| {
                                         format!("{}: control channel closed", m.who.name)
                                     })?;
-                                    let r = match await_ready(&mut m.events).await {
+                                    let r = match await_ready_within(&mut m.events, MEMBER_ANSWER).await {
                                         Err(e) if e.starts_with(SOUND_REFUSED) => {
                                             m.audio = None;
                                             match start_without_sound(
@@ -5030,7 +5041,11 @@ pub async fn run(
                                     break None;
                                 }
                                 Some(why) = kms_died.recv() => {
-                                    if crate::ladder::kms_refused(&why) {
+                                    // luch-kms started again after a crash (kms_gone) that crashes again before its
+                                    // first keyframe: the rung's, as a refusal (the GPU may still be recovering).
+                                    let again = kms_again.is_some_and(|t| t.elapsed() < KMS_AGAIN_WITHIN)
+                                        && crate::ladder::kms_crashed(&why);
+                                    if crate::ladder::kms_refused(&why) || again {
                                         break Some(why);
                                     }
                                     let _ = p.set_state(gst::State::Null);
@@ -7621,8 +7636,6 @@ mod tests {
         assert_eq!(&out[0].0[..384], &[2u8; 384][..]);
     }
 
-    /// A receiver without Opus that still gets an Opus start (an older sender's choice, or a welcome that did not
-    /// say): it refuses the sound with `codec`, and the show goes on without sound instead of failing.
     /// LUCH-4J: a TV that shows another computer's screen asks its person, who may take most of a minute; the start
     /// waited 5 s and failed with "receiver did not answer start". It waits for the answer now, and the ready of a
     /// TV that answered late is the start's.
@@ -7692,6 +7705,8 @@ mod tests {
             .expect("gone");
     }
 
+    /// A receiver without Opus that still gets an Opus start (an older sender's choice, or a welcome that did not
+    /// say): it refuses the sound with `codec`, and the show goes on without sound instead of failing.
     #[tokio::test]
     async fn a_refused_sound_format_leaves_the_picture_without_sound() {
         let (cmd, mut sent) = mpsc::channel(4);

@@ -5739,9 +5739,8 @@ async fn start_airplay(
 ) -> fdo::Result<()> {
     use airplay::session::Options;
     let id = d.id.clone();
-    if st.lock().await.mirrors.contains_key(&id) {
-        return Err(fdo::Error::Failed(format!("already playing to {}", d.name)));
-    }
+    let _starting = starting(st.lock().await.mirrors.contains_key(&id), &id)
+        .map_err(|_| fdo::Error::Failed(format!("already playing to {}", d.name)))?;
     let o = Options {
         delay: airplay_delay(),
         volume: None,
@@ -5976,9 +5975,8 @@ async fn start_airplay_screen(
             )))
         }
     };
-    if st.lock().await.mirrors.contains_key(&id) {
-        return Err(fdo::Error::Failed(format!("already playing to {}", d.name)));
-    }
+    let _starting = starting(st.lock().await.mirrors.contains_key(&id), &id)
+        .map_err(|_| fdo::Error::Failed(format!("already playing to {}", d.name)))?;
     let encoders = tokio::task::spawn_blocking(move || mirror::encoders(kms))
         .await
         .unwrap_or_default();
@@ -7001,7 +6999,7 @@ async fn build_group(
         }
         let s = st.lock().await;
         let m = group_member(&s, &mid, role)?;
-        if s.mirrors.contains_key(&mid) {
+        if s.mirrors.contains_key(&mid) || STARTING.lock().unwrap().contains(&mid) {
             return Err(fdo::Error::Failed(format!(
                 "{} is playing already: stop it first",
                 m.who.name
@@ -8566,9 +8564,7 @@ async fn serve() -> Result<(), Box<dyn Error>> {
 
 #[cfg(test)]
 mod tests {
-    /// LUCH-46: two Mirror calls to one Cast TV both passed the check before either show was in `mirrors` (the TV's
-    /// answer is awaited in between); the second launch closed the first. A row being started is refused a second
-    /// start until the first is over, whichever way it went.
+    /// LUCH-45: a receiver older than now_playing answers it with "unknown"; it is sent no more of it.
     #[test]
     fn a_receiver_older_than_a_message_is_told_by_its_answer() {
         let older = json!({"t": "error", "code": "unknown", "for": "now_playing"});
@@ -8580,6 +8576,9 @@ mod tests {
         ));
     }
 
+    /// LUCH-46: two Mirror calls to one Cast TV both passed the check before either show was in `mirrors` (the TV's
+    /// answer is awaited in between); the second launch closed the first. A row being started is refused a second
+    /// start until the first is over, whichever way it went.
     #[test]
     fn a_row_being_started_takes_no_second_start() {
         let first = super::starting(false, "cast:living-room").expect("the first start");
