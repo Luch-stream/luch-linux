@@ -2345,4 +2345,204 @@ mod speakers {
         assert_eq!(t.load["streamType"], "LIVE");
         assert!(t.log.iter().any(|l| l.contains("LAUNCH")), "{:?}", t.log);
     }
+
+    /// luchd on its own bus name with `tvs` listed: (the client's connection, the server's, its name).
+    async fn luchd_with(
+        tvs: std::sync::Arc<Tvs>,
+    ) -> Option<(zbus::Connection, zbus::Connection, String)> {
+        let client = zbus::Connection::session().await.ok()?;
+        let (discovery, _worker) = crate::discovery::Discovery::new();
+        let st = crate::Shared::default();
+        let finder = crate::find::Finder::new(crate::find::Ctx {
+            st: st.clone(),
+            sender_id: "test".into(),
+            host: "Linux Laptop".into(),
+            discovery: discovery.clone(),
+        });
+        let luch = crate::Luch {
+            st,
+            sender_id: "test".into(),
+            host: "Linux Laptop".into(),
+            discovery,
+            ident: None,
+            finder,
+            tvs,
+            http: reqwest::Client::new(),
+            upd: Default::default(),
+        };
+        let server = zbus::connection::Builder::session()
+            .unwrap()
+            .serve_at(luch_proto::DBUS_PATH, luch)
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let dest = server.unique_name().unwrap().to_string();
+        Some((client, server, dest))
+    }
+
+    async fn call(
+        client: &zbus::Connection,
+        dest: &str,
+        method: &'static str,
+        args: &(impl serde::Serialize + zbus::zvariant::DynamicType + Sync),
+    ) -> zbus::Result<zbus::Message> {
+        client
+            .call_method(
+                Some(dest),
+                luch_proto::DBUS_PATH,
+                Some(luch_proto::DBUS_NAME),
+                method,
+                args,
+            )
+            .await
+    }
+
+    /// Waits up to `secs` for the fake speaker's receiver app to be closed.
+    async fn closed_within(cast: &FakeCast, secs: u64) -> bool {
+        timeout(Duration::from_secs(secs), async {
+            while cast.tv.lock().unwrap().app.is_some() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    /// A stop while the speaker is still being told to play (its LOAD in flight, never answered: a receiver may
+    /// never answer a live stream that went quiet) ends the start within about 3 s, not at the LOAD's 30 s timeout,
+    /// and the receiver app is closed on a connection of its own, as luch-win does.
+    #[tokio::test]
+    async fn a_speaker_stopped_while_its_load_hangs_is_let_go_and_closed() {
+        let _seen = crate::p2p::sightings::TEST_LOCK.lock().await;
+        let cast = FakeCast::start(600.0).await;
+        cast.tv.lock().unwrap().load_takes = Duration::from_secs(60);
+        let tvs = Tvs::new();
+        tvs.saw(cast_speaker(
+            cast.port,
+            "g7",
+            "Upstairs",
+            live::CAST_GROUP_MODEL,
+        ));
+        let Some((client, _server, dest)) = luchd_with(tvs).await else {
+            eprintln!("no session bus: skipped");
+            return;
+        };
+        let mirror = {
+            let (client, dest) = (client.clone(), dest.clone());
+            tokio::spawn(async move {
+                call(&client, &dest, "Mirror", &("cast:g7", "audio"))
+                    .await
+                    .map(|_| ())
+            })
+        };
+        // The LOAD is in: the speaker fetched the stream and holds its answer back.
+        timeout(Duration::from_secs(20), async {
+            while !cast
+                .tv
+                .lock()
+                .unwrap()
+                .log
+                .iter()
+                .any(|l| l == "media LOAD")
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the LOAD came");
+        call(&client, &dest, "StopMirror", &("cast:g7"))
+            .await
+            .unwrap();
+        let ended = timeout(Duration::from_secs(8), mirror)
+            .await
+            .expect("Mirror ended within 8 s of the stop, not at the LOAD's 30 s")
+            .unwrap();
+        let e = ended.unwrap_err().to_string();
+        assert!(e.contains("stopped before it played"), "{e}");
+        assert!(closed_within(&cast, 5).await, "the receiver app was closed");
+    }
+
+    /// A speaker whose player fails while it plays the live stream (MEDIA_STATUS IDLE, ERROR) ends the session as
+    /// an error the person is told (MirrorFailed, in the speaker's words) and has its receiver app closed, as
+    /// luch-win does; one stopped on the speaker itself is a stop, with nothing to tell.
+    #[tokio::test]
+    async fn a_speaker_that_fails_while_it_plays_is_closed_and_the_person_told() {
+        use futures_util::StreamExt;
+        let _seen = crate::p2p::sightings::TEST_LOCK.lock().await;
+        let cast = FakeCast::start(600.0).await;
+        let tvs = Tvs::new();
+        tvs.saw(cast_speaker(
+            cast.port,
+            "g8",
+            "Garden",
+            live::CAST_GROUP_MODEL,
+        ));
+        let Some((client, _server, dest)) = luchd_with(tvs).await else {
+            eprintln!("no session bus: skipped");
+            return;
+        };
+        let rule = zbus::MatchRule::builder()
+            .msg_type(zbus::message::Type::Signal)
+            .member("MirrorFailed")
+            .unwrap()
+            .build();
+        let mut failed = zbus::MessageStream::for_match_rule(rule, &client, Some(8))
+            .await
+            .unwrap();
+        call(&client, &dest, "Mirror", &("cast:g8", "audio"))
+            .await
+            .unwrap();
+        cast.fail("ERROR");
+        let msg = timeout(Duration::from_secs(10), async {
+            loop {
+                let m = failed.next().await.unwrap().unwrap();
+                let (id, _): (String, String) = m.body().deserialize().unwrap();
+                if id == "cast:g8" {
+                    return m;
+                }
+            }
+        })
+        .await
+        .expect("MirrorFailed for the speaker");
+        let (_, reason): (String, String) = msg.body().deserialize().unwrap();
+        assert!(reason.contains("Garden"), "{reason}");
+        assert!(reason.contains("could not play"), "{reason}");
+        assert!(closed_within(&cast, 5).await, "the receiver app was closed");
+
+        // Stopped on the speaker (CANCELLED): the session ends, no failure is told, the app is the speaker's.
+        call(&client, &dest, "Mirror", &("cast:g8", "audio"))
+            .await
+            .unwrap();
+        cast.fail("CANCELLED");
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let r: String = call(&client, &dest, "Devices", &())
+                    .await
+                    .unwrap()
+                    .body()
+                    .deserialize()
+                    .unwrap();
+                let v: Value = serde_json::from_str(&r).unwrap();
+                let row = v
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|r| r["id"] == "cast:g8")
+                    .cloned();
+                if row.is_some_and(|r| r["mirroring"] != true) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the session ended");
+        assert!(
+            timeout(Duration::from_millis(500), failed.next())
+                .await
+                .is_err(),
+            "a stop on the speaker is no failure"
+        );
+    }
 }

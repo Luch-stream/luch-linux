@@ -77,6 +77,8 @@ pub struct Tv {
     pub fetched_type: String,
     /// Set: a LOAD is answered as already over, IDLE with this reason (a receiver that cannot play it).
     pub load_ends: Option<&'static str>,
+    /// How long a LOAD takes to be answered once fetched (a receiver that never answers a live stream gone quiet).
+    pub load_takes: Duration,
     /// What is loaded is a picture (streamType NONE): it stays on the screen, no time passes.
     still: bool,
     /// A status to push to the sender now (the TV's remote, the end of the video).
@@ -193,6 +195,16 @@ impl FakeCast {
         let mut t = self.tv.lock().unwrap();
         t.advance();
         t.state = "PAUSED";
+        t.since = None;
+        t.push = Some(t.media_status(0));
+    }
+
+    /// The receiver fails what it plays (its player's error): IDLE with `reason`, told unasked.
+    pub fn fail(&self, reason: &'static str) {
+        let mut t = self.tv.lock().unwrap();
+        t.advance();
+        t.state = "IDLE";
+        t.idle_reason = Some(reason);
         t.since = None;
         t.push = Some(t.media_status(0));
     }
@@ -397,6 +409,8 @@ async fn media(ty: &str, id: u64, v: &Value, tv: &Mutex<Tv>) -> Option<Value> {
             })
             .unwrap_or_default();
         drop(video);
+        let takes = tv.lock().unwrap().load_takes;
+        tokio::time::sleep(takes).await;
         if !ok_stream || !fetched || v["media"]["contentType"].as_str().is_none() {
             return Some(json!({"type": "LOAD_FAILED", "requestId": id}));
         }

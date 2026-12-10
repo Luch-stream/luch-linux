@@ -226,6 +226,22 @@ async fn play_with(
     Ok((s, states))
 }
 
+/// Stops the renderer, on a request of its own: what a start that was let go of left playing.
+pub async fn stop(d: &Device, http: &reqwest::Client) -> Result<(), String> {
+    let Control::Dlna {
+        av_transport,
+        av_type,
+        ..
+    } = &d.control
+    else {
+        return Err("not a DLNA renderer".into());
+    };
+    Soap::new(http, av_transport, av_type)
+        .call("Stop", &[("InstanceID", "0")])
+        .await
+        .map(|_| ())
+}
+
 /// Shows the album's pictures on the renderer, each by SetAVTransportURI and Play (album.rs); returns once it took
 /// the first.
 pub async fn show_photos(
