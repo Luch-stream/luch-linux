@@ -20,7 +20,7 @@ const SITE_NAV = { by: "yummyanime", show: "Фрирен", episode: 5, prev: { e
  * content script, `world(frameId, op, args)` what main.js in a frame's page world returns (undefined: not there yet).
  */
 function browser(page, { world = () => [], inFlight = () => {}, tabUrl = "https://ru.yummyani.me/catalog/item/frieren",
-  favIconUrl = "https://ru.yummyani.me/favicon.ico",
+  favIconUrl = "https://ru.yummyani.me/favicon.ico", incognito = false,
   frames = [{ frameId: 0, url: "https://ru.yummyani.me/catalog/item/frieren" }, { frameId: 4, url: KODIK }] } = {}) {
   const on = {};
   const ev = (name) => ({ addListener: (f) => (on[name] = f) });
@@ -55,7 +55,7 @@ function browser(page, { world = () => [], inFlight = () => {}, tabUrl = "https:
     webNavigation: { onCommitted: ev("committed"), getAllFrames: async () => frames },
     tabs: {
       onRemoved: ev("removed"),
-      get: async () => ({ url: tabUrl, title: "Фрирен — YummyAnime", favIconUrl }),
+      get: async () => ({ url: tabUrl, title: "Фрирен — YummyAnime", favIconUrl, incognito }),
       sendMessage: (tabId, msg, o) => {
         toFrames.push({ tabId, msg, frameId: o && o.frameId });
         return Promise.resolve(page(msg, o && o.frameId));
@@ -495,4 +495,31 @@ test("the speed chosen on a site is the next cast's there", async () => {
   await b.ask(m, { frameId: 4, url: KODIK });
   assert.equal(b.casts()[2].options.rate, 1.25);
   assert.deepEqual(b.store.rates, { "ru.yummyani.me": 1.25 });
+});
+
+test("a private window's site speed is not written down; a state before the cast went is not the site's", async () => {
+  const b = browser(() => undefined, { incognito: true });
+  await casting(b);
+  await b.ask({ op: "cmd", receiver: "tv", cmd: { do: "rate", rate: 1.5 } });
+  b.event({ event: "state", receiver: "tv", state: { state: "playing", pos: 101, rate: 2, by: "receiver" } });
+  await b.settle();
+  assert.equal(b.store.rates, undefined);
+
+  // the last media's late state, come while the new cast is still being asked: its 2x is not this site's
+  const late = browser(() => undefined, { inFlight: (m, tell) => m.op === "cast" && tell({ event: "state", receiver: "tv",
+    state: { state: "loading", pos: 0, rate: 2, by: "receiver" } }) });
+  await casting(late);
+  await late.settle();
+  assert.equal(late.store.rates, undefined);
+});
+
+test("a page's MediaSession title is cleaned by the text rule; a page's 8x goes as 4x and is kept so", async () => {
+  const b = browser(() => undefined);
+  const m = castMsg("https://cdn.example/ep5/master.m3u8", 100);
+  m.page.mediaTitle = " Episode\u2028 5 ";
+  m.page.playbackRate = 8;
+  assert.equal((await b.ask(m, { frameId: 4, url: KODIK })).ok, true);
+  assert.equal(b.casts()[0].options.title, "Episode 5");
+  assert.equal(b.casts()[0].options.rate, 4);
+  assert.deepEqual(b.store.rates, { "ru.yummyani.me": 4 });
 });

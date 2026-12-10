@@ -102,7 +102,7 @@
   function pageOf(title, icon) {
     const o = {};
     if (typeof title === "string" && cut(title)) o.title = cut(title);
-    if (typeof icon === "string" && /^https?:\/\//i.test(icon) && icon.length <= ICON_MAX) o.icon = icon;
+    if (typeof icon === "string" && /^https?:\/\//.test(icon) && icon.length <= ICON_MAX) o.icon = icon;
     return Object.keys(o).length ? o : undefined;
   }
 

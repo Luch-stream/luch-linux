@@ -270,8 +270,9 @@ async function onState(receiver, state) {
     return;
   }
   const ours = !c.asking || LuchCore.inFlightState(state, c.request.currentTime);
-  // A speed chosen on the TV's own remote is the site's too.
-  if (ours && state.by === "receiver" && typeof state.rate === "number" && state.rate !== c.rate) {
+  // A speed chosen on the TV's own remote is the site's too: only once this cast went (a state before it, or
+  // while it is asked, may be the last media's).
+  if (ours && !c.asking && c.seq !== undefined && state.by === "receiver" && typeof state.rate === "number" && state.rate !== c.rate) {
     c.rate = state.rate;
     c.request = Object.assign({}, c.request, { playbackRate: state.rate });
     rememberSiteRate(c.site, state.rate).catch(() => {});
@@ -405,19 +406,21 @@ async function castFromTab(tabId, frameId, frameUrl, req) {
   // video's name where the page's MediaSession says it, else the tab's (a player's frame has a title of its own).
   const tab = await B.tabs.get(tabId).catch(() => null);
   const tabPage = LuchEpisodes.pageOf(tab && tab.title, tab && tab.favIconUrl);
-  const title = (req.page && req.page.mediaTitle) || (tabPage && tabPage.title) || (req.page && req.page.title) || "";
-  // The speed the person chose on this site before, unless the page plays at a speed of its own.
+  const named = LuchEpisodes.pageOf(req.page && req.page.mediaTitle); // by the text rule too
+  const title = (named && named.title) || (tabPage && tabPage.title) || (req.page && req.page.title) || "";
+  // The speed the person chose on this site before, unless the page plays at a speed of its own (kept once cast).
   const pageRate = req.page && req.page.playbackRate;
-  if (pageRate !== 1) await rememberSiteRate(site, pageRate);
   const playbackRate = LuchCore.rateFor(rates, site, pageRate);
+  // A private window's sites are not written down.
+  const keepRates = !(tab && tab.incognito);
   const request = Object.assign({}, req.page, { url: src.url, mime: src.mime, trusted: trust, subs, title, tabPage,
     playbackRate });
   // Which episode it is and the ones beside it, when the page says (episodes.js, main.js); a page slow to say gets
   // it later.
   const nav = await Promise.race([probeNav(tabId, frameId), new Promise((r) => setTimeout(() => r(undefined), 1200))]);
   if (nav) request.title = LuchEpisodes.titleOf(nav.nav, request.title);
-  const c = { tabId, frameId, frameUrl, via, request, sources, state: null, tried: [via], nav: nav || null, site,
-    rate: playbackRate };
+  const c = { tabId, frameId, frameUrl, via, request, sources, state: null, tried: [via], nav: nav || null,
+    site: keepRates ? site : "", rate: playbackRate };
   casts.set(receiver, c);
   try {
     await castVia(receiver, c, via);
@@ -432,6 +435,7 @@ async function castFromTab(tabId, frameId, frameUrl, req) {
     throw e;
   }
   if (fresh) navPending.delete(tabId);
+  if (pageRate !== 1) await rememberSiteRate(c.site, playbackRate);
   await B.storage.local.set({ receiver });
   if (nav === undefined) refreshNav(receiver);
   const name = (list.find((r) => r.id === receiver) || {}).name || "TV";
@@ -440,10 +444,15 @@ async function castFromTab(tabId, frameId, frameUrl, req) {
 }
 
 /** The speed chosen on `site` (the tab's host), kept for its next cast (LuchCore.rememberRate). */
-async function rememberSiteRate(site, rate) {
-  const { rates = {} } = await B.storage.local.get("rates");
-  const next = LuchCore.rememberRate(rates, site, rate);
-  if (next !== rates) await B.storage.local.set({ rates: next });
+let ratesWritten = Promise.resolve(); // one read-modify-write at a time
+function rememberSiteRate(site, rate) {
+  ratesWritten = ratesWritten.then(async () => {
+    if (!site) return;
+    const { rates = {} } = await B.storage.local.get("rates");
+    const next = LuchCore.rememberRate(rates, site, rate);
+    if (next !== rates) await B.storage.local.set({ rates: next });
+  }).catch(() => {});
+  return ratesWritten;
 }
 
 /** The site a choice of the popup's is kept for: the tab's host (the top page's, for a player in an iframe). */

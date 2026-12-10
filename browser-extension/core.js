@@ -268,6 +268,7 @@
    */
   function rememberRate(rates, site, rate) {
     if (!site || !isRate(rate)) return rates;
+    rate = Math.round(rate * 1000) / 1000; // a receiver's float32 (1.100000023841858) is 1.1
     const out = {};
     for (const [k, v] of Object.entries(rates || {})) if (k !== site && isRate(v)) out[k] = v;
     if (rate !== 1) out[site] = rate;
@@ -276,9 +277,14 @@
     return out;
   }
 
-  /** A cast's speed: the page's own when it is not 1× (the person set it there), else the site's remembered one. */
+  /**
+   * A cast's speed: the page's own when it is not 1× (the person set it there; held to 0.25–4, as the TV would),
+   * else the site's remembered one. A page's 1× is its default too, so it cannot tell a 1× chosen from none.
+   */
   function rateFor(rates, site, pageRate) {
-    if (isRate(pageRate) && pageRate !== 1) return pageRate;
+    if (typeof pageRate === "number" && Number.isFinite(pageRate) && pageRate > 0 && pageRate !== 1) {
+      return Math.min(RATE_MAX, Math.max(RATE_MIN, pageRate));
+    }
     const r = rates && site ? rates[site] : undefined;
     return isRate(r) ? r : 1;
   }

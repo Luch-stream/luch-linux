@@ -333,6 +333,8 @@ test("the speed chosen on a site is remembered for it, 1× forgets it", () => {
   assert.equal(c.rememberRate(r, "kodik.example", 9), r);
   assert.equal(c.rememberRate(r, "", 1.5), r);
   assert.equal(c.rememberRate(undefined, "a.example", 1.25)["a.example"], 1.25);
+  // a receiver's float32 back as the step it was
+  assert.equal(c.rememberRate({}, "a.example", Math.fround(1.1))["a.example"], 1.1);
   // the newest first, at most 200 sites
   let many = {};
   for (let i = 0; i < 205; i++) many = c.rememberRate(many, `s${i}.example`, 1.5);
@@ -351,6 +353,10 @@ test("a cast plays at the page's own speed, else the site's remembered one", () 
   assert.equal(c.rateFor(rates, "kodik.example", 1.25), 1.25);
   assert.equal(c.rateFor(rates, "other.example", 1), 1);
   assert.equal(c.rateFor(undefined, "kodik.example", 1), 1);
+  // a page's speed past what the TV plays is held to it, as the TV would
+  assert.equal(c.rateFor(rates, "kodik.example", 8), 4);
+  assert.equal(c.rateFor(rates, "kodik.example", 0.1), 0.25);
+  assert.equal(c.rateFor(rates, "kodik.example", NaN), 1.5);
   assert.equal(c.castOptions({ title: "x", via: "direct", playbackRate: c.rateFor(rates, "kodik.example", 1) }).rate, 1.5);
 });
 
