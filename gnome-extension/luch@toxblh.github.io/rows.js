@@ -78,6 +78,17 @@ export function controls(device) {
 }
 
 /**
+ * Where this computer's own show on the TV may move (PROTOCOL.md 4p, luchd's Devices `move`): {id, label, enabled},
+ * in luchd's order with its words (a greyed-out one says why in its label). Nothing when nothing of ours plays there.
+ */
+export function moves(device) {
+    const items = Array.isArray(device?.move) ? device.move : [];
+    return items
+        .filter(m => typeof m?.id === 'string' && m.id && typeof m.label === 'string' && m.label)
+        .map(m => ({id: m.id, label: m.label, enabled: m.enabled === true}));
+}
+
+/**
  * The rows in the menu's order: TVs first, then speakers (`isSpeaker(id)`: a row without a screen), each as luchd
  * gave them.
  */

@@ -1,7 +1,7 @@
 // A TV's row: a click shows the screen the way last picked for it, stops what it shows, or opens its options.
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {sources, preferred, click, parsePicked, serializePicked, label, controls, speakersLast, soundWords} from '../luch@toxblh.github.io/rows.js';
+import {sources, preferred, click, parsePicked, serializePicked, label, controls, moves, speakersLast, soundWords} from '../luch@toxblh.github.io/rows.js';
 
 const luch = {canMirror: true};
 
@@ -74,4 +74,20 @@ test('speakers come after the TVs, and sound seconds late says how late', () => 
     assert.equal(soundWords('Sound only', 3000, late), 'about 3 s');
     assert.equal(soundWords('Sound only', 300, late), 'Sound only');
     assert.equal(soundWords('Sound only', undefined, late), 'Sound only');
+});
+
+test('the row offers where its own show may move, in luchd\'s order and words, a greyed one not to be picked', () => {
+    const device = {move: [
+        {id: 'luch-2', label: 'Bedroom TV', enabled: true},
+        {id: 'dlna:5', label: 'Kitchen TV — cannot show this screen', enabled: false, reason: 'cannot show this screen'},
+        {id: '', label: 'nameless', enabled: true},
+        {id: 'x', enabled: true},
+    ]};
+    assert.deepEqual(moves(device), [
+        {id: 'luch-2', label: 'Bedroom TV', enabled: true},
+        {id: 'dlna:5', label: 'Kitchen TV — cannot show this screen', enabled: false},
+    ]);
+    assert.deepEqual(moves({}), []);
+    assert.deepEqual(moves(undefined), []);
+    assert.deepEqual(moves({move: 'Bedroom TV'}), []);
 });
