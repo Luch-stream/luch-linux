@@ -55,9 +55,13 @@
     "default_title": "Luch",
     "default_popup": "popup.html",
     "default_icon": {
-      "48": "icon-48.png",
-      "128": "icon-128.png"
-    }
+      "16": "icons/tray-idle-template-16.png",
+      "32": "icons/tray-idle-template-32.png"
+    },
+    "theme_icons": [
+      { "light": "icons/tray-idle-white-16.png", "dark": "icons/tray-idle-template-16.png", "size": 16 },
+      { "light": "icons/tray-idle-white-32.png", "dark": "icons/tray-idle-template-32.png", "size": 32 }
+    ]
   },
   "icons": {
     "48": "icon-48.png",

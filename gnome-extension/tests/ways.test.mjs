@@ -26,10 +26,14 @@ test('the words are the shared ones, as is', () => {
     assert.deepEqual(Ways.WAYS, rest);
 });
 
-test('every way and badge has its icon, the same as the shared one', () => {
+test('every way, badge and other icon has its drawing, the same as the shared one', () => {
     const icons = new URL('icons/', here);
+    const others = JSON.parse(readFileSync(new URL('icons.json', assets), 'utf8'));
     const names = [...Object.keys(shared.ways).map(w => Ways.iconName(w)),
-        ...Object.keys(shared.badges).map(b => Ways.iconName(b, true))];
+        ...Object.keys(shared.badges).map(b => Ways.iconName(b, true)),
+        ...Object.keys(others.tray).map(t => `tray-${t}-symbolic.svg`),
+        ...Object.keys(others.kinds).map(k => `kind-${k}-symbolic.svg`),
+        ...Object.keys(others.states).map(s => `state-${s}-symbolic.svg`)];
     assert.deepEqual(readdirSync(icons).sort(), names.sort());
     for (const n of names) {
         const svg = readFileSync(new URL(n, icons), 'utf8');

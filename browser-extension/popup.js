@@ -19,6 +19,9 @@ const T = RU
 const $ = (id) => document.getElementById(id);
 const send = (msg) => new Promise((res) => B.runtime.sendMessage(msg, (r) => res(r || { ok: false, error: "no answer" })));
 
+// Whether the browser is dark, for the toolbar's mark (the background's service worker cannot ask).
+send({ op: "scheme", dark: matchMedia("(prefers-color-scheme: dark)").matches });
+
 let broken = false; // the app is missing or not running: only what to do about it shows
 
 $("wait").textContent = T.wait;

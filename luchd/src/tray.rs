@@ -167,6 +167,42 @@ struct Tray {
     /// Whether there is a window to open.
     window: bool,
     asked: mpsc::UnboundedSender<Asked>,
+    /// Where Luch's tray mark was written ([`write_marks`]), None where it could not be: the app's icon then.
+    marks: Option<std::path::PathBuf>,
+}
+
+/// Luch's tray mark while something is shown (luch-linux assets/transports `tray-showing`, the Mac's menu-bar mark
+/// with the live dot; copied by icons.copies). The icon exists only while something is shown, so no other state.
+const SHOWING: &str = include_str!("../icons/tray-showing-symbolic.svg");
+const SHOWING_NAME: &str = "luch-tray-showing-symbolic";
+
+/// The mark as written for the host: GTK recolours a `-symbolic` icon itself; Plasma takes the text colour of its
+/// theme where the drawing asks for it (the `ColorScheme-Text` class and its style sheet), and a host that does neither
+/// draws the ink of the copy.
+fn host_svg() -> String {
+    // Qt reads the style sheet as it goes: it comes first, the class is on a group after it, not on the root.
+    SHOWING
+        .replacen(
+            r##" fill="#222222">"##,
+            r##"><style id="current-color-scheme" type="text/css">.ColorScheme-Text { color:#222222; }</style><g class="ColorScheme-Text" fill="currentColor">"##,
+            1,
+        )
+        .replacen("</svg>", "</g></svg>", 1)
+}
+
+/// Writes the mark into `dir` for the tray host to find by name: flat, and as an icon theme (hicolor) for hosts that
+/// read the path as a theme. None when it cannot be written.
+fn write_marks(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    for at in [dir.to_path_buf(), dir.join("hicolor/scalable/status")] {
+        std::fs::create_dir_all(&at).ok()?;
+        std::fs::write(at.join(format!("{SHOWING_NAME}.svg")), host_svg()).ok()?;
+    }
+    Some(dir.to_path_buf())
+}
+
+/// The folder for the mark: the session's runtime folder, else none.
+fn marks_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("XDG_RUNTIME_DIR").map(|d| std::path::PathBuf::from(d).join("luch/tray-icons"))
 }
 
 impl Tray {
@@ -284,9 +320,21 @@ impl ksni::Tray for Tray {
         "Luch".into()
     }
 
-    // The app's icon, as install.sh and the packages install it.
+    // Luch's tray mark, as every platform's tray has it; the app's icon (as install.sh and the packages install it)
+    // where the mark could not be written.
     fn icon_name(&self) -> String {
-        "luch".into()
+        if self.marks.is_some() {
+            SHOWING_NAME.into()
+        } else {
+            "luch".into()
+        }
+    }
+
+    fn icon_theme_path(&self) -> String {
+        self.marks
+            .as_ref()
+            .map(|d| d.to_string_lossy().into_owned())
+            .unwrap_or_default()
     }
 
     fn tool_tip(&self) -> ToolTip {
@@ -365,6 +413,7 @@ pub async fn run<F, Fut, T, TFut, W, WFut>(
                 words: words(&locale),
                 window: window().await,
                 asked: asked.clone(),
+                marks: marks_dir().and_then(|d| write_marks(&d)),
             };
             match tray.assume_sni_available(true).spawn().await {
                 Ok(handle) => icon = Some(handle),
@@ -403,6 +452,7 @@ mod tests {
             words: words(locale),
             window: false,
             asked,
+            marks: None,
         };
         (tray, asks)
     }
@@ -700,5 +750,51 @@ mod tests {
         assert!(!wanted("GNOME", false));
         assert!(!wanted("ubuntu:GNOME", false));
         assert!(!wanted("KDE", true));
+    }
+
+    #[test]
+    fn the_mark_is_luchs_tray_mark_while_showing_written_where_the_host_finds_it() {
+        let dir = std::env::temp_dir().join(format!("luch-tray-{}", std::process::id()));
+        let (mut tray, _) = tray_with("TV");
+        tray.marks = write_marks(&dir);
+        assert_eq!(ksni::Tray::icon_name(&tray), "luch-tray-showing-symbolic");
+        assert_eq!(ksni::Tray::icon_theme_path(&tray), dir.to_string_lossy());
+        // Flat for hosts that read the path as a folder of icons, and as a theme for those that read it as one.
+        for at in ["", "hicolor/scalable/status/"] {
+            let svg =
+                std::fs::read_to_string(dir.join(format!("{at}luch-tray-showing-symbolic.svg")))
+                    .unwrap();
+            assert_eq!(svg, host_svg());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_written_mark_takes_the_panels_text_colour_and_keeps_the_drawing() {
+        let svg = host_svg();
+        assert!(
+            svg.contains(r#"class="ColorScheme-Text""#) && svg.contains("current-color-scheme")
+        );
+        assert!(svg.contains(r#"fill="currentColor""#) && !svg.contains("#222222\">"));
+        // Qt's SVG reader takes a class's colour only from a style sheet it has already read: the sheet comes before
+        // the element that wears the class, and the root keeps no class of its own.
+        let style = svg.find("<style").unwrap();
+        let class = svg.find(r#"class="ColorScheme-Text""#).unwrap();
+        let root_end = svg
+            .find("<svg")
+            .map(|i| i + svg[i..].find('>').unwrap())
+            .unwrap();
+        assert!(style < class && class > root_end);
+        assert!(svg.trim_end().ends_with("</g></svg>"));
+        let paths = |s: &str| s.matches("<path ").count();
+        assert_eq!(paths(&svg), paths(SHOWING));
+        assert!(paths(SHOWING) > 10);
+    }
+
+    #[test]
+    fn without_a_place_for_the_mark_it_is_luchs_icon() {
+        let (tray, _) = tray_with("TV");
+        assert_eq!(ksni::Tray::icon_name(&tray), "luch");
+        assert_eq!(ksni::Tray::icon_theme_path(&tray), "");
     }
 }

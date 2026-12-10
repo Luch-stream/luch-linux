@@ -1,3 +1,39 @@
+# Luch's symbolic icons: ways, badges, the tray, kinds of devices, states
+
+The one source of every monochrome icon Luch's apps draw. Besides the ways and badges below, `icons.json` names the
+tray and menu-bar mark in each state (`tray-*`), the kind of a device in a list (`kind-*`) and a row's state
+(`state-*`); every app maps the same state to the same id (luch-parity `spec/icons.md`).
+
+![Tray, kinds, states](sheet-icons.png)
+
+| Id | When |
+|---|---|
+| `tray-idle` | nothing shown: Luch's way mark itself, as the Mac's menu bar has always drawn it |
+| `tray-showing` | this computer or phone shows on a TV (the mark with a dot) |
+| `tray-receiving` | this device shows another's screen (an arrow into it) |
+| `tray-busy` | a show is starting, connecting (an open ring) |
+| `tray-attention` | a pairing code, a failure, a permission wants the person (`!`) |
+| `tray-paused` | the show is paused (two bars) |
+| `kind-tv`, `kind-projector`, `kind-speaker`, `kind-group` | a receiver: with a screen, a projector, no screen (`screen: false`, the speaker badge's drawing), several at once |
+| `kind-computer`, `kind-phone`, `kind-console` | a sender or a computer receiving: a laptop or desktop, a phone or tablet, a Steam Deck |
+| `state-showing`, `state-paused`, `state-asleep` | a row showing now, paused, off on the network (a click turns it on) |
+
+When several tray states hold, the first of attention, busy, paused, showing, receiving wins; idle when none.
+
+Outputs besides those of the ways (`build.py` says which): `png/<id>-{template,white}-<size>.png` (black and white),
+`ico/tray-*-{light,dark}.ico` (Windows: black mark for a light taskbar, white for a dark one), `android/ic_tray_*.xml`
+untinted (status bar, quick-settings tile), `SHA256SUMS` of every output.
+
+### How an app keeps its copies
+
+Each app's repository has `icons.copies` at its root: which output goes where, its SHA-256, and the luch-linux commit
+it came from. `python3 assets/transports/sync.py ../<app>` (after `build.py` and a commit here) copies them and
+rewrites that list, and puts `check-icons.py` beside it. The app's CI runs `python3 check-icons.py` (no copy changed)
+and, with luch-linux fetched at the commit named, `python3 check-icons.py --against <that>/assets/transports` (the
+list is that commit's, and its outputs are what its `SHA256SUMS` says). luch-linux runs
+`python3 assets/transports/check-copies.py --against assets/transports` for its own copies (GNOME, the KDE widget,
+the browser extension, luch-gui, luchd's tray).
+
 # Transport icons and words
 
 How Luch reaches a TV ("the way"), drawn and named the same in every app: the GNOME extension and `luchctl` here,
