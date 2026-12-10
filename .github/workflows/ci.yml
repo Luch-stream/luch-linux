@@ -30,7 +30,7 @@ jobs:
       NVENC: ${{ matrix.arch == 'x86_64' && '1' || '' }}
       # FFmpeg goes into luchd and luch-kms statically, cut down to the VA-API and (x86_64) NVENC encoders they use and x264
       # (H.264 on the processor when no GPU encoder starts), and what converting a file for a TV reads and writes
-      # (luchd/src/conv.c: the common demuxers and decoders, the picture subtitles it burns in, AAC and AC-3, fragmented MP4): every distribution ships another libavcodec (Ubuntu .60, Fedora .61,
+      # (luchd/src/conv.c: the common demuxers and decoders, the picture subtitles it burns in or sends beside as Matroska, AAC and AC-3, fragmented MP4): every distribution ships another libavcodec (Ubuntu .60, Fedora .61,
       # ALT and Arch .62/.63), so the release runs on all of them.
       FFMPEG: "7.1.2"
       PKG_CONFIG_PATH: ${{ github.workspace }}/ffmpeg-static/lib/pkgconfig
@@ -53,7 +53,7 @@ jobs:
         id: ffmpeg
         with:
           path: ffmpeg-static
-          key: ffmpeg-${{ env.FFMPEG }}-${{ matrix.arch }}-vaapi-nvenc-aac-x264-conv-static-6
+          key: ffmpeg-${{ env.FFMPEG }}-${{ matrix.arch }}-vaapi-nvenc-aac-x264-conv-static-7
 
       - name: FFmpeg, static and minimal
         if: steps.ffmpeg.outputs.cache-hit != 'true'
@@ -78,7 +78,7 @@ jobs:
             $nv --pkg-config-flags=--static \
             --enable-encoder=h264_vaapi,hevc_vaapi,av1_vaapi,aac,ac3,libx264$nv_encoders \
             --enable-protocol=file --enable-demuxer=matroska,mov,mpegts,avi,flv,mpegps,asf,ogg,mp3,flac,wav,aac \
-            --enable-muxer=mp4 --enable-swscale --enable-swresample \
+            --enable-muxer=mp4,matroska --enable-swscale --enable-swresample \
             --enable-decoder=h264,hevc,vp8,vp9,mpeg1video,mpeg2video,mpeg4,msmpeg4v3,vc1,wmv3,theora,mjpeg,aac,aac_latm,ac3,eac3,dca,truehd,mlp,mp3,mp2,opus,vorbis,flac,alac,wmav2,wmapro,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le,pcm_s16be,pcm_bluray,pcm_dvd,pgssub,dvdsub,dvbsub \
             --enable-parser=h264,hevc,vp8,vp9,av1,mpegvideo,mpeg4video,vc1,aac,ac3,dca,mlp,mpegaudio,opus,vorbis,flac,dvdsub,dvbsub
           make -j"$(nproc)" install

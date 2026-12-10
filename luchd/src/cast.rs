@@ -811,6 +811,27 @@ async fn send_converted(
             None => respond(wr, 404, &h, b"").await,
         };
     }
+    // A picture subtitle track's Matroska file (`p<k>.mks`), read first if need be.
+    if what.starts_with('p') && what.ends_with(".mks") {
+        let mut h: Vec<(&str, &str)> = extra
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        h.push(("Content-Type", "video/x-matroska"));
+        let (j, name, head) = (job.clone(), what.to_string(), req.head);
+        // Asking what it is makes nothing.
+        let found = tokio::task::spawn_blocking(move || j.pic_file(&name, !head))
+            .await
+            .unwrap_or_else(|e| Some(Err(e.to_string())));
+        return match found {
+            Some(Ok(body)) => respond(wr, 200, &h, &body).await,
+            Some(Err(e)) => {
+                eprintln!("[luchd] conversion: {what}: {e}");
+                respond(wr, 503, &h, b"").await
+            }
+            None => respond(wr, 404, &h, b"").await,
+        };
+    }
     // A part of it (a film of several sound tracks: `v/` the picture alone, `a<k>/` a track): that part's job.
     if let Some((part, rest)) = what.split_once('/') {
         let (j, name) = (job.clone(), part.to_string());

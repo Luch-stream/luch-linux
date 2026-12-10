@@ -3,6 +3,7 @@
  "modes":["mirror","photo","media","audio","doc","ink","latency","logs","ble_wake"],
  "apps":["youtube"],"media_types":["video/mp4","application/vnd.apple.mpegurl","application/dash+xml"],
  "image_types":["image/jpeg","image/png","image/gif","image/webp","image/heif","image/avif"],
+ "sub_types":["application/pgs","application/vobsub","application/dvbsubs"],
  "sleep":"on","volume":{"level":40,"muted":false},"show":{"kind":"media","from":{"id":"5f0c3a52-8d7e-4c1b-9a51-2b7d0e9f4c10","name":"Linux Laptop"},"title":"Big Buck Bunny","state":"paused","pos":61.0,"dur":596.5,"rate":1.0,"live":false,"can":["play","pause","toggle","seek","skip","stop"]},"sdk":34,
  "limits":{"audio_latency_ms":20,"limits":[]},"sync":{"v":1,"clock":true,"probe":true,"mic":false},
  "hw":{"video":{

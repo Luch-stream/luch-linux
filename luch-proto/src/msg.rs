@@ -137,6 +137,12 @@ pub struct Welcome {
         deserialize_with = "lenient_list"
     )]
     pub image_types: Option<Vec<String>>,
+    /// The picture subtitle formats media's `subs` shows, a Matroska file each (PROTOCOL.md 4b).
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_list"
+    )]
+    pub sub_types: Option<Vec<String>>,
     /// "on", "off" or "no".
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub sleep: Option<String>,

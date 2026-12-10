@@ -55,7 +55,9 @@
         "url": {"type": "string", "minLength": 1},
         "mime": {"type": "string"},
         "lang": {"type": "string"},
-        "label": {"type": "string"}
+        "label": {"type": "string"},
+        "default": {"description": "The film marks it default: shown first unless one is forced (PROTOCOL.md 4b).", "type": "boolean"},
+        "forced": {"description": "The film marks it forced: shown from the start, whatever was chosen (PROTOCOL.md 4b).", "type": "boolean"}
       }
     },
     "page": {

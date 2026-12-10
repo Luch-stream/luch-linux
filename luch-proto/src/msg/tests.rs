@@ -453,6 +453,7 @@ fn every_field() -> Welcome {
         apps: s(&["youtube"]),
         media_types: s(&["video/mp4"]),
         image_types: s(&["image/jpeg"]),
+        sub_types: s(&["application/pgs"]),
         sleep: Some("on".into()),
         volume: Some(Volume {
             level: 40.0,

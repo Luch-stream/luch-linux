@@ -45,8 +45,9 @@ pub const TEXT_SUBS: [&str; 4] = [
     "application/x-quicktime-tx3g",
     "text/vtt",
 ];
-/// Subtitle tracks of pictures (PGS, DVD's VobSub, DVB): no HLS player reads them, so the one shown first is burnt
-/// into the picture when the file marks it forced.
+/// Subtitle tracks of pictures (PGS, DVD's VobSub, DVB): no HLS player reads them, so they go beside the film to a
+/// receiver that shows them (its welcome's `sub_types`), else the one shown first is burnt into the picture when the
+/// file marks it forced.
 pub const IMAGE_SUBS: [&str; 3] = [
     "application/pgs",
     "application/vobsub",
@@ -167,9 +168,15 @@ pub struct Plan {
     #[serde(default)]
     pub subs: Vec<usize>,
     /// The picture subtitle track burnt into the re-encoded picture (its place in `Probe::s`): the one shown first,
-    /// when it is of pictures and the file marks it forced (one marked default alone is left out).
+    /// when it is of pictures and the file marks it forced (one marked default alone is left out), and the receiver
+    /// does not show its format beside the film.
     #[serde(default)]
     pub burn: Option<usize>,
+    /// The picture subtitle tracks served beside a conversion, each a Matroska file of that track alone (places in
+    /// `Probe::s`): those of a format the receiver's welcome lists in `sub_types` (PROTOCOL.md 4b); none for a file
+    /// sent as it is.
+    #[serde(default)]
+    pub pics: Vec<usize>,
 }
 
 /// The size class of a picture: the ladder's short side at or above its own (a 1920x800 film is a 1080 one).
@@ -494,6 +501,7 @@ fn plan_inner(
             why,
             subs: Vec::new(),
             burn: None,
+            pics: Vec::new(),
         };
     }
     // Leaving the container: what fMP4 does not carry is converted too.
@@ -506,10 +514,22 @@ fn plan_inner(
     let sound = (!sound_ok)
         .then(|| a.map(|a| sound_out(welcome, a)))
         .flatten();
-    // The subtitle track shown first, when it is of pictures and the file marks it forced, is burnt into the picture:
-    // re-encoded even where it could have been copied. One marked default alone is left out, the picture untouched.
+    // Picture subtitle tracks of a format the receiver shows (its welcome's sub_types) go beside the film as they
+    // are, nothing burnt in.
+    let beside = |k: usize| {
+        probe.v.is_some()
+            && IMAGE_SUBS.contains(&probe.s[k].codec.as_str())
+            && lists(&welcome["sub_types"], &probe.s[k].codec)
+    };
+    let pics: Vec<usize> = (0..probe.s.len()).filter(|k| beside(*k)).collect();
+    // Else the subtitle track shown first, when it is of pictures and the file marks it forced, is burnt into the
+    // picture: re-encoded even where it could have been copied. One marked default alone is left out, the picture
+    // untouched.
     let burn = shown_sub(probe).filter(|k| {
-        probe.v.is_some() && probe.s[*k].forced && IMAGE_SUBS.contains(&probe.s[*k].codec.as_str())
+        probe.v.is_some()
+            && probe.s[*k].forced
+            && IMAGE_SUBS.contains(&probe.s[*k].codec.as_str())
+            && !beside(*k)
     });
     if let Some(k) = burn {
         why.push(format!(
@@ -538,6 +558,7 @@ fn plan_inner(
         why,
         subs,
         burn,
+        pics,
     }
 }
 
@@ -1373,6 +1394,65 @@ mod tests {
         p.container = "video/x-msvideo".into();
         p.v = None;
         assert_eq!(super::plan(&tv_4k(), &p, 0, &ENC).burn, None);
+    }
+
+    /// A receiver whose welcome lists picture subtitle formats (`sub_types`) gets those tracks beside the film, each a
+    /// Matroska file, and nothing burnt in, the picture copied; a format it does not list is burnt in when forced, as
+    /// for a TV that lists none (Cast, DLNA: their welcomes never do).
+    #[test]
+    fn picture_tracks_go_beside_the_film_to_a_receiver_that_shows_them() {
+        let mut p = probe("video/x-msvideo", AVC, 1920, 1080, AC3);
+        p.s = vec![
+            sub("application/x-subrip", "eng", true, false),
+            sub("application/pgs", "eng", false, true),
+            sub("application/pgs", "rus", false, false),
+            sub("application/x-ffmpeg-eia_608", "", false, false),
+        ];
+        let mut tv = tv_4k();
+        tv["sub_types"] = json!([
+            "application/pgs",
+            "application/vobsub",
+            "application/dvbsubs"
+        ]);
+        let plan = plan(&tv, &p, 0, &ENC);
+        assert_eq!(
+            (plan.way, plan.video.is_none(), plan.burn),
+            (Way::Remux, true, None),
+            "{:?}",
+            plan.why
+        );
+        assert_eq!(plan.subs, [0]);
+        assert_eq!(plan.pics, [1, 2]);
+        assert!(
+            !plan.why.iter().any(|w| w.contains("burnt in")),
+            "{:?}",
+            plan.why
+        );
+        // A TV that lists none: the forced one burnt in, none beside.
+        let burnt = super::plan(&tv_4k(), &p, 0, &ENC);
+        assert_eq!(
+            (burnt.way, burnt.burn, burnt.pics.len()),
+            (Way::Video, Some(1), 0)
+        );
+        // A forced track of a format it does not list: burnt in; the listed one still beside.
+        p.s[1].codec = "application/dvbsubs".into();
+        tv["sub_types"] = json!(["application/pgs"]);
+        let mixed = super::plan(&tv, &p, 0, &ENC);
+        assert_eq!(
+            (mixed.burn, mixed.pics.as_slice()),
+            (Some(1), &[2usize][..])
+        );
+        // A file it plays as it is keeps its tracks: none beside.
+        p.container = "video/x-matroska".into();
+        let direct = super::plan(&tv, &p, 0, &ENC);
+        assert_eq!(
+            (direct.way, direct.pics.len(), direct.burn),
+            (Way::Direct, 0, None)
+        );
+        // Sound alone: no picture for them.
+        p.container = "video/x-msvideo".into();
+        p.v = None;
+        assert!(super::plan(&tv, &p, 0, &ENC).pics.is_empty());
     }
 
     /// Subtitle renditions in the master playlist: named as sound ones are, forced said only where it is, the variant

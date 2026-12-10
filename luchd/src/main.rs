@@ -5497,6 +5497,13 @@ async fn convert_media(
     // The master playlist when the film's subtitles go beside it (its renditions), else the media playlist.
     let entry = job_entry;
     m["src"] = json!([conv::src(&srv.url(me, &t, entry), &probed, &plan)]);
+    // Its picture subtitle tracks beside it, for a receiver that shows them (PROTOCOL.md 4b), after the sender's own.
+    let pics = conv::pic_subs(|name| srv.url(me, &t, name), &probed, &plan);
+    if !pics.is_empty() {
+        let mut subs = m["subs"].as_array().cloned().unwrap_or_default();
+        subs.extend(pics);
+        m["subs"] = json!(subs);
+    }
     Ok(Some(m))
 }
 
