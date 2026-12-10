@@ -34,6 +34,25 @@ pub fn line(v: Value) -> String {
 pub const VIDEO_PORT: u16 = 47802;
 pub const AUDIO_PORT: u16 = 47803;
 
+/// The interface a connection's own address is on: by its scope id when it has one (a link-local IPv6 address, the
+/// same on several interfaces), else the interface that has `ip`.
+pub fn ifname_at(ip: IpAddr, scope: u32) -> Option<String> {
+    if scope != 0 {
+        let mut buf = [0 as libc::c_char; libc::IF_NAMESIZE];
+        // SAFETY: if_indextoname writes at most IF_NAMESIZE bytes, NUL-terminated, into buf.
+        let named = unsafe { libc::if_indextoname(scope, buf.as_mut_ptr()) };
+        if !named.is_null() {
+            // SAFETY: buf holds the NUL-terminated name just written.
+            return Some(
+                unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) }
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+    }
+    ifname_of(ip)
+}
+
 /// The interface that has `ip`, by name: what sockets for a peer reached through it are pinned to (section 2).
 pub fn ifname_of(ip: IpAddr) -> Option<String> {
     let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
@@ -96,7 +115,7 @@ fn video_udp(local: IpAddr, scope: u32) -> std::io::Result<UdpSocket> {
 /// An IPv6 one in its family, a link-local one with the scope id of the control connection's (PROTOCOL.md 2, 4: IPv6
 /// control, IPv6 media).
 fn udp(local: IpAddr, scope: u32, preferred: u16) -> std::io::Result<UdpSocket> {
-    let dev = ifname_of(local).filter(|n| n != "lo");
+    let dev = ifname_at(local, scope).filter(|n| n != "lo");
     let at = |port: u16| match local {
         IpAddr::V6(a) => SocketAddr::V6(std::net::SocketAddrV6::new(a, port, 0, scope)),
         v4 => SocketAddr::new(v4, port),
@@ -651,6 +670,22 @@ fn sound(
 #[cfg(test)]
 mod net_tests {
     use super::*;
+
+    /// A link-local address is on the interface its scope id names, not the first one that has the same address.
+    #[test]
+    fn the_interface_is_the_scopes() {
+        let lo = std::ffi::CString::new("lo").unwrap();
+        // SAFETY: a plain lookup by a valid C string.
+        let index = unsafe { libc::if_nametoindex(lo.as_ptr()) };
+        assert_eq!(
+            ifname_at("fe80::1".parse().unwrap(), index).as_deref(),
+            Some("lo")
+        );
+        assert_eq!(
+            ifname_at("127.0.0.1".parse().unwrap(), 0).as_deref(),
+            Some("lo")
+        );
+    }
 
     /// The video socket the input goes back on carries EF.
     #[test]

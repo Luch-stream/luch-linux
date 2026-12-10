@@ -242,7 +242,11 @@ pub async fn serve_tls(listener: TcpListener, rx: Arc<Receiver>) {
 fn prepare(sock: &TcpStream) -> io::Result<SocketAddr> {
     sock.set_nodelay(true)?;
     let local = canonical(sock.local_addr()?);
-    if let Some(dev) = session::ifname_of(local.ip()).filter(|n| n != "lo") {
+    let scope = match local {
+        SocketAddr::V6(a) => a.scope_id(),
+        SocketAddr::V4(_) => 0,
+    };
+    if let Some(dev) = session::ifname_at(local.ip(), scope).filter(|n| n != "lo") {
         let _ = socket2::SockRef::from(sock).bind_device(Some(dev.as_bytes()));
     }
     Ok(local)

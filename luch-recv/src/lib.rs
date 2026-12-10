@@ -116,6 +116,7 @@ pub fn txt_of(model: &str, id: &str, name: &str, decoders: &[&str], tls_port: u1
 async fn announce(
     name: &str,
     port: u16,
+    both: bool,
     txt: Vec<String>,
 ) -> zbus::Result<(Connection, OwnedObjectPath)> {
     let sys = Connection::system().await?;
@@ -126,10 +127,11 @@ async fn announce(
         .deserialize()?;
     let txt: Vec<Vec<u8>> = txt.into_iter().map(String::into_bytes).collect();
     let eg = Some("org.freedesktop.Avahi.EntryGroup");
-    // Both families (AVAHI_PROTO_UNSPEC): its A and AAAA records, over mDNS on IPv4 and IPv6 (PROTOCOL.md 2).
+    // Both families (AVAHI_PROTO_UNSPEC): its A and AAAA records, over mDNS on IPv4 and IPv6 (PROTOCOL.md 2); IPv4
+    // alone (AVAHI_PROTO_INET) when it listens on one IPv4 address only.
     let args = (
         -1i32,
-        -1i32,
+        if both { -1i32 } else { 0i32 },
         0u32,
         format!("{name} \u{b7} Luch"),
         luch_proto::RECEIVER_TYPE,
@@ -326,7 +328,16 @@ pub async fn start(opts: Options, prompt: Arc<dyn desktop::Prompt>) -> std::io::
         },
         sound.join(", ")
     );
-    if let Some(link) = own_link(&own_addresses(), plain_port) {
+    // What it is reached at: every address when it listens on all, else the one it listens on.
+    let reached: Vec<luch_proto::addr::Own> = if opts.listen.is_unspecified() {
+        own_addresses()
+    } else {
+        own_addresses()
+            .into_iter()
+            .filter(|o| o.ip == std::net::IpAddr::V4(opts.listen))
+            .collect()
+    };
+    if let Some(link) = own_link(&reached, plain_port) {
         eprintln!("[luch-recv] senders add it by hand with `luchctl add {link}`");
     }
     #[cfg(feature = "desktop")]
@@ -335,6 +346,7 @@ pub async fn start(opts: Options, prompt: Arc<dyn desktop::Prompt>) -> std::io::
         match announce(
             &rx.name,
             plain_port,
+            opts.listen.is_unspecified(),
             txt_of(&model, &rx.id, &rx.name, &decoders, tls_port),
         )
         .await
