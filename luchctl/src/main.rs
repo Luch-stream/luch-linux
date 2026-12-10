@@ -959,7 +959,11 @@ async fn run(args: &[String]) -> Result<(), String> {
                 _ => match ways::moving_from(&devices).as_slice() {
                     [one] => one.clone(),
                     [] => return Err("nothing of this computer's plays on a TV to move".into()),
-                    _ => return Err("this computer plays on several TVs: name the one to move from".into()),
+                    _ => {
+                        return Err(
+                            "this computer plays on several TVs: name the one to move from".into(),
+                        )
+                    }
                 },
             };
             let to = ways::move_to(ways::device(&devices, &from), rest[rest.len() - 1])?;

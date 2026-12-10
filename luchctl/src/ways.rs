@@ -233,7 +233,10 @@ pub fn move_to(device: &Value, key: &str) -> Result<String, String> {
     let name = |m: &Value| {
         let label = m["label"].as_str().unwrap_or("");
         match m["reason"].as_str() {
-            Some(r) => label.strip_suffix(&format!(" — {r}")).unwrap_or(label).to_string(),
+            Some(r) => label
+                .strip_suffix(&format!(" — {r}"))
+                .unwrap_or(label)
+                .to_string(),
             None => label.to_string(),
         }
     };
