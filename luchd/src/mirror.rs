@@ -663,9 +663,15 @@ pub fn kms_missing() -> Option<String> {
     (!found).then(|| kms_not_installed(&exe))
 }
 
+/// How long a start waits for the receiver's answer. A TV that shows another computer's screen asks its person
+/// before it lets this one in (PROTOCOL.md 4: Allow, Deny, or `busy` when nobody answers), and the question waits 60 s
+/// (3a); a start that gave up after 5 s failed while the TV was still asking (LUCH-4J). The person can stop it meanwhile
+/// (`stopped`).
+const START_ANSWER: Duration = Duration::from_secs(65);
+
 /// Waits for a receiver's `ready` (or its refusal) after a start.
 async fn await_ready(events: &mut broadcast::Receiver<Value>) -> Result<Value, String> {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(START_ANSWER, async {
         loop {
             match events.recv().await {
                 Ok(v) if v["t"] == "ready" => return Ok(v),
@@ -683,6 +689,23 @@ async fn await_ready(events: &mut broadcast::Receiver<Value>) -> Result<Value, S
     })
     .await
     .map_err(|_| "receiver did not answer start".to_string())?
+}
+
+/// Until the person stops the show (or its session goes), while it has not started yet: what else comes is answered
+/// that it has not.
+async fn stopped(ctl: &mut mpsc::Receiver<Ctl>) {
+    loop {
+        match ctl.recv().await {
+            Some(Ctl::Stop) | None => return,
+            Some(Ctl::Join(_, tx)) | Some(Ctl::JoinAirPlay(_, tx)) => {
+                let _ = tx.send(Err("the show has not started yet".into()));
+            }
+            Some(Ctl::Leave(_, tx)) => {
+                let _ = tx.send(Err("the show has not started yet".into()));
+            }
+            Some(Ctl::Offset(..)) => {}
+        }
+    }
 }
 
 /// An error that refuses the start: one for `start`, or for nothing named (older receivers). One for another request
@@ -4788,6 +4811,8 @@ pub async fn run(
     let mut carried: Option<crate::input::Carry> = None;
     // The next rung goes on in the same start (same codec and size): the receiver keeps its input grant and token.
     let mut same_start = false;
+    // When luch-kms was last started again after a crash mid-show (kms_gone).
+    let mut kms_again: Option<std::time::Instant> = None;
     let why = 'show: loop {
         // Its rung's start: Ok(None) when stopped meanwhile.
         let climbed = async {
@@ -4806,9 +4831,14 @@ pub async fn run(
                             v["width"] = json!(size.width);
                             v["height"] = json!(size.height);
                         }
-                        let ready =
-                            start_in(&t.name, codec, &t.welcome, &mut start, &cmd, &mut events)
-                                .await?;
+                        // The TV may ask its person first (START_ANSWER): the person here can stop it meanwhile.
+                        let ready = tokio::select! {
+                            r = start_in(&t.name, codec, &t.welcome, &mut start, &cmd, &mut events) => r?,
+                            () = stopped(&mut ctl) => {
+                                let _ = cmd.send(Cmd::Send(json!({"t": "stop"}))).await;
+                                return Ok(None);
+                            }
+                        };
                         // The receiver's sound: only when its start has it (sound off, or refused, sends it none).
                         let target_sound = start.get("audio").is_some();
                         // Web receivers take media over their websocket; everything else gets UDP sockets.
@@ -5277,6 +5307,8 @@ pub async fn run(
         let mut second = tokio::time::interval(Duration::from_secs(1));
         // The words of an encoder that broke mid-show (ladder.rs): the show goes on with the next rung.
         let mut broke: Option<String> = None;
+        // luch-kms crashed mid-show and starts again at this rung (kms_gone).
+        let mut crashed: Option<String> = None;
         let (mut rtt, mut rx_stats) = (Value::Null, Value::Null);
         // From where the stream is: a rung that goes on in it mid-show does not count the frames before as its own.
         let (mut last_frames, mut last_bytes, mut last_lat) = (
@@ -5602,9 +5634,16 @@ pub async fn run(
                     }
                 }
                 Some(why) = kms_died.recv() => {
-                    if crate::ladder::kms_refused(&why) {
-                        broke = Some(why);
-                        break Ok("its encoder broke");
+                    match kms_gone(&why, gs.is_some(), &mut kms_again, std::time::Instant::now()) {
+                        KmsGone::Broke => {
+                            broke = Some(why);
+                            break Ok("its encoder broke");
+                        }
+                        KmsGone::Again => {
+                            crashed = Some(why);
+                            break Ok("luch-kms crashed");
+                        }
+                        KmsGone::End => {}
                     }
                     if primary_in {
                         let _ = cmd.send(Cmd::Send(json!({"t": "stop"}))).await;
@@ -5705,6 +5744,29 @@ pub async fn run(
             carried = Some(i.end().await);
         }
         while kms_died.try_recv().is_ok() {}
+        if let Some(e) = crashed {
+            // The same rung goes on in the same start, from a keyframe: the receiver sees a moment's stop.
+            eprintln!(
+                "[luchd] {}: luch-kms crashed mid-show, starting it again: {e}",
+                t.name
+            );
+            if crate::ladder::note(&ways.node, codec, "luch-kms crash") {
+                luch_proto::crash::error_with(
+                    "kms",
+                    "luch-kms crashed mid-show and was started again",
+                    &[
+                        ("render_node", ways.node.clone()),
+                        ("node_gpu", crate::log::node_gpu(&ways.node)),
+                        ("codec", codec.to_string()),
+                        ("encoding", ways.name(climb.rung())),
+                        ("error", e),
+                    ],
+                );
+            }
+            go_on(&video, &audio);
+            same = Some((ready, video, audio));
+            continue 'show;
+        }
         let Some(e) = broke else { break 'show why };
         let (before, name) = (climb.rung(), ways.name(climb.rung()));
         let step = climb.broke(&name, &e);
@@ -5846,6 +5908,41 @@ impl Restarts {
         self.0.push(now);
         true
     }
+}
+
+/// What a show does when luch-kms ended in its middle (`why`, mirror::Grabber).
+#[derive(Debug, PartialEq)]
+enum KmsGone {
+    /// It crashed (ladder::kms_crashed): a new luch-kms at the same rung, in the same start.
+    Again,
+    /// Its encoder broke, or it crashed again soon after it was started again: the next rung (ladder.rs).
+    Broke,
+    /// Anything else ends the show, as before.
+    End,
+}
+
+/// luch-kms started again after a crash mid-show (LUCH-4C: the GPU reset under it): once in KMS_AGAIN_WITHIN; a
+/// second crash within it is the rung's, and the ladder steps down. A group's timeline is its pipeline's running
+/// time, which a new capture starts over: a group ends.
+const KMS_AGAIN_WITHIN: Duration = Duration::from_secs(60);
+
+fn kms_gone(
+    why: &str,
+    grouped: bool,
+    last_again: &mut Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> KmsGone {
+    if crate::ladder::kms_refused(why) {
+        return KmsGone::Broke;
+    }
+    if grouped || !crate::ladder::kms_crashed(why) {
+        return KmsGone::End;
+    }
+    if last_again.is_some_and(|t| now.duration_since(t) < KMS_AGAIN_WITHIN) {
+        return KmsGone::Broke;
+    }
+    *last_again = Some(now);
+    KmsGone::Again
 }
 
 #[cfg(test)]
@@ -7526,6 +7623,75 @@ mod tests {
 
     /// A receiver without Opus that still gets an Opus start (an older sender's choice, or a welcome that did not
     /// say): it refuses the sound with `codec`, and the show goes on without sound instead of failing.
+    /// LUCH-4J: a TV that shows another computer's screen asks its person, who may take most of a minute; the start
+    /// waited 5 s and failed with "receiver did not answer start". It waits for the answer now, and the ready of a
+    /// TV that answered late is the start's.
+    #[tokio::test(start_paused = true)]
+    async fn a_start_waits_while_the_tv_asks_its_person() {
+        let (events_tx, mut events) = broadcast::channel(8);
+        let answer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(40)).await;
+            events_tx
+                .send(json!({"t": "ready", "video_port": 1, "audio_port": 2}))
+                .unwrap();
+            events_tx
+        });
+        let ready = await_ready(&mut events).await.expect("the late ready");
+        assert_eq!(ready["video_port"], 1);
+        let _still_open = answer.await.unwrap();
+        // Nobody answers at all: it ends, once the TV's question is surely over.
+        let (_quiet, mut events) = broadcast::channel::<Value>(8);
+        let t0 = tokio::time::Instant::now();
+        assert_eq!(
+            await_ready(&mut events).await.unwrap_err(),
+            "receiver did not answer start"
+        );
+        assert!(t0.elapsed() > Duration::from_secs(60), "{:?}", t0.elapsed());
+    }
+
+    /// LUCH-45: a receiver older than `now_playing` refuses it as unknown; that error came while a start waited for its
+    /// ready and failed the show. Only an error for `start` (or for nothing named) answers a start.
+    #[tokio::test]
+    async fn another_messages_error_does_not_fail_the_start() {
+        let (events_tx, mut events) = broadcast::channel(8);
+        events_tx
+            .send(json!({"t": "error", "code": "unknown", "for": "now_playing"}))
+            .unwrap();
+        events_tx
+            .send(json!({"t": "ready", "video_port": 1, "audio_port": 2}))
+            .unwrap();
+        assert_eq!(await_ready(&mut events).await.unwrap()["t"], "ready");
+        events_tx
+            .send(json!({"t": "error", "code": "busy", "for": "start"}))
+            .unwrap();
+        assert!(await_ready(&mut events)
+            .await
+            .unwrap_err()
+            .starts_with(RECEIVER_BUSY));
+    }
+
+    /// While the start waits for the TV, the person's Stop ends the wait; a join meanwhile is told the show has not
+    /// started.
+    #[tokio::test]
+    async fn a_stop_ends_the_wait_for_the_start() {
+        let (tx, mut ctl) = mpsc::channel(4);
+        let (asked, answer) = tokio::sync::oneshot::channel();
+        tx.send(Ctl::Leave("tv".into(), asked)).await.unwrap();
+        tx.send(Ctl::Stop).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), stopped(&mut ctl))
+            .await
+            .expect("stopped");
+        assert_eq!(
+            answer.await.unwrap(),
+            Err("the show has not started yet".to_string())
+        );
+        drop(tx);
+        // Its session gone: the same.
+        tokio::time::timeout(Duration::from_secs(5), stopped(&mut ctl))
+            .await
+            .expect("gone");
+    }
+
     #[tokio::test]
     async fn a_refused_sound_format_leaves_the_picture_without_sound() {
         let (cmd, mut sent) = mpsc::channel(4);
@@ -7887,6 +8053,50 @@ mod tests {
             assert_eq!(s.get::<&str>("colorimetry").unwrap(), "bt709");
             assert_eq!(s.get::<i32>("width").unwrap(), w as i32);
         }
+    }
+
+    /// LUCH-4C: the GPU reset under luch-kms mid-show and Mesa aborted it; the show ended. A crash now starts it
+    /// again at the same rung, once a minute; a second crash within the minute steps down the ladder, and a group, an
+    /// exit with a status or a SIGTERM end the show as before.
+    #[test]
+    fn a_crash_of_luch_kms_mid_show_starts_it_again_once_a_minute() {
+        use std::time::{Duration, Instant};
+        let gpu_reset = "luch-kms stopped sending (failed to fill whole buffer); it was killed by SIGABRT; its last \
+                         lines: amdgpu: The CS has cancelled because the context is lost.";
+        let t0 = Instant::now();
+        let mut last = None;
+        assert_eq!(kms_gone(gpu_reset, false, &mut last, t0), KmsGone::Again);
+        assert_eq!(
+            kms_gone(gpu_reset, false, &mut last, t0 + Duration::from_secs(20)),
+            KmsGone::Broke,
+            "again within the minute: the rung's own"
+        );
+        assert_eq!(
+            kms_gone(gpu_reset, false, &mut last, t0 + Duration::from_secs(61)),
+            KmsGone::Again,
+            "a minute later it is a new crash"
+        );
+        assert_eq!(
+            kms_gone(gpu_reset, true, &mut None, t0),
+            KmsGone::End,
+            "a group's timeline would start over"
+        );
+        for end in [
+            "luch-kms stopped sending (failed to fill whole buffer); it was killed by SIGTERM, saying nothing",
+            "luch-kms stopped sending (failed to fill whole buffer); it exited with status 1, saying nothing",
+            "luch-kms: the screen is off or asleep: no display shows a picture now",
+        ] {
+            assert_eq!(kms_gone(end, false, &mut None, t0), KmsGone::End, "{end}");
+        }
+        assert_eq!(
+            kms_gone(
+                "luch-kms: encoder refused: hevc_vaapi: Input/output error",
+                false,
+                &mut None,
+                t0
+            ),
+            KmsGone::Broke
+        );
     }
 
     /// LUCH-24: "luch-kms stopped sending (failed to fill whole buffer)" said nothing of why. A helper that crashes
