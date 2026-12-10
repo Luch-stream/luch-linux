@@ -370,6 +370,7 @@ fn picture(
     let mut buf = vec![0u8; 2048];
     let mut tick = Tick::new();
     let mut shown_seq = 0u32;
+    let mut asked_decoder_keyframe = None;
     while !stop.load(Ordering::Relaxed) && alive.load(Ordering::Relaxed) {
         if let Ok((n, from)) = sock.recv_from(&mut buf) {
             if !from_peer(&from, peer) {
@@ -394,6 +395,15 @@ fn picture(
         }
         if asm.retry_keyframe(300) {
             let _ = out.send(line(json!({"t": "keyframe"})));
+        }
+        // The decoder itself waits for one (a GPU decoder given up mid-stream for the processor's): asked again
+        // every 300 ms until it has it.
+        if player.wants_keyframe()
+            && asked_decoder_keyframe
+                .is_none_or(|t: Instant| t.elapsed() >= Duration::from_millis(300))
+        {
+            let _ = out.send(line(json!({"t": "keyframe"})));
+            asked_decoder_keyframe = Some(Instant::now());
         }
         if let Some((e, from_sink)) = player.error() {
             eprintln!("[luch-recv] picture: {e}");

@@ -31,6 +31,8 @@ impl Prompt for Codes {
 
 #[derive(Default)]
 struct Seen {
+    /// The decoder says it waits for a key frame.
+    wants_key: bool,
     opened: Vec<(String, String)>,
     units: Vec<(Vec<u8>, u32)>,
     loud: usize,
@@ -51,6 +53,9 @@ impl VideoOut for Pic {
     }
     fn shown(&self) -> &Shown {
         &self.1
+    }
+    fn wants_keyframe(&self) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).wants_key
     }
 }
 
@@ -108,7 +113,9 @@ impl Media for Rec {
     }
 }
 
-async fn receiver() -> (
+async fn receiver_with(
+    seen: Arc<Mutex<Seen>>,
+) -> (
     luch_recv::Running,
     UnboundedReceiver<String>,
     Arc<Mutex<Seen>>,
@@ -116,7 +123,6 @@ async fn receiver() -> (
 ) {
     let dir = std::env::temp_dir().join(format!("luch-recv-core-{}", uuid::Uuid::new_v4()));
     let (tx, codes) = unbounded_channel();
-    let seen = Arc::new(Mutex::new(Seen::default()));
     let running = luch_recv::start(
         Options {
             dir: dir.clone(),
@@ -133,6 +139,73 @@ async fn receiver() -> (
     .await
     .unwrap();
     (running, codes, seen, dir)
+}
+
+async fn receiver() -> (
+    luch_recv::Running,
+    UnboundedReceiver<String>,
+    Arc<Mutex<Seen>>,
+    std::path::PathBuf,
+) {
+    receiver_with(Arc::new(Mutex::new(Seen::default()))).await
+}
+
+/// A decoder that waits for a key frame (opened again mid-stream) has the sender asked for one every 300 ms, not
+/// only after a loss.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_decoder_waiting_for_a_key_frame_has_one_asked_for() {
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let (running, mut codes, _, dir) = receiver_with(seen.clone()).await;
+    let host: IpAddr = [127, 0, 0, 1].into();
+    let me = Laptop::new();
+    let (mut c, _) = testing::pair(host, running.tls_port, &me, || async {
+        tokio::time::timeout(Duration::from_secs(5), codes.recv())
+            .await
+            .ok()
+            .flatten()
+    })
+    .await
+    .unwrap();
+    c.send(json!({"t": "start", "mode": "mirror",
+        "video": {"codec": "video/avc", "width": 320, "height": 240, "fps": 30}}))
+        .await;
+    let ready = c.until("ready").await.unwrap();
+    let mut video = testing::Media::new(&ready, "video_port", host).unwrap();
+    let unit = |idr: bool| {
+        let mut au = vec![0, 0, 0, 1, 9, 0xf0, 0, 0, 1, if idr { 5 } else { 1 }];
+        au.extend(std::iter::repeat_n(7u8, 1000));
+        au
+    };
+    // Pictures at 30 fps, the first an IDR: the stream itself wants nothing. `phase` is how long it goes on, and
+    // what it counts are the key frames asked for meanwhile.
+    let mut n = 0u32;
+    let mut phase = async |c: &mut testing::Channel, ms: u64| {
+        let mut asked = 0;
+        let until = std::time::Instant::now() + Duration::from_millis(ms);
+        while std::time::Instant::now() < until {
+            video.video(&unit(n == 0), n == 0, n * 33_333);
+            n += 1;
+            let next = std::time::Instant::now() + Duration::from_millis(33);
+            while let Some(w) = next.checked_duration_since(std::time::Instant::now()) {
+                if let Ok(Some(v)) = tokio::time::timeout(w, c.recv()).await {
+                    if v["t"] == "keyframe" {
+                        asked += 1;
+                    }
+                }
+            }
+        }
+        asked
+    };
+    phase(&mut c, 500).await; // the one asked with `ready`
+    assert_eq!(phase(&mut c, 700).await, 0, "a stream that has its IDR");
+    seen.lock().unwrap().wants_key = true;
+    let asked = phase(&mut c, 1_000).await;
+    assert!(asked >= 3, "asked {asked} times in a second");
+    seen.lock().unwrap().wants_key = false;
+    phase(&mut c, 400).await; // what was asked before is read first
+    assert_eq!(phase(&mut c, 800).await, 0, "no more once it has one");
+    drop(running);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test(flavor = "multi_thread")]

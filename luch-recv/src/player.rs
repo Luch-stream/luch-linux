@@ -673,10 +673,15 @@ mod tests {
             v.push(&sample.buffer().unwrap().map_readable().unwrap());
         }
         enc.set_state(gst::State::Null).unwrap();
+        // The picture's size is known once one is decoded: on a busy machine that can take a while.
         let shown = std::time::Instant::now();
-        while v.shown.frames.load(Ordering::Relaxed) == 0 && shown.elapsed().as_secs() < 5 {
+        while v.shown.frames.load(Ordering::Relaxed) == 0 && shown.elapsed().as_secs() < 30 {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+        assert!(
+            v.shown.frames.load(Ordering::Relaxed) > 0,
+            "no picture decoded in 30 s"
+        );
         // The sink's picture is 132x100 (320x240 within 200x100): its middle is the stream's middle.
         let sink = v.pipeline.by_name("sink").unwrap();
         sink.send_event(gst_video::NavigationEvent::new_mouse_move(66.0, 50.0).build());

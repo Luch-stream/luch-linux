@@ -76,6 +76,11 @@ pub trait VideoOut: Send {
     /// The first failure: its message, and whether it was the person closing the picture (no failure then).
     fn error(&self) -> Option<(String, bool)>;
     fn shown(&self) -> &Shown;
+    /// The decoder cannot go on without a key frame (it was opened again mid-stream): the sender is asked for one
+    /// until it comes.
+    fn wants_keyframe(&self) -> bool {
+        false
+    }
     /// Where the picture's keys, mouse and touch go, for a media that has a window to take them in.
     fn navigation(&self, _tx: std::sync::mpsc::Sender<crate::input::Nav>) {}
 }
