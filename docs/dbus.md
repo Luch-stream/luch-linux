@@ -1040,7 +1040,7 @@ openssl x509 -in "${XDG_CONFIG_HOME:-$HOME/.config}/luch/web-cert.pem" -noout -f
 
 ## Desktop integration
 
-Luch in the desktops' own places, each optional (README.md, "Desktop integration"; luch-integrations): GNOME Shell's
+Luch in the desktops' own places, each optional ([desktop-integration.md](desktop-integration.md); luch-integrations): GNOME Shell's
 extension, KDE Plasma's widget, Phosh's tile, the menus of GNOME Files and Dolphin, and the tray icon.
 
 ### `Integrations() → s`

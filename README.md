@@ -41,7 +41,7 @@ curl -fsSL https://github.com/Luch-stream/luch-linux/releases/latest/download/in
 ```
 
 Then open **Luch** on the TV, then **Luch** in this computer's applications menu, and pick the TV.
-Luch updates itself, and never in the middle of a show. Any Linux, any desktop.
+Installed this way, Luch updates itself, and never in the middle of a show. Any Linux, any desktop.
 More in [docs/install.md](docs/install.md).
 
 ### Also in this repository
@@ -84,7 +84,7 @@ More in [docs/install.md](docs/install.md).
 <p>
   <img src="https://raw.githubusercontent.com/Luch-stream/luch-linux/main/assets/transports/png/badge-fast-48.png" width="24" height="24" alt="">
   <b>luch-kms.</b> The tiny helper behind the fast mode: it reads the screen straight from the kernel.
-  The one-line install sets it up; the password is for this. Why: <a href="docs/building.md">docs/building.md</a>.
+  The one-line install sets it up; the password it asks for covers this. Why: <a href="docs/building.md">docs/building.md</a>.
 </p>
 
 ### Steam Deck
@@ -100,7 +100,7 @@ The line above works on a Deck too, without the panel ([docs/install.md](docs/in
 
 **🖥️ Send from**
 - The whole screen, one monitor, one window, or a new monitor that extends the desktop (GNOME).
-- Any web video, with the browser extension.
+- Web videos, with a *To TV* button from the browser extension (Chrome, Edge, Brave, Firefox and more).
 - Photos, videos, music, PDFs and slides, right from GNOME Files or Dolphin: *Show on TV*.
 - A talk: slides sharp on the TV, a presenter view here with notes and a timer.
 - The other way round: another computer's or a phone's screen in a window here.
@@ -129,7 +129,7 @@ The line above works on a Deck too, without the panel ([docs/install.md](docs/in
 - Quick Settings, a Plasma widget, a Phosh tile, a tray icon, `luchctl`, or your own app over D-Bus.
 
 **🔒 Private**
-- A six-digit code pairs a TV once. After that, everything is encrypted.
+- A Luch TV pairs once with a six-digit code. After that, its picture and sound are encrypted.
 - The picture and sound stay on your network. The update check sends nothing about you.
 - Crash reports carry no names, files or addresses, and one command turns them off.
 

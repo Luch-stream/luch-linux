@@ -513,7 +513,7 @@
   const DOWNLOADS = {
     win: "https://github.com/Luch-stream/luch-win/releases/latest",
     mac: "https://github.com/Luch-stream/luch-mac/releases/latest",
-    linux: "https://github.com/Luch-stream/luch-linux#install",
+    linux: "https://github.com/Luch-stream/luch-linux#download",
   };
 
   /**
