@@ -1073,7 +1073,11 @@ Both return `{"id", "next", "status"}`: `status` the item as `Integrations` has 
 
 When luchd starts, the person's copies that differ from the ones this Luch carries are updated, switched on or off as
 they were: those Luch installed (listed in `~/.local/share/luch/installed-integrations`), or older versions from before
-it kept the list; a symbolic link or a copy of the person's own making is updated only by `InstallIntegration` (after an update of Luch: the update notification says when GNOME Shell needs a new login).
+it kept the list; a symbolic link or a copy of the person's own making is updated only by `InstallIntegration`
+(after an update of Luch: the update notification says when GNOME Shell needs a new login). After the system's `luch`
+package replaced one from before 0.7.0, which carried the file managers' menus itself
+(`/var/lib/luch/menus-before-upgrade`), the menus it had are installed for the person once, where the file manager is
+there and no package brings them, with one notification and `IntegrationsChanged`.
 
 ### `IntegrationsChanged(s id, s error)` (signal)
 

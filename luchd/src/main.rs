@@ -3810,6 +3810,13 @@ async fn check_updates(conn: Connection, upd: Updates, st: Shared, tvs: Arc<tv::
     for id in updated {
         integrations_changed(&conn, id, "").await;
     }
+    // Upgraded from the package that carried the file managers' menus itself: the person keeps them.
+    if let Some((ids, title, body)) = desktop::restore_menus(ru).await {
+        for id in ids {
+            integrations_changed(&conn, id, "").await;
+        }
+        let _ = notify_button(&conn, &title, &body, None).await;
+    }
     desktop::apply_tray().await;
     if let Some(v) = update::setting("updating").filter(|v| v == update::current()) {
         update::set("updating", "");

@@ -127,6 +127,18 @@ DESTDIR=%buildroot meson install -C phosh-build --no-rebuild
 # The tile's choices; the load test needs a display.
 LANGUAGE=en meson test -C phosh-build tile --print-errorlogs
 
+%pre
+# An upgrade from a luch before 0.7.0, which carried the menus of GNOME Files and Dolphin itself (it had no
+# %_datadir/luch/integrations): which of them it had, for luchd to install them for each person at their next login
+# where luch-nautilus or luch-dolphin does not bring them (luch-integrations, restore_menus).
+if [ "$1" -gt 1 ] && [ ! -d %_datadir/luch/integrations ]; then
+    mkdir -p %_localstatedir/luch
+    {
+        [ ! -e %_datadir/nautilus-python/extensions/luch.py ] || echo nautilus
+        [ ! -e %_datadir/kio/servicemenus/luch-show.desktop ] || echo dolphin
+    } >%_localstatedir/luch/menus-before-upgrade || :
+fi
+
 %post
 # luch-kms reads the scanout framebuffer of other clients, which only a privileged process may do.
 setcap cap_sys_admin+ep %_bindir/luch-kms || :
@@ -151,6 +163,8 @@ udevadm trigger --name-match=uinput 2>/dev/null || :
 %_iconsdir/hicolor/scalable/apps/luch.svg
 %_desktopdir/dev.luch.*.desktop
 %_datadir/luch
+%dir %_localstatedir/luch
+%ghost %_localstatedir/luch/menus-before-upgrade
 
 %files -n gnome-shell-extension-luch
 %_datadir/gnome-shell/extensions/luch@toxblh.github.io
@@ -169,3 +183,9 @@ udevadm trigger --name-match=uinput 2>/dev/null || :
 %_libdir/phosh/plugins/luch-quick-setting.plugin
 
 %changelog
+* Thu Dec 10 2026 Anton Palgunov <toxblh@gmail.com> 0.6.2-alt0.1
+- The menus of GNOME Files and Dolphin moved out of luch into luch-nautilus and
+  luch-dolphin; the GNOME Shell extension and the KDE Plasma widget are
+  gnome-shell-extension-luch and plasma-applet-luch. On an upgrade, luchd installs
+  the menus a person had for them at the next login (Settings, Desktop
+  integration) unless those packages are installed.

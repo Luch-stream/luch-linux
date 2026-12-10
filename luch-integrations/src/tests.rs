@@ -92,6 +92,7 @@ impl Box_ {
             shipped: Some(shipped),
             bin: Some(root.join("home/.local/bin")),
             desktop: String::new(),
+            system_state: root.join("var/lib/luch"),
         };
         fs::create_dir_all(root.join("bin")).unwrap();
         Box_ { root, env }
@@ -853,4 +854,44 @@ fn gsettings_escapes_are_read_and_written() {
     assert_eq!(parse_strv(r"['\u00']"), None);
     let items = vec!["line\nbreak".to_string(), "back\\slash".into()];
     assert_eq!(parse_strv(&format_strv(&items)), Some(items));
+}
+
+#[test]
+fn an_upgrade_from_the_package_that_carried_the_menus_installs_them_for_the_person_once() {
+    let b = Box_::new();
+    b.program("nautilus");
+    b.program("dolphin");
+    // Nothing was upgraded: nothing done.
+    assert!(restore_menus(&b.env).is_empty());
+    write(
+        &b.env.system_state.join(MENUS_BEFORE_UPGRADE),
+        "nautilus\ndolphin\ngnome-shell\n",
+    );
+    // luch-dolphin is installed beside the new luch: Dolphin's are there already.
+    write(
+        &b.root.join("usr/share/kio/servicemenus/luch-show.desktop"),
+        SHOW_MENU,
+    );
+    assert_eq!(
+        restore_menus(&b.env),
+        [(Kind::Nautilus, Ok(Next::RestartFiles))]
+    );
+    assert!(b.user("nautilus-python/extensions/luch.py").exists());
+    assert!(!b.user("kio/servicemenus/luch-show.desktop").exists());
+    // Once: removed by the person, not brought back.
+    remove(&b.env, Kind::Nautilus).unwrap();
+    assert!(restore_menus(&b.env).is_empty());
+    assert!(!b.user("nautilus-python/extensions/luch.py").exists());
+}
+
+#[test]
+fn a_file_manager_installed_after_the_upgrade_gets_no_menu_by_itself_until_it_is_here() {
+    let b = Box_::new();
+    write(&b.env.system_state.join(MENUS_BEFORE_UPGRADE), "dolphin\n");
+    assert!(restore_menus(&b.env).is_empty(), "no Dolphin here");
+    b.program("dolphin");
+    let done = restore_menus(&b.env);
+    assert_eq!(done, [(Kind::Dolphin, Ok(Next::Nothing))]);
+    assert!(b.user("kio/servicemenus/luch-show.desktop").exists());
+    assert!(restore_menus(&b.env).is_empty());
 }

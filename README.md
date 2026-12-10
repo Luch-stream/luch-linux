@@ -398,6 +398,12 @@ check-integrations` checks them all. The extension has no settings schema or tra
 compiles them once it has. [build-aux/altlinux/luch.spec.in](build-aux/altlinux/luch.spec.in) is ALT's spec for all of
 them.
 
+Before 0.7.0 the `luch` package carried the file managers' menus itself. A package that splits them out can keep them
+for people who had them: when it replaces such a `luch`, its `%pre` writes the ids of the menus that were there
+(`nautilus`, `dolphin`, one per line) to `/var/lib/luch/menus-before-upgrade`, and luchd installs those for each person
+once at their next login, where the file manager is there and neither `luch-nautilus` nor `luch-dolphin` brings them,
+with a notification saying so.
+
 ## Updates
 
 Once a day luchd asks GitHub which release is the latest; nothing about this computer goes with the question. When a

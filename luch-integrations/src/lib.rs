@@ -97,6 +97,8 @@ pub struct Env {
     pub bin: Option<PathBuf>,
     /// `$XDG_CURRENT_DESKTOP`.
     pub desktop: String,
+    /// The system's state of Luch (`/var/lib/luch`): what its package found when it was upgraded.
+    pub system_state: PathBuf,
 }
 
 fn split_paths(v: Option<OsString>, default: &str) -> Vec<PathBuf> {
@@ -147,6 +149,7 @@ impl Env {
                 .to_vec(),
             lib_dirs: lib_dirs(Path::new("/usr/lib")),
             desktop: std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default(),
+            system_state: PathBuf::from("/var/lib/luch"),
         })
     }
 
@@ -1104,6 +1107,43 @@ pub fn update_installed(env: &Env) -> Vec<(Kind, Result<Next, Refused>)> {
         })
         .map(|k| (k, install(env, k, false)))
         .collect()
+}
+
+/// Written by the package `luch` when it replaces one from before 0.7.0, which carried the file managers' menus itself
+/// (build-aux/altlinux/luch.spec.in, `%pre`): the ids of those it had, one per line.
+pub const MENUS_BEFORE_UPGRADE: &str = "menus-before-upgrade";
+
+/// After an upgrade from a Luch that carried the menus of GNOME Files and Dolphin in its own package: the menus it had
+/// are installed for this person, once, where the file manager is here and no copy is (the packages `luch-nautilus`,
+/// `luch-dolphin` bring them for everyone now). A person who removes one later does not get it back. What was done.
+pub fn restore_menus(env: &Env) -> Vec<(Kind, Result<Next, Refused>)> {
+    let Ok(had) = fs::read_to_string(env.system_state.join(MENUS_BEFORE_UPGRADE)) else {
+        return Vec::new();
+    };
+    let done_file = env.data_home.join("luch/menus-restored");
+    let mut done: Vec<String> = fs::read_to_string(&done_file)
+        .unwrap_or_default()
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    let mut out = Vec::new();
+    for kind in had.lines().filter_map(|l| Kind::parse(l.trim())) {
+        if !matches!(kind, Kind::Nautilus | Kind::Dolphin)
+            || done.iter().any(|d| d == kind.id())
+            || !here(env, kind)
+        {
+            continue;
+        }
+        done.push(kind.id().into());
+        if status(env, kind).installed == Where::Nowhere {
+            out.push((kind, install(env, kind, true)));
+        }
+    }
+    if !done.is_empty() {
+        let _ = write_file(&done_file, (done.join("\n") + "\n").as_bytes(), 0o644);
+    }
+    out
 }
 
 /// Luch's own menu is in the desktop's panel already: GNOME's extension or Plasma's widget is on. The tray icon is

@@ -212,6 +212,76 @@ pub async fn update_copies() -> (Vec<&'static str>, bool) {
     (ids, relogin)
 }
 
+/// After an upgrade from the package that carried the file managers' menus itself: those menus for this person, once
+/// (luch-integrations, `restore_menus`). The notice to show, if anything was done.
+pub async fn restore_menus(ru: bool) -> Option<(Vec<&'static str>, String, String)> {
+    let done =
+        tokio::task::spawn_blocking(|| Env::from_process().map(|e| integ::restore_menus(&e)))
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+    if done.is_empty() {
+        return None;
+    }
+    let ids = done.iter().map(|(k, _)| k.id()).collect();
+    let failed: Vec<&str> = done
+        .iter()
+        .filter_map(|(k, r)| match r {
+            Ok(_) => None,
+            Err(e) => {
+                eprintln!("[luchd] the {} menu is not installed: {e}", k.id());
+                Some(k.package())
+            }
+        })
+        .collect();
+    for (k, r) in &done {
+        if r.is_ok() {
+            eprintln!(
+                "[luchd] the {} menu, once in the luch package, is installed for this person",
+                k.id()
+            );
+        }
+    }
+    let (title, body) = menus_notice(&failed, ru);
+    Some((ids, title, body))
+}
+
+/// The notice after the menus came back: where they are kept now, or the packages to install where they could not.
+pub fn menus_notice(failed: &[&str], ru: bool) -> (String, String) {
+    match (failed.is_empty(), ru) {
+        (true, false) => (
+            "Luch's \"Show on TV\" menu is kept".into(),
+            "The file manager's menu no longer comes with the luch package: it is installed for you now, and in \
+             Luch's Settings, Desktop integration. Close the file manager once to see it."
+                .into(),
+        ),
+        (true, true) => (
+            "Меню «Показать на ТВ» Луча сохранено".into(),
+            "Меню файлового менеджера больше не входит в пакет luch: теперь оно установлено для вас, управлять им \
+             можно в настройках Луча, «Встраивание в рабочий стол». Закройте файловый менеджер один раз, чтобы \
+             оно появилось."
+                .into(),
+        ),
+        (false, false) => (
+            "Luch's \"Show on TV\" menu is gone".into(),
+            format!(
+                "The file manager's menu no longer comes with the luch package: install {}, or the menu in Luch's \
+                 Settings, Desktop integration.",
+                failed.join(", ")
+            ),
+        ),
+        (false, true) => (
+            "Меню «Показать на ТВ» Луча пропало".into(),
+            format!(
+                "Меню файлового менеджера больше не входит в пакет luch: установите {} или меню в настройках Луча, \
+                 «Встраивание в рабочий стол».",
+                failed.join(", ")
+            ),
+        ),
+    }
+}
+
 /// The TVs this screen can be shown on, for the tray: `Devices`' rows that mirror and have a screen, in its order.
 pub fn screen_tvs(devices: &str) -> Vec<tray::Tv> {
     let rows: Vec<Value> = serde_json::from_str(devices).unwrap_or_default();
@@ -350,6 +420,14 @@ mod tests {
         assert_eq!(names, ["Hall", "Kitchen"]);
         assert_eq!(tvs[1].id, "cast:4");
         assert!(screen_tvs("not json").is_empty());
+    }
+
+    #[test]
+    fn the_menus_notice_names_the_packages_where_luch_could_not_install_them() {
+        let (title, body) = menus_notice(&[], false);
+        assert!(title.contains("kept") && body.contains("installed for you"));
+        let (title, body) = menus_notice(&["luch-nautilus"], true);
+        assert!(title.contains("пропало") && body.contains("установите luch-nautilus"));
     }
 
     #[test]
