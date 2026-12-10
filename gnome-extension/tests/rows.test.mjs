@@ -91,3 +91,13 @@ test('the row offers where its own show may move, in luchd\'s order and words, a
     assert.deepEqual(moves(undefined), []);
     assert.deepEqual(moves({move: 'Bedroom TV'}), []);
 });
+
+test('a greyed entry says why in the menu\'s language', () => {
+    const device = {move: [
+        {id: 'dlna:5', label: 'Kitchen TV — cannot show this screen', enabled: false, reason: 'cannot show this screen'},
+        {id: 'x', label: 'Hall TV — something new', enabled: false, reason: 'something new'},
+    ]};
+    const ru = {'cannot show this screen': 'не может показать этот экран'};
+    assert.deepEqual(moves(device, ru).map(m => m.label), ['Kitchen TV — не может показать этот экран', 'Hall TV — something new']);
+    assert.equal(moves(device)[0].label, 'Kitchen TV — cannot show this screen');
+});

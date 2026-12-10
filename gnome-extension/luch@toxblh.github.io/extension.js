@@ -114,6 +114,7 @@ const T = RU ? {
     speakers: 'Колонки',
     sendFile: 'Показать файл…',
     moveTo: 'Перенести на',
+    moveReasons: {"does not play videos": "не играет видео", "cannot show this screen": "не может показать этот экран", "cannot play this sound": "не может играть этот звук"},
     stopCast: 'Убрать файл с экрана ТВ',
     turnOff: 'Выключить ТВ',
     chooseFiles: 'Что показать на ТВ',
@@ -209,6 +210,7 @@ const T = RU ? {
     speakers: 'Speakers',
     sendFile: 'Show a file…',
     moveTo: 'Move to',
+    moveReasons: {},
     stopCast: 'Stop showing the file',
     turnOff: 'Turn the TV off',
     chooseFiles: 'What to show on the TV',
@@ -1119,7 +1121,7 @@ class LuchToggle extends QuickMenuToggle {
                 add(c.label, () => this._proxy.ShowControlAsync(id, c.do, c.by));
             // Then where this computer's own show there may move (PROTOCOL.md 4p): the TVs luchd offers, a greyed
             // one with its reason; luchd says how the move ended in a notification.
-            const moves = Rows.moves(this._devices.get(id));
+            const moves = Rows.moves(this._devices.get(id), T.moveReasons);
             if (moves.length > 0) {
                 row.options.addMenuItem(new PopupMenu.PopupSeparatorMenuItem(T.moveTo));
                 for (const m of moves) {
