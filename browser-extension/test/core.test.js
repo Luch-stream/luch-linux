@@ -381,3 +381,10 @@ test("a row's Move to: luchd's entries in its order and words, a greyed one not 
   assert.deepEqual(c.moveTargets(undefined), []);
   assert.deepEqual(c.moveTargets("Bedroom TV"), []);
 });
+
+test("a greyed Move to entry says why in the popup's language; a reason it has no words for stays luchd's", () => {
+  const move = [{ id: "dlna:5", label: "Kitchen TV — cannot show this screen", enabled: false, reason: "cannot show this screen" }];
+  const ru = { "cannot show this screen": "не может показать этот экран" };
+  assert.equal(c.moveTargets(move, ru)[0].label, "Kitchen TV — не может показать этот экран");
+  assert.equal(c.moveTargets(move)[0].label, "Kitchen TV — cannot show this screen");
+});

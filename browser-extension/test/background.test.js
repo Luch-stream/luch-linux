@@ -19,7 +19,7 @@ const SITE_NAV = { by: "yummyanime", show: "Фрирен", episode: 5, prev: { e
  * background.js with a browser and a native host of its own; `page(msg, frameId)` answers what it sends a frame's
  * content script, `world(frameId, op, args)` what main.js in a frame's page world returns (undefined: not there yet).
  */
-function browser(page, { world = () => [], inFlight = () => {}, tabUrl = "https://ru.yummyani.me/catalog/item/frieren",
+function browser(page, { world = () => [], inFlight = () => {}, answer = () => null, tabUrl = "https://ru.yummyani.me/catalog/item/frieren",
   favIconUrl = "https://ru.yummyani.me/favicon.ico", incognito = false,
   frames = [{ frameId: 0, url: "https://ru.yummyani.me/catalog/item/frieren" }, { frameId: 4, url: KODIK }] } = {}) {
   const on = {};
@@ -30,7 +30,9 @@ function browser(page, { world = () => [], inFlight = () => {}, tabUrl = "https:
     postMessage(m) {
       host.push(JSON.parse(JSON.stringify(m))); // as the browser passes it: JSON
       inFlight(m, fromHost); // what the host says while it has the request, before its answer
-      setImmediate(() => fromHost({ id: m.id, ok: m.op === "receivers" ? [{ id: "tv", name: "TV", model: "", media: true }]
+      const own = answer(m);
+      setImmediate(() => fromHost(own ? Object.assign({ id: m.id }, own) : { id: m.id, ok: m.op === "receivers"
+        ? [{ id: "tv", name: "TV", model: "", media: true }]
         : m.op === "cast" ? "media" : true }));
     },
     onMessage: { addListener: (f) => (fromHost = f) },
@@ -537,10 +539,44 @@ test("the show moves to another TV: the page follows the new one, the old one's 
   const asked = b.host.find((m) => m.op === "move");
   assert.deepEqual([asked.receiver, asked.to], ["tv", "tv2"]);
   await b.settle();
-  assert.deepEqual(told(), [["tv2", "playing"]], "the old TV's stop never reached the page");
+  // Until it is told the cast moved, the page knows it by the old TV: the new one's state comes under that id.
+  assert.deepEqual(told(), [["tv", "playing"]], "the old TV's stop never reached the page");
+  const said = b.toFrames.find((f) => f.msg.luch === "moved");
+  assert.deepEqual([said.msg.from, said.msg.to, said.frameId], ["tv", "tv2", 4]);
   b.event({ event: "state", receiver: "tv2", state: { state: "paused", pos: 120 } });
   b.event({ event: "state", receiver: "tv", state: { state: "playing", pos: 5 } });
   await b.settle();
   assert.deepEqual(told().at(-1), ["tv2", "paused"]);
   assert.equal(told().length, 2, "the old TV is not followed any more");
+});
+
+test("a move made elsewhere (GNOME, luchctl) takes this browser's cast to the new TV; its episodes go there", async () => {
+  const b = browser(site());
+  await casting(b);
+  b.event({ event: "moved", from: "tv", to: "tv2" });
+  await b.settle();
+  assert.deepEqual(b.toFrames.filter((f) => f.msg.luch === "moved").map((f) => [f.msg.from, f.msg.to]), [["tv", "tv2"]]);
+  b.event({ event: "state", receiver: "tv2", state: { state: "playing", pos: 130 } });
+  await b.settle();
+  const last = b.toFrames.filter((f) => f.msg.luch === "state").at(-1).msg;
+  assert.deepEqual([last.receiver, last.state.pos], ["tv2", 130]);
+  // The new TV asks for the next episode: the page that cast it switches it.
+  b.event({ event: "go", receiver: "tv2", to: "next" });
+  await b.settle();
+  assert.ok(b.toFrames.some((f) => f.msg.luch === "go"), "the episode follows the show");
+});
+
+test("a move that did not happen gives another tab's cast on the new TV back, and leaves this one where it was", async () => {
+  const b = browser(site(), { answer: (m) => (m.op === "move" ? { error: "Could not move to Bedroom TV: busy. Still on TV." } : null) });
+  await casting(b);
+  // Another cast of this browser plays on tv2 (another tab's): its states reach it.
+  await b.ask(castMsg("https://cdn.example/other.m3u8", 0, { receiver: "tv2" }), { frameId: 4, url: KODIK, tab: { id: 9 } });
+  const r = await b.ask({ op: "move", receiver: "tv", to: "tv2" });
+  assert.equal(r.ok, false);
+  assert.match(r.error, /Still on TV/);
+  b.event({ event: "state", receiver: "tv2", state: { state: "playing", pos: 7 } });
+  b.event({ event: "state", receiver: "tv", state: { state: "playing", pos: 140 } });
+  await b.settle();
+  const states = b.toFrames.filter((f) => f.msg.luch === "state").map((f) => [f.tabId, f.msg.receiver, f.msg.state.pos]);
+  assert.deepEqual(states.slice(-2), [[9, "tv2", 7], [5, "tv", 140]]);
 });

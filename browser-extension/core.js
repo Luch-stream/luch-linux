@@ -654,11 +654,16 @@
    * Where this computer's own show on a TV may move (PROTOCOL.md 4p; the host's "move" on a receiver's row, luchd's
    * Devices entries): [{id, label, enabled}] in luchd's order with its words, a greyed one's label saying why.
    */
-  function moveTargets(move) {
+  function moveTargets(move, reasons = {}) {
     if (!Array.isArray(move)) return [];
+    const label = (m) => {
+      const said = typeof m.reason === "string" ? reasons[m.reason] : undefined;
+      const suffix = ` \u2014 ${m.reason}`;
+      return said && m.label.endsWith(suffix) ? `${m.label.slice(0, -suffix.length)} \u2014 ${said}` : m.label;
+    };
     return move
       .filter((m) => m && typeof m.id === "string" && m.id && typeof m.label === "string" && m.label)
-      .map((m) => ({ id: m.id, label: m.label, enabled: m.enabled === true }));
+      .map((m) => ({ id: m.id, label: label(m), enabled: m.enabled === true }));
   }
 
   const api = { levelsText, withLevels, moveTargets, whyNoSource, noSourceText, playsDash, youtubeLink, isSegment, mediaElements, chooseVideo, qualityOf, variantLinks, sourcesOf, isSubtitle, kindOf, mimeOf, isPrivateHost, chooseVia, pickSource, castOptions, rememberRate, rateFor, retryVia, refusal, clock,

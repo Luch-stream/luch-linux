@@ -9,13 +9,13 @@ const T = RU
       always: "Ссылки: всегда через этот компьютер", never: "Ссылки: всегда ТВ сам",
       site: "На этом сайте: как для всех", trust: "мой ТВ: можно передавать вход на сайты (cookies)",
       access: "Luch не видит видео на сайтах: ему не дали к ним доступ.", allow: "Разрешить Luch на всех сайтах",
-      moveTo: "Перенести на:", moving: "Переношу…" }
+      moveTo: "Перенести на:", moving: "Переношу…", reasons: {"does not play videos": "не играет видео", "cannot show this screen": "не может показать этот экран", "cannot play this sound": "не может играть этот звук"} }
   : { wait: "Looking for receivers…", none: "No Luch receivers found", cast: "Send this page's video",
       auto: "Links: the TV itself when it can, else through the browser", browser: "Links: always through the browser",
       always: "Links: always through this computer", never: "Links: always the TV itself",
       site: "On this site: as everywhere", trust: "my TV: it may get my site logins (cookies)",
       access: "Luch cannot see the videos on web pages: it has no access to the sites.", allow: "Allow Luch on all sites",
-      moveTo: "Move to:", moving: "Moving…" };
+      moveTo: "Move to:", moving: "Moving…", reasons: {} };
 const $ = (id) => document.getElementById(id);
 const send = (msg) => new Promise((res) => B.runtime.sendMessage(msg, (r) => res(r || { ok: false, error: "no answer" })));
 
@@ -163,7 +163,7 @@ function showReceivers(r) {
     t.append(box, small(T.trust));
     list.appendChild(t);
     // What this computer plays there may go to another TV (PROTOCOL.md 4p): luchd's entries, a greyed one says why.
-    const moves = LuchCore.moveTargets(rec.move);
+    const moves = LuchCore.moveTargets(rec.move, T.reasons);
     if (moves.length) {
       const box = document.createElement("div");
       box.className = "move";
