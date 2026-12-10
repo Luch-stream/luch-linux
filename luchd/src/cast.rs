@@ -161,6 +161,14 @@ impl Server {
         token
     }
 
+    /// Ends the conversion `client` plays (it is sent something else).
+    pub fn end_conv(&self, client: IpAddr) {
+        self.shared
+            .lock()
+            .unwrap()
+            .retain(|_, e| !(matches!(e.item, Item::Conv(_)) && e.client == client));
+    }
+
     pub fn url(&self, host: IpAddr, token: &str, name: &str) -> String {
         format!(
             "http://{}/{token}/{}",

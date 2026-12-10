@@ -2841,6 +2841,10 @@ impl Luch {
                 Err(e) => eprintln!("[luchd] {}: not converted: {e}", p.display()),
             }
         }
+        if !converted {
+            // What it played converted before ends: it plays this now.
+            srv.end_conv(d.address);
+        }
         let kind = msg["t"].as_str().unwrap_or("").to_string();
         let mut m = tv::Media::from_message(&msg).map_err(fdo::Error::NotSupported)?;
         m.fmp4 = converted;
@@ -4677,12 +4681,13 @@ struct Retry {
 /// Numbers the casts that may be retried converted.
 static RETRY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// The local file among a cast's items that `cast::build` sends as media.
 /// What a Cast, AirPlay or DLNA TV plays, as a welcome for the conversion's plan (PROTOCOL.md 4b, "Cast, AirPlay
 /// and DLNA TVs"); None for a speaker or a Miracast sink, which take no file.
 fn tv_welcome(d: &tv::Device) -> Option<Value> {
     let (way, sink) = match &d.control {
         tv::Control::Cast => ("cast", &[][..]),
+        // An AirPlay speaker plays sound as it comes (as the Mac leaves a device without a screen alone).
+        tv::Control::AirPlay(i) if i.speaker(&d.model) => return None,
         tv::Control::AirPlay(_) => ("airplay", &[][..]),
         tv::Control::Dlna { sink, .. } => ("dlna", &sink[..]),
         _ => return None,
@@ -4690,6 +4695,7 @@ fn tv_welcome(d: &tv::Device) -> Option<Value> {
     Some(luch_proto::convert::tv_welcome(way, &d.model, sink))
 }
 
+/// The local file among a cast's items that `cast::build` sends as media.
 fn media_file(items: &[String]) -> Option<std::path::PathBuf> {
     let first = items
         .iter()
