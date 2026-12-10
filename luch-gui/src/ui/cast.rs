@@ -234,14 +234,15 @@ impl Draw<'_> {
     /// "Move to": the other TVs this computer's own show here may go to (PROTOCOL.md 4p), as luchd offers them; one
     /// that cannot take it is greyed out with why. luchd says how the move ended in a notification.
     pub(super) fn moves(&mut self, ui: &mut Ui, r: &Receiver) {
-        if r.moves.is_empty() {
-            return;
-        }
+        // Before the entries: while it moves, the TV it goes to is left out of them, so there may be none.
         if self.model.moving.contains(&r.id) {
             ui.horizontal(|ui| {
                 ui.add(egui::Spinner::new().color(self.p.accent_text));
                 ui.label(self.texts.t("moving"));
             });
+            return;
+        }
+        if r.moves.is_empty() {
             return;
         }
         ui.label(

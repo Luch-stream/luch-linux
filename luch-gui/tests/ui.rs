@@ -506,8 +506,12 @@ fn a_playing_film_moves_to_another_tv() {
     assert!(h.state().sent.is_empty(), "a greyed-out TV takes nothing");
     press(&mut h, "Move to Bedroom: Living room");
     assert_eq!(h.state().sent, [Command::MoveShow("a".into(), "b".into())]);
-    // Until luchd says how it ended, the card says it moves.
+    // Until luchd says how it ended, the card says it moves, even with the TV it goes to left out of the entries.
     h.get_by_label("Moving…");
+    let moves = std::mem::take(&mut h.state_mut().model.receivers[0].moves);
+    h.run_steps(3);
+    h.get_by_label("Moving…");
+    h.state_mut().model.receivers[0].moves = moves;
     h.state_mut()
         .model
         .apply(Event::Moved("a".into()), Instant::now());
