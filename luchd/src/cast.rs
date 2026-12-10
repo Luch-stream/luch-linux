@@ -134,7 +134,10 @@ impl Server {
     /// Makes `item` fetchable by `client`; returns its token. A folder already shared with the client keeps its
     /// token (a live manifest names the same ones every few seconds).
     pub fn share(&self, item: Item, client: IpAddr, mime: &str) -> String {
-        if matches!(item, Item::RelayFolder { .. }) {
+        // A link the converter reads on the loopback keeps its token too: one per link, not per cast.
+        if matches!(item, Item::RelayFolder { .. })
+            || (matches!(item, Item::Relay { .. }) && client.is_loopback())
+        {
             let shared = self.shared.lock().unwrap();
             if let Some((t, _)) = shared
                 .iter()

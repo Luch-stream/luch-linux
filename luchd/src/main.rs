@@ -2844,7 +2844,7 @@ impl Luch {
         let base = cast::build(&items, &o, srv, tv, me).map_err(fdo::Error::InvalidArgs)?;
         // A local file the TV cannot play as it is goes converted (PROTOCOL.md 4b, "What the TV cannot play").
         let file = (base["t"] == "media" && o.sources.is_empty())
-            .then(|| media_file(&items))
+            .then(|| media_file(&items).or_else(|| media_link(&base, srv)))
             .flatten();
         let welcome = self
             .st
@@ -2856,7 +2856,11 @@ impl Luch {
             .unwrap_or(Value::Null);
         let mut msg = base.clone();
         let mut converted = false;
-        if let Some(p) = &file {
+        let link = file.as_ref().is_some_and(|p| conv::link::is(p));
+        if let Some(p) = file
+            .as_ref()
+            .filter(|_| !link || !plays_as_is(&base, &welcome))
+        {
             let began = std::time::Instant::now();
             match convert_media(&base, p, &welcome, None, srv, tv, me, None).await {
                 Ok(Some(m)) => {
@@ -3166,7 +3170,7 @@ impl Luch {
         // As it is, for a DLNA TV that refuses the converted playlist.
         let orig = msg.clone();
         let file = (msg["t"] == "media" && o.sources.is_empty())
-            .then(|| media_file(&items))
+            .then(|| media_file(&items).or_else(|| media_link(&msg, srv)))
             .flatten();
         // What can fail cheaply fails before a conversion is begun.
         tv::Media::from_message(&msg).map_err(fdo::Error::NotSupported)?;
@@ -3192,9 +3196,15 @@ impl Luch {
         m.fmp4 = converted;
         // A DLNA TV is told the playlist under the name its sink gave HLS (x-mpegurl or Apple's).
         if let (true, tv::Control::Dlna { sink, .. }) = (converted, &d.control) {
-            let video = file
-                .as_ref()
-                .is_some_and(|f| !cast::mime_of(&f.to_string_lossy()).starts_with("audio/"));
+            let video = match &file {
+                Some(f) if !conv::link::is(f) => {
+                    !cast::mime_of(&f.to_string_lossy()).starts_with("audio/")
+                }
+                _ => !orig["src"][0]["mime"]
+                    .as_str()
+                    .unwrap_or("")
+                    .starts_with("audio/"),
+            };
             if let Some(name) = tv::dlna::hls_name(sink, video) {
                 // Served under the name it is told, which some TVs compare.
                 srv.set_mime(&m.url, &name);
@@ -5289,6 +5299,46 @@ fn tv_welcome(d: &tv::Device) -> Option<Value> {
         _ => return None,
     };
     Some(luch_proto::convert::tv_welcome(way, &d.model, sink))
+}
+
+/// A file `media` (built by `cast::build`) has luchd relay to the TV (a link via the sender, not a playlist): the
+/// converter's path to it, read through the same relay on the loopback (its headers, cookies and browser gateway
+/// kept; conv::link).
+fn media_link(media: &Value, srv: &cast::Server) -> Option<std::path::PathBuf> {
+    if media["via"] != "sender" {
+        return None;
+    }
+    let src = media["src"].get(0)?;
+    let mime = src["mime"].as_str().unwrap_or("");
+    let url = src["url"].as_str()?;
+    let item = srv.item_of(url)?;
+    let cast::Item::Relay { url: origin, .. } = &item else {
+        return None;
+    };
+    let named = origin
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let playlist = ["mpegurl", "dash+xml"].iter().any(|m| mime.contains(m))
+        || [".m3u8", ".m3u", ".mpd"].iter().any(|e| named.ends_with(e));
+    if playlist {
+        return None;
+    }
+    let me = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+    let t = srv.share(item, me, mime);
+    Some(conv::link::path(&srv.url(me, &t, "media")))
+}
+
+/// Whether a Luch receiver is sent the link `media` names as it is, unread here first: its type is one the receiver
+/// says it plays. One that then finds it cannot decode it gets it converted (retry_converted); reading every link
+/// first would ask its origin once more, with the page's cookies, for each cast.
+fn plays_as_is(media: &Value, welcome: &Value) -> bool {
+    let mime = media["src"][0]["mime"].as_str().unwrap_or("");
+    !mime.is_empty()
+        && welcome["media_types"]
+            .as_array()
+            .is_some_and(|t| t.iter().any(|m| m == mime))
 }
 
 /// The local file among a cast's items that `cast::build` sends as media.
@@ -9918,6 +9968,68 @@ mod tests {
             .unwrap();
         let (id, reason): (String, String) = msg.body().deserialize().unwrap();
         assert_eq!((id.as_str(), reason.as_str()), ("tv", "portal: refused"));
+    }
+
+    /// A link luchd relays to the TV (not a playlist) that the TV cannot play goes converted like a local file, read
+    /// through the same relay on the loopback (PROTOCOL.md 4b); a relayed playlist, or a local file's link, is not
+    /// such a link.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_relayed_link_the_tv_cannot_play_goes_converted() {
+        let lo = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        let srv = cast::Server::serve(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap())
+            .unwrap();
+        let clip =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/media/clip-dts.mkv");
+        // The origin: a site's file (here one of ours), relayed to the TV with its headers.
+        let o = srv.share(cast::Item::File(clip.clone()), lo, "video/x-matroska");
+        let relay = cast::Item::Relay {
+            url: srv.url(lo, &o, "clip.mkv"),
+            headers: vec![("Referer".into(), "http://site/".into())],
+            through: None,
+        };
+        let t = srv.share(relay, lo, "video/x-matroska");
+        let media = |mime: &str, url: String| json!({"t": "media", "via": "sender", "src": [{"url": url, "mime": mime}], "title": "clip"});
+        let base = media("video/x-matroska", srv.url(lo, &t, "clip.mkv"));
+        let path = media_link(&base, &srv).expect("a relayed file");
+        let welcome = json!({"media_types": ["video/mp4", "application/vnd.apple.mpegurl"],
+          "hw": {"display": {"current": "1920x1080@60"}, "play": {"v": 1,
+            "video": {"video/avc": {"decoder": "a", "hw": true, "max": "1920x1080", "max_fps": 60,
+                      "fps": {"1080": 60, "720": 60, "480": 60}}},
+            "audio": {"audio/mp4a-latm": {"by": "decoder"}}}}});
+        let m = convert_media(&base, &path, &welcome, None, &srv, lo, lo, None)
+            .await
+            .unwrap()
+            .expect("converted");
+        assert_eq!(m["src"][0]["mime"], "application/vnd.apple.mpegurl");
+        let list = m["src"][0]["url"].as_str().unwrap().to_string();
+        let piece = list.replace("index.m3u8", "1.m4s");
+        let r = reqwest::get(&piece).await.unwrap();
+        assert_eq!(r.status(), 200);
+        assert!(!r.bytes().await.unwrap().is_empty());
+        // A Luch receiver that lists the link's type is sent it as is (a cannot_decode converts it later).
+        assert!(plays_as_is(
+            &base,
+            &json!({"media_types": ["video/x-matroska"]})
+        ));
+        assert!(!plays_as_is(&base, &welcome));
+        // Not such a link: a relayed playlist (by its type or its name), a local file's link.
+        let named = srv.share(
+            cast::Item::Relay {
+                url: "http://site/live/index.m3u8?s=1".into(),
+                headers: Vec::new(),
+                through: None,
+            },
+            lo,
+            "",
+        );
+        assert!(media_link(&media("", srv.url(lo, &named, "index.m3u8")), &srv).is_none());
+        let hls = media("application/vnd.apple.mpegurl", srv.url(lo, &t, "x.m3u8"));
+        assert!(media_link(&hls, &srv).is_none());
+        assert!(media_link(
+            &media("video/x-matroska", srv.url(lo, &o, "clip.mkv")),
+            &srv
+        )
+        .is_none());
     }
 
     /// A TV that finds out while playing that it cannot decode a file (media_state error, cannot_decode) gets it
