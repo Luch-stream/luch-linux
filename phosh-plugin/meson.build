@@ -13,7 +13,7 @@ gnome = import('gnome')
 glib_dep = dependency('glib-2.0', version: '>= 2.70')
 gio_dep = dependency('gio-unix-2.0', version: '>= 2.70')
 gmodule_dep = dependency('gmodule-2.0', version: '>= 2.70')
-json_dep = dependency('json-glib-1.0')
+json_dep = dependency('json-glib-1.0', version: '>= 1.6')
 gtk_dep = dependency('gtk+-3.0', version: '>= 3.24')
 
 add_project_arguments(

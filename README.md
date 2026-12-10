@@ -227,7 +227,7 @@ meson). Then turn it on in *Mobile Settings → Quick Settings* (`phosh-mobile-s
 the show, or shows the screen on the TV shown last (else the first Luch receiver, else the first TV that mirrors) the
 first way the phone can capture; the arrow or a long press lists the TVs, each with **Show**, **Play sound** or
 **Stop**, and **Open Luch** for the rest. A TV that asks for its code opens Luch's window to type it. With luchd not
-running, a tap starts it. The tile and the GNOME one decide alike: both are tested against
+running, a tap starts it. On the lock screen the tile only stops a show. The tile and the GNOME one decide alike: both are tested against
 `phosh-plugin/tests/tile-cases.json`.
 
 **Terminal:**

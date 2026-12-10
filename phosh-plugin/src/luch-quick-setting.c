@@ -36,7 +36,7 @@ typedef struct {
   GPtrArray       *rows;
   GStrv            sources;
   char            *last_id;
-  char            *note;
+  GHashTable      *steps; /* id -> MirrorProgress' words while that show is on its way */
   guint            serial;
   const LuchWords *w;
 } State;
@@ -58,7 +58,7 @@ state_free (State *s)
   g_clear_pointer (&s->rows, g_ptr_array_unref);
   g_clear_pointer (&s->sources, g_strfreev);
   g_free (s->last_id);
-  g_free (s->note);
+  g_clear_pointer (&s->steps, g_hash_table_unref);
   g_free (s);
 }
 
@@ -179,11 +179,13 @@ call_new (State *s, const char *id)
   c->id = g_strdup (id);
   for (guint i = 0; s->rows && i < s->rows->len; i++) {
     LuchRow *r = g_ptr_array_index (s->rows, i);
-    if (g_strcmp0 (r->id, id) == 0)
+    if (g_strcmp0 (r->id, id) == 0) {
       c->name = g_strdup (r->name);
+      break;
+    }
   }
   if (c->name == NULL)
-    c->name = g_strdup (id);
+    c->name = g_strdup (s->w->title);
   return c;
 }
 
@@ -210,7 +212,9 @@ on_called (GObject *source, GAsyncResult *res, gpointer data)
     g_autofree char *reason = luch_reason (err->message);
     g_autofree char *title = g_strdup_printf (s->w->failed, c->name);
 
-    if (luch_asks_for_pairing (reason)) {
+    if (luch_was_cancelled (reason)) {
+      /* The person closed the screen picker: nothing to tell them. */
+    } else if (luch_asks_for_pairing (reason)) {
       notify (s, title, s->w->pair_in_app);
       open_app ();
     } else {
@@ -223,15 +227,34 @@ on_called (GObject *source, GAsyncResult *res, gpointer data)
 static void
 call_luchd (State *s, const char *method, GVariant *args, int timeout, const char *id)
 {
-  if (s->proxy == NULL)
+  if (s->proxy == NULL) {
+    if (args)
+      g_variant_unref (g_variant_ref_sink (args));
     return;
+  }
   g_dbus_proxy_call (s->proxy, method, args, G_DBUS_CALL_FLAGS_NO_AUTO_START, timeout, s->cancel, on_called,
                      call_new (s, id));
+}
+
+/*
+ * On the lock screen Phosh keeps the tiles but forbids their pages (can-show-status FALSE): there a show can be
+ * stopped, nothing else; whoever holds a locked phone must not put its screen on a TV.
+ */
+static gboolean
+locked (State *s)
+{
+  gboolean can = TRUE;
+
+  if (g_object_class_find_property (G_OBJECT_GET_CLASS (s->self), "can-show-status"))
+    g_object_get (s->self, "can-show-status", &can, NULL);
+  return !can;
 }
 
 static void
 act (State *s, LuchAction *a)
 {
+  if (locked (s) && a->what != LUCH_DO_STOP)
+    return;
   switch (a->what) {
   case LUCH_DO_START_DAEMON:
     start_daemon (s);
@@ -280,6 +303,31 @@ refresh_free (Refresh *r)
   g_free (r);
 }
 
+/* A step outlives no show: a show stopped on its way sends no last step. The rows carry their own. */
+static void
+forget_ended_steps (State *s)
+{
+  GHashTableIter iter;
+  gpointer id;
+
+  g_hash_table_iter_init (&iter, s->steps);
+  while (g_hash_table_iter_next (&iter, &id, NULL)) {
+    gboolean on = FALSE;
+    for (guint i = 0; s->rows && i < s->rows->len; i++) {
+      LuchRow *r = g_ptr_array_index (s->rows, i);
+      if (r->mirroring && g_str_equal (r->id, id))
+        on = TRUE;
+    }
+    if (!on)
+      g_hash_table_iter_remove (&iter);
+  }
+  for (guint i = 0; s->rows && i < s->rows->len; i++) {
+    LuchRow *r = g_ptr_array_index (s->rows, i);
+    g_free (r->step);
+    r->step = g_strdup (g_hash_table_lookup (s->steps, r->id));
+  }
+}
+
 static void
 on_sources (GObject *source, GAsyncResult *res, gpointer data)
 {
@@ -300,8 +348,7 @@ on_sources (GObject *source, GAsyncResult *res, gpointer data)
     /* An older luchd has no Sources: every way is tried. */
     if (ret && g_variant_is_of_type (ret, G_VARIANT_TYPE ("(as)")))
       g_variant_get (ret, "(^as)", &s->sources);
-    if (luch_rows_mirroring (s->rows))
-      g_clear_pointer (&s->note, g_free);
+    forget_ended_steps (s);
     render (s);
   }
   refresh_free (r);
@@ -357,6 +404,7 @@ refresh (State *s)
 
   s->serial++;
   if (!daemon_running (s)) {
+    g_hash_table_remove_all (s->steps);
     g_clear_pointer (&s->rows, g_ptr_array_unref);
     s->rows = g_ptr_array_new_with_free_func ((GDestroyNotify) luch_row_free);
     render (s);
@@ -369,10 +417,19 @@ refresh (State *s)
 }
 
 static void
-set_note (State *s, const char *note)
+set_step (State *s, const char *id, const char *say)
 {
-  g_free (s->note);
-  s->note = g_strdup (note);
+  if (say)
+    g_hash_table_insert (s->steps, g_strdup (id), g_strdup (say));
+  else
+    g_hash_table_remove (s->steps, id);
+  for (guint i = 0; s->rows && i < s->rows->len; i++) {
+    LuchRow *r = g_ptr_array_index (s->rows, i);
+    if (g_str_equal (r->id, id)) {
+      g_free (r->step);
+      r->step = g_strdup (say);
+    }
+  }
   render (s);
 }
 
@@ -384,20 +441,21 @@ on_luchd_signal (GDBusProxy *proxy, const char *sender, const char *signal, GVar
   if (g_str_equal (signal, "ReceiversChanged") || g_str_equal (signal, "LevelsChanged")) {
     refresh (s);
   } else if (g_str_equal (signal, "MirrorProgress") && g_variant_is_of_type (params, G_VARIANT_TYPE ("(ss)"))) {
-    const char *json;
+    const char *id, *json;
     g_autoptr (JsonParser) parser = json_parser_new ();
     JsonNode *root;
 
-    g_variant_get (params, "(&s&s)", NULL, &json);
+    g_variant_get (params, "(&s&s)", &id, &json);
     if (!json_parser_load_from_data (parser, json, -1, NULL))
       return;
     root = json_parser_get_root (parser);
     if (root && JSON_NODE_HOLDS_OBJECT (root)) {
       JsonObject *o = json_node_get_object (root);
-      const char *step = json_object_get_string_member_with_default (o, "step", "");
+      const char *step = json_object_get_string_member_with_default (o, "step", NULL);
       const char *say = json_object_get_string_member_with_default (o, "say", NULL);
+      gboolean done = g_strcmp0 (step, "on") == 0 || g_strcmp0 (step, "failed") == 0;
 
-      set_note (s, g_str_equal (step, "on") || g_str_equal (step, "failed") ? NULL : say);
+      set_step (s, id, done ? NULL : say);
     }
   } else if (g_str_equal (signal, "MirrorFailed") && g_variant_is_of_type (params, G_VARIANT_TYPE ("(ss)"))) {
     const char *id, *reason;
@@ -409,7 +467,7 @@ on_luchd_signal (GDBusProxy *proxy, const char *sender, const char *signal, GVar
     title = g_strdup_printf (s->w->failed, c->name);
     notify (s, title, reason);
     call_free (c);
-    set_note (s, NULL);
+    set_step (s, id, NULL);
   }
 }
 
@@ -467,20 +525,22 @@ row_widget (State *s, const LuchRow *r)
   GtkWidget *texts = gtk_box_new (GTK_ORIENTATION_VERTICAL, 2);
   GtkWidget *name = gtk_label_new (r->name);
   g_autofree char *line = luch_row_subtitle (r, s->w);
-  GtkWidget *sub = gtk_label_new (line);
   GtkWidget *button = gtk_button_new_with_label (luch_row_button (r, (const char *const *) s->sources, s->w));
   GtkWidget *row = gtk_list_box_row_new ();
 
   g_object_set (box, "margin", 6, NULL);
   gtk_label_set_xalign (GTK_LABEL (name), 0);
   gtk_label_set_ellipsize (GTK_LABEL (name), PANGO_ELLIPSIZE_END);
-  gtk_label_set_xalign (GTK_LABEL (sub), 0);
-  gtk_label_set_ellipsize (GTK_LABEL (sub), PANGO_ELLIPSIZE_END);
-  gtk_style_context_add_class (gtk_widget_get_style_context (sub), "dim-label");
   gtk_widget_set_hexpand (texts, TRUE);
   gtk_box_pack_start (GTK_BOX (texts), name, FALSE, FALSE, 0);
-  if (line[0])
+  if (line[0]) {
+    GtkWidget *sub = gtk_label_new (line);
+
+    gtk_label_set_xalign (GTK_LABEL (sub), 0);
+    gtk_label_set_ellipsize (GTK_LABEL (sub), PANGO_ELLIPSIZE_END);
+    gtk_style_context_add_class (gtk_widget_get_style_context (sub), "dim-label");
     gtk_box_pack_start (GTK_BOX (texts), sub, FALSE, FALSE, 0);
+  }
   gtk_widget_set_valign (button, GTK_ALIGN_CENTER);
   if (r->mirroring)
     gtk_style_context_add_class (gtk_widget_get_style_context (button), "destructive-action");
@@ -499,7 +559,7 @@ render (State *s)
 {
   gboolean daemon = daemon_running (s);
   gboolean on = luch_rows_mirroring (s->rows);
-  g_autofree char *label = luch_tile_label (s->rows, daemon, s->note, s->w);
+  g_autofree char *label = luch_tile_label (s->rows, daemon, NULL, s->w);
   GValue active = G_VALUE_INIT;
   g_autoptr (GList) old = gtk_container_get_children (GTK_CONTAINER (s->list));
 
@@ -531,6 +591,9 @@ on_empty_button (GtkButton *button, gpointer data)
 {
   State *s = state_of (data);
 
+  if (locked (s))
+    return;
+
   if (!daemon_running (s))
     start_daemon (s);
   else
@@ -540,7 +603,8 @@ on_empty_button (GtkButton *button, gpointer data)
 static void
 on_open_app (GtkButton *button, gpointer data)
 {
-  open_app ();
+  if (!locked (state_of (data)))
+    open_app ();
 }
 
 static void
@@ -556,7 +620,8 @@ on_clicked (GtkWidget *self, gpointer data)
 static void
 on_long_pressed (GtkWidget *self, gpointer data)
 {
-  g_signal_emit_by_name (self, "show-status");
+  if (!locked (state_of (self)))
+    g_signal_emit_by_name (self, "show-status");
 }
 
 /* The list opened: look again (mDNS, SSDP, the TVs' volume and battery), as the GNOME menu does when it opens. */
@@ -608,7 +673,7 @@ build_page (State *s)
 
   gtk_widget_set_hexpand (footer, TRUE);
   gtk_widget_set_focus_on_click (footer, FALSE);
-  g_signal_connect (footer, "clicked", G_CALLBACK (on_open_app), NULL);
+  g_signal_connect (footer, "clicked", G_CALLBACK (on_open_app), s->self);
   gtk_widget_show (footer);
 
   set_string (page, "title", s->w->header);
@@ -629,6 +694,7 @@ luch_quick_setting_constructed (GObject *object)
   s->w = luch_words_for ((const char *const *) g_get_language_names ());
   s->cancel = g_cancellable_new ();
   s->rows = g_ptr_array_new_with_free_func ((GDestroyNotify) luch_row_free);
+  s->steps = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, g_free);
   g_object_set_qdata_full (object, state_quark, s, (GDestroyNotify) state_free);
 
   if (gdk_screen_get_default ())
@@ -702,7 +768,10 @@ luch_quick_setting_get_type (void)
     return type;
   state_quark = g_quark_from_static_string ("luch-quick-setting-state");
   parent = phosh_type ("PhoshQuickSetting", "phosh_quick_setting_get_type");
-  if (parent == G_TYPE_INVALID)
+  /* The tile's icon and page are Phosh's too: without any of them there is no tile. */
+  if (parent == G_TYPE_INVALID ||
+      phosh_type ("PhoshStatusIcon", "phosh_status_icon_get_type") == G_TYPE_INVALID ||
+      phosh_type ("PhoshStatusPage", "phosh_status_page_get_type") == G_TYPE_INVALID)
     return G_TYPE_INVALID;
   /* Already made, by an earlier load of this module in this process. */
   type = g_type_from_name ("LuchQuickSetting");

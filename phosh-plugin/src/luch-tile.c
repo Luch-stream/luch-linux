@@ -71,6 +71,7 @@ luch_row_free (LuchRow *row)
   g_free (row->name);
   g_free (row->model);
   g_free (row->levels);
+  g_free (row->step);
   g_free (row);
 }
 
@@ -314,7 +315,7 @@ luch_tile_label (GPtrArray *rows, gboolean daemon, const char *note, const LuchW
   for (guint i = 0; i < n; i++) {
     LuchRow *r = g_ptr_array_index (rows, i);
     if (r->mirroring)
-      return g_strdup (r->name);
+      return r->step ? g_strdup_printf ("%s \u00b7 %s", r->name, r->step) : g_strdup (r->name);
   }
   if (!daemon)
     return g_strdup (w->no_daemon);
@@ -338,7 +339,7 @@ luch_row_subtitle (const LuchRow *row, const LuchWords *w)
   else if (!row->screen)
     g_ptr_array_add (parts, (gpointer) w->speaker);
   if (row->mirroring)
-    g_ptr_array_add (parts, (gpointer) w->mirroring_now);
+    g_ptr_array_add (parts, row->step ? row->step : (gpointer) w->mirroring_now);
   if (row->levels)
     g_ptr_array_add (parts, row->levels);
   g_ptr_array_add (parts, NULL);
@@ -358,6 +359,12 @@ luch_row_button (const LuchRow *row, const char *const *usable, const LuchWords 
   if (source == NULL)
     return w->open;
   return g_str_equal (source, "audio") ? w->sound : w->show;
+}
+
+gboolean
+luch_was_cancelled (const char *reason)
+{
+  return reason && g_regex_match_simple ("portal.*cancel|cancelled by the user", reason, G_REGEX_CASELESS, 0);
 }
 
 gboolean

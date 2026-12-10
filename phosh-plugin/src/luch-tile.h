@@ -24,6 +24,7 @@ typedef struct {
   gboolean  airplay;
   gboolean  miracast;
   char     *levels;      /* Devices' levels.text, NULL when unknown */
+  char     *step;        /* a show on its way: MirrorProgress' words (set by the caller), NULL otherwise */
 } LuchRow;
 
 void       luch_row_free (LuchRow *row);
@@ -99,7 +100,10 @@ typedef struct {
 /* Russian when the first language of `langs` (g_get_language_names()) that is English or Russian is Russian. */
 const LuchWords *luch_words_for (const char *const *langs);
 
-/* The tile's line under its icon. `note`: what is happening now (a step, a failure), shown when nothing is shown. */
+/*
+ * The tile's line under its icon: the TV shown (and its step while the show is on its way), else `note` (what is
+ * happening now), else the only TV's name or how many there are.
+ */
 char      *luch_tile_label (GPtrArray *rows, gboolean daemon, const char *note, const LuchWords *w);
 
 /* A row's line under its name: its model, "mirroring", its volume and battery. */
@@ -107,6 +111,9 @@ char      *luch_row_subtitle (const LuchRow *row, const LuchWords *w);
 
 /* The button of a row: Show, Sound, Stop, or Open (a TV for files only, in Luch's window). */
 const char *luch_row_button (const LuchRow *row, const char *const *usable, const LuchWords *w);
+
+/* The person closed the screen picker: nothing to tell them (the GNOME extension's "cancelled" kind). */
+gboolean   luch_was_cancelled (const char *reason);
 
 /* luchd's refusal while a TV waits for the code on its screen. */
 gboolean   luch_asks_for_pairing (const char *reason);

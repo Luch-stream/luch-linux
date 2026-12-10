@@ -200,6 +200,11 @@ luchd_call (GDBusConnection *c, const char *sender, const char *path, const char
       g_dbus_method_invocation_return_dbus_error (inv, "org.freedesktop.DBus.Error.Failed", "bad TV refused");
       return;
     }
+    if (g_str_equal (id, "cancel")) {
+      g_dbus_method_invocation_return_dbus_error (inv, "org.freedesktop.DBus.Error.Failed",
+                                                  "portal: Portal request didn't succeed: Cancelled");
+      return;
+    }
     if (g_str_equal (id, "pair")) {
       g_dbus_method_invocation_return_dbus_error (inv, "org.freedesktop.DBus.Error.AccessDenied",
                                                   "Pair TV asks for pairing: type the code it shows (`luchctl pair pair`)");
@@ -442,6 +447,7 @@ main (int argc, char **argv)
   gtk_container_add (GTK_CONTAINER (window), tile);
   gtk_widget_show_all (window);
   g_signal_connect (tile, "show-status", G_CALLBACK (on_show_status), NULL);
+  g_object_set (tile, "can-show-status", TRUE, NULL);
 
   g_object_get (tile, "status-icon", &icon, "status-page", &page, NULL);
   g_assert_true (G_TYPE_CHECK_INSTANCE_TYPE (icon, phosh_status_icon_get_type ()));
@@ -506,11 +512,46 @@ main (int argc, char **argv)
   WAIT (calls_have, "StopMirror cast:abc\n");
   WAIT (active_is, GINT_TO_POINTER (FALSE));
 
-  g_test_message ("a show on its way says its step, then the count again");
+  g_test_message ("a show on its way (luchd lists it as mirroring) says its step, then the TV alone");
+  tv ("tv1")->mirroring = TRUE;
+  emit ("ReceiversChanged", NULL);
+  WAIT_INFO ("Living room");
   emit ("MirrorProgress", g_variant_new ("(ss)", "tv1", "{\"step\":\"allow\",\"say\":\"Waiting for Allow on the TV\"}"));
-  WAIT_INFO ("Waiting for Allow on the TV");
+  WAIT_INFO ("Living room \u00b7 Waiting for Allow on the TV");
   emit ("MirrorProgress", g_variant_new ("(ss)", "tv1", "{\"step\":\"on\",\"say\":\"On\"}"));
+  WAIT_INFO ("Living room");
+  g_test_message ("a step left by a show stopped on its way is forgotten");
+  emit ("MirrorProgress", g_variant_new ("(ss)", "tv1", "{\"step\":\"asking\",\"say\":\"Asking the TV\u2026\"}"));
+  WAIT_INFO ("Living room \u00b7 Asking the TV\u2026");
+  tv ("tv1")->mirroring = FALSE;
+  emit ("ReceiversChanged", NULL);
   WAIT_INFO ("2 receivers");
+  tv ("tv1")->mirroring = TRUE;
+  emit ("ReceiversChanged", NULL);
+  WAIT_INFO ("Living room");
+  tv ("tv1")->mirroring = FALSE;
+  emit ("ReceiversChanged", NULL);
+  WAIT_INFO ("2 receivers");
+
+  g_test_message ("on the lock screen: no list, no show; a show can be stopped");
+  g_string_truncate (calls, 0);
+  g_object_set (tile, "can-show-status", FALSE, NULL);
+  g_signal_emit_by_name (tile, "clicked");
+  g_signal_emit_by_name (tile, "long-pressed");
+  click_row (0);
+  for (int i = 0; i < 300; i++) {
+    g_main_context_iteration (NULL, FALSE);
+    g_usleep (1000);
+  }
+  g_assert_cmpstr (calls->str, ==, "");
+  g_assert_cmpint (show_status_count, ==, 0);
+  tv ("tv1")->mirroring = TRUE;
+  emit ("ReceiversChanged", NULL);
+  WAIT (active_is, GINT_TO_POINTER (TRUE));
+  g_signal_emit_by_name (tile, "clicked");
+  WAIT (calls_have, "StopMirror tv1\n");
+  WAIT (active_is, GINT_TO_POINTER (FALSE));
+  g_object_set (tile, "can-show-status", TRUE, NULL);
 
   g_test_message ("a show that failed later, and a refusal, are told");
   emit ("MirrorFailed", g_variant_new ("(ss)", "tv1", "the portal refused"));
@@ -521,11 +562,23 @@ main (int argc, char **argv)
   click_row (2);
   WAIT (notes_have, "Broken TV: didn’t work|bad TV refused\n");
 
-  g_test_message ("a TV that asks for its code: Luch's window, which asks for it");
-  add_tv ("pair", "Pair TV");
+  g_test_message ("the screen picker closed by the person: nothing told");
+  add_tv ("cancel", "Cancel TV");
   emit ("ReceiversChanged", NULL);
   WAIT_INFO ("4 receivers");
   click_row (3);
+  WAIT (calls_have, "Mirror cancel monitor\n");
+  for (int i = 0; i < 300; i++) {
+    g_main_context_iteration (NULL, FALSE);
+    g_usleep (1000);
+  }
+  g_assert_null (strstr (notes->str, "Cancel TV"));
+
+  g_test_message ("a TV that asks for its code: Luch's window, which asks for it");
+  add_tv ("pair", "Pair TV");
+  emit ("ReceiversChanged", NULL);
+  WAIT_INFO ("5 receivers");
+  click_row (4);
   WAIT (file_exists, gui_marker);
   WAIT (notes_have, "Pair TV: didn’t work|Type the code the TV shows in Luch’s window\n");
 

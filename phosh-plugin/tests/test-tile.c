@@ -241,6 +241,47 @@ test_refusals (void)
   g_assert_false (luch_asks_for_pairing ("Living room TV refused the connection"));
 }
 
+/* A show on its way: its step on the tile and in its row; then the TV alone again. */
+static void
+test_steps (void)
+{
+  const LuchWords *w = luch_words_for (EN);
+  g_autoptr (GPtrArray) rows = one_row ("tv1", TRUE, NULL);
+  LuchRow *row = g_ptr_array_index (rows, 0);
+  g_autofree char *label = NULL, *sub = NULL, *plain = NULL;
+
+  row->step = g_strdup ("Waiting for Allow on the TV");
+  label = luch_tile_label (rows, TRUE, NULL, w);
+  sub = luch_row_subtitle (row, w);
+  g_assert_cmpstr (label, ==, "Living room \u00b7 Waiting for Allow on the TV");
+  g_assert_cmpstr (sub, ==, "MoGo 4 \u00b7 Waiting for Allow on the TV");
+  g_clear_pointer (&row->step, g_free);
+  plain = luch_tile_label (rows, TRUE, NULL, w);
+  g_assert_cmpstr (plain, ==, "Living room");
+}
+
+/* The person closed the screen picker: nothing to tell, as GNOME (gnome-extension/tests/problems.json). */
+static void
+test_cancelled_as_gnome (void)
+{
+  g_autoptr (JsonParser) parser = json_parser_new ();
+  JsonArray *all;
+  guint cancelled = 0;
+
+  g_assert_true (json_parser_load_from_file (parser, PROBLEMS, NULL));
+  all = json_node_get_array (json_parser_get_root (parser));
+  for (guint i = 0; i < json_array_get_length (all); i++) {
+    JsonArray *one = json_array_get_array_element (all, i);
+    const char *text = json_array_get_string_element (one, 0);
+    gboolean is = g_str_equal (json_array_get_string_element (one, 1), "cancelled");
+
+    cancelled += is;
+    g_assert_cmpint (luch_was_cancelled (text), ==, is);
+  }
+  g_assert_cmpuint (cancelled, >=, 1);
+  g_assert_true (luch_was_cancelled ("Screen sharing was CANCELLED BY THE USER"));
+}
+
 static void
 test_bad_devices_json (void)
 {
@@ -266,5 +307,7 @@ main (int argc, char **argv)
   g_test_add_func ("/luch/tile/words", test_words);
   g_test_add_func ("/luch/tile/refusals", test_refusals);
   g_test_add_func ("/luch/tile/bad-devices-json", test_bad_devices_json);
+  g_test_add_func ("/luch/tile/steps", test_steps);
+  g_test_add_func ("/luch/tile/cancelled-as-gnome", test_cancelled_as_gnome);
   return g_test_run ();
 }

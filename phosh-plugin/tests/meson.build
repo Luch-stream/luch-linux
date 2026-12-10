@@ -5,7 +5,10 @@ test_env.set('LC_ALL', 'C.UTF-8')
 test_tile = executable(
   'test-tile',
   'test-tile.c',
-  c_args: ['-DTILE_CASES="@0@"'.format(meson.current_source_dir() / 'tile-cases.json')],
+  c_args: [
+    '-DTILE_CASES="@0@"'.format(meson.current_source_dir() / 'tile-cases.json'),
+    '-DPROBLEMS="@0@"'.format(meson.current_source_dir() / '../../gnome-extension/tests/problems.json'),
+  ],
   link_with: tile_lib,
   include_directories: include_directories('../src'),
   dependencies: [glib_dep, json_dep],
