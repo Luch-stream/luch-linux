@@ -1,6 +1,6 @@
 //! Luch in the desktops (luch-integrations): the tray icon's switch, what `Integrations` tells, installing and removing
 //! for this person, the copies brought up to date when Luch was, and Phosh's tile through PackageKit, which asks for
-//! the password itself.
+//! the password itself. Also the services the tray's menu switches: the start at login, and the receiver on Quit.
 
 use std::time::Duration;
 
@@ -27,6 +27,65 @@ pub fn save_tray_choice(choice: tray::Choice) -> std::io::Result<()> {
         crate::config_dir()?.join(TRAY),
         format!("{}\n", choice.as_str()),
     )
+}
+
+const SERVICE: &str = "luchd.service";
+/// This computer as a receiver ("Receive on this computer").
+const RECEIVER: &str = "luch-recv.service";
+/// Left while the person has the start at login switched off: install.sh, which an update runs, leaves it off.
+const NO_AUTOSTART: &str = "no-autostart";
+
+async fn systemctl(args: &[&str]) -> std::io::Result<std::process::Output> {
+    tokio::process::Command::new("systemctl")
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await
+}
+
+/// Whether luchd starts at login; None where this person cannot switch that: no systemd unit, or one switched on for
+/// everyone (a package's preset), which `disable --user` leaves on.
+pub async fn autostart() -> Option<bool> {
+    let said = |o: std::process::Output| String::from_utf8_lossy(&o.stdout).trim().to_string();
+    let user = said(systemctl(&["--user", "is-enabled", SERVICE]).await.ok()?);
+    let global = said(systemctl(&["--global", "is-enabled", SERVICE]).await.ok()?);
+    autostart_state(&user, &global)
+}
+
+/// What `systemctl is-enabled` says of the person's unit and of everyone's.
+fn autostart_state(user: &str, global: &str) -> Option<bool> {
+    match user {
+        _ if global == "enabled" => None,
+        "enabled" => Some(true),
+        "disabled" => Some(false),
+        _ => None,
+    }
+}
+
+pub async fn set_autostart(on: bool) -> Result<(), String> {
+    let verb = if on { "enable" } else { "disable" };
+    let done = systemctl(&["--user", verb, SERVICE])
+        .await
+        .map_err(|e| format!("systemctl: {e}"))?;
+    if !done.status.success() {
+        return Err(String::from_utf8_lossy(&done.stderr).trim().into());
+    }
+    let note = crate::config_dir()
+        .map_err(|e| e.to_string())?
+        .join(NO_AUTOSTART);
+    match on {
+        true => match std::fs::remove_file(note) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+            _ => Ok(()),
+        },
+        false => std::fs::write(note, "").map_err(|e| e.to_string()),
+    }
+}
+
+/// Stops receiving on this computer for now (Quit): switched on, it is back with the next start.
+pub async fn stop_receiver() {
+    // Nothing to tell: without systemd or the unit there is no receiver service to stop.
+    let _ = systemctl(&["--user", "stop", RECEIVER]).await;
 }
 
 fn desktop() -> String {
@@ -404,6 +463,16 @@ fn pick(ids: Vec<String>, name: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_start_at_login_is_offered_only_where_the_person_can_switch_it() {
+        use super::autostart_state as state;
+        assert_eq!(state("enabled", "not-found"), Some(true));
+        assert_eq!(state("disabled", "disabled"), Some(false));
+        assert_eq!(state("enabled", "enabled"), None, "on for everyone");
+        assert_eq!(state("not-found", "not-found"), None, "no unit");
+        assert_eq!(state("masked", "disabled"), None);
+    }
+
     use super::*;
 
     #[test]

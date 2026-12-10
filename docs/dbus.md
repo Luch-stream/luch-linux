@@ -1102,8 +1102,13 @@ The tray icon (StatusNotifierItem): `on`, `off`, or `auto`: shown where the desk
 has none without an extension) and neither Luch's GNOME extension nor its KDE widget is on. Saved in
 `~/.config/luch/tray`. `TrayIconShown` sends no change signal: read it, or `Integrations`' `tray.shown`. Never in a Flatpak. The icon is there all the time while shown: its menu names what is shown
 with **Stop** (one for each, and **Stop all**), lists the TVs this screen can be shown on (`Devices`' rows that mirror
-and have a screen; a click shows the screen there the first way `Sources` names), and **Open Luch** where the window
-is installed; a click on the icon opens the window.
+and have a screen; a click shows the screen there the first way `Sources` names), **Open Luch** and **Settings** where
+the window is installed, **Start at login** (`luchd.service` enabled for this person) where that can be switched, and
+**Quit Luch**; a click on the icon opens the window.
+
+The menu asks the window (`dev.luch.Luch`) through `org.freedesktop.Application`: `Activate` for **Open Luch**,
+`ActivateAction` `settings` for **Settings**, and `quit` on **Quit Luch**, which also stops what is shown and
+`luch-recv.service` and ends luchd. Quitting is the menu's only: no method of this interface does it.
 
 ## Examples
 

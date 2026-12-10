@@ -9,10 +9,11 @@ use eframe::egui;
 
 use crate::{
     i18n::Texts,
+    messages::Command,
     model::Model,
     prefs::{self, Look, Prefs},
     raise,
-    single::Activations,
+    single::{Action, Activations, Asked},
     theme,
     ui::{self, View},
     worker::Worker,
@@ -42,20 +43,33 @@ impl App {
         let saved = prefs_file
             .as_deref()
             .map_or_else(Prefs::default, Prefs::load);
+        let mut model = Model::default();
+        let commands = start_luch(&mut model);
+        let worker = Worker::start(move || ctx.request_repaint());
+        worker.send(commands);
         App {
             prefs_file,
             saved,
-            model: Model::default(),
+            model,
             view: View {
                 prefs: saved,
                 ..View::default()
             },
             texts: Texts::chosen(saved.language),
-            worker: Worker::start(move || ctx.request_repaint()),
+            worker,
             logo: theme::logo(&cc.egui_ctx),
             activations,
         }
     }
+}
+
+/// Opening the window starts Luch, where its service does not run. Not in a Flatpak: there is no `systemctl` in it,
+/// and an error would greet the person each time; the button stays.
+fn start_luch(model: &mut Model) -> Vec<Command> {
+    if std::path::Path::new("/.flatpak-info").exists() {
+        return Vec::new();
+    }
+    model.opened()
 }
 
 impl eframe::App for App {
@@ -100,12 +114,23 @@ impl eframe::App for App {
 }
 
 impl App {
-    /// Shows the window again when it is asked for.
-    fn come_forward(&self, ctx: &egui::Context, frame: &eframe::Frame) {
+    /// Shows the window again when it is asked for, or closes it when Luch is quit.
+    fn come_forward(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         let Some(activations) = &self.activations else {
             return;
         };
-        for token in activations.pending() {
+        let asked: Vec<_> = activations.pending().collect();
+        for Asked { action, token } in asked {
+            match action {
+                Action::Quit => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    return;
+                }
+                Action::Settings => self.view.settings = true,
+                Action::Show => {}
+            }
+            let commands = start_luch(&mut self.model);
+            self.worker.send(commands);
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             // Without a token the compositor would not move it: ask to be noticed instead.

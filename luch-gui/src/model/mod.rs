@@ -33,8 +33,10 @@ pub use show::Show;
 pub struct Model {
     /// Whether luchd runs; `None` until the worker knows.
     pub service: Option<bool>,
-    /// The person asked to start it, and neither it nor an error has come yet.
+    /// It was asked to start, and neither it nor an error has come yet.
     pub starting_service: bool,
+    /// The window was opened before it was known whether luchd runs: the first news that it does not starts it.
+    start_when_down: bool,
     /// `Sources()`: what can be shown from this computer.
     pub sources: Vec<String>,
     /// On an X11 desktop that luchd records itself: its monitors and windows to pick from (no dialog there).
@@ -174,7 +176,7 @@ impl Model {
             Event::Joined(id, answer) => self.joined(&id, answer),
             Event::Removed(id, answer) => self.removed(&id, answer),
             Event::Stats(id, stats) => self.stats(&id, stats, now),
-            Event::Service(up) => self.service_changed(up),
+            Event::Service(up) => return self.service_changed(up),
             Event::Sources(sources) => self.sources = sources,
             Event::Screens(screens) => self.screens = screens,
             Event::Receiver(id, settings) => {

@@ -519,7 +519,8 @@ done
 STARTED=0
 if user_systemd; then
     systemctl --user daemon-reload
-    systemctl --user enable --quiet luchd.service
+    # "Start at login" switched off in the tray's menu stays off, also through an update.
+    [ -e "$CONF/luch/no-autostart" ] || systemctl --user enable --quiet luchd.service
     if [ "$UPDATE" = 0 ]; then
         systemctl --user restart luchd.service && STARTED=1
         # The receiver (this computer showing another device's screen) is off until switched on: "Receive on this

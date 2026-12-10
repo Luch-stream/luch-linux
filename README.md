@@ -374,10 +374,15 @@ over a system package's copy ("installed by the system package"). When Luch is u
 installed for you up to date at its next start, switched on or off as you left them.
 
 **The tray icon** (StatusNotifierItem: KDE, Xfce, Cinnamon, MATE, Budgie, LXQt, Sway's and Hyprland's bars…) is there
-all the time: what is shown with **Stop**, the TVs to show this screen on, **Open Luch**. *Show tray icon* in the
-settings, `luchctl tray on|off|auto`, or `TrayIcon` over D-Bus; on `auto` (the default) it is off where Luch's GNOME
-extension or KDE widget is on, so Luch is not in the panel twice, and on GNOME Shell, which shows tray icons only with
-an extension such as AppIndicator.
+all the time: what is shown with **Stop**, the TVs to show this screen on, **Open Luch** and **Settings**, **Start at
+login** and **Quit Luch**. *Show tray icon* in the settings, `luchctl tray on|off|auto`, or `TrayIcon` over D-Bus; on
+`auto` (the default) it is off where Luch's GNOME extension or KDE widget is on, so Luch is not in the panel twice, and
+on GNOME Shell, which shows tray icons only with an extension such as AppIndicator.
+
+**Quit Luch** stops what is shown, closes the window, stops receiving on this computer and ends `luchd`. Opening Luch
+again starts the service by itself (and receiving, where it is switched on). **Start at login** is `systemctl --user
+enable|disable luchd.service`, kept off through updates; it is not offered where a package switched the service on for
+everyone.
 
 ## For packagers
 

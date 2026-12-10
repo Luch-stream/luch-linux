@@ -1,15 +1,19 @@
 //! The tray icon (StatusNotifierItem): there all the time unless the person turned it off ([`Choice`]; on "auto" it is
 //! off where GNOME's extension or Plasma's widget already puts Luch in the panel, and on GNOME Shell, which has no
 //! tray). Its menu names what is shown, whoever started it, with a way to stop it, lists the TVs this screen can go to
-//! and, where Luch's window is installed, opens it. Nothing of luchd's state is kept here: [`run`] asks what is shown
-//! whenever [`changed`] says something may have changed, and hands back what the person asked for.
+//! and, where Luch's window is installed, opens it and its settings; it switches the start at login and quits Luch.
+//! Nothing of luchd's state is kept here: [`run`] asks what is shown whenever [`changed`] says something may have
+//! changed, and hands back what the person asked for.
 
 use std::{
     future::Future,
     sync::atomic::{AtomicBool, Ordering},
 };
 
-use ksni::{menu::StandardItem, MenuItem, ToolTip, TrayMethods};
+use ksni::{
+    menu::{CheckmarkItem, StandardItem},
+    MenuItem, ToolTip, TrayMethods,
+};
 use tokio::sync::{mpsc, Notify};
 
 /// One show: a receiver, or the receivers of a group.
@@ -39,6 +43,12 @@ pub enum Asked {
     Mirror(String),
     /// Open Luch's window; with the tray's token for it to come to the front, where the tray gave one.
     Open(Option<String>),
+    /// The same, with the window's settings open.
+    Settings(Option<String>),
+    /// Start Luch at login, or not.
+    Autostart(bool),
+    /// End all of Luch: the shows, the window, luchd.
+    Quit,
 }
 
 static CHANGED: Notify = Notify::const_new();
@@ -123,6 +133,9 @@ struct Words {
     open: &'static str,
     show_here: &'static str,
     no_tvs: &'static str,
+    settings: &'static str,
+    autostart: &'static str,
+    quit: &'static str,
 }
 
 fn words(locale: &str) -> Words {
@@ -135,6 +148,9 @@ fn words(locale: &str) -> Words {
             open: "Відкрити Luch",
             show_here: "Показати екран на",
             no_tvs: "Телевізорів поки не знайдено",
+            settings: "Налаштування",
+            autostart: "Запускати при вході в систему",
+            quit: "Вимкнути Luch",
         }
     } else if locale.starts_with("ru") {
         Words {
@@ -145,6 +161,9 @@ fn words(locale: &str) -> Words {
             open: "Открыть Luch",
             show_here: "Показать экран на",
             no_tvs: "Телевизоры пока не найдены",
+            settings: "Настройки",
+            autostart: "Запускать при входе в систему",
+            quit: "Выключить Luch",
         }
     } else {
         Words {
@@ -155,6 +174,9 @@ fn words(locale: &str) -> Words {
             open: "Open Luch",
             show_here: "Show this screen on",
             no_tvs: "No TVs found yet",
+            settings: "Settings",
+            autostart: "Start at login",
+            quit: "Quit Luch",
         }
     }
 }
@@ -166,6 +188,8 @@ struct Tray {
     words: Words,
     /// Whether there is a window to open.
     window: bool,
+    /// Whether Luch starts at login; None where that cannot be switched here.
+    autostart: Option<bool>,
     asked: mpsc::UnboundedSender<Asked>,
     /// Where Luch's tray mark was written ([`write_marks`]), None where it could not be: the app's icon then.
     marks: Option<std::path::PathBuf>,
@@ -269,6 +293,44 @@ impl Tray {
         }
     }
 
+    /// An item of Luch's own: `activate` says what it asks for.
+    fn item(label: &str, activate: fn(&mut Tray)) -> MenuItem<Tray> {
+        StandardItem {
+            label: label.into(),
+            activate: Box::new(activate),
+            ..Default::default()
+        }
+        .into()
+    }
+
+    /// Luch itself, under what it does: its window, the start at login, and the way out.
+    fn own_items(&self) -> Vec<MenuItem<Self>> {
+        let mut items = Vec::new();
+        if self.window {
+            items.push(Tray::item(self.words.open, |tray| tray.open()));
+            items.push(Tray::item(self.words.settings, |tray| {
+                let token = ksni::current_xdg_activation_token();
+                let _ = tray.asked.send(Asked::Settings(token));
+            }));
+            items.push(MenuItem::Separator);
+        }
+        if let Some(on) = self.autostart {
+            let autostart = CheckmarkItem {
+                label: self.words.autostart.into(),
+                checked: on,
+                activate: Box::new(move |tray: &mut Tray| {
+                    let _ = tray.asked.send(Asked::Autostart(!on));
+                }),
+                ..Default::default()
+            };
+            items.push(autostart.into());
+        }
+        items.push(Tray::item(self.words.quit, |tray| {
+            let _ = tray.asked.send(Asked::Quit);
+        }));
+        items
+    }
+
     /// A line that only tells something.
     fn note(label: &str) -> MenuItem<Tray> {
         StandardItem {
@@ -365,27 +427,21 @@ impl ksni::Tray for Tray {
             items.push(MenuItem::Separator);
         }
         items.extend(tvs);
-        if self.window {
-            if !items.is_empty() {
-                items.push(MenuItem::Separator);
-            }
-            let open = StandardItem {
-                label: self.words.open.into(),
-                activate: Box::new(|tray: &mut Tray| tray.open()),
-                ..Default::default()
-            };
-            items.push(open.into());
+        if !items.is_empty() {
+            items.push(MenuItem::Separator);
         }
+        items.extend(self.own_items());
         items
     }
 }
 
 /// Keeps the icon while [`show`] says so, for as long as luchd runs. Without a tray (none at all, or a panel that
 /// starts after luchd) nothing happens until one appears.
-pub async fn run<F, Fut, T, TFut, W, WFut>(
+pub async fn run<F, Fut, T, TFut, W, WFut, A, AFut>(
     shown: F,
     tvs: T,
     window: W,
+    autostart: A,
     asked: mpsc::UnboundedSender<Asked>,
     locale: String,
 ) where
@@ -395,6 +451,8 @@ pub async fn run<F, Fut, T, TFut, W, WFut>(
     TFut: Future<Output = Vec<Tv>>,
     W: Fn() -> WFut,
     WFut: Future<Output = bool>,
+    A: Fn() -> AFut,
+    AFut: Future<Output = Option<bool>>,
 {
     let mut icon: Option<ksni::Handle<Tray>> = None;
     loop {
@@ -409,12 +467,14 @@ pub async fn run<F, Fut, T, TFut, W, WFut>(
         let list = tvs().await;
         // Luch's window may have been installed or removed since the icon came.
         let has_window = window().await;
+        let at_login = autostart().await;
         if let Some(handle) = icon.as_ref().filter(|h| !h.is_closed()) {
             handle
                 .update(|tray| {
                     tray.shows = shows;
                     tray.tvs = list;
                     tray.window = has_window;
+                    tray.autostart = at_login;
                 })
                 .await;
         } else {
@@ -423,6 +483,7 @@ pub async fn run<F, Fut, T, TFut, W, WFut>(
                 tvs: list,
                 words: words(&locale),
                 window: has_window,
+                autostart: at_login,
                 asked: asked.clone(),
                 marks: marks_dir().and_then(|d| write_marks(&d)),
             };
@@ -462,6 +523,7 @@ mod tests {
             tvs: Vec::new(),
             words: words(locale),
             window: false,
+            autostart: None,
             asked,
             marks: None,
         };
@@ -472,7 +534,7 @@ mod tests {
         tray("en", vec![show("a", name)])
     }
 
-    /// The menu as text: a disabled line in brackets, a separator as "-".
+    /// The menu as text: a disabled line in brackets, a separator as "-", a check box with its state.
     fn lines(tray: &Tray) -> Vec<String> {
         ksni::Tray::menu(tray)
             .into_iter()
@@ -480,6 +542,9 @@ mod tests {
                 MenuItem::Standard(i) if !i.enabled => format!("[{}]", i.label),
                 MenuItem::Standard(i) => i.label,
                 MenuItem::Separator => "-".into(),
+                MenuItem::Checkmark(i) => {
+                    format!("{} {}", if i.checked { "[x]" } else { "[ ]" }, i.label)
+                }
                 _ => "?".into(),
             })
             .collect()
@@ -488,6 +553,7 @@ mod tests {
     fn click(tray: &mut Tray, line: usize) {
         match ksni::Tray::menu(tray).swap_remove(line) {
             MenuItem::Standard(item) => (item.activate)(tray),
+            MenuItem::Checkmark(item) => (item.activate)(tray),
             _ => panic!("nothing to click in line {line}"),
         }
     }
@@ -501,7 +567,7 @@ mod tests {
             ("", "[Showing on TV]", "Stop showing"),
         ] {
             let (mut tray, mut stops) = tray(locale, vec![show("a", "TV")]);
-            assert_eq!(lines(&tray), [headline, stop], "{locale}");
+            assert_eq!(lines(&tray)[..3], [headline, stop, "-"], "{locale}");
             click(&mut tray, 1);
             assert_eq!(stops.try_recv(), Ok(Asked::Stop(show("a", "TV"))));
         }
@@ -517,7 +583,9 @@ mod tests {
                 "Stop showing on Hall",
                 "Stop showing on Bedroom",
                 "-",
-                "Stop all"
+                "Stop all",
+                "-",
+                "Quit Luch"
             ]
         );
         click(&mut tray, 1);
@@ -534,7 +602,7 @@ mod tests {
         one.levels = "🔊 35% · 🔋 80%".into();
         let (single, _stops) = tray("en", vec![one.clone()]);
         assert_eq!(
-            lines(&single),
+            lines(&single)[..3],
             ["[Showing on TV]", "[🔊 35% · 🔋 80%]", "Stop showing"]
         );
         // Several shows: each TV that told its levels gets a line of its own, before the stops.
@@ -547,7 +615,9 @@ mod tests {
                 "Stop showing on TV",
                 "Stop showing on Bedroom",
                 "-",
-                "Stop all"
+                "Stop all",
+                "-",
+                "Quit Luch"
             ]
         );
     }
@@ -561,7 +631,15 @@ mod tests {
         tray.window = true;
         assert_eq!(
             lines(&tray),
-            ["[Показ на TV]", "Зупинити показ", "-", "Відкрити Luch"]
+            [
+                "[Показ на TV]",
+                "Зупинити показ",
+                "-",
+                "Відкрити Luch",
+                "Налаштування",
+                "-",
+                "Вимкнути Luch"
+            ]
         );
         ksni::Tray::activate(&mut tray, 0, 0);
         click(&mut tray, 3);
@@ -638,6 +716,7 @@ mod tests {
                 }])
             },
             || std::future::ready(false),
+            || std::future::ready(None),
             stop,
             "en".into(),
         ));
@@ -700,18 +779,45 @@ mod tests {
     #[test]
     fn with_nothing_shown_the_menu_lists_the_tvs_and_opens_the_window() {
         let (mut tray, mut asks) = tray("en", Vec::new());
-        assert_eq!(lines(&tray), ["[No TVs found yet]"]);
+        assert_eq!(lines(&tray), ["[No TVs found yet]", "-", "Quit Luch"]);
         assert_eq!(ksni::Tray::tool_tip(&tray).description, "");
         tray.tvs = vec![tv("a", "Hall"), tv("b", "my_tv")];
         tray.window = true;
         assert_eq!(
             lines(&tray),
-            ["[Show this screen on]", "Hall", "my__tv", "-", "Open Luch"]
+            [
+                "[Show this screen on]",
+                "Hall",
+                "my__tv",
+                "-",
+                "Open Luch",
+                "Settings",
+                "-",
+                "Quit Luch"
+            ]
         );
         click(&mut tray, 2);
         assert_eq!(asks.try_recv(), Ok(Asked::Mirror("b".into())));
         click(&mut tray, 4);
         assert_eq!(asks.try_recv(), Ok(Asked::Open(None)));
+        click(&mut tray, 5);
+        assert_eq!(asks.try_recv(), Ok(Asked::Settings(None)));
+        click(&mut tray, 7);
+        assert_eq!(asks.try_recv(), Ok(Asked::Quit));
+    }
+
+    #[test]
+    fn the_start_at_login_is_a_check_box_where_it_can_be_switched() {
+        let (mut tray, mut asks) = tray("uk", Vec::new());
+        for (on, line) in [
+            (true, "[x] Запускати при вході в систему"),
+            (false, "[ ] Запускати при вході в систему"),
+        ] {
+            tray.autostart = Some(on);
+            assert_eq!(lines(&tray)[2..], [line, "Вимкнути Luch"]);
+            click(&mut tray, 2);
+            assert_eq!(asks.try_recv(), Ok(Asked::Autostart(!on)));
+        }
     }
 
     #[test]
@@ -725,11 +831,21 @@ mod tests {
                 "Остановить показ",
                 "-",
                 "[Показать экран на]",
-                "Спальня"
+                "Спальня",
+                "-",
+                "Выключить Luch"
             ]
         );
         tray.tvs.pop();
-        assert_eq!(lines(&tray), ["[Идёт показ на Зал]", "Остановить показ"]);
+        assert_eq!(
+            lines(&tray),
+            [
+                "[Идёт показ на Зал]",
+                "Остановить показ",
+                "-",
+                "Выключить Luch"
+            ]
+        );
     }
 
     #[test]

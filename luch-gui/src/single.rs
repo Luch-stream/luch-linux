@@ -1,5 +1,6 @@
 //! One window a session. The first takes the name `dev.luch.Luch` and answers `org.freedesktop.Application`, so that a
-//! click on the tray icon, or a second start, brings it forward instead of opening another.
+//! click on the tray icon, or a second start, brings it forward instead of opening another. The tray icon's menu also
+//! asks it for its settings, and to close when Luch is quit (`ActivateAction`).
 
 use std::{
     collections::HashMap,
@@ -15,9 +16,27 @@ use zbus::{
 const NAME: &str = "dev.luch.Luch";
 const PATH: &str = "/dev/luch/Luch";
 
-/// Each time the window is asked for: the token to come to the front with, where the asker had one.
+/// What the window is asked to do from outside.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    /// Come to the front.
+    Show,
+    /// Come to the front with the settings open.
+    Settings,
+    /// Close: Luch is being quit.
+    Quit,
+}
+
+/// One asking: what for, and the token to come to the front with, where the asker had one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Asked {
+    pub action: Action,
+    pub token: Option<String>,
+}
+
+/// Each time the window is asked for.
 pub struct Activations {
-    asked: mpsc::Receiver<Option<String>>,
+    asked: mpsc::Receiver<Asked>,
     window: Arc<OnceLock<egui::Context>>,
 }
 
@@ -28,7 +47,7 @@ impl Activations {
     }
 
     /// What has been asked since the last call, without waiting.
-    pub fn pending(&self) -> impl Iterator<Item = Option<String>> + '_ {
+    pub fn pending(&self) -> impl Iterator<Item = Asked> + '_ {
         self.asked.try_iter()
     }
 }
@@ -48,17 +67,17 @@ enum Outcome {
 }
 
 struct Application {
-    tell: mpsc::Sender<Option<String>>,
+    tell: mpsc::Sender<Asked>,
     window: Arc<OnceLock<egui::Context>>,
 }
 
 impl Application {
-    fn asked(&self, platform_data: &HashMap<String, OwnedValue>) {
+    fn asked(&self, action: Action, platform_data: &HashMap<String, OwnedValue>) {
         let token = platform_data
             .get("activation-token")
             .and_then(|v| <&str>::try_from(v).ok())
             .map(String::from);
-        let _ = self.tell.send(token);
+        let _ = self.tell.send(Asked { action, token });
         if let Some(window) = self.window.get() {
             window.request_repaint();
         }
@@ -68,20 +87,25 @@ impl Application {
 #[zbus::interface(name = "org.freedesktop.Application")]
 impl Application {
     fn activate(&self, platform_data: HashMap<String, OwnedValue>) {
-        self.asked(&platform_data);
+        self.asked(Action::Show, &platform_data);
     }
 
     fn open(&self, _uris: Vec<String>, platform_data: HashMap<String, OwnedValue>) {
-        self.asked(&platform_data);
+        self.asked(Action::Show, &platform_data);
     }
 
     fn activate_action(
         &self,
-        _action_name: String,
+        action_name: String,
         _parameter: Vec<OwnedValue>,
         platform_data: HashMap<String, OwnedValue>,
     ) {
-        self.asked(&platform_data);
+        let action = match action_name.as_str() {
+            "settings" => Action::Settings,
+            "quit" => Action::Quit,
+            _ => Action::Show,
+        };
+        self.asked(action, &platform_data);
     }
 }
 

@@ -753,17 +753,17 @@ fn allow_fast_mode(kms: &str, from: &str) -> Result<(), String> {
     Err(String::from_utf8_lossy(&done.stderr).trim().into())
 }
 
-/// luchd is a user service (contrib/luchd.service). Its coming up is `presence`'s news.
+/// luchd is a user service (contrib/luchd.service). Its coming up is `presence`'s news. Receiving on this computer,
+/// where it is switched on, comes back with it: quitting Luch stops both.
 fn start_service(events: &Events) {
-    let started = std::process::Command::new("systemctl")
-        .args(["--user", "start", "luchd"])
-        .output();
-    match started {
-        Ok(out) if out.status.success() => {}
-        Ok(out) => events.send(Event::Error(
-            String::from_utf8_lossy(&out.stderr).trim().into(),
-        )),
-        Err(e) => events.send(Event::Error(format!("systemctl: {e}"))),
+    if let Err(why) = systemctl(&["start", "luchd"]) {
+        events.send(Event::Error(why));
+        return;
+    }
+    if systemctl(&["is-enabled", RECEIVER]).is_ok() {
+        if let Err(why) = systemctl(&["start", RECEIVER]) {
+            events.send(Event::Error(why));
+        }
     }
 }
 
