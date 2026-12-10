@@ -107,6 +107,7 @@ extern "C" {
     fn luch_conv_close(c: *mut CConv);
     fn luch_conv_has_encoder(name: *const c_char) -> c_int;
     fn luch_conv_encoder_opens(name: *const c_char, device: *const c_char, bits: c_int) -> c_int;
+    #[cfg(test)]
     fn luch_conv_tonemap_px(trc: c_int, peak_nits: f64, px: *mut u16);
     #[cfg(test)]
     fn luch_conv_threads(n: c_int);
@@ -1388,6 +1389,15 @@ mod tests {
         assert!(dim[0] < white[0] && dim[0] > 30000, "{dim:?}");
         // A dimmer peak (400 nits) leaves the same white brighter.
         assert!(map(PQ, 400.0, [38055; 3])[0] > white[0]);
+        // Shadows keep their steps: 0.05, 0.1 and 0.5 nits each above black and apart.
+        let dark: Vec<u16> = [3022, 4085, 7698]
+            .iter()
+            .map(|c| map(PQ, 1000.0, [*c; 3])[0])
+            .collect();
+        assert!(
+            dark[0] > 0 && dark[0] < dark[1] && dark[1] < dark[2],
+            "{dark:?}"
+        );
         // Pure BT.2020 green: BT.709 green, no red nor blue.
         let green = map(PQ, 1000.0, [0, 38055, 0]);
         assert!(
