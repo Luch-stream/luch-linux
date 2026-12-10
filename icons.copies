@@ -1,5 +1,5 @@
 # Luch's icons in luch-linux's own apps: copies of assets/transports (sync.py writes this list; check-copies.py checks it).
-source luch-linux 2b06309b99f24e437ae75f53af22fbd8d7ef7731
+source luch-linux 1176844c93eae660ca48b16cd5ff2d9803c789ec
 cf5d036cc38cf12b3ba6943e470456bbd07e3de560ddfdbc652045f59aca3f18 symbolic/badge-audio-symbolic.svg gnome-extension/luch@toxblh.github.io/icons/badge-audio-symbolic.svg
 161b5ffbf3ba734c210ec2663744caf015e63cdc5387b9e2df463ec8016cc40d symbolic/badge-fast-symbolic.svg gnome-extension/luch@toxblh.github.io/icons/badge-fast-symbolic.svg
 b460dbf906380d344e1594c5cc4107ca6a768982b9292c97b38934ce6fd8a71a symbolic/badge-media-symbolic.svg gnome-extension/luch@toxblh.github.io/icons/badge-media-symbolic.svg
@@ -67,3 +67,4 @@ d8b6ff4621168beab38a69a0fc48003e18a99d59b2568dfb064eaf710fc36e0d png/tray-showin
 8226c819cee8f551e246f5e6157e607af219f66cd8cb66c4afd5adeeff49a9a4 png/tray-paused-template-32.png browser-extension/icons/tray-paused-template-32.png
 b92abf4c4bc94a5895dd0454ee79e8bf60de8bc9269c697fa7323ccad20eab93 png/tray-paused-white-16.png browser-extension/icons/tray-paused-white-16.png
 7285940a11989cb85c2d93c33e293a1b86210514e05d81418301378f1c79efbf png/tray-paused-white-32.png browser-extension/icons/tray-paused-white-32.png
+019d95c05df3165dd9aae595d9570ace94a119d466fd59fd3c854d0ad348a313 symbolic/tray-idle-symbolic.svg phosh-plugin/data/luch-symbolic.svg
