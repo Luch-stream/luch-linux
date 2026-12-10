@@ -200,7 +200,8 @@ async fn a_decoder_waiting_for_a_key_frame_has_one_asked_for() {
     assert_eq!(phase(&mut c, 700).await, 0, "a stream that has its IDR");
     seen.lock().unwrap().wants_key = true;
     let asked = phase(&mut c, 1_000).await;
-    assert!(asked >= 3, "asked {asked} times in a second");
+    // Every 300 ms: three or four in a second, not one a picture.
+    assert!((3..=5).contains(&asked), "asked {asked} times in a second");
     seen.lock().unwrap().wants_key = false;
     phase(&mut c, 400).await; // what was asked before is read first
     assert_eq!(phase(&mut c, 800).await, 0, "no more once it has one");
