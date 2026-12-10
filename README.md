@@ -130,6 +130,13 @@ The rung that broke is not tried again in that session; when none is left the sh
 instead, as its timeline is the capture's. `LUCH_ENCODER=fail-after:N` (luchd and luch-kms) breaks every encoder after
 N pictures, to watch the ladder on a computer whose encoders all work.
 
+An encoder that makes no first picture (parameter sets alone do not count) within 3 s while the screen is on and
+pictures go in is asked for a keyframe (luch-kms to grab again) every 2 s; after 3 such nudges it is broken and the
+next rung goes, as above. While the screen is off or locked (the screen saver's `GetActive`) that time counts for
+nothing, and the receiver is told so in `sender_stats` (`capture` `screen_off`, PROTOCOL.md 4, "When sound comes and
+no picture"). A shared window that is minimized cannot be told from a still one on the portal's path, so luchd never
+says `app_hidden`.
+
 ## Requirements
 
 - Linux with Mesa EGL and a VA-API encoder (Intel iHD tested; AMD radeonsi should work), or software `libx264` or `libopenh264` for `fast` mode.
