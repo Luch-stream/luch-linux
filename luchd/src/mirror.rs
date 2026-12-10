@@ -5632,6 +5632,8 @@ pub async fn run(
                 }
                 Some((a, opened)) = answers.recv(), if primary_in => {
                     if let Some(i) = input.as_mut() {
+                        // The fast mode's RemoteDesktop session for this answer: what it gives, if it opened.
+                        let devices = opened.as_ref().map(|p| p.0.devices);
                         if let Some(p) = opened {
                             i.attach(p.0.clone(), portal_geo(&p.0, size));
                             // One RemoteDesktop session at a time: one opened before this answer is closed.
@@ -5639,7 +5641,20 @@ pub async fn run(
                                 let _ = old.session.close().await;
                             }
                         }
-                        let _ = cmd.send(Cmd::Send(i.answer(a))).await;
+                        let m = i.answer(a);
+                        // A yes that came out a no: the session did not open, or opened without any device. The
+                        // person who allowed it is told why, not left with a receiver that does nothing.
+                        if let Some(why) = crate::input::Cannot::of_answer(a, &m, devices) {
+                            if let Some(cfg) = &t.input {
+                                if why == crate::input::Cannot::InteractionOff {
+                                    if let Ok(dir) = crate::config_dir() {
+                                        crate::input::portal::forget(SourceType::MONITOR, &dir);
+                                    }
+                                }
+                                tell_cannot(cfg.dbus.clone(), &t.name, why);
+                            }
+                        }
+                        let _ = cmd.send(Cmd::Send(m)).await;
                     } else if let Some((r, _fd)) = opened {
                         // No input in this rung (it would not start): the session opened for it goes.
                         let _ = r.session.close().await;
@@ -5696,11 +5711,6 @@ pub async fn run(
                             (Some(_), _) => {}
                             (None, _) => {
                                 let _ = cmd.send(Cmd::Send(json!({"t": "input", "grant": "no"}))).await;
-                                if crate::input::mode() == "off" {
-                                    if let Ok(dbus) = zbus::Connection::session().await {
-                                        tell_cannot(dbus, &t.name, crate::input::Cannot::Off);
-                                    }
-                                }
                             }
                         }
                     }

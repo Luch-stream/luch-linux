@@ -947,3 +947,25 @@ fn interaction_left_off_is_asked_again_next_show() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The fast mode: the person allowed control, but the RemoteDesktop session did not open or came without any device;
+/// the receiver gets a no and the person is told why. Their own no, or a yes that holds, is told nothing.
+#[test]
+fn a_yes_that_came_out_a_no_is_named() {
+    use super::Cannot;
+    let no = serde_json::json!({"t": "input", "grant": "no"});
+    let yes = serde_json::json!({"t": "input", "grant": "once"});
+    assert_eq!(
+        Cannot::of_answer(Answer::Once, &no, None),
+        Some(Cannot::NoWay)
+    );
+    assert_eq!(
+        Cannot::of_answer(Answer::Always, &no, Some(DeviceType::empty())),
+        Some(Cannot::InteractionOff)
+    );
+    assert_eq!(Cannot::of_answer(Answer::No, &no, None), None);
+    assert_eq!(
+        Cannot::of_answer(Answer::Once, &yes, Some(DeviceType::POINTER)),
+        None
+    );
+}

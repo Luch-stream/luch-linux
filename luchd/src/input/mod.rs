@@ -98,6 +98,17 @@ impl Cannot {
         }
     }
 
+    /// The fast mode's answer: the person said `a`, the receiver gets `sent`, the RemoteDesktop session opened for it
+    /// gave `devices` (None: it did not open). Why, when a yes came out a no.
+    pub fn of_answer(
+        a: Answer,
+        sent: &Value,
+        devices: Option<ashpd::desktop::remote_desktop::DeviceType>,
+    ) -> Option<Cannot> {
+        (a != Answer::No && sent["grant"] == "no")
+            .then(|| Cannot::of(mode(), devices, false, false).unwrap_or(Cannot::NoWay))
+    }
+
     /// The notification: its summary and body.
     pub fn words(self, receiver: &str) -> (String, String) {
         let body = match self {
@@ -109,10 +120,19 @@ impl Cannot {
                 "On KDE a single window is shared without control. Share a whole screen to control this computer \
                  from {receiver}."
             ),
-            Cannot::NoWay => "This desktop gave no remote-control permission (it has no remote-desktop portal, or \
-                it was refused), and Luch may not make input devices (/dev/uinput). Install the steam-devices udev \
-                rules or join the input group, then log in again."
-                .to_string(),
+            Cannot::NoWay => match mode() {
+                "portal" => "The remote-desktop portal gave no control (it is missing here, or it was refused), \
+                    and LUCH_INPUT=portal keeps Luch from making input devices (/dev/uinput)."
+                    .to_string(),
+                "uinput" => "LUCH_INPUT=uinput leaves out the remote-desktop portal, and Luch may not make input \
+                    devices (/dev/uinput). Install the steam-devices udev rules or join the input group, then log \
+                    in again."
+                    .to_string(),
+                _ => "This desktop gave no remote-control permission (it has no remote-desktop portal, or it was \
+                    refused), and Luch may not make input devices (/dev/uinput). Install the steam-devices udev \
+                    rules or join the input group, then log in again."
+                    .to_string(),
+            },
         };
         (format!("{receiver} cannot control this computer"), body)
     }

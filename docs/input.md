@@ -62,11 +62,13 @@ says how `luchd` does it and why.
   come sealed under the session's media key and luchd drops any datagram in the clear or that does not open, so
   keys typed on the receiver never cross the LAN readable. An older receiver sends in the clear as before.
 - **No silent no.** When the receiver asks and nothing can inject (no RemoteDesktop session and no writable
-  `/dev/uinput`, remote interaction left off in the dialog, a single window on KDE, `LUCH_INPUT=off`), the grant is
-  `no` and luchd's person gets a notification once a show saying why and what to do. Remote interaction left off also
+  `/dev/uinput`, remote interaction left off in the dialog, a single window on KDE; in the fast mode, a yes whose
+  RemoteDesktop session did not open or came without any device), the grant is `no` and luchd's person gets a
+  notification saying why and what to do. With `LUCH_INPUT=off` the hello leaves `input` out of `want`, so a
+  receiver never asks. Remote interaction left off also
   forgets the kept RemoteDesktop session (`restore-token-remote*`), as its restore token would keep it off for every
   later show: the next show asks in the dialog again. The Linux receiver, like Android's, tells its person
-  "<sender> did not allow control" on a `no` and "<sender> took control back" on an `off`.
+  "<sender> did not allow control" on a `no` to its own request (an unasked one is no news) and "<sender> took control back" on an `off`.
 - **The pen** is a screen tablet (`INPUT_PROP_DIRECT`) through uinput: pressure over the whole 16-bit range, tilt
   on `ABS_TILT_X/Y` in hundredths of a degree with the resolution in units per radian (libinput then reports
   degrees), the barrel's turn on `ABS_Z` as a Wacom Art Pen's (libinput adds 90° to it, taken off here), the

@@ -531,12 +531,14 @@ pub fn run(
             // The person here is told where the control went, as the Android receiver says it: keys and clicks that
             // do nothing must not look like a broken window.
             if shared.refused.load(Ordering::Relaxed) {
-                if !told_no {
+                // Only an answer to this window's own request: a no the sender sends unasked (an "always" whose
+                // permission did not open) is no news to a person who has not tried.
+                if !told_no && !asked.is_empty() {
                     told_no = true;
                     prompt.tell(
                         "input",
                         &format!("{sender} did not allow control"),
-                        "Its person said no, or it cannot be controlled: Luch there says why",
+                        "Its person said no, or it cannot be controlled from here",
                     );
                 }
             } else if told {
@@ -808,6 +810,17 @@ mod tests {
         }
     }
 
+    /// The next line the window sent to the sender, within 5 s.
+    fn next_line(lines: &mut tokio::sync::mpsc::UnboundedReceiver<String>) -> String {
+        for _ in 0..500 {
+            if let Ok(l) = lines.try_recv() {
+                return l;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("nothing sent to the sender")
+    }
+
     fn wait_for(told: &Told, n: usize) -> Vec<String> {
         for _ in 0..100 {
             if told.0.lock().unwrap().len() >= n {
@@ -850,20 +863,10 @@ mod tests {
             })
         };
         shared.video_from(sender.local_addr().unwrap());
-        navs_tx
-            .send(Nav::Key {
-                name: "a".into(),
-                down: true,
-            })
-            .unwrap();
-        let first = loop {
-            if let Ok(l) = lines.try_recv() {
-                break l;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        };
+        navs_tx.send(Nav::Move(0.1, 0.1)).unwrap();
+        let first = next_line(&mut lines);
         let v: Value = serde_json::from_str(first.trim()).unwrap();
-        assert_eq!(v, json!({"t": "input_request", "devices": ["keyboard"]}));
+        assert_eq!(v, json!({"t": "input_request", "devices": ["mouse"]}));
         sender
             .set_read_timeout(Some(Duration::from_millis(200)))
             .unwrap();
@@ -876,12 +879,14 @@ mod tests {
         );
         assert_eq!(wait_for(&told, 1), ["You control Laptop from this window"]);
         navs_tx.send(Nav::Move(0.5, 0.25)).unwrap();
-        navs_tx
-            .send(Nav::Key {
-                name: "a".into(),
-                down: false,
-            })
-            .unwrap();
+        for down in [true, false] {
+            navs_tx
+                .send(Nav::Key {
+                    name: "a".into(),
+                    down,
+                })
+                .unwrap();
+        }
         sender
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
@@ -894,7 +899,7 @@ mod tests {
             for r in p.records {
                 match r {
                     Record::Pointer(ptr) if ptr.abs == Some((32768, 16384)) => pointer = Some(ptr),
-                    Record::Keys(k) if k.events.contains(&(30, false)) => keys = Some(k),
+                    Record::Keys(k) if k.events == [(30, true), (30, false)] => keys = Some(k),
                     _ => {}
                 }
             }
@@ -934,12 +939,7 @@ mod tests {
             })
         };
         navs_tx.send(Nav::Move(0.1, 0.1)).unwrap();
-        let mut asked = vec![loop {
-            if let Ok(l) = lines.try_recv() {
-                break l;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }];
+        let mut asked = vec![next_line(&mut lines)];
         shared.answer(&json!({"t": "input", "grant": "no"}), None);
         assert_eq!(wait_for(&told, 1), ["Laptop did not allow control"]);
         navs_tx
@@ -960,6 +960,38 @@ mod tests {
             1,
             "the mouse asked; the keyboard after the no did not: {asked:?}"
         );
+    }
+
+    /// A no the sender sends unasked (an "always" whose permission did not open) tells a person who has not tried
+    /// nothing.
+    #[test]
+    fn an_unasked_no_is_not_told() {
+        let (_navs_tx, navs) = std::sync::mpsc::channel::<Nav>();
+        let shared = Arc::new(Shared::default());
+        let (out, _lines) = tokio::sync::mpsc::unbounded_channel();
+        let told = Arc::new(Told::default());
+        let stop = Arc::new(AtomicBool::new(false));
+        let t = {
+            let (shared, prompt, stop) = (shared.clone(), told.clone(), stop.clone());
+            let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+            std::thread::spawn(move || {
+                run(
+                    navs,
+                    shared,
+                    sock,
+                    out,
+                    true,
+                    "Laptop".into(),
+                    prompt,
+                    &stop,
+                )
+            })
+        };
+        shared.answer(&json!({"t": "input", "grant": "no"}), None);
+        std::thread::sleep(Duration::from_millis(200));
+        stop.store(true, Ordering::Relaxed);
+        t.join().unwrap();
+        assert!(told.0.lock().unwrap().is_empty());
     }
 
     #[test]
