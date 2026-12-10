@@ -105,7 +105,7 @@ async fn tv_full(answer: Option<Answer>, prefer_pcm: bool, card: bool) -> Tv {
             listen: [127, 0, 0, 1].into(),
             plain_port: 0,
             tls_port: 0,
-            media: player::Config {
+            media: Arc::new(player::Gst::new(player::Config {
                 video_sink: "fakesink".into(),
                 audio_sink: if card {
                     "appsink caps=audio/x-raw,format=S16LE,layout=interleaved,rate=48000,channels=2 \
@@ -120,7 +120,7 @@ async fn tv_full(answer: Option<Answer>, prefer_pcm: bool, card: bool) -> Tv {
                 audio_wait_ms: 30,
                 prefer_pcm,
                 tap: card.then(|| dir.join("played.wav")),
-            },
+            })),
         },
         person.clone(),
     )

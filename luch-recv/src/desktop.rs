@@ -2,13 +2,12 @@
 //! Desktop notifications (org.freedesktop.Notifications on the session bus) when there is a desktop; the log
 //! otherwise, where a question nobody can answer is a no.
 
-use futures_util::StreamExt;
-use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex},
-};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
-use zbus::{zvariant::Value as ZValue, Connection, MatchRule, MessageStream};
+
+#[cfg(feature = "desktop")]
+mod notify;
+#[cfg(feature = "desktop")]
+pub use notify::Desktop;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Answer {
@@ -63,271 +62,12 @@ pub trait Prompt: Send + Sync {
     fn tell(&self, key: &str, summary: &str, body: &str);
 }
 
-const NAME: &str = "org.freedesktop.Notifications";
-const PATH: &str = "/org/freedesktop/Notifications";
-
-/// The desktop's notifications, or the log when there are none.
-pub struct Desktop {
-    bus: Option<Bus>,
-}
-
-struct Bus {
-    conn: Connection,
-    /// The server shows buttons (GNOME, KDE, most others); without them nothing can be asked.
-    actions: bool,
-    waiting: Arc<Mutex<HashMap<u32, UnboundedSender<Answer>>>>,
-    shown: Arc<Mutex<HashMap<String, u32>>>,
-}
-
-impl Desktop {
-    /// Only the log.
-    pub fn none() -> Desktop {
-        Desktop { bus: None }
-    }
-
-    /// The session bus's notification server, when there is one.
-    pub async fn connect() -> Desktop {
-        match Bus::connect().await {
-            Ok(b) => {
-                eprintln!(
-                    "[luch-recv] desktop notifications{}",
-                    if b.actions {
-                        ""
-                    } else {
-                        " without buttons: nothing can be allowed there"
-                    }
-                );
-                Desktop { bus: Some(b) }
-            }
-            Err(e) => {
-                eprintln!("[luch-recv] no desktop notifications ({e}): codes go to this log only");
-                Desktop::none()
-            }
-        }
-    }
-
-    pub fn can_ask(&self) -> bool {
-        self.bus.as_ref().is_some_and(|b| b.actions)
-    }
-}
-
-impl Bus {
-    async fn connect() -> zbus::Result<Bus> {
-        let conn = Connection::session().await?;
-        let caps: Vec<String> = conn
-            .call_method(Some(NAME), PATH, Some(NAME), "GetCapabilities", &())
-            .await?
-            .body()
-            .deserialize()?;
-        let waiting: Arc<Mutex<HashMap<u32, UnboundedSender<Answer>>>> = Arc::default();
-        let rule = MatchRule::builder()
-            .msg_type(zbus::message::Type::Signal)
-            .interface(NAME)?
-            .path(PATH)?
-            .build();
-        let mut stream = MessageStream::for_match_rule(rule, &conn, None).await?;
-        let w = waiting.clone();
-        tokio::spawn(async move {
-            while let Some(Ok(m)) = stream.next().await {
-                let h = m.header();
-                let member = h.member().map(|m| m.to_string()).unwrap_or_default();
-                let answer = match member.as_str() {
-                    "ActionInvoked" => {
-                        m.body().deserialize::<(u32, String)>().ok().map(|(id, a)| {
-                            (
-                                id,
-                                if a == "allow" {
-                                    Answer::Allow
-                                } else {
-                                    Answer::Deny
-                                },
-                            )
-                        })
-                    }
-                    // 2: dismissed by the person. Expiring (1) or our own close (3) answer nothing.
-                    "NotificationClosed" => m
-                        .body()
-                        .deserialize::<(u32, u32)>()
-                        .ok()
-                        .filter(|(_, why)| *why == 2)
-                        .map(|(id, _)| (id, Answer::Dismissed)),
-                    _ => None,
-                };
-                if let Some((id, a)) = answer {
-                    if let Some(tx) = w.lock().unwrap().get(&id) {
-                        let _ = tx.send(a);
-                    }
-                }
-            }
-        });
-        Ok(Bus {
-            conn,
-            actions: caps.iter().any(|c| c == "actions"),
-            waiting,
-            shown: Arc::default(),
-        })
-    }
-
-    /// Shows a notification; with `answers` its buttons and closing go there. Returns at once: the id follows.
-    fn notify(
-        &self,
-        replaces: Option<String>,
-        summary: String,
-        body: String,
-        actions: Vec<&'static str>,
-        answers: Option<UnboundedSender<Answer>>,
-    ) -> Arc<Mutex<Notice>> {
-        let notice = Arc::new(Mutex::new(Notice::default()));
-        let (conn, waiting, shown, n) = (
-            self.conn.clone(),
-            self.waiting.clone(),
-            self.shown.clone(),
-            notice.clone(),
-        );
-        tokio::spawn(async move {
-            let old = replaces
-                .as_ref()
-                .and_then(|k| shown.lock().unwrap().get(k).copied())
-                .unwrap_or(0);
-            let mut hints: HashMap<&str, ZValue> = HashMap::new();
-            let asking = answers.is_some();
-            if asking {
-                // Stays up until answered: critical urgency, and resident where the server knows it.
-                hints.insert("urgency", ZValue::U8(2));
-                hints.insert("resident", ZValue::Bool(true));
-            }
-            hints.insert("desktop-entry", ZValue::from("luch-recv"));
-            let args = (
-                "Luch",
-                old,
-                "video-display",
-                summary.as_str(),
-                body.as_str(),
-                actions,
-                hints,
-                if asking { 0i32 } else { -1 },
-            );
-            let id: u32 = match conn
-                .call_method(Some(NAME), PATH, Some(NAME), "Notify", &args)
-                .await
-                .and_then(|r| r.body().deserialize())
-            {
-                Ok(id) => id,
-                Err(e) => {
-                    eprintln!("[luch-recv] notification failed: {e}");
-                    return;
-                }
-            };
-            if let Some(k) = replaces {
-                shown.lock().unwrap().insert(k, id);
-            }
-            let closed = {
-                let mut n = n.lock().unwrap();
-                n.id = Some(id);
-                n.closed
-            };
-            if let Some(tx) = answers {
-                waiting.lock().unwrap().insert(id, tx);
-            }
-            if closed {
-                close(&conn, &waiting, id).await;
-            }
-        });
-        notice
-    }
-
-    fn closer(&self, notice: Arc<Mutex<Notice>>) -> Box<dyn FnOnce() + Send> {
-        let (conn, waiting) = (self.conn.clone(), self.waiting.clone());
-        Box::new(move || {
-            let id = {
-                let mut n = notice.lock().unwrap();
-                n.closed = true;
-                n.id
-            };
-            if let Some(id) = id {
-                if let Ok(rt) = tokio::runtime::Handle::try_current() {
-                    rt.spawn(async move { close(&conn, &waiting, id).await });
-                }
-            }
-        })
-    }
-}
-
-#[derive(Default)]
-struct Notice {
-    id: Option<u32>,
-    /// Taken down before the server gave its id: closed as soon as it does.
-    closed: bool,
-}
-
-async fn close(conn: &Connection, waiting: &Mutex<HashMap<u32, UnboundedSender<Answer>>>, id: u32) {
-    waiting.lock().unwrap().remove(&id);
-    let _ = conn
-        .call_method(Some(NAME), PATH, Some(NAME), "CloseNotification", &(id,))
-        .await;
-}
-
 /// The code as people read it: "123 456".
 pub fn spaced(code: &str) -> String {
     if code.len() == 6 {
         format!("{} {}", &code[..3], &code[3..])
     } else {
         code.to_string()
-    }
-}
-
-impl Prompt for Desktop {
-    fn code(&self, sender: &str, code: &str) -> Asked {
-        let code = spaced(code);
-        eprintln!("[luch-recv] {sender} wants to pair: type the code {code} on it");
-        let Some(b) = &self.bus else {
-            return Asked::new(None).0;
-        };
-        let (mut asked, tx) = Asked::new(None);
-        let n = b.notify(
-            None,
-            format!("{sender} wants to connect"),
-            format!("Type the code on it: {code}"),
-            if b.actions {
-                vec!["deny", "Deny"]
-            } else {
-                vec![]
-            },
-            Some(tx),
-        );
-        asked.on_close(b.closer(n));
-        asked
-    }
-
-    fn ask(&self, sender: &str, question: &str) -> Option<Asked> {
-        let b = self.bus.as_ref().filter(|b| b.actions)?;
-        eprintln!("[luch-recv] asking on the desktop: {sender} {question}");
-        let (mut asked, tx) = Asked::new(None);
-        let n = b.notify(
-            None,
-            format!("{sender} {question}"),
-            String::new(),
-            vec!["allow", "Allow", "deny", "Deny"],
-            Some(tx),
-        );
-        asked.on_close(b.closer(n));
-        Some(asked)
-    }
-
-    fn tell(&self, key: &str, summary: &str, body: &str) {
-        eprintln!(
-            "[luch-recv] {summary}{}{body}",
-            if body.is_empty() { "" } else { ": " }
-        );
-        if let Some(b) = &self.bus {
-            b.notify(
-                Some(key.to_string()),
-                summary.to_string(),
-                body.to_string(),
-                vec![],
-                None,
-            );
-        }
     }
 }
 
@@ -339,16 +79,5 @@ mod tests {
     fn codes_read_in_two_halves() {
         assert_eq!(spaced("123456"), "123 456");
         assert_eq!(spaced("12"), "12");
-    }
-
-    #[tokio::test]
-    async fn without_a_desktop_nothing_is_asked_and_the_code_waits() {
-        let d = Desktop::none();
-        assert!(d.ask("Linux Laptop", "wants to connect").is_none());
-        let mut shown = d.code("Linux Laptop", "123456");
-        assert!(
-            shown.answers.try_recv().is_err(),
-            "no answer: the code stays until the sender is done"
-        );
     }
 }

@@ -94,7 +94,7 @@ async fn an_ended_session_gives_its_memory_back() {
             listen: [127, 0, 0, 1].into(),
             plain_port: 0,
             tls_port: 0,
-            media: player::Config {
+            media: Arc::new(player::Gst::new(player::Config {
                 video_sink: "fakesink".into(),
                 audio_sink: "fakesink".into(),
                 window: Some((200, 100)),
@@ -102,7 +102,7 @@ async fn an_ended_session_gives_its_memory_back() {
                 audio_wait_ms: 30,
                 prefer_pcm: false,
                 tap: None,
-            },
+            })),
         },
         Arc::new(Nobody),
     )

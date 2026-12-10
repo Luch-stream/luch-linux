@@ -2,16 +2,18 @@
 //! is decoded (in hardware when the system has a decoder for it) and shown in a window of the stream's proportions;
 //! the sound is Opus or raw PCM, played through a jitter buffer just long enough for the network (playout.rs).
 
+pub use crate::media::{
+    announce, fit, opus_head, plays_opus, sound_formats, Decoder, Shown, AV1, AVC, HEVC, OPUS, PCM,
+};
+use crate::media::{AudioOut, Media, VideoOut};
 use crate::playout::{self, Playout};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
-use luch_proto::msg::{Bench, VideoDecoder};
-use std::collections::BTreeMap;
 use std::{
     str::FromStr,
     sync::{
-        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         Arc, Mutex,
     },
 };
@@ -48,27 +50,6 @@ impl Default for Config {
             tap: None,
         }
     }
-}
-
-/// The largest size of `w`x`h`'s proportions within the box, never larger than it is, even (4:2:0 chroma).
-pub fn fit(w: u32, h: u32, max: (u32, u32)) -> (u32, u32) {
-    if w == 0 || h == 0 || (w <= max.0 && h <= max.1) {
-        return (w, h);
-    }
-    let scale = (max.0 as f64 / w as f64).min(max.1 as f64 / h as f64);
-    let even = |v: f64| ((v.round() as u32) & !1).max(2);
-    (even(w as f64 * scale), even(h as f64 * scale))
-}
-
-/// Counts what reached the sink, and how long it took from the push.
-#[derive(Default)]
-pub struct Shown {
-    pub frames: AtomicU32,
-    /// Push to the sink, summed over `timed`, in µs.
-    pub latency_us: AtomicU64,
-    /// The frames that reached the sink with their timestamp: those `latency_us` knows about.
-    pub timed: AtomicU32,
-    pub decoder: Mutex<String>,
 }
 
 fn init() -> Result<(), String> {
@@ -286,9 +267,84 @@ impl Drop for Video {
     }
 }
 
-/// The sound formats (PROTOCOL.md 4): Opus, or raw 16-bit little-endian PCM, interleaved, in frames of 5 ms.
-pub const OPUS: &str = "audio/opus";
-pub const PCM: &str = "audio/pcm";
+/// luch-recv's own media: GStreamer's decoders, a window and the sound card.
+pub struct Gst {
+    pub cfg: Config,
+}
+
+impl Gst {
+    pub fn new(cfg: Config) -> Gst {
+        Gst { cfg }
+    }
+}
+
+impl Media for Gst {
+    fn decoders(&self) -> Vec<Decoder> {
+        decoders()
+    }
+
+    fn sound(&self) -> Vec<&'static str> {
+        sound_formats(plays_opus(), self.cfg.prefer_pcm)
+    }
+
+    fn video(
+        &self,
+        codec: &str,
+        _msg: &serde_json::Value,
+        _sender: &str,
+    ) -> Result<Box<dyn VideoOut>, String> {
+        Ok(Box::new(Video::new(codec, &self.cfg)?))
+    }
+
+    fn audio(
+        &self,
+        codec: &str,
+        rate: u32,
+        channels: u32,
+        frame_ms: f64,
+        _sender: &str,
+    ) -> Result<Box<dyn AudioOut>, String> {
+        Ok(Box::new(Audio::new(
+            codec, rate, channels, frame_ms, &self.cfg,
+        )?))
+    }
+}
+
+impl VideoOut for Video {
+    fn push(&self, au: &[u8], _pts_us: u32) {
+        Video::push(self, au)
+    }
+    fn error(&self) -> Option<(String, bool)> {
+        Video::error(self)
+    }
+    fn shown(&self) -> &Shown {
+        &self.shown
+    }
+    fn navigation(&self, tx: std::sync::mpsc::Sender<crate::input::Nav>) {
+        Video::navigation(self, tx)
+    }
+}
+
+impl AudioOut for Audio {
+    fn config(&self, head: &[u8]) {
+        Audio::config(self, head)
+    }
+    fn push(&self, seq: u32, pts: u32, packet: &[u8]) {
+        Audio::push(self, seq, pts, packet)
+    }
+    fn push_copy(&self, seq: u32, pts: u32, packet: &[u8], back_us: i32) {
+        Audio::push_copy(self, seq, pts, packet, back_us)
+    }
+    fn stats(&self) -> playout::Stats {
+        Audio::stats(self)
+    }
+    fn error(&self) -> Option<(String, bool)> {
+        Audio::error(self)
+    }
+    fn shown(&self) -> &Shown {
+        &self.shown
+    }
+}
 
 /// The sound: packets into the playout (playout.rs) as they arrive; a thread of its own takes 5 ms from it each time
 /// the sound card has room and pushes it to the sink, which paces it.
@@ -315,16 +371,6 @@ fn pcm_caps(rate: u32, channels: u32) -> gst::Caps {
         .build()
 }
 
-/// Rate and channels of a 19-byte OpusHead (RFC 7845): the codec-config packet.
-pub fn opus_head(b: &[u8]) -> Option<(u32, u32)> {
-    if b.len() < 19 || &b[..8] != b"OpusHead" {
-        return None;
-    }
-    let channels = b[9] as u32;
-    let rate = u32::from_le_bytes([b[12], b[13], b[14], b[15]]);
-    (channels > 0 && channels <= 2).then_some((if rate == 0 { 48_000 } else { rate }, channels))
-}
-
 impl Audio {
     /// `codec`: OPUS or PCM (the session refuses any other before this), at 48 kHz, in frames of `frame_ms`
     /// (`start.audio.frame_ms`: 2.5 to 60; packets of another length are played at their own).
@@ -337,18 +383,7 @@ impl Audio {
     ) -> Result<Audio, String> {
         init()?;
         let ch = channels.clamp(1, 2) as usize;
-        let dec: Box<dyn crate::playout::Decode> = if codec == PCM {
-            if rate != playout::RATE {
-                return Err(format!("PCM at {rate} Hz is not played, only at 48000"));
-            }
-            Box::new(playout::Pcm)
-        } else {
-            // Opus decodes to 48 kHz whatever it was made from.
-            Box::new(playout::Opus::new(crate::opus::Decoder::new(
-                playout::RATE,
-                ch,
-            )?))
-        };
+        let dec = crate::media::decoder_for(codec, rate, ch)?;
         // One frame waits in appsrc at most: the sink's own buffer is the only one after the playout.
         let frame_bytes = playout::FRAME * ch * 2;
         let desc = format!(
@@ -472,28 +507,12 @@ impl Drop for Audio {
     }
 }
 
-pub use luch_proto::session::{AV1, AVC, HEVC};
-
 /// The codecs this receiver takes: MIME type, GStreamer caps, parser.
 const CODECS: [(&str, &str, &str); 3] = [
     (AVC, "video/x-h264", "h264parse"),
     (HEVC, "video/x-h265", "h265parse"),
     (AV1, "video/x-av1", "av1parse"),
 ];
-
-/// A decoder this computer has for a codec, and what it can do (PROTOCOL.md 5, `hw.video`).
-#[derive(Debug, Clone, PartialEq)]
-pub struct Decoder {
-    pub mime: &'static str,
-    /// The GStreamer element: `vaav1dec`, `nvh265dec`, `dav1ddec`...
-    pub name: String,
-    /// It runs on the GPU or a media engine (its klass says Hardware), not on the processor.
-    pub hardware: bool,
-    /// The largest frame it takes, when its caps say (VA-API and NVDEC decoders read it from the driver).
-    pub max: Option<(u32, u32)>,
-    /// It takes 10-bit streams (a 10-bit profile in its caps, or a 10-bit format out).
-    pub ten_bit: bool,
-}
 
 /// What this computer decodes, for the welcome: each codec with a parser and a decoder, and the decoder used for it.
 /// A hardware decoder (VA-API, NVDEC, V4L2) beats a software one whatever their ranks; among the same kind, the
@@ -568,66 +587,10 @@ fn ten_bit(caps: &str) -> bool {
         .any(|k| caps.contains(k))
 }
 
-/// `hw.video` and `bench` of the welcome. Only hardware decoders go into `hw.video`, as on Android: a sender picks HEVC
-/// or AV1 by itself only where the GPU decodes it. There is no decoder benchmark, but a desktop GPU decodes all three
-/// in a millisecond or two, so `prefer` is the best codec it decodes in hardware (AV1, HEVC, then H.264).
-pub fn announce(dec: &[Decoder]) -> (BTreeMap<String, VideoDecoder>, Bench) {
-    let video: BTreeMap<String, VideoDecoder> = dec
-        .iter()
-        .filter(|d| d.hardware)
-        .map(|d| {
-            let c = VideoDecoder {
-                decoder: Some(d.name.clone()),
-                hardware: Some(true),
-                low_latency: Some(true),
-                ten_bit: Some(d.ten_bit),
-                max: d.max.map(|(w, h)| format!("{w}x{h}")),
-                ..Default::default()
-            };
-            (d.mime.to_string(), c)
-        })
-        .collect();
-    let prefer = luch_proto::session::CODECS
-        .into_iter()
-        .find(|m| video.contains_key(*m))
-        .unwrap_or(AVC);
-    let bench = Bench {
-        prefer: Some(prefer.to_string()),
-        ..Default::default()
-    };
-    (video, bench)
-}
-
-/// Whether Opus can be played here: libopus, which GStreamer's Opus plugin brings.
-pub fn plays_opus() -> bool {
-    crate::opus::available()
-}
-
-/// The welcome's `hw.audio`: the sound formats played here, best first. PCM needs no decoder, so it is always there;
-/// Opus first (a fraction of the bits) unless PCM is preferred.
-pub fn sound_formats(opus: bool, prefer_pcm: bool) -> Vec<&'static str> {
-    match (opus, prefer_pcm) {
-        (false, _) => vec![PCM],
-        (true, false) => vec![OPUS, PCM],
-        (true, true) => vec![PCM, OPUS],
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use gstreamer_video as gst_video;
-
-    #[test]
-    fn the_window_keeps_the_streams_proportions_within_its_box() {
-        let b = (1280, 800);
-        assert_eq!(fit(1920, 1080, b), (1280, 720));
-        assert_eq!(fit(1080, 2400, b), (360, 800), "a phone held upright");
-        assert_eq!(fit(1280, 720, b), (1280, 720), "never larger");
-        assert_eq!(fit(640, 480, b), (640, 480));
-        let (w, h) = fit(2560, 1080, b);
-        assert!(w % 2 == 0 && h % 2 == 0);
-    }
 
     fn dec(mime: &'static str, hardware: bool) -> Decoder {
         Decoder {
