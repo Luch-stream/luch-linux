@@ -212,6 +212,23 @@ check "a DIRECT- group owner's beacon with its WFD IE" sh -c \
     "grep -q 'SSID: DIRECT-' $RUN/dump && grep -Eiq 'WFD|50:6f:9a, data: 0a' $RUN/dump"
 [ -s $RUN/dump.err ] && note "scan dump: $(head -1 $RUN/dump.err)"
 
+# What the stack says, when a check failed: the TVs' logs and state, NetworkManager's and wpa_supplicant's.
+diag() {
+    echo "--- diagnostics -------------------------------------------------------------------------------------"
+    iw dev
+    ps -eo pid,args | grep '[w]pa_supplicant'
+    systemctl cat wpa_supplicant 2>/dev/null | grep -i '^ExecStart'
+    nmcli device
+    busctl call $WPAS /fi/w1/wpa_supplicant1 org.freedesktop.DBus.Properties Get ss $WPAS Interfaces 2>&1
+    for n in 1 2; do
+        echo "--- tv$n status"; wpa_cli -p $RUN/tv$n -i wlan$n status 2>&1
+        echo "--- tv$n interfaces"; ls $RUN/tv$n 2>&1
+        echo "--- tv$n log (tail)"; tail -n 40 $RUN/tv$n.log 2>/dev/null
+    done
+    echo "--- journal"; journalctl -b --no-pager -u NetworkManager -u wpa_supplicant 2>/dev/null | tail -n 80
+}
+[ $FAIL = 0 ] || diag
+
 if [ $KEEP = 1 ]; then
     echo "p2p-hwsim: kept up (logs in $RUN; run again without --keep to undo)"
 else
