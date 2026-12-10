@@ -88,6 +88,13 @@ const waiting = new Map();
  * ask); Firefox's background page can.
  */
 let darkToolbar = typeof matchMedia === "function" && matchMedia("(prefers-color-scheme: dark)").matches;
+/** The dark flag as last told, kept for the next start of the worker (Chrome stops it when idle). */
+function setDark(dark) {
+  if (darkToolbar === dark) return;
+  darkToolbar = dark;
+  if (typeof matchMedia !== "function") Promise.resolve(B.storage.local.set({ darkToolbar: dark })).catch(() => {});
+  showTray();
+}
 function showTray() {
   if (!B.action || !B.action.setIcon) return;
   const icon = LuchCore.trayIcon([...casts.values()].map((c) => c.state), darkToolbar);
@@ -106,7 +113,21 @@ const casts = new (class extends Map {
     showTray();
     return had;
   }
+  clear() {
+    super.clear();
+    showTray();
+  }
 })();
+
+// A new worker knows no cast: the mark at rest, in the ink last told.
+if (typeof matchMedia !== "function" && B.storage && B.storage.local) {
+  Promise.resolve(B.storage.local.get("darkToolbar"))
+    .then((v) => {
+      if (v && typeof v.darkToolbar === "boolean") darkToolbar = v.darkToolbar;
+    })
+    .catch(() => {})
+    .then(showTray);
+} else showTray();
 
 function connect() {
   if (port) return port;
@@ -122,6 +143,8 @@ function connect() {
     // The host is gone with whatever it passed on: nothing to fetch for it any more.
     for (const [, f] of fetches) f.stop();
     fetches.clear();
+    // Without the host no cast's state comes any more: the toolbar's mark goes back to rest.
+    casts.clear();
   });
   return port;
 }
@@ -760,7 +783,7 @@ B.runtime.onMessage.addListener((msg, sender, reply) => {
         return {};
       }
       case "cast":
-        if (typeof msg.dark === "boolean") darkToolbar = msg.dark; // the cast's own mark shows in that ink
+        if (typeof msg.dark === "boolean") setDark(msg.dark); // the cast's own mark shows in that ink
         return castFromTab(tabId, sender.frameId, sender.url, msg);
       case "castPage":
         return castPage(msg.tabId, msg.receiver);
@@ -792,10 +815,7 @@ B.runtime.onMessage.addListener((msg, sender, reply) => {
         return { seen: seen.get(tabId) || [] };
       case "scheme":
         // A page or the popup tells whether the browser is dark: the toolbar's mark is white there.
-        if (darkToolbar !== !!msg.dark) {
-          darkToolbar = !!msg.dark;
-          showTray();
-        }
+        setDark(!!msg.dark);
         return {};
       default:
         throw new Error("unknown op " + msg.op);

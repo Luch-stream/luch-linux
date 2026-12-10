@@ -25,6 +25,7 @@ function browser(page, { world = () => [], inFlight = () => {}, tabUrl = "https:
   const ev = (name) => ({ addListener: (f) => (on[name] = f) });
   const host = [];
   let fromHost = null;
+  let hostGone = null;
   const port = {
     postMessage(m) {
       host.push(JSON.parse(JSON.stringify(m))); // as the browser passes it: JSON
@@ -33,7 +34,7 @@ function browser(page, { world = () => [], inFlight = () => {}, tabUrl = "https:
         : m.op === "cast" ? "media" : true }));
     },
     onMessage: { addListener: (f) => (fromHost = f) },
-    onDisconnect: { addListener() {} },
+    onDisconnect: { addListener: (f) => (hostGone = f) },
   };
   const toFrames = [];
   const icons = []; // the toolbar's marks, as set
@@ -100,7 +101,7 @@ function browser(page, { world = () => [], inFlight = () => {}, tabUrl = "https:
   /** The episode's wait runs out (its 25 s timer, run now). */
   const giveUp = () => [...timers].reverse().find((t) => t.ms === 25000).f();
   const committed = (frameId, url) => on.committed({ tabId: TAB, frameId, url });
-  return { icons, ask, host, casts, navs, toFrames, injected, clock, settle, poll, headers, committed, giveUp, event: (m) => fromHost(m) };
+  return { gone: () => hostGone({ error: { message: "gone" } }), icons, ask, host, casts, navs, toFrames, injected, clock, settle, poll, headers, committed, giveUp, event: (m) => fromHost(m) };
 }
 
 /** A frame's "send this video": its own link, `at` s in. */
@@ -457,4 +458,14 @@ test("the toolbar's mark says a cast is on, paused, then over; white once a page
   assert.equal(b.icons.at(-1)[32], "icons/tray-paused-white-32.png");
   await b.ask({ op: "stop", receiver: "tv" }, { frameId: 4, url: KODIK });
   assert.equal(b.icons.at(-1)[16], "icons/tray-idle-white-16.png");
+});
+
+test("a new worker shows the mark at rest; the host going away takes the cast's mark with it", async () => {
+  const b = browser(site());
+  await b.settle();
+  assert.equal(b.icons[0][16], "icons/tray-idle-template-16.png");
+  await casting(b);
+  assert.equal(b.icons.at(-1)[16], "icons/tray-showing-template-16.png");
+  b.gone();
+  assert.equal(b.icons.at(-1)[16], "icons/tray-idle-template-16.png");
 });

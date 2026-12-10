@@ -98,12 +98,23 @@ struct Tray {
 const SHOWING: &str = include_str!("../icons/tray-showing-symbolic.svg");
 const SHOWING_NAME: &str = "luch-tray-showing-symbolic";
 
+/// The mark as written for the host: GTK recolours a `-symbolic` icon itself; Plasma takes the text colour of its
+/// theme where the drawing asks for it (the `ColorScheme-Text` class and its style sheet), and a host that does neither
+/// draws the ink of the copy.
+fn host_svg() -> String {
+    SHOWING.replacen(
+        r##" fill="#222222">"##,
+        r##" fill="currentColor" class="ColorScheme-Text"><style id="current-color-scheme" type="text/css">.ColorScheme-Text { color:#222222; }</style>"##,
+        1,
+    )
+}
+
 /// Writes the mark into `dir` for the tray host to find by name: flat, and as an icon theme (hicolor) for hosts that
 /// read the path as a theme. None when it cannot be written.
 fn write_marks(dir: &std::path::Path) -> Option<std::path::PathBuf> {
     for at in [dir.to_path_buf(), dir.join("hicolor/scalable/status")] {
         std::fs::create_dir_all(&at).ok()?;
-        std::fs::write(at.join(format!("{SHOWING_NAME}.svg")), SHOWING).ok()?;
+        std::fs::write(at.join(format!("{SHOWING_NAME}.svg")), host_svg()).ok()?;
     }
     Some(dir.to_path_buf())
 }
@@ -547,9 +558,21 @@ mod tests {
             let svg =
                 std::fs::read_to_string(dir.join(format!("{at}luch-tray-showing-symbolic.svg")))
                     .unwrap();
-            assert_eq!(svg, include_str!("../icons/tray-showing-symbolic.svg"));
+            assert_eq!(svg, host_svg());
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_written_mark_takes_the_panels_text_colour_and_keeps_the_drawing() {
+        let svg = host_svg();
+        assert!(
+            svg.contains(r#"class="ColorScheme-Text""#) && svg.contains("current-color-scheme")
+        );
+        assert!(svg.contains(r#"fill="currentColor""#) && !svg.contains("#222222\">"));
+        let paths = |s: &str| s.matches("<path ").count();
+        assert_eq!(paths(&svg), paths(SHOWING));
+        assert!(paths(SHOWING) > 10);
     }
 
     #[test]

@@ -997,12 +997,11 @@ class LuchToggle extends QuickMenuToggle {
 
     /** What is going on, as the top bar's mark says it (luch-parity spec/icons.json, `tray`). */
     _trayState(mirroring) {
-        const shows = mirroring.map(r => this._devices.get(r[0])?.show);
+        // luchd's Devices tells no show's playing or paused state: the mark knows no pause (spec/icons.json not_here).
         return Icons.tray({
             showing: mirroring.length > 0 || Boolean(this._group),
-            // A show still coming up (its steps over Wi-Fi Direct), while nothing else is shown yet.
+            // A show still coming up (its steps over Wi-Fi Direct).
             busy: mirroring.some(r => this._progress.has(r[0])),
-            paused: mirroring.length > 0 && shows.every(s => s?.state === 'paused'),
             // A pairing code to type waits for the person.
             attention: this._codeDialogs.size > 0,
         });
@@ -1074,8 +1073,7 @@ class LuchToggle extends QuickMenuToggle {
             const step = isMirroring && this._progress.has(id) ? progressLine(this._progress.get(id), T) : null;
             const row = new TvRow(Rows.label(name, model, isMirroring ? step ?? T.mirroringNow : '', this._devices.get(id)));
             const start = Icons.rowIcon({
-                way: view.way, showing: isMirroring, paused: this._devices.get(id)?.show?.state === 'paused',
-                name, model, screen: this._devices.get(id)?.screen,
+                way: view.way, showing: isMirroring, name, model, screen: this._devices.get(id)?.screen,
             });
             row.icon.gicon = start?.startsWith('way-') ? WaysMenu.icon(view.way) ?? ICON : gicon(start);
             WaysMenu.addBadges(row, view);
@@ -1494,6 +1492,11 @@ class LuchToggle extends QuickMenuToggle {
     }
 
     destroy() {
+        // A code dialog still open must not reach the indicator, which goes with this.
+        this._onTrayChanged = () => {};
+        for (const close of this._codeDialogs.values())
+            close();
+        this._codeDialogs.clear();
         this._stopStats();
         if (this._levelsTimer)
             GLib.source_remove(this._levelsTimer);
