@@ -2782,7 +2782,9 @@ impl Luch {
             match convert_media(&base, p, &welcome, None, srv, tv, me, None).await {
                 Ok(Some(m)) => {
                     (msg, converted) = (m, true);
-                    started_later(&mut msg, began.elapsed());
+                    if o.moved {
+                        started_later(&mut msg, began.elapsed());
+                    }
                 }
                 Ok(None) => {}
                 Err(e) => eprintln!("[luchd] {}: not converted: {e}", p.display()),
@@ -3094,7 +3096,9 @@ impl Luch {
             match convert_media(&msg, p, &welcome, None, srv, d.address, me, None).await {
                 Ok(Some(c)) => {
                     (msg, converted) = (c, true);
-                    started_later(&mut msg, began.elapsed());
+                    if o.moved {
+                        started_later(&mut msg, began.elapsed());
+                    }
                 }
                 Ok(None) => {}
                 Err(e) => eprintln!("[luchd] {}: not converted: {e}", p.display()),
@@ -3109,7 +3113,10 @@ impl Luch {
         m.fmp4 = converted;
         // A DLNA TV is told the playlist under the name its sink gave HLS (x-mpegurl or Apple's).
         if let (true, tv::Control::Dlna { sink, .. }) = (converted, &d.control) {
-            if let Some(name) = tv::dlna::hls_name(sink) {
+            let video = file
+                .as_ref()
+                .is_some_and(|f| !cast::mime_of(&f.to_string_lossy()).starts_with("audio/"));
+            if let Some(name) = tv::dlna::hls_name(sink, video) {
                 m.mime = name;
             }
         }
@@ -3140,6 +3147,8 @@ impl Luch {
                 })
             })
         };
+        // A play that fails, on any TV, ends the conversion made for it.
+        let mut ends = EndConv(converted.then_some((srv, d.address)));
         let (session, states) = match (d.kind, album) {
             (tv::Kind::AirPlay, Some(a)) => {
                 // Several photos: mirrored as stills, which turn without a new connection each.
@@ -3230,6 +3239,7 @@ impl Luch {
                 r => r.map_err(fdo::Error::Failed)?,
             },
         };
+        ends.0 = None;
         let (session, states) = match o.interval {
             Some(secs) if kind == "photo" => {
                 tv::album::slideshow(session, states, Duration::from_secs_f64(secs))
@@ -5211,14 +5221,28 @@ async fn convert_media(
     Ok(Some(m))
 }
 
+/// Ends the conversion served to a TV when dropped armed: a play that failed on its way.
+struct EndConv<'a>(Option<(&'a cast::Server, std::net::IpAddr)>);
+
+impl Drop for EndConv<'_> {
+    fn drop(&mut self) {
+        if let Some((srv, tv)) = self.0 {
+            srv.end_conv(tv);
+        }
+    }
+}
+
 /// A moved show's `start` (where the old TV was when it was asked) moved on by `took`, the time its conversion took
-/// to open: the old TV played on meanwhile. Not when it was paused, nor when it starts from the beginning.
+/// to open: the old TV played on meanwhile. Not when it was paused, nor when it starts from the beginning; only for a
+/// moved show (`moved`): a plain cast starts where it was asked.
 fn started_later(msg: &mut Value, took: Duration) {
     if msg["paused"] == true {
         return;
     }
     if let Some(at) = msg["start"].as_f64().filter(|s| *s > 0.0) {
-        msg["start"] = json!(at + took.as_secs_f64() * msg["rate"].as_f64().unwrap_or(1.0));
+        // To the millisecond (PROTOCOL.md 4p).
+        let later = at + took.as_secs_f64() * msg["rate"].as_f64().unwrap_or(1.0);
+        msg["start"] = json!((later * 1000.0).round() / 1000.0);
     }
 }
 

@@ -520,20 +520,23 @@ fn has_word(s: &str, w: &str) -> bool {
 }
 
 /// The RFC 6381 names of the tracks in an fMP4 init segment (what a converted playlist's pieces hold), in its order:
-/// `avc1.64001F`, `hvc1.2.4.L153.B0`, `av01.0.08M.10`, `mp4a.40.2`, `ac-3`, `ec-3`, `opus`, `flac`, `alac`. A master
-/// playlist's CODECS says them, which a Cast receiver reads (PROTOCOL.md 4b, "Cast, AirPlay and DLNA TVs"). A track
-/// of another kind, or a box that does not parse, is left out.
+/// `avc1.64001F`, `hvc1.2.4.L153.B0`, `av01.0.08M.10`, `vp09.00.31.08`, `mp4a.40.2`, `ac-3`, `ec-3`, `Opus`, `fLaC`,
+/// `alac`. A master playlist's CODECS says them, which a Cast receiver reads (PROTOCOL.md 4b, "Cast, AirPlay and DLNA
+/// TVs"). None at all when a track cannot be named (an entry of another kind, a box that does not parse): a CODECS
+/// without one of its tracks would tell the receiver the variant has no picture, or no sound.
 pub fn init_codecs(init: &[u8]) -> Vec<String> {
     let mut out = Vec::new();
-    walk(init, &mut out);
-    out
+    match walk(init, &mut out) {
+        Some(()) => out,
+        None => Vec::new(),
+    }
 }
 
 /// The boxes in `d`, as (type, body).
 fn boxes(d: &[u8]) -> Vec<([u8; 4], &[u8])> {
     let mut out = Vec::new();
     let mut i = 0usize;
-    while i + 8 <= d.len() {
+    while i.saturating_add(8) <= d.len() {
         let size = u32::from_be_bytes([d[i], d[i + 1], d[i + 2], d[i + 3]]) as usize;
         let kind = [d[i + 4], d[i + 5], d[i + 6], d[i + 7]];
         let (head, size) = match size {
@@ -545,7 +548,7 @@ fn boxes(d: &[u8]) -> Vec<([u8; 4], &[u8])> {
             }
             s => (8, s),
         };
-        if size < head || i + size > d.len() {
+        if size < head || i.checked_add(size).is_none_or(|end| end > d.len()) {
             break;
         }
         out.push((kind, &d[i + head..i + size]));
@@ -554,21 +557,21 @@ fn boxes(d: &[u8]) -> Vec<([u8; 4], &[u8])> {
     out
 }
 
-fn walk(d: &[u8], out: &mut Vec<String>) {
+/// The tracks' names into `out`; None when one cannot be named.
+fn walk(d: &[u8], out: &mut Vec<String>) -> Option<()> {
     for (kind, body) in boxes(d) {
         match &kind {
-            b"moov" | b"trak" | b"mdia" | b"minf" | b"stbl" => walk(body, out),
+            b"moov" | b"trak" | b"mdia" | b"minf" | b"stbl" => walk(body, out)?,
             // Its version and flags, its count, then the sample entries.
-            b"stsd" if body.len() > 8 => {
-                for (entry, e) in boxes(&body[8..]) {
-                    if let Some(c) = entry_codec(&entry, e) {
-                        out.push(c);
-                    }
+            b"stsd" => {
+                for (entry, e) in boxes(body.get(8..)?) {
+                    out.push(entry_codec(&entry, e)?);
                 }
             }
             _ => {}
         }
     }
+    Some(())
 }
 
 /// A sample entry's name, from its configuration box where the name carries the profile and level.
@@ -623,18 +626,30 @@ fn entry_codec(kind: &[u8; 4], e: &[u8]) -> Option<String> {
                 b1 & 0x1f
             ))
         }
+        b"vp09" => {
+            // A FullBox: version and flags, then profile, level, and the bit depth in the next byte's top 4 bits.
+            let c = child(78, b"vpcC")?;
+            Some(format!(
+                "vp09.{:02}.{:02}.{:02}",
+                c.get(4)?,
+                c.get(5)?,
+                c.get(6)? >> 4
+            ))
+        }
         b"mp4a" => {
             let esds = child(28, b"esds")?;
             // Version and flags, then the descriptors: the decoder config (4) has the object type, its specific
             // info (5) the audio object type in its first 5 bits.
             let d = esds.get(4..)?;
             let (oti, aot) = esds_types(d)?;
+            // The audio object type is said for MPEG-4 audio (0x40) only.
             Some(match aot {
-                Some(a) => format!("mp4a.{oti:X}.{a}"),
-                None => format!("mp4a.{oti:X}"),
+                Some(a) if oti == 0x40 => format!("mp4a.{oti:X}.{a}"),
+                _ => format!("mp4a.{oti:X}"),
             })
         }
-        b"ac-3" | b"ec-3" | b"Opus" | b"fLaC" | b"alac" => Some(tag.to_ascii_lowercase()),
+        // By their sample entries' codes, as RFC 6381 and HLS name them.
+        b"ac-3" | b"ec-3" | b"Opus" | b"fLaC" | b"alac" => Some(tag.to_string()),
         _ => None,
     }
 }
@@ -682,7 +697,15 @@ fn esds_types(d: &[u8]) -> Option<(u8, Option<u8>)> {
         .get(13..)
         .and_then(desc)
         .filter(|(t, _, _)| *t == 5)
-        .and_then(|(_, dsi, _)| dsi.first().map(|b| b >> 3));
+        .and_then(|(_, dsi, _)| {
+            // 5 bits; 31 says 32 more than the 6 bits after them (xHE-AAC: 42).
+            let a = dsi.first()? >> 3;
+            if a == 31 {
+                Some(32 + ((dsi.first()? & 0x07) << 3 | dsi.get(1)? >> 5))
+            } else {
+                Some(a)
+            }
+        });
     Some((oti, aot))
 }
 
@@ -1159,5 +1182,67 @@ mod tests {
             init_codecs(&[0, 0, 0, 200, b'm', b'o', b'o', b'v']).is_empty(),
             "a box longer than the data"
         );
+        let mut huge = vec![0, 0, 0, 1, b'm', b'o', b'o', b'v'];
+        huge.extend_from_slice(&u64::MAX.to_be_bytes());
+        assert!(init_codecs(&huge).is_empty(), "a 64-bit size past the end");
+    }
+
+    fn mp4_box(t: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut b = ((8 + body.len()) as u32).to_be_bytes().to_vec();
+        b.extend_from_slice(t);
+        b.extend_from_slice(body);
+        b
+    }
+
+    /// One track of each entry, as an init piece's moov holds them.
+    fn init_of(entries: &[Vec<u8>]) -> Vec<u8> {
+        let mut moov = Vec::new();
+        for e in entries {
+            let mut stsd = vec![0, 0, 0, 0, 0, 0, 0, 1];
+            stsd.extend_from_slice(e);
+            let stbl = mp4_box(b"stbl", &mp4_box(b"stsd", &stsd));
+            moov.extend(mp4_box(
+                b"trak",
+                &mp4_box(b"mdia", &mp4_box(b"minf", &stbl)),
+            ));
+        }
+        mp4_box(b"moov", &moov)
+    }
+
+    fn entry(t: &[u8; 4], fields: usize, kids: &[Vec<u8>]) -> Vec<u8> {
+        let mut b = vec![0; fields];
+        for k in kids {
+            b.extend_from_slice(k);
+        }
+        mp4_box(t, &b)
+    }
+
+    /// VP9 by its vpcC; Opus and FLAC by their entries' own codes; xHE-AAC's escaped audio object type; and a track
+    /// that cannot be named names none at all (spec/codecs.json in luch-parity).
+    #[test]
+    fn every_track_is_named_or_none_is() {
+        let opus = entry(b"Opus", 28, &[mp4_box(b"dOps", &[0; 11])]);
+        let flac = entry(b"fLaC", 28, &[mp4_box(b"dfLa", &[0; 42])]);
+        let vpcc = mp4_box(b"vpcC", &[1, 0, 0, 0, 0, 31, 0x82, 1, 1, 1, 0, 0]);
+        assert_eq!(
+            init_codecs(&init_of(&[opus.clone(), flac])),
+            ["Opus", "fLaC"]
+        );
+        assert_eq!(
+            init_codecs(&init_of(&[entry(b"vp09", 78, &[vpcc]), opus.clone()])),
+            ["vp09.00.31.08", "Opus"]
+        );
+        assert!(
+            init_codecs(&init_of(&[entry(b"vp09", 78, &[]), opus])).is_empty(),
+            "a picture that cannot be named: no CODECS rather than a sound-only one"
+        );
+        // ES descriptor (3): ES_ID, flags; decoder config (4): MPEG-4 audio, 12 more bytes; specific info (5).
+        let mut es = vec![3, 22, 0, 1, 0, 4, 17, 0x40, 0x15];
+        es.extend_from_slice(&[0; 11]);
+        es.extend_from_slice(&[5, 2, 0xF9, 0x40]);
+        let mut esds = vec![0, 0, 0, 0];
+        esds.extend_from_slice(&es);
+        let xhe = entry(b"mp4a", 28, &[mp4_box(b"esds", &esds)]);
+        assert_eq!(init_codecs(&init_of(&[xhe])), ["mp4a.40.42"]);
     }
 }

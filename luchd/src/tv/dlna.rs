@@ -83,16 +83,24 @@ impl Soap {
     }
 }
 
-/// How a DLNA sink names HLS among its `http-get` entries: Apple's name or one of the x-mpegurl ones, in its own
-/// spelling folded to lower case.
-pub fn hls_name(sink: &[String]) -> Option<String> {
-    sink.iter()
+/// How a DLNA sink names HLS among its `http-get` entries, in its own spelling folded to lower case: Apple's name
+/// first, then application/x-mpegurl, then any other x-mpegurl; an audio/ one only for a playlist without a picture
+/// (`video` false), since a TV takes an audio/ item for music.
+pub fn hls_name(sink: &[String], video: bool) -> Option<String> {
+    let names: Vec<String> = sink
+        .iter()
         .filter_map(|e| {
             let mut f = e.split(':');
             (f.next()? == "http-get").then_some(())?;
             f.nth(1).map(str::to_ascii_lowercase)
         })
-        .find(|m| m.ends_with("mpegurl"))
+        .filter(|m| m.ends_with("mpegurl") && (!video || !m.starts_with("audio/")))
+        .collect();
+    ["application/vnd.apple.mpegurl", "application/x-mpegurl"]
+        .iter()
+        .find_map(|want| names.iter().find(|m| m == want))
+        .or(names.first())
+        .cloned()
 }
 
 /// The DIDL-Lite that describes `m` in SetAVTransportURI: title, class, the protocolInfo TVs check before playing,
@@ -842,16 +850,33 @@ mod tests {
     fn a_converted_playlist_is_named_as_the_sink_names_hls() {
         let sink = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!(
-            hls_name(&sink(&[
-                "http-get:*:video/mp4:*",
-                "http-get:*:application/x-mpegURL:*"
-            ]))
+            hls_name(
+                &sink(&[
+                    "http-get:*:video/mp4:*",
+                    "http-get:*:application/x-mpegURL:*"
+                ]),
+                true
+            )
             .as_deref(),
             Some("application/x-mpegurl")
         );
         assert_eq!(
-            hls_name(&sink(&["rtsp-rtp-udp:*:application/x-mpegurl:*"])),
+            hls_name(&sink(&["rtsp-rtp-udp:*:application/x-mpegurl:*"]), true),
             None
+        );
+        // An audio/ name listed first is passed over for a video (a TV would take it for music), kept for sound.
+        let both = sink(&[
+            "http-get:*:audio/x-mpegurl:*",
+            "http-get:*:application/x-mpegurl:*",
+        ]);
+        assert_eq!(
+            hls_name(&both, true).as_deref(),
+            Some("application/x-mpegurl")
+        );
+        assert_eq!(hls_name(&sink(&["http-get:*:audio/mpegurl:*"]), true), None);
+        assert_eq!(
+            hls_name(&sink(&["http-get:*:audio/mpegurl:*"]), false).as_deref(),
+            Some("audio/mpegurl")
         );
         let m = Media {
             url: "http://192.168.1.20:47810/t/index.m3u8".into(),

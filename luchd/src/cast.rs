@@ -1186,6 +1186,9 @@ pub struct Options {
     /// link of at most 2048 characters; None when neither is there.
     pub page_title: Option<String>,
     pub page_icon: Option<String>,
+    /// A show moved from another TV (PROTOCOL.md 4p, "moved": true): its `start` is where the old TV was when asked,
+    /// moved on by the time a conversion takes to open. A plain cast's start stays as asked.
+    pub moved: bool,
 }
 
 /// The longest icon link of a media's page (PROTOCOL.md 4b).
@@ -1202,6 +1205,7 @@ impl Options {
             start: v["start"].as_f64().unwrap_or(0.0).max(0.0),
             via: v["via"].as_str().map(String::from),
             paused: v["paused"].as_bool().unwrap_or(false),
+            moved: v["moved"].as_bool().unwrap_or(false),
             rate: v["rate"].as_f64(),
             mime: v["mime"].as_str().map(String::from),
             poster: v["poster"].as_str().map(String::from),
