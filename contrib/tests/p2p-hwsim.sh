@@ -186,7 +186,13 @@ esac
 check "StopFind" busctl call $NM "$dev" $P2P StopFind
 
 # --- wpa_supplicant's own search: full, then social ----------------------------------------------------------------
-wdev=$(busctl call $WPAS /fi/w1/wpa_supplicant1 $WPAS GetInterface s p2p-dev-wlan0 2>/dev/null | awk '{print $2}' | tr -d '"')
+# Its P2P device where the driver gives wpa_supplicant one, else wlan0 itself (as luchd's wpas.rs picks).
+wifc=""
+for w in p2p-dev-wlan0 wlan0; do
+    wdev=$(busctl call $WPAS /fi/w1/wpa_supplicant1 $WPAS GetInterface s $w 2>/dev/null | awk '{print $2}' | tr -d '"')
+    [ -n "$wdev" ] && wifc=$w && break
+done
+[ -n "$wdev" ] && note "wpa_supplicant searches from $wifc"
 if [ -n "$wdev" ]; then
     wpeers() { busctl get-property $WPAS "$wdev" $WPAS.Interface.P2PDevice Peers | cut -d' ' -f3- | tr -d '"'; }
     wfind() {
@@ -202,7 +208,7 @@ if [ -n "$wdev" ]; then
     check "wpa_supplicant's Find, DiscoveryType start_with_full, hears both" wfind start_with_full
     check "wpa_supplicant's Find, DiscoveryType social, hears both" wfind social
 else
-    note "wpa_supplicant's p2p-dev-wlan0 not found on its D-Bus: its own search not tried"
+    note "wpa_supplicant has neither p2p-dev-wlan0 nor wlan0 on its D-Bus: its own search not tried"
 fi
 
 # --- a TV that keeps its own group, seen in the scan dump ---------------------------------------------------------
@@ -234,6 +240,7 @@ diag() {
         echo "--- tv$n interfaces"; ls $RUN/tv$n 2>&1
         echo "--- tv$n log (P2P setup)"; grep -E 'p2p-dev|P2P: (Add|Remov|Fail|Could)|Failed|failed' $RUN/tv$n.log 2>/dev/null | head -n 30
     done
+    echo "--- scan dump"; grep -E '^BSS|SSID|freq|50:6f:9a|WFD|P2P' $RUN/dump 2>/dev/null | head -n 30; cat $RUN/dump.err 2>/dev/null
     echo "--- journal"; journalctl -b --no-pager -u NetworkManager -u wpa_supplicant 2>/dev/null | tail -n 80
 }
 [ $FAIL = 0 ] || diag
