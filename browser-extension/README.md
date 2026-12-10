@@ -134,7 +134,8 @@ room TV.`). While it runs the background sends the page the new TV's states unde
 one's (its stop is the move's); after it, what this browser cast belongs to `T`, its episodes too, and the page hears
 `{"luch":"moved","from":R,"to":T,"name":…}` and drives `T`. A move made elsewhere (GNOME, luch-gui, `luchctl move`)
 reaches the extension as the host's `{"event":"moved","from":R,"to":T}` (luchd's `ShowMoved`, for a receiver this
-browser cast to) and does the same. Another cast of this browser on `T` is set aside while it runs and given back when
+browser cast to) and does the same; the old TV's `stopped` with `"reason":"moved"` before it does not end the page's
+cast (it ends after 15 s if no `moved` comes). Another cast of this browser on `T` is set aside while it runs and given back when
 the move did not happen. The popup's greyed reasons are in its language where it has words for them.
 
 **Episodes** (luch-android PROTOCOL.md 4b, "Episodes"). `options.nav` of a `cast` is the episode playing and its

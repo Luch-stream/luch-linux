@@ -580,3 +580,30 @@ test("a move that did not happen gives another tab's cast on the new TV back, an
   const states = b.toFrames.filter((f) => f.msg.luch === "state").map((f) => [f.tabId, f.msg.receiver, f.msg.state.pos]);
   assert.deepEqual(states.slice(-2), [[9, "tv2", 7], [5, "tv", 140]]);
 });
+
+test("a move made elsewhere: the old TV's stop for it does not end the page's cast, the moved event takes it on", async () => {
+  const b = browser(site());
+  await casting(b);
+  // luchd stops the old TV before it says the move is over: that stop says "moved".
+  b.event({ event: "state", receiver: "tv", state: { state: "stopped", reason: "moved" } });
+  await b.settle();
+  assert.ok(!b.toFrames.some((f) => f.msg.luch === "state" && f.msg.state.state === "stopped"), "the page keeps its cast");
+  b.event({ event: "moved", from: "tv", to: "tv2" });
+  b.event({ event: "state", receiver: "tv2", state: { state: "playing", pos: 140 } });
+  await b.settle();
+  assert.deepEqual(b.toFrames.filter((f) => f.msg.luch === "moved").map((f) => [f.msg.from, f.msg.to]), [["tv", "tv2"]]);
+  const last = b.toFrames.filter((f) => f.msg.luch === "state").at(-1).msg;
+  assert.deepEqual([last.receiver, last.state.pos], ["tv2", 140]);
+});
+
+test("a move onto a TV this same page cast to before and saw end leaves the moved page alone", async () => {
+  const b = browser(site());
+  await b.ask(castMsg("https://cdn.example/ep4/master.m3u8", 0, { receiver: "tv2" }), { frameId: 4, url: KODIK });
+  b.event({ event: "state", receiver: "tv2", state: { state: "ended", pos: 1400 } });
+  await casting(b);
+  const r = await b.ask({ op: "move", receiver: "tv", to: "tv2" });
+  assert.equal(r.ok, true, r.error);
+  await b.settle();
+  const stops = b.toFrames.filter((f) => f.msg.luch === "state" && f.msg.state.state === "stopped");
+  assert.deepEqual(stops, [], "nothing tells the page its cast stopped");
+});
