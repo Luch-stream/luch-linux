@@ -241,7 +241,7 @@ diag() {
         echo "--- tv$n log (P2P setup)"; grep -E 'p2p-dev|P2P: (Add|Remov|Fail|Could)|Failed|failed' $RUN/tv$n.log 2>/dev/null | head -n 30
     done
     echo "--- scan dump"; cat $RUN/dump.err 2>/dev/null
-    awk '/^BSS/ {p = ($0 ~ /^BSS 52:/)} p' $RUN/dump 2>/dev/null | head -n 80
+    awk '/^BSS/ {p = ($0 ~ /^BSS 52:/)} p' $RUN/dump 2>/dev/null | sed -n '/Version2/,$p' | head -n 40
     echo "--- journal"; journalctl -b --no-pager -u NetworkManager -u wpa_supplicant 2>/dev/null | tail -n 80
 }
 [ $FAIL = 0 ] || diag
