@@ -90,6 +90,8 @@ int luch_conv_encoder_opens(const char *name, const char *device, int bits);
 int luch_conv_vtt(const char *path, const int *index, int n, const volatile int *stop, char **out, size_t *len,
                   char *err, size_t en);
 void luch_conv_free(void *p);
+// sizeof(LuchProbe) and sizeof(LuchConvCfg): a binding's own copies of them must be as big.
+size_t luch_conv_struct_size(int which);
 // For a test: a 64x64 black picture in `fmt` (0 yuv420p, 1 nv12, 2 p010) with an opaque white 16x16 subtitle bitmap
 // on a 128x128 canvas at (32,32) blended in, in BT.709 SDR (`trc` 1), PQ (16) or HLG (18); out: Y, U, V inside it
 // (at 20,20) and Y outside (at 4,4), in the format's own code values.
