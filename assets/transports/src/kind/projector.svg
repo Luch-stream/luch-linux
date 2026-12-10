@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#222" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+  <!-- A projector: a box with its lens on the right, a beam leaving it upward. -->
+  <rect x="1.75" y="6.25" width="12.5" height="6.5" rx="2"/>
+  <circle cx="10.5" cy="9.5" r="1.6" stroke-width="1.25"/>
+  <path d="M4.25 9.5h2.5M9 3.75l-1-1.5M12 3.75l1-1.5M10.5 3.5V1.75" stroke-width="1.25"/>
+</svg>
