@@ -16,8 +16,8 @@
 # (allowed by the Wi-Fi Display spec) is stood in for by one with wifi_display off.
 #
 # Root only, on a machine (or VM) whose kernel has mac80211_hwsim and where losing NetworkManager's Wi-Fi for a minute
-# does not matter: it loads hwsim with three radios, keeps NetworkManager to the first (wlan0) and runs the TVs on the
-# others. Idempotent; everything is undone at the end (--keep leaves it up to look around).
+# does not matter: it loads hwsim with four radios, keeps NetworkManager to the first (wlan0), runs the TVs on the
+# next two and scans passively with the last (wlan3). Idempotent; everything is undone at the end (--keep leaves it up to look around).
 #
 # On a Mac (Apple silicon), in a Lima VM (Ubuntu's generic kernel has the module in linux-modules-extra):
 #
@@ -81,14 +81,14 @@ wifi.backend=wpa_supplicant
 EOF
 systemctl stop NetworkManager
 systemctl stop wpa_supplicant 2>/dev/null
-if ! modprobe mac80211_hwsim radios=3 2>/dev/null; then
+if ! modprobe mac80211_hwsim radios=4 2>/dev/null; then
     echo "p2p-hwsim: SKIP: this kernel has no mac80211_hwsim ($(uname -r))"
     cleanup
     exit 77
 fi
 i=0
-while [ $i -lt 50 ] && ! { [ -e /sys/class/net/wlan0 ] && [ -e /sys/class/net/wlan2 ]; }; do sleep 0.1; i=$((i + 1)); done
-check "three simulated radios (wlan0-wlan2)" test -e /sys/class/net/wlan2
+while [ $i -lt 50 ] && ! { [ -e /sys/class/net/wlan0 ] && [ -e /sys/class/net/wlan3 ]; }; do sleep 0.1; i=$((i + 1)); done
+check "four simulated radios (wlan0-wlan3)" test -e /sys/class/net/wlan3
 # Any Wi-Fi Direct device left on them all the same goes.
 for w in $(iw dev | awk '/wdev/ {w = $2} /type P2P-device/ {print w}'); do iw wdev "$w" del; done
 check "no Wi-Fi Direct device on the radios before anyone starts" sh -c "! iw dev | grep -q 'type P2P-device'"
@@ -219,20 +219,10 @@ while [ $i -lt 50 ] && ! iw dev | grep -q 'type P2P-GO'; do sleep 0.2; i=$((i + 
 sleep 1
 # Passive scans: a group owner (hostapd) puts its P2P and WFD IEs in a probe response only for a request that carried
 # them, so an active scan's entry shows neither; its beacon always has both, and beacons are what the scan dump holds
-# from the system's own background scans. One short passive scan can miss the beacon (the entry then keeps an
-# earlier probe response's elements), so it is asked again until the beacon is in, five times at most.
-# wpa_supplicant owns wlan0's scans, so it is asked (as NetworkManager asks it); iw only where it cannot be.
-wl0=$(busctl call $WPAS /fi/w1/wpa_supplicant1 $WPAS GetInterface s wlan0 2>/dev/null | awk '{print $2}' | tr -d '"')
-passive() {
-    if [ -n "$wl0" ] && busctl call $WPAS "$wl0" $WPAS.Interface Scan 'a{sv}' 2 Type s passive \
-        Channels 'a(uu)' 1 2437 20 >/dev/null 2>$RUN/scan.err; then
-        echo "by wpa_supplicant"
-    elif iw dev wlan0 scan trigger freq 2437 passive >/dev/null 2>>$RUN/scan.err; then
-        echo "by iw"
-    else
-        echo "none could be started: $(tr '\n' ' ' <$RUN/scan.err)"
-    fi
-}
+# from the system's own background scans. They are made on wlan3, a radio nobody else uses: wlan0's wpa_supplicant
+# keeps a scan asked of it pending while its Wi-Fi Direct work holds the radio. One scan can miss the beacon, so it
+# is made again until the beacon is in, five times at most.
+ip link set wlan3 up
 id luchhwsim >/dev/null 2>&1 || useradd -M -s /usr/sbin/nologin luchhwsim
 # The WFD IE (50:6f:9a type 0x0a) in the group owner's DIRECT-xy entry: iw -u prints a WFA element it does not know
 # as "WFA 0x0a, data: ..." (older ones as vendor data, newer may name it WFD).
@@ -240,11 +230,12 @@ go_wfd() { awk '/^BSS/ {p = 0} /SSID: DIRECT-../ {p = 1} p' $RUN/dump | grep -Ei
 n=0
 while [ $n -lt 5 ]; do
     n=$((n + 1))
-    how=$(passive)
-    sleep 3
-    su -s /bin/sh luchhwsim -c "iw dev wlan0 scan dump -u" >$RUN/dump 2>$RUN/dump.err
+    iw dev wlan3 scan freq 2437 passive >/dev/null 2>$RUN/scan.err || sleep 1
+    su -s /bin/sh luchhwsim -c "iw dev wlan3 scan dump -u" >$RUN/dump 2>$RUN/dump.err
     go_wfd && break
 done
+how="by iw on wlan3"
+[ -s $RUN/scan.err ] && how="$how ($(head -1 $RUN/scan.err))"
 note "scan: passive, on 2437 MHz, $how; $n asked"
 check "the scan dump can be read without root" test -s $RUN/dump
 check "a DIRECT- group owner's beacon with its WFD IE" go_wfd
