@@ -299,6 +299,63 @@ where
     Ok((c, w))
 }
 
+/// How well this machine keeps time while a test runs: a thread sleeps 1 ms at a time and keeps the most it overslept.
+/// On a busy machine (other builds, an unoptimised build) packets reach the playout in bursts no network made, and
+/// what only time spoils (sound concealed, frames per second) is not judged then; what does not depend on time is.
+pub struct Stalls {
+    worst_us: Arc<std::sync::atomic::AtomicU64>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Default for Stalls {
+    fn default() -> Self {
+        Self::watch()
+    }
+}
+
+impl Stalls {
+    /// The most a machine may stall and its take still be judged for timing.
+    pub const KEPT: Duration = Duration::from_millis(5);
+
+    pub fn watch() -> Stalls {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        let (worst_us, stop) = (
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (w, s) = (worst_us.clone(), stop.clone());
+        std::thread::spawn(move || {
+            while !s.load(Ordering::Relaxed) {
+                let t = std::time::Instant::now();
+                std::thread::sleep(Duration::from_millis(1));
+                let over = t.elapsed().saturating_sub(Duration::from_millis(1));
+                w.fetch_max(over.as_micros() as u64, Ordering::Relaxed);
+            }
+        });
+        Stalls { worst_us, stop }
+    }
+
+    /// The longest stall so far.
+    pub fn worst(&self) -> Duration {
+        Duration::from_micros(self.worst_us.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Whether the machine kept time (stalled no more than `KEPT`); says so when it did not.
+    pub fn kept(&self) -> bool {
+        let w = self.worst();
+        if w > Self::KEPT {
+            eprintln!("this machine stalled {w:?}: what only time spoils is not judged");
+        }
+        w <= Self::KEPT
+    }
+}
+
+impl Drop for Stalls {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Opus as luchd sends it: `packets` packets of `ms` of a 440 Hz tone, 48 kHz stereo.
 pub fn opus_tone(packets: usize, ms: usize) -> Result<Vec<Vec<u8>>, String> {
     let mut enc = opus::Encoder::new(48_000, 2)?;

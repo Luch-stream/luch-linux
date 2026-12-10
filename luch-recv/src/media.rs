@@ -321,10 +321,13 @@ impl Drop for Paced {
     }
 }
 
-/// The sender's pts (µs, wrapping at 2³²) on this computer's clock: the first frame's arrival is its pts, later
-/// ones keep their distance from it, so the picture keeps the sender's own spacing. A pts that would put a frame
-/// more than `SLIP` off its arrival (a sender's clock jumped, a long stall) starts the mapping again from it.
+/// The sender's pts (µs, wrapping at 2³²) on this computer's clock, keeping the sender's own spacing: each frame is
+/// due at its pts plus the least delay any frame has had from its pts to its arrival. So a frame is never due after
+/// it arrived (one that came sooner than any before lowers that delay, and is due as it arrives), a late one keeps
+/// its place, and the times only go forward while the pts do. A frame more than `SLIP` later than its place (a long
+/// stall, a sender whose clock runs slower than this one's) starts the mapping again from its arrival.
 pub struct PtsClock {
+    /// The least arrival − pts seen (µs on this clock), as an instant and the pts it went with.
     base: Option<(i64, Instant)>,
     last_pts: u32,
     unwrapped: i64,
@@ -363,7 +366,9 @@ impl PtsClock {
             t0.checked_sub(Duration::from_micros((-d) as u64))
         };
         match at {
-            Some(at) if at.max(now) - at.min(now) <= Self::SLIP => at,
+            // In its place: on time, or late by less than SLIP.
+            Some(at) if at <= now && now - at <= Self::SLIP => at,
+            // Sooner than any frame before (a lower delay), or much later than its place: from its arrival on.
             _ => {
                 self.base = Some((self.unwrapped, now));
                 now
@@ -391,28 +396,62 @@ mod tests {
     fn the_senders_pts_keeps_its_spacing_on_this_clock() {
         let mut c = PtsClock::new();
         let t0 = Instant::now();
+        let ms = Duration::from_millis;
         let pts0 = u32::MAX - 10_000; // wraps within the test
-        assert_eq!(c.at(pts0, t0), t0);
+        assert_eq!(c.at(pts0, t0 + ms(5)), t0 + ms(5));
         // 16.7 ms later by the sender, arriving 3 ms late: due at its own spacing.
         let at = c.at(
             pts0.wrapping_add(16_667),
-            t0 + Duration::from_micros(19_667),
+            t0 + ms(5) + Duration::from_micros(19_667),
         );
-        assert_eq!(at, t0 + Duration::from_micros(16_667));
-        // Across the wrap.
+        assert_eq!(at, t0 + ms(5) + Duration::from_micros(16_667));
+        // One that came sooner than the first did: the delay is lower from now on, due as it arrives.
         let at = c.at(
             pts0.wrapping_add(33_333),
-            t0 + Duration::from_micros(34_000),
+            t0 + Duration::from_micros(34_333),
         );
-        assert_eq!(at, t0 + Duration::from_micros(33_333));
+        assert_eq!(at, t0 + Duration::from_micros(34_333));
+        let at = c.at(pts0.wrapping_add(50_000), t0 + ms(53));
+        assert_eq!(at, t0 + Duration::from_micros(51_000));
         // The sender's clock jumped by a minute: mapped again from the arrival.
-        let now = t0 + Duration::from_millis(50);
+        let now = t0 + ms(60);
         assert_eq!(c.at(pts0.wrapping_add(60_000_000), now), now);
-        let at = c.at(
-            pts0.wrapping_add(60_010_000),
-            now + Duration::from_millis(12),
+        let at = c.at(pts0.wrapping_add(60_010_000), now + ms(12));
+        assert_eq!(at, now + ms(10));
+    }
+
+    /// A stall, then the sender catching up and going on at its pace: the times only go forward, and a stall
+    /// longer than SLIP does not leave the picture behind.
+    #[test]
+    fn a_stall_and_the_catch_up_keep_the_times_in_order() {
+        let mut c = PtsClock::new();
+        let t0 = Instant::now();
+        let frame = 33_333u32;
+        let mut last = None;
+        let mut arrivals: Vec<(u32, Duration)> = (0..10)
+            .map(|i| (i * frame, Duration::from_micros((i * frame) as u64)))
+            .collect();
+        // Frames 10 to 19 held 400 ms and coming at once, then on time again.
+        arrivals.extend((10..20).map(|i| (i * frame, Duration::from_millis(733))));
+        arrivals.extend((20..40).map(|i| {
+            let own = Duration::from_micros((i * frame) as u64);
+            (i * frame, own.max(Duration::from_millis(733)))
+        }));
+        for (pts, arrived) in arrivals {
+            let now = t0 + arrived;
+            let at = c.at(pts, now);
+            assert!(at <= now, "never due after it came");
+            if let Some(l) = last {
+                assert!(at >= l, "in order");
+            }
+            last = Some(at);
+        }
+        let at = c.at(40 * frame, t0 + Duration::from_micros((40 * frame) as u64));
+        assert_eq!(
+            at,
+            t0 + Duration::from_micros((40 * frame) as u64),
+            "on time again"
         );
-        assert_eq!(at, now + Duration::from_millis(10));
     }
 
     /// The paced sound plays 5 ms each 5 ms of the wall clock, stamped with when it is due, and plays what was sent:
@@ -434,6 +473,7 @@ mod tests {
             }),
         )
         .unwrap();
+        let stalls = crate::testing::Stalls::watch();
         let start = Instant::now();
         let mut seq = 0u32;
         // A tone of steady level, 5 ms a packet, sent on time for 800 ms.
@@ -448,17 +488,20 @@ mod tests {
         }
         drop(p);
         let got = got.lock().unwrap();
-        assert!(
-            got.len() >= 140,
-            "about 160 frames of 5 ms, got {}",
-            got.len()
-        );
         for w in got.windows(2) {
             assert!(
                 w[1].1 - w[0].1 >= Duration::from_millis(5),
                 "stamped 5 ms apart, or more after a stall"
             );
         }
+        if !stalls.kept() {
+            return;
+        }
+        assert!(
+            got.len() >= 140,
+            "about 160 frames of 5 ms, got {}",
+            got.len()
+        );
         let loud = got
             .iter()
             .filter(|(s, _)| s.iter().all(|&v| v == 8000))

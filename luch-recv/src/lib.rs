@@ -13,7 +13,7 @@ pub mod opus;
 pub mod player;
 pub mod playout;
 pub mod session;
-#[cfg(feature = "testing")]
+#[cfg(any(test, feature = "testing"))]
 pub mod testing;
 pub mod tls;
 

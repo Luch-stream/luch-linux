@@ -185,7 +185,7 @@ pub async fn run(codec: &'static str, secs: u64, drift_ppm: f64, way: Way) -> Ru
             listen: [127, 0, 0, 1].into(),
             plain_port: 0,
             tls_port: 0,
-            media: luch_recv::player::Config {
+            media: std::sync::Arc::new(luch_recv::player::Gst::new(luch_recv::player::Config {
                 video_sink: "fakesink".into(),
                 // The model sound card (luch-recv's dac.rs): a 20 ms ring, played by the wall clock.
                 audio_sink: "appsink caps=audio/x-raw,format=S16LE,layout=interleaved,rate=48000,channels=2 \
@@ -196,7 +196,7 @@ pub async fn run(codec: &'static str, secs: u64, drift_ppm: f64, way: Way) -> Ru
                 audio_wait_ms: 30,
                 prefer_pcm: codec == crate::limits::PCM,
                 tap: Some(wav.clone()),
-            },
+            })),
         },
         Arc::new(NoOne),
     )

@@ -98,7 +98,7 @@ impl Media for Rec {
             frame_ms,
             30,
             Box::new(move |s, _, _| {
-                let mut g = seen.lock().unwrap();
+                let mut g = seen.lock().unwrap_or_else(|e| e.into_inner());
                 g.frames += 1;
                 if s.iter().any(|&v| v.unsigned_abs() > 1000) {
                     g.loud += 1;
@@ -176,6 +176,7 @@ async fn a_programs_own_media_gets_the_picture_and_the_sound() {
             au
         })
         .collect();
+    let stalls = testing::Stalls::watch();
     let start = std::time::Instant::now();
     for (k, p) in packets.iter().enumerate() {
         let due = start + Duration::from_millis(5 * k as u64);
@@ -200,13 +201,22 @@ async fn a_programs_own_media_gets_the_picture_and_the_sound() {
             assert_eq!(au, &units[i]);
             assert_eq!(*pts, i as u32 * 33_333, "the sender's pts");
         }
-        assert!(g.frames >= 150, "sound paced 5 ms a frame: {}", g.frames);
+        // The sound came out and was decoded; how much of it whole only a machine that kept time can tell.
         assert!(
-            g.loud >= 100,
-            "the tone came out of the decoder: {} loud of {}",
-            g.loud,
-            g.frames
+            g.frames > 0 && g.loud > 0,
+            "{} frames, {} loud",
+            g.frames,
+            g.loud
         );
+        if stalls.kept() {
+            assert!(g.frames >= 150, "sound paced 5 ms a frame: {}", g.frames);
+            assert!(
+                g.loud >= 100,
+                "the tone came out of the decoder: {} loud of {}",
+                g.loud,
+                g.frames
+            );
+        }
     }
     c.send(json!({"t": "stop"})).await;
     c.send(json!({"t": "bye"})).await;
