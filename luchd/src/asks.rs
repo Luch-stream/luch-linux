@@ -31,11 +31,7 @@ pub const PORT: u16 = 47804;
 /// The TLS handshake and the request must come this fast.
 const HELLO: Duration = Duration::from_secs(5);
 /// How long the person is asked.
-const ASK: Duration = if cfg!(test) {
-    Duration::from_millis(500)
-} else {
-    Duration::from_secs(rule::ASK_S)
-};
+const ASK: Duration = Duration::from_secs(rule::ASK_S);
 
 /// What the ask port needs from luchd: whether it shows its screen on a TV, the question to the person, and the
 /// show itself.
@@ -141,6 +137,8 @@ pub struct Asks {
     started: Mutex<Started>,
     /// Open connections by address (CONNS, CONNS_PER_ADDRESS).
     open: Mutex<HashMap<std::net::IpAddr, usize>>,
+    /// How long the person is asked (`ASK`; a test's own).
+    ask: Duration,
 }
 
 /// One connection counted while it lasts.
@@ -177,6 +175,17 @@ impl Asks {
         host: Arc<dyn Host>,
         me: String,
     ) -> io::Result<Arc<Self>> {
+        Self::asking_for(dir, ident, host, me, ASK)
+    }
+
+    /// `new`, the person asked for `ask`.
+    fn asking_for(
+        dir: PathBuf,
+        ident: &pair::Identity,
+        host: Arc<dyn Host>,
+        me: String,
+        ask: Duration,
+    ) -> io::Result<Arc<Self>> {
         Ok(Arc::new(Asks {
             dir,
             acceptor: ident.acceptor()?,
@@ -185,6 +194,7 @@ impl Asks {
             limits: Mutex::new((History::default(), false)),
             started: Mutex::default(),
             open: Mutex::default(),
+            ask,
         }))
     }
 
@@ -322,7 +332,7 @@ impl Asks {
             let _ = rd.read(&mut one).await;
         };
         let person = tokio::select! {
-            p = tokio::time::timeout(ASK, self.host.ask(&req.id, &name, offer)) => p.unwrap_or(Person::Timeout),
+            p = tokio::time::timeout(self.ask, self.host.ask(&req.id, &name, offer)) => p.unwrap_or(Person::Timeout),
             _ = withdrawn => {
                 eprintln!("[luchd] {name} withdrew its request");
                 return Ok(());
@@ -473,7 +483,12 @@ mod tests {
 
     const TV: &str = "6f1c2a9e-4b7d-4e3a-9c21-0d5e8f7a6b13";
 
+    /// The person asked for a minute: a test's TVs come and go within it however busy the machine is.
     async fn rig(answer: Option<Person>) -> Rig {
+        rig_asking_for(answer, Duration::from_secs(60)).await
+    }
+
+    async fn rig_asking_for(answer: Option<Person>, ask: Duration) -> Rig {
         let dir = std::env::temp_dir().join(format!("luch-asks-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(dir.join("tv")).unwrap();
         let sender = Arc::new(pair::Identity::load(&dir).unwrap());
@@ -486,7 +501,14 @@ mod tests {
             showing: Mutex::default(),
             reported: Mutex::default(),
         });
-        let asks = Asks::new(dir.clone(), &sender, fake.clone(), "Linux Laptop".into()).unwrap();
+        let asks = Asks::asking_for(
+            dir.clone(),
+            &sender,
+            fake.clone(),
+            "Linux Laptop".into(),
+            ask,
+        )
+        .unwrap();
         let l = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = l.local_addr().unwrap().port();
         tokio::spawn(asks.serve(l));
@@ -736,7 +758,7 @@ mod tests {
 
     #[tokio::test]
     async fn nobody_answering_is_a_timeout() {
-        let r = rig(None).await;
+        let r = rig_asking_for(None, Duration::from_millis(500)).await;
         pair::pin(&r.dir, TV, &r.tv.fp, "Living room TV").unwrap();
         let mut rd = request(&r, TV).await;
         assert_eq!(answer(&mut rd).await["answer"], "asking");

@@ -63,7 +63,7 @@ pub struct Knobs {
 struct State {
     mux: Mux,
     rtp: Rtp,
-    /// Capture time + `offset` = our clock (µs since `epoch`).
+    /// Capture time + `offset` = our clock (µs since the sender opened, `Clock`).
     offset: Option<i64>,
     last_psi: Option<u64>,
     last_pcr: Option<u64>,
@@ -76,10 +76,19 @@ struct State {
     out: Vec<u8>,
 }
 
+/// The stream's clock (the PCR's).
+enum Clock {
+    /// This process' monotonic clock since the sender opened.
+    Since(Instant),
+    /// A test's (`Sender::on_hand_clock`).
+    #[cfg(test)]
+    Hand(std::sync::Arc<AtomicU64>),
+}
+
 pub struct Sender {
     sock: UdpSocket,
     knobs: Knobs,
-    epoch: Instant,
+    clock: Clock,
     st: Mutex<State>,
     pub counters: Counters,
     /// The sink's PAUSE: nothing goes out until its PLAY.
@@ -108,7 +117,7 @@ impl Sender {
         Ok(Sender {
             sock,
             knobs,
-            epoch: Instant::now(),
+            clock: Clock::Since(Instant::now()),
             st: Mutex::new(State {
                 mux: if knobs.aac {
                     Mux::new(knobs.video, false).with_aac()
@@ -167,7 +176,20 @@ impl Sender {
     }
 
     fn now(&self) -> u64 {
-        self.epoch.elapsed().as_micros() as u64
+        match &self.clock {
+            Clock::Since(epoch) => epoch.elapsed().as_micros() as u64,
+            #[cfg(test)]
+            Clock::Hand(us) => us.load(Ordering::SeqCst),
+        }
+    }
+
+    /// The sender on a clock of the test's own (µs, from 0), moved by hand: what it sends does not hang on how
+    /// busy the machine is.
+    #[cfg(test)]
+    pub(crate) fn on_hand_clock(mut self) -> (Sender, std::sync::Arc<AtomicU64>) {
+        let us = std::sync::Arc::new(AtomicU64::new(0));
+        self.clock = Clock::Hand(us.clone());
+        (self, us)
     }
 
     /// The capture time `pts` on our clock; the clock is set at the first frame and again after a jump.

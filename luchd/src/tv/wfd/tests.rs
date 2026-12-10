@@ -3,7 +3,10 @@
 
 use std::{
     net::SocketAddr,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 
@@ -505,13 +508,105 @@ fn knobs() -> Knobs {
     }
 }
 
+/// A sender on a clock of the test's own (`Sender::on_hand_clock`), the loopback "sink" it sends to, and how far
+/// that sink got (`Paced`).
+fn timed_sender() -> (Arc<Sender>, Arc<AtomicU64>, std::net::UdpSocket, Paced) {
+    let rx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    rx.set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    let sock = Sender::socket("127.0.0.1".parse().unwrap()).unwrap();
+    let (s, clock) = Sender::open(sock, rx.local_addr().unwrap(), knobs())
+        .unwrap()
+        .on_hand_clock();
+    (Arc::new(s), clock, rx, Paced::default())
+}
+
+/// How much of the stream the capture took in, and whether all of it was sent: `play` keeps no further ahead of the
+/// capture than a socket holds, so on a busy machine nothing is lost on the way and the capture ends when the
+/// stream does, not when the machine was slow for a moment.
+#[derive(Default)]
+struct Paced {
+    got: AtomicU64,
+    done: std::sync::atomic::AtomicBool,
+}
+
+impl Paced {
+    /// The stream taken apart, as `fake_sink::capture`.
+    fn capture(&self, sock: &std::net::UdpSocket) -> fake_sink::Ts {
+        let mut t = fake_sink::Ts::default();
+        let mut b = [0u8; 2048];
+        loop {
+            match sock.recv(&mut b) {
+                Ok(n) => {
+                    t.rtp(&b[..n]);
+                    self.got.fetch_add(n as u64 - 12, Ordering::SeqCst);
+                }
+                Err(_) if self.done.load(Ordering::SeqCst) => break,
+                Err(_) => {}
+            }
+        }
+        t.finish();
+        t
+    }
+
+    /// Waits for the capture to be no more than 64 KB behind what `s` sent (a minute at most).
+    fn wait(&self, s: &Sender) {
+        let until = Instant::now() + Duration::from_secs(60);
+        while s.counters.bytes.load(Ordering::SeqCst) > self.got.load(Ordering::SeqCst) + 64 * 1024
+        {
+            assert!(
+                Instant::now() < until,
+                "the capture took nothing in for a minute"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
 /// Plays `secs` of a session into `s`: 60 pictures a second (the first an IDR) and PCM in 5 ms frames, as the
-/// capture hands them out, with the capture's clock starting at `t0_us`.
-pub(crate) fn play(s: &Sender, secs: f64, t0_us: u64) {
+/// capture hands them out, with the capture's clock starting at `t0_us`. Its time is `clock`'s, moved a millisecond
+/// at a time from where it stands, whatever the wall clock does.
+fn play(s: &Sender, clock: &AtomicU64, paced: &Paced, secs: f64, t0_us: u64) {
+    let start = clock.load(Ordering::SeqCst);
+    let (mut frame, mut pcm_at) = (0u64, 0u64);
+    let five_ms = vec![0x34u8; 48 * 5 * 4];
+    let mut now = 0u64;
+    while now < (secs * 1e6) as u64 {
+        clock.store(start + now, Ordering::SeqCst);
+        while pcm_at <= now {
+            s.audio(&five_ms, t0_us + pcm_at);
+            pcm_at += 5_000;
+        }
+        if frame * 16_667 <= now {
+            s.video(
+                &au(frame == 0, if frame % 20 == 0 { 30_000 } else { 400 }),
+                frame == 0,
+                t0_us + frame * 16_667,
+            );
+            frame += 1;
+        }
+        paced.wait(s);
+        now += 1_000;
+    }
+    clock.store(start + now, Ordering::SeqCst);
+}
+
+/// `play` on the sender's own clock (a session's), paced by the wall clock: `secs` of it, and at least `secs` of
+/// pictures (60 a second) however long a busy machine takes. Never more than 64 KB ahead of what `taken` (a
+/// `fake_sink::capture_in_background`) took in: a starved capture thread would otherwise lose packets.
+pub(crate) fn play_live(s: &Sender, secs: f64, t0_us: u64, taken: &Mutex<fake_sink::Ts>) {
     let start = Instant::now();
     let (mut frame, mut pcm_at) = (0u64, 0u64);
     let five_ms = vec![0x34u8; 48 * 5 * 4];
-    while start.elapsed().as_secs_f64() < secs {
+    while start.elapsed().as_secs_f64() < secs || (frame as f64) < secs * 60.0 {
+        let until = Instant::now() + Duration::from_secs(60);
+        while s.counters.bytes.load(Ordering::SeqCst) > taken.lock().unwrap().bytes + 64 * 1024 {
+            assert!(
+                Instant::now() < until,
+                "the capture took nothing in for a minute"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let now = start.elapsed().as_micros() as u64;
         while pcm_at <= now {
             s.audio(&five_ms, t0_us + pcm_at);
@@ -531,10 +626,11 @@ pub(crate) fn play(s: &Sender, secs: f64, t0_us: u64) {
 
 #[test]
 fn a_second_of_a_session_keeps_every_timing_rule() {
-    let (s, rx) = sender(knobs());
+    let (s, clock, rx, paced) = timed_sender();
     let t = std::thread::scope(|sc| {
-        let cap = sc.spawn(|| fake_sink::capture(&rx, |_| false));
-        play(&s, 1.0, 5_000_000);
+        let cap = sc.spawn(|| paced.capture(&rx));
+        play(&s, &clock, &paced, 1.0, 5_000_000);
+        paced.done.store(true, Ordering::SeqCst);
         cap.join().unwrap()
     });
     assert!(t.errors.is_empty(), "{:?}", t.errors);
@@ -586,12 +682,13 @@ fn a_second_of_a_session_keeps_every_timing_rule() {
 
 #[test]
 fn a_capture_started_again_does_not_start_the_stream_over() {
-    let (s, rx) = sender(knobs());
+    let (s, clock, rx, paced) = timed_sender();
     let t = std::thread::scope(|sc| {
-        let cap = sc.spawn(|| fake_sink::capture(&rx, |_| false));
-        play(&s, 0.3, 50_000_000);
+        let cap = sc.spawn(|| paced.capture(&rx));
+        play(&s, &clock, &paced, 0.3, 50_000_000);
         // The capture's running time starts at zero again (mirror.rs restarted the pipeline).
-        play(&s, 0.3, 0);
+        play(&s, &clock, &paced, 0.3, 0);
+        paced.done.store(true, Ordering::SeqCst);
         cap.join().unwrap()
     });
     assert!(t.errors.is_empty(), "{:?}", t.errors);
@@ -714,8 +811,8 @@ async fn a_samsung_over_mice_plays_asks_for_a_keyframe_and_is_torn_down() {
     // The picture flows; the TV asks for a keyframe (M13), which comes as mirror.rs' `keyframe`.
     let ts = fake_sink::capture_in_background(rtp);
     let feeding = tokio::task::spawn_blocking({
-        let media = media.clone();
-        move || play(&media, 0.4, 1_000_000)
+        let (media, ts) = (media.clone(), ts.clone());
+        move || play_live(&media, 0.4, 1_000_000, &ts)
     });
     sink.todo.send(Do::IdrRequest).unwrap();
     event(&mut ev, |v| v["t"] == "keyframe").await;

@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, WriteHalf},
     net::TcpStream,
-    sync::mpsc,
+    sync::{mpsc, watch},
     time::{timeout, Instant},
 };
 use tokio_rustls::{
@@ -576,9 +576,51 @@ pub(super) struct Launched {
 
 /// Opens a channel to `d`, launches app `app` (`launch` is the rest of the LAUNCH request) and connects to it.
 pub(super) async fn launch(d: &Device, app: &str, launch: Value) -> Result<Launched, String> {
-    let mut ch = Channel::open(d)
-        .await
-        .map_err(|e| format!("{} ({}:{}): {e}", d.name, d.address, d.port))?;
+    launch_unless(d, app, launch, &mut None).await
+}
+
+/// What a start that was let go of (`LetGo`) ends with.
+pub const LET_GO: &str = "let go of before it played";
+
+/// Set once nobody waits for a start any more (`play_live_until`): it launches nothing from then on, and closes the
+/// app it launched itself, never another sender's.
+pub type LetGo = watch::Receiver<bool>;
+
+/// Whether the start was let go of: set, or nobody left to say (the waiting side is gone).
+fn let_go(l: &Option<LetGo>) -> bool {
+    l.as_ref()
+        .is_some_and(|r| *r.borrow() || r.has_changed().is_err())
+}
+
+/// Until the start is let go of; never without a `LetGo`.
+async fn until_let_go(l: &mut Option<LetGo>) {
+    match l {
+        Some(r) => {
+            let _ = r.wait_for(|g| *g).await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
+/// `launch`, unless the start is let go of before the LAUNCH goes out. One let go of after it has gone is still
+/// waited for (the app comes up), and the caller closes what it launched.
+async fn launch_unless(
+    d: &Device,
+    app: &str,
+    launch: Value,
+    let_go_of: &mut Option<LetGo>,
+) -> Result<Launched, String> {
+    // Let go of while the connection opens (a speaker that takes the TCP connection and never finishes TLS): given
+    // up, as nothing was launched yet.
+    let opened = tokio::select! {
+        o = Channel::open(d) => o,
+        _ = until_let_go(let_go_of) => return Err(LET_GO.into()),
+    };
+    let mut ch = opened.map_err(|e| format!("{} ({}:{}): {e}", d.name, d.address, d.port))?;
+    if let_go(let_go_of) {
+        let _ = ch.wr.shutdown().await;
+        return Err(LET_GO.into());
+    }
     let io = |e: io::Error| e.to_string();
     ch.send(PLATFORM, NS_CONNECTION, &json!({"type": "CONNECT"}))
         .await
@@ -656,31 +698,33 @@ pub async fn wake(d: &Device) -> Result<(), String> {
     Ok(())
 }
 
-/// Closes the Default Media Receiver on `d` if it runs there, on a connection of its own: what a start that was let
-/// go of (its LOAD never answered) left launched.
-pub async fn close_receiver(d: &Device) -> Result<(), String> {
-    timeout(Duration::from_secs(5), async {
+/// Stops app session `app` (ours) on `d`, on a connection of its own: the one that launched it may be held by a
+/// request the receiver has not answered (a LOAD of a live stream that went quiet).
+async fn stop_app_apart(d: &Device, app: &str) {
+    let stopped = timeout(Duration::from_secs(5), async {
         let mut ch = Channel::open(d).await.map_err(|e| e.to_string())?;
         ch.send(PLATFORM, NS_CONNECTION, &json!({"type": "CONNECT"}))
             .await
             .map_err(|e| e.to_string())?;
         let id = ch
-            .request(PLATFORM, NS_RECEIVER, json!({"type": "GET_STATUS"}))
+            .request(
+                PLATFORM,
+                NS_RECEIVER,
+                json!({"type": "STOP", "sessionId": app}),
+            )
             .await
             .map_err(|e| e.to_string())?;
-        let v = ch.answer(id, Duration::from_secs(3)).await?;
-        match app_in(&v, DEFAULT_MEDIA_RECEIVER) {
-            Some((app, transport)) => ch.close_app(&app, &transport).await,
-            None => {
-                let _ = ch
-                    .send(PLATFORM, NS_CONNECTION, &json!({"type": "CLOSE"}))
-                    .await;
-            }
-        }
-        Ok(())
+        let answer = ch.answer(id, Duration::from_secs(3)).await;
+        let _ = ch
+            .send(PLATFORM, NS_CONNECTION, &json!({"type": "CLOSE"}))
+            .await;
+        answer.map(|_| ())
     })
     .await
-    .map_err(|_| "the Chromecast did not answer".to_string())?
+    .unwrap_or_else(|_| Err("no answer in 5 s".into()));
+    if let Err(e) = stopped {
+        eprintln!("[luchd] {}: could not stop our receiver app: {e}", d.name);
+    }
 }
 
 /// Launches the Default Media Receiver on `d` and loads `m`; returns once it plays or buffers.
@@ -688,7 +732,7 @@ pub async fn play(
     d: &Device,
     m: Media,
 ) -> Result<(Session, mpsc::UnboundedReceiver<Value>), String> {
-    play_with(d, m, false).await
+    play_with(d, m, false, None).await
 }
 
 /// The LOAD of this computer's sound as a live stream (tv/live.rs): a LIVE stream of music, with no duration.
@@ -700,25 +744,42 @@ pub fn load_live(m: &Media, session: &str) -> Value {
 }
 
 /// Launches the Default Media Receiver on `d` (a speaker group, a speaker) and plays this computer's sound from
-/// the live stream `m` links to; returns once it plays or buffers.
+/// the live stream `m` links to; returns once it plays or buffers. (luchd starts a speaker with `play_live_until`.)
+#[cfg(test)]
 pub async fn play_live(
     d: &Device,
     m: Media,
 ) -> Result<(Session, mpsc::UnboundedReceiver<Value>), String> {
-    play_with(d, m, true).await
+    play_with(d, m, true, None).await
+}
+
+/// `play_live` until `let_go_of` is set: from then on it launches nothing, and an app it launched is closed (once
+/// it is up: a LAUNCH already sent is waited for), so that a start nobody waits for leaves nothing behind on the
+/// speaker and never closes what another sender runs there.
+pub async fn play_live_until(
+    d: Device,
+    m: Media,
+    let_go_of: LetGo,
+) -> Result<(Session, mpsc::UnboundedReceiver<Value>), String> {
+    play_with(&d, m, true, Some(let_go_of)).await
 }
 
 async fn play_with(
     d: &Device,
     m: Media,
     live: bool,
+    mut let_go_of: Option<LetGo>,
 ) -> Result<(Session, mpsc::UnboundedReceiver<Value>), String> {
     let Launched {
         mut ch,
         app_session,
         transport,
         volume,
-    } = launch(d, DEFAULT_MEDIA_RECEIVER, json!({})).await?;
+    } = launch_unless(d, DEFAULT_MEDIA_RECEIVER, json!({}), &mut let_go_of).await?;
+    if let_go(&let_go_of) {
+        ch.close_app(&app_session, &transport).await;
+        return Err(LET_GO.into());
+    }
     let io = |e: io::Error| e.to_string();
     let ask = if live {
         load_live(&m, &app_session)
@@ -726,10 +787,18 @@ async fn play_with(
         load(&m, &app_session)
     };
     // A LOAD that fails or is never answered (a live stream that ended before the receiver had any) closes the
-    // receiver app again, as show_photos does: nothing is left launched on the TV or speaker.
+    // receiver app again, as show_photos does: nothing is left launched on the TV or speaker. So does a start let
+    // go of while its LOAD is in flight.
     let first = match ch.request(&transport, NS_MEDIA, ask).await.map_err(io) {
-        Ok(id) => ch.answer(id, Duration::from_secs(30)).await,
+        Ok(id) => tokio::select! {
+            a = ch.answer(id, Duration::from_secs(30)) => a,
+            _ = until_let_go(&mut let_go_of) => Err(LET_GO.into()),
+        },
         Err(e) => Err(e),
+    };
+    let first = match first {
+        Ok(_) if let_go(&let_go_of) => Err(LET_GO.into()),
+        f => f,
     };
     let first = match first {
         Ok(f) if f["type"] == "MEDIA_STATUS" => f,
@@ -739,6 +808,10 @@ async fn play_with(
                 "the Chromecast could not play it: {}",
                 f["reason"].as_str().or(f["type"].as_str()).unwrap_or("?")
             ));
+        }
+        Err(e) if e == LET_GO => {
+            stop_app_apart(d, &app_session).await;
+            return Err(e);
         }
         Err(e) => {
             ch.close_app(&app_session, &transport).await;

@@ -1731,6 +1731,10 @@ impl IdrGate {
 /// Where one receiver's stream goes: its interface, its address, its media key (from its `ready`, TLS only) and its id.
 type MediaTo = (String, SocketAddrV4, Option<Vec<u8>>, String);
 
+/// How far back the capture's sound may come and be dropped as already filled with silence (`Tx::send`): about a
+/// stall's worth, never a clock that jumped.
+const SOUND_BACK_US: u64 = 1_000_000;
+
 /// One media kind's stream to its receivers over UDP — or a websocket for the web receiver.
 struct Tx {
     out: Out,
@@ -1755,6 +1759,8 @@ struct Tx {
     /// The latest pts sent, with its base, and when its frame was captured (µs of the monotonic clock, `mono_us`:
     /// when it went less its host latency; 0: none yet).
     pts_last: AtomicU64,
+    /// The latest sound frame's pts, with its base (not an OpusHead's, which goes with the frame after it).
+    sound_last: AtomicU64,
     captured_at: AtomicU64,
     /// A new pipeline goes on in this stream (`go_on`): its base, set at the first frame of either kind.
     rebase: Mutex<Option<Arc<Rebase>>>,
@@ -1768,7 +1774,8 @@ struct Rebase {
     /// The latest pts sent before, of both kinds, and when its frame was captured (`mono_us`; 0: none).
     last: u64,
     at: u64,
-    /// last + the time since, less the first new frame's own pts: added to every pts from then on.
+    /// last + the time from then to the new pipeline's start (the first new frame's capture less its own pts), at
+    /// least HANDOVER_GAP_US: added to every pts from then on.
     base: std::sync::OnceLock<u64>,
 }
 
@@ -1869,6 +1876,7 @@ impl Tx {
             delay: AtomicU16::new(0),
             pts_base: AtomicU64::new(0),
             pts_last: AtomicU64::new(0),
+            sound_last: AtomicU64::new(0),
             captured_at: AtomicU64::new(0),
             rebase: Mutex::new(None),
             epoch: AtomicU64::new(0),
@@ -1964,18 +1972,45 @@ impl Tx {
                 return false;
             }
             if let Some(r) = rebase.take() {
-                let base = *r.base.get_or_init(|| {
-                    let since = if r.at == 0 {
-                        0
-                    } else {
-                        captured.saturating_sub(r.at)
-                    };
-                    (r.last + since.max(HANDOVER_GAP_US)).saturating_sub(pts_us)
+                // The new pipeline's start (its running time's zero) goes `since` after the last frame: every pts of
+                // it, the picture's and the sound's whichever comes first, is after the last ones sent.
+                // Nothing sent before: the first frame goes at HANDOVER_GAP_US.
+                let base = *r.base.get_or_init(|| match r.at {
+                    0 => (r.last + HANDOVER_GAP_US).saturating_sub(pts_us),
+                    at => {
+                        r.last
+                            + captured
+                                .saturating_sub(at)
+                                .saturating_sub(pts_us)
+                                .max(HANDOVER_GAP_US)
+                    }
                 });
                 self.pts_base.store(base, Ordering::Relaxed);
             }
             // Under the lock: go_on reads them under it, so a frame let through before it is in what it reads.
             let pts_us = pts_us + self.pts_base.load(Ordering::Relaxed);
+            // The capture's sound for a time the silence keeper filled already (the capture stalled past
+            // Filler::START, a busy machine, and came back with what it held): it would go back in time, which a
+            // receiver takes as sound come too late and drops. It does not go; the numbers go on without it. Only a
+            // short way back (`SOUND_BACK_US`): a capture whose clock jumped back further goes on from there, as before.
+            // Only to Luch receivers (UDP): a muxed stream (a speaker's, the browser's, Cast's) takes it in order.
+            if self.kind == KIND_AUDIO && flags & F_CONFIG == 0 {
+                let last = self.sound_last.load(Ordering::Relaxed);
+                if epoch.is_none()
+                    && matches!(self.out, Out::Udp(_))
+                    && last != 0
+                    && pts_us <= last
+                    && last - pts_us < SOUND_BACK_US
+                {
+                    return false;
+                }
+                if epoch.is_none() {
+                    self.sound_last.store(pts_us, Ordering::Relaxed);
+                } else {
+                    // Silence never takes the line back.
+                    self.sound_last.fetch_max(pts_us, Ordering::Relaxed);
+                }
+            }
             self.pts_last.fetch_max(pts_us, Ordering::Relaxed);
             self.captured_at.store(captured, Ordering::Relaxed);
             pts_us
@@ -3854,7 +3889,7 @@ fn wire(
                     let mut last = last.lock().unwrap();
                     for (frame, at) in frames.lock().unwrap().push(&map, pts) {
                         audio.send_frame(&frame, 0, at, lat);
-                        *last = Some((std::time::Instant::now(), at));
+                        *last = Some((std::time::Instant::now(), sound_line(*last, at)));
                         delivered.fetch_add(1, Ordering::Relaxed);
                     }
                     return Ok(gst::FlowSuccess::Ok);
@@ -3866,13 +3901,22 @@ fn wire(
                 }
                 let mut last = last.lock().unwrap();
                 audio.send_frame(&map, 0, pts, lat);
-                *last = Some((std::time::Instant::now(), pts));
+                *last = Some((std::time::Instant::now(), sound_line(*last, pts)));
                 delivered.fetch_add(1, Ordering::Relaxed);
                 Ok(gst::FlowSuccess::Ok)
             })
             .build(),
     );
     need_head
+}
+
+/// The silence keeper's line after the capture's frame at `pts`: never a short way back (`SOUND_BACK_US`), where
+/// `Tx::send` dropped the frame as filled already; a clock that jumped further back is followed.
+fn sound_line(last: Option<(std::time::Instant, u64)>, pts: u64) -> u64 {
+    match last {
+        Some((_, l)) if l > pts && l - pts < SOUND_BACK_US => l,
+        _ => pts,
+    }
 }
 
 /// While the capture hands out nothing (PipeWire stopped the stream: a suspend, a switch of sinks, a stall), silence
@@ -7602,6 +7646,65 @@ mod tests {
         assert_eq!(got(&a), [(7, 0, 1800)]);
     }
 
+    /// The capture's sound for a time the silence keeper filled already does not go to a Luch receiver (it would go
+    /// back in time), and takes no number; silence never takes the line back; a clock that jumped back further than
+    /// `SOUND_BACK_US` is followed; a muxed stream (here a websocket) gets everything in order.
+    #[test]
+    fn sound_the_silence_filled_already_is_not_sent_again() {
+        let (rx, d) = pair();
+        let audio = Tx::udp(KIND_AUDIO, vec![d.of_member("tv")]);
+        let e = audio.epoch();
+        audio.send_frame(b"a", 0, 1_000_000, 0);
+        assert!(audio.send_filler(b"s", 1_020_000, e));
+        audio.send_frame(b"b", 0, 1_010_000, 0); // filled already: dropped
+        audio.send_frame(b"c", 0, 1_030_000, 0);
+        assert!(audio.send_filler(b"t", 1_025_000, e)); // behind the line: sent, the line stays
+        audio.send_frame(b"d", 0, 1_028_000, 0); // still behind the line: dropped
+        audio.send_frame(b"e", 0, 10_000, 0); // a clock 1 s and more back: followed
+        audio.send_frame(b"f", 0, 15_000, 0);
+        rx.set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let (mut buf, mut got) = ([0u8; 64], Vec::new());
+        while let Ok(n) = rx.recv(&mut buf) {
+            got.push((
+                u32::from_be_bytes(buf[8..12].try_into().unwrap()),
+                buf[HEADER..n].to_vec(),
+            ));
+        }
+        let what: Vec<&[u8]> = got.iter().map(|(_, p)| &p[..]).collect();
+        assert_eq!(what, [b"a", b"s", b"c", b"t", b"e", b"f"]);
+        assert!(
+            got.windows(2).all(|w| w[1].0 == w[0].0 + 1),
+            "the numbers run on without the dropped: {got:?}"
+        );
+
+        // A websocket (the browser's, muxed in order) takes it all.
+        let (tx, mut wrx) = mpsc::channel(16);
+        let ws = Tx::ws(KIND_AUDIO, tx, None);
+        let e = ws.epoch();
+        ws.send_frame(b"a", 0, 1_000_000, 0);
+        assert!(ws.send_filler(b"s", 1_020_000, e));
+        ws.send_frame(b"b", 0, 1_010_000, 0);
+        let mut n = 0;
+        while wrx.try_recv().is_ok() {
+            n += 1;
+        }
+        assert_eq!(n, 3);
+    }
+
+    #[test]
+    fn the_silence_keepers_line_never_goes_a_short_way_back() {
+        let t = std::time::Instant::now();
+        assert_eq!(sound_line(None, 5), 5);
+        assert_eq!(sound_line(Some((t, 1_020_000)), 1_010_000), 1_020_000);
+        assert_eq!(sound_line(Some((t, 1_020_000)), 1_030_000), 1_030_000);
+        assert_eq!(
+            sound_line(Some((t, 3_000_000)), 10_000),
+            10_000,
+            "a clock that jumped back"
+        );
+    }
+
     #[test]
     fn a_speaker_joining_the_sound_starts_at_its_opus_head() {
         let (a, da) = pair();
@@ -8499,7 +8602,8 @@ mod tests {
             .unwrap()
             .downcast::<gst_app::AppSrc>()
             .unwrap();
-        let (tx, mut rx) = mpsc::channel(8);
+        // Room for the silence keeper's frames, should a busy machine leave the sound alone between pushes.
+        let (tx, mut rx) = mpsc::channel(1024);
         let idr = Arc::new(IdrGate::new(IDR_COOLDOWN));
         let video = Arc::new(Tx::ws(KIND_VIDEO, tx.clone(), Some(idr.clone())));
         let audio = Arc::new(Tx::ws(KIND_AUDIO, tx, None));
@@ -8520,19 +8624,34 @@ mod tests {
             Start::started().0,
         );
         pipeline.set_state(gst::State::Playing).unwrap();
-        for _ in 0..2 {
+        for i in 0..2 {
             // The KMS forwarding thread sets this on every IDR.
             need_head.store(true, Ordering::Relaxed);
-            src.push_buffer(gst::Buffer::from_mut_slice(vec![0xf8, 0xff, 0xfe]))
-                .unwrap();
-            let config = tokio::time::timeout(Duration::from_secs(2), rx.recv())
-                .await
+            // Each later than any silence the keeper could have filled in meanwhile (that sound is not sent again).
+            let mut b = gst::Buffer::from_mut_slice(vec![0xf8, 0xff, 0xfe]);
+            b.get_mut()
                 .unwrap()
-                .unwrap();
-            let data = tokio::time::timeout(Duration::from_secs(2), rx.recv())
-                .await
-                .unwrap()
-                .unwrap();
+                .set_pts(gst::ClockTime::from_seconds(100 * i));
+            src.push_buffer(b).unwrap();
+            // The frame pushed, after what came before it; the silence keeper's frames (a busy machine leaves the
+            // sound alone for over 100 ms between pushes) are not it.
+            let mut before = Vec::new();
+            let until = tokio::time::Instant::now() + Duration::from_secs(60);
+            let data = loop {
+                let m = tokio::time::timeout_at(until, rx.recv())
+                    .await
+                    .expect("the frame within a minute")
+                    .unwrap();
+                if m[HEADER..] == [0xf8, 0xff, 0xfe] {
+                    break m;
+                }
+                before.push(m);
+            };
+            let config = before
+                .iter()
+                .rev()
+                .find(|m| m[1] & F_CONFIG != 0)
+                .expect("an OpusHead before the frame");
             assert_eq!(config[1], F_CONFIG);
             assert_eq!(&config[HEADER..], &opus_head());
             assert_eq!(data[1], 0);

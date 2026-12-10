@@ -35,8 +35,9 @@ fn flow() -> (UdpSocket, UdpSocket) {
     (sender, receiver)
 }
 
+/// The calls after `from`, once there are `want` of them (a minute at most: a busy machine is slow, not wrong).
 async fn calls_after(log: &Log, from: usize, want: usize) -> Vec<String> {
-    for _ in 0..100 {
+    for _ in 0..3000 {
         let calls = log.lock().unwrap()[from..].to_vec();
         if calls.len() >= want {
             return calls;
@@ -347,22 +348,24 @@ async fn portal_session_permission_and_injection() {
     // A portal that stops answering mid-session: the call is given up after the injector's limit, and the next events
     // do not wait for it (here: nothing else can take the pointer, so they are dropped at once).
     fake_portal::STALL_POINTER.store(true, std::sync::atomic::Ordering::SeqCst);
-    let mut stuck = Injector::new(Some(remote.clone()), false, geo);
+    let limit = Duration::from_secs(1);
+    let mut stuck = Injector::new(Some(remote.clone()), false, geo).with_portal_call(limit);
     let t0 = std::time::Instant::now();
     stuck
         .inject(super::state::Event::PointerAbs { x: 0.5, y: 0.5 })
         .await;
     let first = t0.elapsed();
     assert!(
-        first < Duration::from_secs(2),
+        first >= limit && first < 10 * limit,
         "the stuck call is given up: {first:?}"
     );
+    // Without waiting for the stuck call again: well under its limit, however busy the machine.
     let t1 = std::time::Instant::now();
     stuck
         .inject(super::state::Event::PointerAbs { x: 0.1, y: 0.1 })
         .await;
     assert!(
-        t1.elapsed() < Duration::from_millis(100),
+        t1.elapsed() < limit / 2,
         "the next event does not wait for the stuck portal: {:?}",
         t1.elapsed()
     );
@@ -380,7 +383,14 @@ async fn portal_session_permission_and_injection() {
         let (dir, cancel) = (stall_dir.clone(), cancel.clone());
         tokio::spawn(async move { portal::open(SourceType::MONITOR, &dir, &cancel).await })
     };
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The dialog is up (Start asked), then nobody answers it.
+    for _ in 0..3000 {
+        if log.lock().unwrap()[mark..].iter().any(|c| c == "Start") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(!waiting.is_finished(), "still waiting for the person");
     cancel.notify_one();
     let r = tokio::time::timeout(Duration::from_secs(5), waiting)

@@ -907,9 +907,10 @@ mod cast_mirroring {
         .expect("no such event in time")
     }
 
-    /// Waits until the receiver has `n` frames of `ssrc`; returns them.
+    /// Waits until the receiver has `n` frames of `ssrc` (a minute at most: a busy machine is slow, not wrong);
+    /// returns them.
     async fn frames(m: &Arc<std::sync::Mutex<Mirrored>>, video: bool, n: usize) -> Vec<Got> {
-        for _ in 0..500 {
+        for _ in 0..6000 {
             let got = {
                 let m = m.lock().unwrap();
                 m.of(if video { m.video } else { m.audio })
@@ -924,9 +925,23 @@ mod cast_mirroring {
 
     /// Sends video frames `range` (frame `key` an IDR, 6000 bytes; the others 3000) as a capture at 60 fps would:
     /// 16.7 ms apart, in pts and in time, with three 5 ms frames of sound between two pictures when `sound`.
+    /// Waits until the TV has ACKed all but `n` of the frames `s` sent (a minute at most): a test that sends no
+    /// faster than the fake TV takes them is never dropped for too much in flight, however busy the machine is.
+    fn settled(s: &cast_stream::sender::Stream, n: u64) {
+        let until = Instant::now() + Duration::from_secs(60);
+        while s.stats()["in_flight"].as_u64().unwrap_or(0) > n {
+            assert!(Instant::now() < until, "the TV ACKed nothing for a minute");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     fn send_video(media: &cast_stream::Media, range: std::ops::Range<u64>, key: u64, sound: bool) {
         let v = media.video.clone().unwrap();
         for i in range {
+            settled(&v, 1);
+            if let Some(a) = media.audio.as_ref().filter(|_| sound) {
+                settled(a, 3);
+            }
             let len = if i == key { 6000 } else { 3000 };
             v.send_frame(
                 &frame(i, len),
@@ -1243,6 +1258,9 @@ mod cast_mirroring {
         let a = s.media.audio.clone().unwrap();
         tokio::task::spawn_blocking(move || {
             for i in 0..200u64 {
+                // The sound as fast as the TV takes it: never more in flight than the playout delay, which a
+                // sender drops, however slowly a busy machine runs the fake.
+                settled(&a, 1);
                 let pcm: Vec<u8> = (0..240u64)
                     .flat_map(|n| {
                         let x =
@@ -2520,6 +2538,126 @@ mod speakers {
         let e = ended.unwrap_err().to_string();
         assert!(e.contains("stopped before it played"), "{e}");
         assert!(closed_within(&cast, 5).await, "the receiver app was closed");
+    }
+
+    /// Starts Mirror on the fake speaker `id`, waits for `ready` (what the fake got so far), then stops it: what
+    /// Mirror answered, within `secs`.
+    async fn mirror_stopped_when(
+        cast: &FakeCast,
+        id: &'static str,
+        name: &'static str,
+        ready: impl Fn(&super::fake_cast::Tv) -> bool,
+        secs: u64,
+    ) -> Option<String> {
+        let tvs = Tvs::new();
+        tvs.saw(cast_speaker(cast.port, id, name, live::CAST_GROUP_MODEL));
+        let Some((client, _server, dest)) = luchd_with(tvs).await else {
+            eprintln!("no session bus: skipped");
+            return None;
+        };
+        let mirror = {
+            let (client, dest) = (client.clone(), dest.clone());
+            tokio::spawn(async move {
+                call(&client, &dest, "Mirror", &(format!("cast:{id}"), "audio"))
+                    .await
+                    .map(|_| ())
+            })
+        };
+        timeout(Duration::from_secs(60), async {
+            while !ready(&cast.tv.lock().unwrap()) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the speaker got as far as the test wants");
+        call(&client, &dest, "StopMirror", &(format!("cast:{id}")))
+            .await
+            .unwrap();
+        let ended = timeout(Duration::from_secs(secs), mirror)
+            .await
+            .expect("Mirror answered")
+            .unwrap();
+        Some(ended.unwrap_err().to_string())
+    }
+
+    fn logged(t: &super::fake_cast::Tv, what: &str) -> bool {
+        t.log.iter().any(|l| l == what)
+    }
+
+    /// A speaker start stopped before its LAUNCH went out (the speaker slow to take the connection) launches
+    /// nothing, and leaves the receiver app another sender runs there alone (it is not ours to close).
+    #[tokio::test]
+    async fn a_speaker_start_let_go_of_before_its_launch_leaves_another_senders_app_alone() {
+        let _seen = crate::p2p::sightings::TEST_LOCK.lock().await;
+        let cast = FakeCast::start(600.0).await;
+        {
+            let mut t = cast.tv.lock().unwrap();
+            t.app = Some("theirs".into());
+            t.app_id = castv2::DEFAULT_MEDIA_RECEIVER.into();
+            // Past the grace a stopped start gets.
+            t.accept_takes = Duration::from_secs(5);
+        }
+        let Some(e) = mirror_stopped_when(&cast, "g11", "Hall", |t| !t.peers.is_empty(), 60).await
+        else {
+            return;
+        };
+        assert!(e.contains("stopped before it played"), "{e}");
+        // Every connection it opened was taken and is done with.
+        tokio::time::sleep(Duration::from_secs(7)).await;
+        let t = cast.tv.lock().unwrap();
+        assert!(!logged(&t, "receiver LAUNCH"), "{:?}", t.log);
+        assert!(!logged(&t, "receiver STOP"), "{:?}", t.log);
+        assert_eq!(t.app.as_deref(), Some("theirs"));
+    }
+
+    /// A speaker start stopped after its LAUNCH went out, before the app came up (a slow speaker), has that app
+    /// closed once it is up: nothing of ours is left on the speaker.
+    #[tokio::test]
+    async fn a_speaker_start_let_go_of_while_its_app_comes_up_closes_it_once_up() {
+        let _seen = crate::p2p::sightings::TEST_LOCK.lock().await;
+        let cast = FakeCast::start(600.0).await;
+        // Past the grace a stopped start gets, within the 20 s a LAUNCH is waited for.
+        cast.tv.lock().unwrap().launch_takes = Duration::from_secs(6);
+        let Some(e) =
+            mirror_stopped_when(&cast, "g12", "Study", |t| logged(t, "receiver LAUNCH"), 60).await
+        else {
+            return;
+        };
+        assert!(e.contains("stopped before it played"), "{e}");
+        // Up, then closed: by our own start, as soon as it saw it up.
+        timeout(Duration::from_secs(60), async {
+            while !logged(&cast.tv.lock().unwrap(), "receiver STOP") {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the app it launched was closed");
+        assert!(
+            closed_within(&cast, 10).await,
+            "the receiver app was closed"
+        );
+        assert!(!logged(&cast.tv.lock().unwrap(), "media LOAD"));
+    }
+
+    /// The sound stopped while the speaker was told to play, and the speaker answered within the grace: Mirror
+    /// does not answer Ok for a session that stops at once; the speaker's app is closed.
+    #[tokio::test]
+    async fn a_speaker_that_answers_after_the_sound_stopped_is_no_start() {
+        let _seen = crate::p2p::sightings::TEST_LOCK.lock().await;
+        let cast = FakeCast::start(600.0).await;
+        cast.tv.lock().unwrap().load_takes = Duration::from_millis(500);
+        // Not Ok, and in the person's words: the sound stopped first, whatever the speaker said of the stream that
+        // ended under it.
+        let Some(e) =
+            mirror_stopped_when(&cast, "g13", "Porch", |t| logged(t, "media LOAD"), 60).await
+        else {
+            return;
+        };
+        assert!(e.contains("stopped before it played"), "{e}");
+        assert!(
+            closed_within(&cast, 30).await,
+            "the receiver app was closed"
+        );
     }
 
     /// A speaker whose player fails while it plays the live stream (MEDIA_STATUS IDLE, ERROR) ends the session as

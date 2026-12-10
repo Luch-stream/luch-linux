@@ -26,7 +26,7 @@ use crate::tv::wfd::{
     fake_sink::{self, Do, FakeSink, Seen},
     ordinary_end, serve,
     tests::{
-        event, h264_only, play, profile, ROKU as ROKU_M3, SAMSUNG as SAMSUNG_M3, SAMSUNG_AGENT,
+        event, h264_only, play_live, profile, ROKU as ROKU_M3, SAMSUNG as SAMSUNG_M3, SAMSUNG_AGENT,
     },
     Opened, SINK_ENDED, STOPPED,
 };
@@ -118,10 +118,17 @@ async fn open(
 /// Plays a moment of picture and sound into the session and checks the stream the TV got.
 async fn stream_is_good(o_sender: Arc<crate::tv::wfd::send::Sender>, rtp: std::net::UdpSocket) {
     let ts = fake_sink::capture_in_background(rtp);
-    tokio::task::spawn_blocking(move || play(&o_sender, 0.3, 1_000_000))
+    let taken = ts.clone();
+    tokio::task::spawn_blocking(move || play_live(&o_sender, 0.3, 1_000_000, &taken))
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // The pictures sent reach the TV (a minute at most: a busy machine is slow, not wrong).
+    for _ in 0..3000 {
+        if ts.lock().unwrap().video.len() >= 10 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     let t = ts.lock().unwrap();
     assert!(t.errors.is_empty(), "{:?}", t.errors);
     assert!(t.video.len() >= 10, "{} pictures", t.video.len());

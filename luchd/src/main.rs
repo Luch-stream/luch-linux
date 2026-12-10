@@ -6170,32 +6170,61 @@ async fn start_live_sound(
             }
         });
     }
-    let play = async {
-        match &d.control {
-            tv::Control::Dlna { .. } => tv::dlna::play_live(&d, media, &format, http).await,
-            _ => tv::castv2::play_live(&d, media).await,
-        }
+    // A Cast speaker's start runs on its own, so that one let go of (below) still closes the app it launched once
+    // that is up, and never one another sender runs there.
+    let (let_go, let_go_rx) = tokio::sync::watch::channel(false);
+    let mut cast_play = match &d.control {
+        tv::Control::Dlna { .. } => None,
+        _ => Some(tokio::spawn(tv::castv2::play_live_until(
+            d.clone(),
+            media.clone(),
+            let_go_rx,
+        ))),
     };
-    tokio::pin!(play);
     // Stopped (or the sound broke off) while the speaker is being told to play: it gets a moment to answer, so its
     // session can be stopped; one that does not (a receiver may never answer a live stream that went quiet) is let
-    // go of and stopped on a connection of its own, as luch-win does. Never the LOAD's whole 30 s.
-    let played = tokio::select! {
-        r = &mut play => Some(r),
-        _ = &mut captured => tokio::time::timeout(SPEAKER_GRACE, &mut play).await.ok(),
+    // go of, as luch-win does. Never the LOAD's whole 30 s.
+    let mut capture_ended = false;
+    let played = {
+        let play = async {
+            match cast_play.as_mut() {
+                Some(task) => task
+                    .await
+                    .unwrap_or_else(|e| Err(format!("its start failed: {e}"))),
+                None => tv::dlna::play_live(&d, media, &format, http).await,
+            }
+        };
+        tokio::pin!(play);
+        tokio::select! {
+            r = &mut play => Some(r),
+            _ = &mut captured => {
+                capture_ended = true;
+                tokio::time::timeout(SPEAKER_GRACE, &mut play).await.ok()
+            }
+        }
     };
     let Some(played) = played else {
-        // Stopped on the side: the call answers at the grace's end, not after the speaker's own timeouts.
-        let (speaker, http) = (d.clone(), http.clone());
-        tokio::spawn(async move {
-            let stopped = match &speaker.control {
-                tv::Control::Dlna { .. } => tv::dlna::stop(&speaker, &http).await,
-                _ => tv::castv2::close_receiver(&speaker).await,
-            };
-            if let Err(e) = stopped {
-                eprintln!("[luchd] {}: could not stop it: {e}", speaker.name);
+        // Let go of: the call answers at the grace's end, not after the speaker's own timeouts. A Cast start closes
+        // what it launched itself; a DLNA renderer is stopped on the side.
+        let _ = let_go.send(true);
+        match cast_play {
+            Some(task) => {
+                tokio::spawn(async move {
+                    // Started all the same, as it was let go of: it stops.
+                    if let Ok(Ok((session, _))) = task.await {
+                        let _ = session.ask(tv::Ask::Stop).await;
+                    }
+                });
             }
-        });
+            None => {
+                let (speaker, http) = (d.clone(), http.clone());
+                tokio::spawn(async move {
+                    if let Err(e) = tv::dlna::stop(&speaker, &http).await {
+                        eprintln!("[luchd] {}: could not stop it: {e}", speaker.name);
+                    }
+                });
+            }
+        }
         return Err(fdo::Error::Failed(format!(
             "{}: the sound stopped before it played",
             d.name
@@ -6219,9 +6248,20 @@ async fn start_live_sound(
                     _ => tv::live::CAST_HTTP_MS,
                 } / 1000
             );
-            // The capture ended while the speaker took the link (stopped, or failed): the speaker stops too.
+            // The capture ended while the speaker took the link (stopped, or failed): the speaker stops too, and the
+            // start is no start (Mirror does not answer Ok for a session that stops at once).
             let ours = session.clone();
-            if let Err(session) = tv_tx.send(session) {
+            let ended = capture_ended
+                || matches!(
+                    captured.try_recv(),
+                    Err(oneshot::error::TryRecvError::Closed)
+                );
+            let sent = if ended {
+                Err(session)
+            } else {
+                tv_tx.send(session)
+            };
+            if let Err(session) = sent {
                 let _ = session.ask(tv::Ask::Stop).await;
                 return Err(fdo::Error::Failed(format!(
                     "{}: the sound stopped before it played",
@@ -6233,6 +6273,12 @@ async fn start_live_sound(
             tokio::spawn(async move { while states.recv().await.is_some() {} });
             Ok(())
         }
+        // The sound stopped first (a person's stop): that is what ended the start, whatever the speaker said of the
+        // stream that ended under it.
+        Err(_) if capture_ended => Err(fdo::Error::Failed(format!(
+            "{}: the sound stopped before it played",
+            d.name
+        ))),
         Err(e) => {
             // The capture stops as a person's stop: the call's error says why.
             let _ = stop_tx.send(mirror::Ctl::Stop).await;

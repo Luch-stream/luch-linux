@@ -120,6 +120,10 @@ pub struct Stream {
     cfg: Config,
     sock: Arc<UdpSocket>,
     st: Mutex<State>,
+    /// Held from a step's decision until its packets are out: what a step stamps as sent goes on the wire before
+    /// another step's packets (a kickstart decided meanwhile went ahead of the frame it stands for, which the
+    /// receiver then NACKed as missing).
+    wire: Mutex<()>,
     /// Asks the encoder for a key frame.
     keyframe: Box<dyn Fn() + Send + Sync>,
     /// For an AAC stream: the encoder the capture's PCM goes through first.
@@ -168,6 +172,7 @@ impl Stream {
             cfg,
             sock,
             st: Mutex::new(st),
+            wire: Mutex::new(()),
             keyframe,
             aac: None,
         }
@@ -193,23 +198,11 @@ impl Stream {
         if let Some(e) = &self.aac {
             let frames = e.lock().unwrap().push(data, pts_us, captured);
             for (f, pts, at) in frames {
-                let out = self
-                    .st
-                    .lock()
-                    .unwrap()
-                    .enqueue(&self.cfg, &f, true, pts, at);
-                self.put(out);
+                self.step(|st| st.enqueue(&self.cfg, &f, true, pts, at));
             }
             return;
         }
-        let out = self.st.lock().unwrap().enqueue(
-            &self.cfg,
-            data,
-            key || !self.cfg.video,
-            pts_us,
-            captured,
-        );
-        self.put(out);
+        self.step(|st| st.enqueue(&self.cfg, data, key || !self.cfg.video, pts_us, captured));
     }
 
     /// Plays from the next frame on `ms` after capture (the adaptive-latency extension).
@@ -225,26 +218,36 @@ impl Stream {
 
     /// The receiver's RTCP, arrived at `now`.
     pub fn on_rtcp(&self, items: &[rtcp::Item], now: Instant) {
-        let out = self.st.lock().unwrap().feedback(&self.cfg, items, now);
-        self.put(out);
+        self.step(|st| st.feedback(&self.cfg, items, now));
     }
 
-    /// Due Sender Reports and kickstarts; called every few ms.
-    pub fn tick(&self, now: Instant) {
-        let out = self.st.lock().unwrap().tick(&self.cfg, now);
-        self.put(out);
+    /// Due Sender Reports and kickstarts; called every few ms. Skipped while a step's packets are going out (it comes
+    /// again within a few ms), and timed once the wire is free: a frame's own send is not taken for its wait.
+    pub fn tick(&self) {
+        let Ok(wire) = self.wire.try_lock() else {
+            return;
+        };
+        self.put(wire, |st| st.tick(&self.cfg, Instant::now()));
     }
 
-    fn put(&self, out: Out) {
-        if out.ask_key {
-            (self.keyframe)();
-        }
+    /// One step on the state, its packets put on the wire in the order steps were decided.
+    fn step(&self, decide: impl FnOnce(&mut State) -> Out) {
+        self.put(self.wire.lock().unwrap(), decide);
+    }
+
+    /// Decides under the state's lock, sends holding `wire` only (stats and the delay are read meanwhile).
+    fn put(&self, wire: std::sync::MutexGuard<'_, ()>, decide: impl FnOnce(&mut State) -> Out) {
+        let out = decide(&mut self.st.lock().unwrap());
         for (i, p) in out.packets.iter().enumerate() {
             if i > 0 && i % BURST == 0 {
                 std::thread::sleep(BURST_GAP);
             }
             // A lost datagram comes back through the receiver's NACK.
             let _ = self.sock.send(p);
+        }
+        drop(wire);
+        if out.ask_key {
+            (self.keyframe)();
         }
     }
 
@@ -532,8 +535,7 @@ pub fn spawn_reader(sock: Arc<UdpSocket>, streams: Vec<Weak<Stream>>) {
                     let now = Instant::now();
                     live.iter().for_each(|s| s.on_rtcp(&items, now));
                 }
-                let now = Instant::now();
-                live.iter().for_each(|s| s.tick(now));
+                live.iter().for_each(|s| s.tick());
             }
         })
         .ok();

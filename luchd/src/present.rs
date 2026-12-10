@@ -921,15 +921,28 @@ mod tests {
             json!({"t": "pointer", "x": 0.6, "y": 0.5}),
             json!({"t": "pointer", "x": 0.7, "y": 0.5}),
             json!({"t": "stop"}),
+            // Not a pointer: it may go ahead of a pointer move held back; once it is in, the stop before it was read.
+            json!({"t": "blank", "on": true}),
         ] {
             ws.send(Message::Text(m.to_string().into())).await.unwrap();
         }
+        // Up to the newest move and the blank sent after the stop, however long a loaded machine takes.
+        let newest = json!({"t": "pointer", "x": 0.7, "y": 0.5});
+        let sentinel = json!({"t": "blank", "on": true});
         let mut got = Vec::new();
-        while let Ok(Some(Cmd::Send(v))) =
-            tokio::time::timeout(Duration::from_millis(200), to_tv.recv()).await
-        {
-            got.push(v);
+        while !(got.contains(&newest) && got.contains(&sentinel)) {
+            match tokio::time::timeout(Duration::from_secs(60), to_tv.recv()).await {
+                Ok(Some(Cmd::Send(v))) => got.push(v),
+                Ok(_) => panic!("not a message for the TV, after {got:?}"),
+                Err(_) => panic!("the newest move or the blank never came: {got:?}"),
+            }
         }
+        got.retain(|v| *v != sentinel);
+        // The middle move is merged when the three come within POINTER_EVERY; under load they may come further
+        // apart and it goes too (the merging itself is pointer_moves_are_coalesced_to_the_newest, on a hand clock).
+        // Either way the newest is not lost and stop is not the page's.
+        let middle = json!({"t": "pointer", "x": 0.6, "y": 0.5});
+        got.retain(|v| *v != middle);
         assert_eq!(
             got,
             vec![
@@ -937,7 +950,7 @@ mod tests {
                 json!({"t": "pointer", "x": 0.5, "y": 0.5}),
                 json!({"t": "pointer", "x": 0.7, "y": 0.5})
             ],
-            "coalesced; stop is not the page's"
+            "the newest goes; stop is not the page's"
         );
         // The TV's remote turns the page: the presenter view follows; Back on the TV ends it.
         events.send(json!({"t": "doc_page", "page": 0})).unwrap();

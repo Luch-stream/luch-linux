@@ -334,6 +334,8 @@ const SAY_WAITING: Duration = Duration::from_secs(3);
 /// DHCP, or NetworkManager's shared method.
 const ADDRESS_WITHIN: Duration = Duration::from_secs(20);
 const POLL: Duration = Duration::from_millis(200);
+/// How long wpa_supplicant's GroupStarted, sent before NetworkManager activates the group, is waited for once it has.
+const STARTED_AFTER: Duration = Duration::from_secs(1);
 /// The group owner intent for a group we want to own (not 15: a TV at 15 would make both fail).
 const OWN: u8 = 14;
 
@@ -657,6 +659,20 @@ impl P2p {
                     }
                 }
             }
+        }
+        // wpa_supplicant says the group started before NetworkManager activates it, but its signal may not have been
+        // read yet when the poll saw the activation (a busy computer): what it says of the group (its role, SSID and
+        // channel) is waited for a little.
+        if let (Some(w), Some(s), None) = (&self.wpas, events.as_mut(), &started) {
+            let _ = tokio::time::timeout(STARTED_AFTER, async {
+                while let Some(Ok(m)) = s.next().await {
+                    if let Some(Event::Started(d)) = wpas::event(&m) {
+                        started = Some(w.started(&d).await);
+                        return;
+                    }
+                }
+            })
+            .await;
         }
         progress(Step::Addressing);
         let mut a = nm.addressing().await;

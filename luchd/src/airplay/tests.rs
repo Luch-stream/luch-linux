@@ -1541,12 +1541,20 @@ fn again_counted(t: &Target, woken: &Arc<AtomicU32>) -> super::screen::Again {
     })
 }
 
+/// When `mirror_to_sleepy` stops a session that still runs.
+enum Until {
+    /// After this long: for a TV that ends the session itself, only a bound (a minute) a busy machine never reaches.
+    After(Duration),
+    /// Once the fake TV got more than this many frames (a minute at most): however long a busy machine takes.
+    Frames(usize),
+}
+
 /// Mirrors a picture every 50 ms to a fake TV set up as `cfg` (`run_waking`, woken by `again` when given) and stops
-/// after `stop` if it still runs. Returns the end, the keyframes asked for and the fake.
+/// it as `stop` says if it still runs. Returns the end, the keyframes asked for and the fake.
 async fn mirror_to_sleepy(
     cfg: fake::Config,
     again: impl FnOnce(&Target) -> Option<super::screen::Again>,
-    stop: Duration,
+    stop: Until,
 ) -> (super::screen::End, u32, Fake) {
     use super::screen::{run_waking, Frame, Options, Screen};
     let f = Fake::start(cfg).await;
@@ -1594,9 +1602,25 @@ async fn mirror_to_sleepy(
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     });
-    let end = match tokio::time::timeout(stop, &mut run).await {
-        Ok(end) => end.unwrap(),
-        Err(_) => {
+    let log = f.log.clone();
+    let stop = async move {
+        match stop {
+            Until::After(d) => tokio::time::sleep(d).await,
+            Until::Frames(n) => {
+                let until = tokio::time::Instant::now() + Duration::from_secs(60);
+                while log.lock().unwrap().frames.len() <= n && tokio::time::Instant::now() < until {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        }
+    };
+    let ended = tokio::select! {
+        end = &mut run => Some(end),
+        _ = stop => None,
+    };
+    let end = match ended {
+        Some(end) => end.unwrap(),
+        None => {
             let (tx, rx) = oneshot::channel();
             asks.send((Ask::Stop, tx)).await.unwrap();
             rx.await.unwrap().unwrap();
@@ -1634,12 +1658,8 @@ async fn a_tv_that_ends_the_picture_at_once_is_woken_and_shown_it_again_once() {
         ends: 1,
         ..tv()
     };
-    let (end, keyframes, f) = mirror_to_sleepy(
-        cfg,
-        |t| Some(again_counted(t, &woken)),
-        Duration::from_millis(2500),
-    )
-    .await;
+    let (end, keyframes, f) =
+        mirror_to_sleepy(cfg, |t| Some(again_counted(t, &woken)), Until::Frames(10)).await;
     assert_eq!(end.reason, "sender", "{end:?}");
     assert_eq!(woken.load(Ordering::Relaxed), 1);
     assert_eq!(records(&f), 2, "a second session");
@@ -1662,7 +1682,7 @@ async fn a_tv_that_ends_it_at_once_again_is_said_to_be_asleep() {
     let (end, _, f) = mirror_to_sleepy(
         cfg,
         |t| Some(again_counted(t, &woken)),
-        Duration::from_secs(10),
+        Until::After(Duration::from_secs(60)),
     )
     .await;
     assert_eq!(end.reason, "gone", "{end:?}");
@@ -1678,7 +1698,7 @@ async fn without_a_way_to_wake_it_the_end_says_it_may_be_asleep() {
         ends: 1,
         ..tv()
     };
-    let (end, _, f) = mirror_to_sleepy(cfg, |_| None, Duration::from_secs(10)).await;
+    let (end, _, f) = mirror_to_sleepy(cfg, |_| None, Until::After(Duration::from_secs(60))).await;
     assert_eq!(end.reason, "gone", "{end:?}");
     assert!(
         end.detail.contains("closed the connection at POST"),
@@ -1702,7 +1722,7 @@ async fn a_tv_that_ends_the_picture_later_is_not_woken() {
     let (end, _, f) = mirror_to_sleepy(
         cfg,
         |t| Some(again_counted(t, &woken)),
-        Duration::from_secs(15),
+        Until::After(Duration::from_secs(60)),
     )
     .await;
     assert_eq!(end.reason, "gone", "{end:?}");

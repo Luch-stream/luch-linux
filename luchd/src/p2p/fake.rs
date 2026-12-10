@@ -148,6 +148,8 @@ pub struct St {
     pub nm_wfd_ies: Vec<u8>,
     /// Whether we own the group that is up.
     pub owner: Option<bool>,
+    /// Whether luchd looked at NetworkManager's activation since it began (`NActive`'s State).
+    active_looked_at: bool,
     /// NetworkManager takes `wfd-ies` and `discovery-type` in StartFind (MR !2489).
     pub nm_options: bool,
     /// Whether NetworkManager's probes carry our WFD IE now: a StartFind with `wfd-ies`, or a connection under way.
@@ -434,9 +436,16 @@ impl World {
             ));
             s.generation
         });
+        // NetworkManager's own request while wpa_supplicant is there: luchd replaces it with its own (`cancel`) before
+        // it looks at the activation, or leaves it. On air the TV takes a while to answer it; here its answer comes
+        // once luchd has looked, so how busy the machine is does not decide which request makes the group.
+        let after_luchd_looked = by == "nm" && self.wpas.lock().unwrap().is_some();
         let w = self.clone();
         tokio::spawn(async move {
             let current = |w: &World| w.with(|s| s.generation == g);
+            while after_luchd_looked && current(&w) && !w.with(|s| s.active_looked_at) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
             match (&peer.tv, join) {
                 (Tv::OwnGroup, true) => {
                     tokio::time::sleep(Duration::from_millis(80)).await;
@@ -832,6 +841,7 @@ impl NRoot {
                 arg(&settings["ipv4"], "method")
             ));
             s.active = Some(1);
+            s.active_looked_at = false;
             s.dev_state = 40;
             s.nm_gives_up
         });
@@ -1096,7 +1106,10 @@ impl NActive {
             Some(_) => Ok(2),
             None => self
                 .0
-                .with(|s| s.active)
+                .with(|s| {
+                    s.active_looked_at = true;
+                    s.active
+                })
                 .ok_or_else(|| fdo::Error::UnknownObject("gone".into())),
         }
     }

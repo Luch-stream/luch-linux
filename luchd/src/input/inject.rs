@@ -51,13 +51,20 @@ pub struct Injector {
     /// The portal stopped answering (a call took over `PORTAL_CALL`): uinput only from then on, so that one stuck
     /// call never holds every later event (and the watchdog) back.
     portal_stuck: bool,
+    /// `PORTAL_CALL`, or a test's own.
+    portal_call: std::time::Duration,
     /// The X server's XTest, for the X11 path's picture (and the fast mode's on X11): pointer, buttons, wheel and
     /// keys, ahead of uinput.
     xtest: Option<crate::x11::XTest>,
 }
 
-/// How long one RemoteDesktop portal call may take before the portal counts as stuck.
-const PORTAL_CALL: std::time::Duration = std::time::Duration::from_millis(500);
+/// How long one RemoteDesktop portal call may take before the portal counts as stuck. (In tests a minute: a busy
+/// machine's fake portal is slow, not stuck; the stuck portal's test sets its own, `with_portal_call`.)
+const PORTAL_CALL: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_secs(60)
+} else {
+    std::time::Duration::from_millis(500)
+};
 
 impl Injector {
     pub fn new(portal: Option<Arc<Remote>>, uinput: bool, geo: Geometry) -> Self {
@@ -76,8 +83,16 @@ impl Injector {
             pointer_finger: None,
             pen_as_touch: false,
             portal_stuck: false,
+            portal_call: PORTAL_CALL,
             xtest: None,
         }
+    }
+
+    /// The injector with its own limit for one portal call.
+    #[cfg(test)]
+    pub fn with_portal_call(mut self, limit: std::time::Duration) -> Self {
+        self.portal_call = limit;
+        self
     }
 
     /// XTest for the pointer, buttons, wheel and keys (no portal device for them: the X11 path).
@@ -202,7 +217,7 @@ impl Injector {
             std::time::Instant::now(),
             debug().then(|| format!("{ev:?}")),
         );
-        let r = tokio::time::timeout(PORTAL_CALL, self.route(ev)).await;
+        let r = tokio::time::timeout(self.portal_call, self.route(ev)).await;
         let took = t0.elapsed().as_secs_f64() * 1000.0;
         let result = match r {
             Ok(Ok(())) => "ok".to_string(),
@@ -213,7 +228,7 @@ impl Injector {
             Err(_) => {
                 eprintln!(
                     "[luchd] input: the RemoteDesktop portal did not answer in {} ms: uinput only from now on",
-                    PORTAL_CALL.as_millis()
+                    self.portal_call.as_millis()
                 );
                 self.portal_stuck = true;
                 "portal stuck".to_string()

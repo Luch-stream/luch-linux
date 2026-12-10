@@ -80,6 +80,10 @@ pub struct Tv {
     pub load_ends: Option<&'static str>,
     /// How long a LOAD takes to be answered once fetched (a receiver that never answers a live stream gone quiet).
     pub load_takes: Duration,
+    /// How long a connection waits before its TLS is taken (a TV slow to answer at all).
+    pub accept_takes: Duration,
+    /// How long an app takes to come up once launched: it runs, and the LAUNCH is answered, after this.
+    pub launch_takes: Duration,
     /// What is loaded is a picture (streamType NONE): it stays on the screen, no time passes.
     still: bool,
     /// A status to push to the sender now (the TV's remote, the end of the video).
@@ -179,9 +183,14 @@ impl FakeCast {
         tokio::spawn(async move {
             loop {
                 let (s, peer) = l.accept().await.unwrap();
-                t.lock().unwrap().peers.push(peer);
+                let wait = {
+                    let mut t = t.lock().unwrap();
+                    t.peers.push(peer);
+                    t.accept_takes
+                };
                 let (acceptor, t) = (acceptor.clone(), t.clone());
                 tokio::spawn(async move {
+                    tokio::time::sleep(wait).await;
                     if let Ok(tls) = acceptor.accept(s).await {
                         connection(tls, t).await;
                     }
@@ -323,6 +332,10 @@ async fn handle(m: Message, open: &mut HashSet<(String, String)>, tv: &Mutex<Tv>
         return vec![];
     }
     let app = tv.lock().unwrap().app.clone();
+    if (m.namespace.as_str(), to.as_str(), ty.as_str()) == (NS_RECEIVER, PLATFORM, "LAUNCH") {
+        let wait = tv.lock().unwrap().launch_takes;
+        tokio::time::sleep(wait).await;
+    }
     match (m.namespace.as_str(), to.as_str()) {
         (NS_RECEIVER, PLATFORM) => {
             let mut t = tv.lock().unwrap();
@@ -788,8 +801,15 @@ fn feedback(s: &Taken) -> Vec<u8> {
                 more: 0,
             }),
             Some(f) => {
+                // The newest frame's packets after the last one that came may be on their way still (the sender sends
+                // a frame's packets in order, a frame after the last): only those before it are missing.
+                let upto = if id == s.newest {
+                    f.have.keys().max().copied().unwrap_or(0)
+                } else {
+                    f.last
+                };
                 nacks.extend(
-                    (0..=f.last)
+                    (0..=upto)
                         .filter(|p| !f.have.contains_key(p))
                         .map(|p| rtcp::Nack {
                             frame: id as u8,
