@@ -2734,6 +2734,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "luch-integrations"
+version = "0.6.2"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "luch-kms"
 version = "0.6.2"
 dependencies = [
