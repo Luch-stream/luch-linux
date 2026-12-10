@@ -172,17 +172,21 @@ struct Tray {
 }
 
 /// Luch's tray mark while something is shown (luch-linux assets/transports `tray-showing`, the Mac's menu-bar mark
-/// with the live dot; copied by icons.copies). The icon exists only while something is shown, so no other state.
+/// with the live dot; copied by icons.copies).
 const SHOWING: &str = include_str!("../icons/tray-showing-symbolic.svg");
 const SHOWING_NAME: &str = "luch-tray-showing-symbolic";
+/// The mark at rest, nothing shown (`tray-idle`, as GNOME's toggle and Phosh's tile wear it).
+const IDLE: &str = include_str!("../icons/tray-idle-symbolic.svg");
+const IDLE_NAME: &str = "luch-tray-idle-symbolic";
+/// Both marks, by the names the item gives.
+const MARKS: [(&str, &str); 2] = [(SHOWING_NAME, SHOWING), (IDLE_NAME, IDLE)];
 
 /// The mark as written for the host: GTK recolours a `-symbolic` icon itself; Plasma takes the text colour of its
 /// theme where the drawing asks for it (the `ColorScheme-Text` class and its style sheet), and a host that does neither
 /// draws the ink of the copy.
-fn host_svg() -> String {
+fn host_svg(mark: &str) -> String {
     // Qt reads the style sheet as it goes: it comes first, the class is on a group after it, not on the root.
-    SHOWING
-        .replacen(
+    mark.replacen(
             r##" fill="#222222">"##,
             r##"><style id="current-color-scheme" type="text/css">.ColorScheme-Text { color:#222222; }</style><g class="ColorScheme-Text" fill="currentColor">"##,
             1,
@@ -195,7 +199,9 @@ fn host_svg() -> String {
 fn write_marks(dir: &std::path::Path) -> Option<std::path::PathBuf> {
     for at in [dir.to_path_buf(), dir.join("hicolor/scalable/status")] {
         std::fs::create_dir_all(&at).ok()?;
-        std::fs::write(at.join(format!("{SHOWING_NAME}.svg")), host_svg()).ok()?;
+        for (name, mark) in MARKS {
+            std::fs::write(at.join(format!("{name}.svg")), host_svg(mark)).ok()?;
+        }
     }
     Some(dir.to_path_buf())
 }
@@ -323,10 +329,12 @@ impl ksni::Tray for Tray {
     // Luch's tray mark, as every platform's tray has it; the app's icon (as install.sh and the packages install it)
     // where the mark could not be written.
     fn icon_name(&self) -> String {
-        if self.marks.is_some() {
-            SHOWING_NAME.into()
-        } else {
+        if self.marks.is_none() {
             "luch".into()
+        } else if self.shows.is_empty() {
+            IDLE_NAME.into()
+        } else {
+            SHOWING_NAME.into()
         }
     }
 
@@ -761,17 +769,26 @@ mod tests {
         assert_eq!(ksni::Tray::icon_theme_path(&tray), dir.to_string_lossy());
         // Flat for hosts that read the path as a folder of icons, and as a theme for those that read it as one.
         for at in ["", "hicolor/scalable/status/"] {
-            let svg =
-                std::fs::read_to_string(dir.join(format!("{at}luch-tray-showing-symbolic.svg")))
-                    .unwrap();
-            assert_eq!(svg, host_svg());
+            for (name, mark) in MARKS {
+                let svg = std::fs::read_to_string(dir.join(format!("{at}{name}.svg"))).unwrap();
+                assert_eq!(svg, host_svg(mark));
+            }
         }
+        // Nothing shown: the mark at rest.
+        tray.shows.clear();
+        assert_eq!(ksni::Tray::icon_name(&tray), "luch-tray-idle-symbolic");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn the_written_mark_takes_the_panels_text_colour_and_keeps_the_drawing() {
-        let svg = host_svg();
+        for (_, mark) in MARKS {
+            a_mark_takes_the_panels_text_colour(mark);
+        }
+    }
+
+    fn a_mark_takes_the_panels_text_colour(mark: &str) {
+        let svg = host_svg(mark);
         assert!(
             svg.contains(r#"class="ColorScheme-Text""#) && svg.contains("current-color-scheme")
         );
@@ -787,8 +804,8 @@ mod tests {
         assert!(style < class && class > root_end);
         assert!(svg.trim_end().ends_with("</g></svg>"));
         let paths = |s: &str| s.matches("<path ").count();
-        assert_eq!(paths(&svg), paths(SHOWING));
-        assert!(paths(SHOWING) > 10);
+        assert_eq!(paths(&svg), paths(mark));
+        assert!(paths(mark) > 10);
     }
 
     #[test]

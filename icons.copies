@@ -31,6 +31,7 @@ d8d57fcb5a86bc407c355ed26cc76c366b6fdbab222b47c703b28ddb7ce044ea symbolic/way-lu
 019d95c05df3165dd9aae595d9570ace94a119d466fd59fd3c854d0ad348a313 symbolic/tray-idle-symbolic.svg packaging/plasmoid/contents/ui/icons/tray-idle-symbolic.svg
 954dc6da37912645d48004eefb3ae1f504ba44bb4d989526c6449adbe87273c8 symbolic/tray-showing-symbolic.svg packaging/plasmoid/contents/ui/icons/tray-showing-symbolic.svg
 954dc6da37912645d48004eefb3ae1f504ba44bb4d989526c6449adbe87273c8 symbolic/tray-showing-symbolic.svg luchd/icons/tray-showing-symbolic.svg
+019d95c05df3165dd9aae595d9570ace94a119d466fd59fd3c854d0ad348a313 symbolic/tray-idle-symbolic.svg luchd/icons/tray-idle-symbolic.svg
 cf0cffe81596f98122d7e060fe41e4c1baf7be39154e1c2e258b924ea91f1003 symbolic/tray-receiving-symbolic.svg packaging/plasmoid/contents/ui/icons/tray-receiving-symbolic.svg
 98f66ac4a86e2142e78de388f0e96c4a2c0e4ca43e37e7992567f28af40b87de symbolic/tray-busy-symbolic.svg packaging/plasmoid/contents/ui/icons/tray-busy-symbolic.svg
 569c31b377929d9ac2120097e1d191301bf0d91943cf3f3f9c7a9a222513f02c symbolic/tray-attention-symbolic.svg packaging/plasmoid/contents/ui/icons/tray-attention-symbolic.svg
