@@ -46,10 +46,21 @@ pub fn ifname_of(ip: IpAddr) -> Option<String> {
         let mut found = None;
         while !cur.is_null() {
             let a = (*cur).ifa_addr;
-            if !a.is_null() && (*a).sa_family as i32 == libc::AF_INET {
+            let here = if a.is_null() {
+                None
+            } else if (*a).sa_family as i32 == libc::AF_INET {
                 let sin = &*(a as *const libc::sockaddr_in);
-                let addr = std::net::Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
-                if IpAddr::V4(addr) == ip {
+                Some(IpAddr::from(std::net::Ipv4Addr::from(u32::from_be(
+                    sin.sin_addr.s_addr,
+                ))))
+            } else if (*a).sa_family as i32 == libc::AF_INET6 {
+                let sin6 = &*(a as *const libc::sockaddr_in6);
+                Some(IpAddr::from(sin6.sin6_addr.s6_addr))
+            } else {
+                None
+            };
+            if let Some(addr) = here {
+                if addr == ip {
                     found = Some(
                         std::ffi::CStr::from_ptr((*cur).ifa_name)
                             .to_string_lossy()
@@ -70,23 +81,33 @@ pub const INPUT_TOS: u32 = 46 << 2;
 
 /// The video socket. The window's input goes back on it, marked EF for Wi-Fi's voice queue as the Mac and Android
 /// receivers send it; the mark is a wish, the session goes on without it.
-fn video_udp(local: IpAddr) -> std::io::Result<UdpSocket> {
-    let s = udp(local, VIDEO_PORT)?;
-    let _ = SockRef::from(&s).set_tos_v4(INPUT_TOS);
+fn video_udp(local: IpAddr, scope: u32) -> std::io::Result<UdpSocket> {
+    let s = udp(local, scope, VIDEO_PORT)?;
+    let _ = if local.is_ipv4() {
+        SockRef::from(&s).set_tos_v4(INPUT_TOS)
+    } else {
+        SockRef::from(&s).set_tclass_v6(INPUT_TOS)
+    };
     Ok(s)
 }
 
 /// A UDP socket on `local` (the address the sender reached this computer at), pinned to its interface when the
 /// kernel lets an unprivileged process do that (Linux 5.7 and later): a VPN's routes never decide where it listens.
-fn udp(local: IpAddr, preferred: u16) -> std::io::Result<UdpSocket> {
+/// An IPv6 one in its family, a link-local one with the scope id of the control connection's (PROTOCOL.md 2, 4: IPv6
+/// control, IPv6 media).
+fn udp(local: IpAddr, scope: u32, preferred: u16) -> std::io::Result<UdpSocket> {
     let dev = ifname_of(local).filter(|n| n != "lo");
+    let at = |port: u16| match local {
+        IpAddr::V6(a) => SocketAddr::V6(std::net::SocketAddrV6::new(a, port, 0, scope)),
+        v4 => SocketAddr::new(v4, port),
+    };
     let bind = |port: u16| -> std::io::Result<Socket> {
-        let s = Socket::new(Domain::IPV4, Type::DGRAM, None)?;
+        let s = Socket::new(Domain::for_address(at(port)), Type::DGRAM, None)?;
         let _ = s.set_recv_buffer_size(4 << 20);
         if let Some(d) = &dev {
             let _ = s.bind_device(Some(d.as_bytes()));
         }
-        s.bind(&SocketAddr::new(local, port).into())?;
+        s.bind(&at(port).into())?;
         Ok(s)
     };
     let s = bind(preferred).or_else(|_| bind(0))?;
@@ -102,6 +123,8 @@ pub struct Params {
     pub peer: IpAddr,
     /// Where the sender reached this computer: the sockets listen there.
     pub local: IpAddr,
+    /// The scope id of `local` when it is a link-local IPv6 address, else 0.
+    pub scope: u32,
     /// The session's media key over TLS: every frame comes sealed.
     pub key: Option<[u8; luch_proto::crypt::KEY]>,
     pub media: std::sync::Arc<dyn Media>,
@@ -232,8 +255,8 @@ impl Session {
             }
             None => None,
         };
-        let vsock = video_udp(p.local).map_err(|e| e.to_string())?;
-        let asock = udp(p.local, AUDIO_PORT).map_err(|e| e.to_string())?;
+        let vsock = video_udp(p.local, p.scope).map_err(|e| e.to_string())?;
+        let asock = udp(p.local, p.scope, AUDIO_PORT).map_err(|e| e.to_string())?;
         let ports = (
             vsock.local_addr().map_err(|e| e.to_string())?.port(),
             asock.local_addr().map_err(|e| e.to_string())?.port(),
@@ -354,7 +377,11 @@ fn end(out: &Out, reason: &str, alive: &AtomicBool) {
 
 /// From the sender only: anything from another address is dropped unread.
 fn from_peer(from: &SocketAddr, peer: IpAddr) -> bool {
-    from.ip() == peer || (peer.is_loopback() && from.ip().is_loopback())
+    let (from, peer) = (
+        luch_proto::addr::canonical(from.ip()),
+        luch_proto::addr::canonical(peer),
+    );
+    from == peer || (peer.is_loopback() && from.is_loopback())
 }
 
 /// Stats once a second (PROTOCOL.md 4): what was decoded and shown, how long it took, what was lost.
@@ -628,7 +655,28 @@ mod net_tests {
     /// The video socket the input goes back on carries EF.
     #[test]
     fn input_goes_back_marked_ef() {
-        let s = video_udp(IpAddr::from([127, 0, 0, 1])).unwrap();
+        let s = video_udp(IpAddr::from([127, 0, 0, 1]), 0).unwrap();
         assert_eq!(SockRef::from(&s).tos_v4().unwrap(), 0xB8);
+    }
+
+    /// Media is taken from the control connection's address alone, in its family (PROTOCOL.md 4): an IPv4 one said
+    /// as IPv4-mapped is the same; another address, or the other family, is not.
+    #[test]
+    fn media_only_from_the_control_address() {
+        let from = |a: &str| a.parse::<SocketAddr>().unwrap();
+        let ip = |a: &str| a.parse::<IpAddr>().unwrap();
+        assert!(from_peer(&from("192.168.1.5:9"), ip("::ffff:192.168.1.5")));
+        assert!(from_peer(
+            &from("[::ffff:192.168.1.5]:9"),
+            ip("192.168.1.5")
+        ));
+        assert!(from_peer(&from("[2001:db8::5]:9"), ip("2001:db8::5")));
+        assert!(!from_peer(&from("[2001:db8::6]:9"), ip("2001:db8::5")));
+        assert!(!from_peer(&from("192.168.1.6:9"), ip("192.168.1.5")));
+        if std::net::UdpSocket::bind("[::1]:0").is_ok() {
+            // The sockets are of the control connection's family.
+            let s = video_udp(ip("::1"), 0).unwrap();
+            assert!(s.local_addr().unwrap().is_ipv6());
+        }
     }
 }

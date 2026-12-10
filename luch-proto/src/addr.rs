@@ -429,7 +429,8 @@ mod tests {
     /// Every row of luch-parity's spec/addresses.json, as it is at the commit that added it.
     #[test]
     fn addr_spec() {
-        let links: [(&str, Option<(&str, u16, Option<&str>)>); 14] = [
+        type Want<'a> = Option<(&'a str, u16, Option<&'a str>)>;
+        let links: [(&str, Want); 14] = [
             (
                 "luch://connect?host=192.168.1.20&port=47800&id=3f0c2a8e&t=0badf00d",
                 Some(("192.168.1.20", 47800, Some("0badf00d"))),
@@ -484,7 +485,8 @@ mod tests {
         ] {
             assert_eq!(write_host(a).as_deref(), Some(want), "{a}");
         }
-        let picks: [(&[(&str, &str)], Option<&str>); 15] = [
+        type Found<'a> = &'a [(&'a str, &'a str)];
+        let picks: [(Found, Option<&str>); 15] = [
             (
                 &[
                     ("fe80::1", "en0"),

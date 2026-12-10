@@ -45,6 +45,10 @@ the user service `luch-recv.service` (contrib/, installed by `install.sh`, off u
 - **Networks with a VPN (2).** Media sockets are bound to the address the sender connected to, and to its
   interface (`SO_BINDTODEVICE`, Linux 5.7+); datagrams from any address but the sender's are dropped. The control
   connection is pinned to that interface too.
+- **IPv6 (2).** It listens on IPv4 and IPv6 at the same ports (one dual-stack socket; an IPv4 sender's mapped
+  address is read as IPv4) and is announced in both families; the media sockets are of the control connection's
+  family, a link-local one with its scope. Bans count a global IPv6 sender by its /64. At the start it prints the
+  link a sender can be given by hand: its IPv4 address, else a stable IPv6 one in brackets (`host=[2001:db8::20]`).
 - **Sound and no picture (4).** Sound (or the sender's `sender_stats`) and not one video datagram 5 s after a start
   is said in a desktop notification in plain words (English, Russian, Ukrainian or Italian, as the desktop's
   language), with the reason from the sender's stats (its shared app hidden, its screen off, no picture made, or
@@ -82,7 +86,7 @@ shown) and its own announcement (`txt_of` gives the TXT record). The OBS source
 GStreamer 1.24 with `gst-plugins-base` (opus, app, videoconvertscale), `-good` (the sinks), `-bad` (h264parse,
 h265parse, av1parse, the `va` and `nvcodec` decoders) and a decoder (`va` or `nvcodec` with the GPU's driver, or
 `gst-libav` and `dav1d` on the processor). Avahi for the announcement; without it senders
-must be given the address (`luchctl add 192.168.1.2`).
+must be given the address (`luchctl add 192.168.1.2`, or the link luch-recv prints at its start).
 
 ## A floating window in niri
 

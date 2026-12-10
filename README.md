@@ -119,7 +119,8 @@ PulseAudio/PipeWire monitor ─▶ Opus 5 ms ───────────�
 Latency techniques come from Sunshine, Moonlight and ALVR: no frame copies on the hardware path, `async_depth=1`,
 no B-frames, one reference frame, infinite GOP with IDR on request, a one-frame VBV, the fastest
 encoder preset, and packets leave the moment the encoder returns them. Sockets are bound to the LAN
-interface, so a full-tunnel VPN never carries the stream.
+interface, so a full-tunnel VPN never carries the stream. IPv4 and IPv6 alike: a receiver on an IPv6-only
+network is found and reached at its global or link-local IPv6 address, and what luchd listens on takes both.
 
 An encoder the probe opened may still refuse when the show starts (at its real size, with vapostproc's buffers, in
 luch-kms, at its first frames). The show then starts again on the next rung of its ladder: the codec picked first,
@@ -250,7 +251,7 @@ luchctl                                   # interactive: list, f<N> fast, m<N> s
 luchctl list
 luchctl refresh                           # rescan now; updates arrive asynchronously in TUI/watch
 luchctl find                              # mDNS gets nowhere: every LAN address, Bluetooth, the TV's sound, its QR code
-luchctl add 192.168.1.20                  # a receiver by its address or QR link
+luchctl add 192.168.1.20                  # a receiver by its address ([2001:db8::20]:47800 for IPv6) or QR link
 luchctl direct "Living room TV"           # no common network: join the TV's own Wi-Fi (asked on the TV), back after
 luchctl wifi-direct                       # can this computer reach Miracast TVs over Wi-Fi Direct, and if not, why
 luchctl find miracast                     # Miracast TVs over Wi-Fi Direct (screen mirroring open on the TV)

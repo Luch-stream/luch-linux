@@ -14,10 +14,14 @@ gdbus introspect --session --dest dev.luch.Luch1 --object-path /dev/luch/Luch1
 
 ## Receivers
 
-A receiver is a Luch device on the LAN, found through mDNS (`_luch._tcp`, IPv4 only, via Avahi).
+A receiver is a Luch device on the LAN, found through mDNS (`_luch._tcp`, via Avahi, over IPv4 and IPv6).
 Receivers seen only on point-to-point links (VPN tunnels) are ignored. If one appears on several
-interfaces, the one on the main LAN interface wins. Every socket to a receiver is bound to the
-interface it was discovered on, so a full-tunnel VPN never carries the stream.
+interfaces, the one on the main LAN interface wins. Of its addresses, an IPv4 one is taken first (outside
+169.254/16), else a global or unique-local IPv6 one, else its IPv6 link-local one with the interface as its
+zone (`fe80::1%wlan0`), 169.254/16 last (PROTOCOL.md 2). Every socket to a receiver is bound to the
+interface it was discovered on, so a full-tunnel VPN never carries the stream; the media goes from the
+control connection's own address, in its family. The ask port, the file server and the web receiver listen on
+IPv4 and IPv6 together.
 
 Avahi's `ItemNew`/`ItemRemove` events drive the list. Every minute the daemon re-enumerates
 the advertised services and resolves their SRV/TXT/address records again, including previous
@@ -121,7 +125,7 @@ Returns every known receiver as a tuple:
 | 0 | `s` | receiver id (stable UUID from its TXT record) |
 | 1 | `s` | human name, e.g. `XGIMI MoGo 4 Laser` |
 | 2 | `s` | model |
-| 3 | `s` | IPv4 address |
+| 3 | `s` | address: IPv4, or IPv6 (`2001:db8::20`, a link-local one with its zone: `fe80::1%wlan0`) |
 | 4 | `s` | network interface it was found on |
 | 5 | `q` | control port |
 | 6 | `b` | a control channel is open (a TV without Luch: it plays something for us) |
@@ -274,8 +278,9 @@ them), and the Wi-Fi network a direct connection would leave, for the question t
 
 ### `AddReceiver(s link) → s`
 
-Lists a receiver from what a person has: its QR link (`luch://connect?host=…&port=…&t=…`) or its address
-(`host` or `host:port`). It is checked with a probe hello from the interface that reaches it (never a VPN); a
+Lists a receiver from what a person has: its QR link (`luch://connect?host=…&port=…&t=…`, an IPv6 host in
+brackets: `host=[2001:db8::20]`) or its address (`host`, `host:port`, an IPv6 one alone or as `[2001:db8::20]:47800`;
+a zone is dropped, a link-local address tried through each LAN; a name is refused). It is checked with a probe hello from the interface that reaches it (never a VPN); a
 pairing token in the link goes with the next `Connect`. Returns the receiver's id. `luchctl add <link|address>`.
 
 ### `Connect(s id) → s`
