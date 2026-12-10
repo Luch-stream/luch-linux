@@ -5,7 +5,11 @@
 //! 3. only when the person asked for it (`Find("all")`), as it needs them and opens the microphone and the camera:
 //!    the TV saying its card by sound (modem.rs) and its QR code held up to the camera (qr.rs); and which TVs nearby
 //!    offer a direct connection over their own Wi-Fi network (direct/mod.rs), never made without the person; and
-//!    Miracast TVs over Wi-Fi Direct (p2p/), as a search takes the radio off its channel for a moment.
+//!    Miracast TVs over Wi-Fi Direct (p2p/), a full search at once.
+//!
+//! Miracast TVs are otherwise searched for in short bursts while a picker is open (p2p/scout.rs): a climb a client
+//! asked for holds the picker open while it runs (`Finder::start` with `who`), the automatic one luchd climbs by
+//! itself (at start, on Refresh) does not.
 //!
 //! Every receiver found any way is checked with the real hello before it is listed, and joins the same list
 //! (Receivers, ReceiversChanged). `FindProgress` says what is being tried.
@@ -306,8 +310,14 @@ impl Finder {
         self.last.lock().await.0.to_json().to_string()
     }
 
-    /// Starts a climb unless one is running (or, for "auto", one ended a moment ago).
-    pub async fn start(&self, conn: &Connection, mode: &str) -> Result<(), String> {
+    /// Starts a climb unless one is running (or, for "auto", one ended a moment ago). `who`: the client that asked
+    /// (its bus name), which holds the picker open while the climb runs; None for luchd's own.
+    pub async fn start(
+        &self,
+        conn: &Connection,
+        mode: &str,
+        who: Option<String>,
+    ) -> Result<(), String> {
         let ladder = Ladder::new(mode)?;
         {
             let mut last = self.last.lock().await;
@@ -345,7 +355,11 @@ impl Finder {
                     crate::find_progress(&c, &json).await;
                 });
             };
-            let p = climb(ladder, &mode, found, run, report).await;
+            let climbing = climb(ladder, &mode, found, run, report);
+            let p = match (who, crate::p2p::scout::get()) {
+                (Some(w), Some(s)) => s.holding(&format!("find {w}"), climbing).await,
+                _ => climbing.await,
+            };
             *me.last.lock().await = (p, Some(Instant::now()));
         });
         Ok(())
@@ -660,8 +674,9 @@ pub(crate) mod tests {
             l.due(Duration::from_millis(2100), false, 0),
             vec![Rung::Sound, Rung::Qr, Rung::Direct, Rung::Miracast]
         );
-        // Never in the automatic climb: a direct connection takes the computer off its network, a Wi-Fi Direct
-        // search off its channel.
+        // Never in the automatic climb: a direct connection takes the computer off its network. Nor a full
+        // Miracast search: those TVs are the background search's, in short bursts while a picker is open (a
+        // client's climb holds it open: p2p/scout.rs, `a_client_s_climb_holds_the_picker_open`).
         assert!(!Ladder::new("auto")
             .unwrap()
             .rungs()

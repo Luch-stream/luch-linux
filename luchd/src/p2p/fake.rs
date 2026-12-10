@@ -8,7 +8,12 @@
 //!
 //! The TVs: one that negotiates (a Samsung: intent 7, DHCP on its side), one that keeps its own group and only takes
 //! a join (a Roku), one that answers "not now" while it asks its person, one that says no. A TV may also leave a
-//! group that is up (`lose_group`).
+//! group that is up (`lose_group`). A strict one (`strict`) puts its WFD IE only in answers to probes that carry
+//! ours: wpa_supplicant's search with our `WFDIEs` set, NetworkManager's `StartFind` with `wfd-ies` (only a
+//! NetworkManager with MR !2489, `nm_options`; an older one refuses the key as the real one does), or
+//! NetworkManager's own search during a connection (it sets our IE on stage 2). A TV may be heard only some time into
+//! a search (`appears_after`), and its IE may come later (`ies_after`): both are told by the signals the real
+//! services send (PeerAdded, DeviceFound, PropertiesChanged).
 //!
 //! The group's subnet is 192.168.49.0/24 as on real devices; a test that runs a Miracast session over it moves it to
 //! a loopback subnet (`subnet`), where both ends can really be bound.
@@ -47,6 +52,19 @@ pub struct Peer {
     /// What NetworkManager shows: what it heard first.
     pub nm_ies: Vec<u8>,
     pub tv: Tv,
+    /// Its WFD IE only to a source that sends its own.
+    pub strict: bool,
+    /// Heard this long into a search (from the first), not before.
+    pub appears_after: Option<Duration>,
+    /// Its IE heard this long into a search, none before (a sink that fills it in on a later probe).
+    pub ies_after: Option<Duration>,
+    /// WSC primary device category, and WSC vendor extensions (bodies with their vendor id), as wpa_supplicant gives.
+    pub category: Option<u16>,
+    pub vendor_ext: Vec<Vec<u8>>,
+    /// Heard so far (an `appears_after` TV only once its time has come).
+    pub heard: bool,
+    /// Its IE heard so far (an `ies_after` TV only once its time has come).
+    pub ies_heard: bool,
 }
 
 impl Peer {
@@ -57,6 +75,33 @@ impl Peer {
             ies: ies.to_vec(),
             nm_ies: ies.to_vec(),
             tv,
+            strict: false,
+            appears_after: None,
+            ies_after: None,
+            category: None,
+            vendor_ext: Vec::new(),
+            heard: true,
+            ies_heard: true,
+        }
+    }
+
+    /// What wpa_supplicant shows of its IE now: `ours` is our WFDIEs.
+    pub fn wpas_ies(&self, ours: &[u8]) -> Vec<u8> {
+        if !self.ies_heard || (self.strict && ours.is_empty()) {
+            return Vec::new();
+        }
+        self.ies.clone()
+    }
+
+    /// What NetworkManager shows: `probed` is whether its probes carried our WFD IE.
+    pub fn nm_shown(&self, probed: bool) -> Vec<u8> {
+        if !self.ies_heard || (self.strict && !probed) {
+            return Vec::new();
+        }
+        if self.strict {
+            self.ies.clone()
+        } else {
+            self.nm_ies.clone()
         }
     }
     fn hex(&self) -> String {
@@ -103,6 +148,12 @@ pub struct St {
     pub nm_wfd_ies: Vec<u8>,
     /// Whether we own the group that is up.
     pub owner: Option<bool>,
+    /// NetworkManager takes `wfd-ies` and `discovery-type` in StartFind (MR !2489).
+    pub nm_options: bool,
+    /// Whether NetworkManager's probes carry our WFD IE now: a StartFind with `wfd-ies`, or a connection under way.
+    pub nm_probed: bool,
+    /// Searches running (wpa_supplicant's Find or NetworkManager's StartFind, until StopFind).
+    pub finding: bool,
 }
 
 impl St {
@@ -116,6 +167,7 @@ impl St {
 pub struct World {
     pub st: Mutex<St>,
     wpas: Mutex<Option<Connection>>,
+    nm: Mutex<Option<Connection>>,
 }
 
 pub const DEV: &str = "/fi/w1/wpa_supplicant1/Interfaces/1";
@@ -158,6 +210,7 @@ impl World {
                 ..Default::default()
             }),
             wpas: Mutex::new(None),
+            nm: Mutex::new(None),
         })
     }
 
@@ -235,10 +288,11 @@ impl World {
             .serve_at(DHCP4, NDhcp4(self.clone()))
             .unwrap();
         for (i, p) in self.with(|s| s.peers.clone()).into_iter().enumerate() {
+            let _ = p;
             b = b
                 .serve_at(
                     format!("/org/freedesktop/NetworkManager/WifiP2PPeer/{i}"),
-                    NPeer(self.clone(), p),
+                    NPeer(self.clone(), i),
                 )
                 .unwrap();
         }
@@ -253,7 +307,106 @@ impl World {
                 )
                 .unwrap();
         }
-        b.build().await.unwrap()
+        let c = b.build().await.unwrap();
+        *self.nm.lock().unwrap() = Some(c.clone());
+        c
+    }
+
+    /// A search began: TVs heard later are heard then, each told by the services' signals.
+    fn searching(self: &Arc<Self>) {
+        let first = self.with(|s| {
+            let first = !s.finding;
+            s.finding = true;
+            first
+        });
+        if !first {
+            return;
+        }
+        let later: Vec<(usize, Option<Duration>, Option<Duration>)> = self.with(|s| {
+            s.peers
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| !p.heard || !p.ies_heard)
+                .map(|(i, p)| (i, p.appears_after, p.ies_after))
+                .collect()
+        });
+        for (i, appears, ies) in later {
+            let w = self.clone();
+            tokio::spawn(async move {
+                if let Some(d) = appears {
+                    tokio::time::sleep(d).await;
+                    w.with(|s| s.peers[i].heard = true);
+                    w.peer_signal(i, "added").await;
+                }
+                if let Some(d) = ies {
+                    tokio::time::sleep(d.saturating_sub(appears.unwrap_or_default())).await;
+                    w.with(|s| s.peers[i].ies_heard = true);
+                    w.peer_signal(i, "changed").await;
+                }
+            });
+        }
+    }
+
+    /// What both services say of peer `i`: "added" (NetworkManager's PeerAdded, wpa_supplicant's DeviceFound) or
+    /// "changed" (PropertiesChanged of its object).
+    async fn peer_signal(&self, i: usize, what: &str) {
+        let hex = self.with(|s| s.peers[i].hex());
+        let nm_path = format!("/org/freedesktop/NetworkManager/WifiP2PPeer/{i}");
+        let w_path = format!("{DEV}/Peers/{hex}");
+        let (nm, wpas) = (
+            self.nm.lock().unwrap().clone(),
+            self.wpas.lock().unwrap().clone(),
+        );
+        if let Some(c) = nm {
+            match what {
+                "added" => {
+                    let p = ObjectPath::try_from(nm_path.as_str()).unwrap();
+                    let _ = c
+                        .emit_signal(
+                            None::<zbus::names::BusName>,
+                            NM_DEV,
+                            "org.freedesktop.NetworkManager.Device.WifiP2P",
+                            "PeerAdded",
+                            &(p,),
+                        )
+                        .await;
+                }
+                _ => {
+                    if let Ok(r) = c
+                        .object_server()
+                        .interface::<_, NPeer>(nm_path.as_str())
+                        .await
+                    {
+                        let _ = r.get().await.wfd_i_es_changed(r.signal_emitter()).await;
+                    }
+                }
+            }
+        }
+        if let Some(c) = wpas {
+            match what {
+                "added" => {
+                    let p = ObjectPath::try_from(w_path.as_str()).unwrap();
+                    let _ = c
+                        .emit_signal(
+                            None::<zbus::names::BusName>,
+                            DEV,
+                            "fi.w1.wpa_supplicant1.Interface.P2PDevice",
+                            "DeviceFound",
+                            &(p,),
+                        )
+                        .await;
+                }
+                _ => {
+                    if let Ok(r) = c
+                        .object_server()
+                        .interface::<_, WPeer>(w_path.as_str())
+                        .await
+                    {
+                        let _ = r.get().await.i_es_changed(r.signal_emitter()).await;
+                    }
+                }
+            }
+        }
     }
 
     async fn signal(&self, member: &str, body: HashMap<&str, Value<'_>>) {
@@ -485,10 +638,20 @@ struct WP2p(Arc<World>, Option<String>);
 impl WP2p {
     #[zbus(name = "Find")]
     fn find(&self, args: HashMap<String, OwnedValue>) {
-        self.0.note(format!("find {}s", arg(&args, "Timeout")));
+        let how = match arg(&args, "DiscoveryType").as_str() {
+            "-" => String::new(),
+            t => format!(" {t}"),
+        };
+        self.0.note(format!("find {}s{how}", arg(&args, "Timeout")));
+        self.0.searching();
     }
     #[zbus(name = "StopFind")]
-    fn stop_find(&self) {}
+    fn stop_find(&self) {
+        self.0.with(|s| {
+            s.finding = false;
+            s.calls.push("stop find".into());
+        });
+    }
     #[zbus(name = "Connect")]
     fn connect(&self, args: HashMap<String, OwnedValue>) -> fdo::Result<String> {
         let target = arg(&args, "peer");
@@ -530,6 +693,7 @@ impl WP2p {
         self.0.with(|s| {
             s.peers
                 .iter()
+                .filter(|p| p.heard)
                 .map(|p| path(&format!("{DEV}/Peers/{}", p.hex())))
                 .collect()
         })
@@ -579,7 +743,19 @@ impl WPeer {
     }
     #[zbus(property, name = "IEs")]
     fn ies(&self) -> Vec<u8> {
-        self.p().ies
+        let ours = self.0.with(|s| s.wfd_ies.clone());
+        self.p().wpas_ies(&ours)
+    }
+    #[zbus(property, name = "PrimaryDeviceType")]
+    fn primary_device_type(&self) -> Vec<u8> {
+        match self.p().category {
+            Some(c) => [&c.to_be_bytes()[..], &[0, 0x50, 0xf2, 4, 0, 1]].concat(),
+            None => vec![0; 8],
+        }
+    }
+    #[zbus(property, name = "VendorExtension")]
+    fn vendor_extension(&self) -> Vec<Vec<u8>> {
+        self.p().vendor_ext
     }
     #[zbus(property, name = "groupcapability")]
     fn group_capability(&self) -> u8 {
@@ -645,6 +821,8 @@ impl NRoot {
         };
         let ies: String = ours.iter().map(|b| format!("{b:02x}")).collect();
         let gives_up = self.0.with(|s| {
+            // Stage 2: NetworkManager gives wpa_supplicant our WFD IE before it looks for the peer and negotiates.
+            s.nm_probed = !ours.is_empty();
             s.nm_wfd_ies = ours;
             s.calls.push(format!(
                 "nm activate {} peer={peer} wfd-ies={ies} {} {} ipv4={}",
@@ -809,30 +987,80 @@ impl NDev {
 
 struct NP2p(Arc<World>);
 
+/// NetworkManager's own error for a key its `StartFind` does not know (NetworkManager 1.56 says
+/// `org.freedesktop.NetworkManager.Device.InvalidArgument: Unsupported options key "discovery-type"`).
+#[derive(Debug, zbus::DBusError)]
+#[zbus(prefix = "org.freedesktop.NetworkManager.Device")]
+enum NmDevice {
+    #[zbus(error)]
+    ZBus(zbus::Error),
+    InvalidArgument(String),
+}
+
 #[zbus::interface(name = "org.freedesktop.NetworkManager.Device.WifiP2P")]
 impl NP2p {
     #[zbus(name = "StartFind")]
-    fn start_find(&self, opts: HashMap<String, OwnedValue>) {
-        self.0.note(format!("nm find {}s", arg(&opts, "timeout")));
+    fn start_find(&self, opts: HashMap<String, OwnedValue>) -> Result<(), NmDevice> {
+        let mut keys: Vec<&String> = opts.keys().filter(|k| *k != "timeout").collect();
+        keys.sort();
+        let takes = self.0.with(|s| s.nm_options);
+        // NetworkManager before MR !2489 knows `timeout` alone (nm-device-wifi-p2p.c).
+        if let (Some(k), false) = (keys.first(), takes) {
+            self.0.note(format!("nm find refused {k}"));
+            return Err(NmDevice::InvalidArgument(format!(
+                "Unsupported options key \"{k}\""
+            )));
+        }
+        let wfd = opts.contains_key("wfd-ies");
+        let how = match arg(&opts, "discovery-type").as_str() {
+            "-" => String::new(),
+            t => format!(" {t}"),
+        };
+        self.0.with(|s| {
+            s.nm_probed = wfd;
+            s.calls.push(format!(
+                "nm find {}s{}{how}",
+                arg(&opts, "timeout"),
+                if wfd { " wfd-ies" } else { "" }
+            ));
+        });
+        self.0.searching();
+        Ok(())
     }
     #[zbus(name = "StopFind")]
-    fn stop_find(&self) {}
+    fn stop_find(&self) {
+        self.0.with(|s| {
+            s.finding = false;
+            s.nm_probed = s.active.is_some_and(|a| a == 1 || a == 2) && !s.nm_wfd_ies.is_empty();
+            s.calls.push("nm stop find".into());
+        });
+    }
     #[zbus(property, name = "Peers")]
     fn peers(&self) -> Vec<OwnedObjectPath> {
-        let n = self.0.with(|s| s.peers.len());
-        (0..n)
-            .map(|i| path(&format!("/org/freedesktop/NetworkManager/WifiP2PPeer/{i}")))
-            .collect()
+        self.0.with(|s| {
+            s.peers
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| p.heard)
+                .map(|(i, _)| path(&format!("/org/freedesktop/NetworkManager/WifiP2PPeer/{i}")))
+                .collect()
+        })
     }
 }
 
-struct NPeer(Arc<World>, Peer);
+struct NPeer(Arc<World>, usize);
+
+impl NPeer {
+    fn p(&self) -> Peer {
+        self.0.with(|s| s.peers[self.1].clone())
+    }
+}
 
 #[zbus::interface(name = "org.freedesktop.NetworkManager.WifiP2PPeer")]
 impl NPeer {
     #[zbus(property, name = "Name")]
     fn name(&self) -> String {
-        self.1.name.clone()
+        self.p().name
     }
     #[zbus(property, name = "Manufacturer")]
     fn manufacturer(&self) -> String {
@@ -844,11 +1072,12 @@ impl NPeer {
     }
     #[zbus(property, name = "HwAddress")]
     fn hw_address(&self) -> String {
-        self.1.mac().to_uppercase()
+        self.p().mac().to_uppercase()
     }
     #[zbus(property, name = "WfdIEs")]
     fn wfd_ies(&self) -> Vec<u8> {
-        self.1.nm_ies.clone()
+        let probed = self.0.with(|s| s.nm_probed);
+        self.p().nm_shown(probed)
     }
     #[zbus(property, name = "Strength")]
     fn strength(&self) -> u8 {

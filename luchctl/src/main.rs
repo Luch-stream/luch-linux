@@ -2153,22 +2153,72 @@ fn wifi_direct_lines(v: &serde_json::Value) -> Vec<String> {
         out.push(format!("  a group is up on {i}"));
     }
     for t in v["sinks"].as_array().into_iter().flatten() {
+        if t["possible"] == true {
+            out.push(format!(
+                "  {} ({}): maybe a screen (no Wi-Fi Display answer yet)",
+                s(&t["name"]),
+                s(&t["addr"])
+            ));
+            continue;
+        }
+        let mut more = String::new();
+        if t["heard"] == "beacon" {
+            more.push_str(", heard by its beacon");
+        }
+        if let Some(m) = t["mice"].as_object() {
+            let ips: Vec<String> = m["ips"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|i| s(i))
+                .collect();
+            more.push_str(&format!(
+                ", MS-MICE {} at {}",
+                s(&m["host"]),
+                ips.join(", ")
+            ));
+        }
+        out.push(
+            format!(
+                "  {} ({}): {}, {}, RTSP {}{}",
+                s(&t["name"]),
+                s(&t["addr"]),
+                s(&t["role"]),
+                if t["available"] == true {
+                    "available"
+                } else {
+                    "busy or asking"
+                },
+                t["rtsp_port"],
+                if t["owner"] == true {
+                    ", keeps its own group"
+                } else {
+                    ""
+                }
+            ) + &more,
+        );
+    }
+    let b = &v["search"];
+    if b.is_object() {
+        let pickers = b["pickers"].as_u64().unwrap_or(0);
+        let state = match b["state"].as_str().unwrap_or_default() {
+            "searching" => "searching now".to_string(),
+            "waiting" => format!("next burst in {} s", b["next_s"].as_u64().unwrap_or(0)),
+            "closed" => "no picker open".to_string(),
+            "busy" => "paused while this computer shows something".to_string(),
+            "idle" => "stopped: nothing done in the picker for 5 minutes".to_string(),
+            "off" => "switched off".to_string(),
+            other => other.to_string(),
+        };
         out.push(format!(
-            "  {} ({}): {}, {}, RTSP {}{}",
-            s(&t["name"]),
-            s(&t["addr"]),
-            s(&t["role"]),
-            if t["available"] == true {
-                "available"
-            } else {
-                "busy or asking"
-            },
-            t["rtsp_port"],
-            if t["owner"] == true {
-                ", keeps its own group"
-            } else {
-                ""
-            }
+            "  background search: {}, {pickers} picker{} open, {state}{}",
+            if b["on"] == true { "on" } else { "off" },
+            if pickers == 1 { "" } else { "s" },
+            b["how"]
+                .as_str()
+                .filter(|h| !h.is_empty())
+                .map(|h| format!(" ({h})"))
+                .unwrap_or_default()
         ));
     }
     out
@@ -2249,7 +2299,14 @@ mod tests {
                                 "reasons": [], "hints": ["wpa_supplicant answers only root here"]},
                        "up": null,
                        "sinks": [{"name": "Living room TV", "addr": "02:00:00:00:00:11", "role": "sink",
-                                  "available": false, "rtsp_port": 7236, "owner": true}]});
+                                  "available": false, "rtsp_port": 7236, "owner": true},
+                                 {"name": "Bedroom TV", "addr": "02:00:00:00:00:88", "role": "sink",
+                                  "available": true, "rtsp_port": 7236, "possible": true, "heard": "p2p"},
+                                 {"name": "DESKTOP-1", "addr": "02:00:00:00:00:aa", "role": "sink",
+                                  "available": true, "rtsp_port": 7236, "heard": "beacon",
+                                  "mice": {"host": "DESKTOP-1", "ips": ["192.168.1.60"]}}],
+                       "search": {"on": true, "pickers": 1, "state": "waiting", "next_s": 30,
+                                  "how": "NetworkManager"}});
         assert_eq!(
             wifi_direct_lines(&v),
             vec![
@@ -2257,6 +2314,9 @@ mod tests {
                 "  keeps its Wi-Fi network meanwhile: only with the group on its channel",
                 "  hint: wpa_supplicant answers only root here",
                 "  Living room TV (02:00:00:00:00:11): sink, busy or asking, RTSP 7236, keeps its own group",
+                "  Bedroom TV (02:00:00:00:00:88): maybe a screen (no Wi-Fi Display answer yet)",
+                "  DESKTOP-1 (02:00:00:00:00:aa): sink, available, RTSP 7236, heard by its beacon, MS-MICE DESKTOP-1 at 192.168.1.60",
+                "  background search: on, 1 picker open, next burst in 30 s (NetworkManager)",
             ]
         );
         let no = json!({"caps": {"find": null, "connect": null, "reasons": ["this computer's Wi-Fi (rtw88) cannot do Wi-Fi Direct"], "hints": []}, "sinks": []});

@@ -73,6 +73,7 @@ fn entry(kind: Kind, id: &str, address: &str) -> Entry {
         can: kind.can().to_vec(),
         screen: true,
         media_last: false,
+        possible: false,
     }
 }
 

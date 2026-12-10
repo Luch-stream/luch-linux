@@ -451,6 +451,9 @@ impl Luch {
     /// Starts an immediate Avahi rescan, a search for other TVs and, at most every 30 s, the automatic ladder (a
     /// sweep of the LAN, then Bluetooth); results arrive via ReceiversChanged, what is tried via FindProgress.
     async fn refresh(&self, #[zbus(connection)] conn: &Connection) {
+        if let Some(s) = p2p::scout::get() {
+            s.touch();
+        }
         let (st, c) = (self.st.clone(), conn.clone());
         tokio::spawn(async move {
             if check_mdns(&st).await {
@@ -460,19 +463,39 @@ impl Luch {
         self.discovery.refresh();
         self.tvs.refresh.notify_one();
         self.tvs.ask_mdns.notify_one();
-        let _ = self.finder.start(conn, "auto").await;
+        let _ = self.finder.start(conn, "auto", None).await;
     }
 
     /// Climbs the discovery ladder (PROTOCOL.md 1): "auto" (mDNS and a sweep of the LAN, then Bluetooth), "all"
     /// (then also the TV's sound through the microphone, its QR code through the camera, and which TVs offer a direct
     /// connection: only when the person asked), or some of "mdns,scan,ble,sound,qr,direct" at once. Progress comes as
     /// FindProgress.
-    async fn find(&self, mode: String, #[zbus(connection)] conn: &Connection) -> fdo::Result<()> {
+    async fn find(
+        &self,
+        mode: String,
+        #[zbus(connection)] conn: &Connection,
+        #[zbus(header)] hdr: zbus::message::Header<'_>,
+    ) -> fdo::Result<()> {
         self.tvs.ask_mdns.notify_one();
+        let who = hdr.sender().map(|s| s.to_string());
         self.finder
-            .start(conn, &mode)
+            .start(conn, &mode, who.or(Some(String::new())))
             .await
             .map_err(fdo::Error::InvalidArgs)
+    }
+
+    /// A picker (the GNOME menu, luch-gui's window) opened or closed: while one is open, Miracast screens are
+    /// searched for in short bursts (docs/wifi-direct.md, "Searching in the background"). Each caller counts once;
+    /// one that leaves the bus counts as closed.
+    async fn picker(&self, open: bool, #[zbus(header)] hdr: zbus::message::Header<'_>) {
+        let who = hdr.sender().map(|s| s.to_string()).unwrap_or_default();
+        if let Some(s) = p2p::scout::get() {
+            if open {
+                s.open(&who);
+            } else {
+                s.close(&who);
+            }
+        }
     }
 
     /// The last FindProgress (JSON).
@@ -843,6 +866,9 @@ impl Luch {
         source: String,
         #[zbus(connection)] conn: &Connection,
     ) -> fdo::Result<()> {
+        if let Some(s) = p2p::scout::get() {
+            s.touch();
+        }
         self.mirror_sized(id, source, 0, 0, conn).await
     }
 
@@ -1612,6 +1638,17 @@ impl Luch {
         in_step::set(on);
         let active = !self.st.lock().await.mirrors.is_empty();
         mirror::sync_mute(active, active);
+    }
+
+    /// "Search for Miracast screens while a picker is open" (Picker): on by default; saved across restarts.
+    #[zbus(property)]
+    async fn miracast_search(&self) -> bool {
+        p2p::scout::on()
+    }
+
+    #[zbus(property)]
+    async fn set_miracast_search(&self, on: bool) {
+        p2p::scout::set_on(on);
     }
 
     /// "Watch the TV's heat": the next start asks the receiver for its heat badge (PROTOCOL.md 5).
@@ -2728,6 +2765,7 @@ impl Luch {
                 can: tv::luch_can(&r.id),
                 screen: true,
                 media_last: false,
+                possible: false,
             })
             .collect();
         drop(s);
@@ -3055,6 +3093,69 @@ impl Luch {
             .await
             .map_err(|_| fdo::Error::Failed("channel closed".into()))
     }
+}
+
+/// The background search for Miracast screens (p2p/scout.rs): what it hears is listed (an MS-MICE sink also at its
+/// LAN address), never while this computer shows something; a picker's caller leaving the bus closes its picker.
+fn start_scout(conn: &Connection, st: &Shared, tvs: &Arc<tv::Tvs>) {
+    p2p::scout::load();
+    let st = st.clone();
+    let busy: p2p::scout::Busy = Arc::new(move || {
+        let st = st.clone();
+        Box::pin(async move {
+            let s = st.lock().await;
+            !s.mirrors.is_empty()
+                || !s.casts.is_empty()
+                || direct::busy()
+                || p2p::busy().is_some()
+                || p2p::session::held().is_some()
+        })
+    });
+    let (c, t) = (conn.clone(), tvs.clone());
+    let found: p2p::scout::Found = Arc::new(move |sinks: Vec<p2p::Sink>| {
+        if sinks.is_empty() {
+            return;
+        }
+        p2p::sightings::note(&sinks);
+        for s in &sinks {
+            for ip in s.mice.iter().flat_map(|m| &m.ips) {
+                let host = &s.mice.as_ref().unwrap().host;
+                if let Some(d) = tv::wfd::mice::device(
+                    &s.name,
+                    &ip.to_string(),
+                    0,
+                    &HashMap::from([("container_id".to_string(), format!("{host}@{ip}"))]),
+                ) {
+                    t.saw(d);
+                }
+            }
+        }
+        let c = c.clone();
+        tokio::spawn(async move { changed(&c).await });
+    });
+    let scout = p2p::scout::start(
+        Arc::new(p2p::SystemRadio),
+        Arc::new(p2p::scout::on),
+        busy,
+        found,
+    );
+    let conn = conn.clone();
+    tokio::spawn(async move {
+        let Ok(bus) = zbus::fdo::DBusProxy::new(&conn).await else {
+            return;
+        };
+        let Ok(mut gone) = bus.receive_name_owner_changed().await else {
+            return;
+        };
+        while let Some(s) = gone.next().await {
+            if let Ok(a) = s.args() {
+                if a.new_owner().is_none() {
+                    scout.close(a.name());
+                    scout.close(&format!("find {}", a.name()));
+                }
+            }
+        }
+    });
 }
 
 async fn changed(conn: &Connection) {
@@ -8467,6 +8568,7 @@ async fn serve() -> Result<(), Box<dyn Error>> {
     // left from before.
     tokio::spawn(direct::go_back_after_restart());
     tokio::spawn(p2p::cleanup_after_restart());
+    start_scout(&conn, &st, &tvs);
     register_browser_host();
     // No system bus (a container, WSL): luchd runs without Avahi (receivers are found by its other rungs), and
     // without what needs the system's services (Wi-Fi Direct, waking TVs), rather than not at all (LUCH-3H).
@@ -8522,7 +8624,7 @@ async fn serve() -> Result<(), Box<dyn Error>> {
         let conn = conn.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(1)).await;
-            let _ = finder.start(&conn, "auto").await;
+            let _ = finder.start(&conn, "auto", None).await;
         });
     }
     {
@@ -8732,7 +8834,7 @@ mod tests {
         use crate::p2p::{self, session_tests as st, tests as pt};
         use crate::tv::wfd::{fake_sink, tests::profile, tests::SAMSUNG as SAMSUNG_M3};
         use serde_json::Value;
-        let _radio = pt::RADIO.lock().await;
+        let _radio = pt::radio().await;
         let _seen = p2p::sightings::TEST_LOCK.lock().await;
         let Some((r, radio)) = st::rig_on(76).await else {
             return;

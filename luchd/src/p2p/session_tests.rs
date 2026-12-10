@@ -17,7 +17,7 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use super::{
     fake::World,
     session::{self, held, Claim, Say},
-    tests::{rig, sink, want, Rig, ASKS, NO, RADIO, ROKU, SAMSUNG},
+    tests::{radio, rig, sink, want, Rig, ASKS, NO, ROKU, SAMSUNG},
     wfd::{self as ie, Role as IeRole},
     *,
 };
@@ -135,7 +135,7 @@ async fn stream_is_good(o_sender: Arc<crate::tv::wfd::send::Sender>, rtp: std::n
 
 #[tokio::test]
 async fn a_samsung_like_tv_negotiates_then_plays_and_stop_ends_the_session_then_the_group() {
-    let _radio = RADIO.lock().await;
+    let _radio = radio().await;
     let Some((r, p)) = rig_on(71).await else {
         return;
     };
@@ -177,7 +177,7 @@ async fn a_samsung_like_tv_negotiates_then_plays_and_stop_ends_the_session_then_
 
 #[tokio::test]
 async fn a_tv_that_keeps_its_own_group_is_joined_and_its_teardown_ends_the_show() {
-    let _radio = RADIO.lock().await;
+    let _radio = radio().await;
     let Some((r, p)) = rig_on(72).await else {
         return;
     };
@@ -209,7 +209,7 @@ async fn a_tv_that_keeps_its_own_group_is_joined_and_its_teardown_ends_the_show(
 
 #[tokio::test]
 async fn a_tv_that_asks_then_loses_the_group_mid_stream_ends_the_session_with_why() {
-    let _radio = RADIO.lock().await;
+    let _radio = radio().await;
     let Some((r, p)) = rig_on(73).await else {
         return;
     };
@@ -251,7 +251,7 @@ async fn a_tv_that_asks_then_loses_the_group_mid_stream_ends_the_session_with_wh
 
 #[tokio::test]
 async fn a_tv_that_refuses_on_its_screen_leaves_nothing_behind() {
-    let _radio = RADIO.lock().await;
+    let _radio = radio().await;
     let Some((r, p)) = rig_on(74).await else {
         return;
     };
@@ -269,7 +269,7 @@ async fn a_tv_that_refuses_on_its_screen_leaves_nothing_behind() {
 
 #[tokio::test]
 async fn one_tv_at_a_time_and_no_direct_connection_meanwhile() {
-    let _radio = RADIO.lock().await;
+    let _radio = radio().await;
     let claim = Claim::take("Living room TV").unwrap();
     assert_eq!(
         Claim::take("Bedroom TV").err().unwrap(),
@@ -333,7 +333,7 @@ fn closed_port() -> SocketAddr {
 
 #[tokio::test]
 async fn mice_that_cannot_reach_the_tv_gives_way_to_wifi_direct_which_plays() {
-    let _radio = RADIO.lock().await;
+    let _radio = radio().await;
     let Some((r, p)) = rig_on(75).await else {
         return;
     };

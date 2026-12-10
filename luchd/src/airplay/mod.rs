@@ -739,6 +739,7 @@ mod discovery_tests {
                 can: crate::tv::luch_can("3f0c2a8e-9d1b-4c7e"),
                 screen: true,
                 media_last: false,
+                possible: false,
             };
             let rows = group([luch, e]);
             assert_eq!(rows.len(), 1);

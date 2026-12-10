@@ -78,6 +78,12 @@ async fn say(conn: &Connection, v: Value) {
     }
 }
 
+/// Whether a direct connection is under way or up: the radio is the TV's then (no Wi-Fi Direct search).
+pub fn busy() -> bool {
+    let n = NOW.lock().unwrap();
+    n.busy || n.joined.is_some()
+}
+
 /// Whether a connection to `address` goes over a TV's own network: its address and MAC there wake nothing later.
 pub fn carries(address: &str) -> bool {
     NOW.lock()

@@ -114,6 +114,28 @@ impl Bus {
     }
 }
 
+impl Bus {
+    /// Every `member` signal of `iface` from this service on objects under `namespace` (a peer's PropertiesChanged).
+    pub async fn signals_under(
+        &self,
+        namespace: &str,
+        iface: &'static str,
+        member: &'static str,
+    ) -> Result<MessageStream, String> {
+        let rule = MatchRule::builder()
+            .msg_type(zbus::message::Type::Signal)
+            .sender(self.dest.as_str())
+            .and_then(|r| r.interface(iface))
+            .and_then(|r| r.member(member))
+            .and_then(|r| r.path_namespace(namespace))
+            .map_err(err)?
+            .build();
+        MessageStream::for_match_rule(rule, &self.conn, Some(256))
+            .await
+            .map_err(err)
+    }
+}
+
 // ---------- values ----------
 
 /// The value inside any number of variants.

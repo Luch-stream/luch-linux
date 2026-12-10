@@ -273,6 +273,8 @@ pub struct Entry {
     /// It plays media worse than any other way of the TV: AirPlay 1's `/play` on a device of the old way, which tells
     /// nothing of what plays (XGIMI's). Taken for them only where the TV has no other way, or when named by hand.
     pub media_last: bool,
+    /// A Wi-Fi Direct peer that answered without a WFD IE: maybe a screen (p2p/sightings.rs). Marked in `Devices`.
+    pub possible: bool,
 }
 
 impl From<&Device> for Entry {
@@ -316,6 +318,7 @@ impl From<&Device> for Entry {
                 _ => true,
             },
             media_last: matches!(&d.control, Control::AirPlay(info) if info.web_port().is_some()),
+            possible: false,
         }
     }
 }
@@ -477,6 +480,10 @@ pub fn describe(g: &Group) -> Value {
     }
     if cast_group(best) {
         row["group"] = json!(true);
+    }
+    // Maybe a screen (it answered without a WFD IE): the front-ends list it under the Miracast search, marked.
+    if g.ways.iter().all(|w| w.possible) {
+        row["possible"] = json!(true);
     }
     row
 }

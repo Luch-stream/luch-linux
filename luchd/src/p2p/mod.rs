@@ -9,12 +9,15 @@
 //! closed to us (its usual policy is root only), NetworkManager alone does all of it, with its fixed choices.
 //!
 //! Nothing here starts by itself: a search takes the radio off its channel for a moment, and a group may take the
-//! computer off its Wi-Fi network.
+//! computer off its Wi-Fi network. Searches run when asked, or in short bursts while a person is choosing a screen
+//! (scout.rs, by luch-proto's schedule); peers come by the services' signals and are read again when they change.
 
+pub mod beacons;
 pub mod bus;
 pub mod channel;
 pub mod nm;
 pub mod probe;
+pub mod scout;
 pub mod session;
 pub mod sightings;
 pub mod wfd;
@@ -27,9 +30,10 @@ pub(crate) mod session_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 
-use std::{net::Ipv4Addr, path::PathBuf, sync::Mutex, time::Duration};
+use std::{collections::HashMap, net::Ipv4Addr, path::PathBuf, sync::Mutex, time::Duration};
 
-use futures_util::StreamExt;
+use futures_util::{Future, StreamExt};
+pub use luch_proto::scout::Discovery;
 use serde_json::{json, Value};
 use tokio::time::Instant;
 use zbus::Connection;
@@ -55,14 +59,146 @@ pub struct Sink {
     pub signal: Option<u8>,
     /// Its object in the service that heard it.
     pub path: String,
+    /// It answered without a WFD IE: maybe a screen (`wfd::Listing::Possible`); `wfd` is then a guess (a sink on
+    /// the default port).
+    pub possible: bool,
+    /// How it was heard: `HEARD_P2P` (a search) or `HEARD_BEACON` (a group owner's beacon in the Wi-Fi scan).
+    pub heard: &'static str,
+    /// An MS-MICE sink's host name and addresses from its WSC vendor extension.
+    pub mice: Option<wfd::Mice>,
 }
+
+pub const HEARD_P2P: &str = "p2p";
+pub const HEARD_BEACON: &str = "beacon";
 
 impl Sink {
     pub fn to_json(&self) -> Value {
         json!({"addr": self.addr, "name": self.name, "model": self.model, "role": self.wfd.role.as_str(),
                "available": self.wfd.available, "rtsp_port": self.wfd.rtsp_port, "max_mbps": self.wfd.max_mbps,
-               "hdcp": self.wfd.hdcp, "uibc": self.wfd.uibc(), "owner": self.owner, "signal": self.signal})
+               "hdcp": self.wfd.hdcp, "uibc": self.wfd.uibc(), "owner": self.owner, "signal": self.signal,
+               "possible": self.possible, "heard": self.heard,
+               "mice": self.mice.as_ref().map(|m| json!({"host": m.host,
+                   "ips": m.ips.iter().map(|i| i.to_string()).collect::<Vec<_>>()}))})
     }
+}
+
+/// What a peer without a WFD IE is taken to be until it says: a primary sink on the default port.
+pub fn guessed() -> wfd::Info {
+    wfd::Info {
+        role: wfd::Role::PrimarySink,
+        available: true,
+        rtsp_port: wfd::RTSP_PORT,
+        max_mbps: 0,
+        hdcp: false,
+        coupled_by_source: false,
+        coupled_by_sink: false,
+        prefers_tdls: false,
+        coupled: None,
+        bssid: None,
+        local_ip: None,
+        ext: None,
+        r2: None,
+    }
+}
+
+/// How one search goes: how long, how (a full scan first, or the social channels alone), who hears each peer as it
+/// comes, and what ends it sooner (a picker closing: `true`).
+pub struct Search<'a> {
+    pub within: Duration,
+    pub how: Discovery,
+    pub heard: &'a (dyn Fn(&Sink) + Send + Sync),
+    pub stop: Option<tokio::sync::watch::Receiver<bool>>,
+}
+
+impl Search<'_> {
+    pub fn plain(within: Duration) -> Search<'static> {
+        Search {
+            within,
+            how: Discovery::Full,
+            heard: &|_| {},
+            stop: None,
+        }
+    }
+}
+
+/// A search's peers as they come: those listed when it starts, then each one the service's signals name (added, or
+/// its properties changed: read again), until `within`, `stop`, or the one `want`ed is heard. Gone ones are dropped.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn gather<F, Fut>(
+    first: Vec<String>,
+    mut device: zbus::MessageStream,
+    mut changed: zbus::MessageStream,
+    read: F,
+    within: Duration,
+    want: Option<&str>,
+    heard: &(dyn Fn(&Sink) + Send + Sync),
+    mut stop: Option<tokio::sync::watch::Receiver<bool>>,
+) -> Vec<Sink>
+where
+    F: Fn(String) -> Fut,
+    Fut: Future<Output = Option<Sink>>,
+{
+    let until = Instant::now() + within;
+    let mut seen: HashMap<String, Sink> = HashMap::new();
+    let note = |seen: &mut HashMap<String, Sink>, path: String, s: Option<Sink>| match s {
+        Some(s) => {
+            if seen.get(&path) != Some(&s) {
+                heard(&s);
+                seen.insert(path, s);
+            }
+        }
+        None => {
+            seen.remove(&path);
+        }
+    };
+    let got =
+        |seen: &HashMap<String, Sink>| want.is_some_and(|w| seen.values().any(|s| s.addr == w));
+    for p in first {
+        let s = read(p.clone()).await;
+        note(&mut seen, p, s);
+    }
+    while !got(&seen) {
+        let stopped = async {
+            match stop.as_mut() {
+                Some(r) => {
+                    while !*r.borrow_and_update() {
+                        if r.changed().await.is_err() {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                }
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            m = device.next() => {
+                let Some(Ok(m)) = m else { continue };
+                let Ok(p) = m.body().deserialize::<zbus::zvariant::OwnedObjectPath>() else { continue };
+                let p = p.to_string();
+                match m.header().member().map(|m| m.to_string()).as_deref() {
+                    Some("PeerAdded" | "DeviceFound") => {
+                        let s = read(p.clone()).await;
+                        note(&mut seen, p, s);
+                    }
+                    Some("PeerRemoved" | "DeviceLost") => {
+                        seen.remove(&p);
+                    }
+                    _ => {}
+                }
+            }
+            m = changed.next() => {
+                let Some(Ok(m)) = m else { continue };
+                let Some(p) = m.header().path().map(|p| p.to_string()) else { continue };
+                let s = read(p.clone()).await;
+                note(&mut seen, p, s);
+            }
+            _ = tokio::time::sleep_until(until) => break,
+            _ = stopped => break,
+        }
+    }
+    let mut v: Vec<Sink> = seen.into_values().collect();
+    v.sort_by(|a, b| (&a.name, &a.addr).cmp(&(&b.name, &b.addr)));
+    v
 }
 
 /// Who owns the group.
@@ -205,6 +341,13 @@ pub fn busy() -> Option<String> {
     UP.lock().unwrap().clone()
 }
 
+/// A test that failed with its group up leaves it here (nobody closed the link): the next test on the radio
+/// starts without it (tests.rs, `radio`).
+#[cfg(test)]
+pub(crate) fn forget_group() {
+    *UP.lock().unwrap() = None;
+}
+
 /// How a connection is made.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Plan {
@@ -216,6 +359,8 @@ pub struct Plan {
 /// Wi-Fi Direct on this computer.
 pub struct P2p {
     pub caps: Caps,
+    /// The Wi-Fi interface (its scan results hold group owners' beacons).
+    pub wifi: Option<String>,
     wpas: Option<Wpas>,
     nm: Option<NmP2p>,
     phy: Option<Phy>,
@@ -263,6 +408,7 @@ impl P2p {
         }
         Ok(P2p {
             caps,
+            wifi,
             wpas,
             nm,
             phy: facts.phy,
@@ -272,20 +418,41 @@ impl P2p {
         })
     }
 
-    /// The Miracast sinks heard within `within`.
+    /// The Miracast sinks heard within `within` (and the possible screens).
     pub async fn find(&self, within: Duration) -> Result<Vec<Sink>, String> {
-        let sinks = match (&self.wpas, &self.nm) {
+        self.search(Search::plain(within)).await
+    }
+
+    /// One search, as `s` says. Through wpa_supplicant: our WFD IE first, so TVs that answer only sources answer
+    /// it, and the listen phase on the Wi-Fi network's own channel when that is a social one. Through
+    /// NetworkManager: our IE and the discovery type when it takes them (MR !2489).
+    pub async fn search(&self, s: Search<'_>) -> Result<Vec<Sink>, String> {
+        let ours = wfd::source(wfd::RTSP_PORT, MAX_MBPS);
+        match (&self.wpas, &self.nm) {
             (Some(w), _) => {
-                // Before the search, so TVs that answer only sources answer it.
-                if let Err(e) = w.set_wfd_ies(&wfd::source(wfd::RTSP_PORT, MAX_MBPS)).await {
+                if let Err(e) = w.set_wfd_ies(&ours).await {
                     eprintln!("[luchd] p2p: our WFD IE not set: {e}");
                 }
-                w.find(within, None).await?
+                if let Some(ch) = self.sta.and_then(channel::social) {
+                    if let Err(e) = w.listen_on(ch).await {
+                        eprintln!("[luchd] p2p: listen channel not set: {e}");
+                    }
+                }
+                w.find(&s, None).await
             }
-            (None, Some(n)) => n.find(within, None).await?,
-            (None, None) => return Err(self.caps.why_not()),
-        };
-        Ok(sinks)
+            (None, Some(n)) => n.find(&s, None, &ours).await,
+            (None, None) => Err(self.caps.why_not()),
+        }
+    }
+
+    /// What NetworkManager's search can take: whether it was refused `wfd-ies` and `discovery-type`.
+    pub fn how(&self) -> String {
+        match (&self.wpas, &self.nm) {
+            (Some(_), _) => "wpa_supplicant".into(),
+            (None, Some(n)) if n.takes_options() => "NetworkManager, options".into(),
+            (None, Some(_)) => "NetworkManager".into(),
+            _ => String::new(),
+        }
     }
 
     /// How to connect to `sink`: join the group it keeps; otherwise own the group when that keeps the radio on one
@@ -346,7 +513,7 @@ impl P2p {
                 );
                 // Heard again: wpa_supplicant knows it, and what it says now.
                 sink = w
-                    .find(FIND_AGAIN, Some(&sink.addr))
+                    .find(&Search::plain(FIND_AGAIN), Some(&sink.addr))
                     .await?
                     .into_iter()
                     .find(|s| s.addr == sink.addr)
@@ -378,7 +545,24 @@ impl P2p {
             .bring_up(nm, &sink, want, &plan, &active, events, &ies, progress)
             .await
         {
-            Ok(link) => {
+            Ok(mut link) => {
+                // A possible screen tells what it is once our IE reached it (NetworkManager set it for the
+                // connection): read it again.
+                if link.sink.possible {
+                    let again = match &self.wpas {
+                        Some(w) => w.sink(&link.sink.path).await,
+                        None => nm.sink(&link.sink.path).await,
+                    };
+                    if let Some(s) = again.filter(|s| !s.possible) {
+                        eprintln!(
+                            "[luchd] p2p: {} says it is a {} now",
+                            s.name,
+                            s.wfd.role.as_str()
+                        );
+                        sightings::note(std::slice::from_ref(&s));
+                        link.sink = s;
+                    }
+                }
                 *UP.lock().unwrap() = Some(link.iface.clone());
                 eprintln!("[luchd] p2p: up: {}", link.to_json());
                 Ok(link)
@@ -673,17 +857,25 @@ pub async fn status() -> Value {
         },
     };
     json!({"caps": caps.to_json(), "up": busy(),
-           "sinks": sightings::fresh().iter().map(Sink::to_json).collect::<Vec<_>>()})
+           "sinks": sightings::fresh().iter().map(Sink::to_json).collect::<Vec<_>>(),
+           "search": scout::get().map(|s| s.status())})
 }
 
-/// The find ladder's Wi-Fi Direct rung: Miracast TVs nearby, listed in their own rows.
+/// The find ladder's Wi-Fi Direct rung: Miracast TVs nearby, listed in their own rows. Through the scout when it
+/// runs (one search on the radio at a time, counted by its schedule).
 pub async fn discover(within: Duration) -> Result<String, String> {
-    let sys = Connection::system().await.map_err(|e| e.to_string())?;
-    let p = P2p::open(&sys, &Names::default())
-        .await
-        .map_err(|c| c.why_not())?;
-    let sinks = p.find(within).await?;
+    let sinks = match scout::get() {
+        Some(s) => s.search_now(within).await?,
+        None => {
+            let sys = Connection::system().await.map_err(|e| e.to_string())?;
+            let p = P2p::open(&sys, &Names::default())
+                .await
+                .map_err(|c| c.why_not())?;
+            p.find(within).await?
+        }
+    };
     sightings::note(&sinks);
+    let sinks: Vec<Sink> = sinks.into_iter().filter(|s| !s.possible).collect();
     Ok(match sinks.len() {
         0 => "no Miracast TV answered (is screen mirroring open on the TV?)".into(),
         _ => format!(
@@ -696,6 +888,51 @@ pub async fn discover(within: Duration) -> Result<String, String> {
         ),
     })
 }
+
+/// The radio of the background search on the system's services: a search by `P2p::search`, and the group owners'
+/// beacons the Wi-Fi's scan results hold (`beacons`).
+pub struct SystemRadio;
+
+impl scout::Radio for SystemRadio {
+    fn burst(
+        &self,
+        within: Duration,
+        how: Discovery,
+        stop: tokio::sync::watch::Receiver<bool>,
+        heard: std::sync::Arc<dyn Fn(&Sink) + Send + Sync>,
+    ) -> futures_util::future::BoxFuture<'static, Result<Vec<Sink>, String>> {
+        Box::pin(async move {
+            let (sys, names) = services().await?;
+            let p = P2p::open(&sys, &names).await.map_err(|c| c.why_not())?;
+            let mut got = match &p.wifi {
+                Some(w) => beacons::heard(w.clone()).await,
+                None => Vec::new(),
+            };
+            for s in &got {
+                heard(s);
+            }
+            let h = heard.clone();
+            got.extend(
+                p.search(Search {
+                    within,
+                    how,
+                    heard: &move |s: &Sink| h(s),
+                    stop: Some(stop),
+                })
+                .await?,
+            );
+            *HOW.lock().unwrap() = p.how();
+            Ok(got)
+        })
+    }
+
+    fn how(&self) -> String {
+        HOW.lock().unwrap().clone()
+    }
+}
+
+/// What the last search went through.
+static HOW: Mutex<String> = Mutex::new(String::new());
 
 /// At start: our groups left by a luchd that stopped without ending them.
 pub async fn cleanup_after_restart() {

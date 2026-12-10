@@ -142,8 +142,32 @@ pub(crate) async fn sink(p: &P2p, addr: [u8; 6]) -> Sink {
         .unwrap()
 }
 
+/// A sink as a search hears it, for tests that need one without a search.
+pub(crate) fn sample(addr: &str, name: &str) -> Sink {
+    Sink {
+        addr: addr.into(),
+        name: name.into(),
+        model: String::new(),
+        wfd: wfd::parse(&SINK).unwrap(),
+        owner: false,
+        signal: None,
+        path: String::new(),
+        possible: false,
+        heard: HEARD_P2P,
+        mice: None,
+    }
+}
+
 /// One test at a time may hold "the radio" (`busy`).
 pub(crate) static RADIO: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// The radio for a test of its own, without what an earlier one left on it: a test that panics with its group up
+/// (a timeout on a loaded machine) must fail alone, not every test after it with "a group is up already".
+pub(crate) async fn radio() -> tokio::sync::MutexGuard<'static, ()> {
+    let g = RADIO.lock().await;
+    super::forget_group();
+    g
+}
 
 #[tokio::test]
 async fn a_search_says_who_we_are_first_and_lists_only_sinks_as_they_are_now() {
@@ -198,7 +222,7 @@ async fn networkmanager_alone_searches_but_may_show_an_old_availability() {
 
 #[tokio::test]
 async fn a_samsung_like_tv_negotiates_and_we_own_the_group_on_our_channel() {
-    let _radio = RADIO.lock().await;
+    let _radio = radio().await;
     let Some(r) = rig(true, |_| {}).await else {
         return;
     };
@@ -293,7 +317,7 @@ async fn a_samsung_like_tv_negotiates_and_we_own_the_group_on_our_channel() {
 
 #[tokio::test]
 async fn with_networkmanager_alone_the_tv_owns_or_we_move_to_its_subnet() {
-    let _radio = RADIO.lock().await;
+    let _radio = radio().await;
     let Some(r) = rig(false, |_| {}).await else {
         return;
     };
@@ -343,7 +367,7 @@ async fn with_networkmanager_alone_the_tv_owns_or_we_move_to_its_subnet() {
 
 #[tokio::test]
 async fn a_roku_like_tv_that_keeps_its_group_is_joined() {
-    let _radio = RADIO.lock().await;
+    let _radio = radio().await;
     let Some(r) = rig(true, |_| {}).await else {
         return;
     };
@@ -385,7 +409,7 @@ async fn a_roku_like_tv_that_keeps_its_group_is_joined() {
 
 #[tokio::test]
 async fn without_wpa_supplicant_a_roku_like_tv_fails_with_the_way_out() {
-    let _radio = RADIO.lock().await;
+    let _radio = radio().await;
     let Some(r) = rig(false, |s| s.nm_gives_up = Duration::from_millis(800)).await else {
         return;
     };
@@ -411,7 +435,7 @@ async fn without_wpa_supplicant_a_roku_like_tv_fails_with_the_way_out() {
 
 #[tokio::test]
 async fn a_tv_that_asks_its_person_is_waited_for_not_asked_again() {
-    let _radio = RADIO.lock().await;
+    let _radio = radio().await;
     let Some(r) = rig(true, |_| {}).await else {
         return;
     };
@@ -444,7 +468,7 @@ async fn a_tv_that_asks_its_person_is_waited_for_not_asked_again() {
 
 #[tokio::test]
 async fn refusals_and_silence_are_said_and_leave_nothing_behind() {
-    let _radio = RADIO.lock().await;
+    let _radio = radio().await;
     let Some(r) = rig(true, |_| {}).await else {
         return;
     };
@@ -571,4 +595,248 @@ fn the_neighbour_table_is_read() {
     );
     assert_eq!(arp_peer(t, "wlan0"), None);
     assert_eq!(arp(t).len(), 1);
+}
+
+const STRICT: [u8; 6] = [0x02, 0, 0, 0, 0, 0x88];
+const LATE: [u8; 6] = [0x02, 0, 0, 0, 0, 0x99];
+
+/// A TV that puts its WFD IE only in answers to probes carrying ours (the Wi-Fi Display spec allows it).
+fn strict() -> Peer {
+    Peer {
+        strict: true,
+        ..Peer::new(STRICT, "Strict TV", &SINK, Tv::Negotiates(7))
+    }
+}
+
+fn heard() -> (
+    Arc<Mutex<Vec<(String, bool)>>>,
+    impl Fn(&Sink) + Send + Sync,
+) {
+    let v = Arc::new(Mutex::new(Vec::new()));
+    let w = v.clone();
+    (v, move |s: &Sink| {
+        w.lock().unwrap().push((s.name.clone(), s.possible))
+    })
+}
+
+#[tokio::test]
+async fn a_strict_sink_is_a_possible_screen_through_an_older_networkmanager_and_connects_all_the_same(
+) {
+    let _radio = radio().await;
+    let Some(r) = rig(false, |s| s.peers.push(strict())).await else {
+        return;
+    };
+    let p = P2p::open(&r.client, &r.names).await.unwrap();
+    let sinks = p.find(Duration::from_millis(300)).await.unwrap();
+    let tv = sinks
+        .iter()
+        .find(|s| s.addr == mac(STRICT))
+        .unwrap()
+        .clone();
+    assert!(tv.possible, "no WFD IE in NetworkManager's answer");
+    assert_eq!(
+        tv.wfd.rtsp_port, 7236,
+        "taken for a sink on the default port"
+    );
+    // The printer (no IE either) is not listed even so; nor the phone.
+    assert!(!sinks
+        .iter()
+        .any(|s| s.name == "Printer" || s.name == "Phone"));
+    // NetworkManager without MR !2489 refuses the options once, and is asked plainly from then on.
+    let calls = r.world.calls();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|c| c.starts_with("nm find"))
+            .collect::<Vec<_>>(),
+        vec!["nm find refused discovery-type", "nm find 1s"]
+    );
+    p.find(Duration::from_millis(100)).await.unwrap();
+    assert_eq!(
+        r.world
+            .calls()
+            .iter()
+            .filter(|c| c.contains("refused"))
+            .count(),
+        1
+    );
+    assert!(r.world.calls().iter().any(|c| c == "nm stop find"));
+    // Connecting: NetworkManager sets our IE for the connection, the TV answers with its own, read again.
+    let (_, progress) = steps();
+    let link = p
+        .connect(&tv, &want(Duration::from_secs(5)), &progress)
+        .await
+        .unwrap();
+    assert!(
+        !link.sink.possible && link.sink.wfd.is_sink(),
+        "{:?}",
+        link.sink
+    );
+    assert!(
+        !sightings::by_id(&format!("miracast:{}", mac(STRICT)))
+            .unwrap()
+            .possible
+    );
+    p.close(&link).await;
+}
+
+#[tokio::test]
+async fn networkmanager_with_the_search_options_sends_our_ie_and_hears_the_strict_sink() {
+    let Some(r) = rig(false, |s| {
+        s.nm_options = true;
+        s.peers.push(strict());
+    })
+    .await
+    else {
+        return;
+    };
+    let p = P2p::open(&r.client, &r.names).await.unwrap();
+    assert_eq!(p.how(), "NetworkManager, options");
+    let (said, h) = heard();
+    let sinks = p
+        .search(Search {
+            within: Duration::from_millis(300),
+            how: Discovery::Social,
+            heard: &h,
+            stop: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        !sinks
+            .iter()
+            .find(|s| s.addr == mac(STRICT))
+            .unwrap()
+            .possible
+    );
+    assert!(r
+        .world
+        .calls()
+        .iter()
+        .any(|c| c == "nm find 1s wfd-ies social"));
+    assert!(said
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(n, possible)| n == "Strict TV" && !possible));
+}
+
+#[tokio::test]
+async fn wpa_supplicant_s_search_carries_our_ie_searches_socially_and_listens_on_the_network_s_channel(
+) {
+    let Some(r) = rig(true, |s| s.peers.push(strict())).await else {
+        return;
+    };
+    let p = P2p::open(&r.client, &r.names).await.unwrap();
+    let sinks = p
+        .search(Search {
+            within: Duration::from_millis(300),
+            how: Discovery::Social,
+            heard: &|_| {},
+            stop: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        !sinks
+            .iter()
+            .find(|s| s.addr == mac(STRICT))
+            .unwrap()
+            .possible
+    );
+    let calls = r.world.calls();
+    // On channel 11 (the rig's network): the listen phase there, then the search of the social channels.
+    let listen = calls
+        .iter()
+        .position(|c| c == "config ListenChannel=11 ListenRegClass=81")
+        .expect("listen channel");
+    let find = calls
+        .iter()
+        .position(|c| c == "find 1s social")
+        .expect("{calls:?}");
+    assert!(listen < find);
+    // The first burst and asked-for searches scan every channel first: no type given.
+    p.find(Duration::from_millis(100)).await.unwrap();
+    assert!(r.world.calls().iter().any(|c| c == "find 1s"));
+}
+
+#[tokio::test]
+async fn peers_come_by_signals_and_a_late_ie_makes_a_possible_screen_a_sink() {
+    let Some(r) = rig(false, |s| {
+        s.peers.push(Peer {
+            heard: false,
+            ies_heard: false,
+            appears_after: Some(Duration::from_millis(150)),
+            ies_after: Some(Duration::from_millis(400)),
+            ..Peer::new(LATE, "Late TV", &SINK, Tv::Negotiates(7))
+        })
+    })
+    .await
+    else {
+        return;
+    };
+    let p = P2p::open(&r.client, &r.names).await.unwrap();
+    let (said, h) = heard();
+    let (stop_tx, stop) = tokio::sync::watch::channel(false);
+    let t0 = std::time::Instant::now();
+    let search = p.search(Search {
+        within: Duration::from_secs(5),
+        how: Discovery::Full,
+        heard: &h,
+        stop: Some(stop),
+    });
+    let stopper = async {
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        let _ = stop_tx.send(true);
+    };
+    let (sinks, _) = tokio::join!(search, stopper);
+    let sinks = sinks.unwrap();
+    // Stopped by the picker closing, not at 5 s.
+    assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
+    let late: Vec<bool> = said
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(n, _)| n == "Late TV")
+        .map(|(_, p)| *p)
+        .collect();
+    assert_eq!(
+        late,
+        vec![true, false],
+        "heard without its IE first, then with it"
+    );
+    assert!(!sinks.iter().find(|s| s.addr == mac(LATE)).unwrap().possible);
+}
+
+#[tokio::test]
+async fn a_windows_wireless_display_says_where_it_is_on_the_lan_in_its_vendor_extension() {
+    let mut ext = wfd::MICE_VENDOR.to_vec();
+    ext.extend([0x20, 0x02, 0, 9]);
+    ext.extend(b"DESKTOP-1");
+    ext.extend([0x20, 0x05, 0, 12]);
+    ext.extend(b"192.168.1.60");
+    let Some(r) = rig(true, |s| {
+        s.peers.push(Peer {
+            category: Some(wfd::CATEGORY_COMPUTER),
+            vendor_ext: vec![vec![0x00, 0x50, 0xf2, 0x05], ext.clone()],
+            ..Peer::new(
+                [0x02, 0, 0, 0, 0, 0xaa],
+                "DESKTOP-1",
+                &SINK,
+                Tv::Negotiates(7),
+            )
+        })
+    })
+    .await
+    else {
+        return;
+    };
+    let p = P2p::open(&r.client, &r.names).await.unwrap();
+    let s = sink(&p, [0x02, 0, 0, 0, 0, 0xaa]).await;
+    let m = s.mice.clone().unwrap();
+    assert_eq!(
+        (m.host.as_str(), m.ips[0].to_string().as_str()),
+        ("DESKTOP-1", "192.168.1.60")
+    );
+    assert_eq!(s.to_json()["mice"]["host"], "DESKTOP-1");
 }
