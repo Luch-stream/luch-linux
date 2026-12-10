@@ -76,3 +76,12 @@ jobs:
             curl -fsS "${auth[@]}" -F "attachment=@$f" "$api/releases/$id/assets?name=$name" > /dev/null
             echo "attached $name"
           done
+      # The ARM runner keeps the apt, hasherc and nested podman caches between runs (in its own config): what a run
+      # leaves there goes, and so do packages no run has read for two weeks. Elsewhere they go with the container.
+      - name: Caches are tidied
+        if: always()
+        run: |
+          podman rm -a -f -t 0 || :
+          podman volume prune -f || :
+          podman image prune -f || :
+          find /var/cache/apt/archives ~/.cache/hasherc/_cache -name '*.rpm' -atime +14 -delete 2> /dev/null || :
