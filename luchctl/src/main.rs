@@ -21,6 +21,7 @@ mod native;
 mod progress;
 mod receive;
 mod report;
+mod screens;
 mod ways;
 
 #[zbus::proxy(
@@ -36,6 +37,7 @@ trait Luch1 {
     fn connect(&self, id: &str) -> zbus::Result<String>;
     fn disconnect(&self, id: &str) -> zbus::Result<()>;
     fn mirror(&self, id: &str, source: &str) -> zbus::Result<()>;
+    fn screens(&self) -> zbus::Result<String>;
     fn stop_mirror(&self, id: &str) -> zbus::Result<()>;
     fn stats(&self, id: &str) -> zbus::Result<String>;
     fn capabilities(&self, id: &str) -> zbus::Result<String>;
@@ -139,7 +141,7 @@ trait Luch1 {
     fn install_update(&self) -> zbus::Result<String>;
 }
 
-const USAGE: &str = "usage: luchctl [--pick] [list | levels | refresh | find [auto|all|mdns,scan,ble,sound,qr,direct,miracast] | add <link|host[:port]> | connect [r] | disconnect [r] | mirror [r] [fast|monitor|window|virtual] [--way airplay|cast|...] | stop [r] | stats [r] | watch | id
+const USAGE: &str = "usage: luchctl [--pick] [list | levels | refresh | find [auto|all|mdns,scan,ble,sound,qr,direct,miracast] | add <link|host[:port]> | connect [r] | disconnect [r] | mirror [r] [fast|monitor[:NAME]|window[:XID]|virtual] [--way airplay|cast|...] | screens | stop [r] | stats [r] | watch | id
                 | direct [r] | direct off
                 | info [r] | audio [r] auto|on|off|sync | audio format [auto|opus|pcm [r]|default <r>] | reports | report <n> [open|dismiss] | reports auto [on|off]
                 | report [--keep-names] [--send] [--join <report id>] [--file <path>]... [what happened] | reports tv
@@ -227,6 +229,15 @@ const AUDIO: [&str; 4] = ["auto", "on", "off", "sync"];
 const FORMATS: [&str; 3] = ["auto", "opus", "pcm"];
 
 const SOURCES: [&str; 5] = ["fast", "monitor", "window", "virtual", "audio"];
+
+/// A source word, or one naming the X11 path's monitor or window (`monitor:HDMI-1`, `window:0x3a00007`).
+fn is_source(s: &str) -> bool {
+    match s.split_once(':') {
+        Some(("monitor" | "window", what)) => !what.is_empty(),
+        Some(_) => false,
+        None => SOURCES.contains(&s),
+    }
+}
 
 /// How luchd reaches a receiver, from its id: TVs without Luch have "cast:", "dlna:", "airplay:" or "miracast:" ids
 /// (docs/dbus.md, Devices).
@@ -397,6 +408,24 @@ async fn show_on(
     e: impl Fn(zbus::Error) -> String,
 ) -> Result<(), String> {
     let mut failed = p.receive_mirror_failed().await.map_err(&e)?;
+    // On an X11 desktop that luchd records itself there is no dialog: which window, or which of several monitors, is
+    // asked here (without a terminal luchd takes the primary monitor, or the window clicked).
+    let named;
+    let source = match p
+        .screens()
+        .await
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+    {
+        Some(v) => match screens::to_ask(&v, source) {
+            Some(all) => {
+                named = screens::ask(&all, source == "window");
+                named.as_deref().unwrap_or(source)
+            }
+            None => source,
+        },
+        None => source,
+    };
     p.mirror(id, source).await.map_err(&e)?;
     let started = tokio::time::Instant::now();
     let mut said = false;
@@ -712,7 +741,7 @@ async fn run(args: &[String]) -> Result<(), String> {
             left.drain(at..at + 2);
             let (key, source) = match left.as_slice() {
                 [] => (None, "fast"),
-                [one] if SOURCES.contains(one) => (None, *one),
+                [one] if is_source(one) => (None, *one),
                 [key] => (Some(*key), "fast"),
                 [key, source] => (Some(*key), *source),
                 _ => return Err(USAGE.into()),
@@ -723,7 +752,7 @@ async fn run(args: &[String]) -> Result<(), String> {
         }
         ["mirror"] => show(&p, &find_id(&p, None).await?, "fast", &e).await?,
         // `mirror fast` with a single receiver: a known source word that isn't a receiver name.
-        ["mirror", one] if SOURCES.contains(one) && find_id(&p, Some(one)).await.is_err() => {
+        ["mirror", one] if is_source(one) && find_id(&p, Some(one)).await.is_err() => {
             show(&p, &find_id(&p, None).await?, one, &e).await?
         }
         ["mirror", key] => show(&p, &find_id(&p, Some(key)).await?, "fast", &e).await?,
@@ -870,6 +899,11 @@ async fn run(args: &[String]) -> Result<(), String> {
             p.sleep(&find_id(&p, key.first().copied()).await?)
                 .await
                 .map_err(e)?;
+        }
+        ["screens"] => {
+            let v: serde_json::Value =
+                serde_json::from_str(&p.screens().await.map_err(e)?).map_err(|x| x.to_string())?;
+            println!("{}", screens::print(&v));
         }
         ["ways", key @ ..] if key.len() <= 1 => {
             let id = find_id(&p, key.first().copied()).await?;
@@ -2325,6 +2359,16 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_source_may_name_the_x11_monitor_or_window() {
+        assert!(is_source("window"));
+        assert!(is_source("window:0x3a00007"));
+        assert!(is_source("monitor:HDMI-1"));
+        assert!(!is_source("monitor:"));
+        assert!(!is_source("virtual:x"));
+        assert!(!is_source("Living room TV"));
+    }
 
     /// A luchd whose shows fail after Mirror has returned (`fail`), or show a picture.
     struct FakeLuchd {
