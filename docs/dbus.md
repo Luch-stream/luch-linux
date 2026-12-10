@@ -343,8 +343,10 @@ xdg-desktop-portal has no `org.freedesktop.portal.ScreenCast` is recorded from t
 follows as it moves and is resized; the frames come in memory and go to the same encoders (VA-API through
 `vapostproc` where it works, H.264 on the CPU otherwise). There is no dialog: `monitor` shows the monitor named, else
 the primary one; `window` shows the window named, else the one the person clicks (the pointer becomes a crosshair,
-a right click cancels; `Stats` says `"waiting_for"` meanwhile). A window that is closed ends the show (`MirrorFailed`
-says so); one minimized keeps its last picture. Where the portal has ScreenCast (GNOME, KDE on Xorg) it is asked
+a right click cancels; `Stats` says `{"state": "asking", "asks": "click", "waiting_for": ...}` meanwhile, as it says
+`"asks": "dialog"` while the portal's dialog is up; a named monitor or window asks nobody). A window that is closed
+ends the show (`MirrorFailed` says so); one minimized keeps its last picture where the window manager unmaps it, and
+goes on being shown where it does not (Cinnamon's Muffin keeps minimized and covered windows drawn). Where the portal has ScreenCast (GNOME, KDE on Xorg) it is asked
 first, and the X server is the way when it refuses or fails (not when the person cancels its dialog). A named
 monitor or window always goes the X server's way, and is refused in words where luchd does not record the X server
 (Wayland, `LUCH_CAPTURE=portal`). A Wayland session whose user unit only has XWayland's `DISPLAY` is told by the
