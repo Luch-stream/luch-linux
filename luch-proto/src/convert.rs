@@ -481,8 +481,194 @@ fn plan_inner(
     }
 }
 
+/// A hardware decoder to `w`x`h` at 60 frames a second, in every size class up to it, as hw.play says it.
+fn decoder(w: u32, h: u32) -> Value {
+    let mut fps = serde_json::Map::new();
+    let names = ["2160", "1440", "1080", "720", "480"];
+    for (i, (lw, lh)) in LADDER.iter().enumerate() {
+        if *lw <= w && *lh <= h {
+            fps.insert(names[i].into(), Value::from(60));
+        }
+    }
+    serde_json::json!({"decoder": "", "hw": true, "max": format!("{w}x{h}"), "max_fps": 60, "fps": fps})
+}
+
+/// What a Google Cast, AirPlay or DLNA TV plays, as a Luch receiver's welcome would say it (PROTOCOL.md 4b, "Cast,
+/// AirPlay and DLNA TVs"), for `plan`: `way` is "cast", "airplay" or "dlna", `model` the model it announces, `sink`
+/// a DLNA renderer's GetProtocolInfo sink.
+pub fn tv_welcome(way: &str, model: &str, sink: &[String]) -> Value {
+    use serde_json::json;
+    let (hd, uhd) = (decoder(1920, 1080), decoder(3840, 2160));
+    let (types, video, sound, pass): (Vec<String>, Value, &[&str], &[&str]) = match way {
+        "cast" => {
+            let big = ["Ultra", "Google TV", "Streamer"]
+                .iter()
+                .any(|m| model.contains(m));
+            let size = if model.contains("HD") { &hd } else { &uhd };
+            let mut v = json!({AVC: hd, "video/x-vnd.on2.vp8": hd});
+            if big {
+                v[AVC] = size.clone();
+                v[HEVC] = size.clone();
+                v["video/x-vnd.on2.vp9"] = size.clone();
+            }
+            (
+                ["video/mp4", "video/webm", "audio/mpeg", HLS]
+                    .map(String::from)
+                    .to_vec(),
+                v,
+                &[
+                    AAC,
+                    "audio/mpeg",
+                    "audio/opus",
+                    "audio/vorbis",
+                    "audio/flac",
+                ],
+                &[AC3, "audio/eac3"],
+            )
+        }
+        "airplay" => {
+            let gen = model
+                .strip_prefix("AppleTV")
+                .and_then(|r| r.split(',').next())
+                .and_then(|n| n.parse::<u32>().ok())
+                .unwrap_or(0);
+            let v = if gen >= 6 {
+                json!({AVC: uhd, HEVC: uhd})
+            } else {
+                json!({AVC: hd})
+            };
+            (
+                ["video/mp4", "video/quicktime", HLS]
+                    .map(String::from)
+                    .to_vec(),
+                v,
+                &[AAC, "audio/alac", "audio/mpeg"],
+                &[AC3, "audio/eac3"],
+            )
+        }
+        _ => {
+            let mut types: Vec<String> = sink
+                .iter()
+                .filter_map(|p| p.split(':').nth(2))
+                .filter(|m| !m.is_empty() && *m != "*")
+                .map(|m| m.to_ascii_lowercase())
+                .collect();
+            types.dedup();
+            let ac3 = types
+                .iter()
+                .any(|m| m == "audio/ac3" || m == "audio/vnd.dolby.dd-raw");
+            (
+                types,
+                json!({AVC: hd}),
+                if ac3 {
+                    &[AAC, "audio/mpeg", AC3]
+                } else {
+                    &[AAC, "audio/mpeg"]
+                },
+                &[],
+            )
+        }
+    };
+    let mut audio = serde_json::Map::new();
+    for c in sound {
+        audio.insert((*c).into(), json!({"by": "decoder"}));
+    }
+    for c in pass {
+        audio.insert((*c).into(), json!({"by": "passthrough"}));
+    }
+    // Its screen: the biggest its decoders play (none says more).
+    let screen = if video
+        .as_object()
+        .is_some_and(|v| v.values().any(|d| d["max"] == "3840x2160"))
+    {
+        "3840x2160@60"
+    } else {
+        "1920x1080@60"
+    };
+    json!({"media_types": types,
+           "hw": {"display": {"output": screen}, "play": {"v": 1, "video": video, "audio": audio}}})
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn cast_airplay_and_dlna_tvs_are_planned_for_as_their_models_play() {
+        let hevc_4k = Probe {
+            container: "video/x-matroska".into(),
+            dur: 60.0,
+            v: Some(VideoTrack {
+                codec: HEVC.into(),
+                profile: "main".into(),
+                bits: 8,
+                w: 3840,
+                h: 2160,
+                fps: 24.0,
+                hdr: String::new(),
+            }),
+            a: vec![SoundTrack {
+                codec: "audio/vnd.dts".into(),
+                ch: 6,
+            }],
+        };
+        let enc = Encoders {
+            hw: &[HEVC, AVC],
+            ten_bit: &[],
+        };
+        // An old Chromecast: H.264 to 1080p, AAC.
+        let p = plan(&tv_welcome("cast", "Chromecast", &[]), &hevc_4k, 0, &enc);
+        assert_eq!(p.way, Way::Video);
+        let v = p.video.unwrap();
+        assert_eq!((v.codec.as_str(), v.w, v.h), (AVC, 1920, 1080));
+        assert_eq!(p.sound.unwrap().codec, AC3, "a Cast TV passes AC-3 through");
+        // A Chromecast with Google TV: HEVC 4K as it is, the sound converted, the container changed.
+        let p = plan(
+            &tv_welcome("cast", "Chromecast with Google TV", &[]),
+            &hevc_4k,
+            0,
+            &enc,
+        );
+        assert_eq!(p.way, Way::Sound);
+        // Its HD model stops at 1080p.
+        let p = plan(
+            &tv_welcome("cast", "Chromecast with Google TV HD", &[]),
+            &hevc_4k,
+            0,
+            &enc,
+        );
+        assert_eq!(p.video.map(|v| (v.w, v.h)), Some((1920, 1080)));
+        // An Apple TV 4K plays HEVC 4K; an Apple TV HD does not.
+        assert_eq!(
+            plan(
+                &tv_welcome("airplay", "AppleTV11,1", &[]),
+                &hevc_4k,
+                0,
+                &enc
+            )
+            .way,
+            Way::Sound
+        );
+        assert_eq!(
+            plan(&tv_welcome("airplay", "AppleTV5,3", &[]), &hevc_4k, 0, &enc).way,
+            Way::Video
+        );
+        // DLNA: what its sink lists; without HLS, the file as it is.
+        let sink = |l: &[&str]| {
+            l.iter()
+                .map(|m| format!("http-get:*:{m}:*"))
+                .collect::<Vec<_>>()
+        };
+        let w = tv_welcome("dlna", "", &sink(&["video/mp4", "video/x-matroska"]));
+        assert_eq!(plan(&w, &hevc_4k, 0, &enc).way, Way::Direct);
+        let w = tv_welcome(
+            "dlna",
+            "",
+            &sink(&["video/mp4", HLS, "audio/vnd.dolby.dd-raw"]),
+        );
+        let p = plan(&w, &hevc_4k, 0, &enc);
+        assert_eq!(p.video.map(|v| v.codec), Some(AVC.to_string()));
+        assert_eq!(p.sound.unwrap().codec, AC3);
+    }
     use super::*;
     use serde_json::json;
 

@@ -2826,9 +2826,24 @@ impl Luch {
         let srv = files()
             .await
             .map_err(|e| fdo::Error::Failed(format!("cannot serve files: {e}")))?;
-        let msg = cast::build(&items, &o, srv, d.address, me).map_err(fdo::Error::InvalidArgs)?;
+        let mut msg =
+            cast::build(&items, &o, srv, d.address, me).map_err(fdo::Error::InvalidArgs)?;
+        // A local file the TV cannot play as it is goes converted, planned from what such a TV plays (PROTOCOL.md
+        // 4b, "Cast, AirPlay and DLNA TVs").
+        let mut converted = false;
+        let file = (msg["t"] == "media" && o.sources.is_empty())
+            .then(|| media_file(&items))
+            .flatten();
+        if let (Some(welcome), Some(p)) = (tv_welcome(&d), &file) {
+            match convert_media(&msg, p, &welcome, None, srv, d.address, me, None).await {
+                Ok(Some(c)) => (msg, converted) = (c, true),
+                Ok(None) => {}
+                Err(e) => eprintln!("[luchd] {}: not converted: {e}", p.display()),
+            }
+        }
         let kind = msg["t"].as_str().unwrap_or("").to_string();
         let mut m = tv::Media::from_message(&msg).map_err(fdo::Error::NotSupported)?;
+        m.fmp4 = converted;
         let album = tv::album::from_message(&msg)
             .ok()
             .filter(|a| a.items.len() > 1 || o.interval.is_some());
@@ -4663,6 +4678,18 @@ struct Retry {
 static RETRY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The local file among a cast's items that `cast::build` sends as media.
+/// What a Cast, AirPlay or DLNA TV plays, as a welcome for the conversion's plan (PROTOCOL.md 4b, "Cast, AirPlay
+/// and DLNA TVs"); None for a speaker or a Miracast sink, which take no file.
+fn tv_welcome(d: &tv::Device) -> Option<Value> {
+    let (way, sink) = match &d.control {
+        tv::Control::Cast => ("cast", &[][..]),
+        tv::Control::AirPlay(_) => ("airplay", &[][..]),
+        tv::Control::Dlna { sink, .. } => ("dlna", &sink[..]),
+        _ => return None,
+    };
+    Some(luch_proto::convert::tv_welcome(way, &d.model, sink))
+}
+
 fn media_file(items: &[String]) -> Option<std::path::PathBuf> {
     let first = items
         .iter()
@@ -8763,6 +8790,36 @@ mod tests {
             super::starting(false, "cast:living-room").is_ok(),
             "the start over: the row takes a new one"
         );
+    }
+
+    /// A Cast, DLNA or AirPlay TV's file is planned for from its kind and model (PROTOCOL.md 4b, "Cast, AirPlay and
+    /// DLNA TVs"): a Cast TV is told the converted playlist's pieces are fMP4; a speaker or a Miracast sink takes none.
+    #[test]
+    fn a_tv_of_another_kind_is_planned_for_by_its_kind_and_model() {
+        let dev = |control: crate::tv::Control, model: &str| crate::tv::Device {
+            id: "x".into(),
+            kind: crate::tv::Kind::Cast,
+            name: "Living room TV".into(),
+            model: model.into(),
+            address: "192.168.1.30".parse().unwrap(),
+            port: 8009,
+            ifname: String::new(),
+            control,
+        };
+        let w = tv_welcome(&dev(crate::tv::Control::Cast, "Chromecast Ultra")).unwrap();
+        assert_eq!(w["hw"]["play"]["video"]["video/hevc"]["max"], "3840x2160");
+        assert_eq!(w["hw"]["display"]["output"], "3840x2160@60");
+        let sink = vec!["http-get:*:video/mp4:*".to_string()];
+        let dlna = crate::tv::Control::Dlna {
+            av_transport: String::new(),
+            av_type: String::new(),
+            rendering: None,
+            sink,
+        };
+        let w = tv_welcome(&dev(dlna, "")).unwrap();
+        assert_eq!(w["media_types"], json!(["video/mp4"]));
+        assert!(tv_welcome(&dev(crate::tv::Control::Mice, "")).is_none());
+        assert!(tv_welcome(&dev(crate::tv::Control::CastSpeaker { group: false }, "")).is_none());
     }
 
     /// The browser receiver's welcome, made from what web.html says in its hello, is protocol/schema's.
