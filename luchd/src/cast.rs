@@ -764,6 +764,21 @@ async fn send_converted(
     req: &Request,
     extra: &[(String, String)],
 ) -> io::Result<()> {
+    // A part of it (a film of several sound tracks: `v/` the picture alone, `a<k>/` a track): that part's job.
+    if let Some((part, rest)) = what.split_once('/') {
+        let (j, name) = (job.clone(), part.to_string());
+        let found = tokio::task::spawn_blocking(move || j.part(&name))
+            .await
+            .unwrap_or_else(|e| Some(Err(e.to_string())));
+        return match found {
+            Some(Ok(p)) => Box::pin(send_converted(wr, p, rest, list_mime, req, extra)).await,
+            Some(Err(e)) => {
+                eprintln!("[luchd] conversion: {what}: {e}");
+                respond(wr, 503, &[], b"").await
+            }
+            None => respond(wr, 404, &[], b"").await,
+        };
+    }
     let mut h: Vec<(&str, &str)> = extra
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))

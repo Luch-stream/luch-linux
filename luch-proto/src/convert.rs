@@ -709,6 +709,78 @@ fn esds_types(d: &[u8]) -> Option<(u8, Option<u8>)> {
     Some((oti, aot))
 }
 
+/// A sound track of a converted file offered as an HLS audio rendition (EXT-X-MEDIA) beside the picture: what a
+/// player lists to choose from, and its own media playlist.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioAlt {
+    /// Its title, else its language, else "Sound N" (N from 1).
+    pub name: String,
+    /// Its language as the file tags it (ISO 639-2 or BCP 47); empty when none.
+    pub lang: String,
+    pub channels: u32,
+    /// Its media playlist, relative to the master playlist.
+    pub uri: String,
+    /// The one played unless another is chosen.
+    pub default: bool,
+}
+
+/// The name a rendition is listed under: `title`, else `lang`, else "Sound `n`"; a quoted string's value, so no
+/// double quote or line break in it.
+pub fn alt_name(title: &str, lang: &str, n: usize) -> String {
+    let name = [title, lang]
+        .iter()
+        .map(|s| s.trim())
+        .find(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("Sound {n}"));
+    name.chars()
+        .map(|c| match c {
+            '"' => '\'',
+            '\r' | '\n' => ' ',
+            c => c,
+        })
+        .collect()
+}
+
+/// A master playlist whose one variant, `video` (the picture alone), takes its sound from `alts`, each its own media
+/// playlist (EXT-X-MEDIA, TYPE=AUDIO, GROUP-ID "a"): every sound track of the file to choose from. `codecs`: the
+/// picture's and each distinct sound's RFC 6381 names. With no `alts`, master_playlist.
+pub fn master_playlist_alts(
+    video: &str,
+    codecs: &[String],
+    bandwidth: u64,
+    size: Option<(u32, u32)>,
+    alts: &[AudioAlt],
+) -> String {
+    if alts.is_empty() {
+        return master_playlist(video, codecs, bandwidth, size);
+    }
+    let mut out = String::from("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-INDEPENDENT-SEGMENTS\n");
+    for a in alts {
+        let yes = if a.default { "YES" } else { "NO" };
+        out.push_str(&format!(
+            "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"{}\",",
+            a.name
+        ));
+        if !a.lang.is_empty() {
+            out.push_str(&format!("LANGUAGE=\"{}\",", a.lang));
+        }
+        out.push_str(&format!(
+            "DEFAULT={yes},AUTOSELECT=YES,CHANNELS=\"{}\",URI=\"{}\"\n",
+            a.channels, a.uri
+        ));
+    }
+    let mut inf = format!("BANDWIDTH={bandwidth}");
+    if !codecs.is_empty() {
+        inf.push_str(&format!(",CODECS=\"{}\"", codecs.join(",")));
+    }
+    if let Some((w, h)) = size {
+        inf.push_str(&format!(",RESOLUTION={w}x{h}"));
+    }
+    out.push_str(&format!("#EXT-X-STREAM-INF:{inf},AUDIO=\"a\"\n{video}\n"));
+    out
+}
+
 /// A master playlist of one variant, `media` (the media playlist's name, relative), with its CODECS, its BANDWIDTH
 /// in bits a second and its RESOLUTION when it has a picture.
 pub fn master_playlist(
@@ -1162,6 +1234,45 @@ mod tests {
 
     /// A master playlist of one variant: its rate, codecs and size, then the media playlist; what is not an init piece
     /// names no codecs.
+    #[test]
+    fn a_master_playlist_lists_every_sound_track() {
+        let alts = [
+            AudioAlt {
+                name: alt_name("Director's \"cut\"", "en", 1),
+                lang: "en".into(),
+                channels: 6,
+                uri: "a0/index.m3u8".into(),
+                default: true,
+            },
+            AudioAlt {
+                name: alt_name("", "", 2),
+                lang: String::new(),
+                channels: 2,
+                uri: "a1/index.m3u8".into(),
+                default: false,
+            },
+        ];
+        assert_eq!(
+            master_playlist_alts(
+                "v/index.m3u8",
+                &["avc1.64001F".into(), "ac-3".into(), "mp4a.40.2".into()],
+                9_000_000,
+                Some((1920, 1080)),
+                &alts
+            ),
+            "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-INDEPENDENT-SEGMENTS\n\
+             #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"Director's 'cut'\",LANGUAGE=\"en\",DEFAULT=YES,AUTOSELECT=YES,CHANNELS=\"6\",URI=\"a0/index.m3u8\"\n\
+             #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"Sound 2\",DEFAULT=NO,AUTOSELECT=YES,CHANNELS=\"2\",URI=\"a1/index.m3u8\"\n\
+             #EXT-X-STREAM-INF:BANDWIDTH=9000000,CODECS=\"avc1.64001F,ac-3,mp4a.40.2\",RESOLUTION=1920x1080,AUDIO=\"a\"\n\
+             v/index.m3u8\n"
+        );
+        assert_eq!(alt_name("", "fre", 1), "fre");
+        assert_eq!(
+            master_playlist_alts("index.m3u8", &[], 1, None, &[]),
+            master_playlist("index.m3u8", &[], 1, None)
+        );
+    }
+
     #[test]
     fn a_master_playlist_names_its_variant() {
         let m = master_playlist(
