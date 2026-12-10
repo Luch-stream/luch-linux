@@ -5,6 +5,8 @@
 #include <stdint.h>
 
 #define LUCH_MAX_TRACKS 16
+// Subtitle tracks read at most (a Blu-ray's can be many).
+#define LUCH_MAX_SUBS 48
 // Seconds every output time is moved on by (conv.c, luch_conv_piece).
 #define LUCH_CONV_SHIFT 10.0
 
@@ -35,8 +37,8 @@ typedef struct {
     char hdr[8];
     int na;
     LuchTrack a[LUCH_MAX_TRACKS];
-    int ns;
-    LuchSub s[LUCH_MAX_TRACKS];
+    int ns;                      // only those of a format sub_mime knows
+    LuchSub s[LUCH_MAX_SUBS];
 } LuchProbe;
 
 typedef struct {
@@ -80,10 +82,13 @@ void luch_conv_threads(int n);
 int luch_conv_has_encoder(const char *name);
 // Whether the encoder `name` opens here for `bits` (8 or 10), on the VA-API node `device` for a VA-API one.
 int luch_conv_encoder_opens(const char *name, const char *device, int bits);
-// The text subtitle track of stream `index` (SubRip, ASS/SSA, MP4's timed text, WebVTT) as one WebVTT file: its cue
-// times from the film's start, mapped by X-TIMESTAMP-MAP onto the pieces' (moved on by LUCH_CONV_SHIFT). *out is
-// UTF-8 of *len bytes, let go of with luch_conv_free. 0, or a negative error.
-int luch_conv_vtt(const char *path, int index, char **out, size_t *len, char *err, size_t en);
+// The text subtitle tracks of streams `index[0..n)` (SubRip, ASS/SSA, MP4's timed text, WebVTT; n at most
+// LUCH_MAX_SUBS), read in one pass over the file, each as one WebVTT file: its cue times from the film's start, mapped
+// by X-TIMESTAMP-MAP onto the pieces' (moved on by LUCH_CONV_SHIFT). out[k] is UTF-8 of len[k] bytes, let go of
+// with luch_conv_free. `stop`, when not NULL, is looked at between packets: once it is non-zero, the read ends with
+// an error. 0, or a negative error (with nothing to let go of).
+int luch_conv_vtt(const char *path, const int *index, int n, const volatile int *stop, char **out, size_t *len,
+                  char *err, size_t en);
 void luch_conv_free(void *p);
 // For a test: a 64x64 black picture in `fmt` (0 yuv420p, 1 nv12, 2 p010) with an opaque white 16x16 subtitle bitmap
 // on a 128x128 canvas at (32,32) blended in, in BT.709 SDR (`trc` 1), PQ (16) or HLG (18); out: Y, U, V inside it

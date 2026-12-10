@@ -826,13 +826,15 @@ async fn send_converted(
         .collect();
     let body: Result<(std::sync::Arc<Vec<u8>>, &str), String> = if what == "index.m3u8" {
         Ok((std::sync::Arc::new(job.playlist().into_bytes()), list_mime))
-    } else if what == "master.m3u8" {
+    } else if what == "master.m3u8" || what == "subs.m3u8" {
         if req.head {
             h.push(("Content-Type", list_mime));
             return respond(wr, 200, &h, b"").await;
         }
         // Its codecs are read from the init piece, made first.
-        tokio::task::spawn_blocking(move || job.master(crate::conv::WAIT))
+        // subs.m3u8 (a Luch receiver's, Job::entry): the sound chosen, in index.m3u8; master.m3u8: each a rendition.
+        let muxed = what == "subs.m3u8";
+        tokio::task::spawn_blocking(move || job.master(crate::conv::WAIT, muxed))
             .await
             .unwrap_or_else(|e| Err(e.to_string()))
             .map(|m| (std::sync::Arc::new(m.into_bytes()), list_mime))
