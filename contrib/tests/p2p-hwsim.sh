@@ -218,11 +218,15 @@ sleep 3
 # Passive, the cache flushed first: a group owner (hostapd) puts its P2P and WFD IEs in a probe response only for a
 # request that carried them, so an active scan's entry would show neither; its beacon always has both, and beacons
 # are what the scan dump holds from the system's own background scans.
-if iw dev wlan0 scan trigger freq 2437 passive flush >/dev/null 2>&1; then
-    note "scan: passive, on 2437 MHz"
+# wpa_supplicant owns wlan0's scans, so it is asked (as NetworkManager asks it); iw only where it cannot be.
+wl0=$(busctl call $WPAS /fi/w1/wpa_supplicant1 $WPAS GetInterface s wlan0 2>/dev/null | awk '{print $2}' | tr -d '"')
+if [ -n "$wl0" ] && busctl call $WPAS "$wl0" $WPAS.Interface Scan 'a{sv}' 2 Type s passive Channels 'a(uu)' 1 2437 20 \
+    >/dev/null 2>$RUN/scan.err; then
+    note "scan: passive, on 2437 MHz, by wpa_supplicant"
+elif iw dev wlan0 scan trigger freq 2437 flush passive >/dev/null 2>>$RUN/scan.err; then
+    note "scan: passive, on 2437 MHz, by iw"
 else
-    nmcli device wifi rescan ifname wlan0 >/dev/null 2>&1
-    note "scan: NetworkManager's (iw could not trigger one)"
+    note "scan: none could be started: $(tr '\n' ' ' <$RUN/scan.err)"
 fi
 sleep 4
 id luchhwsim >/dev/null 2>&1 || useradd -M -s /usr/sbin/nologin luchhwsim
