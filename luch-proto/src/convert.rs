@@ -37,6 +37,21 @@ const MP4_SOUND: [&str; 8] = [
 const MP4_VIDEO: [&str; 4] = [AVC, HEVC, AV1, "video/x-vnd.on2.vp9"];
 /// The order a re-encoded picture's codec is chosen in: less data for the same picture first.
 const ENCODE_ORDER: [&str; 3] = [AV1, HEVC, AVC];
+/// Subtitle tracks of text, as Media3 names them (SubRip, ASS/SSA, MP4's timed text, WebVTT): offered beside a
+/// converted film as HLS subtitle renditions of WebVTT.
+pub const TEXT_SUBS: [&str; 4] = [
+    "application/x-subrip",
+    "text/x-ssa",
+    "application/x-quicktime-tx3g",
+    "text/vtt",
+];
+/// Subtitle tracks of pictures (PGS, DVD's VobSub, DVB): no HLS player reads them, so the one shown first is burnt
+/// into the picture.
+pub const IMAGE_SUBS: [&str; 3] = [
+    "application/pgs",
+    "application/vobsub",
+    "application/dvbsubs",
+];
 
 /// What is in a file, as the platform's demuxer reads it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -50,6 +65,9 @@ pub struct Probe {
     pub v: Option<VideoTrack>,
     /// The sound tracks; the first is played unless the person chose another.
     pub a: Vec<SoundTrack>,
+    /// The subtitle tracks, in the file's order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub s: Vec<SubTrack>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -77,6 +95,22 @@ pub struct SoundTrack {
     /// audio/true-hd, audio/flac, audio/opus...
     pub codec: String,
     pub ch: u32,
+}
+
+/// A subtitle track, as the platform's demuxer reads it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SubTrack {
+    /// Its format's MIME type as Media3 names it: one of TEXT_SUBS or IMAGE_SUBS, or any other (left out).
+    pub codec: String,
+    /// Its language as the file tags it (ISO 639-2 or BCP 47); empty when none.
+    pub lang: String,
+    /// Its title; empty when none.
+    pub title: String,
+    /// The file marks it to be shown unless the person chose otherwise.
+    pub default: bool,
+    /// The file marks it forced: shown whatever the person chose (the lines in another language).
+    pub forced: bool,
 }
 
 /// What this sender can encode a picture in, in hardware (MIME types), and which of those in 10 bits.
@@ -128,6 +162,14 @@ pub struct Plan {
     pub sound: Option<SoundOut>,
     /// Why it is not direct, in words for logs: "container video/x-msvideo", "sound audio/vnd.dts"...
     pub why: Vec<String>,
+    /// The text subtitle tracks offered beside a conversion as HLS subtitle renditions (places in `Probe::s`); none
+    /// for a file sent as it is, which keeps its own.
+    #[serde(default)]
+    pub subs: Vec<usize>,
+    /// The picture subtitle track burnt into the re-encoded picture (its place in `Probe::s`): the one shown first,
+    /// when it is of pictures.
+    #[serde(default)]
+    pub burn: Option<usize>,
 }
 
 /// The size class of a picture: the ladder's short side at or above its own (a 1920x800 film is a 1080 one).
@@ -450,6 +492,8 @@ fn plan_inner(
             video: None,
             sound: None,
             why,
+            subs: Vec::new(),
+            burn: None,
         };
     }
     // Leaving the container: what fMP4 does not carry is converted too.
@@ -462,10 +506,23 @@ fn plan_inner(
     let sound = (!sound_ok)
         .then(|| a.map(|a| sound_out(welcome, a)))
         .flatten();
+    // The subtitle track shown first, when it is of pictures, is burnt into the picture: re-encoded even where it
+    // could have been copied.
+    let burn = shown_sub(probe)
+        .filter(|k| probe.v.is_some() && IMAGE_SUBS.contains(&probe.s[*k].codec.as_str()));
+    if let Some(k) = burn {
+        why.push(format!(
+            "subtitles {} burnt in (the picture re-encoded)",
+            probe.s[k].codec
+        ));
+    }
     let video = match &probe.v {
-        Some(v) if !video_ok => Some(video_out(welcome, v, enc, failed)),
+        Some(v) if !video_ok || burn.is_some() => Some(video_out(welcome, v, enc, failed)),
         _ => None,
     };
+    let subs = (0..probe.s.len())
+        .filter(|k| TEXT_SUBS.contains(&probe.s[*k].codec.as_str()))
+        .collect();
     let way = if video.is_some() {
         Way::Video
     } else if sound.is_some() {
@@ -478,7 +535,18 @@ fn plan_inner(
         video,
         sound,
         why,
+        subs,
+        burn,
     }
+}
+
+/// The subtitle track shown first (its place in `probe.s`): the first the file marks forced, else the first it marks
+/// default, else none.
+pub fn shown_sub(probe: &Probe) -> Option<usize> {
+    let s = &probe.s;
+    (0..s.len())
+        .find(|k| s[*k].forced)
+        .or_else(|| (0..s.len()).find(|k| s[*k].default))
 }
 
 /// A hardware decoder to `w`x`h` at 60 frames a second, in every size class up to it, as hw.play says it; `ten`:
@@ -727,12 +795,20 @@ pub struct AudioAlt {
 /// The name a rendition is listed under: `title`, else `lang`, else "Sound `n`"; a quoted string's value, so no
 /// double quote or line break in it.
 pub fn alt_name(title: &str, lang: &str, n: usize) -> String {
+    rendition_name(title, lang, &format!("Sound {n}"))
+}
+
+/// The name a subtitle rendition is listed under: `title`, else `lang`, else "Subtitles `n`"; as alt_name.
+pub fn sub_name(title: &str, lang: &str, n: usize) -> String {
+    rendition_name(title, lang, &format!("Subtitles {n}"))
+}
+
+fn rendition_name(title: &str, lang: &str, none: &str) -> String {
     let name = [title, lang]
         .iter()
         .map(|s| s.trim())
         .find(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("Sound {n}"));
+        .unwrap_or(none);
     name.chars()
         .map(|c| match c {
             '"' => '\'',
@@ -789,33 +865,84 @@ pub fn master_playlist_alts(
     size: Option<(u32, u32)>,
     alts: &[AudioAlt],
 ) -> String {
-    if alts.is_empty() {
+    master_playlist_subs(video, codecs, bandwidth, size, alts, &[])
+}
+
+/// A text subtitle track of a converted film offered as an HLS subtitle rendition (EXT-X-MEDIA, TYPE=SUBTITLES):
+/// one WebVTT piece of the whole film.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubAlt {
+    /// Its title, else its language, else "Subtitles N" (N from 1).
+    pub name: String,
+    /// Its language as the file tags it; empty when none.
+    pub lang: String,
+    /// Its media playlist, relative to the master playlist.
+    pub uri: String,
+    /// The one shown first (`shown_sub`).
+    pub default: bool,
+    /// The file marks it forced.
+    pub forced: bool,
+}
+
+/// A language tag is letters, digits and hyphens: any other is left out of a rendition.
+fn lang_attr(lang: &str) -> String {
+    let tag = !lang.is_empty() && lang.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    if tag {
+        format!("LANGUAGE=\"{lang}\",")
+    } else {
+        String::new()
+    }
+}
+
+/// Every name in a group its own (RFC 8216 4.3.4.1.1): a repeated one gets its place, "eng (2)".
+fn unique_names<'a>(names: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for (k, n) in names.enumerate() {
+        let name = if out.iter().any(|o| o == n) {
+            format!("{n} ({})", k + 1)
+        } else {
+            n.to_string()
+        };
+        out.push(name);
+    }
+    out
+}
+
+/// master_playlist_alts with the text subtitle tracks too, each a rendition of group "s" (EXT-X-MEDIA,
+/// TYPE=SUBTITLES) the variant names. With no `alts`, the variant is `video` with its sound (the media playlist);
+/// with neither, master_playlist.
+pub fn master_playlist_subs(
+    video: &str,
+    codecs: &[String],
+    bandwidth: u64,
+    size: Option<(u32, u32)>,
+    alts: &[AudioAlt],
+    subs: &[SubAlt],
+) -> String {
+    if alts.is_empty() && subs.is_empty() {
         return master_playlist(video, codecs, bandwidth, size);
     }
+    let yes = |b: bool| if b { "YES" } else { "NO" };
     let mut out = String::from("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-INDEPENDENT-SEGMENTS\n");
-    let mut names: Vec<String> = Vec::new();
-    for (k, a) in alts.iter().enumerate() {
-        let yes = if a.default { "YES" } else { "NO" };
-        // Every name in the group its own (RFC 8216 4.3.4.1.1): a repeated one gets its place, "eng (2)".
-        let mut name = a.name.clone();
-        if names.contains(&name) {
-            name = format!("{} ({})", a.name, k + 1);
-        }
-        names.push(name.clone());
+    let names = unique_names(alts.iter().map(|a| a.name.as_str()));
+    for (a, name) in alts.iter().zip(names) {
         out.push_str(&format!(
-            "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"{name}\","
+            "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"{name}\",{}DEFAULT={},AUTOSELECT=YES,CHANNELS=\"{}\",URI=\"{}\"\n",
+            lang_attr(&a.lang),
+            yes(a.default),
+            a.channels,
+            a.uri
         ));
-        // A language tag is letters, digits and hyphens: any other is left out.
-        let tag = !a.lang.is_empty()
-            && a.lang
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-');
-        if tag {
-            out.push_str(&format!("LANGUAGE=\"{}\",", a.lang));
-        }
+    }
+    let names = unique_names(subs.iter().map(|s| s.name.as_str()));
+    for (s, name) in subs.iter().zip(names) {
+        // FORCED only where it is YES (RFC 8216 4.3.4.1: absent is NO).
+        let forced = if s.forced { "FORCED=YES," } else { "" };
         out.push_str(&format!(
-            "DEFAULT={yes},AUTOSELECT=YES,CHANNELS=\"{}\",URI=\"{}\"\n",
-            a.channels, a.uri
+            "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"s\",NAME=\"{name}\",{}DEFAULT={},AUTOSELECT=YES,{forced}URI=\"{}\"\n",
+            lang_attr(&s.lang),
+            yes(s.default),
+            s.uri
         ));
     }
     let mut inf = format!("BANDWIDTH={bandwidth}");
@@ -825,8 +952,23 @@ pub fn master_playlist_alts(
     if let Some((w, h)) = size {
         inf.push_str(&format!(",RESOLUTION={w}x{h}"));
     }
-    out.push_str(&format!("#EXT-X-STREAM-INF:{inf},AUDIO=\"a\"\n{video}\n"));
+    if !alts.is_empty() {
+        inf.push_str(",AUDIO=\"a\"");
+    }
+    if !subs.is_empty() {
+        inf.push_str(",SUBTITLES=\"s\"");
+    }
+    out.push_str(&format!("#EXT-X-STREAM-INF:{inf}\n{video}\n"));
     out
+}
+
+/// A subtitle rendition's media playlist: one WebVTT piece, `0.vtt`, of the whole film (`dur` seconds).
+pub fn subs_playlist(dur: f64) -> String {
+    let dur = dur.max(0.1);
+    format!(
+        "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:{}\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:{dur:.3},\n0.vtt\n#EXT-X-ENDLIST\n",
+        dur.ceil() as u64
+    )
 }
 
 /// A master playlist of one variant, `media` (the media playlist's name, relative), with its CODECS, its BANDWIDTH
@@ -977,6 +1119,7 @@ mod tests {
                 codec: sound.into(),
                 ch,
             }],
+            s: Vec::new(),
         };
         let hevc_4k = file(HEVC, 10, 3840, 2160, "audio/vnd.dts", 6);
         let enc = Encoders {
@@ -1015,6 +1158,7 @@ mod tests {
                 codec: "audio/flac".into(),
                 ch: 2,
             }],
+            s: Vec::new(),
         };
         assert_eq!(
             plan(&tv_welcome("cast", "Chromecast", &[]), &flac, 0, &enc).way,
@@ -1092,6 +1236,7 @@ mod tests {
                 codec: sound.into(),
                 ch: 6,
             }],
+            s: Vec::new(),
         }
     }
 
@@ -1127,6 +1272,181 @@ mod tests {
             r.iter().all(|s| s.as_ref().is_some_and(|s| s.codec == AAC)),
             "{r:?}"
         );
+    }
+
+    fn sub(codec: &str, lang: &str, default: bool, forced: bool) -> SubTrack {
+        SubTrack {
+            codec: codec.into(),
+            lang: lang.into(),
+            title: String::new(),
+            default,
+            forced,
+        }
+    }
+
+    /// Text subtitle tracks go beside a conversion as renditions; a file sent as it is keeps its own.
+    #[test]
+    fn text_subtitles_are_offered_beside_a_conversion() {
+        let mut p = probe("video/x-msvideo", AVC, 1280, 720, AC3);
+        p.s = vec![
+            sub("application/x-subrip", "eng", false, false),
+            sub("application/pgs", "eng", false, false),
+            sub("text/x-ssa", "rus", true, false),
+            sub("application/x-ffmpeg-eia_608", "", false, false),
+        ];
+        let plan = plan(&tv_4k(), &p, 0, &ENC);
+        assert_eq!(
+            (plan.way, plan.video.is_none()),
+            (Way::Remux, true),
+            "{:?}",
+            plan.why
+        );
+        assert_eq!(plan.subs, [0, 2], "the text tracks only");
+        assert_eq!(plan.burn, None, "a picture track not shown first stays out");
+        assert_eq!(shown_sub(&p), Some(2));
+        p.container = "video/x-matroska".into();
+        let direct = super::plan(&tv_4k(), &p, 0, &ENC);
+        assert_eq!(
+            (direct.way, direct.subs.len(), direct.burn),
+            (Way::Direct, 0, None)
+        );
+    }
+
+    /// The picture track shown first (forced before default) is burnt in, which re-encodes a picture that would have
+    /// been copied, and says so; never when the file goes as it is.
+    #[test]
+    fn a_picture_track_shown_first_is_burnt_in() {
+        let mut p = probe("video/x-msvideo", AVC, 1920, 1080, AC3);
+        p.s = vec![
+            sub("application/x-subrip", "eng", true, false),
+            sub("application/pgs", "eng", false, true),
+        ];
+        let plan = plan(&tv_4k(), &p, 0, &ENC);
+        assert_eq!(plan.way, Way::Video);
+        assert_eq!(plan.burn, Some(1), "forced before default");
+        let v = plan.video.unwrap();
+        assert_eq!((v.codec.as_str(), v.w, v.h), (HEVC, 1920, 1080));
+        assert!(
+            plan.why
+                .iter()
+                .any(|w| w == "subtitles application/pgs burnt in (the picture re-encoded)"),
+            "{:?}",
+            plan.why
+        );
+        assert_eq!(plan.subs, [0], "the text track still offered");
+        // Default, not forced: a DVD's track burnt in too.
+        p.s = vec![sub("application/vobsub", "", true, false)];
+        assert_eq!(super::plan(&tv_4k(), &p, 0, &ENC).burn, Some(0));
+        // Not marked at all: left out, the picture copied.
+        p.s[0].default = false;
+        let copied = super::plan(&tv_4k(), &p, 0, &ENC);
+        assert_eq!((copied.way, copied.burn), (Way::Remux, None));
+        // The text track shown first: nothing burnt.
+        p.s = vec![
+            sub("text/vtt", "", true, false),
+            sub("application/dvbsubs", "", true, false),
+        ];
+        assert_eq!(super::plan(&tv_4k(), &p, 0, &ENC).burn, None);
+        // A file the TV plays as it is keeps its tracks, the picture one too.
+        p.container = "video/x-matroska".into();
+        p.s = vec![sub("application/pgs", "", true, true)];
+        let direct = super::plan(&tv_4k(), &p, 0, &ENC);
+        assert_eq!((direct.way, direct.burn), (Way::Direct, None));
+        // Sound alone: no picture to burn into.
+        p.container = "video/x-msvideo".into();
+        p.v = None;
+        assert_eq!(super::plan(&tv_4k(), &p, 0, &ENC).burn, None);
+    }
+
+    /// Subtitle renditions in the master playlist: named as sound ones are, forced said only where it is, the variant
+    /// naming the group; with one sound track the variant is the media playlist itself.
+    #[test]
+    fn a_master_playlist_offers_the_subtitles() {
+        let subs = [
+            SubAlt {
+                name: sub_name("", "eng", 1),
+                lang: "eng".into(),
+                uri: "s0/index.m3u8".into(),
+                default: false,
+                forced: false,
+            },
+            SubAlt {
+                name: sub_name("Signs \"only\"", "eng", 2),
+                lang: "eng".into(),
+                uri: "s1/index.m3u8".into(),
+                default: true,
+                forced: true,
+            },
+            SubAlt {
+                name: sub_name("", "", 3),
+                lang: String::new(),
+                uri: "s2/index.m3u8".into(),
+                default: false,
+                forced: false,
+            },
+        ];
+        assert_eq!(
+            master_playlist_subs(
+                "index.m3u8",
+                &["avc1.64001F".into(), "mp4a.40.2".into()],
+                5_000_000,
+                Some((1280, 720)),
+                &[],
+                &subs
+            ),
+            "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-INDEPENDENT-SEGMENTS\n\
+             #EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"s\",NAME=\"eng\",LANGUAGE=\"eng\",DEFAULT=NO,AUTOSELECT=YES,URI=\"s0/index.m3u8\"\n\
+             #EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"s\",NAME=\"Signs 'only'\",LANGUAGE=\"eng\",DEFAULT=YES,AUTOSELECT=YES,FORCED=YES,URI=\"s1/index.m3u8\"\n\
+             #EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"s\",NAME=\"Subtitles 3\",DEFAULT=NO,AUTOSELECT=YES,URI=\"s2/index.m3u8\"\n\
+             #EXT-X-STREAM-INF:BANDWIDTH=5000000,CODECS=\"avc1.64001F,mp4a.40.2\",RESOLUTION=1280x720,SUBTITLES=\"s\"\n\
+             index.m3u8\n"
+        );
+        let alt = AudioAlt {
+            name: alt_name("", "eng", 1),
+            lang: "eng".into(),
+            channels: 2,
+            uri: "a0/index.m3u8".into(),
+            default: true,
+        };
+        let m = master_playlist_subs(
+            "v/index.m3u8",
+            &[],
+            1,
+            None,
+            &[alt.clone(), alt],
+            &subs[..1],
+        );
+        assert!(
+            m.ends_with(
+                "#EXT-X-STREAM-INF:BANDWIDTH=1,AUDIO=\"a\",SUBTITLES=\"s\"\nv/index.m3u8\n"
+            ),
+            "{m}"
+        );
+        assert!(m.contains("NAME=\"eng (2)\""), "{m}");
+        assert_eq!(
+            master_playlist_subs("index.m3u8", &[], 1, None, &[], &[]),
+            master_playlist("index.m3u8", &[], 1, None)
+        );
+        assert_eq!(
+            subs_playlist(60.5),
+            "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:61\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:60.500,\n0.vtt\n#EXT-X-ENDLIST\n"
+        );
+    }
+
+    /// A probe of an older sender (no subtitle tracks) reads as none, and a plan without them says none.
+    #[test]
+    fn subtitles_are_optional_in_probe_and_plan() {
+        let p: Probe = serde_json::from_value(json!({"container": "video/mp4", "a": []})).unwrap();
+        assert!(p.s.is_empty());
+        let p: Probe =
+            serde_json::from_value(json!({"s": [{"codec": "application/pgs", "forced": true}]}))
+                .unwrap();
+        assert_eq!(p.s[0], sub("application/pgs", "", false, true));
+        let plan: Plan = serde_json::from_value(
+            json!({"way": "remux", "video": null, "sound": null, "why": []}),
+        )
+        .unwrap();
+        assert_eq!((plan.subs.len(), plan.burn), (0, None));
     }
 
     #[test]
