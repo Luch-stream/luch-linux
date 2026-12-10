@@ -667,6 +667,8 @@ pub struct Snapshot {
     pub system: Vec<(&'static str, String)>,
     pub computer_log: String,
     pub shell_log: String,
+    /// This computer as a receiver (luch-recv): its sessions, and what it said of a missing picture (PROTOCOL.md 4).
+    pub recv_log: String,
     pub devices: Vec<Device>,
     /// The other TVs and receivers found (id, name): not in the report, but their names may be in the logs.
     pub others: Vec<(String, String)>,
@@ -951,6 +953,7 @@ pub fn write(s: &Snapshot, dir: &Path) -> io::Result<Value> {
         ("about.txt".into(), about(s, &labels)),
         ("computer/luchd.log".into(), s.computer_log.clone()),
         ("computer/gnome-shell.log".into(), s.shell_log.clone()),
+        ("computer/luch-recv.log".into(), s.recv_log.clone()),
     ];
     for (d, label) in s.devices.iter().zip(&labels) {
         if let Ok(log) = &d.log {
@@ -1171,10 +1174,17 @@ pub(crate) async fn report(
                 Some("luch"),
                 " from the GNOME extension",
             ),
+            journal(
+                "journalctl",
+                &["--user", "-u", "luch-recv", "-n", "20000", "--no-pager", "-o", "short-iso"],
+                SHELL_BYTES,
+                None,
+                ": this computer does not receive (luch-recv is off)",
+            ),
         )
     });
     let (answers, logs) = tokio::join!(futures_util::future::join_all(asks), journal);
-    let (computer_log, shell_log) = logs.map_err(io::Error::other)?;
+    let (computer_log, shell_log, recv_log) = logs.map_err(io::Error::other)?;
 
     let devices = ids
         .iter()
@@ -1221,6 +1231,7 @@ pub(crate) async fn report(
         system: system(),
         computer_log,
         shell_log,
+        recv_log,
         others: found
             .values()
             .filter(|r| !ids.contains(&r.id))
@@ -1463,6 +1474,9 @@ mod tests {
                            luchd: found (dlna): Neighbours' Telly\n"
                 .into(),
             shell_log: "(no lines from the GNOME extension)\n".into(),
+            recv_log: "[luch-recv] Pixel: no picture 5 s after the start: not_arriving; sound packets 250, \
+                       video datagrams 0, sender says fps 60\n"
+                .into(),
             devices: vec![
                 Device {
                     id: "aaaaaaaa-0000-4000-8000-000000000001".into(),
@@ -1529,6 +1543,7 @@ mod tests {
             [
                 "about.txt",
                 "computer/gnome-shell.log",
+                "computer/luch-recv.log",
                 "computer/luchd.log",
                 "crash-reports/1.json",
                 "receivers/Receiver 1.log"
@@ -1536,6 +1551,8 @@ mod tests {
         );
         let all: String = files.values().cloned().collect();
         assert!(files["computer/luchd.log"].contains("found (dlna): Receiver 3\n"));
+        assert!(files["computer/luch-recv.log"]
+            .contains("no picture 5 s after the start: not_arriving"));
         for secret in [
             "Telly",
             "anna",

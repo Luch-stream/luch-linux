@@ -60,6 +60,8 @@ pub trait Prompt: Send + Sync {
     fn ask(&self, sender: &str, question: &str) -> Option<Asked>;
     /// Says something; a later `tell` with the same `key` replaces it.
     fn tell(&self, key: &str, summary: &str, body: &str);
+    /// Takes down what the last `tell` with `key` said, if it is still up.
+    fn untell(&self, _key: &str) {}
 }
 
 /// The code as people read it: "123 456".
