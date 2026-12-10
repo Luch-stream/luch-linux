@@ -42,6 +42,8 @@ pub struct Model {
     pub update: Update,
     /// The last call that failed outside a show.
     pub error: Option<String>,
+    /// TVs whose show is being moved to another (MoveShow), until luchd says how it ended.
+    pub moving: std::collections::HashSet<String>,
     /// What the desktop asks for; `None` without a settings portal.
     pub dark_desktop: Option<bool>,
     sizes: HashMap<String, (u32, u32)>,
@@ -177,6 +179,9 @@ impl Model {
             }
             Event::Receivers(_) => {}
             Event::MirrorFailed(id, reason) => self.failed(&id, reason, now),
+            Event::Moved(from) => {
+                self.moving.remove(&from);
+            }
             Event::StopFailed(id, why) => self.stop_failed(&id, why),
         }
         Vec::new()

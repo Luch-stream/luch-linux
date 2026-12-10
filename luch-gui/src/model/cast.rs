@@ -156,13 +156,13 @@ impl Model {
     /// Ends what was sent, or gives up sending.
     /// What plays on `from` goes to `to` (PROTOCOL.md 4p): luchd starts it there and stops it here once it plays;
     /// the panel follows the TVs' states. Only to a TV luchd offers and does not grey out.
-    pub fn move_show(&self, from: &str, to: &str) -> Vec<Command> {
+    pub fn move_show(&mut self, from: &str, to: &str) -> Vec<Command> {
         let offered = self
             .receivers
             .iter()
             .find(|r| r.id == from)
             .is_some_and(|r| r.moves.iter().any(|m| m.id == to && m.enabled));
-        if offered {
+        if offered && self.moving.insert(from.to_string()) {
             vec![Command::MoveShow(from.into(), to.into())]
         } else {
             Vec::new()
@@ -264,6 +264,13 @@ mod tests {
             m.move_show("tv", "bedroom"),
             [Command::MoveShow("tv".into(), "bedroom".into())]
         );
+        assert!(m.moving.contains("tv"), "Moving… until luchd says");
+        assert!(
+            m.move_show("tv", "bedroom").is_empty(),
+            "one move at a time"
+        );
+        m.apply(Event::Moved("tv".into()), Instant::now());
+        assert!(m.moving.is_empty());
         assert!(m.move_show("tv", "kitchen").is_empty());
         assert!(m.move_show("tv", "garage").is_empty());
         assert!(m.move_show("bedroom", "tv").is_empty());

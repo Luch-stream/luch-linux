@@ -499,10 +499,20 @@ fn a_playing_film_moves_to_another_tv() {
     m.apply(Event::Media("a".into(), Playback::parse(film)), t);
     let mut h = window(m, "en");
     h.get_by_label("Move to");
-    press(&mut h, "Move to Kitchen: Living room");
+    press(
+        &mut h,
+        "Move to Kitchen (cannot play this sound): Living room",
+    );
     assert!(h.state().sent.is_empty(), "a greyed-out TV takes nothing");
     press(&mut h, "Move to Bedroom: Living room");
     assert_eq!(h.state().sent, [Command::MoveShow("a".into(), "b".into())]);
+    // Until luchd says how it ended, the card says it moves.
+    h.get_by_label("Moving…");
+    h.state_mut()
+        .model
+        .apply(Event::Moved("a".into()), Instant::now());
+    h.run_steps(3);
+    h.get_by_label("Move to");
 }
 
 #[test]

@@ -119,6 +119,8 @@ pub trait Luch {
     #[zbus(signal)]
     fn levels_changed(&self, id: &str, levels: &str) -> zbus::Result<()>;
     #[zbus(signal)]
+    fn show_moved(&self, from: &str, to: &str, moved: bool, words: &str) -> zbus::Result<()>;
+    #[zbus(signal)]
     fn mirror_failed(&self, id: &str, reason: &str) -> zbus::Result<()>;
     #[zbus(signal)]
     fn pair_changed(&self, id: &str, state: &str) -> zbus::Result<()>;

@@ -237,6 +237,13 @@ impl Draw<'_> {
         if r.moves.is_empty() {
             return;
         }
+        if self.model.moving.contains(&r.id) {
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().color(self.p.accent_text));
+                ui.label(self.texts.t("moving"));
+            });
+            return;
+        }
         ui.label(
             RichText::new(self.texts.t("move-to"))
                 .small()
@@ -250,6 +257,11 @@ impl Draw<'_> {
                 other => other.to_string(),
             });
             let said = self.texts.tf("move-to-tv", &[("name", &m.name)]);
+            // A greyed one says why to a screen reader too.
+            let said = match &why {
+                Some(why) => format!("{said} ({why})"),
+                None => said,
+            };
             let text = match &why {
                 Some(why) => format!("{}  {}  ({why})", icon::FORWARD, m.name),
                 None => format!("{}  {}", icon::FORWARD, m.name),

@@ -179,6 +179,8 @@ pub enum Event {
     Removed(String, Result<(), String>),
     Stats(String, Stats),
     MirrorFailed(String, String),
+    /// A move of the show on this TV is over (`ShowMoved`, or `MoveShow` refused at once): luchd said how.
+    Moved(String),
     StopFailed(String, String),
     PairingChanged(String, Step),
     /// `Pair` has answered.

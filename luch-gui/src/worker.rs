@@ -155,6 +155,7 @@ pub async fn serve(
     let mut changed = luchd.receive_receivers_changed().await?;
     let mut levels = luchd.receive_levels_changed().await?;
     let mut failed = luchd.receive_mirror_failed().await?;
+    let mut moves = luchd.receive_show_moved().await?;
     let mut pairing = luchd.receive_pair_changed().await?;
     let mut open_report = luchd.receive_open_report().await?;
     let mut media = luchd.receive_media_state_changed().await?;
@@ -205,6 +206,11 @@ pub async fn serve(
             _ = tokio::time::sleep_until(levels_due.unwrap_or_else(tokio::time::Instant::now)), if levels_due.is_some() => {
                 levels_due = None;
                 tokio::spawn(list(luchd.clone(), events.clone()));
+            }
+            Some(signal) = moves.next() => {
+                if let Ok(a) = signal.args() {
+                    events.send(Event::Moved(a.from().to_string()));
+                }
             }
             Some(signal) = failed.next() => {
                 if let Ok(a) = signal.args() {
@@ -625,7 +631,12 @@ async fn run(luchd: LuchProxy<'static>, command: Command, events: Events) {
             events.send(Event::Cast(id, answer));
         }
         Command::StopCast(id) => told_if_refused(luchd.stop_cast(&id).await, &events),
-        Command::MoveShow(from, to) => told_if_refused(luchd.move_show(&from, &to).await, &events),
+        Command::MoveShow(from, to) => {
+            if let Err(e) = luchd.move_show(&from, &to).await {
+                events.send(Event::Error(words(e)));
+                events.send(Event::Moved(from));
+            }
+        }
         Command::MediaCommand(id, command) => {
             told_if_refused(luchd.media_cmd(&id, &command).await, &events)
         }
