@@ -203,6 +203,25 @@ pub fn buttons(device: &Value) -> Vec<String> {
         .collect()
 }
 
+/// Every id of the row `id` is one of (its own and its ways'), for matching luchd's signals by row.
+pub fn row_ids(devices: &Value, id: &str) -> Vec<String> {
+    let row = devices.as_array().into_iter().flatten().find(|d| {
+        d["id"] == id
+            || d["transports"]
+                .as_array()
+                .is_some_and(|t| t.iter().any(|w| w["id"] == id))
+    });
+    let mut ids = vec![id.to_string()];
+    if let Some(r) = row {
+        ids.extend(r["id"].as_str().map(String::from));
+        for w in r["transports"].as_array().into_iter().flatten() {
+            ids.extend(w["id"].as_str().map(String::from));
+        }
+    }
+    ids.dedup();
+    ids
+}
+
 /// The rows where this computer's own show plays that may move (`Devices`' `move`, PROTOCOL.md 4p).
 pub fn moving_from(devices: &Value) -> Vec<String> {
     devices
@@ -348,6 +367,10 @@ mod tests {
         assert!(move_to(&json!({"id": "x"}), "Bedroom TV").is_err());
         let devices = json!([row, {"id": "luch-2"}, {"id": "y", "move": []}]);
         assert_eq!(moving_from(&devices), ["cast:1"]);
+        let devices = json!([{"id": "cast:1", "transports": [{"id": "cast:1"}, {"id": "dlna:2"}]}]);
+        let ids = row_ids(&devices, "dlna:2");
+        assert!(ids.contains(&"cast:1".to_string()) && ids.contains(&"dlna:2".to_string()));
+        assert_eq!(row_ids(&devices, "other"), ["other"]);
     }
 
     fn cast_and_dlna() -> Value {

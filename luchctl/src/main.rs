@@ -513,6 +513,9 @@ async fn playing_group(p: &Luch1Proxy<'_>) -> Result<String, String> {
 }
 
 /// Receiver by id or name; with no key, the only receiver on the LAN.
+/// How long `move` waits for luchd's word on the move: a Cast to a TV not paired yet may wait for its PIN.
+const MOVE_WAIT: std::time::Duration = std::time::Duration::from_secs(200);
+
 async fn find_id(p: &Luch1Proxy<'_>, key: Option<&str>) -> Result<String, String> {
     let rows = p.receivers().await.map_err(|e| e.to_string())?;
     let Some(key) = key else {
@@ -967,18 +970,29 @@ async fn run(args: &[String]) -> Result<(), String> {
                 },
             };
             let to = ways::move_to(ways::device(&devices, &from), rest[rest.len() - 1])?;
-            // Listened to before the move, which says how it ended only by this signal.
+            // Listened to before the move, which says how it ended only by this signal: by the rows' ids, which
+            // luchd names a move by whichever of a TV's ids it was asked with.
+            let rows = |id: &str| ways::row_ids(&devices, id);
+            let (from_ids, to_ids) = (rows(&from), rows(&to));
             let mut ends = p.receive_show_moved().await.map_err(e)?;
             p.move_show(&from, &to).await.map_err(e)?;
-            while let Some(m) = ends.next().await {
-                let Ok(a) = m.args() else { continue };
-                if a.from == from {
-                    if !a.moved {
-                        return Err(a.words.to_string());
+            let end = tokio::time::timeout(MOVE_WAIT, async {
+                while let Some(m) = ends.next().await {
+                    let Ok(a) = m.args() else { continue };
+                    if from_ids.iter().any(|i| i == a.from) && to_ids.iter().any(|i| i == a.to) {
+                        return Some((a.moved, a.words.to_string()));
                     }
-                    println!("{}", a.words);
-                    break;
                 }
+                None
+            })
+            .await;
+            match end {
+                Ok(Some((true, words))) => println!("{words}"),
+                Ok(Some((false, words))) => return Err(words),
+                _ => return Err(
+                    "luchd did not say how the move ended (`luchctl list` shows where it plays)"
+                        .into(),
+                ),
             }
         }
         ["media", rest @ ..] => {

@@ -23,6 +23,8 @@
 //!               {"event":"go","receiver":R,"to":"next"|"prev"} for a MediaGo of a TV this browser cast to (the TV
 //!               asks for another episode; luchd sends the signal to the Cast's caller, and another browser's host
 //!               passes on none of its);
+//!               {"event":"moved","from":R,"to":T} for a ShowMoved that took this browser's cast to T (whoever
+//!               moved it);
 //!               {"event":"levels","tvs":[{"id":R,"levels":{...}}]} for 2.5 s after a "levels", for each TV whose
 //!               levels changed (LevelsChanged), under its row's id.
 //! A failure answers {"id":n,"error":"<luchd's reason>"}.
@@ -234,7 +236,8 @@ pub async fn handle(
             // Listened to before the move, whose end comes only as this signal.
             let mut ends = p.receive_show_moved().await.map_err(err_text)?;
             p.move_show(&from, &to).await.map_err(err_text)?;
-            let end = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            // A Cast to a TV not paired yet waits for its PIN (up to 180 s): the move's end comes after that.
+            let end = tokio::time::timeout(std::time::Duration::from_secs(200), async {
                 while let Some(m) = ends.next().await {
                     if let Ok(a) = m.args() {
                         if a.from == from {
@@ -277,6 +280,17 @@ pub fn nav_request(req: &Value) -> Result<Nav, String> {
         Some(n) if n.is_object() || n.is_null() => Ok(Nav::Set(n.to_string())),
         _ => Err("nav must be an object or null".into()),
     }
+}
+
+/// A ShowMoved for the extension: `{"event":"moved","from","to"}` when what moved is this browser's cast, which then
+/// belongs to `to`; None for a move that did not happen or another's show.
+pub fn moved_event(owned: &mut Owned, from: &str, to: &str, moved: bool) -> Option<Value> {
+    if !moved || !owned.wants(from) {
+        return None;
+    }
+    owned.stop(from);
+    owned.cast(to);
+    Some(json!({"event": "moved", "from": from, "to": to}))
 }
 
 /// The receivers this browser cast to: a TV's media_go (a D-Bus signal every luchctl hears) goes only to the browser
@@ -398,6 +412,25 @@ pub async fn run(p: Luch1Proxy<'static>) -> Result<(), String> {
                     continue; // another browser's cast: its host answers
                 }
                 if write_frame(&mut *out.lock().unwrap(), &go_event(a.id, a.to)).is_err() {
+                    std::process::exit(0);
+                }
+            }
+        });
+    }
+    // The show moved to another TV, whoever moved it (GNOME, luch-gui, luchctl, this browser): what this browser cast
+    // there follows it, its episodes too.
+    {
+        let out = out.clone();
+        let owners = owners.clone();
+        let mut moves = p.receive_show_moved().await.map_err(|e| e.to_string())?;
+        tokio::spawn(async move {
+            while let Some(m) = moves.next().await {
+                let Ok(a) = m.args() else { continue };
+                let Some(ev) = moved_event(&mut owners.lock().unwrap(), a.from, a.to, a.moved)
+                else {
+                    continue;
+                };
+                if write_frame(&mut *out.lock().unwrap(), &ev).is_err() {
                     std::process::exit(0);
                 }
             }
@@ -591,6 +624,21 @@ pub fn install(exe: &str, home: &str) -> io::Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A move of this browser's cast, made anywhere, is passed on and the cast belongs to the new TV; another's or
+    /// one that did not happen is not.
+    #[test]
+    fn a_move_of_this_browsers_cast_is_passed_on() {
+        let mut o = Owned::default();
+        o.cast("tv1");
+        assert_eq!(moved_event(&mut o, "tv1", "tv2", false), None);
+        assert_eq!(moved_event(&mut o, "other", "tv2", true), None);
+        assert_eq!(
+            moved_event(&mut o, "tv1", "tv2", true),
+            Some(json!({"event": "moved", "from": "tv1", "to": "tv2"}))
+        );
+        assert!(o.wants("tv2") && !o.wants("tv1"));
+    }
 
     /// A row's "Move to" entries come as `Devices` has them; none is [].
     #[test]
