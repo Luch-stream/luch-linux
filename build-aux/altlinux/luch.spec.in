@@ -120,6 +120,9 @@ install -Dm644 contrib/file-managers/applications/dev.luch.Present.desktop %buil
 # The desktops' parts, each a package of its own, and Luch's copies of them the window installs for one person.
 make install-gnome-extension install-plasmoid install-nautilus install-dolphin install-integrations \
     DESTDIR=%buildroot PREFIX=%_prefix
+# Written by %pre on an upgrade from a luch that carried the file managers' menus itself.
+mkdir -p %buildroot%_localstatedir/luch
+touch %buildroot%_localstatedir/luch/menus-before-upgrade
 
 DESTDIR=%buildroot meson install -C phosh-build --no-rebuild
 
@@ -183,6 +186,13 @@ udevadm trigger --name-match=uinput 2>/dev/null || :
 %_libdir/phosh/plugins/luch-quick-setting.plugin
 
 %changelog
+* Thu Dec 10 2026 Anton Palgunov <toxblh@gmail.com> 0.7.0-alt0.1
+- New version 0.7.0: Move to (a show goes to another TV in one step); files a
+  TV cannot play are converted, HDR kept or tone-mapped; sound to Google Cast
+  speakers and DLNA renderers; show control from every paired device; a TV may
+  ask for this screen; X11 desktops without the ScreenCast portal; NVENC on
+  NVIDIA; the Phosh quick setting (luch-phosh); built for aarch64 too.
+
 * Thu Dec 10 2026 Anton Palgunov <toxblh@gmail.com> 0.6.2-alt0.1
 - The menus of GNOME Files and Dolphin moved out of luch into luch-nautilus and
   luch-dolphin; the GNOME Shell extension and the KDE Plasma widget are

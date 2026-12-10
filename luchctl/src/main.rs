@@ -444,8 +444,7 @@ async fn show_on(
         _ => source,
     };
     p.mirror(id, source).await.map_err(&e)?;
-    let started = tokio::time::Instant::now();
-    let mut said = false;
+    let mut waiting = Waiting::new(std::time::Instant::now());
     // A Miracast TV over Wi-Fi Direct: the group comes first, its steps said as they come.
     let mut step = String::new();
     loop {
@@ -481,24 +480,71 @@ async fn show_on(
                     });
                 }
                 if let Some(now) = connecting(&stats) {
+                    // A start is slow counted from its connection made.
+                    waiting.since = std::time::Instant::now();
                     if now != step {
                         eprintln!("luchctl: {now}");
                         step = now.to_string();
                     }
                     continue;
                 }
-                if !said
-                    && (stats["state"] == "asking"
-                        || started.elapsed() > std::time::Duration::from_millis(1500))
-                {
-                    said = true;
-                    eprintln!(
-                        "luchctl: waiting for the picture: answer the screen-sharing dialog on this computer, if \
-                         one is open (Ctrl+C leaves the show running)"
-                    );
+                if let Some(line) = waiting.step(&stats, std::time::Instant::now()) {
+                    eprintln!("luchctl: {line}");
                 }
             }
         }
+    }
+}
+
+/// What a show that has no picture yet waits for, said once each: its asking (the portal's dialog, or the click an
+/// X11 desktop without the portal waits for, LUCH-44), then a start slow past it (its first picture).
+struct Waiting {
+    /// The asking said last (its `asks`): a dialog then a click is said twice.
+    asking_said: Option<String>,
+    slow_said: bool,
+    /// Since when nothing has been asked: a start is slow 1.5 s after the mirror began or its asking ended.
+    since: std::time::Instant,
+}
+
+impl Waiting {
+    const SLOW: std::time::Duration = std::time::Duration::from_millis(1500);
+
+    fn new(now: std::time::Instant) -> Waiting {
+        Waiting {
+            asking_said: None,
+            slow_said: false,
+            since: now,
+        }
+    }
+
+    /// The line to say for `stats` at `now`, if any.
+    fn step(&mut self, stats: &serde_json::Value, now: std::time::Instant) -> Option<String> {
+        if stats["state"] == "asking" {
+            self.since = now;
+            let asks = stats["asks"].as_str().unwrap_or_default().to_string();
+            if self.asking_said.replace(asks.clone()) == Some(asks) {
+                return None;
+            }
+        } else if self.slow_said || now.duration_since(self.since) <= Self::SLOW {
+            return None;
+        } else {
+            self.slow_said = true;
+        }
+        Some(waiting_line(stats))
+    }
+}
+
+/// The words for what a show waits for, from its Stats (docs/dbus.md: `asks` is `click` or `dialog`).
+fn waiting_line(stats: &serde_json::Value) -> String {
+    const LEAVE: &str = "Ctrl+C leaves the show running";
+    if stats["state"] != "asking" {
+        return format!("waiting for the first picture ({LEAVE})");
+    }
+    match (stats["asks"].as_str(), stats["waiting_for"].as_str()) {
+        (Some("click"), Some(what)) => format!("waiting for {what} ({LEAVE})"),
+        _ => format!(
+            "waiting for the picture: answer the screen-sharing dialog on this computer, if one is open ({LEAVE})"
+        ),
     }
 }
 
@@ -2382,6 +2428,68 @@ pub fn fast_mode_argv(setcap: &str, kms: &str, from: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_show_waiting_says_what_it_waits_for() {
+        use serde_json::json;
+        let dialog = super::waiting_line(&json!({"state": "asking", "asks": "dialog",
+            "waiting_for": "the screen-sharing dialog on this computer"}));
+        assert!(
+            dialog.contains("answer the screen-sharing dialog on this computer, if one is open"),
+            "{dialog}"
+        );
+        // An older luchd says only that it asks: its dialog, as before.
+        let old = super::waiting_line(&json!({"state": "asking"}));
+        assert!(old.contains("screen-sharing dialog"), "{old}");
+        // An X11 desktop without the portal (LUCH-44): a click on the window, and no dialog anywhere.
+        let click = super::waiting_line(&json!({"state": "asking", "asks": "click",
+            "waiting_for": "a click on the window to show, on this computer (a right click cancels)"}));
+        assert!(click.contains("a click on the window to show"), "{click}");
+        assert!(!click.contains("dialog"), "{click}");
+        // A start slow past any asking (software encoding) waits for its first picture: no dialog is open.
+        let slow = super::waiting_line(&json!({}));
+        assert!(
+            slow.contains("first picture") && !slow.contains("dialog"),
+            "{slow}"
+        );
+    }
+
+    #[test]
+    fn each_wait_is_said_once_and_slowness_counts_from_the_answer() {
+        use serde_json::json;
+        use std::time::{Duration, Instant};
+        let ms = |t: Instant, n: u64| t + Duration::from_millis(n);
+        let (t, asking, none) = (
+            Instant::now(),
+            json!({"state": "asking", "asks": "dialog"}),
+            json!({}),
+        );
+        // A dialog answered after 10 s, the picture within 1.5 s of the answer: one line.
+        let mut w = super::Waiting::new(t);
+        assert!(w.step(&asking, ms(t, 250)).unwrap().contains("dialog"));
+        assert_eq!(w.step(&asking, ms(t, 10_000)), None);
+        assert_eq!(w.step(&none, ms(t, 10_250)), None, "just answered");
+        assert_eq!(w.step(&none, ms(t, 11_400)), None);
+        // Slow past the answer: said once.
+        assert!(w
+            .step(&none, ms(t, 11_600))
+            .unwrap()
+            .contains("first picture"));
+        assert_eq!(w.step(&none, ms(t, 20_000)), None);
+        // A named X11 monitor asks nobody: only a slow start is said, after 1.5 s.
+        let mut w = super::Waiting::new(t);
+        assert_eq!(w.step(&none, ms(t, 1_000)), None);
+        assert!(w
+            .step(&none, ms(t, 1_600))
+            .unwrap()
+            .contains("first picture"));
+        // The portal's dialog, then the X server's click where the portal did not share: each said.
+        let click = json!({"state": "asking", "asks": "click", "waiting_for": "a click on the window to show"});
+        let mut w = super::Waiting::new(t);
+        assert!(w.step(&asking, ms(t, 250)).unwrap().contains("dialog"));
+        assert!(w.step(&click, ms(t, 5_000)).unwrap().contains("a click"));
+        assert_eq!(w.step(&click, ms(t, 6_000)), None);
+    }
+
     #[test]
     fn the_fast_mode_is_given_to_roots_copy_only() {
         let argv = super::fast_mode_argv(
