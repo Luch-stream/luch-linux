@@ -249,13 +249,15 @@ impl Model {
     pub(super) fn stats(&mut self, id: &str, stats: Stats, now: Instant) {
         // Without a picture there are never frames to wait for.
         let on = stats.fps > 0 || (stats.running && self.sound_only(id));
-        // Only these ask on this computer; `fast` reads the screen by itself.
-        let portal = self
-            .requests
-            .get(id)
-            // A monitor or window picked on an X11 desktop (`window:0x3a00007`) is not: luchd records the X server
-            // without a dialog, and says so (`asking`) only while it waits for a click.
-            .is_some_and(|r| ["monitor", "window", "virtual"].contains(&r.source.as_str()));
+        // Only these ask on this computer; `fast` reads the screen by itself. Where luchd records the X server
+        // itself (LUCH-44: it lists the monitors) there is no dialog at all, a picked monitor or window
+        // (`window:0x3a00007`) never has one, and luchd says when it waits for a click (`asking`).
+        let x11 = !self.screens.monitors.is_empty();
+        let portal = !x11
+            && self
+                .requests
+                .get(id)
+                .is_some_and(|r| ["monitor", "window", "virtual"].contains(&r.source.as_str()));
         let Some(show) = self.shows.get_mut(id) else {
             return;
         };
@@ -360,7 +362,7 @@ mod tests {
             asking: true,
             ..Stats::default()
         };
-        m.stats("tv", asking, later(t, 10));
+        m.stats("tv", asking.clone(), later(t, 10));
         assert_eq!(m.show("tv"), Some(&Show::Waiting));
 
         // A monitor or window picked on an X11 desktop (LUCH-44) has no dialog: a slow start (software encoding) is
@@ -372,6 +374,18 @@ mod tests {
         m.mirrored("tv", Ok(()), t);
         m.stats("tv", Stats::default(), later(t, 9000));
         assert_eq!(m.show("tv"), Some(&Show::Starting { since: Some(t) }));
+
+        // Nor a plain monitor there (one monitor: nothing to pick); the click luchd waits for is said by it.
+        m.screens = crate::screens::Screens {
+            monitors: vec![("monitor:Virtual-1".into(), "Virtual-1 (1280×800)".into())],
+            windows: Vec::new(),
+        };
+        m.start(request());
+        m.mirrored("tv", Ok(()), t);
+        m.stats("tv", Stats::default(), later(t, 9000));
+        assert_eq!(m.show("tv"), Some(&Show::Starting { since: Some(t) }));
+        m.stats("tv", asking.clone(), later(t, 9100));
+        assert_eq!(m.show("tv"), Some(&Show::Waiting));
     }
 
     fn tv(mirroring: bool) -> Vec<Receiver> {
