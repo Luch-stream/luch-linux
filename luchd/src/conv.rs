@@ -463,6 +463,10 @@ pub fn vtts(path: &Path, index: &[i32], stop: &AtomicI32) -> Result<Vec<Vec<u8>>
         .into_iter()
         .zip(len)
         .map(|(o, l)| {
+            // A picture track that came out as no file.
+            if o.is_null() {
+                return Vec::new();
+            }
             // SAFETY: `l` bytes at `o`, made by luch_conv_vtt.
             let v = unsafe { std::slice::from_raw_parts(o as *const u8, l) }.to_vec();
             unsafe { luch_conv_free(o.cast()) };
@@ -1107,7 +1111,8 @@ impl Job {
     }
 
     /// A picture subtitle track's Matroska file, `name` `p<k>.mks` (k its place among the file's subtitle tracks), read
-    /// when first asked for (`make`; else nothing is read and it is empty); None when it has no such.
+    /// when first asked for (`make`; else nothing is read and it is empty); None when it has no such, or the track came
+    /// out as no file (nothing in it, or it could not be written).
     pub fn pic_file(&self, name: &str, make: bool) -> Option<Result<Arc<Vec<u8>>, String>> {
         let t = self.texts.as_ref()?;
         let k: usize = name.strip_prefix('p')?.strip_suffix(".mks")?.parse().ok()?;
@@ -1118,7 +1123,11 @@ impl Job {
         if !make {
             return Some(Ok(Arc::default()));
         }
-        Some(t.vtt(k, WAIT))
+        // A track with nothing in it (or that could not be written) is no file.
+        match t.vtt(k, WAIT) {
+            Ok(b) if b.is_empty() => None,
+            r => Some(r),
+        }
     }
 
     /// The subtitle renditions of the master playlist.
@@ -2112,6 +2121,30 @@ mod tests {
 
     /// To a receiver that shows picture subtitles (`sub_types`), each picture track goes beside the conversion as
     /// `p<k>.mks`, a Matroska file of it alone, named in media's `subs` with its marks; nothing burnt in.
+    /// A picture track with nothing in it (or one that cannot be written) comes out as no file, and takes the text
+    /// tracks read with it down with it no more: they come out as ever. Served, it is not found.
+    #[tokio::test]
+    async fn a_picture_track_with_nothing_in_it_is_no_file() {
+        let path = media("clip-pgs-empty.mkv");
+        let both = vtts(&path, &[1, 2], &AtomicI32::new(0)).unwrap();
+        assert_eq!(both[0], vtt1(&path, 1).unwrap());
+        assert!(both[1].is_empty());
+        let mut tv = plain_tv();
+        tv["media_types"] = json!(["video/mp4", HLS]);
+        tv["sub_types"] = json!(["application/pgs"]);
+        let probed = probe(&path).unwrap();
+        let plan = convert::plan(&tv, &probed.probe, 0, &Encoders::default());
+        assert_eq!(plan.pics, [1]);
+        let job = Job::start(&path, &probed, plan, 0, &tv, &Tools::default()).unwrap();
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv = Server::serve(l).unwrap();
+        let me = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let t = srv.share(Item::Conv(job.clone()), me, HLS);
+        let base = srv.url(me, &t, "");
+        assert_eq!(get_status(&format!("{base}p1.mks")).await, 404);
+        assert!(!get(&format!("{base}s0/index.m3u8")).await.is_empty());
+    }
+
     #[tokio::test]
     async fn picture_tracks_are_served_beside_the_film() {
         let mut tv = plain_tv();
