@@ -232,9 +232,10 @@ sleep 4
 id luchhwsim >/dev/null 2>&1 || useradd -M -s /usr/sbin/nologin luchhwsim
 su -s /bin/sh luchhwsim -c "iw dev wlan0 scan dump -u" >$RUN/dump 2>$RUN/dump.err
 check "the scan dump can be read without root" test -s $RUN/dump
-# The WFD IE (50:6f:9a type 0x0a) in a DIRECT- beacon: iw prints it as WFD, or as vendor data starting 0a.
+# The WFD IE (50:6f:9a type 0x0a) in the group owner's DIRECT-xy beacon: iw -u prints a WFA element it does not
+# know as "WFA 0x0a, data: ..." (older ones as vendor data, newer may name it WFD).
 check "a DIRECT- group owner's beacon with its WFD IE" sh -c \
-    "grep -q 'SSID: DIRECT-' $RUN/dump && grep -Eiq 'WFD|50:6f:9a, data: 0a' $RUN/dump"
+    "awk '/^BSS/ {p = 0} /SSID: DIRECT-../ {p = 1} p' $RUN/dump | grep -Eiq 'WFA 0x0a|WFD|50:6f:9a, data: 0a'"
 [ -s $RUN/dump.err ] && note "scan dump: $(head -1 $RUN/dump.err)"
 
 # What the stack says, when a check failed: the TVs' logs and state, NetworkManager's and wpa_supplicant's.
@@ -253,7 +254,7 @@ diag() {
         echo "--- tv$n log (P2P setup)"; grep -E 'p2p-dev|P2P: (Add|Remov|Fail|Could)|Failed|failed' $RUN/tv$n.log 2>/dev/null | head -n 30
     done
     echo "--- scan dump"; cat $RUN/dump.err 2>/dev/null
-    grep -E '^BSS|SSID|elements from|P2P|50:6f:9a|WFD' $RUN/dump 2>/dev/null | head -n 30
+    grep -E '^BSS|SSID|elements from|P2P|50:6f:9a|WFD|WFA' $RUN/dump 2>/dev/null | head -n 30
     echo "--- journal"; journalctl -b --no-pager -u NetworkManager -u wpa_supplicant 2>/dev/null | tail -n 80
 }
 [ $FAIL = 0 ] || diag
