@@ -214,28 +214,40 @@ fi
 # --- a TV that keeps its own group, seen in the scan dump ---------------------------------------------------------
 wpa_cli -p $RUN/tv1 -i wlan1 p2p_stop_find >/dev/null
 wpa_cli -p $RUN/tv1 -i wlan1 p2p_group_add freq=2437 >/dev/null
-sleep 3
-# Passive, the cache flushed first: a group owner (hostapd) puts its P2P and WFD IEs in a probe response only for a
-# request that carried them, so an active scan's entry would show neither; its beacon always has both, and beacons
-# are what the scan dump holds from the system's own background scans.
+i=0   # its group interface up (p2p-wlan1-0, a P2P-GO)
+while [ $i -lt 50 ] && ! iw dev | grep -q 'type P2P-GO'; do sleep 0.2; i=$((i + 1)); done
+sleep 1
+# Passive scans: a group owner (hostapd) puts its P2P and WFD IEs in a probe response only for a request that carried
+# them, so an active scan's entry shows neither; its beacon always has both, and beacons are what the scan dump holds
+# from the system's own background scans. One short passive scan can miss the beacon (the entry then keeps an
+# earlier probe response's elements), so it is asked again until the beacon is in, five times at most.
 # wpa_supplicant owns wlan0's scans, so it is asked (as NetworkManager asks it); iw only where it cannot be.
 wl0=$(busctl call $WPAS /fi/w1/wpa_supplicant1 $WPAS GetInterface s wlan0 2>/dev/null | awk '{print $2}' | tr -d '"')
-if [ -n "$wl0" ] && busctl call $WPAS "$wl0" $WPAS.Interface Scan 'a{sv}' 2 Type s passive Channels 'a(uu)' 1 2437 20 \
-    >/dev/null 2>$RUN/scan.err; then
-    note "scan: passive, on 2437 MHz, by wpa_supplicant"
-elif iw dev wlan0 scan trigger freq 2437 flush passive >/dev/null 2>>$RUN/scan.err; then
-    note "scan: passive, on 2437 MHz, by iw"
-else
-    note "scan: none could be started: $(tr '\n' ' ' <$RUN/scan.err)"
-fi
-sleep 4
+passive() {
+    if [ -n "$wl0" ] && busctl call $WPAS "$wl0" $WPAS.Interface Scan 'a{sv}' 2 Type s passive \
+        Channels 'a(uu)' 1 2437 20 >/dev/null 2>$RUN/scan.err; then
+        echo "by wpa_supplicant"
+    elif iw dev wlan0 scan trigger freq 2437 passive >/dev/null 2>>$RUN/scan.err; then
+        echo "by iw"
+    else
+        echo "none could be started: $(tr '\n' ' ' <$RUN/scan.err)"
+    fi
+}
 id luchhwsim >/dev/null 2>&1 || useradd -M -s /usr/sbin/nologin luchhwsim
-su -s /bin/sh luchhwsim -c "iw dev wlan0 scan dump -u" >$RUN/dump 2>$RUN/dump.err
+# The WFD IE (50:6f:9a type 0x0a) in the group owner's DIRECT-xy entry: iw -u prints a WFA element it does not know
+# as "WFA 0x0a, data: ..." (older ones as vendor data, newer may name it WFD).
+go_wfd() { awk '/^BSS/ {p = 0} /SSID: DIRECT-../ {p = 1} p' $RUN/dump | grep -Eiq 'WFA 0x0a|WFD|50:6f:9a, data: 0a'; }
+n=0
+while [ $n -lt 5 ]; do
+    n=$((n + 1))
+    how=$(passive)
+    sleep 3
+    su -s /bin/sh luchhwsim -c "iw dev wlan0 scan dump -u" >$RUN/dump 2>$RUN/dump.err
+    go_wfd && break
+done
+note "scan: passive, on 2437 MHz, $how; $n asked"
 check "the scan dump can be read without root" test -s $RUN/dump
-# The WFD IE (50:6f:9a type 0x0a) in the group owner's DIRECT-xy beacon: iw -u prints a WFA element it does not
-# know as "WFA 0x0a, data: ..." (older ones as vendor data, newer may name it WFD).
-check "a DIRECT- group owner's beacon with its WFD IE" sh -c \
-    "awk '/^BSS/ {p = 0} /SSID: DIRECT-../ {p = 1} p' $RUN/dump | grep -Eiq 'WFA 0x0a|WFD|50:6f:9a, data: 0a'"
+check "a DIRECT- group owner's beacon with its WFD IE" go_wfd
 [ -s $RUN/dump.err ] && note "scan dump: $(head -1 $RUN/dump.err)"
 
 # What the stack says, when a check failed: the TVs' logs and state, NetworkManager's and wpa_supplicant's.
