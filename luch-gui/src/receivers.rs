@@ -18,6 +18,43 @@ pub struct Receiver {
     /// Heard over Wi-Fi Direct without a Wi-Fi Display answer: maybe a screen (`Devices`' `possible`). Listed under
     /// the Miracast search.
     pub possible: bool,
+    /// Where this computer's own show on it may move (`Devices`' `move`, PROTOCOL.md 4p), in luchd's order; empty
+    /// when nothing of ours plays there.
+    pub moves: Vec<Move>,
+}
+
+/// A TV under "Move to": its id for `MoveShow`, its name, and why it cannot take the show (greyed out) if it cannot.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Move {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    /// luchd's reason: `does not play videos`, `cannot show this screen` or `cannot play this sound`.
+    pub reason: Option<String>,
+}
+
+/// The entries of a `Devices` row's `move`: the name is the label without its reason.
+fn moves(device: &serde_json::Value) -> Vec<Move> {
+    device["move"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| {
+            let id = m["id"].as_str().filter(|s| !s.is_empty())?;
+            let label = m["label"].as_str().filter(|s| !s.is_empty())?;
+            let reason = m["reason"].as_str().map(String::from);
+            let name = reason
+                .as_ref()
+                .and_then(|r| label.strip_suffix(&format!(" \u{2014} {r}")))
+                .unwrap_or(label);
+            Some(Move {
+                id: id.into(),
+                name: name.into(),
+                enabled: m["enabled"] == true,
+                reason,
+            })
+        })
+        .collect()
 }
 
 impl Receiver {
@@ -72,6 +109,7 @@ impl From<Row> for Receiver {
             can: Vec::new(),
             levels: String::new(),
             possible: false,
+            moves: Vec::new(),
         }
     }
 }
@@ -107,6 +145,7 @@ pub fn with_devices(mut receivers: Vec<Receiver>, devices: &str) -> Vec<Receiver
             .unwrap_or_default()
             .to_string();
         r.possible = device.is_some_and(|d| d["possible"] == true);
+        r.moves = device.map(moves).unwrap_or_default();
     }
     receivers
 }
@@ -174,6 +213,34 @@ mod tests {
         );
         assert_eq!(r[1].levels, "");
         assert_eq!(r[1].with_levels("TV".into()), "TV");
+    }
+
+    #[test]
+    fn devices_say_where_the_own_show_may_move() {
+        let rows = ["tv", "luch-2"].map(|id| Receiver::from(row(id, "TV", "", false)));
+        let devices = r#"[{"id":"tv","move":[{"id":"luch-2","label":"Bedroom TV","enabled":true},
+            {"id":"dlna:5","label":"Kitchen TV \u2014 cannot show this screen","enabled":false,"reason":"cannot show this screen"},
+            {"id":"","label":"nameless","enabled":true}]},
+            {"id":"luch-2"}]"#;
+        let r = with_devices(rows.into(), devices);
+        assert_eq!(
+            r[0].moves,
+            [
+                Move {
+                    id: "luch-2".into(),
+                    name: "Bedroom TV".into(),
+                    enabled: true,
+                    reason: None
+                },
+                Move {
+                    id: "dlna:5".into(),
+                    name: "Kitchen TV".into(),
+                    enabled: false,
+                    reason: Some("cannot show this screen".into())
+                }
+            ]
+        );
+        assert!(r[1].moves.is_empty());
     }
 
     #[test]

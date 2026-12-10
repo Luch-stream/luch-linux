@@ -117,6 +117,8 @@ pub enum Command {
     /// Send files or links to a receiver.
     Cast(String, Vec<String>),
     StopCast(String),
+    /// This computer's own show on the first TV to the second (`MoveShow`); luchd says how it ended in a notification.
+    MoveShow(String, String),
     /// A `media_cmd` without `t`, as `MediaCmd` takes it.
     MediaCommand(String, String),
     /// What a receiver plays now.

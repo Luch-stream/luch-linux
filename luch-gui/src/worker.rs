@@ -625,6 +625,7 @@ async fn run(luchd: LuchProxy<'static>, command: Command, events: Events) {
             events.send(Event::Cast(id, answer));
         }
         Command::StopCast(id) => told_if_refused(luchd.stop_cast(&id).await, &events),
+        Command::MoveShow(from, to) => told_if_refused(luchd.move_show(&from, &to).await, &events),
         Command::MediaCommand(id, command) => {
             told_if_refused(luchd.media_cmd(&id, &command).await, &events)
         }
