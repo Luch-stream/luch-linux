@@ -670,6 +670,8 @@ static char *track_vtt(Track *t, size_t *len) {
 
 void luch_conv_free(void *p) { free(p); }
 
+size_t luch_conv_struct_size(int which) { return which ? sizeof(LuchConvCfg) : sizeof(LuchProbe); }
+
 int luch_conv_vtt(const char *path, const int *index, int n, const volatile int *stop, char **out, size_t *len,
                   char *err, size_t en) {
     for (int k = 0; k < n; k++) { out[k] = NULL; len[k] = 0; }

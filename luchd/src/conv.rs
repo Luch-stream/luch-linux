@@ -33,6 +33,8 @@ const KEEP_BYTES: usize = 256 << 20;
 /// How long a request for a piece waits for it.
 pub const WAIT: Duration = Duration::from_secs(60);
 const MAX_TRACKS: usize = 16;
+/// conv.h's LUCH_MAX_SUBS: the subtitle tracks LuchProbe has room for (the same size here, or C writes past it).
+const MAX_SUBS: usize = 48;
 /// Seconds every output time is moved on by (conv.h's LUCH_CONV_SHIFT).
 #[cfg(test)]
 const LUCH_SHIFT: f64 = 10.0;
@@ -71,7 +73,7 @@ struct CProbe {
     na: c_int,
     a: [CTrack; MAX_TRACKS],
     ns: c_int,
-    s: [CSub; MAX_TRACKS],
+    s: [CSub; MAX_SUBS],
 }
 
 #[repr(C)]
@@ -147,6 +149,8 @@ extern "C" {
         en: usize,
     ) -> c_int;
     fn luch_conv_free(p: *mut std::ffi::c_void);
+    #[cfg(test)]
+    fn luch_conv_struct_size(which: c_int) -> usize;
     #[cfg(test)]
     fn luch_conv_blend_test(fmt: c_int, trc: c_int, out: *mut c_int);
     fn luch_conv_has_encoder(name: *const c_char) -> c_int;
@@ -388,7 +392,7 @@ pub fn probe(path: &Path) -> Result<Probed, String> {
         return Err(text(&err));
     }
     let n = (out.na.max(0) as usize).min(MAX_TRACKS);
-    let ns = (out.ns.max(0) as usize).min(MAX_TRACKS);
+    let ns = (out.ns.max(0) as usize).min(MAX_SUBS);
     let v = (out.vindex >= 0).then(|| VideoTrack {
         codec: text(&out.vcodec),
         profile: text(&out.vprofile),
@@ -1894,6 +1898,17 @@ mod tests {
             get_status(&format!("{base}a01/index.m3u8")).await,
             404,
             "a track has one name"
+        );
+    }
+
+    /// The structs C fills are as big here as there (a smaller one here is written past: a crash).
+    #[test]
+    fn the_c_structs_are_as_big_here() {
+        // SAFETY: no pointers.
+        let (probe, cfg) = unsafe { (luch_conv_struct_size(0), luch_conv_struct_size(1)) };
+        assert_eq!(
+            (std::mem::size_of::<CProbe>(), std::mem::size_of::<CCfg>()),
+            (probe, cfg)
         );
     }
 
