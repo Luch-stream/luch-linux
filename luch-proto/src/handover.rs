@@ -48,8 +48,12 @@ fn refusal(
 ) -> Option<&'static str> {
     let has = |m: &str| modes.is_none_or(|ms| ms.is_empty() || ms.iter().any(|x| x == m));
     match kind {
-        "media" if way == "miracast" || (way == "luch" && !has("media")) => Some(NO_VIDEO),
-        "media" => None,
+        "media"
+            if matches!(way, "cast" | "dlna" | "airplay") || (way == "luch" && has("media")) =>
+        {
+            None
+        }
+        "media" => Some(NO_VIDEO),
         "mirror" if !mirrors.contains(&way) || (way == "luch" && !has("mirror")) => Some(NO_SCREEN),
         "mirror" => None,
         _ if way == "luch" && has("audio") => None,
@@ -82,7 +86,9 @@ pub fn targets(kind: &str, on: &str, tvs: &[Tv], mirrors: &[&str]) -> Vec<Item> 
                     _ => NO_SOUND,
                 }))
             };
-            let name = short(&tv.name);
+            let name = Some(short(&tv.name))
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| "TV".into());
             Item {
                 id: tv.id.clone(),
                 label: match reason {
@@ -212,20 +218,21 @@ pub fn plan(state: &Value, way: &str, elapsed: Duration) -> Plan {
 }
 
 /// A language's own part (before `-` or `_`), lowercased: `en-US` and `EN` are the same language.
-fn language(tag: &str) -> String {
-    tag.split(['-', '_']).next().unwrap_or("").to_lowercase()
+/// `und` and an empty tag are no language.
+fn language(tag: &str) -> Option<String> {
+    Some(tag.split(['-', '_']).next().unwrap_or("").to_lowercase())
+        .filter(|l| !l.is_empty() && l != "und")
 }
 
 /// The id of the track among `list` that is `want`: the same language and label, else the first of the language;
 /// by label alone when `want` has no language.
 fn matching<'a>(want: &Track, list: &'a [Value]) -> Option<&'a str> {
     let label = |t: &Value| want.label.is_some() && t["label"].as_str() == want.label.as_deref();
-    let found = match &want.lang {
+    let found = match want.lang.as_deref().and_then(language) {
         Some(lang) => {
-            let lang = language(lang);
             let same: Vec<_> = list
                 .iter()
-                .filter(|t| t["lang"].as_str().is_some_and(|l| language(l) == lang))
+                .filter(|t| t["lang"].as_str().and_then(language).as_ref() == Some(&lang))
                 .collect();
             same.iter().find(|t| label(t)).or(same.first()).copied()
         }
@@ -342,7 +349,9 @@ impl Handover {
 
     /// The new TV refused, or could not be reached.
     pub fn failed(&mut self, detail: Option<&str>) -> Vec<Did> {
-        let why = detail.map(line).filter(|d| !d.is_empty());
+        let why = detail
+            .map(|d| line(d).trim_end_matches(['.', '!', '…', ' ']).to_string())
+            .filter(|d| !d.is_empty());
         self.give_up(why.as_deref().unwrap_or("it did not start"))
     }
 
@@ -367,13 +376,15 @@ impl Handover {
             return Vec::new();
         }
         self.over = true;
-        vec![
-            Did::StopNew,
-            Did::Say(format!(
-                "Could not move to {}: {why}. Still playing on {}.",
+        let words = if self.old_gone {
+            format!("Could not move to {}: {why}.", self.to)
+        } else {
+            format!(
+                "Could not move to {}: {why}. Still on {}.",
                 self.to, self.from
-            )),
-        ]
+            )
+        };
+        vec![Did::StopNew, Did::Say(words)]
     }
 }
 

@@ -1,5 +1,5 @@
 {
- "about": "Moving what plays to another TV in one step (PROTOCOL.md 4p). Four tables, each answered by the platform's own rule. targets: for this sender's own show (show.kind) on the TV `on`, which other TVs its menu offers under Move to, in the order given, and why one is greyed out; a TV is offered when any of its ways (best first) takes the show; the reason is the first way's; label is the name (the text rule of 4b, 60 code points with …) and, when greyed out, ' — ' and the reason; kinds other than media, mirror and audio offer nothing. mirrors: the ways this sender mirrors to. modes: the TV's welcome modes, missing or empty when not known (then taken as able). plan: what the new TV is asked to start, from the last media_state of the old one (heard elapsed_s ago) and the way the new TV is reached: start (s, 3 decimals; null when live; pos moved on by rate × elapsed_s when playing, at least 0, at most dur when dur is known), rate (kept for luch and cast, 1 for others; 1 when not known), paused (state paused), and the tracks to ask for: audio and sub as {lang, label} of the selected track (fields it lacks left out), sub \"off\" when sel.sub is null, null when nothing is known. tracks: the media_cmds sent to the new TV once a media_state of it lists tracks: a wanted track matched by language (its part before - or _, letters compared without case), the one whose label is also the same first, else the first of that language; by label alone when the wanted one has no language; nothing when none matches or the match is already selected; sub off sent as id null only when a subtitle is selected. steps: the move as events in order (start, new: the new TV's state, failed: its refusal, timeout: 30 s without playing, old_gone: the old show ended meanwhile) and what the sender does after each (start_new, stop_old, stop_new, and say: the words for the person); after the first say nothing more is done.",
+ "about": "Moving what plays to another TV in one step (PROTOCOL.md 4p). Four tables, each answered by the platform's own rule. targets: for this sender's own show (show.kind) on the TV `on`, which other TVs its menu offers under Move to, in the order given, and why one is greyed out; a TV is offered when any of its ways (best first) takes the show (media: a Luch receiver with media in modes, cast, dlna, airplay; any other way, or none, does not); the reason is the kind's; label is the name (the text rule of 4b, 60 code points with …; TV when it cleans to nothing) and, when greyed out, ' — ' and the reason; kinds other than media, mirror and audio offer nothing. mirrors: the ways this sender mirrors to. modes: the TV's welcome modes, missing or empty when not known (then taken as able). plan: what the new TV is asked to start, from the last media_state of the old one (heard elapsed_s ago) and the way the new TV is reached: start (s, 3 decimals; null when live; pos moved on by rate × elapsed_s when playing, at least 0, at most dur when dur is known), rate (kept for luch and cast, 1 for others; 1 when not known), paused (state paused), and the tracks to ask for: audio and sub as {lang, label} of the selected track (fields it lacks left out), sub \"off\" when sel.sub is null, null when nothing is known. tracks: the media_cmds sent to the new TV once a media_state of it lists tracks: a wanted track matched by language (its part before - or _, letters compared without case; und and an empty tag are no language), the one whose label is also the same first, else the first of that language; by label alone when the wanted one has no language; nothing when none matches or the match is already selected; sub off sent as id null only when a subtitle is selected. steps: the move as events in order (start, new: the new TV's state, failed: its refusal, timeout: 30 s without playing, old_gone: the old show ended meanwhile) and what the sender does after each (start_new, stop_old, stop_new, and say: the words for the person; a refusal's detail by the text rule with its trailing . ! … dropped; 'Still on <old TV>.' left out when the old show is gone); after the first say nothing more is done.",
  "targets": [
   {
    "name": "media to every way",
@@ -437,6 +437,56 @@
      "label": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA… — does not play videos",
      "enabled": false,
      "reason": "does not play videos"
+    }
+   ]
+  },
+  {
+   "name": "unknown ways, no ways and a name that cleans to nothing",
+   "show": {
+    "kind": "media"
+   },
+   "on": "tv-a",
+   "mirrors": [
+    "luch"
+   ],
+   "tvs": [
+    {
+     "id": "tv-b",
+     "name": "Asleep TV",
+     "ways": [
+      "ble"
+     ]
+    },
+    {
+     "id": "tv-c",
+     "name": "Nothing known",
+     "ways": []
+    },
+    {
+     "id": "tv-d",
+     "name": " ​ ",
+     "ways": [
+      "dlna"
+     ]
+    }
+   ],
+   "items": [
+    {
+     "id": "tv-b",
+     "label": "Asleep TV — does not play videos",
+     "enabled": false,
+     "reason": "does not play videos"
+    },
+    {
+     "id": "tv-c",
+     "label": "Nothing known — does not play videos",
+     "enabled": false,
+     "reason": "does not play videos"
+    },
+    {
+     "id": "tv-d",
+     "label": "TV",
+     "enabled": true
     }
    ]
   }
@@ -927,6 +977,50 @@
     "state": "playing"
    },
    "cmds": []
+  },
+  {
+   "name": "und and an empty language are no language",
+   "want": {
+    "audio": {
+     "lang": "und",
+     "label": "Main"
+    },
+    "sub": {
+     "lang": ""
+    }
+   },
+   "state": {
+    "t": "media_state",
+    "state": "playing",
+    "tracks": {
+     "audio": [
+      {
+       "id": "a0",
+       "lang": "und"
+      },
+      {
+       "id": "a1",
+       "lang": "fr",
+       "label": "Main"
+      }
+     ],
+     "sub": [
+      {
+       "id": "s1",
+       "lang": ""
+      }
+     ]
+    },
+    "sel": {
+     "audio": "a0"
+    }
+   },
+   "cmds": [
+    {
+     "do": "audio",
+     "id": "a1"
+    }
+   ]
   }
  ],
  "steps": [
@@ -996,7 +1090,7 @@
     },
     {
      "ev": "failed",
-     "detail": "this TV cannot decode VP9 2160p"
+     "detail": "the TV is busy"
     },
     {
      "ev": "new",
@@ -1009,7 +1103,7 @@
     ],
     [
      "stop_new",
-     "say:Could not move to Bedroom TV: this TV cannot decode VP9 2160p. Still playing on Living room TV."
+     "say:Could not move to Bedroom TV: the TV is busy. Still on Living room TV."
     ],
     []
    ]
@@ -1039,7 +1133,7 @@
     [],
     [
      "stop_new",
-     "say:Could not move to Bedroom TV: media failed. Still playing on Living room TV."
+     "say:Could not move to Bedroom TV: media failed. Still on Living room TV."
     ]
    ]
   },
@@ -1061,7 +1155,7 @@
     ],
     [
      "stop_new",
-     "say:Could not move to Bedroom TV: it did not start. Still playing on Living room TV."
+     "say:Could not move to Bedroom TV: it did not start. Still on Living room TV."
     ]
    ]
   },
@@ -1092,7 +1186,7 @@
     [],
     [
      "stop_new",
-     "say:Could not move to Bedroom TV: it did not start within 30 s. Still playing on Living room TV."
+     "say:Could not move to Bedroom TV: it did not start within 30 s. Still on Living room TV."
     ],
     []
    ]
@@ -1142,7 +1236,83 @@
     ],
     [
      "stop_new",
-     "say:Could not move to Bedroom TV: it did not start. Still playing on Living room TV."
+     "say:Could not move to Bedroom TV: it did not start. Still on Living room TV."
+    ]
+   ]
+  },
+  {
+   "name": "the old show gone, then a refusal: nothing is still playing",
+   "to": "Bedroom TV",
+   "from": "Living room TV",
+   "events": [
+    {
+     "ev": "start"
+    },
+    {
+     "ev": "old_gone"
+    },
+    {
+     "ev": "failed",
+     "detail": "busy"
+    }
+   ],
+   "did": [
+    [
+     "start_new"
+    ],
+    [],
+    [
+     "stop_new",
+     "say:Could not move to Bedroom TV: busy."
+    ]
+   ]
+  },
+  {
+   "name": "the old show gone, then 30 s",
+   "to": "Bedroom TV",
+   "from": "Living room TV",
+   "events": [
+    {
+     "ev": "start"
+    },
+    {
+     "ev": "old_gone"
+    },
+    {
+     "ev": "timeout"
+    }
+   ],
+   "did": [
+    [
+     "start_new"
+    ],
+    [],
+    [
+     "stop_new",
+     "say:Could not move to Bedroom TV: it did not start within 30 s."
+    ]
+   ]
+  },
+  {
+   "name": "a refusal's own full stop is not doubled",
+   "to": "Bedroom TV",
+   "from": "Living room TV",
+   "events": [
+    {
+     "ev": "start"
+    },
+    {
+     "ev": "failed",
+     "detail": "Playback failed. "
+    }
+   ],
+   "did": [
+    [
+     "start_new"
+    ],
+    [
+     "stop_new",
+     "say:Could not move to Bedroom TV: Playback failed. Still on Living room TV."
     ]
    ]
   }
