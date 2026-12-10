@@ -465,14 +465,13 @@ async fn run_rung(rung: Rung, ctx: Ctx, conn: Connection) -> Result<String, Stri
         Rung::Scan => {
             let arp = std::fs::read_to_string("/proc/net/arp").unwrap_or_default();
             let route = std::fs::read_to_string("/proc/net/route").unwrap_or_default();
-            let ifaces: Vec<scan::Iface> = scan::interfaces()
-                .into_iter()
-                .filter(scan::scannable)
-                .collect();
+            // All of them to `order`: it sweeps the LANs and asks none of this computer's addresses, a VPN's too.
+            let all = scan::interfaces();
+            let ifaces: Vec<&scan::Iface> = all.iter().filter(|i| scan::scannable(i)).collect();
             if ifaces.is_empty() {
                 return Err("no LAN interface to scan (a VPN or tunnel is never scanned)".into());
             }
-            let targets = scan::order(&ifaces, &scan::gateways(&route), &scan::arp_entries(&arp));
+            let targets = scan::order(&all, &scan::gateways(&route), &scan::arp_entries(&arp));
             let nets: Vec<String> = ifaces
                 .iter()
                 .map(|i| {

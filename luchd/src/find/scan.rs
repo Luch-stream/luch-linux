@@ -31,7 +31,7 @@ pub struct Iface {
 /// `rmnet`, `ccmni`, its 464xlat `v4-`), and the bridges of containers and virtual machines on this computer. One list
 /// on every platform (PROTOCOL.md 1b; luch-parity spec/sweep.json `not_a_lan`). A hotspot this computer serves
 /// (NetworkManager's on wlan0, an `ap0`) is a LAN: its clients are swept.
-pub const NOT_A_LAN: [&str; 34] = [
+pub const NOT_A_LAN: [&str; 36] = [
     "tun",
     "tap",
     "wg",
@@ -63,6 +63,8 @@ pub const NOT_A_LAN: [&str; 34] = [
     "ccmni",
     "pdp",
     "seth_lte",
+    "wwan",
+    "epdg",
     "dummy",
     "sit",
     "ip6tnl",
@@ -113,7 +115,8 @@ pub fn gateways(route: &str) -> Vec<(String, Ipv4Addr)> {
         .skip(1)
         .filter_map(|l| {
             let f: Vec<_> = l.split_whitespace().collect();
-            if f.len() < 3 || f[1] != "00000000" {
+            // A default route: destination and mask 0 (a VPN's 0.0.0.0/1 halves are not).
+            if f.len() < 8 || f[1] != "00000000" || f[7] != "00000000" {
                 return None;
             }
             let g = u32::from_str_radix(f[2], 16).ok().filter(|&g| g != 0)?;
@@ -451,12 +454,17 @@ mod tests {
             "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n\
                      wlan0\t00000000\t8F1F14AC\t0003\t0\t0\t600\t00000000\t0\t0\t0\n\
                      wlan0\t001F14AC\t00000000\t0001\t0\t0\t600\t00FFFFFF\t0\t0\t0\n\
-                     wg0\t00000000\t00000000\t0001\t0\t0\t0\t00000000\t0\t0\t0\n";
+                     wg0\t00000000\t00000000\t0001\t0\t0\t0\t00000000\t0\t0\t0\n\
+                     tun0\t00000000\t0100080A\t0003\t0\t0\t0\t00000080\t0\t0\t0\n";
         let g = gateways(route);
         if cfg!(target_endian = "little") {
             assert_eq!(g, [("wlan0".to_string(), Ipv4Addr::new(172, 20, 31, 143))]);
         }
-        assert_eq!(g.len(), 1, "a default route without a gateway is none");
+        assert_eq!(
+            g.len(),
+            1,
+            "a default route without a gateway is none, a VPN's /1 neither"
+        );
     }
 
     #[test]
@@ -466,6 +474,7 @@ mod tests {
             "v4-rmnet_data0",
             "ccmni1",
             "clat4",
+            "wwan0",
             "dummy0",
             "utun3",
             "vmnet8",
