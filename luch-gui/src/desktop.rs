@@ -12,6 +12,8 @@ pub struct Tray {
     /// GNOME Shell: no tray without an extension, Luch's own extension is offered instead.
     pub gnome_shell: bool,
     pub flatpak: bool,
+    /// This session's panel has Luch's menu, as luchd decides it; None from a luchd before 0.7.0.
+    pub panel: Option<bool>,
 }
 
 /// Where an integration is installed.
@@ -85,6 +87,7 @@ impl Desktop {
             shown: b(t, "shown"),
             gnome_shell: b(t, "gnome_shell"),
             flatpak: b(t, "flatpak"),
+            panel: t["panel_has_luch"].as_bool(),
         };
         let items = v["items"]
             .as_array()
@@ -112,8 +115,12 @@ impl Desktop {
         Desktop { tray, items }
     }
 
-    /// Luch's menu is in the panel: GNOME's extension or Plasma's widget is on.
+    /// Luch's menu is in this session's panel: GNOME's extension or Plasma's widget is on (as luchd says, which knows
+    /// the session; else from the items).
     pub fn panel_has_luch(&self) -> bool {
+        if let Some(panel) = self.tray.panel {
+            return panel;
+        }
         self.items.iter().any(|i| {
             matches!(i.id.as_str(), "gnome-shell" | "plasma")
                 && i.installed != Installed::No
@@ -155,6 +162,12 @@ mod tests {
         assert_eq!(gnome.action(), Some(Action::Update));
         assert!(gnome.removable());
         assert!(d.panel_has_luch());
+        // luchd knows the session: GNOME's extension on counts nothing in Plasma.
+        let d = Desktop::parse(&JSON.replace(
+            r#""flatpak": false"#,
+            r#""flatpak": false, "panel_has_luch": false"#,
+        ));
+        assert!(!d.panel_has_luch());
         // Phosh's tile: asked of the system's packages.
         assert_eq!(d.items[1].action(), Some(Action::Install));
         assert!(!d.items[1].removable());

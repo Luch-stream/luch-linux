@@ -130,7 +130,9 @@ grep -q '^gnome-shell' /tmp/desktop.txt && { echo "GNOME's extension offered wit
 grep -qx "Exec=$B/luchctl --pick cast %F" "$HOME/.local/share/kio/servicemenus/luch-show.desktop" ||
     { echo "Dolphin's menu not installed"; exit 1; }
 "$B/luchctl" desktop | grep -q '^dolphin  *installed for you' || { echo "Dolphin's menu not seen"; exit 1; }
-"$B/luchctl" tray off && [ "$("$B/luchctl" tray)" = off ] && "$B/luchctl" tray auto
+"$B/luchctl" tray off || { echo "tray off refused"; exit 1; }
+[ "$("$B/luchctl" tray)" = off ] || { echo "the tray choice is not kept"; exit 1; }
+"$B/luchctl" tray auto || { echo "tray auto refused"; exit 1; }
 cat /tmp/u.txt
 grep -q "99.0.0 is out" /tmp/u.txt || { echo "no update seen"; cat /tmp/luchd.log; exit 1; }
 "$B/luchctl" list | tail -2

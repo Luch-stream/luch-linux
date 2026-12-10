@@ -156,6 +156,7 @@ impl Draw<'_> {
                     ui,
                     item,
                     busy.as_ref().is_some_and(|(id, _)| *id == item.id),
+                    busy.is_some(),
                 );
             }
             if let Some((id, answer)) = self.model.integrated.clone() {
@@ -184,7 +185,8 @@ impl Draw<'_> {
     }
 
     /// One integration: what it is, where it is installed, its button.
-    fn integration(&mut self, ui: &mut Ui, item: &Item, busy: bool) {
+    /// `busy` while this one is installed or removed, `any` while one is: the others wait.
+    fn integration(&mut self, ui: &mut Ui, item: &Item, busy: bool, any: bool) {
         let p = self.p;
         let package = [("package", item.package.as_str())];
         let mut facts = vec![match item.installed {
@@ -244,7 +246,7 @@ impl Draw<'_> {
                     } else {
                         self.texts.t("integration-remove")
                     };
-                    if ui.button(name).clicked() {
+                    if ui.add_enabled(!any, Button::new(name)).clicked() {
                         self.out.extend(self.model.remove_integration(&item.id));
                     }
                 }
@@ -254,7 +256,7 @@ impl Draw<'_> {
                     Action::Enable => self.texts.t("integration-enable"),
                 });
                 if let Some(action) = action {
-                    if ui.button(action).clicked() {
+                    if ui.add_enabled(!any, Button::new(action)).clicked() {
                         self.out.extend(self.model.install_integration(&item.id));
                     }
                 }

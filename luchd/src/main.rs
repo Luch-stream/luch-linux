@@ -2468,7 +2468,7 @@ impl Luch {
     }
 
     /// Luch in the desktops and the tray icon, as JSON (docs/dbus.md, "Desktop integration"): `tray` (`choice`,
-    /// `shown`, `gnome_shell`, `flatpak`) and `items`, one per integration (`gnome-shell`, `plasma`, `phosh`,
+    /// `shown`, `gnome_shell`, `flatpak`, `panel_has_luch`) and `items`, one per integration (`gnome-shell`, `plasma`, `phosh`,
     /// `nautilus`, `dolphin`) with `here`, `installed` (none | user | system), `user_copy`, `enabled`, `version`,
     /// `shipped`, `update`, `can_install`, `needs`, `package`, `relogin`.
     async fn integrations(&self) -> String {
@@ -2534,8 +2534,9 @@ impl Luch {
         Ok(())
     }
 
-    /// Whether the tray icon is shown now.
-    #[zbus(property)]
+    /// Whether the tray icon is shown now. Not signalled when it changes (an integration switched on or off may
+    /// change it): read it, or `Integrations`' `tray.shown`.
+    #[zbus(property(emits_changed_signal = "false"))]
     async fn tray_icon_shown(&self) -> bool {
         tray::is_shown()
     }

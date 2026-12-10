@@ -1036,8 +1036,9 @@ extension, KDE Plasma's widget, Phosh's tile, the menus of GNOME Files and Dolph
 JSON: `tray` and `items`.
 
 `tray`: `choice` (`TrayIcon`), `shown` (whether the icon is there now), `gnome_shell` (the desktop is GNOME Shell,
-which shows no tray icon without an extension: front-ends offer Luch's own extension there), `flatpak` (never an icon).
-Asking also decides the icon again (an extension or widget switched on or off since).
+which shows no tray icon without an extension: front-ends offer Luch's own extension there), `flatpak` (never an icon),
+`panel_has_luch` (this session's panel has Luch's menu: GNOME's extension on in GNOME Shell, or Plasma's widget in a
+panel or the tray in Plasma; `auto` then hides the icon). Asking also decides the icon again (an extension or widget switched on or off since).
 
 `items`, one per integration, whether its desktop is on this computer or not:
 
@@ -1059,7 +1060,8 @@ Asking also decides the icon again (an extension or widget switched on or off si
 
 Install (or update) for this person from the copy Luch carries, and switch on: GNOME by `gnome-extensions enable`,
 else in `enabled-extensions` for the next login; Plasma with `kpackagetool6` (else the same files copied); the menus
-with luchctl's full path where it is not in `/usr/bin`. Never over a system package's copy (`Failed`). Phosh's tile
+with luchctl's full path where it is not in `/usr/bin` (quoted as the Desktop Entry Specification says). Never over a
+system package's copy: that one is only switched on (GNOME), or nothing is done (`Failed` for the menus). Phosh's tile
 is the package `luch-phosh`'s: luchd asks PackageKit (system bus, `interactive`: its own password dialog) and returns
 at once with `"next": "package"`; `IntegrationsChanged` tells how it ended, and then the tile is switched on.
 `RemoveIntegration` takes the person's copy away (`gnome-extensions uninstall`, `kpackagetool6 -r`); a system copy
@@ -1070,7 +1072,8 @@ Both return `{"id", "next", "status"}`: `status` the item as `Integrations` has 
 `restart-files` (`nautilus -q`), `turn-on-tile` (Phosh had no setting luchd could write), `package`, or empty.
 
 When luchd starts, the person's copies that differ from the ones this Luch carries are updated, switched on or off as
-they were (after an update of Luch: the update notification says when GNOME Shell needs a new login).
+they were: those Luch installed (listed in `~/.local/share/luch/installed-integrations`), or older versions from before
+it kept the list; a symbolic link or a copy of the person's own making is updated only by `InstallIntegration` (after an update of Luch: the update notification says when GNOME Shell needs a new login).
 
 ### `IntegrationsChanged(s id, s error)` (signal)
 
@@ -1081,7 +1084,7 @@ An integration was installed, updated or removed (`error` empty), or the system'
 
 The tray icon (StatusNotifierItem): `on`, `off`, or `auto`: shown where the desktop has a tray (not GNOME Shell, which
 has none without an extension) and neither Luch's GNOME extension nor its KDE widget is on. Saved in
-`~/.config/luch/tray`. Never in a Flatpak. The icon is there all the time while shown: its menu names what is shown
+`~/.config/luch/tray`. `TrayIconShown` sends no change signal: read it, or `Integrations`' `tray.shown`. Never in a Flatpak. The icon is there all the time while shown: its menu names what is shown
 with **Stop** (one for each, and **Stop all**), lists the TVs this screen can be shown on (`Devices`' rows that mirror
 and have a screen; a click shows the screen there the first way `Sources` names), and **Open Luch** where the window
 is installed; a click on the icon opens the window.

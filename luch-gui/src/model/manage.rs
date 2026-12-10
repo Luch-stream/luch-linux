@@ -96,21 +96,36 @@ impl Model {
         });
     }
 
+    /// The settings opened: the integrations asked again, the last one's note gone.
+    pub fn load_desktop(&mut self) -> Vec<Command> {
+        self.integrated = None;
+        vec![Command::LoadDesktop]
+    }
+
     pub fn install_integration(&mut self, id: &str) -> Vec<Command> {
         self.integrating = Some((id.into(), false));
         self.integrated = None;
+        self.changed_early = None;
         vec![Command::InstallIntegration(id.into())]
     }
 
     pub fn remove_integration(&mut self, id: &str) -> Vec<Command> {
         self.integrating = Some((id.into(), false));
         self.integrated = None;
+        self.changed_early = None;
         vec![Command::RemoveIntegration(id.into())]
     }
 
-    /// An install or removal answered; the system's packages, asked for Phosh's tile, answer later.
+    /// An install or removal answered; the system's packages, asked for Phosh's tile, answer later (or already did:
+    /// luchd's signal may come before its answer).
     pub(super) fn integrated(&mut self, id: String, answer: Result<String, String>) {
+        let early = self.changed_early.take().filter(|(i, _)| *i == id);
         if answer.as_deref() == Ok("package") {
+            if let Some((_, error)) = early {
+                self.integrating = None;
+                self.integrated = Some((id, finished(error)));
+                return;
+            }
             self.integrating = Some((id.clone(), true));
         } else {
             self.integrating = None;
@@ -119,16 +134,32 @@ impl Model {
     }
 
     pub(super) fn integration_changed(&mut self, id: String, error: String) {
-        if self.integrating.as_ref() != Some(&(id.clone(), true)) {
-            return;
+        match &self.integrating {
+            Some((i, true)) if *i == id => {}
+            // Before the answer: kept for it.
+            Some((i, false)) if *i == id => {
+                self.changed_early = Some((id, error));
+                return;
+            }
+            _ => return,
         }
         self.integrating = None;
-        let answer = if error.is_empty() {
-            Ok(String::new())
-        } else {
-            Err(error)
-        };
-        self.integrated = Some((id, answer));
+        self.integrated = Some((id, finished(error)));
+    }
+
+    /// The integrations as luchd tells them now: a wait for the system's packages is over once the item is installed
+    /// (a signal missed while luchd restarted).
+    pub(super) fn desktop_loaded(&mut self, desktop: crate::desktop::Desktop) {
+        if let Some((id, true)) = &self.integrating {
+            if desktop
+                .items
+                .iter()
+                .any(|i| i.id == *id && i.installed != crate::desktop::Installed::No)
+            {
+                self.integrating = None;
+            }
+        }
+        self.desktop = Some(desktop);
     }
 
     /// The tray icon on or off by the person's hand.
@@ -247,6 +278,15 @@ impl Model {
                 Vec::new()
             }
         }
+    }
+}
+
+/// How the system's packages ended: an error's words, or none.
+fn finished(error: String) -> Result<String, String> {
+    if error.is_empty() {
+        Ok(String::new())
+    } else {
+        Err(error)
     }
 }
 

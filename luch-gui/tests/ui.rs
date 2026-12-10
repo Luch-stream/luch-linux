@@ -1151,6 +1151,15 @@ fn desktop_integrations_are_installed_from_the_settings() {
         h.state().sent,
         [Command::InstallIntegration("nautilus".into())]
     );
+    // One at a time: the others wait for its answer.
+    h.state_mut().sent.clear();
+    h.query_all_by_label("Install").nth(1).unwrap().click();
+    h.run_steps(3);
+    assert!(h.state().sent.is_empty());
+    h.state_mut().model.apply(
+        Event::Integrated("nautilus".into(), Ok("restart-files".into())),
+        t,
+    );
 
     h.state_mut().sent.clear();
     // The widget's row still offers it until luchd's list comes: the tile's is the second.
@@ -1171,4 +1180,55 @@ fn desktop_integrations_are_installed_from_the_settings() {
     h.run_steps(3);
     assert_eq!(h.state().model.integrating, None);
     assert!(h.query_by_label_contains("no package luch-phosh").is_some());
+
+    // PackageKit may fail before luchd's answer comes: its signal first, then "package".
+    h.state_mut().sent.clear();
+    h.query_all_by_label("Install").nth(1).unwrap().click();
+    h.run_steps(3);
+    let model = &mut h.state_mut().model;
+    model.apply(
+        Event::IntegrationChanged("phosh".into(), "no PackageKit".into()),
+        t,
+    );
+    model.apply(Event::Integrated("phosh".into(), Ok("package".into())), t);
+    assert_eq!(model.integrating, None);
+    assert_eq!(
+        model.integrated,
+        Some(("phosh".into(), Err("no PackageKit".into())))
+    );
+}
+
+#[test]
+fn gnomes_extension_from_the_system_package_is_turned_on() {
+    let mut m = model();
+    let json = r#"{"tray": {"choice": "auto", "shown": false, "gnome_shell": true, "flatpak": false,
+                            "panel_has_luch": false},
+      "items": [
+        {"id": "gnome-shell", "here": true, "installed": "system", "user_copy": false, "enabled": false,
+         "version": "0.7.0", "shipped": "0.7.0", "can_install": true, "package": "gnome-shell-extension-luch"}
+      ]}"#;
+    m.apply(Event::Desktop(Desktop::parse(json)), Instant::now());
+    let mut h = window_sized(m, "en", 2400.0);
+    press(&mut h, "Settings");
+    assert!(h
+        .query_by_label_contains("Installed by the system package gnome-shell-extension-luch")
+        .is_some());
+    assert!(
+        h.query_by_label("Remove").is_none(),
+        "the package's to remove"
+    );
+    h.state_mut().sent.clear();
+    press(&mut h, "Turn on");
+    assert_eq!(
+        h.state().sent,
+        [Command::InstallIntegration("gnome-shell".into())]
+    );
+    h.state_mut().model.apply(
+        Event::Integrated("gnome-shell".into(), Ok("relogin".into())),
+        Instant::now(),
+    );
+    h.run_steps(3);
+    assert!(h
+        .query_by_label_contains("Log out and back in once")
+        .is_some());
 }

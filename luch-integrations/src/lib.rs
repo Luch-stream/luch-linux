@@ -135,7 +135,8 @@ impl Env {
                 &data_home,
                 &data_dirs,
             ),
-            bin: exe_dir.filter(|d| d.join("luchctl").exists() && !system_bin(d)),
+            bin: exe_dir
+                .filter(|d| d.join("luchctl").exists() && !system_bin(d) && !cargo_target(d)),
             home,
             data_home,
             config_home,
@@ -165,6 +166,9 @@ impl Env {
             .env("HOME", &self.home)
             .env("XDG_DATA_HOME", &self.data_home)
             .env("XDG_CONFIG_HOME", &self.config_home)
+            // Their words are read here: `Enabled: Yes`, not a translation.
+            .env("LC_ALL", "C")
+            .env_remove("LANGUAGE")
             .stdin(std::process::Stdio::null())
             .output()
             .ok()
@@ -175,10 +179,24 @@ impl Env {
         self.run(name, args).is_some_and(|o| o.status.success())
     }
 
-    fn gnome_session(&self) -> bool {
+    fn named(&self, name: &str) -> bool {
         self.desktop
             .split(':')
-            .any(|d| d.eq_ignore_ascii_case("gnome"))
+            .any(|d| d.eq_ignore_ascii_case(name))
+    }
+
+    /// The session is GNOME Shell's. Budgie and GNOME Flashback call themselves GNOME too, but run no GNOME Shell.
+    pub fn gnome_shell_session(&self) -> bool {
+        self.named("gnome")
+            && !self.desktop.split(':').any(|d| {
+                let d = d.to_ascii_lowercase();
+                d == "budgie" || d.starts_with("gnome-flashback")
+            })
+    }
+
+    /// The session is KDE Plasma's.
+    pub fn plasma_session(&self) -> bool {
+        self.named("kde")
     }
 }
 
@@ -187,6 +205,14 @@ fn system_bin(dir: &Path) -> bool {
     ["/usr/bin", "/bin", "/usr/local/bin"]
         .iter()
         .any(|d| dir == Path::new(d))
+}
+
+/// A build's folder (`target/debug`): gone with the next `cargo clean`, no place for a menu to point at.
+fn cargo_target(dir: &Path) -> bool {
+    let mut parts = dir.components().rev();
+    let profile = parts.next();
+    profile.is_some_and(|p| matches!(p.as_os_str().to_str(), Some("debug" | "release")))
+        && parts.next().is_some_and(|t| t.as_os_str() == "target")
 }
 
 fn is_executable(p: &Path) -> bool {
@@ -410,7 +436,11 @@ fn version_of(kind: Kind, copy: &Path) -> String {
             m.get("version-name")
                 .and_then(Value::as_str)
                 .map(String::from)
-                .or_else(|| m.get("version").map(|v| v.to_string()))
+                .or_else(|| match m.get("version")? {
+                    Value::String(v) => Some(v.clone()),
+                    Value::Number(v) => Some(v.to_string()),
+                    _ => None,
+                })
         }),
         Kind::Plasma => meta().and_then(|m| m["KPlugin"]["Version"].as_str().map(String::from)),
         _ => None,
@@ -514,7 +544,7 @@ pub fn with_luchctl(text: &str, bin: Option<&Path>) -> String {
     let Some(bin) = bin else {
         return text.to_string();
     };
-    let full = format!("Exec={}/luchctl ", bin.display());
+    let full = format!("Exec={} ", exec_arg(&bin.join("luchctl").to_string_lossy()));
     text.lines()
         .map(|l| match l.strip_prefix("Exec=luchctl ") {
             Some(rest) => format!("{full}{rest}"),
@@ -523,6 +553,28 @@ pub fn with_luchctl(text: &str, bin: Option<&Path>) -> String {
         .collect::<Vec<_>>()
         .join("\n")
         + if text.ends_with('\n') { "\n" } else { "" }
+}
+
+/// One argument of an `Exec=` line (Desktop Entry Specification, "The Exec key"): quoted where it has a reserved
+/// character, with `"`, `` ` ``, `$` and `\` escaped inside the quotes, then every `\` doubled as the string value
+/// it is in, and `%` written `%%`.
+pub fn exec_arg(arg: &str) -> String {
+    const RESERVED: &str = " \t\n\"'\\><~|&;$*?#()`%=";
+    if !arg.is_empty() && !arg.chars().any(|c| RESERVED.contains(c)) {
+        return arg.to_string();
+    }
+    let mut quoted = String::from('"');
+    for c in arg.chars() {
+        match c {
+            '"' | '`' | '$' | '\\' => quoted.push('\\'),
+            // A literal percent sign is `%%` in an Exec line.
+            '%' => quoted.push('%'),
+            _ => {}
+        }
+        quoted.push(c);
+    }
+    quoted.push('"');
+    quoted.replace('\\', "\\\\")
 }
 
 fn nautilus_python(env: &Env) -> bool {
@@ -576,7 +628,7 @@ fn gnome_enabled(env: &Env) -> Option<bool> {
 
 /// Installed but not loaded by the running GNOME Shell: GNOME Shell takes new extensions at the next login.
 fn gnome_relogin(env: &Env) -> bool {
-    if !env.gnome_session() || env.tool("gnome-extensions").is_none() {
+    if !env.gnome_shell_session() || env.tool("gnome-extensions").is_none() {
         return false;
     }
     match gnome_info(env) {
@@ -641,7 +693,25 @@ pub fn parse_strv(text: &str) -> Option<Vec<String>> {
         let mut s = String::new();
         loop {
             match chars.next()? {
-                '\\' => s.push(chars.next()?),
+                // GVariant's text format: `\\n`, `\\uXXXX` and the like; an escape not known here is no list read.
+                '\\' => s.push(match chars.next()? {
+                    'n' => '\n',
+                    't' => '\t',
+                    'r' => '\r',
+                    'b' => '\u{8}',
+                    'f' => '\u{c}',
+                    'v' => '\u{b}',
+                    c @ ('\\' | '\'' | '"') => c,
+                    u @ ('u' | 'U') => {
+                        let n = if u == 'u' { 4 } else { 8 };
+                        let hex: String = (0..n).map_while(|_| chars.next()).collect();
+                        if hex.len() != n {
+                            return None;
+                        }
+                        char::from_u32(u32::from_str_radix(&hex, 16).ok()?)?
+                    }
+                    _ => return None,
+                }),
                 c if c == quote => break,
                 c => s.push(c),
             }
@@ -654,7 +724,20 @@ pub fn parse_strv(text: &str) -> Option<Vec<String>> {
 pub fn format_strv(items: &[String]) -> String {
     let quoted: Vec<String> = items
         .iter()
-        .map(|i| format!("'{}'", i.replace('\\', "\\\\").replace('\'', "\\'")))
+        .map(|i| {
+            let mut q = String::from("'");
+            for c in i.chars() {
+                match c {
+                    '\\' | '\'' => {
+                        q.push('\\');
+                        q.push(c);
+                    }
+                    c if c.is_control() => q.push_str(&format!("\\u{:04x}", c as u32)),
+                    c => q.push(c),
+                }
+            }
+            q + "'"
+        })
         .collect();
     format!("[{}]", quoted.join(", "))
 }
@@ -752,8 +835,15 @@ fn failed(what: &str, e: io::Error) -> Refused {
     Refused::Failed(format!("{what}: {e}"))
 }
 
-/// Copies a folder, replacing what was there: into a new folder beside it, then in its place.
-fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
+/// Where copies are made before they take their place: Luch's own folder, not one a desktop reads (GNOME Shell and
+/// Plasma read every folder in theirs), on the same file system as the person's.
+fn staging(env: &Env) -> PathBuf {
+    env.data_home.join("luch/staging")
+}
+
+/// Copies a folder, replacing what was there: into a new folder in `staging`, then in its place, the old one moved
+/// out first and back where the new one cannot go.
+fn copy_tree(from: &Path, to: &Path, staging: &Path) -> io::Result<()> {
     fn copy(from: &Path, to: &Path) -> io::Result<()> {
         fs::create_dir_all(to)?;
         for e in fs::read_dir(from)? {
@@ -771,22 +861,44 @@ fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
         .parent()
         .ok_or_else(|| io::Error::other("no parent folder"))?;
     fs::create_dir_all(parent)?;
+    fs::create_dir_all(staging)?;
     let name = to.file_name().unwrap_or_default().to_string_lossy();
-    let fresh = parent.join(format!(".{name}.new"));
+    let pid = std::process::id();
+    let fresh = staging.join(format!("{name}.{pid}.new"));
+    let old = staging.join(format!("{name}.{pid}.old"));
     let _ = fs::remove_dir_all(&fresh);
-    copy(from, &fresh)?;
-    if to.exists() {
-        fs::remove_dir_all(to)?;
+    let _ = fs::remove_dir_all(&old);
+    if let Err(e) = copy(from, &fresh) {
+        let _ = fs::remove_dir_all(&fresh);
+        return Err(e);
     }
-    fs::rename(&fresh, to)
+    let had = to.symlink_metadata().is_ok();
+    if had {
+        fs::rename(to, &old)?;
+    }
+    if let Err(e) = fs::rename(&fresh, to) {
+        if had {
+            let _ = fs::rename(&old, to);
+        }
+        let _ = fs::remove_dir_all(&fresh);
+        return Err(e);
+    }
+    let _ = fs::remove_dir_all(&old);
+    let _ = fs::remove_dir(staging);
+    Ok(())
 }
 
 fn write_file(to: &Path, data: &[u8], mode: u32) -> io::Result<()> {
     if let Some(parent) = to.parent() {
         fs::create_dir_all(parent)?;
     }
-    let fresh = to.with_extension("new");
-    fs::write(&fresh, data)?;
+    let name = to.file_name().unwrap_or_default().to_string_lossy();
+    // Hidden and of no kind a file manager reads (`.py`, `.desktop`) until it takes its place.
+    let fresh = to.with_file_name(format!(".{name}.{}.new", std::process::id()));
+    if let Err(e) = fs::write(&fresh, data) {
+        let _ = fs::remove_file(&fresh);
+        return Err(e);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -801,6 +913,45 @@ fn write_file(to: &Path, data: &[u8], mode: u32) -> io::Result<()> {
 /// (an update keeps it as the person left it). Phosh's tile is the system's package's: [`Refused::Package`] (luchd
 /// then asks PackageKit), then [`enable_phosh`].
 pub fn install(env: &Env, kind: Kind, enable: bool) -> Result<Next, Refused> {
+    let next = install_copy(env, kind, enable)?;
+    if kind != Kind::Phosh && user_path(env, kind).exists() {
+        mark(env, kind, true);
+    }
+    Ok(next)
+}
+
+/// The list of the copies Luch put in the person's home: those it keeps up to date by itself.
+fn marks(env: &Env) -> PathBuf {
+    env.data_home.join("luch/installed-integrations")
+}
+
+fn marked(env: &Env, kind: Kind) -> bool {
+    fs::read_to_string(marks(env)).is_ok_and(|t| t.lines().any(|l| l.trim() == kind.id()))
+}
+
+fn mark(env: &Env, kind: Kind, on: bool) {
+    let mut ids: Vec<String> = fs::read_to_string(marks(env))
+        .unwrap_or_default()
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty() && l != kind.id())
+        .collect();
+    if on {
+        ids.push(kind.id().into());
+    }
+    let _ = write_file(&marks(env), (ids.join("\n") + "\n").as_bytes(), 0o644);
+}
+
+/// `a` is a later version than `b` (`0.7.10` after `0.7.9`); false where either is not one.
+fn newer(a: &str, b: &str) -> bool {
+    let parse = |v: &str| -> Option<Vec<u64>> { v.split('.').map(|p| p.parse().ok()).collect() };
+    match (parse(a), parse(b)) {
+        (Some(a), Some(b)) => a > b,
+        _ => false,
+    }
+}
+
+fn install_copy(env: &Env, kind: Kind, enable: bool) -> Result<Next, Refused> {
     let before = status(env, kind);
     if kind == Kind::Phosh {
         return match before.installed {
@@ -809,9 +960,21 @@ pub fn install(env: &Env, kind: Kind, enable: bool) -> Result<Next, Refused> {
             _ => Ok(Next::Nothing),
         };
     }
-    // A person's copy beside the system's is kept up to date; none is made over it.
+    // A person's copy beside the system's is kept up to date; none is made over it. The system's copy is switched on.
     if before.installed == Where::System && !before.user_copy {
-        return Err(Refused::System(kind.package()));
+        return match kind {
+            Kind::Gnome if enable => Ok(if !enable_gnome(env) || gnome_relogin(env) {
+                Next::Relogin
+            } else {
+                Next::Nothing
+            }),
+            Kind::Plasma if enable => Ok(if plasma_enabled(env) {
+                Next::Nothing
+            } else {
+                Next::AddWidget
+            }),
+            _ => Err(Refused::System(kind.package())),
+        };
     }
     let shipped = shipped_copy(env, kind).ok_or(Refused::NotShipped)?;
     let user = user_path(env, kind);
@@ -819,12 +982,13 @@ pub fn install(env: &Env, kind: Kind, enable: bool) -> Result<Next, Refused> {
     match kind {
         Kind::Gnome => {
             if changed {
-                copy_tree(&shipped, &user).map_err(|e| failed("copying the extension", e))?;
+                copy_tree(&shipped, &user, &staging(env))
+                    .map_err(|e| failed("copying the extension", e))?;
             }
             let on = !enable || enable_gnome(env);
             // The running shell loads it, or its new version, only at the next login.
             Ok(
-                if changed && env.gnome_session() || !on || gnome_relogin(env) {
+                if changed && env.gnome_shell_session() || !on || gnome_relogin(env) {
                     Next::Relogin
                 } else {
                     Next::Nothing
@@ -837,7 +1001,8 @@ pub fn install(env: &Env, kind: Kind, enable: bool) -> Result<Next, Refused> {
                 let from = shipped.to_string_lossy();
                 if !env.ran("kpackagetool6", &["-t", "Plasma/Applet", verb, &from]) {
                     // Without Plasma's tool (or where it refused), the same files in the same place.
-                    copy_tree(&shipped, &user).map_err(|e| failed("copying the widget", e))?;
+                    copy_tree(&shipped, &user, &staging(env))
+                        .map_err(|e| failed("copying the widget", e))?;
                 }
             }
             Ok(if plasma_enabled(env) {
@@ -876,6 +1041,15 @@ pub fn install(env: &Env, kind: Kind, enable: bool) -> Result<Next, Refused> {
 
 /// Takes the person's copy away. The system's copy stays (its package's to remove); Phosh's tile is only switched off.
 pub fn remove(env: &Env, kind: Kind) -> Result<Next, Refused> {
+    let next = remove_copy(env, kind)?;
+    if kind != Kind::Phosh {
+        mark(env, kind, false);
+    }
+    let _ = fs::remove_dir_all(staging(env));
+    Ok(next)
+}
+
+fn remove_copy(env: &Env, kind: Kind) -> Result<Next, Refused> {
     let user = user_path(env, kind);
     match kind {
         Kind::Phosh => {
@@ -915,14 +1089,18 @@ pub fn remove(env: &Env, kind: Kind) -> Result<Next, Refused> {
 }
 
 /// Brings the person's copies up to the ones this Luch ships (after Luch itself was updated), switched on or off as
-/// they were. What was updated, with what to do next.
+/// they were. Only copies Luch put there, or older versions of its own from before it kept the list; a link (a
+/// developer's checkout) or a copy of the person's making is theirs, updated only when they ask. What was updated,
+/// with what to do next.
 pub fn update_installed(env: &Env) -> Vec<(Kind, Result<Next, Refused>)> {
     KINDS
         .into_iter()
         .filter(|&k| k != Kind::Phosh)
         .filter(|&k| {
             let s = status(env, k);
-            s.user_copy && s.update
+            let link =
+                fs::symlink_metadata(user_path(env, k)).is_ok_and(|m| m.file_type().is_symlink());
+            s.user_copy && s.update && !link && (marked(env, k) || newer(&s.shipped, &s.version))
         })
         .map(|k| (k, install(env, k, false)))
         .collect()
@@ -932,10 +1110,31 @@ pub fn update_installed(env: &Env) -> Vec<(Kind, Result<Next, Refused>)> {
 /// then off unless the person turned it on.
 pub fn panel_has_luch(env: &Env) -> bool {
     [Kind::Gnome, Kind::Plasma].into_iter().any(|k| {
-        here(env, k)
+        in_session(env, k)
+            && here(env, k)
             && (user_path(env, k).exists() || system_path(env, k).is_some())
             && enabled(env, k) == Some(true)
     })
+}
+
+/// [`panel_has_luch`] from statuses already asked.
+pub fn panel_has_luch_in(env: &Env, list: &[Status]) -> bool {
+    list.iter().any(|s| {
+        matches!(s.kind, Kind::Gnome | Kind::Plasma)
+            && in_session(env, s.kind)
+            && s.installed != Where::Nowhere
+            && s.enabled == Some(true)
+    })
+}
+
+/// The running session is the desktop whose panel this is: GNOME's extension on counts in GNOME Shell only,
+/// Plasma's widget in a panel only in Plasma (both may be installed, one person using either at times).
+fn in_session(env: &Env, kind: Kind) -> bool {
+    match kind {
+        Kind::Gnome => env.gnome_shell_session(),
+        Kind::Plasma => env.plasma_session(),
+        _ => false,
+    }
 }
 
 /// Every integration and the tray as `Integrations()` tells them (docs/dbus.md).

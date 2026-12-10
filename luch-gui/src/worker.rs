@@ -550,16 +550,23 @@ async fn run(luchd: LuchProxy<'static>, command: Command, events: Events) {
             let answer = answer
                 .map(|json| crate::desktop::next_of(&json))
                 .map_err(words);
+            // Done: IntegrationsChanged asks again; failed: nothing changed, but the list may be old.
+            let failed = answer.is_err();
             events.send(Event::Integrated(id, answer));
-            desktop(&luchd, &events).await;
+            if failed {
+                desktop(&luchd, &events).await;
+            }
         }
         Command::RemoveIntegration(id) => {
             let answer = luchd.remove_integration(&id).await;
             let answer = answer
                 .map(|json| crate::desktop::next_of(&json))
                 .map_err(words);
+            let failed = answer.is_err();
             events.send(Event::Integrated(id, answer));
-            desktop(&luchd, &events).await;
+            if failed {
+                desktop(&luchd, &events).await;
+            }
         }
         Command::SetTrayIcon(choice) => {
             if let Err(e) = luchd.set_tray_icon(&choice).await {

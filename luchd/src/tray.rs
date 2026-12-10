@@ -407,11 +407,14 @@ pub async fn run<F, Fut, T, TFut, W, WFut>(
         }
         let shows = shown().await;
         let list = tvs().await;
+        // Luch's window may have been installed or removed since the icon came.
+        let has_window = window().await;
         if let Some(handle) = icon.as_ref().filter(|h| !h.is_closed()) {
             handle
                 .update(|tray| {
                     tray.shows = shows;
                     tray.tvs = list;
+                    tray.window = has_window;
                 })
                 .await;
         } else {
@@ -419,7 +422,7 @@ pub async fn run<F, Fut, T, TFut, W, WFut>(
                 shows,
                 tvs: list,
                 words: words(&locale),
-                window: window().await,
+                window: has_window,
                 asked: asked.clone(),
                 marks: marks_dir().and_then(|d| write_marks(&d)),
             };

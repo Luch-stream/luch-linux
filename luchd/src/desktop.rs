@@ -37,54 +37,74 @@ fn flatpak() -> bool {
     std::path::Path::new("/.flatpak-info").exists()
 }
 
-/// Shows or hides the tray icon as the choice and the desktop say; returns whether it is shown.
-pub async fn apply_tray() -> bool {
+/// Shows or hides the tray icon as the choice, the desktop and whether Luch's menu is in its panel already
+/// (`panel`, asked when None) say; returns whether it is shown.
+async fn decide_tray(panel: Option<bool>) -> bool {
     let choice = tray_choice();
     let desktop = desktop();
     // Asked only where it decides something: the desktop's programs are run for it.
-    let panel = choice == tray::Choice::Auto
-        && tray::wanted(&desktop, false)
-        && tokio::task::spawn_blocking(|| {
+    let asks = choice == tray::Choice::Auto && tray::wanted(&desktop, false);
+    let panel = match panel {
+        Some(p) => p,
+        None if asks => tokio::task::spawn_blocking(|| {
             Env::from_process().is_some_and(|e| integ::panel_has_luch(&e))
         })
         .await
-        .unwrap_or(false);
+        .unwrap_or(false),
+        None => false,
+    };
     let on = tray::shown_by(choice, &desktop, flatpak(), panel);
     tray::show(on);
     on
 }
 
+pub async fn apply_tray() -> bool {
+    decide_tray(None).await
+}
+
 /// The tray's state as `Integrations` tells it.
-pub fn tray_json(shown: bool) -> Value {
+pub fn tray_json(shown: bool, panel: bool) -> Value {
     json!({
         "choice": tray_choice().as_str(),
         "shown": shown,
         // GNOME Shell shows no tray icon without an extension: the front-ends offer Luch's own there.
         "gnome_shell": !tray::wanted(&desktop(), false) && !flatpak(),
         "flatpak": flatpak(),
+        // This session's panel has Luch's menu (GNOME's extension or Plasma's widget): "auto" hides the icon.
+        "panel_has_luch": panel,
     })
 }
 
-/// Every integration (docs/dbus.md, `Integrations`), and the tray, decided again.
+/// Every integration (docs/dbus.md, `Integrations`), and the tray, decided again: the desktops' programs asked once.
 pub async fn integrations() -> Value {
-    let list = tokio::task::spawn_blocking(|| Env::from_process().map(|e| integ::all(&e)))
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_default();
-    let shown = apply_tray().await;
-    json!({"tray": tray_json(shown), "items": integ::to_json(&list)})
+    let (list, panel) = tokio::task::spawn_blocking(|| {
+        Env::from_process()
+            .map(|e| {
+                let list = integ::all(&e);
+                let panel = integ::panel_has_luch_in(&e, &list);
+                (list, panel)
+            })
+            .unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default();
+    let shown = decide_tray(Some(panel)).await;
+    json!({"tray": tray_json(shown, panel), "items": integ::to_json(&list)})
 }
 
-fn status_of(kind: Kind) -> Value {
-    Env::from_process()
-        .map(|e| integ::status(&e, kind).to_json())
-        .unwrap_or(Value::Null)
+async fn status_of(kind: Kind) -> Value {
+    tokio::task::spawn_blocking(move || {
+        Env::from_process()
+            .map(|e| integ::status(&e, kind).to_json())
+            .unwrap_or(Value::Null)
+    })
+    .await
+    .unwrap_or(Value::Null)
 }
 
 /// What an install or a removal did: `{"id", "next", "status"}`, `next` what the person does now.
-fn done(kind: Kind, next: Next) -> String {
-    json!({"id": kind.id(), "next": next.as_str(), "status": status_of(kind)}).to_string()
+async fn done(kind: Kind, next: Next) -> String {
+    json!({"id": kind.id(), "next": next.as_str(), "status": status_of(kind).await}).to_string()
 }
 
 /// The words for a refusal, with what to do.
@@ -109,32 +129,52 @@ fn refused(kind: Kind, r: Refused) -> String {
 pub async fn install(id: &str) -> Result<String, String> {
     let kind = Kind::parse(id).ok_or_else(|| format!("no integration {id}"))?;
     let env = Env::from_process().ok_or("no home folder")?;
-    let result = tokio::task::spawn_blocking(move || integ::install(&env, kind, true))
-        .await
-        .map_err(|e| e.to_string())?;
+    let result = tokio::task::spawn_blocking(move || {
+        // An update keeps the copy on or off as the person left it; a new copy, or one switched off and current
+        // (the "Switch on" button), is switched on.
+        let s = integ::status(&env, kind);
+        integ::install(&env, kind, !(s.user_copy && s.update))
+    })
+    .await
+    .map_err(|e| e.to_string())?;
     let next = match result {
         Ok(next) => next,
-        Err(Refused::Package(p)) => return Ok(
-            json!({"id": kind.id(), "next": "package", "package": p, "status": status_of(kind)})
-                .to_string(),
-        ),
+        Err(Refused::Package(p)) => {
+            return Ok(json!({"id": kind.id(), "next": "package", "package": p,
+                             "status": status_of(kind).await})
+            .to_string())
+        }
         Err(r) => return Err(refused(kind, r)),
     };
     apply_tray().await;
-    Ok(done(kind, next))
+    Ok(done(kind, next).await)
 }
 
-/// Phosh's tile from the package, through PackageKit, then switched on in Phosh's settings.
+/// A PackageKit install is under way: one at a time.
+static INSTALLING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Phosh's tile from the package, through PackageKit, then switched on in Phosh's settings. Only where Phosh is.
 pub async fn install_package(kind: Kind) -> Result<String, String> {
-    packagekit_install(kind.package())
-        .await
-        .map_err(|e| format!("{e}; {}", refused(kind, Refused::Package(kind.package()))))?;
+    use std::sync::atomic::Ordering;
+    let here = status_of(kind).await["here"].as_bool().unwrap_or(false);
+    if !here {
+        return Err(format!(
+            "{} is for Phosh, and there is no Phosh here",
+            kind.package()
+        ));
+    }
+    if INSTALLING.swap(true, Ordering::SeqCst) {
+        return Err("a package is being installed already".into());
+    }
+    let result = packagekit_install(kind.package()).await;
+    INSTALLING.store(false, Ordering::SeqCst);
+    result.map_err(|e| format!("{e}; {}", refused(kind, Refused::Package(kind.package()))))?;
     let env = Env::from_process().ok_or("no home folder")?;
     let next = tokio::task::spawn_blocking(move || integ::install(&env, kind, true))
         .await
         .map_err(|e| e.to_string())?
         .map_err(|r| refused(kind, r))?;
-    Ok(done(kind, next))
+    Ok(done(kind, next).await)
 }
 
 pub async fn remove(id: &str) -> Result<String, String> {
@@ -145,7 +185,7 @@ pub async fn remove(id: &str) -> Result<String, String> {
         .map_err(|e| e.to_string())?
         .map_err(|r| refused(kind, r))?;
     apply_tray().await;
-    Ok(done(kind, next))
+    Ok(done(kind, next).await)
 }
 
 /// Brings the person's copies up to this Luch's (at the start: Luch may have been updated); returns the ids updated
@@ -257,12 +297,39 @@ async fn packagekit_install(name: &str) -> Result<(), String> {
         .await
         .map_err(|e| format!("no system bus: {e}"))?;
     let found = transaction(&sys, "Resolve", &(NOT_INSTALLED, vec![name])).await?;
-    let id = found
-        .into_iter()
-        .find(|id| id.split(';').next() == Some(name))
+    let id = pick(found, name)
         .ok_or_else(|| format!("no package {name} in this system's repositories"))?;
     transaction(&sys, "InstallPackages", &(ONLY_TRUSTED, vec![id])).await?;
     Ok(())
+}
+
+/// Of PackageKit's ids (`name;version;arch;repo`), the one of this name for this computer's architecture, else one
+/// for any (`noarch`, Debian's `all`), else the first: a 32-bit build beside a 64-bit one is not what Phosh loads.
+fn pick(ids: Vec<String>, name: &str) -> Option<String> {
+    let native: &[&str] = match std::env::consts::ARCH {
+        "x86_64" => &["x86_64", "amd64"],
+        "aarch64" => &["aarch64", "arm64"],
+        "x86" => &["i586", "i686", "i386"],
+        "arm" => &["armh", "armhf", "armv7hl"],
+        a => std::slice::from_ref(match a {
+            "riscv64" => &"riscv64",
+            "loongarch64" => &"loongarch64",
+            _ => &"",
+        }),
+    };
+    let ours: Vec<String> = ids
+        .into_iter()
+        .filter(|id| id.split(';').next() == Some(name))
+        .collect();
+    let arch = |id: &String| id.split(';').nth(2).unwrap_or_default().to_string();
+    ours.iter()
+        .find(|id| native.contains(&arch(id).as_str()))
+        .or_else(|| {
+            ours.iter()
+                .find(|id| matches!(arch(id).as_str(), "noarch" | "all"))
+        })
+        .or(ours.first())
+        .cloned()
 }
 
 #[cfg(test)]
@@ -283,5 +350,23 @@ mod tests {
         assert_eq!(names, ["Hall", "Kitchen"]);
         assert_eq!(tvs[1].id, "cast:4");
         assert!(screen_tvs("not json").is_empty());
+    }
+
+    #[test]
+    fn packagekit_gives_the_package_for_this_computer() {
+        let native = match std::env::consts::ARCH {
+            "aarch64" => "aarch64",
+            _ => "x86_64",
+        };
+        let ids = vec![
+            "luch-phosh-debuginfo;0.7.0;x86_64;sisyphus".to_string(),
+            "luch-phosh;0.7.0;i586;sisyphus".into(),
+            format!("luch-phosh;0.7.0;{native};sisyphus"),
+        ];
+        assert_eq!(
+            pick(ids, "luch-phosh"),
+            Some(format!("luch-phosh;0.7.0;{native};sisyphus"))
+        );
+        assert_eq!(pick(vec!["other;1;x86_64;r".into()], "luch-phosh"), None);
     }
 }

@@ -49,7 +49,7 @@ impl Draw<'_> {
                     if widgets::icon_button(ui, icon::GEAR, &self.texts.t("settings")).clicked() {
                         self.view.settings = true;
                         self.out.push(crate::messages::Command::LoadReceiving);
-                        self.out.push(crate::messages::Command::LoadDesktop);
+                        self.out.extend(self.model.load_desktop());
                     }
                 });
             }

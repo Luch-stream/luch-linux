@@ -106,7 +106,8 @@ impl Box_ {
         script(&self.root.join("bin").join(name), "exit 0");
     }
 
-    /// GNOME Shell and its `gnome-extensions`; `knows` once the running shell has loaded the extension.
+    /// GNOME Shell and its `gnome-extensions`; `knows` once the running shell has loaded the extension. It speaks
+    /// Russian unless asked in the C locale, as a person's session does.
     fn gnome(&self) {
         self.program("gnome-shell");
         let s = self.state().display().to_string();
@@ -118,7 +119,9 @@ echo "$*" >>$S/gnome.log
 case $1 in
 info) [ -f $S/known ] || {{ echo "Extension “$2” doesn't exist" >&2; exit 2; }}
     echo "$2"; echo "  Version: $(cat $S/running)"
-    if [ -f $S/on ]; then echo "  Enabled: Yes"; echo "  State: ACTIVE"; else echo "  Enabled: No"; echo "  State: INACTIVE"; fi ;;
+    if [ "$LC_ALL" != C ] || [ -n "$LANGUAGE" ]; then
+        if [ -f $S/on ]; then echo "  Включено: Да"; echo "  Состояние: ACTIVE"; else echo "  Включено: Нет"; fi
+    elif [ -f $S/on ]; then echo "  Enabled: Yes"; echo "  State: ACTIVE"; else echo "  Enabled: No"; echo "  State: INACTIVE"; fi ;;
 enable) [ -f $S/known ] || exit 2; touch $S/on ;;
 disable) [ -f $S/known ] || exit 2; rm -f $S/on ;;
 uninstall) [ -f $S/known ] || exit 2; rm -f $S/on; rm -rf "$XDG_DATA_HOME/gnome-shell/extensions/$2" ;;
@@ -359,14 +362,18 @@ fn a_system_package_is_never_installed_over() {
     assert_eq!(s.installed, Where::System);
     assert!(!s.user_copy && s.version == "0.6.9");
     assert_eq!(
-        install(&b.env, Kind::Gnome, true),
+        install(&b.env, Kind::Gnome, false),
         Err(Refused::System("gnome-shell-extension-luch"))
     );
+    // Asked to switch it on: switched on (here the shell does not know it yet), never copied.
+    assert_eq!(install(&b.env, Kind::Gnome, true), Ok(Next::Relogin));
     assert!(!b.user("gnome-shell/extensions").exists());
     assert_eq!(
-        install(&b.env, Kind::Plasma, true),
+        install(&b.env, Kind::Plasma, false),
         Err(Refused::System("plasma-applet-luch"))
     );
+    assert_eq!(install(&b.env, Kind::Plasma, true), Ok(Next::AddWidget));
+    assert!(!b.user("plasma").exists());
     assert_eq!(b.log("kpackage.log"), "");
 
     // A copy of the person's own from before the package: told apart, kept up to date, and removable.
@@ -382,7 +389,8 @@ fn a_system_package_is_never_installed_over() {
 
 #[test]
 fn plasma_installs_with_its_own_tool_and_counts_as_on_in_a_panel_or_the_tray() {
-    let b = Box_::new();
+    let mut b = Box_::new();
+    b.env.desktop = "KDE".into();
     b.plasma();
     let s = b.status(Kind::Plasma);
     assert!(s.here && s.installed == Where::Nowhere);
@@ -411,11 +419,17 @@ fn plasma_installs_with_its_own_tool_and_counts_as_on_in_a_panel_or_the_tray() {
     );
     assert_eq!(b.status(Kind::Plasma).enabled, Some(true));
     assert!(panel_has_luch(&b.env));
+    assert!(panel_has_luch_in(&b.env, &all(&b.env)));
     write(
         &layout,
         "[Containments][2][Applets][5]\nplugin=toxblh.luch.panel\n",
     );
     assert!(panel_has_luch(&b.env));
+    // The same person in another session: Plasma's panel is not there.
+    b.env.desktop = "GNOME".into();
+    assert!(!panel_has_luch(&b.env));
+    assert!(!panel_has_luch_in(&b.env, &all(&b.env)));
+    b.env.desktop = "KDE".into();
     assert_eq!(install(&b.env, Kind::Plasma, true), Ok(Next::Nothing));
 
     let shipped = b.env.shipped.clone().unwrap();
@@ -693,4 +707,150 @@ fn kinds_by_their_names() {
         assert_eq!(Kind::parse(k.id()), Some(k));
     }
     assert_eq!(Kind::parse("kde"), None);
+}
+
+#[test]
+fn gnome_is_asked_in_the_c_locale_whatever_the_persons_language() {
+    let mut b = Box_::new();
+    b.env.desktop = "GNOME".into();
+    b.gnome();
+    b.shell_knows("0.7.0");
+    install(&b.env, Kind::Gnome, true).unwrap();
+    // The fake speaks Russian unless LC_ALL=C and no LANGUAGE, as the tests' own process may not be in the C
+    // locale: read in Russian it would say off.
+    let s = b.status(Kind::Gnome);
+    assert_eq!(s.enabled, Some(true));
+    assert!(!s.relogin);
+}
+
+#[test]
+fn a_system_copy_is_switched_on_not_copied() {
+    let mut b = Box_::new();
+    b.env.desktop = "GNOME".into();
+    b.gnome();
+    b.shell_knows("0.6.9");
+    write(
+        &b.root
+            .join("usr/share/gnome-shell/extensions")
+            .join(GNOME_UUID)
+            .join("metadata.json"),
+        r#"{"version-name": "0.6.9"}"#,
+    );
+    let s = b.status(Kind::Gnome);
+    assert!(s.installed == Where::System && s.enabled == Some(false));
+    assert_eq!(install(&b.env, Kind::Gnome, true), Ok(Next::Nothing));
+    assert!(b.log("gnome.log").contains("enable luch@toxblh.github.io"));
+    assert!(!b.user("gnome-shell/extensions").exists());
+    assert_eq!(b.status(Kind::Gnome).enabled, Some(true));
+    assert!(panel_has_luch(&b.env));
+    // Budgie calls itself GNOME too, and has no GNOME Shell's panel.
+    b.env.desktop = "Budgie:GNOME".into();
+    assert!(!panel_has_luch(&b.env));
+}
+
+#[test]
+fn copies_of_the_persons_own_and_links_are_not_updated_by_themselves() {
+    let b = Box_::new();
+    b.program("nautilus");
+    b.program("plasmashell");
+    let shipped = b.env.shipped.clone().unwrap();
+    // A copy put there by hand, of the same version: the person's.
+    let widget = b.user("plasma/plasmoids/toxblh.luch.panel");
+    write(
+        &widget.join("metadata.json"),
+        r#"{"KPlugin": {"Version": "1.2"}}"#,
+    );
+    write(&b.user("nautilus-python/extensions/luch.py"), "# mine\n");
+    assert!(b.status(Kind::Plasma).update && b.status(Kind::Nautilus).update);
+    assert!(update_installed(&b.env).is_empty());
+    // Installed by Luch: kept up to date from then on.
+    install(&b.env, Kind::Nautilus, true).unwrap();
+    write(&shipped.join("nautilus/luch.py"), "# newer\n");
+    assert_eq!(
+        update_installed(&b.env),
+        [(Kind::Nautilus, Ok(Next::RestartFiles))]
+    );
+    remove(&b.env, Kind::Nautilus).unwrap();
+    assert!(!marked(&b.env, Kind::Nautilus));
+    // A developer's link to a checkout.
+    #[cfg(unix)]
+    {
+        let gnome = b.user("gnome-shell/extensions");
+        fs::create_dir_all(&gnome).unwrap();
+        let checkout = b.root.join("checkout");
+        write(
+            &checkout.join("metadata.json"),
+            r#"{"version-name": "0.1"}"#,
+        );
+        std::os::unix::fs::symlink(&checkout, gnome.join(GNOME_UUID)).unwrap();
+        b.program("gnome-shell");
+        assert!(b.status(Kind::Gnome).update);
+        assert!(update_installed(&b.env).is_empty());
+        assert!(checkout.join("metadata.json").exists());
+    }
+}
+
+#[test]
+fn a_copy_is_made_outside_the_folders_the_desktops_read() {
+    let mut b = Box_::new();
+    b.env.desktop = "GNOME".into();
+    b.gnome();
+    b.shell_knows("0.7.0");
+    install(&b.env, Kind::Gnome, false).unwrap();
+    let shipped = b.env.shipped.clone().unwrap();
+    write(
+        &shipped
+            .join("gnome-shell")
+            .join(GNOME_UUID)
+            .join("extension.js"),
+        "// newer\n",
+    );
+    install(&b.env, Kind::Gnome, false).unwrap();
+    let names: Vec<String> = fs::read_dir(b.user("gnome-shell/extensions"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, [GNOME_UUID]);
+    assert!(!b.user("luch/staging").exists());
+}
+
+#[test]
+fn exec_lines_quote_a_path_as_the_desktop_entry_spec_says() {
+    assert_eq!(
+        exec_arg("/home/a/.local/bin/luchctl"),
+        "/home/a/.local/bin/luchctl"
+    );
+    assert_eq!(
+        exec_arg("/home/a b/bin/luchctl"),
+        r#""/home/a b/bin/luchctl""#
+    );
+    assert_eq!(exec_arg(r#"/x/$y"z"#), r#""/x/\\$y\\"z""#);
+    assert_eq!(exec_arg("/x/100%"), r#""/x/100%%""#);
+    let text = with_luchctl(SHOW_MENU, Some(Path::new("/home/a b/bin")));
+    assert!(
+        text.contains("\nExec=\"/home/a b/bin/luchctl\" --pick cast %F\n"),
+        "{text}"
+    );
+    assert!(cargo_target(Path::new("/src/luch/target/debug")));
+    assert!(!cargo_target(Path::new("/home/a/.local/bin")));
+}
+
+#[test]
+fn versions_compare_by_their_numbers() {
+    assert!(newer("0.7.10", "0.7.9"));
+    assert!(!newer("0.7.0", "0.7.0"));
+    assert!(!newer("1.2", ""));
+    assert!(!newer("0.6", "0.7.0"));
+}
+
+#[test]
+fn gsettings_escapes_are_read_and_written() {
+    assert_eq!(
+        parse_strv(r"['a\nb', 'tab\there', 'é']"),
+        Some(vec!["a\nb".into(), "tab\there".into(), "é".into()])
+    );
+    assert_eq!(parse_strv(r"['\q']"), None);
+    assert_eq!(parse_strv(r"['\u00']"), None);
+    let items = vec!["line\nbreak".to_string(), "back\\slash".into()];
+    assert_eq!(parse_strv(&format_strv(&items)), Some(items));
 }

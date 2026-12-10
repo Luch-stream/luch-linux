@@ -74,6 +74,8 @@ pub struct Model {
     pub integrating: Option<(String, bool)>,
     /// How the last install or removal ended: what to do next (`next`), or why it failed.
     pub integrated: Option<(String, Result<String, String>)>,
+    /// `IntegrationsChanged` for the one being installed, come before luchd's answer to the install.
+    pub changed_early: Option<(String, String)>,
     pub web_url: Option<String>,
     pub browsers: Vec<Browser>,
     pub direct: Option<Status>,
@@ -128,7 +130,7 @@ impl Model {
             Event::OpenReport(report, name) => self.open_report(report, name),
             Event::Picked(_, Pick::Report, files) => self.attach(files),
             Event::Receiving(on) => self.receiving = on,
-            Event::Desktop(desktop) => self.desktop = Some(desktop),
+            Event::Desktop(desktop) => self.desktop_loaded(desktop),
             Event::Integrated(id, answer) => self.integrated(id, answer),
             Event::IntegrationChanged(id, error) => self.integration_changed(id, error),
             Event::Web(url, browsers) => {

@@ -20,6 +20,10 @@ BuildRequires: meson libgtk+3-devel libjson-glib-devel glib2-devel libgio-devel
 Requires: avahi-daemon
 Requires: gst-plugins-base1.0 gst-plugins-good1.0 gst-plugins-bad1.0
 Requires: pipewire
+# Those copies are data for the window to copy into a home, not run from there: no Python or desktop dependencies of
+# the core package from them, and nothing provided by them.
+%add_findreq_skiplist %_datadir/luch/integrations/*
+%add_findprov_skiplist %_datadir/luch/integrations/*
 
 %description
 Luch mirrors a Linux screen to an Android TV or a projector with game-streaming
