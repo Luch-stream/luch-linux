@@ -1422,7 +1422,7 @@ mod cast_mirroring {
 async fn tvs_play_through_the_dbus_api() {
     use zbus::Connection;
     // No Wi-Fi Direct sightings from another test in this list.
-    let _seen = crate::p2p::sightings::TEST_LOCK.lock().await;
+    let _seen = crate::p2p::sightings::isolated().await;
     let Ok(client) = Connection::session().await else {
         eprintln!("no session bus: skipped");
         return;
@@ -2208,7 +2208,7 @@ mod speakers {
     #[tokio::test]
     async fn a_cast_group_and_a_dlna_speaker_play_this_computers_sound() {
         use zbus::Connection;
-        let _seen = crate::p2p::sightings::TEST_LOCK.lock().await;
+        let _seen = crate::p2p::sightings::isolated().await;
         let Ok(client) = Connection::session().await else {
             eprintln!("no session bus: skipped");
             return;
@@ -2353,7 +2353,7 @@ mod speakers {
     #[tokio::test]
     async fn a_speaker_without_cast_streaming_takes_the_live_stream() {
         use zbus::Connection;
-        let _seen = crate::p2p::sightings::TEST_LOCK.lock().await;
+        let _seen = crate::p2p::sightings::isolated().await;
         let Ok(client) = Connection::session().await else {
             eprintln!("no session bus: skipped");
             return;
@@ -2473,7 +2473,7 @@ mod speakers {
     /// and the receiver app is closed on a connection of its own, as luch-win does.
     #[tokio::test]
     async fn a_speaker_stopped_while_its_load_hangs_is_let_go_and_closed() {
-        let _seen = crate::p2p::sightings::TEST_LOCK.lock().await;
+        let _seen = crate::p2p::sightings::isolated().await;
         let cast = FakeCast::start(600.0).await;
         cast.tv.lock().unwrap().load_takes = Duration::from_secs(60);
         let tvs = Tvs::new();
@@ -2528,7 +2528,7 @@ mod speakers {
     #[tokio::test]
     async fn a_speaker_that_fails_while_it_plays_is_closed_and_the_person_told() {
         use futures_util::StreamExt;
-        let _seen = crate::p2p::sightings::TEST_LOCK.lock().await;
+        let _seen = crate::p2p::sightings::isolated().await;
         let cast = FakeCast::start(600.0).await;
         let tvs = Tvs::new();
         tvs.saw(cast_speaker(
@@ -2614,7 +2614,7 @@ mod speakers {
     #[tokio::test]
     async fn a_dlna_speaker_that_fails_while_it_plays_is_told() {
         use futures_util::StreamExt;
-        let _seen = crate::p2p::sightings::TEST_LOCK.lock().await;
+        let _seen = crate::p2p::sightings::isolated().await;
         let dlna = FakeRenderer::start(600.0).await;
         dlna.av.lock().unwrap().sink = "http-get:*:audio/x-wav:*".into();
         let http = reqwest::Client::new();
@@ -2677,7 +2677,7 @@ fn cast_named(at: &str, port: u16, id: &str, name: &str) -> Device {
 async fn the_show_moves_to_another_tv_through_the_dbus_api() {
     use futures_util::StreamExt;
     use zbus::Connection;
-    let _seen = crate::p2p::sightings::TEST_LOCK.lock().await;
+    let _seen = crate::p2p::sightings::isolated().await;
     let Ok(client) = Connection::session().await else {
         eprintln!("no session bus: skipped");
         return;

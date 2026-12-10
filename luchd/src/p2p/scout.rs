@@ -382,7 +382,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn an_open_picker_gets_the_schedule_s_bursts_and_closing_it_stops_the_one_running() {
-        let _seen = sightings::TEST_LOCK.lock().await;
+        let _seen = sightings::isolated().await;
         let (s, radio, found) = rig(Arc::default());
         tokio::time::sleep(Duration::from_secs(5)).await;
         assert!(
@@ -418,7 +418,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn no_burst_while_showing_and_an_asked_for_search_cuts_the_running_one_short() {
-        let _seen = sightings::TEST_LOCK.lock().await;
+        let _seen = sightings::isolated().await;
         let busy = Arc::new(AtomicBool::new(true));
         let (s, radio, _) = rig(busy.clone());
         s.open("find");
@@ -466,7 +466,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_connection_being_made_ends_the_burst_and_keeps_the_radio_until_it_is_made() {
-        let _seen = sightings::TEST_LOCK.lock().await;
+        let _seen = sightings::isolated().await;
         let (s, radio, _) = rig(Arc::default());
         s.open(":1.7");
         tokio::time::sleep(Duration::from_secs(2)).await;

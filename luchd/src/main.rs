@@ -9300,7 +9300,7 @@ mod tests {
         use crate::tv::wfd::{fake_sink, tests::profile, tests::SAMSUNG as SAMSUNG_M3};
         use serde_json::Value;
         let _radio = pt::radio().await;
-        let _seen = p2p::sightings::TEST_LOCK.lock().await;
+        // The rig keeps the sightings its own (p2p::sightings::isolated).
         let Some((r, radio)) = st::rig_on(76).await else {
             return;
         };
@@ -11014,7 +11014,7 @@ mod tests {
     async fn a_second_screen_over_miracast_is_the_sinks_size() {
         use crate::tv::wfd::{fake_sink, mice, tests as wt};
         use ashpd::desktop::screencast::SourceType;
-        let _seen = crate::p2p::sightings::TEST_LOCK.lock().await;
+        let _seen = crate::p2p::sightings::isolated().await;
         let Ok(client) = zbus::Connection::session().await else {
             return eprintln!("no session bus: skipped");
         };
