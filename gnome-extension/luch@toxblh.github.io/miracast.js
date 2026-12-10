@@ -9,11 +9,12 @@ export function canSearch(wifiDirect) {
 }
 
 /**
- * The search's line: "Searching…" while a burst or an asked-for search runs, else the button's words. `search` is
- * WifiDirect's `search`, `finding` whether a Find climb with Miracast in it runs now.
+ * The search's line: "Searching…" while a search the person asked for runs (`finding`: a Find climb), else the
+ * button's words. luchd's own short bursts (WifiDirect's `search`) leave the button as it is: a full search asked for
+ * cuts them short, and the menu does not follow their state while open.
  */
-export function searchLabel(search, finding, T) {
-    return search?.state === 'searching' || finding ? T.miracastSearching : T.miracastSearch;
+export function searchLabel(finding, T) {
+    return finding ? T.miracastSearching : T.miracastSearch;
 }
 
 /** The rows that are screens, and apart the ones that only may be (in their order). */

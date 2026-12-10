@@ -608,10 +608,10 @@ fn strict() -> Peer {
     }
 }
 
-fn heard() -> (
-    Arc<Mutex<Vec<(String, bool)>>>,
-    impl Fn(&Sink) + Send + Sync,
-) {
+/// What a search said it heard: each TV's name and whether it was only a possible screen.
+type Said = Arc<Mutex<Vec<(String, bool)>>>;
+
+fn heard() -> (Said, impl Fn(&Sink) + Send + Sync) {
     let v = Arc::new(Mutex::new(Vec::new()));
     let w = v.clone();
     (v, move |s: &Sink| {
@@ -753,7 +753,7 @@ async fn wpa_supplicant_s_search_carries_our_ie_searches_socially_and_listens_on
     let find = calls
         .iter()
         .position(|c| c == "find 1s social")
-        .expect("{calls:?}");
+        .unwrap_or_else(|| panic!("{calls:?}"));
     assert!(listen < find);
     // The first burst and asked-for searches scan every channel first: no type given.
     p.find(Duration::from_millis(100)).await.unwrap();

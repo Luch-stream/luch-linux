@@ -676,7 +676,7 @@ pub(crate) mod tests {
         );
         // Never in the automatic climb: a direct connection takes the computer off its network. Nor a full
         // Miracast search: those TVs are the background search's, in short bursts while a picker is open (a
-        // client's climb holds it open: p2p/scout.rs, `a_client_s_climb_holds_the_picker_open`).
+        // client's climb holds it open: `Finder::start` with `who`, through `Scout::holding`, p2p/scout.rs's tests).
         assert!(!Ladder::new("auto")
             .unwrap()
             .rungs()

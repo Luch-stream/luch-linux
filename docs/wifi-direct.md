@@ -131,6 +131,8 @@ Wi-Fi network's channel. So luchd searches only while a person is choosing a scr
 | 5 minutes with nothing done in it | none, until the person does something (opens it again, `Find`, "Search Miracast screens") |
 | The last picker closes | `StopFind` at once |
 | This computer shows something (any way), has a direct connection or a Miracast group | none |
+| A Miracast TV being connected to | the burst running ends at once (its `StopFind` would break the negotiation), none until the group is up |
+| "Search Miracast screens" (`Find("miracast")`) | a full search now, the burst running ended for it; it counts as one of the schedule's |
 | `MiracastSearch` off | none (asked-for searches still run) |
 
 One search per burst: never restarted while it runs (a restart is a new full scan). Peers come by signals

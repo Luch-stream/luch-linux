@@ -142,8 +142,23 @@ impl Scout {
             i.holders.insert(who.to_string());
             i.sc.open(now);
         }
+        // What was heard stays listed while someone chooses (not past the search: Off(Idle) lets it go).
         sightings::hold(true);
         self.wake.notify_one();
+    }
+
+    /// Ends the burst running now, if any (its radio is let go when it has stopped).
+    fn cut(&self) {
+        if let Some(s) = self.inner.lock().unwrap().stop.take() {
+            let _ = s.send(true);
+        }
+    }
+
+    /// The radio for a connection being made to a Miracast TV: the burst running ends at once, and none starts until
+    /// the guard goes (by then the group is up, and this computer busy).
+    pub async fn quiet(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.cut();
+        self.radio_lock.lock().await
     }
 
     /// A picker closed, or its caller left the bus. The last one ends the burst running at once.
@@ -169,7 +184,14 @@ impl Scout {
     /// The person did something in a picker (`Mirror`, `Cast`, a search): it is not idle.
     pub fn touch(&self) {
         let now = self.now();
-        self.inner.lock().unwrap().sc.touch(now);
+        let open = {
+            let mut i = self.inner.lock().unwrap();
+            i.sc.touch(now);
+            i.sc.is_open()
+        };
+        if open {
+            sightings::hold(true);
+        }
         self.wake.notify_one();
     }
 
@@ -192,9 +214,11 @@ impl Scout {
         v
     }
 
-    /// A search the person asked for (`Find("miracast")`): after the burst running, if any, a full one of
-    /// `within`; it counts as one of the schedule's.
+    /// A search the person asked for (`Find("miracast")`): a full one of `within` now, the burst running (if any)
+    /// ended for it; it counts as one of the schedule's.
     pub async fn search_now(&self, within: Duration) -> Result<Vec<Sink>, String> {
+        // The person's search waits for nobody: the burst running (if any) ends here.
+        self.cut();
         let _radio = self.radio_lock.lock().await;
         let now = self.now();
         let (tx, rx) = watch::channel(false);
@@ -230,7 +254,7 @@ impl Scout {
                 .sc
                 .next(self.now(), enabled, busy);
             match next {
-                Next::Search(within, how) => self.burst(within, how).await,
+                Next::Search(..) => self.burst().await,
                 Next::Wait(d) => {
                     self.set("waiting", Some(Instant::now() + d));
                     tokio::select! {
@@ -240,6 +264,9 @@ impl Scout {
                 }
                 Next::Off(why) => {
                     self.set(why.as_str(), None);
+                    if why == Off::Idle {
+                        sightings::hold(false);
+                    }
                     // Busy and off change without a word to us: asked again now and then.
                     tokio::select! {
                         _ = tokio::time::sleep(CHECK_BUSY), if matches!(why, Off::Busy | Off::Disabled) => {}
@@ -250,20 +277,23 @@ impl Scout {
         }
     }
 
-    async fn burst(self: &Arc<Self>, within: Duration, how: Discovery) {
+    async fn burst(self: &Arc<Self>) {
         let _radio = self.radio_lock.lock().await;
+        // Asked again with the radio ours: while waiting for it a search the person asked for may have run (then the
+        // next is later and shorter), a connection been made, or the picker closed.
+        let (enabled, busy) = ((self.enabled)(), (self.busy)().await);
         let (tx, rx) = watch::channel(false);
-        {
+        let (within, how) = {
             let mut i = self.inner.lock().unwrap();
-            // Closed while waiting for the radio: nothing to do.
-            if !i.sc.is_open() {
-                return;
-            }
             let now = self.now();
+            let Next::Search(within, how) = i.sc.next(now, enabled, busy) else {
+                return;
+            };
             i.sc.started(now);
             i.stop = Some(tx.clone());
             (i.state, i.next) = ("searching", None);
-        }
+            (within, how)
+        };
         // This computer starting to show something, or the setting going off, ends the burst too.
         let watch = {
             let (me, tx) = (self.clone(), tx.clone());
@@ -387,7 +417,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn no_burst_while_showing_and_an_asked_for_search_waits_for_the_running_one() {
+    async fn no_burst_while_showing_and_an_asked_for_search_cuts_the_running_one_short() {
         let _seen = sightings::TEST_LOCK.lock().await;
         let busy = Arc::new(AtomicBool::new(true));
         let (s, radio, _) = rig(busy.clone());
@@ -397,14 +427,27 @@ mod tests {
         assert_eq!(s.status()["state"], "busy");
         busy.store(false, Ordering::SeqCst);
         tokio::time::sleep(Duration::from_secs(3)).await;
-        // The first burst runs (12 s); a search asked for 2 s into it waits for it, then runs in full.
+        // The first burst runs (12 s); a search asked for 2 s into it ends it there and runs in full at once.
         let got = s.search_now(Duration::from_secs(10)).await.unwrap();
         assert_eq!(got.len(), 1);
         let b = radio.starts.lock().unwrap().clone();
         assert_eq!(b.len(), 2, "{b:?}");
         assert_eq!((b[0].1, b[0].2), (12, Discovery::Full));
         assert_eq!((b[1].1, b[1].2), (10, Discovery::Full));
-        assert!(b[1].0 >= b[0].0 + 12, "one search at a time: {b:?}");
+        assert!(
+            b[1].0 <= b[0].0 + 4,
+            "the person's search waits for nobody: {b:?}"
+        );
+        assert!(
+            radio.ran.lock().unwrap()[0] <= 3,
+            "the running one was cut short"
+        );
+        // It counts as the schedule's: the next is a short one 42 s after it, no full one again.
+        tokio::time::sleep(Duration::from_secs(45)).await;
+        let b = radio.starts.lock().unwrap().clone();
+        assert_eq!(b.len(), 3, "{b:?}");
+        assert_eq!((b[2].1, b[2].2), (8, Discovery::Social));
+        assert!(b[2].0 >= b[1].0 + 42, "{b:?}");
         // Showing starts in the middle of a burst: it ends within a second or two, and none follows.
         while s.status()["state"] != "searching" {
             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -419,5 +462,26 @@ mod tests {
         s.holding("find", tokio::time::sleep(Duration::from_secs(1)))
             .await;
         assert_eq!(s.status()["pickers"], 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_being_made_ends_the_burst_and_keeps_the_radio_until_it_is_made() {
+        let _seen = sightings::TEST_LOCK.lock().await;
+        let (s, radio, _) = rig(Arc::default());
+        s.open(":1.7");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(s.status()["state"], "searching");
+        let quiet = s.quiet().await;
+        // Ended at once, not at the next busy check.
+        assert_eq!(*radio.ran.lock().unwrap(), vec![2]);
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        assert_eq!(
+            radio.starts.lock().unwrap().len(),
+            1,
+            "no burst while the radio is held"
+        );
+        drop(quiet);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(radio.starts.lock().unwrap().len(), 2);
     }
 }

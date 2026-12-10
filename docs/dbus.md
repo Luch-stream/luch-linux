@@ -206,7 +206,9 @@ Direct by itself, in bursts, so that TVs with screen mirroring open show up with
 again, a `Find`, a `Mirror` or `Cast` from it). Never while this computer shows something (any way), holds a direct
 connection or a Miracast group, and never with `MiracastSearch` off. The last picker closing stops a burst at once.
 Each caller on the bus counts once however often it says `true`; a caller that leaves the bus counts as closed. A TV
-found during an open picker stays listed until the last picker closes. Returns at once.
+found during an open picker stays listed until the last picker closes, or until the search stops for a picker left
+idle (5 minutes with nothing done in it); then what was heard is forgotten 5 minutes after it was last heard, as
+always. Returns at once.
 
 ### `FindStatus() → s`
 

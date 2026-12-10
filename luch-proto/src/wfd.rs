@@ -120,7 +120,10 @@ fn from_vendor_ies(b: &[u8]) -> Option<Vec<u8>> {
     let mut i = 0;
     let mut any = false;
     while let Some(&[id, len]) = b.get(i..i + 2) {
-        let body = b.get(i + 2..i + 2 + len as usize)?;
+        // A truncated element ends the run; what came before it stands (as `elements` reads it).
+        let Some(body) = b.get(i + 2..i + 2 + len as usize) else {
+            break;
+        };
         if id == 0xdd && body.len() >= 4 && body[..4] == WFA_WFD {
             out.extend_from_slice(&body[4..]);
             any = true;
@@ -162,7 +165,8 @@ pub fn parse(b: &[u8]) -> Option<Info> {
         }
     }
     // wpa_cli's `wfd_dev_info=`: the body without its header (not a header with its body cut off).
-    if info.is_none() && b.len() == 6 && b[..3] != [DEVICE_INFO, 0, 6] {
+    // A vendor element's own header (`dd..`) is none: 0xdd would set the bitmap's reserved bits.
+    if info.is_none() && b.len() == 6 && b[..3] != [DEVICE_INFO, 0, 6] && b[0] != 0xdd {
         info = Some(device_info(b));
     }
     let mut info = info?;
@@ -708,5 +712,14 @@ mod tests {
         );
         assert_eq!(listing(None, None, "Office", "EPSON"), Listing::No);
         assert_eq!(listing(None, None, "Printer", "Acme"), Listing::No);
+    }
+
+    #[test]
+    fn a_vendor_header_alone_is_no_ie_and_a_truncated_element_after_one_keeps_it() {
+        assert_eq!(parse(&hex("dd04506f9a09")), None);
+        let mut run = hex("dd0d506f9a0a00000601111c440032");
+        run.extend(hex("dd10506f9a09")); // says 16 bytes, has 4
+        let i = parse(&run).expect("the WFD IE before the cut");
+        assert_eq!(i.rtsp_port, 7236);
     }
 }

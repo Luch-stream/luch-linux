@@ -11,11 +11,9 @@ test('the search is offered where this computer can search, whatever the list ho
     assert.equal(canSearch(undefined), false); // an older luchd
 });
 
-test('it says when luchd searches, by itself or asked', () => {
-    assert.equal(searchLabel({state: 'searching'}, false, T), T.miracastSearching);
-    assert.equal(searchLabel({state: 'waiting', next_s: 30}, true, T), T.miracastSearching);
-    assert.equal(searchLabel({state: 'idle'}, false, T), T.miracastSearch);
-    assert.equal(searchLabel(null, false, T), T.miracastSearch);
+test('it says when a search the person asked for runs; luchd\'s own bursts leave the button to click', () => {
+    assert.equal(searchLabel(true, T), T.miracastSearching);
+    assert.equal(searchLabel(false, T), T.miracastSearch);
 });
 
 test('a possible screen is listed apart, the rest keep their order', () => {

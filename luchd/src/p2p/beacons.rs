@@ -95,7 +95,7 @@ fn attr(kind: u16, body: &[u8]) -> Vec<u8> {
     let mut v = ((4 + body.len()) as u16).to_ne_bytes().to_vec();
     v.extend(kind.to_ne_bytes());
     v.extend(body);
-    while v.len() % 4 != 0 {
+    while !v.len().is_multiple_of(4) {
         v.push(0);
     }
     v
@@ -116,7 +116,10 @@ fn request(family: u16, flags: u16, seq: u32, cmd: u8, body: &[u8]) -> Vec<u8> {
 
 /// The messages in what one read gave: (type, the generic payload's attributes), and whether the dump is done.
 /// Err for a netlink error.
-fn messages(buf: &[u8]) -> Result<(Vec<(u16, &[u8])>, bool), String> {
+/// Each message's type and body, and whether the dump ended (NLMSG_DONE).
+type Messages<'a> = (Vec<(u16, &'a [u8])>, bool);
+
+fn messages(buf: &[u8]) -> Result<Messages<'_>, String> {
     let (mut out, mut done, mut i) = (Vec::new(), false, 0);
     while let Some(h) = buf.get(i..i + 16) {
         let len = u32::from_ne_bytes([h[0], h[1], h[2], h[3]]) as usize;
@@ -298,7 +301,10 @@ mod tests {
 
     /// A GET_SCAN reply as the kernel sends it: one message per BSS (generic header, the interface, the BSS nested),
     /// then DONE.
-    fn dump(bsss: &[(&[u8; 6], u32, i32, &[u8], u32)]) -> Vec<u8> {
+    /// A BSS for `dump`: its address, frequency, signal (mBm), IEs and age (ms).
+    type Heard<'a> = (&'a [u8; 6], u32, i32, &'a [u8], u32);
+
+    fn dump(bsss: &[Heard]) -> Vec<u8> {
         let mut out = Vec::new();
         for (bssid, freq, mbm, ies, ago) in bsss {
             let mut nested = attr(NL80211_BSS_BSSID, &bssid[..]);

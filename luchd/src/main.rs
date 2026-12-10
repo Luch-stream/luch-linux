@@ -1728,6 +1728,9 @@ impl Luch {
         #[zbus(header)] hdr: zbus::message::Header<'_>,
     ) -> fdo::Result<String> {
         let caller = hdr.sender().map(|s| s.to_string());
+        if let Some(s) = p2p::scout::get() {
+            s.touch();
+        }
         self.cast_from(id, items, options, conn, caller).await
     }
 
@@ -3118,7 +3121,13 @@ fn start_scout(conn: &Connection, st: &Shared, tvs: &Arc<tv::Tvs>) {
         }
         p2p::sightings::note(&sinks);
         for s in &sinks {
-            for ip in s.mice.iter().flat_map(|m| &m.ips) {
+            // One row per sink, at its first IPv4 address: a link-local IPv6 one has no interface to go out on, and
+            // a second address would be a second row of the same TV.
+            for ip in s
+                .mice
+                .iter()
+                .flat_map(|m| m.ips.iter().filter(|i| i.is_ipv4()).take(1))
+            {
                 let host = &s.mice.as_ref().unwrap().host;
                 if let Some(d) = tv::wfd::mice::device(
                     &s.name,

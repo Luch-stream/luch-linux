@@ -56,6 +56,8 @@ cleanup() {
     [ -f $RUN/monitor.pid ] && kill "$(cat $RUN/monitor.pid)" 2>/dev/null
     for p in $RUN/tv*.pid; do [ -f "$p" ] && kill "$(cat "$p")" 2>/dev/null; done
     rm -rf $RUN
+    # The user the scan dump is read as (no root): made by this script, taken away with it.
+    id luchhwsim >/dev/null 2>&1 && userdel luchhwsim 2>/dev/null
     if [ -f $CONF ]; then
         rm -f $CONF
         modprobe -r mac80211_hwsim 2>/dev/null

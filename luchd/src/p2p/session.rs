@@ -149,6 +149,13 @@ pub async fn open(
             say(s);
         }
     };
+    // The background search lets the radio go for the connection (its StopFind would break the negotiation) and
+    // stays off it until the group is up; then this computer is busy and it searches no more.
+    let scout = super::scout::get();
+    let _quiet = match &scout {
+        Some(s) => Some(s.quiet().await),
+        None => None,
+    };
     let link = p2p.connect(sink, want, &step).await?;
     let group = match Group::new(p2p.clone(), link.clone(), want.rtsp_port, claim).await {
         Ok(g) => g,

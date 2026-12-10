@@ -157,6 +157,7 @@ where
         let s = read(p.clone()).await;
         note(&mut seen, p, s);
     }
+    let (mut device_ended, mut changed_ended) = (false, false);
     while !got(&seen) {
         let stopped = async {
             match stop.as_mut() {
@@ -171,8 +172,10 @@ where
             }
         };
         tokio::select! {
-            m = device.next() => {
-                let Some(Ok(m)) = m else { continue };
+            m = device.next(), if !device_ended => {
+                // The bus went away mid-search: what was heard so far, by the end of the search, without spinning.
+                let Some(m) = m else { device_ended = true; continue };
+                let Ok(m) = m else { continue };
                 let Ok(p) = m.body().deserialize::<zbus::zvariant::OwnedObjectPath>() else { continue };
                 let p = p.to_string();
                 match m.header().member().map(|m| m.to_string()).as_deref() {
@@ -186,8 +189,9 @@ where
                     _ => {}
                 }
             }
-            m = changed.next() => {
-                let Some(Ok(m)) = m else { continue };
+            m = changed.next(), if !changed_ended => {
+                let Some(m) = m else { changed_ended = true; continue };
+                let Ok(m) = m else { continue };
                 let Some(p) = m.header().path().map(|p| p.to_string()) else { continue };
                 let s = read(p.clone()).await;
                 note(&mut seen, p, s);

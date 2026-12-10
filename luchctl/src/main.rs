@@ -2166,12 +2166,7 @@ fn wifi_direct_lines(v: &serde_json::Value) -> Vec<String> {
             more.push_str(", heard by its beacon");
         }
         if let Some(m) = t["mice"].as_object() {
-            let ips: Vec<String> = m["ips"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|i| s(i))
-                .collect();
+            let ips: Vec<String> = m["ips"].as_array().into_iter().flatten().map(&s).collect();
             more.push_str(&format!(
                 ", MS-MICE {} at {}",
                 s(&m["host"]),

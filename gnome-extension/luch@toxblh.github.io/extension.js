@@ -1504,7 +1504,7 @@ class LuchToggle extends QuickMenuToggle {
 
     /** "Search Miracast screens" with what to do on the TV: a full search now (luchd searches in bursts anyway). */
     _addMiracastSearch() {
-        const label = Miracast.searchLabel(this._wifiDirect?.search, Boolean(this._finding), T);
+        const label = Miracast.searchLabel(Boolean(this._finding), T);
         this._section.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
         const item = this._section.addAction(label, () => this._proxy.FindAsync('miracast')
             .catch(e => logError(e, 'Luch: find')));
