@@ -253,11 +253,9 @@ impl Model {
         let portal = self
             .requests
             .get(id)
-            // A picked X11 monitor or window (`window:0x3a00007`) is one of them.
-            .is_some_and(|r| {
-                let base = r.source.split(':').next().unwrap_or("");
-                ["monitor", "window", "virtual"].contains(&base)
-            });
+            // A monitor or window picked on an X11 desktop (`window:0x3a00007`) is not: luchd records the X server
+            // without a dialog, and says so (`asking`) only while it waits for a click.
+            .is_some_and(|r| ["monitor", "window", "virtual"].contains(&r.source.as_str()));
         let Some(show) = self.shows.get_mut(id) else {
             return;
         };
@@ -364,6 +362,16 @@ mod tests {
         };
         m.stats("tv", asking, later(t, 10));
         assert_eq!(m.show("tv"), Some(&Show::Waiting));
+
+        // A monitor or window picked on an X11 desktop (LUCH-44) has no dialog: a slow start (software encoding) is
+        // no answer awaited, unless luchd says it asks.
+        m.start(Request {
+            source: "window:0x3a00007".into(),
+            ..request()
+        });
+        m.mirrored("tv", Ok(()), t);
+        m.stats("tv", Stats::default(), later(t, 9000));
+        assert_eq!(m.show("tv"), Some(&Show::Starting { since: Some(t) }));
     }
 
     fn tv(mirroring: bool) -> Vec<Receiver> {
