@@ -1554,49 +1554,6 @@ impl ScreenAwake {
         }
         ScreenAwake(None)
     }
-
-    /// Whether the screen is off, blanked or locked now (PROTOCOL.md 4, sender_stats' `capture` screen_off): the
-    /// screen saver's GetActive, org.freedesktop.ScreenSaver (KDE and others) or org.gnome.ScreenSaver (GNOME Shell),
-    /// on the session bus. None when neither answers within a moment.
-    async fn screen_off(&self) -> Option<bool> {
-        let conn = match &self.0 {
-            Some((c, _, _)) => c.clone(),
-            None => zbus::Connection::session().await.ok()?,
-        };
-        let path = self.0.as_ref().map(|(_, p, _)| p.clone());
-        let ask = async {
-            let mut tried: Vec<(&str, String, &str)> = Vec::new();
-            if let Some(p) = path {
-                tried.push((
-                    "org.freedesktop.ScreenSaver",
-                    p,
-                    "org.freedesktop.ScreenSaver",
-                ));
-            }
-            tried.push((
-                "org.gnome.ScreenSaver",
-                "/org/gnome/ScreenSaver".into(),
-                "org.gnome.ScreenSaver",
-            ));
-            tried.push((
-                "org.freedesktop.ScreenSaver",
-                "/org/freedesktop/ScreenSaver".into(),
-                "org.freedesktop.ScreenSaver",
-            ));
-            for (name, path, iface) in tried {
-                if let Ok(p) = zbus::Proxy::new(&conn, name, path, iface).await {
-                    if let Ok(active) = p.call::<_, _, bool>("GetActive", &()).await {
-                        return Some(active);
-                    }
-                }
-            }
-            None
-        };
-        tokio::time::timeout(Duration::from_millis(300), ask)
-            .await
-            .ok()
-            .flatten()
-    }
 }
 
 impl Drop for ScreenAwake {
@@ -1618,6 +1575,91 @@ impl Drop for ScreenAwake {
     }
 }
 
+/// Whether the screen is off, blanked or locked (PROTOCOL.md 4, sender_stats' `capture` screen_off), as the screen
+/// saver's GetActive says, asked once a second on a task of its own: org.freedesktop.ScreenSaver at the path that took
+/// luchd's inhibition (KDE and others; KDE says true only while its locker runs), then org.gnome.ScreenSaver (GNOME
+/// Shell) and org.freedesktop.ScreenSaver's usual path. Not known (None) while none answers; asked again each second.
+struct ScreenWatch {
+    /// 0 not known, 1 on, 2 off.
+    state: Arc<std::sync::atomic::AtomicU8>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl ScreenWatch {
+    fn start(awake: &ScreenAwake) -> Self {
+        let given = awake.0.as_ref().map(|(c, p, _)| (c.clone(), p.clone()));
+        let state = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let st = state.clone();
+        let task = tokio::spawn(async move {
+            let (conn, path) = match given {
+                Some((c, p)) => (c, Some(p)),
+                // The inhibition failed: a connection of its own, made once.
+                None => match zbus::Connection::session().await {
+                    Ok(c) => (c, None),
+                    Err(_) => return,
+                },
+            };
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            loop {
+                tick.tick().await;
+                let active = tokio::time::timeout(
+                    Duration::from_millis(500),
+                    screen_saver_active(&conn, path.as_deref()),
+                )
+                .await
+                .ok()
+                .flatten();
+                st.store(
+                    match active {
+                        None => 0,
+                        Some(false) => 1,
+                        Some(true) => 2,
+                    },
+                    Ordering::Relaxed,
+                );
+            }
+        });
+        ScreenWatch { state, task }
+    }
+
+    fn off(&self) -> Option<bool> {
+        match self.state.load(Ordering::Relaxed) {
+            1 => Some(false),
+            2 => Some(true),
+            _ => None,
+        }
+    }
+}
+
+impl Drop for ScreenWatch {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// The first screen saver that answers GetActive, on `conn` (`path`: where luchd's inhibition went).
+async fn screen_saver_active(conn: &zbus::Connection, path: Option<&str>) -> Option<bool> {
+    const FDO: &str = "org.freedesktop.ScreenSaver";
+    let mut tried: Vec<(&str, &str, &str)> = Vec::new();
+    if let Some(p) = path {
+        tried.push((FDO, p, FDO));
+    }
+    tried.push((
+        "org.gnome.ScreenSaver",
+        "/org/gnome/ScreenSaver",
+        "org.gnome.ScreenSaver",
+    ));
+    tried.push((FDO, "/org/freedesktop/ScreenSaver", FDO));
+    for (name, path, iface) in tried {
+        if let Ok(p) = zbus::Proxy::new(conn, name, path, iface).await {
+            if let Ok(active) = p.call::<_, _, bool>("GetActive", &()).await {
+                return Some(active);
+            }
+        }
+    }
+    None
+}
+
 /// sender_stats' `capture` (PROTOCOL.md 4, "When sound comes and no picture"): screen_off when the screen saver says
 /// the screen is off or locked (`off`), the whole screen when it says it is on and a screen is shared; nothing when
 /// not known: a shared window that is minimized or behind others cannot be told from one that is still (the portal's
@@ -1630,6 +1672,19 @@ fn capture_shows(off: Option<bool>, window: bool, audio_only: bool) -> Option<&'
         Some(false) if !window => Some(CAPTURE_SCREEN),
         _ => None,
     }
+}
+
+/// sender_stats as it goes on the wire and to D-Bus: a whole number of frames as an integer (`"fps": 60`, as luchd
+/// always sent it; luchctl, luch-gui and the GNOME extension read it so).
+fn sender_value(s: &luch_proto::msg::SenderStats) -> Value {
+    let mut v = luch_proto::msg::Message::to_value(s);
+    if let Some(f) = s
+        .fps
+        .filter(|f| f.fract() == 0.0 && *f >= 0.0 && *f < u32::MAX as f64)
+    {
+        v["fps"] = json!(f as u64);
+    }
+    v
 }
 
 /// Messages to the control-channel task.
@@ -1755,6 +1810,12 @@ impl IdrGate {
             &self.asked
         };
         counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A keyframe asked for by luchd itself (a first-frame nudge, ladder::FirstFrame): served as a receiver's request
+    /// is, not counted among them.
+    pub fn nudge(&self) {
+        self.want.store(true, Ordering::Relaxed);
     }
 
     /// Whether the encoder must make the next frame an IDR now: one is pending and the last forced one is older than
@@ -3753,6 +3814,15 @@ fn wire(
         // Encoded in the pipeline: each access unit as it comes; a keyframe asked of the encoder when the gate lets
         // one through.
         let venc = p.by_name("venc");
+        // A picture into the encoder, for the first-frame deadline (ladder::FirstFrame): measured, not assumed, as a
+        // portal's stream may send nothing (a minimized window, a still screen).
+        if let Some(pad) = venc.as_ref().and_then(|e| e.static_pad("sink")) {
+            let started = started.clone();
+            pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                started.give();
+                gst::PadProbeReturn::Remove
+            });
+        }
         let video = video.clone();
         let idr = idr.clone();
         let started = started.clone();
@@ -5028,6 +5098,7 @@ pub async fn run(
     stats: Stats,
 ) -> Result<&'static str, End> {
     let awake = ScreenAwake::start().await;
+    let screen_state = ScreenWatch::start(&awake);
     let _mute = MuteSession::start(t.group.is_some());
     let size = t.size;
     let virtual_source = t.source == SourceType::VIRTUAL && !t.niri_virtual;
@@ -5852,8 +5923,7 @@ pub async fn run(
         // This rung's first picture (ladder::FirstFrame): nudged, then broken when none comes with the screen drawn.
         let rung_from = std::time::Instant::now();
         let mut first = crate::ladder::FirstFrame::new(0);
-        // The screen saver answered (whether the screen is off or locked): asked once a second while it does.
-        let mut ask_screen = true;
+        let mut deadline = tokio::time::interval(Duration::from_millis(250));
         // The words of an encoder that broke mid-show (ladder.rs): the show goes on with the next rung.
         let mut broke: Option<String> = None;
         // luch-kms crashed mid-show and starts again at this rung (kms_gone).
@@ -5867,6 +5937,38 @@ pub async fn run(
         );
         let why = loop {
             tokio::select! {
+                _ = deadline.tick(), if !t.audio_only && !started.pictured() => {
+                    // Pictures go in where the encoder is seen to get them (wire's FFmpeg encoders count them, a probe
+                    // on GStreamer's sees the first); luch-kms grabs the scanout itself.
+                    let fed = started.given() || t.kms;
+                    let ms = rung_from.elapsed().as_millis() as u64;
+                    match first.quiet(ms, screen_state.off() != Some(true) && fed) {
+                        crate::ladder::Verdict::Fine => {}
+                        crate::ladder::Verdict::Nudge => {
+                            eprintln!("[luchd] {}: no first picture from {} after {} ms: a keyframe asked for", t.name, encoding.name(codec), ms);
+                            match (encoding, p.by_name("venc")) {
+                                // GStreamer's encoder is asked directly: luchd's own request is served only as a
+                                // picture comes out of it.
+                                (Encoding::Gst(_), Some(venc)) => {
+                                    venc.send_event(
+                                        gstreamer_video::UpstreamForceKeyUnitEvent::builder()
+                                            .all_headers(true)
+                                            .build(),
+                                    );
+                                }
+                                _ => idr.nudge(),
+                            }
+                            if let Some(k) = &kms {
+                                k.kick();
+                            }
+                        }
+                        crate::ladder::Verdict::Broken => started.no_first_frame(&format!(
+                            "no first picture in {} s with the screen on, {} nudges unanswered",
+                            ms / 1000,
+                            crate::ladder::NUDGES
+                        )),
+                    }
+                }
                 _ = second.tick() => {
                     // Sender-side numbers, once a second: to the receiver (for its on-screen overlay) and to D-Bus.
                     let frames = video.seq.load(Ordering::Relaxed) as u64;
@@ -5876,32 +5978,10 @@ pub async fn run(
                     let host_ms = if df > 0 { (lat - last_lat) as f64 / df as f64 / 10.0 } else { 0.0 };
                     let mbps = (bytes - last_bytes) as f64 * 8.0 / 1e6;
                     (last_frames, last_bytes, last_lat) = (frames, bytes, lat);
-                    let off = if ask_screen { awake.screen_off().await } else { None };
-                    ask_screen = off.is_some();
-                    let capture = capture_shows(off, t.source == SourceType::WINDOW, t.audio_only);
                     if started.pictured() {
                         first.frame();
-                    } else if !t.audio_only {
-                        // Pictures go in where the encoder says so (wire's FFmpeg encoders); GStreamer's and luch-kms'
-                        // have had theirs since the capture started.
-                        let fed = started.given() || t.kms || matches!(encoding, Encoding::Gst(_));
-                        let ms = rung_from.elapsed().as_millis() as u64;
-                        match first.quiet(ms, off != Some(true) && fed) {
-                            crate::ladder::Verdict::Fine => {}
-                            crate::ladder::Verdict::Nudge => {
-                                eprintln!("[luchd] {}: no first picture from {} after {} ms: a keyframe asked for", t.name, encoding.name(codec), ms);
-                                idr.request();
-                                if let Some(k) = &kms {
-                                    k.kick();
-                                }
-                            }
-                            crate::ladder::Verdict::Broken => started.no_first_frame(&format!(
-                                "no first picture in {} s with the screen on, {} nudges unanswered",
-                                ms / 1000,
-                                crate::ladder::NUDGES
-                            )),
-                        }
                     }
+                    let capture = capture_shows(screen_state.off(), t.source == SourceType::WINDOW, t.audio_only);
                     let sender = luch_proto::msg::SenderStats {
                         rtt_ms: Some(rtt.as_f64()),
                         host_ms: Some(round1(host_ms)),
@@ -5913,7 +5993,7 @@ pub async fn run(
                         virtual_monitor: Some(virtual_monitor.is_some()),
                         capture: capture.map(String::from),
                     };
-                    let sender = luch_proto::msg::Message::to_value(&sender);
+                    let sender = sender_value(&sender);
                     if primary_in {
                         let _ = cmd.send(Cmd::Send(sender.clone())).await;
                     }
@@ -6275,14 +6355,17 @@ pub async fn run(
                         go_on(&video, &audio);
                         let restarted = p.set_state(gst::State::Playing);
                         let lost = format!("pipeline: {} ({:?})", err.error(), err.debug());
+                        first = crate::ladder::FirstFrame::new(rung_from.elapsed().as_millis() as u64);
                         match after_format_lost(restarted.is_ok(), in_memory) {
                             AfterLoss::Plays => idr.request(),
                             // It would not start again in that format (LUCH-2R): built anew, the frames in memory.
                             AfterLoss::InMemory => {
                                 let _ = p.set_state(gst::State::Null);
                                 eprintln!("[luchd] {}: the capture would not start again ({}); building it with the frames in memory", t.name, restarted.err().map(|e| e.to_string()).unwrap_or_default());
-                                let (s, b) = Start::started();
+                                let (s, b) = Start::started(&started);
                                 (started, begun) = (s, b);
+                                // Its first picture is waited for from now, not from before the rebuild.
+                                first = crate::ladder::FirstFrame::new(rung_from.elapsed().as_millis() as u64);
                                 match start_capture(true, started.clone()).await {
                                     Ok((np, nh, mem)) => {
                                         (p, need_head, in_memory) = (np, nh, mem);
@@ -6588,9 +6671,22 @@ mod tests {
                 virtual_monitor: Some(false),
                 capture: capture.map(String::from),
             };
-            use luch_proto::msg::Message;
-            luch_proto::schema::assert_valid("sender_stats", &v.to_value());
+            let v = super::sender_value(&v);
+            luch_proto::schema::assert_valid("sender_stats", &v);
+            assert_eq!(v["fps"].as_u64(), Some(0), "a whole fps is an integer: {v}");
         }
+        let some = |fps: f64| luch_proto::msg::SenderStats {
+            fps: Some(fps),
+            ..Default::default()
+        };
+        assert_eq!(
+            super::sender_value(&some(60.0))["fps"],
+            serde_json::json!(60)
+        );
+        assert_eq!(
+            super::sender_value(&some(59.5))["fps"],
+            serde_json::json!(59.5)
+        );
     }
 
     #[test]
@@ -7057,7 +7153,7 @@ mod tests {
                 idr.clone(),
                 pic,
                 false,
-                Start::started().0,
+                Start::started(&Start::new().0).0,
             );
             p.set_state(gst::State::Playing).unwrap();
             let mut buf = [0u8; 2048];
@@ -8045,7 +8141,7 @@ mod tests {
                 encoding: Encoding::Va,
             },
             false,
-            Start::started().0,
+            Start::started(&Start::new().0).0,
         );
         p.set_state(gst::State::Playing).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
@@ -8767,7 +8863,7 @@ mod tests {
                 encoding: Encoding::Va,
             },
             false,
-            Start::started().0,
+            Start::started(&Start::new().0).0,
         );
         pipeline.set_state(gst::State::Playing).unwrap();
         for i in 0..2 {

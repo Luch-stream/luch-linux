@@ -408,12 +408,18 @@ impl Start {
         (std::sync::Arc::new(s), rx)
     }
 
-    /// One that has started already: for a capture built again mid-show, its encoder watched as before.
-    pub fn started() -> (std::sync::Arc<Self>, tokio::sync::watch::Receiver<Begun>) {
+    /// One that has started already: for a capture built again mid-show (`before`'s), its encoder watched as before,
+    /// with a first picture only if `before` had made one.
+    pub fn started(before: &Start) -> (std::sync::Arc<Self>, tokio::sync::watch::Receiver<Begun>) {
         let (s, rx) = Start::new();
         s.begun.send_replace(Begun::Started);
-        s.pictured.store(true, Ordering::Relaxed);
+        s.pictured.store(before.pictured(), Ordering::Relaxed);
         (s, rx)
+    }
+
+    /// A picture reached the encoder (a pad probe on GStreamer's, before it; `fed` counts them for wire's).
+    pub fn give(&self) {
+        self.given.store(true, Ordering::Relaxed);
     }
 
     /// A picture went out of the encoder: it works.
@@ -580,8 +586,8 @@ impl FirstFrame {
             return Verdict::Fine;
         }
         match self.nudged_at {
-            None if now.saturating_sub(self.quiet_from) <= FIRST_FRAME_MS => return Verdict::Fine,
-            Some(at) if now.saturating_sub(at) <= NUDGE_EVERY_MS => return Verdict::Fine,
+            None if now.saturating_sub(self.quiet_from) < FIRST_FRAME_MS => return Verdict::Fine,
+            Some(at) if now.saturating_sub(at) < NUDGE_EVERY_MS => return Verdict::Fine,
             Some(_) if self.nudged >= NUDGES => return Verdict::Broken,
             _ => {}
         }
@@ -953,7 +959,7 @@ mod tests {
         assert!(s.failed("encoder: no"));
         s.keyframe();
         assert!(matches!(s.begun(), Begun::Refused(_)));
-        assert_eq!(Start::started().0.begun(), Begun::Started);
+        assert_eq!(Start::started(&Start::new().0).0.begun(), Begun::Started);
     }
 
     #[test]
@@ -1118,6 +1124,26 @@ mod tests {
     }
 
     #[test]
+    fn the_deadlines_are_kept_on_the_ms() {
+        // Asked four times a second, the break comes at 9 s: 3 s, then a nudge every 2 s, three of them.
+        let mut f = FirstFrame::new(0);
+        let said: Vec<(u64, Verdict)> = (0..=40u64)
+            .map(|k| k * 250)
+            .map(|t| (t, f.quiet(t, true)))
+            .filter(|(_, v)| *v != Verdict::Fine)
+            .collect();
+        assert_eq!(
+            said[..4],
+            [
+                (3000, Verdict::Nudge),
+                (5000, Verdict::Nudge),
+                (7000, Verdict::Nudge),
+                (9000, Verdict::Broken)
+            ]
+        );
+    }
+
+    #[test]
     fn no_first_frame_with_nothing_drawn_is_nothing() {
         // The screen off or locked, or nothing given to the encoder: no first frame is no fault of the encoder.
         let mut f = FirstFrame::new(0);
@@ -1168,10 +1194,19 @@ mod tests {
             Begun::Started,
             "a rung that made its picture is not broken by it"
         );
+        let (before, _) = Start::failing_after(None);
         assert!(
-            Start::started().0.pictured(),
-            "a capture built again mid-show had its picture"
+            !Start::started(&before).0.pictured(),
+            "built again before its first picture: none yet"
         );
+        before.keyframe();
+        assert!(
+            Start::started(&before).0.pictured(),
+            "built again after it: it had its picture"
+        );
+        let (s, _) = Start::failing_after(None);
+        s.give();
+        assert!(s.given(), "GStreamer's encoder was given a picture");
     }
 
     #[test]
