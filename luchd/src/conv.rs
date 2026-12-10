@@ -922,6 +922,23 @@ mod tests {
         }
     }
 
+    /// HEVC copied into the pieces is tagged hvc1, as Apple's players need (AirPlay, an Apple TV 4K).
+    #[tokio::test]
+    async fn hevc_goes_as_hvc1() {
+        let mut tv = plain_tv();
+        tv["media_types"] = json!(["video/mp4", HLS]);
+        let (job, _) = prepare(&media("clip-hevc.mkv"), &tv, 0, None, &Tools::default())
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.plan.way, Way::Remux);
+        let init = job.init(WAIT).unwrap();
+        let has = |tag: &[u8]| init.windows(4).any(|w| w == tag);
+        assert!(has(b"hvc1") && !has(b"hev1"), "the sample entry is hvc1");
+        let n = job.pieces();
+        let (back, _, _) = fetch_all(job, &(0..n).collect::<Vec<_>>()).await;
+        assert_eq!(back.probe.v.unwrap().codec, HEVC);
+    }
+
     /// AC-3 that starts late (here at 5 s of 9): an MP4 describes a copied AC-3 track from its first packet, which a
     /// run from the start has none of; it goes as AAC, and every piece is made, in order or after a seek.
     #[tokio::test]

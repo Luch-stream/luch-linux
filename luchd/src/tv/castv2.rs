@@ -530,6 +530,10 @@ pub fn load(m: &Media, session: &str) -> Value {
         .collect();
     let mut media = json!({"contentId": m.url, "contentUrl": m.url, "contentType": mime,
                            "streamType": if m.photo { "NONE" } else { "BUFFERED" }, "metadata": metadata});
+    if m.fmp4 {
+        media["hlsSegmentFormat"] = json!("fmp4");
+        media["hlsVideoSegmentFormat"] = json!("fmp4");
+    }
     if !tracks.is_empty() {
         media["tracks"] = json!(tracks);
     }
@@ -1298,6 +1302,10 @@ mod tests {
         assert_eq!(l["activeTrackIds"], json!([1]));
         assert_eq!(l["currentTime"], 12.0);
         assert_eq!(l["autoplay"], true);
+        assert!(
+            l["media"].get("hlsSegmentFormat").is_none(),
+            "a playlist of ours is TS unless said"
+        );
         // A show paused at 0:30 cast again: where it starts and that it stays paused go in the one LOAD, so the
         // receiver never plays from the start first.
         let paused = load(
@@ -1312,5 +1320,18 @@ mod tests {
             (paused["currentTime"].clone(), paused["autoplay"].clone()),
             (json!(30.0), json!(false))
         );
+    }
+
+    #[test]
+    fn a_converted_playlist_is_loaded_as_fmp4() {
+        let m = Media {
+            url: "http://192.168.1.20:47810/t/index.m3u8".into(),
+            mime: "application/vnd.apple.mpegurl".into(),
+            fmp4: true,
+            ..Default::default()
+        };
+        let l = load(&m, "s-1");
+        assert_eq!(l["media"]["hlsSegmentFormat"], "fmp4");
+        assert_eq!(l["media"]["hlsVideoSegmentFormat"], "fmp4");
     }
 }

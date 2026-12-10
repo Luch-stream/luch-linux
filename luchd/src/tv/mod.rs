@@ -539,6 +539,8 @@ pub struct Media {
     pub photo: bool,
     /// Served by luchd (a local file or relayed), so byte ranges work; otherwise the TV fetches a site itself.
     pub ours: bool,
+    /// An HLS playlist of fMP4 pieces (a conversion, conv.rs): Cast's receiver is told so, it assumes MPEG-TS.
+    pub fmp4: bool,
 }
 
 impl Media {
@@ -567,6 +569,7 @@ impl Media {
                     .collect(),
                 photo: false,
                 ours: m["via"] == "sender",
+                fmp4: false,
             }),
             Some("photo") => album::from_message(m).map(|a| a.items[a.index].clone()),
             Some("doc") => Err("a document goes to this TV as pictures of its pages".into()),

@@ -491,6 +491,8 @@ static int open_muxer(LuchConv *c, char *err, size_t en) {
             os->codecpar->codec_tag = 0;
             os->time_base = l->ist->time_base;
         }
+        /* HEVC as hvc1 (parameter sets in the sample entry): Apple's players take no hev1, the others take both. */
+        if (os->codecpar->codec_id == AV_CODEC_ID_HEVC) os->codecpar->codec_tag = MKTAG('h', 'v', 'c', '1');
         if (l == &c->v) {
             os->avg_frame_rate = l->ist->avg_frame_rate;
             if (l->enc) os->avg_frame_rate = l->enc->framerate;
