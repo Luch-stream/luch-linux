@@ -457,7 +457,12 @@ mod tests {
                 .iter()
                 .map(|f| (f["addr"].as_str().unwrap(), f["iface"].as_str().unwrap()))
                 .collect();
-            assert_eq!(serde_json::json!(pick(&found)), r["want"], "pick/{}", r["id"]);
+            assert_eq!(
+                serde_json::json!(pick(&found)),
+                r["want"],
+                "pick/{}",
+                r["id"]
+            );
             rows += 1;
         }
         assert_eq!(rows, 32);
@@ -473,9 +478,15 @@ mod tests {
         assert_eq!(at("luch://connect?host=[fe80::1%]&port=47800"), ll);
         assert_eq!(at("luch://connect?host=fe80::1%25wlan0&port=047800"), ll);
         assert_eq!(at("luch://connect?host=[fe80::1%zz]&port=47800"), ll);
-        assert_eq!(at("luch://connect?host=192.168.1.20&port=0000000000047800"), Some(("192.168.1.20".into(), 47800)));
+        assert_eq!(
+            at("luch://connect?host=192.168.1.20&port=0000000000047800"),
+            Some(("192.168.1.20".into(), 47800))
+        );
         assert_eq!(at("luch://connect?host=192.168.1.20&port=65536"), None);
-        assert_eq!(at("luch://connect?host=192.168.1.20&port=99999999999999999999999"), None);
+        assert_eq!(
+            at("luch://connect?host=192.168.1.20&port=99999999999999999999999"),
+            None
+        );
         assert_eq!(at("[fe80::1%en0]:047801"), Some(("fe80::1".into(), 47801)));
     }
 }
