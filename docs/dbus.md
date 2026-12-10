@@ -701,11 +701,14 @@ asked for by language and label (`MediaCmd`). What `to` told before it was asked
 not the move's. A mirror or this computer's sound starts on `to` (`Mirror` with the same source) as a second session
 while the first goes on: on Cast, AirPlay and Miracast over the LAN it is taken when `Mirror` returns, on a Luch
 receiver once it says `ready` (or sends its first keyframe) and over Wi-Fi Direct once the picture is on. The old TV
-gets `StopCast` or `StopMirror` only once the new one plays (or holds it paused). A refusal (`Cast` or `Mirror` failing,
+gets `StopCast` or `StopMirror` only once the new one plays (or holds it paused); its `MediaStateChanged` `stopped`
+then says `"reason": "moved"`, so that a client that cast it keeps the show for the `ShowMoved` that follows. While
+a mirror still connects there (Wi-Fi Direct, the person accepting it) the 30 s do not run: the session's own limits
+end it. A converted retry that cannot be made is a refusal at once. A refusal (`Cast` or `Mirror` failing,
 a `media_state` `error` or `ended`, a stop or a closed connection on that TV before it played, a mirror's session
 failing or ending there) or 30 s from when it took the request without playing (not counting the time it waits for
-someone to open its screen, `screen_not_shown`) stops what the move started there, nothing else, and leaves the old one
-as it was. The end comes as `ShowMoved` and a desktop notification in the person's language (English, Russian,
+someone to open its screen, `screen_not_shown`) stops what the move started there, nothing else (a start it never took
+is not stopped), and leaves the old one as it was. The end comes as `ShowMoved` and a desktop notification in the person's language (English, Russian,
 Ukrainian): `Moved to Bedroom TV`, or `Could not move to Bedroom TV: <why>. Still on Living room TV.` Fails at once
 with `InvalidArgs` for a TV not listed or the one it plays on, `NotSupported` with the greyed entry's label or, for a
 TV left out, `<name> — has no screen` or `<name> — shows something of this computer's already`, `Failed` when nothing
