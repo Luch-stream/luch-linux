@@ -132,8 +132,9 @@ N pictures, to watch the ladder on a computer whose encoders all work.
 
 An encoder that makes no first picture (parameter sets alone do not count) within 3 s while the screen is on and
 pictures go in is asked for a keyframe (luch-kms to grab again) every 2 s; after 3 such nudges it is broken and the
-next rung goes, as above. While the screen is off or locked (the screen saver's `GetActive`) that time counts for
-nothing, and the receiver is told so in `sender_stats` (`capture` `screen_off`, PROTOCOL.md 4, "When sound comes and
+next rung goes, as above (the break comes at about 9 s). Whether pictures go in is measured: wire's encoders count
+them, a probe sees the first on GStreamer's, which a nudge asks for its keyframe directly. While the screen is off or
+locked (the screen saver's `GetActive`; KDE's says so only while its locker runs) that time counts for nothing, and the receiver is told so in `sender_stats` (`capture` `screen_off`, PROTOCOL.md 4, "When sound comes and
 no picture"). A shared window that is minimized cannot be told from a still one on the portal's path, so luchd never
 says `app_hidden`.
 
