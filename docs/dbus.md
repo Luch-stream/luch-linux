@@ -143,7 +143,10 @@ unpaired one hears only that it is busy): `{"text": "▶ showing Big Buck Bunny 
 [{"do": "pause", "label": "Pause"}, {"do": "skip", "by": -10, "label": "Back 10 s"}, ...]}`, `text` as every Luch
 sender shows it after the levels (`⏸ paused …`, `▶ busy`, `from this device` for this computer's own show), each
 button what `ShowControl` sends for it, in the menu's order; and
-`"screen": false` on a device without a screen (a HomePod, an AirPort, an AirPlay speaker: its `can` has no
+`"possible": true` on a row heard over Wi-Fi Direct that answered without a WFD IE (a TV that tells only sources
+sending theirs, which NetworkManager cannot send before it connects): maybe a screen, a row of its own (never merged
+into a LAN row), shown under the Miracast search; `Mirror` on it connects as on any Miracast row, and once connected
+its WFD IE is read again; `"screen": false` on a device without a screen (a HomePod, an AirPort, an AirPlay speaker: its `can` has no
 `mirror`, `media` or `photo`; TVs have no `screen` field; a Google Cast speaker or speaker group and a DLNA renderer
 that plays sound alone are such rows too, their `can` `audio` and `volume`, a renderer's also `media`), `"group":
 true` on a Google Cast speaker group (a row of its own, never merged with the device it is announced from), and
@@ -189,7 +192,21 @@ sweep of the LAN, then Bluetooth), `all` (then also sound and the camera, which 
 address when asked, the code is held up to the camera; and which TVs nearby offer a direct connection), or a
 comma-separated list of `mdns`, `scan`, `ble`, `sound`, `qr`, `direct`, `miracast` (Miracast TVs over Wi-Fi Direct,
 also part of `all`: the search takes the radio off its channel for a moment) to try at once. A climb already running is left to finish. Invalid modes fail with `InvalidArgs`.
-`luchctl find [mode]` (default `all`) prints what it tries.
+`luchctl find [mode]` (default `all`) prints what it tries. A climb a client asked for counts as an open picker while it
+runs (`Picker`): Miracast screens are searched for in the background meanwhile; its own `miracast` rung is one of
+the schedule's bursts (a full one), never a second search beside it.
+
+### `Picker(b open)`
+
+A front-end where a person chooses a screen (the GNOME menu, luch-gui's window, the browser's popup) says that it
+opened (`true`) or closed (`false`). While at least one is open, luchd searches for Miracast screens over Wi-Fi
+Direct by itself, in bursts, so that TVs with screen mirroring open show up without "Search harder"
+([wifi-direct.md](wifi-direct.md#searching-in-the-background)): 12 s when the first picker opens, then 8 s every
+42 s, every 75 s once it has been open 2 minutes, and none after 5 minutes without anything done in it (`Picker(true)`
+again, a `Find`, a `Mirror` or `Cast` from it). Never while this computer shows something (any way), holds a direct
+connection or a Miracast group, and never with `MiracastSearch` off. The last picker closing stops a burst at once.
+Each caller on the bus counts once however often it says `true`; a caller that leaves the bus counts as closed. A TV
+found during an open picker stays listed until the last picker closes. Returns at once.
 
 ### `FindStatus() → s`
 
@@ -219,8 +236,14 @@ in words why not (no P2P in the driver, iwd, wpa_supplicant built without it, th
 NetworkManager); `concurrency` is whether the Wi-Fi keeps its network while a group is up (`any-channel`,
 `same-channel`, `never`, `unknown`); `hints` what would make it better (wpa_supplicant's D-Bus policy, a firewall).
 `up` is the interface of a group up now; `sinks` the TVs heard lately with what their WFD IE says (`role`,
-`available`, `rtsp_port`, `max_mbps`, `hdcp`, `uibc`, `owner`: keeps its own group). Those TVs are also rows of
-`Devices` with kind `miracast`, beside the same TV's LAN row when it can be told. `luchctl wifi-direct`.
+`available`, `rtsp_port`, `max_mbps`, `hdcp`, `uibc`, `owner`: keeps its own group), `possible` (answered without a
+WFD IE: maybe a screen, see `Devices`), `heard` (`p2p`: a Wi-Fi Direct search; `beacon`: a group owner's beacon in the
+Wi-Fi scan, no search needed) and `mice` (`{"host", "ips"}`: an MS-MICE sink's own words in its WSC vendor
+extension; it is mirrored over the LAN then). `search` says where the background search stands: `{"on"
+(MiracastSearch), "pickers" (open now), "state" ("searching", "waiting", "closed", "off", "busy" or "idle"),
+"next_s" (when waiting), "how" ("NetworkManager" or "wpa_supplicant", and whether NetworkManager took our WFD IE and
+discovery type: "options")}`. Those TVs are also rows of `Devices` with kind `miracast`, beside the same TV's LAN row
+when it can be told. `luchctl wifi-direct`.
 
 ### `DirectOff() → s`
 
@@ -849,6 +872,12 @@ Do not disturb while presenting (`Present`) or mirroring (not sound only): `on` 
 (`org.gnome.desktop.notifications show-banners`) for the session and back on afterwards, `off` leaves them, `ask`
 signals `QuietAsk`. Banners the person had turned off stay off. A crash mid-session is undone at the next `luchd`
 start (`~/.config/luch/restore-banners`). Saved in `~/.config/luch/quiet`.
+
+### `MiracastSearch` (`b`, read/write, default `true`)
+
+"Search for Miracast screens while a picker is open": the bursts `Picker` starts. Off, Miracast TVs are searched for
+only when asked (`Find("miracast")`, `Find("all")`, `Mirror` on a row not heard lately). Applies at once (a burst
+running stops). Saved in `~/.config/luch/miracast-search`.
 
 ### `WatchDevice` (`b`, read/write, default `false`)
 
