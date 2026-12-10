@@ -77,6 +77,9 @@ struct Bus {
     actions: bool,
     waiting: Arc<Mutex<HashMap<u32, UnboundedSender<Answer>>>>,
     shown: Arc<Mutex<HashMap<String, u32>>>,
+    /// The runtime the bus was opened on: a notification is asked from threads without one (the window's input
+    /// thread, "luch-recv-input"), where `tokio::spawn` panics (LUCH-4K).
+    rt: tokio::runtime::Handle,
 }
 
 impl Desktop {
@@ -113,7 +116,11 @@ impl Desktop {
 
 impl Bus {
     async fn connect() -> zbus::Result<Bus> {
-        let conn = Connection::session().await?;
+        Bus::on(Connection::session().await?).await
+    }
+
+    /// The notification server at the other end of `conn`.
+    async fn on(conn: Connection) -> zbus::Result<Bus> {
         let caps: Vec<String> = conn
             .call_method(Some(NAME), PATH, Some(NAME), "GetCapabilities", &())
             .await?
@@ -165,6 +172,7 @@ impl Bus {
             actions: caps.iter().any(|c| c == "actions"),
             waiting,
             shown: Arc::default(),
+            rt: tokio::runtime::Handle::current(),
         })
     }
 
@@ -184,7 +192,7 @@ impl Bus {
             self.shown.clone(),
             notice.clone(),
         );
-        tokio::spawn(async move {
+        self.rt.spawn(async move {
             let old = replaces
                 .as_ref()
                 .and_then(|k| shown.lock().unwrap().get(k).copied())
@@ -237,7 +245,7 @@ impl Bus {
     }
 
     fn closer(&self, notice: Arc<Mutex<Notice>>) -> Box<dyn FnOnce() + Send> {
-        let (conn, waiting) = (self.conn.clone(), self.waiting.clone());
+        let (conn, waiting, rt) = (self.conn.clone(), self.waiting.clone(), self.rt.clone());
         Box::new(move || {
             let id = {
                 let mut n = notice.lock().unwrap();
@@ -245,9 +253,7 @@ impl Bus {
                 n.id
             };
             if let Some(id) = id {
-                if let Ok(rt) = tokio::runtime::Handle::try_current() {
-                    rt.spawn(async move { close(&conn, &waiting, id).await });
-                }
+                rt.spawn(async move { close(&conn, &waiting, id).await });
             }
         })
     }
@@ -349,6 +355,81 @@ mod tests {
         assert!(
             shown.answers.try_recv().is_err(),
             "no answer: the code stays until the sender is done"
+        );
+    }
+
+    /// A notification server on a private connection: what it was asked to show.
+    struct Server(Arc<Mutex<Vec<String>>>);
+
+    #[zbus::interface(name = "org.freedesktop.Notifications")]
+    impl Server {
+        fn get_capabilities(&self) -> Vec<String> {
+            vec!["actions".into(), "body".into()]
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn notify(
+            &self,
+            _app: String,
+            _replaces: u32,
+            _icon: String,
+            summary: String,
+            _body: String,
+            _actions: Vec<String>,
+            _hints: HashMap<String, zbus::zvariant::OwnedValue>,
+            _timeout: i32,
+        ) -> u32 {
+            let mut shown = self.0.lock().unwrap();
+            shown.push(summary);
+            shown.len() as u32
+        }
+
+        fn close_notification(&self, _id: u32) {}
+    }
+
+    /// LUCH-4K: the window's input thread (no runtime of its own) says something; it is shown, nothing panics.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_thread_without_a_runtime_can_tell() {
+        let (a, b) = tokio::net::UnixStream::pair().unwrap();
+        let shown = Arc::new(Mutex::new(Vec::new()));
+        let guid = zbus::Guid::generate();
+        let server = zbus::connection::Builder::unix_stream(a)
+            .server(guid)
+            .unwrap()
+            .p2p()
+            .serve_at(PATH, Server(shown.clone()))
+            .unwrap()
+            .build();
+        let client = zbus::connection::Builder::unix_stream(b).p2p().build();
+        let (server, client) = tokio::join!(server, client);
+        let _server = server.unwrap();
+        let d = Desktop {
+            bus: Some(Bus::on(client.unwrap()).await.unwrap()),
+        };
+        assert!(d.can_ask());
+        let d = Arc::new(d);
+        let t = d.clone();
+        std::thread::Builder::new()
+            .name("luch-recv-input".into())
+            .spawn(move || {
+                t.tell("input", "Keys go to Linux Laptop", "");
+                drop(t.code("Linux Laptop", "123456"));
+            })
+            .unwrap()
+            .join()
+            .expect("told from a thread without a runtime");
+        for _ in 0..100 {
+            if shown.lock().unwrap().len() == 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        // Each goes on a task of its own: in either order.
+        let mut got = shown.lock().unwrap().clone();
+        got.sort();
+        assert_eq!(
+            got,
+            ["Keys go to Linux Laptop", "Linux Laptop wants to connect"]
         );
     }
 }
