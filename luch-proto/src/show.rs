@@ -69,7 +69,7 @@ impl Show {
         self.now.as_ref().filter(|s| {
             matches!(
                 s.kind.as_str(),
-                "busy" | "mirror" | "audio" | "media" | "photo" | "doc"
+                "busy" | "mirror" | "audio" | "media" | "photo" | "doc" | "app"
             )
         })
     }
@@ -89,6 +89,7 @@ impl Show {
                 "audio" => "sound",
                 "media" => "video",
                 "photo" => "photos",
+                "app" => "an app",
                 _ => "document",
             }
             .into();
@@ -281,6 +282,20 @@ mod tests {
             ))
             .text(OWN),
             "▶ showing slides.pdf from Linux Laptop"
+        );
+        // An app a sender opened on the TV (open_app, 4f): its name, or "an app"; only stopping it.
+        let app = welcome(
+            json!({"kind": "app", "from": {"id": "p", "name": "Pixel 8"},
+            "title": "YouTube", "can": ["stop"]}),
+        );
+        assert_eq!(app.text(OWN), "▶ showing YouTube from Pixel 8");
+        assert_eq!(
+            said(&app.buttons()),
+            json!([{"do": "stop", "label": "Stop the show"}])
+        );
+        assert_eq!(
+            welcome(json!({"kind": "app", "from": {"id": OWN}, "can": ["stop"]})).text(OWN),
+            "▶ showing an app from this device"
         );
     }
 

@@ -1,0 +1,1320 @@
+{
+ "about": "Moving what plays to another TV in one step (PROTOCOL.md 4p). Four tables, each answered by the platform's own rule. targets: for this sender's own show (show.kind) on the TV `on`, which other TVs its menu offers under Move to, in the order given, and why one is greyed out; a TV is offered when any of its ways (best first) takes the show (media: a Luch receiver with media in modes, cast, dlna, airplay; any other way, or none, does not); the reason is the kind's; label is the name (the text rule of 4b, 60 code points with …; TV when it cleans to nothing) and, when greyed out, ' — ' and the reason; kinds other than media, mirror and audio offer nothing. mirrors: the ways this sender mirrors to. modes: the TV's welcome modes, missing or empty when not known (then taken as able). plan: what the new TV is asked to start, from the last media_state of the old one (heard elapsed_s ago) and the way the new TV is reached: start (s, 3 decimals; null when live; pos moved on by rate × elapsed_s when playing, at least 0, at most dur when dur is known), rate (kept for luch and cast, 1 for others; 1 when not known), paused (state paused), and the tracks to ask for: audio and sub as {lang, label} of the selected track (fields it lacks left out), sub \"off\" when sel.sub is null, null when nothing is known. tracks: the media_cmds sent to the new TV once a media_state of it lists tracks: a wanted track matched by language (its part before - or _, letters compared without case; und and an empty tag are no language), the one whose label is also the same first, else the first of that language; by label alone when the wanted one has no language; nothing when none matches or the match is already selected; sub off sent as id null only when a subtitle is selected. steps: the move as events in order (start, new: the new TV's state, failed: its refusal, timeout: 30 s without playing, old_gone: the old show ended meanwhile) and what the sender does after each (start_new, stop_old, stop_new, and say: the words for the person; a refusal's detail by the text rule with its trailing . ! … dropped; 'Still on <old TV>.' left out when the old show is gone); after the first say nothing more is done.",
+ "targets": [
+  {
+   "name": "media to every way",
+   "show": {
+    "kind": "media"
+   },
+   "on": "tv-a",
+   "mirrors": [
+    "luch",
+    "cast",
+    "dlna",
+    "airplay"
+   ],
+   "tvs": [
+    {
+     "id": "tv-a",
+     "name": "Living room TV",
+     "ways": [
+      "luch"
+     ],
+     "modes": [
+      "mirror",
+      "media"
+     ]
+    },
+    {
+     "id": "tv-b",
+     "name": "Bedroom TV",
+     "ways": [
+      "luch"
+     ],
+     "modes": [
+      "mirror",
+      "audio",
+      "media"
+     ]
+    },
+    {
+     "id": "tv-c",
+     "name": "Kitchen Chromecast",
+     "ways": [
+      "cast"
+     ]
+    },
+    {
+     "id": "tv-d",
+     "name": "Old Samsung",
+     "ways": [
+      "dlna"
+     ]
+    },
+    {
+     "id": "tv-e",
+     "name": "Apple TV",
+     "ways": [
+      "airplay"
+     ]
+    }
+   ],
+   "items": [
+    {
+     "id": "tv-b",
+     "label": "Bedroom TV",
+     "enabled": true
+    },
+    {
+     "id": "tv-c",
+     "label": "Kitchen Chromecast",
+     "enabled": true
+    },
+    {
+     "id": "tv-d",
+     "label": "Old Samsung",
+     "enabled": true
+    },
+    {
+     "id": "tv-e",
+     "label": "Apple TV",
+     "enabled": true
+    }
+   ]
+  },
+  {
+   "name": "media: a receiver without media and a Miracast-only TV are greyed out",
+   "show": {
+    "kind": "media"
+   },
+   "on": "tv-a",
+   "mirrors": [
+    "luch",
+    "cast",
+    "dlna",
+    "airplay",
+    "miracast"
+   ],
+   "tvs": [
+    {
+     "id": "tv-a",
+     "name": "Living room TV",
+     "ways": [
+      "dlna"
+     ]
+    },
+    {
+     "id": "tv-b",
+     "name": "Old Luch box",
+     "ways": [
+      "luch"
+     ],
+     "modes": [
+      "mirror",
+      "audio"
+     ]
+    },
+    {
+     "id": "tv-c",
+     "name": "Office display",
+     "ways": [
+      "miracast"
+     ]
+    },
+    {
+     "id": "tv-d",
+     "name": "v0 box",
+     "ways": [
+      "luch"
+     ],
+     "modes": []
+    }
+   ],
+   "items": [
+    {
+     "id": "tv-b",
+     "label": "Old Luch box — does not play videos",
+     "enabled": false,
+     "reason": "does not play videos"
+    },
+    {
+     "id": "tv-c",
+     "label": "Office display — does not play videos",
+     "enabled": false,
+     "reason": "does not play videos"
+    },
+    {
+     "id": "tv-d",
+     "label": "v0 box",
+     "enabled": true
+    }
+   ]
+  },
+  {
+   "name": "media: a later way that takes it is enough",
+   "show": {
+    "kind": "media"
+   },
+   "on": "tv-x",
+   "mirrors": [
+    "luch"
+   ],
+   "tvs": [
+    {
+     "id": "tv-b",
+     "name": "Bedroom TV",
+     "ways": [
+      "luch",
+      "cast"
+     ],
+     "modes": [
+      "mirror"
+     ]
+    },
+    {
+     "id": "tv-c",
+     "name": "Hall TV",
+     "ways": [
+      "miracast",
+      "dlna"
+     ]
+    }
+   ],
+   "items": [
+    {
+     "id": "tv-b",
+     "label": "Bedroom TV",
+     "enabled": true
+    },
+    {
+     "id": "tv-c",
+     "label": "Hall TV",
+     "enabled": true
+    }
+   ]
+  },
+  {
+   "name": "mirror: only the ways this sender mirrors to",
+   "show": {
+    "kind": "mirror"
+   },
+   "on": "tv-a",
+   "mirrors": [
+    "luch",
+    "airplay"
+   ],
+   "tvs": [
+    {
+     "id": "tv-a",
+     "name": "Living room TV",
+     "ways": [
+      "luch"
+     ]
+    },
+    {
+     "id": "tv-b",
+     "name": "Bedroom TV",
+     "ways": [
+      "luch"
+     ],
+     "modes": [
+      "mirror",
+      "media"
+     ]
+    },
+    {
+     "id": "tv-c",
+     "name": "Kitchen Chromecast",
+     "ways": [
+      "cast"
+     ]
+    },
+    {
+     "id": "tv-d",
+     "name": "Apple TV",
+     "ways": [
+      "airplay"
+     ]
+    },
+    {
+     "id": "tv-e",
+     "name": "Photo frame",
+     "ways": [
+      "luch"
+     ],
+     "modes": [
+      "photo"
+     ]
+    }
+   ],
+   "items": [
+    {
+     "id": "tv-b",
+     "label": "Bedroom TV",
+     "enabled": true
+    },
+    {
+     "id": "tv-c",
+     "label": "Kitchen Chromecast — cannot show this screen",
+     "enabled": false,
+     "reason": "cannot show this screen"
+    },
+    {
+     "id": "tv-d",
+     "label": "Apple TV",
+     "enabled": true
+    },
+    {
+     "id": "tv-e",
+     "label": "Photo frame — cannot show this screen",
+     "enabled": false,
+     "reason": "cannot show this screen"
+    }
+   ]
+  },
+  {
+   "name": "sound only goes to Luch receivers that play it",
+   "show": {
+    "kind": "audio"
+   },
+   "on": "tv-a",
+   "mirrors": [
+    "luch",
+    "cast",
+    "dlna",
+    "airplay"
+   ],
+   "tvs": [
+    {
+     "id": "tv-a",
+     "name": "Living room TV",
+     "ways": [
+      "luch"
+     ]
+    },
+    {
+     "id": "tv-b",
+     "name": "Bedroom TV",
+     "ways": [
+      "luch"
+     ],
+     "modes": [
+      "mirror",
+      "audio"
+     ]
+    },
+    {
+     "id": "tv-c",
+     "name": "Kitchen Chromecast",
+     "ways": [
+      "cast"
+     ]
+    },
+    {
+     "id": "tv-d",
+     "name": "Screen only",
+     "ways": [
+      "luch"
+     ],
+     "modes": [
+      "mirror"
+     ]
+    }
+   ],
+   "items": [
+    {
+     "id": "tv-b",
+     "label": "Bedroom TV",
+     "enabled": true
+    },
+    {
+     "id": "tv-c",
+     "label": "Kitchen Chromecast — cannot play this sound",
+     "enabled": false,
+     "reason": "cannot play this sound"
+    },
+    {
+     "id": "tv-d",
+     "label": "Screen only — cannot play this sound",
+     "enabled": false,
+     "reason": "cannot play this sound"
+    }
+   ]
+  },
+  {
+   "name": "photos, documents and nothing offer no move",
+   "show": {
+    "kind": "photo"
+   },
+   "on": "tv-a",
+   "mirrors": [
+    "luch"
+   ],
+   "tvs": [
+    {
+     "id": "tv-b",
+     "name": "Bedroom TV",
+     "ways": [
+      "luch"
+     ]
+    }
+   ],
+   "items": []
+  },
+  {
+   "name": "a document offers no move",
+   "show": {
+    "kind": "doc"
+   },
+   "on": "tv-a",
+   "mirrors": [
+    "luch"
+   ],
+   "tvs": [
+    {
+     "id": "tv-b",
+     "name": "Bedroom TV",
+     "ways": [
+      "luch"
+     ]
+    }
+   ],
+   "items": []
+  },
+  {
+   "name": "only the TV it is on: nothing to move to",
+   "show": {
+    "kind": "media"
+   },
+   "on": "tv-a",
+   "mirrors": [
+    "luch"
+   ],
+   "tvs": [
+    {
+     "id": "tv-a",
+     "name": "Living room TV",
+     "ways": [
+      "luch"
+     ]
+    }
+   ],
+   "items": []
+  },
+  {
+   "name": "names are cleaned and cut at 60",
+   "show": {
+    "kind": "media"
+   },
+   "on": "tv-a",
+   "mirrors": [
+    "luch"
+   ],
+   "tvs": [
+    {
+     "id": "tv-b",
+     "name": "  Bedroom‮\tTV ",
+     "ways": [
+      "cast"
+     ]
+    },
+    {
+     "id": "tv-c",
+     "name": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA BCDEF",
+     "ways": [
+      "miracast"
+     ]
+    }
+   ],
+   "items": [
+    {
+     "id": "tv-b",
+     "label": "Bedroom TV",
+     "enabled": true
+    },
+    {
+     "id": "tv-c",
+     "label": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA… — does not play videos",
+     "enabled": false,
+     "reason": "does not play videos"
+    }
+   ]
+  },
+  {
+   "name": "unknown ways, no ways and a name that cleans to nothing",
+   "show": {
+    "kind": "media"
+   },
+   "on": "tv-a",
+   "mirrors": [
+    "luch"
+   ],
+   "tvs": [
+    {
+     "id": "tv-b",
+     "name": "Asleep TV",
+     "ways": [
+      "ble"
+     ]
+    },
+    {
+     "id": "tv-c",
+     "name": "Nothing known",
+     "ways": []
+    },
+    {
+     "id": "tv-d",
+     "name": " ​ ",
+     "ways": [
+      "dlna"
+     ]
+    }
+   ],
+   "items": [
+    {
+     "id": "tv-b",
+     "label": "Asleep TV — does not play videos",
+     "enabled": false,
+     "reason": "does not play videos"
+    },
+    {
+     "id": "tv-c",
+     "label": "Nothing known — does not play videos",
+     "enabled": false,
+     "reason": "does not play videos"
+    },
+    {
+     "id": "tv-d",
+     "label": "TV",
+     "enabled": true
+    }
+   ]
+  }
+ ],
+ "plan": [
+  {
+   "name": "playing moves on by the time since",
+   "way": "luch",
+   "elapsed_s": 2.5,
+   "state": {
+    "t": "media_state",
+    "state": "playing",
+    "pos": 100.0,
+    "dur": 600.0,
+    "rate": 1.0,
+    "live": false,
+    "tracks": {
+     "audio": [
+      {
+       "id": "a0",
+       "lang": "en",
+       "label": "English"
+      },
+      {
+       "id": "a1",
+       "lang": "de",
+       "label": "Deutsch"
+      }
+     ],
+     "sub": [
+      {
+       "id": "s1",
+       "lang": "en",
+       "label": "English"
+      }
+     ]
+    },
+    "sel": {
+     "audio": "a1",
+     "sub": "s1"
+    }
+   },
+   "want": {
+    "start": 102.5,
+    "rate": 1.0,
+    "paused": false,
+    "audio": {
+     "lang": "de",
+     "label": "Deutsch"
+    },
+    "sub": {
+     "lang": "en",
+     "label": "English"
+    }
+   }
+  },
+  {
+   "name": "a faster speed moves on faster and is kept on Cast",
+   "way": "cast",
+   "elapsed_s": 2.0,
+   "state": {
+    "t": "media_state",
+    "state": "playing",
+    "pos": 10.0,
+    "dur": 600.0,
+    "rate": 1.5,
+    "sel": {
+     "audio": "a0",
+     "sub": null
+    }
+   },
+   "want": {
+    "start": 13.0,
+    "rate": 1.5,
+    "paused": false,
+    "audio": null,
+    "sub": "off"
+   }
+  },
+  {
+   "name": "DLNA and AirPlay start at normal speed",
+   "way": "dlna",
+   "elapsed_s": 0.0,
+   "state": {
+    "t": "media_state",
+    "state": "playing",
+    "pos": 42.123456,
+    "dur": 600.0,
+    "rate": 2.0
+   },
+   "want": {
+    "start": 42.123,
+    "rate": 1.0,
+    "paused": false,
+    "audio": null,
+    "sub": null
+   }
+  },
+  {
+   "name": "paused stays where it is and starts paused",
+   "way": "airplay",
+   "elapsed_s": 30.0,
+   "state": {
+    "t": "media_state",
+    "state": "paused",
+    "pos": 75.0,
+    "dur": 600.0,
+    "rate": 1.0
+   },
+   "want": {
+    "start": 75.0,
+    "rate": 1.0,
+    "paused": true,
+    "audio": null,
+    "sub": null
+   }
+  },
+  {
+   "name": "loading does not move on",
+   "way": "luch",
+   "elapsed_s": 5.0,
+   "state": {
+    "t": "media_state",
+    "state": "loading",
+    "pos": 75.0,
+    "dur": 600.0,
+    "rate": 1.0
+   },
+   "want": {
+    "start": 75.0,
+    "rate": 1.0,
+    "paused": false,
+    "audio": null,
+    "sub": null
+   }
+  },
+  {
+   "name": "a live stream has no start",
+   "way": "luch",
+   "elapsed_s": 3.0,
+   "state": {
+    "t": "media_state",
+    "state": "playing",
+    "pos": 300.0,
+    "dur": null,
+    "rate": 1.0,
+    "live": true
+   },
+   "want": {
+    "start": null,
+    "rate": 1.0,
+    "paused": false,
+    "audio": null,
+    "sub": null
+   }
+  },
+  {
+   "name": "never past the end, never before 0",
+   "way": "luch",
+   "elapsed_s": 10.0,
+   "state": {
+    "t": "media_state",
+    "state": "playing",
+    "pos": 595.0,
+    "dur": 600.0
+   },
+   "want": {
+    "start": 600.0,
+    "rate": 1.0,
+    "paused": false,
+    "audio": null,
+    "sub": null
+   }
+  },
+  {
+   "name": "a negative position counts as 0",
+   "way": "luch",
+   "elapsed_s": 0.0,
+   "state": {
+    "t": "media_state",
+    "state": "paused",
+    "pos": -3.0
+   },
+   "want": {
+    "start": 0.0,
+    "rate": 1.0,
+    "paused": true,
+    "audio": null,
+    "sub": null
+   }
+  },
+  {
+   "name": "a track without a label, a selection not listed",
+   "way": "luch",
+   "elapsed_s": 0.0,
+   "state": {
+    "t": "media_state",
+    "state": "paused",
+    "pos": 5.0,
+    "dur": 60.0,
+    "tracks": {
+     "audio": [
+      {
+       "id": "a0",
+       "lang": "ru"
+      }
+     ],
+     "sub": [
+      {
+       "id": "s1",
+       "lang": "en",
+       "label": "English"
+      }
+     ]
+    },
+    "sel": {
+     "audio": "a0",
+     "sub": "s9"
+    }
+   },
+   "want": {
+    "start": 5.0,
+    "rate": 1.0,
+    "paused": true,
+    "audio": {
+     "lang": "ru"
+    },
+    "sub": null
+   }
+  }
+ ],
+ "tracks": [
+  {
+   "name": "the same language and label",
+   "want": {
+    "audio": {
+     "lang": "de",
+     "label": "Deutsch (Kommentar)"
+    },
+    "sub": {
+     "lang": "en",
+     "label": "English"
+    }
+   },
+   "state": {
+    "t": "media_state",
+    "state": "playing",
+    "tracks": {
+     "audio": [
+      {
+       "id": "a0",
+       "lang": "en"
+      },
+      {
+       "id": "a1",
+       "lang": "de",
+       "label": "Deutsch"
+      },
+      {
+       "id": "a2",
+       "lang": "de",
+       "label": "Deutsch (Kommentar)"
+      }
+     ],
+     "sub": [
+      {
+       "id": "s1",
+       "lang": "en",
+       "label": "English"
+      }
+     ]
+    },
+    "sel": {
+     "audio": "a0",
+     "sub": null
+    }
+   },
+   "cmds": [
+    {
+     "do": "audio",
+     "id": "a2"
+    },
+    {
+     "do": "sub",
+     "id": "s1"
+    }
+   ]
+  },
+  {
+   "name": "the first of the language when no label matches; region and case do not matter",
+   "want": {
+    "audio": {
+     "lang": "en-US",
+     "label": "English 5.1"
+    },
+    "sub": {
+     "lang": "PT_br"
+    }
+   },
+   "state": {
+    "t": "media_state",
+    "state": "playing",
+    "tracks": {
+     "audio": [
+      {
+       "id": "1",
+       "lang": "de"
+      },
+      {
+       "id": "2",
+       "lang": "EN",
+       "label": "English"
+      },
+      {
+       "id": "3",
+       "lang": "en-GB"
+      }
+     ],
+     "sub": [
+      {
+       "id": "s1",
+       "lang": "pt",
+       "label": "Português"
+      }
+     ]
+    },
+    "sel": {
+     "audio": "1"
+    }
+   },
+   "cmds": [
+    {
+     "do": "audio",
+     "id": "2"
+    },
+    {
+     "do": "sub",
+     "id": "s1"
+    }
+   ]
+  },
+  {
+   "name": "already selected sends nothing",
+   "want": {
+    "audio": {
+     "lang": "en"
+    },
+    "sub": "off"
+   },
+   "state": {
+    "t": "media_state",
+    "state": "playing",
+    "tracks": {
+     "audio": [
+      {
+       "id": "a0",
+       "lang": "en"
+      }
+     ],
+     "sub": [
+      {
+       "id": "s1",
+       "lang": "en"
+      }
+     ]
+    },
+    "sel": {
+     "audio": "a0",
+     "sub": null
+    }
+   },
+   "cmds": []
+  },
+  {
+   "name": "subtitles off when the new TV shows some",
+   "want": {
+    "audio": null,
+    "sub": "off"
+   },
+   "state": {
+    "t": "media_state",
+    "state": "playing",
+    "tracks": {
+     "audio": [
+      {
+       "id": "a0",
+       "lang": "en"
+      }
+     ],
+     "sub": [
+      {
+       "id": "s1",
+       "lang": "en"
+      }
+     ]
+    },
+    "sel": {
+     "audio": "a0",
+     "sub": "s1"
+    }
+   },
+   "cmds": [
+    {
+     "do": "sub",
+     "id": null
+    }
+   ]
+  },
+  {
+   "name": "no such language: nothing",
+   "want": {
+    "audio": {
+     "lang": "ja",
+     "label": "日本語"
+    },
+    "sub": {
+     "lang": "ja"
+    }
+   },
+   "state": {
+    "t": "media_state",
+    "state": "playing",
+    "tracks": {
+     "audio": [
+      {
+       "id": "a0",
+       "lang": "en"
+      }
+     ],
+     "sub": [
+      {
+       "id": "s1",
+       "lang": "en"
+      }
+     ]
+    },
+    "sel": {
+     "audio": "a0",
+     "sub": null
+    }
+   },
+   "cmds": []
+  },
+  {
+   "name": "by label alone when the wanted track has no language",
+   "want": {
+    "audio": {
+     "label": "Director's commentary"
+    },
+    "sub": null
+   },
+   "state": {
+    "t": "media_state",
+    "state": "playing",
+    "tracks": {
+     "audio": [
+      {
+       "id": "a0",
+       "label": "Main"
+      },
+      {
+       "id": "a1",
+       "label": "Director's commentary"
+      }
+     ]
+    },
+    "sel": {
+     "audio": "a0"
+    }
+   },
+   "cmds": [
+    {
+     "do": "audio",
+     "id": "a1"
+    }
+   ]
+  },
+  {
+   "name": "no tracks listed: nothing",
+   "want": {
+    "audio": {
+     "lang": "en"
+    },
+    "sub": "off"
+   },
+   "state": {
+    "t": "media_state",
+    "state": "playing"
+   },
+   "cmds": []
+  },
+  {
+   "name": "und and an empty language are no language",
+   "want": {
+    "audio": {
+     "lang": "und",
+     "label": "Main"
+    },
+    "sub": {
+     "lang": ""
+    }
+   },
+   "state": {
+    "t": "media_state",
+    "state": "playing",
+    "tracks": {
+     "audio": [
+      {
+       "id": "a0",
+       "lang": "und"
+      },
+      {
+       "id": "a1",
+       "lang": "fr",
+       "label": "Main"
+      }
+     ],
+     "sub": [
+      {
+       "id": "s1",
+       "lang": ""
+      }
+     ]
+    },
+    "sel": {
+     "audio": "a0"
+    }
+   },
+   "cmds": [
+    {
+     "do": "audio",
+     "id": "a1"
+    }
+   ]
+  }
+ ],
+ "steps": [
+  {
+   "name": "the new TV plays, then the old one stops",
+   "to": "Bedroom TV",
+   "from": "Living room TV",
+   "events": [
+    {
+     "ev": "start"
+    },
+    {
+     "ev": "new",
+     "state": "loading"
+    },
+    {
+     "ev": "new",
+     "state": "playing"
+    },
+    {
+     "ev": "new",
+     "state": "paused"
+    }
+   ],
+   "did": [
+    [
+     "start_new"
+    ],
+    [],
+    [
+     "stop_old",
+     "say:Moved to Bedroom TV"
+    ],
+    []
+   ]
+  },
+  {
+   "name": "started paused counts as taken",
+   "to": "Bedroom TV",
+   "from": "Living room TV",
+   "events": [
+    {
+     "ev": "start"
+    },
+    {
+     "ev": "new",
+     "state": "paused"
+    }
+   ],
+   "did": [
+    [
+     "start_new"
+    ],
+    [
+     "stop_old",
+     "say:Moved to Bedroom TV"
+    ]
+   ]
+  },
+  {
+   "name": "the new TV refuses: the old one plays on",
+   "to": "Bedroom TV",
+   "from": "Living room TV",
+   "events": [
+    {
+     "ev": "start"
+    },
+    {
+     "ev": "failed",
+     "detail": "the TV is busy"
+    },
+    {
+     "ev": "new",
+     "state": "playing"
+    }
+   ],
+   "did": [
+    [
+     "start_new"
+    ],
+    [
+     "stop_new",
+     "say:Could not move to Bedroom TV: the TV is busy. Still on Living room TV."
+    ],
+    []
+   ]
+  },
+  {
+   "name": "an error state of the new TV is a refusal",
+   "to": "Bedroom TV",
+   "from": "Living room TV",
+   "events": [
+    {
+     "ev": "start"
+    },
+    {
+     "ev": "new",
+     "state": "loading"
+    },
+    {
+     "ev": "new",
+     "state": "error",
+     "detail": "  media\nfailed "
+    }
+   ],
+   "did": [
+    [
+     "start_new"
+    ],
+    [],
+    [
+     "stop_new",
+     "say:Could not move to Bedroom TV: media failed. Still on Living room TV."
+    ]
+   ]
+  },
+  {
+   "name": "a refusal without words",
+   "to": "Bedroom TV",
+   "from": "Living room TV",
+   "events": [
+    {
+     "ev": "start"
+    },
+    {
+     "ev": "failed"
+    }
+   ],
+   "did": [
+    [
+     "start_new"
+    ],
+    [
+     "stop_new",
+     "say:Could not move to Bedroom TV: it did not start. Still on Living room TV."
+    ]
+   ]
+  },
+  {
+   "name": "30 s without playing",
+   "to": "Bedroom TV",
+   "from": "Living room TV",
+   "events": [
+    {
+     "ev": "start"
+    },
+    {
+     "ev": "new",
+     "state": "loading"
+    },
+    {
+     "ev": "timeout"
+    },
+    {
+     "ev": "new",
+     "state": "playing"
+    }
+   ],
+   "did": [
+    [
+     "start_new"
+    ],
+    [],
+    [
+     "stop_new",
+     "say:Could not move to Bedroom TV: it did not start within 30 s. Still on Living room TV."
+    ],
+    []
+   ]
+  },
+  {
+   "name": "the old show ended meanwhile: nothing to stop",
+   "to": "Bedroom TV",
+   "from": "Living room TV",
+   "events": [
+    {
+     "ev": "start"
+    },
+    {
+     "ev": "old_gone"
+    },
+    {
+     "ev": "new",
+     "state": "playing"
+    }
+   ],
+   "did": [
+    [
+     "start_new"
+    ],
+    [],
+    [
+     "say:Moved to Bedroom TV"
+    ]
+   ]
+  },
+  {
+   "name": "ended or stopped on the new TV before it played is a refusal",
+   "to": "Bedroom TV",
+   "from": "Living room TV",
+   "events": [
+    {
+     "ev": "start"
+    },
+    {
+     "ev": "new",
+     "state": "ended"
+    }
+   ],
+   "did": [
+    [
+     "start_new"
+    ],
+    [
+     "stop_new",
+     "say:Could not move to Bedroom TV: it did not start. Still on Living room TV."
+    ]
+   ]
+  },
+  {
+   "name": "the old show gone, then a refusal: nothing is still playing",
+   "to": "Bedroom TV",
+   "from": "Living room TV",
+   "events": [
+    {
+     "ev": "start"
+    },
+    {
+     "ev": "old_gone"
+    },
+    {
+     "ev": "failed",
+     "detail": "busy"
+    }
+   ],
+   "did": [
+    [
+     "start_new"
+    ],
+    [],
+    [
+     "stop_new",
+     "say:Could not move to Bedroom TV: busy."
+    ]
+   ]
+  },
+  {
+   "name": "the old show gone, then 30 s",
+   "to": "Bedroom TV",
+   "from": "Living room TV",
+   "events": [
+    {
+     "ev": "start"
+    },
+    {
+     "ev": "old_gone"
+    },
+    {
+     "ev": "timeout"
+    }
+   ],
+   "did": [
+    [
+     "start_new"
+    ],
+    [],
+    [
+     "stop_new",
+     "say:Could not move to Bedroom TV: it did not start within 30 s."
+    ]
+   ]
+  },
+  {
+   "name": "a refusal's own full stop is not doubled",
+   "to": "Bedroom TV",
+   "from": "Living room TV",
+   "events": [
+    {
+     "ev": "start"
+    },
+    {
+     "ev": "failed",
+     "detail": "Playback failed. "
+    }
+   ],
+   "did": [
+    [
+     "start_new"
+    ],
+    [
+     "stop_new",
+     "say:Could not move to Bedroom TV: Playback failed. Still on Living room TV."
+    ]
+   ]
+  }
+ ]
+}

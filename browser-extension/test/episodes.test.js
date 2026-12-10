@@ -521,3 +521,15 @@ test("main.js go answers {ok, kind} or {ok: false, error}", async () => {
   assert.equal(bad.ok, false);
   assert.equal(typeof bad.error, "string");
 });
+
+test("the tab's page: its title by the text rule, its icon an http(s) link only", () => {
+  assert.deepEqual(E.pageOf(" Kodik‮ —\n Frieren ", "https://kodik.example/favicon.ico"),
+    { title: "Kodik — Frieren", icon: "https://kodik.example/favicon.ico" });
+  assert.deepEqual(E.pageOf("A", "data:image/png;base64,AAAA"), { title: "A" });
+  assert.deepEqual(E.pageOf("A", "chrome://favicon/x"), { title: "A" });
+  assert.deepEqual(E.pageOf("A", "https://a.example/" + "a".repeat(2048)), { title: "A" });
+  assert.deepEqual(E.pageOf("", "http://a.example/f.ico"), { icon: "http://a.example/f.ico" });
+  assert.equal(E.pageOf("  ", ""), undefined);
+  assert.equal(E.pageOf(undefined, undefined), undefined);
+  assert.equal(E.pageOf("x".repeat(300)).title.length, 200);
+});
