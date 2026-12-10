@@ -3810,6 +3810,8 @@ fn silence_for_sound(p: &gst::Pipeline, playing: bool) -> bool {
     if p.remove(&old).is_err() || p.add(&silence).is_err() {
         return false;
     }
+    // Its own end kept from the branch too, as the capture's was.
+    keep_sound_open(p);
     silence
         .static_pad("src")
         .is_some_and(|s| s.link(&peer).is_ok())
@@ -3836,7 +3838,12 @@ fn keep_sound_open(p: &gst::Pipeline) {
     let Some(snd) = p.by_name(SOUND_ELEMENT) else {
         return;
     };
-    if snd.find_property("is-live").is_none() || !snd.property::<bool>("is-live") {
+    // pulsesrc and pipewiresrc are live by their base class, with no `is-live` of their own.
+    use gstreamer_base::prelude::BaseSrcExt;
+    if !snd
+        .downcast_ref::<gstreamer_base::BaseSrc>()
+        .is_some_and(|s| s.is_live())
+    {
         return;
     }
     if let Some(pad) = snd.static_pad("src") {
@@ -6600,6 +6607,14 @@ pub async fn run(
                             }
                         } else if sound_restarts.allow(std::time::Instant::now()) && restart_sound(&p) {
                             eprintln!("[luchd] {}: the sound's capture failed ({e}); started it again", t.name);
+                        } else if t.audio_only {
+                            // A sound-only show has nothing left to show (its capture's end is kept from the branch:
+                            // keep_sound_open).
+                            if primary_in {
+                                let _ = cmd.send(Cmd::Send(json!({"t": "stop"}))).await;
+                            }
+                            luch_proto::crash::set_extra("journal", &crate::log::sound_journal());
+                            break Err(pipeline_error(err).into());
                         } else {
                             eprintln!("[luchd] {}: the sound's capture failed ({e}); the picture goes on without sound", t.name);
                             // For good: reported, with what PipeWire's journal says (the reason is there).
