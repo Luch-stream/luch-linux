@@ -853,6 +853,43 @@ mod tests {
         (back, pieces, list)
     }
 
+    /// A converted playlist is served as HLS, and under the name a DLNA TV was told in its DIDL once it is set
+    /// (Server::set_mime); the master playlist too, through the file server.
+    #[tokio::test]
+    async fn the_playlists_are_served_under_the_name_told() {
+        let (job, _) = prepare(
+            &media("clip-dts.mkv"),
+            &plain_tv(),
+            0,
+            None,
+            &Tools::default(),
+        )
+        .unwrap()
+        .unwrap();
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv = Server::serve(l).unwrap();
+        let me = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let t = srv.share(Item::Conv(job), me, HLS);
+        let url = srv.url(me, &t, "index.m3u8");
+        let kind = |u: String| async move {
+            let r = reqwest::get(&u).await.unwrap();
+            assert_eq!(r.status(), 200, "{u}");
+            let k = r.headers()["content-type"].to_str().unwrap().to_string();
+            (k, r.text().await.unwrap())
+        };
+        assert_eq!(kind(url.clone()).await.0, HLS);
+        srv.set_mime(&url, "application/x-mpegurl");
+        let (k, list) = kind(url.clone()).await;
+        assert_eq!(k, "application/x-mpegurl");
+        assert!(list.contains("#EXT-X-PLAYLIST-TYPE:VOD"));
+        let (k, master) = kind(url.replace("index.m3u8", "master.m3u8")).await;
+        assert_eq!(k, "application/x-mpegurl");
+        assert!(
+            master.contains("CODECS=\"avc1.64000C,mp4a.40.2\""),
+            "{master}"
+        );
+    }
+
     /// DTS on a TV without it: the picture copied, the sound AAC, every piece served; a piece made after a seek is
     /// the one made in order (but for the fragment's sequence number).
     #[tokio::test]

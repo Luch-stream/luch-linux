@@ -3117,6 +3117,8 @@ impl Luch {
                 .as_ref()
                 .is_some_and(|f| !cast::mime_of(&f.to_string_lossy()).starts_with("audio/"));
             if let Some(name) = tv::dlna::hls_name(sink, video) {
+                // Served under the name it is told, which some TVs compare.
+                srv.set_mime(&m.url, &name);
                 m.mime = name;
             }
         }

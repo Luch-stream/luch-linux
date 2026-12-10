@@ -219,6 +219,15 @@ impl Server {
     }
 
     /// Adds a header to every answer for the shared link `url` (one of ours).
+    /// Serves the shared link `url` (a converted playlist's) under `mime` from now on: the name a DLNA TV was told in
+    /// its DIDL, which some compare with the answer's Content-Type.
+    pub fn set_mime(&self, url: &str, mime: &str) {
+        let Some(t) = Self::token_of(url) else { return };
+        if let Some(e) = self.shared.lock().unwrap().get_mut(t) {
+            e.mime = mime.to_string();
+        }
+    }
+
     pub fn add_header(&self, url: &str, name: &str, value: &str) {
         let Some(t) = Self::token_of(url) else { return };
         if let Some(e) = self.shared.lock().unwrap().get_mut(t) {
@@ -325,7 +334,7 @@ impl Server {
                     let rest = req.path.trim_start_matches('/');
                     let rest = rest.split_once('/').map(|(_, r)| r).unwrap_or("");
                     let rest = rest.split('?').next().unwrap_or("");
-                    send_converted(&mut wr, job.clone(), rest, &req, &extra).await?;
+                    send_converted(&mut wr, job.clone(), rest, &entry.mime, &req, &extra).await?;
                     true
                 }
                 Item::Relay {
@@ -750,6 +759,8 @@ async fn send_converted(
     wr: &mut tokio::net::tcp::OwnedWriteHalf,
     job: std::sync::Arc<crate::conv::Job>,
     what: &str,
+    // Its playlists' type: HLS's, or the name a DLNA TV was told (Server::set_mime).
+    list_mime: &str,
     req: &Request,
     extra: &[(String, String)],
 ) -> io::Result<()> {
@@ -758,20 +769,17 @@ async fn send_converted(
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
     let body: Result<(std::sync::Arc<Vec<u8>>, &str), String> = if what == "index.m3u8" {
-        Ok((
-            std::sync::Arc::new(job.playlist().into_bytes()),
-            crate::conv::HLS_MIME,
-        ))
+        Ok((std::sync::Arc::new(job.playlist().into_bytes()), list_mime))
     } else if what == "master.m3u8" {
         if req.head {
-            h.push(("Content-Type", crate::conv::HLS_MIME));
+            h.push(("Content-Type", list_mime));
             return respond(wr, 200, &h, b"").await;
         }
         // Its codecs are read from the init piece, made first.
         tokio::task::spawn_blocking(move || job.master(crate::conv::WAIT))
             .await
             .unwrap_or_else(|e| Err(e.to_string()))
-            .map(|m| (std::sync::Arc::new(m.into_bytes()), crate::conv::HLS_MIME))
+            .map(|m| (std::sync::Arc::new(m.into_bytes()), list_mime))
     } else {
         let piece = what
             .strip_suffix(".m4s")
