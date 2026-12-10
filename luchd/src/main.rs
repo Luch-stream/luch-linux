@@ -408,24 +408,32 @@ async fn found(
 
 /// AddReceiver's answer for the receiver that answered (`id`): its id in the list, where it may be listed under
 /// another address it was found at first (a client tells by the list); this computer's own receiver is never listed.
-fn listed_as(s: &State, id: &str, own: bool) -> Result<String, String> {
+fn listed_as(s: &mut State, reached: &Receiver, own: bool) -> Result<(String, bool), String> {
+    let id = reached.id.as_str();
     if own {
         return Err(format!(
             "that is this computer's own receiver ({id}, luch-recv): it is not listed to show on, it would show the \
              screen inside itself"
         ));
     }
-    match s.found.get(id) {
-        Some(r) if listed(s, r) => Ok(id.to_string()),
-        // mDNS still has it where it no longer answers (Avahi keeps a record until it expires): it is that entry,
-        // and mDNS's next word on it lists it again.
-        Some(r) => Err(format!(
-            "{} answers, but mDNS still has it at {}, where it does not: it is listed again once mDNS hears it \
-             at its new address (`luchctl refresh`)",
-            r.name, r.address
-        )),
-        None => Err(format!("receiver {id} answered, then went from the list")),
+    let Some(r) = s.found.get(id) else {
+        return Err(format!("receiver {id} answered, then went from the list"));
+    };
+    if listed(s, r) {
+        return Ok((id.to_string(), false));
     }
+    // Left out as not answering at its last check (a TV just switched on, or mDNS's record of an address it left):
+    // it answered now, there; its entry keeps what mDNS knows of it (its service), at the address that answered,
+    // until mDNS says otherwise.
+    let r = s.found.get_mut(id).expect("listed above");
+    (r.address, r.port, r.ifname, r.ifindex) = (
+        reached.address.clone(),
+        reached.port,
+        reached.ifname.clone(),
+        reached.ifindex,
+    );
+    s.silent.remove(id);
+    Ok((id.to_string(), true))
 }
 
 async fn find_progress(conn: &Connection, json: &str) {
@@ -682,11 +690,16 @@ impl Luch {
             host: self.host.clone(),
             discovery: self.discovery.clone(),
         };
-        let (_, id) = find::reach_id(&ctx, conn, &card, via, None)
+        let (_, reached) = find::reach_id(&ctx, conn, &card, via, None)
             .await
             .map_err(fdo::Error::Failed)?;
-        let st = self.st.lock().await;
-        listed_as(&st, &id, discovery::is_own(&id)).map_err(fdo::Error::Failed)
+        let own = discovery::is_own(&reached.id);
+        let (id, moved) =
+            listed_as(&mut *self.st.lock().await, &reached, own).map_err(fdo::Error::Failed)?;
+        if moved {
+            changed(conn).await;
+        }
+        Ok(id)
     }
 
     /// Opens and keeps a control channel; returns the receiver's welcome as JSON. A receiver not paired yet answers
@@ -10767,18 +10780,31 @@ mod tests {
     #[test]
     fn an_added_receiver_is_known_by_its_id() {
         let mut s = State::default();
-        s.found.insert(
-            "tv".into(),
-            test_receiver("192.168.5.20:47800".parse().unwrap()),
-        );
-        assert_eq!(listed_as(&s, "tv", false), Ok("tv".into()));
-        let own = listed_as(&s, "c3018c2f", true).unwrap_err();
-        assert!(own.contains("this computer's own receiver"), "{own}");
-        assert!(listed_as(&s, "gone", false).is_err());
-        // Listed by mDNS where it no longer answers: said so, not taken from its entry.
+        let mut mdns = test_receiver("192.168.5.20:47800".parse().unwrap());
+        mdns.service = "Living room".into();
+        s.found.insert("tv".into(), mdns.clone());
+        assert_eq!(listed_as(&mut s, &mdns, false), Ok(("tv".into(), false)));
+        let mut own = mdns.clone();
+        own.id = "c3018c2f".into();
+        let e = listed_as(&mut s, &own, true).unwrap_err();
+        assert!(e.contains("this computer's own receiver"), "{e}");
+        let mut gone = mdns.clone();
+        gone.id = "gone".into();
+        assert!(listed_as(&mut s, &gone, false).is_err());
+        // Left out at its last check, answering now at the same address (a TV just switched on): listed again.
         s.silent.insert("tv".into());
-        let e = listed_as(&s, "tv", false).unwrap_err();
-        assert!(e.contains("mDNS still has it at 192.168.5.20"), "{e}");
+        assert_eq!(listed_as(&mut s, &mdns, false), Ok(("tv".into(), true)));
+        assert!(listed(&s, &s.found["tv"]));
+        // mDNS's record of an address it left: the entry is at the one that answered, its service kept.
+        s.silent.insert("tv".into());
+        let here = test_receiver("127.0.0.1:47801".parse().unwrap());
+        assert_eq!(listed_as(&mut s, &here, false), Ok(("tv".into(), true)));
+        let r = &s.found["tv"];
+        assert_eq!(
+            (r.address.as_str(), r.port, r.service.as_str()),
+            ("127.0.0.1", 47801, "Living room")
+        );
+        assert!(listed(&s, r));
     }
 
     /// A TV switched off stays in Avahi's cache: the check leaves it out of the list, unless a channel to it is

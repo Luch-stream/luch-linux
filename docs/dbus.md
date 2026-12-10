@@ -277,7 +277,8 @@ them), and the Wi-Fi network a direct connection would leave, for the question t
 Lists a receiver from what a person has: its QR link (`luch://connect?host=…&port=…&t=…`) or its address
 (`host` or `host:port`). It is checked with a probe hello from the interface that reaches it (never a VPN); a
 pairing token in the link goes with the next `Connect`. Returns the receiver's id; one already listed keeps its
-entry, at the address it was found at first (`Receivers` says which; `luchctl add` says so). This computer's own
+entry, at the address it was found at first (`Receivers` says which; `luchctl add` says so), and one left out as not
+answering there is listed again at the address that answered. This computer's own
 receiver (luch-recv) fails with words saying it is. `luchctl add <link|address>`.
 
 ### `Connect(s id) → s`

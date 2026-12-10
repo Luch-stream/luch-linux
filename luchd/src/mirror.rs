@@ -7104,6 +7104,14 @@ mod tests {
         if gst::ElementFactory::find("pulsesrc").is_none() {
             return;
         }
+        // Live by its base class, with no `is-live` of its own: its end is kept from the branch (keep_sound_open).
+        {
+            use gstreamer_base::prelude::BaseSrcExt;
+            let src = gst::ElementFactory::make("pulsesrc").build().unwrap();
+            assert!(src
+                .downcast_ref::<gstreamer_base::BaseSrc>()
+                .is_some_and(|s| s.is_live()));
+        }
         let launch = |video: bool| {
             let desc = format!(
                 "{}pulsesrc name={SOUND_ELEMENT} server=/nonexistent/luch-test-pulse ! fakesink sync=false",
