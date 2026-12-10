@@ -233,15 +233,21 @@ pub async fn handle(
                 .as_str()
                 .ok_or("no TV to move to".to_string())?
                 .to_string();
-            // Listened to before the move, whose end comes only as this signal.
+            // Listened to before the move, whose end comes only as this signal; it names the TVs' rows.
             let mut ends = p.receive_show_moved().await.map_err(err_text)?;
+            let devices = crate::devices(p).await;
+            let (from_ids, to_ids) = (
+                crate::ways::row_ids(&devices, &from),
+                crate::ways::row_ids(&devices, &to),
+            );
             p.move_show(&from, &to).await.map_err(err_text)?;
             // A Cast to a TV not paired yet waits for its PIN (up to 180 s): the move's end comes after that.
             let end = tokio::time::timeout(std::time::Duration::from_secs(200), async {
                 while let Some(m) = ends.next().await {
                     if let Ok(a) = m.args() {
-                        if a.from == from {
-                            return Some((a.moved, a.to.to_string(), a.words.to_string()));
+                        if from_ids.iter().any(|i| i == a.from) && to_ids.iter().any(|i| i == a.to)
+                        {
+                            return Some((a.moved, a.words.to_string()));
                         }
                     }
                 }
@@ -249,8 +255,8 @@ pub async fn handle(
             })
             .await;
             match end {
-                Ok(Some((true, to, words))) => Ok(json!({"to": to, "words": words})),
-                Ok(Some((false, _, words))) => Err(words),
+                Ok(Some((true, words))) => Ok(json!({"to": to, "words": words})),
+                Ok(Some((false, words))) => Err(words),
                 _ => Err("luchd did not say how the move ended".into()),
             }
         }
@@ -282,15 +288,18 @@ pub fn nav_request(req: &Value) -> Result<Nav, String> {
     }
 }
 
-/// A ShowMoved for the extension: `{"event":"moved","from","to"}` when what moved is this browser's cast, which then
-/// belongs to `to`; None for a move that did not happen or another's show.
-pub fn moved_event(owned: &mut Owned, from: &str, to: &str, moved: bool) -> Option<Value> {
-    if !moved || !owned.wants(from) {
-        return None;
-    }
-    owned.stop(from);
+/// A ShowMoved for the extension: `{"event":"moved","from","to"}` when what moved is this browser's cast (`from`:
+/// the ids of the old TV's row, the browser's cast under one of them), which then belongs to `to`; None for a move
+/// that did not happen or another's show.
+pub fn moved_event(owned: &mut Owned, from: &[String], to: &str, moved: bool) -> Option<Value> {
+    let ours = from
+        .iter()
+        .find(|i| owned.wants(i))
+        .filter(|_| moved)?
+        .clone();
+    owned.stop(&ours);
     owned.cast(to);
-    Some(json!({"event": "moved", "from": from, "to": to}))
+    Some(json!({"event": "moved", "from": ours, "to": to}))
 }
 
 /// The receivers this browser cast to: a TV's media_go (a D-Bus signal every luchctl hears) goes only to the browser
@@ -423,11 +432,15 @@ pub async fn run(p: Luch1Proxy<'static>) -> Result<(), String> {
         let out = out.clone();
         let owners = owners.clone();
         let mut moves = p.receive_show_moved().await.map_err(|e| e.to_string())?;
+        let p = p.clone();
         tokio::spawn(async move {
             while let Some(m) = moves.next().await {
                 let Ok(a) = m.args() else { continue };
-                let Some(ev) = moved_event(&mut owners.lock().unwrap(), a.from, a.to, a.moved)
-                else {
+                if !a.moved {
+                    continue;
+                }
+                let from = crate::ways::row_ids(&crate::devices(&p).await, a.from);
+                let Some(ev) = moved_event(&mut owners.lock().unwrap(), &from, a.to, true) else {
                     continue;
                 };
                 if write_frame(&mut *out.lock().unwrap(), &ev).is_err() {
@@ -631,10 +644,12 @@ mod tests {
     fn a_move_of_this_browsers_cast_is_passed_on() {
         let mut o = Owned::default();
         o.cast("tv1");
-        assert_eq!(moved_event(&mut o, "tv1", "tv2", false), None);
-        assert_eq!(moved_event(&mut o, "other", "tv2", true), None);
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(moved_event(&mut o, &ids(&["tv1"]), "tv2", false), None);
+        assert_eq!(moved_event(&mut o, &ids(&["other"]), "tv2", true), None);
+        // ShowMoved names the row; the browser cast under another of its ways.
         assert_eq!(
-            moved_event(&mut o, "tv1", "tv2", true),
+            moved_event(&mut o, &ids(&["row1", "tv1"]), "tv2", true),
             Some(json!({"event": "moved", "from": "tv1", "to": "tv2"}))
         );
         assert!(o.wants("tv2") && !o.wants("tv1"));
