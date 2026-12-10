@@ -500,7 +500,9 @@ group: `{"state": "connecting", "way": "wifi-direct", "step", "say"}` (as `Mirro
   frame) and `sent` (IDRs forced). At most one IDR per 500 ms for the whole session; a request within that wait is
   kept and served at its end.
 
-The same sender numbers are sent to the receiver (`sender_stats`) for its on-screen overlay.
+The same sender numbers are sent to the receiver (`sender_stats`, protocol/schema/sender_stats.json) for its on-screen
+overlay, with `capture` (`screen`, or `screen_off` when the screen saver says the screen is off or locked) so that a
+receiver that gets sound and no picture can say why; there `virtual_monitor` is true or false, here its connector.
 
 Mirroring to a Miracast sink, `receiver` holds the session instead: `way` (`miracast`), `sink`, `agent`, `mode`,
 `codec`, `sound`, `latency_mode`, `idr_requests`, `mbps`, `quirks`, `hdcp_offered`, `uibc_offered` and the stream's

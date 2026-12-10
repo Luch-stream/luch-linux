@@ -4,6 +4,7 @@
 
 use crate::input;
 use crate::media::{self, AudioOut, Media, VideoOut};
+use crate::no_picture::Watch;
 use luch_proto::{
     crypt::Seal,
     red,
@@ -107,6 +108,8 @@ pub struct Params {
     /// The sender said "input" in its hello's `want`: the window's keys, mouse and touch may ask to control it.
     pub wants_input: bool,
     pub prompt: std::sync::Arc<dyn crate::desktop::Prompt>,
+    /// The receiver's place for "no picture" words.
+    pub no_picture: Arc<crate::no_picture::Slot>,
 }
 
 pub struct Session {
@@ -119,9 +122,19 @@ pub struct Session {
     /// The window's input, when there is a picture.
     input: Option<Arc<input::Shared>>,
     key: Option<[u8; luch_proto::crypt::KEY]>,
+    /// Sound and no picture (PROTOCOL.md 4): the counts and the judge.
+    watch: Arc<Watch>,
+    /// For the end's line: who, and "mirror" or "audio".
+    sender: String,
+    mode: &'static str,
 }
 
 impl Session {
+    /// The sender's `sender_stats`: what its capture shows, for the judge of a missing picture.
+    pub fn sender_stats(&self, v: &Value) {
+        self.watch.sender_stats(v);
+    }
+
     pub fn alive(&self) -> bool {
         self.alive.load(Ordering::Relaxed)
     }
@@ -141,6 +154,12 @@ impl Drop for Session {
         for t in self.threads.drain(..) {
             let _ = t.join();
         }
+        eprintln!(
+            "[luch-recv] {}: {} ended: {}",
+            self.sender,
+            self.mode,
+            self.watch.counts()
+        );
         // The players ended with their threads: what they freed goes back to the system.
         give_back_memory();
     }
@@ -181,13 +200,14 @@ fn audio_detail(s: &crate::playout::Stats) -> Value {
 impl Session {
     /// Starts what `start` asks for: mirroring (`video`, maybe `audio`) or sound only (`"mode":"audio"`).
     pub fn start(msg: &Value, p: Params) -> Result<Session, String> {
-        let mode = msg["mode"].as_str().unwrap_or("mirror");
+        let mode = match msg["mode"].as_str().unwrap_or("mirror") {
+            "mirror" => "mirror",
+            "audio" => "audio",
+            other => return Err(format!("mode {other} not supported")),
+        };
         let audio_msg = msg["audio"].as_object();
         if mode == "audio" && audio_msg.is_none() {
             return Err("mode audio needs an audio block".into());
-        }
-        if mode != "mirror" && mode != "audio" {
-            return Err(format!("mode {mode} not supported"));
         }
         let video = if mode == "mirror" {
             let codec = msg["video"]["codec"].as_str().unwrap_or("video/avc");
@@ -246,10 +266,16 @@ impl Session {
         let seal = |k: &Option<[u8; 16]>| k.as_ref().and_then(|k| Seal::new(k));
         let astats = Arc::new(AudioStats::default());
         let has_video = video.is_some();
+        let watch = Arc::new(Watch::new(
+            p.no_picture.clone(),
+            &p.sender,
+            p.prompt.clone(),
+        ));
         let mut threads = Vec::new();
         {
             let (stop, alive, out, astats) =
                 (stop.clone(), alive.clone(), p.out.clone(), astats.clone());
+            let w = watch.clone();
             let (peer, s) = (p.peer, seal(&p.key));
             threads.push(
                 std::thread::Builder::new()
@@ -261,6 +287,7 @@ impl Session {
                             peer,
                             s,
                             &astats,
+                            &w,
                             if has_video { None } else { Some(&out) },
                             &stop,
                             &alive,
@@ -289,11 +316,13 @@ impl Session {
                 );
             }
             let (stop, alive, out) = (stop.clone(), alive.clone(), p.out.clone());
-            let (peer, s, from) = (p.peer, seal(&p.key), shared.clone());
+            let (peer, s, from, w) = (p.peer, seal(&p.key), shared.clone(), watch.clone());
             threads.push(
                 std::thread::Builder::new()
                     .name("luch-recv-video".into())
-                    .spawn(move || picture(vsock, v, peer, s, out, &astats, &from, &stop, &alive))
+                    .spawn(move || {
+                        picture(vsock, v, peer, s, out, &astats, &w, &from, &stop, &alive)
+                    })
                     .map_err(|e| e.to_string())?,
             );
             shared_input = Some(shared);
@@ -306,6 +335,9 @@ impl Session {
             audio_port: ports.1,
             input: shared_input,
             key: p.key,
+            watch,
+            sender: p.sender,
+            mode,
         })
     }
 }
@@ -356,6 +388,7 @@ fn picture(
     seal: Option<Seal>,
     out: Out,
     astats: &AudioStats,
+    watch: &Watch,
     input: &input::Shared,
     stop: &AtomicBool,
     alive: &AtomicBool,
@@ -371,8 +404,11 @@ fn picture(
     let mut tick = Tick::new();
     let mut shown_seq = 0u32;
     let mut asked_decoder_keyframe = None;
+    let mut pushed = 0u64;
     while !stop.load(Ordering::Relaxed) && alive.load(Ordering::Relaxed) {
         if let Ok((n, from)) = sock.recv_from(&mut buf) {
+            // Counted as it reached the socket, from any address (PROTOCOL.md 4, "When sound comes and no picture").
+            watch.video(from);
             if !from_peer(&from, peer) {
                 continue;
             }
@@ -384,6 +420,7 @@ fn picture(
                 let r = asm.push(&h, data);
                 if let Some(f) = r.frame {
                     player.push(&f.data, f.pts_us);
+                    pushed += 1;
                     tick.frames += 1;
                     tick.host_sum += f.host as u64;
                     shown_seq = f.seq;
@@ -423,6 +460,11 @@ fn picture(
             break;
         }
         if tick.at.elapsed() >= Duration::from_secs(1) {
+            watch.tick();
+            watch.picture_counts(
+                pushed,
+                (asm.lost + astats.lost.load(Ordering::Relaxed)) as u64,
+            );
             let shown = player.shown().frames.load(Ordering::Relaxed);
             let lat = player.shown().latency_us.load(Ordering::Relaxed);
             let n = shown.wrapping_sub(tick.shown_before);
@@ -454,7 +496,11 @@ fn picture(
                 ..Tick::new()
             };
         }
-    }
+    } // For the end's line: what came to the last.
+    watch.picture_counts(
+        pushed,
+        (asm.lost + astats.lost.load(Ordering::Relaxed)) as u64,
+    );
 }
 
 fn round1(v: f64) -> f64 {
@@ -471,6 +517,7 @@ fn sound(
     peer: IpAddr,
     seal: Option<Seal>,
     stats: &AudioStats,
+    watch: &Watch,
     out: Option<&Out>,
     stop: &AtomicBool,
     alive: &AtomicBool,
@@ -525,6 +572,7 @@ fn sound(
         if h.kind != KIND_AUDIO || h.data_shards != 1 {
             continue;
         }
+        watch.audio();
         let mut frame = data[..data.len().min(h.len as usize)].to_vec();
         if let Some(s) = &seal {
             if !s.open(&h.to_bytes(), &mut frame) {

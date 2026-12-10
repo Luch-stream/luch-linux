@@ -16,7 +16,8 @@ use std::{
 };
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
-struct Codes(UnboundedSender<String>);
+/// The codes shown go to the channel; what is told and taken down to `Seen::told`.
+struct Codes(UnboundedSender<String>, Arc<Mutex<Seen>>);
 
 impl Prompt for Codes {
     fn code(&self, _: &str, code: &str) -> Asked {
@@ -26,7 +27,14 @@ impl Prompt for Codes {
     fn ask(&self, _: &str, _: &str) -> Option<Asked> {
         None
     }
-    fn tell(&self, _: &str, _: &str, _: &str) {}
+    fn tell(&self, key: &str, summary: &str, _: &str) {
+        let mut g = self.1.lock().unwrap_or_else(|e| e.into_inner());
+        g.told.push(format!("up {key}: {summary}"));
+    }
+    fn untell(&self, key: &str) {
+        let mut g = self.1.lock().unwrap_or_else(|e| e.into_inner());
+        g.told.push(format!("down {key}"));
+    }
 }
 
 #[derive(Default)]
@@ -37,6 +45,8 @@ struct Seen {
     units: Vec<(Vec<u8>, u32)>,
     loud: usize,
     frames: usize,
+    /// What the receiver put on the screen and took down.
+    told: Vec<String>,
 }
 
 struct Rec(Arc<Mutex<Seen>>);
@@ -134,7 +144,7 @@ async fn receiver_with(
             tls_port: 0,
             media: Arc::new(Rec(seen.clone())),
         },
-        Arc::new(Codes(tx)),
+        Arc::new(Codes(tx, seen.clone())),
     )
     .await
     .unwrap();
@@ -304,6 +314,67 @@ async fn a_programs_own_media_gets_the_picture_and_the_sound() {
     let w = again.until("welcome").await.unwrap();
     assert_eq!(w["v"], 1);
     assert!(codes.try_recv().is_err(), "no code the second time");
+    drop(running);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Sound and no picture (PROTOCOL.md 4, "When sound comes and no picture"): 5 s after the start, with the sender's
+/// stats saying its shared window is hidden, the words go up; the first video datagram takes them down.
+#[tokio::test(flavor = "multi_thread")]
+async fn sound_and_no_picture_is_said_and_unsaid() {
+    let (running, mut codes, seen, dir) = receiver().await;
+    let host: IpAddr = [127, 0, 0, 1].into();
+    let me = Laptop::new();
+    let (mut c, _) = testing::pair(host, running.tls_port, &me, || async {
+        tokio::time::timeout(Duration::from_secs(5), codes.recv())
+            .await
+            .ok()
+            .flatten()
+    })
+    .await
+    .unwrap();
+    // From before the start: the session's own clock starts later, so 5 s here is at least as long.
+    let start = std::time::Instant::now();
+    c.send(json!({"t": "start", "mode": "mirror",
+        "video": {"codec": "video/avc", "width": 320, "height": 240, "fps": 30},
+        "audio": {"codec": "audio/pcm", "rate": 48000, "channels": 2, "frame_ms": 5}}))
+        .await;
+    let ready = c.until("ready").await.unwrap();
+    let mut video = testing::Media::new(&ready, "video_port", host).unwrap();
+    let mut audio = testing::Media::new(&ready, "audio_port", host).unwrap();
+    let silence = vec![0u8; 960];
+    let says = |what: &str| {
+        seen.lock()
+            .unwrap()
+            .told
+            .iter()
+            .any(|t| t.starts_with(what))
+    };
+    let mut k = 0u32;
+    while start.elapsed() < Duration::from_secs(8) && !says("up no_picture") {
+        audio.audio(&silence, false, k * 5_000);
+        k += 1;
+        if k % 200 == 1 {
+            c.send(json!({"t": "sender_stats", "fps": 0, "capture": "app_hidden"}))
+                .await;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let after = start.elapsed();
+    assert!(
+        says("up no_picture: Linux Laptop shares one app"),
+        "{:?}",
+        seen.lock().unwrap().told
+    );
+    assert!(after >= Duration::from_secs(5), "not before 5 s: {after:?}");
+    let mut au = vec![0, 0, 0, 1, 9, 0xf0, 0, 0, 1, 5];
+    au.extend(std::iter::repeat_n(7u8, 1000));
+    video.video(&au, true, 0);
+    let until = std::time::Instant::now() + Duration::from_secs(3);
+    while std::time::Instant::now() < until && !says("down no_picture") {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(says("down no_picture"), "{:?}", seen.lock().unwrap().told);
     drop(running);
     let _ = std::fs::remove_dir_all(dir);
 }
