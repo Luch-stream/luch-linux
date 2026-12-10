@@ -587,6 +587,62 @@ async fn a_dlna_tv_stopped_on_its_remote_or_by_us() {
     assert_eq!(fake.av.lock().unwrap().state, "STOPPED");
 }
 
+/// A show paused at 0:30 cast again (a re-cast, a hand-over from mirroring) starts there and stays paused: a DLNA
+/// renderer is sent the Seek before Play, so it never plays from the start first; one that seeks only once it plays
+/// still gets there.
+#[tokio::test]
+async fn a_dlna_tv_given_a_paused_show_seeks_before_it_plays() {
+    let srv = files().await;
+    let msg = cast::build(
+        &video_and_subs()[..1],
+        &cast::Options {
+            start: 30.0,
+            paused: true,
+            ..Default::default()
+        },
+        &srv,
+        LOOPBACK,
+        LOOPBACK,
+    )
+    .unwrap();
+    for refuses in [false, true] {
+        let fake = FakeRenderer::start(600.0).await;
+        fake.av.lock().unwrap().no_seek_stopped = refuses;
+        let http = reqwest::Client::new();
+        let d = ssdp::describe(&http, &fake.location)
+            .await
+            .unwrap()
+            .unwrap();
+        let (_s, mut rx) = play(&d, Media::from_message(&msg).unwrap(), &http)
+            .await
+            .unwrap();
+        let p = until(&mut rx, is("paused")).await;
+        assert!(p["pos"].as_f64().unwrap() >= 30.0, "{p}");
+        let a = fake.av.lock().unwrap();
+        let at = |x: &str| a.actions.iter().position(|y| y == x);
+        if refuses {
+            assert!(
+                at("Play") < a.actions.iter().rposition(|y| y == "Seek"),
+                "{:?}",
+                a.actions
+            );
+        } else {
+            assert!(at("Seek").unwrap() < at("Play").unwrap(), "{:?}", a.actions);
+            assert_eq!(
+                a.played_from,
+                [30.0],
+                "played from 0:30, never from the start"
+            );
+            assert_eq!(
+                a.actions.iter().filter(|x| *x == "Seek").count(),
+                1,
+                "{:?}",
+                a.actions
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_chromecast_plays_with_subtitles_and_obeys() {
     let fake = FakeCast::start(30.0).await;

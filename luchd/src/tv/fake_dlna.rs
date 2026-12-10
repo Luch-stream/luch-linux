@@ -85,6 +85,10 @@ pub struct Av {
     pub fetches: Vec<Fetch>,
     /// GetProtocolInfo's Sink.
     pub sink: String,
+    /// Seek answered 701 while STOPPED (AVTransport lets a renderer seek there or not).
+    pub no_seek_stopped: bool,
+    /// Where it played from each time it started playing (seconds), in order.
+    pub played_from: Vec<f64>,
 }
 
 impl Av {
@@ -94,6 +98,8 @@ impl Av {
         if self.state == "TRANSITIONING" && self.ready_at.is_some_and(|t| now >= t) {
             self.state = "PLAYING";
             self.since = self.ready_at.take();
+            let from = self.pos;
+            self.played_from.push(from);
         }
         if self.state == "PLAYING" {
             if let Some(s) = self.since {
@@ -136,6 +142,8 @@ impl FakeRenderer {
             actions: Vec::new(),
             fetches: Vec::new(),
             sink: TV_SINK.into(),
+            no_seek_stopped: false,
+            played_from: Vec::new(),
         }));
         let (desc, a) = (DESCRIPTION.replace("{UDN}", &udn), av.clone());
         tokio::spawn(async move {
@@ -456,7 +464,8 @@ async fn act(
             if !["REL_TIME", "ABS_TIME"].contains(&args["Unit"].as_str()) {
                 return Err((710, "Seek mode not supported"));
             }
-            if !["PLAYING", "PAUSED_PLAYBACK"].contains(&a.state) {
+            let stopped_ok = a.state == "STOPPED" && !a.no_seek_stopped;
+            if !["PLAYING", "PAUSED_PLAYBACK"].contains(&a.state) && !stopped_ok {
                 return Err((701, "Transition not available"));
             }
             let t = parse_hms(&args["Target"]).ok_or((711, "Illegal seek target"))?;

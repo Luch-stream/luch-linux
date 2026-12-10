@@ -219,10 +219,24 @@ async fn play_with(
         ],
     )
     .await?;
+    // Where it starts goes before Play (AVTransport lets a stopped renderer seek), so a show paused at 0:30 and cast
+    // again never plays from the start first; a renderer that seeks only once it plays is sought then (`run`).
+    let sought = m.start > 0.0
+        && av
+            .call(
+                "Seek",
+                &[
+                    ("InstanceID", "0"),
+                    ("Unit", "REL_TIME"),
+                    ("Target", &hms(m.start)),
+                ],
+            )
+            .await
+            .is_ok();
     av.call("Play", &[("InstanceID", "0"), ("Speed", "1")])
         .await?;
     let (s, ends, states) = session();
-    tokio::spawn(run(av, rc, ends, m));
+    tokio::spawn(run(av, rc, ends, m, sought));
     Ok((s, states))
 }
 
@@ -412,14 +426,14 @@ async fn poll(av: &Soap) -> Result<Seen, String> {
 }
 
 /// The session: polls the TV, tells its state, does what it is asked, until it ends.
-async fn run(av: Soap, rc: Option<Soap>, mut ends: Ends, m: Media) {
+async fn run(av: Soap, rc: Option<Soap>, mut ends: Ends, m: Media, sought: bool) {
     let started = Instant::now();
     let mut seen = Seen::default();
     let mut played = false;
     let mut playing_since: Option<Instant> = None;
     let mut failures = 0;
-    // A start position and a paused start can only be set once the TV plays.
-    let mut start_at = (m.start > 0.0).then_some(m.start);
+    // A start position not taken before Play (`sought`), and a paused start, are set once the TV plays.
+    let mut start_at = (m.start > 0.0 && !sought).then_some(m.start);
     let mut pause_once = m.paused;
     let mut tick = tokio::time::interval(POLL);
     let why = loop {

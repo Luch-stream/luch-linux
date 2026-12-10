@@ -1298,5 +1298,19 @@ mod tests {
         assert_eq!(l["activeTrackIds"], json!([1]));
         assert_eq!(l["currentTime"], 12.0);
         assert_eq!(l["autoplay"], true);
+        // A show paused at 0:30 cast again: where it starts and that it stays paused go in the one LOAD, so the
+        // receiver never plays from the start first.
+        let paused = load(
+            &Media {
+                start: 30.0,
+                paused: true,
+                ..m
+            },
+            "s-1",
+        );
+        assert_eq!(
+            (paused["currentTime"].clone(), paused["autoplay"].clone()),
+            (json!(30.0), json!(false))
+        );
     }
 }
