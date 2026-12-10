@@ -3,33 +3,29 @@ on:
   push:
     branches: [main, dev]
     tags: ['v*']
-  # main's arm64 package, every night (see the matrix).
+  # main's packages once a night as well: a push cancels its branch's earlier build, so with several pushes an hour
+  # this is the build that always finishes.
   schedule:
     - cron: '30 1 * * *'
   workflow_dispatch:
-# A branch's push cancels its earlier push's build (Forgejo's default); a nightly or hand-started build is in a group
-# of its own and is not cancelled by pushes.
+# A branch's push cancels its earlier push's build (Forgejo's default); a nightly, tag's or hand-started build is in a
+# group of its own and is not cancelled by pushes.
 concurrency:
   group: rpm-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'push' }}
 jobs:
   rpm:
     name: RPM (${{ matrix.arch }})
-    # A runner on an ARM machine registered for Luch would build arm64 natively (and could then on every push):
-    # runs-on: ${{ matrix.arch == 'arm64' && '<its label>' || 'als-huge' }}
-    runs-on: als-huge
+    # arm64 is built natively on Luch's own ARM runner (an Apple Silicon Mac, OrbStack; privileged, --cgroupns=host
+    # for hasherc's nested podman), amd64 on ALS's.
+    runs-on: ${{ matrix.arch == 'arm64' && 'luch-arm64' || 'als-huge' }}
     container:
       image: altlinux.space/alt-gnome/hasherc:latest
     strategy:
       fail-fast: false
       matrix:
-        # arch is Go's name: amd64 is x86_64, arm64 is aarch64. hasherc builds arm64 in arm64 containers, on this
-        # x86_64 runner under its qemu (binfmt_misc): over an hour. A branch's next push cancels its running build
-        # (concurrency above), and main has several an hour, so a branch push builds amd64 only; arm64 is built for
-        # v* tags, every night and by hand.
-        arch: >-
-          ${{ fromJSON(startsWith(github.ref, 'refs/heads/') && github.event_name == 'push'
-          && '["amd64"]' || '["amd64", "arm64"]') }}
+        # arch is Go's name: amd64 is x86_64, arm64 is aarch64.
+        arch: [amd64, arm64]
     steps:
       - name: Install tools
         run: apt-get update && apt-get install -y jq /usr/bin/add_changelog fuse-overlayfs git rust rust-cargo
@@ -84,3 +80,12 @@ jobs:
             curl -fsS "${auth[@]}" -F "attachment=@$f" "$api/releases/$id/assets?name=$name" > /dev/null
             echo "attached $name"
           done
+      # The ARM runner keeps the apt, hasherc and nested podman caches between runs (in its own config): what a run
+      # leaves there goes, and so do packages no run has read for two weeks. Elsewhere they go with the container.
+      - name: Caches are tidied
+        if: always()
+        run: |
+          podman rm -a -f -t 0 || :
+          podman volume prune -f || :
+          podman image prune -f || :
+          find /var/cache/apt/archives ~/.cache/hasherc/_cache -name '*.rpm' -atime +14 -delete 2> /dev/null || :
