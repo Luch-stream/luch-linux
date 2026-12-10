@@ -61,32 +61,39 @@ cleanup() {
     if [ -f $CONF ]; then
         rm -f $CONF
         modprobe -r mac80211_hwsim 2>/dev/null
+        systemctl restart wpa_supplicant 2>/dev/null
         systemctl restart NetworkManager
     fi
 }
 
 # --- the radios ---------------------------------------------------------------------------------------------------
 cleanup
-if ! modprobe mac80211_hwsim radios=3 2>/dev/null; then
-    echo "p2p-hwsim: SKIP: this kernel has no mac80211_hwsim ($(uname -r))"
-    exit 77
-fi
-mkdir -p $RUN
-i=0
-while [ $i -lt 50 ] && ! { [ -e /sys/class/net/wlan0 ] && [ -e /sys/class/net/wlan2 ]; }; do sleep 0.1; i=$((i + 1)); done
-check "three simulated radios (wlan0-wlan2)" test -e /sys/class/net/wlan2
-
-# NetworkManager keeps wlan0 (and its Wi-Fi Direct device); the TVs' radios are theirs.
-mkdir -p /etc/NetworkManager/conf.d
-# Everything else stays out of its hands (a VM's or runner's own network included).
+# NetworkManager keeps wlan0 (and its Wi-Fi Direct device); the TVs' radios are theirs, and everything else stays out
+# of its hands (a VM's or runner's own network included). Written, and NetworkManager and wpa_supplicant stopped,
+# before the radios come: a NetworkManager that sees them first hands wlan1 and wlan2 to wpa_supplicant, whose Wi-Fi
+# Direct devices then outlive it and leave none for the TVs' own wpa_supplicants.
+mkdir -p /etc/NetworkManager/conf.d $RUN
 cat >$CONF <<'EOF'
 [keyfile]
 unmanaged-devices=*,except:interface-name:wlan0,except:interface-name:p2p-dev-wlan0
 [device]
 wifi.backend=wpa_supplicant
 EOF
-systemctl restart wpa_supplicant 2>/dev/null
-systemctl restart NetworkManager
+systemctl stop NetworkManager
+systemctl stop wpa_supplicant 2>/dev/null
+if ! modprobe mac80211_hwsim radios=3 2>/dev/null; then
+    echo "p2p-hwsim: SKIP: this kernel has no mac80211_hwsim ($(uname -r))"
+    cleanup
+    exit 77
+fi
+i=0
+while [ $i -lt 50 ] && ! { [ -e /sys/class/net/wlan0 ] && [ -e /sys/class/net/wlan2 ]; }; do sleep 0.1; i=$((i + 1)); done
+check "three simulated radios (wlan0-wlan2)" test -e /sys/class/net/wlan2
+# Any Wi-Fi Direct device left on them all the same goes.
+for w in $(iw dev | awk '/wdev/ {w = $2} /type P2P-device/ {print w}'); do iw wdev "$w" del; done
+check "no Wi-Fi Direct device on the radios before anyone starts" sh -c "! iw dev | grep -q 'type P2P-device'"
+systemctl start wpa_supplicant 2>/dev/null
+systemctl start NetworkManager
 
 # --- the TVs -------------------------------------------------------------------------------------------------------
 # tv N IFACE NAME WFD: a wpa_supplicant of its own on IFACE, a display (WSC category 7), waiting to be found.
@@ -219,11 +226,13 @@ diag() {
     ps -eo pid,args | grep '[w]pa_supplicant'
     systemctl cat wpa_supplicant 2>/dev/null | grep -i '^ExecStart'
     nmcli device
-    busctl call $WPAS /fi/w1/wpa_supplicant1 org.freedesktop.DBus.Properties Get ss $WPAS Interfaces 2>&1
+    for o in $(busctl get-property $WPAS /fi/w1/wpa_supplicant1 $WPAS Interfaces | cut -d' ' -f3- | tr -d '"'); do
+        echo "wpa_supplicant $o: $(busctl get-property $WPAS "$o" $WPAS.Interface Ifname)"
+    done
     for n in 1 2; do
         echo "--- tv$n status"; wpa_cli -p $RUN/tv$n -i wlan$n status 2>&1
         echo "--- tv$n interfaces"; ls $RUN/tv$n 2>&1
-        echo "--- tv$n log (tail)"; tail -n 40 $RUN/tv$n.log 2>/dev/null
+        echo "--- tv$n log (P2P setup)"; grep -E 'p2p-dev|P2P: (Add|Remov|Fail|Could)|Failed|failed' $RUN/tv$n.log 2>/dev/null | head -n 30
     done
     echo "--- journal"; journalctl -b --no-pager -u NetworkManager -u wpa_supplicant 2>/dev/null | tail -n 80
 }
