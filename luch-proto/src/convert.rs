@@ -46,7 +46,7 @@ pub const TEXT_SUBS: [&str; 4] = [
     "text/vtt",
 ];
 /// Subtitle tracks of pictures (PGS, DVD's VobSub, DVB): no HLS player reads them, so the one shown first is burnt
-/// into the picture.
+/// into the picture when the file marks it forced.
 pub const IMAGE_SUBS: [&str; 3] = [
     "application/pgs",
     "application/vobsub",
@@ -167,7 +167,7 @@ pub struct Plan {
     #[serde(default)]
     pub subs: Vec<usize>,
     /// The picture subtitle track burnt into the re-encoded picture (its place in `Probe::s`): the one shown first,
-    /// when it is of pictures.
+    /// when it is of pictures and the file marks it forced (one marked default alone is left out).
     #[serde(default)]
     pub burn: Option<usize>,
 }
@@ -506,10 +506,11 @@ fn plan_inner(
     let sound = (!sound_ok)
         .then(|| a.map(|a| sound_out(welcome, a)))
         .flatten();
-    // The subtitle track shown first, when it is of pictures, is burnt into the picture: re-encoded even where it
-    // could have been copied.
-    let burn = shown_sub(probe)
-        .filter(|k| probe.v.is_some() && IMAGE_SUBS.contains(&probe.s[*k].codec.as_str()));
+    // The subtitle track shown first, when it is of pictures and the file marks it forced, is burnt into the picture:
+    // re-encoded even where it could have been copied. One marked default alone is left out, the picture untouched.
+    let burn = shown_sub(probe).filter(|k| {
+        probe.v.is_some() && probe.s[*k].forced && IMAGE_SUBS.contains(&probe.s[*k].codec.as_str())
+    });
     if let Some(k) = burn {
         why.push(format!(
             "subtitles {} burnt in (the picture re-encoded)",
@@ -1312,8 +1313,8 @@ mod tests {
         );
     }
 
-    /// The picture track shown first (forced before default) is burnt in, which re-encodes a picture that would have
-    /// been copied, and says so; never when the file goes as it is.
+    /// The picture track shown first is burnt in when the file marks it forced (default alone is not enough), which
+    /// re-encodes a picture that would have been copied, and says so; never when the file goes as it is.
     #[test]
     fn a_picture_track_shown_first_is_burnt_in() {
         let mut p = probe("video/x-msvideo", AVC, 1920, 1080, AC3);
@@ -1334,11 +1335,27 @@ mod tests {
             plan.why
         );
         assert_eq!(plan.subs, [0], "the text track still offered");
-        // Default, not forced: a DVD's track burnt in too.
-        p.s = vec![sub("application/vobsub", "", true, false)];
+        // Forced alone: a DVD's track burnt in too.
+        p.s = vec![sub("application/vobsub", "", false, true)];
         assert_eq!(super::plan(&tv_4k(), &p, 0, &ENC).burn, Some(0));
+        // Default, not forced: shown first, yet only a forced track is burnt in; left out, the picture copied.
+        p.s = vec![
+            sub("application/pgs", "eng", true, false),
+            sub("application/x-subrip", "eng", false, false),
+        ];
+        assert_eq!(shown_sub(&p), Some(0));
+        let copied = super::plan(&tv_4k(), &p, 0, &ENC);
+        assert_eq!(
+            (copied.way, copied.burn, copied.subs),
+            (Way::Remux, None, vec![1])
+        );
+        assert!(
+            !copied.why.iter().any(|w| w.contains("burnt in")),
+            "{:?}",
+            copied.why
+        );
         // Not marked at all: left out, the picture copied.
-        p.s[0].default = false;
+        p.s = vec![sub("application/vobsub", "", false, false)];
         let copied = super::plan(&tv_4k(), &p, 0, &ENC);
         assert_eq!((copied.way, copied.burn), (Way::Remux, None));
         // The text track shown first: nothing burnt.
