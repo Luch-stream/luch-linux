@@ -115,6 +115,25 @@ impl Redact {
         label
     }
 
+    /// A sender this computer received from (luch-recv): "Sender N" for its name. Senders are named after people.
+    pub fn sender(&mut self, name: &str) {
+        if !self.on
+            || self
+                .names
+                .iter()
+                .any(|(n, _)| n.eq_ignore_ascii_case(name.trim()))
+        {
+            return;
+        }
+        let n = self
+            .names
+            .iter()
+            .filter(|(_, l)| l.starts_with("Sender "))
+            .count()
+            + 1;
+        self.name(name, &format!("Sender {n}"));
+    }
+
     fn name(&mut self, what: &str, label: &str) {
         let w = what.trim();
         if w.chars().count() < 3
@@ -515,6 +534,42 @@ pub fn journal(
     tail(&text, max).to_string()
 }
 
+/// The names of the senders paired with luch-recv (its paired.json, under ~/.config/luch-recv): none without it.
+fn recv_paired_names() -> Vec<String> {
+    let dir = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
+    let Some(text) =
+        dir.and_then(|d| std::fs::read_to_string(d.join("luch-recv/paired.json")).ok())
+    else {
+        return Vec::new();
+    };
+    paired_names(&text)
+}
+
+/// The `name`s of luch-recv's paired.json.
+fn paired_names(text: &str) -> Vec<String> {
+    let v: Value = serde_json::from_str(text).unwrap_or_default();
+    v["paired"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p["name"].as_str())
+        .filter(|n| !n.trim().is_empty())
+        .map(String::from)
+        .collect()
+}
+
+/// The senders' names in luch-recv's log: `[luch-recv] hello from <name> <address> app=...`.
+fn hellos(log: &str) -> impl Iterator<Item = &str> {
+    log.lines().filter_map(|l| {
+        let rest = &l[l.find("[luch-recv] hello from ")? + "[luch-recv] hello from ".len()..];
+        let before_app = &rest[..rest.find(" app=")?];
+        let (name, _address) = before_app.rsplit_once(' ')?;
+        Some(name)
+    })
+}
+
 /// At most the last `max` bytes of `s`, from the start of a line.
 fn tail(s: &str, max: usize) -> &str {
     if s.len() <= max {
@@ -669,6 +724,8 @@ pub struct Snapshot {
     pub shell_log: String,
     /// This computer as a receiver (luch-recv): its sessions, and what it said of a missing picture (PROTOCOL.md 4).
     pub recv_log: String,
+    /// The names of the senders paired with luch-recv: hidden in every file, as those in its log's hellos.
+    pub recv_senders: Vec<String>,
     pub devices: Vec<Device>,
     /// The other TVs and receivers found (id, name): not in the report, but their names may be in the logs.
     pub others: Vec<(String, String)>,
@@ -932,6 +989,14 @@ pub fn write(s: &Snapshot, dir: &Path) -> io::Result<Value> {
     for (id, name) in &s.others {
         r.receiver(id, &[name]);
     }
+    for name in s
+        .recv_senders
+        .iter()
+        .map(String::as_str)
+        .chain(hellos(&s.recv_log))
+    {
+        r.sender(name);
+    }
     let base = s.when.file_name();
     let path = (1..)
         .map(|n| {
@@ -953,13 +1018,14 @@ pub fn write(s: &Snapshot, dir: &Path) -> io::Result<Value> {
         ("about.txt".into(), about(s, &labels)),
         ("computer/luchd.log".into(), s.computer_log.clone()),
         ("computer/gnome-shell.log".into(), s.shell_log.clone()),
-        ("computer/luch-recv.log".into(), s.recv_log.clone()),
     ];
     for (d, label) in s.devices.iter().zip(&labels) {
         if let Ok(log) = &d.log {
             entries.push((format!("receivers/{}.log", file_safe(label)), log.clone()));
         }
     }
+    // After the receivers': their addresses keep the stand-ins they had before it came.
+    entries.push(("computer/luch-recv.log".into(), s.recv_log.clone()));
     for (n, c) in s.crashes.iter().enumerate() {
         entries.push((
             format!("crash-reports/{}.json", n + 1),
@@ -1232,6 +1298,7 @@ pub(crate) async fn report(
         computer_log,
         shell_log,
         recv_log,
+        recv_senders: recv_paired_names(),
         others: found
             .values()
             .filter(|r| !ids.contains(&r.id))
@@ -1474,9 +1541,12 @@ mod tests {
                            luchd: found (dlna): Neighbours' Telly\n"
                 .into(),
             shell_log: "(no lines from the GNOME extension)\n".into(),
-            recv_log: "[luch-recv] Pixel: no picture 5 s after the start: not_arriving; sound packets 250, \
-                       video datagrams 0, sender says fps 60\n"
+            recv_log: "2026-01-02T03:04:05 [luch-recv] hello from Anna's Pixel 192.168.7.30 app=luch-android/0.7 (TLS)\n\
+                       [luch-recv] Anna's Pixel: no picture 5 s after the start: not_arriving; sound packets 250, \
+                       video datagrams 0, sender says fps 60\n\
+                       [luch-recv] Paired with Galaxy Tab of Boris\n"
                 .into(),
+            recv_senders: vec!["Galaxy Tab of Boris".into()],
             devices: vec![
                 Device {
                     id: "aaaaaaaa-0000-4000-8000-000000000001".into(),
@@ -1552,8 +1622,11 @@ mod tests {
         let all: String = files.values().cloned().collect();
         assert!(files["computer/luchd.log"].contains("found (dlna): Receiver 3\n"));
         assert!(files["computer/luch-recv.log"]
-            .contains("no picture 5 s after the start: not_arriving"));
+            .contains("[luch-recv] Sender 2: no picture 5 s after the start: not_arriving"));
+        assert!(files["computer/luch-recv.log"].contains("Paired with Sender 1"));
         for secret in [
+            "Pixel",
+            "Boris",
             "Telly",
             "anna",
             "Living room",
@@ -1611,6 +1684,20 @@ mod tests {
             .ends_with("Luch-report-2026-01-02-0304-2.zip"));
         assert!(!dir.join("Luch-report-2026-01-02-0304.zip.part").exists());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn luch_recvs_paired_senders_are_read_and_its_hellos_found() {
+        assert_eq!(
+            paired_names(
+                r#"{"paired": [{"fp": "ab", "name": "Anna's Pixel"}, {"fp": "cd", "name": ""}, {"fp": "ef"}]}"#
+            ),
+            ["Anna's Pixel"]
+        );
+        assert!(paired_names("not json").is_empty());
+        let log = "2026-01-02 [luch-recv] hello from Anna's Pixel 192.168.7.30 app=luch-android/0.7 (TLS)\n\
+                   [luch-recv] hello from mac 10.0.0.2 app=? (plain)\n[luch-recv] Anna's Pixel: mirror ended\n";
+        assert_eq!(hellos(log).collect::<Vec<_>>(), ["Anna's Pixel", "mac"]);
     }
 
     #[test]
