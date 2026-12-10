@@ -58,6 +58,8 @@ pub struct Receiver {
     pub caps: Welcome,
     current: Mutex<Option<Current>>,
     conns: AtomicU64,
+    /// Where a session's "no picture" words go up, one session's at a time (PROTOCOL.md 4).
+    no_picture: Arc<crate::no_picture::Slot>,
 }
 
 /// The session on screen, and whose it is.
@@ -91,6 +93,7 @@ impl Receiver {
             media,
             current: Mutex::new(None),
             conns: AtomicU64::new(0),
+            no_picture: Arc::default(),
         }
     }
 
@@ -476,6 +479,9 @@ impl Conn {
                     if std::env::var_os("LUCH_RECV_DEBUG").is_some() {
                         eprintln!("[luch-recv] sender: {v}");
                     }
+                    if let Some(s) = self.session.lock().unwrap().as_ref() {
+                        s.sender_stats(&v);
+                    }
                 }
                 "start" => self.start(&v).await,
                 "stop" => {
@@ -826,6 +832,7 @@ impl Conn {
             media: rx.media.clone(),
             wants_input: self.wants_input && rx.media.about().input,
             prompt: rx.prompt.clone(),
+            no_picture: rx.no_picture.clone(),
         };
         let msg = v.clone();
         // GStreamer's pipelines start on a thread that may block for a moment.

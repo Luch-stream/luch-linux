@@ -1575,6 +1575,118 @@ impl Drop for ScreenAwake {
     }
 }
 
+/// Whether the screen is off, blanked or locked (PROTOCOL.md 4, sender_stats' `capture` screen_off), as the screen
+/// saver's GetActive says, asked once a second on a task of its own: org.freedesktop.ScreenSaver at the path that took
+/// luchd's inhibition (KDE and others; KDE says true only while its locker runs), then org.gnome.ScreenSaver (GNOME
+/// Shell) and org.freedesktop.ScreenSaver's usual path. Not known (None) while none answers; asked again each second.
+struct ScreenWatch {
+    /// 0 not known, 1 on, 2 off.
+    state: Arc<std::sync::atomic::AtomicU8>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl ScreenWatch {
+    fn start(awake: &ScreenAwake) -> Self {
+        let given = awake.0.as_ref().map(|(c, p, _)| (c.clone(), p.clone()));
+        let state = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let st = state.clone();
+        let task = tokio::spawn(async move {
+            let (conn, path) = match given {
+                Some((c, p)) => (c, Some(p)),
+                // The inhibition failed: a connection of its own, made once.
+                None => match zbus::Connection::session().await {
+                    Ok(c) => (c, None),
+                    Err(_) => return,
+                },
+            };
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            loop {
+                tick.tick().await;
+                let active = tokio::time::timeout(
+                    Duration::from_millis(500),
+                    screen_saver_active(&conn, path.as_deref()),
+                )
+                .await
+                .ok()
+                .flatten();
+                st.store(
+                    match active {
+                        None => 0,
+                        Some(false) => 1,
+                        Some(true) => 2,
+                    },
+                    Ordering::Relaxed,
+                );
+            }
+        });
+        ScreenWatch { state, task }
+    }
+
+    fn off(&self) -> Option<bool> {
+        match self.state.load(Ordering::Relaxed) {
+            1 => Some(false),
+            2 => Some(true),
+            _ => None,
+        }
+    }
+}
+
+impl Drop for ScreenWatch {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// The first screen saver that answers GetActive, on `conn` (`path`: where luchd's inhibition went).
+async fn screen_saver_active(conn: &zbus::Connection, path: Option<&str>) -> Option<bool> {
+    const FDO: &str = "org.freedesktop.ScreenSaver";
+    let mut tried: Vec<(&str, &str, &str)> = Vec::new();
+    if let Some(p) = path {
+        tried.push((FDO, p, FDO));
+    }
+    tried.push((
+        "org.gnome.ScreenSaver",
+        "/org/gnome/ScreenSaver",
+        "org.gnome.ScreenSaver",
+    ));
+    tried.push((FDO, "/org/freedesktop/ScreenSaver", FDO));
+    for (name, path, iface) in tried {
+        if let Ok(p) = zbus::Proxy::new(conn, name, path, iface).await {
+            if let Ok(active) = p.call::<_, _, bool>("GetActive", &()).await {
+                return Some(active);
+            }
+        }
+    }
+    None
+}
+
+/// sender_stats' `capture` (PROTOCOL.md 4, "When sound comes and no picture"): screen_off when the screen saver says
+/// the screen is off or locked (`off`), the whole screen when it says it is on and a screen is shared; nothing when
+/// not known: a shared window that is minimized or behind others cannot be told from one that is still (the portal's
+/// stream just sends nothing new), so luchd never says app_hidden, and sound only has no capture of the picture.
+fn capture_shows(off: Option<bool>, window: bool, audio_only: bool) -> Option<&'static str> {
+    use luch_proto::msg::{CAPTURE_SCREEN, CAPTURE_SCREEN_OFF};
+    match off {
+        _ if audio_only => None,
+        Some(true) => Some(CAPTURE_SCREEN_OFF),
+        Some(false) if !window => Some(CAPTURE_SCREEN),
+        _ => None,
+    }
+}
+
+/// sender_stats as it goes on the wire and to D-Bus: a whole number of frames as an integer (`"fps": 60`, as luchd
+/// always sent it; luchctl, luch-gui and the GNOME extension read it so).
+fn sender_value(s: &luch_proto::msg::SenderStats) -> Value {
+    let mut v = luch_proto::msg::Message::to_value(s);
+    if let Some(f) = s
+        .fps
+        .filter(|f| f.fract() == 0.0 && *f >= 0.0 && *f < u32::MAX as f64)
+    {
+        v["fps"] = json!(f as u64);
+    }
+    v
+}
+
 /// Messages to the control-channel task.
 pub enum Cmd {
     Bye,
@@ -1698,6 +1810,12 @@ impl IdrGate {
             &self.asked
         };
         counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A keyframe asked for by luchd itself (a first-frame nudge, ladder::FirstFrame): served as a receiver's request
+    /// is, not counted among them.
+    pub fn nudge(&self) {
+        self.want.store(true, Ordering::Relaxed);
     }
 
     /// Whether the encoder must make the next frame an IDR now: one is pending and the last forced one is older than
@@ -3696,6 +3814,15 @@ fn wire(
         // Encoded in the pipeline: each access unit as it comes; a keyframe asked of the encoder when the gate lets
         // one through.
         let venc = p.by_name("venc");
+        // A picture into the encoder, for the first-frame deadline (ladder::FirstFrame): measured, not assumed, as a
+        // portal's stream may send nothing (a minimized window, a still screen).
+        if let Some(pad) = venc.as_ref().and_then(|e| e.static_pad("sink")) {
+            let started = started.clone();
+            pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                started.give();
+                gst::PadProbeReturn::Remove
+            });
+        }
         let video = video.clone();
         let idr = idr.clone();
         let started = started.clone();
@@ -3725,8 +3852,9 @@ fn wire(
                     }
                     let (pts, lat) = timing(s, buf.pts());
                     let map = buf.map_readable().map_err(|_| gst::FlowError::Error)?;
-                    // Started before it goes: what the receiver sees has begun (ladder.rs).
-                    if key {
+                    // Started before it goes: what the receiver sees has begun (ladder.rs). Parameter sets alone are
+                    // no picture.
+                    if key && crate::ladder::has_picture(codec, &map[..]) {
                         started.keyframe();
                     }
                     video.send_frame(&map, if key { F_IDR } else { 0 }, pts, lat);
@@ -3809,7 +3937,7 @@ fn wire(
                             nh.store(true, Ordering::Relaxed); // receiver may have (re)started its audio decoder
                         }
                         let (_, lat) = timing(s, pts_rt); // capture -> encoded, measured after encode
-                        if idr {
+                        if idr && crate::ladder::has_picture(codec, bytes) {
                             started.keyframe();
                         }
                         video.send_frame(bytes, if idr { F_IDR } else { 0 }, pts, lat);
@@ -4391,6 +4519,7 @@ fn spawn_kms(
 ) -> Result<Grabber, String> {
     use std::io::Write;
     let opts = kms_options(&pic);
+    let codec = pic.codec;
     let (kind, out, to): KmsIo =
         match kms_socket().and_then(|p| std::os::unix::net::UnixStream::connect(p).ok()) {
             Some(mut s) => {
@@ -4413,7 +4542,7 @@ fn spawn_kms(
         to: Mutex::new(to),
     });
     Ok(Grabber::reading(
-        kind, out, video, need_head, pipeline, kick, dead, started,
+        kind, out, video, need_head, pipeline, kick, dead, started, codec,
     ))
 }
 
@@ -4479,6 +4608,7 @@ impl Grabber {
         kick: Arc<KmsKick>,
         dead: mpsc::UnboundedSender<String>,
         started: Arc<Start>,
+        codec: &'static str,
     ) -> Self {
         let stopping = Arc::new(AtomicBool::new(false));
         let ours = stopping.clone();
@@ -4527,9 +4657,9 @@ impl Grabber {
                 if idr {
                     need_head.store(true, Ordering::Relaxed);
                 }
-                if idr {
-                    // The rung has started (ladder.rs), told before the frame goes: once the receiver has it, the
-                    // show has begun.
+                // The rung has started (ladder.rs), told before the frame goes: once the receiver has it, the show
+                // has begun. Parameter sets alone are no picture.
+                if idr && crate::ladder::has_picture(codec, &buf) {
                     started.keyframe();
                 }
                 video.send_frame(
@@ -4967,7 +5097,8 @@ pub async fn run(
     mut ctl: mpsc::Receiver<Ctl>,
     stats: Stats,
 ) -> Result<&'static str, End> {
-    let _awake = ScreenAwake::start().await;
+    let awake = ScreenAwake::start().await;
+    let screen_state = ScreenWatch::start(&awake);
     let _mute = MuteSession::start(t.group.is_some());
     let size = t.size;
     let virtual_source = t.source == SourceType::VIRTUAL && !t.niri_virtual;
@@ -5474,6 +5605,7 @@ pub async fn run(
                             None => {
                                 break (
                                     ready, video, audio, pic, p, need_head, in_memory, kms, begun,
+                                    started,
                                 )
                             }
                             Some(e) => {
@@ -5529,12 +5661,22 @@ pub async fn run(
             }))
         }
         .await;
-        let (ready, video, audio, pic, mut p, mut need_head, mut in_memory, mut kms, mut begun) =
-            match climbed {
-                Ok(Some(up)) => up,
-                Ok(None) => break 'show Ok("stopped"),
-                Err(e) => break 'show Err(e),
-            };
+        let (
+            ready,
+            video,
+            audio,
+            pic,
+            mut p,
+            mut need_head,
+            mut in_memory,
+            mut kms,
+            mut begun,
+            mut started,
+        ) = match climbed {
+            Ok(Some(up)) => up,
+            Ok(None) => break 'show Ok("stopped"),
+            Err(e) => break 'show Err(e),
+        };
         let (codec, encoding, size) = (pic.codec, pic.encoding, pic.size);
         // Which GPUs refuse what, even when the next rung took over (that is the point).
         if !climb.refusals.is_empty() {
@@ -5778,6 +5920,10 @@ pub async fn run(
         let mut restarts = Restarts::default();
         let mut sound_restarts = Restarts::default();
         let mut second = tokio::time::interval(Duration::from_secs(1));
+        // This rung's first picture (ladder::FirstFrame): nudged, then broken when none comes with the screen drawn.
+        let rung_from = std::time::Instant::now();
+        let mut first = crate::ladder::FirstFrame::new(0);
+        let mut deadline = tokio::time::interval(Duration::from_millis(250));
         // The words of an encoder that broke mid-show (ladder.rs): the show goes on with the next rung.
         let mut broke: Option<String> = None;
         // luch-kms crashed mid-show and starts again at this rung (kms_gone).
@@ -5791,6 +5937,38 @@ pub async fn run(
         );
         let why = loop {
             tokio::select! {
+                _ = deadline.tick(), if !t.audio_only && !started.pictured() => {
+                    // Pictures go in where the encoder is seen to get them (wire's FFmpeg encoders count them, a probe
+                    // on GStreamer's sees the first); luch-kms grabs the scanout itself.
+                    let fed = started.given() || t.kms;
+                    let ms = rung_from.elapsed().as_millis() as u64;
+                    match first.quiet(ms, screen_state.off() != Some(true) && fed) {
+                        crate::ladder::Verdict::Fine => {}
+                        crate::ladder::Verdict::Nudge => {
+                            eprintln!("[luchd] {}: no first picture from {} after {} ms: a keyframe asked for", t.name, encoding.name(codec), ms);
+                            match (encoding, p.by_name("venc")) {
+                                // GStreamer's encoder is asked directly: luchd's own request is served only as a
+                                // picture comes out of it.
+                                (Encoding::Gst(_), Some(venc)) => {
+                                    venc.send_event(
+                                        gstreamer_video::UpstreamForceKeyUnitEvent::builder()
+                                            .all_headers(true)
+                                            .build(),
+                                    );
+                                }
+                                _ => idr.nudge(),
+                            }
+                            if let Some(k) = &kms {
+                                k.kick();
+                            }
+                        }
+                        crate::ladder::Verdict::Broken => started.no_first_frame(&format!(
+                            "no first picture in {} s with the screen on, {} nudges unanswered",
+                            ms / 1000,
+                            crate::ladder::NUDGES
+                        )),
+                    }
+                }
                 _ = second.tick() => {
                     // Sender-side numbers, once a second: to the receiver (for its on-screen overlay) and to D-Bus.
                     let frames = video.seq.load(Ordering::Relaxed) as u64;
@@ -5800,8 +5978,22 @@ pub async fn run(
                     let host_ms = if df > 0 { (lat - last_lat) as f64 / df as f64 / 10.0 } else { 0.0 };
                     let mbps = (bytes - last_bytes) as f64 * 8.0 / 1e6;
                     (last_frames, last_bytes, last_lat) = (frames, bytes, lat);
-                    let sender = json!({"t": "sender_stats", "rtt_ms": rtt, "host_ms": round1(host_ms),
-                                        "fps": df, "mbps": round1(mbps), "virtual_monitor": virtual_monitor, "encoder": encoding.name(codec), "res": format!("{}x{}", size.width, size.height)});
+                    if started.pictured() {
+                        first.frame();
+                    }
+                    let capture = capture_shows(screen_state.off(), t.source == SourceType::WINDOW, t.audio_only);
+                    let sender = luch_proto::msg::SenderStats {
+                        rtt_ms: Some(rtt.as_f64()),
+                        host_ms: Some(round1(host_ms)),
+                        fps: Some(df as f64),
+                        mbps: Some(round1(mbps)),
+                        encoder: Some(encoding.name(codec).into()),
+                        res: Some(format!("{}x{}", size.width, size.height)),
+                        // To the receiver whether there is one (sender_stats.json); to D-Bus below its connector.
+                        virtual_monitor: Some(virtual_monitor.is_some()),
+                        capture: capture.map(String::from),
+                    };
+                    let sender = sender_value(&sender);
                     if primary_in {
                         let _ = cmd.send(Cmd::Send(sender.clone())).await;
                     }
@@ -5812,6 +6004,8 @@ pub async fn run(
                     let decode = rx_stats["decode_ms"].as_f64().unwrap_or(0.0);
                     let est = host_ms + rtt.as_f64().unwrap_or(0.0) / 2.0 + decode;
                     let mut all = json!({"sender": sender, "receiver": rx_stats, "est_ms": round1(est), "idr": idr.counters()});
+                    // The GNOME extension draws the pointer on the virtual monitor by its connector (cursor.js).
+                    all["sender"]["virtual_monitor"] = json!(virtual_monitor);
                     if let Some(g) = gs.as_mut() {
                         if let Some(l) = local.as_mut() {
                             l.follow(&p);
@@ -6161,15 +6355,18 @@ pub async fn run(
                         go_on(&video, &audio);
                         let restarted = p.set_state(gst::State::Playing);
                         let lost = format!("pipeline: {} ({:?})", err.error(), err.debug());
+                        first = crate::ladder::FirstFrame::new(rung_from.elapsed().as_millis() as u64);
                         match after_format_lost(restarted.is_ok(), in_memory) {
                             AfterLoss::Plays => idr.request(),
                             // It would not start again in that format (LUCH-2R): built anew, the frames in memory.
                             AfterLoss::InMemory => {
                                 let _ = p.set_state(gst::State::Null);
                                 eprintln!("[luchd] {}: the capture would not start again ({}); building it with the frames in memory", t.name, restarted.err().map(|e| e.to_string()).unwrap_or_default());
-                                let (started, b) = Start::started();
-                                begun = b;
-                                match start_capture(true, started).await {
+                                let (s, b) = Start::started(&started);
+                                (started, begun) = (s, b);
+                                // Its first picture is waited for from now, not from before the rebuild.
+                                first = crate::ladder::FirstFrame::new(rung_from.elapsed().as_millis() as u64);
+                                match start_capture(true, started.clone()).await {
                                     Ok((np, nh, mem)) => {
                                         (p, need_head, in_memory) = (np, nh, mem);
                                         bus = p.bus().unwrap().stream();
@@ -6446,6 +6643,51 @@ fn kms_gone(
 #[cfg(test)]
 mod tests {
     use super::Pacer;
+
+    /// sender_stats' capture (PROTOCOL.md 4, "When sound comes and no picture"): screen_off when the screen saver
+    /// says so, the screen when it says it is on and a screen is shared, nothing a window or sound only can say; what
+    /// luchd sends validates against protocol/schema/sender_stats.json.
+    #[test]
+    fn sender_stats_says_what_the_capture_shows() {
+        use super::capture_shows;
+        assert_eq!(capture_shows(Some(true), false, false), Some("screen_off"));
+        assert_eq!(capture_shows(Some(true), true, false), Some("screen_off"));
+        assert_eq!(capture_shows(Some(false), false, false), Some("screen"));
+        assert_eq!(
+            capture_shows(Some(false), true, false),
+            None,
+            "a hidden window cannot be told"
+        );
+        assert_eq!(capture_shows(None, false, false), None);
+        assert_eq!(capture_shows(Some(true), false, true), None);
+        for capture in [Some("screen_off"), Some("screen"), None] {
+            let v = luch_proto::msg::SenderStats {
+                rtt_ms: Some(None),
+                host_ms: Some(5.3),
+                fps: Some(0.0),
+                mbps: Some(0.0),
+                encoder: Some("h264_vaapi".into()),
+                res: Some("1920x1080".into()),
+                virtual_monitor: Some(false),
+                capture: capture.map(String::from),
+            };
+            let v = super::sender_value(&v);
+            luch_proto::schema::assert_valid("sender_stats", &v);
+            assert_eq!(v["fps"].as_u64(), Some(0), "a whole fps is an integer: {v}");
+        }
+        let some = |fps: f64| luch_proto::msg::SenderStats {
+            fps: Some(fps),
+            ..Default::default()
+        };
+        assert_eq!(
+            super::sender_value(&some(60.0))["fps"],
+            serde_json::json!(60)
+        );
+        assert_eq!(
+            super::sender_value(&some(59.5))["fps"],
+            serde_json::json!(59.5)
+        );
+    }
 
     #[test]
     fn silence_goes_every_frame_until_the_capture_delivers_again() {
@@ -6911,7 +7153,7 @@ mod tests {
                 idr.clone(),
                 pic,
                 false,
-                Start::started().0,
+                Start::started(&Start::new().0).0,
             );
             p.set_state(gst::State::Playing).unwrap();
             let mut buf = [0u8; 2048];
@@ -7899,7 +8141,7 @@ mod tests {
                 encoding: Encoding::Va,
             },
             false,
-            Start::started().0,
+            Start::started(&Start::new().0).0,
         );
         p.set_state(gst::State::Playing).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
@@ -8621,7 +8863,7 @@ mod tests {
                 encoding: Encoding::Va,
             },
             false,
-            Start::started().0,
+            Start::started(&Start::new().0).0,
         );
         pipeline.set_state(gst::State::Playing).unwrap();
         for i in 0..2 {
@@ -8860,6 +9102,7 @@ mod tests {
             kick,
             dead,
             Start::new().0,
+            luch_proto::session::AVC,
         );
         let why = died.blocking_recv().unwrap();
         assert!(why.starts_with("luch-kms stopped sending"), "{why}");
@@ -8924,6 +9167,7 @@ mod tests {
                 kick,
                 dead,
                 Start::new().0,
+                luch_proto::session::AVC,
             );
             helper.write_all(&kms_frame(true, 5_000, b"idr")).unwrap();
             (g, helper, died)
@@ -9010,17 +9254,24 @@ mod tests {
                 kick,
                 dead,
                 started,
+                luch_proto::session::AVC,
             );
             (g, helper, died, begun)
         };
         let mut buf = [0u8; 64];
 
-        // A P-frame is no start; the keyframe is.
+        // A P-frame is no start, nor parameter sets alone flagged as a keyframe; the keyframe with its picture is.
         let (g, mut helper, _died, begun) = start();
         helper.write_all(&kms_frame(false, 1_000, b"p")).unwrap();
         rx.recv(&mut buf).unwrap();
         assert_eq!(*begun.borrow(), Begun::Waiting);
-        helper.write_all(&kms_frame(true, 2_000, b"idr")).unwrap();
+        let sps = [0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x68, 0xce];
+        helper.write_all(&kms_frame(true, 1_500, &sps)).unwrap();
+        rx.recv(&mut buf).unwrap();
+        assert_eq!(*begun.borrow(), Begun::Waiting);
+        helper
+            .write_all(&kms_frame(true, 2_000, &[0, 0, 0, 1, 0x65, 0x88]))
+            .unwrap();
         rx.recv(&mut buf).unwrap();
         assert_eq!(*begun.borrow(), Begun::Started);
         g.stop();

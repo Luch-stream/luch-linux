@@ -446,7 +446,7 @@ async fn show_on(
             _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {
                 let stats: serde_json::Value =
                     serde_json::from_str(&p.stats(id).await.unwrap_or_default()).unwrap_or_default();
-                if stats["sender"]["fps"].as_u64().unwrap_or(0) > 0 {
+                if picture_goes(&stats) {
                     return Ok(());
                 }
                 let rows = p.receivers().await.map_err(&e)?;
@@ -487,6 +487,11 @@ async fn show_on(
             }
         }
     }
+}
+
+/// Whether the show's picture goes out: the sender's fps above 0, written as an integer or not.
+fn picture_goes(stats: &serde_json::Value) -> bool {
+    stats["sender"]["fps"].as_f64().unwrap_or(0.0) > 0.0
 }
 
 /// While a show over Wi-Fi Direct makes its group (Stats: {"state": "connecting", "say": ...}): the step in words.
@@ -2620,6 +2625,16 @@ mod tests {
             formats.lock().unwrap().as_slice(),
             [set("", "pcm"), set("tv", "opus"), set("tv", "default")]
         );
+    }
+
+    #[test]
+    fn a_picture_goes_at_any_fps_above_0() {
+        use serde_json::json;
+        assert!(picture_goes(&json!({"sender": {"fps": 60}})));
+        assert!(picture_goes(&json!({"sender": {"fps": 60.0}})));
+        assert!(picture_goes(&json!({"sender": {"fps": 0.5}})));
+        assert!(!picture_goes(&json!({"sender": {"fps": 0}})));
+        assert!(!picture_goes(&json!({"sender": {}})));
     }
 
     #[test]
