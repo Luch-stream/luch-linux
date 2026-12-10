@@ -47,8 +47,9 @@ pub async fn welcome(
 /// The short query of a Luch receiver, all of it `within`: a TV paired with this computer over TLS (`tls`: its TLS
 /// address, this computer's certificate and the TV's pin), any other on its `plain` address. A TLS answer that is no
 /// welcome or a TLS failure that is not the time running out (another certificate, a TV that asks to pair again)
-/// falls back to the plain port in the time left: its welcome then tells the levels, not the show (to an unpaired
-/// sender a show is only busy). The welcome, and whether its show counts.
+/// falls back to the plain port in the time left. A plain port's welcome tells the levels, never the show, paired or
+/// not (to an unpaired sender a show is only busy; a receiver that says more there is not taken at its word). The
+/// welcome, and whether its show counts: only a TLS one's.
 pub async fn ask_luch(
     plain: SocketAddr,
     tls: Option<(SocketAddr, &pair::Identity, pair::Fingerprint)>,
@@ -72,7 +73,7 @@ pub async fn ask_luch(
         return None;
     }
     let w = welcome(plain, ifname, None, id, host, left).await?;
-    Some((w, tls.is_none()))
+    Some((w, false))
 }
 
 /// A Luch receiver's levels by the short query, as a TV nothing was known of shows them (the tests' and luch-parity's
@@ -145,9 +146,9 @@ pub async fn welcomed(st: &Shared, conn: &Connection, id: &str, w: &Value) {
     .await;
 }
 
-/// The short query's welcome: its levels and its show. A paired TV heard only on its plain port (its TLS refused this
-/// computer: it forgot the pairing, or another certificate answers) is taken as an unpaired sender sees it, as the
-/// phone and the Mac do: busy or none at most, so its last show and buttons are not kept.
+/// The short query's welcome: its levels and its show. One from a plain port (a TV not paired with this computer, or
+/// a paired one whose TLS refused it: it forgot the pairing, or another certificate answers) is taken as an unpaired
+/// sender sees it, as every sender does: busy or none at most, so no title, sender or buttons from it.
 fn take_query(l: &mut Levels, s: &mut Show, w: &Value, counts: bool) {
     l.apply_welcome(w);
     if counts {
@@ -559,13 +560,17 @@ mod tests {
         assert!(t.elapsed() < WITHIN);
         assert_eq!((w["volume"]["level"].as_u64(), show), (Some(35), false));
         assert_eq!(rx.await.unwrap()["probe"], true);
-        // Unpaired: the plain port, and its show counts.
-        let (plain, _rx) =
-            receiver(json!({"t": "welcome", "v": 0, "show": {"kind": "busy"}})).await;
-        let (_, show) = ask_luch(plain, None, None, "s", "Linux Laptop", WITHIN)
+        // Unpaired: the plain port, whose show never counts; a receiver that tells all there is cut to busy.
+        let (plain, _rx) = receiver(json!({"t": "welcome", "v": 0, "show": {"kind": "media",
+            "from": {"id": "x", "name": "Phone"}, "title": "Film", "can": ["pause", "stop"]}}))
+        .await;
+        let (w, show) = ask_luch(plain, None, None, "s", "Linux Laptop", WITHIN)
             .await
             .unwrap();
-        assert!(show);
+        assert!(!show);
+        let (mut l, mut s) = (Levels::default(), Show::default());
+        take_query(&mut l, &mut s, &w, show);
+        assert_eq!((s.text("s"), s.buttons().len()), ("▶ busy".to_string(), 0));
     }
 
     #[tokio::test]
