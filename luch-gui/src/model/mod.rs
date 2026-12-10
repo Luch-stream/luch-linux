@@ -68,6 +68,12 @@ pub struct Model {
     /// The report form is open.
     report_form: bool,
     pub receiving: Option<bool>,
+    /// Luch in the desktops and the tray icon; `None` from an older luchd.
+    pub desktop: Option<crate::desktop::Desktop>,
+    /// The integration being installed or removed, and whether the system's packages are asked for it.
+    pub integrating: Option<(String, bool)>,
+    /// How the last install or removal ended: what to do next (`next`), or why it failed.
+    pub integrated: Option<(String, Result<String, String>)>,
     pub web_url: Option<String>,
     pub browsers: Vec<Browser>,
     pub direct: Option<Status>,
@@ -122,6 +128,9 @@ impl Model {
             Event::OpenReport(report, name) => self.open_report(report, name),
             Event::Picked(_, Pick::Report, files) => self.attach(files),
             Event::Receiving(on) => self.receiving = on,
+            Event::Desktop(desktop) => self.desktop = Some(desktop),
+            Event::Integrated(id, answer) => self.integrated(id, answer),
+            Event::IntegrationChanged(id, error) => self.integration_changed(id, error),
             Event::Web(url, browsers) => {
                 (self.web_url, self.browsers) = (url, browsers);
             }

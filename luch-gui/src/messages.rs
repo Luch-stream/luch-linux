@@ -125,6 +125,12 @@ pub enum Command {
     LoadMedia(String),
     /// "ask", "on" or "off": hide notification banners while showing (GNOME only).
     SetQuiet(String),
+    /// Luch in the desktops and the tray icon.
+    LoadDesktop,
+    InstallIntegration(String),
+    RemoveIntegration(String),
+    /// "auto", "on" or "off".
+    SetTrayIcon(String),
     /// Write a report file saying what happened, with ReportWith's options (the files attached, a TV's report).
     Report(String, String),
     /// Send the report at this path to the developers.
@@ -209,6 +215,12 @@ pub enum Event {
     Media(String, Option<Playback>),
     /// The `Quiet` setting, only where it works.
     Quiet(String),
+    /// Luch in the desktops and the tray icon; an older luchd says nothing.
+    Desktop(crate::desktop::Desktop),
+    /// An install or removal has answered: what to do next (`next`), or why it failed.
+    Integrated(String, Result<String, String>),
+    /// An integration changed (`IntegrationsChanged`): PackageKit's install is over, with its error if any.
+    IntegrationChanged(String, String),
     Reported(Result<Written, String>),
     /// With the report's number and the files that did not go.
     ReportSent(Result<(String, Vec<String>), String>),

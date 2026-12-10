@@ -96,6 +96,58 @@ impl Model {
         });
     }
 
+    pub fn install_integration(&mut self, id: &str) -> Vec<Command> {
+        self.integrating = Some((id.into(), false));
+        self.integrated = None;
+        vec![Command::InstallIntegration(id.into())]
+    }
+
+    pub fn remove_integration(&mut self, id: &str) -> Vec<Command> {
+        self.integrating = Some((id.into(), false));
+        self.integrated = None;
+        vec![Command::RemoveIntegration(id.into())]
+    }
+
+    /// An install or removal answered; the system's packages, asked for Phosh's tile, answer later.
+    pub(super) fn integrated(&mut self, id: String, answer: Result<String, String>) {
+        if answer.as_deref() == Ok("package") {
+            self.integrating = Some((id.clone(), true));
+        } else {
+            self.integrating = None;
+        }
+        self.integrated = Some((id, answer));
+    }
+
+    pub(super) fn integration_changed(&mut self, id: String, error: String) {
+        if self.integrating.as_ref() != Some(&(id.clone(), true)) {
+            return;
+        }
+        self.integrating = None;
+        let answer = if error.is_empty() {
+            Ok(String::new())
+        } else {
+            Err(error)
+        };
+        self.integrated = Some((id, answer));
+    }
+
+    /// The tray icon on or off by the person's hand.
+    pub fn set_tray_icon(&mut self, on: bool) -> Vec<Command> {
+        if let Some(d) = self.desktop.as_mut() {
+            d.tray.choice = if on { "on" } else { "off" }.into();
+            d.tray.shown = on;
+        }
+        vec![Command::SetTrayIcon(if on { "on" } else { "off" }.into())]
+    }
+
+    /// Back to the desktop's default.
+    pub fn reset_tray_icon(&mut self) -> Vec<Command> {
+        if let Some(d) = self.desktop.as_mut() {
+            d.tray.choice = "auto".into();
+        }
+        vec![Command::SetTrayIcon("auto".into())]
+    }
+
     pub fn set_receiving(&mut self, on: bool) -> Vec<Command> {
         self.receiving = Some(on);
         vec![Command::SetReceiving(on)]
