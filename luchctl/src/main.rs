@@ -432,7 +432,8 @@ async fn show_on(
     };
     p.mirror(id, source).await.map_err(&e)?;
     let started = tokio::time::Instant::now();
-    let mut said = false;
+    // Whether the asking, and a slow start past it, were said.
+    let mut said = (false, false);
     // A Miracast TV over Wi-Fi Direct: the group comes first, its steps said as they come.
     let mut step = String::new();
     loop {
@@ -474,18 +475,36 @@ async fn show_on(
                     }
                     continue;
                 }
-                if !said
-                    && (stats["state"] == "asking"
-                        || started.elapsed() > std::time::Duration::from_millis(1500))
-                {
-                    said = true;
-                    eprintln!(
-                        "luchctl: waiting for the picture: answer the screen-sharing dialog on this computer, if \
-                         one is open (Ctrl+C leaves the show running)"
-                    );
+                // Said once for the asking (its dialog, or the click an X11 desktop waits for), once more for a
+                // start that is slow past it.
+                let asking = stats["state"] == "asking";
+                let slow = started.elapsed() > std::time::Duration::from_millis(1500);
+                if (asking && !said.0) || (!asking && slow && !said.1) {
+                    if asking {
+                        said.0 = true;
+                    } else {
+                        said.1 = true;
+                    }
+                    eprintln!("luchctl: {}", waiting_line(&stats));
                 }
             }
         }
+    }
+}
+
+/// What a show that has no picture yet waits for, from its Stats: the asking luchd names (the portal's dialog, or
+/// the click an X11 desktop without the portal waits for), else its first picture.
+fn waiting_line(stats: &serde_json::Value) -> String {
+    match stats["waiting_for"].as_str() {
+        Some(what) if stats["state"] == "asking" => {
+            let what = if what.contains("dialog") {
+                format!("answer {what}")
+            } else {
+                what.to_string()
+            };
+            format!("waiting for the picture: {what} (Ctrl+C leaves the show running)")
+        }
+        _ => "waiting for the first picture (Ctrl+C leaves the show running)".into(),
     }
 }
 
@@ -2348,6 +2367,27 @@ pub fn fast_mode_argv(setcap: &str, kms: &str, from: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_show_waiting_says_what_it_waits_for() {
+        use serde_json::json;
+        // The portal's dialog, as luchd says it.
+        let dialog = super::waiting_line(&json!({"state": "asking",
+            "waiting_for": "the screen-sharing dialog on this computer"}));
+        assert!(
+            dialog.contains("answer the screen-sharing dialog on this computer"),
+            "{dialog}"
+        );
+        // An X11 desktop without the portal (LUCH-44): a click on the window, and no dialog anywhere.
+        let click = super::waiting_line(&json!({"state": "asking",
+            "waiting_for": "a click on the window to show, on this computer (a right click cancels)"}));
+        assert!(click.contains("a click on the window to show"), "{click}");
+        assert!(!click.contains("dialog"), "{click}");
+        // Past the asking, a slow start (software encoding) waits for its first picture: no dialog is open.
+        let slow = super::waiting_line(&json!({}));
+        assert!(slow.contains("first picture"), "{slow}");
+        assert!(!slow.contains("dialog"), "{slow}");
+    }
+
     #[test]
     fn the_fast_mode_is_given_to_roots_copy_only() {
         let argv = super::fast_mode_argv(
