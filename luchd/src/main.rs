@@ -422,16 +422,16 @@ fn listed_as(s: &mut State, reached: &Receiver, own: bool) -> Result<(String, bo
     if listed(s, r) {
         return Ok((id.to_string(), false));
     }
-    // Left out as not answering at its last check (a TV just switched on, or mDNS's record of an address it left):
-    // it answered now, there; its entry keeps what mDNS knows of it (its service), at the address that answered,
-    // until mDNS says otherwise.
-    let r = s.found.get_mut(id).expect("listed above");
-    (r.address, r.port, r.ifname, r.ifindex) = (
-        reached.address.clone(),
-        reached.port,
-        reached.ifname.clone(),
-        reached.ifindex,
-    );
+    // Left out as not answering at its last check. A TV just switched on answers where it is listed: listed again.
+    // One that answered elsewhere is mDNS's, whose record of the address it left shows and connections go by: said
+    // plainly, its entry left to mDNS.
+    if r.address != reached.address || r.port != reached.port {
+        return Err(format!(
+            "{} answered at {}:{}, but mDNS has it at {}:{}, where it does not answer now: shows go by mDNS's \
+             address, so it stays out of the list until mDNS has the new one",
+            r.name, reached.address, reached.port, r.address, r.port
+        ));
+    }
     s.silent.remove(id);
     Ok((id.to_string(), true))
 }
@@ -10795,16 +10795,13 @@ mod tests {
         s.silent.insert("tv".into());
         assert_eq!(listed_as(&mut s, &mdns, false), Ok(("tv".into(), true)));
         assert!(listed(&s, &s.found["tv"]));
-        // mDNS's record of an address it left: the entry is at the one that answered, its service kept.
+        // mDNS's record of an address it left: said plainly, the entry left as mDNS has it.
         s.silent.insert("tv".into());
         let here = test_receiver("127.0.0.1:47801".parse().unwrap());
-        assert_eq!(listed_as(&mut s, &here, false), Ok(("tv".into(), true)));
-        let r = &s.found["tv"];
-        assert_eq!(
-            (r.address.as_str(), r.port, r.service.as_str()),
-            ("127.0.0.1", 47801, "Living room")
-        );
-        assert!(listed(&s, r));
+        let e = listed_as(&mut s, &here, false).unwrap_err();
+        assert!(e.contains("mDNS has it at 192.168.5.20:47800"), "{e}");
+        assert_eq!(s.found["tv"], mdns);
+        assert!(!listed(&s, &s.found["tv"]));
     }
 
     /// A TV switched off stays in Avahi's cache: the check leaves it out of the list, unless a channel to it is
