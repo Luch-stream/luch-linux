@@ -3712,6 +3712,7 @@ fn first_picture(p: &gst::Pipeline, video: bool, picture: bool) -> Result<(), St
             });
         }
     }
+    keep_sound_open(p);
     let bus = p.bus().ok_or("pipeline: no bus")?;
     let mut sound_let_go = false;
     let mut let_sound_go = |m: &gst::Message| -> bool {
@@ -3825,6 +3826,27 @@ fn sound_came(p: &gst::Pipeline) -> bool {
             a.find_property("last-sample").is_some() && a.property::<bool>("enable-last-sample")
         })
         .is_none_or(|a| a.property::<Option<gst::Sample>>("last-sample").is_some())
+}
+
+/// A live sound capture of `p` never ends by itself: the end of its stream follows only its error (basesrc's flow
+/// error), whose silence (silence_for_sound) goes on in the same branch. Kept from the branch, that end would leave
+/// its sink ended for good, and end a luch-kms show, whose only sink it is. A sound that is not live (a test tone)
+/// ends as it does.
+fn keep_sound_open(p: &gst::Pipeline) {
+    let Some(snd) = p.by_name(SOUND_ELEMENT) else {
+        return;
+    };
+    if snd.find_property("is-live").is_none() || !snd.property::<bool>("is-live") {
+        return;
+    }
+    if let Some(pad) = snd.static_pad("src") {
+        pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, |_, info| {
+            match info.event() {
+                Some(e) if e.type_() == gst::EventType::Eos => gst::PadProbeReturn::Drop,
+                _ => gst::PadProbeReturn::Ok,
+            }
+        });
+    }
 }
 
 /// Whether `err` is from the sound's capture `p` has now, not one replaced already (its stream's own error, posted
@@ -7175,6 +7197,51 @@ mod tests {
         let _ = p.set_state(gst::State::Null);
     }
 
+    /// The same where the capture's failure also ended its stream (basesrc's flow error: an EOS goes down after the
+    /// error): a live capture's end is kept from its branch, which then takes the silence (and a luch-kms show, whose
+    /// only sink it is, does not end with it).
+    #[test]
+    fn a_sound_that_ended_before_it_came_is_silence_too() {
+        gst::init().unwrap();
+        let p = gst::parse::launch(&format!(
+            "videotestsrc is-live=true ! video/x-raw,width=64,height=64,framerate=30/1 \
+             ! appsink name=v sync=false max-buffers=1 drop=true \
+             appsrc name={SOUND_ELEMENT} is-live=true format=time \
+               caps=audio/x-raw,format=S16LE,rate=48000,channels=2,layout=interleaved \
+             ! audioconvert ! appsink name=a sync=false"
+        ))
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        keep_sound_open(&p);
+        p.set_state(gst::State::Playing).unwrap();
+        let src = p
+            .by_name(SOUND_ELEMENT)
+            .unwrap()
+            .downcast::<gst_app::AppSrc>()
+            .unwrap();
+        src.end_of_stream().unwrap();
+        let (v, a) = (
+            p.by_name("v")
+                .unwrap()
+                .downcast::<gst_app::AppSink>()
+                .unwrap(),
+            p.by_name("a")
+                .unwrap()
+                .downcast::<gst_app::AppSink>()
+                .unwrap(),
+        );
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!a.is_eos() && !sound_came(&p));
+        assert!(silence_for_sound(&p, true));
+        assert!(
+            a.try_pull_sample(gst::ClockTime::from_seconds(2)).is_some(),
+            "silence after the old stream's end"
+        );
+        assert!(v.try_pull_sample(gst::ClockTime::from_seconds(2)).is_some());
+        let _ = p.set_state(gst::State::Null);
+    }
+
     /// LUCH-3I/3J/3K: an error of the sound's capture ended the picture too. It restarts the sound alone; the
     /// picture's errors still end the show.
     #[test]
@@ -7609,8 +7676,11 @@ mod tests {
     /// what is asked changes with it: a click on the window to show, not the dialog.
     #[tokio::test]
     async fn the_portal_not_sharing_turns_the_asking_to_a_click() {
-        let bus = std::env::var_os("XDG_RUNTIME_DIR")
-            .is_some_and(|d| std::path::Path::new(&d).join("bus").exists());
+        // zbus's own way to the session bus: the address, else the runtime directory's, else /run/user/<uid>'s.
+        let dir = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| format!("/run/user/{}", unsafe { libc::getuid() }).into());
+        let bus = dir.join("bus").exists();
         if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some() || bus {
             eprintln!("a session bus (its portal may answer): skipped");
             return;

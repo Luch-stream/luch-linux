@@ -386,14 +386,12 @@ async fn found(
         return;
     }
     let mut s = st.lock().await;
-    let fresh = !s.found.contains_key(&r.id);
     let id = r.id.clone();
+    let (name, address, port, ifname) =
+        (r.name.clone(), r.address.clone(), r.port, r.ifname.clone());
+    let fresh = take_found(&mut s, r);
     if fresh {
-        eprintln!(
-            "[luchd] found ({via}): {} id={} {}:{} via {}",
-            r.name, r.id, r.address, r.port, r.ifname
-        );
-        s.found.insert(id.clone(), r);
+        eprintln!("[luchd] found ({via}): {name} id={id} {address}:{port} via {ifname}");
     }
     let new_way = s.via.entry(id.clone()).or_default().insert(via);
     let stronger = rssi.is_some_and(|x| s.rssi.insert(id.clone(), x) != Some(x));
@@ -404,6 +402,17 @@ async fn found(
     if fresh || new_way || stronger {
         changed(conn).await;
     }
+}
+
+/// `r`, just reached, into the list: a new one, or one listed where it no longer answers (mDNS's, silent: its old
+/// address) taken as it is now; one listed and answering keeps its entry. Whether the list changed.
+fn take_found(s: &mut State, r: Receiver) -> bool {
+    let stale = s.silent.remove(&r.id);
+    if s.found.contains_key(&r.id) && !stale {
+        return false;
+    }
+    s.found.insert(r.id.clone(), r);
+    true
 }
 
 /// AddReceiver's answer for the receiver that answered (`id`): its id in the list, where it may be listed under
@@ -10768,6 +10777,26 @@ mod tests {
         let own = listed_as(&found, "c3018c2f", true).unwrap_err();
         assert!(own.contains("this computer's own receiver"), "{own}");
         assert!(listed_as(&found, "gone", false).is_err());
+
+        // Listed by mDNS at an address where it no longer answers: taken at the one it answered at now, and listed.
+        let mut s = State::default();
+        s.found.insert(
+            "tv".into(),
+            test_receiver("192.168.5.20:47800".parse().unwrap()),
+        );
+        s.silent.insert("tv".into());
+        assert!(take_found(
+            &mut s,
+            test_receiver("127.0.0.1:47800".parse().unwrap())
+        ));
+        assert_eq!(s.found["tv"].address, "127.0.0.1");
+        assert!(listed(&s, &s.found["tv"]));
+        // One answering where it is listed keeps its entry.
+        assert!(!take_found(
+            &mut s,
+            test_receiver("10.0.0.9:47800".parse().unwrap())
+        ));
+        assert_eq!(s.found["tv"].address, "127.0.0.1");
     }
 
     /// A TV switched off stays in Avahi's cache: the check leaves it out of the list, unless a channel to it is
