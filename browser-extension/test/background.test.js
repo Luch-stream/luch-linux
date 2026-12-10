@@ -20,6 +20,7 @@ const SITE_NAV = { by: "yummyanime", show: "Фрирен", episode: 5, prev: { e
  * content script, `world(frameId, op, args)` what main.js in a frame's page world returns (undefined: not there yet).
  */
 function browser(page, { world = () => [], inFlight = () => {}, tabUrl = "https://ru.yummyani.me/catalog/item/frieren",
+  favIconUrl = "https://ru.yummyani.me/favicon.ico", incognito = false,
   frames = [{ frameId: 0, url: "https://ru.yummyani.me/catalog/item/frieren" }, { frameId: 4, url: KODIK }] } = {}) {
   const on = {};
   const ev = (name) => ({ addListener: (f) => (on[name] = f) });
@@ -36,6 +37,7 @@ function browser(page, { world = () => [], inFlight = () => {}, tabUrl = "https:
     onDisconnect: { addListener() {} },
   };
   const toFrames = [];
+  const store = {}; // storage.local
   const injected = []; // {frameId, files} main.js put into a frame's page world
   const inWorld = new Set();
   const intervals = [];
@@ -53,7 +55,7 @@ function browser(page, { world = () => [], inFlight = () => {}, tabUrl = "https:
     webNavigation: { onCommitted: ev("committed"), getAllFrames: async () => frames },
     tabs: {
       onRemoved: ev("removed"),
-      get: async () => ({ url: tabUrl, title: "Фрирен — YummyAnime" }),
+      get: async () => ({ url: tabUrl, title: "Фрирен — YummyAnime", favIconUrl, incognito }),
       sendMessage: (tabId, msg, o) => {
         toFrames.push({ tabId, msg, frameId: o && o.frameId });
         return Promise.resolve(page(msg, o && o.frameId));
@@ -72,7 +74,14 @@ function browser(page, { world = () => [], inFlight = () => {}, tabUrl = "https:
         return [{ frameId, result: JSON.parse(JSON.stringify(await world(frameId, o.args[0], o.args.slice(1)) ?? null)) }];
       },
     },
-    storage: { local: { get: async () => ({}), set: async () => {} } },
+    storage: { local: {
+      get: async (keys) => {
+        const out = {};
+        for (const k of [].concat(keys || [])) if (k in store) out[k] = JSON.parse(JSON.stringify(store[k]));
+        return out;
+      },
+      set: async (o) => void Object.assign(store, JSON.parse(JSON.stringify(o))),
+    } },
     cookies: { getAll: async () => [] },
   };
   const ctx = vm.createContext({
@@ -98,7 +107,7 @@ function browser(page, { world = () => [], inFlight = () => {}, tabUrl = "https:
   /** The episode's wait runs out (its 25 s timer, run now). */
   const giveUp = () => [...timers].reverse().find((t) => t.ms === 25000).f();
   const committed = (frameId, url) => on.committed({ tabId: TAB, frameId, url });
-  return { ask, host, casts, navs, toFrames, injected, clock, settle, poll, headers, committed, giveUp, event: (m) => fromHost(m) };
+  return { store, ask, host, casts, navs, toFrames, injected, clock, settle, poll, headers, committed, giveUp, event: (m) => fromHost(m) };
 }
 
 /** A frame's "send this video": its own link, `at` s in. */
@@ -442,4 +451,75 @@ test("a state is told with the seq of the cast it belongs to: the previous episo
   b.event({ event: "state", receiver: "tv", state: { state: "loading" } });
   await b.settle();
   assert.equal(told().at(-1).seq, second.seq, "the new episode's state, after the host's answer");
+});
+
+test("the tab's title and icon go as the media's page; the title is the episode's", async () => {
+  const b = browser(site());
+  await casting(b);
+  const o = b.casts()[0].options;
+  assert.deepEqual(o.page, { title: "Фрирен — YummyAnime", icon: "https://ru.yummyani.me/favicon.ico" });
+  assert.equal(o.title, "Фрирен · E5");
+});
+
+test("a browser's own icon is no page icon; without episodes the title is the tab's", async () => {
+  const b = browser(() => undefined, { favIconUrl: "chrome://favicon/x" });
+  await casting(b);
+  const o = b.casts()[0].options;
+  assert.deepEqual(o.page, { title: "Фрирен — YummyAnime" });
+  assert.equal(o.title, "Фрирен — YummyAnime");
+});
+
+test("the page's MediaSession title is the media's", async () => {
+  const b = browser(() => undefined);
+  const m = castMsg("https://cdn.example/ep5/master.m3u8", 100);
+  m.page.mediaTitle = "Episode 5: The Hero's Party";
+  assert.equal((await b.ask(m, { frameId: 4, url: KODIK })).ok, true);
+  assert.equal(b.casts()[0].options.title, "Episode 5: The Hero's Party");
+});
+
+test("the speed chosen on a site is the next cast's there", async () => {
+  const b = browser(() => undefined);
+  await casting(b);
+  assert.equal(b.casts()[0].options.rate, undefined);
+  assert.equal((await b.ask({ op: "cmd", receiver: "tv", cmd: { do: "rate", rate: 1.5 } })).ok, true);
+  assert.deepEqual(b.store.rates, { "ru.yummyani.me": 1.5 });
+  await casting(b);
+  assert.equal(b.casts()[1].options.rate, 1.5);
+  // one chosen on the TV's remote too
+  b.event({ event: "state", receiver: "tv", state: { state: "playing", pos: 101, rate: 2, by: "receiver" } });
+  await b.settle();
+  assert.deepEqual(b.store.rates, { "ru.yummyani.me": 2 });
+  // the page's own speed wins and is kept
+  const m = castMsg("https://cdn.example/ep5/master.m3u8", 100);
+  m.page.playbackRate = 1.25;
+  await b.ask(m, { frameId: 4, url: KODIK });
+  assert.equal(b.casts()[2].options.rate, 1.25);
+  assert.deepEqual(b.store.rates, { "ru.yummyani.me": 1.25 });
+});
+
+test("a private window's site speed is not written down; a state before the cast went is not the site's", async () => {
+  const b = browser(() => undefined, { incognito: true });
+  await casting(b);
+  await b.ask({ op: "cmd", receiver: "tv", cmd: { do: "rate", rate: 1.5 } });
+  b.event({ event: "state", receiver: "tv", state: { state: "playing", pos: 101, rate: 2, by: "receiver" } });
+  await b.settle();
+  assert.equal(b.store.rates, undefined);
+
+  // the last media's late state, come while the new cast is still being asked: its 2x is not this site's
+  const late = browser(() => undefined, { inFlight: (m, tell) => m.op === "cast" && tell({ event: "state", receiver: "tv",
+    state: { state: "loading", pos: 0, rate: 2, by: "receiver" } }) });
+  await casting(late);
+  await late.settle();
+  assert.equal(late.store.rates, undefined);
+});
+
+test("a page's MediaSession title is cleaned by the text rule; a page's 8x goes as 4x and is kept so", async () => {
+  const b = browser(() => undefined);
+  const m = castMsg("https://cdn.example/ep5/master.m3u8", 100);
+  m.page.mediaTitle = " Episode\u2028 5 ";
+  m.page.playbackRate = 8;
+  assert.equal((await b.ask(m, { frameId: 4, url: KODIK })).ok, true);
+  assert.equal(b.casts()[0].options.title, "Episode 5");
+  assert.equal(b.casts()[0].options.rate, 4);
+  assert.deepEqual(b.store.rates, { "ru.yummyani.me": 4 });
 });
