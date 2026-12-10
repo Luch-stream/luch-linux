@@ -2757,10 +2757,9 @@ async fn the_show_moves_to_another_tv_through_the_dbus_api() {
             .cloned()
             .unwrap_or_else(|| panic!("no {id} in {d}"))
     };
-    let mut next_move = || {
-        let s = &mut moved;
-        async move {
-            let m = timeout(Duration::from_secs(40), s.next())
+    macro_rules! next_move {
+        () => {{
+            let m = timeout(Duration::from_secs(40), moved.next())
                 .await
                 .expect("no ShowMoved")
                 .unwrap()
@@ -2768,8 +2767,8 @@ async fn the_show_moves_to_another_tv_through_the_dbus_api() {
             m.body()
                 .deserialize::<(String, String, bool, String)>()
                 .unwrap()
-        }
-    };
+        }};
+    }
 
     // Nothing of ours plays: nothing to move, no entries.
     assert!(row(&devices().await, &a_id).get("move").is_none());
@@ -2781,7 +2780,11 @@ async fn the_show_moves_to_another_tv_through_the_dbus_api() {
     let items = video_and_subs();
     let kind: String = call!(
         "Cast",
-        &(a_id.as_str(), &items[..1], r#"{"title":"Holiday","start":100}"#)
+        &(
+            a_id.as_str(),
+            &items[..1],
+            r#"{"title":"Holiday","start":100}"#
+        )
     )
     .unwrap()
     .body()
@@ -2810,7 +2813,7 @@ async fn the_show_moves_to_another_tv_through_the_dbus_api() {
     assert!(e.contains("is where it plays"), "{e}");
 
     call!("MoveShow", &(a_id.as_str(), b_id.as_str())).unwrap();
-    let (from, to, ok, words) = next_move().await;
+    let (from, to, ok, words) = next_move!();
     assert_eq!((from.as_str(), to.as_str()), (a_id.as_str(), b_id.as_str()));
     assert!(ok, "{words}");
     assert_eq!(words, "Moved to Bedroom TV");
@@ -2822,15 +2825,18 @@ async fn the_show_moves_to_another_tv_through_the_dbus_api() {
     }
     {
         let a = living.tv.lock().unwrap();
-        assert!(a.log.iter().any(|l| l == "media STOP"), "{:?}", a.log);
-        assert_eq!(a.state, "IDLE");
+        assert!(a.log.iter().any(|l| l == "receiver STOP"), "{:?}", a.log);
+        assert_eq!(a.app, None, "the old TV's player is closed");
     }
     // The show is on the second TV now: its row offers the first.
     let d = devices().await;
     assert!(row(&d, &a_id).get("move").is_none(), "{d}");
     assert_eq!(ours(&row(&d, &b_id)["move"])[0]["id"], a_id.as_str());
     let notes = crate::tests::NOTES.lock().unwrap().clone();
-    assert!(notes.iter().any(|n| n.2 == "Moved to Bedroom TV"), "{notes:?}");
+    assert!(
+        notes.iter().any(|n| n.2 == "Moved to Bedroom TV"),
+        "{notes:?}"
+    );
 
     // The first TV now cannot play it: the second one plays on and is not stopped.
     living.tv.lock().unwrap().load_ends = Some("ERROR");
@@ -2839,12 +2845,12 @@ async fn the_show_moves_to_another_tv_through_the_dbus_api() {
             .unwrap()
             .log
             .iter()
-            .filter(|l| *l == "media STOP")
+            .filter(|l| *l == "receiver STOP")
             .count()
     };
     let before = stops(&bedroom);
     call!("MoveShow", &(b_id.as_str(), a_id.as_str())).unwrap();
-    let (_, _, ok, words) = next_move().await;
+    let (_, _, ok, words) = next_move!();
     assert!(!ok);
     assert!(
         words.starts_with("Could not move to Living room TV: ")

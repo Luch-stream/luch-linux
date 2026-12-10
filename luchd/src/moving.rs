@@ -69,10 +69,7 @@ pub fn last(id: &str) -> Option<(Value, Duration)> {
 
 /// Whether a state is the end of what played.
 pub fn over(state: &Value) -> bool {
-    matches!(
-        state["state"].as_str(),
-        Some("ended" | "stopped" | "error")
-    )
+    matches!(state["state"].as_str(), Some("ended" | "stopped" | "error"))
 }
 
 /// Whether media told under `id` still plays: its last state is not an end (none told yet: it is starting).
@@ -114,9 +111,22 @@ pub fn tvs(groups: &[tv::Group], welcomes: &HashMap<String, Value>) -> Vec<Tv> {
         .collect()
 }
 
-/// The entries under a row's "Move to" for a show of `kind` on it: luch-proto's rule over the TVs listed.
-pub fn targets(kind: &str, row: &str, tvs: &[Tv]) -> Vec<Item> {
+/// The rows without a screen (speakers), by the ids `tvs` gives them.
+pub fn speakers(groups: &[tv::Group]) -> Vec<String> {
+    groups
+        .iter()
+        .filter(|g| g.ways.iter().all(|w| !w.screen))
+        .map(|g| g.ways[0].id.clone())
+        .collect()
+}
+
+/// The entries under a row's "Move to" for a show of `kind` on it: luch-proto's rule over the TVs listed. A speaker
+/// (`speakers`: rows without a screen) is no place for a picture: offered for this computer's sound alone.
+pub fn targets(kind: &str, row: &str, tvs: &[Tv], speakers: &[String]) -> Vec<Item> {
     handover::targets(kind, row, tvs, &MIRRORS)
+        .into_iter()
+        .filter(|i| kind == "audio" || !speakers.contains(&i.id))
+        .collect()
 }
 
 /// The entries as `Devices` writes them: `{"id","label","enabled"}`, `reason` on a greyed-out one.
@@ -148,22 +158,28 @@ pub fn options(old: &Value, plan: &Plan) -> Value {
     o
 }
 
-/// The state a move starts from: the old TV's last `media_state`, heard `elapsed` ago; before it told any, what it
-/// was sent (its options' `start`, `rate` and `paused`), as just heard.
+/// The state a move starts from: the old TV's last `media_state`, heard `elapsed` ago; before it told any, the
+/// media sent counts as `loading` at its start (its options' `start`), no time gone by (PROTOCOL.md 4p).
 pub fn state_from(last: Option<(Value, Duration)>, options: &Value) -> (Value, Duration) {
     match last {
         Some((v, at)) if v["state"].is_string() => (v, at),
-        _ => {
-            let paused = options["paused"] == true;
-            (
-                json!({"state": if paused { "paused" } else { "loading" },
-                    "pos": options["start"].as_f64().unwrap_or(0.0),
-                    "rate": options["rate"].as_f64().unwrap_or(1.0)}),
-                Duration::ZERO,
-            )
-        }
+        _ => (
+            json!({"state": "loading", "pos": options["start"].as_f64().unwrap_or(0.0),
+                "rate": options["rate"].as_f64().unwrap_or(1.0)}),
+            Duration::ZERO,
+        ),
     }
 }
+
+/// Whether a state lists the new TV's tracks: some audio or subtitles (an Android receiver sends empty lists while
+/// it loads).
+pub fn lists_tracks(state: &Value) -> bool {
+    let some = |k: &str| state["tracks"][k].as_array().is_some_and(|a| !a.is_empty());
+    some("audio") || some("sub")
+}
+
+/// How long after the move the new TV's tracks are still waited for, to ask for the same audio and subtitles.
+pub const TRACKS_WITHIN: Duration = Duration::from_secs(5);
 
 /// What a move does to the TVs and the person; luchd's D-Bus object in luchd, fakes in the tests.
 pub trait Steps {
@@ -194,6 +210,8 @@ pub async fn run<S: Steps>(
     let mut h = Handover::new(from, to);
     let mut said = (false, String::new());
     let mut tracks_asked = plan.is_none();
+    // Once the move is over, the new TV's tracks are waited for a little longer.
+    let mut tracks_until = None;
     // The time runs from when the new TV took the request (`Cast` answered, `Mirror` returned).
     let mut deadline = None;
     // A video the new TV cannot decode is converted for it once (PROTOCOL.md 4b): only a second such error ends it.
@@ -202,11 +220,19 @@ pub async fn run<S: Steps>(
     loop {
         for did in std::mem::take(&mut todo) {
             match did {
-                Did::StartNew => match steps.start_new().await {
-                    Ok(true) => todo.extend(h.new_state("playing", None)),
-                    Ok(false) => deadline = Some(tokio::time::Instant::now() + within),
-                    Err(e) => todo.extend(h.failed(Some(&e))),
-                },
+                Did::StartNew => {
+                    // What the new TV told before it was asked (a show of ours still on it) is not this move's.
+                    while !matches!(
+                        states.try_recv(),
+                        Err(broadcast::error::TryRecvError::Empty
+                            | broadcast::error::TryRecvError::Closed)
+                    ) {}
+                    match steps.start_new().await {
+                        Ok(true) => todo.extend(h.new_state("playing", None)),
+                        Ok(false) => deadline = Some(tokio::time::Instant::now() + within),
+                        Err(e) => todo.extend(h.failed(Some(&e))),
+                    }
+                }
                 Did::StopOld => steps.stop_old().await,
                 Did::StopNew => steps.stop_new().await,
                 Did::Say(w) => {
@@ -220,7 +246,26 @@ pub async fn run<S: Steps>(
             continue;
         }
         if h.over() {
-            return said;
+            // Moved: its tracks may come after it plays, for a few seconds more.
+            if !said.0 || tracks_asked {
+                return said;
+            }
+            let until =
+                *tracks_until.get_or_insert_with(|| tokio::time::Instant::now() + TRACKS_WITHIN);
+            tokio::select! {
+                _ = tokio::time::sleep_until(until) => return said,
+                got = states.recv() => match got {
+                    Ok((id, v)) if new_ids.contains(&id) && lists_tracks(&v) => {
+                        for c in handover::tracks(plan.expect("media has a plan"), &v) {
+                            steps.track(json!(c)).await;
+                        }
+                        return said;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => return said,
+                    _ => {}
+                },
+            }
+            continue;
         }
         let time_up = async {
             match deadline {
@@ -232,7 +277,7 @@ pub async fn run<S: Steps>(
             _ = time_up => todo = h.timeout(),
             got = states.recv() => match got {
                 Ok((id, v)) if new_ids.contains(&id) => {
-                    if !tracks_asked && v["tracks"].is_object() {
+                    if !tracks_asked && lists_tracks(&v) {
                         tracks_asked = true;
                         for c in handover::tracks(plan.expect("media has a plan"), &v) {
                             steps.track(json!(c)).await;
@@ -309,8 +354,10 @@ mod tests {
     /// The states the TVs tell, sent a moment after the move has begun.
     fn tell(tx: &broadcast::Sender<(String, Value)>, states: Vec<(&str, Value)>) {
         let tx = tx.clone();
-        let states: Vec<(String, Value)> =
-            states.into_iter().map(|(i, v)| (i.to_string(), v)).collect();
+        let states: Vec<(String, Value)> = states
+            .into_iter()
+            .map(|(i, v)| (i.to_string(), v))
+            .collect();
         tokio::spawn(async move {
             for s in states {
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -334,8 +381,11 @@ mod tests {
             vec![
                 ("tv-a", json!({"state": "playing"})),
                 ("tv-b", json!({"state": "loading"})),
-                ("tv-b", json!({"state": "playing", "tracks": {"audio": [{"id": "1", "lang": "en"}, {"id": "2", "lang": "de"}],
-                    "sub": [{"id": "3", "lang": "en"}]}, "sel": {"audio": "2", "sub": "3"}})),
+                (
+                    "tv-b",
+                    json!({"state": "playing", "tracks": {"audio": [{"id": "1", "lang": "en"}, {"id": "2", "lang": "de"}],
+                    "sub": [{"id": "3", "lang": "en"}]}, "sel": {"audio": "2", "sub": "3"}}),
+                ),
             ],
         );
         let r = run(
@@ -360,6 +410,107 @@ mod tests {
                 "say true Moved to Bedroom TV",
             ]
         );
+    }
+
+    /// Empty track lists while the new TV loads are no tracks: the ones it lists once it plays are asked for, after
+    /// the move, within a few seconds.
+    #[tokio::test]
+    async fn tracks_listed_after_it_plays_are_still_asked() {
+        let (tx, rx) = broadcast::channel(16);
+        let f = Fake::new(Ok(false));
+        let old = json!({"state": "playing", "pos": 60.0, "rate": 1.0,
+            "tracks": {"audio": [{"id": "a2", "lang": "en"}], "sub": []}, "sel": {"audio": "a2", "sub": null}});
+        let plan = handover::plan(&old, "luch", Duration::ZERO);
+        tell(
+            &tx,
+            vec![
+                (
+                    "tv-b",
+                    json!({"state": "loading", "tracks": {"audio": [], "sub": []}}),
+                ),
+                (
+                    "tv-b",
+                    json!({"state": "playing", "tracks": {"audio": [], "sub": []}}),
+                ),
+                (
+                    "tv-b",
+                    json!({"state": "playing", "tracks": {"audio": [{"id": "1", "lang": "de"}, {"id": "2", "lang": "en"}], "sub": []},
+                        "sel": {"audio": "1"}}),
+                ),
+            ],
+        );
+        let r = run(
+            &f,
+            "A",
+            "B",
+            &ids("tv-b"),
+            &ids("tv-a"),
+            Some(&plan),
+            rx,
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(r.0);
+        assert_eq!(
+            f.log()[..3],
+            ["start_new", "stop_old", "say true Moved to B"]
+        );
+        assert!(
+            f.log()[3..].contains(&r#"track {"do":"audio","id":"2"}"#.to_string()),
+            "{:?}",
+            f.log()
+        );
+    }
+
+    /// What the new TV told before it was asked (a show of ours that ended there) is not this move's answer.
+    #[tokio::test]
+    async fn states_before_the_request_are_not_the_moves() {
+        let (tx, rx) = broadcast::channel(16);
+        let f = Fake::new(Ok(false));
+        tx.send((
+            "tv-b".into(),
+            json!({"state": "stopped", "reason": "sender"}),
+        ))
+        .unwrap();
+        tell(&tx, vec![("tv-b", json!({"state": "playing"}))]);
+        let r = run(
+            &f,
+            "A",
+            "B",
+            &ids("tv-b"),
+            &ids("tv-a"),
+            None,
+            rx,
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(r, (true, "Moved to B".into()));
+    }
+
+    /// A TV with no screen is not offered a picture, only this computer's sound.
+    #[test]
+    fn a_speaker_takes_only_the_sound() {
+        let tv = |id: &str, ways: &[&str]| Tv {
+            id: id.into(),
+            name: id.into(),
+            ways: ways.iter().map(|w| w.to_string()).collect(),
+            modes: None,
+        };
+        let tvs = [
+            tv("a", &["cast"]),
+            tv("b", &["cast"]),
+            tv("spk", &["airplay"]),
+        ];
+        let speakers = ["spk".to_string()];
+        let ids = |kind| {
+            targets(kind, "a", &tvs, &speakers)
+                .into_iter()
+                .map(|i| i.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids("media"), ["b"]);
+        assert_eq!(ids("mirror"), ["b"]);
+        assert!(ids("audio").contains(&"spk".to_string()));
     }
 
     /// A refusal of the start: the old TV gets nothing, the person reads why.
@@ -391,8 +542,14 @@ mod tests {
     #[tokio::test]
     async fn an_error_or_a_stop_of_the_new_tv_is_a_refusal() {
         for (state, why) in [
-            (json!({"state": "error", "detail": "no such file"}), "no such file"),
-            (json!({"state": "stopped", "reason": "receiver"}), "it did not start"),
+            (
+                json!({"state": "error", "detail": "no such file"}),
+                "no such file",
+            ),
+            (
+                json!({"state": "stopped", "reason": "receiver"}),
+                "it did not start",
+            ),
         ] {
             let (tx, rx) = broadcast::channel(16);
             let f = Fake::new(Ok(false));
@@ -450,25 +607,52 @@ mod tests {
                 ("tv-b", json!({"state": "paused"})),
             ],
         );
-        let r = run(&f, "A", "B", &ids("tv-b"), &ids("tv-a"), None, rx, Duration::from_secs(5)).await;
+        let r = run(
+            &f,
+            "A",
+            "B",
+            &ids("tv-b"),
+            &ids("tv-a"),
+            None,
+            rx,
+            Duration::from_secs(5),
+        )
+        .await;
         assert!(r.0);
         assert_eq!(f.log(), ["start_new", "say true Moved to B"]);
 
         let (_tx, rx) = broadcast::channel(16);
         let f = Fake::new(Ok(true));
-        let r = run(&f, "A", "B", &ids("tv-b"), &ids("tv-a"), None, rx, Duration::from_secs(5)).await;
+        let r = run(
+            &f,
+            "A",
+            "B",
+            &ids("tv-b"),
+            &ids("tv-a"),
+            None,
+            rx,
+            Duration::from_secs(5),
+        )
+        .await;
         assert!(r.0);
         assert_eq!(f.log(), ["start_new", "stop_old", "say true Moved to B"]);
     }
 
-    /// Before the old TV told anything, the move starts from what it was sent.
+    /// Before the old TV told anything, the media sent counts as loading at its start, no time gone by.
     #[test]
     fn before_any_state_the_sent_start_counts() {
         let o = json!({"start": 30.0, "rate": 1.5, "paused": true});
         let (v, at) = state_from(None, &o);
+        assert_eq!(v["state"], "loading");
         let plan = handover::plan(&v, "cast", at);
-        assert_eq!((plan.start, plan.rate, plan.paused), (Some(30.0), 1.5, true));
-        let told = Some((json!({"state": "playing", "pos": 10.0}), Duration::from_secs(1)));
+        assert_eq!(
+            (plan.start, plan.rate, plan.paused),
+            (Some(30.0), 1.5, false)
+        );
+        let told = Some((
+            json!({"state": "playing", "pos": 10.0}),
+            Duration::from_secs(1),
+        ));
         let (v, at) = state_from(told, &o);
         assert_eq!(handover::plan(&v, "dlna", at).start, Some(11.0));
     }
@@ -485,7 +669,17 @@ mod tests {
                 ("tv-b", json!({"state": "playing"})),
             ],
         );
-        let r = run(&f, "A", "B", &ids("tv-b"), &ids("tv-a"), None, rx, Duration::from_secs(5)).await;
+        let r = run(
+            &f,
+            "A",
+            "B",
+            &ids("tv-b"),
+            &ids("tv-a"),
+            None,
+            rx,
+            Duration::from_secs(5),
+        )
+        .await;
         assert_eq!(r, (true, "Moved to B".into()));
     }
 
@@ -539,10 +733,13 @@ mod tests {
         let living = tvs.iter().find(|t| t.id == "luch-1").unwrap();
         assert_eq!(living.ways, ["luch", "cast"]);
         assert_eq!(living.modes, Some(vec!["mirror".to_string()]));
-        let items = targets("media", "dlna:2", &tvs);
+        let items = targets("media", "dlna:2", &tvs, &[]);
         assert_eq!(items.len(), 1);
-        assert!(items[0].enabled, "Cast takes it though the receiver does not");
-        let items = targets("audio", "luch-1", &tvs);
+        assert!(
+            items[0].enabled,
+            "Cast takes it though the receiver does not"
+        );
+        let items = targets("audio", "luch-1", &tvs, &[]);
         assert_eq!(items[0].label, "Bedroom TV — cannot play this sound");
         assert_eq!(
             to_json(&items)[0],

@@ -444,6 +444,7 @@ impl Luch {
         let groups = self.groups().await;
         let s = self.st.lock().await;
         let tvs = moving::tvs(&groups, &s.welcomes);
+        let speakers = moving::speakers(&groups);
         let rows = groups.iter().map(|g| {
             let mut row = tv::describe(g);
             if let Some(l) = levels::of_row(&s, &g.ways) {
@@ -454,7 +455,7 @@ impl Luch {
             }
             // This computer's own show on it: the other TVs it may go to (PROTOCOL.md 4p, MoveShow).
             if let Some((kind, _)) = own_show(&s, g) {
-                let items = moving::targets(kind, &g.ways[0].id, &tvs);
+                let items = moving::targets(kind, &g.ways[0].id, &tvs, &speakers);
                 if !items.is_empty() {
                     row["move"] = moving::to_json(&items);
                 }
@@ -1858,7 +1859,7 @@ impl Luch {
             ))
         })?;
         let tvs = moving::tvs(&groups, &s.welcomes);
-        let item = moving::targets(kind, &old.ways[0].id, &tvs)
+        let item = moving::targets(kind, &old.ways[0].id, &tvs, &moving::speakers(&groups))
             .into_iter()
             .find(|i| i.id == new.ways[0].id)
             .ok_or_else(|| {
