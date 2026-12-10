@@ -329,10 +329,10 @@ What an Intel laptop running a current distribution says, read without root and 
   approximated). Checked: NetworkManager's `StartFind` lists both, the second with empty `WfdIEs` (a "possible
   screen"), `PeerAdded` for each; `StartFind` with `discovery-type` is taken or refused with "Unsupported options
   key"; `StopFind`; wpa_supplicant's own `Find` with `DiscoveryType` `start_with_full` and `social`, timed; a TV
-  keeping its own group seen passively, its `DIRECT-` beacon with the WFD IE in `iw dev wlan0 scan dump` read by a
+  keeping its own group seen passively, its `DIRECT-` beacon with the WFD IE in `iw dev wlan3 scan dump` (a radio of its own) read by a
   user without root.
 
-  On CI (ubuntu-24.04, NetworkManager 1.46.0, wpa_supplicant 2.10), all 14 checks passing in three runs in a row:
+  On CI (ubuntu-24.04, NetworkManager 1.46.0, wpa_supplicant 2.10), all 14 checks passing in three runs in a row (2026-12-10):
 
   | What | Result |
   |---|---|
@@ -346,12 +346,14 @@ What an Intel laptop running a current distribution says, read without root and 
   - NetworkManager and wpa_supplicant must be stopped before the radios load. A NetworkManager that sees them first
     hands wlan1 and wlan2 to wpa_supplicant, whose Wi-Fi Direct devices outlive it (one per radio), so the TVs'
     own wpa_supplicants got none and one TV was never heard.
-  - The runner's wpa_supplicant (started `-u`, given wlan0 by NetworkManager) has no `p2p-dev-wlan0`: it does
-    Wi-Fi Direct on wlan0 itself, which is the fallback luchd's `wpas.rs` takes as well.
+  - The runner's wpa_supplicant (started `-u`, given wlan0 by NetworkManager) shows no `p2p-dev-wlan0` on its
+    D-Bus; its wlan0 object takes `Find` and lists the peers, which is the fallback luchd's `wpas.rs` takes as well.
   - A group owner answers an active scan's probe request (one without a P2P IE) with neither its P2P IE nor its WFD
-    IE; only its beacon always has both. So the scan is passive. It is made on a fourth radio nobody manages: wlan0's
-    wpa_supplicant refuses iw's trigger ("Device or resource busy") and keeps a scan asked of it over D-Bus pending
-    while its Wi-Fi Direct work holds the radio. luchd only reads the dump, and background scans hold beacons.
+    IE; only its beacon always has both. So the scan is passive, on a fourth radio nobody manages: in the runs that
+    tried wlan0, its wpa_supplicant refused iw's trigger ("Device or resource busy") and kept a scan asked of it
+    over D-Bus pending ("Reject scan trigger since one is already pending"). luchd reads the beacon's own elements
+    (`NL80211_BSS_BEACON_IES`) from the dump of the system's own scans; that a busy wlan0's dump holds a group
+    owner's beacon is not shown here, and is for the real-device test.
   - iw -u prints the WFD IE as `WFA 0x0a, data: ...`, not as vendor data.
 
 ## Real-device test plan

@@ -55,12 +55,18 @@ now_ms() { date +%s%3N; }
 cleanup() {
     [ -f $RUN/monitor.pid ] && kill "$(cat $RUN/monitor.pid)" 2>/dev/null
     for p in $RUN/tv*.pid; do [ -f "$p" ] && kill "$(cat "$p")" 2>/dev/null; done
+    i=0   # the TVs' wpa_supplicants gone before their radios are
+    while [ $i -lt 30 ] && pgrep -f "$RUN/tv" >/dev/null; do sleep 0.1; i=$((i + 1)); done
     rm -rf $RUN
     # The user the scan dump is read as (no root): made by this script, taken away with it.
     id luchhwsim >/dev/null 2>&1 && userdel luchhwsim 2>/dev/null
     if [ -f $CONF ]; then
+        i=0
+        while [ -d /sys/module/mac80211_hwsim ] && [ $i -lt 10 ] && ! modprobe -r mac80211_hwsim 2>/dev/null; do
+            sleep 0.5; i=$((i + 1))
+        done
+        [ -d /sys/module/mac80211_hwsim ] && echo "p2p-hwsim: mac80211_hwsim would not unload: rmmod it by hand" >&2
         rm -f $CONF
-        modprobe -r mac80211_hwsim 2>/dev/null
         systemctl restart wpa_supplicant 2>/dev/null
         systemctl restart NetworkManager
     fi
@@ -68,6 +74,19 @@ cleanup() {
 
 # --- the radios ---------------------------------------------------------------------------------------------------
 cleanup
+# Undone however it ends (an interrupt, a failed check), unless --keep.
+trap '[ $KEEP = 1 ] || cleanup' EXIT
+trap 'exit 130' INT TERM
+# Simulated radios somebody else made are theirs: not reused, not taken away.
+if [ -d /sys/module/mac80211_hwsim ]; then
+    echo "p2p-hwsim: mac80211_hwsim is loaded already (not by this script): unload it first" >&2
+    KEEP=1
+    exit 2
+fi
+if ! modprobe -n mac80211_hwsim 2>/dev/null; then
+    echo "p2p-hwsim: SKIP: this kernel has no mac80211_hwsim ($(uname -r))"
+    exit 77
+fi
 # NetworkManager keeps wlan0 (and its Wi-Fi Direct device); the TVs' radios are theirs, and everything else stays out
 # of its hands (a VM's or runner's own network included). Written, and NetworkManager and wpa_supplicant stopped,
 # before the radios come: a NetworkManager that sees them first hands wlan1 and wlan2 to wpa_supplicant, whose Wi-Fi
@@ -81,17 +100,21 @@ wifi.backend=wpa_supplicant
 EOF
 systemctl stop NetworkManager
 systemctl stop wpa_supplicant 2>/dev/null
-if ! modprobe mac80211_hwsim radios=4 2>/dev/null; then
-    echo "p2p-hwsim: SKIP: this kernel has no mac80211_hwsim ($(uname -r))"
-    cleanup
-    exit 77
+if ! modprobe mac80211_hwsim radios=4; then
+    echo "p2p-hwsim: mac80211_hwsim is there but would not load" >&2
+    exit 1
 fi
 i=0
 while [ $i -lt 50 ] && ! { [ -e /sys/class/net/wlan0 ] && [ -e /sys/class/net/wlan3 ]; }; do sleep 0.1; i=$((i + 1)); done
 check "four simulated radios (wlan0-wlan3)" test -e /sys/class/net/wlan3
-# Any Wi-Fi Direct device left on them all the same goes.
-for w in $(iw dev | awk '/wdev/ {w = $2} /type P2P-device/ {print w}'); do iw wdev "$w" del; done
-check "no Wi-Fi Direct device on the radios before anyone starts" sh -c "! iw dev | grep -q 'type P2P-device'"
+# Any Wi-Fi Direct device left on them all the same goes (on the simulated radios only, never a real card's).
+hwsim_p2p() {
+    iw dev | awk '/^phy#/ {p = substr($1, 5)} /wdev/ {w = $2} /type P2P-device/ {print p, w}' | while read -r p w; do
+        readlink -f /sys/class/ieee80211/phy$p | grep -q mac80211_hwsim && echo "$w"
+    done
+}
+for w in $(hwsim_p2p); do iw wdev "$w" del; done
+check "no Wi-Fi Direct device on the radios before anyone starts" test -z "$(hwsim_p2p)"
 systemctl start wpa_supplicant 2>/dev/null
 systemctl start NetworkManager
 
@@ -139,7 +162,6 @@ done
 check "NetworkManager has a Wi-Fi Direct device (p2p-dev-wlan0)" test -n "$dev"
 if [ -z "$dev" ]; then
     nmcli device
-    [ $KEEP = 1 ] || cleanup
     echo "p2p-hwsim: $PASS passed, $FAIL failed"
     exit 1
 fi
@@ -262,10 +284,6 @@ diag() {
 }
 [ $FAIL = 0 ] || diag
 
-if [ $KEEP = 1 ]; then
-    echo "p2p-hwsim: kept up (logs in $RUN; run again without --keep to undo)"
-else
-    cleanup
-fi
+[ $KEEP = 1 ] && echo "p2p-hwsim: kept up (logs in $RUN; run again without --keep to undo)"
 echo "p2p-hwsim: $PASS passed, $FAIL failed"
 [ $FAIL = 0 ]
