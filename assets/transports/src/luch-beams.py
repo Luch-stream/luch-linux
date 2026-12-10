@@ -19,6 +19,7 @@ CUT = 14.6  # where every beam ends under the screen
 TOP = Y1 - 2  # how far up into the screen the light under it is drawn (the corners' arcs start here)
 S = (8, 26)  # the beams' point
 SEED, RAYS, WMIN, WMAX = 58, 13, 0.3, 1.5
+MERGE = 0.3  # a beam narrower than this where the light meets the screen goes into the next one
 PEACH = ["#FFD6B0", "#FFEBCB", "#FFC7A0", "#FFE3B5", "#FCD39A", "#FFF2DC"]
 FRAME = "#E8772E"
 
@@ -46,16 +47,16 @@ def draw(colour):
     k = (a1 - a0) / sum(w)
     order = list(range(len(PEACH)))
     random.Random(SEED + 1).shuffle(order)
-    # on the left the screen shows the beams the light under it shows, no more: a beam wholly outside the light's
-    # left edge (the line from the beams' point through the screen's inner bottom-left corner) is not drawn, and the
-    # first one inside it is drawn out to the screen's edge, so the left is the two beams seen under the screen
-    edge = math.atan2(Y1 - S[1], IN0 - S[0])
+    # on the left the screen shows the beams the light under it shows, no more: a beam that shows less than MERGE
+    # wide in the light at the screen's bottom edge (from IN0 to IN1) is not drawn, and the next one is drawn out
+    # from where it started, so no sliver is left beside the light's edge and the screen stays covered
     rays, a, start = "", a0, a0
     for i in range(RAYS):
         b = a + w[i] * k
         opacity = rnd.choice([0.18, 0.26, 0.34, 0.42, 0.5, 0.58])
         fill, o = (PEACH[order[i % len(order)]], 1) if colour else (ink, opacity)
-        if b > edge:
+        seen = min(at_y(b, Y1)[0], IN1) - max(at_y(a, Y1)[0], IN0)
+        if seen >= MERGE or i == RAYS - 1:
             rays += quad(start, b, CUT, -3, fill, o)
             start = b
         a = b
