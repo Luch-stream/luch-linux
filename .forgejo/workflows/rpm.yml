@@ -3,9 +3,13 @@ on:
   push:
     branches: [main, dev]
     tags: ['v*']
+  # main's packages once a night as well: a push cancels its branch's earlier build, so with several pushes an hour
+  # this is the build that always finishes.
+  schedule:
+    - cron: '30 1 * * *'
   workflow_dispatch:
-# A branch's push cancels its earlier push's build (Forgejo's default); a tag's or hand-started build is in a group of
-# its own and is not cancelled by pushes.
+# A branch's push cancels its earlier push's build (Forgejo's default); a nightly, tag's or hand-started build is in a
+# group of its own and is not cancelled by pushes.
 concurrency:
   group: rpm-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'push' }}
