@@ -3046,6 +3046,8 @@ pub fn portal_codecs(can: &Can) -> Vec<&'static str> {
 struct SoundIn {
     pcm: bool,
     tone: Option<Tone>,
+    /// The show is its sound alone: no picture anywhere (not luch-kms's either), so a sound that cannot start ends it.
+    alone: bool,
 }
 
 /// Video from the portal's PipeWire stream or the X server (`video_in`) plus audio, or audio only when luch-kms does
@@ -3064,7 +3066,7 @@ fn pipeline(
     steady: bool,
     pic: Picture,
 ) -> Result<gst::Pipeline, String> {
-    let SoundIn { pcm, tone } = sound;
+    let SoundIn { pcm, tone, .. } = sound;
     let on_gpu = pic.encoding == Encoding::Va;
     // The CPU takes the frames in memory only.
     let in_memory = in_memory || !on_gpu;
@@ -3418,7 +3420,7 @@ fn play_capture<R>(
         .and_then(|p| {
             // Its sinks connected before it plays: nothing queues up ahead of the receivers.
             let r = prepare(&p);
-            first_picture(&p, video_in.is_some()).map(|_| (p, r))
+            first_picture(&p, video_in.is_some(), !sound.alone).map(|_| (p, r))
         });
         match tried {
             Ok((p, r)) => {
@@ -3532,10 +3534,11 @@ fn pipeline_error(err: &gst::message::Error) -> String {
 }
 
 /// Plays `p` and, with video, waits up to 3 s for its first picture or its first error. Nothing in 3 s is no error:
-/// a compositor may send nothing until the screen changes. With video, a sound capture that cannot start (no sound
-/// server, or one without any output to record: a desktop without sound, a VM) leaves the picture alone, as one that
-/// fails mid-show does (LUCH-3I): silence takes the sound's place, so the sound's branch has something to play.
-fn first_picture(p: &gst::Pipeline, video: bool) -> Result<(), String> {
+/// a compositor may send nothing until the screen changes. In a show with a `picture` (in `p`, or luch-kms's beside
+/// it), a sound capture that cannot start (no sound server, or one without any output to record: a desktop without
+/// sound, a VM) leaves the picture alone, as one that fails mid-show does (LUCH-3I): silence takes the sound's place,
+/// so the sound's branch has something to play.
+fn first_picture(p: &gst::Pipeline, video: bool, picture: bool) -> Result<(), String> {
     let error = |m: &gst::Message| match m.view() {
         gst::MessageView::Error(err) => Some(pipeline_error(err)),
         _ => None,
@@ -3554,7 +3557,7 @@ fn first_picture(p: &gst::Pipeline, video: bool) -> Result<(), String> {
     let bus = p.bus().ok_or("pipeline: no bus")?;
     let mut sound_let_go = false;
     let mut let_sound_go = |m: &gst::Message| -> bool {
-        if !video || sound_let_go || !sound_failed(m) {
+        if !picture || sound_let_go || !sound_failed(m) {
             return false;
         }
         sound_let_go = true;
@@ -3609,8 +3612,8 @@ fn first_picture(p: &gst::Pipeline, video: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// The sound's capture of `p` (stopped, or never started) replaced by live silence of its own, linked where it was:
-/// the rest of the sound's branch then plays as before. False when it cannot be.
+/// The sound's capture of `p` replaced by live silence of its own, linked where it was, `p` left stopped (NULL): the
+/// rest of the sound's branch then plays as before once `p` is played again. False when it cannot be.
 fn silence_for_sound(p: &gst::Pipeline) -> bool {
     use gst::prelude::*;
     let Some(old) = p.by_name(SOUND_ELEMENT) else {
@@ -3631,8 +3634,9 @@ fn silence_for_sound(p: &gst::Pipeline) -> bool {
     else {
         return false;
     };
-    old.set_locked_state(true);
-    let _ = old.set_state(gst::State::Null);
+    // Stopped as a whole first: nothing of the silence plays before the start again from the start (the callers'),
+    // whose running time it shares with the picture.
+    let _ = p.set_state(gst::State::Null);
     let _ = src.unlink(&peer);
     if p.remove(&old).is_err() || p.add(&silence).is_err() {
         return false;
@@ -3640,7 +3644,6 @@ fn silence_for_sound(p: &gst::Pipeline) -> bool {
     silence
         .static_pad("src")
         .is_some_and(|s| s.link(&peer).is_ok())
-        && silence.sync_state_with_parent().is_ok()
 }
 
 /// `{"A","B"}`: a caps list of drm-formats for the pipeline's description.
@@ -5453,7 +5456,11 @@ pub async fn run(
                         .map(|s| s.1)
                         .or_else(crate::ladder::fail_after),
                 );
-                let sound = SoundIn { pcm, tone };
+                let sound = SoundIn {
+                    pcm,
+                    tone,
+                    alone: t.audio_only,
+                };
                 let captured = capture_with(
                     (source.clone(), size, virtual_source, grouped, sound),
                     pic,
@@ -5792,7 +5799,11 @@ pub async fn run(
                     size,
                     virtual_source,
                     grouped,
-                    SoundIn { pcm, tone },
+                    SoundIn {
+                        pcm,
+                        tone,
+                        alone: t.audio_only,
+                    },
                 ),
                 pic,
                 in_memory,
@@ -6716,10 +6727,8 @@ mod tests {
         assert_eq!(mute_step(true, true, false, true), MuteStep::Nothing);
     }
 
-    /// LUCH-3I/3J/3K: an error of the sound's capture ended the picture too. It restarts the sound alone; the
-    /// picture's errors still end the show.
     /// A show whose sound cannot be recorded at all (no sound server: a desktop without sound, a VM) starts with its
-    /// picture alone; a sound-only show does not.
+    /// picture alone, luch-kms's too (its pipeline has no picture of its own); a sound-only show does not.
     #[test]
     fn a_sound_that_cannot_start_leaves_the_picture_alone() {
         gst::init().unwrap();
@@ -6742,7 +6751,7 @@ mod tests {
                 .unwrap()
         };
         let p = launch(true);
-        assert_eq!(first_picture(&p, true), Ok(()));
+        assert_eq!(first_picture(&p, true, true), Ok(()));
         let v = p
             .by_name("v")
             .unwrap()
@@ -6753,11 +6762,24 @@ mod tests {
             "the picture goes on"
         );
         let _ = p.set_state(gst::State::Null);
+        // luch-kms's show: the picture is not in this pipeline, its sound goes on as silence.
         let p = launch(false);
-        let e = first_picture(&p, false).unwrap_err();
+        assert_eq!(first_picture(&p, false, true), Ok(()));
+        assert_eq!(
+            p.by_name(SOUND_ELEMENT)
+                .and_then(|e| e.factory())
+                .map(|f| f.name().to_string())
+                .as_deref(),
+            Some("audiotestsrc")
+        );
+        let _ = p.set_state(gst::State::Null);
+        let p = launch(false);
+        let e = first_picture(&p, false, false).unwrap_err();
         assert!(e.starts_with("pipeline:"), "{e}");
     }
 
+    /// LUCH-3I/3J/3K: an error of the sound's capture ended the picture too. It restarts the sound alone; the
+    /// picture's errors still end the show.
     #[test]
     fn a_sound_capture_error_does_not_end_the_picture() {
         gst::init().unwrap();
@@ -6800,6 +6822,7 @@ mod tests {
                 SoundIn {
                     pcm,
                     tone: Some(tone),
+                    alone: false,
                 },
                 false,
                 Picture {

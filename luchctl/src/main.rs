@@ -467,6 +467,8 @@ async fn show_on(
                     });
                 }
                 if let Some(now) = connecting(&stats) {
+                    // A start is slow counted from its connection made.
+                    waiting.since = std::time::Instant::now();
                     if now != step {
                         eprintln!("luchctl: {now}");
                         step = now.to_string();
@@ -484,7 +486,8 @@ async fn show_on(
 /// What a show that has no picture yet waits for, said once each: its asking (the portal's dialog, or the click an
 /// X11 desktop without the portal waits for, LUCH-44), then a start slow past it (its first picture).
 struct Waiting {
-    asking_said: bool,
+    /// The asking said last (its `asks`): a dialog then a click is said twice.
+    asking_said: Option<String>,
     slow_said: bool,
     /// Since when nothing has been asked: a start is slow 1.5 s after the mirror began or its asking ended.
     since: std::time::Instant,
@@ -495,7 +498,7 @@ impl Waiting {
 
     fn new(now: std::time::Instant) -> Waiting {
         Waiting {
-            asking_said: false,
+            asking_said: None,
             slow_said: false,
             since: now,
         }
@@ -505,7 +508,8 @@ impl Waiting {
     fn step(&mut self, stats: &serde_json::Value, now: std::time::Instant) -> Option<String> {
         if stats["state"] == "asking" {
             self.since = now;
-            if std::mem::replace(&mut self.asking_said, true) {
+            let asks = stats["asks"].as_str().unwrap_or_default().to_string();
+            if self.asking_said.replace(asks.clone()) == Some(asks) {
                 return None;
             }
         } else if self.slow_said || now.duration_since(self.since) <= Self::SLOW {
@@ -2444,6 +2448,12 @@ mod tests {
             .step(&none, ms(t, 1_600))
             .unwrap()
             .contains("first picture"));
+        // The portal's dialog, then the X server's click where the portal did not share: each said.
+        let click = json!({"state": "asking", "asks": "click", "waiting_for": "a click on the window to show"});
+        let mut w = super::Waiting::new(t);
+        assert!(w.step(&asking, ms(t, 250)).unwrap().contains("dialog"));
+        assert!(w.step(&click, ms(t, 5_000)).unwrap().contains("a click"));
+        assert_eq!(w.step(&click, ms(t, 6_000)), None);
     }
 
     #[test]
