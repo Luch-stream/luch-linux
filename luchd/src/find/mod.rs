@@ -464,6 +464,7 @@ async fn run_rung(rung: Rung, ctx: Ctx, conn: Connection) -> Result<String, Stri
         }
         Rung::Scan => {
             let arp = std::fs::read_to_string("/proc/net/arp").unwrap_or_default();
+            let route = std::fs::read_to_string("/proc/net/route").unwrap_or_default();
             let ifaces: Vec<scan::Iface> = scan::interfaces()
                 .into_iter()
                 .filter(scan::scannable)
@@ -471,13 +472,14 @@ async fn run_rung(rung: Rung, ctx: Ctx, conn: Connection) -> Result<String, Stri
             if ifaces.is_empty() {
                 return Err("no LAN interface to scan (a VPN or tunnel is never scanned)".into());
             }
-            let mut targets = Vec::new();
-            let mut nets = Vec::new();
-            for i in &ifaces {
-                let t = scan::plan(i, &arp);
-                nets.push(format!("{} addresses on {}", t.len(), i.name));
-                targets.extend(t.into_iter().map(|a| (a, i.clone())));
-            }
+            let targets = scan::order(&ifaces, &scan::gateways(&route), &scan::arp_entries(&arp));
+            let nets: Vec<String> = ifaces
+                .iter()
+                .map(|i| {
+                    let n = targets.iter().filter(|(_, v)| v.name == i.name).count();
+                    format!("{n} addresses on {}", i.name)
+                })
+                .collect();
             let (c2, ctx2) = (conn.clone(), ctx.clone());
             let found = scan::sweep(targets, scan::IN_FLIGHT, move |(ip, iface)| {
                 let (ctx, conn) = (ctx2.clone(), c2.clone());
