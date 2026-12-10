@@ -26,11 +26,16 @@ export WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 GSETT
 export XDG_CONFIG_HOME="$out/config" LANGUAGE=en NO_AT_BRIDGE=1
 export G_MESSAGES_DEBUG=phosh-plugin-luch-quick-setting
 
-dbus-run-session -- sh -c "
-  gsettings set $schema quick-settings \"['luch-quick-setting']\"
-  dbus-monitor --session \"type='method_call',member='AddMatch'\" > '$out/bus' 2>&1 &
-  timeout 25 phoc -E '$phosh' > '$out/log' 2>&1 || true
-"
+# The session bus where a real session has it: ALT's Phosh runs in secure mode (AT_SECURE), where GLib
+# ignores DBUS_SESSION_BUS_ADDRESS and looks in XDG_RUNTIME_DIR only.
+export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+dbus-daemon --session --address="$DBUS_SESSION_BUS_ADDRESS" --fork --print-pid > "$out/bus.pid"
+gsettings set "$schema" quick-settings "['luch-quick-setting']"
+dbus-monitor --session "type='method_call',member='AddMatch'" > "$out/bus" 2>&1 &
+monitor=$!
+timeout 25 phoc -E "$phosh" > "$out/log" 2>&1 || true
+kill "$monitor" "$(cat "$out/bus.pid")" 2>/dev/null || true
+command -v getcap >/dev/null && getcap "$phosh" || true
 echo '--- phosh (Luch lines and warnings) ---'
 grep -i -e luch -e 'quick setting' "$out/log" || true
 echo '---'

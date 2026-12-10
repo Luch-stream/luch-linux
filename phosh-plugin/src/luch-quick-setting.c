@@ -163,6 +163,7 @@ start_daemon (State *s)
 
 static void render (State *s);
 static void refresh (State *s);
+static gboolean locked (State *s);
 
 typedef struct {
   GtkWidget *self;
@@ -216,7 +217,9 @@ on_called (GObject *source, GAsyncResult *res, gpointer data)
       /* The person closed the screen picker: nothing to tell them. */
     } else if (luch_asks_for_pairing (reason)) {
       notify (s, title, s->w->pair_in_app);
-      open_app ();
+      /* Not behind the lock screen (the phone locked while the TV answered). */
+      if (!locked (s))
+        open_app ();
     } else {
       notify (s, title, reason);
     }
