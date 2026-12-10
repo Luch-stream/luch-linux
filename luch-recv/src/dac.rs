@@ -273,9 +273,13 @@ mod tests {
             data.len()
         );
         let periods = data.len() / PERIOD;
-        // How many periods fit in 120 ms is judged only on a machine that kept time.
+        // What the card took in 120 ms is judged only on a machine that kept time: a stalled one may not even
+        // have played the sound by then.
+        if !stalls.kept() {
+            return;
+        }
         assert!(
-            (20..=30).contains(&periods) || !stalls.kept(),
+            (20..=30).contains(&periods),
             "{periods} periods of 5 ms in about 120 ms"
         );
         assert!(
