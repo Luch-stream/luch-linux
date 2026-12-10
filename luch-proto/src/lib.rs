@@ -16,6 +16,7 @@ pub mod crash;
 #[cfg(feature = "crypt")]
 pub mod crypt;
 pub mod h264;
+pub mod handover;
 #[cfg(feature = "crypt")]
 pub mod input;
 pub mod levels;
