@@ -36,6 +36,7 @@ function browser(page, { world = () => [], inFlight = () => {}, tabUrl = "https:
     onDisconnect: { addListener() {} },
   };
   const toFrames = [];
+  const icons = []; // the toolbar's marks, as set
   const injected = []; // {frameId, files} main.js put into a frame's page world
   const inWorld = new Set();
   const intervals = [];
@@ -74,6 +75,7 @@ function browser(page, { world = () => [], inFlight = () => {}, tabUrl = "https:
     },
     storage: { local: { get: async () => ({}), set: async () => {} } },
     cookies: { getAll: async () => [] },
+    action: { setIcon: async (o) => icons.push(o.path) },
   };
   const ctx = vm.createContext({
     chrome, LuchCore: core, LuchEpisodes: episodes, console, URL, Promise, AbortController,
@@ -98,7 +100,7 @@ function browser(page, { world = () => [], inFlight = () => {}, tabUrl = "https:
   /** The episode's wait runs out (its 25 s timer, run now). */
   const giveUp = () => [...timers].reverse().find((t) => t.ms === 25000).f();
   const committed = (frameId, url) => on.committed({ tabId: TAB, frameId, url });
-  return { ask, host, casts, navs, toFrames, injected, clock, settle, poll, headers, committed, giveUp, event: (m) => fromHost(m) };
+  return { icons, ask, host, casts, navs, toFrames, injected, clock, settle, poll, headers, committed, giveUp, event: (m) => fromHost(m) };
 }
 
 /** A frame's "send this video": its own link, `at` s in. */
@@ -442,4 +444,17 @@ test("a state is told with the seq of the cast it belongs to: the previous episo
   b.event({ event: "state", receiver: "tv", state: { state: "loading" } });
   await b.settle();
   assert.equal(told().at(-1).seq, second.seq, "the new episode's state, after the host's answer");
+});
+
+test("the toolbar's mark says a cast is on, paused, then over; white once a page says the toolbar is dark", async () => {
+  const b = browser(site());
+  await casting(b);
+  assert.equal(b.icons.at(-1)[16], "icons/tray-showing-template-16.png");
+  b.event({ event: "state", receiver: "tv", state: { state: "paused", pos: 3 } });
+  await b.settle();
+  assert.equal(b.icons.at(-1)[16], "icons/tray-paused-template-16.png");
+  await b.ask({ op: "scheme", dark: true }, { frameId: 0 });
+  assert.equal(b.icons.at(-1)[32], "icons/tray-paused-white-32.png");
+  await b.ask({ op: "stop", receiver: "tv" }, { frameId: 4, url: KODIK });
+  assert.equal(b.icons.at(-1)[16], "icons/tray-idle-white-16.png");
 });

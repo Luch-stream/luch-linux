@@ -618,7 +618,19 @@
     return state.state === "paused" && Math.abs((Number(state.pos) || 0) - (Number(start) || 0)) <= 2;
   }
 
-  const api = { levelsText, withLevels, whyNoSource, noSourceText, playsDash, youtubeLink, isSegment, mediaElements, chooseVideo, qualityOf, variantLinks, sourcesOf, isSubtitle, kindOf, mimeOf, isPrivateHost, chooseVia, pickSource, castOptions, retryVia, refusal, clock,
+  /**
+   * The toolbar's mark: Luch's tray mark (luch-linux assets/transports, luch-parity spec/icons.json) for what the
+   * casts are doing (`states`: each cast's last state from its TV, null before the first), black for a light toolbar,
+   * white for a dark one. Paused when every cast is paused; the extension knows no other state.
+   */
+  function trayIcon(states, dark) {
+    const id = states.length === 0 ? "tray-idle"
+      : states.every((s) => s && s.state === "paused") ? "tray-paused" : "tray-showing";
+    const ink = dark ? "white" : "template";
+    return { id, path: { 16: `icons/${id}-${ink}-16.png`, 32: `icons/${id}-${ink}-32.png` } };
+  }
+
+  const api = { trayIcon, levelsText, withLevels, whyNoSource, noSourceText, playsDash, youtubeLink, isSegment, mediaElements, chooseVideo, qualityOf, variantLinks, sourcesOf, isSubtitle, kindOf, mimeOf, isPrivateHost, chooseVia, pickSource, castOptions, retryVia, refusal, clock,
     positionNow, passedBack, toBase64, pump, hostProblem, hostText, downloadsFor, screenNote, castAnswered, inFlightState, SCREEN_WAIT_MS, CHUNK, WINDOW, MIME, DOWNLOADS };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.LuchCore = api;

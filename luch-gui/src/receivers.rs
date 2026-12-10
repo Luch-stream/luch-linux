@@ -49,13 +49,9 @@ impl Receiver {
     }
 
     /// luchd does not say what kind of device this is; a projector usually says so in its name or model.
+    /// The same rule as its icon (icons::kind, luch-parity spec/icons.json).
     pub fn is_projector(&self) -> bool {
-        [&self.name, &self.model].iter().any(|text| {
-            let text = text.to_lowercase();
-            ["projector", "проектор", "проєктор"]
-                .iter()
-                .any(|word| text.contains(word))
-        })
+        crate::icons::kind(&self.name, &self.model, None, false, true) == "kind-projector"
     }
 }
 

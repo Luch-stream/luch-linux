@@ -119,6 +119,13 @@ jobs:
           sh /tmp/android/protocol/sync.sh /tmp/copy
           diff -r /tmp/copy luch-proto/protocol
 
+      # assets/transports is the one source of Luch's symbolic icons: its outputs are what SHA256SUMS says, and every
+      # copy here (GNOME, the KDE widget, the browser extension, luch-gui, luchd's tray) is the one icons.copies lists.
+      - name: Icons, and luch-linux's copies of them
+        run: |
+          python3 -m unittest discover -s assets/transports -p 'test_*.py'
+          python3 assets/transports/check-copies.py --against assets/transports
+
       - name: Test the GNOME extension
         run: node --test gnome-extension/tests/*.mjs
 

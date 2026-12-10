@@ -101,3 +101,20 @@ test("luchctl's host lets in the copy loaded unpacked", () => {
   assert.ok(ids[1].includes(`"${pkg.CHROME_UNPACKED}"`));
   assert.match(native, new RegExp(`"${firefox.browser_specific_settings.gecko.id.replace(/\./g, "\\.")}"`));
 });
+
+test("the toolbar shows Luch's tray mark, every size there, the store icons stay the app's", () => {
+  const fs2 = require("node:fs");
+  for (const m of [chrome, firefox]) {
+    assert.deepEqual(m.action.default_icon, { 16: "icons/tray-idle-template-16.png", 32: "icons/tray-idle-template-32.png" });
+    assert.deepEqual(m.icons, { 48: "icon-48.png", 128: "icon-128.png" });
+  }
+  // Firefox swaps by the toolbar's theme itself.
+  assert.deepEqual(firefox.action.theme_icons, [
+    { light: "icons/tray-idle-white-16.png", dark: "icons/tray-idle-template-16.png", size: 16 },
+    { light: "icons/tray-idle-white-32.png", dark: "icons/tray-idle-template-32.png", size: 32 },
+  ]);
+  for (const s of ["idle", "showing", "paused"])
+    for (const ink of ["template", "white"])
+      for (const z of [16, 32]) assert.ok(fs2.existsSync(path.join(dir, "icons", `tray-${s}-${ink}-${z}.png`)), `${s} ${ink} ${z}`);
+  assert.ok(pkg.FILES.includes("icons"));
+});

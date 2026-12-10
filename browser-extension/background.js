@@ -82,8 +82,31 @@ async function probeVariants(url) {
 let port = null;
 let nextId = 1;
 const waiting = new Map();
-/** receiver id -> {tabId, via, last state, the cast request (for a relayed retry)} */
-const casts = new Map();
+/**
+ * The toolbar's mark follows the casts (LuchCore.trayIcon): Luch's tray mark, with its dot while a cast is on, its
+ * bars while all are paused. Dark or light as the pages and the popup say the browser is (a service worker cannot
+ * ask); Firefox's background page can.
+ */
+let darkToolbar = typeof matchMedia === "function" && matchMedia("(prefers-color-scheme: dark)").matches;
+function showTray() {
+  if (!B.action || !B.action.setIcon) return;
+  const icon = LuchCore.trayIcon([...casts.values()].map((c) => c.state), darkToolbar);
+  Promise.resolve(B.action.setIcon({ path: icon.path })).catch(() => {});
+}
+
+/** receiver id -> {tabId, via, last state, the cast request (for a relayed retry)}; the toolbar's mark follows it. */
+const casts = new (class extends Map {
+  set(k, v) {
+    super.set(k, v);
+    showTray();
+    return this;
+  }
+  delete(k) {
+    const had = super.delete(k);
+    showTray();
+    return had;
+  }
+})();
 
 function connect() {
   if (port) return port;
@@ -258,6 +281,7 @@ async function onState(receiver, state) {
   const c = casts.get(receiver);
   if (!c) return;
   c.state = state;
+  showTray();
   const next = LuchCore.retryVia(c.tried, state);
   if (next) {
     // The TV could not fetch it (a VPN, a login): the browser passes it on instead, from the same moment, and if
@@ -736,6 +760,7 @@ B.runtime.onMessage.addListener((msg, sender, reply) => {
         return {};
       }
       case "cast":
+        if (typeof msg.dark === "boolean") darkToolbar = msg.dark; // the cast's own mark shows in that ink
         return castFromTab(tabId, sender.frameId, sender.url, msg);
       case "castPage":
         return castPage(msg.tabId, msg.receiver);
@@ -765,6 +790,13 @@ B.runtime.onMessage.addListener((msg, sender, reply) => {
       }
       case "seen":
         return { seen: seen.get(tabId) || [] };
+      case "scheme":
+        // A page or the popup tells whether the browser is dark: the toolbar's mark is white there.
+        if (darkToolbar !== !!msg.dark) {
+          darkToolbar = !!msg.dark;
+          showTray();
+        }
+        return {};
       default:
         throw new Error("unknown op " + msg.op);
     }

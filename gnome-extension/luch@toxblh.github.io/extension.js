@@ -24,6 +24,7 @@ import * as Update from './update.js';
 import * as Ways from './ways.js';
 import * as WaysMenu from './waysMenu.js';
 import * as Rows from './rows.js';
+import * as Icons from './icons.js';
 
 const IFACE = `<node>
   <interface name="dev.luch.Luch1">
@@ -77,7 +78,16 @@ const IFACE = `<node>
 </node>`;
 const LuchProxy = Gio.DBusProxy.makeProxyWrapper(IFACE);
 
-let ICON = null; // Gio.Icon from the extension dir, set in enable()
+let ICON = null; // Luch's tray mark at rest (icons/tray-idle-symbolic.svg), set in enable()
+let ICONS_DIR = null; // the extension's icons/, set in enable()
+const GICONS = new Map();
+
+/** The Gio.Icon of one of Luch's icon ids (icons.js), from icons/. */
+function gicon(id) {
+    if (!GICONS.has(id))
+        GICONS.set(id, Gio.icon_new_for_string(`${ICONS_DIR}/${Icons.fileOf(id)}`));
+    return GICONS.get(id);
+}
 
 // ponytail: two-language table instead of gettext; switch to gettext when a third language arrives.
 const RU = GLib.get_language_names().some(l => l.startsWith('ru'));
@@ -732,9 +742,9 @@ function askQuestion(title, body, actions) {
 
 const LuchToggle = GObject.registerClass(
 class LuchToggle extends QuickMenuToggle {
-    _init(onMirroringChanged) {
+    _init(onTrayChanged) {
         super._init({title: T.title, gicon: ICON, toggleMode: false});
-        this._onMirroringChanged = onMirroringChanged;
+        this._onTrayChanged = onTrayChanged; // the top bar's mark: an id of icons.js, tray-idle hides it
         this._rows = [];
         this._asleep = []; // known receivers that are off and can be woken: [id, name]
         this._afterPairing = new Map(); // id -> the action that found the receiver asking for pairing
@@ -834,9 +844,13 @@ class LuchToggle extends QuickMenuToggle {
                 return;
             let code;
             try {
-                code = await askCode(name, state.digits, close => this._codeDialogs.set(id, close));
+                code = await askCode(name, state.digits, close => {
+                    this._codeDialogs.set(id, close);
+                    this._onTrayChanged(this._trayState(this._mirroring));
+                });
             } finally {
                 this._codeDialogs.delete(id);
+                this._onTrayChanged(this._trayState(this._mirroring));
             }
             if (code === null)
                 return;
@@ -981,10 +995,23 @@ class LuchToggle extends QuickMenuToggle {
         this._render(null);
     }
 
+    /** What is going on, as the top bar's mark says it (luch-parity spec/icons.json, `tray`). */
+    _trayState(mirroring) {
+        const shows = mirroring.map(r => this._devices.get(r[0])?.show);
+        return Icons.tray({
+            showing: mirroring.length > 0 || Boolean(this._group),
+            // A show still coming up (its steps over Wi-Fi Direct), while nothing else is shown yet.
+            busy: mirroring.some(r => this._progress.has(r[0])),
+            paused: mirroring.length > 0 && shows.every(s => s?.state === 'paused'),
+            // A pairing code to type waits for the person.
+            attention: this._codeDialogs.size > 0,
+        });
+    }
+
     _render(note) {
         const mirroring = this._mirroring;
         this.checked = mirroring.length > 0;
-        this._onMirroringChanged(this.checked);
+        this._onTrayChanged(this._trayState(mirroring));
 
         this._section.removeAll();
         this._delayItem = null;
@@ -1046,10 +1073,11 @@ class LuchToggle extends QuickMenuToggle {
             const view = this._view(id);
             const step = isMirroring && this._progress.has(id) ? progressLine(this._progress.get(id), T) : null;
             const row = new TvRow(Rows.label(name, model, isMirroring ? step ?? T.mirroringNow : '', this._devices.get(id)));
-            if (isMirroring)
-                row.icon.icon_name = 'media-playback-start-symbolic';
-            else
-                row.icon.gicon = WaysMenu.icon(view.way) ?? ICON;
+            const start = Icons.rowIcon({
+                way: view.way, showing: isMirroring, paused: this._devices.get(id)?.show?.state === 'paused',
+                name, model, screen: this._devices.get(id)?.screen,
+            });
+            row.icon.gicon = start?.startsWith('way-') ? WaysMenu.icon(view.way) ?? ICON : gicon(start);
             WaysMenu.addBadges(row, view);
             const tv = {
                 canMirror: canMirror(id), airplay: isAirPlay(id), miracast: isMiracast(id),
@@ -1134,7 +1162,7 @@ class LuchToggle extends QuickMenuToggle {
         // or the remote's Bluetooth signal).
         if (this._asleep.length > 0) {
             const sub = new PopupMenu.PopupSubMenuMenuItem(T.turnOn, true);
-            sub.icon.icon_name = 'system-shutdown-symbolic';
+            sub.icon.gicon = gicon(Icons.rowIcon({asleep: true}));
             for (const [id, name] of this._asleep) {
                 const waking = this._waking.has(id);
                 const item = new PopupMenu.PopupMenuItem(waking ? T.waking(name) : name);
@@ -1317,7 +1345,7 @@ class LuchToggle extends QuickMenuToggle {
             return;
         }
         const sub = new PopupMenu.PopupSubMenuMenuItem(Group.title(group, G), true);
-        sub.icon.icon_name = 'media-playback-start-symbolic';
+        sub.icon.gicon = gicon(Icons.rowIcon({group: true, showing: true}));
         this._delayItem = new PopupMenu.PopupMenuItem(Group.delayLine(group, G), {reactive: false});
         sub.menu.addMenuItem(this._delayItem);
         // This computer's own sound as late as the TVs' (luchd's LocalInStep); null from a luchd without it.
@@ -1504,8 +1532,10 @@ class LuchIndicator extends SystemIndicator {
         this._icon = this._addIndicator();
         this._icon.gicon = ICON;
         this._icon.visible = false;
-        this.quickSettingsItems.push(new LuchToggle(on => {
-            this._icon.visible = on;
+        // The mark is in the top bar only while something goes on, with that state's sign.
+        this.quickSettingsItems.push(new LuchToggle(id => {
+            this._icon.gicon = gicon(id);
+            this._icon.visible = id !== 'tray-idle';
         }));
     }
 
@@ -1517,7 +1547,9 @@ class LuchIndicator extends SystemIndicator {
 
 export default class LuchExtension extends Extension {
     enable() {
-        ICON = Gio.icon_new_for_string(`${this.path}/luch-symbolic.svg`);
+        ICONS_DIR = `${this.path}/icons`;
+        GICONS.clear();
+        ICON = gicon('tray-idle');
         WaysMenu.init(this.path);
         this._indicator = new LuchIndicator();
         Main.panel.statusArea.quickSettings.addExternalIndicator(this._indicator);
@@ -1530,6 +1562,7 @@ export default class LuchExtension extends Extension {
         this._indicator?.destroy();
         this._indicator = null;
         ICON = null;
+        GICONS.clear();
         WaysMenu.init(null);
     }
 }
