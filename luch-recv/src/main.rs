@@ -94,7 +94,7 @@ fn main() {
         listen: Ipv4Addr::UNSPECIFIED,
         plain_port: luch_proto::CONTROL_PORT,
         tls_port: 47802,
-        media,
+        media: Arc::new(player::Gst::new(player::Config::default())),
     };
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
@@ -107,11 +107,11 @@ fn main() {
         match a.as_str() {
             "--allow" => opts.allow_plain = true,
             "--no-announce" => opts.announce = false,
-            "--prefer-pcm" => opts.media.prefer_pcm = true,
+            "--prefer-pcm" => media.prefer_pcm = true,
             "--name" => opts.name = value("a name"),
             "--window" => {
                 let v = value("WxH or native");
-                opts.media.window = if v == "native" {
+                media.window = if v == "native" {
                     None
                 } else {
                     match luch_proto::session::parse_size(&v) {
@@ -124,7 +124,7 @@ fn main() {
                 }
             }
             "--audio-wait" => {
-                opts.media.audio_wait_ms = match value("milliseconds").parse::<u32>() {
+                media.audio_wait_ms = match value("milliseconds").parse::<u32>() {
                     Ok(ms) if ms <= 1000 => ms,
                     _ => {
                         eprintln!("--audio-wait: 0 to 1000 ms");
@@ -133,7 +133,7 @@ fn main() {
                 }
             }
             "--audio-buffer" => {
-                opts.media.audio_buffer_ms = match value("milliseconds").parse::<u32>() {
+                media.audio_buffer_ms = match value("milliseconds").parse::<u32>() {
                     Ok(ms) if (5..=500).contains(&ms) => ms,
                     _ => {
                         eprintln!("--audio-buffer: 5 to 500 ms");
@@ -147,6 +147,7 @@ fn main() {
             }
         }
     }
+    opts.media = Arc::new(player::Gst::new(media));
     gstreamer::glib::set_prgname(Some("luch-recv"));
     let rt = tokio::runtime::Runtime::new().expect("a tokio runtime");
     rt.block_on(async move {

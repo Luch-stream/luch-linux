@@ -6,7 +6,7 @@
 use crate::{
     desktop::{Answer, Prompt},
     gate::{now_ms, Gate, Verdict},
-    player,
+    media::{self, Media},
     session::{self, line, Out, Session},
     tls,
 };
@@ -53,7 +53,7 @@ pub struct Receiver {
     pub prompt: Arc<dyn Prompt>,
     /// Lets senders without encryption in without asking (`--allow`).
     pub allow_plain: bool,
-    pub media: player::Config,
+    pub media: Arc<dyn Media>,
     /// What the hardware can do, for the welcome (PROTOCOL.md 5).
     pub caps: Welcome,
     current: Mutex<Option<Current>>,
@@ -77,7 +77,7 @@ impl Receiver {
         gate: Gate,
         prompt: Arc<dyn Prompt>,
         allow_plain: bool,
-        media: player::Config,
+        media: Arc<dyn Media>,
     ) -> Receiver {
         Receiver {
             id,
@@ -87,7 +87,7 @@ impl Receiver {
             gate: Mutex::new(gate),
             prompt,
             allow_plain,
-            caps: capabilities(media.prefer_pcm),
+            caps: caps_of(&media.decoders(), &media.sound()),
             media,
             current: Mutex::new(None),
             conns: AtomicU64::new(0),
@@ -95,6 +95,7 @@ impl Receiver {
     }
 
     fn welcome(&self, secure: bool) -> Value {
+        let about = self.media.about();
         Welcome {
             // v1 over TLS; an older sender on the plain port hears v0 and where the TLS port is.
             v: if secure {
@@ -105,12 +106,15 @@ impl Receiver {
             tls_port: Some(self.tls_port.load(Ordering::Relaxed)),
             id: self.id.clone(),
             name: self.name.clone(),
-            model: Some("Linux".into()),
-            max: Some("3840x2160".into()),
+            model: Some(about.model),
+            max: Some(format!("{}x{}", about.max.0, about.max.1)),
             // The picture's window drives the sender when its person allows it (PROTOCOL.md 4i); sealed over TLS.
-            input: Some(crate::input::CAPTURES.map(String::from).to_vec()),
-            touch_points: Some(crate::input::TOUCH_POINTS),
-            input_sealed: secure.then_some(true),
+            // A media without a window to take keys in (an OBS source) says nothing of input.
+            input: about
+                .input
+                .then(|| crate::input::CAPTURES.map(String::from).to_vec()),
+            touch_points: about.input.then_some(crate::input::TOUCH_POINTS),
+            input_sealed: (about.input && secure).then_some(true),
             ..self.caps.clone()
         }
         .to_value()
@@ -146,18 +150,9 @@ impl Receiver {
     }
 }
 
-/// The welcome's account of this computer: the codecs it decodes, what it does, and what works worse than on a TV.
-/// `prefer_pcm`: raw PCM first in `hw.audio`, so that a sender on auto sends it.
-fn capabilities(prefer_pcm: bool) -> Welcome {
-    caps_of(
-        &player::decoders(),
-        &player::sound_formats(player::plays_opus(), prefer_pcm),
-    )
-}
-
 /// The welcome's account of a computer with these decoders that plays `sound` (hw.audio, best first).
-fn caps_of(dec: &[player::Decoder], sound: &[&str]) -> Welcome {
-    let (video, bench) = player::announce(dec);
+fn caps_of(dec: &[media::Decoder], sound: &[&str]) -> Welcome {
+    let (video, bench) = media::announce(dec);
     Welcome {
         // Every codec it decodes, on the processor too: a sender that has nothing better still gets a picture.
         decoders: Some(dec.iter().map(|d| d.mime.to_string()).collect()),
@@ -829,7 +824,7 @@ impl Conn {
             },
             key,
             media: rx.media.clone(),
-            wants_input: self.wants_input,
+            wants_input: self.wants_input && rx.media.about().input,
             prompt: rx.prompt.clone(),
         };
         let msg = v.clone();
@@ -920,8 +915,8 @@ async fn sender_left(lines: &mut Lines) {
 mod tests {
     use super::*;
 
-    fn decoder(mime: &'static str, hardware: bool, max: Option<(u32, u32)>) -> player::Decoder {
-        player::Decoder {
+    fn decoder(mime: &'static str, hardware: bool, max: Option<(u32, u32)>) -> media::Decoder {
+        media::Decoder {
             mime,
             name: format!("{}dec", &mime[6..]),
             hardware,
@@ -941,10 +936,10 @@ mod tests {
                     decoder(HEVC, true, None),
                     decoder(AV1, false, None),
                 ],
-                vec![player::OPUS, player::PCM],
+                vec![media::OPUS, media::PCM],
             ),
-            (vec![decoder(AVC, false, None)], vec![player::PCM]),
-            (vec![], vec![player::PCM, player::OPUS]),
+            (vec![decoder(AVC, false, None)], vec![media::PCM]),
+            (vec![], vec![media::PCM, media::OPUS]),
         ] {
             for secure in [false, true] {
                 let w = Welcome {

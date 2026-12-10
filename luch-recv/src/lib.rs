@@ -2,18 +2,24 @@
 //! phone, another computer) and shows it in a window of its own; a compositor can float that window.
 
 pub mod control;
+#[cfg(feature = "gst")]
 pub mod dac;
 pub mod desktop;
 pub mod gate;
 pub mod input;
+pub mod media;
 pub mod opus;
+#[cfg(feature = "gst")]
 pub mod player;
 pub mod playout;
 pub mod session;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 pub mod tls;
 
 use std::{net::Ipv4Addr, path::PathBuf, sync::Arc};
 use tokio::net::TcpListener;
+#[cfg(feature = "desktop")]
 use zbus::{zvariant::OwnedObjectPath, Connection};
 
 /// What `run` needs: where it keeps its id, certificate and pins, what it says it is, how it asks.
@@ -26,7 +32,8 @@ pub struct Options {
     /// The plain and the TLS control ports to try first; any free one when taken (0: any).
     pub plain_port: u16,
     pub tls_port: u16,
-    pub media: player::Config,
+    /// Where the picture and the sound go: `player::Gst` for luch-recv's own window and sound card.
+    pub media: Arc<dyn media::Media>,
 }
 
 /// ~/.config/luch-recv (or under $XDG_CONFIG_HOME).
@@ -69,11 +76,18 @@ pub fn host_name() -> String {
         .unwrap_or_else(|| "linux".into())
 }
 
+#[cfg(feature = "desktop")]
 const AVAHI: &str = "org.freedesktop.Avahi";
+#[cfg(feature = "desktop")]
 const AVAHI_SERVER: &str = "org.freedesktop.Avahi.Server";
 
 /// The TXT record of section 1a: `tls` says this receiver speaks v1 there.
 pub fn txt(id: &str, name: &str, decoders: &[&str], tls_port: u16) -> Vec<String> {
+    txt_of("Linux", id, name, decoders, tls_port)
+}
+
+/// The TXT record of a receiver whose model is `model` (`media::About::model`).
+pub fn txt_of(model: &str, id: &str, name: &str, decoders: &[&str], tls_port: u16) -> Vec<String> {
     let dec: Vec<&str> = decoders
         .iter()
         .map(|d| match *d {
@@ -85,7 +99,7 @@ pub fn txt(id: &str, name: &str, decoders: &[&str], tls_port: u16) -> Vec<String
         format!("v={}", luch_proto::VERSION),
         format!("id={id}"),
         format!("name={name}"),
-        "model=Linux".to_string(),
+        format!("model={model}"),
         format!("dec={}", dec.join(",")),
     ];
     if tls_port > 0 {
@@ -94,6 +108,7 @@ pub fn txt(id: &str, name: &str, decoders: &[&str], tls_port: u16) -> Vec<String
     t
 }
 
+#[cfg(feature = "desktop")]
 /// Avahi publishes on the LAN interfaces only (tunnels carry no multicast), as section 2 wants.
 async fn announce(
     name: &str,
@@ -138,6 +153,7 @@ pub struct Running {
     pub receiver: Arc<control::Receiver>,
     pub plain_port: u16,
     pub tls_port: u16,
+    #[cfg(feature = "desktop")]
     _announced: Option<(Connection, OwnedObjectPath)>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
@@ -220,11 +236,13 @@ pub async fn start(opts: Options, prompt: Arc<dyn desktop::Prompt>) -> std::io::
         },
         sound.join(", ")
     );
+    #[cfg(feature = "desktop")]
     let announced = if opts.announce {
+        let model = rx.media.about().model;
         match announce(
             &rx.name,
             plain_port,
-            txt(&rx.id, &rx.name, &decoders, tls_port),
+            txt_of(&model, &rx.id, &rx.name, &decoders, tls_port),
         )
         .await
         {
@@ -239,10 +257,15 @@ pub async fn start(opts: Options, prompt: Arc<dyn desktop::Prompt>) -> std::io::
     } else {
         None
     };
+    #[cfg(not(feature = "desktop"))]
+    if opts.announce {
+        eprintln!("[luch-recv] built without Avahi (the desktop feature): the program announces this receiver itself");
+    }
     Ok(Running {
         receiver: rx,
         plain_port,
         tls_port,
+        #[cfg(feature = "desktop")]
         _announced: announced,
         tasks,
     })

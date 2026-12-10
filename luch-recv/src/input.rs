@@ -10,7 +10,9 @@
 
 use crate::desktop::Prompt;
 use crate::session::{line, Out};
+#[cfg(feature = "gst")]
 use gstreamer as gst;
+#[cfg(feature = "gst")]
 use gstreamer_video as gst_video;
 use luch_proto::{
     crypt::Seal,
@@ -69,6 +71,7 @@ pub enum Nav {
 }
 
 /// A navigation event as `Nav`, its coordinates divided by the picture's `size`; None for others (commands).
+#[cfg(feature = "gst")]
 pub fn nav(event: &gst::EventRef, size: (u32, u32)) -> Option<Nav> {
     use gst_video::NavigationEvent as N;
     let f = |x: f64, y: f64| {
@@ -620,6 +623,7 @@ mod tests {
         assert_eq!(evdev_key("XF86Nothing"), None);
     }
 
+    #[cfg(feature = "gst")]
     #[test]
     fn navigation_events_become_fractions_of_the_picture() {
         gst::init().unwrap();

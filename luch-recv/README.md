@@ -58,6 +58,17 @@ decodes it. There is no decoder benchmark: a desktop GPU decodes all three in a 
 Not yet: photos, cast media, documents, input back to the sender, sync groups, holding the picture back for
 `"sync":true` sound, the latency lab, guest mode, Bluetooth discovery and the QR code.
 
+## As a library
+
+The receiver's network side (announcement aside: control, pairing, TLS, sealed media, sessions, the sound's playout)
+builds without GStreamer and D-Bus: `default-features = false`. The program then brings its own `media::Media`
+(where each access unit, with the sender's pts, and each sound packet go; `media::Paced` plays the sound into a
+sink that takes timestamps, 5 ms each 5 ms of the wall clock), its own `desktop::Prompt` (where the pairing code is
+shown) and its own announcement (`txt_of` gives the TXT record). The OBS source
+([luch-obs](https://github.com/Luch-stream/luch-obs)) is built that way. The `testing` feature adds a sender
+(`testing`: pairing, sealed shards, Opus) for such a program's tests; `tests/core.rs` runs it here:
+`cargo test -p luch-recv --no-default-features --features testing`.
+
 ## Needs
 
 GStreamer 1.24 with `gst-plugins-base` (opus, app, videoconvertscale), `-good` (the sinks), `-bad` (h264parse,

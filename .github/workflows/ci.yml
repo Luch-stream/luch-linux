@@ -227,6 +227,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Test luch-recv (debug)
         run: cargo test --locked -p luch-recv
+      # The network side alone, as the OBS source (Luch-stream/luch-obs) builds it: no GStreamer, no D-Bus.
+      - name: Test luch-recv without GStreamer (debug)
+        run: cargo test --locked -p luch-recv --no-default-features --features testing
 
   # The one-line install on fresh distributions, as a user with sudo, then luchd updating itself to a newer fake
   # release (contrib/tests/install-test.sh).

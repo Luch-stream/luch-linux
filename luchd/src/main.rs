@@ -10037,15 +10037,17 @@ mod tests {
                 listen: [127, 0, 0, 1].into(),
                 plain_port: 0,
                 tls_port: 0,
-                media: luch_recv::player::Config {
-                    video_sink: "fakesink".into(),
-                    audio_sink: "fakesink".into(),
-                    window: None,
-                    audio_buffer_ms: 20,
-                    audio_wait_ms: 30,
-                    prefer_pcm: false,
-                    tap: None,
-                },
+                media: std::sync::Arc::new(luch_recv::player::Gst::new(
+                    luch_recv::player::Config {
+                        video_sink: "fakesink".into(),
+                        audio_sink: "fakesink".into(),
+                        window: None,
+                        audio_buffer_ms: 20,
+                        audio_wait_ms: 30,
+                        prefer_pcm: false,
+                        tap: None,
+                    },
+                )),
             },
             Arc::new(CodeOnScreen(tx)),
         )

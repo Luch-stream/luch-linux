@@ -120,7 +120,7 @@ impl Drop for Decoder {
 
 /// An encoder, as Luch's senders set it up (CELT only, the lowest delay): for the tests, the sender's side of a
 /// stream of any frame length.
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 pub struct Encoder {
     st: *mut c_void,
     encode: unsafe extern "C" fn(*mut c_void, *const i16, c_int, *mut c_uchar, i32) -> i32,
@@ -128,7 +128,7 @@ pub struct Encoder {
     channels: usize,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 impl Encoder {
     pub fn new(rate: u32, channels: usize) -> Result<Encoder, String> {
         type Create = unsafe extern "C" fn(i32, c_int, c_int, *mut c_int) -> *mut c_void;
@@ -172,7 +172,7 @@ impl Encoder {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 impl Drop for Encoder {
     fn drop(&mut self) {
         // SAFETY: made by opus_encoder_create, destroyed once.

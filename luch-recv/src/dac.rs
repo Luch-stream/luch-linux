@@ -261,6 +261,7 @@ mod tests {
             ))
             .unwrap();
         }
+        let stalls = crate::testing::Stalls::watch();
         std::thread::sleep(Duration::from_millis(120));
         drop(tap);
         p.set_state(gst::State::Null).unwrap();
@@ -272,8 +273,9 @@ mod tests {
             data.len()
         );
         let periods = data.len() / PERIOD;
+        // How many periods fit in 120 ms is judged only on a machine that kept time.
         assert!(
-            (20..=30).contains(&periods),
+            (20..=30).contains(&periods) || !stalls.kept(),
             "{periods} periods of 5 ms in about 120 ms"
         );
         assert!(

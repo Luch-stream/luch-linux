@@ -3,7 +3,7 @@
 //! go back once a second. Dropping it ends all of that.
 
 use crate::input;
-use crate::player::{self, Audio, Video};
+use crate::media::{self, AudioOut, Media, VideoOut};
 use luch_proto::{
     crypt::Seal,
     red,
@@ -103,7 +103,7 @@ pub struct Params {
     pub local: IpAddr,
     /// The session's media key over TLS: every frame comes sealed.
     pub key: Option<[u8; luch_proto::crypt::KEY]>,
-    pub media: player::Config,
+    pub media: std::sync::Arc<dyn Media>,
     /// The sender said "input" in its hello's `want`: the window's keys, mouse and touch may ask to control it.
     pub wants_input: bool,
     pub prompt: std::sync::Arc<dyn crate::desktop::Prompt>,
@@ -191,21 +191,24 @@ impl Session {
         }
         let video = if mode == "mirror" {
             let codec = msg["video"]["codec"].as_str().unwrap_or("video/avc");
-            Some(Video::new(codec, &p.media)?)
+            Some(p.media.video(codec, msg, &p.sender)?)
         } else {
             None
         };
         let audio = match audio_msg {
             Some(a) => {
                 let codec = a.get("codec").and_then(Value::as_str).unwrap_or("");
-                if codec != player::OPUS && codec != player::PCM {
+                if codec != media::OPUS && codec != media::PCM {
                     return Err(format!("no decoder for {codec}"));
                 }
                 let rate = a.get("rate").and_then(Value::as_u64).unwrap_or(48_000) as u32;
                 let ch = a.get("channels").and_then(Value::as_u64).unwrap_or(2) as u32;
                 // The sender's frame length (PROTOCOL.md 4, audio): Mac senders send 20 ms, luchd 5 ms.
                 let frame_ms = a.get("frame_ms").and_then(Value::as_f64).unwrap_or(5.0);
-                Some(Audio::new(codec, rate, ch.clamp(1, 2), frame_ms, &p.media)?)
+                Some(
+                    p.media
+                        .audio(codec, rate, ch.clamp(1, 2), frame_ms, &p.sender)?,
+                )
             }
             None => None,
         };
@@ -229,7 +232,7 @@ impl Session {
                 None => String::new(),
             },
             match (&audio, msg["audio"]["codec"].as_str()) {
-                (Some(_), Some(player::PCM)) => ", PCM sound",
+                (Some(_), Some(media::PCM)) => ", PCM sound",
                 (Some(_), _) => ", Opus sound",
                 _ => "",
             },
@@ -348,7 +351,7 @@ impl Tick {
 #[allow(clippy::too_many_arguments)]
 fn picture(
     sock: UdpSocket,
-    player: Video,
+    player: Box<dyn VideoOut>,
     peer: IpAddr,
     seal: Option<Seal>,
     out: Out,
@@ -367,6 +370,7 @@ fn picture(
     let mut buf = vec![0u8; 2048];
     let mut tick = Tick::new();
     let mut shown_seq = 0u32;
+    let mut asked_decoder_keyframe = None;
     while !stop.load(Ordering::Relaxed) && alive.load(Ordering::Relaxed) {
         if let Ok((n, from)) = sock.recv_from(&mut buf) {
             if !from_peer(&from, peer) {
@@ -379,7 +383,7 @@ fn picture(
             if let Some((h, data)) = Header::parse(&buf[..n]) {
                 let r = asm.push(&h, data);
                 if let Some(f) = r.frame {
-                    player.push(&f.data);
+                    player.push(&f.data, f.pts_us);
                     tick.frames += 1;
                     tick.host_sum += f.host as u64;
                     shown_seq = f.seq;
@@ -391,6 +395,15 @@ fn picture(
         }
         if asm.retry_keyframe(300) {
             let _ = out.send(line(json!({"t": "keyframe"})));
+        }
+        // The decoder itself waits for one (a GPU decoder given up mid-stream for the processor's): asked again
+        // every 300 ms until it has it.
+        if player.wants_keyframe()
+            && asked_decoder_keyframe
+                .is_none_or(|t: Instant| t.elapsed() >= Duration::from_millis(300))
+        {
+            let _ = out.send(line(json!({"t": "keyframe"})));
+            asked_decoder_keyframe = Some(Instant::now());
         }
         if let Some((e, from_sink)) = player.error() {
             eprintln!("[luch-recv] picture: {e}");
@@ -410,11 +423,11 @@ fn picture(
             break;
         }
         if tick.at.elapsed() >= Duration::from_secs(1) {
-            let shown = player.shown.frames.load(Ordering::Relaxed);
-            let lat = player.shown.latency_us.load(Ordering::Relaxed);
+            let shown = player.shown().frames.load(Ordering::Relaxed);
+            let lat = player.shown().latency_us.load(Ordering::Relaxed);
             let n = shown.wrapping_sub(tick.shown_before);
             // Averaged over the frames that kept their timestamp: one without tells nothing of how long it took.
-            let timed = player.shown.timed.load(Ordering::Relaxed);
+            let timed = player.shown().timed.load(Ordering::Relaxed);
             let decode_ms = match timed.wrapping_sub(tick.timed_before) {
                 0 => 0.0,
                 t => (lat - tick.latency_before) as f64 / t as f64 / 1000.0,
@@ -429,7 +442,7 @@ fn picture(
                 "t": "stats", "decode_ms": round1(decode_ms), "host_ms": round1(host_ms),
                 "fps": (n as f64 / secs).round() as u32, "lost": asm.lost + astats.lost.load(Ordering::Relaxed),
                 "dropped": tick.frames.saturating_sub(n), "shown_seq": shown_seq,
-                "decoder": player.shown.decoder.lock().unwrap().clone(),
+                "decoder": player.shown().decoder.lock().unwrap().clone(),
                 "audio_latency_ms": astats.latency_ms.load(Ordering::Relaxed), "video_hold_ms": 0,
                 "audio_decoded": astats.decoded.load(Ordering::Relaxed),
                 "audio": astats.detail.lock().unwrap().clone()
@@ -454,7 +467,7 @@ fn round1(v: f64) -> f64 {
 #[allow(clippy::too_many_arguments)]
 fn sound(
     sock: UdpSocket,
-    player: Option<Audio>,
+    player: Option<Box<dyn AudioOut>>,
     peer: IpAddr,
     seal: Option<Seal>,
     stats: &AudioStats,
@@ -476,14 +489,14 @@ fn sound(
                 .store(a.audio_ms_at(0.5).round() as u32, Ordering::Relaxed);
             stats
                 .decoded
-                .store(p.shown.frames.load(Ordering::Relaxed), Ordering::Relaxed);
+                .store(p.shown().frames.load(Ordering::Relaxed), Ordering::Relaxed);
             *stats.detail.lock().unwrap() = audio_detail(&a);
             if let Some(o) = out {
                 let _ = o.send(line(json!({
                     "t": "stats", "decode_ms": 0.0, "host_ms": 0.0, "fps": 0,
                     "lost": stats.lost.load(Ordering::Relaxed), "dropped": 0, "shown_seq": 0,
-                    "decoder": p.shown.decoder.lock().unwrap().clone(), "packets": packets,
-                    "audio_decoded": p.shown.frames.load(Ordering::Relaxed),
+                    "decoder": p.shown().decoder.lock().unwrap().clone(), "packets": packets,
+                    "audio_decoded": p.shown().frames.load(Ordering::Relaxed),
                     "audio_latency_ms": stats.latency_ms.load(Ordering::Relaxed), "video_hold_ms": 0,
                     "audio": stats.detail.lock().unwrap().clone()
                 })));
