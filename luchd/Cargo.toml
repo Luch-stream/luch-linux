@@ -38,7 +38,7 @@ aes = "0.8"
 num-bigint = "0.4"
 base64 = "0.22"
 # Relaying a link for a receiver (cast.rs): HTTPS to sites, streamed through.
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "blocking"] }
 # Speaker notes (notes.rs): .odp and .pptx are zip archives of XML; PDF object streams are Flate.
 zip = { version = "2", default-features = false, features = ["deflate"] }
 quick-xml = "0.37"

@@ -78,7 +78,16 @@ struct CConv {
     _p: [u8; 0],
 }
 
+#[repr(C)]
+struct CReader {
+    open: extern "C" fn(*const c_char) -> *mut std::ffi::c_void,
+    read: extern "C" fn(*mut std::ffi::c_void, *mut u8, c_int) -> c_int,
+    seek: extern "C" fn(*mut std::ffi::c_void, i64, c_int) -> i64,
+    close: extern "C" fn(*mut std::ffi::c_void),
+}
+
 extern "C" {
+    fn luch_conv_set_reader(r: *const CReader);
     fn luch_conv_probe(path: *const c_char, out: *mut CProbe, err: *mut c_char, en: usize)
         -> c_int;
     fn luch_conv_keys(
@@ -128,7 +137,175 @@ fn put(dst: &mut [c_char], s: &str) {
 }
 
 fn c_path(p: &Path) -> Result<CString, String> {
+    link::ready();
     CString::new(p.as_os_str().as_encoded_bytes()).map_err(|_| "a path with a NUL".to_string())
+}
+
+/// A file luchd fetches itself (a link it relays, PROTOCOL.md 4b), read by the converter through HTTP range requests
+/// to luchd's own relay of it on the loopback: the link keeps its headers, cookies and browser gateway, and the
+/// converter needs no network of its own. Its path is `link::path(url)`.
+pub mod link {
+    use super::*;
+    use std::io::Read;
+
+    const SIZE: c_int = 0x10000; // AVSEEK_SIZE
+
+    /// The converter's path for the file at `url` (http).
+    pub fn path(url: &str) -> std::path::PathBuf {
+        std::path::PathBuf::from(format!("luchio:{url}"))
+    }
+
+    struct Link {
+        url: String,
+        pos: u64,
+        size: Option<u64>,
+        body: Option<reqwest::blocking::Response>,
+    }
+
+    fn client() -> &'static reqwest::blocking::Client {
+        static C: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
+        C.get_or_init(|| {
+            reqwest::blocking::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(10))
+                .timeout(None)
+                .build()
+                .unwrap_or_default()
+        })
+    }
+
+    impl Link {
+        /// The body from `pos` on: a range asked for; a server that answers with the whole is read up to it.
+        fn fetch(&mut self) -> Result<(), String> {
+            let mut r = client()
+                .get(&self.url)
+                .header("Range", format!("bytes={}-", self.pos))
+                .send()
+                .map_err(|e| e.to_string())?;
+            let status = r.status().as_u16();
+            if status == 416 {
+                self.size.get_or_insert(self.pos);
+                self.body = None;
+                return Ok(());
+            }
+            if status != 206 && status != 200 {
+                return Err(format!("HTTP {status}"));
+            }
+            let total = r
+                .headers()
+                .get("content-range")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.rsplit('/').next())
+                .and_then(|v| v.parse().ok())
+                .or(if status == 200 {
+                    r.content_length()
+                } else {
+                    None
+                });
+            if total.is_some() {
+                self.size = total;
+            }
+            if status == 200 && self.pos > 0 {
+                std::io::copy(&mut (&mut r).take(self.pos), &mut std::io::sink())
+                    .map_err(|e| e.to_string())?;
+            }
+            self.body = Some(r);
+            Ok(())
+        }
+    }
+
+    extern "C" fn open(what: *const c_char) -> *mut std::ffi::c_void {
+        // SAFETY: a C string from the converter.
+        let url = unsafe { std::ffi::CStr::from_ptr(what) }
+            .to_string_lossy()
+            .into_owned();
+        let mut l = Box::new(Link {
+            url,
+            pos: 0,
+            size: None,
+            body: None,
+        });
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| l.fetch())) {
+            Ok(Ok(())) => Box::into_raw(l).cast(),
+            Ok(Err(e)) => {
+                eprintln!("[luchd] conversion: {}: {e}", l.url);
+                std::ptr::null_mut()
+            }
+            Err(_) => std::ptr::null_mut(),
+        }
+    }
+
+    extern "C" fn read(h: *mut std::ffi::c_void, buf: *mut u8, n: c_int) -> c_int {
+        // SAFETY: a handle `open` made, used by one converter thread at a time; `buf` holds `n` bytes.
+        let (l, buf) = unsafe {
+            (
+                &mut *h.cast::<Link>(),
+                std::slice::from_raw_parts_mut(buf, n.max(0) as usize),
+            )
+        };
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if l.size.is_some_and(|s| l.pos >= s) {
+                return 0;
+            }
+            if l.body.is_none() && l.fetch().is_err() {
+                return -1;
+            }
+            let Some(b) = l.body.as_mut() else { return 0 };
+            match b.read(buf) {
+                Ok(k) => {
+                    l.pos += k as u64;
+                    k as c_int
+                }
+                Err(_) => {
+                    l.body = None;
+                    -1
+                }
+            }
+        }))
+        .unwrap_or(-1)
+    }
+
+    extern "C" fn seek(h: *mut std::ffi::c_void, off: i64, whence: c_int) -> i64 {
+        // SAFETY: as in read.
+        let l = unsafe { &mut *h.cast::<Link>() };
+        let to = match whence {
+            SIZE => return l.size.map_or(-1, |s| s as i64),
+            0 => off,
+            1 => l.pos as i64 + off,
+            2 => match l.size {
+                Some(s) => s as i64 + off,
+                None => return -1,
+            },
+            _ => return -1,
+        };
+        if to < 0 {
+            return -1;
+        }
+        if to as u64 != l.pos {
+            l.pos = to as u64;
+            l.body = None;
+        }
+        to
+    }
+
+    extern "C" fn close(h: *mut std::ffi::c_void) {
+        // SAFETY: a handle `open` made, closed once.
+        drop(unsafe { Box::from_raw(h.cast::<Link>()) });
+    }
+
+    /// Gives the converter this reader (once).
+    pub(super) fn ready() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let r = CReader {
+                open,
+                read,
+                seek,
+                close,
+            };
+            // SAFETY: the C side copies the struct.
+            unsafe { luch_conv_set_reader(&r) };
+        });
+    }
 }
 
 /// What is in a file, and each sound track's stream index in it.
@@ -1115,6 +1292,37 @@ mod tests {
 
     /// DTS on a TV without it: the picture copied, the sound AAC, every piece served; a piece made after a seek is
     /// the one made in order (but for the fragment's sequence number).
+    /// A link luchd relays (not a local file) is converted the same way, read through range requests to the relay:
+    /// read in order and sought (pieces asked out of order), as from a file.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_relayed_link_is_converted_as_a_file() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv = Server::serve(l).unwrap();
+        let me = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let t = srv.share(Item::File(media("clip-dts.mkv")), me, "video/x-matroska");
+        let link = link::path(&srv.url(me, &t, "clip-dts.mkv"));
+        let (job, probed) = tokio::task::spawn_blocking(move || {
+            prepare(&link, &plain_tv(), 0, None, &Tools::default())
+        })
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("not direct");
+        assert_eq!(probed.probe.container, "video/x-matroska");
+        assert_eq!(job.plan.why, ["sound audio/vnd.dts"]);
+        let n = job.pieces();
+        assert_eq!(n, 3, "the keyframes read from the link");
+        let (back, pieces, _) = fetch_all(job, &[2, 0, 1]).await;
+        assert_eq!(back.probe.a[0].codec, AAC);
+        assert!(pieces.iter().all(|p| !mdat(p).is_empty()));
+        // A link that does not answer is no conversion, not a hang.
+        let gone = link::path("http://127.0.0.1:9/none.mkv");
+        let r = tokio::task::spawn_blocking(move || probe(&gone))
+            .await
+            .unwrap();
+        assert!(r.is_err());
+    }
+
     #[tokio::test]
     async fn dts_is_converted_and_served_as_hls() {
         let tools = Tools::default();
