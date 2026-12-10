@@ -31,6 +31,12 @@ fn token_name(source: SourceType) -> &'static str {
     }
 }
 
+/// Forgets the RemoteDesktop session kept for `source`: the next show asks again in the dialog. A kept one restores
+/// the person's earlier choice, remote interaction left off included, and would hold every later show to it.
+pub fn forget(source: SourceType, dir: &std::path::Path) {
+    let _ = std::fs::remove_file(dir.join(token_name(source)));
+}
+
 /// Opens the combined session and the PipeWire remote of its stream. Its own restore token: a screencast
 /// token does not restore a RemoteDesktop session.
 /// `cancel`: the show was stopped while the dialog was up (mirror::dialog).

@@ -2301,6 +2301,13 @@ fn portal_geo(r: &crate::input::portal::Remote, size: Size) -> crate::input::map
     }
 }
 
+/// The receiver asked for control and nothing can inject here: the person is told why (a notification, and the log).
+fn tell_cannot(dbus: zbus::Connection, receiver: &str, why: crate::input::Cannot) {
+    let (summary, body) = why.words(receiver);
+    eprintln!("[luchd] input: {summary}: {body}");
+    tokio::spawn(async move { crate::reports::notify(&dbus, &summary, &body, None).await });
+}
+
 /// The person's answer to the show; one that comes after the show ended closes the RemoteDesktop session it opened.
 async fn hand_answer(
     tx: &mpsc::Sender<(crate::input::Answer, Option<InputPortal>)>,
@@ -5264,6 +5271,16 @@ pub async fn run(
                     .and_then(|k| Seal::new(&k));
                 let on_demand =
                     remote.is_none() && !uinput && t.kms && crate::input::mode() != "uinput";
+                let cannot = (!on_demand)
+                    .then(|| {
+                        crate::input::Cannot::of(
+                            crate::input::mode(),
+                            remote.as_ref().map(|r| r.devices),
+                            uinput,
+                            t.source == SourceType::WINDOW && on_kde(),
+                        )
+                    })
+                    .flatten();
                 let mut injector = Injector::new(remote, uinput, geo);
                 if t.kms && uinput {
                     // KDE: the touch screen made for this show belongs to the screen that is shown.
@@ -5286,7 +5303,10 @@ pub async fn run(
                         i.portal_on_demand();
                         Some(i)
                     }
-                    Ok(i) => Some(i),
+                    Ok(mut i) => {
+                        i.cannot(cannot);
+                        Some(i)
+                    }
                     Err(e) => {
                         eprintln!("[luchd] input: {e}");
                         None
@@ -5644,8 +5664,18 @@ pub async fn run(
                     Ok(v) if v["t"] == "input_request" => {
                         use crate::input::Step;
                         match (input.as_mut().map(|i| i.request()), &t.input) {
-                            (Some(Step::Reply(m)), _) => {
+                            (Some(Step::Reply(m)), cfg) => {
                                 let _ = cmd.send(Cmd::Send(m)).await;
+                                // Nothing can inject here: the person is told why, not left with a receiver whose
+                                // keys and mouse do nothing.
+                                if let (Some(why), Some(cfg)) = (input.as_mut().and_then(|i| i.untold()), cfg) {
+                                    if why == crate::input::Cannot::InteractionOff {
+                                        if let Ok(dir) = crate::config_dir() {
+                                            crate::input::portal::forget(t.source, &dir);
+                                        }
+                                    }
+                                    tell_cannot(cfg.dbus.clone(), &t.name, why);
+                                }
                             }
                             (Some(Step::Ask), Some(cfg)) => {
                                 let (dbus, name, tx) = (cfg.dbus.clone(), t.name.clone(), answer_tx.clone());
@@ -5666,6 +5696,11 @@ pub async fn run(
                             (Some(_), _) => {}
                             (None, _) => {
                                 let _ = cmd.send(Cmd::Send(json!({"t": "input", "grant": "no"}))).await;
+                                if crate::input::mode() == "off" {
+                                    if let Ok(dbus) = zbus::Connection::session().await {
+                                        tell_cannot(dbus, &t.name, crate::input::Cannot::Off);
+                                    }
+                                }
                             }
                         }
                     }

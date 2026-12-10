@@ -853,3 +853,97 @@ async fn a_request_before_the_always_answer_waits() {
     let grant = i.answer(Answer::Always);
     assert_eq!(i.request(), Step::Reply(grant));
 }
+
+/// What stops injection in a show, and the words the person gets for it (docs/input.md): a GNOME person who left
+/// remote interaction off, an X11 or wlroots desktop without the portal and without /dev/uinput, a KDE window, input
+/// turned off. Where anything can inject, nothing is told.
+#[test]
+fn what_stops_injection_is_named() {
+    use super::Cannot;
+    let all = DeviceType::KEYBOARD | DeviceType::POINTER;
+    assert_eq!(Cannot::of("auto", Some(all), false, false), None);
+    assert_eq!(
+        Cannot::of("auto", Some(DeviceType::TOUCHSCREEN), false, false),
+        None
+    );
+    assert_eq!(
+        Cannot::of("auto", None, true, false),
+        None,
+        "uinput alone injects"
+    );
+    assert_eq!(
+        Cannot::of("auto", Some(DeviceType::empty()), true, false),
+        None
+    );
+    assert_eq!(
+        Cannot::of("auto", Some(DeviceType::empty()), false, false),
+        Some(Cannot::InteractionOff)
+    );
+    assert_eq!(Cannot::of("auto", None, false, false), Some(Cannot::NoWay));
+    assert_eq!(
+        Cannot::of("portal", None, false, true),
+        Some(Cannot::KdeWindow)
+    );
+    assert_eq!(Cannot::of("off", Some(all), true, false), Some(Cannot::Off));
+    for why in [
+        Cannot::Off,
+        Cannot::InteractionOff,
+        Cannot::KdeWindow,
+        Cannot::NoWay,
+    ] {
+        let (summary, body) = why.words("Living room TV");
+        assert_eq!(summary, "Living room TV cannot control this computer");
+        assert!(!body.is_empty() && !body.contains("  "), "{body}");
+    }
+    assert!(Cannot::NoWay.words("TV").1.contains("/dev/uinput"));
+    assert!(Cannot::InteractionOff.words("TV").1.contains("asks again"));
+}
+
+/// A receiver asks and nothing can inject: the answer is no, and the person is told why once in the show (the
+/// receiver may ask again for another kind); where something can, nobody is told anything.
+#[tokio::test]
+async fn a_request_nothing_can_inject_is_told_once() {
+    use super::{Cannot, Step};
+    let geo = Geometry::alone(1920.0, 1080.0);
+    let (video, _rx) = flow();
+    let mut i = Input::start(
+        &video,
+        Injector::new(None, false, geo),
+        Arc::default(),
+        None,
+    )
+    .unwrap();
+    i.cannot(Some(Cannot::InteractionOff));
+    assert_eq!(
+        i.request(),
+        Step::Reply(serde_json::json!({"t": "input", "grant": "no"}))
+    );
+    assert_eq!(i.untold(), Some(Cannot::InteractionOff));
+    assert_eq!(
+        i.request(),
+        Step::Reply(serde_json::json!({"t": "input", "grant": "no"}))
+    );
+    assert_eq!(i.untold(), None, "once a show");
+
+    let (video, _rx) = flow();
+    let mut i = Input::start(&video, Injector::new(None, true, geo), Arc::default(), None).unwrap();
+    assert_eq!(i.request(), Step::Ask);
+    assert_eq!(i.untold(), None);
+}
+
+/// Remote interaction left off: the kept RemoteDesktop session is forgotten, so the next show asks in the dialog
+/// again instead of restoring the same choice for good.
+#[test]
+fn interaction_left_off_is_asked_again_next_show() {
+    let dir = std::env::temp_dir().join(format!("luch-forget-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("restore-token-remote"), "t").unwrap();
+    std::fs::write(dir.join("restore-token-remote-virtual"), "v").unwrap();
+    portal::forget(SourceType::MONITOR, &dir);
+    assert!(!dir.join("restore-token-remote").exists());
+    assert!(
+        dir.join("restore-token-remote-virtual").exists(),
+        "another source's is kept"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
