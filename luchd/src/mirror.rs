@@ -342,6 +342,23 @@ impl MemberId {
 pub const PORTAL_CANCELLED: &str = "no screen was chosen (the dialog was cancelled)";
 /// The show was stopped while the portal's dialog waited for an answer.
 pub const PORTAL_STOPPED: &str = "stopped while the screen-sharing dialog was open";
+/// The Stats of a show while its picture is asked for (docs/dbus.md): the portal's dialog, or on an X11 desktop without
+/// one (LUCH-44) the click on the window to show when none is named; a named X11 monitor or window asks nobody (`{}`).
+pub fn asking(route: crate::x11::Route, source: SourceType, picked: bool) -> Value {
+    use crate::x11::Route;
+    match route {
+        Route::X11 if source == SourceType::WINDOW && !picked => json!({
+            "state": "asking", "asks": "click",
+            "waiting_for": "a click on the window to show, on this computer (a right click cancels)",
+        }),
+        Route::X11 => json!({}),
+        Route::Portal | Route::PortalThenX11 => json!({
+            "state": "asking", "asks": "dialog",
+            "waiting_for": "the screen-sharing dialog on this computer",
+        }),
+    }
+}
+
 /// Nobody answered the portal's dialog in `PORTAL_WAIT`.
 pub const PORTAL_UNANSWERED: &str =
     "nobody answered the screen-sharing dialog in 2 minutes (is this computer's screen locked?)";
@@ -3515,12 +3532,15 @@ fn pipeline_error(err: &gst::message::Error) -> String {
 }
 
 /// Plays `p` and, with video, waits up to 3 s for its first picture or its first error. Nothing in 3 s is no error:
-/// a compositor may send nothing until the screen changes.
+/// a compositor may send nothing until the screen changes. With video, a sound capture that cannot start (no sound
+/// server, or one without any output to record: a desktop without sound, a VM) leaves the picture alone, as one that
+/// fails mid-show does (LUCH-3I): silence takes the sound's place, so the sound's branch has something to play.
 fn first_picture(p: &gst::Pipeline, video: bool) -> Result<(), String> {
     let error = |m: &gst::Message| match m.view() {
         gst::MessageView::Error(err) => Some(pipeline_error(err)),
         _ => None,
     };
+    let sound_failed = |m: &gst::Message| matches!(m.view(), gst::MessageView::Error(err) if on_error(err) == OnError::Sound);
     let seen = Arc::new(AtomicBool::new(false));
     if video {
         if let Some(pad) = p.by_name("v").and_then(|v| v.static_pad("sink")) {
@@ -3532,15 +3552,40 @@ fn first_picture(p: &gst::Pipeline, video: bool) -> Result<(), String> {
         }
     }
     let bus = p.bus().ok_or("pipeline: no bus")?;
-    if let Err(e) = p.set_state(gst::State::Playing) {
-        let detail = bus
-            .timed_pop_filtered(
-                gst::ClockTime::from_mseconds(500),
-                &[gst::MessageType::Error],
-            )
-            .and_then(|m| error(&m));
-        let _ = p.set_state(gst::State::Null);
-        return Err(detail.unwrap_or_else(|| format!("pipeline: {e}")));
+    let mut sound_let_go = false;
+    let mut let_sound_go = |m: &gst::Message| -> bool {
+        if !video || sound_let_go || !sound_failed(m) {
+            return false;
+        }
+        sound_let_go = true;
+        if !silence_for_sound(p) {
+            return false;
+        }
+        eprintln!(
+            "[luchd] the sound's capture did not start ({}): the picture goes on, with silence for its sound",
+            error(m).unwrap_or_default()
+        );
+        true
+    };
+    loop {
+        match p.set_state(gst::State::Playing) {
+            Ok(_) => break,
+            Err(e) => {
+                let m = bus.timed_pop_filtered(
+                    gst::ClockTime::from_mseconds(500),
+                    &[gst::MessageType::Error],
+                );
+                if m.as_ref().is_some_and(&mut let_sound_go) {
+                    // Started again from the start, with the silence in place.
+                    let _ = p.set_state(gst::State::Null);
+                    continue;
+                }
+                let _ = p.set_state(gst::State::Null);
+                return Err(m
+                    .and_then(|m| error(&m))
+                    .unwrap_or_else(|| format!("pipeline: {e}")));
+            }
+        }
     }
     if !video {
         return Ok(());
@@ -3551,11 +3596,51 @@ fn first_picture(p: &gst::Pipeline, video: bool) -> Result<(), String> {
             gst::ClockTime::from_mseconds(50),
             &[gst::MessageType::Error],
         ) {
+            if let_sound_go(&m) {
+                // A failure in the middle of the start may have left the pipeline short of playing: started again.
+                let _ = p.set_state(gst::State::Null);
+                let _ = p.set_state(gst::State::Playing);
+                continue;
+            }
             let _ = p.set_state(gst::State::Null);
             return Err(error(&m).unwrap_or_else(|| "pipeline: error".into()));
         }
     }
     Ok(())
+}
+
+/// The sound's capture of `p` (stopped, or never started) replaced by live silence of its own, linked where it was:
+/// the rest of the sound's branch then plays as before. False when it cannot be.
+fn silence_for_sound(p: &gst::Pipeline) -> bool {
+    use gst::prelude::*;
+    let Some(old) = p.by_name(SOUND_ELEMENT) else {
+        return false;
+    };
+    let Some((src, peer)) = old
+        .static_pad("src")
+        .and_then(|src| src.peer().map(|peer| (src, peer)))
+    else {
+        return false;
+    };
+    let Ok(silence) = gst::ElementFactory::make("audiotestsrc")
+        .name(SOUND_ELEMENT)
+        .property_from_str("wave", "silence")
+        .property("is-live", true)
+        .property("samplesperbuffer", 240i32)
+        .build()
+    else {
+        return false;
+    };
+    old.set_locked_state(true);
+    let _ = old.set_state(gst::State::Null);
+    let _ = src.unlink(&peer);
+    if p.remove(&old).is_err() || p.add(&silence).is_err() {
+        return false;
+    }
+    silence
+        .static_pad("src")
+        .is_some_and(|s| s.link(&peer).is_ok())
+        && silence.sync_state_with_parent().is_ok()
 }
 
 /// `{"A","B"}`: a caps list of drm-formats for the pipeline's description.
@@ -5061,20 +5146,16 @@ pub async fn run(
             None
         } else {
             let remote = wants_input && !matches!(crate::input::mode(), "off" | "uinput");
-            // Asking: the dialog is up. A Stop meanwhile takes it away and frees the slot; nobody answering ends it too.
-            let waiting_for = if route == crate::x11::Route::X11
-                && t.source == SourceType::WINDOW
-                && t.pick.is_none()
-            {
+            // Asking: the dialog is up (or, on an X11 desktop, the click on a window is awaited). A Stop meanwhile takes
+            // it away and frees the slot; nobody answering ends it too.
+            let asked = asking(route, t.source, t.pick.is_some());
+            if asked["asks"] == "click" {
                 eprintln!(
                     "[luchd] {}: click the window to show (a right click cancels)",
                     t.name
                 );
-                "a click on the window to show, on this computer (a right click cancels)"
-            } else {
-                "the screen-sharing dialog on this computer"
-            };
-            *stats.lock().unwrap() = json!({"state": "asking", "waiting_for": waiting_for});
+            }
+            *stats.lock().unwrap() = asked;
             let cancel = tokio::sync::Notify::new();
             let asked = capture(t.source, remote, route, t.pick.clone(), &cancel);
             tokio::pin!(asked);
@@ -6637,6 +6718,46 @@ mod tests {
 
     /// LUCH-3I/3J/3K: an error of the sound's capture ended the picture too. It restarts the sound alone; the
     /// picture's errors still end the show.
+    /// A show whose sound cannot be recorded at all (no sound server: a desktop without sound, a VM) starts with its
+    /// picture alone; a sound-only show does not.
+    #[test]
+    fn a_sound_that_cannot_start_leaves_the_picture_alone() {
+        gst::init().unwrap();
+        if gst::ElementFactory::find("pulsesrc").is_none() {
+            return;
+        }
+        let launch = |video: bool| {
+            let desc = format!(
+                "{}pulsesrc name={SOUND_ELEMENT} server=/nonexistent/luch-test-pulse ! fakesink sync=false",
+                if video {
+                    "videotestsrc is-live=true ! video/x-raw,width=64,height=64,framerate=30/1 \
+                     ! appsink name=v sync=false max-buffers=1 drop=true "
+                } else {
+                    ""
+                }
+            );
+            gst::parse::launch(&desc)
+                .unwrap()
+                .downcast::<gst::Pipeline>()
+                .unwrap()
+        };
+        let p = launch(true);
+        assert_eq!(first_picture(&p, true), Ok(()));
+        let v = p
+            .by_name("v")
+            .unwrap()
+            .downcast::<gst_app::AppSink>()
+            .unwrap();
+        assert!(
+            v.try_pull_sample(gst::ClockTime::from_seconds(2)).is_some(),
+            "the picture goes on"
+        );
+        let _ = p.set_state(gst::State::Null);
+        let p = launch(false);
+        let e = first_picture(&p, false).unwrap_err();
+        assert!(e.starts_with("pipeline:"), "{e}");
+    }
+
     #[test]
     fn a_sound_capture_error_does_not_end_the_picture() {
         gst::init().unwrap();
@@ -7038,6 +7159,30 @@ mod tests {
             other.contains("gstreamer1.0-pulseaudio (its name on Debian)"),
             "{other}"
         );
+    }
+
+    /// While the picture is asked for, Stats says by what: the portal's dialog, the click an X11 desktop waits for,
+    /// and nothing for a monitor or window named on an X11 desktop (no dialog is open there: LUCH-44).
+    #[test]
+    fn a_show_being_asked_for_says_by_what() {
+        use crate::x11::Route;
+        let click = asking(Route::X11, SourceType::WINDOW, false);
+        assert_eq!(
+            (click["state"].as_str(), click["asks"].as_str()),
+            (Some("asking"), Some("click"))
+        );
+        assert!(click["waiting_for"].as_str().unwrap().contains("click"));
+        assert_eq!(asking(Route::X11, SourceType::WINDOW, true), json!({}));
+        assert_eq!(asking(Route::X11, SourceType::MONITOR, false), json!({}));
+        assert_eq!(asking(Route::X11, SourceType::MONITOR, true), json!({}));
+        for route in [Route::Portal, Route::PortalThenX11] {
+            let d = asking(route, SourceType::MONITOR, false);
+            assert_eq!(
+                (d["state"].as_str(), d["asks"].as_str()),
+                (Some("asking"), Some("dialog"))
+            );
+            assert!(d["waiting_for"].as_str().unwrap().contains("dialog"));
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -9752,13 +9897,19 @@ mod x11_show {
                     .unwrap()
                     .click_window(&AtomicBool::new(false), Duration::from_secs(10))
             });
-            std::thread::sleep(Duration::from_millis(700));
-            xdotool(&[
-                "mousemove",
-                &(x + w as i32 / 2).to_string(),
-                &(y + h as i32 / 2).to_string(),
-            ]);
-            xdotool(&["click", button]);
+            // Clicked until the pick ends: a click before the pointer is grabbed only goes to the xterm.
+            for _ in 0..30 {
+                std::thread::sleep(Duration::from_millis(300));
+                if picking.is_finished() {
+                    break;
+                }
+                xdotool(&[
+                    "mousemove",
+                    &(x + w as i32 / 2).to_string(),
+                    &(y + h as i32 / 2).to_string(),
+                ]);
+                xdotool(&["click", button]);
+            }
             picking.join().unwrap()
         };
         assert_eq!(pick("1"), Ok(id), "a left click on it");
