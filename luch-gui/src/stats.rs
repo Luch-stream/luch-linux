@@ -10,8 +10,11 @@ pub struct Stats {
     pub latency_ms: Option<u32>,
     /// The stream's size, e.g. `1920x1080`.
     pub res: Option<String>,
-    /// The screen-sharing dialog of this computer waits for an answer.
+    /// This computer is asked for the picture: its screen-sharing dialog waits for an answer, or (`click`) a click on
+    /// the window to show (LUCH-44: an X11 desktop where luchd records the X server itself).
     pub asking: bool,
+    /// What `asking` waits for is a click on a window, not a dialog (luchd's `asks`, docs/dbus.md).
+    pub click: bool,
     /// luchd has numbers of this computer's side, which it has from the moment a show runs.
     pub running: bool,
     /// The receiver plays in step with others (`MirrorGroup`); every member's `Stats` has the same.
@@ -78,6 +81,7 @@ impl Stats {
             latency_ms: number(&v["est_ms"]),
             res: v["sender"]["res"].as_str().map(String::from),
             asking: v["state"] == "asking",
+            click: v["state"] == "asking" && v["asks"] == "click",
             running: v["sender"].is_object(),
             group: Group::parse(&v["group"]),
         }
@@ -136,6 +140,7 @@ mod tests {
                 latency_ms: Some(14),
                 res: Some("1920x1080".into()),
                 asking: false,
+                click: false,
                 running: true,
                 group: None,
             }
@@ -145,6 +150,15 @@ mod tests {
     #[test]
     fn waiting_for_the_screen_sharing_dialog() {
         assert!(Stats::parse(r#"{"state": "asking"}"#).asking);
+        let dialog = Stats::parse(r#"{"state": "asking", "asks": "dialog"}"#);
+        assert!(dialog.asking && !dialog.click);
+    }
+
+    #[test]
+    fn waiting_for_a_click_on_a_window() {
+        let s = Stats::parse(r#"{"state": "asking", "asks": "click", "waiting_for": "a click"}"#);
+        assert!(s.asking && s.click);
+        assert!(!Stats::parse(r#"{"asks": "click"}"#).click);
     }
 
     #[test]

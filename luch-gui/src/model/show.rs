@@ -27,8 +27,11 @@ pub enum Show {
     Starting {
         since: Option<Instant>,
     },
-    /// Waiting for the screen-sharing dialog.
-    Waiting,
+    /// This computer is asked for the picture: its screen-sharing dialog, or (`click`, luchd's `asks`) a click on the
+    /// window to show.
+    Waiting {
+        click: bool,
+    },
     Showing(Stats),
     /// Gone from luchd before its first picture; the reason may still be on its way.
     Ending(Instant),
@@ -160,7 +163,7 @@ impl Model {
                     self.shows
                         .insert(r.id.clone(), Show::Showing(Stats::default()));
                 }
-                Some(show @ (Show::Starting { since: Some(_) } | Show::Waiting))
+                Some(show @ (Show::Starting { since: Some(_) } | Show::Waiting { .. }))
                     if !r.mirroring =>
                 {
                     *show = Show::Ending(now)
@@ -249,9 +252,10 @@ impl Model {
     pub(super) fn stats(&mut self, id: &str, stats: Stats, now: Instant) {
         // Without a picture there are never frames to wait for.
         let on = stats.fps > 0 || (stats.running && self.sound_only(id));
-        // Only these ask on this computer; `fast` reads the screen by itself. Where luchd records the X server
-        // itself (LUCH-44: it lists the monitors) there is no dialog at all, a picked monitor or window
-        // (`window:0x3a00007`) never has one, and luchd says when it waits for a click (`asking`).
+        // luchd says when it asks and for what (`asks`). Without its word, a slow start is guessed to be a dialog: only
+        // these ask on this computer (`fast` reads the screen by itself), and where luchd records the X server itself
+        // (LUCH-44: it lists the monitors) there is no dialog at all, a picked monitor or window (`window:0x3a00007`)
+        // never has one.
         let x11 = !self.screens.monitors.is_empty();
         let portal = !x11
             && self
@@ -262,13 +266,16 @@ impl Model {
             return;
         };
         match show {
-            Show::Starting { since: Some(_) } | Show::Waiting | Show::Ending(_) if on => {
+            Show::Starting { since: Some(_) } | Show::Waiting { .. } | Show::Ending(_) if on => {
                 *show = Show::Showing(stats)
             }
+            Show::Starting { since: Some(_) } | Show::Waiting { .. } if stats.asking => {
+                *show = Show::Waiting { click: stats.click }
+            }
             Show::Starting { since: Some(since) }
-                if stats.asking || (portal && now.duration_since(*since) > DIALOG_AFTER) =>
+                if portal && now.duration_since(*since) > DIALOG_AFTER =>
             {
-                *show = Show::Waiting
+                *show = Show::Waiting { click: false }
             }
             // Also one learnt from luchd's list, whose numbers have no frames when it is sound only.
             Show::Showing(last) if on || stats.running || stats.group.is_some() => *last = stats,
@@ -352,7 +359,7 @@ mod tests {
         m.start(request());
         m.mirrored("tv", Ok(()), t);
         m.stats("tv", Stats::default(), later(t, 1600));
-        assert_eq!(m.show("tv"), Some(&Show::Waiting));
+        assert_eq!(m.show("tv"), Some(&Show::Waiting { click: false }));
         m.stats("tv", picture(), later(t, 9000));
         assert!(matches!(m.show("tv"), Some(Show::Showing(_))));
 
@@ -363,7 +370,7 @@ mod tests {
             ..Stats::default()
         };
         m.stats("tv", asking.clone(), later(t, 10));
-        assert_eq!(m.show("tv"), Some(&Show::Waiting));
+        assert_eq!(m.show("tv"), Some(&Show::Waiting { click: false }));
 
         // A monitor or window picked on an X11 desktop (LUCH-44) has no dialog: a slow start (software encoding) is
         // no answer awaited, unless luchd says it asks.
@@ -385,7 +392,36 @@ mod tests {
         m.stats("tv", Stats::default(), later(t, 9000));
         assert_eq!(m.show("tv"), Some(&Show::Starting { since: Some(t) }));
         m.stats("tv", asking.clone(), later(t, 9100));
-        assert_eq!(m.show("tv"), Some(&Show::Waiting));
+        assert_eq!(m.show("tv"), Some(&Show::Waiting { click: false }));
+    }
+
+    /// What is awaited is luchd's word (`asks`), not a guess from the monitors listed when the window opened: the
+    /// portal's dialog where the list says X11 (a portal started since), and a click after it where the portal did not
+    /// share (portal-then-x11).
+    #[test]
+    fn the_wait_is_for_what_luchd_asks() {
+        let (mut m, t) = (Model::default(), Instant::now());
+        let (dialog, click) = (
+            Stats::parse(r#"{"state": "asking", "asks": "dialog"}"#),
+            Stats::parse(r#"{"state": "asking", "asks": "click"}"#),
+        );
+        m.screens = crate::screens::Screens {
+            monitors: vec![("monitor:Virtual-1".into(), "Virtual-1 (1280×800)".into())],
+            windows: Vec::new(),
+        };
+        m.start(Request {
+            source: "window".into(),
+            ..request()
+        });
+        m.mirrored("tv", Ok(()), t);
+        m.stats("tv", dialog.clone(), later(t, 10));
+        assert_eq!(m.show("tv"), Some(&Show::Waiting { click: false }));
+        m.stats("tv", click.clone(), later(t, 5000));
+        assert_eq!(m.show("tv"), Some(&Show::Waiting { click: true }));
+        m.stats("tv", Stats::default(), later(t, 5250));
+        assert_eq!(m.show("tv"), Some(&Show::Waiting { click: true }));
+        m.stats("tv", picture(), later(t, 6000));
+        assert!(matches!(m.show("tv"), Some(Show::Showing(_))));
     }
 
     fn tv(mirroring: bool) -> Vec<Receiver> {

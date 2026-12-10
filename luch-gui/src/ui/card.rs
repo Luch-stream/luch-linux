@@ -332,9 +332,9 @@ impl Draw<'_> {
                 let cancel = self.texts.t("cancel");
                 stop = Some((cancel.clone(), cancel));
             }
-            Show::Waiting => {
+            Show::Waiting { click } => {
                 // Where luchd records the X server itself (LUCH-44) no dialog opens: it waits for a click on a window.
-                let (title, text) = if self.model.screens.monitors.is_empty() {
+                let (title, text) = if !click {
                     (self.texts.t("waiting-title"), self.texts.t("waiting-text"))
                 } else {
                     (

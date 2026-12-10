@@ -260,7 +260,7 @@ impl Draw<'_> {
         let waiting = request
             .ids
             .iter()
-            .any(|id| self.model.show(id) == Some(&Show::Waiting));
+            .any(|id| matches!(self.model.show(id), Some(Show::Waiting { .. })));
         widgets::card(ui, &p, true, |ui| {
             if waiting {
                 widgets::note(

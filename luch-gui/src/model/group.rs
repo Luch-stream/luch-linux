@@ -139,7 +139,7 @@ impl Model {
         self.receivers.iter().find_map(|r| {
             let request = self.group_requests.get(&r.id)?;
             let on_its_way = match self.shows.get(&r.id)? {
-                Show::Starting { .. } | Show::Waiting | Show::Ending(_) => true,
+                Show::Starting { .. } | Show::Waiting { .. } | Show::Ending(_) => true,
                 Show::Showing(stats) => stats.group.is_none(),
                 _ => false,
             };
