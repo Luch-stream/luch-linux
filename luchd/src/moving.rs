@@ -41,16 +41,58 @@ static LAST: LazyLock<Mutex<HashMap<String, (Value, Instant)>>> = LazyLock::new(
 
 /// A `media_state` luchd tells: kept as the last one of `id` and passed to the moves under way.
 pub fn told(id: &str, state: &Value) {
+    // Anything but an error after a promised retry is the retry's own (it was sent).
+    if state["state"] != "error" {
+        if let Ok(mut r) = RETRIES.lock() {
+            r.remove(id);
+        }
+    }
     if let Ok(mut l) = LAST.lock() {
         l.insert(id.to_string(), (state.clone(), Instant::now()));
     }
     let _ = STATES.send((id.to_string(), state.clone()));
 }
 
-/// A new show under `id`: the end of the last one is no longer its state.
+/// A new show under `id`: the end of the last one is no longer its state, and nothing said of the last one (a
+/// converted retry, a stop by a move) stands.
 pub fn forget(id: &str) {
     if let Ok(mut l) = LAST.lock() {
         l.remove(id);
+    }
+    if let Ok(mut r) = RETRIES.lock() {
+        r.remove(id);
+    }
+    if let Ok(mut s) = STOPPING.lock() {
+        s.remove(id);
+    }
+}
+
+/// Ids a move stops (its old TV): their `stopped` says `reason: "moved"`, so that whoever cast it (the browser
+/// extension) keeps the show and follows it to the new TV instead of ending it.
+static STOPPING: LazyLock<Mutex<std::collections::HashSet<String>>> =
+    LazyLock::new(Default::default);
+
+/// A move stops `id` now.
+pub fn stopping(id: &str) {
+    if let Ok(mut s) = STOPPING.lock() {
+        s.insert(id.to_string());
+    }
+}
+
+/// `state` as it is told for `id`: a `stopped` a move caused says so (once).
+pub fn relabel(id: &str, state: &Value) -> Value {
+    let mut state = state.clone();
+    if state["state"] == "stopped" && STOPPING.lock().is_ok_and(|mut s| s.remove(id)) {
+        state["reason"] = json!("moved");
+    }
+    state
+}
+
+/// The converted retry of `id` will not come (it could not be made, or the TV went away): a move waiting for it
+/// hears the refusal at once, in `why`.
+pub fn retry_failed(id: &str, why: &str) {
+    if RETRIES.lock().is_ok_and(|mut r| r.remove(id)) {
+        session(id, json!({"state": "error", "detail": why}));
     }
 }
 
@@ -72,9 +114,9 @@ pub fn will_retry(id: &str) {
     }
 }
 
-/// Whether luchd said it retries `id` converted; once.
-fn take_retry(id: &str) -> bool {
-    RETRIES.lock().is_ok_and(|mut r| r.remove(id))
+/// Whether luchd said it retries `id` converted and has not yet sent it or given it up.
+fn retry_pending(id: &str) -> bool {
+    RETRIES.lock().is_ok_and(|r| r.contains(id))
 }
 
 /// The states told from now on.
@@ -368,10 +410,14 @@ pub async fn run<S: Steps>(
                     }
                     let detail = v["detail"].as_str();
                     // luchd sends it converted (PROTOCOL.md 4b): its answer to that is the move's.
-                    if v["state"] == "error" && v["why"] == "cannot_decode" && take_retry(&id) {
+                    if v["state"] == "error" && v["why"] == "cannot_decode" && retry_pending(&id) {
                         continue;
                     }
-                    if v["state"] == "waiting" && v["reason"] == "screen_not_shown" {
+                    // Or a mirror still connecting (the person accepting it on the TV, a screen picker): its
+                    // session's own limits end that.
+                    if v["state"] == "waiting"
+                        && matches!(v["reason"].as_str(), Some("screen_not_shown" | "connecting"))
+                    {
                         held = true;
                         deadline = None;
                         continue;
@@ -899,6 +945,91 @@ mod tests {
             ["start_new", "stop_new"],
             "started, so stopped"
         );
+    }
+
+    /// The old TV's stop a move caused says "moved", once; a new show there forgets it.
+    #[test]
+    fn a_stop_a_move_caused_says_moved() {
+        let stopped = json!({"t": "media_state", "state": "stopped", "reason": "sender"});
+        assert_eq!(relabel("tv-relabel", &stopped)["reason"], "sender");
+        stopping("tv-relabel");
+        assert_eq!(
+            relabel("tv-relabel", &json!({"state": "playing"}))["state"],
+            "playing"
+        );
+        assert_eq!(relabel("tv-relabel", &stopped)["reason"], "moved");
+        assert_eq!(relabel("tv-relabel", &stopped)["reason"], "sender", "once");
+        stopping("tv-relabel");
+        forget("tv-relabel");
+        assert_eq!(relabel("tv-relabel", &stopped)["reason"], "sender");
+    }
+
+    /// A converted retry that will not come is the move's refusal at once, in its words; a new show forgets one
+    /// that was promised.
+    #[tokio::test]
+    async fn a_retry_that_does_not_come_is_a_refusal() {
+        let f = Fake::new(Ok(false));
+        let rx = states();
+        tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            will_retry("tv-noretry");
+            told(
+                "tv-noretry",
+                &json!({"state": "error", "why": "cannot_decode"}),
+            );
+            // Converting takes a while: the give-up comes after the move heard the error.
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            retry_failed("tv-noretry", "it cannot play this file");
+        });
+        let r = run(
+            &f,
+            "A",
+            "B",
+            &ids("tv-noretry"),
+            &ids("tv-old-nr"),
+            None,
+            rx,
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(
+            r,
+            (
+                false,
+                "Could not move to B: it cannot play this file. Still on A.".into()
+            )
+        );
+        will_retry("tv-forgot");
+        forget("tv-forgot");
+        assert!(!retry_pending("tv-forgot"));
+    }
+
+    /// A mirror still connecting (Wi-Fi Direct, the person accepting it) does not run out its 30 s meanwhile.
+    #[tokio::test(start_paused = true)]
+    async fn a_mirror_connecting_has_its_time() {
+        let (tx, rx) = broadcast::channel(16);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let _ = tx.send((
+                "luch-conn".into(),
+                json!({"state": "waiting", "reason": "connecting"}),
+            ));
+            tokio::time::sleep(Duration::from_secs(50)).await;
+            let _ = tx.send(("luch-conn".into(), json!({"state": "playing"})));
+        });
+        let f = Fake::new(Ok(false));
+        let r = run(
+            &f,
+            "A",
+            "B",
+            &ids("luch-conn"),
+            &ids("luch-old-c"),
+            None,
+            rx,
+            Duration::from_secs(30),
+        )
+        .await;
+        assert_eq!(r, (true, "Moved to B".into()));
     }
 
     /// A session state is for the moves alone: it is no media's last state.

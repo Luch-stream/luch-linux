@@ -479,10 +479,7 @@ impl Luch {
     /// way to that TV, best first, as {kind, id, can, control_ms}.
     async fn devices(&self) -> String {
         let groups = self.groups().await;
-        let mut s = self.st.lock().await;
-        // Media of ours that ended or was stopped is no show to move any more.
-        s.own.retain(|id, _| moving::plays(id));
-        let s = s;
+        let s = self.st.lock().await;
         let rows = groups.iter().map(|g| {
             let mut row = tv::describe(g);
             if let Some(l) = levels::of_row(&s, &g.ways) {
@@ -1956,6 +1953,7 @@ impl Luch {
             plan: plan.clone(),
             source,
             waits,
+            said: std::sync::atomic::AtomicBool::new(false),
         };
         let (old_ids, new_ids): (Vec<String>, Vec<String>) = (
             old.ways.iter().map(|w| w.id.clone()).collect(),
@@ -1976,7 +1974,8 @@ impl Luch {
                 luch_proto::handover::TIMEOUT,
             )
             .await;
-            {
+            // Let go when it ended unsaid (say lets go itself: another move of these TVs may run by now).
+            if !steps.said.load(std::sync::atomic::Ordering::SeqCst) {
                 let mut s = steps.luch.st.lock().await;
                 s.moving.remove(&steps.from);
                 s.moving.remove(&steps.to);
@@ -2700,9 +2699,10 @@ impl Luch {
                     .tvs
                     .device(&w.id)
                     .ok_or_else(|| fdo::Error::Failed("the TV went away".into()))?;
-                let r = self.cast_to_tv(&id, d, items, o, conn).await;
-                // A new show on it: media is ours to move; a photo, a document or a failure ends what was ours.
+                // A new show on it: what the TV tells from now on is this one's.
                 moving::forget(&id);
+                let r = self.cast_to_tv(&id, d, items, o, conn).await;
+                // Media is ours to move; a photo or a document ends what was ours (a failure leaves it as it was).
                 let had = {
                     let mut s = self.st.lock().await;
                     match r.as_deref() {
@@ -2710,7 +2710,8 @@ impl Luch {
                             s.own.insert(id.clone(), own);
                             true
                         }
-                        _ => s.own.remove(&id).is_some(),
+                        Ok(_) => s.own.remove(&id).is_some(),
+                        Err(_) => false,
                     }
                 };
                 if had {
@@ -3434,6 +3435,8 @@ struct MoveSteps {
     source: String,
     /// A mirror whose session tells when the TV shows it (moving::session): Mirror's return is not enough.
     waits: bool,
+    /// The end was said, and the TVs let go then.
+    said: std::sync::atomic::AtomicBool,
 }
 
 impl MoveSteps {
@@ -3473,15 +3476,31 @@ impl moving::Steps for MoveSteps {
                     )
                     .await
                     .map(|_| false)
-                    .map_err(words_of)
+                    .or_else(|e| match words_of(e) {
+                        // Sent, but no answer in time: it may still start, so it is the move's to stop.
+                        w if w == "the receiver did not answer" => Ok(false),
+                        w => Err(w),
+                    })
             }
             // A mirror runs as a second session while the first goes on: up once the TV shows it.
-            _ => self
-                .luch
-                .mirror_sized(self.to.clone(), self.source.clone(), 0, 0, &self.conn)
-                .await
-                .map(|_| !self.waits)
-                .map_err(words_of),
+            _ => {
+                let p2p_before = p2p::session::held().is_some();
+                self.luch
+                    .mirror_sized(self.to.clone(), self.source.clone(), 0, 0, &self.conn)
+                    .await
+                    .map_err(words_of)?;
+                // Miracast over the LAN that went on over Wi-Fi Direct is still connecting.
+                let waits = self.waits || (!p2p_before && p2p::session::held().is_some());
+                if waits {
+                    // Its session tells when it shows: until then (the person accepting it on the TV, a screen
+                    // picker) the 30 s do not run; the session's own limits end it.
+                    moving::session(
+                        &self.to,
+                        json!({"state": "waiting", "reason": "connecting"}),
+                    );
+                }
+                Ok(!waits)
+            }
         }
     }
 
@@ -3500,7 +3519,11 @@ impl moving::Steps for MoveSteps {
 
     async fn stop_old(&self) {
         let r = match self.own {
-            Some(_) => self.luch.stop_cast(self.on.clone(), &self.conn).await,
+            Some(_) => {
+                // Its stop says "moved": the browser that cast it follows the show instead of ending it.
+                moving::stopping(&self.on);
+                self.luch.stop_cast(self.on.clone(), &self.conn).await
+            }
             None => self.luch.stop_mirror(self.from.clone()).await,
         };
         if let Err(e) = r {
@@ -3519,7 +3542,7 @@ impl moving::Steps for MoveSteps {
         eprintln!("[luchd] {words}");
         // Over once said: another move of either TV may be asked as soon as ShowMoved is heard (the tracks that
         // still follow are the new TV's own).
-        {
+        if !self.said.swap(true, std::sync::atomic::Ordering::SeqCst) {
             let mut s = self.luch.st.lock().await;
             s.moving.remove(&self.from);
             s.moving.remove(&self.to);
@@ -4787,7 +4810,8 @@ async fn run_channel(
                     }
                     "ready" | "keyframe" | "sleeping" | "blank" | "input_request" | "logs"
                     | "display" => {
-                        // The TV shows our mirror: a move to it has taken (moving::session).
+                        // The TV took our mirror (its answer to mirror_start, or its ask for a key frame once the
+                        // stream comes): a move to it has taken (moving::session).
                         if matches!(v["t"].as_str(), Some("ready" | "keyframe"))
                             && st.lock().await.mirrors.contains_key(&id)
                         {
@@ -4823,7 +4847,8 @@ async fn run_channel(
                         // hears so at once.
                         if was_playing || was_ours {
                             media_changed(&conn, &id, &json!({"t": "media_state", "state": "stopped",
-                                                               "reason": v["reason"]})).await;
+                                                               "reason": v["reason"],
+                                                               "detail": limits::stop_reason(&v)})).await;
                         }
                         // Another device stopped our show (PROTOCOL.md 4o): the person is told who.
                         if v["reason"] == "stopped_elsewhere" {
@@ -4920,8 +4945,9 @@ async fn run_channel(
                             }
                             let (st, id, v) = (st.clone(), id.clone(), v.clone());
                             tokio::spawn(async move {
-                                if let Ok(srv) = files().await {
-                                    retry_converted(&st, &id, &v, srv).await
+                                match files().await {
+                                    Ok(srv) => retry_converted(&st, &id, &v, srv).await,
+                                    Err(_) => moving::retry_failed(&id, "it cannot play this file"),
                                 }
                             });
                         }
@@ -4961,6 +4987,8 @@ async fn run_channel(
         s.conns.remove(&id);
         s.converts.remove(&id);
         s.casters.stop(&id);
+        // A converted retry a move waits for will not come now.
+        moving::retry_failed(&id, "the TV closed the connection");
         let was_media = s.playing.remove(&id).is_some() | s.own.remove(&id).is_some();
         s.stills.remove(&id);
         s.secure.remove(&id);
@@ -5148,7 +5176,10 @@ async fn retry_converted(st: &Shared, id: &str, state: &Value, srv: &cast::Serve
         r.tried = true;
         let r = r.clone();
         let pos = state["pos"].as_f64().unwrap_or(0.0);
-        let Some(c) = s.conns.get(id) else { return };
+        let Some(c) = s.conns.get(id) else {
+            moving::retry_failed(id, "the TV went away");
+            return;
+        };
         (
             r,
             s.welcomes.get(id).cloned().unwrap_or(Value::Null),
@@ -5180,6 +5211,7 @@ async fn retry_converted(st: &Shared, id: &str, state: &Value, srv: &cast::Serve
             // cast since).
             let still = st.lock().await.converts.get(id).map(|x| x.seq) == Some(r.seq);
             if !still {
+                moving::retry_failed(id, "it was stopped");
                 return;
             }
             eprintln!(
@@ -5188,8 +5220,11 @@ async fn retry_converted(st: &Shared, id: &str, state: &Value, srv: &cast::Serve
             );
             let _ = cmd.send(Cmd::Send(m)).await;
         }
-        Ok(None) => {}
-        Err(e) => eprintln!("[luchd] {}: not converted: {e}", r.path.display()),
+        Ok(None) => moving::retry_failed(id, "it cannot play this file"),
+        Err(e) => {
+            eprintln!("[luchd] {}: not converted: {e}", r.path.display());
+            moving::retry_failed(id, "it cannot play this file");
+        }
     }
 }
 
@@ -5357,6 +5392,7 @@ async fn follow_players(st: Shared, conn: Connection) {
 }
 
 async fn media_changed(conn: &Connection, id: &str, state: &Value) {
+    let state = &moving::relabel(id, state);
     let was = moving::plays(id);
     moving::told(id, state);
     tray::changed();
@@ -7325,6 +7361,10 @@ async fn start_miracast_p2p(
                     s.sources.remove(&row);
                 }
                 changed(&conn).await;
+                if e == tv::wfd::STOPPED {
+                    // Given up (StopMirror) before the picture came: a move to it hears so at once.
+                    moving::session(&row, json!({"state": "stopped"}));
+                }
                 if e != tv::wfd::STOPPED {
                     eprintln!("[luchd] miracast over Wi-Fi Direct: {e}");
                     let _ = done.send(json!({"step": "failed", "reason": e}));
