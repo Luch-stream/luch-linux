@@ -33,6 +33,13 @@ impl Model {
         Vec::new()
     }
 
+    /// What the settings page shows and luchd does not tell by itself: asked for each time it is opened.
+    pub fn open_settings(&mut self) -> Vec<Command> {
+        let mut commands = vec![Command::LoadReceiving];
+        commands.extend(self.load_desktop());
+        commands
+    }
+
     pub fn start_service(&mut self) -> Vec<Command> {
         self.starting_service = true;
         vec![Command::StartService]

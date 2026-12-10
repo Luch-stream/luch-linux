@@ -136,8 +136,8 @@ impl Draw<'_> {
         self.error(ui);
         self.direct_status(ui);
         if self.view.settings {
-            // Without luchd there is nothing to set.
-            if self.model.service == Some(true) {
+            // Without luchd there is nothing to set. Not known yet (a window the tray opened on this page): stays.
+            if self.model.service != Some(false) {
                 return self.settings(ui);
             }
             self.view.settings = false;

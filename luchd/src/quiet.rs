@@ -166,10 +166,17 @@ impl Quiet {
     }
 }
 
-impl Drop for Quiet {
-    fn drop(&mut self) {
+impl Quiet {
+    /// No session counts any more: the banners are as they were.
+    fn release(&mut self) {
         self.sessions = 0;
         self.apply();
+    }
+}
+
+impl Drop for Quiet {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
@@ -194,6 +201,11 @@ pub fn with<R>(f: impl FnOnce(&mut Quiet) -> R) -> R {
         q
     });
     f(q)
+}
+
+/// Gives the banners back whatever still runs (Quit).
+pub fn end_all() {
+    with(Quiet::release);
 }
 
 pub fn save_mode(mode: Mode) {

@@ -35,17 +35,41 @@ const RECEIVER: &str = "luch-recv.service";
 /// Left while the person has the start at login switched off: install.sh, which an update runs, leaves it off.
 const NO_AUTOSTART: &str = "no-autostart";
 
+/// [`autostart`]'s last answer: the tray asks at every refresh, which a TV's volume alone brings often.
+static AUTOSTART: std::sync::Mutex<Option<(std::time::Instant, Option<bool>)>> =
+    std::sync::Mutex::new(None);
+/// How long that answer holds; a change made with `systemctl` itself shows after it.
+const AUTOSTART_KEPT: Duration = Duration::from_secs(30);
+
+fn autostart_kept() -> std::sync::MutexGuard<'static, Option<(std::time::Instant, Option<bool>)>> {
+    AUTOSTART.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 async fn systemctl(args: &[&str]) -> std::io::Result<std::process::Output> {
-    tokio::process::Command::new("systemctl")
+    let run = tokio::process::Command::new("systemctl")
         .args(args)
         .stdin(std::process::Stdio::null())
-        .output()
+        .kill_on_drop(true)
+        .output();
+    tokio::time::timeout(Duration::from_secs(5), run)
         .await
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?
 }
 
 /// Whether luchd starts at login; None where this person cannot switch that: no systemd unit, or one switched on for
 /// everyone (a package's preset), which `disable --user` leaves on.
 pub async fn autostart() -> Option<bool> {
+    if let Some((at, answer)) = *autostart_kept() {
+        if at.elapsed() < AUTOSTART_KEPT {
+            return answer;
+        }
+    }
+    let answer = ask_autostart().await;
+    *autostart_kept() = Some((std::time::Instant::now(), answer));
+    answer
+}
+
+async fn ask_autostart() -> Option<bool> {
     let said = |o: std::process::Output| String::from_utf8_lossy(&o.stdout).trim().to_string();
     let user = said(systemctl(&["--user", "is-enabled", SERVICE]).await.ok()?);
     let global = said(systemctl(&["--global", "is-enabled", SERVICE]).await.ok()?);
@@ -67,6 +91,7 @@ pub async fn set_autostart(on: bool) -> Result<(), String> {
     let done = systemctl(&["--user", verb, SERVICE])
         .await
         .map_err(|e| format!("systemctl: {e}"))?;
+    *autostart_kept() = None;
     if !done.status.success() {
         return Err(String::from_utf8_lossy(&done.stderr).trim().into());
     }

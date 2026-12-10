@@ -126,7 +126,11 @@ impl App {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     return;
                 }
-                Action::Settings => self.view.settings = true,
+                Action::Settings => {
+                    self.view.settings = true;
+                    let commands = self.model.open_settings();
+                    self.worker.send(commands);
+                }
                 Action::Show => {}
             }
             let commands = start_luch(&mut self.model);

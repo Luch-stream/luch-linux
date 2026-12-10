@@ -4384,16 +4384,21 @@ static INSTALLING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 async fn quit(conn: Connection, st: Shared, tvs: Arc<tv::Tvs>) {
     eprintln!("[luchd] quit, asked from the tray");
     QUITTING.store(true, std::sync::atomic::Ordering::SeqCst);
-    tray::show(false);
+    tray::quit();
     // Neither a window nor a TV that does not answer holds up the exit.
     let _ = timeout(Duration::from_secs(2), close_window(&conn)).await;
     let _ = timeout(Duration::from_secs(5), desktop::stop_receiver()).await;
     let stopped = timeout(Duration::from_secs(5), async {
-        for show in shown(st.clone(), tvs.clone()).await {
-            tokio::spawn(stop_show(conn.clone(), show));
-        }
-        while !shown(st.clone(), tvs.clone()).await.is_empty() {
-            tokio::time::sleep(Duration::from_millis(100)).await;
+        // Asked again while any is left: one may have started meanwhile.
+        loop {
+            let left = shown(st.clone(), tvs.clone()).await;
+            if left.is_empty() {
+                break;
+            }
+            for show in left {
+                tokio::spawn(stop_show(conn.clone(), show));
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
         }
     })
     .await;
@@ -4402,7 +4407,17 @@ async fn quit(conn: Connection, st: Shared, tvs: Arc<tv::Tvs>) {
     }
     // What a session holds (a virtual screen, a null sink, quiet banners) is given back as its task ends.
     tokio::time::sleep(Duration::from_millis(500)).await;
-    let _installed = timeout(Duration::from_secs(120), INSTALLING.lock()).await;
+    // On a TV's own network: back to this computer's Wi-Fi now. The rest is what a start undoes after a crash, here
+    // for a show that did not end in time: after Quit the next start may be days away.
+    let _ = timeout(Duration::from_secs(15), direct::off(&st, &conn)).await;
+    mirror::restore_leftovers();
+    mirror::restore_audio();
+    quiet::end_all();
+    let _ = timeout(Duration::from_secs(5), p2p::cleanup_after_restart()).await;
+    // Kept locked to the end: no install may start under an exit.
+    if let Ok(installed) = timeout(Duration::from_secs(120), INSTALLING.lock()).await {
+        std::mem::forget(installed);
+    }
     QUIT.notify_one();
 }
 

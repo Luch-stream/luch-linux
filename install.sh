@@ -170,6 +170,8 @@ if [ "$UNINSTALL" = 1 ]; then
         systemctl --user disable --now luchd.service luch-recv.service 2>/dev/null || :
     fi
     rm -f "$UNITS/luchd.service" "$UNITS/luch-recv.service"
+    # A later install starts at login again.
+    rm -f "$CONF/luch/no-autostart"
     user_systemd && systemctl --user daemon-reload || :
     for b in luchd luchctl luch-kms luch-recv luch-gui; do rm -f "$BIN/$b"; done
     if have gnome-extensions; then gnome-extensions disable "$UUID" 2>/dev/null || :; fi

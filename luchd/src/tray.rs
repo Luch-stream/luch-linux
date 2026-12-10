@@ -54,6 +54,8 @@ pub enum Asked {
 static CHANGED: Notify = Notify::const_new();
 /// Whether the icon is shown at all ([`shown_by`]).
 static SHOWN: AtomicBool = AtomicBool::new(false);
+/// Set by [`quit`]: the icon does not come back.
+static GONE: AtomicBool = AtomicBool::new(false);
 
 /// What is shown, or the TVs, may have changed.
 pub fn changed() {
@@ -62,8 +64,14 @@ pub fn changed() {
 
 /// Shows or hides the icon.
 pub fn show(on: bool) {
-    SHOWN.store(on, Ordering::SeqCst);
+    SHOWN.store(on && !GONE.load(Ordering::SeqCst), Ordering::SeqCst);
     changed();
+}
+
+/// Takes the icon away for good: luchd is being quit.
+pub fn quit() {
+    GONE.store(true, Ordering::SeqCst);
+    show(false);
 }
 
 /// Whether the icon is shown now.
