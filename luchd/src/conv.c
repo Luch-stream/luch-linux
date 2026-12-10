@@ -825,8 +825,8 @@ static void tonemap_px(const Tonemap *t, uint16_t *px) {
         r *= k, g *= k, b *= k;
     }
     // BT.2020 to BT.709 (ITU-R BT.2087), then out of gamut clipped.
-    float o[3] = {1.6605f * r - 0.5876f * g - 0.0728f * b, -0.1246f * r + 1.1329f * g - 0.0083f * b,
-                  -0.0182f * r - 0.1006f * g + 1.1187f * b};
+    float o[3] = {1.660491f * r - 0.587641f * g - 0.072850f * b, -0.124550f * r + 1.132900f * g - 0.008349f * b,
+                  -0.018151f * r - 0.100579f * g + 1.118730f * b};
     for (int i = 0; i < 3; i++) {
         float v = o[i] < 0 ? 0 : o[i] > 1 ? 1 : o[i];
         px[i] = t->gam[(int)(v * TM_OUT + 0.5f)];
