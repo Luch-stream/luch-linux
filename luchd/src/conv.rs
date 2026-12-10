@@ -107,7 +107,6 @@ extern "C" {
     fn luch_conv_close(c: *mut CConv);
     fn luch_conv_has_encoder(name: *const c_char) -> c_int;
     fn luch_conv_encoder_opens(name: *const c_char, device: *const c_char, bits: c_int) -> c_int;
-    #[cfg(test)]
     fn luch_conv_tonemap_px(trc: c_int, peak_nits: f64, px: *mut u16);
     #[cfg(test)]
     fn luch_conv_threads(n: c_int);
@@ -209,6 +208,16 @@ pub fn encoder_opens(name: &str, device: &str, bits: u32) -> bool {
     };
     // SAFETY: valid C strings; the C side opens and lets go of everything itself.
     unsafe { luch_conv_encoder_opens(n.as_ptr(), d.as_ptr(), bits as c_int) == 1 }
+}
+
+/// The tone map of one 16-bit BT.2020 RGB pixel coded in PQ (`trc` 16) or HLG (18) to 16-bit BT.709 SDR, for a
+/// picture whose peak is `peak_nits` (for tests and the parity runner's driver, spec/convert.json's `tonemap`).
+#[cfg(test)]
+pub fn tonemap_px(trc: i32, peak_nits: f64, px: [u16; 3]) -> [u16; 3] {
+    let mut px = px;
+    // SAFETY: three u16s, written in place.
+    unsafe { luch_conv_tonemap_px(trc, peak_nits, px.as_mut_ptr()) };
+    px
 }
 
 pub fn has_encoder(name: &str) -> bool {
@@ -1364,12 +1373,7 @@ mod tests {
     /// picture's peak at SDR's white, brighter is brighter, and a BT.2020 colour BT.709 has not is clipped into it.
     #[test]
     fn hdr_is_tone_mapped_into_sdr() {
-        let map = |trc: c_int, peak: f64, px: [u16; 3]| {
-            let mut px = px;
-            // SAFETY: three u16s.
-            unsafe { luch_conv_tonemap_px(trc, peak, px.as_mut_ptr()) };
-            px
-        };
+        let map = tonemap_px;
         const PQ: c_int = 16;
         const HLG: c_int = 18;
         assert_eq!(map(PQ, 1000.0, [0; 3]), [0; 3]);
