@@ -140,6 +140,8 @@ pub enum Command {
     DirectOff,
     /// Search for receivers every way there is.
     Find,
+    /// A search for Miracast screens alone (luchd also searches in bursts while the window is open).
+    FindMiracast,
     /// List a receiver from its address or QR link.
     AddReceiver(String),
     LoadKnown,

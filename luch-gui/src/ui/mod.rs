@@ -149,14 +149,22 @@ impl Draw<'_> {
             // Nobody listed, but a TV that is off can still be turned on.
             if self.model.service == Some(true) {
                 self.find_ways(ui);
+                self.miracast(ui, &[]);
                 self.off(ui);
             }
             return;
         }
         self.fast_mode_off(ui);
-        for receiver in self.model.receivers.clone() {
+        let (maybe, sure): (Vec<_>, Vec<_>) = self
+            .model
+            .receivers
+            .clone()
+            .into_iter()
+            .partition(|r| r.possible);
+        for receiver in sure {
             self.receiver(ui, &receiver);
         }
+        self.miracast(ui, &maybe);
         self.group_entry(ui);
         self.off(ui);
         let more = self.texts.t("not-listed");

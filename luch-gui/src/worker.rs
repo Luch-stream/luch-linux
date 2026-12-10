@@ -260,6 +260,9 @@ async fn load(luchd: LuchProxy<'static>, events: Events) {
     // Also starts luchd's search for receivers, and asks the TVs for their volume and battery (an older luchd cannot).
     let _ = luchd.refresh().await;
     let _ = luchd.refresh_levels().await;
+    // The window is a picker: while it is open luchd searches for Miracast screens in short bursts; it counts the
+    // window closed when this connection leaves the bus (an older luchd has no Picker).
+    let _ = luchd.picker(true).await;
     match luchd.sources().await {
         Ok(sources) => events.send(Event::Sources(sources)),
         Err(e) => events.send(Event::Error(words(e))),
@@ -558,6 +561,7 @@ async fn run(luchd: LuchProxy<'static>, command: Command, events: Events) {
         Command::DirectOff => told_if_refused(luchd.direct_off().await.map(drop), &events),
         // "all": also the TV's sound and QR code, which need the person, who has just asked.
         Command::Find => told_if_refused(luchd.find("all").await, &events),
+        Command::FindMiracast => told_if_refused(luchd.find("miracast").await, &events),
         Command::AddReceiver(link) => {
             let answer = luchd.add_receiver(&link).await.map_err(words);
             events.send(Event::Added(answer));

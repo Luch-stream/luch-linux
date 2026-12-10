@@ -134,6 +134,15 @@ impl Model {
         vec![Command::Find]
     }
 
+    /// "Search Miracast screens": that search alone, its course shown as any search's.
+    pub fn find_miracast(&mut self) -> Vec<Command> {
+        self.search = Some(Search {
+            running: true,
+            rungs: Vec::new(),
+        });
+        vec![Command::FindMiracast]
+    }
+
     pub fn add_receiver(&mut self, address: &str) -> Vec<Command> {
         self.adding = Some(Ok(()));
         vec![Command::AddReceiver(address.into())]

@@ -71,6 +71,7 @@ pub trait Luch {
     fn media_state(&self, id: &str) -> zbus::Result<String>;
     fn known(&self) -> zbus::Result<String>;
     fn find(&self, mode: &str) -> zbus::Result<()>;
+    fn picker(&self, open: bool) -> zbus::Result<()>;
     fn find_status(&self) -> zbus::Result<String>;
     #[zbus(property)]
     fn web_url(&self) -> zbus::Result<String>;
