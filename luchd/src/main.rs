@@ -258,6 +258,43 @@ fn own_show(s: &State, g: &tv::Group) -> Option<(&'static str, String)> {
         .map(|id| ("media", id.clone()))
 }
 
+/// Whether a row holds a show of this computer's (a mirror, a group's member, media it cast that plays): a move there
+/// would end it, so the row is no place to move to.
+fn holds_ours(s: &State, g: &tv::Group) -> bool {
+    g.ways.iter().any(|w| {
+        s.mirrors.contains_key(&w.id)
+            || s.groups.contains_key(&w.id)
+            || (s.own.contains_key(&w.id) && moving::plays(&w.id))
+    })
+}
+
+/// The rows left out of a show's "Move to" (moving::left_out), by row id, with why.
+fn left_out(s: &State, groups: &[tv::Group], kind: &str) -> Vec<(String, &'static str)> {
+    groups
+        .iter()
+        .filter_map(|g| {
+            Some((
+                g.ways[0].id.clone(),
+                moving::left_out(kind, g, holds_ours(s, g))?,
+            ))
+        })
+        .collect()
+}
+
+/// The entries under a row's "Move to" for its show of `kind`.
+fn move_targets(
+    s: &State,
+    groups: &[tv::Group],
+    kind: &str,
+    row: &str,
+) -> Vec<luch_proto::handover::Item> {
+    let skip: Vec<String> = left_out(s, groups, kind)
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    moving::targets(kind, row, &moving::tvs(groups, &s.welcomes), &skip)
+}
+
 /// Whether a found receiver is listed: not one of mDNS's that stopped answering, unless a channel to it is open.
 fn listed(s: &State, r: &Receiver) -> bool {
     !s.silent.contains(&r.id) || s.conns.contains_key(&r.id)
@@ -442,9 +479,10 @@ impl Luch {
     /// way to that TV, best first, as {kind, id, can, control_ms}.
     async fn devices(&self) -> String {
         let groups = self.groups().await;
-        let s = self.st.lock().await;
-        let tvs = moving::tvs(&groups, &s.welcomes);
-        let speakers = moving::speakers(&groups);
+        let mut s = self.st.lock().await;
+        // Media of ours that ended or was stopped is no show to move any more.
+        s.own.retain(|id, _| moving::plays(id));
+        let s = s;
         let rows = groups.iter().map(|g| {
             let mut row = tv::describe(g);
             if let Some(l) = levels::of_row(&s, &g.ways) {
@@ -455,7 +493,7 @@ impl Luch {
             }
             // This computer's own show on it: the other TVs it may go to (PROTOCOL.md 4p, MoveShow).
             if let Some((kind, _)) = own_show(&s, g) {
-                let items = moving::targets(kind, &g.ways[0].id, &tvs, &speakers);
+                let items = move_targets(&s, &groups, kind, &g.ways[0].id);
                 if !items.is_empty() {
                     row["move"] = moving::to_json(&items);
                 }
@@ -1858,25 +1896,49 @@ impl Luch {
                 old.ways[0].name
             ))
         })?;
-        let tvs = moving::tvs(&groups, &s.welcomes);
-        let item = moving::targets(kind, &old.ways[0].id, &tvs, &moving::speakers(&groups))
+        let (from_row, to_row) = (old.ways[0].id.clone(), new.ways[0].id.clone());
+        if from_row == to_row {
+            return Err(fdo::Error::InvalidArgs(format!(
+                "{} is where it plays",
+                new.ways[0].name
+            )));
+        }
+        if let Some((_, why)) = left_out(&s, &groups, kind)
             .into_iter()
-            .find(|i| i.id == new.ways[0].id)
+            .find(|(id, _)| *id == to_row)
+        {
+            return Err(fdo::Error::NotSupported(format!(
+                "{} \u{2014} {why}",
+                new.ways[0].name
+            )));
+        }
+        let item = move_targets(&s, &groups, kind, &from_row)
+            .into_iter()
+            .find(|i| i.id == to_row)
             .ok_or_else(|| {
-                fdo::Error::InvalidArgs(format!("{} is where it plays", new.ways[0].name))
+                fdo::Error::InvalidArgs(format!("not a TV to move to: {}", new.ways[0].name))
             })?;
         if !item.enabled {
             return Err(fdo::Error::NotSupported(item.label));
         }
-        if !s.moving.insert(old.ways[0].id.clone()) {
+        // One move at a time for either TV: the new one is not taken by another move meanwhile.
+        if s.moving.contains(&from_row) || s.moving.contains(&to_row) {
             return Err(fdo::Error::Failed(format!(
-                "a move of what {} plays is under way",
-                old.ways[0].name
+                "a move of {} or {} is under way",
+                old.ways[0].name, new.ways[0].name
             )));
         }
-        let own = s.own.get(&on).cloned();
+        s.moving.insert(from_row.clone());
+        s.moving.insert(to_row.clone());
+        // What was cast is what moves only for media: a mirror on a TV that once played our file is a mirror.
+        let own = (kind == "media").then(|| s.own.get(&on).cloned()).flatten();
         let source = s.sources.get(&on).cloned().unwrap_or_else(|| "fast".into());
         drop(s);
+        // A mirror to a Luch receiver or over Wi-Fi Direct is up only once the TV shows it (its session tells);
+        // Cast, AirPlay and Miracast over the LAN have agreed on it when Mirror returns.
+        let need = if source == "audio" { "audio" } else { "mirror" };
+        let waits = tv::mirror_way(&new, &to_row, need)
+            .is_none_or(|w| w.kind == tv::Kind::Luch || w.over_p2p());
         // Media starts where the old TV is by now, at the speed the new TV's way keeps.
         let plan = own.as_ref().map(|o| {
             let (state, at) = moving::state_from(moving::last(&on), &o.options);
@@ -1893,6 +1955,7 @@ impl Luch {
             own,
             plan: plan.clone(),
             source,
+            waits,
         };
         let (old_ids, new_ids): (Vec<String>, Vec<String>) = (
             old.ways.iter().map(|w| w.id.clone()).collect(),
@@ -1913,7 +1976,11 @@ impl Luch {
                 luch_proto::handover::TIMEOUT,
             )
             .await;
-            steps.luch.st.lock().await.moving.remove(&steps.from);
+            {
+                let mut s = steps.luch.st.lock().await;
+                s.moving.remove(&steps.from);
+                s.moving.remove(&steps.to);
+            }
             changed(&steps.conn).await;
         });
         Ok(())
@@ -2634,9 +2701,19 @@ impl Luch {
                     .device(&w.id)
                     .ok_or_else(|| fdo::Error::Failed("the TV went away".into()))?;
                 let r = self.cast_to_tv(&id, d, items, o, conn).await;
-                if r.as_deref() == Ok("media") {
-                    moving::forget(&id);
-                    self.st.lock().await.own.insert(id.clone(), own);
+                // A new show on it: media is ours to move; a photo, a document or a failure ends what was ours.
+                moving::forget(&id);
+                let had = {
+                    let mut s = self.st.lock().await;
+                    match r.as_deref() {
+                        Ok("media") => {
+                            s.own.insert(id.clone(), own);
+                            true
+                        }
+                        _ => s.own.remove(&id).is_some(),
+                    }
+                };
+                if had {
                     changed(conn).await;
                 }
                 return r;
@@ -3355,6 +3432,8 @@ struct MoveSteps {
     plan: Option<luch_proto::handover::Plan>,
     /// How the mirror captures ("fast", "monitor", ..., "audio").
     source: String,
+    /// A mirror whose session tells when the TV shows it (moving::session): Mirror's return is not enough.
+    waits: bool,
 }
 
 impl MoveSteps {
@@ -3396,12 +3475,12 @@ impl moving::Steps for MoveSteps {
                     .map(|_| false)
                     .map_err(words_of)
             }
-            // A mirror runs as a second session while the first goes on: up once Mirror returns.
+            // A mirror runs as a second session while the first goes on: up once the TV shows it.
             _ => self
                 .luch
                 .mirror_sized(self.to.clone(), self.source.clone(), 0, 0, &self.conn)
                 .await
-                .map(|_| true)
+                .map(|_| !self.waits)
                 .map_err(words_of),
         }
     }
@@ -3438,9 +3517,17 @@ impl moving::Steps for MoveSteps {
 
     async fn say(&self, words: &str, moved: bool) {
         eprintln!("[luchd] {words}");
-        note(&self.conn, "Luch", words, 0).await;
+        // Over once said: another move of either TV may be asked as soon as ShowMoved is heard (the tracks that
+        // still follow are the new TV's own).
+        {
+            let mut s = self.luch.st.lock().await;
+            s.moving.remove(&self.from);
+            s.moving.remove(&self.to);
+        }
+        let words = moving::words_in(update::lang(), words);
+        note(&self.conn, "Luch", &words, 0).await;
         if let Ok(e) = SignalEmitter::new(&self.conn, p::DBUS_PATH) {
-            let _ = Luch::show_moved(&e, &self.from, &self.to, moved, words).await;
+            let _ = Luch::show_moved(&e, &self.from, &self.to, moved, &words).await;
         }
     }
 }
@@ -4437,6 +4524,8 @@ async fn pair_changed(conn: &Connection, id: &str, state: &Value) {
 }
 
 async fn mirror_failed(conn: &Connection, id: &str, reason: &str) {
+    // A move to it is refused, in the failure's words.
+    moving::session(id, json!({"state": "error", "detail": reason}));
     if let Ok(e) = SignalEmitter::new(conn, p::DBUS_PATH) {
         let _ = Luch::mirror_failed(&e, id, reason).await;
     }
@@ -4698,6 +4787,12 @@ async fn run_channel(
                     }
                     "ready" | "keyframe" | "sleeping" | "blank" | "input_request" | "logs"
                     | "display" => {
+                        // The TV shows our mirror: a move to it has taken (moving::session).
+                        if matches!(v["t"].as_str(), Some("ready" | "keyframe"))
+                            && st.lock().await.mirrors.contains_key(&id)
+                        {
+                            moving::session(&id, json!({"state": "playing"}));
+                        }
                         let _ = events.send(v);
                     }
                     "photo_ready" => {
@@ -4708,14 +4803,25 @@ async fn run_channel(
                     }
                     "stop" => {
                         // What it played for us is over: its files are no longer served.
-                        let (was_playing, was_still) = {
+                        let (was_playing, was_still, was_ours, mirrored) = {
                             let mut s = st.lock().await;
-                            (s.playing.remove(&id).is_some(), s.stills.remove(&id))
+                            (
+                                s.playing.remove(&id).is_some(),
+                                s.stills.remove(&id),
+                                s.own.remove(&id).is_some(),
+                                s.mirrors.contains_key(&id),
+                            )
                         };
                         if was_still {
                             tray::changed();
                         }
-                        if was_playing {
+                        // A mirror ended on the TV: a move to it was refused (its session's end tells the rest).
+                        if mirrored {
+                            moving::session(&id, json!({"state": "stopped", "detail": limits::stop_reason(&v)}));
+                        }
+                        // Media we cast, stopped on the TV before it told any state, is over too: a move to it
+                        // hears so at once.
+                        if was_playing || was_ours {
                             media_changed(&conn, &id, &json!({"t": "media_state", "state": "stopped",
                                                                "reason": v["reason"]})).await;
                         }
@@ -4808,6 +4914,10 @@ async fn run_channel(
                             s.playing.insert(id.clone(), v.clone());
                         }
                         if v["state"] == "error" && v["why"] == "cannot_decode" {
+                            // A converted retry comes: a move to this TV waits for its answer to it.
+                            if st.lock().await.converts.get(&id).is_some_and(|r| !r.tried) {
+                                moving::will_retry(&id);
+                            }
                             let (st, id, v) = (st.clone(), id.clone(), v.clone());
                             tokio::spawn(async move {
                                 if let Ok(srv) = files().await {
@@ -4846,16 +4956,22 @@ async fn run_channel(
     reader.abort();
     let _ = wr.shutdown().await;
     eprintln!("[luchd] {name}: channel closed ({why})");
-    let waited = {
+    let (waited, was_media) = {
         let mut s = st.lock().await;
         s.conns.remove(&id);
         s.converts.remove(&id);
         s.casters.stop(&id);
-        s.playing.remove(&id);
+        let was_media = s.playing.remove(&id).is_some() | s.own.remove(&id).is_some();
         s.stills.remove(&id);
         s.secure.remove(&id);
-        s.waiting.remove(&id)
+        (s.waiting.remove(&id), was_media)
     };
+    // What it played for us ended with the channel: the menus and a move to it hear so.
+    if was_media {
+        let end = json!({"t": "media_state", "state": "stopped", "reason": "channel_closed",
+                         "detail": "the TV closed the connection"});
+        media_changed(&conn, &id, &end).await;
+    }
     // A show that waited for the TV's screen waits no more: its note goes too.
     if let Some(w) = waited {
         close_note(&conn, w.note).await;
@@ -5639,9 +5755,17 @@ async fn run_session(
         ours
     };
     changed(&conn).await;
-    if let Some(reason) = failure {
-        for m in &members {
-            mirror_failed(&conn, m, &reason).await;
+    match failure {
+        Some(reason) => {
+            for m in &members {
+                mirror_failed(&conn, m, &reason).await;
+            }
+        }
+        // Ended without a failure: a move to it that waited for its picture was not taken.
+        None => {
+            for m in &members {
+                moving::session(m, json!({"state": "stopped"}));
+            }
         }
     }
 }
@@ -7129,6 +7253,10 @@ async fn start_miracast_p2p(
                 if v["step"] != "on" && v["step"] != "failed" {
                     *stats.lock().unwrap() = json!({"state": "connecting", "way": "wifi-direct",
                                                     "step": v["step"], "say": v["say"]});
+                }
+                // The picture is on the TV: a move to it has taken.
+                if v["step"] == "on" {
+                    moving::session(&row, json!({"state": "playing"}));
                 }
                 mirror_progress(&conn, &row, &v).await;
             }
@@ -9515,6 +9643,56 @@ mod tests {
         st.lock().await.converts.remove("tv");
         retry_converted(&st, "tv", &failed, &srv).await;
         assert!(rx.try_recv().is_err(), "nothing after the cast is over");
+    }
+
+    /// A mirror moved to a Luch receiver is taken when the TV says it shows it (ready), and refused when the TV
+    /// stops it first: the channel tells the move (moving::session), not Mirror's return.
+    #[tokio::test]
+    async fn a_mirror_s_ready_or_stop_on_the_channel_tells_the_move() {
+        let Ok(conn) = Connection::session().await else {
+            eprintln!("no session bus: skipped");
+            return;
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client, (server, _)) = tokio::join!(tokio::net::TcpStream::connect(addr), async {
+            listener.accept().await.unwrap()
+        });
+        let (rd, wr) = client.unwrap().into_split();
+        let rd: Reader = BufReader::new(Box::new(rd));
+        let wr: Writer = Box::new(wr);
+        let (_cmd_tx, cmd_rx) = mpsc::channel(8);
+        let (events, _) = broadcast::channel(16);
+        let st = Shared::default();
+        let (ctl, _ctl_rx) = mpsc::channel(1);
+        st.lock().await.mirrors.insert("rx-moved".into(), ctl);
+        let mut told = moving::states();
+        tokio::spawn(run_channel(
+            "TV".into(),
+            "rx-moved".into(),
+            rd,
+            wr,
+            cmd_rx,
+            events,
+            st,
+            conn,
+        ));
+        let (_srd, mut swr) = server.into_split();
+        let mut next = async || loop {
+            let (id, v) = timeout(Duration::from_secs(5), told.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if id == "rx-moved" {
+                return v;
+            }
+        };
+        swr.write_all(b"{\"t\":\"ready\"}\n").await.unwrap();
+        assert_eq!(next().await["state"], "playing");
+        swr.write_all(b"{\"t\":\"stop\",\"reason\":\"user\"}\n")
+            .await
+            .unwrap();
+        assert_eq!(next().await["state"], "stopped");
     }
 
     /// A receiver that has reports gets them taken over the control channel: answered with `reports_taken`, kept on

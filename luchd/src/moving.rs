@@ -54,6 +54,29 @@ pub fn forget(id: &str) {
     }
 }
 
+/// A step of a mirror's session on `id`, for the moves under way: `playing` once the TV shows it (a Luch receiver's
+/// `ready` or first keyframe, a Wi-Fi Direct picture), `error` with `detail` or `stopped` when it ended. Not kept:
+/// what a mirror did is no `media_state`.
+pub fn session(id: &str, state: Value) {
+    let _ = STATES.send((id.to_string(), state));
+}
+
+/// Ids whose `cannot_decode` will be answered by luchd's converted retry (`retry_converted`): a move waits for it.
+static RETRIES: LazyLock<Mutex<std::collections::HashSet<String>>> =
+    LazyLock::new(Default::default);
+
+/// luchd will send `id` its file converted (PROTOCOL.md 4b): said before the error is told.
+pub fn will_retry(id: &str) {
+    if let Ok(mut r) = RETRIES.lock() {
+        r.insert(id.to_string());
+    }
+}
+
+/// Whether luchd said it retries `id` converted; once.
+fn take_retry(id: &str) -> bool {
+    RETRIES.lock().is_ok_and(|mut r| r.remove(id))
+}
+
 /// The states told from now on.
 pub fn states() -> broadcast::Receiver<(String, Value)> {
     STATES.subscribe()
@@ -111,21 +134,30 @@ pub fn tvs(groups: &[tv::Group], welcomes: &HashMap<String, Value>) -> Vec<Tv> {
         .collect()
 }
 
-/// The rows without a screen (speakers), by the ids `tvs` gives them.
-pub fn speakers(groups: &[tv::Group]) -> Vec<String> {
-    groups
-        .iter()
-        .filter(|g| g.ways.iter().all(|w| !w.screen))
-        .map(|g| g.ways[0].id.clone())
-        .collect()
+/// Whether a row has no screen (a speaker): no place for a video or this screen.
+pub fn speaker(g: &tv::Group) -> bool {
+    g.ways.iter().all(|w| !w.screen)
 }
 
-/// The entries under a row's "Move to" for a show of `kind` on it: luch-proto's rule over the TVs listed. A speaker
-/// (`speakers`: rows without a screen) is no place for a picture: offered for this computer's sound alone.
-pub fn targets(kind: &str, row: &str, tvs: &[Tv], speakers: &[String]) -> Vec<Item> {
+/// Why a show of `kind` cannot go to the row `g` at all, so that it is left out of "Move to": a speaker for a picture,
+/// or a TV that holds a show of this computer's already (`busy`: a mirror, a group's member, media of ours), which a
+/// move would end.
+pub fn left_out(kind: &str, g: &tv::Group, busy: bool) -> Option<&'static str> {
+    if busy {
+        Some("shows something of this computer's already")
+    } else if kind != "audio" && speaker(g) {
+        Some("has no screen")
+    } else {
+        None
+    }
+}
+
+/// The entries under a row's "Move to" for a show of `kind` on it: luch-proto's rule over the TVs listed, without
+/// the rows in `skip` (`left_out`).
+pub fn targets(kind: &str, row: &str, tvs: &[Tv], skip: &[String]) -> Vec<Item> {
     handover::targets(kind, row, tvs, &MIRRORS)
         .into_iter()
-        .filter(|i| kind == "audio" || !speakers.contains(&i.id))
+        .filter(|i| !skip.contains(&i.id))
         .collect()
 }
 
@@ -181,6 +213,48 @@ pub fn lists_tracks(state: &Value) -> bool {
 /// How long after the move the new TV's tracks are still waited for, to ask for the same audio and subtitles.
 pub const TRACKS_WITHIN: Duration = Duration::from_secs(5);
 
+/// The move's words (luch-proto's, English) in the person's language (`update::lang`), as luchd's other notes are:
+/// "Moved to X", "Could not move to X: why. Still on Y." with luch-proto's own reasons translated too.
+pub fn words_in(lang: &str, words: &str) -> String {
+    let (moved, failed, still, no_start, no_start_30) = match lang {
+        "ru" => (
+            "Перенесено на",
+            "Не получилось перенести на",
+            "Осталось на",
+            "не начало показывать",
+            "не начало показывать за 30 с",
+        ),
+        "uk" => (
+            "Перенесено на",
+            "Не вдалося перенести на",
+            "Залишилося на",
+            "не почав показувати",
+            "не почав показувати за 30 с",
+        ),
+        _ => return words.to_string(),
+    };
+    if let Some(to) = words.strip_prefix("Moved to ") {
+        return format!("{moved} {to}");
+    }
+    let Some(rest) = words.strip_prefix("Could not move to ") else {
+        return words.to_string();
+    };
+    let (rest, on) = match rest.rsplit_once(". Still on ") {
+        Some((rest, on)) => (rest.to_string(), Some(on.trim_end_matches('.').to_string())),
+        None => (rest.trim_end_matches('.').to_string(), None),
+    };
+    let (to, why) = rest.split_once(": ").unwrap_or((rest.as_str(), ""));
+    let why = match why {
+        "it did not start" => no_start,
+        "it did not start within 30 s" => no_start_30,
+        w => w,
+    };
+    match on {
+        Some(on) => format!("{failed} {to}: {why}. {still} {on}."),
+        None => format!("{failed} {to}: {why}."),
+    }
+}
+
 /// What a move does to the TVs and the person; luchd's D-Bus object in luchd, fakes in the tests.
 pub trait Steps {
     /// Starts the show on the new TV: Ok(true) when it already shows (a mirror whose session is up), Ok(false) when
@@ -214,8 +288,10 @@ pub async fn run<S: Steps>(
     let mut tracks_until = None;
     // The time runs from when the new TV took the request (`Cast` answered, `Mirror` returned).
     let mut deadline = None;
-    // A video the new TV cannot decode is converted for it once (PROTOCOL.md 4b): only a second such error ends it.
-    let mut decode_tried = false;
+    // Whether the new TV took the start: only what this move started there is stopped.
+    let mut started = false;
+    // The new TV waits for someone to open its screen (`waiting`, screen_not_shown): the time runs from its answer.
+    let mut held = false;
     let mut todo = h.start();
     loop {
         for did in std::mem::take(&mut todo) {
@@ -228,13 +304,20 @@ pub async fn run<S: Steps>(
                             | broadcast::error::TryRecvError::Closed)
                     ) {}
                     match steps.start_new().await {
-                        Ok(true) => todo.extend(h.new_state("playing", None)),
-                        Ok(false) => deadline = Some(tokio::time::Instant::now() + within),
+                        Ok(true) => {
+                            started = true;
+                            todo.extend(h.new_state("playing", None))
+                        }
+                        Ok(false) => {
+                            started = true;
+                            deadline = Some(tokio::time::Instant::now() + within)
+                        }
                         Err(e) => todo.extend(h.failed(Some(&e))),
                     }
                 }
                 Did::StopOld => steps.stop_old().await,
-                Did::StopNew => steps.stop_new().await,
+                Did::StopNew if started => steps.stop_new().await,
+                Did::StopNew => {}
                 Did::Say(w) => {
                     let moved = w.starts_with("Moved to ");
                     steps.say(&w, moved).await;
@@ -284,9 +367,17 @@ pub async fn run<S: Steps>(
                         }
                     }
                     let detail = v["detail"].as_str();
-                    if v["state"] == "error" && v["why"] == "cannot_decode" && !decode_tried {
-                        decode_tried = true;
+                    // luchd sends it converted (PROTOCOL.md 4b): its answer to that is the move's.
+                    if v["state"] == "error" && v["why"] == "cannot_decode" && take_retry(&id) {
                         continue;
+                    }
+                    if v["state"] == "waiting" && v["reason"] == "screen_not_shown" {
+                        held = true;
+                        deadline = None;
+                        continue;
+                    }
+                    if std::mem::take(&mut held) && deadline.is_none() {
+                        deadline = Some(tokio::time::Instant::now() + within);
                     }
                     todo = match v["state"].as_str().unwrap_or("") {
                         // Stopped on the TV (its remote, another sender) before it played: a refusal.
@@ -489,28 +580,47 @@ mod tests {
 
     /// A TV with no screen is not offered a picture, only this computer's sound.
     #[test]
-    fn a_speaker_takes_only_the_sound() {
-        let tv = |id: &str, ways: &[&str]| Tv {
+    fn a_speaker_or_a_busy_tv_is_left_out() {
+        let entry = |kind: tv::Kind, id: &str, addr: &str, screen: bool| tv::Entry {
+            kind,
             id: id.into(),
             name: id.into(),
-            ways: ways.iter().map(|w| w.to_string()).collect(),
-            modes: None,
+            model: String::new(),
+            address: addr.into(),
+            ifname: String::new(),
+            port: 1,
+            can: kind.can().to_vec(),
+            screen,
+            media_last: false,
+            possible: false,
         };
-        let tvs = [
-            tv("a", &["cast"]),
-            tv("b", &["cast"]),
-            tv("spk", &["airplay"]),
-        ];
-        let speakers = ["spk".to_string()];
-        let ids = |kind| {
-            targets(kind, "a", &tvs, &speakers)
-                .into_iter()
-                .map(|i| i.id)
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(ids("media"), ["b"]);
-        assert_eq!(ids("mirror"), ["b"]);
-        assert!(ids("audio").contains(&"spk".to_string()));
+        let groups = tv::group([
+            entry(tv::Kind::Cast, "cast:a", "192.168.1.10", true),
+            entry(tv::Kind::Cast, "cast:b", "192.168.1.11", true),
+            entry(tv::Kind::AirPlay, "airplay:spk", "192.168.1.12", false),
+        ]);
+        let g = |id: &str| groups.iter().find(|g| g.ways[0].id == id).unwrap();
+        assert_eq!(
+            left_out("media", g("airplay:spk"), false),
+            Some("has no screen")
+        );
+        assert_eq!(
+            left_out("mirror", g("airplay:spk"), false),
+            Some("has no screen")
+        );
+        assert_eq!(left_out("audio", g("airplay:spk"), false), None);
+        assert_eq!(left_out("media", g("cast:b"), false), None);
+        assert_eq!(
+            left_out("media", g("cast:b"), true),
+            Some("shows something of this computer's already")
+        );
+        let tvs = tvs(&groups, &HashMap::new());
+        let skip = ["airplay:spk".to_string()];
+        let ids: Vec<String> = targets("mirror", "cast:a", &tvs, &skip)
+            .into_iter()
+            .map(|i| i.id)
+            .collect();
+        assert_eq!(ids, ["cast:b"]);
     }
 
     /// A refusal of the start: the old TV gets nothing, the person reads why.
@@ -532,10 +642,8 @@ mod tests {
         let words =
             "Could not move to Bedroom TV: Bedroom TV: LOAD_FAILED. Still on Living room TV.";
         assert_eq!(r, (false, words.to_string()));
-        assert_eq!(
-            f.log(),
-            ["start_new", "stop_new", &format!("say false {words}")]
-        );
+        // Nothing was started there: nothing to stop.
+        assert_eq!(f.log(), ["start_new", &format!("say false {words}")]);
     }
 
     /// An error state, or a stop on the new TV before it played, is a refusal too.
@@ -638,6 +746,27 @@ mod tests {
         assert_eq!(f.log(), ["start_new", "stop_old", "say true Moved to B"]);
     }
 
+    /// The words in Russian and Ukrainian, luch-proto's reasons too; a TV's own refusal as it said it.
+    #[test]
+    fn the_words_in_the_persons_language() {
+        assert_eq!(
+            words_in("ru", "Moved to Bedroom TV"),
+            "Перенесено на Bedroom TV"
+        );
+        assert_eq!(
+            words_in(
+                "ru",
+                "Could not move to Bedroom TV: it did not start within 30 s. Still on Living room TV."
+            ),
+            "Не получилось перенести на Bedroom TV: не начало показывать за 30 с. Осталось на Living room TV."
+        );
+        assert_eq!(
+            words_in("uk", "Could not move to Bedroom TV: LOAD_FAILED."),
+            "Не вдалося перенести на Bedroom TV: LOAD_FAILED."
+        );
+        assert_eq!(words_in("en", "Moved to Bedroom TV"), "Moved to Bedroom TV");
+    }
+
     /// Before the old TV told anything, the media sent counts as loading at its start, no time gone by.
     #[test]
     fn before_any_state_the_sent_start_counts() {
@@ -662,13 +791,141 @@ mod tests {
     async fn cannot_decode_waits_for_the_converted_one() {
         let (tx, rx) = broadcast::channel(16);
         let f = Fake::new(Ok(false));
+        will_retry("tv-retry");
         tell(
             &tx,
             vec![
-                ("tv-b", json!({"state": "error", "why": "cannot_decode"})),
-                ("tv-b", json!({"state": "playing"})),
+                (
+                    "tv-retry",
+                    json!({"state": "error", "why": "cannot_decode"}),
+                ),
+                ("tv-retry", json!({"state": "playing"})),
             ],
         );
+        let r = run(
+            &f,
+            "A",
+            "B",
+            &ids("tv-retry"),
+            &ids("tv-a"),
+            None,
+            rx,
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(r, (true, "Moved to B".into()));
+    }
+
+    /// Without a converted retry to come, cannot_decode is the new TV's refusal at once.
+    #[tokio::test]
+    async fn cannot_decode_without_a_retry_is_a_refusal() {
+        let (tx, rx) = broadcast::channel(16);
+        let f = Fake::new(Ok(false));
+        tell(
+            &tx,
+            vec![(
+                "tv-noretry",
+                json!({"state": "error", "why": "cannot_decode", "detail": "cannot decode it"}),
+            )],
+        );
+        let r = run(
+            &f,
+            "A",
+            "B",
+            &ids("tv-noretry"),
+            &ids("tv-a"),
+            None,
+            rx,
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(!r.0, "{r:?}");
+        assert_eq!(f.log()[..2], ["start_new", "stop_new"]);
+    }
+
+    /// A mirror to a Luch receiver is taken when its session says the TV shows it, not when Mirror returned; one
+    /// whose session failed first is a refusal in its words, and only then is it stopped.
+    #[tokio::test]
+    async fn a_mirror_is_taken_when_its_session_shows_it() {
+        let f = Fake::new(Ok(false));
+        let rx = states();
+        tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            session("luch-mirror-ok", json!({"state": "playing"}));
+        });
+        let r = run(
+            &f,
+            "A",
+            "B",
+            &ids("luch-mirror-ok"),
+            &ids("luch-old-1"),
+            None,
+            rx,
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(r, (true, "Moved to B".into()));
+        assert_eq!(f.log(), ["start_new", "stop_old", "say true Moved to B"]);
+
+        let f = Fake::new(Ok(false));
+        let rx = states();
+        tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            session(
+                "luch-mirror-bad",
+                json!({"state": "error", "detail": "the receiver is busy"}),
+            );
+        });
+        let r = run(
+            &f,
+            "A",
+            "B",
+            &ids("luch-mirror-bad"),
+            &ids("luch-old-2"),
+            None,
+            rx,
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(
+            r,
+            (
+                false,
+                "Could not move to B: the receiver is busy. Still on A.".into()
+            )
+        );
+        assert_eq!(
+            f.log()[..2],
+            ["start_new", "stop_new"],
+            "started, so stopped"
+        );
+    }
+
+    /// A session state is for the moves alone: it is no media's last state.
+    #[test]
+    fn a_session_state_is_not_kept() {
+        session("luch-kept", json!({"state": "error"}));
+        assert!(last("luch-kept").is_none());
+        assert!(plays("luch-kept"));
+    }
+
+    /// While the new TV waits for someone to open its screen, the 30 s do not run; they start again at its answer.
+    #[tokio::test(start_paused = true)]
+    async fn the_time_waits_while_the_tv_waits_for_its_screen() {
+        let (tx, rx) = broadcast::channel(16);
+        let f = Fake::new(Ok(false));
+        let tx2 = tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let _ = tx2.send((
+                "tv-b".into(),
+                json!({"state": "waiting", "reason": "screen_not_shown"}),
+            ));
+            tokio::time::sleep(Duration::from_secs(50)).await;
+            let _ = tx2.send(("tv-b".into(), json!({"state": "loading"})));
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            let _ = tx2.send(("tv-b".into(), json!({"state": "playing"})));
+        });
         let r = run(
             &f,
             "A",
@@ -677,10 +934,11 @@ mod tests {
             &ids("tv-a"),
             None,
             rx,
-            Duration::from_secs(5),
+            Duration::from_secs(30),
         )
         .await;
         assert_eq!(r, (true, "Moved to B".into()));
+        drop(tx);
     }
 
     /// The new TV's options: the old ones, started at the plan's position, speed and pause, no way named.
