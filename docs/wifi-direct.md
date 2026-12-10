@@ -332,13 +332,13 @@ What an Intel laptop running a current distribution says, read without root and 
   keeping its own group seen passively, its `DIRECT-` beacon with the WFD IE in `iw dev wlan0 scan dump` read by a
   user without root.
 
-  First runs, on CI (ubuntu-24.04, NetworkManager 1.46.0, wpa_supplicant 2.10), all 14 checks passing:
+  On CI (ubuntu-24.04, NetworkManager 1.46.0, wpa_supplicant 2.10), all 14 checks passing in three runs in a row:
 
   | What | Result |
   |---|---|
-  | NetworkManager's `StartFind` (a full scan first) | both TVs in about 7.0 s; the sink with `WfdIEs` `00000600111c440032`, the other with none |
+  | NetworkManager's `StartFind` (a full scan first) | both TVs in 6.9-7.1 s; the sink with `WfdIEs` `00000600111c440032`, the other with none |
   | `StartFind` with `discovery-type` | refused: `Unsupported options key "discovery-type"` (luchd falls back) |
-  | wpa_supplicant's `Find`, `start_with_full` | both in 3.9-4.3 s |
+  | wpa_supplicant's `Find`, `start_with_full` | both in 3.9-4.1 s |
   | wpa_supplicant's `Find`, `social` | both in about 0.21 s |
   | The group owner's `DIRECT-xy` beacon | P2P IE and WFD IE (iw -u prints it as `WFA 0x0a`), read without root |
 
@@ -349,8 +349,10 @@ What an Intel laptop running a current distribution says, read without root and 
   - The runner's wpa_supplicant (started `-u`, given wlan0 by NetworkManager) has no `p2p-dev-wlan0`: it does
     Wi-Fi Direct on wlan0 itself, which is the fallback luchd's `wpas.rs` takes as well.
   - A group owner answers an active scan's probe request (one without a P2P IE) with neither its P2P IE nor its WFD
-    IE; only its beacon always has both. So the scan is passive, asked of wpa_supplicant, which owns wlan0's scans
-    (iw's own trigger is refused while it does). luchd only reads the dump, and background scans hold beacons.
+    IE; only its beacon always has both. So the scan is passive. It is made on a fourth radio nobody manages: wlan0's
+    wpa_supplicant refuses iw's trigger ("Device or resource busy") and keeps a scan asked of it over D-Bus pending
+    while its Wi-Fi Direct work holds the radio. luchd only reads the dump, and background scans hold beacons.
+  - iw -u prints the WFD IE as `WFA 0x0a, data: ...`, not as vendor data.
 
 ## Real-device test plan
 
