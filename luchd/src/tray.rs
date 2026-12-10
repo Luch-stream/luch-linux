@@ -102,11 +102,14 @@ const SHOWING_NAME: &str = "luch-tray-showing-symbolic";
 /// theme where the drawing asks for it (the `ColorScheme-Text` class and its style sheet), and a host that does neither
 /// draws the ink of the copy.
 fn host_svg() -> String {
-    SHOWING.replacen(
-        r##" fill="#222222">"##,
-        r##" fill="currentColor" class="ColorScheme-Text"><style id="current-color-scheme" type="text/css">.ColorScheme-Text { color:#222222; }</style>"##,
-        1,
-    )
+    // Qt reads the style sheet as it goes: it comes first, the class is on a group after it, not on the root.
+    SHOWING
+        .replacen(
+            r##" fill="#222222">"##,
+            r##"><style id="current-color-scheme" type="text/css">.ColorScheme-Text { color:#222222; }</style><g class="ColorScheme-Text" fill="currentColor">"##,
+            1,
+        )
+        .replacen("</svg>", "</g></svg>", 1)
 }
 
 /// Writes the mark into `dir` for the tray host to find by name: flat, and as an icon theme (hicolor) for hosts that
@@ -570,6 +573,16 @@ mod tests {
             svg.contains(r#"class="ColorScheme-Text""#) && svg.contains("current-color-scheme")
         );
         assert!(svg.contains(r#"fill="currentColor""#) && !svg.contains("#222222\">"));
+        // Qt's SVG reader takes a class's colour only from a style sheet it has already read: the sheet comes before
+        // the element that wears the class, and the root keeps no class of its own.
+        let style = svg.find("<style").unwrap();
+        let class = svg.find(r#"class="ColorScheme-Text""#).unwrap();
+        let root_end = svg
+            .find("<svg")
+            .map(|i| i + svg[i..].find('>').unwrap())
+            .unwrap();
+        assert!(style < class && class > root_end);
+        assert!(svg.trim_end().ends_with("</g></svg>"));
         let paths = |s: &str| s.matches("<path ").count();
         assert_eq!(paths(&svg), paths(SHOWING));
         assert!(paths(SHOWING) > 10);

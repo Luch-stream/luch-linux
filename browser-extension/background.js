@@ -89,10 +89,16 @@ const waiting = new Map();
  */
 let darkToolbar = typeof matchMedia === "function" && matchMedia("(prefers-color-scheme: dark)").matches;
 /** The dark flag as last told, kept for the next start of the worker (Chrome stops it when idle). */
+let toldDark = false; // told since this worker started: the kept ink no longer counts
+let keptDark = null; // the ink in storage, once read (null: not read yet)
 function setDark(dark) {
+  toldDark = true;
+  if (typeof matchMedia !== "function" && keptDark !== dark) {
+    keptDark = dark;
+    Promise.resolve(B.storage.local.set({ darkToolbar: dark })).catch(() => {});
+  }
   if (darkToolbar === dark) return;
   darkToolbar = dark;
-  if (typeof matchMedia !== "function") Promise.resolve(B.storage.local.set({ darkToolbar: dark })).catch(() => {});
   showTray();
 }
 function showTray() {
@@ -123,7 +129,9 @@ const casts = new (class extends Map {
 if (typeof matchMedia !== "function" && B.storage && B.storage.local) {
   Promise.resolve(B.storage.local.get("darkToolbar"))
     .then((v) => {
-      if (v && typeof v.darkToolbar === "boolean") darkToolbar = v.darkToolbar;
+      if (toldDark || !v || typeof v.darkToolbar !== "boolean") return;
+      keptDark = v.darkToolbar;
+      darkToolbar = v.darkToolbar;
     })
     .catch(() => {})
     .then(showTray);

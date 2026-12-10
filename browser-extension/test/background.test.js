@@ -20,7 +20,7 @@ const SITE_NAV = { by: "yummyanime", show: "Фрирен", episode: 5, prev: { e
  * content script, `world(frameId, op, args)` what main.js in a frame's page world returns (undefined: not there yet).
  */
 function browser(page, { world = () => [], inFlight = () => {}, tabUrl = "https://ru.yummyani.me/catalog/item/frieren",
-  favIconUrl = "https://ru.yummyani.me/favicon.ico", incognito = false,
+  favIconUrl = "https://ru.yummyani.me/favicon.ico", incognito = false, stored = {},
   frames = [{ frameId: 0, url: "https://ru.yummyani.me/catalog/item/frieren" }, { frameId: 4, url: KODIK }] } = {}) {
   const on = {};
   const ev = (name) => ({ addListener: (f) => (on[name] = f) });
@@ -39,7 +39,7 @@ function browser(page, { world = () => [], inFlight = () => {}, tabUrl = "https:
   };
   const toFrames = [];
   const icons = []; // the toolbar's marks, as set
-  const store = {}; // storage.local
+  const store = { ...stored }; // storage.local
   const injected = []; // {frameId, files} main.js put into a frame's page world
   const inWorld = new Set();
   const intervals = [];
@@ -548,4 +548,21 @@ test("a page's MediaSession title is cleaned by the text rule; a page's 8x goes 
   assert.equal(b.casts()[0].options.title, "Episode 5");
   assert.equal(b.casts()[0].options.rate, 4);
   assert.deepEqual(b.store.rates, { "ru.yummyani.me": 4 });
+});
+
+test("the ink told as the worker wakes wins over the one kept from before, and is kept", async () => {
+  for (const [kept, told] of [[true, false], [false, true]]) {
+    const b = browser(site(), { stored: { darkToolbar: kept } });
+    await b.ask({ op: "scheme", dark: told });
+    await b.settle();
+    const ink = told ? "white" : "template";
+    assert.equal(b.icons.at(-1)[16], `icons/tray-idle-${ink}-16.png`, `kept ${kept}, told ${told}`);
+    assert.equal(b.store.darkToolbar, told);
+  }
+});
+
+test("a worker woken without being told shows the ink kept from before", async () => {
+  const b = browser(site(), { stored: { darkToolbar: true } });
+  await b.settle();
+  assert.equal(b.icons.at(-1)[16], "icons/tray-idle-white-16.png");
 });
