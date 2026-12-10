@@ -49,8 +49,10 @@ the user service `luch-recv.service` (contrib/, installed by `install.sh`, off u
   is said in a desktop notification in plain words (English, Russian, Ukrainian or Italian, as the desktop's
   language), with the reason from the sender's stats (its shared app hidden, its screen off, no picture made, or
   sent and lost on the way), and in the log (`no picture 5 s after the start: ...`); the words go when the picture
-  comes (`video from ..., N ms after the start`). Each session's end says its counts: `mirror ended: datagrams=N
-  sound=M`. luchd's problem report takes this log (`computer/luch-recv.log`).
+  comes (`video from ..., N ms after the start`). The words stay up (critical, shown over a fullscreen
+  window where the desktop allows) until the picture comes or the session ends. Each session's end says its counts:
+  `mirror ended: in=N lost=N datagrams=N sound=M`. luchd's problem report takes this log
+  (`computer/luch-recv.log`, the senders' names hidden as Sender N).
 - **Stats** once a second: frames that reached the sink, the time from the push to the sink, the decoder GStreamer
   chose, frames lost, the sound's latency, and the sound playout's numbers (`audio`: concealed, late, the regulator's
   drops and repeats, the target, the latency's p50 and p99).

@@ -333,6 +333,8 @@ async fn sound_and_no_picture_is_said_and_unsaid() {
     })
     .await
     .unwrap();
+    // From before the start: the session's own clock starts later, so 5 s here is at least as long.
+    let start = std::time::Instant::now();
     c.send(json!({"t": "start", "mode": "mirror",
         "video": {"codec": "video/avc", "width": 320, "height": 240, "fps": 30},
         "audio": {"codec": "audio/pcm", "rate": 48000, "channels": 2, "frame_ms": 5}}))
@@ -348,7 +350,6 @@ async fn sound_and_no_picture_is_said_and_unsaid() {
             .iter()
             .any(|t| t.starts_with(what))
     };
-    let start = std::time::Instant::now();
     let mut k = 0u32;
     while start.elapsed() < Duration::from_secs(8) && !says("up no_picture") {
         audio.audio(&silence, false, k * 5_000);

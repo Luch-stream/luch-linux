@@ -71,20 +71,20 @@ fn locale() -> String {
     }
 }
 
-/// The log's line of a verdict (PROTOCOL.md 4).
-pub fn line(
-    secs: u64,
-    why: Why,
-    sound: u64,
-    datagrams: u64,
-    says: Option<(Option<f64>, Option<&str>)>,
-) -> String {
-    let sender = match says {
+/// The log's line of a verdict (PROTOCOL.md 4), with what the sender's latest `sender_stats` (`stats`) said as it
+/// said it: its fps (none when it gave none) and its capture, whatever it is.
+pub fn line(secs: u64, why: Why, sound: u64, datagrams: u64, stats: Option<&Value>) -> String {
+    let sender = match stats {
         None => ", no sender_stats".to_string(),
-        Some((fps, capture)) => format!(
+        Some(v) => format!(
             ", sender says fps {}{}",
-            fps.map_or("none".to_string(), |f| f.to_string()),
-            capture.map_or(String::new(), |c| format!(", capture {c}"))
+            match &v["fps"] {
+                Value::Number(n) => n.to_string(),
+                _ => "none".to_string(),
+            },
+            v["capture"]
+                .as_str()
+                .map_or(String::new(), |c| format!(", capture {c}"))
         ),
     };
     format!(
@@ -101,6 +101,11 @@ pub struct Watch {
     judge: Mutex<NoPicture>,
     datagrams: AtomicU64,
     sound: AtomicU64,
+    /// The picture's access units handed to the player, and what was lost (the picture's and the sound's).
+    frames: AtomicU64,
+    lost: AtomicU64,
+    /// The sender's latest sender_stats, as it came.
+    stats: Mutex<Option<Value>>,
     prompt: Arc<dyn Prompt>,
     locale: String,
     slot: Arc<Slot>,
@@ -130,6 +135,9 @@ impl Watch {
             judge: Mutex::new(NoPicture::new(0)),
             datagrams: AtomicU64::new(0),
             sound: AtomicU64::new(0),
+            frames: AtomicU64::new(0),
+            lost: AtomicU64::new(0),
+            stats: Mutex::new(None),
             prompt,
             locale,
             slot: slot.clone(),
@@ -140,7 +148,7 @@ impl Watch {
         self.started.elapsed().as_millis() as u64
     }
 
-    /// A video datagram from the sender: the first is logged, with how late it came.
+    /// A video datagram (from any address, as it reached the socket): the first is logged, with how late it came.
     pub fn video(&self, from: SocketAddr) {
         if self.datagrams.fetch_add(1, Ordering::Relaxed) == 0 {
             let now = self.now();
@@ -162,6 +170,7 @@ impl Watch {
 
     /// The sender's `sender_stats`.
     pub fn sender_stats(&self, v: &Value) {
+        *self.stats.lock().unwrap() = Some(v.clone());
         let s = SenderStats::read(v);
         self.judge
             .lock()
@@ -172,35 +181,46 @@ impl Watch {
     /// Once a second, while the session runs: words up for a new reason, down when the picture came.
     pub fn tick(&self) {
         let now = self.now();
-        let (cleared, why, says) = {
+        let (cleared, why) = {
             let mut j = self.judge.lock().unwrap();
-            (j.cleared(), j.changed(now), j.sender_says())
+            (j.cleared(), j.changed(now))
         };
         let mut shown = self.slot.shown.lock().unwrap();
         if cleared && *shown == Some(self.id) {
             *shown = None;
             self.prompt.untell(KEY);
         }
-        let Some(why) = why else { return };
+        // A session no longer the newest (it ends in a moment) says nothing.
+        let Some(why) = why.filter(|_| self.slot.newest.load(Ordering::SeqCst) == self.id) else {
+            return;
+        };
         let l = line(
             now / 1000,
             why,
             self.sound.load(Ordering::Relaxed),
             self.datagrams.load(Ordering::Relaxed),
-            says,
+            self.stats.lock().unwrap().as_ref(),
         );
         eprintln!("[luch-recv] {}: {l}", self.sender);
-        if self.slot.newest.load(Ordering::SeqCst) == self.id {
+        {
             *shown = Some(self.id);
             self.prompt
-                .tell(KEY, &words(&self.locale, why, &self.sender), "");
+                .tell_until_untold(KEY, &words(&self.locale, why, &self.sender), "");
         }
     }
 
-    /// For the end's line: `datagrams=N sound=M`.
+    /// The picture thread's counts so far: access units handed to the player, frames lost.
+    pub fn picture_counts(&self, frames: u64, lost: u64) {
+        self.frames.store(frames, Ordering::Relaxed);
+        self.lost.store(lost, Ordering::Relaxed);
+    }
+
+    /// For the end's line: `in=N lost=N datagrams=N sound=M`.
     pub fn counts(&self) -> String {
         format!(
-            "datagrams={} sound={}",
+            "in={} lost={} datagrams={} sound={}",
+            self.frames.load(Ordering::Relaxed),
+            self.lost.load(Ordering::Relaxed),
             self.datagrams.load(Ordering::Relaxed),
             self.sound.load(Ordering::Relaxed)
         )
@@ -290,11 +310,11 @@ mod tests {
     #[test]
     fn the_log_lines_are_as_protocol_md_has_them() {
         assert_eq!(
-            line(5, Why::NotArriving, 250, 0, Some((Some(59.8), None))),
+            line(5, Why::NotArriving, 250, 0, Some(&serde_json::json!({"fps": 59.8}))),
             "no picture 5 s after the start: not_arriving; sound packets 250, video datagrams 0, sender says fps 59.8"
         );
         assert_eq!(
-            line(6, Why::AppHidden, 3, 0, Some((Some(0.0), Some("app_hidden")))),
+            line(6, Why::AppHidden, 3, 0, Some(&serde_json::json!({"fps": 0, "capture": "app_hidden"}))),
             "no picture 6 s after the start: app_hidden; sound packets 3, video datagrams 0, sender says fps 0, capture app_hidden"
         );
         assert_eq!(
@@ -329,7 +349,13 @@ mod tests {
         w.tick();
         w.video("127.0.0.1:1".parse().unwrap());
         w.tick();
-        assert_eq!(w.counts(), "datagrams=1 sound=2");
+        w.picture_counts(1, 0);
+        assert_eq!(w.counts(), "in=1 lost=0 datagrams=1 sound=2");
+        // The latest stats as they came: no fps is none, a capture this receiver does not know is said as it is.
+        assert_eq!(
+            line(9, Why::Unknown, 1, 0, Some(&serde_json::json!({"capture": "minimized"}))),
+            "no picture 9 s after the start: unknown; sound packets 1, video datagrams 0, sender says fps none, capture minimized"
+        );
         assert_eq!(
             *screen.0.lock().unwrap(),
             [

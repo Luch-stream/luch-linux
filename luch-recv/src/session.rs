@@ -404,13 +404,15 @@ fn picture(
     let mut tick = Tick::new();
     let mut shown_seq = 0u32;
     let mut asked_decoder_keyframe = None;
+    let mut pushed = 0u64;
     while !stop.load(Ordering::Relaxed) && alive.load(Ordering::Relaxed) {
         if let Ok((n, from)) = sock.recv_from(&mut buf) {
+            // Counted as it reached the socket, from any address (PROTOCOL.md 4, "When sound comes and no picture").
+            watch.video(from);
             if !from_peer(&from, peer) {
                 continue;
             }
             input.video_from(from);
-            watch.video(from);
             if debug {
                 eprintln!("[luch-recv] video packet {n} bytes");
             }
@@ -418,6 +420,7 @@ fn picture(
                 let r = asm.push(&h, data);
                 if let Some(f) = r.frame {
                     player.push(&f.data, f.pts_us);
+                    pushed += 1;
                     tick.frames += 1;
                     tick.host_sum += f.host as u64;
                     shown_seq = f.seq;
@@ -458,6 +461,10 @@ fn picture(
         }
         if tick.at.elapsed() >= Duration::from_secs(1) {
             watch.tick();
+            watch.picture_counts(
+                pushed,
+                (asm.lost + astats.lost.load(Ordering::Relaxed)) as u64,
+            );
             let shown = player.shown().frames.load(Ordering::Relaxed);
             let lat = player.shown().latency_us.load(Ordering::Relaxed);
             let n = shown.wrapping_sub(tick.shown_before);
@@ -489,7 +496,11 @@ fn picture(
                 ..Tick::new()
             };
         }
-    }
+    } // For the end's line: what came to the last.
+    watch.picture_counts(
+        pushed,
+        (asm.lost + astats.lost.load(Ordering::Relaxed)) as u64,
+    );
 }
 
 fn round1(v: f64) -> f64 {

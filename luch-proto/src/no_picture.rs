@@ -141,11 +141,6 @@ impl NoPicture {
     pub fn told(&self) -> Option<Why> {
         self.told
     }
-
-    /// The sender's latest fps and capture, for the log line.
-    pub fn sender_says(&self) -> Option<(Option<f64>, Option<&'static str>)> {
-        self.stats.then_some((self.fps, self.capture))
-    }
 }
 
 #[cfg(test)]

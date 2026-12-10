@@ -133,6 +133,7 @@ impl Bus {
         body: String,
         actions: Vec<&'static str>,
         answers: Option<UnboundedSender<Answer>>,
+        sticky: bool,
     ) -> Arc<Mutex<Notice>> {
         let notice = Arc::new(Mutex::new(Notice::default()));
         let (conn, waiting, shown, n) = (
@@ -147,7 +148,8 @@ impl Bus {
                 .and_then(|k| shown.lock().unwrap().get(k).copied())
                 .unwrap_or(0);
             let mut hints: HashMap<&str, ZValue> = HashMap::new();
-            let asking = answers.is_some();
+            // A question, or words that stay until taken down (no_picture).
+            let asking = answers.is_some() || sticky;
             if asking {
                 // Stays up until answered: critical urgency, and resident where the server knows it.
                 hints.insert("urgency", ZValue::U8(2));
@@ -222,6 +224,27 @@ async fn close(conn: &Connection, waiting: &Mutex<HashMap<u32, UnboundedSender<A
         .await;
 }
 
+impl Desktop {
+    /// Says something under `key`; `sticky`: it stays up, critical (shown over a fullscreen window), until untold.
+    fn say(&self, key: &str, summary: &str, body: &str, sticky: bool) {
+        eprintln!(
+            "[luch-recv] {summary}{}{body}",
+            if body.is_empty() { "" } else { ": " }
+        );
+        if let Some(b) = &self.bus {
+            let n = b.notify(
+                Some(key.to_string()),
+                summary.to_string(),
+                body.to_string(),
+                vec![],
+                None,
+                sticky,
+            );
+            b.told.lock().unwrap().insert(key.to_string(), n);
+        }
+    }
+}
+
 impl Prompt for Desktop {
     fn code(&self, sender: &str, code: &str) -> Asked {
         let code = spaced(code);
@@ -240,6 +263,7 @@ impl Prompt for Desktop {
                 vec![]
             },
             Some(tx),
+            false,
         );
         asked.on_close(b.closer(n));
         asked
@@ -255,26 +279,18 @@ impl Prompt for Desktop {
             String::new(),
             vec!["allow", "Allow", "deny", "Deny"],
             Some(tx),
+            false,
         );
         asked.on_close(b.closer(n));
         Some(asked)
     }
 
     fn tell(&self, key: &str, summary: &str, body: &str) {
-        eprintln!(
-            "[luch-recv] {summary}{}{body}",
-            if body.is_empty() { "" } else { ": " }
-        );
-        if let Some(b) = &self.bus {
-            let n = b.notify(
-                Some(key.to_string()),
-                summary.to_string(),
-                body.to_string(),
-                vec![],
-                None,
-            );
-            b.told.lock().unwrap().insert(key.to_string(), n);
-        }
+        self.say(key, summary, body, false);
+    }
+
+    fn tell_until_untold(&self, key: &str, summary: &str, body: &str) {
+        self.say(key, summary, body, true);
     }
 
     fn untell(&self, key: &str) {
@@ -303,7 +319,11 @@ mod tests {
     }
 
     /// A notification server on a private connection: what it was asked to show, and the ids it was asked to close.
-    struct Server(Arc<Mutex<Vec<String>>>, Arc<Mutex<Vec<u32>>>);
+    struct Server(
+        Arc<Mutex<Vec<String>>>,
+        Arc<Mutex<Vec<u32>>>,
+        Arc<Mutex<Vec<(u8, i32)>>>,
+    );
 
     #[zbus::interface(name = "org.freedesktop.Notifications")]
     impl Server {
@@ -320,9 +340,14 @@ mod tests {
             summary: String,
             _body: String,
             _actions: Vec<String>,
-            _hints: HashMap<String, zbus::zvariant::OwnedValue>,
-            _timeout: i32,
+            hints: HashMap<String, zbus::zvariant::OwnedValue>,
+            timeout: i32,
         ) -> u32 {
+            let urgency = hints
+                .get("urgency")
+                .and_then(|u| u8::try_from(u).ok())
+                .unwrap_or(1);
+            self.2.lock().unwrap().push((urgency, timeout));
             let mut shown = self.0.lock().unwrap();
             shown.push(summary);
             shown.len() as u32
@@ -338,10 +363,12 @@ mod tests {
         Desktop,
         Arc<Mutex<Vec<String>>>,
         Arc<Mutex<Vec<u32>>>,
+        Arc<Mutex<Vec<(u8, i32)>>>,
         Connection,
     ) {
         let (a, b) = tokio::net::UnixStream::pair().unwrap();
-        let (shown, closed) = (
+        let (shown, closed, how) = (
+            Arc::new(Mutex::new(Vec::new())),
             Arc::new(Mutex::new(Vec::new())),
             Arc::new(Mutex::new(Vec::new())),
         );
@@ -350,7 +377,7 @@ mod tests {
             .server(guid)
             .unwrap()
             .p2p()
-            .serve_at(PATH, Server(shown.clone(), closed.clone()))
+            .serve_at(PATH, Server(shown.clone(), closed.clone(), how.clone()))
             .unwrap()
             .build();
         let client = zbus::connection::Builder::unix_stream(b).p2p().build();
@@ -358,16 +385,16 @@ mod tests {
         let d = Desktop {
             bus: Some(Bus::on(client.unwrap()).await.unwrap()),
         };
-        (d, shown, closed, server.unwrap())
+        (d, shown, closed, how, server.unwrap())
     }
 
     /// Words told and taken down at once (a session's "no picture" when its picture comes): the notification is
     /// closed even when the server had not yet given its id; one never told closes nothing.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn what_was_told_can_be_taken_down() {
-        let (d, shown, closed, _server) = private_desktop().await;
+        let (d, shown, closed, how, _server) = private_desktop().await;
         d.untell("no_picture");
-        d.tell(
+        d.tell_until_untold(
             "no_picture",
             "Sound comes from Pixel, but no picture yet.",
             "",
@@ -381,12 +408,17 @@ mod tests {
         }
         assert_eq!(shown.lock().unwrap().len(), 1);
         assert_eq!(*closed.lock().unwrap(), [1], "the id the server gave it");
+        assert_eq!(
+            *how.lock().unwrap(),
+            [(2, 0)],
+            "critical, never expiring: it stays, over a fullscreen window too, until taken down"
+        );
     }
 
     /// LUCH-4K: the window's input thread (no runtime of its own) says something; it is shown, nothing panics.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_thread_without_a_runtime_can_tell() {
-        let (d, shown, _closed, _server) = private_desktop().await;
+        let (d, shown, _closed, _how, _server) = private_desktop().await;
         assert!(d.can_ask());
         let d = Arc::new(d);
         let t = d.clone();
