@@ -30,6 +30,7 @@ mod levels;
 mod limits;
 mod log;
 mod mirror;
+mod moving;
 mod mpris;
 mod nav;
 mod notes;
@@ -220,6 +221,10 @@ struct State {
     /// mDNS's receivers that did not answer the last check (`check_mdns`). A TV switched off says no goodbye, and
     /// Avahi keeps it until its record expires, over an hour for Android's: listed as on, it could not be turned on.
     silent: std::collections::HashSet<String>,
+    /// What this computer cast and still plays, by the id it plays under: what a move casts again (moving.rs).
+    own: HashMap<String, moving::Own>,
+    /// Rows whose show is being moved now: one move at a time each.
+    moving: std::collections::HashSet<String>,
 }
 
 /// A receiver's TLS port: its TXT `tls`, else its last welcome's `tls_port`; 0 for one older than pairing.
@@ -233,6 +238,24 @@ fn tls_port_of(s: &State, r: &Receiver) -> u16 {
             .unwrap_or(0),
         p => p,
     }
+}
+
+/// This computer's own show on a TV's row that may move (PROTOCOL.md 4p), and the id it runs under: a mirror or
+/// this computer's sound alone (not a group's), else media it cast that has not ended.
+fn own_show(s: &State, g: &tv::Group) -> Option<(&'static str, String)> {
+    let ways = || g.ways.iter().map(|w| &w.id);
+    let mirror = ways().find(|id| s.mirrors.contains_key(*id) && !s.groups.contains_key(*id));
+    if let Some(id) = mirror {
+        let kind = if s.sources.get(id).is_some_and(|x| x == "audio") {
+            "audio"
+        } else {
+            "mirror"
+        };
+        return Some((kind, id.clone()));
+    }
+    ways()
+        .find(|id| s.own.contains_key(*id) && moving::plays(id))
+        .map(|id| ("media", id.clone()))
 }
 
 /// Whether a found receiver is listed: not one of mDNS's that stopped answering, unless a channel to it is open.
@@ -361,6 +384,7 @@ async fn answers(address: &str, port: u16) -> bool {
     .is_ok_and(|c| c.is_ok())
 }
 
+#[derive(Clone)]
 struct Luch {
     st: Shared,
     sender_id: String,
@@ -419,6 +443,7 @@ impl Luch {
     async fn devices(&self) -> String {
         let groups = self.groups().await;
         let s = self.st.lock().await;
+        let tvs = moving::tvs(&groups, &s.welcomes);
         let rows = groups.iter().map(|g| {
             let mut row = tv::describe(g);
             if let Some(l) = levels::of_row(&s, &g.ways) {
@@ -426,6 +451,13 @@ impl Luch {
             }
             if let Some(show) = levels::show_of_row(&s, &g.ways) {
                 row["show"] = show;
+            }
+            // This computer's own show on it: the other TVs it may go to (PROTOCOL.md 4p, MoveShow).
+            if let Some((kind, _)) = own_show(&s, g) {
+                let items = moving::targets(kind, &g.ways[0].id, &tvs);
+                if !items.is_empty() {
+                    row["move"] = moving::to_json(&items);
+                }
             }
             row
         });
@@ -1799,6 +1831,93 @@ impl Luch {
         self.send_to(&id, v).await
     }
 
+    /// Moves this computer's own show on the TV `from` (any id of its row) to the TV `to` (PROTOCOL.md 4p): media
+    /// is cast there again at the same position, speed and tracks, a mirror or this computer's sound starts there;
+    /// the old TV is stopped only once the new one plays. Returns once the move has begun; its end comes as
+    /// ShowMoved and in a notification. `to` must be one of `Devices`' `move` entries that is enabled.
+    async fn move_show(
+        &self,
+        from: String,
+        to: String,
+        #[zbus(connection)] conn: &Connection,
+    ) -> fdo::Result<()> {
+        let groups = self.groups().await;
+        let row_of = |id: &str| {
+            groups
+                .iter()
+                .find(|g| g.ways.iter().any(|w| w.id == id))
+                .cloned()
+                .ok_or_else(|| fdo::Error::InvalidArgs(format!("not a TV listed now: {id}")))
+        };
+        let (old, new) = (row_of(&from)?, row_of(&to)?);
+        let mut s = self.st.lock().await;
+        let (kind, on) = own_show(&s, &old).ok_or_else(|| {
+            fdo::Error::Failed(format!(
+                "nothing of this computer's plays on {} to move",
+                old.ways[0].name
+            ))
+        })?;
+        let tvs = moving::tvs(&groups, &s.welcomes);
+        let item = moving::targets(kind, &old.ways[0].id, &tvs)
+            .into_iter()
+            .find(|i| i.id == new.ways[0].id)
+            .ok_or_else(|| {
+                fdo::Error::InvalidArgs(format!("{} is where it plays", new.ways[0].name))
+            })?;
+        if !item.enabled {
+            return Err(fdo::Error::NotSupported(item.label));
+        }
+        if !s.moving.insert(old.ways[0].id.clone()) {
+            return Err(fdo::Error::Failed(format!(
+                "a move of what {} plays is under way",
+                old.ways[0].name
+            )));
+        }
+        let own = s.own.get(&on).cloned();
+        let source = s.sources.get(&on).cloned().unwrap_or_else(|| "fast".into());
+        drop(s);
+        // Media starts where the old TV is by now, at the speed the new TV's way keeps.
+        let plan = own.as_ref().map(|o| {
+            let (state, at) = moving::state_from(moving::last(&on), &o.options);
+            let way = tv::pick(&groups, &new.ways[0].id, None, "media")
+                .map_or("luch", |w| w.kind.as_str());
+            luch_proto::handover::plan(&state, way, at)
+        });
+        let steps = MoveSteps {
+            luch: self.clone(),
+            conn: conn.clone(),
+            from: old.ways[0].id.clone(),
+            to: new.ways[0].id.clone(),
+            on,
+            own,
+            plan: plan.clone(),
+            source,
+        };
+        let (old_ids, new_ids): (Vec<String>, Vec<String>) = (
+            old.ways.iter().map(|w| w.id.clone()).collect(),
+            new.ways.iter().map(|w| w.id.clone()).collect(),
+        );
+        let (from_name, to_name) = (old.ways[0].name.clone(), new.ways[0].name.clone());
+        // Taken before the start, so that none of the new TV's states is missed.
+        let states = moving::states();
+        tokio::spawn(async move {
+            moving::run(
+                &steps,
+                &from_name,
+                &to_name,
+                &new_ids,
+                &old_ids,
+                steps.plan.as_ref(),
+                states,
+                luch_proto::handover::TIMEOUT,
+            )
+            .await;
+            steps.luch.st.lock().await.moving.remove(&steps.from);
+            changed(&steps.conn).await;
+        });
+        Ok(())
+    }
+
     /// A control of what a Luch TV shows, whoever shows it (PROTOCOL.md 4o; `Devices`' `show.buttons`): `what` is
     /// `play`, `pause`, `toggle`, `seek`, `skip` (by `by` seconds, negative back), `next`, `prev` or `stop`. Sent on
     /// a connection of its own (TLS with the TV's pin when it is paired with this computer), which the TV lets in
@@ -1883,6 +2002,8 @@ impl Luch {
             let c = s.casters.conn_of(&id);
             s.casters.stop(&c);
             s.converts.remove(&c);
+            s.own.remove(&c);
+            s.own.remove(&id);
         }
         if let Some(r) = self.tvs.stop(&id).await {
             if let (Some(srv), Some(d)) = (FILES.get(), self.tvs.device(&id)) {
@@ -2436,6 +2557,16 @@ impl Luch {
     #[zbus(signal)]
     async fn media_state_changed(e: &SignalEmitter<'_>, id: &str, state: &str) -> zbus::Result<()>;
 
+    /// A MoveShow is over: `moved` whether the show is on `to` now, `words` what the person was told.
+    #[zbus(signal)]
+    async fn show_moved(
+        e: &SignalEmitter<'_>,
+        from: &str,
+        to: &str,
+        moved: bool,
+        words: &str,
+    ) -> zbus::Result<()>;
+
     /// A receiver asks for the previous or next episode of what it plays: `to` is "prev" or "next". Whoever cast it
     /// (the browser) casts that episode or calls NavFailed; after 30 s luchd tells the receiver it failed itself.
     #[zbus(signal)]
@@ -2458,6 +2589,13 @@ impl Luch {
     ) -> fdo::Result<String> {
         let asked = id.clone();
         let o = cast::Options::parse(&options).map_err(fdo::Error::InvalidArgs)?;
+        // What is cast again on another TV when the show moves (MoveShow).
+        let own = moving::Own {
+            row: asked.clone(),
+            items: items.clone(),
+            options: serde_json::from_str(&options).unwrap_or(Value::Null),
+            caller: caller.clone(),
+        };
         let with_nav = o.nav.is_some();
         let forced = match o.transport.as_deref() {
             None | Some("") | Some("auto") => None,
@@ -2494,7 +2632,13 @@ impl Luch {
                     .tvs
                     .device(&w.id)
                     .ok_or_else(|| fdo::Error::Failed("the TV went away".into()))?;
-                return self.cast_to_tv(&id, d, items, o, conn).await;
+                let r = self.cast_to_tv(&id, d, items, o, conn).await;
+                if r.as_deref() == Ok("media") {
+                    moving::forget(&id);
+                    self.st.lock().await.own.insert(id.clone(), own);
+                    changed(conn).await;
+                }
+                return r;
             }
             Some(w) => w.id,
             None => id,
@@ -2556,6 +2700,7 @@ impl Luch {
         {
             let mut s = self.st.lock().await;
             s.stopped.remove(&id);
+            moving::forget(&id);
             match &file {
                 Some(p) => s.converts.insert(
                     id.clone(),
@@ -2629,8 +2774,16 @@ impl Luch {
             s.nav_waits.answered(&id);
             let before = s.casters.go_to(&id).and_then(|(_, who)| who);
             s.casters.cast(&id, &asked, caller.as_deref());
+            if kind == "media" {
+                s.own.insert(id.clone(), own);
+            } else {
+                s.own.remove(&id);
+            }
             before.is_some() && before != caller && !s.no_nav.contains(&id)
         };
+        if kind == "media" {
+            changed(conn).await;
+        }
         // Another sender's cast without episodes: the TV drops the last one's buttons.
         if other && !with_nav {
             let _ = self.send_to(&id, nav::media_nav(Value::Null)).await;
@@ -3184,6 +3337,111 @@ fn start_scout(conn: &Connection, st: &Shared, tvs: &Arc<tv::Tvs>) {
             }
         }
     });
+}
+
+/// A move's steps in luchd (moving.rs): `Cast` or `Mirror` on the new TV, StopCast or StopMirror, the tracks as
+/// MediaCmd, the words as a notification and ShowMoved.
+struct MoveSteps {
+    luch: Luch,
+    conn: Connection,
+    /// The rows' ids.
+    from: String,
+    to: String,
+    /// The id the old show runs under.
+    on: String,
+    /// What was cast there; None for a mirror or this computer's sound.
+    own: Option<moving::Own>,
+    plan: Option<luch_proto::handover::Plan>,
+    /// How the mirror captures ("fast", "monitor", ..., "audio").
+    source: String,
+}
+
+impl MoveSteps {
+    /// The id the new TV's media runs under (its Luch receiver's own id, else its row's).
+    async fn new_id(&self) -> String {
+        let s = self.luch.st.lock().await;
+        s.own
+            .iter()
+            .find(|(_, o)| o.row == self.to)
+            .map_or(self.to.clone(), |(id, _)| id.clone())
+    }
+}
+
+/// An error's words, without zbus's name for it.
+fn words_of(e: fdo::Error) -> String {
+    match e {
+        fdo::Error::Failed(w)
+        | fdo::Error::InvalidArgs(w)
+        | fdo::Error::NotSupported(w)
+        | fdo::Error::AccessDenied(w) => w,
+        e => e.to_string(),
+    }
+}
+
+impl moving::Steps for MoveSteps {
+    async fn start_new(&self) -> Result<bool, String> {
+        match (&self.own, &self.plan) {
+            (Some(own), Some(plan)) => {
+                let options = moving::options(&own.options, plan).to_string();
+                self.luch
+                    .cast_from(
+                        self.to.clone(),
+                        own.items.clone(),
+                        options,
+                        &self.conn,
+                        own.caller.clone(),
+                    )
+                    .await
+                    .map(|_| false)
+                    .map_err(words_of)
+            }
+            // A mirror runs as a second session while the first goes on: up once Mirror returns.
+            _ => self
+                .luch
+                .mirror_sized(self.to.clone(), self.source.clone(), 0, 0, &self.conn)
+                .await
+                .map(|_| true)
+                .map_err(words_of),
+        }
+    }
+
+    async fn stop_new(&self) {
+        let r = match self.own {
+            Some(_) => {
+                let id = self.new_id().await;
+                self.luch.stop_cast(id, &self.conn).await
+            }
+            None => self.luch.stop_mirror(self.to.clone()).await,
+        };
+        if let Err(e) = r {
+            eprintln!("[luchd] move: the new TV not stopped: {e}");
+        }
+    }
+
+    async fn stop_old(&self) {
+        let r = match self.own {
+            Some(_) => self.luch.stop_cast(self.on.clone(), &self.conn).await,
+            None => self.luch.stop_mirror(self.from.clone()).await,
+        };
+        if let Err(e) = r {
+            eprintln!("[luchd] move: the old TV not stopped: {e}");
+        }
+    }
+
+    async fn track(&self, cmd: Value) {
+        let id = self.new_id().await;
+        if let Err(e) = self.luch.media_cmd(id, cmd.to_string()).await {
+            eprintln!("[luchd] move: track {cmd} not asked: {e}");
+        }
+    }
+
+    async fn say(&self, words: &str, moved: bool) {
+        eprintln!("[luchd] {words}");
+        note(&self.conn, "Luch", words, 0).await;
+        if let Ok(e) = SignalEmitter::new(&self.conn, p::DBUS_PATH) {
+            let _ = Luch::show_moved(&e, &self.from, &self.to, moved, words).await;
+        }
+    }
 }
 
 async fn changed(conn: &Connection) {
@@ -4982,9 +5240,15 @@ async fn follow_players(st: Shared, conn: Connection) {
 }
 
 async fn media_changed(conn: &Connection, id: &str, state: &Value) {
+    let was = moving::plays(id);
+    moving::told(id, state);
     tray::changed();
     if let Ok(e) = SignalEmitter::new(conn, p::DBUS_PATH) {
         let _ = Luch::media_state_changed(&e, id, &state.to_string()).await;
+    }
+    // A show that ended takes its "Move to" with it (Devices).
+    if was && moving::over(state) {
+        changed(conn).await;
     }
 }
 

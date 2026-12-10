@@ -60,7 +60,8 @@ pub struct Tv {
     pub content: String,
     pub state: &'static str,
     pub idle_reason: Option<&'static str>,
-    pos: f64,
+    /// Where it is in the video, as of `since`.
+    pub pos: f64,
     since: Option<Instant>,
     pub rate: f64,
     pub dur: f64,
