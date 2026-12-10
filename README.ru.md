@@ -1,424 +1,174 @@
-<p align="center"><img src="assets/luch.svg" width="128" alt="Luch"></p>
+<p align="center">
+  <img src="https://raw.githubusercontent.com/Luch-stream/luch-linux/main/assets/luch.png" width="128" height="128" alt="Луч">
+</p>
 
-# Луч — передатчик для Linux
+<h1 align="center">Луч для Linux</h1>
 
-[English version](README.md) · Приёмник: [luch-android](https://github.com/Toxblh/luch-android) · Отправитель для Windows: [luch-win](https://github.com/Luch-stream/luch-win) · macOS и iOS: [luch-mac](https://github.com/Luch-stream/luch-mac)
+<p align="center">
+  <b>Что угодно на любой экран.</b><br>
+  Рабочий стол Linux на телевизоре или проекторе, так же быстро, как игровой стриминг.
+</p>
 
-Луч транслирует рабочий стол Linux на Android TV или проектор с задержкой как у стриминга игр, а
-не как у обычной трансляции экрана. Это маленькая, встроенная в систему версия идеи
-Sunshine/Moonlight: служба находит приёмники в локальной сети, доступна по D-Bus и передаёт экран
-и звук за несколько миллисекунд.
+<p align="center"><a href="README.md">English</a> · <b>Русский</b></p>
 
-**Кнопка *На ТВ* у каждого видео на сайтах:** расширение Луча для Chrome, Edge, Brave и других браузеров на Chromium (сам Луч тоже должен быть установлен).
+<p align="center">
+  <a href="https://github.com/Luch-stream/luch-linux/releases/latest"><img src="https://img.shields.io/github/v/release/Luch-stream/luch-linux?style=flat-square&label=release" alt="Latest release"></a>
+  <a href="https://github.com/Luch-stream/luch-linux/releases"><img src="https://img.shields.io/github/downloads/Luch-stream/luch-linux/total?style=flat-square&label=downloads" alt="Downloads"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square" alt="License: GPL-3.0"></a>
+  <a href="https://github.com/Luch-stream/luch-linux/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Luch-stream/luch-linux/ci.yml?branch=main&style=flat-square&label=CI" alt="CI"></a>
+</p>
 
-<a href="https://chromewebstore.google.com/detail/luch-%E2%80%94-send-videos-to-a-t/ekjbcgaelnobmdedabnbedpflgphhdfk"><img src="https://img.shields.io/chrome-web-store/v/ekjbcgaelnobmdedabnbedpflgphhdfk?style=for-the-badge&logo=googlechrome&logoColor=white&label=Add%20to%20Chrome&color=4285F4" height="28" alt="Луч для Chrome: видео со страницы на ТВ (Chrome Web Store)"></a>
+<p align="center">
+  <a href="https://github.com/Luch-stream/luch-android"><img src="https://img.shields.io/badge/Android-555?style=flat-square&logo=android&logoColor=white" alt="Android"></a>
+  <a href="https://github.com/Luch-stream/luch-win"><img src="https://img.shields.io/badge/Windows-555?style=flat-square&logo=data:image/svg%2Bxml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI%2BPHBhdGggZmlsbD0iI2ZmZiIgZD0iTTEgMWgxMC41djEwLjVIMXpNMTIuNSAxSDIzdjEwLjVIMTIuNXpNMSAxMi41aDEwLjVWMjNIMXpNMTIuNSAxMi41SDIzVjIzSDEyLjV6Ii8%2BPC9zdmc%2B&logoColor=white" alt="Windows"></a>
+  <a href="https://github.com/Luch-stream/luch-mac"><img src="https://img.shields.io/badge/macOS-555?style=flat-square&logo=apple&logoColor=white" alt="macOS"></a>
+  <img src="https://img.shields.io/badge/Linux-FF9F43?style=flat-square&logo=linux&logoColor=white" alt="Linux (this repository)">
+  <a href="https://github.com/Luch-stream/luch-deck"><img src="https://img.shields.io/badge/Steam%20Deck-555?style=flat-square&logo=steamdeck&logoColor=white" alt="Steam Deck"></a>
+  <a href="https://github.com/Luch-stream/luch-obs"><img src="https://img.shields.io/badge/OBS-555?style=flat-square&logo=obsstudio&logoColor=white" alt="OBS"></a>
+  <a href="https://github.com/Luch-stream/luch-linux/tree/main/browser-extension"><img src="https://img.shields.io/badge/Browser%20extension-555?style=flat-square&logo=googlechrome&logoColor=white" alt="Browser extension"></a>
+  <a href="https://luch-stream.github.io/"><img src="https://img.shields.io/badge/Docs-555?style=flat-square&logo=readthedocs&logoColor=white" alt="Docs"></a>
+</p>
 
-## Установка
+## Скачать
 
-1. Откройте терминал, вставьте эту строку и нажмите Enter. Она один раз спросит пароль.
+<p align="center">
+  <a href="https://github.com/Luch-stream/luch-linux/releases/latest"><img src="https://img.shields.io/badge/%D0%A1%D0%BA%D0%B0%D1%87%D0%B0%D1%82%D1%8C%20%D0%B4%D0%BB%D1%8F%20Linux-ff9a3c?style=for-the-badge&logo=linux&logoColor=white" alt="Скачать для Linux"></a>
+  <a href="https://github.com/Luch-stream/luch-android/releases/latest"><img src="https://img.shields.io/badge/%D0%9F%D1%80%D0%B8%D1%91%D0%BC%D0%BD%D0%B8%D0%BA%20%D0%B4%D0%BB%D1%8F%20Android%20TV-3DDC84?style=for-the-badge&logo=android&logoColor=white" alt="Приёмник для Android TV"></a>
+</p>
 
-   ```sh
-   curl -fsSL https://github.com/Luch-stream/luch-linux/releases/latest/download/install.sh | sh
-   ```
-
-2. Откройте **Луч** на телевизоре, затем **Luch** в меню приложений этого компьютера, и выберите телевизор.
-
-Лучу всё равно, какой у вас Linux и рабочий стол: одно и то же окно (приёмники, показ экрана, настройки; английский,
-украинский, русский), значок в трее (что показывается, телевизоры, «Открыть Luch») и `luchctl` в терминале работают
-везде. Луч в собственных местах рабочего стола ставится по вашему выбору, в окне: **Настройки → Встраивание в рабочий
-стол** (ниже): меню в правом верхнем углу GNOME, виджет KDE Plasma, плитка Phosh, «Показать на ТВ» в «Файлах» GNOME и
-Dolphin.
-
-<img src="docs/img/menu.ru.png" width="420" alt="Меню в правом верхнем углу: Луч, в нём «Телевизор в гостиной» и «Проектор в спальне»">
-
-На телевизор Луч ставится из [luch-android](https://github.com/Toxblh/luch-android). Когда выйдет новая версия, окно и
-меню скажут **Обновить до …**: одно нажатие, показ оно не прервёт. Steam Deck: ярлык **Установить Луч** с сайта, с панелью для игрового режима (см. [Steam Deck](#steam-deck)). Пароль нужен
-для того, что может сделать только система: поставить недостающие пакеты, разрешить быстрому режиму читать экран,
-включить поиск устройств в сети и пропустить ТВ через файрвол; если отказаться, Луч всё равно установится, только без
-быстрого режима.
-
-Замер: ноутбук на Intel Arrow Lake → проектор XGIMI MoGo 4 Laser по Wi‑Fi, весь экран, режим `fast`:
-
-| захват + кодирование (передатчик) | сеть (в одну сторону) | декодирование (приёмник) | **итого, без дисплея** |
-|---|---|---|---|
-| ≈ 5.5 мс | ≈ 2 мс | ≈ 5.5 мс (HEVC) | **≈ 13 мс** |
-
-## Что в репозитории
-
-| Часть | Что делает |
-|-------|------------|
-| `luchd` | Пользовательская служба. Находит приёмники (`_luch._tcp` через Avahi), объявляет этот компьютер (`_luchsrc._tcp`), держит каналы управления, захватывает и передаёт, отдаёт D-Bus API `dev.luch.Luch1`. |
-| `luch-kms` | Маленький помощник для режима с минимальной задержкой: читает буфер экрана прямо из KMS, переводит в NV12 шейдерами EGL, кодирует через VA-API или программно в H.264. Единственная часть, которой нужно право (`CAP_SYS_ADMIN`). |
-| `luchctl` | Командная строка и интерактивный экран в терминале. |
-| `luch-gui` | Окно для любого рабочего стола: приёмники, показ экрана, настройки. Ещё один клиент D-Bus API. |
-| `luch-recv` | Наоборот: этот компьютер как приёмник. Экран другого отправителя (телефона, Mac, другого `luchd`) в окне, со звуком; сопрягается по коду, как телевизор ([luch-recv/README.md](luch-recv/README.md)). |
-| `luch-latency` | Лаборатория задержки: тестовая картинка и анализ видео обоих экранов с телефона на 240 fps ([docs/latency-lab.md](docs/latency-lab.md)). |
-| `luch-integrations` | Луч в рабочих столах: находит GNOME Shell, KDE Plasma, Phosh, «Файлы» GNOME и Dolphin, ставит их часть для одного человека из собственных копий Луча, обновляет её и не трогает то, что поставил системный пакет. |
-| `gnome-extension/` | Переключатель «Луч» в быстрых настройках GNOME Shell. |
-| `packaging/plasmoid/` | Виджет KDE Plasma. |
-| `phosh-plugin/` | Тот же переключатель в быстрых настройках Phosh (телефоны: PinePhone, Librem 5, postmarketOS, ALT Mobile). |
-| `docs/dbus.ru.md` | Описание D-Bus API. |
-
-![luchctl: приёмники и задержка в реальном времени](docs/img/luchctl.png)
-
-## Режимы трансляции
-
-| Режим | Как | Задержка на передатчике |
-|-------|-----|-------------------------|
-| `fast` | весь основной монитор из scanout KMS, с курсором, EGL → NV12 → VA-API (AV1, HEVC или H.264) или программный H.264 | ≈ 5–6 мс с VA-API |
-| `monitor` | портал трансляции экрана (PipeWire, DMA-BUF, без копирования) | ≈ 15–25 мс |
-| `window` | одно окно через портал | как у `monitor` |
-| `virtual` | расширение рабочего стола: GNOME создаёт монитор с разрешением приёмника справа | как у `monitor` |
-
-**Кодеки.** Картинка идёт в AV1, если он аппаратный на обоих концах и приёмник декодирует его не медленнее
-остальных (по своему замеру: в пределах 1 мс и без худших рывков), иначе в HEVC, иначе в H.264: AV1 несёт ту же
-картинку в меньшем объёме. Что умеет кодировать видеокарта, luchd узнаёт, один раз открыв каждый кодировщик: AV1 есть
-на Intel Arc и Core Ultra (Meteor Lake и новее) с `iHD` и на AMD RDNA 3 и новее с `radeonsi`, через `av1_vaapi` из
-FFmpeg. `fast` кодирует все три, режимы через портал — AV1 и H.264. Если VA-API недоступен, `fast` автоматически
-использует программный H.264 через `libx264` или `libopenh264`. В группе картинка идёт в лучшем кодеке, который хорошо
-декодируют все показывающие её ТВ. `SetCodec`
-(D-Bus) задаёт кодек для приёмника вручную.
-
-Звук (Opus, кадры по 5 мс) во всех режимах берётся с основного устройства вывода. Любой браузер с
-WebCodecs (подойдёт и браузер телевизора) — тоже приёмник: откройте адрес `WebUrl`, который раздаёт
-luchd по HTTPS (см. `docs/dbus.ru.md`), примите локальный сертификат и нажмите «Смотреть» — удобно там,
-куда не поставить Android-приёмник. Возможность довериться сертификату зависит от браузера ТВ.
-Видео, звук и фото можно
-и *отправить* (cast): приёмник играет их сам, в их собственном качестве, как Chromecast (см. **Использование**).
-Телевизор с Google Cast без приложения Луча тоже повторяет экран, как вкладка Chrome (Cast Streaming, около 100 мс
-плюс задержка самого ТВ; `luchctl delay` пробует меньше).
-ТВ и адаптеры с Miracast тоже показывают экран (`docs/miracast.md`): по Wi-Fi Direct, как это делает большинство ТВ
-(Samsung, LG; находятся через `luchctl find miracast`, в первый раз ТВ спросит «Разрешить?»), или по сети (MS-MICE:
-«Беспроводной дисплей» Windows, некоторые ТВ и адаптеры).
-Колонки и телевизоры AirPlay, Apple TV и Mac тоже в списке и играют звук этого компьютера
-(`luchctl mirror <r> audio`), по одной или несколько в такт; Apple TV и телевизоры с AirPlay 2 (LG, Samsung, Sony,
-Vizio) ещё и показывают этот экран (`luchctl mirror <r>`) и играют отправленные видео и ссылки; про устройства, которым
-для повтора экрана нужен FairPlay Apple, luchd так и скажет (`docs/airplay.md`).
-В планах: режим презентации с экраном докладчика.
-
-## Как это устроено
-
-```
-scanout KMS ─▶ luch-kms ─(EGL: масштаб + RGB→NV12)─▶ VA-API или libx264/libopenh264 ────────┐
-портал/PipeWire ─▶ vapostproc ─▶ DMA-BUF ─▶ av1/h264_vaapi ─────────────────────────────────┤
-монитор PulseAudio/PipeWire ─▶ Opus 5 мс ───────────────────────────────────────────────────┤
-                                                                                            ▼
-                    luchd: UDP-шарды (заголовок 24 байта), отправка прямо из потока кодировщика
-                    управление: TCP, JSON-строки (hello/welcome, start/ready, keyframe, stats)
-```
-
-Приёмы для низкой задержки взяты у Sunshine, Moonlight и ALVR: без копий кадра на аппаратном пути,
-`async_depth=1`, без B-кадров, один опорный кадр, бесконечный GOP и IDR по запросу, VBV на один
-кадр, самый быстрый пресет кодировщика, пакеты уходят сразу, как кодировщик их отдал. Сокеты
-привязаны к интерфейсу локальной сети, поэтому VPN с полным туннелем поток не перехватит.
-
-Кодер, который открылся при проверке, может всё же отказать при начале показа (на настоящем размере, с буферами
-vapostproc, в luch-kms, на первых кадрах). Тогда показ начинается заново со следующей ступени: сначала выбранный
-кодек, потом другие кодеки видеокарты, которые приёмник показывает (AV1, HEVC, H.264), и только когда отказали все
-они, H.264 на процессоре. Приёмник получает новый `start` в этом кодеке, как при новом размере; отказ пишется в лог,
-отправляется в отчёт и до перезапуска luchd больше не пробуется.
-
-## Требования
-
-- Linux с Mesa EGL и аппаратным кодировщиком VA-API (проверено на Intel iHD; AMD radeonsi должен работать) либо программным `libx264` или `libopenh264` для режима `fast`.
-- GNOME или KDE Plasma на Wayland для режимов через портал (Plasma проверена на рабочем столе Steam Deck); `fast` работает
-  с любым композитором, который выводит изображение через KMS.
-- `avahi-daemon`, PipeWire (с сервером Pulse), GStreamer ≥ 1.24 с плагинами `va`, `pipewire`,
-  `pulse` и `opus`, библиотеки FFmpeg ≥ 6.1.
-- Rust ≥ 1.96 для сборки.
-
-Зависимости для сборки:
+Откройте терминал, вставьте эту строку и нажмите Enter. Пароль спросят один раз.
 
 ```sh
-# Ubuntu / Debian
-sudo apt install build-essential pkg-config libavformat-dev libavcodec-dev libswscale-dev libswresample-dev libavutil-dev libva-dev libdrm-dev \
-  libegl-dev libgles-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
-# Fedora
-sudo dnf install gcc pkgconf-pkg-config ffmpeg-free-devel libva-devel libdrm-devel mesa-libEGL-devel \
-  mesa-libGLES-devel gstreamer1-devel gstreamer1-plugins-base-devel
-# Arch
-sudo pacman -S base-devel ffmpeg libva libdrm mesa gstreamer gst-plugins-base
-# ALT Linux
-sudo apt-get install libavformat-devel libavcodec-devel libswscale-devel libswresample-devel libavutil-devel libva-devel libdrm-devel libglvnd-devel \
-  gstreamer1.0-devel gst-plugins1.0-devel
+curl -fsSL https://github.com/Luch-stream/luch-linux/releases/latest/download/install.sh | sh
 ```
 
-Плагины для работы (названия пакетов отличаются): `gst-plugins-bad` (va), `gst-plugin-pipewire`,
-`gst-plugins-good` (pulse), `gst-plugins-base` (opus).
+Потом откройте **Luch** на ТВ, затем **Luch** в меню приложений этого компьютера и выберите ТВ.
+При такой установке Луч обновляется сам и никогда не прерывает показ. Любой Linux, любое окружение рабочего стола.
+Подробнее: [docs/install.md](docs/install.md).
 
-## Сборка из исходников
+### Ещё в этом репозитории
 
-```sh
-git clone https://github.com/Luch-stream/luch-linux && cd luch-linux
-./install.sh
-```
+<p>
+  <img src="https://raw.githubusercontent.com/Luch-stream/luch-linux/main/assets/transports/png/way-browser-48.png" width="24" height="24" alt="">
+  <b>Расширение для браузера.</b> Кнопка <i>На ТВ</i> у любого видео в интернете, а пульт ТВ управляет плеером на странице.
+  Луч на этом компьютере тоже нужен.
+</p>
+<p>
+  <a href="https://chromewebstore.google.com/detail/luch-%E2%80%94-send-videos-to-a-t/ekjbcgaelnobmdedabnbedpflgphhdfk"><img src="https://img.shields.io/badge/%D0%94%D0%BE%D0%B1%D0%B0%D0%B2%D0%B8%D1%82%D1%8C%20%D0%B2-Chrome-4285F4?style=for-the-badge&logo=googlechrome&logoColor=white" alt="Добавить в Chrome"></a>
+  <a href="https://addons.mozilla.org/firefox/addon/luch-send-videos-to-a-tv/"><img src="https://img.shields.io/badge/%D0%94%D0%BE%D0%B1%D0%B0%D0%B2%D0%B8%D1%82%D1%8C%20%D0%B2-Firefox-FF7139?style=for-the-badge&logo=firefoxbrowser&logoColor=white" alt="Добавить в Firefox"></a>
+</p>
 
-В копии репозитория `install.sh` собирает и ставит `luchd`, `luchctl`, `luch-kms`, `luch-recv` и `luch-gui` в `~/.cargo/bin`, выдаёт
-право `CAP_SYS_ADMIN` копии `luch-kms`, принадлежащей root (спросит sudo), ставит и запускает пользовательскую службу
-`luchd`, добавляет окно в меню приложений и кладёт части рабочих столов в `~/.local/share/luch/integrations`, чтобы
-окно их ставило (встраивание в рабочий стол, ниже).
+<p>
+  <img src="https://img.shields.io/badge/-4A86CF?style=flat-square&logo=gnome&logoColor=white" alt="">
+  <b>Расширение GNOME Shell.</b> Луч в меню быстрых настроек в правом верхнем углу: одно нажатие, и экран уже на ТВ.
+  Поставьте его из окна Луча, <b>Настройки → Встраивание в рабочий стол</b>, или возьмите из релиза.
+</p>
+<p>
+  <a href="https://github.com/Luch-stream/luch-linux/releases/latest/download/luch@toxblh.github.io.shell-extension.zip"><img src="https://img.shields.io/badge/%D0%A0%D0%B0%D1%81%D1%88%D0%B8%D1%80%D0%B5%D0%BD%D0%B8%D0%B5%20GNOME-4A86CF?style=for-the-badge&logo=gnome&logoColor=white" alt="Расширение GNOME (zip)"></a>
+</p>
 
-Вручную:
+<p>
+  <img src="https://img.shields.io/badge/-1D99F3?style=flat-square&logo=kde&logoColor=white" alt="">
+  <b>Виджет KDE Plasma.</b> Телевизоры и то, что на них показано, в системном трее или на панели.
+  Поставьте его из окна Луча или возьмите из релиза.
+</p>
+<p>
+  <a href="https://github.com/Luch-stream/luch-linux/releases/latest/download/luch-kde-plasmoid.plasmoid"><img src="https://img.shields.io/badge/%D0%92%D0%B8%D0%B4%D0%B6%D0%B5%D1%82%20Plasma-1D99F3?style=for-the-badge&logo=kde&logoColor=white" alt="Виджет KDE Plasma (.plasmoid)"></a>
+</p>
 
-```sh
-cargo install --path luchd && cargo install --path luchctl && cargo install --path luch-kms
-sudo install -D -o root -g root -m 0755 ~/.cargo/bin/luch-kms /usr/local/libexec/luch/luch-kms  # повторять после
-sudo setcap cap_sys_admin+ep /usr/local/libexec/luch/luch-kms                                # каждой сборки luch-kms
-install -Dm644 contrib/luchd.service ~/.config/systemd/user/luchd.service
-printf '[Service]\nEnvironment=LUCH_KMS=/usr/local/libexec/luch/luch-kms\n' >>~/.config/systemd/user/luchd.service
-systemctl --user daemon-reload && systemctl --user enable --now luchd
-make install-integrations DESTDIR= PREFIX=$HOME/.local   # части рабочих столов, чтобы их ставило окно
-```
+<p>
+  <img src="https://raw.githubusercontent.com/Luch-stream/luch-linux/main/assets/transports/png/badge-mirror-48.png" width="24" height="24" alt="">
+  <b>Плитка Phosh.</b> Для телефонов и планшетов на Linux (PinePhone, Librem 5, postmarketOS, ALT Mobile).
+  Поставьте пакет <code>luch-phosh</code> из ALT или соберите <code>phosh-plugin/</code> через meson
+  (<a href="docs/usage.md">docs/usage.md</a>, раздел Phosh).
+</p>
 
-Зачем `CAP_SYS_ADMIN`: ядро отдаёт дескрипторы чужих буферов экрана только привилегированным
-процессам (захвату KMS у Sunshine нужно то же самое). Право получает только крошечный бинарник
-`luch-kms`, а `luchd` работает без привилегий. Без этого права используйте режимы через портал. Право ставится только
-на копию, которая принадлежит root и лежит в папке root (`/usr/local/libexec/luch`, или `/var/lib/luch-kms`, где `/usr`
-только для чтения): никогда не делайте `setcap` для `luch-kms` в домашней папке. Владелец файла может переписать его на
-месте (через общее отображение в память), а ядро сохранит право, так что на вашей копии `CAP_SYS_ADMIN` получила бы
-любая программа, запущенная от вас. Луч до 0.6.2 включительно делал именно так; его следующее обновление переносит право на копию
-root (меню один раз спросит пароль). Копия root делается из вашей такой, какая она в момент ввода пароля
-(install.sh, обновление или «Разрешить быстрый режим снова»): только из обычного вашего файла (не ссылки) и только в одну
-из этих двух папок, поэтому вводите пароль только для Луча, который поставили сами.
+<p>
+  <img src="https://raw.githubusercontent.com/Luch-stream/luch-linux/main/assets/transports/png/badge-fast-48.png" width="24" height="24" alt="">
+  <b>luch-kms.</b> Маленький помощник для быстрого режима: читает экран прямо из ядра.
+  Установка одной строкой ставит и его, пароль спрашивают как раз для этого. Зачем он нужен: <a href="docs/building.md">docs/building.md</a>.
+</p>
 
-## Использование
+### Steam Deck
 
-Поставьте и откройте **Луч** на приёмнике (см. [luch-android](https://github.com/Toxblh/luch-android)).
-Он сам появится в сети.
+<p>
+  <a href="https://github.com/Luch-stream/luch-deck"><img src="https://img.shields.io/badge/%D0%9B%D1%83%D1%87%20%D0%B4%D0%BB%D1%8F%20Steam%20Deck-1A9FFF?style=for-the-badge&logo=steamdeck&logoColor=white" alt="Луч для Steam Deck"></a>
+</p>
 
-**Сопряжение.** При первом подключении компьютера к ТВ телевизор показывает в углу экрана шестизначный код (если
-что-то играет, сначала спрашивает «Разрешить?»); введите его в окне GNOME или в терминале (`luchctl pair`, его же
-спросит любая команда, которая подключается). После этого они знают друг друга: канал управления идёт по TLS с
-закреплёнными сертификатами, картинка и звук шифруются, больше ничего не спрашивается. `luchctl forget <тв>` —
-сопрячь заново; приёмник с другим сертификатом под id сопряжённого ТВ отвергается.
+У Deck свой установщик, с панелью для игрового режима: [luch-deck](https://github.com/Luch-stream/luch-deck).
+Строка выше на Deck тоже работает, только без панели ([docs/install.md](docs/install.md#steam-deck)).
 
-**GNOME:** быстрые настройки → **Луч**. Нажатие — весь экран в режиме `fast` на последний или
-единственный приёмник; стрелка открывает список со всеми режимами. Во время трансляции на
-переключателе видна оценка задержки, а список начинается с **Остановить показ на …**; «Не беспокоить», формат звука
-(авто, Opus или PCM без сжатия) и адрес веб-приёмника — в разделе **Ещё**. Если что-то не вышло, уведомление говорит простыми словами, что делать (`plain.js`).
-**Показать на нескольких ТВ…** (когда приёмников два и больше) предлагает «Этот экран на всех ТВ», «Музыка во всех
-комнатах» и «Экран здесь, звук там», все ТВ уже отмечены, колонки AirPlay тоже (они играют звук в такт, ведёт
-приёмник Луча); пока идёт показ, его пункт перечисляет ТВ с «Убрать …»,
-говорит, насколько они отстают от экрана, и даёт «Добавить …» для остальных (и `luchctl group add|remove`).
-«Этот компьютер играет в такт» (включено по умолчанию, `luchctl in-step on|off`) играет звук этого компьютера так же
-поздно, как ТВ, а не раньше них; ждать может только звук, картинка на этом экране — источник (docs/dbus.ru.md,
-`LocalInStep`). На телевизоре кнопка OK на пульте показывает оверлей со статистикой.
+## Что умеет
 
-**Phosh** (телефоны и планшеты, Phosh 0.43 и новее): пакет `luch-phosh` в ALT (встраивание в рабочий стол в окне
-просит систему поставить его через PackageKit и включает плитку) или из исходников:
-`meson setup build phosh-plugin && meson compile -C build && sudo meson install -C build` (нужны GTK 3, json-glib,
-meson; Rust не нужен). Phosh берёт плагины только из своей папки (`<libdir>/phosh/plugins`), поэтому для одного
-человека плитку не поставить. Затем включите его в *Мобильных настройках → Быстрые настройки* (`phosh-mobile-settings`) или командой
-`gsettings set sm.puri.phosh.plugins quick-settings "['luch-quick-setting']"` (с Phosh 0.59:
-`mobi.phosh.shell.plugins`; плитки, что там уже есть, оставьте в списке). Плитка **Луч** включена, пока идёт показ, под
-ней имя ТВ; нажатие останавливает показ или показывает экран на ТВ, на который показывали последним (иначе на первый
-приёмник Луча, иначе на первый ТВ, умеющий повтор экрана), первым способом, которым телефон может снять экран;
-стрелка или долгое нажатие открывают список ТВ с кнопками **Показать**, **Звук сюда** или **Остановить** и
-**Открыть Луч** для остального. ТВ, который просит код, открывает окно Луча, чтобы его ввести. Если luchd не запущен,
-нажатие его запускает. На экране блокировки плитка только останавливает показ. Плитка Phosh и плитка GNOME решают одинаково: обе проверяются по
-`phosh-plugin/tests/tile-cases.json`.
+**🖥️ Откуда показывать**
+- Весь экран, один монитор, одно окно или новый монитор, который расширяет рабочий стол (GNOME).
+- Видео из интернета: кнопка *На ТВ* из расширения для браузера (Chrome, Edge, Brave, Firefox и другие).
+- Фото, видео, музыку, PDF и презентации прямо из «Файлов» GNOME или Dolphin: *Показать на ТВ*.
+- Доклад: слайды чётко на ТВ, а здесь вид докладчика с заметками и таймером.
+- И наоборот: экран другого компьютера или телефона в окне на этом.
 
-**Терминал:**
+**📺 Где показывать**
+- Android TV и проекторы с Лучом.
+- ТВ без Луча: Chromecast и Google TV, смарт-ТВ с DLNA, ТВ и адаптеры с Miracast.
+- Apple TV и телевизоры с AirPlay 2, а для звука ещё и колонки с AirPlay.
+- Несколько ТВ сразу: один экран везде, музыка во всех комнатах, или экран здесь, а звук там.
+- Любой браузер с WebCodecs, где приложение не поставить.
 
-```sh
-luchctl                                   # интерактивно: список, f<N> fast, m<N> экран, w<N> окно, e<N> расширить, s<N> стоп
-luchctl list
-luchctl refresh                           # немедленная сверка; результаты приходят в TUI/watch
-luchctl find                              # mDNS не доходит: все адреса сети, Bluetooth, звук ТВ, его QR-код
-luchctl add 192.168.1.20                  # приёмник по адресу или QR-ссылке
-luchctl direct "Living room TV"           # общей сети нет: войти в Wi-Fi самого ТВ (с разрешения на ТВ), потом назад
-luchctl wifi-direct                       # может ли этот компьютер достать ТВ с Miracast по Wi-Fi Direct, и если нет, почему
-luchctl find miracast                     # ТВ с Miracast по Wi-Fi Direct (на ТВ должен быть открыт «Screen Mirroring»)
-luchctl mirror                            # режим fast; имя приёмника можно не указывать, если он один
-luchctl mirror "XGIMI MoGo 4 Laser" window # или monitor | window | virtual
-luchctl stats                             # задержка, fps, битрейт в реальном времени
-luchctl delay "Living room TV" 60         # ТВ с Cast (без Луча): его задержка показа, мс (по умолчанию 100)
-luchctl stop
-luchctl info                              # Android приёмника и что на нём работает хуже
-luchctl audio sync                        # звук: auto | on | off | sync (для каждого приёмника, запоминается)
-luchctl audio format pcm                  # звук без сжатия (или opus | auto); `audio format pcm <r>` — одному приёмнику
-luchctl reports                           # отчёты о сбоях, которые передали приёмники
-luchctl report 1 open                     # оформить отчёт как issue (или: report 1, report 1 dismiss)
-luchctl report "HEVC дёргается"           # о проблеме: один файл в «Загрузках» со всеми логами, чтобы передать
-luchctl report --send "HEVC дёргается"    # то же и отправить разработчикам (без аккаунта): скажет номер отчёта
-luchctl known                             # все приёмники, с которыми luchd работал: включены ли и как их будить
-luchctl wake                              # включить приёмник из режима ожидания и дождаться его
-luchctl wake "XGIMI MoGo 4 Laser" learn   # запомнить сигнал кнопки питания его пульта по Bluetooth (приёмник выключен)
-luchctl sleep                             # в режим ожидания, как кнопка питания (нужен Luch в спецвозможностях приёмника)
-luchctl cast film.mkv film.ru.srt         # приёмник играет файл сам, в его собственном качестве
-luchctl cast ~/Pictures/*.jpg             # фото: влево и вправо на пульте листают
-luchctl cast https://example.com/v.m3u8   # ссылку качает приёмник; с --relay — через этот компьютер
-luchctl media                             # что играет: позиция, скорость, дорожки, субтитры
-luchctl media pause                       # play | pause | toggle | seek 1:30 | skip -10 | rate 1.5 | audio a2 | sub s0 | sub off
-luchctl media watch                       # следить, в том числе за нажатиями на пульте ТВ
-luchctl latency on                        # лаборатория задержки: страница, которую снимают вместе с ТВ на 240 fps (docs/latency-lab.md)
-luchctl latency analyze clip.mov          # задержка от экрана до экрана по этому видео, отчёт для issue
-```
+**⚡ Быстро**
+- Около 13 мс от этого экрана до ТВ по Wi‑Fi, не считая самого дисплея.
+- AV1, HEVC или H.264 на видеокарте, смотря что лучше умеют обе стороны. Нет аппаратного кодировщика? Программный H.264.
+- Звук кадрами по 5 мс, вровень с картинкой.
 
-**Показ файлов (cast).** Отправленный файл не транслируется с экрана: приёмник играет оригинал и сам выбирает лучший
-вариант для своего экрана, поэтому 4K-файл на 4K-телевизоре идёт в 4K даже с ноутбука с экраном 1080p, а ноутбук
-можно закрыть (для ссылки) или занять другим. Пульт ТВ управляет воспроизведением (OK — пауза, влево/вправо —
-перемотка, вниз — скорость, дорожка и субтитры); luchctl и D-Bus видят то же состояние. Локальные файлы luchd раздаёт
-на TCP-порту 47810 только этому приёмнику; `--relay` пропускает через luchd и ссылку — для ссылок, которые открываются
-только с этого компьютера (рабочий VPN, сайт с вашим логином). Приёмник на Android играет MP4, MKV, WebM, MPEG-TS,
-HLS (и с фрагментированным MP4, и с отдельными звуковыми дорожками) и DASH (с Media3; старые приёмники — без DASH и
-без фрагментированного HLS). Куски DASH при пересылке тоже идут через luchd.
+**🎞️ Любые файлы**
+- ТВ сам играет исходный файл: 4K остаётся 4K, даже с ноутбука с экраном 1080p.
+- MP4, MKV, WebM, MPEG-TS, HLS и DASH, со звуковыми дорожками и субтитрами.
+- Ссылки тоже, а если открыть их может только этот компьютер, то через него.
 
-**Из файлового менеджера.** Правый клик по фото, видео, музыке, PDF или офисному файлу: *Show on Living room TV*
-(при нескольких приёмниках — *Show on TV* и их имена), а для PDF и презентации ещё *Present on …*, который открывает
-окно докладчика. Несколько фото — одно слайд-шоу. В GNOME Files меню показывает приёмники, которые видит luchd
-(пакет `nautilus-python`, затем `nautilus -q`; [contrib/file-managers/nautilus/luch.py](contrib/file-managers/nautilus/luch.py));
-в Dolphin *Show on TV with Luch* и *Present on TV with Luch…* спрашивают приёмник в диалоге; в остальных — *Открыть
-с помощью → Show on TV*. Все они запускают `luchctl --pick cast …` или `luchctl --pick present …`: без терминала
-luchctl спрашивает приёмник и код сопряжения и сообщает об ошибке через zenity или kdialog. Значок *Show on TV* в
-меню приложений сначала спрашивает файлы.
+**🎮 Управление**
+- Пульт ТВ ставит на паузу, перематывает и выбирает субтитры.
+- Планшет, клавиатура, мышь или геймпад у ТВ управляют этим компьютером, если вы разрешите.
+- ТВ можно включить отсюда, даже если в режиме сна он пропадает из сети.
+- Быстрые настройки, виджет Plasma, плитка Phosh, значок в трее, `luchctl` или своё приложение через D-Bus.
 
-**Из браузера.** Расширение из [browser-extension/](browser-extension/README.md) добавляет на каждое видео на сайте
-кнопку *На ТВ*, а поверх плеера страницы — управление тем, что играет на ТВ. Оно есть в каждом выпуске
-(файлы `luch-browser-extension-*`); luchd сам связывает его с собой при запуске (вручную — `luchctl browser install`).
+**🔒 Приватно**
+- ТВ с Лучом сопрягается один раз, по шестизначному коду. После этого картинка и звук идут зашифрованными.
+- Картинка и звук не покидают вашу сеть. Проверка обновлений ничего о вас не отправляет.
+- В отчётах о сбоях нет имён, файлов и адресов, и одна команда их выключает.
 
-**Звук на старых приёмниках.** Android 5 и 6 не дают сделать звук на приёмнике коротким: он отстаёт от картинки
-на свой аудиобуфер (`luchctl info` покажет, на сколько). Тогда `auto`, режим по умолчанию, придерживает картинку под
-звук (`sync`); `on` оставляет картинку быстрой, а звук отстаёт; `off` — только картинка. На Android 7 и новее `auto`
-играет звук сразу, с отставанием около 20 мс.
+## Скриншоты
 
-**Отчёты о сбоях.** Приёмник хранит короткие отчёты о своих падениях и ошибках (без логов, адресов и имён) и отдаёт
-их luchd. Тот складывает их в `~/.config/luch/reports` и показывает уведомление: по нажатию откроется заполненный
-issue в проекте приёмника. Никуда ничего не уходит, пока вы сами его не отправите.
+<p align="center">
+  <img src="docs/img/menu.ru.png" width="320" alt="Меню в правом верхнем углу GNOME: Луч с телевизором в гостиной и проектором в спальне">
+  <img src="browser-extension/store/screenshots/1-button-ru.png" width="480" alt="Кнопка расширения «На ТВ» у видео в интернете">
+</p>
+<p align="center">
+  <img src="docs/img/luchctl.png" width="800" alt="luchctl: приёмники и задержка в реальном времени">
+</p>
 
-**Отправка отчёта о проблеме.** Когда **Сообщить о проблеме…** собрал файл, **Отправить разработчикам** (или
-`luchctl report --send`) отправляет его без аккаунта в GlitchTip разработчиков и показывает номер (LUCH-…), который
-можно назвать в чате. Только по нажатию; кнопка есть лишь в сборке с адресом: `LUCH_REPORT_DSN=<DSN>` при сборке
-luchd или в его окружении (docs/dbus.md, `SendReport`).
+## Документация
 
-**Автоматические отчёты о падениях.** В сборке с этим адресом luchd, luchctl и luch-recv ещё и сами отправляют
-свои падения и сбои, которые обрывают сеанс (не запустился кодировщик, сломался декодер): что сломалось, где в коде,
-версию программы, ОС, её версию и архитектуру процессора, анонимный случайный id Луча на этом компьютере, а от luchd
-ещё рабочий стол, видеокарту, версии и последние строки лога. Никогда — файлы, имена пользователя, компьютера или ТВ,
-домашние каталоги и адреса (их вырезают и из строк лога); один и тот же сбой не чаще раза в час и не больше 30 в
-день.
-`luchctl reports auto off` выключает ([docs/crash-reports.md](docs/crash-reports.md)).
+Документация пока на английском, кроме описания D-Bus.
 
-**Включение приёмника.** luchd запоминает каждый приёмник, к которому подключался, и может включить выключенный
-(быстрые настройки: **Включить …**, или `luchctl wake`). Через интернет ничего не идёт; способов два, и luchd пробует
-все, что знает для этого приёмника:
+- [Установка, обновление, удаление](docs/install.md), в том числе на Steam Deck
+- [Как пользоваться](docs/usage.md): сопряжение с ТВ, GNOME, Phosh, терминал, трансляция файлов, презентации, файловый менеджер, браузер
+- [Режимы показа, кодеки, другие ТВ](docs/mirroring.md)
+- [Встраивание в рабочий стол](docs/desktop-integration.md) и значок в трее
+- [Как это устроено](docs/how-it-works.md): из чего состоит, конвейер, цифры
+- [Требования, сборка, пакеты](docs/building.md)
+- [Если что-то не работает](docs/troubleshooting.md)
+- Ещё: [D-Bus API](docs/dbus.ru.md) · [AirPlay](docs/airplay.md) · [Miracast](docs/miracast.md) · [Wi-Fi Direct](docs/wifi-direct.md) · [Другие ТВ](docs/other-tvs.md) · [Звук](docs/audio.md) · [Ввод](docs/input.md) · [Презентации](docs/presenting.md) · [Сеть](docs/network.md) · [Отчёты о сбоях](docs/crash-reports.md) · [Лаборатория задержки](docs/latency-lab.md) · [Расширение для браузера](browser-extension/README.md) · [luch-recv](luch-recv/README.md)
+- [English version](README.md)
+- Портал документации для всех платформ: **[luch-stream.github.io](https://luch-stream.github.io/)**
 
-- *Wake-on-LAN* — для телевизоров, которые остаются в сети в режиме ожидания (Sony «Удалённый запуск», TCL
-  «Сетевой режим ожидания», LG, Samsung): luchd запоминает MAC-адрес, пока телевизор включён. Эту настройку нужно
-  включить на самом телевизоре.
-- *Сигнал пульта по Bluetooth* — для проекторов и телевизоров, которые в режиме ожидания уходят из сети (XGIMI и
-  другие Google TV на MediaTek): выключите приёмник, запустите `luchctl wake <r> learn` и нажмите кнопку питания на
-  его пульте рядом с компьютером. Дальше luchd сам отправляет этот сигнал (через BlueZ; Bluetooth компьютера должен
-  быть включён и доставать до приёмника) так же, как пульт: рекламой HID-клавиатуры около 2 с. Значения можно
-  задать и вручную: `luchctl wake <r> mac <адрес>`,
-  `luchctl wake <r> ble <hex>`.
+## Участие и благодарности
 
-**Принимать на этом компьютере.** Этот компьютер может быть и приёмником: экран другого компьютера или телефона
-в окне, со звуком. Включите «Принимать на этом компьютере» в разделе «Ещё» меню (или `luchctl receive on`): это
-запускает `luch-recv` как пользовательскую службу `luch-recv.service`, сейчас и при каждом входе, и отправители
-видят этот компьютер как «<имя> · Luch». Когда отправитель подключается впервые, уведомление показывает
-шестизначный код, который нужно ввести на нём. Подробнее — в [luch-recv/README.md](luch-recv/README.md).
+Ошибки и идеи: [issues](https://github.com/Luch-stream/luch-linux/issues). Спасибо всем, кто помогал:
 
-**Свой интерфейс:** всё доступно на сессионной шине, см. [docs/dbus.ru.md](docs/dbus.ru.md) (в том числе `Info`,
-`SetAudio`/`GetAudio`, `Reports`, `ReportUrl`, `DismissReport`, `Report`, `SendReport`, `Known`, `Wake`,
-`LearnWake`, `SetWake`).
+<a href="https://github.com/Luch-stream/luch-linux/graphs/contributors"><img src="https://contrib.rocks/image?repo=Luch-stream/luch-linux" alt="Участники"></a>
 
-## Встраивание в рабочий стол
-
-Ничего из этого не обязательно; каждая часть предлагается в окне, **Настройки → Встраивание в рабочий стол**, только
-там, где есть её рабочий стол, с состоянием (установлено для вас, установлено системным пакетом, выключено, готово
-обновление) и кнопками **Установить**, **Обновить**, **Включить** или **Удалить**. `luchctl desktop` показывает то
-же, `luchctl desktop install plasma` ставит одну.
-
-| Что | Для одного человека ставится в | Системный пакет (ALT) |
-|---|---|---|
-| Меню GNOME Shell (быстрые настройки) | `~/.local/share/gnome-shell/extensions/luch@toxblh.github.io`, включается через `gnome-extensions enable` (на Wayland GNOME Shell загрузит его при следующем входе: окно об этом скажет) | `gnome-shell-extension-luch` |
-| Виджет KDE Plasma | `~/.local/share/plasma/plasmoids/toxblh.luch.panel` через `kpackagetool6`; он появляется в системном трее, а на панель ставится через «Добавить виджеты… → Луч» | `plasma-applet-luch` |
-| Плитка Phosh | только системный пакет: просим PackageKit, затем включаем в `mobi.phosh.shell.plugins` (`sm.puri.phosh.plugins` до Phosh 0.59) | `luch-phosh` |
-| «Показать на ТВ» в «Файлах» GNOME | `~/.local/share/nautilus-python/extensions/luch.py` (нужен `nautilus-python`) | `luch-nautilus` |
-| «Показать на ТВ» в Dolphin | `~/.local/share/kio/servicemenus` | `luch-dolphin` |
-
-Они ставятся без сети, из копий, которые Луч несёт с собой (`share/luch/integrations` рядом с его программами), и
-никогда поверх копии системного пакета («установлено системным пакетом»). Когда Луч обновляется, luchd при следующем
-запуске обновляет поставленные для вас копии, оставляя их включёнными или выключенными, как было.
-
-**Значок в трее** (StatusNotifierItem: KDE, Xfce, Cinnamon, MATE, Budgie, LXQt, панели Sway и Hyprland…) есть всегда:
-что показывается, с **Остановить**, телевизоры, на которые можно показать экран, **Открыть Luch**. «Значок в трее» в
-настройках, `luchctl tray on|off|auto` или `TrayIcon` по D-Bus; на `auto` (по умолчанию) он выключен там, где включено
-расширение GNOME или виджет KDE Луча, чтобы Луч не был на панели дважды, и в GNOME Shell, который показывает значки в
-трее только с расширением вроде AppIndicator.
-
-## Для сборщиков пакетов
-
-Луч собирается одним исходным пакетом, части которого не тянут друг за другом рабочие столы:
-
-| Пакет | Что в нём | Зависит от |
-|---|---|---|
-| `luch` | `luchd`, `luchctl`, `luch-kms`, `luch-recv`, `luch-gui`, пользовательские службы, `share/luch/integrations` | Avahi, PipeWire, плагины GStreamer; ничего от GNOME и KDE |
-| `gnome-shell-extension-luch` (noarch) | `share/gnome-shell/extensions/luch@toxblh.github.io` | `luch`, `gnome-shell` ≥ самой старой `shell-version` из его `metadata.json` |
-| `plasma-applet-luch` (noarch) | `share/plasma/plasmoids/toxblh.luch.panel` | `luch`, Plasma 6 |
-| `luch-nautilus` (noarch) | `share/nautilus-python/extensions/luch.py` | `luch`, `nautilus-python` |
-| `luch-dolphin` (noarch) | `share/kio/servicemenus/luch-*.desktop` | `luch` |
-| `luch-phosh` | `<libdir>/phosh/plugins/libphosh-plugin-luch-quick-setting.so` и `.plugin` | `luch`, `phosh` |
-
-Частям рабочих столов Rust не нужен: `make install-gnome-extension`, `install-plasmoid`, `install-nautilus`,
-`install-dolphin` и `install-phosh` (meson: GTK 3, json-glib) с `DESTDIR=` и `PREFIX=/usr` ставят каждую отдельно,
-`make install-integrations` — собственные копии Луча в `share/luch/integrations` (для основного пакета), `make
-check-integrations` проверяет их все. Своей схемы настроек и переводов у расширения пока нет; цель скомпилирует их,
-когда они появятся. [build-aux/altlinux/luch.spec.in](build-aux/altlinux/luch.spec.in) — спек ALT для всех них.
-
-До 0.7.0 пакет `luch` сам нёс меню файловых менеджеров. Пакет, который выносит их отдельно, может сохранить их тем, у
-кого они были: заменяя такой `luch`, его `%pre` пишет имена бывших там меню (`nautilus`, `dolphin`, по одному в
-строке) в `/var/lib/luch/menus-before-upgrade`, а luchd один раз ставит их каждому человеку при следующем входе, если
-файловый менеджер есть, а `luch-nautilus` или `luch-dolphin` их не принесли, и говорит об этом уведомлением.
-
-## Обновления
-
-Раз в день luchd спрашивает у GitHub, какой выпуск последний; ничего об этом компьютере в вопросе нет. Когда выходит
-новый, одно уведомление говорит об этом, в меню появляется **Обновить до …**, а `luchctl` пишет строку.
-
-<img src="docs/img/update.ru.png" width="420" alt="Меню Луча с пунктом «Обновить до 0.5.1»">
-
-Луч, поставленный одной строкой, обновляется сам: скачивает выпуск, сверяет SHA-256, ставит его туда же и
-перезапускается, когда на ТВ ничего не показывается, так что показ не прервётся. Если в обновлении новый помощник
-быстрого режима, меню ещё раз спросит пароль (`luchctl update now` в терминале делает то же). Луч из пакета ALT
-обновляется вместе с системой (на ALT Atomic — со следующим образом); собранный из исходников — `git pull &&
-./install.sh`. *Ещё → Проверять обновления* или `luchctl update off` выключают проверку. Удалить Луч:
-`sh ~/.local/share/luch/install.sh --uninstall` (настройки в `~/.config/luch` останутся).
-
-## Steam Deck
-
-У пользователя Steam Deck нет пароля, пока его не задать, а установке он нужен один раз: в режиме рабочего стола
-сначала наберите `passwd` в Konsole. Потом скачайте с сайта **Установить Луч** (ярлык) и откройте его. Он ставит
-Flatpak Луча, а после пароля — плагин для Decky Loader (и сам Decky Loader, если его нет), виджет Луча в трее и таймер,
-который возвращает плагин, если его убрало обновление SteamOS. Экран показывается из игрового режима (`···` → Decky →
-Луч) или из виджета в режиме рабочего стола; первый показ на ТВ — сопряжение (ТВ показывает код, его вводят в панели).
-Обновление Flatpak само приносит новую панель и помощник быстрого режима: таймер самовосстановления от root сам
-скачивает этот выпуск, сверяет SHA-256 и ставит их оттуда (root никогда не берёт файлы из вашего Flatpak: его может
-изменить любая программа, запущенная от вас). Что куда ставится: `luch-setup --list` и
-[luch-deck](https://github.com/Luch-stream/luch-deck) (плагин Decky, Flatpak и установка для Дека теперь там).
-
-Строка из раздела **Установка** на Деке тоже работает: тогда Луч ставится в домашнюю папку, без панели для игрового
-режима; ТВ выбирается в `luchctl` или через «Показать на ТВ» в Dolphin. В SteamOS есть всё, что ему нужно, кроме
-модуля VA для GStreamer, поэтому там показывается весь экран (`fast`), а режимы с одним окном — нет.
-
-## Если что-то не так
-
-- `luchctl list` пуст: приложение на приёмнике должно быть запущено, `avahi-daemon` активен, оба
-  устройства в одном сегменте сети (mDNS не проходит через маршрутизаторы). Если сеть изолирует устройства
-  (гостиницы, гостевой Wi-Fi), `luchctl direct` (или «Подключиться напрямую» в меню) просит ТВ по Bluetooth создать
-  свою сеть Wi-Fi Direct и подключается к ней на время показа; ноутбук на это время уходит из своей сети Wi-Fi
-  (Ethernet остаётся) и возвращается, когда сеанс закончится, или по `luchctl direct off`. Нужен NetworkManager.
-- ТВ с Miracast не находятся (`luchctl find miracast`): `luchctl wifi-direct` простыми словами скажет, чего не хватает
-  (драйвер без Wi-Fi Direct, iwd, D-Bus-политика wpa_supplicant, файрвол); список проверок в
-  [docs/wifi-direct.md](docs/wifi-direct.md). Показ на такой ТВ: `luchctl mirror <ТВ>` говорит каждый шаг (Asking the
-  TV…, Waiting for Allow on the TV, Connecting…); так — один ТВ за раз, а Wi-Fi ноутбука остаётся в своей сети, где
-  карта это умеет.
-- `fast` падает с «needs CAP_SYS_ADMIN»: «Разрешить быстрый режим снова» в меню, `luchctl update now` или повторная
-  установка с паролем (у нового `luch-kms` нет права, пока из него не сделана копия root).
-- Логи: `journalctl --user -u luchd -f`. `LUCH_PROBE=1` в окружении службы выводит задержку по этапам.
+Приёмы снижения задержки взяты из [Sunshine](https://github.com/LizardByte/Sunshine),
+[Moonlight](https://github.com/moonlight-stream) и [ALVR](https://github.com/alvr-org/ALVR).
 
 ## Лицензия
 
-GPL-3.0-or-later. Приёмы для низкой задержки — по мотивам [Sunshine](https://github.com/LizardByte/Sunshine),
-[Moonlight](https://github.com/moonlight-stream) и [ALVR](https://github.com/alvr-org/ALVR).
+[GPL-3.0-or-later](LICENSE).

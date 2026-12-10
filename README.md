@@ -9,18 +9,20 @@
   Your Linux desktop on a TV or projector, as fast as game streaming.
 </p>
 
+<p align="center"><b>English</b> · <a href="README.ru.md">Русский</a></p>
+
 <p align="center">
-  <a href="https://github.com/Luch-stream/luch-linux/releases/latest"><img src="https://img.shields.io/github/v/release/Luch-stream/luch-linux?style=flat-square&label=release&color=ff9a3c" alt="Latest release"></a>
-  <a href="https://github.com/Luch-stream/luch-linux/releases"><img src="https://img.shields.io/github/downloads/Luch-stream/luch-linux/total?style=flat-square&color=ff9a3c" alt="Downloads"></a>
+  <a href="https://github.com/Luch-stream/luch-linux/releases/latest"><img src="https://img.shields.io/github/v/release/Luch-stream/luch-linux?style=flat-square&label=release" alt="Latest release"></a>
+  <a href="https://github.com/Luch-stream/luch-linux/releases"><img src="https://img.shields.io/github/downloads/Luch-stream/luch-linux/total?style=flat-square&label=downloads" alt="Downloads"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square" alt="License: GPL-3.0"></a>
   <a href="https://github.com/Luch-stream/luch-linux/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Luch-stream/luch-linux/ci.yml?branch=main&style=flat-square&label=CI" alt="CI"></a>
 </p>
 
 <p align="center">
   <a href="https://github.com/Luch-stream/luch-android"><img src="https://img.shields.io/badge/Android-555?style=flat-square&logo=android&logoColor=white" alt="Android"></a>
-  <a href="https://github.com/Luch-stream/luch-win"><img src="https://img.shields.io/badge/Windows-555?style=flat-square&logo=windows&logoColor=white" alt="Windows"></a>
+  <a href="https://github.com/Luch-stream/luch-win"><img src="https://img.shields.io/badge/Windows-555?style=flat-square&logo=data:image/svg%2Bxml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI%2BPHBhdGggZmlsbD0iI2ZmZiIgZD0iTTEgMWgxMC41djEwLjVIMXpNMTIuNSAxSDIzdjEwLjVIMTIuNXpNMSAxMi41aDEwLjVWMjNIMXpNMTIuNSAxMi41SDIzVjIzSDEyLjV6Ii8%2BPC9zdmc%2B&logoColor=white" alt="Windows"></a>
   <a href="https://github.com/Luch-stream/luch-mac"><img src="https://img.shields.io/badge/macOS-555?style=flat-square&logo=apple&logoColor=white" alt="macOS"></a>
-  <img src="https://img.shields.io/badge/Linux-ff9a3c?style=flat-square&logo=linux&logoColor=white" alt="Linux (this repository)">
+  <img src="https://img.shields.io/badge/Linux-FF9F43?style=flat-square&logo=linux&logoColor=white" alt="Linux (this repository)">
   <a href="https://github.com/Luch-stream/luch-deck"><img src="https://img.shields.io/badge/Steam%20Deck-555?style=flat-square&logo=steamdeck&logoColor=white" alt="Steam Deck"></a>
   <a href="https://github.com/Luch-stream/luch-obs"><img src="https://img.shields.io/badge/OBS-555?style=flat-square&logo=obsstudio&logoColor=white" alt="OBS"></a>
   <a href="https://github.com/Luch-stream/luch-linux/tree/main/browser-extension"><img src="https://img.shields.io/badge/Browser%20extension-555?style=flat-square&logo=googlechrome&logoColor=white" alt="Browser extension"></a>
@@ -31,7 +33,7 @@
 
 <p align="center">
   <a href="https://github.com/Luch-stream/luch-linux/releases/latest"><img src="https://img.shields.io/badge/Download%20for%20Linux-ff9a3c?style=for-the-badge&logo=linux&logoColor=white" alt="Download for Linux"></a>
-  <a href="https://github.com/Luch-stream/luch-android/releases/latest"><img src="https://img.shields.io/badge/Receiver%20for%20Android%20TV-3DDC84?style=for-the-badge&logo=androidtv&logoColor=white" alt="Receiver for Android TV"></a>
+  <a href="https://github.com/Luch-stream/luch-android/releases/latest"><img src="https://img.shields.io/badge/Receiver%20for%20Android%20TV-3DDC84?style=for-the-badge&logo=android&logoColor=white" alt="Receiver for Android TV"></a>
 </p>
 
 Open a terminal, paste this line and press Enter. It asks for your password once.
@@ -52,8 +54,8 @@ More in [docs/install.md](docs/install.md).
   Needs Luch on this computer too.
 </p>
 <p>
-  <a href="https://chromewebstore.google.com/detail/luch-%E2%80%94-send-videos-to-a-t/ekjbcgaelnobmdedabnbedpflgphhdfk"><img src="https://img.shields.io/chrome-web-store/v/ekjbcgaelnobmdedabnbedpflgphhdfk?style=for-the-badge&logo=googlechrome&logoColor=white&label=Add%20to%20Chrome&color=4285F4" alt="Add to Chrome"></a>
-  <a href="https://addons.mozilla.org/firefox/addon/luch-send-videos-to-a-tv/"><img src="https://img.shields.io/badge/Add%20to%20Firefox-FF7139?style=for-the-badge&logo=firefoxbrowser&logoColor=white" alt="Add to Firefox"></a>
+  <a href="https://chromewebstore.google.com/detail/luch-%E2%80%94-send-videos-to-a-t/ekjbcgaelnobmdedabnbedpflgphhdfk"><img src="https://img.shields.io/badge/Add%20to-Chrome-4285F4?style=for-the-badge&logo=googlechrome&logoColor=white" alt="Add to Chrome"></a>
+  <a href="https://addons.mozilla.org/firefox/addon/luch-send-videos-to-a-tv/"><img src="https://img.shields.io/badge/Add%20to-Firefox-FF7139?style=for-the-badge&logo=firefoxbrowser&logoColor=white" alt="Add to Firefox"></a>
 </p>
 
 <p>
