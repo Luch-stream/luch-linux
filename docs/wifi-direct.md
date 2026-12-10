@@ -206,10 +206,10 @@ heard the other: a computer searching is no sink, and a watcher does not make Wi
 
 | Sink | How | Found | WFD IE without ours | Connected | Notes |
 |---|---|---|---|---|---|
-| wpa_supplicant sink (`wifi_display=1`), mac80211_hwsim | contrib/tests/p2p-hwsim.sh | see the hwsim section | yes (wpa_supplicant always sends it) | — | stock wpa_supplicant cannot be strict |
-| Same with `wifi_display=0` (stands in for a strict sink) | same | as a possible screen | no | — | |
+| wpa_supplicant sink (`wifi_display=1`), mac80211_hwsim | contrib/tests/p2p-hwsim.sh | yes, about 7 s by NetworkManager (see "How it is tested") | yes (wpa_supplicant always sends it) | — | stock wpa_supplicant cannot be strict |
+| Same with `wifi_display=0` (stands in for a strict sink) | same | yes, as a possible screen | no | — | |
 | Fakes (`p2p/fake.rs`): Samsung-, Roku-, LG-like, one that asks, one that refuses, a strict one, a GO beacon | `cargo test -p luchd p2p::` | yes | scripted | yes (fakes) | |
-| Samsung, LG, Windows Wireless Display, Roku | not yet: no such sink near the test laptop | | | | capture whether each answers a probe without a WFD IE with its own |
+| Samsung, LG, Windows Wireless Display, Roku | not yet: no such sink near the test laptop (the Windows 10 test PC lacks the Wireless Display optional feature, which installing needs an administrator) | | | | capture whether each answers a probe without a WFD IE with its own |
 | A Windows 10 PC as the sink (MediaTek MT7925; `netsh wlan show drivers`: "Wireless Display Supported: Yes") | the "Connect" app on the PC, the laptop searching | not yet | | | its watcher runs unpackaged and hears nothing without a sink nearby (above) |
 
 ## Requirements
@@ -330,8 +330,27 @@ What an Intel laptop running a current distribution says, read without root and 
   screen"), `PeerAdded` for each; `StartFind` with `discovery-type` is taken or refused with "Unsupported options
   key"; `StopFind`; wpa_supplicant's own `Find` with `DiscoveryType` `start_with_full` and `social`, timed; a TV
   keeping its own group seen passively, its `DIRECT-` beacon with the WFD IE in `iw dev wlan0 scan dump` read by a
-  user without root. Not yet run: no VM was at hand; the first real run will record the versions, the error text and
-  the timings here.
+  user without root.
+
+  First runs, on CI (ubuntu-24.04, NetworkManager 1.46.0, wpa_supplicant 2.10), all 14 checks passing:
+
+  | What | Result |
+  |---|---|
+  | NetworkManager's `StartFind` (a full scan first) | both TVs in about 7.0 s; the sink with `WfdIEs` `00000600111c440032`, the other with none |
+  | `StartFind` with `discovery-type` | refused: `Unsupported options key "discovery-type"` (luchd falls back) |
+  | wpa_supplicant's `Find`, `start_with_full` | both in 3.9-4.3 s |
+  | wpa_supplicant's `Find`, `social` | both in about 0.21 s |
+  | The group owner's `DIRECT-xy` beacon | P2P IE and WFD IE (iw -u prints it as `WFA 0x0a`), read without root |
+
+  What the first runs taught the script:
+  - NetworkManager and wpa_supplicant must be stopped before the radios load. A NetworkManager that sees them first
+    hands wlan1 and wlan2 to wpa_supplicant, whose Wi-Fi Direct devices outlive it (one per radio), so the TVs'
+    own wpa_supplicants got none and one TV was never heard.
+  - The runner's wpa_supplicant (started `-u`, given wlan0 by NetworkManager) has no `p2p-dev-wlan0`: it does
+    Wi-Fi Direct on wlan0 itself, which is the fallback luchd's `wpas.rs` takes as well.
+  - A group owner answers an active scan's probe request (one without a P2P IE) with neither its P2P IE nor its WFD
+    IE; only its beacon always has both. So the scan is passive, asked of wpa_supplicant, which owns wlan0's scans
+    (iw's own trigger is refused while it does). luchd only reads the dump, and background scans hold beacons.
 
 ## Real-device test plan
 
