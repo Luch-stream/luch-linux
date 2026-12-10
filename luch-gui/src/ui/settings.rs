@@ -197,8 +197,12 @@ impl Draw<'_> {
             let version = [("version", item.version.as_str())];
             facts.push(self.texts.tf("integration-version", &version));
         }
-        if item.enabled == Some(false) {
-            facts.push(self.texts.t("integration-off"));
+        match item.enabled {
+            Some(false) if item.id == "plasma" => {
+                facts.push(self.texts.t("integration-not-placed"))
+            }
+            Some(false) => facts.push(self.texts.t("integration-off")),
+            _ => {}
         }
         let mut notes = Vec::new();
         if item.update {
@@ -250,7 +254,7 @@ impl Draw<'_> {
                     Action::Enable => self.texts.t("integration-enable"),
                 });
                 if let Some(action) = action {
-                    if widgets::primary(ui, &p, &action).clicked() {
+                    if ui.button(action).clicked() {
                         self.out.extend(self.model.install_integration(&item.id));
                     }
                 }

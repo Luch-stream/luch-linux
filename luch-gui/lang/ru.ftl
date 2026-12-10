@@ -264,6 +264,7 @@ integration-installed-system = Установлено системным пак�
 integration-not-installed = Не установлено
 integration-package = Ставится системным пакетом { $package }
 integration-version = версия { $version }
+integration-not-placed = ещё не на панели
 integration-off = выключено
 integration-update = Готова к установке версия { $version }.
 integration-relogin = Появится после выхода из сеанса и нового входа.

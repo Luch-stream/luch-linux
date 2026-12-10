@@ -264,6 +264,7 @@ integration-installed-system = Installed by the system package { $package }
 integration-not-installed = Not installed
 integration-package = Comes with the system package { $package }
 integration-version = version { $version }
+integration-not-placed = not in a panel yet
 integration-off = switched off
 integration-update = Version { $version } is ready to install.
 integration-relogin = Shows after you log out and back in.
