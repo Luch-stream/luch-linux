@@ -53,6 +53,89 @@ pub struct Input {
     seen: Arc<AtomicU64>,
     /// The task injecting what the thread read: `end` waits for it too.
     task: Option<tokio::task::JoinHandle<()>>,
+    /// Why nothing can be injected in this show, told to the person once when the receiver asks (`untold`).
+    cannot: Option<Cannot>,
+    told: bool,
+}
+
+/// Why nothing can be injected in a show: the receiver's request is answered no, and the person is told why
+/// instead of the receiver's keys and mouse silently doing nothing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Cannot {
+    /// `LUCH_INPUT=off`.
+    Off,
+    /// The RemoteDesktop session came without keyboard, pointer and touch screen: remote interaction was left off in
+    /// the screen-sharing dialog (and its restore token would keep it off).
+    InteractionOff,
+    /// A single window on KDE: its RemoteDesktop session shares whole screens only, so the window goes without it.
+    KdeWindow,
+    /// No RemoteDesktop session (no portal for it here, as on X11, Cinnamon, niri or wlroots, or it was refused) and
+    /// `/dev/uinput` is not writable for this user.
+    NoWay,
+}
+
+impl Cannot {
+    /// What stops injection in a show: `mode` (`mode()`), the devices of its RemoteDesktop session if it has one,
+    /// whether uinput may be used, and whether a single window is shared on KDE. None: something can inject.
+    pub fn of(
+        mode: &str,
+        remote: Option<ashpd::desktop::remote_desktop::DeviceType>,
+        uinput: bool,
+        kde_window: bool,
+    ) -> Option<Cannot> {
+        use ashpd::desktop::remote_desktop::DeviceType as D;
+        if mode == "off" {
+            return Some(Cannot::Off);
+        }
+        if uinput {
+            return None;
+        }
+        match remote {
+            Some(d) if d.intersects(D::KEYBOARD | D::POINTER | D::TOUCHSCREEN) => None,
+            Some(_) => Some(Cannot::InteractionOff),
+            None if kde_window => Some(Cannot::KdeWindow),
+            None => Some(Cannot::NoWay),
+        }
+    }
+
+    /// The fast mode's answer: the person said `a`, the receiver gets `sent`, the RemoteDesktop session opened for it
+    /// gave `devices` (None: it did not open). Why, when a yes came out a no.
+    pub fn of_answer(
+        a: Answer,
+        sent: &Value,
+        devices: Option<ashpd::desktop::remote_desktop::DeviceType>,
+    ) -> Option<Cannot> {
+        (a != Answer::No && sent["grant"] == "no")
+            .then(|| Cannot::of(mode(), devices, false, false).unwrap_or(Cannot::NoWay))
+    }
+
+    /// The notification: its summary and body.
+    pub fn words(self, receiver: &str) -> (String, String) {
+        let body = match self {
+            Cannot::Off => "Control from receivers is turned off here (LUCH_INPUT=off).".to_string(),
+            Cannot::InteractionOff => "Remote interaction was left off when the screen was shared. The next show \
+                asks again: leave it on there."
+                .to_string(),
+            Cannot::KdeWindow => format!(
+                "On KDE a single window is shared without control. Share a whole screen to control this computer \
+                 from {receiver}."
+            ),
+            Cannot::NoWay => match mode() {
+                "portal" => "The remote-desktop portal gave no control (it is missing here, or it was refused), \
+                    and LUCH_INPUT=portal keeps Luch from making input devices (/dev/uinput)."
+                    .to_string(),
+                "uinput" => "LUCH_INPUT=uinput leaves out the remote-desktop portal, and Luch may not make input \
+                    devices (/dev/uinput). Install the steam-devices udev rules or join the input group, then log \
+                    in again."
+                    .to_string(),
+                _ => "This desktop gave no remote-control permission (it has no remote-desktop portal, or it was \
+                    refused), and Luch may not make input devices (/dev/uinput). Install the steam-devices udev \
+                    rules or join the input group, then log in again."
+                    .to_string(),
+            },
+        };
+        (format!("{receiver} cannot control this computer"), body)
+    }
 }
 
 /// What a session's input hands on to the next rung's when an encoder breaks mid-show (ladder.rs): the person's
@@ -207,6 +290,8 @@ impl Input {
             reader: Some(reader),
             task: Some(task),
             seen,
+            cannot: None,
+            told: false,
         })
     }
 
@@ -247,6 +332,20 @@ impl Input {
         self.asking = c.asking && c.answered.is_none();
         let m = self.answer(c.answered?);
         restarted.then_some(m)
+    }
+
+    /// Why nothing can be injected in this show (None: something can, or a RemoteDesktop session may still open).
+    pub fn cannot(&mut self, why: Option<Cannot>) {
+        self.cannot = why;
+    }
+
+    /// After a request answered no: why, the first time, when nothing could be injected; the person is told it.
+    pub fn untold(&mut self) -> Option<Cannot> {
+        if self.can_inject() || self.told {
+            return None;
+        }
+        self.told = true;
+        Some(self.cannot.unwrap_or(Cannot::NoWay))
     }
 
     pub fn can_inject(&self) -> bool {

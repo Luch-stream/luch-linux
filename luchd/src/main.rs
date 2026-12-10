@@ -3770,11 +3770,14 @@ struct Opened {
 /// open_channel makes it the TLS one.
 fn hello(id: &str, host: &str, token: Option<&str>, probe: bool) -> Value {
     // `show`: the TV's show_state pushes on this connection (PROTOCOL.md 4o), for its row in the menus.
-    let mut h = p::control::hello(
-        id,
-        host,
-        &["mirror", "media", "photo", "reports", "input", "show"],
-    );
+    // `input` only where control may be asked for at all: with LUCH_INPUT=off a receiver never asks, and its person
+    // never meets a no for it (PROTOCOL.md 4i).
+    let want: &[&str] = if input::mode() == "off" {
+        &["mirror", "media", "photo", "reports", "show"]
+    } else {
+        &["mirror", "media", "photo", "reports", "input", "show"]
+    };
+    let mut h = p::control::hello(id, host, want);
     if let Some(t) = token {
         h["token"] = json!(t);
     }
