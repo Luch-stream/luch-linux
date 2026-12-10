@@ -62,6 +62,9 @@ trait Luch1 {
     fn media_cmd(&self, id: &str, cmd: &str) -> zbus::Result<()>;
     fn media_state(&self, id: &str) -> zbus::Result<String>;
     fn show_control(&self, id: &str, what: &str, by: f64) -> zbus::Result<()>;
+    fn move_show(&self, from: &str, to: &str) -> zbus::Result<()>;
+    #[zbus(signal)]
+    fn show_moved(&self, from: &str, to: &str, moved: bool, words: &str) -> zbus::Result<()>;
     fn stop_cast(&self, id: &str) -> zbus::Result<()>;
     fn set_nav(&self, id: &str, nav: &str) -> zbus::Result<()>;
     fn nav_failed(&self, id: &str, detail: &str) -> zbus::Result<()>;
@@ -147,7 +150,7 @@ const USAGE: &str = "usage: luchctl [--pick] [list | levels | refresh | find [au
                 | cast [r] <file|link>... [--title T] [--start m:ss] [--sub file] [--relay] [--paused] [--way kind] [--interval s]
                 | ways [r]
                 | media [r] [play|pause|toggle|seek m:ss|skip s|rate x|audio id|sub id|sub off|next|prev|photo n|watch]
-                | control [r] [play|pause|toggle|next|prev|stop|skip <s>]
+                | control [r] [play|pause|toggle|next|prev|stop|skip <s>] | move [r] <to>
                 | volume [r] [0..100|+|-|mute|unmute] | page [r] next|prev|<n> | blank [r] on|off
                 | present [r] <file> | quiet [ask|on|off] | watch-device [on|off] | browser install
                 | pair [r] [code] | paired | forget <r> | web [allow|deny <code> | forget <n>]
@@ -931,6 +934,11 @@ async fn run(args: &[String]) -> Result<(), String> {
                             }
                         }
                     }
+                    // This computer's own show there may go to another TV (`luchctl move`).
+                    let to = ways::move_labels(d);
+                    if !to.is_empty() {
+                        println!("move to: {}", to.join(", "));
+                    }
                 }
                 ["skip", by] => {
                     let by: f64 = by
@@ -942,6 +950,31 @@ async fn run(args: &[String]) -> Result<(), String> {
                     p.show_control(&id, w, 0.0).await.map_err(e)?
                 }
                 _ => return Err(USAGE.into()),
+            }
+        }
+        ["move", rest @ ..] if !rest.is_empty() && rest.len() <= 2 => {
+            let devices = devices(&p).await;
+            let from = match rest {
+                [from, _] => find_id(&p, Some(from)).await?,
+                _ => match ways::moving_from(&devices).as_slice() {
+                    [one] => one.clone(),
+                    [] => return Err("nothing of this computer's plays on a TV to move".into()),
+                    _ => return Err("this computer plays on several TVs: name the one to move from".into()),
+                },
+            };
+            let to = ways::move_to(ways::device(&devices, &from), rest[rest.len() - 1])?;
+            // Listened to before the move, which says how it ended only by this signal.
+            let mut ends = p.receive_show_moved().await.map_err(e)?;
+            p.move_show(&from, &to).await.map_err(e)?;
+            while let Some(m) = ends.next().await {
+                let Ok(a) = m.args() else { continue };
+                if a.from == from {
+                    if !a.moved {
+                        return Err(a.words.to_string());
+                    }
+                    println!("{}", a.words);
+                    break;
+                }
             }
         }
         ["media", rest @ ..] => {

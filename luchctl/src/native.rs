@@ -11,9 +11,13 @@
 //!      {"id":7,"op":"levels"}                            → {"id":7,"ok":[{"id":R,"levels":{...}}]}
 //!      {"id":8,"op":"nav","receiver":R,"nav":{...}|null}  → {"id":8,"ok":true} (SetNav: the TV's media_nav)
 //!      {"id":9,"op":"nav","receiver":R,"failed":"why"}    → {"id":9,"ok":true} (NavFailed: the TV's nav_failed)
-//! A row of "receivers" carries "levels": {"text":"🔊 35% · 🔋 80%","volume","muted","battery","charging"} (PROTOCOL.md
-//! 4e), the fields not known left out, {} when nothing is, and "show": {"text","buttons"} when the TV shows something
-//! (4o, as Devices has it). "levels" answers with what is known and asks every TV
+//!      {"id":10,"op":"move","receiver":R,"to":T}          → {"id":10,"ok":{"to":T,"words":"Moved to Bedroom TV"}}
+//!                                                           once it is over (MoveShow, PROTOCOL.md 4p); a move that
+//!                                                           did not happen fails with the words the person reads
+//! A row of "receivers" carries "move": the TVs this computer's own show there may go to (`Devices`' entries
+//! {"id","label","enabled","reason"}), [] when none; "levels": {"text":"🔊 35% · 🔋 80%","volume","muted","battery",
+//! "charging"} (PROTOCOL.md 4e), the fields not known left out, {} when nothing is, and "show": {"text","buttons"} when
+//! the TV shows something (4o, as Devices has it). "levels" answers with what is known and asks every TV
 //! again (RefreshLevels).
 //! Out, unasked: {"event":"state","receiver":R,"state":{...}} for every MediaStateChanged;
 //!               {"event":"go","receiver":R,"to":"next"|"prev"} for a MediaGo of a TV this browser cast to (the TV
@@ -128,6 +132,7 @@ pub async fn handle(
                                      "mirroring": mirroring, "media": media, "kind": kind,
                                      "media_types": types});
                 add_levels(&mut row, &devices);
+                row["move"] = row_move(&devices, &id);
                 list.push(row);
             }
             Ok(Value::Array(list))
@@ -220,6 +225,32 @@ pub async fn handle(
             }
             Ok(json!(true))
         }
+        "move" => {
+            let from = receiver()?;
+            let to = req["to"]
+                .as_str()
+                .ok_or("no TV to move to".to_string())?
+                .to_string();
+            // Listened to before the move, whose end comes only as this signal.
+            let mut ends = p.receive_show_moved().await.map_err(err_text)?;
+            p.move_show(&from, &to).await.map_err(err_text)?;
+            let end = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                while let Some(m) = ends.next().await {
+                    if let Ok(a) = m.args() {
+                        if a.from == from {
+                            return Some((a.moved, a.to.to_string(), a.words.to_string()));
+                        }
+                    }
+                }
+                None
+            })
+            .await;
+            match end {
+                Ok(Some((true, to, words))) => Ok(json!({"to": to, "words": words})),
+                Ok(Some((false, _, words))) => Err(words),
+                _ => Err("luchd did not say how the move ended".into()),
+            }
+        }
         op => Err(format!("unknown op {op}")),
     }
 }
@@ -292,6 +323,15 @@ fn row_levels(devices: &Value, id: &str) -> Value {
 }
 
 /// A row of "receivers" with its levels.
+/// The row's "Move to" entries from `Devices` (PROTOCOL.md 4p), [] when it has none.
+pub fn row_move(devices: &Value, id: &str) -> Value {
+    devices
+        .as_array()
+        .and_then(|a| a.iter().find(|d| d["id"] == id))
+        .and_then(|d| d["move"].as_array())
+        .map_or(json!([]), |m| json!(m))
+}
+
 fn add_levels(row: &mut Value, devices: &Value) {
     let id = row["id"].as_str().unwrap_or_default().to_string();
     row["levels"] = row_levels(devices, &id);
@@ -392,6 +432,14 @@ pub async fn run(p: Luch1Proxy<'static>) -> Result<(), String> {
                         match req["op"].as_str() {
                             Some("cast") => owners.lock().unwrap().cast(r),
                             Some("stop") => owners.lock().unwrap().stop(r),
+                            // What this browser cast is on the new TV now: its episodes' asks come from there.
+                            Some("move") => {
+                                let mut o = owners.lock().unwrap();
+                                o.stop(r);
+                                if let Some(to) = v["to"].as_str() {
+                                    o.cast(to);
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -543,6 +591,16 @@ pub fn install(exe: &str, home: &str) -> io::Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A row's "Move to" entries come as `Devices` has them; none is [].
+    #[test]
+    fn a_row_says_where_its_show_may_move() {
+        let devices = json!([{"id": "cast:1", "move": [{"id": "luch-2", "label": "Bedroom TV", "enabled": true}]},
+            {"id": "luch-2"}]);
+        assert_eq!(row_move(&devices, "cast:1")[0]["label"], "Bedroom TV");
+        assert_eq!(row_move(&devices, "luch-2"), json!([]));
+        assert_eq!(row_move(&Value::Null, "x"), json!([]));
+    }
 
     #[test]
     fn a_ways_levels_reach_the_popup_under_its_rows_id() {
