@@ -93,3 +93,26 @@ export function soundWords(base, soundMs, late) {
         return base;
     return late(Math.round(soundMs / 1000));
 }
+
+/** A TV without Luch: luchd's ids say the way. */
+export function isTv(id) {
+    return /^(cast|dlna|airplay|miracast):/.test(id);
+}
+
+/**
+ * The TV a tap on the tile shows (`rows`: Receivers' tuples, `devices`: id -> Devices' entry): the last one shown
+ * while it is listed, else the first Luch receiver, else a TV with Cast or AirPlay that mirrors (never DLNA, never a
+ * speaker: it has no screen). Phosh's tile chooses the same (phosh-plugin/tests/tile-cases.json).
+ */
+export function tileTarget(rows, devices, lastId) {
+    return rows.find(r => r[0] === lastId) ?? rows.find(r => !isTv(r[0])) ??
+        rows.find(r => !/^dlna:/.test(r[0]) && devices.get(r[0])?.screen !== false) ?? null;
+}
+
+/** The tile's line: the TV shown, else what is happening (`note`), else the only TV's name or how many there are. */
+export function tileLabel(rows, note, receivers) {
+    const shown = rows.find(r => r[7]);
+    if (shown)
+        return shown[1];
+    return note ?? (rows.length === 1 ? rows[0][1] : receivers(rows.length));
+}

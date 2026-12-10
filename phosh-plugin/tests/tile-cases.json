@@ -1,0 +1,98 @@
+{
+  "about": "The Luch tile in GNOME's quick settings and in Phosh's: the same rows give the same state, label and TV a tap shows. Read by phosh-plugin/tests/test-tile.c and gnome-extension/tests/tile.test.mjs. `rows`: luchd's Receivers() (id, name, mirroring); `devices`: Devices() (null: an older luchd); `sources`: Sources() (null: an older luchd); `phosh_tap`: what a tap does in Phosh (GNOME always shows the `fast` way).",
+  "cases": [
+    {
+      "name": "luchd is not running",
+      "daemon": false, "rows": [], "devices": [], "sources": null, "last": null, "note": null,
+      "active": false, "label": "Luch’s service is not running", "target": null,
+      "phosh_tap": {"do": "start-daemon"}
+    },
+    {
+      "name": "nothing found yet",
+      "daemon": true, "rows": [], "devices": [], "sources": ["monitor", "window"], "last": null, "note": null,
+      "active": false, "label": "No receivers", "target": null,
+      "phosh_tap": {"do": "open"}
+    },
+    {
+      "name": "one Luch receiver: its name, a tap shows the screen the first way this computer captures",
+      "daemon": true,
+      "rows": [{"id": "tv1", "name": "Living room", "mirroring": false}],
+      "devices": [{"id": "tv1", "kind": "luch", "mirror": "luch", "can": ["mirror", "media", "audio"]}],
+      "sources": ["monitor", "window"], "last": null, "note": null,
+      "active": false, "label": "Living room", "target": "tv1",
+      "phosh_tap": {"do": "mirror", "id": "tv1", "source": "monitor"}
+    },
+    {
+      "name": "the TV shown last comes first while it is listed",
+      "daemon": true,
+      "rows": [{"id": "tv1", "name": "Living room", "mirroring": false},
+               {"id": "cast:abc", "name": "Kitchen TV", "mirroring": false}],
+      "devices": [{"id": "tv1", "kind": "luch", "mirror": "luch", "can": ["mirror", "audio"]},
+                  {"id": "cast:abc", "kind": "cast", "mirror": "cast", "can": ["mirror", "media", "volume"]}],
+      "sources": ["fast", "monitor"], "last": "cast:abc", "note": null,
+      "active": false, "label": "2 receivers", "target": "cast:abc",
+      "phosh_tap": {"do": "mirror", "id": "cast:abc", "source": "fast"}
+    },
+    {
+      "name": "the last TV gone: the first Luch receiver, before a TV without Luch listed above it",
+      "daemon": true,
+      "rows": [{"id": "cast:abc", "name": "Kitchen TV", "mirroring": false},
+               {"id": "tv1", "name": "Living room", "mirroring": false}],
+      "devices": [{"id": "cast:abc", "kind": "cast", "mirror": "cast", "can": ["mirror"]},
+                  {"id": "tv1", "kind": "luch", "mirror": "luch", "can": ["mirror", "audio"]}],
+      "sources": ["monitor"], "last": "gone", "note": null,
+      "active": false, "label": "2 receivers", "target": "tv1",
+      "phosh_tap": {"do": "mirror", "id": "tv1", "source": "monitor"}
+    },
+    {
+      "name": "TVs without Luch only: the first that mirrors and has a screen (not a speaker, not DLNA)",
+      "daemon": true,
+      "rows": [{"id": "airplay:hp", "name": "HomePod", "mirroring": false},
+               {"id": "dlna:old", "name": "Old TV", "mirroring": false},
+               {"id": "cast:bed", "name": "Bedroom", "mirroring": false}],
+      "devices": [{"id": "airplay:hp", "kind": "airplay", "mirror": null, "can": ["audio", "volume"], "screen": false},
+                  {"id": "dlna:old", "kind": "dlna", "mirror": null, "can": ["media", "photo"]},
+                  {"id": "cast:bed", "kind": "cast", "mirror": "cast", "can": ["mirror", "media"]}],
+      "sources": ["monitor", "window"], "last": null, "note": null,
+      "active": false, "label": "3 receivers", "target": "cast:bed",
+      "phosh_tap": {"do": "mirror", "id": "cast:bed", "source": "monitor"}
+    },
+    {
+      "name": "a speaker alone is never shown by a tap: the list opens",
+      "daemon": true,
+      "rows": [{"id": "airplay:hp", "name": "HomePod", "mirroring": false}],
+      "devices": [{"id": "airplay:hp", "kind": "airplay", "mirror": null, "can": ["audio"], "screen": false}],
+      "sources": ["monitor"], "last": null, "note": null,
+      "active": false, "label": "HomePod", "target": null,
+      "phosh_tap": {"do": "open"}
+    },
+    {
+      "name": "while something is shown: on, its TV's name, a tap stops it",
+      "daemon": true,
+      "rows": [{"id": "tv1", "name": "Living room", "mirroring": true},
+               {"id": "cast:abc", "name": "Kitchen TV", "mirroring": false}],
+      "devices": [{"id": "tv1", "kind": "luch", "mirror": "luch", "can": ["mirror"]},
+                  {"id": "cast:abc", "kind": "cast", "mirror": "cast", "can": ["mirror"]}],
+      "sources": ["monitor"], "last": null, "note": "Connecting…",
+      "active": true, "label": "Living room", "target": "tv1",
+      "phosh_tap": {"do": "stop"}
+    },
+    {
+      "name": "what is happening now is said when nothing is shown",
+      "daemon": true,
+      "rows": [{"id": "tv1", "name": "Living room", "mirroring": false}],
+      "devices": [{"id": "tv1", "kind": "luch", "mirror": "luch", "can": ["mirror"]}],
+      "sources": ["monitor"], "last": null, "note": "Waiting for Allow on the TV",
+      "active": false, "label": "Waiting for Allow on the TV", "target": "tv1",
+      "phosh_tap": {"do": "mirror", "id": "tv1", "source": "monitor"}
+    },
+    {
+      "name": "an older luchd (no Devices, no Sources): the ids tell the way, the fast way first",
+      "daemon": true,
+      "rows": [{"id": "tv1", "name": "Living room", "mirroring": false}],
+      "devices": null, "sources": null, "last": null, "note": null,
+      "active": false, "label": "Living room", "target": "tv1",
+      "phosh_tap": {"do": "mirror", "id": "tv1", "source": "fast"}
+    }
+  ]
+}

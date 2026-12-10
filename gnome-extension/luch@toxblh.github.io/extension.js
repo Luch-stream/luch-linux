@@ -1276,13 +1276,11 @@ class LuchToggle extends QuickMenuToggle {
             this._section.addMenuItem(item);
         }
 
-        if (mirroring.length > 0) {
-            this.subtitle = mirroring[0][1];
+        this.subtitle = Rows.tileLabel(this._rows, note, T.receivers);
+        if (mirroring.length > 0)
             this._startStats();
-        } else {
+        else
             this._stopStats();
-            this.subtitle = note ?? (this._rows.length === 1 ? this._rows[0][1] : T.receivers(this._rows.length));
-        }
     }
 
     // A new version: "Update to 0.5.1" (luchd installs it and restarts once nothing is shown), or what to do for a
@@ -1450,8 +1448,7 @@ class LuchToggle extends QuickMenuToggle {
         }
         // One tap = the lowest-latency mode to the last (or only/first) receiver; a TV with Cast or AirPlay when there
         // is no other (never a speaker: it has no screen).
-        const target = this._rows.find(r => r[0] === this._lastId) ?? this._rows.find(r => !isTv(r[0])) ??
-            this._rows.find(r => canMirror(r[0]) && this._devices.get(r[0])?.screen !== false);
+        const target = Rows.tileTarget(this._rows, this._devices, this._lastId);
         if (target)
             this._guarded(target[0], target[1], () => this._mirror(target[0], 'fast'))();
         else

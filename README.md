@@ -50,6 +50,7 @@ Measured on an Intel Arrow Lake laptop → XGIMI MoGo 4 Laser over Wi‑Fi, full
 | `luch-recv` | The other way round: this computer as a receiver. Another sender's screen (a phone, a Mac, another `luchd`) in a window, with its sound; pairs with a code like a TV ([luch-recv/README.md](luch-recv/README.md)). |
 | `luch-latency` | The latency lab: the test pattern, and the analyser of a phone's 240 fps video of both screens ([docs/latency-lab.md](docs/latency-lab.md)). |
 | `gnome-extension/` | GNOME Shell Quick Settings toggle «Luch». |
+| `phosh-plugin/` | The same toggle in Phosh's quick settings (phones: PinePhone, Librem 5, postmarketOS, ALT Mobile). |
 | `docs/dbus.md` | D-Bus API reference. |
 | `docs/network.md` | What Luch marks for Wi-Fi's queues, and how to make a router honour it. |
 
@@ -217,6 +218,17 @@ are, and has **Add …** for the others (`luchctl group add|remove` too). **This
 default, `luchctl in-step on|off`) plays this computer's own sound as late as the TVs play it, instead of ahead of
 them; only the sound can wait, the picture on this screen is the source (docs/dbus.md, `LocalInStep`). On the TV,
 press OK on the remote to show the statistics overlay.
+
+**Phosh** (phones and tablets, Phosh 0.43 or newer): the package `luch-phosh` on ALT, or from source with
+`meson setup build phosh-plugin && meson compile -C build && sudo meson install -C build` (needs GTK 3, json-glib,
+meson). Then turn it on in *Mobile Settings → Quick Settings* (`phosh-mobile-settings`), or with
+`gsettings set sm.puri.phosh.plugins quick-settings "['luch-quick-setting']"` (from Phosh 0.59 on:
+`mobi.phosh.shell.plugins`; keep the tiles already listed there). The **Luch** tile is on while the screen is shown, with the TV's name under it; a tap stops
+the show, or shows the screen on the TV shown last (else the first Luch receiver, else the first TV that mirrors) the
+first way the phone can capture; the arrow or a long press lists the TVs, each with **Show**, **Play sound** or
+**Stop**, and **Open Luch** for the rest. A TV that asks for its code opens Luch's window to type it. With luchd not
+running, a tap starts it. The tile and the GNOME one decide alike: both are tested against
+`phosh-plugin/tests/tile-cases.json`.
 
 **Terminal:**
 

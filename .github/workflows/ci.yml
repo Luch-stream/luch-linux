@@ -254,6 +254,25 @@ jobs:
       - name: Install on ${{ matrix.image }}, then update
         run: docker run --rm -v "$PWD/dist:/dist:ro" -v "$PWD/contrib/tests:/t:ro" "${{ matrix.image }}" sh /t/install-test.sh
 
+  # The Luch tile for Phosh (phosh-plugin/): its choices, the plugin loaded as Phosh loads it against a fake luchd, then
+  # loaded by a real Phosh under phoc's headless backend. Debian trixie: a Phosh new enough for status pages.
+  phosh-plugin:
+    runs-on: ubuntu-24.04
+    container: debian:trixie
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build dependencies
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends build-essential meson ninja-build \
+            pkg-config libgtk-3-dev libjson-glib-dev xvfb xauth dbus dbus-x11 phosh phoc gsettings-desktop-schemas gnome-settings-daemon-common
+      - name: Build
+        run: meson setup build phosh-plugin && meson compile -C build
+      - name: Test (the tile's choices, the plugin against a fake luchd)
+        run: xvfb-run -a dbus-run-session -- meson test -C build --print-errorlogs
+      - name: A real Phosh loads it
+        run: sh phosh-plugin/tests/real-phosh.sh build
+
   # The browser extension: its packages on every push, attached to a v* tag's release, and sent to the stores when
   # the repository has their keys (browser-extension/store/README.md says which, and how to get them).
   browser-extension:

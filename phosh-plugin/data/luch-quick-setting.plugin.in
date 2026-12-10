@@ -1,0 +1,8 @@
+[Plugin]
+Id=@name@
+Name=Luch
+Name[ru]=Луч
+Types=quick-setting;
+Comment=Show this screen on a TV: tap to start or stop, the arrow lists the TVs
+Comment[ru]=Показ экрана на ТВ: нажатие включает и выключает показ, стрелка открывает список ТВ
+Plugin=@plugins_dir@/libphosh-plugin-@name@.so

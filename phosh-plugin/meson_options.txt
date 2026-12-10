@@ -1,0 +1,4 @@
+option('plugins_dir', type: 'string', value: '',
+       description: 'Where Phosh loads plugins from (default: phosh-plugins.pc, else LIBDIR/phosh/plugins)')
+option('tests', type: 'boolean', value: true,
+       description: 'Build the tests')

@@ -3,8 +3,10 @@
 [Русская версия](dbus.ru.md)
 
 `luchd` owns the well-known name **`dev.luch.Luch1`** on the **session bus** and serves one object,
-**`/dev/luch/Luch1`**, with one interface, **`dev.luch.Luch1`**. Everything the CLI (`luchctl`) and the
-GNOME extension do goes through it, so any other front-end can do the same.
+**`/dev/luch/Luch1`**, with one interface, **`dev.luch.Luch1`**. Everything the CLI (`luchctl`), the
+GNOME extension and the Phosh tile (`phosh-plugin/`: `Receivers`, `Devices`, `Sources`, `Mirror`, `StopMirror`,
+`Refresh`, `RefreshLevels`, and the signals `ReceiversChanged`, `LevelsChanged`, `MirrorProgress`, `MirrorFailed`) do
+goes through it, so any other front-end can do the same.
 
 ```sh
 gdbus introspect --session --dest dev.luch.Luch1 --object-path /dev/luch/Luch1
