@@ -43,9 +43,37 @@
         "kind"
       ],
       "additionalProperties": false,
+      "allOf": [
+        {
+          "description": "An app has no pages: at and of are for photos and documents.",
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "app"
+              }
+            }
+          },
+          "then": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "at"
+                  ]
+                },
+                {
+                  "required": [
+                    "of"
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      ],
       "properties": {
         "kind": {
-          "description": "none: nothing; busy: something, to a sender that may not know what; mirror: a screen; audio: sound only; media: a video or sound the TV plays itself; photo; doc.",
+          "description": "none: nothing; busy: something, to a sender that may not know what; mirror: a screen; audio: sound only; media: a video or sound the TV plays itself; photo; doc; app: one of the TV's own apps a sender opened (open_app, 4f), which plays on its own.",
           "enum": [
             "none",
             "busy",
@@ -53,7 +81,8 @@
             "audio",
             "media",
             "photo",
-            "doc"
+            "doc",
+            "app"
           ]
         },
         "from": {
@@ -74,7 +103,7 @@
           }
         },
         "title": {
-          "description": "The media's title, the now_playing title of a mirror or sound, the document's or the photo's name.",
+          "description": "The media's title, the now_playing title of a mirror or sound, the document's or the photo's name, the app's name.",
           "type": "string",
           "maxLength": 400
         },

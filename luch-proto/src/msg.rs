@@ -981,7 +981,7 @@ fn nullable<'de, D: Deserializer<'de>, T: DeserializeOwned>(
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Show {
-    /// "none", "busy", "mirror", "audio", "media", "photo" or "doc"; another reads as it is and shows nothing.
+    /// "none", "busy", "mirror", "audio", "media", "photo", "doc" or "app"; another reads as it is and shows nothing.
     #[serde(deserialize_with = "lenient_or_default")]
     pub kind: String,
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
