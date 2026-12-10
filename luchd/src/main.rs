@@ -2846,6 +2846,8 @@ impl Luch {
         // A local file the TV cannot play as it is goes converted, planned from what such a TV plays (PROTOCOL.md
         // 4b, "Cast, AirPlay and DLNA TVs").
         let mut converted = false;
+        // As it is, for a DLNA TV that refuses the converted playlist.
+        let orig = msg.clone();
         let file = (msg["t"] == "media" && o.sources.is_empty())
             .then(|| media_file(&items))
             .flatten();
@@ -2863,6 +2865,12 @@ impl Luch {
         let kind = msg["t"].as_str().unwrap_or("").to_string();
         let mut m = tv::Media::from_message(&msg).map_err(fdo::Error::NotSupported)?;
         m.fmp4 = converted;
+        // A DLNA TV is told the playlist under the name its sink gave HLS (x-mpegurl or Apple's).
+        if let (true, tv::Control::Dlna { sink, .. }) = (converted, &d.control) {
+            if let Some(name) = tv::dlna::hls_name(sink) {
+                m.mime = name;
+            }
+        }
         let album = tv::album::from_message(&msg)
             .ok()
             .filter(|a| a.items.len() > 1 || o.interval.is_some());
@@ -2963,9 +2971,22 @@ impl Luch {
                     r => r.map_err(fail)?,
                 }
             }
-            (_, None) => tv::play(&d, m, &self.http)
-                .await
-                .map_err(fdo::Error::Failed)?,
+            (_, None) => match tv::play(&d, m, &self.http).await {
+                // A DLNA TV that refuses the converted playlist gets the file as it is, once (PROTOCOL.md 4b).
+                Err(e) if converted && d.kind == tv::Kind::Dlna => {
+                    eprintln!(
+                        "[luchd] {}: refused the converted playlist ({e}): the file as it is",
+                        d.name
+                    );
+                    srv.end_conv(d.address);
+                    let m = tv::Media::from_message(&orig).map_err(fdo::Error::NotSupported)?;
+                    tv::dlna::prepare(srv, &m);
+                    tv::play(&d, m, &self.http)
+                        .await
+                        .map_err(fdo::Error::Failed)?
+                }
+                r => r.map_err(fdo::Error::Failed)?,
+            },
         };
         let (session, states) = match o.interval {
             Some(secs) if kind == "photo" => {

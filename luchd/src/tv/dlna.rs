@@ -83,6 +83,18 @@ impl Soap {
     }
 }
 
+/// How a DLNA sink names HLS among its `http-get` entries: Apple's name or one of the x-mpegurl ones, in its own
+/// spelling folded to lower case.
+pub fn hls_name(sink: &[String]) -> Option<String> {
+    sink.iter()
+        .filter_map(|e| {
+            let mut f = e.split(':');
+            (f.next()? == "http-get").then_some(())?;
+            f.nth(1).map(str::to_ascii_lowercase)
+        })
+        .find(|m| m.ends_with("mpegurl"))
+}
+
 /// The DIDL-Lite that describes `m` in SetAVTransportURI: title, class, the protocolInfo TVs check before playing,
 /// and the subtitles.
 pub fn didl(m: &Media) -> String {
@@ -104,6 +116,9 @@ pub fn didl(m: &Media) -> String {
     };
     let features = if m.photo {
         cast::DLNA_PHOTO
+    } else if m.fmp4 {
+        // A playlist converted here (PROTOCOL.md 4b): no byte seeks in it.
+        cast::DLNA_MADE
     } else if m.ours {
         cast::DLNA_STREAM
     } else {
@@ -825,5 +840,31 @@ mod tests {
         assert_eq!(parse_hms("0:00:01.1/2"), Some(1.5));
         assert_eq!(parse_hms("NOT_IMPLEMENTED"), None);
         assert_eq!(parse_hms(""), None);
+    }
+
+    /// A converted playlist is named as the sink names HLS, and told without byte seeks (PROTOCOL.md 4b).
+    #[test]
+    fn a_converted_playlist_is_named_as_the_sink_names_hls() {
+        let sink = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            hls_name(&sink(&[
+                "http-get:*:video/mp4:*",
+                "http-get:*:application/x-mpegURL:*"
+            ]))
+            .as_deref(),
+            Some("application/x-mpegurl")
+        );
+        assert_eq!(
+            hls_name(&sink(&["rtsp-rtp-udp:*:application/x-mpegurl:*"])),
+            None
+        );
+        let m = Media {
+            url: "http://192.168.1.20:47810/t/index.m3u8".into(),
+            mime: "application/x-mpegurl".into(),
+            ours: true,
+            fmp4: true,
+            ..Default::default()
+        };
+        assert!(didl(&m).contains(&format!("application/x-mpegurl:{}", cast::DLNA_MADE)));
     }
 }

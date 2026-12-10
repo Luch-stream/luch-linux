@@ -32,6 +32,9 @@ pub const PASSED_HEADERS: [&str; 5] =
 /// 1.5. Many TVs will not play a link whose server does not say so when asked.
 pub const DLNA_STREAM: &str =
     "DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000";
+/// The same for a playlist converted here (PROTOCOL.md 4b): made as it is asked for, so no byte seeks; converted.
+pub const DLNA_MADE: &str =
+    "DLNA.ORG_OP=00;DLNA.ORG_CI=1;DLNA.ORG_FLAGS=01700000000000000000000000000000";
 /// The same for a picture: interactive transfer, no seeking.
 pub const DLNA_PHOTO: &str =
     "DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=00D00000000000000000000000000000";
@@ -626,6 +629,8 @@ fn extra_headers(e: &Entry, req: &Request) -> Vec<(String, String)> {
     if req.dlna_features {
         let f = if e.mime.starts_with("image/") {
             DLNA_PHOTO
+        } else if matches!(e.item, Item::Conv(_)) {
+            DLNA_MADE
         } else {
             DLNA_STREAM
         };
@@ -757,6 +762,16 @@ async fn send_converted(
             std::sync::Arc::new(job.playlist().into_bytes()),
             crate::conv::HLS_MIME,
         ))
+    } else if what == "master.m3u8" {
+        if req.head {
+            h.push(("Content-Type", crate::conv::HLS_MIME));
+            return respond(wr, 200, &h, b"").await;
+        }
+        // Its codecs are read from the init piece, made first.
+        tokio::task::spawn_blocking(move || job.master(crate::conv::WAIT))
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()))
+            .map(|m| (std::sync::Arc::new(m.into_bytes()), crate::conv::HLS_MIME))
     } else {
         let piece = what
             .strip_suffix(".m4s")
@@ -1094,6 +1109,11 @@ pub fn mime_of(s: &str) -> &'static str {
         "webm" => "video/webm",
         "ts" | "m2ts" => "video/mp2t",
         "3gp" => "video/3gpp",
+        // Containers few TVs list: offered as video all the same, the plan converts them (PROTOCOL.md 4b).
+        "avi" => "video/x-msvideo",
+        "flv" => "video/x-flv",
+        "wmv" | "asf" => "video/x-ms-asf",
+        "mpg" | "mpeg" | "vob" => "video/mpeg",
         "m3u8" => "application/vnd.apple.mpegurl",
         "mpd" => "application/dash+xml",
         "mp3" => "audio/mpeg",

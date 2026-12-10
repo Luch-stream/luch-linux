@@ -519,6 +519,191 @@ fn has_word(s: &str, w: &str) -> bool {
         .any(|x| x == w)
 }
 
+/// The RFC 6381 names of the tracks in an fMP4 init segment (what a converted playlist's pieces hold), in its order:
+/// `avc1.64001F`, `hvc1.2.4.L153.B0`, `av01.0.08M.10`, `mp4a.40.2`, `ac-3`, `ec-3`, `opus`, `flac`, `alac`. A master
+/// playlist's CODECS says them, which a Cast receiver reads (PROTOCOL.md 4b, "Cast, AirPlay and DLNA TVs"). A track
+/// of another kind, or a box that does not parse, is left out.
+pub fn init_codecs(init: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    walk(init, &mut out);
+    out
+}
+
+/// The boxes in `d`, as (type, body).
+fn boxes(d: &[u8]) -> Vec<([u8; 4], &[u8])> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i + 8 <= d.len() {
+        let size = u32::from_be_bytes([d[i], d[i + 1], d[i + 2], d[i + 3]]) as usize;
+        let kind = [d[i + 4], d[i + 5], d[i + 6], d[i + 7]];
+        let (head, size) = match size {
+            0 => (8, d.len() - i),
+            1 if i + 16 <= d.len() => {
+                let mut b = [0u8; 8];
+                b.copy_from_slice(&d[i + 8..i + 16]);
+                (16, u64::from_be_bytes(b) as usize)
+            }
+            s => (8, s),
+        };
+        if size < head || i + size > d.len() {
+            break;
+        }
+        out.push((kind, &d[i + head..i + size]));
+        i += size;
+    }
+    out
+}
+
+fn walk(d: &[u8], out: &mut Vec<String>) {
+    for (kind, body) in boxes(d) {
+        match &kind {
+            b"moov" | b"trak" | b"mdia" | b"minf" | b"stbl" => walk(body, out),
+            // Its version and flags, its count, then the sample entries.
+            b"stsd" if body.len() > 8 => {
+                for (entry, e) in boxes(&body[8..]) {
+                    if let Some(c) = entry_codec(&entry, e) {
+                        out.push(c);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A sample entry's name, from its configuration box where the name carries the profile and level.
+fn entry_codec(kind: &[u8; 4], e: &[u8]) -> Option<String> {
+    let tag = std::str::from_utf8(kind).ok()?;
+    // A visual sample entry's fields take 78 bytes before its boxes; a sound one's 28.
+    let child = |skip: usize, want: &[u8; 4]| -> Option<&[u8]> {
+        boxes(e.get(skip..)?)
+            .into_iter()
+            .find(|(k, _)| k == want)
+            .map(|(_, b)| b)
+    };
+    match kind {
+        b"avc1" | b"avc3" => {
+            let c = child(78, b"avcC")?;
+            Some(format!(
+                "{tag}.{:02X}{:02X}{:02X}",
+                c.get(1)?,
+                c.get(2)?,
+                c.get(3)?
+            ))
+        }
+        b"hvc1" | b"hev1" => {
+            let c = child(78, b"hvcC")?;
+            let b1 = *c.get(1)?;
+            let space = ["", "A", "B", "C"][(b1 >> 6) as usize];
+            let compat =
+                u32::from_be_bytes([*c.get(2)?, *c.get(3)?, *c.get(4)?, *c.get(5)?]).reverse_bits();
+            let tier = if b1 & 0x20 != 0 { 'H' } else { 'L' };
+            let mut s = format!("{tag}.{space}{}.{compat:X}.{tier}{}", b1 & 0x1f, c.get(12)?);
+            let mut cons: Vec<u8> = c.get(6..12)?.to_vec();
+            while cons.last() == Some(&0) {
+                cons.pop();
+            }
+            for b in cons {
+                s.push_str(&format!(".{b:X}"));
+            }
+            Some(s)
+        }
+        b"av01" => {
+            let c = child(78, b"av1C")?;
+            let (b1, b2) = (*c.get(1)?, *c.get(2)?);
+            let depth = match (b2 & 0x40 != 0, b2 & 0x20 != 0) {
+                (true, true) => 12,
+                (true, false) => 10,
+                _ => 8,
+            };
+            let tier = if b2 & 0x80 != 0 { 'H' } else { 'M' };
+            Some(format!(
+                "av01.{}.{:02}{tier}.{depth:02}",
+                b1 >> 5,
+                b1 & 0x1f
+            ))
+        }
+        b"mp4a" => {
+            let esds = child(28, b"esds")?;
+            // Version and flags, then the descriptors: the decoder config (4) has the object type, its specific
+            // info (5) the audio object type in its first 5 bits.
+            let d = esds.get(4..)?;
+            let (oti, aot) = esds_types(d)?;
+            Some(match aot {
+                Some(a) => format!("mp4a.{oti:X}.{a}"),
+                None => format!("mp4a.{oti:X}"),
+            })
+        }
+        b"ac-3" | b"ec-3" | b"Opus" | b"fLaC" | b"alac" => Some(tag.to_ascii_lowercase()),
+        _ => None,
+    }
+}
+
+/// The object type and the audio object type in an ES descriptor's (`d`) decoder config.
+fn esds_types(d: &[u8]) -> Option<(u8, Option<u8>)> {
+    // A descriptor: its tag, its length in up to 4 bytes of 7 bits, its body.
+    fn desc(d: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+        let tag = *d.first()?;
+        let (mut len, mut i) = (0usize, 1usize);
+        loop {
+            let b = *d.get(i)?;
+            len = (len << 7) | (b & 0x7f) as usize;
+            i += 1;
+            if b & 0x80 == 0 || i > 4 {
+                break;
+            }
+        }
+        let body = d.get(i..i + len)?;
+        Some((tag, body, &d[i + len..]))
+    }
+    let (tag, es, _) = desc(d)?;
+    if tag != 3 {
+        return None;
+    }
+    // ES_ID, then its flags and what they say follows.
+    let flags = *es.get(2)?;
+    let mut i = 3;
+    if flags & 0x80 != 0 {
+        i += 2;
+    }
+    if flags & 0x40 != 0 {
+        i += 1 + *es.get(i)? as usize;
+    }
+    if flags & 0x20 != 0 {
+        i += 2;
+    }
+    let (tag, dc, _) = desc(es.get(i..)?)?;
+    if tag != 4 {
+        return None;
+    }
+    let oti = *dc.first()?;
+    // The object type, stream type, buffer size, max and average rates: 13 bytes, then the specific info.
+    let aot = dc
+        .get(13..)
+        .and_then(desc)
+        .filter(|(t, _, _)| *t == 5)
+        .and_then(|(_, dsi, _)| dsi.first().map(|b| b >> 3));
+    Some((oti, aot))
+}
+
+/// A master playlist of one variant, `media` (the media playlist's name, relative), with its CODECS, its BANDWIDTH
+/// in bits a second and its RESOLUTION when it has a picture.
+pub fn master_playlist(
+    media: &str,
+    codecs: &[String],
+    bandwidth: u64,
+    size: Option<(u32, u32)>,
+) -> String {
+    let mut inf = format!("BANDWIDTH={bandwidth}");
+    if !codecs.is_empty() {
+        inf.push_str(&format!(",CODECS=\"{}\"", codecs.join(",")));
+    }
+    if let Some((w, h)) = size {
+        inf.push_str(&format!(",RESOLUTION={w}x{h}"));
+    }
+    format!("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-STREAM-INF:{inf}\n{media}\n")
+}
+
 /// What a Google Cast, AirPlay or DLNA TV plays, as a Luch receiver's welcome would say it (PROTOCOL.md 4b, "Cast,
 /// AirPlay and DLNA TVs"), for `plan`: `way` is "cast", "airplay" or "dlna", `model` the model it announces, `sink`
 /// a DLNA renderer's GetProtocolInfo sink. Only what such a TV surely does not play is converted: a model not known
@@ -950,5 +1135,29 @@ mod tests {
         assert_eq!(class(7680, 4320), None);
         assert_eq!(step(23.976), 24);
         assert_eq!(step(59.94), 60);
+    }
+
+    /// A master playlist of one variant: its rate, codecs and size, then the media playlist; what is not an init piece
+    /// names no codecs.
+    #[test]
+    fn a_master_playlist_names_its_variant() {
+        let m = master_playlist(
+            "index.m3u8",
+            &["hvc1.2.4.L153.B0".into(), "mp4a.40.2".into()],
+            12_000_000,
+            Some((3840, 2160)),
+        );
+        assert_eq!(
+            m,
+            "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-INDEPENDENT-SEGMENTS\n\
+             #EXT-X-STREAM-INF:BANDWIDTH=12000000,CODECS=\"hvc1.2.4.L153.B0,mp4a.40.2\",RESOLUTION=3840x2160\n\
+             index.m3u8\n"
+        );
+        assert!(master_playlist("index.m3u8", &[], 1, None).contains("BANDWIDTH=1\n"));
+        assert!(init_codecs(b"not an init piece").is_empty());
+        assert!(
+            init_codecs(&[0, 0, 0, 200, b'm', b'o', b'o', b'v']).is_empty(),
+            "a box longer than the data"
+        );
     }
 }

@@ -319,11 +319,30 @@ pub fn src(url: &str, probed: &Probed, plan: &Plan) -> Value {
     s
 }
 
+/// The peak rate a conversion of `path` is told at in a master playlist: what it is re-encoded at, else the file's
+/// own mean rate with room for its peaks (half as much again).
+fn bandwidth(path: &Path, probed: &Probed, plan: &Plan) -> u64 {
+    let sound = plan.sound.as_ref().map_or(192, |s| s.kbps.max(96)) as u64 * 1000;
+    if let Some(v) = &plan.video {
+        return v.kbps as u64 * 1000 + sound;
+    }
+    let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let dur = probed.probe.dur;
+    if dur > 0.0 && bytes > 0 {
+        (bytes as f64 * 8.0 / dur * 1.5) as u64
+    } else {
+        8_000_000
+    }
+}
+
 /// A file's conversion, made piece by piece on its own thread as the TV asks.
 pub struct Job {
     shared: Arc<(Mutex<State>, Condvar)>,
     starts: Vec<f64>,
     dur: f64,
+    /// Its peak rate in bits a second and its picture's size, as a master playlist says them.
+    bandwidth: u64,
+    size: Option<(u32, u32)>,
     /// Made pieces and bytes, for the log and tests.
     pub plan: Plan,
 }
@@ -435,6 +454,12 @@ impl Job {
             shared: Arc::default(),
             starts: starts.clone(),
             dur: probed.probe.dur,
+            bandwidth: bandwidth(path, probed, &plan),
+            size: plan.video.as_ref().map(|v| (v.w, v.h)).or(probed
+                .probe
+                .v
+                .as_ref()
+                .map(|v| (v.w, v.h))),
             plan,
         });
         let shared = job.shared.clone();
@@ -448,6 +473,18 @@ impl Job {
 
     pub fn playlist(&self) -> String {
         playlist(&self.starts, self.dur)
+    }
+
+    /// The master playlist naming `index.m3u8` with its codecs (from the init piece, made first if need be), its
+    /// rate and size: what a Cast TV is given (PROTOCOL.md 4b, "Cast, AirPlay and DLNA TVs").
+    pub fn master(&self, wait: std::time::Duration) -> Result<String, String> {
+        let init = self.init(wait)?;
+        Ok(luch_proto::convert::master_playlist(
+            "index.m3u8",
+            &luch_proto::convert::init_codecs(&init),
+            self.bandwidth,
+            self.size,
+        ))
     }
 
     pub fn pieces(&self) -> usize {
@@ -919,6 +956,28 @@ mod tests {
         );
         for (i, p) in pieces.iter().enumerate() {
             assert!(mdat(p).len() > 1000, "piece {i}");
+        }
+    }
+
+    /// The master playlist a Cast TV is given names the codecs its pieces really hold (from the init piece), its rate
+    /// and size, and the media playlist.
+    #[tokio::test]
+    async fn a_master_playlist_names_the_codecs() {
+        let mut tv = plain_tv();
+        tv["media_types"] = json!(["video/mp4", HLS]);
+        for (film, want) in [
+            (
+                "clip-hevc.mkv",
+                "CODECS=\"hvc1.1.6.L60.90,mp4a.40.2\",RESOLUTION=320x180",
+            ),
+            ("clip-dts.mkv", "CODECS=\"avc1.64000C,mp4a.40.2\""),
+        ] {
+            let (job, _) = prepare(&media(film), &tv, 0, None, &Tools::default())
+                .unwrap()
+                .unwrap();
+            let m = job.master(WAIT).unwrap();
+            assert!(m.contains(want), "{film}: {m}");
+            assert!(m.ends_with("\nindex.m3u8\n"), "{m}");
         }
     }
 
