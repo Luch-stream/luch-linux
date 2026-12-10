@@ -20,7 +20,7 @@ const { execFileSync } = require("node:child_process");
 
 const DIR = __dirname;
 /** What goes into every package besides the manifest. */
-const FILES = ["core.js", "episodes.js", "session.js", "main.js", "background.js", "content.js", "popup.html", "popup.js", "icon-48.png", "icon-128.png", "_locales"];
+const FILES = ["core.js", "episodes.js", "session.js", "main.js", "background.js", "content.js", "popup.html", "popup.js", "icon-48.png", "icon-128.png", "icons", "_locales"];
 /** The id a copy loaded unpacked gets from manifest.json's `key`. */
 const CHROME_UNPACKED = "enoggfebgncdlpimolmheljkneecempd";
 

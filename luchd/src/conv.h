@@ -42,6 +42,17 @@ typedef struct {
     int novideo;       // 1: the sound alone (an HLS audio rendition)
 } LuchConvCfg;
 
+// The sender's reader of a file it fetches itself: a path "luchio:<what>" is opened with open(what) (NULL: it
+// cannot), read (bytes read, 0 at the end, -1 an error), sought (whence SEEK_SET, SEEK_CUR, SEEK_END or
+// AVSEEK_SIZE 0x10000 for its size; -1 when it cannot) and closed. Its calls come from the converters' threads.
+typedef struct {
+    void *(*open)(const char *what);
+    int (*read)(void *h, uint8_t *buf, int n);
+    int64_t (*seek)(void *h, int64_t off, int whence);
+    void (*close)(void *h);
+} LuchReader;
+void luch_conv_set_reader(const LuchReader *r);
+
 typedef struct LuchConv LuchConv;
 
 int luch_conv_probe(const char *path, LuchProbe *out, char *err, size_t en);
@@ -56,4 +67,8 @@ void luch_conv_close(LuchConv *c);
 // Threads each decoder and software encoder takes from now on; 0 (the default): as many as suit the machine.
 void luch_conv_threads(int n);
 int luch_conv_has_encoder(const char *name);
+// Whether the encoder `name` opens here for `bits` (8 or 10), on the VA-API node `device` for a VA-API one.
+int luch_conv_encoder_opens(const char *name, const char *device, int bits);
+// For a test: the tone map of one 16-bit BT.2020 RGB pixel (`trc` 16: PQ, 18: HLG) to 16-bit BT.709 SDR, in place.
+void luch_conv_tonemap_px(int trc, double peak_nits, uint16_t px[3]);
 #endif

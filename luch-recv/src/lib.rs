@@ -8,6 +8,7 @@ pub mod desktop;
 pub mod gate;
 pub mod input;
 pub mod media;
+pub mod no_picture;
 pub mod opus;
 #[cfg(feature = "gst")]
 pub mod player;

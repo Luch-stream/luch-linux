@@ -107,19 +107,22 @@ impl Draw<'_> {
             } else {
                 (self.p.control, self.p.muted)
             };
-            let glyph = if r.is_projector() {
-                icon::PROJECTOR
+            // Luch's icons, as every platform draws them (luch-parity spec/icons.json): showing now, else its kind.
+            let id = if live {
+                "state-showing"
             } else {
-                icon::TV
+                crate::icons::kind(&r.name, &r.model, None, false, true)
             };
             ui.painter().rect_filled(rect, CornerRadius::same(10), back);
-            ui.painter().text(
-                rect.center(),
-                Align2::CENTER_CENTER,
-                glyph,
-                FontId::proportional(22.0),
-                fore,
-            );
+            if let Some(t) = crate::icons::texture(ui.ctx(), id) {
+                let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+                ui.painter().image(
+                    t.id(),
+                    egui::Rect::from_center_size(rect.center(), vec2(22.0, 22.0)),
+                    uv,
+                    fore,
+                );
+            }
             ui.add_space(4.0);
             ui.vertical(|ui| {
                 ui.set_max_width((ui.available_width() - buttons_width).max(0.0));

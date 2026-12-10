@@ -1,5 +1,5 @@
 [workspace]
-members = ["luch-proto", "luchd", "luchctl", "luch-kms", "luch-recv", "luch-latency", "luch-gui"]
+members = ["luch-proto", "luchd", "luchctl", "luch-kms", "luch-recv", "luch-latency", "luch-gui", "luch-integrations"]
 resolver = "2"
 
 [workspace.dependencies]

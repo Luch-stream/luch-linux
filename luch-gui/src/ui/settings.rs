@@ -4,6 +4,7 @@ use eframe::egui::{vec2, Align, Button, Layout, RichText, Role, Stroke, Ui, Widg
 
 use super::{widgets, Draw};
 use crate::{
+    desktop::{Action, Installed, Item},
     i18n,
     messages::{Command, SenderSettings},
     prefs::Look,
@@ -17,6 +18,7 @@ impl Draw<'_> {
         self.sender(ui);
         self.quiet(ui);
         self.receive_here(ui);
+        self.desktop(ui);
         self.web_settings(ui);
         self.version(ui);
         self.report_card(ui);
@@ -111,6 +113,154 @@ impl Draw<'_> {
             if widgets::segmented(ui, &p, &[&names[0], &names[1], &names[2]], &mut chosen) {
                 self.out.extend(self.model.set_quiet(modes[chosen]));
             }
+        });
+    }
+
+    /// The tray icon and Luch in the desktop's panel and file manager: each only where its desktop is.
+    fn desktop(&mut self, ui: &mut Ui) {
+        let Some(desktop) = self.model.desktop.clone() else {
+            return;
+        };
+        let p = self.p;
+        let busy = self.model.integrating.clone();
+        widgets::card(ui, &p, false, |ui| {
+            ui.label(RichText::new(self.texts.t("desktop")).family(bold()));
+            ui.label(
+                RichText::new(self.texts.t("desktop-hint"))
+                    .small()
+                    .color(p.muted),
+            );
+            if !desktop.tray.flatpak {
+                ui.separator();
+                let mut on = desktop.tray.shown;
+                let hint = if desktop.tray.gnome_shell {
+                    self.texts.t("tray-icon-gnome")
+                } else if desktop.tray.choice == "auto" && desktop.panel_has_luch() {
+                    self.texts.t("tray-icon-panel")
+                } else {
+                    self.texts.t("tray-icon-hint")
+                };
+                widgets::switch(ui, &p, &self.texts.t("tray-icon"), &hint, &mut on);
+                if on != desktop.tray.shown {
+                    self.out.extend(self.model.set_tray_icon(on));
+                }
+                if desktop.tray.choice != "auto"
+                    && ui.small_button(self.texts.t("tray-icon-auto")).clicked()
+                {
+                    self.out.extend(self.model.reset_tray_icon());
+                }
+            }
+            for item in &desktop.items {
+                ui.separator();
+                self.integration(
+                    ui,
+                    item,
+                    busy.as_ref().is_some_and(|(id, _)| *id == item.id),
+                    busy.is_some(),
+                );
+            }
+            if let Some((id, answer)) = self.model.integrated.clone() {
+                let package = desktop
+                    .items
+                    .iter()
+                    .find(|i| i.id == id)
+                    .map(|i| i.package.clone())
+                    .unwrap_or_default();
+                let line = match &answer {
+                    Ok(next) if next.is_empty() => self.texts.t("next-done"),
+                    Ok(next) => match next.as_str() {
+                        "relogin" => self.texts.t("next-relogin"),
+                        "add-widget" => self.texts.t("next-add-widget"),
+                        "restart-files" => self.texts.t("next-restart-files"),
+                        "turn-on-tile" => self.texts.t("next-turn-on-tile"),
+                        "package" => self.texts.tf("next-package", &[("package", &package)]),
+                        _ => self.texts.t("next-done"),
+                    },
+                    Err(why) => self.texts.tf("integration-failed", &[("reason", why)]),
+                };
+                ui.separator();
+                ui.label(RichText::new(line).small());
+            }
+        });
+    }
+
+    /// One integration: what it is, where it is installed, its button.
+    /// `busy` while this one is installed or removed, `any` while one is: the others wait.
+    fn integration(&mut self, ui: &mut Ui, item: &Item, busy: bool, any: bool) {
+        let p = self.p;
+        let package = [("package", item.package.as_str())];
+        let mut facts = vec![match item.installed {
+            Installed::User => self.texts.t("integration-installed-user"),
+            Installed::System => self.texts.tf("integration-installed-system", &package),
+            Installed::No if !item.can_install => self.texts.tf("integration-package", &package),
+            Installed::No => self.texts.t("integration-not-installed"),
+        }];
+        if !item.version.is_empty() {
+            let version = [("version", item.version.as_str())];
+            facts.push(self.texts.tf("integration-version", &version));
+        }
+        match item.enabled {
+            Some(false) if item.id == "plasma" => {
+                facts.push(self.texts.t("integration-not-placed"))
+            }
+            Some(false) => facts.push(self.texts.t("integration-off")),
+            _ => {}
+        }
+        let mut notes = Vec::new();
+        if item.update {
+            let version = [("version", item.shipped.as_str())];
+            notes.push(self.texts.tf("integration-update", &version));
+        }
+        if item.relogin {
+            notes.push(self.texts.t("integration-relogin"));
+        }
+        if !item.needs.is_empty() {
+            let needs = [("package", item.needs.as_str())];
+            notes.push(self.texts.tf("integration-needs", &needs));
+        }
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                let name = match item.id.as_str() {
+                    "gnome-shell" => self.texts.t("integration-gnome-shell"),
+                    "plasma" => self.texts.t("integration-plasma"),
+                    "phosh" => self.texts.t("integration-phosh"),
+                    "nautilus" => self.texts.t("integration-nautilus"),
+                    _ => self.texts.t("integration-dolphin"),
+                };
+                ui.label(name);
+                ui.label(RichText::new(facts.join(" · ")).small().color(p.muted));
+                for n in &notes {
+                    ui.label(RichText::new(n).small());
+                }
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if busy {
+                    ui.spinner();
+                    return;
+                }
+                // Laid out from the right: the removal last.
+                if item.removable() {
+                    let name = if item.installed == Installed::System {
+                        self.texts.t("integration-remove-own")
+                    } else {
+                        self.texts.t("integration-remove")
+                    };
+                    if ui.add_enabled(!any, Button::new(name)).clicked() {
+                        self.out.extend(self.model.remove_integration(&item.id));
+                    }
+                }
+                let action = item.action().map(|a| match a {
+                    Action::Install => self.texts.t("integration-install"),
+                    Action::Update => self.texts.t("integration-update-now"),
+                    Action::Enable => self.texts.t("integration-enable"),
+                });
+                if let Some(action) = action {
+                    if ui.add_enabled(!any, Button::new(action)).clicked() {
+                        self.out.extend(self.model.install_integration(&item.id));
+                    }
+                }
+            });
         });
     }
 

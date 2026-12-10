@@ -2734,6 +2734,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "luch-integrations"
+version = "0.6.2"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "luch-kms"
 version = "0.6.2"
 dependencies = [
@@ -2816,6 +2823,7 @@ dependencies = [
  "gstreamer-video",
  "ksni",
  "libc",
+ "luch-integrations",
  "luch-latency",
  "luch-proto",
  "luch-recv",
@@ -4080,6 +4088,7 @@ checksum = "eddd3ca559203180a307f12d114c268abf583f59b03cb906fd0b3ff8646c1147"
 dependencies = [
  "base64 0.22.1",
  "bytes",
+ "futures-channel",
  "futures-core",
  "futures-util",
  "http",

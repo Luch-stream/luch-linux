@@ -119,6 +119,13 @@ jobs:
           sh /tmp/android/protocol/sync.sh /tmp/copy
           diff -r /tmp/copy luch-proto/protocol
 
+      # assets/transports is the one source of Luch's symbolic icons: its outputs are what SHA256SUMS says, and every
+      # copy here (GNOME, the KDE widget, the browser extension, luch-gui, luchd's tray) is the one icons.copies lists.
+      - name: Icons, and luch-linux's copies of them
+        run: |
+          python3 -m unittest discover -s assets/transports -p 'test_*.py'
+          python3 assets/transports/check-copies.py --against assets/transports
+
       - name: Test the GNOME extension
         run: node --test gnome-extension/tests/*.mjs
 
@@ -157,6 +164,10 @@ jobs:
       - name: The KDE widget finds Luch however it was installed
         run: sh packaging/plasmoid/test-luchctl.sh
 
+      # What distributions build the desktops' packages with, without Rust (Makefile, README.md "For packagers").
+      - name: The packagers' install targets
+        run: make check-integrations
+
       - name: Package
         run: |
           name=luch-linux-${GITHUB_REF_NAME//\//-}-$ARCH
@@ -166,14 +177,15 @@ jobs:
           cp -r contrib docs install.sh README.md README.ru.md LICENSE "$name/"
           cp -r browser-extension "$name/"
           cp -r gnome-extension/luch@toxblh.github.io "$name/gnome-extension/"
+          # The KDE widget's files: install.sh keeps them for the window to install (share/luch/integrations).
+          mkdir -p "$name/packaging/plasmoid" && cp -r packaging/plasmoid/metadata.json packaging/plasmoid/contents "$name/packaging/plasmoid/"
+          cp Makefile "$name/"
           cp assets/luch.svg "$name/assets/"
           sed -n 's/^version = "\(.*\)"/\1/p' luchd/Cargo.toml | head -1 > "$name/VERSION"
-          (cd gnome-extension/luch@toxblh.github.io && zip -qr "$GITHUB_WORKSPACE/luch@toxblh.github.io.shell-extension.zip" .)
-          cp "luch@toxblh.github.io.shell-extension.zip" "$name/"
-          # The KDE Plasma widget on its own: "Install Widget From Local File…" or kpackagetool6 -i; it finds Luch or
-          # offers to install it (packaging/plasmoid).
-          (cd packaging/plasmoid && zip -qr "$GITHUB_WORKSPACE/luch-kde-plasmoid.plasmoid" metadata.json contents)
-          cp luch-kde-plasmoid.plasmoid "$name/"
+          # GNOME's extension and the KDE Plasma widget on their own ("Install Widget From Local File…" or
+          # kpackagetool6 -i; the widget finds Luch or offers to install it): the window installs the same files.
+          make dist-integrations
+          cp "luch@toxblh.github.io.shell-extension.zip" luch-kde-plasmoid.plasmoid "$name/"
           tar czf "$name.tar.gz" "$name"
           # luchd and the one-line install check the download against it (luchd/src/update.rs, install.sh).
           sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"

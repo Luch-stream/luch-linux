@@ -1066,6 +1066,76 @@ impl Message for MediaCmd {
     const T: &'static str = "media_cmd";
 }
 
+/// What a mirroring sender's capture shows now (sender_stats.json's `capture`): the whole screen, drawn.
+pub const CAPTURE_SCREEN: &str = "screen";
+/// One app or window is shared and it is not on the sender's screen: nothing new is drawn.
+pub const CAPTURE_APP_HIDDEN: &str = "app_hidden";
+/// The sender's screen is off, asleep or locked.
+pub const CAPTURE_SCREEN_OFF: &str = "screen_off";
+
+/// A number of zero or more; a negative one or one of the wrong type reads as absent.
+fn not_negative<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
+    Ok(lenient::<D, f64>(d)?.filter(|n| *n >= 0.0))
+}
+
+/// `capture`: one of the three the schema names; another reads as absent (PROTOCOL.md 4, "When sound comes and no
+/// picture").
+fn capture<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(lenient::<D, String>(d)?
+        .filter(|c| [CAPTURE_SCREEN, CAPTURE_APP_HIDDEN, CAPTURE_SCREEN_OFF].contains(&c.as_str())))
+}
+
+/// The mirroring sender's own figures, once a second (PROTOCOL.md 4; protocol/schema/sender_stats.json).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SenderStats {
+    /// The control connection's round trip; Some(None), null, before the first pong.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "nullable")]
+    pub rtt_ms: Option<Option<f64>>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "not_negative"
+    )]
+    pub host_ms: Option<f64>,
+    /// Video frames sent in the last second; 0 when the encoder made none.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "not_negative"
+    )]
+    pub fps: Option<f64>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "not_negative"
+    )]
+    pub mbps: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub encoder: Option<String>,
+    /// WxH as encoded; another form reads as absent.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "size")]
+    pub res: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub virtual_monitor: Option<bool>,
+    /// `screen`, `app_hidden` or `screen_off` ([`CAPTURE_SCREEN`]...); None when the sender does not say.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "capture")]
+    pub capture: Option<String>,
+}
+
+/// `res`: digits, x, digits.
+fn size<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(lenient::<D, String>(d)?.filter(|r| {
+        r.split_once('x').is_some_and(|(w, h)| {
+            !w.is_empty()
+                && !h.is_empty()
+                && w.bytes().all(|b| b.is_ascii_digit())
+                && h.bytes().all(|b| b.is_ascii_digit())
+        })
+    }))
+}
+
+impl Message for SenderStats {
+    const T: &'static str = "sender_stats";
+}
+
 impl Welcome {
     /// `hw.display`, or an empty one.
     pub fn display(&self) -> Display {

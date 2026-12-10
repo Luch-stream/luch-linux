@@ -21,15 +21,18 @@ Sunshine/Moonlight: служба находит приёмники в локал
    curl -fsSL https://github.com/Luch-stream/luch-linux/releases/latest/download/install.sh | sh
    ```
 
-2. Откройте **Луч** на телевизоре и выберите его в меню в правом верхнем углу экрана.
+2. Откройте **Луч** на телевизоре, затем **Luch** в меню приложений этого компьютера, и выберите телевизор.
 
-   <img src="docs/img/menu.ru.png" width="420" alt="Меню в правом верхнем углу: Луч, в нём «Телевизор в гостиной» и «Проектор в спальне»">
+Лучу всё равно, какой у вас Linux и рабочий стол: одно и то же окно (приёмники, показ экрана, настройки; английский,
+украинский, русский), значок в трее (что показывается, телевизоры, «Открыть Luch») и `luchctl` в терминале работают
+везде. Луч в собственных местах рабочего стола ставится по вашему выбору, в окне: **Настройки → Встраивание в рабочий
+стол** (ниже): меню в правом верхнем углу GNOME, виджет KDE Plasma, плитка Phosh, «Показать на ТВ» в «Файлах» GNOME и
+Dolphin.
 
-В первый раз выйдите из сеанса и войдите снова: тогда GNOME покажет Луч в этом меню. На телевизор Луч ставится из
-[luch-android](https://github.com/Toxblh/luch-android). Когда выйдет новая версия, в меню появится **Обновить до …**:
-одно нажатие, показ оно не прервёт. KDE и другие рабочие столы: **Luch** в меню приложений открывает окно с
-приёмниками, показом экрана и настройками (английский, украинский, русский); «Показать на ТВ» в меню файлового
-менеджера и `luchctl` в терминале тоже работают; вне GNOME, пока что-то показывается, в трее есть значок, которым это можно остановить. Steam Deck: ярлык **Установить Луч** с сайта, с панелью для игрового режима (см. [Steam Deck](#steam-deck)). Пароль нужен
+<img src="docs/img/menu.ru.png" width="420" alt="Меню в правом верхнем углу: Луч, в нём «Телевизор в гостиной» и «Проектор в спальне»">
+
+На телевизор Луч ставится из [luch-android](https://github.com/Toxblh/luch-android). Когда выйдет новая версия, окно и
+меню скажут **Обновить до …**: одно нажатие, показ оно не прервёт. Steam Deck: ярлык **Установить Луч** с сайта, с панелью для игрового режима (см. [Steam Deck](#steam-deck)). Пароль нужен
 для того, что может сделать только система: поставить недостающие пакеты, разрешить быстрому режиму читать экран,
 включить поиск устройств в сети и пропустить ТВ через файрвол; если отказаться, Луч всё равно установится, только без
 быстрого режима.
@@ -50,7 +53,9 @@ Sunshine/Moonlight: служба находит приёмники в локал
 | `luch-gui` | Окно для любого рабочего стола: приёмники, показ экрана, настройки. Ещё один клиент D-Bus API. |
 | `luch-recv` | Наоборот: этот компьютер как приёмник. Экран другого отправителя (телефона, Mac, другого `luchd`) в окне, со звуком; сопрягается по коду, как телевизор ([luch-recv/README.md](luch-recv/README.md)). |
 | `luch-latency` | Лаборатория задержки: тестовая картинка и анализ видео обоих экранов с телефона на 240 fps ([docs/latency-lab.md](docs/latency-lab.md)). |
+| `luch-integrations` | Луч в рабочих столах: находит GNOME Shell, KDE Plasma, Phosh, «Файлы» GNOME и Dolphin, ставит их часть для одного человека из собственных копий Луча, обновляет её и не трогает то, что поставил системный пакет. |
 | `gnome-extension/` | Переключатель «Луч» в быстрых настройках GNOME Shell. |
+| `packaging/plasmoid/` | Виджет KDE Plasma. |
 | `phosh-plugin/` | Тот же переключатель в быстрых настройках Phosh (телефоны: PinePhone, Librem 5, postmarketOS, ALT Mobile). |
 | `docs/dbus.ru.md` | Описание D-Bus API. |
 
@@ -150,8 +155,8 @@ git clone https://github.com/Luch-stream/luch-linux && cd luch-linux
 
 В копии репозитория `install.sh` собирает и ставит `luchd`, `luchctl`, `luch-kms`, `luch-recv` и `luch-gui` в `~/.cargo/bin`, выдаёт
 право `CAP_SYS_ADMIN` копии `luch-kms`, принадлежащей root (спросит sudo), ставит и запускает пользовательскую службу
-`luchd`, ставит расширение GNOME, добавляет окно в меню приложений и «Показать на ТВ» в файловые менеджеры (ниже). Выйдите из сеанса и
-войдите снова, чтобы GNOME Shell подхватил расширение.
+`luchd`, добавляет окно в меню приложений и кладёт части рабочих столов в `~/.local/share/luch/integrations`, чтобы
+окно их ставило (встраивание в рабочий стол, ниже).
 
 Вручную:
 
@@ -162,8 +167,7 @@ sudo setcap cap_sys_admin+ep /usr/local/libexec/luch/luch-kms                   
 install -Dm644 contrib/luchd.service ~/.config/systemd/user/luchd.service
 printf '[Service]\nEnvironment=LUCH_KMS=/usr/local/libexec/luch/luch-kms\n' >>~/.config/systemd/user/luchd.service
 systemctl --user daemon-reload && systemctl --user enable --now luchd
-cp -r gnome-extension/luch@toxblh.github.io ~/.local/share/gnome-shell/extensions/
-gnome-extensions enable luch@toxblh.github.io           # на Wayland — после повторного входа
+make install-integrations DESTDIR= PREFIX=$HOME/.local   # части рабочих столов, чтобы их ставило окно
 ```
 
 Зачем `CAP_SYS_ADMIN`: ядро отдаёт дескрипторы чужих буферов экрана только привилегированным
@@ -200,9 +204,11 @@ root (меню один раз спросит пароль). Копия root д�
 поздно, как ТВ, а не раньше них; ждать может только звук, картинка на этом экране — источник (docs/dbus.ru.md,
 `LocalInStep`). На телевизоре кнопка OK на пульте показывает оверлей со статистикой.
 
-**Phosh** (телефоны и планшеты, Phosh 0.43 и новее): пакет `luch-phosh` в ALT или из исходников:
+**Phosh** (телефоны и планшеты, Phosh 0.43 и новее): пакет `luch-phosh` в ALT (встраивание в рабочий стол в окне
+просит систему поставить его через PackageKit и включает плитку) или из исходников:
 `meson setup build phosh-plugin && meson compile -C build && sudo meson install -C build` (нужны GTK 3, json-glib,
-meson). Затем включите его в *Мобильных настройках → Быстрые настройки* (`phosh-mobile-settings`) или командой
+meson; Rust не нужен). Phosh берёт плагины только из своей папки (`<libdir>/phosh/plugins`), поэтому для одного
+человека плитку не поставить. Затем включите его в *Мобильных настройках → Быстрые настройки* (`phosh-mobile-settings`) или командой
 `gsettings set sm.puri.phosh.plugins quick-settings "['luch-quick-setting']"` (с Phosh 0.59:
 `mobi.phosh.shell.plugins`; плитки, что там уже есть, оставьте в списке). Плитка **Луч** включена, пока идёт показ, под
 ней имя ТВ; нажатие останавливает показ или показывает экран на ТВ, на который показывали последним (иначе на первый
@@ -316,6 +322,55 @@ luchd или в его окружении (docs/dbus.md, `SendReport`).
 **Свой интерфейс:** всё доступно на сессионной шине, см. [docs/dbus.ru.md](docs/dbus.ru.md) (в том числе `Info`,
 `SetAudio`/`GetAudio`, `Reports`, `ReportUrl`, `DismissReport`, `Report`, `SendReport`, `Known`, `Wake`,
 `LearnWake`, `SetWake`).
+
+## Встраивание в рабочий стол
+
+Ничего из этого не обязательно; каждая часть предлагается в окне, **Настройки → Встраивание в рабочий стол**, только
+там, где есть её рабочий стол, с состоянием (установлено для вас, установлено системным пакетом, выключено, готово
+обновление) и кнопками **Установить**, **Обновить**, **Включить** или **Удалить**. `luchctl desktop` показывает то
+же, `luchctl desktop install plasma` ставит одну.
+
+| Что | Для одного человека ставится в | Системный пакет (ALT) |
+|---|---|---|
+| Меню GNOME Shell (быстрые настройки) | `~/.local/share/gnome-shell/extensions/luch@toxblh.github.io`, включается через `gnome-extensions enable` (на Wayland GNOME Shell загрузит его при следующем входе: окно об этом скажет) | `gnome-shell-extension-luch` |
+| Виджет KDE Plasma | `~/.local/share/plasma/plasmoids/toxblh.luch.panel` через `kpackagetool6`; он появляется в системном трее, а на панель ставится через «Добавить виджеты… → Луч» | `plasma-applet-luch` |
+| Плитка Phosh | только системный пакет: просим PackageKit, затем включаем в `mobi.phosh.shell.plugins` (`sm.puri.phosh.plugins` до Phosh 0.59) | `luch-phosh` |
+| «Показать на ТВ» в «Файлах» GNOME | `~/.local/share/nautilus-python/extensions/luch.py` (нужен `nautilus-python`) | `luch-nautilus` |
+| «Показать на ТВ» в Dolphin | `~/.local/share/kio/servicemenus` | `luch-dolphin` |
+
+Они ставятся без сети, из копий, которые Луч несёт с собой (`share/luch/integrations` рядом с его программами), и
+никогда поверх копии системного пакета («установлено системным пакетом»). Когда Луч обновляется, luchd при следующем
+запуске обновляет поставленные для вас копии, оставляя их включёнными или выключенными, как было.
+
+**Значок в трее** (StatusNotifierItem: KDE, Xfce, Cinnamon, MATE, Budgie, LXQt, панели Sway и Hyprland…) есть всегда:
+что показывается, с **Остановить**, телевизоры, на которые можно показать экран, **Открыть Luch**. «Значок в трее» в
+настройках, `luchctl tray on|off|auto` или `TrayIcon` по D-Bus; на `auto` (по умолчанию) он выключен там, где включено
+расширение GNOME или виджет KDE Луча, чтобы Луч не был на панели дважды, и в GNOME Shell, который показывает значки в
+трее только с расширением вроде AppIndicator.
+
+## Для сборщиков пакетов
+
+Луч собирается одним исходным пакетом, части которого не тянут друг за другом рабочие столы:
+
+| Пакет | Что в нём | Зависит от |
+|---|---|---|
+| `luch` | `luchd`, `luchctl`, `luch-kms`, `luch-recv`, `luch-gui`, пользовательские службы, `share/luch/integrations` | Avahi, PipeWire, плагины GStreamer; ничего от GNOME и KDE |
+| `gnome-shell-extension-luch` (noarch) | `share/gnome-shell/extensions/luch@toxblh.github.io` | `luch`, `gnome-shell` ≥ самой старой `shell-version` из его `metadata.json` |
+| `plasma-applet-luch` (noarch) | `share/plasma/plasmoids/toxblh.luch.panel` | `luch`, Plasma 6 |
+| `luch-nautilus` (noarch) | `share/nautilus-python/extensions/luch.py` | `luch`, `nautilus-python` |
+| `luch-dolphin` (noarch) | `share/kio/servicemenus/luch-*.desktop` | `luch` |
+| `luch-phosh` | `<libdir>/phosh/plugins/libphosh-plugin-luch-quick-setting.so` и `.plugin` | `luch`, `phosh` |
+
+Частям рабочих столов Rust не нужен: `make install-gnome-extension`, `install-plasmoid`, `install-nautilus`,
+`install-dolphin` и `install-phosh` (meson: GTK 3, json-glib) с `DESTDIR=` и `PREFIX=/usr` ставят каждую отдельно,
+`make install-integrations` — собственные копии Луча в `share/luch/integrations` (для основного пакета), `make
+check-integrations` проверяет их все. Своей схемы настроек и переводов у расширения пока нет; цель скомпилирует их,
+когда они появятся. [build-aux/altlinux/luch.spec.in](build-aux/altlinux/luch.spec.in) — спек ALT для всех них.
+
+До 0.7.0 пакет `luch` сам нёс меню файловых менеджеров. Пакет, который выносит их отдельно, может сохранить их тем, у
+кого они были: заменяя такой `luch`, его `%pre` пишет имена бывших там меню (`nautilus`, `dolphin`, по одному в
+строке) в `/var/lib/luch/menus-before-upgrade`, а luchd один раз ставит их каждому человеку при следующем входе, если
+файловый менеджер есть, а `luch-nautilus` или `luch-dolphin` их не принесли, и говорит об этом уведомлением.
 
 ## Обновления
 

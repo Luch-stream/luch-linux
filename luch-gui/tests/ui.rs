@@ -6,6 +6,7 @@ use std::time::Instant;
 use eframe::egui::{accesskit::Role, Ui};
 use egui_kittest::{kittest::Queryable, Harness};
 use luch_gui::{
+    desktop::Desktop,
     direct::{Offers, Status},
     i18n::{Texts, LANGUAGES},
     known::{Info, Known},
@@ -77,6 +78,11 @@ fn draw_rig(ui: &mut Ui, rig: &mut Rig) {
 }
 
 fn window(model: Model, language: &str) -> Harness<'static, Rig> {
+    window_sized(model, language, 720.0)
+}
+
+/// A window tall enough for the whole settings page in view.
+fn window_sized(model: Model, language: &str, height: f32) -> Harness<'static, Rig> {
     let rig = Rig {
         model,
         view: View::default(),
@@ -85,7 +91,7 @@ fn window(model: Model, language: &str) -> Harness<'static, Rig> {
         ready: false,
     };
     let mut harness = Harness::builder()
-        .with_size([460.0, 720.0])
+        .with_size([460.0, height])
         .build_ui_state(draw_rig, rig);
     harness.run_steps(3);
     harness
@@ -236,7 +242,10 @@ fn the_code_goes_to_luchd() {
 fn settings_change_the_window_and_luchd() {
     let mut h = window(model(), "en");
     press(&mut h, "Settings");
-    assert_eq!(h.state().sent, [Command::LoadReceiving]);
+    assert_eq!(
+        h.state().sent,
+        [Command::LoadReceiving, Command::LoadDesktop]
+    );
     h.state_mut().sent.clear();
     press(&mut h, "Light");
     assert_eq!(h.state().view.prefs.look, Look::Light);
@@ -738,7 +747,11 @@ fn receiving_on_this_computer_is_switched() {
     h.run_steps(3);
     assert_eq!(
         h.state().sent,
-        [Command::LoadReceiving, Command::SetReceiving(true)]
+        [
+            Command::LoadReceiving,
+            Command::LoadDesktop,
+            Command::SetReceiving(true)
+        ]
     );
 }
 
@@ -759,7 +772,7 @@ fn a_report_is_written_and_sent_only_when_asked() {
     h.run_steps(3);
     press(&mut h, "Send to the Developers");
     assert_eq!(
-        h.state().sent[1..],
+        h.state().sent[2..],
         [
             Command::Report(String::new(), r#"{"files":[]}"#.into()),
             Command::SendReport("/home/a/Downloads/r.zip".into())
@@ -1085,4 +1098,137 @@ fn miracast_screens_are_searched_for_beside_a_list_and_maybe_screens_come_under_
     h.get_by_label("Show: Strict TV");
     press(&mut h, "Search Miracast Screens");
     assert_eq!(h.state().sent, [Command::FindMiracast]);
+}
+
+/// Luch in a KDE desktop with GNOME Files: the tray switch, the widget installed from the copy Luch ships, what to do
+/// next, and Phosh's tile asked of the system's packages.
+#[test]
+fn desktop_integrations_are_installed_from_the_settings() {
+    let mut m = model();
+    let json = r#"{"tray": {"choice": "auto", "shown": true, "gnome_shell": false, "flatpak": false},
+      "items": [
+        {"id": "gnome-shell", "here": false, "installed": "none", "can_install": true},
+        {"id": "plasma", "here": true, "installed": "none", "user_copy": false, "enabled": null,
+         "version": "", "shipped": "1.2", "can_install": true, "package": "plasma-applet-luch"},
+        {"id": "phosh", "here": true, "installed": "none", "can_install": false, "package": "luch-phosh"},
+        {"id": "nautilus", "here": true, "installed": "user", "user_copy": true, "update": true,
+         "shipped": "", "can_install": true, "package": "luch-nautilus"}
+      ]}"#;
+    m.apply(Event::Desktop(Desktop::parse(json)), Instant::now());
+    let mut h = window_sized(m, "en", 2400.0);
+    press(&mut h, "Settings");
+    h.state_mut().sent.clear();
+    assert!(h
+        .query_by_label("GNOME Shell: Luch in the top bar's menu")
+        .is_none());
+
+    h.get_by_role_and_label(Role::CheckBox, "Show tray icon")
+        .click();
+    h.run_steps(3);
+    assert_eq!(h.state().sent, [Command::SetTrayIcon("off".into())]);
+    h.state_mut().sent.clear();
+
+    // KDE's widget, then GNOME Files' menu brought up to date, then the Phosh tile's package.
+    let installs: Vec<_> = h.query_all_by_label("Install").collect();
+    assert_eq!(installs.len(), 2);
+    installs[0].click();
+    h.run_steps(3);
+    assert_eq!(
+        h.state().sent,
+        [Command::InstallIntegration("plasma".into())]
+    );
+    let t = Instant::now();
+    h.state_mut().model.apply(
+        Event::Integrated("plasma".into(), Ok("add-widget".into())),
+        t,
+    );
+    h.run_steps(3);
+    assert!(h.query_by_label_contains("Add Widgets…").is_some());
+
+    h.state_mut().sent.clear();
+    press(&mut h, "Update");
+    assert_eq!(
+        h.state().sent,
+        [Command::InstallIntegration("nautilus".into())]
+    );
+    // One at a time: the others wait for its answer.
+    h.state_mut().sent.clear();
+    h.query_all_by_label("Install").nth(1).unwrap().click();
+    h.run_steps(3);
+    assert!(h.state().sent.is_empty());
+    h.state_mut().model.apply(
+        Event::Integrated("nautilus".into(), Ok("restart-files".into())),
+        t,
+    );
+
+    h.state_mut().sent.clear();
+    // The widget's row still offers it until luchd's list comes: the tile's is the second.
+    h.query_all_by_label("Install").nth(1).unwrap().click();
+    h.run_steps(3);
+    assert_eq!(
+        h.state().sent,
+        [Command::InstallIntegration("phosh".into())]
+    );
+    h.state_mut()
+        .model
+        .apply(Event::Integrated("phosh".into(), Ok("package".into())), t);
+    assert_eq!(h.state().model.integrating, Some(("phosh".into(), true)));
+    h.state_mut().model.apply(
+        Event::IntegrationChanged("phosh".into(), "no package luch-phosh".into()),
+        t,
+    );
+    h.run_steps(3);
+    assert_eq!(h.state().model.integrating, None);
+    assert!(h.query_by_label_contains("no package luch-phosh").is_some());
+
+    // PackageKit may fail before luchd's answer comes: its signal first, then "package".
+    h.state_mut().sent.clear();
+    h.query_all_by_label("Install").nth(1).unwrap().click();
+    h.run_steps(3);
+    let model = &mut h.state_mut().model;
+    model.apply(
+        Event::IntegrationChanged("phosh".into(), "no PackageKit".into()),
+        t,
+    );
+    model.apply(Event::Integrated("phosh".into(), Ok("package".into())), t);
+    assert_eq!(model.integrating, None);
+    assert_eq!(
+        model.integrated,
+        Some(("phosh".into(), Err("no PackageKit".into())))
+    );
+}
+
+#[test]
+fn gnomes_extension_from_the_system_package_is_turned_on() {
+    let mut m = model();
+    let json = r#"{"tray": {"choice": "auto", "shown": false, "gnome_shell": true, "flatpak": false,
+                            "panel_has_luch": false},
+      "items": [
+        {"id": "gnome-shell", "here": true, "installed": "system", "user_copy": false, "enabled": false,
+         "version": "0.7.0", "shipped": "0.7.0", "can_install": true, "package": "gnome-shell-extension-luch"}
+      ]}"#;
+    m.apply(Event::Desktop(Desktop::parse(json)), Instant::now());
+    let mut h = window_sized(m, "en", 2400.0);
+    press(&mut h, "Settings");
+    assert!(h
+        .query_by_label_contains("Installed by the system package gnome-shell-extension-luch")
+        .is_some());
+    assert!(
+        h.query_by_label("Remove").is_none(),
+        "the package's to remove"
+    );
+    h.state_mut().sent.clear();
+    press(&mut h, "Turn on");
+    assert_eq!(
+        h.state().sent,
+        [Command::InstallIntegration("gnome-shell".into())]
+    );
+    h.state_mut().model.apply(
+        Event::Integrated("gnome-shell".into(), Ok("relogin".into())),
+        Instant::now(),
+    );
+    h.run_steps(3);
+    assert!(h
+        .query_by_label_contains("Log out and back in once")
+        .is_some());
 }

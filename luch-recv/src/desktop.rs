@@ -60,6 +60,12 @@ pub trait Prompt: Send + Sync {
     fn ask(&self, sender: &str, question: &str) -> Option<Asked>;
     /// Says something; a later `tell` with the same `key` replaces it.
     fn tell(&self, key: &str, summary: &str, body: &str);
+    /// As `tell`, but it stays up (over a fullscreen window too, where the desktop allows) until `untell`.
+    fn tell_until_untold(&self, key: &str, summary: &str, body: &str) {
+        self.tell(key, summary, body)
+    }
+    /// Takes down what the last `tell` with `key` said, if it is still up.
+    fn untell(&self, _key: &str) {}
 }
 
 /// The code as people read it: "123 456".

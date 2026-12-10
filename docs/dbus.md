@@ -502,7 +502,9 @@ group: `{"state": "connecting", "way": "wifi-direct", "step", "say"}` (as `Mirro
   frame) and `sent` (IDRs forced). At most one IDR per 500 ms for the whole session; a request within that wait is
   kept and served at its end.
 
-The same sender numbers are sent to the receiver (`sender_stats`) for its on-screen overlay.
+The same sender numbers are sent to the receiver (`sender_stats`, protocol/schema/sender_stats.json) for its on-screen
+overlay, with `capture` (`screen`, or `screen_off` when the screen saver says the screen is off or locked) so that a
+receiver that gets sound and no picture can say why; there `virtual_monitor` is true or false, here its connector.
 
 Mirroring to a Miracast sink, `receiver` holds the session instead: `way` (`miracast`), `sink`, `agent`, `mode`,
 `codec`, `sound`, `latency_mode`, `idr_requests`, `mbps`, `quirks`, `hdcp_offered`, `uibc_offered` and the stream's
@@ -1025,6 +1027,73 @@ To check the certificate fingerprint on the laptop:
 ```sh
 openssl x509 -in "${XDG_CONFIG_HOME:-$HOME/.config}/luch/web-cert.pem" -noout -fingerprint -sha256
 ```
+
+## Desktop integration
+
+Luch in the desktops' own places, each optional (README.md, "Desktop integration"; luch-integrations): GNOME Shell's
+extension, KDE Plasma's widget, Phosh's tile, the menus of GNOME Files and Dolphin, and the tray icon.
+
+### `Integrations() → s`
+
+JSON: `tray` and `items`.
+
+`tray`: `choice` (`TrayIcon`), `shown` (whether the icon is there now), `gnome_shell` (the desktop is GNOME Shell,
+which shows no tray icon without an extension: front-ends offer Luch's own extension there), `flatpak` (never an icon),
+`panel_has_luch` (this session's panel has Luch's menu: GNOME's extension on in GNOME Shell, or Plasma's widget in a
+panel or the tray in Plasma; `auto` then hides the icon). Asking also decides the icon again (an extension or widget switched on or off since).
+
+`items`, one per integration, whether its desktop is on this computer or not:
+
+| Key | |
+|---|---|
+| `id` | `gnome-shell`, `plasma`, `phosh`, `nautilus`, `dolphin` |
+| `here` | its desktop or file manager is installed (`gnome-shell`, `plasmashell`, `phosh`, `nautilus`, `dolphin`): offer it only then |
+| `installed` | `none`, `user` (for this person, in `~/.local/share`), `system` (by a package, in `XDG_DATA_DIRS` or Phosh's plugin folder) |
+| `user_copy` | a copy of the person's own exists, also beside a system one (which it then hides) |
+| `enabled` | GNOME: `gnome-extensions info` (or, before the next login, `org.gnome.shell enabled-extensions`); Plasma: the widget in a panel or the system tray (`plasma-org.kde.plasma.desktop-appletsrc`); Phosh: the tile in `mobi.phosh.shell.plugins` / `sm.puri.phosh.plugins` `quick-settings`; `null` where unknown or not a thing |
+| `version`, `shipped` | the installed copy's version and the one this Luch carries (`metadata.json`; empty for the menus and the tile) |
+| `update` | the person's copy differs from the one this Luch carries |
+| `can_install` | Luch carries a copy (`share/luch/integrations` beside its programs, or `LUCH_INTEGRATIONS`); `false` for Phosh, which loads plugins only from its own folder |
+| `needs` | a package it needs that is missing (`nautilus-python`) |
+| `package` | the system package that brings it (`gnome-shell-extension-luch`, `plasma-applet-luch`, `luch-phosh`, `luch-nautilus`, `luch-dolphin`) |
+| `relogin` | installed, but the running GNOME Shell has not loaded it, or runs another version: it shows after the next login |
+
+### `InstallIntegration(s id) → s`, `RemoveIntegration(s id) → s`
+
+Install (or update) for this person from the copy Luch carries, and switch on: GNOME by `gnome-extensions enable`,
+else in `enabled-extensions` for the next login; Plasma with `kpackagetool6` (else the same files copied); the menus
+with luchctl's full path where it is not in `/usr/bin` (quoted as the Desktop Entry Specification says). Never over a
+system package's copy: that one is only switched on (GNOME), or nothing is done (`Failed` for the menus). Phosh's tile
+is the package `luch-phosh`'s: luchd asks PackageKit (system bus, `interactive`: its own password dialog) and returns
+at once with `"next": "package"`; `IntegrationsChanged` tells how it ended, and then the tile is switched on.
+`RemoveIntegration` takes the person's copy away (`gnome-extensions uninstall`, `kpackagetool6 -r`); a system copy
+stays, Phosh's tile is only switched off.
+
+Both return `{"id", "next", "status"}`: `status` the item as `Integrations` has it, `next` what the person does now:
+`relogin` (GNOME Shell loads it at login), `add-widget` (it is in the system tray; *Add Widgets…* for a panel),
+`restart-files` (`nautilus -q`), `turn-on-tile` (Phosh had no setting luchd could write), `package`, or empty.
+
+When luchd starts, the person's copies that differ from the ones this Luch carries are updated, switched on or off as
+they were: those Luch installed (listed in `~/.local/share/luch/installed-integrations`), or older versions from before
+it kept the list; a symbolic link or a copy of the person's own making is updated only by `InstallIntegration`
+(after an update of Luch: the update notification says when GNOME Shell needs a new login). After the system's `luch`
+package replaced one from before 0.7.0, which carried the file managers' menus itself
+(`/var/lib/luch/menus-before-upgrade`), the menus it had are installed for the person once, where the file manager is
+there and no package brings them, with one notification and `IntegrationsChanged`.
+
+### `IntegrationsChanged(s id, s error)` (signal)
+
+An integration was installed, updated or removed (`error` empty), or the system's packages failed to install it
+(`error` says why, with what to do).
+
+### `TrayIcon` (`s`, read/write, default `auto`), `TrayIconShown` (`b`, read)
+
+The tray icon (StatusNotifierItem): `on`, `off`, or `auto`: shown where the desktop has a tray (not GNOME Shell, which
+has none without an extension) and neither Luch's GNOME extension nor its KDE widget is on. Saved in
+`~/.config/luch/tray`. `TrayIconShown` sends no change signal: read it, or `Integrations`' `tray.shown`. Never in a Flatpak. The icon is there all the time while shown: its menu names what is shown
+with **Stop** (one for each, and **Stop all**), lists the TVs this screen can be shown on (`Devices`' rows that mirror
+and have a screen; a click shows the screen there the first way `Sources` names), and **Open Luch** where the window
+is installed; a click on the icon opens the window.
 
 ## Examples
 

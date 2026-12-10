@@ -1,0 +1,10 @@
+[package]
+name = "luch-integrations"
+version = "0.6.2"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Luch in the desktops: GNOME Shell's extension, KDE Plasma's widget, Phosh's tile and the file managers' menus, found, installed for one person and kept up to date"
+
+# Files and other programs only: no desktop's library, so luchd needs none.
+[dependencies]
+serde_json = "1"

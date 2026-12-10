@@ -217,7 +217,9 @@
   });
 
   async function castVideo(v, receiver, fresh) {
-    const r = await send(Object.assign({ op: "cast", receiver, fresh: !!fresh }, describe(v)));
+    const r = await send(Object.assign({ op: "cast", receiver, fresh: !!fresh,
+      // Whether the browser is dark, for the toolbar's mark (a service worker cannot ask).
+      dark: typeof matchMedia === "function" && matchMedia("(prefers-color-scheme: dark)").matches }, describe(v)));
     if (!r.ok) return fresh ? r : (toast(LuchCore.screenNote(null, 0, navigator.language, r.error) || r.error), r);
     if (r.choose) return chooseThen(v, r.choose), r;
     if (r.app) return toast(`${T.app} ${r.name}`), r;

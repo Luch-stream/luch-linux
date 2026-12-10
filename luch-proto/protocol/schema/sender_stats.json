@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://luch.altlinux.team/protocol/schema/sender_stats.json",
+  "title": "SenderStatsMessage",
+  "description": "The mirroring sender's own figures, once a second (PROTOCOL.md 4). A receiver reads them for its overlay and to tell a picture that is not made from one that does not arrive (4, When sound comes and no picture).",
+  "type": "object",
+  "required": ["t"],
+  "additionalProperties": false,
+  "properties": {
+    "t": {"const": "sender_stats"},
+    "rtt_ms": {"description": "The control connection's round trip, from the sender's pings; null or absent before the first pong.", "type": ["number", "null"], "minimum": 0},
+    "host_ms": {"description": "Capture to send, the frames' mean over the last second.", "type": "number", "minimum": 0},
+    "fps": {"description": "Video frames sent in the last second; 0 when the encoder made none.", "type": "number", "minimum": 0},
+    "mbps": {"description": "Video sent in the last second, Mbit/s.", "type": "number", "minimum": 0},
+    "encoder": {"description": "The encoder at work, the sender's name for it.", "type": "string"},
+    "res": {"description": "The picture's size as encoded.", "type": "string", "pattern": "^[0-9]+x[0-9]+$"},
+    "virtual_monitor": {"description": "luchd: the picture is a virtual monitor of its own.", "type": "boolean"},
+    "capture": {"description": "What the sender's capture shows now, when it knows: screen (the whole screen, drawn: the default when absent), app_hidden (one app is shared and it is not on the sender's screen, so nothing new is drawn), screen_off (the sender's screen is off or dozing). A receiver says so where no picture arrives.", "enum": ["screen", "app_hidden", "screen_off"]}
+  }
+}

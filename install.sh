@@ -7,7 +7,10 @@
 # this file) it installs those programs; run from a source checkout it builds them first with cargo.
 #
 # Everything goes into the home folder: the programs (~/.local/bin, or ~/.cargo/bin for a build), luchd's user
-# service, the GNOME extension, "Show on TV" in the file managers, the browser's connection to luchd. The password is
+# service, the window in the applications menu, "Show on TV" in Open With, the browser's connection to luchd. Nothing
+# of a desktop's own: GNOME's extension, KDE's widget and the file managers' menus are kept in
+# ~/.local/share/luch/integrations for the window to install, if the person wants them (Settings, Desktop
+# integration); those installed before are kept up to date by luchd. The password is
 # asked once, with one question, and only for what the system has to do: missing system packages, the fast mode's
 # permission to read the screen (a copy of luch-kms root owns, with setcap), network discovery (Avahi) and the firewall.
 #
@@ -156,6 +159,7 @@ nautilus-python/extensions/luch.py
 kio/servicemenus/luch-show.desktop kio/servicemenus/luch-present.desktop
 kservices5/ServiceMenus/luch-show.desktop kservices5/ServiceMenus/luch-present.desktop
 icons/hicolor/scalable/apps/luch.svg"
+PLASMOID=$DATA/plasma/plasmoids/toxblh.luch.panel
 user_systemd() { have systemctl && systemctl --user show-environment >/dev/null 2>&1; }
 
 if [ "$UNINSTALL" = 1 ]; then
@@ -169,7 +173,7 @@ if [ "$UNINSTALL" = 1 ]; then
     user_systemd && systemctl --user daemon-reload || :
     for b in luchd luchctl luch-kms luch-recv luch-gui; do rm -f "$BIN/$b"; done
     if have gnome-extensions; then gnome-extensions disable "$UUID" 2>/dev/null || :; fi
-    rm -rf "$EXT" "$DATA/luch"
+    rm -rf "$EXT" "$DATA/luch" "$PLASMOID"
     for f in $FM_FILES; do rm -f "$DATA/$f"; done
     for d in .config/google-chrome .config/chromium .config/BraveSoftware/Brave-Browser .config/microsoft-edge \
         .config/yandex-browser; do rm -f "$HOME/$d/NativeMessagingHosts/dev.luch.luch.json"; done
@@ -526,31 +530,21 @@ fi
 
 # ---------- the desktop ----------
 
-# GNOME Shell's quick settings. It is loaded at login: a new extension shows after logging out and back in.
-RELOGIN=0
-ext_src=$SRC/gnome-extension/$UUID
-if [ -d "$ext_src" ] && { have gnome-shell || [ -d "$EXT" ]; }; then
-    if ! diff -rq "$ext_src" "$EXT" >/dev/null 2>&1; then
-        rm -rf "$EXT"
-        mkdir -p "$(dirname "$EXT")"
-        cp -r "$ext_src" "$EXT"
-        RELOGIN=1
-    fi
-    if [ "$UPDATE" = 0 ] && have gsettings; then
-        # On by itself at the next login, also where the shell does not know the extension yet (Wayland).
-        on=$(gsettings get org.gnome.shell enabled-extensions 2>/dev/null || echo "@as []")
-        case $on in
-            *"'$UUID'"*) ;;
-            "@as []" | "[]") gsettings set org.gnome.shell enabled-extensions "['$UUID']" 2>/dev/null || : ;;
-            *) gsettings set org.gnome.shell enabled-extensions "${on%]}, '$UUID']" 2>/dev/null || : ;;
-        esac
-        gnome-extensions enable "$UUID" 2>/dev/null || :
-    fi
-fi
-[ "$UPDATE" = 1 ] && [ "$RELOGIN" = 1 ] && echo "LUCH_RELOGIN=1"
+# Luch's copies of GNOME's extension, KDE's widget and the file managers' menus (the layout of `make
+# install-integrations`): the window installs them for this person when asked, and luchd brings those installed up to
+# date when it starts (luch-integrations).
+INTEG=$DATA/luch/integrations
+rm -rf "$INTEG.new"
+mkdir -p "$INTEG.new/gnome-shell" "$INTEG.new/plasma/toxblh.luch.panel" "$INTEG.new/nautilus" "$INTEG.new/dolphin"
+[ -d "$SRC/gnome-extension/$UUID" ] && cp -r "$SRC/gnome-extension/$UUID" "$INTEG.new/gnome-shell/"
+[ -d "$SRC/packaging/plasmoid" ] &&
+    cp -r "$SRC/packaging/plasmoid/metadata.json" "$SRC/packaging/plasmoid/contents" "$INTEG.new/plasma/toxblh.luch.panel/"
+cp "$SRC/contrib/file-managers/nautilus/luch.py" "$INTEG.new/nautilus/"
+cp "$SRC"/contrib/file-managers/dolphin/*.desktop "$INTEG.new/dolphin/"
+rm -rf "$INTEG" && mv "$INTEG.new" "$INTEG"
 
-# "Show on TV" from the file managers: Open With in any of them, the menu of GNOME Files (with nautilus-python) and
-# of Dolphin. They run luchctl by its full path: a desktop session's PATH often lacks ~/.local/bin.
+# "Show on TV" from Open With in any file manager. It runs luchctl by its full path: a desktop session's PATH often
+# lacks ~/.local/bin.
 FM=$SRC/contrib/file-managers
 desktop_file() { # file, where, mode
     sed "s|^Exec=luchctl |Exec=$BIN/luchctl |; s|^Exec=luch-gui$|Exec=$BIN/luch-gui|" "$1" >"$2.new" &&
@@ -566,16 +560,6 @@ mkdir -p "$DATA/dbus-1/services"
 desktop_file "$SRC/contrib/dev.luch.Luch.service" "$DATA/dbus-1/services/dev.luch.Luch.service" 644
 busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ReloadConfig >/dev/null 2>&1 || :
 update-desktop-database "$DATA/applications" 2>/dev/null || :
-if have nautilus; then
-    install -Dm644 "$FM/nautilus/luch.py" "$DATA/nautilus-python/extensions/luch.py"
-fi
-if have dolphin; then
-    # Plasma 6 reads kio/servicemenus (and wants them executable), Plasma 5 kservices5/ServiceMenus.
-    for dir in kio/servicemenus kservices5/ServiceMenus; do
-        mkdir -p "$DATA/$dir"
-        for f in "$FM"/dolphin/*.desktop; do desktop_file "$f" "$DATA/$dir/${f##*/}" 755; done
-    done
-fi
 # The browser extension's way to luchd (browser-extension/README.md): a manifest per browser found.
 "$BIN/luchctl" browser install >/dev/null 2>&1 || :
 if [ -d "$SRC/browser-extension" ]; then
@@ -613,18 +597,16 @@ fi
 [ "$FAMILY" = fedora ] && [ "$GPU" = amd ] &&
     t "Fedora's AMD video driver has no H.264/HEVC encoder: for older Radeons install mesa-va-drivers-freeworld from RPM Fusion." \
         "В драйвере AMD у Fedora нет кодировщика H.264/HEVC: для старых Radeon поставьте mesa-va-drivers-freeworld из RPM Fusion."
-step=1
-if [ "$RELOGIN" = 1 ]; then
-    t "  $step. Log out and back in once: Luch joins the menu in the top-right corner." \
-        "  $step. Выйдите из сеанса и войдите снова (один раз): Луч появится в меню в правом верхнем углу."
-    step=2
-fi
 if [ -d "$EXT" ]; then
-    t "  $step. Open Luch on the TV, then pick the TV in that menu (Luch)." \
-        "  $step. Откройте Луч на телевизоре и выберите его в этом меню (Луч)."
+    t "  Open Luch on the TV, then pick the TV in the menu in the top-right corner (Luch)." \
+        "  Откройте Луч на телевизоре и выберите его в меню в правом верхнем углу (Луч)."
 else
-    t "  $step. Open Luch on the TV, then Luch in the applications menu of this computer." \
-        "  $step. Откройте Луч на телевизоре, затем Luch в меню приложений этого компьютера."
+    t "  Open Luch on the TV, then Luch in the applications menu of this computer." \
+        "  Откройте Луч на телевизоре, затем Luch в меню приложений этого компьютера."
+    if have gnome-shell || have plasmashell || have nautilus || have dolphin; then
+        t "  Luch in GNOME's top bar, KDE's panel or the file manager's menu, if you like: Luch, Settings, Desktop integration." \
+            "  Луч в верхней панели GNOME, на панели KDE или в меню файлового менеджера, по желанию: Luch, Настройки, Встраивание в рабочий стол."
+    fi
 fi
 case ":$PATH:" in *":$BIN:"*) ;; *) t "  (luchctl is in $BIN, which is not in PATH yet: a new login adds it on most systems.)" \
     "  (luchctl лежит в $BIN, его пока нет в PATH: на большинстве систем он появится после нового входа.)" ;; esac

@@ -89,6 +89,14 @@ pub trait Luch {
         address: &str,
         code: &str,
     ) -> zbus::Result<()>;
+    /// Luch in the desktops and the tray icon (docs/dbus.md); an older luchd has none.
+    fn integrations(&self) -> zbus::Result<String>;
+    fn install_integration(&self, id: &str) -> zbus::Result<String>;
+    fn remove_integration(&self, id: &str) -> zbus::Result<String>;
+    #[zbus(property)]
+    fn set_tray_icon(&self, choice: &str) -> zbus::Result<()>;
+    #[zbus(signal)]
+    fn integrations_changed(&self, id: &str, error: &str) -> zbus::Result<()>;
     #[zbus(property)]
     fn quiet(&self) -> zbus::Result<String>;
     #[zbus(property)]

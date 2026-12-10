@@ -78,7 +78,16 @@ struct CConv {
     _p: [u8; 0],
 }
 
+#[repr(C)]
+struct CReader {
+    open: extern "C" fn(*const c_char) -> *mut std::ffi::c_void,
+    read: extern "C" fn(*mut std::ffi::c_void, *mut u8, c_int) -> c_int,
+    seek: extern "C" fn(*mut std::ffi::c_void, i64, c_int) -> i64,
+    close: extern "C" fn(*mut std::ffi::c_void),
+}
+
 extern "C" {
+    fn luch_conv_set_reader(r: *const CReader);
     fn luch_conv_probe(path: *const c_char, out: *mut CProbe, err: *mut c_char, en: usize)
         -> c_int;
     fn luch_conv_keys(
@@ -106,6 +115,9 @@ extern "C" {
     ) -> c_int;
     fn luch_conv_close(c: *mut CConv);
     fn luch_conv_has_encoder(name: *const c_char) -> c_int;
+    fn luch_conv_encoder_opens(name: *const c_char, device: *const c_char, bits: c_int) -> c_int;
+    #[cfg(test)]
+    fn luch_conv_tonemap_px(trc: c_int, peak_nits: f64, px: *mut u16);
     #[cfg(test)]
     fn luch_conv_threads(n: c_int);
 }
@@ -125,7 +137,199 @@ fn put(dst: &mut [c_char], s: &str) {
 }
 
 fn c_path(p: &Path) -> Result<CString, String> {
+    link::ready();
     CString::new(p.as_os_str().as_encoded_bytes()).map_err(|_| "a path with a NUL".to_string())
+}
+
+/// A file luchd fetches itself (a link it relays, PROTOCOL.md 4b), read by the converter through HTTP range requests
+/// to luchd's own relay of it on the loopback: the link keeps its headers, cookies and browser gateway, and the
+/// converter needs no network of its own. Its path is `link::path(url)`.
+pub mod link {
+    use super::*;
+    use std::io::Read;
+
+    const SIZE: c_int = 0x10000; // AVSEEK_SIZE
+
+    /// Where each link's path leads: the path names a key, not the link (whose token on the loopback lets anyone
+    /// here fetch the origin with the page's cookies), so it can be logged.
+    fn links() -> &'static std::sync::Mutex<HashMap<String, String>> {
+        static L: std::sync::OnceLock<std::sync::Mutex<HashMap<String, String>>> =
+            std::sync::OnceLock::new();
+        L.get_or_init(Default::default)
+    }
+
+    /// Whether `path` is a link's (`path`).
+    pub fn is(path: &Path) -> bool {
+        path.as_os_str().as_encoded_bytes().starts_with(b"luchio:")
+    }
+
+    /// The converter's path for the file at `url` (http): the same for the same link.
+    pub fn path(url: &str) -> std::path::PathBuf {
+        let mut l = links().lock().unwrap();
+        let key = match l.iter().find(|(_, u)| *u == url) {
+            Some((k, _)) => k.clone(),
+            None => {
+                let k = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
+                l.insert(k.clone(), url.to_string());
+                k
+            }
+        };
+        std::path::PathBuf::from(format!("luchio:{key}"))
+    }
+
+    struct Link {
+        url: String,
+        pos: u64,
+        size: Option<u64>,
+        body: Option<reqwest::blocking::Response>,
+    }
+
+    fn client() -> &'static reqwest::blocking::Client {
+        static C: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
+        C.get_or_init(|| {
+            reqwest::blocking::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(10))
+                // Each wait (the answer, every read of the body): an origin that stalls ends the conversion.
+                .timeout(std::time::Duration::from_secs(30))
+                .build()
+                .unwrap_or_default()
+        })
+    }
+
+    impl Link {
+        /// The body from `pos` on, a range asked for. An origin that reads no ranges is not converted from (each
+        /// seek back would fetch it all again), nor a link of unknown length (a live stream: its keyframes would be
+        /// read forever).
+        fn fetch(&mut self) -> Result<(), String> {
+            let r = client()
+                .get(&self.url)
+                .header("Range", format!("bytes={}-", self.pos))
+                .send()
+                .map_err(|e| e.to_string())?;
+            let status = r.status().as_u16();
+            if status == 416 {
+                self.size.get_or_insert(self.pos);
+                self.body = None;
+                return Ok(());
+            }
+            if status == 200 {
+                return Err("the origin reads no ranges".into());
+            }
+            if status != 206 {
+                return Err(format!("HTTP {status}"));
+            }
+            let total = r
+                .headers()
+                .get("content-range")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.rsplit('/').next())
+                .and_then(|v| v.parse().ok());
+            self.size = Some(total.ok_or("a link of unknown length")?);
+            self.body = Some(r);
+            Ok(())
+        }
+    }
+
+    extern "C" fn open(what: *const c_char) -> *mut std::ffi::c_void {
+        // SAFETY: a C string from the converter.
+        let key = unsafe { std::ffi::CStr::from_ptr(what) }
+            .to_string_lossy()
+            .into_owned();
+        let Some(url) = links().lock().unwrap().get(&key).cloned() else {
+            return std::ptr::null_mut();
+        };
+        let mut l = Box::new(Link {
+            url,
+            pos: 0,
+            size: None,
+            body: None,
+        });
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| l.fetch())) {
+            Ok(Ok(())) => Box::into_raw(l).cast(),
+            Ok(Err(e)) => {
+                eprintln!("[luchd] conversion: luchio:{key}: {e}");
+                std::ptr::null_mut()
+            }
+            Err(_) => std::ptr::null_mut(),
+        }
+    }
+
+    extern "C" fn read(h: *mut std::ffi::c_void, buf: *mut u8, n: c_int) -> c_int {
+        // SAFETY: a handle `open` made, used by one converter thread at a time; `buf` holds `n` bytes.
+        let (l, buf) = unsafe {
+            (
+                &mut *h.cast::<Link>(),
+                std::slice::from_raw_parts_mut(buf, n.max(0) as usize),
+            )
+        };
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // A body that ends or breaks before the end (an origin that closed it while the converter waited for
+            // the TV) is asked for again from where it was, once.
+            for again in [false, true] {
+                if l.size.is_some_and(|s| l.pos >= s) {
+                    return 0;
+                }
+                if l.body.is_none() && l.fetch().is_err() {
+                    return -1;
+                }
+                let Some(b) = l.body.as_mut() else { return 0 };
+                match b.read(buf) {
+                    Ok(k) if k > 0 || buf.is_empty() => {
+                        l.pos += k as u64;
+                        return k as c_int;
+                    }
+                    _ if !again => l.body = None,
+                    Ok(_) => return 0,
+                    Err(_) => return -1,
+                }
+            }
+            -1
+        }))
+        .unwrap_or(-1)
+    }
+
+    extern "C" fn seek(h: *mut std::ffi::c_void, off: i64, whence: c_int) -> i64 {
+        // SAFETY: as in read.
+        let l = unsafe { &mut *h.cast::<Link>() };
+        let to = match whence {
+            SIZE => return l.size.map_or(-1, |s| s as i64),
+            0 => off,
+            1 => l.pos as i64 + off,
+            2 => match l.size {
+                Some(s) => s as i64 + off,
+                None => return -1,
+            },
+            _ => return -1,
+        };
+        if to < 0 {
+            return -1;
+        }
+        if to as u64 != l.pos {
+            l.pos = to as u64;
+            l.body = None;
+        }
+        to
+    }
+
+    extern "C" fn close(h: *mut std::ffi::c_void) {
+        // SAFETY: a handle `open` made, closed once.
+        drop(unsafe { Box::from_raw(h.cast::<Link>()) });
+    }
+
+    /// Gives the converter this reader (once).
+    pub(super) fn ready() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let r = CReader {
+                open,
+                read,
+                seek,
+                close,
+            };
+            // SAFETY: the C side copies the struct.
+            unsafe { luch_conv_set_reader(&r) };
+        });
+    }
 }
 
 /// What is in a file, and each sound track's stream index in it.
@@ -199,6 +403,25 @@ pub fn keys(path: &Path) -> Result<Vec<f64>, String> {
     Ok(out)
 }
 
+/// Whether the encoder `name` opens here for `bits` (8 or 10), on the VA-API node `device` for a VA-API one.
+pub fn encoder_opens(name: &str, device: &str, bits: u32) -> bool {
+    let (Ok(n), Ok(d)) = (CString::new(name), CString::new(device)) else {
+        return false;
+    };
+    // SAFETY: valid C strings; the C side opens and lets go of everything itself.
+    unsafe { luch_conv_encoder_opens(n.as_ptr(), d.as_ptr(), bits as c_int) == 1 }
+}
+
+/// The tone map of one 16-bit BT.2020 RGB pixel coded in PQ (`trc` 16) or HLG (18) to 16-bit BT.709 SDR, for a
+/// picture whose peak is `peak_nits` (for tests and the parity runner's driver, spec/convert.json's `tonemap`).
+#[cfg(test)]
+pub fn tonemap_px(trc: i32, peak_nits: f64, px: [u16; 3]) -> [u16; 3] {
+    let mut px = px;
+    // SAFETY: three u16s, written in place.
+    unsafe { luch_conv_tonemap_px(trc, peak_nits, px.as_mut_ptr()) };
+    px
+}
+
 pub fn has_encoder(name: &str) -> bool {
     let n = CString::new(name).unwrap_or_default();
     // SAFETY: a valid C string.
@@ -262,6 +485,8 @@ pub struct Tools {
     pub soft: Option<&'static str>,
     /// VA-API's render node.
     pub device: String,
+    /// The video MIME types of `hw` that also encode in 10 bits (HDR kept for a screen that shows it).
+    pub ten_bit: Vec<&'static str>,
 }
 
 impl Tools {
@@ -285,11 +510,27 @@ impl Tools {
                 })
                 .collect(),
             soft: crate::enc::software_encoder(),
+            ten_bit: Vec::new(),
             device: node,
         }
+        .with_ten_bit()
     }
 
-    fn mimes(&self) -> Vec<&'static str> {
+    /// Those of its HEVC and AV1 encoders that open for 10 bits too (each opened once; H.264 stays 8).
+    fn with_ten_bit(mut self) -> Tools {
+        self.ten_bit = self
+            .hw
+            .iter()
+            .filter(|(m, n)| *m != AVC && encoder_opens(n, &self.device, 10))
+            .map(|(m, _)| *m)
+            .collect();
+        if !self.ten_bit.is_empty() {
+            eprintln!("[luchd] conversion: 10 bits by {:?}", self.ten_bit);
+        }
+        self
+    }
+
+    pub fn mimes(&self) -> Vec<&'static str> {
         self.hw.iter().map(|(m, _)| *m).collect()
     }
 
@@ -514,7 +755,7 @@ impl Job {
             let hw = tools.mimes();
             let enc = Encoders {
                 hw: &hw,
-                ten_bit: &[],
+                ten_bit: &tools.ten_bit,
             };
             Alts {
                 path: path.to_path_buf(),
@@ -836,7 +1077,7 @@ pub fn prepare(
         let hw = left.mimes();
         let enc = Encoders {
             hw: &hw,
-            ten_bit: &[],
+            ten_bit: &left.ten_bit,
         };
         let plan = match failed {
             Some(f) => convert::plan_after_failure(welcome, &probed.probe, track, &enc, f),
@@ -846,6 +1087,7 @@ pub fn prepare(
             return Ok(None);
         }
         let codec = plan.video.as_ref().map(|v| v.codec.clone());
+        let ten = plan.video.as_ref().is_some_and(|v| v.bits > 8);
         match Job::start(path, &probed, plan.clone(), track, welcome, &left) {
             Ok(job) => {
                 eprintln!(
@@ -861,6 +1103,11 @@ pub fn prepare(
                 return Ok(Some((job, probed)));
             }
             Err(e) => match codec {
+                // 10 bits that would not open: the same encoder in 8 next (HDR to SDR), then the next encoder.
+                Some(c) if ten && left.ten_bit.contains(&c.as_str()) => {
+                    eprintln!("[luchd] {}: {e}; trying {c} in 8 bits", path.display());
+                    left.ten_bit.retain(|m| *m != c);
+                }
                 Some(c) if hw.contains(&c.as_str()) => {
                     eprintln!("[luchd] {}: {e}; trying the next encoder", path.display());
                     left.hw.retain(|(m, _)| *m != c);
@@ -1069,6 +1316,112 @@ mod tests {
 
     /// DTS on a TV without it: the picture copied, the sound AAC, every piece served; a piece made after a seek is
     /// the one made in order (but for the fragment's sequence number).
+    /// A link luchd relays (not a local file) is converted the same way, read through range requests to the relay:
+    /// read in order and sought (pieces asked out of order), as from a file.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_relayed_link_is_converted_as_a_file() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv = Server::serve(l).unwrap();
+        let me = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let t = srv.share(Item::File(media("clip-dts.mkv")), me, "video/x-matroska");
+        let link = link::path(&srv.url(me, &t, "clip-dts.mkv"));
+        let (job, probed) = tokio::task::spawn_blocking(move || {
+            prepare(&link, &plain_tv(), 0, None, &Tools::default())
+        })
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("not direct");
+        assert_eq!(probed.probe.container, "video/x-matroska");
+        assert_eq!(job.plan.why, ["sound audio/vnd.dts"]);
+        let n = job.pieces();
+        assert_eq!(n, 3, "the keyframes read from the link");
+        let (back, pieces, _) = fetch_all(job, &[2, 0, 1]).await;
+        assert_eq!(back.probe.a[0].codec, AAC);
+        assert!(pieces.iter().all(|p| !mdat(p).is_empty()));
+        // A link that does not answer is no conversion, not a hang.
+        let gone = link::path("http://127.0.0.1:9/none.mkv");
+        let r = tokio::task::spawn_blocking(move || probe(&gone))
+            .await
+            .unwrap();
+        assert!(r.is_err());
+        // The same link, the same path (and so one token on the loopback).
+        assert_eq!(
+            link::path("http://127.0.0.1:9/none.mkv"),
+            link::path("http://127.0.0.1:9/none.mkv")
+        );
+    }
+
+    /// An origin of the test's own: the file with ranges, its first answer cut short after `cut` bytes (an origin
+    /// that closed the body while the converter waited), or (`ranges` false) the whole file each time.
+    fn origin(file: std::path::PathBuf, cut: usize, ranges: bool) -> String {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = l.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let data = std::fs::read(file).unwrap();
+            let mut first = true;
+            for s in l.incoming() {
+                let Ok(mut s) = s else { continue };
+                let mut req = vec![0u8; 4096];
+                let n = s.read(&mut req).unwrap_or(0);
+                let req = String::from_utf8_lossy(&req[..n]).to_string();
+                let from: usize = req
+                    .split("bytes=")
+                    .nth(1)
+                    .and_then(|r| r.split('-').next())
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
+                let body = if ranges {
+                    &data[from.min(data.len())..]
+                } else {
+                    &data[..]
+                };
+                let head = if ranges {
+                    format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {from}-{}/{}\r\n\r\n",
+                        body.len(),
+                        data.len() - 1,
+                        data.len()
+                    )
+                } else {
+                    format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len())
+                };
+                let _ = s.write_all(head.as_bytes());
+                let sent = if first && cut > 0 {
+                    &body[..cut.min(body.len())]
+                } else {
+                    body
+                };
+                first = false;
+                let _ = s.write_all(sent);
+            }
+        });
+        format!("http://{at}/clip.mkv")
+    }
+
+    /// A body broken off before the end is asked for again from where it was; an origin that reads no ranges is not
+    /// converted from (each seek back would fetch it all again).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_link_broken_off_goes_on_and_one_without_ranges_is_not_read() {
+        let cut = link::path(&origin(media("clip-dts.mkv"), 3000, true));
+        let (job, _) = tokio::task::spawn_blocking(move || {
+            prepare(&cut, &plain_tv(), 0, None, &Tools::default())
+        })
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("not direct");
+        let n = job.pieces();
+        let (back, _, _) = fetch_all(job, &(0..n).collect::<Vec<_>>()).await;
+        assert_eq!(back.probe.a[0].codec, AAC);
+        let whole = link::path(&origin(media("clip-dts.mkv"), 0, false));
+        let r = tokio::task::spawn_blocking(move || probe(&whole))
+            .await
+            .unwrap();
+        assert!(r.is_err());
+    }
+
     #[tokio::test]
     async fn dts_is_converted_and_served_as_hls() {
         let tools = Tools::default();
@@ -1324,6 +1677,143 @@ mod tests {
         }
     }
 
+    /// HDR to SDR, a pixel: black stays black, HDR's reference white (203 nits) a little under SDR's white, the
+    /// picture's peak at SDR's white, brighter is brighter, and a BT.2020 colour BT.709 has not is clipped into it.
+    #[test]
+    fn hdr_is_tone_mapped_into_sdr() {
+        let map = tonemap_px;
+        const PQ: c_int = 16;
+        const HLG: c_int = 18;
+        assert_eq!(map(PQ, 1000.0, [0; 3]), [0; 3]);
+        let white = map(PQ, 1000.0, [38055; 3]);
+        assert!(
+            white.iter().all(|v| (49000..51000).contains(v)),
+            "{white:?}"
+        );
+        let peak = map(PQ, 1000.0, [49271; 3]);
+        assert!(peak.iter().all(|v| *v > 65000), "{peak:?}");
+        let dim = map(PQ, 1000.0, [33297; 3]);
+        assert!(dim[0] < white[0] && dim[0] > 30000, "{dim:?}");
+        // A dimmer peak (400 nits) leaves the same white brighter.
+        assert!(map(PQ, 400.0, [38055; 3])[0] > white[0]);
+        // Shadows keep their steps: 0.05, 0.1 and 0.5 nits each above black and apart.
+        let dark: Vec<u16> = [3022, 4085, 7698]
+            .iter()
+            .map(|c| map(PQ, 1000.0, [*c; 3])[0])
+            .collect();
+        assert!(
+            dark[0] > 0 && dark[0] < dark[1] && dark[1] < dark[2],
+            "{dark:?}"
+        );
+        // Pure BT.2020 green: BT.709 green, no red nor blue.
+        let green = map(PQ, 1000.0, [0, 38055, 0]);
+        assert!(
+            green[0] == 0 && green[2] == 0 && green[1] > 40000,
+            "{green:?}"
+        );
+        // HLG: its nominal white (0.75) near SDR's white, black black.
+        assert_eq!(map(HLG, 1000.0, [0; 3]), [0; 3]);
+        let hw = map(HLG, 1000.0, [49151; 3]);
+        assert!(hw.iter().all(|v| (45000..60000).contains(v)), "{hw:?}");
+    }
+
+    /// An HDR10 film re-encoded for a screen without HDR goes out in 8 bits, tagged BT.709 SDR, tone-mapped (not
+    /// the washed-out picture of PQ read as gamma).
+    #[tokio::test]
+    async fn hdr_goes_to_an_sdr_screen_tone_mapped() {
+        let tools = Tools {
+            hw: Vec::new(),
+            soft: Some("libx264"),
+            device: String::new(),
+            ten_bit: Vec::new(),
+        };
+        let mut tv = plain_tv();
+        tv["hw"]["play"]["video"]
+            .as_object_mut()
+            .unwrap()
+            .remove(HEVC);
+        let (job, _) = prepare(&media("clip-hdr10.mkv"), &tv, 0, None, &tools)
+            .unwrap()
+            .unwrap();
+        let v = job.plan.video.clone().unwrap();
+        assert_eq!((v.codec.as_str(), v.bits), (AVC, 8));
+        let n = job.pieces();
+        let (back, pieces, _) = fetch_all(job, &(0..n).collect::<Vec<_>>()).await;
+        let b = back.probe.v.unwrap();
+        assert_eq!((b.bits, b.hdr.as_str()), (8, ""), "SDR out");
+        assert!(pieces.iter().all(|p| !mdat(p).is_empty()));
+    }
+
+    /// Which encoders open, and for how many bits: none that is not there, nor a VA-API one without its device.
+    #[test]
+    fn an_encoder_opens_where_it_is_there() {
+        assert!(encoder_opens("libx264", "", 8));
+        assert!(!encoder_opens("no_such_encoder", "", 8));
+        assert!(!encoder_opens("hevc_vaapi", "/dev/dri/none", 10));
+    }
+
+    /// A picture re-encoded where the named GPU is not there (no VA-API device to decode on) is decoded on the
+    /// processor: the conversion goes on as it would.
+    #[test]
+    fn without_the_gpu_the_picture_is_decoded_on_the_processor() {
+        let tools = Tools {
+            hw: Vec::new(),
+            soft: Some("libx264"),
+            device: "/dev/dri/none".into(),
+            ten_bit: Vec::new(),
+        };
+        let (job, _) = prepare(&media("clip-vp9.webm"), &plain_tv(), 0, None, &tools)
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.plan.video.as_ref().unwrap().codec, AVC);
+        for i in 0..job.pieces() {
+            assert!(!mdat(&job.piece(i, WAIT).unwrap()).is_empty(), "piece {i}");
+        }
+    }
+
+    /// On a machine with a GPU (VA-API, NVENC): a 10-bit HDR10 film the TV cannot play as it is is decoded there and
+    /// re-encoded, in 10 bits where its encoder takes them (HDR kept for a screen that shows it). Not tested without
+    /// one (CI).
+    #[tokio::test]
+    async fn the_gpu_keeps_ten_bits_where_it_can() {
+        let tools = Tools::here();
+        if tools.hw.is_empty() {
+            eprintln!("[luchd] NOT TESTED: no GPU encoder here");
+            return;
+        }
+        let rate = json!({"1080": 60, "720": 60, "480": 60});
+        // No HEVC: the film is re-encoded, to AV1 where this GPU encodes it, else to H.264.
+        let dec = |max: &str| json!({"decoder": "d", "hw": true, "max": max, "max_fps": 60, "10bit": true, "fps": rate});
+        let tv = json!({"media_types": ["video/mp4", HLS],
+          "hw": {"display": {"current": "1920x1080@60", "hdr": ["hdr10"]},
+            "play": {"v": 1, "video": {AV1: dec("1920x1080"), AVC: dec("1920x1080")},
+              "audio": {AAC: {"by": "decoder"}}}}});
+        let (job, probed) = prepare(&media("clip-hdr10.mkv"), &tv, 0, None, &tools)
+            .unwrap()
+            .unwrap();
+        assert_eq!(probed.probe.v.as_ref().map(|v| v.bits), Some(10));
+        let v = job.plan.video.clone().unwrap();
+        let ten = tools.ten_bit.contains(&v.codec.as_str());
+        assert_eq!(
+            v.bits,
+            if ten { 10 } else { 8 },
+            "{v:?} by {:?}",
+            tools.ten_bit
+        );
+        let n = job.pieces();
+        let (back, pieces, _) = fetch_all(job, &(0..n).collect::<Vec<_>>()).await;
+        let b = back.probe.v.unwrap();
+        assert_eq!((b.codec.as_str(), b.bits), (v.codec.as_str(), v.bits));
+        if ten {
+            assert_eq!(b.hdr, "hdr10", "HDR kept");
+        }
+        assert!(pieces.iter().all(|p| !mdat(p).is_empty()));
+        eprintln!(
+            "[luchd] the GPU made {} {}x{} in {} bits",
+            v.codec, v.w, v.h, v.bits
+        );
+    }
+
     /// A hardware H.264 encoder that will not open leaves H.264 on the processor, not a failure.
     #[test]
     fn a_hardware_h264_that_will_not_open_leaves_the_processor_one() {
@@ -1331,6 +1821,7 @@ mod tests {
             hw: vec![(AVC, "h264_nothing")],
             soft: Some("libx264"),
             device: String::new(),
+            ten_bit: Vec::new(),
         };
         let (job, _) = prepare(&media("clip-vp9.webm"), &plain_tv(), 0, None, &tools)
             .unwrap()
@@ -1368,6 +1859,7 @@ mod tests {
             hw: vec![(HEVC, "hevc_nothing")],
             soft: Some("libx264"),
             device: String::new(),
+            ten_bit: Vec::new(),
         };
         let (job, _) = prepare(&media("clip-vp9.webm"), &plain_tv(), 0, None, &tools)
             .unwrap()

@@ -162,6 +162,8 @@ pub async fn serve(
     let mut search = luchd.receive_find_progress().await?;
     let mut direct = luchd.receive_direct_changed().await?;
     let mut browsers = luchd.receive_web_approval().await?;
+    // An older luchd has no such signal: it never comes.
+    let mut integrations = luchd.receive_integrations_changed().await.ok();
     // Also changes made elsewhere, with `luchctl` or the GNOME menu.
     let mut properties = zbus::fdo::PropertiesProxy::builder(luchd.inner().connection())
         .destination(luchd.inner().destination().to_owned())?
@@ -216,6 +218,13 @@ pub async fn serve(
                 if let Ok(a) = signal.args() {
                     events.send(Event::MirrorFailed(a.id().to_string(), a.reason().to_string()));
                 }
+            }
+            Some(signal) = async { integrations.as_mut()?.next().await }, if integrations.is_some() => {
+                if let Ok(a) = signal.args() {
+                    events.send(Event::IntegrationChanged(a.id().to_string(), a.error().to_string()));
+                }
+                let (luchd, events) = (luchd.clone(), events.clone());
+                tokio::spawn(async move { desktop(&luchd, &events).await });
             }
             Some(_) = browsers.next() => {
                 let (luchd, events) = (luchd.clone(), events.clone());
@@ -342,6 +351,13 @@ async fn web(luchd: &LuchProxy<'static>, events: &Events) {
     if let (Ok(url), Ok(clients)) = (luchd.web_url().await, luchd.web_clients().await) {
         let url = Some(url).filter(|u| !u.is_empty());
         events.send(Event::Web(url, web::parse(&clients)));
+    }
+}
+
+/// Luch in the desktops and the tray icon. An older luchd has no `Integrations`.
+async fn desktop(luchd: &LuchProxy<'static>, events: &Events) {
+    if let Ok(json) = luchd.integrations().await {
+        events.send(Event::Desktop(crate::desktop::Desktop::parse(&json)));
     }
 }
 
@@ -528,6 +544,36 @@ async fn run(luchd: LuchProxy<'static>, command: Command, events: Events) {
         }
         // The loop keeps it.
         Command::Watch(_) => {}
+        Command::LoadDesktop => desktop(&luchd, &events).await,
+        Command::InstallIntegration(id) => {
+            let answer = luchd.install_integration(&id).await;
+            let answer = answer
+                .map(|json| crate::desktop::next_of(&json))
+                .map_err(words);
+            // Done: IntegrationsChanged asks again; failed: nothing changed, but the list may be old.
+            let failed = answer.is_err();
+            events.send(Event::Integrated(id, answer));
+            if failed {
+                desktop(&luchd, &events).await;
+            }
+        }
+        Command::RemoveIntegration(id) => {
+            let answer = luchd.remove_integration(&id).await;
+            let answer = answer
+                .map(|json| crate::desktop::next_of(&json))
+                .map_err(words);
+            let failed = answer.is_err();
+            events.send(Event::Integrated(id, answer));
+            if failed {
+                desktop(&luchd, &events).await;
+            }
+        }
+        Command::SetTrayIcon(choice) => {
+            if let Err(e) = luchd.set_tray_icon(&choice).await {
+                events.send(Event::Error(words(e)));
+            }
+            desktop(&luchd, &events).await;
+        }
         Command::SetQuiet(mode) => {
             let done = luchd.set_quiet(&mode).await;
             written(&luchd, done, &events).await;

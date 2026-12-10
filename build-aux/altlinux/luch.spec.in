@@ -11,11 +11,19 @@ BuildRequires: rpm-build-rust rust rust-cargo gcc pkg-config clang
 BuildRequires: libavformat-devel libavcodec-devel libswscale-devel libswresample-devel libavutil-devel libva-devel libdrm-devel libglvnd-devel
 BuildRequires: gstreamer1.0-devel gst-plugins1.0-devel
 # The Phosh tile (luch-phosh).
+BuildRequires: make
 BuildRequires: meson libgtk+3-devel libjson-glib-devel glib2-devel libgio-devel
 
+# Nothing of a desktop: the window (egui) and the tray icon (StatusNotifierItem) work on any. The desktops' own parts
+# are the packages below, or installed for one person from the window (Settings, Desktop integration) out of
+# %_datadir/luch/integrations.
 Requires: avahi-daemon
 Requires: gst-plugins-base1.0 gst-plugins-good1.0 gst-plugins-bad1.0
 Requires: pipewire
+# Those copies are data for the window to copy into a home, not run from there: no Python or desktop dependencies of
+# the core package from them, and nothing provided by them.
+%add_findreq_skiplist %_datadir/luch/integrations/*
+%add_findprov_skiplist %_datadir/luch/integrations/*
 
 %description
 Luch mirrors a Linux screen to an Android TV or a projector with game-streaming
@@ -23,6 +31,47 @@ latency. luchd is the user daemon (D-Bus dev.luch.Luch1), luchctl is the command
 line front-end, luch-kms captures the KMS scanout for the lowest-latency mode.
 luch-recv is a receiver: it shows the screen of another sender in a window and
 plays its sound (the user service luch-recv.service, off until switched on).
+
+%package -n gnome-shell-extension-luch
+Summary: Luch in GNOME Shell's quick settings
+Group: Graphical desktop/GNOME
+BuildArch: noarch
+Requires: %name = %EVR
+Requires: gnome-shell >= @GNOME_SHELL_MIN@
+
+%description -n gnome-shell-extension-luch
+Luch's menu in GNOME Shell's quick settings, for everyone on this computer: the TVs,
+Show and Stop, what is shown and its controls. Turn it on in Extensions.
+
+%package -n plasma-applet-luch
+Summary: Luch's widget for KDE Plasma
+Group: Graphical desktop/KDE
+BuildArch: noarch
+Requires: %name = %EVR
+Requires: plasma-workspace
+
+%description -n plasma-applet-luch
+Luch's widget for KDE Plasma 6, for everyone on this computer: in the system tray,
+or in a panel (Add Widgets..., Luch), with the TVs, Show and Stop.
+
+%package -n luch-nautilus
+Summary: "Show on TV" in GNOME Files' menu
+Group: Video
+BuildArch: noarch
+Requires: %name = %EVR
+Requires: nautilus-python
+
+%description -n luch-nautilus
+"Show on TV" with Luch in the menu of GNOME Files (Nautilus).
+
+%package -n luch-dolphin
+Summary: "Show on TV" in Dolphin's menu
+Group: Video
+BuildArch: noarch
+Requires: %name = %EVR
+
+%description -n luch-dolphin
+"Show on TV" and "Present on TV" with Luch in the menu of Dolphin (KDE).
 
 %package -n luch-phosh
 Summary: Luch in Phosh's quick settings
@@ -68,15 +117,27 @@ mkdir -p %buildroot%_datadir/dbus-1/services
 sed 's|^Exec=luch-gui$|Exec=%_bindir/luch-gui|' contrib/dev.luch.Luch.service > %buildroot%_datadir/dbus-1/services/dev.luch.Luch.service
 install -Dm644 contrib/file-managers/applications/dev.luch.Show.desktop %buildroot%_desktopdir/dev.luch.Show.desktop
 install -Dm644 contrib/file-managers/applications/dev.luch.Present.desktop %buildroot%_desktopdir/dev.luch.Present.desktop
-install -Dm644 contrib/file-managers/nautilus/luch.py %buildroot%_datadir/nautilus-python/extensions/luch.py
-install -Dm755 contrib/file-managers/dolphin/luch-show.desktop %buildroot%_datadir/kio/servicemenus/luch-show.desktop
-install -Dm755 contrib/file-managers/dolphin/luch-present.desktop %buildroot%_datadir/kio/servicemenus/luch-present.desktop
+# The desktops' parts, each a package of its own, and Luch's copies of them the window installs for one person.
+make install-gnome-extension install-plasmoid install-nautilus install-dolphin install-integrations \
+    DESTDIR=%buildroot PREFIX=%_prefix
 
 DESTDIR=%buildroot meson install -C phosh-build --no-rebuild
 
 %check
 # The tile's choices; the load test needs a display.
 LANGUAGE=en meson test -C phosh-build tile --print-errorlogs
+
+%pre
+# An upgrade from a luch before 0.7.0, which carried the menus of GNOME Files and Dolphin itself (it had no
+# %_datadir/luch/integrations): which of them it had, for luchd to install them for each person at their next login
+# where luch-nautilus or luch-dolphin does not bring them (luch-integrations, restore_menus).
+if [ "$1" -gt 1 ] && [ ! -d %_datadir/luch/integrations ]; then
+    mkdir -p %_localstatedir/luch
+    {
+        [ ! -e %_datadir/nautilus-python/extensions/luch.py ] || echo nautilus
+        [ ! -e %_datadir/kio/servicemenus/luch-show.desktop ] || echo dolphin
+    } >%_localstatedir/luch/menus-before-upgrade || :
+fi
 
 %post
 # luch-kms reads the scanout framebuffer of other clients, which only a privileged process may do.
@@ -101,7 +162,20 @@ udevadm trigger --name-match=uinput 2>/dev/null || :
 %_prefix/lib/modules-load.d/luch-uinput.conf
 %_iconsdir/hicolor/scalable/apps/luch.svg
 %_desktopdir/dev.luch.*.desktop
+%_datadir/luch
+%dir %_localstatedir/luch
+%ghost %_localstatedir/luch/menus-before-upgrade
+
+%files -n gnome-shell-extension-luch
+%_datadir/gnome-shell/extensions/luch@toxblh.github.io
+
+%files -n plasma-applet-luch
+%_datadir/plasma/plasmoids/toxblh.luch.panel
+
+%files -n luch-nautilus
 %_datadir/nautilus-python/extensions/luch.py
+
+%files -n luch-dolphin
 %_datadir/kio/servicemenus/luch-*.desktop
 
 %files -n luch-phosh
@@ -109,3 +183,9 @@ udevadm trigger --name-match=uinput 2>/dev/null || :
 %_libdir/phosh/plugins/luch-quick-setting.plugin
 
 %changelog
+* Thu Dec 10 2026 Anton Palgunov <toxblh@gmail.com> 0.6.2-alt0.1
+- The menus of GNOME Files and Dolphin moved out of luch into luch-nautilus and
+  luch-dolphin; the GNOME Shell extension and the KDE Plasma widget are
+  gnome-shell-extension-luch and plasma-applet-luch. On an upgrade, luchd installs
+  the menus a person had for them at the next login (Settings, Desktop
+  integration) unless those packages are installed.

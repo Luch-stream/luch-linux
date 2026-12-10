@@ -7,3 +7,5 @@ target/
 # Left over from the macOS sender that moved to luch-mac
 /macos/
 __pycache__/
+.check-root/
+phosh-build/
