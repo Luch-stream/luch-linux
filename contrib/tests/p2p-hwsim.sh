@@ -240,7 +240,8 @@ diag() {
         echo "--- tv$n interfaces"; ls $RUN/tv$n 2>&1
         echo "--- tv$n log (P2P setup)"; grep -E 'p2p-dev|P2P: (Add|Remov|Fail|Could)|Failed|failed' $RUN/tv$n.log 2>/dev/null | head -n 30
     done
-    echo "--- scan dump"; grep -E '^BSS|SSID|freq|50:6f:9a|WFD|P2P' $RUN/dump 2>/dev/null | head -n 30; cat $RUN/dump.err 2>/dev/null
+    echo "--- scan dump"; cat $RUN/dump.err 2>/dev/null
+    awk '/^BSS/ {p = ($0 ~ /^BSS 52:/)} p' $RUN/dump 2>/dev/null | head -n 80
     echo "--- journal"; journalctl -b --no-pager -u NetworkManager -u wpa_supplicant 2>/dev/null | tail -n 80
 }
 [ $FAIL = 0 ] || diag
