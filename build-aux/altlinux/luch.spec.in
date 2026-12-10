@@ -110,7 +110,7 @@ install -Dm644 /dev/stdin %buildroot%_prefix/lib/systemd/user-preset/90-luch.pre
 # A receiver's pen and gamepads: /dev/uinput for the person at the seat, its module loaded at boot.
 install -Dm644 contrib/udev/60-luch-uinput.rules %buildroot%_prefix/lib/udev/rules.d/60-luch-uinput.rules
 install -Dm644 contrib/udev/luch-uinput.conf %buildroot%_prefix/lib/modules-load.d/luch-uinput.conf
-# "Show on TV" from the file managers (README.md, "From the file manager").
+# "Show on TV" from the file managers (docs/usage.md, "From the file manager").
 install -Dm644 assets/luch.svg %buildroot%_iconsdir/hicolor/scalable/apps/luch.svg
 install -Dm644 contrib/dev.luch.Luch.desktop %buildroot%_desktopdir/dev.luch.Luch.desktop
 mkdir -p %buildroot%_datadir/dbus-1/services
@@ -151,7 +151,8 @@ udevadm control --reload 2>/dev/null || :
 udevadm trigger --name-match=uinput 2>/dev/null || :
 
 %files
-%doc README.md
+# The README links into docs/: both go in, so its links work in %_docdir too.
+%doc README.md README.ru.md docs
 %_bindir/luchd
 %_bindir/luchctl
 %_bindir/luch-kms

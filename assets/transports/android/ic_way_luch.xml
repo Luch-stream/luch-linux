@@ -5,9 +5,7 @@
     android:width="16dp" android:height="16dp" android:viewportWidth="16" android:viewportHeight="16"
     android:tint="?android:attr/textColorSecondary">
     <path android:fillColor="@android:color/white" android:fillAlpha="0.18"
-        android:pathData="M3.75,14.6 L2.24,10.562 C1.935,10.211 1.75,9.752 1.75,9.25 L1.75,9.032 L3.8,14.6 Z"/>
-    <path android:fillColor="@android:color/white" android:fillAlpha="0.18"
-        android:pathData="M3.8,14.6 L1.75,9.032 L1.75,6.97 L4.26,14.6 Z"/>
+        android:pathData="M3.75,14.6 L2.24,10.562 C1.935,10.211 1.75,9.752 1.75,9.25 L1.75,6.97 L4.26,14.6 Z"/>
     <path android:fillColor="@android:color/white" android:fillAlpha="0.42"
         android:pathData="M4.26,14.6 L1.75,6.97 L1.75,3.75 C1.75,3.335 1.877,2.949 2.093,2.629 L5.12,14.6 Z"/>
     <path android:fillColor="@android:color/white" android:fillAlpha="0.26"

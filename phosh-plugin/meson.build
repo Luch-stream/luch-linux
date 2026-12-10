@@ -1,4 +1,4 @@
-# Luch in Phosh's quick settings: a plugin Phosh loads (docs in README.md, "Phosh").
+# Luch in Phosh's quick settings: a plugin Phosh loads (docs in docs/usage.md, "Phosh").
 # SPDX-License-Identifier: GPL-3.0-or-later
 project(
   'phosh-plugin-luch',

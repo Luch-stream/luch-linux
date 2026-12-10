@@ -1,4 +1,4 @@
-//! Updates (README.md, "Updates"). Once a day luchd asks GitHub which release is the latest: a plain GET with no
+//! Updates (docs/install.md, "Updates"). Once a day luchd asks GitHub which release is the latest: a plain GET with no
 //! cookie, token or id of this computer, only `User-Agent: luchd`, which GitHub requires. When a newer one is out,
 //! the GNOME menu offers it, one notification says so and `luchctl` prints a line.
 //!

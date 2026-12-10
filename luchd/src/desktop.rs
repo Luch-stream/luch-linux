@@ -196,7 +196,7 @@ fn refused(kind: Kind, r: Refused) -> String {
     match r {
         Refused::Package(p) => format!(
             "{p} is installed with the system's packages (Phosh loads plugins only from its own folder): \
-             install the package {p}, or build phosh-plugin/ with meson (README.md, \"Phosh\")"
+             install the package {p}, or build phosh-plugin/ with meson (docs/usage.md, \"Phosh\")"
         ),
         Refused::NotShipped => format!(
             "this install of Luch carries no copy of the {} integration (share/luch/integrations): reinstall Luch, \

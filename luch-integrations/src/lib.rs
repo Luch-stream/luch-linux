@@ -1,4 +1,4 @@
-//! Luch in the desktops (README.md, "Desktop integration"): GNOME Shell's extension, KDE Plasma's widget, Phosh's tile
+//! Luch in the desktops (docs/desktop-integration.md): GNOME Shell's extension, KDE Plasma's widget, Phosh's tile
 //! and the menus of GNOME Files and Dolphin. None of them is needed: luchd, luchctl and the window work on any Linux.
 //! Each is found here, installed for one person from the copy Luch ships (`share/luch/integrations`, no network), kept
 //! up to date with Luch, and left alone where the system's own package brought it.
