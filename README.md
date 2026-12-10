@@ -64,6 +64,10 @@ Measured on an Intel Arrow Lake laptop → XGIMI MoGo 4 Laser over Wi‑Fi, full
 | `window` | one window through the portal | as `monitor` |
 | `virtual` | extend the desktop: GNOME creates a monitor at the receiver’s display resolution, to the right | as `monitor` |
 
+On X11 desktops whose portal has no screen sharing (Cinnamon, MATE, Xfce, i3), `monitor` and `window` are recorded
+from the X server itself (`ximagesrc`, frames in memory, then the same encoders); Luch's window and `luchctl` ask
+which monitor or window, as there is no dialog (`luchctl screens`, [docs/dbus.md](docs/dbus.md) `Screens`).
+
 **Codecs.** The picture goes as AV1 where both ends have it in hardware and the receiver decodes it about as fast as
 the others (its own benchmark: within 1 ms, no worse stutters), else HEVC, else H.264: AV1 carries the same picture in
 the least data. luchd finds what the GPU encodes by opening each encoder once: AV1 on Intel Arc and Core Ultra
@@ -92,7 +96,8 @@ Apple's FairPlay are told so (`docs/airplay.md`). Planned: presentation mode wit
 where you see it, or a touchpad mode. A stylus works with pressure where uinput is allowed. A keyboard, mouse or
 gamepad plugged into the TV goes to the computer. The computer asks first ("May Living room TV control this
 computer?"). Input goes through the RemoteDesktop portal, combined with the screencast so one dialog approves both;
-gamepads, the stylus and desktops without that portal (niri, wlroots) use uinput. See [docs/input.md](docs/input.md).
+X11 desktops through XTest; gamepads, the stylus and desktops without that portal (niri, wlroots) use uinput. See
+[docs/input.md](docs/input.md).
 
 ## How it works
 
@@ -127,8 +132,9 @@ N pictures, to watch the ladder on a computer whose encoders all work.
 ## Requirements
 
 - Linux with Mesa EGL and a VA-API encoder (Intel iHD tested; AMD radeonsi should work), or software `libx264` or `libopenh264` for `fast` mode.
-- GNOME or KDE Plasma on Wayland for the portal modes (Plasma: tested on the Steam Deck's desktop); `fast` works under
-  any compositor that scans out through KMS.
+- GNOME or KDE Plasma on Wayland for the portal modes (Plasma: tested on the Steam Deck's desktop); on X11 without the
+  portal (Cinnamon, MATE, Xfce, i3) GStreamer's `ximagesrc` (good plugins) instead; `fast` works under any
+  compositor that scans out through KMS.
 - `avahi-daemon`, PipeWire (with the Pulse server), GStreamer ≥ 1.24 with the `va`, `pipewire`,
   `pulse` and `opus` plugins, FFmpeg ≥ 6.1 libraries.
 - Rust ≥ 1.96 to build.

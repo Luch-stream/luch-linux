@@ -313,6 +313,7 @@ pub async fn run(codec: &'static str, secs: u64, drift_ppm: f64, way: Way) -> Ru
             drift_ppm,
             gate,
         }),
+        pick: None,
     };
     let stats = mirror::Stats::default();
     let (ctl_tx, ctl_rx) = mpsc::channel(4);

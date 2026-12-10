@@ -41,6 +41,16 @@ says how `luchd` does it and why.
   (absolute positions as a fraction of the whole desktop; niri's output layout comes from `niri msg -j outputs`).
   It is used only when `/dev/uinput` is writable for the user (`input` group or `steam-devices`). luchd never
   asks for root.
+- **XTest on X11.** An X11 desktop has no RemoteDesktop portal (Cinnamon, MATE, Xfce, i3; LUCH-44), and luchd
+  records its picture from the X server itself (`x11.rs`, docs/dbus.md `Screens`). Its input goes in through the
+  same X server's XTest extension: the pointer at absolute positions of the shown monitor or window (a window is looked
+  up as it moves, so a point lands on it wherever it is), the buttons (left 1, middle 2, right 3, back 8, forward 9),
+  the wheel as buttons 4 to 7 (a smooth scroll a notch per 15 px), and keys as X keycodes (evdev + 8, what the
+  evdev and libinput X drivers and Xvfb use; the X server applies the layout, as it does for a real keyboard, so no
+  keysym is looked up). It needs no permission and no udev rule, and on X11 it comes before uinput for these; uinput
+  still makes the gamepads and the stylus where it may. A touch is the pointer there (no touch screen device). The
+  fast mode on X11 uses it too, for the biggest monitor (what luch-kms shows). `LUCH_INPUT=uinput` or `portal`
+  leaves XTest out.
 - **D-Bus Notify calls, not libei yet.** A Notify call on the session bus costs about 0.1 ms, far below a frame,
   and needs no new library. `ConnectToEIS` is the next step once a Rust libei crate is worth the dependency.
   After that call the Notify methods may not be used.
@@ -61,8 +71,8 @@ says how `luchd` does it and why.
   receiver that lists `input_sealed`, the grant asks for sealed input (`"sealed":true`, PROTOCOL.md 4i): the records
   come sealed under the session's media key and luchd drops any datagram in the clear or that does not open, so
   keys typed on the receiver never cross the LAN readable. An older receiver sends in the clear as before.
-- **No silent no.** When the receiver asks and nothing can inject (no RemoteDesktop session and no writable
-  `/dev/uinput`, remote interaction left off in the dialog, a single window on KDE; in the fast mode, a yes whose
+- **No silent no.** When the receiver asks and nothing can inject (no RemoteDesktop session, no X server's XTest
+  and no writable `/dev/uinput`, remote interaction left off in the dialog, a single window on KDE; in the fast mode, a yes whose
   RemoteDesktop session did not open or came without any device), the grant is `no` and luchd's person gets a
   notification saying why and what to do. With `LUCH_INPUT=off` the hello leaves `input` out of `want`, so a
   receiver never asks. Remote interaction left off also
@@ -98,8 +108,8 @@ neither `kscreen-doctor` nor access to KWin, so none of this happens there.
 
 - A phone as the remote of a TV session (the reverse direction), input from the web receiver, and an Android
   sender obeying input (it would need an accessibility service).
-- `fast` (KMS) takes input only through uinput. A RemoteDesktop session without a screencast has no stream for
-  absolute positions.
+- `fast` (KMS) takes input only through uinput, or XTest on X11. A RemoteDesktop session without a screencast has no
+  stream for absolute positions.
 - KDE persists its sessions with a `restore_data` of its own instead of `restore_token`. If no token comes back,
   KDE asks each time.
 

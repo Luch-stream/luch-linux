@@ -190,6 +190,8 @@ pub struct Target {
     pub left: mpsc::UnboundedSender<String>,
     /// A test tone instead of this computer's sound (Tone::from_env).
     pub tone: Option<Tone>,
+    /// The monitor or window named with the source (`monitor:HDMI-1`, `window:0x3a00007`): the X11 path's (x11.rs).
+    pub pick: Option<crate::x11::Pick>,
 }
 
 /// A steady sine sent instead of the computer's sound, to measure the sound path (docs/audio.md):
@@ -369,6 +371,8 @@ pub fn expected_end(e: &str) -> bool {
         || e.starts_with(KMS_MISSING)
         || e.starts_with(NO_SCREENCAST)
         || e.contains(SCREEN_GONE)
+        || e.starts_with(crate::x11::WINDOW_GONE)
+        || e.starts_with(X11_NO_VIRTUAL)
 }
 
 /// Of those, the ends that need no words at all where a show's failure is told only when it is one (a cancelled
@@ -389,7 +393,7 @@ const SCREEN_GONE: &str =
     "the shared screen went away (sharing stopped from the desktop, or the screen was unplugged)";
 /// The desktop's xdg-desktop-portal has no screen sharing at all (LUCH-44).
 const NO_SCREENCAST: &str = "this desktop has no screen sharing (its xdg-desktop-portal has no \
-     org.freedesktop.portal.ScreenCast: Cinnamon, MATE and Xfce on X11 have none); the fast mode (luch-kms) \
+     org.freedesktop.portal.ScreenCast; on X11 luchd records the X server instead); the fast mode (luch-kms) \
      captures without it";
 /// The compositor's stream and the capture agreed on no format (LUCH-4D, 3V): the kept choice is forgotten.
 const FORMAT_REFUSED: &str =
@@ -456,7 +460,7 @@ fn kms_end(why: String) -> End {
 /// Whether luchd runs in an X11 session, from XDG_SESSION_TYPE, WAYLAND_DISPLAY and DISPLAY. A systemd user unit often
 /// has no XDG_SESSION_TYPE (i3, Xfce, Cinnamon and MATE import only DISPLAY and XAUTHORITY), and startx leaves "tty":
 /// then a DISPLAY without a WAYLAND_DISPLAY is X11.
-fn x11_session(session_type: &str, wayland_display: &str, display: &str) -> bool {
+pub(crate) fn x11_session(session_type: &str, wayland_display: &str, display: &str) -> bool {
     session_type == "x11"
         || (session_type != "wayland" && wayland_display.is_empty() && !display.is_empty())
 }
@@ -2272,28 +2276,60 @@ enum Capture {
         Option<(i32, i32)>,
     ),
     Remote(Arc<crate::input::portal::Remote>, OwnedFd),
+    /// No portal: the X server's picture (x11.rs).
+    X11(crate::x11::Grab),
+}
+
+/// Where a show's picture comes from: a PipeWire stream (the portal's, with its remote's fd; niri's own output and
+/// the tests' made-up screen without), or the X server.
+#[derive(Clone, Debug, PartialEq)]
+enum VideoIn {
+    PipeWire { fd: Option<i32>, node: u32 },
+    X11(crate::x11::Grab),
+}
+
+impl VideoIn {
+    /// The portal's stream (it comes with its fd): the one a kept choice may be behind.
+    fn portals(&self) -> bool {
+        matches!(self, VideoIn::PipeWire { fd: Some(_), node } if !test_node(*node))
+    }
 }
 
 impl Capture {
-    fn pipewire(&self) -> (i32, u32) {
+    fn video_in(&self) -> VideoIn {
         match self {
-            Capture::Cast(_, _, fd, node, _) => (fd.as_raw_fd(), *node),
-            Capture::Remote(r, fd) => (fd.as_raw_fd(), r.node),
+            Capture::Cast(_, _, fd, node, _) => VideoIn::PipeWire {
+                fd: Some(fd.as_raw_fd()),
+                node: *node,
+            },
+            Capture::Remote(r, fd) => VideoIn::PipeWire {
+                fd: Some(fd.as_raw_fd()),
+                node: r.node,
+            },
+            Capture::X11(g) => VideoIn::X11(g.clone()),
         }
     }
 
-    /// The size of what the portal shares (logical pixels), when it says.
+    /// The size of what the portal shares (logical pixels), when it says; what the X server records.
     fn stream_size(&self) -> Option<(i32, i32)> {
         match self {
             Capture::Cast(.., size) => *size,
             Capture::Remote(r, _) => r.size,
+            Capture::X11(g) => Some((g.size.0 as i32, g.size.1 as i32)),
         }
     }
 
     fn remote(&self) -> Option<Arc<crate::input::portal::Remote>> {
         match self {
             Capture::Remote(r, _) => Some(r.clone()),
-            Capture::Cast(..) => None,
+            Capture::Cast(..) | Capture::X11(_) => None,
+        }
+    }
+
+    fn x11(&self) -> Option<&crate::x11::Grab> {
+        match self {
+            Capture::X11(g) => Some(g),
+            _ => None,
         }
     }
 
@@ -2301,6 +2337,7 @@ impl Capture {
         let _ = match self {
             Capture::Cast(_, session, ..) => session.close().await,
             Capture::Remote(r, _) => r.session.close().await,
+            Capture::X11(_) => Ok(()),
         };
     }
 }
@@ -2395,9 +2432,48 @@ impl Drop for ClosePortal {
     }
 }
 
+/// The capture of a show on its route (x11::route): the portal, the X server (LUCH-44: X11 desktops without the ScreenCast
+/// portal), or the portal and then the X server when the portal refuses or fails, never when the person cancelled
+/// its dialog or the show was stopped. `pick`: the monitor or window the person named (the X11 path's).
+async fn capture(
+    source: SourceType,
+    with_input: bool,
+    route: crate::x11::Route,
+    pick: Option<crate::x11::Pick>,
+    cancel: &tokio::sync::Notify,
+) -> Result<Capture, String> {
+    use crate::x11::Route;
+    let by_x11 = |pick: Option<crate::x11::Pick>| async move {
+        if source == SourceType::VIRTUAL {
+            return Err(X11_NO_VIRTUAL.to_string());
+        }
+        crate::x11::grab_async(source == SourceType::WINDOW, pick, cancel)
+            .await
+            .map(Capture::X11)
+    };
+    match route {
+        Route::X11 => return by_x11(pick).await,
+        Route::PortalThenX11 => match Box::pin(portal_capture(source, with_input, cancel)).await {
+            // Not when the person said no or the show was stopped; a portal without ScreenCast is the X server's.
+            Err(e) if !quiet_end(&e) && source != SourceType::VIRTUAL => {
+                eprintln!("[luchd] the portal did not share the screen ({e}); the X server's picture instead");
+                return by_x11(pick).await;
+            }
+            r => return r,
+        },
+        Route::Portal => {}
+    }
+    portal_capture(source, with_input, cancel).await
+}
+
+/// The X11 path makes no second screen.
+const X11_NO_VIRTUAL: &str =
+    "this X11 desktop cannot make a second (virtual) screen to show: show the screen or \
+     one window instead";
+
 /// The screencast, inside a RemoteDesktop session when the receiver's input may be wanted. A desktop without
 /// that portal (niri, wlroots) or a person who refuses it gets the plain screencast: input then goes by uinput.
-async fn capture(
+async fn portal_capture(
     source: SourceType,
     with_input: bool,
     cancel: &tokio::sync::Notify,
@@ -2541,6 +2617,16 @@ fn missing_words(m: Missing, f: Family, vendor: Option<u16>, fast: bool) -> Stri
                 "gstreamer-plugin-pipewire",
             ),
         ),
+        Missing::Plugin("ximagesrc") => plugin(
+            "X11 screen capture (ximagesrc)",
+            pkg(
+                "gstreamer1.0-plugins-good",
+                "gstreamer1-plugins-good",
+                "gst-plugins-good",
+                "gst-plugins-good1.0",
+                "gstreamer-plugins-good",
+            ),
+        ),
         Missing::Plugin("pulsesrc") => plugin(
             "PulseAudio plugin (this computer's sound)",
             pkg(
@@ -2628,19 +2714,27 @@ pub fn sound_capture() -> String {
 /// element is there. `video`: the portal's (or niri's) picture goes through vapostproc; else only the sound.
 /// `opus`: the sound is encoded (not raw PCM).
 /// `tone`: a test tone instead of the computer's sound.
-pub fn capture_missing(video: bool, opus: bool, tone: bool) -> Option<String> {
+/// `screen`: the element the picture comes from, pipewiresrc (the portal's) or ximagesrc (the X server's).
+pub fn capture_missing(
+    video: bool,
+    screen: &'static str,
+    opus: bool,
+    tone: bool,
+) -> Option<String> {
     let have = |e: &str| gst::ElementFactory::find(e).is_some();
     let va_plugin = gst::Registry::get().find_plugin("va").is_some();
     let can = if video { Can::here() } else { Can::default() };
-    let m = lacks(video, opus, tone, have, va_plugin, &can)?;
+    let m = lacks(video, screen, opus, tone, have, va_plugin, &can)?;
     let fast = available_sources().contains(&"fast");
     Some(missing_words(m, family(), gpu_vendor(), fast))
 }
 
 /// What the capture lacks, from the elements there are (`have`), whether GStreamer's VA plugin is installed, and what
 /// the picture can be encoded with.
+#[allow(clippy::too_many_arguments)]
 fn lacks(
     video: bool,
+    screen: &'static str,
     opus: bool,
     tone: bool,
     have: impl Fn(&str) -> bool,
@@ -2649,7 +2743,7 @@ fn lacks(
 ) -> Option<Missing> {
     let sound = if tone { "audiotestsrc" } else { "pulsesrc" };
     let mut needed: Vec<&'static str> = if video {
-        vec!["pipewiresrc", "vapostproc", sound, "appsink"]
+        vec![screen, "vapostproc", sound, "appsink"]
     } else {
         vec![sound, "appsink"]
     };
@@ -2881,13 +2975,14 @@ struct SoundIn {
     tone: Option<Tone>,
 }
 
-/// Video from the portal (`Some((fd, node))`) plus audio, or audio only when luch-kms does video.
+/// Video from the portal's PipeWire stream or the X server (`video_in`) plus audio, or audio only when luch-kms does
+/// video.
 /// `sound.pcm`: the sound goes as raw 16-bit PCM (limits::PCM, a receiver without Opus), else as Opus.
 /// `pic.encoding`: vapostproc hands DMA-BUFs to the VA-API encoder in `wire`; on the CPU the frames are converted to
 /// I420 in memory, then encoded in the pipeline (GStreamer's encoder, `venc`) or in `wire` (FFmpeg's).
 #[allow(clippy::too_many_arguments)]
 fn pipeline(
-    portal: Option<(Option<i32>, u32)>,
+    video_in: Option<&VideoIn>,
     size: Size,
     virtual_source: bool,
     group: bool,
@@ -2940,17 +3035,35 @@ fn pipeline(
         ),
         _ => cpu_chain(size, pic),
     };
-    let video = portal.map(|(fd, node)| (fd.map(|f| format!("fd={f}")).unwrap_or_default(), node)).map(|(fd, node)| if test_node(node) {
+    let video = match video_in {
         // The tests' made-up screen: a picture of its own, in memory, through the same encoder and sink.
-        format!(
+        Some(VideoIn::PipeWire { node, .. }) if test_node(*node) => format!(
             "videotestsrc is-live=true pattern=ball ! video/x-raw,width={width},height={height},framerate=30/1 \
              {encode}! appsink name=v sync=false max-buffers=1 drop=true "
-        )
-    } else { format!(
-        "pipewiresrc {fd} path={node} do-timestamp=true always-copy=false keepalive-time={keepalive} \
-           ! {capture_caps} ! queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream \
-           {encode}! appsink name=v sync=false max-buffers=1 drop=true "
-    )}).unwrap_or_default();
+        ),
+        Some(VideoIn::PipeWire { fd, node }) => format!(
+            "pipewiresrc {} path={node} do-timestamp=true always-copy=false keepalive-time={keepalive} \
+               ! {capture_caps} ! queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream \
+               {encode}! appsink name=v sync=false max-buffers=1 drop=true ",
+            fd.map(|f| format!("fd={f}")).unwrap_or_default()
+        ),
+        // The X server's picture, in memory as it comes (x11.rs). Screen pixels are square whatever size in mm the
+        // monitor says, which is what ximagesrc's pixel aspect ratio is worked out from.
+        Some(VideoIn::X11(g)) => {
+            crate::x11::quiet_xlib_errors();
+            let square = if gst::ElementFactory::find("capssetter").is_some() {
+                "! capssetter caps=\"video/x-raw,pixel-aspect-ratio=1/1\" "
+            } else {
+                ""
+            };
+            format!(
+                "{}{square}! queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream \
+                 {encode}! appsink name=v sync=false max-buffers=1 drop=true ",
+                crate::x11::ximagesrc(g, FPS)
+            )
+        }
+        None => String::new(),
+    };
     // A group's sound is also played here, in step (in_step.rs): its branch comes off this tee while it plays.
     let tee = if group {
         format!("! tee name={} ", crate::in_step::TEE)
@@ -2999,6 +3112,14 @@ fn pipeline(
                 gst::PadProbeReturn::Drop
             }
         });
+    }
+    // A window that is closed ends the show (ximagesrc would repeat its last picture).
+    if let Some(VideoIn::X11(crate::x11::Grab {
+        what: crate::x11::Grabbed::Window(id),
+        ..
+    })) = video_in
+    {
+        crate::x11::watch(*id, &p);
     }
     Ok(p)
 }
@@ -3192,7 +3313,7 @@ fn memory_may_help(e: &str) -> bool {
 /// the frames come in memory.
 #[allow(clippy::too_many_arguments)]
 fn play_capture<R>(
-    portal: Option<(Option<i32>, u32)>,
+    video_in: Option<&VideoIn>,
     size: Size,
     virtual_source: bool,
     group: bool,
@@ -3202,15 +3323,17 @@ fn play_capture<R>(
     prepare: impl Fn(&gst::Pipeline) -> R,
 ) -> Result<(gst::Pipeline, R, bool), String> {
     let steady = pic.steady;
-    let first = in_memory || portal_in_memory() || pic.encoding != Encoding::Va;
-    let ways: &[bool] = match (portal.is_some(), first) {
+    // The X server's picture is in memory.
+    let x11 = matches!(video_in, Some(VideoIn::X11(_)));
+    let first = in_memory || x11 || portal_in_memory() || pic.encoding != Encoding::Va;
+    let ways: &[bool] = match (video_in.is_some(), first) {
         (true, false) => &[false, true],
         _ => &[first],
     };
     let mut last = String::new();
     for &in_memory in ways {
         let tried = pipeline(
-            portal,
+            video_in,
             size,
             virtual_source,
             group,
@@ -3222,7 +3345,7 @@ fn play_capture<R>(
         .and_then(|p| {
             // Its sinks connected before it plays: nothing queues up ahead of the receivers.
             let r = prepare(&p);
-            first_picture(&p, portal.is_some()).map(|_| (p, r))
+            first_picture(&p, video_in.is_some()).map(|_| (p, r))
         });
         match tried {
             Ok((p, r)) => {
@@ -3238,7 +3361,7 @@ fn play_capture<R>(
     // Neither way agreed with the portal's stream: a kept choice (a restored virtual output) is forgotten, so the
     // next show asks with the dialog and gets a fresh stream instead of failing the same way at once.
     // Only a portal's stream (it comes with its fd): niri's own output keeps no choice.
-    if portal.is_some_and(|(fd, node)| fd.is_some() && !test_node(node)) && forgets_choice(&last) {
+    if video_in.is_some_and(VideoIn::portals) && forgets_choice(&last) {
         if let Ok(dir) = crate::config_dir() {
             forget_restore_tokens(&dir);
         }
@@ -3325,8 +3448,11 @@ fn named_first(desc: &str, name: &str) -> String {
 
 /// A capture pipeline's error in words: pipewiresrc's "target not found" is the portal's stream gone (LUCH-19).
 fn pipeline_error(err: &gst::message::Error) -> String {
-    if err.error().to_string().contains("target not found") {
+    let e = err.error().to_string();
+    if e.contains("target not found") {
         format!("{SCREEN_GONE}: show again")
+    } else if e == crate::x11::WINDOW_GONE {
+        e
     } else {
         format!("pipeline: {} ({:?})", err.error(), err.debug())
     }
@@ -4689,7 +4815,7 @@ const PORTAL_START_WAIT: Duration = Duration::from_secs(2);
 
 /// Where a show's capture takes its picture and sound: the portal's stream (or a niri output), the size, a virtual
 /// monitor's, played in a group, the sound's format.
-type CaptureFrom = (Option<(Option<i32>, u32)>, Size, bool, bool, SoundIn);
+type CaptureFrom = (Option<VideoIn>, Size, bool, bool, SoundIn);
 
 /// The capture, built and played until its first picture (play_capture), its frames wired to the receivers'
 /// streams (`video`, `audio`, keyframes as `idr` lets them) and its encoder's start told to `started`.
@@ -4703,7 +4829,7 @@ async fn capture_with(
     let (source, size, virtual_source, grouped, sound) = from;
     tokio::task::spawn_blocking(move || {
         play_capture(
-            source,
+            source.as_ref(),
             size,
             virtual_source,
             grouped,
@@ -4780,6 +4906,25 @@ pub async fn run(
     let _mute = MuteSession::start(t.group.is_some());
     let size = t.size;
     let virtual_source = t.source == SourceType::VIRTUAL && !t.niri_virtual;
+    let test_show = test_show(&t.name);
+    let screen = !t.kms && !t.audio_only && test_show.is_none();
+    // The portal, or the X server on an X11 desktop without the portal's ScreenCast (LUCH-44, x11.rs).
+    let route = if screen && !t.niri_virtual {
+        match crate::x11::route_here(t.pick.is_some()).await {
+            // Without PipeWire's element the portal's stream could not be read: the X server's at once.
+            crate::x11::Route::PortalThenX11
+                if gst::ElementFactory::find("pipewiresrc").is_none() =>
+            {
+                crate::x11::Route::X11
+            }
+            r => r,
+        }
+    } else {
+        crate::x11::Route::Portal
+    };
+    if route == crate::x11::Route::X11 && t.source == SourceType::VIRTUAL {
+        return Err(End::Outcome(X11_NO_VIRTUAL.into()));
+    }
     let virtual_setup = if virtual_source {
         Some(VIRTUAL_SETUP.lock().await)
     } else {
@@ -4798,10 +4943,13 @@ pub async fn run(
     };
     // Before the person is asked to pick a screen: what this computer lacks for the capture, and what to install.
     let pcm = t.sound == crate::limits::PCM;
-    let test_show = test_show(&t.name);
     // What this computer lacks is told: nobody's failure.
-    let screen = !t.kms && !t.audio_only && test_show.is_none();
-    if let Some(m) = capture_missing(screen, !pcm, t.tone.is_some()) {
+    let screen_element = if route == crate::x11::Route::X11 {
+        "ximagesrc"
+    } else {
+        "pipewiresrc"
+    };
+    if let Some(m) = capture_missing(screen, screen_element, !pcm, t.tone.is_some()) {
         return Err(End::Outcome(m));
     }
     // The encoders this show may start with, in order (ladder.rs): the portal's picture on the GPU where it can,
@@ -4845,9 +4993,21 @@ pub async fn run(
         } else {
             let remote = wants_input && !matches!(crate::input::mode(), "off" | "uinput");
             // Asking: the dialog is up. A Stop meanwhile takes it away and frees the slot; nobody answering ends it too.
-            *stats.lock().unwrap() = json!({"state": "asking", "waiting_for": "the screen-sharing dialog on this computer"});
+            let waiting_for = if route == crate::x11::Route::X11
+                && t.source == SourceType::WINDOW
+                && t.pick.is_none()
+            {
+                eprintln!(
+                    "[luchd] {}: click the window to show (a right click cancels)",
+                    t.name
+                );
+                "a click on the window to show, on this computer (a right click cancels)"
+            } else {
+                "the screen-sharing dialog on this computer"
+            };
+            *stats.lock().unwrap() = json!({"state": "asking", "waiting_for": waiting_for});
             let cancel = tokio::sync::Notify::new();
-            let asked = capture(t.source, remote, &cancel);
+            let asked = capture(t.source, remote, route, t.pick.clone(), &cancel);
             tokio::pin!(asked);
             let captured = loop {
                 tokio::select! {
@@ -4940,12 +5100,16 @@ pub async fn run(
     let source = portal
         .0
         .as_ref()
-        .map(|c| {
-            let (fd, node) = c.pipewire();
-            (Some(fd), node)
-        })
-        .or(nv.as_ref().map(|n| (None, n.node)))
-        .or(test_show.as_ref().map(|_| (None, TEST_NODE)));
+        .map(Capture::video_in)
+        .or(nv.as_ref().map(|n| VideoIn::PipeWire {
+            fd: None,
+            node: n.node,
+        }))
+        .or(test_show.as_ref().map(|_| VideoIn::PipeWire {
+            fd: None,
+            node: TEST_NODE,
+        }));
+    let x11_grab = portal.0.as_ref().and_then(Capture::x11).cloned();
     let grouped = group.is_some();
     let tone = t.tone;
     let idr = Arc::new(IdrGate::new(IDR_COOLDOWN));
@@ -4957,6 +5121,8 @@ pub async fn run(
         "kms"
     } else if nv.is_some() {
         "portal (niri virtual output)"
+    } else if x11_grab.is_some() {
+        "x11"
     } else {
         "portal"
     };
@@ -5139,7 +5305,7 @@ pub async fn run(
                 );
                 let sound = SoundIn { pcm, tone };
                 let captured = capture_with(
-                    (source, size, virtual_source, grouped, sound),
+                    (source.clone(), size, virtual_source, grouped, sound),
                     pic,
                     false,
                     (video.clone(), audio.clone(), idr.clone()),
@@ -5318,7 +5484,46 @@ pub async fn run(
             (Some(_), Some(sock)) if wants_input && crate::input::mode() != "off" => {
                 use crate::input::{inject::Injector, map::Geometry};
                 let remote = portal.0.as_ref().and_then(Capture::remote);
+                // The X server's own input (XTest) for its picture, and for the fast mode's on an X11 desktop,
+                // whose portal (if any) has no RemoteDesktop: where the shown area is, and its size.
+                let x11_input =
+                    if matches!(crate::input::mode(), "portal" | "uinput") || remote.is_some() {
+                        None
+                    } else if let Some(g) = &x11_grab {
+                        Some((g.what, g.size))
+                    } else if t.kms && crate::x11::session() {
+                        tokio::task::spawn_blocking(|| crate::x11::Display::open().ok()?.biggest())
+                            .await
+                            .ok()
+                            .flatten()
+                            .map(|m| {
+                                let area = crate::x11::Grabbed::Area {
+                                    x: m.x,
+                                    y: m.y,
+                                    w: m.w,
+                                    h: m.h,
+                                };
+                                (area, (m.w, m.h))
+                            })
+                    } else {
+                        None
+                    };
+                let xtest = match x11_input {
+                    Some((what, _)) => {
+                        tokio::task::spawn_blocking(move || crate::x11::XTest::open(what))
+                            .await
+                            .ok()
+                            .flatten()
+                    }
+                    None => None,
+                };
                 let geo = match (&remote, &nv) {
+                    // XTest takes fractions of the shown area; the picture may have bars around it.
+                    (None, _) if xtest.is_some() => {
+                        let (w, h) = x11_input.map(|i| i.1).unwrap_or((size.width, size.height));
+                        Geometry::alone(w as f64, h as f64)
+                            .fitted((size.width, size.height), (w, h))
+                    }
                     (Some(r), _) => {
                         Geometry::from_stream(r.position, r.size, (size.width, size.height), None)
                     }
@@ -5342,19 +5547,23 @@ pub async fn run(
                     .filter(|cfg| cfg.receiver_seals)
                     .and_then(|_| media_key(&ready).ok().flatten())
                     .and_then(|k| Seal::new(&k));
-                let on_demand =
-                    remote.is_none() && !uinput && t.kms && crate::input::mode() != "uinput";
+                let on_demand = remote.is_none()
+                    && !uinput
+                    && xtest.is_none()
+                    && t.kms
+                    && crate::input::mode() != "uinput";
                 let cannot = (!on_demand)
                     .then(|| {
                         crate::input::Cannot::of(
                             crate::input::mode(),
                             remote.as_ref().map(|r| r.devices),
-                            uinput,
+                            uinput || xtest.is_some(),
                             t.source == SourceType::WINDOW && on_kde(),
                         )
                     })
                     .flatten();
                 let mut injector = Injector::new(remote, uinput, geo);
+                injector.set_xtest(xtest);
                 if t.kms && uinput {
                     // KDE: the touch screen made for this show belongs to the screen that is shown.
                     if let Some(m) = crate::display::kde_biggest().await {
@@ -5427,7 +5636,13 @@ pub async fn run(
         // encoder watched as before (`started`).
         let start_capture = |in_memory: bool, started: Arc<Start>| {
             capture_with(
-                (source, size, virtual_source, grouped, SoundIn { pcm, tone }),
+                (
+                    source.clone(),
+                    size,
+                    virtual_source,
+                    grouped,
+                    SoundIn { pcm, tone },
+                ),
                 pic,
                 in_memory,
                 (video.clone(), audio.clone(), idr.clone()),
@@ -5477,6 +5692,8 @@ pub async fn run(
                 "fast (luch-kms)".to_string()
             } else if t.niri_virtual {
                 "virtual (niri)".to_string()
+            } else if let Some(g) = &x11_grab {
+                format!("X11 {}, {}", g.name, encoding.name(codec))
             } else {
                 format!("portal {:?}, {}", t.source, encoding.name(codec))
             }
@@ -6502,18 +6719,55 @@ mod tests {
         assert!(portal_codecs(&none).is_empty());
         let have = |e: &str| e != "vapostproc";
         assert_eq!(
-            lacks(true, true, false, have, true, &nvidia),
+            lacks(true, "pipewiresrc", true, false, have, true, &nvidia),
             None,
             "a software encoder is enough"
         );
         assert_eq!(
-            lacks(true, true, false, have, true, &none),
+            lacks(true, "pipewiresrc", true, false, have, true, &none),
             Some(Missing::VaDriver)
         );
         assert_eq!(
-            lacks(true, true, false, |e| e != "pipewiresrc", true, &nvidia),
+            lacks(
+                true,
+                "pipewiresrc",
+                true,
+                false,
+                |e| e != "pipewiresrc",
+                true,
+                &nvidia
+            ),
             Some(Missing::Plugin("pipewiresrc")),
             "a missing plugin is still told"
+        );
+        // The X11 path (LUCH-44) needs ximagesrc, not PipeWire's.
+        assert_eq!(
+            lacks(
+                true,
+                "ximagesrc",
+                true,
+                false,
+                |e| e != "pipewiresrc",
+                true,
+                &nvidia
+            ),
+            None
+        );
+        assert_eq!(
+            lacks(
+                true,
+                "ximagesrc",
+                true,
+                false,
+                |e| e != "ximagesrc",
+                true,
+                &nvidia
+            ),
+            Some(Missing::Plugin("ximagesrc"))
+        );
+        assert!(
+            missing_words(Missing::Plugin("ximagesrc"), Family::Debian, None, false)
+                .contains("gstreamer1.0-plugins-good")
         );
     }
 
@@ -8878,6 +9132,7 @@ mod tests {
                 drift_ppm: 0.0,
                 gate: None,
             }),
+            pick: None,
         };
         let (_ctl_tx, ctl_rx) = mpsc::channel(4);
         let end = tokio::time::timeout(
@@ -8920,6 +9175,420 @@ mod tests {
                     "{kind}: pts went back: {w:?}"
                 );
             }
+        }
+    }
+}
+
+/// The X11 path end to end (LUCH-44), on a real X server: Xvfb with a window manager, run by
+/// contrib/tests/x11-test.sh in a throwaway container (`cargo test -p luchd x11_show -- --ignored`). A show records
+/// the X server without any portal into a sink of the tests', at the sink's size; a window's show follows the window
+/// as it moves and is resized, and ends once it is closed; XTest puts the pointer where the picture shows it.
+#[cfg(test)]
+mod x11_show {
+    use super::*;
+    use crate::x11::{Display, Grabbed, Pick, XTest};
+    use std::process::{Child, Command};
+
+    /// A sink that keeps every picture.
+    struct Frames(Mutex<Vec<Vec<u8>>>);
+
+    impl MediaSink for Frames {
+        fn video(&self, data: &[u8], _idr: bool, _pts_us: u64) {
+            self.0.lock().unwrap().push(data.to_vec());
+        }
+        fn audio(&self, _: &[u8], _: u64) {}
+    }
+
+    /// The last picture of an H.264 stream, as RGB: its width, height and pixels.
+    fn last_picture(frames: &[Vec<u8>]) -> (u32, u32, Vec<u8>) {
+        let p = gst::parse::launch(
+            "appsrc name=src caps=video/x-h264,stream-format=byte-stream,alignment=au format=time \
+             ! h264parse ! avdec_h264 ! videoconvert ! video/x-raw,format=RGB ! appsink name=out sync=false",
+        )
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        let src = p
+            .by_name("src")
+            .unwrap()
+            .downcast::<gst_app::AppSrc>()
+            .unwrap();
+        let out = p
+            .by_name("out")
+            .unwrap()
+            .downcast::<gst_app::AppSink>()
+            .unwrap();
+        p.set_state(gst::State::Playing).unwrap();
+        for (i, f) in frames.iter().enumerate() {
+            let mut b = gst::Buffer::from_slice(f.clone());
+            b.get_mut()
+                .unwrap()
+                .set_pts(gst::ClockTime::from_mseconds(i as u64 * 16));
+            src.push_buffer(b).unwrap();
+        }
+        src.end_of_stream().unwrap();
+        let mut last = None;
+        while let Some(s) = out.try_pull_sample(gst::ClockTime::from_seconds(5)) {
+            last = Some(s);
+        }
+        let _ = p.set_state(gst::State::Null);
+        let s = last.expect("a decoded picture");
+        let st = s.caps().unwrap().structure(0).unwrap().to_owned();
+        let (w, h) = (
+            st.get::<i32>("width").unwrap() as u32,
+            st.get::<i32>("height").unwrap() as u32,
+        );
+        let map = s.buffer().unwrap().map_readable().unwrap();
+        // RGB rows are padded to 4 bytes.
+        let stride = (w as usize * 3).div_ceil(4) * 4;
+        let mut px = Vec::with_capacity(w as usize * h as usize * 3);
+        for row in 0..h as usize {
+            px.extend_from_slice(&map[row * stride..row * stride + w as usize * 3]);
+        }
+        (w, h, px)
+    }
+
+    fn at(pic: &(u32, u32, Vec<u8>), x: u32, y: u32) -> (u8, u8, u8) {
+        let i = (y as usize * pic.0 as usize + x as usize) * 3;
+        (pic.2[i], pic.2[i + 1], pic.2[i + 2])
+    }
+
+    fn red((r, g, b): (u8, u8, u8)) -> bool {
+        r > 180 && g < 80 && b < 80
+    }
+
+    fn blue((r, g, b): (u8, u8, u8)) -> bool {
+        b > 180 && r < 80 && g < 80
+    }
+
+    /// A window all red, found by its title.
+    fn red_window(title: &str, geometry: &str) -> (Child, u32) {
+        let mut child = Command::new("xterm")
+            // A command of its own: a shell would set the title to its prompt.
+            .args([
+                "-T",
+                title,
+                "-bg",
+                "red",
+                "-fg",
+                "red",
+                "-geometry",
+                geometry,
+                "-e",
+                "sleep",
+                "600",
+            ])
+            .spawn()
+            .expect("xterm");
+        let d = Display::open().unwrap();
+        for _ in 0..100 {
+            if let Some(w) = d.windows().into_iter().find(|w| w.title == title) {
+                std::thread::sleep(Duration::from_millis(500));
+                return (child, w.id);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("the window {title} did not come up");
+    }
+
+    fn xdotool(args: &[&str]) {
+        assert!(Command::new("xdotool")
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    }
+
+    struct Show {
+        frames: Arc<Frames>,
+        stop: mpsc::Sender<Ctl>,
+        end: tokio::task::JoinHandle<Result<&'static str, End>>,
+    }
+
+    impl Show {
+        fn start(name: &str, source: SourceType, pick: Option<Pick>) -> Show {
+            let frames = Arc::new(Frames(Mutex::default()));
+            let (cmd_tx, mut cmd_rx) = mpsc::channel::<Cmd>(16);
+            let (ev_tx, ev_rx) = broadcast::channel::<Value>(16);
+            tokio::spawn(async move {
+                while let Some(c) = cmd_rx.recv().await {
+                    if let Cmd::Send(v) = c {
+                        if v["t"] == "start" {
+                            let _ = ev_tx.send(json!({"t": "ready"}));
+                        }
+                    }
+                }
+            });
+            let (left, _left_rx) = mpsc::unbounded_channel();
+            let target = Target {
+                name: name.into(),
+                welcome: Value::Null,
+                address: [127, 0, 0, 1].into(),
+                ifname: "lo".into(),
+                source,
+                size: Size {
+                    width: 640,
+                    height: 360,
+                },
+                kms: false,
+                codec: luch_proto::session::AVC,
+                shows: Vec::new(),
+                sizes: None,
+                niri_virtual: false,
+                mirror169: false,
+                ws: None,
+                cast: None,
+                sink: Some(Sink {
+                    media: frames.clone(),
+                    profile: None,
+                }),
+                kbps: 0,
+                audio: None,
+                sound: crate::limits::PCM,
+                red: false,
+                audio_only: false,
+                virtual_scale: 1.0,
+                input: None,
+                id: name.into(),
+                group: None,
+                left,
+                tone: Some(Tone {
+                    freq: 997.0,
+                    drift_ppm: 0.0,
+                    gate: None,
+                }),
+                pick,
+            };
+            let (stop, ctl_rx) = mpsc::channel(4);
+            let end = tokio::spawn(run(target, cmd_tx, ev_rx, ctl_rx, Stats::default()));
+            Show { frames, stop, end }
+        }
+
+        /// The picture now: what came in the last `ms`, decoded from the start.
+        async fn picture_after(&self, ms: u64) -> (u32, u32, Vec<u8>) {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            let frames = self.frames.0.lock().unwrap().clone();
+            assert!(frames.len() > 5, "pictures came: {}", frames.len());
+            tokio::task::spawn_blocking(move || last_picture(&frames))
+                .await
+                .unwrap()
+        }
+
+        async fn stop(self) -> Result<&'static str, End> {
+            let _ = self.stop.send(Ctl::Stop).await;
+            tokio::time::timeout(Duration::from_secs(10), self.end)
+                .await
+                .expect("the show stopped")
+                .unwrap()
+        }
+    }
+
+    fn ready() -> bool {
+        let _ = gst::init();
+        let have = |e: &str| gst::ElementFactory::find(e).is_some();
+        std::env::var_os("DISPLAY").is_some()
+            && have("ximagesrc")
+            && have("avdec_h264")
+            && Can::here().cpu().is_some()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs an X server: contrib/tests/x11-test.sh"]
+    async fn x11_show_of_the_screen_and_of_a_window() {
+        assert!(ready(), "DISPLAY, ximagesrc, avdec_h264 and x264enc");
+        // No portal here (no session bus): the X server's route.
+        assert_eq!(crate::x11::route_here(false).await, crate::x11::Route::X11);
+        let (mut xterm, id) = red_window("luch-x11-test", "50x15+60+60");
+
+        // The whole screen (1280x800, 16:10) in the sink's 640x360: bars left and right, the red window at the top
+        // left, the blue desktop elsewhere.
+        let show = Show::start("X11 TV", SourceType::MONITOR, None);
+        let pic = show.picture_after(2500).await;
+        assert_eq!((pic.0, pic.1), (640, 360), "the sink's size");
+        let (win, _) = Display::open()
+            .unwrap()
+            .window_area(id)
+            .map(|a| ((a.0, a.1), a.2))
+            .unwrap();
+        let s = 360.0 / 800.0;
+        let px = |x: i32, y: i32| (32 + (x as f64 * s) as u32, (y as f64 * s) as u32);
+        let (wx, wy) = px(win.0 + 40, win.1 + 40);
+        assert!(red(at(&pic, wx, wy)), "the window: {:?}", at(&pic, wx, wy));
+        let (dx, dy) = px(1100, 700);
+        assert!(
+            blue(at(&pic, dx, dy)),
+            "the desktop: {:?}",
+            at(&pic, dx, dy)
+        );
+        assert!(
+            at(&pic, 5, 180).0 < 40 && at(&pic, 5, 180).2 < 40,
+            "the bar: {:?}",
+            at(&pic, 5, 180)
+        );
+        assert!(show.stop().await.is_ok());
+
+        // One window: red at the middle wherever it goes and whatever its size.
+        let show = Show::start("X11 TV", SourceType::WINDOW, Some(Pick::Window(id)));
+        let pic = show.picture_after(2000).await;
+        assert_eq!((pic.0, pic.1), (640, 360));
+        assert!(
+            red(at(&pic, 320, 180)),
+            "the window: {:?}",
+            at(&pic, 320, 180)
+        );
+        xdotool(&["windowmove", &id.to_string(), "700", "400"]);
+        let pic = show.picture_after(1500).await;
+        assert!(red(at(&pic, 320, 180)), "moved: {:?}", at(&pic, 320, 180));
+        xdotool(&["windowsize", &id.to_string(), "500", "200"]);
+        let pic = show.picture_after(1500).await;
+        assert!(red(at(&pic, 320, 180)), "resized: {:?}", at(&pic, 320, 180));
+
+        // XTest: the middle of the picture is the middle of the window.
+        let xt = XTest::open(Grabbed::Window(id)).expect("XTest");
+        xt.move_to(0.5, 0.5).unwrap();
+        let d = Display::open().unwrap();
+        let (x, y, w, h) = d.window_area(id).unwrap();
+        let ptr = {
+            use x11rb::protocol::xproto::ConnectionExt as _;
+            d.conn.query_pointer(d.root).unwrap().reply().unwrap()
+        };
+        assert_eq!(
+            (ptr.root_x as i32, ptr.root_y as i32),
+            crate::x11::area_point((x, y, w, h), 0.5, 0.5)
+        );
+
+        // Closed: the show ends, said as an outcome (nobody's failure).
+        let _ = xterm.kill();
+        let _ = xterm.wait();
+        let end = tokio::time::timeout(Duration::from_secs(10), show.end)
+            .await
+            .expect("the show ended with its window")
+            .unwrap();
+        match end {
+            Err(End::Outcome(why)) => assert!(why.starts_with(crate::x11::WINDOW_GONE), "{why}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The receiver's pointer, buttons and keys through the injector on XTest (no portal, no uinput): a window of the
+    /// test's own hears the click and the key where the picture shows it.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs an X server: contrib/tests/x11-test.sh"]
+    async fn x11_input_goes_in_by_xtest() {
+        use crate::input::{inject::Injector, map::Geometry, state::Event};
+        use x11rb::connection::Connection as _;
+        use x11rb::protocol::xproto::{self, ConnectionExt as _};
+        assert!(ready());
+        let d = Display::open().unwrap();
+        let screen = d.monitors()[0].clone();
+        let win = d.conn.generate_id().unwrap();
+        let mask = xproto::EventMask::KEY_PRESS | xproto::EventMask::BUTTON_PRESS;
+        d.conn
+            .create_window(
+                0,
+                win,
+                d.root,
+                900,
+                500,
+                200,
+                200,
+                0,
+                xproto::WindowClass::INPUT_OUTPUT,
+                0,
+                &xproto::CreateWindowAux::new()
+                    .event_mask(mask)
+                    .override_redirect(1),
+            )
+            .unwrap();
+        d.conn.map_window(win).unwrap();
+        d.conn.flush().unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        d.conn
+            .set_input_focus(xproto::InputFocus::PARENT, win, x11rb::CURRENT_TIME)
+            .unwrap();
+        d.conn.flush().unwrap();
+        let what = Grabbed::Area {
+            x: screen.x,
+            y: screen.y,
+            w: screen.w,
+            h: screen.h,
+        };
+        // The whole 1280x800 screen in a 1920x1080 picture: bars left and right.
+        let geo = Geometry::alone(screen.w as f64, screen.h as f64)
+            .fitted((1920, 1080), (screen.w, screen.h));
+        let mut inj = Injector::new(None, false, geo);
+        inj.set_xtest(XTest::open(what));
+        assert_eq!(inj.accepts(), vec!["touch", "pointer", "keyboard"]);
+        assert_eq!(crate::input::Cannot::of("auto", None, true, false), None);
+        // The window's middle (1000, 600) in the picture: 1728 wide, 96 from the left.
+        let (px, py) = ((96.0 + 1000.0 * 1.35) / 1920.0, 600.0 * 1.35 / 1080.0);
+        inj.inject(Event::PointerAbs { x: px, y: py }).await;
+        let ptr = d.conn.query_pointer(d.root).unwrap().reply().unwrap();
+        assert!(
+            (ptr.root_x as i32 - 1000).abs() <= 1 && (ptr.root_y as i32 - 600).abs() <= 1,
+            "the pointer at {},{}",
+            ptr.root_x,
+            ptr.root_y
+        );
+        inj.inject(Event::Button {
+            code: 0x110,
+            down: true,
+        })
+        .await;
+        inj.inject(Event::Button {
+            code: 0x110,
+            down: false,
+        })
+        .await;
+        inj.inject(Event::Key {
+            code: 30,
+            down: true,
+        })
+        .await;
+        inj.inject(Event::Key {
+            code: 30,
+            down: false,
+        })
+        .await;
+        let (mut clicked, mut key) = (None, None);
+        let until = std::time::Instant::now() + Duration::from_secs(3);
+        while (clicked.is_none() || key.is_none()) && std::time::Instant::now() < until {
+            match d.conn.poll_for_event().unwrap() {
+                Some(x11rb::protocol::Event::ButtonPress(e)) => clicked = Some(e.detail),
+                Some(x11rb::protocol::Event::KeyPress(e)) => key = Some(e.detail),
+                Some(_) => {}
+                None => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+        assert_eq!(clicked, Some(1), "a left click");
+        assert_eq!(key, Some(38), "KEY_A, X's keycode 38");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs an X server: contrib/tests/x11-test.sh"]
+    async fn x11_show_of_a_named_monitor_and_no_second_screen() {
+        assert!(ready());
+        let show = Show::start(
+            "X11 TV 2",
+            SourceType::MONITOR,
+            Some(Pick::Monitor("nonesuch".into())),
+        );
+        let end = tokio::time::timeout(Duration::from_secs(10), show.end)
+            .await
+            .unwrap()
+            .unwrap();
+        let why = format!("{:?}", end.expect_err("no such monitor"));
+        assert!(why.contains("no monitor nonesuch"), "{why}");
+        let show = Show::start("X11 TV 3", SourceType::VIRTUAL, None);
+        let end = tokio::time::timeout(Duration::from_secs(10), show.end)
+            .await
+            .unwrap()
+            .unwrap();
+        match end {
+            Err(End::Outcome(why)) => assert!(why.starts_with(X11_NO_VIRTUAL), "{why}"),
+            other => panic!("{other:?}"),
         }
     }
 }

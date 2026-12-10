@@ -855,7 +855,7 @@ async fn a_request_before_the_always_answer_waits() {
 }
 
 /// What stops injection in a show, and the words the person gets for it (docs/input.md): a GNOME person who left
-/// remote interaction off, an X11 or wlroots desktop without the portal and without /dev/uinput, a KDE window, input
+/// remote interaction off, a wlroots desktop without the portal and without /dev/uinput, a KDE window, input
 /// turned off. Where anything can inject, nothing is told.
 #[test]
 fn what_stops_injection_is_named() {

@@ -51,6 +51,7 @@ mod volume;
 mod wake;
 mod web_auth;
 mod web_tls;
+mod x11;
 
 use std::{collections::HashMap, error::Error, io, net::SocketAddr, sync::Arc, time::Duration};
 
@@ -1238,12 +1239,26 @@ impl Luch {
         Ok(())
     }
 
-    /// Capture sources usable on this machine, best first (`fast`, `fast169`, `virtual`, `monitor`, `window`).
+    /// Capture sources usable on this machine, best first (`fast`, `fast169`, `virtual`, `monitor`, `window`). An
+    /// X11 desktop recorded by the X server (x11.rs) makes no second screen.
     async fn sources(&self) -> Vec<String> {
+        let x11 = x11::route_here(false).await == x11::Route::X11;
         mirror::available_sources()
             .into_iter()
+            .filter(|s| !(x11 && *s == "virtual"))
             .map(String::from)
             .collect()
+    }
+
+    /// What a show of the screen or a window can be given to show, as JSON (docs/dbus.md): `route` (`portal`: its
+    /// dialog picks; `x11`: luchd records the X server, LUCH-44; `portal-then-x11`), and on the X11 route its
+    /// `monitors` and `windows`, each with the `source` that shows it (`monitor:HDMI-1`, `window:0x3a00007`).
+    async fn screens(&self) -> String {
+        let route = x11::route_here(false).await;
+        tokio::task::spawn_blocking(move || x11::screens(route))
+            .await
+            .map(|v| v.to_string())
+            .unwrap_or_else(|_| "{}".into())
     }
 
     /// The receiver's last `welcome` as JSON (decoders, `hw.display.modes`, `bench`), "{}" until
@@ -5252,6 +5267,7 @@ async fn start_mirror(
         group,
         left: left_tx,
         tone: mirror::Tone::from_env(),
+        pick: x11::Pick::parse(source_name).ok().flatten(),
     };
     let (stop_tx, stop_rx) = mpsc::channel(4);
     let stats = mirror::Stats::default();
@@ -5382,9 +5398,11 @@ async fn run_session(
 }
 
 /// What `source` asks of the capture: the portal's source type; `fast` and `fast169` take KMS, `audio` the sound only.
+/// A source may name the X11 path's monitor or window (`monitor:HDMI-1`, `window:0x3a00007`, x11.rs).
 fn mirror_source(source: &str) -> fdo::Result<ashpd::desktop::screencast::SourceType> {
     use ashpd::desktop::screencast::SourceType;
-    match source {
+    x11::Pick::parse(source).map_err(fdo::Error::InvalidArgs)?;
+    match x11::base(source) {
         "" | "monitor" | "fast" | "fast169" | "audio" => Ok(SourceType::MONITOR),
         "window" => Ok(SourceType::WINDOW),
         "virtual" => Ok(SourceType::VIRTUAL),
@@ -5447,7 +5465,16 @@ async fn start_cast_mirror(
         e
     };
     if !audio_only && codecs.is_empty() {
-        if let Some(m) = mirror::capture_missing(!kms, true, mirror::Tone::from_env().is_some()) {
+        if let Some(m) = mirror::capture_missing(
+            !kms,
+            if x11::session() {
+                "ximagesrc"
+            } else {
+                "pipewiresrc"
+            },
+            true,
+            mirror::Tone::from_env().is_some(),
+        ) {
             return Err(fdo::Error::Failed(m));
         }
         return Err(fdo::Error::Failed(
@@ -5519,6 +5546,7 @@ async fn start_cast_mirror(
         group: None,
         left,
         tone: mirror::Tone::from_env(),
+        pick: x11::Pick::parse(source_name).ok().flatten(),
     };
     let (stop_tx, stop_rx) = mpsc::channel(4);
     let stats = mirror::Stats::default();
@@ -5616,6 +5644,7 @@ async fn start_live_sound(
         group: None,
         left,
         tone: mirror::Tone::from_env(),
+        pick: None,
     };
     let (stop_tx, stop_rx) = mpsc::channel(4);
     let stats = mirror::Stats::default();
@@ -6159,7 +6188,8 @@ async fn start_airplay_screen(
     let mirror169 = source == "fast169";
     let kms = source == "fast" || mirror169;
     let niri_virtual = source == "virtual" && mirror::niri_virtual_available();
-    let kind = match source {
+    x11::Pick::parse(source).map_err(fdo::Error::InvalidArgs)?;
+    let kind = match x11::base(source) {
         "" | "monitor" | "fast" | "fast169" => ashpd::desktop::screencast::SourceType::MONITOR,
         "window" => ashpd::desktop::screencast::SourceType::WINDOW,
         "virtual" => ashpd::desktop::screencast::SourceType::VIRTUAL,
@@ -6414,6 +6444,7 @@ async fn start_airplay_screen(
         group: None,
         left,
         tone: None,
+        pick: x11::Pick::parse(source).ok().flatten(),
     };
     let (stop_tx, stop_rx) = mpsc::channel(4);
     let stats = mirror::Stats::default();
@@ -6560,6 +6591,7 @@ async fn start_airplay_group(
         group: Some(group),
         left,
         tone: mirror::Tone::from_env(),
+        pick: None,
     };
     let (stop_tx, stop_rx) = mpsc::channel(4);
     let stats = mirror::Stats::default();
@@ -6705,7 +6737,8 @@ async fn miracast_offer(
     tv::wfd::proto::Ours,
 )> {
     let kms = source == "fast" || source == "fast169";
-    let kind = match source {
+    x11::Pick::parse(source).map_err(fdo::Error::InvalidArgs)?;
+    let kind = match x11::base(source) {
         "" | "monitor" | "fast" | "fast169" => ashpd::desktop::screencast::SourceType::MONITOR,
         "window" => ashpd::desktop::screencast::SourceType::WINDOW,
         "virtual" => ashpd::desktop::screencast::SourceType::VIRTUAL,
@@ -7025,6 +7058,7 @@ impl MiracastShow {
             group: None,
             left: left_tx,
             tone: mirror::Tone::from_env(),
+            pick: x11::Pick::parse(&source).ok().flatten(),
         };
         // The session's control channel is the RTSP session: `start` is answered with `ready`, the sink's keyframe
         // requests and its end come back as a receiver's would.

@@ -2835,6 +2835,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-tungstenite",
  "uuid",
+ "x11rb",
  "zbus 5.19.0",
  "zip",
 ]

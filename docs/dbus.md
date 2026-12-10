@@ -325,6 +325,20 @@ up. `source` selects how the screen is captured:
 | `window` | screencast portal | as `monitor` | a single window |
 | `virtual` | screencast portal, virtual monitor | as `monitor` | extends the desktop with a new display. Under Niri with virtual outputs (`niri-virtual`): a headless output of exactly the stream size is created for the session and removed afterwards, recorded through Niri's ScreenCast without a picker |
 | `fast169` | as `fast` | as `fast` | Niri only: the monitor is switched to a 16:9 mode (the closest one at least as wide as the stream) for the session and restored afterwards, also after a `luchd` crash or restart; no letterbox, no scaling |
+| `monitor:NAME`, `window:XID` | the X server (below) | as `monitor` | the monitor (`monitor:HDMI-1`) or window (`window:0x3a00007`, hex or decimal) to show, from `Screens` |
+
+**X11 without the portal** (LUCH-44). An X11 session (Cinnamon, MATE, Xfce, i3, GNOME or KDE on Xorg) whose
+xdg-desktop-portal has no `org.freedesktop.portal.ScreenCast` is recorded from the X server itself: GStreamer's
+`ximagesrc` (without XDamage, the pointer drawn in), one monitor's area by XRandR or one window by its XID, which it
+follows as it moves and is resized; the frames come in memory and go to the same encoders (VA-API through
+`vapostproc` where it works, H.264 on the CPU otherwise). There is no dialog: `monitor` shows the monitor named, else
+the primary one; `window` shows the window named, else the one the person clicks (the pointer becomes a crosshair,
+a right click cancels; `Stats` says `"waiting_for"` meanwhile). A window that is closed ends the show (`MirrorFailed`
+says so); one minimized keeps its last picture. Where the portal has ScreenCast (GNOME, KDE on Xorg) it is asked
+first, and the X server is the way when it refuses or fails (not when the person cancels its dialog). A named
+monitor or window always goes the X server's way. `virtual` is refused there (no second screen). The receiver's
+input goes in by XTest (docs/input.md). `LUCH_CAPTURE=x11` or `portal` decides it by hand. Needs `ximagesrc`
+(gstreamer1.0-plugins-good).
 
 The codec is the most compact one this GPU encodes on that path and the receiver decodes in hardware
 about as fast as the others by its own benchmark (`welcome.bench`): AV1, else HEVC, else H.264 (`fast`
@@ -413,7 +427,24 @@ within a second. A route without a saved value starts from a preset: HDMI ARC
 ### `Sources() → as`
 
 Capture sources usable on this machine, best first: `fast` (only when `luch-kms` is installed),
-`fast169` (Niri), `virtual` (Niri with virtual outputs, otherwise the portal one), `monitor`, `window`. Front-ends should offer just these.
+`fast169` (Niri), `virtual` (Niri with virtual outputs, otherwise the portal one; not on X11 without the portal),
+`monitor`, `window`. Front-ends should offer just these.
+
+### `Screens() → s`
+
+What `monitor` and `window` can show, as JSON: `route` is `portal` (the desktop's dialog picks: both lists empty),
+`x11` (luchd records the X server, see `Mirror`) or `portal-then-x11`. On `x11`, `monitors` (`name`, `x`, `y`,
+`width`, `height`, `primary`) and `windows` (`id` as `0x…`, `title`, `app` from WM_CLASS, `width`, `height`; the
+window manager's list without docks, the desktop and minimized windows), each with the `source` that shows it:
+
+```json
+{"route":"x11",
+ "monitors":[{"id":"HDMI-1","name":"HDMI-1","x":1920,"y":0,"width":1920,"height":1080,"primary":false,"source":"monitor:HDMI-1"}],
+ "windows":[{"id":"0x3a00007","title":"Notes","app":"Xed","width":800,"height":600,"source":"window:0x3a00007"}]}
+```
+
+Luch's window asks from these when a window, or one of several monitors, is shown; `luchctl screens` lists them and
+`luchctl mirror [r] window` asks on the terminal.
 
 ### `Capabilities(s id) → s`
 

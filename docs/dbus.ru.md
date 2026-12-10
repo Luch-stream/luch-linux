@@ -203,7 +203,18 @@ password: ...») и сигналом `PairChanged` (`step` `code` или `passwo
 ### `Sources() → as`
 
 Способы захвата, доступные на этой машине, лучшие первыми: `fast` (только если установлен
-`luch-kms`), `fast169` (Niri), `virtual` (Niri с виртуальными выходами, иначе портальный), `monitor`, `window`. Интерфейсы должны предлагать только их.
+`luch-kms`), `fast169` (Niri), `virtual` (Niri с виртуальными выходами, иначе портальный; не на X11 без портала),
+`monitor`, `window`. Интерфейсы должны предлагать только их.
+
+### `Screens() → s`
+
+Что могут показать `monitor` и `window`, как JSON. `route`: `portal` (выбирает диалог рабочего стола, списки
+пусты), `x11` (на X11 без `org.freedesktop.portal.ScreenCast` — Cinnamon, MATE, Xfce, i3 — luchd снимает сам X-сервер
+через `ximagesrc`, LUCH-44) или `portal-then-x11` (сначала портал, X-сервер — если портал отказал). На `x11` есть
+`monitors` и `windows`, у каждого `source`, который его показывает: `Mirror(id, "monitor:HDMI-1")`,
+`Mirror(id, "window:0x3a00007")`. Без имени `monitor` — основной монитор, `window` — окно, по которому щёлкнет
+человек (правый щелчок отменяет). Закрытое окно заканчивает показ. Ввод с приёмника идёт через XTest. Подробно — в
+английской версии (`Mirror`).
 
 ### `Capabilities(s id) → s`
 

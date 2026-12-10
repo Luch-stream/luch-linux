@@ -69,25 +69,27 @@ pub enum Cannot {
     InteractionOff,
     /// A single window on KDE: its RemoteDesktop session shares whole screens only, so the window goes without it.
     KdeWindow,
-    /// No RemoteDesktop session (no portal for it here, as on X11, Cinnamon, niri or wlroots, or it was refused) and
-    /// `/dev/uinput` is not writable for this user.
+    /// No RemoteDesktop session (no portal for it here, as on niri or wlroots, or it was refused), no X server whose
+    /// XTest luchd drives (an X11 desktop is controlled through XTest, x11.rs) and `/dev/uinput` is not writable for
+    /// this user.
     NoWay,
 }
 
 impl Cannot {
     /// What stops injection in a show: `mode` (`mode()`), the devices of its RemoteDesktop session if it has one,
-    /// whether uinput may be used, and whether a single window is shared on KDE. None: something can inject.
+    /// whether luchd has devices of its own (`own`: uinput, or the X server's XTest on X11), and whether a single
+    /// window is shared on KDE. None: something can inject.
     pub fn of(
         mode: &str,
         remote: Option<ashpd::desktop::remote_desktop::DeviceType>,
-        uinput: bool,
+        own: bool,
         kde_window: bool,
     ) -> Option<Cannot> {
         use ashpd::desktop::remote_desktop::DeviceType as D;
         if mode == "off" {
             return Some(Cannot::Off);
         }
-        if uinput {
+        if own {
             return None;
         }
         match remote {

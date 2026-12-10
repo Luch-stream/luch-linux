@@ -1,6 +1,7 @@
-//! Puts the events on this computer: through the RemoteDesktop portal where it has the device, through uinput
-//! where it has not (a gamepad, a stylus with pressure, a compositor without the portal), and a touch turned into
-//! the pointer where neither has a touch screen.
+//! Puts the events on this computer: through the RemoteDesktop portal where it has the device, through XTest on an
+//! X11 desktop whose picture luchd records itself (x11.rs), through uinput where neither has it (a gamepad, a stylus
+//! with pressure, a compositor without the portal), and a touch turned into the pointer where none has a touch
+//! screen.
 
 use std::{
     collections::BTreeMap,
@@ -50,6 +51,9 @@ pub struct Injector {
     /// The portal stopped answering (a call took over `PORTAL_CALL`): uinput only from then on, so that one stuck
     /// call never holds every later event (and the watchdog) back.
     portal_stuck: bool,
+    /// The X server's XTest, for the X11 path's picture (and the fast mode's on X11): pointer, buttons, wheel and
+    /// keys, ahead of uinput.
+    xtest: Option<crate::x11::XTest>,
 }
 
 /// How long one RemoteDesktop portal call may take before the portal counts as stuck.
@@ -72,6 +76,23 @@ impl Injector {
             pointer_finger: None,
             pen_as_touch: false,
             portal_stuck: false,
+            xtest: None,
+        }
+    }
+
+    /// XTest for the pointer, buttons, wheel and keys (no portal device for them: the X11 path).
+    pub fn set_xtest(&mut self, xtest: Option<crate::x11::XTest>) {
+        self.xtest = xtest;
+    }
+
+    /// The portal has no pointer here and XTest moves it.
+    fn by_xtest(&self) -> bool {
+        self.xtest.is_some() && !self.has(DeviceType::POINTER)
+    }
+
+    fn xtest_did(r: Result<(), String>) {
+        if let Err(e) = r {
+            eprintln!("[luchd] input: XTest: {e}");
         }
     }
 
@@ -81,16 +102,17 @@ impl Injector {
 
     /// What the grant's `accept` lists (PROTOCOL.md 4i).
     pub fn accepts(&self) -> Vec<&'static str> {
-        let pointer = self.has(DeviceType::POINTER) || self.uinput;
+        let x = self.xtest.is_some();
+        let pointer = self.has(DeviceType::POINTER) || self.uinput || x;
         let mut v = vec![];
         // A touch becomes the pointer where there is no touch screen; only an absolute pointer can follow it.
-        if self.has(DeviceType::TOUCHSCREEN) || self.has(DeviceType::POINTER) || self.uinput {
+        if self.has(DeviceType::TOUCHSCREEN) || self.has(DeviceType::POINTER) || self.uinput || x {
             v.push("touch");
         }
         if pointer {
             v.push("pointer");
         }
-        if self.has(DeviceType::KEYBOARD) || self.uinput {
+        if self.has(DeviceType::KEYBOARD) || self.uinput || x {
             v.push("keyboard");
         }
         if self.uinput {
@@ -216,6 +238,8 @@ impl Injector {
                 {
                     p.rd.notify_pointer_motion(&p.session, dx, dy, Default::default())
                         .await?;
+                } else if let Some(x) = self.xtest.as_ref() {
+                    Self::xtest_did(x.move_by(dx, dy));
                 } else if self.uinput {
                     Self::emit(
                         &mut self.kbd_mouse,
@@ -241,6 +265,8 @@ impl Injector {
                         NotifyPointerAxisOptions::default().set_finish(finish),
                     )
                     .await?;
+                } else if let Some(x) = self.xtest.as_mut() {
+                    Self::xtest_did(x.scroll(dx, dy));
                 } else if self.uinput {
                     // 120 per notch of PX_PER_NOTCH pixels; the wheel's own axis counts up for "up".
                     let hi = |px: f64| (px / super::state::PX_PER_NOTCH * 120.0).round() as i32;
@@ -276,6 +302,9 @@ impl Injector {
                             .await?;
                         }
                     }
+                } else if let Some(x) = self.xtest.as_ref() {
+                    // Up and right are positive here; the portal's and uinput's vertical axis counts down.
+                    Self::xtest_did(x.notches(-vertical, horizontal));
                 } else if self.uinput {
                     Self::emit(
                         &mut self.kbd_mouse,
@@ -302,6 +331,8 @@ impl Injector {
                         Default::default(),
                     )
                     .await?;
+                } else if let Some(x) = self.xtest.as_ref() {
+                    Self::xtest_did(x.key(code, down));
                 } else if self.uinput {
                     Self::emit(
                         &mut self.kbd_mouse,
@@ -334,6 +365,9 @@ impl Injector {
             let (sx, sy) = self.geo.stream_point(x, y);
             p.rd.notify_pointer_motion_absolute(&p.session, p.node, sx, sy, Default::default())
                 .await?;
+        } else if let Some(xt) = self.xtest.as_ref() {
+            let (fx, fy) = self.geo.area_fraction(x, y);
+            Self::xtest_did(xt.move_to(fx, fy));
         }
         // uinput has no absolute pointer here: a mouse on the receiver is captured and moves relatively.
         Ok(())
@@ -347,6 +381,8 @@ impl Injector {
         {
             p.rd.notify_pointer_button(&p.session, code as i32, state(down), Default::default())
                 .await?;
+        } else if let Some(x) = self.xtest.as_ref() {
+            Self::xtest_did(x.button(code, down));
         } else if self.uinput {
             Self::emit(
                 &mut self.kbd_mouse,
@@ -393,7 +429,7 @@ impl Injector {
                         .await?
                 }
             }
-        } else if self.uinput && !self.has(DeviceType::POINTER) {
+        } else if self.uinput && !self.has(DeviceType::POINTER) && !self.by_xtest() {
             let first = self.slots.is_empty();
             let tracking = match (at, down) {
                 (Some(_), true) => {
