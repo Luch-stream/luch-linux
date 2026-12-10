@@ -2778,8 +2778,12 @@ impl Luch {
         let mut msg = base.clone();
         let mut converted = false;
         if let Some(p) = &file {
+            let began = std::time::Instant::now();
             match convert_media(&base, p, &welcome, None, srv, tv, me, None).await {
-                Ok(Some(m)) => (msg, converted) = (m, true),
+                Ok(Some(m)) => {
+                    (msg, converted) = (m, true);
+                    started_later(&mut msg, began.elapsed());
+                }
                 Ok(None) => {}
                 Err(e) => eprintln!("[luchd] {}: not converted: {e}", p.display()),
             }
@@ -3083,9 +3087,15 @@ impl Luch {
         let file = (msg["t"] == "media" && o.sources.is_empty())
             .then(|| media_file(&items))
             .flatten();
+        // What can fail cheaply fails before a conversion is begun.
+        tv::Media::from_message(&msg).map_err(fdo::Error::NotSupported)?;
         if let (Some(welcome), Some(p)) = (tv_welcome(&d), &file) {
+            let began = std::time::Instant::now();
             match convert_media(&msg, p, &welcome, None, srv, d.address, me, None).await {
-                Ok(Some(c)) => (msg, converted) = (c, true),
+                Ok(Some(c)) => {
+                    (msg, converted) = (c, true);
+                    started_later(&mut msg, began.elapsed());
+                }
                 Ok(None) => {}
                 Err(e) => eprintln!("[luchd] {}: not converted: {e}", p.display()),
             }
@@ -5199,6 +5209,17 @@ async fn convert_media(
     m["via"] = json!("sender");
     m["src"] = json!([conv::src(&srv.url(me, &t, "index.m3u8"), &probed, &plan)]);
     Ok(Some(m))
+}
+
+/// A moved show's `start` (where the old TV was when it was asked) moved on by `took`, the time its conversion took
+/// to open: the old TV played on meanwhile. Not when it was paused, nor when it starts from the beginning.
+fn started_later(msg: &mut Value, took: Duration) {
+    if msg["paused"] == true {
+        return;
+    }
+    if let Some(at) = msg["start"].as_f64().filter(|s| *s > 0.0) {
+        msg["start"] = json!(at + took.as_secs_f64() * msg["rate"].as_f64().unwrap_or(1.0));
+    }
 }
 
 /// The TV found out while playing that it cannot decode the file (`media_state` error, `cannot_decode`): the same
@@ -9672,6 +9693,23 @@ mod tests {
     }
 
     use super::*;
+
+    /// A moved show converted starts where the old TV is by then, not where it was asked: unless it was paused.
+    #[test]
+    fn a_moved_show_starts_later_by_its_conversion() {
+        let mut m = json!({"t": "media", "start": 100.0});
+        started_later(&mut m, Duration::from_secs(3));
+        assert_eq!(m["start"], 103.0);
+        let mut m = json!({"t": "media", "start": 100.0, "rate": 2.0});
+        started_later(&mut m, Duration::from_secs(3));
+        assert_eq!(m["start"], 106.0);
+        let mut m = json!({"t": "media", "start": 100.0, "paused": true});
+        started_later(&mut m, Duration::from_secs(3));
+        assert_eq!(m["start"], 100.0);
+        let mut m = json!({"t": "media"});
+        started_later(&mut m, Duration::from_secs(3));
+        assert!(m["start"].is_null());
+    }
 
     /// Tests that point XDG_CONFIG_HOME somewhere of their own hold this: the variable is one for the process.
     pub(crate) static CONFIG_HOME: std::sync::Mutex<()> = std::sync::Mutex::new(());
