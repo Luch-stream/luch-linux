@@ -1,4 +1,4 @@
-# Luch's desktop integrations for packagers: none of these targets builds Rust (README.md, "For packagers").
+# Luch's desktop integrations for packagers: none of these targets builds Rust (docs/building.md, "For packagers").
 #
 #   make install-gnome-extension DESTDIR=… PREFIX=/usr   GNOME Shell's extension, for everyone (gnome-shell-extension-luch)
 #   make install-plasmoid        DESTDIR=… PREFIX=/usr   KDE Plasma's widget, for everyone (plasma-applet-luch)

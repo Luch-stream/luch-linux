@@ -164,7 +164,7 @@ jobs:
       - name: The KDE widget finds Luch however it was installed
         run: sh packaging/plasmoid/test-luchctl.sh
 
-      # What distributions build the desktops' packages with, without Rust (Makefile, README.md "For packagers").
+      # What distributions build the desktops' packages with, without Rust (Makefile, docs/building.md "For packagers").
       - name: The packagers' install targets
         run: make check-integrations
 

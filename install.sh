@@ -214,7 +214,7 @@ for v in /sys/class/drm/card[0-9]*/device/vendor; do
     esac
 done
 
-# The system packages the release's programs need, by family (the build needs more: README.md).
+# The system packages the release's programs need, by family (the build needs more: docs/building.md).
 packages() {
     case $FAMILY in
         debian)
@@ -465,8 +465,8 @@ fi
 # ---------- the programs ----------
 
 if [ "$MODE" = source ]; then
-    have cargo || die "$(t "Building needs Rust (https://rustup.rs) and the libraries listed in README.md. Or use the one-line install, which builds nothing." \
-        "Для сборки нужен Rust (https://rustup.rs) и библиотеки из README.md. Или поставьте одной строкой: там ничего не собирается.")"
+    have cargo || die "$(t "Building needs Rust (https://rustup.rs) and the libraries listed in docs/building.md. Or use the one-line install, which builds nothing." \
+        "Для сборки нужен Rust (https://rustup.rs) и библиотеки из docs/building.md. Или поставьте одной строкой: там ничего не собирается.")"
     for crate in luchd luchctl luch-kms luch-recv luch-gui; do
         cargo install --locked --root "${BIN%/bin}" --path "$SRC/$crate"
     done
