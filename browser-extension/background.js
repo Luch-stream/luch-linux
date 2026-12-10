@@ -270,6 +270,12 @@ async function onState(receiver, state) {
     return;
   }
   const ours = !c.asking || LuchCore.inFlightState(state, c.request.currentTime);
+  // A speed chosen on the TV's own remote is the site's too.
+  if (ours && state.by === "receiver" && typeof state.rate === "number" && state.rate !== c.rate) {
+    c.rate = state.rate;
+    c.request = Object.assign({}, c.request, { playbackRate: state.rate });
+    rememberSiteRate(c.site, state.rate).catch(() => {});
+  }
   toTab(c.tabId, { luch: "state", receiver, state, at: Date.now(), seq: ours ? c.seq : undefined }, c.frameId);
   if (state.state === "stopped") casts.delete(receiver);
 }
@@ -387,18 +393,31 @@ async function castFromTab(tabId, frameId, frameUrl, req) {
     const why = LuchCore.whyNoSource(req.video, (seen.get(tabId) || []).length, pieces.get(tabId) || 0);
     throw new Error(LuchCore.noSourceText(why, req.page && req.page.lang));
   }
-  const { relay, relaySites = {}, trusted = [] } = await B.storage.local.get(["relay", "relaySites", "trusted"]);
-  const via = LuchCore.chooseVia(src.url, relay, relaySites[await siteOf(tabId, frameUrl)]);
+  const { relay, relaySites = {}, trusted = [], rates = {} } =
+    await B.storage.local.get(["relay", "relaySites", "trusted", "rates"]);
+  const site = await siteOf(tabId, frameUrl);
+  const via = LuchCore.chooseVia(src.url, relay, relaySites[site]);
   const trust = trusted.includes(receiver);
   // A page's player with one file per quality: its siblings go too, so the TV plays the best its screen shows.
   const sources = src.kind === "file" ? LuchCore.sourcesOf(src.url, src.mime, await probeVariants(src.url)) : [];
   const subs = [...new Set([...(req.page.subs || []), ...(subsSeen.get(tabId) || [])])];
-  const request = Object.assign({}, req.page, { url: src.url, mime: src.mime, trusted: trust, subs });
+  // The tab's title and icon go as the media's page (PROTOCOL.md 4b, "The page"); the media's own title is the
+  // video's name where the page's MediaSession says it, else the tab's (a player's frame has a title of its own).
+  const tab = await B.tabs.get(tabId).catch(() => null);
+  const tabPage = LuchEpisodes.pageOf(tab && tab.title, tab && tab.favIconUrl);
+  const title = (req.page && req.page.mediaTitle) || (tabPage && tabPage.title) || (req.page && req.page.title) || "";
+  // The speed the person chose on this site before, unless the page plays at a speed of its own.
+  const pageRate = req.page && req.page.playbackRate;
+  if (pageRate !== 1) await rememberSiteRate(site, pageRate);
+  const playbackRate = LuchCore.rateFor(rates, site, pageRate);
+  const request = Object.assign({}, req.page, { url: src.url, mime: src.mime, trusted: trust, subs, title, tabPage,
+    playbackRate });
   // Which episode it is and the ones beside it, when the page says (episodes.js, main.js); a page slow to say gets
   // it later.
   const nav = await Promise.race([probeNav(tabId, frameId), new Promise((r) => setTimeout(() => r(undefined), 1200))]);
   if (nav) request.title = LuchEpisodes.titleOf(nav.nav, request.title);
-  const c = { tabId, frameId, frameUrl, via, request, sources, state: null, tried: [via], nav: nav || null };
+  const c = { tabId, frameId, frameUrl, via, request, sources, state: null, tried: [via], nav: nav || null, site,
+    rate: playbackRate };
   casts.set(receiver, c);
   try {
     await castVia(receiver, c, via);
@@ -418,6 +437,13 @@ async function castFromTab(tabId, frameId, frameUrl, req) {
   const name = (list.find((r) => r.id === receiver) || {}).name || "TV";
   return { receiver, name, via: c.via, kind: src.kind, url: src.url, seq: c.seq,
     qualities: sources.map((s) => ({ url: s.url, h: s.h })) };
+}
+
+/** The speed chosen on `site` (the tab's host), kept for its next cast (LuchCore.rememberRate). */
+async function rememberSiteRate(site, rate) {
+  const { rates = {} } = await B.storage.local.get("rates");
+  const next = LuchCore.rememberRate(rates, site, rate);
+  if (next !== rates) await B.storage.local.set({ rates: next });
 }
 
 /** The site a choice of the popup's is kept for: the tab's host (the top page's, for a player in an iframe). */
@@ -741,9 +767,16 @@ B.runtime.onMessage.addListener((msg, sender, reply) => {
         return castPage(msg.tabId, msg.receiver);
       case "recast":
         return recast(msg.receiver, msg.url || null, msg.start || 0);
-      case "cmd":
+      case "cmd": {
         await ask("cmd", { receiver: msg.receiver, cmd: msg.cmd });
+        const c = casts.get(msg.receiver);
+        if (c && msg.cmd && msg.cmd.do === "rate") {
+          c.rate = msg.cmd.rate;
+          c.request = Object.assign({}, c.request, { playbackRate: msg.cmd.rate }); // the next episode's too
+          await rememberSiteRate(c.site, msg.cmd.rate);
+        }
         return {};
+      }
       case "state":
         return { state: await ask("state", { receiver: msg.receiver }) };
       case "stop":

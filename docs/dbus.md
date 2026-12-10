@@ -611,7 +611,8 @@ error for the waiting show (`no_app`, `photo_failed`...) ends the wait in its ow
 an app waits, `MediaState` answers `{"state":"waiting","reason":"screen_not_shown","for":kind}`.
 
 `options` is JSON or `""`: `title`, `start` (seconds), `paused`, `rate`, `subs` (paths or links), `mime` (for a link
-without an extension), `poster`, `via`, `headers` and `transport` (`luch`, `cast` or `dlna`: another way to the same TV
+without an extension), `poster`, `page` (the browser tab it comes from: `{"title", "icon"}`, the title one line of at most
+200 code points, the icon an http(s) link of at most 2048 characters, relayed with the media; PROTOCOL.md 4b, "The page"), `via`, `headers` and `transport` (`luch`, `cast` or `dlna`: another way to the same TV
 than the one luchd picks; `InvalidArgs` when the TV has none such). A link is fetched by the receiver itself (`"via":"direct"`, the
 default; the computer may go to sleep meanwhile), with `headers` (only `Referer`, `User-Agent`, `Origin`, `Cookie`,
 `Authorization`). `"via":"sender"` relays it through luchd: luchd fetches it with those headers and passes the

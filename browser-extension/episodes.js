@@ -92,6 +92,20 @@
     return o;
   }
 
+  const ICON_MAX = 2048;
+
+  /**
+   * The tab a cast comes from as the protocol's media page (PROTOCOL.md 4b, "The page"): its title by the text rule,
+   * its icon (favicon) only as an http(s) link of at most 2048 characters (never a data: or the browser's own).
+   * Undefined when neither is there.
+   */
+  function pageOf(title, icon) {
+    const o = {};
+    if (typeof title === "string" && cut(title)) o.title = cut(title);
+    if (typeof icon === "string" && /^https?:\/\//i.test(icon) && icon.length <= ICON_MAX) o.icon = icon;
+    return Object.keys(o).length ? o : undefined;
+  }
+
   /** The title for the TV: "Show · S1 E5 · Episode title", else the page's. */
   function titleOf(nav, fallback) {
     if (!nav) return fallback || "";
@@ -559,7 +573,7 @@
     return PAGE_RANK.get(id);
   }
 
-  const api = { RANK, PAGE_RANK, pageRank, adapters, adapter, readFrame, merge, clean, titleOf, nextWords, prevWords, num, linkNumber };
+  const api = { RANK, PAGE_RANK, pageRank, adapters, adapter, readFrame, merge, clean, pageOf, titleOf, nextWords, prevWords, num, linkNumber };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.LuchEpisodes = api;
 })(typeof self !== "undefined" ? self : this);

@@ -321,3 +321,41 @@ test("a state come while the host has a re-cast is the new cast's only when it c
   assert.equal(c.inFlightState({ state: "playing", pos: 3 }, 0), false);
   assert.equal(c.inFlightState(null, 0), false);
 });
+
+test("the speed chosen on a site is remembered for it, 1× forgets it", () => {
+  let r = c.rememberRate({}, "kodik.example", 1.5);
+  assert.deepEqual(r, { "kodik.example": 1.5 });
+  r = c.rememberRate(r, "www.youtube.com", 2);
+  assert.deepEqual(c.rememberRate(r, "kodik.example", 1), { "www.youtube.com": 2 });
+  // nothing that is no speed, no site
+  assert.equal(c.rememberRate(r, "kodik.example", "fast"), r);
+  assert.equal(c.rememberRate(r, "kodik.example", 0), r);
+  assert.equal(c.rememberRate(r, "kodik.example", 9), r);
+  assert.equal(c.rememberRate(r, "", 1.5), r);
+  assert.equal(c.rememberRate(undefined, "a.example", 1.25)["a.example"], 1.25);
+  // the newest first, at most 200 sites
+  let many = {};
+  for (let i = 0; i < 205; i++) many = c.rememberRate(many, `s${i}.example`, 1.5);
+  assert.equal(Object.keys(many).length, 200);
+  assert.equal(many["s0.example"], undefined);
+  assert.equal(many["s204.example"], 1.5);
+  // a site chosen again is the newest
+  many = c.rememberRate(many, "s5.example", 2);
+  assert.equal(Object.keys(many).pop(), "s5.example");
+});
+
+test("a cast plays at the page's own speed, else the site's remembered one", () => {
+  const rates = { "kodik.example": 1.5 };
+  assert.equal(c.rateFor(rates, "kodik.example", 1), 1.5);
+  assert.equal(c.rateFor(rates, "kodik.example", undefined), 1.5);
+  assert.equal(c.rateFor(rates, "kodik.example", 1.25), 1.25);
+  assert.equal(c.rateFor(rates, "other.example", 1), 1);
+  assert.equal(c.rateFor(undefined, "kodik.example", 1), 1);
+  assert.equal(c.castOptions({ title: "x", via: "direct", playbackRate: c.rateFor(rates, "kodik.example", 1) }).rate, 1.5);
+});
+
+test("the tab's title and icon go with a cast as page", () => {
+  const page = { title: "Frieren — watch online", icon: "https://kodik.example/favicon.ico" };
+  assert.deepEqual(c.castOptions({ title: "Frieren · S1 E5", via: "direct", tabPage: page }).page, page);
+  assert.equal(c.castOptions({ title: "x", via: "direct" }).page, undefined);
+});
