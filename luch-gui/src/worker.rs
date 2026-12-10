@@ -255,6 +255,13 @@ pub async fn serve(
     }
 }
 
+/// The X11 path's monitors and windows; nothing from a luchd without `Screens()`.
+async fn screens(luchd: &LuchProxy<'static>, events: &Events) {
+    if let Ok(json) = luchd.screens().await {
+        events.send(Event::Screens(crate::screens::Screens::parse(&json)));
+    }
+}
+
 /// Everything the window shows when luchd has just appeared.
 async fn load(luchd: LuchProxy<'static>, events: Events) {
     // Also starts luchd's search for receivers, and asks the TVs for their volume and battery (an older luchd cannot).
@@ -267,6 +274,7 @@ async fn load(luchd: LuchProxy<'static>, events: Events) {
         Ok(sources) => events.send(Event::Sources(sources)),
         Err(e) => events.send(Event::Error(words(e))),
     }
+    screens(&luchd, &events).await;
     list(luchd.clone(), events.clone()).await;
     known(&luchd, &events).await;
     web(&luchd, &events).await;
@@ -567,6 +575,7 @@ async fn run(luchd: LuchProxy<'static>, command: Command, events: Events) {
             events.send(Event::Added(answer));
         }
         Command::LoadKnown => known(&luchd, &events).await,
+        Command::LoadScreens => screens(&luchd, &events).await,
         Command::LoadInfo(id) => {
             let info = luchd.info(&id).await;
             let input = luchd.input_choice(&id).await;

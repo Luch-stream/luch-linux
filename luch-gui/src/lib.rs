@@ -15,6 +15,7 @@ pub mod prefs;
 pub mod raise;
 pub mod receivers;
 pub mod report;
+pub mod screens;
 pub mod search;
 pub mod single;
 pub mod sizes;

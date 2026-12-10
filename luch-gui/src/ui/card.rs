@@ -217,8 +217,19 @@ impl Draw<'_> {
     }
 
     fn start(&mut self, r: &Receiver, source: &str) {
-        let request = self.model.request(&r.id, source);
-        if self.model.busy_besides(&r.id).is_empty() {
+        // X11 without the portal: which window, or which monitor, is asked here (the lists are read again).
+        if self.model.screens.asks(source) {
+            self.view.pick_screen = Some((r.id.clone(), source.to_string()));
+            self.out.push(Command::LoadScreens);
+            return;
+        }
+        self.start_source(&r.id, source);
+    }
+
+    /// A show of `source` (a picked one may name its monitor or window) on the receiver `id`.
+    pub(super) fn start_source(&mut self, id: &str, source: &str) {
+        let request = self.model.request(id, source);
+        if self.model.busy_besides(id).is_empty() {
             self.out.extend(self.model.start(request));
         } else {
             self.view.second = Some(request);

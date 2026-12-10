@@ -37,6 +37,8 @@ pub struct Model {
     pub starting_service: bool,
     /// `Sources()`: what can be shown from this computer.
     pub sources: Vec<String>,
+    /// On an X11 desktop that luchd records itself: its monitors and windows to pick from (no dialog there).
+    pub screens: crate::screens::Screens,
     pub receiver_settings: HashMap<String, ReceiverSettings>,
     pub sender: Option<SenderSettings>,
     pub update: Update,
@@ -161,6 +163,7 @@ impl Model {
             Event::Stats(id, stats) => self.stats(&id, stats, now),
             Event::Service(up) => self.service_changed(up),
             Event::Sources(sources) => self.sources = sources,
+            Event::Screens(screens) => self.screens = screens,
             Event::Receiver(id, settings) => {
                 self.receiver_settings.insert(id, settings);
             }

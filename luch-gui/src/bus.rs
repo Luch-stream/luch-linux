@@ -17,6 +17,8 @@ pub trait Luch {
     fn refresh(&self) -> zbus::Result<()>;
     fn refresh_levels(&self) -> zbus::Result<()>;
     fn sources(&self) -> zbus::Result<Vec<String>>;
+    /// What an X11 desktop that luchd records can show (x11.rs); an older luchd has none.
+    fn screens(&self) -> zbus::Result<String>;
 
     fn connect(&self, id: &str) -> zbus::Result<String>;
     fn pair(&self, id: &str, code: &str) -> zbus::Result<String>;

@@ -26,6 +26,44 @@ impl Draw<'_> {
         if let Some(files) = self.view.dropped.clone() {
             self.where_to(ctx, files);
         }
+        if let Some((id, source)) = self.view.pick_screen.clone() {
+            self.pick_screen(ctx, &id, &source);
+        }
+    }
+
+    /// X11 without the portal (LUCH-44): which window, or which of the monitors, is shown. A window can also be
+    /// clicked on the screen instead.
+    fn pick_screen(&mut self, ctx: &Context, id: &str, source: &str) {
+        let mut chosen = None;
+        let mut done = false;
+        let closed = self.dialog(ctx, |d, ui| {
+            let window = source == "window";
+            let title = if window {
+                d.texts.t("pick-window")
+            } else {
+                d.texts.t("pick-monitor")
+            };
+            ui.label(RichText::new(title).family(bold()).size(17.0));
+            egui::ScrollArea::vertical()
+                .max_height(320.0)
+                .show(ui, |ui| {
+                    for (s, words) in d.model.screens.of(source).to_vec() {
+                        if widgets::wide(ui, &words).clicked() {
+                            chosen = Some(s);
+                        }
+                    }
+                });
+            if window && widgets::wide(ui, &d.texts.t("pick-click")).clicked() {
+                chosen = Some("window".to_string());
+            }
+            done |= widgets::wide(ui, &d.texts.t("cancel")).clicked();
+        });
+        if let Some(s) = chosen {
+            self.view.pick_screen = None;
+            self.start_source(id, &s);
+        } else if done || closed {
+            self.view.pick_screen = None;
+        }
     }
 
     /// Another show is running: switch to the new one, or show on both (luchd can do either).

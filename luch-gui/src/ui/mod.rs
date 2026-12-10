@@ -67,6 +67,9 @@ pub struct View {
     pub offset: Option<(String, i32)>,
     /// A receiver is being picked to join the group of this member, to play this role.
     pub add_to: Option<(String, Role)>,
+    /// A show of a window, or of one of several monitors, on an X11 desktop luchd records: the receiver and the
+    /// source, while the person picks which one.
+    pub pick_screen: Option<(String, String)>,
 }
 
 /// One frame's drawing.

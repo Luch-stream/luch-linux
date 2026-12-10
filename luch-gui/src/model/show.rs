@@ -250,7 +250,11 @@ impl Model {
         let portal = self
             .requests
             .get(id)
-            .is_some_and(|r| ["monitor", "window", "virtual"].contains(&r.source.as_str()));
+            // A picked X11 monitor or window (`window:0x3a00007`) is one of them.
+            .is_some_and(|r| {
+                let base = r.source.split(':').next().unwrap_or("");
+                ["monitor", "window", "virtual"].contains(&base)
+            });
         let Some(show) = self.shows.get_mut(id) else {
             return;
         };

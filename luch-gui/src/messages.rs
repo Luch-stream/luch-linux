@@ -145,6 +145,8 @@ pub enum Command {
     /// List a receiver from its address or QR link.
     AddReceiver(String),
     LoadKnown,
+    /// The monitors and windows of an X11 desktop that luchd records itself (`Screens()`).
+    LoadScreens,
     /// A receiver's `Info` and whether it may control this computer.
     LoadInfo(String),
     SetInputChoice(String, String),
@@ -166,6 +168,7 @@ pub enum Event {
     /// Whether luchd is on the bus.
     Service(bool),
     Sources(Vec<String>),
+    Screens(crate::screens::Screens),
     Receivers(Vec<Receiver>),
     /// `Mirror` has answered.
     Mirrored(String, Result<(), String>),
