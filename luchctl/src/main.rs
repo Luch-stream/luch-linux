@@ -17,6 +17,7 @@ macro_rules! println {
 mod choice;
 mod desktop;
 mod gateway;
+mod integrations;
 mod native;
 mod progress;
 mod receive;
@@ -99,6 +100,13 @@ trait Luch1 {
     fn present(&self, id: &str, file: &str) -> zbus::Result<String>;
     fn annotate(&self, id: &str, msg: &str) -> zbus::Result<()>;
     #[zbus(property)]
+    fn tray_icon(&self) -> zbus::Result<String>;
+    #[zbus(property)]
+    fn set_tray_icon(&self, choice: &str) -> zbus::Result<()>;
+    fn integrations(&self) -> zbus::Result<String>;
+    fn install_integration(&self, id: &str) -> zbus::Result<String>;
+    fn remove_integration(&self, id: &str) -> zbus::Result<String>;
+    #[zbus(property)]
     fn quiet(&self) -> zbus::Result<String>;
     #[zbus(property)]
     fn set_quiet(&self, mode: &str) -> zbus::Result<()>;
@@ -155,6 +163,7 @@ const USAGE: &str = "usage: luchctl [--pick] [list | levels | refresh | find [au
                 | control [r] [play|pause|toggle|next|prev|stop|skip <s>] | move [r] <to>
                 | volume [r] [0..100|+|-|mute|unmute] | page [r] next|prev|<n> | blank [r] on|off
                 | present [r] <file> | quiet [ask|on|off] | watch-device [on|off] | browser install
+                | tray [auto|on|off] | desktop [install|remove gnome-shell|plasma|phosh|nautilus|dolphin]
                 | pair [r] [code] | paired | forget <r> | web [allow|deny <code> | forget <n>]
                 | asks [<r> allow|allow_always|deny | <r> setting [first|ask|never]]
                 | receive on|off|status | update [now|check|on|off] | wifi-direct
@@ -197,6 +206,10 @@ const USAGE: &str = "usage: luchctl [--pick] [list | levels | refresh | find [au
        quiet: hide notification banners while presenting or mirroring (ask: the GNOME extension asks once)
        watch-device: watch the TV's heat (off by default): on, a hot TV shows a badge over the picture
        from the next mirroring on
+       tray: the tray icon; auto shows it where the desktop has a tray and neither Luch's GNOME extension nor its
+       KDE widget is on
+       desktop: Luch in the desktops (GNOME Shell's menu, KDE Plasma's widget, Phosh's tile, the file managers'
+       menus): what is here and installed; install or remove one for you (Phosh's tile comes with luch-phosh)
        browser install: lets the Luch browser extension reach luchd (Chrome, Chromium, Brave, Edge, Yandex, Firefox)
        pair: the first connection to a receiver shows a code on the TV, typed here (any command that connects asks
        for it too); both then know each other and later connections need nothing. forget: pair again next time.
@@ -881,6 +894,22 @@ async fn run(args: &[String]) -> Result<(), String> {
             }
         }
         ["quiet"] => println!("{}", p.quiet().await.map_err(e)?),
+        ["tray"] => println!("{}", p.tray_icon().await.map_err(e)?),
+        ["tray", w] if ["auto", "on", "off"].contains(w) => p.set_tray_icon(w).await.map_err(e)?,
+        ["desktop"] => {
+            let v: serde_json::Value =
+                serde_json::from_str(&p.integrations().await.map_err(e)?).unwrap_or_default();
+            print!("{}", integrations::table(&v));
+        }
+        ["desktop", verb @ ("install" | "remove"), id] => {
+            let out = if *verb == "install" {
+                p.install_integration(id).await
+            } else {
+                p.remove_integration(id).await
+            };
+            let v: serde_json::Value = serde_json::from_str(&out.map_err(e)?).unwrap_or_default();
+            println!("{}", integrations::next(&v));
+        }
         ["watch-device"] => {
             let on = p.watch_device().await.map_err(e)?;
             println!("{}", if on { "on" } else { "off" })
