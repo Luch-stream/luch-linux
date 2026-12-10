@@ -82,8 +82,60 @@ async function probeVariants(url) {
 let port = null;
 let nextId = 1;
 const waiting = new Map();
-/** receiver id -> {tabId, via, last state, the cast request (for a relayed retry)} */
-const casts = new Map();
+/**
+ * The toolbar's mark follows the casts (LuchCore.trayIcon): Luch's tray mark, with its dot while a cast is on, its
+ * bars while all are paused. Dark or light as the pages and the popup say the browser is (a service worker cannot
+ * ask); Firefox's background page can.
+ */
+let darkToolbar = typeof matchMedia === "function" && matchMedia("(prefers-color-scheme: dark)").matches;
+/** The dark flag as last told, kept for the next start of the worker (Chrome stops it when idle). */
+let toldDark = false; // told since this worker started: the kept ink no longer counts
+let keptDark = null; // the ink in storage, once read (null: not read yet)
+function setDark(dark) {
+  toldDark = true;
+  if (typeof matchMedia !== "function" && keptDark !== dark) {
+    keptDark = dark;
+    Promise.resolve(B.storage.local.set({ darkToolbar: dark })).catch(() => {});
+  }
+  if (darkToolbar === dark) return;
+  darkToolbar = dark;
+  showTray();
+}
+function showTray() {
+  if (!B.action || !B.action.setIcon) return;
+  const icon = LuchCore.trayIcon([...casts.values()].map((c) => c.state), darkToolbar);
+  Promise.resolve(B.action.setIcon({ path: icon.path })).catch(() => {});
+}
+
+/** receiver id -> {tabId, via, last state, the cast request (for a relayed retry)}; the toolbar's mark follows it. */
+const casts = new (class extends Map {
+  set(k, v) {
+    super.set(k, v);
+    showTray();
+    return this;
+  }
+  delete(k) {
+    const had = super.delete(k);
+    showTray();
+    return had;
+  }
+  clear() {
+    super.clear();
+    showTray();
+  }
+})();
+
+// A new worker knows no cast: the mark at rest, in the ink last told.
+if (typeof matchMedia !== "function" && B.storage && B.storage.local) {
+  Promise.resolve(B.storage.local.get("darkToolbar"))
+    .then((v) => {
+      if (toldDark || !v || typeof v.darkToolbar !== "boolean") return;
+      keptDark = v.darkToolbar;
+      darkToolbar = v.darkToolbar;
+    })
+    .catch(() => {})
+    .then(showTray);
+} else showTray();
 
 function connect() {
   if (port) return port;
@@ -99,6 +151,8 @@ function connect() {
     // The host is gone with whatever it passed on: nothing to fetch for it any more.
     for (const [, f] of fetches) f.stop();
     fetches.clear();
+    // Without the host no cast's state comes any more: the toolbar's mark goes back to rest.
+    casts.clear();
   });
   return port;
 }
@@ -289,6 +343,7 @@ async function onState(receiver, state) {
     return;
   }
   c.state = state;
+  showTray();
   const next = LuchCore.retryVia(c.tried, state);
   if (next) {
     // The TV could not fetch it (a VPN, a login): the browser passes it on instead, from the same moment, and if
@@ -856,6 +911,7 @@ B.runtime.onMessage.addListener((msg, sender, reply) => {
         return {};
       }
       case "cast":
+        if (typeof msg.dark === "boolean") setDark(msg.dark); // the cast's own mark shows in that ink
         return castFromTab(tabId, sender.frameId, sender.url, msg);
       case "castPage":
         return castPage(msg.tabId, msg.receiver);
@@ -894,6 +950,10 @@ B.runtime.onMessage.addListener((msg, sender, reply) => {
       }
       case "seen":
         return { seen: seen.get(tabId) || [] };
+      case "scheme":
+        // A page or the popup tells whether the browser is dark: the toolbar's mark is white there.
+        setDark(!!msg.dark);
+        return {};
       default:
         throw new Error("unknown op " + msg.op);
     }

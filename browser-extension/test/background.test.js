@@ -20,12 +20,13 @@ const SITE_NAV = { by: "yummyanime", show: "Фрирен", episode: 5, prev: { e
  * content script, `world(frameId, op, args)` what main.js in a frame's page world returns (undefined: not there yet).
  */
 function browser(page, { world = () => [], inFlight = () => {}, answer = () => null, tabUrl = "https://ru.yummyani.me/catalog/item/frieren",
-  favIconUrl = "https://ru.yummyani.me/favicon.ico", incognito = false,
+  favIconUrl = "https://ru.yummyani.me/favicon.ico", incognito = false, stored = {},
   frames = [{ frameId: 0, url: "https://ru.yummyani.me/catalog/item/frieren" }, { frameId: 4, url: KODIK }] } = {}) {
   const on = {};
   const ev = (name) => ({ addListener: (f) => (on[name] = f) });
   const host = [];
   let fromHost = null;
+  let hostGone = null;
   const port = {
     postMessage(m) {
       host.push(JSON.parse(JSON.stringify(m))); // as the browser passes it: JSON
@@ -36,10 +37,11 @@ function browser(page, { world = () => [], inFlight = () => {}, answer = () => n
         : m.op === "cast" ? "media" : true }));
     },
     onMessage: { addListener: (f) => (fromHost = f) },
-    onDisconnect: { addListener() {} },
+    onDisconnect: { addListener: (f) => (hostGone = f) },
   };
   const toFrames = [];
-  const store = {}; // storage.local
+  const icons = []; // the toolbar's marks, as set
+  const store = { ...stored }; // storage.local
   const injected = []; // {frameId, files} main.js put into a frame's page world
   const inWorld = new Set();
   const intervals = [];
@@ -85,6 +87,7 @@ function browser(page, { world = () => [], inFlight = () => {}, answer = () => n
       set: async (o) => void Object.assign(store, JSON.parse(JSON.stringify(o))),
     } },
     cookies: { getAll: async () => [] },
+    action: { setIcon: async (o) => icons.push(o.path) },
   };
   const ctx = vm.createContext({
     chrome, LuchCore: core, LuchEpisodes: episodes, console, URL, Promise, AbortController,
@@ -109,7 +112,7 @@ function browser(page, { world = () => [], inFlight = () => {}, answer = () => n
   /** The episode's wait runs out (its 25 s timer, run now). */
   const giveUp = () => [...timers].reverse().find((t) => t.ms === 25000).f();
   const committed = (frameId, url) => on.committed({ tabId: TAB, frameId, url });
-  return { store, ask, host, casts, navs, toFrames, injected, clock, settle, poll, headers, committed, giveUp, event: (m) => fromHost(m) };
+  return { gone: () => hostGone({ error: { message: "gone" } }), icons, store, ask, host, casts, navs, toFrames, injected, clock, settle, poll, headers, committed, giveUp, event: (m) => fromHost(m) };
 }
 
 /** A frame's "send this video": its own link, `at` s in. */
@@ -455,6 +458,29 @@ test("a state is told with the seq of the cast it belongs to: the previous episo
   assert.equal(told().at(-1).seq, second.seq, "the new episode's state, after the host's answer");
 });
 
+test("the toolbar's mark says a cast is on, paused, then over; white once a page says the toolbar is dark", async () => {
+  const b = browser(site());
+  await casting(b);
+  assert.equal(b.icons.at(-1)[16], "icons/tray-showing-template-16.png");
+  b.event({ event: "state", receiver: "tv", state: { state: "paused", pos: 3 } });
+  await b.settle();
+  assert.equal(b.icons.at(-1)[16], "icons/tray-paused-template-16.png");
+  await b.ask({ op: "scheme", dark: true }, { frameId: 0 });
+  assert.equal(b.icons.at(-1)[32], "icons/tray-paused-white-32.png");
+  await b.ask({ op: "stop", receiver: "tv" }, { frameId: 4, url: KODIK });
+  assert.equal(b.icons.at(-1)[16], "icons/tray-idle-white-16.png");
+});
+
+test("a new worker shows the mark at rest; the host going away takes the cast's mark with it", async () => {
+  const b = browser(site());
+  await b.settle();
+  assert.equal(b.icons[0][16], "icons/tray-idle-template-16.png");
+  await casting(b);
+  assert.equal(b.icons.at(-1)[16], "icons/tray-showing-template-16.png");
+  b.gone();
+  assert.equal(b.icons.at(-1)[16], "icons/tray-idle-template-16.png");
+});
+
 test("the tab's title and icon go as the media's page; the title is the episode's", async () => {
   const b = browser(site());
   await casting(b);
@@ -606,4 +632,21 @@ test("a move onto a TV this same page cast to before and saw end leaves the move
   await b.settle();
   const stops = b.toFrames.filter((f) => f.msg.luch === "state" && f.msg.state.state === "stopped");
   assert.deepEqual(stops, [], "nothing tells the page its cast stopped");
+});
+
+test("the ink told as the worker wakes wins over the one kept from before, and is kept", async () => {
+  for (const [kept, told] of [[true, false], [false, true]]) {
+    const b = browser(site(), { stored: { darkToolbar: kept } });
+    await b.ask({ op: "scheme", dark: told });
+    await b.settle();
+    const ink = told ? "white" : "template";
+    assert.equal(b.icons.at(-1)[16], `icons/tray-idle-${ink}-16.png`, `kept ${kept}, told ${told}`);
+    assert.equal(b.store.darkToolbar, told);
+  }
+});
+
+test("a worker woken without being told shows the ink kept from before", async () => {
+  const b = browser(site(), { stored: { darkToolbar: true } });
+  await b.settle();
+  assert.equal(b.icons.at(-1)[16], "icons/tray-idle-white-16.png");
 });

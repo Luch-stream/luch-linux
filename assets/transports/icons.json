@@ -1,0 +1,25 @@
+{
+  "about": "Luch's other symbolic icons, beside the ways and badges of ways.json: the tray and menu-bar mark in each of its states, the kind of a device in a list, and a row's state. One source: luch-linux/assets/transports/ (src/tray, src/kind, src/state); build.py makes every platform's copy and SHA256SUMS. Every app maps the same state to the same id (luch-parity spec/icons.md).",
+  "tray": {
+    "idle": {"en": "Luch: nothing shown", "badge": null},
+    "showing": {"en": "Showing this computer's screen or a file on a TV", "badge": "dot"},
+    "receiving": {"en": "This computer shows another's screen", "badge": "in"},
+    "busy": {"en": "Connecting, starting a show", "badge": "busy"},
+    "attention": {"en": "Something needs the person: a pairing code, a failure, a permission", "badge": "alert"},
+    "paused": {"en": "The show is paused", "badge": "pause"}
+  },
+  "kinds": {
+    "tv": {"en": "A TV, a streamer, any receiver with a screen"},
+    "projector": {"en": "A projector"},
+    "speaker": {"en": "A speaker, a receiver with no screen", "same_as": "badge-speaker"},
+    "group": {"en": "Several TVs or speakers at once"},
+    "computer": {"en": "A computer: a laptop, a desktop, a Mac"},
+    "phone": {"en": "A phone or a tablet"},
+    "console": {"en": "A handheld console: a Steam Deck"}
+  },
+  "states": {
+    "showing": {"en": "This row is showing now"},
+    "paused": {"en": "This row's show is paused"},
+    "asleep": {"en": "Off or asleep on this network: a click turns it on"}
+  }
+}

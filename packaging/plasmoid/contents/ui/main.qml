@@ -8,6 +8,8 @@ import org.kde.plasma.components as PC3
 import org.kde.plasma.extras as PlasmaExtras
 import org.kde.plasma.plasma5support as P5Support
 import org.kde.kirigami as Kirigami
+// Which of Luch's icons a thing is: the GNOME extension's icons.js as is (a test keeps them equal), luch-parity spec/icons.json.
+import "icons.mjs" as Icons
 
 PlasmoidItem {
     id: root
@@ -134,18 +136,22 @@ PlasmoidItem {
             anchors.centerIn: parent
             width: Kirigami.Units.iconSizes.smallMedium     // the size of the other panel icons
             height: width
-            source: Qt.resolvedUrl("luch-outline.svg")
+            // Luch's tray mark, as every platform has it, with the sign of what is going on.
+            source: root.iconUrl(Icons.tray({showing: root.mirroringNow.length > 0, busy: root.pending !== null || root.pairBusy,
+                                             attention: root.pairing !== null}))
             isMask: true
-            color: root.mirroringNow.length > 0 ? "#ffb547" : Kirigami.Theme.textColor
+            color: Kirigami.Theme.textColor
             active: parent.containsMouse
         }
     }
 
-    function kindIcon(name) {
-        const n = name.toLowerCase()
-        if (/pixel|phone|телефон|android|galaxy|iphone/.test(n)) return "smartphone"
-        if (/tv|streamer|projector|проектор|box|mi /.test(n)) return "video-television"
-        return "video-display"
+    function iconUrl(id) {
+        return Qt.resolvedUrl("icons/" + Icons.fileOf(id))
+    }
+
+    // A receiver's icon: showing now, else its kind by its name.
+    function rowIcon(r) {
+        return iconUrl(r.mirroring ? Icons.rowIcon({showing: true}) : Icons.kind({name: r.name}, "receiver"))
     }
 
     fullRepresentation: PlasmaExtras.Representation {
@@ -275,7 +281,7 @@ PlasmoidItem {
 
                     RowLayout {
                         spacing: Kirigami.Units.largeSpacing
-                        Kirigami.Icon { source: root.kindIcon(modelData.name); implicitWidth: Kirigami.Units.iconSizes.large; implicitHeight: implicitWidth }
+                        Kirigami.Icon { source: root.rowIcon(modelData); isMask: true; color: Kirigami.Theme.textColor; implicitWidth: Kirigami.Units.iconSizes.large; implicitHeight: implicitWidth }
                         ColumnLayout {
                             spacing: 0
                             Layout.fillWidth: true

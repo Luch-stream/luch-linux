@@ -322,6 +322,24 @@ test("a state come while the host has a re-cast is the new cast's only when it c
   assert.equal(c.inFlightState(null, 0), false);
 });
 
+test("the toolbar mark: Luch's tray mark for what the casts are doing, black on a light toolbar, white on a dark", () => {
+  assert.equal(c.trayIcon([], false).id, "tray-idle");
+  assert.equal(c.trayIcon([{ state: "playing" }], false).id, "tray-showing");
+  assert.equal(c.trayIcon([null], false).id, "tray-showing", "a cast whose TV has said nothing yet is shown");
+  assert.equal(c.trayIcon([{ state: "paused" }], false).id, "tray-paused");
+  assert.equal(c.trayIcon([{ state: "paused" }, { state: "playing" }], false).id, "tray-showing");
+  assert.deepEqual(c.trayIcon([], false).path, { 16: "icons/tray-idle-template-16.png", 32: "icons/tray-idle-template-32.png" });
+  assert.deepEqual(c.trayIcon([{ state: "playing" }], true).path, { 16: "icons/tray-showing-white-16.png", 32: "icons/tray-showing-white-32.png" });
+});
+
+test("the tray marks follow luch-parity's spec/icons.json, as every platform's", () => {
+  const spec = require("./icons_cases.json");
+  for (const k of spec.tray.filter((k) => !k.now.receiving && !k.now.busy && !k.now.attention)) {
+    const casts = k.now.showing ? [{ state: k.now.paused ? "paused" : "playing" }] : [];
+    assert.equal(c.trayIcon(casts, false).id, k.want, k.id);
+  }
+});
+
 test("the speed chosen on a site is remembered for it, 1× forgets it", () => {
   let r = c.rememberRate({}, "kodik.example", 1.5);
   assert.deepEqual(r, { "kodik.example": 1.5 });

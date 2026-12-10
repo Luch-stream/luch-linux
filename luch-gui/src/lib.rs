@@ -5,6 +5,7 @@ pub mod bus;
 pub mod chooser;
 pub mod direct;
 pub mod i18n;
+pub mod icons;
 pub mod known;
 pub mod media;
 pub mod messages;
