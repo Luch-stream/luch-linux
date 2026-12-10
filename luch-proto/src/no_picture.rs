@@ -109,7 +109,7 @@ impl NoPicture {
         let w = match (self.capture, self.fps) {
             (Some(CAPTURE_APP_HIDDEN), _) => Why::AppHidden,
             (Some(CAPTURE_SCREEN_OFF), _) => Why::ScreenOff,
-            (_, Some(f)) if f == 0.0 => Why::NotMade,
+            (_, Some(0.0)) => Why::NotMade,
             (_, Some(_)) => Why::NotArriving,
             (_, None) => Why::Unknown,
         };
