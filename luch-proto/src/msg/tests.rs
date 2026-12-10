@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use super::*;
 use crate::schema;
 
-const MESSAGES: [&str; 11] = [
+const MESSAGES: [&str; 12] = [
     "welcome",
     "hello",
     "display",
@@ -20,6 +20,7 @@ const MESSAGES: [&str; 11] = [
     "show_state",
     "media_cmd",
     "report_started",
+    "sender_stats",
 ];
 
 fn protocol() -> PathBuf {
@@ -74,6 +75,7 @@ fn through_type(message: &str, v: &Value) -> Value {
         "show_state" => ShowState::read(v).to_value(),
         "media_cmd" => MediaCmd::read(v).to_value(),
         "report_started" => ReportStarted::read(v).to_value(),
+        "sender_stats" => SenderStats::read(v).to_value(),
         _ => unreachable!(),
     }
 }
@@ -370,6 +372,31 @@ fn play_audio_reads_leniently() {
     );
     let none = Welcome::read(&json!({"hw": {"play": {"v": 1, "audio": []}}}));
     assert_eq!(none.hw.unwrap().play.unwrap().audio, None);
+}
+
+/// sender_stats (PROTOCOL.md 4, "When sound comes and no picture"): a capture the schema does not name, a negative
+/// number or a size of another form reads as absent, so what was read writes back valid; null rtt_ms stays null.
+#[test]
+fn sender_stats_reads_leniently() {
+    let s = SenderStats::read(
+        &json!({"t": "sender_stats", "rtt_ms": null, "fps": 0, "capture": "app_hidden"}),
+    );
+    assert_eq!(
+        (s.rtt_ms, s.fps, s.capture.as_deref()),
+        (Some(None), Some(0.0), Some(CAPTURE_APP_HIDDEN))
+    );
+    for (_, v) in files("invalid", "sender_stats") {
+        let back = SenderStats::read(&v).to_value();
+        assert_eq!(
+            schema::errors("sender_stats", &back),
+            Vec::<String>::new(),
+            "{v} read back: {back}"
+        );
+    }
+    let odd = SenderStats::read(
+        &json!({"fps": -1, "capture": "hidden", "res": "1920*1080", "encoder": 3}),
+    );
+    assert_eq!(odd, SenderStats::default());
 }
 
 /// The wrong hw.play, error format and chromaticities of protocol/invalid read as something valid: what these
@@ -763,7 +790,18 @@ fn the_other_types_have_every_field_of_their_schemas() {
         rate: Some(1.5),
         id: Some(None),
     };
+    let stats = SenderStats {
+        rtt_ms: Some(Some(4.2)),
+        host_ms: Some(6.1),
+        fps: Some(60.0),
+        mbps: Some(8.4),
+        encoder: s("h264_vaapi"),
+        res: s("1920x1080"),
+        virtual_monitor: Some(false),
+        capture: s(CAPTURE_SCREEN_OFF),
+    };
     for (m, v) in [
+        ("sender_stats", stats.to_value()),
         ("show_state", show.to_value()),
         ("media_cmd", cmd.to_value()),
         ("screen_request", request.to_value()),
