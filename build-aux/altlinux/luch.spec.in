@@ -120,6 +120,9 @@ install -Dm644 contrib/file-managers/applications/dev.luch.Present.desktop %buil
 # The desktops' parts, each a package of its own, and Luch's copies of them the window installs for one person.
 make install-gnome-extension install-plasmoid install-nautilus install-dolphin install-integrations \
     DESTDIR=%buildroot PREFIX=%_prefix
+# Written by %pre on an upgrade from a luch that carried the file managers' menus itself.
+mkdir -p %buildroot%_localstatedir/luch
+touch %buildroot%_localstatedir/luch/menus-before-upgrade
 
 DESTDIR=%buildroot meson install -C phosh-build --no-rebuild
 
