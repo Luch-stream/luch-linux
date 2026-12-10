@@ -7,7 +7,8 @@
 //!   all by the wall clock. The whole chain (session, player, sink) on a good network. A test machine too busy to
 //!   keep time (the card woke late, or the receiver's output thread did not feed it) spoils the take without any
 //!   fault of the sound path: then the take is not judged for crackle, only for the tone being there.
-//! - **Recorded**: luchd's packets as it sent them (its encoder, its packets, its timestamps), then the bad network,
+//! - **Recorded**: luchd's packets as it sent them (its encoder, its packets, its timestamps), the tone made a 5 ms
+//!   buffer at a time as each packet comes in (`mirror::Gate`), so a busy machine changes nothing in them; then the bad network,
 //!   the receiver's playout and the card on a simulated clock: the sender's clock drifting, the network losing,
 //!   delaying and reordering by a seeded generator, the card taking 5 ms every 5 ms. The same every run, whatever
 //!   else the machine does; the tests assert no discontinuity at all.
@@ -137,18 +138,31 @@ pub enum Way {
 
 type Kept = Arc<Mutex<Vec<Sent>>>;
 
-/// Keeps every sound packet sent to its port, until `stop`.
-fn collector(stop: Arc<AtomicBool>) -> (u16, Kept) {
+/// Buffers of the paced tone let through ahead of the packets come back: enough for the encoder's own delay, few
+/// enough that a socket never has more than a handful waiting.
+const AHEAD: u64 = 8;
+
+/// Keeps every sound packet sent to its port, until `stop`; each one lets the paced tone (`gate`) make the next 5 ms,
+/// up to `frames` of them.
+fn collector(stop: Arc<AtomicBool>, gate: &'static mirror::Gate, frames: u64) -> (u16, Kept) {
     let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
     let port = sock.local_addr().unwrap().port();
-    sock.set_read_timeout(Some(Duration::from_millis(50)))
+    sock.set_read_timeout(Some(Duration::from_millis(200)))
         .unwrap();
     let kept: Arc<Mutex<Vec<Sent>>> = Arc::default();
     let k = kept.clone();
     std::thread::spawn(move || {
         let mut buf = [0u8; 2048];
+        let mut let_go = AHEAD;
+        gate.allow(AHEAD);
         while !stop.load(Ordering::Relaxed) {
             let Ok(n) = sock.recv(&mut buf) else {
+                // Nothing for a while: the first buffers went before the session knew where to send (lost), or the
+                // machine is slow. One more keeps the tone going; what is sent stays the same.
+                if let_go < frames {
+                    let_go += 1;
+                    gate.allow(1);
+                }
                 continue;
             };
             if let Some((h, d)) = luch_proto::wire::Header::parse(&buf[..n]) {
@@ -161,6 +175,10 @@ fn collector(stop: Arc<AtomicBool>) -> (u16, Kept) {
                         data: d[..len].to_vec(),
                         copies: d[len..].to_vec(),
                     });
+                    if h.flags & luch_proto::wire::F_CONFIG == 0 && let_go < frames {
+                        let_go += 1;
+                        gate.allow(1);
+                    }
                 }
             }
         }
@@ -221,6 +239,12 @@ pub async fn run(codec: &'static str, secs: u64, drift_ppm: f64, way: Way) -> Ru
     let stop = Arc::new(AtomicBool::new(false));
     let shim_count: Arc<Mutex<Option<Arc<ShimCount>>>> = Arc::default();
     let kept: Arc<Mutex<Option<Kept>>> = Arc::default();
+    // A recorded run's tone is paced by what comes in: `secs` of it, whatever the wall clock does.
+    let gate: Option<&'static mirror::Gate> = match way {
+        Way::Record => Some(Box::leak(Box::default())),
+        Way::Live(_) => None,
+    };
+    let frames = secs * 1000 / mirror::AUDIO_FRAME_MS as u64;
     tokio::spawn(async move {
         while let Some(c) = cmd_rx.recv().await {
             match c {
@@ -245,7 +269,7 @@ pub async fn run(codec: &'static str, secs: u64, drift_ppm: f64, way: Way) -> Ru
                                 port
                             }
                             Way::Record => {
-                                let (port, k) = collector(stop.clone());
+                                let (port, k) = collector(stop.clone(), gate.unwrap(), frames);
                                 *kept.lock().unwrap() = Some(k);
                                 port
                             }
@@ -287,6 +311,7 @@ pub async fn run(codec: &'static str, secs: u64, drift_ppm: f64, way: Way) -> Ru
         tone: Some(mirror::Tone {
             freq: 997.0,
             drift_ppm,
+            gate,
         }),
     };
     let stats = mirror::Stats::default();
@@ -294,8 +319,25 @@ pub async fn run(codec: &'static str, secs: u64, drift_ppm: f64, way: Way) -> Ru
     let session = tokio::spawn(mirror::run(target, cmd_tx, ev_rx, ctl_rx, stats.clone()));
     let mut receiver = Value::Null;
     let until = Instant::now() + Duration::from_secs(secs);
-    while Instant::now() < until {
-        tokio::time::sleep(Duration::from_secs(1)).await;
+    // Recorded: until every frame came back (however long a busy machine takes); live: `secs` of the wall clock.
+    let recorded = || {
+        kept.lock().unwrap().as_ref().map_or(0, |k| {
+            k.lock()
+                .unwrap()
+                .iter()
+                .filter(|s| s.flags & luch_proto::wire::F_CONFIG == 0)
+                .count() as u64
+        })
+    };
+    while match way {
+        Way::Live(_) => Instant::now() < until,
+        Way::Record => recorded() < frames,
+    } {
+        tokio::time::sleep(Duration::from_millis(match way {
+            Way::Live(_) => 1000,
+            Way::Record => 100,
+        }))
+        .await;
         assert!(
             !session.is_finished(),
             "the session ended early: {:?}",
@@ -309,6 +351,9 @@ pub async fn run(codec: &'static str, secs: u64, drift_ppm: f64, way: Way) -> Ru
     // What the card played until the stop is the run; the stop itself (the sender gone, the playout fading out over
     // what it still holds) is not. The file is behind the card by its write buffer at most, so this is all before it.
     let played = std::fs::metadata(&wav).map_or(0, |m| m.len().saturating_sub(44)) as usize / 4;
+    if let Some(g) = gate {
+        g.close();
+    }
     let _ = ctl_tx.send(mirror::Ctl::Stop).await;
     let ended = tokio::time::timeout(Duration::from_secs(10), session).await;
     assert!(ended.is_ok(), "the session did not stop");

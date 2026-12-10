@@ -1268,62 +1268,104 @@ async fn a_photo_on_a_tv_without_photo_is_mirrored_as_a_still_and_turns() {
     let (s, mut states) = still::show(&t, link, 3, 0, load, render, still::Coder::Pcm, None)
         .await
         .unwrap_or_else(|e| panic!("{e}"));
+    // The grey of a still as the device got it: the first sample of the first I_PCM macroblock, after the slice
+    // header, 384 bytes a macroblock.
+    let grey = |au: &[u8]| -> u8 {
+        let n = u32::from_be_bytes(au[..4].try_into().unwrap()) as usize;
+        au[4..4 + n]
+            .windows(4)
+            .find(|w| w[0] == w[1] && w[1] == w[2] && w[2] == w[3])
+            .unwrap()[0]
+    };
+    // Each turn is waited for until the device has its picture (not for a time): one turned to while the last was
+    // still on its way may be dropped from a full queue and repaired by the newest, which would skip a turn.
+    let shown = |want: u8| {
+        let log = f.log.clone();
+        async move {
+            tokio::time::timeout(Duration::from_secs(60), async {
+                loop {
+                    if log
+                        .lock()
+                        .unwrap()
+                        .frames
+                        .last()
+                        .is_some_and(|(_, au)| grey(au) == want)
+                    {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("the device never got the picture of grey {want}"));
+        }
+    };
     let mut seen_states = Vec::new();
     let first = wait_for(&mut states, "playing", &mut seen_states).await;
     assert_eq!(
         (first["photo_index"].clone(), first["photos"].clone()),
         (serde_json::json!(0), serde_json::json!(3))
     );
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    shown(60).await;
     s.ask(crate::tv::Ask::Cmd(serde_json::json!({"do": "next"})))
         .await
         .unwrap();
+    shown(100).await;
     s.ask(crate::tv::Ask::Cmd(
         serde_json::json!({"do": "photo_index", "index": 2}),
     ))
     .await
     .unwrap();
+    shown(140).await;
     s.ask(crate::tv::Ask::Cmd(serde_json::json!({"do": "prev"})))
         .await
         .unwrap();
+    shown(100).await;
     assert!(s
         .ask(crate::tv::Ask::Cmd(
             serde_json::json!({"do": "photo_index", "index": 7})
         ))
         .await
         .is_err());
-    tokio::time::sleep(Duration::from_millis(300)).await;
     let last = s.state();
     assert_eq!(last["photo_index"], 1, "{last}");
     s.ask(crate::tv::Ask::Stop).await.unwrap();
     let end = wait_for(&mut states, "stopped", &mut seen_states).await;
     assert_eq!(end["reason"], "sender");
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // The session is torn down (a stop waits for it a while, then lets go: on a busy machine it comes after).
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !f
+            .log
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .any(|r| r.starts_with("TEARDOWN"))
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("no TEARDOWN");
     // The device's 720p screen, each photo once, in the order turned to: 0, 1, 2, 1.
     assert!(sizes.lock().unwrap().iter().all(|s| *s == (1280, 720)));
     let l = f.log.lock().unwrap();
     assert!(l.bad_frames.is_empty(), "{:?}", l.bad_frames);
     assert_eq!(l.codec_packets.len(), 1, "one size, one codec packet");
-    let greys: Vec<u8> = l
+    let mut greys: Vec<u8> = l
         .frames
         .iter()
         .map(|(h, au)| {
             assert_eq!(h[5], 0x10, "every still is an IDR");
-            // The first sample of the first I_PCM macroblock: after the slice header, 384 bytes a macroblock.
             let n = u32::from_be_bytes(au[..4].try_into().unwrap()) as usize;
             assert_eq!(au[4], 0x65);
             assert!(n > 3600 * 384, "a whole 1280x720 picture");
-            au[4..4 + n]
-                .windows(4)
-                .find(|w| w[0] == w[1] && w[1] == w[2] && w[2] == w[3])
-                .unwrap()[0]
+            grey(au)
         })
         .collect();
     // Again when the TV asks for a keyframe (the fake does so at once): the same picture.
-    let mut greys = greys;
     greys.dedup();
     assert_eq!(greys, [60, 100, 140, 100]);
-    assert!(l.requests.iter().any(|r| r.starts_with("TEARDOWN")));
 }
 
 #[tokio::test]
