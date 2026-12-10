@@ -69,7 +69,16 @@ grep -q '^kind=release' "$H/.local/share/luch/install"
 # The password was given (sudo without one here): the pen and gamepad rule is written.
 grep -q 'TAG+="uaccess"' /etc/udev/rules.d/60-luch-uinput.rules && grep -qx uinput /etc/modules-load.d/luch-uinput.conf
 echo "the uinput rule is there"
-test -f "$H/.local/share/gnome-shell/extensions/luch@toxblh.github.io/extension.js" || echo "(no gnome-shell here: no extension, as expected)"
+# Nothing of a desktop is installed by itself: Luch's copies wait for the window (Settings, Desktop integration).
+I=$H/.local/share/luch/integrations
+for f in gnome-shell/luch@toxblh.github.io/metadata.json plasma/toxblh.luch.panel/metadata.json \
+    plasma/toxblh.luch.panel/contents/ui/main.qml nautilus/luch.py dolphin/luch-show.desktop; do
+    test -f "$I/$f" || { echo "missing integrations/$f"; exit 1; }
+done
+for f in gnome-shell/extensions/luch@toxblh.github.io nautilus-python/extensions/luch.py kio/servicemenus/luch-show.desktop; do
+    test ! -e "$H/.local/share/$f" || { echo "$f installed without being asked"; exit 1; }
+done
+echo "the desktops' parts are there to install, and none is installed"
 
 say "the window opens"
 # A virtual screen with software GL, only for the test.
@@ -109,8 +118,19 @@ EOF
 cat >/tmp/session.sh <<'EOF'
 set -u
 B=$HOME/.local/bin
-LUCH_UPDATE_URL=http://127.0.0.1:8000/latest.json "$B/luchd" >/tmp/luchd.log 2>&1 &
+# A Dolphin that is only there, for luchd to offer its menu.
+mkdir -p "$HOME/fake" && printf '#!/bin/sh\nexit 0\n' >"$HOME/fake/dolphin" && chmod 755 "$HOME/fake/dolphin"
+PATH=$HOME/fake:$PATH LUCH_UPDATE_URL=http://127.0.0.1:8000/latest.json "$B/luchd" >/tmp/luchd.log 2>&1 &
 for i in $(seq 1 30); do "$B/luchctl" update >/tmp/u.txt 2>&1 && break; sleep 1; done
+echo "--- desktop integration"
+"$B/luchctl" desktop | tee /tmp/desktop.txt
+grep -q '^dolphin  *not installed' /tmp/desktop.txt || { echo "Dolphin's menu not offered"; exit 1; }
+grep -q '^gnome-shell' /tmp/desktop.txt && { echo "GNOME's extension offered without GNOME"; exit 1; }
+"$B/luchctl" desktop install dolphin
+grep -qx "Exec=$B/luchctl --pick cast %F" "$HOME/.local/share/kio/servicemenus/luch-show.desktop" ||
+    { echo "Dolphin's menu not installed"; exit 1; }
+"$B/luchctl" desktop | grep -q '^dolphin  *installed for you' || { echo "Dolphin's menu not seen"; exit 1; }
+"$B/luchctl" tray off && [ "$("$B/luchctl" tray)" = off ] && "$B/luchctl" tray auto
 cat /tmp/u.txt
 grep -q "99.0.0 is out" /tmp/u.txt || { echo "no update seen"; cat /tmp/luchd.log; exit 1; }
 "$B/luchctl" list | tail -2
@@ -131,4 +151,5 @@ grep -q 'LUCH-TEST-MARK' /tmp/session.log || { echo "the update did not land"; e
 say "uninstall"
 su - "$U" -c "sh .local/share/luch/install.sh --uninstall"
 test ! -e "$H/.local/bin/luchd"
+test ! -e "$H/.local/share/kio/servicemenus/luch-show.desktop"
 say "OK: $ID"

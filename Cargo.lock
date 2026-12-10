@@ -2823,6 +2823,7 @@ dependencies = [
  "gstreamer-video",
  "ksni",
  "libc",
+ "luch-integrations",
  "luch-latency",
  "luch-proto",
  "luch-recv",

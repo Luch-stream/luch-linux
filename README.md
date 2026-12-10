@@ -21,15 +21,18 @@ streams the screen and sound in a few milliseconds.
    curl -fsSL https://github.com/Luch-stream/luch-linux/releases/latest/download/install.sh | sh
    ```
 
-2. Open **Luch** on the TV, then pick the TV in the menu in the top-right corner of the screen.
+2. Open **Luch** on the TV, then **Luch** in the applications menu of this computer, and pick the TV.
 
-   <img src="docs/img/menu.png" width="420" alt="The top-right menu: Luch, with Living room TV and Bedroom projector">
+Luch does not care which Linux or desktop it runs on: the same window (the receivers, showing the screen, the
+settings; English, Ukrainian, Russian), an icon in the system tray (what is shown, the TVs, *Open Luch*) and `luchctl`
+in a terminal work everywhere. Luch in your desktop's own places is your choice, from the window's **Settings →
+Desktop integration** (below): the menu in GNOME's top-right corner, KDE Plasma's widget, Phosh's tile, *Show on TV*
+in GNOME Files and Dolphin.
 
-The first time, log out and back in once: GNOME then shows Luch in that menu. On the TV, Luch comes from
-[luch-android](https://github.com/Toxblh/luch-android). When a new version is out, the menu says **Update to …**:
-one click, and it does not interrupt a show. KDE and other desktops: **Luch** in the applications menu opens a window
-with the receivers, showing the screen and the settings (English, Ukrainian, Russian); *Show on TV* in the file
-manager's menu and `luchctl` in a terminal work too; outside GNOME an icon in the system tray, there while something is shown, stops it. Steam Deck: the **Install Luch** shortcut from the site, with a panel for Game Mode (see [Steam Deck](#steam-deck)). The password is
+<img src="docs/img/menu.png" width="420" alt="The top-right menu: Luch, with Living room TV and Bedroom projector">
+
+On the TV, Luch comes from [luch-android](https://github.com/Toxblh/luch-android). When a new version is out, the
+window and the menu say **Update to …**: one click, and it does not interrupt a show. Steam Deck: the **Install Luch** shortcut from the site, with a panel for Game Mode (see [Steam Deck](#steam-deck)). The password is
 for what only the system can do: missing system packages, the fast mode's permission to read the screen, network
 discovery and the firewall; say no and Luch still installs, without the fast mode.
 
@@ -49,7 +52,9 @@ Measured on an Intel Arrow Lake laptop → XGIMI MoGo 4 Laser over Wi‑Fi, full
 | `luch-gui` | A window for any desktop: the receivers, showing the screen, the settings. A front-end of the D-Bus API. |
 | `luch-recv` | The other way round: this computer as a receiver. Another sender's screen (a phone, a Mac, another `luchd`) in a window, with its sound; pairs with a code like a TV ([luch-recv/README.md](luch-recv/README.md)). |
 | `luch-latency` | The latency lab: the test pattern, and the analyser of a phone's 240 fps video of both screens ([docs/latency-lab.md](docs/latency-lab.md)). |
+| `luch-integrations` | Luch in the desktops: finds GNOME Shell, KDE Plasma, Phosh, GNOME Files and Dolphin, installs their part for one person from Luch's own copies, keeps it up to date, leaves a system package's alone. |
 | `gnome-extension/` | GNOME Shell Quick Settings toggle «Luch». |
+| `packaging/plasmoid/` | The KDE Plasma widget. |
 | `phosh-plugin/` | The same toggle in Phosh's quick settings (phones: PinePhone, Librem 5, postmarketOS, ALT Mobile). |
 | `docs/dbus.md` | D-Bus API reference. |
 | `docs/network.md` | What Luch marks for Wi-Fi's queues, and how to make a router honour it. |
@@ -176,9 +181,8 @@ git clone https://github.com/Luch-stream/luch-linux && cd luch-linux
 
 In a checkout, `install.sh` builds and installs `luchd`, `luchctl`, `luch-kms`, `luch-recv` and `luch-gui` into `~/.cargo/bin`, grants
 a root-owned copy of `luch-kms` `CAP_SYS_ADMIN` (asks for sudo), installs and starts the `luchd` user service,
-installs the GNOME extension, adds the window to the applications menu and puts *Show on TV* into the file
-managers (below). Log out and back in once so
-GNOME Shell loads the extension.
+adds the window to the applications menu and keeps the desktops' parts in `~/.local/share/luch/integrations` for
+the window to install (Desktop integration, below).
 
 Manual steps, if you prefer:
 
@@ -189,8 +193,7 @@ sudo setcap cap_sys_admin+ep /usr/local/libexec/luch/luch-kms                   
 install -Dm644 contrib/luchd.service ~/.config/systemd/user/luchd.service
 printf '[Service]\nEnvironment=LUCH_KMS=/usr/local/libexec/luch/luch-kms\n' >>~/.config/systemd/user/luchd.service
 systemctl --user daemon-reload && systemctl --user enable --now luchd
-cp -r gnome-extension/luch@toxblh.github.io ~/.local/share/gnome-shell/extensions/
-gnome-extensions enable luch@toxblh.github.io           # after re-login on Wayland
+make install-integrations DESTDIR= PREFIX=$HOME/.local   # the desktops' parts, for the window to install
 ```
 
 Why `CAP_SYS_ADMIN`: the kernel only hands out framebuffer handles of other clients to privileged
@@ -227,9 +230,11 @@ default, `luchctl in-step on|off`) plays this computer's own sound as late as th
 them; only the sound can wait, the picture on this screen is the source (docs/dbus.md, `LocalInStep`). On the TV,
 press OK on the remote to show the statistics overlay.
 
-**Phosh** (phones and tablets, Phosh 0.43 or newer): the package `luch-phosh` on ALT, or from source with
+**Phosh** (phones and tablets, Phosh 0.43 or newer): the package `luch-phosh` on ALT (the window's Desktop
+integration asks the system to install it, through PackageKit, and switches the tile on), or from source with
 `meson setup build phosh-plugin && meson compile -C build && sudo meson install -C build` (needs GTK 3, json-glib,
-meson). Then turn it on in *Mobile Settings → Quick Settings* (`phosh-mobile-settings`), or with
+meson; no Rust). Phosh loads plugins only from its own folder (`<libdir>/phosh/plugins`), so the tile cannot be
+installed for one person. Then turn it on in *Mobile Settings → Quick Settings* (`phosh-mobile-settings`), or with
 `gsettings set sm.puri.phosh.plugins quick-settings "['luch-quick-setting']"` (from Phosh 0.59 on:
 `mobi.phosh.shell.plugins`; keep the tiles already listed there). The **Luch** tile is on while the screen is shown, with the TV's name under it; a tap stops
 the show, or shows the screen on the TV shown last (else the first Luch receiver, else the first TV that mirrors) the
@@ -347,6 +352,51 @@ it. Details in [luch-recv/README.md](luch-recv/README.md).
 **Your own front-end:** everything is on the session bus, see [docs/dbus.md](docs/dbus.md) (also `Info`,
 `SetAudio`/`GetAudio`, `Reports`, `ReportUrl`, `DismissReport`, `Report`, `SendReport`, `Known`, `Wake`,
 `LearnWake`, `SetWake`).
+
+## Desktop integration
+
+None of these is needed; each is offered in the window's **Settings → Desktop integration** only where its desktop is
+on the computer, with its state (installed for you, installed by the system's package, switched off, an update ready),
+and **Install**, **Update**, **Turn on** or **Remove**. `luchctl desktop` lists the same, `luchctl desktop install
+plasma` installs one.
+
+| Integration | Installed for one person into | System package (ALT) |
+|---|---|---|
+| GNOME Shell's menu (Quick Settings) | `~/.local/share/gnome-shell/extensions/luch@toxblh.github.io`, switched on with `gnome-extensions enable` (on Wayland GNOME Shell loads it at the next login: the window says so) | `gnome-shell-extension-luch` |
+| KDE Plasma's widget | `~/.local/share/plasma/plasmoids/toxblh.luch.panel` with `kpackagetool6`; it shows in the system tray, and in a panel by *Add Widgets… → Luch* | `plasma-applet-luch` |
+| Phosh's tile | only the system's package: asked of PackageKit, then switched on in `mobi.phosh.shell.plugins` (`sm.puri.phosh.plugins` before Phosh 0.59) | `luch-phosh` |
+| *Show on TV* in GNOME Files | `~/.local/share/nautilus-python/extensions/luch.py` (needs `nautilus-python`) | `luch-nautilus` |
+| *Show on TV* in Dolphin | `~/.local/share/kio/servicemenus` | `luch-dolphin` |
+
+They are installed offline from the copies Luch carries (`share/luch/integrations`, next to its programs), and never
+over a system package's copy ("installed by the system package"). When Luch is updated, luchd brings the copies
+installed for you up to date at its next start, switched on or off as you left them.
+
+**The tray icon** (StatusNotifierItem: KDE, Xfce, Cinnamon, MATE, Budgie, LXQt, Sway's and Hyprland's bars…) is there
+all the time: what is shown with **Stop**, the TVs to show this screen on, **Open Luch**. *Show tray icon* in the
+settings, `luchctl tray on|off|auto`, or `TrayIcon` over D-Bus; on `auto` (the default) it is off where Luch's GNOME
+extension or KDE widget is on, so Luch is not in the panel twice, and on GNOME Shell, which shows tray icons only with
+an extension such as AppIndicator.
+
+## For packagers
+
+Luch builds as one source package with parts no desktop needs to share:
+
+| Package | Holds | Requires |
+|---|---|---|
+| `luch` | `luchd`, `luchctl`, `luch-kms`, `luch-recv`, `luch-gui`, the user services, `share/luch/integrations` | Avahi, PipeWire, GStreamer's plugins; nothing of GNOME or KDE |
+| `gnome-shell-extension-luch` (noarch) | `share/gnome-shell/extensions/luch@toxblh.github.io` | `luch`, `gnome-shell` ≥ the oldest `shell-version` in its `metadata.json` |
+| `plasma-applet-luch` (noarch) | `share/plasma/plasmoids/toxblh.luch.panel` | `luch`, Plasma 6 |
+| `luch-nautilus` (noarch) | `share/nautilus-python/extensions/luch.py` | `luch`, `nautilus-python` |
+| `luch-dolphin` (noarch) | `share/kio/servicemenus/luch-*.desktop` | `luch` |
+| `luch-phosh` | `<libdir>/phosh/plugins/libphosh-plugin-luch-quick-setting.so` and `.plugin` | `luch`, `phosh` |
+
+None of the desktops' parts needs Rust: `make install-gnome-extension`, `install-plasmoid`, `install-nautilus`,
+`install-dolphin` and `install-phosh` (meson: GTK 3, json-glib) with `DESTDIR=` and `PREFIX=/usr` install each alone,
+`make install-integrations` Luch's own copies into `share/luch/integrations` (for the main package), `make
+check-integrations` checks them all. The extension has no settings schema or translations of its own yet; the target
+compiles them once it has. [build-aux/altlinux/luch.spec.in](build-aux/altlinux/luch.spec.in) is ALT's spec for all of
+them.
 
 ## Updates
 
