@@ -14,7 +14,7 @@
 
 use luch_proto::session::{AV1, AVC, HEVC};
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Mutex;
 
 /// One rung: a codec (a MIME type of PROTOCOL.md), encoded on the GPU or (H.264 only) on the CPU.
@@ -378,6 +378,11 @@ pub struct Start {
     failures: AtomicU32,
     /// Pictures given since the last one out.
     dry: AtomicU32,
+    /// A picture was given to the encoder (on the paths that tell: wire's FFmpeg encoders).
+    given: AtomicBool,
+    /// A real first picture went out (a keyframe with a picture in it, not only parameter sets, nor the end of the
+    /// wait for one).
+    pictured: AtomicBool,
     /// `fail_after`: the encoder breaks on purpose after so many pictures out.
     pub fail_after: Option<u64>,
 }
@@ -396,6 +401,8 @@ impl Start {
             begun,
             failures: AtomicU32::new(0),
             dry: AtomicU32::new(0),
+            given: AtomicBool::new(false),
+            pictured: AtomicBool::new(false),
             fail_after: n,
         };
         (std::sync::Arc::new(s), rx)
@@ -405,6 +412,7 @@ impl Start {
     pub fn started() -> (std::sync::Arc<Self>, tokio::sync::watch::Receiver<Begun>) {
         let (s, rx) = Start::new();
         s.begun.send_replace(Begun::Started);
+        s.pictured.store(true, Ordering::Relaxed);
         (s, rx)
     }
 
@@ -416,6 +424,7 @@ impl Start {
 
     /// A picture went into the encoder: after the start, STALL_FRAMES of them in a row without one out break it.
     pub fn fed(&self) {
+        self.given.store(true, Ordering::Relaxed);
         if self.begun() != Begun::Started {
             return;
         }
@@ -437,8 +446,13 @@ impl Start {
         });
     }
 
-    /// A keyframe went out.
+    /// A keyframe went out (with a picture in it: `has_picture`).
     pub fn keyframe(&self) {
+        self.pictured.store(true, Ordering::Relaxed);
+        self.begin();
+    }
+
+    fn begin(&self) {
         self.sent();
         self.begun.send_if_modified(|b| {
             let waiting = *b == Begun::Waiting;
@@ -476,14 +490,151 @@ impl Start {
         ladders
     }
 
-    /// The show stopped waiting for a first keyframe (a still screen may send nothing): it counts as started.
+    /// The show stopped waiting for a first keyframe (a still screen may send nothing): it counts as started, but no
+    /// picture went out yet (`FirstFrame` goes on waiting for one).
     pub fn stop_waiting(&self) {
-        self.keyframe();
+        self.begin();
+    }
+
+    /// Whether a real first picture went out.
+    pub fn pictured(&self) -> bool {
+        self.pictured.load(Ordering::Relaxed)
+    }
+
+    /// Whether a picture was given to the encoder.
+    pub fn given(&self) -> bool {
+        self.given.load(Ordering::Relaxed)
+    }
+
+    /// No first picture after every nudge (`FirstFrame`): a refusal while the start still waits, a break after it;
+    /// either way the ladder's next rung.
+    pub fn no_first_frame(&self, e: &str) {
+        self.begun.send_if_modified(|b| match b {
+            Begun::Waiting => {
+                *b = Begun::Refused(e.to_string());
+                true
+            }
+            Begun::Started if !self.pictured() => {
+                *b = Begun::Broke(e.to_string());
+                true
+            }
+            _ => false,
+        });
     }
 
     pub fn begun(&self) -> Begun {
         self.begun.borrow().clone()
     }
+}
+
+/// How long an encoder may make no first picture, with the screen on and pictures going in, before it is nudged
+/// (PROTOCOL.md 4, "When sound comes and no picture").
+pub const FIRST_FRAME_MS: u64 = 3000;
+/// Between nudges, and how many before the encoder counts as broken.
+pub const NUDGE_EVERY_MS: u64 = 2000;
+pub const NUDGES: u32 = 3;
+
+/// What to do about an encoder with no first picture yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Fine,
+    /// Ask it for a keyframe (and luch-kms to grab again): a picture that goes in then comes out.
+    Nudge,
+    /// Every nudge brought nothing: the ladder's next rung.
+    Broken,
+}
+
+/// The first-frame deadline of one rung, as Android's EncoderStall for a first frame: quiet for FIRST_FRAME_MS while
+/// the screen is drawn is nudged, again every NUDGE_EVERY_MS, and after NUDGES unanswered it is broken. Time with
+/// nothing drawn (the screen off or locked, no picture given to the encoder) counts for nothing and starts over.
+pub struct FirstFrame {
+    seen: bool,
+    quiet_from: u64,
+    nudged_at: Option<u64>,
+    nudged: u32,
+}
+
+impl FirstFrame {
+    /// A new rung at `now` (ms of any clock).
+    pub fn new(now: u64) -> Self {
+        FirstFrame {
+            seen: false,
+            quiet_from: now,
+            nudged_at: None,
+            nudged: 0,
+        }
+    }
+
+    /// Its first picture came out: nothing more to wait for.
+    pub fn frame(&mut self) {
+        self.seen = true;
+    }
+
+    /// No first picture yet at `now`; `drawn`: the screen is on and pictures go in.
+    pub fn quiet(&mut self, now: u64, drawn: bool) -> Verdict {
+        if self.seen {
+            return Verdict::Fine;
+        }
+        if !drawn {
+            (self.quiet_from, self.nudged_at, self.nudged) = (now, None, 0);
+            return Verdict::Fine;
+        }
+        match self.nudged_at {
+            None if now.saturating_sub(self.quiet_from) <= FIRST_FRAME_MS => return Verdict::Fine,
+            Some(at) if now.saturating_sub(at) <= NUDGE_EVERY_MS => return Verdict::Fine,
+            Some(_) if self.nudged >= NUDGES => return Verdict::Broken,
+            _ => {}
+        }
+        self.nudged_at = Some(now);
+        self.nudged += 1;
+        Verdict::Nudge
+    }
+}
+
+/// Whether an encoder's access unit (`codec`'s, Annex B for H.264 and HEVC, AV1's OBUs) holds a picture: parameter
+/// sets alone (SPS, PPS, VPS, AV1's sequence header) are no first frame.
+pub fn has_picture(codec: &str, au: &[u8]) -> bool {
+    use luch_proto::session::{AV1, HEVC};
+    if codec == AV1 {
+        return av1_has_frame(au);
+    }
+    let picture = |h: u8| {
+        if codec == HEVC {
+            (h >> 1) & 0x3f < 32
+        } else {
+            (1..=5).contains(&(h & 0x1f))
+        }
+    };
+    au.windows(4)
+        .any(|w| w[0] == 0 && w[1] == 0 && w[2] == 1 && picture(w[3]))
+}
+
+/// AV1's low-overhead OBUs: a frame (6), or a frame header (3) or tile group (4), is a picture.
+fn av1_has_frame(mut b: &[u8]) -> bool {
+    while let Some(&h) = b.first() {
+        let kind = (h >> 3) & 0x0f;
+        if matches!(kind, 3 | 4 | 6) {
+            return true;
+        }
+        let mut at = 1 + usize::from(h & 0x04 != 0);
+        if h & 0x02 == 0 {
+            return false; // no size: the OBU runs to the end
+        }
+        let mut size = 0usize;
+        for i in 0..8 {
+            let Some(&byte) = b.get(at) else { return false };
+            at += 1;
+            size |= usize::from(byte & 0x7f) << (7 * i);
+            if byte & 0x80 == 0 {
+                break;
+            }
+        }
+        let Some(rest) = b.get(at.saturating_add(size)..) else {
+            return false;
+        };
+        b = rest;
+    }
+    false
 }
 
 #[cfg(test)]
@@ -951,5 +1102,108 @@ mod tests {
         assert_eq!(fail_after_of(Some("fail-after:x")), None);
         assert_eq!(fail_after_of(Some("vaapi")), None);
         assert_eq!(fail_after_of(None), None);
+    }
+
+    #[test]
+    fn no_first_frame_is_nudged_then_broken() {
+        // A car's TV got sound and never a picture (LUCH-3): an encoder that makes no first frame with the screen on
+        // and pictures going in is nudged after FIRST_FRAME_MS, and broken when every nudge brings nothing.
+        let mut f = FirstFrame::new(0);
+        assert_eq!(f.quiet(2999, true), Verdict::Fine);
+        assert_eq!(f.quiet(3001, true), Verdict::Nudge);
+        assert_eq!(f.quiet(4000, true), Verdict::Fine);
+        assert_eq!(f.quiet(5002, true), Verdict::Nudge);
+        assert_eq!(f.quiet(7003, true), Verdict::Nudge);
+        assert_eq!(f.quiet(9004, true), Verdict::Broken);
+    }
+
+    #[test]
+    fn no_first_frame_with_nothing_drawn_is_nothing() {
+        // The screen off or locked, or nothing given to the encoder: no first frame is no fault of the encoder.
+        let mut f = FirstFrame::new(0);
+        for t in (0..60_000).step_by(100) {
+            assert_eq!(f.quiet(t, false), Verdict::Fine);
+        }
+        assert_eq!(f.quiet(62_000, true), Verdict::Fine);
+        assert_eq!(f.quiet(63_001, true), Verdict::Nudge);
+        // Nothing drawn between nudges starts it over.
+        assert_eq!(f.quiet(64_000, false), Verdict::Fine);
+        assert_eq!(f.quiet(66_000, true), Verdict::Fine);
+        assert_eq!(f.quiet(67_001, true), Verdict::Nudge);
+    }
+
+    #[test]
+    fn a_first_frame_after_a_nudge_is_fine() {
+        let mut f = FirstFrame::new(0);
+        assert_eq!(f.quiet(3001, true), Verdict::Nudge);
+        f.frame();
+        for t in (3100..60_000).step_by(500) {
+            assert_eq!(f.quiet(t, true), Verdict::Fine);
+        }
+    }
+
+    #[test]
+    fn the_end_of_the_wait_is_no_picture_and_no_first_frame_takes_the_next_rung() {
+        let (s, rx) = Start::failing_after(None);
+        assert!(!s.pictured() && !s.given());
+        // Before the wait ends: a refusal at the start.
+        s.no_first_frame("no first picture");
+        assert_eq!(*rx.borrow(), Begun::Refused("no first picture".into()));
+
+        let (s, rx) = Start::failing_after(None);
+        s.stop_waiting();
+        assert_eq!(*rx.borrow(), Begun::Started);
+        assert!(!s.pictured(), "a still screen's start is no picture");
+        s.fed();
+        assert!(s.given());
+        s.no_first_frame("no first picture");
+        assert_eq!(*rx.borrow(), Begun::Broke("no first picture".into()));
+
+        let (s, rx) = Start::failing_after(None);
+        s.keyframe();
+        assert!(s.pictured());
+        s.no_first_frame("too late");
+        assert_eq!(
+            *rx.borrow(),
+            Begun::Started,
+            "a rung that made its picture is not broken by it"
+        );
+        assert!(
+            Start::started().0.pictured(),
+            "a capture built again mid-show had its picture"
+        );
+    }
+
+    #[test]
+    fn parameter_sets_are_no_picture() {
+        use luch_proto::session::{AV1, AVC, HEVC};
+        // H.264: SPS and PPS alone; with an IDR slice; a P slice.
+        let sps_pps = [0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x68, 0xce];
+        assert!(!has_picture(AVC, &sps_pps));
+        let mut idr = sps_pps.to_vec();
+        idr.extend_from_slice(&[0, 0, 1, 0x65, 0x88]);
+        assert!(has_picture(AVC, &idr));
+        assert!(has_picture(AVC, &[0, 0, 0, 1, 0x41, 0x9a]));
+        // HEVC: VPS, SPS, PPS (32, 33, 34) alone; with an IDR_W_RADL (19).
+        let params = [
+            0, 0, 0, 1, 0x40, 1, 0, 0, 0, 1, 0x42, 1, 0, 0, 0, 1, 0x44, 1,
+        ];
+        assert!(!has_picture(HEVC, &params));
+        let mut key = params.to_vec();
+        key.extend_from_slice(&[0, 0, 0, 1, 0x26, 1, 0xaf]);
+        assert!(has_picture(HEVC, &key));
+        // AV1: a temporal delimiter and a sequence header alone; then a frame OBU (6).
+        let seq = [0x12, 0x00, 0x0a, 0x02, 0xaa, 0xbb];
+        assert!(!has_picture(AV1, &seq));
+        let mut frame = seq.to_vec();
+        frame.extend_from_slice(&[0x32, 0x03, 1, 2, 3]);
+        assert!(has_picture(AV1, &frame));
+        // A frame header (3) with its tile group (4) is a picture too; an OBU without a size runs to the end.
+        assert!(has_picture(
+            AV1,
+            &[0x12, 0x00, 0x1a, 0x01, 0x00, 0x20, 0xff]
+        ));
+        assert!(!has_picture(AV1, &[0x12, 0x00, 0x08, 0xaa]));
+        assert!(!has_picture(AVC, &[]));
     }
 }
