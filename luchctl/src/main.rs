@@ -411,20 +411,21 @@ async fn show_on(
     // On an X11 desktop that luchd records itself there is no dialog: which window, or which of several monitors, is
     // asked here (without a terminal luchd takes the primary monitor, or the window clicked).
     let named;
-    let source = match p
-        .screens()
-        .await
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-    {
-        Some(v) => match screens::to_ask(&v, source) {
+    let source = match source {
+        "window" | "monitor" => match p
+            .screens()
+            .await
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .and_then(|v| screens::to_ask(&v, source))
+        {
             Some(all) => {
-                named = screens::ask(&all, source == "window");
+                named = screens::ask(&all, source == "window")?;
                 named.as_deref().unwrap_or(source)
             }
             None => source,
         },
-        None => source,
+        _ => source,
     };
     p.mirror(id, source).await.map_err(&e)?;
     let started = tokio::time::Instant::now();

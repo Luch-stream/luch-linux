@@ -44,10 +44,13 @@ says how `luchd` does it and why.
 - **XTest on X11.** An X11 desktop has no RemoteDesktop portal (Cinnamon, MATE, Xfce, i3; LUCH-44), and luchd
   records its picture from the X server itself (`x11.rs`, docs/dbus.md `Screens`). Its input goes in through the
   same X server's XTest extension: the pointer at absolute positions of the shown monitor or window (a window is looked
-  up as it moves, so a point lands on it wherever it is), the buttons (left 1, middle 2, right 3, back 8, forward 9),
+  up as it moves and is resized, and the bars around it worked out from its size now, so a point lands where the
+  picture shows it), the buttons (left 1, middle 2, right 3, back 8, forward 9),
   the wheel as buttons 4 to 7 (a smooth scroll a notch per 15 px), and keys as X keycodes (evdev + 8, what the
   evdev and libinput X drivers and Xvfb use; the X server applies the layout, as it does for a real keyboard, so no
-  keysym is looked up). It needs no permission and no udev rule, and on X11 it comes before uinput for these; uinput
+  keysym is looked up; a key above evdev 247, which has no X keycode, goes to uinput where it may). Its connection
+  lives on a thread of its own, so an X server that is grabbed or slow never holds luchd's runtime. It needs no
+  permission and no udev rule, and on X11 it comes before uinput for these; uinput
   still makes the gamepads and the stylus where it may. A touch is the pointer there (no touch screen device). The
   fast mode on X11 uses it too, for the biggest monitor (what luch-kms shows). `LUCH_INPUT=uinput` or `portal`
   leaves XTest out.

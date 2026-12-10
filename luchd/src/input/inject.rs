@@ -85,15 +85,17 @@ impl Injector {
         self.xtest = xtest;
     }
 
+    /// Waits until XTest did what it was given (the tests look right after).
+    #[cfg(test)]
+    pub fn xtest_sync(&self) {
+        if let Some(x) = &self.xtest {
+            x.sync();
+        }
+    }
+
     /// The portal has no pointer here and XTest moves it.
     fn by_xtest(&self) -> bool {
         self.xtest.is_some() && !self.has(DeviceType::POINTER)
-    }
-
-    fn xtest_did(r: Result<(), String>) {
-        if let Err(e) = r {
-            eprintln!("[luchd] input: XTest: {e}");
-        }
     }
 
     fn has(&self, d: DeviceType) -> bool {
@@ -239,7 +241,7 @@ impl Injector {
                     p.rd.notify_pointer_motion(&p.session, dx, dy, Default::default())
                         .await?;
                 } else if let Some(x) = self.xtest.as_ref() {
-                    Self::xtest_did(x.move_by(dx, dy));
+                    x.move_by(dx, dy);
                 } else if self.uinput {
                     Self::emit(
                         &mut self.kbd_mouse,
@@ -265,8 +267,8 @@ impl Injector {
                         NotifyPointerAxisOptions::default().set_finish(finish),
                     )
                     .await?;
-                } else if let Some(x) = self.xtest.as_mut() {
-                    Self::xtest_did(x.scroll(dx, dy));
+                } else if let Some(x) = self.xtest.as_ref() {
+                    x.scroll(dx, dy);
                 } else if self.uinput {
                     // 120 per notch of PX_PER_NOTCH pixels; the wheel's own axis counts up for "up".
                     let hi = |px: f64| (px / super::state::PX_PER_NOTCH * 120.0).round() as i32;
@@ -304,7 +306,7 @@ impl Injector {
                     }
                 } else if let Some(x) = self.xtest.as_ref() {
                     // Up and right are positive here; the portal's and uinput's vertical axis counts down.
-                    Self::xtest_did(x.notches(-vertical, horizontal));
+                    x.notches(-vertical, horizontal);
                 } else if self.uinput {
                     Self::emit(
                         &mut self.kbd_mouse,
@@ -331,8 +333,13 @@ impl Injector {
                         Default::default(),
                     )
                     .await?;
-                } else if let Some(x) = self.xtest.as_ref() {
-                    Self::xtest_did(x.key(code, down));
+                } else if let Some(x) = self
+                    .xtest
+                    .as_ref()
+                    // A key X has no keycode for goes to uinput where it may.
+                    .filter(|_| crate::x11::x_keycode(code).is_some() || !self.uinput)
+                {
+                    x.key(code, down);
                 } else if self.uinput {
                     Self::emit(
                         &mut self.kbd_mouse,
@@ -366,8 +373,8 @@ impl Injector {
             p.rd.notify_pointer_motion_absolute(&p.session, p.node, sx, sy, Default::default())
                 .await?;
         } else if let Some(xt) = self.xtest.as_ref() {
-            let (fx, fy) = self.geo.area_fraction(x, y);
-            Self::xtest_did(xt.move_to(fx, fy));
+            // XTest works out the bars itself, from what is shown now (a window may have been resized).
+            xt.pointer(x, y);
         }
         // uinput has no absolute pointer here: a mouse on the receiver is captured and moves relatively.
         Ok(())
@@ -382,7 +389,7 @@ impl Injector {
             p.rd.notify_pointer_button(&p.session, code as i32, state(down), Default::default())
                 .await?;
         } else if let Some(x) = self.xtest.as_ref() {
-            Self::xtest_did(x.button(code, down));
+            x.button(code, down);
         } else if self.uinput {
             Self::emit(
                 &mut self.kbd_mouse,

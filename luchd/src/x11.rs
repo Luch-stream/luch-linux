@@ -88,15 +88,38 @@ pub fn route(force: Option<&str>, x11: bool, picked: bool, screencast: bool) -> 
     }
 }
 
-/// Whether luchd runs in an X11 session with a display to open (mirror::x11_session, and DISPLAY set).
+/// Whether luchd runs in an X11 session with a display to open (mirror::x11_session, and DISPLAY set). A user unit
+/// of a Wayland session may have XWayland's DISPLAY and neither WAYLAND_DISPLAY nor XDG_SESSION_TYPE: a compositor's
+/// socket in XDG_RUNTIME_DIR then says Wayland, unless XDG_SESSION_TYPE says x11.
 pub fn session() -> bool {
     let var = |n: &str| std::env::var(n).unwrap_or_default();
-    !var("DISPLAY").is_empty()
-        && crate::mirror::x11_session(
-            &var("XDG_SESSION_TYPE"),
-            &var("WAYLAND_DISPLAY"),
-            &var("DISPLAY"),
-        )
+    let wayland_socket = std::fs::read_dir(var("XDG_RUNTIME_DIR"))
+        .map(|d| {
+            d.flatten().any(|e| {
+                let n = e.file_name();
+                let n = n.to_string_lossy();
+                n.starts_with("wayland-") && !n.ends_with(".lock")
+            })
+        })
+        .unwrap_or(false);
+    x11_here(
+        &var("XDG_SESSION_TYPE"),
+        &var("WAYLAND_DISPLAY"),
+        &var("DISPLAY"),
+        wayland_socket,
+    )
+}
+
+/// `session` from its parts.
+pub fn x11_here(
+    session_type: &str,
+    wayland_display: &str,
+    display: &str,
+    wayland_socket: bool,
+) -> bool {
+    !display.is_empty()
+        && crate::mirror::x11_session(session_type, wayland_display, display)
+        && (session_type == "x11" || !wayland_socket)
 }
 
 /// LUCH_CAPTURE, when set.
@@ -105,8 +128,21 @@ pub fn forced() -> Option<String> {
 }
 
 /// Whether the desktop's xdg-desktop-portal has the ScreenCast interface (its `version` answers). Cinnamon's, MATE's
-/// and Xfce's (xdg-desktop-portal-xapp, -gtk) have none. Not knowing in 5 s counts as none.
+/// and Xfce's (xdg-desktop-portal-xapp, -gtk) have none. Not knowing in 5 s counts as none. Kept for a minute:
+/// `Sources`, `Screens` and every show ask.
 pub async fn portal_screencast() -> bool {
+    static KEPT: std::sync::Mutex<Option<(Instant, bool)>> = std::sync::Mutex::new(None);
+    if let Some((at, has)) = *KEPT.lock().unwrap() {
+        if at.elapsed() < Duration::from_secs(60) {
+            return has;
+        }
+    }
+    let has = ask_portal_screencast().await;
+    *KEPT.lock().unwrap() = Some((Instant::now(), has));
+    has
+}
+
+async fn ask_portal_screencast() -> bool {
     let ask = async {
         let conn = zbus::Connection::session().await.ok()?;
         let p = zbus::Proxy::new(
@@ -478,13 +514,31 @@ impl Display {
                 return Err(crate::mirror::PORTAL_STOPPED.into());
             }
             if Instant::now() > until {
-                return Err(crate::mirror::PORTAL_UNANSWERED.into());
+                return Err(NOT_CLICKED.into());
             }
             match self.conn.poll_for_event().map_err(xerr)? {
-                Some(Event::ButtonPress(e)) if e.detail == 1 => return Ok(e.child),
-                Some(Event::ButtonPress(_)) => return Err(crate::mirror::PORTAL_CANCELLED.into()),
+                Some(Event::ButtonPress(e)) => {
+                    // Its release too, as xwininfo waits for it: else it would go to the window clicked.
+                    self.await_release(until);
+                    return if e.detail == 1 {
+                        Ok(e.child)
+                    } else {
+                        Err(crate::mirror::PORTAL_CANCELLED.into())
+                    };
+                }
                 Some(_) => {}
                 None => std::thread::sleep(Duration::from_millis(30)),
+            }
+        }
+    }
+
+    fn await_release(&self, until: Instant) {
+        let until = until.min(Instant::now() + Duration::from_secs(2));
+        while Instant::now() < until {
+            match self.conn.poll_for_event() {
+                Ok(Some(Event::ButtonRelease(_))) | Err(_) => return,
+                Ok(Some(_)) => {}
+                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
             }
         }
     }
@@ -599,6 +653,9 @@ pub fn quiet_xlib_errors() {
     });
 }
 
+/// Nobody clicked a window in `PORTAL_WAIT`.
+pub const NOT_CLICKED: &str = "no window was clicked to show (nobody answered in time)";
+
 /// The words a show ends with when its window is closed.
 pub const WINDOW_GONE: &str = "the shared window was closed";
 
@@ -610,15 +667,33 @@ pub fn watch(id: u32, pipeline: &gstreamer::Pipeline) {
     let _ = std::thread::Builder::new()
         .name("luch-x11-watch".into())
         .spawn(move || {
-            let Ok(d) = Display::open() else {
-                return;
+            let d = match Display::open() {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("[luchd] the shown window is not watched: {e}");
+                    return;
+                }
             };
+            let mut shown = true;
             loop {
                 std::thread::sleep(Duration::from_millis(300));
                 let Some(p) = weak.upgrade() else {
                     return;
                 };
                 if d.window_exists(id) {
+                    // Minimized or on another workspace: its last picture stays until it is back.
+                    let now = d.window_area(id).is_some();
+                    if now != shown {
+                        shown = now;
+                        eprintln!(
+                            "[luchd] the shown window 0x{id:x} {}",
+                            if now {
+                                "is back"
+                            } else {
+                                "is hidden: its last picture stays"
+                            }
+                        );
+                    }
                     continue;
                 }
                 let src = p.by_name("x11src");
@@ -637,26 +712,118 @@ pub fn watch(id: u32, pipeline: &gstreamer::Pipeline) {
 }
 
 /// The receiver's input put on the X server by XTest: the pointer at absolute positions of the shown monitor or
-/// window (a window is looked up as it moves), buttons, the wheel and keys (evdev codes; X keycodes are 8 more).
+/// window (a window is looked up as it moves and is resized), buttons, the wheel and keys (evdev codes; X keycodes are
+/// 8 more). Its X connection lives on a thread of its own: an X server that is grabbed or slow never holds the
+/// runtime, and events keep their order.
 pub struct XTest {
+    tx: std::sync::mpsc::Sender<Do>,
+}
+
+/// What the XTest thread does.
+enum Do {
+    /// The pointer to fractions of the picture.
+    Pointer(f64, f64),
+    MoveBy(f64, f64),
+    Button(u16, bool),
+    Notches(i32, i32),
+    Scroll(f64, f64),
+    Key(u16, bool),
+    /// Answered once everything before it was done (the tests look right after).
+    #[cfg_attr(not(test), allow(dead_code))]
+    Sync(std::sync::mpsc::Sender<()>),
+}
+
+/// The XTest thread's side: its connection, what is shown, the picture's size and the wheel's rest.
+struct Injecting {
     d: Display,
     what: Grabbed,
-    /// The smooth wheel's pixels not yet a notch (button 4-7 clicks).
+    picture: (u32, u32),
     wheel: (f64, f64),
 }
 
 impl XTest {
-    /// XTest on DISPLAY for `what`; None without the extension.
-    pub fn open(what: Grabbed) -> Option<XTest> {
-        let d = Display::open().ok()?;
-        d.conn.xtest_get_version(2, 2).ok()?.reply().ok()?;
-        Some(XTest {
-            d,
-            what,
-            wheel: (0.0, 0.0),
-        })
+    /// XTest on DISPLAY for `what`, shown in a picture of `picture` pixels; None without the extension. Blocking for
+    /// as long as the X server takes to answer: run it off the runtime.
+    pub fn open(what: Grabbed, picture: (u32, u32)) -> Option<XTest> {
+        let (tx, rx) = std::sync::mpsc::channel::<Do>();
+        let (ok_tx, ok_rx) = std::sync::mpsc::channel::<bool>();
+        std::thread::Builder::new()
+            .name("luch-xtest".into())
+            .spawn(move || {
+                let opened = Display::open().ok().filter(|d| {
+                    d.conn
+                        .xtest_get_version(2, 2)
+                        .ok()
+                        .and_then(|c| c.reply().ok())
+                        .is_some()
+                });
+                let _ = ok_tx.send(opened.is_some());
+                let Some(d) = opened else {
+                    return;
+                };
+                let mut i = Injecting {
+                    d,
+                    what,
+                    picture,
+                    wheel: (0.0, 0.0),
+                };
+                while let Ok(job) = rx.recv() {
+                    if let Err(e) = i.run(job) {
+                        eprintln!("[luchd] input: XTest: {e}");
+                    }
+                }
+            })
+            .ok()?;
+        ok_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap_or(false)
+            .then_some(XTest { tx })
     }
 
+    fn send(&self, job: Do) {
+        let _ = self.tx.send(job);
+    }
+
+    /// The pointer to (`fx`, `fy`), fractions of the picture (its bars, if any, held to the edge of what is shown).
+    pub fn pointer(&self, fx: f64, fy: f64) {
+        self.send(Do::Pointer(fx, fy));
+    }
+
+    /// The pointer moved by (`dx`, `dy`) pixels.
+    pub fn move_by(&self, dx: f64, dy: f64) {
+        self.send(Do::MoveBy(dx, dy));
+    }
+
+    /// An evdev button (BTN_LEFT…) down or up; one X has no number for is left.
+    pub fn button(&self, code: u16, down: bool) {
+        self.send(Do::Button(code, down));
+    }
+
+    /// Whole notches of the wheel (up and right are positive).
+    pub fn notches(&self, vertical: i32, horizontal: i32) {
+        self.send(Do::Notches(vertical, horizontal));
+    }
+
+    /// A smooth scroll of (`dx`, `dy`) pixels (down and right positive): a notch per PX_PER_NOTCH.
+    pub fn scroll(&self, dx: f64, dy: f64) {
+        self.send(Do::Scroll(dx, dy));
+    }
+
+    /// An evdev key down or up (one with an X keycode: `x_keycode`).
+    pub fn key(&self, code: u16, down: bool) {
+        self.send(Do::Key(code, down));
+    }
+
+    /// Waits until everything sent before was done (at most 2 s).
+    #[cfg(test)]
+    pub fn sync(&self) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.send(Do::Sync(tx));
+        let _ = rx.recv_timeout(Duration::from_secs(2));
+    }
+}
+
+impl Injecting {
     /// Where the shown area is on the root window now.
     fn area(&self) -> Option<(i32, i32, u32, u32)> {
         match self.what {
@@ -670,45 +837,7 @@ impl XTest {
             .conn
             .xtest_fake_input(kind, detail, x11rb::CURRENT_TIME, self.d.root, x, y, 0)
             .map_err(xerr)?;
-        // A round trip: the server has acted on it before the next event (or another client's look) comes.
-        self.d
-            .conn
-            .get_input_focus()
-            .map_err(xerr)?
-            .reply()
-            .map_err(xerr)?;
-        Ok(())
-    }
-
-    /// The pointer to (`fx`, `fy`), fractions of the shown area.
-    pub fn move_to(&self, fx: f64, fy: f64) -> Result<(), String> {
-        let Some(p) = self.area().map(|a| area_point(a, fx, fy)) else {
-            return Ok(());
-        };
-        self.fake(xproto::MOTION_NOTIFY_EVENT, 0, p.0 as i16, p.1 as i16)
-    }
-
-    /// The pointer moved by (`dx`, `dy`) pixels.
-    pub fn move_by(&self, dx: f64, dy: f64) -> Result<(), String> {
-        self.fake(
-            xproto::MOTION_NOTIFY_EVENT,
-            1,
-            dx.round() as i16,
-            dy.round() as i16,
-        )
-    }
-
-    /// An evdev button (BTN_LEFT…) down or up; one X has no number for is left.
-    pub fn button(&self, code: u16, down: bool) -> Result<(), String> {
-        let Some(b) = x_button(code) else {
-            return Ok(());
-        };
-        let kind = if down {
-            xproto::BUTTON_PRESS_EVENT
-        } else {
-            xproto::BUTTON_RELEASE_EVENT
-        };
-        self.fake(kind, b, 0, 0)
+        self.d.conn.flush().map_err(xerr)
     }
 
     fn click(&self, b: u8, times: u32) -> Result<(), String> {
@@ -719,37 +848,84 @@ impl XTest {
         Ok(())
     }
 
-    /// Whole notches of the wheel (up and right are positive).
-    pub fn notches(&self, vertical: i32, horizontal: i32) -> Result<(), String> {
+    fn notches(&self, vertical: i32, horizontal: i32) -> Result<(), String> {
         let (v, h) = wheel_buttons(vertical, horizontal);
-        if let Some((b, n)) = v {
-            self.click(b, n)?;
-        }
-        if let Some((b, n)) = h {
+        for (b, n) in [v, h].into_iter().flatten() {
             self.click(b, n)?;
         }
         Ok(())
     }
 
-    /// A smooth scroll of (`dx`, `dy`) pixels (down and right positive): a notch per PX_PER_NOTCH.
-    pub fn scroll(&mut self, dx: f64, dy: f64) -> Result<(), String> {
-        let (n, rest) = scroll_notches(self.wheel, dx, dy, crate::input::state::PX_PER_NOTCH);
-        self.wheel = rest;
-        self.notches(-n.1, n.0)
+    fn run(&mut self, job: Do) -> Result<(), String> {
+        use xproto::{
+            BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, KEY_PRESS_EVENT, KEY_RELEASE_EVENT,
+            MOTION_NOTIFY_EVENT,
+        };
+        match job {
+            Do::Pointer(fx, fy) => {
+                if let Some(p) = self.area().map(|a| picture_point(a, self.picture, fx, fy)) {
+                    self.fake(MOTION_NOTIFY_EVENT, 0, p.0 as i16, p.1 as i16)?;
+                }
+            }
+            Do::MoveBy(dx, dy) => {
+                self.fake(MOTION_NOTIFY_EVENT, 1, dx.round() as i16, dy.round() as i16)?
+            }
+            Do::Button(code, down) => {
+                if let Some(b) = x_button(code) {
+                    let kind = if down {
+                        BUTTON_PRESS_EVENT
+                    } else {
+                        BUTTON_RELEASE_EVENT
+                    };
+                    self.fake(kind, b, 0, 0)?;
+                }
+            }
+            Do::Notches(v, h) => self.notches(v, h)?,
+            Do::Scroll(dx, dy) => {
+                let (n, rest) =
+                    scroll_notches(self.wheel, dx, dy, crate::input::state::PX_PER_NOTCH);
+                self.wheel = rest;
+                self.notches(-n.1, n.0)?;
+            }
+            Do::Key(code, down) => {
+                if let Some(k) = x_keycode(code) {
+                    let kind = if down {
+                        KEY_PRESS_EVENT
+                    } else {
+                        KEY_RELEASE_EVENT
+                    };
+                    self.fake(kind, k, 0, 0)?;
+                }
+            }
+            Do::Sync(done) => {
+                // A round trip: the server has acted on everything before it.
+                self.d
+                    .conn
+                    .get_input_focus()
+                    .map_err(xerr)?
+                    .reply()
+                    .map_err(xerr)?;
+                let _ = done.send(());
+            }
+        }
+        Ok(())
     }
+}
 
-    /// An evdev key down or up.
-    pub fn key(&self, code: u16, down: bool) -> Result<(), String> {
-        let Some(k) = x_keycode(code) else {
-            return Ok(());
-        };
-        let kind = if down {
-            xproto::KEY_PRESS_EVENT
-        } else {
-            xproto::KEY_RELEASE_EVENT
-        };
-        self.fake(kind, k, 0, 0)
-    }
+/// A point of the picture (`fx`, `fy`, fractions of a picture of `picture` pixels) on the root window, for an area
+/// (x, y, w, h) shown in it at its own shape with bars around it, as the capture fits it now (a window resized
+/// mid-show has other bars than at the start). A point on a bar is held to the area's edge.
+pub fn picture_point(
+    area: (i32, i32, u32, u32),
+    picture: (u32, u32),
+    fx: f64,
+    fy: f64,
+) -> (i32, i32) {
+    let (_, _, w, h) = area;
+    let (ax, ay) = crate::input::map::Geometry::alone(w as f64, h as f64)
+        .fitted(picture, (w, h))
+        .area_fraction(fx, fy);
+    area_point(area, ax, ay)
 }
 
 /// A point of an area (x, y, w, h) at fractions (`fx`, `fy`), its last pixel at 1.
@@ -891,6 +1067,19 @@ mod tests {
     }
 
     #[test]
+    fn xwayland_is_no_x11_session() {
+        assert!(x11_here("x11", "", ":0", false));
+        // Cinnamon's user unit: only DISPLAY.
+        assert!(x11_here("", "", ":0", false));
+        // A Wayland session's unit with XWayland's DISPLAY and nothing else: the compositor's socket says it.
+        assert!(!x11_here("", "", ":0", true));
+        assert!(x11_here("x11", "", ":0", true), "said outright");
+        assert!(!x11_here("wayland", "", ":0", false));
+        assert!(!x11_here("", "wayland-0", ":0", false));
+        assert!(!x11_here("x11", "", "", false), "no display to open");
+    }
+
+    #[test]
     fn the_monitor_shown_is_the_named_one_else_the_primary() {
         let m = |name: &str, x: i32, primary: bool| Monitor {
             name: name.into(),
@@ -947,6 +1136,29 @@ mod tests {
         assert_eq!(area_point(a, 1.0, 1.0), (3199, 819));
         assert_eq!(area_point(a, 0.5, 0.5), (2560, 460));
         assert_eq!(area_point(a, 7.0, -1.0), (3199, 100), "held to the area");
+        // A 1000x1000 window in a 1920x1080 picture: 1080 wide in the middle, bars of 420 on each side; resized to
+        // 2000x500 it is 1920x480 with bars above and below.
+        assert_eq!(
+            picture_point((100, 50, 1000, 1000), (1920, 1080), 0.5, 0.5),
+            (600, 550)
+        );
+        assert_eq!(
+            picture_point((100, 50, 1000, 1000), (1920, 1080), 0.0, 0.0),
+            (100, 50),
+            "a bar"
+        );
+        assert_eq!(
+            picture_point((100, 50, 1000, 1000), (1920, 1080), 1500.0 / 1920.0, 1.0),
+            (1099, 1049)
+        );
+        assert_eq!(
+            picture_point((0, 0, 2000, 500), (1920, 1080), 0.5, 0.5),
+            (1000, 250)
+        );
+        assert_eq!(
+            picture_point((0, 0, 2000, 500), (1920, 1080), 0.25, 300.0 / 1080.0),
+            (500, 0)
+        );
         assert_eq!(x_button(0x110), Some(1));
         assert_eq!(x_button(0x111), Some(3));
         assert_eq!(x_button(0x112), Some(2));

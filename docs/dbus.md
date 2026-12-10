@@ -336,8 +336,10 @@ the primary one; `window` shows the window named, else the one the person clicks
 a right click cancels; `Stats` says `"waiting_for"` meanwhile). A window that is closed ends the show (`MirrorFailed`
 says so); one minimized keeps its last picture. Where the portal has ScreenCast (GNOME, KDE on Xorg) it is asked
 first, and the X server is the way when it refuses or fails (not when the person cancels its dialog). A named
-monitor or window always goes the X server's way. `virtual` is refused there (no second screen). The receiver's
-input goes in by XTest (docs/input.md). `LUCH_CAPTURE=x11` or `portal` decides it by hand. Needs `ximagesrc`
+monitor or window always goes the X server's way, and is refused in words where luchd does not record the X server
+(Wayland, `LUCH_CAPTURE=portal`). A Wayland session whose user unit only has XWayland's `DISPLAY` is told by the
+compositor's socket in `XDG_RUNTIME_DIR` and is not taken for X11. `virtual` is refused there (no second screen). The
+receiver's input goes in by XTest (docs/input.md). `LUCH_CAPTURE=x11` or `portal` decides it by hand. Needs `ximagesrc`
 (gstreamer1.0-plugins-good).
 
 The codec is the most compact one this GPU encodes on that path and the receiver decodes in hardware

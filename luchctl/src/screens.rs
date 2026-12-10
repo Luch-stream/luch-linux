@@ -89,12 +89,13 @@ pub fn print(v: &Value) -> String {
     out
 }
 
-/// Asks on the terminal which one of `all`; None without a terminal (luchd then takes the primary monitor, or the
-/// window the person clicks) or without an answer.
-pub fn ask(all: &[(String, String)], window: bool) -> Option<String> {
+/// Asks on the terminal which one of `all`: Ok(None) without a terminal (luchd then takes the primary monitor, or
+/// the window the person clicks), an error when no answer picks one (an empty line, the end of input).
+pub fn ask(all: &[(String, String)], window: bool) -> Result<Option<String>, String> {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
-        return None;
+        return Ok(None);
     }
+    let none = || "nothing was chosen to show".to_string();
     let what = if window {
         "Which window?"
     } else {
@@ -105,12 +106,12 @@ pub fn ask(all: &[(String, String)], window: bool) -> Option<String> {
     loop {
         print!("number or name: ");
         let _ = std::io::stdout().flush();
-        let line = lines.next()?.ok()?;
+        let line = lines.next().and_then(|l| l.ok()).ok_or_else(none)?;
         if line.trim().is_empty() {
-            return None;
+            return Err(none());
         }
         if let Some(source) = crate::choice::pick(&line, all, None) {
-            return Some(source);
+            return Ok(Some(source));
         }
         println!("no such {}", if window { "window" } else { "monitor" });
     }

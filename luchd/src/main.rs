@@ -5467,7 +5467,7 @@ async fn start_cast_mirror(
     if !audio_only && codecs.is_empty() {
         if let Some(m) = mirror::capture_missing(
             !kms,
-            if x11::session() {
+            if x11::route_here(false).await == x11::Route::X11 {
                 "ximagesrc"
             } else {
                 "pipewiresrc"

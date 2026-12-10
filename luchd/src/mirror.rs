@@ -373,12 +373,19 @@ pub fn expected_end(e: &str) -> bool {
         || e.contains(SCREEN_GONE)
         || e.starts_with(crate::x11::WINDOW_GONE)
         || e.starts_with(X11_NO_VIRTUAL)
+        || e.starts_with(PICK_NOT_HERE)
 }
 
 /// Of those, the ends that need no words at all where a show's failure is told only when it is one (a cancelled
 /// dialog, the receiver's own stop, the screen off).
 pub fn quiet_end(e: &str) -> bool {
-    [PORTAL_CANCELLED, PORTAL_STOPPED, PORTAL_UNANSWERED].contains(&e)
+    [
+        PORTAL_CANCELLED,
+        PORTAL_STOPPED,
+        PORTAL_UNANSWERED,
+        crate::x11::NOT_CLICKED,
+    ]
+    .contains(&e)
         || e.starts_with(RECEIVER_ENDED)
         || e.contains(SCREEN_OFF)
 }
@@ -2447,6 +2454,15 @@ async fn capture(
         if source == SourceType::VIRTUAL {
             return Err(X11_NO_VIRTUAL.to_string());
         }
+        // After the portal: its element was what was checked before the show.
+        if gst::ElementFactory::find("ximagesrc").is_none() {
+            return Err(missing_words(
+                Missing::Plugin("ximagesrc"),
+                family(),
+                None,
+                false,
+            ));
+        }
         crate::x11::grab_async(source == SourceType::WINDOW, pick, cancel)
             .await
             .map(Capture::X11)
@@ -2465,6 +2481,11 @@ async fn capture(
     }
     portal_capture(source, with_input, cancel).await
 }
+
+/// A source naming its monitor or window where the portal's dialog picks.
+const PICK_NOT_HERE: &str = "a monitor or window is named only where luchd records the X server itself (an X11 \
+     desktop without the ScreenCast portal): here the desktop's screen-sharing dialog picks; show `monitor` or \
+     `window`";
 
 /// The X11 path makes no second screen.
 const X11_NO_VIRTUAL: &str =
@@ -4925,6 +4946,10 @@ pub async fn run(
     if route == crate::x11::Route::X11 && t.source == SourceType::VIRTUAL {
         return Err(End::Outcome(X11_NO_VIRTUAL.into()));
     }
+    // A monitor or window named is the X server's: elsewhere the portal's dialog picks, and would pick another.
+    if t.pick.is_some() && route != crate::x11::Route::X11 && screen {
+        return Err(End::Outcome(PICK_NOT_HERE.into()));
+    }
     let virtual_setup = if virtual_source {
         Some(VIRTUAL_SETUP.lock().await)
     } else {
@@ -5510,7 +5535,8 @@ pub async fn run(
                     };
                 let xtest = match x11_input {
                     Some((what, _)) => {
-                        tokio::task::spawn_blocking(move || crate::x11::XTest::open(what))
+                        let picture = (size.width, size.height);
+                        tokio::task::spawn_blocking(move || crate::x11::XTest::open(what, picture))
                             .await
                             .ok()
                             .flatten()
@@ -9441,23 +9467,49 @@ mod x11_show {
         xdotool(&["windowmove", &id.to_string(), "700", "400"]);
         let pic = show.picture_after(1500).await;
         assert!(red(at(&pic, 320, 180)), "moved: {:?}", at(&pic, 320, 180));
+        // Narrower than 16:9: bars left and right, red at the top of the middle.
+        xdotool(&["windowsize", &id.to_string(), "300", "300"]);
+        let pic = show.picture_after(1500).await;
+        assert!(red(at(&pic, 320, 10)), "narrow: {:?}", at(&pic, 320, 10));
+        let bar = at(&pic, 20, 180);
+        assert!(bar.0 < 40 && bar.2 < 40, "a bar at the side: {bar:?}");
+        // Wider than 16:9: bars above and below now, the picture follows the window's new size.
         xdotool(&["windowsize", &id.to_string(), "500", "200"]);
         let pic = show.picture_after(1500).await;
         assert!(red(at(&pic, 320, 180)), "resized: {:?}", at(&pic, 320, 180));
-
-        // XTest: the middle of the picture is the middle of the window.
-        let xt = XTest::open(Grabbed::Window(id)).expect("XTest");
-        xt.move_to(0.5, 0.5).unwrap();
+        let bar = at(&pic, 320, 10);
+        assert!(bar.0 < 40 && bar.2 < 40, "a bar above: {bar:?}");
+        // XTest: a point of the picture lands where the picture shows it, with the bars as they are now.
+        let xt = XTest::open(Grabbed::Window(id), (640, 360)).expect("XTest");
         let d = Display::open().unwrap();
-        let (x, y, w, h) = d.window_area(id).unwrap();
-        let ptr = {
+        let pointer_at = |fx: f64, fy: f64| {
+            xt.pointer(fx, fy);
+            xt.sync();
             use x11rb::protocol::xproto::ConnectionExt as _;
-            d.conn.query_pointer(d.root).unwrap().reply().unwrap()
+            let p = d.conn.query_pointer(d.root).unwrap().reply().unwrap();
+            (p.root_x as i32, p.root_y as i32)
         };
-        assert_eq!(
-            (ptr.root_x as i32, ptr.root_y as i32),
-            crate::x11::area_point((x, y, w, h), 0.5, 0.5)
+        let area = d.window_area(id).unwrap();
+        // xterm keeps to whole characters: about 500x200, wider than 16:9.
+        assert!(area.2 * 9 > area.3 * 16, "{area:?}");
+        let got = pointer_at(0.25, 0.3);
+        assert_eq!(got, crate::x11::picture_point(area, (640, 360), 0.25, 0.3));
+        assert!(
+            got.1 > area.1 && got.1 < area.1 + 100,
+            "below the bar: {got:?} in {area:?}"
         );
+        // Narrower: bars left and right again.
+        xdotool(&["windowsize", &id.to_string(), "200", "300"]);
+        let pic = show.picture_after(1500).await;
+        assert!(red(at(&pic, 320, 10)), "shrunk: {:?}", at(&pic, 320, 10));
+        let bar = at(&pic, 20, 180);
+        assert!(bar.0 < 40 && bar.2 < 40, "a bar at the side: {bar:?}");
+        let area = d.window_area(id).unwrap();
+        assert_eq!(
+            pointer_at(0.5, 0.5),
+            crate::x11::picture_point(area, (640, 360), 0.5, 0.5)
+        );
+        drop(xt);
 
         // Closed: the show ends, said as an outcome (nobody's failure).
         let _ = xterm.kill();
@@ -9519,12 +9571,13 @@ mod x11_show {
         let geo = Geometry::alone(screen.w as f64, screen.h as f64)
             .fitted((1920, 1080), (screen.w, screen.h));
         let mut inj = Injector::new(None, false, geo);
-        inj.set_xtest(XTest::open(what));
+        inj.set_xtest(XTest::open(what, (1920, 1080)));
         assert_eq!(inj.accepts(), vec!["touch", "pointer", "keyboard"]);
         assert_eq!(crate::input::Cannot::of("auto", None, true, false), None);
         // The window's middle (1000, 600) in the picture: 1728 wide, 96 from the left.
         let (px, py) = ((96.0 + 1000.0 * 1.35) / 1920.0, 600.0 * 1.35 / 1080.0);
         inj.inject(Event::PointerAbs { x: px, y: py }).await;
+        inj.xtest_sync();
         let ptr = d.conn.query_pointer(d.root).unwrap().reply().unwrap();
         assert!(
             (ptr.root_x as i32 - 1000).abs() <= 1 && (ptr.root_y as i32 - 600).abs() <= 1,
