@@ -5390,6 +5390,7 @@ async fn convert_media(
         return Ok(None);
     };
     let plan = job.plan.clone();
+    let job_entry = job.entry();
     // A retry shares (and so ends the TV's conversion before) only while its cast is still the one on the TV.
     let guard = match still {
         Some((st, id, seq)) => {
@@ -5405,7 +5406,9 @@ async fn convert_media(
     drop(guard);
     let mut m = base.clone();
     m["via"] = json!("sender");
-    m["src"] = json!([conv::src(&srv.url(me, &t, "index.m3u8"), &probed, &plan)]);
+    // The master playlist when the film's subtitles go beside it (its renditions), else the media playlist.
+    let entry = job_entry;
+    m["src"] = json!([conv::src(&srv.url(me, &t, entry), &probed, &plan)]);
     Ok(Some(m))
 }
 

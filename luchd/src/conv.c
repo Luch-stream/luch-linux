@@ -126,6 +126,20 @@ static void profile_name(const AVCodecParameters *p, char *out, size_t n) {
     copy_str(out, n, s);
 }
 
+// Media3's names of subtitle formats; NULL for one neither offered nor burnt in (closed captions, teletext...).
+static const char *sub_mime(enum AVCodecID id) {
+    switch (id) {
+    case AV_CODEC_ID_SUBRIP: case AV_CODEC_ID_TEXT: return "application/x-subrip";
+    case AV_CODEC_ID_ASS: case AV_CODEC_ID_SSA: return "text/x-ssa";
+    case AV_CODEC_ID_MOV_TEXT: return "application/x-quicktime-tx3g";
+    case AV_CODEC_ID_WEBVTT: return "text/vtt";
+    case AV_CODEC_ID_HDMV_PGS_SUBTITLE: return "application/pgs";
+    case AV_CODEC_ID_DVD_SUBTITLE: return "application/vobsub";
+    case AV_CODEC_ID_DVB_SUBTITLE: return "application/dvbsubs";
+    default: return NULL;
+    }
+}
+
 static const char *container_mime(const AVFormatContext *ic, int webm) {
     const char *n = ic->iformat->name;
     if (strstr(n, "matroska")) return webm ? "video/webm" : "video/x-matroska";
@@ -283,6 +297,23 @@ int luch_conv_probe(const char *path, LuchProbe *out, char *err, size_t en) {
         if (title) copy_utf8(t->title, sizeof t->title, title->value);
         webm &= p->codec_id == AV_CODEC_ID_OPUS || p->codec_id == AV_CODEC_ID_VORBIS;
     }
+    for (unsigned i = 0; i < ic->nb_streams && out->ns < LUCH_MAX_TRACKS; i++) {
+        AVStream *st = ic->streams[i];
+        if (st->codecpar->codec_type != AVMEDIA_TYPE_SUBTITLE) continue;
+        const char *m = sub_mime(st->codecpar->codec_id);
+        LuchSub *t = &out->s[out->ns++];
+        if (m) copy_str(t->codec, sizeof t->codec, m);
+        else snprintf(t->codec, sizeof t->codec, "application/x-ffmpeg-%s", avcodec_get_name(st->codecpar->codec_id));
+        t->index = (int)i;
+        const AVDictionaryEntry *lang = av_dict_get(st->metadata, "language", NULL, 0);
+        if (lang && strcmp(lang->value, "und")) copy_str(t->lang, sizeof t->lang, lang->value);
+        const AVDictionaryEntry *title = av_dict_get(st->metadata, "title", NULL, 0);
+        if (title) copy_utf8(t->title, sizeof t->title, title->value);
+        t->def = !!(st->disposition & AV_DISPOSITION_DEFAULT);
+        t->forced = !!(st->disposition & AV_DISPOSITION_FORCED);
+        // WebM takes WebVTT only.
+        webm &= st->codecpar->codec_id == AV_CODEC_ID_WEBVTT;
+    }
     copy_str(out->container, sizeof out->container, container_mime(ic, webm));
     close_input(&ic);
     return 0;
@@ -328,6 +359,237 @@ int luch_conv_keys(const char *path, double *out, int max, char *err, size_t en)
     }
     close_input(&ic);
     return n;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Text subtitles as WebVTT (an HLS subtitle rendition): each cue's text taken out of its packet in code, no FFmpeg
+// subtitle decoder needed.
+
+// A growing string.
+typedef struct Str {
+    char *p;
+    size_t len, cap;
+} Str;
+
+static int str_add(Str *s, const char *d, size_t n) {
+    if (s->len + n + 1 > s->cap) {
+        size_t cap = s->cap ? s->cap : 256;
+        while (cap < s->len + n + 1) cap *= 2;
+        char *p = realloc(s->p, cap);
+        if (!p) return -1;
+        s->p = p;
+        s->cap = cap;
+    }
+    memcpy(s->p + s->len, d, n);
+    s->len += n;
+    s->p[s->len] = 0;
+    return 0;
+}
+
+static int str_put(Str *s, const char *z) { return str_add(s, z, strlen(z)); }
+
+// One character of text into a cue: &, < and > as WebVTT's entities, a line break as one.
+static void cue_char(Str *s, char ch) {
+    if (ch == '&') str_put(s, "&amp;");
+    else if (ch == '<') str_put(s, "&lt;");
+    else if (ch == '>') str_put(s, "&gt;");
+    else if (ch != '\r') str_add(s, &ch, 1);
+}
+
+// SubRip: its <i>, <b> and <u> kept (WebVTT has them), any other tag (<font ...>) dropped, the rest as text.
+static void cue_subrip(Str *s, const char *d, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        if (d[i] == '<') {
+            size_t j = i + 1;
+            while (j < n && d[j] != '>' && d[j] != '<' && j - i < 64) j++;
+            if (j < n && d[j] == '>') {
+                int close = d[i + 1] == '/';
+                size_t name = i + 1 + close, len = j - name;
+                char t = len == 1 ? (char)(d[name] | 0x20) : 0;
+                if (t == 'i' || t == 'b' || t == 'u') {
+                    char tag[5] = {'<', '/', t, '>', 0};
+                    if (!close) memmove(tag + 1, tag + 2, 3);
+                    str_put(s, tag);
+                }
+                i = j;
+                continue;
+            }
+        }
+        cue_char(s, d[i]);
+    }
+}
+
+// ASS/SSA as Matroska and FFmpeg carry it, "ReadOrder,Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text": the
+// first eight fields dropped, the {...} override blocks too (and a drawing's commands, {\p1} to {\p0}); \N a line
+// break, \n a space (a soft break), \h a no-break space.
+static void cue_ass(Str *s, const char *d, size_t n) {
+    size_t i = 0;
+    for (int commas = 0; i < n && commas < 8; i++)
+        if (d[i] == ',') commas++;
+    int drawing = 0;
+    for (; i < n; i++) {
+        if (d[i] == '{') {
+            size_t j = i + 1;
+            while (j < n && d[j] != '}') {
+                if (d[j] == '\\' && j + 2 < n && d[j + 1] == 'p' && d[j + 2] >= '0' && d[j + 2] <= '9')
+                    drawing = d[j + 2] != '0';
+                j++;
+            }
+            i = j;
+            continue;
+        }
+        if (drawing) continue;
+        if (d[i] == '\\' && i + 1 < n && (d[i + 1] == 'N' || d[i + 1] == 'n' || d[i + 1] == 'h')) {
+            str_put(s, d[i + 1] == 'N' ? "\n" : d[i + 1] == 'n' ? " " : "\xc2\xa0");
+            i++;
+            continue;
+        }
+        cue_char(s, d[i]);
+    }
+}
+
+typedef struct Cue {
+    double start, end;  // seconds from the film's start; end < 0: until the next
+    char *text;
+    char *settings;     // WebVTT's cue settings, or NULL
+    int n;              // the order it was read in
+} Cue;
+
+static int cue_cmp(const void *a, const void *b) {
+    const Cue *x = a, *y = b;
+    if (x->start != y->start) return x->start < y->start ? -1 : 1;
+    return x->n - y->n;
+}
+
+// A cue's text with no blank line in it (one would end the cue) and none around it.
+static void cue_tidy(char *t) {
+    char *w = t;
+    for (char *r = t; *r; r++) {
+        if (*r == '\n' && (w == t || w[-1] == '\n')) continue;
+        *w++ = *r;
+    }
+    while (w > t && (w[-1] == '\n' || w[-1] == ' ')) w--;
+    *w = 0;
+}
+
+static void vtt_time(Str *s, double t) {
+    long long ms = llrint(t * 1000);
+    if (ms < 0) ms = 0;
+    char b[32];
+    snprintf(b, sizeof b, "%02lld:%02lld:%02lld.%03lld", ms / 3600000, ms / 60000 % 60, ms / 1000 % 60, ms % 1000);
+    str_put(s, b);
+}
+
+void luch_conv_free(void *p) { free(p); }
+
+int luch_conv_vtt(const char *path, int index, char **out, size_t *len, char *err, size_t en) {
+    *out = NULL;
+    *len = 0;
+    AVFormatContext *ic = NULL;
+    int r = open_input(&ic, path, err, en);
+    if (r < 0) return r;
+    if (index < 0 || index >= (int)ic->nb_streams || ic->streams[index]->codecpar->codec_type != AVMEDIA_TYPE_SUBTITLE) {
+        snprintf(err, en, "no subtitle track %d", index);
+        close_input(&ic);
+        return AVERROR(EINVAL);
+    }
+    AVStream *st = ic->streams[index];
+    enum AVCodecID id = st->codecpar->codec_id;
+    if (id != AV_CODEC_ID_SUBRIP && id != AV_CODEC_ID_TEXT && id != AV_CODEC_ID_ASS && id != AV_CODEC_ID_SSA &&
+        id != AV_CODEC_ID_MOV_TEXT && id != AV_CODEC_ID_WEBVTT) {
+        snprintf(err, en, "subtitle track %d is not text (%s)", index, avcodec_get_name(id));
+        close_input(&ic);
+        return AVERROR(EINVAL);
+    }
+    for (unsigned i = 0; i < ic->nb_streams; i++)
+        if ((int)i != index) ic->streams[i]->discard = AVDISCARD_ALL;
+    // The same origin as the pieces' (luch_conv_open): the input's start.
+    double origin = ic->start_time != AV_NOPTS_VALUE ? ic->start_time / (double)AV_TIME_BASE : 0;
+    Cue *cues = NULL;
+    int n = 0, cap = 0;
+    AVPacket *pkt = av_packet_alloc();
+    r = 0;
+    while (pkt && av_read_frame(ic, pkt) >= 0) {
+        int64_t ts = pkt->pts != AV_NOPTS_VALUE ? pkt->pts : pkt->dts;
+        if (pkt->stream_index != index || ts == AV_NOPTS_VALUE || !pkt->data) { av_packet_unref(pkt); continue; }
+        Str t = {0};
+        const char *d = (const char *)pkt->data;
+        size_t size = pkt->size;
+        if (id == AV_CODEC_ID_MOV_TEXT) {
+            // A 2-byte length, the text, then style boxes.
+            size_t m = size >= 2 ? (size_t)(pkt->data[0] << 8 | pkt->data[1]) : 0;
+            if (m > size - 2) m = size >= 2 ? size - 2 : 0;
+            for (size_t i = 0; i < m; i++) cue_char(&t, d[2 + i]);
+        } else if (id == AV_CODEC_ID_ASS || id == AV_CODEC_ID_SSA) {
+            cue_ass(&t, d, size);
+        } else if (id == AV_CODEC_ID_WEBVTT) {
+            str_add(&t, d, size);  // WebVTT's own markup already
+        } else {
+            cue_subrip(&t, d, size);
+        }
+        if (t.p) cue_tidy(t.p);
+        if (!t.p || !t.p[0]) { free(t.p); av_packet_unref(pkt); continue; }
+        if (n == cap) {
+            cap = cap ? cap * 2 : 64;
+            Cue *c = realloc(cues, cap * sizeof *c);
+            if (!c) { free(t.p); r = AVERROR(ENOMEM); break; }
+            cues = c;
+        }
+        Cue *c = &cues[n];
+        c->n = n;
+        c->text = t.p;
+        c->settings = NULL;
+        c->start = ts * av_q2d(st->time_base) - origin;
+        c->end = pkt->duration > 0 ? c->start + pkt->duration * av_q2d(st->time_base) : -1;
+        size_t sl = 0;
+        const uint8_t *sd = av_packet_get_side_data(pkt, AV_PKT_DATA_WEBVTT_SETTINGS, &sl);
+        if (sd && sl > 0 && (c->settings = malloc(sl + 1))) {
+            memcpy(c->settings, sd, sl);
+            c->settings[sl] = 0;
+            // One line of settings: anything past a line break is not one.
+            c->settings[strcspn(c->settings, "\r\n")] = 0;
+        }
+        n++;
+        av_packet_unref(pkt);
+    }
+    av_packet_free(&pkt);
+    close_input(&ic);
+    if (r < 0) goto done;
+    if (n > 1) qsort(cues, n, sizeof *cues, cue_cmp);
+    Str s = {0};
+    char head[96];
+    // The pieces' times are the film's moved on by LUCH_CONV_SHIFT (luch_conv_piece), in 90 kHz for MPEGTS.
+    snprintf(head, sizeof head, "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:%lld,LOCAL:00:00:00.000\n\n",
+             (long long)llrint(LUCH_CONV_SHIFT * 90000));
+    str_put(&s, head);
+    for (int i = 0; i < n; i++) {
+        Cue *c = &cues[i];
+        // No length given: until the next cue, at most 5 s on.
+        double end = c->end;
+        if (end <= c->start) {
+            end = c->start + 5;
+            for (int j = i + 1; j < n; j++)
+                if (cues[j].start > c->start) {
+                    if (cues[j].start < end) end = cues[j].start;
+                    break;
+                }
+        }
+        if (end <= 0) continue;
+        vtt_time(&s, c->start > 0 ? c->start : 0);
+        str_put(&s, " --> ");
+        vtt_time(&s, end);
+        if (c->settings && c->settings[0]) { str_put(&s, " "); str_put(&s, c->settings); }
+        str_put(&s, "\n");
+        str_put(&s, c->text);
+        str_put(&s, "\n\n");
+    }
+    if (!s.p) { snprintf(err, en, "out of memory"); r = AVERROR(ENOMEM); goto done; }
+    *out = s.p;
+    *len = s.len;
+done:
+    for (int i = 0; i < n; i++) { free(cues[i].text); free(cues[i].settings); }
+    free(cues);
+    return r;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -382,7 +644,14 @@ struct LuchConv {
     int failed;        // a write of this piece failed
     double last_end;   // where the run's previous piece ended, seconds (-inf before its first)
     struct Tonemap *tm;  // HDR to SDR's tables, made on the first such picture
+    // A picture subtitle track burnt in (cfg.burn): its stream, decoder and what it shows (a list by start).
+    int s_in;
+    AVStream *s_ist;
+    AVCodecContext *s_dec;
+    struct Shown *shown;
 };
+
+static void shown_free(struct Shown **s);
 
 // How far before a boundary a packet (other than a copied keyframe) already belongs to the next piece: the same
 // both where a run starts and where a piece ends, so a packet near a boundary is in exactly one piece.
@@ -708,7 +977,7 @@ LuchConv *luch_conv_open(const char *path, const LuchConvCfg *cfg, char *err, si
     LuchConv *c = calloc(1, sizeof *c);
     c->cfg = *cfg;
     if (c->cfg.seg <= 0) c->cfg.seg = 4;
-    c->v.in = c->a.in = -1;
+    c->v.in = c->a.in = c->s_in = -1;
     c->v.in_t = c->a.in_t = c->last_end = -1e9;
     c->pkt = av_packet_alloc();
     c->frame = av_frame_alloc();
@@ -729,8 +998,24 @@ LuchConv *luch_conv_open(const char *path, const LuchConvCfg *cfg, char *err, si
         c->a.in = cfg->audio;
         c->a.ist = c->ic->streams[cfg->audio];
     }
+    // The picture subtitle track to burn in, where the picture is re-encoded (a track that is none such is not).
+    if (c->v.in >= 0 && cfg->venc[0] && cfg->burn >= 0 && cfg->burn < (int)c->ic->nb_streams &&
+        c->ic->streams[cfg->burn]->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE) {
+        c->s_ist = c->ic->streams[cfg->burn];
+        const AVCodec *d = avcodec_find_decoder(c->s_ist->codecpar->codec_id);
+        c->s_dec = d ? avcodec_alloc_context3(d) : NULL;
+        if (c->s_dec) {
+            avcodec_parameters_to_context(c->s_dec, c->s_ist->codecpar);
+            c->s_dec->pkt_timebase = c->s_ist->time_base;
+            if (avcodec_open2(c->s_dec, d, NULL) < 0) avcodec_free_context(&c->s_dec);
+        }
+        // Without its decoder the film still goes, without those subtitles.
+        if (c->s_dec) c->s_in = cfg->burn;
+        else fprintf(stderr, "[conv] no decoder for %s: its subtitles are not burnt in\n",
+                     avcodec_get_name(c->s_ist->codecpar->codec_id));
+    }
     for (unsigned i = 0; i < c->ic->nb_streams; i++)
-        if ((int)i != c->v.in && (int)i != c->a.in) c->ic->streams[i]->discard = AVDISCARD_ALL;
+        if ((int)i != c->v.in && (int)i != c->a.in && (int)i != c->s_in) c->ic->streams[i]->discard = AVDISCARD_ALL;
     // AAC in ADTS frames (MPEG-TS, a bare .aac) has no AudioSpecificConfig for the MP4 to carry: converted to AAC
     // rather than copied, the same way in every run.
     if (c->a.in >= 0 && !c->cfg.aenc[0] && c->a.ist->codecpar->codec_id == AV_CODEC_ID_AAC &&
@@ -792,6 +1077,8 @@ int luch_conv_seek(LuchConv *c, double start, char *err, size_t en) {
     c->eof = 0;
     reset_lane(&c->v);
     reset_lane(&c->a);
+    shown_free(&c->shown);
+    if (c->s_dec) avcodec_flush_buffers(c->s_dec);
     // Encoders keep frames inside; a new run starts them afresh so its first picture is a keyframe at `start`.
     if (c->v.enc) {
         AVCodecContext *old = c->v.enc;
@@ -964,6 +1251,210 @@ static int scale_tonemapped(LuchConv *c, AVFrame *f, AVFrame *sf) {
     return 0;
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// A picture subtitle track burnt in (PGS, DVD's, DVB's: no HLS player reads them): decoded beside the picture and
+// its bitmaps blended into each picture after scaling, in the encoder's own format and colours.
+
+typedef struct Shown {
+    AVSubtitle sub;
+    double start, end;  // seconds from the film's start; end INFINITY: until the next
+    struct Shown *next;
+} Shown;
+
+static void shown_free(Shown **s) {
+    while (*s) {
+        Shown *n = (*s)->next;
+        avsubtitle_free(&(*s)->sub);
+        free(*s);
+        *s = n;
+    }
+}
+
+// A subtitle colour (8-bit sRGB-like ARGB, as the decoders give their palettes) in the picture's code values: its
+// matrix (BT.2020 or BT.709), and for an HDR picture kept in 10 bits its white at HDR's reference white, 203 nits,
+// in PQ or HLG; limited range, `bits` deep.
+static void sub_colour(uint32_t argb, int bits, int spc, int trc, int yuva[4]) {
+    double rgb[3] = {(argb >> 16 & 255) / 255.0, (argb >> 8 & 255) / 255.0, (argb & 255) / 255.0};
+    if (trc == AVCOL_TRC_SMPTE2084 || trc == AVCOL_TRC_ARIB_STD_B67) {
+        double l[3];
+        for (int i = 0; i < 3; i++) l[i] = pow(rgb[i], 2.4);
+        // BT.709 into BT.2020 (BT.2087), at 203 nits.
+        double w[3] = {0.627404 * l[0] + 0.329283 * l[1] + 0.043313 * l[2],
+                       0.069097 * l[0] + 0.919540 * l[1] + 0.011362 * l[2],
+                       0.016391 * l[0] + 0.088013 * l[1] + 0.895595 * l[2]};
+        for (int i = 0; i < 3; i++) {
+            double nits = w[i] * 203;
+            if (trc == AVCOL_TRC_SMPTE2084) {
+                const double m1 = 0.1593017578125, m2 = 78.84375, c1 = 0.8359375, c2 = 18.8515625, c3 = 18.6875;
+                double y = pow(nits / 10000, m1);
+                rgb[i] = pow((c1 + c2 * y) / (1 + c3 * y), m2);
+            } else {
+                // hlg_to_nits backwards: the OOTF of a 1000-nit display, then HLG's OETF.
+                const double a = 0.17883277, b = 0.28466892, cc = 0.55991073;
+                double sc = pow(nits / 1000, 1 / 1.2);
+                rgb[i] = sc <= 1.0 / 12 ? sqrt(3 * sc) : a * log(12 * sc - b) + cc;
+            }
+        }
+    }
+    double kr = spc == AVCOL_SPC_BT2020_NCL ? 0.2627 : 0.2126, kb = spc == AVCOL_SPC_BT2020_NCL ? 0.0593 : 0.0722;
+    double y = kr * rgb[0] + (1 - kr - kb) * rgb[1] + kb * rgb[2];
+    double u = (rgb[2] - y) / (2 * (1 - kb)), v = (rgb[0] - y) / (2 * (1 - kr));
+    double k = 1 << (bits - 8);
+    yuva[0] = (int)lrint((16 + 219 * y) * k);
+    yuva[1] = (int)lrint((128 + 224 * u) * k);
+    yuva[2] = (int)lrint((128 + 224 * v) * k);
+    yuva[3] = argb >> 24;
+}
+
+// A sample of plane `p` (0: Y; 1, 2: U, V) of a yuv420p, nv12 or p010 picture, read or written.
+static uint8_t *sample(AVFrame *f, int p, int x, int y, int *wide) {
+    *wide = f->format == AV_PIX_FMT_P010LE;
+    int semi = f->format != AV_PIX_FMT_YUV420P;
+    int plane = p == 0 ? 0 : semi ? 1 : p;
+    int col = p == 0 || !semi ? x : 2 * x + (p - 1);
+    return f->data[plane] + (size_t)y * f->linesize[plane] + (size_t)col * (*wide ? 2 : 1);
+}
+
+static int get_s(AVFrame *f, int p, int x, int y) {
+    int wide;
+    uint8_t *s = sample(f, p, x, y, &wide);
+    return wide ? (s[0] | s[1] << 8) >> 6 : s[0];
+}
+
+static void put_s(AVFrame *f, int p, int x, int y, int v) {
+    int wide;
+    uint8_t *s = sample(f, p, x, y, &wide);
+    if (wide) { v <<= 6; s[0] = v & 255; s[1] = v >> 8; }
+    else s[0] = (uint8_t)v;
+}
+
+// Where a bitmap lands in a picture: the canvas fitted in whole by `s`, from (ox, oy); the pixels it covers.
+typedef struct Place {
+    const AVSubtitleRect *r;
+    double s, ox, oy;
+    int x0, y0, x1, y1, nc;
+} Place;
+
+// The palette entry under picture pixel (x, y): the nearest of the bitmap; -1 outside it.
+static int entry_at(const Place *p, int x, int y) {
+    if (x < p->x0 || x >= p->x1 || y < p->y0 || y >= p->y1) return -1;
+    const AVSubtitleRect *r = p->r;
+    int sx = (int)((x + 0.5 - p->ox) / p->s) - r->x, sy = (int)((y + 0.5 - p->oy) / p->s) - r->y;
+    if (sx < 0 || sy < 0 || sx >= r->w || sy >= r->h) return -1;
+    int i = r->data[0][(size_t)sy * r->linesize[0] + sx];
+    return i < p->nc ? i : -1;
+}
+
+// One bitmap of a canvas `cw`x`ch` into `f`: the canvas fitted into the picture whole (its shape kept, centred: a
+// film cropped of its black bars still shows lines placed in them), alpha-blended; the chroma of each 2x2 block by
+// the mean of its four.
+static void blend_rect(AVFrame *f, const AVSubtitleRect *r, int cw, int ch, int bits, int spc, int trc) {
+    if (r->type != SUBTITLE_BITMAP || !r->data[0] || !r->data[1] || r->w <= 0 || r->h <= 0 || cw <= 0 || ch <= 0) return;
+    int pal[256][4];
+    Place p = {.r = r, .nc = r->nb_colors > 256 ? 256 : r->nb_colors};
+    for (int i = 0; i < p.nc; i++) sub_colour(((const uint32_t *)r->data[1])[i], bits, spc, trc, pal[i]);
+    p.s = fmin(f->width / (double)cw, f->height / (double)ch);
+    p.ox = (f->width - cw * p.s) / 2;
+    p.oy = (f->height - ch * p.s) / 2;
+    p.x0 = (int)lrint(p.ox + r->x * p.s);
+    p.y0 = (int)lrint(p.oy + r->y * p.s);
+    p.x1 = (int)lrint(p.ox + (r->x + r->w) * p.s);
+    p.y1 = (int)lrint(p.oy + (r->y + r->h) * p.s);
+    if (p.x0 < 0) p.x0 = 0;
+    if (p.y0 < 0) p.y0 = 0;
+    if (p.x1 > f->width) p.x1 = f->width;
+    if (p.y1 > f->height) p.y1 = f->height;
+    for (int y = p.y0; y < p.y1; y++)
+        for (int x = p.x0; x < p.x1; x++) {
+            int i = entry_at(&p, x, y);
+            if (i < 0 || !pal[i][3]) continue;
+            int a = pal[i][3];
+            put_s(f, 0, x, y, (get_s(f, 0, x, y) * (255 - a) + pal[i][0] * a + 127) / 255);
+        }
+    for (int cy = p.y0 / 2; cy < (p.y1 + 1) / 2; cy++)
+        for (int cx = p.x0 / 2; cx < (p.x1 + 1) / 2; cx++) {
+            int sa = 0, su = 0, sv = 0;
+            for (int k = 0; k < 4; k++) {
+                int i = entry_at(&p, 2 * cx + (k & 1), 2 * cy + (k >> 1));
+                if (i < 0) continue;
+                sa += pal[i][3];
+                su += pal[i][3] * pal[i][1];
+                sv += pal[i][3] * pal[i][2];
+            }
+            if (!sa) continue;
+            put_s(f, 1, cx, cy, (get_s(f, 1, cx, cy) * (1020 - sa) + su + 510) / 1020);
+            put_s(f, 2, cx, cy, (get_s(f, 2, cx, cy) * (1020 - sa) + sv + 510) / 1020);
+        }
+}
+
+void luch_conv_blend_test(int fmt, int trc, int out[4]) {
+    AVFrame *f = av_frame_alloc();
+    f->format = fmt == 0 ? AV_PIX_FMT_YUV420P : fmt == 1 ? AV_PIX_FMT_NV12 : AV_PIX_FMT_P010LE;
+    f->width = f->height = 64;
+    av_frame_get_buffer(f, 0);
+    int bits = fmt == 2 ? 10 : 8;
+    for (int y = 0; y < 64; y++)
+        for (int x = 0; x < 64; x++) put_s(f, 0, x, y, 16 << (bits - 8));
+    for (int y = 0; y < 32; y++)
+        for (int x = 0; x < 32; x++) { put_s(f, 1, x, y, 128 << (bits - 8)); put_s(f, 2, x, y, 128 << (bits - 8)); }
+    uint8_t idx[16 * 16];
+    memset(idx, 1, sizeof idx);
+    uint32_t pal[2] = {0, 0xFFFFFFFF};
+    AVSubtitleRect r = {.x = 32, .y = 32, .w = 16, .h = 16, .nb_colors = 2, .type = SUBTITLE_BITMAP};
+    r.data[0] = idx;
+    r.linesize[0] = 16;
+    r.data[1] = (uint8_t *)pal;
+    blend_rect(f, &r, 128, 128, bits, trc == 1 ? AVCOL_SPC_BT709 : AVCOL_SPC_BT2020_NCL, trc);
+    out[0] = get_s(f, 0, 20, 20);
+    out[1] = get_s(f, 1, 10, 10);
+    out[2] = get_s(f, 2, 10, 10);
+    out[3] = get_s(f, 0, 4, 4);
+    av_frame_free(&f);
+}
+
+// A packet of the burnt-in track decoded: what it shows from when to when. A new one ends those before it (PGS says
+// no end: the next display, empty or not, ends it); an empty one only ends them.
+static void sub_packet(LuchConv *c, AVPacket *p) {
+    AVSubtitle sub;
+    int got = 0;
+    if (avcodec_decode_subtitle2(c->s_dec, &sub, &got, p) < 0 || !got) return;
+    int64_t ts = p->pts != AV_NOPTS_VALUE ? p->pts : p->dts;
+    double t = ts == AV_NOPTS_VALUE ? c->v.in_t : ts * av_q2d(c->s_ist->time_base) - c->origin;
+    double start = t + sub.start_display_time / 1000.0;
+    double end = sub.end_display_time == 0 || sub.end_display_time == UINT32_MAX ? INFINITY
+                                                                               : t + sub.end_display_time / 1000.0;
+    Shown **at = &c->shown;
+    for (; *at; at = &(*at)->next)
+        if ((*at)->end > start) (*at)->end = start;
+    if (!sub.num_rects) { avsubtitle_free(&sub); return; }
+    Shown *s = calloc(1, sizeof *s);
+    if (!s) { avsubtitle_free(&sub); return; }
+    s->sub = sub;
+    s->start = start;
+    s->end = end;
+    *at = s;
+}
+
+// What shows at `t` blended into `f` (the encoder's picture); what has ended let go of.
+static void burn_subs(LuchConv *c, AVFrame *f, double t) {
+    AVCodecParameters *sp = c->s_ist->codecpar, *vp = c->v.ist->codecpar;
+    int cw = c->s_dec->width > 0 ? c->s_dec->width : sp->width > 0 ? sp->width : vp->width;
+    int ch = c->s_dec->height > 0 ? c->s_dec->height : sp->height > 0 ? sp->height : vp->height;
+    for (Shown **at = &c->shown; *at;) {
+        Shown *s = *at;
+        if (s->end <= t - 1) {  // ended (a second's room for pictures out of order)
+            *at = s->next;
+            avsubtitle_free(&s->sub);
+            free(s);
+            continue;
+        }
+        if (s->start <= t + EDGE && t < s->end)
+            for (unsigned i = 0; i < s->sub.num_rects; i++)
+                blend_rect(f, s->sub.rects[i], cw, ch, c->cfg.bits, c->v.enc->colorspace, c->v.enc->color_trc);
+        at = &s->next;
+    }
+}
+
 static void encode_picture(LuchConv *c, AVFrame *f) {
     Lane *l = &c->v;
     LuchConvCfg *g = &c->cfg;
@@ -1006,6 +1497,7 @@ static void encode_picture(LuchConv *c, AVFrame *f) {
     }
     av_frame_free(&down);
     if (!ok) return;
+    if (c->s_dec) burn_subs(c, sf, t);
     AVFrame *in = sf;
     AVFrame *hw = NULL;
     if (l->hw_frames) {
@@ -1111,6 +1603,11 @@ static void pump(LuchConv *c) {
             encode_sound(c, NULL, 1);
         }
         c->v.done = c->a.done = 1;
+        return;
+    }
+    if (c->pkt->stream_index == c->s_in) {
+        sub_packet(c, c->pkt);
+        av_packet_unref(c->pkt);
         return;
     }
     Lane *l = c->pkt->stream_index == c->v.in ? &c->v : c->pkt->stream_index == c->a.in ? &c->a : NULL;
@@ -1267,6 +1764,8 @@ void luch_conv_close(LuchConv *c) {
         if (c->oc->pb) avio_context_free(&c->oc->pb);
         avformat_free_context(c->oc);
     }
+    shown_free(&c->shown);
+    avcodec_free_context(&c->s_dec);
     close_input(&c->ic);
     av_packet_free(&c->pkt);
     av_frame_free(&c->frame);

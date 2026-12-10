@@ -59,7 +59,8 @@ pub enum Item {
     /// This computer's sound as it is captured (tv/live.rs): each fetch gets it from then on, without an end.
     Live(Arc<crate::tv::live::Live>),
     /// A file converted for the TV (conv.rs): our link's path after the token is `index.m3u8`, `init.mp4` or a
-    /// piece, `<n>.m4s`.
+    /// piece, `<n>.m4s`; `master.m3u8`, a part's (`v/`, `a<k>/`) or a subtitle rendition's (`s<k>/index.m3u8`,
+    /// `s<k>/0.vtt`).
     Conv(std::sync::Arc<crate::conv::Job>),
 }
 
@@ -767,6 +768,43 @@ async fn send_converted(
     req: &Request,
     extra: &[(String, String)],
 ) -> io::Result<()> {
+    // A text subtitle track's rendition (`s<k>/`): its playlist, or its one WebVTT piece made first.
+    if let Some((part, rest)) = what.split_once('/').filter(|(p, _)| p.starts_with('s')) {
+        let mut h: Vec<(&str, &str)> = extra
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let (j, part, rest, head) = (job.clone(), part.to_string(), rest.to_string(), req.head);
+        // Asking what it is makes nothing.
+        let found = tokio::task::spawn_blocking(move || {
+            if head && rest == "0.vtt" {
+                j.sub_file(&part, "index.m3u8")
+                    .map(|r| r.map(|_| (std::sync::Arc::new(Vec::new()), false)))
+            } else {
+                j.sub_file(&part, &rest)
+            }
+        })
+        .await
+        .unwrap_or_else(|e| Some(Err(e.to_string())));
+        return match found {
+            Some(Ok((body, list))) => {
+                h.push((
+                    "Content-Type",
+                    if list {
+                        list_mime
+                    } else {
+                        "text/vtt; charset=utf-8"
+                    },
+                ));
+                respond(wr, 200, &h, if req.head { b"" } else { &body }).await
+            }
+            Some(Err(e)) => {
+                eprintln!("[luchd] conversion: {what}: {e}");
+                respond(wr, 503, &h, b"").await
+            }
+            None => respond(wr, 404, &h, b"").await,
+        };
+    }
     // A part of it (a film of several sound tracks: `v/` the picture alone, `a<k>/` a track): that part's job.
     if let Some((part, rest)) = what.split_once('/') {
         let (j, name) = (job.clone(), part.to_string());

@@ -17,6 +17,14 @@ typedef struct {
 } LuchTrack;
 
 typedef struct {
+    char codec[48];  // Media3's MIME type: application/x-subrip, text/x-ssa, application/pgs...
+    int index;       // the stream's index in the file
+    char lang[8];    // as LuchTrack's
+    char title[128];
+    int def, forced; // the file marks it default, forced
+} LuchSub;
+
+typedef struct {
     char container[48];
     double dur;
     int vindex;      // -1: no picture
@@ -27,6 +35,8 @@ typedef struct {
     char hdr[8];
     int na;
     LuchTrack a[LUCH_MAX_TRACKS];
+    int ns;
+    LuchSub s[LUCH_MAX_TRACKS];
 } LuchProbe;
 
 typedef struct {
@@ -40,6 +50,7 @@ typedef struct {
     double seg;        // a re-encoded picture's pieces, seconds
     double tol;        // a copied keyframe this far before a boundary starts the next piece
     int novideo;       // 1: the sound alone (an HLS audio rendition)
+    int burn;          // a picture subtitle track's stream index, burnt into the re-encoded picture; -1 none
 } LuchConvCfg;
 
 // The sender's reader of a file it fetches itself: a path "luchio:<what>" is opened with open(what) (NULL: it
@@ -69,6 +80,15 @@ void luch_conv_threads(int n);
 int luch_conv_has_encoder(const char *name);
 // Whether the encoder `name` opens here for `bits` (8 or 10), on the VA-API node `device` for a VA-API one.
 int luch_conv_encoder_opens(const char *name, const char *device, int bits);
+// The text subtitle track of stream `index` (SubRip, ASS/SSA, MP4's timed text, WebVTT) as one WebVTT file: its cue
+// times from the film's start, mapped by X-TIMESTAMP-MAP onto the pieces' (moved on by LUCH_CONV_SHIFT). *out is
+// UTF-8 of *len bytes, let go of with luch_conv_free. 0, or a negative error.
+int luch_conv_vtt(const char *path, int index, char **out, size_t *len, char *err, size_t en);
+void luch_conv_free(void *p);
+// For a test: a 64x64 black picture in `fmt` (0 yuv420p, 1 nv12, 2 p010) with an opaque white 16x16 subtitle bitmap
+// on a 128x128 canvas at (32,32) blended in, in BT.709 SDR (`trc` 1), PQ (16) or HLG (18); out: Y, U, V inside it
+// (at 20,20) and Y outside (at 4,4), in the format's own code values.
+void luch_conv_blend_test(int fmt, int trc, int out[4]);
 // For a test: the tone map of one 16-bit BT.2020 RGB pixel (`trc` 16: PQ, 18: HLG) to 16-bit BT.709 SDR, in place.
 void luch_conv_tonemap_px(int trc, double peak_nits, uint16_t px[3]);
 #endif
