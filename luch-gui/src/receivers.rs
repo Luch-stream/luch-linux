@@ -15,6 +15,9 @@ pub struct Receiver {
     pub can: Vec<String>,
     /// Its volume and battery as `Devices` says them (`🔊 35% · 🔋 80%`, PROTOCOL.md 4e); empty while not known.
     pub levels: String,
+    /// Heard over Wi-Fi Direct without a Wi-Fi Display answer: maybe a screen (`Devices`' `possible`). Listed under
+    /// the Miracast search.
+    pub possible: bool,
 }
 
 impl Receiver {
@@ -68,6 +71,7 @@ impl From<Row> for Receiver {
             mirroring,
             can: Vec::new(),
             levels: String::new(),
+            possible: false,
         }
     }
 }
@@ -102,6 +106,7 @@ pub fn with_devices(mut receivers: Vec<Receiver>, devices: &str) -> Vec<Receiver
             .and_then(|d| d["levels"]["text"].as_str())
             .unwrap_or_default()
             .to_string();
+        r.possible = device.is_some_and(|d| d["possible"] == true);
     }
     receivers
 }
@@ -198,5 +203,18 @@ mod tests {
         assert!(is("Bedroom", "Smart Projector"));
         assert!(is("Проєктор у спальні", ""));
         assert!(!is("Living room TV", "Chromecast"));
+    }
+
+    #[test]
+    fn a_possible_screen_is_marked() {
+        let rows = vec![
+            Receiver::from(row("miracast:02:00:00:00:00:88", "Strict TV", "", false)),
+            Receiver::from(row("cast:1", "Kitchen", "", false)),
+        ];
+        let devices = r#"[{"id":"miracast:02:00:00:00:00:88","can":["mirror"],"possible":true},
+                          {"id":"cast:1","can":["mirror","media"]}]"#;
+        let r = with_devices(rows, devices);
+        assert!(r[0].possible && r[0].can_mirror());
+        assert!(!r[1].possible);
     }
 }

@@ -8,13 +8,18 @@
 //! What it does not let us choose: it negotiates with intent 7, never joins a running group, and gives up after
 //! 45 s. wpas.rs does those.
 
-use std::{collections::HashMap, net::Ipv4Addr, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    net::Ipv4Addr,
+    sync::Mutex,
+    time::Duration,
+};
 
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 
 use super::{
     bus::{self, field, Bus},
-    wfd, Sink,
+    gather, guessed, wfd, Search, Sink, HEARD_P2P,
 };
 
 pub const NAME: &str = "org.freedesktop.NetworkManager";
@@ -22,6 +27,8 @@ pub const ROOT: &str = "/org/freedesktop/NetworkManager";
 const DEVICE: &str = "org.freedesktop.NetworkManager.Device";
 const WIFI_P2P: &str = "org.freedesktop.NetworkManager.Device.WifiP2P";
 const PEER: &str = "org.freedesktop.NetworkManager.WifiP2PPeer";
+/// Where NetworkManager keeps its peers' objects.
+const PEERS: &str = "/org/freedesktop/NetworkManager/WifiP2PPeer";
 const ACTIVE: &str = "org.freedesktop.NetworkManager.Connection.Active";
 const IP4: &str = "org.freedesktop.NetworkManager.IP4Config";
 const DHCP4: &str = "org.freedesktop.NetworkManager.DHCP4Config";
@@ -39,6 +46,10 @@ pub const ACTIVATED: u32 = 2;
 pub const OWNER_ADDRESS: Ipv4Addr = Ipv4Addr::new(192, 168, 49, 1);
 
 const POLL: Duration = Duration::from_millis(250);
+
+/// NetworkManagers (by bus name) that refused `StartFind`'s options: asked with `timeout` alone from then on, until
+/// luchd restarts.
+static NO_OPTIONS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 
 /// The Wi-Fi devices NetworkManager has, and its Wi-Fi Direct device.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -147,62 +158,121 @@ pub fn settings<'a>(
 }
 
 impl NmP2p {
-    pub async fn find(&self, within: Duration, want: Option<&str>) -> Result<Vec<Sink>, String> {
-        let secs = within.as_secs().clamp(1, 600) as i32;
-        let opts: HashMap<&str, Value> = HashMap::from([("timeout", Value::from(secs))]);
-        self.bus
-            .call(&self.dev, WIFI_P2P, "StartFind", &(opts,))
+    /// Whether this NetworkManager has not refused `wfd-ies` and `discovery-type` (MR !2489).
+    pub fn takes_options(&self) -> bool {
+        !NO_OPTIONS
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|n| n.contains(&self.bus.dest))
+    }
+
+    /// Searches as `s` says (or until the peer at `want` is heard). `ours` goes into the probes where this
+    /// NetworkManager takes it; one that does not says "Unsupported options key" and is asked plainly.
+    pub async fn find(
+        &self,
+        s: &Search<'_>,
+        want: Option<&str>,
+        ours: &[u8],
+    ) -> Result<Vec<Sink>, String> {
+        let secs = s.within.as_secs().clamp(1, 600) as i32;
+        // From before the search, so that no peer it hears is missed.
+        let device = self.bus.signals(&self.dev, WIFI_P2P).await?;
+        let changed = self
+            .bus
+            .signals_under(
+                PEERS,
+                "org.freedesktop.DBus.Properties",
+                "PropertiesChanged",
+            )
             .await?;
-        let until = tokio::time::Instant::now() + within;
-        let mut sinks = Vec::new();
-        loop {
-            sinks.clear();
-            let peers = self
+        let plain: HashMap<&str, Value> = HashMap::from([("timeout", Value::from(secs))]);
+        let started = if self.takes_options() {
+            let mut opts = plain.clone();
+            opts.insert("wfd-ies", Value::from(ours.to_vec()));
+            opts.insert("discovery-type", Value::from(s.how.as_str()));
+            match self
                 .bus
-                .get(&self.dev, WIFI_P2P, "Peers")
+                .call(&self.dev, WIFI_P2P, "StartFind", &(opts,))
                 .await
-                .map(|v| bus::paths(&v))
-                .unwrap_or_default();
-            for p in peers {
-                if let Some(s) = self.sink(&p).await {
-                    sinks.push(s);
-                }
-            }
-            if want.is_some_and(|w| sinks.iter().any(|s| s.addr == w))
-                || tokio::time::Instant::now() >= until
             {
-                break;
+                Err(e) if e.contains("Unsupported options key") => {
+                    eprintln!("[luchd] p2p: NetworkManager takes no WFD IE in its search ({e}): searching without");
+                    NO_OPTIONS
+                        .lock()
+                        .unwrap()
+                        .get_or_insert_with(HashSet::new)
+                        .insert(self.bus.dest.clone());
+                    None
+                }
+                r => Some(r),
             }
-            tokio::time::sleep(POLL).await;
-        }
+        } else {
+            None
+        };
+        match started {
+            Some(r) => r?,
+            None => {
+                self.bus
+                    .call(&self.dev, WIFI_P2P, "StartFind", &(plain,))
+                    .await?
+            }
+        };
+        let first = self
+            .bus
+            .get(&self.dev, WIFI_P2P, "Peers")
+            .await
+            .map(|v| bus::paths(&v))
+            .unwrap_or_default();
+        let sinks = gather(
+            first,
+            device,
+            changed,
+            |p| async move { self.sink(&p).await },
+            s.within,
+            want,
+            s.heard,
+            s.stop.clone(),
+        )
+        .await;
         let _ = self.bus.call(&self.dev, WIFI_P2P, "StopFind", &()).await;
         Ok(sinks)
     }
 
-    async fn sink(&self, path: &str) -> Option<Sink> {
+    /// A peer as a picker lists it (`wfd::listing`): a sink, a possible screen without a WFD IE, or None.
+    /// NetworkManager gives no WSC device category (NM #1828): a printer is told by its name.
+    pub async fn sink(&self, path: &str) -> Option<Sink> {
         let p = self.bus.get_all(path, PEER).await.ok()?;
-        let wfd = wfd::parse(&field(&p, "WfdIEs", bus::bytes)?).filter(wfd::Info::is_sink)?;
+        let ie = wfd::parse(&field(&p, "WfdIEs", bus::bytes).unwrap_or_default());
         let addr = field(&p, "HwAddress", bus::string)?.to_lowercase();
-        let model = [
-            field(&p, "Manufacturer", bus::string),
-            field(&p, "Model", bus::string),
-        ]
-        .into_iter()
-        .flatten()
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
+        let (maker, model) = (
+            field(&p, "Manufacturer", bus::string).unwrap_or_default(),
+            field(&p, "Model", bus::string).unwrap_or_default(),
+        );
+        let name = field(&p, "Name", bus::string)
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| addr.clone());
+        let possible = match wfd::listing(ie.as_ref(), None, &name, &format!("{maker} {model}")) {
+            wfd::Listing::Sink => false,
+            wfd::Listing::Possible => true,
+            wfd::Listing::No => return None,
+        };
         Some(Sink {
-            name: field(&p, "Name", bus::string)
-                .filter(|n| !n.is_empty())
-                .unwrap_or_else(|| addr.clone()),
+            name,
             addr,
-            model,
-            wfd,
+            model: [maker, model]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" "),
+            wfd: ie.unwrap_or_else(guessed),
             // NetworkManager does not say whether a peer runs its own group.
             owner: false,
             signal: field(&p, "Strength", bus::uint).map(|s| s.min(100) as u8),
             path: path.to_string(),
+            possible,
+            heard: HEARD_P2P,
+            mice: None,
         })
     }
 

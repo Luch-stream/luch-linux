@@ -413,6 +413,7 @@ mod tests {
             can: Vec::new(),
             screen: true,
             media_last: false,
+            possible: false,
         };
         let mut s = State::default();
         let mut luch = Levels::default();

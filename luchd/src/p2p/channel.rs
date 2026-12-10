@@ -267,6 +267,17 @@ pub fn read() -> (Option<Phy>, Option<(String, u32)>) {
     (parse_phy(&out(&["list"])), parse_dev(&out(&["dev"])))
 }
 
+/// The social channel (1, 6 or 11) a frequency is, if it is one: where a search listens without leaving a Wi-Fi
+/// network on it.
+pub fn social(freq: u32) -> Option<u8> {
+    match freq {
+        2412 => Some(1),
+        2437 => Some(6),
+        2462 => Some(11),
+        _ => None,
+    }
+}
+
 /// The operating class and channel number of a frequency (802.11 annex E, 20 MHz), as wpa_supplicant's
 /// `OperRegClass` and `OperChannel` take them.
 pub fn class_and_channel(freq: u32) -> Option<(u8, u8)> {

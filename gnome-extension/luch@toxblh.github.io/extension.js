@@ -24,6 +24,7 @@ import * as Update from './update.js';
 import * as Ways from './ways.js';
 import * as WaysMenu from './waysMenu.js';
 import * as Rows from './rows.js';
+import * as Miracast from './miracast.js';
 
 const IFACE = `<node>
   <interface name="dev.luch.Luch1">
@@ -42,6 +43,8 @@ const IFACE = `<node>
     <method name="StopCast"><arg name="id" type="s" direction="in"/></method>
     <method name="ShowControl"><arg name="id" type="s" direction="in"/><arg name="what" type="s" direction="in"/><arg name="by" type="d" direction="in"/></method>
     <method name="Find"><arg name="mode" type="s" direction="in"/></method>
+    <method name="Picker"><arg name="open" type="b" direction="in"/></method>
+    <method name="WifiDirect"><arg type="s" direction="out"/></method>
     <method name="Present"><arg name="id" type="s" direction="in"/><arg name="file" type="s" direction="in"/><arg type="s" direction="out"/></method>
     <method name="AnswerQuiet"><arg name="hide" type="b" direction="in"/></method>
     <method name="Pair"><arg name="id" type="s" direction="in"/><arg name="code" type="s" direction="in"/><arg type="s" direction="out"/></method>
@@ -133,6 +136,10 @@ const T = RU ? {
     cancel: 'Отмена',
     paired: name => `${name}: подключено, код больше не понадобится`,
     findHarder: 'Искать настойчивее (Bluetooth, звук, QR-код)',
+    miracastSearch: 'Искать Miracast-экраны',
+    miracastSearching: 'Ищу Miracast-экраны…',
+    miracastHint: 'Откройте на ТВ «Screen Mirroring» (Miracast, «Дублирование экрана»)',
+    maybeScreens: 'Возможно, экраны (Miracast не ответил)',
     rungs: {mdns: 'сеть (mDNS)', scan: 'все адреса сети', ble: 'Bluetooth',
         sound: 'звук ТВ через микрофон — на ТВ выберите «Сказать адрес звуком»', qr: 'QR-код ТВ через камеру',
         direct: 'ТВ, к которым можно подключиться напрямую', miracast: 'Miracast-ТВ по Wi-Fi Direct'},
@@ -223,6 +230,10 @@ const T = RU ? {
     cancel: 'Cancel',
     paired: name => `${name}: connected, no code next time`,
     findHarder: 'Search harder (Bluetooth, sound, QR code)',
+    miracastSearch: 'Search Miracast screens',
+    miracastSearching: 'Searching for Miracast screens…',
+    miracastHint: 'Open Screen Mirroring (Miracast) on the TV',
+    maybeScreens: 'Maybe screens (no Miracast answer yet)',
     rungs: {mdns: 'the network (mDNS)', scan: 'every address of the network', ble: 'Bluetooth',
         sound: 'the TV\u2019s sound through the microphone: on the TV, choose \u201cSay the address by sound\u201d',
         qr: 'the TV\u2019s QR code through the camera', direct: 'TVs that connect directly',
@@ -761,6 +772,8 @@ class LuchToggle extends QuickMenuToggle {
 
         this.connect('clicked', () => this._onClicked());
         this._menuId = this.menu.connect('open-state-changed', (_menu, open) => {
+            // While the menu is open luchd also searches for Miracast screens, in short bursts.
+            this._picker(open);
             if (open)
                 this._discover();
         });
@@ -933,9 +946,21 @@ class LuchToggle extends QuickMenuToggle {
         this._checkReceive();
     }
 
+    /** Tells luchd the menu opened or closed (Picker): it searches for Miracast screens only meanwhile. */
+    _picker(open) {
+        if (open === this._pickerOpen || !this._proxy?.g_name_owner)
+            return;
+        this._pickerOpen = open;
+        this._proxy.PickerAsync(open).catch(() => {}); // an older luchd
+    }
+
     _discover() {
         this._checkReceive();
         if (this._proxy?.g_name_owner) {
+            this._proxy.WifiDirectAsync().then(([json]) => {
+                this._wifiDirect = JSON.parse(json);
+                this._render(null);
+            }).catch(() => {}); // an older luchd
             this._proxy.RefreshAsync().catch(e => logError(e, 'Luch: refresh discovery'));
             this._proxy.RefreshLevelsAsync().catch(() => {}); // an older luchd
         }
@@ -1035,12 +1060,21 @@ class LuchToggle extends QuickMenuToggle {
             if (offers.length === 0 && !note && !this._finding && this._rows.length === 0)
                 this._section.addAction(T.direct, () => this._connectDirectly('', null));
         }
-        // TVs, then the speakers under their own heading.
-        const {tvs, speakers} = Rows.speakersLast(this._rows, id => this._devices.get(id)?.screen === false);
-        for (const r of [...tvs, ...speakers]) {
+        // TVs, then the speakers under their own heading, then the search for Miracast screens (whatever the list
+        // holds) with the rows that only may be screens under it.
+        const {rows: sure, possible} = Miracast.possibleApart(this._rows, this._devices);
+        const {tvs, speakers} = Rows.speakersLast(sure, id => this._devices.get(id)?.screen === false);
+        const miracast = !note && Miracast.canSearch(this._wifiDirect);
+        if (miracast && tvs.length + speakers.length === 0)
+            this._addMiracastSearch();
+        for (const r of [...tvs, ...speakers, ...possible]) {
             const [id, name, model, , , , connected, isMirroring] = r;
             if (r === speakers[0])
                 this._section.addMenuItem(new PopupMenu.PopupSeparatorMenuItem(T.speakers));
+            if (r === possible[0] && miracast && tvs.length + speakers.length > 0)
+                this._addMiracastSearch();
+            if (r === possible[0])
+                this._section.addMenuItem(new PopupMenu.PopupSeparatorMenuItem(T.maybeScreens));
             // One line per TV: a click shows the screen the way last picked for it (or stops what is shown), the
             // arrow at its end opens the rest under it.
             const view = this._view(id);
@@ -1129,6 +1163,9 @@ class LuchToggle extends QuickMenuToggle {
             this._section.addMenuItem(row);
             this._section.addMenuItem(row.options);
         }
+
+        if (miracast && possible.length === 0 && tvs.length + speakers.length > 0)
+            this._addMiracastSearch();
 
         // Receivers that are off on this network, under one "Turn on…": open it, tap a TV, it turns on (Wake-on-LAN
         // or the remote's Bluetooth signal).
@@ -1465,7 +1502,18 @@ class LuchToggle extends QuickMenuToggle {
         });
     }
 
+    /** "Search Miracast screens" with what to do on the TV: a full search now (luchd searches in bursts anyway). */
+    _addMiracastSearch() {
+        const label = Miracast.searchLabel(Boolean(this._finding), T);
+        this._section.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+        const item = this._section.addAction(label, () => this._proxy.FindAsync('miracast')
+            .catch(e => logError(e, 'Luch: find')));
+        item.setSensitive(label === T.miracastSearch);
+        this._section.addMenuItem(new PopupMenu.PopupMenuItem(T.miracastHint, {reactive: false}));
+    }
+
     destroy() {
+        this._picker(false);
         this._stopStats();
         if (this._levelsTimer)
             GLib.source_remove(this._levelsTimer);

@@ -123,6 +123,9 @@ learning = Натисніть кнопку живлення на пульті т
 
 not-listed = Не видно телевізора?
 search-harder = Шукати наполегливіше
+miracast-search = Шукати Miracast-екрани
+miracast-hint = Відкрийте на ТБ «Screen Mirroring» (Miracast, «Дублювання екрана»).
+maybe-screens = Можливо, екрани (Miracast не відповів)
 add-address = Додати за адресою…
 add-title = Додати приймач
 add-text = Його адреса або посилання з QR-коду. Спершу відкрийте на ньому Luch.

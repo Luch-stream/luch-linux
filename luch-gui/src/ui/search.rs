@@ -43,6 +43,33 @@ impl Draw<'_> {
         }
     }
 
+    /// "Search Miracast screens" whatever the list holds, with what to do on the TV, and the rows that only may be
+    /// screens (heard over Wi-Fi Direct without a Wi-Fi Display answer) under it.
+    pub(super) fn miracast(&mut self, ui: &mut Ui, maybe: &[crate::receivers::Receiver]) {
+        let running = self.model.search.as_ref().is_some_and(|s| s.running);
+        let said = self.texts.t("miracast-search");
+        let text = format!("{}  {said}", icon::SEARCH);
+        let clicked = ui
+            .add_enabled_ui(!running, |ui| {
+                widgets::words(widgets::wide(ui, &text), &said).clicked()
+            })
+            .inner;
+        if clicked {
+            self.out.extend(self.model.find_miracast());
+        }
+        ui.label(
+            RichText::new(self.texts.t("miracast-hint"))
+                .small()
+                .color(self.p.muted),
+        );
+        if !maybe.is_empty() {
+            ui.label(RichText::new(self.texts.t("maybe-screens")).family(bold()));
+            for r in maybe {
+                self.receiver(ui, r);
+            }
+        }
+    }
+
     fn rung(&self, ui: &mut Ui, rung: &Rung) {
         let name = match rung.name.as_str() {
             "mdns" => self.texts.t("rung-mdns"),

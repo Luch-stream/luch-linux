@@ -123,6 +123,9 @@ learning = Нажмите кнопку питания на пульте ТВ.
 
 not-listed = Не видно телевизора?
 search-harder = Искать настойчивее
+miracast-search = Искать Miracast-экраны
+miracast-hint = Откройте на ТВ «Screen Mirroring» (Miracast, «Дублирование экрана»).
+maybe-screens = Возможно, экраны (Miracast не ответил)
 add-address = Добавить по адресу…
 add-title = Добавить приёмник
 add-text = Его адрес или ссылка из QR-кода. Сначала откройте на нём Луч.

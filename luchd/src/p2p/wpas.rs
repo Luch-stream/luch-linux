@@ -4,7 +4,7 @@
 //! an old "not available"); whether a TV runs its own group; and joining such a group, which NetworkManager never
 //! does. wpa_supplicant answers only root unless its D-Bus policy lets a group in (docs/wifi-direct.md).
 
-use std::{collections::HashMap, time::Duration};
+use std::collections::HashMap;
 
 use zbus::{
     zvariant::{ObjectPath, OwnedValue, Value},
@@ -13,7 +13,7 @@ use zbus::{
 
 use super::{
     bus::{self, field, Bus},
-    wfd, Role, Sink, Started,
+    gather, guessed, wfd, Role, Search, Sink, Started, HEARD_P2P,
 };
 
 pub const NAME: &str = "fi.w1.wpa_supplicant1";
@@ -22,9 +22,6 @@ const IFACE: &str = "fi.w1.wpa_supplicant1.Interface";
 pub const P2P: &str = "fi.w1.wpa_supplicant1.Interface.P2PDevice";
 const PEER: &str = "fi.w1.wpa_supplicant1.Peer";
 const GROUP: &str = "fi.w1.wpa_supplicant1.Group";
-
-/// How often the peer list is read during a search.
-const POLL: Duration = Duration::from_millis(250);
 
 /// What wpa_supplicant lets us do.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -134,43 +131,72 @@ impl Wpas {
             .await
     }
 
-    /// Searches for `within` (or until the sink at `want` is heard) and returns the Miracast sinks heard.
-    pub async fn find(&self, within: Duration, want: Option<&str>) -> Result<Vec<Sink>, String> {
-        let secs = within.as_secs().max(1) as i32;
-        let args: HashMap<&str, Value> = HashMap::from([("Timeout", Value::from(secs))]);
-        self.bus.call(&self.dev, P2P, "Find", &(args,)).await?;
-        let until = tokio::time::Instant::now() + within;
-        let mut sinks = Vec::new();
-        loop {
-            sinks.clear();
-            let peers = self
-                .bus
-                .get(&self.dev, P2P, "Peers")
-                .await
-                .map(|v| bus::paths(&v))
-                .unwrap_or_default();
-            for p in peers {
-                if let Some(s) = self.sink(&p).await {
-                    sinks.push(s);
-                }
-            }
-            let heard = want.is_some_and(|w| sinks.iter().any(|s| s.addr == w));
-            if heard || tokio::time::Instant::now() >= until {
-                break;
-            }
-            tokio::time::sleep(POLL).await;
+    /// The listen phase of our searches on social channel `ch` (1, 6 or 11): the Wi-Fi network's, so that it
+    /// costs that network nothing.
+    pub async fn listen_on(&self, ch: u8) -> Result<(), String> {
+        let c: HashMap<&str, Value> = HashMap::from([
+            ("ListenRegClass", Value::from(81u32)),
+            ("ListenChannel", Value::from(u32::from(ch))),
+        ]);
+        self.bus
+            .set(&self.dev, P2P, "P2PDeviceConfig", Value::from(c))
+            .await
+    }
+
+    /// Searches as `s` says (or until the peer at `want` is heard): the sinks and possible screens heard.
+    pub async fn find(&self, s: &Search<'_>, want: Option<&str>) -> Result<Vec<Sink>, String> {
+        let secs = s.within.as_secs().max(1) as i32;
+        let device = self.bus.signals(&self.dev, P2P).await?;
+        let changed = self
+            .bus
+            .signals_under(
+                &format!("{}/Peers", self.dev),
+                "org.freedesktop.DBus.Properties",
+                "PropertiesChanged",
+            )
+            .await?;
+        let mut args: HashMap<&str, Value> = HashMap::from([("Timeout", Value::from(secs))]);
+        if s.how != super::Discovery::Full {
+            args.insert("DiscoveryType", Value::from(s.how.as_str()));
         }
+        self.bus.call(&self.dev, P2P, "Find", &(args,)).await?;
+        let first = self
+            .bus
+            .get(&self.dev, P2P, "Peers")
+            .await
+            .map(|v| bus::paths(&v))
+            .unwrap_or_default();
+        let sinks = gather(
+            first,
+            device,
+            changed,
+            |p| async move { self.sink(&p).await },
+            s.within,
+            want,
+            s.heard,
+            s.stop.clone(),
+        )
+        .await;
         let _ = self.bus.call(&self.dev, P2P, "StopFind", &()).await;
         Ok(sinks)
     }
 
-    /// A peer as a sink, if it is one (WFD IE of a sink).
+    /// A peer as a picker lists it (`wfd::listing`, with its WSC category), and an MS-MICE sink's details from its
+    /// WSC vendor extensions.
     pub async fn sink(&self, path: &str) -> Option<Sink> {
         let p = self.bus.get_all(path, PEER).await.ok()?;
-        let wfd = wfd::parse(&field(&p, "IEs", bus::bytes)?).filter(wfd::Info::is_sink)?;
+        let ie = wfd::parse(&field(&p, "IEs", bus::bytes).unwrap_or_default());
         let addr = bus::mac(&field(&p, "DeviceAddress", bus::bytes)?)?;
         let owner = field(&p, "groupcapability", bus::uint).is_some_and(|c| c & 1 != 0)
             || p.get("Groups").is_some_and(|g| !bus::paths(g).is_empty());
+        let category = field(&p, "PrimaryDeviceType", bus::bytes)
+            .filter(|t| t.len() == 8)
+            .map(|t| u16::from_be_bytes([t[0], t[1]]))
+            .filter(|c| *c != 0);
+        let mice = p.get("VendorExtension").and_then(|v| match &**v {
+            zbus::zvariant::Value::Array(a) => a.iter().find_map(|e| wfd::mice(&bus::bytes(e)?)),
+            _ => None,
+        });
         let model = [
             field(&p, "Manufacturer", bus::string),
             field(&p, "ModelName", bus::string),
@@ -180,17 +206,28 @@ impl Wpas {
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join(" ");
+        let name = field(&p, "DeviceName", bus::string)
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| addr.clone());
+        let possible = match wfd::listing(ie.as_ref(), category, &name, &model) {
+            wfd::Listing::Sink => false,
+            // An MS-MICE sink says what it is in its vendor extension.
+            wfd::Listing::Possible | wfd::Listing::No if mice.is_some() && ie.is_none() => false,
+            wfd::Listing::Possible => true,
+            wfd::Listing::No => return None,
+        };
         Some(Sink {
-            name: field(&p, "DeviceName", bus::string)
-                .filter(|n| !n.is_empty())
-                .unwrap_or_else(|| addr.clone()),
+            name,
             addr,
             model,
-            wfd,
+            wfd: ie.unwrap_or_else(guessed),
             owner,
             // dBm to a percentage as NetworkManager shows it: -100 is 0, -50 and above is 100.
             signal: field(&p, "level", bus::int).map(|dbm| (2 * (dbm + 100)).clamp(0, 100) as u8),
             path: path.to_string(),
+            possible,
+            heard: HEARD_P2P,
+            mice,
         })
     }
 

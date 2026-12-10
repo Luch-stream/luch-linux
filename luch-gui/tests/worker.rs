@@ -34,6 +34,8 @@ struct State {
     /// A second receiver is listed, for groups.
     den: bool,
     local_in_step: bool,
+    /// What the window said of itself as a picker (`Picker`), apart from the calls the tests compare.
+    picker: Vec<bool>,
 }
 
 type Shared = Arc<Mutex<State>>;
@@ -278,6 +280,10 @@ impl FakeLuchd {
         "{}".into()
     }
 
+    fn picker(&self, open: bool) {
+        self.0.lock().unwrap().picker.push(open);
+    }
+
     async fn find(&self, mode: &str, #[zbus(signal_emitter)] e: SignalEmitter<'_>) {
         self.0.lock().unwrap().calls.push(format!("Find {mode}"));
         let status =
@@ -446,6 +452,19 @@ async fn learns_everything_when_luchd_appears() {
                     update_check: true,
                 })
             && m.update.current == "0.5.2"
+    })
+    .await;
+    // The window is a picker: luchd searches for Miracast screens while it is open (and stops when the window's
+    // connection leaves the bus).
+    rig.until("the picker said open", |_, f| {
+        f.lock().unwrap().picker == [true]
+    })
+    .await;
+    // "Search Miracast screens" asks for that search alone.
+    let find = rig.model.find_miracast();
+    rig.send(find);
+    rig.until("a Miracast search", |_, f| {
+        f.lock().unwrap().calls.iter().any(|c| c == "Find miracast")
     })
     .await;
 }

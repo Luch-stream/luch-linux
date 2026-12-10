@@ -2,7 +2,8 @@
 //! Direct address>`). A TV that is also on the LAN (found by mDNS, SSDP, Cast, MS-MICE) is one row, not two: its
 //! Wi-Fi Direct way takes the LAN row's address when it can be told to be the same TV. By the address its WFD IE
 //! gives (subelement 8), by its MAC (a Wi-Fi Direct device address is mostly the Wi-Fi MAC with the "locally
-//! administered" bit set), or by an exact, unique name.
+//! administered" bit set), or by an exact, unique name. A possible screen (no WFD IE) is never merged: a row of its
+//! own, marked. While a picker is open (scout.rs) nothing heard is forgotten.
 
 use std::{
     collections::HashMap,
@@ -17,6 +18,17 @@ use crate::tv::{Entry, Kind};
 const FORGET_AFTER: Duration = Duration::from_secs(300);
 
 static SEEN: Mutex<Option<HashMap<String, (Sink, Instant)>>> = Mutex::new(None);
+/// A picker is open: what was heard stays listed until it closes.
+static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Holds what was heard while a picker is open (`true`), or lets it age again.
+pub fn hold(on: bool) {
+    HELD.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn kept(t: &Instant) -> bool {
+    HELD.load(std::sync::atomic::Ordering::Relaxed) || t.elapsed() < FORGET_AFTER
+}
 
 /// Held by tests that list TVs while another one notes sightings of its own.
 #[cfg(test)]
@@ -32,9 +44,15 @@ pub fn note(sinks: &[Sink]) {
     let mut g = SEEN.lock().unwrap();
     let seen = g.get_or_insert_with(HashMap::new);
     for s in sinks {
-        seen.insert(s.addr.clone(), (s.clone(), Instant::now()));
+        // Heard again without its WFD IE (NetworkManager keeps none for a probe without ours): what it said
+        // before stands.
+        let s = match seen.get(&s.addr) {
+            Some((old, t)) if s.possible && !old.possible && kept(t) => old.clone(),
+            _ => s.clone(),
+        };
+        seen.insert(s.addr.clone(), (s, Instant::now()));
     }
-    seen.retain(|_, (_, t)| t.elapsed() < FORGET_AFTER);
+    seen.retain(|_, (_, t)| kept(t));
 }
 
 pub fn fresh() -> Vec<Sink> {
@@ -42,7 +60,7 @@ pub fn fresh() -> Vec<Sink> {
     let mut v: Vec<Sink> = g
         .iter()
         .flat_map(|m| m.values())
-        .filter(|(_, t)| t.elapsed() < FORGET_AFTER)
+        .filter(|(_, t)| kept(t))
         .map(|(s, _)| s.clone())
         .collect();
     v.sort_by(|a, b| (&a.name, &a.addr).cmp(&(&b.name, &b.addr)));
@@ -117,10 +135,24 @@ pub fn place(sinks: &[Sink], lan: &[Entry], arp: &str) -> Vec<Entry> {
                     .collect();
                 (named.len() == 1).then(|| named[0])
             };
-            let address = by_ip
-                .or_else(|| by_mac().map(|e| e.address.clone()))
-                .or_else(|| by_name().map(|e| e.address.clone()))
-                .unwrap_or_else(|| format!("p2p:{}", s.addr));
+            // An MS-MICE sink's own addresses (its WSC vendor extension) tell its LAN row too.
+            let by_mice = || {
+                s.mice.as_ref().and_then(|m| {
+                    m.ips
+                        .iter()
+                        .map(|ip| ip.to_string())
+                        .find(|ip| lan.iter().any(|e| &e.address == ip))
+                })
+            };
+            let address = if s.possible {
+                None
+            } else {
+                by_ip
+                    .or_else(by_mice)
+                    .or_else(|| by_mac().map(|e| e.address.clone()))
+                    .or_else(|| by_name().map(|e| e.address.clone()))
+            }
+            .unwrap_or_else(|| format!("p2p:{}", s.addr));
             Entry {
                 kind: Kind::Miracast,
                 id: format!("miracast:{}", s.addr),
@@ -132,6 +164,7 @@ pub fn place(sinks: &[Sink], lan: &[Entry], arp: &str) -> Vec<Entry> {
                 can: Kind::Miracast.can().to_vec(),
                 screen: true,
                 media_last: false,
+                possible: s.possible,
             }
         })
         .collect()
@@ -151,6 +184,9 @@ mod tests {
             owner: false,
             signal: None,
             path: String::new(),
+            possible: false,
+            heard: crate::p2p::HEARD_P2P,
+            mice: None,
         }
     }
 
@@ -166,6 +202,7 @@ mod tests {
             can: kind.can().to_vec(),
             screen: true,
             media_last: false,
+            possible: false,
         }
     }
 
@@ -298,5 +335,42 @@ mod tests {
         assert!(same_device("02:11:22:33:44:55", "00:11:22:33:44:55"));
         assert!(!same_device("02:11:22:33:44:55", "00:11:22:33:44:56"));
         assert!(!same_device("02:11:22:33:44:55", "not a mac"));
+    }
+
+    /// A possible screen is a row of its own even beside its LAN row; an MS-MICE sink's own address places it.
+    #[test]
+    fn a_possible_screen_stays_apart_and_a_mice_address_places_a_sink() {
+        let arp = "IP address       HW type     Flags       HW address            Mask     Device
+192.168.1.21     0x1         0x2         a8:23:fe:00:00:21     *        wlan0
+";
+        let mut maybe = sink("aa:23:fe:00:00:21", "[TV] Samsung 7 Series (55)", &SINK_IE);
+        maybe.possible = true;
+        let mut mice = sink("02:00:00:00:00:81", "DESKTOP-1", &SINK_IE);
+        mice.mice = Some(wfd::Mice {
+            host: "DESKTOP-1".into(),
+            ips: vec!["192.168.1.60".parse().unwrap()],
+        });
+        let lan = [
+            lan(
+                Kind::Dlna,
+                "dlna:uuid:1",
+                "[TV] Samsung 7 Series (55)",
+                "192.168.1.21",
+            ),
+            lan(
+                Kind::Miracast,
+                "miracast:desktop-1@192.168.1.60",
+                "Office",
+                "192.168.1.60",
+            ),
+        ];
+        let rows = place(&[maybe, mice], &lan, arp);
+        assert_eq!(rows[0].address, "p2p:aa:23:fe:00:00:21");
+        assert!(rows[0].possible);
+        assert_eq!(rows[1].address, "192.168.1.60");
+        let groups = tv::group(lan.iter().cloned().chain(rows));
+        let alone = groups.iter().find(|g| g.ways[0].possible).unwrap();
+        assert_eq!(tv::describe(alone)["possible"], true);
+        assert_eq!(groups.len(), 3);
     }
 }

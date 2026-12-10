@@ -123,6 +123,9 @@ learning = Press the power key on the TV's remote.
 
 not-listed = TV not listed?
 search-harder = Search Harder
+miracast-search = Search Miracast Screens
+miracast-hint = Open Screen Mirroring (Miracast) on the TV.
+maybe-screens = Maybe screens (no Miracast answer yet)
 add-address = Add by Address…
 add-title = Add a Receiver
 add-text = Its address, or the link in its QR code. Open Luch on it first.

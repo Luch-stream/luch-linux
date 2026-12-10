@@ -8,12 +8,25 @@ network, and uses this layer only for its checks (below).
 
 ## What it does
 
-- **Find** (`luchctl find miracast`, also part of `find all`; never automatic, a search takes the radio off its
-  channel for a moment): the TVs nearby with what their WFD IE says: sink or source (only sinks are listed), session
+- **Find**: by itself in short bursts while a picker is open (the GNOME menu, luch-gui's window, a `Find` waiting;
+  below, "Searching in the background"), and when asked (`luchctl find miracast`, also part of `find all`): the TVs
+  nearby with what their WFD IE says: sink or source (only sinks are listed), session
   available, RTSP port, throughput, HDCP, UIBC, coupled sink, R2 role, whether the TV keeps its own group. Each is a
   row of `Devices` with kind `miracast`; a TV that is also on the LAN (mDNS, SSDP, Cast, MS-MICE) stays one row when it
   can be told: by the LAN address in its WFD IE (subelement 8), by its MAC (a Wi-Fi Direct address is mostly the
   Wi-Fi MAC with the locally administered bit set), or by an exact name no other row has.
+- **Possible screens**: a peer that answered without a WFD IE is not dropped. NetworkManager cannot send our WFD IE
+  while it searches (its `StartFind` takes none until NetworkManager MR !2489), and the Wi-Fi Display spec lets a
+  sink leave its own IE out of an answer to a probe without one, so such a TV shows up in NetworkManager with empty
+  `WfdIEs`. It is listed as a row of its own marked `possible` (never a printer by its name or WSC category, never a
+  source), under the Miracast search; connecting to it works, as NetworkManager sets our WFD IE before GO negotiation,
+  and its IE is read again once connected. A peer whose IE comes later (`PropertiesChanged`) becomes a plain sink.
+- **Passive**: a TV that keeps its own group (a Roku) sends beacons as `DIRECT-…` with its WFD IE. They are read from
+  the Wi-Fi scan results the kernel keeps (nl80211 `GET_SCAN`, which needs no root), at every burst, without a search.
+  Samsung and LG TVs wait in listen and send no beacons: only a search finds them.
+- **MS-MICE in P2P answers**: a Windows "Wireless Display" or another MS-MICE sink puts its host name and addresses in
+  a WSC vendor extension (MS-MICE 2.2.8). wpa_supplicant gives it (`VendorExtension` of a peer; NetworkManager does
+  not, NM #1828): such a sink becomes an MS-MICE row at that address, mirrored over the LAN without a group.
 - **Connect**: GO negotiation, or joining the group a TV keeps (a Roku); the channel; addresses; timeouts with
   reasons in words. **Close**, and **cleanup** of groups left from before.
 - **Say what is missing**: `luchctl wifi-direct` (D-Bus `WifiDirect`).
@@ -101,6 +114,103 @@ status 1 ("information currently unavailable"). luchd waits, and does not ask ag
 twice). A Samsung was seen to go from `0x0111` to `0x0101` during the prompt and for a while after a session, and
 NetworkManager may keep an old value for long: availability is shown, never used to hide a TV. NetworkManager gives
 up after 45 s; the person's time for the prompt is that, at most.
+
+## Searching in the background
+
+GNOME's Network Displays searches all the time its window is open, restarting every 20 s. Each NetworkManager
+`StartFind` is a full scan of every channel first (wpa_supplicant's `start_with_full`), then rounds of a scan of the
+social channels 1, 6 and 11 and a listen of 100–300 ms; on a computer with one radio all of that is time away from the
+Wi-Fi network's channel. So luchd searches only while a person is choosing a screen, in bursts, and not for ever
+(`luch_proto::scout`, the same schedule in luch-win):
+
+| When | What |
+|---|---|
+| The first picker opens (`Picker(true)`: the GNOME menu, luch-gui's window; or a client's `Find`) | a 12 s burst with a full scan first |
+| While open | an 8 s burst of the social channels every 42 s, from the start of one to the next |
+| Open 2 minutes | every 75 s |
+| 5 minutes with nothing done in it | none, until the person does something (opens it again, `Find`, "Search Miracast screens") |
+| The last picker closes | `StopFind` at once |
+| This computer shows something (any way), has a direct connection or a Miracast group | none |
+| A Miracast TV being connected to | the burst running ends at once (its `StopFind` would break the negotiation), none until the group is up |
+| "Search Miracast screens" (`Find("miracast")`) | a full search now, the burst running ended for it; it counts as one of the schedule's |
+| `MiracastSearch` off | none (asked-for searches still run) |
+
+One search per burst: never restarted while it runs (a restart is a new full scan). Peers come by signals
+(NetworkManager's `PeerAdded`, `PeerRemoved` and each peer's `PropertiesChanged`; wpa_supplicant's `DeviceFound`,
+`DeviceLost` and `PropertiesChanged`), read again when they change, and listed as they come. A TV found while a
+picker is open stays listed until the last one closes (otherwise 5 minutes after it was last heard).
+
+Through wpa_supplicant (its D-Bus open to the person): our WFD IE before the search; `DiscoveryType` `social` for
+every burst after the first; and the listen channel moved onto the Wi-Fi network's when that is 1, 6 or 11
+(`P2PDeviceConfig` `ListenRegClass` 81, `ListenChannel`), so the listen phase costs the network nothing. Through
+NetworkManager: `StartFind` with `wfd-ies` (ours) and `discovery-type`, as NetworkManager MR !2489 adds them; a
+NetworkManager without them says `Unsupported options key`, and luchd asks again with `timeout` alone and does not
+try the options again until it restarts.
+
+What a search costs the Wi-Fi network (read from hostap, iwlwifi and mac80211 sources; measured below):
+
+| Step | Away from the network's channel | Notes |
+|---|---|---|
+| Full scan (the first burst only) | 2–5 s in all, in slices: iwlwifi 120 ms away and 30 ms home (`WILD`), 120/120 under load | P2P scans never use iwlwifi's fragmented type; mac80211 software scans stay at most 125 ms away at a time |
+| Social scan (1, 6, 11) | tens of ms per round; nothing for the network's own channel when it is 1, 6 or 11 | each round |
+| Listen | 100–300 ms per round (1–3 × 100 TU) | free when the listen channel is the network's (above) |
+| Pause between rounds | wpa_supplicant's `p2p_search_delay`, 500 ms at home | only while connected |
+| In all, during a burst | bursts of 100–300 ms latency about once a second, 20–40 % of airtime away | the AP buffers frames meanwhile (power save): delayed, not lost |
+
+So an 8 s burst every 42 s costs a call or a stream a hiccup now and then; while luchd itself shows something, no
+burst runs.
+
+Measured on the test laptop (2026-12-10; Intel CNVi, NetworkManager 1.56.0, wpa_supplicant 2.11; the network on
+channel 52, 5 GHz, 160 MHz wide; the AP 1 hop away): `ping -n -i 0.02 <gateway>` for 12 s, a NetworkManager
+`StartFind {timeout: 10}` 1 s in (a full search: NetworkManager 1.56 has no `discovery-type`), twice, with a plain
+12 s before each:
+
+| | Pings | Mean | p50 | p95 | p99 | Max | Over 50 ms | Over 100 ms | Lost |
+|---|---|---|---|---|---|---|---|---|---|
+| No search (2 runs) | 586, 585 | 3.1, 2.2 ms | 1.7, 1.4 | 8.2, 6.4 | 20.8, 9.0 | 89, 14 | 2, 0 | 0 | 1, 0 |
+| NetworkManager's search, 10 s (2 runs) | 582, 581 | 17.4, 17.0 ms | 2.5, 2.3 | 90, 91 | 119, 117 | 132, 122 | 82, 81 | 20, 21 | 0 |
+
+So a search delays about one packet in seven by 50–130 ms while it runs, and loses none: the AP buffers frames while
+the radio is away. An 8 s burst every 42 s gives a video call that much jitter for 8 s in each 42 s; this is why bursts
+run only while a picker is open and never while luchd shows something. Not measured yet: wpa_supplicant's social
+search (`DiscoveryType` `social`; on this laptop wpa_supplicant's D-Bus is root's only, and opening it needs the
+policy below, installed with sudo), and a network on 2.4 GHz channel 1, 6 or 11, where the listen phase would cost
+nothing.
+
+What else the laptop showed:
+
+- NetworkManager 1.56.0 refuses both search options, with its own error name:
+  `org.freedesktop.NetworkManager.Device.InvalidArgument: Unsupported options key "discovery-type"` (and the same for
+  `"wfd-ies"`). luchd remembers it and searches plainly from then on (`p2p/nm.rs`).
+- `StartFind` is allowed to luchd (a systemd user service, in the user's manager session) and refused over SSH
+  (`org.freedesktop.NetworkManager.wifi.scan request failed: not authorized`). So `luchctl find miracast` from an SSH
+  shell asks luchd, which can; a test tool run over SSH needs `systemd-run --user --pipe --wait`.
+- The radio: `#{ managed } <= 1, #{ P2P-client, P2P-GO } <= 1, #{ P2P-device } <= 1, #channels <= 2`, so a group can
+  stay on another channel than the network's. The regulatory domain is unset (`country 00`), so 5 GHz is passive scan
+  only, and the group goes on 2.4 GHz.
+- The scan dump (`iw dev <wifi> scan dump`, nl80211's `GET_SCAN`) is readable without root, but while connected it
+  holds only what the last scan saw (one network here): `DIRECT-` beacons are heard passively only after a scan,
+  NetworkManager's or a search's.
+- No peers were heard in either search: no Miracast sink nearby had screen mirroring open.
+
+And the Windows 10 PC next to it (MediaTek MT7925 Wi-Fi 7, driver 3.5.0.1383; `netsh wlan show drivers`: "Wireless
+Display Supported: Yes (Graphics Driver: Yes, Wi-Fi Driver: Yes)", no hosted network), luch-win's watcher alone in a
+console program, unpackaged, over SSH: `WiFiDirectDevice.GetDeviceSelector(AssociationEndpoint)`, a `DeviceWatcher`
+with `System.Devices.WiFiDirect.InformationElements`, 15 s. It starts (Started, then EnumerationCompleted, then
+Stopped), with no error and no device. With the laptop's NetworkManager searching for 25 s at the same time, neither
+heard the other: a computer searching is no sink, and a watcher does not make Windows findable (that needs the
+"Connect" app or a `WiFiDirectAdvertisementPublisher`). A Windows sink for the laptop to find is the next check: the
+"Connect" app open on the PC, and on the laptop `luchctl find miracast`.
+
+## Sinks tested
+
+| Sink | How | Found | WFD IE without ours | Connected | Notes |
+|---|---|---|---|---|---|
+| wpa_supplicant sink (`wifi_display=1`), mac80211_hwsim | contrib/tests/p2p-hwsim.sh | see the hwsim section | yes (wpa_supplicant always sends it) | — | stock wpa_supplicant cannot be strict |
+| Same with `wifi_display=0` (stands in for a strict sink) | same | as a possible screen | no | — | |
+| Fakes (`p2p/fake.rs`): Samsung-, Roku-, LG-like, one that asks, one that refuses, a strict one, a GO beacon | `cargo test -p luchd p2p::` | yes | scripted | yes (fakes) | |
+| Samsung, LG, Windows Wireless Display, Roku | not yet: no such sink near the test laptop | | | | capture whether each answers a probe without a WFD IE with its own |
+| A Windows 10 PC as the sink (MediaTek MT7925; `netsh wlan show drivers`: "Wireless Display Supported: Yes") | the "Connect" app on the PC, the laptop searching | not yet | | | its watcher runs unpackaged and hears nothing without a sink nearby (above) |
 
 ## Requirements
 
@@ -201,6 +311,27 @@ What an Intel laptop running a current distribution says, read without root and 
   LG webOS, an Android phone's association request captured over the air, gnome-network-displays' source IE), all
   subelements, broken IEs. `channel.rs`: `iw` output of an Intel and a Realtek card, the channel choice in every case.
   `probe.rs`: every reason. `sightings.rs`: one row per TV.
+- The fakes also hold a strict sink (its WFD IE only in answers to a probe carrying ours), a peer heard late whose IE
+  comes later still (by signals, no polling), a Windows Wireless Display with its MS-MICE vendor extension, and
+  NetworkManager with and without `StartFind`'s options (refused with "Unsupported options key", as NetworkManager
+  before MR !2489). `tests.rs` checks: the strict sink a possible screen through NetworkManager alone and connected all
+  the same (its IE read again after the group is up), a sink through NetworkManager with options and through
+  wpa_supplicant; the options refused once, then a plain search; `social` and the listen channel set before the
+  search; a search stopped by the picker closing; the MICE address.
+- `scout.rs` (and `luch-proto/src/scout.rs`, shared with luch-win): the schedule on a paused clock, from opening to
+  idle, the burst running stopped when the last picker closes, none while showing. `beacons.rs`: a scan dump from
+  nl80211 with a group owner's `DIRECT-` beacon carrying a WFD IE, and the ones dropped (a network that is no group,
+  a printer's group without WFD, a beacon too old).
+- `contrib/tests/p2p-hwsim.sh` (root; a Lima VM on a Mac, or CI `.github/workflows/p2p-hwsim.yml` where the
+  runner's kernel has `mac80211_hwsim`): the real NetworkManager and wpa_supplicant on simulated radios, with two TVs
+  that are wpa_supplicants of their own: a sink with its WFD IE, and one with `wifi_display=0` standing in for a sink
+  that leaves its IE out for sources without one (stock wpa_supplicant always sends it, so the strict case is
+  approximated). Checked: NetworkManager's `StartFind` lists both, the second with empty `WfdIEs` (a "possible
+  screen"), `PeerAdded` for each; `StartFind` with `discovery-type` is taken or refused with "Unsupported options
+  key"; `StopFind`; wpa_supplicant's own `Find` with `DiscoveryType` `start_with_full` and `social`, timed; a TV
+  keeping its own group seen passively, its `DIRECT-` beacon with the WFD IE in `iw dev wlan0 scan dump` read by a
+  user without root. Not yet run: no VM was at hand; the first real run will record the versions, the error text and
+  the timings here.
 
 ## Real-device test plan
 

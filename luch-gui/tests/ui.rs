@@ -1018,3 +1018,25 @@ fn every_group_state_draws_in_every_language() {
         }
     }
 }
+
+#[test]
+fn miracast_screens_are_searched_for_beside_a_list_and_maybe_screens_come_under_the_search() {
+    let mut m = model();
+    let maybe = Receiver {
+        possible: true,
+        can: vec!["mirror".into()],
+        ..receiver("miracast:02:00:00:00:00:88", "Strict TV")
+    };
+    m.apply(
+        Event::Receivers(vec![receiver("a", "Living room"), maybe]),
+        Instant::now(),
+    );
+    let mut h = window(m, "en");
+    h.set_size(eframe::egui::vec2(460.0, 1400.0));
+    h.run_steps(2);
+    h.get_by_label("Open Screen Mirroring (Miracast) on the TV.");
+    h.get_by_label("Maybe screens (no Miracast answer yet)");
+    h.get_by_label("Show: Strict TV");
+    press(&mut h, "Search Miracast Screens");
+    assert_eq!(h.state().sent, [Command::FindMiracast]);
+}

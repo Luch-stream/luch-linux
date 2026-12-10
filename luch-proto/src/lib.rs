@@ -4,9 +4,10 @@
 //! copies (`red`), the session numbers (`session`), H.264 parameter sets that a decoder shows at once (`h264`), the
 //! TV's volume and battery as senders show them (`levels`), what it shows and the controls for it (`show`), the text
 //! rule for what others made up (`text`), a problem report's files and a TV's report that a computer joins
-//! (`report_files`) and, with the `crypt` feature, pairing's commitments and sealed media (`crypt`), and with the
-//! `crash` feature the automatic crash reports every program sends (`crash`). No platform code: it builds for Linux,
-//! Windows and anything else Rust targets.
+//! (`report_files`), Wi-Fi Display's information elements and the frames around them (`wfd`), when a search for
+//! Miracast screens runs (`scout`) and, with the `crypt` feature, pairing's commitments and sealed media (`crypt`),
+//! and with the `crash` feature the automatic crash reports every program sends (`crash`). No platform code: it
+//! builds for Linux, Windows and anything else Rust targets.
 
 pub mod color;
 pub mod control;
@@ -25,10 +26,12 @@ pub mod red;
 pub mod report_files;
 #[cfg(feature = "schema")]
 pub mod schema;
+pub mod scout;
 pub mod screen_ask;
 pub mod session;
 pub mod show;
 pub mod text;
+pub mod wfd;
 pub mod wire;
 
 /// The plain control port's version (older receivers); `VERSION_TLS` on the TLS port, with pairing (PROTOCOL.md 3a).
