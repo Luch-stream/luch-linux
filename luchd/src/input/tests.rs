@@ -373,7 +373,8 @@ async fn portal_session_permission_and_injection() {
     fake_portal::UNSTALL.notify_waiters();
     drop(stuck);
 
-    // A dialog nobody answers (a locked screen): a Stop takes it away (the session is closed) and ends the wait.
+    // A dialog nobody answers (a locked screen): a Stop takes it away (its request closed, then the session: closing
+    // the session alone leaves GNOME's dialog up) and ends the wait.
     fake_portal::STALL_START.store(true, std::sync::atomic::Ordering::SeqCst);
     let cancel = Arc::new(tokio::sync::Notify::new());
     let mark = len(&log);
@@ -398,10 +399,10 @@ async fn portal_session_permission_and_injection() {
         .expect("the stop ends the wait")
         .unwrap();
     assert_eq!(r.err().as_deref(), Some(crate::mirror::PORTAL_STOPPED));
-    let calls = calls_after(&log, mark, 5).await;
+    let calls = calls_after(&log, mark, 6).await;
     assert!(
         calls.iter().any(|c| c == "Start")
-            && calls.last().map(String::as_str) == Some("Session.Close"),
+            && calls.ends_with(&["Request.Close".to_string(), "Session.Close".to_string()]),
         "{calls:?}"
     );
     fake_portal::STALL_START.store(false, std::sync::atomic::Ordering::SeqCst);

@@ -138,7 +138,8 @@ cannot show this screen", "enabled": false, "reason": "cannot show this screen"}
 ### `AddReceiver(s link) → s`
 
 Добавляет приёмник по его QR-ссылке (`luch://connect?host=…&port=…&t=…`) или адресу (`host[:port]`), проверив
-пробным `hello`. Возвращает id. `luchctl add <ссылка|адрес>`.
+пробным `hello`. Возвращает id; уже известный приёмник остаётся по адресу, где его нашли первым (`luchctl add` об
+этом говорит). Свой приёмник этого компьютера (luch-recv) — ошибка с объяснением. `luchctl add <ссылка|адрес>`.
 
 ### `MediaGo(s id, s to)`
 

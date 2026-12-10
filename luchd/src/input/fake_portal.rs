@@ -154,10 +154,17 @@ impl FakeRemote {
         options: HashMap<String, OwnedValue>,
         #[zbus(header)] hdr: Header<'_>,
         #[zbus(connection)] conn: &Connection,
+        #[zbus(object_server)] server: &zbus::ObjectServer,
     ) -> zbus::zvariant::OwnedObjectPath {
         self.0.note("Start".into());
         if STALL_START.load(std::sync::atomic::Ordering::SeqCst) {
-            return request_path(&hdr, &options);
+            // Its dialog stays up until the request is closed.
+            let path = request_path(&hdr, &options);
+            server
+                .at(path.as_str(), FakeRequest(self.0.clone()))
+                .await
+                .unwrap();
+            return path;
         }
         let mut props: HashMap<String, Value> = HashMap::new();
         props.insert("position".into(), Value::from((1920i32, 0i32)));
@@ -332,6 +339,16 @@ impl FakeCast {
 }
 
 struct FakeSession(Shared);
+
+/// A request whose dialog is up.
+struct FakeRequest(Shared);
+
+#[zbus::interface(name = "org.freedesktop.portal.Request")]
+impl FakeRequest {
+    fn close(&self) {
+        self.0.note("Request.Close".into());
+    }
+}
 
 #[zbus::interface(name = "org.freedesktop.portal.Session")]
 impl FakeSession {

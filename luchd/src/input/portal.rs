@@ -101,8 +101,10 @@ pub async fn open(
         )
         .await
         .map_err(e)?;
+        let options = Default::default();
+        let token = crate::mirror::handle_token(&options);
         let started = match crate::mirror::dialog(
-            rd.start(&session, None, Default::default()),
+            rd.start(&session, None, options),
             cancel,
             crate::mirror::PORTAL_WAIT,
         )
@@ -110,6 +112,7 @@ pub async fn open(
         {
             Ok(r) => r.map_err(e)?.response().map_err(e)?,
             Err(why) => {
+                crate::mirror::close_request(rd.connection(), token).await;
                 let _ = session.close().await;
                 return Err(why.into());
             }

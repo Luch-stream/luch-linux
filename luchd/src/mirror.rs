@@ -377,6 +377,45 @@ pub(crate) async fn dialog<T>(
         _ = cancel.notified() => Err(PORTAL_STOPPED),
     }
 }
+
+/// The handle token of a portal call's options (ashpd makes one for each call): its Request's object path ends in it.
+pub(crate) fn handle_token<T: serde::Serialize + ashpd::zbus::wire::Type>(
+    options: &T,
+) -> Option<String> {
+    use ashpd::zbus::wire::{serialized::Context, to_bytes, OwnedVariant, LE};
+    let data = to_bytes(Context::new(LE, 0), options).ok()?;
+    let (all, _): (std::collections::HashMap<String, OwnedVariant>, _) = data.deserialize().ok()?;
+    String::try_from(all.get("handle_token")?.try_clone().ok()?).ok()
+}
+
+/// The object path of the portal's Request for a call made on `conn` with `token` (the portal's documented form).
+fn request_path(unique_name: &str, token: &str) -> String {
+    format!(
+        "/org/freedesktop/portal/desktop/request/{}/{token}",
+        unique_name.trim_start_matches(':').replace('.', "_")
+    )
+}
+
+/// The dialog of a portal call given up on (nobody answered it, or the show was stopped) taken away (Request.Close):
+/// closing the session alone leaves xdg-desktop-portal-gnome's dialog on the screen. Nothing happens where the
+/// request is gone already.
+pub(crate) async fn close_request(conn: &ashpd::zbus::Connection, token: Option<String>) {
+    let (Some(token), Some(me)) = (token, conn.unique_name()) else {
+        return;
+    };
+    let path = request_path(me.as_str(), &token);
+    let close = conn.call_method(
+        Some("org.freedesktop.portal.Desktop"),
+        path.as_str(),
+        Some("org.freedesktop.portal.Request"),
+        "Close",
+        &(),
+    );
+    if let Ok(Err(e)) = tokio::time::timeout(Duration::from_secs(2), close).await {
+        eprintln!("[luchd] portal: the dialog's request did not close ({e})");
+    }
+}
+
 const RECEIVER_ENDED: &str = "the receiver ended it: ";
 
 /// A show that ended or did not start for a reason that is nobody's failure: the person cancelled the screen
@@ -2405,15 +2444,12 @@ async fn portal(
             }
             Err(err) => return Err(e(err)),
         }
-        let streams = match dialog(
-            sc.start(&session, None, StartCastOptions::default()),
-            cancel,
-            PORTAL_WAIT,
-        )
-        .await
-        {
+        let options = StartCastOptions::default();
+        let token = handle_token(&options);
+        let streams = match dialog(sc.start(&session, None, options), cancel, PORTAL_WAIT).await {
             Ok(r) => r.map_err(e)?.response().map_err(e)?,
             Err(why) => {
+                close_request(sc.connection(), token).await;
                 let _ = session.close().await;
                 return Err(why.into());
             }
@@ -2611,13 +2647,16 @@ impl Drop for ClosePortal {
 
 /// The capture of a show on its route (x11::route): the portal, the X server (LUCH-44: X11 desktops without the ScreenCast
 /// portal), or the portal and then the X server when the portal refuses or fails, never when the person cancelled
-/// its dialog or the show was stopped. `pick`: the monitor or window the person named (the X11 path's).
+/// its dialog or the show was stopped. `pick`: the monitor or window the person named (the X11 path's). `asks` hears
+/// what is asked of the person from then on (the show's Stats, `asking`) when that changes on the way: the portal did
+/// not share, and the X server waits for a click instead of the dialog.
 async fn capture(
     source: SourceType,
     with_input: bool,
     route: crate::x11::Route,
     pick: Option<crate::x11::Pick>,
     cancel: &tokio::sync::Notify,
+    asks: &(dyn Fn(Value) + Send + Sync),
 ) -> Result<Capture, String> {
     use crate::x11::Route;
     let by_x11 = |pick: Option<crate::x11::Pick>| async move {
@@ -2643,6 +2682,7 @@ async fn capture(
             // Not when the person said no or the show was stopped; a portal without ScreenCast is the X server's.
             Err(e) if !quiet_end(&e) && source != SourceType::VIRTUAL => {
                 eprintln!("[luchd] the portal did not share the screen ({e}); the X server's picture instead");
+                asks(asking(Route::X11, source, pick.is_some()));
                 return by_x11(pick).await;
             }
             r => return r,
@@ -3679,7 +3719,7 @@ fn first_picture(p: &gst::Pipeline, video: bool, picture: bool) -> Result<(), St
             return false;
         }
         sound_let_go = true;
-        if !silence_for_sound(p) {
+        if !silence_for_sound(p, false) {
             return false;
         }
         eprintln!(
@@ -3730,9 +3770,11 @@ fn first_picture(p: &gst::Pipeline, video: bool, picture: bool) -> Result<(), St
     Ok(())
 }
 
-/// The sound's capture of `p` replaced by live silence of its own, linked where it was, `p` left stopped (NULL): the
-/// rest of the sound's branch then plays as before once `p` is played again. False when it cannot be.
-fn silence_for_sound(p: &gst::Pipeline) -> bool {
+/// The sound's capture of `p` replaced by live silence of its own, linked where it was: the rest of the sound's branch
+/// then plays as before. While the show starts (`playing` false) `p` is left stopped (NULL), to be played again from
+/// the start; in a playing show the silence joins it where its running time is, and the picture goes on untouched.
+/// False when it cannot be.
+fn silence_for_sound(p: &gst::Pipeline, playing: bool) -> bool {
     use gst::prelude::*;
     let Some(old) = p.by_name(SOUND_ELEMENT) else {
         return false;
@@ -3752,9 +3794,17 @@ fn silence_for_sound(p: &gst::Pipeline) -> bool {
     else {
         return false;
     };
-    // Stopped as a whole first: nothing of the silence plays before the start again from the start (the callers'),
-    // whose running time it shares with the picture.
-    let _ = p.set_state(gst::State::Null);
+    if playing {
+        // Its first frame at the pipeline's running time now, as the picture's are, not at 0 (long past).
+        let now = p.current_running_time().map_or(0, |t| t.nseconds());
+        silence.set_property("timestamp-offset", i64::try_from(now).unwrap_or(0));
+        old.set_locked_state(true);
+        let _ = old.set_state(gst::State::Null);
+    } else {
+        // Stopped as a whole first: nothing of the silence plays before the start again from the start (the
+        // callers'), whose running time it shares with the picture.
+        let _ = p.set_state(gst::State::Null);
+    }
     let _ = src.unlink(&peer);
     if p.remove(&old).is_err() || p.add(&silence).is_err() {
         return false;
@@ -3762,6 +3812,28 @@ fn silence_for_sound(p: &gst::Pipeline) -> bool {
     silence
         .static_pad("src")
         .is_some_and(|s| s.link(&peer).is_ok())
+        && (!playing || silence.sync_state_with_parent().is_ok())
+}
+
+/// Whether the sound's capture of `p` ever handed out sound since `p` started: one that never did cannot record here
+/// (a sound server without any output to record: a desktop without sound, a VM), and one that did has stopped (a
+/// restart of pipewire-pulse, its sink gone). True where `p` has no sound to tell by.
+fn sound_came(p: &gst::Pipeline) -> bool {
+    // Its sink keeps the last sound it had (basesink's last-sample, on by default) until it stops.
+    p.by_name("a")
+        .filter(|a| {
+            a.find_property("last-sample").is_some() && a.property::<bool>("enable-last-sample")
+        })
+        .is_none_or(|a| a.property::<Option<gst::Sample>>("last-sample").is_some())
+}
+
+/// Whether `err` is from the sound's capture `p` has now, not one replaced already (its stream's own error, posted
+/// after the first).
+fn sound_is_now(p: &gst::Pipeline, err: &gst::message::Error) -> bool {
+    match (err.src(), p.by_name(SOUND_ELEMENT)) {
+        (Some(s), Some(now)) => s == now.upcast_ref::<gst::Object>(),
+        _ => false,
+    }
 }
 
 /// `{"A","B"}`: a caps list of drm-formats for the pipeline's description.
@@ -5291,7 +5363,8 @@ pub async fn run(
             }
             *stats.lock().unwrap() = asked;
             let cancel = tokio::sync::Notify::new();
-            let asked = capture(t.source, remote, route, t.pick.clone(), &cancel);
+            let now_asks = |v: Value| *stats.lock().unwrap() = v;
+            let asked = capture(t.source, remote, route, t.pick.clone(), &cancel, &now_asks);
             tokio::pin!(asked);
             let captured = loop {
                 tokio::select! {
@@ -6486,7 +6559,24 @@ pub async fn run(
                         // The picture goes on. The sound is started again a few times; meanwhile, and for good after
                         // that, the receivers get silence in its place (keep_even), so their playout keeps its timing.
                         let e = format!("{} ({:?})", err.error(), err.debug());
-                        if sound_restarts.allow(std::time::Instant::now()) && restart_sound(&p) {
+                        if !sound_is_now(&p, err) {
+                            // From a capture replaced by silence already.
+                        } else if !sound_came(&p) {
+                            // It never recorded anything: there is nothing here to record (a desktop without sound,
+                            // a VM), as at the start (first_picture), only found out later. Nobody's failure.
+                            if t.audio_only {
+                                if primary_in {
+                                    let _ = cmd.send(Cmd::Send(json!({"t": "stop"}))).await;
+                                }
+                                luch_proto::crash::set_extra("journal", &crate::log::sound_journal());
+                                break Err(pipeline_error(err).into());
+                            }
+                            if silence_for_sound(&p, true) {
+                                eprintln!("[luchd] {}: the sound's capture did not start ({e}): the picture goes on, with silence for its sound", t.name);
+                            } else {
+                                eprintln!("[luchd] {}: the sound's capture did not start ({e}): the picture goes on without sound", t.name);
+                            }
+                        } else if sound_restarts.allow(std::time::Instant::now()) && restart_sound(&p) {
                             eprintln!("[luchd] {}: the sound's capture failed ({e}); started it again", t.name);
                         } else {
                             eprintln!("[luchd] {}: the sound's capture failed ({e}); the picture goes on without sound", t.name);
@@ -7020,6 +7110,71 @@ mod tests {
         assert!(e.starts_with("pipeline:"), "{e}");
     }
 
+    /// A sound capture that never handed out sound and then fails (a sound server without anything to record, found
+    /// out after the start) is replaced by silence in the running show, on its running time: the show, which waited
+    /// for a first sound, plays with its picture.
+    #[test]
+    fn a_sound_that_never_came_is_silence_in_the_playing_show() {
+        gst::init().unwrap();
+        let p = gst::parse::launch(&format!(
+            "videotestsrc is-live=true ! video/x-raw,width=64,height=64,framerate=30/1 \
+             ! appsink name=v sync=false max-buffers=1 drop=true \
+             appsrc name={SOUND_ELEMENT} is-live=true format=time \
+               caps=audio/x-raw,format=S16LE,rate=48000,channels=2,layout=interleaved \
+             ! audioconvert ! appsink name=a sync=false"
+        ))
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        p.set_state(gst::State::Playing).unwrap();
+        let (v, a) = (
+            p.by_name("v")
+                .unwrap()
+                .downcast::<gst_app::AppSink>()
+                .unwrap(),
+            p.by_name("a")
+                .unwrap()
+                .downcast::<gst_app::AppSink>()
+                .unwrap(),
+        );
+        // Its sound's sink waits for a first sound to play: the whole show waits with it.
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!sound_came(&p), "nothing recorded yet");
+        let old = p.by_name(SOUND_ELEMENT).unwrap();
+        let err = gst::message::Error::builder(gst::ResourceError::Failed, "no source to record")
+            .src(&old)
+            .build();
+        let gst::MessageView::Error(err) = err.view() else {
+            unreachable!()
+        };
+        assert!(sound_is_now(&p, err));
+        let at = p.current_running_time().unwrap_or(gst::ClockTime::ZERO);
+        assert!(silence_for_sound(&p, true));
+        assert!(
+            !sound_is_now(&p, err),
+            "the old capture's later errors are its own"
+        );
+        let first = a
+            .try_pull_sample(gst::ClockTime::from_seconds(2))
+            .expect("silence comes");
+        let pts = first.buffer().unwrap().pts().unwrap();
+        assert!(
+            pts + gst::ClockTime::from_mseconds(50) >= at,
+            "{pts} on from {at}"
+        );
+        assert!(
+            v.try_pull_sample(gst::ClockTime::from_seconds(2)).is_some(),
+            "the picture goes on"
+        );
+        assert!(sound_came(&p));
+        assert_eq!(
+            p.state(gst::ClockTime::from_seconds(2)).1,
+            gst::State::Playing,
+            "the show plays"
+        );
+        let _ = p.set_state(gst::State::Null);
+    }
+
     /// LUCH-3I/3J/3K: an error of the sound's capture ended the picture too. It restarts the sound alone; the
     /// picture's errors still end the show.
     #[test]
@@ -7448,6 +7603,51 @@ mod tests {
             );
             assert!(d["waiting_for"].as_str().unwrap().contains("dialog"));
         }
+    }
+
+    /// Where the portal does not share (none here: no session bus), the X server's picture is asked for instead, and
+    /// what is asked changes with it: a click on the window to show, not the dialog.
+    #[tokio::test]
+    async fn the_portal_not_sharing_turns_the_asking_to_a_click() {
+        let bus = std::env::var_os("XDG_RUNTIME_DIR")
+            .is_some_and(|d| std::path::Path::new(&d).join("bus").exists());
+        if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some() || bus {
+            eprintln!("a session bus (its portal may answer): skipped");
+            return;
+        }
+        gst::init().unwrap();
+        let heard = Mutex::new(Vec::new());
+        let cancel = tokio::sync::Notify::new();
+        // The X server's wait for a click ends at once, wherever a display is there to wait on.
+        cancel.notify_one();
+        let r = capture(
+            SourceType::WINDOW,
+            false,
+            crate::x11::Route::PortalThenX11,
+            None,
+            &cancel,
+            &|v| heard.lock().unwrap().push(v),
+        )
+        .await;
+        assert!(r.is_err());
+        let heard = heard.into_inner().unwrap();
+        assert_eq!(heard.len(), 1, "{heard:?}");
+        assert_eq!(heard[0]["asks"], "click");
+    }
+
+    /// A dialog given up on is closed by its Request's path: ashpd's token for the call, under the caller's name.
+    #[test]
+    fn a_portal_request_is_found_by_its_token() {
+        let (a, b) = (
+            handle_token(&StartCastOptions::default()).unwrap(),
+            handle_token(&StartCastOptions::default()).unwrap(),
+        );
+        assert!(a.starts_with("ashpd_") && a != b, "{a} {b}");
+        assert!(handle_token(&ashpd::desktop::remote_desktop::StartOptions::default()).is_some());
+        assert_eq!(
+            request_path(":1.42", "ashpd_x"),
+            "/org/freedesktop/portal/desktop/request/1_42/ashpd_x"
+        );
     }
 
     #[tokio::test(start_paused = true)]

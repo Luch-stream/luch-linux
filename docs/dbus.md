@@ -276,7 +276,9 @@ them), and the Wi-Fi network a direct connection would leave, for the question t
 
 Lists a receiver from what a person has: its QR link (`luch://connect?host=…&port=…&t=…`) or its address
 (`host` or `host:port`). It is checked with a probe hello from the interface that reaches it (never a VPN); a
-pairing token in the link goes with the next `Connect`. Returns the receiver's id. `luchctl add <link|address>`.
+pairing token in the link goes with the next `Connect`. Returns the receiver's id; one already listed keeps its
+entry, at the address it was found at first (`Receivers` says which; `luchctl add` says so). This computer's own
+receiver (luch-recv) fails with words saying it is. `luchctl add <link|address>`.
 
 ### `Connect(s id) → s`
 
@@ -344,7 +346,9 @@ follows as it moves and is resized; the frames come in memory and go to the same
 `vapostproc` where it works, H.264 on the CPU otherwise). There is no dialog: `monitor` shows the monitor named, else
 the primary one; `window` shows the window named, else the one the person clicks (the pointer becomes a crosshair,
 a right click cancels; `Stats` says `{"state": "asking", "asks": "click", "waiting_for": ...}` meanwhile, as it says
-`"asks": "dialog"` while the portal's dialog is up; a named monitor or window asks nobody). A window that is closed
+`"asks": "dialog"` while the portal's dialog is up, and turns to `click` where the portal did not share and the X
+server is asked instead; a named monitor or window asks nobody). A dialog given up on (nobody answered in 2 minutes,
+or the show was stopped) is closed with its request (`Request.Close`), then its session. A window that is closed
 ends the show (`MirrorFailed` says so); one minimized keeps its last picture where the window manager unmaps it, and
 goes on being shown where it does not (Cinnamon's Muffin keeps minimized and covered windows drawn). Where the portal has ScreenCast (GNOME, KDE on Xorg) it is asked
 first, and the X server is the way when it refuses or fails (not when the person cancels its dialog). A named

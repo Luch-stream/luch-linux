@@ -406,6 +406,21 @@ async fn found(
     }
 }
 
+/// AddReceiver's answer for the receiver that answered (`id`): its id in the list, where it may be listed under
+/// another address it was found at first (a client tells by the list); this computer's own receiver is never listed.
+fn listed_as(found: &HashMap<String, Receiver>, id: &str, own: bool) -> Result<String, String> {
+    if own {
+        return Err(format!(
+            "that is this computer's own receiver ({id}, luch-recv): it is not listed to show on, it would show the \
+             screen inside itself"
+        ));
+    }
+    found
+        .contains_key(id)
+        .then(|| id.to_string())
+        .ok_or_else(|| format!("receiver {id} answered, then went from the list"))
+}
+
 async fn find_progress(conn: &Connection, json: &str) {
     if let Ok(e) = SignalEmitter::new(conn, p::DBUS_PATH) {
         let _ = Luch::find_progress(&e, json).await;
@@ -660,19 +675,11 @@ impl Luch {
             host: self.host.clone(),
             discovery: self.discovery.clone(),
         };
-        find::reach(&ctx, conn, &card, via, None)
+        let (_, id) = find::reach_id(&ctx, conn, &card, via, None)
             .await
             .map_err(fdo::Error::Failed)?;
-        let (ip, _) = card.addr.unwrap_or((std::net::Ipv4Addr::UNSPECIFIED, 0));
         let st = self.st.lock().await;
-        st.found
-            .values()
-            .find(|r| {
-                r.address == ip.to_string()
-                    && (card.id.is_empty() || r.id.replace('-', "").starts_with(&card.id))
-            })
-            .map(|r| r.id.clone())
-            .ok_or_else(|| fdo::Error::Failed("receiver went away".into()))
+        listed_as(&st.found, &id, discovery::is_own(&id)).map_err(fdo::Error::Failed)
     }
 
     /// Opens and keeps a control channel; returns the receiver's welcome as JSON. A receiver not paired yet answers
@@ -10746,6 +10753,21 @@ mod tests {
             tls_port: addr.port(),
             service: String::new(),
         }
+    }
+
+    /// A receiver added by an address it is listed under another one at (found by mDNS first) is that one, by its
+    /// id; this computer's own receiver is said to be it, not "went away".
+    #[test]
+    fn an_added_receiver_is_known_by_its_id() {
+        let mut found = HashMap::new();
+        found.insert(
+            "tv".to_string(),
+            test_receiver("192.168.5.20:47800".parse().unwrap()),
+        );
+        assert_eq!(listed_as(&found, "tv", false), Ok("tv".into()));
+        let own = listed_as(&found, "c3018c2f", true).unwrap_err();
+        assert!(own.contains("this computer's own receiver"), "{own}");
+        assert!(listed_as(&found, "gone", false).is_err());
     }
 
     /// A TV switched off stays in Avahi's cache: the check leaves it out of the list, unless a channel to it is

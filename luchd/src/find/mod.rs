@@ -395,6 +395,19 @@ pub async fn reach(
     via: &'static str,
     rssi: Option<i16>,
 ) -> Result<String, String> {
+    reach_id(ctx, conn, card, via, rssi)
+        .await
+        .map(|(name, _)| name)
+}
+
+/// `reach`, with the id of the receiver that answered.
+pub async fn reach_id(
+    ctx: &Ctx,
+    conn: &Connection,
+    card: &Card,
+    via: &'static str,
+    rssi: Option<i16>,
+) -> Result<(String, String), String> {
     let (ip, port) = card.addr.ok_or("no address")?;
     let iface = scan::iface_for(ip, &scan::interfaces(), &crate::lan_iface())
         .ok_or_else(|| format!("no network interface reaches {ip}"))?;
@@ -425,8 +438,9 @@ pub async fn reach(
         name += " (its code has changed since: pairing needs a fresh one)";
     }
     let token = card.token.clone().filter(|_| welcome["token"] == "ok");
+    let id = r.id.clone();
     crate::found(&ctx.st, conn, r, via, rssi, token).await;
-    Ok(name)
+    Ok((name, id))
 }
 
 /// A receiver from its welcome (only a v0 welcome with an id counts).
