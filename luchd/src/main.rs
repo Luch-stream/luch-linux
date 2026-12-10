@@ -2777,7 +2777,11 @@ impl Luch {
             .unwrap_or(Value::Null);
         let mut msg = base.clone();
         let mut converted = false;
-        if let Some(p) = &file {
+        let link = file.as_ref().is_some_and(|p| conv::link::is(p));
+        if let Some(p) = file
+            .as_ref()
+            .filter(|_| !link || !plays_as_is(&base, &welcome))
+        {
             let began = std::time::Instant::now();
             match convert_media(&base, p, &welcome, None, srv, tv, me, None).await {
                 Ok(Some(m)) => {
@@ -3113,9 +3117,15 @@ impl Luch {
         m.fmp4 = converted;
         // A DLNA TV is told the playlist under the name its sink gave HLS (x-mpegurl or Apple's).
         if let (true, tv::Control::Dlna { sink, .. }) = (converted, &d.control) {
-            let video = file
-                .as_ref()
-                .is_some_and(|f| !cast::mime_of(&f.to_string_lossy()).starts_with("audio/"));
+            let video = match &file {
+                Some(f) if !conv::link::is(f) => {
+                    !cast::mime_of(&f.to_string_lossy()).starts_with("audio/")
+                }
+                _ => !orig["src"][0]["mime"]
+                    .as_str()
+                    .unwrap_or("")
+                    .starts_with("audio/"),
+            };
             if let Some(name) = tv::dlna::hls_name(sink, video) {
                 // Served under the name it is told, which some TVs compare.
                 srv.set_mime(&m.url, &name);
@@ -5165,15 +5175,35 @@ fn media_link(media: &Value, srv: &cast::Server) -> Option<std::path::PathBuf> {
     }
     let src = media["src"].get(0)?;
     let mime = src["mime"].as_str().unwrap_or("");
-    let playlist = ["mpegurl", "dash+xml"].iter().any(|m| mime.contains(m));
     let url = src["url"].as_str()?;
     let item = srv.item_of(url)?;
-    if playlist || !matches!(item, cast::Item::Relay { .. }) {
+    let cast::Item::Relay { url: origin, .. } = &item else {
+        return None;
+    };
+    let named = origin
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let playlist = ["mpegurl", "dash+xml"].iter().any(|m| mime.contains(m))
+        || [".m3u8", ".m3u", ".mpd"].iter().any(|e| named.ends_with(e));
+    if playlist {
         return None;
     }
     let me = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
     let t = srv.share(item, me, mime);
     Some(conv::link::path(&srv.url(me, &t, "media")))
+}
+
+/// Whether a Luch receiver is sent the link `media` names as it is, unread here first: its type is one the receiver
+/// says it plays. One that then finds it cannot decode it gets it converted (retry_converted); reading every link
+/// first would ask its origin once more, with the page's cookies, for each cast.
+fn plays_as_is(media: &Value, welcome: &Value) -> bool {
+    let mime = media["src"][0]["mime"].as_str().unwrap_or("");
+    !mime.is_empty()
+        && welcome["media_types"]
+            .as_array()
+            .is_some_and(|t| t.iter().any(|m| m == mime))
 }
 
 /// The local file among a cast's items that `cast::build` sends as media.
@@ -9841,7 +9871,23 @@ mod tests {
         let r = reqwest::get(&piece).await.unwrap();
         assert_eq!(r.status(), 200);
         assert!(!r.bytes().await.unwrap().is_empty());
-        // Not such a link: a relayed playlist, a local file's link.
+        // A Luch receiver that lists the link's type is sent it as is (a cannot_decode converts it later).
+        assert!(plays_as_is(
+            &base,
+            &json!({"media_types": ["video/x-matroska"]})
+        ));
+        assert!(!plays_as_is(&base, &welcome));
+        // Not such a link: a relayed playlist (by its type or its name), a local file's link.
+        let named = srv.share(
+            cast::Item::Relay {
+                url: "http://site/live/index.m3u8?s=1".into(),
+                headers: Vec::new(),
+                through: None,
+            },
+            lo,
+            "",
+        );
+        assert!(media_link(&media("", srv.url(lo, &named, "index.m3u8")), &srv).is_none());
         let hls = media("application/vnd.apple.mpegurl", srv.url(lo, &t, "x.m3u8"));
         assert!(media_link(&hls, &srv).is_none());
         assert!(media_link(

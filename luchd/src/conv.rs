@@ -150,9 +150,31 @@ pub mod link {
 
     const SIZE: c_int = 0x10000; // AVSEEK_SIZE
 
-    /// The converter's path for the file at `url` (http).
+    /// Where each link's path leads: the path names a key, not the link (whose token on the loopback lets anyone
+    /// here fetch the origin with the page's cookies), so it can be logged.
+    fn links() -> &'static std::sync::Mutex<HashMap<String, String>> {
+        static L: std::sync::OnceLock<std::sync::Mutex<HashMap<String, String>>> =
+            std::sync::OnceLock::new();
+        L.get_or_init(Default::default)
+    }
+
+    /// Whether `path` is a link's (`path`).
+    pub fn is(path: &Path) -> bool {
+        path.as_os_str().as_encoded_bytes().starts_with(b"luchio:")
+    }
+
+    /// The converter's path for the file at `url` (http): the same for the same link.
     pub fn path(url: &str) -> std::path::PathBuf {
-        std::path::PathBuf::from(format!("luchio:{url}"))
+        let mut l = links().lock().unwrap();
+        let key = match l.iter().find(|(_, u)| *u == url) {
+            Some((k, _)) => k.clone(),
+            None => {
+                let k = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
+                l.insert(k.clone(), url.to_string());
+                k
+            }
+        };
+        std::path::PathBuf::from(format!("luchio:{key}"))
     }
 
     struct Link {
@@ -167,16 +189,19 @@ pub mod link {
         C.get_or_init(|| {
             reqwest::blocking::Client::builder()
                 .connect_timeout(std::time::Duration::from_secs(10))
-                .timeout(None)
+                // Each wait (the answer, every read of the body): an origin that stalls ends the conversion.
+                .timeout(std::time::Duration::from_secs(30))
                 .build()
                 .unwrap_or_default()
         })
     }
 
     impl Link {
-        /// The body from `pos` on: a range asked for; a server that answers with the whole is read up to it.
+        /// The body from `pos` on, a range asked for. An origin that reads no ranges is not converted from (each
+        /// seek back would fetch it all again), nor a link of unknown length (a live stream: its keyframes would be
+        /// read forever).
         fn fetch(&mut self) -> Result<(), String> {
-            let mut r = client()
+            let r = client()
                 .get(&self.url)
                 .header("Range", format!("bytes={}-", self.pos))
                 .send()
@@ -187,7 +212,10 @@ pub mod link {
                 self.body = None;
                 return Ok(());
             }
-            if status != 206 && status != 200 {
+            if status == 200 {
+                return Err("the origin reads no ranges".into());
+            }
+            if status != 206 {
                 return Err(format!("HTTP {status}"));
             }
             let total = r
@@ -195,19 +223,8 @@ pub mod link {
                 .get("content-range")
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.rsplit('/').next())
-                .and_then(|v| v.parse().ok())
-                .or(if status == 200 {
-                    r.content_length()
-                } else {
-                    None
-                });
-            if total.is_some() {
-                self.size = total;
-            }
-            if status == 200 && self.pos > 0 {
-                std::io::copy(&mut (&mut r).take(self.pos), &mut std::io::sink())
-                    .map_err(|e| e.to_string())?;
-            }
+                .and_then(|v| v.parse().ok());
+            self.size = Some(total.ok_or("a link of unknown length")?);
             self.body = Some(r);
             Ok(())
         }
@@ -215,9 +232,12 @@ pub mod link {
 
     extern "C" fn open(what: *const c_char) -> *mut std::ffi::c_void {
         // SAFETY: a C string from the converter.
-        let url = unsafe { std::ffi::CStr::from_ptr(what) }
+        let key = unsafe { std::ffi::CStr::from_ptr(what) }
             .to_string_lossy()
             .into_owned();
+        let Some(url) = links().lock().unwrap().get(&key).cloned() else {
+            return std::ptr::null_mut();
+        };
         let mut l = Box::new(Link {
             url,
             pos: 0,
@@ -227,7 +247,7 @@ pub mod link {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| l.fetch())) {
             Ok(Ok(())) => Box::into_raw(l).cast(),
             Ok(Err(e)) => {
-                eprintln!("[luchd] conversion: {}: {e}", l.url);
+                eprintln!("[luchd] conversion: luchio:{key}: {e}");
                 std::ptr::null_mut()
             }
             Err(_) => std::ptr::null_mut(),
@@ -243,23 +263,27 @@ pub mod link {
             )
         };
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            if l.size.is_some_and(|s| l.pos >= s) {
-                return 0;
-            }
-            if l.body.is_none() && l.fetch().is_err() {
-                return -1;
-            }
-            let Some(b) = l.body.as_mut() else { return 0 };
-            match b.read(buf) {
-                Ok(k) => {
-                    l.pos += k as u64;
-                    k as c_int
+            // A body that ends or breaks before the end (an origin that closed it while the converter waited for
+            // the TV) is asked for again from where it was, once.
+            for again in [false, true] {
+                if l.size.is_some_and(|s| l.pos >= s) {
+                    return 0;
                 }
-                Err(_) => {
-                    l.body = None;
-                    -1
+                if l.body.is_none() && l.fetch().is_err() {
+                    return -1;
+                }
+                let Some(b) = l.body.as_mut() else { return 0 };
+                match b.read(buf) {
+                    Ok(k) if k > 0 || buf.is_empty() => {
+                        l.pos += k as u64;
+                        return k as c_int;
+                    }
+                    _ if !again => l.body = None,
+                    Ok(_) => return 0,
+                    Err(_) => return -1,
                 }
             }
+            -1
         }))
         .unwrap_or(-1)
     }
@@ -1318,6 +1342,81 @@ mod tests {
         // A link that does not answer is no conversion, not a hang.
         let gone = link::path("http://127.0.0.1:9/none.mkv");
         let r = tokio::task::spawn_blocking(move || probe(&gone))
+            .await
+            .unwrap();
+        assert!(r.is_err());
+        // The same link, the same path (and so one token on the loopback).
+        assert_eq!(
+            link::path("http://127.0.0.1:9/none.mkv"),
+            link::path("http://127.0.0.1:9/none.mkv")
+        );
+    }
+
+    /// An origin of the test's own: the file with ranges, its first answer cut short after `cut` bytes (an origin
+    /// that closed the body while the converter waited), or (`ranges` false) the whole file each time.
+    fn origin(file: std::path::PathBuf, cut: usize, ranges: bool) -> String {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = l.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let data = std::fs::read(file).unwrap();
+            let mut first = true;
+            for s in l.incoming() {
+                let Ok(mut s) = s else { continue };
+                let mut req = vec![0u8; 4096];
+                let n = s.read(&mut req).unwrap_or(0);
+                let req = String::from_utf8_lossy(&req[..n]).to_string();
+                let from: usize = req
+                    .split("bytes=")
+                    .nth(1)
+                    .and_then(|r| r.split('-').next())
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
+                let body = if ranges {
+                    &data[from.min(data.len())..]
+                } else {
+                    &data[..]
+                };
+                let head = if ranges {
+                    format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {from}-{}/{}\r\n\r\n",
+                        body.len(),
+                        data.len() - 1,
+                        data.len()
+                    )
+                } else {
+                    format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len())
+                };
+                let _ = s.write_all(head.as_bytes());
+                let sent = if first && cut > 0 {
+                    &body[..cut.min(body.len())]
+                } else {
+                    body
+                };
+                first = false;
+                let _ = s.write_all(sent);
+            }
+        });
+        format!("http://{at}/clip.mkv")
+    }
+
+    /// A body broken off before the end is asked for again from where it was; an origin that reads no ranges is not
+    /// converted from (each seek back would fetch it all again).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_link_broken_off_goes_on_and_one_without_ranges_is_not_read() {
+        let cut = link::path(&origin(media("clip-dts.mkv"), 3000, true));
+        let (job, _) = tokio::task::spawn_blocking(move || {
+            prepare(&cut, &plain_tv(), 0, None, &Tools::default())
+        })
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("not direct");
+        let n = job.pieces();
+        let (back, _, _) = fetch_all(job, &(0..n).collect::<Vec<_>>()).await;
+        assert_eq!(back.probe.a[0].codec, AAC);
+        let whole = link::path(&origin(media("clip-dts.mkv"), 0, false));
+        let r = tokio::task::spawn_blocking(move || probe(&whole))
             .await
             .unwrap();
         assert!(r.is_err());
