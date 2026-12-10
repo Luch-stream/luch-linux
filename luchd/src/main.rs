@@ -80,6 +80,9 @@ const AVAHI: &str = "org.freedesktop.Avahi";
 const AVAHI_SERVER: &str = "org.freedesktop.Avahi.Server";
 const AVAHI_IF_UNSPEC: i32 = -1;
 const AVAHI_PROTO_INET: i32 = 0;
+const AVAHI_PROTO_INET6: i32 = 1;
+/// Both families: mDNS over IPv4 and IPv6, A and AAAA records (PROTOCOL.md 1a, 2).
+const AVAHI_PROTO_UNSPEC: i32 = -1;
 const PING_EVERY: Duration = Duration::from_secs(1); // also the RTT sample rate
 const DEAD_AFTER: Duration = Duration::from_secs(30);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -663,12 +666,13 @@ impl Luch {
         find::reach(&ctx, conn, &card, via, None)
             .await
             .map_err(fdo::Error::Failed)?;
-        let (ip, _) = card.addr.unwrap_or((std::net::Ipv4Addr::UNSPECIFIED, 0));
+        let ip = card.addr.map(|(ip, _)| ip);
         let st = self.st.lock().await;
         st.found
             .values()
             .find(|r| {
-                r.address == ip.to_string()
+                // Kept with a zone when link-local (fe80::1%wlan0): the same address all the same.
+                luch_proto::addr::Host::parse(&r.address).map(|h| h.ip) == ip
                     && (card.id.is_empty() || r.id.replace('-', "").starts_with(&card.id))
             })
             .map(|r| r.id.clone())
@@ -4497,6 +4501,53 @@ fn hello(id: &str, host: &str, token: Option<&str>, probe: bool) -> Value {
     h
 }
 
+/// A listening socket on every address of both families, on `port` (0: any): IPv6 with IPV6_V6ONLY off, so that
+/// IPv4 peers come as mapped addresses (luch_proto::addr::canonical reads them as IPv4), else IPv4 alone where IPv6
+/// is off (PROTOCOL.md 2).
+pub(crate) fn listen_both(port: u16) -> io::Result<tokio::net::TcpListener> {
+    use socket2::{Domain, Socket, Type};
+    let v6 = (|| {
+        let s = Socket::new(Domain::IPV6, Type::STREAM, None)?;
+        s.set_only_v6(false)?;
+        s.set_reuse_address(true)?;
+        s.bind(&SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port)).into())?;
+        Ok::<_, io::Error>(s)
+    })();
+    let s = match v6 {
+        Ok(s) => s,
+        // The port is taken: it would be in IPv4 too.
+        Err(e) if e.kind() == io::ErrorKind::AddrInUse => return Err(e),
+        Err(_) => {
+            let s = Socket::new(Domain::IPV4, Type::STREAM, None)?;
+            s.set_reuse_address(true)?;
+            s.bind(&SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, port)).into())?;
+            s
+        }
+    };
+    s.listen(128)?;
+    s.set_nonblocking(true)?;
+    tokio::net::TcpListener::from_std(s.into())
+}
+
+/// A receiver's address as kept (`192.168.1.20`, `2001:db8::20`, `fe80::1%wlan0`) at `port`: a zone is the scope id
+/// of its interface (luch_proto::addr::socket_addr).
+pub(crate) fn at(address: &str, port: u16) -> io::Result<SocketAddr> {
+    luch_proto::addr::socket_addr(address, port, if_index).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("not an address: {address}"),
+        )
+    })
+}
+
+/// The index of the interface named so, 0 when there is none.
+pub(crate) fn if_index(name: &str) -> u32 {
+    std::ffi::CString::new(name)
+        // SAFETY: a plain lookup by a valid C string.
+        .map(|n| unsafe { libc::if_nametoindex(n.as_ptr()) })
+        .unwrap_or(0)
+}
+
 /// Connects to `addr` from `ifname` (section 2: the default route may be a full-tunnel VPN, so it must never decide
 /// where this goes; None only for loopback).
 async fn connect_from(
@@ -4504,7 +4555,11 @@ async fn connect_from(
     ifname: Option<&str>,
     connect_in: Duration,
 ) -> io::Result<tokio::net::TcpStream> {
-    let sock = TcpSocket::new_v4()?;
+    let sock = if addr.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
     if let Some(i) = ifname {
         sock.bind_device(Some(i.as_bytes()))?;
     }
@@ -4526,9 +4581,7 @@ async fn handshake(
     token: Option<&str>,
 ) -> io::Result<Opened> {
     let port = if ident.is_some() { r.tls_port } else { r.port };
-    let addr: SocketAddr = format!("{}:{}", r.address, port)
-        .parse()
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let addr = at(&r.address, port)?;
     let stream = connect_from(addr, Some(&r.ifname), HANDSHAKE_TIMEOUT).await?;
     open_channel(stream, &hello(id, host, token, false), ident, pinned).await
 }
@@ -5785,10 +5838,8 @@ async fn start_mirror(
             "this receiver version cannot play sound only yet: update it".into(),
         ));
     }
-    let address = r
-        .address
-        .parse()
-        .map_err(|_| fdo::Error::Failed(format!("not IPv4: {}", r.address)))?;
+    // The media goes where the control connection went, from its own address (PROTOCOL.md 2, 4).
+    let (local, address) = media_ends(&c, &r)?;
     let (group, member_ids) = match group {
         Some(g) => {
             let ids = g
@@ -5911,6 +5962,7 @@ async fn start_mirror(
         name: r.name.clone(),
         welcome: welcome.clone(),
         address,
+        local,
         ifname: r.ifname.clone(),
         source,
         kms,
@@ -6199,9 +6251,10 @@ async fn start_cast_mirror(
         welcome: Value::Null,
         // The media goes through `cast`'s own socket (bound to the TV's interface, in its family): not used.
         address: match d.address {
-            std::net::IpAddr::V4(a) => a,
-            std::net::IpAddr::V6(_) => std::net::Ipv4Addr::UNSPECIFIED,
+            std::net::IpAddr::V4(a) => a.into(),
+            std::net::IpAddr::V6(_) => std::net::Ipv4Addr::UNSPECIFIED.into(),
         },
+        local: None,
         ifname: tv::ifname_of(&d).unwrap_or_default(),
         source,
         size: display::Size {
@@ -6301,7 +6354,8 @@ async fn start_live_sound(
     let target = mirror::Target {
         name: d.name.clone(),
         welcome: Value::Null,
-        address: v4(d.address),
+        address: v4(d.address).into(),
+        local: None,
         ifname: tv::ifname_of(&d).unwrap_or_default(),
         source: ashpd::desktop::screencast::SourceType::MONITOR,
         size: display::Size {
@@ -7153,7 +7207,8 @@ async fn start_airplay_screen(
     let t = mirror::Target {
         name: d.name.clone(),
         welcome: Value::Null,
-        address,
+        address: address.into(),
+        local: None,
         ifname: info.ifname.clone(),
         source: kind,
         kms,
@@ -7300,7 +7355,8 @@ async fn start_airplay_group(
     let t = mirror::Target {
         name: host.to_string(),
         welcome: Value::Null,
-        address: std::net::Ipv4Addr::LOCALHOST,
+        address: std::net::Ipv4Addr::LOCALHOST.into(),
+        local: None,
         ifname: String::new(),
         source: ashpd::desktop::screencast::SourceType::MONITOR,
         kms: false,
@@ -7771,7 +7827,8 @@ impl MiracastShow {
         let target = mirror::Target {
             name: name.clone(),
             welcome: Value::Null,
-            address,
+            address: address.into(),
+            local: None,
             ifname: String::new(),
             source: kind,
             size: display::Size {
@@ -7994,6 +8051,17 @@ async fn build_group(
     })
 }
 
+/// Where a receiver's media goes from and to: the control connection's own two addresses (PROTOCOL.md 2, 4: the
+/// same family, the receiver takes media from that address alone), else the address it was found at.
+fn media_ends(c: &Conn, r: &Receiver) -> fdo::Result<(Option<std::net::IpAddr>, std::net::IpAddr)> {
+    if let Some((me, tv)) = c.addrs {
+        return Ok((Some(p::addr::canonical(me)), p::addr::canonical(tv)));
+    }
+    p::addr::Host::parse(&r.address)
+        .map(|h| (None, h.ip))
+        .ok_or_else(|| fdo::Error::Failed(format!("not an address: {}", r.address)))
+}
+
 /// A receiver's correction as it plays now: for the output route it last reported.
 fn offset(id: &str) -> f64 {
     saved_offset(&sync::offset_key(id, &last_route(id))).unwrap_or(0.0)
@@ -8023,10 +8091,8 @@ fn group_member(s: &State, mid: &str, role: String) -> fdo::Result<mirror::Membe
             role,
             offset_ms: offset(mid),
         },
-        address: r
-            .address
-            .parse()
-            .map_err(|_| fdo::Error::Failed(format!("not IPv4: {}", r.address)))?,
+        address: media_ends(c, r)?.1,
+        local: media_ends(c, r)?.0,
         ifname: r.ifname.clone(),
         audio: limits::start_audio("on", w, mirror::AUDIO_FRAME_MS),
         plays: sound_formats(&r.name, mid, w),
@@ -8102,7 +8168,7 @@ async fn serve_web(st: Shared, dbus: Connection, sender_id: String, host: String
         Ok(identity) => identity,
         Err(e) => return eprintln!("[luchd] web receiver off: TLS identity: {e}"),
     };
-    let l = match tokio::net::TcpListener::bind(("0.0.0.0", p::WEB_PORT)).await {
+    let l = match listen_both(p::WEB_PORT) {
         Ok(l) => l,
         Err(e) => return eprintln!("[luchd] web receiver off: cannot bind {}: {e}", p::WEB_PORT),
     };
@@ -8609,6 +8675,12 @@ fn lan_iface() -> String {
             let p: Vec<_> = l.split_whitespace().collect();
             (p.get(1) == Some(&"00000000")).then(|| p[0].to_string())
         })
+        // An IPv6-only network has no IPv4 default route.
+        .or_else(|| {
+            find::scan::default_v6_iface(
+                &std::fs::read_to_string("/proc/net/ipv6_route").unwrap_or_default(),
+            )
+        })
         .unwrap_or_default()
 }
 
@@ -8645,9 +8717,10 @@ async fn publish(
     .collect();
     let eg = Some("org.freedesktop.Avahi.EntryGroup");
     // The sender listens on nothing yet; port 9 (discard) is a placeholder, the TXT is what matters.
+    // Both families: a TV on an IPv6-only network asks for this screen at an IPv6 address (4n).
     let args = (
         AVAHI_IF_UNSPEC,
-        AVAHI_PROTO_INET,
+        AVAHI_PROTO_UNSPEC,
         0u32,
         host,
         p::SENDER_TYPE,
@@ -8679,6 +8752,10 @@ type Resolved = (
     u32,
 );
 
+/// A receiver announced by mDNS, at the address of it the rule picks (PROTOCOL.md 2, luch_proto::addr::pick): its A
+/// record and its AAAA ones asked for together, every AAAA record of its host when it has no usable IPv4 address (an
+/// IPv6-only network: a global or unique-local one is taken before its link-local one, which keeps this interface as
+/// its zone).
 async fn resolve(
     sys: &Connection,
     iface: i32,
@@ -8687,7 +8764,61 @@ async fn resolve(
     ty: &str,
     domain: &str,
 ) -> zbus::Result<Option<Receiver>> {
-    let args = (iface, proto, name, ty, domain, AVAHI_PROTO_INET, 0u32);
+    let (v4, v6) = tokio::join!(
+        resolve_as(sys, iface, proto, name, ty, domain, AVAHI_PROTO_INET),
+        resolve_as(sys, iface, proto, name, ty, domain, AVAHI_PROTO_INET6),
+    );
+    let first = match (&v4, &v6) {
+        (Ok(r), _) | (Err(_), Ok(r)) => r.clone(),
+        (Err(e), Err(_)) => return Err(e.clone()),
+    };
+    let (ifindex, _, service, _, _, host, _, _, port, txt, _) = first;
+    let t = txt_map(&txt);
+    if t.get("v").is_some_and(|v| v != "0") {
+        return Ok(None);
+    }
+    let Some(id) = t.get("id").cloned() else {
+        return Ok(None);
+    };
+    let here = ifname(ifindex);
+    let mut found: Vec<String> = [&v4, &v6]
+        .into_iter()
+        .filter_map(|r| r.as_ref().ok().map(|r| r.7.clone()))
+        .collect();
+    let usable_v4 = found.iter().any(|a| {
+        matches!(a.parse::<std::net::IpAddr>(), Ok(std::net::IpAddr::V4(v)) if !v.is_link_local())
+    });
+    if !usable_v4 && !host.is_empty() {
+        found.extend(aaaa_records(sys, ifindex, &host).await);
+    }
+    let pairs: Vec<(&str, &str)> = found.iter().map(|a| (a.as_str(), here.as_str())).collect();
+    let Some(address) = discovery::choose(&pairs) else {
+        return Ok(None);
+    };
+    Ok(Some(Receiver {
+        name: t.get("name").cloned().unwrap_or_else(|| service.clone()),
+        model: t.get("model").cloned().unwrap_or_default(),
+        id,
+        address,
+        ifname: here,
+        ifindex,
+        port,
+        tls_port: t.get("tls").and_then(|p| p.parse().ok()).unwrap_or(0),
+        service,
+    }))
+}
+
+/// ResolveService for one address family (`aproto`).
+async fn resolve_as(
+    sys: &Connection,
+    iface: i32,
+    proto: i32,
+    name: &str,
+    ty: &str,
+    domain: &str,
+    aproto: i32,
+) -> zbus::Result<Resolved> {
+    let args = (iface, proto, name, ty, domain, aproto, 0u32);
     let reply = sys
         .call_method(
             Some(AVAHI),
@@ -8697,26 +8828,73 @@ async fn resolve(
             &args,
         )
         .await?;
-    let (ifindex, _, service, _, _, _host, _, address, port, txt, _): Resolved =
-        reply.body().deserialize()?;
-    let t = txt_map(&txt);
-    if t.get("v").is_some_and(|v| v != "0") {
-        return Ok(None);
-    }
-    let Some(id) = t.get("id").cloned() else {
-        return Ok(None);
+    reply.body().deserialize()
+}
+
+/// Every AAAA record of `host` on interface `iface` (Avahi's ResolveService gives one address of a family), as far
+/// as the cache and one round of questions have them.
+async fn aaaa_records(sys: &Connection, iface: i32, host: &str) -> Vec<String> {
+    const AAAA: u16 = 28;
+    let Ok(rule) = MatchRule::builder()
+        .msg_type(MsgType::Signal)
+        .sender(AVAHI)
+        .and_then(|b| b.interface("org.freedesktop.Avahi.RecordBrowser"))
+        .map(|b| b.build())
+    else {
+        return Vec::new();
     };
-    Ok(Some(Receiver {
-        name: t.get("name").cloned().unwrap_or_else(|| service.clone()),
-        model: t.get("model").cloned().unwrap_or_default(),
-        id,
-        address,
-        ifname: ifname(ifindex),
-        ifindex,
-        port,
-        tls_port: t.get("tls").and_then(|p| p.parse().ok()).unwrap_or(0),
-        service,
-    }))
+    // Listening first: Avahi may say what it has before the browser's path is known.
+    let Ok(mut signals) = MessageStream::for_match_rule(rule, sys, None).await else {
+        return Vec::new();
+    };
+    let path: OwnedObjectPath = match sys
+        .call_method(
+            Some(AVAHI),
+            "/",
+            Some(AVAHI_SERVER),
+            "RecordBrowserNew",
+            &(iface, AVAHI_PROTO_UNSPEC, host, 1u16, AAAA, 0u32),
+        )
+        .await
+        .and_then(|r| r.body().deserialize())
+    {
+        Ok(p) => p,
+        Err(_) => return Vec::new(),
+    };
+    let mut out = Vec::new();
+    let _ = timeout(Duration::from_millis(1500), async {
+        while let Some(Ok(msg)) = signals.next().await {
+            let header = msg.header();
+            if header.path().map(|p| p.as_str()) != Some(path.as_str()) {
+                continue;
+            }
+            match header.member().map(|m| m.as_str()).unwrap_or_default() {
+                "ItemNew" => {
+                    if let Ok((_, _, _, _, ty, rdata, _)) =
+                        msg.body()
+                            .deserialize::<(i32, i32, String, u16, u16, Vec<u8>, u32)>()
+                    {
+                        if let Some(a) = discovery::aaaa(ty, &rdata) {
+                            out.push(a.to_string());
+                        }
+                    }
+                }
+                "AllForNow" | "Failure" => break,
+                _ => {}
+            }
+        }
+    })
+    .await;
+    let _ = sys
+        .call_method(
+            Some(AVAHI),
+            &path,
+            Some("org.freedesktop.Avahi.RecordBrowser"),
+            "Free",
+            &(),
+        )
+        .await;
+    out
 }
 
 // ---------- identity ----------
@@ -9912,6 +10090,34 @@ mod tests {
     }
 
     use super::*;
+
+    /// The listeners take IPv4 and IPv6 on one port (PROTOCOL.md 2, 4n): an IPv4 peer comes mapped and is read as
+    /// IPv4; a receiver's address with a zone is connected to with its scope id.
+    #[tokio::test]
+    async fn listeners_take_both_families_on_one_port() {
+        let l = listen_both(0).unwrap();
+        let port = l.local_addr().unwrap().port();
+        let _c4 = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let (_, from) = l.accept().await.unwrap();
+        assert_eq!(
+            p::addr::canonical(from.ip()),
+            "127.0.0.1".parse::<std::net::IpAddr>().unwrap()
+        );
+        if find::tests::has_v6() {
+            let _c6 = connect_from(at("::1", port).unwrap(), None, Duration::from_secs(2))
+                .await
+                .unwrap();
+            let (_, from) = l.accept().await.unwrap();
+            assert_eq!(from.ip(), "::1".parse::<std::net::IpAddr>().unwrap());
+        }
+        let SocketAddr::V6(z) = at("fe80::1%lo", 47800).unwrap() else {
+            panic!()
+        };
+        assert_eq!(z.scope_id(), if_index("lo"));
+        assert!(at("tv.local", 1).is_err());
+    }
 
     /// A moved show converted starts where the old TV is by then, not where it was asked: unless it was paused.
     #[test]

@@ -86,10 +86,8 @@ pub struct Server {
 impl Server {
     /// Listens on [`PORT`], or any free port if it is taken.
     pub async fn start() -> io::Result<Server> {
-        let l = match TcpListener::bind(("0.0.0.0", PORT)).await {
-            Ok(l) => l,
-            Err(_) => TcpListener::bind(("0.0.0.0", 0)).await?,
-        };
+        // IPv4 and IPv6 alike: a receiver reached over IPv6 fetches over it (PROTOCOL.md 2, 4a).
+        let l = crate::listen_both(PORT).or_else(|_| crate::listen_both(0))?;
         Self::serve(l)
     }
 
@@ -175,10 +173,13 @@ impl Server {
             .retain(|_, e| !(matches!(e.item, Item::Conv(_)) && e.client == client));
     }
 
+    /// The link to one of ours at `host` (this computer's address on the control connection): an IPv6 one in
+    /// brackets, without a zone (PROTOCOL.md 2).
     pub fn url(&self, host: IpAddr, token: &str, name: &str) -> String {
         format!(
-            "http://{}/{token}/{}",
-            SocketAddr::new(host, self.port),
+            "http://{}:{}/{token}/{}",
+            luch_proto::addr::url_host(host),
+            self.port,
             encode(name)
         )
     }
@@ -307,7 +308,9 @@ impl Server {
                 }
                 continue;
             };
-            if canonical(entry.client) != canonical(peer.ip()) {
+            // From the receiver's control address, or for a global IPv6 one its /64: it may fetch from a temporary
+            // address of its own (PROTOCOL.md 2).
+            if !luch_proto::addr::same_peer(entry.client, peer.ip()) {
                 respond(&mut wr, 403, &[], b"").await?;
                 if req.close {
                     return Ok(());
@@ -570,13 +573,6 @@ struct Way<'a> {
 /// The link the browser's way is asked for: `through` (ending in "/") and the link, percent-encoded whole.
 pub fn through_url(through: &str, url: &str) -> String {
     format!("{through}{}", encode(url))
-}
-
-fn canonical(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
-        v4 => v4,
-    }
 }
 
 fn host_of(url: &str) -> &str {
@@ -1719,6 +1715,37 @@ mod tests {
         assert!(rest.is_ok());
         assert_eq!(live.stats()["listeners"], 0);
         assert!(!srv.has(&token));
+    }
+
+    /// The file server listens on both families (PROTOCOL.md 2): an IPv4 receiver fetches as before (its address
+    /// mapped, compared as IPv4), an IPv6 one over IPv6, each only what was shared with it; links in brackets.
+    #[tokio::test]
+    async fn files_are_served_over_both_families_with_links_in_brackets() {
+        let l = crate::listen_both(0).unwrap();
+        let port = l.local_addr().unwrap().port();
+        let srv = Server::serve(l).unwrap();
+        let p = temp_file("both.txt", b"hello");
+        let v4: IpAddr = "127.0.0.1".parse().unwrap();
+        let t4 = srv.share(Item::File(p.clone()), v4, "text/plain");
+        let (code, _, body) =
+            get(SocketAddr::new(v4, port), &format!("/{t4}/both.txt"), None).await;
+        assert_eq!((code, body.as_slice()), (200, &b"hello"[..]));
+        let u = srv.url("2001:db8::20".parse().unwrap(), "tok", "a b.txt");
+        assert_eq!(u, format!("http://[2001:db8::20]:{port}/tok/a%20b.txt"));
+        assert!(srv
+            .url("fe80::1".parse().unwrap(), "tok", "x")
+            .starts_with("http://[fe80::1]:"));
+        if !crate::find::tests::has_v6() {
+            return;
+        }
+        let v6: IpAddr = "::1".parse().unwrap();
+        // Shared with the IPv4 receiver: not for another address.
+        let (code, _, _) = get(SocketAddr::new(v6, port), &format!("/{t4}/both.txt"), None).await;
+        assert_eq!(code, 403);
+        let t6 = srv.share(Item::File(p), v6, "text/plain");
+        let (code, _, body) =
+            get(SocketAddr::new(v6, port), &format!("/{t6}/both.txt"), None).await;
+        assert_eq!((code, body.as_slice()), (200, &b"hello"[..]));
     }
 
     #[test]

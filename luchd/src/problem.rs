@@ -7,7 +7,7 @@ use std::{
     collections::HashMap,
     fmt::Write as _,
     io::{self, Read, Write},
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{Ipv4Addr, Ipv6Addr},
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -459,12 +459,7 @@ async fn ask_paired(l: &crate::Luch, r: &Receiver) -> (Option<Value>, Result<Str
     hello["want"] = json!(["reports"]);
     let mut welcome = None;
     let asked = timeout(WAIT, async {
-        let addr = SocketAddr::new(
-            r.address
-                .parse()
-                .map_err(|_| format!("not an address: {}", r.address))?,
-            r.tls_port,
-        );
+        let addr = crate::at(&r.address, r.tls_port).map_err(|e| e.to_string())?;
         let stream = crate::connect_from(addr, Some(&r.ifname), crate::HANDSHAKE_TIMEOUT)
             .await
             .map_err(|e| e.to_string())?;

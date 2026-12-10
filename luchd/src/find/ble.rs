@@ -304,7 +304,7 @@ mod tests {
             kind: RECEIVER,
             version: 0,
             id: id.into(),
-            addr: Some((Ipv4Addr::new(192, 168, 1, last), 47800)),
+            addr: Some((Ipv4Addr::new(192, 168, 1, last).into(), 47800)),
             token: None,
             psm: None,
         }
@@ -512,7 +512,7 @@ mod tests {
         );
         assert_eq!(
             got[0].card.addr,
-            Some((Ipv4Addr::new(192, 168, 1, 21), 47800))
+            Some((Ipv4Addr::new(192, 168, 1, 21).into(), 47800))
         );
         // Each receiver was passed on as soon as it was heard, once.
         let mut live = Vec::new();

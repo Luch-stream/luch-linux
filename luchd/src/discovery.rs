@@ -122,9 +122,10 @@ impl Lookups {
 }
 
 async fn browser(sys: &Connection) -> zbus::Result<OwnedObjectPath> {
+    // mDNS over both families: on an IPv6-only network a receiver is announced over IPv6 alone.
     let args = (
         AVAHI_IF_UNSPEC,
-        AVAHI_PROTO_INET,
+        AVAHI_PROTO_UNSPEC,
         p::RECEIVER_TYPE,
         "",
         0u32,
@@ -207,6 +208,18 @@ async fn remember(st: &Shared, conn: &Connection, r: &Receiver) {
     s.found.insert(r.id.clone(), r.clone());
     drop(s);
     changed(conn).await;
+}
+
+/// Which of a receiver's addresses to connect to, of those mDNS resolved with the interface each came on
+/// (luch_proto::addr::pick, PROTOCOL.md 2).
+pub(crate) fn choose(found: &[(&str, &str)]) -> Option<String> {
+    luch_proto::addr::pick(found)
+}
+
+/// An AAAA record's address (type 28, 16 bytes).
+pub(crate) fn aaaa(ty: u16, rdata: &[u8]) -> Option<std::net::Ipv6Addr> {
+    let b: [u8; 16] = rdata.try_into().ok()?;
+    (ty == 28).then(|| std::net::Ipv6Addr::from(b))
 }
 
 impl Worker {
@@ -318,6 +331,8 @@ impl Worker {
                         services.remove(&key);
                         if scan.is_some() { removed_during_scan.insert(key.clone()); }
                         lookups.remove(&key);
+                        // Announced over IPv4 and IPv6 alike: gone when the last of them is.
+                        if services.iter().any(|s| s.iface == key.iface && s.name == key.name) { continue; }
                         let mut s = st.lock().await;
                         let before = s.found.len();
                         let gone: Vec<String> = s.found.values()
@@ -376,6 +391,31 @@ mod tests {
             name: "receiver".into(),
             domain: "local".into(),
         }
+    }
+
+    /// A receiver with addresses of both families is reached at its IPv4 one; on an IPv6-only network at its global
+    /// one, not the link-local; alone, the link-local one with this interface as its zone (PROTOCOL.md 2).
+    #[test]
+    fn the_address_of_a_receiver_is_picked_by_the_rule() {
+        assert_eq!(
+            choose(&[("fe80::1", "wlan0"), ("192.168.1.20", "wlan0")]).as_deref(),
+            Some("192.168.1.20")
+        );
+        assert_eq!(
+            choose(&[("fe80::1", "wlan0"), ("2001:db8::20", "wlan0")]).as_deref(),
+            Some("2001:db8::20")
+        );
+        assert_eq!(
+            choose(&[("fe80::1", "wlan0")]).as_deref(),
+            Some("fe80::1%wlan0")
+        );
+        assert_eq!(choose(&[("fe80::1", "wg0")]), None);
+        let mut rdata = [0u8; 16];
+        rdata[0] = 0x20;
+        rdata[1] = 0x01;
+        rdata[15] = 0x20;
+        assert_eq!(aaaa(28, &rdata), Some("2001::20".parse().unwrap()));
+        assert_eq!(aaaa(1, &rdata[..4]), None);
     }
 
     #[tokio::test]
