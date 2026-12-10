@@ -97,11 +97,8 @@ impl Host {
         } else {
             text
         };
-        let (t, zone) = match t.split_once('%') {
-            Some((a, z)) if !z.is_empty() && !z.contains('%') => (a, z),
-            Some(_) => return None,
-            None => (t, ""),
-        };
+        // Everything after the first `%` is the zone, an empty one none (as runner/addresses.py reads it).
+        let (t, zone) = t.split_once('%').unwrap_or((t, ""));
         let ip = canonical(t.parse::<IpAddr>().ok()?);
         if ip.is_unspecified() {
             return None;
@@ -162,10 +159,12 @@ pub struct Link {
 /// None when it names no address, or a port that is not digits alone.
 pub fn read_link(text: &str) -> Option<Link> {
     let text = text.trim();
+    // Digits alone, leading zeros allowed; too many for a port is out of range (None).
     let digits = |p: &str| -> Option<u32> {
-        (!p.is_empty() && p.len() <= 5 && p.bytes().all(|b| b.is_ascii_digit()))
-            .then(|| p.parse().ok())
-            .flatten()
+        (!p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| p.trim_start_matches('0'))
+            .filter(|d| d.len() <= 5)
+            .map(|d| d.parse().unwrap_or(0))
     };
     let (mut host, mut port, mut token, mut id) =
         (None, u32::from(crate::CONTROL_PORT), None, String::new());
@@ -173,7 +172,7 @@ pub fn read_link(text: &str) -> Option<Link> {
         for kv in query.split('&') {
             let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
             match k {
-                "host" => host = Host::parse(&unescape(v)?).map(|h| h.ip),
+                "host" => host = Host::parse(&unescape(v)).map(|h| h.ip),
                 "port" => port = digits(v)?,
                 "t" => {
                     token = (v.len() == 8 && v.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -206,22 +205,29 @@ pub fn read_link(text: &str) -> Option<Link> {
     })
 }
 
-/// A link's percent-escapes undone (`%25` before a zone); None for a broken one.
-fn unescape(v: &str) -> Option<String> {
+/// A link's percent-escapes undone (`%25` before a zone); one that is not an escape (`%wlan0`) kept as it is.
+fn unescape(v: &str) -> String {
     let b = v.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'%' {
-            let h = std::str::from_utf8(b.get(i + 1..i + 3)?).ok()?;
-            out.push(u8::from_str_radix(h, 16).ok()?);
-            i += 3;
-        } else {
-            out.push(b[i]);
-            i += 1;
+        let hex = b
+            .get(i + 1..i + 3)
+            .filter(|h| h.iter().all(u8::is_ascii_hexdigit))
+            .and_then(|h| std::str::from_utf8(h).ok())
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
+        match (b[i], hex) {
+            (b'%', Some(x)) => {
+                out.push(x);
+                i += 3;
+            }
+            (c, _) => {
+                out.push(c);
+                i += 1;
+            }
         }
     }
-    String::from_utf8(out).ok()
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Which of a receiver's addresses to connect to, of all that mDNS resolved, each with the interface it came on, in
@@ -426,123 +432,50 @@ mod tests {
         assert!(!is_link_local(ip("fd12:3456:789a::1")));
     }
 
-    /// Every row of luch-parity's spec/addresses.json, as it is at the commit that added it.
+    /// Every row of luch-parity's spec/addresses.json (copied as addresses_cases.json).
     #[test]
     fn addr_spec() {
-        type Want<'a> = Option<(&'a str, u16, Option<&'a str>)>;
-        let links: [(&str, Want); 14] = [
-            (
-                "luch://connect?host=192.168.1.20&port=47800&id=3f0c2a8e&t=0badf00d",
-                Some(("192.168.1.20", 47800, Some("0badf00d"))),
-            ),
-            (
-                "luch://connect?host=[2001:db8::20]&port=47800&t=0badf00d",
-                Some(("2001:db8::20", 47800, Some("0badf00d"))),
-            ),
-            (
-                "luch://connect?host=[fe80::1c2b:3cff:fe4d:5e6f]&port=47802",
-                Some(("fe80::1c2b:3cff:fe4d:5e6f", 47802, None)),
-            ),
-            (
-                "luch://connect?host=[fe80::1%25wlan0]&port=47800",
-                Some(("fe80::1", 47800, None)),
-            ),
-            (
-                "luch://connect?host=fe80::1&port=47800",
-                Some(("fe80::1", 47800, None)),
-            ),
-            (
-                "luch://connect?host=[2001:DB8:0:0:0:0:0:20]&port=47800",
-                Some(("2001:db8::20", 47800, None)),
-            ),
-            (
-                " [2001:db8::20]:47801 ",
-                Some(("2001:db8::20", 47801, None)),
-            ),
-            ("2001:db8::20", Some(("2001:db8::20", 47800, None))),
-            ("192.168.1.21:5000", Some(("192.168.1.21", 5000, None))),
-            ("luch://connect?host=tv.local&port=47800", None),
-            ("luch://connect?host=[::]&port=47800", None),
-            ("[2001:db8::20:47801", None),
-            (
-                "luch://connect?host=[::ffff:192.168.1.20]&port=47800",
-                Some(("192.168.1.20", 47800, None)),
-            ),
-            ("luch://connect?host=192.168.1.20&port=+5", None),
-        ];
-        for (text, want) in links {
-            let got = read_link(text).map(|l| (l.host.to_string(), l.port, l.token));
-            let want = want.map(|(h, p, t)| (h.to_string(), p, t.map(String::from)));
-            assert_eq!(got, want, "{text}");
+        let spec: serde_json::Value =
+            serde_json::from_str(include_str!("addresses_cases.json")).unwrap();
+        let mut rows = 0;
+        for r in spec["links"].as_array().unwrap() {
+            let got = read_link(r["text"].as_str().unwrap()).map(|l| {
+                serde_json::json!({"host": l.host.to_string(), "port": l.port, "token": l.token})
+            });
+            assert_eq!(got.unwrap_or_default(), r["want"], "links/{}", r["id"]);
+            rows += 1;
         }
-        for (a, want) in [
-            ("192.168.1.20", "192.168.1.20"),
-            ("2001:db8::20", "[2001:db8::20]"),
-            (
-                "fe80::1c2b:3cff:fe4d:5e6f%en0",
-                "[fe80::1c2b:3cff:fe4d:5e6f]",
-            ),
-        ] {
-            assert_eq!(write_host(a).as_deref(), Some(want), "{a}");
+        for r in spec["hosts"].as_array().unwrap() {
+            let got = write_host(r["address"].as_str().unwrap());
+            assert_eq!(serde_json::json!(got), r["want"], "hosts/{}", r["id"]);
+            rows += 1;
         }
-        type Found<'a> = &'a [(&'a str, &'a str)];
-        let picks: [(Found, Option<&str>); 15] = [
-            (
-                &[
-                    ("fe80::1", "en0"),
-                    ("2001:db8::20", "en0"),
-                    ("192.168.1.20", "en0"),
-                ],
-                Some("192.168.1.20"),
-            ),
-            (
-                &[("fe80::1", "wlan0"), ("2001:db8::20", "wlan0")],
-                Some("2001:db8::20"),
-            ),
-            (
-                &[("fe80::1", "eth0"), ("fd12:3456:789a::20", "eth0")],
-                Some("fd12:3456:789a::20"),
-            ),
-            (&[("fe80::1", "en0")], Some("fe80::1%en0")),
-            (
-                &[("169.254.3.4", "en0"), ("fe80::1", "en0")],
-                Some("fe80::1%en0"),
-            ),
-            (&[("169.254.3.4", "en0")], Some("169.254.3.4")),
-            (
-                &[("fe80::a8bb:ccff:fedd:eeff", "awdl0")],
-                Some("fe80::a8bb:ccff:fedd:eeff%awdl0"),
-            ),
-            (
-                &[
-                    ("fe80::a8bb:ccff:fedd:eeff", "awdl0"),
-                    ("192.168.1.20", "en0"),
-                ],
-                Some("192.168.1.20"),
-            ),
-            (
-                &[("fe80::a8bb:ccff:fedd:eeff", "awdl0"), ("fe80::1", "en0")],
-                Some("fe80::1%en0"),
-            ),
-            (&[("2001:db8::77", "awdl0")], None),
-            (
-                &[
-                    ("10.8.0.5", "utun3"),
-                    ("fd00:8::5", "utun3"),
-                    ("fe80::1", "en0"),
-                ],
-                Some("fe80::1%en0"),
-            ),
-            (&[("10.8.0.5", "utun3"), ("fe80::5", "wg0")], None),
-            (
-                &[("192.168.1.20", "en0"), ("10.42.0.20", "en1")],
-                Some("192.168.1.20"),
-            ),
-            (&[("fe80::1%en0", "")], Some("fe80::1%en0")),
-            (&[("fe80::1%en5", "en0")], Some("fe80::1%en0")),
-        ];
-        for (found, want) in picks {
-            assert_eq!(pick(found).as_deref(), want, "{found:?}");
+        for r in spec["pick"].as_array().unwrap() {
+            let found: Vec<(&str, &str)> = r["found"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|f| (f["addr"].as_str().unwrap(), f["iface"].as_str().unwrap()))
+                .collect();
+            assert_eq!(serde_json::json!(pick(&found)), r["want"], "pick/{}", r["id"]);
+            rows += 1;
         }
+        assert_eq!(rows, 32);
+    }
+
+    /// What the Python rule (luch-parity runner/addresses.py) takes too: a zone not escaped, an empty one, a port
+    /// with leading zeros; a broken percent-escape is kept as it is.
+    #[test]
+    fn links_are_read_as_leniently_as_the_reference() {
+        let at = |t: &str| read_link(t).map(|l| (l.host.to_string(), l.port));
+        let ll = Some(("fe80::1".to_string(), 47800));
+        assert_eq!(at("luch://connect?host=[fe80::1%wlan0]&port=47800"), ll);
+        assert_eq!(at("luch://connect?host=[fe80::1%]&port=47800"), ll);
+        assert_eq!(at("luch://connect?host=fe80::1%25wlan0&port=047800"), ll);
+        assert_eq!(at("luch://connect?host=[fe80::1%zz]&port=47800"), ll);
+        assert_eq!(at("luch://connect?host=192.168.1.20&port=0000000000047800"), Some(("192.168.1.20".into(), 47800)));
+        assert_eq!(at("luch://connect?host=192.168.1.20&port=65536"), None);
+        assert_eq!(at("luch://connect?host=192.168.1.20&port=99999999999999999999999"), None);
+        assert_eq!(at("[fe80::1%en0]:047801"), Some(("fe80::1".into(), 47801)));
     }
 }
