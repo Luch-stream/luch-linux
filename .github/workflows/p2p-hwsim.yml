@@ -1,0 +1,61 @@
+name: Wi-Fi Direct (hwsim)
+
+# Wi-Fi Direct against the real NetworkManager and wpa_supplicant, on mac80211_hwsim's simulated radios
+# (contrib/tests/p2p-hwsim.sh, docs/wifi-direct.md). Hosted runners' kernels do not always carry the module (Ubuntu
+# keeps it in linux-modules-extra, and some Azure kernels build none): then the job says so and passes over.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "contrib/tests/p2p-hwsim.sh"
+      - ".github/workflows/p2p-hwsim.yml"
+      - "luchd/src/p2p/**"
+  pull_request:
+    paths:
+      - "contrib/tests/p2p-hwsim.sh"
+      - ".github/workflows/p2p-hwsim.yml"
+      - "luchd/src/p2p/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  hwsim:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: The simulated radios
+        id: hwsim
+        run: |
+          if ! sudo modprobe -n mac80211_hwsim 2>/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)" || true
+          fi
+          if sudo modprobe -n mac80211_hwsim 2>/dev/null; then
+            echo "have=1" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::This runner's kernel ($(uname -r)) has no mac80211_hwsim: the Wi-Fi Direct test is skipped."
+            echo "have=0" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: NetworkManager and wpa_supplicant
+        if: steps.hwsim.outputs.have == '1'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends network-manager wpasupplicant iw dbus-bin
+
+      - name: Find Miracast TVs over Wi-Fi Direct
+        if: steps.hwsim.outputs.have == '1'
+        run: |
+          set +e
+          sudo sh contrib/tests/p2p-hwsim.sh
+          code=$?
+          if [ "$code" = 77 ]; then
+            echo "::notice::mac80211_hwsim would not load on this runner: the Wi-Fi Direct test is skipped."
+            exit 0
+          fi
+          exit "$code"
