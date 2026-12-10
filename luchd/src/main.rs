@@ -171,6 +171,8 @@ struct State {
     nav_waits: nav::Waits,
     /// Receivers that answered media_nav with "unknown" (older ones): no more of it.
     no_nav: std::collections::HashSet<String>,
+    /// Receivers that answered now_playing with "unknown" (older than PROTOCOL.md 4d, LUCH-45): no more of it.
+    no_now_playing: std::collections::HashSet<String>,
     /// Who cast to each receiver last, under which id (nav.rs): its MediaGo goes to that caller alone, and only that
     /// caller's SetNav and NavFailed count.
     casters: nav::Casters,
@@ -3768,11 +3770,14 @@ struct Opened {
 /// open_channel makes it the TLS one.
 fn hello(id: &str, host: &str, token: Option<&str>, probe: bool) -> Value {
     // `show`: the TV's show_state pushes on this connection (PROTOCOL.md 4o), for its row in the menus.
-    let mut h = p::control::hello(
-        id,
-        host,
-        &["mirror", "media", "photo", "reports", "input", "show"],
-    );
+    // `input` only where control may be asked for at all: with LUCH_INPUT=off a receiver never asks, and its person
+    // never meets a no for it (PROTOCOL.md 4i).
+    let want: &[&str] = if input::mode() == "off" {
+        &["mirror", "media", "photo", "reports", "show"]
+    } else {
+        &["mirror", "media", "photo", "reports", "input", "show"]
+    };
+    let mut h = p::control::hello(id, host, want);
     if let Some(t) = token {
         h["token"] = json!(t);
     }
@@ -3978,6 +3983,7 @@ async fn install(
         let mut st = st.lock().await;
         // A new connection may be an updated receiver: it is asked for media_nav again.
         st.no_nav.remove(&id);
+        st.no_now_playing.remove(&id);
         st.conns.insert(
             id.clone(),
             Conn {
@@ -4251,8 +4257,11 @@ async fn run_channel(
                     }
                     "bye" => break "bye from receiver",
                     "error" => {
-                        if v["for"] == "media_nav" && v["code"] == "unknown" {
+                        if unknown_to_it(&v, "media_nav") {
                             st.lock().await.no_nav.insert(id.clone()); // an older receiver
+                        }
+                        if unknown_to_it(&v, "now_playing") {
+                            st.lock().await.no_now_playing.insert(id.clone()); // an older receiver
                         }
                         eprintln!("[luchd] {name}: error {v}");
                         if v["code"] == "screen_not_shown" {
@@ -4707,6 +4716,35 @@ async fn files() -> io::Result<&'static cast::Server> {
         .await
 }
 
+/// The rows whose show is being started: until it is in `mirrors` (after the TV answered, which may take a while),
+/// a second Mirror to the same row would start a second show there. Two Cast Streaming sessions launched at once on
+/// one TV (LUCH-46): the second launch closed the first one's app, and that show failed with "control channel closed".
+static STARTING: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// A row's show being started (STARTING), let go when the start is over, whichever way.
+struct Starting(String);
+
+impl Drop for Starting {
+    fn drop(&mut self) {
+        STARTING.lock().unwrap().remove(&self.0);
+    }
+}
+
+/// A show to `row` about to start; refused while one is on there (`on`) or is being started.
+fn starting(on: bool, row: &str) -> fdo::Result<Starting> {
+    if on || !STARTING.lock().unwrap().insert(row.to_string()) {
+        return Err(fdo::Error::Failed(format!("already mirroring to {row}")));
+    }
+    Ok(Starting(row.to_string()))
+}
+
+/// A receiver's answer that it does not know messages of type `t` (PROTOCOL.md 2: an unknown `t` is answered so):
+/// an older receiver, sent no more of them on this connection.
+fn unknown_to_it(v: &Value, t: &str) -> bool {
+    v["t"] == "error" && v["code"] == "unknown" && v["for"] == t
+}
+
 /// The cover's token per (receiver, cover): the same link while the cover stays.
 static ART_LINKS: std::sync::LazyLock<std::sync::Mutex<HashMap<(String, String), String>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
@@ -4719,6 +4757,7 @@ async fn push_now_playing(st: &Shared, conn: &Connection, only: Option<&str>) {
         s.mirrors
             .keys()
             .filter(|id| only.is_none_or(|o| o == id.as_str()))
+            .filter(|id| !s.no_now_playing.contains(id.as_str()))
             .filter_map(|id| s.conns.get(id).map(|c| (id.clone(), c.clone())))
             .collect()
     };
@@ -4833,9 +4872,7 @@ async fn start_mirror(
     let kms = source == "fast" || mirror169;
     let niri_virtual = source == "virtual" && mirror::niri_virtual_available();
     let source = mirror_source(source)?;
-    if st.lock().await.mirrors.contains_key(id) {
-        return Err(fdo::Error::Failed(format!("already mirroring to {id}")));
-    }
+    let _starting = starting(st.lock().await.mirrors.contains_key(id), id)?;
     // The fast mode without its permission would only fail a moment later, in luch-kms' words.
     if kms {
         // Not installed (LUCH-2E): said before anything is started, not as a failed helper.
@@ -5245,9 +5282,7 @@ async fn start_cast_mirror(
     let audio_only = source_name == "audio";
     let kms = source_name == "fast" || mirror169;
     let niri_virtual = source_name == "virtual" && mirror::niri_virtual_available();
-    if st.lock().await.mirrors.contains_key(row) {
-        return Err(fdo::Error::Failed(format!("already mirroring to {row}")));
-    }
+    let _starting = starting(st.lock().await.mirrors.contains_key(row), row)?;
     if kms {
         // Not installed (LUCH-2E): said before anything is started, not as a failed helper.
         if let Some(why) = mirror::kms_missing() {
@@ -5381,9 +5416,7 @@ async fn start_live_sound(
     host: &str,
 ) -> fdo::Result<()> {
     use tv::live;
-    if st.lock().await.mirrors.contains_key(row) {
-        return Err(fdo::Error::Failed(format!("already mirroring to {row}")));
-    }
+    let _starting = starting(st.lock().await.mirrors.contains_key(row), row)?;
     let aac_ok = tv::cast_stream::aac::available();
     let format = match &d.control {
         tv::Control::Dlna { sink, .. } => live::for_dlna(sink, aac_ok)
@@ -5757,9 +5790,8 @@ async fn start_airplay(
 ) -> fdo::Result<()> {
     use airplay::session::Options;
     let id = d.id.clone();
-    if st.lock().await.mirrors.contains_key(&id) {
-        return Err(fdo::Error::Failed(format!("already playing to {}", d.name)));
-    }
+    let _starting = starting(st.lock().await.mirrors.contains_key(&id), &id)
+        .map_err(|_| fdo::Error::Failed(format!("already playing to {}", d.name)))?;
     let o = Options {
         delay: airplay_delay(),
         volume: None,
@@ -5994,9 +6026,8 @@ async fn start_airplay_screen(
             )))
         }
     };
-    if st.lock().await.mirrors.contains_key(&id) {
-        return Err(fdo::Error::Failed(format!("already playing to {}", d.name)));
-    }
+    let _starting = starting(st.lock().await.mirrors.contains_key(&id), &id)
+        .map_err(|_| fdo::Error::Failed(format!("already playing to {}", d.name)))?;
     let encoders = tokio::task::spawn_blocking(move || mirror::encoders(kms))
         .await
         .unwrap_or_default();
@@ -6597,9 +6628,7 @@ async fn start_miracast(
     host: &str,
 ) -> fdo::Result<()> {
     let (kind, kms, ours) = miracast_offer(source).await?;
-    if st.lock().await.mirrors.contains_key(row) {
-        return Err(fdo::Error::Failed(format!("already mirroring to {row}")));
-    }
+    let _starting = starting(st.lock().await.mirrors.contains_key(row), row)?;
     luch_proto::crash::private(&d.name);
     // A PIN proved a moment ago (Pair) is used once, while the sink still waits for it.
     let ready = {
@@ -6662,9 +6691,7 @@ async fn start_miracast_p2p(
     after_mice: Option<String>,
 ) -> fdo::Result<()> {
     let (kind, kms, ours) = miracast_offer(source).await?;
-    if st.lock().await.mirrors.contains_key(row) {
-        return Err(fdo::Error::Failed(format!("already mirroring to {row}")));
-    }
+    let _starting = starting(st.lock().await.mirrors.contains_key(row), row)?;
     if let Some(tv) = p2p::session::held() {
         return Err(fdo::Error::Failed(format!(
             "this computer is showing over Wi-Fi Direct to {tv} already: its Wi-Fi has room for one TV that way"
@@ -7023,7 +7050,7 @@ async fn build_group(
         }
         let s = st.lock().await;
         let m = group_member(&s, &mid, role)?;
-        if s.mirrors.contains_key(&mid) {
+        if s.mirrors.contains_key(&mid) || STARTING.lock().unwrap().contains(&mid) {
             return Err(fdo::Error::Failed(format!(
                 "{} is playing already: stop it first",
                 m.who.name
@@ -8588,6 +8615,45 @@ async fn serve() -> Result<(), Box<dyn Error>> {
 
 #[cfg(test)]
 mod tests {
+    /// LUCH-45: a receiver older than now_playing answers it with "unknown"; it is sent no more of it.
+    #[test]
+    fn a_receiver_older_than_a_message_is_told_by_its_answer() {
+        let older = json!({"t": "error", "code": "unknown", "for": "now_playing"});
+        assert!(super::unknown_to_it(&older, "now_playing"));
+        assert!(!super::unknown_to_it(&older, "media_nav"));
+        assert!(!super::unknown_to_it(
+            &json!({"t": "error", "code": "busy", "for": "now_playing"}),
+            "now_playing"
+        ));
+    }
+
+    /// LUCH-46: two Mirror calls to one Cast TV both passed the check before either show was in `mirrors` (the TV's
+    /// answer is awaited in between); the second launch closed the first. A row being started is refused a second
+    /// start until the first is over, whichever way it went.
+    #[test]
+    fn a_row_being_started_takes_no_second_start() {
+        let first = super::starting(false, "cast:living-room").expect("the first start");
+        let again = super::starting(false, "cast:living-room");
+        assert!(
+            matches!(&again, Err(zbus::fdo::Error::Failed(e)) if e == "already mirroring to cast:living-room"),
+            "{:?}",
+            again.err()
+        );
+        assert!(
+            super::starting(false, "cast:kitchen").is_ok(),
+            "another row starts meanwhile"
+        );
+        assert!(
+            super::starting(true, "cast:bedroom").is_err(),
+            "one on there"
+        );
+        drop(first);
+        assert!(
+            super::starting(false, "cast:living-room").is_ok(),
+            "the start over: the row takes a new one"
+        );
+    }
+
     /// The browser receiver's welcome, made from what web.html says in its hello, is protocol/schema's.
     #[test]
     fn the_browser_receivers_welcome_is_the_schemas() {

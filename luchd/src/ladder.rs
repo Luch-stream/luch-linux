@@ -335,6 +335,17 @@ pub fn kms_refused(why: &str) -> bool {
         || why.contains(&format!("it exited with status {KMS_REFUSED_STATUS},"))
 }
 
+/// Whether luch-kms crashed (`why`: how its stream ended, mirror::Grabber): killed by a signal of its own fault, as
+/// Mesa aborts it when the GPU resets under it ("amdgpu: The CS has cancelled because the context is lost", then
+/// SIGABRT: LUCH-4C). A new luch-kms opens a new GPU context, so the show may go on; a SIGTERM or SIGKILL is someone
+/// else's decision and an exit with a status is luch-kms' own.
+pub fn kms_crashed(why: &str) -> bool {
+    why.starts_with("luch-kms stopped sending")
+        && ["SIGSEGV", "SIGABRT", "SIGBUS", "SIGILL", "SIGFPE"]
+            .iter()
+            .any(|s| why.contains(&format!("; it was killed by {s}")))
+}
+
 /// Whether the portal path's capture failed at its start because of its encoding (`e`: play_capture's words): the
 /// FFmpeg encoder in `wire` (enc.rs' "encoder: " and "encode: "), GStreamer's software encoder (named `venc`), or
 /// vapostproc that feeds the GPU's encoders. Not the portal's stream gone or the compositor's formats.
@@ -704,6 +715,31 @@ mod tests {
             "luch-kms stopped sending (failed to fill whole buffer); it exited with status 31, saying nothing",
         ] {
             assert!(!kms_refused(not), "{not}");
+        }
+    }
+
+    /// LUCH-4C: the GPU reset under luch-kms and Mesa aborted it mid-show; a crash is told from an ordinary end.
+    #[test]
+    fn a_crash_of_luch_kms_is_told_from_its_other_ends() {
+        for crashed in [
+            "luch-kms stopped sending (failed to fill whole buffer); it was killed by SIGABRT; its last lines: \
+             amdgpu: The CS has cancelled because the context is lost. This context is guilty of a hard recovery.",
+            "luch-kms stopped sending (failed to fill whole buffer); it was killed by SIGSEGV (core dumped), saying nothing",
+            "luch-kms stopped sending (failed to fill whole buffer); it was killed by SIGBUS, saying nothing",
+        ] {
+            assert!(kms_crashed(crashed), "{crashed}");
+            assert!(!kms_refused(crashed), "{crashed}");
+        }
+        for not in [
+            "luch-kms stopped sending (failed to fill whole buffer); it was killed by SIGTERM, saying nothing",
+            "luch-kms stopped sending (failed to fill whole buffer); it was killed by SIGKILL, saying nothing",
+            "luch-kms stopped sending (failed to fill whole buffer); it exited with status 1; its last lines: \
+             it was killed by SIGSEGV",
+            "luch-kms stopped sending (failed to fill whole buffer)",
+            "luch-kms: the screen is off or asleep: no display shows a picture now",
+            "luch-kms: encoder refused: av1_vaapi: Function not implemented",
+        ] {
+            assert!(!kms_crashed(not), "{not}");
         }
     }
 

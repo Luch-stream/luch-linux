@@ -367,6 +367,7 @@ pub fn expected_end(e: &str) -> bool {
     quiet_end(e)
         || e.starts_with(RECEIVER_BUSY)
         || e.starts_with(KMS_MISSING)
+        || e.starts_with(NO_SCREENCAST)
         || e.contains(SCREEN_GONE)
 }
 
@@ -386,6 +387,14 @@ const KMS_MISSING: &str = "the fast mode needs luch-kms, which is not installed 
 /// pipewiresrc's "target not found" in words: the portal's stream is gone (LUCH-19, 38).
 const SCREEN_GONE: &str =
     "the shared screen went away (sharing stopped from the desktop, or the screen was unplugged)";
+/// The desktop's xdg-desktop-portal has no screen sharing at all (LUCH-44).
+const NO_SCREENCAST: &str = "this desktop has no screen sharing (its xdg-desktop-portal has no \
+     org.freedesktop.portal.ScreenCast: Cinnamon, MATE and Xfce on X11 have none); the fast mode (luch-kms) \
+     captures without it";
+/// The compositor's stream and the capture agreed on no format (LUCH-4D, 3V): the kept choice is forgotten.
+const FORMAT_REFUSED: &str =
+    "the desktop's screen sharing offered no picture format this capture takes; the \
+     screen chosen before is forgotten: show again to pick it anew";
 
 /// How a show ended or did not start, when not as asked: an outcome is told to the person (MirrorFailed) and is
 /// nobody's failure, so it is never sent as a crash report; a failure is both.
@@ -549,8 +558,27 @@ pub(crate) fn portal_error(what: &str, e: ashpd::Error) -> String {
         Bus::FDO(f) => format!("{}: {}", f.name(), f.description().unwrap_or("no details")),
         e => e.to_string(),
     };
+    // LUCH-44: a portal without the interface at all (Cinnamon, MATE, Xfce on X11) answers InvalidArgs or
+    // UnknownInterface naming it, in the desktop's language.
+    let no_screencast = |e: &Bus| match e {
+        Bus::FDO(f) => {
+            let name = f.name();
+            let words = f.description().unwrap_or("");
+            (name.ends_with(".InvalidArgs")
+                || name.ends_with(".UnknownInterface")
+                || name.ends_with(".UnknownMethod"))
+                && (words.contains("org.freedesktop.portal.ScreenCast")
+                    || words.contains("org.freedesktop.portal.RemoteDesktop"))
+        }
+        _ => false,
+    };
     match e {
         ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled) => PORTAL_CANCELLED.into(),
+        ashpd::Error::Zbus(z) | ashpd::Error::Portal(ashpd::PortalError::ZBus(z))
+            if no_screencast(&z) =>
+        {
+            NO_SCREENCAST.to_string()
+        }
         ashpd::Error::Zbus(z) | ashpd::Error::Portal(ashpd::PortalError::ZBus(z)) => {
             format!("{what}: {}", bus(&z))
         }
@@ -713,9 +741,26 @@ pub fn kms_missing() -> Option<String> {
     (!found).then(|| kms_not_installed(&exe))
 }
 
+/// How long a start waits for the receiver's answer. A TV that shows another computer's screen asks its person
+/// before it lets this one in (PROTOCOL.md 4: Allow, Deny, or `busy` when nobody answers), and the question waits 60 s
+/// (3a); a start that gave up after 5 s failed while the TV was still asking (LUCH-4J). The person can stop it meanwhile
+/// (`stopped`).
+const START_ANSWER: Duration = Duration::from_secs(65);
+
+/// How long a group member's start waits, while the group's start waits on it and Stop is not heard: as before.
+const MEMBER_ANSWER: Duration = Duration::from_secs(5);
+
 /// Waits for a receiver's `ready` (or its refusal) after a start.
 async fn await_ready(events: &mut broadcast::Receiver<Value>) -> Result<Value, String> {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    await_ready_within(events, START_ANSWER).await
+}
+
+/// `await_ready` for at most `within`.
+async fn await_ready_within(
+    events: &mut broadcast::Receiver<Value>,
+    within: Duration,
+) -> Result<Value, String> {
+    tokio::time::timeout(within, async {
         loop {
             match events.recv().await {
                 Ok(v) if v["t"] == "ready" => return Ok(v),
@@ -733,6 +778,23 @@ async fn await_ready(events: &mut broadcast::Receiver<Value>) -> Result<Value, S
     })
     .await
     .map_err(|_| "receiver did not answer start".to_string())?
+}
+
+/// Until the person stops the show (or its session goes), while it has not started yet: what else comes is answered
+/// that it has not.
+async fn stopped(ctl: &mut mpsc::Receiver<Ctl>) {
+    loop {
+        match ctl.recv().await {
+            Some(Ctl::Stop) | None => return,
+            Some(Ctl::Join(_, tx)) | Some(Ctl::JoinAirPlay(_, tx)) => {
+                let _ = tx.send(Err("the show has not started yet".into()));
+            }
+            Some(Ctl::Leave(_, tx)) => {
+                let _ = tx.send(Err("the show has not started yet".into()));
+            }
+            Some(Ctl::Offset(..)) => {}
+        }
+    }
 }
 
 /// An error that refuses the start: one for `start`, or for nothing named (older receivers). One for another request
@@ -2289,6 +2351,13 @@ fn portal_geo(r: &crate::input::portal::Remote, size: Size) -> crate::input::map
     }
 }
 
+/// The receiver asked for control and nothing can inject here: the person is told why (a notification, and the log).
+fn tell_cannot(dbus: zbus::Connection, receiver: &str, why: crate::input::Cannot) {
+    let (summary, body) = why.words(receiver);
+    eprintln!("[luchd] input: {summary}: {body}");
+    tokio::spawn(async move { crate::reports::notify(&dbus, &summary, &body, None).await });
+}
+
 /// The person's answer to the show; one that comes after the show ended closes the RemoteDesktop session it opened.
 async fn hand_answer(
     tx: &mpsc::Sender<(crate::input::Answer, Option<InputPortal>)>,
@@ -2863,34 +2932,7 @@ fn pipeline(
     // frame is the receiver's size, and a window came out stretched. Not by vapostproc's add-borders: on AMD it cannot
     // work them out for a DMA-BUF output, and paints them green (NV12) or white (RGB).
     let (width, height) = (size.width, size.height);
-    let capture_size = if virtual_source {
-        format!(",width={width},height={height}")
-    } else {
-        String::new()
-    };
-    let (capture_caps, fit) = if in_memory && !on_gpu {
-        (
-            format!("video/x-raw,pixel-aspect-ratio=1/1{capture_size}"),
-            String::new(),
-        )
-    } else if in_memory {
-        let scaler = if gst::ElementFactory::find("videoconvertscale").is_some() {
-            "videoconvertscale n-threads=4"
-        } else {
-            "videoscale"
-        };
-        (
-            // KWin leaves the pixel aspect ratio open (1/2147483647 once fixated): the bars cannot be worked out
-            // from that. Screen pixels are square.
-            format!("video/x-raw,pixel-aspect-ratio=1/1{capture_size}"),
-            format!("! {scaler} add-borders=true ! video/x-raw,width={width},height={height},pixel-aspect-ratio=1/1 "),
-        )
-    } else {
-        (
-            format!("video/x-raw(memory:DMABuf){capture_size}"),
-            String::new(),
-        )
-    };
+    let (capture_caps, fit) = capture_caps(in_memory, on_gpu, virtual_source, width, height);
     let encode = match pic.encoding {
         Encoding::Va => format!(
             "{fit}! vapostproc {scale} ! {} ",
@@ -2959,6 +3001,42 @@ fn pipeline(
         });
     }
     Ok(p)
+}
+
+/// What pipewiresrc is asked for, and what puts it at the receiver's size after it (`fit`, in memory on the GPU; the
+/// CPU's chain scales on its own). A virtual screen is asked at the receiver's size first, then at any: KWin's
+/// virtual output (a restored one, or one resized mid-show) can be another size, and fixed width and height then
+/// agree on nothing ("no more input formats" at the start, not-negotiated mid-show: LUCH-4D..4I, 3V, 40).
+fn capture_caps(
+    in_memory: bool,
+    on_gpu: bool,
+    virtual_source: bool,
+    width: u32,
+    height: u32,
+) -> (String, String) {
+    // KWin leaves the pixel aspect ratio open (1/2147483647 once fixated): the bars cannot be worked out from that.
+    // Screen pixels are square.
+    let kind = if in_memory {
+        "video/x-raw,pixel-aspect-ratio=1/1"
+    } else {
+        "video/x-raw(memory:DMABuf)"
+    };
+    let caps = if virtual_source {
+        format!("{kind},width={width},height={height};{kind}")
+    } else {
+        kind.to_string()
+    };
+    let fit = if in_memory && on_gpu {
+        let scaler = if gst::ElementFactory::find("videoconvertscale").is_some() {
+            "videoconvertscale n-threads=4"
+        } else {
+            "videoscale"
+        };
+        format!("! {scaler} add-borders=true ! video/x-raw,width={width},height={height},pixel-aspect-ratio=1/1 ")
+    } else {
+        String::new()
+    };
+    (caps, fit)
 }
 
 /// What vapostproc hands the VA-API encoder: NV12 DMA-BUFs of `drm` at the picture's size, converted with BT.709
@@ -3157,7 +3235,48 @@ fn play_capture<R>(
             Err(e) => return Err(e),
         }
     }
+    // Neither way agreed with the portal's stream: a kept choice (a restored virtual output) is forgotten, so the
+    // next show asks with the dialog and gets a fresh stream instead of failing the same way at once.
+    // Only a portal's stream (it comes with its fd): niri's own output keeps no choice.
+    if portal.is_some_and(|(fd, node)| fd.is_some() && !test_node(node)) && forgets_choice(&last) {
+        if let Ok(dir) = crate::config_dir() {
+            forget_restore_tokens(&dir);
+        }
+        return Err(format_failure_words(&last));
+    }
     Err(last)
+}
+
+/// Whether a capture that would not start is one the portal's kept choice may be behind: pipewiresrc and the
+/// compositor's stream agreed on no format, not an encoder's refusal (vapostproc's not-negotiated, a link) that the
+/// ladder steps past in the same session.
+fn forgets_choice(e: &str) -> bool {
+    (e.contains("no more input formats") || e.contains("unhandled format"))
+        && !crate::ladder::portal_refused(e)
+}
+
+/// The portal's kept choices (`portal`'s restore tokens) in `dir`, removed.
+fn forget_restore_tokens(dir: &std::path::Path) {
+    // The plain ScreenCast's (portal) and the RemoteDesktop's that carries the receiver's input (input::portal).
+    for f in [
+        "restore-token",
+        "restore-token-virtual",
+        "restore-token-window",
+        "restore-token-remote",
+        "restore-token-remote-virtual",
+        "restore-token-remote-window",
+    ] {
+        let _ = std::fs::remove_file(dir.join(f));
+    }
+}
+
+/// A format failure in words for the person, with the pipeline's own after it for the report.
+fn format_failure_words(e: &str) -> String {
+    if forgets_choice(e) {
+        format!("{FORMAT_REFUSED} ({e})")
+    } else {
+        e.to_string()
+    }
 }
 
 /// What a show does about an error on its pipeline's bus.
@@ -4861,6 +4980,8 @@ pub async fn run(
     let mut carried: Option<crate::input::Carry> = None;
     // The next rung goes on in the same start (same codec and size): the receiver keeps its input grant and token.
     let mut same_start = false;
+    // When luch-kms was last started again after a crash mid-show (kms_gone).
+    let mut kms_again: Option<std::time::Instant> = None;
     let why = 'show: loop {
         // Its rung's start: Ok(None) when stopped meanwhile.
         let climbed = async {
@@ -4879,9 +5000,14 @@ pub async fn run(
                             v["width"] = json!(size.width);
                             v["height"] = json!(size.height);
                         }
-                        let ready =
-                            start_in(&t.name, codec, &t.welcome, &mut start, &cmd, &mut events)
-                                .await?;
+                        // The TV may ask its person first (START_ANSWER): the person here can stop it meanwhile.
+                        let ready = tokio::select! {
+                            r = start_in(&t.name, codec, &t.welcome, &mut start, &cmd, &mut events) => r?,
+                            () = stopped(&mut ctl) => {
+                                let _ = cmd.send(Cmd::Send(json!({"t": "stop"}))).await;
+                                return Ok(None);
+                            }
+                        };
                         // The receiver's sound: only when its start has it (sound off, or refused, sends it none).
                         let target_sound = start.get("audio").is_some();
                         // Web receivers take media over their websocket; everything else gets UDP sockets.
@@ -4934,7 +5060,7 @@ pub async fn run(
                                     m.cmd.send(Cmd::Send(st.clone())).await.map_err(|_| {
                                         format!("{}: control channel closed", m.who.name)
                                     })?;
-                                    let r = match await_ready(&mut m.events).await {
+                                    let r = match await_ready_within(&mut m.events, MEMBER_ANSWER).await {
                                         Err(e) if e.starts_with(SOUND_REFUSED) => {
                                             m.audio = None;
                                             match start_without_sound(
@@ -5073,7 +5199,11 @@ pub async fn run(
                                     break None;
                                 }
                                 Some(why) = kms_died.recv() => {
-                                    if crate::ladder::kms_refused(&why) {
+                                    // luch-kms started again after a crash (kms_gone) that crashes again before its
+                                    // first keyframe: the rung's, as a refusal (the GPU may still be recovering).
+                                    let again = kms_again.is_some_and(|t| t.elapsed() < KMS_AGAIN_WITHIN)
+                                        && crate::ladder::kms_crashed(&why);
+                                    if crate::ladder::kms_refused(&why) || again {
                                         break Some(why);
                                     }
                                     let _ = p.set_state(gst::State::Null);
@@ -5214,6 +5344,16 @@ pub async fn run(
                     .and_then(|k| Seal::new(&k));
                 let on_demand =
                     remote.is_none() && !uinput && t.kms && crate::input::mode() != "uinput";
+                let cannot = (!on_demand)
+                    .then(|| {
+                        crate::input::Cannot::of(
+                            crate::input::mode(),
+                            remote.as_ref().map(|r| r.devices),
+                            uinput,
+                            t.source == SourceType::WINDOW && on_kde(),
+                        )
+                    })
+                    .flatten();
                 let mut injector = Injector::new(remote, uinput, geo);
                 if t.kms && uinput {
                     // KDE: the touch screen made for this show belongs to the screen that is shown.
@@ -5236,7 +5376,10 @@ pub async fn run(
                         i.portal_on_demand();
                         Some(i)
                     }
-                    Ok(i) => Some(i),
+                    Ok(mut i) => {
+                        i.cannot(cannot);
+                        Some(i)
+                    }
                     Err(e) => {
                         eprintln!("[luchd] input: {e}");
                         None
@@ -5350,6 +5493,8 @@ pub async fn run(
         let mut second = tokio::time::interval(Duration::from_secs(1));
         // The words of an encoder that broke mid-show (ladder.rs): the show goes on with the next rung.
         let mut broke: Option<String> = None;
+        // luch-kms crashed mid-show and starts again at this rung (kms_gone).
+        let mut crashed: Option<String> = None;
         let (mut rtt, mut rx_stats) = (Value::Null, Value::Null);
         // From where the stream is: a rung that goes on in it mid-show does not count the frames before as its own.
         let (mut last_frames, mut last_bytes, mut last_lat) = (
@@ -5560,6 +5705,8 @@ pub async fn run(
                 }
                 Some((a, opened)) = answers.recv(), if primary_in => {
                     if let Some(i) = input.as_mut() {
+                        // The fast mode's RemoteDesktop session for this answer: what it gives, if it opened.
+                        let devices = opened.as_ref().map(|p| p.0.devices);
                         if let Some(p) = opened {
                             i.attach(p.0.clone(), portal_geo(&p.0, size));
                             // One RemoteDesktop session at a time: one opened before this answer is closed.
@@ -5567,7 +5714,20 @@ pub async fn run(
                                 let _ = old.session.close().await;
                             }
                         }
-                        let _ = cmd.send(Cmd::Send(i.answer(a))).await;
+                        let m = i.answer(a);
+                        // A yes that came out a no: the session did not open, or opened without any device. The
+                        // person who allowed it is told why, not left with a receiver that does nothing.
+                        if let Some(why) = crate::input::Cannot::of_answer(a, &m, devices) {
+                            if let Some(cfg) = &t.input {
+                                if why == crate::input::Cannot::InteractionOff {
+                                    if let Ok(dir) = crate::config_dir() {
+                                        crate::input::portal::forget(SourceType::MONITOR, &dir);
+                                    }
+                                }
+                                tell_cannot(cfg.dbus.clone(), &t.name, why);
+                            }
+                        }
+                        let _ = cmd.send(Cmd::Send(m)).await;
                     } else if let Some((r, _fd)) = opened {
                         // No input in this rung (it would not start): the session opened for it goes.
                         let _ = r.session.close().await;
@@ -5592,8 +5752,18 @@ pub async fn run(
                     Ok(v) if v["t"] == "input_request" => {
                         use crate::input::Step;
                         match (input.as_mut().map(|i| i.request()), &t.input) {
-                            (Some(Step::Reply(m)), _) => {
+                            (Some(Step::Reply(m)), cfg) => {
                                 let _ = cmd.send(Cmd::Send(m)).await;
+                                // Nothing can inject here: the person is told why, not left with a receiver whose
+                                // keys and mouse do nothing.
+                                if let (Some(why), Some(cfg)) = (input.as_mut().and_then(|i| i.untold()), cfg) {
+                                    if why == crate::input::Cannot::InteractionOff {
+                                        if let Ok(dir) = crate::config_dir() {
+                                            crate::input::portal::forget(t.source, &dir);
+                                        }
+                                    }
+                                    tell_cannot(cfg.dbus.clone(), &t.name, why);
+                                }
                             }
                             (Some(Step::Ask), Some(cfg)) => {
                                 let (dbus, name, tx) = (cfg.dbus.clone(), t.name.clone(), answer_tx.clone());
@@ -5675,9 +5845,16 @@ pub async fn run(
                     }
                 }
                 Some(why) = kms_died.recv() => {
-                    if crate::ladder::kms_refused(&why) {
-                        broke = Some(why);
-                        break Ok("its encoder broke");
+                    match kms_gone(&why, gs.is_some(), &mut kms_again, std::time::Instant::now()) {
+                        KmsGone::Broke => {
+                            broke = Some(why);
+                            break Ok("its encoder broke");
+                        }
+                        KmsGone::Again => {
+                            crashed = Some(why);
+                            break Ok("luch-kms crashed");
+                        }
+                        KmsGone::End => {}
                     }
                     if primary_in {
                         let _ = cmd.send(Cmd::Send(json!({"t": "stop"}))).await;
@@ -5778,6 +5955,29 @@ pub async fn run(
             carried = Some(i.end().await);
         }
         while kms_died.try_recv().is_ok() {}
+        if let Some(e) = crashed {
+            // The same rung goes on in the same start, from a keyframe: the receiver sees a moment's stop.
+            eprintln!(
+                "[luchd] {}: luch-kms crashed mid-show, starting it again: {e}",
+                t.name
+            );
+            if crate::ladder::note(&ways.node, codec, "luch-kms crash") {
+                luch_proto::crash::error_with(
+                    "kms",
+                    "luch-kms crashed mid-show and was started again",
+                    &[
+                        ("render_node", ways.node.clone()),
+                        ("node_gpu", crate::log::node_gpu(&ways.node)),
+                        ("codec", codec.to_string()),
+                        ("encoding", ways.name(climb.rung())),
+                        ("error", e),
+                    ],
+                );
+            }
+            go_on(&video, &audio);
+            same = Some((ready, video, audio));
+            continue 'show;
+        }
         let Some(e) = broke else { break 'show why };
         let (before, name) = (climb.rung(), ways.name(climb.rung()));
         let step = climb.broke(&name, &e);
@@ -5919,6 +6119,41 @@ impl Restarts {
         self.0.push(now);
         true
     }
+}
+
+/// What a show does when luch-kms ended in its middle (`why`, mirror::Grabber).
+#[derive(Debug, PartialEq)]
+enum KmsGone {
+    /// It crashed (ladder::kms_crashed): a new luch-kms at the same rung, in the same start.
+    Again,
+    /// Its encoder broke, or it crashed again soon after it was started again: the next rung (ladder.rs).
+    Broke,
+    /// Anything else ends the show, as before.
+    End,
+}
+
+/// luch-kms started again after a crash mid-show (LUCH-4C: the GPU reset under it): once in KMS_AGAIN_WITHIN; a
+/// second crash within it is the rung's, and the ladder steps down. A group's timeline is its pipeline's running
+/// time, which a new capture starts over: a group ends.
+const KMS_AGAIN_WITHIN: Duration = Duration::from_secs(60);
+
+fn kms_gone(
+    why: &str,
+    grouped: bool,
+    last_again: &mut Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> KmsGone {
+    if crate::ladder::kms_refused(why) {
+        return KmsGone::Broke;
+    }
+    if grouped || !crate::ladder::kms_crashed(why) {
+        return KmsGone::End;
+    }
+    if last_again.is_some_and(|t| now.duration_since(t) < KMS_AGAIN_WITHIN) {
+        return KmsGone::Broke;
+    }
+    *last_again = Some(now);
+    KmsGone::Again
 }
 
 #[cfg(test)]
@@ -6680,6 +6915,126 @@ mod tests {
         assert!(refused_restore_token(&ashpd::Error::Portal(
             ashpd::PortalError::InvalidArgument("Restore token is not valid".into())
         )));
+    }
+
+    #[test]
+    fn a_portal_without_screen_sharing_is_said_in_words() {
+        // LUCH-44: Cinnamon on X11 (xdg-desktop-portal 1.18 with the XApp backend) has no ScreenCast; the bus says
+        // so as InvalidArgs, in the desktop's language.
+        use ashpd::zbus::{fdo, Error as Bus};
+        let missing = |words: &str| Bus::FDO(Box::new(fdo::Error::InvalidArgs(words.into())));
+        for words in [
+            "Интерфейс “org.freedesktop.portal.ScreenCast” не существует",
+            "No such interface “org.freedesktop.portal.ScreenCast”",
+        ] {
+            let said = portal_error("portal", ashpd::Error::Zbus(missing(words)));
+            assert!(said.starts_with(NO_SCREENCAST), "{said}");
+            let said = portal_error(
+                "portal",
+                ashpd::Error::Portal(ashpd::PortalError::ZBus(missing(words))),
+            );
+            assert!(said.starts_with(NO_SCREENCAST), "{said}");
+        }
+        let unknown = Bus::FDO(Box::new(fdo::Error::UnknownInterface(
+            "org.freedesktop.portal.ScreenCast".into(),
+        )));
+        let said = portal_error("portal", ashpd::Error::Zbus(unknown));
+        assert!(said.starts_with(NO_SCREENCAST));
+        // Told to the person, not a crash report: one per attempt on every such desktop (review).
+        assert!(expected_end(&said) && !quiet_end(&said));
+        // Another InvalidArgs (a bad option) stays as the bus said it.
+        let other = portal_error("portal", ashpd::Error::Zbus(missing("bad option")));
+        assert_eq!(
+            other,
+            "portal: org.freedesktop.DBus.Error.InvalidArgs: bad option"
+        );
+    }
+
+    #[test]
+    fn a_virtual_screen_takes_any_size_when_its_own_will_not_agree() {
+        // LUCH-4D..4I, 3V, 40: KWin's virtual output (or a restored one) at another size than the receiver's made
+        // fixed width and height agree on nothing ("no more input formats"), at the start or once it changed size
+        // mid-show (not-negotiated). The receiver's size first, then any: the scaler makes it the receiver's.
+        gst::init().unwrap();
+        for (in_memory, on_gpu) in [(true, false), (true, true), (false, true)] {
+            let (caps, fit) = capture_caps(in_memory, on_gpu, true, 1920, 1080);
+            let parsed: gst::Caps = caps.parse().expect(&caps);
+            assert_eq!(parsed.size(), 2, "{caps}");
+            let first = parsed.structure(0).unwrap();
+            assert_eq!(first.get::<i32>("width").ok(), Some(1920), "{caps}");
+            assert_eq!(first.get::<i32>("height").ok(), Some(1080), "{caps}");
+            let any = parsed.structure(1).unwrap();
+            assert!(
+                !any.has_field("width") && !any.has_field("height"),
+                "{caps}"
+            );
+            assert_eq!(
+                parsed.features(0).unwrap().contains("memory:DMABuf"),
+                !in_memory,
+                "{caps}"
+            );
+            assert_eq!(
+                parsed.features(1).unwrap().contains("memory:DMABuf"),
+                !in_memory,
+                "{caps}"
+            );
+            // In memory on the GPU the scaler puts it at the receiver's size; on the CPU cpu_chain does.
+            assert_eq!(
+                fit.contains("add-borders=true"),
+                in_memory && on_gpu,
+                "{fit}"
+            );
+        }
+        // A screen or a window: any size, as before.
+        let (caps, _) = capture_caps(true, false, false, 1920, 1080);
+        assert_eq!(caps, "video/x-raw,pixel-aspect-ratio=1/1");
+        let (caps, _) = capture_caps(false, true, false, 1920, 1080);
+        assert_eq!(caps, "video/x-raw(memory:DMABuf)");
+    }
+
+    #[test]
+    fn a_kept_choice_that_will_not_agree_on_a_format_is_forgotten() {
+        // LUCH-4D..4H, 3V, 40: one show after another failed at once on a restored portal choice; forgotten, the
+        // next show asks with the dialog and gets a fresh stream.
+        let dir = std::env::temp_dir().join(format!("luch-tokens-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // The plain ScreenCast's and the RemoteDesktop's (input::portal, a receiver that takes input) (review).
+        let all = [
+            "restore-token",
+            "restore-token-virtual",
+            "restore-token-window",
+            "restore-token-remote",
+            "restore-token-remote-virtual",
+            "restore-token-remote-window",
+        ];
+        for f in all.iter().chain(["keep"].iter()) {
+            std::fs::write(dir.join(f), "t").unwrap();
+        }
+        forget_restore_tokens(&dir);
+        for f in all {
+            assert!(!dir.join(f).exists(), "{f}");
+        }
+        assert!(dir.join("keep").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+        // Which failures forget it: the format ones, not a stream that went away.
+        assert!(forgets_choice(
+            "pipeline: stream error: no more input formats (Some(\"x\"))"
+        ));
+        assert!(forgets_choice(
+            "pipeline: stream error: unhandled format (Some(\"x\"))"
+        ));
+        assert!(!forgets_choice(&format!("{SCREEN_GONE}: show again")));
+        // An encoder's refusal the ladder steps past is no fault of the kept choice (review).
+        assert!(!forgets_choice(
+            "pipeline: Internal data stream error. (Some(\"/GstPipeline:pipeline0/GstVaPostProc:vapostproc0: \
+             streaming stopped, reason not-negotiated (-4)\"))"
+        ));
+        assert!(!forgets_choice("pipeline: could not link vapostproc1 to v"));
+        // The words the person sees after it.
+        let said =
+            format_failure_words("pipeline: stream error: no more input formats (Some(\"x\"))");
+        assert!(said.starts_with(FORMAT_REFUSED), "{said}");
+        assert_eq!(format_failure_words("pipeline: other"), "pipeline: other");
     }
 
     #[test]
@@ -7598,6 +7953,75 @@ mod tests {
         assert_eq!(&out[0].0[..384], &[2u8; 384][..]);
     }
 
+    /// LUCH-4J: a TV that shows another computer's screen asks its person, who may take most of a minute; the start
+    /// waited 5 s and failed with "receiver did not answer start". It waits for the answer now, and the ready of a
+    /// TV that answered late is the start's.
+    #[tokio::test(start_paused = true)]
+    async fn a_start_waits_while_the_tv_asks_its_person() {
+        let (events_tx, mut events) = broadcast::channel(8);
+        let answer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(40)).await;
+            events_tx
+                .send(json!({"t": "ready", "video_port": 1, "audio_port": 2}))
+                .unwrap();
+            events_tx
+        });
+        let ready = await_ready(&mut events).await.expect("the late ready");
+        assert_eq!(ready["video_port"], 1);
+        let _still_open = answer.await.unwrap();
+        // Nobody answers at all: it ends, once the TV's question is surely over.
+        let (_quiet, mut events) = broadcast::channel::<Value>(8);
+        let t0 = tokio::time::Instant::now();
+        assert_eq!(
+            await_ready(&mut events).await.unwrap_err(),
+            "receiver did not answer start"
+        );
+        assert!(t0.elapsed() > Duration::from_secs(60), "{:?}", t0.elapsed());
+    }
+
+    /// LUCH-45: a receiver older than `now_playing` refuses it as unknown; that error came while a start waited for its
+    /// ready and failed the show. Only an error for `start` (or for nothing named) answers a start.
+    #[tokio::test]
+    async fn another_messages_error_does_not_fail_the_start() {
+        let (events_tx, mut events) = broadcast::channel(8);
+        events_tx
+            .send(json!({"t": "error", "code": "unknown", "for": "now_playing"}))
+            .unwrap();
+        events_tx
+            .send(json!({"t": "ready", "video_port": 1, "audio_port": 2}))
+            .unwrap();
+        assert_eq!(await_ready(&mut events).await.unwrap()["t"], "ready");
+        events_tx
+            .send(json!({"t": "error", "code": "busy", "for": "start"}))
+            .unwrap();
+        assert!(await_ready(&mut events)
+            .await
+            .unwrap_err()
+            .starts_with(RECEIVER_BUSY));
+    }
+
+    /// While the start waits for the TV, the person's Stop ends the wait; a join meanwhile is told the show has not
+    /// started.
+    #[tokio::test]
+    async fn a_stop_ends_the_wait_for_the_start() {
+        let (tx, mut ctl) = mpsc::channel(4);
+        let (asked, answer) = tokio::sync::oneshot::channel();
+        tx.send(Ctl::Leave("tv".into(), asked)).await.unwrap();
+        tx.send(Ctl::Stop).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), stopped(&mut ctl))
+            .await
+            .expect("stopped");
+        assert_eq!(
+            answer.await.unwrap(),
+            Err("the show has not started yet".to_string())
+        );
+        drop(tx);
+        // Its session gone: the same.
+        tokio::time::timeout(Duration::from_secs(5), stopped(&mut ctl))
+            .await
+            .expect("gone");
+    }
+
     /// A receiver without Opus that still gets an Opus start (an older sender's choice, or a welcome that did not
     /// say): it refuses the sound with `codec`, and the show goes on without sound instead of failing.
     #[tokio::test]
@@ -7961,6 +8385,50 @@ mod tests {
             assert_eq!(s.get::<&str>("colorimetry").unwrap(), "bt709");
             assert_eq!(s.get::<i32>("width").unwrap(), w as i32);
         }
+    }
+
+    /// LUCH-4C: the GPU reset under luch-kms mid-show and Mesa aborted it; the show ended. A crash now starts it
+    /// again at the same rung, once a minute; a second crash within the minute steps down the ladder, and a group, an
+    /// exit with a status or a SIGTERM end the show as before.
+    #[test]
+    fn a_crash_of_luch_kms_mid_show_starts_it_again_once_a_minute() {
+        use std::time::{Duration, Instant};
+        let gpu_reset = "luch-kms stopped sending (failed to fill whole buffer); it was killed by SIGABRT; its last \
+                         lines: amdgpu: The CS has cancelled because the context is lost.";
+        let t0 = Instant::now();
+        let mut last = None;
+        assert_eq!(kms_gone(gpu_reset, false, &mut last, t0), KmsGone::Again);
+        assert_eq!(
+            kms_gone(gpu_reset, false, &mut last, t0 + Duration::from_secs(20)),
+            KmsGone::Broke,
+            "again within the minute: the rung's own"
+        );
+        assert_eq!(
+            kms_gone(gpu_reset, false, &mut last, t0 + Duration::from_secs(61)),
+            KmsGone::Again,
+            "a minute later it is a new crash"
+        );
+        assert_eq!(
+            kms_gone(gpu_reset, true, &mut None, t0),
+            KmsGone::End,
+            "a group's timeline would start over"
+        );
+        for end in [
+            "luch-kms stopped sending (failed to fill whole buffer); it was killed by SIGTERM, saying nothing",
+            "luch-kms stopped sending (failed to fill whole buffer); it exited with status 1, saying nothing",
+            "luch-kms: the screen is off or asleep: no display shows a picture now",
+        ] {
+            assert_eq!(kms_gone(end, false, &mut None, t0), KmsGone::End, "{end}");
+        }
+        assert_eq!(
+            kms_gone(
+                "luch-kms: encoder refused: hevc_vaapi: Input/output error",
+                false,
+                &mut None,
+                t0
+            ),
+            KmsGone::Broke
+        );
     }
 
     /// LUCH-24: "luch-kms stopped sending (failed to fill whole buffer)" said nothing of why. A helper that crashes

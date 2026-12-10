@@ -1154,7 +1154,14 @@ pub struct Options {
     pub interval: Option<f64>,
     /// Which episode it is and the ones beside it, from the page (PROTOCOL.md 4b, "Episodes"): passed on as it is.
     pub nav: Option<Value>,
+    /// The browser tab it comes from (PROTOCOL.md 4b, "The page"): its title by the text rule, its icon an http(s)
+    /// link of at most 2048 characters; None when neither is there.
+    pub page_title: Option<String>,
+    pub page_icon: Option<String>,
 }
+
+/// The longest icon link of a media's page (PROTOCOL.md 4b).
+const PAGE_ICON_MAX: usize = 2048;
 
 impl Options {
     pub fn parse(json: &str) -> Result<Options, String> {
@@ -1174,6 +1181,17 @@ impl Options {
             through: v["through"].as_str().map(String::from),
             interval: v["interval"].as_f64().filter(|i| i.is_finite() && *i > 0.0),
             nav: Some(v["nav"].clone()).filter(Value::is_object),
+            page_title: v["page"]["title"]
+                .as_str()
+                .map(crate::nav::line)
+                .filter(|t| !t.is_empty()),
+            page_icon: v["page"]["icon"]
+                .as_str()
+                .filter(|u| {
+                    u.len() <= PAGE_ICON_MAX
+                        && (u.starts_with("https://") || u.starts_with("http://"))
+                })
+                .map(String::from),
             sources: v["sources"]
                 .as_array()
                 .map(|a| {
@@ -1454,6 +1472,19 @@ pub fn build(
         if let Ok((u, _)) = share_one(p, mime_of(p), relay || via == "sender", o, srv, client, me) {
             msg["poster"] = json!(u);
         }
+    }
+    // The tab's title and icon; the icon goes the media's way, relayed with it.
+    let mut page = serde_json::Map::new();
+    if let Some(t) = &o.page_title {
+        page.insert("title".into(), json!(t));
+    }
+    if let Some(i) = &o.page_icon {
+        if let Ok((u, _)) = share_one(i, mime_of(i), relay || via == "sender", o, srv, client, me) {
+            page.insert("icon".into(), json!(u));
+        }
+    }
+    if !page.is_empty() {
+        msg["page"] = Value::Object(page);
     }
     let mut subs = Vec::new();
     let mut s_items: Vec<String> = o.subs.clone();
@@ -2220,6 +2251,52 @@ mod tests {
         assert_eq!(kind_of("archive.zip"), Kind::Unknown);
         assert_eq!(sub_lang("film.en.srt"), "en");
         assert_eq!(sub_lang("film.srt"), "");
+    }
+
+    #[tokio::test]
+    async fn the_tabs_page_goes_with_the_media() {
+        let (srv, _) = server().await;
+        let tv: IpAddr = "192.168.1.30".parse().unwrap();
+        let me: IpAddr = "192.168.1.20".parse().unwrap();
+        let items = vec!["https://cdn.example/s1e5.m3u8".to_string()];
+        let o = Options::parse(
+            r#"{"title":"Show · E5","page":{"title":" Kodik\u202e —\n Show ","icon":"https://kodik.example/favicon.ico","x":1}}"#,
+        )
+        .unwrap();
+        let m = build(&items, &o, &srv, tv, me).unwrap();
+        assert_eq!(
+            m["page"],
+            json!({"title": "Kodik — Show", "icon": "https://kodik.example/favicon.ico"})
+        );
+        // An icon that is no http(s) link, or too long, is left out; a page with nothing is none.
+        let long = format!("https://a.example/{}", "a".repeat(2048));
+        for (o, want) in [
+            (
+                r#"{"page":{"title":"A","icon":"data:image/png;base64,AA"}}"#.to_string(),
+                json!({"title": "A"}),
+            ),
+            (
+                format!(r#"{{"page":{{"title":"A","icon":"{long}"}}}}"#),
+                json!({"title": "A"}),
+            ),
+            (
+                r#"{"page":{"title":"  ","icon":7}}"#.to_string(),
+                Value::Null,
+            ),
+            (r#"{"page":"tab"}"#.to_string(), Value::Null),
+            (r#"{"title":"x"}"#.to_string(), Value::Null),
+        ] {
+            let m = build(&items, &Options::parse(&o).unwrap(), &srv, tv, me).unwrap();
+            assert_eq!(m.get("page").cloned().unwrap_or(Value::Null), want, "{o}");
+        }
+        // Relayed with the media: the icon goes through this computer too.
+        let o = Options::parse(
+            r#"{"via":"sender","page":{"icon":"https://kodik.example/favicon.ico"}}"#,
+        )
+        .unwrap();
+        let m = build(&items, &o, &srv, tv, me).unwrap();
+        let icon = m["page"]["icon"].as_str().unwrap();
+        assert!(icon.starts_with("http://192.168.1.20:"), "{icon}");
     }
 
     #[tokio::test]

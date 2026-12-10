@@ -12,7 +12,8 @@
 //!      {"id":8,"op":"nav","receiver":R,"nav":{...}|null}  → {"id":8,"ok":true} (SetNav: the TV's media_nav)
 //!      {"id":9,"op":"nav","receiver":R,"failed":"why"}    → {"id":9,"ok":true} (NavFailed: the TV's nav_failed)
 //! A row of "receivers" carries "levels": {"text":"🔊 35% · 🔋 80%","volume","muted","battery","charging"} (PROTOCOL.md
-//! 4e), the fields not known left out, {} when nothing is. "levels" answers with what is known and asks every TV
+//! 4e), the fields not known left out, {} when nothing is, and "show": {"text","buttons"} when the TV shows something
+//! (4o, as Devices has it). "levels" answers with what is known and asks every TV
 //! again (RefreshLevels).
 //! Out, unasked: {"event":"state","receiver":R,"state":{...}} for every MediaStateChanged;
 //!               {"event":"go","receiver":R,"to":"next"|"prev"} for a MediaGo of a TV this browser cast to (the TV
@@ -275,14 +276,19 @@ type Out = Arc<Mutex<io::Stdout>>;
 /// How long after a "levels" the TVs' answers are passed on: their 1.5 s, and some.
 const LEVELS_FOR: std::time::Duration = std::time::Duration::from_millis(2500);
 
-/// A row's levels as `Devices` has them, `{}` when nothing is known.
+/// A row's levels as `Devices` has them, `{}` when nothing is known, with what the TV shows (`show`: its line and
+/// buttons, PROTOCOL.md 4o) when `Devices` has it next to them, as luch-win's host sends it.
 fn row_levels(devices: &Value, id: &str) -> Value {
-    let l = &crate::ways::device(devices, id)["levels"];
-    if l.is_object() {
-        l.clone()
+    let d = crate::ways::device(devices, id);
+    let mut l = if d["levels"].is_object() {
+        d["levels"].clone()
     } else {
         json!({})
+    };
+    if d["show"]["text"].is_string() {
+        l["show"] = d["show"].clone();
     }
+    l
 }
 
 /// A row of "receivers" with its levels.
@@ -558,6 +564,28 @@ mod tests {
             Some(json!({"id": "r", "levels": {}}))
         );
         assert_eq!(levels_of_way(&devices, "gone"), None);
+    }
+
+    /// What the TV shows rides in its row's levels, as luchd's Devices puts it next to them: the line and buttons.
+    #[test]
+    fn rows_carry_the_show_in_their_levels() {
+        let show = json!({"text": "▶ showing Film from Phone", "buttons": [{"do": "stop", "label": "Stop the show"}]});
+        let devices = json!([
+            {"id": "r", "levels": {"text": "🔊 35%", "volume": 35}, "show": show},
+            {"id": "s", "show": {"text": "▶ busy", "buttons": []}},
+            {"id": "t", "levels": {"text": "🔊 5%"}, "show": {}}
+        ]);
+        assert_eq!(row_levels(&devices, "r")["show"], show);
+        assert_eq!(row_levels(&devices, "r")["text"], "🔊 35%");
+        assert_eq!(
+            row_levels(&devices, "s"),
+            json!({"show": {"text": "▶ busy", "buttons": []}})
+        );
+        assert_eq!(row_levels(&devices, "t"), json!({"text": "🔊 5%"}));
+        assert_eq!(
+            levels_of_way(&devices, "r").unwrap()["levels"]["show"]["text"],
+            "▶ showing Film from Phone"
+        );
     }
 
     #[test]

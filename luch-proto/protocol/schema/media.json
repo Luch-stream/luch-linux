@@ -1,0 +1,71 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://luch.altlinux.team/protocol/schema/media.json",
+  "title": "Media",
+  "description": "A video or a sound for the receiver to play itself (PROTOCOL.md 4b). The answer is media_ready, or error for media.",
+  "type": "object",
+  "required": ["t", "src"],
+  "additionalProperties": false,
+  "properties": {
+    "t": {"const": "media"},
+    "via": {"description": "Who fetches: the receiver from the internet (direct, the default) or the sender, whose address every link then points at.", "enum": ["direct", "sender"]},
+    "src": {"description": "The same content in one or more forms; the receiver plays the best one it can.", "type": "array", "minItems": 1, "items": {"$ref": "#/$defs/source"}},
+    "headers": {
+      "description": "Sent with every request of a direct link; only these.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "Referer": {"type": "string"},
+        "User-Agent": {"type": "string"},
+        "Origin": {"type": "string"},
+        "Cookie": {"type": "string"},
+        "Authorization": {"type": "string"}
+      }
+    },
+    "title": {"description": "What plays: the video's own name when the sender knows it, else the page's title.", "type": "string"},
+    "poster": {"description": "A picture for the system's media controls, a link under the media's rules.", "type": "string"},
+    "start": {"description": "Where to start, s.", "type": "number", "minimum": 0},
+    "rate": {"description": "The speed; a receiver holds it to 0.25 to 4.", "type": "number", "exclusiveMinimum": 0},
+    "paused": {"type": "boolean"},
+    "subs": {"type": "array", "items": {"$ref": "#/$defs/sub"}},
+    "nav": {"anyOf": [{"type": "null"}, {"$ref": "media_nav.json#/$defs/nav"}]},
+    "page": {"$ref": "#/$defs/page"}
+  },
+  "$defs": {
+    "source": {
+      "type": "object",
+      "required": ["url"],
+      "additionalProperties": false,
+      "properties": {
+        "url": {"type": "string", "minLength": 1},
+        "mime": {"type": "string"},
+        "w": {"type": "integer", "minimum": 1},
+        "h": {"type": "integer", "minimum": 1},
+        "codec": {"type": "string"},
+        "fps": {"type": "number", "exclusiveMinimum": 0},
+        "label": {"description": "The quality's name on the menu (\"1080p\"), when the site gives one.", "type": "string"}
+      }
+    },
+    "sub": {
+      "type": "object",
+      "required": ["url"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {"type": "string"},
+        "url": {"type": "string", "minLength": 1},
+        "mime": {"type": "string"},
+        "lang": {"type": "string"},
+        "label": {"type": "string"}
+      }
+    },
+    "page": {
+      "description": "The page (the browser tab) the video was cast from: its title and its icon, shown next to the media's title. Both may be left out.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "title": {"description": "The tab's title, by the text rule of 4b (one line, at most 200 code points).", "type": "string", "minLength": 1, "maxLength": 200},
+        "icon": {"description": "The tab's icon (favicon), an http or https link under the media's rules (relayed by the sender with via sender); at most 2048 characters.", "type": "string", "pattern": "^https?://", "maxLength": 2048}
+      }
+    }
+  }
+}
