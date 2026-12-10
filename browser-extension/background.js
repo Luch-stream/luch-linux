@@ -121,6 +121,8 @@ function hostHint(why) {
  * a first cast to a TV not paired yet waits for the person to type its PIN (Windows: up to 150 s) or allow it.
  */
 const CAST_WAIT_MS = 180000;
+/** A move ends within luchd's 30 s from when the new TV took it, and the host gives up at 60 s. */
+const MOVE_WAIT_MS = 70000;
 
 function ask(op, fields, ms = 15000) {
   return new Promise((resolve, reject) => {
@@ -257,6 +259,11 @@ function toTab(tabId, msg, frameId) {
 async function onState(receiver, state) {
   const c = casts.get(receiver);
   if (!c) return;
+  // The show moves to another TV: the old one's states are no longer the page's (its stop, once the new TV plays).
+  if (c.moving && c.moving.from === receiver) {
+    if (state.state === "stopped") casts.delete(receiver);
+    return;
+  }
   c.state = state;
   const next = LuchCore.retryVia(c.tried, state);
   if (next) {
@@ -751,6 +758,35 @@ async function castPage(tabId, receiver) {
   return { frameId };
 }
 
+/**
+ * Moves what plays on `from` to the TV `to` (PROTOCOL.md 4p): luchd starts it there and stops the old TV once the new
+ * one plays. What this browser cast follows it: the page hears the new TV's states, its episodes go there. A move that
+ * did not happen leaves everything on the old TV and fails with the words luchd told the person.
+ */
+async function moveShow(from, to) {
+  const c = casts.get(from);
+  if (c) {
+    c.moving = { from, to };
+    casts.set(to, c);
+  }
+  try {
+    const r = await ask("move", { receiver: from, to }, MOVE_WAIT_MS);
+    if (c) {
+      casts.delete(from);
+      delete c.moving;
+    }
+    for (const p of navPending.values()) if (p.receiver === from) p.receiver = to;
+    await B.storage.local.set({ receiver: to });
+    return { words: (r && r.words) || "" };
+  } catch (e) {
+    if (c) {
+      delete c.moving;
+      if (casts.get(to) === c) casts.delete(to);
+    }
+    throw e;
+  }
+}
+
 B.runtime.onMessage.addListener((msg, sender, reply) => {
   const tabId = sender.tab ? sender.tab.id : msg.tabId;
   const run = async () => {
@@ -789,6 +825,8 @@ B.runtime.onMessage.addListener((msg, sender, reply) => {
       }
       case "state":
         return { state: await ask("state", { receiver: msg.receiver }) };
+      case "move":
+        return moveShow(msg.receiver, msg.to);
       case "stop":
         for (const [t, p] of navPending) if (p.receiver === msg.receiver) navPending.delete(t);
         casts.delete(msg.receiver);

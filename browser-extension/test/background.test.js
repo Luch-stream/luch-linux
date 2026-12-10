@@ -523,3 +523,24 @@ test("a page's MediaSession title is cleaned by the text rule; a page's 8x goes 
   assert.equal(b.casts()[0].options.rate, 4);
   assert.deepEqual(b.store.rates, { "ru.yummyani.me": 4 });
 });
+
+test("the show moves to another TV: the page follows the new one, the old one's stop is not the page's", async () => {
+  const b = browser(site());
+  await casting(b);
+  const told = () => b.toFrames.filter((f) => f.msg.luch === "state").map((f) => [f.msg.receiver, f.msg.state.state]);
+  const moved = b.ask({ op: "move", receiver: "tv", to: "tv2" });
+  // While the move runs: the new TV starts, then the old one is stopped.
+  b.event({ event: "state", receiver: "tv2", state: { state: "playing", pos: 101 } });
+  b.event({ event: "state", receiver: "tv", state: { state: "stopped", reason: "sender" } });
+  const r = await moved;
+  assert.equal(r.ok, true, r.error);
+  const asked = b.host.find((m) => m.op === "move");
+  assert.deepEqual([asked.receiver, asked.to], ["tv", "tv2"]);
+  await b.settle();
+  assert.deepEqual(told(), [["tv2", "playing"]], "the old TV's stop never reached the page");
+  b.event({ event: "state", receiver: "tv2", state: { state: "paused", pos: 120 } });
+  b.event({ event: "state", receiver: "tv", state: { state: "playing", pos: 5 } });
+  await b.settle();
+  assert.deepEqual(told().at(-1), ["tv2", "paused"]);
+  assert.equal(told().length, 2, "the old TV is not followed any more");
+});

@@ -650,7 +650,18 @@
     return state.state === "paused" && Math.abs((Number(state.pos) || 0) - (Number(start) || 0)) <= 2;
   }
 
-  const api = { levelsText, withLevels, whyNoSource, noSourceText, playsDash, youtubeLink, isSegment, mediaElements, chooseVideo, qualityOf, variantLinks, sourcesOf, isSubtitle, kindOf, mimeOf, isPrivateHost, chooseVia, pickSource, castOptions, rememberRate, rateFor, retryVia, refusal, clock,
+  /**
+   * Where this computer's own show on a TV may move (PROTOCOL.md 4p; the host's "move" on a receiver's row, luchd's
+   * Devices entries): [{id, label, enabled}] in luchd's order with its words, a greyed one's label saying why.
+   */
+  function moveTargets(move) {
+    if (!Array.isArray(move)) return [];
+    return move
+      .filter((m) => m && typeof m.id === "string" && m.id && typeof m.label === "string" && m.label)
+      .map((m) => ({ id: m.id, label: m.label, enabled: m.enabled === true }));
+  }
+
+  const api = { levelsText, withLevels, moveTargets, whyNoSource, noSourceText, playsDash, youtubeLink, isSegment, mediaElements, chooseVideo, qualityOf, variantLinks, sourcesOf, isSubtitle, kindOf, mimeOf, isPrivateHost, chooseVia, pickSource, castOptions, rememberRate, rateFor, retryVia, refusal, clock,
     positionNow, passedBack, toBase64, pump, hostProblem, hostText, downloadsFor, screenNote, castAnswered, inFlightState, SCREEN_WAIT_MS, CHUNK, WINDOW, MIME, DOWNLOADS };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.LuchCore = api;

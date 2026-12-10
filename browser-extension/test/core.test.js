@@ -365,3 +365,19 @@ test("the tab's title and icon go with a cast as page", () => {
   assert.deepEqual(c.castOptions({ title: "Frieren · S1 E5", via: "direct", tabPage: page }).page, page);
   assert.equal(c.castOptions({ title: "x", via: "direct" }).page, undefined);
 });
+
+test("a row's Move to: luchd's entries in its order and words, a greyed one not to be picked, nothing odd", () => {
+  const move = [
+    { id: "luch-2", label: "Bedroom TV", enabled: true },
+    { id: "dlna:5", label: "Kitchen TV — cannot show this screen", enabled: false, reason: "cannot show this screen" },
+    { id: "", label: "nameless", enabled: true },
+    { id: "x", enabled: true },
+    null,
+  ];
+  assert.deepEqual(c.moveTargets(move), [
+    { id: "luch-2", label: "Bedroom TV", enabled: true },
+    { id: "dlna:5", label: "Kitchen TV — cannot show this screen", enabled: false },
+  ]);
+  assert.deepEqual(c.moveTargets(undefined), []);
+  assert.deepEqual(c.moveTargets("Bedroom TV"), []);
+});
