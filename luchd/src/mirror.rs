@@ -317,6 +317,7 @@ pub fn expected_end(e: &str) -> bool {
     quiet_end(e)
         || e.starts_with(RECEIVER_BUSY)
         || e.starts_with(KMS_MISSING)
+        || e.starts_with(NO_SCREENCAST)
         || e.contains(SCREEN_GONE)
 }
 
@@ -526,7 +527,7 @@ pub(crate) fn portal_error(what: &str, e: ashpd::Error) -> String {
         ashpd::Error::Zbus(z) | ashpd::Error::Portal(ashpd::PortalError::ZBus(z))
             if no_screencast(&z) =>
         {
-            format!("{NO_SCREENCAST} ({})", bus(&z))
+            NO_SCREENCAST.to_string()
         }
         ashpd::Error::Zbus(z) | ashpd::Error::Portal(ashpd::PortalError::ZBus(z)) => {
             format!("{what}: {}", bus(&z))
@@ -3164,7 +3165,8 @@ fn play_capture<R>(
     }
     // Neither way agreed with the portal's stream: a kept choice (a restored virtual output) is forgotten, so the
     // next show asks with the dialog and gets a fresh stream instead of failing the same way at once.
-    if portal.is_some_and(|(_, node)| !test_node(node)) && forgets_choice(&last) {
+    // Only a portal's stream (it comes with its fd): niri's own output keeps no choice.
+    if portal.is_some_and(|(fd, node)| fd.is_some() && !test_node(node)) && forgets_choice(&last) {
         if let Ok(dir) = crate::config_dir() {
             forget_restore_tokens(&dir);
         }
@@ -3173,17 +3175,24 @@ fn play_capture<R>(
     Err(last)
 }
 
-/// Whether a capture that would not start is one the portal's kept choice may be behind.
+/// Whether a capture that would not start is one the portal's kept choice may be behind: pipewiresrc and the
+/// compositor's stream agreed on no format, not an encoder's refusal (vapostproc's not-negotiated, a link) that the
+/// ladder steps past in the same session.
 fn forgets_choice(e: &str) -> bool {
-    memory_may_help(e)
+    (e.contains("no more input formats") || e.contains("unhandled format"))
+        && !crate::ladder::portal_refused(e)
 }
 
 /// The portal's kept choices (`portal`'s restore tokens) in `dir`, removed.
 fn forget_restore_tokens(dir: &std::path::Path) {
+    // The plain ScreenCast's (portal) and the RemoteDesktop's that carries the receiver's input (input::portal).
     for f in [
         "restore-token",
         "restore-token-virtual",
         "restore-token-window",
+        "restore-token-remote",
+        "restore-token-remote-virtual",
+        "restore-token-remote-window",
     ] {
         let _ = std::fs::remove_file(dir.join(f));
     }
@@ -6810,7 +6819,10 @@ mod tests {
         let unknown = Bus::FDO(Box::new(fdo::Error::UnknownInterface(
             "org.freedesktop.portal.ScreenCast".into(),
         )));
-        assert!(portal_error("portal", ashpd::Error::Zbus(unknown)).starts_with(NO_SCREENCAST));
+        let said = portal_error("portal", ashpd::Error::Zbus(unknown));
+        assert!(said.starts_with(NO_SCREENCAST));
+        // Told to the person, not a crash report: one per attempt on every such desktop (review).
+        assert!(expected_end(&said) && !quiet_end(&said));
         // Another InvalidArgs (a bad option) stays as the bus said it.
         let other = portal_error("portal", ashpd::Error::Zbus(missing("bad option")));
         assert_eq!(
@@ -6867,20 +6879,20 @@ mod tests {
         // next show asks with the dialog and gets a fresh stream.
         let dir = std::env::temp_dir().join(format!("luch-tokens-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        for f in [
+        // The plain ScreenCast's and the RemoteDesktop's (input::portal, a receiver that takes input) (review).
+        let all = [
             "restore-token",
             "restore-token-virtual",
             "restore-token-window",
-            "keep",
-        ] {
+            "restore-token-remote",
+            "restore-token-remote-virtual",
+            "restore-token-remote-window",
+        ];
+        for f in all.iter().chain(["keep"].iter()) {
             std::fs::write(dir.join(f), "t").unwrap();
         }
         forget_restore_tokens(&dir);
-        for f in [
-            "restore-token",
-            "restore-token-virtual",
-            "restore-token-window",
-        ] {
+        for f in all {
             assert!(!dir.join(f).exists(), "{f}");
         }
         assert!(dir.join("keep").exists());
@@ -6889,7 +6901,16 @@ mod tests {
         assert!(forgets_choice(
             "pipeline: stream error: no more input formats (Some(\"x\"))"
         ));
+        assert!(forgets_choice(
+            "pipeline: stream error: unhandled format (Some(\"x\"))"
+        ));
         assert!(!forgets_choice(&format!("{SCREEN_GONE}: show again")));
+        // An encoder's refusal the ladder steps past is no fault of the kept choice (review).
+        assert!(!forgets_choice(
+            "pipeline: Internal data stream error. (Some(\"/GstPipeline:pipeline0/GstVaPostProc:vapostproc0: \
+             streaming stopped, reason not-negotiated (-4)\"))"
+        ));
+        assert!(!forgets_choice("pipeline: could not link vapostproc1 to v"));
         // The words the person sees after it.
         let said =
             format_failure_words("pipeline: stream error: no more input formats (Some(\"x\"))");
