@@ -35,7 +35,7 @@ struct CTrack {
     ch: c_int,
     index: c_int,
     lang: [c_char; 8],
-    title: [c_char; 64],
+    title: [c_char; 128],
 }
 
 #[repr(C)]
@@ -521,10 +521,9 @@ impl Job {
                 probed: probed.clone(),
                 plan: plan.clone(),
                 tools: tools.clone(),
-                sounds: (0..probed.streams.len())
-                    .map(|k| convert::plan(welcome, &probed.probe, k, &enc).sound)
-                    .collect(),
-                default: audio.unwrap_or(0),
+                sounds: convert::rendition_sounds(welcome, &probed.probe, &enc),
+                // The track the whole has (the first when the one asked for is none).
+                default: audio.filter(|t| *t < probed.streams.len()).unwrap_or(0),
                 made: Mutex::default(),
             }
         });
@@ -577,6 +576,10 @@ impl Job {
             )
         } else {
             let k: usize = name.strip_prefix('a')?.parse().ok()?;
+            // Only its one name ("a1", not "a01" nor "a+1"): each name is a job of its own.
+            if format!("a{k}") != name {
+                return None;
+            }
             let sound = a.sounds.get(k)?.clone();
             let plan = Plan {
                 video: None,
@@ -624,7 +627,15 @@ impl Job {
         one("v")?;
         let mut alts = Vec::new();
         for (k, sound) in a.probed.probe.a.iter().enumerate() {
-            one(&format!("a{k}"))?;
+            // A track that will not convert is left out (the film still plays with the others); only the one
+            // chosen is needed.
+            if let Err(e) = one(&format!("a{k}")) {
+                if k == a.default {
+                    return Err(e);
+                }
+                eprintln!("[luchd] conversion: sound track {k} left out: {e}");
+                continue;
+            }
             let (lang, title) = a.probed.names.get(k).cloned().unwrap_or_default();
             let ch = a.sounds[k].as_ref().map_or(sound.ch, |s| {
                 if s.codec == AC3 && has_encoder("ac3") {
@@ -1259,6 +1270,11 @@ mod tests {
             get_status(&format!("{base}a7/index.m3u8")).await,
             404,
             "no such track"
+        );
+        assert_eq!(
+            get_status(&format!("{base}a01/index.m3u8")).await,
+            404,
+            "a track has one name"
         );
     }
 

@@ -742,6 +742,43 @@ pub fn alt_name(title: &str, lang: &str, n: usize) -> String {
         .collect()
 }
 
+/// Each sound track's rendition of a converted film (`plan` with that track chosen): None copies it. A track the TV
+/// plays as it is but an fMP4 piece does not carry goes as AAC; and when the renditions would not all be of one codec
+/// (a player takes one audio group as one codec), every one not AAC goes as AAC stereo.
+pub fn rendition_sounds(welcome: &Value, probe: &Probe, enc: &Encoders) -> Vec<Option<SoundOut>> {
+    let aac = || SoundOut {
+        codec: AAC.to_string(),
+        ch: 2,
+        kbps: 192,
+    };
+    let mut out: Vec<Option<SoundOut>> = (0..probe.a.len())
+        .map(|k| {
+            let p = plan(welcome, probe, k, enc);
+            let carried = MP4_SOUND.contains(&probe.a[k].codec.as_str());
+            if p.way == Way::Direct && !carried {
+                Some(aac())
+            } else {
+                p.sound
+            }
+        })
+        .collect();
+    let codec = |k: usize, s: &Option<SoundOut>| {
+        s.as_ref()
+            .map_or(probe.a[k].codec.clone(), |s| s.codec.clone())
+    };
+    let mut codecs: Vec<String> = out.iter().enumerate().map(|(k, s)| codec(k, s)).collect();
+    codecs.sort();
+    codecs.dedup();
+    if codecs.len() > 1 {
+        for (k, s) in out.iter_mut().enumerate() {
+            if codec(k, s) != AAC {
+                *s = Some(aac());
+            }
+        }
+    }
+    out
+}
+
 /// A master playlist whose one variant, `video` (the picture alone), takes its sound from `alts`, each its own media
 /// playlist (EXT-X-MEDIA, TYPE=AUDIO, GROUP-ID "a"): every sound track of the file to choose from. `codecs`: the
 /// picture's and each distinct sound's RFC 6381 names. With no `alts`, master_playlist.
@@ -756,13 +793,24 @@ pub fn master_playlist_alts(
         return master_playlist(video, codecs, bandwidth, size);
     }
     let mut out = String::from("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-INDEPENDENT-SEGMENTS\n");
-    for a in alts {
+    let mut names: Vec<String> = Vec::new();
+    for (k, a) in alts.iter().enumerate() {
         let yes = if a.default { "YES" } else { "NO" };
+        // Every name in the group its own (RFC 8216 4.3.4.1.1): a repeated one gets its place, "eng (2)".
+        let mut name = a.name.clone();
+        if names.contains(&name) {
+            name = format!("{} ({})", a.name, k + 1);
+        }
+        names.push(name.clone());
         out.push_str(&format!(
-            "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"{}\",",
-            a.name
+            "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"{name}\","
         ));
-        if !a.lang.is_empty() {
+        // A language tag is letters, digits and hyphens: any other is left out.
+        let tag = !a.lang.is_empty()
+            && a.lang
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-');
+        if tag {
             out.push_str(&format!("LANGUAGE=\"{}\",", a.lang));
         }
         out.push_str(&format!(
@@ -1052,6 +1100,35 @@ mod tests {
         ten_bit: &[HEVC],
     };
 
+    /// Each sound track's rendition: one codec in the group, AAC for all when they would differ; a track the TV
+    /// plays but fMP4 does not carry, AAC.
+    #[test]
+    fn renditions_are_of_one_codec() {
+        let mut p = probe("video/x-matroska", HEVC, 1920, 1080, AC3);
+        p.a.push(SoundTrack {
+            codec: AC3.into(),
+            ch: 2,
+        });
+        assert_eq!(
+            rendition_sounds(&tv_4k(), &p, &ENC),
+            [None, None],
+            "both AC-3: copied"
+        );
+        p.a[1].codec = AAC.into();
+        let r = rendition_sounds(&tv_4k(), &p, &ENC);
+        assert_eq!(
+            r[0].as_ref().map(|s| (s.codec.as_str(), s.ch)),
+            Some((AAC, 2))
+        );
+        assert_eq!(r[1], None, "the AAC one copied");
+        p.a[1].codec = "audio/pcm".into();
+        let r = rendition_sounds(&tv_4k(), &p, &ENC);
+        assert!(
+            r.iter().all(|s| s.as_ref().is_some_and(|s| s.codec == AAC)),
+            "{r:?}"
+        );
+    }
+
     #[test]
     fn plays_as_it_is() {
         let p = plan(
@@ -1267,6 +1344,26 @@ mod tests {
              v/index.m3u8\n"
         );
         assert_eq!(alt_name("", "fre", 1), "fre");
+        // Names in a group are each its own; a language that is no tag is left out.
+        let same = |lang: &str| AudioAlt {
+            name: alt_name("", lang, 1),
+            lang: lang.into(),
+            channels: 2,
+            uri: "a/index.m3u8".into(),
+            default: false,
+        };
+        let m = master_playlist_alts(
+            "v/index.m3u8",
+            &[],
+            1,
+            None,
+            &[same("rus"), same("rus"), same("x\"y")],
+        );
+        assert!(
+            m.contains("NAME=\"rus\",LANGUAGE") && m.contains("NAME=\"rus (2)\",LANGUAGE"),
+            "{m}"
+        );
+        assert!(m.contains("NAME=\"x'y\",DEFAULT"), "{m}");
         assert_eq!(
             master_playlist_alts("index.m3u8", &[], 1, None, &[]),
             master_playlist("index.m3u8", &[], 1, None)
