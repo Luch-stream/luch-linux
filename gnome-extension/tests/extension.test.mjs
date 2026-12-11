@@ -2,6 +2,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
+import {asksForPairing, pairingId} from '../luch@toxblh.github.io/code.js';
 
 const ext = readFileSync(new URL('../luch@toxblh.github.io/extension.js', import.meta.url), 'utf8');
 const luchd = readFileSync(new URL('../../luchd/src/main.rs', import.meta.url), 'utf8');
@@ -23,8 +24,8 @@ test('a D-Bus error is shown without its prefix', () => {
 });
 
 test('a refusal that asks for pairing is told from any other', () => {
-    const body = ext.match(/function asksForPairing\(text\) \{([\s\S]*?)\n\}/)[1];
-    const asks = new Function('text', body);
+    const asks = asksForPairing;
+    assert.match(ext, /asksForPairing\(reason\(e\)\)/);
     assert.ok(asks('Living room TV asks for pairing: enter the code it shows (`luchctl pair tv`)'));
     assert.ok(!asks('Living room TV refused the connection'));
 });
@@ -87,12 +88,11 @@ test('a TV with Cast offers mirroring, a DLNA one does not', () => {
 });
 
 test('a PIN asked for by a Miracast sink goes to its own id, and its dialog hints 8 digits', () => {
-    const pairingId = new Function('text', ext.match(/function pairingId\(text\) \{([\s\S]*?)\n\}/)[1]);
     assert.equal(pairingId('Living room TV asks for pairing: enter the code it shows (`luchctl pair miracast:5f1c`)'),
         'miracast:5f1c');
     assert.equal(pairingId('no such thing'), null);
     assert.match(ext, /askCode\(name, state,/);
-    assert.match(ext, /hint_text: rule\.hint/);
+    assert.match(ext, /hint_text: password \? T\.password : rule\.hint/);
 });
 
 test('one code dialog a receiver, closed when the pairing ends another way', () => {
@@ -100,6 +100,12 @@ test('one code dialog a receiver, closed when the pairing ends another way', () 
     assert.match(onPair, /if \(this\._codeDialogs\.has\(id\)\)\s+return;/, 'a second ask for the same TV opens nothing');
     assert.match(onPair, /step === 'paired'[\s\S]*?this\._codeDialogs\.get\(id\)\?\.\(\)/, 'paired elsewhere closes it');
     assert.match(onPair, /step === 'failed'[\s\S]*?this\._codeDialogs\.get\(id\)\?\.\(\)/, 'a failure closes it');
+    assert.match(onPair, /step === 'none'[\s\S]*?this\._codeDialogs\.get\(id\)\?\.\(\)/,
+        'luchd letting an AirPlay question go closes it');
+    assert.match(onPair, /askedFor\(state\) !== null/, 'a password asked for gets the dialog too');
+    // The password field hides what is typed, and says at once when the last password did not work.
+    assert.match(ext, /if \(password\)\s+entry\.clutter_text\.set_password_char\(/);
+    assert.match(ext, /password && state\.wrong \? T\.passwordWrong/);
     assert.match(ext, /opened\(\(\) => done\(null\)\)/);
 });
 

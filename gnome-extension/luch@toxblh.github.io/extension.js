@@ -17,7 +17,7 @@ import VirtualCursor from './cursor.js';
 import QuietAsker from './quiet.js';
 import Reporter from './report.js';
 import {plainProblem} from './plain.js';
-import {codeRule, cleanCode, codeProblem} from './code.js';
+import {codeRule, cleanCode, codeProblem, askedFor, cleanPassword, asksForPairing, pairingId} from './code.js';
 import * as Group from './group.js';
 import {chooseGroup} from './groupDialog.js';
 import * as Receive from './receive.js';
@@ -150,6 +150,10 @@ const T = LANG === 'ru' ? {
     codeFromTv: 'Код с экрана ТВ',
     codeRange: (a, b) => `Нужно от ${a} до ${b} цифр`,
     codeOnlyDigits: 'Только цифры',
+    passwordTitle: name => `Пароль AirPlay для ${name}`,
+    passwordHint: 'Введите пароль AirPlay, который задал владелец устройства. Это нужно только в первый раз.',
+    password: 'Пароль',
+    passwordWrong: 'Пароль не подошёл.',
     pair: 'Подключить',
     cancel: 'Отмена',
     paired: name => `${name}: подключено, код больше не понадобится`,
@@ -250,6 +254,10 @@ const T = LANG === 'ru' ? {
     codeFromTv: 'Код з екрана ТБ',
     codeRange: (a, b) => `Потрібно від ${a} до ${b} цифр`,
     codeOnlyDigits: 'Лише цифри',
+    passwordTitle: name => `Пароль AirPlay для ${name}`,
+    passwordHint: 'Введіть пароль AirPlay, який задав власник пристрою. Це потрібно лише першого разу.',
+    password: 'Пароль',
+    passwordWrong: 'Пароль не підійшов.',
     pair: 'Підключити',
     cancel: 'Скасувати',
     paired: name => `${name}: підключено, код більше не знадобиться`,
@@ -350,6 +358,10 @@ const T = LANG === 'ru' ? {
     codeFromTv: 'Code from the TV',
     codeRange: (a, b) => `${a} to ${b} digits`,
     codeOnlyDigits: 'Digits only',
+    passwordTitle: name => `The AirPlay password of ${name}`,
+    passwordHint: 'Type the AirPlay password its owner set. This is needed only the first time.',
+    password: 'Password',
+    passwordWrong: 'That password did not work.',
     pair: 'Connect',
     cancel: 'Cancel',
     paired: name => `${name}: connected, no code next time`,
@@ -459,30 +471,30 @@ function tell(title, e) {
         Main.notify(title, text);
 }
 
-// luchd's refusal while a receiver waits for the code on its screen (Connect, Mirror, Cast...).
-function asksForPairing(text) {
-    return /asks for pairing/.test(text);
-}
-
-// Whose code it is: the id in the refusal's `luchctl pair <id>` (a Miracast sink's own id under a TV's row).
-function pairingId(text) {
-    return /`luchctl pair ([^`]+)`/.exec(text)?.[1] ?? null;
-}
-
 // The code from the TV, typed in a small dialog: its digits, or null when cancelled. As many digits as the pairing
 // state says (code.js: a Luch receiver's 6, a Miracast PIN's 8, an AirPlay TV's 4 to 8), sent on Connect or Enter
 // only, never by itself at some length. `opened` gets the way to close it from outside (the pairing ended elsewhere:
-// luchctl, another front-end, the TV), which answers null.
+// luchctl, another front-end, the TV, or luchd letting the question go), which answers null. An AirPlay device's
+// password (state.step "password") is typed in a hidden field and goes as typed; `state.wrong` says the last one did
+// not work.
 function askCode(name, state, opened = () => {}) {
+    const password = askedFor(state) === 'password';
     const rule = codeRule(state, T);
     const dialog = new ModalDialog.ModalDialog({destroyOnClose: true});
     const box = new St.BoxLayout({vertical: true, style: 'spacing: 12px; min-width: 320px;'});
-    box.add_child(new St.Label({text: T.codeTitle(name), style: 'font-weight: bold; font-size: 1.2em;'}));
-    box.add_child(new St.Label({text: T.codeHint}));
-    const entry = new St.Entry({can_focus: true, hint_text: rule.hint, style: 'font-size: 1.6em;'});
+    box.add_child(new St.Label({text: password ? T.passwordTitle(name) : T.codeTitle(name),
+        style: 'font-weight: bold; font-size: 1.2em;'}));
+    const hint = new St.Label({text: password ? T.passwordHint : T.codeHint});
+    hint.clutter_text.line_wrap = true;
+    box.add_child(hint);
+    const entry = new St.Entry({can_focus: true, hint_text: password ? T.password : rule.hint,
+        style: 'font-size: 1.6em;'});
+    if (password)
+        entry.clutter_text.set_password_char('\u25cf');
     box.add_child(entry);
-    // Why what was typed cannot be sent, under the field until it is put right.
-    const problem = new St.Label({text: '', visible: false, style: 'color: #e01b24;'});
+    // Why what was typed cannot be sent, under the field until it is put right; a password refused is said at once.
+    const problem = new St.Label({text: password && state.wrong ? T.passwordWrong : '',
+        visible: Boolean(password && state.wrong), style: 'color: #e01b24;'});
     box.add_child(problem);
     dialog.contentLayout.add_child(box);
     entry.clutter_text.connect('text-changed', () => problem.hide());
@@ -497,11 +509,13 @@ function askCode(name, state, opened = () => {}) {
         };
         // A code that cannot be the TV's (too short, too long, not digits) stays in the field to be put right.
         const send = () => {
-            const code = cleanCode(entry.get_text(), rule);
+            const code = password ? cleanPassword(entry.get_text()) : cleanCode(entry.get_text(), rule);
             if (code !== null) {
                 done(code);
                 return;
             }
+            if (password)
+                return;
             problem.text = codeProblem(entry.get_text(), rule, T);
             problem.show();
         };
@@ -976,13 +990,14 @@ class LuchToggle extends QuickMenuToggle {
         }, null, Gio.DBusProxyFlags.DO_NOT_AUTO_START);
     }
 
-    // A receiver asking for pairing: "allow" waits for the TV, "code" asks for the code here.
+    // A receiver asking for pairing: "allow" waits for the TV, "code" asks for the code here, "password" for an
+    // AirPlay device's password; "none" (luchd let an AirPlay question go: the TV no longer shows its code) closes it.
     async _onPair(id, json) {
         const state = JSON.parse(json);
         const name = state.name ?? id;
         if (state.step === 'allow') {
             Main.notify(T.allowOnTv(name), '');
-        } else if (state.step === 'code') {
+        } else if (askedFor(state) !== null) {
             // One dialog a receiver: luchd may ask again for the same pairing (a mirror and a retry both waiting).
             if (this._codeDialogs.has(id))
                 return;
@@ -1010,6 +1025,9 @@ class LuchToggle extends QuickMenuToggle {
             } finally {
                 this._typing.delete(id);
             }
+        } else if (state.step === 'none') {
+            if (!this._typing.has(id))
+                this._codeDialogs.get(id)?.();
         } else if (state.step === 'paired') {
             // Paired by another way (the code typed in luchctl or another front-end): the open dialog is not needed.
             if (!this._typing.has(id))

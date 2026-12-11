@@ -1,7 +1,8 @@
 // The code typed in the pairing dialog: how many digits it may have, what the field hints, what goes to luchd.
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {codeRule, cleanCode, codeProblem} from '../luch@toxblh.github.io/code.js';
+import {codeRule, cleanCode, codeProblem, askedFor, cleanPassword, asksForPairing, pairingId}
+    from '../luch@toxblh.github.io/code.js';
 
 const T = {
     codeDigits: n => `${n} digits`, codeFromTv: 'Code from the TV',
@@ -46,4 +47,29 @@ test('a code that cannot be the TV\'s says why under the field, one that can say
     const luch = codeRule({step: 'code', digits: 6}, T);
     assert.equal(codeProblem('1234', luch, T), '6 digits');
     assert.equal(codeProblem('123 456', luch, T), null);
+});
+
+test('an AirPlay device asking for its password gets a hidden field; its password goes as typed', () => {
+    assert.equal(askedFor({step: 'password', way: 'airplay'}), 'password');
+    assert.equal(askedFor({step: 'code', digits: 6}), 'code');
+    for (const step of ['none', 'allow', 'paired', 'failed'])
+        assert.equal(askedFor({step}), null, step);
+    assert.equal(cleanPassword('open sesame 7\n'), 'open sesame 7', 'spaces are its own');
+    assert.equal(cleanPassword(' pw '), ' pw ');
+    assert.equal(cleanPassword(''), null);
+    assert.equal(cleanPassword('\r\n'), null);
+});
+
+test('luchd\'s refusals that ask for something here: a code, or an AirPlay password, with whose it is', () => {
+    const code = 'Living room TV asks for pairing: type the code it shows (`luchctl pair airplay:a28cc9004060`)';
+    const password = 'Den asks for its AirPlay password: `luchctl pair airplay:a0b1c2d3e4f5 <password>`';
+    const again = 'Den asks for its AirPlay password again, the one typed did not work: ' +
+        '`luchctl pair airplay:a0b1c2d3e4f5 <password>`';
+    for (const text of [code, password, again])
+        assert.ok(asksForPairing(text), text);
+    assert.ok(!asksForPairing('Den: it is busy playing for another device'));
+    assert.equal(pairingId(code), 'airplay:a28cc9004060');
+    assert.equal(pairingId(password), 'airplay:a0b1c2d3e4f5');
+    assert.equal(pairingId(again), 'airplay:a0b1c2d3e4f5');
+    assert.equal(pairingId('Kitchen asks for pairing: enter the code it shows (`luchctl pair 0b6f-tv`)'), '0b6f-tv');
 });
