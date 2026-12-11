@@ -76,7 +76,7 @@ LuchAction luch_tile_tap (GPtrArray *rows, gboolean daemon, const char *last_id,
 /* A tap on a row's button in the status page. */
 LuchAction luch_row_tap (const LuchRow *row, const char *const *usable);
 
-/* The words, in English or Russian. */
+/* The words, in English, Russian or Ukrainian. */
 typedef struct {
   const char *title;
   const char *header;
@@ -97,7 +97,7 @@ typedef struct {
   const char *failed;        /* printf: %s, the TV */
 } LuchWords;
 
-/* Russian when the first language of `langs` (g_get_language_names()) that is English or Russian is Russian. */
+/* The first language of `langs` (g_get_language_names()) that is English, Russian or Ukrainian; else English. */
 const LuchWords *luch_words_for (const char *const *langs);
 
 /*

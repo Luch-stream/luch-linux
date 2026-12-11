@@ -72,36 +72,52 @@ impl Kind {
         }
     }
 
-    /// What a person does to update, in one plain sentence; empty for a release, where the button does it.
-    pub fn how(&self, ru: bool) -> &'static str {
-        match (self, ru) {
+    /// What a person does to update, in one plain sentence in `lang` (as [`lang`]); empty for a release, where the
+    /// button does it.
+    pub fn how(&self, lang: &str) -> &'static str {
+        match (self, lang) {
             (Kind::Release { .. }, _) => "",
-            (Kind::Package { atomic: true, .. }, false) => {
-                "Luch comes with the system: it is updated with the next system update."
-            }
-            (Kind::Package { atomic: true, .. }, true) => {
+            (Kind::Package { atomic: true, .. }, "ru") => {
                 "Луч входит в систему: он обновится со следующим обновлением системы."
             }
-            (Kind::Package { alt: true, .. }, false) => {
-                "Update it with the system: in Software (Updates), or in a terminal: sudo apt-get update && sudo apt-get dist-upgrade"
+            (Kind::Package { atomic: true, .. }, "uk") => {
+                "Luch входить до системи: він оновиться з наступним оновленням системи."
             }
-            (Kind::Package { alt: true, .. }, true) => {
+            (Kind::Package { atomic: true, .. }, _) => {
+                "Luch comes with the system: it is updated with the next system update."
+            }
+            (Kind::Package { alt: true, .. }, "ru") => {
                 "Обновите его вместе с системой: в «Центре приложений» (Обновления) или в терминале: sudo apt-get update && sudo apt-get dist-upgrade"
             }
-            (Kind::Package { .. }, false) => {
-                "Update it the way you update the system: the Software app or the package manager."
+            (Kind::Package { alt: true, .. }, "uk") => {
+                "Оновіть його разом із системою: у «Центрі програм» (Оновлення) або в терміналі: sudo apt-get update && sudo apt-get dist-upgrade"
             }
-            (Kind::Package { .. }, true) => {
+            (Kind::Package { alt: true, .. }, _) => {
+                "Update it with the system: in Software (Updates), or in a terminal: sudo apt-get update && sudo apt-get dist-upgrade"
+            }
+            (Kind::Package { .. }, "ru") => {
                 "Обновите его так же, как систему: в «Центре приложений» или менеджером пакетов."
             }
-            (Kind::Flatpak, false) => "Update it in Discover or Software, or in a terminal: flatpak update",
-            (Kind::Flatpak, true) => {
+            (Kind::Package { .. }, "uk") => {
+                "Оновіть його так само, як систему: у «Центрі програм» або менеджером пакетів."
+            }
+            (Kind::Package { .. }, _) => {
+                "Update it the way you update the system: the Software app or the package manager."
+            }
+            (Kind::Flatpak, "ru") => {
                 "Обновите его в Discover или «Центре приложений», или в терминале: flatpak update"
             }
-            (Kind::Source, false) => "Built from source: in its folder run git pull && ./install.sh",
-            (Kind::Source, true) => {
+            (Kind::Flatpak, "uk") => {
+                "Оновіть його в Discover чи «Центрі програм» або в терміналі: flatpak update"
+            }
+            (Kind::Flatpak, _) => "Update it in Discover or Software, or in a terminal: flatpak update",
+            (Kind::Source, "ru") => {
                 "Собран из исходников: в его папке выполните git pull && ./install.sh"
             }
+            (Kind::Source, "uk") => {
+                "Зібраний із вихідного коду: у його теці виконайте git pull && ./install.sh"
+            }
+            (Kind::Source, _) => "Built from source: in its folder run git pull && ./install.sh",
         }
     }
 }
@@ -175,11 +191,6 @@ fn message_locale_from(var: impl Fn(&str) -> Option<String>) -> String {
         Some(language) if locale != "C" && locale != "POSIX" => language,
         _ => locale,
     }
-}
-
-/// Russian for a Russian desktop, English otherwise (as the GNOME extension).
-pub fn ru() -> bool {
-    locale().starts_with("ru")
 }
 
 /// "ru", "uk" or "en": the desktop's language among those luchd's notifications are written in.
@@ -492,7 +503,7 @@ pub struct Status {
 }
 
 impl Status {
-    pub fn json(&self, kind: &Kind, ru: bool) -> Value {
+    pub fn json(&self, kind: &Kind, lang: &str) -> Value {
         let latest = self.latest.as_ref();
         let available = latest.is_some_and(|r| newer(&r.version, current()));
         json!({
@@ -503,7 +514,7 @@ impl Status {
             "kind": kind.name(),
             "can_install": available && matches!(kind, Kind::Release { .. })
                 && latest.is_some_and(|r| r.tarball.is_some()),
-            "how": kind.how(ru),
+            "how": kind.how(lang),
             "check": check_on(),
             "state": if self.state.is_empty() { "idle" } else { self.state.as_str() },
             "error": self.error,
@@ -527,23 +538,27 @@ pub fn remembered() -> Option<Release> {
 }
 
 /// The notification's words: (summary, body, button) for `version`.
-pub fn notice(version: &str, kind: &Kind, ru: bool) -> (String, String, Option<&'static str>) {
-    let summary = if ru {
-        format!("Вышел Луч {version}")
-    } else {
-        format!("Luch {version} is out")
+pub fn notice(version: &str, kind: &Kind, lang: &str) -> (String, String, Option<&'static str>) {
+    let (summary, body, button) = match lang {
+        "ru" => (
+            format!("Вышел Луч {version}"),
+            "Обновление займёт минуту; показ на ТВ оно не прервёт.",
+            "Обновить",
+        ),
+        "uk" => (
+            format!("Вийшов Luch {version}"),
+            "Оновлення займе хвилину; показ на ТБ воно не перерве.",
+            "Оновити",
+        ),
+        _ => (
+            format!("Luch {version} is out"),
+            "Updating takes a minute and does not interrupt a show on the TV.",
+            "Update",
+        ),
     };
     match kind {
-        Kind::Release { .. } => (
-            summary,
-            if ru {
-                "Обновление займёт минуту; показ на ТВ оно не прервёт.".into()
-            } else {
-                "Updating takes a minute and does not interrupt a show on the TV.".into()
-            },
-            Some(if ru { "Обновить" } else { "Update" }),
-        ),
-        _ => (summary, kind.how(ru).into(), None),
+        Kind::Release { .. } => (summary, body.into(), Some(button)),
+        _ => (summary, kind.how(lang).into(), None),
     }
 }
 
@@ -666,7 +681,7 @@ mod tests {
             atomic: true,
             alt: true
         }
-        .how(false)
+        .how("en")
         .contains("system update"));
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -714,9 +729,40 @@ mod tests {
             setcap_from: Some("/home/a/.local/bin/luch-kms".into()),
             ..Default::default()
         };
-        let v = s.json(&Kind::Source, false);
+        let v = s.json(&Kind::Source, "en");
         assert_eq!(v["setcap"], "/usr/local/libexec/luch/luch-kms");
         assert_eq!(v["setcap_from"], "/home/a/.local/bin/luch-kms");
+    }
+
+    /// A notice and what to do, in each language luchd's notifications have: none falls back to English.
+    #[test]
+    fn every_way_of_updating_has_words_in_each_language() {
+        let kinds = [
+            Kind::Package {
+                atomic: true,
+                alt: false,
+            },
+            Kind::Package {
+                atomic: false,
+                alt: true,
+            },
+            Kind::Package {
+                atomic: false,
+                alt: false,
+            },
+            Kind::Flatpak,
+            Kind::Source,
+        ];
+        let release = Kind::Release { bin: "/b".into() };
+        for lang in ["ru", "uk"] {
+            for k in &kinds {
+                assert_ne!(k.how(lang), k.how("en"), "{k:?} {lang}");
+                assert_eq!(notice("1.0", k, lang).1, k.how(lang), "{k:?} {lang}");
+            }
+            let (summary, body, button) = notice("1.0", &release, lang);
+            let en = notice("1.0", &release, "en");
+            assert!(summary != en.0 && body != en.1 && button != en.2, "{lang}");
+        }
     }
 
     #[test]

@@ -93,13 +93,12 @@ function gicon(id) {
     return GICONS.get(id);
 }
 
-// ponytail: two-language table instead of gettext; switch to gettext when a third language arrives.
-const RU = GLib.get_language_names().some(l => l.startsWith('ru'));
-const LANG = Ways.langOf(GLib.get_language_names()); // 'en', 'ru' or 'uk': the words of the ways have all three
-const G = Group.words(RU); // the words of showing on several TVs (group.js)
-const U = Update.words(RU); // the words of updating (update.js)
+// ponytail: three tables instead of gettext; switch to gettext when the translations leave the code.
+const LANG = Ways.langOf(GLib.get_language_names()); // 'en', 'ru' or 'uk'
+const G = Group.words(LANG); // the words of showing on several TVs (group.js)
+const U = Update.words(LANG); // the words of updating (update.js)
 const W = Ways.words(LANG); // the words of the ways to a TV (ways.js)
-const T = RU ? {
+const T = LANG === 'ru' ? {
     title: 'Луч',
     header: 'Показ экрана на ТВ',
     noDaemon: 'Служба Луча не запущена',
@@ -195,6 +194,102 @@ const T = RU ? {
     reportNotSent: e => `Не отправлено: ${reason(e)}. Файл остался в «Загрузках»: его можно показать, перетащить в чат или приложить к issue.`,
     reportCopyNumber: 'Скопировать номер',
     close: 'Закрыть',
+} : LANG === 'uk' ? {
+    title: 'Luch',
+    header: 'Показ екрана на ТБ',
+    noDaemon: 'Служба Luch не запущена',
+    startDaemon: 'Запустити службу Luch',
+    searching: 'Шукаю приймачі…',
+    firstRun: 'Відкрийте Luch на телевізорі: він з’явиться тут',
+    fast: 'Показати екран',
+    monitor: 'Показати інший монітор…',
+    window: 'Показати одне вікно…',
+    extend: 'Як другий екран',
+    stop: 'Зупинити показ',
+    stopOn: name => `Зупинити показ на ${name}`,
+    mirroringNow: 'іде показ',
+    disconnect: 'Відключитися',
+    receivers: n => n === 0 ? 'Приймачів немає' : `Приймачів: ${n}`,
+    more: 'Ще',
+    web: 'Веб-приймач: відкрийте цю адресу в браузері ТБ',
+    webOpen: 'Відкрити в браузері цього комп’ютера',
+    turnOn: 'Увімкнути…',
+    waking: name => `Вмикаю ${name}…`,
+    audio: 'Тільки звук (як колонка)',
+    audioLate: n => `Грати звук цього комп’ютера (відстає приблизно на ${n} с)`,
+    speakers: 'Колонки',
+    sendFile: 'Показати файл…',
+    moveTo: 'Перенести на',
+    moveReasons: {"does not play videos": "не грає відео", "cannot show this screen": "не може показати цей екран", "cannot play this sound": "не може грати цей звук"},
+    stopCast: 'Прибрати файл з екрана ТБ',
+    turnOff: 'Вимкнути ТБ',
+    chooseFiles: 'Що показати на ТБ',
+    present: 'Показати презентацію…',
+    choosePresentation: 'Презентація для показу (PDF, ODP, PPTX)',
+    quiet: 'Не турбувати під час показу:',
+    quietModes: {ask: 'Запитати під час першого показу', on: 'Завжди', off: 'Ніколи'},
+    soundFormat: 'Формат звуку:',
+    soundFormats: {auto: 'Авто (як просить приймач)', opus: 'Opus (стиснений)', pcm: 'PCM (без стиснення)'},
+    quietTitle: 'Приховати сповіщення на час показу?',
+    quietBody: 'Їх побачать усі, хто дивиться на екран. Відповідь запам’ятається до виходу з сеансу.',
+    quietHide: 'Приховати',
+    quietKeep: 'Залишити',
+    watchDevice: 'Стежити за нагрівом ТБ',
+    receive: 'Приймати на цьому комп’ютері',
+    receiveFailed: 'Приймання на цьому комп’ютері не перемкнулося',
+    failed: name => `${name}: не вийшло`,
+    allowOnTv: name => `${name}: натисніть на ТБ «Дозволити»`,
+    codeTitle: name => `Код з екрана ${name}`,
+    codeHint: 'Введіть цифри, які зараз показує ТБ. Це потрібно лише першого разу.',
+    pair: 'Підключити',
+    cancel: 'Скасувати',
+    paired: name => `${name}: підключено, код більше не знадобиться`,
+    findHarder: 'Шукати наполегливіше (Bluetooth, звук, QR-код)',
+    miracastSearch: 'Шукати Miracast-екрани',
+    miracastSearching: 'Шукаю Miracast-екрани…',
+    miracastHint: 'Відкрийте на ТБ «Screen Mirroring» (Miracast, «Дублювання екрана»)',
+    maybeScreens: 'Можливо, екрани (Miracast не відповів)',
+    rungs: {mdns: 'мережа (mDNS)', scan: 'усі адреси мережі', ble: 'Bluetooth',
+        sound: 'звук ТБ через мікрофон — на ТБ виберіть «Сказати адресу звуком»', qr: 'QR-код ТБ через камеру',
+        direct: 'ТБ, до яких можна підключитися напряму', miracast: 'Miracast-ТБ через Wi-Fi Direct'},
+    trying: what => `Шукаю: ${what}…`,
+    direct: 'Підключитися напряму (Wi-Fi Direct)…',
+    directTo: name => `Підключитися до ${name} напряму (Wi-Fi Direct)…`,
+    directTitle: name => name ? `Підключитися до ${name} напряму?` : 'Підключитися напряму до ТБ поруч?',
+    directBody: net => (net ? `Цей комп’ютер відключиться від «${net}» на час показу й потім повернеться.`
+        : 'Wi-Fi цього комп’ютера підключиться до мережі ТБ на час показу.') +
+        ' ТБ попросить дозволу на своєму екрані.',
+    directGo: 'Підключитися',
+    directOff: net => net ? `Відключитися від мережі ТБ (повернутися до «${net}»)` : 'Відключитися від мережі ТБ',
+    directOn: name => `${name}: підключено напряму`,
+    directSteps: {looking: 'шукаю ТБ поруч через Bluetooth', opening: 'відкриваю канал Bluetooth',
+        pairing: 'сполучення', asking: 'дозвольте підключення на ТБ', joining: 'підключаюся до мережі ТБ',
+        connecting: 'підключаюся до ТБ'},
+    directing: (name, step) => `Напряму${name ? ` до ${name}` : ''}: ${step}…`,
+    mirrorSteps: {switching: 'MICE не відповів, пробую Wi-Fi Direct…', looking: 'Шукаю ТБ…', asking: 'Запитую ТБ…', allow: 'Чекаю на «Дозволити» на ТБ',
+        connecting: 'Підключаюся…'},
+    report: 'Повідомити про проблему…',
+    reporting: 'Збираю звіт…',
+    reportWhat: 'Що сталося?',
+    reportHint: 'Наприклад: з HEVC картинка смикається',
+    reportHide: 'Приховати адреси й назви',
+    reportMake: 'Зібрати звіт',
+    reportReady: 'Звіт готовий',
+    reportBody: file => `${file} у теці «Завантаження». Нічого не надіслано: перетягніть файл у чат або додайте до issue.`,
+    reportShow: 'Показати файл',
+    reportCopy: 'Скопіювати опис',
+    reportIssue: 'Відкрити issue',
+    reportSend: 'Надіслати розробникам',
+    reportSending: 'Надсилаю звіт розробникам…',
+    reportSent: n => `Надіслано. Номер звіту ${n} — назвіть його, якщо писатимете в чат.`,
+    reportSentNoFile: (n, names) => `Надіслано. Номер звіту ${n} — назвіть його, якщо писатимете в чат. Не надійшли: ${names.join(', ')} — надішліть їх, якщо попросимо.`,
+    reportJoin: name => `ТБ «${name}» повідомляє про проблему: опишіть її тут`,
+    reportAttach: 'Додати файли…',
+    reportAttached: names => `Додано: ${names.join(', ')}`,
+    reportPick: 'Файли до звіту',
+    reportNotSent: e => `Не надіслано: ${reason(e)}. Файл залишився в «Завантаженнях»: його можна показати, перетягнути в чат або додати до issue.`,
+    reportCopyNumber: 'Скопіювати номер',
+    close: 'Закрити',
 } : {
     title: 'Luch',
     header: 'Show this screen on a TV',
@@ -346,7 +441,7 @@ function progressLine(json, t) {
 
 /** A refusal in plain words with what to do (plain.js); nothing when the person cancelled it themselves. */
 function tell(title, e) {
-    const text = plainProblem(reason(e), RU);
+    const text = plainProblem(reason(e), LANG);
     if (text !== null)
         Main.notify(title, text);
 }

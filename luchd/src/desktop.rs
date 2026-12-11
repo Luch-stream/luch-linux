@@ -214,7 +214,7 @@ pub async fn update_copies() -> (Vec<&'static str>, bool) {
 
 /// After an upgrade from the package that carried the file managers' menus itself: those menus for this person, once
 /// (luch-integrations, `restore_menus`). The notice to show, if anything was done.
-pub async fn restore_menus(ru: bool) -> Option<(Vec<&'static str>, String, String)> {
+pub async fn restore_menus(lang: &str) -> Option<(Vec<&'static str>, String, String)> {
     let done =
         tokio::task::spawn_blocking(|| Env::from_process().map(|e| integ::restore_menus(&e)))
             .await
@@ -243,40 +243,54 @@ pub async fn restore_menus(ru: bool) -> Option<(Vec<&'static str>, String, Strin
             );
         }
     }
-    let (title, body) = menus_notice(&failed, ru);
+    let (title, body) = menus_notice(&failed, lang);
     Some((ids, title, body))
 }
 
 /// The notice after the menus came back: where they are kept now, or the packages to install where they could not.
-pub fn menus_notice(failed: &[&str], ru: bool) -> (String, String) {
-    match (failed.is_empty(), ru) {
-        (true, false) => (
-            "Luch's \"Show on TV\" menu is kept".into(),
-            "The file manager's menu no longer comes with the luch package: it is installed for you now, and in \
-             Luch's Settings, Desktop integration. Close the file manager once to see it."
-                .into(),
-        ),
-        (true, true) => (
+/// `lang` as update::lang().
+pub fn menus_notice(failed: &[&str], lang: &str) -> (String, String) {
+    let packages = failed.join(", ");
+    match (failed.is_empty(), lang) {
+        (true, "ru") => (
             "Меню «Показать на ТВ» Луча сохранено".into(),
             "Меню файлового менеджера больше не входит в пакет luch: теперь оно установлено для вас, управлять им \
              можно в настройках Луча, «Встраивание в рабочий стол». Закройте файловый менеджер один раз, чтобы \
              оно появилось."
                 .into(),
         ),
-        (false, false) => (
-            "Luch's \"Show on TV\" menu is gone".into(),
-            format!(
-                "The file manager's menu no longer comes with the luch package: install {}, or the menu in Luch's \
-                 Settings, Desktop integration.",
-                failed.join(", ")
-            ),
+        (true, "uk") => (
+            "Меню Luch «Показати на ТБ» збережено".into(),
+            "Меню файлового менеджера більше не входить до пакета luch: тепер його встановлено для вас, керувати \
+             ним можна в налаштуваннях Luch, «Вбудовування в робочий стіл». Закрийте файловий менеджер один раз, \
+             щоб воно з’явилося."
+                .into(),
         ),
-        (false, true) => (
+        (true, _) => (
+            "Luch's \"Show on TV\" menu is kept".into(),
+            "The file manager's menu no longer comes with the luch package: it is installed for you now, and in \
+             Luch's Settings, Desktop integration. Close the file manager once to see it."
+                .into(),
+        ),
+        (false, "ru") => (
             "Меню «Показать на ТВ» Луча пропало".into(),
             format!(
-                "Меню файлового менеджера больше не входит в пакет luch: установите {} или меню в настройках Луча, \
-                 «Встраивание в рабочий стол».",
-                failed.join(", ")
+                "Меню файлового менеджера больше не входит в пакет luch: установите {packages} или меню в настройках \
+                 Луча, «Встраивание в рабочий стол»."
+            ),
+        ),
+        (false, "uk") => (
+            "Меню Luch «Показати на ТБ» зникло".into(),
+            format!(
+                "Меню файлового менеджера більше не входить до пакета luch: встановіть {packages} або меню в \
+                 налаштуваннях Luch, «Вбудовування в робочий стіл»."
+            ),
+        ),
+        (false, _) => (
+            "Luch's \"Show on TV\" menu is gone".into(),
+            format!(
+                "The file manager's menu no longer comes with the luch package: install {packages}, or the menu in \
+                 Luch's Settings, Desktop integration."
             ),
         ),
     }
@@ -424,10 +438,14 @@ mod tests {
 
     #[test]
     fn the_menus_notice_names_the_packages_where_luch_could_not_install_them() {
-        let (title, body) = menus_notice(&[], false);
+        let (title, body) = menus_notice(&[], "en");
         assert!(title.contains("kept") && body.contains("installed for you"));
-        let (title, body) = menus_notice(&["luch-nautilus"], true);
+        let (title, body) = menus_notice(&["luch-nautilus"], "ru");
         assert!(title.contains("пропало") && body.contains("установите luch-nautilus"));
+        let (title, body) = menus_notice(&["luch-nautilus"], "uk");
+        assert!(title.contains("зникло") && body.contains("встановіть luch-nautilus"));
+        let (title, body) = menus_notice(&[], "uk");
+        assert!(title.contains("збережено") && body.contains("встановлено для вас"));
     }
 
     #[test]

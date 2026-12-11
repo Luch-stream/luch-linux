@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import * as G from '../luch@toxblh.github.io/group.js';
 
-const en = G.words(false), ru = G.words(true);
+const en = G.words('en'), ru = G.words('ru'), uk = G.words('uk');
 const tvs = [['a1', 'Living room'], ['b2', 'Kitchen'], ['c3', 'Bedroom']];
 
 test('receivers with Luch and AirPlay devices can play together, other TVs not', () => {
@@ -110,6 +110,7 @@ test('a playing group in plain words: who, how far behind, Remove and Add', () =
     assert.equal(G.title(group, en), 'Together: Living room, Kitchen');
     assert.equal(G.delayLine(group, en), 'All in step, 0.24 s behind this screen');
     assert.equal(G.delayLine(group, ru), 'Все в такт, отстают от экрана на 0,24 с');
+    assert.equal(G.delayLine(group, uk), 'Усі в такт, відстають від екрана на 0,24 с');
     assert.equal(G.delayLine({...group, d_audio_ms: 0}, en), en.starting);
     assert.equal(G.delayLine({...group, mode: 'interactive', d_video_ms: 0, d_audio_ms: 2}, en),
         'Picture and sound right away');
@@ -131,15 +132,20 @@ test('the group is read from Stats, and the menu is built again only when its me
     assert.ok(G.sameMembers(null, null));
 });
 
-test('the Russian and the English words are the same set, without jargon', () => {
+test('the words are the same set in every language, without jargon', () => {
     const keys = t => Object.keys(t).sort();
-    assert.deepEqual(keys(ru), keys(en));
-    for (const t of [ru, en]) {
+    for (const t of [ru, uk]) {
+        assert.deepEqual(keys(t), keys(en));
+        assert.deepEqual(keys(t.presets), keys(en.presets));
+        assert.deepEqual(keys(t.timings), keys(en.timings));
+        assert.deepEqual(keys(t.role), keys(en.role));
+    }
+    for (const t of [ru, uk, en]) {
         const texts = v => typeof v === 'string' ? [v]
             : typeof v === 'function' ? [v.name === 'together' ? v(['X']) : v('X', 'Y')]
                 : Object.values(v).flatMap(texts);
         const all = texts(t).join(' ');
-        assert.doesNotMatch(all, /\brole\b|interactive|watch\b|group|sync|latency|codec|кодек|групп|синхрон/i);
+        assert.doesNotMatch(all, /\brole\b|interactive|watch\b|group|sync|latency|codec|кодек|групп|груп|синхрон/i);
     }
 });
 

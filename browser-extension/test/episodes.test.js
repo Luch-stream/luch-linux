@@ -228,6 +228,11 @@ test("a link that only says 'next' is not trusted unless it is one episode on (o
   assert.equal(E.nextWords("Следующая серия"), true);
   assert.equal(E.nextWords("Next episode ›"), true);
   assert.equal(E.prevWords("Предыдущая серия"), true);
+  assert.equal(E.nextWords("Наступна серія"), true);
+  assert.equal(E.nextWords("Дивитися наступну серію"), true);
+  assert.equal(E.nextWords("Далі"), true);
+  assert.equal(E.prevWords("Попередню серію"), true);
+  assert.equal(E.nextWords("Наступна стаття"), false);
 });
 
 test("rel=next and rel=prev with the episode number in the title", async () => {

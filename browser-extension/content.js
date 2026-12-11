@@ -4,18 +4,26 @@
 (() => {
   "use strict";
   const B = typeof browser !== "undefined" ? browser : chrome;
-  const RU = (navigator.language || "").toLowerCase().startsWith("ru");
-  const T = RU
-    ? { cast: "На ТВ", on: "Играет на", stop: "Остановить", speed: "Скорость", sound: "Звук", subs: "Субтитры",
+  const T = {
+    ru: { cast: "На ТВ", on: "Играет на", stop: "Остановить", speed: "Скорость", sound: "Звук", subs: "Субтитры",
         off: "Выкл.", choose: "Куда показать?", relay: "Не вышло и через браузер — идёт через сеть этого компьютера",
         browser: "ТВ не смог открыть ссылку сам — идёт через браузер",
         loading: "Загрузка…", paused: "Пауза", ended: "Закончилось", quality: "Качество", best: "лучшее для ТВ",
-        failed: "ТВ не смог это воспроизвести", app: "Открыто в приложении YouTube на" }
-    : { cast: "To TV", on: "Playing on", stop: "Stop", speed: "Speed", sound: "Sound", subs: "Subtitles",
+        failed: "ТВ не смог это воспроизвести", app: "Открыто в приложении YouTube на",
+        noReceivers: "Не найдено ни одного приёмника Luch", noVideo: "На странице нет видео" },
+    uk: { cast: "На ТБ", on: "Грає на", stop: "Зупинити", speed: "Швидкість", sound: "Звук", subs: "Субтитри",
+        off: "Вимк.", choose: "Куди показати?", relay: "Не вийшло й через браузер — іде через мережу цього комп’ютера",
+        browser: "ТБ не зміг відкрити посилання сам — іде через браузер",
+        loading: "Завантаження…", paused: "Пауза", ended: "Закінчилося", quality: "Якість", best: "найкраща для ТБ",
+        failed: "ТБ не зміг це відтворити", app: "Відкрито в застосунку YouTube на",
+        noReceivers: "Не знайдено жодного приймача Luch", noVideo: "На сторінці немає відео" },
+    en: { cast: "To TV", on: "Playing on", stop: "Stop", speed: "Speed", sound: "Sound", subs: "Subtitles",
         off: "Off", choose: "Show it where?", relay: "Not through the browser either: it goes through this computer's own network",
         browser: "The TV could not open the link itself: it goes through the browser",
         loading: "Loading…", paused: "Paused", ended: "Ended", quality: "Quality", best: "best for the TV",
-        failed: "The TV could not play it", app: "Opened in the YouTube app on" };
+        failed: "The TV could not play it", app: "Opened in the YouTube app on",
+        noReceivers: "No Luch receiver found", noVideo: "No video on this page" },
+  }[LuchCore.langOf(navigator.language)];
   const RATES = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
 
   const send = (msg) => new Promise((res) => B.runtime.sendMessage(msg, (r) => res(r || { ok: false, error: "no answer" })));
@@ -232,7 +240,7 @@
   }
 
   function chooseThen(v, list) {
-    if (!list.length) return toast(RU ? "Не найдено ни одного приёмника Luch" : "No Luch receiver found");
+    if (!list.length) return toast(T.noReceivers);
     menu.replaceChildren(Object.assign(document.createElement("b"), { textContent: T.choose }));
     for (const r of list) {
       const b = document.createElement("button");
@@ -551,7 +559,7 @@
     } else if (m.luch === "castBiggest") {
       const v = best();
       if (v) castVideo(v, m.receiver);
-      else toast(RU ? "На странице нет видео" : "No video on this page");
+      else toast(T.noVideo);
     }
   });
 

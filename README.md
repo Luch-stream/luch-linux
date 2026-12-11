@@ -9,7 +9,7 @@
   Your Linux desktop on a TV or projector, as fast as game streaming.
 </p>
 
-<p align="center"><b>English</b> · <a href="README.ru.md">Русский</a></p>
+<p align="center"><b>English</b> · <a href="README.ru.md">Русский</a> · <a href="README.uk.md">Українська</a></p>
 
 <p align="center">
   <a href="https://github.com/Luch-stream/luch-linux/releases/latest"><img src="https://img.shields.io/github/v/release/Luch-stream/luch-linux?style=flat-square&label=release" alt="Latest release"></a>
@@ -155,7 +155,7 @@ The line above works on a Deck too, without the panel ([docs/install.md](docs/in
 - [Requirements, building, packaging](docs/building.md)
 - [Troubleshooting](docs/troubleshooting.md)
 - More: [D-Bus API](docs/dbus.md) · [AirPlay](docs/airplay.md) · [Miracast](docs/miracast.md) · [Wi-Fi Direct](docs/wifi-direct.md) · [Other TVs](docs/other-tvs.md) · [Sound](docs/audio.md) · [Input](docs/input.md) · [Presenting](docs/presenting.md) · [Network](docs/network.md) · [Crash reports](docs/crash-reports.md) · [Latency lab](docs/latency-lab.md) · [Browser extension](browser-extension/README.md) · [luch-recv](luch-recv/README.md)
-- [Русская версия](README.ru.md)
+- [Русская версия](README.ru.md) · [Українська версія](README.uk.md)
 - The docs portal for every platform: **[luch-stream.github.io](https://luch-stream.github.io/)**
 
 ## Contributing & thanks

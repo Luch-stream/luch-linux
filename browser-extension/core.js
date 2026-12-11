@@ -300,6 +300,12 @@
     return "hidden";
   }
 
+  /** The language of the words: Russian or Ukrainian when `lang` is (a locale such as "uk-UA"), else English. */
+  function langOf(lang) {
+    const l = String(lang || "").slice(0, 2).toLowerCase();
+    return l === "ru" || l === "uk" ? l : "en";
+  }
+
   const NO_SOURCE = {
     en: {
       not_started: "The video has not loaded yet (or an ad plays first): start it on the page, then send it again",
@@ -311,10 +317,15 @@
       pieces: "Этот плеер собирает видео из кусков без плейлиста, который мог бы открыть ТВ: показать его нельзя",
       hidden: "Ссылки на это видео нет (возможно, оно защищено)",
     },
+    uk: {
+      not_started: "Відео ще не завантажилося (або спершу йде реклама): запустіть його на сторінці й натисніть знову",
+      pieces: "Цей плеєр складає відео з частин без плейлиста, який міг би відкрити телевізор: показати його не вийде",
+      hidden: "Посилання на це відео немає (можливо, воно захищене)",
+    },
   };
 
   function noSourceText(why, lang) {
-    return NO_SOURCE[/^ru/i.test(lang || "") ? "ru" : "en"][why];
+    return NO_SOURCE[langOf(lang)][why];
   }
 
   /**
@@ -549,14 +560,23 @@
       download: { win: "Скачать Luch для Windows", mac: "Скачать Luch для Mac", linux: "Luch для Linux" },
       others: "Другие системы:", retry: "Повторить", toolbar: "кнопка Luch на панели браузера подскажет, что делать",
     },
+    uk: {
+      missing: ["Встановіть програму Luch", "Щоб показувати відео на ТБ, браузеру потрібна безкоштовна програма Luch на цьому комп’ютері.",
+        "Уже встановлена? Відкрийте Luch один раз і перезапустіть браузер."],
+      old: ["Оновіть програму Luch", "Програма Luch на цьому комп’ютері старіша за це розширення.",
+        "Встановіть нову, відкрийте її один раз і перезапустіть браузер."],
+      stopped: ["Відкрийте програму Luch", "Luch встановлено, але не запущено.", "Відкрийте Luch і натисніть «Повторити»."],
+      download: { win: "Завантажити Luch для Windows", mac: "Завантажити Luch для Mac", linux: "Luch для Linux" },
+      others: "Інші системи:", retry: "Повторити", toolbar: "кнопка Luch на панелі браузера підкаже, що робити",
+    },
   };
 
   /**
    * The words for a hostProblem: {title, text, more, download: {os: label}, others, retry, line} (`line`: one
-   * sentence for a note over the page). Russian when `lang` is.
+   * sentence for a note over the page). In `lang`.
    */
   function hostText(problem, lang) {
-    const t = HOST_TEXT[/^ru/i.test(lang || "") ? "ru" : "en"];
+    const t = HOST_TEXT[langOf(lang)];
     const [title, text, more] = t[problem] || t.missing;
     return { title, text, more, download: t.download, others: t.others, retry: t.retry, line: `${title}: ${t.toolbar}` };
   }
@@ -603,6 +623,12 @@
       silent: "ТВ не открыл плеер: откройте Луч на ТВ",
       dropped: "ТВ не открыл плеер: откройте Луч на ТВ и отправьте видео снова",
     },
+    uk: {
+      waiting: "ТБ не відкрив плеєр. Відкрийте Luch на ТБ: показ відкриється сам (чекає хвилину). Щоб відкривалося без цього: на ТБ Luch → Налаштування → «Відкривати показ самому».",
+      nobody: "Ніхто не відкрив показ на ТБ",
+      silent: "ТБ не відкрив плеєр: відкрийте Luch на ТБ",
+      dropped: "ТБ не відкрив плеєр: відкрийте Luch на ТБ і надішліть відео знову",
+    },
   };
 
   /**
@@ -611,7 +637,7 @@
    * fails it on screen_not_shown). The waiting state's text stays until the TV's own states come (its late start).
    */
   function screenNote(state, waitedMs, lang, error) {
-    const t = SCREEN_TEXT[/^ru/i.test(lang || "") ? "ru" : "en"];
+    const t = SCREEN_TEXT[langOf(lang)];
     // That host has given the show up: nothing will open by itself.
     if (error !== undefined) return /screen_not_shown/.test(error || "") ? t.dropped : null;
     if (state && state.reason === "screen_not_shown") return state.state === "stopped" ? t.nobody : t.waiting;
@@ -678,7 +704,7 @@
     return { id, path: { 16: `icons/${id}-${ink}-16.png`, 32: `icons/${id}-${ink}-32.png` } };
   }
 
-  const api = { trayIcon, levelsText, withLevels, moveTargets, whyNoSource, noSourceText, playsDash, youtubeLink, isSegment, mediaElements, chooseVideo, qualityOf, variantLinks, sourcesOf, isSubtitle, kindOf, mimeOf, isPrivateHost, chooseVia, pickSource, castOptions, rememberRate, rateFor, retryVia, refusal, clock,
+  const api = { trayIcon, langOf, levelsText, withLevels, moveTargets, whyNoSource, noSourceText, playsDash, youtubeLink, isSegment, mediaElements, chooseVideo, qualityOf, variantLinks, sourcesOf, isSubtitle, kindOf, mimeOf, isPrivateHost, chooseVia, pickSource, castOptions, rememberRate, rateFor, retryVia, refusal, clock,
     positionNow, passedBack, toBase64, pump, hostProblem, hostText, downloadsFor, screenNote, castAnswered, inFlightState, SCREEN_WAIT_MS, CHUNK, WINDOW, MIME, DOWNLOADS };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.LuchCore = api;

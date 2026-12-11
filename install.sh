@@ -39,9 +39,9 @@ for a in "$@"; do
     esac
 done
 
-case "${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}" in ru*) RU=1 ;; *) RU=0 ;; esac
-# t "English" "Русский": the line in the desktop's language.
-t() { if [ "$RU" = 1 ]; then printf '%s\n' "$2"; else printf '%s\n' "$1"; fi; }
+case "${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}" in ru*) LANG_UI=ru ;; uk*) LANG_UI=uk ;; *) LANG_UI=en ;; esac
+# t "English" "Русский" "Українська": the line in the desktop's language.
+t() { case $LANG_UI in ru) printf '%s\n' "$2" ;; uk) printf '%s\n' "$3" ;; *) printf '%s\n' "$1" ;; esac; }
 die() { printf '%s\n' "$*" >&2; exit 1; }
 have() { command -v "$1" >/dev/null 2>&1; }
 
@@ -81,7 +81,8 @@ ROOT_SHOWN=${ROOT:-sudo}
 
 if [ "$(id -u)" = 0 ] && [ -z "${LUCH_AS_ROOT:-}" ]; then
     die "$(t "Run this as yourself, not as root: Luch is installed for your user (the password is asked when needed)." \
-        "Запустите это от своего пользователя, не от root: Луч ставится для вас (пароль спросят, когда он нужен).")"
+        "Запустите это от своего пользователя, не от root: Луч ставится для вас (пароль спросят, когда он нужен)." \
+        "Запустіть це від свого користувача, не від root: Luch встановлюється для вас (пароль запитають, коли він потрібен).")"
 fi
 
 # ---------- where the programs come from ----------
@@ -102,7 +103,8 @@ fetch() { # url file
     elif have wget; then
         wget -q -O "$2" "$1"
     else
-        die "$(t "Neither curl nor wget is installed." "Нет ни curl, ни wget.")"
+        die "$(t "Neither curl nor wget is installed." "Нет ни curl, ни wget." \
+            "Немає ні curl, ні wget.")"
     fi
 }
 
@@ -112,7 +114,8 @@ if [ "$MODE" = fetch ] && [ "$UNINSTALL" = 0 ]; then
     arch=$(uname -m)
     # The releases have x86_64 and aarch64 (64-bit ARM: Raspberry Pi 4/5, Snapdragon laptops, Asahi).
     case $arch in x86_64 | aarch64) ;; *) die "$(t "There is no ready-made Luch for $arch yet. Build it: git clone $REPO && cd luch-linux && ./install.sh" \
-        "Готового Луча для $arch пока нет. Соберите его: git clone $REPO && cd luch-linux && ./install.sh")" ;;
+        "Готового Луча для $arch пока нет. Соберите его: git clone $REPO && cd luch-linux && ./install.sh" \
+        "Готового Luch для $arch поки немає. Зберіть його: git clone $REPO && cd luch-linux && ./install.sh")" ;;
     esac
     # The latest release's tag: the page it redirects to (no API, no rate limit), or LUCH_TAG.
     tag=${LUCH_TAG:-}
@@ -125,16 +128,20 @@ if [ "$MODE" = fetch ] && [ "$UNINSTALL" = 0 ]; then
         fetch "$api" "$tmp/latest.json" && tag=$(sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' "$tmp/latest.json" | head -1)
     fi
     [ -n "$tag" ] || die "$(t "Could not find the latest Luch release. Check the network and try again." \
-        "Не удалось найти последнюю версию Луча. Проверьте сеть и повторите.")"
+        "Не удалось найти последнюю версию Луча. Проверьте сеть и повторите." \
+        "Не вдалося знайти останню версію Luch. Перевірте мережу й повторіть.")"
     name=luch-linux-$tag-$arch.tar.gz
     base=${LUCH_RELEASE:-$REPO/releases/download/$tag}
     tmp=${tmp:-$(mktemp -d)}
-    t "Downloading Luch ${tag#v}…" "Скачиваю Луч ${tag#v}…"
+    t "Downloading Luch ${tag#v}…" "Скачиваю Луч ${tag#v}…" \
+        "Завантажую Luch ${tag#v}…"
     fetch "$base/$name" "$tmp/$name" && fetch "$base/$name.sha256" "$tmp/$name.sha256" ||
-        die "$(t "The download failed. Check the network and try again." "Не скачалось. Проверьте сеть и повторите.")"
+        die "$(t "The download failed. Check the network and try again." "Не скачалось. Проверьте сеть и повторите." \
+            "Завантажити не вдалося. Перевірте мережу й повторіть.")"
     (cd "$tmp" && sha256sum -c --status "$name.sha256") ||
         die "$(t "The download is damaged (its SHA-256 does not match): nothing was installed. Try again." \
-            "Файл повреждён (SHA-256 не совпадает): ничего не установлено. Повторите.")"
+            "Файл повреждён (SHA-256 не совпадает): ничего не установлено. Повторите." \
+            "Файл пошкоджений (SHA-256 не збігається): нічого не встановлено. Повторіть.")"
     tar -xzf "$tmp/$name" -C "$tmp"
     LUCH_CLEAN=$tmp exec sh "$tmp/luch-linux-$tag-$arch/install.sh" "$@"
 fi
@@ -184,9 +191,11 @@ if [ "$UNINSTALL" = 1 ]; then
     fi
     for d in /usr/local/libexec/luch /var/lib/luch-kms; do
         [ -x "$d/luch-kms" ] &&
-            t "Left: $d (remove it with $ROOT_SHOWN rm -r $d)." "Осталось: $d (удалить: $ROOT_SHOWN rm -r $d)."
+            t "Left: $d (remove it with $ROOT_SHOWN rm -r $d)." "Осталось: $d (удалить: $ROOT_SHOWN rm -r $d)." \
+                "Залишилося: $d (видалити: $ROOT_SHOWN rm -r $d)."
     done
-    t "Luch is removed. Your settings stay in $CONF/luch." "Луч удалён. Настройки остались в $CONF/luch."
+    t "Luch is removed. Your settings stay in $CONF/luch." "Луч удалён. Настройки остались в $CONF/luch." \
+        "Luch видалено. Налаштування залишилися в $CONF/luch."
     exit 0
 fi
 
@@ -251,7 +260,8 @@ installed() { # package
     esac
 }
 install_packages() { # packages...: the package manager's output goes to a log, shown only when it fails
-    t "Installing system packages…" "Ставлю пакеты системы…"
+    t "Installing system packages…" "Ставлю пакеты системы…" \
+        "Встановлюю системні пакети…"
     log=${TMPDIR:-/tmp}/luch-packages.log
     if ! install_packages_ "$@" >"$log" 2>&1; then
         tail -n 15 "$log" >&2
@@ -393,7 +403,9 @@ ask_tty() { # prompt: true for yes
     { : </dev/tty; } 2>/dev/null || return 1
     printf '%s ' "$1" >/dev/tty
     read -r answer </dev/tty || return 1
-    case $answer in "" | [yYдД]*) return 0 ;; *) return 1 ;; esac
+    # "Yes" in the prompt's language. The Cyrillic letters are patterns of their own: dash and ash match bytes, so a set
+    # like [дД] would also take "н" (no).
+    case $answer in "" | [yY]* | д* | Д* | т* | Т*) return 0 ;; *) return 1 ;; esac
 }
 
 WANT_CAP=0
@@ -405,60 +417,75 @@ if [ "$UPDATE" = 0 ]; then
     todo=
     if [ -n "$MISSING" ]; then
         todo="$todo
-  - $(t "install the system packages it needs: $MISSING" "поставить нужные пакеты системы: $MISSING")"
+  - $(t "install the system packages it needs: $MISSING" "поставить нужные пакеты системы: $MISSING" \
+      "встановити потрібні системні пакети: $MISSING")"
     fi
     if [ "$FIXED" = 1 ] && [ "$MODE" = release ]; then
         gm=$(gst_missing)
         case " $gm " in *" va "*)
             t "This system has no GStreamer VA plugin (and cannot add one): \"Show one window\" and \"Second screen\" will not work; the full screen does." \
-                "В этой системе нет модуля VA для GStreamer (и его не добавить): «Показать одно окно» и «Как второй экран» работать не будут, весь экран — будет." ;;
+                "В этой системе нет модуля VA для GStreamer (и его не добавить): «Показать одно окно» и «Как второй экран» работать не будут, весь экран — будет." \
+                "У цій системі немає модуля VA для GStreamer (і його не додати): «Показати одне вікно» та «Як другий екран» не працюватимуть, увесь екран — працюватиме." ;;
         esac
         gm=$(for w in $gm; do [ "$w" = va ] || printf '%s ' "$w"; done)
         [ -z "$gm" ] || t "Missing GStreamer plugins (the system's image would have to bring them): $gm" \
-            "Нет модулей GStreamer (их должен принести образ системы): $gm"
+            "Нет модулей GStreamer (их должен принести образ системы): $gm" \
+            "Немає модулів GStreamer (їх має містити образ системи): $gm"
     fi
     [ "$WANT_CAP" = 1 ] && todo="$todo
   - $(t "let its fastest mode read the screen (only the small luch-kms helper gets that permission)" \
-        "разрешить самому быстрому режиму читать экран (это право получит только маленький помощник luch-kms)")"
+        "разрешить самому быстрому режиму читать экран (это право получит только маленький помощник luch-kms)" \
+      "дозволити найшвидшому режиму читати екран (це право отримає лише маленький помічник luch-kms)")"
     [ "$NEED_UINPUT" = 1 ] && todo="$todo
   - $(t "let a tablet's pen (pressure, tilt) and gamepads reach this computer (a udev rule for /dev/uinput)" \
-        "пускать перо планшета (нажим, наклон) и геймпады на этот компьютер (правило udev для /dev/uinput)")"
+        "пускать перо планшета (нажим, наклон) и геймпады на этот компьютер (правило udev для /dev/uinput)" \
+      "пропускати перо планшета (натиск, нахил) і геймпади на цей комп’ютер (правило udev для /dev/uinput)")"
     [ "$NEED_AVAHI" = 1 ] && todo="$todo
-  - $(t "turn on finding devices on the network (Avahi)" "включить поиск устройств в сети (Avahi)")"
+  - $(t "turn on finding devices on the network (Avahi)" "включить поиск устройств в сети (Avahi)" \
+      "увімкнути пошук пристроїв у мережі (Avahi)")"
     [ "$NEED_PUBLISH" = 1 ] && todo="$todo
   - $(t "let TVs see this computer on the network (Avahi publishing, off on SteamOS)" \
-        "дать телевизорам видеть этот компьютер в сети (публикация Avahi, на SteamOS выключена)")"
+        "дать телевизорам видеть этот компьютер в сети (публикация Avahi, на SteamOS выключена)" \
+      "дати телевізорам бачити цей комп’ютер у мережі (публікація Avahi, на SteamOS вимкнена)")"
     [ -n "$FW" ] && todo="$todo
-  - $(t "let the TV through the firewall ($FW)" "пропустить ТВ через файрвол ($FW)")"
+  - $(t "let the TV through the firewall ($FW)" "пропустить ТВ через файрвол ($FW)" \
+      "пропустити ТБ через брандмауер ($FW)")"
     if [ -n "$todo" ] && [ "$NOSUDO" = 0 ] && have_root; then
-        printf '%s%s\n' "$(t "Luch needs your password once, to:" "Луч один раз спросит пароль, чтобы:")" "$todo"
-        if ask_tty "$(t "Go on? [Y/n]" "Продолжить? [Д/н]")"; then
+        printf '%s%s\n' "$(t "Luch needs your password once, to:" "Луч один раз спросит пароль, чтобы:" \
+            "Luch один раз запитає пароль, щоб:")" "$todo"
+        if ask_tty "$(t "Go on? [Y/n]" "Продолжить? [Д/н]" \
+            "Продовжити? [Т/н]")"; then
             SUDO=1
             if ! root_ask; then
                 SUDO=0
                 # A Steam Deck's user has no password until one is set.
                 [ "$OS" = steamos ] && t "On a Steam Deck, set a password first: type passwd here, then run this line again." \
-                    "На Steam Deck сначала задайте пароль: наберите здесь passwd, потом запустите эту строку снова."
+                    "На Steam Deck сначала задайте пароль: наберите здесь passwd, потом запустите эту строку снова." \
+                    "На Steam Deck спершу задайте пароль: наберіть тут passwd, потім запустіть цей рядок знову."
             fi
         fi
         [ "$SUDO" = 1 ] || t "Fine: Luch is installed without these; run this again any time to add them." \
-            "Хорошо: Луч ставится без этого; запустите установку снова, когда захотите."
+            "Хорошо: Луч ставится без этого; запустите установку снова, когда захотите." \
+            "Добре: Luch встановлюється без цього; запустіть встановлення знову, коли захочете."
     fi
     if [ "$SUDO" = 1 ]; then
         if [ -n "$MISSING" ] && [ "$FIXED" = 0 ]; then
             # shellcheck disable=SC2086 # one word per package
-            install_packages $MISSING || t "Some packages did not install: $MISSING" "Не все пакеты поставились: $MISSING"
+            install_packages $MISSING || t "Some packages did not install: $MISSING" "Не все пакеты поставились: $MISSING" \
+                "Не всі пакети встановилися: $MISSING"
         fi
         if [ "$NEED_UINPUT" = 1 ]; then
             uinput_rule || t "The pen and gamepad rule was not written: a pen stays a mouse." \
-                "Правило для пера и геймпадов не записано: перо остаётся мышью."
+                "Правило для пера и геймпадов не записано: перо остаётся мышью." \
+                "Правило для пера та геймпадів не записано: перо залишається мишею."
         fi
         if [ "$NEED_AVAHI" = 1 ]; then root systemctl enable --now avahi-daemon || :; fi
         if [ "$NEED_PUBLISH" = 1 ]; then
             root sed -i -E 's/^(disable-(user-service-)?publishing)=yes/\1=no/' /etc/avahi/avahi-daemon.conf &&
                 root systemctl try-restart avahi-daemon || :
         fi
-        [ -n "$FW" ] && { open_firewall || t "The firewall was not changed." "Файрвол не изменён."; }
+        [ -n "$FW" ] && { open_firewall || t "The firewall was not changed." "Файрвол не изменён." \
+            "Брандмауер не змінено."; }
     fi
 fi
 
@@ -466,7 +493,8 @@ fi
 
 if [ "$MODE" = source ]; then
     have cargo || die "$(t "Building needs Rust (https://rustup.rs) and the libraries listed in docs/building.md. Or use the one-line install, which builds nothing." \
-        "Для сборки нужен Rust (https://rustup.rs) и библиотеки из docs/building.md. Или поставьте одной строкой: там ничего не собирается.")"
+        "Для сборки нужен Rust (https://rustup.rs) и библиотеки из docs/building.md. Или поставьте одной строкой: там ничего не собирается." \
+        "Для збирання потрібні Rust (https://rustup.rs) і бібліотеки з docs/building.md. Або встановіть одним рядком: там нічого не збирається.")"
     for crate in luchd luchctl luch-kms luch-recv luch-gui; do
         cargo install --locked --root "${BIN%/bin}" --path "$SRC/$crate"
     done
@@ -498,7 +526,8 @@ if [ -f "$KMS_USER" ] && ! kms_ok; then
         echo "LUCH_KMS_FROM=$KMS_USER"
     else
         t "The fast mode is off until this install runs again with the password, or \"Allow the fast mode\" in Luch's menu (the other modes work)." \
-            "Быстрый режим выключен, пока установка не запущена снова с паролем или не нажато «Разрешить быстрый режим» в меню Луча (остальные режимы работают)."
+            "Быстрый режим выключен, пока установка не запущена снова с паролем или не нажато «Разрешить быстрый режим» в меню Луча (остальные режимы работают)." \
+            "Швидкий режим вимкнено, доки не запустити встановлення знову з паролем або не натиснути «Знову дозволити швидкий режим» у меню Luch (інші режими працюють)."
     fi
 fi
 
@@ -584,29 +613,38 @@ fi
 # ---------- what next ----------
 
 echo
-t "Luch $version is installed." "Луч $version установлен."
+t "Luch $version is installed." "Луч $version установлен." \
+    "Luch $version встановлено."
 [ "$STARTED" = 1 ] || t "Its service did not start here: log out and back in, or run: $BIN/luchd" \
-    "Его служба здесь не запустилась: выйдите из сеанса и войдите снова, или запустите: $BIN/luchd"
+    "Его служба здесь не запустилась: выйдите из сеанса и войдите снова, или запустите: $BIN/luchd" \
+    "Його служба тут не запустилася: вийдіть із сеансу та ввійдіть знову або запустіть: $BIN/luchd"
 [ "$GPU" = nvidia ] && t "Note: NVIDIA graphics cannot send the picture yet (no VA-API encoder); casting files works." \
-    "Учтите: видеокарты NVIDIA пока не могут передавать картинку (нет кодировщика VA-API); показ файлов работает."
+    "Учтите: видеокарты NVIDIA пока не могут передавать картинку (нет кодировщика VA-API); показ файлов работает." \
+    "Зауважте: відеокарти NVIDIA поки не можуть передавати картинку (немає кодувальника VA-API); показ файлів працює."
 # The VA plugin registers vapostproc only when a VA-API driver for the GPU answers: the packages alone do not show it.
 if [ "$GPU" != nvidia ] && have gst-inspect-1.0 && ! gst-inspect-1.0 vapostproc >/dev/null 2>&1; then
     t "GStreamer finds no VA-API video processing (vapostproc): showing the screen will not work until the GPU's VA-API driver works (vainfo tells). The packages for it: $(packages | tr ' ' '\n' | grep -E 'plugins-bad|plugin-va|^libva|va-driver|media-driver|mesa' | tr '\n' ' ')" \
-        "GStreamer не находит обработку видео VA-API (vapostproc): показ экрана не заработает, пока не заработает драйвер VA-API видеокарты (покажет vainfo). Пакеты для этого: $(packages | tr ' ' '\n' | grep -E 'plugins-bad|plugin-va|^libva|va-driver|media-driver|mesa' | tr '\n' ' ')"
+        "GStreamer не находит обработку видео VA-API (vapostproc): показ экрана не заработает, пока не заработает драйвер VA-API видеокарты (покажет vainfo). Пакеты для этого: $(packages | tr ' ' '\n' | grep -E 'plugins-bad|plugin-va|^libva|va-driver|media-driver|mesa' | tr '\n' ' ')" \
+        "GStreamer не знаходить обробку відео VA-API (vapostproc): показ екрана не запрацює, доки не запрацює драйвер VA-API відеокарти (покаже vainfo). Пакети для цього: $(packages | tr ' ' '\n' | grep -E 'plugins-bad|plugin-va|^libva|va-driver|media-driver|mesa' | tr '\n' ' ')"
 fi
 [ "$FAMILY" = fedora ] && [ "$GPU" = amd ] &&
     t "Fedora's AMD video driver has no H.264/HEVC encoder: for older Radeons install mesa-va-drivers-freeworld from RPM Fusion." \
-        "В драйвере AMD у Fedora нет кодировщика H.264/HEVC: для старых Radeon поставьте mesa-va-drivers-freeworld из RPM Fusion."
+        "В драйвере AMD у Fedora нет кодировщика H.264/HEVC: для старых Radeon поставьте mesa-va-drivers-freeworld из RPM Fusion." \
+        "У драйвері AMD у Fedora немає кодувальника H.264/HEVC: для старих Radeon встановіть mesa-va-drivers-freeworld з RPM Fusion."
 if [ -d "$EXT" ]; then
     t "  Open Luch on the TV, then pick the TV in the menu in the top-right corner (Luch)." \
-        "  Откройте Луч на телевизоре и выберите его в меню в правом верхнем углу (Луч)."
+        "  Откройте Луч на телевизоре и выберите его в меню в правом верхнем углу (Луч)." \
+        "  Відкрийте Luch на телевізорі й виберіть його в меню у правому верхньому куті (Luch)."
 else
     t "  Open Luch on the TV, then Luch in the applications menu of this computer." \
-        "  Откройте Луч на телевизоре, затем Luch в меню приложений этого компьютера."
+        "  Откройте Луч на телевизоре, затем Luch в меню приложений этого компьютера." \
+        "  Відкрийте Luch на телевізорі, потім Luch у меню застосунків цього комп’ютера."
     if have gnome-shell || have plasmashell || have nautilus || have dolphin; then
         t "  Luch in GNOME's top bar, KDE's panel or the file manager's menu, if you like: Luch, Settings, Desktop integration." \
-            "  Луч в верхней панели GNOME, на панели KDE или в меню файлового менеджера, по желанию: Luch, Настройки, Встраивание в рабочий стол."
+            "  Луч в верхней панели GNOME, на панели KDE или в меню файлового менеджера, по желанию: Luch, Настройки, Встраивание в рабочий стол." \
+            "  Luch у верхній панелі GNOME, на панелі KDE чи в меню файлового менеджера, за бажанням: Luch, Налаштування, Вбудовування в робочий стіл."
     fi
 fi
 case ":$PATH:" in *":$BIN:"*) ;; *) t "  (luchctl is in $BIN, which is not in PATH yet: a new login adds it on most systems.)" \
-    "  (luchctl лежит в $BIN, его пока нет в PATH: на большинстве систем он появится после нового входа.)" ;; esac
+    "  (luchctl лежит в $BIN, его пока нет в PATH: на большинстве систем он появится после нового входа.)" \
+    "  (luchctl лежить у $BIN, а цієї теки ще немає в PATH: на більшості систем вона з’явиться там після нового входу.)" ;; esac

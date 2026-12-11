@@ -3776,7 +3776,7 @@ fn update_json(upd: &Updates) -> String {
             s.setcap_from = from;
         }
     }
-    s.json(&update::kind(), update::ru()).to_string()
+    s.json(&update::kind(), update::lang()).to_string()
 }
 
 async fn update_changed(conn: &Connection) {
@@ -3836,14 +3836,14 @@ async fn check_once(conn: &Connection, upd: &Updates, quiet: bool) -> Result<(),
 
 /// The daily check, and the one notification per new version. A start right after an update says it is done.
 async fn check_updates(conn: Connection, upd: Updates, st: Shared, tvs: Arc<tv::Tvs>) {
-    let ru = update::ru();
+    let lang = update::lang();
     // The person's copies of GNOME's extension, Plasma's widget and the menus, as this Luch ships them; then the tray.
     let (updated, ext_relogin) = desktop::update_copies().await;
     for id in updated {
         integrations_changed(&conn, id, "").await;
     }
     // Upgraded from the package that carried the file managers' menus itself: the person keeps them.
-    if let Some((ids, title, body)) = desktop::restore_menus(ru).await {
+    if let Some((ids, title, body)) = desktop::restore_menus(lang).await {
         for id in ids {
             integrations_changed(&conn, id, "").await;
         }
@@ -3854,15 +3854,16 @@ async fn check_updates(conn: Connection, upd: Updates, st: Shared, tvs: Arc<tv::
         update::set("updating", "");
         let relogin = update::setting("relogin").as_deref() == Some("1") || ext_relogin;
         update::set("relogin", "");
-        let body = match (relogin, ru) {
-            (true, false) => "The menu in the top bar updates at your next login.",
-            (true, true) => "Меню в верхней панели обновится при следующем входе в систему.",
+        let body = match (relogin, lang) {
             (false, _) => "",
+            (true, "ru") => "Меню в верхней панели обновится при следующем входе в систему.",
+            (true, "uk") => "Меню у верхній панелі оновиться під час наступного входу в систему.",
+            (true, _) => "The menu in the top bar updates at your next login.",
         };
-        let title = if ru {
-            format!("Луч обновлён до {v}")
-        } else {
-            format!("Luch is updated to {v}")
+        let title = match lang {
+            "ru" => format!("Луч обновлён до {v}"),
+            "uk" => format!("Luch оновлено до {v}"),
+            _ => format!("Luch is updated to {v}"),
         };
         let _ = notify_button(&conn, &title, body, None).await;
     }
@@ -3886,7 +3887,7 @@ async fn check_updates(conn: Connection, upd: Updates, st: Shared, tvs: Arc<tv::
                 if update::setting("notified").as_deref() != Some(rel.version.as_str()) {
                     update::set("notified", &rel.version);
                     let kind = update::kind();
-                    let (title, body, button) = update::notice(&rel.version, &kind, ru);
+                    let (title, body, button) = update::notice(&rel.version, &kind, lang);
                     let (conn, upd, st, tvs) = (conn.clone(), upd.clone(), st.clone(), tvs.clone());
                     tokio::spawn(async move {
                         if notify_button(&conn, &title, &body, button).await {
@@ -4151,7 +4152,7 @@ fn start_update(
 ) -> Result<(), String> {
     let kind = update::kind();
     let update::Kind::Release { bin } = kind else {
-        return Err(kind.how(update::ru()).into());
+        return Err(kind.how(update::lang()).into());
     };
     let rel = {
         let mut s = upd.lock().unwrap();

@@ -37,10 +37,19 @@ const WORDS = {
     setup: ["Подскажет, чего не хватает", "Без программы Luch окно даёт одну ссылку для вашей системы."],
     promo: "Видео из браузера — на ТВ",
   },
+  uk: {
+    page: { title: "Північне сяйво над фіордом", by: "Таймлапс · 4K · 12 хв", site: "Ваш улюблений відеосайт" },
+    button: ["Одна кнопка на кожному відео", "Наведіть на відео й натисніть «На ТБ»: телевізор сам відтворює його в повній якості."],
+    controls: ["Керування телевізором прямо на сторінці", "Пауза, перемотування, швидкість, якість, звук і субтитри; пульт ТБ теж працює."],
+    pick: ["Ваші ТБ у вашій мережі", "Ні облікового запису, ні реклами, ні стеження: розробникам нічого не надходить."],
+    setup: ["Підкаже, чого бракує", "Без програми Luch вікно дає одне посилання для вашої системи."],
+    promo: "Відео з браузера — на ТБ",
+  },
 };
+const LOCALES = { en: "en-US", ru: "ru-RU", uk: "uk-UA" };
 
 function demoPage(w) {
-  return `<!doctype html><html lang="${w === WORDS.ru ? "ru" : "en"}"><head><meta charset="utf-8"><title>${w.page.title}</title><style>
+  return `<!doctype html><html lang="${Object.keys(WORDS).find((k) => WORDS[k] === w)}"><head><meta charset="utf-8"><title>${w.page.title}</title><style>
     body{margin:0;background:#0f1115;color:#e8e8ec;font:15px/1.5 system-ui,sans-serif}
     header{display:flex;align-items:center;gap:12px;padding:14px 32px;background:#171a21;border-bottom:1px solid #252a33}
     header b{font-size:18px;color:#8ab4f8} header span{color:#9aa0aa}
@@ -71,7 +80,7 @@ async function main() {
   const port = server.address().port;
   fs.mkdirSync(OUT, { recursive: true });
 
-  for (lang of ["en", "ru"]) {
+  for (lang of Object.keys(WORDS)) {
     const w = WORDS[lang];
     const shot = async (host, fn) => {
       const udd = fs.mkdtempSync(path.join(tmp, "profile-"));
@@ -87,7 +96,7 @@ async function main() {
         args: [`--lang=${lang}`, "-AppleLanguages", `(${lang})`, "--autoplay-policy=no-user-gesture-required"] });
       const local = async (page) => {
         const cdp = await page.createCDPSession();
-        await cdp.send("Emulation.setLocaleOverride", { locale: lang === "ru" ? "ru-RU" : "en-US" });
+        await cdp.send("Emulation.setLocaleOverride", { locale: LOCALES[lang] });
       };
       try {
         return await fn(browser, local);

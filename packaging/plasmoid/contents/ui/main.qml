@@ -14,8 +14,9 @@ import "icons.mjs" as Icons
 PlasmoidItem {
     id: root
 
-    readonly property bool ru: Qt.locale().name.indexOf("ru") === 0
-    function tr(en, ruText) { return ru ? ruText : en }
+    // "ru" and "uk" have their own words, every other language reads English.
+    readonly property string lang: Qt.locale().name.slice(0, 2)
+    function tr(en, ru, uk) { return lang === "ru" ? ru : lang === "uk" ? uk : en }
     readonly property string ctl: "sh '" + Qt.resolvedUrl("../code/luchctl.sh").toString().replace(/^file:\/\//, "") + "' "
     // luchctl.sh said no Luch is installed: the popup offers the install instead of the receivers.
     readonly property bool notInstalled: error.indexOf("luch-widget: no-luch") >= 0
@@ -30,10 +31,10 @@ PlasmoidItem {
     property string error: ""
     readonly property var mirroringNow: receivers.filter(r => r.mirroring)
 
-    toolTipMainText: tr("Luch", "Луч")
+    toolTipMainText: tr("Luch", "Луч", "Luch")
     toolTipSubText: mirroringNow.length > 0
-        ? tr("Showing on ", "Идёт показ: ") + mirroringNow[0].name
-        : tr("Show the screen on a TV or phone", "Показать экран на ТВ или телефоне")
+        ? tr("Showing on ", "Идёт показ: ", "Іде показ: ") + mirroringNow[0].name
+        : tr("Show the screen on a TV or phone", "Показать экран на ТВ или телефоне", "Показати екран на ТБ чи телефоні")
 
     P5Support.DataSource {
         id: exec
@@ -121,7 +122,7 @@ PlasmoidItem {
             pairBusy = false
             if (rc === 0) { pairing = null; act(p.id, p.what); return }
             pairing = { id: p.id, what: p.what, name: p.name,
-                        err: tr("The code did not fit. The TV shows a new one: type that.", "Код не подошёл. На ТВ теперь новый — введите его.") }
+                        err: tr("The code did not fit. The TV shows a new one: type that.", "Код не подошёл. На ТВ теперь новый — введите его.", "Код не підійшов. На ТБ тепер новий — введіть його.") }
             act(p.id, p.what)
         })
     }
@@ -166,11 +167,11 @@ PlasmoidItem {
                 Kirigami.Icon { source: Qt.resolvedUrl("luch.svg"); implicitWidth: Kirigami.Units.iconSizes.medium; implicitHeight: implicitWidth }
                 ColumnLayout {
                     spacing: 0
-                    Kirigami.Heading { level: 3; text: root.tr("Luch", "Луч"); Layout.fillWidth: true }
+                    Kirigami.Heading { level: 3; text: root.tr("Luch", "Луч", "Luch"); Layout.fillWidth: true }
                     PC3.Label {
                         text: root.notice !== "" ? root.notice
-                            : root.mirroringNow.length > 0 ? root.tr("Showing on ", "Идёт показ: ") + root.mirroringNow[0].name
-                                                           : root.tr("Where to show the screen", "Куда показывать экран")
+                            : root.mirroringNow.length > 0 ? root.tr("Showing on ", "Идёт показ: ", "Іде показ: ") + root.mirroringNow[0].name
+                                                           : root.tr("Where to show the screen", "Куда показывать экран", "Куди показувати екран")
                         color: root.notice !== "" ? Kirigami.Theme.negativeTextColor : Kirigami.Theme.textColor
                         opacity: root.notice !== "" ? 1 : 0.7
                         Layout.fillWidth: true
@@ -192,15 +193,15 @@ PlasmoidItem {
                 width: parent.width - Kirigami.Units.gridUnit * 3
                 spacing: Kirigami.Units.largeSpacing
                 Kirigami.Icon { source: "dialog-warning"; Layout.alignment: Qt.AlignHCenter; implicitWidth: Kirigami.Units.iconSizes.huge; implicitHeight: implicitWidth }
-                Kirigami.Heading { level: 3; text: root.tr("A show is already running", "Показ уже идёт"); Layout.fillWidth: true; horizontalAlignment: Text.AlignHCenter; wrapMode: Text.Wrap }
+                Kirigami.Heading { level: 3; text: root.tr("A show is already running", "Показ уже идёт", "Показ уже йде"); Layout.fillWidth: true; horizontalAlignment: Text.AlignHCenter; wrapMode: Text.Wrap }
                 PC3.Label {
                     Layout.fillWidth: true; horizontalAlignment: Text.AlignHCenter; wrapMode: Text.Wrap
-                    text: root.pending ? root.tr("Showing to ", "Сейчас идёт показ на: ") + root.pending.others.map(o => o.name).join(", ")
-                                           + root.tr(". Stop it first, or show to both?", ". Остановить его перед новым или показывать на оба?") : ""
+                    text: root.pending ? root.tr("Showing to ", "Сейчас идёт показ на: ", "Зараз показ іде на: ") + root.pending.others.map(o => o.name).join(", ")
+                                           + root.tr(". Stop it first, or show to both?", ". Остановить его перед новым или показывать на оба?", ". Зупинити його перед новим чи показувати на обох?") : ""
                 }
-                PC3.Button { Layout.fillWidth: true; highlighted: true; text: root.tr("Stop it and start", "Остановить и начать"); icon.name: "media-playback-stop"; onClicked: root.confirmPending(true) }
-                PC3.Button { Layout.fillWidth: true; text: root.tr("Show to both", "Показывать на оба"); onClicked: root.confirmPending(false) }
-                PC3.Button { Layout.fillWidth: true; flat: true; text: root.tr("Cancel", "Отмена"); onClicked: root.pending = null }
+                PC3.Button { Layout.fillWidth: true; highlighted: true; text: root.tr("Stop it and start", "Остановить и начать", "Зупинити й почати"); icon.name: "media-playback-stop"; onClicked: root.confirmPending(true) }
+                PC3.Button { Layout.fillWidth: true; text: root.tr("Show to both", "Показывать на оба", "Показувати на обох"); onClicked: root.confirmPending(false) }
+                PC3.Button { Layout.fillWidth: true; flat: true; text: root.tr("Cancel", "Отмена", "Скасувати"); onClicked: root.pending = null }
             }
         }
 
@@ -217,12 +218,13 @@ PlasmoidItem {
                 Kirigami.Icon { source: "dialog-password"; Layout.alignment: Qt.AlignHCenter; implicitWidth: Kirigami.Units.iconSizes.huge; implicitHeight: implicitWidth }
                 Kirigami.Heading {
                     level: 3; Layout.fillWidth: true; horizontalAlignment: Text.AlignHCenter; wrapMode: Text.Wrap
-                    text: root.pairing ? root.tr("Pair with ", "Сопряжение с ") + root.pairing.name : ""
+                    text: root.pairing ? root.tr("Pair with ", "Сопряжение с ", "Сполучення з ") + root.pairing.name : ""
                 }
                 PC3.Label {
                     Layout.fillWidth: true; horizontalAlignment: Text.AlignHCenter; wrapMode: Text.Wrap
                     text: root.tr("The first time, the TV shows a six-digit code. Type it here; later shows need nothing.",
-                                  "В первый раз телевизор показывает шестизначный код. Введите его здесь, дальше ничего не понадобится.")
+                                  "В первый раз телевизор показывает шестизначный код. Введите его здесь, дальше ничего не понадобится.",
+                                  "Першого разу телевізор показує шестизначний код. Введіть його тут, далі нічого не знадобиться.")
                 }
                 PC3.TextField {
                     id: codeField
@@ -249,10 +251,10 @@ PlasmoidItem {
                 PC3.Button {
                     Layout.fillWidth: true; highlighted: true; icon.name: "network-connect"
                     enabled: !root.pairBusy && codeField.text.replace(/[^0-9]/g, "").length === 6
-                    text: root.pairBusy ? root.tr("Pairing…", "Подключаем…") : root.tr("Pair", "Подключить")
+                    text: root.pairBusy ? root.tr("Pairing…", "Подключаем…", "Підключаю…") : root.tr("Pair", "Подключить", "Підключити")
                     onClicked: root.pair(codeField.text)
                 }
-                PC3.Button { Layout.fillWidth: true; flat: true; text: root.tr("Cancel", "Отмена"); onClicked: root.pairing = null }
+                PC3.Button { Layout.fillWidth: true; flat: true; text: root.tr("Cancel", "Отмена", "Скасувати"); onClicked: root.pairing = null }
             }
         }
 
@@ -287,7 +289,7 @@ PlasmoidItem {
                             Layout.fillWidth: true
                             Kirigami.Heading { level: 4; text: modelData.name; Layout.fillWidth: true; elide: Text.ElideRight }
                             PC3.Label {
-                                text: modelData.mirroring ? root.tr("showing now", "идёт показ") : root.tr("ready", "готов")
+                                text: modelData.mirroring ? root.tr("showing now", "идёт показ", "іде показ") : root.tr("ready", "готов", "готовий")
                                 color: modelData.mirroring ? "#ffb547" : Kirigami.Theme.positiveTextColor
                                 font.bold: modelData.mirroring
                             }
@@ -295,13 +297,13 @@ PlasmoidItem {
                         PC3.Button {
                             visible: !modelData.mirroring
                             highlighted: true
-                            text: root.tr("Show screen", "Показать экран")
+                            text: root.tr("Show screen", "Показать экран", "Показати екран")
                             icon.name: "media-playback-start"
                             onClicked: root.begin(modelData.id, "fast")
                         }
                         PC3.Button {
                             visible: modelData.mirroring
-                            text: root.tr("Stop", "Остановить")
+                            text: root.tr("Stop", "Остановить", "Зупинити")
                             icon.name: "media-playback-stop"
                             onClicked: root.act(modelData.id, "stop")
                         }
@@ -310,9 +312,9 @@ PlasmoidItem {
                     Flow {
                         Layout.fillWidth: true
                         spacing: Kirigami.Units.smallSpacing
-                        PC3.Button { flat: true; text: root.tr("Pick a screen", "Выбрать экран"); icon.name: "monitor"; onClicked: root.begin(modelData.id, "monitor") }
-                        PC3.Button { flat: true; text: root.tr("One window", "Одно окно"); icon.name: "window"; onClicked: root.begin(modelData.id, "window") }
-                        PC3.Button { flat: true; text: root.tr("Second screen", "Второй экран"); icon.name: "video-display-add"; onClicked: root.begin(modelData.id, "virtual") }
+                        PC3.Button { flat: true; text: root.tr("Pick a screen", "Выбрать экран", "Вибрати екран"); icon.name: "monitor"; onClicked: root.begin(modelData.id, "monitor") }
+                        PC3.Button { flat: true; text: root.tr("One window", "Одно окно", "Одне вікно"); icon.name: "window"; onClicked: root.begin(modelData.id, "window") }
+                        PC3.Button { flat: true; text: root.tr("Second screen", "Второй экран", "Другий екран"); icon.name: "video-display-add"; onClicked: root.begin(modelData.id, "virtual") }
                     }
                 }
             }
@@ -322,15 +324,17 @@ PlasmoidItem {
                 width: parent.width - Kirigami.Units.gridUnit * 2
                 visible: list.count === 0
                 iconName: root.notInstalled ? "download" : root.error !== "" ? "dialog-error" : "network-wireless"
-                text: root.notInstalled ? root.tr("Luch is not installed", "Луч не установлен")
-                    : root.error !== "" ? root.tr("Luch is not running", "Луч не запущен")
-                                        : root.tr("No receivers found", "Приёмники не найдены")
+                text: root.notInstalled ? root.tr("Luch is not installed", "Луч не установлен", "Luch не встановлено")
+                    : root.error !== "" ? root.tr("Luch is not running", "Луч не запущен", "Luch не запущено")
+                                        : root.tr("No receivers found", "Приёмники не найдены", "Приймачів не знайдено")
                 explanation: root.notInstalled
                     ? root.tr("The widget needs Luch on this computer. The install opens in a terminal and asks for the password once.",
-                              "Виджету нужен Луч на этом компьютере. Установка откроется в терминале и один раз спросит пароль.")
+                              "Виджету нужен Луч на этом компьютере. Установка откроется в терминале и один раз спросит пароль.",
+                              "Віджету потрібен Luch на цьому комп’ютері. Встановлення відкриється в терміналі й один раз запитає пароль.")
                     : root.error !== "" ? root.error
                     : root.tr("Open the Luch app on the TV, projector or phone in the same network.",
-                              "Откройте приложение Луч на ТВ, проекторе или телефоне в той же сети.")
+                              "Откройте приложение Луч на ТВ, проекторе или телефоне в той же сети.",
+                              "Відкрийте застосунок Luch на ТБ, проєкторі чи телефоні в тій самій мережі.")
                 helpfulAction: root.notInstalled
                     ? installAction
                     : root.error !== "" ? startAction : null
@@ -338,13 +342,13 @@ PlasmoidItem {
                     id: installAction
                     icon.name: "download"
                     enabled: !root.installing
-                    text: root.installing ? root.tr("Installing…", "Устанавливаем…") : root.tr("Install Luch", "Установить Луч")
+                    text: root.installing ? root.tr("Installing…", "Устанавливаем…", "Встановлюю…") : root.tr("Install Luch", "Установить Луч", "Встановити Luch")
                     onTriggered: root.install()
                 }
                 Kirigami.Action {
                     id: startAction
                     icon.name: "media-playback-start"
-                    text: root.tr("Start Luch", "Запустить Луч")
+                    text: root.tr("Start Luch", "Запустить Луч", "Запустити Luch")
                     onTriggered: root.startDaemon()
                 }
             }

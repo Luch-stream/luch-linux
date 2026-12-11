@@ -205,8 +205,8 @@ pub fn not_shown_text(lang: &str) -> &'static str {
              Чтобы открывалось без этого: на ТВ Луч → Настройки → «Открывать показ самому»."
         }
         "uk" => {
-            "ТВ не відкрив плеєр. Відкрийте Luch на ТВ: показ відкриється сам (чекає хвилину). \
-             Щоб відкривалося без цього: на ТВ Luch → Налаштування → «Відкривати показ самому»."
+            "ТБ не відкрив плеєр. Відкрийте Luch на ТБ: показ відкриється сам (чекає хвилину). \
+             Щоб відкривалося без цього: на ТБ Luch → Налаштування → «Відкривати показ самому»."
         }
         _ => {
             "The TV did not open the player. Open Luch on the TV and the show opens (it waits a minute). \
@@ -219,7 +219,7 @@ pub fn not_shown_text(lang: &str) -> &'static str {
 pub fn nobody_opened_text(lang: &str) -> &'static str {
     match lang {
         "ru" => "Никто не открыл показ на ТВ",
-        "uk" => "Ніхто не відкрив показ на ТВ",
+        "uk" => "Ніхто не відкрив показ на ТБ",
         _ => "Nobody opened the show on the TV",
     }
 }
@@ -444,8 +444,8 @@ mod tests {
         );
         assert_eq!(
             not_shown_text("uk"),
-            "ТВ не відкрив плеєр. Відкрийте Luch на ТВ: показ відкриється сам (чекає хвилину). \
-             Щоб відкривалося без цього: на ТВ Luch → Налаштування → «Відкривати показ самому»."
+            "ТБ не відкрив плеєр. Відкрийте Luch на ТБ: показ відкриється сам (чекає хвилину). \
+             Щоб відкривалося без цього: на ТБ Luch → Налаштування → «Відкривати показ самому»."
         );
         assert_eq!(
             not_shown_text("en"),
@@ -453,7 +453,7 @@ mod tests {
              To have it open by itself: Luch's settings on the TV, \"Open shows by itself\"."
         );
         assert_eq!(nobody_opened_text("ru"), "Никто не открыл показ на ТВ");
-        assert_eq!(nobody_opened_text("uk"), "Ніхто не відкрив показ на ТВ");
+        assert_eq!(nobody_opened_text("uk"), "Ніхто не відкрив показ на ТБ");
         assert_eq!(nobody_opened_text("en"), "Nobody opened the show on the TV");
     }
 }

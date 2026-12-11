@@ -519,9 +519,11 @@ async function castFromTab(tabId, frameId, frameUrl, req) {
     casts.delete(receiver);
     // An older Luch receiver plays HLS and files only; a DASH-only site (VK Video, ok.ru, Dzen) is said as such.
     if (src.kind === "dash" && dash !== true && /media_failed|no source/i.test(e.message)) {
-      throw new Error(/^ru/i.test((req.page && req.page.lang) || "")
-        ? "Сайт отдаёт видео в DASH, а Luch на этом ТВ его не играет: обновите его"
-        : "This site streams in DASH, which Luch on this TV does not play: update it");
+      throw new Error({
+        en: "This site streams in DASH, which Luch on this TV does not play: update it",
+        ru: "Сайт отдаёт видео в DASH, а Luch на этом ТВ его не играет: обновите его",
+        uk: "Сайт віддає відео в DASH, а Luch на цьому ТБ його не відтворює: оновіть його",
+      }[LuchCore.langOf(req.page && req.page.lang)]);
     }
     throw e;
   }

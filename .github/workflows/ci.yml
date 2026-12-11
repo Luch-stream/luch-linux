@@ -174,7 +174,7 @@ jobs:
           mkdir -p "$name/bin" "$name/gnome-extension" "$name/assets"
           cp target/release/{luchd,luchctl,luch-kms,luch-recv,luch-gui} "$name/bin/"
           strip "$name"/bin/*
-          cp -r contrib docs install.sh README.md README.ru.md LICENSE "$name/"
+          cp -r contrib docs install.sh README.md README.ru.md README.uk.md LICENSE "$name/"
           cp -r browser-extension "$name/"
           cp -r gnome-extension/luch@toxblh.github.io "$name/gnome-extension/"
           # The KDE widget's files: install.sh keeps them for the window to install (share/luch/integrations).

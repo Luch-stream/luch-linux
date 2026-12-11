@@ -1,6 +1,6 @@
 # D-Bus API — `dev.luch.Luch1`
 
-[English version](dbus.md)
+[English version](dbus.md) · [Українська версія](dbus.uk.md)
 
 `luchd` занимает имя **`dev.luch.Luch1`** на **сессионной шине** и обслуживает один объект
 **`/dev/luch/Luch1`** с интерфейсом **`dev.luch.Luch1`**. Всё, что делают `luchctl`, расширение
