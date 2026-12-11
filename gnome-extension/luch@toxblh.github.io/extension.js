@@ -17,7 +17,7 @@ import VirtualCursor from './cursor.js';
 import QuietAsker from './quiet.js';
 import Reporter from './report.js';
 import {plainProblem} from './plain.js';
-import {codeRule, cleanCode} from './code.js';
+import {codeRule, cleanCode, codeProblem} from './code.js';
 import * as Group from './group.js';
 import {chooseGroup} from './groupDialog.js';
 import * as Receive from './receive.js';
@@ -148,6 +148,8 @@ const T = RU ? {
     codeHint: 'Введите цифры, которые сейчас показывает ТВ. Это нужно только в первый раз.',
     codeDigits: n => `Цифр: ${n}`,
     codeFromTv: 'Код с экрана ТВ',
+    codeRange: (a, b) => `Нужно от ${a} до ${b} цифр`,
+    codeOnlyDigits: 'Только цифры',
     pair: 'Подключить',
     cancel: 'Отмена',
     paired: name => `${name}: подключено, код больше не понадобится`,
@@ -246,6 +248,8 @@ const T = RU ? {
     codeHint: 'Type the digits the TV shows now. This is needed only the first time.',
     codeDigits: n => `${n} digits`,
     codeFromTv: 'Code from the TV',
+    codeRange: (a, b) => `${a} to ${b} digits`,
+    codeOnlyDigits: 'Digits only',
     pair: 'Connect',
     cancel: 'Cancel',
     paired: name => `${name}: connected, no code next time`,
@@ -377,7 +381,11 @@ function askCode(name, state, opened = () => {}) {
     box.add_child(new St.Label({text: T.codeHint}));
     const entry = new St.Entry({can_focus: true, hint_text: rule.hint, style: 'font-size: 1.6em;'});
     box.add_child(entry);
+    // Why what was typed cannot be sent, under the field until it is put right.
+    const problem = new St.Label({text: '', visible: false, style: 'color: #e01b24;'});
+    box.add_child(problem);
     dialog.contentLayout.add_child(box);
+    entry.clutter_text.connect('text-changed', () => problem.hide());
     return new Promise(resolve => {
         let answered = false;
         const done = value => {
@@ -390,8 +398,12 @@ function askCode(name, state, opened = () => {}) {
         // A code that cannot be the TV's (too short, too long, not digits) stays in the field to be put right.
         const send = () => {
             const code = cleanCode(entry.get_text(), rule);
-            if (code !== null)
+            if (code !== null) {
                 done(code);
+                return;
+            }
+            problem.text = codeProblem(entry.get_text(), rule, T);
+            problem.show();
         };
         entry.clutter_text.connect('activate', send);
         dialog.connect('closed', () => done(null));

@@ -20,3 +20,12 @@ export function cleanCode(text, rule) {
     const digits = String(text ?? '').replace(/[\s-]/g, '');
     return /^[0-9]+$/.test(digits) && digits.length >= rule.min && digits.length <= rule.max ? digits : null;
 }
+
+/** Why what was typed cannot be the code, in `T`'s words ("4 to 8 digits", "Digits only"), or null when it can. */
+export function codeProblem(text, rule, T) {
+    if (cleanCode(text, rule) !== null)
+        return null;
+    if (!/^[0-9]*$/.test(String(text ?? '').replace(/[\s-]/g, '')))
+        return T.codeOnlyDigits;
+    return rule.min === rule.max ? T.codeDigits(rule.min) : T.codeRange(rule.min, rule.max);
+}
