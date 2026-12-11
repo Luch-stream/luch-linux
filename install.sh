@@ -41,7 +41,7 @@ done
 
 case "${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}" in ru*) LANG_UI=ru ;; uk*) LANG_UI=uk ;; *) LANG_UI=en ;; esac
 # t "English" "Русский" "Українська": the line in the desktop's language.
-t() { case $LANG_UI in ru) printf '%s\n' "$2" ;; uk) printf '%s\n' "$3" ;; *) printf '%s\n' "$1" ;; esac; }
+t() { case $LANG_UI in ru) printf '%s\n' "$2" ;; uk) printf '%s\n' "${3:-$1}" ;; *) printf '%s\n' "$1" ;; esac; }
 die() { printf '%s\n' "$*" >&2; exit 1; }
 have() { command -v "$1" >/dev/null 2>&1; }
 
