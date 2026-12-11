@@ -192,6 +192,8 @@ pub enum Event {
     Moved(String),
     StopFailed(String, String),
     PairingChanged(String, Step),
+    /// How many digits a TV's code likely has (`hint_digits` of its pairing state), for the field's hint alone.
+    CodeHint(String, Option<usize>),
     /// `Pair` has answered.
     Paired(String, Result<(), String>),
     /// `Connect` has answered.

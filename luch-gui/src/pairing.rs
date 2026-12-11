@@ -27,6 +27,27 @@ impl Step {
     }
 }
 
+/// How many digits the code `id`'s TV shows may have: a Luch receiver's six; an AirPlay TV's as many as the TV makes
+/// it (4 on an Apple TV or an LG, more on others: luchd's airplay::CODE_DIGITS); a Miracast sink's PIN eight.
+pub fn code_digits(id: &str) -> std::ops::RangeInclusive<usize> {
+    match id.split_once(':').map(|(kind, _)| kind) {
+        Some("airplay") => 4..=8,
+        Some("miracast") => 8..=8,
+        _ => 6..=6,
+    }
+}
+
+/// How many digits a TV's code likely has, from its pairing state (`hint_digits`): a hint for the field, never a limit.
+pub fn hint(json: &str) -> Option<usize> {
+    let v: serde_json::Value = serde_json::from_str(json).ok()?;
+    v["hint_digits"].as_u64().map(|n| n as usize)
+}
+
+/// A TV reached by AirPlay: it has no Connect; it shows a new code when the show is asked for again.
+pub fn airplay(id: &str) -> bool {
+    id.starts_with("airplay:")
+}
+
 /// luchd refuses a call to a receiver it has not paired with yet: "… asks for pairing … (`luchctl pair <id>`)".
 /// Returns the id to pair with and whether the receiver waits to be allowed first.
 pub fn refusal(message: &str) -> Option<(String, Step)> {
@@ -46,6 +67,28 @@ pub fn refusal(message: &str) -> Option<(String, Step)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_hint_is_read_from_the_state() {
+        assert_eq!(
+            hint(
+                r#"{"step":"code","way":"airplay","min_digits":4,"max_digits":8,"hint_digits":4}"#
+            ),
+            Some(4)
+        );
+        assert_eq!(
+            hint(r#"{"step":"code","way":"airplay","min_digits":4,"max_digits":8}"#),
+            None
+        );
+        assert_eq!(hint(r#"{"step":"code","digits":6}"#), None);
+    }
+
+    #[test]
+    fn codes_are_as_long_as_the_tv_makes_them() {
+        assert_eq!(code_digits("0b6f-tv"), 6..=6);
+        assert_eq!(code_digits("airplay:a0b1c2d3e4f5"), 4..=8);
+        assert_eq!(code_digits("miracast:3c-55"), 8..=8);
+    }
 
     #[test]
     fn the_steps_luchd_names() {

@@ -846,7 +846,8 @@ impl Luch {
         }
     }
 
-    /// The code shown on a receiver that asked for pairing (see Connect), as typed: six digits, spaces allowed.
+    /// The code shown on a receiver that asked for pairing (see Connect), as typed: six digits, spaces allowed; an
+    /// AirPlay TV's code as many digits as it shows (4 to 8), or its password.
     /// Both sides then pin each other's certificate; returns the welcome. A wrong code ends this pairing: connect
     /// again for a new code.
     async fn pair(
@@ -902,7 +903,8 @@ impl Luch {
     }
 
     /// Where pairing with a receiver stands, as JSON: `step` "none", "allow" (waiting for the TV's allow), "code"
-    /// (a code is on the TV: Pair), "paired" or "failed" (with `reason` in words), and `name`, `digits`.
+    /// (a code is on the TV: Pair), "paired" or "failed" (with `reason` in words), and `name`, `digits`; an AirPlay
+    /// TV's "code" has `min_digits` and `max_digits` instead (its code is as long as the TV makes it), and "password".
     async fn pairing(&self, id: String) -> String {
         self.st
             .lock()
@@ -6655,15 +6657,23 @@ fn airplay_delay() -> Duration {
 async fn airplay_refusal(
     st: &Shared,
     conn: &Connection,
-    id: &str,
-    name: &str,
+    d: &tv::Device,
     e: airplay::session::Fail,
 ) -> fdo::Error {
+    let (id, name) = (d.id.as_str(), d.name.as_str());
     use airplay::session::Fail;
-    let ask = |step: &str| json!({"step": step, "name": name, "digits": 4});
+    // The code is as long as the TV makes it (4 digits on an Apple TV or an LG): a range, not `digits`, for the
+    // front-ends' fields; a password is any text.
+    let ask = |step: &str| json!({"step": step, "name": name, "way": "airplay"});
     match e {
         Fail::Code(p) => {
-            let state = ask("code");
+            let mut state = ask("code");
+            state["min_digits"] = json!(airplay::CODE_DIGITS.start());
+            state["max_digits"] = json!(airplay::CODE_DIGITS.end());
+            // How many it likely has, for the field's hint alone (4 on an Apple TV or another maker's AirPlay TV).
+            if let Some(n) = airplay_hint(d) {
+                state["hint_digits"] = json!(n);
+            }
             {
                 let mut s = st.lock().await;
                 s.airplay_codes.insert(id.to_string(), *p);
@@ -6691,6 +6701,18 @@ async fn airplay_refusal(
         }
         Fail::Other(e) => fdo::Error::Failed(format!("{name}: {e}")),
     }
+}
+
+/// How many digits `d`'s code likely has (airplay::code_hint): from its model and whether it is another maker's TV.
+fn airplay_hint(d: &tv::Device) -> Option<usize> {
+    let tv::Control::AirPlay(info) = &d.control else {
+        return None;
+    };
+    let third = [&info.ap2, &info.raop]
+        .into_iter()
+        .flatten()
+        .any(|a| airplay::third_party(a.features));
+    airplay::code_hint(&d.model, "", third)
 }
 
 /// Opens an AirPlay session to `d` (pairing as kept, or as it asks: a code or a password is told as pairing), its
@@ -6737,7 +6759,7 @@ async fn open_airplay(
             }
             Err(e) => {
                 eprintln!("[luchd] {}: AirPlay refused: {e}", d.name);
-                return Err(airplay_refusal(st, conn, &id, &d.name, e).await);
+                return Err(airplay_refusal(st, conn, d, e).await);
             }
         }
     }
@@ -6916,7 +6938,7 @@ async fn airplay_link(
             }
             Err(e) => {
                 eprintln!("[luchd] {}: AirPlay refused: {e}", d.name);
-                return Err(airplay_refusal(st, conn, &d.id, &d.name, e).await);
+                return Err(airplay_refusal(st, conn, d, e).await);
             }
         }
     }
@@ -7066,7 +7088,7 @@ async fn start_airplay_screen(
             Ok(s) => Ok(s),
             Err(e) => {
                 eprintln!("[luchd] {}: AirPlay mirroring refused: {e}", d.name);
-                return Err(airplay_refusal(st, conn, &id, &d.name, e).await);
+                return Err(airplay_refusal(st, conn, &d, e).await);
             }
         }
     };
@@ -7517,6 +7539,13 @@ async fn airplay_pair(
             "type the code, or the password".into(),
         ));
     }
+    // The code the TV shows goes on as its digits alone (as many as the TV makes it); one that cannot be it is
+    // refused here and the TV's code stays pending, for the right one. A password goes as typed.
+    let digits = if st.lock().await.airplay_codes.contains_key(&d.id) {
+        Some(airplay::clean_code(code).map_err(fdo::Error::InvalidArgs)?)
+    } else {
+        None
+    };
     let tv::Control::AirPlay(info) = &d.control else {
         return Err(fdo::Error::Failed(format!(
             "{} is no AirPlay device",
@@ -7528,9 +7557,12 @@ async fn airplay_pair(
     let dir = config_dir().map_err(|e| fdo::Error::Failed(e.to_string()))?;
     let pending = st.lock().await.airplay_codes.remove(&d.id);
     let done = match (pending, target.proto) {
-        (Some(p), _) => p.finish(code).await.and_then(|pairing| {
-            airplay::save_pairing(&dir, &d.id, &d.name, &pairing).map_err(|e| e.to_string())
-        }),
+        (Some(p), _) => p
+            .finish(digits.as_deref().unwrap_or(code))
+            .await
+            .and_then(|pairing| {
+                airplay::save_pairing(&dir, &d.id, &d.name, &pairing).map_err(|e| e.to_string())
+            }),
         (None, airplay::session::Proto::AirPlay2) => {
             airplay::session::pair_with_password(&target, code)
                 .await

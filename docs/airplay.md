@@ -108,7 +108,8 @@ The same RTSP, with more around it (OwnTone `airplay.c`, pyatv `airplayv2.py`):
 2. **Pairing**, the HomeKit way (TLV8 bodies on `/pair-setup` and `/pair-verify`, header `X-Apple-HKP`):
    - *transient* (flag 0x10 in M1, the fixed code 3939, M1-M4 only): nothing kept, the SRP key is the session's
      secret. What an iPhone does with a speaker that lets anyone on the network play.
-   - with a *code*: `POST /pair-pin-start` makes the device show 4 digits (Apple TV), then M1-M6 with the code:
+   - with a *code*: `POST /pair-pin-start` makes the device show a code (4 digits on an Apple TV and on LG, Samsung,
+     Sony, Vizio and Roku TVs; nothing says how many: 4 to 8 are taken, GlitchTip 196), then M1-M6 with the code:
      both sides swap long-term Ed25519 keys, signed, inside ChaCha20-Poly1305 with keys from HKDF-SHA512 of the SRP
      key. Each later session runs *pair-verify*: an X25519 exchange signed with those keys.
    - with a *password* (statusFlags 0x80; a Mac with "Require password"): the same M1-M6, the password as the code.

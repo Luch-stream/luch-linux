@@ -97,9 +97,15 @@ is nothing to connect to first. A TV that speaks DLNA or Cast and AirPlay is one
 on it goes over AirPlay. A device of its Home's people only (`acl` 1) answers `AccessDenied` saying to allow everyone
 on the same network.
 
-A device that asks for a code (an Apple TV shows 4 digits) or its password answers `Mirror` with `AccessDenied`
+A device that asks for a code or its password answers `Mirror` with `AccessDenied`
 ("... asks for pairing: type the code it shows (`luchctl pair <id>`)", "... asks for its AirPlay password: ...") and
-`PairChanged` (`step` `code` or `password`); `Pair(id, code)` with the code or the password pairs, the pairing is kept
+`PairChanged` (`step` `code` or `password`, `way` `airplay`). The code is as long as the TV makes it: nothing in
+AirPlay says it (it is SRP's password); an Apple TV and the AirPlay 2 TVs of LG, Samsung, Sony, Vizio and Roku show 4
+digits. So `code` has `min_digits` 4 and `max_digits` 8, and `hint_digits` 4 where the TV is known to show 4 (its model
+AppleTV..., or another maker's TV by its feature bits): a hint for the field, never a limit; front-ends send it on OK
+or Enter only, never by themselves at some length. `Pair(id, code)` takes the code's digits (spaces and dashes between
+them dropped; fewer than 4 or more than 8, or anything but digits, is `InvalidArgs` and the TV's code stays pending) or
+the password as typed; it pairs, the pairing is kept
 in `~/.config/luch/airplay.json`, and the next `Mirror` needs nothing. A device that refuses this computer (a Mac whose
 "Allow AirPlay for" is "Current User") is told with the setting to change; a busy one with `Failed`.
 Its `Stats`: `sender` (`fps`: packets a second, `mbps`) and `airplay`: `proto` (`airplay2` or `raop`), `pairing`
@@ -320,7 +326,8 @@ For a Miracast sink (`Pairing` says `"digits": 8`) it is the PIN on the sink's s
 ### `Pairing(s id) → s`
 
 Where pairing stands, as JSON: `step` `none`, `allow` (the TV asks its person first), `code` (call `Pair`), `paired`
-or `failed` (with `reason` in words); `name`, `digits`.
+or `failed` (with `reason` in words); `name`, `digits`. An AirPlay TV's `code` has `min_digits`, `max_digits` and maybe
+`hint_digits` instead of `digits` (above), and it may ask `password`.
 
 ### `Paired() → s`, `Forget(s id)`
 

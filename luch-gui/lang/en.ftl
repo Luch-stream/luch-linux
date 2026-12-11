@@ -200,9 +200,12 @@ report-not-sent = These did not go: { $files }. Send them if we ask.
 pair-title = Code on the screen
 pair-allow = On { $name }, allow this computer to connect.
 pair-text = { $name } shows six digits. This is needed only the first time.
+pair-text-tv = Type the code on the TV: { $name } shows it now. This is needed only the first time.
 pair-wrong = That did not work. { $name } shows a new code.
 pair-failed = Could not connect to { $name }.
 code = Code
+code-digits = { $n } digits
+code-tv = Code from the TV
 connect = Connect
 connecting = Connecting…
 

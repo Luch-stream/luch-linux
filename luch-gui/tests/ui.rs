@@ -4,7 +4,10 @@
 use std::time::Instant;
 
 use eframe::egui::{accesskit::Role, Ui};
-use egui_kittest::{kittest::Queryable, Harness};
+use egui_kittest::{
+    kittest::{NodeT, Queryable},
+    Harness,
+};
 use luch_gui::{
     desktop::Desktop,
     direct::{Offers, Status},
@@ -236,6 +239,103 @@ fn the_code_goes_to_luchd() {
             code: "123456".into()
         }]
     );
+}
+
+/// An AirPlay TV's code is as long as the TV makes it: an LG's 4 digits (GlitchTip 196) and 6 both go to luchd, and
+/// the window says "the code on the TV", no number of digits.
+#[test]
+fn an_airplay_code_of_four_or_six_digits_goes_to_luchd() {
+    for typed in ["12 34", "123-456"] {
+        let mut m = model();
+        m.start(request("airplay:a0b1c2d3e4f5", "fast"));
+        let refused =
+            "LG TV asks for pairing: type the code it shows (`luchctl pair airplay:a0b1c2d3e4f5`)";
+        m.apply(
+            Event::Mirrored("airplay:a0b1c2d3e4f5".into(), Err(refused.into())),
+            Instant::now(),
+        );
+        let mut h = window(m, "en");
+        assert!(h.query_by_label_contains("six digits").is_none());
+        h.get_by_label_contains("Type the code on the TV");
+        let field = h.get_by_role(Role::TextInput);
+        field.focus();
+        h.run_steps(2);
+        h.get_by_role(Role::TextInput).type_text(typed);
+        h.run_steps(3);
+        // Never sent by itself at some length: a TV locks out after wrong tries (GlitchTip 179).
+        assert!(h.state().sent.is_empty(), "{typed}: sent before Connect");
+        press(&mut h, "Connect");
+        assert_eq!(
+            h.state().sent,
+            [Command::Pair {
+                id: "airplay:a0b1c2d3e4f5".into(),
+                code: typed.replace([' ', '-'], ""),
+            }],
+            "{typed}"
+        );
+    }
+}
+
+/// The field hints at 4 digits where luchd knows the TV shows 4 (an LG, an Apple TV), else at "the code from the TV";
+/// 3 digits are not sent, nor more than 8 typed.
+#[test]
+fn an_airplay_code_field_hints_and_keeps_to_four_to_eight() {
+    for (hint, says) in [(Some(4), "4 digits"), (None, "Code from the TV")] {
+        let mut m = model();
+        let id = "airplay:a0b1c2d3e4f5";
+        m.apply(Event::CodeHint(id.into(), hint), Instant::now());
+        m.start(request(id, "fast"));
+        let refused =
+            format!("LG TV asks for pairing: type the code it shows (`luchctl pair {id}`)");
+        m.apply(Event::Mirrored(id.into(), Err(refused)), Instant::now());
+        let mut h = window(m, "en");
+        assert_eq!(
+            h.get_by_role(Role::TextInput)
+                .accesskit_node()
+                .placeholder(),
+            Some(says)
+        );
+        let field = h.get_by_role(Role::TextInput);
+        field.focus();
+        h.run_steps(2);
+        h.get_by_role(Role::TextInput).type_text("123");
+        h.run_steps(3);
+        press(&mut h, "Connect");
+        assert!(h.state().sent.is_empty(), "3 digits sent");
+        h.get_by_role(Role::TextInput).focus();
+        h.run_steps(2);
+        h.get_by_role(Role::TextInput).type_text("4567890");
+        h.run_steps(3);
+        press(&mut h, "Connect");
+        assert_eq!(
+            h.state().sent,
+            [Command::Pair {
+                id: id.into(),
+                code: "12345678".into(),
+            }]
+        );
+    }
+}
+
+/// A Luch receiver's code stays six digits: four are not enough to send.
+#[test]
+fn a_luch_code_of_four_digits_is_not_sent() {
+    let mut m = model();
+    m.start(request("a", "fast"));
+    let refused = "TV asks for pairing: enter the code it shows (`luchctl pair a`)";
+    m.apply(
+        Event::Mirrored("a".into(), Err(refused.into())),
+        Instant::now(),
+    );
+    let mut h = window(m, "en");
+    h.get_by_label_contains("six digits");
+    let field = h.get_by_role(Role::TextInput);
+    field.focus();
+    h.run_steps(2);
+    h.get_by_role(Role::TextInput).type_text("1234");
+    h.run_steps(3);
+    press(&mut h, "Connect");
+    assert!(h.state().sent.is_empty());
 }
 
 #[test]

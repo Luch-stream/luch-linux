@@ -53,6 +53,8 @@ pub struct Model {
     pub receivers: Vec<Receiver>,
     /// The code luchd waits for, if any.
     pub pairing: Option<Pairing>,
+    /// How many digits a TV's code likely has, as luchd said (an Apple TV's or an LG's 4): the field's hint.
+    pub code_hints: HashMap<String, usize>,
     shows: HashMap<String, Show>,
     casts: HashMap<String, Casting>,
     pub volumes: HashMap<String, Volume>,
@@ -115,6 +117,14 @@ impl Model {
     pub fn apply(&mut self, event: Event, now: Instant) -> Vec<Command> {
         match event {
             Event::PairingChanged(id, step) => return self.pairing_changed(&id, step),
+            Event::CodeHint(id, hint) => match hint {
+                Some(n) => {
+                    self.code_hints.insert(id, n);
+                }
+                None => {
+                    self.code_hints.remove(&id);
+                }
+            },
             Event::Paired(id, answer) => return self.code_answered(&id, answer),
             Event::Connected(id, answer) => return self.connect_answered(&id, answer),
             Event::Cast(id, answer) => return self.cast_answered(&id, answer),
