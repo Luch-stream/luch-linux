@@ -15,17 +15,49 @@ DIST=${DIST:-/dist}
 U=grandma
 ARCH=$(uname -m)
 say() { printf '\n=== %s\n' "$*"; }
+# A step that takes too long fails with its name, instead of the job sitting there until CI kills it: ALT's main
+# mirror once served ~25 KB/s for hours (2026-12-11), and the job took two hours instead of two minutes.
+fail() { printf '::error::%s\n' "$*" >&2; exit 1; }
+limit() { # seconds what command...: runs it with no input (a question gets no answer instead of waiting)
+    l_s=$1 l_what=$2; shift 2
+    timeout "$l_s" "$@" </dev/null && return 0
+    l_code=$?
+    [ "$l_code" = 124 ] && fail "$l_what took over $l_s s (a slow mirror?)"
+    fail "$l_what failed ($l_code)"
+}
+# ALT: the image's mirror (ftp.altlinux.org), else the next of the mirrors its sources.list.d lists, whichever
+# answers apt-get update in time; that mirror then serves every package, install.sh's too.
+alt_mirror() {
+    for m in http://ftp.altlinux.org/pub/distributions/ALTLinux http://mirror.yandex.ru/altlinux \
+        http://distrib-coffee.ipsl.jussieu.fr/pub/linux/altlinux http://mirror.cs.msu.ru/alt; do
+        sed -i -E "s|^(rpm \[alt\]) [^ ]+ |\1 $m |" /etc/apt/sources.list.d/alt.list
+        t0=$(date +%s)
+        if timeout 180 apt-get update -qq </dev/null; then
+            echo "ALT mirror: $m ($(($(date +%s) - t0)) s)"
+            return 0
+        fi
+        echo "::warning::ALT mirror $m: apt-get update failed or took over 180 s, trying the next"
+    done
+    fail "no ALT Sisyphus mirror answered apt-get update within 180 s"
+}
 
 say "tools for the test (not Luch's dependencies: install.sh brings those)"
 . /etc/os-release
 case $ID in
-    ubuntu | debian) apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq sudo curl python3 dbus binutils >/dev/null ;;
-    fedora) dnf install -y -q sudo curl python3 dbus-daemon binutils findutils util-linux shadow-utils >/dev/null ;;
+    ubuntu | debian)
+        limit 300 "apt-get update" apt-get update -qq -o Acquire::Retries=3
+        limit 600 "the test's tools" env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq -o Acquire::Retries=3 \
+            sudo curl python3 dbus binutils >/dev/null ;;
+    fedora) limit 600 "the test's tools" dnf install -y -q sudo curl python3 dbus-daemon binutils \
+        findutils util-linux shadow-utils >/dev/null ;;
     arch)
         grep -q '^DisableSandbox' /etc/pacman.conf || sed -i '/^\[options\]/a DisableSandbox' /etc/pacman.conf
-        pacman -Sy --noconfirm --needed sudo curl python dbus binutils >/dev/null ;;
+        limit 600 "the test's tools" pacman -Sy --noconfirm --needed sudo curl python dbus binutils >/dev/null ;;
     # dpkg as on ALT KDE, where install.sh once took ALT for Debian.
-    altlinux) apt-get update -qq && apt-get install -y -qq sudo su glibc-utils curl python3 dbus binutils shadow-utils dpkg >/dev/null ;;
+    altlinux)
+        alt_mirror
+        limit 600 "the test's tools" apt-get install -y -qq sudo su glibc-utils curl python3 dbus binutils shadow-utils \
+            dpkg >/dev/null ;;
     *) echo "unknown distribution $ID" >&2; exit 2 ;;
 esac
 id "$U" >/dev/null 2>&1 || useradd -m -s /bin/sh "$U"
@@ -45,7 +77,16 @@ mkdir -p "$WEB/$tag" && cp "$DIST/$name" "$DIST/$name.sha256" "$WEB/$tag/" && cp
 sleep 1
 
 say "the one line, as $U ($ID)"
-su - "$U" -c "curl -fsSL http://127.0.0.1:8000/install.sh | LUCH_TAG=$tag LUCH_RELEASE=http://127.0.0.1:8000/$tag sh -s -- --yes" 2>&1 | tee /tmp/install.log
+# Twenty minutes for what takes one or two: the system packages come from the distribution's mirror. Into a file, not
+# a pipe: timeout ends su, while install.sh's package manager may live on and would hold a pipe open.
+code=0
+timeout 1200 su - "$U" -c "curl -fsSL http://127.0.0.1:8000/install.sh | LUCH_TAG=$tag LUCH_RELEASE=http://127.0.0.1:8000/$tag sh -s -- --yes" </dev/null >/tmp/install.log 2>&1 || code=$?
+cat /tmp/install.log
+if [ "$code" = 124 ]; then
+    # The package manager's log, in the user's TMPDIR (ALT's is /tmp/.private/<user>).
+    find /tmp -name luch-packages.log -exec tail -n 20 {} \; 2>/dev/null
+    fail "the one line took over 20 minutes (a slow mirror?)"
+fi
 H=$(getent passwd "$U" | cut -d: -f6)
 for b in luchd luchctl luch-kms luch-recv luch-gui; do test -x "$H/.local/bin/$b" || { echo "missing $b"; exit 1; }; done
 if ldd "$H"/.local/bin/* | grep 'not found'; then echo "libraries missing"; exit 1; fi
@@ -83,10 +124,11 @@ echo "the desktops' parts are there to install, and none is installed"
 say "the window opens"
 # A virtual screen with software GL, only for the test.
 case $ID in
-    ubuntu | debian) DEBIAN_FRONTEND=noninteractive apt-get install -y -qq xvfb libgl1-mesa-dri >/dev/null ;;
-    fedora) dnf install -y -q xorg-x11-server-Xvfb mesa-dri-drivers >/dev/null ;;
-    arch) pacman -S --noconfirm --needed xorg-server-xvfb mesa >/dev/null ;;
-    altlinux) apt-get install -y -qq xorg-xvfb xorg-dri-swrast >/dev/null ;;
+    ubuntu | debian) limit 600 Xvfb env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq -o Acquire::Retries=3 \
+        xvfb libgl1-mesa-dri >/dev/null ;;
+    fedora) limit 600 Xvfb dnf install -y -q xorg-x11-server-Xvfb mesa-dri-drivers >/dev/null ;;
+    arch) limit 600 Xvfb pacman -S --noconfirm --needed xorg-server-xvfb mesa >/dev/null ;;
+    altlinux) limit 600 Xvfb apt-get install -y -qq xorg-xvfb xorg-dri-swrast >/dev/null ;;
 esac
 Xvfb :99 -ac -screen 0 1024x768x24 >/tmp/xvfb.log 2>&1 &
 xvfb=$!

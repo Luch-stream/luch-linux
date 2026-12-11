@@ -14,6 +14,9 @@ jobs:
   build:
     name: build (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
+    # Every job has a limit of its own, a few times what it takes: one stuck on a network or a question fails with
+    # its name instead of running for GitHub's six hours.
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -207,6 +210,7 @@ jobs:
     needs: build
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -228,6 +232,7 @@ jobs:
   # overflow checks the playout's arithmetic is tested with (its own code is optimised there too, Cargo.toml).
   recv-debug:
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - name: Build dependencies
@@ -244,11 +249,13 @@ jobs:
         run: cargo test --locked -p luch-recv --no-default-features --features testing
 
   # The one-line install on fresh distributions, as a user with sudo, then luchd updating itself to a newer fake
-  # release (contrib/tests/install-test.sh).
+  # release (contrib/tests/install-test.sh). Two minutes as a rule; the test limits each download itself and says
+  # which one was slow (ALT's main mirror served ~25 KB/s for hours on 2026-12-11: the test then takes another).
   install:
     needs: build
     name: install (${{ matrix.image }}, ${{ matrix.arch }})
     runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -264,12 +271,25 @@ jobs:
           name: luch-linux-${{ matrix.arch }}
           path: dist
       - name: Install on ${{ matrix.image }}, then update
+        timeout-minutes: 35
         run: docker run --rm -v "$PWD/dist:/dist:ro" -v "$PWD/contrib/tests:/t:ro" "${{ matrix.image }}" sh /t/install-test.sh
+
+  # install.sh goes on when the package manager asks a question, instead of waiting on it unseen
+  # (contrib/tests/install-question-test.sh).
+  install-sh:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: install.sh does not wait on the package manager
+        timeout-minutes: 5
+        run: docker run --rm -v "$PWD:/src:ro" ubuntu:24.04 sh /src/contrib/tests/install-question-test.sh
 
   # The Luch tile for Phosh (phosh-plugin/): its choices, the plugin loaded as Phosh loads it against a fake luchd, then
   # loaded by a real Phosh under phoc's headless backend. Debian trixie: a Phosh new enough for status pages.
   phosh-plugin:
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     container: debian:trixie
     steps:
       - uses: actions/checkout@v4
@@ -289,6 +309,7 @@ jobs:
   # the repository has their keys (browser-extension/store/README.md says which, and how to get them).
   browser-extension:
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     env:
       HAS_AMO: ${{ secrets.AMO_JWT_ISSUER != '' && secrets.AMO_JWT_SECRET != '' }}
       HAS_CWS: >-
