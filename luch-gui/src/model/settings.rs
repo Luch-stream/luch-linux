@@ -5,7 +5,8 @@ use crate::messages::{Command, Request, SenderSettings};
 
 impl Model {
     /// luchd appeared or went away; without it nothing the window knows holds.
-    pub(super) fn service_changed(&mut self, up: bool) {
+    pub(super) fn service_changed(&mut self, up: bool) -> Vec<Command> {
+        let start = std::mem::take(&mut self.start_when_down) && !up;
         if !up {
             *self = Model {
                 sizes: std::mem::take(&mut self.sizes),
@@ -15,6 +16,28 @@ impl Model {
         }
         self.service = Some(up);
         self.starting_service &= !up;
+        if start {
+            return self.start_service();
+        }
+        Vec::new()
+    }
+
+    /// The window was opened, or asked for again: Luch starts with it, where it does not run. Not when luchd goes
+    /// away while the window is there: it was stopped on purpose.
+    pub fn opened(&mut self) -> Vec<Command> {
+        match self.service {
+            None => self.start_when_down = true,
+            Some(false) if !self.starting_service => return self.start_service(),
+            Some(_) => {}
+        }
+        Vec::new()
+    }
+
+    /// What the settings page shows and luchd does not tell by itself: asked for each time it is opened.
+    pub fn open_settings(&mut self) -> Vec<Command> {
+        let mut commands = vec![Command::LoadReceiving];
+        commands.extend(self.load_desktop());
+        commands
     }
 
     pub fn start_service(&mut self) -> Vec<Command> {
@@ -150,6 +173,29 @@ mod tests {
         };
         m.apply(Event::Receivers(vec![tv]), t);
         assert!(m.receivers.is_empty());
+    }
+
+    #[test]
+    fn an_opened_window_starts_a_service_that_does_not_run() {
+        let t = Instant::now();
+        // At launch, before it is known: the first news starts it, once.
+        let mut m = Model::default();
+        assert_eq!(m.opened(), []);
+        assert_eq!(m.apply(Event::Service(false), t), [Command::StartService]);
+        assert!(m.starting_service);
+        assert_eq!(m.opened(), [], "on its way already");
+        assert_eq!(m.apply(Event::Service(true), t), []);
+        // Stopped while the window is there (quit, systemctl): left so.
+        assert_eq!(m.apply(Event::Service(false), t), []);
+        // Asked for again: started.
+        assert_eq!(m.opened(), [Command::StartService]);
+
+        // It runs: nothing to start, also not when it goes away later.
+        let mut m = Model::default();
+        m.opened();
+        assert_eq!(m.apply(Event::Service(true), t), []);
+        assert_eq!(m.opened(), []);
+        assert_eq!(m.apply(Event::Service(false), t), []);
     }
 
     #[test]

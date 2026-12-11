@@ -388,13 +388,17 @@ pub async fn install(tarball: &Path, bin: &Path) -> Result<Installed, String> {
         .map(|e| e.path().join("install.sh"))
         .find(|p| p.is_file())
         .ok_or("the release has no install.sh")?;
-    let out = tokio::process::Command::new("sh")
+    // Bounded, so that a Quit (which waits for it) cannot hang behind an install.sh that never ends.
+    let run = tokio::process::Command::new("sh")
         .arg(&script)
         .arg("--update")
         .env("LUCH_BIN", bin)
         .stdin(std::process::Stdio::null())
-        .output()
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(std::time::Duration::from_secs(600), run)
         .await
+        .map_err(|_| "install.sh: did not end in 10 minutes".to_string())?
         .map_err(|e| format!("install.sh: {e}"))?;
     let text = String::from_utf8_lossy(&out.stdout);
     eprint!("{text}");

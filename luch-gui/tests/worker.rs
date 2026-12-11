@@ -11,7 +11,7 @@ use luch_gui::{
     messages::{Command, Event, GroupRequest, SenderSettings},
     model::{Casting, GroupError, Model, Show},
     receivers::Row,
-    single::{self, Claim},
+    single::{self, Action, Asked, Claim},
     worker::{proxy, serve, session, Events},
 };
 use zbus::{fdo, object_server::SignalEmitter, Connection};
@@ -962,8 +962,39 @@ async fn a_second_window_hands_over_to_the_first() {
     };
     assert!(matches!(claim(Some("t1")).await.unwrap(), Claim::Theirs));
     assert!(matches!(claim(None).await.unwrap(), Claim::Theirs));
+    // The tray menu's asks: the settings, and the close on quitting Luch.
+    let tray = zbus::connection::Builder::address(bus.address.as_str())
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    for action in ["settings", "quit"] {
+        let nothing: Vec<zbus::zvariant::Value> = Vec::new();
+        let data = std::collections::HashMap::<&str, zbus::zvariant::Value>::new();
+        tray.call_method(
+            Some("dev.luch.Luch"),
+            "/dev/luch/Luch",
+            Some("org.freedesktop.Application"),
+            "ActivateAction",
+            &(action, nothing, data),
+        )
+        .await
+        .unwrap();
+    }
     let asked: Vec<_> = first.pending().collect();
-    assert_eq!(asked, [Some("t1".to_string()), None]);
+    let plain = |action, token: Option<&str>| Asked {
+        action,
+        token: token.map(String::from),
+    };
+    assert_eq!(
+        asked,
+        [
+            plain(Action::Show, Some("t1")),
+            plain(Action::Show, None),
+            plain(Action::Settings, None),
+            plain(Action::Quit, None),
+        ]
+    );
 }
 
 #[tokio::test]

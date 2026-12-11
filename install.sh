@@ -177,6 +177,8 @@ if [ "$UNINSTALL" = 1 ]; then
         systemctl --user disable --now luchd.service luch-recv.service 2>/dev/null || :
     fi
     rm -f "$UNITS/luchd.service" "$UNITS/luch-recv.service"
+    # A later install starts at login again.
+    rm -f "$CONF/luch/no-autostart"
     user_systemd && systemctl --user daemon-reload || :
     for b in luchd luchctl luch-kms luch-recv luch-gui; do rm -f "$BIN/$b"; done
     if have gnome-extensions; then gnome-extensions disable "$UUID" 2>/dev/null || :; fi
@@ -548,7 +550,8 @@ done
 STARTED=0
 if user_systemd; then
     systemctl --user daemon-reload
-    systemctl --user enable --quiet luchd.service
+    # "Start at login" switched off in the tray's menu stays off, also through an update.
+    [ -e "$CONF/luch/no-autostart" ] || systemctl --user enable --quiet luchd.service
     if [ "$UPDATE" = 0 ]; then
         systemctl --user restart luchd.service && STARTED=1
         # The receiver (this computer showing another device's screen) is off until switched on: "Receive on this

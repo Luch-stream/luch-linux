@@ -4207,6 +4207,7 @@ async fn run_update(
         .await?;
         set_update_state(&upd, "installing");
         update_changed(&conn).await;
+        let _installing = INSTALLING.lock().await;
         update::install(&tar, &bin).await
     }
     .await;
@@ -4250,6 +4251,15 @@ async fn run_update(
     set_update_state(&upd, "restarting");
     update_changed(&conn).await;
     tokio::time::sleep(Duration::from_secs(1)).await;
+    // Quit meanwhile: the new version is there at the next start. Decided under the same lock Quit takes, so that a
+    // Quit after this look sees the restart begun and asks systemd to stop instead (best effort: see `quit`).
+    {
+        let mut ending = ENDING.lock().unwrap_or_else(|e| e.into_inner());
+        if *ending != Ending::No {
+            return;
+        }
+        *ending = Ending::Restarting;
+    }
     restart(&bin);
 }
 
@@ -4333,24 +4343,115 @@ async fn window_installed(conn: Connection) -> bool {
         .any(|n| n.as_str() == WINDOW)
 }
 
-/// Opens the window, or brings the running one forward (`org.freedesktop.Application`; the bus starts it if need be).
-async fn open_window(conn: Connection, token: Option<String>) {
+/// Opens the window, or brings the running one forward (`org.freedesktop.Application`; the bus starts it if need be),
+/// with an `action` of its own where given: "settings", "quit".
+async fn ask_window(conn: Connection, action: Option<&str>, token: Option<String>) {
     let mut data: HashMap<&str, zbus::zvariant::Value> = HashMap::new();
     if let Some(token) = token {
         data.insert("activation-token", token.into());
     }
-    let done = conn
-        .call_method(
-            Some(WINDOW),
-            "/dev/luch/Luch",
-            Some("org.freedesktop.Application"),
-            "Activate",
-            &(data,),
-        )
-        .await;
+    let (path, interface) = ("/dev/luch/Luch", Some("org.freedesktop.Application"));
+    let done = match action {
+        None => {
+            conn.call_method(Some(WINDOW), path, interface, "Activate", &(data,))
+                .await
+        }
+        Some(action) => {
+            let none: Vec<zbus::zvariant::Value> = Vec::new();
+            let args = (action, none, data);
+            conn.call_method(Some(WINDOW), path, interface, "ActivateAction", &args)
+                .await
+        }
+    };
     if let Err(e) = done {
-        eprintln!("[luchd] cannot open the window: {e}");
+        eprintln!("[luchd] cannot reach the window: {e}");
     }
+}
+
+/// Asks the window to close, where one runs; none is started for it.
+async fn close_window(conn: &Connection) {
+    let Ok(bus) = zbus::fdo::DBusProxy::new(conn).await else {
+        return;
+    };
+    let Ok(name) = zbus::names::BusName::try_from(WINDOW) else {
+        return;
+    };
+    if bus.name_has_owner(name).await.unwrap_or(false) {
+        ask_window(conn.clone(), Some("quit"), None).await;
+    }
+}
+
+/// Woken by "Quit Luch": serve returns, and luchd ends.
+static QUIT: tokio::sync::Notify = tokio::sync::Notify::const_new();
+/// How luchd is ending, if it is: "Quit Luch", or an update's restart. Whichever comes first is the one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Ending {
+    No,
+    Quitting,
+    Restarting,
+}
+/// Set by "Quit Luch": an update that waits for the shows to end must not bring luchd back; set by an update's restart:
+/// a Quit then stops the restart.
+static ENDING: std::sync::Mutex<Ending> = std::sync::Mutex::new(Ending::No);
+/// Held while an update's install.sh runs: it dies with luchd (systemd ends what is left in the service's group), so
+/// "Quit Luch" waits for it however long it takes.
+static INSTALLING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// "Quit Luch" from the tray: the icon gone, the window closed, receiving here stopped, what is shown stopped, and
+/// luchd ended. The exit is a clean one: systemd does not start it again.
+async fn quit(conn: Connection, st: Shared, tvs: Arc<tv::Tvs>) {
+    eprintln!("[luchd] quit, asked from the tray");
+    let was = std::mem::replace(
+        &mut *ENDING.lock().unwrap_or_else(|e| e.into_inner()),
+        Ending::Quitting,
+    );
+    tray::quit();
+    if was == Ending::Restarting {
+        // An update's restart is on its way, with nothing shown (an update waits for that) and its install done.
+        // First, before anything that waits: luchd has no SIGTERM handler and goes as soon as systemd runs the
+        // restart. The stop replaces the restart job; best effort, since that may already have run.
+        stop_restart();
+        let _ = timeout(Duration::from_secs(2), close_window(&conn)).await;
+        // Without systemd: the exec did not happen (restart() came back), so luchd ends as any Quit does.
+        QUIT.notify_one();
+        return;
+    }
+    // Neither a window nor a TV that does not answer holds up the exit.
+    let _ = timeout(Duration::from_secs(2), close_window(&conn)).await;
+    let _ = timeout(Duration::from_secs(5), desktop::stop_receiver()).await;
+    let stopped = timeout(Duration::from_secs(5), async {
+        // Asked again while any is left: one may have started meanwhile.
+        loop {
+            let left = shown(st.clone(), tvs.clone()).await;
+            if left.is_empty() {
+                break;
+            }
+            for show in left {
+                tokio::spawn(stop_show(conn.clone(), show));
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    })
+    .await;
+    if stopped.is_err() {
+        eprintln!("[luchd] quit: a show did not stop in time");
+    }
+    // What a session holds (a virtual screen, a null sink, quiet banners) is given back as its task ends.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // On a TV's own network: back to this computer's Wi-Fi now. The rest is what a start undoes after a crash, here
+    // for a show that did not end in time: after Quit the next start may be days away.
+    let _ = timeout(Duration::from_secs(15), direct::off(&st, &conn)).await;
+    mirror::restore_leftovers();
+    mirror::restore_audio();
+    quiet::end_all();
+    let _ = timeout(Duration::from_secs(5), p2p::cleanup_after_restart()).await;
+    // Kept locked to the end: no install may start under an exit, and one that runs is waited for, however long:
+    // luchd's end would take install.sh with it, half done.
+    if INSTALLING.try_lock().is_err() {
+        eprintln!("[luchd] quit: waiting for the update being installed");
+    }
+    std::mem::forget(INSTALLING.lock().await);
+    QUIT.notify_one();
 }
 
 /// A stop asked from the tray, done by the same methods D-Bus callers use.
@@ -4410,7 +4511,8 @@ async fn tray_tvs(conn: Connection) -> Vec<tray::Tv> {
 /// The tray icon and what it asks for; shown or not as `TrayIcon` and the desktop say (desktop.rs).
 fn start_tray(conn: &Connection, st: Shared, tvs: Arc<tv::Tvs>) {
     let (asked, mut asks) = mpsc::unbounded_channel::<tray::Asked>();
-    let what = move || shown(st.clone(), tvs.clone());
+    let (list_st, list_tvs) = (st.clone(), tvs.clone());
+    let what = move || shown(list_st.clone(), list_tvs.clone());
     let bus = conn.clone();
     let window = move || window_installed(bus.clone());
     let bus = conn.clone();
@@ -4419,6 +4521,7 @@ fn start_tray(conn: &Connection, st: Shared, tvs: Arc<tv::Tvs>) {
         what,
         list,
         window,
+        desktop::autostart,
         asked,
         update::message_locale(),
     ));
@@ -4429,7 +4532,27 @@ fn start_tray(conn: &Connection, st: Shared, tvs: Arc<tv::Tvs>) {
                 tray::Asked::Stop(show) => show,
                 tray::Asked::Open(token) => {
                     // Starting the window takes a moment: not in the way of a Stop.
-                    tokio::spawn(open_window(conn.clone(), token));
+                    tokio::spawn(ask_window(conn.clone(), None, token));
+                    continue;
+                }
+                tray::Asked::Settings(token) => {
+                    tokio::spawn(ask_window(conn.clone(), Some("settings"), token));
+                    continue;
+                }
+                tray::Asked::Autostart(on) => {
+                    let conn = conn.clone();
+                    tokio::spawn(async move {
+                        if let Err(why) = desktop::set_autostart(on).await {
+                            eprintln!("[luchd] start at login: {why}");
+                            note(&conn, "Luch", &markup(&why), 0).await;
+                        }
+                        // The box as it is now.
+                        tray::changed();
+                    });
+                    continue;
+                }
+                tray::Asked::Quit => {
+                    tokio::spawn(quit(conn.clone(), st.clone(), tvs.clone()));
                     continue;
                 }
                 tray::Asked::Mirror(id) => {
@@ -4458,6 +4581,23 @@ async fn busy(st: &Shared, tvs: &tv::Tvs) -> bool {
     tvs.busy().await
 }
 
+/// A Quit that came after an update's restart began: under systemd the restart job is replaced by a stop, the
+/// receiver's with it, in one call. Without systemd luchd runs the new binary in its own process (exec), which a Quit
+/// cannot reach any more.
+fn stop_restart() {
+    if std::env::var_os("INVOCATION_ID").is_some() {
+        let _ = std::process::Command::new("systemctl")
+            .args([
+                "--user",
+                "stop",
+                "--no-block",
+                "luchd.service",
+                "luch-recv.service",
+            ])
+            .status();
+    }
+}
+
 /// The new luchd in place of this one: systemd restarts the unit, else this process becomes it.
 fn restart(bin: &std::path::Path) {
     if std::env::var_os("INVOCATION_ID").is_some() {
@@ -4471,6 +4611,11 @@ fn restart(bin: &std::path::Path) {
     use std::os::unix::process::CommandExt;
     let e = std::process::Command::new(bin.join("luchd")).exec();
     eprintln!("[luchd] restart: {e}");
+    // Still this luchd: a Quit may end it.
+    let mut ending = ENDING.lock().unwrap_or_else(|e| e.into_inner());
+    if *ending == Ending::Restarting {
+        *ending = Ending::No;
+    }
 }
 
 // ---------- control channel ----------
@@ -9168,7 +9313,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     // With luchd's last log lines and its setup: a report says what led to it, and where.
     luch_proto::crash::set_log(log::last);
     log::describe_setup();
-    let r = tokio::runtime::Runtime::new()?.block_on(serve());
+    let runtime = tokio::runtime::Runtime::new()?;
+    let r = runtime.block_on(serve());
+    // After Quit: a blocking call still going (a TV that does not answer) must not hold the exit.
+    runtime.shutdown_timeout(Duration::from_secs(2));
     match &r {
         Err(e)
             if matches!(
@@ -9794,6 +9942,8 @@ async fn serve() -> Result<(), Box<dyn Error>> {
     );
     tokio::spawn(follow_players(st.clone(), conn.clone()));
     start_tray(&conn, st.clone(), tvs.clone());
+    // Quit stopped the receiver with luchd: it comes back with luchd, where it is switched on.
+    tokio::spawn(desktop::start_receiver());
     tokio::spawn(check_updates(conn.clone(), upd, st.clone(), tvs.clone()));
     {
         // The volume keys while a session sends this computer's sound: to the receivers in a session.
@@ -9824,12 +9974,18 @@ async fn serve() -> Result<(), Box<dyn Error>> {
         id.clone(),
         host.clone(),
     ));
-    match sys {
-        Some(sys) => worker.run(sys, st, conn).await?,
-        // Everything else runs in its own task; this answers the receivers asked for.
-        None => worker.run_without_avahi(st).await,
+    let browsing = async {
+        match sys {
+            Some(sys) => worker.run(sys, st, conn).await?,
+            // Everything else runs in its own task; this answers the receivers asked for.
+            None => worker.run_without_avahi(st).await,
+        }
+        Err::<(), Box<dyn Error>>("avahi browse stream ended".into())
+    };
+    tokio::select! {
+        ended = browsing => ended,
+        () = QUIT.notified() => Ok(()),
     }
-    Err("avahi browse stream ended".into())
 }
 
 #[cfg(test)]

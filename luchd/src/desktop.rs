@@ -1,6 +1,6 @@
 //! Luch in the desktops (luch-integrations): the tray icon's switch, what `Integrations` tells, installing and removing
 //! for this person, the copies brought up to date when Luch was, and Phosh's tile through PackageKit, which asks for
-//! the password itself.
+//! the password itself. Also the services the tray's menu switches: the start at login, and the receiver on Quit.
 
 use std::time::Duration;
 
@@ -27,6 +27,128 @@ pub fn save_tray_choice(choice: tray::Choice) -> std::io::Result<()> {
         crate::config_dir()?.join(TRAY),
         format!("{}\n", choice.as_str()),
     )
+}
+
+const SERVICE: &str = "luchd.service";
+/// This computer as a receiver ("Receive on this computer").
+const RECEIVER: &str = "luch-recv.service";
+/// Left while the person has the start at login switched off: install.sh, which an update runs, leaves it off.
+const NO_AUTOSTART: &str = "no-autostart";
+
+/// [`autostart`]'s last answer: the tray asks at every refresh, which a TV's volume alone brings often.
+static AUTOSTART: std::sync::Mutex<Option<(std::time::Instant, Option<bool>)>> =
+    std::sync::Mutex::new(None);
+/// How long that answer holds; a change made with `systemctl` itself shows after it.
+const AUTOSTART_KEPT: Duration = Duration::from_secs(30);
+
+fn autostart_kept() -> std::sync::MutexGuard<'static, Option<(std::time::Instant, Option<bool>)>> {
+    AUTOSTART.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+async fn systemctl(args: &[&str]) -> std::io::Result<std::process::Output> {
+    let run = tokio::process::Command::new("systemctl")
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?
+}
+
+/// Whether luchd starts at login; None where this person cannot switch that: no systemd unit, or one switched on for
+/// everyone (a package's preset), which `disable --user` leaves on.
+pub async fn autostart() -> Option<bool> {
+    if let Some((at, answer)) = *autostart_kept() {
+        if at.elapsed() < AUTOSTART_KEPT {
+            return answer;
+        }
+    }
+    let answer = ask_autostart().await;
+    *autostart_kept() = Some((std::time::Instant::now(), answer));
+    answer
+}
+
+async fn ask_autostart() -> Option<bool> {
+    let said = |o: std::process::Output| String::from_utf8_lossy(&o.stdout).trim().to_string();
+    let user = said(systemctl(&["--user", "is-enabled", SERVICE]).await.ok()?);
+    let global = said(systemctl(&["--global", "is-enabled", SERVICE]).await.ok()?);
+    autostart_state(&user, &global)
+}
+
+/// What `systemctl is-enabled` says of the person's unit and of everyone's.
+fn autostart_state(user: &str, global: &str) -> Option<bool> {
+    match user {
+        _ if global == "enabled" => None,
+        "enabled" => Some(true),
+        "disabled" => Some(false),
+        _ => None,
+    }
+}
+
+/// Switches the start at login. Off, the note is written first: an update's install.sh that runs meanwhile must not
+/// find the unit disabled and no note, and enable it again. On, it goes after the unit is enabled, for the same reason.
+pub async fn set_autostart(on: bool) -> Result<(), String> {
+    let note = crate::config_dir()
+        .map_err(|e| e.to_string())?
+        .join(NO_AUTOSTART);
+    let unnote = |note: &std::path::Path| match std::fs::remove_file(note) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+        _ => Ok(()),
+    };
+    // Only a note this call wrote is taken back on a failure.
+    let noted = note.exists();
+    if !on {
+        std::fs::write(&note, "").map_err(|e| e.to_string())?;
+    }
+    let verb = if on { "enable" } else { "disable" };
+    let done = systemctl(&["--user", verb, SERVICE]).await;
+    *autostart_kept() = None;
+    let failed = match done {
+        Ok(done) if done.status.success() => None,
+        Ok(done) => Some(String::from_utf8_lossy(&done.stderr).trim().to_string()),
+        Err(e) => Some(format!("systemctl: {e}")),
+    };
+    if let Some(why) = failed {
+        // Still enabled, unless systemd says otherwise (a timeout may have disabled it after all): no note that
+        // would keep an update from enabling it.
+        let still_enabled = matches!(systemctl(&["--user", "is-enabled", "--quiet", SERVICE]).await,
+            Ok(o) if o.status.success());
+        if !on && !noted && still_enabled {
+            let _ = unnote(&note);
+        }
+        return Err(why);
+    }
+    if on {
+        unnote(&note)?;
+    }
+    Ok(())
+}
+
+/// Receiving on this computer, where it is switched on (its unit enabled), comes back with luchd, whoever starts
+/// luchd: Quit stopped both. Never in a Flatpak, which has no `systemctl`.
+pub async fn start_receiver() {
+    if flatpak() {
+        return;
+    }
+    let enabled = systemctl(&["--user", "is-enabled", "--quiet", RECEIVER]).await;
+    if !matches!(&enabled, Ok(o) if o.status.success()) {
+        return;
+    }
+    match systemctl(&["--user", "start", RECEIVER]).await {
+        Ok(o) if o.status.success() => {}
+        Ok(o) => eprintln!(
+            "[luchd] {RECEIVER}: {}",
+            String::from_utf8_lossy(&o.stderr).trim()
+        ),
+        Err(e) => eprintln!("[luchd] {RECEIVER}: {e}"),
+    }
+}
+
+/// Stops receiving on this computer for now (Quit): switched on, it is back with the next start.
+pub async fn stop_receiver() {
+    // Nothing to tell: without systemd or the unit there is no receiver service to stop.
+    let _ = systemctl(&["--user", "stop", RECEIVER]).await;
 }
 
 fn desktop() -> String {
@@ -418,6 +540,16 @@ fn pick(ids: Vec<String>, name: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_start_at_login_is_offered_only_where_the_person_can_switch_it() {
+        use super::autostart_state as state;
+        assert_eq!(state("enabled", "not-found"), Some(true));
+        assert_eq!(state("disabled", "disabled"), Some(false));
+        assert_eq!(state("enabled", "enabled"), None, "on for everyone");
+        assert_eq!(state("not-found", "not-found"), None, "no unit");
+        assert_eq!(state("masked", "disabled"), None);
+    }
+
     use super::*;
 
     #[test]
