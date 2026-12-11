@@ -3797,35 +3797,53 @@ fn heal_setcap(kind: &update::Kind) -> (Option<String>, Option<String>) {
 }
 
 /// Gives the fast mode its permission again (the tray, the notification): polkit asks for the password, root makes
-/// its luch-kms from the user's copy (update::KMS_ROOT_SH). Nothing to do once it is made.
+/// its luch-kms from the user's copy (update::KMS_ROOT_SH). One at a time; nothing to do once it is made. What went
+/// wrong is told in a notification (a dialog the person closed is not).
 async fn allow_fast(conn: Connection, upd: Updates) {
-    let (Some(kms), Some(from)) = heal_setcap(&update::kind()) else {
+    static ASKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if ASKING.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return;
-    };
-    let Some(setcap) = update::SETCAP
-        .into_iter()
-        .find(|p| std::path::Path::new(p).exists())
-    else {
-        eprintln!("[luchd] fast mode: setcap is not installed");
-        return;
-    };
-    let argv = update::allow_argv(setcap, &kms, &from);
-    match tokio::process::Command::new(&argv[0])
-        .args(&argv[1..])
-        .stdin(std::process::Stdio::null())
-        .output()
-        .await
-    {
-        Ok(o) if o.status.success() => {}
-        Ok(o) => eprintln!(
-            "[luchd] fast mode not allowed: {}",
-            String::from_utf8_lossy(&o.stderr).trim()
-        ),
-        Err(e) => eprintln!("[luchd] fast mode: pkexec: {e}"),
     }
+    let lang = update::lang();
+    let why = match heal_setcap(&update::kind()) {
+        (None, _) => None,
+        (Some(_), None) => Some(update::fast_failed(lang, true).to_string()),
+        (Some(kms), Some(from)) => match update::SETCAP
+            .into_iter()
+            .find(|p| std::path::Path::new(p).exists())
+        {
+            None => Some(format!("{} (setcap)", update::fast_failed(lang, false))),
+            Some(setcap) => {
+                let argv = update::allow_argv(setcap, &kms, &from);
+                match tokio::process::Command::new(&argv[0])
+                    .args(&argv[1..])
+                    .stdin(std::process::Stdio::null())
+                    .output()
+                    .await
+                {
+                    Ok(o) if o.status.success() => None,
+                    // pkexec: 126, the person closed the password dialog.
+                    Ok(o) if o.status.code() == Some(126) => None,
+                    Ok(o) => {
+                        let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                        eprintln!("[luchd] fast mode not allowed: {err}");
+                        Some(format!("{}: {err}", update::fast_failed(lang, false)))
+                    }
+                    Err(e) => {
+                        eprintln!("[luchd] fast mode: pkexec: {e}");
+                        Some(format!("{}: pkexec: {e}", update::fast_failed(lang, false)))
+                    }
+                }
+            }
+        },
+    };
     // Made or not, the state as it is now, for the window, the menus and the tray.
     let _ = update_json(&upd);
     update_changed(&conn).await;
+    ASKING.store(false, std::sync::atomic::Ordering::SeqCst);
+    if let Some(why) = why {
+        note(&conn, "Luch", &markup(&why), 0).await;
+    }
 }
 
 async fn update_changed(conn: &Connection) {
@@ -3901,8 +3919,11 @@ async fn check_updates(conn: Connection, upd: Updates, st: Shared, tvs: Arc<tv::
     desktop::apply_tray().await;
     // What an older luchd left about the fast mode heals now; the one password left is offered once per version, here
     // as in the window, the menus and the tray.
+    // GNOME's extension asks in its own dialog: not twice.
     if let (Some(_), Some(_)) = heal_setcap(&update::kind()) {
-        if update::setting("setcap_notified").as_deref() != Some(update::current()) {
+        if update::setting("setcap_notified").as_deref() != Some(update::current())
+            && !desktop::shell_asks_fast().await
+        {
             update::set("setcap_notified", update::current());
             let (title, body, button) = update::fast_notice(lang);
             let (conn, upd) = (conn.clone(), upd.clone());

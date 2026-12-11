@@ -109,16 +109,18 @@ export const KMS_ROOT_SH = 'set -e; umask 022; case $2 in /usr/local/libexec/luc
 export const ROOT_KMS = ['/usr/local/libexec/luch/luch-kms', '/var/lib/luch-kms/luch-kms'];
 
 /** Gives the fast mode its permission back after an update, through polkit's password dialog: root's copy made again
- * from the user's (`from`). An older luchd names no copy: when `path` is there (an older Luch's own file), setcap on it;
- * when root's file was never made (install.sh could not ask for the password), from the user's luch-kms found here
- * (`here.copy`). Null when there is nothing to make it from: setcap is never run on a file that is not there. */
-export function setcapArgv(setcap, path, from, here = {exists: true, copy: null}) {
-    if (from)
-        return ['pkexec', '/bin/sh', '-c', KMS_ROOT_SH, 'sh', from, path, setcap];
+ * from the user's, `from` as luchd names it while it is there (`here.fromThere`), else the user's luch-kms found here
+ * (`here.copy`: an older luchd kept only `setcap`, and root's file may never have been made); with neither, setcap on
+ * root's own file when it is there (`here.exists`). Null when there is nothing to do: setcap is never run on a file
+ * that is not there, nor on one outside root's two places (a file the user owns). */
+export function setcapArgv(setcap, path, from, here = {}) {
+    if (!ROOT_KMS.includes(path))
+        return null;
+    const copy = from && here.fromThere ? from : here.copy;
+    if (copy)
+        return ['pkexec', '/bin/sh', '-c', KMS_ROOT_SH, 'sh', copy, path, setcap];
     if (here.exists)
         return ['pkexec', setcap, 'cap_sys_admin+ep', path];
-    if (here.copy && ROOT_KMS.includes(path))
-        return ['pkexec', '/bin/sh', '-c', KMS_ROOT_SH, 'sh', here.copy, path, setcap];
     return null;
 }
 

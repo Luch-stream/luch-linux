@@ -2661,27 +2661,26 @@ pub const ROOT_KMS: [&str; 2] = [
     "/var/lib/luch-kms/luch-kms",
 ];
 
-/// The copy root's luch-kms at `kms` is made from: `from`, as luchd names it. An older luchd kept only `setcap` (an
-/// install.sh that could not ask for the password, so root's file was never made): then, when root's file is not
-/// there, the user's luch-kms in `dir` (beside this program, where install.sh put both). `Some("")`: setcap on `kms`
-/// itself, a file that is there (an older Luch gave the capability to the user's own copy). `None`: nothing to make
-/// it from, and setcap is never run on a file that is not there.
+/// The copy root's luch-kms at `kms` is made from: `from`, as luchd names it, while it is there. An older luchd
+/// kept only `setcap` (an install.sh that could not ask for the password, so root's file was never made): then the
+/// user's luch-kms in `dir` (beside this program, where install.sh put both). `Some("")`: setcap on root's own file as
+/// it is, when there is no copy to make it from. `None`: nothing to do, and setcap is never run on a file that is not
+/// there, nor on one outside root's two places.
 pub fn fast_mode_from(kms: &str, from: &str, dir: Option<&std::path::Path>) -> Option<String> {
-    if !from.is_empty() {
-        return Some(from.into());
-    }
-    if std::path::Path::new(kms).exists() {
-        return Some(String::new());
-    }
+    let plain =
+        |p: &std::path::Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file());
+    // Only root's places: setcap never goes to a file the user owns.
     if !ROOT_KMS.contains(&kms) {
         return None;
     }
-    let mine = dir?.join("luch-kms");
-    let meta = std::fs::symlink_metadata(&mine).ok()?;
+    if !from.is_empty() && plain(std::path::Path::new(from)) {
+        return Some(from.into());
+    }
     // Whose it is, root's step checks on the file it opens.
-    meta.file_type()
-        .is_file()
-        .then(|| mine.to_string_lossy().into_owned())
+    if let Some(mine) = dir.map(|d| d.join("luch-kms")).filter(|m| plain(m)) {
+        return Some(mine.to_string_lossy().into_owned());
+    }
+    std::path::Path::new(kms).exists().then(String::new)
 }
 
 /// The command (after `sudo` or `pkexec`) that gives the fast mode its permission: root's copy made from `from`, or,
@@ -2802,26 +2801,39 @@ mod tests {
     #[test]
     fn without_a_copy_named_root_file_is_made_from_the_one_beside() {
         use super::fast_mode_from as from;
-        let dir = std::env::temp_dir().join(format!("luchctl-kms-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
         let var = "/var/lib/luch-kms/luch-kms";
-        assert!(!std::path::Path::new(var).exists());
+        if std::path::Path::new(var).exists() {
+            eprintln!("{var} is there: this test needs a computer without it");
+            return;
+        }
         // Root's places are the ones root's step takes.
         let places = format!("case $2 in {}|{})", super::ROOT_KMS[0], super::ROOT_KMS[1]);
         assert!(super::KMS_ROOT_SH.contains(&places));
-        let named = "/home/a/.local/bin/luch-kms";
-        assert_eq!(from(var, named, Some(&dir)), Some(named.into()));
+        let dir = std::env::temp_dir().join(format!("luch-kms-from-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Nothing beside, nothing named, root's file not there: nothing to run.
         assert_eq!(from(var, "", Some(&dir)), None);
         assert_eq!(from(var, "", None), None);
+        // Named, but gone since: nothing either.
+        assert_eq!(from(var, "/home/a/.local/bin/luch-kms", Some(&dir)), None);
+        let named = dir.join("named");
+        std::fs::write(&named, b"kms").unwrap();
+        let named = named.to_string_lossy().into_owned();
+        assert_eq!(from(var, &named, Some(&dir)), Some(named.clone()));
         let mine = dir.join("luch-kms");
         std::fs::write(&mine, b"kms").unwrap();
+        let mine_s = mine.to_string_lossy().into_owned();
+        assert_eq!(from(var, "", Some(&dir)), Some(mine_s.clone()));
         assert_eq!(
-            from(var, "", Some(&dir)),
-            Some(mine.to_string_lossy().into_owned())
+            from(var, "/home/a/.local/bin/luch-kms", Some(&dir)),
+            Some(mine_s)
         );
+        // Not one of root's places (an older Luch's own file, there or not): setcap never goes to it.
+        assert_eq!(from(&mine.to_string_lossy(), "", Some(&dir)), None);
+        assert_eq!(from(&mine.to_string_lossy(), &named, None), None);
         assert_eq!(from("/tmp/nowhere/luch-kms", "", Some(&dir)), None);
-        assert_eq!(from(&mine.to_string_lossy(), "", None), Some(String::new()));
+        // A link is not a plain file.
         let other = dir.join("other");
         std::fs::create_dir_all(&other).unwrap();
         std::os::unix::fs::symlink(&mine, other.join("luch-kms")).unwrap();

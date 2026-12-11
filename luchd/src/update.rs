@@ -446,7 +446,9 @@ pub const ROOT_KMS: [&str; 2] = [
 /// plain file of user `uid`'s own, the only one root's step takes.
 pub fn kms_from(setcap: &str, from: Option<String>, dir: &Path, uid: u32) -> Option<String> {
     use std::os::unix::fs::MetadataExt;
-    if let Some(f) = from.filter(|f| !f.is_empty()) {
+    let plain = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file());
+    // What the update named, while it is there; gone since, the copy beside luchd.
+    if let Some(f) = from.filter(|f| !f.is_empty() && plain(Path::new(f))) {
         return Some(f);
     }
     if !ROOT_KMS.contains(&setcap) || uid == 0 {
@@ -480,6 +482,19 @@ pub fn fast_notice(lang: &str) -> (&'static str, &'static str, &'static str) {
             "The update replaced the fast mode's helper, and its permission to read the screen must be given again. The other modes work.",
             "Allow",
         ),
+    }
+}
+
+/// What the notification says when the fast mode was not allowed: with `no_copy`, there was nothing to make root's
+/// copy from, and installing again is the way.
+pub fn fast_failed(lang: &str, no_copy: bool) -> &'static str {
+    match (lang, no_copy) {
+        ("ru", true) => "Помощник быстрого режима не найден. Установите Луч заново через install.sh (строка с сайта): установка сама спросит пароль. Остальные режимы работают.",
+        ("uk", true) => "Помічника швидкого режиму не знайдено. Встановіть Luch знову через install.sh (рядок із сайту): встановлення саме запитає пароль. Інші режими працюють.",
+        (_, true) => "The fast mode's helper was not found. Install Luch again with install.sh (the line from the site), and it asks for the password itself. The other modes work.",
+        ("ru", false) => "Быстрый режим не разрешён: остальные режимы работают",
+        ("uk", false) => "Швидкий режим не дозволено: інші режими працюють",
+        (_, false) => "The fast mode is not allowed: the other modes work",
     }
 }
 
@@ -525,7 +540,9 @@ pub fn heal(
             .filter(|(k, _)| saved.get(*k).is_some_and(|v| !v.is_empty()))
             .collect()
     };
-    if !asks_setcap(kind) {
+    // Not root's (an older Luch gave the capability to the user's own file, which install.sh has since taken back):
+    // nothing to make, and setcap never goes to a file the user owns.
+    if !asks_setcap(kind) || !ROOT_KMS.contains(&setcap.as_str()) {
         return clear();
     }
     let saved_from = get("setcap_from");
@@ -869,10 +886,17 @@ mod tests {
             kms_from("/usr/local/libexec/luch/luch-kms", None, &dir, uid),
             Some(mine_s.clone())
         );
-        // What the update said stays.
+        // What the update said stays while it is there; gone since, the copy beside luchd.
+        let named = dir.join("named");
+        std::fs::write(&named, b"kms").unwrap();
+        let named_s = named.to_string_lossy().into_owned();
+        assert_eq!(
+            kms_from(var, Some(named_s.clone()), &dir, uid),
+            Some(named_s)
+        );
         assert_eq!(
             kms_from(var, Some("/home/a/.local/bin/luch-kms".into()), &dir, uid),
-            Some("/home/a/.local/bin/luch-kms".into())
+            Some(mine_s.clone())
         );
         // An empty one is none.
         assert_eq!(kms_from(var, Some(String::new()), &dir, uid), Some(mine_s));
@@ -889,6 +913,23 @@ mod tests {
         std::os::unix::fs::symlink(&mine, empty.join("luch-kms")).unwrap();
         assert_eq!(kms_from(var, None, &empty, uid), None);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The notification's words in each language, the "install again" one naming install.sh.
+    #[test]
+    fn the_fast_mode_notices_have_words_in_each_language() {
+        for lang in ["en", "ru", "uk"] {
+            let (title, body, button) = fast_notice(lang);
+            assert!(
+                !title.is_empty() && !body.is_empty() && !button.is_empty(),
+                "{lang}"
+            );
+            assert!(fast_failed(lang, true).contains("install.sh"), "{lang}");
+            assert!(!fast_failed(lang, false).is_empty(), "{lang}");
+        }
+        assert!(fast_failed("ru", true).contains("Луч"));
+        assert_ne!(fast_notice("ru").0, fast_notice("en").0);
+        assert_ne!(fast_notice("uk").0, fast_notice("en").0);
     }
 
     /// luchd's own way to the password (the tray, the notification): root's step as install.sh has it.
@@ -922,7 +963,6 @@ mod tests {
     fn a_setcap_an_older_luchd_left_alone_heals_and_stays_healed() {
         let (dir, uid) = user_copy("heal-old");
         let var = "/var/lib/luch-kms/luch-kms";
-        assert!(!Path::new("/var/lib/luch-kms").exists());
         let mut saved = crate::parse_choices("setcap=/var/lib/luch-kms/luch-kms\n");
         let kind = Kind::Release { bin: dir.clone() };
         let mine = dir.join("luch-kms").to_string_lossy().into_owned();
@@ -959,16 +999,41 @@ mod tests {
     #[test]
     fn what_0_7_0_left_after_its_update_is_kept_as_it_is() {
         let (dir, uid) = user_copy("heal-070");
-        let text = "check=on\nchecked=1765400000\nlatest=0.7.1\n\
+        let mine = dir.join("luch-kms").to_string_lossy().into_owned();
+        let text = |from: &str| {
+            format!(
+                "check=on\nchecked=1765400000\nlatest=0.7.1\n\
             page=https://github.com/Luch-stream/luch-linux/releases/tag/v0.7.1\nnotified=0.7.1\nupdating=0.7.1\n\
-            relogin=\nsetcap=/var/lib/luch-kms/luch-kms\nsetcap_from=/home/u/.local/bin/luch-kms\n";
-        let saved = crate::parse_choices(text);
+            relogin=\nsetcap=/var/lib/luch-kms/luch-kms\nsetcap_from={from}\n"
+            )
+        };
+        let saved = crate::parse_choices(&text(&mine));
         let kind = Kind::Release { bin: dir.clone() };
         assert_eq!(heal(&saved, &kind, Some(&dir), uid, kms_ready), []);
-        // Nothing to make it from was there (a copy since removed): what 0.7.0 named stays the one asked for.
         assert_eq!(heal(&saved, &kind, None, uid, kms_ready), []);
+        // The copy it named is gone since (moved): the one beside this luchd, once.
+        let mut moved = crate::parse_choices(&text("/home/u/.local/bin/luch-kms"));
+        let healed = heal(&moved, &kind, Some(&dir), uid, kms_ready);
+        assert_eq!(healed, [("setcap_from", mine.clone())]);
+        moved.extend(healed.into_iter().map(|(k, v)| (k.to_string(), v)));
+        assert_eq!(heal(&moved, &kind, Some(&dir), uid, kms_ready), []);
         // Already made by a password given meanwhile: gone.
         assert_eq!(heal(&saved, &kind, Some(&dir), uid, |_, _| true).len(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A `setcap` on the user's own file (an older Luch's; install.sh has taken that capability back): nothing to make,
+    /// and setcap never goes to a file the user owns. It goes, with what it was made from.
+    #[test]
+    fn a_setcap_on_the_users_own_file_goes() {
+        let (dir, uid) = user_copy("heal-own");
+        let mine = dir.join("luch-kms").to_string_lossy().into_owned();
+        let saved = crate::parse_choices(&format!("setcap={mine}\n"));
+        let kind = Kind::Release { bin: dir.clone() };
+        assert_eq!(
+            heal(&saved, &kind, Some(&dir), uid, kms_ready),
+            [("setcap", String::new())]
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

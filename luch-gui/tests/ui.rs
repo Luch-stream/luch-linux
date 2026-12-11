@@ -553,7 +553,10 @@ fn a_failed_pairing_says_why_and_offers_another_try() {
 fn after_an_update_the_fast_mode_is_asked_for_and_not_used() {
     let mut m = model();
     let kms = "/usr/local/libexec/luch/luch-kms";
-    let from = "/home/a/.local/bin/luch-kms";
+    // The user's copy luchd names, a plain file that is there.
+    let copy = std::env::temp_dir().join(format!("luch-gui-copy-{}", std::process::id()));
+    std::fs::write(&copy, b"kms").unwrap();
+    let from = copy.to_str().unwrap();
     let update = Update::parse(&format!(
         r#"{{"current":"0.5.2","setcap":"{kms}","setcap_from":"{from}"}}"#
     ));
@@ -566,6 +569,7 @@ fn after_an_update_the_fast_mode_is_asked_for_and_not_used() {
         h.state().sent[1..],
         [Command::AllowFastMode(kms.into(), from.into())]
     );
+    let _ = std::fs::remove_file(&copy);
 }
 
 /// An older luchd kept only `setcap` after an install.sh that could not ask for the password: root's file was never
@@ -574,7 +578,10 @@ fn after_an_update_the_fast_mode_is_asked_for_and_not_used() {
 #[test]
 fn the_fast_mode_is_not_asked_for_on_a_file_that_is_not_there() {
     let kms = "/var/lib/luch-kms/luch-kms";
-    assert!(!std::path::Path::new(kms).exists());
+    if std::path::Path::new(kms).exists() {
+        eprintln!("{kms} is there: this test needs a computer without it");
+        return;
+    }
     for (lang, allow, says) in [
         ("en", "Allow (asks for the password)", "Install Luch again"),
         ("ru", "Разрешить (спросит пароль)", "Установите Луч заново"),
