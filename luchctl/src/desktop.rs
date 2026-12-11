@@ -95,6 +95,25 @@ pub fn code_args(t: Tool, name: &str) -> Vec<String> {
     }
 }
 
+/// An AirPlay device's password: a hidden field.
+pub fn password_args(t: Tool, name: &str) -> Vec<String> {
+    let text = format!("Type the AirPlay password of {name}");
+    match t {
+        Tool::Zenity => vec![
+            "--entry".into(),
+            "--hide-text".into(),
+            "--title=Pair with Luch".into(),
+            format!("--text={text}"),
+        ],
+        Tool::Kdialog => vec![
+            "--title".into(),
+            "Pair with Luch".into(),
+            "--password".into(),
+            text,
+        ],
+    }
+}
+
 pub fn error_args(t: Tool, msg: &str) -> Vec<String> {
     match t {
         Tool::Zenity => vec![
@@ -166,6 +185,15 @@ pub fn code(name: &str) -> Option<String> {
     let t = tool()?;
     match ask(t, &code_args(t, name)) {
         Some(c) => Some(c.trim().to_string()),
+        None => cancelled(),
+    }
+}
+
+/// A password as typed, its spaces too (only the line's end taken off).
+pub fn password(name: &str) -> Option<String> {
+    let t = tool()?;
+    match ask(t, &password_args(t, name)) {
+        Some(c) => Some(c.trim_end_matches(['\r', '\n']).to_string()),
         None => cancelled(),
     }
 }
@@ -252,6 +280,9 @@ mod tests {
             code_args(Tool::Zenity, "Kitchen").last().unwrap(),
             "--text=Type the code shown on Kitchen"
         );
+        // A password is not shown as it is typed.
+        assert!(password_args(Tool::Zenity, "Kitchen").contains(&"--hide-text".into()));
+        assert!(password_args(Tool::Kdialog, "Kitchen").contains(&"--password".into()));
         assert_eq!(
             files_args(Tool::Kdialog, "Show on TV", "/home/u")
                 .last()

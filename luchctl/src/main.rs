@@ -213,8 +213,8 @@ const USAGE: &str = "usage: luchctl [--pick] [list | levels | refresh | find [au
        browser install: lets the Luch browser extension reach luchd (Chrome, Chromium, Brave, Edge, Yandex, Firefox)
        pair: the first connection to a receiver shows a code on the TV, typed here (any command that connects asks
        for it too); both then know each other and later connections need nothing. forget: pair again next time.
-       An AirPlay device that asks for its password: `pair <r> <password>`, once. `pair 1234`: the code of the
-       AirPlay TV waiting for one
+       An AirPlay device that asks for its password: `pair <r> <password>`, once, or `pair <r>` asks for it.
+       `pair 1234`: the code of the AirPlay TV showing one (a lone number is never a password)
        report: one file in Downloads with the logs of this computer and of the receivers in use, what they are and
        what happened, to hand over (a chat, an issue); addresses and names are replaced unless --keep-names;
        --send also sends it to the developers (no account; when this build has a report address) and says its number;
@@ -1317,6 +1317,9 @@ async fn run(args: &[String]) -> Result<(), String> {
                         }
                         (Err(err), _) => return Err(err),
                     };
+                    if key.is_none() && code.is_some() && kind_of(&id) == "airplay" {
+                        lone_code_to(&p, &id).await?;
+                    }
                     pair_with(&p, &id, code).await?;
                 }
             }
@@ -2187,13 +2190,14 @@ fn reports_auto(rest: &[String]) -> Result<String, String> {
     ))
 }
 
-/// The receiver in luchd's "asks for pairing ... `luchctl pair <id>`" refusal.
+/// The receiver in luchd's "asks for pairing ... `luchctl pair <id>`" refusal, or in an AirPlay device's "asks for
+/// its AirPlay password: `luchctl pair <id> <password>`".
 fn pairing_id(msg: &str) -> Option<&str> {
-    if !msg.contains("asks for pairing") {
+    if !msg.contains("asks for pairing") && !msg.contains("asks for its AirPlay password") {
         return None;
     }
     let rest = &msg[msg.find("`luchctl pair ")? + "`luchctl pair ".len()..];
-    Some(&rest[..rest.find('`')?])
+    Some(&rest[..rest.find(['`', ' '])?])
 }
 
 /// Whether a word is a pairing code (six digits, or a Miracast sink's eight-digit PIN) rather than a receiver's name.
@@ -2327,6 +2331,98 @@ async fn pair_with(p: &Luch1Proxy<'_>, id: &str, code: Option<&str>) -> Result<(
     type_code(p, id, code).await
 }
 
+/// What a pairing state asks to be typed here: the code on the TV, or an AirPlay device's password.
+#[derive(Debug, PartialEq)]
+enum Secret {
+    Code,
+    Password,
+}
+
+fn asked_for(st: &serde_json::Value) -> Option<Secret> {
+    match st["step"].as_str() {
+        Some("code") => Some(Secret::Code),
+        Some("password") => Some(Secret::Password),
+        _ => None,
+    }
+}
+
+/// What the tests type at the prompt.
+#[cfg(test)]
+static TYPED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// The code or the password typed here: in a dialog on the desktop, else at the terminal, a password unechoed.
+fn read_secret(name: &str, what: &Secret) -> Result<String, String> {
+    #[cfg(test)]
+    if let Some(t) = TYPED.lock().unwrap().clone() {
+        return Ok(t);
+    }
+    let password = *what == Secret::Password;
+    if desktop::on() && !std::io::stdin().is_terminal() {
+        return if password {
+            desktop::password(name)
+        } else {
+            desktop::code(name)
+        }
+        .ok_or_else(|| "no dialog to type it in: run `luchctl pair` in a terminal".into());
+    }
+    use std::io::Write;
+    if password {
+        print!("AirPlay password of {name}: ");
+    } else {
+        print!("Code shown on {name}: ");
+    }
+    let _ = std::io::stdout().flush();
+    // A password is not shown as it is typed. stty works on the terminal it is given as its stdin.
+    let hide = password && std::io::stdin().is_terminal();
+    let stty = |arg: &str| {
+        let _ = std::process::Command::new("stty")
+            .arg(arg)
+            .stdin(std::process::Stdio::inherit())
+            .status();
+    };
+    if hide {
+        stty("-echo");
+    }
+    let mut line = String::new();
+    let read = std::io::stdin().read_line(&mut line);
+    if hide {
+        stty("echo");
+        println!();
+    }
+    read.map_err(|e| e.to_string())?;
+    // A password is taken as typed, its spaces too; a code without the spaces around it.
+    let typed = if password {
+        line.trim_end_matches(['\r', '\n'])
+    } else {
+        line.trim()
+    };
+    if typed.is_empty() {
+        return Err(if password {
+            "no password typed".into()
+        } else {
+            "no code typed".into()
+        });
+    }
+    Ok(typed.to_string())
+}
+
+/// A lone number for the only receiver, which is an AirPlay device: it takes it only while it shows its code. A
+/// password goes only by name (`pair <id> <password>`), or luchd would keep the digits as an AirPlay 1 password.
+async fn lone_code_to(p: &Luch1Proxy<'_>, id: &str) -> Result<(), String> {
+    let st: serde_json::Value =
+        serde_json::from_str(&p.pairing(id).await.map_err(|e| e.to_string())?).unwrap_or_default();
+    let name = st["name"].as_str().unwrap_or(id);
+    match asked_for(&st) {
+        Some(Secret::Code) => Ok(()),
+        Some(Secret::Password) => Err(format!(
+            "{name} asks for its AirPlay password, not a code: `luchctl pair {id} <password>`"
+        )),
+        None => Err(format!(
+            "{name} shows no AirPlay code now: start showing on it, then type the code it shows"
+        )),
+    }
+}
+
 /// A receiver asking for pairing under `id` (Pairing): waits for its code on the TV, asks for it unless given, and
 /// hands it to luchd.
 async fn type_code(p: &Luch1Proxy<'_>, id: &str, code: Option<&str>) -> Result<(), String> {
@@ -2336,12 +2432,15 @@ async fn type_code(p: &Luch1Proxy<'_>, id: &str, code: Option<&str>) -> Result<(
     };
     let mut told = false;
     let until = std::time::Instant::now() + std::time::Duration::from_secs(70);
-    let name = loop {
+    let (name, what) = loop {
         let st: serde_json::Value =
             serde_json::from_str(&p.pairing(id).await.map_err(reason)?).unwrap_or_default();
         let name = st["name"].as_str().unwrap_or("the receiver").to_string();
+        // A code on the TV, or an AirPlay device's password: either is typed now.
+        if let Some(what) = asked_for(&st) {
+            break (name, what);
+        }
         match st["step"].as_str() {
-            Some("code") => break name,
             Some("allow") if !told => {
                 println!("{name} is asking its viewers first: allow the connection on the TV");
                 told = true;
@@ -2357,18 +2456,7 @@ async fn type_code(p: &Luch1Proxy<'_>, id: &str, code: Option<&str>) -> Result<(
     };
     let typed = match code {
         Some(c) => c.to_string(),
-        None if desktop::on() && !std::io::stdin().is_terminal() => desktop::code(&name)
-            .ok_or("no dialog to type the code in: run `luchctl pair` in a terminal")?,
-        None => {
-            use std::io::Write;
-            print!("Code shown on {name}: ");
-            let _ = std::io::stdout().flush();
-            let mut line = String::new();
-            std::io::stdin()
-                .read_line(&mut line)
-                .map_err(|e| e.to_string())?;
-            line.trim().to_string()
-        }
+        None => read_secret(&name, &what)?,
     };
     p.pair(id, &typed).await.map_err(reason)?;
     println!("paired with {name}: from now on it lets this computer in");
@@ -2735,6 +2823,8 @@ mod tests {
         luch_waits: bool,
         /// What Pair was given: (id, code).
         paired: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
+        /// The only row of Receivers is the AirPlay TV itself (no Cast way in front of it).
+        only_airplay: bool,
     }
 
     impl FakeLuchd {
@@ -2747,6 +2837,7 @@ mod tests {
                 airplay_step: "none",
                 luch_waits: false,
                 paired: Default::default(),
+                only_airplay: false,
             }
         }
     }
@@ -2833,7 +2924,7 @@ mod tests {
         async fn receivers(&self) -> Vec<ReceiverRow> {
             let on = self.showing.load(std::sync::atomic::Ordering::SeqCst);
             vec![(
-                "tv".into(),
+                if self.only_airplay { AIRPLAY_TV } else { "tv" }.into(),
                 "TV".into(),
                 String::new(),
                 String::new(),
@@ -2938,6 +3029,74 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A lone number never reaches an AirPlay TV that is not showing its code, even when it is the only receiver:
+    /// at step "password" luchd would keep the digits as its AirPlay 1 password. Only `pair <id> <password>` (or the
+    /// password field) gives a password.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lone_number_never_goes_to_an_airplay_tv_asking_for_its_password() {
+        let _bus = BUS_NAME.lock().await;
+        for (step, number) in [
+            ("password", "123456"),
+            ("password", "12345678"),
+            ("password", "1234"),
+            ("none", "123456"),
+        ] {
+            let mut fake = FakeLuchd::new(false);
+            (fake.airplay_step, fake.only_airplay) = (step, true);
+            let paired = fake.paired.clone();
+            let Some(_server) = serve(fake).await else {
+                return;
+            };
+            let args = vec!["pair".to_string(), number.to_string()];
+            let r = tokio::time::timeout(std::time::Duration::from_secs(10), run(&args))
+                .await
+                .unwrap();
+            assert!(r.is_err(), "{step} {number}: {r:?}");
+            assert!(paired.lock().unwrap().is_empty(), "{step} {number}");
+            if step == "password" && number != "1234" {
+                assert_eq!(
+                    r,
+                    Err(format!(
+                        "TV asks for its AirPlay password, not a code: `luchctl pair {AIRPLAY_TV} <password>`"
+                    ))
+                );
+            }
+        }
+    }
+
+    /// `luchctl pair <airplay-id>` with no code, the TV asking for its password: the password is asked for at once
+    /// (hidden in a terminal, a password dialog on the desktop) and goes to luchd as typed, no 70 s wait for a code.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pair_with_an_airplay_tv_asking_for_its_password_asks_for_it() {
+        let _bus = BUS_NAME.lock().await;
+        let mut fake = FakeLuchd::new(false);
+        fake.airplay_step = "password";
+        let paired = fake.paired.clone();
+        let Some(_server) = serve(fake).await else {
+            return;
+        };
+        *TYPED.lock().unwrap() = Some("open sesame 7".into());
+        let args = vec!["pair".to_string(), AIRPLAY_TV.to_string()];
+        let r = tokio::time::timeout(std::time::Duration::from_secs(10), run(&args))
+            .await
+            .expect("asked for the password, not waiting for a code");
+        *TYPED.lock().unwrap() = None;
+        assert_eq!(r, Ok(()));
+        assert_eq!(
+            paired.lock().unwrap().as_slice(),
+            [(AIRPLAY_TV.to_string(), "open sesame 7".to_string())]
+        );
+        assert_eq!(
+            asked_for(&serde_json::json!({"step": "password", "name": "TV"})),
+            Some(Secret::Password)
+        );
+        assert_eq!(
+            asked_for(&serde_json::json!({"step": "code", "name": "TV"})),
+            Some(Secret::Code)
+        );
+        assert_eq!(asked_for(&serde_json::json!({"step": "allow"})), None);
     }
 
     #[test]
@@ -3106,6 +3265,10 @@ mod tests {
             "Living room TV asks for pairing: enter the code it shows (`luchctl pair 0b6f-tv`)";
         assert_eq!(pairing_id(msg), Some("0b6f-tv"));
         assert_eq!(pairing_id("Living room TV refused the connection"), None);
+        // An AirPlay device asking for its password is asked the same way: its password is typed, then the command
+        // goes on.
+        let pw = "Living room TV asks for its AirPlay password: `luchctl pair airplay:a28cc9004060 <password>`";
+        assert_eq!(pairing_id(pw), Some("airplay:a28cc9004060"));
         assert!(pair_code("123456") && !pair_code("Living") && !pair_code("12345"));
         assert!(pair_code("12345678"), "a Miracast sink's PIN");
     }
