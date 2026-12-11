@@ -310,9 +310,9 @@ impl Draw<'_> {
                     .desired_width(f32::INFINITY),
             )
             .labelled_by(title);
-        // The digits of what was typed or pasted ("123 456"), as many as the code may have at most.
+        // The digits of what was typed or pasted ("123 456"); one too many is kept to say no to, not cut to fit.
         self.view.code.retain(|c| c.is_ascii_digit());
-        self.view.code.truncate(*digits.end());
+        self.view.code.truncate(digits.end() + 1);
         let ready = digits.contains(&self.view.code.len()) && !checking;
         let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         let text = if checking {

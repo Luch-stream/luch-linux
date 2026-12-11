@@ -277,43 +277,47 @@ fn an_airplay_code_of_four_or_six_digits_goes_to_luchd() {
 }
 
 /// The field hints at 4 digits where luchd knows the TV shows 4 (an LG, an Apple TV), else at "the code from the TV";
-/// 3 digits are not sent, nor more than 8 typed.
+/// 3 digits are not sent, nor 9.
 #[test]
 fn an_airplay_code_field_hints_and_keeps_to_four_to_eight() {
-    for (hint, says) in [(Some(4), "4 digits"), (None, "Code from the TV")] {
+    let id = "airplay:a0b1c2d3e4f5";
+    let asked = |hint: Option<usize>| {
         let mut m = model();
-        let id = "airplay:a0b1c2d3e4f5";
         m.apply(Event::CodeHint(id.into(), hint), Instant::now());
         m.start(request(id, "fast"));
         let refused =
             format!("LG TV asks for pairing: type the code it shows (`luchctl pair {id}`)");
         m.apply(Event::Mirrored(id.into(), Err(refused)), Instant::now());
-        let mut h = window(m, "en");
+        window(m, "en")
+    };
+    for (hint, says) in [(Some(4), "4 digits"), (None, "Code from the TV")] {
+        let h = asked(hint);
         assert_eq!(
             h.get_by_role(Role::TextInput)
                 .accesskit_node()
                 .placeholder(),
             Some(says)
         );
-        let field = h.get_by_role(Role::TextInput);
-        field.focus();
-        h.run_steps(2);
-        h.get_by_role(Role::TextInput).type_text("123");
-        h.run_steps(3);
-        press(&mut h, "Connect");
-        assert!(h.state().sent.is_empty(), "3 digits sent");
+    }
+    for (typed, sent) in [
+        ("123", None),
+        ("123456789", None),
+        ("1234 5678", Some("12345678")),
+    ] {
+        let mut h = asked(Some(4));
         h.get_by_role(Role::TextInput).focus();
         h.run_steps(2);
-        h.get_by_role(Role::TextInput).type_text("4567890");
+        h.get_by_role(Role::TextInput).type_text(typed);
         h.run_steps(3);
         press(&mut h, "Connect");
-        assert_eq!(
-            h.state().sent,
-            [Command::Pair {
+        let want: Vec<Command> = sent
+            .map(|code| Command::Pair {
                 id: id.into(),
-                code: "12345678".into(),
-            }]
-        );
+                code: code.into(),
+            })
+            .into_iter()
+            .collect();
+        assert_eq!(h.state().sent, want, "{typed}");
     }
 }
 

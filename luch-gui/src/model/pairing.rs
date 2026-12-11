@@ -37,6 +37,9 @@ pub struct Pairing {
     pub failed: bool,
     /// What waits for it.
     pub then: After,
+    /// An AirPlay TV's show asked for again after a wrong code (it has no Connect): its answer either asks for the
+    /// new code or ends this pairing (`retry_answered`).
+    pub retrying: bool,
 }
 
 impl Model {
@@ -55,11 +58,12 @@ impl Model {
     }
 
     pub(super) fn ask_pairing(&mut self, id: String, step: Step, then: After) {
-        // An AirPlay TV asked again after a wrong code: what went wrong stays said over its new code.
+        // An AirPlay TV asked again after a wrong code: what went wrong stays said over its new code (luchd's
+        // PairChanged may have come first and set the step already).
         let error = self
             .pairing
             .take()
-            .filter(|p| p.id == id && p.step == Step::Idle)
+            .filter(|p| p.id == id && p.retrying)
             .and_then(|p| p.error);
         self.pairing = Some(Pairing {
             id,
@@ -68,6 +72,7 @@ impl Model {
             checking: false,
             failed: false,
             then,
+            retrying: false,
         });
     }
 
@@ -95,7 +100,34 @@ impl Model {
             return Vec::new();
         };
         (pairing.failed, pairing.error, pairing.step) = (false, None, Step::Idle);
+        if airplay(&pairing.id) {
+            // No Connect for an AirPlay TV: the show asked for again makes it show a new code.
+            pairing.retrying = true;
+            let then = pairing.then.clone();
+            return self.run(then);
+        }
         vec![Command::Connect(pairing.id.clone())]
+    }
+
+    /// The answer to a show asked for again for an AirPlay TV after a wrong code (`ids`: the TVs it went to), when it
+    /// is no question for a code (that one is `asks_for_pairing`'s): it started, so nothing is asked any more; or it
+    /// failed (the TV locked out after wrong tries, went away), and the pairing ends with why.
+    pub(super) fn retry_answered(&mut self, ids: &[&str], answer: &Result<(), String>) {
+        let Some(pairing) = self
+            .pairing
+            .as_mut()
+            .filter(|p| p.retrying && ids.contains(&p.id.as_str()))
+        else {
+            return;
+        };
+        match answer {
+            Err(why) if refusal(why).is_some() => {}
+            Ok(()) => self.pairing = None,
+            Err(why) => {
+                pairing.error = Some(why.clone());
+                (pairing.retrying, pairing.checking, pairing.failed) = (false, false, true);
+            }
+        }
     }
 
     pub(super) fn pairing_changed(&mut self, id: &str, step: Step) -> Vec<Command> {
@@ -105,6 +137,8 @@ impl Model {
         match step {
             // Also when the code was typed elsewhere, in a terminal or the GNOME menu.
             Step::Paired => return self.paired_now(),
+            // The failed Pair of an AirPlay TV being asked again: its new code or its end comes with that answer.
+            Step::Failed(_) if pairing.retrying => {}
             Step::Failed(why) => {
                 pairing.error = Some(why);
                 (pairing.checking, pairing.failed) = (false, true);
@@ -129,6 +163,7 @@ impl Model {
                     // No Connect for an AirPlay TV: the show asked for again makes it show a new code, and its
                     // refusal asks for that one (ask_pairing).
                     pairing.step = Step::Idle;
+                    pairing.retrying = true;
                     let then = pairing.then.clone();
                     return self.run(then);
                 }
@@ -268,10 +303,27 @@ mod tests {
             m.code_answered(ID, Err(wrong.into())),
             [Command::Mirror(req)]
         );
+        // luchd's Pair failed and its new code come as PairChanged first, the Mirror's refusal after.
+        m.apply(
+            Event::PairingChanged(ID.into(), Step::Failed(wrong.into())),
+            Instant::now(),
+        );
+        m.apply(Event::PairingChanged(ID.into(), Step::Code), Instant::now());
         m.apply(Event::Mirrored(ID.into(), Err(refused)), Instant::now());
         let p = m.pairing.as_ref().unwrap();
         assert_eq!((p.id.as_str(), &p.step, p.failed), (ID, &Step::Code, false));
         assert_eq!(p.error.as_deref(), Some(wrong));
+        // Wrong again, and the TV locks out: the pairing ends with why, not a spinner.
+        m.send_code("5678");
+        m.code_answered(ID, Err(wrong.into()));
+        let locked = "LG TV: it refuses new tries for a while after wrong codes";
+        m.apply(
+            Event::Mirrored(ID.into(), Err(locked.into())),
+            Instant::now(),
+        );
+        let p = m.pairing.as_ref().unwrap();
+        assert!(p.failed && !p.retrying);
+        assert_eq!(p.error.as_deref(), Some(locked));
     }
 
     #[test]

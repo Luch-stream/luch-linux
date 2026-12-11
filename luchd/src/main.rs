@@ -6686,10 +6686,11 @@ async fn airplay_refusal(
         }
         Fail::Password => {
             let state = ask("password");
-            st.lock()
-                .await
-                .pairing
-                .insert(id.to_string(), state.clone());
+            // A code it showed before and nobody typed is no longer asked for: what is typed now is the password.
+            let mut s = st.lock().await;
+            s.airplay_codes.remove(id);
+            s.pairing.insert(id.to_string(), state.clone());
+            drop(s);
             pair_changed(conn, id, &state).await;
             fdo::Error::AccessDenied(format!(
                 "{name} asks for its AirPlay password: `luchctl pair {id} <password>`"
@@ -7540,11 +7541,20 @@ async fn airplay_pair(
         ));
     }
     // The code the TV shows goes on as its digits alone (as many as the TV makes it); one that cannot be it is
-    // refused here and the TV's code stays pending, for the right one. A password goes as typed.
-    let digits = if st.lock().await.airplay_codes.contains_key(&d.id) {
-        Some(airplay::clean_code(code).map_err(fdo::Error::InvalidArgs)?)
-    } else {
-        None
+    // refused here and the TV's code stays pending, for the right one. A password goes as typed. The pending code is
+    // taken under one lock: a second Pair meanwhile finds none.
+    let pending = {
+        let mut s = st.lock().await;
+        match s.airplay_codes.remove(&d.id) {
+            Some(p) => match airplay::clean_code(code) {
+                Ok(digits) => Some((p, digits)),
+                Err(e) => {
+                    s.airplay_codes.insert(d.id.clone(), p);
+                    return Err(fdo::Error::InvalidArgs(e));
+                }
+            },
+            None => None,
+        }
     };
     let tv::Control::AirPlay(info) = &d.control else {
         return Err(fdo::Error::Failed(format!(
@@ -7555,14 +7565,10 @@ async fn airplay_pair(
     let target = airplay::target(d, info, sender_id, host)
         .ok_or_else(|| fdo::Error::NotSupported(format!("{} cannot play from here", d.name)))?;
     let dir = config_dir().map_err(|e| fdo::Error::Failed(e.to_string()))?;
-    let pending = st.lock().await.airplay_codes.remove(&d.id);
     let done = match (pending, target.proto) {
-        (Some(p), _) => p
-            .finish(digits.as_deref().unwrap_or(code))
-            .await
-            .and_then(|pairing| {
-                airplay::save_pairing(&dir, &d.id, &d.name, &pairing).map_err(|e| e.to_string())
-            }),
+        (Some((p, digits)), _) => p.finish(&digits).await.and_then(|pairing| {
+            airplay::save_pairing(&dir, &d.id, &d.name, &pairing).map_err(|e| e.to_string())
+        }),
         (None, airplay::session::Proto::AirPlay2) => {
             airplay::session::pair_with_password(&target, code)
                 .await
