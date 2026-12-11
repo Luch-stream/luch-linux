@@ -70,6 +70,16 @@ pub fn refusal(message: &str) -> Option<(String, Step)> {
     Some((id.into(), step))
 }
 
+/// luchd's refusal of an AirPlay 1 password kept unchecked, at the next show ("… asks for its AirPlay password
+/// again, the one typed did not work: `luchctl pair …`"): its words before the command, for the password field.
+pub fn password_refused(message: &str) -> Option<&str> {
+    if !message.contains("asks for its AirPlay password again") {
+        return None;
+    }
+    let end = message.find(": `luchctl pair ").unwrap_or(message.len());
+    Some(message[..end].trim())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

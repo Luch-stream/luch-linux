@@ -203,7 +203,12 @@ impl Model {
         // The TV wants a code: the same question as before a first show, with nothing to do after it.
         if let Some(s) = status.as_ref().filter(|s| s.step == Step::Pairing) {
             if self.pairing.is_none() {
-                self.ask_pairing(s.key.clone(), crate::pairing::Step::Code, After::Nothing);
+                self.ask_pairing(
+                    s.key.clone(),
+                    crate::pairing::Step::Code,
+                    After::Nothing,
+                    "",
+                );
             }
         }
         self.direct = status;

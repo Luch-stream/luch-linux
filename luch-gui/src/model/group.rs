@@ -228,7 +228,7 @@ impl Model {
                 }
                 match (refusal(&why), request) {
                     (Some((id, step)), Some(request)) => {
-                        self.ask_pairing(id, step, After::Group(request))
+                        self.ask_pairing(id, step, After::Group(request), &why)
                     }
                     _ => self.group_error = Some(GroupError::Start(why)),
                 }
@@ -266,7 +266,7 @@ impl Model {
                         id: id.into(),
                         role,
                     };
-                    self.ask_pairing(pair, step, then);
+                    self.ask_pairing(pair, step, then, &why);
                 }
                 None => self.group_error = Some(GroupError::Add(why)),
             }
