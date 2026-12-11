@@ -3280,7 +3280,7 @@ fn pipeline(
     // The NV12 modifiers vapostproc offers on this GPU (they differ per driver: Intel's tiled ones do not negotiate
     // on AMD and the other way round); a list of the usual ones when its caps say nothing. LUCH_DRM_FORMAT overrides.
     let drm = std::env::var("LUCH_DRM_FORMAT")
-        .map(|d| format!("\"{d}\""))
+        .map(|d| format!("\"{}\"", drm_format_spelled(&d)))
         .or_else(|e| if on_gpu { Err(e) } else { Ok(String::new()) })
         .unwrap_or_else(|_| {
             let offered = vapostproc_nv12_formats();
@@ -3491,16 +3491,28 @@ fn gst_encoder(e: &str, pic: Picture) -> String {
     format!("{pace}! {enc} ! video/x-h264,stream-format=byte-stream,alignment=au{profile} ")
 }
 
-/// The NV12 modifiers tried when vapostproc's caps list none: Intel Y-tiled, AMD DCC, AMD 64KB tiled, linear.
+/// The NV12 modifiers tried when vapostproc's caps list none: Intel Y-tiled, AMD DCC, AMD 64KB tiled, linear. Linear
+/// is a bare "NV12": GStreamer writes a drm-format without a modifier when it is linear, and does not read "NV12:0x0".
 const FALLBACK_DRM_FORMATS: [&str; 4] = [
     "NV12:0x0100000000000009",
     "NV12:0x0200000010401b04",
     "NV12:0x0200000000082305",
-    "NV12:0x0",
+    "NV12",
 ];
 
+/// A drm-format as GStreamer spells it: linear ("NV12:0x0", "NV12:0x0000000000000000") as the bare fourcc. Caps
+/// compare drm-formats as strings, so another spelling of linear never links (GlitchTip 149-193).
+fn drm_format_spelled(f: &str) -> String {
+    match f.split_once(':') {
+        Some((fourcc, m)) if u64::from_str_radix(m.trim_start_matches("0x"), 16) == Ok(0) => {
+            fourcc.to_string()
+        }
+        _ => f.to_string(),
+    }
+}
+
 /// The NV12 `drm-format`s of a DMA_DRM caps (vapostproc's src template, probed from the driver): the VA-API encoder
-/// imports NV12 only. A plain "NV12" is linear.
+/// imports NV12 only. A plain "NV12" is linear, and stays so spelled.
 fn nv12_drm_formats(caps: &gst::Caps) -> Vec<String> {
     let mut v: Vec<String> = Vec::new();
     for s in caps.iter() {
@@ -3514,12 +3526,8 @@ fn nv12_drm_formats(caps: &gst::Caps) -> Vec<String> {
                 .map(|l| l.iter().filter_map(|x| x.get::<String>().ok()).collect())
         });
         for f in all.unwrap_or_default() {
-            let f = if f == "NV12" {
-                "NV12:0x0".to_string()
-            } else {
-                f
-            };
-            if f.starts_with("NV12:") && !v.contains(&f) {
+            let f = drm_format_spelled(&f);
+            if (f == "NV12" || f.starts_with("NV12:")) && !v.contains(&f) {
                 v.push(f);
             }
         }
@@ -9522,11 +9530,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             nv12_drm_formats(&caps),
-            [
-                "NV12:0x0200000000082305",
-                "NV12:0x0200000010401b04",
-                "NV12:0x0"
-            ]
+            ["NV12:0x0200000000082305", "NV12:0x0200000010401b04", "NV12"]
         );
         // One modifier alone is a plain string, not a list (an Intel card).
         let one: gst::Caps =
@@ -9534,6 +9538,14 @@ mod tests {
                 .parse()
                 .unwrap();
         assert_eq!(nv12_drm_formats(&one), ["NV12:0x0100000000000009"]);
+        // Linear however written is GStreamer's bare "NV12"; a modifier stays as it is.
+        assert_eq!(drm_format_spelled("NV12:0x0"), "NV12");
+        assert_eq!(drm_format_spelled("NV12:0x0000000000000000"), "NV12");
+        assert_eq!(drm_format_spelled("NV12"), "NV12");
+        assert_eq!(
+            drm_format_spelled("NV12:0x0100000000000009"),
+            "NV12:0x0100000000000009"
+        );
         // No DMA_DRM at all: nothing, and the pipeline keeps its list.
         let none: gst::Caps = "video/x-raw, format=(string)NV12".parse().unwrap();
         assert!(nv12_drm_formats(&none).is_empty());
@@ -9551,12 +9563,34 @@ mod tests {
         assert_eq!(nv12_drm_formats(&filter).len(), 4);
     }
 
+    /// GlitchTip 149-193 (AMD on ALT 11 and CachyOS, luchd 0.6.2 to 0.7.0): vapostproc offered linear NV12 only, which
+    /// GStreamer spells "NV12" (a drm-format never says ":0x0", and "NV12:0x0" does not even parse as one); the
+    /// pipeline asked for "NV12:0x0" and every start failed with "could not link vapostproc7 to v". What vapostproc
+    /// offers, and the list the pipeline falls back on when it says nothing, both link to the encoder's caps.
+    #[test]
+    fn a_linear_nv12_that_vapostproc_offers_links_to_the_encoders_caps() {
+        gst::init().unwrap();
+        let amd = "video/x-raw(memory:DMABuf), format=(string)DMA_DRM, drm-format=(string)NV12";
+        let offered = nv12_drm_formats(&amd.parse().unwrap());
+        let fallback = FALLBACK_DRM_FORMATS.iter().map(|s| s.to_string()).collect();
+        for drm in [drm_caps_list(offered), drm_caps_list(fallback)] {
+            // vapostproc as the GPU's driver opens it: a capsfilter that puts out only what it offers.
+            let desc = format!(
+                "fakesrc ! capsfilter name=vapostproc7 caps=\"{amd}\" ! {} ! appsink name=v",
+                va_caps(&drm, 1920, 1080)
+            );
+            if let Err(e) = gst::parse::launch(&desc) {
+                panic!("{drm}: {e}");
+            }
+        }
+    }
+
     /// vapostproc converts with the matrix the stream's VUI says (BT.709), at 4K and at a small rung alike.
     #[test]
     fn vapostproc_converts_with_bt709_at_every_size() {
         gst::init().unwrap();
         for (w, h) in [(3840, 2160), (1024, 576)] {
-            let caps = va_caps("\"NV12:0x0\"", w, h);
+            let caps = va_caps("\"NV12\"", w, h);
             assert!(caps.contains("colorimetry=bt709"), "{caps}");
             let parsed: gst::Caps = caps.parse().unwrap();
             let s = parsed.structure(0).unwrap();

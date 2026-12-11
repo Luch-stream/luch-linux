@@ -576,6 +576,36 @@ fn cut(s: &str) -> String {
     format!("{}…", &s[..i])
 }
 
+/// `message` with GStreamer's elements by their factory's name: GStreamer names each element it makes the factory's
+/// name and a number counted on through the process (vapostproc7, pipeline0, x264enc12), so the same failure would
+/// read differently on each try. A word is taken for one when it is lowercase, its number follows five characters
+/// or more and those end in three letters; h264, mpeg4, gfx1100, card1, enp34s0 and renderD128 keep their numbers.
+pub fn element_names(message: &str) -> String {
+    let mut out = String::with_capacity(message.len());
+    let mut word = String::new();
+    let flush = |w: &mut String, out: &mut String| {
+        let stem = w.trim_end_matches(|c: char| c.is_ascii_digit());
+        let element = stem.len() < w.len()
+            && stem.len() >= 5
+            && stem
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            && stem.bytes().rev().take(3).all(|b| b.is_ascii_lowercase());
+        out.push_str(if element { stem } else { w.as_str() });
+        w.clear();
+    };
+    for c in message.chars() {
+        if c.is_alphanumeric() {
+            word.push(c);
+        } else {
+            flush(&mut word, &mut out);
+            out.push(c);
+        }
+    }
+    flush(&mut word, &mut out);
+    out
+}
+
 /// The words of a message that change from one time to the next (numbers, hex) as `#`.
 fn shape(message: &str) -> String {
     let mut out = String::with_capacity(message.len());
@@ -1399,7 +1429,7 @@ fn report_with(
     let r = Record {
         kind,
         component: tag(component),
-        message: cut(&sc.text(message.trim())),
+        message: cut(&sc.text(&element_names(message.trim()))),
         location: location.map(|l| sc.text(&l)),
         frames: frames
             .into_iter()
@@ -1824,6 +1854,33 @@ mod tests {
             signature("panic", "panic", "boom", &[], Some("luchd/src/main.rs:12")),
             "panic|panic|boom|luchd/src/main.rs"
         );
+    }
+
+    /// GlitchTip 149-193: each new try of a show built new GStreamer elements, numbered on (vapostproc7, 13, 19...),
+    /// and each number made a new issue. A lowercase name (five characters or more, the last three letters) with
+    /// a number on its end is GStreamer's name of an element and loses the number; a codec, a device or a version
+    /// keeps it.
+    #[test]
+    fn gstreamer_elements_lose_their_numbers_so_one_failure_is_one_issue() {
+        let a = "mirroring failed: pipeline: could not link vapostproc93 to v, vapostproc93 can't handle caps \
+                 video/x-raw(memory:DMABuf), format=(string)DMA_DRM, drm-format=(string){ NV12:0x0 }, width=(int)1920";
+        let b = a.replace("vapostproc93", "vapostproc7");
+        assert_eq!(
+            element_names(a),
+            "mirroring failed: pipeline: could not link vapostproc to v, vapostproc can't handle caps \
+             video/x-raw(memory:DMABuf), format=(string)DMA_DRM, drm-format=(string){ NV12:0x0 }, width=(int)1920"
+        );
+        assert_eq!(element_names(a), element_names(&b));
+        assert_eq!(
+            element_names("/GstPipeline:pipeline0/GstPipeWireSrc:pipewiresrc12: stream error, queue3 x264enc0"),
+            "/GstPipeline:pipeline/GstPipeWireSrc:pipewiresrc: stream error, queue x264enc"
+        );
+        for kept in [
+            "h264_vaapi av1_vaapi hevc vp9 mpeg4 libx264 gfx1100",
+            "/dev/dri/renderD128 enp34s0 wlan0 card1 x86_64 GLIBC_2.39 (os error 232) UTF8",
+        ] {
+            assert_eq!(element_names(kept), kept);
+        }
     }
 
     fn sample(dir: &Path) -> Value {
