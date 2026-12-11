@@ -49,7 +49,7 @@ line on what it is and why to choose it.
 |---|---|
 | `src/*.svg` | the drawings, 16×16, with strokes: edit these; every way's screen is the same rectangle (x 1.75–14.25, y 2.75–12.25, corners 2) |
 | `src/luch-beams.py` | draws Luch's mark into `src/luch.svg` (one ink) and `src/color/luch.svg` (its own pastel colours) |
-| `ways.json` | the words, English and Russian: each way's name, one line on what and why, the screen's delay, what it can do; the badges; why something is greyed out |
+| `ways.json` | the words, English, Russian and Ukrainian: each way's name, one line on what and why, the screen's delay, what it can do; the badges; why something is greyed out |
 | `build.py` | makes everything below from `src/` and `ways.json` (needs `pip install picosvg` and `rsvg-convert`) |
 | `symbolic/*-symbolic.svg` | fills only, `#222`: GNOME recolours them; macOS template images come from these |
 | `color/*.svg` | the same in each way's colour |

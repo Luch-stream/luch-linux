@@ -95,9 +95,10 @@ function gicon(id) {
 
 // ponytail: two-language table instead of gettext; switch to gettext when a third language arrives.
 const RU = GLib.get_language_names().some(l => l.startsWith('ru'));
+const LANG = Ways.langOf(GLib.get_language_names()); // 'en', 'ru' or 'uk': the words of the ways have all three
 const G = Group.words(RU); // the words of showing on several TVs (group.js)
 const U = Update.words(RU); // the words of updating (update.js)
-const W = Ways.words(RU); // the words of the ways to a TV (ways.js)
+const W = Ways.words(LANG); // the words of the ways to a TV (ways.js)
 const T = RU ? {
     title: 'Луч',
     header: 'Показ экрана на ТВ',
@@ -1452,7 +1453,7 @@ class LuchToggle extends QuickMenuToggle {
 
     /** How a row's TV is reached: the way luchd picks, or the one picked by hand. */
     _view(id) {
-        return Ways.rowView(id, this._devices.get(id), this._forced.get(id), RU);
+        return Ways.rowView(id, this._devices.get(id), this._forced.get(id), LANG);
     }
 
     /** A way picked by hand for a TV (null: let luchd pick again), kept for this session while that way is there. */

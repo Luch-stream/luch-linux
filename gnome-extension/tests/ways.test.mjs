@@ -42,18 +42,46 @@ test('every way, badge and other icon has its drawing, the same as the shared on
     }
 });
 
-test('every kind luchd has is a way with words in both languages', () => {
+test('every kind luchd has is a way with words in every language', () => {
     const kinds = [...tv.matchAll(/Kind::\w+ => "(\w+)"/g)].map(m => m[1]);
     assert.ok(kinds.includes('luch') && kinds.includes('dlna'), kinds.join());
     for (const k of kinds)
         assert.equal(Ways.wayOf(k), k);
     for (const [way, w] of Object.entries(shared.ways)) {
-        for (const lang of ['en', 'ru']) {
+        for (const lang of ['en', 'ru', 'uk']) {
             assert.ok(w.name[lang] && w.line[lang], `${way} ${lang}`);
             if (w.line_no_mirror)
                 assert.ok(w.line_no_mirror[lang], `${way} ${lang}`);
         }
     }
+});
+
+// A badge, a word or a reason added without one of the languages would show in English.
+test('every text of the words is in every language, with the same {way}', () => {
+    const entries = [];
+    const walk = (v, at) => {
+        if (v && typeof v === 'object' && 'en' in v)
+            entries.push([at, v]);
+        else if (v && typeof v === 'object' && !Array.isArray(v))
+            Object.entries(v).forEach(([k, x]) => walk(x, `${at}.${k}`));
+    };
+    walk(shared, 'ways.json');
+    assert.ok(entries.length > 30, `${entries.length}`);
+    for (const [at, v] of entries) {
+        assert.deepEqual(Object.keys(v), ['en', 'ru', 'uk'], at);
+        for (const lang of ['ru', 'uk'])
+            assert.equal(v[lang].includes('{way}'), v.en.includes('{way}'), `${at} ${lang}`);
+    }
+});
+
+test('the language of the words follows the person\'s languages', () => {
+    assert.equal(Ways.langOf(['uk_UA.UTF-8', 'uk_UA', 'uk.UTF-8', 'uk', 'C']), 'uk');
+    assert.equal(Ways.langOf(['ru_RU.UTF-8', 'ru', 'C']), 'ru');
+    assert.equal(Ways.langOf(['en_GB.UTF-8', 'en', 'ru', 'C']), 'ru');
+    assert.equal(Ways.langOf(['uk', 'ru', 'C']), 'uk');
+    assert.equal(Ways.langOf(['de_DE.UTF-8', 'de', 'C']), 'en');
+    assert.equal(Ways.words('uk').via('dlna'), 'через DLNA');
+    assert.equal(Ways.words('uk').greyed('media', 'mice'), 'Miracast через мережу не відтворює файли');
 });
 
 test('the way is told by the kind, the id where the kind says too little', () => {
@@ -81,7 +109,7 @@ test('badges say what the way can, and only Luch is fast', () => {
 });
 
 test('a row shows the way luchd picked, every way with its line, the automatic one first', () => {
-    const v = Ways.rowView('cast:1c4f', castAndDlna, undefined, false);
+    const v = Ways.rowView('cast:1c4f', castAndDlna, undefined, 'en');
     assert.equal(v.way, 'cast');
     assert.equal(v.id, 'cast:1c4f');
     assert.equal(v.forced, false);
@@ -91,11 +119,11 @@ test('a row shows the way luchd picked, every way with its line, the automatic o
     assert.equal(v.ways[0].line, shared.ways.cast.line_no_mirror.en);
     assert.equal(v.ways[1].line, shared.ways.dlna.line.en);
     assert.equal(Ways.castOptions(v), '');
-    assert.deepEqual(Ways.missing(v, Ways.words(false)), ['Google Cast cannot show this screen']);
+    assert.deepEqual(Ways.missing(v, Ways.words('en')), ['Google Cast cannot show this screen']);
 });
 
 test('a way picked by hand is the one used, and Cast is told so', () => {
-    const v = Ways.rowView('cast:1c4f', castAndDlna, 'dlna', true);
+    const v = Ways.rowView('cast:1c4f', castAndDlna, 'dlna', 'ru');
     assert.equal(v.way, 'dlna');
     assert.equal(v.id, 'dlna:5f1c');
     assert.equal(v.forced, true);
@@ -104,22 +132,22 @@ test('a way picked by hand is the one used, and Cast is told so', () => {
     assert.match(v.line, /^Почти любой умный ТВ/);
     assert.equal(Ways.castOptions(v), '{"transport":"dlna"}');
     // A way the TV no longer has: back to the automatic one.
-    assert.equal(Ways.rowView('cast:1c4f', castAndDlna, 'airplay', false).way, 'cast');
+    assert.equal(Ways.rowView('cast:1c4f', castAndDlna, 'airplay', 'en').way, 'cast');
 });
 
 test('without Devices (an older luchd) the id tells the way', () => {
-    const luch = Ways.rowView('3f0c2a8e-9d1b', undefined, undefined, false);
+    const luch = Ways.rowView('3f0c2a8e-9d1b', undefined, undefined, 'en');
     assert.equal(luch.way, 'luch');
     assert.deepEqual(luch.badges, ['fast', 'mirror', 'media']);
-    assert.deepEqual(Ways.missing(luch, Ways.words(false)), []);
-    const dlna = Ways.rowView('dlna:5f1c', undefined, undefined, true);
+    assert.deepEqual(Ways.missing(luch, Ways.words('en')), []);
+    const dlna = Ways.rowView('dlna:5f1c', undefined, undefined, 'ru');
     assert.equal(dlna.way, 'dlna');
     assert.equal(dlna.ways.length, 1);
-    assert.deepEqual(Ways.missing(dlna, Ways.words(true)), ['Через DLNA экран не показать']);
-    const roku = Ways.rowView('roku:1', {id: 'roku:1', kind: 'roku', can: ['media']}, undefined, false);
+    assert.deepEqual(Ways.missing(dlna, Ways.words('ru')), ['Через DLNA экран не показать']);
+    const roku = Ways.rowView('roku:1', {id: 'roku:1', kind: 'roku', can: ['media']}, undefined, 'en');
     assert.equal(roku.way, null);
     assert.equal(roku.name, 'roku');
-    assert.deepEqual(Ways.missing(roku, Ways.words(false)), []);
+    assert.deepEqual(Ways.missing(roku, Ways.words('en')), []);
 });
 
 test('the menu asks luchd for Devices, mirrors and casts over the way in use', () => {
