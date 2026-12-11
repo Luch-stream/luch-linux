@@ -126,6 +126,12 @@ PlasmoidItem {
     }
     property string notice: ""
     Timer { id: noticeTimer; interval: 15000; onTriggered: root.notice = "" }
+    // Given up: an AirPlay TV's code waits in luchd, which sends the TV nothing meanwhile; `stop` lets it go.
+    function cancelPairing() {
+        const p = pairing
+        pairing = null
+        if (p && p.id.indexOf("airplay:") === 0) exec.run(ctl + "stop " + p.id, () => {})
+    }
     property bool pairBusy: false
     function pair(code) {
         const p = pairing
@@ -134,9 +140,13 @@ PlasmoidItem {
         exec.run(ctl + "pair " + p.id + " " + digits, (rc, out) => {
             pairBusy = false
             if (rc === 0) { pairing = null; act(p.id, p.what); return }
+            // Locked out after wrong codes, or the code no longer waits: luchd's words (how long to wait), and no new
+            // show asked for now (luchd would send the TV nothing anyway). A wrong code: the show again, for a new code.
+            const why = out.trim().split("\n").pop().replace(/^luchctl: /, "")
+            const wait = why.indexOf("try again in") >= 0 || why.indexOf("no longer shows") >= 0
             pairing = { id: p.id, what: p.what, name: p.name,
-                        err: tr("The code did not fit. The TV shows a new one: type that.", "Код не подошёл. На ТВ теперь новый — введите его.", "Код не підійшов. На ТБ тепер новий — введіть його.") }
-            act(p.id, p.what)
+                        err: wait ? why : tr("The code did not fit. The TV shows a new one: type that.", "Код не подошёл. На ТВ теперь новый — введите его.", "Код не підійшов. На ТБ тепер новий — введіть його.") }
+            if (!wait) act(p.id, p.what)
         })
     }
 
@@ -273,7 +283,7 @@ PlasmoidItem {
                     text: root.pairBusy ? root.tr("Pairing…", "Подключаем…", "Підключаю…") : root.tr("Pair", "Подключить", "Підключити")
                     onClicked: root.pair(codeField.text)
                 }
-                PC3.Button { Layout.fillWidth: true; flat: true; text: root.tr("Cancel", "Отмена", "Скасувати"); onClicked: root.pairing = null }
+                PC3.Button { Layout.fillWidth: true; flat: true; text: root.tr("Cancel", "Отмена", "Скасувати"); onClicked: root.cancelPairing() }
             }
         }
 

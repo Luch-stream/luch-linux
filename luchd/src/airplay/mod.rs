@@ -10,7 +10,7 @@
 pub mod capture;
 mod fairplay;
 pub mod group;
-mod hap;
+pub(crate) mod hap;
 mod md5;
 pub mod play;
 mod plist;

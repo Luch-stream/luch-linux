@@ -109,8 +109,13 @@ the password as typed; it pairs, the pairing is kept
 in `~/.config/luch/airplay.json`, and the next `Mirror` needs nothing. An AirPlay 1 password is kept unchecked
 (nothing to check it against then): the next `Mirror` checks it, and a refusal of it forgets it and asks again ("...
 asks for its AirPlay password again, the one typed did not work: ...", `password` with `wrong` true). A `code` or
-`password` asked is let go after 60 s (about as long as a TV shows its code), at once when the TV closes the pairing's
-connection, and when a session starts: `PairChanged` then says `{"step": "none"}`. `luchctl pair <digits>` gives a
+`password` asked is let go after 3 min, at once when the TV closes the pairing's connection, on `StopMirror(id)` (the
+person gave up), and when a session starts: `PairChanged` then says `{"step": "none"}`. While a TV's code waits, nothing
+is sent to it: a `Mirror` (or a cast) meanwhile answers the same "asks for pairing" and repeats `PairChanged` `code`,
+with no new code on the TV. A TV that refuses new tries after wrong codes (HomeKit's backoff) gets nothing until the
+time it said is over: `Mirror` and `Pair` answer "... refuses new tries for a while after wrong codes: try again in N
+s". A code typed for a TV that asked for one, with none waiting any more, is refused ("no longer shows that code"),
+never sent as a password. `luchctl pair <digits>` gives a
 lone number only to an AirPlay TV at step `code`, never as a password. A device that refuses this computer (a Mac whose
 "Allow AirPlay for" is "Current User") is told with the setting to change; a busy one with `Failed`.
 Its `Stats`: `sender` (`fps`: packets a second, `mbps`) and `airplay`: `proto` (`airplay2` or `raop`), `pairing`
@@ -490,7 +495,8 @@ been opened once (`Connect` or `Mirror`). It never connects by itself. For a TV 
 
 ### `StopMirror(s id)`
 
-Stops mirroring and tells the receiver (`stop`). The control channel stays open.
+Stops mirroring and tells the receiver (`stop`). The control channel stays open. For an AirPlay TV whose code waits (`Pairing` step `code`): gives that pairing
+up instead, and the TV takes its code away.
 
 ### `Stats(s id) → s`
 

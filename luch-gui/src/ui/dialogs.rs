@@ -289,11 +289,11 @@ impl Draw<'_> {
                 d.code(ui, title, &pairing.id, pairing.checking);
             }
             if widgets::wide(ui, &d.texts.t("cancel")).clicked() {
-                d.model.cancel_pairing();
+                d.out.extend(d.model.cancel_pairing());
             }
         });
         if closed {
-            self.model.cancel_pairing();
+            self.out.extend(self.model.cancel_pairing());
         }
     }
 

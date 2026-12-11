@@ -1016,8 +1016,13 @@ class LuchToggle extends QuickMenuToggle {
                 this._codeDialogs.delete(id);
                 this._onTrayChanged(this._trayState(this._mirroring));
             }
-            if (code === null)
+            if (code === null) {
+                // Given up: an AirPlay TV's code waits in luchd, which sends the TV nothing meanwhile (LUCH-6K);
+                // StopMirror lets it go. One luchd let go already answers "not mirroring": nothing to tell.
+                if (id.startsWith('airplay:') && askedFor(state) === 'code')
+                    this._proxy.StopMirrorAsync(id).catch(() => {});
                 return;
+            }
             this._typing.add(id);
             try {
                 await this._proxy.PairAsync(id, code);

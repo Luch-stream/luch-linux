@@ -96,9 +96,15 @@ impl Model {
         }]
     }
 
-    /// Gives up. luchd has no way to end a pairing from here: the receiver stops showing the code by itself.
-    pub fn cancel_pairing(&mut self) {
-        self.pairing = None;
+    /// Gives up. An AirPlay TV's code waits in luchd (no new try goes to the TV meanwhile): StopMirror lets it go, and
+    /// the TV takes its code away. A Luch receiver stops showing its code by itself.
+    pub fn cancel_pairing(&mut self) -> Vec<Command> {
+        match self.pairing.take() {
+            Some(p) if airplay(&p.id) && p.step == Step::Code && !p.checking => {
+                vec![Command::Stop(p.id)]
+            }
+            _ => Vec::new(),
+        }
     }
 
     /// Asks the receiver again after a pairing that failed.
@@ -485,7 +491,16 @@ mod tests {
     #[test]
     fn giving_up_closes_the_question() {
         let mut m = asked();
-        m.cancel_pairing();
+        assert!(m.cancel_pairing().is_empty());
+        assert_eq!(m.pairing, None);
+    }
+
+    /// LUCH-6K: an AirPlay TV's code waits in luchd, which sends the TV nothing meanwhile: giving up lets it go.
+    #[test]
+    fn giving_up_an_airplay_code_lets_luchd_let_it_go() {
+        let mut m = Model::default();
+        m.ask_pairing("airplay:tv".into(), Step::Code, After::Nothing, "");
+        assert_eq!(m.cancel_pairing(), [Command::Stop("airplay:tv".into())]);
         assert_eq!(m.pairing, None);
     }
 
