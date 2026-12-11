@@ -187,6 +187,14 @@ udevadm trigger --name-match=uinput 2>/dev/null || :
 %_libdir/phosh/plugins/luch-quick-setting.plugin
 
 %changelog
+* Fri Dec 11 2026 Anton Palgunov <toxblh@gmail.com> 0.7.1-alt0.1
+- New version 0.7.1: AirPlay TV codes of 4 to 8 digits and AirPlay
+  passwords; subtitles of a converted film (text ones beside it, a forced
+  picture one burnt in); IPv6; Quit Luch, Settings and Start at login in the
+  tray menu; fast mode kept after an update with one password; AMD's VA-API
+  picture links to the encoder again; install.sh never waits on the package
+  manager; Ukrainian translation.
+
 * Thu Dec 10 2026 Anton Palgunov <toxblh@gmail.com> 0.7.0-alt0.1
 - New version 0.7.0: Move to (a show goes to another TV in one step); files a
   TV cannot play are converted, HDR kept or tone-mapped; sound to Google Cast

@@ -124,6 +124,8 @@ pub enum Fail {
     Code(Box<PendingCode>),
     /// It wants its AirPlay password (`pair` with it).
     Password,
+    /// It refused the AirPlay 1 password kept for it (Pair keeps one unchecked: nothing to check it against then).
+    WrongPassword,
     /// A kept pairing it no longer takes.
     Unpaired(String),
     Busy,
@@ -136,6 +138,7 @@ impl std::fmt::Display for Fail {
         match self {
             Fail::Code(_) => write!(f, "it shows a code on its screen to type here"),
             Fail::Password => write!(f, "it asks for its AirPlay password"),
+            Fail::WrongPassword => write!(f, "it refused the AirPlay password typed for it"),
             Fail::Unpaired(why) => {
                 write!(f, "it no longer knows this computer ({why}): pair again")
             }
@@ -241,6 +244,20 @@ impl PendingCode {
             .await?
             .body;
         Ok(PendingCode { rtsp_: Some(c), m2 })
+    }
+
+    /// A pairing waiting on `c`, for tests of what waits for a code.
+    #[cfg(test)]
+    pub fn on(c: rtsp::Client) -> PendingCode {
+        PendingCode {
+            rtsp_: Some(c),
+            m2: Vec::new(),
+        }
+    }
+
+    /// Whether the device closed pair-setup's connection: its code is no longer on its screen.
+    pub fn closed(&self) -> bool {
+        self.rtsp_.as_ref().is_none_or(rtsp::Client::closed)
     }
 
     /// The code typed: the rest of pair-setup, and the pairing to keep.
@@ -951,9 +968,7 @@ impl Session {
             .await?;
         match r.code() {
             200 => {}
-            401 if matches!(auth, Auth::Password(_)) => {
-                return Err(Fail::Refused("the password is wrong".into()))
-            }
+            401 if matches!(auth, Auth::Password(_)) => return Err(Fail::WrongPassword),
             code => return Err(code_fail(code, "ANNOUNCE")),
         }
         let r = self

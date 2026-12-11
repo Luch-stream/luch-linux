@@ -262,20 +262,28 @@ installed() { # package
     esac
 }
 install_packages() { # packages...: the package manager's output goes to a log, shown only when it fails
-    t "Installing system packages…" "Ставлю пакеты системы…" \
-        "Встановлюю системні пакети…"
     log=${TMPDIR:-/tmp}/luch-packages.log
+    # A slow mirror can take a while: where to watch it.
+    t "Installing system packages… (the package manager's output: $log)" \
+        "Ставлю пакеты системы… (вывод менеджера пакетов: $log)" \
+        "Встановлюю системні пакети… (вивід менеджера пакетів: $log)"
     if ! install_packages_ "$@" >"$log" 2>&1; then
         tail -n 15 "$log" >&2
         return 1
     fi
 }
+# The package manager runs with no input: a question it asks (its output is in the log, nobody would see it) gets no
+# answer and fails at once instead of waiting for ever, and a script read from a pipe (curl | sh) is not eaten. Through
+# sh, as run0 gives its command the terminal.
+pm() { root sh -c '"$@" </dev/null' sh "$@"; }
 install_packages_() {
     case $FAMILY in
-        debian) root apt-get update -qq && root env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$@" ;;
-        fedora) root dnf install -y -q "$@" ;;
-        arch) root pacman -S --needed --noconfirm "$@" ;;
-        alt) root apt-get update -qq && root apt-get install -y -qq "$@" ;;
+        # A changed configuration file of the system's is kept as it is, not asked about.
+        debian) pm apt-get update -qq && pm env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+            -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "$@" ;;
+        fedora) pm dnf install -y -q "$@" ;;
+        arch) pm pacman -S --needed --noconfirm "$@" ;;
+        alt) pm apt-get update -qq && pm apt-get install -y -qq "$@" ;;
     esac
 }
 
@@ -519,9 +527,11 @@ fi
 # Root's copy: the user's program, with the capability. Made now when the password was given (or is not needed); in
 # update mode luchd's menu asks for it otherwise (update.rs: LUCH_SETCAP, LUCH_KMS_FROM).
 kms_ok() { [ -f "$KMS" ] && cmp -s "$KMS_USER" "$KMS" && has_cap "$KMS"; }
+# An update runs from luchd, with no terminal: it never asks root at all (not even sudo -n, which leaves a refusal in
+# the journal), and luchd offers the one password through polkit.
 if [ -f "$KMS_USER" ] && ! kms_ok; then
     if [ "$SUDO" = 1 ]; then kms_root || :
-    else kms_root_quiet 2>/dev/null || :; fi
+    elif [ "$UPDATE" = 0 ]; then kms_root_quiet 2>/dev/null || :; fi
     if kms_ok; then :
     elif [ "$UPDATE" = 1 ]; then
         echo "LUCH_SETCAP=$KMS"

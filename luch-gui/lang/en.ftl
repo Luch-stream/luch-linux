@@ -203,6 +203,7 @@ pair-text = { $name } shows six digits. This is needed only the first time.
 pair-text-tv = Type the code on the TV: { $name } shows it now. This is needed only the first time.
 pair-wrong = That did not work. { $name } shows a new code.
 pair-failed = Could not connect to { $name }.
+pair-expired = { $name } no longer shows that code. Try again for a new one.
 password-title = Password
 pair-password = { $name } asks for its AirPlay password, the one its owner set. This is needed only the first time.
 password-wrong = That password did not work.
@@ -229,6 +230,7 @@ service-text = Without it no receivers can be seen.
 service-start = Start the Service
 fast-off = After the update the fast mode is off until allowed again.
 fast-allow = Allow (asks for the password)
+fast-no-copy = The fast mode's helper was not found. Install Luch again with install.sh (the line from the site), and it asks for the password itself. The other modes work.
 service-starting = Starting the service…
 
 ## Settings

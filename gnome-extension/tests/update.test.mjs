@@ -43,19 +43,48 @@ test('every language has every word', () => {
 });
 
 test('the fast mode is allowed again through polkit, by the full path', () => {
-    assert.deepEqual(Update.setcapArgv('/usr/sbin/setcap', '/home/a/.local/bin/luch-kms'),
-        ['pkexec', '/usr/sbin/setcap', 'cap_sys_admin+ep', '/home/a/.local/bin/luch-kms']);
+    // Root's own file as it is, when there is no copy: by the full path. Never a file the user owns.
+    assert.deepEqual(Update.setcapArgv('/usr/sbin/setcap', '/usr/local/libexec/luch/luch-kms', '', {exists: true}),
+        ['pkexec', '/usr/sbin/setcap', 'cap_sys_admin+ep', '/usr/local/libexec/luch/luch-kms']);
+    assert.equal(Update.setcapArgv('/usr/sbin/setcap', '/home/a/.local/bin/luch-kms', '', {exists: true}), null);
     assert.ok(Update.SETCAP.every(p => p.startsWith('/')));
     assert.equal(Update.softwareArgv('source'), null);
     assert.deepEqual(Update.softwareArgv('package'), ['gnome-software', '--mode=updates']);
 });
 
 test('the fast mode\'s permission goes to root\'s copy, made from the user\'s, never to the user\'s own file', () => {
-    const argv = Update.setcapArgv('/usr/sbin/setcap', '/usr/local/libexec/luch/luch-kms', '/home/a/.local/bin/luch-kms');
+    const argv = Update.setcapArgv('/usr/sbin/setcap', '/usr/local/libexec/luch/luch-kms', '/home/a/.local/bin/luch-kms',
+        {fromThere: true});
     assert.deepEqual(argv, ['pkexec', '/bin/sh', '-c', Update.KMS_ROOT_SH, 'sh', '/home/a/.local/bin/luch-kms',
         '/usr/local/libexec/luch/luch-kms', '/usr/sbin/setcap']);
     const install = readFileSync(new URL('../../install.sh', import.meta.url), 'utf8');
     assert.ok(install.includes(`KMS_ROOT_SH='${Update.KMS_ROOT_SH}'`), 'the same lines as install.sh');
+});
+
+test('an older luchd that kept only setcap: root\'s copy from the user\'s luch-kms found here, never setcap on a file that is not there', () => {
+    const v = '/var/lib/luch-kms/luch-kms';
+    const mine = '/home/a/.local/bin/luch-kms';
+    const viaRoot = from => ['pkexec', '/bin/sh', '-c', Update.KMS_ROOT_SH, 'sh', from, v, '/usr/sbin/setcap'];
+    // Root's file was never made, luchd names no copy: the one found here.
+    assert.deepEqual(Update.setcapArgv('/usr/sbin/setcap', v, '', {exists: false, copy: mine}), viaRoot(mine));
+    // None found: nothing to run, the menu says to install again.
+    assert.equal(Update.setcapArgv('/usr/sbin/setcap', v, '', {exists: false, copy: null}), null);
+    assert.equal(Update.setcapArgv('/usr/sbin/setcap', v, undefined, {exists: false}), null);
+    // Named but gone since: the one found here, else nothing.
+    assert.deepEqual(Update.setcapArgv('/usr/sbin/setcap', v, '/gone/luch-kms', {fromThere: false, copy: mine}), viaRoot(mine));
+    assert.equal(Update.setcapArgv('/usr/sbin/setcap', v, '/gone/luch-kms', {fromThere: false}), null);
+    // Named and there: it wins over the one found here.
+    assert.deepEqual(Update.setcapArgv('/usr/sbin/setcap', v, '/opt/luch-kms', {fromThere: true, copy: mine}),
+        viaRoot('/opt/luch-kms'));
+    // Root's file there and a copy found: made again from the copy, not the old file re-capped.
+    assert.deepEqual(Update.setcapArgv('/usr/sbin/setcap', v, '', {exists: true, copy: mine}), viaRoot(mine));
+    // Not one of root's places: never.
+    assert.equal(Update.setcapArgv('/usr/sbin/setcap', '/tmp/luch-kms', '', {exists: true, copy: mine}), null);
+    assert.equal(Update.setcapArgv('/usr/sbin/setcap', mine, mine, {exists: true, fromThere: true}), null);
+    assert.ok(Update.KMS_ROOT_SH.includes(`case $2 in ${Update.ROOT_KMS.join('|')})`));
+    for (const lang of ['en', 'ru', 'uk'])
+        assert.match(Update.words(lang).setcapNoCopy, /install\.sh/, lang);
+    assert.match(Update.words('ru').setcapNoCopy, /Луч/);
 });
 
 test('the property and the methods are the ones luchd serves', () => {

@@ -223,6 +223,9 @@ struct State {
     airplay: HashMap<String, AirAsks>,
     /// AirPlay devices showing a code: their pairing, waiting for it (Pair).
     airplay_codes: HashMap<String, airplay::session::PendingCode>,
+    /// AirPlay devices asking for their code or password: when they asked (`airplay_ask`), which lets the question
+    /// go when its time is up; a newer ask's time replaces it.
+    airplay_asked: HashMap<String, Instant>,
     /// mDNS's receivers that did not answer the last check (`check_mdns`). A TV switched off says no goodbye, and
     /// Avahi keeps it until its record expires, over an hour for Android's: listed as on, it could not be turned on.
     silent: std::collections::HashSet<String>,
@@ -904,7 +907,8 @@ impl Luch {
 
     /// Where pairing with a receiver stands, as JSON: `step` "none", "allow" (waiting for the TV's allow), "code"
     /// (a code is on the TV: Pair), "paired" or "failed" (with `reason` in words), and `name`, `digits`; an AirPlay
-    /// TV's "code" has `min_digits` and `max_digits` instead (its code is as long as the TV makes it), and "password".
+    /// TV's "code" has `min_digits` and `max_digits` instead (its code is as long as the TV makes it), and "password"
+    /// (`wrong`: the one typed was refused). An AirPlay question is let go after AIRPLAY_ASK_FOR: "none" again.
     async fn pairing(&self, id: String) -> String {
         self.st
             .lock()
@@ -3273,6 +3277,15 @@ impl Luch {
                 })
             })
         };
+        // Which way, to what, with what, as every sender logs it (no names, no links): a black screen on the TV is
+        // otherwise a silent log.
+        eprintln!(
+            "[luchd] show: {kind} x{} to {} ({}), {}",
+            urls.len().max(1),
+            d.kind.as_str(),
+            d.model,
+            if converted { "converted" } else { "as it is" }
+        );
         // A play that fails, on any TV, ends the conversion made for it.
         let mut ends = EndConv(converted.then_some((srv, d.address)));
         let (session, states) = match (d.kind, album) {
@@ -3755,30 +3768,82 @@ async fn changed(conn: &Connection) {
 
 fn update_json(upd: &Updates) -> String {
     let mut s = upd.lock().unwrap();
+    let kind = update::kind();
     // Root's luch-kms waits to be made again from the user's new copy after an update, also after the restart that
-    // finished it; once made (from the menu, luchctl or by hand), it is no longer asked for.
-    let path = s
-        .setcap
-        .clone()
-        .or_else(|| update::setting("setcap"))
-        .filter(|p| !p.is_empty());
-    let from = s
-        .setcap_from
-        .clone()
-        .or_else(|| update::setting("setcap_from"))
-        .filter(|p| !p.is_empty());
-    if let Some(p) = path {
-        if update::kms_ready(&p, from.as_deref()) {
-            s.setcap = None;
-            s.setcap_from = None;
-            update::set("setcap", "");
-            update::set("setcap_from", "");
-        } else {
-            s.setcap = Some(p);
-            s.setcap_from = from;
-        }
+    // finished it; once made (from the menu, luchctl or by hand), it is no longer asked for. The update keeps both in
+    // the settings as soon as install.sh says so, so these are the settings.
+    let (setcap, from) = heal_setcap(&kind);
+    s.setcap = setcap;
+    s.setcap_from = from;
+    s.json(&kind, update::lang()).to_string()
+}
+
+/// Heals what an older luchd left about root's luch-kms ([`update::heal`]) and says what is still asked for: root's
+/// copy and the user's copy it is made from.
+fn heal_setcap(kind: &update::Kind) -> (Option<String>, Option<String>) {
+    let mut saved = update::settings();
+    let exe = std::env::current_exe().ok();
+    // SAFETY: getuid has no preconditions.
+    let uid = unsafe { libc::getuid() };
+    let dir = exe.as_deref().and_then(std::path::Path::parent);
+    for (k, v) in update::heal(&saved, kind, dir, uid, update::kms_ready) {
+        update::set(k, &v);
+        saved.insert(k.to_string(), v);
     }
-    s.json(&update::kind(), update::lang()).to_string()
+    let get = |k: &str| saved.get(k).filter(|v| !v.is_empty()).cloned();
+    let (setcap, from) = (get("setcap"), get("setcap_from"));
+    tray::fast_asked(setcap.is_some() && from.is_some());
+    (setcap, from)
+}
+
+/// Gives the fast mode its permission again (the tray, the notification): polkit asks for the password, root makes
+/// its luch-kms from the user's copy (update::KMS_ROOT_SH). One at a time; nothing to do once it is made. What went
+/// wrong is told in a notification (a dialog the person closed is not).
+async fn allow_fast(conn: Connection, upd: Updates) {
+    static ASKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if ASKING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let lang = update::lang();
+    let why = match heal_setcap(&update::kind()) {
+        (None, _) => None,
+        (Some(_), None) => Some(update::fast_failed(lang, true).to_string()),
+        (Some(kms), Some(from)) => match update::SETCAP
+            .into_iter()
+            .find(|p| std::path::Path::new(p).exists())
+        {
+            None => Some(format!("{} (setcap)", update::fast_failed(lang, false))),
+            Some(setcap) => {
+                let argv = update::allow_argv(setcap, &kms, &from);
+                match tokio::process::Command::new(&argv[0])
+                    .args(&argv[1..])
+                    .stdin(std::process::Stdio::null())
+                    .output()
+                    .await
+                {
+                    Ok(o) if o.status.success() => None,
+                    // pkexec: 126, the person closed the password dialog.
+                    Ok(o) if o.status.code() == Some(126) => None,
+                    Ok(o) => {
+                        let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                        eprintln!("[luchd] fast mode not allowed: {err}");
+                        Some(format!("{}: {err}", update::fast_failed(lang, false)))
+                    }
+                    Err(e) => {
+                        eprintln!("[luchd] fast mode: pkexec: {e}");
+                        Some(format!("{}: pkexec: {e}", update::fast_failed(lang, false)))
+                    }
+                }
+            }
+        },
+    };
+    // Made or not, the state as it is now, for the window, the menus and the tray.
+    let _ = update_json(&upd);
+    update_changed(&conn).await;
+    ASKING.store(false, std::sync::atomic::Ordering::SeqCst);
+    if let Some(why) = why {
+        note(&conn, "Luch", &markup(&why), 0).await;
+    }
 }
 
 async fn update_changed(conn: &Connection) {
@@ -3852,6 +3917,23 @@ async fn check_updates(conn: Connection, upd: Updates, st: Shared, tvs: Arc<tv::
         let _ = notify_button(&conn, &title, &body, None).await;
     }
     desktop::apply_tray().await;
+    // What an older luchd left about the fast mode heals now; the one password left is offered once per version, here
+    // as in the window, the menus and the tray.
+    // GNOME's extension asks in its own dialog: not twice.
+    if let (Some(_), Some(_)) = heal_setcap(&update::kind()) {
+        if update::setting("setcap_notified").as_deref() != Some(update::current())
+            && !desktop::shell_asks_fast().await
+        {
+            update::set("setcap_notified", update::current());
+            let (title, body, button) = update::fast_notice(lang);
+            let (conn, upd) = (conn.clone(), upd.clone());
+            tokio::spawn(async move {
+                if notify_button(&conn, title, body, Some(button)).await {
+                    allow_fast(conn, upd).await;
+                }
+            });
+        }
+    }
     if let Some(v) = update::setting("updating").filter(|v| v == update::current()) {
         update::set("updating", "");
         let relogin = update::setting("relogin").as_deref() == Some("1") || ext_relogin;
@@ -4238,6 +4320,7 @@ async fn run_update(
     );
     {
         let mut s = upd.lock().unwrap();
+        tray::fast_asked(installed.setcap.is_some() && installed.setcap_from.is_some());
         s.setcap = installed.setcap;
         s.setcap_from = installed.setcap_from;
         s.relogin = installed.relogin;
@@ -4509,7 +4592,7 @@ async fn tray_tvs(conn: Connection) -> Vec<tray::Tv> {
 }
 
 /// The tray icon and what it asks for; shown or not as `TrayIcon` and the desktop say (desktop.rs).
-fn start_tray(conn: &Connection, st: Shared, tvs: Arc<tv::Tvs>) {
+fn start_tray(conn: &Connection, st: Shared, tvs: Arc<tv::Tvs>, upd: Updates) {
     let (asked, mut asks) = mpsc::unbounded_channel::<tray::Asked>();
     let (list_st, list_tvs) = (st.clone(), tvs.clone());
     let what = move || shown(list_st.clone(), list_tvs.clone());
@@ -4553,6 +4636,10 @@ fn start_tray(conn: &Connection, st: Shared, tvs: Arc<tv::Tvs>) {
                 }
                 tray::Asked::Quit => {
                     tokio::spawn(quit(conn.clone(), st.clone(), tvs.clone()));
+                    continue;
+                }
+                tray::Asked::AllowFast => {
+                    tokio::spawn(allow_fast(conn.clone(), upd.clone()));
                     continue;
                 }
                 tray::Asked::Mirror(id) => {
@@ -6798,6 +6885,85 @@ fn airplay_delay() -> Duration {
         .unwrap_or(Duration::from_millis(500))
 }
 
+/// How long an AirPlay device's question stays asked here. A TV keeps its code on its screen about a minute (an Apple
+/// TV's code dialog, and pair-setup's connection behind it); a password asked for is let go as long after. A stale
+/// "code" or "password" would steer a lone number typed later (`luchctl pair 1234`) to a TV that no longer asks.
+const AIRPLAY_ASK_FOR: Duration = Duration::from_secs(60);
+
+/// How often a question's pair-setup connection is looked at: the TV closing it takes its code away.
+const AIRPLAY_ASK_CHECK: Duration = Duration::from_millis(500);
+
+/// An AirPlay device asks for its code (`code`: its pairing, waiting for it) or its password: the state for Pairing
+/// and PairChanged, let go (PairChanged "none") after `ttl`, when the TV closes the pairing's connection, or when a
+/// session starts (`airplay_ask_over`). A code it showed before and nobody typed goes with a password asked for.
+async fn airplay_ask(
+    st: &Shared,
+    conn: &Connection,
+    id: &str,
+    state: Value,
+    code: Option<airplay::session::PendingCode>,
+    ttl: Duration,
+) {
+    let at = Instant::now();
+    {
+        let mut s = st.lock().await;
+        match code {
+            Some(p) => {
+                s.airplay_codes.insert(id.to_string(), p);
+            }
+            None => {
+                s.airplay_codes.remove(id);
+            }
+        }
+        s.pairing.insert(id.to_string(), state.clone());
+        s.airplay_asked.insert(id.to_string(), at);
+    }
+    pair_changed(conn, id, &state).await;
+    let (st, conn, id) = (st.clone(), conn.clone(), id.to_string());
+    tokio::spawn(async move {
+        let until = at + ttl;
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            tokio::time::sleep(left.min(AIRPLAY_ASK_CHECK)).await;
+            // Looked at and let go under one lock: an ask made meanwhile is never taken for this one.
+            let over = {
+                let mut s = st.lock().await;
+                // Answered (Pair), over, or asked again: no longer this ask's to let go.
+                if s.airplay_asked.get(&id) != Some(&at) {
+                    return;
+                }
+                let over =
+                    Instant::now() >= until || s.airplay_codes.get(&id).is_some_and(|p| p.closed());
+                over.then(|| take_airplay_ask(&mut s, &id))
+            };
+            if let Some(asked) = over {
+                if asked {
+                    pair_changed(&conn, &id, &json!({"step": "none"})).await;
+                }
+                return;
+            }
+        }
+    });
+}
+
+/// What an AirPlay device asked is over (its time is up, the TV took its code away, a session started): the
+/// question and a code waiting go, and front-ends hear "none" when a code or a password was asked.
+async fn airplay_ask_over(st: &Shared, conn: &Connection, id: &str) {
+    let asked = take_airplay_ask(&mut *st.lock().await, id);
+    if asked {
+        pair_changed(conn, id, &json!({"step": "none"})).await;
+    }
+}
+
+/// Takes away what `id` asked and a code waiting; whether a code or a password was asked (front-ends hear "none").
+fn take_airplay_ask(s: &mut State, id: &str) -> bool {
+    s.airplay_asked.remove(id);
+    s.airplay_codes.remove(id);
+    s.pairing
+        .remove(id)
+        .is_some_and(|v| v["step"] == "code" || v["step"] == "password")
+}
+
 /// A session that did not start, as `Mirror` answers it; a device showing a code or asking for its password is
 /// told to front-ends as pairing (`PairChanged`, `Pairing`).
 async fn airplay_refusal(
@@ -6820,26 +6986,29 @@ async fn airplay_refusal(
             if let Some(n) = airplay_hint(d) {
                 state["hint_digits"] = json!(n);
             }
-            {
-                let mut s = st.lock().await;
-                s.airplay_codes.insert(id.to_string(), *p);
-                s.pairing.insert(id.to_string(), state.clone());
-            }
-            pair_changed(conn, id, &state).await;
+            airplay_ask(st, conn, id, state, Some(*p), AIRPLAY_ASK_FOR).await;
             fdo::Error::AccessDenied(format!(
                 "{name} asks for pairing: type the code it shows (`luchctl pair {id}`)"
             ))
         }
         Fail::Password => {
-            let state = ask("password");
             // A code it showed before and nobody typed is no longer asked for: what is typed now is the password.
-            let mut s = st.lock().await;
-            s.airplay_codes.remove(id);
-            s.pairing.insert(id.to_string(), state.clone());
-            drop(s);
-            pair_changed(conn, id, &state).await;
+            airplay_ask(st, conn, id, ask("password"), None, AIRPLAY_ASK_FOR).await;
             fdo::Error::AccessDenied(format!(
                 "{name} asks for its AirPlay password: `luchctl pair {id} <password>`"
+            ))
+        }
+        // The AirPlay 1 password Pair kept (unchecked: nothing to check it against then) is refused: forgotten, and
+        // asked for again saying so, for the password field to say the one typed did not work.
+        Fail::WrongPassword => {
+            if let Ok(dir) = config_dir() {
+                let _ = airplay::forget(&dir, id);
+            }
+            let mut state = ask("password");
+            state["wrong"] = json!(true);
+            airplay_ask(st, conn, id, state, None, AIRPLAY_ASK_FOR).await;
+            fdo::Error::AccessDenied(format!(
+                "{name} asks for its AirPlay password again, the one typed did not work: `luchctl pair {id} <password>`"
             ))
         }
         Fail::Busy => fdo::Error::Failed(format!("{name} is busy playing for another device")),
@@ -6892,7 +7061,7 @@ async fn open_airplay(
     loop {
         match Session::start(&target, &auth, o).await {
             Ok(s) => {
-                st.lock().await.pairing.remove(&id);
+                airplay_ask_over(st, conn, &id).await;
                 return Ok(s);
             }
             // It was reset or forgot us: the kept pairing goes, and it is asked as a stranger once more.
@@ -7072,7 +7241,7 @@ async fn airplay_link(
     loop {
         match airplay::session::link(&target, &auth).await {
             Ok(l) => {
-                st.lock().await.pairing.remove(&d.id);
+                airplay_ask_over(st, conn, &d.id).await;
                 return Ok((target, l));
             }
             Err(Fail::Unpaired(why)) if matches!(auth, Auth::Paired(_)) => {
@@ -7693,7 +7862,11 @@ async fn airplay_pair(
         let mut s = st.lock().await;
         match s.airplay_codes.remove(&d.id) {
             Some(p) => match airplay::clean_code(code) {
-                Ok(digits) => Some((p, digits)),
+                Ok(digits) => {
+                    // Taken: the question's time no longer lets it go while the TV checks the code.
+                    s.airplay_asked.remove(&d.id);
+                    Some((p, digits))
+                }
                 Err(e) => {
                     s.airplay_codes.insert(d.id.clone(), p);
                     return Err(fdo::Error::InvalidArgs(e));
@@ -7733,7 +7906,12 @@ async fn airplay_pair(
         Ok(()) => json!({"step": "paired", "name": d.name}),
         Err(e) => json!({"step": "failed", "name": d.name, "reason": e}),
     };
-    st.lock().await.pairing.insert(d.id.clone(), state.clone());
+    {
+        // Answered: the question's time no longer lets this state go.
+        let mut s = st.lock().await;
+        s.airplay_asked.remove(&d.id);
+        s.pairing.insert(d.id.clone(), state.clone());
+    }
     pair_changed(conn, &d.id, &state).await;
     done.map(|_| json!({"paired": true}).to_string())
         .map_err(|e| fdo::Error::AccessDenied(format!("{}: {e}", d.name)))
@@ -9191,6 +9369,11 @@ fn saved_choices(file: &str) -> HashMap<String, String> {
     let text = config_dir()
         .and_then(|d| std::fs::read_to_string(d.join(file)))
         .unwrap_or_default();
+    parse_choices(&text)
+}
+
+/// A kept file's `key=value` lines.
+fn parse_choices(text: &str) -> HashMap<String, String> {
     text.lines()
         .filter_map(|l| l.split_once('='))
         .map(|(k, v)| (k.to_string(), v.trim().to_string()))
@@ -9941,7 +10124,7 @@ async fn serve() -> Result<(), Box<dyn Error>> {
         p::RECEIVER_TYPE
     );
     tokio::spawn(follow_players(st.clone(), conn.clone()));
-    start_tray(&conn, st.clone(), tvs.clone());
+    start_tray(&conn, st.clone(), tvs.clone(), upd.clone());
     // Quit stopped the receiver with luchd: it comes back with luchd, where it is switched on.
     tokio::spawn(desktop::start_receiver());
     tokio::spawn(check_updates(conn.clone(), upd, st.clone(), tvs.clone()));
@@ -10454,6 +10637,195 @@ mod tests {
         for wrong in [&["--verbose"][..], &["--version", "x"], &["serve"]] {
             assert!(matches!(run(wrong), Run::Wrong(_)), "{wrong:?}");
         }
+    }
+
+    /// PairChanged signals for `id`, as (id, state) from the bus, for the AirPlay ask tests.
+    async fn pair_signals(listener: &Connection) -> zbus::MessageStream {
+        let rule = zbus::MatchRule::builder()
+            .msg_type(zbus::message::Type::Signal)
+            .interface("dev.luch.Luch1")
+            .unwrap()
+            .member("PairChanged")
+            .unwrap()
+            .build();
+        zbus::MessageStream::for_match_rule(rule, listener, Some(64))
+            .await
+            .unwrap()
+    }
+
+    /// The next PairChanged of `id`'s state, within 5 s.
+    async fn next_pair_state(signals: &mut zbus::MessageStream, id: &str) -> Value {
+        use futures_util::StreamExt;
+        loop {
+            let msg = tokio::time::timeout(Duration::from_secs(5), signals.next())
+                .await
+                .expect("no PairChanged within 5 s")
+                .unwrap()
+                .unwrap();
+            let (got, state): (String, String) = msg.body().deserialize().unwrap();
+            if got == id {
+                return serde_json::from_str(&state).unwrap();
+            }
+        }
+    }
+
+    /// An AirPlay TV's code or password asked for is let go as the TV lets its code go: after the time it shows it,
+    /// at once when the pairing's connection closes (the TV took the code away), and when a session starts; each
+    /// time PairChanged says "none", so no stale "code" or "password" steers a lone number typed later. A newer ask
+    /// is not let go on the older one's time.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pending_airplay_ask_expires_and_d_bus_clients_see_it() {
+        let (Ok(conn), Ok(listener)) = (Connection::session().await, Connection::session().await)
+        else {
+            eprintln!("no session bus: skipped");
+            return;
+        };
+        let mut signals = pair_signals(&listener).await;
+        let st: Shared = Arc::new(Mutex::new(State::default()));
+        let ask = |step: &str| json!({"step": step, "name": "TV", "way": "airplay"});
+        let step = |st: &Shared, id: &'static str| {
+            let st = st.clone();
+            async move {
+                st.lock()
+                    .await
+                    .pairing
+                    .get(id)
+                    .map(|v| v["step"].as_str().unwrap_or("").to_string())
+            }
+        };
+        assert!(
+            AIRPLAY_ASK_FOR >= Duration::from_secs(30)
+                && AIRPLAY_ASK_FOR <= Duration::from_secs(120),
+            "about as long as a TV shows its code"
+        );
+
+        // A password asked for, then asked again before the first ask's time is up: only the second's time counts.
+        const A: &str = "airplay:a0";
+        airplay_ask(
+            &st,
+            &conn,
+            A,
+            ask("password"),
+            None,
+            Duration::from_millis(400),
+        )
+        .await;
+        assert_eq!(next_pair_state(&mut signals, A).await["step"], "password");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        airplay_ask(
+            &st,
+            &conn,
+            A,
+            ask("password"),
+            None,
+            Duration::from_millis(900),
+        )
+        .await;
+        assert_eq!(next_pair_state(&mut signals, A).await["step"], "password");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(
+            step(&st, A).await.as_deref(),
+            Some("password"),
+            "the older time is no longer this ask's"
+        );
+        assert_eq!(
+            next_pair_state(&mut signals, A).await,
+            json!({"step": "none"})
+        );
+        assert_eq!(step(&st, A).await, None);
+
+        // A code shown: its pending pairing goes with it when the TV closes the pairing's connection.
+        const B: &str = "airplay:b0";
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = tokio::net::TcpStream::connect(l.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (tv_side, _) = l.accept().await.unwrap();
+        let pending =
+            airplay::session::PendingCode::on(airplay::rtsp::Client::new(client).unwrap());
+        airplay_ask(
+            &st,
+            &conn,
+            B,
+            ask("code"),
+            Some(pending),
+            Duration::from_secs(60),
+        )
+        .await;
+        assert_eq!(next_pair_state(&mut signals, B).await["step"], "code");
+        assert!(st.lock().await.airplay_codes.contains_key(B));
+        drop(tv_side);
+        assert_eq!(
+            next_pair_state(&mut signals, B).await,
+            json!({"step": "none"})
+        );
+        assert!(!st.lock().await.airplay_codes.contains_key(B));
+        assert_eq!(step(&st, B).await, None);
+
+        // A session started: what it asked is over.
+        const C: &str = "airplay:c0";
+        airplay_ask(
+            &st,
+            &conn,
+            C,
+            ask("password"),
+            None,
+            Duration::from_secs(60),
+        )
+        .await;
+        assert_eq!(next_pair_state(&mut signals, C).await["step"], "password");
+        airplay_ask_over(&st, &conn, C).await;
+        assert_eq!(
+            next_pair_state(&mut signals, C).await,
+            json!({"step": "none"})
+        );
+        assert_eq!(step(&st, C).await, None);
+        assert!(st.lock().await.airplay_asked.is_empty());
+    }
+
+    /// An AirPlay 1 password is only kept by Pair (nothing to check it against then): the next show checks it, and a
+    /// refusal of it is the password question again, saying the one typed did not work, with the kept one forgotten.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // held on purpose: the test points XDG_CONFIG_HOME at its own directory
+    async fn a_kept_airplay_password_that_does_not_work_asks_again_saying_so() {
+        let (Ok(conn), Ok(listener)) = (Connection::session().await, Connection::session().await)
+        else {
+            eprintln!("no session bus: skipped");
+            return;
+        };
+        let mut signals = pair_signals(&listener).await;
+        let st: Shared = Arc::new(Mutex::new(State::default()));
+        let id = format!("airplay:test-{}", uuid::Uuid::new_v4().simple());
+        let d = crate::tv::Device {
+            id: id.clone(),
+            kind: crate::tv::Kind::AirPlay,
+            name: "Den speaker".into(),
+            model: "AirPort10,115".into(),
+            address: "192.168.1.31".parse().unwrap(),
+            port: 7000,
+            ifname: String::new(),
+            control: crate::tv::Control::Mice,
+        };
+        // A config of its own, never the person's.
+        let _env = CONFIG_HOME.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("XDG_CONFIG_HOME", temp_dir("airplay-password"));
+        let dir = config_dir().unwrap();
+        airplay::save_password(&dir, &id, &d.name, "hunter3").unwrap();
+        let e = airplay_refusal(&st, &conn, &d, airplay::session::Fail::WrongPassword).await;
+        let kept = airplay::auth(&dir, &id);
+        std::env::remove_var("XDG_CONFIG_HOME");
+        let state = next_pair_state(&mut signals, &id).await;
+        assert_eq!(state["step"], "password");
+        assert_eq!(state["wrong"], true);
+        let msg = match e {
+            fdo::Error::AccessDenied(m) => m,
+            e => panic!("{e}"),
+        };
+        assert_eq!(
+            msg,
+            format!("Den speaker asks for its AirPlay password again, the one typed did not work: `luchctl pair {id} <password>`")
+        );
+        assert!(matches!(kept, airplay::session::Auth::None), "forgotten");
     }
 
     /// A show that fails after `Mirror` has returned is announced with its reason. Needs a session bus (the signal

@@ -195,8 +195,12 @@ impl Draw<'_> {
             &[],
         );
         if widgets::wide(ui, &self.texts.t("fast-allow")).clicked() {
-            let from = self.model.update.setcap_from.clone();
-            self.out.push(Command::AllowFastMode(kms, from));
+            let here = std::env::current_exe().ok();
+            let dir = here.as_deref().and_then(std::path::Path::parent);
+            match crate::worker::fast_mode_from(&kms, &self.model.update.setcap_from, dir) {
+                Some(from) => self.out.push(Command::AllowFastMode(kms, from)),
+                None => self.model.error = Some(self.texts.t("fast-no-copy")),
+            }
         }
     }
 

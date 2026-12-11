@@ -248,7 +248,12 @@ impl Draw<'_> {
             let title = ui
                 .label(RichText::new(heading).family(bold()).size(17.0))
                 .id;
-            if pairing.failed {
+            if pairing.failed && pairing.error.as_deref() == Some(crate::model::EXPIRED) {
+                ui.label(d.texts.tf("pair-expired", &name));
+                if widgets::primary(ui, &d.p, &d.texts.t("retry")).clicked() {
+                    d.out.extend(d.model.pair_again());
+                }
+            } else if pairing.failed {
                 ui.label(d.texts.tf("pair-failed", &name));
                 d.reason(ui, pairing.error.as_deref());
                 if widgets::primary(ui, &d.p, &d.texts.t("retry")).clicked() {

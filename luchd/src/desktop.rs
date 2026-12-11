@@ -159,6 +159,16 @@ fn flatpak() -> bool {
     std::path::Path::new("/.flatpak-info").exists()
 }
 
+/// Whether GNOME Shell's extension is on here: it asks for the fast mode's password itself after an update.
+pub async fn shell_asks_fast() -> bool {
+    if tray::wanted(&desktop(), false) {
+        return false;
+    }
+    tokio::task::spawn_blocking(|| Env::from_process().is_some_and(|e| integ::panel_has_luch(&e)))
+        .await
+        .unwrap_or(false)
+}
+
 /// Shows or hides the tray icon as the choice, the desktop and whether Luch's menu is in its panel already
 /// (`panel`, asked when None) say; returns whether it is shown.
 async fn decide_tray(panel: Option<bool>) -> bool {

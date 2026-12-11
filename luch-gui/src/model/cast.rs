@@ -84,7 +84,7 @@ impl Model {
                     Some((pair, step)) => {
                         let files = files.clone();
                         self.casts.remove(id);
-                        self.ask_pairing(pair, step, After::Cast(id.into(), files));
+                        self.ask_pairing(pair, step, After::Cast(id.into(), files), why);
                     }
                     None => {
                         let why = why.into();

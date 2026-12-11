@@ -4,8 +4,12 @@
 use super::{Model, Show};
 use crate::{
     messages::{Command, GroupRequest, Request},
-    pairing::{airplay, refusal, Step},
+    pairing::{airplay, password_refused, refusal, Step},
 };
+
+/// `Pairing::error` when luchd let an AirPlay TV's code go (the TV no longer shows it): the dialog says so in the
+/// person's language (`pair-expired`), not as luchd's words.
+pub const EXPIRED: &str = "expired";
 
 /// What the person asked for before the receiver asked to be paired.
 #[derive(Clone, Debug, PartialEq)]
@@ -53,18 +57,21 @@ impl Model {
             return false;
         };
         self.shows.remove(show);
-        self.ask_pairing(id, step, After::Mirror(request));
+        self.ask_pairing(id, step, After::Mirror(request), why);
         true
     }
 
-    pub(super) fn ask_pairing(&mut self, id: String, step: Step, then: After) {
+    /// Asks the person for the code or password luchd's refusal `why` asks for (empty: no refusal said it).
+    pub(super) fn ask_pairing(&mut self, id: String, step: Step, then: After, why: &str) {
         // An AirPlay TV asked again after a wrong code: what went wrong stays said over its new code (luchd's
-        // PairChanged may have come first and set the step already).
+        // PairChanged may have come first and set the step already). A kept AirPlay 1 password refused at this
+        // show is said so too: it could not fail when it was typed.
         let error = self
             .pairing
             .take()
             .filter(|p| p.id == id && p.retrying)
-            .and_then(|p| p.error);
+            .and_then(|p| p.error)
+            .or_else(|| password_refused(why).map(String::from));
         self.pairing = Some(Pairing {
             id,
             step,
@@ -144,7 +151,18 @@ impl Model {
                 (pairing.checking, pairing.failed) = (false, true);
             }
             Step::Allow | Step::Code | Step::Password => {
+                // Asked again after its code went: that is no longer what went wrong.
+                if pairing.error.as_deref() == Some(EXPIRED) {
+                    pairing.error = None;
+                }
                 (pairing.step, pairing.failed) = (step, false)
+            }
+            // luchd let an AirPlay TV's code go (its time is up, the TV took it away): a code typed now would reach
+            // nothing. A code on its way is answered by Pair itself. A password needs nothing pending in luchd, so
+            // its field stays.
+            Step::Idle if airplay(id) && !pairing.checking && pairing.step == Step::Code => {
+                pairing.error = Some(EXPIRED.into());
+                pairing.failed = true;
             }
             Step::Idle => {}
         }
@@ -367,6 +385,74 @@ mod tests {
         m.send_code("open sesame!");
         assert_eq!(m.code_answered(ID, Ok(())), [Command::Mirror(req)]);
         assert_eq!(m.pairing, None);
+    }
+
+    /// An AirPlay 1 password cannot fail as it is kept (Pair takes it unchecked): the next show checks it, and its
+    /// refusal asks for the password again saying the one typed did not work, not a bare field again.
+    #[test]
+    fn a_kept_airplay_password_refused_at_the_next_show_is_said_in_the_dialog() {
+        const ID: &str = "airplay:a0b1c2d3e4f5";
+        let refused = format!("Den asks for its AirPlay password: `luchctl pair {ID} <password>`");
+        let again = format!(
+            "Den asks for its AirPlay password again, the one typed did not work: `luchctl pair {ID} <password>`"
+        );
+        let mut m = Model::default();
+        let req = Request {
+            id: ID.into(),
+            source: "fast".into(),
+            size: None,
+        };
+        m.start(req.clone());
+        m.apply(Event::Mirrored(ID.into(), Err(refused)), Instant::now());
+        assert_eq!(m.pairing.as_ref().unwrap().error, None);
+        m.send_code("open sesame");
+        assert_eq!(m.code_answered(ID, Ok(())), [Command::Mirror(req)]);
+        m.apply(Event::Mirrored(ID.into(), Err(again)), Instant::now());
+        assert_eq!(m.show(ID), None, "a question, not a failure");
+        let p = m.pairing.as_ref().unwrap();
+        assert_eq!((&p.step, p.failed), (&Step::Password, false));
+        assert_eq!(
+            p.error.as_deref(),
+            Some("Den asks for its AirPlay password again, the one typed did not work")
+        );
+    }
+
+    /// luchd lets an AirPlay TV's question go when the TV no longer shows its code (PairChanged "none"): the dialog
+    /// stops asking for it (what is typed would reach no code) and offers to try again for a new one.
+    #[test]
+    fn an_airplay_code_let_go_by_luchd_is_no_longer_asked_for() {
+        const ID: &str = "airplay:a0b1c2d3e4f5";
+        let mut m = Model::default();
+        let req = Request {
+            id: ID.into(),
+            source: "fast".into(),
+            size: None,
+        };
+        m.start(req.clone());
+        let asks = format!("TV asks for pairing: type the code it shows (`luchctl pair {ID}`)");
+        m.apply(Event::Mirrored(ID.into(), Err(asks)), Instant::now());
+        assert_eq!(m.pairing.as_ref().unwrap().step, Step::Code);
+        m.pairing_changed(ID, Step::Idle);
+        let p = m.pairing.as_ref().unwrap();
+        assert!(p.failed, "no field for a code that is gone");
+        assert_eq!(p.error.as_deref(), Some(EXPIRED));
+        assert_eq!(m.pair_again(), [Command::Mirror(req.clone())]);
+        // Its new code: the field again, without the old "no longer shown".
+        m.pairing_changed(ID, Step::Code);
+        let p = m.pairing.as_ref().unwrap();
+        assert!(!p.failed && p.error.is_none());
+
+        // A password asked for needs nothing pending in luchd: its field stays when luchd lets the question go.
+        let mut m = Model::default();
+        m.start(req);
+        let asks = format!("Den asks for its AirPlay password: `luchctl pair {ID} <password>`");
+        m.apply(Event::Mirrored(ID.into(), Err(asks)), Instant::now());
+        m.pairing_changed(ID, Step::Idle);
+        let p = m.pairing.as_ref().unwrap();
+        assert_eq!(
+            (&p.step, p.failed, &p.error),
+            (&Step::Password, false, &None)
+        );
     }
 
     #[test]

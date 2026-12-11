@@ -116,6 +116,17 @@ pub struct Client {
 pub const ANSWER_IN: Duration = Duration::from_secs(8);
 
 impl Client {
+    /// Whether the device closed the connection (or it broke), looked at without waiting or taking anything from it.
+    pub fn closed(&self) -> bool {
+        use futures_util::FutureExt;
+        let mut b = [0u8; 1];
+        match self.stream.peek(&mut b).now_or_never() {
+            Some(Ok(n)) => n == 0,
+            Some(Err(_)) => true,
+            None => false,
+        }
+    }
+
     pub fn new(stream: TcpStream) -> std::io::Result<Client> {
         let local = stream.local_addr()?;
         let peer = stream.peer_addr()?;

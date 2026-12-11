@@ -29,3 +29,27 @@ export function codeProblem(text, rule, T) {
         return T.codeOnlyDigits;
     return rule.min === rule.max ? T.codeDigits(rule.min) : T.codeRange(rule.min, rule.max);
 }
+
+/** What a pairing state asks to be typed here: 'code' (the TV shows it), 'password' (an AirPlay device's), or null. */
+export function askedFor(state) {
+    return state?.step === 'code' || state?.step === 'password' ? state.step : null;
+}
+
+/** An AirPlay device's password as typed, its spaces too (only a line's end taken off), or null when empty. */
+export function cleanPassword(text) {
+    const password = String(text ?? '').replace(/[\r\n]+$/, '');
+    return password === '' ? null : password;
+}
+
+/**
+ * luchd's refusal while a receiver waits for something typed here: its code ("… asks for pairing …"), or an AirPlay
+ * device's password ("… asks for its AirPlay password[ again, …]: `luchctl pair <id> <password>`").
+ */
+export function asksForPairing(text) {
+    return /asks for pairing|asks for its AirPlay password/.test(text);
+}
+
+/** Whose it is: the id in the refusal's `luchctl pair <id>` (a Miracast sink's own id under a TV's row). */
+export function pairingId(text) {
+    return /`luchctl pair ([^`\s]+)/.exec(text)?.[1] ?? null;
+}

@@ -15,7 +15,7 @@ mod md5;
 pub mod play;
 mod plist;
 mod rtp;
-mod rtsp;
+pub(crate) mod rtsp;
 pub mod screen;
 pub mod session;
 mod srp;

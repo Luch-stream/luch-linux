@@ -55,12 +55,20 @@ check "the user's copy is the new one" test "$($H/.local/bin/luch-kms)" = 2.0.0
 check "root's copy is left as it was" test "$($K)" = 1.0.0
 check "and keeps its capability" cap $K
 
-echo "update with the password"
+echo "an update never asks root without a terminal (no refused sudo in the journal); luchd asks through polkit"
 sudo_on; release /tmp/r3 3.0.0
-as_u "sh /tmp/r3/install.sh --update" >/tmp/u3.log 2>&1 || tail -20 /tmp/u3.log
+mkdir -p /tmp/shim; for r in sudo run0 pkexec doas; do printf '#!/bin/sh\necho "$0 $*" >>/tmp/root-asked\nexit 1\n' >/tmp/shim/$r; done
+chmod 755 /tmp/shim/*; rm -f /tmp/root-asked
+as_u "PATH=/tmp/shim:\$PATH LUCH_SUDO=sudo sh /tmp/r3/install.sh --update" >/tmp/u3.log 2>&1 || tail -20 /tmp/u3.log
+check "root is not asked" test ! -e /tmp/root-asked
+check "root's copy is left as it was" test "$($K)" = 1.0.0
+check "the password is left for luchd's prompt" grep -qx "LUCH_SETCAP=$K" /tmp/u3.log
+check "with the user's copy to make it from" grep -qx "LUCH_KMS_FROM=$H/.local/bin/luch-kms" /tmp/u3.log
+
+echo "the same install by hand, with the password"
+as_u "sh /tmp/r3/install.sh --yes" >/tmp/i3.log 2>&1 || tail -20 /tmp/i3.log
 check "root's copy is renewed" test "$($K)" = 3.0.0
 check "with its capability" cap $K
-check "nothing is asked" sh -c "! grep -q LUCH_SETCAP /tmp/u3.log"
 
 echo "an older install: the capability on the user's own copy"
 sudo_off; rm -rf "$(dirname $K)"

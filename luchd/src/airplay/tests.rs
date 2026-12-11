@@ -297,9 +297,10 @@ async fn an_airplay_1_speaker_with_a_password_plays_plain_pcm() {
         must_fail(Session::start(&t, &Auth::None, &Options::default()).await),
         Fail::Password
     ));
-    let e =
-        must_fail(Session::start(&t, &Auth::Password("wrong".into()), &Options::default()).await);
-    assert!(e.to_string().contains("password is wrong"), "{e}");
+    assert!(matches!(
+        must_fail(Session::start(&t, &Auth::Password("wrong".into()), &Options::default()).await),
+        Fail::WrongPassword
+    ));
     let s = Session::start(&t, &Auth::Password("pw".into()), &Options::default())
         .await
         .ok()

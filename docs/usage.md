@@ -58,6 +58,7 @@ luchctl audio sync                        # sound: auto | on | off | sync (per r
 luchctl audio format pcm                  # the sound as raw PCM (or opus | auto); `audio format pcm <r>`: one receiver
 luchctl pair                              # type the code the TV shows; luchctl paired, luchctl forget <tv>
 luchctl pair 1234                         # the code of the AirPlay TV waiting for one (or: pair <tv> <code>)
+luchctl pair <tv>                         # an AirPlay TV asking for its password: asked for here, unechoed
 luchctl web                               # browsers allowed to watch through the web receiver
 luchctl reports                           # crash and error reports the receivers handed over
 luchctl report 1 open                     # file one as an issue (or: report 1, report 1 dismiss)
