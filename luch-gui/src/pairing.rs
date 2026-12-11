@@ -6,6 +6,8 @@ pub enum Step {
     Allow,
     /// The receiver shows the code.
     Code,
+    /// An AirPlay device asks for its password (set by its owner, not shown).
+    Password,
     Paired,
     /// With luchd's reason, in words.
     Failed(String),
@@ -20,6 +22,7 @@ impl Step {
         match v["step"].as_str() {
             Some("allow") => Step::Allow,
             Some("code") => Step::Code,
+            Some("password") => Step::Password,
             Some("paired") => Step::Paired,
             Some("failed") => Step::Failed(v["reason"].as_str().unwrap_or_default().into()),
             _ => Step::Idle,
@@ -48,19 +51,22 @@ pub fn airplay(id: &str) -> bool {
     id.starts_with("airplay:")
 }
 
-/// luchd refuses a call to a receiver it has not paired with yet: "… asks for pairing … (`luchctl pair <id>`)".
-/// Returns the id to pair with and whether the receiver waits to be allowed first.
+/// luchd refuses a call to a receiver it has not paired with yet: "… asks for pairing … (`luchctl pair <id>`)", or
+/// an AirPlay device's "… asks for its AirPlay password: `luchctl pair <id> <password>`". Returns the id to pair with
+/// and what it waits for: to be allowed first, its code, or its password.
 pub fn refusal(message: &str) -> Option<(String, Step)> {
-    if !message.contains("asks for pairing") {
+    let step = if message.contains("asks for its AirPlay password") {
+        Step::Password
+    } else if !message.contains("asks for pairing") {
         return None;
-    }
-    let start = message.find("`luchctl pair ")? + "`luchctl pair ".len();
-    let id = &message[start..start + message[start..].find('`')?];
-    let step = if message.contains("allow it on the TV") {
+    } else if message.contains("allow it on the TV") {
         Step::Allow
     } else {
         Step::Code
     };
+    let start = message.find("`luchctl pair ")? + "`luchctl pair ".len();
+    let rest = &message[start..];
+    let id = &rest[..rest.find(['`', ' '])?];
     Some((id.into(), step))
 }
 
@@ -100,6 +106,10 @@ mod tests {
             Step::Failed("wrong code".into())
         );
         assert_eq!(Step::parse(r#"{"step":"none"}"#), Step::Idle);
+        assert_eq!(
+            Step::parse(r#"{"step":"password","way":"airplay"}"#),
+            Step::Password
+        );
     }
 
     #[test]
@@ -115,5 +125,9 @@ mod tests {
             Some(("a".into(), Step::Allow))
         );
         assert_eq!(refusal("receiver went away"), None);
+        assert_eq!(
+            refusal("Den speaker asks for its AirPlay password: `luchctl pair airplay:a0b1c2d3e4f5 <password>`"),
+            Some(("airplay:a0b1c2d3e4f5".into(), Step::Password))
+        );
     }
 }

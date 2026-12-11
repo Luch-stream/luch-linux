@@ -235,12 +235,14 @@ impl Draw<'_> {
                 _ => d.name_of(&pairing.id),
             };
             let name = [("name", name.as_str())];
+            let password = pairing.step == Step::Password;
+            let heading = if password {
+                d.texts.t("password-title")
+            } else {
+                d.texts.t("pair-title")
+            };
             let title = ui
-                .label(
-                    RichText::new(d.texts.t("pair-title"))
-                        .family(bold())
-                        .size(17.0),
-                )
+                .label(RichText::new(heading).family(bold()).size(17.0))
                 .id;
             if pairing.failed {
                 ui.label(d.texts.tf("pair-failed", &name));
@@ -254,6 +256,13 @@ impl Draw<'_> {
             } else if pairing.step == Step::Idle {
                 ui.label(d.texts.t("connecting"));
                 ui.vertical_centered(|ui| ui.spinner());
+            } else if password {
+                ui.label(d.texts.tf("pair-password", &name));
+                if let Some(why) = &pairing.error {
+                    ui.label(RichText::new(d.texts.t("password-wrong")).color(d.p.danger));
+                    d.reason(ui, Some(why));
+                }
+                d.password(ui, title, pairing.checking);
             } else {
                 match &pairing.error {
                     Some(why) => {
@@ -284,6 +293,31 @@ impl Draw<'_> {
         if let Some(why) = why {
             let why = self.texts.tf("failed-details", &[("reason", why)]);
             ui.label(RichText::new(why).small().color(self.p.muted));
+        }
+    }
+
+    /// The field for an AirPlay device's password, hidden, and the button that sends it as typed.
+    fn password(&mut self, ui: &mut Ui, title: egui::Id, checking: bool) {
+        let field = ui
+            .add(
+                egui::TextEdit::singleline(&mut self.view.code)
+                    .password(true)
+                    .hint_text(self.texts.t("password"))
+                    .margin(Margin::symmetric(8, 10))
+                    .desired_width(f32::INFINITY),
+            )
+            .labelled_by(title);
+        let ready = !self.view.code.is_empty() && !checking;
+        let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let text = self
+            .texts
+            .t(if checking { "connecting" } else { "connect" });
+        let clicked = ui
+            .add_enabled_ui(ready, |ui| widgets::primary(ui, &self.p, &text).clicked())
+            .inner;
+        if ready && (clicked || enter) {
+            self.out.extend(self.model.send_code(&self.view.code));
+            self.view.code.clear();
         }
     }
 

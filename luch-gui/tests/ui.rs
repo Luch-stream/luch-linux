@@ -321,6 +321,35 @@ fn an_airplay_code_field_hints_and_keeps_to_four_to_eight() {
     }
 }
 
+/// An AirPlay device that asks for its password: a hidden field, not the code's, and what is typed goes to luchd as
+/// it is (letters and spaces too), on Connect only.
+#[test]
+fn an_airplay_password_is_typed_in_a_hidden_field() {
+    let id = "airplay:a0b1c2d3e4f5";
+    let mut m = model();
+    m.start(request(id, "fast"));
+    let refused = format!("Den asks for its AirPlay password: `luchctl pair {id} <password>`");
+    m.apply(Event::Mirrored(id.into(), Err(refused)), Instant::now());
+    let mut h = window(m, "en");
+    h.get_by_label_contains("asks for its AirPlay password");
+    assert!(h.query_by_label_contains("Type the code").is_none());
+    let field = h.get_by_role(Role::PasswordInput);
+    field.focus();
+    h.run_steps(2);
+    h.get_by_role(Role::PasswordInput)
+        .type_text("open sesame 1");
+    h.run_steps(3);
+    assert!(h.state().sent.is_empty(), "sent before Connect");
+    press(&mut h, "Connect");
+    assert_eq!(
+        h.state().sent,
+        [Command::Pair {
+            id: id.into(),
+            code: "open sesame 1".into(),
+        }]
+    );
+}
+
 /// A Luch receiver's code stays six digits: four are not enough to send.
 #[test]
 fn a_luch_code_of_four_digits_is_not_sent() {

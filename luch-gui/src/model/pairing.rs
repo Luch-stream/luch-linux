@@ -143,7 +143,9 @@ impl Model {
                 pairing.error = Some(why);
                 (pairing.checking, pairing.failed) = (false, true);
             }
-            Step::Allow | Step::Code => (pairing.step, pairing.failed) = (step, false),
+            Step::Allow | Step::Code | Step::Password => {
+                (pairing.step, pairing.failed) = (step, false)
+            }
             Step::Idle => {}
         }
         Vec::new()
@@ -324,6 +326,47 @@ mod tests {
         let p = m.pairing.as_ref().unwrap();
         assert!(p.failed && !p.retrying);
         assert_eq!(p.error.as_deref(), Some(locked));
+    }
+
+    /// An AirPlay device that asks for its password (set by its owner, not shown): asked for it, sent as typed; a wrong
+    /// one asks for the show again, and its refusal asks for the password again with what went wrong.
+    #[test]
+    fn an_airplay_password_is_asked_for_and_asked_again_when_wrong() {
+        const ID: &str = "airplay:a0b1c2d3e4f5";
+        let refused = format!("Den asks for its AirPlay password: `luchctl pair {ID} <password>`");
+        let mut m = Model::default();
+        let req = Request {
+            id: ID.into(),
+            source: "fast".into(),
+            size: None,
+        };
+        m.start(req.clone());
+        m.apply(
+            Event::Mirrored(ID.into(), Err(refused.clone())),
+            Instant::now(),
+        );
+        assert_eq!(m.show(ID), None, "a question, not a failure");
+        let p = m.pairing.as_ref().unwrap();
+        assert_eq!((p.id.as_str(), &p.step), (ID, &Step::Password));
+        assert_eq!(
+            m.send_code("open sesame"),
+            [Command::Pair {
+                id: ID.into(),
+                code: "open sesame".into()
+            }]
+        );
+        let wrong = "Den: the code or password is wrong";
+        assert_eq!(
+            m.code_answered(ID, Err(wrong.into())),
+            [Command::Mirror(req.clone())]
+        );
+        m.apply(Event::Mirrored(ID.into(), Err(refused)), Instant::now());
+        let p = m.pairing.as_ref().unwrap();
+        assert_eq!((&p.step, p.failed), (&Step::Password, false));
+        assert_eq!(p.error.as_deref(), Some(wrong));
+        m.send_code("open sesame!");
+        assert_eq!(m.code_answered(ID, Ok(())), [Command::Mirror(req)]);
+        assert_eq!(m.pairing, None);
     }
 
     #[test]
