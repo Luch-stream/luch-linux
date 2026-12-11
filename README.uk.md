@@ -43,7 +43,7 @@ curl -fsSL https://github.com/Luch-stream/luch-linux/releases/latest/download/in
 ```
 
 Потім відкрийте **Luch** на ТБ, далі **Luch** у меню застосунків цього комп’ютера й виберіть ТБ.
-Встановлений так Luch оновлюється сам і ніколи не перериває показ. Будь-який Linux, будь-яке стільничне середовище.
+Встановлений так Luch оновлюється сам і ніколи не перериває показ. Будь-який Linux, будь-яке графічне середовище.
 Докладніше: [docs/install.md](docs/install.md).
 
 ### Ще в цьому репозиторії
@@ -69,7 +69,7 @@ curl -fsSL https://github.com/Luch-stream/luch-linux/releases/latest/download/in
 
 <p>
   <img src="https://img.shields.io/badge/-1D99F3?style=flat-square&logo=kde&logoColor=white" alt="">
-  <b>Віджет KDE Plasma.</b> Телевізори й те, що на них показано, у системному лотку або на панелі.
+  <b>Віджет KDE Plasma.</b> Телевізори й те, що на них показано, у системному треї або на панелі.
   Встановіть його з вікна Luch або візьміть із релізу.
 </p>
 <p>
@@ -86,7 +86,7 @@ curl -fsSL https://github.com/Luch-stream/luch-linux/releases/latest/download/in
 <p>
   <img src="https://raw.githubusercontent.com/Luch-stream/luch-linux/main/assets/transports/png/badge-fast-48.png" width="24" height="24" alt="">
   <b>luch-kms.</b> Маленький помічник для швидкого режиму: читає екран прямо з ядра.
-  Встановлення одним рядком ставить і його, пароль запитують саме для цього. Навіщо він: <a href="docs/building.md">docs/building.md</a>.
+  Встановлення одним рядком встановлює й його, пароль запитують саме для цього. Навіщо він: <a href="docs/building.md">docs/building.md</a>.
 </p>
 
 ### Steam Deck
@@ -103,7 +103,7 @@ curl -fsSL https://github.com/Luch-stream/luch-linux/releases/latest/download/in
 **🖥️ Звідки показувати**
 - Увесь екран, один монітор, одне вікно або новий монітор, що розширює робочий стіл (GNOME).
 - Відео з інтернету: кнопка *На ТБ* з розширення для браузера (Chrome, Edge, Brave, Firefox та інші).
-- Фото, відео, музику, PDF і презентації прямо з «Файлів» GNOME або Dolphin: *Показати на ТБ*.
+- Фото, відео, музику, PDF і презентації прямо з «Файлів» GNOME або Dolphin: пункт меню *Show on TV*.
 - Доповідь: слайди чітко на ТБ, а тут вікно доповідача з нотатками й таймером.
 - І навпаки: екран іншого комп’ютера чи телефона у вікні на цьому.
 
@@ -128,7 +128,7 @@ curl -fsSL https://github.com/Luch-stream/luch-linux/releases/latest/download/in
 - Пульт ТБ ставить на паузу, перемотує та вибирає субтитри.
 - Планшет, клавіатура, миша чи геймпад біля ТБ керують цим комп’ютером, якщо ви дозволите.
 - ТБ можна увімкнути звідси, навіть якщо в режимі сну він зникає з мережі.
-- Швидкі налаштування, віджет Plasma, плитка Phosh, значок у лотку, `luchctl` або власний застосунок через D-Bus.
+- Швидкі налаштування, віджет Plasma, плитка Phosh, значок у треї, `luchctl` або власний застосунок через D-Bus.
 
 **🔒 Приватно**
 - ТБ з Luch сполучається один раз за шестизначним кодом. Після цього картинка й звук ідуть зашифрованими.
@@ -152,7 +152,7 @@ curl -fsSL https://github.com/Luch-stream/luch-linux/releases/latest/download/in
 - [Встановлення, оновлення, видалення](docs/install.md), зокрема на Steam Deck
 - [Як користуватися](docs/usage.md): сполучення з ТБ, GNOME, Phosh, термінал, трансляція файлів, презентації, файловий менеджер, браузер
 - [Режими показу, кодеки, інші ТБ](docs/mirroring.md)
-- [Вбудовування в робочий стіл](docs/desktop-integration.md) і значок у лотку
+- [Вбудовування в робочий стіл](docs/desktop-integration.md) і значок у треї
 - [Як це влаштовано](docs/how-it-works.md): з чого складається, конвеєр, цифри
 - [Вимоги, збирання, пакети](docs/building.md)
 - [Якщо щось не працює](docs/troubleshooting.md)

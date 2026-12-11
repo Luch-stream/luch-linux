@@ -14,7 +14,7 @@ const T = {
       always: "Посилання: завжди через цей комп’ютер", never: "Посилання: завжди ТБ сам",
       site: "На цьому сайті: як для всіх", trust: "мій ТБ: можна передавати вхід на сайти (cookies)",
       access: "Luch не бачить відео на сайтах: йому не дали доступу до них.", allow: "Дозволити Luch на всіх сайтах",
-      moveTo: "Перенести на:", moving: "Переношу…", reasons: {"does not play videos": "не грає відео", "cannot show this screen": "не може показати цей екран", "cannot play this sound": "не може грати цей звук"} },
+      moveTo: "Перенести на:", moving: "Переношу…", reasons: {"does not play videos": "не відтворює відео", "cannot show this screen": "не може показати цей екран", "cannot play this sound": "не може відтворити цей звук"} },
   en: { wait: "Looking for receivers…", none: "No Luch receivers found", cast: "Send this page's video",
       auto: "Links: the TV itself when it can, else through the browser", browser: "Links: always through the browser",
       always: "Links: always through this computer", never: "Links: always the TV itself",

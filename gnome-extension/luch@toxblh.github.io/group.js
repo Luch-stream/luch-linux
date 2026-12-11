@@ -74,7 +74,7 @@ const WORDS = {
         inStep: s => `Усі в такт, відстають від екрана на ${s} с`,
         pictureNow: 'Картинка й звук одразу',
         soundWaits: ms => `Картинка одразу, звук чекає на неї ${ms} мс`,
-        role: {video: 'картинка', audio: 'звук', both: 'картинка і звук'},
+        role: {video: 'картинка', audio: 'звук', both: 'картинка й звук'},
         remove: (name, role) => `Прибрати ${name} (${role})`,
         add: name => `Додати ${name}`,
         addTo: 'Додати до показу на кількох ТБ',

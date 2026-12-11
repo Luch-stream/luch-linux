@@ -7,8 +7,7 @@ do for it.
 - `PRIVACY.md`: the privacy policy (its GitHub address is the policy's link in both stores).
 - `amo-metadata.json`: what AMO gets with the first listed upload (summary, description, category, license, notes
   for the reviewer). Generated from `listing.md`; edit both.
-- `screenshots/`: 1280×800 screenshots in English and Russian (`-ru`) and the 440×280 promo tile (the tool also makes
-  the Ukrainian `-uk` ones), made by
+- `screenshots/`: 1280×800 screenshots in English and Russian (`-ru`) and the 440×280 promo tile, made by
   `tools/shots.js` from the real popup and page controls with `tools/fake-host.py`'s made-up receivers.
 
 ## What CI does
@@ -74,7 +73,7 @@ Nobody else can create the accounts, accept the stores' terms or submit.
    - optionally the variable `AMO_CHANNEL` = `unlisted` (self-hosted signed `.xpi`); leave it unset for the listed
      AMO page.
 4. Push the next `v*` tag. The first listed upload creates the add-on from `amo-metadata.json`; then on its page in
-   the Developer Hub add the screenshots (`screenshots/*.png`, the `-ru` ones for Russian and `-uk` for Ukrainian), the privacy policy
+   the Developer Hub add the screenshots (`screenshots/*.png`, the `-ru` ones for Russian), the privacy policy
    (paste `PRIVACY.md`) and check the description. Reviews take from hours to a few days; AMO mails the result.
 
    Or by hand instead: <https://addons.mozilla.org/developers/addon/submit/> → *On this site* → upload the release's
