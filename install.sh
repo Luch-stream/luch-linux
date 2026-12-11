@@ -646,15 +646,15 @@ fi
         "У драйвері AMD у Fedora немає кодувальника H.264/HEVC: для старих Radeon встановіть mesa-va-drivers-freeworld з RPM Fusion."
 if [ -d "$EXT" ]; then
     t "  Open Luch on the TV, then pick the TV in the menu in the top-right corner (Luch)." \
-        "  Откройте Луч на телевизоре и выберите его в меню в правом верхнем углу (Луч)." \
+        "  Откройте Луч на телевизоре и выберите телевизор в меню в правом верхнем углу (Луч)." \
         "  Відкрийте Luch на телевізорі й виберіть його в меню у правому верхньому куті (Luch)."
 else
     t "  Open Luch on the TV, then Luch in the applications menu of this computer." \
-        "  Откройте Луч на телевизоре, затем Luch в меню приложений этого компьютера." \
+        "  Откройте Луч на телевизоре, затем Луч в меню приложений этого компьютера." \
         "  Відкрийте Luch на телевізорі, потім Luch у меню застосунків цього комп’ютера."
     if have gnome-shell || have plasmashell || have nautilus || have dolphin; then
         t "  Luch in GNOME's top bar, KDE's panel or the file manager's menu, if you like: Luch, Settings, Desktop integration." \
-            "  Луч в верхней панели GNOME, на панели KDE или в меню файлового менеджера, по желанию: Luch, Настройки, Встраивание в рабочий стол." \
+            "  Луч в верхней панели GNOME, на панели KDE или в меню файлового менеджера, по желанию: Луч, Настройки, Встраивание в рабочий стол." \
             "  Luch у верхній панелі GNOME, на панелі KDE чи в меню файлового менеджера, за бажанням: Luch, Налаштування, Вбудовування в робочий стіл."
     fi
 fi

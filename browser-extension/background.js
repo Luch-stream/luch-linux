@@ -521,7 +521,7 @@ async function castFromTab(tabId, frameId, frameUrl, req) {
     if (src.kind === "dash" && dash !== true && /media_failed|no source/i.test(e.message)) {
       throw new Error({
         en: "This site streams in DASH, which Luch on this TV does not play: update it",
-        ru: "Сайт отдаёт видео в DASH, а Luch на этом ТВ его не играет: обновите его",
+        ru: "Сайт отдаёт видео в DASH, а Луч на этом ТВ его не играет: обновите Луч на ТВ",
         uk: "Сайт віддає відео в DASH, а Luch на цьому ТБ його не відтворює: оновіть його",
       }[LuchCore.langOf(req.page && req.page.lang)]);
     }
