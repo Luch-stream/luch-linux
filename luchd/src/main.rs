@@ -3273,6 +3273,15 @@ impl Luch {
                 })
             })
         };
+        // Which way, to what, with what, as every sender logs it (no names, no links): a black screen on the TV is
+        // otherwise a silent log.
+        eprintln!(
+            "[luchd] show: {kind} x{} to {} ({}), {}",
+            urls.len().max(1),
+            d.kind.as_str(),
+            d.model,
+            if converted { "converted" } else { "as it is" }
+        );
         // A play that fails, on any TV, ends the conversion made for it.
         let mut ends = EndConv(converted.then_some((srv, d.address)));
         let (session, states) = match (d.kind, album) {
