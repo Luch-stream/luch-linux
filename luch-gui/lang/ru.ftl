@@ -223,7 +223,7 @@ second-both = Показывать на оба
 ## Nothing to list
 
 searching-title = Ищу приёмники…
-searching-text = Откройте Луч на телевизоре: он появится здесь.
+searching-text = Откройте Луч на телевизоре: телевизор появится здесь.
 service-title = Служба Луча не запущена
 service-text = Без неё приёмников не видно.
 service-start = Запустить службу Луча

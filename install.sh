@@ -636,7 +636,7 @@ fi
         "У драйвері AMD у Fedora немає кодувальника H.264/HEVC: для старих Radeon встановіть mesa-va-drivers-freeworld з RPM Fusion."
 if [ -d "$EXT" ]; then
     t "  Open Luch on the TV, then pick the TV in the menu in the top-right corner (Luch)." \
-        "  Откройте Луч на телевизоре и выберите его в меню в правом верхнем углу (Луч)." \
+        "  Откройте Луч на телевизоре и выберите телевизор в меню в правом верхнем углу (Луч)." \
         "  Відкрийте Luch на телевізорі й виберіть його в меню у правому верхньому куті (Luch)."
 else
     t "  Open Luch on the TV, then Luch in the applications menu of this computer." \
