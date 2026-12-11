@@ -229,6 +229,10 @@ impl Draw<'_> {
             let Some(pairing) = d.model.pairing.clone() else {
                 return;
             };
+            if d.view.code_step.as_ref() != Some(&pairing.step) {
+                d.view.code.clear();
+                d.view.code_step = Some(pairing.step.clone());
+            }
             // A direct connection's code comes from a TV not listed yet.
             let name = match &d.model.direct {
                 Some(direct) if pairing.then == After::Nothing => direct.name.clone(),

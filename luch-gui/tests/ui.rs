@@ -350,6 +350,39 @@ fn an_airplay_password_is_typed_in_a_hidden_field() {
     );
 }
 
+/// A device that showed a code and then asks for its password instead (luchd drops the code): the digits typed for
+/// the code are not sent hidden in front of the password.
+#[test]
+fn a_code_typed_before_the_password_is_asked_for_is_not_part_of_it() {
+    let id = "airplay:a0b1c2d3e4f5";
+    let mut m = model();
+    m.start(request(id, "fast"));
+    let refused = format!("Den asks for pairing: type the code it shows (`luchctl pair {id}`)");
+    m.apply(Event::Mirrored(id.into(), Err(refused)), Instant::now());
+    let mut h = window(m, "en");
+    h.get_by_role(Role::TextInput).focus();
+    h.run_steps(2);
+    h.get_by_role(Role::TextInput).type_text("12");
+    h.run_steps(3);
+    h.state_mut().model.apply(
+        Event::PairingChanged(id.into(), Step::Password),
+        Instant::now(),
+    );
+    h.run_steps(3);
+    h.get_by_role(Role::PasswordInput).focus();
+    h.run_steps(2);
+    h.get_by_role(Role::PasswordInput).type_text("pw");
+    h.run_steps(3);
+    press(&mut h, "Connect");
+    assert_eq!(
+        h.state().sent,
+        [Command::Pair {
+            id: id.into(),
+            code: "pw".into(),
+        }]
+    );
+}
+
 /// A Luch receiver's code stays six digits: four are not enough to send.
 #[test]
 fn a_luch_code_of_four_digits_is_not_sent() {
