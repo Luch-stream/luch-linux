@@ -77,7 +77,7 @@ async fn ask_autostart() -> Option<bool> {
 }
 
 /// What `systemctl is-enabled` says of the person's unit and of everyone's.
-fn autostart_state(user: &str, global: &str) -> Option<bool> {
+pub(crate) fn autostart_state(user: &str, global: &str) -> Option<bool> {
     match user {
         _ if global == "enabled" => None,
         "enabled" => Some(true),
