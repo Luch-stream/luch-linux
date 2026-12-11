@@ -7,8 +7,9 @@ use crate::{
     pairing::{airplay, password_refused, refusal, Step},
 };
 
-/// Why an AirPlay TV's question is gone (luchd let it go: the TV no longer shows its code), in luchd's words' style.
-pub const EXPIRED: &str = "it no longer asks: try again for a new code";
+/// `Pairing::error` when luchd let an AirPlay TV's code go (the TV no longer shows it): the dialog says so in the
+/// person's language (`pair-expired`), not as luchd's words.
+pub const EXPIRED: &str = "expired";
 
 /// What the person asked for before the receiver asked to be paired.
 #[derive(Clone, Debug, PartialEq)]
@@ -150,15 +151,16 @@ impl Model {
                 (pairing.checking, pairing.failed) = (false, true);
             }
             Step::Allow | Step::Code | Step::Password => {
+                // Asked again after its code went: that is no longer what went wrong.
+                if pairing.error.as_deref() == Some(EXPIRED) {
+                    pairing.error = None;
+                }
                 (pairing.step, pairing.failed) = (step, false)
             }
-            // luchd let an AirPlay TV's code or password question go (its time is up, the TV took the code away):
-            // nothing typed now would reach it. A code on its way is answered by Pair itself.
-            Step::Idle
-                if airplay(id)
-                    && !pairing.checking
-                    && matches!(pairing.step, Step::Code | Step::Password) =>
-            {
+            // luchd let an AirPlay TV's code go (its time is up, the TV took it away): a code typed now would reach
+            // nothing. A code on its way is answered by Pair itself. A password needs nothing pending in luchd, so
+            // its field stays.
+            Step::Idle if airplay(id) && !pairing.checking && pairing.step == Step::Code => {
                 pairing.error = Some(EXPIRED.into());
                 pairing.failed = true;
             }
@@ -434,7 +436,23 @@ mod tests {
         let p = m.pairing.as_ref().unwrap();
         assert!(p.failed, "no field for a code that is gone");
         assert_eq!(p.error.as_deref(), Some(EXPIRED));
-        assert_eq!(m.pair_again(), [Command::Mirror(req)]);
+        assert_eq!(m.pair_again(), [Command::Mirror(req.clone())]);
+        // Its new code: the field again, without the old "no longer shown".
+        m.pairing_changed(ID, Step::Code);
+        let p = m.pairing.as_ref().unwrap();
+        assert!(!p.failed && p.error.is_none());
+
+        // A password asked for needs nothing pending in luchd: its field stays when luchd lets the question go.
+        let mut m = Model::default();
+        m.start(req);
+        let asks = format!("Den asks for its AirPlay password: `luchctl pair {ID} <password>`");
+        m.apply(Event::Mirrored(ID.into(), Err(asks)), Instant::now());
+        m.pairing_changed(ID, Step::Idle);
+        let p = m.pairing.as_ref().unwrap();
+        assert_eq!(
+            (&p.step, p.failed, &p.error),
+            (&Step::Password, false, &None)
+        );
     }
 
     #[test]

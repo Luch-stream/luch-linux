@@ -2222,7 +2222,8 @@ struct CodeWait {
 /// Who waits for a code: a password asked for is no code, so a lone number never goes to it.
 async fn waiting(p: &Luch1Proxy<'_>) -> CodeWait {
     let at_code = |st: String| {
-        serde_json::from_str::<serde_json::Value>(&st).unwrap_or_default()["step"] == "code"
+        let st = serde_json::from_str::<serde_json::Value>(&st).unwrap_or_default();
+        luch_proto::pair_ask::takes_lone_number(st["step"].as_str().unwrap_or_default())
     };
     let all = devices(p).await;
     let mut ids: Vec<String> = all
@@ -2339,10 +2340,10 @@ enum Secret {
 }
 
 fn asked_for(st: &serde_json::Value) -> Option<Secret> {
-    match st["step"].as_str() {
+    match luch_proto::pair_ask::asked(st["step"].as_str().unwrap_or_default()) {
         Some("code") => Some(Secret::Code),
-        Some("password") => Some(Secret::Password),
-        _ => None,
+        Some(_) => Some(Secret::Password),
+        None => None,
     }
 }
 
@@ -2372,24 +2373,26 @@ fn read_secret(name: &str, what: &Secret) -> Result<String, String> {
         print!("Code shown on {name}: ");
     }
     let _ = std::io::stdout().flush();
-    // A password is not shown as it is typed. stty works on the terminal it is given as its stdin.
-    let hide = password && std::io::stdin().is_terminal();
-    let stty = |arg: &str| {
-        let _ = std::process::Command::new("stty")
-            .arg(arg)
-            .stdin(std::process::Stdio::inherit())
-            .status();
-    };
-    if hide {
-        stty("-echo");
-    }
+    // A password is not shown as it is typed: sh turns the terminal's echo off for the line and back on after it,
+    // also when Ctrl-C ends luchctl meanwhile (its trap).
     let mut line = String::new();
-    let read = std::io::stdin().read_line(&mut line);
-    if hide {
-        stty("echo");
+    if password && std::io::stdin().is_terminal() {
+        let out = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "trap 'stty echo' INT TERM HUP; stty -echo; IFS= read -r p; s=$?; stty echo; printf '%s' \"$p\"; exit $s",
+            ])
+            .stdin(std::process::Stdio::inherit())
+            .stderr(std::process::Stdio::inherit())
+            .output()
+            .map_err(|e| e.to_string())?;
         println!();
+        line = String::from_utf8_lossy(&out.stdout).into_owned();
+    } else {
+        std::io::stdin()
+            .read_line(&mut line)
+            .map_err(|e| e.to_string())?;
     }
-    read.map_err(|e| e.to_string())?;
     // A password is taken as typed, its spaces too; a code without the spaces around it.
     let typed = if password {
         line.trim_end_matches(['\r', '\n'])
@@ -2412,12 +2415,14 @@ async fn lone_code_to(p: &Luch1Proxy<'_>, id: &str) -> Result<(), String> {
     let st: serde_json::Value =
         serde_json::from_str(&p.pairing(id).await.map_err(|e| e.to_string())?).unwrap_or_default();
     let name = st["name"].as_str().unwrap_or(id);
+    if luch_proto::pair_ask::takes_lone_number(st["step"].as_str().unwrap_or_default()) {
+        return Ok(());
+    }
     match asked_for(&st) {
-        Some(Secret::Code) => Ok(()),
         Some(Secret::Password) => Err(format!(
             "{name} asks for its AirPlay password, not a code: `luchctl pair {id} <password>`"
         )),
-        None => Err(format!(
+        _ => Err(format!(
             "{name} shows no AirPlay code now: start showing on it, then type the code it shows"
         )),
     }
@@ -2438,6 +2443,9 @@ async fn type_code(p: &Luch1Proxy<'_>, id: &str, code: Option<&str>) -> Result<(
         let name = st["name"].as_str().unwrap_or("the receiver").to_string();
         // A code on the TV, or an AirPlay device's password: either is typed now.
         if let Some(what) = asked_for(&st) {
+            if st["wrong"] == true && code.is_none() {
+                println!("The AirPlay password typed for {name} last did not work.");
+            }
             break (name, what);
         }
         match st["step"].as_str() {
@@ -2456,7 +2464,22 @@ async fn type_code(p: &Luch1Proxy<'_>, id: &str, code: Option<&str>) -> Result<(
     };
     let typed = match code {
         Some(c) => c.to_string(),
-        None => read_secret(&name, &what)?,
+        None => {
+            let typed = read_secret(&name, &what)?;
+            // luchd lets an AirPlay TV's code go with the TV (about a minute): one typed after it would be taken
+            // for a password.
+            if what == Secret::Code && kind_of(id) == "airplay" {
+                let st: serde_json::Value =
+                    serde_json::from_str(&p.pairing(id).await.map_err(reason)?).unwrap_or_default();
+                if !luch_proto::pair_ask::takes_lone_number(st["step"].as_str().unwrap_or_default())
+                {
+                    return Err(format!(
+                        "{name} no longer shows that code: start showing on it again for a new one"
+                    ));
+                }
+            }
+            typed
+        }
     };
     p.pair(id, &typed).await.map_err(reason)?;
     println!("paired with {name}: from now on it lets this computer in");
@@ -3055,6 +3078,12 @@ mod tests {
                 .unwrap();
             assert!(r.is_err(), "{step} {number}: {r:?}");
             assert!(paired.lock().unwrap().is_empty(), "{step} {number}");
+            if step == "none" {
+                assert_eq!(
+                    r,
+                    Err("TV shows no AirPlay code now: start showing on it, then type the code it shows".into())
+                );
+            }
             if step == "password" && number != "1234" {
                 assert_eq!(
                     r,

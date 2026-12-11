@@ -24,6 +24,7 @@ pub mod input;
 pub mod levels;
 pub mod msg;
 pub mod no_picture;
+pub mod pair_ask;
 pub mod red;
 pub mod report_files;
 #[cfg(feature = "schema")]

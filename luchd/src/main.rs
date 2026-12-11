@@ -6851,16 +6851,21 @@ async fn airplay_ask(
         loop {
             let left = until.saturating_duration_since(Instant::now());
             tokio::time::sleep(left.min(AIRPLAY_ASK_CHECK)).await;
+            // Looked at and let go under one lock: an ask made meanwhile is never taken for this one.
             let over = {
-                let s = st.lock().await;
+                let mut s = st.lock().await;
                 // Answered (Pair), over, or asked again: no longer this ask's to let go.
                 if s.airplay_asked.get(&id) != Some(&at) {
                     return;
                 }
-                Instant::now() >= until || s.airplay_codes.get(&id).is_some_and(|p| p.closed())
+                let over =
+                    Instant::now() >= until || s.airplay_codes.get(&id).is_some_and(|p| p.closed());
+                over.then(|| take_airplay_ask(&mut s, &id))
             };
-            if over {
-                airplay_ask_over(&st, &conn, &id).await;
+            if let Some(asked) = over {
+                if asked {
+                    pair_changed(&conn, &id, &json!({"step": "none"})).await;
+                }
                 return;
             }
         }
@@ -6870,17 +6875,19 @@ async fn airplay_ask(
 /// What an AirPlay device asked is over (its time is up, the TV took its code away, a session started): the
 /// question and a code waiting go, and front-ends hear "none" when a code or a password was asked.
 async fn airplay_ask_over(st: &Shared, conn: &Connection, id: &str) {
-    let asked = {
-        let mut s = st.lock().await;
-        s.airplay_asked.remove(id);
-        s.airplay_codes.remove(id);
-        s.pairing
-            .remove(id)
-            .is_some_and(|v| v["step"] == "code" || v["step"] == "password")
-    };
+    let asked = take_airplay_ask(&mut *st.lock().await, id);
     if asked {
         pair_changed(conn, id, &json!({"step": "none"})).await;
     }
+}
+
+/// Takes away what `id` asked and a code waiting; whether a code or a password was asked (front-ends hear "none").
+fn take_airplay_ask(s: &mut State, id: &str) -> bool {
+    s.airplay_asked.remove(id);
+    s.airplay_codes.remove(id);
+    s.pairing
+        .remove(id)
+        .is_some_and(|v| v["step"] == "code" || v["step"] == "password")
 }
 
 /// A session that did not start, as `Mirror` answers it; a device showing a code or asking for its password is
@@ -7781,7 +7788,11 @@ async fn airplay_pair(
         let mut s = st.lock().await;
         match s.airplay_codes.remove(&d.id) {
             Some(p) => match airplay::clean_code(code) {
-                Ok(digits) => Some((p, digits)),
+                Ok(digits) => {
+                    // Taken: the question's time no longer lets it go while the TV checks the code.
+                    s.airplay_asked.remove(&d.id);
+                    Some((p, digits))
+                }
                 Err(e) => {
                     s.airplay_codes.insert(d.id.clone(), p);
                     return Err(fdo::Error::InvalidArgs(e));
@@ -10696,6 +10707,7 @@ mod tests {
     /// An AirPlay 1 password is only kept by Pair (nothing to check it against then): the next show checks it, and a
     /// refusal of it is the password question again, saying the one typed did not work, with the kept one forgotten.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // held on purpose: the test points XDG_CONFIG_HOME at its own directory
     async fn a_kept_airplay_password_that_does_not_work_asks_again_saying_so() {
         let (Ok(conn), Ok(listener)) = (Connection::session().await, Connection::session().await)
         else {
@@ -10715,12 +10727,15 @@ mod tests {
             ifname: String::new(),
             control: crate::tv::Control::Mice,
         };
+        // A config of its own, never the person's.
+        let _env = CONFIG_HOME.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("XDG_CONFIG_HOME", temp_dir("airplay-password"));
         let dir = config_dir().unwrap();
         airplay::save_password(&dir, &id, &d.name, "hunter3").unwrap();
         let e = airplay_refusal(&st, &conn, &d, airplay::session::Fail::WrongPassword).await;
-        let state = next_pair_state(&mut signals, &id).await;
         let kept = airplay::auth(&dir, &id);
-        let _ = airplay::forget(&dir, &id);
+        std::env::remove_var("XDG_CONFIG_HOME");
+        let state = next_pair_state(&mut signals, &id).await;
         assert_eq!(state["step"], "password");
         assert_eq!(state["wrong"], true);
         let msg = match e {

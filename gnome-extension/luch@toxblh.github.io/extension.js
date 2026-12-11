@@ -154,6 +154,7 @@ const T = LANG === 'ru' ? {
     passwordHint: 'Введите пароль AirPlay, который задал владелец устройства. Это нужно только в первый раз.',
     password: 'Пароль',
     passwordWrong: 'Пароль не подошёл.',
+    passwordSaved: name => `Пароль для ${name} сохранён`,
     pair: 'Подключить',
     cancel: 'Отмена',
     paired: name => `${name}: подключено, код больше не понадобится`,
@@ -258,6 +259,7 @@ const T = LANG === 'ru' ? {
     passwordHint: 'Введіть пароль AirPlay, який задав власник пристрою. Це потрібно лише першого разу.',
     password: 'Пароль',
     passwordWrong: 'Пароль не підійшов.',
+    passwordSaved: name => `Пароль для ${name} збережено`,
     pair: 'Підключити',
     cancel: 'Скасувати',
     paired: name => `${name}: підключено, код більше не знадобиться`,
@@ -362,6 +364,7 @@ const T = LANG === 'ru' ? {
     passwordHint: 'Type the AirPlay password its owner set. This is needed only the first time.',
     password: 'Password',
     passwordWrong: 'That password did not work.',
+    passwordSaved: name => `The password for ${name} is saved`,
     pair: 'Connect',
     cancel: 'Cancel',
     paired: name => `${name}: connected, no code next time`,
@@ -1004,6 +1007,8 @@ class LuchToggle extends QuickMenuToggle {
             let code;
             try {
                 code = await askCode(name, state, close => {
+                    // What it asks for: a code luchd lets go with the TV closes it, a password's field stays.
+                    close.asks = askedFor(state);
                     this._codeDialogs.set(id, close);
                     this._onTrayChanged(this._trayState(this._mirroring));
                 });
@@ -1016,7 +1021,8 @@ class LuchToggle extends QuickMenuToggle {
             this._typing.add(id);
             try {
                 await this._proxy.PairAsync(id, code);
-                Main.notify(T.paired(name), '');
+                // An AirPlay 1 password is kept unchecked: the show after it checks it.
+                Main.notify(askedFor(state) === 'password' ? T.passwordSaved(name) : T.paired(name), '');
                 const again = this._afterPairing.get(id);
                 this._afterPairing.delete(id);
                 await again?.();
@@ -1026,8 +1032,13 @@ class LuchToggle extends QuickMenuToggle {
                 this._typing.delete(id);
             }
         } else if (state.step === 'none') {
-            if (!this._typing.has(id))
-                this._codeDialogs.get(id)?.();
+            // luchd let an AirPlay TV's code go: what is typed would reach nothing. A password needs nothing
+            // pending, so its field stays.
+            const close = this._codeDialogs.get(id);
+            if (close?.asks === 'code' && !this._typing.has(id)) {
+                close();
+                this._afterPairing.delete(id);
+            }
         } else if (state.step === 'paired') {
             // Paired by another way (the code typed in luchctl or another front-end): the open dialog is not needed.
             if (!this._typing.has(id))

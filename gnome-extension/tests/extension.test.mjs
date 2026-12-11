@@ -100,8 +100,8 @@ test('one code dialog a receiver, closed when the pairing ends another way', () 
     assert.match(onPair, /if \(this\._codeDialogs\.has\(id\)\)\s+return;/, 'a second ask for the same TV opens nothing');
     assert.match(onPair, /step === 'paired'[\s\S]*?this\._codeDialogs\.get\(id\)\?\.\(\)/, 'paired elsewhere closes it');
     assert.match(onPair, /step === 'failed'[\s\S]*?this\._codeDialogs\.get\(id\)\?\.\(\)/, 'a failure closes it');
-    assert.match(onPair, /step === 'none'[\s\S]*?this\._codeDialogs\.get\(id\)\?\.\(\)/,
-        'luchd letting an AirPlay question go closes it');
+    assert.match(onPair, /step === 'none'[\s\S]*?close\?\.asks === 'code'[\s\S]*?close\(\);/,
+        'luchd letting an AirPlay code go closes its dialog, not a password\'s');
     assert.match(onPair, /askedFor\(state\) !== null/, 'a password asked for gets the dialog too');
     // The password field hides what is typed, and says at once when the last password did not work.
     assert.match(ext, /if \(password\)\s+entry\.clutter_text\.set_password_char\(/);

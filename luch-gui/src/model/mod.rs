@@ -26,7 +26,7 @@ use crate::{
 };
 pub use cast::Casting;
 pub use group::{Choice, GroupError, Refusal, Role};
-pub use pairing::{After, Pairing};
+pub use pairing::{After, Pairing, EXPIRED};
 pub use show::Show;
 
 #[derive(Default)]
