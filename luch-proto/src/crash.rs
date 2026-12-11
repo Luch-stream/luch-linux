@@ -576,34 +576,68 @@ fn cut(s: &str) -> String {
     format!("{}…", &s[..i])
 }
 
-/// `message` with GStreamer's elements by their factory's name: GStreamer names each element it makes the factory's
-/// name and a number counted on through the process (vapostproc7, pipeline0, x264enc12), so the same failure would
-/// read differently on each try. A word is taken for one when it is lowercase, its number follows five characters
-/// or more and those end in three letters; h264, mpeg4, gfx1100, card1, enp34s0 and renderD128 keep their numbers.
+/// `message` with GStreamer's elements by their factory's name where GStreamer names one: GStreamer names each
+/// element it makes after its factory with a number counted on through the process (vapostproc7, pipeline0,
+/// queue2-3), so the same failure would read differently on each try (GlitchTip 149-193). Only the names GStreamer's
+/// own words put in place lose the number: both ends of "could not link A to B", the A of "A can't handle caps", and
+/// the name after a debug path's `GstType:`. Every other word stays as written.
 pub fn element_names(message: &str) -> String {
-    let mut out = String::with_capacity(message.len());
-    let mut word = String::new();
-    let flush = |w: &mut String, out: &mut String| {
-        let stem = w.trim_end_matches(|c: char| c.is_ascii_digit());
-        let element = stem.len() < w.len()
-            && stem.len() >= 5
-            && stem
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-            && stem.bytes().rev().take(3).all(|b| b.is_ascii_lowercase());
-        out.push_str(if element { stem } else { w.as_str() });
-        w.clear();
+    let name_char = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    // The byte ranges of the names in place.
+    let mut names: Vec<(usize, usize)> = Vec::new();
+    let word_after = |at: usize| {
+        at + message[at..]
+            .find(|c| !name_char(c))
+            .unwrap_or(message.len() - at)
     };
-    for c in message.chars() {
-        if c.is_alphanumeric() {
-            word.push(c);
-        } else {
-            flush(&mut word, &mut out);
-            out.push(c);
+    let word_before = |end: usize| message[..end].rfind(|c| !name_char(c)).map_or(0, |i| i + 1);
+    for (i, _) in message.match_indices("could not link ") {
+        let a = i + "could not link ".len();
+        let a_end = word_after(a);
+        names.push((a, a_end));
+        if let Some(b) = message[a_end..].strip_prefix(" to ").map(|_| a_end + 4) {
+            names.push((b, word_after(b)));
         }
     }
-    flush(&mut word, &mut out);
+    for (i, _) in message.match_indices(" can't handle caps") {
+        names.push((word_before(i), i));
+    }
+    for (i, _) in message.match_indices("Gst") {
+        let ty = i + message[i..]
+            .find(|c: char| !c.is_ascii_alphanumeric())
+            .unwrap_or(message.len() - i);
+        if message[ty..].starts_with(':') && word_before(i) == i {
+            names.push((ty + 1, word_after(ty + 1)));
+        }
+    }
+    names.sort();
+    names.dedup();
+    let mut out = String::with_capacity(message.len());
+    let mut last = 0;
+    for (a, b) in names {
+        if a < last || a >= b {
+            continue;
+        }
+        let name = &message[a..b];
+        let stem = name.trim_end_matches(|c: char| c.is_ascii_digit());
+        // A factory whose name ends in a digit (queue2) gets a dash before the number: queue2-3.
+        let stem = if stem.len() < name.len() {
+            stem.strip_suffix('-').unwrap_or(stem)
+        } else {
+            name
+        };
+        out.push_str(&message[last..a]);
+        out.push_str(if stem.is_empty() { name } else { stem });
+        last = b;
+    }
+    out.push_str(&message[last..]);
     out
+}
+
+/// A report's message as it is sent: private words scrubbed first (whole, numbers and all), then GStreamer's elements
+/// by their factory's name (`element_names`), cut to its length.
+fn reported_message(sc: &Scrub, message: &str) -> String {
+    cut(&element_names(&sc.text(message.trim())))
 }
 
 /// The words of a message that change from one time to the next (numbers, hex) as `#`.
@@ -1429,7 +1463,7 @@ fn report_with(
     let r = Record {
         kind,
         component: tag(component),
-        message: cut(&sc.text(&element_names(message.trim()))),
+        message: reported_message(&sc, message),
         location: location.map(|l| sc.text(&l)),
         frames: frames
             .into_iter()
@@ -1857,9 +1891,8 @@ mod tests {
     }
 
     /// GlitchTip 149-193: each new try of a show built new GStreamer elements, numbered on (vapostproc7, 13, 19...),
-    /// and each number made a new issue. A lowercase name (five characters or more, the last three letters) with
-    /// a number on its end is GStreamer's name of an element and loses the number; a codec, a device or a version
-    /// keeps it.
+    /// and each number made a new issue. Where GStreamer names an element (a link that failed, an element that cannot
+    /// handle caps, a debug path's `GstType:name`) the name loses its number; every other word stays as written.
     #[test]
     fn gstreamer_elements_lose_their_numbers_so_one_failure_is_one_issue() {
         let a = "mirroring failed: pipeline: could not link vapostproc93 to v, vapostproc93 can't handle caps \
@@ -1872,15 +1905,31 @@ mod tests {
         );
         assert_eq!(element_names(a), element_names(&b));
         assert_eq!(
-            element_names("/GstPipeline:pipeline0/GstPipeWireSrc:pipewiresrc12: stream error, queue3 x264enc0"),
-            "/GstPipeline:pipeline/GstPipeWireSrc:pipewiresrc: stream error, queue x264enc"
+            element_names(
+                "pipeline: Internal data stream error. (Some(\"../gstbasetransform.c: /GstPipeline:pipeline0/\
+                 GstVaPostProc:vapostproc12:\\nstreaming stopped\")) could not link queue2-3 to tee0"
+            ),
+            "pipeline: Internal data stream error. (Some(\"../gstbasetransform.c: /GstPipeline:pipeline/\
+             GstVaPostProc:vapostproc:\\nstreaming stopped\")) could not link queue2 to tee"
         );
+        // Not where GStreamer names an element: kept, numbers and all.
         for kept in [
-            "h264_vaapi av1_vaapi hevc vp9 mpeg4 libx264 gfx1100",
-            "/dev/dri/renderD128 enp34s0 wlan0 card1 x86_64 GLIBC_2.39 (os error 232) UTF8",
+            "h264_vaapi av1_vaapi aarch64 airplay2 /dev/video0 python3 docker0 display1 openh264 queue3",
+            "/dev/dri/renderD128 enp34s0 card1 x86_64 GLIBC_2.39 (os error 232) linked to bedroom2",
         ] {
             assert_eq!(element_names(kept), kept);
         }
+    }
+
+    /// A private name with a number on its end is scrubbed whole first: never its stem left in a report.
+    #[test]
+    fn a_private_name_ending_in_a_number_is_scrubbed_before_the_elements_are_named() {
+        let mut sc = Scrub::default();
+        sc.add(&["anton2".to_string()], "<user>");
+        assert_eq!(
+            reported_message(&sc, "could not link anton2 to v, anton2 can't handle caps"),
+            "could not link <user> to v, <user> can't handle caps"
+        );
     }
 
     fn sample(dir: &Path) -> Value {

@@ -3285,6 +3285,13 @@ fn pipeline(
         .unwrap_or_else(|_| {
             let offered = vapostproc_nv12_formats();
             drm_caps_list(if offered.is_empty() {
+                // Said once a run: what the failure reports of such a GPU need to tell its probe's answer.
+                static TOLD: AtomicBool = AtomicBool::new(false);
+                if !TOLD.swap(true, Ordering::Relaxed) {
+                    eprintln!(
+                        "[luchd] vapostproc names no NV12 DMA-BUF format here: trying {FALLBACK_DRM_FORMATS:?}"
+                    );
+                }
                 FALLBACK_DRM_FORMATS.iter().map(|s| s.to_string()).collect()
             } else {
                 offered
@@ -3504,7 +3511,11 @@ const FALLBACK_DRM_FORMATS: [&str; 4] = [
 /// compare drm-formats as strings, so another spelling of linear never links (GlitchTip 149-193).
 fn drm_format_spelled(f: &str) -> String {
     match f.split_once(':') {
-        Some((fourcc, m)) if u64::from_str_radix(m.trim_start_matches("0x"), 16) == Ok(0) => {
+        Some((fourcc, m))
+            if m.strip_prefix("0x")
+                .or(m.strip_prefix("0X"))
+                .is_some_and(|h| u64::from_str_radix(h, 16) == Ok(0)) =>
+        {
             fourcc.to_string()
         }
         _ => f.to_string(),
@@ -9541,6 +9552,8 @@ mod tests {
         // Linear however written is GStreamer's bare "NV12"; a modifier stays as it is.
         assert_eq!(drm_format_spelled("NV12:0x0"), "NV12");
         assert_eq!(drm_format_spelled("NV12:0x0000000000000000"), "NV12");
+        assert_eq!(drm_format_spelled("NV12:0X0"), "NV12");
+        assert_eq!(drm_format_spelled("NV12:0x0x0"), "NV12:0x0x0");
         assert_eq!(drm_format_spelled("NV12"), "NV12");
         assert_eq!(
             drm_format_spelled("NV12:0x0100000000000009"),
@@ -9550,8 +9563,8 @@ mod tests {
         let none: gst::Caps = "video/x-raw, format=(string)NV12".parse().unwrap();
         assert!(nv12_drm_formats(&none).is_empty());
         assert_eq!(
-            drm_caps_list(vec!["NV12:0x1".into(), "NV12:0x0".into()]),
-            r#"{"NV12:0x1","NV12:0x0"}"#
+            drm_caps_list(vec!["NV12:0x1".into(), "NV12".into()]),
+            r#"{"NV12:0x1","NV12"}"#
         );
         // The list is a valid caps field as the pipeline writes it.
         let filter: gst::Caps = format!(
@@ -9583,6 +9596,18 @@ mod tests {
                 panic!("{drm}: {e}");
             }
         }
+        // The stand-in tells them apart: linear spelled "NV12:0x0" fails as it did on those computers.
+        let old = format!(
+            "fakesrc ! capsfilter name=vapostproc7 caps=\"{amd}\" ! {} ! appsink name=v",
+            va_caps("{\"NV12:0x0\"}", 1920, 1080)
+        );
+        let e = gst::parse::launch(&old)
+            .err()
+            .expect("NV12:0x0 must not link");
+        assert!(
+            e.to_string().contains("could not link vapostproc7 to v"),
+            "{e}"
+        );
     }
 
     /// vapostproc converts with the matrix the stream's VUI says (BT.709), at 4K and at a small rung alike.
