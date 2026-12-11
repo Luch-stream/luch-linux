@@ -1301,8 +1301,8 @@ async fn run(args: &[String]) -> Result<(), String> {
         }
         ["pair", rest @ ..] if rest.len() <= 2 => {
             let waiting = match rest {
-                [c] if airplay_code(c) => airplay_waiting(&p).await,
-                _ => Vec::new(),
+                [c] if airplay_code(c) => waiting(&p).await,
+                _ => CodeWait::default(),
             };
             match pair_args(rest, &waiting)? {
                 PairArgs::Waiting(id, code) => pair_with(&p, id, Some(code)).await?,
@@ -1310,7 +1310,11 @@ async fn run(args: &[String]) -> Result<(), String> {
                     // A TV's AirPlay way under another way's row (Devices' transports) is named by its id.
                     let id = match (find_id(&p, key).await, key) {
                         (Ok(id), _) => id,
-                        (Err(_), Some(k)) if kind_of(k) == "airplay" => k.to_string(),
+                        (Err(err), Some(k))
+                            if kind_of(k) == "airplay" && err.starts_with("no receiver '") =>
+                        {
+                            k.to_string()
+                        }
                         (Err(err), _) => return Err(err),
                     };
                     pair_with(&p, &id, code).await?;
@@ -2202,9 +2206,20 @@ fn airplay_code(w: &str) -> bool {
     (4..=8).contains(&w.len()) && w.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// The AirPlay TVs waiting for what is typed (Pairing's step "code" or "password"), by id: every TV's AirPlay
-/// way, also one under another way's row (Devices' transports).
-async fn airplay_waiting(p: &Luch1Proxy<'_>) -> Vec<String> {
+/// Who waits for a code typed now (Pairing's step "code").
+#[derive(Debug, Default)]
+struct CodeWait {
+    /// The AirPlay TVs, by id: every TV's AirPlay way, also one under another way's row (Devices' transports).
+    airplay: Vec<String>,
+    /// A Luch receiver or a Miracast sink (a row of Receivers): its six digits or its PIN's eight.
+    luch: bool,
+}
+
+/// Who waits for a code: a password asked for is no code, so a lone number never goes to it.
+async fn waiting(p: &Luch1Proxy<'_>) -> CodeWait {
+    let at_code = |st: String| {
+        serde_json::from_str::<serde_json::Value>(&st).unwrap_or_default()["step"] == "code"
+    };
     let all = devices(p).await;
     let mut ids: Vec<String> = all
         .as_array()
@@ -2215,16 +2230,20 @@ async fn airplay_waiting(p: &Luch1Proxy<'_>) -> Vec<String> {
         .filter(|id| kind_of(id) == "airplay")
         .map(String::from)
         .collect();
+    ids.sort();
     ids.dedup();
-    let mut waiting = Vec::new();
+    let mut w = CodeWait::default();
     for id in ids {
-        let st: serde_json::Value =
-            serde_json::from_str(&p.pairing(&id).await.unwrap_or_default()).unwrap_or_default();
-        if matches!(st["step"].as_str(), Some("code" | "password")) {
-            waiting.push(id);
+        if at_code(p.pairing(&id).await.unwrap_or_default()) {
+            w.airplay.push(id);
         }
     }
-    waiting
+    for r in p.receivers().await.unwrap_or_default() {
+        if kind_of(&r.0) != "airplay" && at_code(p.pairing(&r.0).await.unwrap_or_default()) {
+            w.luch = true;
+        }
+    }
+    w
 }
 
 /// What `pair`'s words mean.
@@ -2236,21 +2255,27 @@ enum PairArgs<'a> {
     Named(Option<&'a str>, Option<&'a str>),
 }
 
-/// `pair`'s words, given the AirPlay TVs waiting for a code: a lone 4 to 8 digits is the code of the one waiting
-/// (an AirPlay code is as short as 4 digits, which would else be taken for a TV's name); with nobody waiting, six
-/// or eight digits are a Luch receiver's code or a Miracast PIN, any other word a receiver.
-fn pair_args<'a>(rest: &[&'a str], waiting: &'a [String]) -> Result<PairArgs<'a>, String> {
+/// `pair`'s words, given who waits for a code: a lone 4 to 8 digits is the code of the one AirPlay TV waiting (an
+/// AirPlay code is as short as 4 digits, which would else be taken for a TV's name), unless it is six or eight while
+/// a Luch receiver or a Miracast sink waits for its own; with no AirPlay TV waiting, six or eight digits are a Luch
+/// receiver's code or a Miracast PIN, any other word a receiver.
+fn pair_args<'a>(rest: &[&'a str], waiting: &'a CodeWait) -> Result<PairArgs<'a>, String> {
     Ok(match rest {
-        [c] if airplay_code(c) && !waiting.is_empty() => match waiting {
-            [id] => PairArgs::Waiting(id, c),
-            _ => {
-                return Err(format!(
+        [c] if airplay_code(c)
+            && !waiting.airplay.is_empty()
+            && !(pair_code(c) && waiting.luch) =>
+        {
+            match waiting.airplay.as_slice() {
+                [id] => PairArgs::Waiting(id, c),
+                all => {
+                    return Err(format!(
                     "{} AirPlay TVs are waiting for a code: name one, `luchctl pair <id> {c}` ({})",
-                    waiting.len(),
-                    waiting.join(", ")
+                    all.len(),
+                    all.join(", ")
                 ))
+                }
             }
-        },
+        }
         [c] if pair_code(c) => PairArgs::Named(None, Some(c)),
         [k] => PairArgs::Named(Some(k), None),
         [k, c] => PairArgs::Named(Some(k), Some(c)),
@@ -2704,8 +2729,10 @@ mod tests {
         asked: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
         /// The sound formats set: (id, format), "" for the one for all.
         formats: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
-        /// An AirPlay TV (a way of the Cast TV "tv") shows its code and waits for it.
-        airplay_waits: bool,
+        /// Where pairing with the AirPlay way of the TV "tv" stands: "none", "code" or "password".
+        airplay_step: &'static str,
+        /// The receiver "tv" shows its six digits and waits for them.
+        luch_waits: bool,
         /// What Pair was given: (id, code).
         paired: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
     }
@@ -2717,7 +2744,8 @@ mod tests {
                 showing: Default::default(),
                 asked: Default::default(),
                 formats: Default::default(),
-                airplay_waits: false,
+                airplay_step: "none",
+                luch_waits: false,
                 paired: Default::default(),
             }
         }
@@ -2824,12 +2852,19 @@ mod tests {
         }
 
         async fn pairing(&self, id: String) -> String {
-            if self.airplay_waits && id == AIRPLAY_TV {
-                r#"{"step":"code","name":"TV","way":"airplay","min_digits":4,"max_digits":8}"#
-                    .into()
-            } else {
-                r#"{"step":"none"}"#.into()
+            match id.as_str() {
+                AIRPLAY_TV => serde_json::json!({"step": self.airplay_step, "name": "TV",
+                    "way": "airplay", "min_digits": 4, "max_digits": 8})
+                .to_string(),
+                "tv" if self.luch_waits => r#"{"step":"code","name":"TV","digits":6}"#.into(),
+                _ => r#"{"step":"none"}"#.into(),
             }
+        }
+
+        async fn connect(&self, id: String) -> zbus::fdo::Result<String> {
+            Err(zbus::fdo::Error::AccessDenied(format!(
+                "TV asks for pairing: enter the code it shows (`luchctl pair {id}`)"
+            )))
         }
 
         async fn pair(&self, id: String, code: String) -> String {
@@ -2848,14 +2883,20 @@ mod tests {
     const AIRPLAY_TV: &str = "airplay:a28cc9004060";
 
     /// `luchctl pair 1234` while an AirPlay TV waits for its code: the code is that TV's (its 4 digits are no
-    /// receiver's name); `pair <id> <code>` names the TV, even an AirPlay way no row of Receivers shows; with nothing
-    /// waiting the word is still a receiver's name.
+    /// receiver's name); `pair <id> <code>` names the TV, even an AirPlay way no row of Receivers shows. With nothing
+    /// waiting, or the AirPlay TV waiting for its password, the word is still a receiver's name; six digits while a
+    /// Luch receiver shows its code are that receiver's.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_lone_code_goes_to_the_airplay_tv_that_waits_for_it() {
         let _bus = BUS_NAME.lock().await;
-        for waits in [true, false] {
+        for (airplay_step, luch_waits) in [
+            ("code", false),
+            ("none", false),
+            ("password", false),
+            ("code", true),
+        ] {
             let mut fake = FakeLuchd::new(false);
-            fake.airplay_waits = waits;
+            (fake.airplay_step, fake.luch_waits) = (airplay_step, luch_waits);
             let paired = fake.paired.clone();
             let Some(_server) = serve(fake).await else {
                 return;
@@ -2869,25 +2910,47 @@ mod tests {
                 }
             };
             let pair = |i: &str, c: &str| (i.to_string(), c.to_string());
-            if waits {
-                luchctl(&["pair", "1234"]).await.unwrap();
-                luchctl(&["pair", AIRPLAY_TV, "56781234"]).await.unwrap();
-                assert_eq!(
-                    paired.lock().unwrap().as_slice(),
-                    [pair(AIRPLAY_TV, "1234"), pair(AIRPLAY_TV, "56781234")]
-                );
-            } else {
-                let r = luchctl(&["pair", "1234"]).await;
-                assert_eq!(r, Err("no receiver '1234' (see `luchctl list`)".into()));
-                assert!(paired.lock().unwrap().is_empty());
+            match (airplay_step, luch_waits) {
+                ("code", false) => {
+                    luchctl(&["pair", "1234"]).await.unwrap();
+                    luchctl(&["pair", AIRPLAY_TV, "56781234"]).await.unwrap();
+                    assert_eq!(
+                        paired.lock().unwrap().as_slice(),
+                        [pair(AIRPLAY_TV, "1234"), pair(AIRPLAY_TV, "56781234")]
+                    );
+                }
+                ("code", true) => {
+                    luchctl(&["pair", "123456"]).await.unwrap();
+                    luchctl(&["pair", "1234"]).await.unwrap();
+                    assert_eq!(
+                        paired.lock().unwrap().as_slice(),
+                        [pair("tv", "123456"), pair(AIRPLAY_TV, "1234")]
+                    );
+                }
+                _ => {
+                    let r = luchctl(&["pair", "1234"]).await;
+                    assert_eq!(
+                        r,
+                        Err("no receiver '1234' (see `luchctl list`)".into()),
+                        "{airplay_step}"
+                    );
+                    assert!(paired.lock().unwrap().is_empty());
+                }
             }
         }
     }
 
     #[test]
     fn a_lone_code_is_the_waiting_airplay_tvs_or_a_receivers_name() {
-        let one = [AIRPLAY_TV.to_string()];
-        let two = [AIRPLAY_TV.to_string(), "airplay:b0".to_string()];
+        let w = |airplay: &[&str], luch: bool| CodeWait {
+            airplay: airplay.iter().map(|s| s.to_string()).collect(),
+            luch,
+        };
+        let (none, one, two) = (
+            w(&[], false),
+            w(&[AIRPLAY_TV], false),
+            w(&[AIRPLAY_TV, "airplay:b0"], false),
+        );
         assert_eq!(
             pair_args(&["1234"], &one),
             Ok(PairArgs::Waiting(AIRPLAY_TV, "1234"))
@@ -2897,14 +2960,29 @@ mod tests {
             Ok(PairArgs::Waiting(AIRPLAY_TV, "12345678"))
         );
         assert_eq!(
-            pair_args(&["1234"], &[]),
+            pair_args(&["1234"], &none),
             Ok(PairArgs::Named(Some("1234"), None)),
             "nothing waits: a name"
         );
         assert_eq!(
-            pair_args(&["123456"], &[]),
+            pair_args(&["123456"], &none),
             Ok(PairArgs::Named(None, Some("123456"))),
             "a Luch receiver's code"
+        );
+        assert_eq!(
+            pair_args(&["123456"], &w(&[AIRPLAY_TV], true)),
+            Ok(PairArgs::Named(None, Some("123456"))),
+            "six digits while a Luch receiver waits are its code"
+        );
+        assert_eq!(
+            pair_args(&["12345678"], &w(&[AIRPLAY_TV, "airplay:b0"], true)),
+            Ok(PairArgs::Named(None, Some("12345678"))),
+            "eight while a sink waits for its PIN"
+        );
+        assert_eq!(
+            pair_args(&["1234"], &w(&[AIRPLAY_TV], true)),
+            Ok(PairArgs::Waiting(AIRPLAY_TV, "1234")),
+            "four are no Luch code"
         );
         assert_eq!(
             pair_args(&["123456789"], &one),
