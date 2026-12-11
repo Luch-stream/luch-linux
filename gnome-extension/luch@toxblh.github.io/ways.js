@@ -15,7 +15,7 @@ export const WAYS = {
             "line": {
                 "en": "Luch on the TV: the lowest delay (~20–40 ms), everything works",
                 "ru": "Луч на ТВ: самая малая задержка (~20–40 мс), работает всё",
-                "uk": "Luch на ТВ: найменша затримка (~20–40 мс), працює все"
+                "uk": "Luch на ТБ: найменша затримка (~20–40 мс), працює все"
             },
             "screen_ms": [
                 20,
@@ -75,7 +75,7 @@ export const WAYS = {
             "line": {
                 "en": "Most Samsung, LG, Sony TVs: screen ~100–250 ms, no app needed; Wi-Fi pauses while it shows",
                 "ru": "Большинство ТВ Samsung, LG, Sony: экран ~100–250 мс без приложения; Wi-Fi на время показа занят",
-                "uk": "Більшість ТВ Samsung, LG, Sony: екран ~100–250 мс, застосунок не потрібен; Wi-Fi на час показу зайнятий"
+                "uk": "Більшість ТБ Samsung, LG, Sony: екран ~100–250 мс, застосунок не потрібен; Wi-Fi на час показу зайнятий"
             },
             "screen_ms": [
                 100,
@@ -115,12 +115,12 @@ export const WAYS = {
             "line": {
                 "en": "Apple TV, many Samsung/LG/Roku TVs: screen ~250 ms, videos",
                 "ru": "Apple TV, многие ТВ Samsung/LG/Roku: экран ~250 мс, видео",
-                "uk": "Apple TV, багато ТВ Samsung/LG/Roku: екран ~250 мс, відео"
+                "uk": "Apple TV, багато ТБ Samsung/LG/Roku: екран ~250 мс, відео"
             },
             "line_no_mirror": {
                 "en": "HomePod, AirPlay speakers, TVs with AirPlay 1: this computer's sound",
                 "ru": "HomePod, колонки AirPlay, ТВ с AirPlay 1: звук этого компьютера",
-                "uk": "HomePod, колонки AirPlay, ТВ з AirPlay 1: звук цього комп’ютера"
+                "uk": "HomePod, колонки AirPlay, ТБ з AirPlay 1: звук цього комп’ютера"
             },
             "screen_ms": [
                 250,
@@ -141,12 +141,12 @@ export const WAYS = {
             "name": {
                 "en": "TV browser",
                 "ru": "Браузер ТВ",
-                "uk": "Браузер ТВ"
+                "uk": "Браузер ТБ"
             },
             "line": {
                 "en": "The TV's own browser opens Luch's page: screen ~150–400 ms, nothing to install",
                 "ru": "Браузер самого ТВ открывает страницу Луча: экран ~150–400 мс, ничего не ставить",
-                "uk": "Браузер самого ТВ відкриває сторінку Luch: екран ~150–400 мс, нічого встановлювати не треба"
+                "uk": "Браузер самого ТБ відкриває сторінку Luch: екран ~150–400 мс, нічого встановлювати не треба"
             },
             "screen_ms": [
                 150,
@@ -167,7 +167,7 @@ export const WAYS = {
             "line": {
                 "en": "Almost any smart TV and many speakers: videos, photos and this computer's sound; seconds late",
                 "ru": "Почти любой умный ТВ и многие колонки: видео, фото и звук этого компьютера; с опозданием в секунды",
-                "uk": "Майже будь-який смарт-ТВ і багато колонок: відео, фото та звук цього комп’ютера; із затримкою в кілька секунд"
+                "uk": "Майже будь-який смарт-ТБ і багато колонок: відео, фото та звук цього комп’ютера; із затримкою в кілька секунд"
             },
             "screen_ms": [
                 1000,
@@ -207,7 +207,7 @@ export const WAYS = {
             "hint": {
                 "en": "This computer's screen or a window on the TV",
                 "ru": "Экран или окно этого компьютера на ТВ",
-                "uk": "Екран або вікно цього комп’ютера на ТВ"
+                "uk": "Екран або вікно цього комп’ютера на ТБ"
             },
             "color": "#3A7BD5"
         },
@@ -220,7 +220,7 @@ export const WAYS = {
             "hint": {
                 "en": "The TV plays a file or a link itself, in full quality",
                 "ru": "ТВ сам играет файл или ссылку в полном качестве",
-                "uk": "ТВ сам відтворює файл або посилання в повній якості"
+                "uk": "ТБ сам відтворює файл або посилання в повній якості"
             },
             "color": "#2E9E5B"
         },
@@ -233,7 +233,7 @@ export const WAYS = {
             "hint": {
                 "en": "This computer's sound, the TV as a speaker",
                 "ru": "Звук этого компьютера, ТВ как колонка",
-                "uk": "Звук цього комп’ютера, ТВ як колонка"
+                "uk": "Звук цього комп’ютера, ТБ як колонка"
             },
             "color": "#B1457E"
         },
@@ -292,12 +292,12 @@ export const WAYS = {
         "doc": {
             "en": "Documents and presentations need Luch on the TV",
             "ru": "Документам и презентациям нужен Луч на ТВ",
-            "uk": "Для документів і презентацій потрібен Luch на ТВ"
+            "uk": "Для документів і презентацій потрібен Luch на ТБ"
         },
         "apps": {
             "en": "The TV's apps need Luch on the TV",
             "ru": "Приложениям ТВ нужен Луч на ТВ",
-            "uk": "Для застосунків ТВ потрібен Luch на ТВ"
+            "uk": "Для застосунків ТБ потрібен Luch на ТБ"
         },
         "audio": {
             "en": "{way} takes no sound alone",
@@ -307,7 +307,7 @@ export const WAYS = {
         "sleep": {
             "en": "Only Luch can turn the TV off",
             "ru": "Выключить ТВ может только Луч",
-            "uk": "Вимкнути ТВ може лише Luch"
+            "uk": "Вимкнути ТБ може лише Luch"
         },
         "rate": {
             "en": "{way} plays at one speed",
