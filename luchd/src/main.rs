@@ -232,6 +232,9 @@ struct State {
     /// AirPlay devices that showed a code in this run: a later try goes straight to its code (no transient pairing
     /// first, which such a TV may count as a wrong code), and a Pair with nothing pending never goes as a password.
     airplay_pin: std::collections::HashSet<String>,
+    /// AirPlay devices being paired with or connected to right now (`airplay_gate` to `airplay_done`, and a typed code
+    /// while the TV checks it): a second try meanwhile goes nowhere, or the TV would show a second code.
+    airplay_trying: std::collections::HashSet<String>,
     /// mDNS's receivers that did not answer the last check (`check_mdns`). A TV switched off says no goodbye, and
     /// Avahi keeps it until its record expires, over an hour for Android's: listed as on, it could not be turned on.
     silent: std::collections::HashSet<String>,
@@ -909,6 +912,18 @@ impl Luch {
             .map_err(|_| fdo::Error::Failed("the receiver did not finish pairing".into()))?
             .map_err(|_| fdo::Error::Failed("the pairing ended meanwhile".into()))?
             .map_err(fdo::Error::AccessDenied)
+    }
+
+    /// The person gave up an AirPlay TV's code (a dialog's Cancel): the code waits no more (pair-setup's connection
+    /// closes, the TV takes it away; PairChanged "none") and the next show may ask for a new one. Nothing else is
+    /// touched: a show running stays. Returns whether a code was waiting.
+    async fn cancel_pair(&self, id: String, #[zbus(connection)] conn: &Connection) -> bool {
+        let waiting = self.st.lock().await.airplay_codes.contains_key(&id);
+        if waiting {
+            eprintln!("[luchd] {id}: AirPlay pairing given up");
+            airplay_ask_over(&self.st, conn, &id).await;
+        }
+        waiting
     }
 
     /// Where pairing with a receiver stands, as JSON: `step` "none", "allow" (waiting for the TV's allow), "code"
@@ -1712,19 +1727,7 @@ impl Luch {
         Ok(())
     }
 
-    /// Also gives up an AirPlay TV's pairing: the code it shows waits no more (its connection closed, the TV takes
-    /// the code away), and the next show may ask it for a new one.
-    async fn stop_mirror(
-        &self,
-        id: String,
-        #[zbus(connection)] conn: &Connection,
-    ) -> fdo::Result<()> {
-        let waiting = self.st.lock().await.airplay_codes.contains_key(&id);
-        if waiting {
-            eprintln!("[luchd] {id}: AirPlay pairing given up");
-            airplay_ask_over(&self.st, conn, &id).await;
-            return Ok(());
-        }
+    async fn stop_mirror(&self, id: String) -> fdo::Result<()> {
         let id = self.mirror_key(id).await;
         let tx = self.st.lock().await.mirrors.get(&id).cloned();
         let tx = tx.ok_or_else(|| fdo::Error::InvalidArgs(format!("not mirroring: {id}")))?;
@@ -3723,7 +3726,7 @@ impl moving::Steps for MoveSteps {
                 let id = self.new_id().await;
                 self.luch.stop_cast(id, &self.conn).await
             }
-            None => self.luch.stop_mirror(self.to.clone(), &self.conn).await,
+            None => self.luch.stop_mirror(self.to.clone()).await,
         };
         if let Err(e) = r {
             eprintln!("[luchd] move: the new TV not stopped: {e}");
@@ -3737,7 +3740,7 @@ impl moving::Steps for MoveSteps {
                 moving::stopping(&self.on);
                 self.luch.stop_cast(self.on.clone(), &self.conn).await
             }
-            None => self.luch.stop_mirror(self.from.clone(), &self.conn).await,
+            None => self.luch.stop_mirror(self.from.clone()).await,
         };
         if let Err(e) = r {
             eprintln!("[luchd] move: the old TV not stopped: {e}");
@@ -4566,7 +4569,7 @@ async fn stop_show(conn: Connection, show: tray::Show) {
     };
     let luch = luch.get().await;
     let done = match show.screen {
-        true => luch.stop_mirror(show.id, &conn).await,
+        true => luch.stop_mirror(show.id).await,
         false => luch.stop_cast(show.id, &conn).await,
     };
     if let Err(e) = done {
@@ -6986,7 +6989,8 @@ fn take_airplay_ask(s: &mut State, id: &str) -> bool {
 
 /// Before any connection to AirPlay device `d` for a show or a pairing: none while its code waits to be typed (a new
 /// try would make it show another code, and a TV may count each as a wrong one), none while it locked pair-setup out
-/// after wrong codes. Its question is told again instead, for a front-end to bring its field back.
+/// after wrong codes, none while another try to it goes on. Its question is told again instead, for a front-end to
+/// bring its field back. Ok reserves the TV for this try: `airplay_done` frees it.
 async fn airplay_gate(st: &Shared, conn: &Connection, d: &tv::Device) -> fdo::Result<()> {
     let (id, name) = (d.id.as_str(), d.name.as_str());
     let state = {
@@ -7000,7 +7004,14 @@ async fn airplay_gate(st: &Shared, conn: &Connection, d: &tv::Device) -> fdo::Re
             }
             s.airplay_locked.remove(id);
         }
+        if s.airplay_trying.contains(id) {
+            eprintln!("[luchd] {name}: AirPlay: a try is going on already: no second one");
+            return Err(fdo::Error::Failed(format!(
+                "{name}: connecting or pairing with it now: wait a moment"
+            )));
+        }
         if !s.airplay_codes.get(id).is_some_and(|p| !p.closed()) {
+            s.airplay_trying.insert(id.to_string());
             return Ok(());
         }
         s.pairing.get(id).cloned()
@@ -7014,6 +7025,11 @@ async fn airplay_gate(st: &Shared, conn: &Connection, d: &tv::Device) -> fdo::Re
     Err(fdo::Error::AccessDenied(format!(
         "{name} asks for pairing: type the code it shows (`luchctl pair {id}`)"
     )))
+}
+
+/// A try `airplay_gate` let through is over.
+async fn airplay_done(st: &Shared, id: &str) {
+    st.lock().await.airplay_trying.remove(id);
 }
 
 /// The TV locked pair-setup out for `d`: kept, for `airplay_gate` to send nothing until then.
@@ -7053,6 +7069,7 @@ async fn airplay_refusal(
             ))
         }
         Fail::Password => {
+            st.lock().await.airplay_pin.remove(id);
             // A code it showed before and nobody typed is no longer asked for: what is typed now is the password.
             airplay_ask(st, conn, id, ask("password"), None, AIRPLAY_ASK_FOR).await;
             fdo::Error::AccessDenied(format!(
@@ -7107,7 +7124,6 @@ async fn open_airplay(
     host: &str,
     o: &airplay::session::Options,
 ) -> fdo::Result<airplay::session::Session> {
-    use airplay::session::{Auth, Fail, Session};
     let id = d.id.clone();
     let tv::Control::AirPlay(info) = &d.control else {
         return Err(fdo::Error::Failed(format!(
@@ -7124,10 +7140,25 @@ async fn open_airplay(
     })?;
     let target = airplay_pin_first(st, &id, target).await;
     airplay_gate(st, conn, d).await?;
+    let r = open_airplay_gated(st, conn, d, &target, o).await;
+    airplay_done(st, &id).await;
+    r
+}
+
+/// `open_airplay` once `airplay_gate` let it through.
+async fn open_airplay_gated(
+    st: &Shared,
+    conn: &Connection,
+    d: &tv::Device,
+    target: &airplay::session::Target,
+    o: &airplay::session::Options,
+) -> fdo::Result<airplay::session::Session> {
+    use airplay::session::{Auth, Fail, Session};
+    let id = d.id.clone();
     let dir = config_dir().map_err(|e| fdo::Error::Failed(e.to_string()))?;
     let mut auth = airplay::auth(&dir, &id);
     loop {
-        match Session::start(&target, &auth, o).await {
+        match Session::start(target, &auth, o).await {
             Ok(s) => {
                 airplay_ask_over(st, conn, &id).await;
                 return Ok(s);
@@ -7295,7 +7326,6 @@ async fn airplay_link(
     sender_id: &str,
     host: &str,
 ) -> fdo::Result<(airplay::session::Target, airplay::session::Link)> {
-    use airplay::session::{Auth, Fail};
     let tv::Control::AirPlay(info) = &d.control else {
         return Err(fdo::Error::Failed(format!(
             "{} is no AirPlay device",
@@ -7319,13 +7349,26 @@ async fn airplay_link(
     }
     let target = airplay_pin_first(st, &d.id, target).await;
     airplay_gate(st, conn, d).await?;
+    let r = airplay_link_gated(st, conn, d, &target).await;
+    airplay_done(st, &d.id).await;
+    r.map(|l| (target, l))
+}
+
+/// `airplay_link` once `airplay_gate` let it through.
+async fn airplay_link_gated(
+    st: &Shared,
+    conn: &Connection,
+    d: &tv::Device,
+    target: &airplay::session::Target,
+) -> fdo::Result<airplay::session::Link> {
+    use airplay::session::{Auth, Fail};
     let dir = config_dir().map_err(|e| fdo::Error::Failed(e.to_string()))?;
     let mut auth = airplay::auth(&dir, &d.id);
     loop {
-        match airplay::session::link(&target, &auth).await {
+        match airplay::session::link(target, &auth).await {
             Ok(l) => {
                 airplay_ask_over(st, conn, &d.id).await;
-                return Ok((target, l));
+                return Ok(l);
             }
             Err(Fail::Unpaired(why)) if matches!(auth, Auth::Paired(_)) => {
                 eprintln!(
@@ -7951,9 +7994,17 @@ async fn airplay_pair(
             }
             s.airplay_locked.remove(id);
         }
+        if s.airplay_trying.contains(id) {
+            eprintln!("[luchd] {name}: AirPlay pairing: a try is going on already: the code typed is not sent");
+            return Err(fdo::Error::Failed(format!(
+                "{name}: connecting or pairing with it now: wait a moment"
+            )));
+        }
         // A TV that pairs with the code on its screen, none waiting now (its time was up, the TV took it away): what
-        // is typed is no password, and sent as one it would count as a wrong code.
-        if !s.airplay_codes.contains_key(id) && s.airplay_pin.contains(id) {
+        // is typed is no password, and sent as one it would count as a wrong code. Unless it asks for its password
+        // now (its settings changed).
+        let asks_password = s.pairing.get(id).is_some_and(|v| v["step"] == "password");
+        if !s.airplay_codes.contains_key(id) && s.airplay_pin.contains(id) && !asks_password {
             eprintln!("[luchd] {name}: AirPlay pairing: a code typed with none waiting: not sent");
             return Err(fdo::Error::Failed(format!(
                 "{name} no longer shows that code: start showing on it again for a new one"
@@ -7968,8 +8019,10 @@ async fn airplay_pair(
         match s.airplay_codes.remove(&d.id) {
             Some(p) => match airplay::clean_code(code) {
                 Ok(digits) => {
-                    // Taken: the question's time no longer lets it go while the TV checks the code.
+                    // Taken: the question's time no longer lets it go while the TV checks the code, and no other
+                    // try goes to the TV meanwhile.
                     s.airplay_asked.remove(&d.id);
+                    s.airplay_trying.insert(d.id.clone());
                     Some((p, digits))
                 }
                 Err(e) => {
@@ -8012,6 +8065,7 @@ async fn airplay_pair(
     {
         // Answered: the question's time no longer lets this state go.
         let mut s = st.lock().await;
+        s.airplay_trying.remove(&d.id);
         s.airplay_asked.remove(&d.id);
         s.pairing.insert(d.id.clone(), state.clone());
     }
@@ -11013,8 +11067,16 @@ mod tests {
         std::env::set_var("XDG_CONFIG_HOME", temp_dir("airplay-code-gate"));
         let link = || airplay_link(&st, &conn, &d, "sender", "Linux Laptop");
 
-        let e = denied_or_failed(link().await.err().expect("it asks for its code"));
-        assert!(e.contains("asks for pairing"), "{e}");
+        // Two shows at once (a double click, two front-ends): one try reaches the TV, one code on its screen.
+        let (a, b) = tokio::join!(link(), link());
+        let (a, b) = (
+            denied_or_failed(a.err().unwrap()),
+            denied_or_failed(b.err().unwrap()),
+        );
+        assert!(
+            a.contains("asks for pairing") || b.contains("asks for pairing"),
+            "{a} / {b}"
+        );
         let sent = f.log.lock().unwrap().requests.len();
         assert_eq!(f.log.lock().unwrap().pin_starts, 1);
         // A front-end asking again and again (a retry, a second window, a click every second).
@@ -11038,7 +11100,7 @@ mod tests {
             assert_eq!((log.pin_starts, log.setup_m1s, log.wrong_codes), (1, 1, 0));
         }
 
-        // Forgotten, asked again, and given up (StopMirror's way): a code typed now reaches nothing.
+        // Forgotten, asked again, and given up (CancelPair's way): a code typed now reaches nothing.
         let dir = config_dir().unwrap();
         airplay::forget(&dir, &d.id).unwrap();
         assert!(link().await.is_err());
@@ -11049,12 +11111,19 @@ mod tests {
                 .await
                 .unwrap_err(),
         );
-        std::env::remove_var("XDG_CONFIG_HOME");
         assert!(e.contains("no longer shows that code"), "{e}");
         assert_eq!(
             f.log.lock().unwrap().requests.len(),
             sent,
             "not sent as a password"
+        );
+        // Its settings changed: it asks for a password now, and the one typed goes to it.
+        let _ = airplay_refusal(&st, &conn, &d, airplay::session::Fail::Password).await;
+        let _ = airplay_pair(&st, &conn, &d, "hunter2", "sender", "Linux Laptop").await;
+        std::env::remove_var("XDG_CONFIG_HOME");
+        assert!(
+            f.log.lock().unwrap().requests.len() > sent,
+            "a password asked for goes"
         );
     }
 

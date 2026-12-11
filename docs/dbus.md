@@ -109,10 +109,11 @@ the password as typed; it pairs, the pairing is kept
 in `~/.config/luch/airplay.json`, and the next `Mirror` needs nothing. An AirPlay 1 password is kept unchecked
 (nothing to check it against then): the next `Mirror` checks it, and a refusal of it forgets it and asks again ("...
 asks for its AirPlay password again, the one typed did not work: ...", `password` with `wrong` true). A `code` or
-`password` asked is let go after 3 min, at once when the TV closes the pairing's connection, on `StopMirror(id)` (the
+`password` asked is let go after 3 min, at once when the TV closes the pairing's connection, on `CancelPair(id)` (the
 person gave up), and when a session starts: `PairChanged` then says `{"step": "none"}`. While a TV's code waits, nothing
 is sent to it: a `Mirror` (or a cast) meanwhile answers the same "asks for pairing" and repeats `PairChanged` `code`,
-with no new code on the TV. A TV that refuses new tries after wrong codes (HomeKit's backoff) gets nothing until the
+with no new code on the TV; a second try while one goes on (connecting, or a typed code being checked) answers
+"connecting or pairing with it now: wait a moment". A TV that refuses new tries after wrong codes (HomeKit's backoff) gets nothing until the
 time it said is over: `Mirror` and `Pair` answer "... refuses new tries for a while after wrong codes: try again in N
 s". A code typed for a TV that asked for one, with none waiting any more, is refused ("no longer shows that code"),
 never sent as a password. `luchctl pair <digits>` gives a
@@ -495,8 +496,13 @@ been opened once (`Connect` or `Mirror`). It never connects by itself. For a TV 
 
 ### `StopMirror(s id)`
 
-Stops mirroring and tells the receiver (`stop`). The control channel stays open. For an AirPlay TV whose code waits (`Pairing` step `code`): gives that pairing
-up instead, and the TV takes its code away.
+Stops mirroring and tells the receiver (`stop`). The control channel stays open.
+
+### `CancelPair(s id) → b`
+
+The person gave up an AirPlay TV's code (a dialog's Cancel, `luchctl pair --cancel <id>`): the code waits no more,
+the TV takes it away, `PairChanged` says `none`, and the next `Mirror` may ask for a new one. Nothing else stops.
+Returns whether a code was waiting.
 
 ### `Stats(s id) → s`
 

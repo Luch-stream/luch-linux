@@ -496,6 +496,9 @@ async fn run(luchd: LuchProxy<'static>, command: Command, events: Events) {
             }
             list(luchd, events).await;
         }
+        Command::CancelPair(id) => {
+            let _ = luchd.cancel_pair(&id).await;
+        }
         Command::Pair { id, code } => {
             let answer = luchd.pair(&id, &code).await;
             events.send(Event::Paired(id, answer.map(drop).map_err(words)));

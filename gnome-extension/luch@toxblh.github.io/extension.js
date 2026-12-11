@@ -51,6 +51,7 @@ const IFACE = `<node>
     <method name="Present"><arg name="id" type="s" direction="in"/><arg name="file" type="s" direction="in"/><arg type="s" direction="out"/></method>
     <method name="AnswerQuiet"><arg name="hide" type="b" direction="in"/></method>
     <method name="Pair"><arg name="id" type="s" direction="in"/><arg name="code" type="s" direction="in"/><arg type="s" direction="out"/></method>
+    <method name="CancelPair"><arg name="id" type="s" direction="in"/><arg type="b" direction="out"/></method>
     <method name="Pairing"><arg name="id" type="s" direction="in"/><arg type="s" direction="out"/></method>
     <method name="Direct"><arg name="key" type="s" direction="in"/><arg type="s" direction="out"/></method>
     <method name="DirectOff"><arg type="s" direction="out"/></method>
@@ -908,6 +909,7 @@ class LuchToggle extends QuickMenuToggle {
         this._asleep = []; // known receivers that are off and can be woken: [id, name]
         this._afterPairing = new Map(); // id -> the action that found the receiver asking for pairing
         this._codeDialogs = new Map(); // ids with a code dialog open: its close
+        this._closedHere = new Set(); // ids whose code dialog was closed because luchd moved on, not by the person
         this._typing = new Set(); // ids whose code was just typed: their failure is told by Pair itself
         this._waking = new Set();
         this._lastId = null;
@@ -1017,10 +1019,12 @@ class LuchToggle extends QuickMenuToggle {
                 this._onTrayChanged(this._trayState(this._mirroring));
             }
             if (code === null) {
-                // Given up: an AirPlay TV's code waits in luchd, which sends the TV nothing meanwhile (LUCH-6K);
-                // StopMirror lets it go. One luchd let go already answers "not mirroring": nothing to tell.
-                if (id.startsWith('airplay:') && askedFor(state) === 'code')
-                    this._proxy.StopMirrorAsync(id).catch(() => {});
+                // Given up by the person (not closed here because luchd moved on): an AirPlay TV's code waits in
+                // luchd, which sends the TV nothing meanwhile (LUCH-6K); CancelPair lets it go and touches nothing
+                // else. An older luchd has no CancelPair: its code goes by itself.
+                const closedHere = this._closedHere.delete(id);
+                if (!closedHere && id.startsWith('airplay:') && askedFor(state) === 'code')
+                    this._proxy.CancelPairAsync?.(id)?.catch(() => {});
                 return;
             }
             this._typing.add(id);
@@ -1041,14 +1045,20 @@ class LuchToggle extends QuickMenuToggle {
             // pending, so its field stays.
             const close = this._codeDialogs.get(id);
             if (close?.asks === 'code' && !this._typing.has(id)) {
+                this._closedHere.add(id);
                 close();
                 this._afterPairing.delete(id);
             }
         } else if (state.step === 'paired') {
             // Paired by another way (the code typed in luchctl or another front-end): the open dialog is not needed.
-            if (!this._typing.has(id))
+            if (!this._typing.has(id)) {
+                if (this._codeDialogs.has(id))
+                    this._closedHere.add(id);
                 this._codeDialogs.get(id)?.();
+            }
         } else if (state.step === 'failed') {
+            if (this._codeDialogs.has(id))
+                this._closedHere.add(id);
             this._codeDialogs.get(id)?.();
             this._afterPairing.delete(id);
             if (!this._typing.has(id))

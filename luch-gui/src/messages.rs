@@ -74,6 +74,8 @@ pub enum Command {
     Mirror(Request),
     /// Stops a show; any member of a group stops the whole group.
     Stop(String),
+    /// Gives up an AirPlay TV's code that waits in luchd (CancelPair): nothing else stops.
+    CancelPair(String),
     MirrorGroup(GroupRequest),
     /// One more receiver, with its role, into the group `member` plays in.
     AddToGroup {

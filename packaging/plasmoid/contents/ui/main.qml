@@ -126,11 +126,12 @@ PlasmoidItem {
     }
     property string notice: ""
     Timer { id: noticeTimer; interval: 15000; onTriggered: root.notice = "" }
-    // Given up: an AirPlay TV's code waits in luchd, which sends the TV nothing meanwhile; `stop` lets it go.
+    // Given up: an AirPlay TV's code waits in luchd, which sends the TV nothing meanwhile; `pair --cancel` lets it go
+    // and stops nothing else.
     function cancelPairing() {
         const p = pairing
         pairing = null
-        if (p && p.id.indexOf("airplay:") === 0) exec.run(ctl + "stop " + p.id, () => {})
+        if (p && p.id.indexOf("airplay:") === 0) exec.run(ctl + "pair --cancel " + p.id, () => {})
     }
     property bool pairBusy: false
     function pair(code) {

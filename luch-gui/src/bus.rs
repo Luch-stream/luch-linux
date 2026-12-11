@@ -22,6 +22,8 @@ pub trait Luch {
 
     fn connect(&self, id: &str) -> zbus::Result<String>;
     fn pair(&self, id: &str, code: &str) -> zbus::Result<String>;
+    /// Gives up an AirPlay TV's code waiting in luchd; an older luchd has no such method (its code goes by itself).
+    fn cancel_pair(&self, id: &str) -> zbus::Result<bool>;
 
     fn mirror(&self, id: &str, source: &str) -> zbus::Result<()>;
     fn mirror_sized(&self, id: &str, source: &str, width: u32, height: u32) -> zbus::Result<()>;

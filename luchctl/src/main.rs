@@ -76,6 +76,7 @@ trait Luch1 {
     fn get_volume(&self, id: &str) -> zbus::Result<String>;
     fn doc_page(&self, id: &str, what: &str) -> zbus::Result<String>;
     fn pair(&self, id: &str, code: &str) -> zbus::Result<String>;
+    fn cancel_pair(&self, id: &str) -> zbus::Result<bool>;
     fn pairing(&self, id: &str) -> zbus::Result<String>;
     fn paired(&self) -> zbus::Result<String>;
     fn forget(&self, id: &str) -> zbus::Result<()>;
@@ -1297,6 +1298,12 @@ async fn run(args: &[String]) -> Result<(), String> {
                 }
                 Some("dismiss") => p.dismiss_report(id).await.map_err(e)?,
                 Some(other) => return Err(format!("report {n} open|dismiss, not {other}")),
+            }
+        }
+        // An AirPlay TV's code given up (a widget's Cancel): luchd lets it go; nothing else stops.
+        ["pair", "--cancel", id] => {
+            if !p.cancel_pair(id).await.map_err(e)? {
+                println!("no code was waiting for {id}");
             }
         }
         ["pair", rest @ ..] if rest.len() <= 2 => {

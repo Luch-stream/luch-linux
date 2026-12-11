@@ -99,6 +99,11 @@ test('one code dialog a receiver, closed when the pairing ends another way', () 
     const onPair = ext.match(/async _onPair\(id, json\) \{([\s\S]*?)\n    \}\n/)[1];
     assert.match(onPair, /if \(this\._codeDialogs\.has\(id\)\)\s+return;/, 'a second ask for the same TV opens nothing');
     assert.match(onPair, /step === 'paired'[\s\S]*?this\._codeDialogs\.get\(id\)\?\.\(\)/, 'paired elsewhere closes it');
+    // LUCH-6K: only the person's Cancel gives an AirPlay code up (CancelPair); a close because luchd moved on does not.
+    assert.match(onPair, /const closedHere = this\._closedHere\.delete\(id\);\s+if \(!closedHere && id\.startsWith\('airplay:'\) && askedFor\(state\) === 'code'\)\s+this\._proxy\.CancelPairAsync/);
+    for (const step of ['none', 'paired', 'failed'])
+        assert.match(onPair, new RegExp(`step === '${step}'[\\s\\S]*?this\\._closedHere\\.add\\(id\\)`), step);
+    assert.doesNotMatch(onPair, /StopMirrorAsync/, 'giving a code up stops no show');
     assert.match(onPair, /step === 'failed'[\s\S]*?this\._codeDialogs\.get\(id\)\?\.\(\)/, 'a failure closes it');
     assert.match(onPair, /step === 'none'[\s\S]*?close\?\.asks === 'code'[\s\S]*?close\(\);/,
         'luchd letting an AirPlay code go closes its dialog, not a password\'s');
