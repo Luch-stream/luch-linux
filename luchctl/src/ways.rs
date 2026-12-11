@@ -403,7 +403,7 @@ mod tests {
     #[test]
     fn every_way_has_its_words_and_every_luchd_kind_a_way() {
         for (way, w) in WAYS["ways"].as_object().unwrap() {
-            for lang in ["en", "ru"] {
+            for lang in ["en", "ru", "uk"] {
                 assert!(
                     w["name"][lang].is_string() && w["line"][lang].is_string(),
                     "{way} {lang}"

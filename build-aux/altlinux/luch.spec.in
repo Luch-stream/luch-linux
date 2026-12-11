@@ -152,7 +152,7 @@ udevadm trigger --name-match=uinput 2>/dev/null || :
 
 %files
 # The README links into docs/: both go in, so its links work in %_docdir too.
-%doc README.md README.ru.md docs
+%doc README.md README.ru.md README.uk.md docs
 %_bindir/luchd
 %_bindir/luchctl
 %_bindir/luch-kms

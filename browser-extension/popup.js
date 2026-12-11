@@ -2,20 +2,26 @@
 // The toolbar popup: which TV to cast to, how links travel, and "send this page's video".
 "use strict";
 const B = typeof browser !== "undefined" ? browser : chrome;
-const RU = (navigator.language || "").toLowerCase().startsWith("ru");
-const T = RU
-  ? { wait: "Ищу приёмники…", none: "Приёмников Luch не найдено", cast: "Показать видео этой страницы",
+const T = {
+  ru: { wait: "Ищу приёмники…", none: "Приёмников Luch не найдено", cast: "Показать видео этой страницы",
       auto: "Ссылки: ТВ сам, если сможет, иначе через браузер", browser: "Ссылки: всегда через браузер",
       always: "Ссылки: всегда через этот компьютер", never: "Ссылки: всегда ТВ сам",
       site: "На этом сайте: как для всех", trust: "мой ТВ: можно передавать вход на сайты (cookies)",
       access: "Luch не видит видео на сайтах: ему не дали к ним доступ.", allow: "Разрешить Luch на всех сайтах",
-      moveTo: "Перенести на:", moving: "Переношу…", reasons: {"does not play videos": "не играет видео", "cannot show this screen": "не может показать этот экран", "cannot play this sound": "не может играть этот звук"} }
-  : { wait: "Looking for receivers…", none: "No Luch receivers found", cast: "Send this page's video",
+      moveTo: "Перенести на:", moving: "Переношу…", reasons: {"does not play videos": "не играет видео", "cannot show this screen": "не может показать этот экран", "cannot play this sound": "не может играть этот звук"} },
+  uk: { wait: "Шукаю приймачі…", none: "Приймачів Luch не знайдено", cast: "Показати відео цієї сторінки",
+      auto: "Посилання: ТБ сам, якщо зможе, інакше через браузер", browser: "Посилання: завжди через браузер",
+      always: "Посилання: завжди через цей комп’ютер", never: "Посилання: завжди ТБ сам",
+      site: "На цьому сайті: як для всіх", trust: "мій ТБ: можна передавати вхід на сайти (cookies)",
+      access: "Luch не бачить відео на сайтах: йому не дали доступу до них.", allow: "Дозволити Luch на всіх сайтах",
+      moveTo: "Перенести на:", moving: "Переношу…", reasons: {"does not play videos": "не відтворює відео", "cannot show this screen": "не може показати цей екран", "cannot play this sound": "не може відтворити цей звук"} },
+  en: { wait: "Looking for receivers…", none: "No Luch receivers found", cast: "Send this page's video",
       auto: "Links: the TV itself when it can, else through the browser", browser: "Links: always through the browser",
       always: "Links: always through this computer", never: "Links: always the TV itself",
       site: "On this site: as everywhere", trust: "my TV: it may get my site logins (cookies)",
       access: "Luch cannot see the videos on web pages: it has no access to the sites.", allow: "Allow Luch on all sites",
-      moveTo: "Move to:", moving: "Moving…", reasons: {} };
+      moveTo: "Move to:", moving: "Moving…", reasons: {} },
+}[LuchCore.langOf(navigator.language)];
 const $ = (id) => document.getElementById(id);
 const send = (msg) => new Promise((res) => B.runtime.sendMessage(msg, (r) => res(r || { ok: false, error: "no answer" })));
 

@@ -3,9 +3,9 @@
 // and subprocesses in extension.js, so that node can test it.
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-/** The words, in Russian or English. */
-export function words(ru) {
-    return ru ? {
+/** The words in one language: 'en', 'ru' or 'uk'. */
+export function words(lang) {
+    return lang === 'ru' ? {
         update: v => `Обновить до ${v}`,
         updateHow: v => `Обновить до ${v}…`,
         downloading: (v, pc) => `Скачиваю ${v}… ${pc} %`,
@@ -21,6 +21,22 @@ export function words(ru) {
         setcapAllow: 'Разрешить',
         setcapFailed: 'Быстрый режим не разрешён: остальные режимы работают',
         check: 'Проверять обновления',
+    } : lang === 'uk' ? {
+        update: v => `Оновити до ${v}`,
+        updateHow: v => `Оновити до ${v}…`,
+        downloading: (v, pc) => `Завантажую ${v}… ${pc} %`,
+        installing: v => `Встановлюю ${v}…`,
+        waiting: v => `${v} встановлено: запрацює, коли показ закінчиться`,
+        restarting: 'Перезапускаю Luch…',
+        retry: v => `Не вдалося оновити до ${v}: спробувати ще раз`,
+        failed: 'Luch не оновився',
+        howTitle: v => `Як оновити Luch до ${v}`,
+        setcap: 'Знову дозволити швидкий режим (запитає пароль)',
+        setcapTitle: 'Luch оновився: швидкому режиму знову потрібен пароль',
+        setcapBody: 'Оновлення замінило помічника швидкого режиму, і його право читати екран треба надати знову. Інші режими працюють.',
+        setcapAllow: 'Дозволити',
+        setcapFailed: 'Швидкий режим не дозволено: інші режими працюють',
+        check: 'Перевіряти оновлення',
     } : {
         update: v => `Update to ${v}`,
         updateHow: v => `Update to ${v}…`,

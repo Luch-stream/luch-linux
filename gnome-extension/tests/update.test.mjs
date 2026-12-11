@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import * as Update from '../luch@toxblh.github.io/update.js';
 
-const t = Update.words(false);
+const t = Update.words('en');
 const base = {current: '0.5.0', latest: '0.5.1', available: true, kind: 'release', can_install: true, state: 'idle',
     how: '', setcap: '', check: true};
 
@@ -35,8 +35,11 @@ test('the JSON from an older luchd, or none, shows nothing', () => {
     assert.equal(Update.parse(JSON.stringify(base)).latest, '0.5.1');
 });
 
-test('both languages have every word', () => {
-    assert.deepEqual(Object.keys(Update.words(true)).sort(), Object.keys(t).sort());
+test('every language has every word', () => {
+    for (const lang of ['ru', 'uk']) {
+        assert.deepEqual(Object.keys(Update.words(lang)).sort(), Object.keys(t).sort(), lang);
+        assert.notEqual(Update.words(lang).check, t.check, lang);
+    }
 });
 
 test('the fast mode is allowed again through polkit, by the full path', () => {

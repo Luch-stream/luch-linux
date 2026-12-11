@@ -3,7 +3,7 @@
 How the Luch extension gets to the Chrome Web Store and addons.mozilla.org (AMO), and what only the maintainer can
 do for it.
 
-- `listing.md`: the store texts (English and Russian), the permission justifications and the data disclosure answers.
+- `listing.md`: the store texts (English, Russian and Ukrainian), the permission justifications and the data disclosure answers.
 - `PRIVACY.md`: the privacy policy (its GitHub address is the policy's link in both stores).
 - `amo-metadata.json`: what AMO gets with the first listed upload (summary, description, category, license, notes
   for the reviewer). Generated from `listing.md`; edit both.

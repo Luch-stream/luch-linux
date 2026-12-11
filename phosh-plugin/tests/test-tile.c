@@ -11,6 +11,7 @@
 
 static const char *const EN[] = { "en_US.UTF-8", "en_US", "en", "C", NULL };
 static const char *const RU[] = { "ru_RU.UTF-8", "ru_RU", "ru", "C", NULL };
+static const char *const UK[] = { "uk_UA.UTF-8", "uk_UA", "uk", "C", NULL };
 
 static GVariant *
 receivers_of (JsonArray *rows)
@@ -205,6 +206,7 @@ static void
 test_words (void)
 {
   const char *const ru_then_en[] = { "ru_RU", "en_US", "C", NULL };
+  const char *const uk_then_ru[] = { "uk_UA", "ru", "C", NULL };
   const char *const en_then_ru[] = { "en_GB", "ru", "C", NULL };
   const char *const de[] = { "de_DE", "de", "C", NULL };
   g_autoptr (GVariant) empty = g_variant_ref_sink (g_variant_new_parsed ("@a(sssssqbb) []"));
@@ -213,6 +215,19 @@ test_words (void)
   g_autofree char *l0 = NULL, *l2 = NULL, *off = NULL;
   g_autoptr (GVariant) r2 = g_variant_ref_sink (g_variant_new_parsed (
     "[('a', 'A', '', '', '', uint16 1, false, false), ('b', 'B', '', '', '', uint16 1, false, false)]"));
+
+  /* Every language has every word: a field left out would be NULL. */
+  const char *const *const all[] = { EN, RU, UK };
+  for (guint l = 0; l < G_N_ELEMENTS (all); l++) {
+    const LuchWords *w = luch_words_for (all[l]);
+    const char *const *fields = (const char *const *) w;
+
+    for (gsize f = 0; f < sizeof *w / sizeof *fields; f++)
+      g_assert_nonnull (fields[f]);
+  }
+  g_assert_true (luch_words_for (UK) == luch_words_for (uk_then_ru));
+  g_assert_true (luch_words_for (UK) != luch_words_for (RU));
+  g_assert_true (luch_words_for (UK) != luch_words_for (EN));
 
   g_assert_true (luch_words_for (RU) == luch_words_for (ru_then_en));
   g_assert_true (luch_words_for (EN) == luch_words_for (en_then_ru));
@@ -227,6 +242,14 @@ test_words (void)
   g_assert_cmpstr (l0, ==, "Приёмников нет");
   g_assert_cmpstr (l2, ==, "Приёмников: 2");
   g_assert_cmpstr (off, ==, "Служба Луча не запущена");
+
+  g_autofree char *uk0 = luch_tile_label (none, TRUE, NULL, luch_words_for (UK));
+  g_autofree char *uk2 = luch_tile_label (two, TRUE, NULL, luch_words_for (UK));
+  g_autofree char *ukoff = luch_tile_label (none, FALSE, NULL, luch_words_for (UK));
+
+  g_assert_cmpstr (uk0, ==, "Приймачів немає");
+  g_assert_cmpstr (uk2, ==, "Приймачів: 2");
+  g_assert_cmpstr (ukoff, ==, "Служба Luch не запущена");
 }
 
 static void

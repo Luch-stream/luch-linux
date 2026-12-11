@@ -50,6 +50,38 @@ const WORDS = {
         stopAll: 'Остановить показ на всех ТВ',
         hereInStep: 'Этот компьютер играет в такт',
     },
+    uk: {
+        entry: 'Показати на кількох ТБ…',
+        title: 'Показати на кількох ТБ',
+        what: 'Що показати',
+        presets: {
+            screen: ['Цей екран на всіх ТБ', 'Картинка й звук усюди, все в такт'],
+            music: ['Музика в усіх кімнатах', 'Тільки звук цього комп’ютера, ТБ — як колонки'],
+            split: ['Екран тут, звук там', 'Картинка на одному ТБ одразу, звук на інших — підлаштований під неї'],
+        },
+        which: 'На яких ТБ',
+        picture: 'картинка',
+        sound: 'звук',
+        more: 'Докладніше',
+        timing: 'Якщо ТБ відстають один від одного:',
+        timings: {watch: 'Усі в такт (для кімнат і стіни з ТБ)', interactive: 'Картинка без затримки (для роботи та ігор)'},
+        start: 'Показати',
+        cancel: 'Скасувати',
+        tickTwo: 'Позначте два ТБ або більше',
+        tickLuch: 'Картинку показує ТБ з Luch: позначте і його, або виберіть «Музика в усіх кімнатах»',
+        together: names => `Разом: ${names.join(', ')}`,
+        starting: 'Підлаштовую ТБ один під одного…',
+        inStep: s => `Усі в такт, відстають від екрана на ${s} с`,
+        pictureNow: 'Картинка й звук одразу',
+        soundWaits: ms => `Картинка одразу, звук чекає на неї ${ms} мс`,
+        role: {video: 'картинка', audio: 'звук', both: 'картинка й звук'},
+        remove: (name, role) => `Прибрати ${name} (${role})`,
+        add: name => `Додати ${name}`,
+        addTo: 'Додати до показу на кількох ТБ',
+        leave: 'Прибрати з показу на кількох ТБ',
+        stopAll: 'Зупинити показ на всіх ТБ',
+        hereInStep: 'Цей комп’ютер грає в такт',
+    },
     en: {
         entry: 'Show on several TVs…',
         title: 'Show on several TVs',
@@ -84,8 +116,9 @@ const WORDS = {
     },
 };
 
-export function words(ru) {
-    return WORDS[ru ? 'ru' : 'en'];
+/** The words in one language: 'en', 'ru' or 'uk'. */
+export function words(lang) {
+    return WORDS[lang] ?? WORDS.en;
 }
 
 export const GROUP_WORDS = WORDS;
@@ -160,7 +193,8 @@ export function delayLine(g, t) {
     if (g.mode === 'watch') {
         if (da <= 0)
             return t.starting;
-        return t.inStep((Math.round(da / 10) / 100).toLocaleString(t === WORDS.ru ? 'ru' : 'en'));
+        const lang = Object.keys(WORDS).find(l => WORDS[l] === t) ?? 'en'; // for the decimal mark
+        return t.inStep((Math.round(da / 10) / 100).toLocaleString(lang));
     }
     if (da - dv < 5)
         return t.pictureNow;

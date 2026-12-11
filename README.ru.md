@@ -9,7 +9,7 @@
   Рабочий стол Linux на телевизоре или проекторе, так же быстро, как игровой стриминг.
 </p>
 
-<p align="center"><a href="README.md">English</a> · <b>Русский</b></p>
+<p align="center"><a href="README.md">English</a> · <b>Русский</b> · <a href="README.uk.md">Українська</a></p>
 
 <p align="center">
   <a href="https://github.com/Luch-stream/luch-linux/releases/latest"><img src="https://img.shields.io/github/v/release/Luch-stream/luch-linux?style=flat-square&label=release" alt="Latest release"></a>
@@ -157,7 +157,7 @@ curl -fsSL https://github.com/Luch-stream/luch-linux/releases/latest/download/in
 - [Требования, сборка, пакеты](docs/building.md)
 - [Если что-то не работает](docs/troubleshooting.md)
 - Ещё: [D-Bus API](docs/dbus.ru.md) · [AirPlay](docs/airplay.md) · [Miracast](docs/miracast.md) · [Wi-Fi Direct](docs/wifi-direct.md) · [Другие ТВ](docs/other-tvs.md) · [Звук](docs/audio.md) · [Ввод](docs/input.md) · [Презентации](docs/presenting.md) · [Сеть](docs/network.md) · [Отчёты о сбоях](docs/crash-reports.md) · [Лаборатория задержки](docs/latency-lab.md) · [Расширение для браузера](browser-extension/README.md) · [luch-recv](luch-recv/README.md)
-- [English version](README.md)
+- [English version](README.md) · [Українська версія](README.uk.md)
 - Портал документации для всех платформ: **[luch-stream.github.io](https://luch-stream.github.io/)**
 
 ## Участие и благодарности

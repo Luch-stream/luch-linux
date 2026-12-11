@@ -128,13 +128,13 @@
 
   // ---- words for "next episode" ------------------------------------------------------------------------------------
 
-  const NEXT = /(^|\s)(следующ(ая|ий|ую)|след\.|далее|дальше|наступн(а|ий)|next|prossim[oa])(\s|$|›|»|→|>)/i;
-  const PREV = /(^|\s)(предыдущ(ая|ий|ую)|пред\.|попередн(я|ій)|previous|prev\.?|precedente)(\s|$|‹|«|←|<)/i;
-  const EPISODE = /(сери[яюи]|эпизод|епізод|episod[ei]?|episode|ep\.)/i;
+  const NEXT = /(^|\s)(следующ(ая|ий|ую)|след\.|далее|дальше|наступн(а|ий|у)|далі|next|prossim[oa])(\s|$|›|»|→|>)/i;
+  const PREV = /(^|\s)(предыдущ(ая|ий|ую)|пред\.|попередн(я|ій|ю)|previous|prev\.?|precedente)(\s|$|‹|«|←|<)/i;
+  const EPISODE = /(сери[яюи]|сері[яюї]|эпизод|епізод|episod[ei]?|episode|ep\.)/i;
 
   function nextWords(s) {
     s = String(s || "").trim();
-    return NEXT.test(s) && (EPISODE.test(s) || /^(далее|дальше|next)\W*$/i.test(s));
+    return NEXT.test(s) && (EPISODE.test(s) || /^(далее|дальше|далі|next)\W*$/i.test(s));
   }
   function prevWords(s) {
     s = String(s || "").trim();
@@ -503,7 +503,7 @@
     const ld = jsonLdEpisode(ctx.doc);
     if (ld && ld.episode != null) return ld;
     const t = ctx.doc.title || "";
-    const m = t.match(/(?:episode|серия|эпизод|ep\.?)\s*(\d+)|(\d+)\s*(?:серия|эпизод)/i);
+    const m = t.match(/(?:episode|серия|серія|эпизод|епізод|ep\.?)\s*(\d+)|(\d+)\s*(?:серия|серія|эпизод|епізод)/i);
     if (m) return { episode: Number(m[1] || m[2]) };
     const n = linkNumber(ctx.url);
     return n != null ? { episode: n } : null;

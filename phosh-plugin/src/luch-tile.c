@@ -50,12 +50,34 @@ static const LuchWords RU = {
   .failed = "%s: не получилось",
 };
 
+static const LuchWords UK = {
+  .title = "Luch",
+  .header = "Показ екрана на ТБ",
+  .no_daemon = "Служба Luch не запущена",
+  .start_daemon = "Запустити службу Luch",
+  .first_run = "Відкрийте Luch на телевізорі: він з’явиться тут",
+  .show = "Показати",
+  .sound = "Звук сюди",
+  .stop = "Зупинити",
+  .open = "Відкрити",
+  .mirroring_now = "іде показ",
+  .speaker = "колонка",
+  .open_app = "Відкрити Luch",
+  .search = "Шукати знову",
+  .pair_in_app = "Введіть код з екрана ТБ у вікні Luch",
+  .receivers_none = "Приймачів немає",
+  .receivers_n = "Приймачів: %u",
+  .failed = "%s: не вийшло",
+};
+
 const LuchWords *
 luch_words_for (const char *const *langs)
 {
   for (guint i = 0; langs && langs[i]; i++) {
     if (g_str_has_prefix (langs[i], "ru"))
       return &RU;
+    if (g_str_has_prefix (langs[i], "uk"))
+      return &UK;
     if (g_str_has_prefix (langs[i], "en"))
       return &EN;
   }

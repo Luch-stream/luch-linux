@@ -406,3 +406,34 @@ test("a greyed Move to entry says why in the popup's language; a reason it has n
   assert.equal(c.moveTargets(move, ru)[0].label, "Kitchen TV — не может показать этот экран");
   assert.equal(c.moveTargets(move)[0].label, "Kitchen TV — cannot show this screen");
 });
+
+test("the words are in Russian, Ukrainian or English, by the browser's language", () => {
+  assert.equal(c.langOf("uk-UA"), "uk");
+  assert.equal(c.langOf("UK"), "uk");
+  assert.equal(c.langOf("ru"), "ru");
+  assert.equal(c.langOf("de-DE"), "en");
+  assert.equal(c.langOf(undefined), "en");
+  assert.match(c.hostText("missing", "uk-UA").title, /Встановіть/);
+  assert.equal(c.screenNote(null, 10000, "uk"), "ТБ не відкрив плеєр: відкрийте Luch на ТБ");
+  assert.match(c.noSourceText("pieces", "uk"), /частин/);
+  // Every reason, trouble and screen note is there in each language.
+  for (const lang of ["ru", "uk"]) {
+    for (const why of ["not_started", "pieces", "hidden"]) assert.notEqual(c.noSourceText(why, lang), c.noSourceText(why, "en"), `${lang} ${why}`);
+    for (const p of ["missing", "old", "stopped"]) assert.notEqual(c.hostText(p, lang).title, c.hostText(p, "en").title, `${lang} ${p}`);
+    for (const os of ["win", "mac"]) assert.ok(c.hostText("missing", lang).download[os], `${lang} ${os}`);
+  }
+});
+
+test("the popup's and the page's word tables have the same words in every language", () => {
+  const fs = require("node:fs");
+  const path = require("node:path");
+  for (const file of ["popup.js", "content.js"]) {
+    const src = fs.readFileSync(path.join(__dirname, "..", file), "utf8");
+    const body = src.match(/const T = (\{\n[\s\S]*?\n *\})\[LuchCore\.langOf\(navigator\.language\)\];/);
+    const t = new Function(`return ${body[1]};`)();
+    assert.deepEqual(Object.keys(t).sort(), ["en", "ru", "uk"], file);
+    for (const lang of ["ru", "uk"]) assert.deepEqual(Object.keys(t[lang]).sort(), Object.keys(t.en).sort(), `${file} ${lang}`);
+  }
+  // Every folder of _locales names the extension and says what it does.
+  assert.deepEqual(fs.readdirSync(path.join(__dirname, "..", "_locales")).sort(), ["en", "ru", "uk"]);
+});

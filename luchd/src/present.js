@@ -198,11 +198,15 @@ export const COLORS = [
     {name: 'marker', color: '#fff17660', width: 0.02},
 ];
 
-const RU = (globalThis.navigator?.language ?? '').startsWith('ru');
-export const T = RU ? {
+const LANG = (globalThis.navigator?.language ?? '').slice(0, 2);
+export const T = LANG === 'ru' ? {
     next: 'Следующий', notes: 'Заметки', noNotes: 'Нет заметок', ended: 'Показ окончен', offline: 'Нет связи с luchd',
     blank: 'Чёрный экран', laser: 'Указка', undo: 'Отменить', clear: 'Стереть', reset: 'Сбросить', last: 'Последний слайд',
     noPicture: 'Нет картинки: установите poppler-utils',
+} : LANG === 'uk' ? {
+    next: 'Наступний', notes: 'Нотатки', noNotes: 'Немає нотаток', ended: 'Показ завершено', offline: 'Немає зв’язку з luchd',
+    blank: 'Чорний екран', laser: 'Указка', undo: 'Скасувати', clear: 'Стерти', reset: 'Скинути', last: 'Останній слайд',
+    noPicture: 'Немає картинки: встановіть poppler-utils',
 } : {
     next: 'Next', notes: 'Notes', noNotes: 'No notes', ended: 'The presentation is over', offline: 'Lost luchd',
     blank: 'Black screen', laser: 'Laser', undo: 'Undo', clear: 'Clear', reset: 'Reset', last: 'Last slide',

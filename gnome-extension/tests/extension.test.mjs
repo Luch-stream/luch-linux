@@ -148,19 +148,20 @@ test('every property the menu reads or sets is one luchd serves', () => {
     }
 });
 
-test('watching the TV has words in both languages', () => {
+test('watching the TV has words in every language', () => {
     const words = [...ext.matchAll(/watchDevice: '([^']+)'/g)].map(m => m[1]);
-    assert.equal(words.length, 2);
+    assert.equal(words.length, 3);
     assert.ok(words.some(w => w.startsWith('Watch the TV')));
     assert.ok(words.some(w => w.startsWith('Следить')));
+    assert.ok(words.some(w => w.startsWith('Стежити')));
     // The battery next to a TV's name is shown whatever it says (PROTOCOL.md 4e): it is about the heat alone.
     for (const w of words) assert.doesNotMatch(w, /battery|батаре/i, w);
 });
 
-test('the sound format has its three choices in both languages, and luchd takes each', () => {
+test('the sound format has its three choices in every language, and luchd takes each', () => {
     for (const lang of [...ext.matchAll(/soundFormats: \{auto: '([^']+)', opus: '([^']+)', pcm: '([^']+)'\}/g)])
         assert.ok(lang[2].startsWith('Opus') && lang[3].startsWith('PCM'), lang[0]);
-    assert.equal([...ext.matchAll(/soundFormats: \{/g)].length, 2);
+    assert.equal([...ext.matchAll(/soundFormats: \{/g)].length, 3);
     assert.match(ext, /for \(const each of \['auto', 'opus', 'pcm'\]\)/);
     const limits = readFileSync(new URL('../../luchd/src/limits.rs', import.meta.url), 'utf8');
     assert.match(limits, /AUDIO_FORMATS: \[&str; 3\] = \["auto", "opus", "pcm"\]/);

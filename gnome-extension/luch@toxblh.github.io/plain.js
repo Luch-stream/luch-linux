@@ -1,6 +1,6 @@
-// luchd's refusals in plain words: what happened and what to do now, in Russian or English. luchd answers in short
+// luchd's refusals in plain words: what happened and what to do now, in English, Russian or Ukrainian. luchd answers in short
 // technical English ("receiver went away", "portal: ... Cancelled"), which says nothing to most people and nothing at
-// all in a Russian menu. The kinds are the same as the Mac app's (luch-mac's Sources/LuchEngine/Plain.swift): both are
+// all in a Russian or Ukrainian menu. The kinds are the same as the Mac app's (luch-mac's Sources/LuchEngine/Plain.swift): both are
 // tested against tests/problems.json.
 // SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -40,6 +40,21 @@ const WORDS = {
         update: 'Луч на ТВ слишком старый для этого: обновите его.',
         unreachable: 'ТВ не отвечает. Проверьте, что он включён и Луч на нём открыт, и повторите.',
     },
+    uk: {
+        noService: 'Служба Luch на цьому комп’ютері не запущена. Запустіть її: systemctl --user start luchd',
+        sleepOff: 'Цей ТБ поки не можна вимикати з комп’ютера. На ТБ відкрийте Luch → Налаштування → «Вимкнення з комп’ютера».',
+        sleepOld: 'Цей ТБ не вимикається за командою: потрібен Android 9 або новіший.',
+        wrongCode: 'Код не підійшов. На ТБ уже новий код: повторіть дію й введіть його.',
+        codeDigits: 'Код — це 6 цифр з екрана ТБ.',
+        codeLate: 'Код не ввели вчасно. Повторіть дію: ТБ покаже новий код.',
+        refused: 'На ТБ відмовили. Повторіть і натисніть на ТБ «Дозволити».',
+        busy: 'ТБ зараз зайнятий показом з іншого пристрою. Зупиніть його там або зачекайте.',
+        playingHere: 'Цей ТБ уже показує щось із цього комп’ютера. Спершу зупиніть там показ.',
+        codec: 'Цей ТБ не вміє показувати картинку в тому вигляді, в якому її вже отримують інші. Зупиніть показ і почніть знову, позначивши і його: тоді вибереться вигляд для всіх.',
+        already: 'Показ на цей ТБ уже йде.',
+        update: 'Luch на ТБ застарий для цього: оновіть його.',
+        unreachable: 'ТБ не відповідає. Перевірте, що він увімкнений і Luch на ньому відкритий, і повторіть.',
+    },
     en: {
         noService: 'Luch’s service is not running on this computer. Start it: systemctl --user start luchd',
         sleepOff: 'This TV cannot be turned off from here yet. On the TV, open Luch › Settings › Turn off from a computer.',
@@ -65,11 +80,11 @@ export function problemKind(text) {
 
 /** The refusal for a person: plain words and what to do, the text itself when it is not a known kind, null when
  * there is nothing to tell (they cancelled it themselves). */
-export function plainProblem(text, ru) {
+export function plainProblem(text, lang) {
     const kind = problemKind(text);
     if (kind === 'cancelled')
         return null;
-    return WORDS[ru ? 'ru' : 'en'][kind] ?? String(text ?? '');
+    return (WORDS[lang] ?? WORDS.en)[kind] ?? String(text ?? '');
 }
 
 export const KNOWN_KINDS = KINDS.map(([kind]) => kind);
