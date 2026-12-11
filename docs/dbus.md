@@ -106,7 +106,12 @@ AppleTV..., or another maker's TV by its feature bits): a hint for the field, ne
 or Enter only, never by themselves at some length. `Pair(id, code)` takes the code's digits (spaces and dashes between
 them dropped; fewer than 4 or more than 8, or anything but digits, is `InvalidArgs` and the TV's code stays pending) or
 the password as typed; it pairs, the pairing is kept
-in `~/.config/luch/airplay.json`, and the next `Mirror` needs nothing. A device that refuses this computer (a Mac whose
+in `~/.config/luch/airplay.json`, and the next `Mirror` needs nothing. An AirPlay 1 password is kept unchecked
+(nothing to check it against then): the next `Mirror` checks it, and a refusal of it forgets it and asks again ("...
+asks for its AirPlay password again, the one typed did not work: ...", `password` with `wrong` true). A `code` or
+`password` asked is let go after 60 s (about as long as a TV shows its code), at once when the TV closes the pairing's
+connection, and when a session starts: `PairChanged` then says `{"step": "none"}`. `luchctl pair <digits>` gives a
+lone number only to an AirPlay TV at step `code`, never as a password. A device that refuses this computer (a Mac whose
 "Allow AirPlay for" is "Current User") is told with the setting to change; a busy one with `Failed`.
 Its `Stats`: `sender` (`fps`: packets a second, `mbps`) and `airplay`: `proto` (`airplay2` or `raop`), `pairing`
 (`transient`, `paired`, `raop`), `delay_ms` (how long after it is heard here each sound plays), `margin_ms` (how early
