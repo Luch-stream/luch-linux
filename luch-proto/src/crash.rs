@@ -576,6 +576,70 @@ fn cut(s: &str) -> String {
     format!("{}…", &s[..i])
 }
 
+/// `message` with GStreamer's elements by their factory's name where GStreamer names one: GStreamer names each
+/// element it makes after its factory with a number counted on through the process (vapostproc7, pipeline0,
+/// queue2-3), so the same failure would read differently on each try (GlitchTip 149-193). Only the names GStreamer's
+/// own words put in place lose the number: both ends of "could not link A to B", the A of "A can't handle caps", and
+/// the name after a debug path's `GstType:`. Every other word stays as written.
+pub fn element_names(message: &str) -> String {
+    let name_char = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    // The byte ranges of the names in place.
+    let mut names: Vec<(usize, usize)> = Vec::new();
+    let word_after = |at: usize| {
+        at + message[at..]
+            .find(|c| !name_char(c))
+            .unwrap_or(message.len() - at)
+    };
+    let word_before = |end: usize| message[..end].rfind(|c| !name_char(c)).map_or(0, |i| i + 1);
+    for (i, _) in message.match_indices("could not link ") {
+        let a = i + "could not link ".len();
+        let a_end = word_after(a);
+        names.push((a, a_end));
+        if let Some(b) = message[a_end..].strip_prefix(" to ").map(|_| a_end + 4) {
+            names.push((b, word_after(b)));
+        }
+    }
+    for (i, _) in message.match_indices(" can't handle caps") {
+        names.push((word_before(i), i));
+    }
+    for (i, _) in message.match_indices("Gst") {
+        let ty = i + message[i..]
+            .find(|c: char| !c.is_ascii_alphanumeric())
+            .unwrap_or(message.len() - i);
+        if message[ty..].starts_with(':') && word_before(i) == i {
+            names.push((ty + 1, word_after(ty + 1)));
+        }
+    }
+    names.sort();
+    names.dedup();
+    let mut out = String::with_capacity(message.len());
+    let mut last = 0;
+    for (a, b) in names {
+        if a < last || a >= b {
+            continue;
+        }
+        let name = &message[a..b];
+        let stem = name.trim_end_matches(|c: char| c.is_ascii_digit());
+        // A factory whose name ends in a digit (queue2) gets a dash before the number: queue2-3.
+        let stem = if stem.len() < name.len() {
+            stem.strip_suffix('-').unwrap_or(stem)
+        } else {
+            name
+        };
+        out.push_str(&message[last..a]);
+        out.push_str(if stem.is_empty() { name } else { stem });
+        last = b;
+    }
+    out.push_str(&message[last..]);
+    out
+}
+
+/// A report's message as it is sent: private words scrubbed first (whole, numbers and all), then GStreamer's elements
+/// by their factory's name (`element_names`), cut to its length.
+fn reported_message(sc: &Scrub, message: &str) -> String {
+    cut(&element_names(&sc.text(message.trim())))
+}
+
 /// The words of a message that change from one time to the next (numbers, hex) as `#`.
 fn shape(message: &str) -> String {
     let mut out = String::with_capacity(message.len());
@@ -1399,7 +1463,7 @@ fn report_with(
     let r = Record {
         kind,
         component: tag(component),
-        message: cut(&sc.text(message.trim())),
+        message: reported_message(&sc, message),
         location: location.map(|l| sc.text(&l)),
         frames: frames
             .into_iter()
@@ -1823,6 +1887,48 @@ mod tests {
         assert_eq!(
             signature("panic", "panic", "boom", &[], Some("luchd/src/main.rs:12")),
             "panic|panic|boom|luchd/src/main.rs"
+        );
+    }
+
+    /// GlitchTip 149-193: each new try of a show built new GStreamer elements, numbered on (vapostproc7, 13, 19...),
+    /// and each number made a new issue. Where GStreamer names an element (a link that failed, an element that cannot
+    /// handle caps, a debug path's `GstType:name`) the name loses its number; every other word stays as written.
+    #[test]
+    fn gstreamer_elements_lose_their_numbers_so_one_failure_is_one_issue() {
+        let a = "mirroring failed: pipeline: could not link vapostproc93 to v, vapostproc93 can't handle caps \
+                 video/x-raw(memory:DMABuf), format=(string)DMA_DRM, drm-format=(string){ NV12:0x0 }, width=(int)1920";
+        let b = a.replace("vapostproc93", "vapostproc7");
+        assert_eq!(
+            element_names(a),
+            "mirroring failed: pipeline: could not link vapostproc to v, vapostproc can't handle caps \
+             video/x-raw(memory:DMABuf), format=(string)DMA_DRM, drm-format=(string){ NV12:0x0 }, width=(int)1920"
+        );
+        assert_eq!(element_names(a), element_names(&b));
+        assert_eq!(
+            element_names(
+                "pipeline: Internal data stream error. (Some(\"../gstbasetransform.c: /GstPipeline:pipeline0/\
+                 GstVaPostProc:vapostproc12:\\nstreaming stopped\")) could not link queue2-3 to tee0"
+            ),
+            "pipeline: Internal data stream error. (Some(\"../gstbasetransform.c: /GstPipeline:pipeline/\
+             GstVaPostProc:vapostproc:\\nstreaming stopped\")) could not link queue2 to tee"
+        );
+        // Not where GStreamer names an element: kept, numbers and all.
+        for kept in [
+            "h264_vaapi av1_vaapi aarch64 airplay2 /dev/video0 python3 docker0 display1 openh264 queue3",
+            "/dev/dri/renderD128 enp34s0 card1 x86_64 GLIBC_2.39 (os error 232) linked to bedroom2",
+        ] {
+            assert_eq!(element_names(kept), kept);
+        }
+    }
+
+    /// A private name with a number on its end is scrubbed whole first: never its stem left in a report.
+    #[test]
+    fn a_private_name_ending_in_a_number_is_scrubbed_before_the_elements_are_named() {
+        let mut sc = Scrub::default();
+        sc.add(&["anton2".to_string()], "<user>");
+        assert_eq!(
+            reported_message(&sc, "could not link anton2 to v, anton2 can't handle caps"),
+            "could not link <user> to v, <user> can't handle caps"
         );
     }
 
