@@ -754,10 +754,21 @@ fn allow_fast_mode(kms: &str, from: &str) -> Result<(), String> {
 }
 
 /// luchd is a user service (contrib/luchd.service). Its coming up is `presence`'s news; receiving on this computer,
-/// where it is switched on, comes back with it (luchd starts it). Only where the user manager says there is no such
-/// unit is the luchd beside this window started by itself; never in a Flatpak. Any other trouble is told.
+/// where it is switched on, comes back with it (luchd starts it). Only where there is no such unit (the user manager
+/// says so, or there is no `systemctl` at all: install.sh's "run luchd yourself") is the luchd beside this window
+/// started by itself; never in a Flatpak. Any other trouble (a user manager that does not answer) is told.
 fn start_service(events: &Events) {
-    let missing = !unit_there(systemctl(&["show", "-p", "LoadState", "luchd.service"]));
+    let show = std::process::Command::new("systemctl")
+        .args(["--user", "show", "-p", "LoadState", "luchd.service"])
+        .output()
+        .map(|o| {
+            (
+                o.status.success(),
+                String::from_utf8_lossy(&o.stdout).into_owned(),
+            )
+        })
+        .map_err(|e| e.kind());
+    let missing = unit_missing(show);
     let flatpak = std::path::Path::new("/.flatpak-info").exists();
     let started = match missing && !flatpak {
         true => start_beside(),
@@ -768,10 +779,13 @@ fn start_service(events: &Events) {
     }
 }
 
-/// Whether the unit may be there: false only where `systemctl show -p LoadState` answers that it is not found. No
-/// `systemctl` or user manager to ask is not that: `start` then says what is wrong.
-fn unit_there(show: Result<String, String>) -> bool {
-    show.map_or(true, |s| s.trim() != "LoadState=not-found")
+/// Whether there is no luchd unit: `systemctl show -p LoadState` (whether it ran, its output) answers that it is not
+/// found, or there is no `systemctl` to run. A user manager that fails is not that: `start` then says what is wrong.
+fn unit_missing(show: Result<(bool, String), std::io::ErrorKind>) -> bool {
+    match show {
+        Err(kind) => kind == std::io::ErrorKind::NotFound,
+        Ok((ran, out)) => ran && out.trim() == "LoadState=not-found",
+    }
 }
 
 /// Starts the luchd next to this program, in a process group of its own: it outlives the window.
@@ -810,12 +824,17 @@ pub fn fast_mode_argv(setcap: &str, kms: &str, from: &str) -> Vec<String> {
 mod tests {
     #[test]
     fn only_without_a_unit_luchd_is_started_by_itself() {
-        assert!(super::unit_there(Ok("LoadState=loaded\n".into())));
+        use super::unit_missing as missing;
+        use std::io::ErrorKind;
+        assert!(!missing(Ok((true, "LoadState=loaded\n".into()))));
         // Masked or broken: `start` says why.
-        assert!(super::unit_there(Ok("LoadState=masked\n".into())));
-        assert!(!super::unit_there(Ok("LoadState=not-found\n".into())));
-        // No systemctl or user manager: not a missing unit, `start` tells the error.
-        assert!(super::unit_there(Err("no user manager".into())));
+        assert!(!missing(Ok((true, "LoadState=masked\n".into()))));
+        assert!(missing(Ok((true, "LoadState=not-found\n".into()))));
+        // No systemctl at all: luchd runs without systemd here.
+        assert!(missing(Err(ErrorKind::NotFound)));
+        // A user manager that does not answer, or systemctl that cannot run: told, not worked around.
+        assert!(!missing(Ok((false, String::new()))));
+        assert!(!missing(Err(ErrorKind::PermissionDenied)));
     }
 
     #[test]

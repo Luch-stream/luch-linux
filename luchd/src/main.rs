@@ -4249,7 +4249,7 @@ async fn run_update(
     update_changed(&conn).await;
     tokio::time::sleep(Duration::from_secs(1)).await;
     // Quit meanwhile: the new version is there at the next start. Decided under the same lock Quit takes, so that a
-    // Quit can never come between this look and the restart unseen (`quit` stops the restart it finds begun).
+    // Quit after this look sees the restart begun and asks systemd to stop instead (best effort: see `quit`).
     {
         let mut ending = ENDING.lock().unwrap_or_else(|e| e.into_inner());
         if *ending != Ending::No {
@@ -4404,11 +4404,13 @@ async fn quit(conn: Connection, st: Shared, tvs: Arc<tv::Tvs>) {
     );
     tray::quit();
     if was == Ending::Restarting {
-        // An update's restart is on its way, with nothing shown (an update waits for that) and its install done: the
-        // window and the receiver go, and systemd is asked to stop luchd rather than start it again.
-        let _ = timeout(Duration::from_secs(2), close_window(&conn)).await;
-        let _ = timeout(Duration::from_secs(5), desktop::stop_receiver()).await;
+        // An update's restart is on its way, with nothing shown (an update waits for that) and its install done.
+        // First, before anything that waits: luchd has no SIGTERM handler and goes as soon as systemd runs the
+        // restart. The stop replaces the restart job; best effort, since that may already have run.
         stop_restart();
+        let _ = timeout(Duration::from_secs(2), close_window(&conn)).await;
+        // Without systemd: the exec did not happen (restart() came back), so luchd ends as any Quit does.
+        QUIT.notify_one();
         return;
     }
     // Neither a window nor a TV that does not answer holds up the exit.
@@ -4576,17 +4578,24 @@ async fn busy(st: &Shared, tvs: &tv::Tvs) -> bool {
     tvs.busy().await
 }
 
-/// The new luchd in place of this one: systemd restarts the unit, else this process becomes it.
-/// A Quit that came after an update's restart began: under systemd the restart job is replaced by a stop. Without
-/// systemd luchd runs the new binary in its own process (exec), which a Quit cannot reach any more.
+/// A Quit that came after an update's restart began: under systemd the restart job is replaced by a stop, the
+/// receiver's with it, in one call. Without systemd luchd runs the new binary in its own process (exec), which a Quit
+/// cannot reach any more.
 fn stop_restart() {
     if std::env::var_os("INVOCATION_ID").is_some() {
         let _ = std::process::Command::new("systemctl")
-            .args(["--user", "stop", "--no-block", "luchd.service"])
+            .args([
+                "--user",
+                "stop",
+                "--no-block",
+                "luchd.service",
+                "luch-recv.service",
+            ])
             .status();
     }
 }
 
+/// The new luchd in place of this one: systemd restarts the unit, else this process becomes it.
 fn restart(bin: &std::path::Path) {
     if std::env::var_os("INVOCATION_ID").is_some() {
         let r = std::process::Command::new("systemctl")
@@ -4599,6 +4608,11 @@ fn restart(bin: &std::path::Path) {
     use std::os::unix::process::CommandExt;
     let e = std::process::Command::new(bin.join("luchd")).exec();
     eprintln!("[luchd] restart: {e}");
+    // Still this luchd: a Quit may end it.
+    let mut ending = ENDING.lock().unwrap_or_else(|e| e.into_inner());
+    if *ending == Ending::Restarting {
+        *ending = Ending::No;
+    }
 }
 
 // ---------- control channel ----------

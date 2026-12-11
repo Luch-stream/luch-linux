@@ -96,6 +96,8 @@ pub async fn set_autostart(on: bool) -> Result<(), String> {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
         _ => Ok(()),
     };
+    // Only a note this call wrote is taken back on a failure.
+    let noted = note.exists();
     if !on {
         std::fs::write(&note, "").map_err(|e| e.to_string())?;
     }
@@ -108,8 +110,11 @@ pub async fn set_autostart(on: bool) -> Result<(), String> {
         Err(e) => Some(format!("systemctl: {e}")),
     };
     if let Some(why) = failed {
-        // Still enabled: no note that would keep an update from enabling it.
-        if !on {
+        // Still enabled, unless systemd says otherwise (a timeout may have disabled it after all): no note that
+        // would keep an update from enabling it.
+        let still_enabled = matches!(systemctl(&["--user", "is-enabled", "--quiet", SERVICE]).await,
+            Ok(o) if o.status.success());
+        if !on && !noted && still_enabled {
             let _ = unnote(&note);
         }
         return Err(why);
