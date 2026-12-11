@@ -4248,10 +4248,16 @@ async fn run_update(
     set_update_state(&upd, "restarting");
     update_changed(&conn).await;
     tokio::time::sleep(Duration::from_secs(1)).await;
-    // Quit meanwhile: the new version is there at the next start.
-    if !QUITTING.load(std::sync::atomic::Ordering::SeqCst) {
-        restart(&bin);
+    // Quit meanwhile: the new version is there at the next start. Decided under the same lock Quit takes, so that a
+    // Quit can never come between this look and the restart unseen (`quit` stops the restart it finds begun).
+    {
+        let mut ending = ENDING.lock().unwrap_or_else(|e| e.into_inner());
+        if *ending != Ending::No {
+            return;
+        }
+        *ending = Ending::Restarting;
     }
+    restart(&bin);
 }
 
 /// Whether a cast in this `media_state` still goes on: a paused one does, a finished one does not.
@@ -4374,17 +4380,37 @@ async fn close_window(conn: &Connection) {
 
 /// Woken by "Quit Luch": serve returns, and luchd ends.
 static QUIT: tokio::sync::Notify = tokio::sync::Notify::const_new();
-/// Set by "Quit Luch": an update that waits for the shows to end must not bring luchd back.
-static QUITTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// Held while an update's install.sh runs: it dies with luchd, so "Quit Luch" waits for it.
+/// How luchd is ending, if it is: "Quit Luch", or an update's restart. Whichever comes first is the one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Ending {
+    No,
+    Quitting,
+    Restarting,
+}
+/// Set by "Quit Luch": an update that waits for the shows to end must not bring luchd back; set by an update's restart:
+/// a Quit then stops the restart.
+static ENDING: std::sync::Mutex<Ending> = std::sync::Mutex::new(Ending::No);
+/// Held while an update's install.sh runs: it dies with luchd (systemd ends what is left in the service's group), so
+/// "Quit Luch" waits for it however long it takes.
 static INSTALLING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// "Quit Luch" from the tray: the icon gone, the window closed, receiving here stopped, what is shown stopped, and
 /// luchd ended. The exit is a clean one: systemd does not start it again.
 async fn quit(conn: Connection, st: Shared, tvs: Arc<tv::Tvs>) {
     eprintln!("[luchd] quit, asked from the tray");
-    QUITTING.store(true, std::sync::atomic::Ordering::SeqCst);
+    let was = std::mem::replace(
+        &mut *ENDING.lock().unwrap_or_else(|e| e.into_inner()),
+        Ending::Quitting,
+    );
     tray::quit();
+    if was == Ending::Restarting {
+        // An update's restart is on its way, with nothing shown (an update waits for that) and its install done: the
+        // window and the receiver go, and systemd is asked to stop luchd rather than start it again.
+        let _ = timeout(Duration::from_secs(2), close_window(&conn)).await;
+        let _ = timeout(Duration::from_secs(5), desktop::stop_receiver()).await;
+        stop_restart();
+        return;
+    }
     // Neither a window nor a TV that does not answer holds up the exit.
     let _ = timeout(Duration::from_secs(2), close_window(&conn)).await;
     let _ = timeout(Duration::from_secs(5), desktop::stop_receiver()).await;
@@ -4414,10 +4440,12 @@ async fn quit(conn: Connection, st: Shared, tvs: Arc<tv::Tvs>) {
     mirror::restore_audio();
     quiet::end_all();
     let _ = timeout(Duration::from_secs(5), p2p::cleanup_after_restart()).await;
-    // Kept locked to the end: no install may start under an exit.
-    if let Ok(installed) = timeout(Duration::from_secs(120), INSTALLING.lock()).await {
-        std::mem::forget(installed);
+    // Kept locked to the end: no install may start under an exit, and one that runs is waited for, however long:
+    // luchd's end would take install.sh with it, half done.
+    if INSTALLING.try_lock().is_err() {
+        eprintln!("[luchd] quit: waiting for the update being installed");
     }
+    std::mem::forget(INSTALLING.lock().await);
     QUIT.notify_one();
 }
 
@@ -4549,6 +4577,16 @@ async fn busy(st: &Shared, tvs: &tv::Tvs) -> bool {
 }
 
 /// The new luchd in place of this one: systemd restarts the unit, else this process becomes it.
+/// A Quit that came after an update's restart began: under systemd the restart job is replaced by a stop. Without
+/// systemd luchd runs the new binary in its own process (exec), which a Quit cannot reach any more.
+fn stop_restart() {
+    if std::env::var_os("INVOCATION_ID").is_some() {
+        let _ = std::process::Command::new("systemctl")
+            .args(["--user", "stop", "--no-block", "luchd.service"])
+            .status();
+    }
+}
+
 fn restart(bin: &std::path::Path) {
     if std::env::var_os("INVOCATION_ID").is_some() {
         let r = std::process::Command::new("systemctl")
@@ -9851,6 +9889,8 @@ async fn serve() -> Result<(), Box<dyn Error>> {
     );
     tokio::spawn(follow_players(st.clone(), conn.clone()));
     start_tray(&conn, st.clone(), tvs.clone());
+    // Quit stopped the receiver with luchd: it comes back with luchd, where it is switched on.
+    tokio::spawn(desktop::start_receiver());
     tokio::spawn(check_updates(conn.clone(), upd, st.clone(), tvs.clone()));
     {
         // The volume keys while a session sends this computer's sound: to the receivers in a session.

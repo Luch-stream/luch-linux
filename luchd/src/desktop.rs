@@ -86,24 +86,57 @@ fn autostart_state(user: &str, global: &str) -> Option<bool> {
     }
 }
 
+/// Switches the start at login. Off, the note is written first: an update's install.sh that runs meanwhile must not
+/// find the unit disabled and no note, and enable it again. On, it goes after the unit is enabled, for the same reason.
 pub async fn set_autostart(on: bool) -> Result<(), String> {
-    let verb = if on { "enable" } else { "disable" };
-    let done = systemctl(&["--user", verb, SERVICE])
-        .await
-        .map_err(|e| format!("systemctl: {e}"))?;
-    *autostart_kept() = None;
-    if !done.status.success() {
-        return Err(String::from_utf8_lossy(&done.stderr).trim().into());
-    }
     let note = crate::config_dir()
         .map_err(|e| e.to_string())?
         .join(NO_AUTOSTART);
-    match on {
-        true => match std::fs::remove_file(note) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
-            _ => Ok(()),
-        },
-        false => std::fs::write(note, "").map_err(|e| e.to_string()),
+    let unnote = |note: &std::path::Path| match std::fs::remove_file(note) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+        _ => Ok(()),
+    };
+    if !on {
+        std::fs::write(&note, "").map_err(|e| e.to_string())?;
+    }
+    let verb = if on { "enable" } else { "disable" };
+    let done = systemctl(&["--user", verb, SERVICE]).await;
+    *autostart_kept() = None;
+    let failed = match done {
+        Ok(done) if done.status.success() => None,
+        Ok(done) => Some(String::from_utf8_lossy(&done.stderr).trim().to_string()),
+        Err(e) => Some(format!("systemctl: {e}")),
+    };
+    if let Some(why) = failed {
+        // Still enabled: no note that would keep an update from enabling it.
+        if !on {
+            let _ = unnote(&note);
+        }
+        return Err(why);
+    }
+    if on {
+        unnote(&note)?;
+    }
+    Ok(())
+}
+
+/// Receiving on this computer, where it is switched on (its unit enabled), comes back with luchd, whoever starts
+/// luchd: Quit stopped both. Never in a Flatpak, which has no `systemctl`.
+pub async fn start_receiver() {
+    if flatpak() {
+        return;
+    }
+    let enabled = systemctl(&["--user", "is-enabled", "--quiet", RECEIVER]).await;
+    if !matches!(&enabled, Ok(o) if o.status.success()) {
+        return;
+    }
+    match systemctl(&["--user", "start", RECEIVER]).await {
+        Ok(o) if o.status.success() => {}
+        Ok(o) => eprintln!(
+            "[luchd] {RECEIVER}: {}",
+            String::from_utf8_lossy(&o.stderr).trim()
+        ),
+        Err(e) => eprintln!("[luchd] {RECEIVER}: {e}"),
     }
 }
 

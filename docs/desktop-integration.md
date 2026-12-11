@@ -24,6 +24,6 @@ login** and **Quit Luch**. *Show tray icon* in the settings, `luchctl tray on|of
 on GNOME Shell, which shows tray icons only with an extension such as AppIndicator.
 
 **Quit Luch** stops what is shown, closes the window, stops receiving on this computer and ends `luchd`. Opening Luch
-again starts the service by itself (and receiving, where it is switched on). **Start at login** is `systemctl --user
+again starts the service by itself; receiving, where it is switched on, comes back with any start of `luchd`. **Start at login** is `systemctl --user
 enable|disable luchd.service`, kept off through updates; it is not offered where a package switched the service on for
 everyone. Receiving on this computer has its own switch and is not changed by it.
