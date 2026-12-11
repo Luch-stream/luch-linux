@@ -1529,8 +1529,17 @@ class LuchToggle extends QuickMenuToggle {
             Main.notify(U.setcapFailed, '');
             return;
         }
+        // An older luchd names no copy: the user's luch-kms that install.sh put in PATH or ~/.local/bin.
+        const plain = p => p && GLib.file_test(p, GLib.FileTest.IS_REGULAR) && !GLib.file_test(p, GLib.FileTest.IS_SYMLINK);
+        const copy = [GLib.find_program_in_path('luch-kms'), GLib.build_filenamev([GLib.get_home_dir(), '.local', 'bin', 'luch-kms'])]
+            .find(p => plain(p) && !Update.ROOT_KMS.includes(p)) ?? null;
+        const argv = Update.setcapArgv(setcap, path, from, {exists: GLib.file_test(path, GLib.FileTest.EXISTS), copy});
+        if (!argv) {
+            Main.notify(U.setcapFailed, U.setcapNoCopy);
+            return;
+        }
         try {
-            await run(Update.setcapArgv(setcap, path, from));
+            await run(argv);
             this._capGiven = path;
             this._refresh();
         } catch (e) {

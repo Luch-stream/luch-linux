@@ -527,9 +527,11 @@ fi
 # Root's copy: the user's program, with the capability. Made now when the password was given (or is not needed); in
 # update mode luchd's menu asks for it otherwise (update.rs: LUCH_SETCAP, LUCH_KMS_FROM).
 kms_ok() { [ -f "$KMS" ] && cmp -s "$KMS_USER" "$KMS" && has_cap "$KMS"; }
+# An update runs from luchd, with no terminal: it never asks root at all (not even sudo -n, which leaves a refusal in
+# the journal), and luchd offers the one password through polkit.
 if [ -f "$KMS_USER" ] && ! kms_ok; then
     if [ "$SUDO" = 1 ]; then kms_root || :
-    else kms_root_quiet 2>/dev/null || :; fi
+    elif [ "$UPDATE" = 0 ]; then kms_root_quiet 2>/dev/null || :; fi
     if kms_ok; then :
     elif [ "$UPDATE" = 1 ]; then
         echo "LUCH_SETCAP=$KMS"

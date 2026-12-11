@@ -568,6 +568,36 @@ fn after_an_update_the_fast_mode_is_asked_for_and_not_used() {
     );
 }
 
+/// An older luchd kept only `setcap` after an install.sh that could not ask for the password: root's file was never
+/// made and luchd names no copy. With no luch-kms beside this program either, setcap is not run on a file that is not
+/// there: the window says to install again.
+#[test]
+fn the_fast_mode_is_not_asked_for_on_a_file_that_is_not_there() {
+    let kms = "/var/lib/luch-kms/luch-kms";
+    assert!(!std::path::Path::new(kms).exists());
+    for (lang, allow, says) in [
+        ("en", "Allow (asks for the password)", "Install Luch again"),
+        ("ru", "Разрешить (спросит пароль)", "Установите Луч заново"),
+        ("uk", "Дозволити (спитає пароль)", "Встановіть Luch знову"),
+    ] {
+        let mut m = model();
+        let update = Update::parse(&format!(r#"{{"current":"0.7.0","setcap":"{kms}"}}"#));
+        m.apply(Event::Update(update), Instant::now());
+        let mut h = window(m, lang);
+        press(&mut h, allow);
+        assert!(
+            !h.state()
+                .sent
+                .iter()
+                .any(|c| matches!(c, Command::AllowFastMode(..))),
+            "{lang}"
+        );
+        let error = h.state().model.error.clone().unwrap_or_default();
+        assert!(error.contains(says), "{lang}: {error}");
+        assert!(error.contains("install.sh"), "{lang}: {error}");
+    }
+}
+
 #[test]
 fn another_way_is_in_reach_after_a_failure() {
     let mut m = model();

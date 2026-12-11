@@ -49,17 +49,28 @@ pub enum Asked {
     Autostart(bool),
     /// End all of Luch: the shows, the window, luchd.
     Quit,
+    /// Give the fast mode its permission again after an update: polkit asks for the password.
+    AllowFast,
 }
 
 static CHANGED: Notify = Notify::const_new();
 /// Whether the icon is shown at all ([`shown_by`]).
 static SHOWN: AtomicBool = AtomicBool::new(false);
+/// Whether an update left the fast mode waiting for the password ([`fast_asked`]).
+static FAST: AtomicBool = AtomicBool::new(false);
 /// Set by [`quit`]: the icon does not come back.
 static GONE: AtomicBool = AtomicBool::new(false);
 
 /// What is shown, or the TVs, may have changed.
 pub fn changed() {
     CHANGED.notify_one();
+}
+
+/// Whether the menu offers to allow the fast mode again (root's luch-kms waits for the password after an update).
+pub fn fast_asked(on: bool) {
+    if FAST.swap(on, Ordering::SeqCst) != on {
+        changed();
+    }
 }
 
 /// Shows or hides the icon.
@@ -144,6 +155,7 @@ struct Words {
     settings: &'static str,
     autostart: &'static str,
     quit: &'static str,
+    allow_fast: &'static str,
 }
 
 fn words(locale: &str) -> Words {
@@ -159,6 +171,7 @@ fn words(locale: &str) -> Words {
             settings: "Налаштування",
             autostart: "Запускати при вході в систему",
             quit: "Вимкнути Luch",
+            allow_fast: "Знову дозволити швидкий режим (запитає пароль)",
         }
     } else if locale.starts_with("ru") {
         Words {
@@ -172,6 +185,7 @@ fn words(locale: &str) -> Words {
             settings: "Настройки",
             autostart: "Запускать при входе в систему",
             quit: "Выйти из Luch",
+            allow_fast: "Разрешить быстрый режим снова (спросит пароль)",
         }
     } else {
         Words {
@@ -185,6 +199,7 @@ fn words(locale: &str) -> Words {
             settings: "Settings",
             autostart: "Start at login",
             quit: "Quit Luch",
+            allow_fast: "Allow the fast mode again (asks for the password)",
         }
     }
 }
@@ -198,6 +213,8 @@ struct Tray {
     window: bool,
     /// Whether Luch starts at login; None where that cannot be switched here.
     autostart: Option<bool>,
+    /// Whether the fast mode waits for the password after an update.
+    fast: bool,
     asked: mpsc::UnboundedSender<Asked>,
     /// Where Luch's tray mark was written ([`write_marks`]), None where it could not be: the app's icon then.
     marks: Option<std::path::PathBuf>,
@@ -314,6 +331,12 @@ impl Tray {
     /// Luch itself, under what it does: its window, the start at login, and the way out.
     fn own_items(&self) -> Vec<MenuItem<Self>> {
         let mut items = Vec::new();
+        if self.fast {
+            items.push(Tray::item(self.words.allow_fast, |tray| {
+                let _ = tray.asked.send(Asked::AllowFast);
+            }));
+            items.push(MenuItem::Separator);
+        }
         if self.window {
             items.push(Tray::item(self.words.open, |tray| tray.open()));
             items.push(Tray::item(self.words.settings, |tray| {
@@ -476,6 +499,7 @@ pub async fn run<F, Fut, T, TFut, W, WFut, A, AFut>(
         // Luch's window may have been installed or removed since the icon came.
         let has_window = window().await;
         let at_login = autostart().await;
+        let fast = FAST.load(Ordering::SeqCst);
         if let Some(handle) = icon.as_ref().filter(|h| !h.is_closed()) {
             handle
                 .update(|tray| {
@@ -483,6 +507,7 @@ pub async fn run<F, Fut, T, TFut, W, WFut, A, AFut>(
                     tray.tvs = list;
                     tray.window = has_window;
                     tray.autostart = at_login;
+                    tray.fast = fast;
                 })
                 .await;
         } else {
@@ -492,6 +517,7 @@ pub async fn run<F, Fut, T, TFut, W, WFut, A, AFut>(
                 words: words(&locale),
                 window: has_window,
                 autostart: at_login,
+                fast,
                 asked: asked.clone(),
                 marks: marks_dir().and_then(|d| write_marks(&d)),
             };
@@ -532,6 +558,7 @@ mod tests {
             words: words(locale),
             window: false,
             autostart: None,
+            fast: false,
             asked,
             marks: None,
         };
@@ -628,6 +655,35 @@ mod tests {
                 "Quit Luch"
             ]
         );
+    }
+
+    /// After an update the fast mode waits for the password: the tray offers it, in the desktop's language, first
+    /// among Luch's own items; a click asks luchd, which asks polkit.
+    #[test]
+    fn the_fast_mode_is_allowed_again_from_the_tray() {
+        for (locale, label) in [
+            (
+                "en_GB.UTF-8",
+                "Allow the fast mode again (asks for the password)",
+            ),
+            (
+                "ru_RU.UTF-8",
+                "Разрешить быстрый режим снова (спросит пароль)",
+            ),
+            (
+                "uk_UA.UTF-8",
+                "Знову дозволити швидкий режим (запитає пароль)",
+            ),
+        ] {
+            let (mut tray, mut asks) = tray(locale, Vec::new());
+            assert!(!lines(&tray).iter().any(|l| l == label), "{locale}");
+            tray.fast = true;
+            let menu = lines(&tray);
+            let at = menu.iter().position(|l| l == label).expect(locale);
+            assert_eq!(menu[at + 1], "-");
+            click(&mut tray, at);
+            assert_eq!(asks.try_recv(), Ok(Asked::AllowFast));
+        }
     }
 
     #[test]

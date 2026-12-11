@@ -3768,30 +3768,64 @@ async fn changed(conn: &Connection) {
 
 fn update_json(upd: &Updates) -> String {
     let mut s = upd.lock().unwrap();
+    let kind = update::kind();
     // Root's luch-kms waits to be made again from the user's new copy after an update, also after the restart that
-    // finished it; once made (from the menu, luchctl or by hand), it is no longer asked for.
-    let path = s
-        .setcap
-        .clone()
-        .or_else(|| update::setting("setcap"))
-        .filter(|p| !p.is_empty());
-    let from = s
-        .setcap_from
-        .clone()
-        .or_else(|| update::setting("setcap_from"))
-        .filter(|p| !p.is_empty());
-    if let Some(p) = path {
-        if update::kms_ready(&p, from.as_deref()) {
-            s.setcap = None;
-            s.setcap_from = None;
-            update::set("setcap", "");
-            update::set("setcap_from", "");
-        } else {
-            s.setcap = Some(p);
-            s.setcap_from = from;
-        }
+    // finished it; once made (from the menu, luchctl or by hand), it is no longer asked for. The update keeps both in
+    // the settings as soon as install.sh says so, so these are the settings.
+    let (setcap, from) = heal_setcap(&kind);
+    s.setcap = setcap;
+    s.setcap_from = from;
+    s.json(&kind, update::lang()).to_string()
+}
+
+/// Heals what an older luchd left about root's luch-kms ([`update::heal`]) and says what is still asked for: root's
+/// copy and the user's copy it is made from.
+fn heal_setcap(kind: &update::Kind) -> (Option<String>, Option<String>) {
+    let mut saved = update::settings();
+    let exe = std::env::current_exe().ok();
+    // SAFETY: getuid has no preconditions.
+    let uid = unsafe { libc::getuid() };
+    let dir = exe.as_deref().and_then(std::path::Path::parent);
+    for (k, v) in update::heal(&saved, kind, dir, uid, update::kms_ready) {
+        update::set(k, &v);
+        saved.insert(k.to_string(), v);
     }
-    s.json(&update::kind(), update::lang()).to_string()
+    let get = |k: &str| saved.get(k).filter(|v| !v.is_empty()).cloned();
+    let (setcap, from) = (get("setcap"), get("setcap_from"));
+    tray::fast_asked(setcap.is_some() && from.is_some());
+    (setcap, from)
+}
+
+/// Gives the fast mode its permission again (the tray, the notification): polkit asks for the password, root makes
+/// its luch-kms from the user's copy (update::KMS_ROOT_SH). Nothing to do once it is made.
+async fn allow_fast(conn: Connection, upd: Updates) {
+    let (Some(kms), Some(from)) = heal_setcap(&update::kind()) else {
+        return;
+    };
+    let Some(setcap) = update::SETCAP
+        .into_iter()
+        .find(|p| std::path::Path::new(p).exists())
+    else {
+        eprintln!("[luchd] fast mode: setcap is not installed");
+        return;
+    };
+    let argv = update::allow_argv(setcap, &kms, &from);
+    match tokio::process::Command::new(&argv[0])
+        .args(&argv[1..])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await
+    {
+        Ok(o) if o.status.success() => {}
+        Ok(o) => eprintln!(
+            "[luchd] fast mode not allowed: {}",
+            String::from_utf8_lossy(&o.stderr).trim()
+        ),
+        Err(e) => eprintln!("[luchd] fast mode: pkexec: {e}"),
+    }
+    // Made or not, the state as it is now, for the window, the menus and the tray.
+    let _ = update_json(&upd);
+    update_changed(&conn).await;
 }
 
 async fn update_changed(conn: &Connection) {
@@ -3865,6 +3899,20 @@ async fn check_updates(conn: Connection, upd: Updates, st: Shared, tvs: Arc<tv::
         let _ = notify_button(&conn, &title, &body, None).await;
     }
     desktop::apply_tray().await;
+    // What an older luchd left about the fast mode heals now; the one password left is offered once per version, here
+    // as in the window, the menus and the tray.
+    if let (Some(_), Some(_)) = heal_setcap(&update::kind()) {
+        if update::setting("setcap_notified").as_deref() != Some(update::current()) {
+            update::set("setcap_notified", update::current());
+            let (title, body, button) = update::fast_notice(lang);
+            let (conn, upd) = (conn.clone(), upd.clone());
+            tokio::spawn(async move {
+                if notify_button(&conn, title, body, Some(button)).await {
+                    allow_fast(conn, upd).await;
+                }
+            });
+        }
+    }
     if let Some(v) = update::setting("updating").filter(|v| v == update::current()) {
         update::set("updating", "");
         let relogin = update::setting("relogin").as_deref() == Some("1") || ext_relogin;
@@ -4251,6 +4299,7 @@ async fn run_update(
     );
     {
         let mut s = upd.lock().unwrap();
+        tray::fast_asked(installed.setcap.is_some() && installed.setcap_from.is_some());
         s.setcap = installed.setcap;
         s.setcap_from = installed.setcap_from;
         s.relogin = installed.relogin;
@@ -4522,7 +4571,7 @@ async fn tray_tvs(conn: Connection) -> Vec<tray::Tv> {
 }
 
 /// The tray icon and what it asks for; shown or not as `TrayIcon` and the desktop say (desktop.rs).
-fn start_tray(conn: &Connection, st: Shared, tvs: Arc<tv::Tvs>) {
+fn start_tray(conn: &Connection, st: Shared, tvs: Arc<tv::Tvs>, upd: Updates) {
     let (asked, mut asks) = mpsc::unbounded_channel::<tray::Asked>();
     let (list_st, list_tvs) = (st.clone(), tvs.clone());
     let what = move || shown(list_st.clone(), list_tvs.clone());
@@ -4566,6 +4615,10 @@ fn start_tray(conn: &Connection, st: Shared, tvs: Arc<tv::Tvs>) {
                 }
                 tray::Asked::Quit => {
                     tokio::spawn(quit(conn.clone(), st.clone(), tvs.clone()));
+                    continue;
+                }
+                tray::Asked::AllowFast => {
+                    tokio::spawn(allow_fast(conn.clone(), upd.clone()));
                     continue;
                 }
                 tray::Asked::Mirror(id) => {
@@ -9295,6 +9348,11 @@ fn saved_choices(file: &str) -> HashMap<String, String> {
     let text = config_dir()
         .and_then(|d| std::fs::read_to_string(d.join(file)))
         .unwrap_or_default();
+    parse_choices(&text)
+}
+
+/// A kept file's `key=value` lines.
+fn parse_choices(text: &str) -> HashMap<String, String> {
     text.lines()
         .filter_map(|l| l.split_once('='))
         .map(|(k, v)| (k.to_string(), v.trim().to_string()))
@@ -10045,7 +10103,7 @@ async fn serve() -> Result<(), Box<dyn Error>> {
         p::RECEIVER_TYPE
     );
     tokio::spawn(follow_players(st.clone(), conn.clone()));
-    start_tray(&conn, st.clone(), tvs.clone());
+    start_tray(&conn, st.clone(), tvs.clone(), upd.clone());
     // Quit stopped the receiver with luchd: it comes back with luchd, where it is switched on.
     tokio::spawn(desktop::start_receiver());
     tokio::spawn(check_updates(conn.clone(), upd, st.clone(), tvs.clone()));

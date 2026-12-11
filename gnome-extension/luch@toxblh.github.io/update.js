@@ -20,6 +20,7 @@ export function words(lang) {
         setcapBody: 'Обновление заменило помощника быстрого режима, и его право читать экран нужно дать снова. Остальные режимы работают.',
         setcapAllow: 'Разрешить',
         setcapFailed: 'Быстрый режим не разрешён: остальные режимы работают',
+        setcapNoCopy: 'Помощник быстрого режима не найден. Установите Луч заново через install.sh (строка с сайта): установка сама спросит пароль. Остальные режимы работают.',
         check: 'Проверять обновления',
     } : lang === 'uk' ? {
         update: v => `Оновити до ${v}`,
@@ -36,6 +37,7 @@ export function words(lang) {
         setcapBody: 'Оновлення замінило помічника швидкого режиму, і його право читати екран треба надати знову. Інші режими працюють.',
         setcapAllow: 'Дозволити',
         setcapFailed: 'Швидкий режим не дозволено: інші режими працюють',
+        setcapNoCopy: 'Помічника швидкого режиму не знайдено. Встановіть Luch знову через install.sh (рядок із сайту): встановлення саме запитає пароль. Інші режими працюють.',
         check: 'Перевіряти оновлення',
     } : {
         update: v => `Update to ${v}`,
@@ -52,6 +54,7 @@ export function words(lang) {
         setcapBody: 'The update replaced the fast mode\'s helper, and its permission to read the screen must be given again. The other modes work.',
         setcapAllow: 'Allow',
         setcapFailed: 'The fast mode is not allowed: the other modes work',
+        setcapNoCopy: 'The fast mode\'s helper was not found. Install Luch again with install.sh (the line from the site), and it asks for the password itself. The other modes work.',
         check: 'Look for updates',
     };
 }
@@ -102,12 +105,21 @@ export const SETCAP = ['/usr/sbin/setcap', '/sbin/setcap', '/usr/bin/setcap'];
  * user's could rewrite it in place and keep it. */
 export const KMS_ROOT_SH = 'set -e; umask 022; case $2 in /usr/local/libexec/luch/luch-kms|/var/lib/luch-kms/luch-kms) ;; *) echo "luch: not a place for luch-kms: $2" >&2; exit 2;; esac; case $3 in setcap|/usr/sbin/setcap|/sbin/setcap|/usr/bin/setcap|/bin/setcap) ;; *) echo "luch: not setcap: $3" >&2; exit 2;; esac; [ -f "$1" ] && [ ! -L "$1" ] || { echo "luch: not a plain file: $1" >&2; exit 2; }; exec 3<"$1"; u=$(stat -L -c %u /dev/fd/3); [ -f /dev/fd/3 ] && [ ! -L "$1" ] && [ "$(stat -L -c %d:%i /dev/fd/3)" = "$(stat -c %d:%i -- "$1")" ] && [ "$u" != 0 ] && [ "$u" = "${PKEXEC_UID:-${SUDO_UID:-$u}}" ] || { echo "luch: $1 is not a file of the user who asked" >&2; exit 2; }; install -d -o root -g root -m 0755 "${2%/*}"; rm -f "$2.new"; cat <&3 >"$2.new"; chown root:root "$2.new"; chmod 0755 "$2.new"; "$3" cap_sys_admin+ep "$2.new"; mv -f "$2.new" "$2"';
 
+/** Root's two places for its luch-kms: the only ones KMS_ROOT_SH writes to. */
+export const ROOT_KMS = ['/usr/local/libexec/luch/luch-kms', '/var/lib/luch-kms/luch-kms'];
+
 /** Gives the fast mode its permission back after an update, through polkit's password dialog: root's copy made again
- * from the user's (`from`), or, from an older luchd that names no copy, setcap on `path` itself. */
-export function setcapArgv(setcap, path, from) {
+ * from the user's (`from`). An older luchd names no copy: when `path` is there (an older Luch's own file), setcap on it;
+ * when root's file was never made (install.sh could not ask for the password), from the user's luch-kms found here
+ * (`here.copy`). Null when there is nothing to make it from: setcap is never run on a file that is not there. */
+export function setcapArgv(setcap, path, from, here = {exists: true, copy: null}) {
     if (from)
         return ['pkexec', '/bin/sh', '-c', KMS_ROOT_SH, 'sh', from, path, setcap];
-    return ['pkexec', setcap, 'cap_sys_admin+ep', path];
+    if (here.exists)
+        return ['pkexec', setcap, 'cap_sys_admin+ep', path];
+    if (here.copy && ROOT_KMS.includes(path))
+        return ['pkexec', '/bin/sh', '-c', KMS_ROOT_SH, 'sh', here.copy, path, setcap];
+    return null;
 }
 
 /** The system's updater for "how": GNOME Software on its updates page, when it is there. */

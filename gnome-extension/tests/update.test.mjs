@@ -58,6 +58,29 @@ test('the fast mode\'s permission goes to root\'s copy, made from the user\'s, n
     assert.ok(install.includes(`KMS_ROOT_SH='${Update.KMS_ROOT_SH}'`), 'the same lines as install.sh');
 });
 
+test('an older luchd that kept only setcap: root\'s copy from the user\'s luch-kms found here, never setcap on a file that is not there', () => {
+    const v = '/var/lib/luch-kms/luch-kms';
+    const mine = '/home/a/.local/bin/luch-kms';
+    // Root's file was never made, luchd names no copy: the one found here.
+    assert.deepEqual(Update.setcapArgv('/usr/sbin/setcap', v, '', {exists: false, copy: mine}),
+        ['pkexec', '/bin/sh', '-c', Update.KMS_ROOT_SH, 'sh', mine, v, '/usr/sbin/setcap']);
+    // None found: nothing to run, the menu says to install again.
+    assert.equal(Update.setcapArgv('/usr/sbin/setcap', v, '', {exists: false, copy: null}), null);
+    assert.equal(Update.setcapArgv('/usr/sbin/setcap', v, undefined, {exists: false}), null);
+    // Not one of root's places: root's step would refuse it.
+    assert.equal(Update.setcapArgv('/usr/sbin/setcap', '/tmp/luch-kms', '', {exists: false, copy: mine}), null);
+    // What luchd names wins; a file that is there gets setcap as before.
+    assert.deepEqual(Update.setcapArgv('/usr/sbin/setcap', v, mine, {exists: false, copy: null}),
+        ['pkexec', '/bin/sh', '-c', Update.KMS_ROOT_SH, 'sh', mine, v, '/usr/sbin/setcap']);
+    assert.deepEqual(Update.setcapArgv('/usr/sbin/setcap', mine, '', {exists: true, copy: null}),
+        ['pkexec', '/usr/sbin/setcap', 'cap_sys_admin+ep', mine]);
+    for (const p of Update.ROOT_KMS)
+        assert.ok(Update.KMS_ROOT_SH.includes(`case $2 in ${Update.ROOT_KMS.join('|')})`), p);
+    for (const lang of ['en', 'ru', 'uk'])
+        assert.match(Update.words(lang).setcapNoCopy, /install\.sh/, lang);
+    assert.match(Update.words('ru').setcapNoCopy, /Луч/);
+});
+
 test('the property and the methods are the ones luchd serves', () => {
     const ext = readFileSync(new URL('../luch@toxblh.github.io/extension.js', import.meta.url), 'utf8');
     const luchd = readFileSync(new URL('../../luchd/src/main.rs', import.meta.url), 'utf8');
