@@ -53,6 +53,8 @@ pub struct Model {
     pub receivers: Vec<Receiver>,
     /// The code luchd waits for, if any.
     pub pairing: Option<Pairing>,
+    /// How many digits a TV's code likely has, as luchd said (an Apple TV's or an LG's 4): the field's hint.
+    pub code_hints: HashMap<String, usize>,
     shows: HashMap<String, Show>,
     casts: HashMap<String, Casting>,
     pub volumes: HashMap<String, Volume>,
@@ -115,9 +117,20 @@ impl Model {
     pub fn apply(&mut self, event: Event, now: Instant) -> Vec<Command> {
         match event {
             Event::PairingChanged(id, step) => return self.pairing_changed(&id, step),
+            Event::CodeHint(id, hint) => match hint {
+                Some(n) => {
+                    self.code_hints.insert(id, n);
+                }
+                None => {
+                    self.code_hints.remove(&id);
+                }
+            },
             Event::Paired(id, answer) => return self.code_answered(&id, answer),
             Event::Connected(id, answer) => return self.connect_answered(&id, answer),
-            Event::Cast(id, answer) => return self.cast_answered(&id, answer),
+            Event::Cast(id, answer) => {
+                self.retry_answered(&[&id], &answer.as_ref().map(|_| ()).map_err(Clone::clone));
+                return self.cast_answered(&id, answer);
+            }
             Event::Presented(id, answer) => return self.presented(&id, answer),
             Event::Quiet(quiet) => self.quiet = Some(quiet),
             Event::Reported(answer) => self.reported(answer),
@@ -167,11 +180,19 @@ impl Model {
             Event::Mirrored(id, answer) => {
                 let asks = matches!(&answer, Err(why) if self.asks_for_pairing(&id, why));
                 if !asks {
+                    self.retry_answered(&[&id], &answer);
                     return self.mirrored(&id, answer, now);
                 }
             }
-            Event::GroupMirrored(ids, answer) => return self.group_mirrored(&ids, answer, now),
-            Event::Joined(id, answer) => self.joined(&id, answer),
+            Event::GroupMirrored(ids, answer) => {
+                let all: Vec<&str> = ids.iter().map(String::as_str).collect();
+                self.retry_answered(&all, &answer);
+                return self.group_mirrored(&ids, answer, now);
+            }
+            Event::Joined(id, answer) => {
+                self.retry_answered(&[&id], &answer);
+                self.joined(&id, answer)
+            }
             Event::Removed(id, answer) => self.removed(&id, answer),
             Event::Stats(id, stats) => self.stats(&id, stats, now),
             Event::Service(up) => self.service_changed(up),

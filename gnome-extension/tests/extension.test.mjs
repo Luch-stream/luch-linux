@@ -91,8 +91,8 @@ test('a PIN asked for by a Miracast sink goes to its own id, and its dialog hint
     assert.equal(pairingId('Living room TV asks for pairing: enter the code it shows (`luchctl pair miracast:5f1c`)'),
         'miracast:5f1c');
     assert.equal(pairingId('no such thing'), null);
-    assert.match(ext, /askCode\(name, state\.digits,/);
-    assert.match(ext, /digits === 8 \? '1234 5678'/);
+    assert.match(ext, /askCode\(name, state,/);
+    assert.match(ext, /hint_text: rule\.hint/);
 });
 
 test('one code dialog a receiver, closed when the pairing ends another way', () => {

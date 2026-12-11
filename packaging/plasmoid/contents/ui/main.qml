@@ -97,7 +97,8 @@ PlasmoidItem {
                 retry.restart()
                 return
             }
-            // The first show to a receiver: it shows a six-digit code, typed into the question below.
+            // The first show to a receiver: it shows a code (a Luch receiver's six digits, an AirPlay TV's as many as it
+            // makes, 4 on an Apple TV or an LG), typed into the question below.
             if (what !== "stop" && out.indexOf("asks for pairing") >= 0) {
                 const r = receivers.find(x => x.id === id)
                 pairing = { id: id, what: what, name: r ? r.name : id, err: pairing ? pairing.err : "" }
@@ -111,6 +112,18 @@ PlasmoidItem {
     }
     // Pairing asked by a receiver: {id, what, name, err}. A wrong code ends that pairing; showing again brings a new code.
     property var pairing: null
+    // How many digits the code of `id`'s TV may have: a Luch receiver's six; an AirPlay TV's as many as the TV makes it
+    // (4 to 8: luchd's airplay::CODE_DIGITS); a Miracast sink's PIN eight. Sent on Enter or Pair only, never by itself.
+    function codeRange(id) {
+        if (id && id.indexOf("airplay:") === 0) return [4, 8]
+        if (id && id.indexOf("miracast:") === 0) return [8, 8]
+        return [6, 6]
+    }
+    function codeOk(text) {
+        const n = text.replace(/[ -]/g, "")
+        const r = codeRange(pairing ? pairing.id : "")
+        return /^[0-9]+$/.test(n) && n.length >= r[0] && n.length <= r[1]
+    }
     property string notice: ""
     Timer { id: noticeTimer; interval: 15000; onTriggered: root.notice = "" }
     property bool pairBusy: false
@@ -222,9 +235,13 @@ PlasmoidItem {
                 }
                 PC3.Label {
                     Layout.fillWidth: true; horizontalAlignment: Text.AlignHCenter; wrapMode: Text.Wrap
-                    text: root.tr("The first time, the TV shows a six-digit code. Type it here; later shows need nothing.",
-                                  "В первый раз телевизор показывает шестизначный код. Введите его здесь, дальше ничего не понадобится.",
-                                  "Першого разу телевізор показує шестизначний код. Введіть його тут, далі нічого не знадобиться.")
+                    text: root.pairing && root.codeRange(root.pairing.id)[0] !== 6
+                          ? root.tr("The first time, the TV shows a code. Type the code on the TV here; later shows need nothing.",
+                                    "В первый раз телевизор показывает код. Введите здесь код с экрана ТВ, дальше ничего не понадобится.",
+                                    "Першого разу телевізор показує код. Введіть тут код з екрана ТБ, далі нічого не знадобиться.")
+                          : root.tr("The first time, the TV shows a six-digit code. Type it here; later shows need nothing.",
+                                    "В первый раз телевизор показывает шестизначный код. Введите его здесь, дальше ничего не понадобится.",
+                                    "Першого разу телевізор показує шестизначний код. Введіть його тут, далі нічого не знадобиться.")
                 }
                 PC3.TextField {
                     id: codeField
@@ -232,11 +249,13 @@ PlasmoidItem {
                     implicitWidth: Kirigami.Units.gridUnit * 8
                     horizontalAlignment: TextInput.AlignHCenter
                     font.pointSize: Kirigami.Theme.defaultFont.pointSize * 1.6
-                    placeholderText: "000 000"
+                    placeholderText: !root.pairing ? "000 000"
+                                     : root.pairing.id.indexOf("airplay:") === 0 ? root.tr("Code from the TV", "Код с экрана ТВ", "Код з екрана ТБ")
+                                     : root.pairing.id.indexOf("miracast:") === 0 ? "0000 0000" : "000 000"
                     inputMethodHints: Qt.ImhDigitsOnly
-                    validator: RegularExpressionValidator { regularExpression: /[0-9 ]{0,7}/ }
+                    validator: RegularExpressionValidator { regularExpression: /[0-9 -]{0,12}/ }
                     onVisibleChanged: if (visible) { text = ""; forceActiveFocus() }
-                    onAccepted: if (text.replace(/[^0-9]/g, "").length === 6) root.pair(text)
+                    onAccepted: if (root.codeOk(text)) root.pair(text)
                     Connections {   // a wrong code: the field empties for the new one
                         target: root
                         function onPairingChanged() { if (root.pairing && root.pairing.err !== "") codeField.text = "" }
@@ -250,7 +269,7 @@ PlasmoidItem {
                 }
                 PC3.Button {
                     Layout.fillWidth: true; highlighted: true; icon.name: "network-connect"
-                    enabled: !root.pairBusy && codeField.text.replace(/[^0-9]/g, "").length === 6
+                    enabled: !root.pairBusy && root.codeOk(codeField.text)
                     text: root.pairBusy ? root.tr("Pairing…", "Подключаем…", "Підключаю…") : root.tr("Pair", "Подключить", "Підключити")
                     onClicked: root.pair(codeField.text)
                 }

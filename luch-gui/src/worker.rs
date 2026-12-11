@@ -253,6 +253,7 @@ pub async fn serve(
             }
             Some(signal) = pairing.next() => {
                 if let Ok(a) = signal.args() {
+                    events.send(Event::CodeHint(a.id().to_string(), crate::pairing::hint(a.state())));
                     events.send(Event::PairingChanged(a.id().to_string(), Step::parse(a.state())));
                 }
             }

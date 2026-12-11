@@ -51,10 +51,15 @@ DLNA. `Devices` повідомляє вид і всі способи; опція
 DLNA чи Cast та AirPlay — один рядок, названий найкращим способом; `Mirror(id, "audio")` на ньому йде через AirPlay.
 AirPlay 2, де пристрій сполучається через HomeKit, інакше AirPlay 1 (RAOP): [airplay.md](airplay.md).
 
-Пристрій, який просить код (Apple TV показує 4 цифри) або власний пароль, відповідає на `Mirror` помилкою
+Пристрій, який просить код або власний пароль, відповідає на `Mirror` помилкою
 `AccessDenied` («... asks for pairing: type the code it shows (`luchctl pair <id>`)», «... asks for its AirPlay
-password: ...») і сигналом `PairChanged` (`step` `code` або `password`); `Pair(id, code)` з кодом чи паролем
-виконує сполучення, пара зберігається в `~/.config/luch/airplay.json`, і наступному `Mirror` нічого не треба. Пристрій, який
+password: ...») і сигналом `PairChanged` (`step` `code` або `password`, `way` `airplay`). Довжина коду — така, яку
+зробив ТБ: в AirPlay її ніде не сказано (код — пароль SRP); Apple TV і ТБ з AirPlay 2 від LG, Samsung, Sony, Vizio та
+Roku показують 4 цифри. Тому в `code` є `min_digits` 4 і `max_digits` 8, а `hint_digits` 4 — де відомо, що ТБ
+показує 4: підказка для поля, не обмеження; код надсилається лише за OK чи Enter, ніколи сам за набраною довжиною.
+`Pair(id, code)` бере цифри коду (пробіли й дефіси між ними відкидаються; менше 4, більше 8 чи не цифри —
+`InvalidArgs`, код ТБ і далі чекає) або пароль, як набрано; виконує сполучення, пара зберігається в
+`~/.config/luch/airplay.json`, і наступному `Mirror` нічого не треба. Пристрій, який
 не пускає цей комп’ютер (Mac, у якого «Дозволити AirPlay для» — «Поточний користувач»), пояснює це й називає
 параметр, який треба змінити; зайнятий — `Failed`.
 

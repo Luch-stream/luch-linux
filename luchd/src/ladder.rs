@@ -348,12 +348,14 @@ pub fn kms_crashed(why: &str) -> bool {
 
 /// Whether the portal path's capture failed at its start because of its encoding (`e`: play_capture's words): the
 /// FFmpeg encoder in `wire` (enc.rs' "encoder: " and "encode: "), GStreamer's software encoder (named `venc`), or
-/// vapostproc that feeds the GPU's encoders. Not the portal's stream gone or the compositor's formats.
+/// vapostproc that feeds the GPU's encoders, at its run or as the pipeline is built (its output that would not link
+/// to the encoder's caps, GlitchTip 149-193). Not the portal's stream gone or the compositor's formats.
 pub fn portal_refused(e: &str) -> bool {
     e.starts_with("encoder: ")
         || e.starts_with("encode: ")
         || e.contains(":venc:")
         || e.contains("GstVaPostProc:")
+        || e.contains("could not link vapostproc")
 }
 
 /// What the first frames of a rung came to.
@@ -909,6 +911,9 @@ mod tests {
              gst_x264_enc_init_encoder (): /GstPipeline:pipeline0/GstX264Enc:venc:\\nCannot initialize x264 encoder.\"))",
             "pipeline: Internal data stream error. (Some(\"../libs/gst/base/gstbasetransform.c: \
              /GstPipeline:pipeline0/GstVaPostProc:vapostproc0:\\nstreaming stopped, reason not-negotiated (-4)\"))",
+            // GlitchTip 149-193: vapostproc's output and the encoder's caps did not link as the pipeline was built.
+            "pipeline: could not link vapostproc7 to v, vapostproc7 can't handle caps video/x-raw(memory:DMABuf), \
+             format=(string)DMA_DRM, drm-format=(string){ NV12:0x0 }, width=(int)1920, height=(int)1080",
         ] {
             assert!(portal_refused(refused), "{refused}");
         }

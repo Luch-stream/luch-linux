@@ -229,18 +229,24 @@ impl Draw<'_> {
             let Some(pairing) = d.model.pairing.clone() else {
                 return;
             };
+            if d.view.code_step.as_ref() != Some(&pairing.step) {
+                d.view.code.clear();
+                d.view.code_step = Some(pairing.step.clone());
+            }
             // A direct connection's code comes from a TV not listed yet.
             let name = match &d.model.direct {
                 Some(direct) if pairing.then == After::Nothing => direct.name.clone(),
                 _ => d.name_of(&pairing.id),
             };
             let name = [("name", name.as_str())];
+            let password = pairing.step == Step::Password;
+            let heading = if password {
+                d.texts.t("password-title")
+            } else {
+                d.texts.t("pair-title")
+            };
             let title = ui
-                .label(
-                    RichText::new(d.texts.t("pair-title"))
-                        .family(bold())
-                        .size(17.0),
-                )
+                .label(RichText::new(heading).family(bold()).size(17.0))
                 .id;
             if pairing.failed {
                 ui.label(d.texts.tf("pair-failed", &name));
@@ -254,17 +260,28 @@ impl Draw<'_> {
             } else if pairing.step == Step::Idle {
                 ui.label(d.texts.t("connecting"));
                 ui.vertical_centered(|ui| ui.spinner());
+            } else if password {
+                ui.label(d.texts.tf("pair-password", &name));
+                if let Some(why) = &pairing.error {
+                    ui.label(RichText::new(d.texts.t("password-wrong")).color(d.p.danger));
+                    d.reason(ui, Some(why));
+                }
+                d.password(ui, title, pairing.checking);
             } else {
                 match &pairing.error {
                     Some(why) => {
                         ui.label(RichText::new(d.texts.tf("pair-wrong", &name)).color(d.p.danger));
                         d.reason(ui, Some(why));
                     }
-                    None => {
+                    // A Luch receiver's six digits; another TV's code is as long as it makes it.
+                    None if crate::pairing::code_digits(&pairing.id) == (6..=6) => {
                         ui.label(d.texts.tf("pair-text", &name));
                     }
+                    None => {
+                        ui.label(d.texts.tf("pair-text-tv", &name));
+                    }
                 }
-                d.code(ui, title, pairing.checking);
+                d.code(ui, title, &pairing.id, pairing.checking);
             }
             if widgets::wide(ui, &d.texts.t("cancel")).clicked() {
                 d.model.cancel_pairing();
@@ -283,9 +300,44 @@ impl Draw<'_> {
         }
     }
 
-    /// The field for the six digits and the button that sends them.
-    fn code(&mut self, ui: &mut Ui, title: egui::Id, checking: bool) {
-        let hint = self.texts.t("code");
+    /// The field for an AirPlay device's password, hidden, and the button that sends it as typed.
+    fn password(&mut self, ui: &mut Ui, title: egui::Id, checking: bool) {
+        let field = ui
+            .add(
+                egui::TextEdit::singleline(&mut self.view.code)
+                    .password(true)
+                    .hint_text(self.texts.t("password"))
+                    .margin(Margin::symmetric(8, 10))
+                    .desired_width(f32::INFINITY),
+            )
+            .labelled_by(title);
+        let ready = !self.view.code.is_empty() && !checking;
+        let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let text = self
+            .texts
+            .t(if checking { "connecting" } else { "connect" });
+        let clicked = ui
+            .add_enabled_ui(ready, |ui| widgets::primary(ui, &self.p, &text).clicked())
+            .inner;
+        if ready && (clicked || enter) {
+            self.out.extend(self.model.send_code(&self.view.code));
+            self.view.code.clear();
+        }
+    }
+
+    /// The field for the code's digits (as many as `id`'s TV shows: pairing::code_digits) and the button that sends
+    /// them.
+    fn code(&mut self, ui: &mut Ui, title: egui::Id, id: &str, checking: bool) {
+        let digits = crate::pairing::code_digits(id);
+        // A Luch receiver's six digits are "Code"; another TV's code is hinted at where its length is known (an Apple
+        // TV's or an LG's 4), else "Code from the TV". Never sent by itself at some length: Connect or Enter only.
+        let hint = match self.model.code_hints.get(id) {
+            _ if digits == (6..=6) => self.texts.t("code"),
+            Some(n) => self
+                .texts
+                .tf("code-digits", &[("n", n.to_string().as_str())]),
+            None => self.texts.t("code-tv"),
+        };
         let field = ui
             .add(
                 egui::TextEdit::singleline(&mut self.view.code)
@@ -296,10 +348,10 @@ impl Draw<'_> {
                     .desired_width(f32::INFINITY),
             )
             .labelled_by(title);
-        // The digits of what was typed or pasted ("123 456"), six of them at most.
+        // The digits of what was typed or pasted ("123 456"); one too many is kept to say no to, not cut to fit.
         self.view.code.retain(|c| c.is_ascii_digit());
-        self.view.code.truncate(6);
-        let ready = self.view.code.len() == 6 && !checking;
+        self.view.code.truncate(digits.end() + 1);
+        let ready = digits.contains(&self.view.code.len()) && !checking;
         let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         let text = if checking {
             self.texts.t("connecting")

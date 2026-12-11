@@ -37,8 +37,10 @@ pub struct View {
     pub open: BTreeSet<String>,
     /// The open cards that show their seldom needed settings too.
     pub more: BTreeSet<String>,
-    /// The digits typed into the pairing dialog.
+    /// The digits typed into the pairing dialog (or an AirPlay device's password).
     pub code: String,
+    /// The step `code` was typed for: a code typed before the device asked for its password is not kept into it.
+    pub code_step: Option<crate::pairing::Step>,
     /// The receiver whose position slider is held, and where.
     pub seek: Option<(String, f64)>,
     /// The receiver a link is being typed for, and the link.

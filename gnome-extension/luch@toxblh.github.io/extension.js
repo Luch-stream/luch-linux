@@ -17,6 +17,7 @@ import VirtualCursor from './cursor.js';
 import QuietAsker from './quiet.js';
 import Reporter from './report.js';
 import {plainProblem} from './plain.js';
+import {codeRule, cleanCode, codeProblem} from './code.js';
 import * as Group from './group.js';
 import {chooseGroup} from './groupDialog.js';
 import * as Receive from './receive.js';
@@ -145,6 +146,10 @@ const T = LANG === 'ru' ? {
     allowOnTv: name => `${name}: нажмите на ТВ «Разрешить»`,
     codeTitle: name => `Код с экрана ${name}`,
     codeHint: 'Введите цифры, которые сейчас показывает ТВ. Это нужно только в первый раз.',
+    codeDigits: n => `Цифр: ${n}`,
+    codeFromTv: 'Код с экрана ТВ',
+    codeRange: (a, b) => `Нужно от ${a} до ${b} цифр`,
+    codeOnlyDigits: 'Только цифры',
     pair: 'Подключить',
     cancel: 'Отмена',
     paired: name => `${name}: подключено, код больше не понадобится`,
@@ -241,6 +246,10 @@ const T = LANG === 'ru' ? {
     allowOnTv: name => `${name}: натисніть на ТБ «Дозволити»`,
     codeTitle: name => `Код з екрана ${name}`,
     codeHint: 'Введіть цифри, які зараз показує ТБ. Це потрібно лише першого разу.',
+    codeDigits: n => `Цифр: ${n}`,
+    codeFromTv: 'Код з екрана ТБ',
+    codeRange: (a, b) => `Потрібно від ${a} до ${b} цифр`,
+    codeOnlyDigits: 'Лише цифри',
     pair: 'Підключити',
     cancel: 'Скасувати',
     paired: name => `${name}: підключено, код більше не знадобиться`,
@@ -337,6 +346,10 @@ const T = LANG === 'ru' ? {
     allowOnTv: name => `${name}: press Allow on the TV`,
     codeTitle: name => `The code on ${name}`,
     codeHint: 'Type the digits the TV shows now. This is needed only the first time.',
+    codeDigits: n => `${n} digits`,
+    codeFromTv: 'Code from the TV',
+    codeRange: (a, b) => `${a} to ${b} digits`,
+    codeOnlyDigits: 'Digits only',
     pair: 'Connect',
     cancel: 'Cancel',
     paired: name => `${name}: connected, no code next time`,
@@ -456,16 +469,23 @@ function pairingId(text) {
     return /`luchctl pair ([^`]+)`/.exec(text)?.[1] ?? null;
 }
 
-// The code from the TV, typed in a small dialog; null when cancelled. `opened` gets the way to close it from outside
-// (the pairing ended elsewhere: luchctl, another front-end, the TV), which answers null.
-function askCode(name, digits = 6, opened = () => {}) {
+// The code from the TV, typed in a small dialog: its digits, or null when cancelled. As many digits as the pairing
+// state says (code.js: a Luch receiver's 6, a Miracast PIN's 8, an AirPlay TV's 4 to 8), sent on Connect or Enter
+// only, never by itself at some length. `opened` gets the way to close it from outside (the pairing ended elsewhere:
+// luchctl, another front-end, the TV), which answers null.
+function askCode(name, state, opened = () => {}) {
+    const rule = codeRule(state, T);
     const dialog = new ModalDialog.ModalDialog({destroyOnClose: true});
     const box = new St.BoxLayout({vertical: true, style: 'spacing: 12px; min-width: 320px;'});
     box.add_child(new St.Label({text: T.codeTitle(name), style: 'font-weight: bold; font-size: 1.2em;'}));
     box.add_child(new St.Label({text: T.codeHint}));
-    const entry = new St.Entry({can_focus: true, hint_text: digits === 8 ? '1234 5678' : '123 456', style: 'font-size: 1.6em;'});
+    const entry = new St.Entry({can_focus: true, hint_text: rule.hint, style: 'font-size: 1.6em;'});
     box.add_child(entry);
+    // Why what was typed cannot be sent, under the field until it is put right.
+    const problem = new St.Label({text: '', visible: false, style: 'color: #e01b24;'});
+    box.add_child(problem);
     dialog.contentLayout.add_child(box);
+    entry.clutter_text.connect('text-changed', () => problem.hide());
     return new Promise(resolve => {
         let answered = false;
         const done = value => {
@@ -475,11 +495,21 @@ function askCode(name, digits = 6, opened = () => {}) {
             dialog.close();
             resolve(value);
         };
-        entry.clutter_text.connect('activate', () => done(entry.get_text()));
+        // A code that cannot be the TV's (too short, too long, not digits) stays in the field to be put right.
+        const send = () => {
+            const code = cleanCode(entry.get_text(), rule);
+            if (code !== null) {
+                done(code);
+                return;
+            }
+            problem.text = codeProblem(entry.get_text(), rule, T);
+            problem.show();
+        };
+        entry.clutter_text.connect('activate', send);
         dialog.connect('closed', () => done(null));
         dialog.setButtons([
             {label: T.cancel, action: () => done(null), key: Clutter.KEY_Escape},
-            {label: T.pair, action: () => done(entry.get_text()), default: true},
+            {label: T.pair, action: send, default: true},
         ]);
         dialog.open();
         global.stage.set_key_focus(entry);
@@ -958,7 +988,7 @@ class LuchToggle extends QuickMenuToggle {
                 return;
             let code;
             try {
-                code = await askCode(name, state.digits, close => {
+                code = await askCode(name, state, close => {
                     this._codeDialogs.set(id, close);
                     this._onTrayChanged(this._trayState(this._mirroring));
                 });
