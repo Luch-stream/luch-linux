@@ -895,3 +895,21 @@ fn a_file_manager_installed_after_the_upgrade_gets_no_menu_by_itself_until_it_is
     assert!(b.user("kio/servicemenus/luch-show.desktop").exists());
     assert!(restore_menus(&b.env).is_empty());
 }
+
+/// A desktop's program that is being written at that moment (a package manager updating it; in these tests, another
+/// thread's fork holding a fake script still open for writing) cannot be started for a moment ("Text file busy"):
+/// it is tried again, not taken for a program that is not there (which made Plasma's widget be copied by hand).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_program_busy_being_written_is_tried_again() {
+    let b = Box_::new();
+    let tool = b.root.join("bin/busy-tool");
+    script(&tool, "exit 0");
+    let open = fs::OpenOptions::new().write(true).open(&tool).unwrap();
+    let held = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        drop(open);
+    });
+    assert!(b.env.ran("busy-tool", &[]));
+    held.join().unwrap();
+}

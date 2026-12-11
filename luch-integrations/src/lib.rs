@@ -162,19 +162,30 @@ impl Env {
     }
 
     /// Runs a program of the desktop with this environment's folders; None when it is not there or does not start.
+    /// A program being written at that moment (a package manager updating it) is "Text file busy" for a moment: it
+    /// is tried again for up to a second before it counts as not starting.
     fn run(&self, name: &str, args: &[&str]) -> Option<Output> {
         let tool = self.tool(name)?;
-        Command::new(tool)
-            .args(args)
-            .env("HOME", &self.home)
-            .env("XDG_DATA_HOME", &self.data_home)
-            .env("XDG_CONFIG_HOME", &self.config_home)
-            // Their words are read here: `Enabled: Yes`, not a translation.
-            .env("LC_ALL", "C")
-            .env_remove("LANGUAGE")
-            .stdin(std::process::Stdio::null())
-            .output()
-            .ok()
+        let mut tries = 0;
+        loop {
+            let r = Command::new(&tool)
+                .args(args)
+                .env("HOME", &self.home)
+                .env("XDG_DATA_HOME", &self.data_home)
+                .env("XDG_CONFIG_HOME", &self.config_home)
+                // Their words are read here: `Enabled: Yes`, not a translation.
+                .env("LC_ALL", "C")
+                .env_remove("LANGUAGE")
+                .stdin(std::process::Stdio::null())
+                .output();
+            match r {
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 20 => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                r => return r.ok(),
+            }
+        }
     }
 
     /// Runs it and says whether it succeeded.
