@@ -87,6 +87,19 @@ pub fn password_refused(message: &str) -> Option<&str> {
     Some(message[..end].trim())
 }
 
+/// Failures said in luchd's own words, the step in them: a wrong code, the lockout, and what the person can do
+/// something about (what to allow on the TV, its paired devices, a busy TV), which "try again" would hide.
+const KEEP_THEIR_WORDS: &[&str] = &[
+    "code or password is wrong",
+    "refuses new tries",
+    "Anyone on the Same Network",
+    "lets only the people of its Apple Home",
+    "asks for a code first",
+    "does not take the fixed code",
+    "cannot take more paired devices",
+    "busy playing for another device",
+];
+
 /// An AirPlay TV's pairing that failed at a step of HomeKit's pair-setup or pair-verify, as luchd's words name it
 /// ("… (M6)"): the words for it (`pair-step-*` in lang/, with `$step`) and the step. None for any other failure, and
 /// for the two said as before: a wrong code (pair-wrong, the step in luchd's words under it) and the lockout.
@@ -96,7 +109,7 @@ pub fn failed_step(reason: &str) -> Option<(&'static str, String)> {
         .into_iter()
         .filter_map(|s| reason.rfind(&format!("({s})")).map(|at| (at, s)))
         .max_by_key(|(at, _)| *at)?;
-    if reason.contains("code or password is wrong") || reason.contains("refuses new tries") {
+    if KEEP_THEIR_WORDS.iter().any(|w| reason.contains(w)) {
         return None;
     }
     let key = if step == "pin-start" && reason.contains("did not show a code") {
@@ -160,6 +173,18 @@ mod tests {
             None
         );
         assert_eq!(failed_step("wrong code"), None);
+        assert_eq!(
+            failed_step("LG TV: it refused this computer: ... \"Anyone on the Same Network\" ... (pin-start)"),
+            None
+        );
+        assert_eq!(
+            failed_step("LG TV: it cannot take more paired devices (M2)"),
+            None
+        );
+        assert_eq!(
+            failed_step("LG TV: it is busy playing for another device (M2)"),
+            None
+        );
         assert_eq!(
             failed_step("LG (M2): it answered /pair-setup with 500 (M6)"),
             Some(("pair-step-other", "M6".into()))

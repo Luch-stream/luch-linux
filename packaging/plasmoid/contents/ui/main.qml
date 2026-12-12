@@ -175,8 +175,12 @@ PlasmoidItem {
             const at = step ? " (" + step + ")" : ""
             // Only a wrong code is "the code did not fit"; another step's failure without words of its own is luchd's.
             const wrong = why.indexOf("code or password is wrong") >= 0 || !step
+            // What the person can do something about stays in luchd's words (what to allow, its paired devices).
+            const own = ["Anyone on the Same Network", "lets only the people of its Apple Home", "asks for a code first",
+                         "does not take the fixed code", "cannot take more paired devices", "busy playing for another device"]
+                .some(w => why.indexOf(w) >= 0)
             pairing = { id: p.id, what: p.what, name: p.name,
-                        err: wait ? why : stepWords(why) || (!wrong ? why : null) || tr("The code did not fit" + at + ". The TV shows a new one: type that.", "Код не подошёл" + at + ". На ТВ теперь новый — введите его.", "Код не підійшов" + at + ". На ТБ тепер новий — введіть його.") }
+                        err: wait || own ? why : stepWords(why) || (!wrong ? why : null) || tr("The code did not fit" + at + ". The TV shows a new one: type that.", "Код не подошёл" + at + ". На ТВ теперь новый — введите его.", "Код не підійшов" + at + ". На ТБ тепер новий — введіть його.") }
             if (!wait) act(p.id, p.what)
         })
     }
