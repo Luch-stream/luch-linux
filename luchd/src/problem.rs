@@ -459,8 +459,8 @@ async fn ask_paired(l: &crate::Luch, r: &Receiver) -> (Option<Value>, Result<Str
     hello["want"] = json!(["reports"]);
     let mut welcome = None;
     let asked = timeout(WAIT, async {
-        let addr = crate::at(&r.address, r.tls_port).map_err(|e| e.to_string())?;
-        let stream = crate::connect_from(addr, Some(&r.ifname), crate::HANDSHAKE_TIMEOUT)
+        let (mut r, port) = (r.clone(), r.tls_port);
+        let stream = crate::reach_receiver(&mut r, port)
             .await
             .map_err(|e| e.to_string())?;
         let mut o = crate::open_channel(stream, &hello, Some(me), Some(pin))

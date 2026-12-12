@@ -7,8 +7,8 @@ use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6};
 
 /// Names that are never a LAN with a TV on it: VPNs and other tunnels, cellular links (Android's `rmnet`, `ccmni`, its
 /// 464xlat `v4-`), the bridges of containers and virtual machines, and Apple's peer-to-peer Wi-Fi. One list on every
-/// platform (PROTOCOL.md 1b; luch-parity spec/sweep.json `not_a_lan`).
-pub const NOT_A_LAN: [&str; 36] = [
+/// platform (PROTOCOL.md 1b; luch-parity spec/sweep.json `not_a_lan`), Kubernetes', LXD's and Incus' bridges too.
+pub const NOT_A_LAN: [&str; 45] = [
     "tun",
     "tap",
     "wg",
@@ -45,6 +45,15 @@ pub const NOT_A_LAN: [&str; 36] = [
     "dummy",
     "sit",
     "ip6tnl",
+    "cni",
+    "flannel",
+    "cali",
+    "cilium",
+    "kube-",
+    "vxlan",
+    "weave",
+    "lxdbr",
+    "incusbr",
 ];
 
 /// Apple's peer-to-peer Wi-Fi (AWDL and its low-latency link): not a LAN, but a service mDNS found on it is reached
@@ -270,6 +279,160 @@ pub fn pick(found: &[(&str, &str)]) -> Option<String> {
     Some(h.text())
 }
 
+/// Whether `ip` is in `net`/`prefix` (the same family).
+fn within(ip: IpAddr, net: IpAddr, prefix: u8) -> bool {
+    match (ip, net) {
+        (IpAddr::V4(a), IpAddr::V4(n)) => {
+            let p = u32::from(prefix.min(32));
+            let mask = if p == 0 { 0 } else { u32::MAX << (32 - p) };
+            u32::from(a) & mask == u32::from(n) & mask
+        }
+        (IpAddr::V6(a), IpAddr::V6(n)) => {
+            let p = u32::from(prefix.min(128));
+            let mask = if p == 0 { 0 } else { u128::MAX << (128 - p) };
+            u128::from(a) & mask == u128::from(n) & mask
+        }
+        _ => false,
+    }
+}
+
+/// Every one of a receiver's addresses worth trying, in the order a sender tries them (PROTOCOL.md 2,
+/// spec/addresses.json `order`), of all that mDNS resolved (`found`: each with the interface it came on, in the order
+/// they came) and this device's own addresses (`own`: interface, address, prefix): IPv4 on a subnet of one of its LAN
+/// interfaces first; then other IPv4 outside 169.254/16; then global or unique-local IPv6; then IPv6 link-local with
+/// the zone of the interface it was heard on; IPv4 link-local last. Left out: what was heard on an interface that is
+/// not a LAN (Apple's peer-to-peer Wi-Fi for its link-local IPv6 alone, after a LAN's of the same rank), an address
+/// whose most specific own subnet is a container's or VM's bridge here (it would go into that bridge), the same one
+/// twice. `pick` is its first with no `own`.
+pub fn order(found: &[(&str, &str)], own: &[(&str, IpAddr, u8)]) -> Vec<String> {
+    let mut out: Vec<((u8, bool, usize), String)> = Vec::new();
+    for (at, (address, iface)) in found.iter().enumerate() {
+        let Some(mut h) = Host::parse(address) else {
+            continue;
+        };
+        let p2p = peer_to_peer(iface);
+        if p2p {
+            if !(h.ip.is_ipv6() && is_link_local(h.ip)) {
+                continue;
+            }
+        } else if not_a_lan(iface) {
+            continue;
+        }
+        let mut on_lan = false;
+        if !is_link_local(h.ip) {
+            // The most specific; of two as specific, the first (as runner/addresses.py takes it).
+            let holding = own
+                .iter()
+                .filter(|(_, net, prefix)| within(h.ip, *net, *prefix))
+                .fold(None::<&(&str, IpAddr, u8)>, |best, o| match best {
+                    Some(b) if b.2 >= o.2 => Some(b),
+                    _ => Some(o),
+                });
+            if let Some((i, _, _)) = holding {
+                if not_a_lan(i) && !peer_to_peer(i) {
+                    continue;
+                }
+                on_lan = true;
+            }
+        }
+        let rank = match (h.ip.is_ipv4(), is_link_local(h.ip)) {
+            (true, false) if on_lan => 0,
+            (true, false) => 1,
+            (false, false) => 2,
+            (false, true) => 3,
+            (true, true) => 4,
+        };
+        if h.ip.is_ipv6() && is_link_local(h.ip) {
+            if !iface.is_empty() {
+                h.zone = iface.to_string();
+            }
+        } else {
+            h.zone.clear();
+        }
+        let text = h.text();
+        if out.iter().any(|(_, t)| *t == text) {
+            continue;
+        }
+        out.push(((rank, p2p, at), text));
+    }
+    out.sort_by_key(|(k, _)| *k);
+    out.into_iter().map(|(_, t)| t).collect()
+}
+
+/// One of a receiver's own interfaces, for `announce`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Iface {
+    pub name: String,
+    pub addrs: Vec<IpAddr>,
+    pub up: bool,
+    pub loopback: bool,
+    /// It has the default route (of either family).
+    pub default_route: bool,
+}
+
+/// The families a receiver's control ports take.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Listens {
+    Both,
+    V4,
+    V6,
+}
+
+impl Listens {
+    fn takes(self, ip: IpAddr) -> bool {
+        match self {
+            Listens::Both => true,
+            Listens::V4 => ip.is_ipv4(),
+            Listens::V6 => ip.is_ipv6(),
+        }
+    }
+}
+
+/// Which of its own addresses a receiver announces in mDNS, and on which interface (PROTOCOL.md 2,
+/// spec/addresses.json `announce`): only of a family it listens on; on interfaces up, not loopback and not in
+/// `NOT_A_LAN` (Apple's peer-to-peer Wi-Fi with its IPv6 link-local address alone, last), the one with the default
+/// route first; every interface up when none of those has one (a VPN that is the only network). `only`, an interface
+/// a person chose: that one alone when it is up with an address.
+pub fn announce(ifaces: &[Iface], listens: Listens, only: Option<&str>) -> Vec<(String, IpAddr)> {
+    let usable = |ip: &IpAddr| {
+        listens.takes(*ip)
+            && !ip.is_loopback()
+            && !ip.is_unspecified()
+            && !ip.is_multicast()
+            && !matches!(ip, IpAddr::V6(a) if a.to_ipv4_mapped().is_some())
+    };
+    let of = |i: &Iface, p2p: bool| -> Vec<(String, IpAddr)> {
+        i.addrs
+            .iter()
+            .filter(|a| usable(a) && (!p2p || (a.is_ipv6() && is_link_local(**a))))
+            .map(|a| (i.name.clone(), *a))
+            .collect()
+    };
+    let up: Vec<&Iface> = ifaces.iter().filter(|i| i.up && !i.loopback).collect();
+    if let Some(name) = only.filter(|n| !n.is_empty()) {
+        if let Some(i) = up.iter().find(|i| i.name == name) {
+            let a = of(i, false);
+            if !a.is_empty() {
+                return a;
+            }
+        }
+    }
+    let mut first: Vec<&&Iface> = up.iter().filter(|i| !not_a_lan(&i.name)).collect();
+    first.sort_by_key(|i| !i.default_route);
+    let mut out: Vec<(String, IpAddr)> = first.iter().flat_map(|i| of(i, false)).collect();
+    if out.is_empty() {
+        let mut all: Vec<&&Iface> = up.iter().filter(|i| !peer_to_peer(&i.name)).collect();
+        all.sort_by_key(|i| !i.default_route);
+        out = all.iter().flat_map(|i| of(i, false)).collect();
+    }
+    out.extend(
+        up.iter()
+            .filter(|i| peer_to_peer(&i.name))
+            .flat_map(|i| of(i, true)),
+    );
+    out
+}
+
 /// What limits and bans count a peer by (PROTOCOL.md 2, 3a, 4n): IPv4 and link-local IPv6 by the address, any other
 /// IPv6 address by its /64, which one device has whole and takes temporary addresses in.
 pub fn peer_key(ip: IpAddr) -> String {
@@ -465,7 +628,123 @@ mod tests {
             );
             rows += 1;
         }
-        assert_eq!(rows, 32);
+        for r in spec["order"].as_array().unwrap() {
+            let found: Vec<(&str, &str)> = r["found"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|f| (f["addr"].as_str().unwrap(), f["iface"].as_str().unwrap()))
+                .collect();
+            let own: Vec<(&str, IpAddr, u8)> = r["own"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|o| {
+                    let (a, p) = cidr(o["addr"].as_str().unwrap());
+                    (o["iface"].as_str().unwrap(), a, p)
+                })
+                .collect();
+            assert_eq!(
+                serde_json::json!(order(&found, &own)),
+                r["want"],
+                "order/{}",
+                r["id"]
+            );
+            rows += 1;
+        }
+        for r in spec["announce"].as_array().unwrap() {
+            let ifaces: Vec<Iface> = r["ifaces"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|i| Iface {
+                    name: i["name"].as_str().unwrap().into(),
+                    addrs: i["addrs"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|a| cidr(a.as_str().unwrap()).0)
+                        .collect(),
+                    up: i["up"].as_bool().unwrap(),
+                    loopback: i["loopback"].as_bool().unwrap(),
+                    default_route: i["default_route"].as_bool().unwrap(),
+                })
+                .collect();
+            let listens = match r["listens"].as_str().unwrap() {
+                "both" => Listens::Both,
+                "ipv4" => Listens::V4,
+                _ => Listens::V6,
+            };
+            let got: Vec<serde_json::Value> = announce(&ifaces, listens, r["only"].as_str())
+                .into_iter()
+                .map(|(i, a)| serde_json::json!({"iface": i, "addr": a.to_string()}))
+                .collect();
+            assert_eq!(serde_json::json!(got), r["want"], "announce/{}", r["id"]);
+            rows += 1;
+        }
+        assert_eq!(rows, 56);
+    }
+
+    fn cidr(s: &str) -> (IpAddr, u8) {
+        let (a, p) = s.split_once('/').unwrap();
+        (ip(a), p.parse().unwrap())
+    }
+
+    /// Two own subnets as specific holding the address: the first decides, as the reference takes it.
+    #[test]
+    fn of_two_own_subnets_as_specific_the_first_decides() {
+        let lan_first = [
+            ("eth0", ip("10.1.0.5"), 16),
+            ("docker0", ip("10.1.0.1"), 16),
+        ];
+        assert_eq!(order(&[("10.1.0.7", "eth0")], &lan_first), ["10.1.0.7"]);
+        let bridge_first = [
+            ("docker0", ip("10.1.0.1"), 16),
+            ("eth0", ip("10.1.0.5"), 16),
+        ];
+        assert!(order(&[("10.1.0.7", "eth0")], &bridge_first).is_empty());
+    }
+
+    /// pick is order with no own addresses: its first.
+    #[test]
+    fn pick_is_the_first_of_order() {
+        let spec: serde_json::Value =
+            serde_json::from_str(include_str!("addresses_cases.json")).unwrap();
+        for r in spec["pick"].as_array().unwrap() {
+            let found: Vec<(&str, &str)> = r["found"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|f| (f["addr"].as_str().unwrap(), f["iface"].as_str().unwrap()))
+                .collect();
+            assert_eq!(
+                order(&found, &[]).first().cloned(),
+                pick(&found),
+                "{}",
+                r["id"]
+            );
+        }
+    }
+
+    /// The names of luch-parity's spec/sweep.json `not_a_lan`, every one.
+    #[test]
+    fn the_names_that_are_never_a_lan_are_the_specs() {
+        for n in [
+            "cni0",
+            "flannel.1",
+            "cali12ab",
+            "cilium_host",
+            "kube-bridge",
+            "vxlan.calico",
+            "weave",
+            "lxdbr0",
+            "incusbr0",
+        ] {
+            assert!(not_a_lan(n), "{n}");
+        }
+        for n in ["eth0", "wlan0", "br0", "enp3s0", "wlp2s0"] {
+            assert!(!not_a_lan(n), "{n}");
+        }
     }
 
     /// What the Python rule (luch-parity runner/addresses.py) takes too: a zone not escaped, an empty one, a port

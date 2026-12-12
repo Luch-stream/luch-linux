@@ -112,39 +112,172 @@ pub fn txt_of(model: &str, id: &str, name: &str, decoders: &[&str], tls_port: u1
 }
 
 #[cfg(feature = "desktop")]
-/// Avahi publishes on the LAN interfaces only (tunnels carry no multicast), as section 2 wants.
-async fn announce(
-    name: &str,
-    port: u16,
+/// Avahi's interface index and protocol for each interface of `on` (-1 for both families, 0 IPv4, 1 IPv6). Nothing
+/// to name (no address read, or no interface of the plan found by its name): every interface, in the families it
+/// listens on (`both`), as before.
+fn avahi_targets(
+    on: &[(String, bool, bool)],
     both: bool,
-    txt: Vec<String>,
-) -> zbus::Result<(Connection, OwnedObjectPath)> {
-    let sys = Connection::system().await?;
-    let group: OwnedObjectPath = sys
-        .call_method(Some(AVAHI), "/", Some(AVAHI_SERVER), "EntryGroupNew", &())
-        .await?
-        .body()
-        .deserialize()?;
-    let txt: Vec<Vec<u8>> = txt.into_iter().map(String::into_bytes).collect();
-    let eg = Some("org.freedesktop.Avahi.EntryGroup");
-    // Both families (AVAHI_PROTO_UNSPEC): its A and AAAA records, over mDNS on IPv4 and IPv6 (PROTOCOL.md 2); IPv4
-    // alone (AVAHI_PROTO_INET) when it listens on one IPv4 address only.
-    let args = (
-        -1i32,
-        if both { -1i32 } else { 0i32 },
-        0u32,
-        format!("{name} \u{b7} Luch"),
-        luch_proto::RECEIVER_TYPE,
-        "",
-        "",
-        port,
-        txt,
-    );
-    sys.call_method(Some(AVAHI), &group, eg, "AddService", &args)
-        .await?;
-    sys.call_method(Some(AVAHI), &group, eg, "Commit", &())
-        .await?;
-    Ok((sys, group))
+    index: impl Fn(&str) -> u32,
+) -> Vec<(i32, i32)> {
+    let named: Vec<(i32, i32)> = on
+        .iter()
+        .filter_map(|(n, v4, v6)| {
+            let i = index(n);
+            (i != 0).then_some((
+                i as i32,
+                match (v4, v6) {
+                    (true, true) => -1,
+                    (true, false) => 0,
+                    _ => 1,
+                },
+            ))
+        })
+        .collect();
+    if named.is_empty() {
+        return vec![(-1, if both { -1 } else { 0 })];
+    }
+    named
+}
+
+#[cfg(feature = "desktop")]
+/// An interface's index and Avahi's protocol on it (`avahi_targets`).
+type Target = (i32, i32);
+
+#[cfg(feature = "desktop")]
+/// What changes between two sets of targets: those to withdraw, then those to add (in that order, so that the
+/// every-interface registration never meets a named one of the same service).
+fn target_changes(was: &[Target], now: &[Target]) -> (Vec<Target>, Vec<Target>) {
+    (
+        was.iter().filter(|t| !now.contains(t)).copied().collect(),
+        now.iter().filter(|t| !was.contains(t)).copied().collect(),
+    )
+}
+
+#[cfg(feature = "desktop")]
+/// The service in Avahi (PROTOCOL.md 2): one entry group per interface it is registered on, so that a change on one
+/// interface (a cable pulled, Wi-Fi joined, an address no longer tentative) withdraws nothing on the others.
+struct Avahi {
+    sys: Connection,
+    groups: Vec<((i32, i32), OwnedObjectPath)>,
+    name: String,
+    port: u16,
+    txt: Vec<Vec<u8>>,
+}
+
+#[cfg(feature = "desktop")]
+impl Avahi {
+    async fn new(name: &str, port: u16, txt: &[String]) -> zbus::Result<Self> {
+        Ok(Self {
+            sys: Connection::system().await?,
+            groups: Vec::new(),
+            name: format!("{name} \u{b7} Luch"),
+            port,
+            txt: txt.iter().map(|t| t.clone().into_bytes()).collect(),
+        })
+    }
+
+    /// Registered on `now` alone: the groups of targets gone freed first, then one made for each new target.
+    async fn sync(&mut self, now: &[(i32, i32)]) -> zbus::Result<()> {
+        let was: Vec<(i32, i32)> = self.groups.iter().map(|g| g.0).collect();
+        let (gone, new) = target_changes(&was, now);
+        let eg = Some("org.freedesktop.Avahi.EntryGroup");
+        for t in gone {
+            if let Some(i) = self.groups.iter().position(|g| g.0 == t) {
+                let (_, path) = self.groups.remove(i);
+                let _ = self
+                    .sys
+                    .call_method(Some(AVAHI), &path, eg, "Free", &())
+                    .await;
+            }
+        }
+        for (iface, proto) in new {
+            let group: OwnedObjectPath = self
+                .sys
+                .call_method(Some(AVAHI), "/", Some(AVAHI_SERVER), "EntryGroupNew", &())
+                .await?
+                .body()
+                .deserialize()?;
+            let args = (
+                iface,
+                proto,
+                0u32,
+                self.name.as_str(),
+                luch_proto::RECEIVER_TYPE,
+                "",
+                "",
+                self.port,
+                self.txt.clone(),
+            );
+            let added = async {
+                self.sys
+                    .call_method(Some(AVAHI), &group, eg, "AddService", &args)
+                    .await?;
+                self.sys
+                    .call_method(Some(AVAHI), &group, eg, "Commit", &())
+                    .await
+            }
+            .await;
+            match added {
+                Ok(_) => self.groups.push(((iface, proto), group)),
+                Err(e) => {
+                    let _ = self
+                        .sys
+                        .call_method(Some(AVAHI), &group, eg, "Free", &())
+                        .await;
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "desktop")]
+fn index_of(n: &str) -> u32 {
+    std::ffi::CString::new(n)
+        // SAFETY: a plain lookup by a valid C string.
+        .map(|c| unsafe { libc::if_nametoindex(c.as_ptr()) })
+        .unwrap_or(0)
+}
+
+#[cfg(feature = "desktop")]
+/// Announces the receiver and keeps it on the interfaces of now: Wi-Fi joined after the start, a cable pulled, an
+/// interface made anew under its name (another index) are registered anew within `every`; a registration that
+/// failed is tried again then.
+async fn announce_and_follow(mut av: Avahi, listen: Ipv4Addr, every: std::time::Duration) {
+    let both = listen.is_unspecified();
+    let mut told = None;
+    loop {
+        let on = announce_ifaces(&announced_on(listen, None));
+        let now = avahi_targets(&on, both, index_of);
+        let was: Vec<(i32, i32)> = av.groups.iter().map(|g| g.0).collect();
+        if now != was || told.is_none() {
+            match av.sync(&now).await {
+                Ok(()) => {
+                    if told.as_ref() != Some(&on) {
+                        eprintln!("[luch-recv] announced on {}", names(&on));
+                    }
+                    told = Some(on);
+                }
+                Err(e) => {
+                    eprintln!("[luch-recv] cannot announce on the network ({e}); tried again")
+                }
+            }
+        }
+        tokio::time::sleep(every).await;
+    }
+}
+
+/// `wlan0, eth0` for a log, or what it means when there is none.
+pub fn names(on: &[(String, bool, bool)]) -> String {
+    if on.is_empty() {
+        return "every interface (none read)".into();
+    }
+    on.iter()
+        .map(|(n, _, _)| n.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 async fn listen(ip: Ipv4Addr, port: u16) -> std::io::Result<TcpListener> {
@@ -215,6 +348,145 @@ pub fn own_addresses() -> Vec<luch_proto::addr::Own> {
     out
 }
 
+/// The interfaces of the IPv4 and the IPv6 default routes (/proc/net/route, /proc/net/ipv6_route): an IPv6 reject
+/// route (RTF_REJECT, the kernel's own on lo) is none.
+pub fn default_route_ifaces(v4: &str, v6: &str) -> std::collections::HashSet<String> {
+    let mut out = std::collections::HashSet::new();
+    for l in v4.lines().skip(1) {
+        let f: Vec<_> = l.split_whitespace().collect();
+        if f.len() >= 8 && f[1] == "00000000" && f[7] == "00000000" {
+            out.insert(f[0].to_string());
+        }
+    }
+    for l in v6.lines() {
+        let f: Vec<_> = l.split_whitespace().collect();
+        let reject = f
+            .get(8)
+            .and_then(|x| u32::from_str_radix(x, 16).ok())
+            .is_none_or(|x| x & 0x0200 != 0);
+        if f.len() >= 10 && f[0].bytes().all(|b| b == b'0') && f[1] == "00" && !reject {
+            out.insert(f[9].to_string());
+        }
+    }
+    out
+}
+
+/// This computer's interfaces for `announce_plan`: up and running or not, loopback or not, their addresses (a
+/// tentative IPv6 one left out), whether a default route goes through them.
+pub fn interfaces() -> Vec<luch_proto::addr::Iface> {
+    let mut out: Vec<luch_proto::addr::Iface> = Vec::new();
+    let defaults = default_route_ifaces(
+        &std::fs::read_to_string("/proc/net/route").unwrap_or_default(),
+        &std::fs::read_to_string("/proc/net/ipv6_route").unwrap_or_default(),
+    );
+    let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: getifaddrs fills `list`, freed below; each entry is read by its family.
+    unsafe {
+        if libc::getifaddrs(&mut list) == 0 {
+            let mut cur = list;
+            while !cur.is_null() {
+                let name = std::ffi::CStr::from_ptr((*cur).ifa_name)
+                    .to_string_lossy()
+                    .into_owned();
+                let flags = (*cur).ifa_flags;
+                let a = (*cur).ifa_addr;
+                let ip: Option<std::net::IpAddr> = if a.is_null() {
+                    None
+                } else if (*a).sa_family as i32 == libc::AF_INET {
+                    let sin = &*(a as *const libc::sockaddr_in);
+                    Some(Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr)).into())
+                } else if (*a).sa_family as i32 == libc::AF_INET6 {
+                    let sin = &*(a as *const libc::sockaddr_in6);
+                    Some(std::net::Ipv6Addr::from(sin.sin6_addr.s6_addr).into())
+                } else {
+                    None
+                };
+                let i = match out.iter().position(|i| i.name == name) {
+                    Some(i) => i,
+                    None => {
+                        out.push(luch_proto::addr::Iface {
+                            up: flags & libc::IFF_UP as u32 != 0
+                                && flags & libc::IFF_RUNNING as u32 != 0,
+                            loopback: flags & libc::IFF_LOOPBACK as u32 != 0,
+                            default_route: defaults.contains(&name),
+                            name,
+                            addrs: Vec::new(),
+                        });
+                        out.len() - 1
+                    }
+                };
+                if let Some(ip) = ip.filter(|ip| !out[i].addrs.contains(ip)) {
+                    out[i].addrs.push(ip);
+                }
+                cur = (*cur).ifa_next;
+            }
+            libc::freeifaddrs(list);
+        }
+    }
+    let tentative: Vec<std::net::IpAddr> = std::fs::read_to_string("/proc/net/if_inet6")
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| {
+            let f: Vec<_> = l.split_whitespace().collect();
+            let flags = u32::from_str_radix(f.get(4)?, 16).ok()?;
+            (flags & 0x40 != 0)
+                .then(|| u128::from_str_radix(f.first()?, 16).ok())
+                .flatten()
+                .map(|b| std::net::Ipv6Addr::from(b).into())
+        })
+        .collect();
+    for i in &mut out {
+        i.addrs.retain(|a| !tentative.contains(a));
+    }
+    out
+}
+
+/// Which of this computer's addresses a receiver listening on `listen` announces, on which interface (PROTOCOL.md 2,
+/// luch_proto::addr::announce): on every address (`0.0.0.0`, both families), its LAN interfaces' (never a Docker or a
+/// VM's bridge, a VPN's tunnel unless it is the only network), `only` alone when it names one of them; on one IPv4
+/// address, that one alone.
+pub fn announce_plan(
+    ifaces: &[luch_proto::addr::Iface],
+    listen: Ipv4Addr,
+    only: Option<&str>,
+) -> Vec<(String, std::net::IpAddr)> {
+    if listen.is_unspecified() {
+        return luch_proto::addr::announce(ifaces, luch_proto::addr::Listens::Both, only);
+    }
+    ifaces
+        .iter()
+        .filter(|i| i.addrs.contains(&std::net::IpAddr::V4(listen)))
+        .map(|i| (i.name.clone(), std::net::IpAddr::V4(listen)))
+        .take(1)
+        .collect()
+}
+
+/// The interfaces of a plan, once each in its order, with whether it has an IPv4 and an IPv6 address there: what the
+/// service is registered on.
+pub fn announce_ifaces(plan: &[(String, std::net::IpAddr)]) -> Vec<(String, bool, bool)> {
+    let mut out: Vec<(String, bool, bool)> = Vec::new();
+    for (name, ip) in plan {
+        let i = match out.iter().position(|(n, _, _)| n == name) {
+            Some(i) => i,
+            None => {
+                out.push((name.clone(), false, false));
+                out.len() - 1
+            }
+        };
+        if ip.is_ipv4() {
+            out[i].1 = true;
+        } else {
+            out[i].2 = true;
+        }
+    }
+    out
+}
+
+/// What this computer announces listening on `listen` (`announce_plan` of its own interfaces).
+pub fn announced_on(listen: Ipv4Addr, only: Option<&str>) -> Vec<(String, std::net::IpAddr)> {
+    announce_plan(&interfaces(), listen, only)
+}
+
 /// The lines of /proc/net/if_inet6 (`<32 hex> <index> <prefix> <scope> <flags> <name>`); IFA_F_TEMPORARY 0x01,
 /// IFA_F_DEPRECATED 0x20, IFA_F_TENTATIVE 0x40.
 fn own_v6(text: &str) -> Vec<luch_proto::addr::Own> {
@@ -245,8 +517,6 @@ pub struct Running {
     pub receiver: Arc<control::Receiver>,
     pub plain_port: u16,
     pub tls_port: u16,
-    #[cfg(feature = "desktop")]
-    _announced: Option<(Connection, OwnedObjectPath)>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -341,27 +611,20 @@ pub async fn start(opts: Options, prompt: Arc<dyn desktop::Prompt>) -> std::io::
         eprintln!("[luch-recv] senders add it by hand with `luchctl add {link}`");
     }
     #[cfg(feature = "desktop")]
-    let announced = if opts.announce {
+    if opts.announce {
         let model = rx.media.about().model;
-        match announce(
-            &rx.name,
-            plain_port,
-            opts.listen.is_unspecified(),
-            txt_of(&model, &rx.id, &rx.name, &decoders, tls_port),
-        )
-        .await
-        {
-            Ok(a) => Some(a),
-            Err(e) => {
-                eprintln!(
-                    "[luch-recv] cannot announce on the network ({e}); senders must use the address"
-                );
-                None
-            }
+        let txt = txt_of(&model, &rx.id, &rx.name, &decoders, tls_port);
+        match Avahi::new(&rx.name, plain_port, &txt).await {
+            Ok(av) => tasks.push(tokio::spawn(announce_and_follow(
+                av,
+                opts.listen,
+                std::time::Duration::from_secs(15),
+            ))),
+            Err(e) => eprintln!(
+                "[luch-recv] cannot announce on the network ({e}); senders must use the address"
+            ),
         }
-    } else {
-        None
-    };
+    }
     #[cfg(not(feature = "desktop"))]
     if opts.announce {
         eprintln!("[luch-recv] built without Avahi (the desktop feature): the program announces this receiver itself");
@@ -370,8 +633,6 @@ pub async fn start(opts: Options, prompt: Arc<dyn desktop::Prompt>) -> std::io::
         receiver: rx,
         plain_port,
         tls_port,
-        #[cfg(feature = "desktop")]
-        _announced: announced,
         tasks,
     })
 }
@@ -379,6 +640,131 @@ pub async fn start(opts: Options, prompt: Arc<dyn desktop::Prompt>) -> std::io::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn iface(name: &str, addrs: &[&str], default_route: bool) -> luch_proto::addr::Iface {
+        luch_proto::addr::Iface {
+            name: name.into(),
+            addrs: addrs.iter().map(|a| a.parse().unwrap()).collect(),
+            up: true,
+            loopback: name == "lo",
+            default_route,
+        }
+    }
+
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn avahi_is_given_each_interface_in_its_families() {
+        let index = |n: &str| match n {
+            "wlan0" => 3,
+            "eth0" => 2,
+            _ => 0,
+        };
+        let on = vec![
+            ("wlan0".to_string(), true, true),
+            ("eth0".to_string(), true, false),
+            ("gone0".to_string(), true, true),
+        ];
+        assert_eq!(avahi_targets(&on, true, index), [(3, -1), (2, 0)]);
+        assert_eq!(
+            avahi_targets(&[("wlan0".into(), false, true)], true, index),
+            [(3, 1)]
+        );
+        // Nothing read: every interface, in the families it listens on.
+        assert_eq!(avahi_targets(&[], true, index), [(-1, -1)]);
+        assert_eq!(avahi_targets(&[], false, index), [(-1, 0)]);
+        // Nothing found by its name either.
+        assert_eq!(
+            avahi_targets(&[("gone0".into(), true, true)], false, index),
+            [(-1, 0)]
+        );
+    }
+
+    /// Only what changed is withdrawn and added: Ethernet pulled leaves Wi-Fi's registration alone; an interface made
+    /// anew under its name (another index) is registered anew; the every-interface one goes before named ones come.
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn only_what_changed_is_registered_anew() {
+        assert_eq!(
+            target_changes(&[(3, -1), (2, 0)], &[(3, -1)]),
+            (vec![(2, 0)], vec![])
+        );
+        assert_eq!(
+            target_changes(&[(3, -1)], &[(7, -1)]),
+            (vec![(3, -1)], vec![(7, -1)])
+        );
+        assert_eq!(
+            target_changes(&[(-1, -1)], &[(3, -1)]),
+            (vec![(-1, -1)], vec![(3, -1)])
+        );
+        // An IPv6 address no longer tentative: that interface alone, in both families now.
+        assert_eq!(
+            target_changes(&[(3, 0), (2, 0)], &[(3, -1), (2, 0)]),
+            (vec![(3, 0)], vec![(3, -1)])
+        );
+        // The same set in another order (the default route moved): nothing.
+        assert_eq!(
+            target_changes(&[(3, -1), (2, 0)], &[(2, 0), (3, -1)]),
+            (vec![], vec![])
+        );
+    }
+
+    /// The interfaces of the default routes, IPv4's and IPv6's: a reject route on lo (the kernel's own) is none.
+    #[test]
+    fn the_default_routes_interfaces() {
+        let v4 =
+            "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n\
+                  wlan0\t00000000\t0100A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0\n\
+                  docker0\t000011AC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\n";
+        let v6 = "00000000000000000000000000000000 00 00000000000000000000000000000000 00 \
+                  fe800000000000000000000000000001 00000258 00000001 00000000 00450003   eth1\n\
+                  00000000000000000000000000000000 00 00000000000000000000000000000000 00 \
+                  00000000000000000000000000000000 ffffffff 00000001 00000000 00200200       lo\n";
+        let mut got: Vec<String> = default_route_ifaces(v4, v6).into_iter().collect();
+        got.sort();
+        assert_eq!(got, ["eth1", "wlan0"]);
+    }
+
+    /// The field report's case (PROTOCOL.md 2, spec/addresses.json `announce`): announced on Wi-Fi alone, never on
+    /// Docker's bridges, and only the address it listens on when it listens on one.
+    #[test]
+    fn it_is_announced_only_where_it_is_reached() {
+        let ifaces = [
+            iface("lo", &["127.0.0.1", "::1"], false),
+            iface("wlan0", &["192.168.0.26", "fe80::649:ab55:1ba4:f7dc"], true),
+            iface("docker0", &["172.17.0.1", "fe80::42:acff:fe11:1"], false),
+            iface(
+                "br-3f2a9c",
+                &["172.18.0.1", "fe80::1c78:19ff:fe7f:d6dd"],
+                false,
+            ),
+            iface("veth12ab", &["fe80::9c3b:aff:fe00:1"], false),
+        ];
+        let at = |l: &str| {
+            announce_plan(&ifaces, l.parse().unwrap(), None)
+                .into_iter()
+                .map(|(i, a)| format!("{i} {a}"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            at("0.0.0.0"),
+            ["wlan0 192.168.0.26", "wlan0 fe80::649:ab55:1ba4:f7dc"]
+        );
+        assert_eq!(at("192.168.0.26"), ["wlan0 192.168.0.26"]);
+        assert_eq!(at("10.9.9.9"), Vec::<String>::new());
+        // The interface each is registered on, by name, once.
+        assert_eq!(
+            announce_ifaces(&announce_plan(&ifaces, "0.0.0.0".parse().unwrap(), None)),
+            [("wlan0".to_string(), true, true)]
+        );
+        assert_eq!(
+            announce_ifaces(&announce_plan(
+                &ifaces,
+                "192.168.0.26".parse().unwrap(),
+                None
+            )),
+            [("wlan0".to_string(), true, false)]
+        );
+    }
 
     /// The link written for a person (PROTOCOL.md 1e): IPv4 first, a stable IPv6 one in brackets, else link-local
     /// without its zone; never a temporary one, a VPN's or loopback.
