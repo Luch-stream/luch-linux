@@ -347,7 +347,18 @@ jobs:
 
       - name: Package
         run: |
-          # With a tag: fails unless both manifests have its version.
+          # With a tag: fails unless both manifests have its version. A tag whose extension is the one an older tag
+          # already sent (the manifests keep that tag's version and browser-extension/ is as it was there) packages
+          # that version and sends nothing to the stores again.
+          if [ -n "$TAG" ]; then
+            ext="v$(node -p 'require("./browser-extension/manifest.json").version')"
+            if [ "$ext" != "$TAG" ] && git fetch -q --depth=1 origin "refs/tags/$ext:refs/tags/$ext" &&
+              git diff --quiet "$ext" HEAD -- browser-extension; then
+              echo "::notice::the browser extension is unchanged since $ext: not sent to the stores again"
+              echo "EXT_SAME=$ext" >> "$GITHUB_ENV"
+              TAG=$ext
+            fi
+          fi
           node browser-extension/package.js --out dist ${TAG:+--tag "$TAG"} ${CWS_EXTENSION_ID:+--store-id "$CWS_EXTENSION_ID"}
           npx --yes web-ext@10.8.0 lint --source-dir dist/firefox
 
@@ -359,7 +370,7 @@ jobs:
       # A store that refuses (a version it already has, a review question) does not hold back the release's files.
       - name: Sign for Firefox (addons.mozilla.org)
         id: amo
-        if: env.TAG != '' && env.HAS_AMO == 'true'
+        if: env.TAG != '' && env.EXT_SAME == '' && env.HAS_AMO == 'true'
         continue-on-error: true
         env:
           WEB_EXT_API_KEY: ${{ secrets.AMO_JWT_ISSUER }}
@@ -377,7 +388,7 @@ jobs:
           ls dist
 
       - name: Upload to the Chrome Web Store
-        if: env.TAG != '' && env.HAS_CWS == 'true' && env.CWS_BLOCKED != '1'
+        if: env.TAG != '' && env.EXT_SAME == '' && env.HAS_CWS == 'true' && env.CWS_BLOCKED != '1'
         continue-on-error: true
         env:
           CLIENT_ID: ${{ secrets.CWS_CLIENT_ID }}
@@ -397,7 +408,7 @@ jobs:
           fi
 
       - name: Release
-        if: env.TAG != ''
+        if: env.TAG != '' && env.EXT_SAME == ''
         env:
           GH_TOKEN: ${{ github.token }}
           AMO_OUTCOME: ${{ steps.amo.outcome }}
@@ -418,5 +429,19 @@ jobs:
           note=$(printf '%s\n' "" "### Browser extension" "" \
             "**Chrome, Edge, Brave, Yandex:** unzip \`luch-browser-extension-chrome-$TAG.zip\`, open \`chrome://extensions\`, turn on *Developer mode*, *Load unpacked* → the unzipped folder. (\`…-chrome-store-…\` is the copy for the Chrome Web Store.)" \
             "" "$ff" "" "The extension needs the Luch app on this computer (Windows, Mac or Linux), which lets the browser reach it by itself.")
+          body=$(gh release view "$TAG" --json body -q .body)
+          case "$body" in *"### Browser extension"*) ;; *) gh release edit "$TAG" --notes "$body$note" ;; esac
+
+      - name: Release (the extension of an older tag)
+        if: env.TAG != '' && env.EXT_SAME != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The stores already have it; the unpacked Chrome copy is attached for those who load it by hand.
+          gh release create "$TAG" --generate-notes 2>/dev/null || true
+          gh release upload "$TAG" "dist/luch-browser-extension-chrome-$EXT_SAME.zip" --clobber
+          note=$(printf '%s\n' "" "### Browser extension" "" \
+            "The browser extension is $EXT_SAME, unchanged: [Chrome Web Store](https://chromewebstore.google.com/detail/ekjbcgaelnobmdedabnbedpflgphhdfk) · [Firefox](https://addons.mozilla.org/firefox/addon/luch-send-videos-to-a-tv/). To load it unpacked: unzip \`luch-browser-extension-chrome-$EXT_SAME.zip\`, open \`chrome://extensions\`, turn on *Developer mode*, *Load unpacked*." \
+            "" "The extension needs the Luch app on this computer (Windows, Mac or Linux), which lets the browser reach it by itself.")
           body=$(gh release view "$TAG" --json body -q .body)
           case "$body" in *"### Browser extension"*) ;; *) gh release edit "$TAG" --notes "$body$note" ;; esac
