@@ -239,6 +239,9 @@ pub enum Step {
     Asking,
     /// The group is up; addresses.
     Addressing,
+    /// NetworkManager's Wi-Fi Direct device is not ready (wpa_supplicant restarting, the Wi-Fi reconnecting): waited
+    /// for, before the connection is asked for or once more after it was refused for it.
+    Preparing,
 }
 
 impl Step {
@@ -249,6 +252,7 @@ impl Step {
             Step::Waiting => "waiting",
             Step::Asking => "asking",
             Step::Addressing => "addressing",
+            Step::Preparing => "preparing",
         }
     }
 }
@@ -304,6 +308,8 @@ pub struct Names {
     pub arp: PathBuf,
     /// Our address when we own the group (`nm::OWNER_ADDRESS`); the group's subnet is its /24.
     pub owner: Ipv4Addr,
+    /// How long NetworkManager's Wi-Fi Direct device is waited for when it is not ready (wpa_supplicant restarting).
+    pub ready_within: Duration,
 }
 
 impl Default for Names {
@@ -315,6 +321,7 @@ impl Default for Names {
             sta: None,
             arp: "/proc/net/arp".into(),
             owner: nm::OWNER_ADDRESS,
+            ready_within: Duration::from_secs(30),
         }
     }
 }
@@ -373,6 +380,7 @@ pub struct P2p {
     sta: Option<u32>,
     arp: PathBuf,
     owner: Ipv4Addr,
+    ready_within: Duration,
 }
 
 impl P2p {
@@ -421,6 +429,7 @@ impl P2p {
             sta: facts.sta,
             arp: names.arp.clone(),
             owner: names.owner,
+            ready_within: names.ready_within,
         })
     }
 
@@ -446,8 +455,60 @@ impl P2p {
                 }
                 w.find(&s, None).await
             }
-            (None, Some(n)) => n.find(&s, None, &ours).await,
+            (None, Some(n)) => {
+                // Not asked blindly of a device that is not ready (it would say NotActive): waited for within the
+                // search's own time, which a picker closing ends too.
+                let mut s = s;
+                let begun = Instant::now();
+                let wait = n.ready(self.ready_within.min(s.within), &|_| {});
+                let n = match s.stop.clone() {
+                    Some(mut stop) => tokio::select! {
+                        n = wait => n?,
+                        _ = stop.wait_for(|v| *v) => return Ok(Vec::new()),
+                    },
+                    None => wait.await?,
+                };
+                s.within = s
+                    .within
+                    .saturating_sub(begun.elapsed())
+                    .max(Duration::from_secs(1));
+                n.find(&s, None, &ours).await
+            }
             (None, None) => Err(self.caps.why_not()),
+        }
+    }
+
+    /// NetworkManager's Wi-Fi Direct device, once it is ready: waited for when it is not (`Step::Preparing` to
+    /// `progress`), NOT_READY when it does not come. NetworkManager's own words go to the log.
+    async fn nm_ready(
+        &self,
+        nm: &NmP2p,
+        progress: &(dyn Fn(Step) + Send + Sync),
+    ) -> Result<NmP2p, String> {
+        nm.ready(self.ready_within, &|what| {
+            eprintln!(
+                "[luchd] p2p: NetworkManager's Wi-Fi Direct device is {what} (wpa_supplicant restarting, or the Wi-Fi \
+                 reconnecting): waiting up to {} s for it",
+                self.ready_within.as_secs()
+            );
+            progress(Step::Preparing);
+        })
+        .await
+        .map_err(|e| {
+            eprintln!("[luchd] p2p: {e}");
+            nm::NOT_READY.to_string()
+        })
+    }
+
+    /// Before a search for a TV to connect to: through NetworkManager alone its device must be ready, and is waited
+    /// for (`Step::Preparing`) when it is not.
+    pub async fn ready_to_search(
+        &self,
+        progress: &(dyn Fn(Step) + Send + Sync),
+    ) -> Result<(), String> {
+        match (&self.wpas, &self.nm) {
+            (None, Some(n)) => self.nm_ready(n, progress).await.map(|_| ()),
+            _ => Ok(()),
         }
     }
 
@@ -500,6 +561,9 @@ impl P2p {
                 "a Wi-Fi Direct group is up already ({i}): this Wi-Fi has room for one"
             ));
         }
+        // While wpa_supplicant restarts (the Wi-Fi reconnecting) the device is "unavailable" and NetworkManager
+        // refuses any connection on it; then it makes the device anew, at another path.
+        let nm = &self.nm_ready(nm, progress).await?;
         self.cleanup(true).await;
         let ies = wfd::source(want.rtsp_port, MAX_MBPS);
         let mut sink = sink.clone();
@@ -539,14 +603,35 @@ impl P2p {
                 None,
             ),
         };
-        progress(if plan.join {
+        let asking = if plan.join {
             Step::Joining
         } else {
             Step::Negotiating
-        });
-        let (_, active) = nm
-            .activate(&format!("{LABEL}{}", sink.name), &sink.addr, &ies)
-            .await?;
+        };
+        progress(asking);
+        let label = format!("{LABEL}{}", sink.name);
+        // The device may go away as the connection is asked for (the field's "Connection … is not available on device
+        // p2p-dev-… because device is not available"): waited for, and asked once more.
+        let again;
+        let (nm, active) = match nm.activate(&label, &sink.addr, &ies).await {
+            Ok((_, a)) => (nm, a),
+            Err(e) if nm::unready(&e) => {
+                eprintln!(
+                    "[luchd] p2p: {e}: waiting for the Wi-Fi Direct device, then asking once more"
+                );
+                again = self.nm_ready(nm, progress).await?;
+                progress(asking);
+                match again.activate(&label, &sink.addr, &ies).await {
+                    Ok((_, a)) => (&again, a),
+                    Err(e) if nm::unready(&e) => {
+                        eprintln!("[luchd] p2p: {e}");
+                        return Err(nm::NOT_READY.into());
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(e) => return Err(e),
+        };
         match self
             .bring_up(nm, &sink, want, &plan, &active, events, &ies, progress)
             .await

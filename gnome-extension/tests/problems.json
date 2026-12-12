@@ -28,5 +28,8 @@
     ["No route to host (os error 65)", "unreachable"],
     ["Living room TV was refused too often from here and ignores this computer for 59 min", "other"],
     ["Living room TV cannot connect directly now (no Wi-Fi Direct on it, or an older Luch)", "other"],
-    ["no document on that receiver", "other"]
+    ["no document on that receiver", "other"],
+    ["Wi-Fi Direct on this computer isn't ready (its Wi-Fi is reconnecting). Try again in a moment.", "p2pNotReady"],
+    ["NetworkManager refused the Wi-Fi Direct connection: org.freedesktop.NetworkManager.UnknownConnection: Connection 'Luch Miracast: Living room TV' is not available on device p2p-dev-wlan0 because device is not available", "p2pNotReady"],
+    ["org.freedesktop.NetworkManager.Device.NotActive: WPA Supplicant management interface is currently unavailable.", "p2pNotReady"]
 ]

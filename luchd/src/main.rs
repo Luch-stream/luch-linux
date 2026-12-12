@@ -2781,9 +2781,9 @@ impl Luch {
     /// A show ended on an error after `Mirror` had returned; `reason` is what luchd writes to its log.
     #[zbus(signal)]
     async fn mirror_failed(e: &SignalEmitter<'_>, id: &str, reason: &str) -> zbus::Result<()>;
-    /// A step of a Miracast session over Wi-Fi Direct, between `Mirror` and its picture (JSON): {"step": "looking" |
-    /// "asking" | "allow" | "connecting", "say": the step in words}, then {"step": "on", "say"} or {"step": "failed",
-    /// "reason"}.
+    /// A step of a Miracast session over Wi-Fi Direct, between `Mirror` and its picture (JSON): {"step": "preparing" |
+    /// "looking" | "asking" | "allow" | "connecting", "say": the step in words}, then {"step": "on", "say"} or {"step":
+    /// "failed", "reason"}.
     #[zbus(signal)]
     async fn mirror_progress(e: &SignalEmitter<'_>, id: &str, state: &str) -> zbus::Result<()>;
     /// What the discovery ladder is trying (JSON, as FindStatus).

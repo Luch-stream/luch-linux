@@ -66,6 +66,8 @@ pub struct Scout {
     enabled: Enabled,
     busy: Busy,
     found: Found,
+    /// The background search's failure for a device not ready was logged (`worth_logging`).
+    unready_told: Mutex<bool>,
 }
 
 static SCOUT: OnceLock<Arc<Scout>> = OnceLock::new();
@@ -127,6 +129,7 @@ impl Scout {
             enabled,
             busy,
             found,
+            unready_told: Mutex::new(false),
         })
     }
 
@@ -310,11 +313,39 @@ impl Scout {
         let found = self.found.clone();
         let heard: Arc<dyn Fn(&Sink) + Send + Sync> = Arc::new(move |s| found(vec![s.clone()]));
         match self.radio.burst(within, how, rx, heard).await {
-            Ok(sinks) => (self.found)(sinks),
-            Err(e) => eprintln!("[luchd] p2p: the background search failed: {e}"),
+            Ok(sinks) => {
+                worth_logging(&mut self.unready_told.lock().unwrap(), Ok(()));
+                (self.found)(sinks)
+            }
+            Err(e) => {
+                if worth_logging(&mut self.unready_told.lock().unwrap(), Err(&e)) {
+                    if super::nm::unready(&e) {
+                        eprintln!(
+                            "[luchd] p2p: the background search waits for NetworkManager's Wi-Fi Direct device \
+                             (said once until a search works): {e}"
+                        );
+                    } else {
+                        eprintln!("[luchd] p2p: the background search failed: {e}");
+                    }
+                }
+            }
         }
         watch.abort();
         self.inner.lock().unwrap().stop = None;
+    }
+}
+
+/// Whether a burst's outcome goes to the log: every failure, except NetworkManager's Wi-Fi Direct device not ready
+/// told again (a burst every 40 s while a picker is open, for as long as wpa_supplicant is away): once, until a
+/// search works again. `told`: whether it was.
+fn worth_logging(told: &mut bool, r: Result<(), &str>) -> bool {
+    match r {
+        Ok(()) => {
+            *told = false;
+            false
+        }
+        Err(e) if super::nm::unready(e) => !std::mem::replace(told, true),
+        Err(_) => true,
     }
 }
 
@@ -378,6 +409,28 @@ mod tests {
         );
         tokio::spawn(s.clone().run());
         (s, radio, found)
+    }
+
+    #[test]
+    fn a_device_not_ready_is_logged_once_until_a_search_works_again() {
+        let mut told = false;
+        let not_ready = format!(
+            "{}: the Wi-Fi Direct device is unavailable",
+            crate::p2p::nm::NOT_READY
+        );
+        let raw = "org.freedesktop.NetworkManager.Device.NotActive: WPA Supplicant management interface is \
+                   currently unavailable.";
+        assert!(worth_logging(&mut told, Err(&not_ready)));
+        // Every 40 s while the picker is open: not again.
+        assert!(!worth_logging(&mut told, Err(&not_ready)));
+        assert!(!worth_logging(&mut told, Err(raw)));
+        // Any other failure is told each time, as before.
+        assert!(worth_logging(&mut told, Err("no system bus: gone")));
+        assert!(worth_logging(&mut told, Err("no system bus: gone")));
+        assert!(!worth_logging(&mut told, Err(raw)));
+        // A search that worked: the next time the device is not ready is told again.
+        assert!(!worth_logging(&mut told, Ok(())));
+        assert!(worth_logging(&mut told, Err(raw)));
     }
 
     #[tokio::test(start_paused = true)]

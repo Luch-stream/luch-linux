@@ -3446,6 +3446,13 @@ mod tests {
         let allow = json!({"state": "connecting", "way": "wifi-direct", "step": "allow",
                            "say": "Waiting for Allow on the TV"});
         assert_eq!(connecting(&allow), Some("Waiting for Allow on the TV"));
+        // This computer's Wi-Fi Direct not ready yet (wpa_supplicant restarting): luchd's words, not NetworkManager's.
+        let preparing = json!({"state": "connecting", "way": "wifi-direct", "step": "preparing",
+                               "say": "Wi-Fi Direct on this computer is getting ready…"});
+        assert_eq!(
+            connecting(&preparing),
+            Some("Wi-Fi Direct on this computer is getting ready…")
+        );
         assert_eq!(connecting(&json!({"state": "asking"})), None);
         assert_eq!(connecting(&json!({"sender": {"fps": 60}})), None);
     }

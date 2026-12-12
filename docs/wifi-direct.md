@@ -44,7 +44,8 @@ let link = p.connect(&sink, &Want { name, rtsp_port: 7236, within: Duration::fro
 p.close(&link).await;
 ```
 
-Steps reported: `negotiating` or `joining`, `waiting` (nothing for 3 s: the TV may show "Allow?"), `asking` (the TV
+Steps reported: `preparing` (NetworkManager's Wi-Fi Direct device is not ready: waited for, see below), `negotiating`
+or `joining`, `waiting` (nothing for 3 s: the TV may show "Allow?"), `asking` (the TV
 said "not now"), `addressing`. The session tells them to the person as "Asking the TV…", "Waiting for Allow on the
 TV" and "Connecting…" (`MirrorProgress`).
 
@@ -114,6 +115,19 @@ status 1 ("information currently unavailable"). luchd waits, and does not ask ag
 twice). A Samsung was seen to go from `0x0111` to `0x0101` during the prompt and for a while after a session, and
 NetworkManager may keep an old value for long: availability is shown, never used to hide a TV. NetworkManager gives
 up after 45 s; the person's time for the prompt is that, at most.
+
+## When NetworkManager's device is not ready
+
+While wpa_supplicant restarts (the Wi-Fi reconnecting, a resume) NetworkManager's Wi-Fi Direct device is `unavailable`
+(state 20): a search fails with `Device.NotActive: WPA Supplicant management interface is currently unavailable.` and
+an activation with `UnknownConnection: Connection '…' is not available on device p2p-dev-… because device is not
+available`. Once wpa_supplicant is back, NetworkManager drops the device and makes it anew at another object path
+(`unmanaged`, `unavailable`, then `disconnected`). So `connect` looks at the device first and waits up to 30 s for one
+that is `disconnected` or further (NetworkManager's `DeviceAdded` and `StateChanged`, and a look every 0.5 s),
+telling `preparing`; an activation refused for the device mid-way waits the same and is asked once more. A search
+waits within its own time instead of asking blindly, and the background search logs this once until a search works
+again. The person reads "Wi-Fi Direct on this computer isn't ready (its Wi-Fi is reconnecting). Try again in a
+moment." (in their language in the GNOME menu, luch-gui and the KDE widget); NetworkManager's words stay in the log.
 
 ## Searching in the background
 

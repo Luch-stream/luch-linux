@@ -10,6 +10,7 @@ import org.kde.plasma.plasma5support as P5Support
 import org.kde.kirigami as Kirigami
 // Which of Luch's icons a thing is: the GNOME extension's icons.js as is (a test keeps them equal), luch-parity spec/icons.json.
 import "icons.mjs" as Icons
+import "plain.mjs" as Plain
 
 PlasmoidItem {
     id: root
@@ -103,8 +104,9 @@ PlasmoidItem {
                 const r = receivers.find(x => x.id === id)
                 pairing = { id: id, what: what, name: r ? r.name : id, err: pairing ? pairing.err : "" }
             } else if (code !== 0) {
-                // Why it did not start, in luchd's words (the TV ignores this Deck after wrong codes, it went away...).
-                notice = out.trim().split("\n").pop().replace(/^luchctl: /, "")
+                // Why it did not start: luchd's words (the TV ignores this Deck after wrong codes, it went away...), told
+                // in plain words in the widget's language where the GNOME menu has them (plain.mjs, a copy of plain.js).
+                notice = Plain.plainProblem(out.trim().split("\n").pop().replace(/^luchctl: /, ""), lang) || ""
                 noticeTimer.restart()
             }
             refresh()

@@ -507,9 +507,10 @@ something of this computer's already`, `Failed`, коли на `from` нічог
 ### `MirrorProgress(s id, s state)`
 
 Показ на ТБ із Miracast через Wi-Fi Direct у процесі запуску, між `Mirror` (він повертається одразу) та першою картинкою
-([miracast.md](miracast.md#over-wi-fi-direct)). `state` — JSON: `{"step": "switching" | "looking" | "asking" |
-"allow" | "connecting", "say": крок словами}` (англійською: «MICE didn't answer, trying Wi-Fi Direct…» — коли той самий
-ТБ не відповів через MS-MICE, «Looking for the TV…», «Asking the TV…», «Waiting for Allow on the
+([miracast.md](miracast.md#over-wi-fi-direct)). `state` — JSON: `{"step": "switching" | "preparing" | "looking" |
+"asking" | "allow" | "connecting", "say": крок словами}` (англійською: «MICE didn't answer, trying Wi-Fi Direct…» —
+коли той самий ТБ не відповів через MS-MICE, «Wi-Fi Direct on this computer is getting ready…» — Wi-Fi Direct цього
+комп’ютера ще не готовий (його Wi-Fi перепідключається), «Looking for the TV…», «Asking the TV…», «Waiting for Allow on the
 TV», «Connecting…»), потім `{"step": "on", "say"}` або `{"step": "failed", "reason"}`. Той самий крок поки триває є й у
 `Stats`. luchctl друкує слова, меню GNOME показує крок у рядку ТБ і нагадує натиснути «Дозволити» на ТБ.
 

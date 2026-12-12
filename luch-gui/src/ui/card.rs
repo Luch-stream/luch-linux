@@ -433,15 +433,21 @@ impl Draw<'_> {
     /// Why a show ended: ends that are nobody's failure are told calmly; a failure without a reason says what to
     /// check. luchd's own words go below for whoever wants them.
     fn failure(&mut self, ui: &mut Ui, r: &Receiver, reason: &str) {
-        // luchd's words (mirror.rs).
-        let (title, calm) = if reason.starts_with("the receiver ended it: ") {
+        // luchd's words (mirror.rs; p2p/nm.rs NOT_READY: this computer's Wi-Fi Direct while wpa_supplicant restarts,
+        // told in the window's language, nothing failed to report).
+        let not_ready = reason.contains("Wi-Fi Direct on this computer isn't ready");
+        let (title, calm) = if not_ready {
+            (self.texts.t("p2p-not-ready-title"), true)
+        } else if reason.starts_with("the receiver ended it: ") {
             (self.texts.t("ended-title"), true)
         } else if reason.contains("the screen is off or asleep") {
             (self.texts.t("screen-off"), true)
         } else {
             (self.texts.t("failed-title"), false)
         };
-        let line = if reason.is_empty() {
+        let line = if not_ready {
+            RichText::new(self.texts.t("p2p-not-ready-text"))
+        } else if reason.is_empty() {
             RichText::new(self.texts.t("failed-text"))
         } else {
             let details = self.texts.tf("failed-details", &[("reason", reason)]);

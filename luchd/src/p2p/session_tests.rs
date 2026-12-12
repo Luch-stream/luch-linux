@@ -301,6 +301,7 @@ fn each_step_has_words_for_the_person() {
         Say::Asking,
         Say::Allow,
         Say::Connecting,
+        Say::Preparing,
     ]
     .iter()
     .map(|s| (s.step(), s.words()))
@@ -313,8 +314,13 @@ fn each_step_has_words_for_the_person() {
             ("asking", "Asking the TV…"),
             ("allow", "Waiting for Allow on the TV"),
             ("connecting", "Connecting…"),
+            (
+                "preparing",
+                "Wi-Fi Direct on this computer is getting ready…"
+            ),
         ]
     );
+    assert_eq!(Say::of(Step::Preparing), Say::Preparing);
     assert_eq!(Say::of(Step::Joining), Say::Asking);
     assert_eq!(Say::of(Step::Waiting), Say::of(Step::Asking));
 }

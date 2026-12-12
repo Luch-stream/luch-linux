@@ -159,6 +159,7 @@ each step goes out as `MirrorProgress` and in `Stats` (`{"state": "connecting", 
 | Step | Words | What happens |
 |---|---|---|
 | `switching` | MICE didn't answer, trying Wi-Fi Direct… | only after the same TV's MS-MICE way could not be reached |
+| `preparing` | Wi-Fi Direct on this computer is getting ready… | NetworkManager's Wi-Fi Direct device is "unavailable" or "unmanaged" (wpa_supplicant restarting while the Wi-Fi reconnects; NetworkManager then makes the device anew): waited for up to 30 s, before the connection is asked for, or once more after NetworkManager refused it with "device is not available". Not ready by then: the show fails with "Wi-Fi Direct on this computer isn't ready (its Wi-Fi is reconnecting). Try again in a moment.", NetworkManager's own words in the log |
 | `looking` | Looking for the TV… | only when the TV was not heard in the last 5 minutes: a 10 s search |
 | `asking` | Asking the TV… | GO negotiation (intent 14 on our network's channel when the radio allows it), or joining the group a TV keeps (Roku) |
 | `allow` | Waiting for Allow on the TV | the TV said "not now", or nothing for 3 s: its "Allow?" is on screen; it has 60 s |

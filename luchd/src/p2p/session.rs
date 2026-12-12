@@ -39,6 +39,8 @@ pub enum Say {
     Allow,
     /// The group is up: addresses, then the TV's RTSP connection and the session.
     Connecting,
+    /// This computer's Wi-Fi Direct is not ready (its Wi-Fi reconnecting): waited for, then the show goes on.
+    Preparing,
 }
 
 impl Say {
@@ -47,6 +49,7 @@ impl Say {
             Step::Negotiating | Step::Joining => Say::Asking,
             Step::Waiting | Step::Asking => Say::Allow,
             Step::Addressing => Say::Connecting,
+            Step::Preparing => Say::Preparing,
         }
     }
 
@@ -58,6 +61,7 @@ impl Say {
             Say::Asking => "asking",
             Say::Allow => "allow",
             Say::Connecting => "connecting",
+            Say::Preparing => "preparing",
         }
     }
 
@@ -68,6 +72,7 @@ impl Say {
             Say::Asking => "Asking the TV…",
             Say::Allow => "Waiting for Allow on the TV",
             Say::Connecting => "Connecting…",
+            Say::Preparing => "Wi-Fi Direct on this computer is getting ready…",
         }
     }
 }
@@ -119,6 +124,7 @@ pub async fn sink_for(
     if let Some(s) = sightings::by_id(id) {
         return Ok(s);
     }
+    p2p.ready_to_search(&|s| say(Say::of(s))).await?;
     say(Say::Looking);
     let sinks = p2p.find(LOOK_FOR).await?;
     sightings::note(&sinks);

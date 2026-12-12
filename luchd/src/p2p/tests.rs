@@ -104,6 +104,7 @@ pub(crate) async fn rig(wpas: bool, set: impl FnOnce(&mut fake::St)) -> Option<R
         sta: Some(2462),
         arp: dir.join("arp"),
         owner: nm::OWNER_ADDRESS,
+        ready_within: Duration::from_secs(3),
     };
     let w = if wpas {
         Some(world.serve_wpas(&names.wpas).await)
@@ -843,4 +844,167 @@ async fn a_windows_wireless_display_says_where_it_is_on_the_lan_in_its_vendor_ex
         ("DESKTOP-1", "192.168.1.60")
     );
     assert_eq!(s.to_json()["mice"]["host"], "DESKTOP-1");
+}
+
+// ---------- NetworkManager's Wi-Fi Direct device not ready: wpa_supplicant restarting under it ----------
+
+const ANEW: &str = "/org/freedesktop/NetworkManager/Devices/3";
+const ANEW_AGAIN: &str = "/org/freedesktop/NetworkManager/Devices/4";
+
+#[tokio::test]
+async fn a_device_that_is_not_ready_is_waited_for_and_the_show_goes_on_once_networkmanager_made_it_anew(
+) {
+    let _radio = radio().await;
+    let Some(r) = rig(false, |_| {}).await else {
+        return;
+    };
+    let p = P2p::open(&r.client, &r.names).await.unwrap();
+    // The field log's laptop: the Wi-Fi reconnects, wpa_supplicant restarts, NetworkManager's device is
+    // "unavailable", then made anew and "disconnected".
+    r.world
+        .supplicant_restarts(ANEW, Duration::from_millis(300), Duration::from_millis(300));
+    let (seen, progress) = steps();
+    let link = p
+        .connect(
+            &sample(&mac(SAMSUNG), "[TV] Samsung 7 Series"),
+            &want(Duration::from_secs(10)),
+            &progress,
+        )
+        .await
+        .unwrap();
+    assert_eq!(link.role, Role::Client);
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen[..2], [Step::Preparing, Step::Negotiating], "{seen:?}");
+    // Asked once, once the device was ready, of the device as it is now.
+    let calls = r.world.calls();
+    let ready = calls
+        .iter()
+        .position(|c| c == &format!("nm device {ANEW} 30"))
+        .expect("ready");
+    let asked: Vec<usize> = (0..calls.len())
+        .filter(|i| calls[*i].starts_with("nm activate"))
+        .collect();
+    assert_eq!(asked.len(), 1, "{calls:?}");
+    assert!(asked[0] > ready, "{calls:?}");
+    assert_eq!(
+        r.world.with(|s| s.activated_on.clone()),
+        vec![ANEW.to_string()]
+    );
+    p.close(&link).await;
+}
+
+#[tokio::test]
+async fn a_connection_refused_as_the_device_went_away_is_asked_once_more_of_the_device_made_anew() {
+    let _radio = radio().await;
+    let Some(r) = rig(false, |s| s.refuse_activations = vec![ANEW]).await else {
+        return;
+    };
+    let p = P2p::open(&r.client, &r.names).await.unwrap();
+    let (seen, progress) = steps();
+    let link = p
+        .connect(
+            &sample(&mac(SAMSUNG), "[TV] Samsung 7 Series"),
+            &want(Duration::from_secs(10)),
+            &progress,
+        )
+        .await
+        .unwrap();
+    assert_eq!(link.role, Role::Client);
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen[..2], [Step::Negotiating, Step::Preparing], "{seen:?}");
+    assert_eq!(
+        r.world.with(|s| s.activated_on.clone()),
+        vec![fake_dev(), ANEW.to_string()]
+    );
+    p.close(&link).await;
+}
+
+fn fake_dev() -> String {
+    "/org/freedesktop/NetworkManager/Devices/2".into()
+}
+
+#[tokio::test]
+async fn a_device_that_stays_unready_or_goes_away_twice_is_said_in_plain_words_and_leaves_nothing()
+{
+    let _radio = radio().await;
+    let Some(r) = rig(false, |s| s.dev_state = 20).await else {
+        return;
+    };
+    let p = P2p::open(&r.client, &r.names).await.unwrap();
+    let tv = sample(&mac(SAMSUNG), "[TV] Samsung 7 Series");
+    let (seen, progress) = steps();
+    let begun = std::time::Instant::now();
+    let e = p
+        .connect(&tv, &want(Duration::from_secs(10)), &progress)
+        .await
+        .unwrap_err();
+    assert_eq!(e, nm::NOT_READY);
+    assert!(begun.elapsed() >= Duration::from_secs(3), "waited for it");
+    assert_eq!(*seen.lock().unwrap(), [Step::Preparing]);
+    assert!(
+        !r.world.calls().iter().any(|c| c.starts_with("nm activate")),
+        "nothing asked of a device that is not there"
+    );
+    assert_eq!(busy(), None);
+
+    // Ready, but gone under each activation, twice: tried once more, then said.
+    r.world.with(|s| {
+        s.dev_state = 30;
+        s.refuse_activations = vec![ANEW, ANEW_AGAIN];
+    });
+    let (_, progress) = steps();
+    let e = p
+        .connect(&tv, &want(Duration::from_secs(10)), &progress)
+        .await
+        .unwrap_err();
+    assert_eq!(e, nm::NOT_READY);
+    assert_eq!(r.world.with(|s| s.activated_on.len()), 2);
+    assert_eq!(busy(), None);
+}
+
+#[tokio::test]
+async fn a_search_waits_for_a_device_that_is_not_ready_instead_of_failing() {
+    let Some(r) = rig(false, |_| {}).await else {
+        return;
+    };
+    let p = P2p::open(&r.client, &r.names).await.unwrap();
+    r.world
+        .supplicant_restarts(ANEW, Duration::from_millis(200), Duration::from_millis(200));
+    let sinks = p.find(Duration::from_secs(2)).await.unwrap();
+    assert!(sinks.iter().any(|s| s.addr == mac(SAMSUNG)), "{sinks:?}");
+    let calls = r.world.calls();
+    assert!(
+        !calls.iter().any(|c| c == "nm find not active"),
+        "{calls:?}"
+    );
+    assert!(calls.iter().any(|c| c.starts_with("nm find ")), "{calls:?}");
+
+    // One that stays unavailable: no StartFind at all, and the plain words.
+    r.world.with(|s| s.dev_state = 20);
+    let e = p.find(Duration::from_millis(800)).await.unwrap_err();
+    assert!(e.starts_with(nm::NOT_READY), "{e}");
+    assert!(
+        !r.world.calls().iter().any(|c| c == "nm find not active"),
+        "never asked blindly"
+    );
+}
+
+#[test]
+fn networkmanager_s_words_for_a_device_not_ready_are_told() {
+    for e in [
+        "org.freedesktop.NetworkManager.Device.NotActive: WPA Supplicant management interface is currently unavailable.",
+        "NetworkManager refused the Wi-Fi Direct connection: org.freedesktop.NetworkManager.UnknownConnection: \
+         Connection 'Luch Miracast: Smart TV Pro' is not available on device p2p-dev-wlp0s20f3 because device is not \
+         available",
+        nm::NOT_READY,
+    ] {
+        assert!(nm::unready(e), "{e}");
+    }
+    for e in [
+        "org.freedesktop.NetworkManager.UnknownConnection: no such connection",
+        "org.freedesktop.NetworkManager.Device.InvalidArgument: Unsupported options key \"wfd-ies\"",
+        "Neighbour TV refused this computer (Deny on the TV)",
+    ] {
+        assert!(!nm::unready(e), "{e}");
+    }
 }

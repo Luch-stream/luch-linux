@@ -9,6 +9,9 @@ const KINDS = [
     // The person closed the screen picker: nothing to tell them.
     ['cancelled', /portal.*cancel|cancelled by the user/i],
     ['noService', /is luchd running|ServiceUnknown|NameHasNoOwner|was not provided by any \.service/i],
+    // This computer's Wi-Fi Direct is not ready: wpa_supplicant restarting while its Wi-Fi reconnects (luchd's words,
+    // and NetworkManager's own from an older luchd).
+    ['p2pNotReady', /Wi-Fi Direct on this computer isn.t ready|because device is not available|management interface is currently unavailable/i],
     ['sleepOff', /sleep is off on the receiver/i],
     ['sleepOld', /too old to be put to sleep/i],
     ['wrongCode', /wrong code/i],
@@ -27,6 +30,7 @@ const KINDS = [
 const WORDS = {
     ru: {
         noService: 'Служба Луча на этом компьютере не запущена. Включите её: systemctl --user start luchd',
+        p2pNotReady: 'Wi-Fi Direct на этом компьютере ещё не готов (его Wi-Fi переподключается). Повторите чуть позже.',
         sleepOff: 'Этот ТВ пока нельзя выключать с компьютера. На ТВ откройте Луч → Настройки → «Выключение с компьютера».',
         sleepOld: 'Этот ТВ не выключается по команде: нужен Android 9 или новее.',
         wrongCode: 'Код не подошёл. На ТВ уже новый код: повторите действие и введите его.',
@@ -42,6 +46,7 @@ const WORDS = {
     },
     uk: {
         noService: 'Служба Luch на цьому комп’ютері не запущена. Запустіть її: systemctl --user start luchd',
+        p2pNotReady: 'Wi-Fi Direct на цьому комп’ютері ще не готовий (його Wi-Fi перепідключається). Повторіть трохи згодом.',
         sleepOff: 'Цей ТБ поки не можна вимикати з комп’ютера. На ТБ відкрийте Luch → Налаштування → «Вимкнення з комп’ютера».',
         sleepOld: 'Цей ТБ не вимикається за командою: потрібен Android 9 або новіший.',
         wrongCode: 'Код не підійшов. На ТБ уже новий код: повторіть дію й введіть його.',
@@ -57,6 +62,7 @@ const WORDS = {
     },
     en: {
         noService: 'Luch’s service is not running on this computer. Start it: systemctl --user start luchd',
+        p2pNotReady: 'Wi-Fi Direct on this computer isn\'t ready (its Wi-Fi is reconnecting). Try again in a moment.',
         sleepOff: 'This TV cannot be turned off from here yet. On the TV, open Luch › Settings › Turn off from a computer.',
         sleepOld: 'This TV cannot be turned off from here: it needs Android 9 or newer.',
         wrongCode: 'Wrong code. The TV shows a new one: do it again and type that.',

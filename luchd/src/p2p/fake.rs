@@ -156,6 +156,13 @@ pub struct St {
     pub nm_probed: bool,
     /// Searches running (wpa_supplicant's Find or NetworkManager's StartFind, until StopFind).
     pub finding: bool,
+    /// NetworkManager's Wi-Fi Direct device object now: made anew when wpa_supplicant restarts (`supplicant_restarts`).
+    pub nm_dev: String,
+    /// The device each AddAndActivateConnection2 named.
+    pub activated_on: Vec<String>,
+    /// Activations refused as the device goes away under them ("device is not available"), then made anew at the
+    /// path given, ready shortly after.
+    pub refuse_activations: Vec<&'static str>,
 }
 
 impl St {
@@ -207,6 +214,7 @@ impl World {
             st: Mutex::new(St {
                 peers,
                 dev_state: 30,
+                nm_dev: NM_DEV.into(),
                 nm_gives_up: Duration::from_secs(45),
                 subnet: [192, 168, 49],
                 ..Default::default()
@@ -366,7 +374,7 @@ impl World {
                     let _ = c
                         .emit_signal(
                             None::<zbus::names::BusName>,
-                            NM_DEV,
+                            self.with(|s| s.nm_dev.clone()).as_str(),
                             "org.freedesktop.NetworkManager.Device.WifiP2P",
                             "PeerAdded",
                             &(p,),
@@ -580,6 +588,74 @@ impl World {
             (s.active, s.dev_state, s.dev_reason) = (Some(4), 30, 36);
             (s.ip4, s.dhcp, s.owner) = (None, None, None);
             s.iface.clear();
+        });
+    }
+
+    /// The Wi-Fi Direct device's state now, told as NetworkManager tells it (Device.StateChanged: new, old, reason).
+    pub async fn set_nm_state(&self, state: u32) {
+        let (old, dev) =
+            self.with(|s| (std::mem::replace(&mut s.dev_state, state), s.nm_dev.clone()));
+        self.note(format!("nm device {dev} {state}"));
+        let c = self.nm.lock().unwrap().clone();
+        if let Some(c) = c {
+            let _ = c
+                .emit_signal(
+                    None::<zbus::names::BusName>,
+                    dev.as_str(),
+                    "org.freedesktop.NetworkManager.Device",
+                    "StateChanged",
+                    &(state, old, 0u32),
+                )
+                .await;
+        }
+    }
+
+    /// NetworkManager drops its Wi-Fi Direct device and makes it anew at `to` in `state` (as it does once
+    /// wpa_supplicant is back after a restart): DeviceRemoved, then DeviceAdded.
+    pub async fn recreate_nm_device(self: &Arc<Self>, to: &str, state: u32) {
+        let old = self.with(|s| {
+            s.dev_state = state;
+            std::mem::replace(&mut s.nm_dev, to.to_string())
+        });
+        self.note(format!("nm device {to} {state}"));
+        let c = self.nm.lock().unwrap().clone();
+        let Some(c) = c else { return };
+        let o = c.object_server();
+        let _ = o.remove::<NDev, _>(old.as_str()).await;
+        let _ = o.remove::<NP2p, _>(old.as_str()).await;
+        let _ = o.at(to, NDev(self.clone(), true)).await;
+        let _ = o.at(to, NP2p(self.clone())).await;
+        for (member, p) in [("DeviceRemoved", old.as_str()), ("DeviceAdded", to)] {
+            let _ = c
+                .emit_signal(
+                    None::<zbus::names::BusName>,
+                    "/org/freedesktop/NetworkManager",
+                    "org.freedesktop.NetworkManager",
+                    member,
+                    &(ObjectPath::try_from(p).unwrap(),),
+                )
+                .await;
+        }
+    }
+
+    /// wpa_supplicant restarts: the Wi-Fi Direct device is unavailable now; after `gone` NetworkManager makes it anew
+    /// at `to` (unavailable still), and `ready` later it is disconnected: ready for a search or a connection.
+    pub fn supplicant_restarts(
+        self: &Arc<Self>,
+        to: &'static str,
+        gone: Duration,
+        ready: Duration,
+    ) {
+        self.with(|s| {
+            s.dev_state = 20;
+            s.calls.push("wpa_supplicant restarts".into());
+        });
+        let w = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(gone).await;
+            w.recreate_nm_device(to, 20).await;
+            tokio::time::sleep(ready).await;
+            w.set_nm_state(30).await;
         });
     }
 }
@@ -800,7 +876,7 @@ impl NRoot {
     fn get_devices(&self) -> Vec<OwnedObjectPath> {
         vec![
             path("/org/freedesktop/NetworkManager/Devices/1"),
-            path(NM_DEV),
+            path(&self.0.with(|s| s.nm_dev.clone())),
         ]
     }
 
@@ -808,14 +884,54 @@ impl NRoot {
     fn add_and_activate_connection2(
         &self,
         settings: HashMap<String, HashMap<String, OwnedValue>>,
-        _device: OwnedObjectPath,
+        device: OwnedObjectPath,
         _specific: OwnedObjectPath,
         opts: HashMap<String, OwnedValue>,
-    ) -> (
-        OwnedObjectPath,
-        OwnedObjectPath,
-        HashMap<String, OwnedValue>,
-    ) {
+    ) -> Result<
+        (
+            OwnedObjectPath,
+            OwnedObjectPath,
+            HashMap<String, OwnedValue>,
+        ),
+        NmRoot,
+    > {
+        let id = arg(&settings["connection"], "id");
+        // NetworkManager's own refusals (nm-manager.c): a device it does not have, and one that is not ready (its
+        // wpa_supplicant away), or goes away as the activation starts.
+        let (current, refused) = self.0.with(|s| {
+            s.activated_on.push(device.to_string());
+            let refused = if s.dev_state < 30 {
+                Some(None)
+            } else if !s.refuse_activations.is_empty() {
+                Some(Some(s.refuse_activations.remove(0)))
+            } else {
+                None
+            };
+            (s.nm_dev.clone(), refused)
+        });
+        if device.as_str() != current {
+            self.0.note(format!(
+                "nm activate refused: no device {}",
+                device.as_str()
+            ));
+            return Err(NmRoot::UnknownDevice(
+                "No device found for the requested iface.".into(),
+            ));
+        }
+        if let Some(anew) = refused {
+            self.0
+                .note(format!("nm activate refused: {id}: device not available"));
+            if let Some(to) = anew {
+                self.0.supplicant_restarts(
+                    to,
+                    Duration::from_millis(150),
+                    Duration::from_millis(150),
+                );
+            }
+            return Err(NmRoot::UnknownConnection(format!(
+                "Connection '{id}' is not available on device p2p-dev-wlan0 because device is not available"
+            )));
+        }
         let p2p = &settings["wifi-p2p"];
         let peer = arg(p2p, "peer");
         let ours: Vec<u8> = match p2p.get("wfd-ies").map(|v| &**v) {
@@ -867,11 +983,11 @@ impl NRoot {
                 }
             });
         });
-        (
+        Ok((
             path("/org/freedesktop/NetworkManager/Settings/7"),
             path(NM_ACTIVE),
             HashMap::new(),
-        )
+        ))
     }
 
     #[zbus(name = "DeactivateConnection")]
@@ -1005,12 +1121,31 @@ enum NmDevice {
     #[zbus(error)]
     ZBus(zbus::Error),
     InvalidArgument(String),
+    /// The device has no wpa_supplicant to ask now (NetworkManager 1.4x says
+    /// `org.freedesktop.NetworkManager.Device.NotActive: WPA Supplicant management interface is currently unavailable.`).
+    NotActive(String),
+}
+
+/// NetworkManager's own errors for an activation it cannot start.
+#[derive(Debug, zbus::DBusError)]
+#[zbus(prefix = "org.freedesktop.NetworkManager")]
+enum NmRoot {
+    #[zbus(error)]
+    ZBus(zbus::Error),
+    UnknownConnection(String),
+    UnknownDevice(String),
 }
 
 #[zbus::interface(name = "org.freedesktop.NetworkManager.Device.WifiP2P")]
 impl NP2p {
     #[zbus(name = "StartFind")]
     fn start_find(&self, opts: HashMap<String, OwnedValue>) -> Result<(), NmDevice> {
+        if self.0.with(|s| s.dev_state < 30) {
+            self.0.note("nm find not active".into());
+            return Err(NmDevice::NotActive(
+                "WPA Supplicant management interface is currently unavailable.".into(),
+            ));
+        }
         let mut keys: Vec<&String> = opts.keys().filter(|k| *k != "timeout").collect();
         keys.sort();
         let takes = self.0.with(|s| s.nm_options);

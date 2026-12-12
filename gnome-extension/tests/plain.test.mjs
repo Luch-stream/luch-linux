@@ -26,6 +26,14 @@ test('a known refusal says what to do; an unknown one is shown as it is', () => 
     assert.match(plainProblem('receiver went away', 'uk'), /увімкнений/);
     assert.match(plainProblem('receiver went away', 'en'), /is on/);
     assert.equal(plainProblem('no document on that receiver', 'en'), 'no document on that receiver');
+    // This computer's Wi-Fi Direct not ready (wpa_supplicant restarting): no D-Bus words, and in the menu's language.
+    const notReady = "Wi-Fi Direct on this computer isn't ready (its Wi-Fi is reconnecting). Try again in a moment.";
+    assert.match(plainProblem(notReady, 'ru'), /Wi-Fi Direct на этом компьютере/);
+    assert.match(plainProblem(notReady, 'uk'), /Wi-Fi Direct на цьому комп’ютері/);
+    assert.equal(plainProblem(notReady, 'en'), notReady);
+    assert.doesNotMatch(plainProblem("the show did not start: NetworkManager refused the Wi-Fi Direct connection: " +
+        "org.freedesktop.NetworkManager.UnknownConnection: Connection 'Luch Miracast: TV' is not available on device " +
+        'p2p-dev-wlan0 because device is not available', 'en'), /freedesktop|NetworkManager/);
     assert.equal(plainProblem(undefined, 'en'), '');
 });
 
@@ -45,6 +53,8 @@ test('the menus have the same words in every language', () => {
         for (const table of ['quietModes', 'soundFormats', 'rungs', 'directSteps', 'mirrorSteps'])
             assert.deepEqual(keys(t[table]), keys(en[table]), table);
     }
+    // luchd's steps of a show over Wi-Fi Direct (p2p/session.rs Say), each in the row.
+    assert.deepEqual(keys(en.mirrorSteps), ['allow', 'asking', 'connecting', 'looking', 'preparing', 'switching']);
     assert.deepEqual(keys(uk.moveReasons), keys(ru.moveReasons));
     assert.deepEqual(keys(en.quietModes), ['ask', 'off', 'on']);
 });
@@ -65,4 +75,14 @@ test('the TV is asked with the word on its button', () => {
     assert.ok(en.allowOnTv('TV').includes('Allow'));
     assert.ok(PROBLEM_WORDS.ru.refused.includes('«Разрешить»'));
     assert.ok(PROBLEM_WORDS.uk.refused.includes('«Дозволити»'));
+});
+
+test('the KDE widget tells refusals with the same words', () => {
+    const plasmoid = new URL('../../packaging/plasmoid/contents/ui/', import.meta.url);
+    assert.equal(readFileSync(new URL('plain.mjs', plasmoid), 'utf8'),
+        readFileSync(new URL('../luch@toxblh.github.io/plain.js', import.meta.url), 'utf8'));
+    const qml = readFileSync(new URL('main.qml', plasmoid), 'utf8');
+    assert.match(qml, /import "plain.mjs" as Plain/);
+    // Why a show did not start: luchctl's last line, in plain words in the widget's language.
+    assert.match(qml, /notice = Plain\.plainProblem\(/);
 });

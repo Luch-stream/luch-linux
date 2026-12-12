@@ -45,6 +45,28 @@ pub const ACTIVATED: u32 = 2;
 /// and some TVs take part in RTSP on any other subnet and then never play.
 pub const OWNER_ADDRESS: Ipv4Addr = Ipv4Addr::new(192, 168, 49, 1);
 
+/// Device states below "disconnected": NetworkManager has no wpa_supplicant to ask for this device now (it restarts,
+/// or the Wi-Fi reconnects); it says "unavailable", or drops the device and makes it anew, "unmanaged" at first.
+pub const UNMANAGED: u32 = 10;
+pub const UNAVAILABLE: u32 = 20;
+pub const DISCONNECTED: u32 = 30;
+/// Why a show or a search over Wi-Fi Direct cannot start now, for the person (front-ends tell it in their language:
+/// plain.js `p2pNotReady`, luch-gui's `p2p-not-ready`). NetworkManager's own words go to the log.
+pub const NOT_READY: &str =
+    "Wi-Fi Direct on this computer isn't ready (its Wi-Fi is reconnecting). Try again in a moment.";
+/// How often the device is looked at while it is waited for, besides NetworkManager's signals.
+const READY_POLL: Duration = Duration::from_millis(500);
+
+/// Whether NetworkManager failed a call because its Wi-Fi Direct device is not ready: a search
+/// (`Device.NotActive: WPA Supplicant management interface is currently unavailable.`), an activation
+/// (`UnknownConnection: Connection '…' is not available on device p2p-dev-… because device is not available`), or our
+/// own wait for it.
+pub fn unready(e: &str) -> bool {
+    e.starts_with(NOT_READY)
+        || e.contains("NetworkManager.Device.NotActive")
+        || (e.contains("UnknownConnection") && e.contains("device is not available"))
+}
+
 const POLL: Duration = Duration::from_millis(250);
 
 /// NetworkManagers (by bus name) that refused `StartFind`'s options: asked with `timeout` alone from then on, until
@@ -339,6 +361,77 @@ impl NmP2p {
         (state, reason)
     }
 
+    /// The Wi-Fi Direct device NetworkManager has now, once it is ready for a search or a connection ("disconnected"
+    /// or further). While wpa_supplicant restarts it is "unavailable", and NetworkManager may drop it and make it anew
+    /// at another path: it is waited for, up to `within`, by NetworkManager's signals (DeviceAdded, StateChanged) and
+    /// a look now and then; `waiting` hears once that it is. Err(NOT_READY, and what the device was) when it is not
+    /// ready by then.
+    pub async fn ready(
+        &self,
+        within: Duration,
+        waiting: &(dyn Fn(&str) + Send + Sync),
+    ) -> Result<NmP2p, String> {
+        // From before the first look, so that no change is missed. Without them (a bus that refuses the match), the
+        // looks alone.
+        let added = self.bus.signals(ROOT, NAME).await;
+        let changed = self
+            .bus
+            .signals_under(
+                "/org/freedesktop/NetworkManager/Devices",
+                DEVICE,
+                "StateChanged",
+            )
+            .await;
+        let (mut added_on, mut changed_on) = (added.is_ok(), changed.is_ok());
+        let (mut added, mut changed) = (added.ok(), changed.ok());
+        let until = tokio::time::Instant::now() + within;
+        let mut told = false;
+        loop {
+            let now = self.current().await;
+            if let Some((dev, state)) = &now {
+                if *state >= DISCONNECTED {
+                    if *dev != self.dev {
+                        eprintln!("[luchd] p2p: NetworkManager's Wi-Fi Direct device is {dev} now");
+                    }
+                    return Ok(NmP2p {
+                        bus: self.bus.clone(),
+                        dev: dev.clone(),
+                    });
+                }
+            }
+            let what = match &now {
+                Some((_, UNMANAGED)) => "unmanaged".to_string(),
+                Some((_, UNAVAILABLE)) => "unavailable".to_string(),
+                Some((_, s)) => format!("in state {s}"),
+                None => "gone".to_string(),
+            };
+            if !told {
+                told = true;
+                waiting(&what);
+            }
+            tokio::select! {
+                m = next_of(&mut added), if added_on => if m.is_none() { added_on = false },
+                m = next_of(&mut changed), if changed_on => if m.is_none() { changed_on = false },
+                _ = tokio::time::sleep(READY_POLL) => {}
+                _ = tokio::time::sleep_until(until) => {
+                    return Err(format!("{NOT_READY} (NetworkManager's Wi-Fi Direct device is {what})"));
+                }
+            }
+        }
+    }
+
+    /// NetworkManager's Wi-Fi Direct device now (its path) and its state; None while it has none.
+    async fn current(&self) -> Option<(String, u32)> {
+        let dev = facts(&self.bus).await.ok()?.p2p?;
+        let state = self
+            .bus
+            .get(&dev, DEVICE, "State")
+            .await
+            .ok()
+            .and_then(|v| bus::uint(&v))?;
+        Some((dev, state))
+    }
+
     /// Waits until NetworkManager has asked wpa_supplicant to connect (or failed).
     pub async fn wait_config(&self, within: Duration) -> bool {
         let until = tokio::time::Instant::now() + within;
@@ -434,6 +527,14 @@ impl NmP2p {
             }
         }
         out
+    }
+}
+
+/// The next message of a stream, if there is one.
+async fn next_of(s: &mut Option<zbus::MessageStream>) -> Option<zbus::Result<zbus::Message>> {
+    match s {
+        Some(s) => futures_util::StreamExt::next(s).await,
+        None => std::future::pending().await,
     }
 }
 

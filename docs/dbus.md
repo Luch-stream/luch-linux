@@ -936,8 +936,9 @@ the show, and it does not replace the error of a call such as `Mirror`.
 ### `MirrorProgress(s id, s state)`
 
 A show to a Miracast TV over Wi-Fi Direct on its way, between `Mirror` and its picture ([miracast.md](miracast.md#over-wi-fi-direct)).
-`state` is JSON: `{"step": "switching" | "looking" | "asking" | "allow" | "connecting", "say": the step in words}`
-("MICE didn't answer, trying Wi-Fi Direct…", "Looking for the TV…", "Asking the TV…", "Waiting for Allow on the TV", "Connecting…"), then `{"step": "on", "say"}` or `{"step":
+`state` is JSON: `{"step": "switching" | "preparing" | "looking" | "asking" | "allow" | "connecting", "say": the step in
+words}` ("MICE didn't answer, trying Wi-Fi Direct…", "Wi-Fi Direct on this computer is getting ready…", "Looking for
+the TV…", "Asking the TV…", "Waiting for Allow on the TV", "Connecting…"), then `{"step": "on", "say"}` or `{"step":
 "failed", "reason"}`. The same step is in `Stats` meanwhile. luchctl prints the words; the GNOME menu shows them in the
 row and tells the TV's Allow.
 

@@ -605,6 +605,40 @@ fn the_fast_mode_is_not_asked_for_on_a_file_that_is_not_there() {
     }
 }
 
+/// The field's laptop: Wi-Fi Direct is not ready while wpa_supplicant restarts. luchd says so in a sentence, and the
+/// card says it in the window's language, with Try Again, never NetworkManager's D-Bus words.
+#[test]
+fn wifi_direct_not_ready_is_said_in_the_window_s_language() {
+    let said = "Wi-Fi Direct on this computer isn't ready (its Wi-Fi is reconnecting). Try again in a moment.";
+    for (lang, title, text) in [
+        (
+            "ru",
+            "Wi-Fi Direct на этом компьютере ещё не готов",
+            "Его Wi-Fi переподключается. Повторите чуть позже.",
+        ),
+        (
+            "uk",
+            "Wi-Fi Direct на цьому комп’ютері ще не готовий",
+            "Його Wi-Fi перепідключається. Повторіть трохи згодом.",
+        ),
+        (
+            "en",
+            "Wi-Fi Direct on this computer isn't ready",
+            "Its Wi-Fi is reconnecting. Try again in a moment.",
+        ),
+    ] {
+        let mut m = model();
+        m.apply(Event::MirrorFailed("a".into(), said.into()), Instant::now());
+        let h = window(m, lang);
+        h.get_by_label(title);
+        h.get_by_label(text);
+        assert!(
+            h.query_by_label_contains("isn't ready (its").is_none(),
+            "{lang}"
+        );
+    }
+}
+
 #[test]
 fn another_way_is_in_reach_after_a_failure() {
     let mut m = model();
