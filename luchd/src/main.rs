@@ -7110,7 +7110,7 @@ async fn airplay_gate(st: &Shared, conn: &Connection, d: &tv::Device) -> fdo::Re
         if let Some(until) = s.airplay_locked.get(id).copied() {
             let now = Instant::now();
             if until > now {
-                let e = airplay::session::Fail::Locked(until - now);
+                let e = airplay::session::Fail::Locked(until - now, None);
                 eprintln!("[luchd] {name}: AirPlay: not tried, {e}");
                 return Err(fdo::Error::Failed(format!("{name}: {e}")));
             }
@@ -7202,11 +7202,14 @@ async fn airplay_refusal(
                 "{name} asks for its AirPlay password again, the one typed did not work: `luchctl pair {id} <password>`"
             ))
         }
-        Fail::Busy => fdo::Error::Failed(format!("{name} is busy playing for another device")),
-        Fail::Locked(d) => {
+        Fail::Busy(None) => {
+            fdo::Error::Failed(format!("{name} is busy playing for another device"))
+        }
+        e @ Fail::Busy(Some(_)) => fdo::Error::Failed(format!("{name}: {e}")),
+        Fail::Locked(d, step) => {
             airplay_lock(st, id, d).await;
             airplay_ask_over(st, conn, id).await;
-            fdo::Error::Failed(format!("{name}: {}", Fail::Locked(d)))
+            fdo::Error::Failed(format!("{name}: {}", Fail::Locked(d, step)))
         }
         e @ (Fail::Refused(_) | Fail::Unpaired(_)) => {
             fdo::Error::AccessDenied(format!("{name}: {e}"))
@@ -8101,7 +8104,7 @@ async fn airplay_pair(
         if let Some(until) = s.airplay_locked.get(id).copied() {
             let now = Instant::now();
             if until > now {
-                let e = airplay::session::Fail::Locked(until - now);
+                let e = airplay::session::Fail::Locked(until - now, None);
                 eprintln!("[luchd] {name}: AirPlay pairing: the code typed is not sent, {e}");
                 return Err(fdo::Error::AccessDenied(format!("{name}: {e}")));
             }
@@ -8236,9 +8239,9 @@ async fn airplay_paired(
         Ok(pairing) => {
             airplay::save_pairing(dir, &d.id, &d.name, &pairing).map_err(|e| e.to_string())
         }
-        Err(airplay::session::Fail::Locked(t)) => {
+        Err(airplay::session::Fail::Locked(t, step)) => {
             airplay_lock(st, &d.id, t).await;
-            Err(airplay::session::Fail::Locked(t).to_string())
+            Err(airplay::session::Fail::Locked(t, step).to_string())
         }
         Err(e) => Err(e.to_string()),
     }
