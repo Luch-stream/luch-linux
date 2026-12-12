@@ -1,0 +1,44 @@
+/* Luch's Quick Settings menu: a TV's name over its state, and its options as lines of small round icon buttons
+ * (the Shell's own, as in the menu's top row), the one in use in the accent colour (the Shell's own from GNOME 47,
+ * its blue before). The theme gives the hover, the focus ring and the light or dark colours; the menu's selectors
+ * are matched in specificity so that these sizes win. */
+.luch-row-subtitle {
+    font-size: smaller;
+}
+
+.luch-options {
+    margin-left: 12px;
+}
+
+.luch-buttons {
+    padding-top: 3px;
+    padding-bottom: 3px;
+    spacing: 8px;
+}
+
+.luch-button-box {
+    spacing: 4px;
+}
+
+.quick-settings .luch-button {
+    padding: 6px;
+}
+
+.quick-settings .luch-button:checked {
+    background-color: #3584e4;
+    background-color: -st-accent-color;
+    color: #ffffff;
+    color: -st-accent-fg-color;
+}
+
+.quick-settings .luch-expander {
+    padding: 4px;
+}
+
+.luch-caption {
+    font-size: smaller;
+}
+
+.luch-tooltip {
+    text-align: left;
+}

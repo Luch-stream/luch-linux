@@ -1,11 +1,12 @@
-// How a TV is reached, in the Quick Settings menu: the way's icon on the row, small badges for what it can do, and
-// in the row's menu every way to that TV with one line on what it is, the one in use marked (ways.js decides what).
+// The rows of buttons in a TV's options in the Quick Settings menu: how to show it, what to send, the TV's own
+// actions, and how it is reached (every way to that TV as one line, the one in use marked; ways.js decides what).
 // SPDX-License-Identifier: GPL-3.0-or-later
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Clutter from 'gi://Clutter';
 import Pango from 'gi://Pango';
 import St from 'gi://St';
+import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import * as Ways from './ways.js';
 
@@ -28,46 +29,107 @@ export function icon(what, isBadge = false) {
     return ICONS.get(name);
 }
 
-/** A name over its line in smaller type, for one way in the list; the line wraps rather than loses its end. */
-function twoLines(label, name, line) {
-    label.clutter_text.line_wrap = true;
-    label.clutter_text.ellipsize = Pango.EllipsizeMode.NONE;
-    const text = GLib.markup_escape_text(name, -1) +
-        (line ? `\n<small>${GLib.markup_escape_text(line, -1)}</small>` : '');
-    label.clutter_text.set_markup(text);
-}
-
-/** The row's badges, small and dim after its name: low delay, the screen, videos, sound only, a speaker. */
-export function addBadges(item, view) {
-    if (view.badges.length === 0)
-        return;
-    const box = new St.BoxLayout({y_align: Clutter.ActorAlign.CENTER, style: 'spacing: 4px; margin: 0 6px;'});
-    for (const b of view.badges)
-        box.add_child(new St.Icon({gicon: icon(b, true), icon_size: 12, opacity: 170}));
-    item.insert_child_above(box, item.label);
+/** A hint under a button while the pointer rests on it or it has the keyboard's focus: the Shell's own tooltip. */
+function addTooltip(button, text) {
+    let label = null;
+    let timer = 0;
+    const hide = () => {
+        if (timer)
+            GLib.source_remove(timer);
+        timer = 0;
+        label?.destroy();
+        label = null;
+    };
+    const show = () => {
+        timer = 0;
+        if (label || !button.mapped)
+            return GLib.SOURCE_REMOVE;
+        label = new St.Label({style_class: 'dash-label luch-tooltip', text});
+        label.clutter_text.line_wrap = true;
+        label.clutter_text.ellipsize = Pango.EllipsizeMode.NONE;
+        Main.layoutManager.uiGroup.add_child(label);
+        const [, natural] = label.get_preferred_width(-1);
+        label.width = Math.min(natural, 360);
+        const [x, y] = button.get_transformed_position();
+        const monitor = Main.layoutManager.findMonitorForActor(button) ?? Main.layoutManager.primaryMonitor;
+        const left = Math.max(monitor.x, Math.min(x, monitor.x + monitor.width - label.width));
+        label.set_position(Math.round(left), Math.round(y + button.height + 4));
+        return GLib.SOURCE_REMOVE;
+    };
+    button.connect('notify::hover', () => {
+        if (button.hover && !timer && !label)
+            timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 500, show);
+        else if (!button.hover && !button.has_key_focus())
+            hide();
+    });
+    button.connect('key-focus-in', () => show());
+    button.connect('key-focus-out', () => hide());
+    button.connect('notify::mapped', () => !button.mapped && hide());
+    button.connect('destroy', hide);
 }
 
 /**
- * The end of a row's menu: every way to the TV, each with its icon and one line, the automatic one said so and the
- * one in use marked; what the way in use cannot do, greyed with why. Picking a way calls `pick(kind)`, the
- * automatic one `pick(null)`.
+ * One line of small round buttons in a row's options, each with its icon and its name (said by a screen reader,
+ * shown in the line's caption while the pointer or the keyboard is on it). `buttons`: {name, icon (an icon name or
+ * a Gio.Icon), hint (a longer tooltip), checked (a toggle: the one in use), run}. The caption says `caption` the
+ * rest of the time. Clicking runs `run`; it closes the menu unless `stay`. Arrow keys move between the buttons.
+ */
+export function addButtons(menu, buttons, {caption = '', stay = false, label = ''} = {}) {
+    if (buttons.length === 0)
+        return null;
+    const item = new PopupMenu.PopupBaseMenuItem({reactive: false, can_focus: false});
+    item.add_style_class_name('luch-buttons');
+    if (label)
+        item.accessible_name = label;
+    const box = new St.BoxLayout({style_class: 'luch-button-box', y_align: Clutter.ActorAlign.CENTER});
+    item.add_child(box);
+    const said = new St.Label({style_class: 'luch-caption', text: caption, x_expand: true,
+        y_align: Clutter.ActorAlign.CENTER});
+    said.clutter_text.ellipsize = Pango.EllipsizeMode.END;
+    said.opacity = 190;
+    item.add_child(said);
+    const made = [];
+    for (const b of buttons) {
+        const params = {
+            style_class: 'icon-button luch-button', can_focus: true, accessible_name: b.name,
+            child: new St.Icon({icon_size: 16, ...(typeof b.icon === 'string' ? {icon_name: b.icon} : {gicon: b.icon})}),
+        };
+        if (b.checked !== undefined)
+            Object.assign(params, {toggle_mode: true, checked: b.checked});
+        const button = new St.Button(params);
+        const over = () => (said.text = b.name);
+        const back = () => (said.text = caption);
+        button.connect('notify::hover', () => (button.hover ? over() : !button.has_key_focus() && back()));
+        button.connect('key-focus-in', over);
+        button.connect('key-focus-out', back);
+        if (b.hint && b.hint !== b.name)
+            addTooltip(button, b.hint);
+        button.connect('clicked', () => {
+            // A toggle stays as it was until the menu is drawn again with what was picked.
+            if (b.checked !== undefined)
+                button.checked = b.checked;
+            b.run();
+            if (!stay)
+                item.activate(Clutter.get_current_event());
+        });
+        box.add_child(button);
+        made.push(button);
+    }
+    menu.addMenuItem(item);
+    return made;
+}
+
+/**
+ * The end of a row's options: the way to the TV as one line of buttons, the one in use marked and named, each way's
+ * words (and what the one in use cannot do) in its tooltip; nothing when there is no choice. Picking a way calls
+ * `pick(kind)`, the automatic one `pick(null)`; the menu stays open, drawn again for that way.
  */
 export function addWays(menu, view, w, pick) {
-    menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem(view.ways.length > 1 ? w.otherWays : w.ways));
-    for (const x of view.ways) {
-        const item = new PopupMenu.PopupImageMenuItem(x.name, icon(x.way) ?? 'video-display-symbolic');
-        twoLines(item.label, x.auto ? `${x.name} · ${w.auto}` : x.name, x.line);
-        if (view.ways.length > 1) {
-            item.setOrnament(x.chosen ? PopupMenu.Ornament.DOT : PopupMenu.Ornament.NONE);
-            item.connect('activate', () => pick(x.auto ? null : x.kind));
-        } else {
-            item.reactive = false;
-        }
-        menu.addMenuItem(item);
-    }
-    for (const why of Ways.missing(view, w)) {
-        const item = new PopupMenu.PopupMenuItem(why, {reactive: false});
-        item.setSensitive(false);
-        menu.addMenuItem(item);
-    }
+    const c = Ways.choice(view, w);
+    if (!c)
+        return null;
+    return addButtons(menu, c.items.map(x => ({
+        name: x.name, hint: x.hint, checked: x.chosen, icon: icon(x.way) ?? 'video-display-symbolic',
+        run: () => pick(x.pick),
+    })), {caption: c.label, label: c.label, stay: true});
 }
