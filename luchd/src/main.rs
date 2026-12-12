@@ -324,21 +324,21 @@ fn listed(s: &State, r: &Receiver) -> bool {
 /// Asks each receiver mDNS found, but those connected now, with a connection to its port, all at once (a second
 /// at most); those that do not answer are left out of the list until they do. True if that set changed.
 async fn check_mdns(st: &Shared) -> bool {
-    let asked: Vec<(String, String, String, u16)> = {
+    let asked: Vec<Receiver> = {
         let s = st.lock().await;
         s.found
             .values()
             .filter(|r| !r.service.is_empty() && !s.conns.contains_key(&r.id))
-            .map(|r| (r.id.clone(), r.name.clone(), r.address.clone(), r.port))
+            .cloned()
             .collect()
     };
-    let answered =
-        futures_util::future::join_all(asked.iter().map(|(_, _, a, p)| answers(a, *p))).await;
+    // Any of its addresses (PROTOCOL.md 2): one it announced but does not listen on hides nothing.
+    let answered = futures_util::future::join_all(asked.iter().map(answers_any)).await;
     let quiet: Vec<(String, String)> = asked
         .into_iter()
         .zip(answered)
         .filter(|(_, ok)| !ok)
-        .map(|((id, name, ..), _)| (id, name))
+        .map(|(r, _)| (r.id, r.name))
         .collect();
     let ids: std::collections::HashSet<String> = quiet.iter().map(|q| q.0.clone()).collect();
     let mut s = st.lock().await;
@@ -482,7 +482,11 @@ async fn answers_any(r: &Receiver) -> bool {
         .collect();
     tokio::time::timeout(
         Duration::from_secs(1),
-        reach::race(&targets, reach::NEXT_AFTER, tokio::net::TcpStream::connect),
+        reach::race(
+            &targets,
+            reach::PROBE_NEXT_AFTER,
+            tokio::net::TcpStream::connect,
+        ),
     )
     .await
     .is_ok_and(|c| c.is_ok())
@@ -4907,25 +4911,27 @@ async fn reach_receiver(r: &mut Receiver, port: u16) -> io::Result<tokio::net::T
     .await
     {
         Ok((stream, won, failed)) => {
+            let text = &all.iter().find(|(_, s)| *s == won).expect("one of them").0;
             if !failed.is_empty() {
-                let text = &all.iter().find(|(_, s)| *s == won).expect("one of them").0;
                 eprintln!(
                     "[luchd] {} answered at {}, not at {}",
                     r.name,
                     p::addr::host_port(text, port),
                     reach::said(&failed)
                 );
-                if *text != r.address {
-                    let old = std::mem::replace(&mut r.address, text.clone());
-                    r.others.retain(|a| a != text);
-                    r.others.insert(0, old);
-                }
+            }
+            // Another than the first answered (the first refused, or was silent past the race's step): that one
+            // is its address now, the first after it.
+            if *text != r.address {
+                let old = std::mem::replace(&mut r.address, text.clone());
+                r.others.retain(|a| a != text);
+                r.others.insert(0, old);
             }
             Ok(stream)
         }
         Err(failed) => {
             let kind = failed
-                .last()
+                .first()
                 .map(|(_, e)| e.kind())
                 .unwrap_or(io::ErrorKind::NotConnected);
             Err(io::Error::new(kind, reach::said(&failed)))
@@ -9551,21 +9557,39 @@ async fn resolve(
         .into_iter()
         .filter_map(|r| r.as_ref()?.as_ref().ok().map(|r| r.7.clone()))
         .collect();
-    // An IPv6 answer that came first leaves the IPv4 lookup not waited for: its A records as far as the cache has
-    // them, so that a receiver whose IPv6 address does not answer is still reached over IPv4 (PROTOCOL.md 2).
-    if v4.is_none() && !host.is_empty() {
-        found.extend(host_records(sys, ifindex, &host, 1).await);
-    }
-    if !found.iter().any(|a| discovery::usable_v4(a)) && !host.is_empty() {
-        found.extend(host_records(sys, ifindex, &host, 28).await);
+    // Avahi resolves one address of a family. Unless that is an IPv4 one on a LAN subnet here, which is taken
+    // first, all the host's A records (the one resolved may be its Docker bridge's, or the IPv4 lookup not waited
+    // for) and, without a usable IPv4 one, its AAAA records, together, as far as the cache has them (PROTOCOL.md 2).
+    let own = reach::own();
+    if !host.is_empty() && !found.iter().any(|a| reach::on_own_lan(a, &own)) {
+        let want_v6 = !found.iter().any(|a| discovery::usable_v4(a));
+        let (a, aaaa) = tokio::join!(host_records(sys, ifindex, &host, 1), async {
+            if want_v6 {
+                host_records(sys, ifindex, &host, 28).await
+            } else {
+                Vec::new()
+            }
+        });
+        found.extend(a);
+        found.extend(aaaa);
     }
     let pairs: Vec<(&str, &str)> = found.iter().map(|a| (a.as_str(), here.as_str())).collect();
-    let mut tried = reach::ordered(&pairs, &reach::own()).into_iter();
+    let mut tried = reach::ordered(&pairs, &own).into_iter();
     let Some(address) = tried.next() else {
-        return Ok(Err(format!(
-            "found on {here}, which is not a LAN (a VPN, a container's or a virtual machine's network), \
-             with no address to reach it there"
-        )));
+        return Ok(Err(if luch_proto::addr::not_a_lan(&here) {
+            format!(
+                "found on {here}, which is not a LAN (a VPN, a container's or a virtual machine's network), \
+                 with no address to reach it there"
+            )
+        } else if found.is_empty() {
+            format!("found on {here} with no address resolved")
+        } else {
+            format!(
+                "found on {here} only at addresses of this computer's own container or virtual machine \
+                 bridges ({}), which lead nowhere else",
+                found.join(", ")
+            )
+        }));
     };
     Ok(Ok(Receiver {
         name: t.get("name").cloned().unwrap_or_else(|| service.clone()),

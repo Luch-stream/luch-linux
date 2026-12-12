@@ -198,13 +198,27 @@ async fn remember(st: &Shared, conn: &Connection, r: &Receiver) {
     }
     let mut s = st.lock().await;
     s.via.entry(r.id.clone()).or_default().insert("mdns");
-    if let Some(old) = s.found.get(&r.id) {
-        if old == r
-            || (old.ifindex != r.ifindex && (old.ifname == lan_iface() || r.ifname != lan_iface()))
-        {
+    let mut r = r.clone();
+    if let Some(old) = s.found.get_mut(&r.id) {
+        if old.ifindex != r.ifindex && (old.ifname == lan_iface() || r.ifname != lan_iface()) {
+            return;
+        }
+        r = kept_order(old, r);
+        if *old == r {
+            return;
+        }
+        // Only another address to try came or went (Avahi answered the other family first this time): kept
+        // quietly, nothing for a person to see.
+        let bare = |x: &Receiver| Receiver {
+            others: Vec::new(),
+            ..x.clone()
+        };
+        if bare(old) == bare(&r) {
+            *old = r;
             return;
         }
     }
+    let r = &r;
     eprintln!(
         "[luchd] found: {} id={} {}:{} via {}",
         r.name, r.id, r.address, r.port, r.ifname
@@ -212,6 +226,26 @@ async fn remember(st: &Shared, conn: &Connection, r: &Receiver) {
     s.found.insert(r.id.clone(), r.clone());
     drop(s);
     changed(conn).await;
+}
+
+/// A receiver resolved anew (`new`), its addresses in the order of the one listed (`old`) while that one's address is
+/// still among them: the address a connection last answered at stays first, a minute's resolution does not undo it.
+pub(crate) fn kept_order(old: &Receiver, mut new: Receiver) -> Receiver {
+    if old.address == new.address {
+        return new;
+    }
+    if !new.others.contains(&old.address) {
+        return new;
+    }
+    let mut all: Vec<String> = std::iter::once(new.address.clone())
+        .chain(new.others.iter().cloned())
+        .filter(|a| *a != old.address)
+        .collect();
+    // The old order for those it had, the new ones after.
+    all.sort_by_key(|a| old.others.iter().position(|o| o == a).unwrap_or(usize::MAX));
+    new.address = old.address.clone();
+    new.others = all;
+    new
 }
 
 /// Which of a receiver's addresses to connect to, of those mDNS resolved with the interface each came on
@@ -478,6 +512,45 @@ mod tests {
         assert_eq!(record(28, &rdata).as_deref(), Some("2001::20"));
         assert_eq!(record(1, &rdata), None);
         assert_eq!(record(16, &[1, 2, 3, 4]), None);
+    }
+
+    fn rx(address: &str, others: &[&str]) -> Receiver {
+        Receiver {
+            id: "id".into(),
+            name: "TV".into(),
+            model: String::new(),
+            address: address.into(),
+            others: others.iter().map(|o| o.to_string()).collect(),
+            ifname: "wlan0".into(),
+            ifindex: 3,
+            port: 47800,
+            tls_port: 47802,
+            service: "TV".into(),
+        }
+    }
+
+    /// The address a connection answered at stays first when the minute's resolution comes in the order of the rule.
+    #[test]
+    fn a_new_resolution_keeps_the_address_that_answered_first() {
+        let old = rx("2001:db8::26", &["192.168.0.26"]);
+        let new = rx("192.168.0.26", &["2001:db8::26"]);
+        assert_eq!(kept_order(&old, new), old);
+        // Gone from what mDNS says now: the new order.
+        let new = rx("192.168.0.26", &[]);
+        assert_eq!(kept_order(&old, new.clone()), new);
+        // A new address comes after those it had.
+        let old = rx("192.168.0.26", &["fe80::1%wlan0"]);
+        let new = rx(
+            "10.0.0.5",
+            &["192.168.0.26", "2001:db8::26", "fe80::1%wlan0"],
+        );
+        assert_eq!(
+            kept_order(&old, new),
+            rx(
+                "192.168.0.26",
+                &["fe80::1%wlan0", "10.0.0.5", "2001:db8::26"]
+            )
+        );
     }
 
     /// An IPv4-only receiver is not held up by its AAAA lookup (Avahi answers it only by giving up), an IPv6-only one

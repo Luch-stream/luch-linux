@@ -112,32 +112,16 @@ pub fn txt_of(model: &str, id: &str, name: &str, decoders: &[&str], tls_port: u1
 }
 
 #[cfg(feature = "desktop")]
-/// The service in Avahi (PROTOCOL.md 2): registered on each interface `on` gives (luch_proto::addr::announce: never a
-/// Docker or VM bridge, a tunnel only when it is the only network), in the families it has there and listens on; on
-/// every interface in both as before when there is nothing to name (no address read).
-async fn announce(
-    name: &str,
-    port: u16,
+/// Avahi's interface index and protocol for each interface of `on` (-1 for both families, 0 IPv4, 1 IPv6). Nothing
+/// to name (no address read, or no interface of the plan found by its name): every interface, in the families it
+/// listens on (`both`), as before.
+fn avahi_targets(
     on: &[(String, bool, bool)],
-    txt: &[String],
-) -> zbus::Result<(Connection, OwnedObjectPath)> {
-    let sys = Connection::system().await?;
-    let group: OwnedObjectPath = sys
-        .call_method(Some(AVAHI), "/", Some(AVAHI_SERVER), "EntryGroupNew", &())
-        .await?
-        .body()
-        .deserialize()?;
-    add_services(&sys, &group, name, port, on, txt).await?;
-    Ok((sys, group))
-}
-
-#[cfg(feature = "desktop")]
-/// Avahi's interface index and protocol for each interface of `on`: -1 for both families, 0 IPv4, 1 IPv6.
-fn avahi_targets(on: &[(String, bool, bool)], index: impl Fn(&str) -> u32) -> Vec<(i32, i32)> {
-    if on.is_empty() {
-        return vec![(-1, -1)];
-    }
-    on.iter()
+    both: bool,
+    index: impl Fn(&str) -> u32,
+) -> Vec<(i32, i32)> {
+    let named: Vec<(i32, i32)> = on
+        .iter()
         .filter_map(|(n, v4, v6)| {
             let i = index(n);
             (i != 0).then_some((
@@ -149,75 +133,139 @@ fn avahi_targets(on: &[(String, bool, bool)], index: impl Fn(&str) -> u32) -> Ve
                 },
             ))
         })
-        .collect()
-}
-
-#[cfg(feature = "desktop")]
-async fn add_services(
-    sys: &Connection,
-    group: &OwnedObjectPath,
-    name: &str,
-    port: u16,
-    on: &[(String, bool, bool)],
-    txt: &[String],
-) -> zbus::Result<()> {
-    let eg = Some("org.freedesktop.Avahi.EntryGroup");
-    let txt: Vec<Vec<u8>> = txt.iter().map(|t| t.clone().into_bytes()).collect();
-    let index = |n: &str| {
-        std::ffi::CString::new(n)
-            // SAFETY: a plain lookup by a valid C string.
-            .map(|c| unsafe { libc::if_nametoindex(c.as_ptr()) })
-            .unwrap_or(0)
-    };
-    for (iface, proto) in avahi_targets(on, index) {
-        let args = (
-            iface,
-            proto,
-            0u32,
-            format!("{name} \u{b7} Luch"),
-            luch_proto::RECEIVER_TYPE,
-            "",
-            "",
-            port,
-            txt.clone(),
-        );
-        sys.call_method(Some(AVAHI), group, eg, "AddService", &args)
-            .await?;
+        .collect();
+    if named.is_empty() {
+        return vec![(-1, if both { -1 } else { 0 })];
     }
-    sys.call_method(Some(AVAHI), group, eg, "Commit", &())
-        .await?;
-    Ok(())
+    named
 }
 
 #[cfg(feature = "desktop")]
-/// Keeps the service on the interfaces of now: Wi-Fi joined after the start, a cable pulled, a bridge come up are
-/// registered anew within `every`.
-async fn follow_interfaces(
+/// An interface's index and Avahi's protocol on it (`avahi_targets`).
+type Target = (i32, i32);
+
+#[cfg(feature = "desktop")]
+/// What changes between two sets of targets: those to withdraw, then those to add (in that order, so that the
+/// every-interface registration never meets a named one of the same service).
+fn target_changes(was: &[Target], now: &[Target]) -> (Vec<Target>, Vec<Target>) {
+    (
+        was.iter().filter(|t| !now.contains(t)).copied().collect(),
+        now.iter().filter(|t| !was.contains(t)).copied().collect(),
+    )
+}
+
+#[cfg(feature = "desktop")]
+/// The service in Avahi (PROTOCOL.md 2): one entry group per interface it is registered on, so that a change on one
+/// interface (a cable pulled, Wi-Fi joined, an address no longer tentative) withdraws nothing on the others.
+struct Avahi {
     sys: Connection,
-    group: OwnedObjectPath,
-    (name, port, txt): (String, u16, Vec<String>),
-    listen: Ipv4Addr,
-    mut on: Vec<(String, bool, bool)>,
-    every: std::time::Duration,
-) {
-    loop {
-        tokio::time::sleep(every).await;
-        let now = announce_ifaces(&announced_on(listen, None));
-        if now == on {
-            continue;
-        }
+    groups: Vec<((i32, i32), OwnedObjectPath)>,
+    name: String,
+    port: u16,
+    txt: Vec<Vec<u8>>,
+}
+
+#[cfg(feature = "desktop")]
+impl Avahi {
+    async fn new(name: &str, port: u16, txt: &[String]) -> zbus::Result<Self> {
+        Ok(Self {
+            sys: Connection::system().await?,
+            groups: Vec::new(),
+            name: format!("{name} \u{b7} Luch"),
+            port,
+            txt: txt.iter().map(|t| t.clone().into_bytes()).collect(),
+        })
+    }
+
+    /// Registered on `now` alone: the groups of targets gone freed first, then one made for each new target.
+    async fn sync(&mut self, now: &[(i32, i32)]) -> zbus::Result<()> {
+        let was: Vec<(i32, i32)> = self.groups.iter().map(|g| g.0).collect();
+        let (gone, new) = target_changes(&was, now);
         let eg = Some("org.freedesktop.Avahi.EntryGroup");
-        let reset = sys.call_method(Some(AVAHI), &group, eg, "Reset", &()).await;
-        match reset {
-            Ok(_) => match add_services(&sys, &group, &name, port, &now, &txt).await {
-                Ok(()) => {
-                    eprintln!("[luch-recv] announced on {}", names(&now));
-                    on = now;
-                }
-                Err(e) => eprintln!("[luch-recv] cannot announce anew: {e}"),
-            },
-            Err(e) => eprintln!("[luch-recv] cannot announce anew: {e}"),
+        for t in gone {
+            if let Some(i) = self.groups.iter().position(|g| g.0 == t) {
+                let (_, path) = self.groups.remove(i);
+                let _ = self
+                    .sys
+                    .call_method(Some(AVAHI), &path, eg, "Free", &())
+                    .await;
+            }
         }
+        for (iface, proto) in new {
+            let group: OwnedObjectPath = self
+                .sys
+                .call_method(Some(AVAHI), "/", Some(AVAHI_SERVER), "EntryGroupNew", &())
+                .await?
+                .body()
+                .deserialize()?;
+            let args = (
+                iface,
+                proto,
+                0u32,
+                self.name.as_str(),
+                luch_proto::RECEIVER_TYPE,
+                "",
+                "",
+                self.port,
+                self.txt.clone(),
+            );
+            let added = async {
+                self.sys
+                    .call_method(Some(AVAHI), &group, eg, "AddService", &args)
+                    .await?;
+                self.sys
+                    .call_method(Some(AVAHI), &group, eg, "Commit", &())
+                    .await
+            }
+            .await;
+            match added {
+                Ok(_) => self.groups.push(((iface, proto), group)),
+                Err(e) => {
+                    let _ = self
+                        .sys
+                        .call_method(Some(AVAHI), &group, eg, "Free", &())
+                        .await;
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "desktop")]
+fn index_of(n: &str) -> u32 {
+    std::ffi::CString::new(n)
+        // SAFETY: a plain lookup by a valid C string.
+        .map(|c| unsafe { libc::if_nametoindex(c.as_ptr()) })
+        .unwrap_or(0)
+}
+
+#[cfg(feature = "desktop")]
+/// Announces the receiver and keeps it on the interfaces of now: Wi-Fi joined after the start, a cable pulled, an
+/// interface made anew under its name (another index) are registered anew within `every`; a registration that
+/// failed is tried again then.
+async fn announce_and_follow(mut av: Avahi, listen: Ipv4Addr, every: std::time::Duration) {
+    let both = listen.is_unspecified();
+    let mut told = None;
+    loop {
+        let on = announce_ifaces(&announced_on(listen, None));
+        let now = avahi_targets(&on, both, index_of);
+        let was: Vec<(i32, i32)> = av.groups.iter().map(|g| g.0).collect();
+        if now != was || told.is_none() {
+            match av.sync(&now).await {
+                Ok(()) => {
+                    if told.as_ref() != Some(&on) {
+                        eprintln!("[luch-recv] announced on {}", names(&on));
+                    }
+                    told = Some(on);
+                }
+                Err(e) => {
+                    eprintln!("[luch-recv] cannot announce on the network ({e}); tried again")
+                }
+            }
+        }
+        tokio::time::sleep(every).await;
     }
 }
 
@@ -469,8 +517,6 @@ pub struct Running {
     pub receiver: Arc<control::Receiver>,
     pub plain_port: u16,
     pub tls_port: u16,
-    #[cfg(feature = "desktop")]
-    _announced: Option<(Connection, OwnedObjectPath)>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -565,33 +611,20 @@ pub async fn start(opts: Options, prompt: Arc<dyn desktop::Prompt>) -> std::io::
         eprintln!("[luch-recv] senders add it by hand with `luchctl add {link}`");
     }
     #[cfg(feature = "desktop")]
-    let announced = if opts.announce {
+    if opts.announce {
         let model = rx.media.about().model;
         let txt = txt_of(&model, &rx.id, &rx.name, &decoders, tls_port);
-        let on = announce_ifaces(&announced_on(opts.listen, None));
-        match announce(&rx.name, plain_port, &on, &txt).await {
-            Ok(a) => {
-                eprintln!("[luch-recv] announced on {}", names(&on));
-                tasks.push(tokio::spawn(follow_interfaces(
-                    a.0.clone(),
-                    a.1.clone(),
-                    (rx.name.clone(), plain_port, txt),
-                    opts.listen,
-                    on,
-                    std::time::Duration::from_secs(15),
-                )));
-                Some(a)
-            }
-            Err(e) => {
-                eprintln!(
-                    "[luch-recv] cannot announce on the network ({e}); senders must use the address"
-                );
-                None
-            }
+        match Avahi::new(&rx.name, plain_port, &txt).await {
+            Ok(av) => tasks.push(tokio::spawn(announce_and_follow(
+                av,
+                opts.listen,
+                std::time::Duration::from_secs(15),
+            ))),
+            Err(e) => eprintln!(
+                "[luch-recv] cannot announce on the network ({e}); senders must use the address"
+            ),
         }
-    } else {
-        None
-    };
+    }
     #[cfg(not(feature = "desktop"))]
     if opts.announce {
         eprintln!("[luch-recv] built without Avahi (the desktop feature): the program announces this receiver itself");
@@ -600,8 +633,6 @@ pub async fn start(opts: Options, prompt: Arc<dyn desktop::Prompt>) -> std::io::
         receiver: rx,
         plain_port,
         tls_port,
-        #[cfg(feature = "desktop")]
-        _announced: announced,
         tasks,
     })
 }
@@ -633,13 +664,48 @@ mod tests {
             ("eth0".to_string(), true, false),
             ("gone0".to_string(), true, true),
         ];
-        assert_eq!(avahi_targets(&on, index), [(3, -1), (2, 0)]);
+        assert_eq!(avahi_targets(&on, true, index), [(3, -1), (2, 0)]);
         assert_eq!(
-            avahi_targets(&[("wlan0".into(), false, true)], index),
+            avahi_targets(&[("wlan0".into(), false, true)], true, index),
             [(3, 1)]
         );
-        // Nothing read: every interface in both families, as before.
-        assert_eq!(avahi_targets(&[], index), [(-1, -1)]);
+        // Nothing read: every interface, in the families it listens on.
+        assert_eq!(avahi_targets(&[], true, index), [(-1, -1)]);
+        assert_eq!(avahi_targets(&[], false, index), [(-1, 0)]);
+        // Nothing found by its name either.
+        assert_eq!(
+            avahi_targets(&[("gone0".into(), true, true)], false, index),
+            [(-1, 0)]
+        );
+    }
+
+    /// Only what changed is withdrawn and added: Ethernet pulled leaves Wi-Fi's registration alone; an interface made
+    /// anew under its name (another index) is registered anew; the every-interface one goes before named ones come.
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn only_what_changed_is_registered_anew() {
+        assert_eq!(
+            target_changes(&[(3, -1), (2, 0)], &[(3, -1)]),
+            (vec![(2, 0)], vec![])
+        );
+        assert_eq!(
+            target_changes(&[(3, -1)], &[(7, -1)]),
+            (vec![(3, -1)], vec![(7, -1)])
+        );
+        assert_eq!(
+            target_changes(&[(-1, -1)], &[(3, -1)]),
+            (vec![(-1, -1)], vec![(3, -1)])
+        );
+        // An IPv6 address no longer tentative: that interface alone, in both families now.
+        assert_eq!(
+            target_changes(&[(3, 0), (2, 0)], &[(3, -1), (2, 0)]),
+            (vec![(3, 0)], vec![(3, -1)])
+        );
+        // The same set in another order (the default route moved): nothing.
+        assert_eq!(
+            target_changes(&[(3, -1), (2, 0)], &[(2, 0), (3, -1)]),
+            (vec![], vec![])
+        );
     }
 
     /// The interfaces of the default routes, IPv4's and IPv6's: a reject route on lo (the kernel's own) is none.

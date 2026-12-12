@@ -320,10 +320,14 @@ pub fn order(found: &[(&str, &str)], own: &[(&str, IpAddr, u8)]) -> Vec<String> 
         }
         let mut on_lan = false;
         if !is_link_local(h.ip) {
+            // The most specific; of two as specific, the first (as runner/addresses.py takes it).
             let holding = own
                 .iter()
                 .filter(|(_, net, prefix)| within(h.ip, *net, *prefix))
-                .max_by_key(|(_, _, prefix)| *prefix);
+                .fold(None::<&(&str, IpAddr, u8)>, |best, o| match best {
+                    Some(b) if b.2 >= o.2 => Some(b),
+                    _ => Some(o),
+                });
             if let Some((i, _, _)) = holding {
                 if not_a_lan(i) && !peer_to_peer(i) {
                     continue;
@@ -684,6 +688,21 @@ mod tests {
     fn cidr(s: &str) -> (IpAddr, u8) {
         let (a, p) = s.split_once('/').unwrap();
         (ip(a), p.parse().unwrap())
+    }
+
+    /// Two own subnets as specific holding the address: the first decides, as the reference takes it.
+    #[test]
+    fn of_two_own_subnets_as_specific_the_first_decides() {
+        let lan_first = [
+            ("eth0", ip("10.1.0.5"), 16),
+            ("docker0", ip("10.1.0.1"), 16),
+        ];
+        assert_eq!(order(&[("10.1.0.7", "eth0")], &lan_first), ["10.1.0.7"]);
+        let bridge_first = [
+            ("docker0", ip("10.1.0.1"), 16),
+            ("eth0", ip("10.1.0.5"), 16),
+        ];
+        assert!(order(&[("10.1.0.7", "eth0")], &bridge_first).is_empty());
     }
 
     /// pick is order with no own addresses: its first.

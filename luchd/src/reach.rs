@@ -10,6 +10,10 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 /// How long an attempt has before the next one starts beside it (RFC 8305's Connection Attempt Delay).
 pub(crate) const NEXT_AFTER: Duration = Duration::from_millis(250);
 
+/// How soon a probe that only asks whether something answers starts the next address (`answers_any`: a second for
+/// them all).
+pub(crate) const PROBE_NEXT_AFTER: Duration = Duration::from_millis(100);
+
 /// The addresses that failed, each with why, in the order they failed.
 pub(crate) type Failures = Vec<(SocketAddr, io::Error)>;
 
@@ -45,7 +49,6 @@ where
             Some((a, r)) = going.next() => match r {
                 Ok(t) => return Ok((t, a, failed)),
                 Err(e) => {
-                    eprintln!("[luchd] {a} did not answer: {e}");
                     failed.push((a, e));
                     // A failure starts the next at once.
                     if let Some(n) = next.next() {
@@ -86,6 +89,33 @@ pub(crate) fn own() -> Vec<(String, IpAddr, u8)> {
             .map(|i| (i.name, IpAddr::V6(i.addr), i.prefix)),
     );
     out
+}
+
+/// Whether `address` (as kept, a zone maybe) is an IPv4 address on a subnet of one of this computer's LAN interfaces:
+/// what order takes first, so nothing more is asked for it.
+pub(crate) fn on_own_lan(address: &str, own: &[(String, IpAddr, u8)]) -> bool {
+    let found = [(address, "")];
+    let own: Vec<(&str, IpAddr, u8)> = own.iter().map(|(n, a, p)| (n.as_str(), *a, *p)).collect();
+    let Some(h) = luch_proto::addr::Host::parse(address) else {
+        return false;
+    };
+    h.ip.is_ipv4()
+        && !luch_proto::addr::is_link_local(h.ip)
+        && !luch_proto::addr::order(&found, &own).is_empty()
+        && own
+            .iter()
+            .any(|(i, net, p)| !luch_proto::addr::not_a_lan(i) && same_net(h.ip, *net, *p))
+}
+
+fn same_net(a: IpAddr, b: IpAddr, prefix: u8) -> bool {
+    match (a, b) {
+        (IpAddr::V4(a), IpAddr::V4(b)) => {
+            let p = u32::from(prefix.min(32));
+            let m = if p == 0 { 0 } else { u32::MAX << (32 - p) };
+            u32::from(a) & m == u32::from(b) & m
+        }
+        _ => false,
+    }
 }
 
 /// Every address of `found` (each with the interface it was heard on) worth trying, in order (luch_proto::addr::order
@@ -206,6 +236,18 @@ mod tests {
                 "fe80::1c78:19ff:fe7f:d6dd%wlan0"
             ]
         );
+    }
+
+    #[test]
+    fn an_ipv4_address_on_a_lan_subnet_here() {
+        let own = vec![
+            ("wlan0".to_string(), "192.168.0.10".parse().unwrap(), 24),
+            ("docker0".to_string(), "172.17.0.1".parse().unwrap(), 16),
+        ];
+        assert!(on_own_lan("192.168.0.26", &own));
+        assert!(!on_own_lan("172.17.0.1", &own), "Docker's subnet here");
+        assert!(!on_own_lan("10.0.0.5", &own), "on no subnet here");
+        assert!(!on_own_lan("2001:db8::1", &own));
     }
 
     #[test]
