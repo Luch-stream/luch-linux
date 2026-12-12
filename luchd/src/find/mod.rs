@@ -497,6 +497,7 @@ pub fn receiver_from(
         model: w["model"].as_str().unwrap_or_default().to_string(),
         id,
         address: luch_proto::addr::Host { ip, zone }.text(),
+        others: Vec::new(),
         ifname: ifname.to_string(),
         ifindex: ifindex as i32,
         port,

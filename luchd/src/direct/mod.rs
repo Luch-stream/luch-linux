@@ -460,6 +460,7 @@ async fn connect(
         name: name.into(),
         model: welcome["model"].as_str().unwrap_or_default().into(),
         address: offer.addr.to_string(),
+        others: Vec::new(),
         ifname: joined.iface.clone(),
         ifindex,
         port: offer.port,

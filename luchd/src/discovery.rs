@@ -216,6 +216,7 @@ async fn remember(st: &Shared, conn: &Connection, r: &Receiver) {
 
 /// Which of a receiver's addresses to connect to, of those mDNS resolved with the interface each came on
 /// (luch_proto::addr::pick, PROTOCOL.md 2).
+#[cfg(test)]
 pub(crate) fn choose(found: &[(&str, &str)]) -> Option<String> {
     luch_proto::addr::pick(found)
 }
@@ -258,6 +259,15 @@ pub(crate) async fn both_families<T, E>(
             }
         }
     }
+}
+
+/// The address of an A record (type 1, 4 bytes) or an AAAA one (`aaaa`), as kept.
+pub(crate) fn record(ty: u16, rdata: &[u8]) -> Option<String> {
+    if ty == 1 {
+        let b: [u8; 4] = rdata.try_into().ok()?;
+        return Some(std::net::Ipv4Addr::from(b).to_string());
+    }
+    aaaa(ty, rdata).map(|a| a.to_string())
 }
 
 /// An AAAA record's address (type 28, 16 bytes).
@@ -460,6 +470,14 @@ mod tests {
         rdata[15] = 0x20;
         assert_eq!(aaaa(28, &rdata), Some("2001::20".parse().unwrap()));
         assert_eq!(aaaa(1, &rdata[..4]), None);
+        // An A record, asked of the cache when the IPv4 lookup was not waited for (an IPv6 answer came first).
+        assert_eq!(
+            record(1, &[192, 168, 0, 26]).as_deref(),
+            Some("192.168.0.26")
+        );
+        assert_eq!(record(28, &rdata).as_deref(), Some("2001::20"));
+        assert_eq!(record(1, &rdata), None);
+        assert_eq!(record(16, &[1, 2, 3, 4]), None);
     }
 
     /// An IPv4-only receiver is not held up by its AAAA lookup (Avahi answers it only by giving up), an IPv6-only one

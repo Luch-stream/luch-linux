@@ -383,6 +383,7 @@ mod tests {
                 name: id.to_string(),
                 model: String::new(),
                 address: "192.0.2.7".into(),
+                others: Vec::new(),
                 ifname: String::new(),
                 ifindex: 0,
                 port: 47801,

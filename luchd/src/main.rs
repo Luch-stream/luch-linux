@@ -40,6 +40,7 @@ mod pair;
 mod present;
 mod problem;
 mod quiet;
+mod reach;
 mod report_send;
 mod reports;
 mod show;
@@ -93,6 +94,9 @@ struct Receiver {
     name: String,
     model: String,
     address: String,
+    /// The other addresses worth trying when `address` does not answer, in order (luch_proto::addr::order): a
+    /// receiver that announces an address it does not listen on is still reached (PROTOCOL.md 2).
+    others: Vec<String>,
     ifname: String,
     ifindex: i32,
     port: u16,
@@ -470,6 +474,20 @@ async fn answers(address: &str, port: u16) -> bool {
     .is_ok_and(|c| c.is_ok())
 }
 
+/// Whether something accepts TCP at any of `r`'s addresses within a second (`answers`, raced: reach::race).
+async fn answers_any(r: &Receiver) -> bool {
+    let targets: Vec<SocketAddr> = std::iter::once(&r.address)
+        .chain(&r.others)
+        .filter_map(|a| at(a, r.port).ok())
+        .collect();
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        reach::race(&targets, reach::NEXT_AFTER, tokio::net::TcpStream::connect),
+    )
+    .await
+    .is_ok_and(|c| c.is_ok())
+}
+
 #[derive(Clone)]
 struct Luch {
     st: Shared,
@@ -790,7 +808,8 @@ impl Luch {
         }
         // A token from the QR code or the sound is good for one hello only (PROTOCOL.md 1e).
         let token = self.st.lock().await.tokens.remove(&id);
-        let o = handshake(&r, &self.sender_id, &self.host, ident, pinned, token.as_deref())
+        let mut r = r;
+        let o = handshake(&mut r, &self.sender_id, &self.host, ident, pinned, token.as_deref())
             .await
             .map_err(|e| {
                 if e.kind() == io::ErrorKind::PermissionDenied {
@@ -799,6 +818,13 @@ impl Luch {
                     fdo::Error::Failed(format!("{} ({}%{}): {e}", r.name, r.address, r.ifname))
                 }
             })?;
+        // Reached at another of its addresses: that one is where it is listed and asked from now on.
+        if let Some(f) = self.st.lock().await.found.get_mut(&id) {
+            if f.address != r.address && f.others.contains(&r.address) {
+                f.address = r.address.clone();
+                f.others = r.others.clone();
+            }
+        }
         match o.first["t"].as_str().unwrap_or("") {
             "welcome" if ident.is_some() && pinned.is_none() => {
                 Err(fdo::Error::AccessDenied(format!(
@@ -1596,7 +1622,7 @@ impl Luch {
             let up = found.contains_key(id);
             async move {
                 match target {
-                    Some(r) => answers(&r.address, r.port).await,
+                    Some(r) => answers_any(&r).await,
                     None => up,
                 }
             }
@@ -4846,7 +4872,7 @@ async fn connect_from(
 /// even if it knows this computer. `token` (section 1e) goes either way: on the plain port it lets this computer in
 /// without the Allow on the TV; over TLS the receiver uses it up but still asks for its code.
 async fn handshake(
-    r: &Receiver,
+    r: &mut Receiver,
     id: &str,
     host: &str,
     ident: Option<&pair::Identity>,
@@ -4854,9 +4880,57 @@ async fn handshake(
     token: Option<&str>,
 ) -> io::Result<Opened> {
     let port = if ident.is_some() { r.tls_port } else { r.port };
-    let addr = at(&r.address, port)?;
-    let stream = connect_from(addr, Some(&r.ifname), HANDSHAKE_TIMEOUT).await?;
+    let stream = reach_receiver(r, port).await?;
     open_channel(stream, &hello(id, host, token, false), ident, pinned).await
+}
+
+/// A TCP connection to `r` at `port`: its addresses raced (reach::race), from the interface it was found on. The
+/// address that answered becomes `r.address`, the others kept after it; every one that failed is logged, and said
+/// in the error when none answered.
+async fn reach_receiver(r: &mut Receiver, port: u16) -> io::Result<tokio::net::TcpStream> {
+    let all: Vec<(String, SocketAddr)> = std::iter::once(&r.address)
+        .chain(&r.others)
+        .filter_map(|a| at(a, port).ok().map(|s| (a.clone(), s)))
+        .collect();
+    if all.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("not an address: {}", r.address),
+        ));
+    }
+    let targets: Vec<SocketAddr> = all.iter().map(|(_, s)| *s).collect();
+    let ifname = r.ifname.clone();
+    let ifname = (!ifname.is_empty()).then_some(ifname.as_str());
+    match reach::race(&targets, reach::NEXT_AFTER, |a| {
+        connect_from(a, ifname, HANDSHAKE_TIMEOUT)
+    })
+    .await
+    {
+        Ok((stream, won, failed)) => {
+            if !failed.is_empty() {
+                let text = &all.iter().find(|(_, s)| *s == won).expect("one of them").0;
+                eprintln!(
+                    "[luchd] {} answered at {}, not at {}",
+                    r.name,
+                    p::addr::host_port(text, port),
+                    reach::said(&failed)
+                );
+                if *text != r.address {
+                    let old = std::mem::replace(&mut r.address, text.clone());
+                    r.others.retain(|a| a != text);
+                    r.others.insert(0, old);
+                }
+            }
+            Ok(stream)
+        }
+        Err(failed) => {
+            let kind = failed
+                .last()
+                .map(|(_, e)| e.kind())
+                .unwrap_or(io::ErrorKind::NotConnected);
+            Err(io::Error::new(kind, reach::said(&failed)))
+        }
+    }
 }
 
 /// Who answers at `addr`: the welcome of a probe hello on the plain port, then bye (discovery, find). The welcome
@@ -9188,6 +9262,7 @@ async fn run_web<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 name: name.clone(),
                 model: hello["model"].as_str().unwrap_or_default().to_string(),
                 address: peer.ip().to_string(),
+                others: Vec::new(),
                 ifname: String::new(),
                 ifindex: 0,
                 port: p::WEB_PORT,
@@ -9476,11 +9551,17 @@ async fn resolve(
         .into_iter()
         .filter_map(|r| r.as_ref()?.as_ref().ok().map(|r| r.7.clone()))
         .collect();
+    // An IPv6 answer that came first leaves the IPv4 lookup not waited for: its A records as far as the cache has
+    // them, so that a receiver whose IPv6 address does not answer is still reached over IPv4 (PROTOCOL.md 2).
+    if v4.is_none() && !host.is_empty() {
+        found.extend(host_records(sys, ifindex, &host, 1).await);
+    }
     if !found.iter().any(|a| discovery::usable_v4(a)) && !host.is_empty() {
-        found.extend(aaaa_records(sys, ifindex, &host).await);
+        found.extend(host_records(sys, ifindex, &host, 28).await);
     }
     let pairs: Vec<(&str, &str)> = found.iter().map(|a| (a.as_str(), here.as_str())).collect();
-    let Some(address) = discovery::choose(&pairs) else {
+    let mut tried = reach::ordered(&pairs, &reach::own()).into_iter();
+    let Some(address) = tried.next() else {
         return Ok(Err(format!(
             "found on {here}, which is not a LAN (a VPN, a container's or a virtual machine's network), \
              with no address to reach it there"
@@ -9491,6 +9572,7 @@ async fn resolve(
         model: t.get("model").cloned().unwrap_or_default(),
         id,
         address,
+        others: tried.collect(),
         ifname: here,
         ifindex,
         port,
@@ -9522,10 +9604,9 @@ async fn resolve_as(
     reply.body().deserialize()
 }
 
-/// Every AAAA record of `host` on interface `iface` (Avahi's ResolveService gives one address of a family), as far
-/// as the cache and one round of questions have them.
-async fn aaaa_records(sys: &Connection, iface: i32, host: &str) -> Vec<String> {
-    const AAAA: u16 = 28;
+/// Every A (`ty` 1) or AAAA (28) record of `host` on interface `iface` (Avahi's ResolveService gives one address of
+/// a family), as far as the cache and one round of questions have them.
+async fn host_records(sys: &Connection, iface: i32, host: &str, ty: u16) -> Vec<String> {
     let Ok(rule) = MatchRule::builder()
         .msg_type(MsgType::Signal)
         .sender(AVAHI)
@@ -9544,7 +9625,7 @@ async fn aaaa_records(sys: &Connection, iface: i32, host: &str) -> Vec<String> {
             "/",
             Some(AVAHI_SERVER),
             "RecordBrowserNew",
-            &(iface, AVAHI_PROTO_UNSPEC, host, 1u16, AAAA, 0u32),
+            &(iface, AVAHI_PROTO_UNSPEC, host, 1u16, ty, 0u32),
         )
         .await
         .and_then(|r| r.body().deserialize())
@@ -9561,12 +9642,12 @@ async fn aaaa_records(sys: &Connection, iface: i32, host: &str) -> Vec<String> {
             }
             match header.member().map(|m| m.as_str()).unwrap_or_default() {
                 "ItemNew" => {
-                    if let Ok((_, _, _, _, ty, rdata, _)) =
+                    if let Ok((_, _, _, _, got, rdata, _)) =
                         msg.body()
                             .deserialize::<(i32, i32, String, u16, u16, Vec<u8>, u32)>()
                     {
-                        if let Some(a) = discovery::aaaa(ty, &rdata) {
-                            out.push(a.to_string());
+                        if let Some(a) = discovery::record(got, &rdata).filter(|_| got == ty) {
+                            out.push(a);
                         }
                     }
                 }
@@ -12150,6 +12231,7 @@ mod tests {
             name: "Living room TV".into(),
             model: String::new(),
             address: addr.ip().to_string(),
+            others: Vec::new(),
             ifname: "lo".into(),
             ifindex: 1,
             port: addr.port(),
