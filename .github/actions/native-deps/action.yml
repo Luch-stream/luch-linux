@@ -1,0 +1,55 @@
+name: Native dependencies
+description: >-
+  The system libraries luchd, luch-kms and luch-recv build against, and the static, minimal FFmpeg (with x264 and, on
+  x86_64, NVENC) luchd and luch-kms link: the same for the tests, clippy and the release build (ci.yml).
+inputs:
+  arch:
+    description: x86_64 or aarch64
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Build dependencies
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends build-essential pkg-config \
+          libva-dev libdrm-dev libegl-dev libgles-dev libegl-mesa0 libgles2 libgl1-mesa-dri \
+          libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-base nasm zlib1g-dev
+
+    - uses: actions/cache@v4
+      id: ffmpeg
+      with:
+        path: ffmpeg-static
+        key: ffmpeg-${{ env.FFMPEG }}-${{ inputs.arch }}-vaapi-nvenc-aac-x264-conv-static-7
+
+    - name: FFmpeg, static and minimal
+      if: steps.ffmpeg.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        NVENC: ${{ inputs.arch == 'x86_64' && '1' || '' }}
+      run: |
+        # x264 (GPL-2.0-or-later, as Luch is GPL-3.0-or-later), static, into the same prefix FFmpeg's pkg-config reads.
+        git clone --depth 1 --branch stable https://code.videolan.org/videolan/x264.git
+        (cd x264 && ./configure --prefix="$GITHUB_WORKSPACE/ffmpeg-static" --enable-static --enable-pic \
+          --disable-cli --disable-opencl && make -j"$(nproc)" install)
+        # NVENC (x86_64): FFmpeg's headers for NVIDIA's API (MIT, headers only; NVIDIA's driver brings
+        # libnvidia-encode and libcuda, loaded when the encoder opens). n12.0 asks for driver 520.56 or newer.
+        nv="" nv_encoders=""
+        if [ "$NVENC" = 1 ]; then
+          git clone --depth 1 --branch n12.0.16.2 https://github.com/FFmpeg/nv-codec-headers.git
+          make -C nv-codec-headers PREFIX="$GITHUB_WORKSPACE/ffmpeg-static" install
+          nv="--enable-ffnvcodec --enable-nvenc" nv_encoders=",h264_nvenc,hevc_nvenc,av1_nvenc"
+        fi
+        curl -fsSL "https://ffmpeg.org/releases/ffmpeg-$FFMPEG.tar.xz" | tar xJ
+        cd "ffmpeg-$FFMPEG"
+        ./configure --prefix="$GITHUB_WORKSPACE/ffmpeg-static" --enable-static --disable-shared --enable-pic \
+          --disable-doc --disable-programs --disable-network --disable-x86asm --disable-everything \
+          --disable-autodetect --enable-zlib --enable-vaapi --enable-libdrm --enable-gpl --enable-libx264 \
+          $nv --pkg-config-flags=--static \
+          --enable-encoder=h264_vaapi,hevc_vaapi,av1_vaapi,aac,ac3,libx264$nv_encoders \
+          --enable-protocol=file --enable-demuxer=matroska,mov,mpegts,avi,flv,mpegps,asf,ogg,mp3,flac,wav,aac \
+          --enable-muxer=mp4,matroska --enable-swscale --enable-swresample \
+          --enable-decoder=h264,hevc,vp8,vp9,mpeg1video,mpeg2video,mpeg4,msmpeg4v3,vc1,wmv3,theora,mjpeg,aac,aac_latm,ac3,eac3,dca,truehd,mlp,mp3,mp2,opus,vorbis,flac,alac,wmav2,wmapro,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le,pcm_s16be,pcm_bluray,pcm_dvd,pgssub,dvdsub,dvbsub \
+          --enable-parser=h264,hevc,vp8,vp9,av1,mpegvideo,mpeg4video,vc1,aac,ac3,dca,mlp,mpegaudio,opus,vorbis,flac,dvdsub,dvbsub
+        make -j"$(nproc)" install

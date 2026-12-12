@@ -6,111 +6,191 @@ on:
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
+    inputs:
+      heavy:
+        description: Run the statistical sound and timing tests whatever changed (.github/heavy-tests.yml)
+        type: boolean
+        default: false
 
 permissions:
   contents: write
+  pull-requests: read
+
+# The same FFmpeg everywhere it is built in: luchd and luch-kms link it statically (.github/actions/native-deps).
+env:
+  FFMPEG: "7.1.2"
+  PKG_CONFIG_PATH: ${{ github.workspace }}/ffmpeg-static/lib/pkgconfig
+  LIBAVCODEC_STATIC: "1"
+  LIBAVUTIL_STATIC: "1"
+  LIBAVFORMAT_STATIC: "1"
+  LIBSWSCALE_STATIC: "1"
+  LIBSWRESAMPLE_STATIC: "1"
+  CARGO_TERM_COLOR: always
+  # The statistical sound and timing tests (.github/heavy-tests.yml says which paths run them).
+  HEAVY: >-
+    (package(luchd) & (test(/^sound_path::/) | test(/^sync::/) | test(/^in_step::/)))
+    | (package(luch-recv) & binary(loopback) & test(/^(a_lost_sound_frame_is_played_from_its_copy|twenty_ms_opus_packets_are_played_whole|sound_only_plays_and_now_playing_is_shown|raw_pcm_sound_plays_and_is_listed)$/))
+    | (package(luch-latency) & binary(synthetic))
+
+# A newer push to a branch or pull request stops the run of the push before it; main's and a tag's runs always finish.
+concurrency:
+  group: ci-${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')) && github.run_id || github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  build:
-    name: build (${{ matrix.arch }})
+  # The quick answer, in a few minutes: formatting, clippy, the tests on both architectures and the scripts' tests.
+  # The release builds and the installs on fresh distributions (minutes longer: ALT's mirror) run beside it and do
+  # not hold it up. Make "fast" the required check.
+  fast:
+    if: always()
+    needs: [changes, fmt, clippy, test, heavy, scripts, recv-debug]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Every quick job passed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          echo "$NEEDS" | jq -e 'all(.[]; .result == "success" or .result == "skipped")' > /dev/null
+
+  # Whether this change runs the statistical sound and timing tests: a v* tag, a run by hand that asks, or a change to
+  # their paths (.github/heavy-tests.yml).
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      heavy: ${{ startsWith(github.ref, 'refs/tags/v') || inputs.heavy == true || steps.filter.outputs.heavy == 'true' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dorny/paths-filter@v3
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        id: filter
+        with:
+          filters: .github/heavy-tests.yml
+
+  fmt:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Check formatting
+        run: cargo fmt --check
+
+  clippy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/native-deps
+        with:
+          arch: x86_64
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      # Its warnings are shown, not yet failures: luch-linux has some (luch-win's clippy denies them).
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets
+
+  # The workspace's tests, unoptimised as `cargo test` builds them: the debug assertions and overflow checks on. The
+  # parts that keep real time or read video frame by frame are optimised in that profile too (Cargo.toml).
+  test:
+    name: test (${{ matrix.arch }}, ${{ matrix.part }}/2)
+    needs: changes
     runs-on: ${{ matrix.runner }}
-    # Every job has a limit of its own, a few times what it takes: one stuck on a network or a question fails with
-    # its name instead of running for GitHub's six hours.
-    timeout-minutes: 60
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        # Each architecture's tests in two halves on two runners (nextest's partition: every test in one of them).
+        arch: [x86_64, aarch64]
+        part: [1, 2]
+        include:
+          - { arch: x86_64, runner: ubuntu-24.04 }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    env:
+      # luch-kms builds its shaders on Mesa's llvmpipe: there, no GL context is a failure (LUCH_KMS_GL_REQUIRED).
+      # The sound tests that play by the wall clock are judged for timing here: a take the runner did not keep time
+      # in is tried again, and three without fail (luch-recv/tests/loopback.rs, `timed`). The show-loop test of a
+      # mid-show handover encodes H.264 on the CPU with the static FFmpeg's x264: missing, it fails here.
+      LUCH_KMS_GL_REQUIRED: "1"
+      LUCH_STRICT_TIMING: "1"
+      LUCH_TEST_X264_REQUIRED: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/native-deps
+        with:
+          arch: ${{ matrix.arch }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test-${{ matrix.arch }}
+      - uses: taiki-e/install-action@nextest
+      - name: Build the tests
+        run: cargo nextest run --locked --workspace --no-run
+      # Each test in a process of its own, the binaries side by side; the tests that keep apart by a lock in their
+      # process are in groups (.config/nextest.toml).
+      # The heavy tests are heavy's, below.
+      - name: Test
+        run: cargo nextest run --locked --workspace --profile ci --partition hash:${{ matrix.part }}/2 -E "not ($HEAVY)"
+      # nextest runs no doctests.
+      - name: Doctests
+        if: matrix.part == 1
+        run: cargo test --locked --workspace --doc
+
+  # The statistical sound and timing tests (.github/heavy-tests.yml), when the change is theirs (changes): one test
+  # binary at a time, as the ones that play by the wall clock must have the machine to themselves (beside the latency
+  # lab's 30 s of CPU per test they did not keep time).
+  heavy:
+    name: heavy (${{ matrix.arch }})
+    needs: changes
+    if: needs.changes.outputs.heavy == 'true'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
         include:
           - { arch: x86_64, runner: ubuntu-24.04 }
-          # 64-bit ARM (Raspberry Pi 4/5, Snapdragon laptops, Asahi): the same, without NVENC (FFmpeg's NVENC here
-          # is for NVIDIA's x86_64 driver).
           - { arch: aarch64, runner: ubuntu-24.04-arm }
-    # luchd's "Send to the developers" and the automatic crash reports of luchd, luchctl and luch-recv (built in with
-    # option_env!; empty in forks: the button is hidden and nothing is sent).
     env:
-      LUCH_REPORT_DSN: ${{ secrets.REPORT_DSN }}
-      ARCH: ${{ matrix.arch }}
-      NVENC: ${{ matrix.arch == 'x86_64' && '1' || '' }}
-      # FFmpeg goes into luchd and luch-kms statically, cut down to the VA-API and (x86_64) NVENC encoders they use and x264
-      # (H.264 on the processor when no GPU encoder starts), and what converting a file for a TV reads and writes
-      # (luchd/src/conv.c: the common demuxers and decoders, the picture subtitles it burns in or sends beside as Matroska, AAC and AC-3, fragmented MP4): every distribution ships another libavcodec (Ubuntu .60, Fedora .61,
-      # ALT and Arch .62/.63), so the release runs on all of them.
-      FFMPEG: "7.1.2"
-      PKG_CONFIG_PATH: ${{ github.workspace }}/ffmpeg-static/lib/pkgconfig
-      LIBAVCODEC_STATIC: "1"
-      LIBAVUTIL_STATIC: "1"
-      LIBAVFORMAT_STATIC: "1"
-      LIBSWSCALE_STATIC: "1"
-      LIBSWRESAMPLE_STATIC: "1"
+      LUCH_STRICT_TIMING: "1"
     steps:
       - uses: actions/checkout@v4
-
-      - name: Build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential pkg-config \
-            libva-dev libdrm-dev libegl-dev libgles-dev libegl-mesa0 libgles2 libgl1-mesa-dri \
-            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-base nasm zlib1g-dev
-
-      - uses: actions/cache@v4
-        id: ffmpeg
+      - uses: ./.github/actions/native-deps
         with:
-          path: ffmpeg-static
-          key: ffmpeg-${{ env.FFMPEG }}-${{ matrix.arch }}-vaapi-nvenc-aac-x264-conv-static-7
-
-      - name: FFmpeg, static and minimal
-        if: steps.ffmpeg.outputs.cache-hit != 'true'
-        run: |
-          # x264 (GPL-2.0-or-later, as Luch is GPL-3.0-or-later), static, into the same prefix FFmpeg's pkg-config reads.
-          git clone --depth 1 --branch stable https://code.videolan.org/videolan/x264.git
-          (cd x264 && ./configure --prefix="$GITHUB_WORKSPACE/ffmpeg-static" --enable-static --enable-pic \
-            --disable-cli --disable-opencl && make -j"$(nproc)" install)
-          # NVENC (x86_64): FFmpeg's headers for NVIDIA's API (MIT, headers only; NVIDIA's driver brings
-          # libnvidia-encode and libcuda, loaded when the encoder opens). n12.0 asks for driver 520.56 or newer.
-          nv="" nv_encoders=""
-          if [ "$NVENC" = 1 ]; then
-            git clone --depth 1 --branch n12.0.16.2 https://github.com/FFmpeg/nv-codec-headers.git
-            make -C nv-codec-headers PREFIX="$GITHUB_WORKSPACE/ffmpeg-static" install
-            nv="--enable-ffnvcodec --enable-nvenc" nv_encoders=",h264_nvenc,hevc_nvenc,av1_nvenc"
-          fi
-          curl -fsSL "https://ffmpeg.org/releases/ffmpeg-$FFMPEG.tar.xz" | tar xJ
-          cd "ffmpeg-$FFMPEG"
-          ./configure --prefix="$GITHUB_WORKSPACE/ffmpeg-static" --enable-static --disable-shared --enable-pic \
-            --disable-doc --disable-programs --disable-network --disable-x86asm --disable-everything \
-            --disable-autodetect --enable-zlib --enable-vaapi --enable-libdrm --enable-gpl --enable-libx264 \
-            $nv --pkg-config-flags=--static \
-            --enable-encoder=h264_vaapi,hevc_vaapi,av1_vaapi,aac,ac3,libx264$nv_encoders \
-            --enable-protocol=file --enable-demuxer=matroska,mov,mpegts,avi,flv,mpegps,asf,ogg,mp3,flac,wav,aac \
-            --enable-muxer=mp4,matroska --enable-swscale --enable-swresample \
-            --enable-decoder=h264,hevc,vp8,vp9,mpeg1video,mpeg2video,mpeg4,msmpeg4v3,vc1,wmv3,theora,mjpeg,aac,aac_latm,ac3,eac3,dca,truehd,mlp,mp3,mp2,opus,vorbis,flac,alac,wmav2,wmapro,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le,pcm_s16be,pcm_bluray,pcm_dvd,pgssub,dvdsub,dvbsub \
-            --enable-parser=h264,hevc,vp8,vp9,av1,mpegvideo,mpeg4video,vc1,aac,ac3,dca,mlp,mpegaudio,opus,vorbis,flac,dvdsub,dvbsub
-          make -j"$(nproc)" install
-
+          arch: ${{ matrix.arch }}
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt
-
-      - name: Check formatting
-        run: cargo fmt --check
-
+      # The test job's build, as it is the same.
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test-${{ matrix.arch }}
+          save-if: false
+      - uses: taiki-e/install-action@nextest
+      - name: Build the tests
+        run: cargo nextest run --locked --workspace --no-run
+      # HEAVY's three parts, one at a time.
+      - name: luch-recv's sound end to end (loopback's timed takes)
+        run: cargo nextest run --locked --workspace --profile ci -E "($HEAVY) & package(luch-recv)"
+      - name: The latency lab on made-up footage (synthetic)
+        run: cargo nextest run --locked --workspace --profile ci -E "($HEAVY) & package(luch-latency)"
+      - name: luchd's sound path, the group's calibration and clock
+        run: cargo nextest run --locked --workspace --profile ci -E "($HEAVY) & package(luchd)"
 
-      - name: Build
-        run: cargo build --release --locked
-
-      - name: Test
-        # luch-kms builds its shaders on Mesa's llvmpipe: there, no GL context is a failure (LUCH_KMS_GL_REQUIRED).
-        # The sound tests that play by the wall clock are judged for timing here: a take the runner did not keep time
-        # in is tried again, and three without fail (luch-recv/tests/loopback.rs, `timed`). The show-loop test of a
-        # mid-show handover encodes H.264 on the CPU with the static FFmpeg's x264: missing, it fails here.
-        env:
-          LUCH_KMS_GL_REQUIRED: "1"
-          LUCH_STRICT_TIMING: "1"
-          LUCH_TEST_X264_REQUIRED: "1"
-        run: cargo test --release --locked
-
+  # What is not Rust: the protocol's copy, the icons, the GNOME extension, the web receiver, the file managers' menus,
+  # root's side of luch-kms, the KDE widget and the packagers' install targets.
+  scripts:
+    needs: changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
       # luch-proto/protocol is luch-android's protocol/ (its JSON Schemas) at the commit SOURCE names: it must be that
-      # copy, unchanged, and its own check must pass. The types in luch-proto's msg are tested against it above.
+      # copy, unchanged, and its own check must pass. The types in luch-proto's msg are tested against it (test).
       - name: The protocol's schemas are luch-android's
         run: |
           # Its own jsonschema: the runner's system one is too old for check.py (no `referencing`, before 4.18).
@@ -132,8 +212,13 @@ jobs:
       - name: Test the GNOME extension
         run: node --test gnome-extension/tests/*.mjs
 
+      # Its playout through simulated networks (web-audio) is one of the heavy tests (.github/heavy-tests.yml).
       - name: Test the web receiver
-        run: node --test luchd/tests/*.mjs
+        env:
+          RUN_HEAVY: ${{ needs.changes.outputs.heavy }}
+        run: |
+          if [ "$RUN_HEAVY" = true ]; then node --test luchd/tests/*.mjs
+          else node --test $(ls luchd/tests/*.mjs | grep -v '/web-audio\.test\.mjs$'); fi
 
       - name: Test the GNOME Files menu
         run: python3 -m unittest discover -s contrib/file-managers/nautilus
@@ -142,6 +227,52 @@ jobs:
       # /etc for real: in a throwaway container. The Steam Deck's root side is tested in luch-deck.
       - name: Test what root does (luch-kms)
         run: docker run --rm -v "$PWD:/src:ro" debian:trixie sh /src/contrib/tests/kms-root-test.sh
+
+      - name: The KDE widget finds Luch however it was installed
+        run: sh packaging/plasmoid/test-luchctl.sh
+
+      # What distributions build the desktops' packages with, without Rust (Makefile, docs/building.md "For packagers").
+      - name: The packagers' install targets
+        run: make check-integrations
+
+  # The release's programs and packages, for the installs below and a v* tag's release; tested by the jobs above.
+  build:
+    name: build (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    # Every job has a limit of its own, a few times what it takes: one stuck on a network or a question fails with
+    # its name instead of running for GitHub's six hours.
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-24.04 }
+          # 64-bit ARM (Raspberry Pi 4/5, Snapdragon laptops, Asahi): the same, without NVENC (FFmpeg's NVENC here
+          # is for NVIDIA's x86_64 driver).
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    # luchd's "Send to the developers" and the automatic crash reports of luchd, luchctl and luch-recv (built in with
+    # option_env!; empty in forks: the button is hidden and nothing is sent).
+    # FFmpeg goes into luchd and luch-kms statically, cut down to the VA-API and (x86_64) NVENC encoders they use and x264
+    # (H.264 on the processor when no GPU encoder starts), and what converting a file for a TV reads and writes
+    # (luchd/src/conv.c: the common demuxers and decoders, the picture subtitles it burns in or sends beside as Matroska, AAC and AC-3, fragmented MP4): every distribution ships another libavcodec (Ubuntu .60, Fedora .61,
+    # ALT and Arch .62/.63), so the release runs on all of them.
+    env:
+      LUCH_REPORT_DSN: ${{ secrets.REPORT_DSN }}
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/native-deps
+        with:
+          arch: ${{ matrix.arch }}
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.arch }}
+
+      - name: Build
+        run: cargo build --release --locked
 
       - name: The release links no FFmpeg of the system
         run: |
@@ -163,13 +294,6 @@ jobs:
               nm "target/release/$b" | grep -q "ff_${e}_nvenc_encoder" || { echo "$b has no ${e}_nvenc"; exit 1; }
             done
           done
-
-      - name: The KDE widget finds Luch however it was installed
-        run: sh packaging/plasmoid/test-luchctl.sh
-
-      # What distributions build the desktops' packages with, without Rust (Makefile, docs/building.md "For packagers").
-      - name: The packagers' install targets
-        run: make check-integrations
 
       - name: Package
         run: |
@@ -207,7 +331,7 @@ jobs:
   # A v* tag's release, once every architecture is built: a release without one of them (the latest, which install.sh
   # and luchd fetch) would leave its machines with nothing to install.
   release:
-    needs: build
+    needs: [build, fast]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -228,8 +352,8 @@ jobs:
           gh release upload "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" luch-linux-*.tar.gz luch-linux-*.tar.gz.sha256 \
             install.sh "luch@toxblh.github.io.shell-extension.zip" luch-kde-plasmoid.plasmoid --clobber
 
-  # luch-recv's tests unoptimised as `cargo test` builds them: --release turns off the debug assertions and the
-  # overflow checks the playout's arithmetic is tested with (its own code is optimised there too, Cargo.toml).
+  # The network side of luch-recv alone, unoptimised, as the OBS source builds it (its tests with GStreamer are
+  # test's, in the same profile).
   recv-debug:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -242,8 +366,6 @@ jobs:
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-base
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Test luch-recv (debug)
-        run: cargo test --locked -p luch-recv
       # The network side alone, as the OBS source (Luch-stream/luch-obs) builds it: no GStreamer, no D-Bus.
       - name: Test luch-recv without GStreamer (debug)
         run: cargo test --locked -p luch-recv --no-default-features --features testing
@@ -270,9 +392,32 @@ jobs:
         with:
           name: luch-linux-${{ matrix.arch }}
           path: dist
+      # ALT's packages are kept between runs: each run starts from the newest run's and downloads only what is new or
+      # changed (apt reuses a package already in its archives), then keeps the lot for the next. ALT's mirrors are slow.
+      - name: ALT's packages of earlier runs
+        if: matrix.image == 'alt:sisyphus'
+        uses: actions/cache@v4
+        with:
+          path: alt-rpms
+          key: alt-rpms-${{ matrix.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: alt-rpms-${{ matrix.arch }}-
       - name: Install on ${{ matrix.image }}, then update
         timeout-minutes: 35
-        run: docker run --rm -v "$PWD/dist:/dist:ro" -v "$PWD/contrib/tests:/t:ro" "${{ matrix.image }}" sh /t/install-test.sh
+        run: |
+          cache=""
+          if [ "${{ matrix.image }}" = alt:sisyphus ]; then
+            mkdir -p alt-rpms/partial && cache="-v $PWD/alt-rpms:/var/cache/apt/archives"
+            echo "ALT packages from earlier runs: $(ls alt-rpms | grep -c '\.rpm$')"
+          fi
+          # shellcheck disable=SC2086
+          docker run --rm -v "$PWD/dist:/dist:ro" -v "$PWD/contrib/tests:/t:ro" $cache "${{ matrix.image }}" sh /t/install-test.sh
+          # Readable by the cache's tar; the oldest packages beyond 1 GB go.
+          if [ -n "$cache" ]; then
+            sudo chmod -R a+rX alt-rpms
+            ls -t alt-rpms/*.rpm 2>/dev/null | xargs -r stat -c '%s %n' |
+              awk -v max=$((1024*1024*1024)) '{ t += $1; if (t > max) print $2 }' | xargs -r sudo rm -f
+            echo "ALT packages kept: $(ls alt-rpms | grep -c '\.rpm$'), $(du -sh alt-rpms | cut -f1)"
+          fi
 
   # install.sh goes on when the package manager asks a question, instead of waiting on it unseen
   # (contrib/tests/install-question-test.sh).
