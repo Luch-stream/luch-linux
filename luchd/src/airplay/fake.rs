@@ -79,6 +79,42 @@ pub struct Config {
     /// A TV that locks pair-setup out after a wrong code (HomeKit's backoff): every pair-setup M1 for this many
     /// seconds after it is answered with error 3 and this retry delay.
     pub lock_after_wrong: Option<u8>,
+    /// Locked out like that from its start for this many seconds (wrong codes before), with `lock_after_wrong`.
+    pub locked_at_start: Option<u8>,
+    /// The `statusFlags` its `/info` says instead of the pairing's own (an LG: 0x244, "pair once", no PIN bit).
+    pub flags: Option<u64>,
+    /// A transient pair-setup is checked against its code, not refused with 470: its M3 with the fixed code is a
+    /// wrong code, counted (and locking out) as one.
+    pub transient_is_a_try: bool,
+    /// HomeKit's throttle as an LG keeps it (the 0.7.3 field log): each code shown (`/pair-pin-start`) and each wrong
+    /// code is a try; after the nth try since the last pairing, pair-setup M1 is answered with a backoff for 2^(n-1)
+    /// seconds (1, 2, 4, 8...). A pairing done starts it over.
+    pub throttle: bool,
+}
+
+impl Config {
+    /// An LG webOS TV with AirPlay 2 (a 50UK6550PLD, as the field reports show it): a TV that mirrors, "pair once"
+    /// in its status flags and no PIN bit, a code shown on `/pair-pin-start`, a transient try taken as a wrong code,
+    /// and HomeKit's doubling throttle (`throttle`). `locked`: it refuses tries that long from the start.
+    pub fn lg(code: &str, locked: Option<u8>) -> Config {
+        Config {
+            pairing: Pairing::Code(code.into()),
+            tv: true,
+            clock_first: true,
+            flags: Some(0x244),
+            transient_is_a_try: true,
+            throttle: true,
+            locked_at_start: locked,
+            ..Default::default()
+        }
+    }
+}
+
+/// A try counted by a throttling TV (`Config::throttle`): M1 waits 2^(n-1) s after the nth.
+fn throttled(l: &mut Log) {
+    l.tries += 1;
+    let until = Instant::now() + Duration::from_secs(1 << (l.tries - 1).min(16));
+    l.locked_until = Some(l.locked_until.map_or(until, |u| u.max(until)));
 }
 
 impl Default for Config {
@@ -98,6 +134,10 @@ impl Default for Config {
             ends: 0,
             ends_at: 1,
             lock_after_wrong: None,
+            locked_at_start: None,
+            flags: None,
+            transient_is_a_try: false,
+            throttle: false,
         }
     }
 }
@@ -110,6 +150,10 @@ pub struct Log {
     pub pin_starts: u32,
     pub setup_m1s: u32,
     pub wrong_codes: u32,
+    /// Transient pair-setup M1s among them.
+    pub transient_m1s: u32,
+    /// Tries counted since the last pairing (`Config::throttle`).
+    pub tries: u32,
     /// Until when it refuses pair-setup (`Config::lock_after_wrong`).
     pub locked_until: Option<Instant>,
     pub paired: Vec<(Vec<u8>, [u8; 32])>,
@@ -186,6 +230,10 @@ impl Fake {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         let log = Arc::new(Mutex::new(Log::default()));
+        if let Some(secs) = cfg.locked_at_start {
+            log.lock().unwrap().locked_until =
+                Some(Instant::now() + Duration::from_secs(secs as u64));
+        }
         let id = b"AA:BB:CC:00:11:22".to_vec();
         let seed = hap::random::<32>();
         let (log2, id2) = (log.clone(), id.clone());
@@ -352,6 +400,9 @@ impl Conn {
                     Pairing::Refuse => flags |= 1 << 9,
                     Pairing::Transient => {}
                 }
+                if let Some(f) = self.cfg.flags {
+                    flags = f;
+                }
                 if self.cfg.busy {
                     flags |= 1 << 17;
                 }
@@ -403,6 +454,9 @@ impl Conn {
                     let mut l = self.log.lock().unwrap();
                     l.pin_shown = true;
                     l.pin_starts += 1;
+                    if self.cfg.throttle {
+                        throttled(&mut l);
+                    }
                     ok(Vec::new())
                 }
                 _ => (403, Vec::new(), Vec::new(), None),
@@ -456,34 +510,59 @@ impl Conn {
                 if m1 {
                     let mut l = self.log.lock().unwrap();
                     l.setup_m1s += 1;
-                    if let (Some(secs), Some(until)) = (self.cfg.lock_after_wrong, l.locked_until) {
-                        if Instant::now() < until {
+                    if transient {
+                        l.transient_m1s += 1;
+                    }
+                    if let Some(until) = l.locked_until {
+                        let now = Instant::now();
+                        if now < until {
+                            // Its retry delay: what is left of the lockout, in whole seconds.
+                            let left = (until - now).as_millis().div_ceil(1000).max(1) as u8;
                             let out = super::tlv::write(&[
                                 (super::tlv::STATE, &[2]),
                                 (super::tlv::ERROR, &[super::tlv::ERR_BACKOFF]),
-                                (super::tlv::RETRY_DELAY, &[secs]),
+                                (super::tlv::RETRY_DELAY, &[left]),
                             ]);
                             return (200, Vec::new(), out, None);
                         }
                     }
                 }
-                if transient && self.cfg.pairing != Pairing::Transient {
+                if transient
+                    && self.cfg.pairing != Pairing::Transient
+                    && !self.cfg.transient_is_a_try
+                {
                     return (470, Vec::new(), Vec::new(), None);
                 }
-                let (out, controller) = self.setup.step(&m.body);
+                // A TV that takes a transient try as one with its code: the flag is not heard, the code is its own.
+                let body = if transient && self.cfg.transient_is_a_try {
+                    let rest: Vec<(u8, &[u8])> = items
+                        .iter()
+                        .filter(|(t, _)| *t != super::tlv::FLAGS)
+                        .map(|(t, v)| (*t, v.as_slice()))
+                        .collect();
+                    super::tlv::write(&rest)
+                } else {
+                    m.body.clone()
+                };
+                let (out, controller) = self.setup.step(&body);
                 let items = super::tlv::read(&out).unwrap();
                 let state = super::tlv::get(&items, super::tlv::STATE).map(|s| s[0]);
                 let failed = super::tlv::get(&items, super::tlv::ERROR).is_some();
                 if failed && state == Some(4) {
                     let mut l = self.log.lock().unwrap();
                     l.wrong_codes += 1;
+                    if self.cfg.throttle {
+                        throttled(&mut l);
+                    }
                     if let Some(secs) = self.cfg.lock_after_wrong {
                         l.locked_until =
                             Some(Instant::now() + std::time::Duration::from_secs(secs as u64));
                     }
                 }
                 if let Some(c) = controller {
-                    self.log.lock().unwrap().paired.push(c);
+                    let mut l = self.log.lock().unwrap();
+                    l.paired.push(c);
+                    l.tries = 0;
                 }
                 let seal = (state == Some(4) && !failed && self.setup.transient)
                     .then(|| self.setup.key.clone().unwrap());

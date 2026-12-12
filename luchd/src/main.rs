@@ -929,16 +929,10 @@ impl Luch {
     /// Where pairing with a receiver stands, as JSON: `step` "none", "allow" (waiting for the TV's allow), "code"
     /// (a code is on the TV: Pair), "paired" or "failed" (with `reason` in words), and `name`, `digits`; an AirPlay
     /// TV's "code" has `min_digits` and `max_digits` instead (its code is as long as the TV makes it), and "password"
-    /// (`wrong`: the one typed was refused). An AirPlay question is let go after AIRPLAY_ASK_FOR: "none" again.
+    /// (`wrong`: the one typed was refused); its "code" has `wait_s` while the TV refuses tries (HomeKit's backoff):
+    /// the code on its screen is checked after that. An AirPlay question is let go after AIRPLAY_ASK_FOR: "none".
     async fn pairing(&self, id: String) -> String {
-        self.st
-            .lock()
-            .await
-            .pairing
-            .get(&id)
-            .cloned()
-            .unwrap_or_else(|| json!({"step": "none"}))
-            .to_string()
+        pairing_state(&*self.st.lock().await, &id).to_string()
     }
 
     /// The receivers this computer is paired with, as a JSON array of {id, name, fp, paired (unix time)}.
@@ -6913,6 +6907,10 @@ fn airplay_delay() -> Duration {
 /// "code" or "password" would steer a lone number typed later (`luchctl pair 1234`) to a TV that no longer asks.
 const AIRPLAY_ASK_FOR: Duration = Duration::from_secs(180);
 
+/// The longest a code typed waits inside Pair for a TV still refusing tries (`PendingCode::wait_left`) before it goes:
+/// within a front-end's D-Bus call (25 s). Typed earlier, Pair says how long is left and the code stays.
+const AIRPLAY_PAIR_WAITS: Duration = Duration::from_secs(15);
+
 /// How often a question's pair-setup connection is looked at: the TV closing it takes its code away.
 const AIRPLAY_ASK_CHECK: Duration = Duration::from_millis(500);
 
@@ -6955,8 +6953,12 @@ async fn airplay_ask(
                 if s.airplay_asked.get(&id) != Some(&at) {
                     return;
                 }
-                let over =
-                    Instant::now() >= until || s.airplay_codes.get(&id).is_some_and(|p| p.closed());
+                let code = s.airplay_codes.get(&id);
+                let over = Instant::now() >= until || code.is_some_and(|p| p.closed());
+                // Closed while the TV still refused tries: its lockout stands, nothing goes to it until then.
+                if let Some(w) = code.filter(|_| over).and_then(|p| p.wait_left()) {
+                    s.airplay_locked.insert(id.clone(), Instant::now() + w);
+                }
                 over.then(|| take_airplay_ask(&mut s, &id))
             };
             if let Some(asked) = over {
@@ -6967,6 +6969,24 @@ async fn airplay_ask(
             }
         }
     });
+}
+
+/// Where pairing with `id` stands (Pairing): an AirPlay TV's `wait_s` as it is now, gone once its wait is over.
+fn pairing_state(s: &State, id: &str) -> Value {
+    let mut v = s
+        .pairing
+        .get(id)
+        .cloned()
+        .unwrap_or_else(|| json!({"step": "none"}));
+    if v.get("wait_s").is_some() {
+        match s.airplay_codes.get(id).and_then(|p| p.wait_left()) {
+            Some(w) => v["wait_s"] = json!(w.as_secs_f64().ceil() as u64),
+            None => {
+                v.as_object_mut().map(|o| o.remove("wait_s"));
+            }
+        }
+    }
+    v
 }
 
 /// What an AirPlay device asked is over (its time is up, the TV took its code away, a session started): the
@@ -7063,7 +7083,13 @@ async fn airplay_refusal(
             if let Some(n) = airplay_hint(d) {
                 state["hint_digits"] = json!(n);
             }
-            airplay_ask(st, conn, id, state, Some(*p), AIRPLAY_ASK_FOR).await;
+            // Its code is on its screen but it refuses tries a little longer (HomeKit's backoff): the code is asked
+            // for with the wait, for a front-end to count down; the question stays that much longer.
+            let wait = p.wait_left().unwrap_or_default();
+            if !wait.is_zero() {
+                state["wait_s"] = json!(wait.as_secs_f64().ceil() as u64);
+            }
+            airplay_ask(st, conn, id, state, Some(*p), AIRPLAY_ASK_FOR + wait).await;
             fdo::Error::AccessDenied(format!(
                 "{name} asks for pairing: type the code it shows (`luchctl pair {id}`)"
             ))
@@ -8017,6 +8043,13 @@ async fn airplay_pair(
     let pending = {
         let mut s = st.lock().await;
         match s.airplay_codes.remove(&d.id) {
+            // The TV takes no try yet: typed too early for the wait to fit in this call. The code stays.
+            Some(p) if p.wait_left().is_some_and(|w| w > AIRPLAY_PAIR_WAITS) => {
+                let w = p.wait_left().unwrap_or_default();
+                s.airplay_codes.insert(d.id.clone(), p);
+                eprintln!("[luchd] {name}: AirPlay pairing: a code typed while the TV refuses tries: not sent yet");
+                return Err(fdo::Error::Failed(airplay_code_later(name, w)));
+            }
             Some(p) => match airplay::clean_code(code) {
                 Ok(digits) => {
                     // Taken: the question's time no longer lets it go while the TV checks the code, and no other
@@ -8045,7 +8078,24 @@ async fn airplay_pair(
     let done = match (pending, target.proto) {
         (Some((p, digits)), _) => {
             eprintln!("[luchd] {name}: AirPlay pairing: the code typed goes to the TV");
-            airplay_paired(st, &dir, d, p.finish(&digits).await).await
+            match p.finish(&digits).await {
+                // The TV refuses tries longer than Pair waits: the code on its screen is asked for again with the
+                // wait (its connection kept, no new code shown).
+                Err(airplay::session::Fail::Code(again)) => {
+                    let w = again.wait_left().unwrap_or_default();
+                    let mut state = {
+                        let mut s = st.lock().await;
+                        s.airplay_trying.remove(&d.id);
+                        s.pairing.get(&d.id).cloned()
+                    }
+                    .filter(|v| v["step"] == "code")
+                    .unwrap_or_else(|| json!({"step": "code", "name": name, "way": "airplay"}));
+                    state["wait_s"] = json!(w.as_secs_f64().ceil() as u64);
+                    airplay_ask(st, conn, &d.id, state, Some(*again), AIRPLAY_ASK_FOR + w).await;
+                    return Err(fdo::Error::Failed(airplay_code_later(name, w)));
+                }
+                r => airplay_paired(st, &dir, d, r).await,
+            }
         }
         (None, airplay::session::Proto::AirPlay2) => {
             let r = airplay::session::pair_with_password(&target, code).await;
@@ -8072,6 +8122,14 @@ async fn airplay_pair(
     pair_changed(conn, &d.id, &state).await;
     done.map(|_| json!({"paired": true}).to_string())
         .map_err(|e| fdo::Error::AccessDenied(format!("{}: {e}", d.name)))
+}
+
+/// A code typed while the TV refuses tries for `w` (HomeKit's backoff): it is kept, to be typed again then.
+fn airplay_code_later(name: &str, w: Duration) -> String {
+    format!(
+        "{name} refuses tries for {}: then type the code on its screen again",
+        airplay::session::wait_words(w)
+    )
 }
 
 /// What an AirPlay pair-setup ended in: the pairing kept, or why not in words (a lockout kept for `airplay_gate`).
@@ -11128,8 +11186,8 @@ mod tests {
     }
 
     /// LUCH-6K, LUCH-5J: a TV that locks pair-setup out after a wrong code is left alone for as long as it says
-    /// (its retry delay): shows and codes asked for meanwhile send it nothing and say how long to wait. After it,
-    /// its code is asked for again and pairs.
+    /// (its retry delay, here longer than a code is kept through): shows and codes asked for meanwhile send it
+    /// nothing and say how long to wait. Its lockout is heard at M1, which goes only with a code typed.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[allow(clippy::await_holding_lock)] // held on purpose: the test points XDG_CONFIG_HOME at its own directory
     async fn a_locked_out_tv_gets_nothing_until_its_time_and_says_how_long() {
@@ -11140,7 +11198,7 @@ mod tests {
         let f = airplay::fake::Fake::start(airplay::fake::Config {
             pairing: airplay::fake::Pairing::Code("4821".into()),
             tv: true,
-            lock_after_wrong: Some(2),
+            lock_after_wrong: Some(200),
             ..Default::default()
         })
         .await;
@@ -11153,10 +11211,17 @@ mod tests {
         assert!(link().await.is_err());
         let wrong = airplay_pair(&st, &conn, &d, "0000", "sender", "Linux Laptop").await;
         assert!(denied_or_failed(wrong.unwrap_err()).contains("wrong"));
-        // The show asked for again after the wrong code (as every front-end does): the TV says it is locked out.
+        // The show asked for again after the wrong code (as every front-end does): a new code; the code typed meets
+        // the lockout at M1.
         let e = denied_or_failed(link().await.err().unwrap());
+        assert!(e.contains("asks for pairing"), "{e}");
+        let e = denied_or_failed(
+            airplay_pair(&st, &conn, &d, "4821", "sender", "Linux Laptop")
+                .await
+                .unwrap_err(),
+        );
         assert!(
-            e.contains("refuses new tries") && e.contains("try again in 2 s"),
+            e.contains("refuses new tries") && e.contains("try again in 4 min"),
             "{e}"
         );
         let sent = f.log.lock().unwrap().requests.len();
@@ -11170,18 +11235,98 @@ mod tests {
             );
             assert!(e.contains("try again in"), "{e}");
         }
+        std::env::remove_var("XDG_CONFIG_HOME");
+        let l = f.log.lock().unwrap();
         assert_eq!(
-            f.log.lock().unwrap().requests.len(),
+            l.requests.len(),
             sent,
             "nothing went to the TV while it was locked out"
         );
-        tokio::time::sleep(Duration::from_millis(2100)).await;
-        let e = denied_or_failed(link().await.err().expect("its code again"));
+        assert_eq!((l.pin_starts, l.setup_m1s, l.wrong_codes), (2, 2, 1));
+    }
+
+    /// The LG field report (0.7.3): a TV announcing "pair once" shows its code at the first show (no transient try),
+    /// and pair-setup waits for the code typed. Typed at once, within the TV's first backoff (1 s), it goes after it
+    /// on the same connection and pairs: one code on the screen, no wrong code. A TV still in a longer backoff gives
+    /// the code back with its wait (`wait_s`, counting down in Pairing); a code typed again before it is over is kept
+    /// and nothing goes to the TV.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // held on purpose: the test points XDG_CONFIG_HOME at its own directory
+    async fn an_lg_shows_one_code_and_a_backoff_keeps_it_with_the_wait() {
+        let Ok(conn) = Connection::session().await else {
+            eprintln!("no session bus: skipped");
+            return;
+        };
+        let _env = CONFIG_HOME.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("XDG_CONFIG_HOME", temp_dir("airplay-backoff"));
+
+        let f = airplay::fake::Fake::start(airplay::fake::Config::lg("6476", None)).await;
+        let d = code_tv(f.addr);
+        let st: Shared = Arc::new(Mutex::new(State::default()));
+        let e = denied_or_failed(
+            airplay_link(&st, &conn, &d, "sender", "Linux Laptop")
+                .await
+                .err()
+                .unwrap(),
+        );
         assert!(e.contains("asks for pairing"), "{e}");
-        let paired = airplay_pair(&st, &conn, &d, "4821", "sender", "Linux Laptop").await;
-        std::env::remove_var("XDG_CONFIG_HOME");
+        assert_eq!(pairing_state(&*st.lock().await, &d.id)["step"], "code");
+        let paired = airplay_pair(&st, &conn, &d, "6476", "sender", "Linux Laptop").await;
         assert!(paired.is_ok(), "{paired:?}");
-        assert_eq!(f.log.lock().unwrap().wrong_codes, 1);
+        let l = airplay_link(&st, &conn, &d, "sender", "Linux Laptop").await;
+        assert!(l.is_ok(), "{:?}", l.err());
+        {
+            let l = f.log.lock().unwrap();
+            assert_eq!(
+                (l.transient_m1s, l.pin_starts, l.setup_m1s, l.wrong_codes),
+                (0, 1, 2, 0),
+                "{:?}",
+                l.requests
+            );
+        }
+
+        // Still in a 30 s backoff from tries before.
+        let f = airplay::fake::Fake::start(airplay::fake::Config::lg("6476", Some(30))).await;
+        let d = code_tv(f.addr);
+        let st: Shared = Arc::new(Mutex::new(State::default()));
+        assert!(airplay_link(&st, &conn, &d, "sender", "Linux Laptop")
+            .await
+            .is_err());
+        let e = denied_or_failed(
+            airplay_pair(&st, &conn, &d, "6476", "sender", "Linux Laptop")
+                .await
+                .unwrap_err(),
+        );
+        assert!(
+            e.contains("refuses tries for") && e.contains("type the code on its screen again"),
+            "{e}"
+        );
+        let state = pairing_state(&*st.lock().await, &d.id);
+        assert_eq!(state["step"], "code");
+        assert!(
+            state["wait_s"]
+                .as_u64()
+                .is_some_and(|w| (28..=30).contains(&w)),
+            "{state}"
+        );
+        let sent = f.log.lock().unwrap().requests.len();
+        let e = denied_or_failed(
+            airplay_pair(&st, &conn, &d, "6476", "sender", "Linux Laptop")
+                .await
+                .unwrap_err(),
+        );
+        assert!(e.contains("refuses tries for"), "{e}");
+        let e = denied_or_failed(
+            airplay_link(&st, &conn, &d, "sender", "Linux Laptop")
+                .await
+                .err()
+                .unwrap(),
+        );
+        std::env::remove_var("XDG_CONFIG_HOME");
+        assert!(e.contains("asks for pairing"), "{e}");
+        let l = f.log.lock().unwrap();
+        assert_eq!(l.requests.len(), sent, "nothing went to the TV in its wait");
+        assert_eq!((l.pin_starts, l.setup_m1s, l.wrong_codes), (1, 1, 0));
     }
 
     /// A show that fails after `Mirror` has returned is announced with its reason. Needs a session bus (the signal
