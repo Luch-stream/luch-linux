@@ -15,6 +15,14 @@ export function codeRule(state, T) {
     return {min: n, max: n, hint: n === 8 ? '1234 5678' : '123 456'};
 }
 
+/**
+ * How many seconds the TV still refuses tries before it takes the code on its screen (luchd's `wait_s`: an LG in
+ * HomeKit's backoff), 0 when it takes it now. The dialog counts it down and sends nothing until then.
+ */
+export function codeWait(state) {
+    return Number.isInteger(state?.wait_s) && state.wait_s > 0 ? state.wait_s : 0;
+}
+
 /** The digits of what was typed (spaces and dashes between them dropped), or null when it cannot be the code. */
 export function cleanCode(text, rule) {
     const digits = String(text ?? '').replace(/[\s-]/g, '');

@@ -210,6 +210,7 @@ password-wrong = That password did not work.
 password = Password
 code = Code
 code-digits = { $n } digits
+code-wait = The TV takes the code in { $n } s
 code-tv = Code from the TV
 connect = Connect
 connecting = Connecting…

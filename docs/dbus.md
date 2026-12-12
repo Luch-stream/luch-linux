@@ -338,7 +338,10 @@ For a Miracast sink (`Pairing` says `"digits": 8`) it is the PIN on the sink's s
 
 Where pairing stands, as JSON: `step` `none`, `allow` (the TV asks its person first), `code` (call `Pair`), `paired`
 or `failed` (with `reason` in words); `name`, `digits`. An AirPlay TV's `code` has `min_digits`, `max_digits` and maybe
-`hint_digits` instead of `digits` (above), and it may ask `password`.
+`hint_digits` instead of `digits` (above), and it may ask `password`. Its `code` has `wait_s` while the TV refuses
+tries (HomeKit's backoff: an LG after codes shown before): the code on its screen is checked after that many seconds,
+and a `Pair` sooner is refused with the wait ("... refuses tries for N s: then type the code on its screen again"),
+the code kept.
 
 ### `Paired() → s`, `Forget(s id)`
 

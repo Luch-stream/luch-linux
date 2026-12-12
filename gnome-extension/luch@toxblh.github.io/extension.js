@@ -17,7 +17,8 @@ import VirtualCursor from './cursor.js';
 import QuietAsker from './quiet.js';
 import Reporter from './report.js';
 import {plainProblem} from './plain.js';
-import {codeRule, cleanCode, codeProblem, askedFor, cleanPassword, asksForPairing, pairingId} from './code.js';
+import {codeRule, cleanCode, codeProblem, askedFor, cleanPassword, asksForPairing, pairingId, codeWait}
+    from './code.js';
 import * as Group from './group.js';
 import {chooseGroup} from './groupDialog.js';
 import * as Receive from './receive.js';
@@ -149,6 +150,7 @@ const T = LANG === 'ru' ? {
     codeHint: 'Введите цифры, которые сейчас показывает ТВ. Это нужно только в первый раз.',
     codeDigits: n => `Цифр: ${n}`,
     codeFromTv: 'Код с экрана ТВ',
+    codeWait: n => `ТВ примет код через ${n} с`,
     codeRange: (a, b) => `Нужно от ${a} до ${b} цифр`,
     codeOnlyDigits: 'Только цифры',
     passwordTitle: name => `Пароль AirPlay для ${name}`,
@@ -254,6 +256,7 @@ const T = LANG === 'ru' ? {
     codeHint: 'Введіть цифри, які зараз показує ТБ. Це потрібно лише першого разу.',
     codeDigits: n => `Цифр: ${n}`,
     codeFromTv: 'Код з екрана ТБ',
+    codeWait: n => `ТБ прийме код за ${n} с`,
     codeRange: (a, b) => `Потрібно від ${a} до ${b} цифр`,
     codeOnlyDigits: 'Лише цифри',
     passwordTitle: name => `Пароль AirPlay для ${name}`,
@@ -359,6 +362,7 @@ const T = LANG === 'ru' ? {
     codeHint: 'Type the digits the TV shows now. This is needed only the first time.',
     codeDigits: n => `${n} digits`,
     codeFromTv: 'Code from the TV',
+    codeWait: n => `The TV takes the code in ${n} s`,
     codeRange: (a, b) => `${a} to ${b} digits`,
     codeOnlyDigits: 'Digits only',
     passwordTitle: name => `The AirPlay password of ${name}`,
@@ -500,19 +504,40 @@ function askCode(name, state, opened = () => {}) {
     const problem = new St.Label({text: password && state.wrong ? T.passwordWrong : '',
         visible: Boolean(password && state.wrong), style: 'color: #e01b24;'});
     box.add_child(problem);
+    // A TV in HomeKit's backoff (an LG after codes shown before) takes its code only after luchd's `wait_s`:
+    // counted down here, and nothing is sent until then.
+    let wait = password ? 0 : codeWait(state);
+    const waiting = new St.Label({text: wait ? T.codeWait(wait) : '', visible: wait > 0});
+    box.add_child(waiting);
     dialog.contentLayout.add_child(box);
     entry.clutter_text.connect('text-changed', () => problem.hide());
     return new Promise(resolve => {
         let answered = false;
+        let tick = 0;
+        if (wait) {
+            tick = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 1, () => {
+                wait -= 1;
+                waiting.text = T.codeWait(wait);
+                waiting.visible = wait > 0;
+                if (wait > 0)
+                    return GLib.SOURCE_CONTINUE;
+                tick = 0;
+                return GLib.SOURCE_REMOVE;
+            });
+        }
         const done = value => {
             if (answered)
                 return;
             answered = true;
+            if (tick)
+                GLib.source_remove(tick);
             dialog.close();
             resolve(value);
         };
         // A code that cannot be the TV's (too short, too long, not digits) stays in the field to be put right.
         const send = () => {
+            if (wait > 0)
+                return;
             const code = password ? cleanPassword(entry.get_text()) : cleanCode(entry.get_text(), rule);
             if (code !== null) {
                 done(code);

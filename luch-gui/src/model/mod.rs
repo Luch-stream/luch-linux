@@ -57,6 +57,8 @@ pub struct Model {
     pub pairing: Option<Pairing>,
     /// How many digits a TV's code likely has, as luchd said (an Apple TV's or an LG's 4): the field's hint.
     pub code_hints: HashMap<String, usize>,
+    /// When a TV that refuses tries for now (HomeKit's backoff, `wait_s`) takes its code: the field counts down.
+    code_waits: HashMap<String, Instant>,
     shows: HashMap<String, Show>,
     casts: HashMap<String, Casting>,
     pub volumes: HashMap<String, Volume>,
@@ -125,6 +127,15 @@ impl Model {
                 }
                 None => {
                     self.code_hints.remove(&id);
+                }
+            },
+            Event::CodeWait(id, wait) => match wait {
+                Some(s) => {
+                    self.code_waits
+                        .insert(id, now + std::time::Duration::from_secs(s));
+                }
+                None => {
+                    self.code_waits.remove(&id);
                 }
             },
             Event::Paired(id, answer) => return self.code_answered(&id, answer),

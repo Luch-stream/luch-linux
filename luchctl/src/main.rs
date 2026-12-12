@@ -2315,7 +2315,7 @@ async fn pair_with(p: &Luch1Proxy<'_>, id: &str, code: Option<&str>) -> Result<(
     // An AirPlay device has nothing to connect to: its code (or password) goes straight to luchd.
     if kind_of(id) == "airplay" {
         if let Some(c) = code {
-            p.pair(id, c).await.map_err(reason)?;
+            send_typed(p, id, c).await?;
             println!("paired: from now on it lets this computer in");
             return Ok(());
         }
@@ -2445,6 +2445,30 @@ async fn lone_code_to(p: &Luch1Proxy<'_>, id: &str) -> Result<(), String> {
     }
 }
 
+/// What was typed for `id`, to luchd's Pair. A TV in HomeKit's backoff (an LG after codes shown before) takes the
+/// code on its screen only after luchd's `wait_s`: waited out here, said once, and the code goes then. luchd gives a
+/// code typed in a longer wait back with the wait; it goes again after it, once.
+async fn send_typed(p: &Luch1Proxy<'_>, id: &str, typed: &str) -> Result<(), String> {
+    let reason = |e: zbus::Error| match e {
+        zbus::Error::MethodError(_, Some(d), _) => d,
+        e => e.to_string(),
+    };
+    for last in [false, true] {
+        let st: serde_json::Value =
+            serde_json::from_str(&p.pairing(id).await.map_err(reason)?).unwrap_or_default();
+        if let Some(n) = st["wait_s"].as_u64().filter(|n| *n > 0) {
+            let name = st["name"].as_str().unwrap_or("the TV");
+            println!("{name} takes the code in {n} s: it goes then");
+            tokio::time::sleep(std::time::Duration::from_secs(n)).await;
+        }
+        match p.pair(id, typed).await.map_err(reason) {
+            Err(e) if !last && e.contains("then type the code on its screen again") => continue,
+            r => return r.map(drop),
+        }
+    }
+    Ok(())
+}
+
 /// A receiver asking for pairing under `id` (Pairing): waits for its code on the TV, asks for it unless given, and
 /// hands it to luchd.
 async fn type_code(p: &Luch1Proxy<'_>, id: &str, code: Option<&str>) -> Result<(), String> {
@@ -2498,7 +2522,7 @@ async fn type_code(p: &Luch1Proxy<'_>, id: &str, code: Option<&str>) -> Result<(
             typed
         }
     };
-    p.pair(id, &typed).await.map_err(reason)?;
+    send_typed(p, id, &typed).await?;
     println!("paired with {name}: from now on it lets this computer in");
     Ok(())
 }
@@ -2938,6 +2962,9 @@ mod tests {
         paired: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
         /// The only row of Receivers is the AirPlay TV itself (no Cast way in front of it).
         only_airplay: bool,
+        /// Until when the AirPlay TV refuses tries (HomeKit's backoff, `wait_s`), and when Pair was called.
+        airplay_wait: Option<std::time::Instant>,
+        paired_at: std::sync::Arc<std::sync::Mutex<Vec<std::time::Instant>>>,
     }
 
     impl FakeLuchd {
@@ -2951,6 +2978,8 @@ mod tests {
                 luch_waits: false,
                 paired: Default::default(),
                 only_airplay: false,
+                airplay_wait: None,
+                paired_at: Default::default(),
             }
         }
     }
@@ -3057,9 +3086,18 @@ mod tests {
 
         async fn pairing(&self, id: String) -> String {
             match id.as_str() {
-                AIRPLAY_TV => serde_json::json!({"step": self.airplay_step, "name": "TV",
-                    "way": "airplay", "min_digits": 4, "max_digits": 8})
-                .to_string(),
+                AIRPLAY_TV => {
+                    let mut v = serde_json::json!({"step": self.airplay_step, "name": "TV",
+                        "way": "airplay", "min_digits": 4, "max_digits": 8});
+                    let left = self
+                        .airplay_wait
+                        .map(|t| t.saturating_duration_since(std::time::Instant::now()))
+                        .filter(|d| !d.is_zero());
+                    if let Some(d) = left {
+                        v["wait_s"] = serde_json::json!(d.as_secs_f64().ceil() as u64);
+                    }
+                    v.to_string()
+                }
                 "tv" if self.luch_waits => r#"{"step":"code","name":"TV","digits":6}"#.into(),
                 _ => r#"{"step":"none"}"#.into(),
             }
@@ -3072,6 +3110,10 @@ mod tests {
         }
 
         async fn pair(&self, id: String, code: String) -> String {
+            self.paired_at
+                .lock()
+                .unwrap()
+                .push(std::time::Instant::now());
             self.paired.lock().unwrap().push((id, code));
             "{}".into()
         }
@@ -3085,6 +3127,36 @@ mod tests {
     }
 
     const AIRPLAY_TV: &str = "airplay:a28cc9004060";
+
+    /// An LG in HomeKit's backoff (luchd's `wait_s`): the code typed goes once the TV takes it, the wait said.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_code_typed_for_a_tv_in_its_backoff_goes_after_the_wait() {
+        let _bus = BUS_NAME.lock().await;
+        let mut fake = FakeLuchd::new(false);
+        fake.airplay_step = "code";
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+        fake.airplay_wait = Some(until);
+        let (paired, paired_at) = (fake.paired.clone(), fake.paired_at.clone());
+        let Some(_server) = serve(fake).await else {
+            return;
+        };
+        let args: Vec<String> = ["pair", AIRPLAY_TV, "6476"]
+            .iter()
+            .map(|a| a.to_string())
+            .collect();
+        tokio::time::timeout(std::time::Duration::from_secs(10), run(&args))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            paired.lock().unwrap().as_slice(),
+            [(AIRPLAY_TV.to_string(), "6476".to_string())]
+        );
+        assert!(
+            paired_at.lock().unwrap()[0] >= until,
+            "sent within the TV's wait"
+        );
+    }
 
     /// `luchctl pair 1234` while an AirPlay TV waits for its code: the code is that TV's (its 4 digits are no
     /// receiver's name); `pair <id> <code>` names the TV, even an AirPlay way no row of Receivers shows. With nothing

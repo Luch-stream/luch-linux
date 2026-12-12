@@ -210,6 +210,7 @@ password-wrong = Пароль не підійшов.
 password = Пароль
 code = Код
 code-digits = Цифр: { $n }
+code-wait = ТБ прийме код за { $n } с
 code-tv = Код з екрана ТБ
 connect = Підключити
 connecting = Підключаю…

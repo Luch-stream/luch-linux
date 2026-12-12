@@ -144,7 +144,10 @@ PlasmoidItem {
             // Locked out after wrong codes, or the code no longer waits: luchd's words (how long to wait), and no new
             // show asked for now (luchd would send the TV nothing anyway). A wrong code: the show again, for a new code.
             const why = out.trim().split("\n").pop().replace(/^luchctl: /, "")
+            // A TV in HomeKit's backoff keeps its code ("refuses tries for N s: then type the code on its screen
+            // again"; luchctl waits out a short one by itself): the same code is typed again, no new show.
             const wait = why.indexOf("try again in") >= 0 || why.indexOf("no longer shows") >= 0
+                || why.indexOf("type the code on its screen again") >= 0
             pairing = { id: p.id, what: p.what, name: p.name,
                         err: wait ? why : tr("The code did not fit. The TV shows a new one: type that.", "Код не подошёл. На ТВ теперь новый — введите его.", "Код не підійшов. На ТБ тепер новий — введіть його.") }
             if (!wait) act(p.id, p.what)

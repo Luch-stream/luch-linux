@@ -356,7 +356,16 @@ impl Draw<'_> {
         // The digits of what was typed or pasted ("123 456"); one too many is kept to say no to, not cut to fit.
         self.view.code.retain(|c| c.is_ascii_digit());
         self.view.code.truncate(digits.end() + 1);
-        let ready = digits.contains(&self.view.code.len()) && !checking;
+        // A TV in HomeKit's backoff (an LG after codes shown before) takes its code only after a wait: counted down,
+        // the button waits for it.
+        let wait = self.model.code_wait(id, std::time::Instant::now());
+        if let Some(n) = wait {
+            let words = self.texts.tf("code-wait", &[("n", n.to_string().as_str())]);
+            ui.label(RichText::new(words).small().color(self.p.muted));
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(250));
+        }
+        let ready = digits.contains(&self.view.code.len()) && !checking && wait.is_none();
         let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         let text = if checking {
             self.texts.t("connecting")

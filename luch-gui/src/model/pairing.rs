@@ -84,6 +84,12 @@ impl Model {
     }
 
     /// The person typed the code.
+    /// How many seconds `id`'s TV still refuses tries before it takes the code on its screen, at `now`.
+    pub fn code_wait(&self, id: &str, now: std::time::Instant) -> Option<u64> {
+        let left = self.code_waits.get(id)?.saturating_duration_since(now);
+        (!left.is_zero()).then(|| left.as_secs_f64().ceil() as u64)
+    }
+
     pub fn send_code(&mut self, code: &str) -> Vec<Command> {
         let Some(pairing) = &mut self.pairing else {
             return Vec::new();
@@ -263,6 +269,28 @@ mod tests {
             Instant::now(),
         );
         m
+    }
+
+    /// An LG in HomeKit's backoff (luchd's `wait_s`): the field counts the wait down to nothing, and a new state
+    /// without it ends the wait.
+    #[test]
+    fn a_tvs_wait_counts_down_until_it_takes_the_code() {
+        let mut m = asked();
+        let t = Instant::now();
+        m.apply(Event::CodeWait("tv".into(), Some(30)), t);
+        assert_eq!(m.code_wait("tv", t), Some(30));
+        assert_eq!(
+            m.code_wait("tv", t + std::time::Duration::from_millis(10_500)),
+            Some(20)
+        );
+        assert_eq!(
+            m.code_wait("tv", t + std::time::Duration::from_secs(30)),
+            None
+        );
+        assert_eq!(m.code_wait("other", t), None);
+        m.apply(Event::CodeWait("tv".into(), Some(30)), t);
+        m.apply(Event::CodeWait("tv".into(), None), t);
+        assert_eq!(m.code_wait("tv", t), None);
     }
 
     #[test]

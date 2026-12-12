@@ -196,6 +196,8 @@ pub enum Event {
     PairingChanged(String, Step),
     /// How many digits a TV's code likely has (`hint_digits` of its pairing state), for the field's hint alone.
     CodeHint(String, Option<usize>),
+    /// How long the TV still refuses tries before it takes its code (`wait_s` of its pairing state), in seconds.
+    CodeWait(String, Option<u64>),
     /// `Pair` has answered.
     Paired(String, Result<(), String>),
     /// `Connect` has answered.

@@ -46,6 +46,13 @@ pub fn hint(json: &str) -> Option<usize> {
     v["hint_digits"].as_u64().map(|n| n as usize)
 }
 
+/// How long the TV still refuses tries before it takes the code on its screen (`wait_s` of its pairing state: an
+/// LG in HomeKit's backoff), in seconds; None when it takes the code now.
+pub fn wait(json: &str) -> Option<u64> {
+    let v: serde_json::Value = serde_json::from_str(json).ok()?;
+    v["wait_s"].as_u64().filter(|s| *s > 0)
+}
+
 /// A TV reached by AirPlay: it has no Connect; it shows a new code when the show is asked for again.
 pub fn airplay(id: &str) -> bool {
     id.starts_with("airplay:")
@@ -97,6 +104,16 @@ mod tests {
             None
         );
         assert_eq!(hint(r#"{"step":"code","digits":6}"#), None);
+    }
+
+    #[test]
+    fn the_tvs_wait_is_read_from_the_state() {
+        assert_eq!(
+            wait(r#"{"step":"code","way":"airplay","min_digits":4,"max_digits":8,"wait_s":30}"#),
+            Some(30)
+        );
+        assert_eq!(wait(r#"{"step":"code","way":"airplay","wait_s":0}"#), None);
+        assert_eq!(wait(r#"{"step":"code","way":"airplay"}"#), None);
     }
 
     #[test]

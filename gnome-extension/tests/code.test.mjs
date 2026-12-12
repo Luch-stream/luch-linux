@@ -1,7 +1,7 @@
 // The code typed in the pairing dialog: how many digits it may have, what the field hints, what goes to luchd.
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {codeRule, cleanCode, codeProblem, askedFor, cleanPassword, asksForPairing, pairingId}
+import {codeRule, cleanCode, codeProblem, askedFor, cleanPassword, asksForPairing, pairingId, codeWait}
     from '../luch@toxblh.github.io/code.js';
 
 const T = {
@@ -72,4 +72,12 @@ test('luchd\'s refusals that ask for something here: a code, or an AirPlay passw
     assert.equal(pairingId(password), 'airplay:a0b1c2d3e4f5');
     assert.equal(pairingId(again), 'airplay:a0b1c2d3e4f5');
     assert.equal(pairingId('Kitchen asks for pairing: enter the code it shows (`luchctl pair 0b6f-tv`)'), '0b6f-tv');
+});
+
+test('an LG in HomeKit\'s backoff takes its code after luchd\'s wait_s: the dialog counts it down', () => {
+    assert.equal(codeWait({...airplay, wait_s: 30}), 30);
+    assert.equal(codeWait({...airplay, wait_s: 0}), 0);
+    assert.equal(codeWait(airplay), 0);
+    assert.equal(codeWait({step: 'code', digits: 6}), 0);
+    assert.equal(codeWait(null), 0);
 });
