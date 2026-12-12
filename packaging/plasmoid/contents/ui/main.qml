@@ -104,7 +104,8 @@ PlasmoidItem {
                 pairing = { id: id, what: what, name: r ? r.name : id, err: pairing ? pairing.err : "" }
             } else if (code !== 0) {
                 // Why it did not start, in luchd's words (the TV ignores this Deck after wrong codes, it went away...).
-                notice = out.trim().split("\n").pop().replace(/^luchctl: /, "")
+                const why = out.trim().split("\n").pop().replace(/^luchctl: /, "")
+                notice = stepWords(why) || why
                 noticeTimer.restart()
             }
             refresh()
@@ -133,6 +134,26 @@ PlasmoidItem {
         pairing = null
         if (p && p.id.indexOf("airplay:") === 0) exec.run(ctl + "pair --cancel " + p.id, () => {})
     }
+    // The step of HomeKit's pair-setup or pair-verify an AirPlay TV's pairing failed at, as luchd's words name it
+    // ("(M6)", "(pin-start)"), or "".
+    function pairStep(why) {
+        const m = /\((pin-start|M[1-6]|V[1-4])\)/.exec(why)
+        return m ? m[1] : ""
+    }
+    // That failure in words, the step in them; "" for a wrong code, the lockout or any other failure.
+    function stepWords(why) {
+        const s = pairStep(why)
+        const w = s === "pin-start" ? ["The TV did not show a code (%1). Try again.", "ТВ не показал код (%1). Попробуйте снова.", "ТБ не показав код (%1). Спробуйте знову."]
+            : !s ? null
+            : why.indexOf("busy pairing with another device") >= 0 ? ["The TV is connecting another device now (%1). Wait a moment and try again.", "ТВ сейчас подключает другое устройство (%1). Подождите немного и попробуйте снова.", "ТБ зараз підключає інший пристрій (%1). Зачекайте трохи й спробуйте знову."]
+            : why.indexOf("does not pair now") >= 0 ? ["The TV does not take new connections now (%1). Try again later.", "ТВ сейчас не принимает новые подключения (%1). Попробуйте позже.", "ТБ зараз не приймає нових підключень (%1). Спробуйте пізніше."]
+            : why.indexOf("did not start the pairing") >= 0 ? ["The TV did not start connecting (%1). Try again.", "ТВ не начал подключение (%1). Попробуйте снова.", "ТБ не почав підключення (%1). Спробуйте знову."]
+            : why.indexOf("could not prove it knows the code") >= 0 ? ["The TV did not confirm the code (%1). Try again: it will show a new code.", "ТВ не подтвердил код (%1). Попробуйте снова: он покажет новый код.", "ТБ не підтвердив код (%1). Спробуйте знову: він покаже новий код."]
+            : why.indexOf("did not confirm itself at the last step") >= 0 ? ["The TV did not confirm itself at the last step (%1). Try again: it will show a new code.", "ТВ не подтвердил себя на последнем шаге (%1). Попробуйте снова: он покажет новый код.", "ТБ не підтвердив себе на останньому кроці (%1). Спробуйте знову: він покаже новий код."]
+            : why.indexOf("no longer knows this") >= 0 && s[0] === "V" ? ["The TV no longer recognises this computer (%1). Connect again: it will show a new code.", "ТВ больше не узнаёт этот компьютер (%1). Подключитесь снова: он покажет новый код.", "ТБ більше не впізнає цей комп’ютер (%1). Підключіться знову: він покаже новий код."]
+            : null
+        return w ? tr(w[0], w[1], w[2]).replace("%1", s) : ""
+    }
     property bool pairBusy: false
     function pair(code) {
         const p = pairing
@@ -148,8 +169,11 @@ PlasmoidItem {
             // again"; luchctl waits out a short one by itself): the same code is typed again, no new show.
             const wait = why.indexOf("try again in") >= 0 || why.indexOf("no longer shows") >= 0
                 || why.indexOf("type the code on its screen again") >= 0
+            // An AirPlay TV's pairing that failed at another step than the code: that step in words (luchd's "(M6)").
+            const step = pairStep(why)
+            const at = step ? " (" + step + ")" : ""
             pairing = { id: p.id, what: p.what, name: p.name,
-                        err: wait ? why : tr("The code did not fit. The TV shows a new one: type that.", "Код не подошёл. На ТВ теперь новый — введите его.", "Код не підійшов. На ТБ тепер новий — введіть його.") }
+                        err: wait ? why : stepWords(why) || tr("The code did not fit" + at + ". The TV shows a new one: type that.", "Код не подошёл" + at + ". На ТВ теперь новый — введите его.", "Код не підійшов" + at + ". На ТБ тепер новий — введіть його.") }
             if (!wait) act(p.id, p.what)
         })
     }

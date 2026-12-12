@@ -87,9 +87,74 @@ pub fn password_refused(message: &str) -> Option<&str> {
     Some(message[..end].trim())
 }
 
+/// An AirPlay TV's pairing that failed at a step of HomeKit's pair-setup or pair-verify, as luchd's words name it
+/// ("… (M6)"): the words for it (`pair-step-*` in lang/, with `$step`) and the step. None for any other failure, and
+/// for the two said as before: a wrong code (pair-wrong, the step in luchd's words under it) and the lockout.
+pub fn failed_step(reason: &str) -> Option<(&'static str, String)> {
+    let step = ["pin-start", "M2", "M4", "M6", "V2", "V4"]
+        .into_iter()
+        .find(|s| reason.contains(&format!("({s})")))?;
+    let key = if step == "pin-start" {
+        "pair-step-pin-start"
+    } else if reason.contains("busy pairing with another device") {
+        "pair-step-busy"
+    } else if reason.contains("does not pair now") {
+        "pair-step-unavailable"
+    } else if reason.contains("did not start the pairing") {
+        "pair-step-start"
+    } else if reason.contains("could not prove it knows the code") {
+        "pair-step-proof"
+    } else if reason.contains("did not confirm itself at the last step") {
+        "pair-step-last"
+    } else if reason.contains("no longer knows this") && step.starts_with('V') {
+        "pair-step-verify"
+    } else {
+        return None;
+    };
+    Some((key, step.into()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// luchd's words for each step an AirPlay pairing failed at (as luchd's airplay tests make them), and the two
+    /// failures that keep their own words.
+    #[test]
+    fn a_pairing_step_that_failed_is_named() {
+        for (reason, key, step) in [
+            (
+                "LG TV: the TV did not show a code: it answered the request to show a code with 500 (pin-start)",
+                "pair-step-pin-start",
+                "pin-start",
+            ),
+            ("LG TV: it is busy pairing with another device (M2)", "pair-step-busy", "M2"),
+            ("LG TV: it does not pair now (M2)", "pair-step-unavailable", "M2"),
+            ("LG TV: the TV did not start the pairing: it sent no salt (M2)", "pair-step-start", "M2"),
+            ("LG TV: the TV could not prove it knows the code (M4)", "pair-step-proof", "M4"),
+            (
+                "LG TV: the TV did not confirm itself at the last step: its answer did not open (M6)",
+                "pair-step-last",
+                "M6",
+            ),
+            (
+                "LG TV: it no longer knows this computer: the TV is not the one paired with (V2); pair again",
+                "pair-step-verify",
+                "V2",
+            ),
+        ] {
+            assert_eq!(failed_step(reason), Some((key, step.into())), "{reason}");
+        }
+        assert_eq!(
+            failed_step("LG TV: the code or password is wrong (M4)"),
+            None
+        );
+        assert_eq!(
+            failed_step("LG TV: it refuses new tries for a while after wrong codes (M2): try again in 4 min"),
+            None
+        );
+        assert_eq!(failed_step("wrong code"), None);
+    }
 
     #[test]
     fn the_hint_is_read_from_the_state() {
