@@ -90,6 +90,8 @@ pub struct Config {
     /// code is a try; after the nth try since the last pairing, pair-setup M1 is answered with a backoff for 2^(n-1)
     /// seconds (1, 2, 4, 8...). A pairing done starts it over.
     pub throttle: bool,
+    /// Another maker's TV (an LG): feature bits 26 and 51 and its maker in `/info`.
+    pub third_party: bool,
 }
 
 impl Config {
@@ -104,6 +106,7 @@ impl Config {
             flags: Some(0x244),
             transient_is_a_try: true,
             throttle: true,
+            third_party: true,
             locked_at_start: locked,
             ..Default::default()
         }
@@ -138,6 +141,7 @@ impl Default for Config {
             flags: None,
             transient_is_a_try: false,
             throttle: false,
+            third_party: false,
         }
     }
 }
@@ -422,12 +426,18 @@ impl Conn {
                     ])));
                 }
                 if self.cfg.tv {
-                    let f: u64 = 1 | 1 << 1 | 1 << 7 | 1 << 9 | 1 << 48 | 1 << 49;
+                    let mut f: u64 = 1 | 1 << 1 | 1 << 7 | 1 << 9 | 1 << 48 | 1 << 49;
+                    let (model, maker) = if self.cfg.third_party {
+                        f |= 1 << 26 | 1 << 51;
+                        ("50UK6550PLD", "LG Electronics")
+                    } else {
+                        ("AppleTV14,1", "Apple Inc.")
+                    };
                     return ok(plist::encode(&Plist::dict([
                         ("statusFlags", flags.into()),
                         ("name", "Living room TV".into()),
-                        ("model", "AppleTV14,1".into()),
-                        ("manufacturer", "Apple Inc.".into()),
+                        ("model", model.into()),
+                        ("manufacturer", maker.into()),
                         ("deviceID", "AA:BB:CC:00:11:22".into()),
                         ("features", Plist::Int(f as i128)),
                         ("initialVolume", Plist::Real(-15.0)),

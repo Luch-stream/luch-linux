@@ -275,6 +275,23 @@ async fn a_tv_that_pairs_once_shows_its_code_and_pair_setup_waits_for_it() {
     assert_eq!(l.tries, 0, "a pairing starts its throttle over");
 }
 
+/// An Apple device saying "pair once" (a Mac's 0x204, allowing anyone on the network) is not another maker's TV:
+/// tried transient first as before, and plays without a code.
+#[tokio::test]
+async fn an_apple_device_that_pairs_once_still_gets_a_transient_try() {
+    let f = Fake::start(fake::Config {
+        flags: Some(0x204),
+        ..Default::default()
+    })
+    .await;
+    let mut t = target(f.addr, Proto::AirPlay2);
+    t.flags = 0x204;
+    let l = session::link(&t, &Auth::None).await;
+    assert!(l.is_ok(), "{:?}", l.err());
+    let l = f.log.lock().unwrap();
+    assert_eq!((l.transient_m1s, l.pin_starts), (1, 0));
+}
+
 /// The code typed within the TV's backoff (a fast typist, or a TV a few tries in): M2 says the retry delay, and M1
 /// goes again after it on the same connection, with no new `/pair-pin-start` (it makes a new code; M1 makes none).
 #[tokio::test]

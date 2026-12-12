@@ -109,7 +109,12 @@ The same RTSP, with more around it (OwnTone `airplay.c`, pyatv `airplayv2.py`):
    - *transient* (flag 0x10 in M1, the fixed code 3939, M1-M4 only): nothing kept, the SRP key is the session's
      secret. What an iPhone does with a speaker that lets anyone on the network play.
    - with a *code*: `POST /pair-pin-start` makes the device show a code (4 digits on an Apple TV and on LG, Samsung,
-     Sony, Vizio and Roku TVs; nothing says how many: 4 to 8 are taken, GlitchTip 196), then M1-M6 with the code:
+     Sony, Vizio and Roku TVs; nothing says how many: 4 to 8 are taken, GlitchTip 196), and once the code is typed
+     M1-M6 with it on the same connection (pyatv's `start_pairing` and `finish_pairing`). Never M1 right after
+     `/pair-pin-start`: an LG counts each code it shows as a try and answers that M1 with HomeKit's backoff (error 3
+     and a retry delay doubling with each try: 1, 2, 4, 8 s..., until a pairing succeeds; LG field report, 0.7.3).
+     A backoff met with the code typed: up to 15 s waited out and M1 again on the same connection (no new code);
+     up to 2 min the code is kept and asked for again with `wait_s`; longer, the lockout. The code after M1-M6:
      both sides swap long-term Ed25519 keys, signed, inside ChaCha20-Poly1305 with keys from HKDF-SHA512 of the SRP
      key. Each later session runs *pair-verify*: an X25519 exchange signed with those keys.
    - with a *password* (statusFlags 0x80; a Mac with "Require password"): the same M1-M6, the password as the code.
@@ -157,7 +162,9 @@ answers on UDP 319 and 320, ports only root (or `CAP_NET_BIND_SERVICE`) may open
   way (bits 38, 43 or 48 with 9); **RAOP** (plain L16 PCM) where they do not, or only `_raop._tcp` is there. One
   path covers the devices of the table but shairport-sync's AirPlay 2 mode, with no root and no codec: PCM is 1.4
   Mbit/s, nothing on a home network.
-- Pairing: a kept pairing first (pair-verify); else transient; a device that asks for a code or a password is told
+- Pairing: a kept pairing first (pair-verify); its code at once where its flags say PIN (0x8), or "pair once"
+  (0x200) on another maker's TV (an LG's 0x244: such a TV checks a transient try against its code and counts it as
+  a wrong one); else transient; a device that asks for a code or a password is told
   to the person as pairing (`PairChanged`, `Pair`), and the pairing made then is kept in
   `~/.config/luch/airplay.json` (0600) like the Luch receivers' pins. A pairing the device no longer takes is
   forgotten and the device asked as a stranger once more. A Mac that refuses is told in words, with the setting.

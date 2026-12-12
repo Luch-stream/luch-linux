@@ -1,8 +1,8 @@
 //! One AirPlay audio session: this computer's sound to one device, until stopped.
 //!
 //! **AirPlay 2** (a device whose features say it pairs the HomeKit way): `GET /info` for its status flags; a
-//! pairing (pair-verify with a kept pairing; the code it shows when its flags say PIN or "pair once"; its password;
-//! else transient pair-setup); the RTSP connection sealed from then on; `SETUP` of the session (our timing port, NTP timing); `RECORD`; `SETUP` of a
+//! pairing (pair-verify with a kept pairing; the code it shows when its flags say PIN, or "pair once" on another
+//! maker's TV; its password; else transient pair-setup, then a code); the RTSP connection sealed from then on; `SETUP` of the session (our timing port, NTP timing); `RECORD`; `SETUP` of a
 //! realtime stream (type 96, PCM 44100/16/2, the stream key `shk`, our control port), which answers the device's data
 //! and control ports; then packets, syncs and `POST /feedback` every 2 s; `TEARDOWN` at the end. As OwnTone's
 //! `airplay.c` does it (its start sequence: `/info`, pair, `SETUP` session, `RECORD`, `SETUP` stream, volume) with
@@ -610,7 +610,8 @@ pub async fn web_link(t: &Target, port: u16) -> Result<Link, Fail> {
 }
 
 /// Connects to an AirPlay 2 device and pairs as it asks: a kept pairing (pair-verify); its code when its flags say
-/// PIN or "pair once" (`Fail::Code`), its password (`Fail::Password`); else transient pairing.
+/// PIN, or "pair once" on another maker's TV (`Fail::Code`); its password (`Fail::Password`); else transient pairing
+/// (and its code where an Apple device that pairs once refuses it).
 pub async fn link(t: &Target, auth: &Auth) -> Result<Link, Fail> {
     if t.proto == Proto::FairPlay {
         return legacy_link(t).await;
@@ -627,23 +628,30 @@ pub async fn link(t: &Target, auth: &Auth) -> Result<Link, Fail> {
     if flags & SF_BUSY != 0 {
         return Err(Fail::Busy);
     }
+    let features = info
+        .get("features")
+        .and_then(Plist::as_bits)
+        .unwrap_or(t.features);
     let (secret, how) = match auth {
         Auth::Paired(p) => (verify(&mut c, p).await?, "paired"),
         _ if t.home_only => return Err(Fail::Refused(HOME_ONLY_WORDS.into())),
         _ if flags & SF_PASSWORD != 0 => return Err(Fail::Password),
         _ if flags & SF_PIN != 0 => return Err(Fail::Code(Box::new(PendingCode::start(t).await?))),
-        // "Pair once" (an LG, an Apple TV for other people's devices): pairing is needed, as OwnTone and pyatv read
-        // the flag, so its code straight away. A transient try first is checked against the code by such a TV and
-        // counted as a wrong one: HomeKit's backoff then refused the code it showed next (LG field report, 0.7.3).
-        _ if flags & SF_ONE_TIME_PAIRING != 0 => {
-            return Err(match PendingCode::start(t).await {
-                Ok(p) => Fail::Code(Box::new(p)),
-                // A Mac allowing only its own user answers 403 to the request for a code.
-                Err(Fail::Refused(_)) | Err(Fail::Other(_)) => Fail::Refused(REFUSED_WORDS.into()),
-                Err(e) => e,
-            });
+        // "Pair once" on another maker's TV (an LG: 0x244, features 26 or 51): pairing is needed, as OwnTone and
+        // pyatv read the flag, so its code straight away. A transient try first is checked against the code by such
+        // a TV and counted as a wrong one (LG field report, 0.7.3). An Apple device saying it (a Mac's 0x204 takes
+        // a transient pairing when it allows anyone) is tried transient first, as before.
+        _ if flags & SF_ONE_TIME_PAIRING != 0 && super::third_party(features) => {
+            return Err(one_time_code(t).await)
         }
-        _ => (transient(&mut c, t).await?, "transient"),
+        _ => match transient(&mut c, t).await {
+            Ok(s) => (s, "transient"),
+            // An Apple device that wants to be paired once (an Apple TV, a Mac for its own user) may show a code.
+            Err(Fail::Refused(_)) if flags & SF_ONE_TIME_PAIRING != 0 => {
+                return Err(one_time_code(t).await)
+            }
+            Err(e) => return Err(e),
+        },
     };
     c.seal(&secret);
     Ok(Link {
@@ -653,6 +661,16 @@ pub async fn link(t: &Target, auth: &Auth) -> Result<Link, Fail> {
         how,
         fair: None,
     })
+}
+
+/// A device that wants to be paired once: its code shown (`Fail::Code`); a refusal of the request for it (a Mac
+/// allowing only its own user answers 403) in the words of what to allow.
+async fn one_time_code(t: &Target) -> Fail {
+    match PendingCode::start(t).await {
+        Ok(p) => Fail::Code(Box::new(p)),
+        Err(Fail::Refused(_)) | Err(Fail::Other(_)) => Fail::Refused(REFUSED_WORDS.into()),
+        Err(e) => e,
+    }
 }
 
 /// The link of the old way: `/info`, the raw pairing where the device has it (feature 27), FairPlay's setup and our
