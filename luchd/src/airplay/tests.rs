@@ -353,6 +353,43 @@ async fn each_pair_setup_steps_failure_names_its_step() {
     assert!(logged(&t.name, "(M2)"), "{:?}", crate::log::last());
 }
 
+/// The refusals before pair-setup's own steps name theirs too, their words kept: a TV that refuses to show a code
+/// (403 at pin-start) says what to allow; a password pairing refused at M1 says M2.
+#[tokio::test]
+async fn refusals_at_pin_start_and_m1_name_their_step_with_their_words() {
+    let f = Fake::start(fake::Config {
+        pairing: fake::Pairing::Refuse,
+        ..fake::Config::lg("6476", None)
+    })
+    .await;
+    let mut t = lg_target(&f);
+    t.name = "TV refusing codes".into();
+    let e = session::link(&t, &Auth::None).await.err().unwrap();
+    assert!(matches!(e, Fail::Refused(_)), "{e}");
+    let w = e.to_string();
+    assert!(
+        w.contains("Anyone on the Same Network") && w.ends_with("(pin-start)"),
+        "{w}"
+    );
+    let e = session::pair_with_password(&t, "hunter2")
+        .await
+        .err()
+        .unwrap();
+    assert!(e.to_string().ends_with("(M2)"), "{e}");
+    assert!(logged(&t.name, "(M2)"), "{:?}", crate::log::last());
+}
+
+/// The step is the last one named: a TV called "Den (M4)" is not a failure at M4.
+#[test]
+fn the_step_named_is_the_last() {
+    assert_eq!(
+        session::step_in("Den (M4): it does not pair now (M2)"),
+        Some(session::Step::M2)
+    );
+    assert_eq!(session::step_in("Den (M4)"), Some(session::Step::M4));
+    assert_eq!(session::step_in("Den"), None);
+}
+
 /// A TV whose M6 signature does not match the key it sends (a local LG test receiver on LG's AirPlay SDK
 /// "AirPlay;2.3.1-f.1"; pyatv does not check it): paired all the same, with a warning in the log naming M6; the key
 /// it sent is the one pair-verify then checks, strictly, and the next session goes in with it.

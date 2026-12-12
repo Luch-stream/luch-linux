@@ -91,10 +91,15 @@ pub fn password_refused(message: &str) -> Option<&str> {
 /// ("… (M6)"): the words for it (`pair-step-*` in lang/, with `$step`) and the step. None for any other failure, and
 /// for the two said as before: a wrong code (pair-wrong, the step in luchd's words under it) and the lockout.
 pub fn failed_step(reason: &str) -> Option<(&'static str, String)> {
-    let step = ["pin-start", "M2", "M4", "M6", "V2", "V4"]
+    // The last one named: luchd puts it after its words, a TV's own name comes first.
+    let (_, step) = ["pin-start", "M2", "M4", "M6", "V2", "V4"]
         .into_iter()
-        .find(|s| reason.contains(&format!("({s})")))?;
-    let key = if step == "pin-start" {
+        .filter_map(|s| reason.rfind(&format!("({s})")).map(|at| (at, s)))
+        .max_by_key(|(at, _)| *at)?;
+    if reason.contains("code or password is wrong") || reason.contains("refuses new tries") {
+        return None;
+    }
+    let key = if step == "pin-start" && reason.contains("did not show a code") {
         "pair-step-pin-start"
     } else if reason.contains("busy pairing with another device") {
         "pair-step-busy"
@@ -109,7 +114,8 @@ pub fn failed_step(reason: &str) -> Option<(&'static str, String)> {
     } else if reason.contains("no longer knows this") && step.starts_with('V') {
         "pair-step-verify"
     } else {
-        return None;
+        // Any other step it ended at (an error the TV answered, the connection gone): the step, not a wrong code.
+        "pair-step-other"
     };
     Some((key, step.into()))
 }
@@ -154,6 +160,10 @@ mod tests {
             None
         );
         assert_eq!(failed_step("wrong code"), None);
+        assert_eq!(
+            failed_step("LG (M2): it answered /pair-setup with 500 (M6)"),
+            Some(("pair-step-other", "M6".into()))
+        );
     }
 
     #[test]

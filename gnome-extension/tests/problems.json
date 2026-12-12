@@ -8,6 +8,7 @@
     ["wrong code: try again, Living room TV shows a new one", "wrongCode"],
     ["Living room TV: the TV did not show a code: it answered the request to show a code with 500 (pin-start)", "pairPinStart"],
     ["Living room TV: it is busy pairing with another device (M2)", "pairBusy"],
+    ["Living room TV: it refused this computer: allow AirPlay from everyone in its AirPlay settings (pin-start)", "other"],
     ["Living room TV: it does not pair now (M2)", "pairUnavailable"],
     ["Living room TV: the TV did not start the pairing: it sent no salt (M2)", "pairStart"],
     ["Living room TV: the TV could not prove it knows the code (M4)", "pairProof"],

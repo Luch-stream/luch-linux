@@ -17,7 +17,7 @@ const KINDS = [
     ['pairWrongCode', /code or password is wrong \(M4\)/i],
     // An AirPlay TV's pairing that failed at a step of HomeKit's pair-setup or pair-verify: luchd's words name it, as
     // "(M6)", and so do these (`{step}`). A wrong code and the lockout keep their words, the step in them.
-    ['pairPinStart', /\(pin-start\)/],
+    ['pairPinStart', /did not show a code.*\(pin-start\)/i],
     ['pairBusy', /busy pairing with another device/i],
     ['pairUnavailable', /does not pair now/i],
     ['pairStart', /did not start the pairing/i],
@@ -43,7 +43,7 @@ const WORDS = {
         sleepOld: 'Этот ТВ не выключается по команде: нужен Android 9 или новее.',
         wrongCode: 'Код не подошёл. На ТВ уже новый код: повторите действие и введите его.',
         pairLocked: 'ТВ не принимает новые попытки после неверных кодов ({step}): попробуйте снова через {wait}.',
-        pairWrongCode: 'Код не подошёл ({step}). На ТВ уже новый код: повторите действие и введите его.',
+        pairWrongCode: 'Код или пароль не подошёл ({step}). Попробуйте снова.',
         pairPinStart: 'ТВ не показал код ({step}). Попробуйте снова.',
         pairBusy: 'ТВ сейчас подключает другое устройство ({step}). Подождите немного и попробуйте снова.',
         pairUnavailable: 'ТВ сейчас не принимает новые подключения ({step}). Попробуйте позже.',
@@ -67,7 +67,7 @@ const WORDS = {
         sleepOld: 'Цей ТБ не вимикається за командою: потрібен Android 9 або новіший.',
         wrongCode: 'Код не підійшов. На ТБ уже новий код: повторіть дію й введіть його.',
         pairLocked: 'ТБ не приймає нових спроб після неправильних кодів ({step}): спробуйте знову через {wait}.',
-        pairWrongCode: 'Код не підійшов ({step}). На ТБ уже новий код: повторіть дію й введіть його.',
+        pairWrongCode: 'Код або пароль не підійшов ({step}). Спробуйте знову.',
         pairPinStart: 'ТБ не показав код ({step}). Спробуйте знову.',
         pairBusy: 'ТБ зараз підключає інший пристрій ({step}). Зачекайте трохи й спробуйте знову.',
         pairUnavailable: 'ТБ зараз не приймає нових підключень ({step}). Спробуйте пізніше.',
@@ -91,7 +91,7 @@ const WORDS = {
         sleepOld: 'This TV cannot be turned off from here: it needs Android 9 or newer.',
         wrongCode: 'Wrong code. The TV shows a new one: do it again and type that.',
         pairLocked: 'The TV takes no new tries after wrong codes ({step}): try again in {wait}.',
-        pairWrongCode: 'Wrong code ({step}). The TV shows a new one: do it again and type that.',
+        pairWrongCode: 'The code or password did not fit ({step}). Try again.',
         pairPinStart: 'The TV did not show a code ({step}). Try again.',
         pairBusy: 'The TV is connecting another device now ({step}). Wait a moment and try again.',
         pairUnavailable: 'The TV does not take new connections now ({step}). Try again later.',
@@ -119,7 +119,9 @@ export function problemKind(text) {
 
 /** The pairing step an AirPlay TV's failure names ("pin-start", "M2" ... "M6", "V2", "V4"), or null. */
 export function pairStep(text) {
-    return String(text ?? '').match(/\((pin-start|M[1-6]|V[1-4])\)/)?.[1] ?? null;
+    // The last one named: luchd puts it after the words, a TV's own name comes first.
+    const all = [...String(text ?? '').matchAll(/\((pin-start|M[246]|V[24])\)/g)];
+    return all.length ? all[all.length - 1][1] : null;
 }
 
 /** The refusal for a person: plain words and what to do, the text itself when it is not a known kind, null when

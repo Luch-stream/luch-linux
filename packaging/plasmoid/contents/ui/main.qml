@@ -137,13 +137,14 @@ PlasmoidItem {
     // The step of HomeKit's pair-setup or pair-verify an AirPlay TV's pairing failed at, as luchd's words name it
     // ("(M6)", "(pin-start)"), or "".
     function pairStep(why) {
-        const m = /\((pin-start|M[1-6]|V[1-4])\)/.exec(why)
-        return m ? m[1] : ""
+        // The last one named: luchd puts it after its words, a TV's own name comes first.
+        const all = why.match(/\((pin-start|M[246]|V[24])\)/g)
+        return all ? all[all.length - 1].slice(1, -1) : ""
     }
     // That failure in words, the step in them; "" for a wrong code, the lockout or any other failure.
     function stepWords(why) {
         const s = pairStep(why)
-        const w = s === "pin-start" ? ["The TV did not show a code (%1). Try again.", "ТВ не показал код (%1). Попробуйте снова.", "ТБ не показав код (%1). Спробуйте знову."]
+        const w = s === "pin-start" && why.indexOf("did not show a code") >= 0 ? ["The TV did not show a code (%1). Try again.", "ТВ не показал код (%1). Попробуйте снова.", "ТБ не показав код (%1). Спробуйте знову."]
             : !s ? null
             : why.indexOf("busy pairing with another device") >= 0 ? ["The TV is connecting another device now (%1). Wait a moment and try again.", "ТВ сейчас подключает другое устройство (%1). Подождите немного и попробуйте снова.", "ТБ зараз підключає інший пристрій (%1). Зачекайте трохи й спробуйте знову."]
             : why.indexOf("does not pair now") >= 0 ? ["The TV does not take new connections now (%1). Try again later.", "ТВ сейчас не принимает новые подключения (%1). Попробуйте позже.", "ТБ зараз не приймає нових підключень (%1). Спробуйте пізніше."]
@@ -172,8 +173,10 @@ PlasmoidItem {
             // An AirPlay TV's pairing that failed at another step than the code: that step in words (luchd's "(M6)").
             const step = pairStep(why)
             const at = step ? " (" + step + ")" : ""
+            // Only a wrong code is "the code did not fit"; another step's failure without words of its own is luchd's.
+            const wrong = why.indexOf("code or password is wrong") >= 0 || !step
             pairing = { id: p.id, what: p.what, name: p.name,
-                        err: wait ? why : stepWords(why) || tr("The code did not fit" + at + ". The TV shows a new one: type that.", "Код не подошёл" + at + ". На ТВ теперь новый — введите его.", "Код не підійшов" + at + ". На ТБ тепер новий — введіть його.") }
+                        err: wait ? why : stepWords(why) || (!wrong ? why : null) || tr("The code did not fit" + at + ". The TV shows a new one: type that.", "Код не подошёл" + at + ". На ТВ теперь новый — введите его.", "Код не підійшов" + at + ". На ТБ тепер новий — введіть його.") }
             if (!wait) act(p.id, p.what)
         })
     }

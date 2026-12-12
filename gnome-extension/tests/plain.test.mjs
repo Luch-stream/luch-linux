@@ -38,7 +38,10 @@ test('an AirPlay pairing that failed at a step says which, in every language; a 
     assert.match(plainProblem('Den: it no longer knows this computer: the TV is not the one paired with (V2); pair again', 'ru'), /\(V2\)/);
     assert.match(plainProblem('Den: the TV did not show a code: it answered the request to show a code with 500 (pin-start)', 'en'), /\(pin-start\)/);
     assert.equal(plainProblem('Den: the code or password is wrong (M4)', 'ru'),
-        'Код не подошёл (M4). На ТВ уже новый код: повторите действие и введите его.');
+        'Код или пароль не подошёл (M4). Попробуйте снова.');
+    assert.equal(pairStep('LG (M2) TV: the TV could not prove it knows the code (M4)'), 'M4');
+    // A refused request to show a code keeps its own words (what to allow), with the step.
+    assert.equal(problemKind('Den: it refused this computer: on a Mac, set System Settings (pin-start)'), 'other');
     for (const kind of KNOWN_KINDS.filter(k => k.startsWith('pair'))) {
         for (const lang of ['en', 'ru', 'uk'])
             assert.match(PROBLEM_WORDS[lang][kind], /\(\{step\}\)/, `${lang} ${kind}`);

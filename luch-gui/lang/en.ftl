@@ -211,6 +211,7 @@ pair-step-start = The TV did not start connecting ({ $step }). Try again.
 pair-step-proof = The TV did not confirm the code ({ $step }). Try again: it will show a new code.
 pair-step-last = The TV did not confirm itself at the last step ({ $step }). Try again: it will show a new code.
 pair-step-verify = The TV no longer recognises this computer ({ $step }). Connect again: it will show a new code.
+pair-step-other = The TV ended the connection at step { $step }. Try again: it will show a new code.
 password-title = Password
 pair-password = { $name } asks for its AirPlay password, the one its owner set. This is needed only the first time.
 password-wrong = That password did not work.

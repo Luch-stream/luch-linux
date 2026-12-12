@@ -407,6 +407,7 @@ fn step_words(texts: &crate::i18n::Texts, key: &str, step: &str) -> String {
         "pair-step-start" => texts.tf("pair-step-start", &a),
         "pair-step-proof" => texts.tf("pair-step-proof", &a),
         "pair-step-last" => texts.tf("pair-step-last", &a),
+        "pair-step-other" => texts.tf("pair-step-other", &a),
         _ => texts.tf("pair-step-verify", &a),
     }
 }
