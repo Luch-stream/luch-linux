@@ -1,0 +1,30 @@
+# The statistical sound and timing tests: minutes of simulated sound, networks and cameras. CI runs them when a change
+# touches what they test (the paths below, for dorny/paths-filter in ci.yml), on every v* tag, and when a run is started
+# by hand with "heavy tests" ticked; otherwise they are skipped and every other test runs.
+#
+#   luchd sound_path::, sync::, in_step::    the sound to luch-recv by the wall clock, the group's calibration and clock
+#   luch-recv tests/loopback.rs (4 timed)    the receiver's sound end to end, by the wall clock (its other tests always)
+#   luch-latency tests/synthetic.rs          the latency lab on made-up camera footage
+#   luchd/tests/web-audio.test.mjs           the web receiver's playout through simulated networks
+#
+# The tests are named in ci.yml: HEAVY (a nextest filter), the heavy job and the web receiver step; keep them together.
+heavy:
+  - Cargo.lock
+  - Cargo.toml
+  - .config/nextest.toml
+  - .github/heavy-tests.yml
+  - .github/workflows/ci.yml
+  - luchd/Cargo.toml
+  - luchd/src/sound_path.rs
+  - luchd/src/sync.rs
+  - luchd/src/in_step.rs
+  - luchd/src/limits.rs
+  # what the sound path drives: the sender (mirror's run, gate and tone), the control channel, the protocol
+  - luchd/src/mirror.rs
+  - luchd/src/main.rs
+  - luch-proto/**
+  - .github/actions/native-deps/action.yml
+  - luch-recv/**
+  - luch-latency/**
+  - luchd/src/web.html
+  - luchd/tests/web-audio.test.mjs

@@ -1,0 +1,23 @@
+# cargo nextest (CI's test job): every test in a process of its own, the test binaries side by side.
+#
+# Tests that take a lock in their process to keep apart take a group here instead, as in another process the lock
+# does not hold: luchd's sound path plays by the wall clock, one at a time (sound_path.rs, ONE). The ones that share
+# a name on the session bus (luchd's FAKE_BLUEZ, luchctl's BUS_NAME) skip without a session bus, as on CI; they get a
+# group too, so that they keep apart wherever there is one. (luchd's tests that take luchd's own name on the bus,
+# in tv::tests, main.rs and command_line.rs, skip without one too; with a session bus, run them with cargo test.)
+[test-groups]
+sound-path = { max-threads = 1 }
+session-bus = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = 'package(luchd) & test(/^sound_path::/)'
+test-group = 'sound-path'
+
+[[profile.default.overrides]]
+filter = '(package(luchd) & (test(/^wake::/) | test(/^find::ble::/))) | package(luchctl)'
+test-group = 'session-bus'
+
+[profile.ci]
+fail-fast = false
+# A test that hangs fails with its name after 10 minutes (the longest take a minute in debug).
+slow-timeout = { period = "60s", terminate-after = 10 }
