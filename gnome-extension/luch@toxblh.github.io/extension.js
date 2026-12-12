@@ -4,6 +4,7 @@ import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Clutter from 'gi://Clutter';
 import GObject from 'gi://GObject';
+import Pango from 'gi://Pango';
 import St from 'gi://St';
 
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
@@ -743,6 +744,29 @@ function showFile(path) {
 /** The words of each way of showing a TV, as its row's options say them. */
 const SOURCE_WORDS = {fast: T.fast, monitor: T.monitor, window: T.window, virtual: T.extend, audio: T.audio};
 
+/** The icons of the ways of showing, of what can be sent and of the TV's own actions (Adwaita's). */
+const BUTTON_ICONS = {
+    fast: 'video-display-symbolic', monitor: 'video-single-display-symbolic', window: 'focus-windows-symbolic',
+    virtual: 'video-joined-displays-symbolic', audio: 'audio-speakers-symbolic', file: 'document-send-symbolic',
+    present: 'x-office-presentation-symbolic', stopCast: 'media-playback-stop-symbolic',
+    turnOff: 'system-shutdown-symbolic', disconnect: 'network-offline-symbolic',
+};
+
+/** What the desktop's screen sharing can share (Rows.screencastTypes), from the portal; null while not known. */
+function screencastTypes(done) {
+    Gio.DBus.session.call('org.freedesktop.portal.Desktop', '/org/freedesktop/portal/desktop',
+        'org.freedesktop.DBus.Properties', 'Get',
+        new GLib.Variant('(ss)', ['org.freedesktop.portal.ScreenCast', 'AvailableSourceTypes']),
+        new GLib.VariantType('(v)'), Gio.DBusCallFlags.NONE, 5000, null, (bus, res) => {
+            try {
+                const [v] = bus.call_finish(res).deep_unpack();
+                done(Rows.screencastTypes(v.deep_unpack()));
+            } catch {
+                done(null); // no portal: nothing hidden
+            }
+        });
+}
+
 /** Where the way last picked for each TV is kept between sessions. */
 function pickedFile() {
     return Gio.File.new_for_path(GLib.build_filenamev([GLib.get_user_config_dir(), 'luch', 'gnome-menu.json']));
@@ -773,40 +797,50 @@ function savePicked(map) {
 }
 
 /**
- * One TV in the menu: its icon, name and state; a click does what rows.js says (show the screen the way last picked,
- * or stop it); the arrow at the end, or the right arrow key, opens `options` under it. The way a click shows is said
- * small at the end of the line.
+ * One TV in the menu: its icon, its whole name (wrapped, never cut) and under it, small, what it does now; a click
+ * does what rows.js says (show the screen the way last picked, or stop it); the one button at the end, or the right
+ * arrow key, opens `options` under it. A screen reader hears the whole line (`said`: the name, model and state).
  */
 const TvRow = GObject.registerClass(
 class TvRow extends PopupMenu.PopupBaseMenuItem {
-    _init(text) {
+    _init(name, subtitle, said) {
         super._init();
         this.icon = new St.Icon({style_class: 'popup-menu-icon'});
         this.add_child(this.icon);
-        this.label = new St.Label({text, x_expand: true, y_align: Clutter.ActorAlign.CENTER});
-        this.add_child(this.label);
-        this.label_actor = this.label;
-        this._hint = new St.Label({y_align: Clutter.ActorAlign.CENTER, opacity: 150, style: 'font-size: smaller;'});
-        this.add_child(this._hint);
+        const lines = new St.BoxLayout({vertical: true, x_expand: true, y_align: Clutter.ActorAlign.CENTER});
+        this.label = new St.Label({text: name, style_class: 'luch-row-name'});
+        this.label.clutter_text.line_wrap = true;
+        this.label.clutter_text.line_wrap_mode = Pango.WrapMode.WORD_CHAR;
+        this.label.clutter_text.ellipsize = Pango.EllipsizeMode.NONE;
+        lines.add_child(this.label);
+        if (subtitle) {
+            const sub = new St.Label({text: subtitle, style_class: 'luch-row-subtitle', opacity: 190});
+            sub.clutter_text.ellipsize = Pango.EllipsizeMode.END;
+            lines.add_child(sub);
+        }
+        this.add_child(lines);
+        this.accessible_name = said;
         this._arrow = new St.Icon({icon_name: 'pan-end-symbolic', icon_size: 16});
         const expander = new St.Button({
             child: this._arrow, can_focus: false, y_align: Clutter.ActorAlign.CENTER,
-            style: 'padding: 4px 6px; border-radius: 99px;', style_class: 'button',
+            style_class: 'icon-button luch-button luch-expander', accessible_name: T.more,
         });
         expander.connect('clicked', () => this.toggle());
         this.add_child(expander);
+        this._expander = expander;
         this.options = new PopupMenu.PopupMenuSection();
-        this.options.actor.style = 'margin-left: 24px;';
+        this.options.actor.add_style_class_name('luch-options');
         this.options.actor.hide();
         this.onToggled = null;
     }
 
-    set hint(text) {
-        this._hint.text = text ?? '';
-        this._hint.visible = Boolean(text);
+    set expandable(can) {
+        this._expander.visible = can;
     }
 
     toggle() {
+        if (!this._expander.visible)
+            return;
         const open = !this.options.actor.visible;
         this.options.actor.visible = open;
         this._arrow.icon_name = open ? 'pan-down-symbolic' : 'pan-end-symbolic';
@@ -815,7 +849,7 @@ class TvRow extends PopupMenu.PopupBaseMenuItem {
 
     vfunc_key_press_event(event) {
         const key = event.get_key_symbol();
-        if ((key === Clutter.KEY_Right) !== this.options.actor.visible && (key === Clutter.KEY_Right || key === Clutter.KEY_Left)) {
+        if (this._expander.visible && (key === Clutter.KEY_Right) !== this.options.actor.visible && (key === Clutter.KEY_Right || key === Clutter.KEY_Left)) {
             this.toggle();
             return Clutter.EVENT_STOP;
         }
@@ -827,17 +861,6 @@ class TvRow extends PopupMenu.PopupBaseMenuItem {
  * a presentation only as pictures where Devices says "doc". */
 function isTv(id) {
     return /^(cast|dlna|airplay|miracast):/.test(id);
-}
-
-/** An AirPlay speaker, TV or Mac: it takes this computer's sound; an Apple TV or an AirPlay 2 TV also this screen
- * and files (luchd says in words when one cannot). */
-function isAirPlay(id) {
-    return /^airplay:/.test(id);
-}
-
-/** A Miracast sink: it mirrors the screen and nothing else (no files, no sound alone). */
-function isMiracast(id) {
-    return /^miracast:/.test(id);
 }
 
 /** Whether a row can show this screen: a Luch receiver, a TV with Google Cast (Cast Streaming), a Miracast sink or
@@ -950,6 +973,14 @@ class LuchToggle extends QuickMenuToggle {
         this._forced = new Map(); // id -> the kind of way picked by hand for that TV ("Other ways…")
         this._open = new Set(); // the rows whose options are open, kept as the menu is drawn anew
         this._picked = loadPicked(); // id -> the way of showing last picked for that TV: what a click on it does
+        this._screencast = null; // what the desktop's screen sharing has (one window, a second screen); null: unknown
+        this._refocus = null; // the row whose way was just picked: its way keeps the keyboard's focus
+        this._monitorsId = Main.layoutManager.connect('monitors-changed', () => this._proxy && this._refresh());
+        screencastTypes(types => {
+            this._screencast = types;
+            if (this._proxy)
+                this._refresh();
+        });
 
         this.menu.setHeader(ICON, T.title, T.header);
         this._section = new PopupMenu.PopupMenuSection();
@@ -1305,20 +1336,32 @@ class LuchToggle extends QuickMenuToggle {
             // arrow at its end opens the rest under it.
             const view = this._view(id);
             const step = isMirroring && this._progress.has(id) ? progressLine(this._progress.get(id), T) : null;
-            const row = new TvRow(Rows.label(name, model, isMirroring ? step ?? T.mirroringNow : '', this._devices.get(id)));
+            const doing = isMirroring ? step ?? T.mirroringNow : '';
+            const device = this._devices.get(id);
+            // What this computer has decides too: another monitor only with two, one window and a second screen
+            // only where the desktop shares them; the screen only over a way that shows it, AirPlay's and
+            // Miracast's ways by the way in use.
+            const tv = {
+                canMirror: canMirror(id) && view.can.includes('mirror'), airplay: view.kind === 'airplay', miracast: view.kind === 'miracast',
+                screen: device?.screen, canAudio: device?.can?.includes('audio') ?? false, mirroring: isMirroring, inGroup: inGroup(id),
+                groupCandidate: !isMirroring && group && Group.candidates([[id]]).length > 0,
+                monitors: Main.layoutManager.monitors.length, screencast: this._screencast,
+            };
+            const what = Rows.click(tv, this._picked.get(id));
+            // Sound that plays seconds late says so (a Cast group, a DLNA speaker: luchd's `sound_ms`).
+            const words = source => source === 'audio'
+                ? Rows.soundWords(T.audio, device?.sound_ms, T.audioLate) : SOURCE_WORDS[source];
+            // A row without buttons for its ways says late sound under its name, as a click plays it.
+            const late = !Rows.showsModes(tv) && what.do === 'mirror' && what.source === 'audio' &&
+                words('audio') !== T.audio ? words('audio') : '';
+            const line = [doing, late].filter(Boolean).join(' \u00b7 ');
+            const row = new TvRow(name, Rows.subtitle(line, device), Rows.label(name, model, line, device));
             const start = Icons.rowIcon({
-                way: view.way, showing: isMirroring, name, model, screen: this._devices.get(id)?.screen,
+                way: view.way, showing: isMirroring, name, model, screen: device?.screen,
             });
             row.icon.gicon = start?.startsWith('way-') ? WaysMenu.icon(view.way) ?? ICON : gicon(start);
-            WaysMenu.addBadges(row, view);
-            const tv = {
-                canMirror: canMirror(id), airplay: isAirPlay(id), miracast: isMiracast(id),
-                screen: this._devices.get(id)?.screen, canAudio: this._devices.get(id)?.can?.includes('audio') ?? false, mirroring: isMirroring, inGroup: inGroup(id),
-                groupCandidate: !isMirroring && group && Group.candidates([[id]]).length > 0,
-            };
             const add = (label, fn) => row.options.addAction(label, this._guarded(id, name, fn));
             const show = source => this._guarded(id, name, () => this._mirror(id, source))();
-            const what = Rows.click(tv, this._picked.get(id));
             row.connect('activate', () => {
                 if (what.do === 'leave')
                     this._guarded(id, name, () => this._proxy.RemoveFromGroupAsync(id))();
@@ -1331,18 +1374,13 @@ class LuchToggle extends QuickMenuToggle {
                 else
                     row.toggle();
             });
-            // Sound that plays seconds late says so (a Cast group, a DLNA speaker: luchd's `sound_ms`).
-            const words = source => source === 'audio'
-                ? Rows.soundWords(T.audio, this._devices.get(id)?.sound_ms, T.audioLate) : SOURCE_WORDS[source];
-            row.hint = what.do === 'mirror' ? words(what.source) : null;
-
             // Under the arrow: what the TV shows can be paused, turned or stopped from here, whoever shows it
             // (PROTOCOL.md 4o); the menu is drawn again when the TV says what changed.
-            for (const c of Rows.controls(this._devices.get(id)))
+            for (const c of Rows.controls(device))
                 add(c.label, () => this._proxy.ShowControlAsync(id, c.do, c.by));
             // Then where this computer's own show there may move (PROTOCOL.md 4p): the TVs luchd offers, a greyed
             // one with its reason; luchd says how the move ended in a notification.
-            const moves = Rows.moves(this._devices.get(id), T.moveReasons);
+            const moves = Rows.moves(device, T.moveReasons);
             if (moves.length > 0) {
                 row.options.addMenuItem(new PopupMenu.PopupSeparatorMenuItem(T.moveTo));
                 for (const m of moves) {
@@ -1350,49 +1388,65 @@ class LuchToggle extends QuickMenuToggle {
                     item.setSensitive(m.enabled);
                 }
             }
-            // Under the arrow: the ways of showing (the click's one marked; picking one shows and keeps it), then
-            // files, the TV itself, the ways to it.
-            if (!isMirroring && !tv.groupCandidate) {
+            // Under the arrow, one line of buttons: the ways of showing (the click's one marked, its name said;
+            // picking one shows and keeps it).
+            const modes = [];
+            if (Rows.showsModes(tv)) {
                 const preferred = Rows.preferred(tv, this._picked.get(id));
                 for (const source of Rows.sources(tv)) {
-                    const item = new PopupMenu.PopupMenuItem(words(source));
-                    item.setOrnament(source === preferred ? PopupMenu.Ornament.DOT : PopupMenu.Ornament.NONE);
-                    item.connect('activate', () => {
+                    modes.push({name: words(source), icon: BUTTON_ICONS[source], checked: source === preferred, run: () => {
                         this._picked.set(id, source);
                         savePicked(this._picked);
                         show(source);
-                    });
-                    row.options.addMenuItem(item);
+                    }});
                 }
             }
-            // Files for a TV that plays them: not a speaker of this computer's sound alone (its `can` says).
-            const plays = this._devices.get(id)?.can;
-            if (!isMiracast(id) && (!Array.isArray(plays) || ['media', 'photo', 'doc'].some(c => plays.includes(c)))) {
-                add(T.sendFile, async () => {
+            WaysMenu.addButtons(row.options, modes, {caption: modes.find(m => m.checked)?.name ?? ''});
+            // Then one line for the rest: files and a presentation where the TV plays them (rows.js), and the TV's own
+            // actions.
+            const sends = [];
+            for (const a of Rows.actions(id, device)) {
+                const run = a === 'file' ? async () => {
                     const files = await chooseFiles(T.chooseFiles);
                     if (files.length > 0)
                         await this._proxy.CastAsync(id, files, Ways.castOptions(view));
-                });
-            }
-            // A presentation: drawn by a Luch receiver, or shown as pictures of its pages on a TV whose way says
-            // "doc" (Cast, AirPlay, DLNA; not one that only mirrors).
-            if (!isTv(id) || this._devices.get(id)?.can?.includes('doc')) {
-                add(T.present, async () => {
+                } : async () => {
                     const [file] = await chooseFiles(T.choosePresentation, false);
                     if (!file)
                         return;
                     const [url] = await this._proxy.PresentAsync(id, file);
                     Gio.AppInfo.launch_default_for_uri(url, null);
+                };
+                sends.push({name: a === 'file' ? T.sendFile : T.present, icon: BUTTON_ICONS[a], run: this._guarded(id, name, run)});
+            }
+            const calls = {
+                stopCast: () => this._proxy.StopCastAsync(id), turnOff: () => this._proxy.SleepAsync(id),
+                disconnect: () => this._proxy.DisconnectAsync(id),
+            };
+            for (const a of Rows.tools(id, connected))
+                sends.push({name: T[a], icon: BUTTON_ICONS[a], run: this._guarded(id, name, calls[a])});
+            WaysMenu.addButtons(row.options, sends);
+            // What the way in use cannot do, said only when nothing of showing is offered (no buttons to explain).
+            if (modes.length === 0 && !isMirroring && !Ways.choice(view, W)) {
+                for (const why of Ways.missing(view, W)) {
+                    const item = new PopupMenu.PopupMenuItem(why, {reactive: false});
+                    item.setSensitive(false);
+                    row.options.addMenuItem(item);
+                }
+            }
+            const ways = WaysMenu.addWays(row.options, view, W, (kind, keyboard) => this._pickWay(id, kind, keyboard));
+            if (ways && this._refocus === id) {
+                const chosen = ways[view.ways.findIndex(x => x.chosen)];
+                let gone = false;
+                chosen.connect('destroy', () => (gone = true));
+                GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+                    if (!gone && chosen.mapped)
+                        chosen.grab_key_focus();
+                    return GLib.SOURCE_REMOVE;
                 });
             }
-            if (connected)
-                add(T.stopCast, () => this._proxy.StopCastAsync(id));
-            if (!isTv(id)) {
-                add(T.turnOff, () => this._proxy.SleepAsync(id));
-                if (connected)
-                    add(T.disconnect, () => this._proxy.DisconnectAsync(id));
-            }
-            WaysMenu.addWays(row.options, view, W, kind => this._pickWay(id, kind));
+            // Nothing under the arrow: no arrow.
+            row.expandable = !row.options.isEmpty();
             if (this._open.has(id))
                 row.toggle();
             row.onToggled = open => (open ? this._open.add(id) : this._open.delete(id));
@@ -1400,6 +1454,7 @@ class LuchToggle extends QuickMenuToggle {
             this._section.addMenuItem(row.options);
         }
 
+        this._refocus = null;
         if (miracast && possible.length === 0 && tvs.length + speakers.length > 0)
             this._addMiracastSearch();
 
@@ -1662,12 +1717,18 @@ class LuchToggle extends QuickMenuToggle {
     }
 
     /** A way picked by hand for a TV (null: let luchd pick again), kept for this session while that way is there. */
-    _pickWay(id, kind) {
+    _pickWay(id, kind, keyboard) {
+        this._refocus = keyboard ? id : null;
         if (kind)
             this._forced.set(id, kind);
         else
             this._forced.delete(id);
-        this._render(null);
+        // Drawn again once the click is over: the button clicked goes with the old menu.
+        GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+            if (this._proxy)
+                this._render(null);
+            return GLib.SOURCE_REMOVE;
+        });
     }
 
     /**
@@ -1770,6 +1831,8 @@ class LuchToggle extends QuickMenuToggle {
             this._proxy.disconnectSignal(this._levelsId);
         if (this._menuId)
             this.menu.disconnect(this._menuId);
+        if (this._monitorsId)
+            Main.layoutManager.disconnect(this._monitorsId);
         if (this._signalId)
             this._proxy.disconnectSignal(this._signalId);
         if (this._pairId)

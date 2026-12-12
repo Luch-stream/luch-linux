@@ -187,6 +187,12 @@ udevadm trigger --name-match=uinput 2>/dev/null || :
 %_libdir/phosh/plugins/luch-quick-setting.plugin
 
 %changelog
+* Sat Dec 12 2026 Anton Palgunov <toxblh@gmail.com> 0.7.4-alt0.1
+- New version 0.7.4: AirPlay pairing with LG's AirPlay SDK (a wrong M6
+  signature is a warning, as pyatv); each pairing failure names its step;
+  every address of a receiver is raced, and receivers are announced only
+  on LAN interfaces.
+
 * Sat Dec 12 2026 Anton Palgunov <toxblh@gmail.com> 0.7.3-alt0.1
 - New version 0.7.3: an AirPlay TV that shows a code is no longer tried
   again every second or two; Luch waits for the code, honours a lockout

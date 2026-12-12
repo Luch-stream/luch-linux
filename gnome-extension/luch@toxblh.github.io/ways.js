@@ -437,6 +437,23 @@ export function missing(view, w) {
     return out;
 }
 
+/**
+ * The way to a TV as one line of buttons, null when there is no choice: the line's caption and name for a screen
+ * reader (the way in use), and each way with its name, its hint (its words and, for the one in use, what it cannot
+ * do) and what picking it gives `pick` (null: luchd's automatic one).
+ */
+export function choice(view, w) {
+    if (view.ways.length < 2)
+        return null;
+    const items = view.ways.map(x => {
+        const name = x.auto ? `${x.name} \u00b7 ${w.auto}` : x.name;
+        const cannot = x.chosen ? missing(view, w) : [];
+        return {way: x.way, kind: x.kind, pick: x.auto ? null : x.kind, chosen: x.chosen, name,
+            hint: [name, x.line, ...cannot].filter(Boolean).join('\n')};
+    });
+    return {label: `${w.ways}: ${view.name}`, items};
+}
+
 /** The options of a Cast to a row: the way picked by hand, if any. */
 export function castOptions(view) {
     return view.forced ? JSON.stringify({transport: view.kind}) : '';

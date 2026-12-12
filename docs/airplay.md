@@ -117,6 +117,11 @@ The same RTSP, with more around it (OwnTone `airplay.c`, pyatv `airplayv2.py`):
      up to 2 min the code is kept and asked for again with `wait_s`; longer, the lockout. The code after M1-M6:
      both sides swap long-term Ed25519 keys, signed, inside ChaCha20-Poly1305 with keys from HKDF-SHA512 of the SRP
      key. Each later session runs *pair-verify*: an X25519 exchange signed with those keys.
+   - Each failure names its step, in the words front-ends show and in luchd's log (`AirPlay pairing: ... (M6)`):
+     `pin-start`, `M2` (backoff, busy, unavailable), `M4` (a wrong code, the TV's proof), `M6` (its identity),
+     `V2`/`V4` (pair-verify). M6's signature that does not match the TV's key is only a warning, the pairing kept:
+     LG's AirPlay SDK ("AirPlay;2.3.1-f.1", statusFlags 0x244) sent one, and pyatv does not check M6. M6 is sealed
+     with the SRP key the code just proved; pair-verify's signature (V2) stays strict, as in pyatv.
    - with a *password* (statusFlags 0x80; a Mac with "Require password"): the same M1-M6, the password as the code.
    - SRP-6a: RFC 5054's 3072-bit group, g = 5, SHA-512, user "Pair-Setup", `k = H(N | PAD(g))`,
      `u = H(PAD(A) | PAD(B))`, A, B and S unpadded in `M1 = H(H(N) xor H(g) | H(I) | s | A | B | K)` and

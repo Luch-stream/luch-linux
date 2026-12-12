@@ -2,8 +2,18 @@
 // arrow (the one a click uses marked). Kept apart so the choices are tested by node (tests/rows.test.mjs).
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-/** The ways of showing a TV offers, in the order of its menu. `tv`: what extension.js knows of the row. */
+/**
+ * The ways of showing a TV offers, in the order of its menu. `tv`: what extension.js knows of the row, with what this
+ * computer has: `monitors` (how many; another one only with two or more) and `screencast` (screencastTypes(): one
+ * window and a second screen only where the desktop's screen sharing has them; null or missing hides nothing).
+ */
 export function sources(tv) {
+    const here = s => (s !== 'monitor' || !(tv.monitors < 2)) &&
+        (s !== 'window' || tv.screencast?.window !== false) && (s !== 'virtual' || tv.screencast?.virtual !== false);
+    return offered(tv).filter(here);
+}
+
+function offered(tv) {
     // A speaker (AirPlay, a Cast speaker or group, a DLNA renderer of sound alone) takes this computer's sound only.
     if (tv.screen === false)
         return ['audio'];
@@ -14,6 +24,54 @@ export function sources(tv) {
         return tv.canAudio ? ['audio'] : [];
     const all = ['fast', 'monitor', 'window', 'virtual'];
     return tv.miracast ? all : [...all, 'audio'];
+}
+
+/**
+ * Whether a row's options show its ways of showing as a line of buttons: not while it shows or may join a group,
+ * and one way alone only when a click opens the options for it (else the click takes it).
+ */
+export function showsModes(tv) {
+    if (tv.mirroring || tv.groupCandidate)
+        return false;
+    return sources(tv).length > 1 || click(tv, undefined).do === 'open';
+}
+
+/** What the desktop's screen sharing can share (the portal's AvailableSourceTypes bits), null when not known. */
+export function screencastTypes(bits) {
+    if (!Number.isInteger(bits))
+        return null;
+    return {monitor: (bits & 1) !== 0, window: (bits & 2) !== 0, virtual: (bits & 4) !== 0};
+}
+
+/**
+ * What a row offers to send (`device`: Devices' entry): a file to a TV that plays them (not a Miracast sink, not a
+ * speaker of this computer's sound alone), a presentation to a Luch receiver or a TV whose way says "doc"; never a
+ * presentation to a speaker.
+ */
+export function actions(id, device) {
+    const can = device?.can;
+    const out = [];
+    if (!/^miracast:/.test(id) && (!Array.isArray(can) || ['media', 'photo', 'doc'].some(c => can.includes(c))))
+        out.push('file');
+    if (device?.screen !== false && (!isTv(id) || (Array.isArray(can) && can.includes('doc'))))
+        out.push('present');
+    return out;
+}
+
+/** The TV's own actions: take a file off its screen while one is there; turn a Luch receiver off, disconnect it. */
+export function tools(id, connected) {
+    const out = connected ? ['stopCast'] : [];
+    if (!isTv(id))
+        out.push('turnOff');
+    if (!isTv(id) && connected)
+        out.push('disconnect');
+    return out;
+}
+
+/** The row's second line, under the TV's name: what it does now, its volume and battery, what it shows. */
+export function subtitle(doing, device) {
+    const text = v => (typeof v === 'string' ? v : '');
+    return [doing, text(device?.levels?.text), text(device?.show?.text)].filter(Boolean).join(' \u00b7 ');
 }
 
 /** The way a click shows the screen: the one last picked for this TV while it still offers it, else its first. */

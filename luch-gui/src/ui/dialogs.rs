@@ -254,7 +254,15 @@ impl Draw<'_> {
                     d.out.extend(d.model.pair_again());
                 }
             } else if pairing.failed {
-                ui.label(d.texts.tf("pair-failed", &name));
+                // The step an AirPlay TV's pairing failed at, in words; else "could not connect".
+                match pairing
+                    .error
+                    .as_deref()
+                    .and_then(crate::pairing::failed_step)
+                {
+                    Some((key, step)) => ui.label(step_words(d.texts, key, &step)),
+                    None => ui.label(d.texts.tf("pair-failed", &name)),
+                };
                 d.reason(ui, pairing.error.as_deref());
                 if widgets::primary(ui, &d.p, &d.texts.t("retry")).clicked() {
                     d.out.extend(d.model.pair_again());
@@ -274,6 +282,13 @@ impl Draw<'_> {
                 d.password(ui, title, pairing.checking);
             } else {
                 match &pairing.error {
+                    // An AirPlay TV's pairing that failed at a step other than the code: that step, not a wrong code.
+                    Some(why) if crate::pairing::failed_step(why).is_some() => {
+                        let (key, step) = crate::pairing::failed_step(why).unwrap();
+                        let words = step_words(d.texts, key, &step);
+                        ui.label(RichText::new(words).color(d.p.danger));
+                        d.reason(ui, Some(why));
+                    }
                     Some(why) => {
                         ui.label(RichText::new(d.texts.tf("pair-wrong", &name)).color(d.p.danger));
                         d.reason(ui, Some(why));
@@ -379,5 +394,20 @@ impl Draw<'_> {
             self.out.extend(self.model.send_code(&self.view.code));
             self.view.code.clear();
         }
+    }
+}
+
+/// The words of a pairing step that failed (crate::pairing::failed_step's key), with the step in them.
+fn step_words(texts: &crate::i18n::Texts, key: &str, step: &str) -> String {
+    let a = [("step", step)];
+    match key {
+        "pair-step-pin-start" => texts.tf("pair-step-pin-start", &a),
+        "pair-step-busy" => texts.tf("pair-step-busy", &a),
+        "pair-step-unavailable" => texts.tf("pair-step-unavailable", &a),
+        "pair-step-start" => texts.tf("pair-step-start", &a),
+        "pair-step-proof" => texts.tf("pair-step-proof", &a),
+        "pair-step-last" => texts.tf("pair-step-last", &a),
+        "pair-step-other" => texts.tf("pair-step-other", &a),
+        _ => texts.tf("pair-step-verify", &a),
     }
 }
