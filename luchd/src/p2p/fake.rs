@@ -163,6 +163,9 @@ pub struct St {
     /// Activations refused as the device goes away under them ("device is not available"), then made anew at the
     /// path given, ready shortly after.
     pub refuse_activations: Vec<&'static str>,
+    /// Activations during which NetworkManager drops the device and makes it anew, ready, at the path given: the
+    /// one named is gone by then (UnknownDevice).
+    pub moves: Vec<&'static str>,
 }
 
 impl St {
@@ -898,6 +901,17 @@ impl NRoot {
         let id = arg(&settings["connection"], "id");
         // NetworkManager's own refusals (nm-manager.c): a device it does not have, and one that is not ready (its
         // wpa_supplicant away), or goes away as the activation starts.
+        let moved = self.0.with(|s| {
+            (!s.moves.is_empty()).then(|| {
+                let to = s.moves.remove(0);
+                s.nm_dev = to.to_string();
+                to
+            })
+        });
+        if let Some(to) = moved {
+            let w = self.0.clone();
+            tokio::spawn(async move { w.recreate_nm_device(to, 30).await });
+        }
         let (current, refused) = self.0.with(|s| {
             s.activated_on.push(device.to_string());
             let refused = if s.dev_state < 30 {

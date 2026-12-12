@@ -460,19 +460,29 @@ impl P2p {
                 // search's own time, which a picker closing ends too.
                 let mut s = s;
                 let begun = Instant::now();
+                // Said as NOT_READY first, NetworkManager's words after it (the background search logs them once; a
+                // show that searched for its TV says only NOT_READY: session::sink_for).
+                let plain = |e: String| {
+                    if nm::unready(&e) && !e.starts_with(nm::NOT_READY) {
+                        format!("{} ({e})", nm::NOT_READY)
+                    } else {
+                        e
+                    }
+                };
                 let wait = n.ready(self.ready_within.min(s.within), &|_| {});
                 let n = match s.stop.clone() {
+                    // A stop whose sender went away ends nothing: only `true` does.
                     Some(mut stop) => tokio::select! {
-                        n = wait => n?,
-                        _ = stop.wait_for(|v| *v) => return Ok(Vec::new()),
+                        n = wait => n.map_err(plain)?,
+                        Ok(_) = stop.wait_for(|v| *v) => return Ok(Vec::new()),
                     },
-                    None => wait.await?,
+                    None => wait.await.map_err(plain)?,
                 };
                 s.within = s
                     .within
                     .saturating_sub(begun.elapsed())
                     .max(Duration::from_secs(1));
-                n.find(&s, None, &ours).await
+                n.find(&s, None, &ours).await.map_err(plain)
             }
             (None, None) => Err(self.caps.why_not()),
         }

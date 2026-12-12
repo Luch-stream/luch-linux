@@ -989,6 +989,42 @@ async fn a_search_waits_for_a_device_that_is_not_ready_instead_of_failing() {
     );
 }
 
+#[tokio::test]
+async fn a_device_made_anew_as_the_connection_is_asked_for_is_asked_once_more_at_its_new_path() {
+    let _radio = radio().await;
+    let Some(r) = rig(false, |s| s.moves = vec![ANEW]).await else {
+        return;
+    };
+    let p = P2p::open(&r.client, &r.names).await.unwrap();
+    let (_, progress) = steps();
+    let link = p
+        .connect(
+            &sample(&mac(SAMSUNG), "[TV] Samsung 7 Series"),
+            &want(Duration::from_secs(10)),
+            &progress,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        r.world.with(|s| s.activated_on.clone()),
+        vec![fake_dev(), ANEW.to_string()]
+    );
+    p.close(&link).await;
+}
+
+#[tokio::test]
+async fn a_search_for_the_tv_of_a_show_says_only_the_plain_words_when_the_device_does_not_come() {
+    let Some(r) = rig(false, |s| s.dev_state = 20).await else {
+        return;
+    };
+    let p = P2p::open(&r.client, &r.names).await.unwrap();
+    // What sink_for gives a show as its failure: never NetworkManager's words.
+    let e = super::session::sink_for(&p, "miracast:02:00:00:00:00:11", &|_| {})
+        .await
+        .unwrap_err();
+    assert_eq!(e, nm::NOT_READY);
+}
+
 #[test]
 fn networkmanager_s_words_for_a_device_not_ready_are_told() {
     for e in [
@@ -997,6 +1033,12 @@ fn networkmanager_s_words_for_a_device_not_ready_are_told() {
          Connection 'Luch Miracast: Smart TV Pro' is not available on device p2p-dev-wlp0s20f3 because device is not \
          available",
         nm::NOT_READY,
+        // The device the call named was dropped and made anew just before it.
+        "NetworkManager refused the Wi-Fi Direct connection: org.freedesktop.NetworkManager.UnknownDevice: No device \
+         found for the requested iface.",
+        // Made anew, not managed yet (nm-manager.c's words for an unmanaged device).
+        "org.freedesktop.NetworkManager.UnknownConnection: Connection 'Luch Miracast: TV' is not available on device \
+         p2p-dev-wlan0 because device is strictly unmanaged",
     ] {
         assert!(nm::unready(e), "{e}");
     }

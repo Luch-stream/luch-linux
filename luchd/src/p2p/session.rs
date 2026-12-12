@@ -126,7 +126,14 @@ pub async fn sink_for(
     }
     p2p.ready_to_search(&|s| say(Say::of(s))).await?;
     say(Say::Looking);
-    let sinks = p2p.find(LOOK_FOR).await?;
+    let sinks = p2p.find(LOOK_FOR).await.map_err(|e| {
+        if nm::unready(&e) {
+            eprintln!("[luchd] p2p: {e}");
+            nm::NOT_READY.to_string()
+        } else {
+            e
+        }
+    })?;
     sightings::note(&sinks);
     sightings::by_id(id).ok_or_else(|| {
         format!(

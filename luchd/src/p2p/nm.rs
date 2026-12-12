@@ -60,11 +60,15 @@ const READY_POLL: Duration = Duration::from_millis(500);
 /// Whether NetworkManager failed a call because its Wi-Fi Direct device is not ready: a search
 /// (`Device.NotActive: WPA Supplicant management interface is currently unavailable.`), an activation
 /// (`UnknownConnection: Connection '…' is not available on device p2p-dev-… because device is not available`), or our
-/// own wait for it.
+/// own wait for it; also a device made anew under the call (`UnknownDevice`: the path named is gone) or not managed
+/// yet ("device is strictly unmanaged").
 pub fn unready(e: &str) -> bool {
     e.starts_with(NOT_READY)
         || e.contains("NetworkManager.Device.NotActive")
-        || (e.contains("UnknownConnection") && e.contains("device is not available"))
+        || e.contains("NetworkManager.UnknownDevice")
+        || (e.contains("UnknownConnection")
+            && (e.contains("device is not available")
+                || e.contains("device is strictly unmanaged")))
 }
 
 const POLL: Duration = Duration::from_millis(250);
