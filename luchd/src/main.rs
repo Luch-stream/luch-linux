@@ -918,12 +918,7 @@ impl Luch {
     /// closes, the TV takes it away; PairChanged "none") and the next show may ask for a new one. Nothing else is
     /// touched: a show running stays. Returns whether a code was waiting.
     async fn cancel_pair(&self, id: String, #[zbus(connection)] conn: &Connection) -> bool {
-        let waiting = self.st.lock().await.airplay_codes.contains_key(&id);
-        if waiting {
-            eprintln!("[luchd] {id}: AirPlay pairing given up");
-            airplay_ask_over(&self.st, conn, &id).await;
-        }
-        waiting
+        airplay_give_up(&self.st, conn, &id).await
     }
 
     /// Where pairing with a receiver stands, as JSON: `step` "none", "allow" (waiting for the TV's allow), "code"
@@ -6989,6 +6984,23 @@ fn pairing_state(s: &State, id: &str) -> Value {
     v
 }
 
+/// The person gave up `id`'s code (CancelPair): it waits no more; given up while the TV refuses tries, its backoff
+/// stands (a new show would be one more try, doubling it). Whether a code was waiting.
+async fn airplay_give_up(st: &Shared, conn: &Connection, id: &str) -> bool {
+    let waiting = {
+        let mut s = st.lock().await;
+        if let Some(w) = s.airplay_codes.get(id).and_then(|p| p.wait_left()) {
+            s.airplay_locked.insert(id.to_string(), Instant::now() + w);
+        }
+        s.airplay_codes.contains_key(id)
+    };
+    if waiting {
+        eprintln!("[luchd] {id}: AirPlay pairing given up");
+        airplay_ask_over(st, conn, id).await;
+    }
+    waiting
+}
+
 /// What an AirPlay device asked is over (its time is up, the TV took its code away, a session started): the
 /// question and a code waiting go, and front-ends hear "none" when a code or a password was asked.
 async fn airplay_ask_over(st: &Shared, conn: &Connection, id: &str) {
@@ -7034,7 +7046,8 @@ async fn airplay_gate(st: &Shared, conn: &Connection, d: &tv::Device) -> fdo::Re
             s.airplay_trying.insert(id.to_string());
             return Ok(());
         }
-        s.pairing.get(id).cloned()
+        // Its wait as it is now (a stored `wait_s` is the one first said).
+        (s.pairing.contains_key(id)).then(|| pairing_state(&s, id))
     };
     eprintln!(
         "[luchd] {name}: AirPlay: its code is on its screen, waiting to be typed: no new try"
@@ -7083,13 +7096,7 @@ async fn airplay_refusal(
             if let Some(n) = airplay_hint(d) {
                 state["hint_digits"] = json!(n);
             }
-            // Its code is on its screen but it refuses tries a little longer (HomeKit's backoff): the code is asked
-            // for with the wait, for a front-end to count down; the question stays that much longer.
-            let wait = p.wait_left().unwrap_or_default();
-            if !wait.is_zero() {
-                state["wait_s"] = json!(wait.as_secs_f64().ceil() as u64);
-            }
-            airplay_ask(st, conn, id, state, Some(*p), AIRPLAY_ASK_FOR + wait).await;
+            airplay_ask(st, conn, id, state, Some(*p), AIRPLAY_ASK_FOR).await;
             fdo::Error::AccessDenied(format!(
                 "{name} asks for pairing: type the code it shows (`luchctl pair {id}`)"
             ))
@@ -8044,7 +8051,10 @@ async fn airplay_pair(
         let mut s = st.lock().await;
         match s.airplay_codes.remove(&d.id) {
             // The TV takes no try yet: typed too early for the wait to fit in this call. The code stays.
-            Some(p) if p.wait_left().is_some_and(|w| w > AIRPLAY_PAIR_WAITS) => {
+            Some(p)
+                if airplay::clean_code(code).is_ok()
+                    && p.wait_left().is_some_and(|w| w > AIRPLAY_PAIR_WAITS) =>
+            {
                 let w = p.wait_left().unwrap_or_default();
                 s.airplay_codes.insert(d.id.clone(), p);
                 eprintln!("[luchd] {name}: AirPlay pairing: a code typed while the TV refuses tries: not sent yet");
@@ -8083,15 +8093,18 @@ async fn airplay_pair(
                 // wait (its connection kept, no new code shown).
                 Err(airplay::session::Fail::Code(again)) => {
                     let w = again.wait_left().unwrap_or_default();
-                    let mut state = {
-                        let mut s = st.lock().await;
-                        s.airplay_trying.remove(&d.id);
-                        s.pairing.get(&d.id).cloned()
-                    }
-                    .filter(|v| v["step"] == "code")
-                    .unwrap_or_else(|| json!({"step": "code", "name": name, "way": "airplay"}));
+                    let mut state = st
+                        .lock()
+                        .await
+                        .pairing
+                        .get(&d.id)
+                        .cloned()
+                        .filter(|v| v["step"] == "code")
+                        .unwrap_or_else(|| json!({"step": "code", "name": name, "way": "airplay"}));
                     state["wait_s"] = json!(w.as_secs_f64().ceil() as u64);
+                    // The code waits again before the TV is free for another try: no show slips in between.
                     airplay_ask(st, conn, &d.id, state, Some(*again), AIRPLAY_ASK_FOR + w).await;
+                    st.lock().await.airplay_trying.remove(&d.id);
                     return Err(fdo::Error::Failed(airplay_code_later(name, w)));
                 }
                 r => airplay_paired(st, &dir, d, r).await,
@@ -11327,6 +11340,22 @@ mod tests {
         let l = f.log.lock().unwrap();
         assert_eq!(l.requests.len(), sent, "nothing went to the TV in its wait");
         assert_eq!((l.pin_starts, l.setup_m1s, l.wrong_codes), (1, 1, 0));
+        drop(l);
+
+        // Given up in the wait (a dialog's Cancel): its backoff stands; a show now sends nothing and says the wait.
+        assert!(airplay_give_up(&st, &conn, &d.id).await);
+        let e = denied_or_failed(
+            airplay_link(&st, &conn, &d, "sender", "Linux Laptop")
+                .await
+                .err()
+                .unwrap(),
+        );
+        assert!(e.contains("try again in"), "{e}");
+        assert_eq!(
+            f.log.lock().unwrap().pin_starts,
+            1,
+            "no new code shown in its backoff"
+        );
     }
 
     /// A show that fails after `Mirror` has returned is announced with its reason. Needs a session bus (the signal

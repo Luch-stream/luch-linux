@@ -83,13 +83,13 @@ impl Model {
         });
     }
 
-    /// The person typed the code.
     /// How many seconds `id`'s TV still refuses tries before it takes the code on its screen, at `now`.
     pub fn code_wait(&self, id: &str, now: std::time::Instant) -> Option<u64> {
         let left = self.code_waits.get(id)?.saturating_duration_since(now);
         (!left.is_zero()).then(|| left.as_secs_f64().ceil() as u64)
     }
 
+    /// The person typed the code.
     pub fn send_code(&mut self, code: &str) -> Vec<Command> {
         let Some(pairing) = &mut self.pairing else {
             return Vec::new();

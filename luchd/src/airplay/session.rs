@@ -348,13 +348,22 @@ impl PendingCode {
         let say = |what: &str| eprintln!("[luchd] {name}: AirPlay pairing: {what}");
         let mut waited = false;
         loop {
+            // A wait already given (Pair let the code through with some of it left) is the one waited out here.
             if let Some(at) = self.retry_at.take() {
+                waited = true;
                 tokio::time::sleep_until(at.into()).await;
             }
             say("pair-setup M1 for the code typed");
-            let m2 = post_tlv(&mut c, "/pair-setup", &hap::setup_m1(false), "3")
-                .await?
-                .body;
+            let m2 = match post_tlv(&mut c, "/pair-setup", &hap::setup_m1(false), "3").await {
+                Ok(r) => r.body,
+                // Closed in the wait: the code went with the connection.
+                Err(Fail::Other(e)) if waited => {
+                    return Err(Fail::Other(format!(
+                        "it ended the pairing while it refused tries ({e}): start showing on it again for a new code"
+                    )))
+                }
+                Err(e) => return Err(e),
+            };
             match refused_in(&m2) {
                 Ok(()) => return finish_setup(&mut c, &m2, code.as_bytes(), &self.name).await,
                 Err(Fail::Locked(d)) if !waited && d <= FINISH_WAITS && !c.closed() => {
@@ -642,13 +651,13 @@ pub async fn link(t: &Target, auth: &Auth) -> Result<Link, Fail> {
         // a TV and counted as a wrong one (LG field report, 0.7.3). An Apple device saying it (a Mac's 0x204 takes
         // a transient pairing when it allows anyone) is tried transient first, as before.
         _ if flags & SF_ONE_TIME_PAIRING != 0 && super::third_party(features) => {
-            return Err(one_time_code(t).await)
+            return Err(one_time_code(t, false).await)
         }
         _ => match transient(&mut c, t).await {
             Ok(s) => (s, "transient"),
             // An Apple device that wants to be paired once (an Apple TV, a Mac for its own user) may show a code.
             Err(Fail::Refused(_)) if flags & SF_ONE_TIME_PAIRING != 0 => {
-                return Err(one_time_code(t).await)
+                return Err(one_time_code(t, true).await)
             }
             Err(e) => return Err(e),
         },
@@ -664,11 +673,13 @@ pub async fn link(t: &Target, auth: &Auth) -> Result<Link, Fail> {
 }
 
 /// A device that wants to be paired once: its code shown (`Fail::Code`); a refusal of the request for it (a Mac
-/// allowing only its own user answers 403) in the words of what to allow.
-async fn one_time_code(t: &Target) -> Fail {
+/// allowing only its own user answers 403) in the words of what to allow. `apple`: an Apple device that refused a
+/// transient pairing, whose any failure there is that setting; another maker's TV keeps its own words.
+async fn one_time_code(t: &Target, apple: bool) -> Fail {
     match PendingCode::start(t).await {
         Ok(p) => Fail::Code(Box::new(p)),
-        Err(Fail::Refused(_)) | Err(Fail::Other(_)) => Fail::Refused(REFUSED_WORDS.into()),
+        Err(Fail::Refused(_)) => Fail::Refused(REFUSED_WORDS.into()),
+        Err(Fail::Other(_)) if apple => Fail::Refused(REFUSED_WORDS.into()),
         Err(e) => e,
     }
 }

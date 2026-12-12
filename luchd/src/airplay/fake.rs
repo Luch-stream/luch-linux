@@ -527,7 +527,7 @@ impl Conn {
                         let now = Instant::now();
                         if now < until {
                             // Its retry delay: what is left of the lockout, in whole seconds.
-                            let left = (until - now).as_millis().div_ceil(1000).max(1) as u8;
+                            let left = (until - now).as_millis().div_ceil(1000).clamp(1, 255) as u8;
                             let out = super::tlv::write(&[
                                 (super::tlv::STATE, &[2]),
                                 (super::tlv::ERROR, &[super::tlv::ERR_BACKOFF]),
