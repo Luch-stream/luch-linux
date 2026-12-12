@@ -68,12 +68,9 @@ test('TVs without Luch are told by their id', () => {
     assert.ok(isTv('miracast:5f1c2e3d-0000-1000-8000-0123456789ab'));
     assert.ok(!isTv('3f0c2a8e-9d1b-4c7e-8a55-0b6f2d9e1c47'));
     assert.ok(isTv('airplay:a28cc9004060'));
-    const isAirPlay = new Function('id', ext.match(/function isAirPlay\(id\) \{([\s\S]*?)\n\}/)[1]);
-    assert.ok(isAirPlay('airplay:a28cc9004060'));
-    assert.ok(!isAirPlay('cast:1c4f3a2b9d8e7f60a1b2c3d4e5f60718'));
     // Which ways of showing each kind of TV offers is rows.js's (tests/rows.test.mjs): the row hands it the kind,
     // and whether Devices says the device has a screen (an AirPlay speaker has none).
-    assert.match(ext, /canMirror: canMirror\(id\) && view\.can\.includes\('mirror'\), airplay: isAirPlay\(id\), miracast: isMiracast\(id\),\n\s+screen: device\?\.screen,/);
+    assert.match(ext, /canMirror: canMirror\(id\) && view\.can\.includes\('mirror'\), airplay: view\.kind === 'airplay', miracast: view\.kind === 'miracast',\n\s+screen: device\?\.screen,/);
     assert.match(ext, /const device = this\._devices\.get\(id\);/);
     assert.match(ext, /for \(const source of Rows\.sources\(tv\)\)/);
 });

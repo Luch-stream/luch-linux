@@ -158,7 +158,7 @@ test('the menu asks luchd for Devices, mirrors and casts over the way in use', (
     assert.match(ext, /CastAsync\(id, files, Ways\.castOptions\(view\)\)/);
     // Every row ends with its ways, Luch receivers and TVs without Luch alike.
     const loop = ext.slice(ext.indexOf('const view = this._view(id);'), ext.indexOf('// Receivers that are off'));
-    assert.match(loop, /WaysMenu\.addWays\(row\.options, view, W, kind => this\._pickWay\(id, kind\)\);/);
+    assert.match(loop, /WaysMenu\.addWays\(row\.options, view, W, \(kind, keyboard\) => this\._pickWay\(id, kind, keyboard\)\);/);
     assert.doesNotMatch(loop, /continue;/, 'no row leaves before its ways');
 });
 

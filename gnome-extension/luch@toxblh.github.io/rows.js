@@ -26,6 +26,16 @@ function offered(tv) {
     return tv.miracast ? all : [...all, 'audio'];
 }
 
+/**
+ * Whether a row's options show its ways of showing as a line of buttons: not while it shows or may join a group,
+ * and one way alone only when a click opens the options for it (else the click takes it).
+ */
+export function showsModes(tv) {
+    if (tv.mirroring || tv.groupCandidate)
+        return false;
+    return sources(tv).length > 1 || click(tv, undefined).do === 'open';
+}
+
 /** What the desktop's screen sharing can share (the portal's AvailableSourceTypes bits), null when not known. */
 export function screencastTypes(bits) {
     if (!Number.isInteger(bits))

@@ -33,10 +33,13 @@ export function icon(what, isBadge = false) {
 function addTooltip(button, text) {
     let label = null;
     let timer = 0;
-    const hide = () => {
+    const stop = () => {
         if (timer)
             GLib.source_remove(timer);
         timer = 0;
+    };
+    const hide = () => {
+        stop();
         label?.destroy();
         label = null;
     };
@@ -53,16 +56,22 @@ function addTooltip(button, text) {
         const [x, y] = button.get_transformed_position();
         const monitor = Main.layoutManager.findMonitorForActor(button) ?? Main.layoutManager.primaryMonitor;
         const left = Math.max(monitor.x, Math.min(x, monitor.x + monitor.width - label.width));
-        label.set_position(Math.round(left), Math.round(y + button.height + 4));
+        // Under the button, or over it where the screen ends.
+        const below = y + button.height + 4;
+        const top = below + label.height > monitor.y + monitor.height ? y - label.height - 4 : below;
+        label.set_position(Math.round(left), Math.round(top));
         return GLib.SOURCE_REMOVE;
     };
     button.connect('notify::hover', () => {
         if (button.hover && !timer && !label)
             timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 500, show);
-        else if (!button.hover && !button.has_key_focus())
+        else if (!button.hover)
             hide();
     });
-    button.connect('key-focus-in', () => show());
+    button.connect('key-focus-in', () => {
+        stop();
+        show();
+    });
     button.connect('key-focus-out', () => hide());
     button.connect('notify::mapped', () => !button.mapped && hide());
     button.connect('destroy', hide);
@@ -71,7 +80,7 @@ function addTooltip(button, text) {
 /**
  * One line of small round buttons in a row's options, each with its icon and its name (said by a screen reader,
  * shown in the line's caption while the pointer or the keyboard is on it). `buttons`: {name, icon (an icon name or
- * a Gio.Icon), hint (a longer tooltip), checked (a toggle: the one in use), run}. The caption says `caption` the
+ * a Gio.Icon), hint (a longer tooltip), checked (a toggle: the one in use), run(keyboard)}. The caption says `caption` the
  * rest of the time. Clicking runs `run`; it closes the menu unless `stay`. Arrow keys move between the buttons.
  */
 export function addButtons(menu, buttons, {caption = '', stay = false, label = ''} = {}) {
@@ -108,7 +117,7 @@ export function addButtons(menu, buttons, {caption = '', stay = false, label = '
             // A toggle stays as it was until the menu is drawn again with what was picked.
             if (b.checked !== undefined)
                 button.checked = b.checked;
-            b.run();
+            b.run(button.has_key_focus());
             if (!stay)
                 item.activate(Clutter.get_current_event());
         });
@@ -122,7 +131,8 @@ export function addButtons(menu, buttons, {caption = '', stay = false, label = '
 /**
  * The end of a row's options: the way to the TV as one line of buttons, the one in use marked and named, each way's
  * words (and what the one in use cannot do) in its tooltip; nothing when there is no choice. Picking a way calls
- * `pick(kind)`, the automatic one `pick(null)`; the menu stays open, drawn again for that way.
+ * `pick(kind, keyboard)`, the automatic one `pick(null, keyboard)` (`keyboard`: picked from the keyboard, whose focus
+ * then stays on it); the menu stays open, drawn again for that way.
  */
 export function addWays(menu, view, w, pick) {
     const c = Ways.choice(view, w);
@@ -130,6 +140,6 @@ export function addWays(menu, view, w, pick) {
         return null;
     return addButtons(menu, c.items.map(x => ({
         name: x.name, hint: x.hint, checked: x.chosen, icon: icon(x.way) ?? 'video-display-symbolic',
-        run: () => pick(x.pick),
+        run: keyboard => pick(x.pick, keyboard),
     })), {caption: c.label, label: c.label, stay: true});
 }

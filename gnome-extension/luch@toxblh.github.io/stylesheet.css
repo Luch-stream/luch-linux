@@ -41,4 +41,11 @@
 
 .luch-tooltip {
     text-align: left;
+    border-radius: 12px;
+}
+
+/* The focus ring stays visible on the button in use. */
+.quick-settings .luch-button:checked:focus {
+    box-shadow: inset 0 0 0 2px #ffffff !important;
+    box-shadow: inset 0 0 0 2px -st-accent-fg-color !important;
 }

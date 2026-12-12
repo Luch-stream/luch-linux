@@ -79,10 +79,27 @@ test('the Shell side draws the compact rows: buttons with names for screen reade
     assert.match(ext, /monitors: Main\.layoutManager\.monitors\.length, screencast: this\._screencast,/);
     assert.match(ext, /AvailableSourceTypes/);
     // The way in use decides whether the screen is offered at all.
-    assert.match(ext, /canMirror: canMirror\(id\) && view\.can\.includes\('mirror'\), airplay: isAirPlay\(id\)/);
+    assert.match(ext, /canMirror: canMirror\(id\) && view\.can\.includes\('mirror'\), airplay: view\.kind === 'airplay'/);
     assert.match(ext, /for \(const a of Rows\.actions\(id, device\)\)/);
     assert.match(ext, /for \(const a of Rows\.tools\(id, connected\)\)/);
     // The extension's own look is in its stylesheet, for a light and a dark Shell alike.
     const css = readFileSync(new URL('stylesheet.css', here), 'utf8');
     assert.match(css, /\.luch-button:checked/);
+});
+
+test('one way of showing alone is no line of buttons, unless a click opens the options for it', async () => {
+    const {showsModes} = await import('../luch@toxblh.github.io/rows.js');
+    assert.equal(showsModes({canMirror: true, screen: false}), false, 'a speaker: a click plays it');
+    assert.equal(showsModes({canMirror: false, canAudio: true}), true, 'a DLNA TV: its sound only under the arrow');
+    assert.equal(showsModes(luch), true);
+    assert.equal(showsModes({...luch, mirroring: true}), false, 'nothing to pick while it shows');
+    assert.equal(showsModes({...luch, groupCandidate: true}), false);
+});
+
+test('the way in use, not the row\'s id, says AirPlay or Miracast; late sound is said on a row without buttons', () => {
+    assert.match(ext, /airplay: view\.kind === 'airplay', miracast: view\.kind === 'miracast',/);
+    // A speaker whose sound plays seconds late says so under its name.
+    assert.match(ext, /const late = !Rows\.showsModes\(tv\) && what\.do === 'mirror' && what\.source === 'audio'/);
+    // Focus goes back to the way picked only when it was picked from the keyboard.
+    assert.match(ext, /_pickWay\(id, kind, keyboard\) \{\n\s+this\._refocus = keyboard \? id : null;/);
 });

@@ -819,7 +819,6 @@ class TvRow extends PopupMenu.PopupBaseMenuItem {
             lines.add_child(sub);
         }
         this.add_child(lines);
-        this.label_actor = this.label;
         this.accessible_name = said;
         this._arrow = new St.Icon({icon_name: 'pan-end-symbolic', icon_size: 16});
         const expander = new St.Button({
@@ -862,17 +861,6 @@ class TvRow extends PopupMenu.PopupBaseMenuItem {
  * a presentation only as pictures where Devices says "doc". */
 function isTv(id) {
     return /^(cast|dlna|airplay|miracast):/.test(id);
-}
-
-/** An AirPlay speaker, TV or Mac: it takes this computer's sound; an Apple TV or an AirPlay 2 TV also this screen
- * and files (luchd says in words when one cannot). */
-function isAirPlay(id) {
-    return /^airplay:/.test(id);
-}
-
-/** A Miracast sink: it mirrors the screen and nothing else (no files, no sound alone). */
-function isMiracast(id) {
-    return /^miracast:/.test(id);
 }
 
 /** Whether a row can show this screen: a Luch receiver, a TV with Google Cast (Cast Streaming), a Miracast sink or
@@ -987,10 +975,11 @@ class LuchToggle extends QuickMenuToggle {
         this._picked = loadPicked(); // id -> the way of showing last picked for that TV: what a click on it does
         this._screencast = null; // what the desktop's screen sharing has (one window, a second screen); null: unknown
         this._refocus = null; // the row whose way was just picked: its way keeps the keyboard's focus
+        this._monitorsId = Main.layoutManager.connect('monitors-changed', () => this._proxy && this._refresh());
         screencastTypes(types => {
             this._screencast = types;
             if (this._proxy)
-                this._render(null);
+                this._refresh();
         });
 
         this.menu.setHeader(ICON, T.title, T.header);
@@ -1349,22 +1338,30 @@ class LuchToggle extends QuickMenuToggle {
             const step = isMirroring && this._progress.has(id) ? progressLine(this._progress.get(id), T) : null;
             const doing = isMirroring ? step ?? T.mirroringNow : '';
             const device = this._devices.get(id);
-            const row = new TvRow(name, Rows.subtitle(doing, device), Rows.label(name, model, doing, device));
-            const start = Icons.rowIcon({
-                way: view.way, showing: isMirroring, name, model, screen: device?.screen,
-            });
-            row.icon.gicon = start?.startsWith('way-') ? WaysMenu.icon(view.way) ?? ICON : gicon(start);
             // What this computer has decides too: another monitor only with two, one window and a second screen
-            // only where the desktop shares them; the screen only over a way that shows it.
+            // only where the desktop shares them; the screen only over a way that shows it, AirPlay's and
+            // Miracast's ways by the way in use.
             const tv = {
-                canMirror: canMirror(id) && view.can.includes('mirror'), airplay: isAirPlay(id), miracast: isMiracast(id),
+                canMirror: canMirror(id) && view.can.includes('mirror'), airplay: view.kind === 'airplay', miracast: view.kind === 'miracast',
                 screen: device?.screen, canAudio: device?.can?.includes('audio') ?? false, mirroring: isMirroring, inGroup: inGroup(id),
                 groupCandidate: !isMirroring && group && Group.candidates([[id]]).length > 0,
                 monitors: Main.layoutManager.monitors.length, screencast: this._screencast,
             };
+            const what = Rows.click(tv, this._picked.get(id));
+            // Sound that plays seconds late says so (a Cast group, a DLNA speaker: luchd's `sound_ms`).
+            const words = source => source === 'audio'
+                ? Rows.soundWords(T.audio, device?.sound_ms, T.audioLate) : SOURCE_WORDS[source];
+            // A row without buttons for its ways says late sound under its name, as a click plays it.
+            const late = !Rows.showsModes(tv) && what.do === 'mirror' && what.source === 'audio' &&
+                words('audio') !== T.audio ? words('audio') : '';
+            const line = [doing, late].filter(Boolean).join(' \u00b7 ');
+            const row = new TvRow(name, Rows.subtitle(line, device), Rows.label(name, model, line, device));
+            const start = Icons.rowIcon({
+                way: view.way, showing: isMirroring, name, model, screen: device?.screen,
+            });
+            row.icon.gicon = start?.startsWith('way-') ? WaysMenu.icon(view.way) ?? ICON : gicon(start);
             const add = (label, fn) => row.options.addAction(label, this._guarded(id, name, fn));
             const show = source => this._guarded(id, name, () => this._mirror(id, source))();
-            const what = Rows.click(tv, this._picked.get(id));
             row.connect('activate', () => {
                 if (what.do === 'leave')
                     this._guarded(id, name, () => this._proxy.RemoveFromGroupAsync(id))();
@@ -1377,10 +1374,6 @@ class LuchToggle extends QuickMenuToggle {
                 else
                     row.toggle();
             });
-            // Sound that plays seconds late says so (a Cast group, a DLNA speaker: luchd's `sound_ms`).
-            const words = source => source === 'audio'
-                ? Rows.soundWords(T.audio, device?.sound_ms, T.audioLate) : SOURCE_WORDS[source];
-
             // Under the arrow: what the TV shows can be paused, turned or stopped from here, whoever shows it
             // (PROTOCOL.md 4o); the menu is drawn again when the TV says what changed.
             for (const c of Rows.controls(device))
@@ -1398,7 +1391,7 @@ class LuchToggle extends QuickMenuToggle {
             // Under the arrow, one line of buttons: the ways of showing (the click's one marked, its name said;
             // picking one shows and keeps it).
             const modes = [];
-            if (!isMirroring && !tv.groupCandidate) {
+            if (Rows.showsModes(tv)) {
                 const preferred = Rows.preferred(tv, this._picked.get(id));
                 for (const source of Rows.sources(tv)) {
                     modes.push({name: words(source), icon: BUTTON_ICONS[source], checked: source === preferred, run: () => {
@@ -1408,9 +1401,7 @@ class LuchToggle extends QuickMenuToggle {
                     }});
                 }
             }
-            // One way alone is no choice: a click on the row takes it, unless a click opens the options for it.
-            if (modes.length > 1 || what.do === 'open')
-                WaysMenu.addButtons(row.options, modes, {caption: modes.find(m => m.checked)?.name ?? ''});
+            WaysMenu.addButtons(row.options, modes, {caption: modes.find(m => m.checked)?.name ?? ''});
             // Then one line for the rest: files and a presentation where the TV plays them (rows.js), and the TV's own
             // actions.
             const sends = [];
@@ -1443,9 +1434,8 @@ class LuchToggle extends QuickMenuToggle {
                     row.options.addMenuItem(item);
                 }
             }
-            const ways = WaysMenu.addWays(row.options, view, W, kind => this._pickWay(id, kind));
+            const ways = WaysMenu.addWays(row.options, view, W, (kind, keyboard) => this._pickWay(id, kind, keyboard));
             if (ways && this._refocus === id) {
-                this._refocus = null;
                 const chosen = ways[view.ways.findIndex(x => x.chosen)];
                 let gone = false;
                 chosen.connect('destroy', () => (gone = true));
@@ -1464,6 +1454,7 @@ class LuchToggle extends QuickMenuToggle {
             this._section.addMenuItem(row.options);
         }
 
+        this._refocus = null;
         if (miracast && possible.length === 0 && tvs.length + speakers.length > 0)
             this._addMiracastSearch();
 
@@ -1726,13 +1717,18 @@ class LuchToggle extends QuickMenuToggle {
     }
 
     /** A way picked by hand for a TV (null: let luchd pick again), kept for this session while that way is there. */
-    _pickWay(id, kind) {
-        this._refocus = id;
+    _pickWay(id, kind, keyboard) {
+        this._refocus = keyboard ? id : null;
         if (kind)
             this._forced.set(id, kind);
         else
             this._forced.delete(id);
-        this._render(null);
+        // Drawn again once the click is over: the button clicked goes with the old menu.
+        GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+            if (this._proxy)
+                this._render(null);
+            return GLib.SOURCE_REMOVE;
+        });
     }
 
     /**
@@ -1835,6 +1831,8 @@ class LuchToggle extends QuickMenuToggle {
             this._proxy.disconnectSignal(this._levelsId);
         if (this._menuId)
             this.menu.disconnect(this._menuId);
+        if (this._monitorsId)
+            Main.layoutManager.disconnect(this._monitorsId);
         if (this._signalId)
             this._proxy.disconnectSignal(this._signalId);
         if (this._pairId)
