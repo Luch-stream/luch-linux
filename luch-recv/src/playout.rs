@@ -2251,8 +2251,20 @@ mod awdl {
         /// The sliding-window code; the wait the playout is told for a repair: as far back as it came (None), or this
         /// many µs (the next packet's 5 ms: what one loss takes; 10 ms: a cap for games).
         Stream(Option<i64>),
+        /// The code with its window, repairs per datagram and told wait (µs).
+        Code(usize, u8, i64),
+        /// Copies at these distances, told this wait (µs; None: as far back as they are).
+        CopiesAt(&'static [u32], Option<i64>),
         Rs,
     }
+
+    /// Losses besides the pauses: independent (`p`), or in bursts of `burst` datagrams on average (Gilbert).
+    #[derive(Clone, Copy)]
+    struct Drop {
+        p: f64,
+        burst: f64,
+    }
+    const NO_DROP: Drop = Drop { p: 0.0, burst: 1.0 };
 
     const PERIOD: i64 = 5_000;
     const BASE: i64 = 4_000;
@@ -2265,6 +2277,8 @@ mod awdl {
             40_000_000,
             held,
             fix,
+            NO_DROP,
+            11,
         )
         .0
     }
@@ -2275,13 +2289,28 @@ mod awdl {
         end: i64,
         held: bool,
         fix: Fix,
+        drop: Drop,
+        seed: u64,
     ) -> ((String, String, String), Vec<f64>) {
         let mut p = Playout::new(2, Box::new(Pcm)).with_frame_ms(5.0);
         let (from, to) = pauses[0];
         let mut all_lags = Vec::new();
-        let mut rng = Rng(11);
+        let mut rng = Rng(seed);
+        let mut lrng = Rng(seed * 7 + 3);
+        let mut bad = false;
+        // Gilbert: from good to bad with `a`, bad to good with `b`; lost in bad. Mean burst 1/b, share a/(a+b).
+        let gb = 1.0 / drop.burst.max(1.0);
+        let ga = if drop.p > 0.0 {
+            drop.p * gb / (1.0 - drop.p)
+        } else {
+            0.0
+        };
         let mut flight: Vec<(i64, u32, Vec<fec::Repair>)> = Vec::new();
-        let (mut enc, mut dec) = (fec::Encoder::new(8, 2), fec::Decoder::new(8));
+        let (w, r) = match fix {
+            Fix::Code(w, r, _) => (w, r),
+            _ => (8, 2),
+        };
+        let (mut enc, mut dec) = (fec::Encoder::new(w, r), fec::Decoder::new(w));
         // RS: per block of 4, when each of its 6 datagrams arrives (None: lost).
         let mut rs_block: Vec<Option<i64>> = Vec::new();
         let mut rs_recover: Vec<(i64, u32)> = Vec::new();
@@ -2292,7 +2321,21 @@ mod awdl {
         let mut back_at: Option<i64> = None;
         let mut first_real: Option<i64> = None;
         let mut lag0 = 0.0;
-        let way = |sent: i64, rng: &mut Rng, burst: &mut i64| -> Option<i64> {
+        let mut at5: Option<(i64, Stats)> = None;
+        let mut way = |sent: i64, rng: &mut Rng, burst: &mut i64| -> Option<i64> {
+            if drop.p > 0.0 {
+                let u = lrng.next();
+                bad = if drop.burst <= 1.0 {
+                    u < drop.p
+                } else if bad {
+                    u >= gb
+                } else {
+                    u < ga
+                };
+                if bad {
+                    return None;
+                }
+            }
             let at = sent + BASE + (250.0 * rng.next().powi(3) * 4.0) as i64;
             if let Some(&(_, to)) = pauses.iter().find(|&&(f, t)| at > f && sent < t) {
                 if !held {
@@ -2308,7 +2351,7 @@ mod awdl {
             while (seq as i64) * PERIOD <= now {
                 let sent = seq as i64 * PERIOD;
                 let data = tone(seq);
-                let rep = if matches!(fix, Fix::Stream(_)) {
+                let rep = if matches!(fix, Fix::Stream(_) | Fix::Code(..)) {
                     enc.push(seq, &data)
                 } else {
                     Vec::new()
@@ -2377,6 +2420,21 @@ mod awdl {
                             }
                         }
                     }
+                    Fix::Code(_, _, told) => {
+                        for (g, d) in dec.packet(s, &tone(s), &rep) {
+                            if g != s {
+                                p.push_copy(g, g * 5000 + PTS0, d, told, at);
+                            }
+                        }
+                    }
+                    Fix::CopiesAt(ds, told) => {
+                        for b in ds {
+                            if s >= *b {
+                                let back = told.unwrap_or(*b as i64 * PERIOD);
+                                p.push_copy(s - b, (s - b) * 5000 + PTS0, tone(s - b), back, at);
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -2411,8 +2469,11 @@ mod awdl {
             if now > to && back_at.is_none() && lag.is_some_and(|l| l <= lag0 + 1.0) && c == '.' {
                 back_at = Some(now);
             }
-            if now >= from {
+            if now >= from.min(2_000_000) {
                 all_lags.push(lag.unwrap_or(0.0));
+            }
+            if now == 5_000_000 {
+                at5 = Some((now, p.stats.clone()));
             }
             if now >= from - 20_000 && now < from + 400_000 {
                 marks.push(c);
@@ -2423,7 +2484,13 @@ mod awdl {
             now += PERIOD;
         }
         let s = &p.stats;
-        let at = |t: i64| all_lags.get((t / PERIOD) as usize).copied().unwrap_or(-1.0);
+        let skew = from - from.min(2_000_000);
+        let at = |t: i64| {
+            all_lags
+                .get(((t + skew) / PERIOD) as usize)
+                .copied()
+                .unwrap_or(-1.0)
+        };
         let sum = format!(
             "lag at +1 s {:.0}, +5 s {:.0}, +20 s {:.0}, +35 s {:.0} ms; stretched {} ms; concealed {} ms; \
              from repairs {} ms; left out {} periods",
@@ -2437,6 +2504,17 @@ mod awdl {
             s.accelerated,
         );
         let _ = (lag0, first_real, back_at);
+        if let Some((t5, s5)) = &at5 {
+            let n = ((end - t5) / PERIOD) as u64;
+            STATS.with(|c| {
+                c.set((
+                    n,
+                    (s.stretched - s5.stretched) as u64,
+                    ((s.plc - s.stretched) - (s5.plc - s5.stretched)) as u64,
+                    (s.accelerated - s5.accelerated) as u64,
+                ))
+            });
+        }
         ((marks, lags, sum), all_lags)
     }
 
@@ -2458,7 +2536,7 @@ mod awdl {
             pauses.len()
         );
         for (name, held, fix) in cases() {
-            let ((_, _, sum), lags) = run_over(&pauses, 62_000_000, held, fix);
+            let ((_, _, sum), lags) = run_over(&pauses, 62_000_000, held, fix, NO_DROP, 11);
             let mut v: Vec<f64> = lags[1000..].to_vec();
             v.sort_by(f64::total_cmp);
             let q = |x: f64| v[((v.len() - 1) as f64 * x) as usize];
@@ -2495,6 +2573,171 @@ mod awdl {
             ),
             ("lost, RS 4+2", false, Fix::Rs),
         ]
+    }
+
+    /// The balance for games: the least delay with the most of the sound heard as it was sent. Every way of repair
+    /// on networks from clean to bad, 60 s each: the lag behind the sender (p50, p95 after the first 5 s), the share
+    /// of the sound heard as sent (a repaired frame is the sent one), and what was made up instead (stretched,
+    /// concealed) or left out to catch up.
+    /// `cargo test --release -p luch-recv --no-default-features --lib playout::awdl::balance -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn balance() {
+        let awdl = |seed: u64, lo: f64, hi: f64, gap_lo: f64, gap_hi: f64| {
+            let mut rng = Rng(seed);
+            let mut v = Vec::new();
+            let mut t = 2_000_000.0;
+            while t < 62e6 {
+                let len = gap_lo + (gap_hi - gap_lo) * rng.next();
+                v.push((t as i64, (t + len) as i64));
+                t += len + lo + (hi - lo) * rng.next();
+            }
+            v
+        };
+        let none = vec![(1i64 << 50, (1i64 << 50) + 1)];
+        let nets: Vec<(&str, Vec<(i64, i64)>, bool, Drop)> = vec![
+            ("clean", none.clone(), false, NO_DROP),
+            (
+                "5% lost",
+                none.clone(),
+                false,
+                Drop {
+                    p: 0.05,
+                    burst: 1.0,
+                },
+            ),
+            (
+                "15% lost",
+                none.clone(),
+                false,
+                Drop {
+                    p: 0.15,
+                    burst: 1.0,
+                },
+            ),
+            (
+                "30% lost",
+                none.clone(),
+                false,
+                Drop {
+                    p: 0.30,
+                    burst: 1.0,
+                },
+            ),
+            (
+                "10% in bursts of 3",
+                none.clone(),
+                false,
+                Drop {
+                    p: 0.10,
+                    burst: 3.0,
+                },
+            ),
+            (
+                "a 60 ms hole every 5 s",
+                awdl(9, 4e6, 6e6, 50e3, 70e3),
+                false,
+                NO_DROP,
+            ),
+            (
+                "AWDL lost (heavy)",
+                awdl(5, 300e3, 1200e3, 40e3, 80e3),
+                false,
+                NO_DROP,
+            ),
+            (
+                "AWDL held back",
+                awdl(5, 300e3, 1200e3, 40e3, 80e3),
+                true,
+                NO_DROP,
+            ),
+        ];
+        let mut fixes: Vec<(String, Fix, usize)> = vec![
+            ("none".into(), Fix::None, 120),
+            ("copies 2,4 (now)".into(), Fix::Copies, 361),
+            (
+                "copies 1,2 wait 0".into(),
+                Fix::CopiesAt(&[1, 2], Some(0)),
+                361,
+            ),
+            (
+                "copies 1,2 wait 5".into(),
+                Fix::CopiesAt(&[1, 2], Some(5_000)),
+                361,
+            ),
+            (
+                "copies 2,4 wait 0".into(),
+                Fix::CopiesAt(&[2, 4], Some(0)),
+                361,
+            ),
+            (
+                "copies 2,4 wait 5".into(),
+                Fix::CopiesAt(&[2, 4], Some(5_000)),
+                361,
+            ),
+            ("RS 4+2".into(), Fix::Rs, 180),
+        ];
+        for (w, r) in [
+            (4, 1),
+            (4, 2),
+            (8, 1),
+            (8, 2),
+            (8, 3),
+            (16, 2),
+            (16, 3),
+            (16, 4),
+        ] {
+            for told in [0, 2_500, 5_000, 10_000] {
+                fixes.push((
+                    format!("code w{w} r{r} wait {:.1}", told as f64 / 1000.0),
+                    Fix::Code(w, r, told),
+                    120 + 125 * r as usize,
+                ));
+            }
+        }
+        let only = std::env::var("NET").ok();
+        for (net, pauses, held, drop) in &nets {
+            if only.as_deref().is_some_and(|o| !net.contains(o)) {
+                continue;
+            }
+            println!("\n== {net}   (lag p50/p95 ms | heard as sent % | ms stretched, concealed per minute; times a period was left out)");
+            for (name, fix, bytes) in &fixes {
+                if *held
+                    && !matches!(
+                        fix,
+                        Fix::None | Fix::Copies | Fix::Code(8, 2, 0 | 5_000) | Fix::Code(16, 3, 0)
+                    )
+                {
+                    continue;
+                }
+                let ((_, _, _), lags) = run_over(pauses, 62_000_000, *held, *fix, *drop, 11);
+                let p = &stats_of(pauses, *held, *fix, *drop);
+                let mut v: Vec<f64> = lags[1000.min(lags.len())..].to_vec();
+                v.sort_by(f64::total_cmp);
+                let q = |x: f64| v[((v.len() - 1) as f64 * x) as usize];
+                let total = p.0 as f64;
+                let made = p.1 + p.2;
+                println!(
+                    "  {name:24} {bytes:4} B  {:4.0} {:4.0} | {:5.1} % | {:5} {:5} {:4}",
+                    q(0.5),
+                    q(0.95),
+                    100.0 * (total - made as f64) / total,
+                    p.1 * 5,
+                    p.2 * 5,
+                    p.3,
+                );
+            }
+        }
+    }
+
+    /// (periods played, stretched, concealed, left out) of a run like `run_over`'s, after its first 5 s.
+    fn stats_of(pauses: &[(i64, i64)], held: bool, fix: Fix, drop: Drop) -> (u64, u64, u64, u64) {
+        let _ = (pauses, held, fix, drop);
+        STATS.with(|c| c.get())
+    }
+
+    thread_local! {
+        static STATS: std::cell::Cell<(u64, u64, u64, u64)> = const { std::cell::Cell::new((0, 0, 0, 0)) };
     }
 
     #[test]
