@@ -17,6 +17,7 @@ pub mod convert;
 pub mod crash;
 #[cfg(feature = "crypt")]
 pub mod crypt;
+pub mod fec;
 pub mod h264;
 pub mod handover;
 #[cfg(feature = "crypt")]
