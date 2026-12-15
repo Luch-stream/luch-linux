@@ -396,6 +396,10 @@ mod tests {
         burst: f64,
         bad: bool,
         rng: u64,
+        /// Pauses instead (as AWDL's): every `every` ms or so (±25 %), `gap` ms with nothing through, else nothing lost.
+        pauses: Option<(f64, f64)>,
+        pause_at: f64,
+        pauses_seen: u32,
     }
     impl Losses {
         fn new(p: f64, burst: f64, seed: u64) -> Losses {
@@ -404,7 +408,31 @@ mod tests {
                 burst,
                 bad: false,
                 rng: seed | 1,
+                pauses: None,
+                pause_at: 0.0,
+                pauses_seen: 0,
             }
+        }
+        fn pauses(gap: f64, every: f64, seed: u64) -> Losses {
+            let mut l = Losses::new(0.0, 1.0, seed);
+            l.pauses = Some((gap, every));
+            l.pause_at = 500.0 + every * l.uniform();
+            l
+        }
+        /// Whether a datagram sent at `t` ms is lost; `t` never goes back.
+        fn lost_at(&mut self, t: f64) -> bool {
+            let Some((gap, every)) = self.pauses else {
+                return self.lost();
+            };
+            while t >= self.pause_at + gap {
+                self.pause_at += every * (0.75 + 0.5 * self.uniform());
+            }
+            let lost = t >= self.pause_at;
+            if lost && !self.bad {
+                self.pauses_seen += 1;
+            }
+            self.bad = lost;
+            lost
         }
         fn uniform(&mut self) -> f64 {
             self.rng ^= self.rng << 13;
@@ -432,13 +460,15 @@ mod tests {
     type Run = (Vec<Option<u32>>, f64);
 
     fn none(l: &mut Losses) -> Run {
-        let at = (0..N).map(|_| (!l.lost()).then_some(0)).collect();
+        let at = (0..N)
+            .map(|n| (!l.lost_at(n as f64 * 5.0)).then_some(0))
+            .collect();
         (at, FRAME as f64)
     }
 
     /// Our copies: frame n again in packets n + d.
     fn copies(l: &mut Losses, ds: &[u32]) -> Run {
-        let came: Vec<bool> = (0..N + 8).map(|_| !l.lost()).collect();
+        let came: Vec<bool> = (0..N + 8).map(|n| !l.lost_at(n as f64 * 5.0)).collect();
         let at = (0..N)
             .map(|n| {
                 std::iter::once(0)
@@ -454,7 +484,9 @@ mod tests {
     fn rs(l: &mut Losses, k: u32, m: u32) -> Run {
         let mut at = Vec::with_capacity(N as usize);
         for b in 0..N / k {
-            let came: Vec<bool> = (0..k + m).map(|_| !l.lost()).collect();
+            let came: Vec<bool> = (0..k + m)
+                .map(|j| !l.lost_at((b * k + j.min(k - 1)) as f64 * 5.0))
+                .collect();
             let got = came.iter().filter(|c| **c).count() as u32;
             for i in 0..k {
                 at.push(if came[i as usize] {
@@ -477,7 +509,6 @@ mod tests {
                     None
                 });
             }
-            let _ = b;
         }
         // RTP header on a parity datagram; the frames' own datagrams are counted as ours.
         (
@@ -507,7 +538,7 @@ mod tests {
             if copy {
                 bytes += FRAME + 1;
             }
-            if l.lost() {
+            if l.lost_at(s as f64 * 5.0) {
                 continue;
             }
             if s < N {
@@ -552,6 +583,8 @@ mod tests {
             ("RS 4+4", Box::new(|l| rs(l, 4, 4))),
             ("RLC w6 r1", Box::new(|l| rlc(l, 6, 1))),
             ("RLC w8 r1", Box::new(|l| rlc(l, 8, 1))),
+            ("RLC w3 r2", Box::new(|l| rlc(l, 3, 2))),
+            ("RLC w4 r2", Box::new(|l| rlc(l, 4, 2))),
             ("RLC w6 r2", Box::new(|l| rlc(l, 6, 2))),
             ("RLC w8 r2", Box::new(|l| rlc(l, 8, 2))),
             ("copies n-1,n-2,n-3", Box::new(|l| copies(l, &[1, 2, 3]))),
@@ -598,6 +631,84 @@ mod tests {
                 }
                 println!();
             }
+        }
+    }
+
+    fn table(
+        title: &str,
+        schemes: &[(&'static str, Box<dyn Fn(&mut Losses) -> Run>)],
+        waits: &[u32],
+        make: &dyn Fn() -> Losses,
+        per_pause: bool,
+    ) {
+        println!("\n{title}");
+        print!("{:<22}{:>8}", "", "B/frame");
+        for w in waits {
+            print!("{:>8}", format!("{} ms", w * 5));
+        }
+        println!();
+        for (name, f) in schemes {
+            let mut l = make();
+            let (at, b) = f(&mut l);
+            print!("{name:<22}{b:>8.0}");
+            for &w in waits {
+                if per_pause {
+                    let lost = at.iter().filter(|a| a.is_none_or(|a| a > w)).count();
+                    print!("{:>8.1}", lost as f64 * 5.0 / l.pauses_seen.max(1) as f64);
+                } else {
+                    print!("{:>8.2}", residual(&at, w));
+                }
+            }
+            println!();
+        }
+    }
+
+    fn three() -> Vec<(&'static str, Box<dyn Fn(&mut Losses) -> Run>)> {
+        vec![
+            ("none", Box::new(none)),
+            ("RS 4+2 (Sunshine)", Box::new(|l| rs(l, 4, 2))),
+            ("RS 4+8 (our traffic)", Box::new(|l| rs(l, 4, 8))),
+            ("copies n-2,n-4 (now)", Box::new(|l| copies(l, &[2, 4]))),
+            ("stream w4 r2", Box::new(|l| rlc(l, 4, 2))),
+            ("stream w8 r2", Box::new(|l| rlc(l, 8, 2))),
+            ("stream w16 r2", Box::new(|l| rlc(l, 16, 2))),
+            ("stream w16 r1", Box::new(|l| rlc(l, 16, 1))),
+        ]
+    }
+
+    /// `cargo test --release -p luch-proto --lib fec::tests::sweep -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn sweep() {
+        let s = three();
+        for p in [0.1, 0.2, 0.3, 0.4, 0.5, 0.6] {
+            table(
+                &format!(
+                    "loss {:.0} %, independent — frames lost (%) if waiting at most:",
+                    p * 100.0
+                ),
+                &s,
+                &[1, 2, 4, 6, 8],
+                &|| Losses::new(p, 1.0, 0xfeed ^ (p * 1000.0) as u64),
+                false,
+            );
+        }
+    }
+
+    /// One pause now and then, nothing lost between (AWDL leaving the channel): sound lost per pause, in ms.
+    /// `cargo test --release -p luch-proto --lib fec::tests::pauses -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn pauses() {
+        let s = three();
+        for gap in [10.0, 20.0, 40.0, 60.0, 80.0] {
+            table(
+                &format!("a pause of {gap} ms about once a second — sound lost per pause (ms) if waiting at most:"),
+                &s,
+                &[2, 4, 8, 12, 16, 20, 24],
+                &|| Losses::pauses(gap, 1000.0, 0xa1d1 ^ gap as u64),
+                true,
+            );
         }
     }
 }
