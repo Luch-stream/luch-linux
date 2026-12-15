@@ -2222,6 +2222,223 @@ mod tests {
 }
 
 #[cfg(test)]
+mod awdl {
+    //! One Wi-Fi pause frame by frame through this playout: what the card plays each 5 ms, and how far behind the
+    //! sound is, for a pause that holds packets back (AWDL as real runs showed it) and one that loses them, with no
+    //! repair, our copies, the sliding-window code and Reed-Solomon 4 + 2.
+    //! `cargo test --release -p luch-recv --lib playout::awdl -- --ignored --nocapture` (PAUSE=ms, default 60).
+    use super::tests::Rng;
+    use super::*;
+    use luch_proto::fec;
+
+    fn tone(seq: u32) -> Vec<u8> {
+        (0..FRAME as u32)
+            .flat_map(|i| {
+                let n = (seq * FRAME as u32 + i) as f64;
+                let v =
+                    (0.5 * 32767.0 * (2.0 * std::f64::consts::PI * 997.0 * n / RATE as f64).sin())
+                        as i16;
+                [v, v]
+            })
+            .flat_map(|v| v.to_le_bytes())
+            .collect()
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Fix {
+        None,
+        Copies,
+        Stream,
+        Rs,
+    }
+
+    const PERIOD: i64 = 5_000;
+    const BASE: i64 = 4_000;
+    const PTS0: u32 = 12_345;
+
+    /// Lines of what was played around the pause, and a summary.
+    fn run(pause_ms: i64, held: bool, fix: Fix) -> (String, String, String) {
+        let mut p = Playout::new(2, Box::new(Pcm)).with_frame_ms(5.0);
+        let (from, to) = (3_000_000i64, 3_000_000 + pause_ms * 1000);
+        let mut rng = Rng(11);
+        let mut flight: Vec<(i64, u32, Vec<fec::Repair>)> = Vec::new();
+        let (mut enc, mut dec) = (fec::Encoder::new(8, 2), fec::Decoder::new(8));
+        // RS: per block of 4, when each of its 6 datagrams arrives (None: lost).
+        let mut rs_block: Vec<Option<i64>> = Vec::new();
+        let mut rs_recover: Vec<(i64, u32)> = Vec::new();
+        let mut out = vec![0i16; FRAME * 2];
+        let (mut now, mut seq, mut burst) = (0i64, 0u32, 0i64);
+        let (mut marks, mut lags) = (String::new(), String::new());
+        let mut last = p.stats.clone();
+        let mut back_at: Option<i64> = None;
+        let mut first_real: Option<i64> = None;
+        let mut lag0 = 0.0;
+        let end = 4_500_000;
+        let way = |sent: i64, rng: &mut Rng, burst: &mut i64| -> Option<i64> {
+            let at = sent + BASE + (250.0 * rng.next().powi(3) * 4.0) as i64;
+            if at > from && sent < to {
+                if !held {
+                    return None;
+                }
+                *burst += 1;
+                return Some(at.max(to + BASE + 50 * *burst));
+            }
+            *burst = 0;
+            Some(at)
+        };
+        while now < end {
+            while (seq as i64) * PERIOD <= now {
+                let sent = seq as i64 * PERIOD;
+                let data = tone(seq);
+                let rep = if fix == Fix::Stream {
+                    enc.push(seq, &data)
+                } else {
+                    Vec::new()
+                };
+                let at = way(sent, &mut rng, &mut burst);
+                if let Some(at) = at {
+                    flight.push((at, seq, rep));
+                }
+                if fix == Fix::Rs {
+                    rs_block.push(at);
+                    if rs_block.len() == 4 {
+                        // The two parity datagrams go right after the block's last frame.
+                        for _ in 0..2 {
+                            let a = way(sent, &mut rng, &mut burst);
+                            rs_block.push(a);
+                        }
+                        let mut came: Vec<i64> = rs_block.iter().flatten().copied().collect();
+                        came.sort();
+                        if came.len() >= 4 {
+                            let when = came[3];
+                            for i in 0..4 {
+                                if rs_block[i].is_none_or(|a| a > when) {
+                                    rs_recover.push((when, seq - 3 + i as u32));
+                                }
+                            }
+                        }
+                        rs_block.clear();
+                    }
+                }
+                seq += 1;
+            }
+            flight.sort_by_key(|f| f.0);
+            rs_recover.sort();
+            while flight.first().is_some_and(|f| f.0 <= now)
+                || rs_recover.first().is_some_and(|r| r.0 <= now)
+            {
+                let take_rs = rs_recover
+                    .first()
+                    .is_some_and(|r| flight.first().is_none_or(|f| r.0 < f.0));
+                if take_rs {
+                    let (at, s) = rs_recover.remove(0);
+                    p.push_copy(s, s * 5000 + PTS0, tone(s), 15_000, at);
+                    continue;
+                }
+                let (at, s, rep) = flight.remove(0);
+                p.push(s, s * 5000 + PTS0, tone(s), at);
+                match fix {
+                    Fix::Copies => {
+                        for b in luch_proto::red::distances(5) {
+                            if s >= *b {
+                                p.push_copy(
+                                    s - b,
+                                    (s - b) * 5000 + PTS0,
+                                    tone(s - b),
+                                    *b as i64 * PERIOD,
+                                    at,
+                                );
+                            }
+                        }
+                    }
+                    Fix::Stream => {
+                        for (g, d) in dec.packet(s, &tone(s), &rep) {
+                            if g != s {
+                                p.push_copy(g, g * 5000 + PTS0, d, (s - g) as i64 * PERIOD, at);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            p.pull(&mut out, now, 0);
+            // How far behind the sender the sound heard now is (ms), less the way's own BASE.
+            let lag = p.fed.map(|f| {
+                let pos = (f - (1 << 32) + 1) * PERIOD
+                    - (p.fifo.len() / 2) as i64 * 1_000_000 / RATE as i64;
+                (now - pos - BASE) as f64 / 1000.0
+            });
+            let s = &p.stats;
+            let c = if s.underruns > last.underruns || s.resyncs > last.resyncs {
+                '_'
+            } else if s.stretched > last.stretched {
+                's'
+            } else if s.plc > last.plc {
+                'x'
+            } else if s.repaired > last.repaired {
+                'r'
+            } else if s.accelerated > last.accelerated {
+                'a'
+            } else {
+                '.'
+            };
+            last = s.clone();
+            if now == from - PERIOD {
+                lag0 = lag.unwrap_or(0.0);
+            }
+            if now >= to && c == '.' && first_real.is_none() {
+                first_real = Some(now);
+            }
+            if now > to && back_at.is_none() && lag.is_some_and(|l| l <= lag0 + 1.0) && c == '.' {
+                back_at = Some(now);
+            }
+            if now >= from - 20_000 && now < from + 400_000 {
+                marks.push(c);
+                if (now - from + 20_000) % 20_000 == 0 {
+                    lags.push_str(&format!("{:>4.0}", lag.unwrap_or(0.0)));
+                }
+            }
+            now += PERIOD;
+        }
+        let s = &p.stats;
+        let sum = format!(
+            "before {lag0:.0} ms behind; stretched {} ms, concealed {} ms, from repairs {} ms, left out {} periods; \
+             real sound again +{} ms; back to {lag0:.0} ms at +{} ms",
+            s.stretched * 5,
+            (s.plc - s.stretched) * 5,
+            s.repaired * 5,
+            s.accelerated,
+            first_real.map_or(-1, |t| (t - from) / 1000),
+            back_at.map_or(-1, |t| (t - from) / 1000),
+        );
+        (marks, lags, sum)
+    }
+
+    #[test]
+    #[ignore]
+    fn one_pause_frame_by_frame() {
+        let pause: i64 = std::env::var("PAUSE").map_or(60, |v| v.parse().unwrap());
+        println!("A pause of {pause} ms at 0. One mark per 5 ms played, from -20 ms:");
+        println!(
+            "  . sound as sent   r a repaired frame (copy, code)   s stretched (nothing here)"
+        );
+        println!("  x concealed (lost)   a a period left out to catch up   _ faded out / skipped");
+        println!("Below: how far behind the sound is, every 20 ms.\n");
+        for (name, held, fix) in [
+            ("held back (AWDL), no repair", true, Fix::None),
+            ("held back (AWDL), copies", true, Fix::Copies),
+            ("lost, no repair", false, Fix::None),
+            ("lost, copies n-2,n-4 (now)", false, Fix::Copies),
+            ("lost, stream w8 r2", false, Fix::Stream),
+            ("lost, RS 4+2", false, Fix::Rs),
+        ] {
+            let (m, l, s) = run(pause, held, fix);
+            println!("{name}\n  {m}\n {l}\n  {s}\n");
+        }
+    }
+}
+
+#[cfg(test)]
 mod replay {
     //! Arrivals recorded (or made up) beforehand, played on a model card: the same take every run.
     use super::tests::Rng;
