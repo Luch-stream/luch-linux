@@ -2248,7 +2248,9 @@ mod awdl {
     enum Fix {
         None,
         Copies,
-        Stream,
+        /// The sliding-window code; the wait the playout is told for a repair: as far back as it came (None), or this
+        /// many µs (the next packet's 5 ms: what one loss takes; 10 ms: a cap for games).
+        Stream(Option<i64>),
         Rs,
     }
 
@@ -2258,8 +2260,25 @@ mod awdl {
 
     /// Lines of what was played around the pause, and a summary.
     fn run(pause_ms: i64, held: bool, fix: Fix) -> (String, String, String) {
+        run_over(
+            &[(3_000_000, 3_000_000 + pause_ms * 1000)],
+            40_000_000,
+            held,
+            fix,
+        )
+        .0
+    }
+
+    /// Pauses (from, to) in µs over `end` µs; also the lag (ms) every 5 ms after the first.
+    fn run_over(
+        pauses: &[(i64, i64)],
+        end: i64,
+        held: bool,
+        fix: Fix,
+    ) -> ((String, String, String), Vec<f64>) {
         let mut p = Playout::new(2, Box::new(Pcm)).with_frame_ms(5.0);
-        let (from, to) = (3_000_000i64, 3_000_000 + pause_ms * 1000);
+        let (from, to) = pauses[0];
+        let mut all_lags = Vec::new();
         let mut rng = Rng(11);
         let mut flight: Vec<(i64, u32, Vec<fec::Repair>)> = Vec::new();
         let (mut enc, mut dec) = (fec::Encoder::new(8, 2), fec::Decoder::new(8));
@@ -2273,10 +2292,9 @@ mod awdl {
         let mut back_at: Option<i64> = None;
         let mut first_real: Option<i64> = None;
         let mut lag0 = 0.0;
-        let end = 4_500_000;
         let way = |sent: i64, rng: &mut Rng, burst: &mut i64| -> Option<i64> {
             let at = sent + BASE + (250.0 * rng.next().powi(3) * 4.0) as i64;
-            if at > from && sent < to {
+            if let Some(&(_, to)) = pauses.iter().find(|&&(f, t)| at > f && sent < t) {
                 if !held {
                     return None;
                 }
@@ -2290,7 +2308,7 @@ mod awdl {
             while (seq as i64) * PERIOD <= now {
                 let sent = seq as i64 * PERIOD;
                 let data = tone(seq);
-                let rep = if fix == Fix::Stream {
+                let rep = if matches!(fix, Fix::Stream(_)) {
                     enc.push(seq, &data)
                 } else {
                     Vec::new()
@@ -2351,10 +2369,11 @@ mod awdl {
                             }
                         }
                     }
-                    Fix::Stream => {
+                    Fix::Stream(told) => {
                         for (g, d) in dec.packet(s, &tone(s), &rep) {
                             if g != s {
-                                p.push_copy(g, g * 5000 + PTS0, d, (s - g) as i64 * PERIOD, at);
+                                let back = told.unwrap_or((s - g) as i64 * PERIOD);
+                                p.push_copy(g, g * 5000 + PTS0, d, back, at);
                             }
                         }
                     }
@@ -2392,6 +2411,9 @@ mod awdl {
             if now > to && back_at.is_none() && lag.is_some_and(|l| l <= lag0 + 1.0) && c == '.' {
                 back_at = Some(now);
             }
+            if now >= from {
+                all_lags.push(lag.unwrap_or(0.0));
+            }
             if now >= from - 20_000 && now < from + 400_000 {
                 marks.push(c);
                 if (now - from + 20_000) % 20_000 == 0 {
@@ -2401,17 +2423,78 @@ mod awdl {
             now += PERIOD;
         }
         let s = &p.stats;
+        let at = |t: i64| all_lags.get((t / PERIOD) as usize).copied().unwrap_or(-1.0);
         let sum = format!(
-            "before {lag0:.0} ms behind; stretched {} ms, concealed {} ms, from repairs {} ms, left out {} periods; \
-             real sound again +{} ms; back to {lag0:.0} ms at +{} ms",
+            "lag at +1 s {:.0}, +5 s {:.0}, +20 s {:.0}, +35 s {:.0} ms; stretched {} ms; concealed {} ms; \
+             from repairs {} ms; left out {} periods",
+            at(1_000_000),
+            at(5_000_000),
+            at(20_000_000),
+            at(35_000_000),
             s.stretched * 5,
             (s.plc - s.stretched) * 5,
             s.repaired * 5,
             s.accelerated,
-            first_real.map_or(-1, |t| (t - from) / 1000),
-            back_at.map_or(-1, |t| (t - from) / 1000),
         );
-        (marks, lags, sum)
+        let _ = (lag0, first_real, back_at);
+        ((marks, lags, sum), all_lags)
+    }
+
+    /// A Mac's Wi-Fi with AWDL as it was seen: 40 to 80 ms with nothing through every 0.3 to 1.2 s, for 60 s.
+    /// `cargo test --release -p luch-recv --lib playout::awdl::all_minute -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn all_minute() {
+        let mut rng = Rng(5);
+        let mut pauses = Vec::new();
+        let mut t = 2_000_000.0;
+        while t < 62e6 {
+            let len = 40e3 + 40e3 * rng.next();
+            pauses.push((t as i64, (t + len) as i64));
+            t += len + 300e3 + 900e3 * rng.next();
+        }
+        println!(
+            "{} pauses of 40 to 80 ms in 60 s; lag behind the sender after the first 5 s:",
+            pauses.len()
+        );
+        for (name, held, fix) in cases() {
+            let ((_, _, sum), lags) = run_over(&pauses, 62_000_000, held, fix);
+            let mut v: Vec<f64> = lags[1000..].to_vec();
+            v.sort_by(f64::total_cmp);
+            let q = |x: f64| v[((v.len() - 1) as f64 * x) as usize];
+            let fake = sum
+                .split("; ")
+                .filter(|x| {
+                    x.starts_with("stretched")
+                        || x.starts_with("concealed")
+                        || x.starts_with("from repairs")
+                        || x.starts_with("left out")
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            println!(
+                "  {name:30} p50 {:4.0}  p95 {:4.0}  max {:4.0} ms | {fake}",
+                q(0.5),
+                q(0.95),
+                q(1.0)
+            );
+        }
+    }
+
+    fn cases() -> Vec<(&'static str, bool, Fix)> {
+        vec![
+            ("held back (AWDL), no repair", true, Fix::None),
+            ("lost, no repair", false, Fix::None),
+            ("lost, copies n-2,n-4 (now)", false, Fix::Copies),
+            ("lost, stream w8 r2", false, Fix::Stream(None)),
+            ("lost, stream, waits 5 ms", false, Fix::Stream(Some(5_000))),
+            (
+                "lost, stream, waits 10 ms",
+                false,
+                Fix::Stream(Some(10_000)),
+            ),
+            ("lost, RS 4+2", false, Fix::Rs),
+        ]
     }
 
     #[test]
@@ -2424,14 +2507,7 @@ mod awdl {
         );
         println!("  x concealed (lost)   a a period left out to catch up   _ faded out / skipped");
         println!("Below: how far behind the sound is, every 20 ms.\n");
-        for (name, held, fix) in [
-            ("held back (AWDL), no repair", true, Fix::None),
-            ("held back (AWDL), copies", true, Fix::Copies),
-            ("lost, no repair", false, Fix::None),
-            ("lost, copies n-2,n-4 (now)", false, Fix::Copies),
-            ("lost, stream w8 r2", false, Fix::Stream),
-            ("lost, RS 4+2", false, Fix::Rs),
-        ] {
+        for (name, held, fix) in cases() {
             let (m, l, s) = run(pause, held, fix);
             println!("{name}\n  {m}\n {l}\n  {s}\n");
         }
