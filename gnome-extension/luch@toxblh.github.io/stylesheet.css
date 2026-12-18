@@ -49,3 +49,44 @@
     box-shadow: inset 0 0 0 2px #ffffff !important;
     box-shadow: inset 0 0 0 2px -st-accent-fg-color !important;
 }
+
+/* The call card (callCard.js): over everything while a phone's call rings and lasts. */
+.luch-call-card {
+    background-color: rgba(36, 36, 40, 0.96);
+    color: #fff;
+    border-radius: 18px;
+    padding: 14px 16px 12px;
+    min-width: 260px;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
+    spacing: 10px;
+}
+.luch-call-top { spacing: 2px; }
+.luch-call-who { font-weight: bold; font-size: 1.15em; }
+.luch-call-second, .luch-call-where { font-size: 0.85em; color: #c8c8cc; }
+.luch-call-status { font-size: 0.95em; color: #e6e6ea; font-feature-settings: "tnum"; }
+.luch-call-buttons { spacing: 14px; padding-top: 4px; }
+.luch-call-button {
+    border-radius: 14px;
+    padding: 8px 12px;
+    background-color: rgba(255, 255, 255, 0.10);
+    min-width: 64px;
+}
+.luch-call-button:hover { background-color: rgba(255, 255, 255, 0.18); }
+.luch-call-button:focus { box-shadow: inset 0 0 0 2px #78aeed; }
+.luch-call-answer { background-color: #2ec27e; }
+.luch-call-answer:hover { background-color: #33d17a; }
+.luch-call-decline, .luch-call-hangup { background-color: #e01b24; }
+.luch-call-decline:hover, .luch-call-hangup:hover { background-color: #f02b34; }
+.luch-call-on { background-color: rgba(120, 174, 237, 0.45); }
+.luch-call-icon { icon-size: 20px; }
+.luch-call-button-label { font-size: 0.8em; padding-top: 2px; text-align: center; }
+.luch-call-pad { spacing: 6px; }
+.luch-call-pad-row { spacing: 8px; }
+.luch-call-key {
+    border-radius: 999px;
+    min-width: 44px;
+    min-height: 44px;
+    font-size: 1.2em;
+    background-color: rgba(255, 255, 255, 0.10);
+}
+.luch-call-key:hover { background-color: rgba(255, 255, 255, 0.2); }

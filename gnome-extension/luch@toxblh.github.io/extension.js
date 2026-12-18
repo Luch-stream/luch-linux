@@ -30,6 +30,7 @@ import * as WaysMenu from './waysMenu.js';
 import * as Rows from './rows.js';
 import * as Miracast from './miracast.js';
 import * as Icons from './icons.js';
+import CallCard from './callCard.js';
 
 const IFACE = `<node>
   <interface name="dev.luch.Luch1">
@@ -1948,9 +1949,13 @@ export default class LuchExtension extends Extension {
         this._indicator = new LuchIndicator();
         Main.panel.statusArea.quickSettings.addExternalIndicator(this._indicator);
         this._cursor = new VirtualCursor();
+        // A phone's call, over everything while it rings and lasts (callCard.js).
+        this._call = new CallCard(LANG);
     }
 
     disable() {
+        this._call?.destroy();
+        this._call = null;
         this._cursor?.destroy();
         this._cursor = null;
         this._indicator?.destroy();
