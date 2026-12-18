@@ -325,8 +325,9 @@ async fn every_command_sent_is_the_protocols_example_and_the_log_names_nobody() 
     phone.push.send(example("calls/missed.json")).await.unwrap();
     calls_when(&hub, |r| r.len() == 1 && r[0]["end"] == "missed").await;
 
-    // The log: every line luchd kept (what its reports carry) has no digit run of a number and no part of the name.
-    let log = crate::log::last();
+    // The log: every line luchd said (what it keeps for its reports) has no digit run of a number and no part of the name.
+    // (This test's own lines: its runtime has one thread, and the log keeps what each thread said.)
+    let log = crate::log::said();
     assert!(
         log.iter()
             .any(|l| l.contains("calls: Pixel 8: call 1 ringing in number <8 digits> named")),

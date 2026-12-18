@@ -12,9 +12,24 @@ const LINE_BYTES: usize = 400;
 
 static LAST: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
 
+#[cfg(test)]
+thread_local! {
+    /// Every line said on this thread: a test on a current-thread runtime reads here what it alone logged (`LAST` is
+    /// every test's, and only the last of them).
+    static SAID: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The lines said on this thread so far.
+#[cfg(test)]
+pub fn said() -> Vec<String> {
+    SAID.with(|t| t.borrow().clone())
+}
+
 /// Says `s` on stderr and keeps it, with the time of day (UTC).
 pub fn line(s: String) {
     std::eprintln!("{s}");
+    #[cfg(test)]
+    SAID.with(|t| t.borrow_mut().push(s.clone()));
     keep(&s);
 }
 

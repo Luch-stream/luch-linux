@@ -489,8 +489,10 @@ pub(crate) mod tests {
             let map = s.buffer().unwrap().map_readable().unwrap();
             samples += map.len() / 2;
             loud |= map
-                .chunks_exact(2)
-                .any(|b| i16::from_le_bytes([b[0], b[1]]).unsigned_abs() > 1000);
+                .iter()
+                .step_by(2)
+                .zip(map.iter().skip(1).step_by(2))
+                .any(|(lo, hi)| i16::from_le_bytes([*lo, *hi]).unsigned_abs() > 1000);
         }
         assert!(samples >= 48_000 / 4, "only {samples} samples came down");
         assert!(loud, "what came down is silence");
