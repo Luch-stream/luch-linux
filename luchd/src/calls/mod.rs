@@ -12,6 +12,8 @@
 //! logged here says a call by `Call::log`, and an error that goes to the log is one of this file's own sentences.
 
 pub mod bluez;
+pub mod btpair;
+pub mod check;
 pub mod plan;
 pub mod telephony;
 pub mod voice;
@@ -31,7 +33,10 @@ use std::{
 
 use futures_util::StreamExt;
 use luch_proto::{
-    calls::{self as proto, Call, CallCmd, CallVoice, Calls, VoiceAudio, WelcomeCalls},
+    calls::{
+        self as proto, Call, CallCmd, CallVoice, Calls, CallsBt, CallsSetup, VoiceAudio,
+        WelcomeCalls,
+    },
     msg::Message,
 };
 use serde_json::{json, Value};
@@ -57,6 +62,14 @@ const DEAD: Duration = Duration::from_secs(30);
 /// The pauses between tries to reach a phone that is listed: from 2 s, doubled, to a minute.
 const RETRY_FIRST: Duration = Duration::from_secs(2);
 const RETRY_MOST: Duration = Duration::from_secs(60);
+/// How long the phone may take to answer `calls_setup`: at once when nobody is asked there, else its person has
+/// 60 s (said by `asking`).
+const SETUP_FIRST: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
+const SETUP_ASKED: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 70 });
+/// How long the phone may take to answer `calls_bt` `check`.
+const CHECK: Duration = Duration::from_millis(if cfg!(test) { 400 } else { 3000 });
+/// A phone with calls off is looked for among the receivers this often, without a connection.
+const IDLE_LOOK: Duration = Duration::from_secs(30);
 /// BlueZ is asked for the hands-free link at most this often per phone.
 const BLUEZ_AGAIN: Duration = Duration::from_secs(60);
 
@@ -75,6 +88,11 @@ enum Wait {
     Refusal,
     /// `call_voice`'s `ready`.
     VoiceReady,
+    /// `calls_setup`'s `set` or `refused`.
+    Setup,
+    /// Nothing: sent, and that is all. With no message at all: only the connection is wanted (a phone with calls
+    /// off said on the ask port that its setting changed).
+    Sent,
 }
 
 struct Ask {
@@ -96,6 +114,33 @@ struct Phone {
     hfp: HashSet<String>,
     /// When BlueZ was last asked to connect the hands-free link, and what came of it.
     bluez: Option<(Instant, String)>,
+    /// Where the phone's `calls_bt` lines go while a pairing or a check listens.
+    bt: Option<mpsc::Sender<Value>>,
+    /// A Bluetooth pairing over Luch runs.
+    pairing: bool,
+    /// The phone's device in BlueZ, once a pairing found it.
+    bt_device: Option<String>,
+    /// The last voice check's report.
+    check: Option<Value>,
+    /// Pairing was offered in a notification since luchd started.
+    offered: bool,
+}
+
+/// The phone's word of calls as kept here: outside `voice` nothing of Bluetooth or of the voice is its business.
+fn tamed(mut caps: WelcomeCalls) -> WelcomeCalls {
+    if caps.mode() != proto::VOICE {
+        caps.bt_name = None;
+        caps.voice = None;
+    }
+    caps
+}
+
+/// The next thing to send: the one the connection was opened for, then what comes.
+async fn next_ask(first: &mut Option<Ask>, rx: &mut mpsc::Receiver<Ask>) -> Option<Ask> {
+    match first.take() {
+        Some(a) => Some(a),
+        None => rx.recv().await,
+    }
 }
 
 struct Inner {
@@ -117,6 +162,10 @@ struct Inner {
     notes: Mutex<HashMap<(String, String), u32>>,
     /// Receivers asked whether they are phones with calls, since they were last listed.
     probed: Mutex<HashSet<String>>,
+    /// The notifications that offer Bluetooth pairing: the notification's id -> the phone.
+    offers: Mutex<HashMap<u32, String>>,
+    /// The tests' `pw-dump` in place of the real one.
+    pw_dump: Mutex<Option<Result<Value, String>>>,
 }
 
 /// Every phone's calls, and what is done with them.
@@ -178,6 +227,15 @@ pub fn welcomed(id: &str, w: &Value) {
     }
 }
 
+/// The phone `id` said on the ask port (4n) that its setting for this computer changed (asks.rs checked that it is
+/// the one pinned under that id): it is connected to and asked.
+pub fn setup_told(id: &str) {
+    if let Some(h) = HUB.get() {
+        h.offer(id);
+        h.wake(id);
+    }
+}
+
 impl Hub {
     pub fn new(
         me: Option<Arc<pair::Identity>>,
@@ -200,6 +258,8 @@ impl Hub {
             pipes: Mutex::new(None),
             notes: Mutex::default(),
             probed: Mutex::default(),
+            offers: Mutex::default(),
+            pw_dump: Mutex::new(None),
         }))
     }
 
@@ -243,6 +303,17 @@ impl Hub {
             probed.retain(|p| ids.contains(p));
             if again {
                 probed.clear();
+            }
+        }
+        if again {
+            // A phone with calls off is asked anew how it stands.
+            let idle: Vec<String> = lock(&self.0.phones)
+                .iter()
+                .filter(|(_, p)| !p.connected)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in idle {
+                self.wake(&id);
             }
         }
         for id in ids {
@@ -291,18 +362,64 @@ impl Hub {
                     voice: None,
                     hfp: HashSet::new(),
                     bluez: None,
+                    bt: None,
+                    pairing: false,
+                    bt_device: None,
+                    check: None,
+                    offered: false,
                 },
             );
         }
         tokio::spawn(self.clone().run(id.to_string(), rx));
     }
 
+    /// Has a phone that holds no connection (calls off) connected to once more, to hear how it stands now.
+    fn wake(&self, id: &str) {
+        let tx = lock(&self.0.phones)
+            .get(id)
+            .filter(|p| !p.connected)
+            .map(|p| p.cmd.clone());
+        if let Some(tx) = tx {
+            let (reply, _) = oneshot::channel();
+            let _ = tx.try_send(Ask {
+                msg: Value::Null,
+                wait: Wait::Sent,
+                reply,
+            });
+        }
+    }
+
     /// One phone's subscription, for as long as it is listed, paired and has calls on for this computer.
     async fn run(self, id: String, mut rx: mpsc::Receiver<Ask>) {
         let mut wait = RETRY_FIRST;
-        while let Some(t) = self.target(&id).await {
-            match self.session(&id, &t, &mut rx).await {
+        let mut first: Option<Ask> = None;
+        'run: while let Some(t) = self.target(&id).await {
+            match self.session(&id, &t, &mut rx, first.take()).await {
                 Lost::Off => break,
+                Lost::Idle => {
+                    // Calls are off for this computer: no connection is held. One is made for a setup, or when
+                    // the phone says on the ask port that its setting changed.
+                    self.dropped(&id).await;
+                    self.phones_changed().await;
+                    first = loop {
+                        tokio::select! {
+                            a = rx.recv() => match a {
+                                None => break 'run,
+                                Some(a) if a.msg.is_null() || matches!(a.wait, Wait::Setup) => break Some(a),
+                                Some(a) => {
+                                    let _ = a.reply.send(Err(OFF_HERE.into()));
+                                }
+                            },
+                            _ = tokio::time::sleep(IDLE_LOOK) => {
+                                if self.target(&id).await.is_none() {
+                                    break 'run;
+                                }
+                            }
+                        }
+                    };
+                    wait = RETRY_FIRST;
+                    continue;
+                }
                 Lost::Was(up) => {
                     if up {
                         wait = RETRY_FIRST;
@@ -326,10 +443,17 @@ impl Hub {
         lock(&self.0.phones).remove(&id);
         lock(&self.0.probed).remove(&id);
         self.changed().await;
+        self.phones_changed().await;
     }
 
     /// One connection to the phone, until it ends.
-    async fn session(&self, id: &str, t: &Target, rx: &mut mpsc::Receiver<Ask>) -> Lost {
+    async fn session(
+        &self,
+        id: &str,
+        t: &Target,
+        rx: &mut mpsc::Receiver<Ask>,
+        mut first: Option<Ask>,
+    ) -> Lost {
         let Some(me) = &self.0.me else {
             return Lost::Off;
         };
@@ -341,6 +465,9 @@ impl Hub {
         })
         .await;
         let Ok(Ok(mut o)) = opened else {
+            if let Some(a) = first {
+                let _ = a.reply.send(Err("the phone could not be reached".into()));
+            }
             return Lost::Was(false);
         };
         let caps = match o.first["t"].as_str() {
@@ -354,13 +481,34 @@ impl Hub {
             eprintln!("[luchd] calls: {} has them off for this computer", t.name);
             return Lost::Off;
         };
-        eprintln!("[luchd] calls: subscribed to {}", t.name);
+        let caps = tamed(caps);
+        let mode = caps.mode().to_string();
+        // A connection that was only to hear the setting has heard it.
+        if first.as_ref().is_some_and(|a| a.msg.is_null()) {
+            first = None;
+        }
+        let stay = mode != proto::OFF || first.is_some();
         if let Some(p) = lock(&self.0.phones).get_mut(id) {
             p.name = t.name.clone();
             p.caps = caps;
-            p.connected = true;
+            p.connected = stay;
         }
+        if !stay {
+            let _ = crate::send(&mut o.wr, &json!({"t": "bye"})).await;
+            eprintln!(
+                "[luchd] calls: {} has them off for this computer (luchctl call setup)",
+                t.name
+            );
+            return Lost::Idle;
+        }
+        eprintln!("[luchd] calls: subscribed to {} ({mode})", t.name);
         self.changed().await;
+        self.phones_changed().await;
+        if mode == proto::VOICE {
+            let hub = self.clone();
+            let id = id.to_string();
+            tokio::spawn(async move { hub.offer_pair(&id, false).await });
+        }
         // read_msg is not safe to cancel half-way through a line: its own task, the lines through a channel.
         let (ltx, mut lines) = mpsc::channel::<Value>(16);
         let mut rd = o.rd;
@@ -392,9 +540,39 @@ impl Hub {
                                 break Lost::Was(true);
                             }
                         }
-                        Some("error") if matches!(v["for"].as_str(), Some("call_cmd" | "call_voice")) => {
+                        Some("error") if matches!(v["for"].as_str(), Some("call_cmd" | "call_voice" | "calls_setup")) => {
                             if let Some((a, _)) = pending.take() {
                                 let _ = a.reply.send(Err(proto::refusal(&v)));
+                            }
+                        }
+                        // A refusal of calls_bt goes where its lines go, as a failure.
+                        Some("error") if v["for"] == "calls_bt" => {
+                            let reason = if v["code"] == "not_allowed" { "no_permission" } else { "refused" };
+                            self.bt_line(id, CallsBt::failed(reason, &proto::refusal(&v)).to_value());
+                        }
+                        Some("calls_bt") => self.bt_line(id, v),
+                        Some("calls_setup") => {
+                            let m = CallsSetup::read(&v);
+                            match m.state.as_deref() {
+                                Some("asking") => {
+                                    eprintln!("[luchd] calls: the person at {} is asked", t.name);
+                                    if let Some((Ask { wait: Wait::Setup, .. }, until)) = &mut pending {
+                                        *until = tokio::time::Instant::now() + SETUP_ASKED;
+                                    }
+                                }
+                                Some(state @ ("set" | "refused")) => {
+                                    let mode = self.mode_set(id, &m).await;
+                                    eprintln!("[luchd] calls: {}: the setting is {} ({state})", t.name, proto::redact::word(&mode));
+                                    if matches!(pending, Some((Ask { wait: Wait::Setup, .. }, _))) {
+                                        if let Some((a, _)) = pending.take() {
+                                            let _ = a.reply.send(if state == "set" { Ok(v) } else { Err(m.refusal()) });
+                                        }
+                                    }
+                                    if mode == proto::OFF {
+                                        break Lost::Idle;
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                         Some("call_voice") => match (v["state"].as_str(), &pending) {
@@ -410,7 +588,11 @@ impl Hub {
                         _ => {}
                     }
                 }
-                Some(a) = rx.recv(), if pending.is_none() => {
+                Some(a) = next_ask(&mut first, rx), if pending.is_none() => {
+                    if a.msg.is_null() {
+                        let _ = a.reply.send(Ok(Value::Null));
+                        continue;
+                    }
                     if crate::send(&mut wr, &a.msg).await.is_err() {
                         let _ = a.reply.send(Err("the phone is not connected now".into()));
                         break Lost::Was(true);
@@ -418,15 +600,25 @@ impl Hub {
                     let within = match a.wait {
                         Wait::Refusal => ANSWER,
                         Wait::VoiceReady => VOICE_READY,
+                        Wait::Setup => SETUP_FIRST,
+                        Wait::Sent => {
+                            let _ = a.reply.send(Ok(Value::Null));
+                            continue;
+                        }
                     };
                     pending = Some((a, tokio::time::Instant::now() + within));
                 }
                 _ = tokio::time::sleep_until(deadline), if pending.is_some() => {
                     if let Some((a, _)) = pending.take() {
+                        let off = matches!(a.wait, Wait::Setup);
                         let _ = a.reply.send(match a.wait {
-                            Wait::Refusal => Ok(Value::Null),
-                            Wait::VoiceReady => Err("the phone did not answer".into()),
+                            Wait::Refusal | Wait::Sent => Ok(Value::Null),
+                            Wait::VoiceReady | Wait::Setup => Err("the phone did not answer".into()),
                         });
+                        // A connection made for a setup that came to nothing is not kept.
+                        if off && lock(&self.0.phones).get(id).is_some_and(|p| p.caps.mode() == proto::OFF) {
+                            break Lost::Idle;
+                        }
                     }
                 }
                 _ = ping.tick() => {
@@ -459,6 +651,8 @@ impl Hub {
             p.connected = false;
             p.calls.clear();
             p.hfp.clear();
+            // A pairing or a check that listens hears no more.
+            p.bt = None;
             had
         };
         self.voice_ended(id, "the phone's connection ended").await;
@@ -509,9 +703,9 @@ impl Hub {
     /// Brings the notifications of phone `id` in line with its `calls`: one for each ringing call, with Answer and
     /// Decline, gone when it rings no more; one that stays for a missed call.
     async fn notes(&self, id: &str, calls: &[Call]) {
-        let name = lock(&self.0.phones)
+        let (name, caps) = lock(&self.0.phones)
             .get(id)
-            .map(|p| p.name.clone())
+            .map(|p| (p.name.clone(), p.caps.clone()))
             .unwrap_or_default();
         let stale: Vec<u32> = {
             let mut notes = lock(&self.0.notes);
@@ -524,7 +718,7 @@ impl Hub {
         };
         let wanted: Vec<(&Call, Note)> = calls
             .iter()
-            .filter_map(|c| Some((c, note(&name, c)?)))
+            .filter_map(|c| Some((c, note(&name, c, &caps)?)))
             .filter(|(c, _)| !lock(&self.0.notes).contains_key(&(id.to_string(), c.id.clone())))
             .collect();
         if stale.is_empty() && wanted.is_empty() {
@@ -593,6 +787,15 @@ impl Hub {
             let Ok((nid, action)) = m.body().deserialize::<(u32, String)>() else {
                 continue;
             };
+            let offered = lock(&self.0.offers).remove(&nid);
+            if let Some(phone) = offered {
+                if matches!(action.as_str(), "pair" | "default") {
+                    let hub = self.clone();
+                    // What came of it is a notification of its own (pair_bluetooth).
+                    tokio::spawn(async move { hub.pair_bluetooth(&phone).await });
+                }
+                continue;
+            }
             let of = lock(&self.0.notes)
                 .iter()
                 .find(|(_, n)| **n == nid)
@@ -600,7 +803,10 @@ impl Hub {
             let Some((phone, call)) = of else { continue };
             let hub = self.clone();
             tokio::spawn(async move {
+                let voice = hub.caps(&phone).is_ok_and(|c| c.mode() == proto::VOICE);
                 let done = match action.as_str() {
+                    // A press on the card itself answers only where this computer takes the phone's calls.
+                    "default" if !voice => return,
                     "answer" | "default" => hub.answer(&phone, &call).await,
                     "decline" => hub.decline(&phone, &call).await,
                     _ => return,
@@ -631,7 +837,380 @@ impl Hub {
         }
     }
 
+    /// A plain notification of Luch's: its id.
+    async fn say(&self, icon: &str, summary: &str, body: &str, actions: &[&str]) -> Option<u32> {
+        let p = self.notifier().await?;
+        let hints: HashMap<&str, zbus::zvariant::Value> = HashMap::new();
+        p.call(
+            "Notify",
+            &(
+                "Luch",
+                0u32,
+                icon,
+                summary,
+                crate::markup(body),
+                actions,
+                hints,
+                -1i32,
+            ),
+        )
+        .await
+        .ok()
+    }
+
+    /// Offers Bluetooth pairing for a phone in `voice` whose voice would stay on the phone: once per phone since
+    /// luchd started, and again (`again`) when a call was just answered that way.
+    async fn offer_pair(&self, id: &str, again: bool) {
+        let (name, bt) = {
+            let phones = lock(&self.0.phones);
+            let Some(p) = phones.get(id) else { return };
+            if p.caps.mode() != proto::VOICE || !p.connected || p.pairing || (p.offered && !again) {
+                return;
+            }
+            (p.name.clone(), p.caps.bt_name.clone())
+        };
+        let (_, hands) = self.hands().await;
+        // Only the phone's own gateway counts: another phone's link is not this one's.
+        if hands.gateways.iter().any(|g| {
+            matches!((g.name.as_deref(), bt.as_deref()), (Some(a), Some(b)) if a.trim().eq_ignore_ascii_case(b.trim()))
+        }) {
+            return;
+        }
+        if let Some(p) = lock(&self.0.phones).get_mut(id) {
+            p.offered = true;
+        }
+        let name = match luch_proto::show::short(&name) {
+            n if n.is_empty() => "the phone".to_string(),
+            n => n,
+        };
+        let shown = self
+            .say(
+                "bluetooth",
+                &format!("Calls from {name}: the voice stays on the phone"),
+                "Pair over Bluetooth?",
+                &["pair", "Pair"],
+            )
+            .await;
+        if let Some(nid) = shown {
+            lock(&self.0.offers).insert(nid, id.to_string());
+        }
+    }
+
+    // ---------- the three settings ----------
+
+    /// Takes the phone's `set` or `refused`: the setting and what the phone can do now. Gives the mode.
+    async fn mode_set(&self, id: &str, m: &CallsSetup) -> String {
+        let mode = {
+            let mut phones = lock(&self.0.phones);
+            let Some(p) = phones.get_mut(id) else {
+                return String::new();
+            };
+            let before = p.caps.mode().to_string();
+            if let Some(c) = m.calls.clone() {
+                p.caps = c;
+            }
+            // The line's own mode is the one that counts.
+            if let Some(mode) = &m.mode {
+                p.caps.mode = Some(mode.clone());
+            }
+            p.caps = tamed(p.caps.clone());
+            if p.caps.mode() != proto::VOICE {
+                p.bluez = None;
+                p.check = None;
+            }
+            if p.caps.mode() == proto::OFF {
+                p.caps.can.clear();
+            }
+            if before != p.caps.mode() {
+                p.offered = false;
+            }
+            p.caps.mode().to_string()
+        };
+        // The notifications follow what may be done now.
+        self.changed().await;
+        self.phones_changed().await;
+        if mode == proto::VOICE {
+            let hub = self.clone();
+            let id = id.to_string();
+            tokio::spawn(async move { hub.offer_pair(&id, false).await });
+        }
+        mode
+    }
+
+    /// Asks the phone for setting `mode` (`voice`, `notify` or `off`) for this computer; the phone's person is
+    /// asked there when it is more than it has. Gives the setting as it is afterwards.
+    pub async fn setup(&self, phone: &str, mode: &str) -> Result<String, String> {
+        let want = CallsSetup::want(mode).ok_or("the setting is one of voice, notify and off")?;
+        let id = self.phone(phone, "", |_| false)?;
+        let tx = lock(&self.0.phones)
+            .get(&id)
+            .map(|p| p.cmd.clone())
+            .ok_or("the phone is gone")?;
+        let (reply, answer) = oneshot::channel();
+        tx.send(Ask {
+            msg: want.to_value(),
+            wait: Wait::Setup,
+            reply,
+        })
+        .await
+        .map_err(|_| "the phone is gone".to_string())?;
+        tokio::time::timeout(SETUP_FIRST + SETUP_ASKED + OPEN_WITHIN, answer)
+            .await
+            .map_err(|_| "the phone did not answer".to_string())?
+            .map_err(|_| "the phone could not be reached".to_string())??;
+        self.caps(&id).map(|c| c.mode().to_string())
+    }
+
+    // ---------- Bluetooth, paired over Luch ----------
+
+    /// A `calls_bt` line of the phone: to the pairing or the check that listens; a bare `do: pair` with nobody
+    /// listening is the phone asking this computer to begin.
+    fn bt_line(&self, id: &str, v: Value) {
+        let to = lock(&self.0.phones).get(id).and_then(|p| p.bt.clone());
+        match to {
+            Some(tx) => {
+                let _ = tx.try_send(v);
+            }
+            None if v["do"] == "pair" => {
+                let hub = self.clone();
+                let id = id.to_string();
+                tokio::spawn(async move { hub.pair_bluetooth(&id).await });
+            }
+            None => {}
+        }
+    }
+
+    /// Pairs this computer's Bluetooth with the phone's over Luch (btpair.rs), brings the hands-free link up and
+    /// runs the voice check. Gives a JSON report: `ok`, `paired`, `was_bonded`, `reason`, `detail`, `check`.
+    pub async fn pair_bluetooth(&self, phone: &str) -> Result<String, String> {
+        let id = self.phone(phone, "", |_| false)?;
+        let system = lock(&self.0.system).clone();
+        let (rx, bt_name) = {
+            let mut phones = lock(&self.0.phones);
+            let p = phones.get_mut(&id).ok_or("the phone is gone")?;
+            if p.caps.mode() != proto::VOICE {
+                return Err(format!("{NOT_VOICE}: luchctl call setup voice"));
+            }
+            if !p.connected {
+                return Err("the phone is not connected now".into());
+            }
+            if p.pairing || p.bt.is_some() {
+                return Err("a pairing with this phone runs already".into());
+            }
+            let (tx, rx) = mpsc::channel(32);
+            p.bt = Some(tx);
+            p.pairing = true;
+            (rx, p.caps.bt_name.clone())
+        };
+        self.phones_changed().await;
+        eprintln!("[luchd] calls: pairing Bluetooth with the phone over Luch");
+        let (out, mut lines) = mpsc::channel::<Value>(32);
+        let sender = {
+            let (hub, id) = (self.clone(), id.clone());
+            tokio::spawn(async move {
+                while let Some(v) = lines.recv().await {
+                    let _ = hub.cmd(&id, v, Wait::Sent).await;
+                }
+            })
+        };
+        let done = match &system {
+            None => {
+                let f = CallsBt::failed(
+                    "no_bluetooth",
+                    "this computer has no system bus to ask BlueZ on",
+                );
+                let _ = out.send(f.to_value()).await;
+                drop(out);
+                Err(btpair::Fail {
+                    reason: "no_bluetooth",
+                    detail: f.detail.unwrap_or_default(),
+                })
+            }
+            Some(system) => {
+                let gateway = {
+                    let (hub, bt) = (self.clone(), bt_name.clone());
+                    move || -> futures_util::future::BoxFuture<'static, bool> {
+                        let (hub, bt) = (hub.clone(), bt.clone());
+                        Box::pin(async move {
+                            let (_, hands) = hub.hands().await;
+                            plan::gateway(&hands, bt.as_deref()).is_some()
+                        })
+                    }
+                };
+                btpair::pair(
+                    system,
+                    out,
+                    rx,
+                    bt_name.as_deref(),
+                    gateway,
+                    btpair::Timings::real(),
+                )
+                .await
+            }
+        };
+        // Everything said to the phone is on its way before anything else is.
+        let _ = sender.await;
+        if let Some(p) = lock(&self.0.phones).get_mut(&id) {
+            p.bt = None;
+            p.pairing = false;
+            if let Ok(d) = &done {
+                p.bt_device = Some(d.device.clone());
+                p.bluez = None;
+            }
+        }
+        let report = match done {
+            Ok(d) => {
+                eprintln!("[luchd] calls: Bluetooth is paired and the hands-free link is up");
+                let check = self.check(&id).await;
+                json!({"ok": check["ok"], "paired": true, "was_bonded": d.was_bonded, "reason": "",
+                       "detail": check["reason"], "check": check})
+            }
+            Err(f) => {
+                eprintln!("[luchd] calls: Bluetooth pairing failed ({})", f.reason);
+                let report = json!({"ok": false, "reason": f.detail, "steps": []});
+                self.say("dialog-warning", &check::title(&report), "", &[])
+                    .await;
+                json!({"ok": false, "paired": false, "was_bonded": false, "reason": f.reason,
+                       "detail": f.detail, "check": Value::Null})
+            }
+        };
+        self.phones_changed().await;
+        self.changed().await;
+        Ok(report.to_string())
+    }
+
+    /// The phone's answer to `calls_bt` `check`.
+    async fn phone_bt(&self, id: &str) -> Result<CallsBt, String> {
+        let mut rx = {
+            let mut phones = lock(&self.0.phones);
+            let p = phones.get_mut(id).ok_or("the phone is gone")?;
+            if !p.connected {
+                return Err("the phone is not connected now".into());
+            }
+            if p.bt.is_some() {
+                return Err("a pairing with this phone runs now".into());
+            }
+            let (tx, rx) = mpsc::channel(8);
+            p.bt = Some(tx);
+            rx
+        };
+        let sent = self.cmd(id, CallsBt::check().to_value(), Wait::Sent).await;
+        let answer = tokio::time::timeout(CHECK, async {
+            while let Some(v) = rx.recv().await {
+                let m = CallsBt::read(&v);
+                if matches!(m.state.as_deref(), Some("connected" | "bonded" | "failed")) {
+                    return Some(m);
+                }
+            }
+            None
+        })
+        .await;
+        if let Some(p) = lock(&self.0.phones).get_mut(id) {
+            p.bt = None;
+        }
+        sent?;
+        answer
+            .ok()
+            .flatten()
+            .ok_or_else(|| "the phone did not say how its Bluetooth stands".to_string())
+    }
+
+    /// `pw-dump`'s JSON.
+    async fn pw_dump(&self) -> Result<Value, String> {
+        if let Some(fake) = lock(&self.0.pw_dump).clone() {
+            return fake;
+        }
+        let run = tokio::process::Command::new("pw-dump")
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output();
+        match tokio::time::timeout(Duration::from_secs(5), run).await {
+            Err(_) => Err("pw-dump did not answer".into()),
+            Ok(Err(e)) => Err(format!("pw-dump: {}", e.kind())),
+            Ok(Ok(o)) if !o.status.success() => Err("pw-dump failed".into()),
+            Ok(Ok(o)) => {
+                serde_json::from_slice(&o.stdout).map_err(|_| "pw-dump's answer is not JSON".into())
+            }
+        }
+    }
+
+    /// The voice check of phone `id` (check.rs): kept for `Phones`, and said in a notification.
+    async fn check(&self, id: &str) -> Value {
+        let (bt_name, known) = lock(&self.0.phones)
+            .get(id)
+            .map(|p| (p.caps.bt_name.clone(), p.bt_device.clone()))
+            .unwrap_or_default();
+        let system = lock(&self.0.system).clone();
+        let device = match &system {
+            None => Err("this computer has no system bus to ask BlueZ on"),
+            Some(s) => Ok(match known {
+                Some(path) => btpair::device(s, Some(&path), None).await,
+                None => btpair::device(s, None, bt_name.as_deref()).await,
+            }),
+        };
+        let address = match &device {
+            Ok(Some(d)) => d.address.clone(),
+            _ => String::new(),
+        };
+        // The gateway's name is the device's, where the phone did not tell its own.
+        let named = bt_name.or_else(|| match &device {
+            Ok(Some(d)) if !d.alias.is_empty() => Some(d.alias.clone()),
+            _ => None,
+        });
+        let (_, hands) = self.hands().await;
+        let dump = self.pw_dump().await;
+        let said = self.phone_bt(id).await;
+        let steps = [
+            check::bluetooth(device.as_ref().map(Option::as_ref).map_err(|e| *e)),
+            check::telephony(&hands, named.as_deref()),
+            check::pipewire(dump.as_ref().map_err(String::as_str), &address),
+            check::phone(said.as_ref().map_err(String::as_str)),
+            check::audio(),
+        ];
+        let report = check::report(&steps);
+        eprintln!(
+            "[luchd] calls: the voice check: {}",
+            steps
+                .iter()
+                .map(|s| format!("{} {}", s.step, s.status))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        if let Some(p) = lock(&self.0.phones).get_mut(id) {
+            p.check = Some(report.clone());
+        }
+        let icon = if report["ok"] == true {
+            "call-start"
+        } else {
+            "dialog-warning"
+        };
+        self.say(icon, &check::title(&report), "", &[]).await;
+        self.phones_changed().await;
+        report
+    }
+
+    /// Checks whether a call of `phone` would have its voice here, without a call: a JSON report (check.rs).
+    pub async fn test_voice(&self, phone: &str) -> Result<String, String> {
+        let id = self.phone(phone, "", |_| false)?;
+        let caps = self.caps(&id)?;
+        if caps.mode() != proto::VOICE {
+            return Err(format!("{NOT_VOICE}: luchctl call setup voice"));
+        }
+        Ok(self.check(&id).await.to_string())
+    }
+
     // ---------- what D-Bus tells ----------
+
+    async fn phones_changed(&self) {
+        let Some(conn) = lock(&self.0.dbus).clone() else {
+            return;
+        };
+        let json = self.phones_json().await;
+        if let Ok(e) = SignalEmitter::new(&conn, PATH) {
+            let _ = Api::phones_changed(&e, &json).await;
+        }
+    }
 
     async fn changed(&self) {
         let Some(conn) = lock(&self.0.dbus).clone() else {
@@ -673,9 +1252,19 @@ impl Hub {
                 let over_luch = p.voice.as_ref().is_some_and(|(v, _)| v == &c.id);
                 let (way, mut detail) =
                     plan::voice(&hands, p.caps.bt_name.as_deref(), c, over_luch);
-                if let (true, Some((_, why))) = (way == "phone", &p.bluez) {
-                    detail = format!("control only: {why}");
-                }
+                let (way, detail) = if p.caps.mode() != proto::VOICE {
+                    ("phone", SHOWN_ONLY.to_string())
+                } else {
+                    if let (true, Some((_, why))) = (way == "phone", &p.bluez) {
+                        detail = format!("control only: {why}");
+                    }
+                    if way == "phone" {
+                        detail = format!(
+                            "{detail}; to hear it here, pair over Bluetooth: luchctl call pair"
+                        );
+                    }
+                    (way, detail)
+                };
                 let mut row = json!({
                     "phone": id, "phone_name": p.name, "id": c.id, "state": c.state, "muted": p.muted,
                     "voice": way, "voice_detail": detail,
@@ -706,7 +1295,10 @@ impl Hub {
             .iter()
             .map(|(id, p)| {
                 let bt = p.caps.bt_name.as_deref();
+                let mode = p.caps.mode();
                 let (hfp, detail) = match (plan::gateway(&hands, bt), &p.bluez) {
+                    _ if mode == proto::OFF => (false, OFF_HERE.to_string()),
+                    _ if mode == proto::NOTIFY => (false, SHOWN_ONLY.to_string()),
                     (Some(_), _) => (
                         true,
                         format!(
@@ -714,17 +1306,18 @@ impl Hub {
                             hands.service.unwrap_or("?")
                         ),
                     ),
-                    (None, Some((_, why))) => (false, format!("control only: {why}")),
+                    (None, Some((_, why))) => (false, format!("control only: {why}; {PAIR_HINT}")),
                     (None, None) => (
                         false,
                         match plan::dial(&hands, bt) {
-                            Step::Luch(why) => why,
+                            Step::Luch(why) => format!("{why}; {PAIR_HINT}"),
                             _ => String::new(),
                         },
                     ),
                 };
                 json!({
-                    "id": id, "name": p.name, "connected": p.connected, "can": p.caps.can,
+                    "id": id, "name": p.name, "connected": p.connected, "mode": mode, "can": p.caps.can,
+                    "pairing": p.pairing, "hfp_check": p.check.clone().unwrap_or(Value::Null),
                     "voice": p.caps.voice.clone().unwrap_or_default(),
                     "voice_over_luch": over_luch && p.caps.voice_luch(),
                     "bt_name": bt.unwrap_or(""), "hfp": hfp,
@@ -778,8 +1371,7 @@ impl Hub {
         }
         one(
             phones.keys().collect(),
-            "no phone has calls on for this computer (switch it on in Luch on the phone: Settings, Calls on \
-             computers)",
+            "no paired phone that tells of its calls is in reach",
         )
     }
 
@@ -854,7 +1446,11 @@ impl Hub {
 
     /// The hands-free service's state for an action on phone `id`; where the phone has no gateway there, BlueZ is
     /// asked once (per `BLUEZ_AGAIN`) to connect the hands-free link of the paired device of the phone's name.
+    /// Outside `voice` nothing of Bluetooth is looked at or touched.
     async fn hands_for(&self, id: &str, caps: &WelcomeCalls) -> (Option<Telephony>, Hands) {
+        if caps.mode() != proto::VOICE {
+            return (None, Hands::default());
+        }
         let (t, mut hands) = self.hands().await;
         let (Some(tel), Some(bt)) = (&t, caps.bt_name.as_deref()) else {
             return (t, hands);
@@ -900,6 +1496,11 @@ impl Hub {
         if !c.ringing() {
             return Err("that call is not ringing".into());
         }
+        if caps.mode() != proto::VOICE {
+            return Err(format!(
+                "{NOT_VOICE}: to take them here, luchctl call setup voice"
+            ));
+        }
         let (t, hands) = self.hands_for(&id, &caps).await;
         if let (Some(t), Step::HfCall(path)) =
             (&t, plan::on_call(&hands, caps.bt_name.as_deref(), &c))
@@ -929,12 +1530,23 @@ impl Hub {
                 );
             }
         }
+        // Control only is never left at that: the voice is on the phone, and pairing is offered.
+        let on_luch = lock(&self.0.phones)
+            .get(&id)
+            .is_some_and(|p| p.voice.is_some());
+        if !on_luch {
+            let hub = self.clone();
+            tokio::spawn(async move { hub.offer_pair(&id, true).await });
+        }
         Ok(())
     }
 
     /// Ends hands-free call of `c`, for a phone that does not end calls for a computer over Luch (a permission
     /// is missing on it) but is on this computer's hands-free link.
     async fn hf_hangup(&self, caps: &WelcomeCalls, c: &Call) -> Option<Result<(), String>> {
+        if caps.mode() != proto::VOICE {
+            return None;
+        }
         let (t, hands) = self.hands().await;
         match (t, plan::on_call(&hands, caps.bt_name.as_deref(), c)) {
             (Some(t), Step::HfCall(path)) => Some(t.hangup(&path).await),
@@ -966,7 +1578,7 @@ impl Hub {
             let done = self.luch(&id, &caps, CallCmd::hangup(None)).await;
             // A phone that cannot over Luch, or a call dialled over the hands-free link that the phone has not
             // told of yet: the link ends them.
-            if done.is_err() {
+            if done.is_err() && caps.mode() == proto::VOICE {
                 let (t, hands) = self.hands().await;
                 if let (Some(t), Some(g)) = (t, plan::gateway(&hands, caps.bt_name.as_deref())) {
                     return t.hangup_all(&g.path).await;
@@ -1010,7 +1622,7 @@ impl Hub {
         let talking = |c: &Call| c.state == proto::ACTIVE;
         let id = self.phone(phone, call, talking)?;
         let (c, caps) = self.call(&id, call, talking, "no call is active")?;
-        let (t, hands) = self.hands().await;
+        let (t, hands) = self.hands_for(&id, &caps).await;
         match plan::tones(&hands, caps.bt_name.as_deref(), caps.can("tones"), &c)? {
             Step::HfGateway(g) => match t {
                 Some(t) => t.tones(&g, &tones).await,
@@ -1137,11 +1749,19 @@ impl Hub {
 
 /// How a subscription's connection ended.
 enum Lost {
-    /// The phone has calls off for this computer, or the pairing is gone: no more tries.
+    /// The receiver says nothing of calls to this computer (no phone, or the pairing is gone): no more tries.
     Off,
+    /// The phone has calls off for this computer: it stays listed, without a connection.
+    Idle,
     /// Lost; true when it had been up.
     Was(bool),
 }
+
+const OFF_HERE: &str = "calls are off for this computer on the phone: luchctl call setup";
+const SHOWN_ONLY: &str =
+    "shown only: this computer shows this phone's calls and takes none (luchctl call setup voice)";
+const NOT_VOICE: &str = "this computer does not take this phone's calls";
+const PAIR_HINT: &str = "to hear calls here, pair over Bluetooth: luchctl call pair";
 
 /// A call's notification.
 #[derive(Debug, PartialEq)]
@@ -1167,7 +1787,7 @@ pub fn who(c: &Call) -> String {
 
 /// The notification for call `c` of the phone named `phone`: one with Answer and Decline while it rings, one that
 /// stays when it was missed, none otherwise. The one place a number and a name are put on the screen.
-pub fn note(phone: &str, c: &Call) -> Option<Note> {
+pub fn note(phone: &str, c: &Call, caps: &WelcomeCalls) -> Option<Note> {
     let phone = match luch_proto::show::short(phone) {
         p if p.is_empty() => "the phone".to_string(),
         p => p,
@@ -1186,7 +1806,12 @@ pub fn note(phone: &str, c: &Call) -> Option<Note> {
         Some(Note {
             summary: format!("Incoming call: {}", who(c)),
             body,
-            actions: vec!["answer", "Answer", "decline", "Decline"],
+            actions: match (caps.mode(), caps.can("decline")) {
+                (proto::VOICE, _) => vec!["answer", "Answer", "decline", "Decline"],
+                // Shown only: nothing is answered here.
+                (_, true) => vec!["decline", "Decline"],
+                _ => Vec::new(),
+            },
             ringing: true,
         })
     } else if c.missed() {
@@ -1216,9 +1841,26 @@ impl Api {
         self.0.calls_json().await
     }
 
-    /// The phones that have calls on for this computer, a JSON array.
+    /// The phones that tell this computer of calls, a JSON array; `mode` is `voice`, `notify` or `off`.
     async fn phones(&self) -> String {
         self.0.phones_json().await
+    }
+
+    /// Asks the phone for the setting `mode` (`voice`, `notify`, `off`) for this computer. The phone's person is
+    /// asked there when it is more than it has (up to a minute). Gives the setting as it is afterwards.
+    async fn setup(&self, phone: String, mode: String) -> fdo::Result<String> {
+        failed(self.0.setup(&phone, &mode).await)
+    }
+
+    /// Pairs this computer's Bluetooth with the phone's over Luch and connects hands-free, then runs the voice
+    /// check (up to two and a half minutes). A JSON report.
+    async fn pair_bluetooth(&self, phone: String) -> fdo::Result<String> {
+        failed(self.0.pair_bluetooth(&phone).await)
+    }
+
+    /// Checks, without a call, whether the phone's calls would have their voice here. A JSON report.
+    async fn test_voice(&self, phone: String) -> fdo::Result<String> {
+        failed(self.0.test_voice(&phone).await)
     }
 
     /// Asks every paired receiver again whether it is a phone with calls on for this computer.
@@ -1284,4 +1926,9 @@ impl Api {
     /// The calls changed: `calls` is what `Calls` would say now.
     #[zbus(signal)]
     async fn calls_changed(e: &SignalEmitter<'_>, calls: &str) -> zbus::Result<()>;
+
+    /// A phone came or went, or its setting, its pairing or its voice check changed: `phones` is what `Phones`
+    /// would say now.
+    #[zbus(signal)]
+    async fn phones_changed(e: &SignalEmitter<'_>, phones: &str) -> zbus::Result<()>;
 }

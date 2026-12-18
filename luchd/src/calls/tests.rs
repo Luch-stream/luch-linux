@@ -237,7 +237,7 @@ async fn every_example_of_calls_is_told_as_it_is() {
                 .into_iter()
                 .find(|c| row["id"] == c.id.as_str())
                 .unwrap();
-            let n = note("Pixel 8", &call);
+            let n = note("Pixel 8", &call, &WelcomeCalls::default());
             assert_eq!(
                 n.as_ref()
                     .map(|n| (n.summary.as_str(), n.body.as_str(), n.ringing)),
@@ -465,7 +465,8 @@ async fn without_the_gateway_bluez_is_asked_once_then_it_is_control_only() {
     assert_eq!(told[0]["voice"], "phone");
     assert_eq!(
         told[0]["voice_detail"],
-        "control only: the Bluetooth hands-free link was connected, but no telephony gateway came of it"
+        "control only: the Bluetooth hands-free link was connected, but no telephony gateway came of it; to hear \
+         it here, pair over Bluetooth: luchctl call pair"
     );
     // Not asked again for the next command.
     hub.dial("", "+15550123").await.unwrap();
@@ -591,7 +592,7 @@ fn a_notification_shows_names_as_plain_text() {
         line: Some("<i>SIM</i>".into()),
         ..Default::default()
     };
-    let n = note("<u>Phone</u>", &c).unwrap();
+    let n = note("<u>Phone</u>", &c, &WelcomeCalls::default()).unwrap();
     assert_eq!(n.summary, "Incoming call: <b>Tom</b> & Jerry");
     assert_eq!(
         n.body,
@@ -674,4 +675,595 @@ async fn the_voice_runs_over_luch_when_it_is_switched_on_and_the_phone_can() {
         Err("This phone cannot hand a call's voice to Luch.".into())
     );
     assert!(lock(&hub.0.phones)[PHONE].voice.is_none());
+}
+
+// ---------- the three settings, Bluetooth paired over Luch, the voice check ----------
+
+/// A fake phone that takes every connection luchd makes, one after another: each is welcomed with what `welcome`
+/// holds then. `conns`: how many came.
+struct Phone2 {
+    welcome: Arc<Mutex<Value>>,
+    push: mpsc::Sender<Value>,
+    got: mpsc::Receiver<Value>,
+    conns: Arc<AtomicU32>,
+}
+
+impl Phone2 {
+    async fn next(&mut self) -> Value {
+        tokio::time::timeout(Duration::from_secs(5), self.got.recv())
+            .await
+            .expect("luchd sent nothing")
+            .expect("the phone is gone")
+    }
+
+    async fn quiet(&mut self) -> bool {
+        tokio::time::timeout(Duration::from_millis(300), self.got.recv())
+            .await
+            .is_err()
+    }
+
+    async fn push(&self, example_path: &str) {
+        self.push.send(example(example_path)).await.unwrap();
+    }
+}
+
+/// The phone and a hub that knows where it is but has not been told of it yet (`hub.offer(PHONE)` does).
+async fn phone_for_setup(welcome: Value) -> (Hub, Phone2) {
+    let tv = Tv::new();
+    let welcome = Arc::new(Mutex::new(welcome));
+    let (push, pushes) = mpsc::channel::<Value>(16);
+    let pushes = Arc::new(tokio::sync::Mutex::new(pushes));
+    let (got_tx, got) = mpsc::channel::<Value>(32);
+    let conns = Arc::new(AtomicU32::new(0));
+    let (w, n) = (welcome.clone(), conns.clone());
+    let addr = tv
+        .serve_each(move |h, mut rd, mut wr, _| {
+            let (w, n, pushes, got_tx) = (w.clone(), n.clone(), pushes.clone(), got_tx.clone());
+            async move {
+                assert_eq!(h["want"], json!(["calls"]));
+                n.fetch_add(1, Ordering::Relaxed);
+                let welcome = lock(&w).clone();
+                crate::send(&mut wr, &welcome).await.unwrap();
+                // One connection at a time has the test's pushes.
+                let mut pushes = pushes.lock().await;
+                let (ltx, mut lines) = mpsc::channel::<Value>(16);
+                let reader = tokio::spawn(async move {
+                    while let Ok(Some(v)) = crate::read_msg(&mut rd).await {
+                        if ltx.send(v).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+                loop {
+                    tokio::select! {
+                        Some(v) = pushes.recv() => {
+                            if crate::send(&mut wr, &v).await.is_err() {
+                                break;
+                            }
+                        }
+                        line = lines.recv() => match line {
+                            // luchd closed: the next connection may come.
+                            None => break,
+                            Some(v) if v["t"] == "bye" => break,
+                            Some(v) if v["t"] == "ping" => {}
+                            Some(v) => {
+                                let _ = got_tx.send(v).await;
+                            }
+                        },
+                    }
+                }
+                reader.abort();
+            }
+        })
+        .await;
+    let dir = std::env::temp_dir().join(format!("luch-calls-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let me = pair::Identity::load(&dir).unwrap();
+    let hub = Hub::new(Some(Arc::new(me)), "sender-1", "Linux Laptop", None);
+    lock(&hub.0.targets).insert(
+        PHONE.into(),
+        Target {
+            name: "Pixel 8".into(),
+            addr,
+            ifname: None,
+            pin: tv.fp,
+        },
+    );
+    (
+        hub,
+        Phone2 {
+            welcome,
+            push,
+            got,
+            conns,
+        },
+    )
+}
+
+async fn phones(hub: &Hub) -> Vec<Value> {
+    serde_json::from_str(&hub.phones_json().await).unwrap()
+}
+
+/// Waits (5 s at most) until `Phones` says what `ok` wants of the phone.
+async fn phone_when(hub: &Hub, ok: impl Fn(&Value) -> bool) -> Value {
+    for _ in 0..500 {
+        if let Some(p) = phones(hub).await.into_iter().find(|p| ok(p)) {
+            return p;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("Phones never said it: {}", hub.phones_json().await);
+}
+
+/// A fake notification service on a bus of its own, luchd's side of it set in the hub: (what was shown, the
+/// service's end, the task of the buttons).
+async fn with_notes(
+    hub: &Hub,
+) -> (
+    Arc<Mutex<Vec<String>>>,
+    Connection,
+    tokio::task::JoinHandle<()>,
+) {
+    let (client, server) = p2p().await;
+    let shown = Arc::new(Mutex::new(Vec::new()));
+    server
+        .object_server()
+        .at(
+            "/org/freedesktop/Notifications",
+            Notes(shown.clone(), AtomicU32::new(0)),
+        )
+        .await
+        .unwrap();
+    *lock(&hub.0.dbus) = Some(client.clone());
+    let buttons = tokio::spawn(hub.clone().buttons(client));
+    // The buttons' subscription is made before anything is pressed.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    (shown, server, buttons)
+}
+
+async fn shown_when(
+    shown: &Arc<Mutex<Vec<String>>>,
+    ok: impl Fn(&[String]) -> bool,
+) -> Vec<String> {
+    for _ in 0..500 {
+        let now = lock(shown).clone();
+        if ok(&now) {
+            return now;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("only {:?} was shown", lock(shown));
+}
+
+async fn press(server: &Connection, nid: u32, action: &str) {
+    server
+        .emit_signal(
+            None::<()>,
+            "/org/freedesktop/Notifications",
+            "org.freedesktop.Notifications",
+            "ActionInvoked",
+            &(nid, action),
+        )
+        .await
+        .unwrap();
+}
+
+/// A phone with calls off for this computer is listed as `off` and holds no connection; a setup makes one, asks,
+/// follows the phone's `asking` to `set` or `refused`, and keeps or drops the connection by the setting; the
+/// phone's own `set` changes it; the ask port's word has the phone connected to anew.
+#[tokio::test]
+async fn the_three_settings_are_asked_for_followed_and_kept() {
+    let (hub, mut phone) = phone_for_setup(example("welcome/android-phone-calls-off.json")).await;
+    hub.offer(PHONE);
+    let p = phone_when(&hub, |p| p["mode"] == "off" && p["name"] == "Pixel 8").await;
+    assert_eq!(
+        (p["connected"].as_bool(), p["hfp"].as_bool()),
+        (Some(false), Some(false))
+    );
+    assert_eq!(
+        p["hfp_detail"],
+        "calls are off for this computer on the phone: luchctl call setup"
+    );
+    assert_eq!(p["can"], json!([]));
+    assert!(phone.quiet().await);
+    assert_eq!(phone.conns.load(Ordering::Relaxed), 1);
+    // Nothing is done with its calls meanwhile, and no connection is made for trying.
+    assert_eq!(
+        hub.dial("", "+15550123").await,
+        Err("the phone is not connected now".into())
+    );
+    assert_eq!(
+        hub.setup("", "loud").await,
+        Err("the setting is one of voice, notify and off".into())
+    );
+    assert_eq!(phone.conns.load(Ordering::Relaxed), 1);
+
+    // The setup: a connection for it, the phone's person asked, then yes.
+    let asking = {
+        let hub = hub.clone();
+        tokio::spawn(async move { hub.setup("", "voice").await })
+    };
+    assert_eq!(phone.next().await, example("calls_setup/want-voice.json"));
+    assert_eq!(phone.conns.load(Ordering::Relaxed), 2);
+    phone.push("calls_setup/asking.json").await;
+    // Longer than a phone that asks nobody may take: `asking` gave the person their time.
+    tokio::time::sleep(SETUP_FIRST + Duration::from_millis(300)).await;
+    *lock(&phone.welcome) = welcome();
+    phone.push("calls_setup/set-voice.json").await;
+    assert_eq!(asking.await.unwrap(), Ok("voice".into()));
+    let p = phone_when(&hub, |p| p["mode"] == "voice").await;
+    assert_eq!(
+        (p["connected"].as_bool(), p["bt_name"].as_str()),
+        (Some(true), Some("Pixel 8"))
+    );
+    assert_eq!(
+        p["can"],
+        json!(["answer", "decline", "hangup", "dial", "mute"])
+    );
+
+    // The phone's person changes it there: the phone says so by itself.
+    phone.push("calls_setup/set-notify.json").await;
+    let p = phone_when(&hub, |p| p["mode"] == "notify").await;
+    assert_eq!(
+        (p["connected"].as_bool(), p["bt_name"].as_str()),
+        (Some(true), Some(""))
+    );
+    assert_eq!(p["can"], json!(["decline"]));
+    assert!(p["hfp_detail"].as_str().unwrap().starts_with("shown only"));
+
+    // Less is given at once; with `off` the connection is let go.
+    let off = {
+        let hub = hub.clone();
+        tokio::spawn(async move { hub.setup("", "off").await })
+    };
+    assert_eq!(phone.next().await, example("calls_setup/want-off.json"));
+    *lock(&phone.welcome) = example("welcome/android-phone-calls-off.json");
+    phone.push("calls_setup/set-off.json").await;
+    assert_eq!(off.await.unwrap(), Ok("off".into()));
+    phone_when(&hub, |p| p["mode"] == "off" && p["connected"] == false).await;
+    assert_eq!(phone.conns.load(Ordering::Relaxed), 2);
+
+    // A no on the phone: said in words, and the connection made for asking is let go again.
+    let refused = {
+        let hub = hub.clone();
+        tokio::spawn(async move { hub.setup("Pixel 8", "notify").await })
+    };
+    assert_eq!(phone.next().await, example("calls_setup/want-notify.json"));
+    phone.push("calls_setup/refused.json").await;
+    assert_eq!(
+        refused.await.unwrap(),
+        Err("the phone's person said no".into())
+    );
+    phone_when(&hub, |p| p["mode"] == "off" && p["connected"] == false).await;
+    assert_eq!(phone.conns.load(Ordering::Relaxed), 3);
+
+    // The phone's person switches it on there, and the phone says so on the ask port (asks.rs): luchd connects and
+    // hears the setting in the welcome.
+    *lock(&phone.welcome) = example("welcome/android-phone-calls-notify.json");
+    hub.wake(PHONE);
+    phone_when(&hub, |p| p["mode"] == "notify" && p["connected"] == true).await;
+    assert_eq!(phone.conns.load(Ordering::Relaxed), 4);
+    assert!(phone.quiet().await);
+}
+
+/// In `notify` a call is a card with Decline and no Answer; nothing is answered here, no Bluetooth is looked at or
+/// touched, and the voice over Luch is never tried.
+#[tokio::test]
+async fn in_notify_a_call_is_shown_with_decline_only_and_bluetooth_is_left_alone() {
+    let (hub, mut phone) =
+        phone_for_setup(example("welcome/android-phone-calls-notify.json")).await;
+    let (shown, notes, buttons) = with_notes(&hub).await;
+    hub.0.voice_on.store(true, Ordering::Relaxed);
+    // A hands-free gateway and a BlueZ are there, and are not this phone's business.
+    let (client, server) = p2p().await;
+    let hf = telephony::tests::fake_pipewire(&server, None, "incoming", "+15550100").await;
+    *lock(&hub.0.telephony) = Some(Telephony::on(client, telephony::Kind::PipeWire));
+    let (system, bluez_server) = p2p().await;
+    let bt = btpair::tests::fake(&bluez_server, true, true).await;
+    *lock(&hub.0.system) = Some(system);
+    hub.offer(PHONE);
+    phone_when(&hub, |p| p["mode"] == "notify" && p["connected"] == true).await;
+    phone.push("calls/ringing.json").await;
+    let told = calls_when(&hub, |r| r.len() == 1).await;
+    assert_eq!(told[0]["voice"], "phone");
+    assert!(told[0]["voice_detail"]
+        .as_str()
+        .unwrap()
+        .starts_with("shown only"));
+    let cards = shown_when(&shown, |s| !s.is_empty()).await;
+    assert_eq!(
+        cards,
+        ["1 Incoming call: Alice Example | +15550100 · SIM 1 · on Pixel 8 | [\"decline\", \"Decline\"] | \
+          [\"category\", \"urgency\"]"]
+    );
+    assert_eq!(
+        hub.answer("", "").await,
+        Err("this computer does not take this phone's calls: to take them here, luchctl call setup voice".into())
+    );
+    // A press on the card answers nothing; Decline declines, over Luch.
+    press(&notes, 1, "default").await;
+    assert!(phone.quiet().await);
+    press(&notes, 1, "decline").await;
+    assert_eq!(phone.next().await, example("call_cmd/decline.json"));
+    assert!(hub.dial("", "+15550123").await.is_err());
+    assert!(hub
+        .pair_bluetooth("")
+        .await
+        .unwrap_err()
+        .contains("luchctl call setup voice"));
+    assert!(hub
+        .test_voice("")
+        .await
+        .unwrap_err()
+        .contains("luchctl call setup voice"));
+    assert!(phone.quiet().await);
+    assert!(hf.lock().unwrap().is_empty(), "{:?}", hf.lock().unwrap());
+    assert!(bt.lock().unwrap().asked.is_empty());
+    // No pairing was offered either.
+    assert_eq!(lock(&shown).len(), 1);
+    buttons.abort();
+}
+
+/// In `voice` without the hands-free link, "control only" is not left at that: pairing is offered once when the
+/// phone is subscribed to, again after a call answered that way, and Pair on the notification starts it. The phone
+/// asking with a bare `do: pair` starts it too.
+#[tokio::test]
+async fn without_the_link_pairing_is_offered_and_the_button_or_the_phone_starts_it() {
+    let (hub, mut phone) = phone_for_setup(welcome()).await;
+    let (shown, notes, buttons) = with_notes(&hub).await;
+    hub.offer(PHONE);
+    phone_when(&hub, |p| p["mode"] == "voice" && p["connected"] == true).await;
+    const OFFER: &str = "Calls from Pixel 8: the voice stays on the phone | Pair over Bluetooth? | [\"pair\", \"Pair\"] | []";
+    assert_eq!(
+        shown_when(&shown, |s| !s.is_empty()).await,
+        [format!("1 {OFFER}")]
+    );
+    let p = phone_when(&hub, |p| p["mode"] == "voice").await;
+    assert!(p["hfp_detail"]
+        .as_str()
+        .unwrap()
+        .ends_with("to hear calls here, pair over Bluetooth: luchctl call pair"));
+    // Not offered again by itself.
+    hub.offer_pair(PHONE, false).await;
+    assert_eq!(lock(&shown).len(), 1);
+    // A call answered with the voice left on the phone: offered again, beside the call's own card.
+    phone.push("calls/ringing.json").await;
+    calls_when(&hub, |r| r.len() == 1).await;
+    shown_when(&shown, |s| s.len() == 2).await;
+    hub.answer("", "").await.unwrap();
+    assert_eq!(phone.next().await, example("call_cmd/answer.json"));
+    let all = shown_when(&shown, |s| s.len() == 3).await;
+    assert_eq!(all[2], format!("3 {OFFER}"));
+    // Pair: this computer has no Bluetooth in this test, which is what the phone is told and the person shown.
+    press(&notes, 3, "pair").await;
+    let failed = phone.next().await;
+    luch_proto::schema::assert_valid("calls_bt", &failed);
+    assert_eq!(
+        (failed["state"].as_str(), failed["reason"].as_str()),
+        (Some("failed"), Some("no_bluetooth"))
+    );
+    let all = shown_when(&shown, |s| s.len() == 4).await;
+    assert!(
+        all[3].starts_with(
+            "4 Calls on this computer: voice does not work yet: this computer has no system bus"
+        ),
+        "{}",
+        all[3]
+    );
+    // The phone asks this computer to begin: the same.
+    phone.push("calls_bt/pair-please.json").await;
+    assert_eq!(phone.next().await["reason"], "no_bluetooth");
+    phone_when(&hub, |p| p["pairing"] == false).await;
+    buttons.abort();
+}
+
+/// The whole of it against a fake BlueZ, a fake telephony service and the fake phone: the adapter is told to the
+/// phone as the protocol's example, the phone's passkey is confirmed, both ends say `bonded` and `connected`, the
+/// voice check runs and passes, and `Phones` and a notification say so. The passkey is in no log line.
+#[tokio::test]
+async fn bluetooth_is_paired_over_luch_and_the_voice_check_passes() {
+    let (hub, mut phone) = phone_for_setup(welcome()).await;
+    let (shown, _notes, buttons) = with_notes(&hub).await;
+    let (system, bluez) = p2p().await;
+    let bt = btpair::tests::fake(&bluez, true, false).await;
+    *lock(&hub.0.system) = Some(system);
+    let (client, server) = p2p().await;
+    telephony::tests::fake_pipewire(&server, Some("Pixel 8"), "incoming", "+15550100").await;
+    *lock(&hub.0.telephony) = Some(Telephony::on(client, telephony::Kind::PipeWire));
+    *lock(&hub.0.pw_dump) = Some(Ok(check::tests::good_dump()));
+    hub.offer(PHONE);
+    phone_when(&hub, |p| p["connected"] == true).await;
+    // The phone's gateway is there (another computer's pairing, say): nothing is offered.
+    let pairing = {
+        let hub = hub.clone();
+        tokio::spawn(async move { hub.pair_bluetooth("").await })
+    };
+    assert_eq!(phone.next().await, example("calls_bt/pair.json"));
+    assert_eq!(
+        phone_when(&hub, |p| p["pairing"] == true).await["mode"],
+        "voice"
+    );
+    assert_eq!(
+        hub.pair_bluetooth("").await,
+        Err("a pairing with this phone runs already".into())
+    );
+    phone.push("calls_bt/pairing.json").await;
+    phone.push("calls_bt/confirm.json").await;
+    assert!(btpair::tests::ask_agent(&bluez, btpair::tests::DEVICE, 123456).await);
+    bt.lock().unwrap().paired = true;
+    assert_eq!(phone.next().await, example("calls_bt/bonded.json"));
+    assert_eq!(phone.next().await, example("calls_bt/connected.json"));
+    // The check at the end asks the phone how it stands.
+    assert_eq!(phone.next().await, example("calls_bt/check.json"));
+    phone.push("calls_bt/connected.json").await;
+    let report: Value = serde_json::from_str(&pairing.await.unwrap().unwrap()).unwrap();
+    assert_eq!(
+        (
+            report["ok"].as_bool(),
+            report["paired"].as_bool(),
+            report["was_bonded"].as_bool()
+        ),
+        (Some(true), Some(true), Some(false)),
+        "{report}"
+    );
+    let steps: Vec<(&str, &str)> = report["check"]["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| (s["step"].as_str().unwrap(), s["status"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            ("bluetooth", "pass"),
+            ("telephony", "pass"),
+            ("pipewire", "pass"),
+            ("phone", "pass"),
+            ("audio", "skipped")
+        ]
+    );
+    let p = phone_when(&hub, |p| p["pairing"] == false).await;
+    assert_eq!(p["hfp_check"], report["check"]);
+    assert_eq!(p["hfp"], true);
+    {
+        let st = bt.lock().unwrap();
+        assert!(st.trusted && st.connected && !st.pairable);
+    }
+    let all = shown_when(&shown, |s| !s.is_empty()).await;
+    assert_eq!(all, ["1 Calls on this computer: voice works |  | [] | []"]);
+    let said = crate::log::said().join("\n");
+    assert!(said.contains("the voice check: bluetooth pass"), "{said}");
+    assert!(!said.contains("123456"), "{said}");
+
+    // Each way the check fails, by its step and in words; the last report is the one Phones has.
+    async fn check(hub: &Hub, phone: &mut Phone2, answer: Option<&str>) -> Value {
+        let run = {
+            let hub = hub.clone();
+            tokio::spawn(async move { hub.test_voice("").await })
+        };
+        assert_eq!(phone.next().await, example("calls_bt/check.json"));
+        if let Some(a) = answer {
+            phone.push(a).await;
+        }
+        serde_json::from_str(&run.await.unwrap().unwrap()).unwrap()
+    }
+    let failed = |r: &Value| -> Vec<String> {
+        r["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s["status"] == "fail")
+            .map(|s| s["step"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let ok = check(&hub, &mut phone, Some("calls_bt/connected.json")).await;
+    assert_eq!(ok["ok"], true);
+    // The phone does not see the link, or says nothing.
+    let r = check(&hub, &mut phone, Some("calls_bt/no-hfp.json")).await;
+    assert_eq!(
+        (r["ok"].as_bool(), failed(&r)),
+        (Some(false), vec!["phone".to_string()])
+    );
+    assert_eq!(
+        r["reason"],
+        "the phone: Paired, but the phone did not open its hands-free link."
+    );
+    let r = check(&hub, &mut phone, None).await;
+    assert_eq!(failed(&r), ["phone"]);
+    assert_eq!(
+        r["reason"],
+        "the phone did not say how its Bluetooth stands"
+    );
+    // PipeWire has the card in another profile, or cannot be asked.
+    *lock(&hub.0.pw_dump) = Some(Ok(check::tests::dump(
+        &["off", "audio-gateway"],
+        "off",
+        None,
+    )));
+    let r = check(&hub, &mut phone, Some("calls_bt/connected.json")).await;
+    assert_eq!(failed(&r), ["pipewire"]);
+    *lock(&hub.0.pw_dump) = Some(Err("pw-dump: not found".into()));
+    let r = check(&hub, &mut phone, Some("calls_bt/connected.json")).await;
+    assert_eq!(
+        r["reason"],
+        "PipeWire could not be asked (pw-dump: not found)"
+    );
+    *lock(&hub.0.pw_dump) = Some(Ok(check::tests::good_dump()));
+    // BlueZ no longer trusts the device.
+    bt.lock().unwrap().trusted = false;
+    let r = check(&hub, &mut phone, Some("calls_bt/connected.json")).await;
+    assert_eq!(failed(&r), ["bluetooth"]);
+    bt.lock().unwrap().trusted = true;
+    // The telephony service has no gateway of the phone.
+    let (client, server) = p2p().await;
+    server
+        .object_server()
+        .at("/org/pipewire/Telephony", fdo::ObjectManager)
+        .await
+        .unwrap();
+    *lock(&hub.0.telephony) = Some(Telephony::on(client, telephony::Kind::PipeWire));
+    let r = check(&hub, &mut phone, Some("calls_bt/connected.json")).await;
+    assert_eq!(failed(&r), ["telephony"]);
+    assert_eq!(
+        r["reason"],
+        "pipewire runs, but has no hands-free gateway for the phone"
+    );
+    let p = phone_when(&hub, |p| p["hfp_check"]["ok"] == false).await;
+    assert_eq!(p["hfp_check"], r);
+    let all = lock(&shown).clone();
+    assert_eq!(
+        all.last().unwrap().split(" | ").next().unwrap().split_once(' ').unwrap().1,
+        "Calls on this computer: voice does not work yet: pipewire runs, but has no hands-free gateway for the phone"
+    );
+    buttons.abort();
+}
+
+/// A passkey that is not the phone's is not confirmed: the pairing fails as `mismatch`, both ends are told, and
+/// the adapter is as it was.
+#[tokio::test]
+async fn a_pairing_whose_passkeys_differ_fails_and_says_so() {
+    let (hub, mut phone) = phone_for_setup(welcome()).await;
+    let (shown, _notes, buttons) = with_notes(&hub).await;
+    let (system, bluez) = p2p().await;
+    let bt = btpair::tests::fake(&bluez, true, false).await;
+    *lock(&hub.0.system) = Some(system);
+    hub.offer(PHONE);
+    phone_when(&hub, |p| p["connected"] == true).await;
+    let pairing = {
+        let hub = hub.clone();
+        tokio::spawn(async move { hub.pair_bluetooth("").await })
+    };
+    assert_eq!(phone.next().await, example("calls_bt/pair.json"));
+    phone.push("calls_bt/confirm.json").await;
+    assert!(!btpair::tests::ask_agent(&bluez, btpair::tests::DEVICE, 654321).await);
+    let failed = phone.next().await;
+    luch_proto::schema::assert_valid("calls_bt", &failed);
+    assert_eq!(
+        (failed["state"].as_str(), failed["reason"].as_str()),
+        (Some("failed"), Some("mismatch"))
+    );
+    let report: Value = serde_json::from_str(&pairing.await.unwrap().unwrap()).unwrap();
+    assert_eq!(
+        (
+            report["ok"].as_bool(),
+            report["paired"].as_bool(),
+            report["reason"].as_str()
+        ),
+        (Some(false), Some(false), Some("mismatch"))
+    );
+    let st = bt.lock().unwrap();
+    assert!(!st.pairable && !st.trusted && !st.connected && !st.paired);
+    drop(st);
+    let all = shown_when(&shown, |s| {
+        s.iter().any(|n| n.contains("voice does not work yet"))
+    })
+    .await;
+    assert!(
+        all.last()
+            .unwrap()
+            .contains("is not the one the phone sent"),
+        "{all:?}"
+    );
+    assert_eq!(phones(&hub).await[0]["pairing"], false);
+    buttons.abort();
 }

@@ -10504,6 +10504,9 @@ impl asks::Host for AskHost {
         })
     }
 
+    fn calls_setup(&self, phone: &str) {
+        calls::setup_told(phone);
+    }
     fn report_started(&self, tv: &str, name: &str, report: &str) {
         let (conn, st, tv, name, report) = (
             self.conn.clone(),
@@ -12670,6 +12673,36 @@ mod tests {
                     let hello = read_msg(&mut rd).await.unwrap().unwrap();
                     let fp = client.0.lock().unwrap().unwrap();
                     script(hello, rd, wr, fp).await;
+                });
+                addr
+            }
+
+            /// As `serve`, for every sender that comes: `script` runs for each.
+            pub async fn serve_each<F, Fut>(&self, script: F) -> std::net::SocketAddr
+            where
+                F: Fn(Value, Reader, Writer, pair::Fingerprint) -> Fut + Send + Sync + 'static,
+                Fut: std::future::Future<Output = ()> + Send + 'static,
+            {
+                let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = l.local_addr().unwrap();
+                let acceptor = tokio_rustls::TlsAcceptor::from(self.config.clone());
+                let client = self.client.clone();
+                let script = Arc::new(script);
+                tokio::spawn(async move {
+                    while let Ok((s, _)) = l.accept().await {
+                        let Ok(tls) = acceptor.accept(s).await else {
+                            continue;
+                        };
+                        let (rd, wr) = tokio::io::split(tls);
+                        let mut rd: Reader = BufReader::new(Box::new(rd));
+                        let wr: Writer = Box::new(wr);
+                        let Ok(Some(hello)) = read_msg(&mut rd).await else {
+                            continue;
+                        };
+                        let fp = client.0.lock().unwrap().unwrap();
+                        let script = script.clone();
+                        tokio::spawn(async move { script(hello, rd, wr, fp).await });
+                    }
                 });
                 addr
             }

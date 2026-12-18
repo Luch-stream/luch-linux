@@ -15,6 +15,7 @@ use std::{
 };
 
 use futures_util::future::BoxFuture;
+use luch_proto::calls::CallsSetup;
 use luch_proto::msg::{Message, ReportStarted, ScreenRequest};
 use luch_proto::report_files::Started;
 use luch_proto::screen_ask::{self as rule, Decision, Facts, History, Person, Setting};
@@ -44,6 +45,9 @@ pub trait Host: Send + Sync + 'static {
     fn start(&self, tv: &str, name: &str);
     /// The TV's person is reporting a problem there (PROTOCOL.md 6d): offer the person here to join `report`.
     fn report_started(&self, tv: &str, name: &str, report: &str);
+    /// A phone paired with this computer says its setting for calls here changed (PROTOCOL.md 4r): it is to be
+    /// connected to and asked.
+    fn calls_setup(&self, phone: &str);
 }
 
 // ---------- the person's setting per TV ----------
@@ -263,6 +267,17 @@ impl Asks {
             // Nothing is answered: the TV is told nothing of what this computer does with it.
             return Ok(());
         }
+        if first["t"] == CallsSetup::T {
+            // Only from the phone whose certificate is pinned under the id it names; nothing is answered, and
+            // nothing it says here is believed: the computer connects and hears the setting there.
+            let m = CallsSetup::read(&first);
+            let id = m.id.unwrap_or_default();
+            if !id.is_empty() && pair::pinned_fp(&self.dir, &id) == Some(fp) {
+                eprintln!("[luchd] a paired phone says its setting for calls here changed");
+                self.host.calls_setup(&id);
+            }
+            return Ok(());
+        }
         if first["t"] != ScreenRequest::T {
             let t = first["t"].as_str().unwrap_or("").to_string();
             crate::send(&mut wr, &json!({"t": "error", "code": "unknown", "for": t})).await?;
@@ -430,6 +445,7 @@ mod tests {
         started: Mutex<Vec<String>>,
         showing: Mutex<Vec<String>>,
         reported: Mutex<Vec<(String, String, String)>>,
+        phones: Mutex<Vec<String>>,
     }
 
     struct Dropped<'a>(&'a AtomicUsize);
@@ -467,6 +483,9 @@ mod tests {
                 .unwrap()
                 .push((tv.into(), name.into(), report.into()));
         }
+        fn calls_setup(&self, phone: &str) {
+            self.phones.lock().unwrap().push(phone.into());
+        }
     }
 
     struct Rig {
@@ -496,6 +515,7 @@ mod tests {
             started: Mutex::default(),
             showing: Mutex::default(),
             reported: Mutex::default(),
+            phones: Mutex::default(),
         });
         let asks = Asks::asking_for(
             dir.clone(),
@@ -609,6 +629,47 @@ mod tests {
         // A screen request is answered as before: the reports are not its questions.
         let mut rd = request(&r, TV).await;
         assert_eq!(answer(&mut rd).await["answer"], "asking");
+        fs::remove_dir_all(&r.dir).unwrap();
+    }
+
+    /// A phone's calls_setup (PROTOCOL.md 4r): the protocol's example with `id`, one line, nothing comes back.
+    async fn tell_setup(r: &Rig, id: &str) {
+        let mut line: Value = serde_json::from_str(include_str!(
+            "../../luch-proto/protocol/examples/calls_setup/ask-port.json"
+        ))
+        .unwrap();
+        luch_proto::schema::assert_valid("calls_setup", &line);
+        line["id"] = json!(id);
+        let (connector, _) = r.tv.connector(Some(r.sender.fp)).unwrap();
+        let s = TcpStream::connect(("127.0.0.1", r.port)).await.unwrap();
+        let name = tokio_rustls::rustls::pki_types::ServerName::try_from("luch").unwrap();
+        let mut tls = connector.connect(name, s).await.unwrap();
+        tls.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+        let mut rest = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(5), tls.read_to_end(&mut rest))
+            .await
+            .expect("the sender closes");
+        assert!(
+            rest.is_empty(),
+            "answered {:?}",
+            String::from_utf8_lossy(&rest)
+        );
+    }
+
+    /// A phone's word that its setting for calls changed is taken only from the phone pinned under the id it
+    /// names; nobody is asked anything, and nothing is answered.
+    #[tokio::test]
+    async fn a_phones_calls_setup_is_taken_only_from_the_phone_pinned_under_its_id() {
+        let r = rig(None).await;
+        tell_setup(&r, TV).await;
+        pair::pin(&r.dir, "another-phone", &r.tv.fp, "Pixel 8").unwrap();
+        tell_setup(&r, TV).await;
+        tell_setup(&r, "").await;
+        assert!(r.fake.phones.lock().unwrap().is_empty());
+        pair::pin(&r.dir, TV, &r.tv.fp, "Pixel 8").unwrap();
+        tell_setup(&r, TV).await;
+        assert_eq!(*r.fake.phones.lock().unwrap(), [TV]);
+        assert!(r.fake.asked.lock().unwrap().is_empty());
         fs::remove_dir_all(&r.dir).unwrap();
     }
 
