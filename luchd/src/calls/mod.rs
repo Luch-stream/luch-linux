@@ -1279,8 +1279,9 @@ impl Hub {
                     }
                     (way, detail)
                 };
+                let shown = plan::state(&hands, p.caps.bt_name.as_deref(), c);
                 let mut row = json!({
-                    "phone": id, "phone_name": p.name, "id": c.id, "state": c.state, "muted": p.muted,
+                    "phone": id, "phone_name": p.name, "id": c.id, "state": shown, "muted": p.muted,
                     "voice": way, "voice_detail": detail,
                 });
                 for (k, v) in [

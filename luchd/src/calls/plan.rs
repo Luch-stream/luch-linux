@@ -153,6 +153,18 @@ pub fn dial(hands: &Hands, bt_name: Option<&str>) -> Step {
 }
 
 /// Tones: the phone's own way when it has one (`can` lists `tones`), else the hands-free link, else nothing can.
+/// The state to tell of `call`: Android says `active` for a call it dials from the start (4r), the hands-free link
+/// tells it truly (`dialing`, `alerting` until the other end answers): a call the link has still going out is
+/// `dialing`.
+pub fn state<'a>(hands: &Hands, bt_name: Option<&str>, call: &'a Call) -> &'a str {
+    match hf_call(hands, bt_name, call) {
+        Some(c) if call.state == ACTIVE && matches!(c.state.as_str(), "dialing" | "alerting") => {
+            DIALING
+        }
+        _ => &call.state,
+    }
+}
+
 pub fn tones(
     hands: &Hands,
     bt_name: Option<&str>,
@@ -161,6 +173,10 @@ pub fn tones(
 ) -> Result<Step, String> {
     if can_tones {
         return Ok(Step::Luch(String::new()));
+    }
+    // The link refuses tones before the other end answers (PipeWire: InvalidState); said plainly instead.
+    if state(hands, bt_name, call) == DIALING {
+        return Err("the call is not answered yet: tones go once it is".into());
     }
     let of_call = hands
         .gateways
@@ -201,6 +217,33 @@ pub fn voice(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A call Android says is active while the link still has it going out is told as dialing, and takes no tones
+    /// until it is answered (seen with a Pixel: PipeWire refused AT+VTS before the answer).
+    #[test]
+    fn a_dialled_call_is_dialing_until_the_link_says_answered() {
+        let out = call(ACTIVE, Some("+15550100"));
+        let mut hands = Hands {
+            service: Some("pipewire"),
+            gateways: vec![Gateway {
+                path: "/ag1".into(),
+                name: None,
+                calls: vec![hf("/ag1/call1", "alerting", Some("+15550100"))],
+            }],
+        };
+        assert_eq!(state(&hands, None, &out), DIALING);
+        assert!(tones(&hands, None, false, &out)
+            .unwrap_err()
+            .contains("not answered"));
+        hands.gateways[0].calls[0].state = "active".into();
+        assert_eq!(state(&hands, None, &out), ACTIVE);
+        assert_eq!(
+            tones(&hands, None, false, &out),
+            Ok(Step::HfGateway("/ag1".into()))
+        );
+        // No link: Android's word stands.
+        assert_eq!(state(&Hands::default(), None, &out), ACTIVE);
+    }
 
     fn call(state: &str, number: Option<&str>) -> Call {
         Call {
