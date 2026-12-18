@@ -534,7 +534,14 @@ group: `{"state": "connecting", "way": "wifi-direct", "step", "say"}` (as `Mirro
   `overflow_dropped`, `plc` (frames concealed), `stretched`, `late`, `repaired` (frames played from a copy in a later
   packet), `dropped`/`repeated` (samples the clock
   regulator took out or put in), `resyncs`, `target_ms`, `jitter_ms`, `audio_ms_p50`/`audio_ms_p99` (arrival to the
-  device). [docs/audio.md](audio.md) says what each one means.
+  device). [docs/audio.md](audio.md) says what each one means. luch-recv also says how the sound's repair fares:
+  `repair` (`none`, `copies`, `code`; with `code`, `repair_window`, `repair_repairs`, `repair_wait_ms`), `frames`,
+  `frames_lost`, `bytes_per_packet`, `repaired_copy`, `repaired_code`, `code_symbols`, `code_recovered`,
+  `concealed_ms`, `stretched_ms`, `lag_ms_p50`, `lag_ms_p95`.
+- `sender.audio` — luchd's own side of the sound, in every session with sound to Luch receivers: `repair` (and with
+  `code` its `repair_window`, `repair_repairs`, `repair_wait_ms`), `frames` (sound frames sent so far) and
+  `bytes_per_packet` (the datagrams' mean size, copies or symbols included). Not sent to the receiver: `sender_stats`
+  on the wire is unchanged.
 - On a TV mirrored through Cast Streaming, `receiver` is the sender's view of it instead:
   `{"way": "cast-stream", "delay_ms", "receiver_delay_ms", "rtt_ms", "ack_lag_ms", "retransmits", "dropped",
   "video": {...}, "audio": {...}}`. `delay_ms` is the playout delay asked for, `receiver_delay_ms` the one the TV's
@@ -588,6 +595,25 @@ A format the receiver does not play falls back to the best one it does, said in 
 stream: the format of the receiver that leads (the first one with sound), when every member with sound plays it, else
 the next it has that they all play. The web receiver lists what the browser plays (Opus by WebCodecs, PCM by an
 AudioWorklet); its id is new each visit, so only `DefaultAudioFormat` reaches it.
+
+### Property `AudioRepair` (s, read-write)
+
+How the next show's sound is protected against loss (PROTOCOL.md 4, audio; [docs/audio.md](audio.md)), remembered in
+`~/.config/luch/audio-repair`. One choice for every receiver. `luchctl audio repair [word]`.
+
+| Word | Sound packets carry |
+|------|---------------------|
+| `copies` (default) | copies of earlier frames (n−2 and n−4), to a receiver whose welcome has `hw.audio_red` |
+| `code` | repair symbols of the sliding-window code over the 4 frames before, one a packet: an option for testing |
+| `code:W:R` | the same over W frames (1 to 32), R symbols a packet (1 to 4) |
+| `code:W:R:MS` | the same, and the receiver's playout is told to wait MS ms for a frame to come back (else one frame's length) |
+| `none` | the frames alone |
+
+- The code goes only to a receiver whose welcome has `hw.audio_code` for these W and R (luch-recv); any other gets
+  copies, and luchd's log says so once a session. In a group, only when every receiver of the sound decodes it.
+- `LUCH_AUDIO_REPAIR=<word>` in luchd's environment decides it over the saved choice (a test's switch).
+- Another word is refused (`InvalidArgs`). `Info` gives the choice as `audio_repair` and the receiver's `hw.audio_code`
+  as `audio_code` (null when it has none).
 
 ### `SetInputChoice(s id, s choice)` / `InputChoice(s id) → s`
 

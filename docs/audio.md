@@ -34,6 +34,25 @@ crackle. The wire format is PROTOCOL.md section 4 (Opus or raw PCM, 5 ms a packe
   - Each receiver has its own ring of what was sent to it, sealed with its key and carrying its D.
   - Raw PCM gets none: a 960-byte frame leaves no room for a copy in a 1400-byte datagram.
   - The web receiver over its websocket gets them too: a frame dropped from a full queue is played from its copy.
+- **The code, in place of the copies: an option for testing** (PROTOCOL.md 4, audio, "The code"; `luch_proto::fec`).
+  A sliding-window code: every Opus packet also carries R repair symbols, each a sum over GF(2⁸) of the W frames
+  sent before it (the datagrams as they went: header and sealed payload), flags bit6 set. The receiver solves for
+  what it misses: a frame lost alone is back with the next packet, 5 ms later; a burst once as many symbols as
+  frames lost have come.
+  - `luchctl audio repair code` turns it on for the next show (W 4, R 1); `code:W:R` names the window (1 to 32) and
+    the symbols a packet (1 to 4), `code:W:R:MS` also how long the receiver's playout waits for a frame to come
+    back (one frame's length unless told); `copies` goes back, `none` sends the frames alone. It is saved
+    (`~/.config/luch/audio-repair`, the `AudioRepair` property, docs/dbus.md). `LUCH_AUDIO_REPAIR=code:8:2` in
+    luchd's environment decides it over the saved choice.
+  - Only to a receiver whose welcome has `hw.audio_code` for these W and R: luch-recv. Its `start` then says
+    `audio.repair` (`{"mode":"code","window":4,"repairs":1}`; for copies and none too, so its stats name what was
+    said). Any other receiver (Android, the Mac, Windows, the web page) gets copies if it reads them, a `start` as it
+    always was, and luchd's log says so once: `the sound's repair code:4:1 was asked for; the receiver does not
+    decode it (no hw.audio_code in its welcome): copies instead`.
+  - In a group, only when every receiver of the sound decodes it (`repair::Mode::agree`), as the format is one all
+    play; one that joins later gets the group's, or copies in place of a code it does not decode.
+  - Each receiver has its own window of what was sent to it, as with copies. Raw PCM gets no symbol (no room), and
+    an OpusHead neither carries one nor is summed.
 - **The OpusHead's sequence number** is from the top half (bit 31 set, counting up), as PROTOCOL.md says. It used to
   take a frame's number, so every OpusHead (each video IDR, each member joining) left a gap that the receivers
   concealed as a lost frame.
@@ -114,6 +133,9 @@ AudioWorklet). It is the same as the Android receiver's group playout (`AudioPla
     at a time (NetEq's "expand") and the packet is still waited for: what comes is played, not dropped as late, and
     what the stretch added is caught up by the accelerate above. With packets after it here, it was lost: concealed
     for its length, and skipped (the Opus decoder told of the loss).
+  - A frame the code brought back (`push_code`) waits in its frame's place exactly as a copy does; the wait the
+    playout is told is the session's (`audio.repair.wait_ms`, else one frame's length: the next packet's symbol), where
+    a copy's is how far back it rides. So with W 4 and R 1 the target grows by 5 ms while losses come, not by 10.
   - Unless copies are sent and the packet carrying its nearest copy has not come either: then it is waited for the
     same way, the first loss of a stream too, for at most the copy's distance and the network's cap (10 + 30 ms;
     `copy_to_come`). The target covers that wait only while losses come and once the regulator has followed it
@@ -168,7 +190,15 @@ counts run from the session's start; the latency covers the last 2 s.
 | `plc` | frames concealed |
 | `stretched` | of those, the ones the playout waited through (a stretch of a whole period) |
 | `late` | packets that came after their slot |
-| `repaired` | frames played from a copy in a later packet (the Android receiver's name) |
+| `repaired` | frames played from a copy in a later packet (the Android receiver's name) or from the code |
+| `repaired_copy`, `repaired_code` | of those, from a copy and from the code |
+| `repair` | how the sound is protected: `none`, `copies` or `code` (what `start` said; from a sender that says nothing, what the packets carry) |
+| `repair_window`, `repair_repairs`, `repair_wait_ms` | with `code`: W, R and the wait the playout is told |
+| `frames`, `frames_lost` | sound frames that came in their own packets, and those of the sequence so far that did not |
+| `bytes_per_packet` | the sound datagrams' mean size, copies or symbols included |
+| `code_symbols`, `code_recovered` | repair symbols that came, and frames the code brought back (played or too late) |
+| `concealed_ms`, `stretched_ms` | sound made up for frames lost or late, and stretched while nothing was here |
+| `lag_ms_p50`, `lag_ms_p95` | arrival to the device over the whole session (in whole ms) |
 | `dropped`, `repeated` | single samples the regulator took out or put in |
 | `resyncs` | jumps beyond 120 ms late or 20 ms soon, and new streams |
 | `accelerated` | periods left out to catch up (luch-recv, web) |
@@ -177,6 +207,20 @@ counts run from the session's start; the latency covers the last 2 s.
 
 `lost` (the top level) counts packets that never came. `audio_latency_ms` is `audio_ms_p50`. The web page shows its
 `audio_ms_p50` in the overlay.
+
+luchd adds its own side as `sender.audio` in `Stats` (not on the wire): `repair` and its parameters, `frames` (sound
+frames sent) and `bytes_per_packet`. Where the numbers show, for a test of the copies against the code:
+
+- `luchctl stats`: the `sound:` line ends with them, both sides in one sentence: `repair code (window 4, 1 a packet,
+  waits 5 ms); sent 1200 frames, 243.5 B a packet; received 1164 (243.4 B a packet), lost 36; played from a copy 0,
+  from the code 35 (it brought back 36 with 1163 symbols); concealed 5 ms, stretched 0 ms, left out 0 periods,
+  underruns 0; lag p50 18 ms, p95 24 ms`. `luchctl info` gives the choice and what the receiver decodes.
+- The log, once when a session ends: luchd's `[luchd] <receiver>: sound: <that line>`, and luch-recv's
+  `[luch-recv] <sender>: sound: <its own half>`.
+- A problem report (`luchctl report`): the same line under the receiver's `session (now or last)` in `about.txt`,
+  whose JSON has every field (the receiver's half as its last `stats` said it), and luchd's log with its line in
+  `computer/luchd.log`. luch-recv hands no log over (it has no `logs` mode): its own line stays in its journal.
+- Automatic error reports (docs/crash-reports.md): the tag `audio_repair` and the line as extra data `sound`.
 
 ## The test
 
@@ -217,12 +261,25 @@ A test tone, a recording of exactly what the speakers would play, and a detector
     - `LUCH_SOUND_TEST_KEEP=dir` keeps the packets and the played WAV there, and the next run replays the packets
       kept (`LUCH_SOUND_TRACE=1` prints what the playout did, frame by frame).
 
-  They run in CI with `cargo test`. Ten minutes of each is an ignored test.
+    - The same packets recorded with the code asked for (`code:4:1`) are played the same two ways: the code's take
+      must have no discontinuity, every packet must carry the code's flag and no copy, and most lost frames must be
+      played from what the code brought back.
+  - **Live, each repair**, 6 s of Opus through a shim that loses 3 %: none, copies, `code:4:1`, and `code:4:1` asked
+    of a receiver whose welcome has no `hw.audio_code` (it must get copies, and luchd's log must say so). Both sides'
+    counters are checked against each other and against the shim's own count of what it lost.
+  - **The playout alone** (`luch-recv/src/playout.rs`, `awdl`): half a simulated minute at 5 % loss one at a time
+    (the code must play as much as the copies do, more than 3 ms sooner) and at 10 % in bursts of 3 (the copies must
+    beat `code:4:1`, and `code:16:3` the copies). `luch_proto::fec`'s own tests count the same without a playout.
+
+  They run in CI with `cargo test`. Ten minutes of each, the tables and the long sweeps are ignored tests, each with
+  its reason.
 
 ```sh
 cargo test -p luchd sound_path -- --nocapture                    # the three runs
 LUCH_SOUND_TEST_KEEP=/tmp cargo test -p luchd sound_path -- --nocapture   # keep the packets and WAVs
 cargo test -p luchd sound_path -- --ignored --nocapture          # 10 minutes each
+cargo test -p luchd -- --ignored repairs_table --nocapture       # every way of repair at 1, 3 and 5 % loss
+cargo test -p luch-recv --release balance -- --ignored --nocapture   # the playout's long sweep (NET=lost: the lossy nets)
 node --test luchd/tests/web-audio.test.mjs                       # the web playout, the same tone through a network
 ```
 
@@ -262,6 +319,25 @@ and 45 ms (was 27 and 34.6), arrival to the card p99 58 and 66 ms. Now the half-
 up to the 30 ms cap.
 
 Concealed counts frames lost and frames later than the target; repaired ones are both kinds, played from a copy.
+
+Copies against the code (Opus 5 ms, the same 60 s of recorded packets for every way, the bad network above with its
+loss at 1, 3 and 5 %, the same losses for all; December 2026; `repairs_table` in `luchd/src/sound_path.rs`).
+Discontinuities were 0 and nothing was stretched or left out in every row:
+
+| | B a packet | Concealed at 1 / 3 / 5 % | Played from the repair | Target | Arrival to the card p50 / p95 |
+|---|---|---|---|---|---|
+| none | 104 | 1535 / 2655 / 3820 ms | 0 | 37 ms | 55 / 59 ms |
+| copies n-2, n-4 | 313 | 0 / 15 / 25 ms | 247 / 470 / 707 | 44.5 ms | 62 / 66 ms |
+| `code:4:1` | 215 | 0 / 0 / 15 ms | 260 / 491 / 723 | 42 ms | 60 / 64 ms |
+| `code:8:2` | 321 | 0 / 0 / 5 ms | 260 / 491 / 725 | 42 ms | 60 / 64 ms |
+| `code:16:3` | 427 | 0 / 0 / 0 ms | 260 / 491 / 726 | 42 ms | 59 / 64 ms |
+
+Packets lost were 124, 364 and 612. On this network `code:4:1` conceals no more than the copies at two thirds of
+their bytes, 2.5 ms sooner. That is one network, with losses one at a time: in the playout's simulation of bursts
+(10 % in runs of 3) the copies beat `code:4:1`, and only a longer window with more symbols beats the copies. The
+code's `code_recovered` is far above the losses here (about 2300 to 2900 a minute): it also brings back frames
+whose own packet is only late, before that packet comes; `repaired_code` counts those of them that were played.
+None of this was measured on real Wi-Fi.
 
 The model card's own ring (4 buffers) adds 35 ms after the sink, in both columns; a real device adds its buffer
 instead (20 ms in luch-recv). The bad network's jitter (p95 22 ms) sets the 30 ms. Before, the queue of 4 packets dropped its oldest, and the sound

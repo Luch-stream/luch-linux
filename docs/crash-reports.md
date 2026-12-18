@@ -39,6 +39,10 @@ sentry_client=<prog>/<version>`):
 - luchd also sends its setup: tags `desktop` (`XDG_CURRENT_DESKTOP` and the session type), `gpu` (the GPUs' makers
   and kernel drivers), `va_driver` (`LIBVA_DRIVER_NAME` when set), `flatpak`, and for the show running `path`
   (`portal`, `kms`, …), `codec` and `encoder`; extra data `gstreamer` and `pipewire` (their versions);
+- luchd and luch-recv also say how the session's sound is protected and how it fares: the tag `audio_repair`
+  (`copies`, `none`, `code:W:R`) and extra data `sound`, the one line of counters the log gets when a session ends
+  (frames sent, received and lost, what the copies and the code brought back, ms concealed and stretched, the lag;
+  docs/audio.md), as it stood at the last second. Numbers only;
 - luchd also sends its own last log lines (`extra.log`: at most the last 200 lines, each cut to 400 bytes, 32 KiB
   in all), and with a sound capture that failed for good the last 40 lines of the user's journal for PipeWire, its
   Pulse server and WirePlumber (`extra.journal`, at most 8 KiB).
