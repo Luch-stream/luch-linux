@@ -1,0 +1,12 @@
+{
+  "t": "calls_setup",
+  "state": "set",
+  "mode": "notify",
+  "calls": {
+    "v": 1,
+    "mode": "notify",
+    "can": [
+      "decline"
+    ]
+  }
+}

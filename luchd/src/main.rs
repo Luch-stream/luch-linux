@@ -16,6 +16,7 @@ macro_rules! eprintln {
 mod airplay;
 mod asks;
 mod camera;
+mod calls;
 mod cast;
 mod conv;
 mod desktop;
@@ -10583,6 +10584,9 @@ impl asks::Host for AskHost {
         })
     }
 
+    fn calls_setup(&self, phone: &str) {
+        calls::setup_told(phone);
+    }
     fn report_started(&self, tv: &str, name: &str, report: &str) {
         let (conn, st, tv, name, report) = (
             self.conn.clone(),
@@ -10972,6 +10976,8 @@ async fn serve() -> Result<(), Box<dyn Error>> {
         eprintln!("[luchd] no dev.luch.Camera1: {e}");
     }
     register_browser_host();
+    // Phones' calls (calls/, PROTOCOL.md 4r): dev.luch.Calls1 beside dev.luch.Luch1.
+    calls::start(st.clone(), &conn, ident.clone(), &id, &host).await;
     // No system bus (a container, WSL): luchd runs without Avahi (receivers are found by its other rungs), and
     // without what needs the system's services (Wi-Fi Direct, waking TVs), rather than not at all (LUCH-3H).
     let sys = match Connection::system().await {
@@ -10984,6 +10990,9 @@ async fn serve() -> Result<(), Box<dyn Error>> {
             None
         }
     };
+    if let Some(sys) = &sys {
+        calls::set_system(sys);
+    }
     // TVs asking for this screen (PROTOCOL.md 4n): only with a certificate to answer them with.
     let ask_port = match (ask_ident, config_dir()) {
         (Some(ident), Ok(dir)) => {
@@ -12767,6 +12776,36 @@ mod tests {
                     let hello = read_msg(&mut rd).await.unwrap().unwrap();
                     let fp = client.0.lock().unwrap().unwrap();
                     script(hello, rd, wr, fp).await;
+                });
+                addr
+            }
+
+            /// As `serve`, for every sender that comes: `script` runs for each.
+            pub async fn serve_each<F, Fut>(&self, script: F) -> std::net::SocketAddr
+            where
+                F: Fn(Value, Reader, Writer, pair::Fingerprint) -> Fut + Send + Sync + 'static,
+                Fut: std::future::Future<Output = ()> + Send + 'static,
+            {
+                let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = l.local_addr().unwrap();
+                let acceptor = tokio_rustls::TlsAcceptor::from(self.config.clone());
+                let client = self.client.clone();
+                let script = Arc::new(script);
+                tokio::spawn(async move {
+                    while let Ok((s, _)) = l.accept().await {
+                        let Ok(tls) = acceptor.accept(s).await else {
+                            continue;
+                        };
+                        let (rd, wr) = tokio::io::split(tls);
+                        let mut rd: Reader = BufReader::new(Box::new(rd));
+                        let wr: Writer = Box::new(wr);
+                        let Ok(Some(hello)) = read_msg(&mut rd).await else {
+                            continue;
+                        };
+                        let fp = client.0.lock().unwrap().unwrap();
+                        let script = script.clone();
+                        tokio::spawn(async move { script(hello, rd, wr, fp).await });
+                    }
                 });
                 addr
             }

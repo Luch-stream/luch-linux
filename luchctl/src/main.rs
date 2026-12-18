@@ -15,6 +15,7 @@ macro_rules! println {
 }
 
 mod camera;
+mod calls;
 mod choice;
 mod desktop;
 mod gateway;
@@ -168,6 +169,7 @@ const USAGE: &str = "usage: luchctl [--pick] [list | levels | refresh | find [au
                 | ways [r]
                 | media [r] [play|pause|toggle|seek m:ss|skip s|rate x|audio id|sub id|sub off|next|prev|photo n|watch]
                 | control [r] [play|pause|toggle|next|prev|stop|skip <s>] | move [r] <to>
+                | call [list|phones|answer [c]|decline [c]|hangup [c]|dial <number>|tones <digits> [c]|mute on|off|voice [on|off]] [--phone p]
                 | volume [r] [0..100|+|-|mute|unmute] | page [r] next|prev|<n> | blank [r] on|off
                 | present [r] <file> | quiet [ask|on|off] | watch-device [on|off] | browser install
                 | tray [auto|on|off] | desktop [install|remove gnome-shell|plasma|phosh|nautilus|dolphin]
@@ -1053,6 +1055,8 @@ async fn run(args: &[String]) -> Result<(), String> {
             let state = p.media_state(&id).await.unwrap_or_default();
             println!("{}", cast_line(&kind, &state));
         }
+        // A phone's calls (dev.luch.Calls1, docs/calls.md).
+        ["call", rest @ ..] => calls::run(&conn, rest).await?,
         ["control", rest @ ..] => {
             let is_word = |w: &str| {
                 matches!(

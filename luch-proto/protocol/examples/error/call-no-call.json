@@ -1,0 +1,6 @@
+{
+  "t": "error",
+  "code": "no_call",
+  "for": "call_cmd",
+  "detail": "That call is over."
+}

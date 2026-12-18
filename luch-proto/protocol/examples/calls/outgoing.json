@@ -1,0 +1,12 @@
+{
+  "t": "calls",
+  "calls": [
+    {
+      "id": "3",
+      "state": "active",
+      "dir": "out",
+      "number": "+15550123"
+    }
+  ],
+  "muted": false
+}

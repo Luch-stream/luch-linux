@@ -1,0 +1,107 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://luch.altlinux.team/protocol/schema/call_cmd.json",
+  "title": "CallCmd",
+  "description": "A paired computer asks the phone to do something with its calls (PROTOCOL.md 4r). Refused: error not_allowed, no_call, cannot, no_permission, failed.",
+  "type": "object",
+  "required": [
+    "t",
+    "do"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "t": {
+      "const": "call_cmd"
+    },
+    "do": {
+      "enum": [
+        "answer",
+        "decline",
+        "hangup",
+        "dial",
+        "tones",
+        "mute"
+      ]
+    },
+    "id": {
+      "description": "The call, as calls names it. hangup without it ends every call.",
+      "$ref": "calls.json#/$defs/id"
+    },
+    "number": {
+      "description": "dial: digits, +, *, #, and , or ; for pauses.",
+      "type": "string",
+      "pattern": "^[0-9+*#,;]{1,64}$"
+    },
+    "tones": {
+      "description": "tones: DTMF.",
+      "type": "string",
+      "pattern": "^[0-9*#A-D]{1,32}$"
+    },
+    "on": {
+      "description": "mute: true mutes the phone's microphone, false opens it.",
+      "type": "boolean"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "do": {
+            "enum": [
+              "answer",
+              "decline",
+              "tones"
+            ]
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "id"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "do": {
+            "const": "dial"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "number"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "do": {
+            "const": "tones"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "tones"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "do": {
+            "const": "mute"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "on"
+        ]
+      }
+    }
+  ]
+}

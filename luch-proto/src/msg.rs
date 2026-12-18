@@ -34,12 +34,14 @@ pub trait Message: Serialize + DeserializeOwned + Default {
 }
 
 /// A field read leniently: of the wrong type, it is as if it were not there.
-fn lenient<'de, D: Deserializer<'de>, T: DeserializeOwned>(d: D) -> Result<Option<T>, D::Error> {
+pub(crate) fn lenient<'de, D: Deserializer<'de>, T: DeserializeOwned>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
     Ok(T::deserialize(Value::deserialize(d)?).ok())
 }
 
 /// A required field read leniently: of the wrong type or missing, its default.
-fn lenient_or_default<'de, D: Deserializer<'de>, T: DeserializeOwned + Default>(
+pub(crate) fn lenient_or_default<'de, D: Deserializer<'de>, T: DeserializeOwned + Default>(
     d: D,
 ) -> Result<T, D::Error> {
     Ok(T::deserialize(Value::deserialize(d)?).unwrap_or_default())
@@ -47,7 +49,7 @@ fn lenient_or_default<'de, D: Deserializer<'de>, T: DeserializeOwned + Default>(
 
 /// A list read leniently entry by entry: an entry of the wrong type is left out, the others read (`modes`,
 /// `decoders`, `hw.audio`...).
-fn lenient_list<'de, D: Deserializer<'de>, T: DeserializeOwned>(
+pub(crate) fn lenient_list<'de, D: Deserializer<'de>, T: DeserializeOwned>(
     d: D,
 ) -> Result<Option<Vec<T>>, D::Error> {
     Ok(match Value::deserialize(d)? {
@@ -152,6 +154,9 @@ pub struct Welcome {
     /// What the TV shows now (PROTOCOL.md 4o); left out by an older receiver.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub show: Option<Show>,
+    /// Phone calls on a computer (PROTOCOL.md 4r): only from a phone whose person switched them on for this sender.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub calls: Option<crate::calls::WelcomeCalls>,
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub sdk: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]

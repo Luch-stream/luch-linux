@@ -139,6 +139,8 @@ pub async fn update(st: &Shared, conn: &Connection, id: &str, f: impl FnOnce(&mu
 
 /// A welcome from `id` (a connection's, the short query's): its levels and what it shows.
 pub async fn welcomed(st: &Shared, conn: &Connection, id: &str, w: &Value) {
+    // A phone that has calls on for this computer says so here (calls/).
+    crate::calls::welcomed(id, w);
     change(st, conn, id, true, |l, s, _| {
         l.apply_welcome(w);
         s.apply_welcome(w);

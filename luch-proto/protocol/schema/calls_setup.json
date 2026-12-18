@@ -1,0 +1,149 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://luch.altlinux.team/protocol/schema/calls_setup.json",
+  "title": "CallsSetup",
+  "description": "Which of off, notify and voice a phone keeps for a paired computer (PROTOCOL.md 4r). From the computer: want. From the phone on a calls connection: state (asking, set, refused) with mode. From the phone on the computer's ask port, as the first line: id, name and mode, telling the computer to connect.",
+  "type": "object",
+  "required": [
+    "t"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "t": {
+      "const": "calls_setup"
+    },
+    "want": {
+      "description": "The computer asks for this setting.",
+      "enum": [
+        "off",
+        "notify",
+        "voice"
+      ]
+    },
+    "state": {
+      "enum": [
+        "asking",
+        "set",
+        "refused"
+      ]
+    },
+    "mode": {
+      "description": "The setting as it is now.",
+      "enum": [
+        "off",
+        "notify",
+        "voice"
+      ]
+    },
+    "calls": {
+      "description": "With set: welcome.calls as it is now.",
+      "type": "object",
+      "required": [
+        "v",
+        "can"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "mode": {
+          "enum": [
+            "off",
+            "notify",
+            "voice"
+          ]
+        },
+        "can": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "answer",
+              "decline",
+              "hangup",
+              "dial",
+              "tones",
+              "mute"
+            ]
+          }
+        },
+        "voice": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "luch"
+            ]
+          }
+        },
+        "bt_name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 248
+        }
+      }
+    },
+    "reason": {
+      "description": "With refused.",
+      "enum": [
+        "denied",
+        "dismissed",
+        "timeout",
+        "busy",
+        "no_permission"
+      ]
+    },
+    "id": {
+      "description": "On the ask port: the phone's receiver id.",
+      "$ref": "common.json#/$defs/id"
+    },
+    "name": {
+      "description": "On the ask port: the phone's name for people.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200
+    }
+  },
+  "oneOf": [
+    {
+      "required": [
+        "want"
+      ]
+    },
+    {
+      "required": [
+        "state"
+      ]
+    },
+    {
+      "required": [
+        "id",
+        "name",
+        "mode"
+      ]
+    }
+  ],
+  "allOf": [
+    {
+      "if": {
+        "required": [
+          "state"
+        ],
+        "properties": {
+          "state": {
+            "enum": [
+              "set",
+              "refused"
+            ]
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "mode"
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,92 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://luch.altlinux.team/protocol/schema/calls.json",
+  "title": "Calls",
+  "description": "A phone's calls, all of them, to a paired computer its person switched calls on for (PROTOCOL.md 4r): after the welcome of a hello that wants calls, then on every change. A call no longer listed is over. Numbers and names never go into a log or a report.",
+  "type": "object",
+  "required": [
+    "t",
+    "calls"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "t": {
+      "const": "calls"
+    },
+    "calls": {
+      "type": "array",
+      "maxItems": 8,
+      "items": {
+        "$ref": "#/$defs/call"
+      }
+    },
+    "muted": {
+      "description": "The phone's microphone is muted in the call.",
+      "type": "boolean"
+    }
+  },
+  "$defs": {
+    "call": {
+      "type": "object",
+      "required": [
+        "id",
+        "state"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "description": "Names the call while it lasts, on this connection.",
+          "$ref": "#/$defs/id"
+        },
+        "state": {
+          "enum": [
+            "ringing",
+            "dialing",
+            "active",
+            "held",
+            "ended"
+          ]
+        },
+        "dir": {
+          "description": "in: someone called the phone; out: the phone called.",
+          "enum": [
+            "in",
+            "out"
+          ]
+        },
+        "end": {
+          "description": "With state ended: how it ended.",
+          "enum": [
+            "missed",
+            "declined",
+            "remote",
+            "local",
+            "ended"
+          ]
+        },
+        "number": {
+          "description": "As the network gave it; left out when withheld or when the phone may not read it.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "name": {
+          "description": "The contact's name, when the phone may look it up.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "line": {
+          "description": "The SIM or account, in words, on a phone with several.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        }
+      }
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,32}$"
+    }
+  }
+}

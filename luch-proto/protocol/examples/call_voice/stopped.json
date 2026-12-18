@@ -1,0 +1,5 @@
+{
+  "t": "call_voice",
+  "state": "stopped",
+  "reason": "call_ended"
+}

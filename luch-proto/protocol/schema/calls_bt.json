@@ -1,0 +1,116 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://luch.altlinux.team/protocol/schema/calls_bt.json",
+  "title": "CallsBt",
+  "description": "A phone and a computer pairing their Bluetooth over the Luch connection they trust, for a call's voice (PROTOCOL.md 4r). do: pair (from the computer with its adapter's addr and name; from the phone bare, asking the computer to begin), check. state: how this end's side stands.",
+  "type": "object",
+  "required": [
+    "t"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "t": {
+      "const": "calls_bt"
+    },
+    "do": {
+      "enum": [
+        "pair",
+        "check"
+      ]
+    },
+    "state": {
+      "enum": [
+        "asking",
+        "pairing",
+        "confirm",
+        "bonded",
+        "connected",
+        "failed"
+      ]
+    },
+    "addr": {
+      "description": "The computer's Bluetooth adapter.",
+      "type": "string",
+      "pattern": "^[0-9A-F]{2}(:[0-9A-F]{2}){5}$"
+    },
+    "name": {
+      "description": "The adapter's name, as the phone's pairing dialog will show it.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 248
+    },
+    "passkey": {
+      "description": "confirm: the six digits the phone's pairing shows.",
+      "type": "string",
+      "pattern": "^[0-9]{6}$"
+    },
+    "hfp": {
+      "description": "connected: the hands-free link is up.",
+      "type": "boolean"
+    },
+    "reason": {
+      "description": "failed: why.",
+      "enum": [
+        "no_bluetooth",
+        "no_permission",
+        "refused",
+        "mismatch",
+        "timeout",
+        "not_bonded",
+        "no_hfp"
+      ]
+    },
+    "detail": {
+      "description": "Words for the person.",
+      "type": "string"
+    }
+  },
+  "oneOf": [
+    {
+      "required": [
+        "do"
+      ]
+    },
+    {
+      "required": [
+        "state"
+      ]
+    }
+  ],
+  "allOf": [
+    {
+      "if": {
+        "required": [
+          "state"
+        ],
+        "properties": {
+          "state": {
+            "const": "confirm"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "passkey"
+        ]
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "state"
+        ],
+        "properties": {
+          "state": {
+            "const": "failed"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "reason"
+        ]
+      }
+    }
+  ]
+}

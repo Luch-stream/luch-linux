@@ -1,0 +1,14 @@
+{
+  "t": "calls",
+  "calls": [
+    {
+      "id": "1",
+      "state": "active",
+      "dir": "in",
+      "number": "+15550100",
+      "name": "Alice Example",
+      "line": "SIM 1"
+    }
+  ],
+  "muted": true
+}
