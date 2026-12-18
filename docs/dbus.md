@@ -1207,11 +1207,17 @@ proxy.call('Mirror', new GLib.Variant('(ss)', [rows[0][0], 'fast']), Gio.DBusCal
 proxy.connectSignal('ReceiversChanged', () => { /* refresh */ });
 ```
 
+## Phone calls: `dev.luch.Calls1`
+
+A second interface on the same bus name, at `/dev/luch/Calls1`: a paired phone's calls, with `Answer`, `Decline`,
+`Hangup`, `Dial`, `SendTones`, `Mute` and the signal `CallsChanged`. It is described in [calls.md](calls.md).
+
 ## Files and environment
 
 | Path / variable | Purpose |
 |-----------------|---------|
 | `~/.config/luch/id` | sender id |
+| `~/.config/luch/call-voice` | `luch` while the experimental voice of calls over Luch is on ([calls.md](calls.md)); `LUCH_CALL_VOICE=luch` in the environment does the same for one run |
 | `~/.config/luch/sender-cert.pem`, `sender-key.pem` | this computer's certificate for TLS receivers (the key owner-only) |
 | `~/.config/luch/paired.json` | receivers paired with: their certificate's SHA-256, pinned |
 | `~/.config/luch/web-browsers.json` | browsers allowed to watch through the web receiver (a hash of each one's cookie) |

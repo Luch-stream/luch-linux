@@ -16,7 +16,9 @@ https://luch-stream.github.io/ (and `/llms.txt` there).
   D-Bus policy), `contrib/` (the service file, file managers' menus, install and root tests).
 - `docs/`: how each part works, and what each transport to TVs without Luch does ([airplay.md](docs/airplay.md),
   [miracast.md](docs/miracast.md), [wifi-direct.md](docs/wifi-direct.md), [other-tvs.md](docs/other-tvs.md),
-  [audio.md](docs/audio.md), [latency-lab.md](docs/latency-lab.md)). Read the one for the part you change.
+  [audio.md](docs/audio.md), [latency-lab.md](docs/latency-lab.md)), and a phone's calls on the computer
+  ([calls.md](docs/calls.md): `luchd/src/calls/`, D-Bus `dev.luch.Calls1`, `luchctl call`; a number or a name never
+  goes into a log). Read the one for the part you change.
 
 ## Build and test
 
