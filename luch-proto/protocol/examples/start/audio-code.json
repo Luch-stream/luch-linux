@@ -1,0 +1,2 @@
+{"t":"start","mode":"audio","audio":{"codec":"audio/opus","rate":48000,"channels":2,"frame_ms":5,
+ "repair":{"mode":"code","window":4,"repairs":1,"wait_ms":5}}}

@@ -73,6 +73,16 @@
           "items": {"$ref": "common.json#/$defs/audioMime"}
         },
         "audio_red": {"description": "Redundant copies in sound packets are read (PROTOCOL.md 4, audio).", "type": "boolean"},
+        "audio_code": {
+          "description": "The sliding-window code for sound is decoded (PROTOCOL.md 4, audio, The code): the longest window and the most repair symbols a packet. Left out by a receiver that does not decode it.",
+          "type": "object",
+          "required": ["window", "repairs"],
+          "additionalProperties": false,
+          "properties": {
+            "window": {"description": "Frames a repair symbol may sum.", "type": "integer", "minimum": 1, "maximum": 255},
+            "repairs": {"description": "Repair symbols a packet may carry.", "type": "integer", "minimum": 1, "maximum": 255}
+          }
+        },
         "play": {"$ref": "#/$defs/play"},
         "display": {"$ref": "#/$defs/display"},
         "device": {"$ref": "#/$defs/device"}

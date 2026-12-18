@@ -89,7 +89,23 @@
         "rate": {"description": "Samples per second.", "type": "integer", "enum": [48000]},
         "channels": {"type": "integer", "minimum": 1, "maximum": 8},
         "frame_ms": {"description": "Milliseconds of sound a packet carries.", "type": "number", "exclusiveMinimum": 0, "maximum": 120},
-        "sync": {"description": "Hold the picture back to match the sound (PROTOCOL.md 4, Audio modes).", "type": "boolean"}
+        "sync": {"description": "Hold the picture back to match the sound (PROTOCOL.md 4, Audio modes).", "type": "boolean"},
+        "repair": {
+          "title": "StartAudioRepair",
+          "description": "How the sound is protected against loss (PROTOCOL.md 4, audio, Redundancy and The code). Only to a receiver whose welcome has hw.audio_code; left out, copies ride when the packets' flags say so.",
+          "type": "object",
+          "required": ["mode"],
+          "additionalProperties": false,
+          "properties": {
+            "mode": {"description": "none: the frames alone; copies: earlier frames again (flags bit5); code: repair symbols of the sliding-window code (flags bit6).", "enum": ["none", "copies", "code"]},
+            "window": {"description": "code: the frames a repair symbol sums.", "type": "integer", "minimum": 1, "maximum": 255},
+            "repairs": {"description": "code: the repair symbols a packet carries.", "type": "integer", "minimum": 1, "maximum": 255},
+            "wait_ms": {"description": "code: how long the playout waits for a frame to come back; left out, one frame's length.", "type": "number", "minimum": 0, "maximum": 100}
+          },
+          "allOf": [
+            {"if": {"properties": {"mode": {"const": "code"}}, "required": ["mode"]}, "then": {"required": ["window", "repairs"]}}
+          ]
+        }
       }
     },
     "group": {
