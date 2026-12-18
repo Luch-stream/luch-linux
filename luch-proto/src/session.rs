@@ -99,7 +99,8 @@ pub fn shows(welcome: &Value, mime: &str) -> bool {
 /// picture), among the codecs this sender encodes and the receiver decodes in hardware, as long as the receiver's
 /// bench says it decodes no slower: within 1 ms of the fastest, without its slow frames being 2 ms worse. A receiver
 /// that measured nothing yet is taken at its word (`bench.prefer`), stepping down the order from there to what this
-/// sender has; without even that, H.264.
+/// sender has; without even that, the same order from its top when it names its hardware decoders (`hw.video`: a TV
+/// whose bench has not run yet, a computer that runs none), and H.264 for one that names none.
 pub fn pick_codec(welcome: &Value, chosen: &str, encoders: &[&str]) -> &'static str {
     let can = |m: &str| encoders.contains(&m) && decodes(welcome, m);
     if let Some(m) = codec_mime(chosen).filter(|m| can(m)) {
@@ -130,7 +131,11 @@ pub fn pick_codec(welcome: &Value, chosen: &str, encoders: &[&str]) -> &'static 
     let from = bench["prefer"]
         .as_str()
         .and_then(|p| CODECS.iter().position(|m| *m == p))
-        .unwrap_or(CODECS.len() - 1);
+        .unwrap_or(if welcome["hw"]["video"].is_object() {
+            0
+        } else {
+            CODECS.len() - 1
+        });
     CODECS[from..]
         .iter()
         .find(|m| auto.contains(m))
@@ -297,8 +302,18 @@ mod tests {
         );
         assert_eq!(
             pick_codec(&tv(Value::Null), "", &ALL),
+            AV1,
+            "bench not run yet: its hardware decoders, the best first"
+        );
+        assert_eq!(
+            pick_codec(&tv(Value::Null), "", &[AVC, HEVC]),
+            HEVC,
+            "and the best this sender encodes"
+        );
+        assert_eq!(
+            pick_codec(&json!({"decoders": [AVC, HEVC, AV1]}), "", &ALL),
             AVC,
-            "bench not run yet"
+            "one that names no hardware decoder and prefers nothing"
         );
         assert_eq!(pick_codec(&Value::Null, "", &ALL), AVC);
         let web = json!({"bench": {"prefer": AVC}});
