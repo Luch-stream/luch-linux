@@ -1183,6 +1183,57 @@ The menu asks the window (`dev.luch.Luch`) through `org.freedesktop.Application`
 `ActivateAction` `settings` for **Settings**, and `quit` on **Quit Luch**, which also stops what is shown and
 `luch-recv.service` and ends luchd. Quitting is the menu's only: no method of this interface does it.
 
+## Phones' cameras: `dev.luch.Camera1`
+
+A second interface on the same object, `/dev/luch/Luch1`: a phone's camera and microphone as this computer's webcam
+and microphone ([camera.md](camera.md); PROTOCOL.md 4q). JSON in and out, as above. A phone is known by its
+receiver id.
+
+### `Available` (`b`, read)
+
+PipeWire is installed (`libpipewire-0.3.so.0` opens): nodes can be made.
+
+### `Phones` (`s`, read)
+
+A JSON array, by name, of every phone whose welcome offered a camera since `luchd` started and every phone enabled:
+`{"id", "name", "connected", "enabled", "camera", "options", "state"}`. `camera` is the welcome's (`lenses` with
+`id`, `facing`, `max`, `fps`, `torch`, `zoom`; `video`; `audio`); `options` and `state` are there when enabled.
+`PropertiesChanged` tells when a phone connects and with every `StateChanged`.
+
+### `Enable(s id, s options) → s`
+
+Makes the phone's nodes, kept across restarts. `options` is a JSON object or `""`: `video` and `audio` (which nodes;
+by default both that the phone offers), `width`, `height` (even, 160x120 to 3840x2160; 1280x720), `fps` (1 to 120;
+30), `lens` (a lens's id, `front`, `back`, `external`; by default the phone's choice). Called again with other
+options it makes the nodes anew. Returns the phone's row as in `Phones`. Fails when the phone has offered nothing,
+or PipeWire does not answer.
+
+### `Disable(s id)`
+
+Stops the phone's camera and takes its nodes away.
+
+### `Start(s id)`, `Stop(s id)`
+
+`Start` asks the phone now for what is enabled, whether a program uses the nodes or not, until `Stop`. `Stop` ends
+it at once; a program still holding a node gets nothing until it lets go and opens it anew, or `Start`.
+
+### `Change(s id, s change)`
+
+A JSON object. `lens` (also `next`), `torch` (Boolean) and `zoom` (1 or more) go to the running camera as
+`camera_set`; the lens is kept for the next start, the torch and the zoom fail when the camera is off. `width`,
+`height`, `fps`, `video`, `audio` change the options as `Enable` does.
+
+### `State(s id) → s`
+
+`{"state": "off" | "connecting" | "asking" | "on", "reason", "detail", "video", "audio", "remembered", "used":
+{"camera", "microphone"}, "forced", "nodes": {"camera", "microphone"}, "frames", "packets"}`: `video` and `audio` as
+the phone said them in `camera_state`, `used` which nodes a program has open, `forced` after `Start`, `nodes` their
+`node.name`, `frames` and `packets` what has come from the phone. The reasons: [camera.md](camera.md#state).
+
+### `StateChanged(s id, s state)` (signal)
+
+The same JSON without `nodes`, `frames` and `packets`, on every change.
+
 ## Examples
 
 ```sh
@@ -1215,6 +1266,7 @@ proxy.connectSignal('ReceiversChanged', () => { /* refresh */ });
 | `~/.config/luch/sender-cert.pem`, `sender-key.pem` | this computer's certificate for TLS receivers (the key owner-only) |
 | `~/.config/luch/paired.json` | receivers paired with: their certificate's SHA-256, pinned |
 | `~/.config/luch/web-browsers.json` | browsers allowed to watch through the web receiver (a hash of each one's cookie) |
+| `~/.config/luch/cameras.json` | phones whose camera and microphone are enabled here, with their options ([camera.md](camera.md)) |
 | `~/.config/luch/known.json` | receivers luchd has connected to, with the ways to wake them |
 | `~/.config/luch/restore-token` | screencast portal restore token (no picker after the first time) |
 | `LUCH_KMS_SOCKET` | a privileged `luch-kms --serve SOCKET [--uid N]` that `luchd` uses for the `fast` mode instead of running `luch-kms` itself (default `$XDG_RUNTIME_DIR/luch/kms.sock`, used when it exists): for a `luchd` in a sandbox (Flatpak), where file capabilities do not work. The socket is owned by `--uid`, mode 0600 |

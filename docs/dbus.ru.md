@@ -697,6 +697,14 @@ JSON: `tray` и `items`.
 `ActivateAction` `settings` для **Настройки** и `quit` при **Выйти из Луча**, которое также останавливает показы и
 `luch-recv.service` и завершает luchd. Выйти можно только из меню: метода этого интерфейса для этого нет.
 
+## Камеры телефонов: `dev.luch.Camera1`
+
+Второй интерфейс на том же объекте: камера и микрофон телефона как веб-камера и микрофон этого компьютера
+(PROTOCOL.md 4q). Свойства `Available` (`b`) и `Phones` (`s`, JSON), методы `Enable(s id, s options) → s`,
+`Disable(s id)`, `Start(s id)`, `Stop(s id)`, `Change(s id, s change)`, `State(s id) → s`, сигнал
+`StateChanged(s id, s state)`. Подробно, пока только по-английски: [dbus.md](dbus.md#phones-cameras-devluchcamera1),
+[camera.md](camera.md).
+
 ## Примеры
 
 ```sh

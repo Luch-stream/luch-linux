@@ -16,7 +16,8 @@ https://luch-stream.github.io/ (and `/llms.txt` there).
   D-Bus policy), `contrib/` (the service file, file managers' menus, install and root tests).
 - `docs/`: how each part works, and what each transport to TVs without Luch does ([airplay.md](docs/airplay.md),
   [miracast.md](docs/miracast.md), [wifi-direct.md](docs/wifi-direct.md), [other-tvs.md](docs/other-tvs.md),
-  [audio.md](docs/audio.md), [latency-lab.md](docs/latency-lab.md)). Read the one for the part you change.
+  [audio.md](docs/audio.md), [latency-lab.md](docs/latency-lab.md)), and a phone's camera as this computer's
+  ([camera.md](docs/camera.md): `luchd/src/camera/`, PipeWire nodes through libpipewire opened at run time). Read the one for the part you change.
 
 ## Build and test
 
