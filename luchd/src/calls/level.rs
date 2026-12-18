@@ -19,29 +19,36 @@ pub const TARGET: f64 = -14.0;
 /// No sample goes above this, dBFS.
 pub const CEILING: f64 = -1.0;
 /// The most the AGC raises, dB.
-pub const MOST: f64 = 30.0;
-/// Where the AGC puts the voice before the compressor, LUFS (EBU R 128's level).
-const LEVEL: f64 = -23.0;
-/// The trim after the compressor, which brings the output to the target: its range, dB.
-const TRIM: (f64, f64) = (-6.0, 18.0);
-/// Below this (input, a block) it is quiet: the AGC holds. LUFS.
-const QUIET: f64 = -50.0;
-/// The AGC's steps: up per block, and down per block.
-const UP: f64 = 1.5;
-const DOWN: f64 = 3.0;
-/// The compressor: above the threshold (dBFS, after the AGC), 3:1, with a soft knee.
-const THRESHOLD: f64 = -28.0;
-const RATIO: f64 = 3.0;
+pub const MOST: f64 = 45.0;
+/// A block is speech when it is this far above the line's noise (its quietest blocks), and above BS.1770's
+/// absolute gate: only speech moves the gains and counts in the loudness, as in WebRTC's AGC2 and dialogue-gated
+/// loudness (Netflix, Dolby). LU and LUFS.
+const OVER_NOISE: f64 = 10.0;
+const GATE: f64 = -75.0;
+/// The noise is not raised above this, LUFS (WebRTC's AGC2 caps it so too).
+const NOISE_OUT: f64 = -45.0;
+/// The noise is the quietest block of the last 5 s (minimum statistics): speech pauses within that.
+const NOISE_BLOCKS: usize = 25;
+/// The least gain: a voice that comes too loud is brought down, dB.
+const LEAST: f64 = -12.0;
+/// The AGC's steps per block of speech: 4 dB a second up, so a person who walked away from a speakerphone is back
+/// in a few seconds, 6 down; slower, and it would lag, faster, and it would pump.
+const UP: f64 = 0.8;
+const DOWN: f64 = 1.2;
+/// The compressor: above the threshold (dBFS, after the AGC), 2:1 with a soft knee: speech's syllables evened a
+/// little, not squashed (the phone and the codec have compressed it already).
+const THRESHOLD: f64 = -16.0;
+const RATIO: f64 = 2.0;
 const KNEE: f64 = 6.0;
 const ATTACK: Duration = Duration::from_millis(5);
 const RELEASE: Duration = Duration::from_millis(120);
 /// The limiter: it looks this far ahead and lets go this fast.
 const LOOK: Duration = Duration::from_millis(3);
 const LET_GO: Duration = Duration::from_millis(60);
-/// A block: 500 ms makes the AGC's steps even.
-pub const BLOCK: Duration = Duration::from_millis(500);
-/// Blocks in the loudness window: 3 s, BS.1770's short-term loudness.
-const WINDOW: usize = 6;
+/// A block: 200 ms, about a syllable, so speech and pauses part.
+pub const BLOCK: Duration = Duration::from_millis(200);
+/// Blocks of speech in the loudness window: 3 s of speech.
+const WINDOW: usize = 15;
 /// The rate the K-weighting's coefficients are for, and the chain runs at.
 pub const RATE: u32 = 48000;
 
@@ -114,11 +121,15 @@ impl Meter {
         }
         let ms = self.sum / self.n as f64;
         (self.n, self.sum) = (0, 0.0);
-        self.blocks.push_back(ms);
+        Some(lufs(ms))
+    }
+
+    /// A block that counts (speech) into the window.
+    fn keep(&mut self, l: f64) {
+        self.blocks.push_back(10f64.powf((l + 0.691) / 10.0));
         if self.blocks.len() > WINDOW {
             self.blocks.pop_front();
         }
-        Some(lufs(ms))
     }
 
     fn loudness(&self) -> Option<f64> {
@@ -153,17 +164,18 @@ pub struct Chain {
     /// What came in and what goes out, for the AGC.
     input: Meter,
     output: Meter,
-    /// The AGC's gain, dB: the input to [`LEVEL`].
+    /// The AGC's gain, dB.
     pub agc: f64,
-    /// The trim after the compressor, dB: the output to [`TARGET`].
-    pub trim: f64,
     /// The compressor's level follower, dB.
     env: f64,
     /// The limiter: the samples held back, and its gain.
     held: VecDeque<f64>,
     lim: f64,
-    /// Whether the input's last block was quiet.
-    quiet: bool,
+    /// The line's noise: its quietest block lately, LUFS, and the blocks it is of.
+    floor: f64,
+    recent: VecDeque<f64>,
+    /// Whether the input's last block was speech.
+    speech: bool,
     /// For the log: the most the limiter took, dB.
     pub limited: f64,
 }
@@ -180,11 +192,12 @@ impl Chain {
             input: Meter::new(),
             output: Meter::new(),
             agc: 0.0,
-            trim: 6.0,
             env: -120.0,
             held: VecDeque::new(),
             lim: 1.0,
-            quiet: true,
+            floor: -70.0,
+            recent: VecDeque::new(),
+            speech: false,
             limited: 0.0,
         }
     }
@@ -233,19 +246,29 @@ impl Chain {
         for s in samples.iter_mut() {
             let x = *s as f64;
             if let Some(l) = self.input.add(x) {
-                self.quiet = l < QUIET;
-                if !self.quiet {
-                    // The input to the level the compressor is set for, by what came in over 3 s.
-                    let want = (LEVEL - self.input.loudness().unwrap_or(LEVEL)) - self.agc;
-                    self.agc = (self.agc + want.clamp(-DOWN, UP)).clamp(0.0, MOST);
+                self.recent.push_back(l);
+                if self.recent.len() > NOISE_BLOCKS {
+                    self.recent.pop_front();
                 }
+                self.floor = self.recent.iter().copied().fold(f64::INFINITY, f64::min);
+                self.speech = l > GATE && l > self.floor + OVER_NOISE;
             }
-            let c = self.compress(x * amp(self.agc)) * amp(self.trim);
+            let c = self.compress(x * amp(self.agc));
             let y = self.limit(c);
-            if self.output.add(y).is_some() && !self.quiet {
-                // The output to the target: what the compressor and the limiter left of it, slowly.
-                let want = TARGET - self.output.loudness().unwrap_or(TARGET);
-                self.trim = (self.trim + want.clamp(-1.0, 0.5)).clamp(TRIM.0, TRIM.1);
+            if let Some(l) = self.output.add(y) {
+                if self.speech {
+                    // Toward the target by the speech's loudness as it goes out.
+                    self.output.keep(l);
+                    let want = TARGET - self.output.loudness().unwrap_or(TARGET);
+                    self.agc += want.clamp(-DOWN, UP);
+                }
+                // The noise not raised over NOISE_OUT, in speech and out of it.
+                let most = if self.floor < -90.0 {
+                    MOST
+                } else {
+                    (NOISE_OUT - self.floor).clamp(0.0, MOST)
+                };
+                self.agc = self.agc.clamp(LEAST, most);
             }
             *s = y as f32;
         }
@@ -313,7 +336,19 @@ pub async fn keep(address: Option<String>, mut stop: tokio::sync::oneshot::Recei
             _ = &mut stop => return,
         }
     }
-    let Some(index) = index else { return };
+    let Some(index) = index else {
+        let names = pactl(&["list", "sink-inputs"]).await.unwrap_or_default();
+        let names: Vec<&str> = names
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("node.name = "))
+            .collect();
+        eprintln!(
+            "[luchd] calls: the call's voice plays as it comes: no stream of its own in 10 s (address {address:?}, \
+             streams {names:?})"
+        );
+        return;
+    };
+    eprintln!("[luchd] calls: the call's voice, stream #{index}, to -14 LUFS");
     let Some(module) = pactl(&[
         "load-module",
         "module-null-sink",
@@ -338,8 +373,7 @@ pub async fn keep(address: Option<String>, mut stop: tokio::sync::oneshot::Recei
     let _ = pactl(&["unload-module", &module]).await;
     match worked {
         Ok((agc, limited)) => eprintln!(
-            "[luchd] calls: the call's voice was kept at {TARGET} LUFS: raised by up to {agc:.0} dB before the \
-             compressor, its peaks limited by up to {limited:.0} dB"
+            "[luchd] calls: the call's voice was kept at {TARGET} LUFS: raised by up to {agc:.0} dB, its peaks limited by up to {limited:.0} dB"
         ),
         Err(e) => eprintln!("[luchd] calls: the call's voice plays as it comes ({e})"),
     }
@@ -441,12 +475,14 @@ mod tests {
             let shape = (std::f64::consts::PI * (t * 5.0).fract() / 0.6)
                 .sin()
                 .max(0.0);
+            // The line's noise under it all, 40 dB below the voice (after the phone's noise suppression).
+            let noise = rnd() * amp(level - 40.0) * 12f64.sqrt();
             *v = if syllable {
-                (rnd() * rms * shape * 1.4) as f32
+                (rnd() * rms * shape * 1.4 + noise) as f32
             } else {
-                0.0
+                noise as f32
             };
-            if i % 9600 == 77 {
+            if syllable && i % 9600 == 4877 {
                 *v = amp(level + 20.0).min(0.99) as f32;
             }
         }
@@ -461,11 +497,22 @@ mod tests {
     }
 
     fn loudness(s: &[f32]) -> f64 {
+        // BS.1770's integrated loudness (blocks not overlapped): first every block above the absolute gate.
         let mut m = Meter::new();
+        let mut all = Vec::new();
         for v in s {
-            m.add(*v as f64);
+            if let Some(l) = m.add(*v as f64).filter(|l| *l > -70.0) {
+                all.push(10f64.powf((l + 0.691) / 10.0));
+            }
         }
-        lufs(m.blocks.iter().sum::<f64>() / m.blocks.len() as f64)
+        // And the relative gate, 10 LU under what the absolute one let through: BS.1770's integrated loudness,
+        // which YouTube's −14 is.
+        let first = lufs(all.iter().sum::<f64>() / all.len() as f64);
+        let kept: Vec<f64> = all
+            .into_iter()
+            .filter(|ms| lufs(*ms) > first - 10.0)
+            .collect();
+        lufs(kept.iter().sum::<f64>() / kept.len() as f64)
     }
 
     fn peak(s: &[f32]) -> f64 {
@@ -490,10 +537,21 @@ mod tests {
         let mut c = Chain::new();
         after(&mut c, speech(15.0, -10.0, 3));
         let out = after(&mut c, speech(6.0, -10.0, 4));
-        assert_eq!(c.agc, 0.0);
+        assert!(c.agc < 3.0, "{}", c.agc);
         let l = loudness(&out);
         assert!((l - TARGET).abs() < 1.5, "{l}");
         assert!(peak(&out) <= CEILING + 1e-6);
+    }
+
+    /// The person walks away from the speakerphone: 18 dB quieter. In 6 s the voice is at the target again.
+    #[test]
+    fn a_voice_gone_far_from_the_phone_is_brought_back() {
+        let mut c = Chain::new();
+        after(&mut c, speech(15.0, -37.0, 7));
+        after(&mut c, speech(6.0, -55.0, 8));
+        let out = after(&mut c, speech(6.0, -55.0, 9));
+        let l = loudness(&out);
+        assert!((l - TARGET).abs() < 2.0, "{l}");
     }
 
     /// The pauses: the gain a voice earned stays, and silence stays silence.
@@ -501,10 +559,25 @@ mod tests {
     fn a_pause_holds_the_gain_and_stays_quiet() {
         let mut c = Chain::new();
         after(&mut c, speech(15.0, -37.0, 5));
-        let had = (c.agc, c.trim);
+        let had = c.agc;
         let out = after(&mut c, vec![0.0; RATE as usize * 3]);
-        assert_eq!((c.agc, c.trim), had);
+        assert_eq!(c.agc, had);
         assert!(out.iter().skip(RATE as usize / 10).all(|v| *v == 0.0));
+        // And the line's noise (the speech's, 40 dB under it) in a long pause is not raised over NOISE_OUT.
+        after(&mut c, speech(6.0, -37.0, 6));
+        let mut r = 1u32;
+        let hiss: Vec<f32> = (0..RATE * 3)
+            .map(|_| {
+                r = r.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (((r >> 8) as f64 / (1u32 << 24) as f64 - 0.5) * amp(-77.0) * 12f64.sqrt()) as f32
+            })
+            .collect();
+        let out = after(&mut c, hiss);
+        assert!(
+            loudness(&out[RATE as usize..]) < NOISE_OUT + 1.0,
+            "{}",
+            loudness(&out[RATE as usize..])
+        );
     }
 
     /// A full-scale 1 kHz sine is BS.1770's −3.01 LUFS.
