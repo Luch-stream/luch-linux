@@ -335,6 +335,9 @@ impl AudioOut for Audio {
     fn push_copy(&self, seq: u32, pts: u32, packet: &[u8], back_us: i32) {
         Audio::push_copy(self, seq, pts, packet, back_us)
     }
+    fn push_code(&self, seq: u32, pts: u32, packet: &[u8], wait_us: i32) {
+        Audio::push_code(self, seq, pts, packet, wait_us)
+    }
     fn stats(&self) -> playout::Stats {
         Audio::stats(self)
     }
@@ -484,6 +487,15 @@ impl Audio {
             .lock()
             .unwrap()
             .push_copy(seq, pts, packet.to_vec(), back_us as i64, now);
+    }
+
+    /// A frame the sliding-window code brought back, the session waiting `wait_us` for one (PROTOCOL.md 4, audio).
+    pub fn push_code(&self, seq: u32, pts: u32, packet: &[u8], wait_us: i32) {
+        let now = self.clock.elapsed().as_micros() as i64;
+        self.playout
+            .lock()
+            .unwrap()
+            .push_code(seq, pts, packet.to_vec(), wait_us as i64, now);
     }
 
     /// The playout's numbers for the stats (PROTOCOL.md 4, `audio`).

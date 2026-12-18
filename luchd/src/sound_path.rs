@@ -115,15 +115,36 @@ pub struct Run {
     pub card: Value,
     /// The packets luchd sent (recorded runs).
     pub sent: Vec<Sent>,
+    /// luchd's own side of the last stats (`sender`), and what it said, if anything, when the repair asked for was
+    /// not what the receiver got.
+    pub sender: Value,
+    pub note: Option<String>,
 }
+
+/// How a run's sound is to be protected, and whether the receiver's welcome is read as it is or as an older
+/// receiver's, which says nothing of the code (`hw.audio_code` taken out).
+#[derive(Clone, Copy)]
+pub struct Ask {
+    pub repair: luch_proto::repair::Mode,
+    pub older_receiver: bool,
+}
+
+/// As luchd does without being asked anything: copies.
+pub const COPIES: Ask = Ask {
+    repair: luch_proto::repair::Mode::Copies,
+    older_receiver: false,
+};
 
 /// A sound packet as luchd sent it.
 pub struct Sent {
     pub seq: u32,
     pub pts: u32,
     pub flags: u8,
+    /// The datagram's header as it went: with the frame it is what the code's repair symbols sum.
+    pub head: [u8; luch_proto::wire::HEADER],
     pub data: Vec<u8>,
-    /// What follows the frame: copies of earlier ones (PROTOCOL.md 4, audio), or nothing.
+    /// What follows the frame: copies of earlier ones or the code's repair symbols (PROTOCOL.md 4, audio), or
+    /// nothing.
     pub copies: Vec<u8>,
 }
 
@@ -172,6 +193,7 @@ fn collector(stop: Arc<AtomicBool>, gate: &'static mirror::Gate, frames: u64) ->
                         seq: h.seq,
                         pts: h.pts_us,
                         flags: h.flags,
+                        head: buf[..luch_proto::wire::HEADER].try_into().unwrap(),
                         data: d[..len].to_vec(),
                         copies: d[len..].to_vec(),
                     });
@@ -187,7 +209,7 @@ fn collector(stop: Arc<AtomicBool>, gate: &'static mirror::Gate, frames: u64) ->
 }
 
 /// luchd's test tone to luch-recv for `secs`, the sender's clock `drift_ppm` off, through `way`.
-pub async fn run(codec: &'static str, secs: u64, drift_ppm: f64, way: Way) -> Run {
+pub async fn run(codec: &'static str, secs: u64, drift_ppm: f64, way: Way, ask: Ask) -> Run {
     // One at a time: runs side by side share the CPU, and a stall of the test machine is not the sound path's.
     static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _one = ONE.lock().await;
@@ -233,6 +255,21 @@ pub async fn run(codec: &'static str, secs: u64, drift_ppm: f64, way: Way) -> Ru
     .await
     .unwrap();
     assert_eq!(o.first["t"], "welcome", "{}", o.first);
+    let mut welcome = o.first.clone();
+    if ask.older_receiver {
+        welcome["hw"].as_object_mut().unwrap().remove("audio_code");
+    }
+    // The repair as luchd's own session start agrees it (main.rs), from the welcome and what was asked for.
+    let decodes = luch_proto::repair::Decodes::of(&welcome);
+    let (repair, note) = crate::agree_repair(
+        "Living room TV",
+        ask.repair,
+        codec,
+        crate::limits::reads_red(&welcome),
+        &[decodes],
+    );
+    let mut audio = Some(json!({"codec": codec, "rate": 48000, "channels": 2, "frame_ms": 5}));
+    mirror::say_repair(&mut audio, repair, decodes);
     let (mut rd, mut wr) = (o.rd, o.wr);
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<mirror::Cmd>(64);
     let (ev_tx, ev_rx) = broadcast::channel::<Value>(256);
@@ -300,9 +337,9 @@ pub async fn run(codec: &'static str, secs: u64, drift_ppm: f64, way: Way) -> Ru
         cast: None,
         sink: None,
         kbps: 0,
-        audio: Some(json!({"codec": codec, "rate": 48000, "channels": 2, "frame_ms": 5})),
+        audio,
         sound: codec,
-        red: crate::limits::agree_red(codec, &[crate::limits::reads_red(&o.first)]),
+        repair,
         audio_only: true,
         virtual_scale: 1.0,
         input: None,
@@ -356,6 +393,7 @@ pub async fn run(codec: &'static str, secs: u64, drift_ppm: f64, way: Way) -> Ru
             receiver = r;
         }
     }
+    let sender = stats.lock().unwrap()["sender"].clone();
     // What the card played until the stop is the run; the stop itself (the sender gone, the playout fading out over
     // what it still holds) is not. The file is behind the card by its write buffer at most, so this is all before it.
     let played = std::fs::metadata(&wav).map_or(0, |m| m.len().saturating_sub(44)) as usize / 4;
@@ -413,13 +451,24 @@ pub async fn run(codec: &'static str, secs: u64, drift_ppm: f64, way: Way) -> Ru
         shim,
         card,
         sent,
+        sender,
+        note,
     }
 }
 
 /// A recorded run played back: what luchd sent, through `bad`, the sender's clock `drift_ppm` off, into luch-recv's
-/// playout and a card that takes 5 ms every 5 ms, all on a simulated clock (µs). `red`: the copies of earlier frames
-/// in each packet are read, as luch-recv's session reads them; else they are left unread, as an older receiver would.
-pub fn replay(sent: &[Sent], codec: &str, drift_ppm: f64, bad: Bad, red: bool) -> Replayed {
+/// playout and a card that takes 5 ms every 5 ms, all on a simulated clock (µs). `red`: what follows each frame
+/// (copies of earlier frames, or the code's repair symbols) is read, as luch-recv's session reads it; else it is
+/// left unread, as an older receiver would. `code_wait_us`: how long the playout is told to wait for a frame the
+/// code brings back.
+pub fn replay(
+    sent: &[Sent],
+    codec: &str,
+    drift_ppm: f64,
+    bad: Bad,
+    red: bool,
+    code_wait_us: i64,
+) -> Replayed {
     use luch_recv::playout::{self, Playout};
     let dec: Box<dyn playout::Decode> = if codec == crate::limits::PCM {
         Box::new(playout::Pcm)
@@ -464,6 +513,8 @@ pub fn replay(sent: &[Sent], codec: &str, drift_ppm: f64, bad: Bad, red: bool) -
     // The card's buffer after the playout, for the latency.
     const AHEAD_US: i64 = 20_000;
     let mut now = 0i64;
+    let mut code = luch_proto::fec::Decoder::new(luch_proto::fec::MAX_WINDOW as usize);
+    let (mut symbols, mut recovered) = (0u32, 0u32);
     let trace = std::env::var_os("LUCH_SOUND_TRACE").is_some();
     while now <= end {
         while let Some(&(at, i)) = next.peek() {
@@ -474,9 +525,22 @@ pub fn replay(sent: &[Sent], codec: &str, drift_ppm: f64, bad: Bad, red: bool) -
             p.push(s.seq, s.pts, s.data.clone(), at);
             if red && s.flags & luch_proto::red::FLAG != 0 {
                 let datagram = [&s.data[..], &s.copies[..]].concat();
+                // (`copies` reads from where the frame ends: the header before it does not matter to it.)
                 for (c, body) in luch_proto::red::copies(&datagram, s.data.len()) {
                     let back = s.pts.wrapping_sub(c.pts_us) as i32 as i64;
                     p.push_copy(c.seq, c.pts_us, body.to_vec(), back, at);
+                }
+            }
+            if red && s.flags & luch_proto::fec::FLAG != 0 {
+                let own = [&s.head[..], &s.data[..]].concat();
+                let datagram = [&own[..], &s.copies[..]].concat();
+                let reps = luch_proto::fec::repairs(&datagram, own.len(), s.seq);
+                symbols += reps.len() as u32;
+                for (seq, back) in code.packet(s.seq, &own, &reps) {
+                    if let Some((c, body)) = luch_proto::fec::recovered(seq, &back) {
+                        recovered += 1;
+                        p.push_code(c.seq, c.pts_us, body.to_vec(), code_wait_us, at);
+                    }
                 }
             }
             next.next();
@@ -533,6 +597,12 @@ pub fn replay(sent: &[Sent], codec: &str, drift_ppm: f64, bad: Bad, red: bool) -
         stats: p.stats.clone(),
         net,
         packets: media.len(),
+        code: (symbols, recovered),
+        bytes_per_packet: media
+            .iter()
+            .map(|s| s.head.len() + s.data.len() + s.copies.len())
+            .sum::<usize>() as f64
+            / media.len() as f64,
     }
 }
 
@@ -542,6 +612,7 @@ fn pack(sent: &[Sent]) -> Vec<u8> {
         b.extend_from_slice(&s.seq.to_le_bytes());
         b.extend_from_slice(&s.pts.to_le_bytes());
         b.push(s.flags);
+        b.extend_from_slice(&s.head);
         b.extend_from_slice(&(s.data.len() as u32).to_le_bytes());
         b.extend_from_slice(&s.data);
         b.extend_from_slice(&(s.copies.len() as u32).to_le_bytes());
@@ -553,17 +624,19 @@ fn pack(sent: &[Sent]) -> Vec<u8> {
 fn unpack(mut b: &[u8]) -> Vec<Sent> {
     let mut out = Vec::new();
     let u32at = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
-    while b.len() >= 17 {
-        let len = u32at(b, 9) as usize;
-        let more = u32at(b, 13 + len) as usize;
+    const H: usize = luch_proto::wire::HEADER;
+    while b.len() >= 17 + H {
+        let len = u32at(b, 9 + H) as usize;
+        let more = u32at(b, 13 + H + len) as usize;
         out.push(Sent {
             seq: u32at(b, 0),
             pts: u32at(b, 4),
             flags: b[8],
-            data: b[13..13 + len].to_vec(),
-            copies: b[17 + len..17 + len + more].to_vec(),
+            head: b[9..9 + H].try_into().unwrap(),
+            data: b[13 + H..13 + H + len].to_vec(),
+            copies: b[17 + H + len..17 + H + len + more].to_vec(),
         });
-        b = &b[17 + len + more..];
+        b = &b[17 + H + len + more..];
     }
     out
 }
@@ -576,6 +649,10 @@ pub struct Replayed {
     /// The network: passed, lost, reordered.
     pub net: (u32, u32, u32),
     pub packets: usize,
+    /// The code: repair symbols that came, and frames it brought back.
+    pub code: (u32, u32),
+    /// The datagrams' mean size as sent, trailer included.
+    pub bytes_per_packet: f64,
 }
 
 /// Nobody at the receiver: the plain port lets this sender in by `allow_plain`.
@@ -597,6 +674,9 @@ pub const NETEM: Bad = Bad {
     jitter_ms: 10.0,
     reorder: 0.02,
 };
+
+/// What the playout waits for a frame the code brings back when `start` tells no other: one 5 ms frame.
+const CODE_WAIT_US: i64 = 5_000;
 
 fn secs() -> u64 {
     std::env::var("LUCH_SOUND_TEST_SECS")
@@ -637,7 +717,7 @@ async fn a_good_network_and_one_clock_are_clean() {
         jitter_ms: 0.0,
         reorder: 0.0,
     };
-    let r = run(crate::limits::OPUS, 8, 0.0, Way::Live(good)).await;
+    let r = run(crate::limits::OPUS, 8, 0.0, Way::Live(good), COPIES).await;
     print("opus, good network", &r);
     assert!(r.report.seconds > 5.0, "{}", r.report.summary());
     assert!(
@@ -659,14 +739,24 @@ async fn a_good_network_and_one_clock_are_clean() {
 
 /// luchd's tone recorded for `secs`, its clock `ppm` off: the packets as it sent them.
 async fn recorded(codec: &'static str, secs: u64, ppm: f64) -> Vec<Sent> {
+    recorded_with(codec, secs, ppm, COPIES).await
+}
+
+/// The same, its sound protected as `ask` says.
+async fn recorded_with(codec: &'static str, secs: u64, ppm: f64, ask: Ask) -> Vec<Sent> {
     // LUCH_SOUND_TEST_KEEP: the packets kept there, and taken from there by the next run (a replay to look into).
-    let file = std::env::var("LUCH_SOUND_TEST_KEEP")
-        .ok()
-        .map(|d| format!("{d}/sent-{}-{secs}.bin", codec.replace('/', "-")));
+    // (`sent2`: with each datagram's header, which `sent` files did not keep.)
+    let file = std::env::var("LUCH_SOUND_TEST_KEEP").ok().map(|d| {
+        format!(
+            "{d}/sent2-{}-{secs}-{}.bin",
+            codec.replace('/', "-"),
+            ask.repair.word().replace(':', "-")
+        )
+    });
     let sent = match file.as_deref().and_then(|f| std::fs::read(f).ok()) {
         Some(b) => unpack(&b),
         None => {
-            let sent = run(codec, secs, ppm, Way::Record).await.sent;
+            let sent = run(codec, secs, ppm, Way::Record, ask).await.sent;
             if let Some(f) = &file {
                 let _ = std::fs::write(f, pack(&sent));
             }
@@ -683,7 +773,7 @@ async fn recorded(codec: &'static str, secs: u64, ppm: f64) -> Vec<Sent> {
 
 /// The packets played through the bad network on the simulated clock, the copies in them read or not.
 fn replayed(sent: &[Sent], codec: &str, secs: u64, ppm: f64, red: bool) -> Replayed {
-    let p = replay(sent, codec, ppm, NETEM, red);
+    let p = replay(sent, codec, ppm, NETEM, red, CODE_WAIT_US);
     let report = p.report.as_ref().unwrap();
     let how = format!(
         "{codec} {ppm:+} ppm{}",
@@ -784,11 +874,256 @@ async fn pcm_through_a_bad_network_and_a_slow_clock_has_no_crackle() {
     kept_up(&p.stats);
 }
 
+const CODE_4_1: luch_proto::repair::Mode = luch_proto::repair::Mode::Code {
+    window: 4,
+    repairs: 1,
+    wait_ms: None,
+};
+
+/// luchd's Opus protected by the sliding-window code (asked for as `luchctl audio repair code` asks), recorded, then
+/// played through the bad network with the repair symbols read and left unread, the same losses both times: every
+/// frame carries the code's flag and no copies, most lost frames are played from what the code brought back, and
+/// the take has no discontinuity.
+#[tokio::test(flavor = "multi_thread")]
+async fn opus_with_the_code_through_a_bad_network_has_no_crackle() {
+    if !luch_recv::player::plays_opus() {
+        return eprintln!("no Opus here: skipped");
+    }
+    let secs = secs().min(30);
+    let codec = crate::limits::OPUS;
+    let ask = Ask {
+        repair: CODE_4_1,
+        older_receiver: false,
+    };
+    let sent = recorded_with(codec, secs, 200.0, ask).await;
+    assert!(
+        sent.iter()
+            .filter(|s| s.flags & luch_proto::wire::F_CONFIG == 0)
+            .all(|s| s.flags & luch_proto::fec::FLAG != 0 && s.flags & luch_proto::red::FLAG == 0),
+        "luch-recv lists hw.audio_code and the code was asked for: every frame carries symbols, none copies"
+    );
+    assert!(
+        sent.iter()
+            .filter(|s| s.flags & luch_proto::wire::F_CONFIG != 0)
+            .all(|s| s.copies.is_empty()),
+        "an OpusHead carries no symbols"
+    );
+    let without = replayed(&sent, codec, secs, 200.0, false);
+    let with = replayed(&sent, codec, secs, 200.0, true);
+    eprintln!(
+        "[sound path] the code: {:.0} B a packet; symbols {} brought back {} of {} lost; concealed {} -> {}, played \
+         from the code {}, target {:.1} -> {:.1} ms, audio_ms p99 {:.1} -> {:.1}",
+        with.bytes_per_packet,
+        with.code.0,
+        with.code.1,
+        with.net.1,
+        without.stats.plc,
+        with.stats.plc,
+        with.stats.repaired_code,
+        without.stats.target_ms,
+        with.stats.target_ms,
+        without.stats.audio_ms_at(0.99),
+        with.stats.audio_ms_at(0.99)
+    );
+    assert_eq!(without.code, (0, 0));
+    assert_eq!(with.stats.repaired, with.stats.repaired_code);
+    assert!(
+        with.code.1 * 10 > with.net.1 * 8,
+        "most lost frames come back: {:?} of {}",
+        with.code,
+        with.net.1
+    );
+    assert!(
+        with.stats.repaired_code * 10 > with.net.1 * 8,
+        "and are played: {:?}",
+        with.stats
+    );
+    assert!(with.stats.plc < without.stats.plc, "{:?}", with.stats);
+    // One symbol of a frame's size (and its header) beside each frame: less than the copies' two frames more.
+    assert!(with.bytes_per_packet < 300.0, "{}", with.bytes_per_packet);
+    let r = with.report.unwrap();
+    assert!(r.events.is_empty(), "{}", r.summary());
+    kept_up(&with.stats);
+}
+
+/// Each way of protecting the sound, end to end by the wall clock: luchd's tone through a network that loses 3 % of
+/// the packets to a real luch-recv. What `start` told, what the packets carried and what each repair brought are in
+/// both sides' stats, and in the one line the log gets when the session ends. Asked for the code with a receiver
+/// that does not say it decodes it, luchd sends copies and says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_repair_is_used_and_counted_from_luchd_to_luch_recv() {
+    if !luch_recv::player::plays_opus() {
+        return eprintln!("no Opus here: skipped");
+    }
+    use luch_proto::repair::Mode;
+    let lossy = Bad {
+        loss: 0.03,
+        delay_ms: 1.0,
+        jitter_ms: 0.0,
+        reorder: 0.0,
+    };
+    let mut bytes = Vec::new();
+    for (asked, older_receiver, used) in [
+        (Mode::None, false, "none"),
+        (Mode::Copies, false, "copies"),
+        (CODE_4_1, false, "code"),
+        (CODE_4_1, true, "copies"),
+    ] {
+        let ask = Ask {
+            repair: asked,
+            older_receiver,
+        };
+        let r = run(crate::limits::OPUS, 6, 0.0, Way::Live(lossy), ask).await;
+        let how = format!(
+            "asked {}{}",
+            asked.word(),
+            if older_receiver {
+                ", a receiver without hw.audio_code"
+            } else {
+                ""
+            }
+        );
+        let line = crate::sound_summary(&json!({"sender": r.sender, "receiver": r.receiver}));
+        eprintln!(
+            "[sound path] {how}: shim lost {} of {}; {}",
+            r.shim.1,
+            r.shim.0 + r.shim.1,
+            line.clone().unwrap_or_default()
+        );
+        let (tx, rx) = (&r.sender["audio"], &r.receiver["audio"]);
+        let n = |k: &str| {
+            rx[k]
+                .as_u64()
+                .unwrap_or_else(|| panic!("{how}: no {k} in {rx}"))
+        };
+        assert_eq!(tx["repair"], used, "{how}: {tx}");
+        assert_eq!(rx["repair"], used, "{how}: {rx}");
+        assert!(tx["frames"].as_u64() > Some(800), "{how}: {tx}");
+        assert!(n("frames") > 800 && n("frames_lost") > 5, "{how}: {rx}");
+        assert!(line.is_some_and(|l| l.starts_with(&format!("repair {used}"))));
+        // Only the fallback is worth a line in the log.
+        assert_eq!(r.note.is_some(), older_receiver, "{how}: {:?}", r.note);
+        if let Some(note) = &r.note {
+            assert!(
+                note.contains("code:4:1 was asked for") && note.ends_with("copies instead"),
+                "{note}"
+            );
+        }
+        match used {
+            "none" => {
+                assert_eq!((n("repaired"), n("code_symbols")), (0, 0), "{how}: {rx}");
+                assert!(n("plc") > 0 && n("concealed_ms") > 0, "{how}: {rx}");
+            }
+            "copies" => {
+                assert_eq!(
+                    (n("code_symbols"), n("code_recovered"), n("repaired_code")),
+                    (0, 0, 0),
+                    "{how}: {rx}"
+                );
+                assert!(n("repaired_copy") > 0, "{how}: {rx}");
+            }
+            _ => {
+                assert_eq!(
+                    (tx["repair_window"].as_u64(), tx["repair_repairs"].as_u64()),
+                    (Some(4), Some(1)),
+                    "{how}: {tx}"
+                );
+                assert_eq!(
+                    (
+                        n("repair_window"),
+                        n("repair_repairs"),
+                        rx["repair_wait_ms"].as_f64()
+                    ),
+                    (4, 1, Some(5.0)),
+                    "{how}: {rx}"
+                );
+                assert_eq!(n("repaired_copy"), 0, "{how}: {rx}");
+                assert!(n("code_symbols") > 800, "{how}: {rx}");
+                // A frame lost alone comes back with the next packet; two in a row with the two after. At 3 %
+                // nearly all do, whatever the machine's timing.
+                assert!(
+                    n("code_recovered") * 10 >= n("frames_lost") * 7,
+                    "{how}: {rx}"
+                );
+                assert!(n("repaired_code") > 0, "{how}: {rx}");
+            }
+        }
+        bytes.push(tx["bytes_per_packet"].as_f64().unwrap());
+        // The receiver counted what luchd sent: the same datagrams, less those lost.
+        let rx_bytes = rx["bytes_per_packet"].as_f64().unwrap();
+        assert!(
+            (rx_bytes - bytes[bytes.len() - 1]).abs() < 10.0,
+            "{how}: {tx} {rx}"
+        );
+    }
+    // The frames alone, the code's one symbol beside each, the copies' two frames more.
+    assert!(
+        bytes[0] < bytes[2] && bytes[2] < bytes[1] && (bytes[1] - bytes[3]).abs() < 5.0,
+        "{bytes:?}"
+    );
+}
+
+/// Every way of repair on the bad network at 1, 3 and 5 % loss, 60 s of luchd's Opus each, the same losses for all:
+/// the numbers for docs/audio.md. Not run by default: it records a minute of sound for each way.
+/// `LUCH_SOUND_TEST_KEEP=dir cargo test -p luchd --release -- --ignored repairs_table --nocapture`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "records a minute of sound for each of five ways of repair; run it for the table in docs/audio.md"]
+async fn repairs_table() {
+    use luch_proto::repair::Mode;
+    let code = |window, repairs| Mode::Code {
+        window,
+        repairs,
+        wait_ms: None,
+    };
+    for (name, repair, read) in [
+        ("none", Mode::None, false),
+        ("copies n-2, n-4", Mode::Copies, true),
+        ("code w4 r1", code(4, 1), true),
+        ("code w8 r2", code(8, 2), true),
+        ("code w16 r3", code(16, 3), true),
+    ] {
+        let ask = Ask {
+            repair,
+            older_receiver: false,
+        };
+        let sent = recorded_with(crate::limits::OPUS, 60, 200.0, ask).await;
+        for loss in [0.01, 0.03, 0.05] {
+            let p = replay(
+                &sent,
+                crate::limits::OPUS,
+                200.0,
+                Bad { loss, ..NETEM },
+                read,
+                CODE_WAIT_US,
+            );
+            let r = p.report.unwrap();
+            let s = &p.stats;
+            eprintln!(
+                "[repairs table] {name}, loss {loss}: {:.0} B a packet, discontinuities {}, lost {}, concealed {} ms, \
+                 stretched {} ms, from a copy {}, from the code {} (brought back {}), left out {}, target {:.1} ms, \
+                 lag p50 {:.0} p95 {:.0} ms",
+                p.bytes_per_packet,
+                r.events.len(),
+                p.net.1,
+                s.concealed_ms,
+                s.stretched_ms,
+                s.repaired - s.repaired_code,
+                s.repaired_code,
+                p.code.1,
+                s.accelerated,
+                s.target_ms,
+                s.lag_ms_at(0.5),
+                s.lag_ms_at(0.95)
+            );
+        }
+    }
+}
+
 /// Copies on the bad network, its loss 1 and 3 %, over 60 s and 10 min of luchd's Opus: the numbers for
 /// docs/audio.md. `LUCH_SOUND_TEST_KEEP=dir cargo test -p luchd --release -- --ignored copies_table --nocapture` (the
 /// packets recorded once, kept there, and replayed from there by the next run).
 #[tokio::test(flavor = "multi_thread")]
-#[ignore]
+#[ignore = "records 60 s and 10 min of sound and replays each four times; run it for the table in docs/audio.md"]
 async fn copies_table() {
     for secs in [60, 600] {
         let sent = recorded(crate::limits::OPUS, secs, 200.0).await;
@@ -800,6 +1135,7 @@ async fn copies_table() {
                     200.0,
                     Bad { loss, ..NETEM },
                     red,
+                    CODE_WAIT_US,
                 );
                 let r = p.report.unwrap();
                 let s = &p.stats;
@@ -824,7 +1160,7 @@ async fn copies_table() {
 
 /// Ten minutes of each: `cargo test -p luchd -- --ignored ten_minutes --nocapture`.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore]
+#[ignore = "records ten minutes of Opus and of PCM: too long for every run"]
 async fn ten_minutes_of_each_have_no_crackle() {
     let opus = recorded(crate::limits::OPUS, 600, 200.0).await;
     let r = with_and_without_copies(&opus, 600, 200.0).report.unwrap();

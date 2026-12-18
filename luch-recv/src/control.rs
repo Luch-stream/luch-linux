@@ -165,6 +165,11 @@ fn caps_of(dec: &[media::Decoder], sound: &[&str]) -> Welcome {
             video: Some(video),
             audio: Some(sound.iter().map(|s| s.to_string()).collect()),
             audio_red: Some(true),
+            // The sliding-window code too (PROTOCOL.md 4, audio): a sender uses it only when asked to.
+            audio_code: Some(luch_proto::msg::AudioCode {
+                window: luch_proto::fec::MAX_WINDOW,
+                repairs: luch_proto::fec::MAX_REPAIRS,
+            }),
             display: Some(Display {
                 kind: Some("desktop".into()),
                 ..Default::default()

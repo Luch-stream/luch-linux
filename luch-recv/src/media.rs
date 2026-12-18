@@ -92,6 +92,9 @@ pub trait AudioOut: Send {
     fn push(&self, seq: u32, pts: u32, packet: &[u8]);
     /// A copy of an earlier frame from a packet's trailer, `back_us` behind that packet's own (PROTOCOL.md 4).
     fn push_copy(&self, seq: u32, pts: u32, packet: &[u8], back_us: i32);
+    /// A frame the sliding-window code brought back (PROTOCOL.md 4, audio, "The code"); `wait_us` is how long the
+    /// session waits for one.
+    fn push_code(&self, seq: u32, pts: u32, packet: &[u8], wait_us: i32);
     /// The playout's numbers for the stats (PROTOCOL.md 4, `audio`).
     fn stats(&self) -> playout::Stats;
     fn error(&self) -> Option<(String, bool)>;
@@ -302,6 +305,14 @@ impl AudioOut for Paced {
             .lock()
             .unwrap()
             .push_copy(seq, pts, packet.to_vec(), back_us as i64, now);
+    }
+
+    fn push_code(&self, seq: u32, pts: u32, packet: &[u8], wait_us: i32) {
+        let now = self.now();
+        self.playout
+            .lock()
+            .unwrap()
+            .push_code(seq, pts, packet.to_vec(), wait_us as i64, now);
     }
 
     fn stats(&self) -> playout::Stats {

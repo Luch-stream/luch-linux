@@ -7,7 +7,8 @@ use crate::media::{self, AudioOut, Media, VideoOut};
 use crate::no_picture::Watch;
 use luch_proto::{
     crypt::Seal,
-    red,
+    fec, red,
+    repair::Mode,
     wire::{self, Header, F_CONFIG, HEADER, KIND_AUDIO},
 };
 use serde_json::{json, Value};
@@ -169,6 +170,8 @@ pub struct Session {
     /// For the end's line: who, and "mirror" or "audio".
     sender: String,
     mode: &'static str,
+    /// The sound's numbers, for the end's line.
+    sound: Arc<AudioStats>,
 }
 
 impl Session {
@@ -202,6 +205,11 @@ impl Drop for Session {
             self.mode,
             self.watch.counts()
         );
+        // How the sound's repair fared (docs/audio.md): one line, read when a test of copies against the code failed.
+        let detail = self.sound.detail.lock().unwrap().clone();
+        if let Some(line) = luch_proto::repair::summary(&Value::Null, &detail) {
+            eprintln!("[luch-recv] {}: sound: {line}", self.sender);
+        }
         // The players ended with their threads: what they freed goes back to the system.
         give_back_memory();
     }
@@ -228,15 +236,74 @@ struct AudioStats {
     detail: std::sync::Mutex<Value>,
 }
 
-/// The stats' `audio`: the playout's counts since the start and its latency over the last 2 s (docs/audio.md).
-fn audio_detail(s: &crate::playout::Stats) -> Value {
-    json!({
+/// What the sound thread counts of the packets as they come: how the sound is protected and what each way of repair
+/// brought (PROTOCOL.md 4, "Sound stats").
+struct Repairs {
+    /// What `start` said (None: an older sender, which says nothing), and whether any packet carried copies.
+    said: Option<Mode>,
+    copies_seen: bool,
+    frame_ms: f64,
+    /// Sound frames that came in their own packets, those of the sequence so far that did not, and the datagrams'
+    /// bytes.
+    frames: u32,
+    lost: u32,
+    bytes: u64,
+    /// Repair symbols that came, and frames the code brought back (played or not).
+    symbols: u32,
+    recovered: u32,
+}
+
+impl Repairs {
+    fn new(said: Option<Mode>, frame_ms: f64) -> Repairs {
+        Repairs {
+            said,
+            copies_seen: false,
+            frame_ms,
+            frames: 0,
+            lost: 0,
+            bytes: 0,
+            symbols: 0,
+            recovered: 0,
+        }
+    }
+
+    /// The mode in use: what `start` said, else what the packets carry.
+    fn mode(&self) -> Mode {
+        self.said.unwrap_or(if self.copies_seen {
+            Mode::Copies
+        } else {
+            Mode::None
+        })
+    }
+}
+
+/// The stats' `audio`: the playout's counts since the start and its latency over the last 2 s (docs/audio.md), and
+/// how the repair fares.
+fn audio_detail(s: &crate::playout::Stats, r: &Repairs) -> Value {
+    let mode = r.mode();
+    let mut v = json!({
         "underruns": s.underruns, "overflow_dropped": s.overflow_dropped, "accelerated": s.accelerated, "plc": s.plc, "stretched": s.stretched, "late": s.late,
         "repaired": s.repaired,
         "dropped": s.dropped, "repeated": s.repeated, "resyncs": s.resyncs,
         "target_ms": round1(s.target_ms), "jitter_ms": round1(s.jitter_ms),
         "audio_ms_p50": round1(s.audio_ms_at(0.5)), "audio_ms_p99": round1(s.audio_ms_at(0.99)),
-    })
+        "repair": mode.name(),
+        "frames": r.frames, "frames_lost": r.lost,
+        "bytes_per_packet": round1(r.bytes as f64 / r.frames.max(1) as f64),
+        "repaired_copy": s.repaired - s.repaired_code, "repaired_code": s.repaired_code,
+        "code_symbols": r.symbols, "code_recovered": r.recovered,
+        "concealed_ms": s.concealed_ms.round() as u64, "stretched_ms": s.stretched_ms.round() as u64,
+        "lag_ms_p50": s.lag_ms_at(0.5) as u64, "lag_ms_p95": s.lag_ms_at(0.95) as u64,
+    });
+    if let Mode::Code {
+        window, repairs, ..
+    } = mode
+    {
+        v["repair_window"] = json!(window);
+        v["repair_repairs"] = json!(repairs);
+        v["repair_wait_ms"] = json!(round1(mode.wait_us(r.frame_ms) as f64 / 1000.0));
+    }
+    v
 }
 
 impl Session {
@@ -257,6 +324,9 @@ impl Session {
         } else {
             None
         };
+        // How the sound is protected (PROTOCOL.md 4, audio): said only by a sender that read `hw.audio_code` here.
+        let repair = Mode::of_start(&msg["audio"]);
+        let audio_frame_ms = msg["audio"]["frame_ms"].as_f64().unwrap_or(5.0);
         let audio = match audio_msg {
             Some(a) => {
                 let codec = a.get("codec").and_then(Value::as_str).unwrap_or("");
@@ -281,7 +351,7 @@ impl Session {
             asock.local_addr().map_err(|e| e.to_string())?.port(),
         );
         eprintln!(
-            "[luch-recv] {}: {mode}{}{}{} on {}:{}/{}",
+            "[luch-recv] {}: {mode}{}{}{}{} on {}:{}/{}",
             p.sender,
             match &video {
                 Some(_) => format!(
@@ -298,6 +368,10 @@ impl Session {
                 (Some(_), _) => ", Opus sound",
                 _ => "",
             },
+            match (&audio, repair) {
+                (Some(_), Some(m)) => format!(" (repair {})", m.word()),
+                _ => String::new(),
+            },
             if p.key.is_some() { ", sealed" } else { "" },
             p.local,
             ports.0,
@@ -307,6 +381,7 @@ impl Session {
         let alive = Arc::new(AtomicBool::new(true));
         let seal = |k: &Option<[u8; 16]>| k.as_ref().and_then(|k| Seal::new(k));
         let astats = Arc::new(AudioStats::default());
+        let sound_stats = astats.clone();
         let has_video = video.is_some();
         let watch = Arc::new(Watch::new(
             p.no_picture.clone(),
@@ -326,6 +401,7 @@ impl Session {
                         sound(
                             asock,
                             audio,
+                            Repairs::new(repair, audio_frame_ms),
                             peer,
                             s,
                             &astats,
@@ -380,6 +456,7 @@ impl Session {
             watch,
             sender: p.sender,
             mode,
+            sound: sound_stats,
         })
     }
 }
@@ -560,6 +637,7 @@ fn round1(v: f64) -> f64 {
 fn sound(
     sock: UdpSocket,
     player: Option<Box<dyn AudioOut>>,
+    mut count: Repairs,
     peer: IpAddr,
     seal: Option<Seal>,
     stats: &AudioStats,
@@ -572,6 +650,18 @@ fn sound(
     let (mut seal_failed, mut got, mut span) = (0u32, 0u32, None::<(u32, u32)>);
     let mut tick = Instant::now();
     let mut packets = 0u32;
+    // The code's side (PROTOCOL.md 4, audio, "The code"): made with the first packet that carries symbols, for the
+    // window `start` said (the longest this receiver takes, if it said none); and how long the playout waits.
+    let mut code: Option<fec::Decoder> = None;
+    let window = match count.said {
+        Some(Mode::Code { window, .. }) => window,
+        _ => fec::MAX_WINDOW,
+    };
+    let wait_us = match count.said {
+        Some(m @ Mode::Code { .. }) => m.wait_us(count.frame_ms),
+        _ => (count.frame_ms * 1000.0) as i64,
+    } as i32;
+    luch_proto::crash::set_tag("audio_repair", &count.mode().word());
     while !stop.load(Ordering::Relaxed) && alive.load(Ordering::Relaxed) {
         // Each second, packets or not (the counts go on while the network is silent).
         if let (true, Some(p)) = (tick.elapsed() >= Duration::from_secs(1), &player) {
@@ -583,7 +673,12 @@ fn sound(
             stats
                 .decoded
                 .store(p.shown().frames.load(Ordering::Relaxed), Ordering::Relaxed);
-            *stats.detail.lock().unwrap() = audio_detail(&a);
+            let detail = audio_detail(&a, &count);
+            // An error reported from now on says how the sound fared (docs/crash-reports.md).
+            if let Some(line) = luch_proto::repair::summary(&Value::Null, &detail) {
+                luch_proto::crash::set_extra("sound", &line);
+            }
+            *stats.detail.lock().unwrap() = detail;
             if let Some(o) = out {
                 let _ = o.send(line(json!({
                     "t": "stats", "decode_ms": 0.0, "host_ms": 0.0, "fps": 0,
@@ -638,10 +733,36 @@ fn sound(
         }
         got += 1;
         let lost = (top.wrapping_sub(*first) + 1).saturating_sub(got);
+        (count.frames, count.lost) = (got, lost);
+        count.bytes += n as u64;
         p.push(h.seq, h.pts_us, &frame);
+        // Repair symbols of the sliding-window code (PROTOCOL.md 4, audio): with this frame's datagram as it came
+        // (it opened, so it is the sender's), they may bring earlier frames back, each the datagram it was sent as:
+        // opened with its own header, as a copy is, and played in its place.
+        let own = HEADER + h.len as usize;
+        if h.flags & fec::FLAG != 0 && own <= n {
+            let symbols = fec::repairs(&buf[..n], own, h.seq);
+            count.symbols += symbols.len() as u32;
+            let dec = code.get_or_insert_with(|| fec::Decoder::new(window as usize));
+            for (seq, datagram) in dec.packet(h.seq, &buf[..own], &symbols) {
+                let Some((c, body)) = fec::recovered(seq, &datagram) else {
+                    continue;
+                };
+                let mut back = body.to_vec();
+                if seal
+                    .as_ref()
+                    .is_some_and(|s| !s.open(&c.to_bytes(), &mut back))
+                {
+                    continue;
+                }
+                count.recovered += 1;
+                p.push_code(c.seq, c.pts_us, &back, wait_us);
+            }
+        }
         // Copies of earlier frames (PROTOCOL.md 4, audio), each sealed under its own header: in the place of any
         // that has not come.
         if h.flags & red::FLAG != 0 {
+            count.copies_seen = true;
             for (c, body) in red::copies(&buf[..n], HEADER + h.len as usize) {
                 let back = h.seq.wrapping_sub(c.seq);
                 if back == 0 || back > red::MAX_BACK {
@@ -665,6 +786,11 @@ fn sound(
         packets += 1;
         stats.lost.store(lost + seal_failed, Ordering::Relaxed);
     }
+    // For the end's line: the numbers as they stood at the last packet, not at the last whole second.
+    if let Some(p) = &player {
+        *stats.detail.lock().unwrap() = audio_detail(&p.stats(), &count);
+    }
+    luch_proto::crash::set_extra("sound", "");
 }
 
 #[cfg(test)]

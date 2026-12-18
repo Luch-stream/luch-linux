@@ -475,6 +475,10 @@ fn every_field() -> Welcome {
             video: Some([("video/hevc".to_string(), decoder)].into()),
             audio: s(&["audio/opus", "audio/pcm"]),
             audio_red: Some(true),
+            audio_code: Some(AudioCode {
+                window: 32,
+                repairs: 4,
+            }),
             play: Some(Play {
                 v: Some(1),
                 video: Some(
@@ -730,6 +734,12 @@ fn the_other_types_have_every_field_of_their_schemas() {
             channels: Some(2),
             frame_ms: Some(5.0),
             sync: Some(true),
+            repair: Some(StartAudioRepair {
+                mode: "code".into(),
+                window: Some(4),
+                repairs: Some(1),
+                wait_ms: Some(5.0),
+            }),
         }),
         watch_device: Some(true),
         group: Some(

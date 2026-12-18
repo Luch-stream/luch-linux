@@ -34,6 +34,7 @@ pub use luch_proto::session::{kbps_for, session_size, AUDIO_BPS, AUDIO_FRAME_MS,
 use luch_proto::wire::{
     self, header, opus_head, F_CONFIG, F_IDR, HEADER, KIND_AUDIO, KIND_VIDEO, SHARD,
 };
+use luch_proto::{fec, repair};
 
 /// Latest numbers for one mirroring session, shared with D-Bus `Stats`.
 pub type Stats = Arc<Mutex<Value>>;
@@ -181,9 +182,11 @@ pub struct Target {
     pub audio: Option<Value>,
     /// The format the session's sound is captured in (limits::agree): Opus, or raw PCM (limits::PCM).
     pub sound: &'static str,
-    /// Each sound packet carries copies of earlier frames (limits::agree_red, PROTOCOL.md 4): to every receiver of the
-    /// sound at the start, and to one that joins later if it reads them.
-    pub red: bool,
+    /// How the sound is protected against loss (PROTOCOL.md 4, audio): copies of earlier frames in each packet
+    /// (limits::agree_red), the sliding-window code when it was asked for and every receiver of the sound decodes
+    /// it, or nothing (`repair::Mode::agree`). To every receiver of the sound at the start; one that joins later
+    /// gets it if it reads it, copies in place of a code it does not decode.
+    pub repair: repair::Mode,
     /// Sound only, like a speaker (PROTOCOL.md 4d): no capture of the screen, no video stream.
     pub audio_only: bool,
     /// The scale of a virtual monitor (display::virtual_scale): 2 for an iPad, so its desktop is at Retina size.
@@ -332,6 +335,8 @@ pub struct Member {
     pub plays: Vec<&'static str>,
     /// It reads redundant copies of sound frames (limits::reads_red).
     pub red: bool,
+    /// What it decodes of the sliding-window code (`hw.audio_code`), None for a receiver that does not.
+    pub code: Option<repair::Decodes>,
     pub cmd: mpsc::Sender<Cmd>,
     pub events: broadcast::Receiver<Value>,
     /// The codecs it shows (luch_proto::session::shows): what a group's picture may be in while it is a member.
@@ -888,6 +893,36 @@ fn port_of(ready: &Value, k: &str) -> Option<u16> {
 }
 
 /// A member's start: the streams of its role, and its part of the group.
+/// Puts how the sound is protected into a start's `audio` block (`repair`, PROTOCOL.md 4, audio), for a receiver
+/// that decodes the code (`decodes`: its `hw.audio_code`) and so knows the field. Any other receiver's start stays
+/// as it always was: it reads copies off the packets' flags.
+pub fn say_repair(audio: &mut Option<Value>, mode: repair::Mode, decodes: Option<repair::Decodes>) {
+    if let (Some(a), Some(_)) = (audio.as_mut(), decodes) {
+        a["repair"] = mode.to_value();
+    }
+}
+
+/// The sender's `audio` in luchd's Stats (docs/dbus.md): how the sound is protected, the frames sent so far and the
+/// mean size of their datagrams, trailers included.
+fn sender_audio(mode: repair::Mode, audio: &Tx) -> Value {
+    let packets = audio.sound_packets.load(Ordering::Relaxed);
+    let bytes = audio.sound_bytes.load(Ordering::Relaxed);
+    let mut v = json!({
+        "repair": mode.name(),
+        "frames": audio.seq.load(Ordering::Relaxed),
+        "bytes_per_packet": round1(bytes as f64 / packets.max(1) as f64),
+    });
+    if let repair::Mode::Code {
+        window, repairs, ..
+    } = mode
+    {
+        v["repair_window"] = json!(window);
+        v["repair_repairs"] = json!(repairs);
+        v["repair_wait_ms"] = json!(round1(mode.wait_us(AUDIO_FRAME_MS as f64) as f64 / 1000.0));
+    }
+    v
+}
+
 fn member_start(
     video: &Value,
     audio: &Option<Value>,
@@ -1910,16 +1945,58 @@ pub struct Dest {
     /// It joined a stream already running: it gets nothing before the frame it can start from (a picture's IDR, the
     /// sound's OpusHead), so that it never decodes a P-frame of a picture it never had.
     waiting: AtomicBool,
-    /// Its sound packets carry copies of the frames sent to it before (PROTOCOL.md 4, audio).
+    /// Its sound packets carry copies of the frames sent to it before, or repair symbols over them (PROTOCOL.md 4,
+    /// audio).
     red: Copies,
 }
 
-/// The sound frames sent to one receiver lately, as they went (sealed for it, with its D), to copy into its next
-/// packets; None for a receiver that does not read copies.
-type Copies = Option<Mutex<red::Sent>>;
+/// The sound frames sent to one receiver lately, as they went (sealed for it, with its D): to copy into its next
+/// packets, or to sum into their repair symbols.
+enum Protect {
+    /// (Boxed: its ring of nine frames is six times the code's size, and one receiver has one or the other.)
+    Copies(Box<red::Sent>),
+    Code(fec::Encoder),
+}
 
-fn copies(on: bool) -> Copies {
-    on.then(|| Mutex::new(red::Sent::new(AUDIO_FRAME_MS)))
+impl Protect {
+    /// The flag a frame protected this way carries in its header.
+    fn flag(&self) -> u8 {
+        match self {
+            Protect::Copies(_) => red::FLAG,
+            Protect::Code(_) => fec::FLAG,
+        }
+    }
+
+    /// The trailer after frame `seq`'s datagram, and the frame kept for the next ones.
+    fn append(&mut self, packet: &mut Vec<u8>, seq: u32) {
+        match self {
+            Protect::Copies(c) => c.append(packet, seq),
+            Protect::Code(e) => e.append(packet, seq),
+        }
+    }
+}
+
+/// One receiver's protection; None for a receiver that gets the frames alone.
+type Copies = Option<Mutex<Protect>>;
+
+fn copies(mode: repair::Mode) -> Copies {
+    match mode {
+        repair::Mode::None => None,
+        repair::Mode::Copies => Some(Mutex::new(Protect::Copies(Box::new(red::Sent::new(
+            AUDIO_FRAME_MS,
+        ))))),
+        repair::Mode::Code {
+            window, repairs, ..
+        } => Some(Mutex::new(Protect::Code(fec::Encoder::new(
+            window as usize,
+            repairs,
+        )))),
+    }
+}
+
+/// The flag of a receiver's protection, 0 without any.
+fn protect_flag(r: &Copies) -> u8 {
+    r.as_ref().map_or(0, |p| p.lock().unwrap().flag())
 }
 
 impl Dest {
@@ -1966,9 +2043,9 @@ impl Dest {
         }
     }
 
-    /// Its sound packets carry copies of earlier frames when `on`.
-    fn with_red(mut self, on: bool) -> Self {
-        self.red = copies(on);
+    /// Its sound packets are protected as `mode` says.
+    fn with_repair(mut self, mode: repair::Mode) -> Self {
+        self.red = copies(mode);
         self
     }
 
@@ -2092,6 +2169,10 @@ struct Tx {
     red: Copies,
     warned: AtomicBool,
     bytes: AtomicU64,
+    /// Sound: the datagrams sent to receivers over UDP and their bytes, trailers included (a group's count every
+    /// receiver's), for the stats' bytes a packet.
+    sound_packets: AtomicU64,
+    sound_bytes: AtomicU64,
     lat_sum: AtomicU64, // host latency, 0.1 ms units, summed over frames
     /// A group's stream: its first frame carries the new-timeline flag.
     timeline: AtomicBool,
@@ -2176,8 +2257,13 @@ const BURST_GAP: Duration = Duration::from_micros(250);
 impl Tx {
     /// The same stream to several receivers (a group), each on its own socket.
     /// `to`: each receiver's interface, address, media key (from its `ready`, over TLS only) and id.
-    /// `red`: their sound packets carry copies of earlier frames.
-    fn open_many(kind: u8, to: &[MediaTo], dscp: u32, red: bool) -> std::io::Result<Self> {
+    /// `repair`: how their sound packets are protected.
+    fn open_many(
+        kind: u8,
+        to: &[MediaTo],
+        dscp: u32,
+        repair: repair::Mode,
+    ) -> std::io::Result<Self> {
         let dests = to
             .iter()
             .map(|(ifname, local, addr, key, id)| {
@@ -2188,7 +2274,7 @@ impl Tx {
                     dscp,
                     key.as_deref().and_then(Seal::new),
                 )
-                .map(|d| d.of_member(id).with_red(red))
+                .map(|d| d.of_member(id).with_repair(repair))
             })
             .collect::<std::io::Result<Vec<_>>>()?;
         Ok(Self::udp(kind, dests))
@@ -2221,6 +2307,8 @@ impl Tx {
             red: None,
             warned: AtomicBool::new(false),
             bytes: AtomicU64::new(0),
+            sound_packets: AtomicU64::new(0),
+            sound_bytes: AtomicU64::new(0),
             lat_sum: AtomicU64::new(0),
             timeline: AtomicBool::new(false),
             delay: AtomicU16::new(0),
@@ -2233,9 +2321,13 @@ impl Tx {
         }
     }
 
-    /// The web receiver's sound packets carry copies of earlier frames when `on`.
+    /// The web receiver's sound packets carry copies of earlier frames when `on` (it reads no code).
     fn with_red(mut self, on: bool) -> Self {
-        self.red = copies(on);
+        self.red = copies(if on {
+            repair::Mode::Copies
+        } else {
+            repair::Mode::None
+        });
         self
     }
 
@@ -2380,10 +2472,11 @@ impl Tx {
         } else {
             flags
         };
-        // Copies of earlier frames ride on every sound frame (not on an OpusHead) to a receiver that reads them.
+        // Copies of earlier frames, or repair symbols over them, ride on every sound frame (not on an OpusHead) to
+        // a receiver that reads them: the flag says which.
         let with_copies = |r: &Copies| {
-            if self.kind == KIND_AUDIO && !config && r.is_some() {
-                flags | red::FLAG
+            if self.kind == KIND_AUDIO && !config {
+                flags | protect_flag(r)
             } else {
                 flags
             }
@@ -2457,8 +2550,16 @@ impl Tx {
                         pkt[22..24].copy_from_slice(delay);
                         pkt.extend_from_slice(chunk);
                         // A sound frame is one datagram: the earlier ones follow it, and it is kept for the next.
-                        if let (Some(r), true) = (&d.red, pkt[1] & red::FLAG != 0 && p.len() == 1) {
+                        if let (Some(r), true) = (
+                            &d.red,
+                            pkt[1] & (red::FLAG | fec::FLAG) != 0 && p.len() == 1,
+                        ) {
                             r.lock().unwrap().append(&mut pkt, seq);
+                        }
+                        if self.kind == KIND_AUDIO && !config {
+                            self.sound_packets.fetch_add(1, Ordering::Relaxed);
+                            self.sound_bytes
+                                .fetch_add(pkt.len() as u64, Ordering::Relaxed);
                         }
                         // A lost datagram is recovered by the receiver's keyframe request; just report the first failure.
                         if let Err(e) = d.sock.send(&pkt) {
@@ -5732,6 +5833,9 @@ pub async fn run(
     };
     luch_proto::crash::set_tag("path", path);
     luch_proto::crash::set_extra("journal", "");
+    // How the sound is protected, on every error reported from this session; its numbers follow each second.
+    luch_proto::crash::set_tag("audio_repair", &t.repair.word());
+    luch_proto::crash::set_extra("sound", "");
     // Down the ladder until a rung starts: a start in its codec (a new one after a refusal, as for a new size: new
     // ports, a new key), the capture, luch-kms, and its first keyframe. An encoder that refuses before it is taken
     // down, said and reported, and the next rung starts; any other failure ends the show as before. An encoder that
@@ -5784,7 +5888,10 @@ pub async fn run(
                         let (video, audio) = if let Some(ws) = t.ws.clone() {
                             (
                                 Arc::new(Tx::ws(KIND_VIDEO, ws.video, Some(idr.clone()))),
-                                Arc::new(Tx::ws(KIND_AUDIO, ws.audio, None).with_red(t.red)),
+                                Arc::new(
+                                    Tx::ws(KIND_AUDIO, ws.audio, None)
+                                        .with_red(t.repair == repair::Mode::Copies),
+                                ),
                             )
                         } else if let Some(c) = t.cast.clone() {
                             (
@@ -5828,6 +5935,7 @@ pub async fn run(
                                 let gid = g.id.clone();
                                 let info = (gid.as_str(), g.timeline, g.mode, g.tolerance_ms);
                                 for m in g.members.iter_mut() {
+                                    say_repair(&mut m.audio, t.repair, m.code);
                                     let mut st = member_start(&video_block, &m.audio, info, &m.who);
                                     m.cmd.send(Cmd::Send(st.clone())).await.map_err(|_| {
                                         format!("{}: control channel closed", m.who.name)
@@ -5880,8 +5988,8 @@ pub async fn run(
                                 }
                             }
                             (
-                                Arc::new(Tx::open_many(KIND_VIDEO, &vto, 40, false).map_err(io)?),
-                                Arc::new(Tx::open_many(KIND_AUDIO, &ato, 48, t.red).map_err(io)?),
+                                Arc::new(Tx::open_many(KIND_VIDEO, &vto, 40, repair::Mode::None).map_err(io)?),
+                                Arc::new(Tx::open_many(KIND_AUDIO, &ato, 48, t.repair).map_err(io)?),
                             )
                         };
                         (ready, video, audio)
@@ -6440,6 +6548,13 @@ pub async fn run(
                     let mut all = json!({"sender": sender, "receiver": rx_stats, "est_ms": round1(est), "idr": idr.counters()});
                     // The GNOME extension draws the pointer on the virtual monitor by its connector (cursor.js).
                     all["sender"]["virtual_monitor"] = json!(virtual_monitor);
+                    // The sound's side of the stats, for D-Bus, the end's line and a report: not on the wire.
+                    if t.audio.is_some() {
+                        all["sender"]["audio"] = sender_audio(t.repair, &audio);
+                        if let Some(line) = repair::summary(&all["sender"]["audio"], &all["receiver"]["audio"]) {
+                            luch_proto::crash::set_extra("sound", &line);
+                        }
+                    }
                     if let Some(g) = gs.as_mut() {
                         if let Some(l) = local.as_mut() {
                             l.follow(&p);
@@ -6479,6 +6594,7 @@ pub async fn run(
                         }
                         // Sound in the session's format, or none for a member that does not play it.
                         m.audio = crate::limits::in_codec(m.audio.take(), t.sound, &m.plays);
+                        say_repair(&mut m.audio, t.repair.for_one(m.red, m.code), m.code);
                         // Its start, with the group's timeline; the session plays on while it answers.
                         let start = member_start(&video_block, &m.audio, g.info(), &m.who);
                         let tx = joined_tx.clone();
@@ -6589,7 +6705,7 @@ pub async fn run(
                         }
                         if let (true, true, Some(ap)) = (m.who.audio(), m.audio.is_some(), port_of(&r, "audio_port")) {
                             let d = Dest::open(&m.ifname, m.local, media_to(&m.ifname, m.address, ap), 48, seal()?).map_err(io)?;
-                            new.push(audio.join(d.of_member(&m.who.id).with_red(t.red && m.red)));
+                            new.push(audio.join(d.of_member(&m.who.id).with_repair(t.repair.for_one(m.red, m.code))));
                         }
                         Ok(new)
                     });
@@ -8566,6 +8682,125 @@ mod tests {
         }
     }
 
+    /// To a receiver that decodes the code and gets it, each sound frame carries repair symbols over the frames sent
+    /// to it before (flags bit6, no copies); the other receiver of the group gets the frame alone. A frame the
+    /// network lost comes back from the next packet's symbol as the datagram it went as: its header with that
+    /// receiver's D, its payload sealed with that receiver's key, opening under its own header. An OpusHead carries
+    /// no symbol.
+    #[test]
+    fn sound_carries_repair_symbols_to_a_receiver_that_decodes_them() {
+        let key = [9u8; 16];
+        let (rx_a, mut da) = pair();
+        let (rx_b, db) = pair();
+        da.seal = Seal::new(&key);
+        da.delay.store(150, Ordering::Relaxed);
+        let code = repair::Mode::Code {
+            window: 4,
+            repairs: 1,
+            wait_ms: None,
+        };
+        let tx = Tx::udp(KIND_AUDIO, vec![da.with_repair(code), db]);
+        tx.send_frame(&opus_head(), F_CONFIG, 0, 0);
+        for i in 0..8u8 {
+            tx.send_frame(&[i; 100], 0, i as u64 * 5000, 0);
+        }
+        let recv = |rx: &UdpSocket| {
+            let mut buf = [0u8; 2000];
+            let n = rx.recv(&mut buf).unwrap();
+            buf[..n].to_vec()
+        };
+        let head = recv(&rx_a);
+        let (h, rest) = wire::Header::parse(&head).unwrap();
+        assert_eq!((h.seq, h.flags), (0x8000_0000, F_CONFIG));
+        assert_eq!(rest.len(), h.len as usize, "nothing after an OpusHead");
+        let a: Vec<Vec<u8>> = (0..8).map(|_| recv(&rx_a)).collect();
+        // The receiver's side, frame 5 lost on the way.
+        let seal = Seal::new(&key).unwrap();
+        let mut dec = fec::Decoder::new(4);
+        let mut back = Vec::new();
+        for (i, p) in a.iter().enumerate() {
+            let (h, _) = wire::Header::parse(p).unwrap();
+            assert_eq!((h.seq, h.flags), (i as u32, fec::FLAG));
+            let own = HEADER + h.len as usize;
+            let symbols = fec::repairs(p, own, h.seq);
+            assert_eq!(
+                symbols.len(),
+                (i > 0) as usize,
+                "one symbol once there is a frame before"
+            );
+            if i != 5 {
+                back.extend(dec.packet(h.seq, &p[..own], &symbols));
+            }
+        }
+        assert_eq!(back.len(), 1);
+        let (seq, datagram) = &back[0];
+        assert_eq!(*seq, 5);
+        assert_eq!(datagram, &a[5][..HEADER + 100 + TAG], "the bytes that went");
+        let (h, body) = fec::recovered(*seq, datagram).unwrap();
+        assert_eq!(h.delay, 150, "with this receiver's D");
+        let mut frame = body.to_vec();
+        assert!(
+            seal.open(&h.to_bytes(), &mut frame),
+            "opens under its own header"
+        );
+        assert_eq!(frame, [5; 100]);
+        // The receiver that does not decode it: the frame and nothing else, no flag.
+        let _head = recv(&rx_b);
+        for i in 0..8u32 {
+            let p = recv(&rx_b);
+            let (h, rest) = wire::Header::parse(&p).unwrap();
+            assert_eq!((h.seq, h.flags, rest.len()), (i, 0, 100));
+        }
+        // What the stats' bytes a packet are made of: every sound datagram, trailers included, no OpusHead.
+        assert_eq!(tx.sound_packets.load(Ordering::Relaxed), 16);
+        assert_eq!(
+            tx.sound_bytes.load(Ordering::Relaxed) as usize,
+            a.iter().map(Vec::len).sum::<usize>() + 8 * (HEADER + 100)
+        );
+        let s = sender_audio(code, &tx);
+        assert_eq!(s["repair"], "code");
+        assert_eq!(
+            (s["repair_window"].as_u64(), s["repair_repairs"].as_u64()),
+            (Some(4), Some(1))
+        );
+        assert_eq!(
+            (s["frames"].as_u64(), s["repair_wait_ms"].as_f64()),
+            (Some(8), Some(5.0))
+        );
+    }
+
+    /// A start says how the sound is protected only to a receiver that decodes the code: any other receiver's start
+    /// is the one it always got.
+    #[test]
+    fn start_tells_the_repair_only_to_a_receiver_that_knows_the_field() {
+        let block =
+            || Some(json!({"codec": "audio/opus", "rate": 48000, "channels": 2, "frame_ms": 5}));
+        let code = repair::Mode::Code {
+            window: 4,
+            repairs: 1,
+            wait_ms: None,
+        };
+        let mut new = block();
+        say_repair(&mut new, code, Some(repair::Decodes::OURS));
+        assert_eq!(
+            new.as_ref().unwrap()["repair"],
+            json!({"mode": "code", "window": 4, "repairs": 1})
+        );
+        luch_proto::schema::assert_valid("start", &control::start(None, new.as_ref()));
+        // The code asked for, copies agreed for a receiver without the capability: its start says nothing.
+        let mut old = block();
+        say_repair(&mut old, code.for_one(true, None), None);
+        assert_eq!(old, block());
+        // Copies to a receiver that knows the field are said too: its stats then name what start said.
+        let mut said = block();
+        say_repair(&mut said, repair::Mode::Copies, Some(repair::Decodes::OURS));
+        assert_eq!(said.as_ref().unwrap()["repair"], json!({"mode": "copies"}));
+        luch_proto::schema::assert_valid("start", &control::start(None, said.as_ref()));
+        let mut none: Option<Value> = None;
+        say_repair(&mut none, code, Some(repair::Decodes::OURS));
+        assert_eq!(none, None, "no sound, nothing to say");
+    }
+
     /// Sound to a group where one member reads copies (PROTOCOL.md 4, audio): its packets carry frames n−2 and n−4 as
     /// they went to it (header and sealed payload), each opening under its own header; the other's are the frame
     /// alone. An OpusHead carries none and takes its number from the top half: the frames' numbers have no gap.
@@ -8575,7 +8810,7 @@ mod tests {
         let (rx_a, mut da) = pair();
         let (rx_b, db) = pair();
         da.seal = Seal::new(&key);
-        let tx = Tx::udp(KIND_AUDIO, vec![da.with_red(true), db]);
+        let tx = Tx::udp(KIND_AUDIO, vec![da.with_repair(repair::Mode::Copies), db]);
         tx.send_frame(&opus_head(), F_CONFIG, 0, 0);
         for i in 0..5u8 {
             tx.send_frame(&[i; 100], 0, i as u64 * 5000, 0);
@@ -8826,6 +9061,7 @@ mod tests {
             audio: None,
             plays: vec![crate::limits::OPUS],
             red: false,
+            code: None,
             cmd,
             events: events.subscribe(),
             shows: vec![luch_proto::session::AVC],
@@ -10432,7 +10668,7 @@ mod tests {
                 json!({"codec": crate::limits::OPUS, "rate": 48000, "channels": 2, "frame_ms": 5}),
             ),
             sound: crate::limits::OPUS,
-            red: false,
+            repair: repair::Mode::None,
             audio_only: false,
             virtual_scale: 1.0,
             input: None,
@@ -10661,7 +10897,7 @@ mod x11_show {
                 kbps: 0,
                 audio: None,
                 sound: crate::limits::PCM,
-                red: false,
+                repair: repair::Mode::None,
                 audio_only: false,
                 virtual_scale: 1.0,
                 input: None,

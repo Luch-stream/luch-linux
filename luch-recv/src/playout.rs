@@ -226,8 +226,17 @@ pub struct Stats {
     pub plc: u32,
     /// Packets that came after they were concealed.
     pub late: u32,
-    /// Frames played from a copy in a later packet (PROTOCOL.md 4, audio), the frame itself lost or late.
+    /// Frames played from a copy in a later packet or brought back by the code (PROTOCOL.md 4, audio), the frame
+    /// itself lost or late; and of those, the ones the code brought back.
     pub repaired: u32,
+    pub repaired_code: u32,
+    /// Sound made up in place of frames that were lost or too late (ms), and stretched while nothing was here (ms):
+    /// `plc` and `stretched` count the same in frames, whatever their length.
+    pub concealed_ms: f64,
+    pub stretched_ms: f64,
+    /// Arrival to the speaker of every packet played since the start: the session's own p50 and p95, where
+    /// `audio_ms` is the last 2 s.
+    pub lag: Lag,
     /// Of `plc`, frames concealed while nothing at all was here: the packet awaited was played after them, later.
     pub stretched: u32,
     /// Samples dropped and repeated by the regulator.
@@ -245,7 +254,53 @@ pub struct Stats {
     pub audio_ms: VecDeque<f32>,
 }
 
+/// The most lag (ms) the session's histogram tells apart.
+const LAG_MS: usize = 500;
+
+/// How long packets took from arrival to the speaker over a whole session: a count for each whole ms, the last one
+/// for `LAG_MS` and beyond. A session of any length costs the same 2 kB.
+#[derive(Default, Clone)]
+pub struct Lag(Vec<u32>);
+
+impl Lag {
+    fn add(&mut self, ms: f64) {
+        if self.0.is_empty() {
+            self.0 = vec![0; LAG_MS + 1];
+        }
+        self.0[(ms.max(0.0) as usize).min(LAG_MS)] += 1;
+    }
+
+    /// The `p`th fraction (ms; 0 before any packet was played).
+    pub fn at(&self, p: f64) -> f64 {
+        let total: u64 = self.0.iter().map(|&n| n as u64).sum();
+        if total == 0 {
+            return 0.0;
+        }
+        let want = ((total - 1) as f64 * p).round() as u64;
+        let mut seen = 0u64;
+        for (ms, &n) in self.0.iter().enumerate() {
+            seen += n as u64;
+            if seen > want {
+                return ms as f64;
+            }
+        }
+        LAG_MS as f64
+    }
+}
+
+impl std::fmt::Debug for Lag {
+    /// The two figures the stats give, not five hundred counts.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "p50 {} p95 {}", self.at(0.5), self.at(0.95))
+    }
+}
+
 impl Stats {
+    /// The `p`th fraction of the lag over the whole session (ms; 0 before any packet was played).
+    pub fn lag_ms_at(&self, p: f64) -> f64 {
+        self.lag.at(p)
+    }
+
     /// The `p`th fraction of `audio_ms` (0.5, 0.99).
     pub fn audio_ms_at(&self, p: f64) -> f64 {
         let mut v: Vec<f32> = self.audio_ms.iter().copied().collect();
@@ -261,8 +316,9 @@ struct Packet {
     pts: i64,
     arrival: i64,
     data: Vec<u8>,
-    /// From a copy in a later packet.
+    /// From a copy in a later packet, or brought back by the code.
     copy: bool,
+    code: bool,
 }
 
 /// What the regulator makes of a packet about to be played.
@@ -469,6 +525,7 @@ impl Playout {
                 arrival: now,
                 data,
                 copy: false,
+                code: false,
             },
         );
         while self.queue.len() > 400 {
@@ -481,6 +538,25 @@ impl Playout {
     /// packet's own frame: it waits in the frame's place unless the frame is here already or its time has gone.
     /// It is not measured as jitter: it was meant to come late.
     pub fn push_copy(&mut self, seq: u32, pts: u32, data: Vec<u8>, back_us: i64, now: i64) {
+        self.push_repair(seq, pts, data, back_us, now, false)
+    }
+
+    /// A frame the sliding-window code brought back with a packet arriving now (PROTOCOL.md 4, audio, "The code"):
+    /// it waits in the frame's place as a copy does. `wait_us` is how long the session waits for a frame to come
+    /// back (`start`'s `audio.repair`: one frame's length unless told), where a copy's is how far back it is.
+    pub fn push_code(&mut self, seq: u32, pts: u32, data: Vec<u8>, wait_us: i64, now: i64) {
+        self.push_repair(seq, pts, data, wait_us, now, true)
+    }
+
+    fn push_repair(
+        &mut self,
+        seq: u32,
+        pts: u32,
+        data: Vec<u8>,
+        back_us: i64,
+        now: i64,
+        code: bool,
+    ) {
         let Some(last) = self.last_seq else {
             return;
         };
@@ -510,6 +586,7 @@ impl Playout {
             arrival: now,
             data,
             copy: true,
+            code,
         };
         self.queue.insert(s, packet);
     }
@@ -828,8 +905,12 @@ impl Playout {
             if p.copy {
                 self.stats.repaired += 1;
             }
+            if p.code {
+                self.stats.repaired_code += 1;
+            }
             let ms = ((now - p.arrival) as f64 + waiting_us + ahead_us as f64) / 1000.0;
             self.stats.audio_ms.push_back(ms as f32);
+            self.stats.lag.add(ms);
             // The last 2 s of packets.
             let keep = (2.0 * RATE as f64 / self.packet as f64).round().max(1.0) as usize;
             while self.stats.audio_ms.len() > keep {
@@ -867,10 +948,14 @@ impl Playout {
                 self.dec.decode(None, &mut spare);
                 self.spare = spare;
             }
+            let made_ms = n as f64 * 1000.0 / RATE as f64;
             if stretch {
                 self.error += n as f64 * 1e6 / RATE as f64;
                 self.stats.stretched += 1;
+                self.stats.stretched_ms += made_ms;
                 hold = true;
+            } else {
+                self.stats.concealed_ms += made_ms;
             }
         }
         if !hold {
@@ -2184,7 +2269,7 @@ mod tests {
 
     /// The Wi-Fi takes, printed: `cargo test -p luch-recv --release wifi_table -- --ignored --nocapture`.
     #[test]
-    #[ignore]
+    #[ignore = "a table for reading: every Wi-Fi take through the playout, --nocapture"]
     fn wifi_table() {
         if !have_opus() {
             return;
@@ -2372,8 +2457,8 @@ mod awdl {
                         came.sort();
                         if came.len() >= 4 {
                             let when = came[3];
-                            for i in 0..4 {
-                                if rs_block[i].is_none_or(|a| a > when) {
+                            for (i, at) in rs_block.iter().take(4).enumerate() {
+                                if at.is_none_or(|a| a > when) {
                                     rs_recover.push((when, seq - 3 + i as u32));
                                 }
                             }
@@ -2416,14 +2501,14 @@ mod awdl {
                         for (g, d) in dec.packet(s, &tone(s), &rep) {
                             if g != s {
                                 let back = told.unwrap_or((s - g) as i64 * PERIOD);
-                                p.push_copy(g, g * 5000 + PTS0, d, back, at);
+                                p.push_code(g, g * 5000 + PTS0, d, back, at);
                             }
                         }
                     }
                     Fix::Code(_, _, told) => {
                         for (g, d) in dec.packet(s, &tone(s), &rep) {
                             if g != s {
-                                p.push_copy(g, g * 5000 + PTS0, d, told, at);
+                                p.push_code(g, g * 5000 + PTS0, d, told, at);
                             }
                         }
                     }
@@ -2521,7 +2606,7 @@ mod awdl {
     /// A Mac's Wi-Fi with AWDL as it was seen: 40 to 80 ms with nothing through every 0.3 to 1.2 s, for 60 s.
     /// `cargo test --release -p luch-recv --lib playout::awdl::all_minute -- --ignored --nocapture`
     #[test]
-    #[ignore]
+    #[ignore = "a table for reading: a minute of AWDL-like pauses through seven ways of repair, --nocapture"]
     fn all_minute() {
         let mut rng = Rng(5);
         let mut pauses = Vec::new();
@@ -2581,7 +2666,7 @@ mod awdl {
     /// concealed) or left out to catch up.
     /// `cargo test --release -p luch-recv --no-default-features --lib playout::awdl::balance -- --ignored --nocapture`
     #[test]
-    #[ignore]
+    #[ignore = "the long sweep: 39 ways of repair on 8 networks, a simulated minute each (minutes even in release)"]
     fn balance() {
         let awdl = |seed: u64, lo: f64, hi: f64, gap_lo: f64, gap_hi: f64| {
             let mut rng = Rng(seed);
@@ -2595,7 +2680,8 @@ mod awdl {
             v
         };
         let none = vec![(1i64 << 50, (1i64 << 50) + 1)];
-        let nets: Vec<(&str, Vec<(i64, i64)>, bool, Drop)> = vec![
+        type Net = (&'static str, Vec<(i64, i64)>, bool, Drop);
+        let nets: Vec<Net> = vec![
             ("clean", none.clone(), false, NO_DROP),
             (
                 "5% lost",
@@ -2730,6 +2816,56 @@ mod awdl {
         }
     }
 
+    /// Half a minute of one network with one way of repair, no pauses: the lag behind the sender (p50, ms) and the
+    /// share of the sound heard as it was sent (%), both after the first 5 s.
+    fn half_minute(fix: Fix, drop: Drop) -> (f64, f64) {
+        let none = [(1i64 << 50, (1i64 << 50) + 1)];
+        let (_, lags) = run_over(&none, 35_000_000, false, fix, drop, 11);
+        let (played, stretched, concealed, _) = STATS.with(|c| c.get());
+        let mut v: Vec<f64> = lags[1000..].to_vec();
+        v.sort_by(f64::total_cmp);
+        let heard = 100.0 * (played - stretched - concealed) as f64 / played as f64;
+        (v[v.len() / 2], heard)
+    }
+
+    /// What the balance found, kept as a test on half a minute: with 5 % of packets lost one at a time, one symbol
+    /// over four frames (the playout told to wait a frame for it) has at least as much of the sound heard as sent as
+    /// the copies have, and plays it sooner: the copies' wait is the two packets their nearest one rides behind.
+    #[test]
+    fn losses_one_at_a_time_are_played_sooner_from_the_code_than_from_copies() {
+        let drop = Drop {
+            p: 0.05,
+            burst: 1.0,
+        };
+        let (plain_lag, plain) = half_minute(Fix::None, drop);
+        let (copies_lag, copies) = half_minute(Fix::Copies, drop);
+        let (code_lag, code) = half_minute(Fix::Code(4, 1, 5_000), drop);
+        let all = format!(
+            "none {plain:.2} % at {plain_lag:.1} ms, copies {copies:.2} % at {copies_lag:.1} ms, code {code:.2} % at \
+             {code_lag:.1} ms"
+        );
+        assert!(plain < 96.5, "{all}");
+        assert!(copies > 99.0 && code > 99.0, "{all}");
+        assert!(code >= copies - 0.2, "{all}");
+        assert!(code_lag < copies_lag - 3.0, "{all}");
+    }
+
+    /// The other half: with packets lost three in a row on average, the copies (n−2 and n−4) leave less made up
+    /// than one symbol over four frames does, and three symbols over sixteen frames less than either.
+    #[test]
+    fn bursts_are_played_better_from_copies_than_from_a_short_window() {
+        let drop = Drop {
+            p: 0.10,
+            burst: 3.0,
+        };
+        let (_, copies) = half_minute(Fix::Copies, drop);
+        let (_, small) = half_minute(Fix::Code(4, 1, 5_000), drop);
+        let (_, big) = half_minute(Fix::Code(16, 3, 5_000), drop);
+        let all = format!("copies {copies:.2} %, code w4 r1 {small:.2} %, code w16 r3 {big:.2} %");
+        assert!(small < copies, "{all}");
+        assert!(big > copies, "{all}");
+    }
+
     /// (periods played, stretched, concealed, left out) of a run like `run_over`'s, after its first 5 s.
     fn stats_of(pauses: &[(i64, i64)], held: bool, fix: Fix, drop: Drop) -> (u64, u64, u64, u64) {
         let _ = (pauses, held, fix, drop);
@@ -2741,7 +2877,7 @@ mod awdl {
     }
 
     #[test]
-    #[ignore]
+    #[ignore = "a picture for reading: one pause frame by frame through seven ways of repair, --nocapture"]
     fn one_pause_frame_by_frame() {
         let pause: i64 = std::env::var("PAUSE").map_or(60, |v| v.parse().unwrap());
         println!("A pause of {pause} ms at 0. One mark per 5 ms played, from -20 ms:");

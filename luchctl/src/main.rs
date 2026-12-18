@@ -53,6 +53,10 @@ trait Luch1 {
     fn default_audio_format(&self) -> zbus::Result<String>;
     #[zbus(property)]
     fn set_default_audio_format(&self, format: &str) -> zbus::Result<()>;
+    #[zbus(property)]
+    fn audio_repair(&self) -> zbus::Result<String>;
+    #[zbus(property)]
+    fn set_audio_repair(&self, mode: &str) -> zbus::Result<()>;
     fn reports(&self) -> zbus::Result<String>;
     fn report_url(&self, id: &str) -> zbus::Result<String>;
     fn dismiss_report(&self, id: &str) -> zbus::Result<()>;
@@ -158,7 +162,7 @@ trait Luch1 {
 
 const USAGE: &str = "usage: luchctl [--pick] [list | levels | refresh | find [auto|all|mdns,scan,ble,sound,qr,direct,miracast] | add <link|host[:port]> | connect [r] | disconnect [r] | mirror [r] [fast|monitor[:NAME]|window[:XID]|virtual] [--way airplay|cast|...] | screens | stop [r] | stats [r] | watch | id
                 | direct [r] | direct off
-                | info [r] | audio [r] auto|on|off|sync | audio format [auto|opus|pcm [r]|default <r>] | mode [auto|latency|balance|quality [r]] | known forget <r> | reports | report <n> [open|dismiss] | reports auto [on|off]
+                | info [r] | audio [r] auto|on|off|sync | audio format [auto|opus|pcm [r]|default <r>] | audio repair [copies|code[:W:R[:MS]]|none] | mode [auto|latency|balance|quality [r]] | known forget <r> | reports | report <n> [open|dismiss] | reports auto [on|off]
                 | report [--keep-names] [--send] [--join <report id>] [--file <path>]... [what happened] | reports tv
                 | known | wake [r] | wake <r> learn | wake <r> mac|ble <value>|off | sleep [r]
                 | cast [r] <file|link>... [--title T] [--start m:ss] [--sub file] [--relay] [--paused] [--way kind] [--interval s]
@@ -208,6 +212,10 @@ const USAGE: &str = "usage: luchctl [--pick] [list | levels | refresh | find [au
        next slide, notes, timer; the mouse is a laser pointer, dragging draws, a clicker turns the slides)
        audio format: the sound as Opus (small) or raw PCM (no codec, about 1.5 Mbit/s); auto: the receiver's own
        order. Alone it is the one for every receiver; with a receiver, that one's own (default: back to the one for all)
+       audio repair: how the next show's sound is protected against loss. copies: earlier frames again in each
+       packet (the default). code: a sliding-window code, for testing (code:W:R sums W frames into R repair symbols
+       a packet, 4 and 1 unless said; code:W:R:MS also tells the receiver how long to wait for a frame); a receiver
+       that does not decode it gets copies. none: the frames alone. `stats` says what each brought
        mode: what mirroring to a TV without Luch (Cast, Miracast) leans to: latency (the least delay: Full HD, the
        shortest buffer), quality (4K where the TV takes it, a longer buffer, always 60 fps) or balance; auto is the
        balance. Alone it is the one for every TV; with a receiver, that one's own
@@ -1223,6 +1231,23 @@ async fn run(args: &[String]) -> Result<(), String> {
             .set_audio_format(&find_id(&p, Some(key)).await?, f)
             .await
             .map_err(e)?,
+        ["audio", "repair"] => {
+            println!("sound repair: {}", p.audio_repair().await.map_err(e)?);
+        }
+        ["audio", "repair", mode] => {
+            // Refused here with the words a person can use; luchd checks it again.
+            if luch_proto::repair::Mode::parse(mode).is_none() {
+                return Err(format!(
+                    "audio repair copies|code|code:W:R|code:W:R:MS|none (W 1 to {}, R 1 to {}), not {mode}",
+                    luch_proto::fec::MAX_WINDOW,
+                    luch_proto::fec::MAX_REPAIRS
+                ));
+            }
+            p.set_audio_repair(mode).await.map_err(e)?
+        }
+        ["audio", "repair", ..] => {
+            return Err("audio repair [copies|code|code:W:R|code:W:R:MS|none]".into())
+        }
         ["audio", "format", ..] => {
             return Err(
                 "audio format auto|opus|pcm [receiver], or audio format default <receiver>".into(),
@@ -2001,7 +2026,7 @@ fn sound_line(json: &str) -> Option<String> {
         None if a.is_object() => None,
         None => r["audio_latency_ms"].as_f64(),
     };
-    if after.is_none() && !a.is_object() {
+    if after.is_none() && !a.is_object() && !v["sender"]["audio"].is_object() {
         return None;
     }
     let n = |x: &serde_json::Value| x.as_f64().map(|f| format!("{f}")).unwrap_or("–".into());
@@ -2027,6 +2052,11 @@ fn sound_line(json: &str) -> Option<String> {
             n(&a["rate_ppm"]),
             n(&a["resyncs"])
         ));
+    }
+    // How the sound is protected and what each repair brought (PROTOCOL.md 4, "Sound stats"), from luchd's side
+    // and from a receiver that says it.
+    if let Some(repair) = luch_proto::repair::summary(&v["sender"]["audio"], a) {
+        parts.push(repair);
     }
     Some(format!("sound: {}", parts.join(" | ")))
 }
@@ -3120,6 +3150,20 @@ mod tests {
             self.formats.lock().unwrap().push((String::new(), format));
         }
 
+        #[zbus(property)]
+        async fn audio_repair(&self) -> String {
+            let f = self.formats.lock().unwrap();
+            f.iter()
+                .rev()
+                .find(|(i, _)| i == "repair")
+                .map_or("copies".into(), |(_, m)| m.clone())
+        }
+
+        #[zbus(property)]
+        async fn set_audio_repair(&self, mode: String) {
+            self.formats.lock().unwrap().push(("repair".into(), mode));
+        }
+
         async fn stats(&self, _id: String) -> String {
             if self.showing.load(std::sync::atomic::Ordering::SeqCst) && !self.fail {
                 r#"{"sender":{"fps":30}}"#.into()
@@ -3466,6 +3510,40 @@ mod tests {
         }
     }
 
+    /// `luchctl audio repair`: the word goes to luchd as said; one it would not read is refused before it is asked.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_sound_repair_is_set_by_its_word() {
+        let _bus = BUS_NAME.lock().await;
+        let fake = FakeLuchd::new(false);
+        let formats = fake.formats.clone();
+        let Some(_server) = serve(fake).await else {
+            return;
+        };
+        let luchctl = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            async move {
+                tokio::time::timeout(std::time::Duration::from_secs(10), run(&args))
+                    .await
+                    .unwrap()
+            }
+        };
+        luchctl(&["audio", "repair"]).await.unwrap();
+        luchctl(&["audio", "repair", "code"]).await.unwrap();
+        luchctl(&["audio", "repair", "code:16:3:10"]).await.unwrap();
+        luchctl(&["audio", "repair", "none"]).await.unwrap();
+        luchctl(&["audio", "repair", "copies"]).await.unwrap();
+        for bad in ["fec", "code:4", "code:99:1", "code:4:9"] {
+            let err = luchctl(&["audio", "repair", bad]).await.unwrap_err();
+            assert!(err.to_string().contains("copies|code"), "{bad}: {err}");
+        }
+        assert!(luchctl(&["audio", "repair", "code", "tv"]).await.is_err());
+        let set = |m: &str| ("repair".to_string(), m.to_string());
+        assert_eq!(
+            formats.lock().unwrap().as_slice(),
+            [set("code"), set("code:16:3:10"), set("none"), set("copies")]
+        );
+    }
+
     /// `luchctl audio format`: alone the one for every receiver, with a receiver its own, `default` back to the one
     /// for all; a word it does not know is refused before luchd is asked.
     #[tokio::test(flavor = "multi_thread")]
@@ -3605,6 +3683,28 @@ mod tests {
             None
         );
         assert_eq!(sound_line("not json"), None);
+        // The repair and what it brought follow, from luchd's side and the receiver's.
+        let code = json!({"sender": {"audio": {"repair": "code", "frames": 1200, "bytes_per_packet": 243.5}},
+            "receiver": {"audio": {"audio_ms_p50": 12, "repair": "code", "repair_window": 4, "repair_repairs": 1,
+                "repair_wait_ms": 5, "frames": 1164, "bytes_per_packet": 243.4, "frames_lost": 36,
+                "repaired_copy": 0, "repaired_code": 35, "code_recovered": 36, "code_symbols": 1163,
+                "concealed_ms": 5, "stretched_ms": 0, "accelerated": 0, "underruns": 0, "lag_ms_p50": 18,
+                "lag_ms_p95": 24}}});
+        let line = sound_line(&code.to_string()).unwrap();
+        assert!(
+            line.ends_with(
+                " | repair code (window 4, 1 a packet, waits 5 ms); sent 1200 frames, 243.5 B a packet; received \
+                 1164 (243.4 B a packet), lost 36; played from a copy 0, from the code 35 (it brought back 36 with 1163 symbols); concealed 5 ms, stretched 0 ms, left out 0 periods, underruns 0; lag p50 \
+                 18 ms, p95 24 ms"
+            ),
+            "{line}"
+        );
+        // A receiver that says nothing of the repair (Android, the Mac): luchd's own side still shows.
+        let old = json!({"sender": {"audio": {"repair": "copies", "frames": 10, "bytes_per_packet": 361}},
+            "receiver": {"audio": {"audio_ms_p50": 31}}});
+        assert!(sound_line(&old.to_string())
+            .unwrap()
+            .ends_with(" | repair copies; sent 10 frames, 361 B a packet"));
     }
 
     #[test]

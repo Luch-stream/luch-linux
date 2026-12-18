@@ -201,6 +201,10 @@ pub struct Hardware {
     pub audio: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub audio_red: Option<bool>,
+    /// The sliding-window code for sound is decoded (PROTOCOL.md 4, audio, "The code"): its longest window and the
+    /// most repair symbols a packet.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub audio_code: Option<AudioCode>,
     /// What cast media plays here (PROTOCOL.md 5, hw.play).
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub play: Option<Play>,
@@ -830,6 +834,28 @@ pub struct StartAudio {
     pub frame_ms: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub sync: Option<bool>,
+    /// How the sound is protected against loss; only to a receiver with `hw.audio_code`.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub repair: Option<StartAudioRepair>,
+}
+
+/// `hw.audio_code` of a welcome (`repair::Decodes`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioCode {
+    pub window: u8,
+    pub repairs: u8,
+}
+
+/// `audio.repair` of a start (`repair::Mode`): `mode` is `none`, `copies` or `code`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct StartAudioRepair {
+    pub mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repairs: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_ms: Option<f64>,
 }
 
 /// A request refused or failed (PROTOCOL.md 3; protocol/schema/error.json).

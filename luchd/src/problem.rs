@@ -887,6 +887,11 @@ fn about(s: &Snapshot, labels: &[String]) -> String {
         };
         if let Some(st) = &d.stats {
             let _ = writeln!(a, "    session (now or last): {st}");
+            // The sound's repair and what it brought, in words: what a test of the copies against the code is
+            // read from (docs/audio.md).
+            if let Some(line) = crate::sound_summary(st) {
+                let _ = writeln!(a, "    sound: {line}");
+            }
         }
         if !w.is_null() {
             let _ = write!(
@@ -1572,7 +1577,14 @@ mod tests {
                                     "decoders": ["video/avc", "video/hevc"], "max": "1920x1080", "modes": ["logs"]}),
                     how: "connected, TLS".into(),
                     log: Ok("I Luch: hello from anna-laptop at 192.168.7.5\n".into()),
-                    stats: Some(json!({"fps": 59.9})),
+                    stats: Some(json!({"fps": 59.9,
+                        "sender": {"audio": {"repair": "code", "repair_window": 4, "repair_repairs": 1,
+                            "repair_wait_ms": 5, "frames": 1200, "bytes_per_packet": 243.5}},
+                        "receiver": {"audio": {"repair": "code", "repair_window": 4, "repair_repairs": 1,
+                            "repair_wait_ms": 5, "frames": 1164, "bytes_per_packet": 243.4, "frames_lost": 36,
+                            "repaired_copy": 0, "repaired_code": 35, "code_recovered": 36, "code_symbols": 1163,
+                            "concealed_ms": 5, "stretched_ms": 0, "accelerated": 0, "underruns": 0,
+                            "lag_ms_p50": 18, "lag_ms_p95": 24}}})),
                 },
                 Device {
                     id: "aaaaaaaa-0000-4000-8000-000000000002".into(),
@@ -1672,7 +1684,19 @@ mod tests {
         assert!(about.contains(
             "  Receiver 2\n    known, not on the network now\n    log: none, it is off or away"
         ));
-        assert!(about.contains("session (now or last): {\"fps\":59.9}"));
+        assert!(
+            about.contains("session (now or last): {\"fps\":59.9,"),
+            "{about}"
+        );
+        // The sound's repair in words under the session's numbers: both sides' counters in one line.
+        assert!(
+            about.contains(
+                "    sound: repair code (window 4, 1 a packet, waits 5 ms); sent 1200 frames, 243.5 B a packet; \
+                 received 1164 (243.4 B a packet), lost 36; played from a copy 0, from the code 35 (it brought back 36 with 1163 symbols); concealed 5 ms, stretched 0 ms, left out 0 periods, \
+                 underruns 0; lag p50 18 ms, p95 24 ms\n"
+            ),
+            "{about}"
+        );
         assert!(about.contains("Crash and error reports kept: 1\n  Acme Box error: no decoder"));
         assert_eq!(
             out["description"],

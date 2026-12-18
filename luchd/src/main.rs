@@ -1556,6 +1556,21 @@ impl Luch {
         save_format(DEFAULT_FORMAT, &format)
     }
 
+    /// How the sound of the next show is protected against loss (PROTOCOL.md 4, audio): "copies" (earlier frames
+    /// again in each packet, the default), "code" (the sliding-window code, for testing: "code:W:R" for a window
+    /// of W frames and R repair symbols a packet, "code:W:R:MS" to tell the receiver's wait too) or "none". A
+    /// receiver that does not decode the code gets copies. `LUCH_AUDIO_REPAIR` in luchd's environment decides it
+    /// over this. Saved across restarts.
+    #[zbus(property)]
+    async fn audio_repair(&self) -> String {
+        repair_choice().word()
+    }
+
+    #[zbus(property)]
+    async fn set_audio_repair(&self, mode: String) -> fdo::Result<()> {
+        save_repair(&mode)
+    }
+
     /// The mirror mode for TVs without a choice of their own (SetMirrorMode with "").
     #[zbus(property)]
     async fn default_mirror_mode(&self) -> String {
@@ -1593,6 +1608,8 @@ impl Luch {
             "audio": audio_choice(&self.st, &id).await,
             "audio_format": format_choice(&id),
             "plays": limits::plays(&welcome),
+            "audio_repair": repair_choice().word(),
+            "audio_code": luch_proto::repair::Decodes::of(&welcome).map(|d| d.to_value()),
         })
         .to_string()
     }
@@ -6344,6 +6361,7 @@ async fn start_mirror(
     let mut group = group;
     let target_plays = sound_formats(&r.name, id, &welcome);
     let primary_sound = group.as_ref().is_none_or(|g| g.primary.audio()) && audio.is_some();
+    let target_code = luch_proto::repair::Decodes::of(&welcome);
     let (sound, red) = {
         let mut ears = Vec::new();
         if primary_sound {
@@ -6368,13 +6386,35 @@ async fn start_mirror(
         );
         limits::agree_group(&ears)
     };
-    let audio = match limits::in_codec(audio.clone(), sound, &target_plays) {
+    let mut audio = match limits::in_codec(audio.clone(), sound, &target_plays) {
         None if primary_sound => {
             eprintln!("[luchd] {}: plays no {sound}: no sound for it", r.name);
             None
         }
         a => a.or(audio),
     };
+    // How the sound is protected: copies as ever, or what was asked for to test (AudioRepair, LUCH_AUDIO_REPAIR),
+    // over the receivers that hear this sound, as its format is. The first receiver's start says it when it
+    // decodes the code; the members' starts are made in mirror::run.
+    let repair = {
+        let mut decodes = Vec::new();
+        if primary_sound && target_plays.contains(&sound) {
+            decodes.push(target_code);
+        }
+        decodes.extend(
+            group
+                .iter()
+                .flat_map(|g| &g.members)
+                .filter(|m| m.who.audio() && m.audio.is_some() && m.plays.contains(&sound))
+                .map(|m| m.code),
+        );
+        let (got, note) = agree_repair(&r.name, repair_choice(), sound, red, &decodes);
+        if let Some(note) = note {
+            eprintln!("[luchd] {note}");
+        }
+        got
+    };
+    mirror::say_repair(&mut audio, repair, target_code);
     for m in group.iter_mut().flat_map(|g| &mut g.members) {
         let before = m.audio.is_some();
         m.audio = limits::in_codec(m.audio.take(), sound, &m.plays);
@@ -6408,7 +6448,7 @@ async fn start_mirror(
         mirror169,
         audio,
         sound,
-        red,
+        repair,
         audio_only,
         virtual_scale: display::virtual_scale(&welcome),
         input: (input::mode() != "off").then(|| input::Config {
@@ -6526,6 +6566,10 @@ async fn run_session(
             }
             failure = Some(e.to_string());
         }
+    }
+    // How the sound fared, in one line (docs/audio.md): what a test of the repair is read from when it failed.
+    if let Some(line) = sound_summary(&stats.lock().unwrap()) {
+        eprintln!("[luchd] {name}: sound: {line}");
     }
     let members = {
         let mut s = st.lock().await;
@@ -6753,7 +6797,7 @@ async fn start_cast_mirror(
             limits::OPUS
         },
         // Cast Streaming carries its own retransmissions: no copies of earlier frames in a packet.
-        red: false,
+        repair: luch_proto::repair::Mode::None,
         audio_only,
         virtual_scale: 1.0,
         input: None,
@@ -6853,7 +6897,7 @@ async fn start_live_sound(
         audio: Some(json!({"codec": limits::PCM, "rate": 48000, "channels": 2,
                            "frame_ms": mirror::AUDIO_FRAME_MS})),
         sound: limits::PCM,
-        red: false,
+        repair: luch_proto::repair::Mode::None,
         audio_only: true,
         virtual_scale: 1.0,
         input: None,
@@ -7152,7 +7196,7 @@ async fn start_dlna_screen(
         }),
         sound: limits::PCM,
         // The TV fetches over TCP: no copies of earlier frames.
-        red: false,
+        repair: luch_proto::repair::Mode::None,
         audio_only: false,
         virtual_scale: 1.0,
         input: None,
@@ -8210,7 +8254,7 @@ async fn start_airplay_screen(
         kbps: 0,
         audio: None,
         sound: limits::OPUS,
-        red: false,
+        repair: luch_proto::repair::Mode::None,
         audio_only: false,
         virtual_scale: 1.0,
         input: None,
@@ -8336,7 +8380,7 @@ async fn start_airplay_group(
         }
     });
     let (left, mut left_rx) = mpsc::unbounded_channel::<String>();
-    let (sound, red) = limits::agree_group(&vec![limits::Ear::AirPlay; ids.len()]);
+    let (sound, _) = limits::agree_group(&vec![limits::Ear::AirPlay; ids.len()]);
     let t = mirror::Target {
         name: host.to_string(),
         welcome: Value::Null,
@@ -8358,7 +8402,7 @@ async fn start_airplay_group(
         audio: limits::start_audio("on", &Value::Null, mirror::AUDIO_FRAME_MS),
         // The devices take the sound off the group's tee before it is encoded; this computer's own copy is Opus.
         sound,
-        red,
+        repair: luch_proto::repair::Mode::None,
         audio_only: true,
         virtual_scale: 1.0,
         input: None,
@@ -9055,7 +9099,7 @@ impl MiracastShow {
             audio,
             sound: limits::PCM,
             // The sink takes MPEG-TS over RTP: no copies of earlier frames.
-            red: false,
+            repair: luch_proto::repair::Mode::None,
             audio_only: false,
             virtual_scale: 1.0,
             input: None,
@@ -9333,6 +9377,7 @@ fn group_member(s: &State, mid: &str, role: String) -> fdo::Result<mirror::Membe
         audio: limits::start_audio("on", w, mirror::AUDIO_FRAME_MS),
         plays: sound_formats(&r.name, mid, w),
         red: limits::reads_red(w),
+        code: luch_proto::repair::Decodes::of(w),
         cmd: c.cmd.clone(),
         events: c.events.subscribe(),
         shows: p::session::CODECS
@@ -10275,6 +10320,80 @@ fn format_choice(id: &str) -> String {
         .or_else(|| all.remove(DEFAULT_FORMAT))
         .filter(|f| limits::AUDIO_FORMATS.contains(&f.as_str()))
         .unwrap_or_else(|| "auto".into())
+}
+
+/// A session's Stats as the sound's one line (`repair::summary`), None for one without sound or without a second of
+/// numbers.
+pub(crate) fn sound_summary(stats: &Value) -> Option<String> {
+    luch_proto::repair::summary(&stats["sender"]["audio"], &stats["receiver"]["audio"])
+}
+
+/// Where the sound's repair choice is kept (`AudioRepair`): one word, as `repair::Mode::parse` reads it.
+const REPAIR: &str = "audio-repair";
+
+/// How the sound is to be protected: `LUCH_AUDIO_REPAIR` when it is set to something that reads (a test's switch,
+/// over the saved choice), else what `AudioRepair` saved, else copies.
+fn repair_choice() -> luch_proto::repair::Mode {
+    let saved = || {
+        config_dir()
+            .and_then(|d| std::fs::read_to_string(d.join(REPAIR)))
+            .ok()
+    };
+    repair_of(std::env::var("LUCH_AUDIO_REPAIR").ok().as_deref(), saved)
+}
+
+/// Saves the sound's repair choice, a word `repair::Mode::parse` reads; any other is refused with the words there are.
+fn save_repair(word: &str) -> fdo::Result<()> {
+    let Some(m) = luch_proto::repair::Mode::parse(word) else {
+        return Err(fdo::Error::InvalidArgs(format!(
+            "sound repair must be copies|code|code:W:R|code:W:R:MS|none (W 1 to {}, R 1 to {}), not {word}",
+            luch_proto::fec::MAX_WINDOW,
+            luch_proto::fec::MAX_REPAIRS
+        )));
+    };
+    config_dir()
+        .and_then(|d| std::fs::write(d.join(REPAIR), format!("{}\n", m.word())))
+        .map_err(|e| fdo::Error::Failed(format!("cannot save the sound repair: {e}")))
+}
+
+/// `repair_choice` from the environment's word and the saved one.
+fn repair_of(
+    env: Option<&str>,
+    saved: impl FnOnce() -> Option<String>,
+) -> luch_proto::repair::Mode {
+    use luch_proto::repair::Mode;
+    env.and_then(Mode::parse)
+        .or_else(|| saved().as_deref().and_then(Mode::parse))
+        .unwrap_or(Mode::Copies)
+}
+
+/// What a session's sound gets of the repair asked for (`repair::Mode::agree`), over the receivers of the sound
+/// (`decodes`: each one's `hw.audio_code`), and what the log says, once a session, when the code was asked for and
+/// a receiver that does not decode it gets copies (or nothing) instead.
+pub(crate) fn agree_repair(
+    name: &str,
+    asked: luch_proto::repair::Mode,
+    sound: &str,
+    red: bool,
+    decodes: &[Option<luch_proto::repair::Decodes>],
+) -> (luch_proto::repair::Mode, Option<String>) {
+    let got = asked.agree(sound == limits::OPUS, red, decodes);
+    let fell_back = matches!(asked, luch_proto::repair::Mode::Code { .. }) && got != asked;
+    let note = fell_back.then(|| {
+        format!(
+            "{name}: the sound's repair {} was asked for; {}: {} instead",
+            asked.word(),
+            if sound != limits::OPUS {
+                "raw PCM leaves no room for it"
+            } else if decodes.len() > 1 {
+                "not every receiver of the sound decodes it (hw.audio_code)"
+            } else {
+                "the receiver does not decode it (no hw.audio_code in its welcome)"
+            },
+            got.word()
+        )
+    });
+    (got, note)
 }
 
 /// The sound mode for a receiver: set in this run, else saved, else "auto".
@@ -12735,6 +12854,81 @@ mod tests {
         assert_eq!(
             list,
             want.map(|(i, n, s)| (i.to_string(), n.to_string(), s))
+        );
+    }
+
+    /// The sound's repair: copies unless something else was saved (`luchctl audio repair`), and
+    /// `LUCH_AUDIO_REPAIR` over that when it reads; a word that does not read is not saved and decides nothing.
+    #[test]
+    fn the_sound_repair_is_copies_unless_saved_or_set_in_the_environment() {
+        use luch_proto::repair::Mode;
+        let _env = CONFIG_HOME.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("XDG_CONFIG_HOME", temp_dir("repair"));
+        std::env::remove_var("LUCH_AUDIO_REPAIR");
+        let code = |window, repairs, wait_ms| Mode::Code {
+            window,
+            repairs,
+            wait_ms,
+        };
+        assert_eq!(repair_choice(), Mode::Copies);
+        save_repair("code").unwrap();
+        assert_eq!(repair_choice(), code(4, 1, None));
+        save_repair("code:16:3:10").unwrap();
+        assert_eq!(repair_choice(), code(16, 3, Some(10.0)));
+        assert!(save_repair("code:64:1").is_err());
+        assert!(save_repair("reed-solomon").is_err());
+        assert_eq!(
+            repair_choice(),
+            code(16, 3, Some(10.0)),
+            "the last one that read"
+        );
+        // The environment's word over the saved one; one that does not read leaves the saved one.
+        let saved = || Some("code:16:3".to_string());
+        assert_eq!(repair_of(Some("none"), saved), Mode::None);
+        assert_eq!(repair_of(Some("code:8:2"), saved), code(8, 2, None));
+        assert_eq!(repair_of(Some("fec"), saved), code(16, 3, None));
+        assert_eq!(repair_of(None, saved), code(16, 3, None));
+        assert_eq!(repair_of(None, || Some("nonsense\n".into())), Mode::Copies);
+        assert_eq!(repair_of(None, || None), Mode::Copies);
+        save_repair("copies").unwrap();
+        assert_eq!(repair_choice(), Mode::Copies);
+    }
+
+    /// The code asked for and a receiver that does not decode it: copies, and one line for the log that says so.
+    /// Nothing is said when the receiver gets what was asked for, or when copies were.
+    #[test]
+    fn a_receiver_without_the_code_gets_copies_and_the_log_says_so() {
+        use luch_proto::repair::{Decodes, Mode};
+        let code = Mode::Code {
+            window: 4,
+            repairs: 1,
+            wait_ms: None,
+        };
+        let ours = Some(Decodes::OURS);
+        assert_eq!(
+            agree_repair("Linux Laptop", code, limits::OPUS, true, &[ours]),
+            (code, None)
+        );
+        let (got, note) = agree_repair("Living room TV", code, limits::OPUS, true, &[None]);
+        assert_eq!(got, Mode::Copies);
+        assert_eq!(
+            note.unwrap(),
+            "Living room TV: the sound's repair code:4:1 was asked for; the receiver does not decode it (no \
+             hw.audio_code in its welcome): copies instead"
+        );
+        let (got, note) = agree_repair("Linux Laptop", code, limits::OPUS, true, &[ours, None]);
+        assert_eq!(got, Mode::Copies);
+        assert!(note
+            .unwrap()
+            .contains("not every receiver of the sound decodes it"));
+        let (got, note) = agree_repair("Linux Laptop", code, limits::PCM, true, &[ours]);
+        assert_eq!(got, Mode::None);
+        assert!(note
+            .unwrap()
+            .ends_with("raw PCM leaves no room for it: none instead"));
+        assert_eq!(
+            agree_repair("Living room TV", Mode::Copies, limits::OPUS, true, &[None]),
+            (Mode::Copies, None)
         );
     }
 

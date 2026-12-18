@@ -10,7 +10,7 @@ use luch_proto::{
     crypt::{
         self, commitment, fingerprint, hex, unhex, Fingerprint, Seal, NONCE, RECEIVER, SENDER, TAG,
     },
-    red,
+    fec, red,
     wire::{self, F_CONFIG, F_IDR, KIND_AUDIO, KIND_VIDEO, SHARD},
 };
 use luch_recv::{
@@ -406,9 +406,27 @@ impl Media {
     /// A sound frame with copies of earlier ones after it (PROTOCOL.md 4, audio), as luchd sends it; `lose`: the
     /// network loses it, but it is copied into later packets all the same.
     fn send_red(&mut self, copies: &mut red::Sent, data: &[u8], lose: bool) {
+        let mut p = self.sound_datagram(red::FLAG, data);
+        copies.append(&mut p, self.seq);
+        if !lose {
+            self.sock.send_to(&p, self.to).unwrap();
+        }
+    }
+
+    /// A sound frame with repair symbols of the sliding-window code after it (PROTOCOL.md 4, audio, "The code"), as
+    /// luchd sends it; `lose`: the network loses it, but the later packets' symbols sum it all the same.
+    fn send_code(&mut self, code: &mut fec::Encoder, data: &[u8], lose: bool) {
+        let mut p = self.sound_datagram(fec::FLAG, data);
+        code.append(&mut p, self.seq);
+        if !lose {
+            self.sock.send_to(&p, self.to).unwrap();
+        }
+    }
+
+    /// The next sound frame's own datagram: its header with `flags`, its payload sealed under that header.
+    fn sound_datagram(&mut self, flags: u8, data: &[u8]) -> Vec<u8> {
         self.seq += 1;
         let pts = self.seq.wrapping_mul(self.frame_us);
-        let flags = red::FLAG;
         let body = match &self.seal {
             Some(s) => {
                 let len = (data.len() + TAG) as u32;
@@ -431,10 +449,7 @@ impl Media {
         )
         .to_vec();
         p.extend_from_slice(&body);
-        copies.append(&mut p, self.seq);
-        if !lose {
-            self.sock.send_to(&p, self.to).unwrap();
-        }
+        p
     }
 }
 
@@ -901,6 +916,112 @@ async fn a_lost_sound_frame_take() -> bool {
     assert!(n("plc") - n("stretched") <= 18 * n("underruns"), "{s}");
     assert!(n("stretched") <= lost, "{s}");
     true
+}
+
+/// The sliding-window code, sealed: the welcome says what is decoded, `start` says the code is used, and a frame
+/// lost on the way comes back from the next packet's repair symbol: the datagram it was sent as, opened under its
+/// own header, and played instead of being concealed. The stats say which repair did it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_sound_frame_is_brought_back_by_the_code() {
+    if !has(&["opusenc", "opusdec"]) {
+        return;
+    }
+    timed("a lost frame from the code", a_frame_from_the_code_take).await;
+}
+
+async fn a_frame_from_the_code_take() -> bool {
+    let mut tv = tv_full(None, false, true).await;
+    let me = Laptop::new();
+    let mut c = pair(&mut tv, &me).await;
+    c.send(json!({"t": "hello", "v": 1, "id": "x", "name": "x", "probe": true}))
+        .await;
+    assert_eq!(
+        c.until("welcome").await["hw"]["audio_code"],
+        json!({"window": 32, "repairs": 4})
+    );
+    c.send(json!({"t": "start", "mode": "audio",
+        "audio": {"codec": "audio/opus", "rate": 48000, "channels": 2, "frame_ms": 5,
+                  "repair": {"mode": "code", "window": 4, "repairs": 1}}}))
+        .await;
+    let ready = c.until("ready").await;
+    assert_eq!(ready["crypt"], "aes-128-gcm");
+    let mut audio = Media::new(&ready, "audio_port");
+    audio.send(KIND_AUDIO, F_CONFIG, &wire::opus_head());
+    let mut code = fec::Encoder::new(4, 1);
+    let mut every = Pace::every(Duration::from_millis(5));
+    let mut lost = 0;
+    for (i, (p, _)) in opus(600).iter().enumerate() {
+        every.tick().await;
+        let lose = i % 50 == 25;
+        lost += lose as u64;
+        audio.send_code(&mut code, p, lose);
+    }
+    let s = stats_until(&mut c, |s| {
+        s["lost"].as_u64() == Some(lost) && s["audio_decoded"].as_u64() > Some(500)
+    })
+    .await;
+    eprintln!("stats: {s}");
+    let a = &s["audio"];
+    let n = |k: &str| a[k].as_u64().unwrap();
+    // What does not depend on the machine's timing: the mode and its parameters as `start` said them, every lost
+    // frame solved (each lost alone, the next packet's symbol is enough) and opened, none from a copy.
+    assert_eq!(a["repair"], "code", "{s}");
+    assert_eq!(
+        (
+            n("repair_window"),
+            n("repair_repairs"),
+            a["repair_wait_ms"].as_f64()
+        ),
+        (4, 1, Some(5.0)),
+        "{s}"
+    );
+    assert_eq!(n("frames_lost"), lost, "{s}");
+    assert_eq!(n("code_recovered"), lost, "{s}");
+    assert_eq!(n("repaired_copy"), 0, "{s}");
+    assert!(n("code_symbols") > 500, "{s}");
+    assert!(a["bytes_per_packet"].as_f64().unwrap() > 100.0, "{s}");
+    if !every.kept() {
+        return false;
+    }
+    // Most are played, and all but the first (it may come before the sound starts, which is measured for 300 ms).
+    assert!(n("repaired_code") * 10 >= lost * 8, "{s}");
+    assert!(n("repaired_code") >= lost - 1, "{s}");
+    assert_eq!(n("repaired"), n("repaired_code"), "{s}");
+    assert!(n("plc") - n("stretched") <= 18 * n("underruns"), "{s}");
+    assert!(n("stretched") <= lost, "{s}");
+    true
+}
+
+/// A sender that says nothing of the repair in `start` (every one before the code, and every one that is not
+/// luchd): copies are read as before, and the stats name what the packets carried.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_older_senders_copies_are_named_in_the_stats() {
+    if !has(&["opusenc", "opusdec"]) {
+        return;
+    }
+    let mut tv = tv_full(None, false, true).await;
+    let me = Laptop::new();
+    let mut c = pair(&mut tv, &me).await;
+    c.send(json!({"t": "start", "mode": "audio",
+        "audio": {"codec": "audio/opus", "rate": 48000, "channels": 2, "frame_ms": 5}}))
+        .await;
+    let ready = c.until("ready").await;
+    let mut audio = Media::new(&ready, "audio_port");
+    audio.send(KIND_AUDIO, F_CONFIG, &wire::opus_head());
+    let mut copies = red::Sent::new(5);
+    let packets = opus(300);
+    for (p, _) in packets.iter() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        audio.send_red(&mut copies, p, false);
+    }
+    let sent = packets.len() as u64;
+    let s = stats_until(&mut c, |s| s["audio"]["frames"].as_u64() == Some(sent)).await;
+    eprintln!("stats: {s}");
+    let a = &s["audio"];
+    assert_eq!(a["repair"], "copies", "{s}");
+    assert_eq!(a["frames_lost"], 0, "{s}");
+    assert_eq!(a["code_symbols"], 0, "{s}");
+    assert!(a.get("repair_window").is_none(), "{s}");
 }
 
 /// 20 ms Opus packets of a 997 Hz tone, as a Mac sends them (`frame_ms` 20), played by the model card in real

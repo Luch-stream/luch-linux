@@ -1,4 +1,4 @@
-//! Sliding-window FEC for sound (an experiment, not on the wire yet): a random linear code over the last `window`
+//! A sliding-window code for sound (PROTOCOL.md 4, audio, "The code"): a random linear code over the last `window`
 //! frames (RFC 8681's idea). Each packet carries its own frame and `repairs` repair symbols, each a GF(256) sum
 //! c₁·s₁ + … + c_W·s_W of the W frames before it, the coefficients drawn from the numbers alone so none are sent. A
 //! receiver keeps what came and the repairs it could not use yet, and solves for the frames missing as soon as the
@@ -6,9 +6,17 @@
 //! repairs after it have come, and never later than the window. No blocks, so no wait for a block to end.
 //!
 //! A symbol is the frame's whole datagram as it went (header and sealed payload), its length in front, so a recovered
-//! one is the same bytes, authenticated as the original. Pure code; `tests::compare` runs it against copies and
+//! one is the same bytes, authenticated as the original: a receiver opens it with its own header, as it does a copy
+//! (`red`). Nothing new goes out under a nonce: a repair is a sum of bytes that went already.
+//!
+//! On the wire (flags bit6, only to a receiver whose welcome has `hw.audio_code`, when `start`'s
+//! `audio.repair.mode` is `code`): after the frame's `frame length` bytes come a u8 count of repair symbols; when it
+//! is not 0, a u8 `back` (the first frame summed is this packet's number less `back`), a u8 `span` (how many frames
+//! are summed, in a row), a u16 length, then `count` symbols of that length, the k-th with id k. A symbol that does
+//! not fit the datagram is left out (raw PCM never has room). Pure code; `tests::compare` runs it against copies and
 //! Reed-Solomon on simulated losses.
 
+use crate::wire::{Header, HEADER, KIND_AUDIO, SHARD};
 use std::collections::{BTreeMap, HashMap};
 
 /// GF(2⁸) with the polynomial x⁸+x⁴+x³+x²+1 (0x11d), by log and exp tables.
@@ -96,9 +104,52 @@ pub struct Repair {
     pub data: Vec<u8>,
 }
 
-impl Repair {
-    /// Bytes it adds to a datagram besides `data`: first as a distance back (u8), count (u8), id (u8).
-    pub const OVERHEAD: usize = 3;
+/// Flags bit6: repair symbols follow the frame.
+pub const FLAG: u8 = 0x40;
+/// The most of a datagram a packet with repair symbols may take: the header and one shard.
+pub const MAX_DATAGRAM: usize = HEADER + SHARD;
+/// What a trailer with symbols takes besides them: count, back, span, length.
+pub const TRAILER: usize = 5;
+/// The longest window and the most repair symbols a packet a receiver of ours decodes (`hw.audio_code`): 32 frames
+/// are 160 ms of 5 ms frames, beyond what a playout waits; 4 symbols of an Opus frame still fit a datagram.
+pub const MAX_WINDOW: u8 = 32;
+pub const MAX_REPAIRS: u8 = 4;
+/// A number this far from the newest is another stream's (the sender started its pipeline again), as the playout
+/// takes it.
+const NEW_STREAM: u32 = 2_000;
+
+/// The repair symbols in a datagram of frame `seq` whose own frame ends at `frame_end`. A trailer that does not add
+/// up has none.
+pub fn repairs(datagram: &[u8], frame_end: usize, seq: u32) -> Vec<Repair> {
+    let Some(t) = datagram.get(frame_end..) else {
+        return Vec::new();
+    };
+    if t.len() < TRAILER || t[0] == 0 {
+        return Vec::new();
+    }
+    let (count, back, span) = (t[0] as usize, t[1], t[2]);
+    let len = u16::from_be_bytes([t[3], t[4]]) as usize;
+    // A symbol holds at least a length and a header; the frames summed all lie before this one.
+    if len < 2 + HEADER || span == 0 || back < span || t.len() < TRAILER + count * len {
+        return Vec::new();
+    }
+    (0..count)
+        .map(|k| Repair {
+            seq,
+            id: k as u8,
+            first: seq.wrapping_sub(back as u32),
+            count: span,
+            data: t[TRAILER + k * len..TRAILER + (k + 1) * len].to_vec(),
+        })
+        .collect()
+}
+
+/// A frame the code brought back, as its datagram went: its header and its payload (still sealed, if the stream is).
+/// None for bytes that are no sound frame of number `seq` (a forged or damaged repair solved to nonsense).
+pub fn recovered(seq: u32, datagram: &[u8]) -> Option<(Header, &[u8])> {
+    let (h, rest) = Header::parse(datagram)?;
+    (h.kind == KIND_AUDIO && h.seq == seq && h.data_shards == 1 && h.len as usize == rest.len())
+        .then_some((h, rest))
 }
 
 /// The sender's side.
@@ -117,8 +168,40 @@ impl Encoder {
         }
     }
 
+    /// Appends the repair symbols to `packet`, frame `seq` as it goes out (its header already has `FLAG`), and keeps
+    /// the frame for later packets. As many of the symbols as fit the datagram.
+    pub fn append(&mut self, packet: &mut Vec<u8>, seq: u32) {
+        let reps = self.push(seq, packet);
+        let own = packet.len();
+        packet.push(0);
+        let Some(first) = reps.first() else {
+            return;
+        };
+        let len = first.data.len();
+        let fits = MAX_DATAGRAM.saturating_sub(own + TRAILER) / len.max(1);
+        let count = reps.len().min(fits);
+        if count == 0 {
+            return;
+        }
+        packet[own] = count as u8;
+        packet.push(seq.wrapping_sub(first.first) as u8);
+        packet.push(first.count);
+        packet.extend_from_slice(&(len as u16).to_be_bytes());
+        for r in &reps[..count] {
+            packet.extend_from_slice(&r.data);
+        }
+    }
+
     /// The repairs to send with frame `seq` (over the frames before it), then `frame` kept for the next ones.
     pub fn push(&mut self, seq: u32, frame: &[u8]) -> Vec<Repair> {
+        // The frames summed are a run of numbers: after a jump (a new stream) the window starts over.
+        if self
+            .ring
+            .back()
+            .is_some_and(|(last, _)| seq != last.wrapping_add(1))
+        {
+            self.ring.clear();
+        }
         let out = match (self.ring.front(), self.ring.back()) {
             (Some(&(first, _)), Some(_)) => {
                 let len = self.ring.iter().map(|(_, s)| s.len()).max().unwrap_or(0);
@@ -173,19 +256,23 @@ impl Decoder {
         }
     }
 
-    fn old(&self, s: u32) -> bool {
-        self.newest
-            .is_some_and(|n| n.wrapping_sub(s) as i32 > self.horizon as i32)
-    }
-
     /// A packet came: its frame and its repairs. Returns the frames recovered by it, in order, as their bytes.
     pub fn packet(&mut self, seq: u32, frame: &[u8], repairs: &[Repair]) -> Vec<(u32, Vec<u8>)> {
+        // Another stream (the sender started its pipeline again): what is held is of no use to it.
+        if self
+            .newest
+            .is_some_and(|n| seq.wrapping_sub(n).min(n.wrapping_sub(seq)) > NEW_STREAM)
+        {
+            self.newest = None;
+            self.known.clear();
+            self.eqs.clear();
+        }
         if self.newest.is_none_or(|n| seq.wrapping_sub(n) as i32 > 0) {
             self.newest = Some(seq);
         }
         let mut learned = Vec::new();
-        if !self.known.contains_key(&seq) {
-            self.known.insert(seq, symbol(frame));
+        if let std::collections::hash_map::Entry::Vacant(e) = self.known.entry(seq) {
+            e.insert(symbol(frame));
             learned.push(seq);
         }
         for r in repairs {
@@ -313,7 +400,6 @@ impl Decoder {
             .filter(|e| !e.coefs.keys().any(|s| n.wrapping_sub(*s) > h))
             .collect();
         self.eqs = keep;
-        let _ = self.old(n);
     }
 }
 
@@ -387,6 +473,157 @@ mod tests {
         }
     }
 
+    // ---- On the wire ------------------------------------------------------------------------------------------
+
+    /// Frame `seq` as a sender's datagram: the header with `FLAG`, pts seq·5 ms, a payload of `len` bytes.
+    fn datagram(seq: u32, len: usize) -> Vec<u8> {
+        let mut b = Header {
+            kind: KIND_AUDIO,
+            flags: FLAG,
+            index: 0,
+            data_shards: 1,
+            parity_shards: 0,
+            seq,
+            pts_us: seq.wrapping_mul(5000),
+            len: len as u32,
+            host: 7,
+            delay: 150,
+        }
+        .to_bytes()
+        .to_vec();
+        b.extend((0..len).map(|i| (seq as usize * 13 + i) as u8));
+        b
+    }
+
+    #[test]
+    fn the_trailer_is_a_count_the_window_a_length_and_the_symbols() {
+        let mut e = Encoder::new(4, 2);
+        let mut last = Vec::new();
+        for seq in 0..=10 {
+            last = datagram(seq, 96);
+            e.append(&mut last, seq);
+        }
+        let own = HEADER + 96;
+        // Each symbol is the longest datagram of the window with its two bytes of length.
+        let len = own + 2;
+        assert_eq!(last.len(), own + TRAILER + 2 * len);
+        assert_eq!(
+            &last[own..own + TRAILER],
+            &[2, 4, 4, (len >> 8) as u8, len as u8],
+            "two symbols over the four frames before"
+        );
+        let got = repairs(&last, own, 10);
+        assert_eq!(got.len(), 2);
+        assert_eq!(
+            got.iter()
+                .map(|r| (r.seq, r.id, r.first, r.count, r.data.len()))
+                .collect::<Vec<_>>(),
+            [(10, 0, 6, 4, len), (10, 1, 6, 4, len)]
+        );
+        // The first packet of a stream has nothing before it: a count of 0 and no more.
+        let mut first = datagram(0, 96);
+        Encoder::new(4, 2).append(&mut first, 0);
+        assert_eq!(first.len(), own + 1);
+        assert!(repairs(&first, own, 0).is_empty());
+    }
+
+    #[test]
+    fn a_lost_datagram_comes_back_from_the_next_ones_trailer_header_and_all() {
+        let (mut e, mut d) = (Encoder::new(4, 1), Decoder::new(4));
+        for seq in 0..30u32 {
+            // Lengths that differ, as Opus frames do.
+            let len = 80 + (seq % 9) as usize;
+            let own = HEADER + len;
+            let mut p = datagram(seq, len);
+            e.append(&mut p, seq);
+            if seq == 17 {
+                continue;
+            }
+            let back = d.packet(seq, &p[..own], &repairs(&p, own, seq));
+            if seq == 18 {
+                assert_eq!(back.len(), 1);
+                let (s, bytes) = &back[0];
+                assert_eq!((*s, bytes), (17, &datagram(17, 80 + 17 % 9)));
+                let (h, payload) = recovered(*s, bytes).expect("a sound frame");
+                assert_eq!((h.seq, h.pts_us, h.host, h.delay), (17, 85_000, 7, 150));
+                assert_eq!(payload.len(), 80 + 17 % 9);
+            } else {
+                assert!(back.is_empty(), "{seq}");
+            }
+        }
+    }
+
+    #[test]
+    fn symbols_that_do_not_fit_the_datagram_are_left_out() {
+        // Raw PCM: 960 bytes a frame, no room for a symbol of 986.
+        let mut e = Encoder::new(4, 2);
+        let mut last = Vec::new();
+        for seq in 0..6 {
+            last = datagram(seq, 960);
+            e.append(&mut last, seq);
+        }
+        assert_eq!(last.len(), HEADER + 960 + 1);
+        assert_eq!(last[HEADER + 960], 0);
+        // Long Opus frames: of three symbols asked for, the two that fit.
+        let mut e = Encoder::new(4, 3);
+        for seq in 0..6 {
+            last = datagram(seq, 400);
+            e.append(&mut last, seq);
+        }
+        assert_eq!(last[HEADER + 400], 2);
+        assert!(last.len() <= MAX_DATAGRAM);
+    }
+
+    #[test]
+    fn a_trailer_that_does_not_add_up_has_no_symbols() {
+        let own = HEADER + 10;
+        let with = |t: &[u8]| {
+            let mut p = datagram(9, 10);
+            p.extend_from_slice(t);
+            repairs(&p, own, 9).len()
+        };
+        assert_eq!(with(&[]), 0, "an older sender's frame");
+        assert_eq!(with(&[2, 4, 4, 0, 40]), 0, "two symbols said, none there");
+        assert_eq!(with(&[1, 4, 4, 0, 3, 1, 2, 3]), 0, "shorter than a header");
+        let sym = [0u8; 40];
+        let t = |back: u8, span: u8| [&[1, back, span, 0, 40][..], &sym[..]].concat();
+        assert_eq!(with(&t(4, 4)), 1);
+        assert_eq!(
+            with(&t(2, 4)),
+            0,
+            "frames from this one on are not before it"
+        );
+        assert_eq!(with(&t(4, 0)), 0, "a sum of nothing");
+        // Bytes that solve to something that is no sound frame of that number are not played.
+        assert!(recovered(9, &datagram(9, 10)).is_some());
+        assert!(recovered(8, &datagram(9, 10)).is_none());
+        assert!(recovered(9, &datagram(9, 10)[..own - 1]).is_none());
+        assert!(recovered(9, &[0u8; 5]).is_none());
+    }
+
+    #[test]
+    fn a_new_stream_starts_the_window_and_the_decoder_over() {
+        let (mut e, mut d) = (Encoder::new(4, 1), Decoder::new(4));
+        let send = |e: &mut Encoder, seq: u32| {
+            let mut p = datagram(seq, 50);
+            e.append(&mut p, seq);
+            p
+        };
+        let own = HEADER + 50;
+        for seq in 5000..5010 {
+            let p = send(&mut e, seq);
+            d.packet(seq, &p[..own], &repairs(&p, own, seq));
+        }
+        // The sender's pipeline started again, its numbers from 0: the first packet sums nothing of the old stream.
+        let p = send(&mut e, 0);
+        assert_eq!(p[own], 0);
+        d.packet(0, &p[..own], &repairs(&p, own, 0));
+        let _lost = send(&mut e, 1);
+        let p = send(&mut e, 2);
+        let back = d.packet(2, &p[..own], &repairs(&p, own, 2));
+        assert_eq!(back, vec![(1, datagram(1, 50))]);
+    }
+
     // ---- The comparison on simulated losses ------------------------------------------------------------------
 
     /// Which packets are lost: independent, or in bursts (Gilbert-Elliott: a bad state that loses every packet,
@@ -453,6 +690,8 @@ mod tests {
     }
 
     const N: u32 = 40_000;
+    /// For the tests that run every time: 20 s of 5 ms frames, enough for a few hundred losses.
+    const QUICK: u32 = 4_000;
     /// A frame's datagram: 24-byte header, 80 bytes of Opus (128 kbit/s, 5 ms), 16-byte tag.
     const FRAME: usize = 120;
 
@@ -468,8 +707,15 @@ mod tests {
 
     /// Our copies: frame n again in packets n + d.
     fn copies(l: &mut Losses, ds: &[u32]) -> Run {
-        let came: Vec<bool> = (0..N + 8).map(|n| !l.lost_at(n as f64 * 5.0)).collect();
-        let at = (0..N)
+        copies_n(l, ds, N)
+    }
+
+    /// The same over `frames` frames.
+    fn copies_n(l: &mut Losses, ds: &[u32], frames: u32) -> Run {
+        let came: Vec<bool> = (0..frames + 8)
+            .map(|n| !l.lost_at(n as f64 * 5.0))
+            .collect();
+        let at = (0..frames)
             .map(|n| {
                 std::iter::once(0)
                     .chain(ds.iter().copied())
@@ -524,56 +770,104 @@ mod tests {
 
     /// The same with a plain copy of frame n−1 in each datagram too.
     fn rlc_with(l: &mut Losses, w: usize, r: u8, copy: bool) -> Run {
+        rlc_n(l, w, r, copy, N)
+    }
+
+    /// The same over `frames` frames.
+    fn rlc_n(l: &mut Losses, w: usize, r: u8, copy: bool, frames: u32) -> Run {
         let (mut e, mut d) = (Encoder::new(w, r), Decoder::new(w));
-        let mut at: Vec<Option<u32>> = vec![None; N as usize];
+        let mut at: Vec<Option<u32>> = vec![None; frames as usize];
         let mut bytes = 0usize;
         let f = vec![0x5au8; FRAME];
-        for s in 0..N + w as u32 {
+        for s in 0..frames + w as u32 {
             let rep = e.push(s, &f);
-            bytes += FRAME
-                + rep
-                    .iter()
-                    .map(|x| x.data.len() + Repair::OVERHEAD)
-                    .sum::<usize>();
+            // As `Encoder::append` lays them out: a count, and with symbols the rest of the trailer.
+            bytes += FRAME + 1 + rep.iter().map(|x| x.data.len()).sum::<usize>();
+            if !rep.is_empty() {
+                bytes += TRAILER - 1;
+            }
             if copy {
                 bytes += FRAME + 1;
             }
             if l.lost_at(s as f64 * 5.0) {
                 continue;
             }
-            if s < N {
+            if s < frames {
                 at[s as usize] = Some(0);
             }
             if copy && s > 0 {
                 let p = s - 1;
-                if p < N && at[p as usize].is_none() {
+                if p < frames && at[p as usize].is_none() {
                     at[p as usize] = Some(1);
                 }
                 for (g, _) in d.packet(p, &f, &[]) {
-                    if g < N && at[g as usize].is_none() {
+                    if g < frames && at[g as usize].is_none() {
                         at[g as usize] = Some(s - g);
                     }
                 }
             }
             for (g, _) in d.packet(s, &f, &rep) {
-                if g < N && at[g as usize].is_none() {
+                if g < frames && at[g as usize].is_none() {
                     at[g as usize] = Some(s - g);
                 }
             }
         }
-        (at, bytes as f64 / (N + w as u32) as f64)
+        (at, bytes as f64 / (frames + w as u32) as f64)
     }
+
+    /// A way of repair by its name in the tables.
+    type Scheme = (&'static str, Box<dyn Fn(&mut Losses) -> Run>);
 
     /// Frames not playable within `wait` frames, in %.
     fn residual(at: &[Option<u32>], wait: u32) -> f64 {
         100.0 * at.iter().filter(|a| a.is_none_or(|a| a > wait)).count() as f64 / at.len() as f64
     }
 
+    /// What the experiment found, kept as a test on a tenth of its frames: at 5 % of packets lost one at a time, one
+    /// symbol over four frames has nearly every lost frame back within 5 ms, where the copies have none back yet
+    /// (the nearest comes after 10 ms), at two thirds of their bytes.
+    #[test]
+    fn losses_one_at_a_time_come_back_sooner_from_the_code_and_cost_less() {
+        let mut l = Losses::new(0.05, 1.0, 0x1234_5678 ^ 50);
+        let (code, code_bytes) = rlc_n(&mut l, 4, 1, false, QUICK);
+        let mut l = Losses::new(0.05, 1.0, 0x1234_5678 ^ 50);
+        let (copies, copies_bytes) = copies_n(&mut l, &[2, 4], QUICK);
+        let lost = residual(&copies, 0);
+        assert!((3.5..6.5).contains(&lost), "{lost} % lost");
+        // Within 5 ms: the code has all back but those whose next packet was lost too; the copies none.
+        assert!(residual(&code, 1) < 0.6, "{}", residual(&code, 1));
+        assert_eq!(residual(&copies, 1), lost);
+        // In the end both leave a few hundredths of a percent.
+        assert!(residual(&code, 8) < 0.1, "{}", residual(&code, 8));
+        assert!(residual(&copies, 8) < 0.1, "{}", residual(&copies, 8));
+        assert!(
+            code_bytes < copies_bytes * 0.7,
+            "{code_bytes} against {copies_bytes}"
+        );
+    }
+
+    /// The other half of what it found: when packets are lost three in a row on average, one symbol a packet over
+    /// four frames brings back fewer than the copies do (a burst longer than the window is gone for good), and
+    /// three symbols over sixteen frames bring back more than either, at more bytes than the copies.
+    #[test]
+    fn bursts_want_a_longer_window_and_more_symbols_than_losses_one_at_a_time() {
+        let run =
+            |f: &dyn Fn(&mut Losses) -> Run| f(&mut Losses::new(0.10, 3.0, 0x1234_5678 ^ 100));
+        let (small, small_bytes) = run(&|l| rlc_n(l, 4, 1, false, QUICK));
+        let (big, big_bytes) = run(&|l| rlc_n(l, 16, 3, false, QUICK));
+        let (copies, copies_bytes) = run(&|l| copies_n(l, &[2, 4], QUICK));
+        // Waiting 40 ms, by when every way has brought back what it can.
+        let (small, big, copies) = (residual(&small, 8), residual(&big, 8), residual(&copies, 8));
+        assert!(small > copies, "code w4 r1 {small} %, copies {copies} %");
+        assert!(big < copies, "code w16 r3 {big} %, copies {copies} %");
+        assert!(big < small / 2.0, "code w16 r3 {big} %, w4 r1 {small} %");
+        assert!(small_bytes < copies_bytes && copies_bytes < big_bytes);
+    }
+
     /// The table: run with `cargo test --release -p luch-proto fec::tests::compare -- --ignored --nocapture`.
     #[test]
-    #[ignore]
+    #[ignore = "a table of seventeen ways of repair on six networks, 40 000 frames each, for reading: --nocapture"]
     fn compare() {
-        type Scheme = (&'static str, Box<dyn Fn(&mut Losses) -> Run>);
         let schemes: Vec<Scheme> = vec![
             ("none", Box::new(none)),
             ("copies n-2,n-4 (now)", Box::new(|l| copies(l, &[2, 4]))),
@@ -636,7 +930,7 @@ mod tests {
 
     fn table(
         title: &str,
-        schemes: &[(&'static str, Box<dyn Fn(&mut Losses) -> Run>)],
+        schemes: &[Scheme],
         waits: &[u32],
         make: &dyn Fn() -> Losses,
         per_pause: bool,
@@ -663,7 +957,7 @@ mod tests {
         }
     }
 
-    fn three() -> Vec<(&'static str, Box<dyn Fn(&mut Losses) -> Run>)> {
+    fn three() -> Vec<Scheme> {
         vec![
             ("none", Box::new(none)),
             ("RS 4+2 (Sunshine)", Box::new(|l| rs(l, 4, 2))),
@@ -678,7 +972,7 @@ mod tests {
 
     /// `cargo test --release -p luch-proto --lib fec::tests::sweep -- --ignored --nocapture`
     #[test]
-    #[ignore]
+    #[ignore = "the long sweep: eight ways of repair at six loss rates, 40 000 frames each, printed as a table"]
     fn sweep() {
         let s = three();
         for p in [0.1, 0.2, 0.3, 0.4, 0.5, 0.6] {
@@ -698,7 +992,7 @@ mod tests {
     /// One pause now and then, nothing lost between (AWDL leaving the channel): sound lost per pause, in ms.
     /// `cargo test --release -p luch-proto --lib fec::tests::pauses -- --ignored --nocapture`
     #[test]
-    #[ignore]
+    #[ignore = "a table of eight ways of repair over five lengths of pause, 40 000 frames each, for reading"]
     fn pauses() {
         let s = three();
         for gap in [10.0, 20.0, 40.0, 60.0, 80.0] {
