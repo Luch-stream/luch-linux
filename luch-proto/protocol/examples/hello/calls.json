@@ -1,0 +1,10 @@
+{
+  "t": "hello",
+  "v": 1,
+  "id": "7b0c1f0e-52a4-4a0e-9a53-0d6f3a1c2b11",
+  "name": "Linux Laptop",
+  "app": "luchd/0.8.0",
+  "want": [
+    "calls"
+  ]
+}

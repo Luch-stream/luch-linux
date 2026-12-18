@@ -2,7 +2,7 @@
 //! (`control`), the control messages protocol/schema writes down as types (`msg`, checked against the schema with the
 //! `schema` feature), a mirror's colour, SDR or HDR (`color`), the media datagram (`wire`) and its redundant sound
 //! copies (`red`), the session numbers (`session`), H.264 parameter sets that a decoder shows at once (`h264`), the
-//! TV's volume and battery as senders show them (`levels`), whether a mirror's missing picture is said and why (`no_picture`), what it shows and the controls for it (`show`), the text
+//! TV's volume and battery as senders show them (`levels`), a phone's calls on a computer (`calls`), whether a mirror's missing picture is said and why (`no_picture`), what it shows and the controls for it (`show`), the text
 //! rule for what others made up (`text`), a problem report's files and a TV's report that a computer joins
 //! (`report_files`), Wi-Fi Display's information elements and the frames around them (`wfd`), when a search for
 //! Miracast screens runs (`scout`) and, with the `crypt` feature, pairing's commitments and sealed media (`crypt`),
@@ -10,6 +10,7 @@
 //! builds for Linux, Windows and anything else Rust targets.
 
 pub mod addr;
+pub mod calls;
 pub mod color;
 pub mod control;
 pub mod convert;

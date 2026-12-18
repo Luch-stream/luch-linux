@@ -1,0 +1,6 @@
+{
+  "t": "error",
+  "code": "voice_unavailable",
+  "for": "call_voice",
+  "detail": "This phone cannot hand a call's voice to Luch."
+}

@@ -1,0 +1,15 @@
+{
+  "t": "call_voice",
+  "state": "ready",
+  "id": "1",
+  "port": 50344,
+  "crypt": "aes-128-gcm",
+  "key": "AAECAwQFBgcICQoLDA0ODw==",
+  "key_up": "EBESExQVFhcYGRobHB0eHw==",
+  "audio": {
+    "codec": "audio/opus",
+    "rate": 48000,
+    "channels": 1,
+    "frame_ms": 20
+  }
+}

@@ -34,6 +34,18 @@
     "sleep": {"description": "Whether {\"t\":\"sleep\"} works: on, off (not turned on by the person), no (cannot).", "enum": ["on", "off", "no"]},
     "volume": {"description": "The music volume when apps may set it (PROTOCOL.md 4e); left out when they may not.", "$ref": "#/$defs/volume"},
     "show": {"description": "What the TV shows now (PROTOCOL.md 4o): all of it to a paired sender, only none or busy to another; left out by an older receiver.", "$ref": "common.json#/$defs/show"},
+    "calls": {
+      "description": "Phone calls on a computer (PROTOCOL.md 4r): only in the welcome of a paired sender the phone's person switched calls on for.",
+      "type": "object",
+      "required": ["v", "can"],
+      "additionalProperties": false,
+      "properties": {
+        "v": {"const": 1},
+        "can": {"description": "The call_cmd dos the phone carries out now.", "type": "array", "uniqueItems": true, "items": {"enum": ["answer", "decline", "hangup", "dial", "tones", "mute"]}},
+        "voice": {"description": "How the voice can travel besides the phone itself: luch is the experimental call_voice. HFP is not listed: the computer finds it.", "type": "array", "uniqueItems": true, "items": {"enum": ["luch"]}},
+        "bt_name": {"description": "The phone's Bluetooth name, when it may read it.", "type": "string", "minLength": 1, "maxLength": 248}
+      }
+    },
     "sdk": {"description": "Android's API level (21 = Android 5.0).", "type": "integer", "minimum": 1},
     "limits": {"$ref": "#/$defs/limits"},
     "sync": {"$ref": "#/$defs/sync"},

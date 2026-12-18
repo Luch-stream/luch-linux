@@ -1,0 +1,8 @@
+{
+  "t": "call_voice",
+  "do": "start",
+  "id": "1",
+  "audio": {
+    "codec": "audio/opus"
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "t": "call_voice",
+  "state": "ready",
+  "id": "1",
+  "port": 50344,
+  "audio": {
+    "codec": "audio/opus"
+  }
+}

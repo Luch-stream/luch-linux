@@ -1,0 +1,18 @@
+{
+  "t": "calls",
+  "calls": [
+    {
+      "id": "1",
+      "state": "held",
+      "dir": "in",
+      "number": "+15550100"
+    },
+    {
+      "id": "4",
+      "state": "ringing",
+      "dir": "in",
+      "number": "+15550177"
+    }
+  ],
+  "muted": false
+}

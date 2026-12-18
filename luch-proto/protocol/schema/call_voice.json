@@ -1,0 +1,142 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://luch.altlinux.team/protocol/schema/call_voice.json",
+  "title": "CallVoice",
+  "description": "Experimental: a call's voice over Luch, both ways (PROTOCOL.md 4r). From the computer do start (its UDP port for the far end's voice, the sound it sends up) and do stop; from the phone state ready (its port for the computer's microphone, the two keys) and state stopped.",
+  "type": "object",
+  "required": [
+    "t"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "t": {
+      "const": "call_voice"
+    },
+    "do": {
+      "enum": [
+        "start",
+        "stop"
+      ]
+    },
+    "state": {
+      "enum": [
+        "ready",
+        "stopped"
+      ]
+    },
+    "id": {
+      "$ref": "calls.json#/$defs/id"
+    },
+    "port": {
+      "description": "start: the computer's UDP port for the down stream; ready: the phone's for the up stream.",
+      "$ref": "common.json#/$defs/port"
+    },
+    "audio": {
+      "type": "object",
+      "required": [
+        "codec"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "codec": {
+          "enum": [
+            "audio/opus",
+            "audio/pcm"
+          ]
+        },
+        "rate": {
+          "description": "Hz: 48000 for Opus; 16000 or 48000 for PCM.",
+          "enum": [
+            16000,
+            48000
+          ]
+        },
+        "channels": {
+          "const": 1
+        },
+        "frame_ms": {
+          "enum": [
+            10,
+            20
+          ]
+        }
+      }
+    },
+    "crypt": {
+      "const": "aes-128-gcm"
+    },
+    "key": {
+      "description": "Seals the down stream (phone to computer): 16 bytes, base64.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9+/]{22}==$"
+    },
+    "key_up": {
+      "description": "Seals the up stream (computer to phone): 16 bytes, base64.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9+/]{22}==$"
+    },
+    "reason": {
+      "description": "stopped: why.",
+      "enum": [
+        "call_ended",
+        "stopped",
+        "failed"
+      ]
+    }
+  },
+  "oneOf": [
+    {
+      "required": [
+        "do"
+      ]
+    },
+    {
+      "required": [
+        "state"
+      ]
+    }
+  ],
+  "allOf": [
+    {
+      "if": {
+        "required": [
+          "do"
+        ],
+        "properties": {
+          "do": {
+            "const": "start"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "id",
+          "port",
+          "audio"
+        ]
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "state"
+        ],
+        "properties": {
+          "state": {
+            "const": "ready"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "id",
+          "port",
+          "audio",
+          "crypt",
+          "key",
+          "key_up"
+        ]
+      }
+    }
+  ]
+}

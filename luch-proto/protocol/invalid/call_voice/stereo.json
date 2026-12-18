@@ -1,0 +1,10 @@
+{
+  "t": "call_voice",
+  "do": "start",
+  "id": "1",
+  "port": 50210,
+  "audio": {
+    "codec": "audio/opus",
+    "channels": 2
+  }
+}

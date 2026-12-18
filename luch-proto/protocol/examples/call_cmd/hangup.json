@@ -1,0 +1,5 @@
+{
+  "t": "call_cmd",
+  "do": "hangup",
+  "id": "1"
+}
