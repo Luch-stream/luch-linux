@@ -98,7 +98,9 @@ pub fn change(before: (u8, bool), now: (u8, bool)) -> Option<Value> {
 /// sound). Runs as long as `pactl subscribe` does.
 pub async fn follow(mut tell: impl FnMut(Value) + Send) {
     let mut cmd = tokio::process::Command::new("pactl");
+    // Its events are read: in English whatever the desktop's language ("Событие «изменение»…" otherwise).
     cmd.arg("subscribe")
+        .env("LC_ALL", "C")
         .stdout(std::process::Stdio::piped())
         .kill_on_drop(true);
     // kill_on_drop needs luchd to end in order; a luchd that is killed (a service stop) left `pactl subscribe` behind,
@@ -188,5 +190,39 @@ mod tests {
             Some(100)
         );
         assert_eq!(parse_percent("nothing"), None);
+    }
+}
+
+#[cfg(test)]
+mod every_pactl {
+    /// pactl speaks the desktop's language, and luchd reads what it says: every pactl luchd runs, in English. A
+    /// Russian desktop never found the call's stream nor followed the TV's volume keys.
+    #[test]
+    fn every_pactl_luchd_runs_speaks_english() {
+        let src = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
+        let mut files = vec![std::path::PathBuf::from(src)];
+        let mut bad = Vec::new();
+        while let Some(p) = files.pop() {
+            if p.is_dir() {
+                files.extend(std::fs::read_dir(&p).unwrap().map(|e| e.unwrap().path()));
+                continue;
+            }
+            if p.extension().is_none_or(|e| e != "rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&p).unwrap();
+            for (i, _) in text.match_indices("Command::new(\"pactl\")") {
+                let after = &text[i..text.len().min(i + 400)];
+                let call = after.split(';').next().unwrap_or(after);
+                let next = after.split("cmd.").nth(1).unwrap_or("");
+                if !call.contains("LC_ALL")
+                    && !next.contains("LC_ALL")
+                    && !after[..after.len().min(300)].contains("LC_ALL")
+                {
+                    bad.push(format!("{}:{}", p.display(), text[..i].lines().count() + 1));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "pactl without LC_ALL=C: {bad:?}");
     }
 }

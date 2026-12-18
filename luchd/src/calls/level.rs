@@ -278,7 +278,12 @@ impl Chain {
 async fn pactl(args: &[&str]) -> Option<String> {
     let o = tokio::time::timeout(
         Duration::from_secs(3),
-        tokio::process::Command::new("pactl").args(args).output(),
+        // Its listings are read: in English whatever the desktop's language ("Вход аудиоприёмника №…" otherwise,
+        // and the call's stream was never found).
+        tokio::process::Command::new("pactl")
+            .env("LC_ALL", "C")
+            .args(args)
+            .output(),
     )
     .await
     .ok()?
