@@ -389,6 +389,11 @@ pub async fn pair(
             // The window: pairable, luchd the default agent, the phone told where to pair.
             let was_pairable = get::<bool>(props, "Pairable").unwrap_or(false);
             let was_timeout = get::<u32>(props, "PairableTimeout").unwrap_or(0);
+            // Pairable alone lets in only devices BlueZ knows: the kernel turns a phone it has never seen away at
+            // the connection (HCI 0x0f, "unacceptable address") unless the adapter is discoverable, so it is for
+            // the window too.
+            let was_discoverable = get::<bool>(props, "Discoverable").unwrap_or(false);
+            let was_discoverable_timeout = get::<u32>(props, "DiscoverableTimeout").unwrap_or(0);
             let (key_tx, key_rx) = watch::channel(None);
             let shared = Arc::new(Shared {
                 passkey: key_rx,
@@ -419,6 +424,22 @@ pub async fn pair(
                     &adapter,
                     "org.bluez.Adapter1",
                     "Pairable",
+                    Variant::Bool(true),
+                )
+                .await
+                && set(
+                    system,
+                    &adapter,
+                    "org.bluez.Adapter1",
+                    "DiscoverableTimeout",
+                    Variant::U32(secs),
+                )
+                .await
+                && set(
+                    system,
+                    &adapter,
+                    "org.bluez.Adapter1",
+                    "Discoverable",
                     Variant::Bool(true),
                 )
                 .await;
@@ -485,6 +506,22 @@ pub async fn pair(
                     Variant::U32(was_timeout),
                 )
                 .await;
+                set(
+                    system,
+                    &adapter,
+                    "org.bluez.Adapter1",
+                    "Discoverable",
+                    Variant::Bool(was_discoverable),
+                )
+                .await;
+                set(
+                    system,
+                    &adapter,
+                    "org.bluez.Adapter1",
+                    "DiscoverableTimeout",
+                    Variant::U32(was_discoverable_timeout),
+                )
+                .await;
             }
             match result {
                 Ok(p) => {
@@ -504,32 +541,59 @@ pub async fn pair(
         Variant::Bool(true),
     )
     .await;
-    let asked = system.call_method(
-        Some("org.bluez"),
-        path.as_str(),
-        Some("org.bluez.Device1"),
-        "ConnectProfile",
-        &(HFP_AG,),
-    );
-    let connect = match tokio::time::timeout(t.gateway, asked).await {
-        Ok(Ok(_)) => None,
-        Ok(Err(zbus::Error::MethodError(name, _, _)))
-            if name.as_str().ends_with(".AlreadyConnected") =>
-        {
-            None
+    let mut connect = None;
+    let mut up = false;
+    for attempt in 0..2 {
+        if attempt == 1 {
+            // BlueZ 5.84 and later has a hands-free of its own (org.bluez.Telephony1 under the device): when it
+            // took the phone's link, the telephony service never hears of it. The link is made again once, for
+            // PipeWire's (or oFono's) to take.
+            eprintln!(
+                "[luchd] calls: no telephony service took the phone's hands-free link: connecting it again"
+            );
+            let _ = tokio::time::timeout(
+                Duration::from_secs(5),
+                system.call_method(
+                    Some("org.bluez"),
+                    path.as_str(),
+                    Some("org.bluez.Device1"),
+                    "DisconnectProfile",
+                    &(HFP_AG,),
+                ),
+            )
+            .await;
+            tokio::time::sleep(Duration::from_millis(if cfg!(test) { 20 } else { 1500 })).await;
         }
-        Ok(Err(zbus::Error::MethodError(name, _, _))) => Some(name.as_str().to_string()),
-        _ => Some("no answer".into()),
-    };
-    // The gateway comes a moment after the profile; the phone's own word of it meanwhile.
-    let end = tokio::time::Instant::now() + t.gateway;
-    let mut up = gateway().await;
-    while !up && tokio::time::Instant::now() < end {
-        tokio::select! {
-            _ = tokio::time::sleep(Duration::from_millis(if cfg!(test) { 20 } else { 500 })) => {}
-            Some(v) = from_phone.recv() => { heard(&v, &mut done, None); }
-        }
+        let asked = system.call_method(
+            Some("org.bluez"),
+            path.as_str(),
+            Some("org.bluez.Device1"),
+            "ConnectProfile",
+            &(HFP_AG,),
+        );
+        connect = match tokio::time::timeout(t.gateway, asked).await {
+            Ok(Ok(_)) => None,
+            Ok(Err(zbus::Error::MethodError(name, _, _)))
+                if name.as_str().ends_with(".AlreadyConnected") =>
+            {
+                None
+            }
+            Ok(Err(zbus::Error::MethodError(name, _, _))) => Some(name.as_str().to_string()),
+            _ => Some("no answer".into()),
+        };
+        // The gateway comes a moment after the profile; the phone's own word of it meanwhile.
+        let end = tokio::time::Instant::now() + t.gateway;
         up = gateway().await;
+        while !up && tokio::time::Instant::now() < end {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(if cfg!(test) { 20 } else { 500 })) => {}
+                Some(v) = from_phone.recv() => { heard(&v, &mut done, None); }
+            }
+            up = gateway().await;
+        }
+        if up || connect.is_some() {
+            break;
+        }
     }
     while let Ok(v) = from_phone.try_recv() {
         heard(&v, &mut done, None);
@@ -558,6 +622,8 @@ pub(crate) mod tests {
         pub powered: bool,
         pub pairable: bool,
         pub pairable_timeout: u32,
+        pub discoverable: bool,
+        pub discoverable_timeout: u32,
         pub paired: bool,
         pub trusted: bool,
         pub connected: bool,
@@ -602,6 +668,26 @@ pub(crate) mod tests {
             st.pairable_timeout = s;
             st.asked.push(format!("PairableTimeout {s}"));
         }
+        #[zbus(property)]
+        fn discoverable(&self) -> bool {
+            self.0.lock().unwrap().discoverable
+        }
+        #[zbus(property)]
+        fn set_discoverable(&self, on: bool) {
+            let mut s = self.0.lock().unwrap();
+            s.discoverable = on;
+            s.asked.push(format!("Discoverable {on}"));
+        }
+        #[zbus(property)]
+        fn discoverable_timeout(&self) -> u32 {
+            self.0.lock().unwrap().discoverable_timeout
+        }
+        #[zbus(property)]
+        fn set_discoverable_timeout(&self, s: u32) {
+            let mut st = self.0.lock().unwrap();
+            st.discoverable_timeout = s;
+            st.asked.push(format!("DiscoverableTimeout {s}"));
+        }
     }
 
     struct Dev(Fake);
@@ -612,6 +698,10 @@ pub(crate) mod tests {
             let mut s = self.0.lock().unwrap();
             s.connected = true;
             s.asked.push(format!("ConnectProfile {uuid}"));
+        }
+        fn disconnect_profile(&self, uuid: String) {
+            let mut s = self.0.lock().unwrap();
+            s.asked.push(format!("DisconnectProfile {uuid}"));
         }
         #[zbus(property)]
         fn alias(&self) -> String {
@@ -780,6 +870,58 @@ pub(crate) mod tests {
         }
     }
 
+    /// BlueZ's own hands-free (5.84+) took the link and the telephony service never saw the phone: the profile
+    /// is made again once, and the gateway the second link brings counts. Seen on BlueZ 5.87 with PipeWire 1.6.
+    #[tokio::test]
+    async fn a_link_no_telephony_service_took_is_made_again_once() {
+        let r = rig(true, true, quick()).await;
+        let (st, up) = (r.st.clone(), r.up.clone());
+        let watch = tokio::spawn(async move {
+            loop {
+                if st
+                    .lock()
+                    .unwrap()
+                    .asked
+                    .iter()
+                    .any(|a| a.starts_with("DisconnectProfile"))
+                {
+                    *up.lock().unwrap() = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        let done = r.pairing.await.unwrap().unwrap();
+        watch.await.unwrap();
+        assert!(done.was_bonded);
+        let asked = r.st.lock().unwrap().asked.clone();
+        let hfp: Vec<&String> = asked.iter().filter(|a| a.contains("Profile ")).collect();
+        assert_eq!(
+            hfp,
+            [
+                &format!("ConnectProfile {HFP_AG}"),
+                &format!("DisconnectProfile {HFP_AG}"),
+                &format!("ConnectProfile {HFP_AG}"),
+            ]
+        );
+    }
+
+    /// Twice no gateway: given up, with words that say what is missing.
+    #[tokio::test]
+    async fn a_link_no_telephony_service_takes_twice_ends_as_no_hfp() {
+        let r = rig(true, true, quick()).await;
+        let f = r.pairing.await.unwrap().unwrap_err();
+        assert_eq!(f.reason, "no_hfp");
+        let connects =
+            r.st.lock()
+                .unwrap()
+                .asked
+                .iter()
+                .filter(|a| a.starts_with("ConnectProfile"))
+                .count();
+        assert_eq!(connects, 2);
+    }
+
     fn confirm(passkey: &str) -> Value {
         serde_json::json!({"t": "calls_bt", "state": "confirm", "passkey": passkey})
     }
@@ -819,9 +961,13 @@ pub(crate) mod tests {
                 "RequestDefaultAgent /dev/luch/CallsAgent",
                 "PairableTimeout 1",
                 "Pairable true",
+                "DiscoverableTimeout 1",
+                "Discoverable true",
                 "UnregisterAgent /dev/luch/CallsAgent",
                 "Pairable false",
                 "PairableTimeout 0",
+                "Discoverable false",
+                "DiscoverableTimeout 0",
                 "Trusted true",
                 &format!("ConnectProfile {HFP_AG}"),
             ]
@@ -874,8 +1020,8 @@ pub(crate) mod tests {
         assert_eq!(f.reason, "mismatch");
         assert_eq!(r.told(), ["pair", "failed mismatch"]);
         let st = r.st.lock().unwrap();
-        assert!(!st.pairable && !st.trusted && !st.connected);
-        assert_eq!(st.asked.last().unwrap(), "PairableTimeout 0");
+        assert!(!st.pairable && !st.discoverable && !st.trusted && !st.connected);
+        assert_eq!(st.asked.last().unwrap(), "DiscoverableTimeout 0");
         assert!(st
             .asked
             .contains(&"UnregisterAgent /dev/luch/CallsAgent".to_string()));

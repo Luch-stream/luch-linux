@@ -1215,7 +1215,11 @@ async fn bluetooth_is_paired_over_luch_and_the_voice_check_passes() {
     assert_eq!(p["hfp"], true);
     {
         let st = bt.lock().unwrap();
-        assert!(st.trusted && st.connected && !st.pairable);
+        assert!(st.trusted && st.connected && !st.pairable && !st.discoverable);
+        assert!(
+            st.asked.contains(&"Discoverable true".to_string()),
+            "a phone BlueZ never saw is let in only while discoverable"
+        );
     }
     let all = shown_when(&shown, |s| !s.is_empty()).await;
     assert_eq!(all, ["1 Calls on this computer: voice works |  | [] | []"]);
@@ -1262,20 +1266,19 @@ async fn bluetooth_is_paired_over_luch_and_the_voice_check_passes() {
         r["reason"],
         "the phone did not say how its Bluetooth stands"
     );
-    // PipeWire has the card in another profile, or cannot be asked.
+    // PipeWire's own telephony has the phone's gateway: that is its hands-free at work, and pw-dump (which ALT
+    // Atomic has not) is not asked, whatever it would say.
     *lock(&hub.0.pw_dump) = Some(Ok(check::tests::dump(
         &["off", "audio-gateway"],
         "off",
         None,
     )));
     let r = check(&hub, &mut phone, Some("calls_bt/connected.json")).await;
-    assert_eq!(failed(&r), ["pipewire"]);
+    assert_eq!(failed(&r), Vec::<String>::new());
     *lock(&hub.0.pw_dump) = Some(Err("pw-dump: not found".into()));
     let r = check(&hub, &mut phone, Some("calls_bt/connected.json")).await;
-    assert_eq!(
-        r["reason"],
-        "PipeWire could not be asked (pw-dump: not found)"
-    );
+    assert_eq!(failed(&r), Vec::<String>::new());
+    assert_eq!(r["ok"], true);
     *lock(&hub.0.pw_dump) = Some(Ok(check::tests::good_dump()));
     // BlueZ no longer trusts the device.
     bt.lock().unwrap().trusted = false;
@@ -1341,7 +1344,7 @@ async fn a_pairing_whose_passkeys_differ_fails_and_says_so() {
     );
     {
         let st = bt.lock().unwrap();
-        assert!(!st.pairable && !st.trusted && !st.connected && !st.paired);
+        assert!(!st.pairable && !st.discoverable && !st.trusted && !st.connected && !st.paired);
     }
     let all = shown_when(&shown, |s| {
         s.iter().any(|n| n.contains("voice does not work yet"))

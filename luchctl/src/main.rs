@@ -14,8 +14,8 @@ macro_rules! println {
     ($($t:tt)*) => { luch_proto::out(format_args!("{}\n", format_args!($($t)*))) };
 }
 
-mod camera;
 mod calls;
+mod camera;
 mod choice;
 mod desktop;
 mod gateway;

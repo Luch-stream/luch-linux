@@ -212,7 +212,7 @@ pub fn audio() -> Step {
     step(
         "audio",
         SKIPPED,
-        "not checked: a phone opens its sound link only in a call, and Luch starts none to try",
+        "a phone opens its sound link only in a call, and Luch starts none to try",
     )
 }
 

@@ -1160,12 +1160,25 @@ impl Hub {
             _ => None,
         });
         let (_, hands) = self.hands().await;
-        let dump = self.pw_dump().await;
+        // PipeWire's own telephony holding the phone's gateway is PipeWire's hands-free at work: nothing more to
+        // ask. Otherwise (oFono) its card is read from pw-dump, which not every system has (ALT Atomic has not).
+        let pipewire = if hands.service == Some("pipewire")
+            && crate::calls::plan::gateway(&hands, named.as_deref()).is_some()
+        {
+            check::Step {
+                step: "pipewire",
+                status: check::PASS,
+                detail: "PipeWire's own hands-free has the phone's link".into(),
+            }
+        } else {
+            let dump = self.pw_dump().await;
+            check::pipewire(dump.as_ref().map_err(String::as_str), &address)
+        };
         let said = self.phone_bt(id).await;
         let steps = [
             check::bluetooth(device.as_ref().map(Option::as_ref).map_err(|e| *e)),
             check::telephony(&hands, named.as_deref()),
-            check::pipewire(dump.as_ref().map_err(String::as_str), &address),
+            pipewire,
             check::phone(said.as_ref().map_err(String::as_str)),
             check::audio(),
         ];
