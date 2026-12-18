@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://luch.altlinux.team/protocol/schema/camera_state.json",
+  "title": "CameraState",
+  "description": "A phone telling the computer how its camera_start stands (PROTOCOL.md 4q). asking: the phone's person is being asked. on: the media is being sent as video and audio say; sent again whenever one of them changes (another lens, the torch, the zoom, the phone turned, a new size). off: nothing is sent, for reason.",
+  "type": "object",
+  "required": ["t", "state"],
+  "additionalProperties": false,
+  "properties": {
+    "t": {"const": "camera_state"},
+    "state": {"enum": ["asking", "on", "off"]},
+    "video": {
+      "description": "With on: the picture as it is sent. Left out: the microphone alone.",
+      "type": "object",
+      "required": ["codec", "width", "height", "fps"],
+      "additionalProperties": false,
+      "properties": {
+        "codec": {"$ref": "common.json#/$defs/videoMime"},
+        "width": {"description": "The size of the frames in the stream.", "type": "integer", "minimum": 16, "maximum": 8192},
+        "height": {"type": "integer", "minimum": 16, "maximum": 8192},
+        "fps": {"type": "integer", "minimum": 1, "maximum": 240},
+        "lens": {"description": "The id of the lens in use (welcome's camera.lenses).", "type": "string", "minLength": 1, "maxLength": 64},
+        "facing": {"enum": ["front", "back", "external"]},
+        "torch": {"description": "The lens's light is on.", "type": "boolean"},
+        "zoom": {"description": "The zoom in use, 1 = the whole picture.", "type": "number", "minimum": 1},
+        "rotation": {"description": "Degrees the frames are to be turned clockwise to stand upright, as the phone is held now.", "enum": [0, 90, 180, 270]},
+        "mirrored": {"description": "A front camera: the computer may show the picture mirrored to its own person; the stream itself is never mirrored.", "type": "boolean"},
+        "encoder": {"description": "The encoder's name, for the record.", "type": "string"}
+      }
+    },
+    "audio": {
+      "description": "With on: the sound as it is sent (section 4, audio). Left out: the camera alone.",
+      "type": "object",
+      "required": ["codec", "rate", "channels", "frame_ms"],
+      "additionalProperties": false,
+      "properties": {
+        "codec": {"enum": ["audio/opus", "audio/pcm"]},
+        "rate": {"const": 48000},
+        "channels": {"enum": [1, 2]},
+        "frame_ms": {"type": "number", "exclusiveMinimum": 0, "maximum": 60}
+      }
+    },
+    "reason": {
+      "description": "With off only. stopped: the computer's camera_stop, or its connection ended. stopped_here: Stop on the phone. denied: Deny on the phone. never: the phone's setting for this computer. timeout: nobody answered in 60 s. dismissed: the question was closed. busy: another computer has the camera, or another question is up. no_permission: Luch may not use the camera or the microphone on this phone. background: Android did not let Luch open them from the background, and nobody tapped the phone's notification that would have. no_camera, no_microphone: the phone has none that fits. failed: the camera, the microphone or an encoder failed (detail). Other values may come: a computer shows the detail.",
+      "type": "string",
+      "pattern": "^[a-z_]+$"
+    },
+    "detail": {"description": "Words for the person.", "type": "string"},
+    "remembered": {"description": "With on: nobody was asked now, the phone's setting for this computer is to start at once.", "type": "boolean"}
+  },
+  "allOf": [
+    {"if": {"properties": {"state": {"const": "off"}}, "required": ["state"]}, "then": {"required": ["reason"], "not": {"anyOf": [{"required": ["video"]}, {"required": ["audio"]}, {"required": ["remembered"]}]}}},
+    {"if": {"properties": {"state": {"const": "on"}}, "required": ["state"]}, "then": {"anyOf": [{"required": ["video"]}, {"required": ["audio"]}], "not": {"required": ["reason"]}}},
+    {"if": {"properties": {"state": {"const": "asking"}}, "required": ["state"]}, "then": {"not": {"anyOf": [{"required": ["video"]}, {"required": ["audio"]}, {"required": ["reason"]}, {"required": ["remembered"]}]}}}
+  ]
+}

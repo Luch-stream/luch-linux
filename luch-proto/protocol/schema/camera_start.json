@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://luch.altlinux.team/protocol/schema/camera_start.json",
+  "title": "CameraStart",
+  "description": "A computer asking a phone for its camera, its microphone or both (PROTOCOL.md 4q), on its control connection over TLS. The media goes the other way from a mirror's: the phone sends, the computer receives, so the computer names the ports and makes the key. At least one of video and audio.",
+  "type": "object",
+  "required": ["t", "crypt", "key"],
+  "additionalProperties": false,
+  "anyOf": [{"required": ["video", "video_port"]}, {"required": ["audio", "audio_port"]}],
+  "properties": {
+    "t": {"const": "camera_start"},
+    "video": {
+      "description": "The camera's picture as the computer wants it. Left out: the microphone alone, the camera stays closed.",
+      "type": "object",
+      "required": ["codecs"],
+      "additionalProperties": false,
+      "properties": {
+        "lens": {"description": "Which camera: a lens's id from the welcome's camera.lenses, or \"front\", \"back\", \"external\" for the first that faces so. Left out: the one used last for this computer, else the back one.", "type": "string", "minLength": 1, "maxLength": 64},
+        "width": {"description": "The picture's size on its side (width the longer one), pixels. The phone takes the nearest size the lens and an encoder make, never a larger one.", "type": "integer", "minimum": 16, "maximum": 8192},
+        "height": {"type": "integer", "minimum": 16, "maximum": 8192},
+        "fps": {"description": "Frames a second, at most.", "type": "integer", "minimum": 1, "maximum": 240},
+        "codecs": {"description": "The video MIME types the computer decodes, best first; the phone sends the first it encodes.", "type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "common.json#/$defs/videoMime"}}
+      }
+    },
+    "audio": {
+      "description": "The microphone. Left out: the camera alone.",
+      "type": "object",
+      "required": ["codecs"],
+      "additionalProperties": false,
+      "properties": {
+        "codecs": {"description": "The sound formats the computer takes (section 4), best first.", "type": "array", "minItems": 1, "uniqueItems": true, "items": {"enum": ["audio/opus", "audio/pcm"]}}
+      }
+    },
+    "video_port": {"description": "The computer's UDP port for the picture, at the address its control connection comes from.", "$ref": "common.json#/$defs/port"},
+    "audio_port": {"description": "The same for the sound.", "$ref": "common.json#/$defs/port"},
+    "crypt": {"description": "How the media is sealed (section 4, sealed media).", "const": "aes-128-gcm"},
+    "key": {"description": "The media key of this start: 16 random bytes, base64. A new one with every camera_start.", "type": "string", "pattern": "^[A-Za-z0-9+/]{22}==$"}
+  }
+}

@@ -1,0 +1,1 @@
+{"t":"camera_state","state":"on","video":{"codec":"video/hevc","width":1280,"height":720,"fps":30,"lens":"0","facing":"back","torch":false,"zoom":1.0,"rotation":0,"mirrored":false,"encoder":"c2.exynos.hevc.encoder"},"audio":{"codec":"audio/pcm","rate":48000,"channels":1,"frame_ms":5}}
