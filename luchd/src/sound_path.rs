@@ -998,8 +998,9 @@ async fn each_repair_is_used_and_counted_from_luchd_to_luch_recv() {
         };
         assert_eq!(tx["repair"], used, "{how}: {tx}");
         assert_eq!(rx["repair"], used, "{how}: {rx}");
-        assert!(tx["frames"].as_u64() > Some(800), "{how}: {tx}");
-        assert!(n("frames") > 800 && n("frames_lost") > 5, "{how}: {rx}");
+        // A busy runner counts fewer frames by the time the stats are read (778 on GitHub once): half is enough.
+        assert!(tx["frames"].as_u64() > Some(400), "{how}: {tx}");
+        assert!(n("frames") > 400 && n("frames_lost") > 5, "{how}: {rx}");
         assert!(line.is_some_and(|l| l.starts_with(&format!("repair {used}"))));
         // Only the fallback is worth a line in the log.
         assert_eq!(r.note.is_some(), older_receiver, "{how}: {:?}", r.note);
@@ -1038,7 +1039,7 @@ async fn each_repair_is_used_and_counted_from_luchd_to_luch_recv() {
                     "{how}: {rx}"
                 );
                 assert_eq!(n("repaired_copy"), 0, "{how}: {rx}");
-                assert!(n("code_symbols") > 800, "{how}: {rx}");
+                assert!(n("code_symbols") > 400, "{how}: {rx}");
                 // A frame lost alone comes back with the next packet; two in a row with the two after. At 3 %
                 // nearly all do, whatever the machine's timing.
                 assert!(
