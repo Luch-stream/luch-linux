@@ -645,12 +645,12 @@ async fn the_voice_runs_over_luch_when_it_is_switched_on_and_the_phone_can() {
     assert_eq!(rows(&hub).await[0]["voice"], "luch");
     // The microphone's frames reach the phone, opened with the up key.
     for _ in 0..500 {
-        if *heard_up.lock().unwrap() >= 10 {
+        if heard_up.lock().unwrap().len() >= 10 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert!(*heard_up.lock().unwrap() >= 10);
+    assert!(heard_up.lock().unwrap().len() >= 10);
     // A second one is refused; the call ends, and the voice with it.
     assert!(hub.voice_start(PHONE, "1").await.is_err());
     phone.push.send(example("calls/ended.json")).await.unwrap();
@@ -674,6 +674,94 @@ async fn the_voice_runs_over_luch_when_it_is_switched_on_and_the_phone_can() {
         starting.await.unwrap(),
         Err("This phone cannot hand a call's voice to Luch.".into())
     );
+    assert!(lock(&hub.0.phones)[PHONE].voice.is_none());
+}
+
+/// An Android phone carries only plain samples: it answers `codec` to the Opus start, luchd starts again with
+/// audio/pcm at 16 kHz in 20 ms frames, takes the phone's PCM `ready`, and the microphone goes up in frames of
+/// 640 bytes. A phone that refuses that too is reported, and nothing is left running.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_without_opus_is_offered_plain_samples() {
+    use base64::Engine;
+    gstreamer::init().unwrap();
+    let mut w = welcome();
+    w["calls"]["voice"] = json!(["luch"]);
+    let (hub, mut phone) = phone_and_hub(w).await;
+    connected(&hub).await;
+    phone.push.send(example("calls/active.json")).await.unwrap();
+    calls_when(&hub, |r| r.len() == 1).await;
+    hub.0.voice_on.store(true, Ordering::Relaxed);
+    *lock(&hub.0.pipes) = Some(voice::tests::test_pipes);
+    let codec = json!({"t": "error", "code": "codec", "for": "call_voice"});
+    luch_proto::schema::assert_valid("error", &codec);
+    let pcm = json!({"codec": "audio/pcm", "rate": 16000, "channels": 1, "frame_ms": 20});
+
+    let starting = {
+        let hub = hub.clone();
+        tokio::spawn(async move { hub.voice_start(PHONE, "1").await })
+    };
+    let first = phone.next().await;
+    assert_eq!(first["audio"]["codec"], "audio/opus");
+    phone.push.send(codec.clone()).await.unwrap();
+    let second = phone.next().await;
+    luch_proto::schema::assert_valid("call_voice", &second);
+    assert_eq!(
+        (second["do"].as_str(), second["id"].as_str()),
+        (Some("start"), Some("1"))
+    );
+    assert_eq!(second["audio"], pcm);
+    let port = second["port"].as_u64().unwrap() as u16;
+    assert_eq!(first["port"], second["port"]);
+    let (echo, heard_up) = voice::tests::echoing_phone(port);
+    let b64 = |k: &[u8]| base64::engine::general_purpose::STANDARD.encode(k);
+    let mut ready = example("call_voice/ready.json");
+    ready["port"] = json!(echo.local_addr().unwrap().port());
+    ready["key"] = json!(b64(&voice::tests::KEY));
+    ready["key_up"] = json!(b64(&voice::tests::KEY_UP));
+    // The phone's own frames are 10 ms ones: each stream has its format.
+    ready["audio"] = json!({"codec": "audio/pcm", "rate": 16000, "channels": 1, "frame_ms": 10});
+    luch_proto::schema::assert_valid("call_voice", &ready);
+    phone.push.send(ready.clone()).await.unwrap();
+    starting.await.unwrap().unwrap();
+    assert_eq!(rows(&hub).await[0]["voice"], "luch");
+    for _ in 0..500 {
+        if heard_up.lock().unwrap().len() >= 10 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let up = heard_up.lock().unwrap().clone();
+    assert!(up.len() >= 10, "only {} frames went up", up.len());
+    assert!(up.iter().all(|f| f.len() == 640));
+    hub.voice_stop(PHONE).await.unwrap();
+    assert_eq!(phone.next().await, example("call_voice/stop.json"));
+
+    // A format that is no datagram (48 kHz in 20 ms frames) is not played: stopped, and said.
+    let starting = {
+        let hub = hub.clone();
+        tokio::spawn(async move { hub.voice_start(PHONE, "1").await })
+    };
+    phone.next().await;
+    let mut big = ready.clone();
+    big["audio"] = json!({"codec": "audio/pcm", "rate": 48000, "channels": 1, "frame_ms": 20});
+    phone.push.send(big).await.unwrap();
+    assert_eq!(phone.next().await, example("call_voice/stop.json"));
+    let e = starting.await.unwrap().unwrap_err();
+    assert!(e.ends_with("in a format luchd does not play"), "{e}");
+    assert!(lock(&hub.0.phones)[PHONE].voice.is_none());
+
+    // Refused in Opus and in PCM: the phone's refusal is the answer, after two starts and no third.
+    let starting = {
+        let hub = hub.clone();
+        tokio::spawn(async move { hub.voice_start(PHONE, "1").await })
+    };
+    assert_eq!(phone.next().await["audio"]["codec"], "audio/opus");
+    phone.push.send(codec.clone()).await.unwrap();
+    assert_eq!(phone.next().await["audio"]["codec"], "audio/pcm");
+    phone.push.send(codec).await.unwrap();
+    let e = starting.await.unwrap().unwrap_err();
+    assert_eq!(e, "the phone refused it (codec)");
+    assert!(phone.quiet().await);
     assert!(lock(&hub.0.phones)[PHONE].voice.is_none());
 }
 

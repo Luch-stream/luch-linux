@@ -462,6 +462,17 @@ impl VoiceAudio {
             frame_ms: Some(20),
         }
     }
+
+    /// What luchd offers a phone that carries no Opus: plain 16-bit samples, 16 kHz mono, 20 ms frames (640
+    /// bytes: a frame goes in one datagram).
+    pub fn pcm() -> VoiceAudio {
+        VoiceAudio {
+            codec: "audio/pcm".into(),
+            rate: Some(16000),
+            channels: Some(1),
+            frame_ms: Some(20),
+        }
+    }
 }
 
 /// Experimental: a call's voice over Luch (`call_voice`). `Debug` hides the keys.

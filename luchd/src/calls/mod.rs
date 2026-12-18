@@ -33,10 +33,7 @@ use std::{
 
 use futures_util::StreamExt;
 use luch_proto::{
-    calls::{
-        self as proto, Call, CallCmd, CallVoice, Calls, CallsBt, CallsSetup, VoiceAudio,
-        WelcomeCalls,
-    },
+    calls::{self as proto, Call, CallCmd, CallVoice, Calls, CallsBt, CallsSetup, WelcomeCalls},
     msg::Message,
 };
 use serde_json::{json, Value};
@@ -157,7 +154,7 @@ struct Inner {
     telephony: Mutex<Option<Telephony>>,
     voice_on: AtomicBool,
     /// The tests' microphone and speaker in place of the real ones.
-    pipes: Mutex<Option<fn() -> voice::Pipes>>,
+    pipes: Mutex<Option<voice::MakePipes>>,
     /// Ringing calls' notifications: (phone, call) -> the notification's id.
     notes: Mutex<HashMap<(String, String), u32>>,
     /// Receivers asked whether they are phones with calls, since they were last listed.
@@ -542,7 +539,11 @@ impl Hub {
                         }
                         Some("error") if matches!(v["for"].as_str(), Some("call_cmd" | "call_voice" | "calls_setup")) => {
                             if let Some((a, _)) = pending.take() {
-                                let _ = a.reply.send(Err(proto::refusal(&v)));
+                                // A voice's start is told the refusal itself: `codec` is tried again otherwise.
+                                let _ = a.reply.send(match a.wait {
+                                    Wait::VoiceReady => Ok(v),
+                                    _ => Err(proto::refusal(&v)),
+                                });
                             }
                         }
                         // A refusal of calls_bt goes where its lines go, as a failure.
@@ -1663,27 +1664,47 @@ impl Hub {
             return Err("the voice of a call runs over Luch already".into());
         }
         let real = lock(&self.0.pipes).is_none();
-        let missing = voice::Pipes::missing();
-        if real && !missing.is_empty() {
-            return Err(format!("{NOT}: GStreamer has no {}", missing.join(", ")));
-        }
+        let have =
+            |e: &str| gstreamer::init().is_ok() && gstreamer::ElementFactory::find(e).is_some();
+        // Opus first; plain samples to a phone that carries none (an Android phone), or where there is no Opus here.
+        let mut up = if real && !(have("opusenc") && have("opusdec")) {
+            voice::Format::PCM
+        } else {
+            voice::Format::OPUS
+        };
         let t = self.target(id).await.ok_or("the phone is gone")?;
         let sock = voice::socket(t.addr.ip(), t.ifname.as_deref())
             .map_err(|e| format!("{NOT}: no UDP port ({e})"))?;
         let port = sock.local_addr().map_err(|e| e.to_string())?.port();
-        let start = CallVoice::start(call, port, VoiceAudio::opus());
-        let ready = CallVoice::read(&self.cmd(id, start.to_value(), Wait::VoiceReady).await?);
+        let answer = loop {
+            let start = CallVoice::start(call, port, up.audio());
+            let v = self.cmd(id, start.to_value(), Wait::VoiceReady).await?;
+            if v["t"] != "error" {
+                break v;
+            }
+            if v["code"] == "codec" && !up.pcm {
+                eprintln!("[luchd] calls: the phone carries no Opus: the voice is offered as plain samples");
+                up = voice::Format::PCM;
+                continue;
+            }
+            return Err(proto::refusal(&v));
+        };
+        let ready = CallVoice::read(&answer);
         let stop = || async {
             let _ = self
                 .cmd(id, CallVoice::stop().to_value(), Wait::Refusal)
                 .await;
         };
-        let sound = ready.audio.clone().unwrap_or_default();
-        if sound.codec != "audio/opus" || sound.rate.unwrap_or(48000) != 48000 {
+        let Some(down) = ready.audio.as_ref().and_then(voice::Format::of) else {
             stop().await;
             return Err(format!(
-                "{NOT}: the phone sends its voice in a format luchd does not play yet"
+                "{NOT}: the phone sends its voice in a format luchd does not play"
             ));
+        };
+        let missing = voice::Pipes::missing(&up, &down);
+        if real && !missing.is_empty() {
+            stop().await;
+            return Err(format!("{NOT}: GStreamer has no {}", missing.join(", ")));
         }
         use base64::Engine;
         let b64 = |k: &Option<String>| {
@@ -1698,9 +1719,12 @@ impl Hub {
             return Err(format!("{NOT}: the phone's answer has no keys"));
         };
         let phone = SocketAddr::new(t.addr.ip(), up_port);
-        let pipes = lock(&self.0.pipes).map_or_else(voice::Pipes::real, |f| f());
+        let pipes = match *lock(&self.0.pipes) {
+            Some(f) => f(&up, &down),
+            None => voice::Pipes::real(&up, &down),
+        };
         let session = tokio::task::spawn_blocking(move || {
-            voice::Session::start(sock, phone, &key, &key_up, &pipes)
+            voice::Session::start(sock, phone, &key, &key_up, up, &pipes)
         })
         .await
         .map_err(|_| format!("{NOT}: the sound did not start"))?;
@@ -1714,7 +1738,11 @@ impl Hub {
         if let Some(p) = lock(&self.0.phones).get_mut(id) {
             p.voice = Some((call.to_string(), session));
         }
-        eprintln!("[luchd] calls: the voice runs over Luch (experimental)");
+        eprintln!(
+            "[luchd] calls: the voice runs over Luch (experimental; up {}, down {})",
+            if up.pcm { "pcm" } else { "opus" },
+            if down.pcm { "pcm" } else { "opus" }
+        );
         self.changed().await;
         Ok(())
     }

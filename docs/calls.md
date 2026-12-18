@@ -140,14 +140,18 @@ only:` with the reason (no telephony service, no hands-free link, the link could
 
 **Over Luch (experimental, off by default).** With `VoiceOverLuch` on (`luchctl call voice on`, or
 `LUCH_CALL_VOICE=luch` in luchd's environment) and a phone that lists `luch` (it needs shell-level access, Shizuku,
-and a modem that allows it), a call answered over Luch has its voice carried over Luch: two sealed Opus streams
-(48 kHz mono, 20 ms frames, a key each way), as the sound of a mirror is carried. In PipeWire (through its
+and a modem that allows it), a call answered over Luch has its voice carried over Luch: two sealed sound streams
+(mono, a key each way), as the sound of a mirror is carried. luchd offers Opus (48 kHz, 20 ms frames); to a phone
+that answers `codec` (an Android phone carries no Opus yet) it starts again with plain samples, `audio/pcm` S16LE
+at 16 kHz in 20 ms frames, and plays what the phone's `ready` names: Opus at 48 kHz, or PCM at 16 kHz in 10 or
+20 ms frames or at 48 kHz in 10 ms ones (a frame must fit one datagram; anything else is stopped and said).
+GStreamer resamples between that and the sound server on both streams. In PipeWire (through its
 PulseAudio server, as luchd's other sound) they are a record stream on the default microphone and a playback stream
 on the default output, both `media.role=phone`:
 
 ```
-default microphone ─▶ [echo-cancel] ─▶ "Luch call" record stream ─▶ Opus ─▶ up, sealed ─▶ phone
-phone ─▶ down, sealed ─▶ Opus ─▶ "Luch call" playback stream ─▶ default output
+default microphone ─▶ [echo-cancel] ─▶ "Luch call" record stream ─▶ Opus or PCM ─▶ up, sealed ─▶ phone
+phone ─▶ down, sealed ─▶ Opus or PCM ─▶ "Luch call" playback stream ─▶ default output
                                        └─▶ (reference of echo-cancel)
 ```
 
@@ -160,7 +164,10 @@ What is missing in it:
   its reference; the later intercom between Luch devices uses the same pair of streams and the same place;
 - no jitter buffer of luchd's own (frames are played as they come; the sink's 40 ms is all there is), no following
   of the phone's clock, and a lost frame is repaired only from the next packet's copy or by Opus's concealment;
-- only Opus at 48 kHz: a phone that answers with `audio/pcm` is refused;
+- the sound was never heard: Opus (48 kHz) and plain samples (`audio/pcm`, the only thing an Android phone
+  carries yet) both pass the tests' loopback, PCM byte for byte, but no resampler's quality, no level and no
+  delay was judged by ear or measured;
+- PCM at 16 kHz is telephone quality at 256 kbit/s each way, unsealed size; nothing compresses it;
 - the streams are not nodes of their own (`Audio/Source` for the far end, `Audio/Sink` for the microphone) that
   other programs could record or feed: they are plain streams on the defaults;
 - a call dialled or answered over the hands-free link never uses it, and `Voice` must be called by hand for a call
