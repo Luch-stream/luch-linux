@@ -15,6 +15,7 @@ pub mod bluez;
 pub mod book;
 pub mod btpair;
 pub mod check;
+pub mod level;
 pub mod plan;
 pub mod telephony;
 pub mod voice;
@@ -156,6 +157,8 @@ struct Inner {
     voice_on: AtomicBool,
     /// Where the copies of phones' contacts are kept (book.rs); a directory of its own in tests.
     book_dir: Option<std::path::PathBuf>,
+    /// Per phone, the loudness keeping of its call's voice (level.rs) while a call is up: dropped, it stops.
+    levels: Mutex<HashMap<String, oneshot::Sender<()>>>,
     /// The tests' microphone and speaker in place of the real ones.
     pipes: Mutex<Option<voice::MakePipes>>,
     /// Ringing calls' notifications: (phone, call) -> the notification's id.
@@ -260,6 +263,7 @@ impl Hub {
             probed: Mutex::default(),
             offers: Mutex::default(),
             pw_dump: Mutex::new(None),
+            levels: Mutex::default(),
             book_dir: if cfg!(test) {
                 static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                 Some(std::env::temp_dir().join(format!(
@@ -726,6 +730,30 @@ impl Hub {
         }
         if voice_over {
             self.voice_ended(id, "the call ended").await;
+        }
+        // A call up: its voice, where it comes here over hands-free, kept at a common loudness (level.rs).
+        let up = now.calls.iter().any(|c| c.state == proto::ACTIVE);
+        let address = lock(&self.0.phones).get(id).and_then(|p| {
+            p.bt_device
+                .as_deref()?
+                .rsplit_once("dev_")
+                .map(|(_, a)| a.to_string())
+        });
+        let start = {
+            let mut levels = lock(&self.0.levels);
+            if !up {
+                levels.remove(id);
+                None
+            } else if levels.contains_key(id) || cfg!(test) {
+                None
+            } else {
+                let (tx, rx) = oneshot::channel();
+                levels.insert(id.to_string(), tx);
+                Some(rx)
+            }
+        };
+        if let Some(rx) = start {
+            tokio::spawn(level::keep(address, rx));
         }
         self.notes(id, &now.calls).await;
         self.changed().await;

@@ -382,7 +382,7 @@ pub(crate) mod tests {
         // BlueZ's own hands-free took the phone (bluetoothd -E): said as that, with what to do.
         let own = telephony(&none, Some("Pixel 8"), true);
         assert_eq!(own.status, FAIL);
-        assert!(own.detail.contains("-P hfp-hf"));
+        assert!(own.detail.contains("-P hfp "));
         let empty = plan::Hands {
             service: Some("PipeWire"),
             gateways: vec![],

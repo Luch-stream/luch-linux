@@ -45,7 +45,7 @@ impl Outcome {
 
 /// Why no telephony service sees a phone whose hands-free link is up, when BlueZ's own took it.
 pub const BLUEZ_OWN: &str = "BlueZ's own hands-free (bluetoothd started with -E, BlueZ 5.84 and later) took the \
-    phone's link, and it carries no sound: start bluetoothd with -P hfp-hf too (where its systemd drop-in gives -E), \
+    phone's link, and it carries no sound: start bluetoothd with -P hfp too (where its systemd drop-in gives -E), \
     then connect the phone again";
 
 /// Whether BlueZ's own hands-free (its `telephony` plugin, `org.bluez.Telephony1` under the device) has the
