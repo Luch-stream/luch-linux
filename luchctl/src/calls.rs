@@ -11,6 +11,9 @@ trait Calls1 {
     fn calls(&self) -> zbus::Result<String>;
     fn phones(&self) -> zbus::Result<String>;
     fn refresh(&self) -> zbus::Result<()>;
+    fn setup(&self, phone: &str, mode: &str) -> zbus::Result<String>;
+    fn pair_bluetooth(&self, phone: &str) -> zbus::Result<String>;
+    fn test_voice(&self, phone: &str) -> zbus::Result<String>;
     fn answer(&self, phone: &str, call: &str) -> zbus::Result<()>;
     fn decline(&self, phone: &str, call: &str) -> zbus::Result<()>;
     fn hangup(&self, phone: &str, call: &str) -> zbus::Result<()>;
@@ -24,7 +27,8 @@ trait Calls1 {
     fn set_voice_over_luch(&self, on: bool) -> zbus::Result<()>;
 }
 
-pub const USAGE: &str = "usage: luchctl call [list] | call phones | call answer [call] | call decline [call] \
+pub const USAGE: &str = "usage: luchctl call [list] | call phones | call setup [voice|notify|off] | call pair \
+                         | call test | call answer [call] | call decline [call] \
                          | call hangup [call] | call dial <number> | call tones <digits> [call] | call mute on|off \
                          | call voice [on|off|start [call]|stop]      (each takes --phone <id|name>)";
 
@@ -33,6 +37,12 @@ pub const USAGE: &str = "usage: luchctl call [list] | call phones | call answer 
 pub enum Cmd {
     List,
     Phones,
+    /// The setting for this computer on the phone; None: asked for in the terminal, question by question.
+    Setup(Option<String>),
+    /// Bluetooth, paired over Luch.
+    Pair,
+    /// The voice check.
+    Test,
     Answer(String),
     Decline(String),
     Hangup(String),
@@ -64,6 +74,10 @@ pub fn parse(args: &[&str]) -> Result<(Cmd, String), String> {
     let cmd = match words.as_slice() {
         [] | ["list"] => Cmd::List,
         ["phones"] => Cmd::Phones,
+        ["setup"] => Cmd::Setup(None),
+        ["setup", mode @ ("voice" | "notify" | "off")] => Cmd::Setup(Some(mode.to_string())),
+        ["pair"] => Cmd::Pair,
+        ["test"] => Cmd::Test,
         ["answer", rest @ ..] => Cmd::Answer(one(rest)?),
         ["decline", rest @ ..] => Cmd::Decline(one(rest)?),
         ["hangup", rest @ ..] => Cmd::Hangup(one(rest)?),
@@ -129,8 +143,7 @@ pub fn phone_lines(json: &str) -> Vec<String> {
     let rows: Vec<Value> = serde_json::from_str(json).unwrap_or_default();
     if rows.is_empty() {
         return vec![
-            "no phone has calls on for this computer (in Luch on the phone: Settings, Calls on computers; the \
-             phone must be paired with this computer)"
+            "no phone that tells of its calls is in reach (the phone runs Luch and is paired with this computer)"
                 .into(),
         ];
     }
@@ -141,14 +154,29 @@ pub fn phone_lines(json: &str) -> Vec<String> {
                 .as_array()
                 .map(|a| a.iter().filter_map(Value::as_str).collect())
                 .unwrap_or_default();
+            let check = match r["hfp_check"]["ok"].as_bool() {
+                Some(true) => "; voice check passed".to_string(),
+                Some(false) => format!(
+                    "; voice check failed: {}",
+                    r["hfp_check"]["reason"].as_str().unwrap_or("")
+                ),
+                None => String::new(),
+            };
             format!(
-                "{} ({}): {}; can {}; {}",
+                "{} ({}): {}{}; can {}; {}{check}",
                 s("name"),
                 s("id"),
-                if r["connected"] == true {
-                    "connected"
-                } else {
-                    "not connected now"
+                // A luchd older than the settings says none: its phones were all in voice.
+                match s("mode") {
+                    "off" => "calls off for this computer",
+                    "notify" => "calls shown here",
+                    _ => "calls taken here",
+                },
+                match (s("mode"), r["connected"] == true, r["pairing"] == true) {
+                    ("off", _, _) => "",
+                    (_, _, true) => ", pairing Bluetooth",
+                    (_, true, _) => ", connected",
+                    _ => ", not connected now",
                 },
                 if can.is_empty() {
                     "nothing".to_string()
@@ -159,6 +187,83 @@ pub fn phone_lines(json: &str) -> Vec<String> {
             )
         })
         .collect()
+}
+
+/// The three questions of the setup, as the phone asks them too (PROTOCOL.md 4r): the setting they come to.
+pub fn walk(mut yes: impl FnMut(&str) -> bool) -> &'static str {
+    if yes("Take calls on this computer?") {
+        "voice"
+    } else if yes("Show a notification about calls here?") {
+        "notify"
+    } else {
+        "off"
+    }
+}
+
+/// What a setup came to, in a line.
+pub fn setup_line(mode: &str) -> &'static str {
+    match mode {
+        "voice" => "this computer takes the phone's calls",
+        "notify" => "this computer shows the phone's calls; they are answered on the phone",
+        _ => "calls are off for this computer",
+    }
+}
+
+/// A voice check's report (`TestVoice`, or `check` of `PairBluetooth`) as lines.
+pub fn check_lines(report: &Value) -> Vec<String> {
+    let mut lines: Vec<String> = report["steps"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .map(|s| {
+            let t = |k: &str| s[k].as_str().unwrap_or("");
+            let mark = match t("status") {
+                "pass" => "ok",
+                "fail" => "FAILED",
+                _ => "not checked",
+            };
+            format!("  {:<10} {mark}: {}", t("step"), t("detail"))
+        })
+        .collect();
+    lines.push(if report["ok"] == true {
+        "voice works: a call answered here is heard here".to_string()
+    } else {
+        format!(
+            "voice does not work yet: {}",
+            report["reason"].as_str().unwrap_or("")
+        )
+    });
+    lines
+}
+
+/// `PairBluetooth`'s report as lines.
+pub fn pair_lines(json: &str) -> Vec<String> {
+    let r: Value = serde_json::from_str(json).unwrap_or_default();
+    if r["paired"] != true {
+        return vec![format!(
+            "not paired ({}): {}",
+            r["reason"].as_str().unwrap_or("failed"),
+            r["detail"].as_str().unwrap_or("")
+        )];
+    }
+    let mut lines = vec![if r["was_bonded"] == true {
+        "the phone was paired over Bluetooth already; hands-free is connected".to_string()
+    } else {
+        "paired over Bluetooth; hands-free is connected".to_string()
+    }];
+    lines.extend(check_lines(&r["check"]));
+    lines
+}
+
+/// Asks a yes-or-no question in the terminal.
+fn ask(question: &str) -> bool {
+    use std::io::{BufRead, Write};
+    luch_proto::out(format_args!("{question} [y/n] "));
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    let _ = std::io::stdin().lock().read_line(&mut line);
+    matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }
 
 /// Runs `luchctl call <args>` against luchd on `conn`.
@@ -193,6 +298,48 @@ pub async fn run(conn: &zbus::Connection, args: &[&str]) -> Result<(), String> {
                 luch_proto::out(format_args!("{l}\n"));
             }
         }
+        Cmd::Setup(mode) => {
+            let walked = mode.is_none();
+            let want = mode.unwrap_or_else(|| walk(ask).to_string());
+            if want != "off" {
+                luch_proto::out(format_args!(
+                    "asking the phone (its person may have to say yes there, within a minute)...\n"
+                ));
+            }
+            let now = p.setup(phone, &want).await.map_err(e)?;
+            luch_proto::out(format_args!("{}\n", setup_line(&now)));
+            if now == "voice" {
+                if walked {
+                    // The voice: paired over Bluetooth by the two themselves, then checked.
+                    luch_proto::out(format_args!(
+                        "pairing over Bluetooth (the phone may show its own pairing question: say yes there)...\n"
+                    ));
+                    for l in pair_lines(&p.pair_bluetooth(phone).await.map_err(e)?) {
+                        luch_proto::out(format_args!("{l}\n"));
+                    }
+                } else {
+                    luch_proto::out(format_args!(
+                        "for the voice here: luchctl call pair, then luchctl call test\n"
+                    ));
+                }
+            }
+        }
+        Cmd::Pair => {
+            luch_proto::out(format_args!(
+                "pairing over Bluetooth, up to two minutes (the phone may show its own pairing question: say yes \
+                 there)...\n"
+            ));
+            for l in pair_lines(&p.pair_bluetooth(phone).await.map_err(e)?) {
+                luch_proto::out(format_args!("{l}\n"));
+            }
+        }
+        Cmd::Test => {
+            let r: Value =
+                serde_json::from_str(&p.test_voice(phone).await.map_err(e)?).unwrap_or_default();
+            for l in check_lines(&r) {
+                luch_proto::out(format_args!("{l}\n"));
+            }
+        }
         Cmd::Answer(call) => p.answer(phone, &call).await.map_err(e)?,
         Cmd::Decline(call) => p.decline(phone, &call).await.map_err(e)?,
         Cmd::Hangup(call) => p.hangup(phone, &call).await.map_err(e)?,
@@ -223,6 +370,14 @@ mod tests {
         assert_eq!(p(&[]), (Cmd::List, String::new()));
         assert_eq!(p(&["list"]).0, Cmd::List);
         assert_eq!(p(&["phones"]).0, Cmd::Phones);
+        assert_eq!(p(&["setup"]).0, Cmd::Setup(None));
+        assert_eq!(p(&["setup", "notify"]).0, Cmd::Setup(Some("notify".into())));
+        assert_eq!(
+            p(&["setup", "voice", "--phone", "Pixel 8"]),
+            (Cmd::Setup(Some("voice".into())), "Pixel 8".into())
+        );
+        assert_eq!(p(&["pair"]).0, Cmd::Pair);
+        assert_eq!(p(&["test"]).0, Cmd::Test);
         assert_eq!(p(&["answer"]).0, Cmd::Answer(String::new()));
         assert_eq!(p(&["answer", "7"]).0, Cmd::Answer("7".into()));
         assert_eq!(
@@ -254,6 +409,8 @@ mod tests {
             &["mute", "maybe"],
             &["answer", "1", "2"],
             &["record"],
+            &["setup", "loud"],
+            &["pair", "now"],
             &["answer", "--phone"],
         ] {
             assert_eq!(parse(wrong), Err(USAGE.to_string()), "{wrong:?}");
@@ -282,8 +439,84 @@ mod tests {
                          "hfp":false,"hfp_detail":"control only: why"}]"#;
         assert_eq!(
             phone_lines(phones),
-            ["Pixel 8 (p): connected; can answer, dial; control only: why"]
+            ["Pixel 8 (p): calls taken here, connected; can answer, dial; control only: why"]
         );
-        assert!(phone_lines("[]")[0].starts_with("no phone has calls on"));
+        let phones = r#"[
+          {"id":"p","name":"Pixel 8","connected":false,"mode":"off","can":[],"hfp_detail":"calls are off"},
+          {"id":"q","name":"Pixel 9","connected":true,"mode":"notify","can":["decline"],"hfp_detail":"shown only"},
+          {"id":"r","name":"Pixel 7","connected":true,"mode":"voice","pairing":true,"can":["answer"],
+           "hfp_detail":"x","hfp_check":{"ok":false,"reason":"why not"}},
+          {"id":"s","name":"Pixel 6","connected":true,"mode":"voice","can":["answer"],"hfp_detail":"y",
+           "hfp_check":{"ok":true,"reason":""}}]"#;
+        assert_eq!(
+            phone_lines(phones),
+            [
+                "Pixel 8 (p): calls off for this computer; can nothing; calls are off",
+                "Pixel 9 (q): calls shown here, connected; can decline; shown only",
+                "Pixel 7 (r): calls taken here, pairing Bluetooth; can answer; x; voice check failed: why not",
+                "Pixel 6 (s): calls taken here, connected; can answer; y; voice check passed",
+            ]
+        );
+        assert!(phone_lines("[]")[0].starts_with("no phone that tells of its calls"));
+    }
+
+    #[test]
+    fn the_setup_asks_three_questions_at_most() {
+        let run = |answers: &[bool]| {
+            let mut asked = Vec::new();
+            let mut it = answers.iter();
+            let mode = walk(|q| {
+                asked.push(q.to_string());
+                *it.next().unwrap()
+            });
+            (mode, asked)
+        };
+        assert_eq!(
+            run(&[true]),
+            ("voice", vec!["Take calls on this computer?".to_string()])
+        );
+        let (mode, asked) = run(&[false, true]);
+        assert_eq!(mode, "notify");
+        assert_eq!(
+            asked,
+            [
+                "Take calls on this computer?",
+                "Show a notification about calls here?"
+            ]
+        );
+        assert_eq!(run(&[false, false]).0, "off");
+        assert_eq!(setup_line("off"), "calls are off for this computer");
+    }
+
+    #[test]
+    fn a_pairing_and_a_voice_check_are_lines() {
+        let ok = r#"{"ok":true,"paired":true,"was_bonded":false,"reason":"","detail":"","check":{"ok":true,
+          "reason":"","steps":[{"step":"bluetooth","status":"pass","detail":"paired, trusted and connected"},
+          {"step":"audio","status":"skipped","detail":"not checked: why"}]}}"#;
+        assert_eq!(
+            pair_lines(ok),
+            [
+                "paired over Bluetooth; hands-free is connected",
+                "  bluetooth  ok: paired, trusted and connected",
+                "  audio      not checked: not checked: why",
+                "voice works: a call answered here is heard here",
+            ]
+        );
+        let failed = r#"{"ok":false,"paired":false,"reason":"mismatch","detail":"the passkeys differ","check":null}"#;
+        assert_eq!(
+            pair_lines(failed),
+            ["not paired (mismatch): the passkeys differ"]
+        );
+        let check: Value = serde_json::from_str(
+            r#"{"ok":false,"reason":"no gateway","steps":[{"step":"telephony","status":"fail","detail":"no gateway"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            check_lines(&check),
+            [
+                "  telephony  FAILED: no gateway",
+                "voice does not work yet: no gateway"
+            ]
+        );
     }
 }
