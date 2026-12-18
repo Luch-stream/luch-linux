@@ -352,6 +352,19 @@ fn lib() -> Option<&'static Lib> {
     .as_ref()
 }
 
+#[cfg(test)]
+mod used_tests {
+    #[test]
+    fn a_source_is_recorded_only_while_running() {
+        let list = "2156\tluch.microphone.p1\tPipeWire\ts16le 1ch 48000Hz\tIDLE\n\
+                    1147\talsa_input.mic1\tPipeWire\ts32le 2ch 48000Hz\tRUNNING\n\
+                    2157\tluch.microphone.p2\tPipeWire\ts16le 1ch 48000Hz\tRUNNING\n";
+        assert_eq!(super::source_running(list, "luch.microphone.p1"), Some(false));
+        assert_eq!(super::source_running(list, "luch.microphone.p2"), Some(true));
+        assert_eq!(super::source_running(list, "luch.microphone.p3"), None);
+    }
+}
+
 /// "1.0.5" as numbers; what does not read is 0.
 fn parse_version(s: &str) -> (u32, u32, u32) {
     let mut n = s.split('.').map(|p| {
@@ -471,9 +484,56 @@ unsafe extern "C" fn on_param(data: *mut c_void, id: u32, param: *const c_void) 
     unsafe { (inner.lib.stream_update_params)(stream, params.as_mut_ptr(), params.len() as u32) };
 }
 
+/// Whether somebody records the node `name` now, as PipeWire's server says it (`RUNNING`, against `IDLE` or
+/// `SUSPENDED`): None when that cannot be asked (no pactl).
+fn recorded(name: &str) -> Option<bool> {
+    let out = std::process::Command::new("pactl")
+        .env("LC_ALL", "C")
+        .args(["list", "short", "sources"])
+        .output()
+        .ok()?;
+    let list = String::from_utf8_lossy(&out.stdout);
+    source_running(&list, name)
+}
+
+/// `pactl list short sources`: whether the source `name` is RUNNING; None when it is not listed.
+fn source_running(list: &str, name: &str) -> Option<bool> {
+    list.lines().find_map(|l| {
+        let f: Vec<&str> = l.split('\t').collect();
+        (f.get(1) == Some(&name)).then(|| f.last() == Some(&"RUNNING"))
+    })
+}
+
+/// The microphone's node in use, as the server says: a stream nobody records any more stays `streaming` for
+/// PipeWire's client library (and the graph still asks it for samples), and the phone's microphone would stay on.
+/// Asked once a second until the node goes; twice not recorded in a row is let go.
+fn watch_use(inner: std::sync::Weak<Inner>, name: String) {
+    let mut idle = 0;
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let Some(inner) = inner.upgrade() else { return };
+        match recorded(&name) {
+            Some(true) => {
+                idle = 0;
+                if !inner.streaming.swap(true, Ordering::SeqCst) {
+                    (inner.used)(true);
+                }
+            }
+            Some(false) => {
+                idle += 1;
+                if idle >= 2 && inner.streaming.swap(false, Ordering::SeqCst) {
+                    (inner.used)(false);
+                }
+            }
+            None => {}
+        }
+    }
+}
+
 unsafe extern "C" fn on_process(data: *mut c_void) {
     // SAFETY: as in on_state.
     let inner = unsafe { &*(data as *const Inner) };
+
     let stream = inner.stream.load(Ordering::SeqCst);
     if stream.is_null() {
         return;
@@ -594,6 +654,10 @@ impl Node {
             ("media.role", "Communication"),
             ("media.class", "Audio/Source"),
             ("device.form-factor", "microphone"),
+            // Run only while somebody records: a stream is otherwise kept in the graph after its last reader went,
+            // and it never pauses, so the phone's microphone would stay on.
+            ("node.always-process", "false"),
+            ("node.pause-on-idle", "true"),
         ];
         Node::new(
             named,
@@ -707,6 +771,13 @@ impl Node {
             }
             if (lib.thread_loop_start)(thread_loop) < 0 {
                 return Err("PipeWire: the loop did not start".into());
+            }
+            if matches!(node.inner.source, Source::Audio { .. }) {
+                let (weak, name) = (Arc::downgrade(&node.inner), named.name.clone());
+                std::thread::Builder::new()
+                    .name("luch-mic-use".into())
+                    .spawn(move || watch_use(weak, name))
+                    .ok();
             }
             Ok(node)
         }
