@@ -1210,7 +1210,9 @@ proxy.connectSignal('ReceiversChanged', () => { /* refresh */ });
 ## Phone calls: `dev.luch.Calls1`
 
 A second interface on the same bus name, at `/dev/luch/Calls1`: a paired phone's calls, with `Answer`, `Decline`,
-`Hangup`, `Dial`, `SendTones`, `Mute` and the signal `CallsChanged`. It is described in [calls.md](calls.md).
+`Hangup`, `Dial`, `SendTones`, `Mute`, the setting per phone (`Setup`), Bluetooth paired over Luch
+(`PairBluetooth`), the voice check (`TestVoice`) and the signals `CallsChanged` and `PhonesChanged`. It is described
+in [calls.md](calls.md).
 
 ## Files and environment
 
