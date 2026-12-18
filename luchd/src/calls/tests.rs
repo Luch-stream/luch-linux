@@ -1251,9 +1251,10 @@ async fn a_pairing_whose_passkeys_differ_fails_and_says_so() {
         ),
         (Some(false), Some(false), Some("mismatch"))
     );
-    let st = bt.lock().unwrap();
-    assert!(!st.pairable && !st.trusted && !st.connected && !st.paired);
-    drop(st);
+    {
+        let st = bt.lock().unwrap();
+        assert!(!st.pairable && !st.trusted && !st.connected && !st.paired);
+    }
     let all = shown_when(&shown, |s| {
         s.iter().any(|n| n.contains("voice does not work yet"))
     })
