@@ -17,6 +17,7 @@ pub mod btpair;
 pub mod check;
 pub mod level;
 pub mod plan;
+pub mod ring;
 pub mod telephony;
 pub mod voice;
 
@@ -159,6 +160,8 @@ struct Inner {
     book_dir: Option<std::path::PathBuf>,
     /// Per phone, the loudness keeping of its call's voice (level.rs) while a call is up: dropped, it stops.
     levels: Mutex<HashMap<String, oneshot::Sender<()>>>,
+    /// Per phone, its ringing here (ring.rs) while a call rings in: dropped, it stops.
+    rings: Mutex<HashMap<String, oneshot::Sender<()>>>,
     /// The tests' microphone and speaker in place of the real ones.
     pipes: Mutex<Option<voice::MakePipes>>,
     /// Ringing calls' notifications: (phone, call) -> the notification's id.
@@ -264,6 +267,7 @@ impl Hub {
             offers: Mutex::default(),
             pw_dump: Mutex::new(None),
             levels: Mutex::default(),
+            rings: Mutex::default(),
             book_dir: if cfg!(test) {
                 static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                 Some(std::env::temp_dir().join(format!(
@@ -754,6 +758,24 @@ impl Hub {
         };
         if let Some(rx) = start {
             tokio::spawn(level::keep(address, rx));
+        }
+        // A call ringing in: this computer rings too, where it is set to tell of calls.
+        let ringing = now.calls.iter().any(|c| c.state == proto::RINGING);
+        let ring = {
+            let mut rings = lock(&self.0.rings);
+            if !ringing {
+                rings.remove(id);
+                None
+            } else if rings.contains_key(id) || cfg!(test) {
+                None
+            } else {
+                let (tx, rx) = oneshot::channel();
+                rings.insert(id.to_string(), tx);
+                Some(rx)
+            }
+        };
+        if let Some(rx) = ring {
+            tokio::spawn(ring::ring(rx));
         }
         self.notes(id, &now.calls).await;
         self.changed().await;

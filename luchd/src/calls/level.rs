@@ -1,27 +1,48 @@
-//! The far end's voice in a call over Bluetooth hands-free, brought to a common loudness: a phone call comes 10 to
-//! 15 dB under music (measured with a Pixel: −37 dBFS RMS, peaks −16), as speech on a network is kept with room.
-//! As a car or a headset does, luchd raises it: the loudness of the last 3 s by ITU-R BS.1770 (K-weighted, LUFS)
-//! is brought to [`TARGET`] (YouTube's −14 LUFS) by the call's own stream volume in PipeWire, never so far that a
-//! peak of those 3 s goes over [`CEILING`], never while it is quiet (no noise is pulled up), and never down below
-//! as it came. Up slowly, down at once. The person's own volume stays theirs: this is the call's stream only.
+//! The far end's voice in a call over Bluetooth hands-free, brought to the loudness of everything else, as
+//! broadcast and the big players do it: an AGC that holds the output's loudness (ITU-R BS.1770, the last 3 s) at
+//! [`TARGET`] (YouTube's −14 LUFS), a compressor that brings the loud syllables down, and a look-ahead limiter
+//! that lets no sample above [`CEILING`].
+//!
+//! Measured with a Pixel on a laptop: the call came at −37 dBFS RMS with peaks 20 dB above its loudness, so that a
+//! plain gain hit full scale at −20.6 LUFS while YouTube played at −14.1 beside it. Speech on a phone line keeps
+//! that room; music is mixed without it.
+//!
+//! The way: the call's stream (`bluez_input.<address>.0`, a playback stream PipeWire's hands-free makes) is moved to
+//! a null sink of luchd's own, its monitor is read, worked on here, and played to the default output as "Call"
+//! (Luch). The null sink goes with the call, and with it the stream goes back where it was. Pauses and the line's
+//! noise are not pulled up.
 
 use std::{collections::VecDeque, time::Duration};
 
 /// The loudness aimed at, LUFS.
 pub const TARGET: f64 = -14.0;
-/// No peak goes above this, dBFS.
+/// No sample goes above this, dBFS.
 pub const CEILING: f64 = -1.0;
-/// The most it raises, dB.
-pub const MOST: f64 = 24.0;
-/// Below this a block is quiet (a pause, the line's noise): it moves nothing. LUFS.
+/// The most the AGC raises, dB.
+pub const MOST: f64 = 30.0;
+/// Where the AGC puts the voice before the compressor, LUFS (EBU R 128's level).
+const LEVEL: f64 = -23.0;
+/// The trim after the compressor, which brings the output to the target: its range, dB.
+const TRIM: (f64, f64) = (-6.0, 18.0);
+/// Below this (input, a block) it is quiet: the AGC holds. LUFS.
 const QUIET: f64 = -50.0;
-/// How fast it raises, dB per block.
+/// The AGC's steps: up per block, and down per block.
 const UP: f64 = 1.5;
-/// A block: BS.1770's 400 ms would do; 500 ms makes the steps even.
+const DOWN: f64 = 3.0;
+/// The compressor: above the threshold (dBFS, after the AGC), 3:1, with a soft knee.
+const THRESHOLD: f64 = -28.0;
+const RATIO: f64 = 3.0;
+const KNEE: f64 = 6.0;
+const ATTACK: Duration = Duration::from_millis(5);
+const RELEASE: Duration = Duration::from_millis(120);
+/// The limiter: it looks this far ahead and lets go this fast.
+const LOOK: Duration = Duration::from_millis(3);
+const LET_GO: Duration = Duration::from_millis(60);
+/// A block: 500 ms makes the AGC's steps even.
 pub const BLOCK: Duration = Duration::from_millis(500);
-/// Blocks in the window: 3 s, BS.1770's short-term loudness.
+/// Blocks in the loudness window: 3 s, BS.1770's short-term loudness.
 const WINDOW: usize = 6;
-/// The rate the K-weighting's coefficients are for.
+/// The rate the K-weighting's coefficients are for, and the chain runs at.
 pub const RATE: u32 = 48000;
 
 /// A biquad, direct form I.
@@ -52,33 +73,18 @@ impl Biquad {
     }
 }
 
-/// What it measured and what the gain should be now.
-pub struct Leveler {
+/// BS.1770 loudness over blocks: K-weighted mean squares.
+struct Meter {
     shelf: Biquad,
     high: Biquad,
-    /// Of the block being filled: samples, the sum of the K-weighted squares, the highest |sample|.
     n: usize,
     sum: f64,
-    peak: f64,
-    /// The last blocks, as they came in before the gain: mean square and peak.
-    blocks: VecDeque<(f64, f64)>,
-    /// The gain now, dB.
-    pub gain: f64,
+    blocks: VecDeque<f64>,
 }
 
-impl Default for Leveler {
-    fn default() -> Leveler {
-        Leveler::new()
-    }
-}
-
-fn db(v: f64) -> f64 {
-    20.0 * v.max(1e-9).log10()
-}
-
-impl Leveler {
-    pub fn new() -> Leveler {
-        Leveler {
+impl Meter {
+    fn new() -> Meter {
+        Meter {
             // BS.1770-4's two stages at 48 kHz: the head's shelf, then the high-pass.
             shelf: Biquad::new(
                 [
@@ -94,104 +100,162 @@ impl Leveler {
             ),
             n: 0,
             sum: 0.0,
-            peak: 0.0,
             blocks: VecDeque::new(),
-            gain: 0.0,
         }
     }
 
-    /// The loudness of the window as it came, LUFS (None until a block is in).
-    pub fn loudness(&self) -> Option<f64> {
-        if self.blocks.is_empty() {
+    /// One sample; the block's loudness when it is whole.
+    fn add(&mut self, x: f64) -> Option<f64> {
+        let k = self.high.run(self.shelf.run(x));
+        self.sum += k * k;
+        self.n += 1;
+        if self.n < per_block() {
             return None;
         }
-        let ms = self.blocks.iter().map(|b| b.0).sum::<f64>() / self.blocks.len() as f64;
-        Some(-0.691 + 10.0 * ms.max(1e-12).log10())
+        let ms = self.sum / self.n as f64;
+        (self.n, self.sum) = (0, 0.0);
+        self.blocks.push_back(ms);
+        if self.blocks.len() > WINDOW {
+            self.blocks.pop_front();
+        }
+        Some(lufs(ms))
     }
 
-    /// Samples of the voice as recorded, mono at [`RATE`], -1..1, recorded *after* the gain then in force (the
-    /// stream's volume is in what PipeWire gives): taken back out here. The new gain, dB, after each whole block
-    /// that moved it by half a decibel or more.
-    pub fn push(&mut self, samples: &[f32]) -> Option<f64> {
-        let undo = 10f64.powf(-self.gain / 20.0);
-        let per_block = (RATE as f64 * BLOCK.as_secs_f64()) as usize;
-        let mut moved = None;
-        for &s in samples {
-            let x = s as f64 * undo;
-            let k = self.high.run(self.shelf.run(x));
-            self.sum += k * k;
-            self.peak = self.peak.max(x.abs());
-            self.n += 1;
-            if self.n == per_block {
-                self.blocks.push_back((self.sum / self.n as f64, self.peak));
-                if self.blocks.len() > WINDOW {
-                    self.blocks.pop_front();
-                }
-                (self.n, self.sum, self.peak) = (0, 0.0, 0.0);
-                let before = self.gain;
-                self.step();
-                if (self.gain - before).abs() >= 0.5 || (self.gain == 0.0 && before != 0.0) {
-                    moved = Some(self.gain);
+    fn loudness(&self) -> Option<f64> {
+        (!self.blocks.is_empty())
+            .then(|| lufs(self.blocks.iter().sum::<f64>() / self.blocks.len() as f64))
+    }
+}
+
+fn per_block() -> usize {
+    (RATE as f64 * BLOCK.as_secs_f64()) as usize
+}
+
+fn lufs(ms: f64) -> f64 {
+    -0.691 + 10.0 * ms.max(1e-12).log10()
+}
+
+fn db(v: f64) -> f64 {
+    20.0 * v.max(1e-9).log10()
+}
+
+fn amp(db: f64) -> f64 {
+    10f64.powf(db / 20.0)
+}
+
+/// A one-pole smoothing coefficient for a time.
+fn coef(t: Duration) -> f64 {
+    (-1.0 / (t.as_secs_f64() * RATE as f64)).exp()
+}
+
+/// The chain: AGC, compressor, limiter. Mono samples at [`RATE`].
+pub struct Chain {
+    /// What came in and what goes out, for the AGC.
+    input: Meter,
+    output: Meter,
+    /// The AGC's gain, dB: the input to [`LEVEL`].
+    pub agc: f64,
+    /// The trim after the compressor, dB: the output to [`TARGET`].
+    pub trim: f64,
+    /// The compressor's level follower, dB.
+    env: f64,
+    /// The limiter: the samples held back, and its gain.
+    held: VecDeque<f64>,
+    lim: f64,
+    /// Whether the input's last block was quiet.
+    quiet: bool,
+    /// For the log: the most the limiter took, dB.
+    pub limited: f64,
+}
+
+impl Default for Chain {
+    fn default() -> Chain {
+        Chain::new()
+    }
+}
+
+impl Chain {
+    pub fn new() -> Chain {
+        Chain {
+            input: Meter::new(),
+            output: Meter::new(),
+            agc: 0.0,
+            trim: 6.0,
+            env: -120.0,
+            held: VecDeque::new(),
+            lim: 1.0,
+            quiet: true,
+            limited: 0.0,
+        }
+    }
+
+    fn compress(&mut self, x: f64) -> f64 {
+        let level = db(x.abs());
+        let c = if level > self.env {
+            coef(ATTACK)
+        } else {
+            coef(RELEASE)
+        };
+        self.env = level + c * (self.env - level);
+        // Soft knee around the threshold.
+        let over = self.env - THRESHOLD;
+        let cut = if over <= -KNEE / 2.0 {
+            0.0
+        } else if over >= KNEE / 2.0 {
+            over * (1.0 - 1.0 / RATIO)
+        } else {
+            (1.0 - 1.0 / RATIO) * (over + KNEE / 2.0).powi(2) / (2.0 * KNEE)
+        };
+        x * amp(-cut)
+    }
+
+    fn limit(&mut self, x: f64) -> f64 {
+        let look = (LOOK.as_secs_f64() * RATE as f64) as usize;
+        self.held.push_back(x);
+        // The gain that keeps the loudest sample ahead under the ceiling, reached before it comes out.
+        let top = self.held.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        let need = (amp(CEILING) / top.max(1e-9)).min(1.0);
+        self.lim = if need < self.lim {
+            need
+        } else {
+            need + coef(LET_GO) * (self.lim - need)
+        };
+        self.limited = self.limited.max(-db(self.lim));
+        if self.held.len() <= look {
+            return 0.0;
+        }
+        let out = self.held.pop_front().unwrap_or(0.0) * self.lim;
+        out.clamp(-amp(CEILING), amp(CEILING))
+    }
+
+    /// Works on `samples` in place.
+    pub fn run(&mut self, samples: &mut [f32]) {
+        for s in samples.iter_mut() {
+            let x = *s as f64;
+            if let Some(l) = self.input.add(x) {
+                self.quiet = l < QUIET;
+                if !self.quiet {
+                    // The input to the level the compressor is set for, by what came in over 3 s.
+                    let want = (LEVEL - self.input.loudness().unwrap_or(LEVEL)) - self.agc;
+                    self.agc = (self.agc + want.clamp(-DOWN, UP)).clamp(0.0, MOST);
                 }
             }
+            let c = self.compress(x * amp(self.agc)) * amp(self.trim);
+            let y = self.limit(c);
+            if self.output.add(y).is_some() && !self.quiet {
+                // The output to the target: what the compressor and the limiter left of it, slowly.
+                let want = TARGET - self.output.loudness().unwrap_or(TARGET);
+                self.trim = (self.trim + want.clamp(-1.0, 0.5)).clamp(TRIM.0, TRIM.1);
+            }
+            *s = y as f32;
         }
-        moved
-    }
-
-    fn step(&mut self) {
-        let Some(last) = self.blocks.back() else {
-            return;
-        };
-        // A quiet block holds the gain: pauses are not pulled up.
-        if -0.691 + 10.0 * last.0.max(1e-12).log10() < QUIET {
-            return;
-        }
-        let loud = self.loudness().unwrap_or(QUIET);
-        let peak = self.blocks.iter().map(|b| b.1).fold(0.0, f64::max);
-        let want = (TARGET - loud).min(CEILING - db(peak)).clamp(0.0, MOST);
-        self.gain = if want > self.gain {
-            (self.gain + UP).min(want)
-        } else {
-            want
-        };
     }
 }
 
-/// wpctl's volume for a gain: it takes the cube root of the amplitude.
-pub fn wpctl_volume(gain_db: f64) -> f64 {
-    10f64.powf(gain_db / 60.0)
-}
-
-/// The call's stream node, `bluez_input.<address>.0`, in `wpctl status`: its id. `address`: the phone's, with
-/// `_` or `:`; None: the only such node there is.
-pub fn node_id(status: &str, address: Option<&str>) -> Option<(u32, String)> {
-    let want = address.map(|a| format!("bluez_input.{}.0", a.replace(':', "_").to_uppercase()));
-    let found: Vec<(u32, String)> = status
-        .lines()
-        .filter_map(|l| {
-            let t = l.trim_start_matches(|c: char| !c.is_ascii_digit());
-            let (id, rest) = t.split_once(". ")?;
-            let name = rest.split_whitespace().next()?;
-            let id: u32 = id.trim().parse().ok()?;
-            let is_call = name.starts_with("bluez_input.")
-                && name.ends_with(".0")
-                && name.len() == "bluez_input.".len() + 17 + 2;
-            is_call.then(|| (id, name.to_string()))
-        })
-        .collect();
-    match &want {
-        Some(w) => found.into_iter().find(|(_, n)| n == w),
-        None => match found.as_slice() {
-            [one] => Some(one.clone()),
-            _ => None,
-        },
-    }
-}
-
-async fn wpctl(args: &[&str]) -> Option<String> {
+async fn pactl(args: &[&str]) -> Option<String> {
     let o = tokio::time::timeout(
         Duration::from_secs(3),
-        tokio::process::Command::new("wpctl").args(args).output(),
+        tokio::process::Command::new("pactl").args(args).output(),
     )
     .await
     .ok()?
@@ -201,20 +265,47 @@ async fn wpctl(args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&o.stdout).into_owned())
 }
 
-/// For as long as `stop` is not sent nor dropped, keeps the voice of the call of the phone at `address` (its
-/// Bluetooth address; None: the only call node there is) at [`TARGET`]. Waits up to 10 s for the call's node: a
-/// call whose voice stays on the phone has none, and this ends. Needs wpctl and GStreamer's pipewiresrc; without
-/// them the voice stays as it comes.
-pub async fn keep(address: Option<String>, mut stop: tokio::sync::oneshot::Receiver<()>) {
-    use gstreamer as gst;
-    use gstreamer::prelude::*;
-    use gstreamer_app as gst_app;
-    let mut node = None;
-    for _ in 0..20 {
-        if let Some(status) = wpctl(&["status"]).await {
-            node = node_id(&status, address.as_deref());
+/// The call's stream, `bluez_input.<address>.0`, in `pactl list sink-inputs`: its index. `address`: the phone's,
+/// with `_` or `:`; None: the only such stream there is.
+pub fn stream_index(list: &str, address: Option<&str>) -> Option<u32> {
+    let want = address.map(|a| format!("bluez_input.{}.0", a.replace(':', "_").to_uppercase()));
+    let mut found = Vec::new();
+    let mut index = None;
+    for l in list.lines() {
+        if let Some(i) = l.strip_prefix("Sink Input #") {
+            index = i.trim().parse::<u32>().ok();
+        } else if let Some(v) = l.trim().strip_prefix("node.name = ") {
+            let name = v.trim_matches('"');
+            let is_call = name.starts_with("bluez_input.")
+                && name.ends_with(".0")
+                && name.len() == "bluez_input.".len() + 17 + 2;
+            if let (true, Some(i)) = (is_call, index) {
+                found.push((i, name.to_string()));
+            }
         }
-        if node.is_some() {
+    }
+    match &want {
+        Some(w) => found.into_iter().find(|(_, n)| n == w).map(|(i, _)| i),
+        None => match found.as_slice() {
+            [(i, _)] => Some(*i),
+            _ => None,
+        },
+    }
+}
+
+const SINK: &str = "luch_call";
+
+/// For as long as `stop` is not sent nor dropped, keeps the voice of the call of the phone at `address` (its
+/// Bluetooth address; None: the only call stream there is) at [`TARGET`]. Waits up to 10 s for the call's stream:
+/// a call whose voice stays on the phone has none, and this ends. Needs pactl (pipewire-pulse) and GStreamer's
+/// pulsesrc and pulsesink; without them the voice plays as it comes.
+pub async fn keep(address: Option<String>, mut stop: tokio::sync::oneshot::Receiver<()>) {
+    let mut index = None;
+    for _ in 0..20 {
+        if let Some(list) = pactl(&["list", "sink-inputs"]).await {
+            index = stream_index(&list, address.as_deref());
+        }
+        if index.is_some() {
             break;
         }
         tokio::select! {
@@ -222,28 +313,72 @@ pub async fn keep(address: Option<String>, mut stop: tokio::sync::oneshot::Recei
             _ = &mut stop => return,
         }
     }
-    let Some((id, name)) = node else { return };
-    if gst::init().is_err() {
-        return;
-    }
-    let desc = format!(
-        "pipewiresrc target-object={name} ! audioconvert ! audioresample ! \
-         audio/x-raw,format=F32LE,channels=1,rate={RATE} ! appsink name=out sync=false max-buffers=50 drop=true"
-    );
-    let Ok(pipeline) = gst::parse::launch(&desc) else {
-        eprintln!("[luchd] calls: the call's voice is left as it comes (no pipewiresrc)");
+    let Some(index) = index else { return };
+    let Some(module) = pactl(&[
+        "load-module",
+        "module-null-sink",
+        &format!("sink_name={SINK}"),
+        "sink_properties=device.description=Luch-call-internal",
+    ])
+    .await
+    else {
+        eprintln!("[luchd] calls: the call's voice plays as it comes (no null sink)");
         return;
     };
-    let Some(sink) = pipeline
+    let module = module.trim().to_string();
+    let moved = pactl(&["move-sink-input", &index.to_string(), SINK])
+        .await
+        .is_some();
+    let worked = if moved {
+        run(&mut stop).await
+    } else {
+        Err("the call's stream could not be moved".into())
+    };
+    // The null sink goes, and the call's stream with it back to where it played (pipewire-pulse moves it).
+    let _ = pactl(&["unload-module", &module]).await;
+    match worked {
+        Ok((agc, limited)) => eprintln!(
+            "[luchd] calls: the call's voice was kept at {TARGET} LUFS: raised by up to {agc:.0} dB before the \
+             compressor, its peaks limited by up to {limited:.0} dB"
+        ),
+        Err(e) => eprintln!("[luchd] calls: the call's voice plays as it comes ({e})"),
+    }
+}
+
+/// The two pipelines and the chain between them, until `stop`. The most the AGC raised and the limiter took.
+async fn run(stop: &mut tokio::sync::oneshot::Receiver<()>) -> Result<(f64, f64), String> {
+    use gstreamer as gst;
+    use gstreamer::prelude::*;
+    use gstreamer_app as gst_app;
+    gst::init().map_err(|e| format!("GStreamer: {e}"))?;
+    let caps = format!("audio/x-raw,format=F32LE,channels=1,rate={RATE},layout=interleaved");
+    let input = gst::parse::launch(&format!(
+        "pulsesrc device={SINK}.monitor buffer-time=20000 latency-time=10000 ! audioconvert ! audioresample ! \
+         {caps} ! appsink name=in sync=false max-buffers=20 drop=true"
+    ))
+    .map_err(|_| "no pulsesrc")?;
+    let output = gst::parse::launch(&format!(
+        "appsrc name=out format=time is-live=true do-timestamp=true caps={caps} ! audioconvert ! \
+         pulsesink client-name=Luch buffer-time=40000 latency-time=10000 \
+         stream-properties=\"props,media.role=phone,media.name=Call,application.name=Luch\""
+    ))
+    .map_err(|_| "no pulsesink")?;
+    let sink = input
+        .downcast_ref::<gst::Bin>()
+        .and_then(|b| b.by_name("in"))
+        .and_then(|e| e.downcast::<gst_app::AppSink>().ok())
+        .ok_or("no appsink")?;
+    let src = output
         .downcast_ref::<gst::Bin>()
         .and_then(|b| b.by_name("out"))
-        .and_then(|e| e.downcast::<gst_app::AppSink>().ok())
-    else {
-        return;
-    };
-    if pipeline.set_state(gst::State::Playing).is_err() {
-        return;
-    }
+        .and_then(|e| e.downcast::<gst_app::AppSrc>().ok())
+        .ok_or("no appsrc")?;
+    output
+        .set_state(gst::State::Playing)
+        .map_err(|_| "the output would not start")?;
+    input
+        .set_state(gst::State::Playing)
+        .map_err(|_| "the input would not start")?;
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<f32>>(16);
     let puller = std::thread::spawn(move || {
         while let Some(sample) = sink.try_pull_sample(gst::ClockTime::from_seconds(3)) {
@@ -262,139 +397,142 @@ pub async fn keep(address: Option<String>, mut stop: tokio::sync::oneshot::Recei
             }
         }
     });
-    let mut l = Leveler::new();
+    let mut chain = Chain::new();
     let mut most = 0.0f64;
-    let id = id.to_string();
     loop {
         tokio::select! {
             got = rx.recv() => {
-                let Some(s) = got else { break };
-                if let Some(g) = l.push(&s) {
-                    most = most.max(g);
-                    let v = format!("{:.3}", wpctl_volume(g));
-                    if wpctl(&["set-volume", &id, &v]).await.is_none() {
-                        break;
-                    }
+                let Some(mut s) = got else { break };
+                chain.run(&mut s);
+                most = most.max(chain.agc);
+                let bytes: Vec<u8> = s.iter().flat_map(|v| v.to_le_bytes()).collect();
+                if src.push_buffer(gst::Buffer::from_slice(bytes)).is_err() {
+                    break;
                 }
             }
-            _ = &mut stop => break,
+            _ = &mut *stop => break,
         }
     }
-    let _ = pipeline.set_state(gst::State::Null);
+    let _ = input.set_state(gst::State::Null);
+    let _ = output.set_state(gst::State::Null);
     drop(rx);
     let _ = puller.join();
-    if most > 0.0 {
-        eprintln!(
-            "[luchd] calls: the call's voice was raised by up to {most:.0} dB, to {TARGET} LUFS"
-        );
-    }
+    Ok((most, chain.limited))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A 1 kHz tone of `amp` for `secs`, with what each block said.
-    fn tone(l: &mut Leveler, amp: f64, secs: f64) -> Vec<f64> {
+    /// Speech as a phone gives it, roughly: bursts of noise in syllables of 200 ms with pauses, loud clicks, a
+    /// crest of about 20 dB, at `level` (the bursts' RMS, dBFS).
+    fn speech(secs: f64, level: f64, seed: u32) -> Vec<f32> {
         let n = (RATE as f64 * secs) as usize;
-        let mut out = Vec::new();
-        // Fed in 10 ms pieces, recorded after the gain in force, as PipeWire gives it.
-        for chunk in (0..n).collect::<Vec<_>>().chunks(480) {
-            let g = 10f64.powf(l.gain / 20.0);
-            let s: Vec<f32> = chunk
-                .iter()
-                .map(|i| {
-                    (amp * g
-                        * (2.0 * std::f64::consts::PI * 1000.0 * *i as f64 / RATE as f64).sin())
-                        as f32
-                })
-                .collect();
-            if let Some(v) = l.push(&s) {
-                out.push(v);
-            }
-        }
-        out
-    }
-
-    /// A tone is −0.691 + 10·log10(its K-weighted mean square): BS.1770's −3.01 LUFS for a full-scale 1 kHz sine.
-    #[test]
-    fn a_tone_measures_as_bs1770_says() {
-        let mut l = Leveler::new();
-        // A full-scale 1 kHz sine is −3.01 LUFS; one of peak 0.01 (−40 dBFS) is −43.0.
-        tone(&mut l, 0.01, 3.0);
-        let got = l.loudness().unwrap();
-        assert!((got - (-43.0)).abs() < 0.3, "{got}");
-    }
-
-    /// A call as quiet as the Pixel's is raised to the target in steps, and a loud one is left as it came.
-    #[test]
-    fn a_quiet_voice_is_raised_slowly_to_the_target_and_a_loud_one_is_not_touched() {
-        let mut l = Leveler::new();
-        // A tone whose peak is −26 dBFS: −29.0 LUFS, 15 dB to go, and 25 dB to the ceiling.
-        let steps = tone(&mut l, 0.05, 8.0);
-        assert!(steps.len() >= 5, "{steps:?}");
-        assert!(steps.windows(2).all(|w| w[1] - w[0] <= UP + 1e-9));
-        assert!((l.gain - 15.0).abs() < 0.3, "{}", l.gain);
-        let mut loud = Leveler::new();
-        tone(&mut loud, 0.5, 4.0);
-        assert_eq!(loud.gain, 0.0);
-    }
-
-    /// The peaks bound it: a voice with peaks of −6 dBFS is raised by 5 dB at most, whatever its loudness.
-    #[test]
-    fn no_peak_goes_over_the_ceiling() {
-        let mut l = Leveler::new();
-        let n = RATE as usize * 6;
-        // Mostly quiet speech-like noise with a click of 0.5 every half second.
         let mut s = vec![0f32; n];
-        let mut seed = 1u32;
+        let mut r = seed;
+        let mut rnd = || {
+            r = r.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (r >> 8) as f64 / (1u32 << 24) as f64 - 0.5
+        };
+        let rms = amp(level) * 12f64.sqrt();
         for (i, v) in s.iter_mut().enumerate() {
-            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            *v = ((seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * 0.02;
-            if i % 24000 == 100 {
-                *v = 0.5;
+            let t = i as f64 / RATE as f64;
+            let syllable = (t * 5.0).fract() < 0.6 && (t * 0.5).fract() < 0.85;
+            let shape = (std::f64::consts::PI * (t * 5.0).fract() / 0.6)
+                .sin()
+                .max(0.0);
+            *v = if syllable {
+                (rnd() * rms * shape * 1.4) as f32
+            } else {
+                0.0
+            };
+            if i % 9600 == 77 {
+                *v = amp(level + 20.0).min(0.99) as f32;
             }
         }
-        for c in s.chunks(480) {
-            let g = 10f32.powf(l.gain as f32 / 20.0);
-            let c: Vec<f32> = c.iter().map(|x| x * g).collect();
-            l.push(&c);
+        s
+    }
+
+    fn after(chain: &mut Chain, mut s: Vec<f32>) -> Vec<f32> {
+        for c in s.chunks_mut(480) {
+            chain.run(c);
         }
-        assert!(l.gain <= CEILING - db(0.5) + 1e-9, "{}", l.gain);
-        assert!(l.gain > 4.0, "{}", l.gain);
+        s
     }
 
-    /// Silence moves nothing: the gain a voice earned stays through a pause.
+    fn loudness(s: &[f32]) -> f64 {
+        let mut m = Meter::new();
+        for v in s {
+            m.add(*v as f64);
+        }
+        lufs(m.blocks.iter().sum::<f64>() / m.blocks.len() as f64)
+    }
+
+    fn peak(s: &[f32]) -> f64 {
+        db(s.iter().fold(0f32, |m, v| m.max(v.abs())) as f64)
+    }
+
+    /// The Pixel's call: −37 dBFS, peaks 20 dB above. Out at −14 LUFS within a dB and a half, no sample over the
+    /// ceiling: where a plain gain stopped at −20.6.
     #[test]
-    fn a_pause_holds_the_gain() {
-        let mut l = Leveler::new();
-        tone(&mut l, 0.05, 8.0);
-        let had = l.gain;
-        tone(&mut l, 0.0, 3.0);
-        assert_eq!(l.gain, had);
+    fn a_quiet_phone_voice_comes_out_at_the_target_and_never_over_the_ceiling() {
+        let mut c = Chain::new();
+        after(&mut c, speech(15.0, -37.0, 7));
+        let out = after(&mut c, speech(6.0, -37.0, 9));
+        let l = loudness(&out);
+        assert!((l - TARGET).abs() < 1.5, "{l}");
+        assert!(peak(&out) <= CEILING + 1e-6, "{}", peak(&out));
+    }
+
+    /// A voice already loud is not raised before the compressor, comes out at the target too, and its peaks are held.
+    #[test]
+    fn a_loud_voice_is_not_raised_and_its_peaks_are_held() {
+        let mut c = Chain::new();
+        after(&mut c, speech(15.0, -10.0, 3));
+        let out = after(&mut c, speech(6.0, -10.0, 4));
+        assert_eq!(c.agc, 0.0);
+        let l = loudness(&out);
+        assert!((l - TARGET).abs() < 1.5, "{l}");
+        assert!(peak(&out) <= CEILING + 1e-6);
+    }
+
+    /// The pauses: the gain a voice earned stays, and silence stays silence.
+    #[test]
+    fn a_pause_holds_the_gain_and_stays_quiet() {
+        let mut c = Chain::new();
+        after(&mut c, speech(15.0, -37.0, 5));
+        let had = (c.agc, c.trim);
+        let out = after(&mut c, vec![0.0; RATE as usize * 3]);
+        assert_eq!((c.agc, c.trim), had);
+        assert!(out.iter().skip(RATE as usize / 10).all(|v| *v == 0.0));
+    }
+
+    /// A full-scale 1 kHz sine is BS.1770's −3.01 LUFS.
+    #[test]
+    fn the_meter_is_bs1770() {
+        let s: Vec<f32> = (0..RATE * 3)
+            .map(|i| (2.0 * std::f64::consts::PI * 1000.0 * i as f64 / RATE as f64).sin() as f32)
+            .collect();
+        assert!((loudness(&s) - (-3.01)).abs() < 0.1, "{}", loudness(&s));
     }
 
     #[test]
-    fn wpctl_takes_the_cube_root() {
-        assert!((wpctl_volume(0.0) - 1.0).abs() < 1e-12);
-        // 1.5 in wpctl, as tried by hand on the laptop, is about +10.6 dB.
-        assert!((wpctl_volume(10.566) - 1.5).abs() < 1e-3);
-    }
-
-    #[test]
-    fn the_calls_node_is_found_by_the_phones_address() {
-        let status = "\
- ├─ Streams:
- │      64. GNOME Settings
- │      73. bluez_output.64_9D_38_BE_B7_AE.1
- │      74. bluez_input.64_9D_38_BE_B7_AE.0
- │      80. bluez_input.E4:58:BC:41:30:A0
+    fn the_calls_stream_is_found_by_the_phones_address() {
+        let list = "\
+Sink Input #115
+\tProperties:
+\t\tnode.name = \"Convey\"
+Sink Input #131
+\tProperties:
+\t\tnode.name = \"bluez_input.64_9D_38_BE_B7_AE.0\"
+Sink Input #140
+\tProperties:
+\t\tnode.name = \"Google Chrome\"
 ";
-        let it = Some((74, "bluez_input.64_9D_38_BE_B7_AE.0".to_string()));
-        assert_eq!(node_id(status, Some("64:9D:38:BE:B7:AE")), it);
-        assert_eq!(node_id(status, Some("64_9d_38_be_b7_ae")), it);
-        assert_eq!(node_id(status, None), it);
-        assert_eq!(node_id(status, Some("11:22:33:44:55:66")), None);
-        assert_eq!(node_id("", None), None);
+        assert_eq!(stream_index(list, Some("64:9D:38:BE:B7:AE")), Some(131));
+        assert_eq!(stream_index(list, Some("64_9d_38_be_b7_ae")), Some(131));
+        assert_eq!(stream_index(list, None), Some(131));
+        assert_eq!(stream_index(list, Some("11:22:33:44:55:66")), None);
+        assert_eq!(stream_index("", None), None);
     }
 }
