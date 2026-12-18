@@ -20,6 +20,8 @@ trait Calls1 {
     fn dial(&self, phone: &str, number: &str) -> zbus::Result<()>;
     fn send_tones(&self, phone: &str, call: &str, tones: &str) -> zbus::Result<()>;
     fn mute(&self, phone: &str, on: bool) -> zbus::Result<()>;
+    fn find_contacts(&self, phone: &str, query: &str, limit: u32) -> zbus::Result<String>;
+    fn recent_calls(&self, phone: &str) -> zbus::Result<String>;
     fn voice(&self, phone: &str, call: &str, on: bool) -> zbus::Result<()>;
     #[zbus(property)]
     fn voice_over_luch(&self) -> zbus::Result<bool>;
@@ -30,6 +32,7 @@ trait Calls1 {
 pub const USAGE: &str = "usage: luchctl call [list] | call phones | call setup [voice|notify|off] | call pair \
                          | call test | call answer [call] | call decline [call] \
                          | call hangup [call] | call dial <number> | call tones <digits> [call] | call mute on|off \
+                         | call find [words|digits] | call recent \
                          | call voice [on|off|start [call]|stop]      (each takes --phone <id|name>)";
 
 /// What `luchctl call ...` asks for.
@@ -53,6 +56,9 @@ pub enum Cmd {
     VoiceSetting(Option<bool>),
     VoiceStart(String),
     VoiceStop,
+    /// The copy of the phone's contacts: what the words find (none: the favourites).
+    Find(String),
+    Recent,
 }
 
 /// The words after `call`: the command and the phone named with `--phone` (empty: luchd finds the one meant).
@@ -91,9 +97,71 @@ pub fn parse(args: &[&str]) -> Result<(Cmd, String), String> {
         ["voice", "off"] => Cmd::VoiceSetting(Some(false)),
         ["voice", "start", rest @ ..] => Cmd::VoiceStart(one(rest)?),
         ["voice", "stop"] => Cmd::VoiceStop,
+        ["find", q @ ..] => Cmd::Find(q.join(" ")),
+        ["recent"] => Cmd::Recent,
         _ => return Err(USAGE.into()),
     };
     Ok((cmd, phone))
+}
+
+/// `FindContacts`' JSON as lines: name, number, its kind, a star for a favourite.
+pub fn contact_lines(json: &str) -> Vec<String> {
+    let rows: Vec<Value> = serde_json::from_str(json).unwrap_or_default();
+    if rows.is_empty() {
+        return vec!["nobody found".into()];
+    }
+    rows.iter()
+        .map(|r| {
+            let s = |k: &str| r[k].as_str().unwrap_or("");
+            let mut l = format!(
+                "{}{}  {}",
+                if r["star"] == true { "★ " } else { "" },
+                s("name"),
+                s("number")
+            );
+            if !s("kind").is_empty() {
+                l += &format!(" ({})", s("kind"));
+            }
+            l
+        })
+        .collect()
+}
+
+/// `RecentCalls`' JSON as lines, newest first.
+pub fn recent_lines(json: &str) -> Vec<String> {
+    let rows: Vec<Value> = serde_json::from_str(json).unwrap_or_default();
+    if rows.is_empty() {
+        return vec!["no recent calls (the phone may not share its call log)".into()];
+    }
+    rows.iter()
+        .map(|r| {
+            let s = |k: &str| r[k].as_str().unwrap_or("");
+            let who = match (s("name"), s("number")) {
+                ("", "") => "Unknown caller".to_string(),
+                ("", n) => n.to_string(),
+                (name, n) => format!("{name} {n}"),
+            };
+            let at = r["at"].as_i64().unwrap_or(0);
+            let ago = (std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs() as i64)
+                - at)
+                .max(0);
+            let when = match ago {
+                a if a < 3600 => format!("{} min ago", a / 60),
+                a if a < 86400 => format!("{} h ago", a / 3600),
+                a => format!("{} d ago", a / 86400),
+            };
+            let what = match (s("dir"), s("end")) {
+                ("in", "missed") => "missed",
+                ("in", "declined") => "declined",
+                ("in", _) => "incoming",
+                ("out", "missed") => "outgoing, not answered",
+                _ => "outgoing",
+            };
+            format!("{who}: {what}, {when}")
+        })
+        .collect()
 }
 
 /// `Calls`' JSON as lines for a terminal, one a call.
@@ -356,6 +424,16 @@ pub async fn run(conn: &zbus::Connection, args: &[&str]) -> Result<(), String> {
         Cmd::VoiceSetting(Some(on)) => p.set_voice_over_luch(on).await.map_err(e)?,
         Cmd::VoiceStart(call) => p.voice(phone, &call, true).await.map_err(e)?,
         Cmd::VoiceStop => p.voice(phone, "", false).await.map_err(e)?,
+        Cmd::Find(q) => {
+            for l in contact_lines(&p.find_contacts(phone, &q, 30).await.map_err(e)?) {
+                luch_proto::out(format_args!("{l}\n"));
+            }
+        }
+        Cmd::Recent => {
+            for l in recent_lines(&p.recent_calls(phone).await.map_err(e)?) {
+                luch_proto::out(format_args!("{l}\n"));
+            }
+        }
     }
     Ok(())
 }

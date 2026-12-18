@@ -43,6 +43,28 @@ impl Outcome {
     }
 }
 
+/// Why no telephony service sees a phone whose hands-free link is up, when BlueZ's own took it.
+pub const BLUEZ_OWN: &str = "BlueZ's own hands-free (bluetoothd started with -E, BlueZ 5.84 and later) took the \
+    phone's link, and it carries no sound: start bluetoothd with -P hfp-hf too (where its systemd drop-in gives -E), \
+    then connect the phone again";
+
+/// Whether BlueZ's own hands-free (its `telephony` plugin, `org.bluez.Telephony1` under the device) has the
+/// device at `device` (its object path).
+pub async fn own_telephony(system: &Connection, device: &str) -> bool {
+    let path = format!("{device}/telephony0");
+    let asked = system.call_method(
+        Some("org.bluez"),
+        path.as_str(),
+        Some("org.freedesktop.DBus.Properties"),
+        "GetAll",
+        &("org.bluez.Telephony1",),
+    );
+    matches!(
+        tokio::time::timeout(Duration::from_secs(3), asked).await,
+        Ok(Ok(_))
+    )
+}
+
 type Props = HashMap<String, OwnedValue>;
 
 fn get<T: TryFrom<OwnedValue>>(p: &Props, key: &str) -> Option<T> {

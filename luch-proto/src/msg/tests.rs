@@ -8,7 +8,8 @@ use serde_json::{json, Value};
 use super::*;
 use crate::schema;
 
-const MESSAGES: [&str; 20] = [
+const MESSAGES: [&str; 21] = [
+    "contacts",
     "welcome",
     "hello",
     "display",
@@ -92,6 +93,8 @@ fn through_type(message: &str, v: &Value) -> Value {
         "call_voice" => crate::calls::CallVoice::read(v).to_value(),
         "calls_setup" => crate::calls::CallsSetup::read(v).to_value(),
         "calls_bt" => crate::calls::CallsBt::read(v).to_value(),
+        // luchd reads it into its own types (calls/book.rs) and tests them there.
+        "contacts" => v.clone(),
         _ => unreachable!(),
     }
 }

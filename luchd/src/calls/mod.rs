@@ -12,6 +12,7 @@
 //! logged here says a call by `Call::log`, and an error that goes to the log is one of this file's own sentences.
 
 pub mod bluez;
+pub mod book;
 pub mod btpair;
 pub mod check;
 pub mod plan;
@@ -153,6 +154,8 @@ struct Inner {
     system: Mutex<Option<Connection>>,
     telephony: Mutex<Option<Telephony>>,
     voice_on: AtomicBool,
+    /// Where the copies of phones' contacts are kept (book.rs); a directory of its own in tests.
+    book_dir: Option<std::path::PathBuf>,
     /// The tests' microphone and speaker in place of the real ones.
     pipes: Mutex<Option<voice::MakePipes>>,
     /// Ringing calls' notifications: (phone, call) -> the notification's id.
@@ -257,6 +260,16 @@ impl Hub {
             probed: Mutex::default(),
             offers: Mutex::default(),
             pw_dump: Mutex::new(None),
+            book_dir: if cfg!(test) {
+                static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                Some(std::env::temp_dir().join(format!(
+                    "luch-books-{}-{}",
+                    std::process::id(),
+                    N.fetch_add(1, Ordering::Relaxed)
+                )))
+            } else {
+                book::dir()
+            },
         }))
     }
 
@@ -437,6 +450,8 @@ impl Hub {
             wait = (wait * 2).min(RETRY_MOST);
         }
         self.dropped(&id).await;
+        // Its pairing is forgotten, or calls are off for this computer: so is the copy of its contacts.
+        self.book_forget(&id);
         lock(&self.0.phones).remove(&id);
         lock(&self.0.probed).remove(&id);
         self.changed().await;
@@ -517,6 +532,12 @@ impl Hub {
             }
         });
         let mut wr = o.wr;
+        // The copy of the phone's contacts and recent calls (4r): asked for at once in voice, with the tag it has.
+        let mut parts = book::Parts::default();
+        if mode == proto::VOICE && crate::send(&mut wr, &self.book_get(id)).await.is_err() {
+            reader.abort();
+            return Lost::Was(true);
+        }
         let mut pending: Option<(Ask, tokio::time::Instant)> = None;
         let mut heard = Instant::now();
         let mut ping = tokio::time::interval(PING);
@@ -552,6 +573,24 @@ impl Hub {
                             self.bt_line(id, CallsBt::failed(reason, &proto::refusal(&v)).to_value());
                         }
                         Some("calls_bt") => self.bt_line(id, v),
+                        Some("contacts") => match v["state"].as_str() {
+                            Some("list") => {
+                                if let Some(b) = parts.add(&v) {
+                                    self.book_came(id, &t.name, &b);
+                                }
+                            }
+                            Some("changed") if crate::send(&mut wr, &self.book_get(id)).await.is_err() => {
+                                break Lost::Was(true);
+                            }
+                            _ => {}
+                        },
+                        Some("error") if v["for"] == "contacts" => {
+                            eprintln!(
+                                "[luchd] calls: {} keeps its contacts: {}",
+                                t.name,
+                                proto::redact::word(v["code"].as_str().unwrap_or_default())
+                            );
+                        }
                         Some("calls_setup") => {
                             let m = CallsSetup::read(&v);
                             match m.state.as_deref() {
@@ -564,6 +603,11 @@ impl Hub {
                                 Some(state @ ("set" | "refused")) => {
                                     let mode = self.mode_set(id, &m).await;
                                     eprintln!("[luchd] calls: {}: the setting is {} ({state})", t.name, proto::redact::word(&mode));
+                                    if mode != proto::VOICE {
+                                        self.book_forget(id);
+                                    } else if state == "set" && crate::send(&mut wr, &self.book_get(id)).await.is_err() {
+                                        break Lost::Was(true);
+                                    }
                                     if matches!(pending, Some((Ask { wait: Wait::Setup, .. }, _))) {
                                         if let Some((a, _)) = pending.take() {
                                             let _ = a.reply.send(if state == "set" { Ok(v) } else { Err(m.refusal()) });
@@ -1160,6 +1204,10 @@ impl Hub {
             _ => None,
         });
         let (_, hands) = self.hands().await;
+        let bluez_own = match (&system, &device) {
+            (Some(s), Ok(Some(d))) => bluez::own_telephony(s, &d.path).await,
+            _ => false,
+        };
         // PipeWire's own telephony holding the phone's gateway is PipeWire's hands-free at work: nothing more to
         // ask. Otherwise (oFono) its card is read from pw-dump, which not every system has (ALT Atomic has not).
         let pipewire = if hands.service == Some("pipewire")
@@ -1177,7 +1225,7 @@ impl Hub {
         let said = self.phone_bt(id).await;
         let steps = [
             check::bluetooth(device.as_ref().map(Option::as_ref).map_err(|e| *e)),
-            check::telephony(&hands, named.as_deref()),
+            check::telephony(&hands, named.as_deref(), bluez_own),
             pipewire,
             check::phone(said.as_ref().map_err(String::as_str)),
             check::audio(),
@@ -1344,6 +1392,103 @@ impl Hub {
     }
 
     // ---------- what is done ----------
+
+    // ---------- the copy of a phone's contacts (4r, "Contacts and recent calls") ----------
+
+    fn book_dir(&self) -> Option<std::path::PathBuf> {
+        self.0.book_dir.clone()
+    }
+
+    /// `contacts get` with the tag of the copy held.
+    fn book_get(&self, id: &str) -> Value {
+        let mut m = json!({"t": "contacts", "do": "get"});
+        if let Some(b) = self.book_dir().and_then(|d| book::load(&d, id)) {
+            m["have"] = b.tag.into();
+        }
+        m
+    }
+
+    fn book_came(&self, id: &str, name: &str, b: &book::Book) {
+        let Some(d) = self.book_dir() else { return };
+        match book::save(&d, id, b) {
+            Ok(()) => eprintln!(
+                "[luchd] calls: {name}: the copy of its contacts: {}",
+                b.counts()
+            ),
+            Err(e) => eprintln!(
+                "[luchd] calls: {name}: its contacts could not be kept: {}",
+                e.kind()
+            ),
+        }
+    }
+
+    fn book_forget(&self, id: &str) {
+        if let Some(d) = self.book_dir() {
+            if book::remove(&d, id) {
+                eprintln!("[luchd] calls: the copy of a phone's contacts is deleted");
+            }
+        }
+    }
+
+    /// The copy of `phone` (its id or name; empty: the only one there is), with the phone's id.
+    pub fn book(&self, phone: &str) -> Result<(String, book::Book), String> {
+        let d = self
+            .book_dir()
+            .ok_or("no place for the copy of a phone's contacts")?;
+        let id = match self.phone(phone, "", |_| true) {
+            Ok(id) => id,
+            // A phone away has its copy still.
+            Err(e) => {
+                let ids: Vec<String> = std::fs::read_dir(&d)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .filter_map(|f| {
+                        f.file_name()
+                            .to_str()?
+                            .strip_suffix(".json")
+                            .map(String::from)
+                    })
+                    .filter(|i| phone.is_empty() || i == phone)
+                    .collect();
+                match ids.as_slice() {
+                    [one] => one.clone(),
+                    _ => return Err(e),
+                }
+            }
+        };
+        let b = book::load(&d, &id).ok_or(
+            "no copy of this phone's contacts yet: it comes when the phone takes calls here and may read them",
+        )?;
+        Ok((id, b))
+    }
+
+    /// The contacts a search finds, a JSON array of `name`, `number`, `kind`, `star`.
+    pub fn find_contacts(&self, phone: &str, q: &str, limit: u32) -> Result<String, String> {
+        let (_, b) = self.book(phone)?;
+        Ok(
+            serde_json::to_string(&book::find(&b, q, limit.clamp(1, 200) as usize))
+                .unwrap_or_default(),
+        )
+    }
+
+    /// The recent calls, newest first, a JSON array of `number`, `name` (the copy's), `dir`, `end`, `at`, `line`.
+    pub fn recent_calls(&self, phone: &str) -> Result<String, String> {
+        let (_, b) = self.book(phone)?;
+        let rows: Vec<Value> = b
+            .recent
+            .iter()
+            .flatten()
+            .map(|r| {
+                let mut v = serde_json::to_value(r).unwrap_or_default();
+                if let Some(n) = r.number.as_deref().and_then(|n| b.name_of(n)) {
+                    v["name"] = n.into();
+                }
+                v
+            })
+            .collect();
+        Ok(Value::Array(rows).to_string())
+    }
 
     /// The phone meant by `phone` (its id or its name; empty: the one that has call `call`, else the one with a
     /// call `fits`, else the only one), with its name for people's errors.
@@ -1903,6 +2048,19 @@ impl Api {
     /// Checks, without a call, whether the phone's calls would have their voice here. A JSON report.
     async fn test_voice(&self, phone: String) -> fdo::Result<String> {
         failed(self.0.test_voice(&phone).await)
+    }
+
+    /// The phone's contacts that `query` finds in the copy kept here (by the start of a name's words, or by digits;
+    /// empty: the favourites), at most `limit` numbers: a JSON array of `name`, `number`, `kind`, `star`. `phone`:
+    /// its id or name, empty for the only one.
+    async fn find_contacts(&self, phone: String, query: String, limit: u32) -> fdo::Result<String> {
+        failed(self.0.find_contacts(&phone, &query, limit))
+    }
+
+    /// The phone's recent calls from the copy kept here, newest first: a JSON array of `number`, `name`, `dir`,
+    /// `end` (`missed`, `declined`, `answered`), `at` (Unix seconds), `line`.
+    async fn recent_calls(&self, phone: String) -> fdo::Result<String> {
+        failed(self.0.recent_calls(&phone))
     }
 
     /// Asks every paired receiver again whether it is a phone with calls on for this computer.

@@ -601,6 +601,9 @@ pub mod redact {
 
     /// The protocol's own words of 4r: states, directions, ends, `do`s, codecs, reasons and error codes.
     const WORDS: &[&str] = &[
+        "off",
+        "notify",
+        "voice",
         "ringing",
         "dialing",
         "active",

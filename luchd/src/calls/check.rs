@@ -68,9 +68,10 @@ pub fn bluetooth(device: Result<Option<&Device>, &str>) -> Step {
 }
 
 /// The telephony service and its gateway for the phone.
-pub fn telephony(hands: &plan::Hands, bt_name: Option<&str>) -> Step {
+pub fn telephony(hands: &plan::Hands, bt_name: Option<&str>, bluez_own: bool) -> Step {
     const S: &str = "telephony";
     match (hands.service, plan::gateway(hands, bt_name)) {
+        (_, None) if bluez_own => step(S, FAIL, super::bluez::BLUEZ_OWN),
         (None, _) => step(S, FAIL, NO_SERVICE),
         (Some(service), None) => step(
             S,
@@ -377,12 +378,16 @@ pub(crate) mod tests {
         assert_eq!(bluetooth(Err("no system bus")).detail, "no system bus");
 
         let none = plan::Hands::default();
-        assert_eq!(telephony(&none, Some("Pixel 8")).detail, NO_SERVICE);
+        assert_eq!(telephony(&none, Some("Pixel 8"), false).detail, NO_SERVICE);
+        // BlueZ's own hands-free took the phone (bluetoothd -E): said as that, with what to do.
+        let own = telephony(&none, Some("Pixel 8"), true);
+        assert_eq!(own.status, FAIL);
+        assert!(own.detail.contains("-P hfp-hf"));
         let empty = plan::Hands {
             service: Some("PipeWire"),
             gateways: vec![],
         };
-        assert!(telephony(&empty, Some("Pixel 8"))
+        assert!(telephony(&empty, Some("Pixel 8"), false)
             .detail
             .contains("no hands-free gateway"));
         let with = plan::Hands {
@@ -393,7 +398,7 @@ pub(crate) mod tests {
                 calls: vec![],
             }],
         };
-        assert_eq!(telephony(&with, Some("Pixel 8")).status, PASS);
+        assert_eq!(telephony(&with, Some("Pixel 8"), false).status, PASS);
 
         assert_eq!(phone(Ok(&CallsBt::connected(true))).status, PASS);
         assert!(phone(Ok(&CallsBt::connected(false)))
@@ -412,7 +417,7 @@ pub(crate) mod tests {
 
         let good = [
             bluetooth(Ok(Some(&dev(true, true, true)))),
-            telephony(&with, Some("Pixel 8")),
+            telephony(&with, Some("Pixel 8"), false),
             pipewire(Ok(&good_dump()), ADDRESS),
             phone(Ok(&CallsBt::connected(true))),
             audio(),

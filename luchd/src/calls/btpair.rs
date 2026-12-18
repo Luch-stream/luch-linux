@@ -601,6 +601,7 @@ pub async fn pair(
     if !up {
         let why = match connect {
             Some(e) => format!("BlueZ could not connect the phone's hands-free profile ({e})"),
+            None if super::bluez::own_telephony(system, path.as_str()).await => super::bluez::BLUEZ_OWN.into(),
             None => "the hands-free profile was connected, but no telephony service has the phone (PipeWire 1.4 \
                      with the hfp_hf role, or oFono)"
                 .to_string(),

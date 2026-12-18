@@ -69,6 +69,11 @@ async fn phone_and_hub(welcome: Value) -> (Hub, FakePhone) {
             let (ltx, mut lines) = mpsc::channel::<Value>(16);
             let reader = tokio::spawn(async move {
                 while let Ok(Some(v)) = crate::read_msg(&mut rd).await {
+                    // The copy of the contacts is asked for in voice (4r): its own test.
+                    if v["t"] == "contacts" {
+                        luch_proto::schema::assert_valid("contacts", &v);
+                        continue;
+                    }
                     if ltx.send(v).await.is_err() {
                         break;
                     }
@@ -817,6 +822,10 @@ async fn phone_for_setup(welcome: Value) -> (Hub, Phone2) {
                 let (ltx, mut lines) = mpsc::channel::<Value>(16);
                 let reader = tokio::spawn(async move {
                     while let Ok(Some(v)) = crate::read_msg(&mut rd).await {
+                        if v["t"] == "contacts" {
+                            luch_proto::schema::assert_valid("contacts", &v);
+                            continue;
+                        }
                         if ltx.send(v).await.is_err() {
                             break;
                         }
@@ -1358,4 +1367,52 @@ async fn a_pairing_whose_passkeys_differ_fails_and_says_so() {
     );
     assert_eq!(phones(&hub).await[0]["pairing"], false);
     buttons.abort();
+}
+
+/// The copy of the contacts (4r): the phone's parts make it, it is searched here, and it goes when the phone's
+/// setting leaves voice.
+#[tokio::test]
+async fn the_copy_of_the_contacts_is_kept_searched_and_deleted() {
+    let (hub, phone) = phone_and_hub(welcome()).await;
+    connected(&hub).await;
+    phone
+        .push
+        .send(example("contacts/list.json"))
+        .await
+        .unwrap();
+    phone
+        .push
+        .send(example("contacts/list-no-recent.json"))
+        .await
+        .unwrap();
+    let mut found = None;
+    for _ in 0..100 {
+        if let Ok(f) = hub.find_contacts("", "ali", 10) {
+            found = Some(f);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let hits: Value = serde_json::from_str(&found.expect("the copy was not kept")).unwrap();
+    assert_eq!(hits.as_array().unwrap().len(), 2);
+    assert_eq!(hits[0]["name"], "Alice");
+    let recent: Value = serde_json::from_str(&hub.recent_calls("").unwrap()).unwrap();
+    assert_eq!(recent[0]["name"], "Alice");
+    assert_eq!(recent[0]["end"], "missed");
+    assert!(recent[1].get("name").is_none());
+    // The phone's next get says the tag it has.
+    assert_eq!(hub.book_get(PHONE)["have"], "b3f1c0");
+    // Set to notify on the phone: the copy goes.
+    phone
+        .push
+        .send(example("calls_setup/set-notify.json"))
+        .await
+        .unwrap();
+    for _ in 0..100 {
+        if hub.find_contacts("", "ali", 10).is_err() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the copy stayed after the setting left voice");
 }
