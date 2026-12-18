@@ -29,6 +29,9 @@ pub const STATES: [&str; 5] = [RINGING, DIALING, ACTIVE, HELD, ENDED];
 pub struct WelcomeCalls {
     #[serde(deserialize_with = "lenient_or_default")]
     pub v: u32,
+    /// The setting for this computer: `off`, `notify` or `voice`; left out by a phone older than the setting.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "mode")]
+    pub mode: Option<String>,
     /// The `call_cmd` dos it carries out now.
     #[serde(deserialize_with = "lenient_or_default")]
     pub can: Vec<String>,
@@ -43,7 +46,23 @@ pub struct WelcomeCalls {
     pub bt_name: Option<String>,
 }
 
+/// The three settings a phone keeps for a computer.
+pub const OFF: &str = "off";
+pub const NOTIFY: &str = "notify";
+pub const VOICE: &str = "voice";
+pub const MODES: [&str; 3] = [OFF, NOTIFY, VOICE];
+
+/// A mode: one of the three; anything else reads as absent.
+fn mode<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(lenient::<D, String>(d)?.filter(|m| MODES.contains(&m.as_str())))
+}
+
 impl WelcomeCalls {
+    /// The setting: `voice` when the phone names none (one older than the setting).
+    pub fn mode(&self) -> &str {
+        self.mode.as_deref().unwrap_or(VOICE)
+    }
+
     pub fn can(&self, what: &str) -> bool {
         self.can.iter().any(|c| c == what)
     }
@@ -253,6 +272,172 @@ pub fn check_tones(tones: &str) -> Result<String, String> {
     Ok(t)
 }
 
+/// Which of off, notify and voice a phone keeps for a computer (`calls_setup`): the computer's `want`, the phone's
+/// `state` with `mode`, and on the computer's ask port the phone's `id`, `name` and `mode`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CallsSetup {
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "mode")]
+    pub want: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub state: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "mode")]
+    pub mode: Option<String>,
+    /// With `set`: `welcome.calls` as it is now.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub calls: Option<WelcomeCalls>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub name: Option<String>,
+}
+
+impl Message for CallsSetup {
+    const T: &'static str = "calls_setup";
+}
+
+impl CallsSetup {
+    /// The computer asks for `mode`; None when it is none of the three.
+    pub fn want(mode: &str) -> Option<CallsSetup> {
+        MODES.contains(&mode).then(|| CallsSetup {
+            want: Some(mode.into()),
+            ..Default::default()
+        })
+    }
+
+    /// Why the phone refused, in words.
+    pub fn refusal(&self) -> String {
+        match self.reason.as_deref() {
+            Some("denied") => "the phone's person said no".into(),
+            Some("dismissed") => "the question on the phone was closed without an answer".into(),
+            Some("timeout") => "nobody answered the question on the phone".into(),
+            Some("busy") => "the phone is asking something else now: try again in a moment".into(),
+            Some("no_permission") => {
+                "the phone's person did not give Luch the permissions it needs".into()
+            }
+            _ => "the phone refused".into(),
+        }
+    }
+}
+
+/// A phone and a computer pairing their Bluetooth over Luch (`calls_bt`). `Debug` hides the passkey.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CallsBt {
+    #[serde(
+        rename = "do",
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient"
+    )]
+    pub do_: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub state: Option<String>,
+    /// The computer's Bluetooth adapter, `AA:BB:CC:DD:EE:FF`.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub addr: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub name: Option<String>,
+    /// `confirm`: the six digits the phone's pairing shows.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub passkey: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub hfp: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub detail: Option<String>,
+}
+
+impl Message for CallsBt {
+    const T: &'static str = "calls_bt";
+}
+
+impl fmt::Debug for CallsBt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "calls_bt {}",
+            redact::word(self.do_.as_deref().or(self.state.as_deref()).unwrap_or("?"))
+        )?;
+        if self.passkey.is_some() {
+            f.write_str(" with a passkey")?;
+        }
+        if let Some(h) = self.hfp {
+            write!(f, " hfp {h}")?;
+        }
+        if let Some(r) = &self.reason {
+            write!(f, " ({})", redact::word(r))?;
+        }
+        Ok(())
+    }
+}
+
+impl CallsBt {
+    /// The computer begins: its adapter's address (upper case, as the schema has it) and name.
+    pub fn pair(addr: &str, name: &str) -> CallsBt {
+        let name: String = name.chars().take(248).collect();
+        CallsBt {
+            do_: Some("pair".into()),
+            addr: Some(addr.to_ascii_uppercase()),
+            name: Some(name).filter(|n| !n.is_empty()),
+            ..Default::default()
+        }
+    }
+
+    pub fn check() -> CallsBt {
+        CallsBt {
+            do_: Some("check".into()),
+            ..Default::default()
+        }
+    }
+
+    pub fn state(state: &str) -> CallsBt {
+        CallsBt {
+            state: Some(state.into()),
+            ..Default::default()
+        }
+    }
+
+    pub fn connected(hfp: bool) -> CallsBt {
+        CallsBt {
+            hfp: Some(hfp),
+            ..Self::state("connected")
+        }
+    }
+
+    pub fn failed(reason: &str, detail: &str) -> CallsBt {
+        CallsBt {
+            reason: Some(reason.into()),
+            detail: Some(detail.to_string()).filter(|d| !d.is_empty()),
+            ..Self::state("failed")
+        }
+    }
+
+    /// A failure's reason in words: the other end's own when it gave some, else by its code.
+    pub fn failure(&self) -> String {
+        if let Some(d) = self
+            .detail
+            .as_deref()
+            .map(crate::show::short)
+            .filter(|d| !d.is_empty())
+        {
+            return d;
+        }
+        match self.reason.as_deref() {
+            Some("no_bluetooth") => "Bluetooth is off or absent".into(),
+            Some("no_permission") => "the Bluetooth permission is missing".into(),
+            Some("refused") => "the pairing was refused".into(),
+            Some("mismatch") => "the passkeys of the two ends differ: nothing was confirmed".into(),
+            Some("timeout") => "the pairing took too long".into(),
+            Some("not_bonded") => "the two are not paired over Bluetooth".into(),
+            Some("no_hfp") => "paired, but the hands-free link did not come up".into(),
+            _ => "the pairing failed".into(),
+        }
+    }
+}
+
 /// The sound of one of `call_voice`'s streams.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -404,7 +589,7 @@ pub mod redact {
     }
 
     /// The protocol's own words of 4r: states, directions, ends, `do`s, codecs, reasons and error codes.
-    const WORDS: [&str; 36] = [
+    const WORDS: &[&str] = &[
         "ringing",
         "dialing",
         "active",
@@ -441,6 +626,19 @@ pub mod redact {
         "luch",
         "hfp",
         "phone",
+        "pair",
+        "check",
+        "asking",
+        "pairing",
+        "confirm",
+        "bonded",
+        "connected",
+        "no_bluetooth",
+        "refused",
+        "mismatch",
+        "timeout",
+        "not_bonded",
+        "no_hfp",
     ];
 
     /// One of the protocol's own words as it is; anything else, which a phone could have made up, as `?`.
@@ -546,6 +744,50 @@ mod tests {
         assert_eq!(c.calls[0].name, None);
         assert_eq!(c.calls[1].number.as_deref(), Some("+15550123"));
         assert_eq!(Calls::read(&json!({"t": "calls"})).calls, Vec::new());
+    }
+
+    #[test]
+    fn the_three_settings_and_the_pairing_lines_are_the_examples() {
+        for m in MODES {
+            let v = CallsSetup::want(m).unwrap().to_value();
+            schema::assert_valid("calls_setup", &v);
+            assert_eq!(v, example(&format!("calls_setup/want-{m}.json")));
+        }
+        assert_eq!(CallsSetup::want("loud"), None);
+        let set = CallsSetup::read(&example("calls_setup/set-notify.json"));
+        assert_eq!(set.state.as_deref(), Some("set"));
+        let calls = set.calls.unwrap();
+        assert_eq!(
+            (calls.mode(), calls.can("decline"), calls.can("answer")),
+            (NOTIFY, true, false)
+        );
+        let refused = CallsSetup::read(&example("calls_setup/refused.json"));
+        assert_eq!(refused.refusal(), "the phone's person said no");
+        let built = [
+            ("pair", CallsBt::pair("00:1a:7d:da:71:13", "Linux Laptop")),
+            ("check", CallsBt::check()),
+            ("bonded", CallsBt::state("bonded")),
+            ("connected", CallsBt::connected(true)),
+            ("failed", CallsBt::failed("refused", "")),
+        ];
+        for (name, m) in built {
+            let v = m.to_value();
+            schema::assert_valid("calls_bt", &v);
+            assert_eq!(v, example(&format!("calls_bt/{name}.json")), "{name}");
+        }
+        let confirm = CallsBt::read(&example("calls_bt/confirm.json"));
+        assert_eq!(confirm.passkey.as_deref(), Some("123456"));
+        assert!(!format!("{confirm:?}").contains("123"));
+        assert_eq!(
+            CallsBt::read(&example("calls_bt/no-hfp.json")).failure(),
+            "Paired, but the phone did not open its hands-free link."
+        );
+        // A welcome's mode: off for a computer not chosen yet, voice from a phone older than the setting.
+        let off = crate::msg::Welcome::read(&example("welcome/android-phone-calls-off.json"));
+        assert_eq!(off.calls.unwrap().mode(), OFF);
+        let unknown: WelcomeCalls =
+            serde_json::from_value(json!({"v": 1, "mode": "loud", "can": []})).unwrap();
+        assert_eq!(unknown.mode(), VOICE);
     }
 
     #[test]

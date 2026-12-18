@@ -115,6 +115,7 @@
   "token": "ok",
   "calls": {
     "v": 1,
+    "mode": "voice",
     "can": [
       "answer",
       "decline",

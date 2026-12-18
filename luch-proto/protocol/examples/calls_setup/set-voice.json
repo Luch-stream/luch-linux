@@ -1,0 +1,18 @@
+{
+  "t": "calls_setup",
+  "state": "set",
+  "mode": "voice",
+  "calls": {
+    "v": 1,
+    "mode": "voice",
+    "can": [
+      "answer",
+      "decline",
+      "hangup",
+      "dial",
+      "mute"
+    ],
+    "voice": [],
+    "bt_name": "Pixel 8"
+  }
+}

@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use super::*;
 use crate::schema;
 
-const MESSAGES: [&str; 15] = [
+const MESSAGES: [&str; 17] = [
     "welcome",
     "hello",
     "display",
@@ -24,6 +24,8 @@ const MESSAGES: [&str; 15] = [
     "calls",
     "call_cmd",
     "call_voice",
+    "calls_setup",
+    "calls_bt",
 ];
 
 fn protocol() -> PathBuf {
@@ -82,6 +84,8 @@ fn through_type(message: &str, v: &Value) -> Value {
         "calls" => crate::calls::Calls::read(v).to_value(),
         "call_cmd" => crate::calls::CallCmd::read(v).to_value(),
         "call_voice" => crate::calls::CallVoice::read(v).to_value(),
+        "calls_setup" => crate::calls::CallsSetup::read(v).to_value(),
+        "calls_bt" => crate::calls::CallsBt::read(v).to_value(),
         _ => unreachable!(),
     }
 }
@@ -556,6 +560,7 @@ fn every_field() -> Welcome {
         token: Some("ok".into()),
         calls: Some(crate::calls::WelcomeCalls {
             v: 1,
+            mode: Some("voice".into()),
             can: vec!["answer".into(), "dial".into()],
             voice: Some(vec!["luch".into()]),
             bt_name: Some("Pixel 8".into()),

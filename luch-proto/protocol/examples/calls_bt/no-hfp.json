@@ -1,0 +1,6 @@
+{
+  "t": "calls_bt",
+  "state": "failed",
+  "reason": "no_hfp",
+  "detail": "Paired, but the phone did not open its hands-free link."
+}
