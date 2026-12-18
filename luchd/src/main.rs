@@ -15,6 +15,7 @@ macro_rules! eprintln {
 
 mod airplay;
 mod asks;
+mod calls;
 mod cast;
 mod conv;
 mod desktop;
@@ -10883,6 +10884,8 @@ async fn serve() -> Result<(), Box<dyn Error>> {
     tokio::spawn(p2p::cleanup_after_restart());
     start_scout(&conn, &st, &tvs);
     register_browser_host();
+    // Phones' calls (calls/, PROTOCOL.md 4r): dev.luch.Calls1 beside dev.luch.Luch1.
+    calls::start(st.clone(), &conn, ident.clone(), &id, &host).await;
     // No system bus (a container, WSL): luchd runs without Avahi (receivers are found by its other rungs), and
     // without what needs the system's services (Wi-Fi Direct, waking TVs), rather than not at all (LUCH-3H).
     let sys = match Connection::system().await {
@@ -10895,6 +10898,9 @@ async fn serve() -> Result<(), Box<dyn Error>> {
             None
         }
     };
+    if let Some(sys) = &sys {
+        calls::set_system(sys);
+    }
     // TVs asking for this screen (PROTOCOL.md 4n): only with a certificate to answer them with.
     let ask_port = match (ask_ident, config_dir()) {
         (Some(ident), Ok(dir)) => {
