@@ -1,5 +1,6 @@
 //! Draws the model. Everything the person does goes into the model, whose commands are returned for the worker.
 
+mod camera;
 mod card;
 mod cast;
 mod details;
@@ -72,6 +73,12 @@ pub struct View {
     /// A show of a window, or of one of several monitors, on an X11 desktop luchd records: the receiver and the
     /// source, while the person picks which one.
     pub pick_screen: Option<(String, String)>,
+    /// The page of phones' cameras is open.
+    pub camera: bool,
+    /// Each camera's preview as a texture, with the number of the picture in it.
+    pub camera_textures: std::collections::HashMap<String, (u64, TextureHandle)>,
+    /// The phone whose zoom slider is held, and where.
+    pub zoom: Option<(String, f64)>,
 }
 
 /// One frame's drawing.
@@ -150,12 +157,19 @@ impl Draw<'_> {
             }
             self.view.group = false;
         }
+        if self.view.camera {
+            if self.model.service == Some(true) {
+                return self.camera_page(ui);
+            }
+            self.view.camera = false;
+        }
         if self.nothing_to_list(ui) {
             // Nobody listed, but a TV that is off can still be turned on.
             if self.model.service == Some(true) {
                 self.find_ways(ui);
                 self.miracast(ui, &[]);
                 self.off(ui);
+                self.camera_entry(ui);
             }
             return;
         }
@@ -171,6 +185,7 @@ impl Draw<'_> {
         }
         self.miracast(ui, &maybe);
         self.group_entry(ui);
+        self.camera_entry(ui);
         self.off(ui);
         let more = self.texts.t("not-listed");
         if ui.selectable_label(self.view.find_open, more).clicked() {

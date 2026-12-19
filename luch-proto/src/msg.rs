@@ -158,6 +158,9 @@ pub struct Welcome {
     pub limits: Option<Limits>,
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub sync: Option<WelcomeSync>,
+    /// A phone's camera and microphone for a computer (PROTOCOL.md 4q); left out by a receiver that gives none.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub camera: Option<Camera>,
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub hw: Option<Hardware>,
     #[serde(
@@ -1174,6 +1177,197 @@ pub fn size_of(mode: &str) -> Option<(u32, u32)> {
             .filter(|&n| n > 0)
     };
     Some((side(w)?, side(h)?))
+}
+
+/// The welcome's `camera` (PROTOCOL.md 4q): a phone or tablet that gives its camera and microphone to a paired
+/// computer.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Camera {
+    #[serde(deserialize_with = "lenient_or_default")]
+    pub v: u32,
+    /// Its cameras; empty: the microphone alone.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_list"
+    )]
+    pub lenses: Option<Vec<Lens>>,
+    /// The video MIME types it encodes, best first.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_list"
+    )]
+    pub video: Option<Vec<String>>,
+    /// The formats its microphone's sound is sent in, best first; none: no microphone.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_list"
+    )]
+    pub audio: Option<Vec<String>>,
+}
+
+/// One camera of a phone (the welcome's `camera.lenses`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Lens {
+    #[serde(deserialize_with = "lenient_or_default")]
+    pub id: String,
+    /// "front", "back" or "external".
+    #[serde(deserialize_with = "lenient_or_default")]
+    pub facing: String,
+    /// The largest picture it is sent at, "WxH".
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub max: Option<String>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_list"
+    )]
+    pub fps: Option<Vec<u32>>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub torch: Option<bool>,
+    /// The largest zoom, 1 = none.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub zoom: Option<f64>,
+}
+
+/// A computer asking a phone for its camera, its microphone or both (PROTOCOL.md 4q;
+/// protocol/schema/camera_start.json): the computer receives, so the ports and the key are its own.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CameraStart {
+    /// Left out: the microphone alone.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub video: Option<CameraWant>,
+    /// Left out: the camera alone.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub audio: Option<CameraSound>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub video_port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub audio_port: Option<u16>,
+    #[serde(deserialize_with = "lenient_or_default")]
+    pub crypt: String,
+    /// 16 random bytes, base64.
+    #[serde(deserialize_with = "lenient_or_default")]
+    pub key: String,
+}
+
+impl Message for CameraStart {
+    const T: &'static str = "camera_start";
+}
+
+/// The picture a `camera_start` asks for.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CameraWant {
+    /// A lens's id, or "front", "back", "external".
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub lens: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub width: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub height: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub fps: Option<u32>,
+    /// What the computer decodes, best first.
+    #[serde(deserialize_with = "lenient_or_default")]
+    pub codecs: Vec<String>,
+}
+
+/// The sound a `camera_start` asks for.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CameraSound {
+    #[serde(deserialize_with = "lenient_or_default")]
+    pub codecs: Vec<String>,
+}
+
+/// A phone telling the computer how its camera_start stands (PROTOCOL.md 4q; protocol/schema/camera_state.json).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CameraState {
+    /// "asking", "on" or "off".
+    #[serde(deserialize_with = "lenient_or_default")]
+    pub state: String,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub video: Option<CameraVideo>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub audio: Option<CameraAudio>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub remembered: Option<bool>,
+}
+
+impl Message for CameraState {
+    const T: &'static str = "camera_state";
+}
+
+/// The picture as a phone sends it (`camera_state` on).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CameraVideo {
+    #[serde(deserialize_with = "lenient_or_default")]
+    pub codec: String,
+    #[serde(deserialize_with = "lenient_or_default")]
+    pub width: u32,
+    #[serde(deserialize_with = "lenient_or_default")]
+    pub height: u32,
+    #[serde(deserialize_with = "lenient_or_default")]
+    pub fps: u32,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub lens: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub facing: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub torch: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub zoom: Option<f64>,
+    /// Degrees the frames are to be turned clockwise to stand upright.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub rotation: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub mirrored: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub encoder: Option<String>,
+}
+
+/// The microphone's sound as a phone sends it (`camera_state` on).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CameraAudio {
+    #[serde(deserialize_with = "lenient_or_default")]
+    pub codec: String,
+    #[serde(deserialize_with = "lenient_or_default")]
+    pub rate: u32,
+    #[serde(deserialize_with = "lenient_or_default")]
+    pub channels: u32,
+    #[serde(deserialize_with = "lenient_or_default")]
+    pub frame_ms: f64,
+}
+
+/// A computer changing the camera it was given (PROTOCOL.md 4q; protocol/schema/camera_set.json).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CameraSet {
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub lens: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub torch: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub zoom: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub width: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub height: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub fps: Option<u32>,
+}
+
+impl Message for CameraSet {
+    const T: &'static str = "camera_set";
 }
 
 #[cfg(test)]

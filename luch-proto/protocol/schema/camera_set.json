@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://luch.altlinux.team/protocol/schema/camera_set.json",
+  "title": "CameraSet",
+  "description": "A computer changing the camera it was given (PROTOCOL.md 4q), while its camera_state is on: any of the fields, the rest stay. The phone answers with a camera_state on that says what is in use now; what it cannot do stays as it was.",
+  "type": "object",
+  "required": ["t"],
+  "additionalProperties": false,
+  "anyOf": [{"required": ["lens"]}, {"required": ["torch"]}, {"required": ["zoom"]}, {"required": ["width", "height"]}, {"required": ["fps"]}],
+  "properties": {
+    "t": {"const": "camera_set"},
+    "lens": {"description": "A lens's id, or \"front\", \"back\", \"external\"; \"next\" for the one after the lens in use.", "type": "string", "minLength": 1, "maxLength": 64},
+    "torch": {"type": "boolean"},
+    "zoom": {"description": "1 = the whole picture; held within the lens's range.", "type": "number", "minimum": 1},
+    "width": {"type": "integer", "minimum": 16, "maximum": 8192},
+    "height": {"type": "integer", "minimum": 16, "maximum": 8192},
+    "fps": {"type": "integer", "minimum": 1, "maximum": 240}
+  }
+}

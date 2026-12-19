@@ -37,6 +37,7 @@
     "sdk": {"description": "Android's API level (21 = Android 5.0).", "type": "integer", "minimum": 1},
     "limits": {"$ref": "#/$defs/limits"},
     "sync": {"$ref": "#/$defs/sync"},
+    "camera": {"$ref": "#/$defs/camera"},
     "hw": {"$ref": "#/$defs/hw"},
     "input": {
       "description": "What the receiver captures for the sender (PROTOCOL.md 4i).",
@@ -280,6 +281,36 @@
         "clock": {"type": "boolean"},
         "probe": {"type": "boolean"},
         "mic": {"type": "boolean"}
+      }
+    },
+    "camera": {
+      "title": "Camera",
+      "description": "A phone or tablet that gives its camera and microphone to a paired computer (PROTOCOL.md 4q). Left out by a receiver that does not: a TV, an older version, or one whose person turned it off.",
+      "type": "object",
+      "required": ["v", "lenses"],
+      "additionalProperties": false,
+      "properties": {
+        "v": {"description": "The version of 4q it speaks.", "const": 1},
+        "lenses": {
+          "description": "Its cameras, the one a camera_start without a lens gets first. Empty: the microphone alone.",
+          "type": "array",
+          "maxItems": 16,
+          "items": {
+            "type": "object",
+            "required": ["id", "facing"],
+            "additionalProperties": false,
+            "properties": {
+              "id": {"description": "The lens's name on this phone, for camera_start and camera_set.", "type": "string", "minLength": 1, "maxLength": 64},
+              "facing": {"enum": ["front", "back", "external"]},
+              "max": {"description": "The largest picture it is sent at, on its side.", "$ref": "common.json#/$defs/size"},
+              "fps": {"description": "The frame rates it runs at.", "type": "array", "uniqueItems": true, "items": {"type": "integer", "minimum": 1, "maximum": 240}},
+              "torch": {"description": "It has a light.", "type": "boolean"},
+              "zoom": {"description": "The largest zoom, 1 = none.", "type": "number", "minimum": 1}
+            }
+          }
+        },
+        "video": {"description": "The video MIME types it encodes, best first.", "type": "array", "uniqueItems": true, "items": {"$ref": "common.json#/$defs/videoMime"}},
+        "audio": {"description": "The formats its microphone's sound is sent in (section 4), best first. Left out or empty: no microphone.", "type": "array", "uniqueItems": true, "items": {"enum": ["audio/opus", "audio/pcm"]}}
       }
     },
     "volume": {

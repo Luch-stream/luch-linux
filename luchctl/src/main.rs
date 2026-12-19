@@ -14,6 +14,7 @@ macro_rules! println {
     ($($t:tt)*) => { luch_proto::out(format_args!("{}\n", format_args!($($t)*))) };
 }
 
+mod camera;
 mod choice;
 mod desktop;
 mod gateway;
@@ -161,6 +162,8 @@ const USAGE: &str = "usage: luchctl [--pick] [list | levels | refresh | find [au
                 | info [r] | audio [r] auto|on|off|sync | audio format [auto|opus|pcm [r]|default <r>] | mode [auto|latency|balance|quality [r]] | known forget <r> | reports | report <n> [open|dismiss] | reports auto [on|off]
                 | report [--keep-names] [--send] [--join <report id>] [--file <path>]... [what happened] | reports tv
                 | known | wake [r] | wake <r> learn | wake <r> mac|ble <value>|off | sleep [r]
+                | camera [list] | camera enable [phone] [camera|mic] [WxH] [<n>fps] [front|back|lens=<id>] | camera disable|start|stop|state [phone]
+                | camera set [phone] [front|back|next|lens=<id>] [torch=on|off] [zoom=<x>] [WxH] [<n>fps]
                 | cast [r] <file|link>... [--title T] [--start m:ss] [--sub file] [--relay] [--paused] [--way kind] [--interval s]
                 | ways [r]
                 | media [r] [play|pause|toggle|seek m:ss|skip s|rate x|audio id|sub id|sub off|next|prev|photo n|watch]
@@ -1016,6 +1019,7 @@ async fn run(args: &[String]) -> Result<(), String> {
                 .await
                 .map_err(e)?;
         }
+        ["camera", rest @ ..] => camera::run(&conn, rest, e).await?,
         ["sleep", key @ ..] if key.len() <= 1 => {
             p.sleep(&find_id(&p, key.first().copied()).await?)
                 .await

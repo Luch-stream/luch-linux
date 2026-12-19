@@ -24,4 +24,4 @@ crypt = ["dep:ring"]
 crash = ["dep:rustls", "dep:webpki-roots"]
 
 [dev-dependencies]
-luch-proto = { path = ".", features = ["schema"] }
+luch-proto = { path = ".", features = ["schema", "crypt"] }

@@ -68,6 +68,7 @@ luchctl known                             # every receiver luchd has talked to, 
 luchctl wake                              # turn a receiver on from standby and wait for it
 luchctl wake "XGIMI MoGo 4 Laser" learn   # pick up its remote's power signal over Bluetooth (receiver off)
 luchctl sleep                             # standby, as the remote's power key (needs Luch on in its accessibility settings)
+luchctl camera                            # phones that offer their camera; `camera enable <phone>` makes it a webcam and a microphone here (docs/camera.md)
 luchctl cast film.mkv film.en.srt         # the receiver plays it itself, in the file's own quality
 luchctl cast ~/Pictures/*.jpg             # photos: left and right on the remote go through them
 luchctl cast https://example.com/v.m3u8   # the receiver fetches the link; add --relay to fetch it through this computer

@@ -464,3 +464,99 @@ mod tests {
         assert_eq!(f.data, vec![7, 8, 9]);
     }
 }
+
+#[cfg(all(test, feature = "crypt"))]
+mod camera_media_tests {
+    use super::*;
+    use crate::crypt::Seal;
+    use serde_json::Value;
+
+    fn unhex(v: &Value) -> Vec<u8> {
+        crate::crypt::unhex(v.as_str().unwrap()).unwrap()
+    }
+
+    fn key(b64: &str) -> Vec<u8> {
+        const ABC: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let (mut bits, mut n, mut out) = (0u32, 0, Vec::new());
+        for c in b64.bytes().take_while(|c| *c != b'=') {
+            bits = bits << 6 | ABC.iter().position(|a| *a == c).unwrap() as u32;
+            n += 6;
+            if n >= 8 {
+                n -= 8;
+                out.push((bits >> n) as u8);
+            }
+        }
+        out
+    }
+
+    /// protocol/examples/camera_media.json (PROTOCOL.md 4q): a camera's frames as luch-android's phone puts them on
+    /// the wire (its CameraSessionTest makes these very datagrams), read back here as luchd reads them; and made here
+    /// from the frames, the same bytes.
+    #[test]
+    fn a_cameras_media_reads_as_the_phone_sends_it() {
+        let v: Value =
+            serde_json::from_str(include_str!("../protocol/examples/camera_media.json")).unwrap();
+        let key = key(v["key"].as_str().unwrap());
+        let seal = Seal::new(&key).unwrap();
+
+        let video = &v["video"];
+        let frame = unhex(&video["frame"]);
+        let (seq, pts) = (
+            video["seq"].as_u64().unwrap() as u32,
+            video["pts_us"].as_u64().unwrap() as u32,
+        );
+        let host = video["host"].as_u64().unwrap() as u16;
+        let open = Seal::new(&key).unwrap();
+        let mut asm = Assembler::sealed(Box::new(move |h: &Header, f: &mut Vec<u8>| {
+            open.open(&h.to_bytes(), f)
+        }));
+        let mut got = None;
+        let datagrams: Vec<Vec<u8>> = video["datagrams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(unhex)
+            .collect();
+        for d in &datagrams {
+            let (h, data) = Header::parse(d).unwrap();
+            got = asm.push(&h, data).frame.or(got);
+        }
+        let got = got.expect("the frame came out");
+        assert_eq!(got.data, frame);
+        assert!(got.idr);
+        assert_eq!((got.seq, got.pts_us, got.host), (seq, pts, host));
+
+        // And the other way: sealed and cut here, the phone's bytes.
+        let n = (frame.len() + crate::crypt::TAG).div_ceil(SHARD) as u16;
+        let aad = header(
+            KIND_VIDEO,
+            F_IDR,
+            0,
+            n,
+            seq,
+            pts,
+            (frame.len() + crate::crypt::TAG) as u32,
+            host,
+        );
+        let sealed = seal.seal(&aad, &frame);
+        let made: Vec<Vec<u8>> = shards(KIND_VIDEO, F_IDR, seq, pts, host, &sealed)
+            .map(|(h, d)| [&h[..], d].concat())
+            .collect();
+        assert_eq!(made, datagrams);
+
+        for (name, flags) in [("audio", 0), ("opus_head", F_CONFIG)] {
+            let a = &v[name];
+            let d = unhex(&a["datagram"]);
+            let (h, data) = Header::parse(&d).unwrap();
+            assert_eq!(
+                (h.kind, h.flags, h.data_shards),
+                (KIND_AUDIO, flags, 1),
+                "{name}"
+            );
+            assert_eq!(h.seq as u64, a["seq"].as_u64().unwrap(), "{name}");
+            let mut f = data[..h.len as usize].to_vec();
+            assert!(seal.open(&h.to_bytes(), &mut f), "{name} opens");
+            assert_eq!(f, unhex(&a["frame"]), "{name}");
+        }
+    }
+}

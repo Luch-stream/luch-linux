@@ -15,6 +15,7 @@ macro_rules! eprintln {
 
 mod airplay;
 mod asks;
+mod camera;
 mod cast;
 mod conv;
 mod desktop;
@@ -5195,6 +5196,10 @@ async fn install(
     );
     levels::welcomed(st, conn, &id, &welcome).await;
     changed(conn).await;
+    // A phone that offers its camera (PROTOCOL.md 4q) is one for `dev.luch.Camera1` from now on.
+    if welcome["camera"].is_object() {
+        camera::api::phones_changed(conn).await;
+    }
     tokio::spawn(run_channel(
         r.name,
         id,
@@ -5205,6 +5210,81 @@ async fn install(
         st.clone(),
         conn.clone(),
     ));
+}
+
+/// The phones that offered their camera, and the way to one, for camera/.
+struct CameraPhones {
+    st: Shared,
+    conn: Connection,
+}
+
+impl camera::Phones for CameraPhones {
+    fn offers(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<camera::Offer>> + Send + '_>> {
+        Box::pin(async move {
+            let st = self.st.lock().await;
+            st.welcomes
+                .iter()
+                .filter(|(_, w)| w["camera"].is_object())
+                .map(|(id, w)| camera::Offer {
+                    id: id.clone(),
+                    name: w["name"]
+                        .as_str()
+                        .map(String::from)
+                        .or_else(|| st.found.get(id).map(|r| r.name.clone()))
+                        .unwrap_or_else(|| id.clone()),
+                    camera: w["camera"].clone(),
+                    connected: st.conns.contains_key(id),
+                })
+                .collect()
+        })
+    }
+
+    fn link<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<camera::Link, String>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            if !self.st.lock().await.conns.contains_key(id) {
+                let iface = self
+                    .conn
+                    .object_server()
+                    .interface::<_, Luch>(p::DBUS_PATH)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                iface
+                    .get()
+                    .await
+                    .connect(id.to_string(), &self.conn)
+                    .await
+                    .map_err(|e| match e {
+                        fdo::Error::Failed(m)
+                        | fdo::Error::AccessDenied(m)
+                        | fdo::Error::NotSupported(m)
+                        | fdo::Error::InvalidArgs(m) => m,
+                        e => e.to_string(),
+                    })?;
+            }
+            let st = self.st.lock().await;
+            let c = st.conns.get(id).ok_or("the phone went away")?;
+            // A camera is given over TLS only (PROTOCOL.md 4q): to a paired computer.
+            if !st.secure.contains(id) {
+                return Err(
+                    "not paired with this phone: its camera is for a paired computer".into(),
+                );
+            }
+            let (local, peer) = c.addrs.ok_or("no address for the phone")?;
+            Ok(camera::Link {
+                cmd: c.cmd.clone(),
+                events: c.events.subscribe(),
+                local,
+                peer,
+            })
+        })
+    }
 }
 
 /// What Pairing says about a receiver's `pair` message.
@@ -5492,7 +5572,7 @@ async fn run_channel(
                         let _ = events.send(v);
                     }
                     "ready" | "keyframe" | "sleeping" | "blank" | "input_request" | "logs"
-                    | "display" => {
+                    | "display" | "camera_state" => {
                         // The TV took our mirror (its answer to mirror_start, or its ask for a key frame once the
                         // stream comes): a move to it has taken (moving::session).
                         if matches!(v["t"].as_str(), Some("ready" | "keyframe"))
@@ -10882,6 +10962,15 @@ async fn serve() -> Result<(), Box<dyn Error>> {
     tokio::spawn(direct::go_back_after_restart());
     tokio::spawn(p2p::cleanup_after_restart());
     start_scout(&conn, &st, &tvs);
+    // Phones' cameras and microphones as this computer's (camera/, PROTOCOL.md 4q).
+    let phones = Arc::new(CameraPhones {
+        st: st.clone(),
+        conn: conn.clone(),
+    });
+    let cameras = config_dir().ok().map(|d| d.join("cameras.json"));
+    if let Err(e) = camera::api::serve(&conn, phones, cameras).await {
+        eprintln!("[luchd] no dev.luch.Camera1: {e}");
+    }
     register_browser_host();
     // No system bus (a container, WSL): luchd runs without Avahi (receivers are found by its other rungs), and
     // without what needs the system's services (Wi-Fi Direct, waking TVs), rather than not at all (LUCH-3H).
@@ -12375,6 +12464,20 @@ mod tests {
             .await
             .unwrap()
             .unwrap()
+    }
+
+    /// A phone's word on its camera (PROTOCOL.md 4q) goes to whoever listens on its channel (camera/), and is not
+    /// answered as a message luchd does not know.
+    #[tokio::test]
+    async fn a_phones_camera_state_reaches_the_cameras_task() {
+        let st: Shared = Default::default();
+        let (mut phone, mut seen, _bus) = channel_to("Pixel", &st).await;
+        let on: Value = serde_json::from_str(include_str!(
+            "../../luch-proto/protocol/examples/camera_state/on.json"
+        ))
+        .unwrap();
+        tv_says(&mut phone, on.clone()).await;
+        assert_eq!(heard(&mut seen).await, on);
     }
 
     /// The show waits on the TV after `screen_not_shown`: luchd tells the person (the media's state says so too),

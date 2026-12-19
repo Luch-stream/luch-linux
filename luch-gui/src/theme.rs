@@ -44,6 +44,7 @@ pub mod icon {
     pub const CHECK: &str = "\u{E182}";
     pub const WAITING: &str = "\u{E602}";
     pub const BROADCAST: &str = "\u{E0F2}";
+    pub const CAMERA: &str = "\u{E10E}";
 }
 
 /// The semibold family of the system's font.

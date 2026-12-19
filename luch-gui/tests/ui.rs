@@ -1597,3 +1597,125 @@ fn gnomes_extension_from_the_system_package_is_turned_on() {
         .query_by_label_contains("Log out and back in once")
         .is_some());
 }
+
+/// A phone that offers its camera, enabled or not, in a state.
+fn camera_phone(enabled: bool, state: &str) -> luch_gui::camera::Phone {
+    let options = if enabled {
+        r#","options":{"video":true,"audio":true,"width":1280,"height":720,"fps":30}"#
+    } else {
+        ""
+    };
+    let state = if enabled {
+        format!(r#","state":{state}"#)
+    } else {
+        String::new()
+    };
+    luch_gui::camera::parse(&format!(
+        r#"[{{"id":"p","name":"Pixel","connected":true,"enabled":{enabled},
+            "camera":{{"lenses":[{{"id":"0","facing":"back","max":"1920x1080","fps":[30,60],"torch":true,"zoom":8.0}},
+                                {{"id":"1","facing":"front","max":"1920x1080","fps":[30],"torch":false,"zoom":1.0}}],
+                      "video":["video/avc"],"audio":["audio/pcm"]}}{options}{state}}}]"#
+    ))
+    .unwrap()
+    .remove(0)
+}
+
+const CAMERA_ON: &str = r#"{"state":"on","video":{"width":1280,"height":720,"fps":30,"lens":"0","facing":"back",
+    "torch":false,"zoom":1.0},"audio":{"codec":"audio/pcm"},"remembered":true}"#;
+
+fn with_camera(phone: luch_gui::camera::Phone) -> Model {
+    let mut m = model();
+    m.apply(Event::Cameras(Some(vec![phone])), Instant::now());
+    m
+}
+
+#[test]
+fn a_phone_is_made_a_webcam_from_its_page() {
+    let mut h = window(with_camera(camera_phone(false, "")), "en");
+    // Its way is on the main page, then the page lists the phone with what it can be.
+    press(&mut h, "Phone camera");
+    assert!(h.state().view.camera);
+    assert!(h.state().sent.contains(&Command::LoadCameras));
+    press(&mut h, "Microphone only: Pixel");
+    let enable = h
+        .state()
+        .sent
+        .iter()
+        .find_map(|c| match c {
+            Command::EnableCamera(id, json) => Some((id.clone(), json.clone())),
+            _ => None,
+        })
+        .expect("enabled");
+    assert_eq!(enable.0, "p");
+    let options: serde_json::Value = serde_json::from_str(&enable.1).unwrap();
+    assert_eq!(options, serde_json::json!({"video": false, "audio": true}));
+    // Back to the receivers.
+    press(&mut h, "Back");
+    assert!(!h.state().view.camera);
+}
+
+#[test]
+fn a_running_camera_shows_its_picture_and_its_controls() {
+    let mut m = with_camera(camera_phone(true, CAMERA_ON));
+    m.apply(
+        Event::Preview(
+            "p".into(),
+            Some(luch_gui::camera::Shot {
+                width: 4,
+                height: 2,
+                rgba: vec![200; 32],
+                seq: 1,
+            }),
+        ),
+        Instant::now(),
+    );
+    let mut h = window_sized(m, "en", 1400.0);
+    h.state_mut().view.camera = true;
+    h.run_steps(3);
+    // The picture, named for a screen reader; the phone was set to start without asking.
+    h.get_by_label("Picture of Pixel");
+    h.get_by_label_contains("turned on without asking");
+    h.get_by_label_contains("On: 1280×720, 30 fps, Back");
+    // While on, a preview is asked for again and again.
+    assert!(h.state().sent.contains(&Command::PreviewCamera("p".into())));
+    h.get_by_role_and_label(Role::CheckBox, "Torch").click();
+    h.run_steps(3);
+    assert!(h.state().sent.iter().any(|c| matches!(c,
+        Command::ChangeCamera(id, json) if id == "p" && json.contains("torch"))));
+    // The buttons wait for luchd's answer.
+    h.state_mut()
+        .model
+        .apply(Event::CameraDone("p".into(), Ok(())), Instant::now());
+    h.run_steps(3);
+    press(&mut h, "Turn off: Pixel");
+    assert!(h.state().sent.contains(&Command::StopCamera("p".into())));
+}
+
+#[test]
+fn every_camera_state_draws_in_every_language() {
+    let states = [
+        r#"{"state":"off","reason":"idle"}"#,
+        r#"{"state":"connecting"}"#,
+        r#"{"state":"asking"}"#,
+        CAMERA_ON,
+        r#"{"state":"on","audio":{"codec":"audio/pcm"}}"#,
+        r#"{"state":"off","reason":"denied"}"#,
+        r#"{"state":"off","reason":"failed","detail":"the encoder stopped"}"#,
+        r#"{"state":"off","reason":"something_new"}"#,
+    ];
+    for (language, _) in LANGUAGES {
+        let mut pages = vec![with_camera(camera_phone(false, ""))];
+        pages.extend(states.iter().map(|s| with_camera(camera_phone(true, s))));
+        let mut empty = model();
+        empty.apply(Event::Cameras(Some(Vec::new())), Instant::now());
+        pages.push(empty);
+        for m in pages {
+            let mut h = window(m, language);
+            h.state_mut().view.camera = true;
+            h.run_steps(3);
+            h.state_mut().view.camera = false;
+            h.state_mut().view.settings = true;
+            h.run_steps(3);
+        }
+    }
+}

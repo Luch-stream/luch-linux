@@ -1,0 +1,1 @@
+{"t":"camera_start","video":{"lens":"back","width":1280,"height":720,"fps":30,"codecs":["video/hevc","video/avc"]},"audio":{"codecs":["audio/pcm","audio/opus"]},"video_port":47910,"audio_port":47911,"crypt":"aes-128-gcm","key":"AAECAwQFBgcICQoLDA0ODw=="}

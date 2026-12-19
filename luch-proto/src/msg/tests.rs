@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use super::*;
 use crate::schema;
 
-const MESSAGES: [&str; 12] = [
+const MESSAGES: [&str; 15] = [
     "welcome",
     "hello",
     "display",
@@ -21,6 +21,9 @@ const MESSAGES: [&str; 12] = [
     "media_cmd",
     "report_started",
     "sender_stats",
+    "camera_start",
+    "camera_state",
+    "camera_set",
 ];
 
 fn protocol() -> PathBuf {
@@ -76,6 +79,9 @@ fn through_type(message: &str, v: &Value) -> Value {
         "media_cmd" => MediaCmd::read(v).to_value(),
         "report_started" => ReportStarted::read(v).to_value(),
         "sender_stats" => SenderStats::read(v).to_value(),
+        "camera_start" => CameraStart::read(v).to_value(),
+        "camera_state" => CameraState::read(v).to_value(),
+        "camera_set" => CameraSet::read(v).to_value(),
         _ => unreachable!(),
     }
 }
@@ -527,6 +533,19 @@ fn every_field() -> Welcome {
                 interactive: Some(true),
             }),
         }),
+        camera: Some(Camera {
+            v: 1,
+            lenses: Some(vec![Lens {
+                id: "0".into(),
+                facing: "back".into(),
+                max: Some("1920x1080".into()),
+                fps: Some(vec![30, 60]),
+                torch: Some(true),
+                zoom: Some(8.0),
+            }]),
+            video: s(&["video/hevc", "video/avc"]),
+            audio: s(&["audio/pcm", "audio/opus"]),
+        }),
         input: s(&["touch", "keyboard"]),
         input_sealed: Some(true),
         touch_points: Some(10),
@@ -801,7 +820,74 @@ fn the_other_types_have_every_field_of_their_schemas() {
         virtual_monitor: Some(false),
         capture: s(CAPTURE_SCREEN_OFF),
     };
+    let camera_start = CameraStart {
+        video: Some(CameraWant {
+            lens: s("back"),
+            width: Some(1280),
+            height: Some(720),
+            fps: Some(30),
+            codecs: vec!["video/hevc".into(), "video/avc".into()],
+        }),
+        audio: Some(CameraSound {
+            codecs: vec!["audio/pcm".into()],
+        }),
+        video_port: Some(47910),
+        audio_port: Some(47911),
+        crypt: "aes-128-gcm".into(),
+        key: "AAECAwQFBgcICQoLDA0ODw==".into(),
+    };
+    let camera_set = CameraSet {
+        lens: s("front"),
+        torch: Some(true),
+        zoom: Some(2.0),
+        width: Some(1920),
+        height: Some(1080),
+        fps: Some(30),
+    };
+    // On and off never share their fields (the schema's allOf): between them, all of them.
+    let camera_on = CameraState {
+        state: "on".into(),
+        video: Some(CameraVideo {
+            codec: "video/hevc".into(),
+            width: 1280,
+            height: 720,
+            fps: 30,
+            lens: s("0"),
+            facing: s("back"),
+            torch: Some(false),
+            zoom: Some(1.0),
+            rotation: Some(90),
+            mirrored: Some(false),
+            encoder: s("c2.exynos.hevc.encoder"),
+        }),
+        audio: Some(CameraAudio {
+            codec: "audio/pcm".into(),
+            rate: 48000,
+            channels: 1,
+            frame_ms: 5.0,
+        }),
+        remembered: Some(true),
+        ..CameraState::default()
+    };
+    let camera_off = CameraState {
+        state: "off".into(),
+        reason: s("busy"),
+        detail: s("Office PC is using the camera"),
+        ..CameraState::default()
+    };
+    schema::assert_valid("camera_state", &camera_on.to_value());
+    schema::assert_valid("camera_state", &camera_off.to_value());
+    let mut merged = camera_on.to_value();
+    for (k, v) in camera_off.to_value().as_object().unwrap() {
+        merged[k.as_str()] = v.clone();
+    }
+    let root = schema::schema("camera_state");
+    let mut faults = Vec::new();
+    same_fields(&root, &root, &merged, "", &mut faults);
+    assert_eq!(faults, Vec::<String>::new(), "camera_state");
     for (m, v) in [
+        ("camera_start", camera_start.to_value()),
+        ("camera_set", camera_set.to_value()),
         ("sender_stats", stats.to_value()),
         ("show_state", show.to_value()),
         ("media_cmd", cmd.to_value()),

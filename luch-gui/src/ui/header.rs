@@ -23,6 +23,17 @@ impl Draw<'_> {
                 );
                 return;
             }
+            if self.view.camera {
+                if widgets::icon_button(ui, icon::BACK, &self.texts.t("back")).clicked() {
+                    self.view.camera = false;
+                }
+                ui.label(
+                    RichText::new(self.texts.t("camera-title"))
+                        .family(bold())
+                        .size(18.0),
+                );
+                return;
+            }
             if self.view.settings {
                 if widgets::icon_button(ui, icon::BACK, &self.texts.t("back")).clicked() {
                     self.view.settings = false;
