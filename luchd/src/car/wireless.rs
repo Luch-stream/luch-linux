@@ -54,6 +54,9 @@ pub async fn register(
     sys: &Connection,
 ) -> Result<mpsc::UnboundedReceiver<(String, OwnedFd)>, String> {
     let (tx, rx) = mpsc::unbounded_channel();
+    // A registration left from before (the output turned on again, its worker restarted) goes first: BlueZ takes
+    // one per path, and the old object's sockets would go nowhere.
+    unregister(sys).await;
     sys.object_server()
         .at(PROFILE_PATH, Profile { tx })
         .await
@@ -184,7 +187,7 @@ impl wpp::Join for NmJoin {
                     } else {
                         wpp::status::WIFI_INCORRECT_CREDENTIALS
                     },
-                    why,
+                    why: scrub(&why, &c.ssid),
                 },
             }
         })
@@ -195,8 +198,29 @@ impl NmJoin {
     /// Back to the network this computer was on; says what it did.
     pub async fn leave(&self) -> Option<String> {
         let j = self.joined.lock().await.take()?;
-        Some(nm::leave(&NmBus(self.sys.clone()), &j).await)
+        let said = nm::leave(&NmBus(self.sys.clone()), &j).await;
+        // Network names stay out of the record: they go into reports.
+        Some(if said.starts_with("back on") {
+            "back on this computer's own network".into()
+        } else {
+            "left the car's network".into()
+        })
     }
+}
+
+/// NetworkManager's words for the record: the car's network unnamed, and a car's, not a TV's.
+fn scrub(why: &str, ssid: &str) -> String {
+    let mut s = why.replace("the TV's network", "the car's network");
+    if let Some(i) = s.find("; back on '") {
+        s.truncate(i);
+        s.push_str("; back on this computer's own network");
+    }
+    if !ssid.is_empty() {
+        s = s
+            .replace(&format!("'{ssid}'"), "it")
+            .replace(ssid, "the car's network");
+    }
+    s
 }
 
 /// The head unit is the network's first address as a rule: used only when it gave none (0.0.0.0).
@@ -237,6 +261,21 @@ pub async fn dial(ip: &str, port: u16) -> Result<tokio::net::TcpStream, String> 
     Err(format!(
         "the head unit's server {ip}:{port} did not answer: {last}"
     ))
+}
+
+#[cfg(test)]
+#[test]
+fn network_names_stay_out() {
+    let s = scrub(
+        "the TV's network 'Car 1234' is not heard here: the TV may be too far",
+        "Car 1234",
+    );
+    assert!(!s.contains("Car 1234"), "{s}");
+    let s = scrub(
+        "could not join 'Car 1234' (refused); back on 'Home'",
+        "Car 1234",
+    );
+    assert!(!s.contains("Car 1234") && !s.contains("Home"), "{s}");
 }
 
 /// What the wireless start of one attempt was, for the record.

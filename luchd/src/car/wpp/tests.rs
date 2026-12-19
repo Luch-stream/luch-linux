@@ -352,6 +352,39 @@ async fn silent_head_unit_times_out() {
     assert!(e.why.contains("first message"), "{e}");
 }
 
+/// A failed exchange lets the link go: the car reads its end, and the phone's pings stop.
+#[tokio::test]
+async fn a_failed_exchange_closes_the_link() {
+    let (phone, mut hu) = duplex(4096);
+    let j = join(true);
+    let (note, _) = notes();
+    let mut o = quick(Handshake::Builtin);
+    o.message = Duration::from_millis(400);
+    send(
+        &mut hu,
+        id::VERSION_REQUEST,
+        VersionRequest {
+            major: Some(1),
+            minor: Some(7),
+            ..Default::default()
+        },
+    )
+    .await;
+    // The phone answers the version and starts pinging; then the car says nothing more.
+    let e = bootstrap(phone, o, &j, &note).await.err().unwrap();
+    assert!(e.negotiating, "{e}");
+    let closed = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match read_frame(&mut hu).await {
+                Ok(Some(_)) => continue,
+                Ok(None) | Err(_) => return,
+            }
+        }
+    })
+    .await;
+    assert!(closed.is_ok(), "the link stayed open after the failure");
+}
+
 #[test]
 fn adapters_by_name() {
     assert_eq!(
