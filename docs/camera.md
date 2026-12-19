@@ -17,6 +17,25 @@ luchctl camera start Pixel         # on now, whether a program uses it or not; s
 luchctl camera disable Pixel
 ```
 
+## In Luch's window
+
+The window (`luch-gui`) has a page for it: **Phone camera** under the receivers once a phone offers its camera, and
+**Phone as a webcam** in the settings. For each phone it shows where its camera is (on, with its size, rate and lens;
+waiting for a yes on the phone; or off, and why), and:
+
+- not enabled: *Camera and microphone*, *Camera only*, *Microphone only*: which nodes to make;
+- enabled: *Turn on now* / *Turn off* (`Start`, `Stop`), what the computer gets, the lens (as on the phone, or one of
+  its lenses), the picture size and the frame rate, and *Remove from this computer*;
+- while the camera is on: its picture, ten times a second (`Preview`), the torch where the lens has one, and the zoom
+  up to the lens's largest (sent when the slider is let go).
+
+Whether the phone asks its person each time is the phone's own setting for this computer (PROTOCOL.md 4q, 6: Ask,
+Start at once, Never); the computer cannot change it. The window says when the phone started without asking
+(`remembered`), and while it asks, that *Always allow* there makes it the last time.
+
+The preview costs nothing while nobody looks: `luchd` makes a small copy of the pictures (480 pixels wide at most,
+RGBA) only for three seconds after each `Preview`.
+
 ## What happens
 
 - **Enabled**, a phone has two PipeWire nodes, there whether the phone is in reach or not (after a restart of

@@ -702,7 +702,8 @@ JSON: `tray` та `items`.
 
 Другий інтерфейс на тому самому об'єкті: камера й мікрофон телефона як вебкамера й мікрофон цього комп'ютера
 (PROTOCOL.md 4q). Властивості `Available` (`b`) і `Phones` (`s`, JSON), методи `Enable(s id, s options) → s`,
-`Disable(s id)`, `Start(s id)`, `Stop(s id)`, `Change(s id, s change)`, `State(s id) → s`, сигнал
+`Disable(s id)`, `Start(s id)`, `Stop(s id)`, `Change(s id, s change)`, `State(s id) → s`,
+`Preview(s id) → (u, u, ay, t)`, сигнал
 `StateChanged(s id, s state)`. Докладно, поки що лише англійською: [dbus.md](dbus.md#phones-cameras-devluchcamera1),
 [camera.md](camera.md).
 

@@ -1230,6 +1230,13 @@ A JSON object. `lens` (also `next`), `torch` (Boolean) and `zoom` (1 or more) go
 the phone said them in `camera_state`, `used` which nodes a program has open, `forced` after `Start`, `nodes` their
 `node.name`, `frames` and `packets` what has come from the phone. The reasons: [camera.md](camera.md#state).
 
+### `Preview(s id) → (u width, u height, ay rgba, t number)`
+
+The camera's newest picture, small (480 pixels wide at most, at the node's shape), RGBA rows top first; `number`
+grows with each new picture. `(0, 0, [], 0)` while there is none: the camera is off, or no picture has come since the
+first call (pictures are made small only for three seconds after each call, so a window calls it as often as it
+repaints). Fails for a phone not enabled, or enabled with its microphone alone.
+
 ### `StateChanged(s id, s state)` (signal)
 
 The same JSON without `nodes`, `frames` and `packets`, on every change.
