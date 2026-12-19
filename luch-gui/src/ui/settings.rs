@@ -18,6 +18,7 @@ impl Draw<'_> {
         self.sender(ui);
         self.quiet(ui);
         self.receive_here(ui);
+        self.car_card(ui);
         self.desktop(ui);
         self.web_settings(ui);
         self.version(ui);

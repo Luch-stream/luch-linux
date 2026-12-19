@@ -410,7 +410,11 @@ fn settings_change_the_window_and_luchd() {
     press(&mut h, "Settings");
     assert_eq!(
         h.state().sent,
-        [Command::LoadReceiving, Command::LoadDesktop]
+        [
+            Command::LoadReceiving,
+            Command::LoadCar,
+            Command::LoadDesktop
+        ]
     );
     h.state_mut().sent.clear();
     press(&mut h, "Light");
@@ -986,6 +990,7 @@ fn receiving_on_this_computer_is_switched() {
         h.state().sent,
         [
             Command::LoadReceiving,
+            Command::LoadCar,
             Command::LoadDesktop,
             Command::SetReceiving(true)
         ]
@@ -1032,7 +1037,7 @@ fn send_makes_the_report_and_sends_it_at_once_then_thanks_with_its_number() {
     );
     press(&mut h, "Send");
     assert_eq!(
-        h.state().sent[2..],
+        h.state().sent[3..],
         [Command::Report(
             1,
             String::new(),

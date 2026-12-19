@@ -25,7 +25,8 @@ runs:
         $sudo apt-get update
         $sudo apt-get install -y --no-install-recommends build-essential pkg-config git curl ca-certificates xz-utils zip \
           libva-dev libdrm-dev libegl-dev libgles-dev libegl-mesa0 libgles2 libgl1-mesa-dri \
-          libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-base nasm zlib1g-dev
+          libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-base nasm zlib1g-dev \
+          libssl-dev
 
     - uses: actions/cache@v4
       id: ffmpeg

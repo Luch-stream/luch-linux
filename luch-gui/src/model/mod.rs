@@ -76,6 +76,10 @@ pub struct Model {
     /// Each form opened is a new generation: what comes for an earlier one does not land on it.
     report_gen: u64,
     pub receiving: Option<bool>,
+    /// The car output's state (luchd's JSON); None from a luchd without it.
+    pub car: Option<serde_json::Value>,
+    /// The warning before the car output is turned on the first time is open.
+    pub car_warning: bool,
     /// Luch in the desktops and the tray icon; `None` from an older luchd.
     pub desktop: Option<crate::desktop::Desktop>,
     /// The integration being installed or removed, and whether the system's packages are asked for it.
@@ -157,6 +161,7 @@ impl Model {
             Event::OpenReport(report, name) => self.open_report(report, name),
             Event::Picked(_, Pick::Report, files) => self.attach(files),
             Event::Receiving(on) => self.receiving = on,
+            Event::Car(state) => self.car = state.and_then(|s| serde_json::from_str(&s).ok()),
             Event::Desktop(desktop) => self.desktop_loaded(desktop),
             Event::Integrated(id, answer) => self.integrated(id, answer),
             Event::IntegrationChanged(id, error) => self.integration_changed(id, error),

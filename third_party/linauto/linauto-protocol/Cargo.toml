@@ -1,0 +1,19 @@
+[package]
+name = "linauto-protocol"
+description = "Sans-I/O implementation of the projection protocol spoken between a phone and a car head unit"
+# From https://github.com/masterxq/linauto (0.6.0, commit 9719fbe), GPL-3.0-or-later: see ../README.md.
+version = "0.6.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+rust-version = "1.85"
+publish = false
+
+[dependencies]
+prost = "0.14"
+openssl = "0.10"
+thiserror = "2"
+log = "0.4"
+
+[features]
+# OpenSSL built from source, for a machine without its headers.
+vendored-openssl = ["openssl/vendored"]

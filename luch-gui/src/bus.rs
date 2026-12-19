@@ -139,3 +139,20 @@ pub trait Luch {
     #[zbus(signal)]
     fn open_report(&self, report: &str, name: &str) -> zbus::Result<()>;
 }
+
+/// The experimental car output (docs/car.md); an older luchd has none.
+#[zbus::proxy(
+    interface = "dev.luch.Car1",
+    default_service = "dev.luch.Luch1",
+    default_path = "/dev/luch/Luch1",
+    gen_blocking = false
+)]
+pub trait Car {
+    #[zbus(property)]
+    fn state(&self) -> zbus::Result<String>;
+    fn enable(&self, accept_experimental: bool, options: &str) -> zbus::Result<()>;
+    fn disable(&self) -> zbus::Result<()>;
+    fn show_screen(&self) -> zbus::Result<()>;
+    fn show_dashboard(&self) -> zbus::Result<()>;
+    fn stop(&self) -> zbus::Result<()>;
+}

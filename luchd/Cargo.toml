@@ -51,7 +51,17 @@ rqrr = "0.10"
 # A direct connection (direct/): the TV's Bluetooth LE channel (L2CAP sockets only, no D-Bus of its own), and the
 # NetworkManager calls' arguments.
 bluer = { version = "0.17", default-features = false, features = ["l2cap"] }
-serde = "1"
+serde = { version = "1", features = ["derive"] }
+# The car output (car/, docs/car.md): the phone's side of the protocol head units speak, from linauto
+# (third_party/linauto), and the messages of its wireless start.
+linauto-protocol = { path = "../third_party/linauto/linauto-protocol" }
+linauto-capture = { path = "../third_party/linauto/linauto-capture" }
+linauto-ipc = { path = "../third_party/linauto/linauto-ipc" }
+prost = "0.14"
+
+[features]
+# OpenSSL (the car's TLS) built from source, for a machine without its headers.
+vendored-openssl = ["linauto-protocol/vendored-openssl"]
 
 [dev-dependencies]
 # The tests check what luchd sends (start, the browser's welcome) against protocol/schema; never in a build.

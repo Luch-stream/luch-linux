@@ -1039,6 +1039,11 @@ pub fn write(s: &Snapshot, dir: &Path) -> io::Result<Value> {
         ));
     }
 
+    // The experimental car output's records of its last connections (car/record.rs), once the person turned it on.
+    if crate::car::load().accepted {
+        entries.extend(crate::car::record::newest(3));
+    }
+
     // Redacted in this order (the stand-ins are numbered as they are met), kept for SendReport as written.
     let entries: Vec<(String, String)> =
         entries.into_iter().map(|(n, t)| (n, r.text(&t))).collect();

@@ -17,16 +17,19 @@ Build dependencies:
 ```sh
 # Ubuntu / Debian
 sudo apt install build-essential pkg-config libavformat-dev libavcodec-dev libswscale-dev libswresample-dev libavutil-dev libva-dev libdrm-dev \
-  libegl-dev libgles-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
+  libegl-dev libgles-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libssl-dev
 # Fedora
 sudo dnf install gcc pkgconf-pkg-config ffmpeg-free-devel libva-devel libdrm-devel mesa-libEGL-devel \
-  mesa-libGLES-devel gstreamer1-devel gstreamer1-plugins-base-devel
+  mesa-libGLES-devel gstreamer1-devel gstreamer1-plugins-base-devel openssl-devel
 # Arch
-sudo pacman -S base-devel ffmpeg libva libdrm mesa gstreamer gst-plugins-base
+sudo pacman -S base-devel ffmpeg libva libdrm mesa gstreamer gst-plugins-base openssl
 # ALT Linux
 sudo apt-get install libavformat-devel libavcodec-devel libswscale-devel libswresample-devel libavutil-devel libva-devel libdrm-devel libglvnd-devel \
-  gstreamer1.0-devel gst-plugins1.0-devel
+  gstreamer1.0-devel gst-plugins1.0-devel libssl-devel
 ```
+
+OpenSSL is for the car output's TLS (docs/car.md). Without its headers, `cargo build --features
+luchd/vendored-openssl` builds OpenSSL into luchd (needs perl with Time::Piece, and make), as the release does.
 
 Runtime plugins (names vary): `gst-plugins-bad` (va), `gst-plugin-pipewire`, `gst-plugins-good`
 (pulse), `gst-plugins-base` (opus).

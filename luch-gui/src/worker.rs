@@ -21,7 +21,7 @@ use crate::{
     direct::{Offers, Status},
     known::{Info, Known},
     media::{Playback, Volume},
-    messages::{Command, Event, Pick, ReceiverSettings, SenderSettings},
+    messages::{CarAsk, Command, Event, Pick, ReceiverSettings, SenderSettings},
     pairing::Step,
     receivers::{self, Receiver},
     report::{self, Written},
@@ -349,6 +349,19 @@ fn set_receiving(on: bool) -> Result<(), String> {
 }
 
 /// The web receiver's address and browsers. An older luchd has neither.
+/// The car output's state; None from a luchd without it.
+async fn car(luchd: &LuchProxy<'static>, events: &Events) {
+    let state = match crate::bus::CarProxy::builder(luchd.inner().connection())
+        .cache_properties(zbus::proxy::CacheProperties::No)
+        .build()
+        .await
+    {
+        Ok(c) => c.state().await.ok(),
+        Err(_) => None,
+    };
+    events.send(Event::Car(state));
+}
+
 async fn web(luchd: &LuchProxy<'static>, events: &Events) {
     if let (Ok(url), Ok(clients)) = (luchd.web_url().await, luchd.web_clients().await) {
         let url = Some(url).filter(|u| !u.is_empty());
@@ -609,6 +622,26 @@ async fn run(luchd: LuchProxy<'static>, command: Command, events: Events) {
             if let Ok(on) = tokio::task::spawn_blocking(receiving).await {
                 events.send(Event::Receiving(on));
             }
+        }
+        Command::LoadCar => car(&luchd, &events).await,
+        Command::Car(ask) => {
+            if let Ok(c) = crate::bus::CarProxy::builder(luchd.inner().connection())
+                .cache_properties(zbus::proxy::CacheProperties::No)
+                .build()
+                .await
+            {
+                let done = match ask {
+                    CarAsk::Enable { accept } => c.enable(accept, "").await,
+                    CarAsk::Disable => c.disable().await,
+                    CarAsk::Screen => c.show_screen().await,
+                    CarAsk::Dashboard => c.show_dashboard().await,
+                    CarAsk::Stop => c.stop().await,
+                };
+                if let Err(e) = done {
+                    events.send(Event::Error(words(e)));
+                }
+            }
+            car(&luchd, &events).await;
         }
         Command::LoadWeb => web(&luchd, &events).await,
         Command::ApproveBrowser(id, allow) => {

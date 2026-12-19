@@ -623,6 +623,20 @@ sudo), `setcap_from` (копія користувача, `~/.local/bin/luch-kms`
 `.sha256` (або дайджестом GitHub), розпаковує й запускає його `install.sh --update` у теку з працюючим luchd.
 Потім чекає, поки нічого не показується, і перезапускається. Для інших видів установки відповідає помилкою з `how`.
 
+## Виведення на машину: `dev.luch.Car1`
+
+На тому ж об'єкті, експериментальне виведення на машину ([car.md](car.md)). У старого luchd цього інтерфейсу немає.
+
+| Член | |
+|---|---|
+| `State` (властивість, s) | JSON: `enabled`, `accepted`, `wireless`, `usb`, `state` (`off`, `waiting`, `connected`), `transport`, `car`, `showing` (`dashboard`, `screen`), `driving`, `last` (підсумок останнього під'єднання), `bluetooth`, `usb_controllers`, `usb_service`, `records` |
+| `Enable(b accept_experimental, s options)` | Вмикає; першого разу `accept_experimental` має бути true. `options`: JSON або "": `wireless`, `usb`, `max_width`, `max_height`, `max_fps` |
+| `Disable()` | Вимикає |
+| `ConnectTcp(s address)` | Головний пристрій через TCP (`host:port`) |
+| `ShowScreen()`, `ShowDashboard()` | Екран комп'ютера (лише на стоянці) або екран Luch |
+| `Stop()` | Завершує під'єднання |
+| `Records() → s` | Підсумки останніх записів, масив JSON |
+
 ## Вбудовування в робочий стіл
 
 Luch у власних місцях робочих столів, усе за бажанням (README.uk.md, «Вбудовування в робочий стіл»;

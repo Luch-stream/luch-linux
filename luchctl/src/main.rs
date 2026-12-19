@@ -14,6 +14,7 @@ macro_rules! println {
     ($($t:tt)*) => { luch_proto::out(format_args!("{}\n", format_args!($($t)*))) };
 }
 
+mod car;
 mod choice;
 mod desktop;
 mod gateway;
@@ -156,7 +157,7 @@ trait Luch1 {
     fn install_update(&self) -> zbus::Result<String>;
 }
 
-const USAGE: &str = "usage: luchctl [--pick] [list | levels | refresh | find [auto|all|mdns,scan,ble,sound,qr,direct,miracast] | add <link|host[:port]> | connect [r] | disconnect [r] | mirror [r] [fast|monitor[:NAME]|window[:XID]|virtual] [--way airplay|cast|...] | screens | stop [r] | stats [r] | watch | id
+const USAGE: &str = "usage: luchctl [--pick] [car [on|off|connect HOST:PORT|screen|dashboard|stop|records] | list | levels | refresh | find [auto|all|mdns,scan,ble,sound,qr,direct,miracast] | add <link|host[:port]> | connect [r] | disconnect [r] | mirror [r] [fast|monitor[:NAME]|window[:XID]|virtual] [--way airplay|cast|...] | screens | stop [r] | stats [r] | watch | id
                 | direct [r] | direct off
                 | info [r] | audio [r] auto|on|off|sync | audio format [auto|opus|pcm [r]|default <r>] | mode [auto|latency|balance|quality [r]] | known forget <r> | reports | report <n> [open|dismiss] | reports auto [on|off]
                 | report [--keep-names] [--send] [--join <report id>] [--file <path>]... [what happened] | reports tv
@@ -2175,6 +2176,16 @@ async fn main() {
         if let Err(msg) = luch_latency::cli::analyze(&args[2..]) {
             eprintln!("luchctl: {msg}");
             std::process::exit(1);
+        }
+        return;
+    }
+    if args.first().is_some_and(|a| a == "car") {
+        match car::run(&args[1..]).await {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("luchctl: {e}");
+                std::process::exit(1);
+            }
         }
         return;
     }

@@ -1,0 +1,12 @@
+[package]
+name = "linauto-ipc"
+description = "Messages between the linauto session, its car compositor and its USB gadget service"
+# From https://github.com/masterxq/linauto (0.6.0, commit 9719fbe), GPL-3.0-or-later: see ../README.md.
+version = "0.6.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+rust-version = "1.85"
+publish = false
+
+[dependencies]
+libc = "0.2"

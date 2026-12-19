@@ -140,6 +140,9 @@ pub enum Command {
     SendReport(u64, String),
     /// This computer as a receiver: luch-recv's user service.
     LoadReceiving,
+    /// The car output's state (dev.luch.Car1).
+    LoadCar,
+    Car(CarAsk),
     SetReceiving(bool),
     LoadWeb,
     ApproveBrowser(String, bool),
@@ -236,6 +239,8 @@ pub enum Event {
     OpenReport(String, String),
     /// Whether this computer receives; `None` where luch-recv is not installed.
     Receiving(Option<bool>),
+    /// The car output's state as luchd says it (JSON); None: this luchd has none.
+    Car(Option<String>),
     /// The web receiver's address (`None` without a network) and its browsers.
     Web(Option<String>, Vec<Browser>),
     DirectOffers(Offers),
@@ -252,4 +257,17 @@ pub enum Event {
     Learnt(String, Result<(), String>),
     /// A receiver's volume, `None` while it has not said.
     Volume(String, Option<Volume>),
+}
+
+/// What the window asks of the car output.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CarAsk {
+    /// On; `accept`: the person accepted the warning just now.
+    Enable {
+        accept: bool,
+    },
+    Disable,
+    Screen,
+    Dashboard,
+    Stop,
 }

@@ -286,7 +286,9 @@ jobs:
           key: ${{ matrix.arch }}-ubuntu-22.04
 
       - name: Build
-        run: cargo build --release --locked
+        # OpenSSL inside luchd (the car output's TLS, docs/car.md): no libssl of a particular version asked of the
+        # systems the release runs on.
+        run: cargo build --release --locked --features luchd/vendored-openssl
 
       - name: The release asks for no glibc newer than Ubuntu 22.04's
         run: |

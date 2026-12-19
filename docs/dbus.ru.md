@@ -622,6 +622,20 @@ sudo), `setcap_from` (копия пользователя, `~/.local/bin/luch-km
 `.sha256` (или дайджестом GitHub), распаковывает и запускает его `install.sh --update` в папку работающего luchd.
 Потом ждёт, пока ничего не показывается, и перезапускается. Для остальных видов установки отвечает ошибкой с `how`.
 
+## Вывод на машину: `dev.luch.Car1`
+
+На том же объекте, экспериментальный вывод на машину ([car.md](car.md)). У старого luchd этого интерфейса нет.
+
+| Член | |
+|---|---|
+| `State` (свойство, s) | JSON: `enabled`, `accepted`, `wireless`, `usb`, `state` (`off`, `waiting`, `connected`), `transport`, `car`, `showing` (`dashboard`, `screen`), `driving`, `last` (итог последнего подключения), `bluetooth`, `usb_controllers`, `usb_service`, `records` |
+| `Enable(b accept_experimental, s options)` | Включает; в первый раз `accept_experimental` должен быть true. `options`: JSON или "": `wireless`, `usb`, `max_width`, `max_height`, `max_fps` |
+| `Disable()` | Выключает |
+| `ConnectTcp(s address)` | Головное устройство по TCP (`host:port`) |
+| `ShowScreen()`, `ShowDashboard()` | Экран компьютера (только на стоянке) или экран Луча |
+| `Stop()` | Завершает подключение |
+| `Records() → s` | Итоги последних записей, массив JSON |
+
 ## Встраивание в рабочий стол
 
 Луч в собственных местах рабочих столов, всё по желанию (README.ru.md, «Встраивание в рабочий стол»;
