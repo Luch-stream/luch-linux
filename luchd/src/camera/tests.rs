@@ -54,10 +54,26 @@ impl Picture for Shown {
 struct Remembers {
     units: Arc<Mutex<Vec<Vec<u8>>>>,
     fake: Arc<Fake>,
+    /// Each unit comes out as a picture of this size, of one colour (BT.601 red: Y 81, U 90, V 240).
+    out: Arc<dyn Picture>,
+    size: (u32, u32),
+}
+
+/// A picture of one colour, I420.
+pub(super) fn i420(width: u32, height: u32, (y, u, v): (u8, u8, u8)) -> Vec<u8> {
+    let (w, h) = (width as usize, height as usize);
+    let c = w.div_ceil(2) * h.div_ceil(2);
+    let mut f = vec![y; w * h];
+    f.extend(std::iter::repeat_n(u, c));
+    f.extend(std::iter::repeat_n(v, c));
+    f
 }
 
 impl VideoDecode for Remembers {
     fn push(&mut self, au: &[u8]) -> bool {
+        // The picture first: a test that sees the unit sees its picture too.
+        self.out
+            .frame(i420(self.size.0, self.size.1, (81, 90, 240)));
         locked(&self.units).push(au.to_vec());
         true
     }
@@ -118,12 +134,14 @@ impl Backend for FakeBackend {
         width: u32,
         height: u32,
         rotation: u32,
-        _out: Arc<dyn Picture>,
+        out: Arc<dyn Picture>,
     ) -> Result<Box<dyn VideoDecode>, String> {
         locked(&self.0.decoders).push((codec.to_string(), width, height, rotation));
         Ok(Box::new(Remembers {
             units: self.0.units.clone(),
             fake: self.0.clone(),
+            out,
+            size: (width, height),
         }))
     }
 }
@@ -849,4 +867,73 @@ async fn what_is_enabled_is_kept_and_the_options_are_checked() {
     assert_eq!(rig.manager.phones().await, json!([]));
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "{}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_preview_is_the_newest_picture_small_and_made_only_while_somebody_looks() {
+    let mut rig = Rig::new();
+    rig.manager.enable(PHONE, &json!({})).await.unwrap();
+    rig.manager.start(PHONE).await.unwrap();
+    let start = rig.hears().await;
+    rig.says(&example("camera_state/on"));
+    rig.becomes("on", None).await;
+    assert_eq!(rig.hears().await, json!({"t": "keyframe"}));
+    let mut media = Media::of(&start);
+    media.video(&[1, 2, 3], true, 1_000_000);
+    until("the frame reaches the decoder", || {
+        locked(&rig.fake.units).len() == 1
+    })
+    .await;
+    // Nobody looked when it came: nothing was kept.
+    assert_eq!(rig.manager.preview(PHONE).await.unwrap(), None);
+    // Looked at now: the next picture is kept, 480 wide at the node's shape, red.
+    media.video(&[4, 5, 6], false, 1_033_000);
+    until("the next one too", || locked(&rig.fake.units).len() == 2).await;
+    let shot = rig
+        .manager
+        .preview(PHONE)
+        .await
+        .unwrap()
+        .expect("a preview");
+    assert_eq!((shot.width, shot.height, shot.seq), (480, 270, 1));
+    assert_eq!(shot.rgba.len(), 480 * 270 * 4);
+    let px = &shot.rgba[..4];
+    assert!(
+        px[0] > 240 && px[1] < 10 && px[2] < 10 && px[3] == 255,
+        "red: {px:?}"
+    );
+    media.video(&[7, 8, 9], false, 1_066_000);
+    until("a third", || locked(&rig.fake.units).len() == 3).await;
+    assert_eq!(rig.manager.preview(PHONE).await.unwrap().unwrap().seq, 2);
+    // Its microphone alone has no picture to look at; a phone not enabled is said so.
+    rig.manager
+        .enable(PHONE, &json!({"video": false}))
+        .await
+        .unwrap();
+    assert!(rig
+        .manager
+        .preview(PHONE)
+        .await
+        .unwrap_err()
+        .contains("microphone"));
+    assert!(rig
+        .manager
+        .preview("nobody")
+        .await
+        .unwrap_err()
+        .contains("not enabled"));
+}
+
+#[test]
+fn small_rgba_keeps_the_shape_and_the_colours() {
+    // White, black, and 640x360 made 480x270; a picture smaller than the most stays its size.
+    let (w, h, px) = small_rgba(&i420(640, 360, (235, 128, 128)), 640, 360, 480).unwrap();
+    assert_eq!((w, h), (480, 270));
+    assert!(px.chunks(4).all(|p| p == [255, 255, 255, 255]));
+    let (w, h, px) = small_rgba(&i420(320, 240, (16, 128, 128)), 320, 240, 480).unwrap();
+    assert_eq!((w, h), (320, 240));
+    assert!(px.chunks(4).all(|p| p == [0, 0, 0, 255]));
+    // An odd size has its chroma rounded up; a buffer of another size is no picture.
+    assert!(small_rgba(&i420(161, 121, (128, 128, 128)), 161, 121, 480).is_some());
+    assert_eq!(small_rgba(&[0; 10], 640, 360, 480), None);
 }

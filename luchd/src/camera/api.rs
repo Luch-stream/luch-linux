@@ -71,6 +71,21 @@ impl Api {
             .map_err(fdo::Error::Failed)
     }
 
+    /// The camera's newest picture, small, for a settings window: (width, height, RGBA rows top first, its number).
+    /// (0, 0, [], 0) while there is none (the camera is off, or no picture came since the first call). Pictures are
+    /// made small only for a few seconds after each call: call it as often as the window repaints (10 a second).
+    async fn preview(&self, id: String) -> fdo::Result<(u32, u32, Vec<u8>, u64)> {
+        match self
+            .manager
+            .preview(&id)
+            .await
+            .map_err(fdo::Error::Failed)?
+        {
+            Some(s) => Ok((s.width, s.height, s.rgba, s.seq)),
+            None => Ok((0, 0, Vec::new(), 0)),
+        }
+    }
+
     /// The phone's state as JSON: {"state": "off" | "connecting" | "asking" | "on", ...}.
     async fn state(&self, id: String) -> fdo::Result<String> {
         self.manager

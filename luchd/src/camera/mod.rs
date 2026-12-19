@@ -52,6 +52,123 @@ impl Picture for pw::Node {
     }
 }
 
+/// The widest picture `Preview` gives: enough to see the framing and the light, small enough for D-Bus ten times a
+/// second.
+pub const PREVIEW_WIDTH: u32 = 480;
+/// How long a preview is made after the last `Preview`: nothing is converted while nobody looks.
+const PREVIEW_LOOKED: Duration = Duration::from_secs(3);
+/// A picture older than this is no preview of the camera now.
+const PREVIEW_FRESH: Duration = Duration::from_secs(2);
+
+/// A small copy of a camera's newest picture, RGBA, for a settings window to show (`Preview`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Shot {
+    pub width: u32,
+    pub height: u32,
+    /// `width` * `height` * 4 bytes, rows top first.
+    pub rgba: Vec<u8>,
+    /// Counts the pictures taken for previews: a window repaints only on a new one.
+    pub seq: u64,
+}
+
+/// The newest picture of a camera's node, made small while somebody looks at it.
+pub struct Peek {
+    width: u32,
+    height: u32,
+    looked: Mutex<Option<std::time::Instant>>,
+    last: Mutex<Option<(Shot, std::time::Instant)>>,
+}
+
+impl Peek {
+    pub fn new(width: u32, height: u32) -> Peek {
+        Peek {
+            width,
+            height,
+            looked: Mutex::new(None),
+            last: Mutex::new(None),
+        }
+    }
+
+    fn wanted(&self) -> bool {
+        locked(&self.looked).is_some_and(|t| t.elapsed() < PREVIEW_LOOKED)
+    }
+
+    /// A node's picture (I420 at the node's size): kept small when somebody looked lately.
+    pub fn offer(&self, i420: &[u8]) {
+        if !self.wanted() {
+            return;
+        }
+        let Some((w, h, rgba)) = small_rgba(i420, self.width, self.height, PREVIEW_WIDTH) else {
+            return;
+        };
+        let mut last = locked(&self.last);
+        let seq = last.as_ref().map_or(1, |(s, _)| s.seq + 1);
+        *last = Some((
+            Shot {
+                width: w,
+                height: h,
+                rgba,
+                seq,
+            },
+            std::time::Instant::now(),
+        ));
+    }
+
+    /// The newest picture if it is fresh; from now on pictures are kept for a while.
+    pub fn look(&self) -> Option<Shot> {
+        *locked(&self.looked) = Some(std::time::Instant::now());
+        locked(&self.last)
+            .as_ref()
+            .filter(|(_, at)| at.elapsed() < PREVIEW_FRESH)
+            .map(|(s, _)| s.clone())
+    }
+}
+
+/// I420 of `width` x `height` made at most `most` wide, RGBA (BT.601, limited range, as the decoder gives it): each
+/// pixel the nearest one, enough for a preview. None for a buffer of another size.
+pub fn small_rgba(i420: &[u8], width: u32, height: u32, most: u32) -> Option<(u32, u32, Vec<u8>)> {
+    let (w, h) = (width as usize, height as usize);
+    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+    if w == 0 || h == 0 || i420.len() < w * h + 2 * cw * ch {
+        return None;
+    }
+    let (y, rest) = i420.split_at(w * h);
+    let (u, v) = rest.split_at(cw * ch);
+    let ow = width.min(most).max(1) as usize;
+    let oh = ((h * ow) / w).max(1);
+    let mut out = Vec::with_capacity(ow * oh * 4);
+    for oy in 0..oh {
+        let sy = oy * h / oh;
+        for ox in 0..ow {
+            let sx = ox * w / ow;
+            let yy = (y[sy * w + sx] as i32 - 16) * 298;
+            let uu = u[(sy / 2) * cw + sx / 2] as i32 - 128;
+            let vv = v[(sy / 2) * cw + sx / 2] as i32 - 128;
+            let c = |x: i32| ((x + 128) >> 8).clamp(0, 255) as u8;
+            out.extend_from_slice(&[
+                c(yy + 409 * vv),
+                c(yy - 100 * uu - 208 * vv),
+                c(yy + 516 * uu),
+                255,
+            ]);
+        }
+    }
+    Some((ow as u32, oh as u32, out))
+}
+
+/// A camera's pictures to its node, and a small copy of them to its preview.
+struct Tee {
+    node: Arc<dyn Picture>,
+    peek: Arc<Peek>,
+}
+
+impl Picture for Tee {
+    fn frame(&self, i420: Vec<u8>) {
+        self.peek.offer(&i420);
+        self.node.frame(i420)
+    }
+}
+
 /// A camera stream's decoder.
 pub trait VideoDecode: Send {
     /// One access unit; false when the decoder has failed and wants a key frame, or a new start.
@@ -987,6 +1104,8 @@ struct Device {
     state: Arc<Mutex<Value>>,
     counters: Arc<Counters>,
     nodes: (Option<String>, Option<String>),
+    /// The camera's preview; none without a camera's node.
+    peek: Option<Arc<Peek>>,
 }
 
 /// The phones enabled here and their nodes.
@@ -1097,15 +1216,21 @@ impl Manager {
             name: format!("luch.{kind}.{part}"),
             description: format!("{name} (Luch)"),
         };
-        let picture = match opts.video {
-            true => Some(self.backend.camera(
-                &named("camera"),
-                opts.width,
-                opts.height,
-                opts.fps,
-                used(true),
-            )?),
-            false => None,
+        let peek = opts
+            .video
+            .then(|| Arc::new(Peek::new(opts.width, opts.height)));
+        let picture = match &peek {
+            Some(peek) => Some(Arc::new(Tee {
+                node: self.backend.camera(
+                    &named("camera"),
+                    opts.width,
+                    opts.height,
+                    opts.fps,
+                    used(true),
+                )?,
+                peek: peek.clone(),
+            }) as Arc<dyn Picture>),
+            None => None,
         };
         let microphone = match opts.audio {
             true => Some(self.backend.microphone(
@@ -1160,6 +1285,7 @@ impl Manager {
             asks,
             state,
             counters,
+            peek,
         })
     }
 
@@ -1337,6 +1463,21 @@ impl Manager {
             .get(id)
             .map(Self::state_of)
             .ok_or_else(|| format!("{id} is not enabled"))
+    }
+
+    /// The camera's newest picture, small (`PREVIEW_WIDTH` wide at most), while it is on: None until a picture
+    /// came after the first look, and while the camera is off. Pictures are kept for a preview only for a while
+    /// after each call.
+    pub async fn preview(&self, id: &str) -> Result<Option<Shot>, String> {
+        let devices = self.devices.lock().await;
+        let dev = devices
+            .get(id)
+            .ok_or_else(|| format!("{id} is not enabled"))?;
+        let peek = dev
+            .peek
+            .as_ref()
+            .ok_or_else(|| format!("{id}: only its microphone is enabled, no camera to look at"))?;
+        Ok(peek.look())
     }
 
     /// Every phone that offers a camera or is enabled, by name.
