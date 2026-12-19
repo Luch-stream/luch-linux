@@ -1168,6 +1168,11 @@ struct LocalMute {
 impl LocalMute {
     fn new() -> Option<Self> {
         let prev = pactl(&["get-default-sink"])?;
+        // The default output is a receiver of its own (speakers.rs): its programs stay on it, and the show records
+        // what it plays.
+        if prev.starts_with(crate::speakers::PREFIX) {
+            return None;
+        }
         let module = pactl(&[
             "load-module",
             "module-null-sink",
@@ -3117,6 +3122,13 @@ pub fn sound_capture() -> String {
     }
 }
 
+/// The capture of one receiver's own sink (speakers.rs), the same way `sound_capture` records the default one.
+pub fn sound_capture_of(sink: &str) -> String {
+    let pipewire = std::env::var("LUCH_AUDIO_CAPTURE").as_deref() == Ok("pipewire")
+        && gst::ElementFactory::find("pipewiresrc").is_some();
+    crate::speakers::capture_of(sink, pipewire, AUDIO_FRAME_MS)
+}
+
 /// What the capture lacks on this computer, in words, before the person is asked to pick a screen: None when every
 /// element is there. `video`: the portal's (or niri's) picture goes through vapostproc; else only the sound.
 /// `opus`: the sound is encoded (not raw PCM).
@@ -3387,6 +3399,9 @@ struct SoundIn {
     tone: Option<Tone>,
     /// The show is its sound alone: no picture anywhere (not luch-kms's either), so a sound that cannot start ends it.
     alone: bool,
+    /// A receiver that is this computer's sound output (speakers.rs): its own sink's monitor is recorded, not the
+    /// default one's.
+    from: Option<&'static str>,
 }
 
 /// Video from the portal's PipeWire stream or the X server (`video_in`) plus audio, or audio only when luch-kms does
@@ -3405,7 +3420,9 @@ fn pipeline(
     steady: bool,
     pic: Picture,
 ) -> Result<gst::Pipeline, String> {
-    let SoundIn { pcm, tone, .. } = sound;
+    let SoundIn {
+        pcm, tone, from, ..
+    } = sound;
     let on_gpu = pic.encoding == Encoding::Va;
     // The CPU takes the frames in memory only.
     let in_memory = in_memory || !on_gpu;
@@ -3504,7 +3521,10 @@ fn pipeline(
     let capture = named_first(
         &match tone {
             Some(t) => t.source(),
-            None => sound_capture(),
+            None => match from {
+                Some(sink) => sound_capture_of(sink),
+                None => sound_capture(),
+            },
         },
         SOUND_ELEMENT,
     );
@@ -5506,7 +5526,11 @@ pub async fn run(
 ) -> Result<&'static str, End> {
     let awake = ScreenAwake::start().await;
     let screen_state = ScreenWatch::start(&awake);
-    let _mute = MuteSession::start(t.group.is_some());
+    // A receiver that is a sound output here (speakers.rs) records its own sink: the default output stays as it is.
+    let from = crate::speakers::capture_sink(&t.id);
+    let _mute = from
+        .is_none()
+        .then(|| MuteSession::start(t.group.is_some()));
     let size = t.size;
     let virtual_source = t.source == SourceType::VIRTUAL && !t.niri_virtual;
     let test_show = test_show(&t.name);
@@ -5921,6 +5945,7 @@ pub async fn run(
                     pcm,
                     tone,
                     alone: t.audio_only,
+                    from,
                 };
                 let captured = capture_with(
                     (source.clone(), size, virtual_source, grouped, sound),
@@ -6275,6 +6300,7 @@ pub async fn run(
                         pcm,
                         tone,
                         alone: t.audio_only,
+                        from,
                     },
                 ),
                 pic,
@@ -7647,6 +7673,7 @@ mod tests {
                     pcm,
                     tone: Some(tone),
                     alone: false,
+                    from: None,
                 },
                 false,
                 Picture {

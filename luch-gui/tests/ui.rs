@@ -61,6 +61,7 @@ fn model() -> Model {
             local_in_step: Some(true),
             watch_device: false,
             update_check: true,
+            speakers: None,
         }),
         Event::Update(Update::parse(r#"{"current":"0.5.2","latest":"0.5.2"}"#)),
     ] {
@@ -1291,6 +1292,7 @@ fn this_computer_plays_in_step_when_its_sound_is_on() {
             local_in_step: Some(true),
             watch_device: false,
             update_check: true,
+            speakers: None,
         }),
         Instant::now(),
     );

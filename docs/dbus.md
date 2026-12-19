@@ -1044,6 +1044,14 @@ start (`~/.config/luch/restore-banners`). Saved in `~/.config/luch/quiet`.
 only when asked (`Find("miracast")`, `Find("all")`, `Mirror` on a row not heard lately). Applies at once (a burst
 running stops). Saved in `~/.config/luch/miracast-search`.
 
+### `Speakers` (`b`, read/write, default `false`), `SpeakerSinks() → s`
+
+"TVs and speakers as sound outputs": every receiver that plays this computer's sound alone (Luch, Cast, AirPlay,
+DLNA; not Miracast) is a null sink of the sound server named after it; a program playing into one starts a show of
+sound only that records that sink alone, stopped 15 s after it goes quiet; its volume moves the receiver's by steps.
+`SpeakerSinks` lists them: `[{"id", "name", "sink", "made", "playing", "show"}]`. Saved in `~/.config/luch/speakers`.
+All of it in [speakers.md](speakers.md).
+
 ### `WatchDevice` (`b`, read/write, default `false`)
 
 "Watch the TV's heat": a mirroring start asks the receiver for its heat badge over the picture

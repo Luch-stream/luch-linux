@@ -101,6 +101,9 @@ impl Model {
         if new.update_check != old.update_check {
             commands.push(Command::SetUpdateCheck(new.update_check));
         }
+        if let Some(on) = new.speakers.filter(|_| new.speakers != old.speakers) {
+            commands.push(Command::SetSpeakers(on));
+        }
         commands
     }
 }
@@ -117,6 +120,7 @@ mod tests {
         local_in_step: Some(true),
         watch_device: false,
         update_check: true,
+        speakers: Some(false),
     };
 
     #[test]
@@ -144,6 +148,19 @@ mod tests {
             ..off
         };
         assert_eq!(m.set_sender(apart), [Command::SetLocalInStep(false)]);
+        let outputs = SenderSettings {
+            speakers: Some(true),
+            ..apart
+        };
+        assert_eq!(m.set_sender(outputs), [Command::SetSpeakers(true)]);
+        // A luchd without the setting is not asked to change it.
+        let mut old = Model::default();
+        let none = SenderSettings {
+            speakers: None,
+            ..ON
+        };
+        old.apply(Event::Sender(none), Instant::now());
+        assert_eq!(old.set_sender(none), []);
     }
 
     #[test]

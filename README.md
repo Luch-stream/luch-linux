@@ -154,7 +154,7 @@ The line above works on a Deck too, without the panel ([docs/install.md](docs/in
 - [How it works](docs/how-it-works.md): the parts, the pipeline, the numbers
 - [Requirements, building, packaging](docs/building.md)
 - [Troubleshooting](docs/troubleshooting.md)
-- More: [D-Bus API](docs/dbus.md) · [AirPlay](docs/airplay.md) · [Miracast](docs/miracast.md) · [Wi-Fi Direct](docs/wifi-direct.md) · [Other TVs](docs/other-tvs.md) · [Sound](docs/audio.md) · [A phone as a webcam](docs/camera.md) · [Input](docs/input.md) · [Presenting](docs/presenting.md) · [Network](docs/network.md) · [Crash reports](docs/crash-reports.md) · [Latency lab](docs/latency-lab.md) · [Browser extension](browser-extension/README.md) · [luch-recv](luch-recv/README.md)
+- More: [D-Bus API](docs/dbus.md) · [AirPlay](docs/airplay.md) · [Miracast](docs/miracast.md) · [Wi-Fi Direct](docs/wifi-direct.md) · [Other TVs](docs/other-tvs.md) · [Sound](docs/audio.md) · [TVs as sound outputs](docs/speakers.md) · [A phone as a webcam](docs/camera.md) · [A car's screen (experimental)](docs/car.md) · [Input](docs/input.md) · [Presenting](docs/presenting.md) · [Network](docs/network.md) · [Crash reports](docs/crash-reports.md) · [Latency lab](docs/latency-lab.md) · [Browser extension](browser-extension/README.md) · [luch-recv](luch-recv/README.md)
 - [Русская версия](README.ru.md) · [Українська версія](README.uk.md)
 - The docs portal for every platform: **[luch-stream.github.io](https://luch-stream.github.io/)**
 
