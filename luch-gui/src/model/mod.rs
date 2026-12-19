@@ -1,6 +1,7 @@
 //! Everything the window knows, changed only by what the person does and by what luchd says. Plain data and plain
 //! functions: no D-Bus and no drawing, so all of it is tested directly.
 
+mod camera;
 mod cast;
 mod group;
 mod manage;
@@ -24,6 +25,7 @@ use crate::{
     update::Update,
     web::Browser,
 };
+pub use camera::Cameras;
 pub use cast::Casting;
 pub use group::{Choice, GroupError, Refusal, Role};
 pub use pairing::{After, Pairing, EXPIRED};
@@ -116,6 +118,8 @@ pub struct Model {
     removing: HashSet<String>,
     /// The names of members that left their group by themselves while the others play on, until read.
     pub left: Vec<String>,
+    /// Phones' cameras and their pictures.
+    pub cameras: Cameras,
 }
 
 impl Model {
@@ -232,6 +236,9 @@ impl Model {
                 self.moving.remove(&from);
             }
             Event::StopFailed(id, why) => self.stop_failed(&id, why),
+            Event::Cameras(phones) => self.cameras_listed(phones),
+            Event::CameraDone(id, answer) => self.camera_done(&id, answer),
+            Event::Preview(id, shot) => self.previewed(id, shot),
         }
         Vec::new()
     }

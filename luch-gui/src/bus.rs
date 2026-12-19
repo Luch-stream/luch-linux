@@ -139,3 +139,28 @@ pub trait Luch {
     #[zbus(signal)]
     fn open_report(&self, report: &str, name: &str) -> zbus::Result<()>;
 }
+
+/// Phones' cameras and microphones (docs/dbus.md, `dev.luch.Camera1`): on luchd's object too. An older luchd has no
+/// such interface: its calls fail, and the window shows no camera.
+#[zbus::proxy(
+    interface = "dev.luch.Camera1",
+    default_service = "dev.luch.Luch1",
+    default_path = "/dev/luch/Luch1",
+    gen_blocking = false
+)]
+pub trait Camera {
+    #[zbus(property)]
+    fn available(&self) -> zbus::Result<bool>;
+    #[zbus(property)]
+    fn phones(&self) -> zbus::Result<String>;
+    fn enable(&self, id: &str, options: &str) -> zbus::Result<String>;
+    fn disable(&self, id: &str) -> zbus::Result<()>;
+    fn start(&self, id: &str) -> zbus::Result<()>;
+    fn stop(&self, id: &str) -> zbus::Result<()>;
+    fn change(&self, id: &str, change: &str) -> zbus::Result<()>;
+    fn state(&self, id: &str) -> zbus::Result<String>;
+    /// (width, height, RGBA, its number); (0, 0, [], 0) while there is no picture.
+    fn preview(&self, id: &str) -> zbus::Result<(u32, u32, Vec<u8>, u64)>;
+    #[zbus(signal)]
+    fn state_changed(&self, id: &str, state: &str) -> zbus::Result<()>;
+}

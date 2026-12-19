@@ -172,6 +172,18 @@ pub enum Command {
     LoadVolume(String),
     /// A word of `SetVolume`: "0".."100", "mute", "unmute".
     SetVolume(String, String),
+    /// Phones' cameras (`Phones` of `dev.luch.Camera1`).
+    LoadCameras,
+    /// Makes a phone's nodes, or makes them anew: `Enable`'s options as JSON.
+    EnableCamera(String, String),
+    DisableCamera(String),
+    /// On now, whether a program uses it or not (`Start`), or off now (`Stop`).
+    StartCamera(String),
+    StopCamera(String),
+    /// `Change`'s JSON: the lens, the torch, the zoom, or the size and the rate.
+    ChangeCamera(String, String),
+    /// The camera's newest picture, small.
+    PreviewCamera(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -252,4 +264,10 @@ pub enum Event {
     Learnt(String, Result<(), String>),
     /// A receiver's volume, `None` while it has not said.
     Volume(String, Option<Volume>),
+    /// Phones' cameras; `None` from a luchd without them.
+    Cameras(Option<Vec<crate::camera::Phone>>),
+    /// A camera call has answered (its phone), with luchd's words when it failed.
+    CameraDone(String, Result<(), String>),
+    /// A camera's newest picture; `None` while there is none.
+    Preview(String, Option<crate::camera::Shot>),
 }

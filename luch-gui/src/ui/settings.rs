@@ -18,6 +18,7 @@ impl Draw<'_> {
         self.sender(ui);
         self.quiet(ui);
         self.receive_here(ui);
+        self.camera_settings_entry(ui);
         self.desktop(ui);
         self.web_settings(ui);
         self.version(ui);
@@ -369,6 +370,29 @@ impl Draw<'_> {
             // What a person does when luchd cannot update itself, in luchd's words.
             if update.available && !update.can_install && !update.how.is_empty() {
                 ui.label(RichText::new(&update.how).small());
+            }
+        });
+    }
+}
+
+impl Draw<'_> {
+    /// Phones' cameras from the settings too, with a word on what they are: also before any phone offered one.
+    fn camera_settings_entry(&mut self, ui: &mut Ui) {
+        if self.model.cameras.phones.is_none() {
+            return;
+        }
+        let p = self.p;
+        widgets::card(ui, &p, false, |ui| {
+            ui.label(RichText::new(self.texts.t("camera-title")).family(bold()));
+            ui.label(
+                RichText::new(self.texts.t("camera-about"))
+                    .small()
+                    .color(self.p.muted),
+            );
+            let said = self.texts.t("camera-open");
+            let text = format!("{}  {said}", icon::CAMERA);
+            if widgets::words(widgets::wide(ui, &text), &said).clicked() {
+                self.open_cameras();
             }
         });
     }

@@ -36,6 +36,9 @@ struct State {
     local_in_step: bool,
     /// What the window said of itself as a picker (`Picker`), apart from the calls the tests compare.
     picker: Vec<bool>,
+    /// The phone's camera is on (`dev.luch.Camera1`), and what was asked of it.
+    camera_on: bool,
+    camera_calls: Vec<String>,
 }
 
 type Shared = Arc<Mutex<State>>;
@@ -383,6 +386,8 @@ impl Rig {
             .unwrap()
             .p2p()
             .serve_at(PATH, FakeLuchd(fake.clone()))
+            .unwrap()
+            .serve_at(PATH, FakeCamera(fake.clone()))
             .unwrap()
             .build();
         let client = zbus::connection::Builder::unix_stream(b).p2p().build();
@@ -1057,4 +1062,92 @@ async fn plays_a_group_and_changes_it() {
     );
     assert_eq!(calls[5..], ["StopMirror den"]);
     assert!(!rig.fake.lock().unwrap().local_in_step);
+}
+
+/// The phones' cameras of the fake luchd: one phone, enabled, its camera off or on.
+struct FakeCamera(Shared);
+
+#[zbus::interface(name = "dev.luch.Camera1")]
+impl FakeCamera {
+    #[zbus(property)]
+    fn phones(&self) -> String {
+        let state = if self.0.lock().unwrap().camera_on {
+            r#"{"state":"on","video":{"width":1280,"height":720,"fps":30,"lens":"0","facing":"back"}}"#
+        } else {
+            r#"{"state":"off","reason":"idle"}"#
+        };
+        format!(
+            r#"[{{"id":"p","name":"Pixel","connected":true,"enabled":true,
+                "camera":{{"lenses":[{{"id":"0","facing":"back","fps":[30]}}],"video":["video/avc"],"audio":["audio/pcm"]}},
+                "options":{{"video":true,"audio":true,"width":1280,"height":720,"fps":30}},"state":{state}}}]"#
+        )
+    }
+
+    fn start(&self, id: &str) {
+        let mut s = self.0.lock().unwrap();
+        s.camera_on = true;
+        s.camera_calls.push(format!("Start {id}"));
+    }
+
+    fn change(&self, id: &str, change: &str) -> fdo::Result<()> {
+        self.0
+            .lock()
+            .unwrap()
+            .camera_calls
+            .push(format!("Change {id} {change}"));
+        Err(fdo::Error::Failed("the torch is not on this lens".into()))
+    }
+
+    fn preview(&self, _id: &str) -> (u32, u32, Vec<u8>, u64) {
+        if self.0.lock().unwrap().camera_on {
+            (2, 1, vec![9; 8], 7)
+        } else {
+            (0, 0, Vec::new(), 0)
+        }
+    }
+
+    #[zbus(signal)]
+    async fn state_changed(e: &SignalEmitter<'_>, id: &str, state: &str) -> zbus::Result<()>;
+}
+
+#[tokio::test]
+async fn a_phones_camera_is_listed_started_and_looked_at() {
+    let mut rig = Rig::new().await;
+    rig.until("the phone listed", |m, _| {
+        m.camera("p")
+            .is_some_and(|p| p.options.is_some() && !p.showing())
+    })
+    .await;
+    let start = rig.model.camera_start("p");
+    rig.send(start);
+    rig.until("started, and listed on", |m, f| {
+        f.lock().unwrap().camera_calls == ["Start p"] && m.camera("p").is_some_and(|p| p.showing())
+    })
+    .await;
+    rig.send(vec![Command::PreviewCamera("p".into())]);
+    rig.until("its picture", |m, _| {
+        m.cameras
+            .shots
+            .get("p")
+            .is_some_and(|s| (s.width, s.height, s.seq) == (2, 1, 7))
+    })
+    .await;
+    // A refusal is told in luchd's words, and the buttons wait no longer.
+    let torch = rig.model.camera_torch("p", true);
+    rig.send(torch);
+    rig.until("the refusal", |m, _| {
+        m.error.as_deref() == Some("the torch is not on this lens") && m.cameras.busy.is_empty()
+    })
+    .await;
+    // Turned off elsewhere: StateChanged reads the list again.
+    rig.fake.lock().unwrap().camera_on = false;
+    let server = rig.server.as_ref().unwrap();
+    let e = SignalEmitter::new(server, PATH).unwrap();
+    FakeCamera::state_changed(&e, "p", r#"{"state":"off","reason":"stopped"}"#)
+        .await
+        .unwrap();
+    rig.until("off again", |m, _| {
+        m.camera("p").is_some_and(|p| !p.showing())
+    })
+    .await;
 }

@@ -16,8 +16,8 @@ use tokio::{
 use zbus::Connection;
 
 use crate::{
-    bus::{LuchProxy, NAME},
-    chooser,
+    bus::{CameraProxy, LuchProxy, NAME},
+    camera, chooser,
     direct::{Offers, Status},
     known::{Info, Known},
     media::{Playback, Volume},
@@ -164,6 +164,11 @@ pub async fn serve(
     let mut browsers = luchd.receive_web_approval().await?;
     // An older luchd has no such signal: it never comes.
     let mut integrations = luchd.receive_integrations_changed().await.ok();
+    // Nor this one, from a luchd without cameras.
+    let mut camera_states = match cameras_proxy(&luchd).await {
+        Ok(c) => c.receive_state_changed().await.ok(),
+        Err(_) => None,
+    };
     // Also changes made elsewhere, with `luchctl` or the GNOME menu.
     let mut properties = zbus::fdo::PropertiesProxy::builder(luchd.inner().connection())
         .destination(luchd.inner().destination().to_owned())?
@@ -198,7 +203,11 @@ pub async fn serve(
             Some(_) = changed.next() => {
                 tokio::spawn(list(luchd.clone(), events.clone()));
                 let (luchd, events) = (luchd.clone(), events.clone());
-                tokio::spawn(async move { known(&luchd, &events).await });
+                // A phone that connects offers its camera.
+                tokio::spawn(async move {
+                    known(&luchd, &events).await;
+                    cameras(&luchd, &events).await;
+                });
             }
             // A TV's volume or battery: they come one by one after RefreshLevels, so the list is read again once,
             // a moment after the first of them, and not for each.
@@ -225,6 +234,10 @@ pub async fn serve(
                 }
                 let (luchd, events) = (luchd.clone(), events.clone());
                 tokio::spawn(async move { desktop(&luchd, &events).await });
+            }
+            Some(_) = async { camera_states.as_mut()?.next().await }, if camera_states.is_some() => {
+                let (luchd, events) = (luchd.clone(), events.clone());
+                tokio::spawn(async move { cameras(&luchd, &events).await });
             }
             Some(_) = browsers.next() => {
                 let (luchd, events) = (luchd.clone(), events.clone());
@@ -294,6 +307,7 @@ async fn load(luchd: LuchProxy<'static>, events: Events) {
     screens(&luchd, &events).await;
     list(luchd.clone(), events.clone()).await;
     known(&luchd, &events).await;
+    cameras(&luchd, &events).await;
     web(&luchd, &events).await;
     // A direct connection may be under way from before the window opened.
     if let Ok(json) = luchd.direct_status().await {
@@ -361,6 +375,39 @@ async fn desktop(luchd: &LuchProxy<'static>, events: &Events) {
     if let Ok(json) = luchd.integrations().await {
         events.send(Event::Desktop(crate::desktop::Desktop::parse(&json)));
     }
+}
+
+/// The cameras' proxy on luchd's connection, without a cache (as `proxy`).
+async fn cameras_proxy(luchd: &LuchProxy<'static>) -> zbus::Result<CameraProxy<'static>> {
+    CameraProxy::builder(luchd.inner().connection())
+        .destination(luchd.inner().destination().to_owned())?
+        .path(luchd.inner().path().to_owned())?
+        .cache_properties(zbus::proxy::CacheProperties::No)
+        .build()
+        .await
+}
+
+/// Phones' cameras; a luchd without `dev.luch.Camera1` gives none.
+async fn cameras(luchd: &LuchProxy<'static>, events: &Events) {
+    let phones = match cameras_proxy(luchd).await {
+        Ok(c) => c.phones().await.ok().and_then(|json| camera::parse(&json)),
+        Err(_) => None,
+    };
+    events.send(Event::Cameras(phones));
+}
+
+/// One camera call, then the list again: what it changed is shown from luchd's own words.
+async fn camera_call<F, Fut>(luchd: &LuchProxy<'static>, events: &Events, id: String, call: F)
+where
+    F: FnOnce(CameraProxy<'static>) -> Fut,
+    Fut: std::future::Future<Output = zbus::Result<()>>,
+{
+    let answer = match cameras_proxy(luchd).await {
+        Ok(c) => call(c).await.map_err(words),
+        Err(e) => Err(words(e)),
+    };
+    events.send(Event::CameraDone(id, answer));
+    cameras(luchd, events).await;
 }
 
 /// The known receivers, which include those that are off. An older luchd has no `Known`.
@@ -713,6 +760,48 @@ async fn run(luchd: LuchProxy<'static>, command: Command, events: Events) {
             if let Ok(json) = luchd.media_state(&id).await {
                 events.send(Event::Media(id, Playback::parse(&json)));
             }
+        }
+        Command::LoadCameras => cameras(&luchd, &events).await,
+        Command::EnableCamera(id, options) => {
+            let i = id.clone();
+            camera_call(&luchd, &events, id, |c| async move {
+                c.enable(&i, &options).await.map(|_| ())
+            })
+            .await
+        }
+        Command::DisableCamera(id) => {
+            let i = id.clone();
+            camera_call(&luchd, &events, id, |c| async move { c.disable(&i).await }).await
+        }
+        Command::StartCamera(id) => {
+            let i = id.clone();
+            camera_call(&luchd, &events, id, |c| async move { c.start(&i).await }).await
+        }
+        Command::StopCamera(id) => {
+            let i = id.clone();
+            camera_call(&luchd, &events, id, |c| async move { c.stop(&i).await }).await
+        }
+        Command::ChangeCamera(id, change) => {
+            let i = id.clone();
+            camera_call(&luchd, &events, id, |c| async move {
+                c.change(&i, &change).await
+            })
+            .await
+        }
+        Command::PreviewCamera(id) => {
+            let shot = match cameras_proxy(&luchd).await {
+                Ok(c) => c.preview(&id).await.ok(),
+                Err(_) => None,
+            };
+            let shot = shot
+                .filter(|(w, h, rgba, _)| *w > 0 && *h > 0 && rgba.len() == (*w * *h * 4) as usize)
+                .map(|(width, height, rgba, seq)| camera::Shot {
+                    width,
+                    height,
+                    rgba,
+                    seq,
+                });
+            events.send(Event::Preview(id, shot));
         }
     }
 }
