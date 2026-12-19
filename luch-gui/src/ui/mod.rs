@@ -1,6 +1,7 @@
 //! Draws the model. Everything the person does goes into the model, whose commands are returned for the worker.
 
 mod camera;
+mod car;
 mod card;
 mod cast;
 mod details;
@@ -32,6 +33,8 @@ use crate::{
 #[derive(Default)]
 pub struct View {
     pub prefs: Prefs,
+    /// When the car output's state was last asked for (the window's clock).
+    pub car_loaded: f64,
     /// The settings page is open.
     pub settings: bool,
     /// The receivers whose cards are open.
@@ -132,6 +135,7 @@ pub fn draw(
     });
     d.drops(ui.ctx());
     d.dialogs(ui.ctx());
+    d.car_warning(ui.ctx());
     d.add_dialog(ui.ctx());
     d.join_dialog(ui.ctx());
     d.direct_dialog(ui.ctx());

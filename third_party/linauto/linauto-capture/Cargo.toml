@@ -1,0 +1,15 @@
+[package]
+name = "linauto-capture"
+description = "Recording of car connections for analysis"
+# From https://github.com/masterxq/linauto (0.6.0, commit 9719fbe), GPL-3.0-or-later: see ../README.md. The
+# command-line reader (src/bin) is left out.
+version = "0.6.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+rust-version = "1.85"
+publish = false
+
+[dependencies]
+log = "0.4"
+env_logger = "0.11"
+libc = "0.2"

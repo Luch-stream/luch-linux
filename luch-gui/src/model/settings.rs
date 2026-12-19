@@ -35,7 +35,7 @@ impl Model {
 
     /// What the settings page shows and luchd does not tell by itself: asked for each time it is opened.
     pub fn open_settings(&mut self) -> Vec<Command> {
-        let mut commands = vec![Command::LoadReceiving];
+        let mut commands = vec![Command::LoadReceiving, Command::LoadCar];
         commands.extend(self.load_desktop());
         commands
     }

@@ -1119,6 +1119,20 @@ To check the certificate fingerprint on the laptop:
 openssl x509 -in "${XDG_CONFIG_HOME:-$HOME/.config}/luch/web-cert.pem" -noout -fingerprint -sha256
 ```
 
+## The car output: `dev.luch.Car1`
+
+On the same object, the experimental car output ([car.md](car.md)). An older luchd has no such interface.
+
+| Member | |
+|---|---|
+| `State` (property, s) | JSON: `enabled`, `accepted`, `wireless`, `usb`, `state` (`off`, `waiting`, `connected`), `transport`, `car`, `showing` (`dashboard`, `screen`), `driving`, `last` (the last connection's summary), `bluetooth`, `usb_controllers`, `usb_service`, `records` |
+| `Enable(b accept_experimental, s options)` | Turns it on; `accept_experimental` must be true the first time. `options`: JSON or "": `wireless`, `usb`, `max_width`, `max_height`, `max_fps` |
+| `Disable()` | Off |
+| `ConnectTcp(s address)` | A head unit over TCP (`host:port`) |
+| `ShowScreen()`, `ShowDashboard()` | This computer's screen (parked only), or Luch's car screen |
+| `Stop()` | Ends the connection |
+| `Records() → s` | The newest records' summaries, JSON array |
+
 ## Desktop integration
 
 Luch in the desktops' own places, each optional ([desktop-integration.md](desktop-integration.md); luch-integrations): GNOME Shell's

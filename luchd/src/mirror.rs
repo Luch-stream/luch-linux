@@ -2562,7 +2562,7 @@ pub(crate) fn media_key(ready: &Value) -> Result<Option<Vec<u8>>, String> {
     }
 }
 
-async fn portal(
+pub(crate) async fn portal(
     source: SourceType,
     cancel: &tokio::sync::Notify,
 ) -> Result<

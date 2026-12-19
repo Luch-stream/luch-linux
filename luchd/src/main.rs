@@ -16,6 +16,7 @@ macro_rules! eprintln {
 mod airplay;
 mod asks;
 mod camera;
+mod car;
 mod cast;
 mod conv;
 mod desktop;
@@ -11006,6 +11007,10 @@ async fn serve() -> Result<(), Box<dyn Error>> {
             None
         }
     };
+    // The experimental car output (car/, docs/car.md): off until the person turns it on.
+    if let Err(e) = car::api::serve(&conn, sys.clone()).await {
+        eprintln!("[luchd] car output: {e}");
+    }
     // TVs asking for this screen (PROTOCOL.md 4n): only with a certificate to answer them with.
     let ask_port = match (ask_ident, config_dir()) {
         (Some(ident), Ok(dir)) => {
