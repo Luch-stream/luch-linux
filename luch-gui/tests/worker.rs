@@ -450,6 +450,7 @@ async fn learns_everything_when_luchd_appears() {
                     local_in_step: Some(true),
                     watch_device: false,
                     update_check: true,
+                    speakers: None,
                 })
             && m.update.current == "0.5.2"
     })

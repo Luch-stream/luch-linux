@@ -119,6 +119,11 @@ trait Luch1 {
     #[zbus(property)]
     fn set_watch_device(&self, on: bool) -> zbus::Result<()>;
     #[zbus(property)]
+    fn speakers(&self) -> zbus::Result<bool>;
+    #[zbus(property)]
+    fn set_speakers(&self, on: bool) -> zbus::Result<()>;
+    fn speaker_sinks(&self) -> zbus::Result<String>;
+    #[zbus(property)]
     fn local_in_step(&self) -> zbus::Result<bool>;
     #[zbus(property)]
     fn set_local_in_step(&self, on: bool) -> zbus::Result<()>;
@@ -174,7 +179,8 @@ const USAGE: &str = "usage: luchctl [--pick] [list | levels | refresh | find [au
                 | latency [on|off] [r] | latency analyze <video> [--out prefix] [--fps n] [--readout-ms ms]
                 | delay [r] <ms> | delay default <ms>
                 | group interactive|watch <r>[=role] <r>[=role]... [--source S] | group add <r>[=role]
-                | group remove <r> | offset <r>|local <ms> | in-step [on|off]]
+                | group remove <r> | offset <r>|local <ms> | in-step [on|off]
+                | speakers [on|off]]
        r = receiver id or name, optional when there is only one; mirror defaults to fast; no arguments: interactive
        --pick: for a file manager's menu, with no terminal: the desktop's dialogs ask which receiver (and the files
        for a cast or present without any), take a pairing code and show what went wrong
@@ -242,7 +248,10 @@ const USAGE: &str = "usage: luchctl [--pick] [list | levels | refresh | find [au
        AirPlay devices only plays this computer's sound (--source audio), in step with it here;
        offset: a receiver's own correction in ms (positive = later), for its output route; `local`: this computer's
        in-step: while a group plays, this computer's own sound plays as late as the receivers (on by default); its
-       screen cannot wait, it is the source";
+       screen cannot wait, it is the source
+       speakers: every TV and speaker that plays this computer's sound is a sound output of the desktop (off by
+       default); a program playing into one plays there, the show stops 15 s after it goes quiet; no argument:
+       each output, its node and what it does";
 
 const LAB_STEPS: &str =
     "latency lab on: the page opens in the browser, the TV draws its own pattern in a corner.
@@ -894,6 +903,28 @@ async fn run(args: &[String]) -> Result<(), String> {
                 find_id(&p, Some(key)).await?
             };
             p.set_offset(&id, ms).await.map_err(e)?
+        }
+        ["speakers"] => {
+            let on = p.speakers().await.map_err(e)?;
+            println!("{}", if on { "on" } else { "off" });
+            let rows: serde_json::Value =
+                serde_json::from_str(&p.speaker_sinks().await.map_err(e)?).unwrap_or_default();
+            for r in rows.as_array().into_iter().flatten() {
+                println!(
+                    "  {}  {}  {}{}",
+                    r["name"].as_str().unwrap_or("?"),
+                    r["sink"].as_str().unwrap_or("?"),
+                    r["show"].as_str().unwrap_or("?"),
+                    if r["playing"] == true {
+                        ", sound in it"
+                    } else {
+                        ""
+                    }
+                );
+            }
+        }
+        ["speakers", w] if *w == "on" || *w == "off" => {
+            p.set_speakers(*w == "on").await.map_err(e)?
         }
         ["in-step"] => {
             let on = p.local_in_step().await.map_err(e)?;

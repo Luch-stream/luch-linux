@@ -410,6 +410,8 @@ async fn sender(luchd: &LuchProxy<'static>, events: &Events) {
             local_in_step: luchd.local_in_step().await.ok(),
             watch_device: luchd.watch_device().await?,
             update_check: luchd.update_check().await?,
+            // An older luchd has no receivers as sound outputs.
+            speakers: luchd.speakers().await.ok(),
         })
     };
     match settings.await {
@@ -528,6 +530,10 @@ async fn run(luchd: LuchProxy<'static>, command: Command, events: Events) {
         }
         Command::SetWatchDevice(on) => {
             let done = luchd.set_watch_device(on).await;
+            written(&luchd, done, &events).await;
+        }
+        Command::SetSpeakers(on) => {
+            let done = luchd.set_speakers(on).await;
             written(&luchd, done, &events).await;
         }
         Command::SetUpdateCheck(on) => {

@@ -306,6 +306,17 @@ impl Draw<'_> {
                 &mut new.watch_device,
             );
             ui.separator();
+            if let Some(mut on) = new.speakers {
+                widgets::switch(
+                    ui,
+                    &self.p,
+                    &self.texts.t("speakers"),
+                    &self.texts.t("speakers-hint"),
+                    &mut on,
+                );
+                new.speakers = Some(on);
+                ui.separator();
+            }
             widgets::switch(
                 ui,
                 &self.p,

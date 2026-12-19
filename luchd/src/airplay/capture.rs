@@ -23,7 +23,7 @@ pub struct Capture {
     thread: Option<std::thread::JoinHandle<()>>,
     /// Why it stopped by itself, if it did.
     pub error: Arc<Mutex<Option<String>>>,
-    _mute: crate::mirror::MuteSession,
+    _mute: Option<crate::mirror::MuteSession>,
 }
 
 /// What GStreamer lacks for it, in words.
@@ -38,19 +38,27 @@ pub fn missing() -> Option<String> {
     ))
 }
 
-pub fn start() -> Result<(Capture, mpsc::Receiver<Chunk>), String> {
+/// `from`: the sink of a receiver that is this computer's sound output (speakers.rs), recorded instead of the default
+/// output, which is then left as it is.
+pub fn start(from: Option<&str>) -> Result<(Capture, mpsc::Receiver<Chunk>), String> {
     gst::init().map_err(|e| format!("GStreamer: {e}"))?;
     if let Some(m) = missing() {
         return Err(m);
     }
     // Silent here first (when that is the setting), so what is recorded is the null sink's monitor from the start.
-    let mute = crate::mirror::MuteSession::start(false);
-    let pipeline = gst::parse::launch(
-        "pulsesrc device=@DEFAULT_MONITOR@ do-timestamp=true buffer-time=40000 latency-time=10000 \
+    let mute = from
+        .is_none()
+        .then(|| crate::mirror::MuteSession::start(false));
+    let device = from.map_or_else(
+        || "@DEFAULT_MONITOR@".to_string(),
+        |s| format!("{s}.monitor"),
+    );
+    let pipeline = gst::parse::launch(&format!(
+        "pulsesrc device={device} do-timestamp=true buffer-time=40000 latency-time=10000 \
            ! audioconvert ! audioresample \
            ! audio/x-raw,format=S16BE,rate=44100,channels=2,layout=interleaved \
            ! appsink name=a sync=false max-buffers=400 drop=false",
-    )
+    ))
     .map_err(|e| format!("the sound capture: {e}"))?
     .downcast::<gst::Pipeline>()
     .map_err(|_| "the sound capture: not a pipeline".to_string())?;

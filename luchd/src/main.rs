@@ -47,6 +47,7 @@ mod reports;
 mod show;
 #[cfg(test)]
 mod sound_path;
+mod speakers;
 mod sync;
 mod tray;
 mod tv;
@@ -1865,6 +1866,26 @@ impl Luch {
         in_step::set(on);
         let active = !self.st.lock().await.mirrors.is_empty();
         mirror::sync_mute(active, active);
+    }
+
+    /// "TVs and speakers as sound outputs" (speakers.rs, docs/speakers.md): every receiver that plays this computer's
+    /// sound alone is a sound output of the desktop, named after it; sound played into it is played there. Off by
+    /// default; saved across restarts.
+    #[zbus(property)]
+    async fn speakers(&self) -> bool {
+        speakers::on()
+    }
+
+    #[zbus(property)]
+    async fn set_speakers(&self, on: bool) {
+        speakers::set_on(on);
+    }
+
+    /// The receivers' sound outputs as JSON: [{"id", "name", "sink" (the node's name), "made", "playing" (a program
+    /// plays into it), "show" ("idle", "starting", "playing", "other": another show runs there, "resting": it would
+    /// not start or the receiver ended it)}]. Empty while `Speakers` is off.
+    async fn speaker_sinks(&self) -> String {
+        speakers::listed().to_string()
     }
 
     /// "Search for Miracast screens while a picker is open" (Picker): on by default; saved across restarts.
@@ -7728,7 +7749,8 @@ async fn start_airplay(
         volume: None,
     };
     let session = open_airplay(st, conn, &d, sender_id, host, &o).await?;
-    let (capture, pcm) = tokio::task::spawn_blocking(airplay::capture::start)
+    let from = speakers::capture_sink(&id);
+    let (capture, pcm) = tokio::task::spawn_blocking(move || airplay::capture::start(from))
         .await
         .map_err(|e| fdo::Error::Failed(e.to_string()))?
         .map_err(fdo::Error::Failed)?;
@@ -8025,7 +8047,7 @@ async fn start_airplay_screen(
         ),
     };
     let pcm = if with_sound {
-        match tokio::task::spawn_blocking(airplay::capture::start).await {
+        match tokio::task::spawn_blocking(|| airplay::capture::start(None)).await {
             Ok(Ok((capture, pcm))) => Some((capture, pcm)),
             Ok(Err(e)) => {
                 eprintln!("[luchd] {}: the picture goes without sound: {e}", d.name);
@@ -10990,6 +11012,8 @@ async fn serve() -> Result<(), Box<dyn Error>> {
     );
     tokio::spawn(follow_players(st.clone(), conn.clone()));
     start_tray(&conn, st.clone(), tvs.clone(), upd.clone());
+    // Receivers as this computer's sound outputs, when that is on (speakers.rs).
+    speakers::start(conn.clone());
     // Quit stopped the receiver with luchd: it comes back with luchd, where it is switched on.
     tokio::spawn(desktop::start_receiver());
     tokio::spawn(check_updates(conn.clone(), upd, st.clone(), tvs.clone()));
@@ -11003,7 +11027,8 @@ async fn serve() -> Result<(), Box<dyn Error>> {
         tokio::spawn(async move {
             while let Some(v) = rx.recv().await {
                 let s = st.lock().await;
-                for id in s.mirrors.keys() {
+                // A receiver that is a sound output of its own (speakers.rs) follows its own sink's volume.
+                for id in s.mirrors.keys().filter(|id| !speakers::claimed(id)) {
                     if let Some(c) = s.conns.get(id) {
                         let _ = c.cmd.try_send(Cmd::Send(v.clone()));
                     }

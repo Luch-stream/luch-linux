@@ -67,6 +67,8 @@ pub struct SenderSettings {
     pub local_in_step: Option<bool>,
     pub watch_device: bool,
     pub update_check: bool,
+    /// TVs and speakers as this computer's sound outputs; `None` where luchd has no such setting.
+    pub speakers: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -100,6 +102,7 @@ pub enum Command {
     SetCodec(String, String),
     SetLocalAudio(bool),
     SetWatchDevice(bool),
+    SetSpeakers(bool),
     SetUpdateCheck(bool),
     CheckUpdate,
     InstallUpdate,

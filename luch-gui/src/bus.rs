@@ -59,6 +59,10 @@ pub trait Luch {
     #[zbus(property)]
     fn set_watch_device(&self, on: bool) -> zbus::Result<()>;
     #[zbus(property)]
+    fn speakers(&self) -> zbus::Result<bool>;
+    #[zbus(property)]
+    fn set_speakers(&self, on: bool) -> zbus::Result<()>;
+    #[zbus(property)]
     fn update_check(&self) -> zbus::Result<bool>;
     #[zbus(property)]
     fn set_update_check(&self, on: bool) -> zbus::Result<()>;
