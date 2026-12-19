@@ -222,13 +222,25 @@ impl Manager {
         for w in self.workers.lock().await.drain(..) {
             w.abort();
         }
-        if let Some(r) = self.running.lock().await.as_ref() {
-            let _ = r.asks.send(Ask::Stop);
-        }
+        self.end_session().await;
         if let Some(sys) = &self.sys {
             wireless::unregister(sys).await;
         }
         (self.changed)();
+    }
+
+    /// Ends a running session and waits (up to 5 s) until it said goodbye and let the car's network go.
+    async fn end_session(&self) {
+        if let Some(r) = self.running.lock().await.as_ref() {
+            let _ = r.asks.send(Ask::Stop);
+        }
+        for _ in 0..50 {
+            if self.running.lock().await.is_none() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        eprintln!("[luchd] car: the session did not end within 5 s");
     }
 
     pub async fn ask(&self, a: Ask) -> Result<(), String> {
@@ -296,11 +308,14 @@ impl Manager {
     }
 
     async fn wireless_worker(self: Arc<Self>, sys: Connection) {
-        let mut sockets = match wireless::register(&sys).await {
-            Ok(rx) => rx,
-            Err(why) => {
-                self.set_wireless(why).await;
-                return;
+        // BlueZ may be away (not started yet, restarted): asked again until it takes the profile.
+        let mut sockets = loop {
+            match wireless::register(&sys).await {
+                Ok(rx) => break rx,
+                Err(why) => {
+                    self.set_wireless(why).await;
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                }
             }
         };
         let join = Arc::new(wireless::NmJoin {
@@ -349,6 +364,8 @@ impl Manager {
                     rec.note(&format!(
                         "asking the car's head unit over Bluetooth, the {h:?} handshake"
                     ));
+                    // A socket left from before (it came after the wait) is not this attempt's.
+                    while sockets.try_recv().is_ok() {}
                     let ok = match wireless::connect(&sys, &car.path).await {
                         Err(e) => {
                             rec.note(&format!(
@@ -361,9 +378,15 @@ impl Manager {
                                 .await
                             {
                                 Ok(Some((_dev, fd))) => {
-                                    self.clone()
-                                        .wireless_attempt(fd, &car, h, &join, rec.clone())
-                                        .await
+                                    // Its own task: turning the output off stops the session through Stop and
+                                    // waits for it, so this computer always goes back to its own network.
+                                    let (me, car, join, rec) =
+                                        (self.clone(), car.clone(), join.clone(), rec.clone());
+                                    tokio::spawn(async move {
+                                        me.wireless_attempt(fd, &car, h, &join, rec).await
+                                    })
+                                    .await
+                                    .unwrap_or(false)
                                 }
                                 _ => {
                                     rec.note("Bluetooth: no socket from BlueZ");
@@ -497,6 +520,7 @@ impl Manager {
                 }
             };
             if usbd.send(&linauto_ipc::usbd::ToUsbd::Ready(true)).is_err() {
+                tokio::time::sleep(Duration::from_secs(10)).await;
                 continue;
             }
             eprintln!("[luchd] car: waiting for a car on USB (linauto-usbd)");
@@ -512,7 +536,8 @@ impl Manager {
                         match (fds.next(), fds.next()) {
                             (Some(a), Some(b)) => match usb::usb(a, b) {
                                 Ok((rd, wr)) => {
-                                    self.clone().run_session("usb", rd, wr, rec.clone()).await
+                                    let (me, rec) = (self.clone(), rec.clone());
+                                    let _ = tokio::spawn(me.run_session("usb", rd, wr, rec)).await;
                                 }
                                 Err(e) => rec.fail(Stage::Transport, &e.to_string()),
                             },
@@ -542,7 +567,13 @@ impl Manager {
             return Err("a car is connected already".into());
         }
         let rec = Record::new("tcp");
-        let s = match tokio::net::TcpStream::connect(address).await {
+        let s = match tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::net::TcpStream::connect(address),
+        )
+        .await
+        .unwrap_or_else(|_| Err(std::io::Error::other("no answer in 10 s")))
+        {
             Ok(s) => s,
             Err(e) => {
                 let why = format!("{address}: {e}");

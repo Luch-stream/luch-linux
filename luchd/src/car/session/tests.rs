@@ -89,6 +89,8 @@ async fn a_whole_connection_with_the_simulated_head_unit() {
     let mut tapped = false;
     let mut drove = false;
     let mut ended = false;
+    let mut moving_tap: Option<tokio::time::Instant> = None;
+    let mut stopped = false;
     let mut told = Vec::new();
     loop {
         let out = car.hu.take_output();
@@ -121,17 +123,28 @@ async fn a_whole_connection_with_the_simulated_head_unit() {
                 .send_driving_status(linauto_protocol::ids::driving_status::NO_VIDEO)
                 .unwrap();
         }
-        if drove
-            && !ended
-            && told.contains(&Told::Driving(true))
-            && told
-                .iter()
-                .filter(|t| **t == Told::Showing("dashboard"))
-                .count()
-                >= 2
-        {
-            ended = true;
-            let _ = ask_tx.send(Ask::Stop);
+        // Moving: a tap does nothing; stopped again: the screen does not come back by itself.
+        let dashboards = told
+            .iter()
+            .filter(|t| **t == Told::Showing("dashboard"))
+            .count();
+        if drove && moving_tap.is_none() && dashboards >= 2 {
+            moving_tap = Some(tokio::time::Instant::now());
+            car.hu.send_touch(touch_action::DOWN, 400, 240).unwrap();
+            car.hu.send_touch(touch_action::UP, 400, 240).unwrap();
+            let _ = ask_tx.send(Ask::Screen);
+        }
+        if let Some(t) = moving_tap {
+            if !stopped && t.elapsed() > Duration::from_millis(700) {
+                stopped = true;
+                car.hu
+                    .send_driving_status(linauto_protocol::ids::driving_status::UNRESTRICTED)
+                    .unwrap();
+            }
+            if stopped && !ended && t.elapsed() > Duration::from_millis(1700) {
+                ended = true;
+                let _ = ask_tx.send(Ask::Stop);
+            }
         }
         if phone.is_finished() || tokio::time::Instant::now() > deadline {
             break;
@@ -152,7 +165,19 @@ async fn a_whole_connection_with_the_simulated_head_unit() {
             .any(|e| matches!(e, SimEvent::ByeBye { .. })),
         "it said goodbye"
     );
-    assert_eq!(*opened.lock().unwrap(), 1);
+    assert_eq!(
+        *opened.lock().unwrap(),
+        1,
+        "the screen asked for once: never while moving"
+    );
+    assert_eq!(
+        told.iter()
+            .filter(|t| **t == Told::Showing("screen"))
+            .count(),
+        1,
+        "no screen while moving, nor by itself after stopping: {told:?}"
+    );
+    assert!(told.contains(&Told::Driving(false)), "{told:?}");
     // LUCH_CAR_DUMP=file.h264: what the car got, to look at (ffmpeg -i file.h264 -frames:v 1 shot.png).
     if let Ok(path) = std::env::var("LUCH_CAR_DUMP") {
         let mut all = Vec::new();

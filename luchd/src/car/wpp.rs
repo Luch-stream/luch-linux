@@ -486,6 +486,8 @@ where
             rd
         })
     };
+    // Every task here ends with the exchange when it fails: none keeps the RFCOMM socket open or pings the car.
+    let mut tasks = Tasks(vec![reader.abort_handle()]);
     let fail = |why: String, negotiating: bool, no_start: bool| {
         note(format!("wireless: {why}"));
         Failed {
@@ -633,7 +635,7 @@ where
                 if !adapter && pinger.is_none() && !opts.ping_every.is_zero() {
                     let writer = writer.clone();
                     let every = opts.ping_every;
-                    pinger = Some(tokio::spawn(async move {
+                    let p = tokio::spawn(async move {
                         loop {
                             tokio::time::sleep(every).await;
                             let p = Ping {
@@ -647,7 +649,9 @@ where
                                 break;
                             }
                         }
-                    }));
+                    });
+                    tasks.0.push(p.abort_handle());
+                    pinger = Some(p);
                 }
             }
             id::START_REQUEST => {
@@ -788,6 +792,9 @@ where
             }
         })
     });
+    if let Some(k) = &keepalive {
+        tasks.0.push(k.abort_handle());
+    }
     let mut joined = join.join(&creds).await;
     if let (Joined::No { status: s, why }, Some(f)) = (&joined, &fallback) {
         if *s != status::PHONE_WIFI_DISABLED {
@@ -851,6 +858,8 @@ where
         "wireless: ready, the head unit's server at {}:{}",
         ready.ip, ready.port
     ));
+    // The link keeps them from here on.
+    tasks.0.clear();
     Ok((
         ready,
         Link {
@@ -873,6 +882,17 @@ where
             .then(|| "Turn on Wi-Fi on the computer to use the wireless connection".to_string()),
     };
     let _ = send(id::CONNECTION_STATUS, m.encode_to_vec()).await;
+}
+
+/// The exchange's tasks, stopped when it fails.
+struct Tasks(Vec<tokio::task::AbortHandle>);
+
+impl Drop for Tasks {
+    fn drop(&mut self) {
+        for t in &self.0 {
+            t.abort();
+        }
+    }
 }
 
 /// The Bluetooth link after the exchange: kept open while the session runs (pings answered by its reader).

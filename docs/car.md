@@ -13,9 +13,11 @@ Wi-Fi or by USB. It is an **experiment**: many head units accept only phones cer
   into the car's picture. Only when the car is parked: a tap on Luch's car screen in the car, `luchctl car screen`
   or the window's button. The car's Back or Home, or a tap in the top-left corner, goes back.
 
-The car is taken as moving when its driving status has the NO_VIDEO bit, its speed is over 2 m/s, or its parking
-brake is off; then the screen gives way to Luch's car screen at once. When it stops, the screen is not shown again
-by itself: a new tap asks for it. The car's location is never asked for.
+The car is taken as moving until it says it is not: when its driving status has the NO_VIDEO bit, when its speed
+is over 2 m/s, and from the start until its first driving status comes (a car that never tells gets no screen).
+Then only Luch's car screen is shown, and a tap or `luchctl car screen` does nothing. When it stops, the screen is
+not shown again by itself: a new tap asks for it. The car's location is never asked for. The portal's dialog, when
+the screen is asked for the first time, runs beside the connection: the car is answered meanwhile.
 
 The picture is H.264 constrained baseline in the mode nearest this computer's display among those the car offers.
 Encoders, the first that works: `vah264lpenc`, `vah264enc` (VA-API), `x264enc`, `openh264enc`; each is tried
@@ -59,9 +61,10 @@ Every connection is recorded in detail in `$XDG_STATE_HOME/luch/car/car-<time>-<
 - `report.json`: the car (make, model, head unit, software), its services (video modes, audio, input, sensors),
   the mode chosen, the encoder, TLS, the wireless handshake, how far it got (`reached`, `stage`), counts, the error;
 - `log.txt`: each message's channel, kind and size with the time, and what luchd did;
-- `messages.cap`: linauto's capture of the messages' kinds and sizes (no picture).
+- `messages.cap`: linauto's capture of the messages' kinds and times, never their bodies (no picture).
 
-Never recorded: the picture, the car's location, its VIN, MAC addresses, the Wi-Fi key. Nothing is sent by itself:
+Never recorded: the picture, the car's location, its VIN or id, Bluetooth addresses, the Wi-Fi key, the names of
+the car's and this computer's networks. Nothing is sent by itself:
 "Report a problem" adds the newest records to the report, so that cars that fail can be made to work.
 
 ## Testing without a car

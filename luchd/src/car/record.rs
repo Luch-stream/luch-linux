@@ -3,7 +3,8 @@
 //!
 //! - `report.json`: what the car is, what it offered, what was chosen, how far the connection got and why it ended;
 //! - `log.txt`: every step and every message (direction, channel, id, size), media data counted, not listed;
-//! - `messages.cap`: the messages in linauto's binary record (linauto-capture), for its reader.
+//! - `messages.cap`: linauto's binary record (linauto-capture), for its reader: each message's kind and time, never
+//!   its body (the media's first bytes only).
 //!
 //! Never in them: the car's location (not even asked for), its VIN, Bluetooth addresses, the Wi-Fi key, the picture
 //! sent. "Report a problem" carries the newest records' report.json and log.txt (problem.rs); nothing leaves the
@@ -385,14 +386,26 @@ impl Tap for RecordTap {
             Direction::Rx => DIR_RX,
             Direction::Tx => DIR_TX,
         };
-        if let Some(c) = &r.capture {
-            c.message(d, channel, flags, body);
-        }
         let id = body
             .get(..2)
             .map(|b| u16::from_be_bytes([b[0], b[1]]))
             .unwrap_or(0);
         let media = channel != 0 && (id == 0x0000 || id == 0x0001 || id == 0x8004);
+        if let Some(c) = &r.capture {
+            // The bodies of the car's messages hold what never goes in a record (its id, its Bluetooth address):
+            // only their kind goes into messages.cap, sizes are in log.txt. Media keep linauto's few first bytes
+            // (this computer's own pictures' headers, the acknowledgements).
+            c.message(
+                d,
+                channel,
+                flags,
+                if media {
+                    body
+                } else {
+                    &body[..body.len().min(2)]
+                },
+            );
+        }
         if media {
             let n = {
                 let mut g = r.inner.lock().unwrap();

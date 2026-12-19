@@ -175,9 +175,19 @@ where
     let mut mode_index = 0u32;
     let mut touch: Option<(u32, u32)> = None;
     let mut pinger: Option<super::ping::Pinger> = None;
+    // Moving until the car says otherwise: a car that tells nothing never gets the screen.
+    let mut parked = false;
+    let mut status_moving: Option<bool> = None;
+    let mut speed_moving = false;
     let mut board = setup.board.clone();
-    let mut parked = true;
+    board.hint = super::words::hint(true);
+    let _ = tell.send(Told::Driving(true));
     let mut want_screen = false;
+    // The portal's dialog runs beside the connection (it may wait for the person for minutes); what it gave waits
+    // in `opened` for the next turn.
+    type Opened = (Source, Box<dyn std::any::Any + Send>);
+    let mut opening: Option<tokio::task::JoinHandle<Result<Opened, String>>> = None;
+    let mut opened: Option<Opened> = None;
     let mut last_board = Instant::now();
     loop {
         let mut events = Vec::new();
@@ -210,6 +220,19 @@ where
                     }
                 }
             }
+            r = async { opening.as_mut().unwrap().await }, if opening.is_some() => {
+                opening = None;
+                match r {
+                    Ok(Ok(o)) if want_screen && parked => opened = Some(o),
+                    // No longer wanted (the car moved, Back): the portal's session closes with it.
+                    Ok(Ok(_)) => rec.note("the screen came when it was no longer wanted"),
+                    Ok(Err(why)) => {
+                        rec.note(&format!("the screen could not be opened: {why}"));
+                        want_screen = false;
+                    }
+                    Err(_) => want_screen = false,
+                }
+            }
             a = asks.recv() => match a {
                 Some(Ask::Stop) | None => {
                     rec.note("ending the connection (asked here)");
@@ -218,7 +241,8 @@ where
                     tokio::time::sleep(Duration::from_millis(300)).await;
                     return Ok(());
                 }
-                Some(Ask::Screen) => want_screen = true,
+                Some(Ask::Screen) if parked => want_screen = true,
+                Some(Ask::Screen) => rec.note("the screen was asked for while the car moves: not shown"),
                 Some(Ask::Dashboard) => want_screen = false,
             },
             _ = tick.tick() => {
@@ -400,7 +424,7 @@ where
                         if let (Some(p), Some((tw, th))) = (pointers.first(), touch) {
                             let corner = p.x < tw / 8 && p.y < th / 8;
                             match video.as_ref().map(|v| v.on_screen) {
-                                Some(false) => want_screen = true,
+                                Some(false) if parked => want_screen = true,
                                 Some(true) if corner => want_screen = false,
                                 _ => {}
                             }
@@ -418,14 +442,18 @@ where
                     rec.note(&format!("rotary {code} {delta}"))
                 }
                 Event::Sensor(s) => {
-                    let moving = match &s {
-                        SensorEvent::DrivingStatus(d) => Some(d & driving_status::NO_VIDEO != 0),
-                        SensorEvent::ParkingBrake(on) if *on => Some(false),
-                        SensorEvent::Speed { speed_e3 } if *speed_e3 > 2_000 => Some(true),
-                        _ => None,
-                    };
+                    // Each sensor kept apart: the car moves if its status forbids video or its speed is over
+                    // 2 m/s, whichever came last.
+                    match &s {
+                        SensorEvent::DrivingStatus(d) => {
+                            status_moving = Some(d & driving_status::NO_VIDEO != 0)
+                        }
+                        SensorEvent::Speed { speed_e3 } => speed_moving = speed_e3.abs() > 2_000,
+                        _ => {}
+                    }
                     rec.sensor(&s);
-                    if let Some(m) = moving {
+                    let m = status_moving.unwrap_or(true) || speed_moving;
+                    {
                         if parked == m {
                             parked = !m;
                             rec.note(if m {
@@ -468,17 +496,21 @@ where
         // The screen shown, or Luch's car screen: only parked, and the picture source swapped.
         if let Some(v) = video.as_mut() {
             let want = want_screen && parked;
-            let is_screen = v.on_screen;
-            if want != is_screen {
+            if !want {
+                // What the portal gave too late is let go.
+                opened = None;
+            }
+            if want != v.on_screen {
                 let next = if want {
-                    match (setup.open_screen)().await {
-                        Ok((s, keep)) => {
+                    match opened.take() {
+                        Some((s, keep)) => {
                             v.keep = Some(keep);
                             Some(s)
                         }
-                        Err(why) => {
-                            rec.note(&format!("the screen could not be opened: {why}"));
-                            want_screen = false;
+                        None => {
+                            if opening.is_none() {
+                                opening = Some(tokio::spawn((setup.open_screen)()));
+                            }
                             None
                         }
                     }
@@ -504,6 +536,11 @@ where
                         Err(why) => {
                             rec.note(&format!("video: {why}"));
                             want_screen = false;
+                            // Never the screen again by itself: Luch's car screen is what is restarted.
+                            v.keep = None;
+                            v.showing = Source::Dashboard;
+                            v.on_screen = false;
+                            let _ = tell.send(Told::Showing("dashboard"));
                         }
                     }
                 }
@@ -525,10 +562,14 @@ where
 async fn flush<W: AsyncWrite + Unpin>(phone: &mut PhoneSession, wr: &mut W) -> Result<(), String> {
     if phone.has_output() {
         let out = phone.take_output();
-        wr.write_all(&out)
-            .await
-            .map_err(|e| format!("writing to the car: {e}"))?;
-        wr.flush().await.map_err(|e| e.to_string())?;
+        // A car gone from the network blocks the write forever: then the connection is over.
+        tokio::time::timeout(CAR_SILENCE, async {
+            wr.write_all(&out).await?;
+            wr.flush().await
+        })
+        .await
+        .map_err(|_| format!("the car took nothing for {} s", CAR_SILENCE.as_secs()))?
+        .map_err(|e| format!("writing to the car: {e}"))?;
     }
     Ok(())
 }
