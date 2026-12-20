@@ -19,6 +19,7 @@ use super::send::{Knobs, Sender};
 use super::ts::{self, Mux, Rtp, VideoInfo};
 use super::{mice::Mice, open, quirks, serve};
 use crate::mirror::{Cmd, MediaSink};
+use crate::tv;
 
 // ---------- real sinks' M3 answers ----------
 
@@ -1124,4 +1125,253 @@ async fn a_wrong_pin_is_refused_and_says_so() {
     assert!(e.contains("wrong PIN"), "{e}");
     assert!(!m.secured(), "the connection is given up");
     sink.until(|s| *s == Seen::PinChecked { ok: false }).await;
+}
+
+// ---------- photos and pages as stills (feed.rs) ----------
+
+/// A session as `Cast` of photos opens it: H.264 in Constrained Baseline only.
+async fn opened_for_files(sink: &mut FakeSink, name: &str) -> super::Opened {
+    let reach = Mice::new(sink.mice, "Linux Laptop").unwrap();
+    let o = tokio::time::timeout(
+        Duration::from_secs(15),
+        open(Box::new(reach), &super::feed::ours(), name),
+    )
+    .await
+    .expect("the session did not open")
+    .unwrap();
+    sink.until(|s| *s == Seen::Playing).await;
+    o
+}
+
+/// The pictures of a capture, decoded; None (said) without a decoder here.
+fn decoded(ts: &Mutex<fake_sink::Ts>) -> Option<Vec<fake_sink::Decoded>> {
+    let aus = fake_sink::access_units(&ts.lock().unwrap());
+    match fake_sink::decode_h264(&aus) {
+        None => {
+            eprintln!("no H.264 decoder in GStreamer here: the stills are not decoded back");
+            None
+        }
+        Some(r) => Some(r.expect("the stream decodes")),
+    }
+}
+
+/// Waits until the capture has `n` more pictures than `from`.
+async fn pictures_after(ts: &Mutex<fake_sink::Ts>, from: usize, n: usize) -> usize {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let have = ts.lock().unwrap().video.len();
+            if have >= from + n {
+                return have;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the pictures did not come")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn photos_go_to_a_sink_as_stills_that_turn_and_black_out() {
+    use crate::airplay::still::{Coder, I420};
+    let mut sink = FakeSink::start(profile("MSMiracastSink/10.0", MICROSOFT)).await;
+    // Localhost drops nothing, but a whole I_PCM picture comes at once: room for it.
+    socket2::SockRef::from(&sink.rtp)
+        .set_recv_buffer_size(8 << 20)
+        .unwrap();
+    let o = opened_for_files(&mut sink, "Office PC").await;
+    assert_eq!(o.neg.video.profile, CBP);
+    let (w, h) = (o.neg.video.mode.width, o.neg.video.mode.height);
+    let fps = o.neg.video.mode.fps;
+    let ts = fake_sink::capture_in_background(sink.rtp.try_clone().unwrap());
+    // Photo n is grey of n's level, so that what the sink decodes tells which it shows.
+    let level = |n: usize| [60u8, 130, 200][n];
+    let load: crate::airplay::still::Load =
+        Arc::new(|n| Box::pin(async move { Ok(vec![n as u8]) }));
+    let render: crate::airplay::still::Render =
+        Arc::new(move |b, (w, h)| Ok(I420::filled(w, h, (level(b[0] as usize), 128, 128))));
+    let p = super::feed::Pictures {
+        count: 3,
+        index: 0,
+        load,
+        render,
+        coder: Coder::Pcm,
+        blank: true,
+    };
+    let (s, mut states) = super::feed::stills(o, p).await.unwrap();
+    let first = states.recv().await.unwrap();
+    assert_eq!(
+        (
+            first["state"].as_str(),
+            first["photos"].as_u64(),
+            first["photo_index"].as_u64()
+        ),
+        (Some("playing"), Some(3), Some(0))
+    );
+    // An IDR, then pictures that skip it at the mode's rate: about `fps` a second.
+    let t0 = Instant::now();
+    let had = pictures_after(&ts, 0, fps as usize / 2).await;
+    let secs = t0.elapsed().as_secs_f64();
+    {
+        let t = ts.lock().unwrap();
+        assert!(t.errors.is_empty(), "{:?}", t.errors);
+        assert_eq!(
+            t.video[0].nals(),
+            [9, 7, 8, 5],
+            "an IDR with its parameter sets first"
+        );
+        assert!(
+            t.video[1..had].iter().all(|v| v.nals() == [9, 1]),
+            "then skips"
+        );
+        assert!(
+            t.video[1].payload.len() < 64,
+            "{} bytes",
+            t.video[1].payload.len()
+        );
+        assert!(t.max_pcr_gap_ms() <= 40.0, "{}", t.max_pcr_gap_ms());
+    }
+    assert!(
+        had as f64 / secs > fps as f64 * 0.6,
+        "{had} pictures in {secs:.2} s"
+    );
+    if let Some(d) = decoded(&ts) {
+        assert_eq!(d.len(), had.min(d.len()));
+        assert!(d.len() + 2 >= had, "{} of {had} pictures decoded", d.len());
+        assert!(d.iter().all(|p| (p.w, p.h) == (w, h)));
+        assert!(
+            d.iter().all(|p| (p.luma - 60.0).abs() < 1.0),
+            "{:?}",
+            &d[..3]
+        );
+    }
+
+    // Turned: the next picture's IDR, at once.
+    // (Counted from the answer: the picture is shown from the next frame on.)
+    let t = Instant::now();
+    s.ask(tv::Ask::Cmd(json!({"do": "next"}))).await.unwrap();
+    let before = ts.lock().unwrap().video.len();
+    let turned = states.recv().await.unwrap();
+    assert_eq!(turned["photo_index"], 1);
+    let now = pictures_after(&ts, before, 3).await;
+    eprintln!("a turn: {} ms to the sink", t.elapsed().as_millis());
+    {
+        let t = ts.lock().unwrap();
+        assert!(t.errors.is_empty(), "{:?}", t.errors);
+        assert!(
+            t.video[before..now]
+                .iter()
+                .any(|v| v.nals() == [9, 7, 8, 5]),
+            "{:?}",
+            t.video[before..now]
+                .iter()
+                .map(|v| v.nals())
+                .collect::<Vec<_>>()
+        );
+    }
+    if let Some(d) = decoded(&ts) {
+        assert!(
+            (d.last().unwrap().luma - 130.0).abs() < 1.0,
+            "{:?}",
+            d.last()
+        );
+    }
+
+    // Black, and back.
+    s.ask(tv::Ask::Cmd(json!({"do": "blank", "on": true})))
+        .await
+        .unwrap();
+    let before = ts.lock().unwrap().video.len();
+    assert_eq!(states.recv().await.unwrap()["blank"], true);
+    pictures_after(&ts, before, 3).await;
+    if let Some(d) = decoded(&ts) {
+        assert!(
+            (d.last().unwrap().luma - 16.0).abs() < 1.0,
+            "{:?}",
+            d.last()
+        );
+    }
+    s.ask(tv::Ask::Cmd(json!({"do": "photo_index", "index": 2})))
+        .await
+        .unwrap();
+    let v = states.recv().await.unwrap();
+    assert_eq!((v["photo_index"].as_u64(), v.get("blank")), (Some(2), None));
+    assert!(s
+        .ask(tv::Ask::Cmd(json!({"do": "photo_index", "index": 3})))
+        .await
+        .is_err());
+    let _ = states.recv().await;
+
+    // The sink asks for a keyframe: the IDR again, with the other idr_pic_id.
+    let idrs = |t: &fake_sink::Ts| t.video.iter().filter(|v| v.nals() == [9, 7, 8, 5]).count();
+    let before = idrs(&ts.lock().unwrap());
+    sink.todo.send(Do::IdrRequest).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while idrs(&ts.lock().unwrap()) == before {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("no IDR after the sink asked");
+    {
+        let t = ts.lock().unwrap();
+        let ids: Vec<u32> = t
+            .video
+            .iter()
+            .filter(|v| v.nals() == [9, 7, 8, 5])
+            .filter_map(|v| crate::airplay::still::idr_pic_id(&v.payload))
+            .collect();
+        assert!(ids.windows(2).all(|w| w[0] != w[1]), "{ids:?}");
+        assert!(t.errors.is_empty(), "{:?}", t.errors);
+    }
+    if let Some(d) = decoded(&ts) {
+        assert!(
+            (d.last().unwrap().luma - 200.0).abs() < 1.0,
+            "{:?}",
+            d.last()
+        );
+    }
+
+    // StopCast: the TEARDOWN trigger, the sink's TEARDOWN, the link; stopped by the sender.
+    s.ask(tv::Ask::Stop).await.unwrap();
+    sink.until(|s| *s == Seen::TeardownTrigger).await;
+    sink.until(|s| *s == Seen::StopProjection).await;
+    let end = states.recv().await.unwrap();
+    assert_eq!(
+        (end["state"].as_str(), end["reason"].as_str()),
+        (Some("stopped"), Some("sender"))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stills_end_when_the_sink_tears_down() {
+    use crate::airplay::still::{Coder, I420};
+    let mut sink = FakeSink::start(profile("MSMiracastSink/10.0", MICROSOFT)).await;
+    let o = opened_for_files(&mut sink, "Office PC").await;
+    let p = super::feed::Pictures {
+        count: 1,
+        index: 0,
+        load: Arc::new(|_| Box::pin(async { Ok(vec![0]) })),
+        render: Arc::new(|_, (w, h)| Ok(I420::filled(w, h, (100, 128, 128)))),
+        coder: Coder::Pcm,
+        blank: false,
+    };
+    let (s, mut states) = super::feed::stills(o, p).await.unwrap();
+    let _ = states.recv().await;
+    assert!(s
+        .ask(tv::Ask::Cmd(json!({"do": "blank", "on": true})))
+        .await
+        .unwrap_err()
+        .contains("cannot black"));
+    sink.todo.send(Do::Teardown).unwrap();
+    let end = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let v = states.recv().await.unwrap();
+            if v["state"] == "stopped" {
+                return v;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(end["reason"], "receiver");
 }

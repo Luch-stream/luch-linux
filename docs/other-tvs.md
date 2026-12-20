@@ -14,9 +14,9 @@ measured on a real TV.
 | Intent | Luch | Google Cast | AirPlay | DLNA | Miracast |
 |---|---|---|---|---|---|
 | A file (video, sound) | the receiver plays it; ~1 s to start | Default Media Receiver, LOAD; 2-4 s to start, a command ~150 ms | the play queue (`/play` on older ones); 1-2 s | SetAVTransportURI + Play; 1-4 s, state polled | no |
-| One photo | the receiver shows it | LOAD of the picture | `PUT /photo` (a JPEG), else mirrored as a still | SetAVTransportURI of an `imageItem.photo` | no |
-| Several photos (an album) | the receiver turns them | one LOAD a turn, the app stays; *~0.2-0.5 s* a turn | mirrored as stills, one session; *~0.2-0.4 s* a turn | SetAVTransportURI + Play a turn; *0.3-1.5 s* | no |
-| A slideshow (`interval`) | the receiver's own | luchd turns every `interval` s (at least 2); pause/play hold it | the same | the same | no |
+| One photo | the receiver shows it | LOAD of the picture | `PUT /photo` (a JPEG), else mirrored as a still | SetAVTransportURI of an `imageItem.photo` | a still in the stream (an IDR, then skipped pictures at the mode's rate) |
+| Several photos (an album) | the receiver turns them | one LOAD a turn, the app stays; *~0.2-0.5 s* a turn | mirrored as stills, one session; *~0.2-0.4 s* a turn | SetAVTransportURI + Play a turn; *0.3-1.5 s* | stills, one session; a turn the next photo's encode and a frame (*~0.05-0.3 s*) |
+| A slideshow (`interval`) | the receiver's own | luchd turns every `interval` s (at least 2); pause/play hold it | the same | the same | the same |
 | A presentation (`Present`, a PDF, .odp, .pptx) | the receiver draws the PDF at its resolution: laser, ink, blank; ~30 ms a turn | each page a 1920x1080 JPEG made here (bars kept), shown as a photo; blank as a black picture; *~0.2-0.5 s* a turn | each page mirrored as a still; *~0.2-0.4 s* a turn; no blank | each page a JPEG, as on Cast; blank; *0.3-1.5 s* a turn | refused with what to do instead: mirror a second screen and present there |
 | This screen | 15-40 ms | Cast Streaming, ~130-250 ms at a 100 ms delay | AirPlay mirroring, 75-170 ms lead | a live MPEG-TS, seconds late: the last resort (below) | ~100-250 ms |
 | A second monitor (`Mirror` "virtual") | at the receiver's own size | at the TV's size (1920x1080, or `LUCH_SIZE`), no bars | at the size the device announces | the same live MPEG-TS, 1920x1080 | at the mode the sink agreed |

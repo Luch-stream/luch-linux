@@ -73,16 +73,19 @@ export const WAYS = {
                 "uk": "Miracast"
             },
             "line": {
-                "en": "Most Samsung, LG, Sony TVs: screen ~100–250 ms, no app needed; Wi-Fi pauses while it shows",
-                "ru": "Большинство ТВ Samsung, LG, Sony: экран ~100–250 мс без приложения; Wi-Fi на время показа занят",
-                "uk": "Більшість ТБ Samsung, LG, Sony: екран ~100–250 мс, застосунок не потрібен; Wi-Fi на час показу зайнятий"
+                "en": "Most Samsung, LG, Sony TVs: screen ~100–250 ms, no app needed; photos, slides and files go as a stream made here; Wi-Fi pauses while it shows",
+                "ru": "Большинство ТВ Samsung, LG, Sony: экран ~100–250 мс без приложения; фото, слайды и файлы идут потоком отсюда; Wi-Fi на время показа занят",
+                "uk": "Більшість ТБ Samsung, LG, Sony: екран ~100–250 мс, застосунок не потрібен; фото, слайди й файли йдуть потоком звідси; Wi-Fi на час показу зайнятий"
             },
             "screen_ms": [
                 100,
                 250
             ],
             "can": [
-                "mirror"
+                "mirror",
+                "media",
+                "photo",
+                "doc"
             ],
             "color": "#1F9468"
         },
@@ -93,16 +96,19 @@ export const WAYS = {
                 "uk": "Miracast через мережу"
             },
             "line": {
-                "en": "Windows PCs, Surface Hub, Microsoft adapters: screen ~100–250 ms, Wi-Fi stays connected",
-                "ru": "Компьютеры с Windows, Surface Hub, адаптеры Microsoft: экран ~100–250 мс, Wi-Fi не прерывается",
-                "uk": "Комп’ютери з Windows, Surface Hub, адаптери Microsoft: екран ~100–250 мс, Wi-Fi не переривається"
+                "en": "Windows PCs, Surface Hub, Microsoft adapters: screen ~100–250 ms, photos, slides and files as a stream; Wi-Fi stays connected",
+                "ru": "Компьютеры с Windows, Surface Hub, адаптеры Microsoft: экран ~100–250 мс, фото, слайды и файлы потоком; Wi-Fi не прерывается",
+                "uk": "Комп’ютери з Windows, Surface Hub, адаптери Microsoft: екран ~100–250 мс, фото, слайди й файли потоком; Wi-Fi не переривається"
             },
             "screen_ms": [
                 100,
                 250
             ],
             "can": [
-                "mirror"
+                "mirror",
+                "media",
+                "photo",
+                "doc"
             ],
             "color": "#178A94"
         },

@@ -466,11 +466,22 @@ impl Coder {
     /// `img` as two IDR access units (Annex B, SPS and PPS in each) with different `idr_pic_id`s: the encoder's, and
     /// the same with another id (encoders give every IDR the same id, VA-API's always 0).
     pub fn pictures(&self, img: &I420) -> Result<[Vec<u8>; 2], String> {
+        self.pictures_as(img, false)
+    }
+
+    /// `pictures`, in Constrained Baseline when `baseline` (a Miracast sink that agreed on CBP; and CAVLC, so that
+    /// `Skips` can follow it), else Main.
+    pub fn pictures_as(&self, img: &I420, baseline: bool) -> Result<[Vec<u8>; 2], String> {
         match self {
             Coder::Pcm => Ok([pcm_idr(img, 0), pcm_idr(img, 1)]),
             Coder::Ffmpeg { node, codec } => {
-                // openh264 makes Constrained Baseline only.
-                let profile = (*codec != "libopenh264").then_some("main");
+                // openh264 makes Constrained Baseline only; x264's "baseline" is constrained (no FMO, ASO).
+                let profile = match (*codec, baseline) {
+                    ("libopenh264", _) => None,
+                    ("h264_vaapi", true) => Some("constrained_baseline"),
+                    (_, true) => Some("baseline"),
+                    (_, false) => Some("main"),
+                };
                 let a = crate::enc::encode_still(
                     node.as_deref(),
                     codec,
@@ -493,7 +504,12 @@ impl Coder {
 
     /// `pictures`, falling back to I_PCM (said in the log) when the encoder fails on this one.
     fn pictures_or_pcm(&self, img: &I420) -> [Vec<u8>; 2] {
-        self.pictures(img).unwrap_or_else(|e| {
+        self.pictures_or_pcm_as(img, false)
+    }
+
+    /// `pictures_as`, falling back to I_PCM (said in the log) when the encoder fails on this one.
+    pub fn pictures_or_pcm_as(&self, img: &I420, baseline: bool) -> [Vec<u8>; 2] {
+        self.pictures_as(img, baseline).unwrap_or_else(|e| {
             eprintln!(
                 "[luchd] stills: {} failed ({e}), I_PCM for this one",
                 self.name()
@@ -501,6 +517,188 @@ impl Coder {
             Coder::Pcm.pictures(img).expect("I_PCM always makes one")
         })
     }
+}
+
+// ---------- pictures that repeat the one before ----------
+
+/// What a P slice that skips every macroblock needs of the SPS and PPS of the IDR it follows (H.264 7.3.3): a still
+/// is sent as its IDR, then as such pictures at the session's rate, a few bytes each, so the sink gets a picture every
+/// frame (as from a capture) and shows a turn as soon as it decodes it, without an IDR a frame.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Skips {
+    log2_frame_num: u32,
+    /// pic_order_cnt_type 0: the bits of pic_order_cnt_lsb; type 1: whether delta_pic_order_cnt[0] is sent.
+    poc: Poc,
+    pps_id: u32,
+    bottom_field_poc: bool,
+    weighted: bool,
+    deblocking: bool,
+    redundant: bool,
+    /// The picture's macroblocks.
+    mbs: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Poc {
+    Lsb(u32),
+    Deltas(bool),
+    Frames,
+}
+
+impl Skips {
+    /// The `n`th picture after the IDR (from 1): a reference P picture of skipped macroblocks only, one slice.
+    pub fn picture(&self, n: u32) -> Vec<u8> {
+        let mut sl = Bits::new();
+        sl.ue(0); // first_mb_in_slice
+        sl.ue(5); // slice_type: P, all slices of the picture
+        sl.ue(self.pps_id);
+        sl.u(n % (1 << self.log2_frame_num), self.log2_frame_num); // frame_num: one more for each reference
+        match self.poc {
+            Poc::Lsb(bits) => {
+                sl.u((2 * n) % (1 << bits), bits); // pic_order_cnt_lsb: two a frame, as encoders count
+                if self.bottom_field_poc {
+                    sl.se(0); // delta_pic_order_cnt_bottom
+                }
+            }
+            Poc::Deltas(sent) if sent => {
+                sl.se(0);
+                if self.bottom_field_poc {
+                    sl.se(0);
+                }
+            }
+            Poc::Deltas(_) | Poc::Frames => {}
+        }
+        if self.redundant {
+            sl.ue(0); // redundant_pic_cnt
+        }
+        sl.bit(true); // num_ref_idx_active_override_flag: one reference, whatever the PPS says
+        sl.ue(0);
+        sl.bit(false); // ref_pic_list_modification_flag_l0
+        if self.weighted {
+            sl.ue(0); // luma_log2_weight_denom
+            sl.ue(0); // chroma_log2_weight_denom
+            sl.bit(false); // luma_weight_l0_flag
+            sl.bit(false); // chroma_weight_l0_flag
+        }
+        sl.bit(false); // adaptive_ref_pic_marking_mode_flag: the sliding window
+        sl.se(0); // slice_qp_delta
+        if self.deblocking {
+            sl.ue(1); // disable_deblocking_filter_idc: nothing changes, nothing to filter
+        }
+        sl.ue(self.mbs); // mb_skip_run: all of them
+        nal(0x21, &sl.trailing())
+    }
+}
+
+/// The bit after an rbsp's last data bit: where its rbsp_stop_one_bit is.
+fn stop_bit(rbsp: &[u8]) -> Option<usize> {
+    let last = rbsp.iter().rposition(|&b| b != 0)?;
+    Some(last * 8 + 7 - rbsp[last].trailing_zeros() as usize)
+}
+
+/// An encoded still made ready to be followed by `Skips` pictures: its SPS given room for one reference picture
+/// (an intra-only encoder says none: VA-API's max_num_ref_frames is 0 at a GOP of 1), and what the skips need. None
+/// for a stream they cannot follow (CABAC, fields, slice groups, separate colour planes, scaling lists): the IDR
+/// is then sent again instead.
+pub fn skips(au: &[u8]) -> Option<(Vec<u8>, Skips)> {
+    let units = screen::nal_units(au);
+    let sps = unescape(units.iter().find(|u| u[0] & 0x1f == 7)?);
+    let pps = unescape(units.iter().find(|u| u[0] & 0x1f == 8)?);
+    // The SPS (7.3.2.1.1), as far as the slice header needs, and where max_num_ref_frames is.
+    let mut r = Read { b: &sps, pos: 8 };
+    let profile = r.u(8)?;
+    r.u(16)?;
+    r.ue()?;
+    if [100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135].contains(&profile) {
+        let chroma = r.ue()?;
+        if chroma != 1 {
+            return None;
+        }
+        r.ue()?;
+        r.ue()?;
+        r.bit()?;
+        if r.bit()? == 1 {
+            return None;
+        }
+    }
+    let log2_frame_num = r.ue()? + 4;
+    let poc = match r.ue()? {
+        0 => Poc::Lsb(r.ue()? + 4),
+        1 => {
+            let always_zero = r.bit()? == 1;
+            r.ue()?;
+            r.ue()?;
+            for _ in 0..r.ue()? {
+                r.ue()?;
+            }
+            Poc::Deltas(!always_zero)
+        }
+        _ => Poc::Frames,
+    };
+    let (at, refs) = (r.pos, r.ue()?);
+    let end = r.pos;
+    r.bit()?;
+    let (w, h) = (r.ue()? + 1, r.ue()? + 1);
+    if r.bit()? != 1 {
+        return None; // fields
+    }
+    // The PPS (7.3.2.2).
+    let mut p = Read { b: &pps, pos: 8 };
+    let pps_id = p.ue()?;
+    p.ue()?;
+    if p.bit()? == 1 {
+        return None; // CABAC
+    }
+    let bottom_field_poc = p.bit()? == 1;
+    if p.ue()? != 0 {
+        return None; // slice groups
+    }
+    p.ue()?;
+    p.ue()?;
+    let weighted = p.bit()? == 1;
+    p.u(2)?;
+    p.ue()?;
+    p.ue()?;
+    p.ue()?;
+    let deblocking = p.bit()? == 1;
+    p.bit()?;
+    let redundant = p.bit()? == 1;
+    let skips = Skips {
+        log2_frame_num,
+        poc,
+        pps_id,
+        bottom_field_poc,
+        weighted,
+        deblocking,
+        redundant,
+        mbs: w * h,
+    };
+    if refs > 0 {
+        return Some((au.to_vec(), skips));
+    }
+    // max_num_ref_frames 0 made 1, the rest of the SPS as it was.
+    let stop = stop_bit(&sps)?;
+    let mut b = Bits::new();
+    let mut rd = Read { b: &sps, pos: 8 };
+    for _ in 8..at {
+        b.bit(rd.bit()? == 1);
+    }
+    b.ue(1);
+    rd.pos = end;
+    while rd.pos < stop {
+        b.bit(rd.bit()? == 1);
+    }
+    let fixed = b.trailing();
+    let mut out = Vec::with_capacity(au.len() + 4);
+    for u in units {
+        out.extend_from_slice(&[0, 0, 0, 1]);
+        if u[0] & 0x1f == 7 {
+            out.extend_from_slice(&nal(u[0], &fixed)[4..]);
+        } else {
+            out.extend_from_slice(u);
+        }
+    }
+    Some((out, skips))
 }
 
 // ---------- the photo upright and fitted ----------
@@ -1015,6 +1213,100 @@ mod tests {
                 crate::enc::decode_luma(&pics[1]).unwrap(),
                 "{}: the same picture",
                 c.name()
+            );
+        }
+    }
+
+    /// A still followed by pictures that skip it: the SPS given a reference where it had none, and every picture
+    /// after the IDR decoded as the IDR's (by GStreamer's decoder, where there is one), for each encoder here.
+    #[test]
+    fn skipped_pictures_repeat_the_still_for_every_encoder() {
+        let img = slide();
+        let small = I420 {
+            w: 320,
+            h: 180,
+            data: {
+                let mut d = vec![0u8; 320 * 180 * 3 / 2];
+                for (i, b) in d.iter_mut().enumerate().take(320 * 180) {
+                    *b = (i % 320 / 2) as u8 + 30;
+                }
+                for b in d.iter_mut().skip(320 * 180) {
+                    *b = 128;
+                }
+                d
+            },
+        };
+        let node = crate::enc::display_render_node().unwrap_or_else(crate::mirror::render_node);
+        let coders = [
+            Coder::Pcm,
+            Coder::Ffmpeg {
+                node: Some(node),
+                codec: "h264_vaapi",
+            },
+            Coder::Ffmpeg {
+                node: None,
+                codec: "libx264",
+            },
+            Coder::Ffmpeg {
+                node: None,
+                codec: "libopenh264",
+            },
+        ];
+        for c in coders {
+            let pics = match c.pictures_as(if c == Coder::Pcm { &small } else { &img }, true) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("{}: skipped, it does not encode here ({e})", c.name());
+                    continue;
+                }
+            };
+            // Constrained Baseline, as the session agreed.
+            let sps = screen::nal_units(&pics[0])
+                .into_iter()
+                .find(|u| u[0] & 0x1f == 7)
+                .unwrap()
+                .to_vec();
+            assert_eq!(sps[1], 66, "{}: profile_idc {}", c.name(), sps[1]);
+            assert!(sps[2] & 0x40 != 0, "{}: constraint_set1", c.name());
+            let Some((idr, skips)) = skips(&pics[0]) else {
+                panic!("{}: no skips after its IDR", c.name());
+            };
+            assert_eq!(idr_pic_id(&idr), idr_pic_id(&pics[0]), "{}", c.name());
+            let (other, _) = super::skips(&pics[1]).unwrap();
+            assert_ne!(idr_pic_id(&other), idr_pic_id(&idr), "{}", c.name());
+            let mut aus = vec![idr.clone()];
+            for n in 1..=40 {
+                let p = skips.picture(n);
+                assert!(p.len() < 32, "{}: {} bytes", c.name(), p.len());
+                aus.push(p);
+            }
+            aus.push(other);
+            aus.push(skips.picture(1));
+            let Some(d) = crate::tv::wfd::fake_sink::decode_h264(&aus) else {
+                eprintln!("no H.264 decoder in GStreamer here: not decoded back");
+                return;
+            };
+            let d = d.unwrap_or_else(|e| panic!("{}: {e}", c.name()));
+            assert_eq!(
+                d.len(),
+                aus.len(),
+                "{}: {} of {} pictures",
+                c.name(),
+                d.len(),
+                aus.len()
+            );
+            assert!(
+                d.iter().all(|p| (p.luma - d[0].luma).abs() < 0.01),
+                "{}: {:?}",
+                c.name(),
+                d.iter().map(|p| p.luma).collect::<Vec<_>>()
+            );
+            eprintln!(
+                "{}: IDR {} bytes, then {} pictures of {} bytes",
+                c.name(),
+                idr.len(),
+                40,
+                skips.picture(1).len()
             );
         }
     }

@@ -82,14 +82,33 @@ pub const RANKING: &[(&str, &[Kind])] = &[
         "audio",
         &[Kind::Luch, Kind::Cast, Kind::AirPlay, Kind::Dlna],
     ),
+    // Miracast last: the sink takes a stream alone, so luchd decodes a file and encodes it again into it
+    // (wfd/playback.rs), and photos and pages are stills (wfd/feed.rs). Taken where the TV has no other way, or
+    // named by hand.
     (
         "media",
-        &[Kind::Luch, Kind::Cast, Kind::AirPlay, Kind::Dlna],
+        &[
+            Kind::Luch,
+            Kind::Cast,
+            Kind::AirPlay,
+            Kind::Dlna,
+            Kind::Miracast,
+        ],
     ),
     // A presentation: a Luch receiver draws the PDF itself; the others show its pages as pictures (album.rs), a
     // turn taking a LOAD on Cast (~0.2-0.5 s), a still mirrored over AirPlay (~0.1-0.3 s, after its pairing), a
     // SetAVTransportURI on DLNA (0.3-1.5 s).
-    ("doc", &[Kind::Luch, Kind::Cast, Kind::AirPlay, Kind::Dlna]),
+    // A Miracast sink gets each page as a still in its stream (~0.1-0.3 s a turn), last.
+    (
+        "doc",
+        &[
+            Kind::Luch,
+            Kind::Cast,
+            Kind::AirPlay,
+            Kind::Dlna,
+            Kind::Miracast,
+        ],
+    ),
 ];
 
 impl Kind {
@@ -124,7 +143,7 @@ impl Kind {
             Kind::Cast => &[
                 "mirror", "media", "photo", "doc", "volume", "subs", "rate", "audio",
             ],
-            Kind::Miracast => &["mirror"],
+            Kind::Miracast => &["mirror", "media", "photo", "doc"],
             // The screen too, but seconds late (live_ts.rs): the last resort (RANKING), marked wherever it is offered.
             Kind::Dlna => &["mirror", "media", "photo", "doc", "volume", "subs", "audio"],
             Kind::AirPlay => &["mirror", "media", "photo", "doc", "audio", "volume", "rate"],

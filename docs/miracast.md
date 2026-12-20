@@ -22,9 +22,10 @@ takes that way alone.
 
 1. **Found.** Over MICE, Avahi gives the `_display._tcp` instance: the instance name is the sink's name, the TXT
    `container_id` its stable id (`miracast:<container_id>`). Over Wi-Fi Direct, a search (`luchctl find miracast`)
-   hears the TV's WFD IE; its id is `miracast:<its P2P address>`. The row's kind is `miracast` and it can do `mirror`
-   only. When a TV also has Luch or Cast at the same address, those win for mirroring: Luch, then Cast Streaming,
-   then Miracast, then AirPlay (`tv::RANKING`, [other-tvs.md](other-tvs.md)).
+   hears the TV's WFD IE; its id is `miracast:<its P2P address>`. The row's kind is `miracast` and it can do `mirror`,
+   and `media`, `photo` and `doc` as a stream made here (below, "Photos, presentations and files"). When a TV also
+   has Luch or Cast at the same address, those win for mirroring: Luch, then Cast Streaming, then Miracast, then
+   AirPlay; for files Miracast comes last (`tv::RANKING`, [other-tvs.md](other-tvs.md)).
 2. **Invited.**
    - Over Wi-Fi Direct: the group is made first (the TV may ask its person "Allow?"), our RTSP port 7236 is bound on
      the group's interface as soon as it is up, and the TV connects to it by itself, as our WFD IE (a source,
@@ -112,6 +113,28 @@ anything else.
 Clock: the PCR is the computer's monotonic clock. A picture's PTS is its capture time on that clock plus a lead of
 100 ms. A capture that restarts (its running time back at zero) or jumps by more than 2 s is re-anchored, not passed
 on to the sink. Sound is re-anchored when it slips by more than 40 ms.
+
+## Photos, presentations and files
+
+A Miracast sink takes one stream and nothing else: no links, no pictures by name. So what `Cast` sends to a TV whose
+only way is Miracast (or to its Miracast way named by hand) is made here and sent in the session's stream
+(`tv/wfd/feed.rs`). The session is opened as for mirroring (MS-MICE, else Wi-Fi Direct; a mirroring session or an
+earlier show on that TV ends first), offering H.264 in Constrained Baseline only, at most 1920x1080
+(`feed::ours`).
+
+- **Photos** (one, an album, a slideshow with `interval`): each photo is read here (a link fetched with its page's
+  headers), turned upright and fitted into the agreed mode with bars (airplay/still.rs `decode`), and encoded once as
+  two IDRs with alternating `idr_pic_id` (`Coder::best`: `h264_vaapi`, `libx264`, `libopenh264`, else I_PCM; in
+  Constrained Baseline). After the IDR come pictures that skip every macroblock (`still::Skips`: a P slice of one
+  `mb_skip_run`, 10-11 bytes), one each frame at the mode's rate, so the sink gets a constant stream as from a capture
+  and shows a turn at its next decoded picture. An encoder's SPS that names no reference (VA-API's at a GOP of 1)
+  gets `max_num_ref_frames` 1 for them. The IDR goes again on the sink's `wfd_idr_request`, after its PAUSE and PLAY,
+  and every 3 s; a stream the skips cannot follow (CABAC) has its IDR sent every second instead, the PCR kept going
+  between (`Sender::idle`). Turns: `MediaCmd` `next`, `prev`, `photo_index`, as for AirPlay's stills; the album's
+  state (`photos`, `photo_index`) comes as `MediaStateChanged`. A turn takes the encode of the next photo (a few tens
+  of ms at 1080p on VA-API) and one frame.
+- `StopCast` ends the session as StopMirror does (the TEARDOWN trigger, then the link); the TV's own end is told as
+  a stop "by the receiver", the link lost as "gone".
 
 ## Sink quirks
 
@@ -250,6 +273,11 @@ for both ways.
     other way;
   - one TV at a time, and `luchctl direct` refused while a session is only connecting.
 - One row for a MICE sink heard over Wi-Fi Direct too, MICE first (`p2p/sightings.rs`).
+- Stills (`tv/wfd/tests.rs`, `airplay/still.rs`, `main.rs`): an IDR then skips at the mode's rate, decoded back by
+  GStreamer's H.264 decoder (where there is one) as the photo shown, for I_PCM and each encoder here; a turn, black,
+  and the sink's M13 each bring the right picture's IDR, the idr_pic_ids alternating; StopCast tears the session
+  down; the sink's TEARDOWN ends the show; and `Cast` of two PNGs over D-Bus to a MICE fake sink, turned by
+  `MediaCmd`.
 
 ## Not done
 
@@ -302,7 +330,10 @@ None of this has met real hardware yet. Mirror with `luchctl mirror <id> fast`, 
    - Expect 100-250 ms. Note the TV's picture mode (Game mode on/off).
 5. **IDR**: walk out of Wi-Fi range for a second. The sink should send M13, `idr_requests` should rise, and the
    picture should come back within a frame or two.
-6. Note every prompt the sink shows, and each User-Agent and M3 answer (`luchd` logs them) for new golden tests.
+6. **Photos**: `luchctl cast <TV> a.jpg b.jpg c.jpg`, then `luchctl next` / `prev`: each picture sharp and whole,
+   a turn within a second; leave one shown for 2 minutes (no teardown, no "no signal"). Note the time to the first
+   picture.
+7. Note every prompt the sink shows, and each User-Agent and M3 answer (`luchd` logs them) for new golden tests.
 
 ## Sources
 

@@ -329,7 +329,10 @@ mod tests {
             .find(|g| g.ways[0].name == "Hotel TV")
             .unwrap();
         assert_eq!(tv::describe(alone)["kind"], "miracast");
-        assert_eq!(tv::describe(alone)["can"], serde_json::json!(["mirror"]));
+        assert_eq!(
+            tv::describe(alone)["can"],
+            serde_json::json!(["mirror", "media", "photo", "doc"])
+        );
     }
 
     /// A TV that is an MS-MICE sink on the LAN and is heard over Wi-Fi Direct too: one row, two Miracast ways, and

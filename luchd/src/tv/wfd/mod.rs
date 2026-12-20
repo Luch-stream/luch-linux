@@ -7,6 +7,7 @@
 //! (p2p/session.rs). Either way the sink ends up connecting to our RTSP port, and the rest is the same.
 
 pub mod dtls;
+pub mod feed;
 pub mod mice;
 pub mod proto;
 pub mod quirks;

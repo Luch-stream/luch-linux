@@ -860,3 +860,85 @@ pub fn capture_in_background(sock: UdpSocket) -> Arc<Mutex<Ts>> {
     });
     ts
 }
+
+/// A decoded picture: its size and the mean of its luma (0-255).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Decoded {
+    pub w: u32,
+    pub h: u32,
+    pub luma: f64,
+}
+
+/// The access units of a sink's video PES (or any H.264 in Annex B, one AU each) decoded as a sink's decoder would:
+/// GStreamer's `h264parse` and the first H.264 decoder there is (`avdec_h264`, `openh264dec`), in decoding order. None
+/// when this machine has no such decoder (the caller says so and skips); Err when the stream does not decode.
+pub fn decode_h264(aus: &[Vec<u8>]) -> Option<Result<Vec<Decoded>, String>> {
+    use gstreamer as gst;
+    use gstreamer::prelude::*;
+    gst::init().ok()?;
+    let dec = ["avdec_h264", "openh264dec"]
+        .into_iter()
+        .find(|e| gst::ElementFactory::find(e).is_some())?;
+    for e in ["h264parse", "appsrc", "appsink", "videoconvert"] {
+        gst::ElementFactory::find(e)?;
+    }
+    let run = || -> Result<Vec<Decoded>, String> {
+        let p = gst::parse::launch(&format!(
+            "appsrc name=src format=time caps=video/x-h264,stream-format=byte-stream,alignment=au \
+             ! h264parse ! {dec} ! videoconvert ! video/x-raw,format=I420 ! appsink name=out sync=false"
+        ))
+        .map_err(|e| e.to_string())?
+        .downcast::<gst::Pipeline>()
+        .map_err(|_| "not a pipeline")?;
+        let src = p
+            .by_name("src")
+            .and_then(|e| e.downcast::<gstreamer_app::AppSrc>().ok())
+            .ok_or("no appsrc")?;
+        let out = p
+            .by_name("out")
+            .and_then(|e| e.downcast::<gstreamer_app::AppSink>().ok())
+            .ok_or("no appsink")?;
+        p.set_state(gst::State::Playing)
+            .map_err(|e| e.to_string())?;
+        for (i, au) in aus.iter().enumerate() {
+            let mut b = gst::Buffer::from_slice(au.clone());
+            b.get_mut()
+                .unwrap()
+                .set_pts(gst::ClockTime::from_mseconds(i as u64 * 33));
+            src.push_buffer(b).map_err(|e| e.to_string())?;
+        }
+        let _ = src.end_of_stream();
+        let mut got = Vec::new();
+        while let Some(s) = out.try_pull_sample(gst::ClockTime::from_seconds(5)) {
+            let caps = s.caps().ok_or("no caps")?;
+            let st = caps.structure(0).ok_or("no structure")?;
+            let (w, h) = (
+                st.get::<i32>("width").map_err(|e| e.to_string())? as u32,
+                st.get::<i32>("height").map_err(|e| e.to_string())? as u32,
+            );
+            let map = s
+                .buffer()
+                .ok_or("no buffer")?
+                .map_readable()
+                .map_err(|e| e.to_string())?;
+            let y = &map[..(w * h) as usize];
+            let luma = y.iter().map(|&v| v as f64).sum::<f64>() / y.len() as f64;
+            got.push(Decoded { w, h, luma });
+        }
+        let errors = p
+            .bus()
+            .and_then(|b| b.pop_filtered(&[gst::MessageType::Error]))
+            .map(|m| format!("{m:?}"));
+        let _ = p.set_state(gst::State::Null);
+        match errors {
+            Some(e) if got.is_empty() => Err(e),
+            _ => Ok(got),
+        }
+    };
+    Some(run())
+}
+
+/// The access units a sink got, in order: each video PES's payload.
+pub fn access_units(t: &Ts) -> Vec<Vec<u8>> {
+    t.video.iter().map(|v| v.payload.clone()).collect()
+}

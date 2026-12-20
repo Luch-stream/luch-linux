@@ -153,12 +153,27 @@ fn mirroring_and_media_each_take_their_best_way() {
         (tv["kind"].as_str(), tv["mirror"].as_str()),
         (Some("dlna"), Some("miracast"))
     );
-    // A computer that is only a Miracast sink: a row that mirrors and plays nothing.
+    // A computer that is only a Miracast sink: a row that mirrors, and takes files as a stream made here (the last
+    // way for them, so here the only one).
     assert_eq!(
         pick(&groups, "miracast:pc", None, "mirror").unwrap().id,
         "miracast:pc"
     );
-    assert!(pick(&groups, "miracast:pc", None, "media").is_none());
+    assert_eq!(
+        pick(&groups, "miracast:pc", None, "media").unwrap().id,
+        "miracast:pc"
+    );
+    assert_eq!(
+        pick(&groups, "miracast:pc", None, "doc").unwrap().id,
+        "miracast:pc"
+    );
+    // Named by hand, a TV's Miracast way takes its files too.
+    assert_eq!(
+        pick(&groups, "dlna:a", Some(Kind::Miracast), "media")
+            .unwrap()
+            .id,
+        "miracast:a"
+    );
     // With Luch on the same TV, Luch mirrors.
     let both = group([
         entry(Kind::Miracast, "miracast:b", "192.168.1.43"),
@@ -190,7 +205,7 @@ fn mirroring_and_media_each_take_their_best_way() {
     );
     assert_eq!(
         row["transports"][1],
-        serde_json::json!({"kind": "miracast", "id": "miracast:c", "can": ["mirror"], "control_ms": 100, "via": "mice"})
+        serde_json::json!({"kind": "miracast", "id": "miracast:c", "can": ["mirror", "media", "photo", "doc"], "control_ms": 100, "via": "mice"})
     );
     assert_eq!(row["transports"][0]["can"][0], "mirror");
     assert_eq!(
@@ -331,9 +346,21 @@ fn mirroring_and_sound_take_each_tvs_best_way_in_the_ranking() {
         Kind::Cast
     );
     assert!(describe(&both[0]).get("sound_ms").is_none());
-    // Links: Luch, Cast, AirPlay, then DLNA.
-    let media = RANKING.iter().find(|(n, _)| *n == "media").unwrap().1;
-    assert_eq!(media, [Kind::Luch, Kind::Cast, Kind::AirPlay, Kind::Dlna]);
+    // Links: Luch, Cast, AirPlay, DLNA, then Miracast (decoded and encoded again here); documents the same.
+    for need in ["media", "doc"] {
+        let order = RANKING.iter().find(|(n, _)| *n == need).unwrap().1;
+        assert_eq!(
+            order,
+            [
+                Kind::Luch,
+                Kind::Cast,
+                Kind::AirPlay,
+                Kind::Dlna,
+                Kind::Miracast
+            ],
+            "{need}"
+        );
+    }
 }
 
 /// An AirPlay receiver of the old way (XGIMI's) plays links by AirPlay 1's `/play`, which tells nothing back of

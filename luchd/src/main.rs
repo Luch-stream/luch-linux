@@ -2934,14 +2934,9 @@ impl Luch {
             })?),
         };
         let groups = self.groups().await;
-        // A TV reached only by Miracast (on the LAN or over Wi-Fi Direct) has no way that plays media.
-        let mirror_only = groups
-            .iter()
-            .find(|g| g.ways.iter().any(|w| w.id == id))
-            .filter(|g| g.ways.iter().all(|w| w.kind == tv::Kind::Miracast));
-        let way = tv::pick(&groups, &id, forced, "media")
-            .or(mirror_only.map(|g| &g.ways[0]))
-            .cloned();
+        let group = groups.iter().find(|g| g.ways.iter().any(|w| w.id == id));
+        // Miracast plays files last (tv::RANKING): only on a TV with no other way, or named by hand.
+        let way = tv::pick(&groups, &id, forced, "media").cloned();
         if forced.is_some() && way.is_none() {
             return Err(fdo::Error::InvalidArgs(format!(
                 "{id} cannot be reached that way: see Devices for its transports"
@@ -2950,10 +2945,26 @@ impl Luch {
         // Several things for one TV: the row's id stays the handle, whichever way it plays.
         let id = match way {
             Some(w) if w.kind == tv::Kind::Miracast => {
-                return Err(fdo::Error::NotSupported(format!(
-                    "{} is a Miracast sink: it shows a mirrored screen (Mirror), not media",
-                    w.name
-                )));
+                let g = group
+                    .cloned()
+                    .ok_or_else(|| fdo::Error::Failed("the TV went away".into()))?;
+                moving::forget(&id);
+                let r = self.cast_to_miracast(&id, &g, &w, items, o, conn).await;
+                let had = {
+                    let mut s = self.st.lock().await;
+                    match r.as_deref() {
+                        Ok("media") => {
+                            s.own.insert(id.clone(), own);
+                            true
+                        }
+                        Ok(_) => s.own.remove(&id).is_some(),
+                        Err(_) => false,
+                    }
+                };
+                if had {
+                    changed(conn).await;
+                }
+                return r;
             }
             Some(w) if w.kind != tv::Kind::Luch => {
                 let d = self
@@ -3516,6 +3527,237 @@ impl Luch {
         eprintln!("[luchd] {} plays {kind} over {}", d.name, d.kind.as_str());
         self.follow_tv(row, &d, session, states, conn).await;
         Ok(kind)
+    }
+
+    /// What `Cast` sends to a TV reached only by Miracast, or by hand that way (docs/other-tvs.md): the sink takes
+    /// a stream alone, so luchd makes it. Photos and a document's pages are stills (tv/wfd/feed.rs), several photos an
+    /// album turned from here, with `interval` a slideshow; a video, a sound or a link is decoded here and encoded
+    /// again into the stream (tv/wfd/playback.rs). Returns what it shows: "photo", "doc" or "media".
+    async fn cast_to_miracast(
+        &self,
+        row: &str,
+        g: &tv::Group,
+        w: &tv::Entry,
+        items: Vec<String>,
+        o: cast::Options,
+        conn: &Connection,
+    ) -> fdo::Result<String> {
+        let d = miracast_device(w);
+        if let Some(doc) = items
+            .iter()
+            .find(|i| cast::kind_of(i) == cast::Kind::Document)
+        {
+            if cast::is_url(doc) {
+                return Err(fdo::Error::InvalidArgs(
+                    "a document has to be a file on this computer".into(),
+                ));
+            }
+            let path = std::path::PathBuf::from(doc.strip_prefix("file://").unwrap_or(doc));
+            let name = o.title.clone().unwrap_or_else(|| {
+                path.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            });
+            let out = std::env::temp_dir().join(format!("luch-doc-{}", std::process::id()));
+            let pdf = tokio::task::spawn_blocking(move || cast::to_pdf(&path, &out))
+                .await
+                .map_err(|e| fdo::Error::Failed(e.to_string()))?
+                .map_err(fdo::Error::Failed)?;
+            self.slides_to_miracast(row, g, w, &pdf, &name, o.start.max(0.0) as usize, conn)
+                .await?;
+            return Ok("doc".into());
+        }
+        let photos: Vec<String> = items
+            .iter()
+            .filter(|i| cast::kind_of(i) == cast::Kind::Image)
+            .take(cast::MAX_PHOTOS)
+            .cloned()
+            .collect();
+        if photos.is_empty() {
+            return Err(fdo::Error::NotSupported(format!(
+                "{}: over Miracast this computer shows photos, documents and its screen",
+                w.name
+            )));
+        }
+        // Read here, a link fetched with the headers its page gave.
+        let load: airplay::still::Load = {
+            let (photos, http, headers) = (
+                Arc::new(photos.clone()),
+                self.http.clone(),
+                Arc::new(o.headers.clone()),
+            );
+            Arc::new(move |n| {
+                let (photos, http, headers) = (photos.clone(), http.clone(), headers.clone());
+                Box::pin(async move {
+                    let i = photos.get(n).ok_or("no such photo")?;
+                    if cast::is_url(i) {
+                        let mut get = http.get(i).timeout(Duration::from_secs(20));
+                        for (k, v) in headers.iter() {
+                            get = get.header(k.as_str(), v.as_str());
+                        }
+                        let r = get
+                            .send()
+                            .await
+                            .and_then(|r| r.error_for_status())
+                            .map_err(|e| e.to_string())?;
+                        return r
+                            .bytes()
+                            .await
+                            .map(|b| b.to_vec())
+                            .map_err(|e| e.to_string());
+                    }
+                    let p = i.strip_prefix("file://").unwrap_or(i);
+                    tokio::fs::read(p).await.map_err(|e| format!("{p}: {e}"))
+                })
+            })
+        };
+        let opened = self.open_miracast_for(row, g, w, conn).await?;
+        let pictures = tv::wfd::feed::Pictures {
+            count: photos.len(),
+            index: 0,
+            load,
+            render: Arc::new(|b, size| airplay::still::decode(&b, size)),
+            coder: stills_coder().await?,
+            blank: false,
+        };
+        let (session, states) = tv::wfd::feed::stills(opened, pictures)
+            .await
+            .map_err(|e| fdo::Error::Failed(format!("{}: {e}", w.name)))?;
+        let (session, states) = match o.interval {
+            Some(secs) => tv::album::slideshow(session, states, Duration::from_secs_f64(secs)),
+            None => (session, states),
+        };
+        eprintln!(
+            "[luchd] show: photo x{} to miracast, as stills",
+            photos.len()
+        );
+        self.follow_tv(row, &d, session, states, conn).await;
+        Ok("photo".into())
+    }
+
+    /// A PDF's pages as stills on a Miracast sink (present::Slides, at the sink's mode): the session (turned by
+    /// `photo_index`, `next`, `prev`, `blank`) and the number of pages.
+    #[allow(clippy::too_many_arguments)]
+    async fn slides_to_miracast(
+        &self,
+        row: &str,
+        g: &tv::Group,
+        w: &tv::Entry,
+        pdf: &std::path::Path,
+        name: &str,
+        start: usize,
+        conn: &Connection,
+    ) -> fdo::Result<(tv::Session, usize)> {
+        let p = pdf.to_path_buf();
+        let slides =
+            tokio::task::spawn_blocking(move || present::Slides::new(&p, present::TV_SLIDE))
+                .await
+                .map_err(|e| fdo::Error::Failed(e.to_string()))?
+                .map_err(fdo::Error::Failed)?;
+        let slides = Arc::new(slides);
+        let pages = slides.pages;
+        let start = start.min(pages.saturating_sub(1));
+        // The first slide made before the TV is asked: a missing tool is told now, not as a TV that shows nothing.
+        slides.ready(start).await.map_err(fdo::Error::Failed)?;
+        let s = slides.clone();
+        let load: airplay::still::Load = Arc::new(move |n| {
+            let s = s.clone();
+            Box::pin(async move {
+                s.ready_and_ahead(n).await?;
+                tokio::fs::read(s.path(n)).await.map_err(|e| e.to_string())
+            })
+        });
+        let opened = self.open_miracast_for(row, g, w, conn).await?;
+        let pictures = tv::wfd::feed::Pictures {
+            count: pages,
+            index: start,
+            load,
+            render: Arc::new(|b, size| airplay::still::decode(&b, size)),
+            coder: stills_coder().await?,
+            blank: true,
+        };
+        let (session, states) = tv::wfd::feed::stills(opened, pictures)
+            .await
+            .map_err(|e| fdo::Error::Failed(format!("{}: {e}", w.name)))?;
+        // The slides stay as long as the session: its states end with it.
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let mut states = states;
+            while let Some(v) = states.recv().await {
+                let _ = tx.send(v);
+            }
+            drop(slides);
+        });
+        eprintln!("[luchd] {} shows {name} over miracast", w.name);
+        self.follow_tv(row, &miracast_device(w), session.clone(), rx, conn)
+            .await;
+        Ok((session, pages))
+    }
+
+    /// A Miracast session for what `Cast` sends (tv/wfd/feed.rs `ours`), up to PLAY: over MS-MICE on the LAN, else
+    /// (or when MS-MICE cannot reach it) over Wi-Fi Direct. What this computer shows there now ends first: a sink
+    /// takes one source, and Wi-Fi Direct one TV.
+    async fn open_miracast_for(
+        &self,
+        row: &str,
+        g: &tv::Group,
+        w: &tv::Entry,
+        conn: &Connection,
+    ) -> fdo::Result<tv::wfd::Opened> {
+        if let Some(s) = self.tvs.with(row, |s| s.clone()).await {
+            let _ = s.ask(tv::Ask::Stop).await;
+        }
+        let mirror = self.st.lock().await.mirrors.get(row).cloned();
+        if let Some(m) = mirror {
+            let _ = m.send(mirror::Ctl::Stop).await;
+            let until = Instant::now() + Duration::from_secs(10);
+            while self.st.lock().await.mirrors.contains_key(row) && Instant::now() < until {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+        let ours = tv::wfd::feed::ours();
+        let p2p_way = g.ways.iter().find(|o| o.over_p2p());
+        if !w.over_p2p() {
+            let d = self
+                .tvs
+                .device(&w.id)
+                .ok_or_else(|| fdo::Error::Failed("the TV went away".into()))?;
+            match open_mice(&self.st, conn, d, &self.host, &ours).await {
+                Err(fdo::Error::Failed(why))
+                    if p2p_way.is_some() && tv::wfd::mice::worth_another_way(&why) =>
+                {
+                    eprintln!("[luchd] {why}: trying Wi-Fi Direct");
+                }
+                r => return r,
+            }
+        }
+        let id = p2p_way.map_or(w.id.as_str(), |o| o.id.as_str());
+        if let Some(tv) = p2p::session::held() {
+            return Err(fdo::Error::Failed(format!(
+                "this computer is showing over Wi-Fi Direct to {tv} already: its Wi-Fi has room for one TV that way"
+            )));
+        }
+        let (sys, names) = p2p::services().await.map_err(fdo::Error::Failed)?;
+        let radio = Arc::new(
+            p2p::P2p::open(&sys, &names)
+                .await
+                .map_err(|c| fdo::Error::NotSupported(c.why_not()))?,
+        );
+        let say = |s: p2p::session::Say| eprintln!("[luchd] miracast: {}", s.words());
+        let sink = p2p::session::sink_for(&radio, id, &say)
+            .await
+            .map_err(fdo::Error::Failed)?;
+        luch_proto::crash::private(&sink.name);
+        let want = p2p::Want {
+            name: self.host.clone(),
+            rtsp_port: tv::wfd::RTSP_PORT,
+            within: p2p::session::ALLOW_WITHIN,
+            attempt: 0,
+            any_channel: false,
+        };
+        p2p::session::open(radio, &sink, &want, &ours, &say)
+            .await
+            .map_err(fdo::Error::Failed)
     }
 
     /// Photos mirrored as stills on an AirPlay device, through its pairing (airplay/still.rs).
@@ -8795,6 +9037,37 @@ async fn start_miracast(
 ) -> fdo::Result<()> {
     let (kind, kms, ours) = miracast_offer(source, row).await?;
     let _starting = starting(st.lock().await.mirrors.contains_key(row), row)?;
+    let address = d.address;
+    let opened = open_mice(st, conn, d, host, &ours).await?;
+    let (stop_tx, stop_rx) = mpsc::channel(4);
+    let stats = mirror::Stats::default();
+    {
+        let mut s = st.lock().await;
+        s.mirrors.insert(row.to_string(), stop_tx);
+        s.stats.insert(row.to_string(), stats.clone());
+        s.sources.insert(row.to_string(), source.to_string());
+    }
+    changed(conn).await;
+    let show = MiracastShow {
+        row: row.to_string(),
+        address: v4(address),
+        source: source.to_string(),
+        kind,
+        kms,
+    };
+    tokio::spawn(show.run(st.clone(), conn.clone(), opened, stop_rx, stats));
+    Ok(())
+}
+
+/// Opens a session with a Miracast sink on the LAN (MS-MICE, tv/wfd/mice.rs), offering `ours`, up to PLAY: a PIN
+/// proved a moment ago (Pair) is used once; a sink set to ask for one has its PIN asked for (`ask_pin`) instead.
+async fn open_mice(
+    st: &Shared,
+    conn: &Connection,
+    d: tv::Device,
+    host: &str,
+    ours: &tv::wfd::proto::Ours,
+) -> fdo::Result<tv::wfd::Opened> {
     luch_proto::crash::private(&d.name);
     // A PIN proved a moment ago (Pair) is used once, while the sink still waits for it.
     let ready = {
@@ -8812,34 +9085,16 @@ async fn start_miracast(
         None => tv::wfd::mice::Mice::new(std::net::SocketAddr::new(d.address, d.port), host)
             .map_err(|e| fdo::Error::Failed(format!("{}: {e}", d.name)))?,
     };
-    let opened = match tv::wfd::open(Box::new(reach), &ours, &d.name).await {
-        Ok(o) => o,
+    match tv::wfd::open(Box::new(reach), ours, &d.name).await {
+        Ok(o) => Ok(o),
         // A sink set to ask for a PIN closes a plain invitation: the secure way, with the PIN it shows now.
         Err(e) if e.contains(tv::wfd::mice::REFUSED) => {
             eprintln!("[luchd] {e}: asking for its PIN");
             st.lock().await.mice_pin.insert(d.id.clone());
-            return Err(ask_pin(st, conn, d, host).await);
+            Err(ask_pin(st, conn, d, host).await)
         }
-        Err(e) => return Err(fdo::Error::Failed(e)),
-    };
-    let (stop_tx, stop_rx) = mpsc::channel(4);
-    let stats = mirror::Stats::default();
-    {
-        let mut s = st.lock().await;
-        s.mirrors.insert(row.to_string(), stop_tx);
-        s.stats.insert(row.to_string(), stats.clone());
-        s.sources.insert(row.to_string(), source.to_string());
+        Err(e) => Err(fdo::Error::Failed(e)),
     }
-    changed(conn).await;
-    let show = MiracastShow {
-        row: row.to_string(),
-        address: v4(d.address),
-        source: source.to_string(),
-        kind,
-        kms,
-    };
-    tokio::spawn(show.run(st.clone(), conn.clone(), opened, stop_rx, stats));
-    Ok(())
 }
 
 /// Mirrors to a Miracast sink over Wi-Fi Direct (p2p/session.rs). This returns at once: making the group may take a
@@ -9063,6 +9318,30 @@ async fn start_miracast_p2p(
         }
     });
     Ok(())
+}
+
+/// A Miracast way as a device, for what follows a session (`follow_tv`): its row's name and address.
+fn miracast_device(w: &tv::Entry) -> tv::Device {
+    tv::Device {
+        id: w.id.clone(),
+        kind: tv::Kind::Miracast,
+        name: w.name.clone(),
+        model: w.model.clone(),
+        address: w
+            .address
+            .parse()
+            .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)),
+        port: w.port,
+        ifname: w.ifname.clone(),
+        control: tv::Control::Mice,
+    }
+}
+
+/// How stills are encoded here (airplay/still.rs' `Coder::best`), found once.
+async fn stills_coder() -> fdo::Result<airplay::still::Coder> {
+    tokio::task::spawn_blocking(airplay::still::Coder::best)
+        .await
+        .map_err(|e| fdo::Error::Failed(e.to_string()))
 }
 
 /// How many times a Miracast session over Wi-Fi Direct whose way to the TV gave out is connected again by itself.
@@ -13692,6 +13971,237 @@ mod tests {
                 height: 720
             }
         );
+    }
+
+    /// A Luch on the session bus for a test, with these TVs known: its connection's name and the client's.
+    async fn luch_with_tvs(
+        tvs: Arc<crate::tv::Tvs>,
+    ) -> Option<(zbus::Connection, zbus::Connection, String)> {
+        let Ok(client) = zbus::Connection::session().await else {
+            eprintln!("no session bus: skipped");
+            return None;
+        };
+        let (discovery, _worker) = crate::discovery::Discovery::new();
+        let shared = crate::Shared::default();
+        let finder = crate::find::Finder::new(crate::find::Ctx {
+            st: shared.clone(),
+            sender_id: "test".into(),
+            host: "Linux Laptop".into(),
+            discovery: discovery.clone(),
+        });
+        let luch = crate::Luch {
+            st: shared,
+            sender_id: "test".into(),
+            host: "Linux Laptop".into(),
+            discovery,
+            ident: None,
+            finder,
+            tvs,
+            http: reqwest::Client::new(),
+            upd: Default::default(),
+        };
+        let server = zbus::connection::Builder::session()
+            .unwrap()
+            .serve_at(p::DBUS_PATH, luch)
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let dest = server.unique_name().unwrap().to_string();
+        Some((server, client, dest))
+    }
+
+    /// Pictures of one grey each, as PNG files GStreamer reads back; None (said) without pngenc here.
+    fn grey_pngs(levels: &[u32]) -> Option<Vec<String>> {
+        use gstreamer as gst;
+        use gstreamer::prelude::*;
+        gst::init().ok()?;
+        if gst::ElementFactory::find("pngenc").is_none() {
+            eprintln!("no pngenc in GStreamer here: skipped");
+            return None;
+        }
+        let dir = std::env::temp_dir().join(format!("luch-grey-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut out = Vec::new();
+        for (i, l) in levels.iter().enumerate() {
+            let path = dir.join(format!("photo-{i}.png"));
+            // A grey of Y = l (BT.601 limited range: RGB v gives Y 16 + 219 v / 255).
+            let v = ((*l as f64 - 16.0) * 255.0 / 219.0).round() as u32;
+            let p = gst::parse::launch(&format!(
+                "videotestsrc num-buffers=1 pattern=solid-color foreground-color={:#010x} \
+                 ! video/x-raw,format=RGB,width=320,height=180 ! pngenc ! filesink location={}",
+                0xff00_0000u32 | v << 16 | v << 8 | v,
+                path.display()
+            ))
+            .unwrap();
+            p.set_state(gst::State::Playing).unwrap();
+            let bus = p.bus().unwrap();
+            bus.timed_pop_filtered(
+                gst::ClockTime::from_seconds(10),
+                &[gst::MessageType::Eos, gst::MessageType::Error],
+            );
+            let _ = p.set_state(gst::State::Null);
+            out.push(path.to_string_lossy().into_owned());
+        }
+        Some(out)
+    }
+
+    /// `Cast` of photos to a TV that is only a Miracast sink (over the network): they go as stills in the session's
+    /// stream, an album turned by MediaCmd, told as MediaStateChanged, until StopCast tears the session down.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn photos_go_to_a_miracast_tv_as_stills() {
+        use crate::tv::wfd::{fake_sink, mice, tests as wt};
+        let _seen = crate::p2p::sightings::isolated().await;
+        let Some(photos) = grey_pngs(&[60, 180]) else {
+            return;
+        };
+        let mut sink =
+            fake_sink::FakeSink::start(wt::profile(wt::SAMSUNG_AGENT, wt::SAMSUNG)).await;
+        socket2::SockRef::from(&sink.rtp)
+            .set_recv_buffer_size(8 << 20)
+            .unwrap();
+        let txt = HashMap::from([(
+            "container_id".to_string(),
+            "5f1c2e3d-0000-1000-8000-00000000cc01".to_string(),
+        )]);
+        let d = mice::device("[TV] Samsung", "127.0.0.1", sink.mice.port(), &txt).unwrap();
+        let id = d.id.clone();
+        let tvs = crate::tv::Tvs::new();
+        tvs.saw(d);
+        let Some((_server, client, dest)) = luch_with_tvs(tvs).await else {
+            return;
+        };
+        let call = |m: &'static str, body: Value| {
+            let (client, dest, id) = (client.clone(), dest.clone(), id.clone());
+            async move {
+                let r = match m {
+                    "Cast" => {
+                        let items: Vec<String> = serde_json::from_value(body).unwrap();
+                        client
+                            .call_method(
+                                Some(dest.as_str()),
+                                p::DBUS_PATH,
+                                Some(p::DBUS_NAME),
+                                m,
+                                &(id, items, ""),
+                            )
+                            .await
+                    }
+                    "MediaCmd" => {
+                        client
+                            .call_method(
+                                Some(dest.as_str()),
+                                p::DBUS_PATH,
+                                Some(p::DBUS_NAME),
+                                m,
+                                &(id, body.to_string()),
+                            )
+                            .await
+                    }
+                    _ => {
+                        client
+                            .call_method(
+                                Some(dest.as_str()),
+                                p::DBUS_PATH,
+                                Some(p::DBUS_NAME),
+                                m,
+                                &(id,),
+                            )
+                            .await
+                    }
+                };
+                r.map(|_| ()).map_err(|e| e.to_string())
+            }
+        };
+        let rule = zbus::MatchRule::builder()
+            .msg_type(zbus::message::Type::Signal)
+            .member("MediaStateChanged")
+            .unwrap()
+            .build();
+        let mut states = zbus::MessageStream::for_match_rule(rule, &client, None)
+            .await
+            .unwrap();
+        async fn state_of(states: &mut zbus::MessageStream) -> Value {
+            let m = tokio::time::timeout(Duration::from_secs(10), states.next())
+                .await
+                .expect("no MediaStateChanged")
+                .unwrap()
+                .unwrap();
+            let (_, v): (String, String) = m.body().deserialize().unwrap();
+            serde_json::from_str::<Value>(&v).unwrap()
+        }
+        // Devices says it takes photos and files now, Miracast its way for them.
+        let devices: String = client
+            .call_method(
+                Some(dest.as_str()),
+                p::DBUS_PATH,
+                Some(p::DBUS_NAME),
+                "Devices",
+                &(),
+            )
+            .await
+            .unwrap()
+            .body()
+            .deserialize()
+            .unwrap();
+        let devices: Value = serde_json::from_str(&devices).unwrap();
+        let row = devices
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["id"] == id)
+            .unwrap();
+        for c in ["mirror", "media", "photo", "doc"] {
+            assert!(row["can"].as_array().unwrap().contains(&json!(c)), "{row}");
+        }
+
+        call("Cast", json!(photos)).await.unwrap();
+        sink.until(|s| *s == fake_sink::Seen::Playing).await;
+        let ts = fake_sink::capture_in_background(sink.rtp.try_clone().unwrap());
+        let first = state_of(&mut states).await;
+        assert_eq!(
+            (first["photos"].as_u64(), first["photo_index"].as_u64()),
+            (Some(2), Some(0))
+        );
+        let wait = |n: usize| {
+            let ts = ts.clone();
+            async move {
+                let until = Instant::now() + Duration::from_secs(10);
+                while ts.lock().unwrap().video.len() < n {
+                    assert!(Instant::now() < until, "the TV got no pictures");
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        };
+        wait(20).await;
+        let luma = |ts: &std::sync::Mutex<fake_sink::Ts>| {
+            let aus = fake_sink::access_units(&ts.lock().unwrap());
+            fake_sink::decode_h264(&aus).map(|d| d.unwrap().last().unwrap().luma)
+        };
+        {
+            let t = ts.lock().unwrap();
+            assert!(t.errors.is_empty(), "{:?}", t.errors);
+            assert!(t.video.iter().any(|v| v.nals() == [9, 7, 8, 5]));
+        }
+        if let Some(l) = luma(&ts) {
+            assert!((l - 60.0).abs() < 3.0, "{l}");
+        }
+        call("MediaCmd", json!({"do": "next"})).await.unwrap();
+        assert_eq!(state_of(&mut states).await["photo_index"], 1);
+        let n = ts.lock().unwrap().video.len();
+        wait(n + 5).await;
+        if let Some(l) = luma(&ts) {
+            assert!((l - 180.0).abs() < 3.0, "{l}");
+        }
+        call("StopCast", Value::Null).await.unwrap();
+        sink.until(|s| *s == fake_sink::Seen::TeardownTrigger).await;
+        loop {
+            let v = state_of(&mut states).await;
+            if v["state"] == "stopped" {
+                assert_eq!(v["reason"], "sender");
+                break;
+            }
+        }
     }
 
     /// `Mirror(id, "virtual")` to a Miracast sink over the network: the second screen is captured at the mode the

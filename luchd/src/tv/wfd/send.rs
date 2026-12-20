@@ -173,6 +173,32 @@ impl Sender {
         self.flush(st, now);
     }
 
+    /// Between pictures that come seldom (a still whose IDR goes again now and then): a PCR now, PAT/PMT when due,
+    /// and null packets up to the floor rate, so the sink keeps its clock and its rate.
+    pub fn idle(&self) {
+        if self.paused() {
+            return;
+        }
+        let mut st = self.st.lock().unwrap();
+        let now = self.now();
+        let st = &mut *st;
+        if st.offset.is_none() {
+            return; // no picture yet: nothing to keep up
+        }
+        self.timing(st, now, true);
+        let (since, sent) = st.since_video;
+        let dt = now.saturating_sub(since).min(33_333);
+        let want = self.knobs.floor_kbps as u64 * dt / 8_000;
+        let have = sent + st.out.len() as u64;
+        if want > have {
+            let n = ((want - have) / TS as u64) as usize;
+            Mux::nulls(n, &mut st.out);
+            self.counters.nulls.fetch_add(n as u64, Ordering::Relaxed);
+        }
+        self.flush(st, now);
+        st.since_video = (now, 0);
+    }
+
     pub fn paused(&self) -> bool {
         self.paused.load(Ordering::Relaxed)
     }
