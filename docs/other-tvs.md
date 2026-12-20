@@ -17,23 +17,27 @@ measured on a real TV.
 | One photo | the receiver shows it | LOAD of the picture | `PUT /photo` (a JPEG), else mirrored as a still | SetAVTransportURI of an `imageItem.photo` | a still in the stream (an IDR, then skipped pictures at the mode's rate) |
 | Several photos (an album) | the receiver turns them | one LOAD a turn, the app stays; *~0.2-0.5 s* a turn | mirrored as stills, one session; *~0.2-0.4 s* a turn | SetAVTransportURI + Play a turn; *0.3-1.5 s* | stills, one session; a turn the next photo's encode and a frame (*~0.05-0.3 s*) |
 | A slideshow (`interval`) | the receiver's own | luchd turns every `interval` s (at least 2); pause/play hold it | the same | the same | the same |
-| A presentation (`Present`, a PDF, .odp, .pptx) | the receiver draws the PDF at its resolution: laser, ink, blank; ~30 ms a turn | each page a 1920x1080 JPEG made here (bars kept), shown as a photo; blank as a black picture; *~0.2-0.5 s* a turn | each page mirrored as a still; *~0.2-0.4 s* a turn; no blank | each page a JPEG, as on Cast; blank; *0.3-1.5 s* a turn | refused with what to do instead: mirror a second screen and present there |
+| A presentation (`Present`, a PDF, .odp, .pptx) | the receiver draws the PDF at its resolution: laser, ink, blank; ~30 ms a turn | each page a 1920x1080 JPEG made here (bars kept), shown as a photo; blank as a black picture; *~0.2-0.5 s* a turn | each page mirrored as a still; *~0.2-0.4 s* a turn; no blank | each page a JPEG, as on Cast; blank; *0.3-1.5 s* a turn | each page a still in the stream (as for photos, made from the same 1920x1080 JPEG); blank as a black still; ~65 ms a turn against the fake sink (VA-API, 1080p), *on a TV the decode more* |
 | This screen | 15-40 ms | Cast Streaming, ~130-250 ms at a 100 ms delay | AirPlay mirroring, 75-170 ms lead | a live MPEG-TS, seconds late: the last resort (below) | ~100-250 ms |
 | A second monitor (`Mirror` "virtual") | at the receiver's own size | at the TV's size (1920x1080, or `LUCH_SIZE`), no bars | at the size the device announces | the same live MPEG-TS, 1920x1080 | at the mode the sink agreed |
 
 How a presentation reaches a TV without Luch (`Present`, `Cast` of a document): the way is the TV's best for "doc"
-(`tv::RANKING`: Luch, Cast, AirPlay, DLNA), so a TV with Luch keeps the receiver's own document view. The pages are made
+(`tv::RANKING`: Luch, Cast, AirPlay, DLNA, then Miracast), so a TV with Luch keeps the receiver's own document view. The pages are made
 here (`present::Slides`: poppler's `pdftoppm`, or `mutool`, then GStreamer fits the page into 1920x1080 with black bars
 and makes a JPEG; without GStreamer's `jpegenc`, pdftoppm's own JPEG at that width), the one shown first before the TV
 is asked, each next one when first shown and the two after it (and the one before) ahead, so a turn waits only for the
 TV. They are served by luchd's file server to that TV only and gone with the session. The presenter view on this
 computer (notes, timer, both slides) works as with Luch: its page turns go to the TV's session, and a turn from
 elsewhere (`luchctl page`, `MediaCmd`, the TV's remote where it has one) comes back to it. The laser pointer and the ink
-need a receiver that draws them: on these TVs they are not shown.
+need a receiver that draws them: on these TVs they are not shown (on Miracast too: the pages are drawn by poppler
+alone, and a pointer drawn in would mean an encode per move).
 
-When the slides as pictures are not enough, mirror instead: a TV reached only by Miracast, a deck whose animations,
-transitions or videos matter, or a PDF viewer the person wants to drive. `Present` to a Miracast-only TV says so;
-`luchctl mirror <tv> virtual` gives a second screen at the TV's size (Cast Streaming, Miracast or AirPlay, whichever
+A TV reached only by Miracast gets the same pages as stills in its session's stream (tv/wfd/feed.rs, as for photos
+there): each page's JPEG fitted into the sink's mode and encoded as an IDR in Constrained Baseline, then pictures that
+skip it at the mode's rate; blank is a black still.
+
+When the slides as pictures are not enough, mirror instead: a deck whose animations, transitions or videos matter,
+or a PDF viewer the person wants to drive. `luchctl mirror <tv> virtual` gives a second screen at the TV's size (Cast Streaming, Miracast or AirPlay, whichever
 the TV ranks first), and the presentation app's own full-screen mode goes there.
 
 ## The ways, side by side

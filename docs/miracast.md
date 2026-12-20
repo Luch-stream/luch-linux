@@ -133,6 +133,11 @@ earlier show on that TV ends first), offering H.264 in Constrained Baseline only
   between (`Sender::idle`). Turns: `MediaCmd` `next`, `prev`, `photo_index`, as for AirPlay's stills; the album's
   state (`photos`, `photo_index`) comes as `MediaStateChanged`. A turn takes the encode of the next photo (a few tens
   of ms at 1080p on VA-API) and one frame.
+- **Presentations** (`Present`, `Cast` of a PDF or an office file): each page is made as for the other TVs without
+  Luch (present::Slides: a 1920x1080 JPEG, the next ones ahead), then shown as a still as above; the presenter view
+  turns them (`photo_index`), `Annotate` blank sends a black still and back. The laser pointer and ink are not
+  drawn (as on Cast, AirPlay and DLNA). A turn took ~65 ms to the sink against the fake (VA-API at 1080p: the
+  JPEG decoded and fitted, the encode, a frame).
 - `StopCast` ends the session as StopMirror does (the TEARDOWN trigger, then the link); the TV's own end is told as
   a stop "by the receiver", the link lost as "gone".
 
@@ -277,7 +282,7 @@ for both ways.
   GStreamer's H.264 decoder (where there is one) as the photo shown, for I_PCM and each encoder here; a turn, black,
   and the sink's M13 each bring the right picture's IDR, the idr_pic_ids alternating; StopCast tears the session
   down; the sink's TEARDOWN ends the show; and `Cast` of two PNGs over D-Bus to a MICE fake sink, turned by
-  `MediaCmd`.
+  `MediaCmd`; `Present` of a two-page PDF the same way, turned by `MediaCmd` and blacked out by `Annotate`.
 
 ## Not done
 
@@ -330,10 +335,12 @@ None of this has met real hardware yet. Mirror with `luchctl mirror <id> fast`, 
    - Expect 100-250 ms. Note the TV's picture mode (Game mode on/off).
 5. **IDR**: walk out of Wi-Fi range for a second. The sink should send M13, `idr_requests` should rise, and the
    picture should come back within a frame or two.
-6. **Photos**: `luchctl cast <TV> a.jpg b.jpg c.jpg`, then `luchctl next` / `prev`: each picture sharp and whole,
+6. **Photos**: `luchctl cast <TV> a.jpg b.jpg c.jpg`, then `luchctl media <TV> next` / `prev`: each picture sharp and whole,
    a turn within a second; leave one shown for 2 minutes (no teardown, no "no signal"). Note the time to the first
    picture.
-7. Note every prompt the sink shows, and each User-Agent and M3 answer (`luchd` logs them) for new golden tests.
+7. **A presentation**: `luchctl present <TV> deck.pdf`, turn with the presenter view's keys and a clicker, B for
+   black; note how long a turn takes to show (240 fps video of the laptop's key and the TV).
+8. Note every prompt the sink shows, and each User-Agent and M3 answer (`luchd` logs them) for new golden tests.
 
 ## Sources
 

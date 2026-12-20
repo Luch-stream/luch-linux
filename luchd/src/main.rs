@@ -2492,11 +2492,20 @@ impl Luch {
             match tv::best_for(g, "doc") {
                 Some(w) if w.kind == tv::Kind::Luch => {}
                 Some(w) => {
-                    let d = self
-                        .tvs
-                        .device(&w.id)
-                        .ok_or_else(|| fdo::Error::Failed("the TV went away".into()))?;
-                    let (session, pages) = self.slides_to_tv(&row, &d, &pdf, &name, 0, conn).await?;
+                    // A Miracast sink gets each page as a still in its stream (tv/wfd/feed.rs).
+                    let (session, pages, tv_name) = if w.kind == tv::Kind::Miracast {
+                        let (s, n) = self
+                            .slides_to_miracast(&row, g, w, &pdf, &name, 0, conn)
+                            .await?;
+                        (s, n, w.name.clone())
+                    } else {
+                        let d = self
+                            .tvs
+                            .device(&w.id)
+                            .ok_or_else(|| fdo::Error::Failed("the TV went away".into()))?;
+                        let (s, n) = self.slides_to_tv(&row, &d, &pdf, &name, 0, conn).await?;
+                        (s, n, d.name.clone())
+                    };
                     let (cmd, events) = tv::album::deck(session);
                     let srv = PRESENTER
                         .get_or_try_init(present::Server::start)
@@ -2504,7 +2513,7 @@ impl Luch {
                         .map_err(|e| fdo::Error::Failed(format!("presenter view: {e}")))?;
                     let show = present::Show::new(
                         row,
-                        d.name.clone(),
+                        tv_name,
                         name,
                         pdf,
                         notes,
@@ -2929,7 +2938,7 @@ impl Luch {
             None | Some("") | Some("auto") => None,
             Some(t) => Some(tv::Kind::parse(t).ok_or_else(|| {
                 fdo::Error::InvalidArgs(format!(
-                    "transport must be luch, cast, airplay or dlna, not {t}"
+                    "transport must be luch, cast, airplay, dlna or miracast, not {t}"
                 ))
             })?),
         };
@@ -14202,6 +14211,193 @@ mod tests {
                 break;
             }
         }
+    }
+
+    /// A PDF of one grey page each (`levels`, 0-1), 16:9: what pdftoppm draws for a presentation's pages.
+    fn grey_pdf(levels: &[f64]) -> std::path::PathBuf {
+        let n = levels.len();
+        let mut objs = vec![
+            "<</Type/Catalog/Pages 2 0 R>>".to_string(),
+            format!(
+                "<</Type/Pages/Kids[{}]/Count {n}>>",
+                (0..n)
+                    .map(|i| format!("{} 0 R", 3 + 2 * i))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ),
+        ];
+        for (i, l) in levels.iter().enumerate() {
+            objs.push(format!(
+                "<</Type/Page/Parent 2 0 R/MediaBox[0 0 160 90]/Contents {} 0 R>>",
+                4 + 2 * i
+            ));
+            let c = format!("{l} g 0 0 160 90 re f");
+            objs.push(format!("<</Length {}>>stream\n{c}\nendstream", c.len()));
+        }
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let mut at = Vec::new();
+        for (i, o) in objs.iter().enumerate() {
+            at.push(pdf.len());
+            pdf.extend(format!("{} 0 obj{o}endobj\n", i + 1).bytes());
+        }
+        let xref = pdf.len();
+        pdf.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).bytes());
+        for a in at {
+            pdf.extend(format!("{a:010} 00000 n \n").bytes());
+        }
+        pdf.extend(
+            format!(
+                "trailer<</Size {}/Root 1 0 R>>\nstartxref\n{xref}\n%%EOF\n",
+                objs.len() + 1
+            )
+            .bytes(),
+        );
+        let path =
+            std::env::temp_dir().join(format!("luch-grey-{}.pdf", uuid::Uuid::new_v4().simple()));
+        std::fs::write(&path, pdf).unwrap();
+        path
+    }
+
+    /// A presentation on a TV that is only a Miracast sink: each page a still in its stream, turned by MediaCmd (as
+    /// the presenter view turns them), blacked out by Annotate's blank, until StopCast.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_presentation_goes_to_a_miracast_tv_page_by_page() {
+        use crate::tv::wfd::{fake_sink, mice, tests as wt};
+        let _seen = crate::p2p::sightings::isolated().await;
+        if std::process::Command::new("pdftoppm")
+            .arg("-v")
+            .output()
+            .is_err()
+        {
+            return eprintln!("no pdftoppm here: skipped");
+        }
+        let pdf = grey_pdf(&[0.2, 0.8]);
+        let mut sink =
+            fake_sink::FakeSink::start(wt::profile(wt::SAMSUNG_AGENT, wt::SAMSUNG)).await;
+        socket2::SockRef::from(&sink.rtp)
+            .set_recv_buffer_size(8 << 20)
+            .unwrap();
+        let txt = HashMap::from([(
+            "container_id".to_string(),
+            "5f1c2e3d-0000-1000-8000-00000000cc02".to_string(),
+        )]);
+        let d = mice::device("[TV] Samsung", "127.0.0.1", sink.mice.port(), &txt).unwrap();
+        let id = d.id.clone();
+        let tvs = crate::tv::Tvs::new();
+        tvs.saw(d);
+        let Some((_server, client, dest)) = luch_with_tvs(tvs).await else {
+            return;
+        };
+        let call = |m: &'static str, arg: String| {
+            let (client, dest, id) = (client.clone(), dest.clone(), id.clone());
+            async move {
+                let r = if arg.is_empty() {
+                    client
+                        .call_method(
+                            Some(dest.as_str()),
+                            p::DBUS_PATH,
+                            Some(p::DBUS_NAME),
+                            m,
+                            &(id,),
+                        )
+                        .await
+                } else {
+                    client
+                        .call_method(
+                            Some(dest.as_str()),
+                            p::DBUS_PATH,
+                            Some(p::DBUS_NAME),
+                            m,
+                            &(id, arg),
+                        )
+                        .await
+                };
+                r.map(|_| ()).map_err(|e| e.to_string())
+            }
+        };
+        // `Cast` of the PDF: `Present` takes the same slides_to_miracast, with the presenter view in front (whose
+        // server is one for the whole process: tv::tests' own test of it runs it).
+        client
+            .call_method(
+                Some(dest.as_str()),
+                p::DBUS_PATH,
+                Some(p::DBUS_NAME),
+                "Cast",
+                &(id.clone(), vec![pdf.to_string_lossy().into_owned()], ""),
+            )
+            .await
+            .unwrap();
+        sink.until(|s| *s == fake_sink::Seen::Playing).await;
+        let ts = fake_sink::capture_in_background(sink.rtp.try_clone().unwrap());
+        let wait = |n: usize| {
+            let ts = ts.clone();
+            async move {
+                let until = Instant::now() + Duration::from_secs(10);
+                while ts.lock().unwrap().video.len() < n {
+                    assert!(Instant::now() < until, "the TV got no pictures");
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                ts.lock().unwrap().video.len()
+            }
+        };
+        let luma = |ts: &std::sync::Mutex<fake_sink::Ts>| {
+            let aus = fake_sink::access_units(&ts.lock().unwrap());
+            fake_sink::decode_h264(&aus).map(|d| d.unwrap().last().unwrap().luma)
+        };
+        // Page 1, then page 2 as the presenter view turns it, then black and back.
+        wait(10).await;
+        assert!(ts.lock().unwrap().errors.is_empty());
+        if let Some(l) = luma(&ts) {
+            assert!((l - 60.0).abs() < 6.0, "page 1: {l}");
+        }
+        let t = Instant::now();
+        call(
+            "MediaCmd",
+            json!({"do": "photo_index", "index": 1}).to_string(),
+        )
+        .await
+        .unwrap();
+        eprintln!("a page turned in {} ms", t.elapsed().as_millis());
+        // Counted from the answer: the page is shown from the next frame on.
+        let n = ts.lock().unwrap().video.len();
+        wait(n + 5).await;
+
+        if let Some(l) = luma(&ts) {
+            assert!((l - 191.0).abs() < 6.0, "page 2: {l}");
+        }
+        call("Annotate", json!({"t": "blank", "on": true}).to_string())
+            .await
+            .unwrap();
+        let n = ts.lock().unwrap().video.len();
+        wait(n + 5).await;
+
+        if let Some(l) = luma(&ts) {
+            assert!((l - 16.0).abs() < 2.0, "black: {l}");
+        }
+        call("Annotate", json!({"t": "blank", "on": false}).to_string())
+            .await
+            .unwrap();
+        let n = ts.lock().unwrap().video.len();
+        wait(n + 5).await;
+
+        if let Some(l) = luma(&ts) {
+            assert!((l - 191.0).abs() < 6.0, "page 2 again: {l}");
+        }
+        // The laser pointer needs a receiver that draws it.
+        let e = call(
+            "Annotate",
+            json!({"t": "pointer", "x": 0.5, "y": 0.5}).to_string(),
+        )
+        .await
+        .unwrap_err();
+        assert!(e.contains("pointer"), "{e}");
+        call("StopCast", String::new()).await.unwrap();
+        sink.until(|s| *s == fake_sink::Seen::TeardownTrigger).await;
+        assert!(
+            ts.lock().unwrap().errors.is_empty(),
+            "{:?}",
+            ts.lock().unwrap().errors
+        );
     }
 
     /// `Mirror(id, "virtual")` to a Miracast sink over the network: the second screen is captured at the mode the
