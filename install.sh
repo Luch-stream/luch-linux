@@ -640,14 +640,28 @@ t "Luch $version is installed." "Луч $version установлен." \
 [ "$STARTED" = 1 ] || t "Its service did not start here: log out and back in, or run: $BIN/luchd" \
     "Его служба здесь не запустилась: выйдите из сеанса и войдите снова, или запустите: $BIN/luchd" \
     "Його служба тут не запустилася: вийдіть із сеансу та ввійдіть знову або запустіть: $BIN/luchd"
-[ "$GPU" = nvidia ] && t "Note: NVIDIA graphics cannot send the picture yet (no VA-API encoder); casting files works." \
-    "Учтите: видеокарты NVIDIA пока не могут передавать картинку (нет кодировщика VA-API); показ файлов работает." \
-    "Зауважте: відеокарти NVIDIA поки не можуть передавати картинку (немає кодувальника VA-API); показ файлів працює."
+# Without a VA-API encoder luchd encodes the picture on the CPU (GStreamer's x264enc or openh264enc): slower, more
+# delay, but it works (a PinePhone, NVIDIA).
+SOFT=
+if have gst-inspect-1.0; then
+    for e in x264enc openh264enc; do gst-inspect-1.0 "$e" >/dev/null 2>&1 && SOFT=$e && break; done
+fi
+if [ "$GPU" = nvidia ] && [ -z "$SOFT" ]; then
+    t "Note: NVIDIA graphics cannot send the picture yet (no VA-API encoder, nor x264enc or openh264enc to encode on the processor); casting files works." \
+        "Учтите: видеокарты NVIDIA пока не могут передавать картинку (нет кодировщика VA-API, нет и x264enc или openh264enc для кодирования процессором); показ файлов работает." \
+        "Зауважте: відеокарти NVIDIA поки не можуть передавати картинку (немає кодувальника VA-API, немає й x264enc чи openh264enc для кодування процесором); показ файлів працює."
+fi
 # The VA plugin registers vapostproc only when a VA-API driver for the GPU answers: the packages alone do not show it.
 if [ "$GPU" != nvidia ] && have gst-inspect-1.0 && ! gst-inspect-1.0 vapostproc >/dev/null 2>&1; then
-    t "GStreamer finds no VA-API video processing (vapostproc): showing the screen will not work until the GPU's VA-API driver works (vainfo tells). The packages for it: $(packages | tr ' ' '\n' | grep -E 'plugins-bad|plugin-va|^libva|va-driver|media-driver|mesa' | tr '\n' ' ')" \
-        "GStreamer не находит обработку видео VA-API (vapostproc): показ экрана не заработает, пока не заработает драйвер VA-API видеокарты (покажет vainfo). Пакеты для этого: $(packages | tr ' ' '\n' | grep -E 'plugins-bad|plugin-va|^libva|va-driver|media-driver|mesa' | tr '\n' ' ')" \
-        "GStreamer не знаходить обробку відео VA-API (vapostproc): показ екрана не запрацює, доки не запрацює драйвер VA-API відеокарти (покаже vainfo). Пакети для цього: $(packages | tr ' ' '\n' | grep -E 'plugins-bad|plugin-va|^libva|va-driver|media-driver|mesa' | tr '\n' ' ')"
+    if [ -n "$SOFT" ]; then
+        t "GStreamer finds no VA-API video processing (vapostproc): the screen is encoded on the processor ($SOFT), with more delay and a lower frame rate. A working VA-API driver makes it faster (vainfo tells)." \
+            "GStreamer не находит обработку видео VA-API (vapostproc): экран кодируется процессором ($SOFT), с большей задержкой и меньшей частотой кадров. С рабочим драйвером VA-API будет быстрее (покажет vainfo)." \
+            "GStreamer не знаходить обробку відео VA-API (vapostproc): екран кодується процесором ($SOFT), з більшою затримкою та меншою частотою кадрів. З робочим драйвером VA-API буде швидше (покаже vainfo)."
+    else
+        t "GStreamer finds no VA-API video processing (vapostproc): showing the screen will not work until the GPU's VA-API driver works (vainfo tells). The packages for it: $(packages | tr ' ' '\n' | grep -E 'plugins-bad|plugin-va|^libva|va-driver|media-driver|mesa' | tr '\n' ' ')" \
+            "GStreamer не находит обработку видео VA-API (vapostproc): показ экрана не заработает, пока не заработает драйвер VA-API видеокарты (покажет vainfo). Пакеты для этого: $(packages | tr ' ' '\n' | grep -E 'plugins-bad|plugin-va|^libva|va-driver|media-driver|mesa' | tr '\n' ' ')" \
+            "GStreamer не знаходить обробку відео VA-API (vapostproc): показ екрана не запрацює, доки не запрацює драйвер VA-API відеокарти (покаже vainfo). Пакети для цього: $(packages | tr ' ' '\n' | grep -E 'plugins-bad|plugin-va|^libva|va-driver|media-driver|mesa' | tr '\n' ' ')"
+    fi
 fi
 [ "$FAMILY" = fedora ] && [ "$GPU" = amd ] &&
     t "Fedora's AMD video driver has no H.264/HEVC encoder: for older Radeons install mesa-va-drivers-freeworld from RPM Fusion." \
