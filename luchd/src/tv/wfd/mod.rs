@@ -9,6 +9,7 @@
 pub mod dtls;
 pub mod feed;
 pub mod mice;
+pub mod playback;
 pub mod proto;
 pub mod quirks;
 pub mod rtsp;

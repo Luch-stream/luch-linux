@@ -53,7 +53,8 @@ Chromecasts and Google TVs (mDNS `_googlecast._tcp` through Avahi, ids `cast:<id
 M-SEARCH for `MediaRenderer:1` at start, every minute and on `Refresh`, ids `dlna:<UDN>`). A TV is one row whatever
 it speaks: the ways that share an address are put together, and the best one names the row and is used, Luch first,
 then Cast, then DLNA. `Devices` tells the kind and every way; the `transport` option of `Cast` picks another one.
-Miracast sinks are rows too, and only mirror ([miracast.md](miracast.md)): on the network (MS-MICE, mDNS
+Miracast sinks are rows too ([miracast.md](miracast.md)): they mirror, and take files as a stream made here (photos and
+pages as stills, videos and sounds decoded and encoded again), last of the ways for `Cast`; on the network (MS-MICE, mDNS
 `_display._tcp`, ids `miracast:<container_id>`) and over Wi-Fi Direct (heard by `Find("miracast")`, ids
 `miracast:<its P2P address>`, [wifi-direct.md](wifi-direct.md)). A TV both ways is one row; `Mirror` tries MS-MICE
 (no radio change) and goes on to Wi-Fi Direct by itself when MICE cannot reach the sink (not after a PIN asked for or

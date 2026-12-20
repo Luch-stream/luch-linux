@@ -1375,3 +1375,249 @@ async fn stills_end_when_the_sink_tears_down() {
     .unwrap();
     assert_eq!(end["reason"], "receiver");
 }
+
+// ---------- files decoded and encoded again (playback.rs) ----------
+
+/// The encoder for the tests: x264 where it is (the same pictures on every machine), else the best here; None (said)
+/// when nothing encodes.
+fn file_encoder() -> Option<String> {
+    let e = ["x264enc", "openh264enc", "vah264enc"]
+        .into_iter()
+        .find(|e| super::playback::encodes_for_tests(e))
+        .map(String::from);
+    if e.is_none() {
+        eprintln!("no H.264 encoder in GStreamer here: skipped");
+    }
+    e
+}
+
+/// The next state the session tells, within 10 s.
+async fn told(states: &mut mpsc::UnboundedReceiver<Value>, want: impl Fn(&Value) -> bool) -> Value {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let v = states.recv().await.expect("the states ended");
+            if want(&v) {
+                return v;
+            }
+        }
+    })
+    .await
+    .expect("no such state")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_video_file_plays_on_a_sink_encoded_here_and_obeys_its_controls() {
+    let Some(enc) = file_encoder() else { return };
+    let clip = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/media/clip-subs.mp4");
+    let mut sink = FakeSink::start(profile("MSMiracastSink/10.0", MICROSOFT)).await;
+    let o = opened_for_files(&mut sink, "Office PC").await;
+    let ts = fake_sink::capture_in_background(sink.rtp.try_clone().unwrap());
+    let p = super::playback::Play {
+        item: clip.into(),
+        title: "Holiday".into(),
+        encoder: Some(enc.clone()),
+        ..Default::default()
+    };
+    let (s, mut states) = super::playback::play(o, p).await.unwrap();
+    let first = told(&mut states, |v| v["state"] == "playing").await;
+    assert!(
+        (first["dur"].as_f64().unwrap() - 9.0).abs() < 0.2,
+        "{first}"
+    );
+    // A second of it: pictures at the mode's 60 (the clip's 24 made up to it), its sound as LPCM.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    {
+        let t = ts.lock().unwrap();
+        assert!(t.errors.is_empty(), "{:?}", t.errors);
+        assert!(t.video.len() > 40, "{} pictures", t.video.len());
+        assert_eq!(t.video[0].nals()[..3], [9, 7, 8], "{:?}", t.video[0].nals());
+        assert!(t.audio.len() > 50, "{} sound PES", t.audio.len());
+        assert!(t.max_pcr_gap_ms() <= 40.0, "{}", t.max_pcr_gap_ms());
+    }
+    if let Some(d) = decoded(&ts) {
+        assert!(d.len() > 40, "{} decoded", d.len());
+        assert!(d.iter().all(|p| (p.w, p.h) == (640, 480)), "{:?}", d[0]);
+    }
+    // Paused: no pictures, the clock goes on.
+    s.ask(tv::Ask::Cmd(json!({"do": "pause"}))).await.unwrap();
+    let v = told(&mut states, |v| v["state"] == "paused").await;
+    let at = v["pos"].as_f64().unwrap();
+    assert!(at > 0.8, "{v}");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (pictures, pcrs) = {
+        let t = ts.lock().unwrap();
+        (t.video.len(), t.pcrs.len())
+    };
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    {
+        let t = ts.lock().unwrap();
+        assert!(
+            t.video.len() <= pictures + 1,
+            "{} after {pictures}",
+            t.video.len()
+        );
+        assert!(t.pcrs.len() > pcrs + 10, "the PCR stopped while paused");
+    }
+    // Sought near the end, playing again: a keyframe there, then it plays out and the session ends by itself.
+    s.ask(tv::Ask::Cmd(json!({"do": "seek", "pos": 7.0})))
+        .await
+        .unwrap();
+    s.ask(tv::Ask::Cmd(json!({"do": "play"}))).await.unwrap();
+    let v = told(&mut states, |v| {
+        v["state"] == "playing" && v["pos"].as_f64() >= Some(6.5)
+    })
+    .await;
+    assert!(v["pos"].as_f64().unwrap() < 8.5, "{v}");
+    // The sink asks for a keyframe: the encoder makes one.
+    let idrs = |t: &fake_sink::Ts| t.video.iter().filter(|v| v.nals().contains(&5)).count();
+    let before = idrs(&ts.lock().unwrap());
+    sink.todo.send(Do::IdrRequest).unwrap();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(
+        idrs(&ts.lock().unwrap()) > before,
+        "no IDR after the sink asked"
+    );
+    assert!(s
+        .ask(tv::Ask::Cmd(json!({"do": "rate", "rate": 2.0})))
+        .await
+        .is_err());
+    let end = told(&mut states, |v| v["state"] == "stopped").await;
+    assert_eq!(end["reason"], "ended", "{end}");
+    sink.until(|s| *s == Seen::TeardownTrigger).await;
+    assert!(
+        ts.lock().unwrap().errors.is_empty(),
+        "{:?}",
+        ts.lock().unwrap().errors
+    );
+}
+
+/// A WAV of `secs` seconds of a 440 Hz tone, 48 kHz stereo.
+fn tone_wav(secs: u32) -> std::path::PathBuf {
+    let n = 48_000 * secs;
+    let mut w = Vec::with_capacity(44 + n as usize * 4);
+    w.extend_from_slice(b"RIFF");
+    w.extend_from_slice(&(36 + n * 4).to_le_bytes());
+    w.extend_from_slice(b"WAVEfmt ");
+    w.extend_from_slice(&[16, 0, 0, 0, 1, 0, 2, 0]);
+    w.extend_from_slice(&48_000u32.to_le_bytes());
+    w.extend_from_slice(&(48_000u32 * 4).to_le_bytes());
+    w.extend_from_slice(&[4, 0, 16, 0]);
+    w.extend_from_slice(b"data");
+    w.extend_from_slice(&(n * 4).to_le_bytes());
+    for i in 0..n {
+        let v = ((i as f64 * 440.0 * std::f64::consts::TAU / 48_000.0).sin() * 8000.0) as i16;
+        w.extend_from_slice(&v.to_le_bytes());
+        w.extend_from_slice(&v.to_le_bytes());
+    }
+    let p = std::env::temp_dir().join(format!("luch-tone-{}.wav", uuid::Uuid::new_v4().simple()));
+    std::fs::write(&p, w).unwrap();
+    p
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_song_plays_on_a_sink_under_a_black_picture() {
+    let Some(enc) = file_encoder() else { return };
+    let wav = tone_wav(2);
+    let mut sink = FakeSink::start(profile("MSMiracastSink/10.0", MICROSOFT)).await;
+    let o = opened_for_files(&mut sink, "Office PC").await;
+    let ts = fake_sink::capture_in_background(sink.rtp.try_clone().unwrap());
+    let p = super::playback::Play {
+        item: wav.to_string_lossy().into_owned(),
+        encoder: Some(enc),
+        ..Default::default()
+    };
+    let (_s, mut states) = super::playback::play(o, p).await.unwrap();
+    told(&mut states, |v| v["state"] == "playing").await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    {
+        let t = ts.lock().unwrap();
+        assert!(t.errors.is_empty(), "{:?}", t.errors);
+        assert!(t.audio.len() > 40, "{} sound PES", t.audio.len());
+        assert_eq!(t.video[0].nals(), [9, 7, 8, 5]);
+        assert!(t.video.len() > 20, "{} pictures", t.video.len());
+        // The sound is the tone, as LPCM: not silence.
+        let loud = t
+            .audio
+            .iter()
+            .any(|a| a.payload.iter().skip(4).any(|&b| b > 0x10 && b < 0xf0));
+        assert!(loud);
+    }
+    if let Some(d) = decoded(&ts) {
+        assert!(d.iter().all(|p| (p.luma - 16.0).abs() < 1.5), "{:?}", d[0]);
+    }
+    let end = told(&mut states, |v| v["state"] == "stopped").await;
+    assert_eq!(end["reason"], "ended", "{end}");
+    let _ = std::fs::remove_file(wav);
+}
+
+/// A link: fetched here (GStreamer's HTTP source) with the headers its page gave, played as a file is; StopCast ends it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_link_is_fetched_here_with_its_pages_headers_and_played() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let Some(enc) = file_encoder() else { return };
+    gstreamer::init().unwrap();
+    if gstreamer::ElementFactory::find("souphttpsrc").is_none() {
+        return eprintln!("no souphttpsrc in GStreamer here: skipped");
+    }
+    let clip = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/media/clip-ts.ts"
+    ))
+    .unwrap();
+    let web = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/film.ts", web.local_addr().unwrap());
+    let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+    {
+        let asked = asked.clone();
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = web.accept().await {
+                let mut req = Vec::new();
+                let mut b = [0u8; 4096];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match c.read(&mut b).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => req.extend_from_slice(&b[..n]),
+                    }
+                }
+                asked
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&req).into_owned());
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    clip.len()
+                );
+                let _ = c.write_all(head.as_bytes()).await;
+                let _ = c.write_all(&clip).await;
+            }
+        });
+    }
+    let mut sink = FakeSink::start(profile("MSMiracastSink/10.0", MICROSOFT)).await;
+    let o = opened_for_files(&mut sink, "Office PC").await;
+    let ts = fake_sink::capture_in_background(sink.rtp.try_clone().unwrap());
+    let p = super::playback::Play {
+        item: url,
+        headers: vec![
+            ("Referer".into(), "https://example.com/watch".into()),
+            ("User-Agent".into(), "Luch test".into()),
+        ],
+        encoder: Some(enc),
+        ..Default::default()
+    };
+    let (s, mut states) = super::playback::play(o, p).await.unwrap();
+    told(&mut states, |v| v["state"] == "playing").await;
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    {
+        let t = ts.lock().unwrap();
+        assert!(t.errors.is_empty(), "{:?}", t.errors);
+        assert!(t.video.len() > 30, "{} pictures", t.video.len());
+        assert!(t.audio.len() > 40, "{} sound PES", t.audio.len());
+    }
+    let req = asked.lock().unwrap()[0].to_ascii_lowercase();
+    assert!(req.contains("referer: https://example.com/watch"), "{req}");
+    assert!(req.contains("user-agent: luch test"), "{req}");
+    s.ask(tv::Ask::Stop).await.unwrap();
+    sink.until(|s| *s == Seen::TeardownTrigger).await;
+    let end = told(&mut states, |v| v["state"] == "stopped").await;
+    assert_eq!(end["reason"], "sender");
+}

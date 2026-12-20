@@ -138,6 +138,17 @@ earlier show on that TV ends first), offering H.264 in Constrained Baseline only
   turns them (`photo_index`), `Annotate` blank sends a black still and back. The laser pointer and ink are not
   drawn (as on Cast, AirPlay and DLNA). A turn took ~65 ms to the sink against the fake (VA-API at 1080p: the
   JPEG decoded and fitted, the encode, a frame).
+- **Videos, sounds and links**: decoded here and encoded again into the stream (`tv/wfd/playback.rs`, GStreamer):
+  `uridecodebin` (a file, or a link: HTTP, HLS, fetched here with the page's headers), the picture upright, fitted
+  with bars and made up to the mode's rate, encoded in Constrained Baseline (`vah264enc`, else `x264enc`, else
+  `openh264enc`, each tried once on a few frames; `LUCH_WFD_ENCODER` names one) at 3-10 Mb/s with a keyframe every
+  2 s and SPS/PPS before each; the sound as S16 48 kHz stereo into the LPCM the session agreed. Both appsinks keep
+  the file's pace and stamp what they hand over with this computer's monotonic clock, as a capture's frames are. A
+  file without a picture (a song) gets a black still under its sound; subtitles and a second sound track are dropped.
+  The sink's M13 asks the encoder for a keyframe. Controls are the other ways' `MediaCmd`: play, pause, toggle, seek,
+  skip (speed stays 1, tracks and subtitles are not chosen); the state is told as `MediaStateChanged` (position every
+  0.5 s, the duration, the title), and played out it ends the session itself (stopped "ended"). While paused, only
+  the PCR goes, so the sink keeps the session and the last picture.
 - `StopCast` ends the session as StopMirror does (the TEARDOWN trigger, then the link); the TV's own end is told as
   a stop "by the receiver", the link lost as "gone".
 
@@ -283,6 +294,11 @@ for both ways.
   and the sink's M13 each bring the right picture's IDR, the idr_pic_ids alternating; StopCast tears the session
   down; the sink's TEARDOWN ends the show; and `Cast` of two PNGs over D-Bus to a MICE fake sink, turned by
   `MediaCmd`; `Present` of a two-page PDF the same way, turned by `MediaCmd` and blacked out by `Annotate`.
+- Files (`tv/wfd/tests.rs`): a 9 s MP4 (H.264, AAC, a subtitle track) played into the fake sink with x264: 60
+  pictures a second at 640x480 decoded back, its sound as LPCM, paused (no pictures, the PCR going on), sought near
+  the end, an M13 answered with an IDR, played out to "ended" and the TEARDOWN; a WAV under a black still; an
+  MPEG-TS link fetched from a local HTTP server with the page's Referer and User-Agent; and `Cast` of the MP4 over
+  D-Bus to a MICE fake sink (VA-API on the test machine), paused by `MediaCmd`.
 
 ## Not done
 
@@ -290,7 +306,10 @@ for both ways.
   goes in the clear. A sink that insists may show nothing; the first real PIN sink will tell.
 - **HDCP**: never; a sink that insists shows nothing. `hdcp_offered` says when a sink offers it.
 - **UIBC** (the TV's remote or touch back to the computer): not offered; `uibc_offered` shows what the sink has.
-- **AAC**: no encoder here (another branch brings AAC-LC); until then a sink without LPCM gets the picture only.
+- **AAC**: no encoder here (another branch brings AAC-LC); until then a sink without LPCM gets the picture only
+  (mirrored or a file's).
+- **Files**: no subtitles drawn, the first sound track only, one speed; the volume is the TV's. The laser pointer and
+  ink on slides are not drawn.
 - The TV's own mode changes (`microsoft_format_change_capability`) are not used.
 - **Mixed rows in GNOME**: `Devices` lists every way with what it does, and `Mirror(<miracast id>)` mirrors over
   Miracast even on a Cast or Luch row; the menu offering that per way comes with the transport menu.
@@ -340,7 +359,11 @@ None of this has met real hardware yet. Mirror with `luchctl mirror <id> fast`, 
    picture.
 7. **A presentation**: `luchctl present <TV> deck.pdf`, turn with the presenter view's keys and a clicker, B for
    black; note how long a turn takes to show (240 fps video of the laptop's key and the TV).
-8. Note every prompt the sink shows, and each User-Agent and M3 answer (`luchd` logs them) for new golden tests.
+8. **A video and a song**: `luchctl cast <TV> film.mp4`, then `luchctl media <TV> pause`, `seek 1:00`, `skip 10`; a
+   web video from the browser extension (an HLS page). Note the time to the first picture, lip sync (a clap on
+   camera), and whether the TV shows the paused picture or "no signal". `luchctl cast <TV> song.flac`: the sound,
+   a black screen.
+9. Note every prompt the sink shows, and each User-Agent and M3 answer (`luchd` logs them) for new golden tests.
 
 ## Sources
 

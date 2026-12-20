@@ -13,7 +13,7 @@ measured on a real TV.
 
 | Intent | Luch | Google Cast | AirPlay | DLNA | Miracast |
 |---|---|---|---|---|---|
-| A file (video, sound) | the receiver plays it; ~1 s to start | Default Media Receiver, LOAD; 2-4 s to start, a command ~150 ms | the play queue (`/play` on older ones); 1-2 s | SetAVTransportURI + Play; 1-4 s, state polled | no |
+| A file (video, sound) | the receiver plays it; ~1 s to start | Default Media Receiver, LOAD; 2-4 s to start, a command ~150 ms | the play queue (`/play` on older ones); 1-2 s | SetAVTransportURI + Play; 1-4 s, state polled | decoded here and encoded again into the stream (GStreamer: H.264 CBP at the sink's mode, LPCM); links fetched here; pause, seek, skip; the session's start, then ~0.5 s |
 | One photo | the receiver shows it | LOAD of the picture | `PUT /photo` (a JPEG), else mirrored as a still | SetAVTransportURI of an `imageItem.photo` | a still in the stream (an IDR, then skipped pictures at the mode's rate) |
 | Several photos (an album) | the receiver turns them | one LOAD a turn, the app stays; *~0.2-0.5 s* a turn | mirrored as stills, one session; *~0.2-0.4 s* a turn | SetAVTransportURI + Play a turn; *0.3-1.5 s* | stills, one session; a turn the next photo's encode and a frame (*~0.05-0.3 s*) |
 | A slideshow (`interval`) | the receiver's own | luchd turns every `interval` s (at least 2); pause/play hold it | the same | the same | the same |
@@ -46,9 +46,9 @@ the TV ranks first), and the presentation app's own full-screen mode goes there.
 |---|---|---|---|---|---|---|
 | Found by | mDNS `_luch._tcp` | mDNS `_googlecast._tcp` | mDNS `_airplay._tcp`, `_raop._tcp` | SSDP `MediaRenderer:1` | Wi-Fi Direct (P2P IE with WFD); MS-MICE: mDNS `_display._tcp` | SSDP `roku:ecp`, DIAL `urn:dial-multiscreen-org:service:dial:1` |
 | Who has it | TVs with the app | Chromecast, Google TV, Android TV, some Sony/Philips/TCL/Vizio | Apple TV; Samsung, LG, Sony, Vizio, Roku TVs since ~2019 | nearly every smart TV since ~2012, Kodi, VLC (as renderer), gmrender | most Android, Samsung, LG TVs and sticks; Windows | Roku players and TVs; DIAL: many TVs (YouTube, Netflix) |
-| Media (the TV fetches a link) | yes | yes (MP4, WebM, HLS, DASH) | yes (HLS, MP4) | yes, formats per TV, strict MIME | no | Play on Roku (MP4, HLS) |
+| Media (the TV fetches a link) | yes | yes (MP4, WebM, HLS, DASH) | yes (HLS, MP4) | yes, formats per TV, strict MIME | no: luchd plays it and sends the stream (anything GStreamer opens) | Play on Roku (MP4, HLS) |
 | Mirroring | yes, 15-40 ms est. | Cast Streaming (built), ~130-250 ms at a 100 ms delay | yes: keyed by the HomeKit pairing on Apple TVs (tvOS 26) and AirPlay 2 TVs, FairPlay on older ones; 75-170 ms lead | no (a live MPEG-TS "video": 2-5 s) | yes, ~100-250 ms | Roku's mirroring is Miracast |
-| State | pushed | pushed (MEDIA_STATUS) | pushed (/playback-info polled by most) | polled (GENA events exist, often buggy) | none | polled (`/query/media-player`) |
+| State | pushed | pushed (MEDIA_STATUS) | pushed (/playback-info polled by most) | polled (GENA events exist, often buggy) | ours (luchd plays it) | polled (`/query/media-player`) |
 | Volume | yes | yes | yes | yes (RenderingControl) | the TV's own | key presses |
 | Subtitles | SRT, VTT, ASS | WebVTT, TTML (CORS needed) | in the HLS only | vendor extensions: Samsung `CaptionInfo.sec`, `res text/srt`, `pv:subtitleFileUri`; many TVs ignore all | burned in | no |
 | Start of a video | ~1 s | 2-4 s (launching the receiver app) | 1-2 s | 1-4 s | 2-6 s (P2P group, RTSP) | 2-4 s |
@@ -88,8 +88,8 @@ a TV and a speaker group: two rows). The best way names the row and is used:
 | 2 | **Google Cast** | **Cast Streaming** (~130-250 ms at a 100 ms delay) | Google Cast (Cast Streaming, sound only) |
 | 3 | **AirPlay** (play queue, `/play`) | **Miracast** (MS-MICE, then Wi-Fi Direct; ~100-250 ms) | AirPlay |
 | 4 | **DLNA** | **AirPlay** (75-170 ms lead) | DLNA (a live HTTP stream, seconds) |
-| 5 | Roku (planned) | the TV's browser (the web receiver, ~150-400 ms) | |
-| 6 | | DLNA's live MPEG-TS (a last resort, 2-5 s) | |
+| 5 | **Miracast** (decoded and encoded here; photos and pages as stills) | the TV's browser (the web receiver, ~150-400 ms) | |
+| 6 | Roku (planned) | DLNA's live MPEG-TS (a last resort, 2-5 s) | |
 
 1. **Luch**: everything (mirroring, media, photos, documents, the TV's apps), the lowest latency.
 2. **Google Cast**: state pushed to us at once, subtitles, speed; a slower start.
@@ -119,7 +119,9 @@ Mirroring has its own order, kept in one place (`tv::RANKING`) and given by `Dev
 `Mirror` to a row without Luch takes the first of these the TV has; a way named by hand (its own id) goes first. This
 computer's sound alone goes Luch, Cast Streaming, AirPlay, then DLNA's live sound stream (Miracast sends no sound
 alone). Media keeps its order
-(Luch, Cast, AirPlay, DLNA; an old-way AirPlay device's `/play` last of all); a Miracast sink plays no media.
+(Luch, Cast, AirPlay, DLNA; an old-way AirPlay device's `/play` after DLNA), then Miracast, whose sink only takes a
+stream: luchd decodes the file and sends it encoded again (tv/wfd/playback.rs), photos and pages as stills (feed.rs).
+So Miracast plays files only on a TV with no other way, or when named by hand (`--way miracast`).
 
 ## What is built
 

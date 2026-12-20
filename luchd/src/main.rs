@@ -3583,10 +3583,48 @@ impl Luch {
             .cloned()
             .collect();
         if photos.is_empty() {
-            return Err(fdo::Error::NotSupported(format!(
-                "{}: over Miracast this computer shows photos, documents and its screen",
-                w.name
-            )));
+            // A video, a sound or a link: decoded here and encoded again into the stream (subtitles not drawn).
+            let item = items
+                .iter()
+                .find(|i| {
+                    cast::kind_of(i) == cast::Kind::Media
+                        || (cast::is_url(i) && cast::kind_of(i) == cast::Kind::Unknown)
+                })
+                .ok_or_else(|| fdo::Error::InvalidArgs("no video or sound among the items".into()))?
+                .clone();
+            if !cast::is_url(&item) {
+                tv::wfd::playback::uri_of(item.strip_prefix("file://").unwrap_or(&item))
+                    .map_err(fdo::Error::InvalidArgs)?;
+            }
+            let title = o.title.clone().unwrap_or_else(|| {
+                std::path::Path::new(item.split(['?', '#']).next().unwrap_or(&item))
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            });
+            let play = tv::wfd::playback::Play {
+                item: item.strip_prefix("file://").map_or(item.clone(), |p| {
+                    if p.starts_with('/') {
+                        p.to_string()
+                    } else {
+                        item.clone()
+                    }
+                }),
+                title,
+                start: o.start.max(0.0),
+                paused: o.paused,
+                headers: o.headers.clone(),
+                encoder: std::env::var("LUCH_WFD_ENCODER")
+                    .ok()
+                    .filter(|e| !e.is_empty()),
+            };
+            let opened = self.open_miracast_for(row, g, w, conn).await?;
+            let (session, states) = tv::wfd::playback::play(opened, play)
+                .await
+                .map_err(|e| fdo::Error::Failed(format!("{}: {e}", w.name)))?;
+            eprintln!("[luchd] show: media x1 to miracast, decoded and encoded here");
+            self.follow_tv(row, &d, session, states, conn).await;
+            return Ok("media".into());
         }
         // Read here, a link fetched with the headers its page gave.
         let load: airplay::still::Load = {
@@ -14077,7 +14115,7 @@ mod tests {
         let id = d.id.clone();
         let tvs = crate::tv::Tvs::new();
         tvs.saw(d);
-        let Some((_server, client, dest)) = luch_with_tvs(tvs).await else {
+        let Some((_server, client, dest)) = luch_with_tvs(tvs.clone()).await else {
             return;
         };
         let call = |m: &'static str, body: Value| {
@@ -14211,6 +14249,93 @@ mod tests {
                 break;
             }
         }
+
+        // Then a video (to another such TV: the fake takes one session): the file decoded and encoded here, paused
+        // by MediaCmd.
+        if crate::tv::wfd::playback::encoder().is_none() {
+            return eprintln!("no H.264 encoder in GStreamer here: the video is not tried");
+        }
+        let mut sink =
+            fake_sink::FakeSink::start(wt::profile(wt::SAMSUNG_AGENT, wt::SAMSUNG)).await;
+        let txt = HashMap::from([(
+            "container_id".to_string(),
+            "5f1c2e3d-0000-1000-8000-00000000cc03".to_string(),
+        )]);
+        let d = mice::device("[TV] Samsung", "127.0.0.1", sink.mice.port(), &txt).unwrap();
+        tvs.remove(&id);
+        let (id, _) = (d.id.clone(), tvs.saw(d));
+        let call = |m: &'static str, body: Value| {
+            let (client, dest, id) = (client.clone(), dest.clone(), id.clone());
+            async move {
+                let r = match m {
+                    "Cast" => {
+                        let items: Vec<String> = serde_json::from_value(body).unwrap();
+                        client
+                            .call_method(
+                                Some(dest.as_str()),
+                                p::DBUS_PATH,
+                                Some(p::DBUS_NAME),
+                                m,
+                                &(id, items, ""),
+                            )
+                            .await
+                    }
+                    "MediaCmd" => {
+                        client
+                            .call_method(
+                                Some(dest.as_str()),
+                                p::DBUS_PATH,
+                                Some(p::DBUS_NAME),
+                                m,
+                                &(id, body.to_string()),
+                            )
+                            .await
+                    }
+                    _ => {
+                        client
+                            .call_method(
+                                Some(dest.as_str()),
+                                p::DBUS_PATH,
+                                Some(p::DBUS_NAME),
+                                m,
+                                &(id,),
+                            )
+                            .await
+                    }
+                };
+                r.map(|_| ()).map_err(|e| e.to_string())
+            }
+        };
+        let clip = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/media/clip-subs.mp4");
+        call("Cast", json!([clip])).await.unwrap();
+        sink.until(|s| *s == fake_sink::Seen::Playing).await;
+        let ts = fake_sink::capture_in_background(sink.rtp.try_clone().unwrap());
+        loop {
+            let v = state_of(&mut states).await;
+            if v["state"] == "playing" {
+                assert_eq!(v["title"], "clip-subs.mp4", "{v}");
+                break;
+            }
+        }
+        let until = Instant::now() + Duration::from_secs(10);
+        while ts.lock().unwrap().video.len() < 30 || ts.lock().unwrap().audio.len() < 30 {
+            assert!(Instant::now() < until, "the TV got no video");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            ts.lock().unwrap().errors.is_empty(),
+            "{:?}",
+            ts.lock().unwrap().errors
+        );
+        call("MediaCmd", json!({"do": "pause"})).await.unwrap();
+        loop {
+            let v = state_of(&mut states).await;
+            if v["state"] == "paused" {
+                break;
+            }
+        }
+        call("StopCast", Value::Null).await.unwrap();
+        sink.until(|s| *s == fake_sink::Seen::TeardownTrigger).await;
     }
 
     /// A PDF of one grey page each (`levels`, 0-1), 16:9: what pdftoppm draws for a presentation's pages.

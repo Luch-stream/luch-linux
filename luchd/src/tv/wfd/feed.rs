@@ -48,6 +48,18 @@ pub fn ours() -> super::proto::Ours {
     }
 }
 
+/// This computer's monotonic clock (µs): what every picture and sound fed into a session here is stamped with, the
+/// clock GStreamer's system clock runs on too.
+pub fn mono_us() -> u64 {
+    let mut t = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: a valid timespec to fill.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut t) };
+    t.tv_sec as u64 * 1_000_000 + t.tv_nsec as u64 / 1_000
+}
+
 /// A still made ready to send: its two IDRs, and how the pictures after them are made (None: none follow).
 #[derive(Clone)]
 pub struct Prepared {
@@ -136,7 +148,6 @@ impl Drop for Feeder {
 }
 
 fn feed(sender: &Sender, fps: u32, shown: &Mutex<Shown>, idr: &AtomicBool, stop: &AtomicBool) {
-    let epoch = Instant::now();
     let frame = Duration::from_secs_f64(1.0 / fps as f64);
     let (mut gen, mut which, mut n) = (u64::MAX, 0usize, 0u32);
     let mut last_idr: Option<Instant> = None;
@@ -146,7 +157,7 @@ fn feed(sender: &Sender, fps: u32, shown: &Mutex<Shown>, idr: &AtomicBool, stop:
             let s = shown.lock().unwrap();
             (s.still.clone(), s.gen)
         };
-        let pts = epoch.elapsed().as_micros() as u64;
+        let pts = mono_us();
         let every = match still.as_ref().map(|p| p.skips.is_some()) {
             Some(true) => frame,
             _ => IDLE_EVERY,
