@@ -128,6 +128,13 @@ jobs:
       - uses: ./.github/actions/native-deps
         with:
           arch: ${{ matrix.arch }}
+      # GStreamer's encoders, parsers and decoders as a user's system has them (install.sh asks for good and bad):
+      # the tests that encode, decode or parse H.264 in GStreamer run instead of skipping, ugly's x264enc too (the car's
+      # encoder was taken as there without bad's h264parse).
+      - name: GStreamer's plugins
+        run: |
+          sudo apt-get install -y --no-install-recommends gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
+            gstreamer1.0-plugins-ugly gstreamer1.0-libav
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:

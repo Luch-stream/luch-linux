@@ -1235,7 +1235,8 @@ async fn photos_go_to_a_sink_as_stills_that_turn_and_black_out() {
         "{had} pictures in {secs:.2} s"
     );
     if let Some(d) = decoded(&ts) {
-        assert_eq!(d.len(), had.min(d.len()));
+        // The capture goes on while it is decoded: no more pictures than it holds after.
+        assert!(d.len() <= ts.lock().unwrap().video.len());
         assert!(d.len() + 2 >= had, "{} of {had} pictures decoded", d.len());
         assert!(d.iter().all(|p| (p.w, p.h) == (w, h)));
         assert!(

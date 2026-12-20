@@ -75,8 +75,13 @@ const ENCODERS: &[(&str, &str)] = &[
     ),
 ];
 
-/// The first encoder there is, its pipeline text for `mode`; `skip`: names that failed before.
+/// The parser every encoder's pictures go through (encode_pipeline): gst-plugins-bad's. Without it no encoder is of use.
+const PARSER: &str = "h264parse";
+
+/// The first encoder there is, its pipeline text for `mode`; `skip`: names that failed before. None without PARSER:
+/// x264enc (gst-plugins-ugly) without gst-plugins-bad was taken as there, and failed at every start.
 pub fn encoder(mode: &Mode, skip: &[String]) -> Option<(String, String)> {
+    gst::ElementFactory::find(PARSER)?;
     let kbps = bitrate_kbps(mode);
     ENCODERS
         .iter()
@@ -168,7 +173,7 @@ pub fn encode_pipeline(mode: &Mode, enc: &str) -> String {
     format!(
         "appsrc name=src is-live=true format=time do-timestamp=false \
          caps=video/x-raw,format=I420,width={w},height={h},framerate={fps}/1 ! \
-         videoconvert ! {enc} ! h264parse config-interval=-1 ! \
+         videoconvert ! {enc} ! {PARSER} config-interval=-1 ! \
          video/x-h264,stream-format=byte-stream,alignment=au,profile=constrained-baseline ! \
          appsink name=out sync=false async=false emit-signals=false",
         w = mode.width,
@@ -265,7 +270,7 @@ fn launch(text: &str) -> Result<gst::Pipeline, String> {
 fn probe(mode: &Mode, enc: &str) -> Result<(), String> {
     let p = launch(&format!(
         "videotestsrc num-buffers=2 pattern=black ! video/x-raw,format=I420,width={w},height={h},framerate={fps}/1 ! \
-         videoconvert ! {enc} ! h264parse ! fakesink",
+         videoconvert ! {enc} ! {PARSER} ! fakesink",
         w = mode.width,
         h = mode.height,
         fps = mode.fps.max(1)
@@ -331,6 +336,11 @@ pub fn start(
     let mut tried = Vec::new();
     let (enc, name) = loop {
         let Some((name, text)) = encoder(&mode, &tried) else {
+            if gst::ElementFactory::find(PARSER).is_none() {
+                return Err(format!(
+                    "no {PARSER} here: install gstreamer's plugins-bad (its video parsers)"
+                ));
+            }
             return Err(format!(
                 "no H.264 encoder starts here (tried {}): install gstreamer's x264 or openh264 plugin",
                 if tried.is_empty() { "none".into() } else { tried.join(", ") }
