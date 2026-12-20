@@ -183,7 +183,12 @@ impl Model {
             Event::Woke(id, answer) => self.woke(&id, answer),
             Event::Learnt(id, answer) => return self.learnt(&id, answer),
             Event::Page(id, page) => self.turned(&id, page),
-            Event::Media(id, playback) => return self.media(&id, playback),
+            Event::Media(id, mut playback) => {
+                if let Some(p) = &mut playback {
+                    p.reported = Some(now);
+                }
+                return self.media(&id, playback);
+            }
             Event::Volume(id, volume) => match volume {
                 Some(volume) => {
                     self.volumes.insert(id, volume);

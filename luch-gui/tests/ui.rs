@@ -685,6 +685,25 @@ fn a_film_is_steered_from_its_card() {
 }
 
 #[test]
+fn the_clock_runs_between_reports_and_follows_the_next_video() {
+    let mut m = model();
+    let earlier = Instant::now() - std::time::Duration::from_secs(6);
+    let film = r#"{"state":"playing","pos":5,"dur":60,"rate":0.5}"#;
+    m.apply(Event::Media("a".into(), Playback::parse(film)), earlier);
+    let mut h = window(m, "en");
+    h.get_by_label("0:08");
+
+    let next = r#"{"state":"paused","pos":2,"dur":30}"#;
+    h.state_mut()
+        .model
+        .apply(Event::Media("a".into(), Playback::parse(next)), earlier);
+    h.run_steps(2);
+    h.get_by_label("0:02");
+    h.get_by_label("0:30");
+    assert!(h.state().sent.is_empty());
+}
+
+#[test]
 fn a_tv_without_luch_takes_files_only() {
     let mut m = model();
     let tv = Receiver {
@@ -808,6 +827,26 @@ fn a_link_is_sent_once_it_looks_like_one() {
         Some(&Command::Cast(
             "a".into(),
             vec!["https://example.org/a.mp4".into()]
+        ))
+    );
+}
+
+#[test]
+fn a_youtube_link_goes_to_the_chosen_receiver() {
+    let mut h = window(model(), "en");
+    press(&mut h, "Other ways and settings: Bedroom");
+    press(&mut h, "Show a Link…: Bedroom");
+    h.get_by_role(Role::TextInput).focus();
+    h.run_steps(2);
+    h.get_by_role(Role::TextInput)
+        .type_text("https://www.youtube.com/watch?v=example");
+    h.run_steps(3);
+    press(&mut h, "Show");
+    assert_eq!(
+        h.state().sent.last(),
+        Some(&Command::Cast(
+            "b".into(),
+            vec!["https://www.youtube.com/watch?v=example".into()]
         ))
     );
 }
