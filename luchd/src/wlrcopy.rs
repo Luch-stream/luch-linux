@@ -61,6 +61,75 @@ pub fn usable() -> bool {
     })
 }
 
+/// The screen as the compositor has it: the panel's own size (its current mode, not turned) and how far its picture
+/// is turned clockwise to stand upright (the output's transform; 0, 90, 180 or 270).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Screen {
+    pub width: u32,
+    pub height: u32,
+    pub turn: u32,
+}
+
+impl Screen {
+    /// What a receiver that turns the picture itself is told (`display`'s rotation, PROTOCOL.md 4, Turning): the
+    /// screen's rotation clockwise from its natural orientation, which the receiver undoes by turning its picture
+    /// (360 - rotation) clockwise.
+    pub fn rotation(&self) -> u32 {
+        (360 - self.turn) % 360
+    }
+
+    /// Its size the way it stands now, "WxH".
+    pub fn standing(&self) -> (u32, u32) {
+        if self.turn % 180 == 90 {
+            (self.height, self.width)
+        } else {
+            (self.width, self.height)
+        }
+    }
+}
+
+/// The clockwise turn that stands an output's picture upright; None for a mirrored one.
+fn turn_of(t: Option<wl_output::Transform>) -> Option<u32> {
+    match t {
+        Some(wl_output::Transform::Normal) | None => Some(0),
+        Some(wl_output::Transform::_90) => Some(90),
+        Some(wl_output::Transform::_180) => Some(180),
+        Some(wl_output::Transform::_270) => Some(270),
+        Some(_) => None,
+    }
+}
+
+/// The one output's mode and transform, asked of the compositor now; None with more than one output (which one
+/// the portal's choice meant is not known here) or none.
+pub fn screen() -> Option<Screen> {
+    let (globals, mut queue, _conn) = connect()?;
+    let outputs = globals
+        .contents()
+        .clone_list()
+        .iter()
+        .filter(|g| g.interface == "wl_output")
+        .count();
+    if outputs != 1 {
+        return None;
+    }
+    let qh = queue.handle();
+    let _output = globals
+        .bind::<wl_output::WlOutput, _, _>(&qh, 1..=4, ())
+        .ok()?;
+    let mut s = Cap::default();
+    queue.roundtrip(&mut s).ok()?;
+    let (width, height) = s.mode?;
+    Some(Screen {
+        width,
+        height,
+        turn: turn_of(s.transform)?,
+    })
+}
+
+/// The bus message wlrcopy posts when the screen turned mid-show: its structure's name, with `rotation` (as
+/// Screen::rotation), `width` and `height` (as it stands).
+pub const TURNED: &str = "luch-screen-turned";
+
 fn connect() -> Option<(
     wayland_client::globals::GlobalList,
     EventQueue<Cap>,
@@ -91,6 +160,8 @@ enum Ev {
 #[derive(Default)]
 struct Cap {
     transform: Option<wl_output::Transform>,
+    /// The output's current mode: the panel's own size, not turned.
+    mode: Option<(u32, u32)>,
     events: Vec<(usize, Ev)>,
     buffer_failed: bool,
 }
@@ -116,12 +187,20 @@ impl Dispatch<wl_output::WlOutput, ()> for Cap {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_output::Event::Geometry {
-            transform: WEnum::Value(t),
-            ..
-        } = e
-        {
-            s.transform = Some(t);
+        match e {
+            wl_output::Event::Geometry {
+                transform: WEnum::Value(t),
+                ..
+            } => s.transform = Some(t),
+            wl_output::Event::Mode {
+                flags: WEnum::Value(f),
+                width,
+                height,
+                ..
+            } if f.contains(wl_output::Mode::Current) => {
+                s.mode = Some((width as u32, height as u32))
+            }
+            _ => {}
         }
     }
 }
@@ -285,15 +364,31 @@ fn run(
     if format != XRGB8888 {
         return Err(format!("the compositor copies into {format:#x}, not XRGB"));
     }
-    let rotation = match s.transform {
-        Some(wl_output::Transform::Normal) | None => 0,
-        Some(wl_output::Transform::_90) => 90,
-        Some(wl_output::Transform::_270) => 270,
-        Some(t) => return Err(format!("an output turned {t:?}")),
-    };
-    if let Some(v) = venc {
-        v.set_property("rotation", rotation);
+    let mut turn = turn_of(s.transform).ok_or("the output is mirrored")?;
+    // The encoder turns the picture only for a receiver that cannot turn it itself (mirror.rs set rotation 0 for one
+    // that can): as the screen stood at the start, for the whole show (the receiver keeps the start's shape). The
+    // VPU cannot turn by 180: such a start goes as the panel is.
+    let encoder_turns = venc.is_some_and(|v| v.property::<i32>("rotation") < 0);
+    if let Some(v) = venc.filter(|_| encoder_turns) {
+        if turn == 180 {
+            eprintln!("[luchd] the screen stands upside down: the VPU cannot turn it by 180, it goes as the panel is");
+        }
+        v.set_property("rotation", if turn == 180 { 0 } else { turn as i32 });
     }
+    let turned = |turn: u32| {
+        let screen = Screen {
+            width: w,
+            height: h,
+            turn,
+        };
+        let (sw, sh) = screen.standing();
+        let msg = gst::Structure::builder(TURNED)
+            .field("rotation", screen.rotation() as i32)
+            .field("width", sw as i32)
+            .field("height", sh as i32)
+            .build();
+        let _ = src.post_message(gst::message::Application::builder(msg).src(src).build());
+    };
 
     // The VPU's picture buffers, each the compositor's wl_buffer too.
     let node = crate::hantro::device().ok_or("no VPU")?;
@@ -338,6 +433,7 @@ fn run(
     let mut pictures = 0u64;
     let mut failures = 0u32;
     let mut played = false;
+    let mut resized = false;
     // The last picture's buffer, kept for the keepalive, and when it went.
     let mut last: Option<usize> = None;
     let mut sent = Instant::now();
@@ -399,6 +495,15 @@ fn run(
             }
         }
         pump(&conn, &mut queue, &mut s, 4)?;
+        // The screen turned (the output's transform; the buffers keep the panel's size): said on the bus, where the
+        // show tells a receiver that turns the picture itself, and logs it.
+        match turn_of(s.transform) {
+            Some(t) if t != turn => {
+                turn = t;
+                turned(t);
+            }
+            _ => {}
+        }
         for (i, e) in std::mem::take(&mut s.events) {
             let Some(at) = waiting.iter().position(|(b, _, _)| *b == i) else {
                 continue;
@@ -413,6 +518,12 @@ fn run(
                         waiting[at].1.copy_with_damage(&buffers[i]);
                     }
                     waiting[at].2 = true;
+                }
+                Ev::Dmabuf(_, nw, nh) if (nw, nh) != (w, h) && !resized => {
+                    resized = true;
+                    eprintln!(
+                        "[luchd] wlroots capture: the compositor now copies {nw}x{nh}, not {w}x{h}"
+                    );
                 }
                 Ev::Flags(f) if f & 1 != 0 => {
                     return Err("the compositor copies upside down".into())

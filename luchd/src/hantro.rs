@@ -1157,6 +1157,18 @@ pub struct Rate {
     qp: u8,
 }
 
+/// The pictures a second the rate is shared over, from the caps' framerate. A variable one (0/1: the screen's
+/// DMA-BUFs, the wlroots capture) is as many as a screen draws, 60: taken as 30, each picture's share was twice what
+/// the bitrate allows and a moving screen went out at QP_MIN, far over the rate (22 Mbit/s for 720x1440 at 60 a
+/// second), and the network lost what did not fit.
+pub fn rate_fps(numer: i32, denom: i32) -> u32 {
+    if numer > 0 && denom > 0 {
+        ((numer / denom).max(1) as u32).min(120)
+    } else {
+        60
+    }
+}
+
 pub const QP_MIN: u8 = 18;
 pub const QP_MAX: u8 = 46;
 const IDR_QP_OFFSET: u8 = 2;
@@ -1591,11 +1603,7 @@ mod element {
                     },
                 );
                 let fps = info.fps();
-                let fps_n = if fps.numer() > 0 && fps.denom() > 0 {
-                    (fps.numer() / fps.denom()).max(1) as u32
-                } else {
-                    30
-                };
+                let fps_n = crate::hantro::rate_fps(fps.numer(), fps.denom());
                 let framerate = if fps.numer() > 0 {
                     fps
                 } else {
@@ -2007,6 +2015,22 @@ mod tests {
             r.done(10, qp, false);
         }
         assert_eq!(r.qp_for(false), QP_MIN);
+    }
+
+    #[test]
+    fn a_variable_framerate_is_shared_over_a_screens_60() {
+        assert_eq!(rate_fps(0, 1), 60);
+        assert_eq!(rate_fps(30, 1), 30);
+        assert_eq!(rate_fps(30000, 1001), 29);
+        // A moving 720x1440 screen at 60 a second and 8 Mbit/s settles near its share, not at QP_MIN.
+        let mut r = Rate::new(8_000, rate_fps(0, 1), 45 * 90);
+        for _ in 0..120 {
+            let qp = r.qp_for(false);
+            // bits a moving picture of 4050 macroblocks takes at `qp` (BITS_PER_MB_AT_28 halving per 6 QP)
+            let bits = 4050.0 * BITS_PER_MB_AT_28 * 1.6 * (-(qp as f64 - 28.0) / 6.0).exp2();
+            r.done((bits / 8.0) as u32, qp, false);
+        }
+        assert!(r.qp_for(false) > QP_MIN + 6, "QP {}", r.qp_for(false));
     }
 
     #[test]

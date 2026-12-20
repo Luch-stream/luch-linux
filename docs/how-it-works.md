@@ -51,6 +51,17 @@ encoder preset, and packets leave the moment the encoder returns them. Sockets a
 interface, so a full-tunnel VPN never carries the stream. IPv4 and IPv6 alike: a receiver on an IPv6-only
 network is found and reached at its global or link-local IPv6 address, and what luchd listens on takes both.
 
+On a phone with a Rockchip VPU (PinePhone Pro, luch-hantro-enc) and a wlroots compositor (Phosh), luchd copies the
+screen itself into the VPU's buffers (wlroots screencopy) and sends it at the panel's own size: the VPU has no scaler,
+so the `start` says the size it encodes (720x1440), and a receiver that cannot decode that gets frames in memory,
+scaled. A receiver whose welcome says `turns` (luch-recv) gets the screen as the panel is and a `display` with its
+rotation at the start and on every turn (`{"t":"display","current":"1440x720@60","rotation":270}`: clockwise from
+the natural orientation; the receiver turns its picture (360 − rotation) clockwise and fits it), the approach of the
+iOS sender. Any other receiver gets the picture turned by the VPU as the screen stood at the start, for the whole
+show. The VPU's bitrate is capped at 8 Mbit/s (`LUCH_VPU_KBPS`): such a phone's Wi-Fi lost a datagram in a thousand
+at 8 and far more at 20, and every loss is a pause until the next IDR. The Android receiver does not read `turns` and
+`display` from a sender yet; it gets the turned picture.
+
 An encoder the probe opened may still refuse when the show starts (at its real size, with vapostproc's buffers, in
 luch-kms, at its first frames). The show then starts again on the next rung of its ladder: the codec picked first,
 the GPU's other codecs the receiver shows (AV1, HEVC, H.264), and only when all of them refused, H.264 on the CPU.

@@ -567,6 +567,7 @@ fn every_field() -> Welcome {
         }),
         probe: Some(true),
         token: Some("ok".into()),
+        turns: Some(true),
     }
 }
 

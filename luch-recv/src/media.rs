@@ -57,6 +57,8 @@ pub struct About {
     pub max: (u32, u32),
     /// The picture's window can control the sender (PROTOCOL.md 4i): keys, mouse and touch.
     pub input: bool,
+    /// The picture is turned as the sender's `display` says (VideoOut::turn; the welcome's `turns`).
+    pub turns: bool,
 }
 
 impl Default for About {
@@ -65,6 +67,7 @@ impl Default for About {
             model: "Linux".into(),
             max: (3840, 2160),
             input: true,
+            turns: false,
         }
     }
 }
@@ -83,6 +86,9 @@ pub trait VideoOut: Send {
     }
     /// Where the picture's keys, mouse and touch go, for a media that has a window to take them in.
     fn navigation(&self, _tx: std::sync::mpsc::Sender<crate::input::Nav>) {}
+    /// Turns the picture `clockwise` degrees (0, 90, 180, 270) and fits it again: a sender that shows its screen as
+    /// the panel is turned it (PROTOCOL.md 4, Turning). Only with About::turns.
+    fn turn(&self, _clockwise: u32) {}
 }
 
 /// A session's sound: packets in as they arrive, with their sequence and pts.
