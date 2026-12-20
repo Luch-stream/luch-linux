@@ -229,7 +229,7 @@ const USAGE: &str = "usage: luchctl [--pick] [car [on|off|connect HOST:PORT|scre
        KDE widget is on
        desktop: Luch in the desktops (GNOME Shell's menu, KDE Plasma's widget, Phosh's tile, the file managers'
        menus): what is here and installed; install or remove one for you (Phosh's tile comes with luch-phosh)
-       browser install: lets the Luch browser extension reach luchd (Chrome, Chromium, Brave, Edge, Yandex, Firefox)
+       browser install: lets the Luch browser extension reach luchd in supported browsers
        pair: the first connection to a receiver shows a code on the TV, typed here (any command that connects asks
        for it too); both then know each other and later connections need nothing. forget: pair again next time.
        An AirPlay device that asks for its password: `pair <r> <password>`, once, or `pair <r>` asks for it.
@@ -1615,7 +1615,10 @@ async fn run(args: &[String]) -> Result<(), String> {
             let home = std::env::var("HOME").map_err(|_| "no HOME".to_string())?;
             let done = native::install(&exe.to_string_lossy(), &home).map_err(|e| e.to_string())?;
             if done.is_empty() {
-                println!("no Chrome, Chromium, Brave, Edge, Yandex or Firefox profile found");
+                println!(
+                    "no supported browser profile found (checked: {})",
+                    native::browser_names()
+                );
             }
             for f in done {
                 println!("{f}");

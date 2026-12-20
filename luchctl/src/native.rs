@@ -33,7 +33,14 @@
 //! extension makes: {"t":"fetch"}, "more" and "cancel" out, {"t":"head"}, "body", "end" and "fail" in
 //! (browser-extension/README.md, "The host's messages").
 
+mod browsers;
+
+pub use browsers::browser_names;
+use browsers::{Engine, BROWSERS};
+
+use std::collections::HashSet;
 use std::io::{self, Read, Write};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use futures_util::StreamExt;
@@ -503,22 +510,23 @@ pub async fn run(p: Luch1Proxy<'static>) -> Result<(), String> {
     Ok(())
 }
 
-/// The browsers' host manifest, for `luchctl native-host install`.
-pub fn manifest(path: &str, firefox: bool) -> Value {
+/// The native messaging manifest written by `luchctl browser install`.
+fn manifest(path: &str, engine: Engine) -> Value {
     let mut m = json!({
         "name": "dev.luch.host",
         "description": "Luch: cast a video from a web page to a TV",
         "path": path,
         "type": "stdio",
     });
-    if firefox {
-        m["allowed_extensions"] = json!(["luch@toxblh.github.io"]);
-    } else {
-        let origins: Vec<String> = CHROME_IDS
-            .iter()
-            .map(|id| format!("chrome-extension://{id}/"))
-            .collect();
-        m["allowed_origins"] = json!(origins);
+    match engine {
+        Engine::Gecko => m["allowed_extensions"] = json!(["luch@toxblh.github.io"]),
+        Engine::Chromium => {
+            let origins: Vec<String> = CHROME_IDS
+                .iter()
+                .map(|id| format!("chrome-extension://{id}/"))
+                .collect();
+            m["allowed_origins"] = json!(origins);
+        }
     }
     m
 }
@@ -532,104 +540,51 @@ pub const CHROME_IDS: &[&str] = &[
     "ekjbcgaelnobmdedabnbedpflgphhdfk",
 ];
 
-/// Where each browser looks for host manifests of the current user.
-pub fn manifest_dirs(home: &str) -> Vec<(String, bool)> {
-    [
-        (".config/google-chrome/NativeMessagingHosts", false),
-        (".config/chromium/NativeMessagingHosts", false),
-        (
-            ".config/BraveSoftware/Brave-Browser/NativeMessagingHosts",
-            false,
-        ),
-        (".config/microsoft-edge/NativeMessagingHosts", false),
-        (".config/yandex-browser/NativeMessagingHosts", false),
-        (".mozilla/native-messaging-hosts", true),
-        (
-            ".var/app/org.mozilla.firefox/.mozilla/native-messaging-hosts",
-            true,
-        ),
-        (
-            ".var/app/org.chromium.Chromium/config/chromium/NativeMessagingHosts",
-            false,
-        ),
-    ]
-    .iter()
-    .map(|(d, f)| (format!("{home}/{d}"), *f))
-    .collect()
-}
-
-/// Browsers installed as a Flatpak: (app id, where it looks for host manifests inside its data, Firefox).
-pub const FLATPAKS: [(&str, &str, bool); 5] = [
-    (
-        "com.google.Chrome",
-        "config/google-chrome/NativeMessagingHosts",
-        false,
-    ),
-    (
-        "org.chromium.Chromium",
-        "config/chromium/NativeMessagingHosts",
-        false,
-    ),
-    (
-        "com.brave.Browser",
-        "config/BraveSoftware/Brave-Browser/NativeMessagingHosts",
-        false,
-    ),
-    (
-        "com.microsoft.Edge",
-        "config/microsoft-edge/NativeMessagingHosts",
-        false,
-    ),
-    (
-        "org.mozilla.firefox",
-        ".mozilla/native-messaging-hosts",
-        true,
-    ),
-];
-
 /// The script a sandboxed browser starts: it runs luchctl outside the sandbox, which needs the browser to be allowed
 /// to talk to org.freedesktop.Flatpak (`flatpak override --user --talk-name=org.freedesktop.Flatpak <app>`).
 pub fn flatpak_wrapper(exe: &str) -> String {
     format!("#!/bin/sh\n# Luch: the browser extension's host, run outside the Flatpak sandbox.\nexec flatpak-spawn --host '{}' \"$@\"\n", exe.replace('\'', ""))
 }
 
-/// Writes the host manifest for every browser whose profile directory exists; returns where. For a Flatpak browser
-/// also a wrapper script inside its data, and the line that lets it run it (`needs`).
+fn write_manifest(dir: &Path, exe: &str, engine: Engine) -> io::Result<String> {
+    std::fs::create_dir_all(dir)?;
+    let file = dir.join("dev.luch.host.json");
+    std::fs::write(&file, serde_json::to_string_pretty(&manifest(exe, engine))?)?;
+    Ok(file.display().to_string())
+}
+
+/// Register each native host directory once. Flatpaks always use their own wrapper.
 pub fn install(exe: &str, home: &str) -> io::Result<Vec<String>> {
+    let home = Path::new(home);
     let mut done = Vec::new();
-    for (app, dir, firefox) in FLATPAKS {
-        let data = format!("{home}/.var/app/{app}");
-        if !std::path::Path::new(&data).exists() {
+    let mut registered = HashSet::new();
+    for browser in BROWSERS {
+        if browser.profiles.iter().any(|p| home.join(p).is_dir())
+            && registered.insert(browser.native_hosts)
+        {
+            done.push(write_manifest(
+                &home.join(browser.native_hosts),
+                exe,
+                browser.engine,
+            )?);
+        }
+
+        let Some((app, dir)) = browser.flatpak else {
+            continue;
+        };
+        let data = home.join(".var/app").join(app);
+        if !data.is_dir() {
             continue;
         }
-        let wrapper = format!("{data}/luch-host.sh");
+        let wrapper = data.join("luch-host.sh");
         std::fs::write(&wrapper, flatpak_wrapper(exe))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))?;
         }
-        let dir = format!("{data}/{dir}");
-        std::fs::create_dir_all(&dir)?;
-        let file = format!("{dir}/dev.luch.host.json");
-        std::fs::write(
-            &file,
-            serde_json::to_string_pretty(&manifest(&wrapper, firefox)).unwrap(),
-        )?;
+        let file = write_manifest(&data.join(dir), &wrapper.to_string_lossy(), browser.engine)?;
         done.push(format!("{file} (Flatpak; also run: flatpak override --user --talk-name=org.freedesktop.Flatpak {app})"));
-    }
-    for (dir, firefox) in manifest_dirs(home) {
-        let parent = std::path::Path::new(&dir).parent().map(|p| p.to_path_buf());
-        if !parent.is_some_and(|p| p.exists()) {
-            continue;
-        }
-        std::fs::create_dir_all(&dir)?;
-        let file = format!("{dir}/dev.luch.host.json");
-        std::fs::write(
-            &file,
-            serde_json::to_string_pretty(&manifest(exe, firefox)).unwrap(),
-        )?;
-        done.push(file);
     }
     Ok(done)
 }
@@ -806,14 +761,63 @@ mod tests {
     }
 
     #[test]
+    fn zen_and_firefox_share_one_manifest() {
+        let root = std::env::temp_dir().join(format!("luch-nm-zen-{}", std::process::id()));
+        for (i, profile) in [".zen", ".config/zen"].iter().enumerate() {
+            let home = root.join(i.to_string());
+            let h = home.to_string_lossy();
+            std::fs::create_dir_all(&home).unwrap();
+            assert!(install("/usr/bin/luchctl", &h).unwrap().is_empty());
+            assert!(!home.join(".mozilla").exists());
+
+            std::fs::create_dir_all(home.join(profile)).unwrap();
+            let file = home.join(".mozilla/native-messaging-hosts/dev.luch.host.json");
+            // First with Zen alone, then with both Zen and the Mozilla directory.
+            for _ in 0..2 {
+                let done = install("/usr/bin/luchctl", &h).unwrap();
+                assert_eq!(done, [file.to_string_lossy()]);
+                let host: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+                assert_eq!(host["allowed_extensions"], json!(["luch@toxblh.github.io"]));
+                assert_eq!(host["path"], "/usr/bin/luchctl");
+            }
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn flatpak_manifests_keep_the_wrapper() {
+        let home = std::env::temp_dir().join(format!("luch-nm-flatpak-{}", std::process::id()));
+        let firefox = home.join(".var/app/org.mozilla.firefox");
+        let chromium = home.join(".var/app/org.chromium.Chromium");
+        std::fs::create_dir_all(&firefox).unwrap();
+        std::fs::create_dir_all(&chromium).unwrap();
+        let done = install("/usr/bin/luchctl", &home.to_string_lossy()).unwrap();
+        assert_eq!(done.len(), 2, "{done:?}");
+        for (data, dir) in [
+            (firefox, ".mozilla/native-messaging-hosts"),
+            (chromium, "config/chromium/NativeMessagingHosts"),
+        ] {
+            let file = data.join(dir).join("dev.luch.host.json");
+            let host: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+            assert_eq!(
+                host["path"],
+                data.join("luch-host.sh").to_string_lossy().as_ref()
+            );
+        }
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
     fn manifests_and_where_they_go() {
         let home = std::env::temp_dir().join(format!("luch-nm-{}", std::process::id()));
         std::fs::create_dir_all(home.join(".mozilla")).unwrap();
         std::fs::create_dir_all(home.join(".config/chromium")).unwrap();
+        let origin = home.join(".config/BraveSoftware/Brave-Origin");
+        std::fs::create_dir_all(&origin).unwrap();
         let h = home.to_string_lossy();
         std::fs::create_dir_all(home.join(".var/app/com.google.Chrome")).unwrap();
         let done = install("/usr/bin/luchctl-host", &h).unwrap();
-        assert_eq!(done.len(), 3, "{done:?}");
+        assert_eq!(done.len(), 4, "{done:?}");
         let wrapper = home.join(".var/app/com.google.Chrome/luch-host.sh");
         let script = std::fs::read_to_string(&wrapper).unwrap();
         assert!(
@@ -844,6 +848,11 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
+        let brave: Value = serde_json::from_slice(
+            &std::fs::read(origin.join("NativeMessagingHosts/dev.luch.host.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(brave, cr);
         let origins: Vec<String> = CHROME_IDS
             .iter()
             .map(|id| format!("chrome-extension://{id}/"))
