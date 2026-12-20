@@ -449,10 +449,16 @@ pub struct Encoder {
     frame_num: u16,
     idr_id: u16,
     need_idr: bool,
+    /// When the last IDR went: another one after SAFETY_IDR whatever is asked.
+    last_idr: Option<std::time::Instant>,
     headers: Vec<u8>,
     errors: u32,
     rotate: u8,
 }
+
+/// An IDR at least this often, unasked: a receiver whose request was lost, or one that missed a loss, has its
+/// picture whole again within it (a 720x1440 IDR at 8 Mbit/s is about a twentieth of the bits of those 2 s).
+const SAFETY_IDR: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Picture buffers of the VPU's own memory as DMA-BUFs (XRGB, `width` x `height`), for a compositor to copy the
 /// screen into (wlrcopy.rs) and the encoder to read where they are: no other allocator needed (DMA heaps are root's,
@@ -721,6 +727,7 @@ impl Encoder {
             frame_num: 0,
             idr_id: 0,
             need_idr: true,
+            last_idr: None,
             headers,
             errors: 0,
             rotate,
@@ -789,7 +796,11 @@ impl Encoder {
     }
 
     fn encode_from(&mut self, from: Source, idr: bool) -> io::Result<Coded> {
-        let key = idr || self.need_idr;
+        let safety = self.last_idr.is_some_and(|t| t.elapsed() >= SAFETY_IDR);
+        if idr && !self.need_idr {
+            eprintln!("[luchd] luchhantroh264enc: a keyframe asked for: an IDR on this picture");
+        }
+        let key = idr || self.need_idr || safety;
         let qp = self.rate.qp_for(key);
         let mut p = Params {
             abi: ABI,
@@ -814,6 +825,9 @@ impl Encoder {
             Ok((slice_len, fb)) => {
                 self.errors = 0;
                 self.need_idr = false;
+                if key {
+                    self.last_idr = Some(std::time::Instant::now());
+                }
                 self.rate.done(slice_len as u32, qp, key);
                 let slice = &self.dst.bytes()[..slice_len];
                 let mut data =

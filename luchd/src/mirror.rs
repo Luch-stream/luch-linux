@@ -2191,9 +2191,20 @@ enum Out {
     Sink(Arc<dyn MediaSink>),
 }
 
-/// Shards per burst before a short pause, so a big IDR doesn't overflow the Wi-Fi queue.
-const BURST: usize = 16;
-const BURST_GAP: Duration = Duration::from_micros(250);
+/// Shards per burst before a short pause, so a big IDR doesn't overflow the Wi-Fi queue. LUCH_UDP_BURST and
+/// LUCH_UDP_GAP_US (µs) change them, to measure what a network loses.
+fn burst() -> (usize, Duration) {
+    static B: std::sync::OnceLock<(usize, Duration)> = std::sync::OnceLock::new();
+    *B.get_or_init(|| {
+        let n = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u64>().ok());
+        (
+            n("LUCH_UDP_BURST")
+                .filter(|&b| b > 0)
+                .map_or(16, |b| b as usize),
+            Duration::from_micros(n("LUCH_UDP_GAP_US").unwrap_or(250)),
+        )
+    })
+}
 
 impl Tx {
     /// The same stream to several receivers (a group), each on its own socket.
@@ -2466,9 +2477,10 @@ impl Tx {
                 let most = parts.iter().map(|(_, _, p)| p.len()).max().unwrap_or(0);
                 let mut pkt = Vec::with_capacity(HEADER + SHARD);
                 // Shard by shard to every receiver, so none of a group waits for the others' whole frame.
+                let (per_burst, gap) = burst();
                 for i in 0..most {
-                    if i > 0 && i % BURST == 0 {
-                        std::thread::sleep(BURST_GAP); // ponytail: fixed pacing, ~3 ms for a 200 KB IDR
+                    if i > 0 && i % per_burst == 0 {
+                        std::thread::sleep(gap); // ponytail: fixed pacing, ~3 ms for a 200 KB IDR
                     }
                     for (d, delay, p) in &parts {
                         let Some((h, chunk)) = p.get(i) else {
