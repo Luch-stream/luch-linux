@@ -689,6 +689,33 @@ pub(crate) async fn cursor_mode(sc: &Screencast) -> Option<CursorMode> {
     .find(|m| offered.contains(*m))
 }
 
+/// The kinds of picture this desktop's portal captures (its AvailableSourceTypes); None when it cannot be asked.
+/// As bits: monitor 1, window 2, virtual 4 (the portal's own).
+pub(crate) async fn portal_source_types() -> Option<u32> {
+    let sc = Screencast::new().await.ok()?;
+    sc.available_source_types().await.ok().map(|f| f.bits())
+}
+
+/// Whether a show of `source` ("monitor", "window", "virtual") can be had from a portal that captures `offered`.
+/// The fast mode and niri's own screen do without the portal; a portal that cannot be asked is taken to give all.
+pub(crate) fn portal_gives(
+    source: &str,
+    offered: Option<u32>,
+) -> bool {
+    let Some(offered) = offered else {
+        return true;
+    };
+    match source {
+        "monitor" => offered & 1 != 0,
+        "window" => offered & 2 != 0,
+        "virtual" => {
+            offered & 4 != 0
+                || (std::env::var_os("NIRI_SOCKET").is_some() && niri_virtual_available())
+        }
+        _ => true,
+    }
+}
+
 /// Whether this desktop's portal can capture `source` at all: a virtual screen is GNOME's and KDE's, not wlroots'
 /// or Hyprland's (LUCH-14 asked for one on such a desktop). Said in words before the person sees any dialog.
 pub(crate) async fn offers(sc: &Screencast, source: SourceType) -> Result<(), String> {
@@ -3732,7 +3759,8 @@ struct VpuScreen {
     /// The receiver turns the picture itself (its welcome's `turns`, and the wlroots capture): the panel's size is
     /// sent, with how the screen stands (`display`).
     turns: Option<crate::wlrcopy::Screen>,
-    /// The screen is larger than the receiver decodes: the frames in memory, scaled to `size` on the converter.
+    /// The frames in memory, scaled (and boxed) to `size` on the converter: a receiver of a size of its own, or one
+    /// that cannot decode the screen's.
     scaled: bool,
 }
 
@@ -3756,14 +3784,24 @@ fn vpu_screen(
     if encoding != Encoding::Gst(crate::hantro::ELEMENT) {
         return keep;
     }
-    // In memory the converter scales to the ladder's size, in whole macroblocks.
+    // A receiver told a size of its own (a Cast or AirPlay TV, a Miracast sink, a boxed picture: no `shared`
+    // shape) gets exactly that, the screen in it with bars (turned as it stands): the frames in memory, scaled and
+    // boxed on the converter and the encoder, never the panel's DMA-BUFs, which a TV stretched to its 16:9.
+    let Some(shared) = shared else {
+        return VpuScreen {
+            scaled: true,
+            ..keep
+        };
+    };
+    // A picture of the screen's own shape, scaled in memory: in whole macroblocks.
     let in_memory = VpuScreen {
         size: whole_macroblocks(size),
-        ..keep
+        turns: None,
+        scaled: true,
     };
-    let Some(shared) = shared.filter(|_| vpu_dmabuf()) else {
+    if !vpu_dmabuf() {
         return in_memory;
-    };
+    }
     // Only the wlroots capture sends the panel as it is; the portal's DMA-BUFs are turned by the encoder.
     let turns = screen.filter(|_| wlr_capture && welcome["turns"].as_bool() == Some(true));
     // The screen's pixels (its one output's mode): the DMA-BUFs' size, not the portal's (which a scaled desktop
@@ -3780,10 +3818,7 @@ fn vpu_screen(
         (None, None) => shared,
     };
     if !decodes(welcome, screen) {
-        return VpuScreen {
-            scaled: true,
-            ..in_memory
-        };
+        return in_memory;
     }
     VpuScreen {
         size: screen,
@@ -6678,8 +6713,8 @@ pub async fn run(
                         t.name,
                         if vpu.scaled {
                             format!(
-                                "the screen is larger than the receiver decodes: {}x{} scaled in memory",
-                                size.width, size.height
+                                "{}x{} on the VPU, the screen scaled and boxed in memory",
+                                vpu.size.width, vpu.size.height
                             )
                         } else if vpu.turns.is_some() {
                             format!(
@@ -8238,6 +8273,17 @@ mod tests {
     }
 
     #[test]
+    fn only_what_the_portal_captures_is_offered() {
+        let wlroots = Some(1);
+        assert!(portal_gives("monitor", wlroots));
+        assert!(!portal_gives("window", wlroots));
+        assert!(portal_gives("fast", wlroots));
+        let gnome = Some(1 | 2 | 4);
+        assert!(portal_gives("window", gnome) && portal_gives("virtual", gnome));
+        assert!(portal_gives("window", None), "a portal that cannot be asked");
+    }
+
+    #[test]
     fn the_vpu_sends_the_screen_at_its_own_size_turned_by_whoever_can() {
         let s = |width, height| Size { width, height };
         let vpu = Encoding::Gst(crate::hantro::ELEMENT);
@@ -8297,8 +8343,10 @@ mod tests {
             true,
         );
         assert_eq!((v.size, v.scaled), (s(1080, 540), false));
-        let v = vpu_screen(s(1080, 540), vpu, None, &turning, Some(panel), true);
-        assert_eq!((v.size, v.scaled), (s(1072, 528), false));
+        // a receiver told a size of its own (Cast, AirPlay, Miracast: no shape of the screen's) gets exactly that,
+        // boxed in memory, never the panel's portrait DMA-BUFs
+        let v = vpu_screen(s(1920, 1080), vpu, None, &turning, Some(panel), true);
+        assert_eq!((v.size, v.turns, v.scaled), (s(1920, 1080), None, true));
         assert!(decodes(&json!({"max": "1920x1080"}), s(1080, 1920)));
         assert!(decodes(&Value::Null, s(4000, 4000)));
         assert_eq!(
