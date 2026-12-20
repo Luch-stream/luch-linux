@@ -25,6 +25,7 @@ mod discovery;
 mod display;
 mod enc;
 mod find;
+mod hantro;
 mod in_step;
 mod input;
 mod ladder;

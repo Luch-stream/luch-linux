@@ -758,11 +758,22 @@ async fn start_in(
     start: &mut Value,
     cmd: &mpsc::Sender<Cmd>,
     events: &mut broadcast::Receiver<Value>,
+    full_range: bool,
 ) -> Result<Value, String> {
     if let Some(video) = start.get_mut("video") {
         video["codec"] = json!(codec);
     }
     luch_proto::color::put(start, welcome, &COLOR);
+    // The VPU's YUV is full range (hantro.rs), as its SPS says.
+    if full_range {
+        if let Some(c) = start
+            .get_mut("video")
+            .and_then(|v| v.get_mut("color"))
+            .filter(|c| c.is_object())
+        {
+            c["range"] = json!("full");
+        }
+    }
     cmd.send(Cmd::Send(start.clone()))
         .await
         .map_err(|_| "control channel closed")?;
@@ -3286,7 +3297,11 @@ impl Ways {
             node: String::new(),
             gpu: Vec::new(),
             cpu: None,
-            rungs: vec![Rung { codec, gpu: true }],
+            rungs: vec![Rung {
+                codec,
+                gpu: true,
+                vpu: false,
+            }],
         }
     }
 
@@ -3311,9 +3326,17 @@ impl Ways {
             (render_node(), can.gpu(), can.cpu())
         };
         let mut rungs = rungs_for(codec, shows, &gpu, cpu.is_some());
+        // H.264 on the VPU (luch-hantro-enc, hantro.rs) before the CPU's, on the portal's path.
+        if !kms && crate::hantro::device().is_some() {
+            rungs = crate::ladder::with_vpu(rungs, codec, shows);
+        }
         // luch-kms with nothing found here: it is tried as before, it may have what this luchd's FFmpeg has not.
         if rungs.is_empty() && kms {
-            rungs.push(Rung { codec, gpu: true });
+            rungs.push(Rung {
+                codec,
+                gpu: true,
+                vpu: false,
+            });
         }
         let mut ways = Ways {
             kms,
@@ -3324,13 +3347,16 @@ impl Ways {
         };
         let rungs = std::mem::take(&mut ways.rungs);
         ways.rungs = crate::ladder::usable(rungs, |r| {
-            r.gpu && crate::ladder::refused(&ways.node, r.codec, &ways.name(*r))
+            (r.gpu || r.vpu) && crate::ladder::refused(&ways.node, r.codec, &ways.name(*r))
         });
         ways
     }
 
     /// How a rung is encoded on this path.
     fn encoding(&self, r: Rung) -> Encoding {
+        if r.vpu {
+            return Encoding::Gst(crate::hantro::ELEMENT);
+        }
         match (r.gpu, self.cpu) {
             (true, _) => Encoding::Va,
             (false, Some(e)) => e,
@@ -3371,10 +3397,18 @@ fn rungs_for(
     }
     let mut rungs = Vec::new();
     if gpu.contains(&codec) {
-        rungs.push(Rung { codec, gpu: true });
+        rungs.push(Rung {
+            codec,
+            gpu: true,
+            vpu: false,
+        });
     }
     if codec == luch_proto::session::AVC && cpu {
-        rungs.push(Rung { codec, gpu: false });
+        rungs.push(Rung {
+            codec,
+            gpu: false,
+            vpu: false,
+        });
     }
     rungs
 }
@@ -3431,6 +3465,11 @@ fn turned_in_memory(in_memory: bool) -> &'static str {
 /// turn_with, which puts a converter with the turn's controls in its place.
 const TURNED_ON_CONVERTER: &str =
     "! videoconvert ! video/x-raw,format=BGRx ! v4l2convert name=turn ! capsfilter name=turned caps=video/x-raw,format=I420 ";
+
+/// The same for H.264 on the VPU (hantro.rs): turned and scaled into the stream's box on the converter, still BGRx,
+/// which the VPU converts to YUV itself; the bars are the encoder's.
+const TURNED_ON_CONVERTER_BGRX: &str =
+    "! videoconvert ! video/x-raw,format=BGRx ! v4l2convert name=turn ! capsfilter name=turned caps=video/x-raw,format=BGRx ";
 
 /// A screen's turn as pipewiresrc tells it (image-orientation: rotate-90, flip-rotate-0, ...) in degrees clockwise and
 /// whether it is mirrored.
@@ -3538,19 +3577,27 @@ fn turn_with(
     p: &gst::Pipeline,
     name: &str,
     fit: &str,
+    fit_in: Option<(i32, i32)>,
     make: impl Fn((u32, bool)) -> Option<gst::Element> + Send + Sync + 'static,
 ) {
     let Some(first) = p.by_name(name) else {
         return;
     };
     let fit = p.by_name(fit);
+    // The converter's output format as the pipeline has it (I420, or BGRx for the VPU).
+    let format = fit
+        .as_ref()
+        .and_then(|f| f.property::<Option<gst::Caps>>("caps"))
+        .and_then(|c| c.structure(0)?.get::<String>("format").ok())
+        .unwrap_or_else(|| "I420".into());
     let shape = move |size: Option<(i32, i32)>, (deg, _): (u32, bool)| {
         let (Some(fit), Some((w, h))) = (&fit, size) else {
             return;
         };
         let (w, h) = if deg % 180 == 90 { (h, w) } else { (w, h) };
+        let (w, h) = fit_in.map_or((w, h), |b| fitted((w, h), b));
         let caps = gst::Caps::builder("video/x-raw")
-            .field("format", "I420")
+            .field("format", format.as_str())
             .field("width", w)
             .field("height", h)
             .field("pixel-aspect-ratio", gst::Fraction::new(1, 1))
@@ -3733,11 +3780,21 @@ fn pipeline(
     // work them out for a DMA-BUF output, and paints them green (NV12) or white (RGB).
     let (width, height) = (size.width, size.height);
     let (capture_caps, fit) = capture_caps(in_memory, on_gpu, virtual_source, width, height);
+    let vpu = pic.encoding == Encoding::Gst(crate::hantro::ELEMENT);
+    if vpu && !crate::hantro::register() {
+        return Err("pipeline: the VPU's encoder element is not there".into());
+    }
+    // The portal's frames in memory turned (and for the VPU scaled) on a V4L2 converter.
+    let on_converter = matches!(video_in, Some(VideoIn::PipeWire { node, .. }) if !test_node(*node))
+        && in_memory
+        && pic.encoding != Encoding::Va
+        && converter_turns();
     let encode = match pic.encoding {
         Encoding::Va => format!(
             "{fit}! vapostproc {scale} ! {} ",
             va_caps(&drm, width, height)
         ),
+        _ if vpu && on_converter => vpu_encoder(pic),
         _ => cpu_chain(size, pic),
     };
     let video = match video_in {
@@ -3755,7 +3812,9 @@ fn pipeline(
             // encoder, xdg-desktop-portal-wlr (a few buffers) had none left to fill, and the show went on repeating
             // one picture (a PinePhone Pro, after a minute). DMA-BUFs go on zero copy.
             in_memory,
-            if in_memory && pic.encoding != Encoding::Va && converter_turns() {
+            if on_converter && vpu {
+                TURNED_ON_CONVERTER_BGRX
+            } else if on_converter {
                 TURNED_ON_CONVERTER
             } else {
                 turned_in_memory(in_memory)
@@ -3830,7 +3889,9 @@ fn pipeline(
             }
         });
     }
-    turn_with(&p, "turn", "turned", v4l2_turner);
+    // For the VPU the converter also scales the screen into the stream's box.
+    let fit_in = vpu.then_some((width as i32, height as i32));
+    turn_with(&p, "turn", "turned", fit_in, v4l2_turner);
     nudge_until_picture(&p, crate::screencopy::nudge);
     // A window that is closed ends the show (ximagesrc would repeat its last picture).
     if let Some(VideoIn::X11(crate::x11::Grab {
@@ -3893,11 +3954,54 @@ fn va_caps(drm: &str, width: u32, height: u32) -> String {
 /// matrix (limited range, what `start.video.color` says; x264enc writes it into the VUI), then encoded by GStreamer's
 /// encoder, or handed as it is to FFmpeg's in `wire`.
 fn cpu_chain(size: Size, pic: Picture) -> String {
+    if pic.encoding == Encoding::Gst(crate::hantro::ELEMENT) {
+        // Scaled with bars into the stream's BGRx by the processor (no converter to do it), the VPU converts.
+        let (width, height) = (size.width, size.height);
+        let scale = if gst::ElementFactory::find("videoconvertscale").is_some() {
+            "videoconvertscale n-threads=4 add-borders=true"
+        } else {
+            "videoscale add-borders=true ! videoconvert n-threads=4"
+        };
+        return format!(
+            "! {scale} ! video/x-raw,format=BGRx,width={width},height={height},pixel-aspect-ratio=1/1 {}",
+            vpu_encoder(pic)
+        );
+    }
     let convert = cpu_convert(size);
     match pic.encoding {
         Encoding::Gst(e) => format!("{convert}{}", gst_encoder(e, pic)),
         _ => convert,
     }
+}
+
+/// `pic` the size of a whole stream `b`'s box, its shape kept: the largest even size within it.
+fn fitted((w, h): (i32, i32), (bw, bh): (i32, i32)) -> (i32, i32) {
+    if w <= 0 || h <= 0 {
+        return (bw, bh);
+    }
+    let even = |v: i64| ((v / 2) * 2).max(2) as i32;
+    if w as i64 * bh as i64 > h as i64 * bw as i64 {
+        (bw / 2 * 2, even(h as i64 * bw as i64 / w as i64))
+    } else {
+        (even(w as i64 * bh as i64 / h as i64), bh / 2 * 2)
+    }
+}
+
+/// H.264 on the VPU (luch-hantro-enc, hantro.rs) after BGRx of any size up to the stream's: placed in its middle
+/// with black bars at `pic.size`, at the show's rate, keyframes when asked as x264enc's.
+fn vpu_encoder(pic: Picture) -> String {
+    let pace = if pic.steady {
+        format!("! videorate drop-only=true max-rate={} ", pic.fps)
+    } else {
+        String::new()
+    };
+    format!(
+        "{pace}! {} name=venc width={} height={} bitrate={} ! video/x-h264,stream-format=byte-stream,alignment=au ",
+        crate::hantro::ELEMENT,
+        pic.size.width,
+        pic.size.height,
+        pic.kbps
+    )
 }
 
 /// cpu_chain's scaling and conversion: what comes out is the stream's I420 at `size` whatever went in.
@@ -4579,8 +4683,18 @@ fn black_keyframe(pic: Picture) -> Result<Vec<u8>, String> {
         "videotestsrc num-buffers=1 pattern=black ! video/x-raw,width={w},height={h},pixel-aspect-ratio=1/1,\
          framerate={}/1 {}{}! appsink name=k sync=false",
         pic.fps.max(1),
-        cpu_convert(pic.size),
-        gst_encoder(e, pic)
+        // The VPU's own chain for it (cpu_chain), else the CPU's encoder after the I420 it takes.
+        if e == crate::hantro::ELEMENT {
+            let _ = crate::hantro::register();
+            cpu_chain(pic.size, pic)
+        } else {
+            cpu_convert(pic.size)
+        },
+        if e == crate::hantro::ELEMENT {
+            String::new()
+        } else {
+            gst_encoder(e, pic)
+        }
     );
     let p = gst::parse::launch(&desc)
         .map_err(|e| e.to_string())?
@@ -6324,7 +6438,7 @@ pub async fn run(
                         }
                         // The TV may ask its person first (START_ANSWER): the person here can stop it meanwhile.
                         let ready = tokio::select! {
-                            r = start_in(&t.name, codec, &t.welcome, &mut start, &cmd, &mut events) => r?,
+                            r = start_in(&t.name, codec, &t.welcome, &mut start, &cmd, &mut events, encoding == Encoding::Gst(crate::hantro::ELEMENT)) => r?,
                             () = stopped(&mut ctl) => {
                                 let _ = cmd.send(Cmd::Send(json!({"t": "stop"}))).await;
                                 return Ok(None);
@@ -7993,7 +8107,7 @@ mod tests {
         .unwrap()
         .downcast::<gst::Pipeline>()
         .unwrap();
-        turn_with(&p, "turn", "turned", flip_turner);
+        turn_with(&p, "turn", "turned", None, flip_turner);
         let src = p
             .by_name("pw")
             .unwrap()
@@ -10509,11 +10623,11 @@ mod tests {
         });
         let hdr_tv = json!({"hw": {"display": {"hdr": ["hdr10", "hlg"]},
             "video": {AV1: {"10bit": true}, AVC: {"10bit": true}}}});
-        let first = start_in("TV", AV1, &hdr_tv, &mut start, &cmd, &mut events)
+        let first = start_in("TV", AV1, &hdr_tv, &mut start, &cmd, &mut events, false)
             .await
             .unwrap();
         assert_eq!(port_of(&first, "video_port"), Some(1000));
-        let next = start_in("TV", AVC, &hdr_tv, &mut start, &cmd, &mut events)
+        let next = start_in("TV", AVC, &hdr_tv, &mut start, &cmd, &mut events, false)
             .await
             .unwrap();
         assert_eq!(port_of(&next, "video_port"), Some(2000));
@@ -10539,17 +10653,50 @@ mod tests {
             &mut start,
             &cmd,
             &mut events,
+            false,
         )
         .await
         .unwrap_err();
         assert!(e.contains("video/hevc"), "{e}");
     }
 
+    /// The VPU's picture scaled into the stream's box by the converter: the largest even size of its shape.
+    #[test]
+    fn a_screen_fits_the_vpus_box() {
+        gst::init().unwrap();
+        assert_eq!(fitted((1440, 720), (1280, 720)), (1280, 640));
+        assert_eq!(fitted((720, 1440), (1280, 720)), (360, 720));
+        assert_eq!(fitted((1920, 1080), (1280, 720)), (1280, 720));
+        assert_eq!(fitted((1366, 768), (1280, 720)), (1280, 718));
+        assert_eq!(fitted((0, 0), (1280, 720)), (1280, 720));
+        let pic = Picture {
+            codec: luch_proto::session::AVC,
+            size: Size {
+                width: 1280,
+                height: 720,
+            },
+            kbps: 4000,
+            profile: None,
+            steady: false,
+            fps: FPS,
+            encoding: Encoding::Gst(crate::hantro::ELEMENT),
+        };
+        let chain = vpu_encoder(pic);
+        assert!(chain.contains("luchhantroh264enc name=venc width=1280 height=720 bitrate=4000"));
+        assert!(chain.contains("alignment=au"));
+        // Without the converter the processor scales into BGRx at the stream's size.
+        assert!(cpu_chain(pic.size, pic).contains("format=BGRx,width=1280,height=720"));
+    }
+
     /// A receiver of ours gets the ladder; any other keeps its one codec: on the GPU, then H.264 on the CPU.
     #[test]
     fn a_receiver_not_of_ours_keeps_its_one_codec() {
         use luch_proto::session::{AV1, AVC, HEVC};
-        let r = |codec, gpu| Rung { codec, gpu };
+        let r = |codec, gpu| Rung {
+            codec,
+            gpu,
+            vpu: false,
+        };
         assert_eq!(
             rungs_for(AV1, &[AV1, HEVC, AVC], &[AV1, AVC], true),
             vec![r(AV1, true), r(AVC, true), r(AVC, false)]
@@ -11327,6 +11474,7 @@ mod tests {
         let cpu = Rung {
             codec: AVC,
             gpu: false,
+            vpu: false,
         };
         TEST_SHOWS
             .lock()
