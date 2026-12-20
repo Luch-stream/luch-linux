@@ -2900,12 +2900,19 @@ async fn portal_capture(
         match crate::input::portal::open(source, &dir, cancel).await {
             Ok((r, fd)) => return Ok(Capture::Remote(Arc::new(r), fd)),
             // Stopped, or nobody there: no second dialog.
-            Err(e) if expected_end(&e) => return Err(e),
+            Err(e) if !remote_falls_back(&e) => return Err(e),
             Err(e) => eprintln!("[luchd] {e}; screencast only"),
         }
     }
     let (sc, session, fd, node, size) = portal(source, cancel).await?;
     Ok(Capture::Cast(sc, session, fd, node, size))
+}
+
+/// Whether the RemoteDesktop session's failure `e` leaves the plain screencast to try: any but a stop or nobody there.
+/// A portal without RemoteDesktop at all (xdg-desktop-portal-wlr: Phosh, Sway) names that interface and comes out as
+/// NO_SCREENCAST, which says nothing of its ScreenCast.
+fn remote_falls_back(e: &str) -> bool {
+    !expected_end(e) || e.starts_with(NO_SCREENCAST)
 }
 
 /// Whether the session is Plasma's (XDG_CURRENT_DESKTOP carries it, inside a Flatpak too).
@@ -8363,6 +8370,13 @@ mod tests {
             other,
             "portal: org.freedesktop.DBus.Error.InvalidArgs: bad option"
         );
+    }
+    #[test]
+    fn a_portal_without_remote_desktop_still_shares_the_screen() {
+        // Phosh's and Sway's portal (wlr) has ScreenCast but no RemoteDesktop: the screencast alone is asked.
+        assert!(remote_falls_back(NO_SCREENCAST));
+        assert!(remote_falls_back("RemoteDesktop: something else"));
+        assert!(!remote_falls_back(PORTAL_CANCELLED));
     }
 
     #[test]
