@@ -1533,7 +1533,9 @@ async fn a_song_plays_on_a_sink_under_a_black_picture() {
         let t = ts.lock().unwrap();
         assert!(t.errors.is_empty(), "{:?}", t.errors);
         assert!(t.audio.len() > 40, "{} sound PES", t.audio.len());
-        assert_eq!(t.video[0].nals(), [9, 7, 8, 5]);
+        // x264enc puts its SEI (its version and settings) in the first IDR: a sink skips it.
+        let first: Vec<u8> = t.video[0].nals().into_iter().filter(|&n| n != 6).collect();
+        assert_eq!(first, [9, 7, 8, 5]);
         assert!(t.video.len() > 20, "{} pictures", t.video.len());
         // The sound is the tone, as LPCM: not silence.
         let loud = t
