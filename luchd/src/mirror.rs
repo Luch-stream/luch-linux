@@ -3414,6 +3414,17 @@ struct SoundIn {
     from: Option<&'static str>,
 }
 
+/// Frames in memory turned as the portal says (pipewiresrc's image-orientation from PipeWire's VideoTransform): a
+/// phone turned on its side gives buffers of the panel's upright shape with "rotate-90", which would go out on their
+/// side in a portrait box.
+fn turned_in_memory(in_memory: bool) -> &'static str {
+    if in_memory && gst::ElementFactory::find("videoflip").is_some() {
+        "! videoflip video-direction=auto "
+    } else {
+        ""
+    }
+}
+
 /// Video from the portal's PipeWire stream or the X server (`video_in`) plus audio, or audio only when luch-kms does
 /// video.
 /// `sound.pcm`: the sound goes as raw 16-bit PCM (limits::PCM, a receiver without Opus), else as Opus.
@@ -3449,6 +3460,18 @@ fn pipeline(
         )
     } else {
         String::new()
+    };
+    // A screen turned on its side (a phone, a tablet: the portal's buffers keep the panel's shape and say how they are
+    // turned): DMA-BUFs are turned by vapostproc, frames in memory by videoflip (turned_in_memory).
+    let scale = if on_gpu
+        && !in_memory
+        && gst::ElementFactory::make("vapostproc")
+            .build()
+            .is_ok_and(|e| e.find_property("video-direction").is_some())
+    {
+        format!("{scale} video-direction=auto")
+    } else {
+        scale
     };
     // The NV12 modifiers vapostproc offers on this GPU (they differ per driver: Intel's tiled ones do not negotiate
     // on AMD and the other way round); a list of the usual ones when its caps say nothing. LUCH_DRM_FORMAT overrides.
@@ -3492,8 +3515,9 @@ fn pipeline(
         Some(VideoIn::PipeWire { fd, node }) => format!(
             "pipewiresrc {} path={node} do-timestamp=true always-copy=false keepalive-time={keepalive} \
                ! {capture_caps} ! queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream \
-               {encode}! appsink name=v sync=false max-buffers=1 drop=true ",
-            fd.map(|f| format!("fd={f}")).unwrap_or_default()
+               {}{encode}! appsink name=v sync=false max-buffers=1 drop=true ",
+            fd.map(|f| format!("fd={f}")).unwrap_or_default(),
+            turned_in_memory(in_memory)
         ),
         // The X server's picture, in memory as it comes (x11.rs). Screen pixels are square whatever size in mm the
         // monitor says, which is what ximagesrc's pixel aspect ratio is worked out from.
@@ -3625,8 +3649,17 @@ fn va_caps(drm: &str, width: u32, height: u32) -> String {
 /// matrix (limited range, what `start.video.color` says; x264enc writes it into the VUI), then encoded by GStreamer's
 /// encoder, or handed as it is to FFmpeg's in `wire`.
 fn cpu_chain(size: Size, pic: Picture) -> String {
+    let convert = cpu_convert(size);
+    match pic.encoding {
+        Encoding::Gst(e) => format!("{convert}{}", gst_encoder(e, pic)),
+        _ => convert,
+    }
+}
+
+/// cpu_chain's scaling and conversion: what comes out is the stream's I420 at `size` whatever went in.
+fn cpu_convert(size: Size) -> String {
     let (width, height) = (size.width, size.height);
-    let convert = if gst::ElementFactory::find("videoconvertscale").is_some() {
+    if gst::ElementFactory::find("videoconvertscale").is_some() {
         format!(
             "! videoconvertscale n-threads=4 add-borders=true \
              ! video/x-raw,format=I420,width={width},height={height},pixel-aspect-ratio=1/1,colorimetry=bt709 "
@@ -3636,10 +3669,6 @@ fn cpu_chain(size: Size, pic: Picture) -> String {
             "! videoscale add-borders=true ! video/x-raw,width={width},height={height},pixel-aspect-ratio=1/1 \
              ! videoconvert n-threads=4 ! video/x-raw,format=I420,colorimetry=bt709 "
         )
-    };
-    match pic.encoding {
-        Encoding::Gst(e) => format!("{convert}{}", gst_encoder(e, pic)),
-        _ => convert,
     }
 }
 
@@ -7153,6 +7182,111 @@ mod tests {
 
     /// LUCH-90..92: only a niri-virtual that has virtual outputs and reaches Niri offers the "virtual" source; a
     /// copy with Windows line ends, an old build, one without the socket, one that hangs do not.
+    /// The capture pipeline's video on the CPU with the portal's stand-in (appsrc: BGRx frames of the screen's own
+    /// size) and the stream at 160x90 I420.
+    fn screen_pipeline() -> (gst::Pipeline, gst_app::AppSrc, gst_app::AppSink) {
+        gst::init().unwrap();
+        let convert = cpu_convert(Size {
+            width: 160,
+            height: 90,
+        });
+        let desc = format!(
+            "appsrc name=pw is-live=true format=time do-timestamp=true \
+               ! queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream \
+               {}{convert}! appsink name=v sync=false",
+            turned_in_memory(true)
+        );
+        let p = gst::parse::launch(&desc)
+            .unwrap()
+            .downcast::<gst::Pipeline>()
+            .unwrap();
+        let src = p
+            .by_name("pw")
+            .unwrap()
+            .downcast::<gst_app::AppSrc>()
+            .unwrap();
+        let sink = p
+            .by_name("v")
+            .unwrap()
+            .downcast::<gst_app::AppSink>()
+            .unwrap();
+        (p, src, sink)
+    }
+
+    /// A white `w`x`h` BGRx frame of the screen.
+    fn screen_frame(src: &gst_app::AppSrc, w: usize, h: usize) {
+        let caps = gst::Caps::builder("video/x-raw")
+            .field("format", "BGRx")
+            .field("width", w as i32)
+            .field("height", h as i32)
+            .field("framerate", gst::Fraction::new(0, 1))
+            .field("pixel-aspect-ratio", gst::Fraction::new(1, 1))
+            .build();
+        src.set_caps(Some(&caps));
+        src.push_buffer(gst::Buffer::from_mut_slice(vec![255u8; w * h * 4]))
+            .unwrap();
+    }
+
+    /// The last 160x90 I420 sample's luma at (x, y), after `frames` were pushed.
+    fn last_luma(sink: &gst_app::AppSink, x: usize, y: usize) -> u8 {
+        let mut last = None;
+        while let Some(s) = sink.try_pull_sample(gst::ClockTime::from_mseconds(300)) {
+            last = Some(s);
+        }
+        let s = last.expect("pictures");
+        let b = s.buffer().unwrap().map_readable().unwrap();
+        b[y * 160 + x]
+    }
+
+    #[test]
+    fn a_screen_turned_on_its_side_mid_show_fills_the_frame_and_goes_on() {
+        gst::init().unwrap();
+        if gst::ElementFactory::find("videoconvertscale").is_none() {
+            return;
+        }
+        let (p, src, sink) = screen_pipeline();
+        p.set_state(gst::State::Playing).unwrap();
+        screen_frame(&src, 64, 128);
+        assert!(last_luma(&sink, 5, 45) < 30, "upright: bars at the sides");
+        for _ in 0..3 {
+            screen_frame(&src, 128, 64);
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+        assert!(
+            last_luma(&sink, 5, 45) > 200,
+            "turned: the picture reaches the sides"
+        );
+        let _ = p.set_state(gst::State::Null);
+    }
+
+    #[test]
+    fn a_screen_the_portal_says_is_turned_goes_out_turned() {
+        gst::init().unwrap();
+        if gst::ElementFactory::find("videoflip").is_none()
+            || gst::ElementFactory::find("videoconvertscale").is_none()
+        {
+            eprintln!("no videoflip (gst-plugins-good) here: not tried");
+            return;
+        }
+        let (p, src, sink) = screen_pipeline();
+        p.set_state(gst::State::Playing).unwrap();
+        screen_frame(&src, 64, 128);
+        // PipeWire's VideoTransform as pipewiresrc tells it: the panel's upright buffers of a phone on its side.
+        let mut tags = gst::TagList::new();
+        tags.make_mut()
+            .add::<gst::tags::ImageOrientation>(&"rotate-90", gst::TagMergeMode::Replace);
+        assert!(src.send_event(gst::event::Tag::new(tags)));
+        for _ in 0..3 {
+            screen_frame(&src, 64, 128);
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+        assert!(
+            last_luma(&sink, 5, 45) > 200,
+            "turned: across the whole width, not a portrait box"
+        );
+        let _ = p.set_state(gst::State::Null);
+    }
+
     #[test]
     fn the_fast_mode_is_not_offered_where_nouveau_drives_every_screen() {
         let card = |d: &str| ("0x10de".to_string(), d.to_string());
