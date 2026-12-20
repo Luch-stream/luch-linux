@@ -4079,6 +4079,9 @@ fn pipeline(
         crate::wlrcopy::start(&p, PORTAL_SOURCE);
     } else {
         nudge_until_picture(&p, crate::screencopy::nudge);
+        if portal {
+            stream_turned(&p, PORTAL_SOURCE);
+        }
     }
     if std::env::var_os("LUCH_STAGE_FPS").is_some() {
         count_stages(&p);
@@ -6557,16 +6560,19 @@ pub async fn run(
     // is made at the receiver's size already.
     // A sink was promised its mode's size exactly, and a Chromecast fills its screen with whatever it gets (a 16:10
     // screen would lose its top and bottom): for both the capture fits the screen into the box with bars instead.
-    let shared = portal
+    // The screen turned into the other shape mid-show (stream_turned) changes it: the show starts again at the new
+    // shape, in the same session.
+    let mut shared = portal
         .0
         .as_ref()
         .and_then(Capture::stream_size)
         .filter(|_| own_shape(virtual_source, t.sink.is_some(), t.cast.is_some(), t.boxed));
-    let shaped = |b: Size| match shared {
+    let shaped = |b: Size, shared: Option<(i32, i32)>| match shared {
         Some(shared) => fit_shape(b, shared),
         None => b,
     };
-    let size = shaped(size);
+    let the_box = size;
+    let mut size = shaped(the_box, shared);
     let _mode = if t.kms && t.mirror169 {
         switch_to_16x9(size.width).await
     } else {
@@ -6665,14 +6671,19 @@ pub async fn run(
     let mut same_start = false;
     // When luch-kms was last started again after a crash mid-show (kms_gone).
     let mut kms_again: Option<std::time::Instant> = None;
+    // The show's size at the screen's new shape, after it turned (stream_turned).
+    let mut reshaped: Option<Size> = None;
     let why = 'show: loop {
+        if let Some(next) = reshaped.take() {
+            size = next;
+        }
         // Its rung's start: Ok(None) when stopped meanwhile.
         let climbed = async {
             Ok::<_, End>(Some(loop {
                 let rung = climb.rung();
                 let (codec, encoding) = (rung.codec, ways.encoding(rung));
                 // Each rung at its own codec's size (ladder::Sizes); the receiver is told it with the start.
-                let size = t.sizes.as_ref().map_or(size, |s| shaped(s.of(rung)));
+                let size = t.sizes.as_ref().map_or(size, |s| shaped(s.of(rung), shared));
                 let size = {
                     let soft = soft_size(size, encoding, t.sink.is_some(), cores());
                     if soft != size {
@@ -7014,7 +7025,7 @@ pub async fn run(
                                 Some((next.codec, &ways.name(next)))
                             )
                         );
-                        let next_size = t.sizes.as_ref().map_or(size, |s| shaped(s.of(next)));
+                        let next_size = t.sizes.as_ref().map_or(size, |s| shaped(s.of(next), shared));
                         eprintln!(
                             "{}",
                             crate::ladder::again_line(
@@ -7312,6 +7323,8 @@ pub async fn run(
         let mut broke: Option<String> = None;
         // luch-kms crashed mid-show and starts again at this rung (kms_gone).
         let mut crashed: Option<String> = None;
+        // The screen turned into the other shape: the show starts again at it (turn_restarts).
+        let mut turned: Option<Size> = None;
         let (mut rtt, mut rx_stats) = (Value::Null, Value::Null);
         // From where the stream is: a rung that goes on in it mid-show does not count the frames before as its own.
         let (mut last_frames, mut last_bytes, mut last_lat) = (
@@ -7844,16 +7857,34 @@ pub async fn run(
                         }
                         break Err(pipeline_error(err).into());
                     }
+                    // The screen turned (the VPU's wlroots capture, or the portal's stream): into the other shape, a
+                    // receiver shown the screen's own shape gets a new start at it; a receiver of a size of its own
+                    // gets the picture boxed again in it, as it is.
                     Some(gst::MessageView::Application(a))
-                        if a.structure().is_some_and(|s| s.name() == crate::wlrcopy::TURNED) =>
+                        if a.structure().is_some_and(|s| s.name() == crate::wlrcopy::TURNED || s.name() == STREAM_TURNED) =>
                     {
                         let s = a.structure().unwrap();
                         let get = |k: &str| s.get::<i32>(k).unwrap_or(0).max(0) as u32;
-                        let (turn, w, h) = (get("turn"), get("width"), get("height"));
-                        eprintln!(
-                            "[luchd] {}: the screen turned: {w}x{h}, turn {turn}; the picture goes on as the show started",
-                            t.name
-                        );
+                        let standing = Size { width: get("width"), height: get("height") };
+                        match turn_restarts(shared.is_some(), gs.is_some(), size, standing) {
+                            Turned::Again => {
+                                eprintln!(
+                                    "[luchd] {}: the screen turned: {}x{}, the show starts again at its shape",
+                                    t.name, standing.width, standing.height
+                                );
+                                turned = Some(standing);
+                                break Ok("the screen turned");
+                            }
+                            Turned::Boxed => eprintln!(
+                                "[luchd] {}: the screen turned: {}x{}, boxed in {}x{}",
+                                t.name, standing.width, standing.height, size.width, size.height
+                            ),
+                            Turned::InAGroup => eprintln!(
+                                "[luchd] {}: the screen turned: {}x{}; a group's picture keeps its shape",
+                                t.name, standing.width, standing.height
+                            ),
+                            Turned::Same => {}
+                        }
                     }
                     Some(gst::MessageView::Eos(_)) | None => break Ok("capture ended"),
                     _ => {}
@@ -7873,6 +7904,18 @@ pub async fn run(
             carried = Some(i.end().await);
         }
         while kms_died.try_recv().is_ok() {}
+        if let Some(standing) = turned {
+            // The same rung at the screen's new shape: a new start in the same session (new ports, a new key), as
+            // for a rung of another size.
+            shared = Some((standing.width as i32, standing.height as i32));
+            let next = shaped(the_box, shared);
+            eprintln!(
+                "{}",
+                crate::ladder::again_line(codec, (next.width, next.height), "the screen turned")
+            );
+            reshaped = Some(next);
+            continue 'show;
+        }
         if let Some(e) = crashed {
             // The same rung goes on in the same start, from a keyframe: the receiver sees a moment's stop.
             eprintln!(
@@ -7918,7 +7961,10 @@ pub async fn run(
                     crate::ladder::refusal_line(last, Some((next.codec, &next_name)))
                 );
                 if crate::ladder::new_start(before, next, t.sizes.as_ref()) {
-                    let next_size = t.sizes.as_ref().map_or(size, |s| shaped(s.of(next)));
+                    let next_size = t
+                        .sizes
+                        .as_ref()
+                        .map_or(size, |s| shaped(s.of(next), shared));
                     eprintln!(
                         "{}",
                         crate::ladder::again_line(
@@ -7974,6 +8020,94 @@ pub async fn run(
 /// Whether the picture goes in the shared screen's own shape (the receiver puts the bars): not for a virtual monitor
 /// (made at the box's size), a Miracast sink (promised its mode's size), a Chromecast (fills its screen with what it
 /// gets) nor a receiver that stretches what it gets over its screen (`boxed`: the old way's AirPlay receivers).
+/// What a turn of the screen mid-show does.
+#[derive(Debug, PartialEq, Eq)]
+enum Turned {
+    /// A receiver shown the screen's own shape, now in the other shape (portrait and landscape): a new start at it.
+    Again,
+    /// A receiver of a size of its own (Cast, AirPlay the old way, Miracast, DLNA): the capture boxes the picture
+    /// again in it, the bars at the sides for a portrait screen, above and below for a landscape one.
+    Boxed,
+    /// A group's timeline is its pipeline's running time, which a new start would begin again: it keeps its shape.
+    InAGroup,
+    /// The same shape as the picture (upright and upside down, or on either side): nothing to do.
+    Same,
+}
+
+/// What the screen standing `standing` (as the capture now gives it) means for a show of `picture`'s size.
+/// `own_shape`: the receiver is shown the screen's own shape (a `shared` size, own_shape).
+fn turn_restarts(own_shape: bool, group: bool, picture: Size, standing: Size) -> Turned {
+    if !own_shape {
+        Turned::Boxed
+    } else if (standing.width > standing.height) == (picture.width > picture.height)
+        || standing.width == 0
+        || standing.height == 0
+    {
+        Turned::Same
+    } else if group {
+        Turned::InAGroup
+    } else {
+        Turned::Again
+    }
+}
+
+/// The bus message the portal's stream posts when its picture stands another way (stream_turned): its structure's
+/// name, with `width` and `height` as it stands.
+const STREAM_TURNED: &str = "luch-stream-turned";
+
+/// Watches the portal's stream (pipewiresrc, `name`) for the size it comes at and how it is turned (its
+/// image-orientation, the screen's transform on a phone or tablet: the buffers keep the panel's shape) and posts
+/// STREAM_TURNED whenever the picture as it stands changes shape (portrait and landscape).
+fn stream_turned(p: &gst::Pipeline, name: &str) {
+    let Some(pad) = p.by_name(name).and_then(|e| e.static_pad("src")) else {
+        return;
+    };
+    let bin = p.downgrade();
+    // Its size as it comes, its turn, and the shape last told (landscape or not).
+    let now = Mutex::new((None::<(i32, i32)>, 0u32, None::<bool>));
+    pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
+        let Some(gst::PadProbeData::Event(ev)) = &info.data else {
+            return gst::PadProbeReturn::Ok;
+        };
+        let mut now = now.lock().unwrap();
+        match ev.view() {
+            gst::EventView::Caps(c) => {
+                now.0 = c.caps().structure(0).and_then(|s| {
+                    Some((s.get::<i32>("width").ok()?, s.get::<i32>("height").ok()?))
+                });
+            }
+            gst::EventView::Tag(t) => {
+                match t
+                    .tag()
+                    .get::<gst::tags::ImageOrientation>()
+                    .and_then(|o| turn_of(o.get()))
+                {
+                    Some((deg, _)) => now.1 = deg,
+                    None => return gst::PadProbeReturn::Ok,
+                }
+            }
+            _ => return gst::PadProbeReturn::Ok,
+        }
+        let Some((w, h)) = now.0.filter(|&(w, h)| w > 0 && h > 0) else {
+            return gst::PadProbeReturn::Ok;
+        };
+        let (w, h) = if now.1 % 180 == 90 { (h, w) } else { (w, h) };
+        let landscape = w > h;
+        if now.2 == Some(landscape) {
+            return gst::PadProbeReturn::Ok;
+        }
+        now.2 = Some(landscape);
+        if let Some(bin) = bin.upgrade() {
+            let msg = gst::Structure::builder(STREAM_TURNED)
+                .field("width", w)
+                .field("height", h)
+                .build();
+            let _ = bin.post_message(gst::message::Application::builder(msg).src(&bin).build());
+        }
+        gst::PadProbeReturn::Ok
+    });
+}
+
 fn own_shape(virtual_source: bool, sink: bool, cast: bool, boxed: bool) -> bool {
     !virtual_source && !sink && !cast && !boxed
 }
@@ -8468,6 +8602,104 @@ mod tests {
         assert_eq!(turn_of("flip-rotate-180"), Some((180, true)));
         assert_eq!(turn_of("rotate-45"), None);
         assert_eq!(turn_of("sideways"), None);
+    }
+
+    #[test]
+    fn a_turn_into_the_other_shape_starts_again_and_a_fixed_size_boxes_it() {
+        let s = |width, height| Size { width, height };
+        let portrait = s(540, 1080);
+        // a Luch receiver shown the screen's own shape: on its side, a new start at it
+        assert_eq!(
+            turn_restarts(true, false, portrait, s(1440, 720)),
+            Turned::Again
+        );
+        assert_eq!(
+            turn_restarts(true, false, s(1920, 960), s(720, 1440)),
+            Turned::Again
+        );
+        // upside down, or on the other side: the same shape, nothing to do
+        assert_eq!(
+            turn_restarts(true, false, portrait, s(720, 1440)),
+            Turned::Same
+        );
+        assert_eq!(
+            turn_restarts(true, false, s(1440, 720), s(1440, 720)),
+            Turned::Same
+        );
+        // a size nobody knows yet
+        assert_eq!(turn_restarts(true, false, portrait, s(0, 0)), Turned::Same);
+        // Cast, AirPlay the old way, Miracast, DLNA: boxed again in their own size
+        assert_eq!(
+            turn_restarts(false, false, s(1280, 720), s(1440, 720)),
+            Turned::Boxed
+        );
+        assert_eq!(
+            turn_restarts(false, false, s(1280, 720), s(720, 1440)),
+            Turned::Boxed
+        );
+        // a group keeps its shape
+        assert_eq!(
+            turn_restarts(true, true, portrait, s(1440, 720)),
+            Turned::InAGroup
+        );
+        // the box at the new shape: a portrait screen in a 1920x1080 box, then on its side
+        assert_eq!(fit_shape(s(1920, 1080), (720, 1440)), s(540, 1080));
+        assert_eq!(fit_shape(s(1920, 1080), (1440, 720)), s(1920, 960));
+    }
+
+    /// The portal's stream says its shape as it stands: the panel's portrait buffers, then turned on its side by
+    /// the image-orientation, then upside down (the same shape: nothing said), then back on its side.
+    #[test]
+    fn the_portals_stream_says_when_it_stands_another_shape() {
+        gst::init().unwrap();
+        if gst::ElementFactory::find("appsrc").is_none() {
+            eprintln!("no appsrc (gst-plugins-base) here: not tried");
+            return;
+        }
+        let p = gst::parse::launch(
+            "appsrc name=pw is-live=true format=time do-timestamp=true ! fakesink sync=false",
+        )
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        stream_turned(&p, "pw");
+        let src = p
+            .by_name("pw")
+            .unwrap()
+            .downcast::<gst_app::AppSrc>()
+            .unwrap();
+        p.set_state(gst::State::Playing).unwrap();
+        let turn = |o: &str| {
+            let mut tags = gst::TagList::new();
+            tags.make_mut()
+                .add::<gst::tags::ImageOrientation>(&o, gst::TagMergeMode::Replace);
+            assert!(src.send_event(gst::event::Tag::new(tags)));
+            for _ in 0..2 {
+                screen_frame(&src, 64, 128);
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        };
+        for o in ["rotate-0", "rotate-90", "rotate-270", "rotate-180"] {
+            turn(o);
+        }
+        let bus = p.bus().unwrap();
+        let mut said = Vec::new();
+        while let Some(m) = bus.timed_pop_filtered(
+            gst::ClockTime::from_mseconds(200),
+            &[gst::MessageType::Application],
+        ) {
+            if let gst::MessageView::Application(a) = m.view() {
+                let st = a.structure().unwrap();
+                if st.name() == STREAM_TURNED {
+                    said.push((
+                        st.get::<i32>("width").unwrap(),
+                        st.get::<i32>("height").unwrap(),
+                    ));
+                }
+            }
+        }
+        let _ = p.set_state(gst::State::Null);
+        assert_eq!(said, vec![(64, 128), (128, 64), (64, 128)]);
     }
 
     /// The converter that turns the screen, made again for each turn the portal tells of: mid-show, on its side, then
