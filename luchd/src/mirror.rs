@@ -3831,6 +3831,7 @@ fn pipeline(
         });
     }
     turn_with(&p, "turn", "turned", v4l2_turner);
+    nudge_until_picture(&p, crate::screencopy::nudge);
     // A window that is closed ends the show (ximagesrc would repeat its last picture).
     if let Some(VideoIn::X11(crate::x11::Grab {
         what: crate::x11::Grabbed::Window(id),
@@ -4484,6 +4485,83 @@ fn broken_on_purpose(out: &AtomicU64, started: &Start) -> bool {
 
 /// The portal's pipewiresrc in a capture pipeline.
 const PORTAL_SOURCE: &str = "pw";
+
+/// How long a show waits for the portal's first picture before it asks the compositor for one (screencopy.rs), how
+/// often it asks again while none comes, and how many times.
+const NUDGE_AFTER: Duration = Duration::from_secs(1);
+const NUDGE_EVERY: Duration = Duration::from_secs(3);
+const NUDGES: u32 = 10;
+
+/// While the portal's source in `p` has sent no picture for NUDGE_AFTER of playing, `nudge` (a capture of our own on
+/// a wlroots compositor, thrown away) every NUDGE_EVERY, NUDGES times at most: xdg-desktop-portal-wlr sends a picture
+/// only when the screen changes, and another client's capture makes it send one. `nudge` saying there is nothing to
+/// ask (no wlr-screencopy: GNOME, KDE) or failing ends it. The picture's path is not touched.
+fn nudge_until_picture(p: &gst::Pipeline, nudge: fn() -> Result<bool, String>) {
+    let Some(pad) = p.by_name(PORTAL_SOURCE).and_then(|s| s.static_pad("src")) else {
+        return;
+    };
+    let came = Arc::new(AtomicBool::new(false));
+    {
+        let came = came.clone();
+        pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+            came.store(true, Ordering::Release);
+            gst::PadProbeReturn::Remove
+        });
+    }
+    let pipeline = p.downgrade();
+    let spawned = std::thread::Builder::new()
+        .name("luchd-nudge".into())
+        .spawn(move || {
+            let born = std::time::Instant::now();
+            let mut playing: Option<std::time::Instant> = None;
+            let mut asked = 0u32;
+            loop {
+                std::thread::sleep(Duration::from_millis(50));
+                if came.load(Ordering::Acquire) {
+                    if let (Some(t), true) = (playing, asked > 0) {
+                        eprintln!(
+                            "[luchd] the screen's first picture {} ms after the show began, asked of the compositor {asked} times",
+                            t.elapsed().as_millis()
+                        );
+                    }
+                    return;
+                }
+                let Some(p) = pipeline.upgrade() else { return };
+                // Asked to play: a sink waits for its first picture to get there, and none comes.
+                let is_playing = p.current_state() == gst::State::Playing
+                    || p.pending_state() == gst::State::Playing;
+                drop(p);
+                let Some(t) = playing.or_else(|| is_playing.then(std::time::Instant::now)) else {
+                    if born.elapsed() > Duration::from_secs(30) {
+                        return;
+                    }
+                    continue;
+                };
+                playing = Some(t);
+                if asked >= NUDGES {
+                    return;
+                }
+                if t.elapsed() < NUDGE_AFTER + NUDGE_EVERY * asked {
+                    continue;
+                }
+                asked += 1;
+                match nudge() {
+                    Ok(true) if asked == 1 => eprintln!(
+                        "[luchd] the screen sends no picture yet (a still screen): asked the compositor for one"
+                    ),
+                    Ok(true) => {}
+                    Ok(false) => return,
+                    Err(e) => {
+                        eprintln!("[luchd] could not ask the compositor for the screen's picture: {e}");
+                        return;
+                    }
+                }
+            }
+        });
+    if let Err(e) = spawned {
+        eprintln!("[luchd] still screen nudge: {e}");
+    }
+}
 
 /// How long a show waits for the screen's first picture before black goes in its place (keep_black_until_picture).
 const STILL_WAIT: Duration = Duration::from_secs(1);
@@ -7795,6 +7873,69 @@ mod tests {
             "turned: across the whole width, not a portrait box"
         );
         let _ = p.set_state(gst::State::Null);
+    }
+
+    /// A still screen: the compositor asked for a picture after NUDGE_AFTER without one and every NUDGE_EVERY after,
+    /// not once the screen's has come; nothing more asked where there is nothing to ask.
+    #[test]
+    fn a_still_screens_compositor_is_asked_for_a_picture_until_one_comes() {
+        use std::sync::atomic::AtomicU32;
+        static ASKED: AtomicU32 = AtomicU32::new(0);
+        static NOTHING: AtomicU32 = AtomicU32::new(0);
+        fn ask() -> Result<bool, String> {
+            ASKED.fetch_add(1, Ordering::SeqCst);
+            Ok(true)
+        }
+        fn nothing_to_ask() -> Result<bool, String> {
+            NOTHING.fetch_add(1, Ordering::SeqCst);
+            Ok(false)
+        }
+        gst::init().unwrap();
+        let screen = || {
+            let p = gst::parse::launch(&format!(
+                "appsrc name={PORTAL_SOURCE} is-live=true format=time do-timestamp=true \
+                 caps=video/x-raw,format=BGRx,width=8,height=8,framerate=0/1 ! fakesink sync=false"
+            ))
+            .unwrap()
+            .downcast::<gst::Pipeline>()
+            .unwrap();
+            let src = p
+                .by_name(PORTAL_SOURCE)
+                .unwrap()
+                .downcast::<gst_app::AppSrc>()
+                .unwrap();
+            (p, src)
+        };
+        let (p, src) = screen();
+        nudge_until_picture(&p, ask);
+        let (q, _q_src) = screen();
+        nudge_until_picture(&q, nothing_to_ask);
+        p.set_state(gst::State::Playing).unwrap();
+        q.set_state(gst::State::Playing).unwrap();
+        std::thread::sleep(Duration::from_millis(600));
+        assert_eq!(ASKED.load(Ordering::SeqCst), 0, "not before NUDGE_AFTER");
+        std::thread::sleep(Duration::from_millis(900));
+        assert_eq!(
+            ASKED.load(Ordering::SeqCst),
+            1,
+            "after NUDGE_AFTER: {:?}",
+            p.current_state()
+        );
+        src.push_buffer(gst::Buffer::from_mut_slice(vec![0u8; 8 * 8 * 4]))
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(3200));
+        assert_eq!(
+            ASKED.load(Ordering::SeqCst),
+            1,
+            "not once the picture has come"
+        );
+        assert_eq!(
+            NOTHING.load(Ordering::SeqCst),
+            1,
+            "once, where there is nothing to ask"
+        );
+        let _ = p.set_state(gst::State::Null);
+        let _ = q.set_state(gst::State::Null);
     }
 
     /// A stand-in for a V4L2 converter's turn: videoflip, set when it is made, and videoconvertscale without borders

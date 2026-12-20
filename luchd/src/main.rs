@@ -46,6 +46,7 @@ mod quiet;
 mod reach;
 mod report_send;
 mod reports;
+mod screencopy;
 mod show;
 #[cfg(test)]
 mod sound_path;
