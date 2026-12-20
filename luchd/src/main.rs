@@ -60,6 +60,7 @@ mod volume;
 mod wake;
 mod web_auth;
 mod web_tls;
+mod wlrcopy;
 mod x11;
 
 use std::{collections::HashMap, error::Error, io, net::SocketAddr, sync::Arc, time::Duration};

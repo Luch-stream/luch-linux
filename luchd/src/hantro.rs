@@ -189,6 +189,18 @@ struct RequestBuffers {
     reserved: [u8; 3],
 }
 
+/// struct v4l2_exportbuffer.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ExportBuffer {
+    type_: u32,
+    index: u32,
+    plane: u32,
+    flags: u32,
+    fd: i32,
+    reserved: [u32; 11],
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Plane {
@@ -247,6 +259,7 @@ const REQBUFS: libc::c_ulong = ioc(RW, 8, std::mem::size_of::<RequestBuffers>())
 const QUERYBUF: libc::c_ulong = ioc(RW, 9, std::mem::size_of::<Buffer>());
 const QBUF: libc::c_ulong = ioc(RW, 15, std::mem::size_of::<Buffer>());
 const DQBUF: libc::c_ulong = ioc(RW, 17, std::mem::size_of::<Buffer>());
+const EXPBUF: libc::c_ulong = ioc(RW, 16, std::mem::size_of::<ExportBuffer>());
 const STREAMON: libc::c_ulong = ioc(W, 18, std::mem::size_of::<libc::c_int>());
 const STREAMOFF: libc::c_ulong = ioc(W, 19, std::mem::size_of::<libc::c_int>());
 const G_EXT_CTRLS: libc::c_ulong = ioc(RW, 71, std::mem::size_of::<ExtControls>());
@@ -439,6 +452,91 @@ pub struct Encoder {
     headers: Vec<u8>,
     errors: u32,
     rotate: u8,
+}
+
+/// Picture buffers of the VPU's own memory as DMA-BUFs (XRGB, `width` x `height`), for a compositor to copy the
+/// screen into (wlrcopy.rs) and the encoder to read where they are: no other allocator needed (DMA heaps are root's,
+/// GBM is C). The buffers live while a DMA-BUF of theirs is open.
+pub struct Exported {
+    pub fds: Vec<std::os::fd::OwnedFd>,
+    pub stride: u32,
+    pub size: u32,
+    _file: File,
+}
+
+pub fn export_pictures(
+    node: &std::path::Path,
+    width: u32,
+    height: u32,
+    n: u32,
+) -> io::Result<Exported> {
+    use std::os::fd::FromRawFd;
+    let bad = |m: String| io::Error::new(io::ErrorKind::InvalidInput, m);
+    if width % MB != 0 || height % MB != 0 {
+        return Err(bad(format!("{width}x{height} is not in whole macroblocks")));
+    }
+    let file = open_node(node)?;
+    let fd = file.as_raw_fd();
+    let mut f: Format = zeroed();
+    f.type_ = BUF_TYPE_CAPTURE_MPLANE;
+    // Writing a union's Copy fields is safe; pix_mp is the member for the mplane types.
+    f.fmt.pix_mp.pixelformat = PIX_FMT_LUCH_H264;
+    f.fmt.pix_mp.width = width.max(height);
+    f.fmt.pix_mp.height = width.min(height);
+    f.fmt.pix_mp.num_planes = 1;
+    xioctl(fd, S_FMT, &mut f)?;
+    let mut f: Format = zeroed();
+    f.type_ = BUF_TYPE_OUTPUT_MPLANE;
+    f.fmt.pix_mp.pixelformat = PIX_FMT_XRGB32;
+    f.fmt.pix_mp.width = width;
+    f.fmt.pix_mp.height = height;
+    f.fmt.pix_mp.num_planes = 1;
+    xioctl(fd, S_FMT, &mut f)?;
+    // SAFETY: the driver filled pix_mp (an mplane type).
+    let (w, h, stride, size) = unsafe {
+        let p = f.fmt.pix_mp;
+        (
+            p.width,
+            p.height,
+            p.plane_fmt[0].bytesperline,
+            p.plane_fmt[0].sizeimage,
+        )
+    };
+    if (w, h) != (width, height) {
+        return Err(bad(format!("the VPU took {w}x{h}, not {width}x{height}")));
+    }
+    let mut rb = RequestBuffers {
+        count: n,
+        type_: BUF_TYPE_OUTPUT_MPLANE,
+        memory: MEMORY_MMAP,
+        capabilities: 0,
+        flags: 0,
+        reserved: [0; 3],
+    };
+    xioctl(fd, REQBUFS, &mut rb)?;
+    let mut fds = Vec::new();
+    for index in 0..rb.count.min(n) {
+        let mut e = ExportBuffer {
+            type_: BUF_TYPE_OUTPUT_MPLANE,
+            index,
+            plane: 0,
+            flags: (libc::O_CLOEXEC | libc::O_RDWR) as u32,
+            fd: -1,
+            reserved: [0; 11],
+        };
+        xioctl(fd, EXPBUF, &mut e)?;
+        // SAFETY: EXPBUF gave a new fd of ours.
+        fds.push(unsafe { std::os::fd::OwnedFd::from_raw_fd(e.fd) });
+    }
+    if fds.len() < n as usize {
+        return Err(bad(format!("the VPU gave {} buffers of {n}", fds.len())));
+    }
+    Ok(Exported {
+        fds,
+        stride,
+        size,
+        _file: file,
+    })
 }
 
 /// Where the VPU reads a picture from.
@@ -1167,6 +1265,8 @@ mod element {
             kbps: u32,
             width: u32,
             height: u32,
+            /// DMA-BUFs turned clockwise by this (0, 90, 270); -1: as the tags say.
+            rotation: i32,
         }
 
         impl Default for Settings {
@@ -1175,6 +1275,7 @@ mod element {
                     kbps: 4000,
                     width: 0,
                     height: 0,
+                    rotation: -1,
                 }
             }
         }
@@ -1259,7 +1360,12 @@ mod element {
                     .meta::<gst_video::VideoMeta>()
                     .and_then(|m| m.stride().first().copied())
                     .map_or(d.width * 4, |s| s as u32);
-                let rotate = *self.rotate.lock().unwrap();
+                let rotate = match self.settings.lock().unwrap().rotation {
+                    90 => crate::hantro::ROTATE_CW,
+                    270 => crate::hantro::ROTATE_CCW,
+                    0 => crate::hantro::ROTATE_NONE,
+                    _ => *self.rotate.lock().unwrap(),
+                };
                 let mut st = self.state.lock().unwrap();
                 if st.as_ref().and_then(|s| s.dmabuf) != Some((stride, rotate)) {
                     let node =
@@ -1354,12 +1460,22 @@ mod element {
                             .blurb("the stream's height (0: the picture's)")
                             .maximum(crate::hantro::MAX_SIDE)
                             .build(),
+                        glib::ParamSpecInt::builder("rotation")
+                            .blurb("DMA-BUFs turned clockwise by 0, 90 or 270 degrees (-1: as the tags say)")
+                            .minimum(-1)
+                            .maximum(270)
+                            .default_value(-1)
+                            .build(),
                     ]
                 })
             }
 
             fn set_property(&self, _id: usize, value: &glib::Value, pspec: &glib::ParamSpec) {
                 let mut s = self.settings.lock().unwrap();
+                if pspec.name() == "rotation" {
+                    s.rotation = value.get::<i32>().unwrap_or(-1);
+                    return;
+                }
                 let v = value.get::<u32>().unwrap_or(0);
                 match pspec.name() {
                     "bitrate" => s.kbps = v,
@@ -1374,6 +1490,7 @@ mod element {
                 match pspec.name() {
                     "bitrate" => s.kbps.to_value(),
                     "width" => s.width.to_value(),
+                    "rotation" => s.rotation.to_value(),
                     _ => s.height.to_value(),
                 }
             }

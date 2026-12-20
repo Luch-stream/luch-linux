@@ -3743,6 +3743,8 @@ fn pipeline(
     // The VPU's show takes the portal's DMA-BUFs as they are (vpu_dmabuf); the CPU the frames in memory only.
     let vpu_dmabuf = vpu && portal && !in_memory && vpu_dmabuf();
     let in_memory = in_memory || !(on_gpu || vpu_dmabuf);
+    // On a wlroots compositor the VPU's show copies the screen itself, at the screen's rate (wlrcopy.rs).
+    let wlr = vpu_dmabuf && crate::wlrcopy::usable();
     let keepalive = keepalive_ms(steady, pic.fps); // the last frame again while the screen is still
 
     // Newer gst-plugins-bad dropped vapostproc's `scale-method`; only pass it where it exists.
@@ -3817,6 +3819,11 @@ fn pipeline(
         Some(VideoIn::PipeWire { node, .. }) if test_node(*node) => format!(
             "videotestsrc is-live=true pattern=ball ! video/x-raw,width={width},height={height},framerate=30/1 \
              {encode}! appsink name=v sync=false max-buffers=1 drop=true "
+        ),
+        Some(VideoIn::PipeWire { .. }) if wlr => format!(
+            "appsrc name={PORTAL_SOURCE} is-live=true format=time do-timestamp=true leaky-type=downstream \
+               max-buffers=1 ! queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream \
+               {encode}! appsink name=v sync=false max-buffers=1 drop=true "
         ),
         Some(VideoIn::PipeWire { fd, node }) => format!(
             "pipewiresrc name={PORTAL_SOURCE} {} path={node} do-timestamp=true always-copy={} keepalive-time={keepalive} \
@@ -3909,7 +3916,11 @@ fn pipeline(
     // For the VPU the converter also scales the screen into the stream's box.
     let fit_in = vpu.then_some((width as i32, height as i32));
     turn_with(&p, "turn", "turned", fit_in, v4l2_turner);
-    nudge_until_picture(&p, crate::screencopy::nudge);
+    if wlr {
+        crate::wlrcopy::start(&p, PORTAL_SOURCE);
+    } else {
+        nudge_until_picture(&p, crate::screencopy::nudge);
+    }
     if std::env::var_os("LUCH_STAGE_FPS").is_some() {
         count_stages(&p);
     }
@@ -4240,7 +4251,12 @@ fn play_capture<R>(
         _ => &[first],
     };
     let mut last = String::new();
-    for &in_memory in ways {
+    // A wlroots capture that failed is tried again the same way, with the portal's stream (wlrcopy::usable is false
+    // from then on).
+    let mut ways: Vec<bool> = ways.to_vec();
+    let mut i = 0;
+    while let Some(&in_memory) = ways.get(i) {
+        i += 1;
         let tried = pipeline(
             video_in,
             size,
@@ -4262,6 +4278,10 @@ fn play_capture<R>(
                     eprintln!("[luchd] capture: the DMA-BUF path failed ({last}); the frames come in memory");
                 }
                 return Ok((p, r, in_memory));
+            }
+            Err(e) if e.contains(crate::wlrcopy::FAILED) && !crate::wlrcopy::usable() => {
+                ways.insert(i, in_memory);
+                last = e;
             }
             Err(e) if memory_may_help(&e) => last = e,
             Err(e) => return Err(e),
