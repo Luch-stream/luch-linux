@@ -3764,6 +3764,23 @@ struct VpuScreen {
     scaled: bool,
 }
 
+/// The largest picture the VPU's memory path keeps up with: `size` scaled down into 1280x720 in its shape, in
+/// whole macroblocks.
+fn boxed_on_vpu(size: Size) -> Size {
+    const MAX: (u32, u32) = (1280, 720);
+    if size.width <= MAX.0 && size.height <= MAX.1 {
+        return size;
+    }
+    let k = f64::min(
+        f64::from(MAX.0) / f64::from(size.width),
+        f64::from(MAX.1) / f64::from(size.height),
+    );
+    whole_macroblocks(Size {
+        width: (f64::from(size.width) * k).round() as u32,
+        height: (f64::from(size.height) * k).round() as u32,
+    })
+}
+
 /// The VPU takes the screen's DMA-BUFs as they are and has no scaler: the picture is the screen's own size (`shared`,
 /// the portal's stream as it stands; the panel's, `wlr`, for a receiver that turns it), whatever the ladder sized it
 /// for, so that the start says the size the encoder makes. Only a receiver that cannot decode that size gets it
@@ -3775,6 +3792,7 @@ fn vpu_screen(
     welcome: &Value,
     screen: Option<crate::wlrcopy::Screen>,
     wlr_capture: bool,
+    exact: bool,
 ) -> VpuScreen {
     let keep = VpuScreen {
         size,
@@ -3787,8 +3805,13 @@ fn vpu_screen(
     // A receiver told a size of its own (a Cast or AirPlay TV, a Miracast sink, a boxed picture: no `shared`
     // shape) gets exactly that, the screen in it with bars (turned as it stands): the frames in memory, scaled and
     // boxed on the converter and the encoder, never the panel's DMA-BUFs, which a TV stretched to its 16:9.
+    // Scaled and boxed in memory the VPU path gives some 8 pictures a second at 1920x1080 and 60 at 1280x720: a TV
+    // that scales whatever it gets (Cast, AirPlay, DLNA) gets 720p of the same shape; a Miracast sink, promised its
+    // mode exactly, keeps it.
     let Some(shared) = shared else {
+        let size = if exact { size } else { boxed_on_vpu(size) };
         return VpuScreen {
+            size,
             scaled: true,
             ..keep
         };
@@ -6706,6 +6729,7 @@ pub async fn run(
                         .then(crate::wlrcopy::screen)
                         .flatten(),
                     crate::wlrcopy::usable(),
+                    t.sink.is_some(),
                 );
                 if vpu.size != size || vpu.scaled {
                     eprintln!(
@@ -8297,7 +8321,7 @@ mod tests {
         let turning = json!({"max": "1920x1080", "turns": true});
         let plain = json!({"max": "1920x1080"});
         // the ladder's box (540x1080, 1080x540) is not what the encoder makes: the screen's own size is
-        let v = vpu_screen(s(1080, 540), vpu, shared, &plain, Some(panel), true);
+        let v = vpu_screen(s(1080, 540), vpu, shared, &plain, Some(panel), true, false);
         assert_eq!((v.size, v.turns, v.scaled), (s(1440, 720), None, false));
         // a scaled desktop's portal says its own units: the wlroots capture's pixels are the panel's
         let v = vpu_screen(
@@ -8307,10 +8331,11 @@ mod tests {
             &plain,
             Some(panel),
             true,
+            false,
         );
         assert_eq!(v.size, s(1440, 720));
         // a receiver that turns it gets the panel as it is, and how it stands
-        let v = vpu_screen(s(1080, 540), vpu, shared, &turning, Some(panel), true);
+        let v = vpu_screen(s(1080, 540), vpu, shared, &turning, Some(panel), true, false);
         assert_eq!(
             (v.size, v.turns, v.scaled),
             (s(720, 1440), Some(panel), false)
@@ -8324,14 +8349,15 @@ mod tests {
             &turning,
             Some(panel),
             false,
+            false,
         );
         assert_eq!((v.size, v.turns), (s(1440, 720), None));
         // and with no output to ask, the portal's size
-        let v = vpu_screen(s(1080, 540), vpu, shared, &turning, None, false);
+        let v = vpu_screen(s(1080, 540), vpu, shared, &turning, None, false, false);
         assert_eq!((v.size, v.turns), (s(1440, 720), None));
         // a receiver that cannot decode the screen's size: scaled in memory, at the ladder's size
         let small = json!({"max": "1280x720", "turns": true});
-        let v = vpu_screen(s(1080, 540), vpu, shared, &small, Some(panel), true);
+        let v = vpu_screen(s(1080, 540), vpu, shared, &small, Some(panel), true, false);
         assert_eq!((v.size, v.turns, v.scaled), (s(1072, 528), None, true));
         // other encoders, and no portal stream, keep the ladder's size
         let v = vpu_screen(
@@ -8341,12 +8367,17 @@ mod tests {
             &turning,
             Some(panel),
             true,
+            false,
         );
         assert_eq!((v.size, v.scaled), (s(1080, 540), false));
-        // a receiver told a size of its own (Cast, AirPlay, Miracast: no shape of the screen's) gets exactly that,
-        // boxed in memory, never the panel's portrait DMA-BUFs
-        let v = vpu_screen(s(1920, 1080), vpu, None, &turning, Some(panel), true);
-        assert_eq!((v.size, v.turns, v.scaled), (s(1920, 1080), None, true));
+        // a receiver told a size of its own (Cast, AirPlay, DLNA: no shape of the screen's) gets it boxed in memory,
+        // never the panel's portrait DMA-BUFs, and at 720p, which the memory path keeps up with at 60
+        let v = vpu_screen(s(1920, 1080), vpu, None, &turning, Some(panel), true, false);
+        assert_eq!((v.size, v.turns, v.scaled), (s(1280, 720), None, true));
+        // a Miracast sink, promised its mode, keeps it
+        let v = vpu_screen(s(1920, 1080), vpu, None, &turning, Some(panel), true, true);
+        assert_eq!((v.size, v.scaled), (s(1920, 1080), true));
+        assert_eq!(boxed_on_vpu(s(1280, 720)), s(1280, 720));
         assert!(decodes(&json!({"max": "1920x1080"}), s(1080, 1920)));
         assert!(decodes(&Value::Null, s(4000, 4000)));
         assert_eq!(
