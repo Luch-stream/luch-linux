@@ -170,6 +170,9 @@ pub struct Target {
     /// Web receiver: browsers take no UDP, media goes over its websocket instead.
     pub niri_virtual: bool,
     pub mirror169: bool,
+    /// The receiver draws the picture as it comes over its whole screen (the old way's AirPlay receivers): the
+    /// shared screen's shape is kept inside the box with bars of ours, not sent as its own shape.
+    pub boxed: bool,
     pub ws: Option<WebMedia>,
     /// A TV with Google Cast: media goes into its Cast Streaming session instead (tv/cast_stream).
     pub cast: Option<crate::tv::cast_stream::Media>,
@@ -5672,7 +5675,7 @@ pub async fn run(
         .0
         .as_ref()
         .and_then(Capture::stream_size)
-        .filter(|_| !virtual_source && t.sink.is_none() && t.cast.is_none());
+        .filter(|_| own_shape(virtual_source, t.sink.is_some(), t.cast.is_some(), t.boxed));
     let shaped = |b: Size| match shared {
         Some(shared) => fit_shape(b, shared),
         None => b,
@@ -7027,6 +7030,13 @@ pub async fn run(
 
 /// The biggest size inside `the_box` with the shape of `shared` (even sides, as the encoders want), or the box itself
 /// when the shapes already agree within 1%.
+/// Whether the picture goes in the shared screen's own shape (the receiver puts the bars): not for a virtual monitor
+/// (made at the box's size), a Miracast sink (promised its mode's size), a Chromecast (fills its screen with what it
+/// gets) nor a receiver that stretches what it gets over its screen (`boxed`: the old way's AirPlay receivers).
+fn own_shape(virtual_source: bool, sink: bool, cast: bool, boxed: bool) -> bool {
+    !virtual_source && !sink && !cast && !boxed
+}
+
 fn fit_shape(the_box: Size, shared: (i32, i32)) -> Size {
     let (w, h) = (shared.0 as f64, shared.1 as f64);
     if w <= 0.0 || h <= 0.0 {
@@ -7367,6 +7377,17 @@ mod tests {
         assert_eq!(fit_shape(b, (3840, 2160)), b);
         // nonsense from the portal changes nothing
         assert_eq!(fit_shape(b, (0, 0)), b);
+    }
+
+    #[test]
+    fn a_receiver_that_stretches_gets_the_box_with_our_bars() {
+        // a Luch receiver or an Apple TV: the phone's portrait shape, the bars theirs
+        assert!(own_shape(false, false, false, false));
+        // XGIMI's old-way AirPlay receiver drew a 720x1440 phone at 1920x1080: it gets the box
+        assert!(!own_shape(false, false, false, true));
+        assert!(!own_shape(false, false, true, false));
+        assert!(!own_shape(false, true, false, false));
+        assert!(!own_shape(true, false, false, false));
     }
 
     #[test]
@@ -10451,6 +10472,7 @@ mod tests {
             sizes: None,
             niri_virtual: false,
             mirror169: false,
+            boxed: false,
             ws: None,
             cast: None,
             sink: None,
@@ -10678,6 +10700,7 @@ mod x11_show {
                 sizes: None,
                 niri_virtual: false,
                 mirror169: false,
+                boxed: false,
                 ws: None,
                 cast: None,
                 sink: Some(Sink {

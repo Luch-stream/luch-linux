@@ -296,6 +296,7 @@ pub async fn run(codec: &'static str, secs: u64, drift_ppm: f64, way: Way) -> Ru
         sizes: None,
         niri_virtual: false,
         mirror169: false,
+        boxed: false,
         ws: None,
         cast: None,
         sink: None,
