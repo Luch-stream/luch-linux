@@ -3545,7 +3545,7 @@ fn pipeline(
              {encode}! appsink name=v sync=false max-buffers=1 drop=true "
         ),
         Some(VideoIn::PipeWire { fd, node }) => format!(
-            "pipewiresrc {} path={node} do-timestamp=true always-copy={} keepalive-time={keepalive} \
+            "pipewiresrc name={PORTAL_SOURCE} {} path={node} do-timestamp=true always-copy={} keepalive-time={keepalive} \
                ! {capture_caps} ! queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream \
                {}{encode}! appsink name=v sync=false max-buffers=1 drop=true ",
             fd.map(|f| format!("fd={f}")).unwrap_or_default(),
@@ -4166,6 +4166,19 @@ fn drm_caps_list(formats: Vec<String>) -> String {
     format!("{{{}}}", quoted.join(","))
 }
 
+/// `pts` of a buffer of `sample` as running time, by the sample's segment: an encoder's segment need not start at
+/// its pts' zero (x264enc's after a still screen ran 26 s behind the pipeline's running time: the picture went that
+/// far behind the sound, and its latency read as 6553.5 ms). Without a time segment, `pts` as it is.
+fn running_time(sample: &gst::Sample, pts: Option<gst::ClockTime>) -> Option<gst::ClockTime> {
+    let seg = sample
+        .segment()
+        .and_then(|s| s.downcast_ref::<gst::ClockTime>().cloned());
+    match (seg, pts) {
+        (Some(seg), Some(pts)) => seg.to_running_time(pts).or(Some(pts)),
+        _ => pts,
+    }
+}
+
 /// Microseconds of pipeline running time for `pts`, and capture->now latency in 0.1 ms.
 fn timing(sink: &gst_app::AppSink, pts: Option<gst::ClockTime>) -> (u64, u16) {
     // GstVideoEncoder shifts output PTS by 1000 h so DTS can't go negative; undo it so video and
@@ -4262,6 +4275,139 @@ fn broken_on_purpose(out: &AtomicU64, started: &Start) -> bool {
     out.fetch_add(1, Ordering::Relaxed) >= n
 }
 
+/// The portal's pipewiresrc in a capture pipeline.
+const PORTAL_SOURCE: &str = "pw";
+
+/// How long a show waits for the screen's first picture before black goes in its place (keep_black_until_picture).
+const STILL_WAIT: Duration = Duration::from_secs(1);
+/// How often the black keyframe goes while the screen sends nothing.
+const STILL_EVERY: Duration = Duration::from_millis(250);
+
+/// One black keyframe at the stream's size, encoded by `pic`'s GStreamer encoder as the show's (its own little
+/// pipeline: nothing of the show's is touched): Y 16, U and V 128, with its parameter sets.
+fn black_keyframe(pic: Picture) -> Result<Vec<u8>, String> {
+    let Encoding::Gst(e) = pic.encoding else {
+        return Err("not GStreamer's encoder".into());
+    };
+    let (w, h) = (pic.size.width, pic.size.height);
+    let desc = format!(
+        "videotestsrc num-buffers=1 pattern=black ! video/x-raw,width={w},height={h},pixel-aspect-ratio=1/1,\
+         framerate={}/1 {}{}! appsink name=k sync=false",
+        pic.fps.max(1),
+        cpu_convert(pic.size),
+        gst_encoder(e, pic)
+    );
+    let p = gst::parse::launch(&desc)
+        .map_err(|e| e.to_string())?
+        .downcast::<gst::Pipeline>()
+        .map_err(|_| "not a pipeline".to_string())?;
+    let k = p
+        .by_name("k")
+        .and_then(|k| k.downcast::<gst_app::AppSink>().ok())
+        .ok_or("no appsink")?;
+    p.set_state(gst::State::Playing)
+        .map_err(|e| e.to_string())?;
+    let got = k
+        .try_pull_sample(gst::ClockTime::from_seconds(5))
+        .and_then(|s| {
+            s.buffer()
+                .and_then(|b| b.map_readable().ok().map(|m| m.to_vec()))
+        });
+    let _ = p.set_state(gst::State::Null);
+    got.ok_or_else(|| "no black keyframe".into())
+}
+
+/// Between keep_black_until_picture and the screen's pictures: the black goes only before the first of them, and
+/// the screen's go on after the black's timeline.
+#[derive(Default)]
+struct Still {
+    came: AtomicBool,
+    /// Held while a black frame goes, and while the screen's first picture takes over: none goes after it.
+    sent: Mutex<bool>,
+}
+
+impl Still {
+    fn black(&self, send: impl FnOnce()) {
+        let mut sent = self.sent.lock().unwrap();
+        if !self.came.load(Ordering::Acquire) {
+            send();
+            *sent = true;
+        }
+    }
+
+    /// The screen's picture is here. The first after black: the screen's pts are put after the black's (go_on).
+    /// pipewiresrc's run behind the pipeline's running time by as long as the screen sent nothing, so they would go
+    /// back in time by all of it and the receiver would drop every picture until they caught up.
+    fn screen_came(&self, video: &Tx, audio: &Tx) {
+        if self.came.load(Ordering::Acquire) {
+            return;
+        }
+        let sent = self.sent.lock().unwrap();
+        if !self.came.swap(true, Ordering::AcqRel) && *sent {
+            go_on(video, audio);
+        }
+    }
+}
+
+/// A still screen's first picture can be a long time coming: xdg-desktop-portal-wlr (Phosh, Sway) sends one only when
+/// something on the screen changes (55 s on a PinePhone Pro), and a receiver closes a show without pictures (Cast:
+/// screen_closed; DLNA: a stream with nothing in it). After STILL_WAIT without one, a black keyframe of the show's own
+/// encoder goes every STILL_EVERY, its timestamp the show's running time, until the screen's first picture
+/// (`screen_came`): the screen's path, the sound's and the encoder are not touched.
+fn keep_black_until_picture(
+    vsink: &gst_app::AppSink,
+    video: Arc<Tx>,
+    still: Arc<Still>,
+    pic: Picture,
+    need_head: Arc<AtomicBool>,
+) {
+    let sink = vsink.downgrade();
+    let spawned = std::thread::Builder::new()
+        .name("luchd-still".into())
+        .spawn(move || {
+            let t0 = std::time::Instant::now();
+            let mut black: Option<Vec<u8>> = None;
+            let mut told = false;
+            loop {
+                std::thread::sleep(STILL_EVERY);
+                if still.came.load(Ordering::Acquire) {
+                    if told {
+                        eprintln!(
+                            "[luchd] the screen's first picture after {} ms (black until then)",
+                            t0.elapsed().as_millis()
+                        );
+                    }
+                    return;
+                }
+                let Some(s) = sink.upgrade() else { return };
+                if s.current_state() == gst::State::Null || t0.elapsed() < STILL_WAIT {
+                    continue;
+                }
+                if black.is_none() {
+                    match black_keyframe(pic) {
+                        Ok(k) => black = Some(k),
+                        Err(e) => {
+                            eprintln!("[luchd] no black picture for a still screen: {e}");
+                            return;
+                        }
+                    }
+                }
+                if !told {
+                    told = true;
+                    eprintln!("[luchd] the screen sends no picture yet (a still screen): black in its place");
+                }
+                let pts = s.current_running_time().unwrap_or(gst::ClockTime::ZERO);
+                need_head.store(true, Ordering::Relaxed);
+                if let Some(k) = &black {
+                    still.black(|| video.send_frame(k, F_IDR, pts.useconds(), 0));
+                }
+            }
+        });
+    if let Err(e) = spawned {
+        eprintln!("[luchd] still screen keeper: {e}");
+    }
+}
+
 /// Hooks the appsinks to the senders; returns the "resend OpusHead" flag (set on every video IDR).
 /// `idr` takes every keyframe request of the session; the encoder asks it once per frame.
 /// Without a "v" sink only audio is wired.
@@ -4307,6 +4453,9 @@ fn wire(
                 gst::PadProbeReturn::Remove
             });
         }
+        let still = Arc::new(Still::default());
+        keep_black_until_picture(vsink, video.clone(), still.clone(), pic, nh.clone());
+        let audio_tx = audio.clone();
         let video = video.clone();
         let idr = idr.clone();
         let started = started.clone();
@@ -4316,6 +4465,7 @@ fn wire(
                 .new_sample(move |s| {
                     let sample = s.pull_sample().map_err(|_| gst::FlowError::Eos)?;
                     let buf = sample.buffer().ok_or(gst::FlowError::Error)?;
+                    still.screen_came(&video, &audio_tx);
                     if broken_on_purpose(&out, &started) {
                         started.failed(crate::ladder::FAILED_ON_PURPOSE);
                         return Ok(gst::FlowSuccess::Ok);
@@ -4334,7 +4484,7 @@ fn wire(
                     if key {
                         nh.store(true, Ordering::Relaxed);
                     }
-                    let (pts, lat) = timing(s, buf.pts());
+                    let (pts, lat) = timing(s, running_time(&sample, buf.pts()));
                     let map = buf.map_readable().map_err(|_| gst::FlowError::Error)?;
                     // Started before it goes: what the receiver sees has begun (ladder.rs). Parameter sets alone are
                     // no picture.
@@ -4504,7 +4654,7 @@ fn wire(
                 let sample = s.pull_sample().map_err(|_| gst::FlowError::Eos)?;
                 let buf = sample.buffer().ok_or(gst::FlowError::Error)?;
                 let map = buf.map_readable().map_err(|_| gst::FlowError::Error)?;
-                let (pts, lat) = timing(s, buf.pts());
+                let (pts, lat) = timing(s, running_time(&sample, buf.pts()));
                 if pcm {
                     // Raw PCM: no head, frames of 5 ms, one a datagram.
                     let mut last = last.lock().unwrap();
@@ -5208,6 +5358,10 @@ fn probe_stages(p: &gst::Pipeline) {
             "vapostproc",
             "vah264enc",
             "h264parse",
+            PORTAL_SOURCE,
+            "videoflip",
+            "videoconvert",
+            "venc",
         ]
         .iter()
         .any(|k| name.starts_with(k))
@@ -5219,23 +5373,27 @@ fn probe_stages(p: &gst::Pipeline) {
         };
         let acc = std::sync::Mutex::new((0f64, 0u32, std::time::Instant::now()));
         let el2 = el.clone();
-        pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+        pad.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
             if let Some(buf) = info.buffer() {
                 if let (Some(pts), Some(now)) = (buf.pts(), el2.current_running_time()) {
-                    let pts = if pts >= ENC_OFFSET {
-                        pts - ENC_OFFSET
-                    } else {
-                        pts
+                    let seg = pad
+                        .sticky_event::<gst::event::Segment>(0)
+                        .and_then(|e| e.segment().downcast_ref::<gst::ClockTime>().cloned());
+                    let pts = match seg.as_ref().and_then(|s| s.to_running_time(pts)) {
+                        Some(rt) => rt,
+                        None if pts >= ENC_OFFSET => pts - ENC_OFFSET,
+                        None => pts,
                     };
                     let mut a = acc.lock().unwrap();
                     a.0 += now.saturating_sub(pts).nseconds() as f64 / 1e6;
                     a.1 += 1;
                     if a.2.elapsed().as_secs() >= 1 {
                         eprintln!(
-                            "[probe] {:<14} {:6.1} ms  ({} bufs)",
+                            "[probe] {:<14} {:6.1} ms  ({} bufs) {:?}",
                             el2.name(),
                             a.0 / a.1 as f64,
-                            a.1
+                            a.1,
+                            seg.map(|s| (s.start(), s.base(), buf.pts()))
                         );
                         *a = (0.0, 0, std::time::Instant::now());
                     }
@@ -7259,6 +7417,26 @@ mod tests {
         (p, src, sink)
     }
 
+    /// An encoder's pictures go at the pipeline's running time by their segment: x264enc's starts a little before
+    /// its 1000 h shift, and the picture went behind the sound with its latency read as 6553.5 ms.
+    #[test]
+    fn an_encoded_pictures_time_is_its_running_time_by_its_segment() {
+        gst::init().unwrap();
+        let hours = gst::ClockTime::from_seconds(1000 * 3600);
+        let mut seg = gst::FormattedSegment::<gst::ClockTime>::new();
+        seg.set_start(hours - gst::ClockTime::from_mseconds(89));
+        let caps = gst::Caps::builder("video/x-h264").build();
+        let sample = gst::Sample::builder().caps(&caps).segment(&seg).build();
+        let pts = hours + gst::ClockTime::from_mseconds(24_280);
+        assert_eq!(
+            running_time(&sample, Some(pts)),
+            Some(gst::ClockTime::from_mseconds(24_369))
+        );
+        // No segment: as it is.
+        let bare = gst::Sample::builder().caps(&caps).build();
+        assert_eq!(running_time(&bare, Some(pts)), Some(pts));
+    }
+
     /// A white `w`x`h` BGRx frame of the screen.
     fn screen_frame(src: &gst_app::AppSrc, w: usize, h: usize) {
         let caps = gst::Caps::builder("video/x-raw")
@@ -7282,6 +7460,65 @@ mod tests {
         let s = last.expect("pictures");
         let b = s.buffer().unwrap().map_readable().unwrap();
         b[y * 160 + x]
+    }
+
+    #[test]
+    fn a_still_screens_black_is_a_real_black_keyframe_of_the_shows_encoder() {
+        gst::init().unwrap();
+        if gst::ElementFactory::find("x264enc").is_none()
+            || gst::ElementFactory::find("avdec_h264").is_none()
+        {
+            eprintln!("no x264enc or avdec_h264 here: not tried");
+            return;
+        }
+        let pic = Picture {
+            codec: luch_proto::session::AVC,
+            size: Size {
+                width: 320,
+                height: 180,
+            },
+            kbps: 1000,
+            profile: Some("constrained_baseline"),
+            steady: false,
+            fps: 30,
+            encoding: Encoding::Gst("x264enc"),
+        };
+        let k = black_keyframe(pic).unwrap();
+        assert!(
+            crate::ladder::has_picture(pic.codec, &k),
+            "a picture, with its parameter sets"
+        );
+        // Decoded: black (Y 16, U and V 128), not zeros (green).
+        let p = gst::parse::launch(
+            "appsrc name=s caps=video/x-h264,stream-format=byte-stream,alignment=au ! avdec_h264 \
+             ! videoconvert ! video/x-raw,format=I420 ! appsink name=d sync=false",
+        )
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        let s = p
+            .by_name("s")
+            .unwrap()
+            .downcast::<gst_app::AppSrc>()
+            .unwrap();
+        let d = p
+            .by_name("d")
+            .unwrap()
+            .downcast::<gst_app::AppSink>()
+            .unwrap();
+        p.set_state(gst::State::Playing).unwrap();
+        s.push_buffer(gst::Buffer::from_slice(k)).unwrap();
+        let _ = s.end_of_stream();
+        let out = d
+            .try_pull_sample(gst::ClockTime::from_seconds(5))
+            .expect("decoded");
+        let b = out.buffer().unwrap().map_readable().unwrap();
+        let (y, u) = (b[90 * 320 + 160], b[320 * 180 + 45 * 160 + 80]);
+        assert!(
+            (14..=20).contains(&y) && (120..=136).contains(&u),
+            "black: Y {y} U {u}"
+        );
+        let _ = p.set_state(gst::State::Null);
     }
 
     #[test]
@@ -10466,6 +10703,38 @@ mod tests {
         assert!(crate::ladder::kms_refused(&why), "{why}");
         assert_eq!(*begun.borrow(), Begun::Waiting);
         g.stop();
+    }
+
+    /// A still screen's black, then the screen: the screen's pts, which run behind by as long as it sent nothing, go
+    /// on after the black's, and no black goes after the screen's first picture.
+    #[test]
+    fn the_screen_after_a_still_screens_black_goes_on_from_the_blacks_pts() {
+        struct Kept(Mutex<Vec<(Vec<u8>, u64)>>);
+        impl MediaSink for Kept {
+            fn video(&self, d: &[u8], _: bool, pts_us: u64) {
+                self.0.lock().unwrap().push((d.to_vec(), pts_us));
+            }
+            fn audio(&self, _: &[u8], _: u64) {}
+        }
+        let kept = Arc::new(Kept(Mutex::default()));
+        let (video, audio) = (
+            Tx::with(KIND_VIDEO, Out::Sink(kept.clone())),
+            Tx::with(KIND_AUDIO, Out::Sink(kept.clone())),
+        );
+        let still = Still::default();
+        // 55 s of black at the pipeline's running time.
+        for t in [54_500_000u64, 54_750_000, 55_000_000] {
+            still.black(|| video.send_frame(b"black", F_IDR, t, 0));
+        }
+        // The screen's first picture, its pts 55 s behind.
+        still.screen_came(&video, &audio);
+        video.send_frame(b"screen", F_IDR, 200_000, 0);
+        still.black(|| video.send_frame(b"black", F_IDR, 55_250_000, 0));
+        video.send_frame(b"screen", 0, 300_000, 0);
+        let got = kept.0.lock().unwrap().clone();
+        assert_eq!(got.len(), 5, "no black after the screen: {got:?}");
+        assert!(got[3].0 == b"screen" && got[3].1 > 55_000_000, "{got:?}");
+        assert_eq!(got[4].1 - got[3].1, 100_000, "{got:?}");
     }
 
     /// A new pipeline in a running stream (a same-codec rung, the capture started again after its format was lost):
