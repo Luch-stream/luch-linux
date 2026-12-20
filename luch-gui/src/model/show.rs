@@ -293,6 +293,7 @@ mod tests {
             id: "tv".into(),
             source: "fast".into(),
             size: None,
+            way: None,
         }
     }
 

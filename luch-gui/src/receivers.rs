@@ -21,6 +21,36 @@ pub struct Receiver {
     /// Where this computer's own show on it may move (`Devices`' `move`, PROTOCOL.md 4p), in luchd's order; empty
     /// when nothing of ours plays there.
     pub moves: Vec<Move>,
+    /// Every way to this TV that shows a screen (`Devices`' `transports`), luchd's pick first: Luch, Cast, AirPlay,
+    /// Miracast, DLNA.
+    pub ways: Vec<Way>,
+}
+
+/// One way to a TV: its kind (`luch`, `cast`, `airplay`...) and the id a show by it is asked with.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Way {
+    pub kind: String,
+    pub id: String,
+}
+
+/// The ways of a `Devices` row that show a screen, in luchd's order.
+fn ways(device: &serde_json::Value) -> Vec<Way> {
+    device["transports"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|t| {
+            t["can"]
+                .as_array()
+                .is_some_and(|c| c.iter().any(|c| c == "mirror"))
+        })
+        .filter_map(|t| {
+            Some(Way {
+                kind: t["kind"].as_str().filter(|k| !k.is_empty())?.into(),
+                id: t["id"].as_str().filter(|i| !i.is_empty())?.into(),
+            })
+        })
+        .collect()
 }
 
 /// A TV under "Move to": its id for `MoveShow`, its name, and why it cannot take the show (greyed out) if it cannot.
@@ -106,6 +136,7 @@ impl From<Row> for Receiver {
             levels: String::new(),
             possible: false,
             moves: Vec::new(),
+            ways: Vec::new(),
         }
     }
 }
@@ -142,6 +173,7 @@ pub fn with_devices(mut receivers: Vec<Receiver>, devices: &str) -> Vec<Receiver
             .to_string();
         r.possible = device.is_some_and(|d| d["possible"] == true);
         r.moves = device.map(moves).unwrap_or_default();
+        r.ways = device.map(ways).unwrap_or_default();
     }
     receivers
 }

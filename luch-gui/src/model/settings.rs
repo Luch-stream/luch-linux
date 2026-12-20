@@ -51,7 +51,42 @@ impl Model {
             id: id.into(),
             source: source.into(),
             size: self.sizes.get(id).copied(),
+            way: self.way_id(id),
         }
+    }
+
+    /// The way picked by hand for a TV, while it still has it; `None`: luchd's pick (its first).
+    pub fn way(&self, id: &str) -> Option<&str> {
+        let kind = self.ways.get(id)?;
+        let r = self.receivers.iter().find(|r| r.id == id)?;
+        r.ways
+            .iter()
+            .skip(1)
+            .find(|w| &w.kind == kind)
+            .map(|w| w.kind.as_str())
+    }
+
+    /// The row a show's id names: itself, or the row whose picked way it is.
+    pub fn row_of(&self, id: &str) -> String {
+        self.requests
+            .values()
+            .find(|r| r.way.as_deref() == Some(id))
+            .map_or_else(|| id.to_string(), |r| r.id.clone())
+    }
+
+    fn way_id(&self, id: &str) -> Option<String> {
+        let kind = self.way(id)?;
+        let r = self.receivers.iter().find(|r| r.id == id)?;
+        r.ways.iter().find(|w| w.kind == kind).map(|w| w.id.clone())
+    }
+
+    /// Picks a way for a TV (`None`: luchd's own pick again); kept in the window's ways file.
+    pub fn pick_way(&mut self, id: &str, kind: Option<&str>) -> Vec<Command> {
+        match kind {
+            Some(kind) => self.ways.insert(id.into(), kind.into()),
+            None => self.ways.remove(id),
+        };
+        vec![Command::SaveWays(self.ways.clone())]
     }
 
     pub fn size(&self, id: &str) -> Option<(u32, u32)> {

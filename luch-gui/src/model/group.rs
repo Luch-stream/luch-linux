@@ -175,6 +175,7 @@ impl Model {
                 id: id.clone(),
                 source: request.source.clone(),
                 size: None,
+                way: None,
             };
             self.requests.insert(id.clone(), single);
             self.group_requests.insert(id.clone(), request.clone());
@@ -643,6 +644,7 @@ mod tests {
             id: "tv".into(),
             source: "fast".into(),
             size: None,
+            way: None,
         });
         m.apply(Event::Mirrored("tv".into(), Err("no".into())), t);
         assert!(matches!(

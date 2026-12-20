@@ -60,6 +60,9 @@ close = Close
 
 ## A receiver's settings
 
+way = Way
+way-auto = Auto ({ $way })
+way-hint = How the screen goes to this TV. Kept for it; the next show takes it.
 sound = Sound
 sound-auto = Auto
 sound-on = No delay

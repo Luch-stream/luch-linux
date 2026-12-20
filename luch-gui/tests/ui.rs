@@ -111,6 +111,7 @@ fn request(id: &str, source: &str) -> Request {
         id: id.into(),
         source: source.into(),
         size: None,
+        way: None,
     }
 }
 
