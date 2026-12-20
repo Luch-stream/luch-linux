@@ -4,10 +4,12 @@
 //! (SPS, PPS) and its rate are ours: the uAPI is luch-hantro-enc's `luch-h264e.h` (a private format, LH64, so that
 //! no browser or GStreamer element takes the device for a stateful encoder).
 //!
-//! The picture goes in as it comes from the portal (BGRx), turned and scaled by the RGA when it has to be (mirror.rs),
-//! placed in the encoder's own buffer with black bars to the stream's size, converted to YUV by the encoder itself
-//! (BT.709, full range: the VUI says so). One picture in flight: its parameters are set, it goes in, its slice comes
-//! out, 9 ms for 720x1440.
+//! The screen goes in as the portal's DMA-BUF (linear XRGB, written by the compositor on the GPU): the VPU reads it
+//! where it is and turns a screen on its side as it reads it (luch-hantro-enc 0.4), no converter and no copy by the
+//! processor (a PinePhone Pro: 35 pictures a second, the compositor's limit, from 12 in memory). Otherwise in memory
+//! (BGRx), turned and scaled by the RGA (mirror.rs), placed in the encoder's own buffer with black bars to the
+//! stream's size. The encoder converts to YUV itself (BT.709, full range: the VUI says so). One picture in flight:
+//! its parameters are set, it goes in, its slice comes out, 9 ms for 720x1440.
 //!
 //! `luchhantroh264enc` is the GStreamer element mirror.rs puts in place of x264enc: a keyframe when asked
 //! (force-key-unit), Annex B access units with SPS and PPS before each IDR.
@@ -71,7 +73,9 @@ struct Params {
     cp_qp_delta: [i32; 7],
     mad_threshold: u32,
     mad_qp_delta: i32,
-    reserved: [u32; 8],
+    rotate: u8,
+    reserved8: [u8; 3],
+    reserved: [u32; 7],
 }
 
 /// struct luch_h264e_feedback.
@@ -95,6 +99,20 @@ struct Feedback {
 const BUF_TYPE_CAPTURE_MPLANE: u32 = 9;
 const BUF_TYPE_OUTPUT_MPLANE: u32 = 10;
 const MEMORY_MMAP: u32 = 1;
+const MEMORY_DMABUF: u32 = 4;
+/// Whether a luch-hantro-enc version ("0.4-luch-h264e") turns pictures.
+fn module_version_turns(v: &str) -> bool {
+    let mut n = v.split(['.', '-']).map(|x| x.parse::<u32>().ok());
+    matches!((n.next(), n.next()), (Some(Some(maj)), Some(Some(min))) if maj > 0 || min >= 4)
+}
+
+/// The start of the element's error when the VPU cannot take the screen's DMA-BUFs (mirror.rs tries the frames in
+/// memory then).
+pub const NO_SUCH_DMABUF: &str = "the VPU takes no such DMA-BUF";
+/// params.rotate: the picture turned as the VPU reads it.
+pub const ROTATE_NONE: u8 = 0;
+pub const ROTATE_CW: u8 = 1;
+pub const ROTATE_CCW: u8 = 2;
 const CAP_VIDEO_M2M_MPLANE: u32 = 0x00004000;
 const CAP_DEVICE_CAPS: u32 = 0x80000000;
 const BUF_FLAG_ERROR: u32 = 0x40;
@@ -405,7 +423,8 @@ pub struct Coded {
 /// on the device, cropped in the SPS.
 pub struct Encoder {
     // Unmapped before the file closes (fields drop in order).
-    src: Map,
+    /// The picture's buffer; None when the pictures come as DMA-BUFs (open_dmabuf).
+    src: Option<Map>,
     dst: Map,
     file: File,
     width: u32,
@@ -419,6 +438,15 @@ pub struct Encoder {
     need_idr: bool,
     headers: Vec<u8>,
     errors: u32,
+    rotate: u8,
+}
+
+/// Where the VPU reads a picture from.
+#[derive(Clone, Copy)]
+enum Source {
+    Mapped,
+    /// A DMA-BUF's fd and size.
+    DmaBuf(RawFd, u32),
 }
 
 impl Encoder {
@@ -429,6 +457,59 @@ impl Encoder {
         kbps: u32,
         fps: u32,
     ) -> io::Result<Encoder> {
+        Self::open_as(node, width, height, kbps, fps, None)
+    }
+
+    /// The encoder for pictures that come as DMA-BUFs of XRGB (B,G,R,X bytes): `width` x `height` with rows of
+    /// `stride` bytes, as they are in memory, turned by `rotate` (ROTATE_*) as the VPU reads them. The stream is the
+    /// picture turned; with a turn both sides are a multiple of 16.
+    pub fn open_dmabuf(
+        node: &std::path::Path,
+        width: u32,
+        height: u32,
+        stride: u32,
+        rotate: u8,
+        kbps: u32,
+        fps: u32,
+    ) -> io::Result<Encoder> {
+        let bad = |m: String| io::Error::new(io::ErrorKind::InvalidInput, m);
+        if width % MB != 0 || height % MB != 0 {
+            return Err(bad(format!(
+                "a {width}x{height} DMA-BUF is not in whole macroblocks"
+            )));
+        }
+        if stride < width * 4 || stride % (MB * 4) != 0 {
+            return Err(bad(format!("a DMA-BUF's stride of {stride} bytes")));
+        }
+        let (w, h) = if rotate != ROTATE_NONE {
+            (height, width)
+        } else {
+            (width, height)
+        };
+        if rotate != ROTATE_NONE && node.exists() && !Self::module_turns() {
+            return Err(bad(
+                "this luch-hantro-enc turns no picture (0.4 does)".into()
+            ));
+        }
+        Self::open_as(node, w, h, kbps, fps, Some((stride, rotate)))
+    }
+
+    /// Whether the loaded module turns pictures (params.rotate, from 0.4; an older one would leave the field alone and
+    /// send the screen on its side).
+    fn module_turns() -> bool {
+        let v = std::fs::read_to_string("/sys/module/hantro_vpu/version").unwrap_or_default();
+        module_version_turns(v.trim())
+    }
+
+    /// `dmabuf`: the source's stride and turn, its pictures DMA-BUFs.
+    fn open_as(
+        node: &std::path::Path,
+        width: u32,
+        height: u32,
+        kbps: u32,
+        fps: u32,
+        dmabuf: Option<(u32, u8)>,
+    ) -> io::Result<Encoder> {
         let bad = |m: String| io::Error::new(io::ErrorKind::InvalidInput, m);
         if !(MIN_SIDE..=MAX_SIDE).contains(&width) || !(MIN_SIDE..=MAX_SIDE).contains(&height) {
             return Err(bad(format!("{width}x{height} is not one the VPU encodes")));
@@ -437,6 +518,13 @@ impl Encoder {
         let file = open_node(node)?;
         let fd = file.as_raw_fd();
         let (coded_w, coded_h) = (width.div_ceil(MB) * MB, height.div_ceil(MB) * MB);
+        let rotate = dmabuf.map_or(ROTATE_NONE, |d| d.1);
+        // The source as it is in memory: on its side when the VPU turns it.
+        let (src_w, src_h) = if rotate != ROTATE_NONE {
+            (coded_h, coded_w)
+        } else {
+            (coded_w, coded_h)
+        };
 
         let mut f: Format = zeroed();
         f.type_ = BUF_TYPE_CAPTURE_MPLANE;
@@ -458,9 +546,13 @@ impl Encoder {
         f.type_ = BUF_TYPE_OUTPUT_MPLANE;
         // Writing a union's Copy field is safe.
         f.fmt.pix_mp.pixelformat = PIX_FMT_XRGB32;
-        f.fmt.pix_mp.width = coded_w;
-        f.fmt.pix_mp.height = coded_h;
+        f.fmt.pix_mp.width = src_w;
+        f.fmt.pix_mp.height = src_h;
         f.fmt.pix_mp.num_planes = 1;
+        if let Some((stride, _)) = dmabuf {
+            // SAFETY: pix_mp is the union's member for the mplane types (the struct is zeroed).
+            unsafe { f.fmt.pix_mp.plane_fmt[0].bytesperline = stride };
+        }
         xioctl(fd, S_FMT, &mut f)?;
         let (pf, w, h, bpl) = unsafe {
             let p = f.fmt.pix_mp;
@@ -471,9 +563,14 @@ impl Encoder {
                 p.plane_fmt[0].bytesperline,
             )
         };
-        if pf != PIX_FMT_XRGB32 || w != coded_w || h != coded_h {
+        if pf != PIX_FMT_XRGB32 || w != src_w || h != src_h {
             return Err(bad(format!(
-                "the VPU took {w}x{h}, not {coded_w}x{coded_h} XRGB"
+                "the VPU took {w}x{h}, not {src_w}x{src_h} XRGB"
+            )));
+        }
+        if let Some((stride, _)) = dmabuf.filter(|d| d.0 != bpl) {
+            return Err(bad(format!(
+                "the VPU took rows of {bpl} bytes, not {stride}"
             )));
         }
 
@@ -481,7 +578,11 @@ impl Encoder {
             let mut rb = RequestBuffers {
                 count: 1,
                 type_,
-                memory: MEMORY_MMAP,
+                memory: if type_ == BUF_TYPE_OUTPUT_MPLANE && dmabuf.is_some() {
+                    MEMORY_DMABUF
+                } else {
+                    MEMORY_MMAP
+                },
                 capabilities: 0,
                 flags: 0,
                 reserved: [0; 3],
@@ -492,13 +593,18 @@ impl Encoder {
             }
         }
         let dst = Map::new(fd, BUF_TYPE_CAPTURE_MPLANE)?;
-        let mut src = Map::new(fd, BUF_TYPE_OUTPUT_MPLANE)?;
         let stride = bpl as usize;
-        if src.len < stride * coded_h as usize {
-            return Err(bad("the picture's buffer is too small".into()));
-        }
-        // Black: BGRx all zeroes.
-        src.bytes().fill(0);
+        let src = if dmabuf.is_some() {
+            None
+        } else {
+            let mut src = Map::new(fd, BUF_TYPE_OUTPUT_MPLANE)?;
+            if src.len < stride * coded_h as usize {
+                return Err(bad("the picture's buffer is too small".into()));
+            }
+            // Black: BGRx all zeroes.
+            src.bytes().fill(0);
+            Some(src)
+        };
         for type_ in [BUF_TYPE_OUTPUT_MPLANE, BUF_TYPE_CAPTURE_MPLANE] {
             let mut t = type_ as libc::c_int;
             xioctl(fd, STREAMON, &mut t)?;
@@ -519,6 +625,7 @@ impl Encoder {
             need_idr: true,
             headers,
             errors: 0,
+            rotate,
         })
     }
 
@@ -534,7 +641,10 @@ impl Encoder {
         let stride = self.stride;
         let fresh = self.placed != Some((w, h));
         self.placed = Some((w, h));
-        let buf = self.src.bytes();
+        let Some(src) = self.src.as_mut() else {
+            return;
+        };
+        let buf = src.bytes();
         if fresh {
             buf.fill(0);
         }
@@ -554,7 +664,33 @@ impl Encoder {
         {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "short picture"));
         }
+        if self.src.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the encoder takes DMA-BUFs",
+            ));
+        }
         self.place(pic);
+        self.encode_from(Source::Mapped, idr)
+    }
+
+    /// Encodes the picture in the DMA-BUF `fd` (open_dmabuf's size, stride and turn), read by the VPU where it is.
+    pub fn encode_dmabuf(&mut self, fd: RawFd, idr: bool) -> io::Result<Coded> {
+        if self.src.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the encoder takes pictures in memory",
+            ));
+        }
+        // SAFETY: lseek on a DMA-BUF's fd reads its size; its position is used for nothing else.
+        let size = unsafe { libc::lseek(fd, 0, libc::SEEK_END) };
+        if size <= 0 || size > u32::MAX as i64 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a DMA-BUF"));
+        }
+        self.encode_from(Source::DmaBuf(fd, size as u32), idr)
+    }
+
+    fn encode_from(&mut self, from: Source, idr: bool) -> io::Result<Coded> {
         let key = idr || self.need_idr;
         let qp = self.rate.qp_for(key);
         let mut p = Params {
@@ -565,6 +701,7 @@ impl Encoder {
             qp_max: qp,
             pic_init_qp: self.rate.init_qp(),
             csc: CSC_BT709,
+            rotate: self.rotate,
             ..Default::default()
         };
         if key {
@@ -575,7 +712,7 @@ impl Encoder {
             self.frame_num = self.frame_num.wrapping_add(1);
         }
         p.frame_num = self.frame_num;
-        match self.run(&mut p) {
+        match self.run(&mut p, from) {
             Ok((slice_len, fb)) => {
                 self.errors = 0;
                 self.need_idr = false;
@@ -610,7 +747,7 @@ impl Encoder {
         }
     }
 
-    fn run(&mut self, p: &mut Params) -> io::Result<(usize, Feedback)> {
+    fn run(&mut self, p: &mut Params, from: Source) -> io::Result<(usize, Feedback)> {
         let fd = self.file.as_raw_fd();
         set_ctrl(fd, CID_PARAMS, p, false)?;
         let mut planes = [Plane {
@@ -626,16 +763,25 @@ impl Encoder {
         b.m = planes.as_mut_ptr() as u64;
         b.length = 1;
         xioctl(fd, QBUF, &mut b)?;
+        let (len, m, memory) = match from {
+            Source::Mapped => (
+                self.src.as_ref().map_or(0, |s| s.len as u32),
+                0,
+                MEMORY_MMAP,
+            ),
+            // The plane's union holds the fd.
+            Source::DmaBuf(fd, size) => (size, fd as u32 as u64, MEMORY_DMABUF),
+        };
         let mut planes = [Plane {
-            bytesused: self.src.len as u32,
-            length: self.src.len as u32,
-            m: 0,
+            bytesused: len,
+            length: len,
+            m,
             data_offset: 0,
             reserved: [0; 11],
         }];
         let mut b: Buffer = zeroed();
         b.type_ = BUF_TYPE_OUTPUT_MPLANE;
-        b.memory = MEMORY_MMAP;
+        b.memory = memory;
         b.m = planes.as_mut_ptr() as u64;
         b.length = 1;
         if let Err(e) = xioctl(fd, QBUF, &mut b) {
@@ -677,7 +823,7 @@ impl Encoder {
         // The OUTPUT buffer is done with the same job.
         let mut out: Buffer = zeroed();
         out.type_ = BUF_TYPE_OUTPUT_MPLANE;
-        out.memory = MEMORY_MMAP;
+        out.memory = memory;
         out.m = planes.as_mut_ptr() as u64;
         out.length = 1;
         let mut tries = 0;
@@ -1036,16 +1182,147 @@ mod element {
         struct State {
             enc: crate::hantro::Encoder,
             info: gst_video::VideoInfo,
+            /// For DMA-BUFs: the stride and turn the encoder was opened with.
+            dmabuf: Option<(u32, u8)>,
             frames: u64,
             hw_us: u64,
             bytes: u64,
             qp_sum: u64,
         }
 
+        /// A DMA-BUF stream's size and rate, the encoder opened at its first picture (its stride and turn known).
+        #[derive(Clone, Copy)]
+        struct DmaBufIn {
+            width: u32,
+            height: u32,
+            fps: u32,
+            framerate: gst::Fraction,
+        }
+
         #[derive(Default)]
         pub struct HantroH264Enc {
             settings: Mutex<Settings>,
             state: Mutex<Option<State>>,
+            dmabuf_in: Mutex<Option<DmaBufIn>>,
+            /// The screen's turn as its tags say (ROTATE_*), for DMA-BUFs: the VPU turns them.
+            rotate: Mutex<u8>,
+        }
+
+        impl HantroH264Enc {
+            /// The output's caps at the encoder's size, negotiated.
+            fn negotiate_out(
+                &self,
+                (w, h): (u32, u32),
+                framerate: gst::Fraction,
+                state: Option<
+                    &gst_video::VideoCodecState<'static, gst_video::video_codec_state::Readable>,
+                >,
+            ) -> Result<(), gst::LoggableError> {
+                let caps = gst::Caps::builder("video/x-h264")
+                    .field("stream-format", "byte-stream")
+                    .field("alignment", "au")
+                    .field("profile", "constrained-baseline")
+                    .field("width", w as i32)
+                    .field("height", h as i32)
+                    .field("framerate", framerate)
+                    .field("pixel-aspect-ratio", gst::Fraction::new(1, 1))
+                    .build();
+                let obj = self.obj();
+                let out = obj
+                    .set_output_state(caps, state)
+                    .map_err(|_| gst::loggable_error!(gst::CAT_RUST, "output state"))?;
+                obj.negotiate(out)
+                    .map_err(|_| gst::loggable_error!(gst::CAT_RUST, "not negotiated"))?;
+                // One picture in it at a time, encoded at once: no latency of its own beyond a picture's time.
+                obj.set_latency(
+                    gst::ClockTime::ZERO,
+                    Some(gst::ClockTime::from_mseconds(33)),
+                );
+                Ok(())
+            }
+
+            /// Encodes a DMA-BUF picture, the encoder (re)opened for its stride and the screen's turn.
+            fn encode_dmabuf(
+                &self,
+                d: DmaBufIn,
+                input: &gst::BufferRef,
+                force: bool,
+            ) -> Result<crate::hantro::Coded, std::io::Error> {
+                use gstreamer_allocators::DmaBufMemory;
+                let bad =
+                    |m: &str| std::io::Error::new(std::io::ErrorKind::InvalidInput, m.to_string());
+                let fd = (input.n_memory() == 1)
+                    .then(|| input.peek_memory(0))
+                    .and_then(|m| m.downcast_memory_ref::<DmaBufMemory>().map(|m| m.fd()))
+                    .ok_or_else(|| bad("a picture that is not one DMA-BUF"))?;
+                let stride = input
+                    .meta::<gst_video::VideoMeta>()
+                    .and_then(|m| m.stride().first().copied())
+                    .map_or(d.width * 4, |s| s as u32);
+                let rotate = *self.rotate.lock().unwrap();
+                let mut st = self.state.lock().unwrap();
+                if st.as_ref().and_then(|s| s.dmabuf) != Some((stride, rotate)) {
+                    let node =
+                        crate::hantro::device().ok_or_else(|| bad("no luch-hantro-enc device"))?;
+                    let kbps = self.settings.lock().unwrap().kbps;
+                    let old = st.take();
+                    drop(old);
+                    let enc = crate::hantro::Encoder::open_dmabuf(
+                        &node, d.width, d.height, stride, rotate, kbps, d.fps,
+                    )
+                    .map_err(|e| {
+                        std::io::Error::other(format!("{}: {e}", crate::hantro::NO_SUCH_DMABUF))
+                    })?;
+                    let size = enc.size();
+                    let info = gst_video::VideoInfo::builder(
+                        gst_video::VideoFormat::Bgrx,
+                        d.width,
+                        d.height,
+                    )
+                    .build()
+                    .map_err(|_| bad("video info"))?;
+                    *st = Some(State {
+                        enc,
+                        info,
+                        dmabuf: Some((stride, rotate)),
+                        frames: 0,
+                        hw_us: 0,
+                        bytes: 0,
+                        qp_sum: 0,
+                    });
+                    drop(st);
+                    eprintln!(
+                        "[luchd] {}: the screen's DMA-BUFs straight into the VPU, {}x{} (rows of {} bytes){}",
+                        crate::hantro::ELEMENT,
+                        d.width,
+                        d.height,
+                        stride,
+                        match rotate {
+                            crate::hantro::ROTATE_CW => ", turned clockwise",
+                            crate::hantro::ROTATE_CCW => ", turned counter-clockwise",
+                            _ => "",
+                        }
+                    );
+                    self.negotiate_out(size, d.framerate, None)
+                        .map_err(|e| std::io::Error::other(e.to_string()))?;
+                    st = self.state.lock().unwrap();
+                }
+                let s = st.as_mut().ok_or_else(|| bad("no encoder"))?;
+                let first = s.frames == 0;
+                let c = s.enc.encode_dmabuf(fd, force).map_err(|e| {
+                    // The first picture refused (its import): the frames in memory may do.
+                    if first && e.kind() != std::io::ErrorKind::WouldBlock {
+                        std::io::Error::other(format!("{}: {e}", crate::hantro::NO_SUCH_DMABUF))
+                    } else {
+                        e
+                    }
+                })?;
+                s.frames += 1;
+                s.hw_us += c.hw_us as u64;
+                s.bytes += c.data.len() as u64;
+                s.qp_sum += c.qp as u64;
+                Ok(c)
+            }
         }
 
         #[glib::object_subclass]
@@ -1125,11 +1402,21 @@ mod element {
                         super::super::MIN_SIDE as i32,
                         super::super::MAX_SIDE as i32,
                     );
-                    let sink = gst::Caps::builder("video/x-raw")
+                    let mut sink = gst::Caps::builder("video/x-raw")
                         .field("format", "BGRx")
                         .field("width", side)
                         .field("height", side)
                         .build();
+                    // Linear XRGB DMA-BUFs (a compositor's screen), read by the VPU where they are.
+                    sink.get_mut().unwrap().append(
+                        gst::Caps::builder("video/x-raw")
+                            .features(["memory:DMABuf"])
+                            .field("format", "DMA_DRM")
+                            .field("drm-format", "XR24")
+                            .field("width", side)
+                            .field("height", side)
+                            .build(),
+                    );
                     let src = gst::Caps::builder("video/x-h264")
                         .field("stream-format", "byte-stream")
                         .field("alignment", "au")
@@ -1192,6 +1479,27 @@ mod element {
                 } else {
                     30
                 };
+                let framerate = if fps.numer() > 0 {
+                    fps
+                } else {
+                    gst::Fraction::new(0, 1)
+                };
+                let dmabuf = state
+                    .caps()
+                    .and_then(|c| c.features(0).map(|f| f.contains("memory:DMABuf")))
+                    .unwrap_or(false);
+                if dmabuf {
+                    *self.dmabuf_in.lock().unwrap() = Some(DmaBufIn {
+                        width: info.width(),
+                        height: info.height(),
+                        fps: fps_n.min(60),
+                        framerate,
+                    });
+                    // Opened at the first picture, when its stride and the screen's turn are known.
+                    self.state.lock().unwrap().take();
+                    return Ok(());
+                }
+                *self.dmabuf_in.lock().unwrap() = None;
                 let mut st = self.state.lock().unwrap();
                 // The same size again (a turn of the screen keeps the stream's): the encoder goes on, the picture
                 // is placed anew.
@@ -1208,40 +1516,32 @@ mod element {
                 *st = Some(State {
                     enc,
                     info: info.clone(),
+                    dmabuf: None,
                     frames: 0,
                     hw_us: 0,
                     bytes: 0,
                     qp_sum: 0,
                 });
                 drop(st);
-                let caps = gst::Caps::builder("video/x-h264")
-                    .field("stream-format", "byte-stream")
-                    .field("alignment", "au")
-                    .field("profile", "constrained-baseline")
-                    .field("width", ew as i32)
-                    .field("height", eh as i32)
-                    .field(
-                        "framerate",
-                        if fps.numer() > 0 {
-                            fps
-                        } else {
-                            gst::Fraction::new(0, 1)
-                        },
-                    )
-                    .field("pixel-aspect-ratio", gst::Fraction::new(1, 1))
-                    .build();
-                let obj = self.obj();
-                let out = obj
-                    .set_output_state(caps, Some(state))
-                    .map_err(|_| gst::loggable_error!(gst::CAT_RUST, "output state"))?;
-                obj.negotiate(out)
-                    .map_err(|_| gst::loggable_error!(gst::CAT_RUST, "not negotiated"))?;
-                // One picture in it at a time, encoded at once: no latency of its own beyond a picture's time.
-                obj.set_latency(
-                    gst::ClockTime::ZERO,
-                    Some(gst::ClockTime::from_mseconds(33)),
-                );
-                Ok(())
+                self.negotiate_out((ew, eh), framerate, Some(state))
+            }
+
+            fn sink_event(&self, event: gst::Event) -> bool {
+                // The screen's turn, for DMA-BUFs (in memory a converter has turned the picture before).
+                if let gst::EventView::Tag(t) = event.view() {
+                    if let Some(o) = t.tag().get::<gst::tags::ImageOrientation>() {
+                        let r = match o.get() {
+                            "rotate-90" => Some(crate::hantro::ROTATE_CW),
+                            "rotate-270" => Some(crate::hantro::ROTATE_CCW),
+                            "rotate-0" => Some(crate::hantro::ROTATE_NONE),
+                            _ => None,
+                        };
+                        if let Some(r) = r {
+                            *self.rotate.lock().unwrap() = r;
+                        }
+                    }
+                }
+                self.parent_sink_event(event)
             }
 
             fn handle_frame(
@@ -1249,12 +1549,33 @@ mod element {
                 mut frame: gst_video::VideoCodecFrame,
             ) -> Result<gst::FlowSuccess, gst::FlowError> {
                 let obj = self.obj();
-                let mut st = self.state.lock().unwrap();
-                let st = st.as_mut().ok_or(gst::FlowError::NotNegotiated)?;
-                let info = st.info.clone();
                 let force = frame
                     .flags()
                     .contains(gst_video::VideoCodecFrameFlags::FORCE_KEYFRAME);
+                let dmabuf_in = *self.dmabuf_in.lock().unwrap();
+                if let Some(d) = dmabuf_in {
+                    let input = frame.input_buffer_owned().ok_or(gst::FlowError::Error)?;
+                    return match self.encode_dmabuf(d, input.as_ref(), force) {
+                        Ok(c) => {
+                            if c.key {
+                                frame.set_flags(gst_video::VideoCodecFrameFlags::SYNC_POINT);
+                            }
+                            frame.set_output_buffer(gst::Buffer::from_mut_slice(c.data));
+                            obj.finish_frame(frame)
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            eprintln!("[luchd] {}: a picture dropped: {e}", crate::hantro::ELEMENT);
+                            obj.finish_frame(frame)
+                        }
+                        Err(e) => {
+                            gst::element_imp_error!(self, gst::StreamError::Encode, ["{}", e]);
+                            Err(gst::FlowError::Error)
+                        }
+                    };
+                }
+                let mut st = self.state.lock().unwrap();
+                let st = st.as_mut().ok_or(gst::FlowError::NotNegotiated)?;
+                let info = st.info.clone();
                 let input = frame.input_buffer_owned().ok_or(gst::FlowError::Error)?;
                 let vf = gst_video::VideoFrameRef::from_buffer_ref_readable(input.as_ref(), &info)
                     .map_err(|_| gst::FlowError::Error)?;
@@ -1297,6 +1618,47 @@ mod element {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_module_from_0_4_turns() {
+        assert!(module_version_turns("0.4-luch-h264e"));
+        assert!(module_version_turns("0.10-luch-h264e"));
+        assert!(module_version_turns("1.0-luch-h264e"));
+        assert!(!module_version_turns("0.3-luch-h264e"));
+        assert!(!module_version_turns(""));
+    }
+
+    #[test]
+    fn a_dmabuf_the_vpu_cannot_read_is_refused_before_the_device() {
+        let nowhere = std::path::Path::new("/nonexistent/video");
+        let refused = |w, h, stride, rotate| {
+            Encoder::open_dmabuf(nowhere, w, h, stride, rotate, 4000, 30)
+                .err()
+                .map(|e| e.kind())
+        };
+        // Not whole macroblocks, a short or odd stride, a turned side over the VPU's most.
+        assert_eq!(
+            refused(720, 1436, 2880, ROTATE_CW),
+            Some(io::ErrorKind::InvalidInput)
+        );
+        assert_eq!(
+            refused(720, 1440, 2000, ROTATE_CW),
+            Some(io::ErrorKind::InvalidInput)
+        );
+        assert_eq!(
+            refused(720, 1440, 2900, ROTATE_CW),
+            Some(io::ErrorKind::InvalidInput)
+        );
+        assert_eq!(
+            refused(1088, 2400, 4352, ROTATE_CW),
+            Some(io::ErrorKind::InvalidInput)
+        );
+        // A good one gets as far as the device.
+        assert_eq!(
+            refused(720, 1440, 2880, ROTATE_CW),
+            Some(io::ErrorKind::NotFound)
+        );
+    }
 
     /// Reads back what Bits wrote (emulation prevention removed).
     struct Reader<'a> {

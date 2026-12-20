@@ -3471,6 +3471,18 @@ const TURNED_ON_CONVERTER: &str =
 const TURNED_ON_CONVERTER_BGRX: &str =
     "! videoconvert ! video/x-raw,format=BGRx ! v4l2convert name=turn ! capsfilter name=turned caps=video/x-raw,format=BGRx ";
 
+/// What pipewiresrc is asked for on the VPU's DMA-BUF path: linear XRGB, which the VPU reads where it is (hantro.rs).
+/// The compositor writes the screen into it on the GPU: no copy back into memory (phoc's glReadPixels into shared
+/// memory held a PinePhone Pro's screen to 15-17 pictures a second at 70% of a core), no converter, no copy by the
+/// processor; the VPU turns a screen on its side as it reads it. Not Rockchip's RGA in between: it maps only as many
+/// pages as its format's size, and a compositor's buffer has more ("Failed to map video buffer to RGA").
+const VPU_DMABUF_CAPS: &str = "video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format=XR24";
+
+/// Whether the VPU's show takes the portal's frames as DMA-BUFs (LUCH_VPU_DMABUF=0: in memory, through the converter).
+fn vpu_dmabuf() -> bool {
+    std::env::var("LUCH_VPU_DMABUF").map_or(true, |v| v != "0")
+}
+
 /// A screen's turn as pipewiresrc tells it (image-orientation: rotate-90, flip-rotate-0, ...) in degrees clockwise and
 /// whether it is mirrored.
 fn turn_of(orientation: &str) -> Option<(u32, bool)> {
@@ -3726,8 +3738,11 @@ fn pipeline(
         pcm, tone, from, ..
     } = sound;
     let on_gpu = pic.encoding == Encoding::Va;
-    // The CPU takes the frames in memory only.
-    let in_memory = in_memory || !on_gpu;
+    let vpu = pic.encoding == Encoding::Gst(crate::hantro::ELEMENT);
+    let portal = matches!(video_in, Some(VideoIn::PipeWire { node, .. }) if !test_node(*node));
+    // The VPU's show takes the portal's DMA-BUFs as they are (vpu_dmabuf); the CPU the frames in memory only.
+    let vpu_dmabuf = vpu && portal && !in_memory && vpu_dmabuf();
+    let in_memory = in_memory || !(on_gpu || vpu_dmabuf);
     let keepalive = keepalive_ms(steady, pic.fps); // the last frame again while the screen is still
 
     // Newer gst-plugins-bad dropped vapostproc's `scale-method`; only pass it where it exists.
@@ -3779,22 +3794,22 @@ fn pipeline(
     // frame is the receiver's size, and a window came out stretched. Not by vapostproc's add-borders: on AMD it cannot
     // work them out for a DMA-BUF output, and paints them green (NV12) or white (RGB).
     let (width, height) = (size.width, size.height);
-    let (capture_caps, fit) = capture_caps(in_memory, on_gpu, virtual_source, width, height);
-    let vpu = pic.encoding == Encoding::Gst(crate::hantro::ELEMENT);
+    let (capture_caps, fit) = if vpu_dmabuf {
+        (VPU_DMABUF_CAPS.to_string(), String::new())
+    } else {
+        capture_caps(in_memory, on_gpu, virtual_source, width, height)
+    };
     if vpu && !crate::hantro::register() {
         return Err("pipeline: the VPU's encoder element is not there".into());
     }
     // The portal's frames in memory turned (and for the VPU scaled) on a V4L2 converter.
-    let on_converter = matches!(video_in, Some(VideoIn::PipeWire { node, .. }) if !test_node(*node))
-        && in_memory
-        && pic.encoding != Encoding::Va
-        && converter_turns();
+    let on_converter = portal && in_memory && pic.encoding != Encoding::Va && converter_turns();
     let encode = match pic.encoding {
         Encoding::Va => format!(
             "{fit}! vapostproc {scale} ! {} ",
             va_caps(&drm, width, height)
         ),
-        _ if vpu && on_converter => vpu_encoder(pic),
+        _ if vpu && (on_converter || vpu_dmabuf) => vpu_encoder(pic),
         _ => cpu_chain(size, pic),
     };
     let video = match video_in {
@@ -3812,7 +3827,9 @@ fn pipeline(
             // encoder, xdg-desktop-portal-wlr (a few buffers) had none left to fill, and the show went on repeating
             // one picture (a PinePhone Pro, after a minute). DMA-BUFs go on zero copy.
             in_memory,
-            if on_converter && vpu {
+            if vpu_dmabuf {
+                ""
+            } else if on_converter && vpu {
                 TURNED_ON_CONVERTER_BGRX
             } else if on_converter {
                 TURNED_ON_CONVERTER
@@ -3893,6 +3910,9 @@ fn pipeline(
     let fit_in = vpu.then_some((width as i32, height as i32));
     turn_with(&p, "turn", "turned", fit_in, v4l2_turner);
     nudge_until_picture(&p, crate::screencopy::nudge);
+    if std::env::var_os("LUCH_STAGE_FPS").is_some() {
+        count_stages(&p);
+    }
     // A window that is closed ends the show (ximagesrc would repeat its last picture).
     if let Some(VideoIn::X11(crate::x11::Grab {
         what: crate::x11::Grabbed::Window(id),
@@ -3902,6 +3922,48 @@ fn pipeline(
         crate::x11::watch(*id, &p);
     }
     Ok(p)
+}
+
+/// LUCH_STAGE_FPS: pictures a second at each stage of the picture's pipeline (the portal's, after the converter,
+/// into and out of the encoder, into the sink), said every 5 s while the pipeline lives. For finding where a show
+/// loses its rate.
+fn count_stages(p: &gst::Pipeline) {
+    use std::sync::atomic::AtomicU32;
+    let stages: [(&str, &str, &str); 5] = [
+        ("portal", PORTAL_SOURCE, "src"),
+        ("converted", "turned", "src"),
+        ("into encoder", "venc", "sink"),
+        ("encoded", "venc", "src"),
+        ("sink", "v", "sink"),
+    ];
+    let counts: Arc<Vec<(&'static str, AtomicU32)>> = Arc::new(
+        stages
+            .iter()
+            .map(|(n, _, _)| (*n, AtomicU32::new(0)))
+            .collect(),
+    );
+    for (i, (_, el, pad)) in stages.iter().enumerate() {
+        let Some(pad) = p.by_name(el).and_then(|e| e.static_pad(pad)) else {
+            continue;
+        };
+        let c = counts.clone();
+        pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+            c[i].1.fetch_add(1, Ordering::Relaxed);
+            gst::PadProbeReturn::Ok
+        });
+    }
+    let weak = p.downgrade();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(5));
+        if weak.upgrade().is_none() {
+            return;
+        }
+        let line: Vec<String> = counts
+            .iter()
+            .map(|(n, c)| format!("{n} {:.1}", c.swap(0, Ordering::Relaxed) as f64 / 5.0))
+            .collect();
+        eprintln!("[luchd] pictures a second: {}", line.join(", "));
+    });
 }
 
 /// What pipewiresrc is asked for, and what puts it at the receiver's size after it (`fit`, in memory on the GPU; the
@@ -4132,8 +4194,8 @@ fn vapostproc_nv12_formats() -> Vec<String> {
 
 /// Whether a capture that failed may work with the portal's frames in memory: the compositor's DMA-BUF and
 /// pipewiresrc agreed on no format ("unhandled format": a modifier one side does not know, LUCH-15; "no more input
-/// formats": PipeWire found none both sides take, LUCH-2N), or caps did not negotiate. Not a missing element or a
-/// stream that went away.
+/// formats": PipeWire found none both sides take, LUCH-2N), or caps did not negotiate, or the VPU could not take the
+/// DMA-BUFs. Not a missing element or a stream that went away.
 fn memory_may_help(e: &str) -> bool {
     [
         "unhandled format",
@@ -4141,6 +4203,7 @@ fn memory_may_help(e: &str) -> bool {
         "not-negotiated",
         "not negotiated",
         "could not link",
+        crate::hantro::NO_SUCH_DMABUF,
     ]
     .iter()
     .any(|k| e.contains(k))
@@ -4165,7 +4228,13 @@ fn play_capture<R>(
     let steady = pic.steady;
     // The X server's picture is in memory.
     let x11 = matches!(video_in, Some(VideoIn::X11(_)));
-    let first = in_memory || x11 || portal_in_memory() || pic.encoding != Encoding::Va;
+    // DMA-BUFs first for the GPU's encoder and for the VPU's (into its converter).
+    let zero_copy = match pic.encoding {
+        Encoding::Va => true,
+        Encoding::Gst(e) => e == crate::hantro::ELEMENT && vpu_dmabuf(),
+        _ => false,
+    };
+    let first = in_memory || x11 || portal_in_memory() || !zero_copy;
     let ways: &[bool] = match (video_in.is_some(), first) {
         (true, false) => &[false, true],
         _ => &[first],
@@ -8738,6 +8807,11 @@ mod tests {
         assert!(memory_may_help(
             "pipeline: stream error: no more input formats (Some(\"../src/gst/gstpipewiresrc.c(712)\"))"
         ));
+        // The VPU refused the screen's DMA-BUFs (a size it cannot read): through the converter in memory.
+        assert!(memory_may_help(&format!(
+            "pipeline: stream error: {}: a 1080x2340 DMA-BUF is not in whole macroblocks",
+            crate::hantro::NO_SUCH_DMABUF
+        )));
         assert!(!memory_may_help("pipeline: stream error: target not found"));
         assert!(!memory_may_help("pipeline: no element \"vapostproc\""));
     }
@@ -10662,6 +10736,22 @@ mod tests {
     }
 
     /// The VPU's picture scaled into the stream's box by the converter: the largest even size of its shape.
+    #[test]
+    fn the_vpus_dmabuf_caps_are_what_its_element_takes() {
+        gst::init().unwrap();
+        assert!(crate::hantro::register());
+        let caps: gst::Caps = VPU_DMABUF_CAPS.parse().unwrap();
+        assert!(caps.features(0).unwrap().contains("memory:DMABuf"));
+        let sink = gst::ElementFactory::find(crate::hantro::ELEMENT)
+            .unwrap()
+            .static_pad_templates()
+            .into_iter()
+            .find(|t| t.direction() == gst::PadDirection::Sink)
+            .unwrap()
+            .caps();
+        assert!(caps.can_intersect(&sink), "{sink}");
+    }
+
     #[test]
     fn a_screen_fits_the_vpus_box() {
         gst::init().unwrap();
