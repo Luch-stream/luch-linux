@@ -3425,6 +3425,208 @@ fn turned_in_memory(in_memory: bool) -> &'static str {
     }
 }
 
+/// Frames in memory turned, their colours made I420, on a V4L2 memory-to-memory converter (v4l2convert: Rockchip's
+/// RGA, i.MX's PXP, ...), not by the processor: on a PinePhone Pro videoflip and videoconvertscale took 35 ms of a
+/// core a picture, the RGA 7 (luchd 178% to 130%, 10 to 12 pictures a second). Turned as the portal says by
+/// turn_with, which puts a converter with the turn's controls in its place.
+const TURNED_ON_CONVERTER: &str =
+    "! videoconvert ! video/x-raw,format=BGRx ! v4l2convert name=turn ! capsfilter name=turned caps=video/x-raw,format=I420 ";
+
+/// A screen's turn as pipewiresrc tells it (image-orientation: rotate-90, flip-rotate-0, ...) in degrees clockwise and
+/// whether it is mirrored.
+fn turn_of(orientation: &str) -> Option<(u32, bool)> {
+    let (flip, turn) = match orientation.strip_prefix("flip-") {
+        Some(t) => (true, t),
+        None => (false, orientation),
+    };
+    let deg = turn.strip_prefix("rotate-")?.parse().ok()?;
+    matches!(deg, 0 | 90 | 180 | 270).then_some((deg, flip))
+}
+
+/// A V4L2 converter that turns by `turn`: its rotate and horizontal_flip controls.
+fn v4l2_turner((deg, flip): (u32, bool)) -> Option<gst::Element> {
+    let e = gst::ElementFactory::make("v4l2convert").build().ok()?;
+    let controls = gst::Structure::builder("c")
+        .field("rotate", deg as i32)
+        .field("horizontal_flip", flip as i32)
+        .build();
+    e.set_property("extra-controls", &controls);
+    Some(e)
+}
+
+/// Whether there is a V4L2 converter here that takes the screen's frames and turns them clockwise, tried once on a
+/// picture whose left half is white: turned, its top half is (a converter without the rotate control, or none, and
+/// the processor does it). LUCH_CONVERTER=cpu: the processor always.
+fn converter_turns() -> bool {
+    static TURNS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TURNS.get_or_init(|| {
+        if std::env::var("LUCH_CONVERTER").is_ok_and(|v| v == "cpu")
+            || gst::ElementFactory::find("v4l2convert").is_none()
+        {
+            return false;
+        }
+        let turns = turns_clockwise(v4l2_turner).unwrap_or_else(|e| {
+            eprintln!(
+                "[luchd] the V4L2 converter does not turn the screen ({e}): the processor does"
+            );
+            false
+        });
+        if turns {
+            eprintln!("[luchd] the screen is turned and converted on the V4L2 converter");
+        }
+        turns
+    })
+}
+
+/// Whether `make`'s element turns a 64x32 BGRx picture, its left half white, by 90 degrees clockwise into I420.
+fn turns_clockwise(make: fn((u32, bool)) -> Option<gst::Element>) -> Result<bool, String> {
+    let p = gst::Pipeline::new();
+    let src = gst_app::AppSrc::builder()
+        .caps(
+            &gst::Caps::builder("video/x-raw")
+                .field("format", "BGRx")
+                .field("width", 64i32)
+                .field("height", 32i32)
+                .field("framerate", gst::Fraction::new(0, 1))
+                .build(),
+        )
+        .format(gst::Format::Time)
+        .build();
+    let turner = make((90, false)).ok_or("no element")?;
+    let caps = gst::ElementFactory::make("capsfilter")
+        .property(
+            "caps",
+            gst::Caps::builder("video/x-raw")
+                .field("format", "I420")
+                .field("width", 32i32)
+                .field("height", 64i32)
+                .build(),
+        )
+        .build()
+        .map_err(|e| e.to_string())?;
+    let sink = gst_app::AppSink::builder().sync(false).build();
+    p.add_many([src.upcast_ref(), &turner, &caps, sink.upcast_ref()])
+        .map_err(|e| e.to_string())?;
+    gst::Element::link_many([src.upcast_ref(), &turner, &caps, sink.upcast_ref()])
+        .map_err(|e| e.to_string())?;
+    p.set_state(gst::State::Playing)
+        .map_err(|e| e.to_string())?;
+    let mut frame = vec![0u8; 64 * 32 * 4];
+    for row in frame.chunks_mut(64 * 4) {
+        row[..32 * 4].fill(255);
+    }
+    let _ = src.push_buffer(gst::Buffer::from_mut_slice(frame));
+    let got = sink.try_pull_sample(gst::ClockTime::from_seconds(2));
+    let _ = p.set_state(gst::State::Null);
+    let got = got.ok_or("no picture out of it")?;
+    let b = got
+        .buffer()
+        .ok_or("no buffer")?
+        .map_readable()
+        .map_err(|e| e.to_string())?;
+    let mean = |rows: std::ops::Range<usize>| {
+        rows.clone().map(|r| b[r * 32 + 16] as u32).sum::<u32>() / rows.len() as u32
+    };
+    Ok(mean(4..28) > 150 && mean(36..60) < 60)
+}
+
+/// The converter named `name` in `p` put in again, made by `make` for the screen's turn, each time pipewiresrc tells
+/// of a new one (a phone turned on its side mid-show): a converter's turn is set when it starts. The size after it,
+/// the capsfilter `fit`'s, is the screen's turned, at its shape: a converter scales too, and would stretch the
+/// picture to the stream's size (a portrait screen across the whole frame). What comes after fits it with borders.
+fn turn_with(
+    p: &gst::Pipeline,
+    name: &str,
+    fit: &str,
+    make: impl Fn((u32, bool)) -> Option<gst::Element> + Send + Sync + 'static,
+) {
+    let Some(first) = p.by_name(name) else {
+        return;
+    };
+    let fit = p.by_name(fit);
+    let shape = move |size: Option<(i32, i32)>, (deg, _): (u32, bool)| {
+        let (Some(fit), Some((w, h))) = (&fit, size) else {
+            return;
+        };
+        let (w, h) = if deg % 180 == 90 { (h, w) } else { (w, h) };
+        let caps = gst::Caps::builder("video/x-raw")
+            .field("format", "I420")
+            .field("width", w)
+            .field("height", h)
+            .field("pixel-aspect-ratio", gst::Fraction::new(1, 1))
+            .build();
+        fit.set_property("caps", caps);
+    };
+    let Some(up) = first.static_pad("sink").and_then(|s| s.peer()) else {
+        return;
+    };
+    let bin = p.downgrade();
+    // The converter, its turn and the screen's size as it comes.
+    let now = Mutex::new((first, (0u32, false), None::<(i32, i32)>));
+    up.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |up, info| {
+        let Some(gst::PadProbeData::Event(ev)) = &info.data else {
+            return gst::PadProbeReturn::Ok;
+        };
+        let t = match ev.view() {
+            gst::EventView::Caps(c) => {
+                let mut now = now.lock().unwrap();
+                now.2 = c.caps().structure(0).and_then(|s| {
+                    Some((s.get::<i32>("width").ok()?, s.get::<i32>("height").ok()?))
+                });
+                shape(now.2, now.1);
+                return gst::PadProbeReturn::Ok;
+            }
+            gst::EventView::Tag(t) => t,
+            _ => return gst::PadProbeReturn::Ok,
+        };
+        let Some(turn) = t
+            .tag()
+            .get::<gst::tags::ImageOrientation>()
+            .and_then(|o| turn_of(o.get()))
+        else {
+            return gst::PadProbeReturn::Ok;
+        };
+        let mut now = now.lock().unwrap();
+        let (Some(bin), true) = (bin.upgrade(), now.1 != turn) else {
+            return gst::PadProbeReturn::Ok;
+        };
+        let Some(new) = make(turn) else {
+            return gst::PadProbeReturn::Ok;
+        };
+        // The converter works in the thread that pushes into it, this one: no frame is in it now.
+        let old = now.0.clone();
+        let down = old.static_pad("src").and_then(|s| s.peer());
+        if let Some(sink) = old.static_pad("sink") {
+            let _ = up.unlink(&sink);
+        }
+        if let (Some(src), Some(d)) = (old.static_pad("src"), &down) {
+            let _ = src.unlink(d);
+        }
+        let _ = old.set_state(gst::State::Null);
+        let _ = bin.remove(&old);
+        shape(now.2, turn);
+        let linked = bin.add(&new).is_ok()
+            && new.static_pad("sink").is_some_and(|s| up.link(&s).is_ok())
+            && down
+                .as_ref()
+                .zip(new.static_pad("src"))
+                .is_some_and(|(d, s)| s.link(d).is_ok())
+            && new.sync_state_with_parent().is_ok();
+        if !linked {
+            eprintln!("[luchd] the screen turned, and its converter could not be put in again");
+            return gst::PadProbeReturn::Ok;
+        }
+        eprintln!(
+            "[luchd] the screen turned: {} degrees{}",
+            turn.0,
+            if turn.1 { ", mirrored" } else { "" }
+        );
+        now.0 = new;
+        now.1 = turn;
+        gst::PadProbeReturn::Ok
+    });
+}
+
 /// The processor's cores, for soft_size.
 fn cores() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get())
@@ -3553,7 +3755,11 @@ fn pipeline(
             // encoder, xdg-desktop-portal-wlr (a few buffers) had none left to fill, and the show went on repeating
             // one picture (a PinePhone Pro, after a minute). DMA-BUFs go on zero copy.
             in_memory,
-            turned_in_memory(in_memory)
+            if in_memory && pic.encoding != Encoding::Va && converter_turns() {
+                TURNED_ON_CONVERTER
+            } else {
+                turned_in_memory(in_memory)
+            }
         ),
         // The X server's picture, in memory as it comes (x11.rs). Screen pixels are square whatever size in mm the
         // monitor says, which is what ximagesrc's pixel aspect ratio is worked out from.
@@ -3624,6 +3830,7 @@ fn pipeline(
             }
         });
     }
+    turn_with(&p, "turn", "turned", v4l2_turner);
     // A window that is closed ends the show (ximagesrc would repeat its last picture).
     if let Some(VideoIn::X11(crate::x11::Grab {
         what: crate::x11::Grabbed::Window(id),
@@ -7587,6 +7794,95 @@ mod tests {
             last_luma(&sink, 5, 45) > 200,
             "turned: across the whole width, not a portrait box"
         );
+        let _ = p.set_state(gst::State::Null);
+    }
+
+    /// A stand-in for a V4L2 converter's turn: videoflip, set when it is made, and videoconvertscale without borders
+    /// (a converter scales too, to whatever size it is asked for).
+    fn flip_turner((deg, flip): (u32, bool)) -> Option<gst::Element> {
+        let method = match (deg, flip) {
+            (0, false) => "none",
+            (90, false) => "clockwise",
+            (180, false) => "rotate-180",
+            (270, false) => "counterclockwise",
+            _ => "horizontal-flip",
+        };
+        // Turned and converted, as a V4L2 converter does.
+        gst::parse::bin_from_description(
+            &format!("videoflip method={method} ! videoconvertscale add-borders=false"),
+            true,
+        )
+        .ok()
+        .map(|b| b.upcast())
+    }
+
+    #[test]
+    fn a_screens_turn_is_read_as_degrees_and_a_mirror() {
+        assert_eq!(turn_of("rotate-0"), Some((0, false)));
+        assert_eq!(turn_of("rotate-90"), Some((90, false)));
+        assert_eq!(turn_of("rotate-270"), Some((270, false)));
+        assert_eq!(turn_of("flip-rotate-180"), Some((180, true)));
+        assert_eq!(turn_of("rotate-45"), None);
+        assert_eq!(turn_of("sideways"), None);
+    }
+
+    /// The converter that turns the screen, made again for each turn the portal tells of: mid-show, on its side, then
+    /// upright again, the picture goes on filling the frame, then in its portrait box.
+    #[test]
+    fn a_converter_that_turns_the_screen_is_made_again_when_it_turns() {
+        gst::init().unwrap();
+        if gst::ElementFactory::find("videoflip").is_none()
+            || gst::ElementFactory::find("videoconvertscale").is_none()
+        {
+            eprintln!("no videoflip (gst-plugins-good) here: not tried");
+            return;
+        }
+        assert!(
+            turns_clockwise(flip_turner).unwrap(),
+            "the stand-in turns clockwise"
+        );
+        let convert = cpu_convert(Size {
+            width: 160,
+            height: 90,
+        });
+        let p = gst::parse::launch(&format!(
+            "appsrc name=pw is-live=true format=time do-timestamp=true ! videoconvertscale name=turn add-borders=false \
+             ! capsfilter name=turned caps=video/x-raw,format=I420 {convert}! appsink name=v sync=false"
+        ))
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        turn_with(&p, "turn", "turned", flip_turner);
+        let src = p
+            .by_name("pw")
+            .unwrap()
+            .downcast::<gst_app::AppSrc>()
+            .unwrap();
+        let sink = p
+            .by_name("v")
+            .unwrap()
+            .downcast::<gst_app::AppSink>()
+            .unwrap();
+        p.set_state(gst::State::Playing).unwrap();
+        let turn = |o: &str| {
+            let mut tags = gst::TagList::new();
+            tags.make_mut()
+                .add::<gst::tags::ImageOrientation>(&o, gst::TagMergeMode::Replace);
+            assert!(src.send_event(gst::event::Tag::new(tags)));
+            for _ in 0..3 {
+                screen_frame(&src, 64, 128);
+                std::thread::sleep(Duration::from_millis(40));
+            }
+        };
+        turn("rotate-0");
+        assert!(last_luma(&sink, 5, 45) < 40, "upright: a portrait box");
+        turn("rotate-90");
+        assert!(
+            last_luma(&sink, 5, 45) > 200,
+            "on its side: the whole width"
+        );
+        turn("rotate-0");
+        assert!(last_luma(&sink, 5, 45) < 40, "upright again");
         let _ = p.set_state(gst::State::Null);
     }
 
