@@ -398,6 +398,7 @@ pub struct Coded {
     pub key: bool,
     /// The encoder's own time for it.
     pub hw_us: u32,
+    pub qp: u8,
 }
 
 /// The encoder, open at a size: the stream's (`width` x `height`, what the receiver was told), in whole macroblocks
@@ -590,6 +591,7 @@ impl Encoder {
                     data,
                     key,
                     hw_us: fb.hw_ns / 1000,
+                    qp,
                 })
             }
             Err(e) => {
@@ -1037,6 +1039,7 @@ mod element {
             frames: u64,
             hw_us: u64,
             bytes: u64,
+            qp_sum: u64,
         }
 
         #[derive(Default)]
@@ -1157,11 +1160,12 @@ mod element {
                 if let Some(s) = self.state.lock().unwrap().take() {
                     if s.frames > 0 {
                         eprintln!(
-                            "[luchd] {}: {} pictures, {:.1} ms each on the VPU, {} kB",
+                            "[luchd] {}: {} pictures, {:.1} ms each on the VPU, {} kB, QP {:.1} on average",
                             crate::hantro::ELEMENT,
                             s.frames,
                             s.hw_us as f64 / s.frames as f64 / 1000.0,
-                            s.bytes / 1000
+                            s.bytes / 1000,
+                            s.qp_sum as f64 / s.frames as f64
                         );
                     }
                 }
@@ -1207,6 +1211,7 @@ mod element {
                     frames: 0,
                     hw_us: 0,
                     bytes: 0,
+                    qp_sum: 0,
                 });
                 drop(st);
                 let caps = gst::Caps::builder("video/x-h264")
@@ -1264,6 +1269,7 @@ mod element {
                         st.frames += 1;
                         st.hw_us += c.hw_us as u64;
                         st.bytes += c.data.len() as u64;
+                        st.qp_sum += c.qp as u64;
                         if c.key {
                             frame.set_flags(gst_video::VideoCodecFrameFlags::SYNC_POINT);
                         }

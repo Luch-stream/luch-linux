@@ -6243,9 +6243,10 @@ pub async fn run(
     };
     if !t.kms && !first.gpu && !SOFTWARE_TOLD.swap(true, Ordering::Relaxed) {
         eprintln!(
-            "[luchd] no VA-API {} for the portal's picture here (VA encoders {:?}): encoding H.264 in software ({})",
+            "[luchd] no VA-API {} for the portal's picture here (VA encoders {:?}): encoding H.264 {} ({})",
             t.codec,
             ways.gpu,
+            if first.vpu { "on the VPU" } else { "in software" },
             ways.encoding(first).name(first.codec)
         );
     }
