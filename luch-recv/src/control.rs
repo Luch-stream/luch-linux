@@ -118,8 +118,6 @@ impl Receiver {
                 .then(|| crate::input::CAPTURES.map(String::from).to_vec()),
             touch_points: about.input.then_some(crate::input::TOUCH_POINTS),
             input_sealed: (about.input && secure).then_some(true),
-            // A sender showing its own screen as the panel is says how it stands (`display`): turned here.
-            turns: about.turns.then_some(true),
             ..self.caps.clone()
         }
         .to_value()
@@ -512,11 +510,6 @@ impl Conn {
                     drop(s);
                 }
                 "now_playing" => self.now_playing(&v),
-                "display" => {
-                    if let Some(s) = self.session.lock().unwrap().as_ref() {
-                        s.display(&v);
-                    }
-                }
                 "input" => {
                     if let Some(s) = self.session.lock().unwrap().as_ref() {
                         s.input(&v);

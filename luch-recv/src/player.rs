@@ -106,16 +106,6 @@ fn bus_error(pipeline: &gst::Pipeline) -> Option<(String, bool)> {
     Some((e.error().to_string(), from_sink))
 }
 
-/// videoflip's `video-direction` for a clockwise turn.
-fn direction(clockwise: u32) -> &'static str {
-    match clockwise % 360 {
-        90 => "90r",
-        180 => "180",
-        270 => "90l",
-        _ => "identity",
-    }
-}
-
 pub struct Video {
     pipeline: gst::Pipeline,
     src: gst_app::AppSrc,
@@ -148,8 +138,7 @@ impl Video {
         // (dav1d's is above the VA-API AV1 decoder's).
         let desc = format!(
             "appsrc name=src is-live=true format=time do-timestamp=true block=false max-bytes=0 max-buffers=8 \
-             leaky-type=downstream ! {parse} ! {name} name=dec ! videoconvert ! videoflip name=turn ! {fit_to}{sink} \
-             name=sink sync=false",
+             leaky-type=downstream ! {parse} ! {name} name=dec ! videoconvert ! {fit_to}{sink} name=sink sync=false",
             name = dec.name,
             sink = cfg.video_sink
         );
@@ -202,13 +191,6 @@ impl Video {
             shown,
             codec: CODECS.iter().find(|c| c.0 == codec).map_or("", |c| c.0),
         })
-    }
-
-    /// Turns the picture `clockwise` degrees; the window's box and the sink fit the new shape (the caps follow).
-    pub fn turn(&self, clockwise: u32) {
-        if let Some(flip) = self.pipeline.by_name("turn") {
-            flip.set_property_from_str("video-direction", direction(clockwise));
-        }
     }
 
     pub fn push(&self, au: &[u8]) {
@@ -301,13 +283,6 @@ impl Media for Gst {
         decoders()
     }
 
-    fn about(&self) -> crate::media::About {
-        crate::media::About {
-            turns: true,
-            ..Default::default()
-        }
-    }
-
     fn sound(&self) -> Vec<&'static str> {
         sound_formats(plays_opus(), self.cfg.prefer_pcm)
     }
@@ -347,9 +322,6 @@ impl VideoOut for Video {
     }
     fn navigation(&self, tx: std::sync::mpsc::Sender<crate::input::Nav>) {
         Video::navigation(self, tx)
-    }
-    fn turn(&self, clockwise: u32) {
-        Video::turn(self, clockwise)
     }
 }
 
@@ -717,72 +689,6 @@ mod tests {
         let plain = gst::Caps::from_str("video/x-h265, profile=(string)main").unwrap();
         assert_eq!(max_size(&plain, &media), None);
         assert!(!ten_bit(&plain.to_string()));
-    }
-
-    /// A sender's screen turned mid-show (PROTOCOL.md 4, Turning): the picture is turned and fitted again, and it
-    /// goes on: a portrait 120x240 stream turned a quarter comes out landscape, then upright again.
-    /// Needs x264enc and an H.264 decoder; skipped without them.
-    #[test]
-    fn a_turned_picture_is_fitted_again_and_goes_on() {
-        init().unwrap();
-        if gst::ElementFactory::find("x264enc").is_none() || best_decoder("video/x-h264").is_none()
-        {
-            return eprintln!("no x264enc or H.264 decoder: skipped");
-        }
-        let cfg = Config {
-            video_sink: "fakesink".into(),
-            audio_sink: "fakesink".into(),
-            window: Some((400, 400)),
-            audio_buffer_ms: 20,
-            audio_wait_ms: 30,
-            prefer_pcm: false,
-            tap: None,
-        };
-        let v = Video::new(AVC, &cfg).unwrap();
-        let enc = gst::parse::launch(
-            "videotestsrc num-buffers=90 ! video/x-raw,width=120,height=240,framerate=30/1 ! \
-             x264enc tune=zerolatency speed-preset=ultrafast key-int-max=1000 ! \
-             video/x-h264,stream-format=byte-stream,alignment=au,profile=baseline ! appsink name=out sync=false",
-        )
-        .unwrap()
-        .downcast::<gst::Pipeline>()
-        .unwrap();
-        let out = enc
-            .by_name("out")
-            .unwrap()
-            .downcast::<gst_app::AppSink>()
-            .unwrap();
-        enc.set_state(gst::State::Playing).unwrap();
-        let sink_size = || {
-            let caps = v
-                .pipeline
-                .by_name("sink")?
-                .static_pad("sink")?
-                .current_caps()?;
-            gst_video_size(&caps).ok()
-        };
-        let mut seen = Vec::new();
-        let mut n = 0;
-        while let Ok(sample) = out.pull_sample() {
-            match n {
-                30 => v.turn(90),
-                60 => v.turn(0),
-                _ => {}
-            }
-            v.push(&sample.buffer().unwrap().map_readable().unwrap());
-            std::thread::sleep(std::time::Duration::from_millis(10));
-            if let Some(size) = sink_size() {
-                if seen.last() != Some(&size) {
-                    seen.push(size);
-                }
-            }
-            n += 1;
-        }
-        enc.set_state(gst::State::Null).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        assert_eq!(v.error(), None);
-        assert_eq!(seen, vec![(120, 240), (240, 120), (120, 240)]);
-        assert!(v.shown.frames.load(Ordering::Relaxed) > 80);
     }
 
     /// A click on the scaled-down picture reaches the input as a fraction of the stream's own picture: videoscale

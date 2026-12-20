@@ -91,9 +91,6 @@ struct Picture {
     fps: u32,
     /// The portal's path: how it encodes (luch-kms encodes by itself).
     encoding: Encoding,
-    /// The VPU's wlroots capture sends the screen as the panel is and tells the receiver how it stands (`display`):
-    /// the receiver turns the picture itself (its welcome's `turns`).
-    turns: bool,
 }
 
 /// How often a picture goes out on a still screen (ms): at half the rate for a Luch receiver; at the full rate for a
@@ -698,10 +695,7 @@ pub(crate) async fn portal_source_types() -> Option<u32> {
 
 /// Whether a show of `source` ("monitor", "window", "virtual") can be had from a portal that captures `offered`.
 /// The fast mode and niri's own screen do without the portal; a portal that cannot be asked is taken to give all.
-pub(crate) fn portal_gives(
-    source: &str,
-    offered: Option<u32>,
-) -> bool {
+pub(crate) fn portal_gives(source: &str, offered: Option<u32>) -> bool {
     let Some(offered) = offered else {
         return true;
     };
@@ -3756,9 +3750,6 @@ const VPU_KBPS: u32 = 8_000;
 /// The size the VPU's show goes at, and how.
 struct VpuScreen {
     size: Size,
-    /// The receiver turns the picture itself (its welcome's `turns`, and the wlroots capture): the panel's size is
-    /// sent, with how the screen stands (`display`).
-    turns: Option<crate::wlrcopy::Screen>,
     /// The frames in memory, scaled (and boxed) to `size` on the converter: a receiver of a size of its own, or one
     /// that cannot decode the screen's.
     scaled: bool,
@@ -3782,7 +3773,7 @@ fn boxed_on_vpu(size: Size) -> Size {
 }
 
 /// The VPU takes the screen's DMA-BUFs as they are and has no scaler: the picture is the screen's own size (`shared`,
-/// the portal's stream as it stands; the panel's, `wlr`, for a receiver that turns it), whatever the ladder sized it
+/// the portal's stream as it stands, or its one output's mode as it stands), whatever the ladder sized it
 /// for, so that the start says the size the encoder makes. Only a receiver that cannot decode that size gets it
 /// scaled down, in memory (the converter scales). Any other encoder, or no portal stream, keeps `size`.
 fn vpu_screen(
@@ -3791,12 +3782,10 @@ fn vpu_screen(
     shared: Option<Size>,
     welcome: &Value,
     screen: Option<crate::wlrcopy::Screen>,
-    wlr_capture: bool,
     exact: bool,
 ) -> VpuScreen {
     let keep = VpuScreen {
         size,
-        turns: None,
         scaled: false,
     };
     if encoding != Encoding::Gst(crate::hantro::ELEMENT) {
@@ -3810,42 +3799,30 @@ fn vpu_screen(
     // mode exactly, keeps it.
     let Some(shared) = shared else {
         let size = if exact { size } else { boxed_on_vpu(size) };
-        return VpuScreen {
-            size,
-            scaled: true,
-            ..keep
-        };
+        return VpuScreen { size, scaled: true };
     };
     // A picture of the screen's own shape, scaled in memory: in whole macroblocks.
     let in_memory = VpuScreen {
         size: whole_macroblocks(size),
-        turns: None,
         scaled: true,
     };
     if !vpu_dmabuf() {
         return in_memory;
     }
-    // Only the wlroots capture sends the panel as it is; the portal's DMA-BUFs are turned by the encoder.
-    let turns = screen.filter(|_| wlr_capture && welcome["turns"].as_bool() == Some(true));
-    // The screen's pixels (its one output's mode): the DMA-BUFs' size, not the portal's (which a scaled desktop
-    // gives in its own units: 411x822 for a PinePhone Pro's 720x1440 at 1.75).
-    let screen = match (screen, turns) {
-        (_, Some(s)) => Size {
-            width: s.width,
-            height: s.height,
-        },
-        (Some(s), None) => {
+    // The screen's pixels as it stands (its one output's mode, turned by the encoder): the DMA-BUFs' size, not the
+    // portal's (which a scaled desktop gives in its own units: 411x822 for a PinePhone Pro's 720x1440 at 1.75).
+    let screen = match screen {
+        Some(s) => {
             let (width, height) = s.standing();
             Size { width, height }
         }
-        (None, None) => shared,
+        None => shared,
     };
     if !decodes(welcome, screen) {
         return in_memory;
     }
     VpuScreen {
         size: screen,
-        turns,
         scaled: false,
     }
 }
@@ -3871,12 +3848,6 @@ fn decodes(welcome: &Value, size: Size) -> bool {
     };
     let (long, short) = (w.max(h), w.min(h));
     size.width.max(size.height) <= long && size.width.min(size.height) <= short
-}
-
-/// The sender's `display` (PROTOCOL.md 4, Turning): its screen's size as it stands, and its rotation clockwise from
-/// the screen's natural orientation; the receiver turns its picture back by (360 - rotation).
-fn display_msg(width: u32, height: u32, fps: u32, rotation: u32) -> Value {
-    json!({"t": "display", "current": format!("{width}x{height}@{fps}"), "rotation": rotation})
 }
 
 fn soft_size(size: Size, encoding: Encoding, sink: bool, cores: usize) -> Size {
@@ -4251,15 +4222,13 @@ fn fitted((w, h): (i32, i32), (bw, bh): (i32, i32)) -> (i32, i32) {
 /// H.264 on the VPU (luch-hantro-enc, hantro.rs) after BGRx of any size up to the stream's: placed in its middle
 /// with black bars at `pic.size`, at the show's rate, keyframes when asked as x264enc's.
 fn vpu_encoder(pic: Picture) -> String {
-    // A receiver that turns the picture itself gets the panel's picture as it is (wlrcopy keeps rotation as set).
-    let turn = if pic.turns { " rotation=0" } else { "" };
     let pace = if pic.steady {
         format!("! videorate drop-only=true max-rate={} ", pic.fps)
     } else {
         String::new()
     };
     format!(
-        "{pace}! {} name=venc width={} height={} bitrate={}{turn} ! video/x-h264,stream-format=byte-stream,alignment=au ",
+        "{pace}! {} name=venc width={} height={} bitrate={} ! video/x-h264,stream-format=byte-stream,alignment=au ",
         crate::hantro::ELEMENT,
         pic.size.width,
         pic.size.height,
@@ -6728,7 +6697,6 @@ pub async fn run(
                     (encoding == Encoding::Gst(crate::hantro::ELEMENT))
                         .then(crate::wlrcopy::screen)
                         .flatten(),
-                    crate::wlrcopy::usable(),
                     t.sink.is_some(),
                 );
                 if vpu.size != size || vpu.scaled {
@@ -6738,11 +6706,6 @@ pub async fn run(
                         if vpu.scaled {
                             format!(
                                 "{}x{} on the VPU, the screen scaled and boxed in memory",
-                                vpu.size.width, vpu.size.height
-                            )
-                        } else if vpu.turns.is_some() {
-                            format!(
-                                "{}x{} as the panel is, the receiver turns it",
                                 vpu.size.width, vpu.size.height
                             )
                         } else {
@@ -6895,7 +6858,6 @@ pub async fn run(
                         .or(t.cast.as_ref().map(|c| c.fps))
                         .unwrap_or(FPS),
                     encoding,
-                    turns: vpu.turns.is_some(),
                 };
                 luch_proto::crash::set_tag("codec", codec);
                 luch_proto::crash::set_tag(
@@ -6928,11 +6890,6 @@ pub async fn run(
                 .await;
                 let refused = match captured {
                     Ok((p, need_head, in_memory)) => {
-                        // How the screen stands, for a receiver that turns the picture itself; again on each turn.
-                        if let Some(screen) = vpu.turns {
-                            let (w, h) = screen.standing();
-                            let _ = cmd.send(Cmd::Send(display_msg(w, h, pic.fps, screen.rotation()))).await;
-                        }
                         let kms = if t.kms {
                             match spawn_kms(
                                 video.clone(),
@@ -7892,17 +7849,11 @@ pub async fn run(
                     {
                         let s = a.structure().unwrap();
                         let get = |k: &str| s.get::<i32>(k).unwrap_or(0).max(0) as u32;
-                        let (rotation, w, h) = (get("rotation"), get("width"), get("height"));
-                        if pic.turns {
-                            eprintln!("[luchd] {}: the screen turned: {w}x{h}, rotation {rotation}, told the receiver", t.name);
-                            let _ = cmd.send(Cmd::Send(display_msg(w, h, pic.fps, rotation))).await;
-                        } else {
-                            eprintln!(
-                                "[luchd] {}: the screen turned: {w}x{h}, rotation {rotation}; the receiver does not turn \
-                                 pictures, the picture goes on as the show started",
-                                t.name
-                            );
-                        }
+                        let (turn, w, h) = (get("turn"), get("width"), get("height"));
+                        eprintln!(
+                            "[luchd] {}: the screen turned: {w}x{h}, turn {turn}; the picture goes on as the show started",
+                            t.name
+                        );
                     }
                     Some(gst::MessageView::Eos(_)) | None => break Ok("capture ended"),
                     _ => {}
@@ -8232,7 +8183,6 @@ mod tests {
             steady: false,
             fps: 30,
             encoding: Encoding::Gst("x264enc"),
-            turns: false,
         };
         let k = black_keyframe(pic).unwrap();
         assert!(
@@ -8304,11 +8254,14 @@ mod tests {
         assert!(portal_gives("fast", wlroots));
         let gnome = Some(1 | 2 | 4);
         assert!(portal_gives("window", gnome) && portal_gives("virtual", gnome));
-        assert!(portal_gives("window", None), "a portal that cannot be asked");
+        assert!(
+            portal_gives("window", None),
+            "a portal that cannot be asked"
+        );
     }
 
     #[test]
-    fn the_vpu_sends_the_screen_at_its_own_size_turned_by_whoever_can() {
+    fn the_vpu_sends_the_screen_at_its_own_size_as_it_stands() {
         let s = |width, height| Size { width, height };
         let vpu = Encoding::Gst(crate::hantro::ELEMENT);
         // a PinePhone Pro on its side: the portal's stream stands 1440x720, the panel is 720x1440
@@ -8318,76 +8271,62 @@ mod tests {
             turn: 90,
         };
         let shared = Some(s(1440, 720));
-        let turning = json!({"max": "1920x1080", "turns": true});
         let plain = json!({"max": "1920x1080"});
-        // the ladder's box (540x1080, 1080x540) is not what the encoder makes: the screen's own size is
-        let v = vpu_screen(s(1080, 540), vpu, shared, &plain, Some(panel), true, false);
-        assert_eq!((v.size, v.turns, v.scaled), (s(1440, 720), None, false));
-        // a scaled desktop's portal says its own units: the wlroots capture's pixels are the panel's
+        // the ladder's box (540x1080, 1080x540) is not what the encoder makes: the screen's own size as it stands is
+        let v = vpu_screen(s(1080, 540), vpu, shared, &plain, Some(panel), false);
+        assert_eq!((v.size, v.scaled), (s(1440, 720), false));
+        // a scaled desktop's portal says its own units: the output's pixels are the panel's
         let v = vpu_screen(
             s(1080, 540),
             vpu,
             Some(s(823, 411)),
             &plain,
             Some(panel),
-            true,
             false,
         );
         assert_eq!(v.size, s(1440, 720));
-        // a receiver that turns it gets the panel as it is, and how it stands
-        let v = vpu_screen(s(1080, 540), vpu, shared, &turning, Some(panel), true, false);
-        assert_eq!(
-            (v.size, v.turns, v.scaled),
-            (s(720, 1440), Some(panel), false)
-        );
-        assert_eq!((panel.standing(), panel.rotation()), ((1440, 720), 270));
-        // without the wlroots capture the portal's DMA-BUFs are turned by the encoder, as the screen stands
+        // upright, the panel as it is
+        let upright = crate::wlrcopy::Screen { turn: 0, ..panel };
         let v = vpu_screen(
-            s(1080, 540),
+            s(540, 1080),
             vpu,
-            Some(s(823, 411)),
-            &turning,
-            Some(panel),
-            false,
+            Some(s(720, 1440)),
+            &plain,
+            Some(upright),
             false,
         );
-        assert_eq!((v.size, v.turns), (s(1440, 720), None));
-        // and with no output to ask, the portal's size
-        let v = vpu_screen(s(1080, 540), vpu, shared, &turning, None, false, false);
-        assert_eq!((v.size, v.turns), (s(1440, 720), None));
+        assert_eq!((v.size, v.scaled), (s(720, 1440), false));
+        // with no output to ask, the portal's size
+        let v = vpu_screen(s(1080, 540), vpu, shared, &plain, None, false);
+        assert_eq!(v.size, s(1440, 720));
         // a receiver that cannot decode the screen's size: scaled in memory, at the ladder's size
-        let small = json!({"max": "1280x720", "turns": true});
-        let v = vpu_screen(s(1080, 540), vpu, shared, &small, Some(panel), true, false);
-        assert_eq!((v.size, v.turns, v.scaled), (s(1072, 528), None, true));
-        // other encoders, and no portal stream, keep the ladder's size
+        let small = json!({"max": "1280x720"});
+        let v = vpu_screen(s(1080, 540), vpu, shared, &small, Some(panel), false);
+        assert_eq!((v.size, v.scaled), (s(1072, 528), true));
+        // other encoders keep the ladder's size
         let v = vpu_screen(
             s(1080, 540),
             Encoding::Va,
             shared,
-            &turning,
+            &plain,
             Some(panel),
-            true,
             false,
         );
         assert_eq!((v.size, v.scaled), (s(1080, 540), false));
         // a receiver told a size of its own (Cast, AirPlay, DLNA: no shape of the screen's) gets it boxed in memory,
         // never the panel's portrait DMA-BUFs, and at 720p, which the memory path keeps up with at 60
-        let v = vpu_screen(s(1920, 1080), vpu, None, &turning, Some(panel), true, false);
-        assert_eq!((v.size, v.turns, v.scaled), (s(1280, 720), None, true));
+        let v = vpu_screen(s(1920, 1080), vpu, None, &plain, Some(panel), false);
+        assert_eq!((v.size, v.scaled), (s(1280, 720), true));
         // a Miracast sink, promised its mode, keeps it
-        let v = vpu_screen(s(1920, 1080), vpu, None, &turning, Some(panel), true, true);
+        let v = vpu_screen(s(1920, 1080), vpu, None, &plain, Some(panel), true);
         assert_eq!((v.size, v.scaled), (s(1920, 1080), true));
         assert_eq!(boxed_on_vpu(s(1280, 720)), s(1280, 720));
         assert!(decodes(&json!({"max": "1920x1080"}), s(1080, 1920)));
         assert!(decodes(&Value::Null, s(4000, 4000)));
         assert_eq!(
-            display_msg(1440, 720, 60, 270),
-            json!({"t": "display", "current": "1440x720@60", "rotation": 270})
+            (panel.standing(), upright.standing()),
+            ((1440, 720), (720, 1440))
         );
-        let upright = crate::wlrcopy::Screen { turn: 0, ..panel };
-        assert_eq!((upright.standing(), upright.rotation()), ((720, 1440), 0));
-        let down = crate::wlrcopy::Screen { turn: 180, ..panel };
-        assert_eq!(down.rotation(), 180);
     }
 
     #[test]
@@ -9150,7 +9089,6 @@ mod tests {
                     steady: false,
                     fps: FPS,
                     encoding: Encoding::Va,
-                    turns: false,
                 },
             )
             .unwrap();
@@ -9356,7 +9294,6 @@ mod tests {
                 steady: false,
                 fps: FPS,
                 encoding,
-                turns: false,
             };
             let desc = format!(
                 "videotestsrc is-live=true pattern=ball ! video/x-raw,width=640,height=480,framerate=30/1 \
@@ -9442,7 +9379,6 @@ mod tests {
                 steady: false,
                 fps: FPS,
                 encoding,
-                turns: false,
             };
             let desc = format!(
                 "videotestsrc is-live=true pattern=ball ! video/x-raw,width=640,height=480,framerate=30/1 \
@@ -10474,7 +10410,6 @@ mod tests {
                 steady: false,
                 fps: FPS,
                 encoding: Encoding::Va,
-                turns: false,
             },
             false,
             Start::started(&Start::new().0).0,
@@ -11155,7 +11090,6 @@ mod tests {
             steady: false,
             fps: FPS,
             encoding: Encoding::Gst(crate::hantro::ELEMENT),
-            turns: false,
         };
         let chain = vpu_encoder(pic);
         assert!(chain.contains("luchhantroh264enc name=venc width=1280 height=720 bitrate=4000"));
@@ -11217,7 +11151,6 @@ mod tests {
             steady: false,
             fps: FPS,
             encoding,
-            turns: false,
         };
         let gpu = kms_options(&pic(AV1, Encoding::Va));
         assert!(gpu.contains("--codec av1"), "{gpu}");
@@ -11247,7 +11180,6 @@ mod tests {
             steady,
             fps,
             encoding: Encoding::Va,
-            turns: false,
         };
         let kms = kms_options(&pic(true, 30));
         assert!(kms.starts_with("--size 1920x1080 --fps 30 "), "{kms}");
@@ -11299,7 +11231,6 @@ mod tests {
                 steady: false,
                 fps: FPS,
                 encoding: Encoding::Va,
-                turns: false,
             },
             false,
             Start::started(&Start::new().0).0,

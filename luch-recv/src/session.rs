@@ -163,8 +163,6 @@ pub struct Session {
     pub audio_port: u16,
     /// The window's input, when there is a picture.
     input: Option<Arc<input::Shared>>,
-    /// How far the picture is turned clockwise, as the sender's last `display` said (NOT_TURNED before one).
-    turn: Arc<AtomicU32>,
     key: Option<[u8; luch_proto::crypt::KEY]>,
     /// Sound and no picture (PROTOCOL.md 4): the counts and the judge.
     watch: Arc<Watch>,
@@ -181,15 +179,6 @@ impl Session {
 
     pub fn alive(&self) -> bool {
         self.alive.load(Ordering::Relaxed)
-    }
-
-    /// The sender's `display` (PROTOCOL.md 4, Turning): its screen's rotation clockwise from its natural orientation,
-    /// which the picture is turned back from, (360 - rotation) clockwise.
-    pub fn display(&self, v: &Value) {
-        if let Some(r) = v["rotation"].as_u64().filter(|r| r % 90 == 0) {
-            self.turn
-                .store(((360 - r % 360) % 360) as u32, Ordering::Relaxed);
-        }
     }
 
     /// The sender's `input` message: its grant, a no, or control taken back.
@@ -316,7 +305,6 @@ impl Session {
         );
         let stop = Arc::new(AtomicBool::new(false));
         let alive = Arc::new(AtomicBool::new(true));
-        let turn = Arc::new(AtomicU32::new(NOT_TURNED));
         let seal = |k: &Option<[u8; 16]>| k.as_ref().and_then(|k| Seal::new(k));
         let astats = Arc::new(AudioStats::default());
         let has_video = video.is_some();
@@ -371,18 +359,11 @@ impl Session {
             }
             let (stop, alive, out) = (stop.clone(), alive.clone(), p.out.clone());
             let (peer, s, from, w) = (p.peer, seal(&p.key), shared.clone(), watch.clone());
-            let (turned, sender) = (turn.clone(), p.sender.clone());
             threads.push(
                 std::thread::Builder::new()
                     .name("luch-recv-video".into())
                     .spawn(move || {
-                        let turn = Turn {
-                            to: &turned,
-                            sender: &sender,
-                        };
-                        picture(
-                            vsock, v, peer, s, out, &astats, &w, &from, &stop, &alive, turn,
-                        )
+                        picture(vsock, v, peer, s, out, &astats, &w, &from, &stop, &alive)
                     })
                     .map_err(|e| e.to_string())?,
             );
@@ -395,7 +376,6 @@ impl Session {
             video_port: ports.0,
             audio_port: ports.1,
             input: shared_input,
-            turn,
             key: p.key,
             watch,
             sender: p.sender,
@@ -446,15 +426,6 @@ impl Tick {
     }
 }
 
-/// Not turned by a `display` yet.
-const NOT_TURNED: u32 = u32::MAX;
-
-/// The picture's turn as the control connection last set it, and whose it is (for the log).
-struct Turn<'a> {
-    to: &'a AtomicU32,
-    sender: &'a str,
-}
-
 #[allow(clippy::too_many_arguments)]
 fn picture(
     sock: UdpSocket,
@@ -467,10 +438,8 @@ fn picture(
     input: &input::Shared,
     stop: &AtomicBool,
     alive: &AtomicBool,
-    turn: Turn,
 ) {
     let debug = std::env::var_os("LUCH_RECV_DEBUG").is_some();
-    let mut turned = NOT_TURNED;
     let mut asm = match seal {
         Some(s) => wire::Assembler::sealed(Box::new(move |h: &Header, f: &mut Vec<u8>| {
             s.open(&h.to_bytes(), f)
@@ -483,15 +452,6 @@ fn picture(
     let mut asked_decoder_keyframe = None;
     let mut pushed = 0u64;
     while !stop.load(Ordering::Relaxed) && alive.load(Ordering::Relaxed) {
-        let to = turn.to.load(Ordering::Relaxed);
-        if to != turned && to != NOT_TURNED {
-            eprintln!(
-                "[luch-recv] {}: the sender's screen turned: the picture turned {to}° clockwise",
-                turn.sender
-            );
-            player.turn(to);
-            turned = to;
-        }
         if let Ok((n, from)) = sock.recv_from(&mut buf) {
             // Counted as it reached the socket, from any address (PROTOCOL.md 4, "When sound comes and no picture").
             watch.video(from);
