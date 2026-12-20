@@ -3425,6 +3425,38 @@ fn turned_in_memory(in_memory: bool) -> &'static str {
     }
 }
 
+/// The processor's cores, for soft_size.
+fn cores() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get())
+}
+
+/// The size a picture encoded on the processor goes at: H.264 in software at 1920x1080 keeps a phone's or a small
+/// board's processor busy for 7-10 frames a second (a PinePhone Pro: x264 ultrafast, 170 ms a frame), so it goes at
+/// 720p at most (480p with two cores or fewer), its shape kept; the receiver scales it up. Not for a Miracast sink,
+/// promised its mode's size, nor on the GPU. LUCH_SOFT_HEIGHT overrides the height (0: as it is).
+fn soft_size(size: Size, encoding: Encoding, sink: bool, cores: usize) -> Size {
+    if sink || !matches!(encoding, Encoding::Gst(_) | Encoding::Ffmpeg(_)) {
+        return size;
+    }
+    let most = match std::env::var("LUCH_SOFT_HEIGHT")
+        .ok()
+        .and_then(|h| h.parse::<u32>().ok())
+    {
+        Some(0) => return size,
+        Some(h) => h,
+        None if cores <= 2 => 480,
+        None => 720,
+    };
+    if size.height <= most {
+        return size;
+    }
+    let even = |v: u64| ((v as u32) / 2 * 2).max(2);
+    Size {
+        width: even(size.width as u64 * most as u64 / size.height as u64),
+        height: even(most as u64),
+    }
+}
+
 /// Video from the portal's PipeWire stream or the X server (`video_in`) plus audio, or audio only when luch-kms does
 /// video.
 /// `sound.pcm`: the sound goes as raw 16-bit PCM (limits::PCM, a receiver without Opus), else as Opus.
@@ -3513,10 +3545,14 @@ fn pipeline(
              {encode}! appsink name=v sync=false max-buffers=1 drop=true "
         ),
         Some(VideoIn::PipeWire { fd, node }) => format!(
-            "pipewiresrc {} path={node} do-timestamp=true always-copy=false keepalive-time={keepalive} \
+            "pipewiresrc {} path={node} do-timestamp=true always-copy={} keepalive-time={keepalive} \
                ! {capture_caps} ! queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream \
                {}{encode}! appsink name=v sync=false max-buffers=1 drop=true ",
             fd.map(|f| format!("fd={f}")).unwrap_or_default(),
+            // In memory the portal's buffer is copied and given back at once: held for the keepalive and the
+            // encoder, xdg-desktop-portal-wlr (a few buffers) had none left to fill, and the show went on repeating
+            // one picture (a PinePhone Pro, after a minute). DMA-BUFs go on zero copy.
+            in_memory,
             turned_in_memory(in_memory)
         ),
         // The X server's picture, in memory as it comes (x11.rs). Screen pixels are square whatever size in mm the
@@ -5823,6 +5859,16 @@ pub async fn run(
                 let (codec, encoding) = (rung.codec, ways.encoding(rung));
                 // Each rung at its own codec's size (ladder::Sizes); the receiver is told it with the start.
                 let size = t.sizes.as_ref().map_or(size, |s| shaped(s.of(rung)));
+                let size = {
+                    let soft = soft_size(size, encoding, t.sink.is_some(), cores());
+                    if soft != size {
+                        eprintln!(
+                            "[luchd] {}: {}x{} on the processor, not {}x{}",
+                            t.name, soft.width, soft.height, size.width, size.height
+                        );
+                    }
+                    soft
+                };
                 let kbps = kbps_of(size);
                 // A rung of the same codec taking over mid-show goes on in the session as it is: no new start.
                 same_start = same.is_some();
@@ -7236,6 +7282,26 @@ mod tests {
         let s = last.expect("pictures");
         let b = s.buffer().unwrap().map_readable().unwrap();
         b[y * 160 + x]
+    }
+
+    #[test]
+    fn a_picture_encoded_on_the_processor_goes_at_720p_its_shape_kept() {
+        let s = |width, height| Size { width, height };
+        let x264 = Encoding::Gst("x264enc");
+        assert_eq!(soft_size(s(1920, 1080), x264, false, 6), s(1280, 720));
+        // the old-way AirPlay box and a phone's own portrait shape alike
+        assert_eq!(
+            soft_size(s(540, 1080), Encoding::Ffmpeg("libx264"), false, 6),
+            s(360, 720)
+        );
+        assert_eq!(soft_size(s(1920, 1080), x264, false, 2), s(852, 480));
+        assert_eq!(soft_size(s(1280, 720), x264, false, 6), s(1280, 720));
+        // a Miracast sink keeps its mode; the GPU encodes the full size
+        assert_eq!(soft_size(s(1920, 1080), x264, true, 6), s(1920, 1080));
+        assert_eq!(
+            soft_size(s(1920, 1080), Encoding::Va, false, 6),
+            s(1920, 1080)
+        );
     }
 
     #[test]
