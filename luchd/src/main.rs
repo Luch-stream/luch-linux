@@ -3351,6 +3351,20 @@ impl Luch {
             .map_err(|e| fdo::Error::Failed(format!("cannot serve files: {e}")))?;
         let mut msg =
             cast::build(&items, &o, srv, d.address, me).map_err(fdo::Error::InvalidArgs)?;
+        if msg["t"] == "open_app" && msg["app"] == "youtube" {
+            let _starting = self
+                .tvs
+                .youtube
+                .begin(d.address)
+                .map_err(fdo::Error::Failed)?;
+            let previous = self.tvs.with(row, Clone::clone).await;
+            let (session, states) = tv::youtube::play(d.address, &msg, o.paused, previous)
+                .await
+                .map_err(fdo::Error::Failed)?;
+            srv.end_conv(d.address);
+            self.follow_tv(row, &d, session, states, conn).await;
+            return Ok("media".into());
+        }
         // A local file the TV cannot play as it is goes converted, planned from what such a TV plays (PROTOCOL.md
         // 4b, "Cast, AirPlay and DLNA TVs").
         let mut converted = false;
