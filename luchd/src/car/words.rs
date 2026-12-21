@@ -3,7 +3,7 @@
 fn lang() -> &'static str {
     let l = ["LC_ALL", "LC_MESSAGES", "LANG"]
         .iter()
-        .find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
+        .find_map(|k| crate::update::lang_var(k))
         .unwrap_or_default();
     match l.get(..2) {
         Some("ru") => "ru",

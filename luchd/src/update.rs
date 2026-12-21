@@ -167,19 +167,28 @@ pub fn kind() -> Kind {
     kind_of(&exe, m.as_deref(), Path::new("/"))
 }
 
+/// One of the environment's language variables (LC_ALL, LC_MESSAGES, LANG, LANGUAGE), when set. luchd's own tests
+/// speak English whatever desktop runs them: LANG=en_US.UTF-8 and nothing else. A test of another language asks for
+/// it by name (`moving::words_in("ru", …)`, `message_locale_from`).
+pub(crate) fn lang_var(k: &str) -> Option<String> {
+    if cfg!(test) {
+        return (k == "LANG").then(|| "en_US.UTF-8".to_string());
+    }
+    std::env::var(k).ok().filter(|v| !v.is_empty())
+}
+
 /// The desktop's language, as the environment names it ("uk_UA.UTF-8"); empty without one.
 pub fn locale() -> String {
     ["LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE"]
         .iter()
-        .filter_map(|k| std::env::var(k).ok())
-        .find(|v| !v.is_empty())
+        .find_map(|k| lang_var(k))
         .unwrap_or_default()
 }
 
 /// The language of messages as gettext picks it: LANGUAGE (the desktop's choice of language, which may differ from
 /// its formats) unless the locale is plain C, else the locale.
 pub fn message_locale() -> String {
-    message_locale_from(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
+    message_locale_from(lang_var)
 }
 
 fn message_locale_from(var: impl Fn(&str) -> Option<String>) -> String {
