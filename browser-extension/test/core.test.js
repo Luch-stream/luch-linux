@@ -4,6 +4,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const c = require("../core.js");
+const { words } = require("./words.js");
 
 test("links are told apart by extension and Content-Type", () => {
   assert.equal(c.kindOf("https://cdn.example/v/master.m3u8?t=1"), "hls");
@@ -211,10 +212,10 @@ test("the browser's words for a Luch app that is missing, too old or not running
   assert.equal(c.hostProblem("Luch.app is not running"), "stopped");
   assert.equal(c.hostProblem("bad_link"), null);
   assert.equal(c.hostProblem("receiver not found"), null);
-  const ru = c.hostText("missing", "ru-RU");
+  const ru = c.hostText("missing", words("ru-RU"));
   assert.match(ru.title, /Установите/);
-  assert.match(c.hostText("old", "en-US").title, /Update/);
-  assert.match(c.hostText("stopped").line, /^Open the Luch app: /);
+  assert.match(c.hostText("old", words("en-US")).title, /Update/);
+  assert.match(c.hostText("stopped", words()).line, /^Open the Luch app: /);
   assert.deepEqual(c.downloadsFor("mac"), ["mac", "win", "linux"]);
   assert.deepEqual(c.downloadsFor("cros"), ["win", "mac", "linux"]);
   for (const os of c.downloadsFor("")) assert.match(c.DOWNLOADS[os], /^https:\/\/github\.com\/Luch-stream\//);
@@ -237,31 +238,31 @@ test("a TV's levels: the host's text, filled in as each answer comes", () => {
 
 test("a TV that did not open its player is said in words, and its late start clears it", () => {
   const waiting = { t: "media_state", state: "waiting", reason: "screen_not_shown" };
-  assert.equal(c.screenNote(waiting, 0, "ru-RU"),
+  assert.equal(c.screenNote(waiting, 0, words("ru-RU")),
     "ТВ не открыл плеер. Откройте Луч на ТВ: показ откроется сам (ждёт минуту). Чтобы открывалось без этого: на ТВ Луч → Настройки → «Открывать показ самому».");
-  assert.equal(c.screenNote(waiting, 0, "en-US"),
+  assert.equal(c.screenNote(waiting, 0, words("en-US")),
     "The TV did not open the player. Open Luch on the TV and the show opens (it waits a minute). To have it open by itself: Luch's settings on the TV, \"Open shows by itself\".");
-  assert.equal(c.screenNote({ state: "stopped", reason: "screen_not_shown" }, 30000, "ru"), "Никто не открыл показ на ТВ");
-  assert.equal(c.screenNote({ state: "stopped", reason: "screen_not_shown" }, 30000, "en"), "Nobody opened the show on the TV");
+  assert.equal(c.screenNote({ state: "stopped", reason: "screen_not_shown" }, 30000, words("ru")), "Никто не открыл показ на ТВ");
+  assert.equal(c.screenNote({ state: "stopped", reason: "screen_not_shown" }, 30000, words("en")), "Nobody opened the show on the TV");
   // The late media_ready brings the TV's own states: nothing to say any more.
-  assert.equal(c.screenNote({ state: "loading" }, 12000, "ru"), null);
-  assert.equal(c.screenNote({ state: "playing", pos: 1 }, 12000, "en"), null);
+  assert.equal(c.screenNote({ state: "loading" }, 12000, words("ru")), null);
+  assert.equal(c.screenNote({ state: "playing", pos: 1 }, 12000, words("en")), null);
 });
 
 test("an older TV that says nothing for 10 s after the cast is asked to be opened", () => {
-  assert.equal(c.screenNote(null, 9000, "ru"), null);
-  assert.equal(c.screenNote(null, 10000, "ru"), "ТВ не открыл плеер: откройте Луч на ТВ");
-  assert.equal(c.screenNote({}, 10000, "en"), "The TV did not open the player: open Luch on the TV");
+  assert.equal(c.screenNote(null, 9000, words("ru")), null);
+  assert.equal(c.screenNote(null, 10000, words("ru")), "ТВ не открыл плеер: откройте Луч на ТВ");
+  assert.equal(c.screenNote({}, 10000, words("en")), "The TV did not open the player: open Luch on the TV");
   assert.equal(c.SCREEN_WAIT_MS, 10000);
 });
 
 test("a host that still fails the cast on screen_not_shown is said in words too, with no promise", () => {
   // That host has dropped the show: nothing opens by itself, the person sends it again.
-  assert.equal(c.screenNote(null, 0, "en", "screen_not_shown"),
+  assert.equal(c.screenNote(null, 0, words("en"), "screen_not_shown"),
     "The TV did not open the player: open Luch on the TV and send the video again");
-  assert.equal(c.screenNote(null, 0, "ru", "screen_not_shown"),
+  assert.equal(c.screenNote(null, 0, words("ru"), "screen_not_shown"),
     "ТВ не открыл плеер: откройте Луч на ТВ и отправьте видео снова");
-  assert.equal(c.screenNote(null, 0, "en", "media_failed: 404"), null);
+  assert.equal(c.screenNote(null, 0, words("en"), "media_failed: 404"), null);
 });
 
 test("a cast of the same video (the next episode in the same player) is a new cast: the 10 s check runs again", () => {
@@ -270,7 +271,7 @@ test("a cast of the same video (the next episode in the same player) is a new ca
   assert.equal(c.castAnswered(cast, v, 500, 2), "rearm");
   assert.equal(cast.state, null, "the last episode's state is not taken for the TV's answer");
   assert.equal(cast.at, 500);
-  assert.equal(c.screenNote(cast.state, c.SCREEN_WAIT_MS, "en"), "The TV did not open the player: open Luch on the TV");
+  assert.equal(c.screenNote(cast.state, c.SCREEN_WAIT_MS, words("en")), "The TV did not open the player: open Luch on the TV");
   assert.equal(c.castAnswered(cast, {}, 600, 550), "start", "another video starts its own cast");
   assert.equal(c.castAnswered(null, v, 600, 550), "start");
 });
@@ -286,7 +287,7 @@ test("a state told under the re-cast's own seq, before its answer reached the pa
     assert.equal(cast.state, state, state.state);
     assert.equal(cast.at, 900);
     assert.equal(cast.seq, 8);
-    if (!state.reason) assert.equal(c.screenNote(cast.state, c.SCREEN_WAIT_MS, "en"), null, "no false 'did not open the player'");
+    if (!state.reason) assert.equal(c.screenNote(cast.state, c.SCREEN_WAIT_MS, words("en")), null, "no false 'did not open the player'");
   }
 });
 
@@ -405,35 +406,27 @@ test("a greyed Move to entry says why in the popup's language; a reason it has n
   const ru = { "cannot show this screen": "не может показать этот экран" };
   assert.equal(c.moveTargets(move, ru)[0].label, "Kitchen TV — не может показать этот экран");
   assert.equal(c.moveTargets(move)[0].label, "Kitchen TV — cannot show this screen");
+  // The popup's own: from _locales, English keeping luchd's words.
+  assert.equal(c.moveTargets(move, c.moveReasons(words("uk")))[0].label, "Kitchen TV — не може показати цей екран");
+  assert.equal(c.moveTargets(move, c.moveReasons(words("en")))[0].label, "Kitchen TV — cannot show this screen");
 });
 
-test("the words are in Russian, Ukrainian or English, by the browser's language", () => {
+test("the words are in the browser's language when _locales has it, else English", () => {
   assert.equal(c.langOf("uk-UA"), "uk");
   assert.equal(c.langOf("UK"), "uk");
   assert.equal(c.langOf("ru"), "ru");
-  assert.equal(c.langOf("de-DE"), "en");
+  assert.equal(c.langOf("de-DE"), "de");
+  assert.equal(c.langOf("pt_BR"), "pt");
   assert.equal(c.langOf(undefined), "en");
-  assert.match(c.hostText("missing", "uk-UA").title, /Встановіть/);
-  assert.equal(c.screenNote(null, 10000, "uk"), "ТБ не відкрив плеєр: відкрийте Luch на ТБ");
-  assert.match(c.noSourceText("pieces", "uk"), /частин/);
+  assert.equal(c.langOf("../x"), "en", "never a path");
+  assert.deepEqual(words("de-DE"), words("en"), "a language with no folder is English");
+  assert.match(c.hostText("missing", words("uk-UA")).title, /Встановіть/);
+  assert.equal(c.screenNote(null, 10000, words("uk")), "ТБ не відкрив плеєр: відкрийте Luch на ТБ");
+  assert.match(c.noSourceText("pieces", words("uk")), /частин/);
   // Every reason, trouble and screen note is there in each language.
   for (const lang of ["ru", "uk"]) {
-    for (const why of ["not_started", "pieces", "hidden"]) assert.notEqual(c.noSourceText(why, lang), c.noSourceText(why, "en"), `${lang} ${why}`);
-    for (const p of ["missing", "old", "stopped"]) assert.notEqual(c.hostText(p, lang).title, c.hostText(p, "en").title, `${lang} ${p}`);
-    for (const os of ["win", "mac"]) assert.ok(c.hostText("missing", lang).download[os], `${lang} ${os}`);
+    for (const why of ["not_started", "pieces", "hidden"]) assert.notEqual(c.noSourceText(why, words(lang)), c.noSourceText(why, words("en")), `${lang} ${why}`);
+    for (const p of ["missing", "old", "stopped"]) assert.notEqual(c.hostText(p, words(lang)).title, c.hostText(p, words("en")).title, `${lang} ${p}`);
+    for (const os of ["win", "mac"]) assert.ok(c.hostText("missing", words(lang)).download[os], `${lang} ${os}`);
   }
-});
-
-test("the popup's and the page's word tables have the same words in every language", () => {
-  const fs = require("node:fs");
-  const path = require("node:path");
-  for (const file of ["popup.js", "content.js"]) {
-    const src = fs.readFileSync(path.join(__dirname, "..", file), "utf8");
-    const body = src.match(/const T = (\{\n[\s\S]*?\n *\})\[LuchCore\.langOf\(navigator\.language\)\];/);
-    const t = new Function(`return ${body[1]};`)();
-    assert.deepEqual(Object.keys(t).sort(), ["en", "ru", "uk"], file);
-    for (const lang of ["ru", "uk"]) assert.deepEqual(Object.keys(t[lang]).sort(), Object.keys(t.en).sort(), `${file} ${lang}`);
-  }
-  // Every folder of _locales names the extension and says what it does.
-  assert.deepEqual(fs.readdirSync(path.join(__dirname, "..", "_locales")).sort(), ["en", "ru", "uk"]);
 });

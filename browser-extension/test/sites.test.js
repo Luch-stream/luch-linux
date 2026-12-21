@@ -5,6 +5,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const c = require("../core.js");
+const { words } = require("./words.js");
 
 const blob = (host) => ({ currentSrc: `blob:https://${host}/4f0c`, src: `blob:https://${host}/4f0c`, sources: [] });
 
@@ -215,6 +216,6 @@ test("why nothing can be cast: not started, pieces without a playlist (Bilibili)
   assert.equal(c.whyNoSource(blobVideo, 0, 0), "not_started");
   assert.equal(c.whyNoSource({ currentSrc: "", src: "", sources: [] }, 3, 0), "not_started");
   assert.equal(c.whyNoSource(blobVideo, 2, 5), "hidden");
-  assert.match(c.noSourceText("pieces", "ru-RU"), /кусков/);
-  assert.match(c.noSourceText("not_started", "en-GB"), /start it on the page/);
+  assert.match(c.noSourceText("pieces", words("ru-RU")), /кусков/);
+  assert.match(c.noSourceText("not_started", words("en-GB")), /start it on the page/);
 });

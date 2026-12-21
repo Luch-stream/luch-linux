@@ -300,32 +300,57 @@
     return "hidden";
   }
 
-  /** The language of the words: Russian or Ukrainian when `lang` is (a locale such as "uk-UA"), else English. */
+  // ---- the words (_locales/<lang>/messages.json, Chrome's and Firefox's own format) ----
+  //
+  // The extension picks the language itself, by navigator.language, not by the browser's chrome.i18n (Firefox's
+  // navigator.language is the first of the person's web page languages, which may not be its interface's): so it
+  // reads the chosen language's messages.json itself. A language is a folder of _locales; a word it lacks is English.
+
+  /** The language for `lang` (a locale such as "uk-UA"): its two- or three-letter code, else English. */
   function langOf(lang) {
-    const l = String(lang || "").slice(0, 2).toLowerCase();
-    return l === "ru" || l === "uk" ? l : "en";
+    const l = String(lang || "").split(/[-_]/)[0].toLowerCase();
+    return /^[a-z]{2,3}$/.test(l) ? l : "en";
   }
 
-  const NO_SOURCE = {
-    en: {
-      not_started: "The video has not loaded yet (or an ad plays first): start it on the page, then send it again",
-      pieces: "This player builds its video from pieces with no playlist the TV could use: it cannot be sent",
-      hidden: "no link to this video (it may be protected)",
-    },
-    ru: {
-      not_started: "Видео ещё не загрузилось (или идёт реклама): запустите его на странице и нажмите снова",
-      pieces: "Этот плеер собирает видео из кусков без плейлиста, который мог бы открыть ТВ: показать его нельзя",
-      hidden: "Ссылки на это видео нет (возможно, оно защищено)",
-    },
-    uk: {
-      not_started: "Відео ще не завантажилося (або спершу йде реклама): запустіть його на сторінці й натисніть знову",
-      pieces: "Цей плеєр складає відео з частин без плейлиста, який міг би відкрити телевізор: показати його не вийде",
-      hidden: "Посилання на це відео немає (можливо, воно захищене)",
-    },
-  };
+  /** {key: text} from English's messages.json and `own`'s (another language's, or {}): English where it says none. */
+  function wordsFrom(en, own) {
+    // A messages.json's "$$" is one "$" (Chrome's escaping, kept so the files stay valid for chrome.i18n).
+    const text = (m) => String(m.message).replace(/\$\$/g, "$");
+    const out = {};
+    for (const k of Object.keys(en)) out[k] = text(own && own[k] && typeof own[k].message === "string" ? own[k] : en[k]);
+    return out;
+  }
 
-  function noSourceText(why, lang) {
-    return NO_SOURCE[langOf(lang)][why];
+  /**
+   * The words in `lang`: `read(path)`, the extension's file at path (such as "_locales/ru/messages.json") as JSON, or
+   * failing; a language with no folder is English.
+   */
+  async function words(lang, read) {
+    const l = langOf(lang);
+    const en = await read("_locales/en/messages.json");
+    const own = l === "en" ? {} : await Promise.resolve().then(() => read(`_locales/${l}/messages.json`)).catch(() => ({}));
+    return wordsFrom(en, own);
+  }
+
+  /** The words whose keys start with `prefix`, under the rest of the key ("popup_wait" is `wait` for "popup_"). */
+  function section(w, prefix) {
+    const out = {};
+    for (const k of Object.keys(w)) if (k.startsWith(prefix)) out[k.slice(prefix.length)] = w[k];
+    return out;
+  }
+
+  /** luchd's reasons for a greyed "Move to" entry (in English, PROTOCOL.md 4p), in the words' language. */
+  function moveReasons(w) {
+    return {
+      "does not play videos": w.popup_reason_plays_no_video,
+      "cannot show this screen": w.popup_reason_cannot_show_screen,
+      "cannot play this sound": w.popup_reason_cannot_play_sound,
+    };
+  }
+
+  /** Why there is nothing to cast (whyNoSource), in the words `w`. */
+  function noSourceText(why, w) {
+    return w["no_source_" + why];
   }
 
   /**
@@ -541,44 +566,15 @@
     return null;
   }
 
-  const HOST_TEXT = {
-    en: {
-      missing: ["Install the Luch app", "To show videos on a TV, this browser needs the free Luch app on this computer.",
-        "Already installed? Open Luch once, then restart the browser."],
-      old: ["Update the Luch app", "The Luch app on this computer is older than this extension.",
-        "Install the new one, open it once, then restart the browser."],
-      stopped: ["Open the Luch app", "Luch is installed, but it is not running.", "Open Luch, then press Try again."],
-      download: { win: "Download Luch for Windows", mac: "Download Luch for Mac", linux: "Get Luch for Linux" },
-      others: "Other systems:", retry: "Try again", toolbar: "the Luch button in the toolbar shows what to do",
-    },
-    ru: {
-      missing: ["Установите программу Луч", "Чтобы показывать видео на ТВ, браузеру нужна бесплатная программа Луч на этом компьютере.",
-        "Уже установлена? Откройте Луч один раз и перезапустите браузер."],
-      old: ["Обновите программу Луч", "Программа Луч на этом компьютере старее этого расширения.",
-        "Установите новую, откройте её один раз и перезапустите браузер."],
-      stopped: ["Откройте программу Луч", "Луч установлен, но не запущен.", "Откройте Луч и нажмите «Повторить»."],
-      download: { win: "Скачать Луч для Windows", mac: "Скачать Луч для Mac", linux: "Луч для Linux" },
-      others: "Другие системы:", retry: "Повторить", toolbar: "кнопка Луча на панели браузера подскажет, что делать",
-    },
-    uk: {
-      missing: ["Встановіть програму Luch", "Щоб показувати відео на ТБ, браузеру потрібна безкоштовна програма Luch на цьому комп’ютері.",
-        "Уже встановлена? Відкрийте Luch один раз і перезапустіть браузер."],
-      old: ["Оновіть програму Luch", "Програма Luch на цьому комп’ютері старіша за це розширення.",
-        "Встановіть нову, відкрийте її один раз і перезапустіть браузер."],
-      stopped: ["Відкрийте програму Luch", "Luch встановлено, але не запущено.", "Відкрийте Luch і натисніть «Повторити»."],
-      download: { win: "Завантажити Luch для Windows", mac: "Завантажити Luch для Mac", linux: "Luch для Linux" },
-      others: "Інші системи:", retry: "Повторити", toolbar: "кнопка Luch на панелі браузера підкаже, що робити",
-    },
-  };
-
   /**
    * The words for a hostProblem: {title, text, more, download: {os: label}, others, retry, line} (`line`: one
-   * sentence for a note over the page). In `lang`.
+   * sentence for a note over the page). In the words `w`.
    */
-  function hostText(problem, lang) {
-    const t = HOST_TEXT[langOf(lang)];
-    const [title, text, more] = t[problem] || t.missing;
-    return { title, text, more, download: t.download, others: t.others, retry: t.retry, line: `${title}: ${t.toolbar}` };
+  function hostText(problem, w) {
+    const p = ["missing", "old", "stopped"].includes(problem) ? problem : "missing";
+    const [title, text, more] = ["title", "text", "more"].map((k) => w[`host_${p}_${k}`]);
+    const download = { win: w.host_download_win, mac: w.host_download_mac, linux: w.host_download_linux };
+    return { title, text, more, download, others: w.host_others, retry: w.host_retry, line: `${title}: ${w.host_toolbar}` };
   }
 
   /** The systems to offer the app for: this one first (when it is one of them), then the others. */
@@ -610,34 +606,14 @@
 
   /** How long after the cast an older receiver, which never says screen_not_shown, has to show any state. */
   const SCREEN_WAIT_MS = 10000;
-  const SCREEN_TEXT = {
-    en: {
-      waiting: "The TV did not open the player. Open Luch on the TV and the show opens (it waits a minute). To have it open by itself: Luch's settings on the TV, \"Open shows by itself\".",
-      nobody: "Nobody opened the show on the TV",
-      silent: "The TV did not open the player: open Luch on the TV",
-      dropped: "The TV did not open the player: open Luch on the TV and send the video again",
-    },
-    ru: {
-      waiting: "ТВ не открыл плеер. Откройте Луч на ТВ: показ откроется сам (ждёт минуту). Чтобы открывалось без этого: на ТВ Луч → Настройки → «Открывать показ самому».",
-      nobody: "Никто не открыл показ на ТВ",
-      silent: "ТВ не открыл плеер: откройте Луч на ТВ",
-      dropped: "ТВ не открыл плеер: откройте Луч на ТВ и отправьте видео снова",
-    },
-    uk: {
-      waiting: "ТБ не відкрив плеєр. Відкрийте Luch на ТБ: показ відкриється сам (чекає хвилину). Щоб відкривалося без цього: на ТБ Luch → Налаштування → «Відкривати показ самому».",
-      nobody: "Ніхто не відкрив показ на ТБ",
-      silent: "ТБ не відкрив плеєр: відкрийте Luch на ТБ",
-      dropped: "ТБ не відкрив плеєр: відкрийте Luch на ТБ і надішліть відео знову",
-    },
-  };
-
   /**
    * What to tell the person about the TV's screen, or null: the host's `state` for the cast (null or {} while the TV
    * has said nothing), `waitedMs` since the cast was answered, and `error`, a cast the host failed (an older host
-   * fails it on screen_not_shown). The waiting state's text stays until the TV's own states come (its late start).
+   * fails it on screen_not_shown); in the words `w`. The waiting state's text stays until the TV's own states come
+   * (its late start).
    */
-  function screenNote(state, waitedMs, lang, error) {
-    const t = SCREEN_TEXT[langOf(lang)];
+  function screenNote(state, waitedMs, w, error) {
+    const t = section(w, "screen_");
     // That host has given the show up: nothing will open by itself.
     if (error !== undefined) return /screen_not_shown/.test(error || "") ? t.dropped : null;
     if (state && state.reason === "screen_not_shown") return state.state === "stopped" ? t.nobody : t.waiting;
@@ -704,7 +680,7 @@
     return { id, path: { 16: `icons/${id}-${ink}-16.png`, 32: `icons/${id}-${ink}-32.png` } };
   }
 
-  const api = { trayIcon, langOf, levelsText, withLevels, moveTargets, whyNoSource, noSourceText, playsDash, youtubeLink, isSegment, mediaElements, chooseVideo, qualityOf, variantLinks, sourcesOf, isSubtitle, kindOf, mimeOf, isPrivateHost, chooseVia, pickSource, castOptions, rememberRate, rateFor, retryVia, refusal, clock,
+  const api = { trayIcon, langOf, words, wordsFrom, section, moveReasons, levelsText, withLevels, moveTargets, whyNoSource, noSourceText, playsDash, youtubeLink, isSegment, mediaElements, chooseVideo, qualityOf, variantLinks, sourcesOf, isSubtitle, kindOf, mimeOf, isPrivateHost, chooseVia, pickSource, castOptions, rememberRate, rateFor, retryVia, refusal, clock,
     positionNow, passedBack, toBase64, pump, hostProblem, hostText, downloadsFor, screenNote, castAnswered, inFlightState, SCREEN_WAIT_MS, CHUNK, WINDOW, MIME, DOWNLOADS };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.LuchCore = api;

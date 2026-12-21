@@ -170,9 +170,18 @@ so it opens a gateway on the loopback (`127.0.0.1`, a random port and a secret p
 cast's `through`; the app's relay asks the gateway instead of the origin and rewrites HLS playlists and DASH manifests
 as it does for any relayed link, so their pieces come through the browser too.
 
+## Languages
+
+Every word the extension shows is in `_locales/<lang>/messages.json`, one file per language, in the format Chrome and
+Firefox use for the name and description. The extension picks the language by `navigator.language` (Firefox's is the
+first of the person's web page languages, not always its interface's) and reads that file itself (`core.js`
+`words()`), so it is not `chrome.i18n`'s choice; a word a language lacks, or a language with no folder, is English.
+The popup reads the file itself; a page's script asks the background for its words (`{op:"words"}`). To add a
+language, add its folder with every key of `en/messages.json` (`test/locales.test.js` checks the keys match).
+
 ## Tests
 
-`node --test browser-extension/test/*.test.js` checks the decisions (`core.js`) and the two manifests;
+`node --test browser-extension/test/*.test.js` checks the decisions (`core.js`), the two manifests and that every language has the same words;
 `test/sites.test.js` holds the player structures met on real sites (which frame loaded what, shadow roots, segment
 names), as small made-up fixtures.
 `browser-extension/test/host_e2e.py <receiver id>` runs the native host the way a browser does, against a running

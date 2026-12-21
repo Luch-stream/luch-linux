@@ -8,6 +8,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 const core = require("../core.js");
+const { words } = require("./words.js");
 
 /** An element that takes whatever content.js does to it; `on` keeps its handlers, `kids` what was put in it. */
 function element(tag = "div") {
@@ -53,7 +54,8 @@ async function page(receiver, youtube = false, castReply) {
     runtime: {
       sendMessage(msg, reply) {
         sent.push(JSON.parse(JSON.stringify(msg)));
-        const answer = msg.op === "active" ? { ok: true, receiver, youtube, seq: 1, state: { state: "playing", pos: 10, dur: 100 } }
+        const answer = msg.op === "words" ? { ok: true, words: words(msg.lang) }
+          : msg.op === "active" ? { ok: true, receiver, youtube, seq: 1, state: { state: "playing", pos: 10, dur: 100 } }
           : msg.op === "cast" && castReply ? castReply : { ok: true };
         setImmediate(() => reply(answer));
       },

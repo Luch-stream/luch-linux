@@ -7,6 +7,27 @@ if (typeof importScripts === "function" && typeof LuchCore === "undefined") impo
 const B = typeof browser !== "undefined" ? browser : chrome;
 const HOST = "dev.luch.host";
 
+// ---- the words: _locales/<lang>/messages.json in the language the extension picks (core.js words()) ----------
+
+/** Each language's words, as asked: the background's own, and a page's (its navigator.language) for its errors. */
+const wordsByLang = new Map();
+function wordsFor(lang) {
+  const l = LuchCore.langOf(lang);
+  if (!wordsByLang.has(l)) {
+    const read = (file) => fetch(B.runtime.getURL(file)).then((r) => {
+      if (!r.ok) throw new Error(`${file}: ${r.status}`);
+      return r.json();
+    });
+    const w = LuchCore.words(l, read);
+    wordsByLang.set(l, w);
+    w.catch(() => wordsByLang.get(l) === w && wordsByLang.delete(l)); // asked again next time
+  }
+  return wordsByLang.get(l);
+}
+/** The background's own words once read (a host that will not start is told in them), null before. */
+let W = null;
+const wordsReady = wordsFor(navigator.language).then((w) => (W = w), () => null);
+
 // ---- media links seen per tab (a blob: player's real source) ----------------------------------------------
 
 const seen = new Map(); // tabId -> [{url, kind, type, frameId}], oldest first, at most 40
@@ -188,7 +209,8 @@ function connect() {
 function hostHint(why) {
   const problem = LuchCore.hostProblem(why);
   if (!problem) return new Error(why);
-  const e = new Error(LuchCore.hostText(problem, navigator.language).line);
+  // Before the words are read (they are, before any message is answered) the popup still says it in its own.
+  const e = new Error(W ? LuchCore.hostText(problem, W).line : why);
   e.problem = problem;
   e.why = why;
   return e;
@@ -543,7 +565,7 @@ async function castFromTab(tabId, frameId, frameUrl, req) {
   const src = LuchCore.pickSource(req.video, links, frameId, dash);
   if (!src) {
     const why = LuchCore.whyNoSource(req.video, (seen.get(tabId) || []).length, pieces.get(tabId) || 0);
-    throw new Error(LuchCore.noSourceText(why, req.page && req.page.lang));
+    throw new Error(LuchCore.noSourceText(why, await wordsFor(req.page && req.page.lang)));
   }
   const { relay, relaySites = {}, trusted = [], rates = {} } =
     await B.storage.local.get(["relay", "relaySites", "trusted", "rates"]);
@@ -583,11 +605,7 @@ async function castFromTab(tabId, frameId, frameUrl, req) {
     }
     // An older Luch receiver plays HLS and files only; a DASH-only site (VK Video, ok.ru, Dzen) is said as such.
     if (src.kind === "dash" && dash !== true && /media_failed|no source/i.test(e.message)) {
-      throw new Error({
-        en: "This site streams in DASH, which Luch on this TV does not play: update it",
-        ru: "Сайт отдаёт видео в DASH, а Луч на этом ТВ его не играет: обновите Луч на ТВ",
-        uk: "Сайт віддає відео в DASH, а Luch на цьому ТБ його не відтворює: оновіть його",
-      }[LuchCore.langOf(req.page && req.page.lang)]);
+      throw new Error((await wordsFor(req.page && req.page.lang)).dash_old_tv);
     }
     throw e;
   }
@@ -963,7 +981,12 @@ function moved(from, to, c = casts.get(from)) {
 B.runtime.onMessage.addListener((msg, sender, reply) => {
   const tabId = sender.tab ? sender.tab.id : msg.tabId;
   const run = async () => {
+    // Read once, before the first answer; then no wait at all (an op runs at once, as before the words were files).
+    if (!W) await wordsReady;
     switch (msg.op) {
+      case "words":
+        // A page's words (content.js), in its language: it cannot read the extension's files itself.
+        return { words: await wordsFor(msg.lang) };
       case "receivers":
         return Object.assign({ list: await receivers() }, await B.storage.local.get(["receiver", "trusted"]));
       case "levels":

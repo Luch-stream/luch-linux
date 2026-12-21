@@ -4,5 +4,182 @@
   },
   "appDesc": {
     "message": "Видео с любой страницы — на ТВ с Лучом: играет там в полном качестве, управление со страницы или с пульта ТВ."
+  },
+  "popup_wait": {
+    "message": "Ищу приёмники…"
+  },
+  "popup_none": {
+    "message": "Приёмников Луча не найдено"
+  },
+  "popup_cast": {
+    "message": "Показать видео этой страницы"
+  },
+  "popup_auto": {
+    "message": "Ссылки: ТВ сам, если сможет, иначе через браузер"
+  },
+  "popup_browser": {
+    "message": "Ссылки: всегда через браузер"
+  },
+  "popup_always": {
+    "message": "Ссылки: всегда через этот компьютер"
+  },
+  "popup_never": {
+    "message": "Ссылки: всегда ТВ сам"
+  },
+  "popup_site": {
+    "message": "На этом сайте: как для всех"
+  },
+  "popup_trust": {
+    "message": "мой ТВ: можно передавать вход на сайты (cookies)"
+  },
+  "popup_access": {
+    "message": "Луч не видит видео на сайтах: ему не дали к ним доступ."
+  },
+  "popup_allow": {
+    "message": "Дать Лучу доступ ко всем сайтам"
+  },
+  "popup_move_to": {
+    "message": "Перенести на:"
+  },
+  "popup_moving": {
+    "message": "Переношу…"
+  },
+  "popup_reason_plays_no_video": {
+    "message": "не играет видео"
+  },
+  "popup_reason_cannot_show_screen": {
+    "message": "не может показать этот экран"
+  },
+  "popup_reason_cannot_play_sound": {
+    "message": "не может играть этот звук"
+  },
+  "page_cast": {
+    "message": "На ТВ"
+  },
+  "page_waiting": {
+    "message": "Ждём ТВ…"
+  },
+  "page_on": {
+    "message": "Играет на"
+  },
+  "page_stop": {
+    "message": "Остановить"
+  },
+  "page_speed": {
+    "message": "Скорость"
+  },
+  "page_sound": {
+    "message": "Звук"
+  },
+  "page_subs": {
+    "message": "Субтитры"
+  },
+  "page_off": {
+    "message": "Выкл."
+  },
+  "page_choose": {
+    "message": "Куда показать?"
+  },
+  "page_relay": {
+    "message": "Не вышло и через браузер — идёт через сеть этого компьютера"
+  },
+  "page_browser": {
+    "message": "ТВ не смог открыть ссылку сам — идёт через браузер"
+  },
+  "page_loading": {
+    "message": "Загрузка…"
+  },
+  "page_paused": {
+    "message": "Пауза"
+  },
+  "page_ended": {
+    "message": "Закончилось"
+  },
+  "page_quality": {
+    "message": "Качество"
+  },
+  "page_best": {
+    "message": "лучшее для ТВ"
+  },
+  "page_failed": {
+    "message": "ТВ не смог это воспроизвести"
+  },
+  "page_app": {
+    "message": "Открыто в приложении YouTube на"
+  },
+  "page_no_receivers": {
+    "message": "Не найдено ни одного приёмника Луча"
+  },
+  "page_no_video": {
+    "message": "На странице нет видео"
+  },
+  "no_source_not_started": {
+    "message": "Видео ещё не загрузилось (или идёт реклама): запустите его на странице и нажмите снова"
+  },
+  "no_source_pieces": {
+    "message": "Этот плеер собирает видео из кусков без плейлиста, который мог бы открыть ТВ: показать его нельзя"
+  },
+  "no_source_hidden": {
+    "message": "Ссылки на это видео нет (возможно, оно защищено)"
+  },
+  "host_missing_title": {
+    "message": "Установите программу Луч"
+  },
+  "host_missing_text": {
+    "message": "Чтобы показывать видео на ТВ, браузеру нужна бесплатная программа Луч на этом компьютере."
+  },
+  "host_missing_more": {
+    "message": "Уже установлена? Откройте Луч один раз и перезапустите браузер."
+  },
+  "host_old_title": {
+    "message": "Обновите программу Луч"
+  },
+  "host_old_text": {
+    "message": "Программа Луч на этом компьютере старее этого расширения."
+  },
+  "host_old_more": {
+    "message": "Установите новую, откройте её один раз и перезапустите браузер."
+  },
+  "host_stopped_title": {
+    "message": "Откройте программу Луч"
+  },
+  "host_stopped_text": {
+    "message": "Луч установлен, но не запущен."
+  },
+  "host_stopped_more": {
+    "message": "Откройте Луч и нажмите «Повторить»."
+  },
+  "host_download_win": {
+    "message": "Скачать Луч для Windows"
+  },
+  "host_download_mac": {
+    "message": "Скачать Луч для Mac"
+  },
+  "host_download_linux": {
+    "message": "Луч для Linux"
+  },
+  "host_others": {
+    "message": "Другие системы:"
+  },
+  "host_retry": {
+    "message": "Повторить"
+  },
+  "host_toolbar": {
+    "message": "кнопка Луча на панели браузера подскажет, что делать"
+  },
+  "screen_waiting": {
+    "message": "ТВ не открыл плеер. Откройте Луч на ТВ: показ откроется сам (ждёт минуту). Чтобы открывалось без этого: на ТВ Луч → Настройки → «Открывать показ самому»."
+  },
+  "screen_nobody": {
+    "message": "Никто не открыл показ на ТВ"
+  },
+  "screen_silent": {
+    "message": "ТВ не открыл плеер: откройте Луч на ТВ"
+  },
+  "screen_dropped": {
+    "message": "ТВ не открыл плеер: откройте Луч на ТВ и отправьте видео снова"
+  },
+  "dash_old_tv": {
+    "message": "Сайт отдаёт видео в DASH, а Луч на этом ТВ его не играет: обновите Луч на ТВ"
   }
 }

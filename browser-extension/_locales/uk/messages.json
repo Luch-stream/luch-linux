@@ -4,5 +4,182 @@
   },
   "appDesc": {
     "message": "Відео з будь-якої сторінки — на ТБ з Luch: відтворюється там у повній якості, керування зі сторінки чи з пульта ТБ."
+  },
+  "popup_wait": {
+    "message": "Шукаю приймачі…"
+  },
+  "popup_none": {
+    "message": "Приймачів Luch не знайдено"
+  },
+  "popup_cast": {
+    "message": "Показати відео цієї сторінки"
+  },
+  "popup_auto": {
+    "message": "Посилання: ТБ сам, якщо зможе, інакше через браузер"
+  },
+  "popup_browser": {
+    "message": "Посилання: завжди через браузер"
+  },
+  "popup_always": {
+    "message": "Посилання: завжди через цей комп’ютер"
+  },
+  "popup_never": {
+    "message": "Посилання: завжди ТБ сам"
+  },
+  "popup_site": {
+    "message": "На цьому сайті: як для всіх"
+  },
+  "popup_trust": {
+    "message": "мій ТБ: можна передавати вхід на сайти (cookies)"
+  },
+  "popup_access": {
+    "message": "Luch не бачить відео на сайтах: йому не дали доступу до них."
+  },
+  "popup_allow": {
+    "message": "Дозволити Luch на всіх сайтах"
+  },
+  "popup_move_to": {
+    "message": "Перенести на:"
+  },
+  "popup_moving": {
+    "message": "Переношу…"
+  },
+  "popup_reason_plays_no_video": {
+    "message": "не відтворює відео"
+  },
+  "popup_reason_cannot_show_screen": {
+    "message": "не може показати цей екран"
+  },
+  "popup_reason_cannot_play_sound": {
+    "message": "не може відтворити цей звук"
+  },
+  "page_cast": {
+    "message": "На ТБ"
+  },
+  "page_waiting": {
+    "message": "Чекаємо на ТБ…"
+  },
+  "page_on": {
+    "message": "Відтворюється на"
+  },
+  "page_stop": {
+    "message": "Зупинити"
+  },
+  "page_speed": {
+    "message": "Швидкість"
+  },
+  "page_sound": {
+    "message": "Звук"
+  },
+  "page_subs": {
+    "message": "Субтитри"
+  },
+  "page_off": {
+    "message": "Вимк."
+  },
+  "page_choose": {
+    "message": "Куди показати?"
+  },
+  "page_relay": {
+    "message": "Не вийшло й через браузер — іде через мережу цього комп’ютера"
+  },
+  "page_browser": {
+    "message": "ТБ не зміг відкрити посилання сам — іде через браузер"
+  },
+  "page_loading": {
+    "message": "Завантаження…"
+  },
+  "page_paused": {
+    "message": "Пауза"
+  },
+  "page_ended": {
+    "message": "Закінчилося"
+  },
+  "page_quality": {
+    "message": "Якість"
+  },
+  "page_best": {
+    "message": "найкраща для ТБ"
+  },
+  "page_failed": {
+    "message": "ТБ не зміг це відтворити"
+  },
+  "page_app": {
+    "message": "Відкрито в застосунку YouTube на"
+  },
+  "page_no_receivers": {
+    "message": "Не знайдено жодного приймача Luch"
+  },
+  "page_no_video": {
+    "message": "На сторінці немає відео"
+  },
+  "no_source_not_started": {
+    "message": "Відео ще не завантажилося (або спершу йде реклама): запустіть його на сторінці й натисніть знову"
+  },
+  "no_source_pieces": {
+    "message": "Цей плеєр складає відео з частин без плейлиста, який міг би відкрити телевізор: показати його не вийде"
+  },
+  "no_source_hidden": {
+    "message": "Посилання на це відео немає (можливо, воно захищене)"
+  },
+  "host_missing_title": {
+    "message": "Встановіть програму Luch"
+  },
+  "host_missing_text": {
+    "message": "Щоб показувати відео на ТБ, браузеру потрібна безкоштовна програма Luch на цьому комп’ютері."
+  },
+  "host_missing_more": {
+    "message": "Уже встановлена? Відкрийте Luch один раз і перезапустіть браузер."
+  },
+  "host_old_title": {
+    "message": "Оновіть програму Luch"
+  },
+  "host_old_text": {
+    "message": "Програма Luch на цьому комп’ютері старіша за це розширення."
+  },
+  "host_old_more": {
+    "message": "Встановіть нову, відкрийте її один раз і перезапустіть браузер."
+  },
+  "host_stopped_title": {
+    "message": "Відкрийте програму Luch"
+  },
+  "host_stopped_text": {
+    "message": "Luch встановлено, але не запущено."
+  },
+  "host_stopped_more": {
+    "message": "Відкрийте Luch і натисніть «Повторити»."
+  },
+  "host_download_win": {
+    "message": "Завантажити Luch для Windows"
+  },
+  "host_download_mac": {
+    "message": "Завантажити Luch для Mac"
+  },
+  "host_download_linux": {
+    "message": "Luch для Linux"
+  },
+  "host_others": {
+    "message": "Інші системи:"
+  },
+  "host_retry": {
+    "message": "Повторити"
+  },
+  "host_toolbar": {
+    "message": "кнопка Luch на панелі браузера підкаже, що робити"
+  },
+  "screen_waiting": {
+    "message": "ТБ не відкрив плеєр. Відкрийте Luch на ТБ: показ відкриється сам (чекає хвилину). Щоб відкривалося без цього: на ТБ Luch → Налаштування → «Відкривати показ самому»."
+  },
+  "screen_nobody": {
+    "message": "Ніхто не відкрив показ на ТБ"
+  },
+  "screen_silent": {
+    "message": "ТБ не відкрив плеєр: відкрийте Luch на ТБ"
+  },
+  "screen_dropped": {
+    "message": "ТБ не відкрив плеєр: відкрийте Luch на ТБ і надішліть відео знову"
+  },
+  "dash_old_tv": {
+    "message": "Сайт віддає відео в DASH, а Luch на цьому ТБ його не відтворює: оновіть його"
   }
 }

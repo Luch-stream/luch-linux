@@ -6,5 +6,210 @@
   "appDesc": {
     "message": "Show a video from any web page on your TV with Luch: it plays there in full quality, run from the page or the TV's remote.",
     "description": "At most 132 characters (the Chrome Web Store's limit)."
+  },
+  "popup_wait": {
+    "message": "Looking for receivers…",
+    "description": "The toolbar popup (popup.js): while it looks for the TVs."
+  },
+  "popup_none": {
+    "message": "No Luch receivers found"
+  },
+  "popup_cast": {
+    "message": "Send this page's video"
+  },
+  "popup_auto": {
+    "message": "Links: the TV itself when it can, else through the browser",
+    "description": "The popup's choice of how links travel. The words before the first ': ' are cut off where the choice is for one site (\"site.com: <the rest>\")."
+  },
+  "popup_browser": {
+    "message": "Links: always through the browser",
+    "description": "As popup_auto."
+  },
+  "popup_always": {
+    "message": "Links: always through this computer",
+    "description": "As popup_auto."
+  },
+  "popup_never": {
+    "message": "Links: always the TV itself",
+    "description": "As popup_auto."
+  },
+  "popup_site": {
+    "message": "On this site: as everywhere"
+  },
+  "popup_trust": {
+    "message": "my TV: it may get my site logins (cookies)",
+    "description": "A tick box under each TV in the popup."
+  },
+  "popup_access": {
+    "message": "Luch cannot see the videos on web pages: it has no access to the sites."
+  },
+  "popup_allow": {
+    "message": "Allow Luch on all sites"
+  },
+  "popup_move_to": {
+    "message": "Move to:",
+    "description": "Before the buttons with the other TVs the show may move to."
+  },
+  "popup_moving": {
+    "message": "Moving…"
+  },
+  "popup_reason_plays_no_video": {
+    "message": "does not play videos",
+    "description": "Why a TV is greyed in \"Move to\", luchd's reason \"does not play videos\" (put after \"TV name — \"). In English it stays luchd's own words."
+  },
+  "popup_reason_cannot_show_screen": {
+    "message": "cannot show this screen",
+    "description": "As popup_reason_plays_no_video, for \"cannot show this screen\"."
+  },
+  "popup_reason_cannot_play_sound": {
+    "message": "cannot play this sound",
+    "description": "As popup_reason_plays_no_video, for \"cannot play this sound\"."
+  },
+  "page_cast": {
+    "message": "To TV",
+    "description": "The button over a video on a web page (content.js)."
+  },
+  "page_waiting": {
+    "message": "Waiting for TV…"
+  },
+  "page_on": {
+    "message": "Playing on",
+    "description": "The panel's title, followed by the TV's name."
+  },
+  "page_stop": {
+    "message": "Stop"
+  },
+  "page_speed": {
+    "message": "Speed",
+    "description": "Followed by the speed, \"Speed 1.5×\"."
+  },
+  "page_sound": {
+    "message": "Sound",
+    "description": "Followed by \": \" and a sound track's name."
+  },
+  "page_subs": {
+    "message": "Subtitles",
+    "description": "Followed by \": \" and a subtitle's name."
+  },
+  "page_off": {
+    "message": "Off"
+  },
+  "page_choose": {
+    "message": "Show it where?"
+  },
+  "page_relay": {
+    "message": "Not through the browser either: it goes through this computer's own network"
+  },
+  "page_browser": {
+    "message": "The TV could not open the link itself: it goes through the browser"
+  },
+  "page_loading": {
+    "message": "Loading…"
+  },
+  "page_paused": {
+    "message": "Paused"
+  },
+  "page_ended": {
+    "message": "Ended"
+  },
+  "page_quality": {
+    "message": "Quality",
+    "description": "Followed by \": \" and page_best or the height, \"720p\"."
+  },
+  "page_best": {
+    "message": "best for the TV"
+  },
+  "page_failed": {
+    "message": "The TV could not play it",
+    "description": "Followed by the TV's reason in brackets, when it gave one."
+  },
+  "page_app": {
+    "message": "Opened in the YouTube app on",
+    "description": "Followed by the TV's name."
+  },
+  "page_no_receivers": {
+    "message": "No Luch receiver found"
+  },
+  "page_no_video": {
+    "message": "No video on this page"
+  },
+  "no_source_not_started": {
+    "message": "The video has not loaded yet (or an ad plays first): start it on the page, then send it again",
+    "description": "Why there is nothing to send for a video (core.js whyNoSource)."
+  },
+  "no_source_pieces": {
+    "message": "This player builds its video from pieces with no playlist the TV could use: it cannot be sent"
+  },
+  "no_source_hidden": {
+    "message": "no link to this video (it may be protected)"
+  },
+  "host_missing_title": {
+    "message": "Install the Luch app",
+    "description": "The popup and the page, when the Luch app is not installed: a title, a text, a hint (more)."
+  },
+  "host_missing_text": {
+    "message": "To show videos on a TV, this browser needs the free Luch app on this computer."
+  },
+  "host_missing_more": {
+    "message": "Already installed? Open Luch once, then restart the browser."
+  },
+  "host_old_title": {
+    "message": "Update the Luch app",
+    "description": "As host_missing_title, the Luch app too old."
+  },
+  "host_old_text": {
+    "message": "The Luch app on this computer is older than this extension."
+  },
+  "host_old_more": {
+    "message": "Install the new one, open it once, then restart the browser."
+  },
+  "host_stopped_title": {
+    "message": "Open the Luch app",
+    "description": "As host_missing_title, the app not running."
+  },
+  "host_stopped_text": {
+    "message": "Luch is installed, but it is not running."
+  },
+  "host_stopped_more": {
+    "message": "Open Luch, then press Try again."
+  },
+  "host_download_win": {
+    "message": "Download Luch for Windows",
+    "description": "As host_download_linux."
+  },
+  "host_download_mac": {
+    "message": "Download Luch for Mac",
+    "description": "As host_download_linux."
+  },
+  "host_download_linux": {
+    "message": "Get Luch for Linux",
+    "description": "A link's text. The popup shows only its last word for the other systems."
+  },
+  "host_others": {
+    "message": "Other systems:"
+  },
+  "host_retry": {
+    "message": "Try again"
+  },
+  "host_toolbar": {
+    "message": "the Luch button in the toolbar shows what to do",
+    "description": "After \"<host_*_title>: \", the one line a web page shows."
+  },
+  "screen_waiting": {
+    "message": "The TV did not open the player. Open Luch on the TV and the show opens (it waits a minute). To have it open by itself: Luch's settings on the TV, \"Open shows by itself\".",
+    "description": "The TV took the video but did not open its player (core.js screenNote)."
+  },
+  "screen_nobody": {
+    "message": "Nobody opened the show on the TV"
+  },
+  "screen_silent": {
+    "message": "The TV did not open the player: open Luch on the TV"
+  },
+  "screen_dropped": {
+    "message": "The TV did not open the player: open Luch on the TV and send the video again"
+  },
+  "dash_old_tv": {
+    "message": "This site streams in DASH, which Luch on this TV does not play: update it",
+    "description": "A site that only streams DASH, to a Luch receiver too old to play it."
   }
 }
