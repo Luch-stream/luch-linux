@@ -200,9 +200,10 @@ impl Video {
     }
 
     /// A unit, unless the decoder is behind. The queue is bounded here and not by appsrc's leaky queue: that one
-    /// left out a unit without a word, the next ones decoded on a reference that was not there, and an AV1 decoder
-    /// failed the session ("Failed to decode frame"). A unit left out here leaves out the ones after it until a key
-    /// frame (asked for: `wants_keyframe`); a key frame always goes in.
+    /// threw out its oldest unit without a word, the next ones decoded on a reference that was not there, and an
+    /// AV1 decoder failed the session ("Failed to decode frame"); the first IDR thrown out, H.264 showed nothing.
+    /// A unit left out here leaves out the ones after it until a key frame (asked for: `wants_keyframe`); a key
+    /// frame always goes in.
     pub fn push_frame(&self, au: &[u8], idr: bool) {
         if idr {
             if self.behind.swap(false, Ordering::Relaxed) {
@@ -220,6 +221,7 @@ impl Video {
         self.push(au);
     }
 
+    /// A unit, whatever is queued: nothing is thrown out.
     pub fn push(&self, au: &[u8]) {
         let au = match self.codec {
             // Each SPS told the stream has no reordering (luch_proto::h264): else GStreamer's hardware decoders keep

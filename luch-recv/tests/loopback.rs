@@ -854,7 +854,7 @@ async fn an_av1_picture_is_decoded_and_announced() {
 
 /// A decoder slower than the stream (a busy CI runner, a slow processor): the units it has no room for are left out
 /// until a key frame, which is asked for, and the session goes on. It once failed ("Failed to decode frame",
-/// decoder_failed): appsrc's leaky queue left out one unit without a word and AV1 decoded the next on a reference
+/// decoder_failed): appsrc's leaky queue threw out its oldest unit without a word and AV1 decoded the next on a reference
 /// that was not there.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_decoder_behind_skips_to_a_key_frame_and_goes_on() {
