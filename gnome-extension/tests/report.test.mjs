@@ -4,6 +4,8 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import Reporter from '../luch@toxblh.github.io/report.js';
+import {words} from '../luch@toxblh.github.io/words.js';
+import {translator} from './gettext.mjs';
 
 const T = {reportShow: 'Show the file', reportCopy: 'Copy description', reportIssue: 'Open an issue',
     reportSend: 'Send', reportSending: 'Sending…', reportThanks: 'Thanks!', reportThanksNumber: n => `Number ${n}`,
@@ -151,15 +153,12 @@ test('an OpenReport while a report is being made is logged, not run', async () =
 /** luch-parity spec/report_send.json (copied as report_send_cases.json): the menu's words in each language it has. */
 test('the report’s words are the spec’s in every language', () => {
     const spec = JSON.parse(readFileSync(new URL('./report_send_cases.json', import.meta.url), 'utf8')).strings;
-    const ext = readFileSync(new URL('../luch@toxblh.github.io/extension.js', import.meta.url), 'utf8');
     for (const lang of ['ru', 'uk', 'en']) {
+        const t = words(translator(lang));
         for (const [key, id] of [['reportSend', 'send'], ['reportThanks', 'thanks'], ['reportThanksLater', 'thanks_later'],
-            ['reportCannotSend', 'cannot_send'], ['close', 'close']]) {
-            const want = spec[id][lang];
-            assert.ok(ext.includes(`${key}: '${want}',`) || ext.includes(`${key}: "${want}",`), `${lang} ${key}: ${want}`);
-        }
-        const number = spec.thanks_number[lang].replace('{number}', '${n}');
-        assert.ok(ext.includes(`reportThanksNumber: n => \`${number}\`,`), `${lang} reportThanksNumber`);
+            ['reportCannotSend', 'cannot_send'], ['close', 'close']])
+            assert.equal(t[key], spec[id][lang], `${lang} ${key}`);
+        assert.equal(t.reportThanksNumber(42), spec.thanks_number[lang].replace('{number}', '42'), `${lang} reportThanksNumber`);
     }
 });
 

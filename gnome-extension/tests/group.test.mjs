@@ -4,8 +4,9 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import * as G from '../luch@toxblh.github.io/group.js';
+import {translator} from './gettext.mjs';
 
-const en = G.words('en'), ru = G.words('ru'), uk = G.words('uk');
+const en = G.words(translator('en'), 'en'), ru = G.words(translator('ru'), 'ru'), uk = G.words(translator('uk'), 'uk');
 const tvs = [['a1', 'Living room'], ['b2', 'Kitchen'], ['c3', 'Bedroom']];
 
 test('receivers with Luch and AirPlay devices can play together, other TVs not', () => {

@@ -1,0 +1,346 @@
+# SOME DESCRIPTIVE TITLE.
+# Copyright (C) YEAR THE PACKAGE'S COPYRIGHT HOLDER
+# This file is distributed under the same license as the plasma_applet_toxblh.luch.panel package.
+# FIRST AUTHOR <EMAIL@ADDRESS>, YEAR.
+#
+#, fuzzy
+msgid ""
+msgstr ""
+"Project-Id-Version: plasma_applet_toxblh.luch.panel\n"
+"Report-Msgid-Bugs-To: \n"
+"POT-Creation-Date: 2026-12-21 22:47+0000\n"
+"PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
+"Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
+"Language-Team: LANGUAGE <LL@li.org>\n"
+"Language: \n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "Luch"
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "Showing on %1"
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "Show the screen on a TV or phone"
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "Luch's service is not running on this computer."
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "Updating Luch…"
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "Luch %1 is out"
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "%1 digits"
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "Code from the TV"
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "The TV did not show a code (%1). Try again."
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid ""
+"The TV is connecting another device now (%1). Wait a moment and try again."
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "The TV does not take new connections now (%1). Try again later."
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "The TV did not start connecting (%1). Try again."
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid ""
+"The TV did not confirm the code (%1). Try again: it will show a new code."
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid ""
+"The TV did not confirm itself at the last step (%1). Try again: it will show "
+"a new code."
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid ""
+"The TV no longer recognises this computer (%1). Connect again: it will show "
+"a new code."
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "The code did not fit (%1). The TV shows a new one: type that."
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "The code did not fit. The TV shows a new one: type that."
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "Where to show the screen"
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "Update"
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "A show is already running"
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "Showing to %1. Stop it first, or show to both?"
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "Stop it and start"
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "Show to both"
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "Cancel"
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "Pair with %1"
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid ""
+"The TV asks first: press Allow on its screen. Its code shows up after that."
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid ""
+"This device asks for its AirPlay password. Type it here; later shows need "
+"nothing."
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "The TV takes the code in %1 s. Type it meanwhile."
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid ""
+"The first time, the TV shows a code. Type the code on the TV here; later "
+"shows need nothing."
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid ""
+"The first time, the TV shows a six-digit code. Type it here; later shows "
+"need nothing."
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "Password"
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "Pair"
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "Pairing…"
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "ready"
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "showing now"
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "Show screen"
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "Stop"
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "Pick a screen"
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "One window"
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "Second screen"
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "Luch is not installed"
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "Luch is not running"
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "No receivers found"
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid ""
+"The widget needs Luch on this computer. The install opens in a terminal and "
+"asks for the password once."
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "Open the Luch app on the TV, projector or phone in the same network."
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "Install Luch"
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "Installing…"
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "Start Luch"
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/plain.mjs
+msgid ""
+"Luch’s service is not running on this computer. Start it: systemctl --user "
+"start luchd"
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/plain.mjs
+msgid ""
+"Wi-Fi Direct on this computer isn't ready (its Wi-Fi is reconnecting). Try "
+"again in a moment."
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/plain.mjs
+msgid ""
+"This TV cannot be turned off from here yet. On the TV, open Luch › "
+"Settings › Turn off from a computer."
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/plain.mjs
+msgid "This TV cannot be turned off from here: it needs Android 9 or newer."
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/plain.mjs
+msgid "Wrong code. The TV shows a new one: do it again and type that."
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/plain.mjs
+msgid ""
+"The TV takes no new tries after wrong codes ({step}): try again in {wait}."
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/plain.mjs
+msgid "The code or password did not fit ({step}). Try again."
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/plain.mjs
+msgid "The TV did not show a code ({step}). Try again."
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/plain.mjs
+msgid ""
+"The TV is connecting another device now ({step}). Wait a moment and try "
+"again."
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/plain.mjs
+msgid "The TV does not take new connections now ({step}). Try again later."
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/plain.mjs
+msgid "The TV did not start connecting ({step}). Try again."
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/plain.mjs
+msgid ""
+"The TV did not confirm the code ({step}). Try again: it will show a new code."
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/plain.mjs
+msgid ""
+"The TV did not confirm itself at the last step ({step}). Try again: it will "
+"show a new code."
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/plain.mjs
+msgid ""
+"The TV no longer recognises this computer ({step}). Connect again: it will "
+"show a new code."
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/plain.mjs
+msgid "The code is the 6 digits on the TV."
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/plain.mjs
+msgid "The code was not typed in time. Do it again: the TV shows a new code."
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/plain.mjs
+msgid "The TV said no. Try again and press Allow on the TV."
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/plain.mjs
+msgid "The TV is showing another device. Stop that there, or wait."
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/plain.mjs
+msgid ""
+"This TV is already showing something from this computer. Stop that first."
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/plain.mjs
+msgid ""
+"This TV cannot show the picture the way the others already get it. Stop, "
+"then start again with it ticked too: a way for all is chosen then."
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/plain.mjs
+msgid "Already mirroring to this TV."
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/plain.mjs
+msgid "Luch on the TV is too old for this: update it."
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/plain.mjs
+msgid ""
+"The TV does not answer. Check that it is on and Luch is open on it, then try "
+"again."
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/plain.mjs
+msgctxt "time unit"
+msgid "min"
+msgstr ""
+
+#: packaging/plasmoid/contents/ui/plain.mjs
+msgctxt "time unit"
+msgid "s"
+msgstr ""

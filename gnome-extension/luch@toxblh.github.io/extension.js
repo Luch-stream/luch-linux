@@ -13,7 +13,7 @@ import {CheckBox} from 'resource:///org/gnome/shell/ui/checkBox.js';
 import * as ModalDialog from 'resource:///org/gnome/shell/ui/modalDialog.js';
 import * as MessageTray from 'resource:///org/gnome/shell/ui/messageTray.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
-import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
+import {Extension, gettext, ngettext, pgettext} from 'resource:///org/gnome/shell/extensions/extension.js';
 import {QuickMenuToggle, SystemIndicator} from 'resource:///org/gnome/shell/ui/quickSettings.js';
 import VirtualCursor from './cursor.js';
 import QuietAsker from './quiet.js';
@@ -30,6 +30,7 @@ import * as WaysMenu from './waysMenu.js';
 import * as Rows from './rows.js';
 import * as Miracast from './miracast.js';
 import * as Icons from './icons.js';
+import * as Words from './words.js';
 
 const IFACE = `<node>
   <interface name="dev.luch.Luch1">
@@ -99,343 +100,25 @@ function gicon(id) {
     return GICONS.get(id);
 }
 
-// ponytail: three tables instead of gettext; switch to gettext when the translations leave the code.
+// The words, through gettext (words.js, group.js, update.js, plain.js; the translations in ../po, compiled into
+// locale/): set in enable(), once the extension's translations are bound. The ways to a TV keep their own words, a copy of
+// assets/transports/ways.json shared with Luch's other apps (ways.js), in `LANG`.
 const LANG = Ways.langOf(GLib.get_language_names()); // 'en', 'ru' or 'uk'
-const G = Group.words(LANG); // the words of showing on several TVs (group.js)
-const U = Update.words(LANG); // the words of updating (update.js)
+let TR = null; // {gettext, ngettext, pgettext} of this extension
+let T = null; // the menu's words (words.js)
+let G = null; // the words of showing on several TVs (group.js)
+let U = null; // the words of updating (update.js)
 const W = Ways.words(LANG); // the words of the ways to a TV (ways.js)
-const T = LANG === 'ru' ? {
-    title: 'Луч',
-    header: 'Показ экрана на ТВ',
-    noDaemon: 'Служба Луча не запущена',
-    startDaemon: 'Запустить службу Луча',
-    searching: 'Ищу приёмники…',
-    firstRun: 'Откройте Луч на телевизоре: телевизор появится здесь',
-    fast: 'Показать экран',
-    screenSlow: 'Экран (DLNA): задержка несколько секунд',
-    monitor: 'Показать другой монитор…',
-    window: 'Показать одно окно…',
-    extend: 'Как второй экран',
-    stop: 'Остановить показ',
-    stopOn: name => `Остановить показ на ${name}`,
-    mirroringNow: 'идёт показ',
-    disconnect: 'Отключиться',
-    receivers: n => n === 0 ? 'Приёмников нет' : `Приёмников: ${n}`,
-    more: 'Ещё',
-    web: 'Веб-приёмник: откройте этот адрес в браузере ТВ',
-    webOpen: 'Открыть в браузере этого компьютера',
-    turnOn: 'Включить…',
-    waking: name => `Включаю ${name}…`,
-    audio: 'Только звук (как колонка)',
-    audioLate: n => `Играть звук этого компьютера (отстаёт примерно на ${n} с)`,
-    speakers: 'Колонки',
-    sendFile: 'Показать файл…',
-    moveTo: 'Перенести на',
-    moveReasons: {"does not play videos": "не играет видео", "cannot show this screen": "не может показать этот экран", "cannot play this sound": "не может играть этот звук"},
-    stopCast: 'Убрать файл с экрана ТВ',
-    turnOff: 'Выключить ТВ',
-    chooseFiles: 'Что показать на ТВ',
-    present: 'Показать презентацию…',
-    choosePresentation: 'Презентация для показа (PDF, ODP, PPTX)',
-    quiet: 'Не беспокоить при показе:',
-    quietModes: {ask: 'Спросить при первом показе', on: 'Всегда', off: 'Никогда'},
-    soundFormat: 'Формат звука:',
-    soundFormats: {auto: 'Авто (как просит приёмник)', opus: 'Opus (сжатый)', pcm: 'PCM (без сжатия)'},
-    mirrorMode: 'Повтор экрана на ТВ без Луча:',
-    mirrorModes: {latency: 'Минимальная задержка', balance: 'Баланс', quality: 'Качество'},
-    quietTitle: 'Скрыть уведомления на время показа?',
-    quietBody: 'Их увидят все, кто смотрит на экран. Ответ запомнится до выхода из сеанса.',
-    quietHide: 'Скрыть',
-    quietKeep: 'Оставить',
-    watchDevice: 'Следить за нагревом ТВ',
-    receive: 'Принимать на этом компьютере',
-    receiveFailed: 'Приём на этом компьютере не переключился',
-    failed: name => `${name}: не получилось`,
-    allowOnTv: name => `${name}: нажмите на ТВ «Разрешить»`,
-    codeTitle: name => `Код с экрана ${name}`,
-    codeHint: 'Введите цифры, которые сейчас показывает ТВ. Это нужно только в первый раз.',
-    codeDigits: n => `Цифр: ${n}`,
-    codeFromTv: 'Код с экрана ТВ',
-    codeWait: n => `ТВ примет код через ${n} с`,
-    codeRange: (a, b) => `Нужно от ${a} до ${b} цифр`,
-    codeOnlyDigits: 'Только цифры',
-    passwordTitle: name => `Пароль AirPlay для ${name}`,
-    passwordHint: 'Введите пароль AirPlay, который задал владелец устройства. Это нужно только в первый раз.',
-    password: 'Пароль',
-    passwordWrong: 'Пароль не подошёл.',
-    passwordSaved: name => `Пароль для ${name} сохранён`,
-    pair: 'Подключить',
-    cancel: 'Отмена',
-    paired: name => `${name}: подключено, код больше не понадобится`,
-    findHarder: 'Искать настойчивее (Bluetooth, звук, QR-код)',
-    miracastSearch: 'Искать Miracast-экраны',
-    miracastSearching: 'Ищу Miracast-экраны…',
-    miracastHint: 'Откройте на ТВ «Screen Mirroring» (Miracast, «Дублирование экрана»)',
-    maybeScreens: 'Возможно, экраны (Miracast не ответил)',
-    rungs: {mdns: 'сеть (mDNS)', scan: 'все адреса сети', ble: 'Bluetooth',
-        sound: 'звук ТВ через микрофон — на ТВ выберите «Сказать адрес звуком»', qr: 'QR-код ТВ через камеру',
-        direct: 'ТВ, к которым можно подключиться напрямую', miracast: 'Miracast-ТВ по Wi-Fi Direct'},
-    trying: what => `Ищу: ${what}…`,
-    direct: 'Подключиться напрямую (Wi-Fi Direct)…',
-    directTo: name => `Подключиться к ${name} напрямую (Wi-Fi Direct)…`,
-    directTitle: name => name ? `Подключиться к ${name} напрямую?` : 'Подключиться напрямую к ТВ рядом?',
-    directBody: net => (net ? `Этот компьютер отключится от «${net}» на время показа и потом вернётся.`
-        : 'Wi-Fi этого компьютера подключится к сети ТВ на время показа.') +
-        ' ТВ спросит разрешения на своём экране.',
-    directGo: 'Подключиться',
-    directOff: net => net ? `Отключиться от сети ТВ (вернуться в «${net}»)` : 'Отключиться от сети ТВ',
-    directOn: name => `${name}: подключено напрямую`,
-    directSteps: {looking: 'ищу ТВ рядом по Bluetooth', opening: 'открываю канал Bluetooth',
-        pairing: 'сопряжение', asking: 'разрешите подключение на ТВ', joining: 'подключаюсь к сети ТВ',
-        connecting: 'подключаюсь к ТВ'},
-    directing: (name, step) => `Напрямую${name ? ` к ${name}` : ''}: ${step}…`,
-    mirrorSteps: {switching: 'MICE не ответил, пробую Wi-Fi Direct…', preparing: 'Wi-Fi Direct на компьютере готовится…', looking: 'Ищу ТВ…', asking: 'Спрашиваю ТВ…', allow: 'Ждём «Разрешить» на ТВ',
-        connecting: 'Подключаюсь…', retrying: 'Не вышло, пробую ещё раз…', restoring: 'Связь потеряна, восстанавливаю…'},
-    report: 'Сообщить о проблеме…',
-    reporting: 'Собираю отчёт…',
-    reportWhat: 'Что случилось?',
-    reportHint: 'Например: с HEVC картинка дёргается',
-    reportHide: 'Скрыть адреса и имена',
-    reportTitle: 'Сообщить о проблеме',
-    reportBody: file => `${file} в папке «Загрузки». Ничего не отправлено: перетащите файл в чат или приложите к issue.`,
-    reportShow: 'Показать файл',
-    reportCopy: 'Скопировать описание',
-    reportIssue: 'Открыть issue',
-    reportSend: 'Отправить',
-    reportSending: 'Отправляю отчёт разработчикам…',
-    reportThanks: 'Спасибо за отзыв!',
-    reportThanksNumber: n => `Номер отчёта: ${n}`,
-    reportThanksLater: 'Он отправится сам, как только сервер станет доступен.',
-    reportFilesNotSent: names => `Не ушли: ${names.join(', ')}. Пришлите их, если попросим.`,
-    reportCannotSend: 'Эта сборка не умеет отправлять отчёты. Сохраните файл и пришлите его нам сами.',
-    reportJoin: name => `ТВ «${name}» сообщает о проблеме: опишите её здесь`,
-    reportAttach: 'Приложить файлы…',
-    reportAttached: names => `Приложены: ${names.join(', ')}`,
-    reportPick: 'Файлы к отчёту',
-    reportNotSent: e => `Не отправлено: ${reason(e)}.`,
-    close: 'Закрыть',
-} : LANG === 'uk' ? {
-    title: 'Luch',
-    header: 'Показ екрана на ТБ',
-    noDaemon: 'Служба Luch не запущена',
-    startDaemon: 'Запустити службу Luch',
-    searching: 'Шукаю приймачі…',
-    firstRun: 'Відкрийте Luch на телевізорі: він з’явиться тут',
-    fast: 'Показати екран',
-    screenSlow: 'Екран (DLNA): затримка кілька секунд',
-    monitor: 'Показати інший монітор…',
-    window: 'Показати одне вікно…',
-    extend: 'Як другий екран',
-    stop: 'Зупинити показ',
-    stopOn: name => `Зупинити показ на ${name}`,
-    mirroringNow: 'іде показ',
-    disconnect: 'Відключитися',
-    receivers: n => n === 0 ? 'Приймачів немає' : `Приймачів: ${n}`,
-    more: 'Ще',
-    web: 'Веб-приймач: відкрийте цю адресу в браузері ТБ',
-    webOpen: 'Відкрити в браузері цього комп’ютера',
-    turnOn: 'Увімкнути…',
-    waking: name => `Вмикаю ${name}…`,
-    audio: 'Тільки звук (як колонка)',
-    audioLate: n => `Відтворювати звук цього комп’ютера (відстає приблизно на ${n} с)`,
-    speakers: 'Колонки',
-    sendFile: 'Показати файл…',
-    moveTo: 'Перенести на',
-    moveReasons: {"does not play videos": "не відтворює відео", "cannot show this screen": "не може показати цей екран", "cannot play this sound": "не може відтворити цей звук"},
-    stopCast: 'Прибрати файл з екрана ТБ',
-    turnOff: 'Вимкнути ТБ',
-    chooseFiles: 'Що показати на ТБ',
-    present: 'Показати презентацію…',
-    choosePresentation: 'Презентація для показу (PDF, ODP, PPTX)',
-    quiet: 'Не турбувати під час показу:',
-    quietModes: {ask: 'Запитати під час першого показу', on: 'Завжди', off: 'Ніколи'},
-    soundFormat: 'Формат звуку:',
-    soundFormats: {auto: 'Авто (як просить приймач)', opus: 'Opus (стиснений)', pcm: 'PCM (без стиснення)'},
-    mirrorMode: 'Повтор екрана на ТВ без Луча:',
-    mirrorModes: {latency: 'Мінімальна затримка', balance: 'Баланс', quality: 'Якість'},
-    quietTitle: 'Приховати сповіщення на час показу?',
-    quietBody: 'Їх побачать усі, хто дивиться на екран. Відповідь запам’ятається до виходу з сеансу.',
-    quietHide: 'Приховати',
-    quietKeep: 'Залишити',
-    watchDevice: 'Стежити за нагрівом ТБ',
-    receive: 'Приймати на цьому комп’ютері',
-    receiveFailed: 'Приймання на цьому комп’ютері не перемкнулося',
-    failed: name => `${name}: не вийшло`,
-    allowOnTv: name => `${name}: натисніть на ТБ «Дозволити»`,
-    codeTitle: name => `Код з екрана ${name}`,
-    codeHint: 'Введіть цифри, які зараз показує ТБ. Це потрібно лише першого разу.',
-    codeDigits: n => `Цифр: ${n}`,
-    codeFromTv: 'Код з екрана ТБ',
-    codeWait: n => `ТБ прийме код за ${n} с`,
-    codeRange: (a, b) => `Потрібно від ${a} до ${b} цифр`,
-    codeOnlyDigits: 'Лише цифри',
-    passwordTitle: name => `Пароль AirPlay для ${name}`,
-    passwordHint: 'Введіть пароль AirPlay, який задав власник пристрою. Це потрібно лише першого разу.',
-    password: 'Пароль',
-    passwordWrong: 'Пароль не підійшов.',
-    passwordSaved: name => `Пароль для ${name} збережено`,
-    pair: 'Підключити',
-    cancel: 'Скасувати',
-    paired: name => `${name}: підключено, код більше не знадобиться`,
-    findHarder: 'Шукати наполегливіше (Bluetooth, звук, QR-код)',
-    miracastSearch: 'Шукати Miracast-екрани',
-    miracastSearching: 'Шукаю Miracast-екрани…',
-    miracastHint: 'Відкрийте на ТБ «Screen Mirroring» (Miracast, «Дублювання екрана»)',
-    maybeScreens: 'Можливо, екрани (Miracast не відповів)',
-    rungs: {mdns: 'мережа (mDNS)', scan: 'усі адреси мережі', ble: 'Bluetooth',
-        sound: 'звук ТБ через мікрофон — на ТБ виберіть «Сказати адресу звуком»', qr: 'QR-код ТБ через камеру',
-        direct: 'ТБ, до яких можна підключитися напряму', miracast: 'Miracast-ТБ через Wi-Fi Direct'},
-    trying: what => `Шукаю: ${what}…`,
-    direct: 'Підключитися напряму (Wi-Fi Direct)…',
-    directTo: name => `Підключитися до ${name} напряму (Wi-Fi Direct)…`,
-    directTitle: name => name ? `Підключитися до ${name} напряму?` : 'Підключитися напряму до ТБ поруч?',
-    directBody: net => (net ? `Цей комп’ютер відключиться від «${net}» на час показу й потім повернеться.`
-        : 'Wi-Fi цього комп’ютера підключиться до мережі ТБ на час показу.') +
-        ' ТБ попросить дозволу на своєму екрані.',
-    directGo: 'Підключитися',
-    directOff: net => net ? `Відключитися від мережі ТБ (повернутися до «${net}»)` : 'Відключитися від мережі ТБ',
-    directOn: name => `${name}: підключено напряму`,
-    directSteps: {looking: 'шукаю ТБ поруч через Bluetooth', opening: 'відкриваю канал Bluetooth',
-        pairing: 'сполучення', asking: 'дозвольте підключення на ТБ', joining: 'підключаюся до мережі ТБ',
-        connecting: 'підключаюся до ТБ'},
-    directing: (name, step) => `Напряму${name ? ` до ${name}` : ''}: ${step}…`,
-    mirrorSteps: {switching: 'MICE не відповів, пробую Wi-Fi Direct…', preparing: 'Wi-Fi Direct на комп’ютері готується…', looking: 'Шукаю ТБ…', asking: 'Запитую ТБ…', allow: 'Чекаю на «Дозволити» на ТБ',
-        connecting: 'Підключаюся…', retrying: 'Не вийшло, пробую ще раз…', restoring: 'Зв’язок втрачено, відновлюю…'},
-    report: 'Повідомити про проблему…',
-    reporting: 'Збираю звіт…',
-    reportWhat: 'Що сталося?',
-    reportHint: 'Наприклад: з HEVC картинка смикається',
-    reportHide: 'Приховати адреси й назви',
-    reportTitle: 'Повідомити про проблему',
-    reportBody: file => `${file} у теці «Завантаження». Нічого не надіслано: перетягніть файл у чат або додайте до issue.`,
-    reportShow: 'Показати файл',
-    reportCopy: 'Скопіювати опис',
-    reportIssue: 'Відкрити issue',
-    reportSend: 'Надіслати',
-    reportSending: 'Надсилаю звіт розробникам…',
-    reportThanks: 'Дякуємо за відгук!',
-    reportThanksNumber: n => `Номер звіту: ${n}`,
-    reportThanksLater: 'Він надішлеться сам, щойно сервер стане доступним.',
-    reportFilesNotSent: names => `Не надіслано: ${names.join(', ')}. Надішліть їх, якщо попросимо.`,
-    reportCannotSend: 'Ця збірка не вміє надсилати звіти. Збережіть файл і надішліть його нам самі.',
-    reportJoin: name => `ТБ «${name}» повідомляє про проблему: опишіть її тут`,
-    reportAttach: 'Додати файли…',
-    reportAttached: names => `Додано: ${names.join(', ')}`,
-    reportPick: 'Файли до звіту',
-    reportNotSent: e => `Не надіслано: ${reason(e)}.`,
-    close: 'Закрити',
-} : {
-    title: 'Luch',
-    header: 'Show this screen on a TV',
-    noDaemon: 'Luch\u2019s service is not running',
-    startDaemon: 'Start Luch\u2019s service',
-    searching: 'Searching for receivers…',
-    firstRun: 'Open Luch on the TV: it shows up here',
-    fast: 'Mirror the screen',
-    screenSlow: 'Screen (DLNA): several seconds late',
-    monitor: 'Mirror another monitor…',
-    window: 'Show one window…',
-    extend: 'As a second screen',
-    stop: 'Stop mirroring',
-    stopOn: name => `Stop mirroring to ${name}`,
-    mirroringNow: 'mirroring',
-    disconnect: 'Disconnect',
-    receivers: n => n === 0 ? 'No receivers' : `${n} receiver${n === 1 ? '' : 's'}`,
-    more: 'More',
-    web: 'Web receiver: open this address in the TV\u2019s browser',
-    webOpen: 'Open in this computer\u2019s browser',
-    turnOn: 'Turn on…',
-    waking: name => `Turning on ${name}…`,
-    audio: 'Sound only (as a speaker)',
-    audioLate: n => `Play this computer\u2019s sound (about ${n} s behind)`,
-    speakers: 'Speakers',
-    sendFile: 'Show a file…',
-    moveTo: 'Move to',
-    moveReasons: {},
-    stopCast: 'Stop showing the file',
-    turnOff: 'Turn the TV off',
-    chooseFiles: 'What to show on the TV',
-    present: 'Present…',
-    choosePresentation: 'A presentation to show (PDF, ODP, PPTX)',
-    quiet: 'Do not disturb while presenting:',
-    quietModes: {ask: 'Ask the first time', on: 'Always', off: 'Never'},
-    soundFormat: 'Sound format:',
-    soundFormats: {auto: 'Auto (as the receiver asks)', opus: 'Opus (compressed)', pcm: 'PCM (uncompressed)'},
-    mirrorMode: 'Mirroring to TVs without Luch:',
-    mirrorModes: {latency: 'Least delay', balance: 'Balance', quality: 'Quality'},
-    quietTitle: 'Hide notifications while presenting?',
-    quietBody: 'Everyone looking at the screen would see them. The answer holds until you log out.',
-    quietHide: 'Hide them',
-    quietKeep: 'Keep them',
-    watchDevice: 'Watch the TV\u2019s heat',
-    receive: 'Receive on this computer',
-    receiveFailed: 'Receiving on this computer did not switch',
-    failed: name => `${name}: that did not work`,
-    allowOnTv: name => `${name}: press Allow on the TV`,
-    codeTitle: name => `The code on ${name}`,
-    codeHint: 'Type the digits the TV shows now. This is needed only the first time.',
-    codeDigits: n => `${n} digits`,
-    codeFromTv: 'Code from the TV',
-    codeWait: n => `The TV takes the code in ${n} s`,
-    codeRange: (a, b) => `${a} to ${b} digits`,
-    codeOnlyDigits: 'Digits only',
-    passwordTitle: name => `The AirPlay password of ${name}`,
-    passwordHint: 'Type the AirPlay password its owner set. This is needed only the first time.',
-    password: 'Password',
-    passwordWrong: 'That password did not work.',
-    passwordSaved: name => `The password for ${name} is saved`,
-    pair: 'Connect',
-    cancel: 'Cancel',
-    paired: name => `${name}: connected, no code next time`,
-    findHarder: 'Search harder (Bluetooth, sound, QR code)',
-    miracastSearch: 'Search Miracast screens',
-    miracastSearching: 'Searching for Miracast screens…',
-    miracastHint: 'Open Screen Mirroring (Miracast) on the TV',
-    maybeScreens: 'Maybe screens (no Miracast answer yet)',
-    rungs: {mdns: 'the network (mDNS)', scan: 'every address of the network', ble: 'Bluetooth',
-        sound: 'the TV\u2019s sound through the microphone: on the TV, choose \u201cSay the address by sound\u201d',
-        qr: 'the TV\u2019s QR code through the camera', direct: 'TVs that connect directly',
-        miracast: 'Miracast TVs over Wi-Fi Direct'},
-    trying: what => `Looking: ${what}…`,
-    direct: 'Connect directly (Wi-Fi Direct)…',
-    directTo: name => `Connect directly to ${name} (Wi-Fi Direct)…`,
-    directTitle: name => name ? `Connect directly to ${name}?` : 'Connect directly to a TV nearby?',
-    directBody: net => (net ? `This computer leaves \u201c${net}\u201d while showing, and comes back after.`
-        : 'This computer\u2019s Wi-Fi joins the TV\u2019s network while showing.') +
-        ' The TV asks on its screen first.',
-    directGo: 'Connect',
-    directOff: net => net ? `Leave the TV\u2019s network (back to \u201c${net}\u201d)` : 'Leave the TV\u2019s network',
-    directOn: name => `${name}: connected directly`,
-    directSteps: {looking: 'looking for TVs nearby over Bluetooth', opening: 'opening the Bluetooth channel',
-        pairing: 'pairing', asking: 'allow the connection on the TV', joining: 'joining the TV\u2019s network',
-        connecting: 'connecting to the TV'},
-    directing: (name, step) => `Directly${name ? ` to ${name}` : ''}: ${step}…`,
-    mirrorSteps: {switching: 'MICE didn\u2019t answer, trying Wi-Fi Direct\u2026', preparing: 'Wi-Fi Direct on this computer is getting ready\u2026', looking: 'Looking for the TV\u2026', asking: 'Asking the TV\u2026', allow: 'Waiting for Allow on the TV',
-        connecting: 'Connecting\u2026', retrying: 'Trying again\u2026', restoring: 'The connection was lost: restoring\u2026'},
-    report: 'Report a problem…',
-    reporting: 'Collecting the report…',
-    reportWhat: 'What happened?',
-    reportHint: 'e.g. the picture stutters with HEVC',
-    reportHide: 'Hide addresses and names',
-    reportTitle: 'Report a problem',
-    reportBody: file => `${file} is in Downloads. Nothing was sent: drag it into a chat or attach it to an issue.`,
-    reportShow: 'Show the file',
-    reportCopy: 'Copy description',
-    reportIssue: 'Open an issue',
-    reportSend: 'Send',
-    reportSending: 'Sending the report to the developers…',
-    reportThanks: 'Thanks for the feedback!',
-    reportThanksNumber: n => `Report number: ${n}`,
-    reportThanksLater: 'It will be sent by itself as soon as the server can be reached.',
-    reportFilesNotSent: names => `These did not go: ${names.join(', ')}. Send them if we ask.`,
-    reportCannotSend: "This build can't send reports. Save the file and send it to us yourself.",
-    reportJoin: name => `The TV ${name} is reporting a problem: describe it here`,
-    reportAttach: 'Attach files…',
-    reportAttached: names => `Attached: ${names.join(', ')}`,
-    reportPick: 'Files for the report',
-    reportNotSent: e => `Not sent: ${reason(e)}.`,
-    close: 'Close',
-};
+let SOURCE_WORDS = null;
+
+/** The words in the language gettext picked, for everything above. */
+function setWords(tr) {
+    TR = tr;
+    T = Words.words(tr, reason);
+    G = Group.words(tr, LANG);
+    U = Update.words(tr);
+    SOURCE_WORDS = {fast: T.fast, monitor: T.monitor, window: T.window, virtual: T.extend, audio: T.audio};
+}
 
 /** A D-Bus error's own message, without the "GDBus.Error:...: " prefix. */
 function reason(e) {
@@ -489,7 +172,7 @@ function progressLine(json, t) {
 
 /** A refusal in plain words with what to do (plain.js); nothing when the person cancelled it themselves. */
 function tell(title, e) {
-    const text = plainProblem(reason(e), LANG);
+    const text = plainProblem(reason(e), TR);
     if (text !== null)
         Main.notify(title, text);
 }
@@ -783,7 +466,6 @@ function showFile(path) {
 }
 
 /** The words of each way of showing a TV, as its row's options say them. */
-const SOURCE_WORDS = {fast: T.fast, monitor: T.monitor, window: T.window, virtual: T.extend, audio: T.audio};
 
 /** The icons of the ways of showing, of what can be sent and of the TV's own actions (Adwaita's). */
 const BUTTON_ICONS = {
@@ -1941,6 +1623,8 @@ class LuchIndicator extends SystemIndicator {
 
 export default class LuchExtension extends Extension {
     enable() {
+        this.initTranslations();
+        setWords({gettext, ngettext, pgettext});
         ICONS_DIR = `${this.path}/icons`;
         GICONS.clear();
         ICON = gicon('tray-idle');

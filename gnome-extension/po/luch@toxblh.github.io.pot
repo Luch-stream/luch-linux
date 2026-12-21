@@ -1,0 +1,922 @@
+# SOME DESCRIPTIVE TITLE.
+# Copyright (C) YEAR THE PACKAGE'S COPYRIGHT HOLDER
+# This file is distributed under the same license as the luch package.
+# FIRST AUTHOR <EMAIL@ADDRESS>, YEAR.
+#
+#, fuzzy
+msgid ""
+msgstr ""
+"Project-Id-Version: luch\n"
+"Report-Msgid-Bugs-To: \n"
+"POT-Creation-Date: 2026-12-21 22:44+0000\n"
+"PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
+"Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
+"Language-Team: LANGUAGE <LL@li.org>\n"
+"Language: \n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=INTEGER; plural=EXPRESSION;\n"
+
+#: gnome-extension/luch@toxblh.github.io/group.js
+msgid "Show on several TVs…"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/group.js
+msgid "Show on several TVs"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/group.js
+msgid "What to show"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/group.js
+msgid "Picture and sound everywhere, all in step"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/group.js
+msgid "This screen on all TVs"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/group.js
+msgid "Music in every room"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/group.js
+msgid "Only this computer’s sound, the TVs as speakers"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/group.js
+msgid "Screen here, sound there"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/group.js
+msgid "The picture on one TV at once, its sound on the others, matched to it"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/group.js
+msgid "On which TVs"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/group.js
+msgid "picture"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/group.js
+msgid "sound"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/group.js
+msgid "More options"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/group.js
+msgid "When the TVs lag behind each other:"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/group.js
+msgid "All in step (rooms, a wall of TVs)"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/group.js
+msgid "Picture without delay (work, games)"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/group.js
+msgid "Show"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/group.js
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Cancel"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/group.js
+msgid "Tick two TVs or more"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/group.js
+msgid ""
+"A TV with Luch shows the picture: tick one too, or choose Music in every room"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/group.js
+#, javascript-format
+msgid "Together: %s"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/group.js
+msgid "Matching the TVs to each other…"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/group.js
+#, javascript-format
+msgid "All in step, %s s behind this screen"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/group.js
+msgid "Picture and sound right away"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/group.js
+#, javascript-format
+msgid "Picture right away, sound waits %s ms for it"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/group.js
+msgid "picture and sound"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/group.js
+#, javascript-format
+msgid "Remove %s (%s)"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/group.js
+#, javascript-format
+msgid "Add %s"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/group.js
+msgid "Add to the show on several TVs"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/group.js
+msgid "Remove from the show on several TVs"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/group.js
+msgid "Stop mirroring on all TVs"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/group.js
+msgid "This computer plays in step"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/plain.js
+msgid ""
+"Luch’s service is not running on this computer. Start it: systemctl --user "
+"start luchd"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/plain.js
+msgid ""
+"Wi-Fi Direct on this computer isn't ready (its Wi-Fi is reconnecting). Try "
+"again in a moment."
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/plain.js
+msgid ""
+"This TV cannot be turned off from here yet. On the TV, open Luch › "
+"Settings › Turn off from a computer."
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/plain.js
+msgid "This TV cannot be turned off from here: it needs Android 9 or newer."
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/plain.js
+msgid "Wrong code. The TV shows a new one: do it again and type that."
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/plain.js
+msgid ""
+"The TV takes no new tries after wrong codes ({step}): try again in {wait}."
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/plain.js
+msgid "The code or password did not fit ({step}). Try again."
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/plain.js
+msgid "The TV did not show a code ({step}). Try again."
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/plain.js
+msgid ""
+"The TV is connecting another device now ({step}). Wait a moment and try "
+"again."
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/plain.js
+msgid "The TV does not take new connections now ({step}). Try again later."
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/plain.js
+msgid "The TV did not start connecting ({step}). Try again."
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/plain.js
+msgid ""
+"The TV did not confirm the code ({step}). Try again: it will show a new code."
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/plain.js
+msgid ""
+"The TV did not confirm itself at the last step ({step}). Try again: it will "
+"show a new code."
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/plain.js
+msgid ""
+"The TV no longer recognises this computer ({step}). Connect again: it will "
+"show a new code."
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/plain.js
+msgid "The code is the 6 digits on the TV."
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/plain.js
+msgid "The code was not typed in time. Do it again: the TV shows a new code."
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/plain.js
+msgid "The TV said no. Try again and press Allow on the TV."
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/plain.js
+msgid "The TV is showing another device. Stop that there, or wait."
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/plain.js
+msgid ""
+"This TV is already showing something from this computer. Stop that first."
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/plain.js
+msgid ""
+"This TV cannot show the picture the way the others already get it. Stop, "
+"then start again with it ticked too: a way for all is chosen then."
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/plain.js
+msgid "Already mirroring to this TV."
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/plain.js
+msgid "Luch on the TV is too old for this: update it."
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/plain.js
+msgid ""
+"The TV does not answer. Check that it is on and Luch is open on it, then try "
+"again."
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/plain.js
+msgctxt "time unit"
+msgid "min"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/plain.js
+msgctxt "time unit"
+msgid "s"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/update.js
+#, javascript-format
+msgid "Update to %s"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/update.js
+#, javascript-format
+msgid "Update to %s…"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/update.js
+#, javascript-format
+msgid "Downloading %s… %s%%"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/update.js
+#, javascript-format
+msgid "Installing %s…"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/update.js
+#, javascript-format
+msgid "%s is installed: it starts when the show ends"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/update.js
+msgid "Restarting Luch…"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/update.js
+#, javascript-format
+msgid "Update to %s failed: try again"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/update.js
+msgid "Luch was not updated"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/update.js
+#, javascript-format
+msgid "How to update Luch to %s"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/update.js
+msgid "Allow the fast mode again (asks for the password)"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/update.js
+msgid "Luch was updated: the fast mode needs your password again"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/update.js
+msgid ""
+"The update replaced the fast mode's helper, and its permission to read the "
+"screen must be given again. The other modes work."
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/update.js
+msgid "Allow"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/update.js
+msgid "The fast mode is not allowed: the other modes work"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/update.js
+msgid ""
+"The fast mode's helper was not found. Install Luch again with install.sh "
+"(the line from the site), and it asks for the password itself. The other "
+"modes work."
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/update.js
+msgid "Look for updates"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Luch"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Show this screen on a TV"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Luch’s service is not running"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Start Luch’s service"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Searching for receivers…"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Open Luch on the TV: it shows up here"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Mirror the screen"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Screen (DLNA): several seconds late"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Mirror another monitor…"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Show one window…"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "As a second screen"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Stop mirroring"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+#, javascript-format
+msgid "Stop mirroring to %s"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "mirroring"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Disconnect"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+#, javascript-format
+msgid "%d receiver"
+msgid_plural "%d receivers"
+msgstr[0] ""
+msgstr[1] ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "No receivers"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "More"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Web receiver: open this address in the TV’s browser"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Open in this computer’s browser"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Turn on…"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+#, javascript-format
+msgid "Turning on %s…"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Sound only (as a speaker)"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+#, javascript-format
+msgid "Play this computer’s sound (about %s s behind)"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Speakers"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Show a file…"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Move to"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "does not play videos"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "cannot show this screen"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "cannot play this sound"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Stop showing the file"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Turn the TV off"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "What to show on the TV"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Present…"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "A presentation to show (PDF, ODP, PPTX)"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Do not disturb while presenting:"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Always"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Ask the first time"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Never"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Sound format:"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Auto (as the receiver asks)"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Opus (compressed)"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "PCM (uncompressed)"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Mirroring to TVs without Luch:"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Balance"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Least delay"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Quality"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Hide notifications while presenting?"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid ""
+"Everyone looking at the screen would see them. The answer holds until you "
+"log out."
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Hide them"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Keep them"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Watch the TV’s heat"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Receive on this computer"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Receiving on this computer did not switch"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+#, javascript-format
+msgid "%s: that did not work"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+#, javascript-format
+msgid "%s: press Allow on the TV"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+#, javascript-format
+msgid "The code on %s"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Type the digits the TV shows now. This is needed only the first time."
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+#, javascript-format
+msgid "%s digits"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Code from the TV"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+#, javascript-format
+msgid "The TV takes the code in %s s"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+#, javascript-format
+msgid "%s to %s digits"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Digits only"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+#, javascript-format
+msgid "The AirPlay password of %s"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid ""
+"Type the AirPlay password its owner set. This is needed only the first time."
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Password"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "That password did not work."
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+#, javascript-format
+msgid "The password for %s is saved"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgctxt "send the code"
+msgid "Connect"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+#, javascript-format
+msgid "%s: connected, no code next time"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Search harder (Bluetooth, sound, QR code)"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Search Miracast screens"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Searching for Miracast screens…"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Open Screen Mirroring (Miracast) on the TV"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Maybe screens (no Miracast answer yet)"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Bluetooth"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "every address of the network"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "the network (mDNS)"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid ""
+"the TV’s sound through the microphone: on the TV, choose “Say the address by "
+"sound”"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "TVs that connect directly"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "the TV’s QR code through the camera"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Miracast TVs over Wi-Fi Direct"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+#, javascript-format
+msgid "Looking: %s…"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Connect directly (Wi-Fi Direct)…"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+#, javascript-format
+msgid "Connect directly to %s (Wi-Fi Direct)…"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+#, javascript-format
+msgid "Connect directly to %s?"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Connect directly to a TV nearby?"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+#, javascript-format
+msgid ""
+"This computer leaves “%s” while showing, and comes back after. The TV asks "
+"on its screen first."
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid ""
+"This computer’s Wi-Fi joins the TV’s network while showing. The TV asks on "
+"its screen first."
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgctxt "join the TV’s network"
+msgid "Connect"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Leave the TV’s network"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+#, javascript-format
+msgid "Leave the TV’s network (back to “%s”)"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+#, javascript-format
+msgid "%s: connected directly"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "looking for TVs nearby over Bluetooth"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "opening the Bluetooth channel"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "allow the connection on the TV"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "joining the TV’s network"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "pairing"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "connecting to the TV"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+#, javascript-format
+msgid "Directly to %s: %s…"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+#, javascript-format
+msgid "Directly: %s…"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "MICE didn’t answer, trying Wi-Fi Direct…"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Looking for the TV…"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Wi-Fi Direct on this computer is getting ready…"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Asking the TV…"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Connecting…"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Waiting for Allow on the TV"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "The connection was lost: restoring…"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Trying again…"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Report a problem…"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Collecting the report…"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "What happened?"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "e.g. the picture stutters with HEVC"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Hide addresses and names"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Report a problem"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+#, javascript-format
+msgid ""
+"%s is in Downloads. Nothing was sent: drag it into a chat or attach it to an "
+"issue."
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Show the file"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Copy description"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Open an issue"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Send"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Sending the report to the developers…"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Thanks for the feedback!"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+#, javascript-format
+msgid "Report number: %s"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "It will be sent by itself as soon as the server can be reached."
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+#, javascript-format
+msgid "These did not go: %s. Send them if we ask."
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid ""
+"This build can't send reports. Save the file and send it to us yourself."
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+#, javascript-format
+msgid "The TV %s is reporting a problem: describe it here"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Attach files…"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+#, javascript-format
+msgid "Attached: %s"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Files for the report"
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+#, javascript-format
+msgid "Not sent: %s."
+msgstr ""
+
+#: gnome-extension/luch@toxblh.github.io/words.js
+msgid "Close"
+msgstr ""

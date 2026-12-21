@@ -3,8 +3,9 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import * as Update from '../luch@toxblh.github.io/update.js';
+import {translator} from './gettext.mjs';
 
-const t = Update.words('en');
+const t = Update.words(translator('en'));
 const base = {current: '0.5.0', latest: '0.5.1', available: true, kind: 'release', can_install: true, state: 'idle',
     how: '', setcap: '', check: true};
 
@@ -37,8 +38,8 @@ test('the JSON from an older luchd, or none, shows nothing', () => {
 
 test('every language has every word', () => {
     for (const lang of ['ru', 'uk']) {
-        assert.deepEqual(Object.keys(Update.words(lang)).sort(), Object.keys(t).sort(), lang);
-        assert.notEqual(Update.words(lang).check, t.check, lang);
+        assert.deepEqual(Object.keys(Update.words(translator(lang))).sort(), Object.keys(t).sort(), lang);
+        assert.notEqual(Update.words(translator(lang)).check, t.check, lang);
     }
 });
 
@@ -83,8 +84,8 @@ test('an older luchd that kept only setcap: root\'s copy from the user\'s luch-k
     assert.equal(Update.setcapArgv('/usr/sbin/setcap', mine, mine, {exists: true, fromThere: true}), null);
     assert.ok(Update.KMS_ROOT_SH.includes(`case $2 in ${Update.ROOT_KMS.join('|')})`));
     for (const lang of ['en', 'ru', 'uk'])
-        assert.match(Update.words(lang).setcapNoCopy, /install\.sh/, lang);
-    assert.match(Update.words('ru').setcapNoCopy, /Луч/);
+        assert.match(Update.words(translator(lang)).setcapNoCopy, /install\.sh/, lang);
+    assert.match(Update.words(translator('ru')).setcapNoCopy, /Луч/);
 });
 
 test('the property and the methods are the ones luchd serves', () => {

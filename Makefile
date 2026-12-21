@@ -8,6 +8,9 @@
 #   make install-integrations    DESTDIR=… PREFIX=/usr   Luch's own copies of all but Phosh's, which the window installs
 #                                                        for one person: share/luch/integrations, in the main package
 #   make dist-integrations                               the release's .shell-extension.zip and .plasmoid
+#   make po                                              after changing a text or a translation: the templates, the
+#                                                        .po files merged with them, the .mo files the folders ship
+#                                                        (GNOME's in its locale/, KDE's in contents/locale/; GNU gettext)
 #
 # SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -28,7 +31,7 @@ PLASMOIDS_DIR ?= $(DATADIR)/plasma/plasmoids
 INTEGRATIONS_DIR ?= $(DATADIR)/luch/integrations
 
 .PHONY: install-gnome-extension install-plasmoid install-nautilus install-dolphin install-phosh \
-	install-integrations dist-integrations check-integrations
+	install-integrations dist-integrations check-integrations po
 
 # A folder copied as it is: files 644, folders 755 (the extension's and the widget's scripts are read, not run, but
 # for the widget's luchctl.sh).
@@ -41,13 +44,10 @@ endef
 install-gnome-extension:
 	$(INSTALL) -d "$(DESTDIR)$(EXTENSIONS_DIR)/$(UUID)"
 	$(call copy_tree,$(EXT_SRC),$(abspath $(DESTDIR)$(EXTENSIONS_DIR)/$(UUID)))
-	# Settings and translations, once the extension has them: compiled where GNOME Shell reads them.
+	# Settings, once the extension has them: compiled where GNOME Shell reads them. Its translations come compiled in
+	# its locale/ (`make po`), where Extension.initTranslations() looks first.
 	if [ -d "$(DESTDIR)$(EXTENSIONS_DIR)/$(UUID)/schemas" ]; then \
 		glib-compile-schemas "$(DESTDIR)$(EXTENSIONS_DIR)/$(UUID)/schemas"; fi
-	if [ -d "$(EXT_SRC)/po" ]; then for po in $(EXT_SRC)/po/*.po; do l=$$(basename $$po .po); \
-		$(INSTALL) -d "$(DESTDIR)$(DATADIR)/locale/$$l/LC_MESSAGES"; \
-		msgfmt -o "$(DESTDIR)$(DATADIR)/locale/$$l/LC_MESSAGES/$(UUID).mo" $$po; done; \
-		rm -rf "$(DESTDIR)$(EXTENSIONS_DIR)/$(UUID)/po"; fi
 
 install-plasmoid:
 	$(INSTALL) -d "$(DESTDIR)$(PLASMOIDS_DIR)/$(PLASMOID)"
@@ -81,6 +81,26 @@ dist-integrations:
 	cd $(EXT_SRC) && zip -qr "$(CURDIR)/$(UUID).shell-extension.zip" .
 	cd $(PLASMOID_SRC) && zip -qr "$(CURDIR)/luch-kde-plasmoid.plasmoid" metadata.json contents
 
+# The translations (gnome-extension/po, packaging/plasmoid/translate): one .po file a language, listed in LINGUAS.
+# The compiled .mo files are kept in the folders, so that every copy of them (install.sh, the zip, packages, luchd's
+# own installs) has them without gettext; gnome-extension/tests/po.test.mjs checks they are up to date.
+EXT_PO := gnome-extension/po
+PLASMOID_PO := $(PLASMOID_SRC)/translate
+XGETTEXT_JS := xgettext -L JavaScript --from-code=UTF-8 --add-location=file --sort-by-file
+po:
+	$(XGETTEXT_JS) -k_ -kngettext:1,2 -kpgettext:1c,2 --package-name=luch -o $(EXT_PO)/$(UUID).pot $(EXT_SRC)/*.js
+	$(XGETTEXT_JS) -ki18n:1 -ki18nc:1c,2 -ki18np:1,2 -k_ -kpgettext:1c,2 --package-name=plasma_applet_$(PLASMOID) \
+		-o $(PLASMOID_PO)/template.pot $(PLASMOID_SRC)/contents/ui/main.qml $(PLASMOID_SRC)/contents/ui/plain.mjs
+	for l in $$(cat $(EXT_PO)/LINGUAS); do \
+		msgmerge -q --no-fuzzy-matching -U --backup=none $(EXT_PO)/$$l.po $(EXT_PO)/$(UUID).pot && \
+		$(INSTALL) -d $(EXT_SRC)/locale/$$l/LC_MESSAGES && \
+		msgfmt -c -o $(EXT_SRC)/locale/$$l/LC_MESSAGES/$(UUID).mo $(EXT_PO)/$$l.po || exit 1; done
+	for l in $$(cat $(PLASMOID_PO)/LINGUAS); do \
+		msgmerge -q --no-fuzzy-matching -U --backup=none $(PLASMOID_PO)/$$l.po $(PLASMOID_PO)/template.pot && \
+		$(INSTALL) -d $(PLASMOID_SRC)/contents/locale/$$l/LC_MESSAGES && \
+		msgfmt -c -o $(PLASMOID_SRC)/contents/locale/$$l/LC_MESSAGES/plasma_applet_$(PLASMOID).mo $(PLASMOID_PO)/$$l.po \
+		|| exit 1; done
+
 # Every target into a throwaway root, and what each must hold.
 check-integrations:
 	rm -rf .check-root && $(MAKE) install-gnome-extension install-plasmoid install-nautilus install-dolphin \
@@ -90,6 +110,9 @@ check-integrations:
 	test -f .check-root/usr/share/plasma/plasmoids/$(PLASMOID)/metadata.json
 	test -f .check-root/usr/share/plasma/plasmoids/$(PLASMOID)/contents/ui/main.qml
 	test -x .check-root/usr/share/plasma/plasmoids/$(PLASMOID)/contents/code/luchctl.sh
+	test -f .check-root/usr/share/gnome-shell/extensions/$(UUID)/locale/ru/LC_MESSAGES/$(UUID).mo
+	test -f .check-root/usr/share/plasma/plasmoids/$(PLASMOID)/contents/locale/uk/LC_MESSAGES/plasma_applet_$(PLASMOID).mo
+	test -f .check-root/usr/share/luch/integrations/gnome-shell/$(UUID)/locale/uk/LC_MESSAGES/$(UUID).mo
 	test -f .check-root/usr/share/nautilus-python/extensions/luch.py
 	test -x .check-root/usr/share/kio/servicemenus/luch-show.desktop
 	test -f .check-root/usr/share/luch/integrations/gnome-shell/$(UUID)/metadata.json

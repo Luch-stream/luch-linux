@@ -115,8 +115,10 @@ Luch builds as one source package with parts no desktop needs to share:
 None of the desktops' parts needs Rust: `make install-gnome-extension`, `install-plasmoid`, `install-nautilus`,
 `install-dolphin` and `install-phosh` (meson: GTK 3, json-glib) with `DESTDIR=` and `PREFIX=/usr` install each alone,
 `make install-integrations` Luch's own copies into `share/luch/integrations` (for the main package), `make
-check-integrations` checks them all. The extension has no settings schema or translations of its own yet; the target
-compiles them once it has. [build-aux/altlinux/luch.spec.in](../build-aux/altlinux/luch.spec.in) is ALT's spec for all of
+check-integrations` checks them all. The GNOME extension and the KDE widget carry their translations compiled in their
+own folders (`locale/` and `contents/locale/`, made by `make po` from `gnome-extension/po` and
+`packaging/plasmoid/translate`, one `.po` file a language), so installing them compiles nothing; the Phosh tile's are
+built by meson from `phosh-plugin/po` into `share/locale`. [build-aux/altlinux/luch.spec.in](../build-aux/altlinux/luch.spec.in) is ALT's spec for all of
 them.
 
 Before 0.7.0 the `luch` package carried the file managers' menus itself. A package that splits them out can keep them

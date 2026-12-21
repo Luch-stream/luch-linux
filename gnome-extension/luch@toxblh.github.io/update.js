@@ -3,59 +3,27 @@
 // and subprocesses in extension.js, so that node can test it.
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-/** The words in one language: 'en', 'ru' or 'uk'. */
-export function words(lang) {
-    return lang === 'ru' ? {
-        update: v => `Обновить до ${v}`,
-        updateHow: v => `Обновить до ${v}…`,
-        downloading: (v, pc) => `Скачиваю ${v}… ${pc} %`,
-        installing: v => `Устанавливаю ${v}…`,
-        waiting: v => `${v} установлен: включится, когда показ закончится`,
-        restarting: 'Перезапускаю Луч…',
-        retry: v => `Не обновилось до ${v}: попробовать ещё раз`,
-        failed: 'Луч не обновился',
-        howTitle: v => `Как обновить Луч до ${v}`,
-        setcap: 'Разрешить быстрый режим снова (спросит пароль)',
-        setcapTitle: 'Луч обновился: быстрому режиму снова нужен пароль',
-        setcapBody: 'Обновление заменило помощника быстрого режима, и его право читать экран нужно дать снова. Остальные режимы работают.',
-        setcapAllow: 'Разрешить',
-        setcapFailed: 'Быстрый режим не разрешён: остальные режимы работают',
-        setcapNoCopy: 'Помощник быстрого режима не найден. Установите Луч заново через install.sh (строка с сайта): установка сама спросит пароль. Остальные режимы работают.',
-        check: 'Проверять обновления',
-    } : lang === 'uk' ? {
-        update: v => `Оновити до ${v}`,
-        updateHow: v => `Оновити до ${v}…`,
-        downloading: (v, pc) => `Завантажую ${v}… ${pc} %`,
-        installing: v => `Встановлюю ${v}…`,
-        waiting: v => `${v} встановлено: запрацює, коли показ закінчиться`,
-        restarting: 'Перезапускаю Luch…',
-        retry: v => `Не вдалося оновити до ${v}: спробувати ще раз`,
-        failed: 'Luch не оновився',
-        howTitle: v => `Як оновити Luch до ${v}`,
-        setcap: 'Знову дозволити швидкий режим (запитає пароль)',
-        setcapTitle: 'Luch оновився: швидкому режиму знову потрібен пароль',
-        setcapBody: 'Оновлення замінило помічника швидкого режиму, і його право читати екран треба надати знову. Інші режими працюють.',
-        setcapAllow: 'Дозволити',
-        setcapFailed: 'Швидкий режим не дозволено: інші режими працюють',
-        setcapNoCopy: 'Помічника швидкого режиму не знайдено. Встановіть Luch знову через install.sh (рядок із сайту): встановлення саме запитає пароль. Інші режими працюють.',
-        check: 'Перевіряти оновлення',
-    } : {
-        update: v => `Update to ${v}`,
-        updateHow: v => `Update to ${v}…`,
-        downloading: (v, pc) => `Downloading ${v}… ${pc}%`,
-        installing: v => `Installing ${v}…`,
-        waiting: v => `${v} is installed: it starts when the show ends`,
-        restarting: 'Restarting Luch…',
-        retry: v => `Update to ${v} failed: try again`,
-        failed: 'Luch was not updated',
-        howTitle: v => `How to update Luch to ${v}`,
-        setcap: 'Allow the fast mode again (asks for the password)',
-        setcapTitle: 'Luch was updated: the fast mode needs your password again',
-        setcapBody: 'The update replaced the fast mode\'s helper, and its permission to read the screen must be given again. The other modes work.',
-        setcapAllow: 'Allow',
-        setcapFailed: 'The fast mode is not allowed: the other modes work',
-        setcapNoCopy: 'The fast mode\'s helper was not found. Install Luch again with install.sh (the line from the site), and it asks for the password itself. The other modes work.',
-        check: 'Look for updates',
+import {fill} from './words.js';
+
+/** The words in the language gettext picked (`tr`: {gettext}; the English here, the rest in ../po/*.po). */
+export function words({gettext: _}) {
+    return {
+        update: v => fill(_('Update to %s'), v),
+        updateHow: v => fill(_('Update to %s…'), v),
+        downloading: (v, pc) => fill(_('Downloading %s… %s%%'), v, pc),
+        installing: v => fill(_('Installing %s…'), v),
+        waiting: v => fill(_('%s is installed: it starts when the show ends'), v),
+        restarting: _('Restarting Luch…'),
+        retry: v => fill(_('Update to %s failed: try again'), v),
+        failed: _('Luch was not updated'),
+        howTitle: v => fill(_('How to update Luch to %s'), v),
+        setcap: _('Allow the fast mode again (asks for the password)'),
+        setcapTitle: _('Luch was updated: the fast mode needs your password again'),
+        setcapBody: _("The update replaced the fast mode's helper, and its permission to read the screen must be given again. The other modes work."),
+        setcapAllow: _('Allow'),
+        setcapFailed: _('The fast mode is not allowed: the other modes work'),
+        setcapNoCopy: _("The fast mode's helper was not found. Install Luch again with install.sh (the line from the site), and it asks for the password itself. The other modes work."),
+        check: _('Look for updates'),
     };
 }
 
