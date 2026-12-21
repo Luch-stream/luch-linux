@@ -4957,8 +4957,9 @@ async fn quit(conn: Connection, st: Shared, tvs: Arc<tv::Tvs>) {
     tray::quit();
     if was == Ending::Restarting {
         // An update's restart is on its way, with nothing shown (an update waits for that) and its install done.
-        // First, before anything that waits: luchd has no SIGTERM handler and goes as soon as systemd runs the
-        // restart. The stop replaces the restart job; best effort, since that may already have run.
+        // First, before anything that waits: luchd goes as soon as systemd runs the restart (its SIGTERM handler
+        // only lets YouTube remotes leave, for at most 2 s). The stop replaces the restart job; best effort, since
+        // that may already have run.
         stop_restart();
         let _ = timeout(Duration::from_secs(2), close_window(&conn)).await;
         // Without systemd: the exec did not happen (restart() came back), so luchd ends as any Quit does.
@@ -5001,6 +5002,29 @@ async fn quit(conn: Connection, st: Shared, tvs: Arc<tv::Tvs>) {
     }
     std::mem::forget(INSTALLING.lock().await);
     QUIT.notify_one();
+}
+
+/// SIGTERM (systemd stopping or restarting luchd, the session ending) or SIGINT ends luchd as before, by the signal
+/// itself and at once, except for one thing first: a YouTube remote of ours leaves its TV, or the TV's YouTube app
+/// keeps listing Luch as connected (tv/youtube.rs). Nothing else is undone here; a start undoes what a show left.
+async fn leave_on_signal(tvs: Arc<tv::Tvs>) {
+    use tokio::signal::unix::{signal, SignalKind};
+    let (Ok(mut term), Ok(mut int)) = (
+        signal(SignalKind::terminate()),
+        signal(SignalKind::interrupt()),
+    ) else {
+        return;
+    };
+    let sig = tokio::select! {
+        _ = term.recv() => libc::SIGTERM,
+        _ = int.recv() => libc::SIGINT,
+    };
+    let _ = timeout(Duration::from_secs(2), tvs.leave_youtube()).await;
+    // SAFETY: back to the default action, then the same signal: luchd ends as it did without a handler.
+    unsafe {
+        libc::signal(sig, libc::SIG_DFL);
+        libc::raise(sig);
+    }
 }
 
 /// A stop asked from the tray, done by the same methods D-Bus callers use.
@@ -11326,6 +11350,7 @@ async fn serve() -> Result<(), Box<dyn Error>> {
         discovery: discovery.clone(),
     });
     let tvs = tv::Tvs::new();
+    tokio::spawn(leave_on_signal(tvs.clone()));
     let upd: Updates = Arc::new(std::sync::Mutex::new(update::Status {
         latest: update::remembered(),
         ..Default::default()
@@ -14137,8 +14162,8 @@ mod tests {
 
     /// A YouTube link `Cast` to a TV without Luch (a DLNA row) over D-Bus, against a fake TV with YouTube behind
     /// DIAL and a fake Lounge (tv/fake_youtube.rs): DIAL launches the app, Lounge pairs once, the video starts
-    /// where the page was, MediaCmd seeks, the TV's own remote is followed, a second link reuses the remote, and
-    /// StopCast pauses before leaving.
+    /// where the page was, MediaCmd seeks, the TV's own remote is followed, a second link reuses the remote,
+    /// StopCast pauses before leaving and the remote leaves the TV, as it does when luchd ends.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_youtube_link_plays_on_a_dial_tv_and_is_controlled_from_here() {
         use crate::tv::fake_youtube::{FakeYouTube, Seen};
@@ -14162,7 +14187,7 @@ mod tests {
         let id = d.id.clone();
         let tvs = crate::tv::Tvs::new();
         tvs.saw(d);
-        let Some((_server, client, dest)) = luch_with_tvs(tvs).await else {
+        let Some((_server, client, dest)) = luch_with_tvs(tvs.clone()).await else {
             return;
         };
         let rule = zbus::MatchRule::builder()
@@ -14284,13 +14309,36 @@ mod tests {
         );
         state(&mut states, "playing", 0.0).await;
 
-        // Stop pauses the TV's player and leaves YouTube open.
+        // Stop pauses the TV's player and leaves YouTube open, and the remote leaves: the TV's app no longer lists
+        // Luch as connected.
         call("StopCast", json!(null)).await.unwrap();
-        assert_eq!(asked(&mut yt), [command("pause", &[])]);
+        assert_eq!(asked(&mut yt), [command("pause", &[]), Seen::Terminate]);
+        assert!(!yt.remote_connected());
         let (video, _, playing) = yt.video();
         assert_eq!((video.as_str(), playing), ("jNQXAC9IVRw", false));
         let stopped = state(&mut states, "stopped", 0.0).await;
         assert_eq!(stopped["reason"], "sender");
+
+        // luchd ending (its SIGTERM handler): the remote leaves, the video goes on.
+        assert_eq!(call("Cast", json!(first)).await.unwrap(), "media");
+        assert_eq!(
+            asked(&mut yt),
+            [
+                Seen::Pair,
+                Seen::Bind,
+                command(
+                    "setPlaylist",
+                    &[("videoId", "dQw4w9WgXcQ"), ("currentTime", "42")]
+                ),
+            ]
+        );
+        assert!(yt.remote_connected());
+        tokio::time::timeout(Duration::from_secs(5), tvs.leave_youtube())
+            .await
+            .unwrap();
+        assert_eq!(asked(&mut yt), [Seen::Terminate]);
+        assert!(!yt.remote_connected());
+        assert!(yt.video().2);
         *crate::tv::youtube::TEST_ENDPOINTS.lock().unwrap() = None;
     }
 

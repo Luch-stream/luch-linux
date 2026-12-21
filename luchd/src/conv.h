@@ -80,6 +80,7 @@ void luch_conv_close(LuchConv *c);
 // Threads each decoder and software encoder takes from now on; 0 (the default): as many as suit the machine.
 void luch_conv_threads(int n);
 int luch_conv_has_encoder(const char *name);
+void luch_conv_missing(char *out, size_t n);
 // Whether the encoder `name` opens here for `bits` (8 or 10), on the VA-API node `device` for a VA-API one.
 int luch_conv_encoder_opens(const char *name, const char *device, int bits);
 // The subtitle tracks of streams `index[0..n)` (n at most LUCH_MAX_SUBS), read in one pass over the file: each text

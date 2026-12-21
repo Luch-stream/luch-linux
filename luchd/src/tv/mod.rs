@@ -1118,6 +1118,20 @@ impl Tvs {
         Some(s.ask(a).await)
     }
 
+    /// Every YouTube remote of ours leaves its TV, the video left playing: luchd is ending, and the TVs' YouTube
+    /// apps would list Luch as a connected remote for a while after.
+    pub async fn leave_youtube(&self) {
+        let all: Vec<Session> = self
+            .sessions
+            .lock()
+            .await
+            .values()
+            .filter(|s| s.youtube.is_some() && !s.ended())
+            .cloned()
+            .collect();
+        futures_util::future::join_all(all.iter().map(|s| s.ask(Ask::Leave))).await;
+    }
+
     pub async fn stop(&self, row: &str) -> Option<Result<Value, String>> {
         let session = self.with(row, Clone::clone).await?;
         let result = session.ask(Ask::Stop).await;

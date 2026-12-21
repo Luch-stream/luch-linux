@@ -22,6 +22,9 @@ const LIMIT: usize = 256 * 1024;
 // not make a failed discovery take longer, or cause a second setPlaylist.
 const SETUP_WAIT: Duration = Duration::from_secs(22);
 const PLAYBACK_WAIT: Duration = Duration::from_secs(150);
+// Stop's pause and then the leave, inside Session::ask's ten seconds.
+const PAUSE_WAIT: Duration = Duration::from_secs(7);
+const LEAVE_WAIT: Duration = Duration::from_secs(2);
 type Result<T> = std::result::Result<T, &'static str>;
 
 /// Where DIAL is searched for and Lounge is reached. Tests point both at fakes on this machine
@@ -187,16 +190,27 @@ fn frame(bytes: &mut Vec<u8>) -> Result<Option<Vec<Value>>> {
     Ok(Some(events))
 }
 
+// BrowserChannel numbers each command (a "map") it sends: `ofs` is the first one's number in a request, and the
+// server takes every number once, in order. A request cut short (the 1 s limit on the periodic check, a lost
+// reply) may or may not have reached the server. Skipping its number could leave a gap that holds back every later
+// command; reusing it could get a later command dropped as a repeat. So such a number is sent again with the next
+// command, as a harmless getNowPlaying: a server that had it skips it, one that did not runs it.
+const UNSURE_MAX: u64 = 32;
+
 struct Channel {
     http: Client,
     url: Url,
     aid: u64,
+    /// Maps the server has acknowledged: the next one's number.
     sent: u64,
+    /// Maps after `sent` given out in a request that was cut or failed: sent again first.
+    unsure: u64,
+    /// The last request's number (the bind's is 1).
+    rid: u64,
 }
 
 impl Channel {
-    async fn connect(http: Client, screen: &str) -> Result<Self> {
-        let base = endpoints().lounge;
+    async fn connect(http: Client, screen: &str, base: &str) -> Result<Self> {
         let reply = body(
             http.post(format!("{base}{PAIR}"))
                 .form(&[("screen_ids", screen)]),
@@ -242,25 +256,61 @@ impl Channel {
             url,
             aid,
             sent: 0,
+            unsure: 0,
+            rid: 1,
         })
     }
 
     async fn command(&mut self, name: &str, args: &[(&str, &str)]) -> Result<()> {
+        if self.unsure >= UNSURE_MAX {
+            return Err("YouTube stopped acknowledging commands");
+        }
+        let last = self.unsure;
         let mut fields = vec![
-            ("count".to_owned(), "1".to_owned()),
+            ("count".to_owned(), (last + 1).to_string()),
             ("ofs".into(), self.sent.to_string()),
-            ("req0__sc".into(), name.to_owned()),
         ];
+        fields.extend((0..last).map(|i| (format!("req{i}__sc"), "getNowPlaying".to_owned())));
+        fields.push((format!("req{last}__sc"), name.to_owned()));
         fields.extend(
             args.iter()
-                .map(|(k, v)| (format!("req0_{k}"), v.to_string())),
+                .map(|(k, v)| (format!("req{last}_{k}"), v.to_string())),
         );
-        self.sent += 1;
+        // Counted as given out before the request goes: if it is cut from here on, nobody knows whether it went.
+        self.unsure += 1;
+        self.rid += 1;
         body(
             self.http
                 .post(self.url.clone())
-                .query(&[("RID", self.sent + 1), ("AID", self.aid)])
+                .query(&[("RID", self.rid), ("AID", self.aid)])
                 .form(&fields),
+        )
+        .await?;
+        self.sent += self.unsure;
+        self.unsure = 0;
+        Ok(())
+    }
+
+    /// Ends the session, as a remote leaving does: the TV's YouTube app no longer lists Luch as connected.
+    async fn leave(&mut self) -> Result<()> {
+        self.rid += 1;
+        body(
+            self.http
+                .post(self.url.clone())
+                .query(&[
+                    ("CVER", "1".to_owned()),
+                    ("RID", self.rid.to_string()),
+                    ("AID", self.aid.to_string()),
+                    ("auth_failure_option", "send_error".to_owned()),
+                ])
+                .form(&[
+                    ("ui", ""),
+                    ("TYPE", "terminate"),
+                    (
+                        "clientDisconnectReason",
+                        "MDX_SESSION_DISCONNECT_REASON_DISCONNECTED_BY_USER",
+                    ),
+                ]),
         )
         .await?;
         Ok(())
@@ -495,6 +545,45 @@ impl Playback {
         ends: &mut Ends,
         requests: &mut mpsc::Receiver<oneshot::Sender<Playback>>,
     ) -> Result<&'static str> {
+        let outcome = self.steer(ends, requests).await;
+        match outcome {
+            // The next video goes on in this remote: nothing to end.
+            Ok(Steered::HandOver(reply)) => {
+                let _ = reply.send(self);
+                Ok("replaced")
+            }
+            Ok(Steered::Left(reason, reply)) => {
+                // Done before Stop's reply: whoever stopped it sees the TV without Luch's remote.
+                self.leave_quietly().await;
+                if let Some(reply) = reply {
+                    let _ = reply.send(Ok(json!({})));
+                }
+                Ok(reason)
+            }
+            Ok(Steered::Failed(detail, reply)) => {
+                self.leave_quietly().await;
+                let _ = reply.send(Err(detail.into()));
+                Err(detail)
+            }
+            Err(detail) => {
+                self.leave_quietly().await;
+                Err(detail)
+            }
+        }
+    }
+
+    // Without it the TV's YouTube app lists Luch as a connected remote until Lounge gives up on it.
+    async fn leave_quietly(&mut self) {
+        if !matches!(timeout(LEAVE_WAIT, self.channel.leave()).await, Ok(Ok(()))) {
+            eprintln!("[luchd] YouTube: the TV's remote list may still show Luch for a while");
+        }
+    }
+
+    async fn steer(
+        &mut self,
+        ends: &mut Ends,
+        requests: &mut mpsc::Receiver<oneshot::Sender<Playback>>,
+    ) -> Result<Steered> {
         let mut tick = tokio::time::interval(Duration::from_secs(5));
         let period = Duration::from_secs(10);
         let mut check = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
@@ -508,24 +597,21 @@ impl Playback {
                     // Transfer the stream, partial frame and sequence counters together,
                     // between commands. Old controls must never reach the next video.
                     ends.asks.close();
-                    let _ = reply.send(self);
-                    return Ok("replaced");
+                    return Ok(Steered::HandOver(reply));
                 }
                 a = ends.asks.recv() => {
-                    let Some((ask, reply)) = a else { return Ok("replaced") };
+                    let Some((ask, reply)) = a else { return Ok(Steered::Left("replaced", None)) };
                     let result = match ask {
-                        Ask::Leave => {
-                            let _ = reply.send(Ok(json!({})));
-                            return Ok("replaced");
-                        }
+                        Ask::Leave => return Ok(Steered::Left("replaced", Some(reply))),
                         Ask::Stop => {
-                            // Leave time for the reply inside Session::ask's ten-second limit.
-                            let r = timeout(Duration::from_secs(9), self.pause_before_leaving(&mut ends.tell))
+                            // Leave time for the leave and the reply inside Session::ask's ten-second limit.
+                            let r = timeout(PAUSE_WAIT, self.pause_before_leaving(&mut ends.tell))
                                 .await
                                 .unwrap_or(Err("YouTube did not confirm the pause in time"));
-                            let _ = reply.send(r.map(|_| json!({})).map_err(String::from));
-                            r?;
-                            return Ok("sender");
+                            return Ok(match r {
+                                Ok(()) => Steered::Left("sender", Some(reply)),
+                                Err(e) => Steered::Failed(e, reply),
+                            });
                         }
                         Ask::Volume(_) => Err("use the TV remote for YouTube volume"),
                         Ask::Cmd(cmd) => {
@@ -537,13 +623,14 @@ impl Playback {
                 }
                 state = self.update(&mut ends.tell) => match state? {
                     "error" => return Err("YouTube could not play this video"),
-                    s @ ("gone" | "ended" | "replaced") => return Ok(s),
+                    s @ ("gone" | "ended" | "replaced") => return Ok(Steered::Left(s, None)),
                     _ => {}
                 },
                 _ = check.tick() => {
                     // A change from the TV remote can go unannounced, even on pause.
                     // The answer comes on the event stream. Don't hold up Stop or
-                    // tear down a working session over a slow or failed check.
+                    // tear down a working session over a slow or failed check: a check
+                    // cut here is sent again with the next command (Channel::command).
                     let _ = timeout(Duration::from_secs(1), self.channel.command("getNowPlaying", &[])).await;
                 }
                 _ = tick.tick() => {
@@ -557,6 +644,16 @@ impl Playback {
     }
 }
 
+/// How a remote's steering ended.
+enum Steered {
+    /// The next video takes this remote over.
+    HandOver(oneshot::Sender<Playback>),
+    /// The remote leaves the TV, for this reason; Stop and Leave are answered once it has.
+    Left(&'static str, Option<super::Reply>),
+    /// Stop could not confirm the pause: the remote leaves all the same, and Stop is told why.
+    Failed(&'static str, super::Reply),
+}
+
 async fn connect(tv: IpAddr) -> Result<Playback> {
     let http = Client::builder()
         .no_proxy()
@@ -566,7 +663,7 @@ async fn connect(tv: IpAddr) -> Result<Playback> {
         .build()
         .map_err(|_| "cannot start the YouTube client")?;
     let screen = screen(&http, tv, true).await?;
-    let channel = Channel::connect(http, &screen).await?;
+    let channel = Channel::connect(http, &screen, &endpoints().lounge).await?;
     // Subscribe before setPlaylist: some TVs miss commands sent before the
     // event stream opens, even though Lounge acknowledges the POST.
     let stream = channel.listen().await?;
@@ -645,7 +742,7 @@ mod tests {
                 .build()
                 .unwrap();
             let id = screen(&http, tv, false).await.unwrap();
-            let mut channel = Channel::connect(http, &id).await.unwrap();
+            let mut channel = Channel::connect(http, &id, ORIGIN).await.unwrap();
             let mut stream = channel.listen().await.unwrap();
             channel.command("getNowPlaying", &[]).await.unwrap();
             let mut bytes = vec![];
@@ -693,6 +790,8 @@ mod tests {
                     .unwrap(),
                 aid: 5,
                 sent: 2,
+                unsure: 0,
+                rid: 3,
             },
             stream: stream.into(),
             video: "first".into(),
@@ -750,6 +849,8 @@ mod tests {
                 url: format!("http://127.0.0.1:{port}/bind").parse().unwrap(),
                 aid: 5,
                 sent: 1,
+                unsure: 0,
+                rid: 2,
             },
             stream: stream.into(),
             video: "wanted".into(),
@@ -801,6 +902,8 @@ mod tests {
                 url: "http://127.0.0.1/bind".parse().unwrap(),
                 aid: 5,
                 sent: 1,
+                unsure: 0,
+                rid: 2,
             },
             stream: stream.into(),
             player: Player::default(),
@@ -825,6 +928,8 @@ mod tests {
             url: format!("http://127.0.0.1:{port}/bind").parse().unwrap(),
             aid: 5,
             sent: 0,
+            unsure: 0,
+            rid: 1,
         };
         let player = Player::default();
         player
@@ -861,6 +966,8 @@ mod tests {
             url: format!("http://127.0.0.1:{port}/bind").parse().unwrap(),
             aid: 5,
             sent: 0,
+            unsure: 0,
+            rid: 1,
         };
         let mut playback = Playback {
             stream: channel.listen().await.unwrap(),
@@ -877,6 +984,105 @@ mod tests {
             b"count=1&ofs=0&req0__sc=pause"
         );
         assert_eq!(session.state()["state"], "paused");
+    }
+
+    // Against the fake Lounge, which takes each command's number once and in order, as BrowserChannel does.
+    async fn fake_channel() -> (super::super::fake_youtube::FakeYouTube, Channel) {
+        use super::super::fake_youtube::{FakeYouTube, Seen, SCREEN};
+        let mut yt = FakeYouTube::start().await;
+        let http = Client::builder().no_proxy().build().unwrap();
+        let base = yt.endpoints().lounge;
+        let mut channel = Channel::connect(http, SCREEN, &base).await.unwrap();
+        channel
+            .command(
+                "setPlaylist",
+                &[("videoId", "wanted"), ("currentTime", "0")],
+            )
+            .await
+            .unwrap();
+        assert_eq!(yt.seen.recv().await, Some(Seen::Pair));
+        assert_eq!(yt.seen.recv().await, Some(Seen::Bind));
+        assert!(matches!(yt.seen.recv().await, Some(Seen::Command(n, _)) if n == "setPlaylist"));
+        (yt, channel)
+    }
+
+    fn commands(yt: &mut super::super::fake_youtube::FakeYouTube) -> Vec<String> {
+        use super::super::fake_youtube::Seen;
+        let mut out = vec![];
+        while let Ok(s) = yt.seen.try_recv() {
+            out.push(match s {
+                Seen::Command(n, _) => n,
+                Seen::Lost(n) => format!("lost {n}"),
+                other => format!("{other:?}"),
+            });
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn a_check_lost_on_its_way_does_not_lose_the_next_command() {
+        let (mut yt, mut channel) = fake_channel().await;
+        // The periodic check never reached the server (as one cut before it went).
+        yt.lose_next_command();
+        assert!(channel.command("getNowPlaying", &[]).await.is_err());
+        assert!(commands(&mut yt).is_empty());
+        channel.command("pause", &[]).await.unwrap();
+        assert_eq!(commands(&mut yt), ["getNowPlaying", "pause"]);
+        assert!(!yt.video().2, "the pause was lost");
+        channel.command("play", &[]).await.unwrap();
+        assert_eq!(commands(&mut yt), ["play"]);
+        assert!(yt.video().2);
+    }
+
+    #[tokio::test]
+    async fn a_check_cut_by_its_time_limit_does_not_lose_the_next_command() {
+        let (mut yt, mut channel) = fake_channel().await;
+        // As the periodic check is cut: whether its request went out or not, the next command is taken.
+        let cut = timeout(Duration::ZERO, channel.command("getNowPlaying", &[])).await;
+        assert!(cut.is_err());
+        channel.command("pause", &[]).await.unwrap();
+        assert_eq!(commands(&mut yt), ["getNowPlaying", "pause"]);
+        assert!(!yt.video().2, "the pause was lost");
+    }
+
+    #[tokio::test]
+    async fn a_check_whose_reply_was_cut_does_not_lose_the_next_command() {
+        let (mut yt, mut channel) = fake_channel().await;
+        // Taken by the server, its acknowledgment given up on.
+        yt.slow_acks(Duration::from_millis(1500));
+        let cut = timeout(
+            Duration::from_millis(300),
+            channel.command("getNowPlaying", &[]),
+        )
+        .await;
+        assert!(cut.is_err());
+        yt.slow_acks(Duration::ZERO);
+        sleep(Duration::from_millis(100)).await;
+        assert_eq!(commands(&mut yt), ["getNowPlaying"]);
+        channel.command("pause", &[]).await.unwrap();
+        // Its number is not run twice, and the pause is not taken for a repeat.
+        assert_eq!(commands(&mut yt), ["pause"]);
+        assert!(!yt.video().2, "the pause was lost");
+    }
+
+    #[tokio::test]
+    async fn a_session_that_ends_leaves_the_tvs_remote_list() {
+        use super::super::fake_youtube::Seen;
+        let (mut yt, channel) = fake_channel().await;
+        assert!(yt.remote_connected());
+        let stream = channel.listen().await.unwrap();
+        let mut playback = Playback {
+            stream,
+            channel,
+            player: Player::default(),
+            video: "wanted".into(),
+            bytes: vec![],
+        };
+        playback.leave_quietly().await;
+        assert_eq!(yt.seen.recv().await, Some(Seen::Terminate));
+        assert!(!yt.remote_connected());
+        // And the event stream ends with it.
+        while let Ok(Some(_)) = playback.stream.chunk().await {}
     }
 
     #[test]

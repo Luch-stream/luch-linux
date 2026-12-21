@@ -178,7 +178,12 @@ So Miracast plays files only on a TV with no other way, or when named by hand (`
 For a YouTube link, luchd opens the TV's YouTube app over DIAL and controls it through YouTube's
 unofficial Lounge API. The TV fetches the video itself. Sending another link to the same TV reuses
 the connection while the first video is playing or paused. To catch missed changes from the TV remote,
-luchd also asks the player for its state every 10 seconds, even on pause. Stop pauses the video and disconnects.
+luchd also asks the player for its state every 10 seconds, even on pause; that ask is given up on after a second,
+and its command number (BrowserChannel's `ofs`, each taken once and in order) is sent again with the next command
+as a harmless `getNowPlaying`, so a cut ask never makes the server skip or drop a later command. Stop pauses the
+video and then leaves the session (BrowserChannel's `terminate`), so the TV's YouTube app stops listing Luch as a
+connected remote; so does a session that ends otherwise (the video ended, another cast took the TV) and luchd
+itself on SIGTERM or SIGINT, which leaves the video playing.
 
 DIAL is found by an M-SEARCH to the SSDP group and to the TV's own address (a unicast M-SEARCH, which still
 reaches it where Wi-Fi drops multicast); only an answer from the TV's address counts, and its description and
@@ -189,7 +194,8 @@ Luch receivers (parity scenario `youtube/dial-lounge`).
 To check: cast a YouTube link partway through, pause, seek and resume from the browser. Send another
 video from the same tab. The TV should switch without announcing a new remote, and the seek bar
 should follow the second video. Pause and seek with the TV remote; check the browser and the window
-follow. Stop the cast during playback and check that YouTube stays open with playback paused.
+follow. Stop the cast during playback and check that YouTube stays open with playback paused, and that Luch is gone
+from the app's connected devices.
 
 ## DLNA's screen (the last resort)
 

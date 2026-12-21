@@ -154,6 +154,8 @@ extern "C" {
     #[cfg(test)]
     fn luch_conv_blend_test(fmt: c_int, trc: c_int, out: *mut c_int);
     fn luch_conv_has_encoder(name: *const c_char) -> c_int;
+    #[cfg(test)]
+    fn luch_conv_missing(out: *mut c_char, n: usize);
     fn luch_conv_encoder_opens(name: *const c_char, device: *const c_char, bits: c_int) -> c_int;
     #[cfg(test)]
     fn luch_conv_tonemap_px(trc: c_int, peak_nits: f64, px: *mut u16);
@@ -1438,6 +1440,21 @@ pub fn prepare(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Every test below that opens a file needs these: without them each fails on its own with "Protocol not found".
+    #[test]
+    fn the_ffmpeg_built_in_has_what_conversions_need() {
+        let mut b = [0 as c_char; 512];
+        // SAFETY: the C side writes a NUL-terminated string of at most b.len() bytes.
+        unsafe { luch_conv_missing(b.as_mut_ptr(), b.len()) };
+        let missing = text(&b);
+        assert!(
+            missing.is_empty(),
+            "luchd's FFmpeg was built without {missing}: build it as .github/actions/native-deps does \
+             (built with PKG_CONFIG_PATH={:?})",
+            option_env!("PKG_CONFIG_PATH").unwrap_or_default()
+        );
+    }
 
     #[test]
     fn starts_from_keyframes_or_every_piece() {
