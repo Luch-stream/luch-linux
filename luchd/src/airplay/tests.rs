@@ -2176,3 +2176,78 @@ async fn a_speaker_that_asks_the_time_during_the_setup_gets_it() {
         panic!("{e}");
     }
 }
+
+/// LUCH-48: a receiver that answers the session's SETUP with 200 and no property list ("SETUP: not a binary property
+/// list") has said nothing that is needed (its events and timing ports are optional): the sound and the screen go on
+/// without them.
+#[tokio::test]
+async fn a_session_setup_answered_without_a_property_list_goes_on() {
+    let f = Fake::start(fake::Config {
+        empty_setup: true,
+        ..fake::Config::default()
+    })
+    .await;
+    let o = Options {
+        delay: Duration::from_millis(300),
+        volume: None,
+    };
+    let s = match Session::start(&target(f.addr, Proto::AirPlay2), &Auth::None, &o).await {
+        Ok(s) => s,
+        Err(e) => panic!("{e}"),
+    };
+    let p = play(s);
+    p.feed(&tone(4410)).await;
+    until(&f, "audio after an empty SETUP answer", |l| {
+        l.audio.len() >= 12
+    })
+    .await;
+    p.ask(Ask::Stop).await.unwrap();
+
+    use super::screen::{Options as ScreenOptions, Screen};
+    let f = Fake::start(fake::Config {
+        empty_setup: true,
+        lose: None,
+        ..tv()
+    })
+    .await;
+    let t = target(f.addr, Proto::AirPlay2);
+    let link = session::link(&t, &Auth::None)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let o = ScreenOptions {
+        latency: "normal".into(),
+        audio: true,
+        ..Default::default()
+    };
+    Screen::start(&t, link, &o)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// LUCH-72: a TV that answers the screen's sound SETUP with 200 and no property list has said nothing (as the
+/// session's SETUP in LUCH-48): the screen goes on, its picture set up, without sound.
+#[tokio::test]
+async fn a_sound_setup_answered_without_a_property_list_goes_on_without_sound() {
+    use super::screen::{Options as ScreenOptions, Screen};
+    let f = Fake::start(fake::Config {
+        empty_audio_setup: true,
+        lose: None,
+        ..tv()
+    })
+    .await;
+    let t = target(f.addr, Proto::AirPlay2);
+    let link = session::link(&t, &Auth::None)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let o = ScreenOptions {
+        latency: "normal".into(),
+        audio: true,
+        ..Default::default()
+    };
+    let _s = Screen::start(&t, link, &o)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let l = f.log.lock().unwrap();
+    assert!(l.setup_stream.is_some(), "the sound's SETUP was asked");
+    assert!(l.setup_video.is_some(), "the picture's SETUP came after it");
+}
