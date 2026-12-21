@@ -1948,6 +1948,26 @@ impl Luch {
         mirror::set_watch_device(on);
     }
 
+    /// The most pictures a second a mirror to a Luch receiver goes at, 0 for Auto (as fast as this screen, the
+    /// encoder and the receiver go: PROTOCOL.md 5, "Frame rate"). `LUCH_FPS` overrides it. Saved across restarts;
+    /// applies from the next start.
+    #[zbus(property)]
+    async fn max_fps(&self) -> u32 {
+        mirror::chosen_fps().unwrap_or(0)
+    }
+
+    #[zbus(property)]
+    async fn set_max_fps(&self, fps: u32) -> fdo::Result<()> {
+        if fps > luch_proto::rate::MAX_FPS {
+            return Err(fdo::Error::InvalidArgs(format!(
+                "at most {} pictures a second, or 0 for Auto",
+                luch_proto::rate::MAX_FPS
+            )));
+        }
+        mirror::set_chosen_fps(fps);
+        Ok(())
+    }
+
     /// The latest release and what updating does here (JSON, update.rs): `current`, `latest`, `available`, `page`,
     /// `kind` (release | package | flatpak | source), `can_install`, `how` (what a person does when it cannot),
     /// `check`, `state` (idle | checking | downloading | installing | waiting | restarting | failed), `error`,

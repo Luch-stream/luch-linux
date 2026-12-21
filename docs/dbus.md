@@ -1060,6 +1060,16 @@ All of it in [speakers.md](speakers.md).
 battery and heat in `Stats` either way, and its battery next to its name (`Devices` `levels`, shown below 100%) does not depend on it.
 Applies from the next start. Saved in `~/.config/luch/watch-device`.
 
+### `MaxFps` (`u`, read/write, default `0`)
+
+The most pictures a second a mirror to a Luch receiver goes at; `0` is Auto: as fast as this computer's screen
+(the biggest monitor's refresh, asked of GNOME or KDE; 60 elsewhere), the encoder (a GPU's: up to 240; the
+processor's and a VPU's: 60), the receiver's screen and its decoder all go (PROTOCOL.md in luch-android, section 5,
+"Frame rate"). A 120 Hz laptop shows on a 120 Hz tablet at 120 and on a 60 Hz TV at 60, its extra pictures dropped
+before they are encoded. Above 60 the picture gets more bits: its size's bitrate times √(fps/60), never more than the
+receiver takes. `LUCH_FPS` (a number or `auto`) overrides it. `luchctl max-fps [N|auto]`. Applies from the next start.
+Saved in `~/.config/luch/max-fps`.
+
 ### `Update` (`s`, read), `UpdateCheck` (`b`, read/write, default `true`), `CheckUpdate() → s`, `InstallUpdate() → s`
 
 Updates (`luchd/src/update.rs`). Once a day, and on `CheckUpdate`, luchd asks GitHub for the latest release

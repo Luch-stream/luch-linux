@@ -175,6 +175,45 @@ pub async fn biggest_monitor() -> Option<(Size, crate::input::map::Rect, crate::
     }
 }
 
+/// The refresh of the biggest monitor (the one luch-kms takes, and the one a mirror shows most often), whole hertz:
+/// what a mirror of this computer's screen can go at (luch_proto::rate). Asked of GNOME, else of KDE; None on other
+/// desktops, where the rate is taken as 60.
+pub async fn screen_hz() -> Option<u32> {
+    if let Some(hz) = mutter_hz().await {
+        return Some(hz);
+    }
+    kde_biggest().await.and_then(|m| m.hz)
+}
+
+async fn mutter_hz() -> Option<u32> {
+    let conn = Connection::session().await.ok()?;
+    biggest_hz(&state(&conn).await.ok()?)
+}
+
+/// A refresh as the desktop says it (59.94, 143.98) in whole hertz; None for none.
+fn whole_hz(hz: f64) -> Option<u32> {
+    (hz.is_finite() && hz >= 0.5).then(|| hz.round() as u32)
+}
+
+/// The current mode's refresh of the biggest monitor in GNOME's layout (the first of equals, as mutter_biggest).
+fn biggest_hz(state: &State) -> Option<u32> {
+    let mut best: Option<&Mode> = None;
+    for l in &state.2 {
+        let Some(mode) =
+            l.5.first()
+                .and_then(|s| state.1.iter().find(|m| &m.0 == s))
+                .and_then(current)
+        else {
+            continue;
+        };
+        let px = |m: &Mode| i64::from(m.1.max(0)) * i64::from(m.2.max(0));
+        if best.is_none_or(|b| px(mode) > px(b)) {
+            best = Some(mode);
+        }
+    }
+    whole_hz(best?.3)
+}
+
 /// A monitor as KDE tells it.
 #[derive(Debug, PartialEq)]
 pub struct KdeMonitor {
@@ -185,6 +224,8 @@ pub struct KdeMonitor {
     pub px: Size,
     pub area: crate::input::map::Rect,
     pub layout: crate::input::map::Rect,
+    /// Its current mode's refresh, whole hertz.
+    pub hz: Option<u32>,
 }
 
 /// `biggest_monitor` of KDE. None on other desktops.
@@ -211,7 +252,7 @@ pub async fn kde_biggest() -> Option<KdeMonitor> {
 fn kscreen_biggest(said: &Value) -> Option<KdeMonitor> {
     use crate::input::map::Rect;
     let mut layout: Option<Rect> = None;
-    let mut best: Option<(String, u8, Size, Rect)> = None;
+    let mut best: Option<(String, u8, Size, Rect, Option<u32>)> = None;
     for output in said["outputs"].as_array()? {
         if output["enabled"] != true {
             continue;
@@ -248,18 +289,20 @@ fn kscreen_biggest(said: &Value) -> Option<KdeMonitor> {
         layout = Some(layout.map_or(r, |b| union(b, r)));
         if best
             .as_ref()
-            .is_none_or(|(_, _, b, _)| px.width * px.height > b.width * b.height)
+            .is_none_or(|(_, _, b, _, _)| px.width * px.height > b.width * b.height)
         {
-            best = Some((name.into(), turns, px, r));
+            let hz = mode["refreshRate"].as_f64().and_then(whole_hz);
+            best = Some((name.into(), turns, px, r, hz));
         }
     }
-    let (name, turns, px, area) = best?;
+    let (name, turns, px, area, hz) = best?;
     Some(KdeMonitor {
         name,
         turns,
         px,
         area,
         layout: layout?,
+        hz,
     })
 }
 
@@ -976,7 +1019,8 @@ mod tests {
         use crate::input::map::Rect;
         let output = |name, enabled, x, (w, h): (u32, u32), scale, rotation| {
             json!({"name": name, "enabled": enabled, "pos": {"x": x, "y": 0}, "scale": scale, "rotation": rotation,
-                   "currentModeId": "1", "modes": [{"id": "1", "size": {"width": w, "height": h}}]})
+                   "currentModeId": "1", "modes": [{"id": "1", "size": {"width": w, "height": h}, "refreshRate": 143.98},
+                                                   {"id": "2", "size": {"width": w, "height": h}, "refreshRate": 60.0}]})
         };
         let said = json!({"outputs": [
             output("eDP-1", false, 0, (2880, 1800), 1.6, 1),
@@ -992,6 +1036,8 @@ mod tests {
         let rect = |x, y, w, h| Rect { x, y, w, h };
         assert_eq!(m.area, rect(1920.0, 0.0, 1080.0, 1920.0));
         assert_eq!(m.layout, rect(0.0, 0.0, 3000.0, 1920.0));
+        // Its current mode's refresh, not the fastest it has (a mirror goes at what the screen draws).
+        assert_eq!(m.hz, Some(144));
         // Turned and flipped (KScreen's 128) stands as high as its plain turn.
         let flipped = json!({"outputs": [output("DP-1", true, 0, (1920, 1080), 1.0, 128)]});
         let m = kscreen_biggest(&flipped).unwrap();
@@ -1255,6 +1301,40 @@ mod tests {
         assert!(applied[1].4); // the primary flag stays on the right display
         assert_eq!((applied[2].0, applied[2].1), (6000, 0));
     }
+    /// A mirror goes at the biggest monitor's current refresh: a 144 Hz external screen beside a 60 Hz laptop's.
+    #[test]
+    fn the_biggest_monitors_refresh() {
+        let big = || {
+            let mut big = monitor("DP-1", 3840, 2160);
+            big.1[0].3 = 143.98;
+            let mut other = Props::new();
+            other.insert("is-current".into(), false.into());
+            big.1.push((
+                "3840x2160@60".into(),
+                3840,
+                2160,
+                60.0,
+                1.0,
+                vec![1.0],
+                other,
+            ));
+            big
+        };
+        let logical = |m: &Monitor, x| (x, 0, 1.0, 0, false, vec![m.0.clone()], Props::new());
+        let (laptop, big) = (monitor("eDP-1", 2560, 1600), big());
+        let layout = vec![logical(&laptop, 0), logical(&big, 2560)];
+        let state = (1, vec![laptop, big], layout, Props::new());
+        assert_eq!(biggest_hz(&state), Some(144));
+        let laptop = monitor("eDP-1", 2560, 1600);
+        let layout = vec![logical(&laptop, 0)];
+        let alone = (1, vec![laptop], layout, Props::new());
+        assert_eq!(biggest_hz(&alone), Some(60));
+        assert_eq!(biggest_hz(&(1, vec![], vec![], Props::new())), None);
+        assert_eq!(whole_hz(59.94), Some(60));
+        assert_eq!(whole_hz(0.0), None);
+        assert_eq!(whole_hz(f64::NAN), None);
+    }
+
     #[test]
     fn keeps_the_captured_refresh_rate() {
         let mut main = monitor("main", 2560, 1440);

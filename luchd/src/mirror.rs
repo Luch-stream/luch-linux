@@ -87,19 +87,96 @@ struct Picture {
     profile: Option<&'static str>,
     /// A frame every 1/fps s even on a still screen (a sink), not every 2/fps s.
     steady: bool,
-    /// Pictures a second: FPS, or a sink's mode's rate (a sink offering 1080p30 but 640x480 at 60 gets 30).
+    /// Pictures a second: a Luch receiver's by luch_proto::rate (PROTOCOL.md 5, "Frame rate"), or a sink's mode's
+    /// rate (a sink offering 1080p30 but 640x480 at 60 gets 30).
     fps: u32,
     /// The portal's path: how it encodes (luch-kms encodes by itself).
     encoding: Encoding,
+    /// The refresh of the screen shown (display::screen_hz), 0 when it is not known.
+    screen_hz: u32,
 }
 
-/// How often a picture goes out on a still screen (ms): at half the rate for a Luch receiver; at the full rate for a
-/// sink, which buffers a number of frames rather than a time, so fewer frames would mean more delay.
+/// The rate a capture is held to before it is encoded (Pacer, videorate, luch-kms' --max-fps), None for every
+/// picture the screen draws: a sink always (it was promised its mode's rate and buffers frames); a rate below the
+/// full 60 (a Cast TV noted dropping frames); and a screen that draws faster than the picture goes (a 144 Hz laptop
+/// for a 60 Hz TV), so the receiver gets the rate its start said and the encoder its bits per picture.
+fn pace(pic: &Picture) -> Option<u32> {
+    (pic.steady || pic.fps < FPS || pic.screen_hz > pic.fps).then_some(pic.fps)
+}
+
+/// Whether a session's rate is a Luch receiver's own (luch_proto::rate): one of ours, alone. A sink and a Cast TV
+/// have theirs agreed, a browser and a group stay at 60 (a group's members would each need theirs).
+fn luch_rate(t: &Target) -> bool {
+    t.sink.is_none()
+        && t.cast.is_none()
+        && t.ws.is_none()
+        && t.group.is_none()
+        && t.welcome.is_object()
+}
+
+/// The person's top rate: `LUCH_FPS` (a number, or `auto`), else the kept one (`MaxFps` on D-Bus, set_chosen_fps);
+/// None for Auto.
+pub fn chosen_fps() -> Option<u32> {
+    let read = |v: &str| v.trim().parse::<u32>().ok().filter(|&n| n > 0);
+    match std::env::var("LUCH_FPS") {
+        Ok(v) if !v.trim().is_empty() => read(&v),
+        _ => crate::saved_choices(MAX_FPS_FILE)
+            .get(ALL)
+            .and_then(|v| read(v)),
+    }
+}
+
+/// Keeps the person's top rate (0: Auto) for `chosen_fps`, in ~/.config/luch/max-fps.
+pub fn set_chosen_fps(fps: u32) {
+    crate::save_choice(MAX_FPS_FILE, ALL, &fps.to_string());
+}
+
+const MAX_FPS_FILE: &str = "max-fps";
+/// The one line of MAX_FPS_FILE: the rate is the person's for every receiver.
+const ALL: &str = "*";
+
+/// The most a second an encoding makes: the GPU's (VA-API, and luch-kms on it) as fast as any screen, the processor's
+/// encoders and the VPU 60 (PROTOCOL.md 5, "Frame rate").
+fn encoder_max(encoding: Encoding) -> u32 {
+    match encoding {
+        Encoding::Va => luch_proto::rate::MAX_FPS,
+        Encoding::Gst(_) | Encoding::Ffmpeg(_) => FPS,
+    }
+}
+
+/// A rung's rate for the Luch receiver of `welcome` (luch_proto::rate::pick_fps; None: any other, FPS): its
+/// picture's codec and size, how fast this screen draws, its encoder and the person's choice.
+fn rung_fps(
+    welcome: Option<&Value>,
+    codec: &str,
+    size: Size,
+    encoding: Encoding,
+    screen_hz: Option<u32>,
+    chosen: Option<u32>,
+) -> u32 {
+    let Some(welcome) = welcome else {
+        return FPS;
+    };
+    luch_proto::rate::pick_fps(
+        welcome,
+        codec,
+        (size.width, size.height),
+        luch_proto::rate::Sender {
+            screen_hz,
+            encoder_max: encoder_max(encoding),
+            chosen,
+        },
+    )
+}
+
+/// How often a picture goes out on a still screen (ms): at half the rate for a Luch receiver, and never more often
+/// than at half of 60 (a still screen at 240 a second would only spend the network); at the full rate for a sink,
+/// which buffers a number of frames rather than a time, so fewer frames would mean more delay.
 fn keepalive_ms(steady: bool, fps: u32) -> u32 {
     if steady {
-        1000 / fps
+        1000 / fps.max(1)
     } else {
-        2000 / fps
+        2000 / fps.clamp(1, FPS)
     }
 }
 
@@ -4015,7 +4092,7 @@ fn pipeline(
             format!(
                 "{}{square}! queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream \
                  {encode}! appsink name=v sync=false max-buffers=1 drop=true ",
-                crate::x11::ximagesrc(g, FPS)
+                crate::x11::ximagesrc(g, pic.fps)
             )
         }
         None => String::new(),
@@ -4225,11 +4302,9 @@ fn fitted((w, h): (i32, i32), (bw, bh): (i32, i32)) -> (i32, i32) {
 /// H.264 on the VPU (luch-hantro-enc, hantro.rs) after BGRx of any size up to the stream's: placed in its middle
 /// with black bars at `pic.size`, at the show's rate, keyframes when asked as x264enc's.
 fn vpu_encoder(pic: Picture) -> String {
-    let pace = if pic.steady {
-        format!("! videorate drop-only=true max-rate={} ", pic.fps)
-    } else {
-        String::new()
-    };
+    let pace = pace(&pic)
+        .map(|f| format!("! videorate drop-only=true max-rate={f} "))
+        .unwrap_or_default();
     format!(
         "{pace}! {} name=venc width={} height={} bitrate={} ! video/x-h264,stream-format=byte-stream,alignment=au ",
         crate::hantro::ELEMENT,
@@ -4259,11 +4334,9 @@ fn cpu_convert(size: Size) -> String {
 /// keyframe only when asked for (force-key-unit from `wire`) with its SPS and PPS, a one-frame VBV, Annex B access
 /// units. A sink's steady pace is kept before it (videorate): an encoded frame cannot be dropped after it.
 fn gst_encoder(e: &str, pic: Picture) -> String {
-    let pace = if pic.steady {
-        format!("! videorate drop-only=true max-rate={} ", pic.fps)
-    } else {
-        String::new()
-    };
+    let pace = pace(&pic)
+        .map(|f| format!("! videorate drop-only=true max-rate={f} "))
+        .unwrap_or_default();
     let enc = match e {
         "openh264enc" => format!(
             "openh264enc name=venc usage-type=screen complexity=low rate-control=bitrate bitrate={} \
@@ -5076,8 +5149,9 @@ fn wire(
     let encoder: Arc<Mutex<Option<crate::enc::Encoder>>> = Arc::default();
     let warned = AtomicBool::new(false);
     let dbg = Mutex::new((0f64, 0f64, 0u32));
-    // A sink's pictures at its mode's rate whatever the screen's (the portal may hand out 144 a second).
-    let pacer = pic.steady.then(|| Mutex::new(Pacer::new(pic.fps)));
+    // The picture's rate whatever the screen's (the portal may hand out 144 a second): a sink's mode's, or a Luch
+    // receiver's when the screen draws faster (pace).
+    let pacer = pace(&pic).map(|f| Mutex::new(Pacer::new(f)));
     let t0 = std::time::Instant::now();
     let asink = p
         .by_name("a")
@@ -5794,9 +5868,9 @@ fn kms_options(pic: &Picture) -> String {
             pic.fps
         );
     }
-    // A rate below the full one (a Cast TV noted dropping frames at 60): luch-kms keeps to it.
-    if !pic.steady && pic.fps < FPS {
-        opts += &format!(" --max-fps {}", pic.fps);
+    // A rate below the full one (a Cast TV noted dropping frames at 60), or below the screen's: luch-kms keeps to it.
+    if let Some(f) = pace(pic).filter(|_| !pic.steady) {
+        opts += &format!(" --max-fps {f}");
     }
     // Only for the CPU's rung: an older `luch-kms --serve` refuses what it does not know.
     if pic.encoding != Encoding::Va {
@@ -6590,10 +6664,22 @@ pub async fn run(
     };
 
     let codec = first.codec;
-    let kbps_of = |size: Size| match kbps_for(size.width, size.height) {
+    // A faster picture gets more bits (luch_proto::rate::kbps_at), never more than the receiver takes.
+    let kbps_of = |size: Size, fps: u32| match luch_proto::rate::kbps_at(
+        kbps_for(size.width, size.height),
+        fps,
+    ) {
         k if t.kbps > 0 => k.min(t.kbps),
         k => k,
     };
+    // How fast this computer's screen draws, and the person's top rate: what a Luch receiver's rate is held to.
+    let own_rate = luch_rate(&t);
+    let screen_hz = if own_rate {
+        crate::display::screen_hz().await
+    } else {
+        None
+    };
+    let chosen_fps = chosen_fps();
     let video = (!t.audio_only).then_some(control::Video {
         codec,
         width: size.width,
@@ -6724,7 +6810,15 @@ pub async fn run(
                     );
                 }
                 let size = vpu.size;
-                let kbps = match kbps_of(size) {
+                let fps = rung_fps(
+                    own_rate.then_some(&t.welcome),
+                    codec,
+                    size,
+                    encoding,
+                    screen_hz,
+                    chosen_fps,
+                );
+                let kbps = match kbps_of(size, fps) {
                     k if encoding == Encoding::Gst(crate::hantro::ELEMENT) => k.min(vpu_kbps()),
                     k => k,
                 };
@@ -6736,6 +6830,7 @@ pub async fn run(
                         if let Some(v) = start.get_mut("video") {
                             v["width"] = json!(size.width);
                             v["height"] = json!(size.height);
+                            v["fps"] = json!(fps);
                         }
                         // The TV may ask its person first (START_ANSWER): the person here can stop it meanwhile.
                         let ready = tokio::select! {
@@ -6866,8 +6961,9 @@ pub async fn run(
                         .as_ref()
                         .map(|s| s.fps)
                         .or(t.cast.as_ref().map(|c| c.fps))
-                        .unwrap_or(FPS),
+                        .unwrap_or(fps),
                     encoding,
+                    screen_hz: screen_hz.unwrap_or(0),
                 };
                 luch_proto::crash::set_tag("codec", codec);
                 luch_proto::crash::set_tag(
@@ -8325,6 +8421,7 @@ mod tests {
             steady: false,
             fps: 30,
             encoding: Encoding::Gst("x264enc"),
+            screen_hz: 0,
         };
         let k = black_keyframe(pic).unwrap();
         assert!(
@@ -9334,6 +9431,7 @@ mod tests {
                     steady: false,
                     fps: FPS,
                     encoding: Encoding::Va,
+                    screen_hz: 0,
                 },
             )
             .unwrap();
@@ -9539,6 +9637,7 @@ mod tests {
                 steady: false,
                 fps: FPS,
                 encoding,
+                screen_hz: 0,
             };
             let desc = format!(
                 "videotestsrc is-live=true pattern=ball ! video/x-raw,width=640,height=480,framerate=30/1 \
@@ -9624,6 +9723,7 @@ mod tests {
                 steady: false,
                 fps: FPS,
                 encoding,
+                screen_hz: 0,
             };
             let desc = format!(
                 "videotestsrc is-live=true pattern=ball ! video/x-raw,width=640,height=480,framerate=30/1 \
@@ -10655,6 +10755,7 @@ mod tests {
                 steady: false,
                 fps: FPS,
                 encoding: Encoding::Va,
+                screen_hz: 0,
             },
             false,
             Start::started(&Start::new().0).0,
@@ -11335,6 +11436,7 @@ mod tests {
             steady: false,
             fps: FPS,
             encoding: Encoding::Gst(crate::hantro::ELEMENT),
+            screen_hz: 0,
         };
         let chain = vpu_encoder(pic);
         assert!(chain.contains("luchhantroh264enc name=venc width=1280 height=720 bitrate=4000"));
@@ -11396,6 +11498,7 @@ mod tests {
             steady: false,
             fps: FPS,
             encoding,
+            screen_hz: 0,
         };
         let gpu = kms_options(&pic(AV1, Encoding::Va));
         assert!(gpu.contains("--codec av1"), "{gpu}");
@@ -11425,6 +11528,7 @@ mod tests {
             steady,
             fps,
             encoding: Encoding::Va,
+            screen_hz: 0,
         };
         let kms = kms_options(&pic(true, 30));
         assert!(kms.starts_with("--size 1920x1080 --fps 30 "), "{kms}");
@@ -11443,6 +11547,112 @@ mod tests {
         assert!(!gst_encoder("x264enc", pic(false, FPS)).contains("videorate"));
         assert_eq!(keepalive_ms(true, 30), 33);
         assert_eq!(keepalive_ms(false, FPS), 2000 / FPS);
+    }
+
+    /// A Luch receiver's picture at 120 from a 120 Hz screen goes unpaced, as fast as the screen draws; from a 144 Hz
+    /// screen, or at 60 from a 120 Hz one, every capture keeps to the rate its start said. A still screen's picture
+    /// goes again every 33 ms at any rate.
+    #[test]
+    fn a_luch_receivers_rate_paces_a_faster_screen() {
+        let pic = |fps, screen_hz, encoding| Picture {
+            codec: luch_proto::session::HEVC,
+            size: Size {
+                width: 2560,
+                height: 1600,
+            },
+            kbps: 28_000,
+            profile: None,
+            steady: false,
+            fps,
+            encoding,
+            screen_hz,
+        };
+        assert_eq!(pace(&pic(120, 120, Encoding::Va)), None);
+        assert_eq!(
+            pace(&pic(120, 0, Encoding::Va)),
+            None,
+            "an unknown screen as before"
+        );
+        assert_eq!(
+            pace(&pic(60, 0, Encoding::Va)),
+            None,
+            "60 from an unknown screen as before"
+        );
+        assert_eq!(pace(&pic(120, 144, Encoding::Va)), Some(120));
+        assert_eq!(pace(&pic(60, 120, Encoding::Va)), Some(60));
+        assert_eq!(pace(&pic(50, 60, Encoding::Va)), Some(50), "a 50 Hz TV");
+        let kms = kms_options(&pic(120, 120, Encoding::Va));
+        assert!(
+            kms.starts_with("--size 2560x1600 --fps 120 --kbps 28000 "),
+            "{kms}"
+        );
+        assert!(!kms.contains("--max-fps"), "{kms}");
+        let kms = kms_options(&pic(60, 144, Encoding::Va));
+        assert!(kms.contains("--max-fps 60"), "{kms}");
+        let gst = gst_encoder("x264enc", pic(60, 120, Encoding::Gst("x264enc")));
+        assert!(
+            gst.starts_with("! videorate drop-only=true max-rate=60 "),
+            "{gst}"
+        );
+        assert!(
+            !gst_encoder("x264enc", pic(60, 60, Encoding::Gst("x264enc"))).contains("videorate")
+        );
+        // One picture's worth of bits at its own rate.
+        assert!(
+            gst_encoder("x264enc", pic(120, 120, Encoding::Gst("x264enc")))
+                .contains("vbv-buf-capacity=8 ")
+        );
+        assert_eq!(keepalive_ms(false, 120), 33);
+        assert_eq!(keepalive_ms(false, 240), 33);
+        assert_eq!(keepalive_ms(false, 30), 66);
+        assert_eq!(keepalive_ms(true, 120), 8);
+    }
+
+    /// Each rung's rate: a GPU's to a 120 Hz tablet 120, the processor's 60, a receiver not of ours (or a group's,
+    /// a sink's, a browser's) FPS; the person's choice holds it down.
+    #[test]
+    fn a_rungs_rate() {
+        let tablet = json!({"t": "welcome", "v": 1, "id": "t", "name": "Tablet", "hw": {
+            "display": {"current": "2560x1600@120", "refresh": 120, "modes": ["2560x1600@120", "2560x1600@60"]},
+            "video": {"video/hevc": {"1080p120": true, "2160p60": true}}}});
+        let size = Size {
+            width: 2560,
+            height: 1600,
+        };
+        let hevc = luch_proto::session::HEVC;
+        assert_eq!(
+            rung_fps(Some(&tablet), hevc, size, Encoding::Va, Some(120), None),
+            120
+        );
+        assert_eq!(
+            rung_fps(Some(&tablet), hevc, size, Encoding::Va, Some(144), None),
+            120
+        );
+        assert_eq!(
+            rung_fps(Some(&tablet), hevc, size, Encoding::Va, None, None),
+            60
+        );
+        assert_eq!(
+            rung_fps(Some(&tablet), hevc, size, Encoding::Va, Some(120), Some(90)),
+            90
+        );
+        let cpu = Encoding::Ffmpeg("libx264");
+        assert_eq!(
+            rung_fps(
+                Some(&tablet),
+                luch_proto::session::AVC,
+                size,
+                cpu,
+                Some(120),
+                None
+            ),
+            60
+        );
+        assert_eq!(
+            rung_fps(None, hevc, size, Encoding::Va, Some(120), None),
+            FPS
+        );
+        assert_eq!(luch_proto::rate::kbps_at(kbps_for(2560, 1600), 120), 39_752);
     }
 
     #[tokio::test]
@@ -11476,6 +11686,7 @@ mod tests {
                 steady: false,
                 fps: FPS,
                 encoding: Encoding::Va,
+                screen_hz: 0,
             },
             false,
             Start::started(&Start::new().0).0,

@@ -121,6 +121,10 @@ trait Luch1 {
     #[zbus(property)]
     fn set_watch_device(&self, on: bool) -> zbus::Result<()>;
     #[zbus(property)]
+    fn max_fps(&self) -> zbus::Result<u32>;
+    #[zbus(property)]
+    fn set_max_fps(&self, fps: u32) -> zbus::Result<()>;
+    #[zbus(property)]
     fn speakers(&self) -> zbus::Result<bool>;
     #[zbus(property)]
     fn set_speakers(&self, on: bool) -> zbus::Result<()>;
@@ -175,7 +179,7 @@ const USAGE: &str = "usage: luchctl [--pick] [car [on|off|connect HOST:PORT|scre
                 | media [r] [play|pause|toggle|seek m:ss|skip s|rate x|audio id|sub id|sub off|next|prev|photo n|watch]
                 | control [r] [play|pause|toggle|next|prev|stop|skip <s>] | move [r] <to>
                 | volume [r] [0..100|+|-|mute|unmute] | page [r] next|prev|<n> | blank [r] on|off
-                | present [r] <file> | quiet [ask|on|off] | watch-device [on|off] | browser install
+                | present [r] <file> | quiet [ask|on|off] | watch-device [on|off] | max-fps [N|auto] | browser install
                 | tray [auto|on|off] | desktop [install|remove gnome-shell|plasma|phosh|nautilus|dolphin]
                 | pair [r] [code] | paired | forget <r> | web [allow|deny <code> | forget <n>]
                 | asks [<r> allow|allow_always|deny | <r> setting [first|ask|never]]
@@ -224,6 +228,7 @@ const USAGE: &str = "usage: luchctl [--pick] [car [on|off|connect HOST:PORT|scre
        known forget: luchd forgets a receiver it has talked to (no longer offered to turn on); its pairing stays
        quiet: hide notification banners while presenting or mirroring (ask: the GNOME extension asks once)
        watch-device: watch the TV's heat (off by default): on, a hot TV shows a badge over the picture
+       max-fps: the most pictures a second a mirror goes at (auto: as fast as this screen and the TV go)
        from the next mirroring on
        tray: the tray icon; auto shows it where the desktop has a tray and neither Luch's GNOME extension nor its
        KDE widget is on
@@ -1031,6 +1036,20 @@ async fn run(args: &[String]) -> Result<(), String> {
         }
         ["watch-device", w] if *w == "on" || *w == "off" => {
             p.set_watch_device(*w == "on").await.map_err(e)?
+        }
+        ["max-fps"] => match p.max_fps().await.map_err(e)? {
+            0 => println!("auto"),
+            n => println!("{n}"),
+        },
+        ["max-fps", v] => {
+            let fps = if *v == "auto" {
+                0
+            } else {
+                v.parse::<u32>().map_err(|_| {
+                    format!("max-fps: a number of pictures a second or auto, not {v}")
+                })?
+            };
+            p.set_max_fps(fps).await.map_err(e)?
         }
         ["quiet", mode] if ["ask", "on", "off"].contains(mode) => {
             p.set_quiet(mode).await.map_err(e)?
