@@ -221,11 +221,19 @@ static EGLDisplay egl_init(const char *render) {
         d = eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, NULL);
         fprintf(stderr, "luch-kms: EGL device: default (no match for %s)\n", render ? render : "?");
     }
-    if (d == EGL_NO_DISPLAY || !eglInitialize(d, NULL, NULL)) DIE("EGL init failed");
+    if (d == EGL_NO_DISPLAY || !eglInitialize(d, NULL, NULL))
+        DIE("EGL init failed on %s (EGL error 0x%x)", render ? render : "the default GPU", eglGetError());
     eglBindAPI(EGL_OPENGL_ES_API);
     const EGLint ctx_attr[] = { EGL_CONTEXT_MAJOR_VERSION, 3, EGL_NONE };
     EGLContext ctx = eglCreateContext(d, EGL_NO_CONFIG_KHR, EGL_NO_CONTEXT, ctx_attr);
-    if (ctx == EGL_NO_CONTEXT || !eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, ctx)) DIE("EGL context failed");
+    // The shaders are GLSL ES 3.00 with external images: a GPU whose driver has no OpenGL ES 3 (LUCH-B4: nouveau on
+    // an older NVIDIA), or no config-less context, cannot convert the screen. Said with what the driver is.
+    if (ctx == EGL_NO_CONTEXT || !eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, ctx)) {
+        EGLint e = eglGetError();
+        const char *vendor = eglQueryString(d, EGL_VENDOR);
+        DIE("EGL context failed on %s: no OpenGL ES 3 context there (EGL error 0x%x, %s)",
+            render ? render : "the default GPU", e, vendor ? vendor : "EGL vendor unknown");
+    }
     img_to_tex = (void *)eglGetProcAddress("glEGLImageTargetTexture2DOES");
     if (!img_to_tex) DIE("no glEGLImageTargetTexture2DOES");
     return d;
