@@ -2955,6 +2955,7 @@ dependencies = [
  "gstreamer-app",
  "gstreamer-video",
  "libc",
+ "luch-i18n",
  "luch-latency",
  "luch-proto",
  "rcgen",

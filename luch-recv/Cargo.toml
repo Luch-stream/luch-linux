@@ -7,6 +7,8 @@ description = "Luch receiver for Linux: shows a phone's (or any sender's) screen
 
 [dependencies]
 luch-proto = { workspace = true, features = ["crypt", "crash"] }
+# Its words in Fluent files, one per language (lang/*.ftl).
+luch-i18n.workspace = true
 zbus = { workspace = true, optional = true }
 tokio.workspace = true
 serde_json = "1"
@@ -50,6 +52,7 @@ name = "core"
 required-features = ["testing"]
 
 [dev-dependencies]
+luch-i18n = { workspace = true, features = ["check"] }
 # The welcome checked against protocol/schema.
 luch-proto = { workspace = true, features = ["crypt", "crash", "schema"] }
 # The tone detector, to prove the playout has no crackle.
