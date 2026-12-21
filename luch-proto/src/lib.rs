@@ -1,7 +1,7 @@
 //! The Luch protocol as every implementation shares it: constants, the control channel's lines and messages
 //! (`control`), the control messages protocol/schema writes down as types (`msg`, checked against the schema with the
 //! `schema` feature), a mirror's colour, SDR or HDR (`color`), the media datagram (`wire`) and its redundant sound
-//! copies (`red`), the session numbers (`session`), H.264 parameter sets that a decoder shows at once (`h264`), the
+//! copies (`red`), the session numbers (`session`) and a mirror's frame rate (`rate`), H.264 parameter sets that a decoder shows at once (`h264`), the
 //! TV's volume and battery as senders show them (`levels`), whether a mirror's missing picture is said and why (`no_picture`), what it shows and the controls for it (`show`), the text
 //! rule for what others made up (`text`), a problem report's files and a TV's report that a computer joins
 //! (`report_files`), Wi-Fi Display's information elements and the frames around them (`wfd`), when a search for
@@ -25,6 +25,7 @@ pub mod levels;
 pub mod msg;
 pub mod no_picture;
 pub mod pair_ask;
+pub mod rate;
 pub mod red;
 pub mod report_files;
 #[cfg(feature = "schema")]

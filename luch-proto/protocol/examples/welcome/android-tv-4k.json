@@ -7,9 +7,9 @@
  "sleep":"on","volume":{"level":40,"muted":false},"show":{"kind":"media","from":{"id":"5f0c3a52-8d7e-4c1b-9a51-2b7d0e9f4c10","name":"Linux Laptop"},"title":"Big Buck Bunny","state":"paused","pos":61.0,"dur":596.5,"rate":1.0,"live":false,"can":["play","pause","toggle","seek","skip","stop"]},"sdk":34,
  "limits":{"audio_latency_ms":20,"limits":[]},"sync":{"v":1,"clock":true,"probe":true,"mic":false},
  "hw":{"video":{
-   "video/avc":{"decoder":"c2.mtk.avc.decoder","max":"4096x2304","1080p60":true,"1080p120":true,"2160p30":true,"2160p60":true,"10bit":false,"low_latency":true},
-   "video/hevc":{"decoder":"c2.mtk.hevc.decoder","max":"4096x2304","1080p60":true,"1080p120":true,"2160p30":true,"2160p60":true,"10bit":true,"low_latency":true},
-   "video/av01":{"decoder":"c2.mtk.av1.decoder","max":"4096x2304","1080p60":true,"1080p120":false,"2160p30":true,"2160p60":true,"10bit":true,"low_latency":true}},
+   "video/avc":{"decoder":"c2.mtk.avc.decoder","max":"4096x2304","1080p60":true,"1080p120":true,"2160p30":true,"2160p60":true,"2160p120":false,"10bit":false,"low_latency":true},
+   "video/hevc":{"decoder":"c2.mtk.hevc.decoder","max":"4096x2304","1080p60":true,"1080p120":true,"2160p30":true,"2160p60":true,"2160p120":false,"10bit":true,"low_latency":true},
+   "video/av01":{"decoder":"c2.mtk.av1.decoder","max":"4096x2304","1080p60":true,"1080p120":false,"2160p30":true,"2160p60":true,"2160p120":false,"10bit":true,"low_latency":true}},
   "audio":["audio/opus","audio/pcm","audio/ac3","audio/eac3","audio/mp4a-latm","audio/mpeg","audio/vorbis"],"audio_red":true,
   "play":{"v":1,"video":{
    "video/hevc":{"decoder":"c2.mtk.hevc.decoder","hw":true,"max":"3840x2160","max_fps":60,"fps":{"2160":60,"1440":60,"1080":60,"720":60,"480":60},

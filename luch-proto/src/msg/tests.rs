@@ -442,6 +442,7 @@ fn every_field() -> Welcome {
         p1080_120: Some(false),
         p2160_30: Some(true),
         p2160_60: Some(true),
+        p2160_120: Some(false),
         ten_bit: Some(true),
         low_latency: Some(true),
     };

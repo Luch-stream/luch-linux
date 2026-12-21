@@ -250,6 +250,12 @@ pub struct VideoDecoder {
     )]
     pub p2160_60: Option<bool>,
     #[serde(
+        rename = "2160p120",
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient"
+    )]
+    pub p2160_120: Option<bool>,
+    #[serde(
         rename = "10bit",
         skip_serializing_if = "Option::is_none",
         deserialize_with = "lenient"

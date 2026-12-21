@@ -168,6 +168,7 @@
         "1080p120": {"type": "boolean"},
         "2160p30": {"type": "boolean"},
         "2160p60": {"type": "boolean"},
+        "2160p120": {"description": "It decodes 3840x2160 at 120 frames a second: a sender's mirror above 1920x1088 goes over 60 only when this is not false (PROTOCOL.md 5, Frame rate).", "type": "boolean"},
         "10bit": {"description": "It decodes a 10-bit profile.", "type": "boolean"},
         "low_latency": {"description": "It has a low-latency mode (Android 11 FEATURE_LowLatency).", "type": "boolean"}
       }
@@ -183,7 +184,7 @@
         "output": {"description": "The mode the screen really runs at, turned like current: a TV drawing its menus at 1920x1080 on a 3840x2160 panel says current 1920x1080@60 and output 3840x2160@60. Only the Android receiver sends it (Android 6+); a welcome without it is read as output equal to current. Every sender aims at it by the rule of PROTOCOL.md 5.", "$ref": "common.json#/$defs/mode"},
         "modes": {"description": "The screen's modes, in its natural orientation.", "type": "array", "items": {"$ref": "common.json#/$defs/mode"}},
         "rotation": {"description": "Degrees the screen is turned from its natural orientation.", "enum": [0, 90, 180, 270]},
-        "refresh": {"description": "The refresh rate now, hertz.", "type": "integer", "minimum": 0},
+        "refresh": {"description": "The refresh rate now, hertz. A sender's mirror goes at the fastest of it, current's rate and the modes of the panel's size (PROTOCOL.md 5, Frame rate).", "type": "integer", "minimum": 0},
         "density": {"description": "Pixels per point (Android dp) at current: 2.4375 on a phone drawing at 1080x2404, 2 on an iPad.", "type": "number", "exclusiveMinimum": 0},
         "hdr": {
           "description": "The HDR formats the screen shows; [] for none. Older Mac and Windows receivers sent false (protocol/legacy).",
