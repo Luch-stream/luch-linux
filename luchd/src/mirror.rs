@@ -6571,8 +6571,7 @@ pub async fn run(
         Some(shared) => fit_shape(b, shared),
         None => b,
     };
-    let the_box = size;
-    let mut size = shaped(the_box, shared);
+    let mut size = shaped(size, shared);
     let _mode = if t.kms && t.mirror169 {
         switch_to_16x9(size.width).await
     } else {
@@ -7907,8 +7906,9 @@ pub async fn run(
         if let Some(standing) = turned {
             // The same rung at the screen's new shape: a new start in the same session (new ports, a new key), as
             // for a rung of another size.
+            // The picture's box turned with it (its pixels kept: 540x1080 goes on as 1080x540), the new shape in it.
             shared = Some((standing.width as i32, standing.height as i32));
-            let next = shaped(the_box, shared);
+            let next = shaped(turned_box(size), shared);
             eprintln!(
                 "{}",
                 crate::ladder::again_line(codec, (next.width, next.height), "the screen turned")
@@ -8048,6 +8048,14 @@ fn turn_restarts(own_shape: bool, group: bool, picture: Size, standing: Size) ->
         Turned::InAGroup
     } else {
         Turned::Again
+    }
+}
+
+/// A picture's box turned into the other shape: its width and height swapped.
+fn turned_box(size: Size) -> Size {
+    Size {
+        width: size.height,
+        height: size.width,
     }
 }
 
@@ -8642,9 +8650,14 @@ mod tests {
             turn_restarts(true, true, portrait, s(1440, 720)),
             Turned::InAGroup
         );
-        // the box at the new shape: a portrait screen in a 1920x1080 box, then on its side
-        assert_eq!(fit_shape(s(1920, 1080), (720, 1440)), s(540, 1080));
-        assert_eq!(fit_shape(s(1920, 1080), (1440, 720)), s(1920, 960));
+        // the box at the new shape: the portrait picture's box turned, the screen on its side in it, and back
+        assert_eq!(fit_shape(turned_box(portrait), (1440, 720)), s(1080, 540));
+        assert_eq!(fit_shape(turned_box(s(1080, 540)), (720, 1440)), portrait);
+        // a 16:10 tablet's landscape picture turned: the portrait screen within the turned box
+        assert_eq!(
+            fit_shape(turned_box(s(1728, 1080)), (1200, 1920)),
+            s(1080, 1728)
+        );
     }
 
     /// The portal's stream says its shape as it stands: the panel's portrait buffers, then turned on its side by
