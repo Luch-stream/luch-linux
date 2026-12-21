@@ -8,6 +8,7 @@ use crate::{messages::ReceiverSettings, receivers::Receiver, theme::icon};
 impl Draw<'_> {
     pub(super) fn details(&mut self, ui: &mut Ui, r: &Receiver) {
         ui.separator();
+        self.way(ui, r);
         let Some(settings) = self.model.receiver_settings.get(&r.id).cloned() else {
             ui.vertical_centered(|ui| {
                 ui.label(
@@ -31,6 +32,40 @@ impl Draw<'_> {
             let note = RichText::new(self.texts.t("next-show")).small();
             ui.label(note.color(self.p.muted));
         }
+    }
+
+    /// How the screen goes to a TV reachable several ways (Luch, Cast, AirPlay...): luchd's pick, or one by hand,
+    /// kept for that TV.
+    fn way(&mut self, ui: &mut Ui, r: &Receiver) {
+        if r.ways.len() < 2 {
+            return;
+        }
+        let name = |kind: &str| match kind {
+            "luch" => "Luch".to_string(),
+            "cast" => "Google Cast".to_string(),
+            "airplay" => "AirPlay".to_string(),
+            "miracast" => "Miracast".to_string(),
+            "dlna" => "DLNA".to_string(),
+            "browser" => "Browser".to_string(),
+            other => other.to_string(),
+        };
+        let mut names = vec![self
+            .texts
+            .tf("way-auto", &[("way", &name(&r.ways[0].kind))])];
+        names.extend(r.ways.iter().skip(1).map(|w| name(&w.kind)));
+        let mut chosen = self
+            .model
+            .way(&r.id)
+            .and_then(|k| r.ways.iter().skip(1).position(|w| w.kind == k))
+            .map_or(0, |i| i + 1);
+        ui.label(self.texts.t("way"));
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        if widgets::segmented(ui, &self.p, &refs, &mut chosen) {
+            let kind = (chosen > 0).then(|| r.ways[chosen].kind.clone());
+            self.out.extend(self.model.pick_way(&r.id, kind.as_deref()));
+        }
+        let hint = RichText::new(self.texts.t("way-hint")).small();
+        ui.label(hint.color(self.p.muted));
     }
 
     /// "More Settings", open or not.

@@ -523,11 +523,24 @@ async fn run(luchd: LuchProxy<'static>, command: Command, events: Events) {
     match command {
         Command::Mirror(request) => {
             let (id, source) = (request.id.as_str(), request.source.as_str());
+            // By the way picked for it, when one was; the card's show stays the row's.
+            let to = request.way.as_deref().unwrap_or(id);
             let answer = match request.size {
-                Some((width, height)) => luchd.mirror_sized(id, source, width, height).await,
-                None => luchd.mirror(id, source).await,
+                Some((width, height)) => luchd.mirror_sized(to, source, width, height).await,
+                None => luchd.mirror(to, source).await,
             };
             events.send(Event::Mirrored(id.into(), answer.map_err(words)));
+        }
+        Command::SaveWays(ways) => {
+            if let Some(path) = crate::prefs::ways_path(|name| std::env::var_os(name)) {
+                let written = path
+                    .parent()
+                    .map_or(Ok(()), std::fs::create_dir_all)
+                    .and_then(|()| std::fs::write(&path, crate::prefs::format_ways(&ways)));
+                if let Err(e) = written {
+                    eprintln!("[luch-gui] {}: {e}", path.display());
+                }
+            }
         }
         Command::MirrorGroup(group) => {
             let answer = luchd

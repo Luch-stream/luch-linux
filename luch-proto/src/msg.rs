@@ -180,10 +180,6 @@ pub struct Welcome {
     /// "ok" or "bad".
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub token: Option<String>,
-    /// The receiver turns a sender's picture as the sender's `display` says (PROTOCOL.md 4, Turning); left out by
-    /// one that does not.
-    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
-    pub turns: Option<bool>,
 }
 
 impl Message for Welcome {

@@ -60,6 +60,9 @@ close = Закрыть
 
 ## A receiver's settings
 
+way = Способ
+way-auto = Авто ({ $way })
+way-hint = Как экран попадёт на этот ТВ. Запоминается для него; действует со следующего показа.
 sound = Звук
 sound-auto = Авто
 sound-on = Без задержки

@@ -47,8 +47,6 @@ struct Seen {
     frames: usize,
     /// What the receiver put on the screen and took down.
     told: Vec<String>,
-    /// How far the picture was turned clockwise, each time.
-    turns: Vec<u32>,
 }
 
 struct Rec(Arc<Mutex<Seen>>);
@@ -68,9 +66,6 @@ impl VideoOut for Pic {
     }
     fn wants_keyframe(&self) -> bool {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).wants_key
-    }
-    fn turn(&self, clockwise: u32) {
-        self.0.lock().unwrap().turns.push(clockwise);
     }
 }
 
@@ -92,7 +87,6 @@ impl Media for Rec {
             model: "Test".into(),
             max: (1920, 1080),
             input: false,
-            turns: true,
         }
     }
     fn video(&self, codec: &str, _: &Value, sender: &str) -> Result<Box<dyn VideoOut>, String> {
@@ -275,41 +269,6 @@ async fn a_decoder_waiting_for_a_key_frame_has_one_asked_for() {
     seen.lock().unwrap().wants_key = false;
     phase(&mut c, 400).await; // what was asked before is read first
     assert_eq!(phase(&mut c, 800).await, 0, "no more once it has one");
-    drop(running);
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-/// PROTOCOL.md 4, Turning: a sender that sends its screen as the panel is says how it stands; the picture is turned
-/// back, (360 - rotation) clockwise, each time it changes.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_senders_turned_screen_is_turned_back() {
-    let seen = Arc::new(Mutex::new(Seen::default()));
-    let (running, mut codes, _, dir) = receiver_with(seen.clone()).await;
-    let host: IpAddr = [127, 0, 0, 1].into();
-    let me = Laptop::new();
-    let (mut c, welcome) = testing::pair(host, running.tls_port, &me, || async {
-        tokio::time::timeout(Duration::from_secs(5), codes.recv())
-            .await
-            .ok()
-            .flatten()
-    })
-    .await
-    .unwrap();
-    assert_eq!(welcome["turns"], true, "{welcome}");
-    c.send(json!({"t": "start", "mode": "mirror",
-        "video": {"codec": "video/avc", "width": 720, "height": 1440, "fps": 60}}))
-        .await;
-    c.until("ready").await.unwrap();
-    for rotation in [0, 270, 270, 180, 90, 0] {
-        c.send(json!({"t": "display", "current": "1440x720@60", "rotation": rotation}))
-            .await;
-        tokio::time::sleep(Duration::from_millis(300)).await;
-    }
-    // Not answered as an unknown message.
-    while let Ok(Some(v)) = tokio::time::timeout(Duration::from_millis(100), c.recv()).await {
-        assert_ne!(v["t"], "error", "{v}");
-    }
-    assert_eq!(seen.lock().unwrap().turns, vec![0, 90, 180, 270, 0]);
     drop(running);
     let _ = std::fs::remove_dir_all(dir);
 }

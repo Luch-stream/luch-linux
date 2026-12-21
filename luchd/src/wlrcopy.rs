@@ -71,13 +71,6 @@ pub struct Screen {
 }
 
 impl Screen {
-    /// What a receiver that turns the picture itself is told (`display`'s rotation, PROTOCOL.md 4, Turning): the
-    /// screen's rotation clockwise from its natural orientation, which the receiver undoes by turning its picture
-    /// (360 - rotation) clockwise.
-    pub fn rotation(&self) -> u32 {
-        (360 - self.turn) % 360
-    }
-
     /// Its size the way it stands now, "WxH".
     pub fn standing(&self) -> (u32, u32) {
         if self.turn % 180 == 90 {
@@ -86,6 +79,21 @@ impl Screen {
             (self.width, self.height)
         }
     }
+}
+
+/// What the VPU is told to turn by (its `rotation`) for a screen turned `turn`: 90 and 270 (on its side, a landscape
+/// picture), 0 for 0 and 180 (a portrait picture: the panel as it is, upside down or not).
+pub fn encoder_turn(turn: u32) -> i32 {
+    if turn % 180 == 90 {
+        turn as i32
+    } else {
+        0
+    }
+}
+
+/// Whether a screen turned `a` and one turned `b` are pictures of the same shape (both portrait or both landscape).
+pub fn same_shape(a: u32, b: u32) -> bool {
+    a % 180 == b % 180
 }
 
 /// The clockwise turn that stands an output's picture upright; None for a mirrored one.
@@ -126,8 +134,8 @@ pub fn screen() -> Option<Screen> {
     })
 }
 
-/// The bus message wlrcopy posts when the screen turned mid-show: its structure's name, with `rotation` (as
-/// Screen::rotation), `width` and `height` (as it stands).
+/// The bus message wlrcopy posts when the screen turned mid-show: its structure's name, with `turn` (clockwise, as
+/// Screen::turn), `width` and `height` (as it stands).
 pub const TURNED: &str = "luch-screen-turned";
 
 fn connect() -> Option<(
@@ -365,25 +373,20 @@ fn run(
         return Err(format!("the compositor copies into {format:#x}, not XRGB"));
     }
     let mut turn = turn_of(s.transform).ok_or("the output is mirrored")?;
-    // The encoder turns the picture only for a receiver that cannot turn it itself (mirror.rs set rotation 0 for one
-    // that can): as the screen stood at the start, for the whole show (the receiver keeps the start's shape). The
-    // VPU cannot turn by 180: such a start goes as the panel is.
-    let encoder_turns = venc.is_some_and(|v| v.property::<i32>("rotation") < 0);
-    if let Some(v) = venc.filter(|_| encoder_turns) {
-        if turn == 180 {
-            eprintln!("[luchd] the screen stands upside down: the VPU cannot turn it by 180, it goes as the panel is");
-        }
-        v.set_property("rotation", if turn == 180 { 0 } else { turn as i32 });
+    // The encoder stands the picture upright as it reads it: on its side (90, 270) turned into a landscape picture;
+    // upright or upside down (0, 180) the panel as it is, a portrait picture.
+    if let Some(v) = venc {
+        v.set_property("rotation", encoder_turn(turn));
     }
     let turned = |turn: u32| {
-        let screen = Screen {
+        let (sw, sh) = Screen {
             width: w,
             height: h,
             turn,
-        };
-        let (sw, sh) = screen.standing();
+        }
+        .standing();
         let msg = gst::Structure::builder(TURNED)
-            .field("rotation", screen.rotation() as i32)
+            .field("turn", turn as i32)
             .field("width", sw as i32)
             .field("height", sh as i32)
             .build();
@@ -495,12 +498,22 @@ fn run(
             }
         }
         pump(&conn, &mut queue, &mut s, 4)?;
-        // The screen turned (the output's transform; the buffers keep the panel's size): said on the bus, where the
-        // show tells a receiver that turns the picture itself, and logs it.
+        // The screen turned (the output's transform; the buffers keep the panel's size). Into the other shape
+        // (portrait and landscape): said on the bus, where the show starts again at the new size. Within the same
+        // shape (90 and 270): the VPU turns the other way, from a new IDR, at the same size.
         match turn_of(s.transform) {
             Some(t) if t != turn => {
+                if same_shape(t, turn) {
+                    if let Some(v) =
+                        venc.filter(|v| v.property::<i32>("rotation") != encoder_turn(t))
+                    {
+                        eprintln!("[luchd] wlroots capture: the screen turned {turn} -> {t}, the VPU turns it by {}", encoder_turn(t));
+                        v.set_property("rotation", encoder_turn(t));
+                    }
+                } else {
+                    turned(t);
+                }
                 turn = t;
-                turned(t);
             }
             _ => {}
         }
@@ -571,4 +584,28 @@ fn run(
         std::mem::forget(pics);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_vpu_stands_a_screen_on_its_side_and_keeps_a_portrait_one() {
+        // on its side: turned into a landscape picture, either way
+        assert_eq!((encoder_turn(90), encoder_turn(270)), (90, 270));
+        // upright or upside down: the panel as it is, a portrait picture
+        assert_eq!((encoder_turn(0), encoder_turn(180)), (0, 0));
+        assert!(same_shape(0, 180) && same_shape(90, 270));
+        assert!(!same_shape(0, 90) && !same_shape(180, 270));
+        let panel = Screen {
+            width: 720,
+            height: 1440,
+            turn: 270,
+        };
+        assert_eq!(panel.standing(), (1440, 720));
+        assert_eq!(Screen { turn: 180, ..panel }.standing(), (720, 1440));
+        assert_eq!(turn_of(Some(wl_output::Transform::_270)), Some(270));
+        assert_eq!(turn_of(Some(wl_output::Transform::Flipped)), None);
+    }
 }

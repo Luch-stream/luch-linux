@@ -52,8 +52,7 @@
       "$ref": "#/$defs/bench"
     },
     "probe": {"description": "The answer to a probe hello (PROTOCOL.md 1b).", "const": true},
-    "token": {"description": "Whether the hello's pairing token was right; absent when it had none (PROTOCOL.md 1e).", "enum": ["ok", "bad"]},
-    "turns": {"description": "The receiver turns a sender's picture as the sender's display message says (PROTOCOL.md 4, Turning): such a sender may send its screen as the panel is and say how it stands. Left out by a receiver that does not.", "const": true}
+    "token": {"description": "Whether the hello's pairing token was right; absent when it had none (PROTOCOL.md 1e).", "enum": ["ok", "bad"]}
   },
   "$defs": {
     "hw": {

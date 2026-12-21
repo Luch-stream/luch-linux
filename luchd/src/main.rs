@@ -1452,9 +1452,17 @@ impl Luch {
     /// X11 desktop recorded by the X server (x11.rs) makes no second screen.
     async fn sources(&self) -> Vec<String> {
         let x11 = x11::route_here(false).await == x11::Route::X11;
+        // What the portal's dialog can give (a wlroots portal: the whole screen only): the window and the menus
+        // offer nothing that would only fail with "cannot show one window".
+        let portal = if x11 {
+            None
+        } else {
+            mirror::portal_source_types().await
+        };
         mirror::available_sources()
             .into_iter()
             .filter(|s| !(x11 && *s == "virtual"))
+            .filter(|s| mirror::portal_gives(s, portal))
             .map(String::from)
             .collect()
     }

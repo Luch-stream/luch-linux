@@ -51,16 +51,18 @@ encoder preset, and packets leave the moment the encoder returns them. Sockets a
 interface, so a full-tunnel VPN never carries the stream. IPv4 and IPv6 alike: a receiver on an IPv6-only
 network is found and reached at its global or link-local IPv6 address, and what luchd listens on takes both.
 
-On a phone with a Rockchip VPU (PinePhone Pro, luch-hantro-enc) and a wlroots compositor (Phosh), luchd copies the
-screen itself into the VPU's buffers (wlroots screencopy) and sends it at the panel's own size: the VPU has no scaler,
-so the `start` says the size it encodes (720x1440), and a receiver that cannot decode that gets frames in memory,
-scaled. A receiver whose welcome says `turns` (luch-recv) gets the screen as the panel is and a `display` with its
-rotation at the start and on every turn (`{"t":"display","current":"1440x720@60","rotation":270}`: clockwise from
-the natural orientation; the receiver turns its picture (360 − rotation) clockwise and fits it), the approach of the
-iOS sender. Any other receiver gets the picture turned by the VPU as the screen stood at the start, for the whole
-show. The VPU's bitrate is capped at 8 Mbit/s (`LUCH_VPU_KBPS`): such a phone's Wi-Fi lost a datagram in a thousand
-at 8 and far more at 20, and every loss is a pause until the next IDR. The Android receiver does not read `turns` and
-`display` from a sender yet; it gets the turned picture.
+The sender alone stands its picture upright; a receiver shows what comes, fitted to its window. When the screen
+turns into the other shape (a phone or tablet from portrait to landscape and back), a receiver shown the screen's own
+shape gets a new `start` in the same session at the new size (720x1440, then 1440x720), as for a rung of another
+size; a turn within the same shape (upside down, or onto the other side) goes on as it is. A receiver of a size of
+its own (Cast, AirPlay the old way, Miracast, DLNA) keeps its 16:9 and gets the picture boxed again in it: bars at
+the sides for a portrait screen, above and below for a landscape one. On a phone with a Rockchip VPU (PinePhone Pro,
+luch-hantro-enc) and a wlroots compositor (Phosh), luchd copies the screen itself into the VPU's buffers (wlroots
+screencopy): the VPU turns a screen on its side as it reads it, and a portrait screen (upright or upside down) goes
+as the panel is. The VPU has no scaler, so the `start` says the size it encodes; a receiver that cannot decode that,
+or one of a size of its own, gets frames in memory, scaled and boxed (720p for a TV that scales what it gets). The
+VPU's bitrate is capped at 8 Mbit/s (`LUCH_VPU_KBPS`): such a phone's Wi-Fi lost a datagram in a thousand at 8 and
+far more at 20, and every loss is a pause until the next IDR.
 
 An encoder the probe opened may still refuse when the show starts (at its real size, with vapostproc's buffers, in
 luch-kms, at its first frames). The show then starts again on the next rung of its ladder: the codec picked first,

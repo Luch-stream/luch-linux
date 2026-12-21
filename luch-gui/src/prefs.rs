@@ -42,6 +42,28 @@ pub fn path(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf>
         .map(|config| config.join("luch").join("gui"))
 }
 
+/// The ways picked by hand for TVs, beside the preferences: `gui-ways`, one `id=kind` line each.
+pub fn ways_path(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    path(var).map(|p| p.with_file_name("gui-ways"))
+}
+
+pub fn parse_ways(text: &str) -> std::collections::HashMap<String, String> {
+    text.lines()
+        .filter_map(|l| l.split_once('='))
+        .filter(|(id, kind)| !id.is_empty() && !kind.is_empty())
+        .map(|(id, kind)| (id.to_string(), kind.to_string()))
+        .collect()
+}
+
+pub fn format_ways(ways: &std::collections::HashMap<String, String>) -> String {
+    let mut lines: Vec<String> = ways
+        .iter()
+        .map(|(id, kind)| format!("{id}={kind}\n"))
+        .collect();
+    lines.sort();
+    lines.concat()
+}
+
 impl Prefs {
     /// `key=value` lines; what is missing or unknown stays as by default.
     pub fn parse(text: &str) -> Prefs {
@@ -102,6 +124,17 @@ mod tests {
         }
         assert_eq!(Prefs::parse("language=tlh\n").language, None);
         assert_eq!(Prefs::parse("theme=neon\nsomething"), Prefs::default());
+    }
+
+    #[test]
+    fn the_ways_picked_are_read_back() {
+        let ways: std::collections::HashMap<String, String> = [
+            ("tv".to_string(), "airplay".to_string()),
+            ("den".into(), "cast".into()),
+        ]
+        .into();
+        assert_eq!(parse_ways(&format_ways(&ways)), ways);
+        assert!(parse_ways("=cast\nbroken\n").is_empty());
     }
 
     #[test]

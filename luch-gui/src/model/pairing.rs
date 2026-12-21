@@ -258,6 +258,7 @@ mod tests {
             id: "tv".into(),
             source: "fast".into(),
             size: None,
+            way: None,
         }
     }
 
@@ -345,6 +346,7 @@ mod tests {
             id: ID.into(),
             source: "fast".into(),
             size: None,
+            way: None,
         };
         m.start(req.clone());
         m.apply(
@@ -391,6 +393,7 @@ mod tests {
             id: ID.into(),
             source: "fast".into(),
             size: None,
+            way: None,
         };
         m.start(req.clone());
         m.apply(
@@ -435,6 +438,7 @@ mod tests {
             id: ID.into(),
             source: "fast".into(),
             size: None,
+            way: None,
         };
         m.start(req.clone());
         m.apply(Event::Mirrored(ID.into(), Err(refused)), Instant::now());
@@ -461,6 +465,7 @@ mod tests {
             id: ID.into(),
             source: "fast".into(),
             size: None,
+            way: None,
         };
         m.start(req.clone());
         let asks = format!("TV asks for pairing: type the code it shows (`luchctl pair {ID}`)");
