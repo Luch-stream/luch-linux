@@ -1,0 +1,383 @@
+# Russian translation of Luch's KDE Plasma widget.
+# SPDX-License-Identifier: GPL-3.0-or-later
+msgid ""
+msgstr ""
+"Project-Id-Version: plasma_applet_toxblh.luch.panel\n"
+"Report-Msgid-Bugs-To: \n"
+"POT-Creation-Date: 2026-12-21 22:47+0000\n"
+"PO-Revision-Date: 2026-12-21 00:00+0000\n"
+"Last-Translator: Luch\n"
+"Language-Team: Russian\n"
+"Language: ru\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=3; plural=(n%10==1 && n%100!=11 ? 0 : n%10>=2 && "
+"n%10<=4 && (n%100<10 || n%100>=20) ? 1 : 2);\n"
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "Luch"
+msgstr "Луч"
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "Showing on %1"
+msgstr "Идёт показ: %1"
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "Show the screen on a TV or phone"
+msgstr "Показать экран на ТВ или телефоне"
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "Luch's service is not running on this computer."
+msgstr "Служба Луча на этом компьютере не запущена."
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "Updating Luch…"
+msgstr "Луч обновляется…"
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "Luch %1 is out"
+msgstr "Вышел Луч %1"
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "%1 digits"
+msgstr "Цифр: %1"
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "Code from the TV"
+msgstr "Код с экрана ТВ"
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "The TV did not show a code (%1). Try again."
+msgstr "ТВ не показал код (%1). Попробуйте снова."
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid ""
+"The TV is connecting another device now (%1). Wait a moment and try again."
+msgstr ""
+"ТВ сейчас подключает другое устройство (%1). Подождите немного и попробуйте "
+"снова."
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "The TV does not take new connections now (%1). Try again later."
+msgstr "ТВ сейчас не принимает новые подключения (%1). Попробуйте позже."
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "The TV did not start connecting (%1). Try again."
+msgstr "ТВ не начал подключение (%1). Попробуйте снова."
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid ""
+"The TV did not confirm the code (%1). Try again: it will show a new code."
+msgstr "ТВ не подтвердил код (%1). Попробуйте снова: он покажет новый код."
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid ""
+"The TV did not confirm itself at the last step (%1). Try again: it will show "
+"a new code."
+msgstr ""
+"ТВ не подтвердил себя на последнем шаге (%1). Попробуйте снова: он покажет "
+"новый код."
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid ""
+"The TV no longer recognises this computer (%1). Connect again: it will show "
+"a new code."
+msgstr ""
+"ТВ больше не узнаёт этот компьютер (%1). Подключитесь снова: он покажет "
+"новый код."
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "The code did not fit (%1). The TV shows a new one: type that."
+msgstr "Код не подошёл (%1). На ТВ теперь новый — введите его."
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "The code did not fit. The TV shows a new one: type that."
+msgstr "Код не подошёл. На ТВ теперь новый — введите его."
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "Where to show the screen"
+msgstr "Куда показывать экран"
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "Update"
+msgstr "Обновить"
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "A show is already running"
+msgstr "Показ уже идёт"
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "Showing to %1. Stop it first, or show to both?"
+msgstr ""
+"Сейчас идёт показ на: %1. Остановить его перед новым или показывать на оба?"
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "Stop it and start"
+msgstr "Остановить и начать"
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "Show to both"
+msgstr "Показывать на оба"
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "Cancel"
+msgstr "Отмена"
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "Pair with %1"
+msgstr "Сопряжение с %1"
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid ""
+"The TV asks first: press Allow on its screen. Its code shows up after that."
+msgstr ""
+"Телевизор сначала спрашивает: нажмите на его экране «Разрешить». Потом он "
+"покажет код."
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid ""
+"This device asks for its AirPlay password. Type it here; later shows need "
+"nothing."
+msgstr ""
+"Устройство просит свой пароль AirPlay. Введите его здесь, дальше ничего не "
+"понадобится."
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "The TV takes the code in %1 s. Type it meanwhile."
+msgstr "Телевизор примет код через %1 с. Введите его пока."
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid ""
+"The first time, the TV shows a code. Type the code on the TV here; later "
+"shows need nothing."
+msgstr ""
+"В первый раз телевизор показывает код. Введите здесь код с экрана ТВ, дальше "
+"ничего не понадобится."
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid ""
+"The first time, the TV shows a six-digit code. Type it here; later shows "
+"need nothing."
+msgstr ""
+"В первый раз телевизор показывает шестизначный код. Введите его здесь, "
+"дальше ничего не понадобится."
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "Password"
+msgstr "Пароль"
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "Pair"
+msgstr "Подключить"
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "Pairing…"
+msgstr "Подключаем…"
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "ready"
+msgstr "готов"
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "showing now"
+msgstr "идёт показ"
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "Show screen"
+msgstr "Показать экран"
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "Stop"
+msgstr "Остановить"
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "Pick a screen"
+msgstr "Выбрать экран"
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "One window"
+msgstr "Одно окно"
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "Second screen"
+msgstr "Второй экран"
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "Luch is not installed"
+msgstr "Луч не установлен"
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "Luch is not running"
+msgstr "Луч не запущен"
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "No receivers found"
+msgstr "Приёмники не найдены"
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid ""
+"The widget needs Luch on this computer. The install opens in a terminal and "
+"asks for the password once."
+msgstr ""
+"Виджету нужен Луч на этом компьютере. Установка откроется в терминале и один "
+"раз спросит пароль."
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "Open the Luch app on the TV, projector or phone in the same network."
+msgstr "Откройте приложение Луч на ТВ, проекторе или телефоне в той же сети."
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "Install Luch"
+msgstr "Установить Луч"
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "Installing…"
+msgstr "Устанавливаем…"
+
+#: packaging/plasmoid/contents/ui/main.qml
+msgid "Start Luch"
+msgstr "Запустить Луч"
+
+#: packaging/plasmoid/contents/ui/plain.mjs
+msgid ""
+"Luch’s service is not running on this computer. Start it: systemctl --user "
+"start luchd"
+msgstr ""
+"Служба Луча на этом компьютере не запущена. Включите её: systemctl --user "
+"start luchd"
+
+#: packaging/plasmoid/contents/ui/plain.mjs
+msgid ""
+"Wi-Fi Direct on this computer isn't ready (its Wi-Fi is reconnecting). Try "
+"again in a moment."
+msgstr ""
+"Wi-Fi Direct на этом компьютере ещё не готов (его Wi-Fi переподключается). "
+"Повторите чуть позже."
+
+#: packaging/plasmoid/contents/ui/plain.mjs
+msgid ""
+"This TV cannot be turned off from here yet. On the TV, open Luch › "
+"Settings › Turn off from a computer."
+msgstr ""
+"Этот ТВ пока нельзя выключать с компьютера. На ТВ откройте Луч → Настройки → "
+"«Выключение с компьютера»."
+
+#: packaging/plasmoid/contents/ui/plain.mjs
+msgid "This TV cannot be turned off from here: it needs Android 9 or newer."
+msgstr "Этот ТВ не выключается по команде: нужен Android 9 или новее."
+
+#: packaging/plasmoid/contents/ui/plain.mjs
+msgid "Wrong code. The TV shows a new one: do it again and type that."
+msgstr "Код не подошёл. На ТВ уже новый код: повторите действие и введите его."
+
+#: packaging/plasmoid/contents/ui/plain.mjs
+msgid ""
+"The TV takes no new tries after wrong codes ({step}): try again in {wait}."
+msgstr ""
+"ТВ не принимает новые попытки после неверных кодов ({step}): попробуйте "
+"снова через {wait}."
+
+#: packaging/plasmoid/contents/ui/plain.mjs
+msgid "The code or password did not fit ({step}). Try again."
+msgstr "Код или пароль не подошёл ({step}). Попробуйте снова."
+
+#: packaging/plasmoid/contents/ui/plain.mjs
+msgid "The TV did not show a code ({step}). Try again."
+msgstr "ТВ не показал код ({step}). Попробуйте снова."
+
+#: packaging/plasmoid/contents/ui/plain.mjs
+msgid ""
+"The TV is connecting another device now ({step}). Wait a moment and try "
+"again."
+msgstr ""
+"ТВ сейчас подключает другое устройство ({step}). Подождите немного и "
+"попробуйте снова."
+
+#: packaging/plasmoid/contents/ui/plain.mjs
+msgid "The TV does not take new connections now ({step}). Try again later."
+msgstr "ТВ сейчас не принимает новые подключения ({step}). Попробуйте позже."
+
+#: packaging/plasmoid/contents/ui/plain.mjs
+msgid "The TV did not start connecting ({step}). Try again."
+msgstr "ТВ не начал подключение ({step}). Попробуйте снова."
+
+#: packaging/plasmoid/contents/ui/plain.mjs
+msgid ""
+"The TV did not confirm the code ({step}). Try again: it will show a new code."
+msgstr "ТВ не подтвердил код ({step}). Попробуйте снова: он покажет новый код."
+
+#: packaging/plasmoid/contents/ui/plain.mjs
+msgid ""
+"The TV did not confirm itself at the last step ({step}). Try again: it will "
+"show a new code."
+msgstr ""
+"ТВ не подтвердил себя на последнем шаге ({step}). Попробуйте снова: он "
+"покажет новый код."
+
+#: packaging/plasmoid/contents/ui/plain.mjs
+msgid ""
+"The TV no longer recognises this computer ({step}). Connect again: it will "
+"show a new code."
+msgstr ""
+"ТВ больше не узнаёт этот компьютер ({step}). Подключитесь снова: он покажет "
+"новый код."
+
+#: packaging/plasmoid/contents/ui/plain.mjs
+msgid "The code is the 6 digits on the TV."
+msgstr "Код — это 6 цифр с экрана ТВ."
+
+#: packaging/plasmoid/contents/ui/plain.mjs
+msgid "The code was not typed in time. Do it again: the TV shows a new code."
+msgstr "Код не ввели вовремя. Повторите действие: ТВ покажет новый код."
+
+#: packaging/plasmoid/contents/ui/plain.mjs
+msgid "The TV said no. Try again and press Allow on the TV."
+msgstr "На ТВ отказали. Повторите и нажмите на ТВ «Разрешить»."
+
+#: packaging/plasmoid/contents/ui/plain.mjs
+msgid "The TV is showing another device. Stop that there, or wait."
+msgstr ""
+"ТВ сейчас занят показом с другого устройства. Остановите его там или "
+"подождите."
+
+#: packaging/plasmoid/contents/ui/plain.mjs
+msgid ""
+"This TV is already showing something from this computer. Stop that first."
+msgstr ""
+"Этот ТВ уже показывает что-то с этого компьютера. Сначала остановите там "
+"показ."
+
+#: packaging/plasmoid/contents/ui/plain.mjs
+msgid ""
+"This TV cannot show the picture the way the others already get it. Stop, "
+"then start again with it ticked too: a way for all is chosen then."
+msgstr ""
+"Этот ТВ не умеет показывать картинку в том виде, в каком её уже получают "
+"остальные. Остановите показ и начните снова, отметив и его: тогда выберется "
+"вид для всех."
+
+#: packaging/plasmoid/contents/ui/plain.mjs
+msgid "Already mirroring to this TV."
+msgstr "Показ на этот ТВ уже идёт."
+
+#: packaging/plasmoid/contents/ui/plain.mjs
+msgid "Luch on the TV is too old for this: update it."
+msgstr "Луч на ТВ слишком старый для этого: обновите его."
+
+#: packaging/plasmoid/contents/ui/plain.mjs
+msgid ""
+"The TV does not answer. Check that it is on and Luch is open on it, then try "
+"again."
+msgstr ""
+"ТВ не отвечает. Проверьте, что он включён и Луч на нём открыт, и повторите."
+
+#: packaging/plasmoid/contents/ui/plain.mjs
+msgctxt "time unit"
+msgid "min"
+msgstr "мин"
+
+#: packaging/plasmoid/contents/ui/plain.mjs
+msgctxt "time unit"
+msgid "s"
+msgstr "с"

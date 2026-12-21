@@ -4,6 +4,8 @@
 // groupDialog.js, the menu items extension.js.
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import {fill} from './words.js';
+
 /**
  * The ready choices. `screen`: this screen and its sound on every TV, all at one delay (rooms, a wall of TVs).
  * `music`: this computer's sound on every TV, as speakers in every room. `split`: the picture on one TV right away
@@ -17,111 +19,46 @@ export const PRESETS = {
 
 export const PRESET_ORDER = ['screen', 'music', 'split'];
 
-const WORDS = {
-    ru: {
-        entry: 'Показать на нескольких ТВ…',
-        title: 'Показать на нескольких ТВ',
-        what: 'Что показать',
+/**
+ * The words in the language gettext picked (`tr`: {gettext}, the Shell's or the tests'; the English here, the rest in
+ * ../po/*.po); `lang` ('en', 'ru' or 'uk') gives the decimal mark.
+ */
+export function words({gettext: _}, lang = 'en') {
+    return {
+        lang,
+        entry: _('Show on several TVs…'),
+        title: _('Show on several TVs'),
+        what: _('What to show'),
         presets: {
-            screen: ['Этот экран на всех ТВ', 'Картинка и звук везде, все в такт'],
-            music: ['Музыка во всех комнатах', 'Только звук этого компьютера, ТВ — как колонки'],
-            split: ['Экран здесь, звук там', 'Картинка на одном ТВ сразу, звук на других — подстроен под неё'],
+            screen: [_('This screen on all TVs'), _('Picture and sound everywhere, all in step')],
+            music: [_('Music in every room'), _('Only this computer’s sound, the TVs as speakers')],
+            split: [_('Screen here, sound there'),
+                _('The picture on one TV at once, its sound on the others, matched to it')],
         },
-        which: 'На каких ТВ',
-        picture: 'картинка',
-        sound: 'звук',
-        more: 'Подробнее',
-        timing: 'Если ТВ отстают друг от друга:',
-        timings: {watch: 'Все в такт (для комнат и стены из ТВ)', interactive: 'Картинка без задержки (для работы и игр)'},
-        start: 'Показать',
-        cancel: 'Отмена',
-        tickTwo: 'Отметьте два ТВ или больше',
-        tickLuch: 'Картинку показывает ТВ с Лучом: отметьте и его, или выберите «Музыка во всех комнатах»',
-        together: names => `Вместе: ${names.join(', ')}`,
-        starting: 'Подстраиваю ТВ друг под друга…',
-        inStep: s => `Все в такт, отстают от экрана на ${s} с`,
-        pictureNow: 'Картинка и звук сразу',
-        soundWaits: ms => `Картинка сразу, звук ждёт её ${ms} мс`,
-        role: {video: 'картинка', audio: 'звук', both: 'картинка и звук'},
-        remove: (name, role) => `Убрать ${name} (${role})`,
-        add: name => `Добавить ${name}`,
-        addTo: 'Добавить к показу на нескольких ТВ',
-        leave: 'Убрать из показа на нескольких ТВ',
-        stopAll: 'Остановить показ на всех ТВ',
-        hereInStep: 'Этот компьютер играет в такт',
-    },
-    uk: {
-        entry: 'Показати на кількох ТБ…',
-        title: 'Показати на кількох ТБ',
-        what: 'Що показати',
-        presets: {
-            screen: ['Цей екран на всіх ТБ', 'Картинка й звук усюди, все в такт'],
-            music: ['Музика в усіх кімнатах', 'Тільки звук цього комп’ютера, ТБ — як колонки'],
-            split: ['Екран тут, звук там', 'Картинка на одному ТБ одразу, звук на інших — підлаштований під неї'],
-        },
-        which: 'На яких ТБ',
-        picture: 'картинка',
-        sound: 'звук',
-        more: 'Докладніше',
-        timing: 'Якщо ТБ відстають один від одного:',
-        timings: {watch: 'Усі в такт (для кімнат і стіни з ТБ)', interactive: 'Картинка без затримки (для роботи та ігор)'},
-        start: 'Показати',
-        cancel: 'Скасувати',
-        tickTwo: 'Позначте два ТБ або більше',
-        tickLuch: 'Картинку показує ТБ з Luch: позначте і його, або виберіть «Музика в усіх кімнатах»',
-        together: names => `Разом: ${names.join(', ')}`,
-        starting: 'Підлаштовую ТБ один під одного…',
-        inStep: s => `Усі в такт, відстають від екрана на ${s} с`,
-        pictureNow: 'Картинка й звук одразу',
-        soundWaits: ms => `Картинка одразу, звук чекає на неї ${ms} мс`,
-        role: {video: 'картинка', audio: 'звук', both: 'картинка й звук'},
-        remove: (name, role) => `Прибрати ${name} (${role})`,
-        add: name => `Додати ${name}`,
-        addTo: 'Додати до показу на кількох ТБ',
-        leave: 'Прибрати з показу на кількох ТБ',
-        stopAll: 'Зупинити показ на всіх ТБ',
-        hereInStep: 'Цей комп’ютер грає в такт',
-    },
-    en: {
-        entry: 'Show on several TVs…',
-        title: 'Show on several TVs',
-        what: 'What to show',
-        presets: {
-            screen: ['This screen on all TVs', 'Picture and sound everywhere, all in step'],
-            music: ['Music in every room', 'Only this computer’s sound, the TVs as speakers'],
-            split: ['Screen here, sound there', 'The picture on one TV at once, its sound on the others, matched to it'],
-        },
-        which: 'On which TVs',
-        picture: 'picture',
-        sound: 'sound',
-        more: 'More options',
-        timing: 'When the TVs lag behind each other:',
-        timings: {watch: 'All in step (rooms, a wall of TVs)', interactive: 'Picture without delay (work, games)'},
-        start: 'Show',
-        cancel: 'Cancel',
-        tickTwo: 'Tick two TVs or more',
-        tickLuch: 'A TV with Luch shows the picture: tick one too, or choose Music in every room',
-        together: names => `Together: ${names.join(', ')}`,
-        starting: 'Matching the TVs to each other…',
-        inStep: s => `All in step, ${s} s behind this screen`,
-        pictureNow: 'Picture and sound right away',
-        soundWaits: ms => `Picture right away, sound waits ${ms} ms for it`,
-        role: {video: 'picture', audio: 'sound', both: 'picture and sound'},
-        remove: (name, role) => `Remove ${name} (${role})`,
-        add: name => `Add ${name}`,
-        addTo: 'Add to the show on several TVs',
-        leave: 'Remove from the show on several TVs',
-        stopAll: 'Stop mirroring on all TVs',
-        hereInStep: 'This computer plays in step',
-    },
-};
-
-/** The words in one language: 'en', 'ru' or 'uk'. */
-export function words(lang) {
-    return WORDS[lang] ?? WORDS.en;
+        which: _('On which TVs'),
+        picture: _('picture'),
+        sound: _('sound'),
+        more: _('More options'),
+        timing: _('When the TVs lag behind each other:'),
+        timings: {watch: _('All in step (rooms, a wall of TVs)'), interactive: _('Picture without delay (work, games)')},
+        start: _('Show'),
+        cancel: _('Cancel'),
+        tickTwo: _('Tick two TVs or more'),
+        tickLuch: _('A TV with Luch shows the picture: tick one too, or choose Music in every room'),
+        together: names => fill(_('Together: %s'), names.join(', ')),
+        starting: _('Matching the TVs to each other…'),
+        inStep: s => fill(_('All in step, %s s behind this screen'), s),
+        pictureNow: _('Picture and sound right away'),
+        soundWaits: ms => fill(_('Picture right away, sound waits %s ms for it'), ms),
+        role: {video: _('picture'), audio: _('sound'), both: _('picture and sound')},
+        remove: (name, role) => fill(_('Remove %s (%s)'), name, role),
+        add: name => fill(_('Add %s'), name),
+        addTo: _('Add to the show on several TVs'),
+        leave: _('Remove from the show on several TVs'),
+        stopAll: _('Stop mirroring on all TVs'),
+        hereInStep: _('This computer plays in step'),
+    };
 }
-
-export const GROUP_WORDS = WORDS;
 
 /** An AirPlay speaker, TV or Mac (luchd's "airplay:" ids): in a group it plays the sound, never the picture. */
 export function isAirPlay(id) {
@@ -193,8 +130,7 @@ export function delayLine(g, t) {
     if (g.mode === 'watch') {
         if (da <= 0)
             return t.starting;
-        const lang = Object.keys(WORDS).find(l => WORDS[l] === t) ?? 'en'; // for the decimal mark
-        return t.inStep((Math.round(da / 10) / 100).toLocaleString(lang));
+        return t.inStep((Math.round(da / 10) / 100).toLocaleString(t.lang ?? 'en')); // the decimal mark
     }
     if (da - dv < 5)
         return t.pictureNow;

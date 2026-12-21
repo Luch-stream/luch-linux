@@ -694,6 +694,8 @@ luch_quick_setting_constructed (GObject *object)
   G_OBJECT_CLASS (parent_class)->constructed (object);
 
   s->self = self;
+  /* The translations in Phosh's process: bound to the plugin's own domain, Phosh keeps its textdomain. */
+  luch_i18n_init (LOCALEDIR);
   s->w = luch_words_for ((const char *const *) g_get_language_names ());
   s->cancel = g_cancellable_new ();
   s->rows = g_ptr_array_new_with_free_func ((GDestroyNotify) luch_row_free);

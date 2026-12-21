@@ -3,6 +3,12 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {asksForPairing, pairingId} from '../luch@toxblh.github.io/code.js';
+import {words} from '../luch@toxblh.github.io/words.js';
+import {translator} from './gettext.mjs';
+
+// The menu's words in each language, as the Shell reads them from the .po files compiled into locale/.
+const LANGS = ['en', 'ru', 'uk'];
+const T = Object.fromEntries(LANGS.map(l => [l, words(translator(l))]));
 
 const ext = readFileSync(new URL('../luch@toxblh.github.io/extension.js', import.meta.url), 'utf8');
 const luchd = readFileSync(new URL('../../luchd/src/main.rs', import.meta.url), 'utf8');
@@ -84,9 +90,9 @@ test('a TV with Cast offers mirroring, a DLNA one only when luchd says it mirror
     assert.ok(canMirror('dlna:5f1c2e3d-0000-1000-8000-0123456789ab', {can: ['mirror', 'media'], screen_ms: 3000}));
     // A screen seconds late says so where it is offered: the first way of showing and the row's line.
     assert.match(ext, /source === 'fast' && slow \? T\.screenSlow : SOURCE_WORDS\[source\]/);
-    assert.match(ext, /screenSlow: 'Screen \(DLNA\): several seconds late',/);
-    assert.match(ext, /screenSlow: 'Экран \(DLNA\): задержка несколько секунд',/);
-    assert.match(ext, /screenSlow: 'Екран \(DLNA\): затримка кілька секунд',/);
+    assert.equal(T.en.screenSlow, 'Screen (DLNA): several seconds late');
+    assert.equal(T.ru.screenSlow, 'Экран (DLNA): задержка несколько секунд');
+    assert.equal(T.uk.screenSlow, 'Екран (DLNA): затримка кілька секунд');
     assert.match(ext, /const what = Rows\.click\(tv, this\._picked\.get\(id\)\);/);
     const tvs = readFileSync(new URL('../../luchd/src/tv/mod.rs', import.meta.url), 'utf8');
     assert.match(tvs, /Kind::Cast => &\[\s*"mirror"/);
@@ -138,7 +144,7 @@ test('a show over Wi-Fi Direct says each step in its row, and the Allow on the T
     assert.equal(progressLine('not json', t), null);
     assert.match(ext, /<signal name="MirrorProgress"><arg name="id" type="s"\/><arg name="state" type="s"\/><\/signal>/);
     assert.match(ext, /if \(s\.step === 'allow'\)\n\s*Main\.notify\(T\.allowOnTv\(name\), ''\);/);
-    assert.match(ext, /miracast: 'Miracast TVs over Wi-Fi Direct'/);
+    assert.equal(T.en.rungs.miracast, 'Miracast TVs over Wi-Fi Direct');
 });
 
 test('the menu follows a direct connection, and only while it is under way', () => {
@@ -166,8 +172,8 @@ test('every property the menu reads or sets is one luchd serves', () => {
 });
 
 test('watching the TV has words in every language', () => {
-    const words = [...ext.matchAll(/watchDevice: '([^']+)'/g)].map(m => m[1]);
-    assert.equal(words.length, 3);
+    const words = LANGS.map(l => T[l].watchDevice);
+    assert.equal(new Set(words).size, 3);
     assert.ok(words.some(w => w.startsWith('Watch the TV')));
     assert.ok(words.some(w => w.startsWith('Следить')));
     assert.ok(words.some(w => w.startsWith('Стежити')));
@@ -176,7 +182,8 @@ test('watching the TV has words in every language', () => {
 });
 
 test('the mirror mode has its three choices, auto shown as the balance, and luchd takes each', () => {
-    assert.equal([...ext.matchAll(/mirrorModes: \{latency: /g)].length, 3);
+    for (const l of LANGS)
+        assert.deepEqual(Object.keys(T[l].mirrorModes), ['latency', 'balance', 'quality'], l);
     assert.match(ext, /for \(const each of \['latency', 'balance', 'quality'\]\)/);
     assert.match(ext, /mirrorMode === 'auto' \? 'balance'/);
     assert.match(ext, /<property name="DefaultMirrorMode" type="s" access="readwrite"\/>/);
@@ -185,9 +192,11 @@ test('the mirror mode has its three choices, auto shown as the balance, and luch
 });
 
 test('the sound format has its three choices in every language, and luchd takes each', () => {
-    for (const lang of [...ext.matchAll(/soundFormats: \{auto: '([^']+)', opus: '([^']+)', pcm: '([^']+)'\}/g)])
-        assert.ok(lang[2].startsWith('Opus') && lang[3].startsWith('PCM'), lang[0]);
-    assert.equal([...ext.matchAll(/soundFormats: \{/g)].length, 3);
+    for (const l of LANGS) {
+        const f = T[l].soundFormats;
+        assert.deepEqual(Object.keys(f), ['auto', 'opus', 'pcm'], l);
+        assert.ok(f.opus.startsWith('Opus') && f.pcm.startsWith('PCM') && f.auto !== T.en.soundFormats.auto || l === 'en', l);
+    }
     assert.match(ext, /for \(const each of \['auto', 'opus', 'pcm'\]\)/);
     const limits = readFileSync(new URL('../../luchd/src/limits.rs', import.meta.url), 'utf8');
     assert.match(limits, /AUDIO_FORMATS: \[&str; 3\] = \["auto", "opus", "pcm"\]/);

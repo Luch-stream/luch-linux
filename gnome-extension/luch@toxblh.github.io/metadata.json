@@ -4,5 +4,6 @@
   "description": "Ultra-low-latency screen mirroring to Luch receivers (Android TV) from Quick Settings. Needs luchd from https://github.com/Luch-stream/luch-linux.",
   "shell-version": ["46", "47", "48", "49", "50", "51"],
   "url": "https://github.com/Luch-stream/luch-linux",
+  "gettext-domain": "luch@toxblh.github.io",
   "version-name": "0.8.0"
 }

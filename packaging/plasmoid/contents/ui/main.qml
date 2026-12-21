@@ -20,9 +20,9 @@ import "code.mjs" as Code
 PlasmoidItem {
     id: root
 
-    // "ru" and "uk" have their own words, every other language reads English.
-    readonly property string lang: Qt.locale().name.slice(0, 2)
-    function tr(en, ru, uk) { return lang === "ru" ? ru : lang === "uk" ? uk : en }
+    // The words: KDE's i18n(), the English here and the other languages in ../../translate/*.po, compiled into
+    // ../locale (plasma_applet_toxblh.luch.panel). plain.mjs, shared with the GNOME menu, takes them as gettext.
+    readonly property var gettext: ({ gettext: s => i18n(s), pgettext: (c, s) => i18nc(c, s) })
     readonly property string ctl: "sh '" + Qt.resolvedUrl("../code/luchctl.sh").toString().replace(/^file:\/\//, "") + "' "
 
     // luchd on the session bus.
@@ -75,10 +75,10 @@ PlasmoidItem {
     property string error: ""
     readonly property var mirroringNow: receivers.filter(r => r.mirroring)
 
-    toolTipMainText: tr("Luch", "Луч", "Luch")
+    toolTipMainText: i18n("Luch")
     toolTipSubText: mirroringNow.length > 0
-        ? tr("Showing on ", "Идёт показ: ", "Іде показ: ") + mirroringNow[0].name
-        : tr("Show the screen on a TV or phone", "Показать экран на ТВ или телефоне", "Показати екран на ТБ чи телефоні")
+        ? i18n("Showing on %1", mirroringNow[0].name)
+        : i18n("Show the screen on a TV or phone")
 
     P5Support.DataSource {
         id: exec
@@ -104,9 +104,7 @@ PlasmoidItem {
             exec.run(ctl + "--check", code => {
                 if (running) return
                 notInstalled = code === 127
-                error = notInstalled ? "" : tr("Luch's service is not running on this computer.",
-                                               "Служба Луча на этом компьютере не запущена.",
-                                               "Служба Luch на цьому комп’ютері не запущена.")
+                error = notInstalled ? "" : i18n("Luch's service is not running on this computer.")
             })
             return
         }
@@ -130,9 +128,9 @@ PlasmoidItem {
     }
     readonly property bool updating: ["checking", "downloading", "installing", "waiting", "restarting"].indexOf(updateState.state) >= 0
     readonly property string update: updating
-        ? tr("Updating Luch…", "Луч обновляется…", "Luch оновлюється…") + (updateState.percent > 0 ? " " + Math.round(updateState.percent) + "%" : "")
+        ? i18n("Updating Luch…") + (updateState.percent > 0 ? " " + Math.round(updateState.percent) + "%" : "")
         : updateState.available === true
-        ? tr("Luch " + updateState.latest + " is out", "Вышел Луч " + updateState.latest, "Вийшов Luch " + updateState.latest)
+        ? i18n("Luch %1 is out", updateState.latest)
           + (updateState.can_install === true ? "" : ": luchctl update")
         : ""
     function installUpdate() { call("InstallUpdate", [], "", reply => { if (reply.isError) { notice = why(reply); noticeTimer.restart() } readUpdate() }) }
@@ -196,7 +194,7 @@ PlasmoidItem {
         // Why it did not start, in luchd's words (the TV ignores this computer after wrong codes, it went away...): an
         // AirPlay pairing step's in its own words, the rest in plain words in the widget's language where the
         // GNOME menu has them (plain.mjs, a copy of plain.js), else as luchd said it.
-        notice = stepWords(why) || Plain.plainProblem(why, lang) || ""
+        notice = stepWords(why) || Plain.plainProblem(why, gettext) || ""
         noticeTimer.restart()
     }
     function mirrorFailed(id, reason) {
@@ -238,8 +236,8 @@ PlasmoidItem {
         onTriggered: { const id = root.pairing.id; root.call("Pairing", [id], "s", reply => { if (!reply.isError) root.pairChanged(id, String(reply.value)) }) }
     }
     readonly property var codeWords: ({
-        codeDigits: n => tr(n + " digits", "Цифр: " + n, "Цифр: " + n),
-        codeFromTv: tr("Code from the TV", "Код с экрана ТВ", "Код з екрана ТБ")
+        codeDigits: n => i18n("%1 digits", String(n)),
+        codeFromTv: i18n("Code from the TV")
     })
     // What the question takes: "code", "password" (an AirPlay device's), or null while the TV still asks its person.
     readonly property var asked: pairing ? Code.askedFor(pairing.state) : null
@@ -268,16 +266,16 @@ PlasmoidItem {
     // That failure in words, the step in them; "" for a wrong code, the lockout or any other failure.
     function stepWords(why) {
         const s = pairStep(why)
-        const w = s === "pin-start" && why.indexOf("did not show a code") >= 0 ? ["The TV did not show a code (%1). Try again.", "ТВ не показал код (%1). Попробуйте снова.", "ТБ не показав код (%1). Спробуйте знову."]
+        const w = s === "pin-start" && why.indexOf("did not show a code") >= 0 ? i18n("The TV did not show a code (%1). Try again.", s)
             : !s ? null
-            : why.indexOf("busy pairing with another device") >= 0 ? ["The TV is connecting another device now (%1). Wait a moment and try again.", "ТВ сейчас подключает другое устройство (%1). Подождите немного и попробуйте снова.", "ТБ зараз підключає інший пристрій (%1). Зачекайте трохи й спробуйте знову."]
-            : why.indexOf("does not pair now") >= 0 ? ["The TV does not take new connections now (%1). Try again later.", "ТВ сейчас не принимает новые подключения (%1). Попробуйте позже.", "ТБ зараз не приймає нових підключень (%1). Спробуйте пізніше."]
-            : why.indexOf("did not start the pairing") >= 0 ? ["The TV did not start connecting (%1). Try again.", "ТВ не начал подключение (%1). Попробуйте снова.", "ТБ не почав підключення (%1). Спробуйте знову."]
-            : why.indexOf("could not prove it knows the code") >= 0 ? ["The TV did not confirm the code (%1). Try again: it will show a new code.", "ТВ не подтвердил код (%1). Попробуйте снова: он покажет новый код.", "ТБ не підтвердив код (%1). Спробуйте знову: він покаже новий код."]
-            : why.indexOf("did not confirm itself at the last step") >= 0 ? ["The TV did not confirm itself at the last step (%1). Try again: it will show a new code.", "ТВ не подтвердил себя на последнем шаге (%1). Попробуйте снова: он покажет новый код.", "ТБ не підтвердив себе на останньому кроці (%1). Спробуйте знову: він покаже новий код."]
-            : why.indexOf("no longer knows this") >= 0 && s[0] === "V" ? ["The TV no longer recognises this computer (%1). Connect again: it will show a new code.", "ТВ больше не узнаёт этот компьютер (%1). Подключитесь снова: он покажет новый код.", "ТБ більше не впізнає цей комп’ютер (%1). Підключіться знову: він покаже новий код."]
+            : why.indexOf("busy pairing with another device") >= 0 ? i18n("The TV is connecting another device now (%1). Wait a moment and try again.", s)
+            : why.indexOf("does not pair now") >= 0 ? i18n("The TV does not take new connections now (%1). Try again later.", s)
+            : why.indexOf("did not start the pairing") >= 0 ? i18n("The TV did not start connecting (%1). Try again.", s)
+            : why.indexOf("could not prove it knows the code") >= 0 ? i18n("The TV did not confirm the code (%1). Try again: it will show a new code.", s)
+            : why.indexOf("did not confirm itself at the last step") >= 0 ? i18n("The TV did not confirm itself at the last step (%1). Try again: it will show a new code.", s)
+            : why.indexOf("no longer knows this") >= 0 && s[0] === "V" ? i18n("The TV no longer recognises this computer (%1). Connect again: it will show a new code.", s)
             : null
-        return w ? tr(w[0], w[1], w[2]).replace("%1", s) : ""
+        return w || ""
     }
     property bool pairBusy: false
     function pair(text) {
@@ -306,7 +304,7 @@ PlasmoidItem {
                          "does not take the fixed code", "cannot take more paired devices", "busy playing for another device"]
                 .some(w => why.indexOf(w) >= 0)
             pairing = Object.assign({}, p, {
-                err: wait || own ? why : stepWords(why) || (!wrong ? why : null) || tr("The code did not fit" + at + ". The TV shows a new one: type that.", "Код не подошёл" + at + ". На ТВ теперь новый — введите его.", "Код не підійшов" + at + ". На ТБ тепер новий — введіть його.") })
+                err: wait || own ? why : stepWords(why) || (!wrong ? why : null) || (step ? i18n("The code did not fit (%1). The TV shows a new one: type that.", step) : i18n("The code did not fit. The TV shows a new one: type that.")) })
             if (!wait && !password) act(p.show, p.what)
         })
     }
@@ -358,12 +356,12 @@ PlasmoidItem {
                 Kirigami.Icon { source: Qt.resolvedUrl("luch.svg"); implicitWidth: Kirigami.Units.iconSizes.medium; implicitHeight: implicitWidth }
                 ColumnLayout {
                     spacing: 0
-                    Kirigami.Heading { level: 3; text: root.tr("Luch", "Луч", "Luch"); Layout.fillWidth: true }
+                    Kirigami.Heading { level: 3; text: i18n("Luch"); Layout.fillWidth: true }
                     PC3.Label {
                         text: root.notice !== "" ? root.notice
-                            : root.mirroringNow.length > 0 ? root.tr("Showing on ", "Идёт показ: ", "Іде показ: ") + root.mirroringNow[0].name
+                            : root.mirroringNow.length > 0 ? i18n("Showing on %1", root.mirroringNow[0].name)
                             : root.update !== "" ? root.update
-                                                 : root.tr("Where to show the screen", "Куда показывать экран", "Куди показувати екран")
+                                                 : i18n("Where to show the screen")
                         color: root.notice !== "" ? Kirigami.Theme.negativeTextColor : Kirigami.Theme.textColor
                         opacity: root.notice !== "" ? 1 : 0.7
                         Layout.fillWidth: true
@@ -376,7 +374,7 @@ PlasmoidItem {
                     visible: root.notice === "" && root.mirroringNow.length === 0 && !root.updating
                              && root.updateState.available === true && root.updateState.can_install === true
                     icon.name: "update-none"
-                    text: root.tr("Update", "Обновить", "Оновити")
+                    text: i18n("Update")
                     onClicked: root.installUpdate()
                 }
             }
@@ -394,15 +392,14 @@ PlasmoidItem {
                 width: parent.width - Kirigami.Units.gridUnit * 3
                 spacing: Kirigami.Units.largeSpacing
                 Kirigami.Icon { source: "dialog-warning"; Layout.alignment: Qt.AlignHCenter; implicitWidth: Kirigami.Units.iconSizes.huge; implicitHeight: implicitWidth }
-                Kirigami.Heading { level: 3; text: root.tr("A show is already running", "Показ уже идёт", "Показ уже йде"); Layout.fillWidth: true; horizontalAlignment: Text.AlignHCenter; wrapMode: Text.Wrap }
+                Kirigami.Heading { level: 3; text: i18n("A show is already running"); Layout.fillWidth: true; horizontalAlignment: Text.AlignHCenter; wrapMode: Text.Wrap }
                 PC3.Label {
                     Layout.fillWidth: true; horizontalAlignment: Text.AlignHCenter; wrapMode: Text.Wrap
-                    text: root.pending ? root.tr("Showing to ", "Сейчас идёт показ на: ", "Зараз показ іде на: ") + root.pending.others.map(o => o.name).join(", ")
-                                           + root.tr(". Stop it first, or show to both?", ". Остановить его перед новым или показывать на оба?", ". Зупинити його перед новим чи показувати на обох?") : ""
+                    text: root.pending ? i18n("Showing to %1. Stop it first, or show to both?", root.pending.others.map(o => o.name).join(", ")) : ""
                 }
-                PC3.Button { Layout.fillWidth: true; highlighted: true; text: root.tr("Stop it and start", "Остановить и начать", "Зупинити й почати"); icon.name: "media-playback-stop"; onClicked: root.confirmPending(true) }
-                PC3.Button { Layout.fillWidth: true; text: root.tr("Show to both", "Показывать на оба", "Показувати на обох"); onClicked: root.confirmPending(false) }
-                PC3.Button { Layout.fillWidth: true; flat: true; text: root.tr("Cancel", "Отмена", "Скасувати"); onClicked: root.pending = null }
+                PC3.Button { Layout.fillWidth: true; highlighted: true; text: i18n("Stop it and start"); icon.name: "media-playback-stop"; onClicked: root.confirmPending(true) }
+                PC3.Button { Layout.fillWidth: true; text: i18n("Show to both"); onClicked: root.confirmPending(false) }
+                PC3.Button { Layout.fillWidth: true; flat: true; text: i18n("Cancel"); onClicked: root.pending = null }
             }
         }
 
@@ -420,30 +417,20 @@ PlasmoidItem {
                 Kirigami.Icon { source: "dialog-password"; Layout.alignment: Qt.AlignHCenter; implicitWidth: Kirigami.Units.iconSizes.huge; implicitHeight: implicitWidth }
                 Kirigami.Heading {
                     level: 3; Layout.fillWidth: true; horizontalAlignment: Text.AlignHCenter; wrapMode: Text.Wrap
-                    text: root.pairing ? root.tr("Pair with ", "Сопряжение с ", "Сполучення з ") + root.pairing.name : ""
+                    text: root.pairing ? i18n("Pair with %1", root.pairing.name) : ""
                 }
                 PC3.Label {
                     Layout.fillWidth: true; horizontalAlignment: Text.AlignHCenter; wrapMode: Text.Wrap
                     text: !root.pairing ? ""
                           : root.asked === null
-                          ? root.tr("The TV asks first: press Allow on its screen. Its code shows up after that.",
-                                    "Телевизор сначала спрашивает: нажмите на его экране «Разрешить». Потом он покажет код.",
-                                    "Телевізор спершу питає: натисніть на його екрані «Дозволити». Потім він покаже код.")
+                          ? i18n("The TV asks first: press Allow on its screen. Its code shows up after that.")
                           : root.asked === "password"
-                          ? root.tr("This device asks for its AirPlay password. Type it here; later shows need nothing.",
-                                    "Устройство просит свой пароль AirPlay. Введите его здесь, дальше ничего не понадобится.",
-                                    "Пристрій просить свій пароль AirPlay. Введіть його тут, далі нічого не знадобиться.")
+                          ? i18n("This device asks for its AirPlay password. Type it here; later shows need nothing.")
                           : root.codeWait > 0
-                          ? root.tr("The TV takes the code in " + root.codeWait + " s. Type it meanwhile.",
-                                    "Телевизор примет код через " + root.codeWait + " с. Введите его пока.",
-                                    "Телевізор прийме код через " + root.codeWait + " с. Введіть його поки.")
+                          ? i18n("The TV takes the code in %1 s. Type it meanwhile.", String(root.codeWait))
                           : root.codeRule.min !== 6 || root.codeRule.max !== 6
-                          ? root.tr("The first time, the TV shows a code. Type the code on the TV here; later shows need nothing.",
-                                    "В первый раз телевизор показывает код. Введите здесь код с экрана ТВ, дальше ничего не понадобится.",
-                                    "Першого разу телевізор показує код. Введіть тут код з екрана ТБ, далі нічого не знадобиться.")
-                          : root.tr("The first time, the TV shows a six-digit code. Type it here; later shows need nothing.",
-                                    "В первый раз телевизор показывает шестизначный код. Введите его здесь, дальше ничего не понадобится.",
-                                    "Першого разу телевізор показує шестизначний код. Введіть його тут, далі нічого не знадобиться.")
+                          ? i18n("The first time, the TV shows a code. Type the code on the TV here; later shows need nothing.")
+                          : i18n("The first time, the TV shows a six-digit code. Type it here; later shows need nothing.")
                 }
                 PC3.TextField {
                     id: codeField
@@ -452,7 +439,7 @@ PlasmoidItem {
                     implicitWidth: Kirigami.Units.gridUnit * (root.asked === "password" ? 12 : 8)
                     horizontalAlignment: TextInput.AlignHCenter
                     font.pointSize: Kirigami.Theme.defaultFont.pointSize * (root.asked === "password" ? 1.2 : 1.6)
-                    placeholderText: root.asked === "password" ? root.tr("Password", "Пароль", "Пароль") : root.codeRule.hint
+                    placeholderText: root.asked === "password" ? i18n("Password") : root.codeRule.hint
                     echoMode: root.asked === "password" ? TextInput.Password : TextInput.Normal
                     inputMethodHints: root.asked === "password" ? Qt.ImhSensitiveData : Qt.ImhDigitsOnly
                     validator: root.asked === "password" ? null : digitsOnly
@@ -481,10 +468,10 @@ PlasmoidItem {
                     Layout.fillWidth: true; highlighted: true; icon.name: "network-connect"
                     visible: root.asked !== null
                     enabled: !root.pairBusy && root.codeWait === 0 && root.codeOk(codeField.text)
-                    text: root.pairBusy ? root.tr("Pairing…", "Подключаем…", "Підключаю…") : root.tr("Pair", "Подключить", "Підключити")
+                    text: root.pairBusy ? i18n("Pairing…") : i18n("Pair")
                     onClicked: root.pair(codeField.text)
                 }
-                PC3.Button { Layout.fillWidth: true; flat: true; text: root.tr("Cancel", "Отмена", "Скасувати"); onClicked: root.cancelPairing() }
+                PC3.Button { Layout.fillWidth: true; flat: true; text: i18n("Cancel"); onClicked: root.cancelPairing() }
             }
         }
 
@@ -519,7 +506,7 @@ PlasmoidItem {
                             Layout.fillWidth: true
                             Kirigami.Heading { level: 4; text: modelData.name; Layout.fillWidth: true; elide: Text.ElideRight }
                             PC3.Label {
-                                text: modelData.mirroring ? root.tr("showing now", "идёт показ", "іде показ") : root.tr("ready", "готов", "готовий")
+                                text: modelData.mirroring ? i18n("showing now") : i18n("ready")
                                 color: modelData.mirroring ? "#ffb547" : Kirigami.Theme.positiveTextColor
                                 font.bold: modelData.mirroring
                             }
@@ -527,13 +514,13 @@ PlasmoidItem {
                         PC3.Button {
                             visible: !modelData.mirroring
                             highlighted: true
-                            text: root.tr("Show screen", "Показать экран", "Показати екран")
+                            text: i18n("Show screen")
                             icon.name: "media-playback-start"
                             onClicked: root.begin(modelData.id, "fast")
                         }
                         PC3.Button {
                             visible: modelData.mirroring
-                            text: root.tr("Stop", "Остановить", "Зупинити")
+                            text: i18n("Stop")
                             icon.name: "media-playback-stop"
                             onClicked: root.act(modelData.id, "stop")
                         }
@@ -542,9 +529,9 @@ PlasmoidItem {
                     Flow {
                         Layout.fillWidth: true
                         spacing: Kirigami.Units.smallSpacing
-                        PC3.Button { flat: true; text: root.tr("Pick a screen", "Выбрать экран", "Вибрати екран"); icon.name: "monitor"; onClicked: root.begin(modelData.id, "monitor") }
-                        PC3.Button { flat: true; text: root.tr("One window", "Одно окно", "Одне вікно"); icon.name: "window"; onClicked: root.begin(modelData.id, "window") }
-                        PC3.Button { flat: true; text: root.tr("Second screen", "Второй экран", "Другий екран"); icon.name: "video-display-add"; onClicked: root.begin(modelData.id, "virtual") }
+                        PC3.Button { flat: true; text: i18n("Pick a screen"); icon.name: "monitor"; onClicked: root.begin(modelData.id, "monitor") }
+                        PC3.Button { flat: true; text: i18n("One window"); icon.name: "window"; onClicked: root.begin(modelData.id, "window") }
+                        PC3.Button { flat: true; text: i18n("Second screen"); icon.name: "video-display-add"; onClicked: root.begin(modelData.id, "virtual") }
                     }
                 }
             }
@@ -555,17 +542,13 @@ PlasmoidItem {
                 width: parent.width - Kirigami.Units.gridUnit * 2
                 visible: list.count === 0
                 iconName: root.notInstalled ? "download" : root.error !== "" ? "dialog-error" : "network-wireless"
-                text: root.notInstalled ? root.tr("Luch is not installed", "Луч не установлен", "Luch не встановлено")
-                    : root.error !== "" ? root.tr("Luch is not running", "Луч не запущен", "Luch не запущено")
-                                        : root.tr("No receivers found", "Приёмники не найдены", "Приймачів не знайдено")
+                text: root.notInstalled ? i18n("Luch is not installed")
+                    : root.error !== "" ? i18n("Luch is not running")
+                                        : i18n("No receivers found")
                 explanation: root.notInstalled
-                    ? root.tr("The widget needs Luch on this computer. The install opens in a terminal and asks for the password once.",
-                              "Виджету нужен Луч на этом компьютере. Установка откроется в терминале и один раз спросит пароль.",
-                              "Віджету потрібен Luch на цьому комп’ютері. Встановлення відкриється в терміналі й один раз запитає пароль.")
+                    ? i18n("The widget needs Luch on this computer. The install opens in a terminal and asks for the password once.")
                     : root.error !== "" ? root.error
-                    : root.tr("Open the Luch app on the TV, projector or phone in the same network.",
-                              "Откройте приложение Луч на ТВ, проекторе или телефоне в той же сети.",
-                              "Відкрийте застосунок Luch на ТБ, проєкторі чи телефоні в тій самій мережі.")
+                    : i18n("Open the Luch app on the TV, projector or phone in the same network.")
                 helpfulAction: root.notInstalled
                     ? installAction
                     : root.error !== "" ? startAction : null
@@ -573,13 +556,13 @@ PlasmoidItem {
                     id: installAction
                     icon.name: "download"
                     enabled: !root.installing
-                    text: root.installing ? root.tr("Installing…", "Устанавливаем…", "Встановлюю…") : root.tr("Install Luch", "Установить Луч", "Встановити Luch")
+                    text: root.installing ? i18n("Installing…") : i18n("Install Luch")
                     onTriggered: root.install()
                 }
                 Kirigami.Action {
                     id: startAction
                     icon.name: "media-playback-start"
-                    text: root.tr("Start Luch", "Запустить Луч", "Запустити Luch")
+                    text: i18n("Start Luch")
                     onTriggered: root.startDaemon()
                 }
             }

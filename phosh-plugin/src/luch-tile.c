@@ -7,77 +7,63 @@
 
 #include "luch-tile.h"
 
+#include <glib/gi18n-lib.h>
 #include <json-glib/json-glib.h>
 #include <string.h>
 
 static const LuchWords EN = {
-  .title = "Luch",
-  .header = "Show this screen on a TV",
-  .no_daemon = "Luch’s service is not running",
-  .start_daemon = "Start Luch’s service",
-  .first_run = "Open Luch on the TV: it shows up here",
-  .show = "Show",
-  .sound = "Play sound",
-  .stop = "Stop",
-  .open = "Open",
-  .mirroring_now = "mirroring",
-  .speaker = "speaker",
-  .open_app = "Open Luch",
-  .search = "Search again",
-  .pair_in_app = "Type the code the TV shows in Luch’s window",
-  .receivers_none = "No receivers",
-  .receivers_n = "%u receivers",
-  .failed = "%s: didn’t work",
+  .title = N_ ("Luch"),
+  .header = N_ ("Show this screen on a TV"),
+  .no_daemon = N_ ("Luch’s service is not running"),
+  .start_daemon = N_ ("Start Luch’s service"),
+  .first_run = N_ ("Open Luch on the TV: it shows up here"),
+  .show = N_ ("Show"),
+  .sound = N_ ("Play sound"),
+  .stop = N_ ("Stop"),
+  .open = N_ ("Open"),
+  .mirroring_now = N_ ("mirroring"),
+  .speaker = N_ ("speaker"),
+  .open_app = N_ ("Open Luch"),
+  .search = N_ ("Search again"),
+  .pair_in_app = N_ ("Type the code the TV shows in Luch’s window"),
+  .receivers_none = N_ ("No receivers"),
+  .receivers_n = N_ ("%u receivers"),
+  .failed = N_ ("%s: didn’t work"),
 };
 
-static const LuchWords RU = {
-  .title = "Луч",
-  .header = "Показ экрана на ТВ",
-  .no_daemon = "Служба Луча не запущена",
-  .start_daemon = "Запустить службу Луча",
-  .first_run = "Откройте Луч на телевизоре: телевизор появится здесь",
-  .show = "Показать",
-  .sound = "Звук сюда",
-  .stop = "Остановить",
-  .open = "Открыть",
-  .mirroring_now = "идёт показ",
-  .speaker = "колонка",
-  .open_app = "Открыть Луч",
-  .search = "Искать снова",
-  .pair_in_app = "Введите код с экрана ТВ в окне Луча",
-  .receivers_none = "Приёмников нет",
-  .receivers_n = "Приёмников: %u",
-  .failed = "%s: не получилось",
-};
+void
+luch_i18n_init (const char *localedir)
+{
+  bindtextdomain (GETTEXT_PACKAGE, localedir);
+  bind_textdomain_codeset (GETTEXT_PACKAGE, "UTF-8");
+}
 
-static const LuchWords UK = {
-  .title = "Luch",
-  .header = "Показ екрана на ТБ",
-  .no_daemon = "Служба Luch не запущена",
-  .start_daemon = "Запустити службу Luch",
-  .first_run = "Відкрийте Luch на телевізорі: він з’явиться тут",
-  .show = "Показати",
-  .sound = "Звук сюди",
-  .stop = "Зупинити",
-  .open = "Відкрити",
-  .mirroring_now = "іде показ",
-  .speaker = "колонка",
-  .open_app = "Відкрити Luch",
-  .search = "Шукати знову",
-  .pair_in_app = "Введіть код з екрана ТБ у вікні Luch",
-  .receivers_none = "Приймачів немає",
-  .receivers_n = "Приймачів: %u",
-  .failed = "%s: не вийшло",
-};
+/* The words in the language gettext picks for this process (po/), English where a word has no translation. */
+static const LuchWords *
+translated (void)
+{
+  static LuchWords words;
+  static gsize done = 0;
+
+  if (g_once_init_enter (&done)) {
+    const char *const *from = (const char *const *) &EN;
+    const char **to = (const char **) &words;
+
+    for (gsize f = 0; f < sizeof words / sizeof *to; f++)
+      to[f] = g_dgettext (GETTEXT_PACKAGE, from[f]);
+    g_once_init_leave (&done, 1);
+  }
+  return &words;
+}
 
 const LuchWords *
 luch_words_for (const char *const *langs)
 {
+  /* As before gettext: the first of the three named wins, so "en_GB:ru" keeps English (gettext alone would go on to
+   * Russian, there being no English catalog). Russian or Ukrainian: gettext's catalog for the process' language. */
   for (guint i = 0; langs && langs[i]; i++) {
-    if (g_str_has_prefix (langs[i], "ru"))
-      return &RU;
-    if (g_str_has_prefix (langs[i], "uk"))
-      return &UK;
+    if (g_str_has_prefix (langs[i], "ru") || g_str_has_prefix (langs[i], "uk"))
+      return translated ();
     if (g_str_has_prefix (langs[i], "en"))
       return &EN;
   }
