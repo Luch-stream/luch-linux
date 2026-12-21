@@ -1,0 +1,3 @@
+# The files with words to translate (po/*.po).
+src/luch-tile.c
+data/luch-quick-setting.plugin.desktop.in

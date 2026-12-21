@@ -8,6 +8,7 @@
 #include "luch-tile.h"
 
 #include <json-glib/json-glib.h>
+#include <locale.h>
 
 static const char *const EN[] = { "en_US.UTF-8", "en_US", "en", "C", NULL };
 static const char *const RU[] = { "ru_RU.UTF-8", "ru_RU", "ru", "C", NULL };
@@ -202,6 +203,17 @@ test_row_tap_and_button (void)
   }
 }
 
+static gboolean locale_set;
+
+/* The language a run checks the words of: LUCH_TEST_LANG (meson's tile-ru and tile-uk), else English. */
+static const char *
+test_lang (void)
+{
+  const char *lang = g_getenv ("LUCH_TEST_LANG");
+
+  return lang ? lang : "en";
+}
+
 static void
 test_words (void)
 {
@@ -209,12 +221,20 @@ test_words (void)
   const char *const uk_then_ru[] = { "uk_UA", "ru", "C", NULL };
   const char *const en_then_ru[] = { "en_GB", "ru", "C", NULL };
   const char *const de[] = { "de_DE", "de", "C", NULL };
+  const char *lang = test_lang ();
+  const char *const *mine = g_str_equal (lang, "ru") ? RU : g_str_equal (lang, "uk") ? UK : EN;
   g_autoptr (GVariant) empty = g_variant_ref_sink (g_variant_new_parsed ("@a(sssssqbb) []"));
   g_autoptr (GPtrArray) none = luch_rows_parse (empty, "[]");
   g_autoptr (GPtrArray) two = NULL;
   g_autofree char *l0 = NULL, *l2 = NULL, *off = NULL;
   g_autoptr (GVariant) r2 = g_variant_ref_sink (g_variant_new_parsed (
     "[('a', 'A', '', '', '', uint16 1, false, false), ('b', 'B', '', '', '', uint16 1, false, false)]"));
+
+  /* gettext translates only in a real locale of the language (a C locale ignores LANGUAGE). */
+  if (!g_str_equal (lang, "en") && !locale_set) {
+    g_test_skip ("no such locale here: generate it (Debian: locales, localedef)");
+    return;
+  }
 
   /* Every language has every word: a field left out would be NULL. */
   const char *const *const all[] = { EN, RU, UK };
@@ -225,31 +245,35 @@ test_words (void)
     for (gsize f = 0; f < sizeof *w / sizeof *fields; f++)
       g_assert_nonnull (fields[f]);
   }
+  /* English first, or none of the three: English. Russian or Ukrainian first: gettext's words for the process. */
   g_assert_true (luch_words_for (UK) == luch_words_for (uk_then_ru));
-  g_assert_true (luch_words_for (UK) != luch_words_for (RU));
-  g_assert_true (luch_words_for (UK) != luch_words_for (EN));
-
+  g_assert_true (luch_words_for (UK) == luch_words_for (RU));
   g_assert_true (luch_words_for (RU) == luch_words_for (ru_then_en));
   g_assert_true (luch_words_for (EN) == luch_words_for (en_then_ru));
   g_assert_true (luch_words_for (EN) == luch_words_for (de));
-  g_assert_cmpstr (luch_words_for (RU)->title, ==, "Луч");
+  g_assert_true (luch_words_for (UK) != luch_words_for (EN));
+  g_assert_cmpstr (luch_words_for (EN)->title, ==, "Luch");
 
   two = luch_rows_parse (r2, NULL);
-  l0 = luch_tile_label (none, TRUE, NULL, luch_words_for (RU));
-  l2 = luch_tile_label (two, TRUE, NULL, luch_words_for (RU));
-  off = luch_tile_label (none, FALSE, NULL, luch_words_for (RU));
+  l0 = luch_tile_label (none, TRUE, NULL, luch_words_for (mine));
+  l2 = luch_tile_label (two, TRUE, NULL, luch_words_for (mine));
+  off = luch_tile_label (none, FALSE, NULL, luch_words_for (mine));
   /* As the GNOME menu says them. */
-  g_assert_cmpstr (l0, ==, "Приёмников нет");
-  g_assert_cmpstr (l2, ==, "Приёмников: 2");
-  g_assert_cmpstr (off, ==, "Служба Луча не запущена");
-
-  g_autofree char *uk0 = luch_tile_label (none, TRUE, NULL, luch_words_for (UK));
-  g_autofree char *uk2 = luch_tile_label (two, TRUE, NULL, luch_words_for (UK));
-  g_autofree char *ukoff = luch_tile_label (none, FALSE, NULL, luch_words_for (UK));
-
-  g_assert_cmpstr (uk0, ==, "Приймачів немає");
-  g_assert_cmpstr (uk2, ==, "Приймачів: 2");
-  g_assert_cmpstr (ukoff, ==, "Служба Luch не запущена");
+  if (g_str_equal (lang, "ru")) {
+    g_assert_cmpstr (luch_words_for (RU)->title, ==, "Луч");
+    g_assert_cmpstr (l0, ==, "Приёмников нет");
+    g_assert_cmpstr (l2, ==, "Приёмников: 2");
+    g_assert_cmpstr (off, ==, "Служба Луча не запущена");
+  } else if (g_str_equal (lang, "uk")) {
+    g_assert_cmpstr (luch_words_for (UK)->title, ==, "Luch");
+    g_assert_cmpstr (l0, ==, "Приймачів немає");
+    g_assert_cmpstr (l2, ==, "Приймачів: 2");
+    g_assert_cmpstr (off, ==, "Служба Luch не запущена");
+  } else {
+    g_assert_cmpstr (l0, ==, "No receivers");
+    g_assert_cmpstr (l2, ==, "2 receivers");
+    g_assert_cmpstr (off, ==, "Luch’s service is not running");
+  }
 }
 
 static void
@@ -323,6 +347,9 @@ test_bad_devices_json (void)
 int
 main (int argc, char **argv)
 {
+  /* gettext's language, as Phosh's: the environment's (LANGUAGE, LC_ALL...), the catalogs of the build's po/. */
+  locale_set = setlocale (LC_ALL, "") != NULL;
+  luch_i18n_init (g_getenv ("LUCH_LOCALEDIR") ? g_getenv ("LUCH_LOCALEDIR") : LOCALEDIR);
   g_test_init (&argc, &argv, NULL);
   g_test_add_func ("/luch/tile/shared-cases", test_shared_cases);
   g_test_add_func ("/luch/tile/ways-as-gnome", test_ways_as_gnome);

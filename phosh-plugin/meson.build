@@ -9,6 +9,15 @@ project(
 )
 
 gnome = import('gnome')
+i18n = import('i18n')
+
+gettext_package = 'phosh-plugin-luch'
+localedir = get_option('prefix') / get_option('localedir')
+add_project_arguments(
+  '-DGETTEXT_PACKAGE="@0@"'.format(gettext_package),
+  '-DLOCALEDIR="@0@"'.format(localedir),
+  language: 'c',
+)
 
 glib_dep = dependency('glib-2.0', version: '>= 2.70')
 gio_dep = dependency('gio-unix-2.0', version: '>= 2.70')
@@ -67,13 +76,22 @@ plugin = shared_module(
 conf = configuration_data()
 conf.set('name', name)
 conf.set('plugins_dir', plugins_dir)
-configure_file(
-  input: 'data/luch-quick-setting.plugin.in',
-  output: name + '.plugin',
+plugin_desktop = configure_file(
+  input: 'data/luch-quick-setting.plugin.desktop.in',
+  output: name + '.plugin.desktop',
   configuration: conf,
+)
+# Name and Comment in every language of po/, as Phosh reads them (Name[ru]=...).
+i18n.merge_file(
+  input: plugin_desktop,
+  output: name + '.plugin',
+  type: 'desktop',
+  po_dir: 'po',
   install: true,
   install_dir: plugins_dir,
 )
+
+subdir('po')
 
 if get_option('tests')
   subdir('tests')

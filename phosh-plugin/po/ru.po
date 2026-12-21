@@ -1,0 +1,89 @@
+# Russian words of Luch's Phosh tile.
+# SPDX-License-Identifier: GPL-3.0-or-later
+msgid ""
+msgstr ""
+"Project-Id-Version: phosh-plugin-luch\n"
+"Report-Msgid-Bugs-To: \n"
+"POT-Creation-Date: 2026-12-21 22:42+0000\n"
+"Language: ru\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=3; plural=(n%10==1 && n%100!=11 ? 0 : n%10>=2 && "
+"n%10<=4 && (n%100<10 || n%100>=20) ? 1 : 2);\n"
+
+#: src/luch-tile.c:15 data/luch-quick-setting.plugin.desktop.in:3
+msgid "Luch"
+msgstr "Луч"
+
+#: src/luch-tile.c:16
+msgid "Show this screen on a TV"
+msgstr "Показ экрана на ТВ"
+
+#: src/luch-tile.c:17
+msgid "Luch’s service is not running"
+msgstr "Служба Луча не запущена"
+
+#: src/luch-tile.c:18
+msgid "Start Luch’s service"
+msgstr "Запустить службу Луча"
+
+#: src/luch-tile.c:19
+msgid "Open Luch on the TV: it shows up here"
+msgstr "Откройте Луч на телевизоре: телевизор появится здесь"
+
+#: src/luch-tile.c:20
+msgid "Show"
+msgstr "Показать"
+
+#: src/luch-tile.c:21
+msgid "Play sound"
+msgstr "Звук сюда"
+
+#: src/luch-tile.c:22
+msgid "Stop"
+msgstr "Остановить"
+
+#: src/luch-tile.c:23
+msgid "Open"
+msgstr "Открыть"
+
+#: src/luch-tile.c:24
+msgid "mirroring"
+msgstr "идёт показ"
+
+#: src/luch-tile.c:25
+msgid "speaker"
+msgstr "колонка"
+
+#: src/luch-tile.c:26
+msgid "Open Luch"
+msgstr "Открыть Луч"
+
+#: src/luch-tile.c:27
+msgid "Search again"
+msgstr "Искать снова"
+
+#: src/luch-tile.c:28
+msgid "Type the code the TV shows in Luch’s window"
+msgstr "Введите код с экрана ТВ в окне Луча"
+
+#: src/luch-tile.c:29
+msgid "No receivers"
+msgstr "Приёмников нет"
+
+#: src/luch-tile.c:30
+#, c-format
+msgid "%u receivers"
+msgstr "Приёмников: %u"
+
+#: src/luch-tile.c:31
+#, c-format
+msgid "%s: didn’t work"
+msgstr "%s: не получилось"
+
+#: data/luch-quick-setting.plugin.desktop.in:5
+msgid "Show this screen on a TV: tap to start or stop, the arrow lists the TVs"
+msgstr ""
+"Показ экрана на ТВ: нажатие включает и выключает показ, стрелка открывает "
+"список ТВ"
