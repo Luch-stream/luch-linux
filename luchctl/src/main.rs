@@ -1623,6 +1623,23 @@ async fn run(args: &[String]) -> Result<(), String> {
             for f in done {
                 println!("{f}");
             }
+            // A Flatpak browser's copy of luchctl reaches luchd only once the sandbox lets it talk to luchd's name;
+            // that, and nothing more, is allowed here, as a manifest lets a browser from the system start luchctl.
+            let talk = format!("--talk-name={}", luch_proto::DBUS_NAME);
+            for app in native::flatpak_browsers(&home) {
+                let allowed = std::process::Command::new("flatpak")
+                    .args(["override", "--user", &talk, app])
+                    .stdin(std::process::Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success());
+                if allowed {
+                    println!("{app} may talk to luchd now (restart it if it is open)");
+                } else {
+                    println!(
+                        "{app} cannot reach luchd yet: run flatpak override --user {talk} {app}"
+                    );
+                }
+            }
             println!(
                 "now add the Luch extension to the browser (browser-extension/README.md says where from)"
             );

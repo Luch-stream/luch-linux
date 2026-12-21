@@ -12,8 +12,8 @@ pub(super) struct Browser {
     pub(super) profiles: &'static [&'static str],
     pub(super) native_hosts: &'static str,
     pub(super) engine: Engine,
-    // App ID and host directory relative to the Flatpak's own data directory.
-    pub(super) flatpak: Option<(&'static str, &'static str)>,
+    /// The Flathub app id and where it looks for host manifests inside its own data (`~/.var/app/<id>`).
+    pub(super) flatpak: Option<(&'static str, &'static [&'static str])>,
 }
 
 const MOZILLA_HOSTS: &str = ".mozilla/native-messaging-hosts";
@@ -26,7 +26,7 @@ pub(super) const BROWSERS: &[Browser] = &[
         engine: Engine::Chromium,
         flatpak: Some((
             "com.google.Chrome",
-            "config/google-chrome/NativeMessagingHosts",
+            &["config/google-chrome/NativeMessagingHosts"],
         )),
     },
     Browser {
@@ -36,7 +36,7 @@ pub(super) const BROWSERS: &[Browser] = &[
         engine: Engine::Chromium,
         flatpak: Some((
             "org.chromium.Chromium",
-            "config/chromium/NativeMessagingHosts",
+            &["config/chromium/NativeMessagingHosts"],
         )),
     },
     Browser {
@@ -46,7 +46,7 @@ pub(super) const BROWSERS: &[Browser] = &[
         engine: Engine::Chromium,
         flatpak: Some((
             "com.brave.Browser",
-            "config/BraveSoftware/Brave-Browser/NativeMessagingHosts",
+            &["config/BraveSoftware/Brave-Browser/NativeMessagingHosts"],
         )),
     },
     Browser {
@@ -63,7 +63,7 @@ pub(super) const BROWSERS: &[Browser] = &[
         engine: Engine::Chromium,
         flatpak: Some((
             "com.microsoft.Edge",
-            "config/microsoft-edge/NativeMessagingHosts",
+            &["config/microsoft-edge/NativeMessagingHosts"],
         )),
     },
     Browser {
@@ -78,14 +78,19 @@ pub(super) const BROWSERS: &[Browser] = &[
         profiles: &[".mozilla"],
         native_hosts: MOZILLA_HOSTS,
         engine: Engine::Gecko,
-        flatpak: Some(("org.mozilla.firefox", MOZILLA_HOSTS)),
+        flatpak: Some(("org.mozilla.firefox", &[MOZILLA_HOSTS])),
     },
     Browser {
         name: "Zen",
         profiles: &[".zen", ".config/zen"],
         native_hosts: MOZILLA_HOSTS,
         engine: Engine::Gecko,
-        flatpak: None,
+        // Firefox's directory, as the Zen from the system reads; reports differ on whether the Flatpak reads its
+        // own `.zen` one instead, so both get the manifest.
+        flatpak: Some((
+            "app.zen_browser.zen",
+            &[MOZILLA_HOSTS, ".zen/native-messaging-hosts"],
+        )),
     },
 ];
 
