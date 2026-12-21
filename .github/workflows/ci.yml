@@ -478,10 +478,13 @@ jobs:
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends build-essential meson ninja-build \
-            pkg-config libgtk-3-dev libjson-glib-dev xvfb xauth dbus dbus-x11 phosh phoc gsettings-desktop-schemas gnome-settings-daemon-common
+            pkg-config libgtk-3-dev libjson-glib-dev xvfb xauth dbus dbus-x11 phosh phoc gsettings-desktop-schemas gnome-settings-daemon-common \
+            gettext locales
+          # The words' tests run in a real locale of each language (gettext ignores LANGUAGE in C.UTF-8).
+          localedef -i ru_RU -f UTF-8 ru_RU.UTF-8 && localedef -i uk_UA -f UTF-8 uk_UA.UTF-8
       - name: Build
         run: meson setup build phosh-plugin && meson compile -C build
-      - name: Test (the tile's choices, the plugin against a fake luchd)
+      - name: Test (the tile's choices and words, the plugin against a fake luchd)
         run: xvfb-run -a dbus-run-session -- meson test -C build --print-errorlogs
       - name: A real Phosh loads it
         run: sh phosh-plugin/tests/real-phosh.sh build

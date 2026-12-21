@@ -13,7 +13,7 @@ BuildRequires: gstreamer1.0-devel gst-plugins1.0-devel
 BuildRequires: libssl-devel
 # The Phosh tile (luch-phosh).
 BuildRequires: make
-BuildRequires: meson libgtk+3-devel libjson-glib-devel glib2-devel libgio-devel
+BuildRequires: meson libgtk+3-devel libjson-glib-devel glib2-devel libgio-devel gettext-tools
 
 # Nothing of a desktop: the window (egui) and the tray icon (StatusNotifierItem) work on any. The desktops' own parts
 # are the packages below, or installed for one person from the window (Settings, Desktop integration) out of
@@ -130,6 +130,7 @@ mkdir -p %buildroot%_localstatedir/luch
 touch %buildroot%_localstatedir/luch/menus-before-upgrade
 
 DESTDIR=%buildroot meson install -C phosh-build --no-rebuild
+%find_lang phosh-plugin-luch
 
 %check
 # The tile's choices; the load test needs a display.
@@ -187,7 +188,7 @@ udevadm trigger --name-match=uinput 2>/dev/null || :
 %files -n luch-dolphin
 %_datadir/kio/servicemenus/luch-*.desktop
 
-%files -n luch-phosh
+%files -n luch-phosh -f phosh-plugin-luch.lang
 %_libdir/phosh/plugins/libphosh-plugin-luch-quick-setting.so
 %_libdir/phosh/plugins/luch-quick-setting.plugin
 

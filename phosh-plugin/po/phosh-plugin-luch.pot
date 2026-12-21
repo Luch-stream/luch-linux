@@ -1,0 +1,92 @@
+# SOME DESCRIPTIVE TITLE.
+# Copyright (C) YEAR THE PACKAGE'S COPYRIGHT HOLDER
+# This file is distributed under the same license as the phosh-plugin-luch package.
+# FIRST AUTHOR <EMAIL@ADDRESS>, YEAR.
+#
+#, fuzzy
+msgid ""
+msgstr ""
+"Project-Id-Version: phosh-plugin-luch\n"
+"Report-Msgid-Bugs-To: \n"
+"POT-Creation-Date: 2026-12-21 22:42+0000\n"
+"PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
+"Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
+"Language-Team: LANGUAGE <LL@li.org>\n"
+"Language: \n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+#: src/luch-tile.c:15 data/luch-quick-setting.plugin.desktop.in:3
+msgid "Luch"
+msgstr ""
+
+#: src/luch-tile.c:16
+msgid "Show this screen on a TV"
+msgstr ""
+
+#: src/luch-tile.c:17
+msgid "Luch’s service is not running"
+msgstr ""
+
+#: src/luch-tile.c:18
+msgid "Start Luch’s service"
+msgstr ""
+
+#: src/luch-tile.c:19
+msgid "Open Luch on the TV: it shows up here"
+msgstr ""
+
+#: src/luch-tile.c:20
+msgid "Show"
+msgstr ""
+
+#: src/luch-tile.c:21
+msgid "Play sound"
+msgstr ""
+
+#: src/luch-tile.c:22
+msgid "Stop"
+msgstr ""
+
+#: src/luch-tile.c:23
+msgid "Open"
+msgstr ""
+
+#: src/luch-tile.c:24
+msgid "mirroring"
+msgstr ""
+
+#: src/luch-tile.c:25
+msgid "speaker"
+msgstr ""
+
+#: src/luch-tile.c:26
+msgid "Open Luch"
+msgstr ""
+
+#: src/luch-tile.c:27
+msgid "Search again"
+msgstr ""
+
+#: src/luch-tile.c:28
+msgid "Type the code the TV shows in Luch’s window"
+msgstr ""
+
+#: src/luch-tile.c:29
+msgid "No receivers"
+msgstr ""
+
+#: src/luch-tile.c:30
+#, c-format
+msgid "%u receivers"
+msgstr ""
+
+#: src/luch-tile.c:31
+#, c-format
+msgid "%s: didn’t work"
+msgstr ""
+
+#: data/luch-quick-setting.plugin.desktop.in:5
+msgid "Show this screen on a TV: tap to start or stop, the arrow lists the TVs"
+msgstr ""
